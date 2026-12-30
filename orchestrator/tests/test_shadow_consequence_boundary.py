@@ -46,7 +46,14 @@ from orchestrator.evals.results import load_result
 from orchestrator.evals.shadow_report import ShadowReport, read_shadow_report
 from orchestrator.event_store import EventType
 from orchestrator.run_store import ShadowCell
-from orchestrator.shadow_types import PlanSource, ReferenceKind, ShadowCellState, ShadowShape
+from orchestrator.shadow_open_policy import cost_basis_of
+from orchestrator.shadow_types import (
+    CostBasis,
+    PlanSource,
+    ReferenceKind,
+    ShadowCellState,
+    ShadowShape,
+)
 
 pytestmark = [pytest.mark.usefixtures(
     'code_default_config', _derive_meta_root_like_production.__name__,
@@ -132,6 +139,7 @@ class TestRow9APlanningCandidateOpensLegTwo:
         base_sha = wired.production.scheduler.task_data[TASK_ID]['metadata']['branch_base_sha']
         assert leg_two.plan_source is PlanSource.CANDIDATE
         assert leg_two.parent_cell_id == leg_one.cell_id
+        assert leg_two.cost_basis is cost_basis_of(incumbent) is CostBasis.METERED
         assert leg_two.base_sha == leg_one.base_sha == base_sha == wired.production.base_sha
         assert {leg_one.state, leg_two.state} == {ShadowCellState.AWAITING_REFERENCE}
 
@@ -166,7 +174,7 @@ class TestRow9APlanningCandidateOpensLegTwo:
         [line] = (await _consequence_report(wired)).lines
         assert (line.key.candidate, line.pairs) == (CANDIDATE, 1)
         assert line.terminal_kinds == (('planned', 1),)
-        assert line.incumbent_cost.usd_per_usable == PRODUCTION_SPEND_USD
+        assert line.incumbent_cost.usd_per_outcome == PRODUCTION_SPEND_USD
 
 
 @pytest.mark.asyncio

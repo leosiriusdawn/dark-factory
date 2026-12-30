@@ -3,11 +3,9 @@
 // Every census surface — the OrchTab pips, tiles, filter bar and Progress card,
 // the Overview tile and pipeline, the topbar pill, the rail badge and the Tasks
 // header pips — reads its number through this module, so the decisions it makes
-// are asserted here, where node can execute them. The .jsx files are
-// `type="text/babel"` behind CDN Babel and cannot run under node; their WIRING
-// to this module is pinned structurally in Python (test_tab_orchestrators.py,
-// test_tab_overview.py, test_app_chrome_census.py,
-// test_tab_tasks_status_counts.py, test_tab_tasks_terminal_window.py).
+// are asserted here as plain functions. The .jsx files' WIRING to this module
+// is rendered under jsdom by render_overview_orchestrators.test.mjs and
+// render_tasks_tab.test.mjs.
 //
 // Run via `node --test` (dashboard/tests/test_graph_layout_js.py's
 // `**/*.test.mjs` glob auto-discovers this file).

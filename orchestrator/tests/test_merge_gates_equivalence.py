@@ -25,6 +25,7 @@ from _git_fixtures import seed_repo
 from _merge_lane_fakes import lane_scene_config
 from _orch_helpers import git_env_with_ceiling
 from df_pytest_isolation import git_redirect_env
+from shared.branch_names import QueuedBranch
 
 from orchestrator.config import GitConfig, OrchestratorConfig
 from orchestrator.event_store import EventStore, EventType
@@ -35,7 +36,8 @@ from orchestrator.merge_lane.gates import (
     _finalize_advanced_merge,
     _GenerationChainContext,
 )
-from orchestrator.merge_lane.types import MergeOutcome, MergeRequest, OutcomeKind, QueuedBranch
+from orchestrator.merge_lane.types import MergeOutcome, MergeRequest, OutcomeKind
+from orchestrator.task_priority import TaskPriority, TaskPriorityLookup
 
 pytestmark = pytest.mark.medium
 
@@ -508,13 +510,14 @@ class Chain(NamedTuple):
     counts: dict[str, int]
 
 
-def _chain() -> Chain:
+def _chain(task_priority: TaskPriorityLookup | None = None) -> Chain:
     chained = MergeOutcome('superseded', superseded_by='gen-2-request')
     step = AsyncMock(return_value=chained)
     queue: asyncio.Queue = asyncio.Queue()
     counts: dict[str, int] = {}
     context = _GenerationChainContext(
         queue=queue, counts=counts, max_auto_generations=2, maybe_auto_chain_generation=step,
+        task_priority=task_priority,
     )
     return Chain(context=context, step=step, chained=chained, queue=queue, counts=counts)
 
@@ -549,10 +552,15 @@ async def test_an_enabled_chain_is_handed_the_landing(
     repo: Path, tmp_path: Path, git_ops: GitOps, lane_config: OrchestratorConfig,
     event_store: EventStore, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """With the kill-switch on, the chain receives the landing and its context, and its outcome wins."""
+    """With the kill-switch on, the chain receives the landing and its context, tier
+    lookup included (task 10118), and its outcome wins."""
     monkeypatch.setattr(gates, 'AUTO_CHAIN_GENERATIONS_ENABLED', True)
     scene = _landing_that_drops_the_branch(repo, tmp_path, {'feature.txt': 'branch work\n'})
-    chain = _chain()
+
+    def lookup(task_id: str) -> TaskPriority:
+        return TaskPriority(tier='high', pinned=False)
+
+    chain = _chain(lookup)
     req = _request(lane_config, scene.worktree)
 
     outcome = await _finalize(
@@ -567,7 +575,7 @@ async def test_an_enabled_chain_is_handed_the_landing(
         counts=chain.counts,
         queue=chain.queue,
         max_auto_generations=2,
-        retention=None,
+        task_priority=lookup,
     )
 
 

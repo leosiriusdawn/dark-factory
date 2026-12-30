@@ -20,7 +20,7 @@ import ast
 import asyncio
 import contextlib
 import json
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Mapping
 from datetime import timedelta
 from pathlib import Path
 from typing import Any
@@ -29,14 +29,21 @@ from unittest.mock import AsyncMock
 import pytest
 import pytest_asyncio
 from _briefing_helpers import MEMORY_TRANSPORT
+from _codex_login_fixture import write_chatgpt_login
 from _eval_config_lookup import named_eval_config
-from _merge_intake_fixtures import build_intake, fresh_request, settled
+from _merge_intake_fixtures import (
+    RecordingLifecycle,
+    build_intake,
+    fresh_request,
+    settled,
+)
 from _shadow_live_rig import (
     CANDIDATES,
     HELD_STATES,
     ONE_STEP_ACTION,
     POOL_TOKENS,
     TASK_ID,
+    ImplementerCall,
     LiveShadow,
     WiredRun,
     cap_first_shadow_session,
@@ -59,18 +66,25 @@ from _shadow_live_rig import (
     two_account_gate,
 )
 from _workflow_helpers import _derive_meta_root_like_production
-from shared.cli_invoke import DEFAULT_CAP_WAIT_SANITY_SECS, AgentResult, AllAccountsCappedException
+from shared.cli_invoke import DEFAULT_CAP_WAIT_SANITY_SECS, AllAccountsCappedException
+from shared.cli_result import AgentResult
 from shared.cost_store import CostStore
-from test_merge_lane_intake_buffers import RecordingLifecycle
 
-from orchestrator import shadow_eval
+from orchestrator import (
+    shadow_eval,
+    shadow_open_policy,
+    shadow_run_contract,
+    shadow_scoring,
+    shadow_storm_policy,
+)
 from orchestrator.agents import sandbox_dispatch
 from orchestrator.agents.briefing import IMPLEMENTER_ACTIONS
+from orchestrator.agents.codex_login import CodexAuth
 from orchestrator.agents.token_pricing import TokenUsage
+from orchestrator.artifacts import ImplementerIteration
 from orchestrator.config import SandboxConfig
 from orchestrator.evals.configs import (
     DEEPSEEK_AUTH_TOKEN_ENV,
-    KIMI_AUTH_TOKEN_ENV,
     MIMO_AUTH_TOKEN_ENV,
     MIMO_BASE_URL_ENV,
     MINIMAX_AUTH_TOKEN_ENV,
@@ -80,7 +94,7 @@ from orchestrator.evals.shadow_runner import fresh_plan
 from orchestrator.event_store import EventType
 from orchestrator.implementer_brief_variant import ImplementerBriefVariant
 from orchestrator.merge_lane.types import MergeOutcome
-from orchestrator.shadow_eval import CellEndReason
+from orchestrator.shadow_run_contract import CellEndReason
 from orchestrator.shadow_types import ReferenceKind, ShadowCellState
 
 pytestmark = [pytest.mark.usefixtures(
@@ -90,7 +104,7 @@ pytestmark = [pytest.mark.usefixtures(
 _MERGE_CLIENTS = frozenset({
     'enqueue_merge_request',
     'register_and_enqueue_merge_request',
-    'coalesce_or_enqueue_merge_request',
+    'dedupe_merge_request',
 })
 
 LANDED_SHA = 'c' * 40
@@ -101,7 +115,6 @@ WHOLE_PLAN_ACTION = IMPLEMENTER_ACTIONS[ImplementerBriefVariant.WHOLE_PLAN]
 ENDPOINT_CANDIDATES = {
     'minimax-m3.1-flash-endpoint': MINIMAX_AUTH_TOKEN_ENV,
     'deepseek-v4.1-flash-endpoint': DEEPSEEK_AUTH_TOKEN_ENV,
-    'kimi-endpoint': KIMI_AUTH_TOKEN_ENV,
 }
 PROVIDER_429 = AgentResult(
     success=False,
@@ -279,8 +292,13 @@ class TestRow13NeverReachesTheMergeLane:
         assert not is_under(Path(cell.worktree_path), lane_base)
 
 
-def test_row_13_the_coordinator_module_imports_no_merge_client():
-    imported = _imports_of(Path(shadow_eval.__file__))
+@pytest.mark.parametrize(
+    'module',
+    [shadow_eval, shadow_open_policy, shadow_storm_policy, shadow_run_contract, shadow_scoring],
+    ids=lambda module: module.__name__.rpartition('.')[2],
+)
+def test_row_13_the_coordinator_and_its_policy_modules_import_no_merge_client(module):
+    imported = _imports_of(Path(module.__file__))
 
     assert not {name for name in imported if name.startswith('orchestrator.merge_lane')}
     assert not imported & _MERGE_CLIENTS
@@ -379,23 +397,33 @@ class TestRow7CapsWaitLikeProduction:
         [cell] = wired.cells()
         assert cell.state is ShadowCellState.AWAITING_REFERENCE
 
-    async def test_a_codex_candidate_dispatches_on_a_frozen_pool_and_the_cell_completes(self, live):
+    async def test_a_codex_candidate_dispatches_on_a_frozen_pool_and_the_cell_completes(
+        self, live, tmp_path, monkeypatch,
+    ):
         """The codex implementer takes no Claude slot, so it dispatches while the pool is frozen.
 
         The cell's Claude-backed judge does wait, like production's. Its park
         ends when the gate's own resume probe confirms an account, and the
         probe confirms only once the codex dispatch has been observed, never
-        at a reset time; then the cell completes.
+        at a reset time; then the cell completes. The ChatGPT login the codex
+        arm needs is a tmp one, so the row never reads the host's ~/.codex.
         """
+        write_chatgpt_login(tmp_path / 'codex-home')
+        monkeypatch.setenv('CODEX_HOME', str(tmp_path / 'codex-home'))
         thaw = asyncio.Event()
         gate = live.usage_gate = two_account_gate(
             wait_for_reset=True, probe=probe_blocked_until(thaw),
             probe_interval_secs=0, max_probe_interval_secs=0,
         )
         frozen_at_dispatch: list[bool] = []
-        live.agents.shadow_script = observe_shadow_sessions(
-            lambda: pool_frozen(gate), frozen_at_dispatch, then=thaw.set,
-        )
+        observe = observe_shadow_sessions(lambda: pool_frozen(gate), frozen_at_dispatch, then=thaw.set)
+        shadow_kwargs: list[Mapping[str, Any]] = []
+
+        def recording(call: ImplementerCall, kwargs: Mapping[str, Any]) -> AgentResult | None:
+            shadow_kwargs.append(dict(kwargs))
+            return observe(call, kwargs)
+
+        live.agents.shadow_script = recording
         base = live.base_config(shadow_config(CODEX_CANDIDATE))
         baseline = await live.baseline(base)
         wired = live.wire(base)
@@ -411,6 +439,7 @@ class TestRow7CapsWaitLikeProduction:
         assert live.production_unchanged(wired)
         [call] = live.agents.shadow_calls()
         assert (call.backend, call.oauth_token) == ('codex', None)
+        assert [kwargs['codex_auth'] for kwargs in shadow_kwargs] == [CodexAuth.CHATGPT_LOGIN]
         assert frozen_at_dispatch == [True]
         shadow_roles = [
             invocation.role for invocation in live.agents.invocations
@@ -562,5 +591,5 @@ class TestRow15OneStepCandidate:
         assert cell.result_path is not None
         assert json.loads(cell.result_path.read_text())['metrics']['iterations'] == 3
         [log] = live.released_logs.values()
-        sessions = [entry['steps_completed'] for entry in log if entry.get('agent') == 'implementer']
-        assert sessions == [['step-1'], ['step-2'], ['step-3']]
+        sessions = [entry.steps_completed for entry in log if isinstance(entry, ImplementerIteration)]
+        assert sessions == [('step-1',), ('step-2',), ('step-3',)]

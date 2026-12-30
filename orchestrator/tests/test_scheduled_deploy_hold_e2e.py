@@ -17,6 +17,8 @@ from unittest.mock import AsyncMock
 
 import pytest
 from _fake_verify_scope_reaper import no_leftover_verify_scopes as no_leftover_verify_scopes
+from _scheduler_owner import Schedulers
+from _scheduler_owner import schedulers as schedulers
 from escalation.models import Escalation
 from test_delivered_check_gate_e2e import (
     _build_harness,
@@ -156,20 +158,20 @@ def session() -> _DeploySession:
 class TestDispatchHold:
     @pytest.mark.asyncio
     async def test_dependent_of_a_scheduled_self_deploy_is_not_dispatched(
-        self, tmp_path: Path, session: _DeploySession,
+        self, schedulers: Schedulers, tmp_path: Path, session: _DeploySession,
     ) -> None:
         _register_dependent(session, DEPENDENT_ID, dep_id=SELF_DEPLOY_ID)
-        harness = _build_harness(tmp_path, session, tmp_path / 'escalations')
+        harness = _build_harness(schedulers, tmp_path, session, tmp_path / 'escalations')
 
         assert await _run_tick(harness) is None
         assert await _run_tick(harness) is None
 
     @pytest.mark.asyncio
     async def test_dependent_dispatches_once_the_phase_reads_verified(
-        self, tmp_path: Path, session: _DeploySession,
+        self, schedulers: Schedulers, tmp_path: Path, session: _DeploySession,
     ) -> None:
         _register_dependent(session, DEPENDENT_ID, dep_id=SELF_DEPLOY_ID)
-        harness = _build_harness(tmp_path, session, tmp_path / 'escalations')
+        harness = _build_harness(schedulers, tmp_path, session, tmp_path / 'escalations')
 
         assert await _run_tick(harness) is None
         _set_phase(session, SELF_DEPLOY_ID, 'verified')
@@ -178,13 +180,13 @@ class TestDispatchHold:
 
     @pytest.mark.asyncio
     async def test_delayed_milestone_anchor_waits_for_the_restart(
-        self, tmp_path: Path, session: _DeploySession,
+        self, schedulers: Schedulers, tmp_path: Path, session: _DeploySession,
     ) -> None:
         _register_dependent(
             session, DEPENDENT_ID, dep_id=SELF_DEPLOY_ID,
             metadata={'milestone': {'mode': 'delayed', 'after_secs': 3600}},
         )
-        harness = _build_harness(tmp_path, session, tmp_path / 'escalations')
+        harness = _build_harness(schedulers, tmp_path, session, tmp_path / 'escalations')
 
         await _run_tick(harness)
         assert _anchor_writes(session, DEPENDENT_ID) == []
@@ -195,10 +197,10 @@ class TestDispatchHold:
 
     @pytest.mark.asyncio
     async def test_a_failed_refetch_of_a_held_dep_does_not_dispatch(
-        self, tmp_path: Path, session: _DeploySession,
+        self, schedulers: Schedulers, tmp_path: Path, session: _DeploySession,
     ) -> None:
         _register_dependent(session, DEPENDENT_ID, dep_id=SELF_DEPLOY_ID)
-        harness = _build_harness(tmp_path, session, tmp_path / 'escalations')
+        harness = _build_harness(schedulers, tmp_path, session, tmp_path / 'escalations')
 
         assert await _run_tick(harness) is None
 
@@ -211,14 +213,14 @@ class TestDispatchHold:
 
     @pytest.mark.asyncio
     async def test_a_cold_held_dep_deferred_by_the_fetch_budget_does_not_dispatch(
-        self, tmp_path: Path, session: _DeploySession,
+        self, schedulers: Schedulers, tmp_path: Path, session: _DeploySession,
     ) -> None:
         """The restart shape: an empty record cache, more terminal deps than the
         per-tick budget, and the held self-deploy sorting after the others."""
         session.tasks.append({'id': '1000', 'title': 'Plain done dep', 'status': 'done', 'dependencies': []})
         dependent = _register_dependent(session, DEPENDENT_ID, dep_id='1000')
         dependent['dependencies'].append({'id': SELF_DEPLOY_ID})
-        harness = _build_harness(tmp_path, session, tmp_path / 'escalations')
+        harness = _build_harness(schedulers, tmp_path, session, tmp_path / 'escalations')
         harness.scheduler.config.delivered_checks.max_record_fetches_per_tick = 1
 
         assert await _run_tick(harness) is None
@@ -233,10 +235,11 @@ def _deploy_state(session: _DeploySession) -> dict:
 
 
 async def _run_startup(
+    schedulers: Schedulers,
     tmp_path: Path, session: _DeploySession, monkeypatch, *, transient_state: str,
 ) -> Harness:
     """Drive the real ``Harness.run()`` startup to a clean until-idle exit."""
-    harness = _build_harness(tmp_path, session, tmp_path / 'escalations')
+    harness = _build_harness(schedulers, tmp_path, session, tmp_path / 'escalations')
     _neutralise_heavy_startup(harness)
     harness.scheduler.acquire_next = AsyncMock(return_value=None)
     harness.scheduler.get_statuses = AsyncMock(return_value=({'1': 'pending'}, None))
@@ -259,30 +262,30 @@ async def _run_startup(
 class TestStartupSettle:
     @pytest.mark.asyncio
     async def test_startup_stamps_verified_after_the_self_restart(
-        self, tmp_path: Path, session: _DeploySession, monkeypatch,
+        self, schedulers: Schedulers, tmp_path: Path, session: _DeploySession, monkeypatch,
     ) -> None:
-        await _run_startup(tmp_path, session, monkeypatch, transient_state='inactive')
+        await _run_startup(schedulers, tmp_path, session, monkeypatch, transient_state='inactive')
 
         assert _deploy_state(session)['phase'] == 'verified'
         assert _deploy_state(session)['verified_at'] is not None
 
     @pytest.mark.asyncio
     async def test_startup_leaves_scheduled_while_the_sweep_still_runs(
-        self, tmp_path: Path, session: _DeploySession, monkeypatch,
+        self, schedulers: Schedulers, tmp_path: Path, session: _DeploySession, monkeypatch,
     ) -> None:
-        await _run_startup(tmp_path, session, monkeypatch, transient_state='active')
+        await _run_startup(schedulers, tmp_path, session, monkeypatch, transient_state='active')
 
         assert _deploy_state(session)['phase'] == 'scheduled'
         assert _deploy_state(session)['verified_at'] is None
 
     @pytest.mark.asyncio
     async def test_startup_stamps_failed_on_a_fire_time_failure(
-        self, tmp_path: Path, session: _DeploySession, monkeypatch,
+        self, schedulers: Schedulers, tmp_path: Path, session: _DeploySession, monkeypatch,
     ) -> None:
         scheduled_at = datetime.fromisoformat(
             session.task(SELF_DEPLOY_ID)['metadata']['before_done_scheduled_at']['at'],
         )
-        harness = _build_harness(tmp_path, session, tmp_path / 'escalations')
+        harness = _build_harness(schedulers, tmp_path, session, tmp_path / 'escalations')
         queue = harness._escalation_queue
         assert queue is not None
         queue.submit(Escalation(
@@ -296,21 +299,21 @@ class TestStartupSettle:
             level=2,
         ))
 
-        await _run_startup(tmp_path, session, monkeypatch, transient_state='inactive')
+        await _run_startup(schedulers, tmp_path, session, monkeypatch, transient_state='inactive')
 
         assert _deploy_state(session)['phase'] == 'failed'
 
     @pytest.mark.asyncio
     async def test_startup_releases_a_2912_shaped_escalated_deploy(
-        self, tmp_path: Path, session: _DeploySession, monkeypatch,
+        self, schedulers: Schedulers, tmp_path: Path, session: _DeploySession, monkeypatch,
     ) -> None:
         _register_dependent(session, DEPENDENT_ID, dep_id=SELF_DEPLOY_ID)
         state = _deploy_state(session)
         state['phase'] = 'escalated'
         state['escalated_at'] = (datetime.fromisoformat(state['ran_at']) + timedelta(seconds=12)).isoformat()
 
-        await _run_startup(tmp_path, session, monkeypatch, transient_state='inactive')
+        await _run_startup(schedulers, tmp_path, session, monkeypatch, transient_state='inactive')
         assert _deploy_state(session)['phase'] == 'done'
 
-        harness = _build_harness(tmp_path, session, tmp_path / 'escalations')
+        harness = _build_harness(schedulers, tmp_path, session, tmp_path / 'escalations')
         assert await _run_tick(harness) == DEPENDENT_ID

@@ -18,12 +18,12 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 from _merge_lane_fakes import FakeVerifier, fails, lane_scene_config
 from _orch_helpers import make_placeholder_future, pydantic_spec
+from shared.branch_names import QueuedBranch
 
 from orchestrator.config import GitConfig, OrchestratorConfig
 from orchestrator.git_ops import AdvanceOutcome, MergeResult
 from orchestrator.merge_lane.landed_outbox import LandedOutbox
 from orchestrator.merge_lane.main_health_probe import MAIN_HEALTH_RED_REASON_PREFIX
-from orchestrator.merge_lane.types import QueuedBranch
 from orchestrator.merge_lane.worker import (
     TRAIN_REBASE_CONFLICT_REASON_PREFIX,
     GroupMergeRequest,
@@ -31,6 +31,8 @@ from orchestrator.merge_lane.worker import (
     _do_train_merge,
 )
 from orchestrator.verify_runner import HostAllocator
+
+pytestmark = pytest.mark.medium
 
 # ---------------------------------------------------------------------------
 # Helpers shared by both test classes
@@ -72,7 +74,7 @@ def _make_host(git_ops: MagicMock) -> MagicMock:
     host.halt_for_wip = MagicMock()
     host.unhalt_wip = MagicMock()
     host._abandon_outcome = MagicMock(return_value=MergeOutcome('blocked', reason='abandoned'))
-    host._ensure_host_allocator = MagicMock(return_value=HostAllocator([]))
+    host.ensure_host_allocator = MagicMock(return_value=HostAllocator([]))
     return host
 
 
@@ -95,6 +97,7 @@ def _make_group_req(
     config = MagicMock(spec_set=pydantic_spec(OrchestratorConfig))
     config.merge_verify_workspace = False
     config.max_advance_attempts = 3
+    config.verify_host_policy = 'prefer_local'
 
     return GroupMergeRequest(
         task_id=task_id,
@@ -147,6 +150,7 @@ class TestTrainVerifyFailedReasonTagging:
             new=AsyncMock(return_value=patched_outcome),
         ):
             result = await _do_train_merge(host, req)
+        assert isinstance(result, MergeOutcome)
 
         assert result.status == 'blocked'
         assert result.reason.startswith(TRAIN_VERIFY_FAILED_REASON_PREFIX), (
@@ -180,6 +184,7 @@ class TestTrainVerifyFailedReasonTagging:
             new=AsyncMock(return_value=mhr_outcome),
         ):
             result = await _do_train_merge(host, req)
+        assert isinstance(result, MergeOutcome)
 
         assert not result.reason.startswith(TRAIN_VERIFY_FAILED_REASON_PREFIX), (
             f'main-health-red must NOT get tagged; got {result.reason!r}'
@@ -205,6 +210,7 @@ class TestTrainVerifyFailedReasonTagging:
             new=AsyncMock(return_value=transient_outcome),
         ):
             result = await _do_train_merge(host, req)
+        assert isinstance(result, MergeOutcome)
 
         assert not result.reason.startswith(TRAIN_VERIFY_FAILED_REASON_PREFIX), (
             f'empty failure_category must NOT be tagged; got {result.reason!r}'
@@ -224,6 +230,7 @@ class TestTrainVerifyFailedReasonTagging:
             new=AsyncMock(side_effect=AssertionError('should not reach verify')),
         ):
             result = await _do_train_merge(host, req)
+        assert isinstance(result, MergeOutcome)
 
         assert not result.reason.startswith(TRAIN_VERIFY_FAILED_REASON_PREFIX), (
             f'rebase-conflict must NOT use the new prefix; got {result.reason!r}'
@@ -251,10 +258,8 @@ class TestReverifyMemberSoloContract:
         config = MagicMock(spec_set=pydantic_spec(OrchestratorConfig))
         config.git.branch_prefix = 'task/'
 
-        with patch(
-            'orchestrator.merge_lane.worker.run_post_merge_verify',
-            new=AsyncMock(return_value=None),
-        ):
+        verify = AsyncMock(return_value=None)
+        with patch('orchestrator.merge_lane.worker.run_post_merge_verify', new=verify):
             result = await reverify_member_solo(
                 git_ops=git_ops,
                 member_id='b2',
@@ -274,6 +279,13 @@ class TestReverifyMemberSoloContract:
 
         # advance_main must NEVER be called (verify-only contract)
         git_ops.advance_main.assert_not_called()
+
+        # The solo branch is a real ref outside the task namespace, so the
+        # request names it as-is, never 'task/_solo-b2'.
+        assert verify.await_args is not None
+        solo_req = verify.await_args.args[1]
+        assert solo_req.branch.full_name == solo_branch
+        assert solo_req.branch.bare_id == solo_branch
 
     async def test_fail_returns_solo_verify_result_failed(self) -> None:
         """run_post_merge_verify → blocked MergeOutcome: SoloVerifyResult.passed=False."""

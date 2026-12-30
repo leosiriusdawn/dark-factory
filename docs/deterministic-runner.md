@@ -567,6 +567,54 @@ task's workflow slot set the task `blocked` behind one born-at-L2
 re-arming the flat requeue cooldown without end. Any other slot exit
 clears the count.
 
+## The block write
+
+Every tail that files an escalation and blocks the task goes through one
+helper, `orchestrator/src/orchestrator/status_write.py::file_and_block`. The
+tails are the infra_issue, predicate, milestone-gate, stop-instruction and
+curator re-ask filings. The order is fixed:
+
+1. File the escalation. A `FilingFailed` propagates, and nothing after it
+   runs.
+2. Run the tail's own middle step, if it has one: the `gate_escalated_at`
+   stamp, or the deploy-phase `ESCALATED` advance.
+3. Re-read the task's status.
+4. Write `blocked` only if the task is still `pending`. A deterministic task
+   is never claimed `in-progress`: dispatch takes only `pending` rows, and
+   `Harness._run_deterministic_slot` writes no status. So `pending` is the
+   status the runner expects to find (`DISPATCHED_STATUS`).
+
+If the re-read shows another status, the task is not blocked and an INFO line
+names both statuses. The inline resume of a held pure gate
+(`orchestrator/src/orchestrator/pure_gate_resolution.py::resume_resolved_pure_gate`)
+runs on a `blocked` row, and that row is left as it is. If the task is
+already terminal, the escalation just filed is resolved `benign`, with the
+site as `resolved_by`. The same happens when the block write is refused
+because the row is terminal, which covers a cancel landing between the
+re-read and the write. This closes the window behind task 3887, where recon
+cancelled a gate while it was being filed and the runner then blocked the
+cancelled task. Only this filing's own record is resolved: a filing that dedup
+suppressed leaves the record that was already open untouched. A row that
+cannot be read, or that has no status, gets the block write. The server's
+terminal-exit gate still guards a terminal row.
+
+`write_status` makes each status write return a value instead of raising:
+`Written`, `Rejected` (a typed `SetTaskStatusRejected`) or `Failed` (any
+other `Exception`; `BaseException` is never caught). A refusal or failure is
+logged once, naming the task, the target status, the error code or exception
+type, and the site. The line is at WARNING, except for a refusal reporting
+the row already terminal: that write lost a race, every caller treats it as
+benign, and it is logged at INFO. Other writes match on that outcome too:
+
+- The done write (`_write_done`): a refusal for an already-terminal row is
+  DONE, and any other refusal blocks the task behind one escalation
+  (Decision B). The deploy write-back retries `Failed` within its budget.
+  The self-restart branch sends `Failed` to its completion-failure
+  infra_issue. Any other close re-raises it.
+- The re-arm's `pending` write: a lost write is logged with its
+  consequence. `milestone.at` is already advanced, so the gate stays
+  withheld until the next check.
+
 ## Human-curator gate contract (task 3341)
 
 The marker key plus the stamp key that section 3's rung (ii) reads.

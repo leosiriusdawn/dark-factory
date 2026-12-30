@@ -19,7 +19,7 @@ mark from every nested entry (task 7156's review).
 | | |
 |---|---|
 | **Grounding** | **Real producer over a stub scenario.** The real `search` MCP tool (`fused-memory/src/fused_memory/server/tools.py::create_mcp_server` → `fused-memory/src/fused_memory/server/grouped_read.py::group_search_results`) ran over a stub memory service; only the service's reads are stubbed. |
-| **Producing code sites** | `fused-memory/src/fused_memory/server/grouped_read.py::_nested_entry_metadata`, through `grouped_read.py::_amendment_entry` (the amendment entry, whose `content` is `grouped_read.py::amendment_text` at the `write_triage.judge_field_chars` default) and `grouped_read.py::_pin_matched_child` (the pinned sighting). |
+| **Producing code sites** | `fused-memory/src/fused_memory/server/grouped_read.py::nested_entry_metadata`, through `grouped_read.py::_amendment_entry` (the amendment entry, whose `content` is `grouped_read.py::amendment_text` at the `write_triage.judge_field_chars` default) and `grouped_read.py::_pin_matched_child` (the pinned sighting). |
 | **Pinning test** | `fused-memory/tests/server/test_grouped_read_supersession.py::TestTheRecordedSupersededReplyIsWhatSearchProduces` re-produces the reply and asserts equality, printing the produced JSON on a mismatch. |
 | **Readers** | `orchestrator/tests/test_memory_recall.py::TestSupersededRender`, through `orchestrator/tests/_briefing_helpers.py::recorded_search_text` with `fixtures=SUPERSEDED_CHILD_FIXTURES`. |
 | **Serialisation** | `pydantic_core.to_jsonable_python` of the tool result, then `json.dumps(..., indent=2, ensure_ascii=False)` plus one trailing newline. |

@@ -9,7 +9,7 @@ cyclic parent_session_id must degrade gracefully, never raise or hang.
 from __future__ import annotations
 
 import pytest
-from orchestrator import session_records
+from shared.session import records as session_records
 
 from cockpit.panes.spawn_tree import build_spawn_forest, is_outstanding
 

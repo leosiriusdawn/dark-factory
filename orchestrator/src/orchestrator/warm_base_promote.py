@@ -147,6 +147,10 @@ async def _update_ref(repo: Path, *args: str) -> bool:
     except OSError:
         logger.warning('git update-ref %s failed to spawn in %s', ' '.join(args), repo, exc_info=True)
         return False
+    if not result.ok:
+        logger.warning(
+            'git update-ref %s failed in %s (rc=%d): %s', ' '.join(args), repo, result.returncode, result.stderr,
+        )
     return result.ok
 
 

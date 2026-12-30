@@ -19,8 +19,8 @@ import logging
 import pytest
 from shared.project_layout import escalation_queue_dir
 
-from fused_memory.middleware import mem0_update_storm_escalator as storm_mod
-from fused_memory.middleware.mem0_update_storm_escalator import Mem0UpdateStormEscalator
+from fused_memory.escalators import mem0_update_storm_escalator as storm_mod
+from fused_memory.escalators.mem0_update_storm_escalator import Mem0UpdateStormEscalator
 
 
 def _read_escalations(tmp_path):

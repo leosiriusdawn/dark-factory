@@ -104,7 +104,7 @@ async def test_a_metadata_write_on_an_already_drifted_task_is_not_advised(
     task_id = await seed(stack, description=NEW)
 
     result = await stack.call(
-        'update_task', id=task_id, metadata={'x_note': 'metadata only'}, agent_id=AGENT,
+        'update_task', id=task_id, metadata={'x_note': 'metadata only'}, metadata_mode='merge', agent_id=AGENT,
     )
 
     assert result['updated'] is True, result
@@ -139,7 +139,7 @@ async def test_a_recon_metadata_write_whose_rotation_rewrote_the_description_is_
     task_id = await seed(stack, description=AUDIT_TRAIL)
 
     result = await stack.call(
-        'update_task', id=task_id, metadata={'x_note': 'cycle 21'}, agent_id=RECON_AGENT,
+        'update_task', id=task_id, metadata={'x_note': 'cycle 21'}, metadata_mode='merge', agent_id=RECON_AGENT,
     )
 
     assert result['audit_trail_rotation']['description_rewritten'] is True, result
@@ -223,7 +223,7 @@ def combine_into(target_id: str) -> CuratorDecision:
             title=COMBINED_TITLE,
             description=NEW,
             details='Merged with the duplicate submission.',
-            files_to_modify=['a.py'],
+            files=['a.py'],
             priority='medium',
         ),
         justification='duplicate of the planned task',

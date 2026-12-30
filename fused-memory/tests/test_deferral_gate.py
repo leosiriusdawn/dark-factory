@@ -21,9 +21,13 @@ from unittest.mock import AsyncMock
 import pytest
 import pytest_asyncio
 from _fm_git_repos import _init_git_repo, git_stdout
+from escalation.categories import EscalationCategory
+from escalation.models import Escalation
+from escalation.queue import EscalationQueue
 from shared import task_deferral
 from shared.cancel_dispositions import CancelDispositionEntryVariant
-from shared.project_layout import tasks_db
+from shared.project_layout import escalation_queue_dir, tasks_db
+from shared.task_metadata_wire import MetadataMode
 
 from fused_memory.backends.sqlite_task_backend import SqliteTaskBackend
 from fused_memory.backends.task_backend_errors import DeferralWriteAuthorityError
@@ -261,9 +265,12 @@ async def test_entry_without_record_is_refused_and_journalled(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize('terminal_status', ['done', 'cancelled'])
-async def test_terminal_row_answers_the_terminal_exit_gate_first(
+async def test_terminal_row_answers_the_deferral_gate_before_the_backend_verdict(
     stack: Stack, terminal_status: str,
 ) -> None:
+    # D7 (task 9248): the interceptor holds no transition gate, so the
+    # deferral gate answers first, and only a write that clears it meets the
+    # backend's terminal-exit refusal.
     task_id = await stack.seed(terminal_status, f'row 1 from {terminal_status}')
     condition = _until_condition(f'row 1 from {terminal_status}')
 
@@ -275,7 +282,7 @@ async def test_terminal_row_answers_the_terminal_exit_gate_first(
         'set_task_status', id=task_id, status='deferred', reopen_reason='re-scope',
     )
 
-    assert bare['error'] == 'terminal_exit_rejected', bare
+    assert bare['error'] == 'deferral_required', bare
     assert recorded['error'] == 'terminal_exit_rejected', recorded
     assert reopened['error'] == 'deferral_required', reopened
     await _assert_untouched(stack, task_id, terminal_status)
@@ -342,6 +349,156 @@ async def test_unreadable_proc_is_holder_unverifiable(
 
     _assert_invalid(result, task_id, 'holder_unverifiable', 'holder_pid')
     await _assert_untouched(stack, task_id, 'pending')
+
+
+# Row 29: an until_escalation hold names an escalation pending in the task's own queue.
+
+
+@dataclass(frozen=True)
+class EscalationIds:
+    pending: str
+    dismissed: str
+    resolved: str
+
+
+def _file_escalation(queue: EscalationQueue, task_id: str, summary: str) -> str:
+    return queue.submit(Escalation(
+        id=queue.make_id(task_id), task_id=task_id, agent_role='escalation-watcher',
+        severity='info', category=EscalationCategory.DESIGN_CONCERN, summary=summary,
+    ))
+
+
+@pytest.fixture
+def escalations(stack: Stack) -> EscalationIds:
+    """One pending, one dismissed and one resolved-and-archived record in the stack's queue."""
+    queue_dir = escalation_queue_dir(Path(stack.root))
+    queue = EscalationQueue(queue_dir)
+    pending = _file_escalation(queue, '4681', 'the question several tasks wait on')
+    dismissed = _file_escalation(queue, '4682', 'dismissed question')
+    resolved = _file_escalation(queue, '4683', 'resolved question')
+    queue.resolve(dismissed, 'not needed', dismiss=True, resolved_by='interactive')
+    queue.resolve(resolved, 'ruled', resolved_by='interactive')
+    assert not (queue_dir / f'{resolved}.json').exists(), 'resolve should archive the record'
+    return EscalationIds(pending=pending, dismissed=dismissed, resolved=resolved)
+
+
+def _until_escalation(escalation_id: str) -> dict[str, Any]:
+    return {'kind': 'until_escalation', 'escalation_id': escalation_id, 'reason': 'row 29'}
+
+
+async def _assert_refused_on_escalation(
+    stack: Stack, task_id: str, result: Any, reason_code: str, escalation_id: str,
+) -> None:
+    _assert_invalid(result, task_id, reason_code, 'escalation_id')
+    assert result['value'] == escalation_id, result
+    rows = await stack.journal_rows('set_task_status')
+    assert rows[-1]['success'] == 0, rows[-1]
+
+
+@pytest.mark.asyncio
+async def test_until_escalation_naming_a_pending_escalation_enters_deferred(
+    stack: Stack, escalations: EscalationIds,
+) -> None:
+    task_id = await stack.seed('pending', 'row 29 pending')
+
+    result = await _enter(stack, task_id, _until_escalation(escalations.pending))
+
+    assert result['deferral']['kind'] == 'until_escalation', result
+    assert result['deferral']['escalation_id'] == escalations.pending, result
+    row = await stack.read(task_id)
+    assert row['status'] == 'deferred'
+    record = _valid_record(row['metadata']['deferral'])
+    assert isinstance(record, task_deferral.UntilEscalationDeferral), record
+    assert record.escalation_id == escalations.pending
+    assert record.stamped_by == _AGENT
+    assert result['deferral'] == row['metadata']['deferral']
+
+
+@pytest.mark.asyncio
+async def test_until_escalation_naming_a_ruled_escalation_is_refused(
+    stack: Stack, escalations: EscalationIds,
+) -> None:
+    task_id = await stack.seed('pending', 'row 29 ruled')
+
+    for ruled in (escalations.dismissed, escalations.resolved):
+        result = await stack.call(
+            'set_task_status', id=task_id, status='deferred',
+            deferral=_until_escalation(ruled), agent_id=_AGENT,
+        )
+
+        await _assert_refused_on_escalation(
+            stack, task_id, result, 'escalation_not_pending', ruled,
+        )
+        await _assert_untouched(stack, task_id, 'pending')
+
+
+@pytest.mark.asyncio
+async def test_until_escalation_naming_an_absent_escalation_is_refused(
+    stack: Stack, escalations: EscalationIds,
+) -> None:
+    task_id = await stack.seed('pending', 'row 29 absent')
+
+    result = await stack.call(
+        'set_task_status', id=task_id, status='deferred',
+        deferral=_until_escalation('esc-4681-99'), agent_id=_AGENT,
+    )
+
+    await _assert_refused_on_escalation(
+        stack, task_id, result, 'escalation_not_found', 'esc-4681-99',
+    )
+    await _assert_untouched(stack, task_id, 'pending')
+
+
+@pytest.mark.asyncio
+async def test_until_escalation_without_a_queue_is_refused_and_creates_none(
+    stack: Stack,
+) -> None:
+    queue_dir = escalation_queue_dir(Path(stack.root))
+    assert not queue_dir.exists()
+    task_id = await stack.seed('pending', 'row 29 no queue')
+
+    result = await stack.call(
+        'set_task_status', id=task_id, status='deferred',
+        deferral=_until_escalation('esc-4681-1'), agent_id=_AGENT,
+    )
+
+    await _assert_refused_on_escalation(
+        stack, task_id, result, 'escalation_not_found', 'esc-4681-1',
+    )
+    await _assert_untouched(stack, task_id, 'pending')
+    assert not queue_dir.exists()
+
+
+@pytest.mark.asyncio
+async def test_restamp_onto_a_ruled_escalation_keeps_the_old_record(
+    stack: Stack, escalations: EscalationIds,
+) -> None:
+    task_id = await stack.seed('pending', 'row 29 restamp')
+    await _enter(stack, task_id, _until_condition('row 29 first'))
+    before = (await stack.read(task_id))['metadata']['deferral']
+
+    result = await stack.call(
+        'set_task_status', id=task_id, status='deferred',
+        deferral=_until_escalation(escalations.dismissed), agent_id=_AGENT,
+    )
+
+    await _assert_refused_on_escalation(
+        stack, task_id, result, 'escalation_not_pending', escalations.dismissed,
+    )
+    row = await stack.read(task_id)
+    assert row['status'] == 'deferred'
+    assert row['metadata']['deferral'] == before
+
+
+@pytest.mark.asyncio
+async def test_deferral_required_names_until_escalation(stack: Stack) -> None:
+    task_id = await stack.seed('pending', 'row 29 required')
+
+    result = await stack.call('set_task_status', id=task_id, status='deferred')
+
+    assert result['error'] == 'deferral_required', result
+    assert 'until_escalation' in result['accepted_kinds'], result
+    assert 'until_escalation {reason?, escalation_id}' in result['hint'], result
 
 
 # Row 25 edges and decision 3: request shapes refused before any row is read.
@@ -695,6 +852,23 @@ async def _stamped_at(stack: Stack, task_id: str) -> str:
 
 
 @pytest.mark.asyncio
+async def test_a_moved_record_refusal_says_how_to_recover(stack: Stack) -> None:
+    task_id = await stack.seed('pending', 'row 9 remedy')
+    await _enter(stack, task_id, _until_condition('row 9 remedy first'))
+    s1 = await _stamped_at(stack, task_id)
+    await _enter(stack, task_id, _until_condition('row 9 remedy second'))
+
+    moved = await stack.call(
+        'set_task_status', id=task_id, status='pending', expected_stamped_at=s1,
+    )
+
+    assert moved['error'] == 'deferral_changed', moved
+    hint = moved.get('hint', '')
+    assert 'get_task' in hint, moved
+    assert 'expected_stamped_at' in hint and 'current_stamped_at' in hint, moved
+
+
+@pytest.mark.asyncio
 async def test_cas_refuses_a_moved_record_and_replays_success(stack: Stack) -> None:
     task_id = await stack.seed('pending', 'row 9 cas')
     await _enter(stack, task_id, _until_condition('row 9 first'))
@@ -876,6 +1050,7 @@ async def test_commit_refuses_a_non_planning_hold(stack: Stack, target_status: s
 
     assert result['success'] is False, result
     _assert_invalid(_per_id(result)[held], held, 'not_planning_hold', 'deferral.kind')
+    assert 'set_task_status' in _per_id(result)[held]['hint'], result
     held_row = await stack.read(held)
     assert held_row['status'] == 'deferred'
     assert held_row['metadata']['deferral'] == stored
@@ -1028,7 +1203,7 @@ async def test_update_task_echo_of_stored_record_is_accepted(stack: Stack, mode:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize('mode', _MODES)
-async def test_update_task_cannot_retype_a_carried_by_deferral(stack: Stack, mode: str) -> None:
+async def test_update_task_cannot_retype_a_carried_by_deferral(stack: Stack, mode: MetadataMode) -> None:
     carrier = await stack.seed('pending', f'row 8 retype carrier {mode}')
     task_id = await stack.seed('pending', f'row 8 retype {mode}')
     await _enter(stack, task_id, {'kind': 'carried_by', 'carrier_task_id': int(carrier)})

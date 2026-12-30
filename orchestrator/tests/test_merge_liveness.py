@@ -16,6 +16,7 @@ mirroring task β's test_merge_gates.py:
 
 from __future__ import annotations
 
+import fcntl
 import os
 import subprocess
 import sys
@@ -32,6 +33,7 @@ from _seed_script_stubs import (
     CURRENT_LOCKING_SEED_SCRIPT,
     commit_seed_script,
     make_seed_test_repo,
+    persistent_lane_pool_git_config,
     warm_pool_git_config,
 )
 from shared.proc_group import cpu_ticks_under_path
@@ -48,6 +50,7 @@ from orchestrator.merge_lane.liveness import (
     drift_check_lane,
     verify_tree_cpu_ticks,
 )
+from orchestrator.verify_cancel import lane_lock_path
 
 pytestmark = pytest.mark.medium
 
@@ -472,11 +475,82 @@ async def _drift_scene(
     return git_ops, repo, await get_head(repo)
 
 
+async def _persistent_lane_scene(tmp_path: Path) -> tuple[GitOps, Path]:
+    repo = make_seed_test_repo(tmp_path, warm_base=False)
+    await commit_seed_script(repo, CURRENT_LOCKING_SEED_SCRIPT)
+    git_ops = GitOps(
+        persistent_lane_pool_git_config(), repo,
+        warm_lane_pool_size=1, merge_spec_warm_lane_pool_size=1,
+    )
+    return git_ops, repo
+
+
+async def _commit_new_head(repo: Path) -> str:
+    subprocess.run(
+        ['git', 'commit', '--allow-empty', '-m', 'a newer main'],
+        cwd=repo, check=True, capture_output=True,
+    )
+    return await get_head(repo)
+
+
+def _lane_lock_is_free(lane: Path) -> bool:
+    fd = os.open(lane_lock_path(lane), os.O_RDWR | os.O_CREAT, 0o644)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        return False
+    finally:
+        os.close(fd)
+    return True
+
+
+def _registered_drift_check_throwaways(repo: Path) -> list[str]:
+    return [
+        name for name in registered_drift_lanes(repo)
+        if name.startswith(WorktreeKind.DRIFT_CHECK.value)
+    ]
+
+
 @pytest.mark.asyncio
 class TestDriftCheckLane:
-    """The drift check's local leg verifies warm wherever a pool is configured,
-    never silently cold; with no pool it keeps today's cold ``_merge-<hex>``
+    """The drift check's local leg lane, three branches. With a pool and a
+    persistent merge lane it verifies in ``_merge-verify``, reset to the
+    sample and held under the persistent-lane lease (task 13703). With a pool
+    and no persistent lane it is a seeded ``_driftcheck-<hex>`` throwaway,
+    never silently cold. With no pool it keeps the cold ``_merge-<hex>``
     throwaway under its task-3018 lane flock. Real git, nothing patched."""
+
+    async def test_pool_with_a_persistent_lane_verifies_in_merge_verify_at_the_sample_under_its_lease(
+        self, tmp_path: Path,
+    ) -> None:
+        git_ops, repo = await _persistent_lane_scene(tmp_path)
+        lane = await git_ops.reset_persistent_merge_worktree(await get_head(repo))
+        (lane / 'target').mkdir()
+        (lane / 'target' / 'kept.bin').write_text('the lane own build\n')
+        head = await _commit_new_head(repo)
+
+        async with drift_check_lane(git_ops, head) as wt:
+            assert git_ops.is_persistent_merge_lane(wt)
+            assert await get_head(wt) == head
+            assert (wt / 'target' / 'kept.bin').exists(), 'the lane keeps its own build'
+            assert not _lane_lock_is_free(wt), 'the leg holds the persistent-lane lease'
+            assert _registered_drift_check_throwaways(repo) == []
+
+        assert _lane_lock_is_free(wt)
+        assert wt.exists(), 'the persistent lane is never removed'
+
+    async def test_a_persistent_lane_without_a_target_builds_there_rather_than_deferring(
+        self, tmp_path: Path,
+    ) -> None:
+        git_ops, repo = await _persistent_lane_scene(tmp_path)
+        head = await get_head(repo)
+
+        async with drift_check_lane(git_ops, head) as wt:
+            assert git_ops.is_persistent_merge_lane(wt)
+            assert await get_head(wt) == head
+            assert not (wt / 'target').exists()
+
+        assert _registered_drift_check_throwaways(repo) == []
 
     async def test_no_pool_keeps_the_cold_throwaway_under_its_lane_flock(
         self, tmp_path: Path,

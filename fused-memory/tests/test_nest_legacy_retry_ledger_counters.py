@@ -6,7 +6,8 @@ parse-time lift in ``shared.task_metadata``. It is driven here only through its
 public seams: the pure transform, the payload builder, and ``run`` over an
 MCP-shaped adapter whose tools are a REAL started ``SqliteTaskBackend`` — the
 raw storage, the whole-blob replace and the metadata-lookup paging are the
-behaviours the live writes depend on.
+behaviours the live writes depend on. ``main`` is driven over a real-socket
+``StubMcpServer``, so the script's own session handshake is a wire fact.
 """
 
 from __future__ import annotations
@@ -17,16 +18,18 @@ import json
 import re
 import sqlite3
 import uuid
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
-import httpx
 import pytest
 import pytest_asyncio
 from _fm_helpers import load_script_module
 from pydantic import ValidationError
+from shared.mcp_session import MCP_PROTOCOL_VERSION, McpCallError, McpFailureKind
 from shared.project_layout import tasks_db
 from shared.task_metadata import RetryLedger, parse_metadata
+from shared.testing_mcp_stub import StubMcpServer
 from shared.toolcall_markup import strip_markup_override
 
 from fused_memory.backends.sqlite_task_backend import SqliteTaskBackend
@@ -41,6 +44,9 @@ NestingPlan = _mod.NestingPlan
 nest_counters = _mod.nest_counters
 build_update_payload = _mod.build_update_payload
 run = _mod.run
+main = _mod.main
+
+pytestmark = pytest.mark.medium
 
 FAILURES = 'consecutive_infra_resume_failures'
 ITERATION = 'last_infra_resume_iteration_count'
@@ -165,7 +171,7 @@ class BackendToolClient:
     def tool_names(self) -> list[str]:
         return [name for name, _ in self.calls]
 
-    async def call_tool(self, name: str, arguments: dict) -> dict:
+    async def call_tool(self, name: str, arguments: dict, *, timeout: float | None = None) -> dict:
         self.calls.append((name, copy.deepcopy(arguments)))
         handlers = {
             'find_tasks_by_metadata': self.find_tasks_by_metadata,
@@ -231,7 +237,7 @@ class RaisingWriteClient(BackendToolClient):
         self.refused_id = refused_id
         self.error = error
 
-    async def call_tool(self, name: str, arguments: dict) -> dict:
+    async def call_tool(self, name: str, arguments: dict, *, timeout: float | None = None) -> dict:
         if name == 'update_task' and arguments['id'] == self.refused_id:
             raise self.error
         return await super().call_tool(name, arguments)
@@ -245,11 +251,25 @@ class RaisingReadBackClient(BackendToolClient):
         self.task_id = task_id
         self.error = error
 
-    async def call_tool(self, name: str, arguments: dict) -> dict:
+    async def call_tool(self, name: str, arguments: dict, *, timeout: float | None = None) -> dict:
         written = ('update_task', self.task_id) in [(n, a.get('id')) for n, a in self.calls]
         if name == 'get_task' and arguments['id'] == self.task_id and written:
             raise self.error
         return await super().call_tool(name, arguments)
+
+
+class ErrorReplyReadBackClient(BackendToolClient):
+    """Writes one task, then answers that write's read-back with an error reply."""
+
+    def __init__(self, backend: SqliteTaskBackend, task_id: str):
+        super().__init__(backend)
+        self.task_id = task_id
+
+    async def get_task(self, arguments: dict) -> dict:
+        written = ('update_task', self.task_id) in [(n, a.get('id')) for n, a in self.calls]
+        if arguments['id'] == self.task_id and written:
+            return {'error': 'store unavailable', 'error_type': 'TaskBackendUnavailable'}
+        return await super().get_task(arguments)
 
 
 class SilentlyDroppedWriteClient(BackendToolClient):
@@ -511,25 +531,39 @@ async def test_write_that_did_not_land_fails_the_read_back_naming_the_backup(
     assert str(backup_path) in captured.out + captured.err
 
 
+#: The kinds that mean the server answered and refused, so nothing was written.
+REFUSED_KINDS = [McpFailureKind.TOOL_ERROR, McpFailureKind.JSON_RPC_ERROR]
+#: Every other kind: no readable answer came back, so the write may have landed.
+UNCERTAIN_KINDS = [
+    McpFailureKind.TRANSPORT,
+    McpFailureKind.HTTP_STATUS,
+    McpFailureKind.UNDECODABLE,
+    McpFailureKind.REPLY_SHAPE,
+]
+
+
 @pytest.mark.asyncio
+@pytest.mark.parametrize('kind', REFUSED_KINDS)
 async def test_raised_write_is_a_problem_and_the_rest_still_migrate(
-    backend, root, seeded, tmp_path, capsys,
+    backend, root, seeded, tmp_path, capsys, kind,
 ):
-    error = RuntimeError('update_task failed: mcp_markup_unrepairable')
+    error = McpCallError(kind, 'MCP tool update_task reply refused: mcp_markup_unrepairable')
     client = RaisingWriteClient(backend, seeded['both'], error)
 
     assert await run(client, [root], apply=True, backup_path=tmp_path / 'backup.json') != 0
 
     assert FAILURES in await _stored(backend, root, seeded['both'])
     await _assert_migrated(backend, root, seeded['conflicting'])
-    assert f"#{seeded['both']}: update_task raised" in capsys.readouterr().err
+    assert f"#{seeded['both']}: update_task raised, nothing written" in capsys.readouterr().err
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('kind', UNCERTAIN_KINDS)
 async def test_write_lost_in_transport_may_have_landed_and_names_the_backup(
-    backend, root, seeded, tmp_path, capsys,
+    backend, root, seeded, tmp_path, capsys, kind,
 ):
-    client = RaisingWriteClient(backend, seeded['both'], httpx.ReadTimeout('timed out'))
+    error = McpCallError(kind, 'MCP tools/call failed after 1 attempts: ReadTimeout: timed out')
+    client = RaisingWriteClient(backend, seeded['both'], error)
     backup_path = tmp_path / 'backup.json'
 
     assert await run(client, [root], apply=True, backup_path=backup_path) != 0
@@ -544,7 +578,10 @@ async def test_write_lost_in_transport_may_have_landed_and_names_the_backup(
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     'error',
-    [RuntimeError('get_task failed: isError'), httpx.ConnectError('connection refused')],
+    [
+        McpCallError(McpFailureKind.TOOL_ERROR, 'MCP tool get_task reply refused (IS_ERROR): boom'),
+        McpCallError(McpFailureKind.TRANSPORT, 'MCP tools/call failed after 1 attempts: ConnectError: refused'),
+    ],
     ids=['error-reply', 'transport'],
 )
 async def test_raised_read_back_is_a_problem_naming_the_backup_and_the_rest_still_migrate(
@@ -559,6 +596,22 @@ async def test_raised_read_back_is_a_problem_naming_the_backup_and_the_rest_stil
     await _assert_migrated(backend, root, seeded['conflicting'])
     err = capsys.readouterr().err
     assert f"#{seeded['both']}: read-back failed" in err
+    assert str(backup_path) in err
+
+
+@pytest.mark.asyncio
+async def test_an_error_reply_to_the_read_back_is_a_problem_naming_the_backup(
+    backend, root, seeded, tmp_path, capsys,
+):
+    client = ErrorReplyReadBackClient(backend, seeded['both'])
+    backup_path = tmp_path / 'backup.json'
+
+    assert await run(client, [root], apply=True, backup_path=backup_path) != 0
+
+    await _assert_migrated(backend, root, seeded['conflicting'])
+    err = capsys.readouterr().err
+    assert f"#{seeded['both']}: read-back failed" in err
+    assert 'TaskBackendUnavailable' in err
     assert str(backup_path) in err
 
 
@@ -582,3 +635,24 @@ async def test_null_counter_row_migrates_through_an_enforcing_store(
         'done_provenance': DONE_PROVENANCE, 'retry_ledger': {ITERATION: 6},
     }
     assert f'dropped={[FAILURES]}' in capsys.readouterr().out
+
+
+def _empty_store(name: str, arguments: Mapping[str, Any]) -> Mapping[str, Any]:
+    """A task store holding no target: every metadata lookup answers an empty last page."""
+    if name != 'find_tasks_by_metadata':
+        raise AssertionError(f'unexpected tool call: {name}')
+    return {'results': [], 'pagination': {'has_more': False, 'returned': 0}}
+
+
+def test_main_handshakes_with_the_shared_protocol_under_its_own_name(capsys):
+    with StubMcpServer(stateful=False, tools=_empty_store) as server:
+        code = main(['--project-root', '/r', '--server-url', server.url])
+        initializes = [r.body for r in server.requests if isinstance(r.body, dict) and r.body.get('method') == 'initialize']
+        looked_up = [arguments['key'] for arguments in server.tool_call_arguments('find_tasks_by_metadata')]
+
+    assert code == 0
+    assert len(initializes) == 1
+    assert initializes[0]['params']['protocolVersion'] == MCP_PROTOCOL_VERSION
+    assert initializes[0]['params']['clientInfo']['name'] == 'nest-legacy-retry-ledger-counters'
+    assert looked_up == list(COUNTER_KEYS)
+    assert '0 target(s) across 1 root(s)' in capsys.readouterr().out

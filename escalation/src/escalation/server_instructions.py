@@ -23,14 +23,4 @@ that owns a tool, and a name on one server says nothing about another.
 This server has no `get_task` or `get_tasks`: task records live on fused-memory \
 — read one with `mcp__fused-memory__get_task`, list them with \
 `mcp__fused-memory__get_tasks`.
-
-Escalation reads on this server:
-- `mcp__escalation__get_escalation` — one full record, by escalation id.
-- `mcp__escalation__get_pending_escalations` — the pending queue.
-- `mcp__escalation__get_task_escalations` and \
-`mcp__escalation__get_task_escalation_history` — every escalation ever filed \
-for one task, archive included.
-- `mcp__escalation__get_task_runtime_state` — the orchestrator's live runtime \
-snapshot of in-flight tasks (empty when no orchestrator is attached); not a \
-task-record read.
 """

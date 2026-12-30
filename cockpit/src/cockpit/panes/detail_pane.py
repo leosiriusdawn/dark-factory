@@ -22,8 +22,8 @@ from collections.abc import Sequence
 from datetime import datetime
 from pathlib import Path
 
-from orchestrator.decision_registry import DecisionRecord
-from orchestrator.session_records import SessionRecord
+from shared.session.decisions import DecisionRecord
+from shared.session.records import SessionRecord
 from textual.widgets import Static
 
 from cockpit.panes.placeholders import ABSENT_PLACEHOLDER

@@ -53,6 +53,7 @@ from pathlib import Path
 from typing import Protocol
 
 try:
+    import _checkout as _checkout
     import orchestrator_projects
     import yaml
     from dashboard.config import DashboardConfig
@@ -494,9 +495,10 @@ def _shortfall_arguments(result: SweepResult, now: datetime.datetime) -> dict[st
         'detail': _bounded(result.shortfall, now),
         'suggested_action': (
             'Check that $REPO/.env exists and still defines the secret-bearing variables, and that the '
-            'orchestrator unit files are readable and name each project. A missing transcript archive '
-            'means its project archives somewhere other than the default root, or has not yet archived '
-            'its first transcript; the latter clears itself once one is archived.'
+            'orchestrator unit files are readable and name each project. Each orchestrator creates its '
+            'transcript archive when it starts, so a missing one means its project archives somewhere '
+            'other than the default root (a transcript_archive.root override), or its orchestrator has '
+            'not started since it was onboarded or last deployed; restart it.'
         ),
         'evidence': [{'observation': summary, 'measured_at': now.isoformat(), 'ref': SHORTFALL_TASK_ID}],
     }

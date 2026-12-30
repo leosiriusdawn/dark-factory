@@ -810,9 +810,8 @@ def test_a_missing_shared_import_is_exit_two_and_never_exit_one(tmp_path: Path):
     The run uses a checkout-shaped copy: the script, ``source_measures.py`` (its
     one sibling import) and the ``_checkout.py`` that imports, under
     ``tmp_path/scripts``, with the root pyproject.toml at ``tmp_path``. No member
-    ``src/`` exists in the copy, so ``_checkout`` binds nothing and the
-    ``<copy>/shared/src`` the script inserts is absent too; the import that fails
-    is yaml's or shared's. ``-S`` hides the editable install, which an emptied
+    ``src/`` exists in the copy, so ``_checkout`` binds nothing; the import that
+    fails is yaml's or shared's. ``-S`` hides the editable install, which an emptied
     ``PYTHONPATH`` alone cannot.
     """
     scripts_dir = tmp_path / 'scripts'

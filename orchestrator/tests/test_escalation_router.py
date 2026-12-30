@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING
 
 import pytest
 from _curator_fake import FakeCurator
+from _submit_callers import record_submit_callers
 from escalation.amendments import amendment_room
 from escalation.disposition import (
     Addressed,
@@ -99,9 +100,6 @@ def _record(
 class TestRouterOwns:
     def test_enabled_info_l0_is_owned(self):
         assert router_owns(_record(), enabled=True)
-
-    def test_padded_upper_case_info_counts_as_info(self):
-        assert router_owns(_record(severity=' INFO '), enabled=True)
 
     @pytest.mark.parametrize('severity', ['blocking', 'critical'])
     def test_non_info_l0_is_not_owned(self, severity):
@@ -325,6 +323,38 @@ def _dispositions(events: EventStore) -> list[dict]:
 
 def _router_l1s(queue: EscalationQueue, task_id: str) -> list[Escalation]:
     return queue.get_by_task(task_id, status='pending', level=1, agent_role=AGGREGATE_ROLE)
+
+
+def _withdrawn_l1s(queue: EscalationQueue, task_id: str) -> list[Escalation]:
+    """The router's L1s under *task_id* that the router itself resolved."""
+    return [
+        esc for esc in queue.get_by_task(task_id, level=1, agent_role=AGGREGATE_ROLE)
+        if esc.status != 'pending' and esc.resolved_by == ROUTER_ID
+    ]
+
+
+class _UnconfirmedL1Queue(EscalationQueue):
+    """A real queue whose re-read cannot see an L1 it just accepted.
+
+    ``get`` answers ``None`` for every id in ``unconfirmed``, so the filing
+    door's post-write re-read reports the write ``Unpersisted``; a test
+    clears ``unconfirmed`` to read the record back.
+    """
+
+    def __init__(self, *args, **kwargs) -> None:
+        super().__init__(*args, **kwargs)
+        self.unconfirmed: list[str] = []
+
+    def submit(self, escalation, *args, **kwargs):
+        result = super().submit(escalation, *args, **kwargs)
+        if escalation.level == 1:
+            self.unconfirmed.append(escalation.id)
+        return result
+
+    def get(self, escalation_id):
+        if escalation_id in self.unconfirmed:
+            return None
+        return super().get(escalation_id)
 
 
 def _break_resolve(
@@ -556,6 +586,43 @@ class TestApplyPromotes:
         assert _current(queue, record.id).resolved_by == 'claude-task-42-steward'
 
     @pytest.mark.asyncio
+    async def test_a_record_closed_before_its_dismissal_withdraws_its_l1(
+        self, queue, ports, monkeypatch,
+    ):
+        record = _seed(queue)
+        # The steward races the note's own dismissal only: the router's
+        # withdrawal of its L1 also resolves as ROUTER_ID, and that write
+        # must land as the router's.
+        real_resolve = queue.resolve
+
+        def steward_wins_the_note(escalation_id, *args, **kwargs):
+            if escalation_id == record.id and kwargs.get('resolved_by') == ROUTER_ID:
+                real_resolve(escalation_id, 'steward fixed it', resolved_by='claude-task-42-steward')
+            return real_resolve(escalation_id, *args, **kwargs)
+
+        monkeypatch.setattr(queue, 'resolve', steward_wins_the_note)
+        applied = await apply(PromoteWithHint(PromoteReason.CONVERSION_CAP), record, ports, CONTEXT)
+
+        assert applied.outcome is Outcome.ALREADY_TERMINAL
+        assert _router_l1s(queue, '42') == []
+        assert _current(queue, record.id).resolved_by == 'claude-task-42-steward'
+        (withdrawn,) = _withdrawn_l1s(queue, '42')
+        assert (withdrawn.status, withdrawn.resolution_class) == ('resolved', 'benign')
+
+    @pytest.mark.asyncio
+    async def test_a_promotion_is_written_only_by_the_filing_door(
+        self, queue, ports, monkeypatch,
+    ):
+        """PRD boundary row 20: the fallback L1 is submitted by ``escalation.filing``."""
+        record = _seed(queue)
+        callers = record_submit_callers(monkeypatch)
+
+        applied = await apply(PromoteWithHint(PromoteReason.CONVERSION_CAP), record, ports, CONTEXT)
+
+        assert applied.outcome is Outcome.PROMOTED
+        assert callers == ['escalation.filing']
+
+    @pytest.mark.asyncio
     async def test_an_empty_detail_starts_the_l1_with_the_summary(self, queue, ports):
         record = _seed(queue, detail='', summary='just a summary line')
         await apply(PromoteWithHint(PromoteReason.CONVERSION_CAP), record, ports, CONTEXT)
@@ -595,11 +662,54 @@ class TestApplyNeverRaises:
             assert applied.outcome is Outcome.ROUTER_ERROR
 
         assert _router_l1s(queue, '42') == []
+        withdrawn = _withdrawn_l1s(queue, '42')
+        assert len(withdrawn) == 2, 'one router_error L1 per pass, each withdrawn'
         assert _current(queue, record.id).status == 'pending'
         assert [row['data']['class'] for row in _dispositions(events)] == ['router-error'] * 2
 
     @pytest.mark.asyncio
-    async def test_a_dismissed_note_whose_l1_cannot_be_filed_is_logged_whole(
+    async def test_a_failed_promotion_dismissal_is_not_promoted_again_in_the_same_pass(
+        self, queue, events, ports, curator, monkeypatch,
+    ):
+        """``_promote``'s own failed dismissal answers ROUTER_ERROR; ``_recover`` is not entered."""
+        curator.fail_submits()
+        record = _seed(queue)
+        _break_resolve(queue, record.id, monkeypatch)
+
+        for _pass in range(2):
+            applied = await apply(_convert(record), _current(queue, record.id), ports, CONTEXT)
+            assert applied.outcome is Outcome.ROUTER_ERROR
+
+        assert _router_l1s(queue, '42') == []
+        assert len(_withdrawn_l1s(queue, '42')) == 2, 'one fallback L1 per pass, not two'
+        assert _current(queue, record.id).status == 'pending'
+        assert [row['data']['class'] for row in _dispositions(events)] == ['router-error'] * 2
+
+    @pytest.mark.asyncio
+    async def test_an_unconfirmed_l1_is_withdrawn_and_the_note_stays_pending(
+        self, tmp_path, events, curator, caplog,
+    ):
+        queue = _UnconfirmedL1Queue(tmp_path / 'blind-escalations')
+        ports = RouterPorts(queue, events, curator, '/srv/project', FILER_RUN_ID)
+        record = _seed(queue)
+        with caplog.at_level(logging.ERROR, logger='orchestrator.escalation_router'):
+            applied = await apply(PromoteWithHint(PromoteReason.CONVERSION_CAP), record, ports, CONTEXT)
+
+        assert applied.outcome is Outcome.ROUTER_ERROR
+        assert _current(queue, record.id).status == 'pending'
+        (withdrawn,) = queue.unconfirmed
+        queue.unconfirmed.clear()
+        stored = _current(queue, withdrawn)
+        assert (stored.status, stored.resolution_class, stored.resolved_by) == (
+            'resolved', 'benign', ROUTER_ID,
+        )
+        errors = [r.getMessage() for r in caplog.records if r.levelno >= logging.ERROR]
+        assert any(record.id in m and 'not confirmed' in m for m in errors)
+        (row,) = _dispositions(events)
+        assert row['data']['class'] == 'router-error'
+
+    @pytest.mark.asyncio
+    async def test_a_note_whose_l1_cannot_be_filed_stays_pending(
         self, queue, events, ports, monkeypatch, caplog,
     ):
         record = _seed(queue, detail='The only copy of this finding.')
@@ -612,9 +722,11 @@ class TestApplyNeverRaises:
             applied = await apply(PromoteWithHint(PromoteReason.CONVERSION_CAP), record, ports, CONTEXT)
 
         assert applied.outcome is Outcome.ROUTER_ERROR
-        assert _current(queue, record.id).status == 'dismissed'
+        stored = _current(queue, record.id)
+        assert stored.status == 'pending'
+        assert stored.detail == 'The only copy of this finding.'
         errors = [r.getMessage() for r in caplog.records if r.levelno >= logging.ERROR]
-        assert any(record.id in m and 'The only copy of this finding.' in m for m in errors)
+        assert any(record.id in m for m in errors)
         (row,) = _dispositions(events)
         assert row['data']['class'] == 'router-error'
 
@@ -696,7 +808,7 @@ class TestSweepRoute:
         records = [_seed(queue) for _ in range(5)]
         sweep = _sweep(ports, max_conversions=2)
         await _route_all(sweep, records)
-        sweep.close()
+        await sweep.close()
 
         assert len(curator.calls_named('submit_task')) == 2
         overflow_ids = [r.id for r in records[2:]]
@@ -754,7 +866,7 @@ class TestSweepStatusInfoAggregates:
         skewed = self._mechanical(queue, SKEW, 2)
         sweep = _sweep(ports)
         await _route_all(sweep, starved + skewed)
-        sweep.close()
+        await sweep.close()
 
         assert curator.calls == []
         for record in starved + skewed:
@@ -770,7 +882,7 @@ class TestSweepStatusInfoAggregates:
     async def test_a_later_sweep_amends_the_still_open_aggregate(self, queue, ports):
         first = _sweep(ports)
         await _route_all(first, self._mechanical(queue, STARVATION, 2))
-        first.close()
+        await first.close()
         (aggregate,) = _aggregates(queue, status_info_sentinel(STARVATION))
         queue.submit(Escalation(
             id=queue.make_id('l2'), task_id='l2', agent_role='escalation-watcher-auto',
@@ -781,7 +893,7 @@ class TestSweepStatusInfoAggregates:
         later = [_seed(queue, task_id='600', agent_role=STARVATION, category='infra_issue')]
         second = _sweep(ports)
         await _route_all(second, later)
-        second.close()
+        await second.close()
 
         (still,) = _aggregates(queue, status_info_sentinel(STARVATION))
         assert still.id == aggregate.id
@@ -793,13 +905,13 @@ class TestSweepStatusInfoAggregates:
     async def test_once_the_aggregate_is_resolved_the_next_sweep_files_a_fresh_one(self, queue, ports):
         first = _sweep(ports)
         await _route_all(first, self._mechanical(queue, STARVATION, 1))
-        first.close()
+        await first.close()
         (old,) = _aggregates(queue, status_info_sentinel(STARVATION))
         queue.resolve(old.id, 'digest read', resolved_by='escalation-watcher-auto')
 
         second = _sweep(ports)
         await _route_all(second, [_seed(queue, task_id='700', agent_role=STARVATION, category='infra_issue')])
-        second.close()
+        await second.close()
         (fresh,) = _aggregates(queue, status_info_sentinel(STARVATION))
         assert fresh.id != old.id
 
@@ -811,7 +923,7 @@ class TestSweepStatusInfoAggregates:
         _break_resolve(queue, failing.id, monkeypatch, times=1)
         sweep = _sweep(ports)
         await _route_all(sweep, [failing, closing])
-        sweep.close()
+        await sweep.close()
 
         (aggregate,) = _aggregates(queue, status_info_sentinel(STARVATION))
         assert closing.id in aggregate.detail
@@ -823,7 +935,7 @@ class TestSweepStatusInfoAggregates:
     ):
         first = _sweep(ports)
         await _route_all(first, self._mechanical(queue, STARVATION, 1))
-        first.close()
+        await first.close()
         (old,) = _aggregates(queue, status_info_sentinel(STARVATION))
         real_amend = queue.amend
 
@@ -835,7 +947,7 @@ class TestSweepStatusInfoAggregates:
         later = _seed(queue, task_id='650', agent_role=STARVATION, category='infra_issue')
         second = _sweep(ports)
         await _route_all(second, [later])
-        second.close()
+        await second.close()
 
         (fresh,) = _aggregates(queue, status_info_sentinel(STARVATION))
         assert fresh.id != old.id
@@ -849,7 +961,7 @@ class TestSweepStatusInfoAggregates:
             record = _seed(queue, task_id=str(task_id), agent_role=STARVATION, category='infra_issue')
             sweep = _sweep(ports)
             await _route_all(sweep, [record])
-            sweep.close()
+            await sweep.close()
             return record
 
         await one_pass(800)
@@ -868,8 +980,27 @@ class TestSweepStatusInfoAggregates:
         assert later.id in _current(queue, fresh.id).amendments[-1]['detail']
         assert _current(queue, full.id).amendments_truncated == 0
 
-    def test_a_sweep_that_routed_nothing_files_nothing(self, queue, ports):
-        _sweep(ports).close()
+    @pytest.mark.asyncio
+    async def test_both_aggregates_are_written_only_by_the_filing_door(
+        self, queue, ports, monkeypatch,
+    ):
+        """PRD boundary row 20: a sweep's fresh aggregates are submitted by ``escalation.filing``."""
+        starved = self._mechanical(queue, STARVATION, 2)
+        capped = [_seed(queue) for _ in range(2)]
+        sweep = _sweep(ports, max_conversions=0)
+        await _route_all(sweep, starved + capped)
+        callers = record_submit_callers(monkeypatch)
+
+        await sweep.close()
+
+        assert callers == ['escalation.filing', 'escalation.filing']
+        (aggregate,) = _aggregates(queue, status_info_sentinel(STARVATION))
+        assert aggregate.task_id == status_info_sentinel(STARVATION)
+        assert len(_aggregates(queue, OVERFLOW_SENTINEL)) == 1
+
+    @pytest.mark.asyncio
+    async def test_a_sweep_that_routed_nothing_files_nothing(self, queue, ports):
+        await _sweep(ports).close()
         assert queue.get_pending() == []
 
 

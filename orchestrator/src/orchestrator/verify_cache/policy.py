@@ -90,15 +90,18 @@ def decide(
 class LegResult:
     """What one leg's run says about recording its green. Built from a CheckRun
     and its VerifyResult: ``flake_suppressed`` is ``flake_suppression is not
-    None``, and ``collected`` is the number of items pytest selected to run."""
+    None``. ``reported_tests`` is how many tests the leg's report counted and
+    ``selected_tests`` how many its runner selected: for a pytest leg its junit
+    report's testcases and pytest's own tally, for an attesting leg its
+    attestation (verify_cache/attested_counts.py)."""
 
     leg: Leg
     rc: int
     timed_out: bool
     trivial: bool
     flake_suppressed: bool
-    junit_tests: int | None
-    collected: int | None
+    reported_tests: int | None
+    selected_tests: int | None
     never_cache: bool
 
 
@@ -124,7 +127,7 @@ def admissible(modes: VerifyCacheConfig, role: VerifyRole, leg: LegResult) -> Ad
         return Admission(False, refusal)
     checked = 'rc 0, not timed out, not trivial, no suppressed flake'
     if leg.leg is Leg.TEST:
-        checked += f', junit reported {leg.junit_tests} of {leg.collected} collected tests'
+        checked += f', reported {leg.reported_tests} of {leg.selected_tests} selected tests'
     return Admission(True, f'clean green {leg.leg} leg: {checked}')
 
 
@@ -171,8 +174,8 @@ def _refusal(mode: CacheMode, role: VerifyRole, leg: LegResult) -> str | None:
         return 'a flake was suppressed in this verify'
     if leg.leg is not Leg.TEST:
         return None
-    if leg.junit_tests is None or leg.collected is None:
-        return f'test counts unknown: junit_tests={leg.junit_tests} collected={leg.collected}'
-    if leg.junit_tests != leg.collected:
-        return f'junit reported {leg.junit_tests} tests but {leg.collected} were collected'
+    if leg.reported_tests is None or leg.selected_tests is None:
+        return f'test counts unknown: reported_tests={leg.reported_tests} selected_tests={leg.selected_tests}'
+    if leg.reported_tests != leg.selected_tests:
+        return f'the leg reported {leg.reported_tests} tests but selected {leg.selected_tests}'
     return None

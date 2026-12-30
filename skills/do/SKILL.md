@@ -1,4 +1,5 @@
 ---
+name: do
 description: "Hand the direction just agreed in this conversation off to a fresh context for autonomous execution. ONLY runs when the user explicitly types /do — never auto-invoke it. Enters plan mode, distills the whole preceding discussion into a self-contained plan, and appends the user's fixed execution protocol (implement in a worktree → /merge-queue → /reflect) so the plan runs end-to-end after 'Clear Context and Follow Plan'."
 argument-hint: "[what to do — omit to use the direction just agreed in this conversation]"
 model: opus

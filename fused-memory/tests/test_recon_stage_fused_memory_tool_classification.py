@@ -151,6 +151,13 @@ def test_commit_planning_is_kept_by_stage2_and_denied_in_stage1_and_stage3():
     assert tool in STAGE3_DISALLOWED
 
 
+def test_refile_task_is_denied_in_every_stage():
+    """No recon stage moves a task between projects: refile_task is the operator's (task 3124)."""
+    tool = f'{FUSED_MEMORY_TOOL_PREFIX}refile_task'
+    for stage_name, stage_list in _STAGE_LISTS.items():
+        assert tool in stage_list, f'{stage_name} must deny {tool}'
+
+
 def test_defect_record_writers_are_denied_in_every_stage():
     """No recon stage writes defect records (plans/defect-tests-prd.md decision 7)."""
     for tool in (

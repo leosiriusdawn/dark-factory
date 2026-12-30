@@ -7,7 +7,7 @@ import dataclasses
 import pytest
 from shared.task_text_fingerprint import TaskTextDrift, task_text_fingerprint
 
-from orchestrator.artifacts import PLAN_TASK_TEXT_FP_KEY
+from orchestrator.artifacts import PLAN_TASK_TEXT_FP_KEY, Plan
 from orchestrator.plan_text_drift import (
     PlanTextDriftFinding,
     PlanTextDriftSite,
@@ -24,11 +24,11 @@ def _task(description: str = _DESCRIPTION, details: str = _DETAILS) -> dict:
     return {'id': 7119, 'description': description, 'details': details}
 
 
-def _plan(**lifecycle: object) -> dict:
-    return {'task_id': '7119', 'steps': [], **lifecycle}
+def _plan(**lifecycle: object) -> Plan:
+    return Plan.from_json({'task_id': '7119', 'steps': [], **lifecycle})
 
 
-def _stamped_plan(stamp: object = _STAMP, **lifecycle: object) -> dict:
+def _stamped_plan(stamp: object = _STAMP, **lifecycle: object) -> Plan:
     return _plan(**{PLAN_TASK_TEXT_FP_KEY: stamp}, **lifecycle)
 
 

@@ -7,16 +7,12 @@ import contextvars
 import enum
 import logging
 import os
-import sys
 import traceback
 from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass
-from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-if (_SHARED_SRC := str(Path(__file__).resolve().parents[2] / "shared" / "src")) not in sys.path:
-    sys.path.insert(0, _SHARED_SRC)
-
+import _checkout as _checkout
 from shared.mcp_session import SyncMcpSession
 
 if TYPE_CHECKING:

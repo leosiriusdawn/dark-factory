@@ -70,28 +70,34 @@ class VerifyCommand:
             verify_cache=mc.verify_cache,
         )
 
+    @classmethod
+    def from_config_globals(cls, config: OrchestratorConfig) -> VerifyCommand:
+        """*config*'s three global commands; all three empty is an explicit 'none' that clears a host's when applied."""
+        return cls(
+            prefix='',
+            test_command=config.test_command,
+            lint_command=config.lint_command,
+            type_check_command=config.type_check_command,
+        )
+
 
 def global_verify_command_for(
     config: OrchestratorConfig,
     verify_commands: Sequence[VerifyCommand],
 ) -> VerifyCommand | None:
-    """The dispatching side's global full-gate commands, for a zero-module spec.
+    """The TASK spec's global full-gate commands: set only for a zero-module spec with a global command.
 
     INV-1, task 2883: a spec with no verify_commands would otherwise leave the
     consuming host to fall back to its OWN (possibly stale) config globals.
-    Shipped only when the scope resolves to zero modules AND a global command
-    exists; non-empty verify_commands drive the gate, so this is None.
+    This is the task spec's narrower rule; the merge spec ships
+    VerifyCommand.from_config_globals unconditionally (task 7467).
     """
     if verify_commands:
         return None
-    if not (config.test_command or config.lint_command or config.type_check_command):
+    command = VerifyCommand.from_config_globals(config)
+    if not (command.test_command or command.lint_command or command.type_check_command):
         return None
-    return VerifyCommand(
-        prefix='',
-        test_command=config.test_command,
-        lint_command=config.lint_command,
-        type_check_command=config.type_check_command,
-    )
+    return command
 
 
 def module_config_from_command(
@@ -138,8 +144,11 @@ def apply_spec_to_host_config(
       spec can know).  Unconditional: an empty spec env leaves every host key.
       It is the rule ``verify.py::_resolve_verify_env`` already applies per
       module, made uniform for the zero-module path.
-    - global commands (INV-1, task 2883): overwrite the host's
-      test/lint/type_check_command only when *global_verify_command* is set.
+    - global commands (INV-1, task 2883; task 7467): a set
+      *global_verify_command* overwrites all three of the host's
+      test/lint/type_check_command verbatim, so an all-empty one clears them.
+      None keeps the host's own; that is what a pre-7467 merge spec, or a task
+      spec with modules, decodes to.
     - module registry (task 4536): exactly *module_configs*, ``{}`` included,
       so ``module_configs_or_empty`` and the module list a caller passes on
       cannot disagree and the host's own discovery walk never decides.

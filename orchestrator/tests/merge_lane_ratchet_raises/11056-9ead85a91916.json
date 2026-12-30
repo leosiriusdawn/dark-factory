@@ -1,0 +1,24 @@
+{
+  "task_id": "11056",
+  "reason": "writer-owned decoders for the \u03b5 readout: read_merge_observation, ChainBuild, TestedTree.own_members",
+  "measures": [
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/observation.py",
+      "baseline": 45,
+      "current": 53
+    },
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/tested_tree.py",
+      "baseline": 34,
+      "current": 36
+    },
+    {
+      "measure": "total:cognitive",
+      "key": "<cluster>",
+      "baseline": 6452,
+      "current": 6462
+    }
+  ]
+}

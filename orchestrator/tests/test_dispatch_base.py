@@ -20,6 +20,7 @@ from _dispatch_base_scene import (
     is_ancestor,
     make_repo,
 )
+from _skip_worktree_scene import MCP_FILE, flag_patched
 from _workflow_helpers import _make_git_ops
 
 from orchestrator.dispatch_base import (
@@ -217,6 +218,24 @@ class TestSettleBaseConflict:
         assert GREET_FILE in brief
         assert conflict.main_sha in brief
         assert '<<<<<<<' in brief
+
+    async def test_resolved_merge_over_a_flagged_file_main_changed(self, repo, git_ops):
+        # Task 14286: a lane's .mcp.json is patched per lane and flagged
+        # skip-worktree; git merge refused to update it once main changed it.
+        commit_file(repo, MCP_FILE, 'v1\n', 'main: add .mcp.json')
+        worktree = (await git_ops.create_worktree('42')).path
+        flag_patched(worktree, 'v1+lane\n')
+        await _conflicting_scene(repo, worktree)
+        commit_file(repo, MCP_FILE, 'v2\n', 'main: .mcp.json v2')
+        conflict = await find_base_conflict(git_ops, worktree)
+        assert conflict is not None
+        merger = RecordingMerger(_resolve_and_conclude(worktree), RESOLVED)
+
+        settlement = await self._settle(git_ops, worktree, conflict, merger)
+
+        assert settlement.settled is True, settlement.refusals
+        assert is_ancestor(worktree, conflict.main_sha, _head(worktree))
+        assert (worktree / MCP_FILE).read_text() == 'v2\n'
 
     async def test_declined_merge_is_aborted(self, repo, git_ops, worktree):
         conflict = await _conflict(repo, git_ops, worktree)

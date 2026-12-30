@@ -15,7 +15,13 @@ import pytest
 
 from shared.mcp_post import MCP_POST_HEADERS, decode_mcp_response_body
 from shared.mcp_session import McpCallError, McpFailureKind, SyncMcpSession
-from shared.testing_mcp_stub import RecordedRequest, StubAnswer, StubMcpServer, tool_reply_body
+from shared.testing_mcp_stub import (
+    RecordedRequest,
+    StubAnswer,
+    StubMcpServer,
+    tool_reply_body,
+    wrapped_tool_reply_body,
+)
 
 pytestmark = pytest.mark.medium
 
@@ -388,6 +394,20 @@ class TestToolsHandler:
         assert excinfo.value.kind is McpFailureKind.TOOL_ERROR
         assert "KeyError" in str(excinfo.value)
 
+    @pytest.mark.parametrize("answer", [[{"id": "esc-1"}], []], ids=["one-row", "empty"])
+    @pytest.mark.parametrize("stateful", [False, True], ids=["stateless", "stateful"])
+    def test_a_list_answer_is_the_payload_and_not_a_reply_dict(self, stateful, answer):
+        """A list is served as fastmcp serves a list-annotated tool, so the dict read refuses it."""
+        with (
+            StubMcpServer(stateful=stateful, tools=lambda name, arguments: answer) as server,
+            SyncMcpSession(server.url, client_name="stub-fidelity") as session,
+        ):
+            assert session.call_tool_payload("get_pending_escalations", {}) == answer
+            with pytest.raises(McpCallError) as excinfo:
+                session.call_tool("get_pending_escalations", {})
+
+        assert excinfo.value.kind is McpFailureKind.REPLY_SHAPE
+
 
 class TestListedTools:
     """``listed_tools=`` is what tools/list answers, as fused-memory lists its tools."""
@@ -430,3 +450,23 @@ class TestToolReplyBody:
 
     def test_the_request_id_defaults_to_one(self):
         assert tool_reply_body(PAYLOAD)["id"] == 1
+
+
+class TestWrappedToolReplyBody:
+    """``wrapped_tool_reply_body`` is the very body the stub serves for a non-object handler answer."""
+
+    @pytest.mark.parametrize("answer", [[{"id": "esc-1"}], []], ids=["one-row", "empty"])
+    def test_a_handlers_list_answer_is_the_body(self, answer):
+        with StubMcpServer(stateful=False, tools=lambda name, arguments: answer) as server:
+            resp = _post(server, TOOLS_CALL)
+        assert resp.json() == wrapped_tool_reply_body(answer, request_id=TOOLS_CALL["id"])
+
+    def test_the_stateful_sse_frame_carries_the_body(self):
+        answer = [{"id": "esc-1"}]
+        with StubMcpServer(stateful=True, tools=lambda name, arguments: answer) as server:
+            session_id = _open_session(server)
+            resp = _post(server, TOOLS_CALL, session_id=session_id)
+        assert decode_mcp_response_body(resp) == wrapped_tool_reply_body(answer, request_id=TOOLS_CALL["id"])
+
+    def test_the_request_id_defaults_to_one(self):
+        assert wrapped_tool_reply_body([])["id"] == 1

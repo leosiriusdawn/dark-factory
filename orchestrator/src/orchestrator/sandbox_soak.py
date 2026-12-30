@@ -26,6 +26,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from shared import project_layout
+from shared.task_statuses import TaskStatus
 
 from orchestrator.event_store import EventType
 
@@ -115,7 +116,7 @@ def _sandbox_attributable_blocks(task_status, sandbox_unavailable_task_ids, esca
             esc.get("category")
         ):
             errno_task_ids.add(str(tid))
-    blocked = {str(t) for t, status in task_status.items() if status == "blocked"}
+    blocked = {str(t) for t, status in task_status.items() if status == TaskStatus.BLOCKED}
     attributable = {t for t in blocked if t in unavailable or t in errno_task_ids}
     # Numeric ids sort numerically (5 before 10); non-numeric ids fall after.
     return sorted(
@@ -149,7 +150,7 @@ def evaluate_soak(
         SoakVerdict.
     """
     applied = {str(t) for t in sandbox_applied_task_ids}
-    done_count = sum(1 for t in applied if task_status.get(t) == "done")
+    done_count = sum(1 for t in applied if task_status.get(t) == TaskStatus.DONE)
 
     # Condition (c) — sandbox-attributable blocks (PRD Open Q2).
     attributable = _sandbox_attributable_blocks(

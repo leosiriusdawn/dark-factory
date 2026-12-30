@@ -58,17 +58,19 @@ SELFTEST_SH = Path(__file__).parent / "test_remove_lms_dropin.sh"
 # ---------------------------------------------------------------------------
 
 def _unit_dir() -> Path:
-    """Resolve the systemd --user unit dir EXACTLY as the .sh resolves it.
+    """The systemd --user unit dir, mirroring the .sh's UNIT_BASE line.
 
-    The .sh (and the script under test) both spell this
-    `${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user`.  `:-` treats an EMPTY
-    value as absent, so this checks truthiness rather than key membership --
-    otherwise an exported-but-empty XDG_CONFIG_HOME would resolve a relative
-    path under the CWD and probe a directory the .sh will never touch.
+    HOME and XDG_CONFIG_HOME are deliberately not read: the manager resolves
+    its unit search path from its own environment, and a test's HOME may be a
+    masked dir it never reads.  $XDG_RUNTIME_DIR/systemd/user is on that path.
     """
-    xdg = os.environ.get("XDG_CONFIG_HOME")
-    base = Path(xdg) if xdg else Path.home() / ".config"
-    return base / "systemd" / "user"
+    runtime = os.environ.get("XDG_RUNTIME_DIR")
+    if not runtime:
+        raise RuntimeError(
+            "XDG_RUNTIME_DIR is unset or empty -- the systemd --user manager reads "
+            "$XDG_RUNTIME_DIR/systemd/user, so the selftest has no unit dir to use"
+        )
+    return Path(runtime) / "systemd" / "user"
 
 
 def _systemd_user_manager_skip_reason() -> str | None:
@@ -88,7 +90,8 @@ def _systemd_user_manager_skip_reason() -> str | None:
        works.  Any non-zero rc, FileNotFoundError/OSError or timeout counts
        as unreachable -- a container with no DBUS_SESSION_BUS_ADDRESS or
        XDG_RUNTIME_DIR produces the first, a stripped image the others.
-    3. The unit dir must be genuinely WRITABLE, confirmed by creating and
+    3. The unit dir, $XDG_RUNTIME_DIR/systemd/user, must be resolvable and
+       genuinely WRITABLE, confirmed by creating and
        unlinking a real probe file rather than by trusting
        ``os.access(..., os.W_OK)``.  os.access reports the mode bits, not a
        sandbox/LSM denial -- and the observed failure in dark-factory task
@@ -126,7 +129,10 @@ def _systemd_user_manager_skip_reason() -> str | None:
             "which needs a live user manager.  Environment fact, not a defect"
         )
 
-    unit_dir = _unit_dir()
+    try:
+        unit_dir = _unit_dir()
+    except RuntimeError as exc:
+        return f"{exc}.  Environment fact, not a defect"
     try:
         unit_dir.mkdir(parents=True, exist_ok=True)
         # The probe name satisfies _is_prunable_selftest_residue on purpose,
@@ -149,11 +155,11 @@ def _systemd_user_manager_skip_reason() -> str | None:
         write_probe.unlink()
     except OSError as exc:
         return (
-            f"the systemd user unit directory {unit_dir} is not writable "
-            f"({exc}) -- the .sh must install its throwaway template there "
-            "because the --user manager resolves its unit search path from "
-            "its OWN environment, so the dir cannot be redirected to a tmp "
-            "path.  Environment fact (agent write-scope), not a defect"
+            f"the systemd user runtime unit directory {unit_dir} is not "
+            f"writable ({exc}) -- the .sh must install its throwaway template "
+            "there because the --user manager resolves its unit search path "
+            "from its OWN environment, so the dir cannot be redirected to a "
+            "tmp path.  Environment fact (agent write-scope), not a defect"
         )
 
     return None
@@ -172,8 +178,8 @@ def _skip_reason() -> str | None:
     ``scripts/tests/`` -- including ``--collect-only``, and including a ``-k``
     run that deselects every test in this file -- would spawn
     ``systemctl --user show`` with a 15s timeout AND mutate the operator's
-    real home, because precondition 3 above ``mkdir -p``s
-    ~/.config/systemd/user and writes a probe file inside it.  This repo's
+    real runtime dir, because precondition 3 above ``mkdir -p``s
+    $XDG_RUNTIME_DIR/systemd/user and writes a probe file inside it.  This repo's
     suite-wide isolation doctrine (df_pytest_isolation.py, whose four defences
     all exist to stop test runs touching live operator state) is squarely
     against that, and collection-time side effects are the worst version of it
@@ -224,7 +230,7 @@ def _require_systemd_user_manager() -> None:
 # GENERATES, and the literal the .sh happens to default to.  Changing
 # _SELFTEST_STEM moves _SELFTEST_PREFIX and _DEFAULT_TEMPLATE TOGETHER, so a
 # future rename cannot reap residue already stranded under the OLD stem in an
-# operator's live ~/.config/systemd/user -- the predicate would no longer
+# operator's live unit dir -- the predicate would no longer
 # recognise either the old prefix or the old default name.
 # test_default_template_constant_matches_the_shell_default only pins
 # _DEFAULT_TEMPLATE against the .sh's CURRENT literal; it says nothing about
@@ -241,8 +247,8 @@ def _unique_template() -> str:
     BOTH components are load-bearing:
 
     * ``os.getpid()`` disambiguates CONCURRENT pytest processes.  The fleet
-      runs ``max_concurrent_tasks: 48`` and all 48 share one $HOME, hence one
-      ~/.config/systemd/user.  Measured at plan time with the .sh's old
+      runs ``max_concurrent_tasks: 48`` and all 48 share one uid, hence one
+      $XDG_RUNTIME_DIR/systemd/user.  Measured at plan time with the .sh's old
       hardcoded ``lms-dropin-selftest@``: two concurrent runs BOTH fail
       deterministically, because case 4's ``rm -f "$UNIT"`` tears down the
       other run's fixture mid-test ("drop-in still present after refusal",
@@ -394,7 +400,7 @@ def test_skip_reason_gates_on_binary_manager_and_writable_unit_dir(
       (c) systemctl present and the manager reachable, but the unit dir
           cannot be written.  NOT hypothetical: agent write-scope in
           dark-factory task worktrees has been observed denying writes to
-          ~/.config/systemd/user ("install: cannot remove ...: Permission
+          the unit dir ("install: cannot remove ...: Permission
           denied") even for user-owned files.  Without this case the wrapper
           would ERROR rather than skip in such a sandbox -- the opposite of
           this module's "stay green in sandboxes and CI" contract.
@@ -415,7 +421,7 @@ def test_skip_reason_gates_on_binary_manager_and_writable_unit_dir(
 
     # (a) Binary absent -- gated even with a reachable manager and a
     # perfectly writable unit dir alongside it.
-    monkeypatch.setenv("XDG_CONFIG_HOME", str(writable_cfg))
+    monkeypatch.setenv("XDG_RUNTIME_DIR", str(writable_cfg))
     monkeypatch.setattr(subprocess, "run", _ok_probe)
     monkeypatch.setattr(shutil, "which", lambda *_a, **_k: None)
     reason = _systemd_user_manager_skip_reason()
@@ -464,13 +470,13 @@ def test_skip_reason_gates_on_binary_manager_and_writable_unit_dir(
     assert "user manager" in reason
 
     # (c) Binary present and manager reachable, but the unit dir is
-    # unwritable.  Rendered here by pointing XDG_CONFIG_HOME at a regular
+    # unwritable.  Rendered here by pointing XDG_RUNTIME_DIR at a regular
     # FILE, so "<file>/systemd/user" can never be created -- a denial that
     # holds for any uid, unlike a chmod, which root would sail straight
     # through and turn this case into a silent no-op.
     not_a_dir = tmp_path / "cfg-is-a-file"
     not_a_dir.write_text("")
-    monkeypatch.setenv("XDG_CONFIG_HOME", str(not_a_dir))
+    monkeypatch.setenv("XDG_RUNTIME_DIR", str(not_a_dir))
     monkeypatch.setattr(subprocess, "run", _ok_probe)
     reason = _systemd_user_manager_skip_reason()
     assert reason is not None
@@ -479,26 +485,22 @@ def test_skip_reason_gates_on_binary_manager_and_writable_unit_dir(
     # (d) All three satisfied: the guarded tests MUST run.  A guard that
     # never returns None would skip everywhere and re-create the very rot
     # this module exists to end.
-    monkeypatch.setenv("XDG_CONFIG_HOME", str(writable_cfg))
+    monkeypatch.setenv("XDG_RUNTIME_DIR", str(writable_cfg))
     reason = _systemd_user_manager_skip_reason()
     assert reason is None
 
 
-def test_skip_reason_falls_back_to_home_config_like_the_shell(
+def test_skip_reason_resolves_the_unit_dir_from_the_runtime_dir(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
-    """The unit dir must resolve EXACTLY as the .sh resolves it.
+    """The unit dir is $XDG_RUNTIME_DIR/systemd/user, as the .sh resolves it.
 
-    The .sh uses `${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user`, whose `:-`
-    treats an EMPTY value as absent.  A Python guard checking key membership
-    instead of truthiness would resolve `""/systemd/user` -> a relative path
-    under the CWD, probe a directory the .sh will never touch, and report the
-    wrong answer in both directions.  Pinned host-independently against a
-    tmp HOME.
+    HOME and XDG_CONFIG_HOME point at a regular file, so any unit dir resolved
+    through them could never be created and the guard would report it.
     """
-    fake_home = tmp_path / "home"
-    (fake_home / ".config").mkdir(parents=True)
+    not_a_dir = tmp_path / "not-a-dir"
+    not_a_dir.write_text("")
     monkeypatch.setattr(shutil, "which", lambda *_a, **_k: "/usr/bin/systemctl")
     monkeypatch.setattr(
         subprocess,
@@ -507,18 +509,25 @@ def test_skip_reason_falls_back_to_home_config_like_the_shell(
             args=["systemctl"], returncode=0, stdout="Version=255.4\n", stderr=""
         ),
     )
-    monkeypatch.setenv("HOME", str(fake_home))
+    monkeypatch.setenv("HOME", str(not_a_dir))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(not_a_dir))
 
-    # Empty XDG_CONFIG_HOME must fall back to $HOME/.config, exactly as `:-`
-    # does -- so the writable tmp HOME below is what gets probed, and the
-    # guard returns None.
-    monkeypatch.setenv("XDG_CONFIG_HOME", "")
-    assert _systemd_user_manager_skip_reason() is None
-    assert (fake_home / ".config" / "systemd" / "user").is_dir()
+    monkeypatch.delenv("XDG_RUNTIME_DIR", raising=False)
+    reason = _systemd_user_manager_skip_reason()
+    assert reason is not None
+    assert "XDG_RUNTIME_DIR" in reason
 
-    # And an UNSET XDG_CONFIG_HOME resolves the same way.
-    monkeypatch.delenv("XDG_CONFIG_HOME", raising=False)
+    monkeypatch.setenv("XDG_RUNTIME_DIR", "")
+    reason = _systemd_user_manager_skip_reason()
+    assert reason is not None
+    assert "XDG_RUNTIME_DIR" in reason
+
+    run = tmp_path / "run"
+    run.mkdir()
+    monkeypatch.setenv("XDG_RUNTIME_DIR", str(run))
     assert _systemd_user_manager_skip_reason() is None
+    assert (run / "systemd" / "user").is_dir()
+    assert _unit_dir() == run / "systemd" / "user"
 
 
 def test_importing_this_module_touches_no_unit_directory(tmp_path: Path) -> None:
@@ -530,7 +539,7 @@ def test_importing_this_module_touches_no_unit_directory(tmp_path: Path) -> None
     difference that matters to every OTHER suite: `pytest scripts/tests/`
     imports this module during collection, so a module-scope probe would spawn
     `systemctl --user show` with a 15s timeout and `mkdir -p` the operator's
-    real ~/.config/systemd/user on every run that merely COLLECTS this
+    real $XDG_RUNTIME_DIR/systemd/user on every run that merely COLLECTS this
     directory -- `--collect-only`, or a `-k` run that deselects everything
     here.  The repo's isolation doctrine (df_pytest_isolation.py) exists to
     stop exactly that.
@@ -538,7 +547,7 @@ def test_importing_this_module_touches_no_unit_directory(tmp_path: Path) -> None
     Imported in a SUBPROCESS because this module is already imported in the
     running interpreter: by the time any test executes, an import-time side
     effect has long since happened and is unobservable from here.  A fresh
-    interpreter with XDG_CONFIG_HOME and HOME redirected at tmp_path is the
+    interpreter with XDG_RUNTIME_DIR, XDG_CONFIG_HOME and HOME redirected at tmp_path is the
     only place the question can still be asked.
 
     Host-independent -- no systemd, no real unit dir, so this runs everywhere,
@@ -548,12 +557,14 @@ def test_importing_this_module_touches_no_unit_directory(tmp_path: Path) -> None
     cfg.mkdir()
     home = tmp_path / "home"
     home.mkdir()
+    run = tmp_path / "run"
+    run.mkdir()
 
     repo_root = Path(__file__).resolve().parents[2]
     env = os.environ.copy()
-    # Both, deliberately: XDG_CONFIG_HOME is what _unit_dir reads, and HOME is
-    # its `:-` fallback -- so a regression that ignored the first still lands
-    # in tmp_path rather than in the operator's real home.
+    # XDG_RUNTIME_DIR is what _unit_dir reads; HOME and XDG_CONFIG_HOME are
+    # redirected too, so a regression reading them still lands in tmp_path.
+    env["XDG_RUNTIME_DIR"] = str(run)
     env["XDG_CONFIG_HOME"] = str(cfg)
     env["HOME"] = str(home)
     env["PYTHONPATH"] = os.pathsep.join(
@@ -577,9 +588,13 @@ def test_importing_this_module_touches_no_unit_directory(tmp_path: Path) -> None
         "IMPORT time.  Compute it lazily (see _skip_reason): collection must not "
         "mkdir or write into the operator's real systemd unit directory."
     )
+    assert not (run / "systemd").exists(), (
+        f"importing this module created {run / 'systemd'} -- the skip probe ran at "
+        "IMPORT time.  See _skip_reason."
+    )
     assert not (home / ".config").exists(), (
         f"importing this module created {home / '.config'} -- the skip probe ran at "
-        "IMPORT time via the $HOME fallback.  See _skip_reason."
+        "IMPORT time via a $HOME read.  See _skip_reason."
     )
 
 
@@ -592,10 +607,10 @@ def test_unique_template_is_a_legal_distinct_systemd_template_name() -> None:
 
     Isolation between concurrent runs comes from the unit NAME and nothing
     else: the systemd --user manager resolves its unit search path from its
-    OWN environment, so pointing XDG_CONFIG_HOME at a tmp dir would give the
+    OWN environment, so pointing the unit dir at a tmp dir would give the
     fixture a directory the manager never reads.  The .sh must therefore keep
-    writing to the real ~/.config/systemd/user, and every property below is
-    what makes that safe under `max_concurrent_tasks: 48` sharing one $HOME.
+    writing to the real $XDG_RUNTIME_DIR/systemd/user, and every property below
+    is what makes that safe under `max_concurrent_tasks: 48` sharing one uid.
 
       (a) Trailing "@".  The .sh appends ".service" and builds its probe as
           "${TEMPLATE}probe.service"; a missing "@" silently yields a plain
@@ -855,7 +870,7 @@ def test_prune_reaps_bare_default_template_residue_but_only_when_stale(tmp_path:
     run is 5.2s against ``_STALE_AFTER_S = 3600.0`` (~690x).  This matters
     most on the one path where the sweep runs UNSERIALIZED:
     test_shell_selftest_passes calls ``_prune_stale_selftest_units`` BEFORE
-    entering ``_serialized_selftest_slot()``, so the freshness guard is the
+    entering ``_serialized_selftest_slot``, so the freshness guard is the
     ENTIRE protection there -- which is why this gets its own assertion
     rather than riding on test_prune_leaves_a_fresh_selftest_unit_alone,
     which covers only the unique-name arm.
@@ -894,7 +909,7 @@ def test_prune_never_touches_a_non_selftest_unit(tmp_path: Path) -> None:
     """(c) SAFETY -- a real unit is never swept up, at ANY age.
 
     This prune deletes files out of the operator's live
-    ~/.config/systemd/user.  `lms-arm@` is the actual unit the script under
+    $XDG_RUNTIME_DIR/systemd/user.  `lms-arm@` is the actual unit the script under
     test targets, and the dark-factory units below are the live fleet.  All
     are aged FAR beyond max_age_s -- age must be irrelevant for anything
     lacking the selftest prefix, or this module becomes the outage it was
@@ -952,7 +967,7 @@ def test_prune_never_touches_a_non_selftest_unit(tmp_path: Path) -> None:
 
 
 def test_prune_is_silent_when_the_unit_dir_does_not_exist(tmp_path: Path) -> None:
-    """A fresh checkout or a container with no ~/.config/systemd/user.
+    """A fresh login or a container with no $XDG_RUNTIME_DIR/systemd/user.
 
     The prune is opportunistic hygiene called before the real work; it must
     never be the thing that turns a green suite red.
@@ -995,9 +1010,10 @@ def test_prune_is_silent_when_the_unit_dir_does_not_exist(tmp_path: Path) -> Non
 # the gate's coverage is delivered by that run; a red here would report an
 # environment fact as a defect.
 
-# The rendezvous file, in ~/.config/systemd/user because that (via $HOME) is
-# the one thing all 48 concurrent worktrees demonstrably share -- the same
-# reason the collision existed at all.  The leading dot keeps systemd from
+# The rendezvous file, in $XDG_RUNTIME_DIR/systemd/user because that dir is
+# shared by every process of the uid -- the same reason the collision existed
+# at all.  Under DF_TEST_EMPTY_HOME a test's HOME is a per-session empty dir,
+# so it is no rendezvous.  The leading dot keeps systemd from
 # ever parsing it, and _prune_stale_selftest_units cannot reach it either:
 # _is_prunable_selftest_residue gates on a .service/.service.d suffix FIRST,
 # and this name has none.
@@ -1041,8 +1057,8 @@ _LOCK_POLL_S = 0.25
 
 
 @contextlib.contextmanager
-def _serialized_selftest_slot(*, wait_s: float = _LOCK_WAIT_S) -> Iterator[Path]:
-    """Hold an exclusive host-wide slot for driving the .sh, or skip.
+def _serialized_selftest_slot(unit_dir: Path, *, wait_s: float = _LOCK_WAIT_S) -> Iterator[Path]:
+    """Hold an exclusive host-wide slot, a lock file in *unit_dir*, or skip.
 
     `fcntl.flock` rather than a lockfile-existence protocol on purpose: the
     kernel drops a flock when the holding file description closes, INCLUDING
@@ -1060,14 +1076,14 @@ def _serialized_selftest_slot(*, wait_s: float = _LOCK_WAIT_S) -> Iterator[Path]
     dir and a busy host are environment facts, and the guarded tests are
     already skipif-gated on exactly that kind of fact.
     """
-    lock_path = _unit_dir() / _LOCK_NAME
+    lock_path = unit_dir / _LOCK_NAME
     try:
         lock_path.parent.mkdir(parents=True, exist_ok=True)
         fd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o644)
     except OSError as exc:
         pytest.skip(
             f"cannot open the selftest serialization lock {lock_path} ({exc}) -- "
-            "environment fact (agent write-scope / read-only $HOME), not a defect"
+            "environment fact (agent write-scope), not a defect"
         )
 
     deadline = time.monotonic() + wait_s
@@ -1094,13 +1110,10 @@ def _serialized_selftest_slot(*, wait_s: float = _LOCK_WAIT_S) -> Iterator[Path]
         os.close(fd)
 
 
-def test_serialized_slot_is_exclusive_and_released(
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
-) -> None:
+def test_serialized_slot_is_exclusive_and_released(tmp_path: Path) -> None:
     """The slot must actually EXCLUDE a concurrent holder, and let go after.
 
-    Host-independent: XDG_CONFIG_HOME is redirected at tmp_path, so no systemd
+    Host-independent: the unit dir is under tmp_path, so no systemd
     and no real unit dir are involved and this runs everywhere -- including
     the sandboxes where the two subprocess tests skip.  A lock that silently
     failed to exclude would restore the unbounded contention this seam exists
@@ -1111,10 +1124,10 @@ def test_serialized_slot_is_exclusive_and_released(
     descriptions even inside one process, so this models the cross-process
     case without spawning one.
     """
-    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
+    unit_dir = tmp_path / "systemd" / "user"
 
-    with _serialized_selftest_slot() as lock_path:
-        assert lock_path == tmp_path / "systemd" / "user" / _LOCK_NAME
+    with _serialized_selftest_slot(unit_dir) as lock_path:
+        assert lock_path == unit_dir / _LOCK_NAME
         rival = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o644)
         try:
             with pytest.raises(OSError):
@@ -1132,10 +1145,7 @@ def test_serialized_slot_is_exclusive_and_released(
         os.close(rival)
 
 
-def test_serialized_slot_skips_rather_than_fails_when_contended(
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
-) -> None:
+def test_serialized_slot_skips_rather_than_fails_when_contended(tmp_path: Path) -> None:
     """A busy host must SKIP, never go red -- the point of the whole seam.
 
     ``wait_s=0`` renders "the deadline expired" without sleeping.  If this
@@ -1143,7 +1153,6 @@ def test_serialized_slot_skips_rather_than_fails_when_contended(
     environment fact as a defect and block every merge repo-wide, which is the
     exact outcome this module must not produce.
     """
-    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
     unit_dir = tmp_path / "systemd" / "user"
     unit_dir.mkdir(parents=True)
 
@@ -1155,7 +1164,7 @@ def test_serialized_slot_skips_rather_than_fails_when_contended(
         # raised during acquisition is still what gets caught.
         with (
             pytest.raises(pytest.skip.Exception, match="fleet concurrency"),
-            _serialized_selftest_slot(wait_s=0.0),
+            _serialized_selftest_slot(unit_dir, wait_s=0.0),
         ):
             pytest.fail("the slot must not be entered while a rival holds the lock")
     finally:
@@ -1230,14 +1239,13 @@ def _run_selftest(
     )
 
 
-def _remove_template_residue(template: str) -> None:
-    """Delete one template's unit + drop-in dir from the REAL unit directory.
+def _remove_template_residue(unit_dir: Path, template: str) -> None:
+    """Delete one template's unit + drop-in dir from *unit_dir*.
 
     The .sh cleans up after itself via `trap cleanup EXIT`; this is the
     belt-and-braces for the path where it cannot -- a mid-test failure or an
     exception raised between launch and assertion.  Best-effort by design.
     """
-    unit_dir = _unit_dir()
     try:
         (unit_dir / f"{template}.service").unlink(missing_ok=True)
         shutil.rmtree(unit_dir / f"{template}.service.d", ignore_errors=True)
@@ -1343,6 +1351,20 @@ def _write_fake_systemctl(bin_dir: Path, body: str) -> Path:
     return shim
 
 
+def _redirected_home_env(tmp_path: Path) -> dict[str, str]:
+    """HOME and XDG_CONFIG_HOME at fresh empty dirs under *tmp_path*.
+
+    The .sh must read neither.  Redirecting both keeps a regression to
+    `${XDG_CONFIG_HOME:-$HOME/.config}` from writing throwaway units into the
+    session's real config dir, and leaves the dirs empty for a caller to check.
+    """
+    home = tmp_path / "home"
+    cfg = tmp_path / "config"
+    home.mkdir()
+    cfg.mkdir()
+    return {"HOME": str(home), "XDG_CONFIG_HOME": str(cfg)}
+
+
 def test_selftest_template_seam_propagates(tmp_path: Path) -> None:
     """The LMS_SELFTEST_TEMPLATE seam must actually REACH the .sh's paths.
 
@@ -1365,17 +1387,19 @@ def test_selftest_template_seam_propagates(tmp_path: Path) -> None:
     left this test green, left test_shell_selftest_passes green solo (the .sh
     would just fall back to the shared default), and re-opened the measured
     collision in the fleet.  ``extra_env`` therefore varies only the
-    environment AROUND the seam -- the unit dir and PATH -- and _run_selftest
+    environment AROUND the seam -- the unit dir, HOME and PATH -- and _run_selftest
     rejects any attempt to pass the seam variable itself.
 
     HOW, without systemd and without touching the real unit dir.  The seam is
     observable by making the .sh's very first write FAIL at a path only a
-    propagated template can name: XDG_CONFIG_HOME is redirected at tmp_path
+    propagated template can name: XDG_RUNTIME_DIR is redirected at tmp_path
     and a regular FILE is planted where install_fixture will `mkdir -p` its
     drop-in dir.  If the seam propagates, mkdir refuses and bash prints the
     blocked path -- which contains our unique template -- to stderr.  If the
     seam were dropped, the .sh would build that path from the default template
     instead, find nothing in its way, and never mention our name at all.
+    HOME and XDG_CONFIG_HOME are redirected at empty dirs that must stay
+    empty, which pins the unit dir to the runtime dir the manager reads.
 
     Asserted on the template NAME in stderr, not on the exit code: BOTH cases
     exit non-zero (a dropped seam would proceed and then fail its
@@ -1398,10 +1422,13 @@ def test_selftest_template_seam_propagates(tmp_path: Path) -> None:
     blocker = unit_dir / f"{template}.service.d"
     blocker.write_text("")
 
+    home_env = _redirected_home_env(tmp_path)
+
     result = _run_selftest(
         template,
         extra_env={
-            "XDG_CONFIG_HOME": str(tmp_path),
+            **home_env,
+            "XDG_RUNTIME_DIR": str(tmp_path),
             "PATH": os.pathsep.join([str(fake_bin), os.environ.get("PATH", "")]),
         },
         # This run aborts at its first mkdir, so it needs none of
@@ -1412,16 +1439,20 @@ def test_selftest_template_seam_propagates(tmp_path: Path) -> None:
 
     detail = _selftest_detail(result, template)
     assert template in result.stderr, (
-        f"{SELFTEST_SH.name} never named the template it was handed, so "
-        "LMS_SELFTEST_TEMPLATE did not reach its UNIT/DROPIN_DIR paths.  The .sh "
-        "has silently fallen back to the shared default 'lms-dropin-selftest@', "
-        "which is NOT safe to run concurrently.  Check that line still reads "
-        'TEMPLATE="${LMS_SELFTEST_TEMPLATE:-lms-dropin-selftest@}".' + detail
+        f"{SELFTEST_SH.name} never refused its mkdir at {blocker}.  Either "
+        "LMS_SELFTEST_TEMPLATE did not reach its UNIT/DROPIN_DIR paths, so the .sh "
+        "fell back to the shared default 'lms-dropin-selftest@', which is NOT safe "
+        "to run concurrently -- check that line still reads "
+        'TEMPLATE="${LMS_SELFTEST_TEMPLATE:-lms-dropin-selftest@}" -- or its '
+        "UNIT_DIR no longer resolves to $XDG_RUNTIME_DIR/systemd/user, the dir the "
+        "systemd --user manager reads." + detail
     )
     # The blocker is still a regular file: the run aborted AT the mkdir rather
     # than somehow proceeding past it, so the stderr above is the mkdir refusal
     # and not an unrelated message that happened to quote the template.
     assert blocker.is_file(), f"expected the planted blocker to survive.{detail}"
+    for name, path in home_env.items():
+        assert list(Path(path).iterdir()) == [], f"the .sh wrote into {name}.{detail}"
 
 
 @pytest.mark.host
@@ -1460,19 +1491,22 @@ def test_shell_selftest_passes() -> None:
     bounded, skip-terminated wait instead.
     """
     _require_systemd_user_manager()
-    _prune_stale_selftest_units(_unit_dir(), now=time.time())
+    # Resolved once, after the guard proved it resolves, so the prune, the
+    # slot and the residue sweep all act on one dir and none can raise.
+    unit_dir = _unit_dir()
+    _prune_stale_selftest_units(unit_dir, now=time.time())
 
     # The slot is acquired BEFORE the template is generated and released only
     # after the residue sweep, so the whole install/drive/assert/clean cycle --
     # not merely the subprocess -- is exclusive host-wide.
-    with _serialized_selftest_slot():
+    with _serialized_selftest_slot(unit_dir):
         template = _unique_template()
         try:
             result = _run_selftest(template)
             _skip_if_host_bus_dropped(result, template)
             _assert_selftest_passed(result, template)
         finally:
-            _remove_template_residue(template)
+            _remove_template_residue(unit_dir, template)
 
 
 # ---------------------------------------------------------------------------
@@ -1503,7 +1537,8 @@ def _run_selftest_with_failing_script_reload(
     return _run_selftest(
         template,
         extra_env={
-            "XDG_CONFIG_HOME": str(tmp_path),
+            **_redirected_home_env(tmp_path),
+            "XDG_RUNTIME_DIR": str(tmp_path),
             "PATH": os.pathsep.join([str(fake_bin), os.environ.get("PATH", "")]),
             "LMS_UNIT_TEMPLATE": "",  # only the .sh's own prefix may arm the fake
             "FAKE_SYSTEMCTL_ERROR": error_text,

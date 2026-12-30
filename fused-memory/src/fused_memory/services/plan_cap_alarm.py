@@ -17,7 +17,7 @@ from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
 from typing import Any
 
-from fused_memory.middleware._folded_escalation import (
+from fused_memory.escalators.folded_escalation import (
     file_folded_escalation,
     refresh_folded_escalation,
 )

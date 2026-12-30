@@ -856,10 +856,9 @@ def resolve_git_dirs(worktree: Path) -> tuple[Path, Path] | None:
     answered with ``None``, the same as a non-zero exit and the same as a
     foreign repository, so the caller takes the one unresolved branch instead
     of branches that differ only in how the worktree failed to be the worktree.
-    It also keeps the vanished-worktree case reaching ``git_ops._run``, whose
-    own pre-flight raises the typed ``WorktreeMissing`` its consumers match on;
-    raising that here instead is impossible without an import cycle (see
-    :data:`AbortRunner`) and would duplicate the class besides.
+    It also keeps the vanished-worktree case reaching the runner, whose own
+    pre-flight raises the typed ``git_run.py::WorktreeMissing`` its consumers
+    match on; raising that here as well would duplicate that pre-flight.
     """
     try:
         resolved_worktree = worktree.resolve()
@@ -1083,7 +1082,7 @@ async def guarded_abort(verb: str, cwd: Path, run: AbortRunner) -> AbortOutcome:
     the test that pins it — so a worktree it cannot inspect, or damage it
     cannot repair, degrades to an unguarded abort rather than to no abort.
     The abort's own errors still surface: ``run`` reports a non-zero exit as a
-    value, and ``git_ops._run`` still raises ``WorktreeMissing`` for a cwd that
+    value, and ``git_ops._run`` still raises ``git_run.py::WorktreeMissing`` for a cwd that
     has vanished, which is the typed exception its callers recover from.
 
     A :data:`VERDICT_BLOCKED` preflight does NOT stop the abort, and it is

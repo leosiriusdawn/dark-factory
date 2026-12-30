@@ -23,6 +23,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 from _fm_helpers import load_script_module
+from _served_queue import served_queue
 from _store_mutation_preflight_contract import (
     SENTINEL,
     deny,
@@ -141,9 +142,13 @@ class StubService:
 
 
 class OpenedStubService(StubService):
-    """A StubService as ``maintenance_service`` constructs it, recording each lifecycle await."""
+    """A StubService as ``maintenance_service`` constructs it, recording each lifecycle await.
 
-    __slots__ = ('lifecycle',)
+    Its ``durable_queue`` is one a server has served, which a FULL opening
+    requires (plans/fm-cross-process-identity-exclusion-prd.md ζ).
+    """
+
+    __slots__ = ('durable_queue', 'lifecycle')
 
     def __init__(
         self,
@@ -153,6 +158,7 @@ class OpenedStubService(StubService):
     ) -> None:
         super().__init__(scan, redact=redact)
         self.lifecycle: list[str] = []
+        self.durable_queue = served_queue()
 
     async def initialize(self) -> None:
         self.lifecycle.append('initialize')

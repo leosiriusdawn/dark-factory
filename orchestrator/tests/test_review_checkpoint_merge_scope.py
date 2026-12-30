@@ -2,27 +2,31 @@
 
 Merges that land while a review runs belong to the next review, and a focused
 review is scoped to main's net change across the task merges it covers.  Drives
-a real ``ReviewCheckpoint`` only through its public seams (``record_merge``,
-``should_trigger``, ``should_run_full``, ``run_focused``, ``run_full``) with a
-real config over a real repo where task merges land on main, and Phase 1 and
-the deep reviewer replaced by fakes.  The reviewer fake lands the merges a test
-queued as landing mid-review, or tries a second review, before it answers.
+a real ``ReviewCheckpoint`` only through its public seams (``due_review``,
+``run_focused``, ``run_full``) with a real config over a real repo where task
+merges land on main, a real EventStore the landings are written to, and Phase 1
+and the deep reviewer replaced by fakes.  The reviewer fake lands the merges a
+test queued as landing mid-review, or tries a second review, before it answers.
 """
 
 from __future__ import annotations
 
 import json
 import re
-import time
 from collections.abc import Iterator, Mapping
+from datetime import UTC, datetime
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from _review_landings import record_landing
 from _review_merge_repo import git_out, land_task_merge, scratch_review_repo
-from shared.cli_invoke import AgentResult, AllAccountsCappedException
+from shared.cli_invoke import AllAccountsCappedException
+from shared.cli_result import AgentResult
 
 from orchestrator.config import OrchestratorConfig, ReviewConfig
+from orchestrator.event_store import EventStore
+from orchestrator.review_cadence import ReviewMode
 from orchestrator.review_checkpoint import ReviewCheckpoint, ReviewOutcome
 from orchestrator.verify import VerifyResult
 
@@ -34,8 +38,9 @@ _FULL_SCOPE = '## Scope: Full Review'
 class _Reviewer:
     """The deep reviewer: lands the merges queued for this review, tries any second review queued, then answers or caps."""
 
-    def __init__(self, checkpoint: ReviewCheckpoint, repo: Path) -> None:
+    def __init__(self, checkpoint: ReviewCheckpoint, store: EventStore, repo: Path) -> None:
         self._checkpoint = checkpoint
+        self._store = store
         self._repo = repo
         self._landing: list[tuple[str, Mapping[str, str]]] = []
         self._caps_next = False
@@ -58,7 +63,7 @@ class _Reviewer:
         for task_id, files in landing:
             sha = land_task_merge(self._repo, task_id, files)
             self.landed[task_id] = sha
-            self._checkpoint.record_merge(sha)
+            record_landing(self._store, task_id, sha)
         if self._overlaps_next:
             self._overlaps_next = False
             with pytest.raises(RuntimeError, match='already running'):
@@ -86,11 +91,25 @@ def reports_dir(tmp_path: Path) -> Path:
 
 
 @pytest.fixture
-def checkpoint(repo: Path, reports_dir: Path) -> ReviewCheckpoint:
+def store(tmp_path: Path) -> EventStore:
+    return EventStore(tmp_path / 'runs.db', 'run-A')
+
+
+@pytest.fixture
+def full_review_on_complete() -> bool:
+    """Off by default, so FULL's priority does not mask the focused trigger a test asserts."""
+    return False
+
+
+@pytest.fixture
+def checkpoint(
+    repo: Path, reports_dir: Path, store: EventStore, full_review_on_complete: bool,
+) -> ReviewCheckpoint:
     config = OrchestratorConfig(
         project_root=repo,
         review=ReviewConfig(
             interval=2,
+            full_review_on_complete=full_review_on_complete,
             full_review_min_interval_secs=0.0,
             full_review_min_tasks=2,
             reports_dir=str(reports_dir),
@@ -98,14 +117,16 @@ def checkpoint(repo: Path, reports_dir: Path) -> ReviewCheckpoint:
     )
     mcp = MagicMock()
     mcp.mcp_config_json.return_value = {'mcpServers': {}}
-    return ReviewCheckpoint(config, mcp=mcp, usage_gate=None)
+    checkpoint = ReviewCheckpoint(config, mcp=mcp, usage_gate=None)
+    checkpoint.event_store = store
+    return checkpoint
 
 
 @pytest.fixture
 def reviewer(
-    checkpoint: ReviewCheckpoint, repo: Path, monkeypatch: pytest.MonkeyPatch,
+    checkpoint: ReviewCheckpoint, store: EventStore, repo: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> _Reviewer:
-    reviewer = _Reviewer(checkpoint, repo)
+    reviewer = _Reviewer(checkpoint, store, repo)
     monkeypatch.setattr('orchestrator.review_checkpoint.invoke_with_cap_retry', reviewer)
     monkeypatch.setattr(
         'orchestrator.review_checkpoint.run_full_verification',
@@ -116,11 +137,15 @@ def reviewer(
     return reviewer
 
 
-def _merge(repo: Path, checkpoint: ReviewCheckpoint, task_id: str, path: str) -> str:
-    """Land task *task_id* writing *path*, record its DONE, and return the merge SHA."""
+def _merge(repo: Path, store: EventStore, task_id: str, path: str) -> str:
+    """Land task *task_id* writing *path*, record its landing, and return the merge SHA."""
     sha = land_task_merge(repo, task_id, {path: f'{task_id}\n'})
-    checkpoint.record_merge(sha)
+    record_landing(store, task_id, sha)
     return sha
+
+
+def _due(checkpoint: ReviewCheckpoint) -> ReviewMode | None:
+    return checkpoint.due_review(datetime.now(UTC))
 
 
 def _landing(task_id: str, path: str) -> tuple[str, Mapping[str, str]]:
@@ -133,11 +158,11 @@ def _scope_section(prompt: str) -> str:
 
 
 async def test_a_merge_that_lands_during_a_review_counts_toward_the_next(
-    repo: Path, checkpoint: ReviewCheckpoint, reviewer: _Reviewer,
+    repo: Path, store: EventStore, checkpoint: ReviewCheckpoint, reviewer: _Reviewer,
 ) -> None:
-    a1 = _merge(repo, checkpoint, 'a1', 'pkg/a.py')
-    a2 = _merge(repo, checkpoint, 'a2', 'pkg/a.py')
-    assert checkpoint.should_trigger()
+    a1 = _merge(repo, store, 'a1', 'pkg/a.py')
+    a2 = _merge(repo, store, 'a2', 'pkg/a.py')
+    assert _due(checkpoint) is ReviewMode.FOCUSED
     reviewer.lands_during_next_review(_landing('late', 'pkg/late.py'))
 
     report = await checkpoint.run_focused()
@@ -146,19 +171,19 @@ async def test_a_merge_that_lands_during_a_review_counts_toward_the_next(
     assert report.scope is not None
     assert report.scope.merges == (a1, a2)
     assert report.scope.paths == ('pkg/a.py',)
-    assert not checkpoint.should_trigger()
-    _merge(repo, checkpoint, 'b', 'pkg/b.py')
-    assert checkpoint.should_trigger()
+    assert _due(checkpoint) is None
+    _merge(repo, store, 'b', 'pkg/b.py')
+    assert _due(checkpoint) is ReviewMode.FOCUSED
 
 
 async def test_the_next_focused_review_covers_modules_merged_during_the_last(
-    repo: Path, checkpoint: ReviewCheckpoint, reviewer: _Reviewer,
+    repo: Path, store: EventStore, checkpoint: ReviewCheckpoint, reviewer: _Reviewer,
 ) -> None:
-    _merge(repo, checkpoint, 'a1', 'pkg/a.py')
-    _merge(repo, checkpoint, 'a2', 'pkg/a.py')
+    _merge(repo, store, 'a1', 'pkg/a.py')
+    _merge(repo, store, 'a2', 'pkg/a.py')
     reviewer.lands_during_next_review(_landing('late', 'pkg/late.py'))
     assert (await checkpoint.run_focused()).ran
-    b = _merge(repo, checkpoint, 'b', 'pkg/b.py')
+    b = _merge(repo, store, 'b', 'pkg/b.py')
 
     report = await checkpoint.run_focused()
 
@@ -169,13 +194,13 @@ async def test_the_next_focused_review_covers_modules_merged_during_the_last(
 
 
 async def test_a_module_merged_again_during_a_review_stays_in_scope(
-    repo: Path, checkpoint: ReviewCheckpoint, reviewer: _Reviewer,
+    repo: Path, store: EventStore, checkpoint: ReviewCheckpoint, reviewer: _Reviewer,
 ) -> None:
-    _merge(repo, checkpoint, 'a1', 'pkg/a.py')
-    _merge(repo, checkpoint, 'a2', 'pkg/a.py')
+    _merge(repo, store, 'a1', 'pkg/a.py')
+    _merge(repo, store, 'a2', 'pkg/a.py')
     reviewer.lands_during_next_review(_landing('a3', 'pkg/a.py'))
     assert (await checkpoint.run_focused()).ran
-    _merge(repo, checkpoint, 'b', 'pkg/b.py')
+    _merge(repo, store, 'b', 'pkg/b.py')
 
     report = await checkpoint.run_focused()
 
@@ -183,29 +208,31 @@ async def test_a_module_merged_again_during_a_review_stays_in_scope(
     assert 'pkg/a.py' in report.scope.paths
 
 
+@pytest.mark.parametrize('full_review_on_complete', [True])
 async def test_a_merge_during_a_full_review_counts_toward_the_next_full_review(
-    checkpoint: ReviewCheckpoint, reviewer: _Reviewer,
+    store: EventStore, checkpoint: ReviewCheckpoint, reviewer: _Reviewer,
 ) -> None:
-    checkpoint.record_merge(None)
-    checkpoint.record_merge(None)
-    assert checkpoint.should_run_full(time.monotonic())
+    record_landing(store, 'a1', None)
+    record_landing(store, 'a2', None)
+    assert _due(checkpoint) is ReviewMode.FULL
     reviewer.lands_during_next_review(_landing('late', 'pkg/late.py'))
 
     report = await checkpoint.run_full()
 
     assert report.ran
-    assert not checkpoint.should_run_full(time.monotonic())
-    checkpoint.record_merge(None)
-    assert checkpoint.should_run_full(time.monotonic())
-    assert checkpoint.should_trigger()
+    assert _due(checkpoint) is None
+    record_landing(store, 'b', None)
+    assert _due(checkpoint) is ReviewMode.FULL
+    checkpoint.config.review.full_review_on_complete = False
+    assert _due(checkpoint) is ReviewMode.FOCUSED
 
 
 async def test_a_capped_review_leaves_every_merge_unreviewed(
-    repo: Path, checkpoint: ReviewCheckpoint, reviewer: _Reviewer,
+    repo: Path, store: EventStore, checkpoint: ReviewCheckpoint, reviewer: _Reviewer,
 ) -> None:
     before = git_out(repo, 'rev-parse', 'HEAD')
-    a1 = _merge(repo, checkpoint, 'a1', 'pkg/a.py')
-    a2 = _merge(repo, checkpoint, 'a2', 'pkg/a.py')
+    a1 = _merge(repo, store, 'a1', 'pkg/a.py')
+    a2 = _merge(repo, store, 'a2', 'pkg/a.py')
     reviewer.lands_during_next_review(_landing('late', 'pkg/late.py'))
     reviewer.caps_next_review()
 
@@ -220,17 +247,17 @@ async def test_a_capped_review_leaves_every_merge_unreviewed(
 
 
 async def test_a_review_cannot_start_while_another_runs(
-    repo: Path, checkpoint: ReviewCheckpoint, reviewer: _Reviewer,
+    repo: Path, store: EventStore, checkpoint: ReviewCheckpoint, reviewer: _Reviewer,
 ) -> None:
-    _merge(repo, checkpoint, 'a1', 'pkg/a.py')
-    _merge(repo, checkpoint, 'a2', 'pkg/a.py')
+    _merge(repo, store, 'a1', 'pkg/a.py')
+    _merge(repo, store, 'a2', 'pkg/a.py')
     reviewer.tries_a_full_review_during_next_review()
 
     report = await checkpoint.run_focused()
 
     assert report.ran
-    b1 = _merge(repo, checkpoint, 'b1', 'pkg/b.py')
-    b2 = _merge(repo, checkpoint, 'b2', 'pkg/b.py')
+    b1 = _merge(repo, store, 'b1', 'pkg/b.py')
+    b2 = _merge(repo, store, 'b2', 'pkg/b.py')
     final = await checkpoint.run_focused()
     assert final.scope is not None
     assert final.scope.merges == (b1, b2)
@@ -241,18 +268,19 @@ class TestFocusedScopeSection:
     _DIGEST = 'scripts/legibility/digest.py'
 
     def _land_two_tasks(self, repo: Path) -> tuple[str, str, str]:
-        """Land tasks 7390 and 7441 without recording them; return (main before them, m1, m2)."""
+        """Land tasks 7390 and 7441 without recording their landings; return (main before them, m1, m2)."""
         before = git_out(repo, 'rev-parse', 'HEAD')
         first = land_task_merge(repo, '7390', {self._BASELINE: '{}\n'})
         second = land_task_merge(repo, '7441', {self._DIGEST: 'x = 1\n'})
         return before, first, second
 
     async def test_the_scope_names_the_paths_main_changed_and_its_range(
-        self, repo: Path, checkpoint: ReviewCheckpoint, reviewer: _Reviewer,
+        self, repo: Path, store: EventStore, checkpoint: ReviewCheckpoint,
+        reviewer: _Reviewer,
     ) -> None:
         before, first, second = self._land_two_tasks(repo)
-        checkpoint.record_merge(first)
-        checkpoint.record_merge(second)
+        record_landing(store, '7390', first)
+        record_landing(store, '7441', second)
 
         await checkpoint.run_focused()
 
@@ -263,23 +291,25 @@ class TestFocusedScopeSection:
         assert re.search(r'task-\d+', section) is None
 
     async def test_merges_recorded_out_of_landing_order_start_the_range_before_the_first(
-        self, repo: Path, checkpoint: ReviewCheckpoint, reviewer: _Reviewer,
+        self, repo: Path, store: EventStore, checkpoint: ReviewCheckpoint,
+        reviewer: _Reviewer,
     ) -> None:
         before, first, second = self._land_two_tasks(repo)
-        checkpoint.record_merge(second)
-        checkpoint.record_merge(first)
+        record_landing(store, '7441', second)
+        record_landing(store, '7390', first)
 
         await checkpoint.run_focused()
 
         assert f'git diff {before} ' in _scope_section(reviewer.prompts[-1])
 
     async def test_the_saved_report_records_the_scope(
-        self, repo: Path, checkpoint: ReviewCheckpoint, reviewer: _Reviewer,
+        self, repo: Path, store: EventStore, checkpoint: ReviewCheckpoint,
+        reviewer: _Reviewer,
         reports_dir: Path,
     ) -> None:
         _, first, second = self._land_two_tasks(repo)
-        checkpoint.record_merge(first)
-        checkpoint.record_merge(second)
+        record_landing(store, '7390', first)
+        record_landing(store, '7441', second)
 
         report = await checkpoint.run_focused()
 
@@ -288,12 +318,12 @@ class TestFocusedScopeSection:
         assert saved['scope'] == report.scope.to_dict()
         assert 'changed_modules' not in saved
 
-    async def test_done_reports_that_landed_no_merge_trigger_a_full_scope_review(
-        self, checkpoint: ReviewCheckpoint, reviewer: _Reviewer,
+    async def test_landings_with_no_merge_commit_trigger_a_full_scope_review(
+        self, store: EventStore, checkpoint: ReviewCheckpoint, reviewer: _Reviewer,
     ) -> None:
-        checkpoint.record_merge(None)
-        checkpoint.record_merge(None)
-        assert checkpoint.should_trigger()
+        record_landing(store, 'a1', None)
+        record_landing(store, 'a2', None)
+        assert _due(checkpoint) is ReviewMode.FOCUSED
 
         report = await checkpoint.run_focused()
 
@@ -301,10 +331,10 @@ class TestFocusedScopeSection:
         assert _FULL_SCOPE in _scope_section(reviewer.prompts[-1])
 
     async def test_an_unreadable_merge_falls_back_to_a_full_scope_review(
-        self, checkpoint: ReviewCheckpoint, reviewer: _Reviewer,
+        self, store: EventStore, checkpoint: ReviewCheckpoint, reviewer: _Reviewer,
     ) -> None:
-        checkpoint.record_merge('0' * 40)
-        checkpoint.record_merge('0' * 40)
+        record_landing(store, 'a1', '0' * 40)
+        record_landing(store, 'a2', '0' * 40)
 
         report = await checkpoint.run_focused()
 
@@ -313,10 +343,11 @@ class TestFocusedScopeSection:
         assert _FULL_SCOPE in _scope_section(reviewer.prompts[-1])
 
     async def test_a_review_with_nothing_recorded_since_the_last_is_full_scope(
-        self, repo: Path, checkpoint: ReviewCheckpoint, reviewer: _Reviewer,
+        self, repo: Path, store: EventStore, checkpoint: ReviewCheckpoint,
+        reviewer: _Reviewer,
     ) -> None:
-        _merge(repo, checkpoint, 'a1', 'pkg/a.py')
-        _merge(repo, checkpoint, 'a2', 'pkg/a.py')
+        _merge(repo, store, 'a1', 'pkg/a.py')
+        _merge(repo, store, 'a2', 'pkg/a.py')
         assert (await checkpoint.run_focused()).ran
 
         report = await checkpoint.run_focused()

@@ -117,6 +117,9 @@ HEADLINE_LANDINGS = 100
 """The headline block and the rolling band: the last this-many measured landings."""
 MIN_MEASURED = 30
 """Below this many measured landings a headline is unknown."""
+SERIES_SIGNIFICANT_DIGITS = 4
+"""The precision a served rolling band or EWMA line carries: plans/quality-dashboard-prd.md
+§Contract → Wire shape, Correction (task 12325)."""
 EWMA_LAMBDA = 0.05
 EWMA_SIGMAS = 3.0
 NO_PRODUCER = 'no producer has written here'
@@ -134,6 +137,10 @@ MODULE_MIN_TASKS = 3
 
 def _iso(at: datetime | None) -> str | None:
     return None if at is None else at.astimezone(UTC).isoformat()
+
+
+def _served_precision(values: Sequence[float | None]) -> list[float | None]:
+    return [None if x is None else float(f'{x:.{SERIES_SIGNIFICANT_DIGITS}g}') for x in values]
 
 
 class MetricKind(StrEnum):
@@ -231,11 +238,23 @@ class AxisPoint:
                    landing.unit_id, landing.git_first_parent, landing.late_claim)
 
     def to_wire(self) -> dict[str, object]:
-        return {
+        """The point, carrying unit_id, git_first_parent and late_claim only where they depart.
+
+        An absent unit_id means merge_sha, an absent git_first_parent means true and an absent
+        late_claim means false: plans/quality-dashboard-prd.md §Contract → Wire shape,
+        Correction (task 12325).
+        """
+        wire: dict[str, object] = {
             'ordinal': self.ordinal, 'merge_sha': self.merge_sha, 'task_id': self.task_id,
-            'landed_at': _iso(self.landed_at), 'unit_id': self.unit_id,
-            'git_first_parent': self.git_first_parent, 'late_claim': self.late_claim,
+            'landed_at': _iso(self.landed_at),
         }
+        if self.unit_id != self.merge_sha:
+            wire['unit_id'] = self.unit_id
+        if not self.git_first_parent:
+            wire['git_first_parent'] = False
+        if self.late_claim:
+            wire['late_claim'] = True
+        return wire
 
 
 @dataclass(frozen=True)
@@ -289,8 +308,8 @@ class Rolling:
         return Rolling(self.center[start:], self.lo[start:], self.hi[start:], self.n[start:])
 
     def to_wire(self) -> dict[str, object]:
-        return {'center': list(self.center), 'lo': list(self.lo), 'hi': list(self.hi),
-                'n': list(self.n)}
+        return {'center': _served_precision(self.center), 'lo': _served_precision(self.lo),
+                'hi': _served_precision(self.hi), 'n': list(self.n)}
 
 
 @dataclass(frozen=True)
@@ -299,7 +318,7 @@ class Ewma:
     ucl: tuple[float | None, ...]
 
     def to_wire(self) -> dict[str, object]:
-        return {'line': list(self.line), 'ucl': list(self.ucl)}
+        return {'line': _served_precision(self.line), 'ucl': _served_precision(self.ucl)}
 
 
 @dataclass(frozen=True)

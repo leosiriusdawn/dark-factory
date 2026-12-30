@@ -29,7 +29,7 @@ from pathlib import Path
 
 import pytest
 
-from shared.cli_invoke import build_claude_argv, no_mcp_servers_config
+from shared.claude_argv import INVOCATION_COST_FLOOR_USD, build_claude_argv, no_mcp_servers_config
 
 _AUTH_ENV_VARS = ('CLAUDE_CODE_OAUTH_TOKEN', 'ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN')
 _INIT_DEADLINE_SECS = 60.0
@@ -87,7 +87,7 @@ def _read_init_event(cmd: list[str], *, cwd: Path, config_dir: Path) -> dict | N
 def test_schema_wildcard_argv_leaves_only_structured_output(tmp_path: Path) -> None:
     cmd, temp_files = build_claude_argv(
         model='haiku',
-        max_budget_usd=0.01,
+        max_budget_usd=INVOCATION_COST_FLOOR_USD,
         system_prompt='classifier',
         max_turns=1,
         permission_mode='bypassPermissions',

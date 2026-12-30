@@ -10,8 +10,8 @@ fresh full LLM pass, but every cited fact was unchanged from a consolidated
 snapshot written earlier the same cycle-day.
 
 This module provides a cheap, deterministic pre-check that runs BEFORE the
-LLM stages are invoked (wired into
-:meth:`ReconciliationHarness._run_remediation_pass`).  For each
+LLM stages are invoked (wired into a remediation pass's preparation,
+:meth:`ReconciliationHarness._read_remediation_prologue`).  For each
 cross-project scope-correction finding, it reads the most recent prior
 freshness snapshot (a keyed Mem0 memory this module itself owns — see
 :data:`CONSOLIDATED_SCOPE_KIND`), issues a single ``get_task`` call on the
@@ -61,7 +61,7 @@ intervening short-circuited cycles must ALSO count toward the persistence
 window, or the count still never saturates. ``ReconciliationHarness``
 achieves this by stamping every short-circuited run's ``skipped`` findings
 into a synthetic ``integrity_check`` stage report before completing the
-run (see ``_run_remediation_pass``'s all-fresh short-circuit block) — so
+run (``ReconciliationHarness._complete_all_fresh_pass``) — so
 each skip cycle contributes to persistence exactly as a real Stage 3
 re-flag would have. The loud-failure guarantee is the product of BOTH
 mechanisms together, not the cap in isolation.

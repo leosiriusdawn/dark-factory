@@ -20,8 +20,7 @@ FALLBACK, reported:
   of ``merge_lane/liveness.py::acquire_chain_build_lane`` reach these arms.
 - ``git_ops.py::GitOps.ephemeral_worktree`` with ``warm_seed=True`` whose seed
   did not happen while ``GitOps.pool_in_use()``: site ``main_probe_seed`` for
-  the MAIN_PROBE, ``main_sweep_seed`` for a WARM-mode
-  ``verify.py::run_main_tip_sweep``.
+  the MAIN_PROBE, the only kind that may warm-seed.
 - ``merge_lane/screen.py::MergeScreen._enter_tree`` falling back from its
   ``_screen-merger`` lane: site ``merge_screen_lane``.
 - A remote task verify whose result carries a ``host_lane_note`` and kept
@@ -30,6 +29,21 @@ FALLBACK, reported:
   through ``task_verify_lane_alarm.py::DegradedLaneAlarm``: site
   ``task_verify_lane``, with the remote verify host as the record's host.
 
+NOT REPORTED, though a fallback:
+
+- A SEED_FAILED whose seed exited -15 (SIGTERM) while this process is
+  stopping, at any of the seed sites above. "Stopping" is the probe that
+  :meth:`ColdFallbackReporter.bind` takes, to which the harness passes
+  ``harness.py::Harness.draining``. It is logged at INFO and neither emitted
+  nor filed (task 14536). The probe turns True only after this process has
+  handled its own SIGTERM, so a seed signalled before this process can still
+  be reported. Under systemd's ``KillMode=control-group`` the orchestrator
+  is signalled before any seed: systemd signals a unit's processes in
+  ``cgroup.procs`` order, which is the order they joined the cgroup. A fleet
+  drain (``fleet_drain.py::DrainParticipant``) does not count as stopping.
+  It only halts merge admission, kills no seed and can be abandoned, so a
+  -15 during it came from another killer and is reported.
+
 DELIBERATE, never reported:
 
 - ``cli.py::_verify_task_body`` with ``task_verify_lanes == 0``, and a lane run
@@ -37,14 +51,21 @@ DELIBERATE, never reported:
   first run).
 - ``GitOps.acquire_spec_lane`` with no spec pool configured.
 - The remote arm of ``merge_lane/liveness.py::acquire_chain_build_lane``.
-- ``merge_lane/liveness.py::drift_check_lane`` with no pool. With a pool it
-  defers the drift check and never builds cold.
+- ``merge_lane/liveness.py::drift_check_lane`` with no pool. With a pool and
+  no persistent merge lane it defers the drift check and never builds cold.
+- ``merge_lane/liveness.py::drift_check_lane`` on the persistent
+  ``_merge-verify`` lane whose own ``target/`` is absent. That run is the
+  lane's first build, like a local merge verify's first run there or the
+  OPERATIONS.md "Rebuilding the warm base" procedure. The lane is never
+  seeded, because a seeded build root cannot be promoted: reify's
+  ``evict-dirty-target-units.py`` ``require_real_mtimes`` refuses the seed's
+  2020-01-01 stamp.
 - ``merge_lane/shadow.py::_run_cold_shadow_verify_suite`` and
   ``merge_lane/shadow.py::_run_cold_shadow_verify``.
 - ``merge_lane/liveness.py::_acquire_warm_verify_worktree`` when the inv.6
   safety valve is due or the persistent knob is off.
-- ``GitOps.ephemeral_worktree(warm_seed=True)`` with no pool in use, and the
-  COLD-mode sweep and failure confirm, which pass ``warm_seed=False``.
+- ``GitOps.ephemeral_worktree(warm_seed=True)`` with no pool in use, and every
+  ``ephemeral_worktree`` call that passes ``warm_seed=False``.
 - ``git_ops.py::GitOps.create_ephemeral_verify_worktree``, the cold primitive
   every deliberate caller above builds in. It never reports.
 
@@ -55,6 +76,7 @@ merge worktree that dispatch swaps through ``_acquire_warm_verify_worktree``.
 from __future__ import annotations
 
 import logging
+import signal
 import socket
 from collections import deque
 from collections.abc import Callable
@@ -94,7 +116,6 @@ _RECENT_LIMIT = 10
 class ColdFallbackSite(StrEnum):
     SPEC_LANE = 'spec_lane'
     MAIN_PROBE_SEED = 'main_probe_seed'
-    MAIN_SWEEP_SEED = 'main_sweep_seed'
     MERGE_SCREEN_LANE = 'merge_screen_lane'
     TASK_VERIFY_LANE = 'task_verify_lane'
 
@@ -125,6 +146,11 @@ class WarmShortfall:
 
     reason: ShortfallReason
     detail: str = ''
+    # The seed script's exit code when ``reason`` is SEED_FAILED; a signal death is negative.
+    exit_code: int | None = None
+
+    def killed_by_sigterm(self) -> bool:
+        return self.reason is ShortfallReason.SEED_FAILED and self.exit_code == -signal.SIGTERM
 
     def render(self) -> str:
         return self.detail or self.reason.value
@@ -225,6 +251,10 @@ def _utc_now() -> datetime:
     return datetime.now(UTC)
 
 
+def _never_stopping() -> bool:
+    return False
+
+
 def reporter_or_log_only(
     reporter: ColdFallbackReporter | None, *, project_root: Path,
 ) -> ColdFallbackReporter:
@@ -257,6 +287,7 @@ class ColdFallbackReporter:
         self._queue: EscalationQueue | None = None
         self._event_store: EventStore | None = None
         self._filing_claimant_run_id: str | None = None
+        self._stopping: Callable[[], bool] = _never_stopping
         self._windows: dict[tuple[ColdFallbackSite, ShortfallReason], _OccurrenceWindow] = {}
 
     def bind(
@@ -265,7 +296,10 @@ class ColdFallbackReporter:
         escalation_queue: EscalationQueue,
         event_store: EventStore | None,
         filing_claimant_run_id: str | None,
+        stopping: Callable[[], bool] = _never_stopping,
     ) -> None:
+        """Bind the stores; *stopping* answers whether this orchestrator process is shutting down."""
+        self._stopping = stopping
         self._queue = escalation_queue
         self._event_store = event_store
         self._filing_claimant_run_id = filing_claimant_run_id
@@ -291,6 +325,13 @@ class ColdFallbackReporter:
             pool_census=pool_census,
             occurred_at=self._clock(),
         )
+        if shortfall.killed_by_sigterm() and self._safe_stopping():
+            logger.info(
+                'cold build fallback not reported: site=%s commit=%s wanted_lane=%s: the warm '
+                'seed was killed by SIGTERM while this orchestrator is shutting down (%s)',
+                site.value, commit, wanted_lane, record.detail,
+            )
+            return record
         logger.warning(
             'cold build fallback: site=%s reason=%s commit=%s host=%s wanted_lane=%s: %s',
             site.value, record.reason.value, commit, record.host, wanted_lane, record.detail,
@@ -298,6 +339,13 @@ class ColdFallbackReporter:
         self._emit(record)
         self._file(record)
         return record
+
+    def _safe_stopping(self) -> bool:
+        try:
+            return bool(self._stopping())
+        except Exception:
+            logger.warning('cold_fallback: stopping probe raised', exc_info=True)
+            return False
 
     def _emit(self, record: ColdFallback) -> None:
         if self._event_store is None:

@@ -21,9 +21,11 @@ from typing import Any
 import pytest
 from _git_fixtures import RepoSeed, seed_repo
 from _orch_helpers import assert_isolated_git_repo, git_env_with_ceiling
+from shared.branch_names import QueuedBranch
 
 from orchestrator.config import GitConfig
-from orchestrator.git_ops import GitOps, GitQueryFailed
+from orchestrator.git_ops import GitOps
+from orchestrator.git_run import GitQueryError
 from orchestrator.merge_lane.content_relation import (
     ContentRelation,
     ContentUnclassifiable,
@@ -40,7 +42,7 @@ from orchestrator.merge_lane.landing_evidence import (
     classify_containment,
     range_patch_ids,
 )
-from orchestrator.merge_lane.types import MergeContent, QueuedBranch
+from orchestrator.merge_lane.types import MergeContent
 
 pytestmark = pytest.mark.medium
 
@@ -263,7 +265,7 @@ class TestResolveCommit:
 
 
 def test_a_failed_read_is_a_failed_git_query() -> None:
-    assert issubclass(GitReadFailed, GitQueryFailed)
+    assert issubclass(GitReadFailed, GitQueryError)
 
 
 def two_commit_branch(repo: GuardedRepo, branch: str) -> tuple[str, str]:

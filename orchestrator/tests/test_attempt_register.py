@@ -38,6 +38,11 @@ class TestCreate:
         attempt = register.create('T', origin)
         assert register.state(attempt) is AttemptState.SEALED
 
+    def test_a_rejoin_stamp_starts_working(self):
+        register = AttemptRegister()
+        attempt = register.create('T', AttemptOrigin.REJOIN_STAMP)
+        assert register.state(attempt) is AttemptState.WORKING
+
     def test_a_second_live_attempt_for_one_task_is_refused_naming_both(self):
         register = AttemptRegister()
         live = register.create('T', AttemptOrigin.CLAIM)

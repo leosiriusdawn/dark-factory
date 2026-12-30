@@ -1,6 +1,6 @@
 ---
 name: merge-queue
-description: "Merge a task branch to main via the orchestrator's merge queue using the submit→poll protocol. Use this skill whenever you need to merge a completed task branch into main and the orchestrator might be running — it submits via merge_request(wait_secs=100) then polls merge_status until the outcome is terminal, preventing races without blocking indefinitely. Trigger this when an agent says 'merge to main', 'submit merge', 'merge task branch', finishes fixing a blocked task and needs to merge, or any time code on a task branch is ready to land on main. If the escalation MCP isn't reachable, the skill falls back to direct merge. Prefer this over raw git merge --no-ff whenever working in the dark-factory repo."
+description: "Merge a task branch to main via the orchestrator's merge queue using the submit→poll protocol. Use this skill whenever you need to merge a completed task branch into main and the orchestrator might be running — it submits via merge_request(wait_secs=100) then polls merge_status until the outcome is terminal, preventing races without blocking indefinitely. Trigger this when an agent says 'merge to main', 'submit merge', 'merge task branch', finishes fixing a blocked task and needs to merge, or any time code on a task branch is ready to land on main. If the escalation MCP isn't reachable, the skill falls back to direct merge, except for a docs-only branch, which is kept and resubmitted once the MCP answers. Prefer this over raw git merge --no-ff whenever working in the dark-factory repo."
 ---
 
 # Merge Queue
@@ -41,7 +41,7 @@ mcp__escalation__get_pending_escalations()
 ```
 
 - **If it responds:** proceed to step 3 (use the merge queue).
-- **If it errors or times out:** the orchestrator isn't running. Fall back to direct merge (step 6).
+- **If it errors or times out:** the orchestrator isn't running. A **docs-only branch** never takes the fallback: keep the branch and resubmit once the escalation MCP answers (docs reach main only through the merge queue — CLAUDE.md §"Working in the main checkout"). A red-main fix follows that same section. Any other branch falls back to direct merge (step 6).
 
 ### 3. Submit the merge request
 
@@ -403,7 +403,9 @@ mcp__escalation__merge_cancel(request_id="<request_id from submit>")
 The response is `{ cancelled, state, reason }`:
 
 - **`cancelled: true`** with `state: "abandoned"` — a pending waiter was dropped. The merge will not proceed.
-- **`cancelled: false`** — the request was already finalized (terminal), answered an epistemic state, or already cancelled. The `state` and `reason` fields explain why. When it also carries a `code` (`finalize_window`, `train_cancel_unsupported`, `not_live`), the merge lane refused a live request: report the code rather than retrying.
+- **`cancelled: false`** — the request was already finalized (terminal), answered an epistemic state, or already cancelled. The `state` and `reason` fields explain why. When it also carries a `code`, the merge lane refused a live request: report the code rather than retrying. `finalize_window` means the request is landing, or is a merge train whose outcome is already decided; `train_cancel_unsupported` means a coalesce train (or a single being stacked into one); `not_live` means it left the live queue before the cancel reached it.
+
+A declared merge train (task `metadata.train`) IS cancellable by the `request_id` that `get_merge_queue` / `merge_status` list for it: its tip task is then blocked with a `merge_cancelled_by_operator` L1, and its other members stay merge-deferred until a human unblocks the tip.
 
 **Important:** `merge_cancel` is the **only** explicit-cancellation path. An MCP client disconnect no longer cancels the merge (durable intent), so an abandoned submission must be cancelled deliberately.
 
@@ -412,11 +414,13 @@ If your submit returned `status: "attached"`, whether the returned `request_id` 
 - `poll_by == "request_id"` — the returned `request_id` IS the in-flight entry's id; cancel it as shown above.
 - `poll_by == "task_id"` or `poll_by == "branch"` — the returned `request_id` names your own coalesced submission, not the in-flight entry. Treat the cancel as best-effort: `cancelled: false` / `state: "no_record"` (your own id was never enqueued) is the expected outcome here, not evidence of a problem. On `"branch"` specifically, a foreign or pre-restart merger owns the worktree — reaching the real entry isn't this caller's cancel to make. Re-check the actual state first (`merge_status(task_id=...)` / `merge_status(branch="task/<TASK_ID>")`, which self-resolves a landed merge via the git-authority tier); if that answer is epistemic, switch on its `reason` per [the shared reason switch](../_shared/merge-status-reasons.md#the-switch) before deciding anything further.
 
-Separately — if you're holding a `coalesce-*` train id from a `superseded` response's `superseded_by` (not from an `attached` submit's `poll_by`), it is **not** cancellable via `merge_cancel` either: `merge_cancel` looks the id up in `_waiters`, which is keyed on `MergeRequest.request_id` (`escalation/src/escalation/server.py::merge_cancel`), but a coalesce train is registered only through `_register_item` (`orchestrator/src/orchestrator/merge_lane/worker.py::SpeculativeMergeWorker._register_item`) and never as a waiter — so the call answers `cancelled: false` with the same epistemic state a `request_id` poll of the train id gives (`stale_record`, reason `coalesce_train_id`, once a member row exists). (The same docstring, `escalation/src/escalation/server.py::merge_cancel`, also describes a different mechanism — door/attach-coalesced *submissions* — not trains; its "use the in-flight request_id" remediation does not apply here.) There is no cancel path for an in-flight train — see [Follow the superseded successor](#follow-the-superseded-successor) instead.
+Separately — if you're holding a `coalesce-*` train id from a `superseded` response's `superseded_by` (not from an `attached` submit's `poll_by`), it is **not** cancellable via `merge_cancel` either: `merge_cancel` looks the id up in `_waiters`, which is keyed on `MergeRequest.request_id` (`escalation/src/escalation/server.py::merge_cancel`), but a coalesce train is registered only through `_register_item` (`orchestrator/src/orchestrator/merge_lane/worker.py::SpeculativeMergeWorker._register_item`) and never as a waiter — so the call answers `cancelled: false` with the same epistemic state a `request_id` poll of the train id gives (`stale_record`, reason `coalesce_train_id`, once a member row exists). (The same docstring, `escalation/src/escalation/server.py::merge_cancel`, also describes a different mechanism — door/attach-coalesced *submissions* — not trains; its "use the in-flight request_id" remediation does not apply here.) There is no cancel path for an in-flight coalesce train — see [Follow the superseded successor](#follow-the-superseded-successor) instead.
 
 ### 6. Fallback: direct merge
 
 **This fallback is ONLY for orchestrator down/congested — NEVER a response to an epistemic `merge_status` answer.**
+
+**Never for a docs-only branch** (every path it changes is a docs file): keep the branch and resubmit once the escalation MCP answers, since docs reach main only through the merge queue (CLAUDE.md §"Working in the main checkout"). A red-main fix follows that same section.
 
 If the escalation MCP is down (orchestrator not running), merge directly. There's no queue to race with.
 
@@ -439,7 +443,7 @@ After a successful direct merge:
 | Situation | Action |
 |-----------|--------|
 | Orchestrator running | Submit via `merge_request(wait_secs=100, verified_green=...)` — `True` only when verification actually passed, `False` otherwise — then poll `merge_status` |
-| Orchestrator not running | Direct `git merge --no-ff` |
+| Orchestrator not running | Docs-only branch: keep it, resubmit once the escalation MCP answers. Red-main fix: CLAUDE.md §"Working in the main checkout". Any other branch: direct `git merge --no-ff` |
 | Submit returns `queued` or `attached` | Durable intent confirmed; poll the handle `poll_by` names (`request_id` for `queued` and the `poll_by=="request_id"` arm; `task_id`/`branch` when `attached` discloses them) with 15 s→60 s backoff (realise each wait per [Waiting between polls](#waiting-between-polls)) |
 | `merge_status` returns an epistemic state | Switch on `reason` per [the shared reason switch](../_shared/merge-status-reasons.md#the-switch), never on ancestry exit codes. `prior_run_terminal` → report `last_outcome` and stop; resubmit only on a task_id-confirmed `never_submitted` with nothing queued for the branch. `poll_by == "branch"` arm: it is that arm's live state — keep polling to the 20-min ceiling — except `landing_unattributable`, which exits at once to verify. Never direct-merge in response to one. |
 | Terminal state arrived on an unscoped arm (`poll_by` `"branch"` or `"task_id"`) | Unconfirmed — a branch- or task-keyed poll can match a *prior* round's record on the same reused branch/task_id. A `done` with `kind: "found_on_main"` is git-authoritative — accept directly. Otherwise accept `done` only when the canonical ancestry check says landed (rc=0, or rc=128 with a merge-marker hit); re-check `get_merge_queue()` before acting on a `conflict`/`blocked`/`abandoned`. |

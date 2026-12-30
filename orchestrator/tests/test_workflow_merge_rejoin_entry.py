@@ -16,6 +16,7 @@ from unittest.mock import AsyncMock
 import pytest
 from _rejoin_workflow_rig import RejoinWorkflowRig
 from _workflow_helpers import _init_git_repo
+from escalation.models import Escalation
 from shared.merge_rejoin_record import (
     MERGE_REJOIN_METADATA_KEY,
     MergeRejoinRecord,
@@ -23,8 +24,10 @@ from shared.merge_rejoin_record import (
     RejoinStamp,
 )
 
+from orchestrator import rejoin_wait
 from orchestrator.merge_rejoin import FallThroughCause, RejoinStep
 from orchestrator.requeue_cause import RequeueCause
+from orchestrator.task_write import MetadataWriteFailed
 from orchestrator.workflow import WorkflowOutcome
 
 pytestmark = pytest.mark.medium
@@ -72,13 +75,14 @@ class _Scene(RejoinWorkflowRig):
         )
 
     def refuse_the_stamp_consume(self, refusal: str) -> None:
-        """The store does not land a ``merge_rejoin`` write: it answers False, or raises."""
-        async def _update_task(task_id: str, metadata: dict | None = None, **kwargs: Any):
+        """The store does not land a ``merge_rejoin`` write: it refuses it, or it is unreachable."""
+        async def _update_task(task_id: str, metadata: dict | None = None, **kwargs: Any) -> None:
             if isinstance(metadata, dict) and set(metadata) == {MERGE_REJOIN_METADATA_KEY}:
                 if refusal == 'raises':
-                    raise RuntimeError('task store unreachable')
-                return False
-            return True
+                    raise MetadataWriteFailed.unreachable(task_id, ConnectionError('task store unreachable'))
+                raise MetadataWriteFailed.refused(
+                    task_id, {'error': 'refused', 'error_type': 'LockCharterViolation'},
+                )
         self.f.update_task.side_effect = _update_task
 
     def stamped(self, *, tip: object = None, plan_files: list[str] | None = PLAN_FILES,
@@ -160,9 +164,11 @@ class TestAStampWithoutItsWorkFallsThroughToTheFullPipeline:
         pytest.param({'plan_files': None}, FallThroughCause.NO_PLAN, id='no_plan'),
         pytest.param({'plan_files': []}, FallThroughCause.PLAN_HAS_NO_FILES,
                      id='plan_has_no_files'),
-        pytest.param({'tip': NO_TIP}, FallThroughCause.WORK_MISSING, id='no_tip'),
+        pytest.param({'tip': NO_TIP}, FallThroughCause.TIP_UNRECORDED, id='no_tip'),
         pytest.param({'tip': 'orphaned'}, FallThroughCause.WORK_MISSING,
                      id='tip_not_in_head'),
+        pytest.param({'tip': 'f' * 40}, FallThroughCause.WORK_UNREADABLE,
+                     id='tip_unreadable'),
     ])
     async def test_it_plans_and_names_the_cause(
         self, scene: _Scene, stamp_args: dict, cause: FallThroughCause,
@@ -249,7 +255,7 @@ class TestNoStampLeavesTheMergeRetryFastPathAlone:
 
 
 STAMP_UNCONSUMED = 'review:10216:dd839bcef94d'
-REFUSALS = [pytest.param('returns_false', id='write_false'),
+REFUSALS = [pytest.param('refused', id='write_refused'),
             pytest.param('raises', id='write_raises')]
 
 
@@ -294,7 +300,7 @@ class TestAStampWhoseConsumeDoesNotLandRequeuesTheTask:
 
     async def test_a_stamp_that_outlived_its_rejoin_does_not_skip_review(self, scene: _Scene):
         scene.stamped(plan_files=None)
-        scene.refuse_the_stamp_consume('returns_false')
+        scene.refuse_the_stamp_consume('refused')
 
         first = await scene.run()
 
@@ -311,3 +317,45 @@ class TestAStampWhoseConsumeDoesNotLandRequeuesTheTask:
         assert [event['step'] for event in scene.rejoin_events()] == [
             RejoinStep.FELL_THROUGH.value,
         ]
+
+
+def _wait_alarm(scene: _Scene) -> Escalation:
+    """The L1 ``RejoinWaitPass`` files for a stamp left waiting."""
+    esc = Escalation(
+        id=scene.escalations.make_id(scene.wf.task_id), task_id=scene.wf.task_id,
+        agent_role=rejoin_wait.AGENT_ROLE, severity='blocking', category=rejoin_wait.CATEGORY,
+        summary=f'Task {scene.wf.task_id} has waited 7.0h to rejoin its merge phase',
+        detail='', suggested_action='investigate_and_retry', level=1,
+    )
+    scene.escalations.submit(esc)
+    return esc
+
+
+def _status(scene: _Scene, esc: Escalation) -> str | None:
+    record = scene.escalations.get(esc.id)
+    return None if record is None else record.status
+
+
+@pytest.mark.asyncio
+class TestTheWaitAlarmClosesWithTheStampConsume:
+    @pytest.mark.parametrize('stamp_args', [
+        pytest.param({}, id='merge_path'),
+        pytest.param({'plan_files': None}, id='fall_through'),
+    ])
+    async def test_a_landed_consume_resolves_it(self, scene: _Scene, stamp_args: dict):
+        scene.stamped(**stamp_args)
+        alarm = _wait_alarm(scene)
+
+        await scene.run()
+
+        assert _status(scene, alarm) == 'resolved'
+
+    @pytest.mark.parametrize('refusal', REFUSALS)
+    async def test_a_refused_consume_leaves_it_pending(self, scene: _Scene, refusal: str):
+        scene.stamped()
+        scene.refuse_the_stamp_consume(refusal)
+        alarm = _wait_alarm(scene)
+
+        await scene.run()
+
+        assert _status(scene, alarm) == 'pending'

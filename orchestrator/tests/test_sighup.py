@@ -146,8 +146,8 @@ def _exit_after_hup_then_term(
     status alone says whether SIGHUP terminated the child. The empty PATH
     keeps the gate's SIGHUP re-probe from spawning a real `claude`. The
     private TMPDIR confines the child gate's dead-PID probe-dir sweep (task
-    3086), which the in-process confinement plugin
-    (df_pytest_isolation.py::arm_usage_gate_sweep_confinement) cannot reach.
+    3086), which the in-process per-test tempdir
+    (df_pytest_isolation.py::private_tempdir) cannot reach.
     """
     script = tmp_path / 'sighup_shape.py'
     script.write_text(SIGHUP_SCRIPT)

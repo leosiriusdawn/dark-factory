@@ -13,7 +13,7 @@ import pytest
 from _git_root_helper import make_git_root
 from _invocation_ledger import invocation_rows
 from _invocation_tokens import LEDGER_TOKENS, agent_result_with_tokens
-from shared.cli_invoke import AgentResult
+from shared.cli_result import AgentResult
 from shared.cost_store import CostStore
 from shared.testing import make_gate_mock
 

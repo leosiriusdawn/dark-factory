@@ -1,0 +1,24 @@
+{
+  "task_id": "13019",
+  "reason": "task 13019: new unawaited-landing port and its intake done-callback; net-additive, no refactor",
+  "measures": [
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/intake_buffers.py",
+      "baseline": 70,
+      "current": 79
+    },
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/ports.py",
+      "baseline": 5,
+      "current": 6
+    },
+    {
+      "measure": "total:cognitive",
+      "key": "<cluster>",
+      "baseline": 6484,
+      "current": 6494
+    }
+  ]
+}

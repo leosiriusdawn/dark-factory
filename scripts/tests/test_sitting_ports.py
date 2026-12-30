@@ -7,7 +7,7 @@ from urllib.parse import urlsplit
 import pytest
 import yaml
 from fused_memory.config.schema import ReconciliationConfig
-from orchestrator.decision_registry import normalize_escalations_dir
+from shared.session.decisions import normalize_escalations_dir
 from sitting import ports
 
 pytestmark = [pytest.mark.whole_tree_guard]

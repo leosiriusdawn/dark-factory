@@ -14,7 +14,7 @@ from pathlib import Path
 import pytest
 from _orch_helpers import sanitized_probe_env
 
-pytestmark = pytest.mark.medium
+pytestmark = [pytest.mark.medium, pytest.mark.security_invariant]
 
 PROBE = 'DF_CLI_DOTENV_PROBE'
 

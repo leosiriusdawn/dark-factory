@@ -3,23 +3,27 @@
 A member parks merge-deferred to wait for a train.  It stays owned while a
 train the merge lane holds lists it, a live single merge request was submitted
 under its id (task 7022), a live workflow holds it, a live claimant or a
-pinning escalation holds it, or a peer of its declared train is still active.
-A member with none of these owners is abandoned.  The operator's view
+pinning escalation holds it, it carries a carrier hold
+(``metadata.merge_carrier_hold: true``, task 13019), or a peer of its declared
+train is still active.  A member with none of these owners is abandoned.  The operator's view
 of the sweep, including how to hold a member by hand, is OPERATIONS.md
 § "Abandoned merge-deferred members (task 4737)".
 """
 
 from __future__ import annotations
 
+import asyncio
 import enum
 import logging
 from collections import Counter
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
-from typing import TYPE_CHECKING, Any, Literal, Protocol
+from typing import TYPE_CHECKING, Any, Final, Literal, Protocol
 
-from escalation.models import Escalation
+from escalation.categories import EscalationCategory
+from escalation.filing import EscalationDraft, EscalationFiler, FilingPolicy, TaskSubject
+from shared.merge_carrier_hold import carrier_held
 from shared.task_claimant import is_stranded_any_status
 from shared.task_statuses import ACTIVE
 
@@ -29,17 +33,19 @@ from orchestrator.scheduler import train_order_key
 from orchestrator.task_status import TaskStatus
 
 if TYPE_CHECKING:
+    from escalation.models import Escalation
     from escalation.queue import EscalationQueue
 
 logger = logging.getLogger(__name__)
 
-MERGE_DEFERRED_ABANDONED_CATEGORY = 'merge_deferred_abandoned'
+MERGE_DEFERRED_ABANDONED_CATEGORY: Final[str] = EscalationCategory.MERGE_DEFERRED_ABANDONED.value
 
 _AGENT_ROLE = 'harness-merge-deferred-recovery'
 _RUNBOOK = 'OPERATIONS.md § "Abandoned merge-deferred members (task 4737)"'
 _ABSENT_OWNERS = (
     'no train in merge-lane custody, no live single merge request, no live workflow, '
-    'no live claimant, no pinning escalation and no active declared-train peer'
+    'no live claimant, no pinning escalation, no carrier hold (metadata.merge_carrier_hold) '
+    'and no active declared-train peer'
 )
 _LANDED: frozenset[MemberRedriveOutcome] = frozenset({
     MemberRedriveOutcome.ON_MAIN_ATTRIBUTED,
@@ -57,6 +63,7 @@ class ParkedOwner(enum.StrEnum):
     SINGLE_REQUEST = 'single_request'
     WORKFLOW = 'workflow'
     EXTERNAL_HOLD = 'external_hold'
+    CARRIER_HOLD = 'carrier_hold'
     TRAIN_PEER_ACTIVE = 'train_peer_active'
     NONE = 'none'
 
@@ -85,6 +92,7 @@ class ParkedMember:
     task_id: str
     declared_train: DeclaredTrainRef | None
     claimant_live: bool
+    carrier_held: bool = False
 
     @classmethod
     def from_task(
@@ -93,10 +101,12 @@ class ParkedMember:
         task_id = _task_id(task)
         if task_id is None:
             return None
+        metadata = task.get('metadata')
         return cls(
             task_id=task_id,
             declared_train=DeclaredTrainRef.from_task(task),
             claimant_live=not is_stranded_any_status(task, now, claimant_ttl),
+            carrier_held=carrier_held(metadata if isinstance(metadata, Mapping) else None),
         )
 
 
@@ -122,6 +132,7 @@ class OwnershipView:
     single_requests: frozenset[str]
     workflow_held: frozenset[str]
     externally_held: frozenset[str]
+    carrier_held: frozenset[str]
     declared_trains: Mapping[str, tuple[TrainPeer, ...]]
 
     def holds(self, task_id: str) -> bool:
@@ -130,6 +141,7 @@ class OwnershipView:
             or task_id in self.single_requests
             or task_id in self.workflow_held
             or task_id in self.externally_held
+            or task_id in self.carrier_held
         )
 
 
@@ -156,6 +168,8 @@ def owner_of(member: ParkedMember, view: OwnershipView) -> ParkedOwner:
         return ParkedOwner.WORKFLOW
     if member.task_id in view.externally_held:
         return ParkedOwner.EXTERNAL_HOLD
+    if member.task_id in view.carrier_held:
+        return ParkedOwner.CARRIER_HOLD
     if member.declared_train is not None and _train_peer_active(
         member.task_id, member.declared_train, view,
     ):
@@ -281,7 +295,7 @@ class AbandonedMemberSweep:
             if target.redrive_id in previous and not _submitted_since_view(requests, target):
                 target_outcomes = await _recover(lane, target)
                 outcomes.update(target_outcomes)
-                _file_escalation(escalations, target, target_outcomes)
+                await _file_escalation(escalations, target, target_outcomes)
         counts = Counter(owners.values())
         report = SweepReport(
             owners={owner: counts[owner] for owner in ParkedOwner},
@@ -347,6 +361,7 @@ def _ownership_view(
         externally_held=frozenset(
             m.task_id for m in snapshot.members if _externally_held(m, escalations)
         ),
+        carrier_held=frozenset(m.task_id for m in snapshot.members if m.carrier_held),
         declared_trains={train_id: tuple(peers) for train_id, peers in trains.items()},
     )
 
@@ -408,7 +423,7 @@ async def _redrive(
 
 @dataclass(frozen=True)
 class _Filing:
-    level: int
+    level: Literal[0, 1]
     severity: str
     suggested_action: str
     verdict: str
@@ -423,7 +438,7 @@ _STRANDED = _Filing(
 )
 
 
-def _file_escalation(
+async def _file_escalation(
     escalations: EscalationQueue | None,
     target: RecoveryTarget,
     outcomes: Mapping[str, MemberRedriveOutcome],
@@ -440,9 +455,11 @@ def _file_escalation(
         )
         return
     try:
-        if _already_filed(escalations, task_id, filing):
+        if await asyncio.to_thread(_already_filed, escalations, task_id, filing):
             return
-        escalations.submit(_escalation(escalations.make_id(task_id), target, acted, filing))
+        await EscalationFiler(escalations).file(
+            _draft(target, acted, filing), FilingPolicy.none(level=filing.level),
+        )
     except Exception:
         logger.warning(
             'Abandoned merge-deferred sweep: filing the escalation for %s failed',
@@ -462,23 +479,20 @@ def _render(outcomes: Mapping[str, MemberRedriveOutcome]) -> str:
     return ', '.join(f'{mid} {outcome}' for mid, outcome in outcomes.items())
 
 
-def _escalation(
-    escalation_id: str,
+def _draft(
     target: RecoveryTarget,
     outcomes: Mapping[str, MemberRedriveOutcome],
     filing: _Filing,
-) -> Escalation:
+) -> EscalationDraft:
     train = (
         f' (declared train {target.declared_train_id}: re-driven through its tip '
         f'{target.redrive_id}, not un-stacked)'
         if target.declared_train_id is not None else ''
     )
-    return Escalation(
-        id=escalation_id,
-        task_id=target.redrive_id,
+    return EscalationDraft(
+        subject=TaskSubject(target.redrive_id),
         agent_role=_AGENT_ROLE,
-        category=MERGE_DEFERRED_ABANDONED_CATEGORY,
-        level=filing.level,
+        category=EscalationCategory.MERGE_DEFERRED_ABANDONED,
         severity=filing.severity,
         suggested_action=filing.suggested_action,
         summary=(

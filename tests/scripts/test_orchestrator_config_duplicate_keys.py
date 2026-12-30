@@ -26,7 +26,7 @@ file and nothing else:
     package-bundled ``defaults.yaml``;
   * ``orchestrator/src/orchestrator/config.py::YamlSettingsSource`` — the
     project config, ``dark-factory-orchestrator.yaml``;
-  * ``orchestrator/src/orchestrator/config.py::_discover_module_configs`` —
+  * ``orchestrator/src/orchestrator/config.py::discover_module_configs`` —
     every discovered ``<prefix>/orchestrator.yaml``.
 
 Only in those does a duplicate key degrade a RUNNING orchestrator silently. A
@@ -450,7 +450,7 @@ def _orchestrator_config_paths(module_configs: dict[str, ModuleConfig]) -> list[
     """Every yaml file the orchestrator's own loaders read, in a deterministic order.
 
     TAKES THE ALREADY-DISCOVERED MAPPING, never the callable that produces it.
-    ``_discover_module_configs`` is a full recursive walk of the repo — its own
+    ``config.discover_module_configs`` is a full recursive walk of the repo — its own
     docstring flags the cost on a large tree — so a caller that wants both the
     paths and the prefixes behind them would run it twice, and would then be
     reasoning about two separate OBSERVATIONS of discovery rather than one.

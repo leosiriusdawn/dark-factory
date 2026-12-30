@@ -328,8 +328,15 @@ class ClosedTools:
             'record_defect_outcome', task_id=task_id, ref=ref, event=dict(event), agent_id=FILER_IDENTITY
         )
 
-    def cancel(self, task_id: str) -> None:
-        self._call('set_task_status', id=task_id, status=TaskStatus.CANCELLED.value, agent_id=FILER_IDENTITY)
+    def cancel(self, task_id: str, *, note: str) -> None:
+        """Cancel a filer task as moot, *note* saying why (docs/task-authoring.md §9)."""
+        self._call(
+            'set_task_status',
+            id=task_id,
+            status=TaskStatus.CANCELLED.value,
+            agent_id=FILER_IDENTITY,
+            cancel_reason={'kind': 'moot', 'note': note},
+        )
 
 
 @dataclass(frozen=True)

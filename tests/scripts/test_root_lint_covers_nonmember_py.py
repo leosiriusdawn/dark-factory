@@ -295,7 +295,7 @@ def test_root_lint_command_targets_every_root_level_and_skills_py() -> None:
     """The root ``lint_command``'s ruff leg must target the guarded ``.py`` files.
 
     The root ``lint_command`` is the ONLY available lever for the two repo-root
-    files: ``_discover_module_configs`` explicitly SKIPS a root-level config
+    files: ``discover_module_configs`` explicitly SKIPS a root-level config
     (``prefix == '.'``), so ``conftest.py`` / ``df_pytest_isolation.py`` can
     never belong to a module config. That makes it the only lever for
     DECLARING them as lint targets — not for getting them linted on change.
@@ -362,7 +362,7 @@ def test_root_lint_command_targets_every_root_level_and_skills_py() -> None:
             f"(task 3485) — nothing else lints it either: scripts/"
             f"orchestrator.yaml targets scripts/, tests/scripts/"
             f"orchestrator.yaml targets tests/scripts/, and "
-            f"_discover_module_configs skips a root-level config "
+            f"discover_module_configs skips a root-level config "
             f"(prefix == '.'), so a repo-root .py can never belong to a module "
             f"config. Add {rel!r} (or an ancestor directory) to the ruff head; "
             f"targets: {targets}"

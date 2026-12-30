@@ -1,7 +1,7 @@
-# The After= below omits pytest-jobserver.service and reify-jobserver.service on
-# purpose: stream-touch is a Cargo workspace whose verify lane runs plain
-# `cargo test --workspace` / `cargo clippy` and never opts into either shared
-# jobserver. If it ever does, add the jobserver unit to After= with it.
+# The After= below omits reify-jobserver.service on purpose: stream-touch is a
+# Cargo workspace whose verify lane runs plain `cargo test --workspace` /
+# `cargo clippy` and never opts into reify's jobserver. If it ever does, add
+# reify-jobserver.service to After= with it.
 
 [Unit]
 Description=Stream Touch Orchestrator (supervised)

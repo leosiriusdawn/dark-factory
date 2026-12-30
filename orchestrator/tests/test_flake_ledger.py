@@ -35,6 +35,7 @@ import re
 import sqlite3
 import time
 from collections import Counter
+from collections.abc import Sequence
 from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, cast
@@ -42,6 +43,12 @@ from typing import Any, cast
 import pytest
 from _flake_golden import merge_gate_deflake_description
 from _orch_helpers import mcp_tool_envelope
+from shared.task_deferral import (
+    LegacyUnknownDeferral,
+    PlanningDeferral,
+    UntilConditionDeferral,
+    record_to_json,
+)
 from shared.task_submit import SubmitFailed, SubmitOutcome, SubmittedTask, SubmittedTicket
 
 # Column order is pinned, not merely presence: run_store.py:53-58 establishes
@@ -60,6 +67,8 @@ _OCCURRENCE_COLUMNS = [
     'task_id',
     'psi_cpu_some10',
     'detail',
+    'failing_host',
+    'rerun_host',
 ]
 
 _DEBT_COLUMNS = [
@@ -486,8 +495,7 @@ class TestFailureEvidence:
         from orchestrator.flake_ledger import EvidenceKind, FailureEvidence
 
         e = FailureEvidence(kind=EvidenceKind.failed, first_line='AssertionError: x')
-        with pytest.raises(dataclasses.FrozenInstanceError):
-            cast(Any, e).first_line = 'other'
+        pytest.raises(dataclasses.FrozenInstanceError, setattr, e, 'first_line', 'other')
 
     def test_record_dir_defaults_to_none(self) -> None:
         from orchestrator.flake_ledger import EvidenceKind, FailureEvidence
@@ -987,6 +995,25 @@ class TestFlakeSuppressionFromWire:
             _oversized_report(), FAILURE_REPORT_MAX_CHARS,
         )
 
+    def test_the_ids_a_rerun_failed_again_round_trip_as_a_tuple(self) -> None:
+        from orchestrator.flake_ledger import FlakeVerdict, flake_suppression_from_wire
+
+        s = _suppression(verdict=FlakeVerdict.fails_in_isolation, failed_again=('a/tests/test_a.py::t',))
+
+        rt = flake_suppression_from_wire(self._wire(s))
+
+        assert rt == s
+        assert rt is not None and isinstance(rt.failed_again, tuple)
+
+    def test_an_old_producer_with_no_failed_again_key_rebuilds_with_it_empty(self) -> None:
+        from orchestrator.flake_ledger import flake_suppression_from_wire
+
+        d = self._wire(_suppression())
+        d.pop('failed_again', None)
+
+        rt = flake_suppression_from_wire(d)
+        assert rt is not None and rt.failed_again == ()
+
     def test_the_reconstruction_is_frozen_like_the_original(self) -> None:
         """A wire-built suppression is a value too — the recorder must not be able to
         amend an observation it merely transports."""
@@ -1136,9 +1163,10 @@ class TestRecordFlakeOccurrence:
         assert _rows(db_path, 'SELECT COUNT(*) AS n FROM flake_occurrence')[0]['n'] == 1
 
 
-class TestOccurrenceEvidenceInDetail:
-    """A suppression's per-test evidence lands in that test's row's ``detail``; a row
-    with no evidence keeps today's bytes."""
+class TestOccurrenceDetail:
+    """A suppression's per-test evidence lands in that test's row's ``detail``, and an
+    offline-lane suppression's ``command`` in every row's (task 14537); a row with
+    neither keeps today's bytes."""
 
     A = 'tests/test_a.py::test_one'
     B = 'tests/test_a.py::test_two'
@@ -1247,6 +1275,61 @@ class TestOccurrenceEvidenceInDetail:
 
         assert self._details(db_path) == {self.A: '{}', self.B: '{}'}
         assert 'evidence' in caplog.text
+
+    def test_an_unknown_test_row_names_its_command(self, tmp_path: Path) -> None:
+        from orchestrator.flake_ledger import UNKNOWN_TEST_ID, FlakeVerdict, record_flake_occurrence
+
+        db_path = tmp_path / 'runs.db'
+        s = _suppression(
+            verdict=FlakeVerdict.unconfirmable,
+            test_ids=(),
+            unconfirmable_reason='confirm_exited_nonzero_naming_no_test',
+            call_site='offline_lane',
+            command='verify-cache-report',
+        )
+        record_flake_occurrence(db_path, 'dark_factory', s, merge_sha=None, task_id=None)
+
+        details = self._details(db_path)
+        assert list(details) == [UNKNOWN_TEST_ID]
+        assert json.loads(details[UNKNOWN_TEST_ID]) == {
+            'unconfirmable_reason': 'confirm_exited_nonzero_naming_no_test',
+            'command': 'verify-cache-report',
+        }
+
+    def test_every_per_test_row_names_its_command_beside_its_evidence(self, tmp_path: Path) -> None:
+        from orchestrator.flake_ledger import record_flake_occurrence
+
+        db_path = tmp_path / 'runs.db'
+        s = _suppression(
+            test_ids=(self.A, self.B),
+            call_site='offline_lane',
+            evidence={self.A: self._evidence()},
+            command='integration',
+        )
+        record_flake_occurrence(db_path, 'dark_factory', s, merge_sha=None, task_id=None)
+
+        details = {test_id: json.loads(d) for test_id, d in self._details(db_path).items()}
+        assert details == {
+            self.A: {
+                'command': 'integration',
+                'evidence': {
+                    'kind': 'failed',
+                    'first_line': 'AssertionError: 1 != 2',
+                    'record_dir': '/records/p1',
+                },
+            },
+            self.B: {'command': 'integration'},
+        }
+
+    def test_a_suppression_without_a_command_keeps_todays_bytes(self, tmp_path: Path) -> None:
+        from orchestrator.flake_ledger import record_flake_occurrence
+
+        db_path = tmp_path / 'runs.db'
+        s = _suppression()
+        assert s.command is None
+        record_flake_occurrence(db_path, 'dark_factory', s, merge_sha=None, task_id=None)
+
+        assert self._details(db_path) == {self.A: '{}'}
 
 
 class TestRecordFlakeOccurrenceIdempotence:
@@ -1864,6 +1947,133 @@ class TestReadOccurrences:
         assert read_occurrences(tmp_path / 'absent' / 'runs.db') == []
 
 
+
+class TestOccurrenceHosts:
+    """Task 10240: every observation records WHERE the red ran and WHERE the
+    discriminator observed it (and ran any re-run), so a cross-host flake verdict is
+    visible in the ledger rather than inferred."""
+
+    # The flake_occurrence DDL as it stood BEFORE task 10240, copied literally so the
+    # migration test proves an older ledger, not today's schema minus two columns.
+    _PRE_HOST_DDL = """\
+CREATE TABLE IF NOT EXISTS flake_occurrence (   -- append-only; many rows per test; the evidence trail
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    observed_at     TEXT    NOT NULL,   -- ISO-8601 UTC, LEDGER-OWNED (§5.4)
+    test_id         TEXT    NOT NULL,   -- pytest node-id, or script-suite test name
+    project_id      TEXT    NOT NULL,   -- denormalised: the dashboard aggregates across runs.db files
+    verdict         TEXT    NOT NULL,   -- passes_in_isolation | fails_in_isolation | unconfirmable
+    call_site       TEXT    NOT NULL,   -- merge_gate | main_probe | chronic_marker | offline_lane
+    runner          TEXT,               -- 'local' | remote host name — WHERE the discriminator ran
+    merge_sha       TEXT,
+    task_id         TEXT,
+    psi_cpu_some10  REAL,               -- host pressure AT observation (shared.psi), NULL if read_ok=False
+    detail          TEXT    DEFAULT '{}'
+);
+"""
+
+    def test_both_hosts_land_on_every_per_test_row(self, tmp_path: Path) -> None:
+        from orchestrator.flake_ledger import read_occurrences, record_flake_occurrence
+
+        db_path = tmp_path / 'runs.db'
+        s = _suppression(
+            test_ids=('tests/test_a.py::test_one', 'tests/test_b.py::test_two'),
+            failing_host='host-a',
+            rerun_host='host-b',
+        )
+        record_flake_occurrence(db_path, 'dark_factory', s, merge_sha='abc', task_id='1')
+
+        rows = read_occurrences(db_path)
+        assert len(rows) == 2
+        assert [(r.failing_host, r.rerun_host) for r in rows] == [('host-a', 'host-b')] * 2
+        raw = _rows(db_path, 'SELECT failing_host, rerun_host FROM flake_occurrence')
+        assert raw == [{'failing_host': 'host-a', 'rerun_host': 'host-b'}] * 2
+
+    def test_an_observation_without_hosts_records_null(self, tmp_path: Path) -> None:
+        from orchestrator.flake_ledger import read_occurrences, record_flake_occurrence
+
+        db_path = tmp_path / 'runs.db'
+        s = _suppression()
+        assert s.failing_host is None and s.rerun_host is None
+        record_flake_occurrence(db_path, 'dark_factory', s, merge_sha=None, task_id=None)
+
+        (row,) = read_occurrences(db_path)
+        assert (row.failing_host, row.rerun_host) == (None, None)
+        raw = _rows(db_path, 'SELECT failing_host, rerun_host FROM flake_occurrence')
+        assert raw == [{'failing_host': None, 'rerun_host': None}]
+
+    def test_both_hosts_cross_the_wire(self) -> None:
+        from orchestrator.flake_ledger import flake_suppression_from_wire
+        from orchestrator.verify import VerifyResult
+        from orchestrator.verify_runner import result_to_dict
+
+        s = _suppression(failing_host='host-a', rerun_host='host-b')
+        vr = VerifyResult(
+            passed=False, test_output='', lint_output='', type_output='', summary='',
+            flake_suppression=s,
+        )
+        wire = json.loads(json.dumps(result_to_dict(vr)))['flake_suppression']
+        assert (wire['failing_host'], wire['rerun_host']) == ('host-a', 'host-b')
+
+        rt = flake_suppression_from_wire(wire)
+        assert rt is not None
+        assert rt == s
+        assert (rt.failing_host, rt.rerun_host) == ('host-a', 'host-b')
+
+    def test_an_older_remotes_payload_without_hosts_rebuilds_with_none(self) -> None:
+        import dataclasses
+
+        from orchestrator.flake_ledger import flake_suppression_from_wire
+
+        wire = json.loads(json.dumps(dataclasses.asdict(_suppression())))
+        del wire['failing_host']
+        del wire['rerun_host']
+
+        rt = flake_suppression_from_wire(wire)
+        assert rt is not None
+        assert (rt.failing_host, rt.rerun_host) == (None, None)
+        assert rt.test_ids == ('tests/test_a.py::test_one',)
+
+    def _seed_pre_host_ledger(self, db_path: Path) -> None:
+        conn = sqlite3.connect(str(db_path))
+        try:
+            conn.executescript(self._PRE_HOST_DDL)
+            conn.execute(
+                'INSERT INTO flake_occurrence (observed_at, test_id, project_id, verdict, '
+                ' call_site, runner) '
+                "VALUES ('2026-08-01T00:00:00+00:00', 'tests/test_old.py::test_old', "
+                " 'dark_factory', 'passes_in_isolation', 'merge_gate', 'laptop')",
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+    def test_an_older_ledger_gains_both_columns_and_keeps_its_row(
+        self, tmp_path: Path,
+    ) -> None:
+        from orchestrator.flake_ledger import read_occurrences, record_flake_occurrence
+
+        db_path = tmp_path / 'runs.db'
+        self._seed_pre_host_ledger(db_path)
+
+        (old,) = read_occurrences(db_path)
+        assert old.test_id == 'tests/test_old.py::test_old'
+        assert (old.failing_host, old.rerun_host) == (None, None)
+        assert _column_names(db_path, 'flake_occurrence') == _OCCURRENCE_COLUMNS
+
+        record_flake_occurrence(
+            db_path,
+            'dark_factory',
+            _suppression(failing_host='host-a', rerun_host='host-a'),
+            merge_sha=None,
+            task_id=None,
+        )
+        rows = read_occurrences(db_path)
+        assert [(r.test_id, r.failing_host, r.rerun_host) for r in rows] == [
+            ('tests/test_old.py::test_old', None, None),
+            ('tests/test_a.py::test_one', 'host-a', 'host-a'),
+        ]
+
+
 def _debt_row(**overrides):
     """A :class:`DebtRow` for the pure-builder tests — no DB round-trip needed."""
     from orchestrator.flake_ledger import DebtRow
@@ -1935,8 +2145,7 @@ class TestDebtContext:
     def test_is_frozen(self) -> None:
         import dataclasses
 
-        with pytest.raises(dataclasses.FrozenInstanceError):
-            cast(Any, _lane_context()).command = 'other'
+        pytest.raises(dataclasses.FrozenInstanceError, setattr, _lane_context(), 'command', 'other')
 
     def test_debt_trigger_has_exactly_four_members(self) -> None:
         from orchestrator.flake_ledger import DebtTrigger
@@ -2193,6 +2402,7 @@ class TestBuildDeflakeTaskArguments:
             'flake_debt_test': row.test_id,
             'flake_debt_open_count': 3,
             'flake_debt_opened_at': '2026-08-01T09:30:00+00:00',
+            'failing_test_keys': [row.test_id],
         }
 
     def test_every_cycle_title_names_its_cycle(self) -> None:
@@ -2292,6 +2502,7 @@ class TestBuildDeflakeTaskArguments:
             'flake_debt_test': row.test_id,
             'flake_debt_open_count': row.open_count,
             'flake_debt_opened_at': row.opened_at,
+            'failing_test_keys': [row.test_id],
         }
 
     def test_with_no_context_the_text_is_the_merge_gates(self) -> None:
@@ -2696,7 +2907,7 @@ class _FakeTaskClient:
     debt without one).  ζ fills the seam, so the fake grows the other two methods plus
     injectable returns and failures.
 
-    ``calls`` records METHOD NAMES in order across all three methods, which is what lets
+    ``calls`` records METHOD NAMES in order across all its methods, which is what lets
     a test assert ORDERING (e.g. that ``get_statuses`` really was consulted BEFORE a
     filing) rather than only per-method counts.
 
@@ -2780,6 +2991,18 @@ class _FakeTaskClient:
         self.commit_calls.append(list(task_ids))
         if self._commit_raises is not None:
             raise self._commit_raises
+
+    async def find_tasks_by_metadata(
+        self, key: str, value: str | None, statuses: Sequence[str], *, include_value: bool = False,
+    ) -> tuple[list[dict], Exception | None]:
+        self.calls.append('find_tasks_by_metadata')
+        return [], None
+
+    async def merge_task_metadata(
+        self, task_id: str, metadata: dict, *, additive: bool,
+    ) -> Exception | None:
+        self.calls.append('merge_task_metadata')
+        return None
 
 
 @pytest.mark.asyncio
@@ -3201,7 +3424,7 @@ class TestOpenDebtFilesTheDeflakeTask:
         await open_debt(db_path, 'dark_factory', self.TEST_ID, task_client=client, now=self.NOW)
 
         assert client.statuses_calls == []
-        assert client.calls == ['submit_task', 'commit_planning']
+        assert client.calls == ['find_tasks_by_metadata', 'submit_task', 'commit_planning']
 
     async def test_no_client_files_nothing_and_says_so(self, tmp_path: Path, caplog) -> None:
         """The storeless callers (a CLI, ε's two other ``_run_post_merge_verify``
@@ -3255,6 +3478,31 @@ class TestOpenDebtFilesTheDeflakeTask:
 
         assert client.calls == []
         assert _rows(db_path, 'SELECT COUNT(*) AS n FROM flake_debt')[0]['n'] == 0
+
+
+_DEFERRED_AT = datetime(2026, 8, 6, 11, 0, tzinfo=UTC)
+_UNTIL_CONDITION_DEFERRAL = record_to_json(
+    UntilConditionDeferral(
+        condition='the flaky fixture is rewritten upstream',
+        deferred_at=_DEFERRED_AT,
+        stamped_at=_DEFERRED_AT,
+        stamped_by='claude-interactive',
+    )
+)
+_LEGACY_UNKNOWN_DEFERRAL = record_to_json(
+    LegacyUnknownDeferral(deferred_at=None, stamped_at=_DEFERRED_AT, stamped_by=None)
+)
+_INVALID_DEFERRAL = {'kind': 'until_condition'}
+_PLANNING_DEFERRAL = record_to_json(
+    PlanningDeferral(deferred_at=_DEFERRED_AT, stamped_at=_DEFERRED_AT, stamped_by='orchestrator')
+)
+
+
+def _deferred_task(task_id: str, deferral: dict | None) -> dict:
+    """*task_id* as ``get_task`` returns it while ``deferred``, carrying *deferral* as
+    its ``metadata.deferral`` (none at all when it is ``None``)."""
+    metadata = {} if deferral is None else {'deferral': deferral}
+    return {'id': task_id, 'status': 'deferred', 'metadata': metadata}
 
 
 @pytest.mark.asyncio
@@ -3382,6 +3630,79 @@ class TestOpenDebtRecorroboratesTheOwner:
 
         assert client.submit_calls == []
         assert client.commit_calls == [['task-901']]
+        assert _owner(db_path, self.TEST_ID) == 'task-901'
+        assert row is not None and row.owner_task_id == 'task-901'
+
+    @pytest.mark.parametrize(
+        'deferral',
+        [_UNTIL_CONDITION_DEFERRAL, _LEGACY_UNKNOWN_DEFERRAL, _INVALID_DEFERRAL],
+        ids=['until_condition', 'legacy_unknown', 'invalid'],
+    )
+    async def test_an_owner_held_by_its_deferral_is_kept_and_not_committed(
+        self, tmp_path: Path, deferral: dict
+    ) -> None:
+        """A ``deferred`` owner whose ``metadata.deferral`` is a hold that a planning
+        commit does not release is HELD, not half-filed: someone parked it on purpose,
+        or nobody can tell why it is parked.  ``commit_planning`` would be refused by the
+        server's deferral gate, so the ledger does not send it.  The owner still answers
+        for the debt, so the row keeps it and is not unowned."""
+        from orchestrator.flake_ledger import open_debt
+
+        db_path = tmp_path / 'runs.db'
+        await self._seed(db_path)
+        client = _FakeTaskClient(tasks={'task-901': _deferred_task('task-901', deferral)})
+
+        row = await open_debt(
+            db_path, 'dark_factory', self.TEST_ID, task_client=client, now=self.LATER
+        )
+
+        assert client.submit_calls == []
+        assert client.commit_calls == []
+        assert _owner(db_path, self.TEST_ID) == 'task-901'
+        assert row is not None and row.owner_task_id == 'task-901'
+
+    @pytest.mark.parametrize(
+        'deferral', [_PLANNING_DEFERRAL, None], ids=['planning', 'absent']
+    )
+    async def test_an_owner_parked_by_its_own_planning_filing_is_completed(
+        self, tmp_path: Path, deferral: dict | None
+    ) -> None:
+        """A planning record, or none at all, is the parking ``planning_mode`` itself
+        leaves: the half-filed owner the ``deferred`` arm exists to finish."""
+        from orchestrator.flake_ledger import open_debt
+
+        db_path = tmp_path / 'runs.db'
+        await self._seed(db_path)
+        client = _FakeTaskClient(tasks={'task-901': _deferred_task('task-901', deferral)})
+
+        await open_debt(db_path, 'dark_factory', self.TEST_ID, task_client=client, now=self.LATER)
+
+        assert client.submit_calls == []
+        assert client.commit_calls == [['task-901']]
+        assert _owner(db_path, self.TEST_ID) == 'task-901'
+
+    async def test_a_deferred_owner_read_only_through_the_fallback_is_held(
+        self, tmp_path: Path
+    ) -> None:
+        """When the lazy close's ``get_task`` failed, the ``get_statuses`` fallback reads
+        only the word ``deferred``: no record was read, so whether a planning commit
+        would release the owner is unknown.  The fail-safe direction keeps the owner and
+        commits nothing; the next suppression reads it again."""
+        from orchestrator.flake_ledger import open_debt
+
+        db_path = tmp_path / 'runs.db'
+        await self._seed(db_path)
+        client = _FakeTaskClient(
+            statuses={'task-901': 'deferred'}, task_error=RuntimeError('get_task down')
+        )
+
+        row = await open_debt(
+            db_path, 'dark_factory', self.TEST_ID, task_client=client, now=self.LATER
+        )
+
+        assert client.statuses_calls == [['task-901']]
+        assert client.submit_calls == []
+        assert client.commit_calls == []
         assert _owner(db_path, self.TEST_ID) == 'task-901'
         assert row is not None and row.owner_task_id == 'task-901'
 
@@ -3559,7 +3880,7 @@ class TestOpenDebtClosesAFinishedCycle:
 
         await open_debt(db_path, 'dark_factory', self.TEST_ID, task_client=client, now=self.LATER)
 
-        assert client.calls == ['get_task', 'submit_task', 'commit_planning']
+        assert client.calls == ['get_task', 'find_tasks_by_metadata', 'submit_task', 'commit_planning']
 
     async def test_a_naive_now_warns_once_when_wired(self, tmp_path: Path, caplog) -> None:
         """One observation instant serves the resolution AND the upsert, so a naive
@@ -3759,7 +4080,7 @@ class TestOpenDebtNeverReplacesAFinishedOwner:
         assert len(seen) == 1, seen
         assert seen[0].open_count == 2
         assert seen[0].prior_resolving_commit == self.COMMIT
-        assert healed.calls == ['get_task', 'submit_task', 'commit_planning']
+        assert healed.calls == ['get_task', 'find_tasks_by_metadata', 'submit_task', 'commit_planning']
         assert _owner(db_path, self.TEST_ID) == 'task-902'
 
     @pytest.mark.parametrize(
@@ -4686,7 +5007,7 @@ class TestReEntryDischargesTheOwner:
             db_path, 'dark_factory', self.TEST_ID, task_client=client, now=self.T2
         )
 
-        assert client.calls == ['submit_task', 'commit_planning'], client.calls
+        assert client.calls == ['find_tasks_by_metadata', 'submit_task', 'commit_planning'], client.calls
         assert row is not None and row.owner_task_id == 'task-902'
         stored = read_debt(db_path, self.TEST_ID)
         assert stored is not None and stored.owner_task_id == 'task-902'
@@ -5523,7 +5844,7 @@ class TestOpenDebtInvariantDegrades:
             db_path, 'dark_factory', self.TEST_ID, task_client=recovered, now=self.LATER
         )
 
-        assert recovered.calls == ['submit_task', 'commit_planning'], (
+        assert recovered.calls == ['find_tasks_by_metadata', 'submit_task', 'commit_planning'], (
             'an unowned row is a FRESH filing — it must not consult get_statuses'
         )
         assert _owner(db_path, self.TEST_ID) == 'task-907'
@@ -5791,7 +6112,7 @@ class TestOpenDebtOwnerClaimIsConditional:
                 db_path, 'dark_factory', self.TEST_ID, task_client=client, now=self.LATER
             )
 
-        assert client.calls == ['get_task', 'submit_task'], client.calls
+        assert client.calls == ['get_task', 'find_tasks_by_metadata', 'submit_task'], client.calls
         assert _owner(db_path, self.TEST_ID) == 'task-winner'
         _assert_logged_loudly(caplog)
         assert 'task-loser' in caplog.text
@@ -5953,6 +6274,10 @@ class _RoutingMcpSession:
         return [name for name, _ in self.calls]
 
 
+# The owner index answers no open owner, so the ledger files its own (task 12715).
+_NO_OPEN_OWNER = {'results': [], 'pagination': {'has_more': False}}
+
+
 @pytest.mark.asyncio
 class TestOpenDebtOverTheRealAdapter:
     """The COMPOSED path: real ``open_debt`` over the real
@@ -5997,7 +6322,11 @@ class TestOpenDebtOverTheRealAdapter:
         from orchestrator.flake_ledger import open_debt
 
         session = _RoutingMcpSession(
-            {'submit_task': {'task_id': owner}, 'commit_planning': {'success': True}}
+            {
+                'find_tasks_by_metadata': _NO_OPEN_OWNER,
+                'submit_task': {'task_id': owner},
+                'commit_planning': {'success': True},
+            }
         )
         await open_debt(
             db_path,
@@ -6069,6 +6398,7 @@ class TestOpenDebtOverTheRealAdapter:
         session = _RoutingMcpSession(
             {
                 'get_statuses': {'statuses': {}},
+                'find_tasks_by_metadata': _NO_OPEN_OWNER,
                 'submit_task': {'task_id': 'task-902'},
                 'commit_planning': {'success': True},
             }
@@ -6128,6 +6458,7 @@ class TestOpenDebtOverTheRealAdapter:
         session = _RoutingMcpSession(
             {
                 'get_task': _done_task('task-901', commit),
+                'find_tasks_by_metadata': _NO_OPEN_OWNER,
                 'submit_task': {'task_id': 'task-902'},
                 'commit_planning': {'success': True},
             }
@@ -6141,7 +6472,9 @@ class TestOpenDebtOverTheRealAdapter:
             now=self.LATER,
         )
 
-        assert session.dispatched == ['get_task', 'submit_task', 'commit_planning']
+        assert session.dispatched == [
+            'get_task', 'find_tasks_by_metadata', 'submit_task', 'commit_planning',
+        ]
         assert row is not None
         assert row.open_count == 2
         assert row.prior_resolving_commit == commit
@@ -6187,7 +6520,10 @@ class TestOpenDebtOverTheRealAdapter:
         from orchestrator.flake_ledger import open_debt
 
         session = _RoutingMcpSession(
-            {'submit_task': {'error': 'backlog full', 'error_type': 'BacklogFullError'}}
+            {
+                'find_tasks_by_metadata': _NO_OPEN_OWNER,
+                'submit_task': {'error': 'backlog full', 'error_type': 'BacklogFullError'},
+            }
         )
 
         with caplog.at_level(logging.WARNING):
@@ -6199,7 +6535,7 @@ class TestOpenDebtOverTheRealAdapter:
                 now=self.NOW,
             )
 
-        assert session.dispatched == ['submit_task']
+        assert session.dispatched == ['find_tasks_by_metadata', 'submit_task']
         assert _warnings_by_logger(caplog) == {
             'orchestrator.chronic_flake': 1,
             'orchestrator.flake_ledger': 1,

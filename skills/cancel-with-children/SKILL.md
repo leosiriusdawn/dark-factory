@@ -1,6 +1,6 @@
 ---
 name: cancel-with-children
-description: "Cancel a task together with a disposition for every live child: the tasks spawned from it, the tasks depending on it, and the tasks in other projects depending on it. Use it before cancelling ANY task, on a `cancel_children_undispositioned` refusal, and to resolve a cancel-children residue record (`--late`). Reads `get_cancel_children`, decides each child with the shared decision table, then makes ONE `set_task_status(<id>, 'cancelled', children=..., superseded_by=...)` call, or `resolve_issue(action='abandon', ...)` when an L2 holds the task."
+description: "Cancel a task together with a disposition for every live child: the tasks spawned from it, the tasks depending on it, and the tasks in other projects depending on it. Use it before cancelling ANY task, on a `cancel_children_undispositioned` refusal, and to resolve a cancel-children residue record (`--late`). Reads `get_cancel_children`, decides each child with the shared decision table, then makes ONE `set_task_status(<id>, 'cancelled', children=..., superseded_by=..., cancel_reason=...)` call, or `resolve_issue(action='abandon', ...)` when an L2 holds the task."
 argument-hint: "<task id> [--late] [superseded by <ids>]"
 ---
 
@@ -24,7 +24,7 @@ Call `get_cancel_children(<id>, project_root, superseded_by=[<superseding ids>])
 
 `external_dependents_checked: false` means the other projects could not be read, so their dependents are unknown, not absent. Do not cancel: ask.
 
-Supply a complete map whatever the view's `enforce` says. With `enforce` false an undispositioned cancel is let through, and every child it leaves undecided becomes a residue record.
+Supply a complete map: a cancel that leaves a live child without a disposition is refused `cancel_children_undispositioned`.
 
 ## Step 2 — decide each child
 
@@ -62,7 +62,7 @@ A `fold` or `moot` candidate whose row says `has_live_children` is refused until
 
 ## Step 5 — one call, then read the result
 
-Make ONE call: `set_task_status(<id>, 'cancelled', project_root, children={...}, superseded_by=[...])`. A child named in `superseded_by` with no entry defaults to `keep`.
+Make ONE call: `set_task_status(<id>, 'cancelled', project_root, children={...}, superseded_by=[...], cancel_reason={'kind': 'superseded_by'})`, or another `cancel_reason` kind when nothing supersedes it (docs/task-authoring.md §9). A child named in `superseded_by` with no entry defaults to `keep`.
 
 When an L2 escalation holds the task, abandon that L2 instead. An abandon cancels the L2's task and the task of each of its pending members, so run steps 1–4 for each of those tasks and send ONE flat `children` map covering all their children, plus `superseded_by`. `resolution_class` is required at L2. Set `ruled_by_human=True` only when a human ruled on this record and `resolution` cites the ruling; otherwise `False`.
 
@@ -80,10 +80,7 @@ mcp__escalation__resolve_issue(
 
 `orchestrator/tests/test_cancel_with_children_skill_abandon.py` runs this example as written, through a real escalation server and a real orchestrator harness, so keep it one literal call.
 
-On success `set_task_status` lists `executed`: what was done to each child. An abandon's success is the dismissed record, carrying the `children` and `superseded_by` it recorded; the orchestrator then cancels each abandoned task, children before parents. Two keys on it need action:
-
-- `cancel_children_would_refuse`, present while `cancel_children.enforce` is off: the abandon went through, but the children in its `undispositioned` were not decided. Each becomes a residue record; decide them in late mode.
-- `task_status_effect: 'none_no_orchestrator'`: nothing was cancelled. Cancel each abandoned task yourself through `set_task_status`, each with its own children from the map, children before parents.
+On success `set_task_status` lists `executed`: what was done to each child. An abandon's success is the dismissed record, carrying the `children` and `superseded_by` it recorded; the orchestrator then cancels each abandoned task, children before parents. If the response carries `task_status_effect: 'none_no_orchestrator'`, nothing was cancelled: cancel each abandoned task yourself through `set_task_status`, each with its own children from the map, children before parents.
 
 A cancel the orchestrator's gate refuses later comes back as a new L2 `scope_violation` naming the refused children, with the task left blocked: run this skill again for that L2 (`escalation/src/escalation/server.py::resolve_issue`, `orchestrator/src/orchestrator/abandon_cascade.py::file_abandon_refusal`).
 

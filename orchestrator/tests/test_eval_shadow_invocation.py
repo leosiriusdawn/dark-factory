@@ -25,14 +25,20 @@ from uuid import uuid4
 import pytest
 import yaml
 from _campaign_gate_helpers import eval_base_config
+from _codex_login_fixture import codex_sol_candidate
 from _eval_diff_repo import repo_with_commit
 from _eval_workflow_cell import executor_task, stub_workflow_cell
 from _terminal_report_doubles import ended
+from shared import project_layout
+from shared.project_layout import verify_logs_dir
 from shared.testing_virtual_clock import virtual_clock_test
 from shared.wait_ledger import SpanKind, waiting
 
 from orchestrator import verify as verify_module
+from orchestrator.agents.codex_login import CodexAuth
+from orchestrator.agents.invocation_scope import invocation_scope
 from orchestrator.agents.review_briefing import ReviewBriefing
+from orchestrator.agents.roles import IMPLEMENTER
 from orchestrator.agents.token_pricing import TokenUsage, price_tokens
 from orchestrator.config import (
     OrchestratorConfig,
@@ -205,6 +211,16 @@ def test_shadow_config_keeps_the_eval_profiles_deliberate_divergences(tmp_path: 
     assert shadow.judge_after_each_iteration is True
     assert shadow.strict_mcp_config is True
     assert shadow.fused_memory.url == FM_NULL_SENTINEL_URL
+
+
+@pytest.mark.usefixtures('code_default_config')
+def test_a_shadow_codex_cell_runs_on_the_chatgpt_login_where_production_runs_on_any(tmp_path: Path) -> None:
+    base = _production_shaped_base(tmp_path)
+
+    shadow = build_shadow_orch_config(codex_sol_candidate(), _shadow_fixture(tmp_path), base)
+
+    assert invocation_scope(shadow, IMPLEMENTER).codex_auth is CodexAuth.CHATGPT_LOGIN
+    assert invocation_scope(base, IMPLEMENTER).codex_auth is CodexAuth.ANY
 
 
 @pytest.mark.usefixtures('code_default_config')
@@ -776,8 +792,22 @@ async def test_the_scoped_final_gate_verifies_the_modules_the_diff_touches(
     assert sorted(call['task_files']) == sorted(changed)
     assert (call['worktree'], call['config'], call['role']) == (repo, config, 'task')
     assert (call['task_id'], call['attempt_id']) == ('shadow_1_a', 3)
-    assert call['archive_root'] == config.project_root / 'data' / 'verify-logs'
     assert result is _PASSED
+
+
+@pytest.mark.asyncio
+async def test_the_scoped_final_gate_archives_under_the_layout_verify_logs_dir(
+    tmp_path: Path, monkeypatch,
+) -> None:
+    monkeypatch.setattr(project_layout, 'VERIFY_LOGS_RELPATH', 'data/relocated-verify-logs')
+    repo, base = repo_with_commit(tmp_path / 'repo', {_ORCH_FILE: 'x = 1\n'})
+    config = _config_with_modules(monkeypatch, tmp_path / 'proj', 'orchestrator')
+    verify = _RecordingVerify()
+
+    await ScopedFinalGate(verify=verify)(repo, config, base_commit=base, task_id='shadow_1_a', attempt_id=1)
+
+    [call] = verify.calls
+    assert call['archive_root'] == verify_logs_dir(config.project_root)
 
 
 @pytest.mark.asyncio
@@ -969,7 +999,7 @@ class _SlowTaskGate:
 
 
 _HELD_CELL_TOKENS = TokenUsage(input_tokens=1_000_000)
-_HELD_CELL_MODELS = {'implementer': 'gpt-5.4', 'reviewer': 'o4-mini', 'judge': 'gemini-3-flash'}
+_HELD_CELL_MODELS = {'implementer': 'gpt-5.4', 'reviewer': 'o4-mini', 'judge': 'gpt-6.2-sol'}
 
 
 def _priced_usage(role: str, model: str) -> InvocationUsage:

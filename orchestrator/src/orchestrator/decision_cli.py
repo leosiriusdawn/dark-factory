@@ -4,10 +4,11 @@ write-decision, close-decision, file-and-close-decision, reopen-decision,
 reap-decisions and migrate-decision-projects: their subparsers, their runners,
 and the decision half of the CLI's exit-code policy (run_verb).
 
-It imports only the stdlib, this checkout's stdlib-only ``shared`` leaves
-(``shared.project_id``) and its sibling ``decision_registry``, whose names it
-uses module-qualified so a test patch on that module reaches every runner. It
-never imports ``session_registry``: in a bare-shell (tier-1) run
+It imports only the stdlib and this checkout's stdlib-only ``shared`` leaves
+(``shared.project_id`` and ``shared.session.decisions``, whose names it uses
+module-qualified as ``decision_registry`` so a test patch on that module
+reaches every runner). It imports no orchestrator sibling, and never
+``session_registry``: in a bare-shell (tier-1) run
 session_registry is ``__main__``, so an upward import would load a second copy
 of it. The filer's record slug is session identity, so it arrives as
 run_verb's injected ``filing_record_slug``.
@@ -23,7 +24,6 @@ import sys
 from collections.abc import Callable, Iterator
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import TYPE_CHECKING
 
 # Reach this checkout's stdlib-only shared leaves from a bare shell; rationale in
 # test_session_registry.py::TestStdlibOnlySelfContainment.
@@ -33,14 +33,7 @@ if (
     sys.path.append(_CHECKOUT_SHARED_SRC)
 
 from shared.project_id import fold_project_token
-
-# Imported by the spelling this module was loaded by: relative as
-# orchestrator.decision_cli, bare as a tier-1 sibling or __main__.
-# TYPE_CHECKING points the type checker at the package arm.
-if TYPE_CHECKING or __package__:
-    from . import decision_registry
-else:
-    import decision_registry
+from shared.session import decisions as decision_registry
 
 logger = logging.getLogger(__name__)
 

@@ -14,6 +14,7 @@ from pathlib import Path
 from _merge_intake_fixtures import INTAKE_GIT
 from _merge_pool_fixtures import PriorityTable
 from _orch_helpers import make_placeholder_future
+from shared.branch_names import QueuedBranch
 
 from orchestrator.config import OrchestratorConfig
 from orchestrator.merge_lane.intake import MERGE_LANES
@@ -24,7 +25,7 @@ from orchestrator.merge_lane.pool_order import (
     order_pool,
     pick_next,
 )
-from orchestrator.merge_lane.types import MergeLaneName, MergeRequest, QueuedBranch
+from orchestrator.merge_lane.types import MergeLaneName, MergeRequest
 from orchestrator.suffix_graph import EMPTY_SUFFIX_CONFLICT_GRAPH, SuffixConflictGraph
 from orchestrator.task_priority import PINNED, TaskPriority
 

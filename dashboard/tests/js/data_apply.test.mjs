@@ -284,3 +284,189 @@ test('datumFor: unknown before the first apply, the stored Datum after', () => {
   api.applyKey(SYNTHETIC_DATUM_KEY, SERVED_DATUM, DATUM_SPEC, { servedAt: 'S', receivedAt: 7 });
   assert.equal(api.datumFor(SYNTHETIC_DATUM_KEY), win.DF_DATA[SYNTHETIC_DATUM_KEY]);
 });
+
+// ---------------------------------------------------------------------------
+// /scheduler serves a compact SCHEDULER (data/scheduler_wire.py::
+// compact_scheduler); its registry row expands it on arrival, so DF_DATA holds
+// the shape every scheduler reader expects.
+// ---------------------------------------------------------------------------
+
+const SCHEDULER_PATH = '/api/v2/dashboard/scheduler';
+
+function compactSchedulerBody({ lockIx = [1, 0] } = {}) {
+  return {
+    SCHEDULER: {
+      rows: [{ task_id: '7', title: 'seven', lock_ix: lockIx, project: 'alpha' }],
+      modules: [{ path_ix: 1, contention: 1, project: 'alpha' }],
+      pin_queue: [{ task_id: '7', order: 0, project: 'alpha' }],
+      paths: ['src/a', 'src/b'],
+      project_roots: { alpha: '/srv/alpha' },
+      row_defaults: { skip_count: 0, pinned: false, lock_ix: [] },
+      module_defaults: { holders: [], holder: null, contention: 0 },
+      events_by_task: {},
+      snapshot_at: null,
+      offline: false,
+      offline_projects: [],
+      paused: false,
+      paused_projects: [],
+    },
+  };
+}
+
+function refreshScheduler(api, body) {
+  const deps = { fetchImpl: () => Promise.resolve({ ok: true, json: async () => body }), now: () => 0 };
+  return api.refreshOne(SCHEDULER_PATH, api.endpointsFor('24h')[SCHEDULER_PATH], api.createPollState(), deps);
+}
+
+test('registry: /scheduler\'s compact SCHEDULER lands in DF_DATA expanded', async () => {
+  const { api, window: win } = loadDataJs();
+
+  assert.equal(await refreshScheduler(api, compactSchedulerBody()), 'applied');
+
+  const scheduler = win.DF_DATA.SCHEDULER;
+  assert.deepEqual(scheduler.rows, [{
+    skip_count: 0, pinned: false, task_id: '7', title: 'seven', project: 'alpha',
+    lock_set: ['src/b', 'src/a'], project_root: '/srv/alpha',
+  }]);
+  assert.deepEqual(scheduler.modules, [{ holders: [], holder: null, contention: 1, project: 'alpha', path: 'src/b' }]);
+  assert.deepEqual(scheduler.pin_queue, [{ task_id: '7', order: 0, project: 'alpha', project_root: '/srv/alpha' }]);
+  for (const table of ['paths', 'project_roots', 'row_defaults', 'module_defaults']) {
+    assert.ok(!(table in scheduler), `DF_DATA.SCHEDULER still carries the wire's ${table}`);
+  }
+  assert.equal(win.DF_DATA.__loaded.SCHEDULER, true);
+});
+
+test('registry: a /scheduler body that cannot be expanded is refused, the prior SCHEDULER kept', async () => {
+  const { api, window: win } = loadDataJs();
+  await refreshScheduler(api, compactSchedulerBody());
+  const prior = win.DF_DATA.SCHEDULER;
+
+  let outcome;
+  const calls = await warningsFrom(async () => {
+    outcome = await refreshScheduler(api, compactSchedulerBody({ lockIx: [5] }));
+  });
+
+  assert.equal(outcome, 'failed');
+  assert.equal(win.DF_DATA.SCHEDULER, prior, 'a refused body must leave the prior SCHEDULER in place');
+  assert.ok(
+    calls.some(args => args[0] === 'DF_DATA fetch failed' && args[1] === SCHEDULER_PATH),
+    'a refused body must warn, naming the endpoint',
+  );
+});
+
+// ---------------------------------------------------------------------------
+// /tasks serves each TASKS_SNAPSHOT entry compact (data/tasks_wire.py::
+// snapshot_entry); its registry row expands it on arrival, and refreshOne
+// decodes every key of a response before storing any, so a refusal applies
+// none of the response's keys, the six banner keys included.
+// ---------------------------------------------------------------------------
+
+const TASKS_PATH = '/api/v2/dashboard/tasks';
+
+const TASKS_ROW_DEFAULTS = Object.freeze({
+  status: 'pending', agent: null, loops: 0, attempts: 0, lane: null, phase: null,
+  lane_state: null, runtime_offline: false, runtime_status: 'ok', queued_work: null,
+  claimant_run_id: null, heartbeat_at: null, stranded: false, created_at_source: 'stamped',
+  train: null, external_deps: [], prd: null, started: 0,
+});
+
+function tasksRowsDatum(value) {
+  return { value, as_of: '2026-12-26T07:00:00+00:00', state: 'fresh', reason: null, freshness_bound_seconds: 45 };
+}
+
+function tasksCensusDatum() {
+  return {
+    value: { total: 2, counts: { pending: 1, 'in-progress': 1 } },
+    as_of: '2026-12-26T07:00:00+00:00', state: 'fresh', reason: null, freshness_bound_seconds: 45,
+  };
+}
+
+function compactTasksBody({ rowDefaults = { ...structuredClone(TASKS_ROW_DEFAULTS), project: 'alpha' }, offline = ['beta'] } = {}) {
+  const alpha = {
+    census: tasksCensusDatum(),
+    rows: tasksRowsDatum([
+      { id: 'alpha/1', title: 'one', created_at: null, deps: [] },
+      { id: 'alpha/2', title: 'two', created_at: null, deps: [{ id: 'alpha/1', done: false }], status: 'in-progress', loops: 2 },
+    ]),
+    in_progress_live: 1, in_progress_stranded: 0, skew_seconds: 0,
+    row_defaults: rowDefaults,
+  };
+  return {
+    TASKS_SNAPSHOT: { alpha },
+    TASKS_OFFLINE: false,
+    TASKS_OFFLINE_PROJECTS: offline,
+    TASKS_DEGRADED_PROJECTS: [],
+    TASKS_COUNT_UNKNOWN_PROJECTS: [],
+    TASKS_COUNT_STALE_PROJECTS: [],
+    TASKS_PROJECT_COUNT: 2,
+    served_at: '2026-12-26T07:00:01+00:00',
+  };
+}
+
+function refreshTasks(api, body, url = TASKS_PATH) {
+  const deps = { fetchImpl: () => Promise.resolve({ ok: true, json: async () => body }), now: () => 0 };
+  return api.refreshOne(url, api.endpointsFor('24h')[TASKS_PATH], api.createPollState(), deps);
+}
+
+test('registry: /tasks\'s compact TASKS_SNAPSHOT lands in DF_DATA expanded', async () => {
+  const { api, window: win } = loadDataJs();
+
+  assert.equal(await refreshTasks(api, compactTasksBody()), 'applied');
+
+  const alpha = win.DF_DATA.TASKS_SNAPSHOT.alpha;
+  assert.ok(!('row_defaults' in alpha), 'DF_DATA.TASKS_SNAPSHOT still carries the wire\'s row_defaults');
+  assert.deepEqual(alpha.rows.value, [
+    { ...TASKS_ROW_DEFAULTS, project: 'alpha', id: 'alpha/1', title: 'one', created_at: null, deps: [] },
+    {
+      ...TASKS_ROW_DEFAULTS, project: 'alpha', id: 'alpha/2', title: 'two', created_at: null,
+      deps: [{ id: 'alpha/1', done: false }], status: 'in-progress', loops: 2,
+    },
+  ]);
+  assert.deepEqual(alpha.census, tasksCensusDatum());
+  assert.deepEqual(win.DF_DATA.TASKS_OFFLINE_PROJECTS, ['beta']);
+  assert.equal(win.DF_DATA.TASKS_PROJECT_COUNT, 2);
+  assert.equal(win.DF_DATA.__loaded.TASKS_SNAPSHOT, true);
+});
+
+test('registry: a /tasks body whose snapshot cannot be expanded applies none of its keys', async () => {
+  const { api, window: win } = loadDataJs();
+  await refreshTasks(api, compactTasksBody());
+  const prior = {
+    TASKS_SNAPSHOT: win.DF_DATA.TASKS_SNAPSHOT,
+    TASKS_OFFLINE: win.DF_DATA.TASKS_OFFLINE,
+    TASKS_OFFLINE_PROJECTS: win.DF_DATA.TASKS_OFFLINE_PROJECTS,
+    TASKS_PROJECT_COUNT: win.DF_DATA.TASKS_PROJECT_COUNT,
+  };
+  const broken = compactTasksBody({ offline: ['alpha', 'beta'] });
+  delete broken.TASKS_SNAPSHOT.alpha.row_defaults;
+  broken.TASKS_OFFLINE = true;
+  broken.TASKS_PROJECT_COUNT = 9;
+
+  let outcome;
+  const calls = await warningsFrom(async () => {
+    outcome = await refreshTasks(api, broken);
+  });
+
+  assert.equal(outcome, 'failed');
+  for (const [key, value] of Object.entries(prior)) {
+    assert.equal(win.DF_DATA[key], value, `a refused /tasks body must leave the prior ${key} in place`);
+  }
+  assert.ok(
+    calls.some(args => args[0] === 'DF_DATA fetch failed' && args[1] === TASKS_PATH),
+    'a refused body must warn, naming the endpoint',
+  );
+});
+
+test('registry: a census-projection /tasks body, rows withheld, lands unchanged', async () => {
+  const { api, window: win } = loadDataJs();
+  const withheld = {
+    census: tasksCensusDatum(),
+    rows: { value: null, as_of: null, state: 'unknown', reason: 'rows not requested', freshness_bound_seconds: 45 },
+    in_progress_live: 1, in_progress_stranded: 0, skew_seconds: null,
+  };
+  const body = { ...compactTasksBody(), TASKS_SNAPSHOT: { alpha: structuredClone(withheld) } };
+
+  assert.equal(await refreshTasks(api, body, `${TASKS_PATH}?projection=census`), 'applied');
+
+  assert.deepEqual(win.DF_DATA.TASKS_SNAPSHOT, { alpha: withheld });
+});

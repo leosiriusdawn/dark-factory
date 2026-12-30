@@ -32,13 +32,17 @@ from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, call, patch
 
 import pytest
+from _canon_stub import canon_calls, write_canon_stub
 from _lane_episode_fakes import Clock, FakeLedgerClient
 from _offline_lane_drive import await_lane_passes
 from _orch_helpers import pydantic_spec
 from escalation.queue import EscalationQueue
 from pydantic import ValidationError
 from shared.testing_virtual_clock import virtual_clock_test
+from shared.verify_admission import nice_prefix
 
+from orchestrator.build_canon import CLAIMS_DIR
+from orchestrator.build_canon_config import BuildCanonConfig
 from orchestrator.config import (
     RELOADABLE_FIELDS,
     GitConfig,
@@ -97,6 +101,7 @@ def _make_config(tmp_path: Path, **git_overrides) -> MagicMock:
     config.project_root = tmp_path
     config.git = GitConfig(**git_overrides)
     config.verify_cold_preprovision_command = ''
+    config.build_canon = BuildCanonConfig()
     return config
 
 
@@ -765,6 +770,7 @@ def test_lockfile_enforces_singleton(tmp_path: Path):
 
 @pytest.mark.asyncio
 @pytest.mark.usefixtures('ambient_pytest_addopts')
+@pytest.mark.security_invariant
 async def test_default_suite_runner_builds_run_offline_deep_command(tmp_path: Path):
     """The default (uninjected) suite_runner seam builds the real script invocation.
 
@@ -794,8 +800,8 @@ async def test_default_suite_runner_builds_run_offline_deep_command(tmp_path: Pa
     mock_exec.assert_awaited_once()
     argv = mock_exec.call_args.args
     kwargs = mock_exec.call_args.kwargs
-    assert list(argv) == ['scripts/run-offline-deep.sh', '--test-threads=6'], (
-        'argv must invoke the offline-deep script with the thread count'
+    assert list(argv) == [*nice_prefix('background'), 'scripts/run-offline-deep.sh', '--test-threads=6'], (
+        'argv must invoke the offline-deep script with the thread count, in the background tier its own role applies'
     )
     assert kwargs['cwd'] == str(wt_path), 'cwd must be the _offline-deep worktree'
     assert kwargs['env']['DF_VERIFY_ROLE'] == 'offline', (
@@ -814,6 +820,7 @@ async def test_default_suite_runner_builds_run_offline_deep_command(tmp_path: Pa
 
 @pytest.mark.asyncio
 @pytest.mark.usefixtures('account_pool_in_env', 'ambient_pytest_addopts')
+@pytest.mark.security_invariant
 async def test_default_run_command_builds_idle_niced_sh_c_invocation(tmp_path: Path):
     """The default command_runner seam launches `nice -n19 ionice -c3 sh -c <cmd>`.
 
@@ -1030,6 +1037,7 @@ def _assert_lane_env(env: dict[str, str]) -> None:
 
 @pytest.mark.asyncio
 @pytest.mark.usefixtures('account_pool_in_env', 'ambient_pytest_addopts')
+@pytest.mark.security_invariant
 async def test_a_red_numeric_pass_runs_the_serial_confirm_failed_invocation(tmp_path: Path):
     """The default numeric confirm re-runs reify's script serially with ``--confirm-failed`` in the
     lane worktree, writes the confirm phase of the same pass, and reproduces the ids printed under exit 100.
@@ -1046,7 +1054,9 @@ async def test_a_red_numeric_pass_runs_the_serial_confirm_failed_invocation(tmp_
     lane_pass = worker.records.current_pass(LEGACY_NUMERIC_COMMAND)
     assert lane_pass is not None
     confirm_call = mock_exec.call_args_list[1]
-    assert list(confirm_call.args) == ['scripts/run-offline-deep.sh', '--test-threads=1', '--confirm-failed']
+    assert list(confirm_call.args) == [
+        *nice_prefix('background'), 'scripts/run-offline-deep.sh', '--test-threads=1', '--confirm-failed',
+    ]
     assert confirm_call.kwargs['cwd'] == str(wt_path)
     _assert_lane_env(confirm_call.kwargs['env'])
     assert lane_pass.output_path(Phase.CONFIRM).read_bytes() == b'tests::test_b\ntests::test_a\n'
@@ -1058,6 +1068,7 @@ async def test_a_red_numeric_pass_runs_the_serial_confirm_failed_invocation(tmp_
 
 @pytest.mark.asyncio
 @pytest.mark.usefixtures('account_pool_in_env', 'ambient_pytest_addopts')
+@pytest.mark.security_invariant
 async def test_a_red_generic_pass_confirms_the_detected_failures_narrowed_and_serial(tmp_path: Path):
     """A structured pytest command's default confirm re-runs only the detection's failing tests, serially,
     at idle nice/ionice in the command's cwd, and reproduces those that fail again."""
@@ -1099,6 +1110,7 @@ async def test_a_red_generic_pass_confirms_the_detected_failures_narrowed_and_se
 
 @pytest.mark.asyncio
 @pytest.mark.usefixtures('account_pool_in_env', 'ambient_pytest_addopts')
+@pytest.mark.security_invariant
 async def test_a_red_infra_pass_confirms_the_failures_both_runs_name(tmp_path: Path):
     """The default infra confirm re-invokes H9 with the detect seam's argv/env/cwd; a test both runs name
     reproduces and one the confirm passed is cleared."""
@@ -1160,6 +1172,7 @@ def test_infra_seams_injected_or_default(tmp_path: Path):
 
 @pytest.mark.asyncio
 @pytest.mark.usefixtures('ambient_pytest_addopts')
+@pytest.mark.security_invariant
 async def test_default_infra_runner_builds_run_all_host_infra_command(tmp_path: Path):
     """The default (uninjected) infra_runner seam builds reify's H9 invocation.
 
@@ -1956,3 +1969,43 @@ async def test_a_failed_provision_still_runs_every_leg_of_its_pass_in_order(
     assert legs_run == [('q@HEAD1', True), ('r@HEAD1', True)]
     [failed] = [record for record in caplog.records if record.name == 'orchestrator.offline_lane_runs']
     assert 'failed (exit 1)' in failed.getMessage()
+
+
+# Task 10785 (PRD C8): the worker resolves each lane run's launcher from its live config.
+
+_CANON_HEAD = 'c' * 40
+
+
+def _canon_worker(tmp_path: Path, root: str) -> tuple[OfflineLaneWorker, Path]:
+    config = _make_config(tmp_path, reap_build_artifact_dirs=['target'])
+    config.build_canon = BuildCanonConfig(root=root)
+    worker = _make_worker(tmp_path, config=config)
+    worker.records.allocate_pass('q', Leg.GENERIC, _CANON_HEAD)
+    wt = tmp_path / 'wt'
+    wt.mkdir()
+    write_canon_stub(wt)
+    return worker, wt
+
+
+@pytest.mark.asyncio
+async def test_the_workers_command_runner_goes_through_the_primitive_when_canon_is_set(tmp_path):
+    worker, wt = _canon_worker(tmp_path, '/opt/reify-canon/ws')
+
+    returncode, _tail = await worker.command_runner(LaneCommand(name='q', command='true'), wt, _CANON_HEAD)
+
+    assert returncode == 0
+    assert canon_calls(wt) == [['exec', '--', 'sh', '-c', 'true']]
+
+
+@pytest.mark.asyncio
+async def test_the_workers_command_runner_reaps_a_stamped_dir_when_canon_is_unset(tmp_path):
+    worker, wt = _canon_worker(tmp_path, '')
+    (wt / 'target').mkdir()
+    (wt / 'target' / '.reify-build-root').write_text('/opt/reify-canon/ws')
+
+    returncode, _tail = await worker.command_runner(LaneCommand(name='q', command='true'), wt, _CANON_HEAD)
+
+    assert returncode == 0
+    assert canon_calls(wt) is None
+    assert not (wt / 'target').exists()
+    assert not (wt.parent / CLAIMS_DIR).exists()

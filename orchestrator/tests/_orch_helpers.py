@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import functools
 import gc
 import inspect
 import json
@@ -21,18 +22,22 @@ import types
 from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, NamedTuple, TypeVar
+from typing import TYPE_CHECKING, Any, NamedTuple, NoReturn, TypeVar
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from pydantic import BaseModel
+from shared.api_health import ApiHealthGate
 from shared.config_models import AccountConfig, UsageCapConfig
 from shared.psi import PsiSample
 from shared.python_env import without_python_env_selection
 from shared.usage_gate import AccountState, UsageGate
 
-from orchestrator.config import ModuleConfig
+from orchestrator.agent_cgroups import AgentCgroups
+from orchestrator.api_health_policy import ApiHealthPolicy
+from orchestrator.config import ModuleConfig, OrchestratorConfig, package_defaults_config
 from orchestrator.dispatch_row import FreshRow
+from orchestrator.verify_hosts import HostPool
 
 if TYPE_CHECKING:
     from shared.prompt_artifact import PromptArtifactStore
@@ -363,7 +368,7 @@ class SpawnBudget(NamedTuple):
 # asyncio.  pytest-timeout then ended the worker AT THIS MARKER, which is why no
 # widening could close it.  The scene now runs with the probe switched off
 # (`escalate_preexisting_main_break=False` in `_make_config`), and conftest's
-# `_drain_leaked_tasks` delivers the first cancel before any loop closes.
+# `_drain_leaked_tasks` fails any test that leaks a task, draining it first.
 # Why the `+++ Timeout +++` banner's absence from a log proved nothing, and
 # what now reaches the log instead: test_whole_tree_scan_timeout_guard.py::
 # TestTimeoutConstants.
@@ -1323,8 +1328,12 @@ async def reap_leaked_aiosqlite_connections() -> int:
     return closed
 
 
+def _no_remote_verify_runner(host: object) -> NoReturn:
+    raise AssertionError(f'no remote verify host is configured, yet a runner for {host!r} was asked for')
+
+
 def _init_harness_state_for_test(h: Harness) -> None:
-    """Initialise task-1327 AFK-hardening digest counters on a __new__-built Harness.
+    """Initialise the state every __new__-built Harness needs: digest counters, the api-health policy and the no-remote-host verify pool.
 
     Fixtures that construct ``Harness`` via ``Harness.__new__(Harness)`` and
     manually set only the attributes their tests exercise must call this helper
@@ -1342,6 +1351,45 @@ def _init_harness_state_for_test(h: Harness) -> None:
     """
     # task 1449: delegates to canonical method so no values are duplicated here
     h._init_digest_state()
+    # Task 3327: every invocation the harness makes reports to its
+    # provider-health policy.  Harness.__init__ builds the gate from
+    # config.api_health; fixtures set h.config only after this call, so the
+    # gate starts at the package-default thresholds and the policy retunes it
+    # from the late-bound config at each report, as it does in production.
+    h._api_health = ApiHealthPolicy(ApiHealthGate(), lambda: h.config.api_health)
+    # Unprepared, so it never reads the config it holds: fixtures set h.config later.
+    h.agent_cgroups = AgentCgroups(OrchestratorConfig.model_construct())
+    # The pool Harness.__init__ builds when no remote verify host is configured.
+    h._host_pool = HostPool(
+        (), runner_for=_no_remote_verify_runner, quarantine=set(),
+        on_unavailable=lambda _host, _exc: None,
+    )
+
+
+_LANE_TIMING_INPUTS = (
+    'verify_command_timeout_secs',
+    'verify_cold_command_timeout_secs',
+    'merge_verify_cold_command_timeout_secs',
+    'merge_verify_progress',
+    'orchestrator_restart_min_interval_secs',
+)
+
+
+@functools.cache
+def _package_defaults() -> OrchestratorConfig:
+    return package_defaults_config()
+
+
+def give_lane_timing_inputs(config: MagicMock) -> None:
+    """Give a mock config the package defaults of every field the lane timing derivation reads.
+
+    ``Harness._start_merge_worker`` derives the lane timing budgets (task 9140,
+    INV-16) outside any non-fatal guard, so a mock value there fails the start.
+    """
+    defaults = _package_defaults()
+    for name in _LANE_TIMING_INPUTS:
+        setattr(config, name, getattr(defaults, name))
+    config.module_configs_or_empty = {}
 
 
 def pydantic_spec(model: type[BaseModel]) -> type:
@@ -1508,6 +1556,7 @@ _GATE_PROPERTY_DEFAULTS: dict[str, object] = {
     'is_paused': False,
     'project_id': None,
     'run_id': None,
+    'reserve_waits': (),
 }
 # Guard: catch stale keys in _GATE_PROPERTY_DEFAULTS (e.g. renamed @property).
 # Runs at import time so a typo or post-rename ghost key surfaces immediately.
@@ -1724,7 +1773,6 @@ def build_usage_gate(
     gate._run_id = None
     gate._last_account_name = None
     gate._background_tasks = set()
-    gate._probe_config_dir = MagicMock()
     gate._run_probe = probe if probe is not None else AsyncMock(return_value=True)
     gate._accounts = [
         AccountState(name=cfg.name, token=tok)

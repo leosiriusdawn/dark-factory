@@ -27,8 +27,8 @@ import pytest
 from df_pytest_child_env import workspace_child_env
 from shared.project_layout import escalation_queue_dir
 
-from fused_memory.middleware import dead_letter_escalator as dle_mod
-from fused_memory.middleware.dead_letter_escalator import emit_dead_letter_escalation
+from fused_memory.services import dead_letter_escalator as dle_mod
+from fused_memory.services.dead_letter_escalator import emit_dead_letter_escalation
 from fused_memory.services.queued_writes import QueueOperation
 
 pytestmark = [pytest.mark.skipif(
@@ -103,7 +103,7 @@ class TestImportsCleanlyOnItsOwn:
     def test_importing_the_escalator_first_does_not_cycle(self):
         """Importing this module before the service layer must succeed."""
         proc = self._run(
-            'from fused_memory.middleware.dead_letter_escalator import ('
+            'from fused_memory.services.dead_letter_escalator import ('
             '    emit_dead_letter_escalation,\n)\n'
             'assert callable(emit_dead_letter_escalation)\n'
             'print("ok")\n'
@@ -118,7 +118,7 @@ class TestImportsCleanlyOnItsOwn:
         """The other order must keep working too — the fix is not a swap."""
         proc = self._run(
             'from fused_memory.services.memory_service import MemoryService\n'
-            'from fused_memory.middleware.dead_letter_escalator import ('
+            'from fused_memory.services.dead_letter_escalator import ('
             '    emit_dead_letter_escalation,\n)\n'
             'assert MemoryService is not None and callable(emit_dead_letter_escalation)\n'
             'print("ok")\n'
@@ -129,7 +129,7 @@ class TestImportsCleanlyOnItsOwn:
     def test_importing_the_durable_queue_first_still_works(self):
         proc = self._run(
             'from fused_memory.services.durable_queue import DurableWriteQueue\n'
-            'from fused_memory.middleware.dead_letter_escalator import ('
+            'from fused_memory.services.dead_letter_escalator import ('
             '    emit_dead_letter_escalation,\n)\n'
             'assert DurableWriteQueue is not None and callable(emit_dead_letter_escalation)\n'
             'print("ok")\n'

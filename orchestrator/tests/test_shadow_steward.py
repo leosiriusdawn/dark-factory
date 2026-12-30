@@ -21,7 +21,7 @@ from shared.task_statuses import TaskStatus
 
 from orchestrator.evals.metrics import RoleUnderTest
 from orchestrator.evals.results import ResultLoadError
-from orchestrator.shadow_eval import candidate_has_credentials, cost_basis_of, shape_admits
+from orchestrator.shadow_open_policy import candidate_has_credentials, cost_basis_of, shape_admits
 from orchestrator.shadow_steward import (
     ProductionL0Record,
     RecordedCall,
@@ -300,7 +300,7 @@ class TestStewardArmConfig:
         assert config.max_turns == 60
         assert config.role is RoleUnderTest.STEWARD
         assert cost_basis_of(config) is CostBasis.METERED
-        assert candidate_has_credentials(config)
+        assert candidate_has_credentials(config, chatgpt_login=True)
 
     @pytest.mark.parametrize('shape', list(ShadowShape), ids=lambda s: s.value)
     def test_only_the_steward_shape_admits_an_arm(self, shape):

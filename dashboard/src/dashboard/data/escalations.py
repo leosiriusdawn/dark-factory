@@ -11,14 +11,14 @@ the tab's queues and names the task each row's card needs.
   owning project via worktree-prefix matching or an active-row probe.
 - ``card_task_refs`` / ``card_datums`` — the task each row's card names, and
   each row's card as a ``Datum`` once those have been looked up.
-- ``fetch_pins_recovery`` — the one ASYNC function here: fans
-  ``get_pending_escalations`` out across every configured escalation MCP and
-  returns each project's per-record ``pins_recovery`` annotation.
+- ``fetch_pins_recovery`` — the one ASYNC function here: projects each
+  configured escalation MCP's ``get_pending_escalations`` reply, read through
+  ``dashboard/src/dashboard/data/escalation_probe.py::probe_escalation_urls``,
+  into that project's per-record ``pins_recovery`` annotation.
 """
 
 from __future__ import annotations
 
-import asyncio
 import logging
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from pathlib import Path
@@ -34,8 +34,7 @@ from dashboard.data.escalation_corpus import (
     QueueRef,
     views_over,
 )
-from dashboard.data.mcp_fanout import describe_exc
-from dashboard.data.memory import enclosing_deadline, mcp_tool_call
+from dashboard.data.escalation_probe import probe_escalation_urls
 from dashboard.data.task_lookup import FETCHED_ROW_FRESHNESS_BOUND_SECONDS, TaskRef
 
 logger = logging.getLogger(__name__)
@@ -323,7 +322,7 @@ def card_datums(
 _PINS_DEFAULT_PER_CALL_TIMEOUT = 2.0
 
 
-def _pins_map_from_records(records: list, base_url: str) -> dict[str, list[str]]:
+def _pins_map_from_records(records: list) -> dict[str, list[str]]:
     """Project a ``get_pending_escalations`` list into ``{esc_id: pins_recovery}``.
 
     A record is included ONLY when it carries a usable ``pins_recovery`` list.
@@ -361,60 +360,23 @@ def _pins_map_from_records(records: list, base_url: str) -> dict[str, list[str]]
             continue
         pins[esc_id] = [str(t) for t in value]
     if dropped:
-        logger.debug(
-            'get_pending_escalations from %s: dropped %d malformed record(s)',
-            base_url, dropped,
-        )
+        logger.debug('get_pending_escalations: dropped %d malformed record(s)', dropped)
     return pins
 
 
-async def _fetch_pins_one(
-    client: httpx.AsyncClient,
-    base_url: str,
-    timeout: float,
-) -> dict[str, list[str]] | None:
-    """Read one escalation server's pins_recovery annotations.
+def project_pins_recovery(reply: object) -> dict[str, list[str]]:
+    """The ``{esc_id: [task_ids]}`` one ``get_pending_escalations`` reply carries.
 
-    Returns ``None`` for UNKNOWN (transport failure, timeout, or a result that
-    is not the tool's declared ``list`` shape) and a dict — possibly empty —
-    for a successful read.
+    ValueError for a reply that is not the tool's declared list, such as an
+    error envelope. An empty pending list arrives as ``[]`` too: fastmcp sends
+    it with no content blocks, and ``shared.mcp_envelope.tool_payload`` reads
+    it from the wrap_result ``structuredContent``.
     """
-    try:
-        result = await asyncio.wait_for(
-            mcp_tool_call(
-                client, base_url, 'get_pending_escalations', {'compact': True},
-                timeout=timeout,
-            ),
-            timeout=enclosing_deadline(timeout),
+    if not isinstance(reply, list):
+        raise ValueError(
+            f'get_pending_escalations replied with a {type(reply).__name__}, not a list',
         )
-    except (TimeoutError, httpx.HTTPError, OSError, ValueError) as exc:
-        logger.debug(
-            'get_pending_escalations failed for %s: %s', base_url, describe_exc(exc),
-        )
-        return None
-
-    if isinstance(result, list):
-        return _pins_map_from_records(result, base_url)
-
-    # Not a list.  The one benign case is an EMPTY dict: fastmcp encodes an
-    # empty list return as an empty ``content`` array (tools/base.py
-    # ``_convert_to_content`` — the ``all(isinstance(...))`` guard is vacuously
-    # true for ``[]``), and the shared ``_extract_tool_result`` collapses empty
-    # content to ``{}``.  So a project with zero pending escalations arrives
-    # here as ``{}`` and is an authoritative empty read, not an unknown one.
-    #
-    # Caveat, recorded rather than papered over: ``_extract_tool_result`` also
-    # returns ``{}`` when the inner text fails to parse.  That path logs its own
-    # WARNING from dashboard.data.memory, so the loss is visible; disambiguating
-    # it would mean widening that shared helper's return contract, which is out
-    # of scope here.
-    if isinstance(result, dict) and not result:
-        return {}
-    logger.debug(
-        'get_pending_escalations from %s returned %s, not a list — treating as '
-        'unknown', base_url, type(result).__name__,
-    )
-    return None
+    return _pins_map_from_records(reply)
 
 
 async def fetch_pins_recovery(
@@ -423,70 +385,34 @@ async def fetch_pins_recovery(
     *,
     per_call_timeout: float = _PINS_DEFAULT_PER_CALL_TIMEOUT,
 ) -> dict[str, dict[str, list[str]] | None]:
-    """Fan ``get_pending_escalations`` out to every escalation URL concurrently.
+    """Ask every escalation URL for ``get_pending_escalations`` concurrently.
 
     Returns ``{project_label: {escalation_id: [task_ids]} | None}``, with the
     labels taken verbatim from *escalation_urls* (project label —
-    ``dashboard/project_labels.py::ProjectLabels`` — matching
-    ``shape_merge_queue`` and ``get_merge_halt_status``).  Every configured
-    label is always present in the result: one project's failure never sinks
-    another's, because each probe is isolated.
+    ``dashboard/project_labels.py::ProjectLabels``). Every configured label is
+    present.
 
     The value is THREE-state, mirroring
     :attr:`escalation.pins.PinReport.store_unavailable`:
 
-    * ``None`` — this project could not be read (transport error, timeout, a
-      non-list result such as an error envelope, or an unanticipated exception
-      escaping the probe).  UNKNOWN.
+    * ``None`` — this project could not be read. UNKNOWN.
     * ``{}`` — the read succeeded and no record carried an annotation (zero
       pending escalations, or a pre-3543 server).
     * ``{id: [task_ids]}`` — the read succeeded and these records are annotated.
 
-    Callers must not collapse the first into the second.  An empty map reads as
-    "nothing pins this", which is precisely the failure (esc-3163) that routes
-    a genuinely-pinned strand down the wrong branch.  The same discipline holds
-    per RECORD: an id absent from a non-``None`` map is unknown, never "does
-    not pin" — see :func:`_pins_map_from_records`.
+    Callers must not collapse the first into the second: an empty map reads as
+    "nothing pins this" (esc-3163). The same holds per RECORD: an id absent from
+    a non-``None`` map is unknown, never "does not pin" — see
+    :func:`_pins_map_from_records`.
 
-    ``compact=True`` is requested because ``_COMPACT_PENDING_FIELDS`` on the
-    escalation side exists for this caller: it re-adds ``pins_recovery`` on top
-    of the shared compact projection so the heavy free-text fields this
-    function never reads stay off the wire on every poll.
-
-    The default ``mcp_tool_call`` timeout is 10s — too slow for a polling loop —
-    so each call is wrapped in ``asyncio.wait_for`` at
-    ``memory.py::enclosing_deadline(per_call_timeout)``: worst-case latency
-    stays one second above *per_call_timeout* even when every orchestrator is
-    down, and a saturated pool is still named.
+    ``compact=True`` is requested because the escalation side's
+    ``_COMPACT_PENDING_FIELDS`` re-adds ``pins_recovery`` for this caller.
     """
-    if not escalation_urls:
-        return {}
-    labels = list(escalation_urls.keys())
-    urls = [escalation_urls[lbl] for lbl in labels]
-    base_urls = [u.removesuffix('/mcp').rstrip('/') for u in urls]
-    # return_exceptions=True is what makes the per-project isolation promised
-    # above actually hold.  `_fetch_pins_one` catches the transport family it
-    # can anticipate ((TimeoutError, httpx.HTTPError, OSError, ValueError)), but
-    # `mcp_tool_call` reaches `McpSession.call_tool`, whose failure modes are
-    # not contractually narrowed to those — a RuntimeError from session-state
-    # handling, say, or a TypeError while unwrapping an envelope.  With
-    # return_exceptions=False such an escape propagates out of the gather and
-    # app.py's outer `except Exception` blanks the annotation for EVERY
-    # project at once, which is precisely the sinking-the-whole-fleet failure
-    # this fan-out exists to prevent.  Mapped to None, it degrades exactly one
-    # project to UNKNOWN instead.
-    settled = await asyncio.gather(
-        *(_fetch_pins_one(client, base, per_call_timeout) for base in base_urls),
-        return_exceptions=True,
+    readings = await probe_escalation_urls(
+        client, escalation_urls, 'get_pending_escalations', {'compact': True},
+        project_pins_recovery, per_call_timeout=per_call_timeout,
     )
-    results: list[dict[str, list[str]] | None] = []
-    for label, outcome in zip(labels, settled, strict=True):
-        if isinstance(outcome, BaseException):
-            logger.debug(
-                'pins_recovery probe for %s raised %s: %s — treating that '
-                'project as unknown', label, type(outcome).__name__, outcome,
-            )
-            results.append(None)
-        else:
-            results.append(outcome)
-    return dict(zip(labels, results, strict=True))
+    return {
+        label: reading.value_or(lambda _kind, _detail: None)
+        for label, reading in readings.items()
+    }

@@ -27,6 +27,7 @@ from typing import Any
 
 import pytest
 import yaml
+from config_reload_script_fakes import FakeEscalationMcp
 from legibility import (
     account_pool,
     census_trigger,
@@ -40,6 +41,7 @@ from legibility import (
     layout,
     nightly,
     plan_deviation_census,
+    queue_landing,
     session_ledger,
     session_runner,
     state_docs,
@@ -50,10 +52,14 @@ from legibility import (
     config as config_mod,
 )
 from legibility.config import TrickleCensusCaps, load_config
+from legibility_landing_fakes import block_quarantine
+from merge_queue_fakes import FakeMergeQueue, assert_target_checkout_clean
 from pydantic import ValidationError
 from quality_doc_texts import definition_body, heuristic_headlines
+from retained_deploy_fakes import retained_deploy
 from shared.cap_markers import REAL_CLI_CAP_HIT_MESSAGES
-from shared.cli_invoke import resolve_claude_binary
+from shared.claude_argv import resolve_claude_binary
+from shared.session.records import encode_cwd
 from shared.testing_mcp_stub import StubMcpServer
 from shared.testing_sockets import refused_port
 
@@ -132,21 +138,6 @@ def _write_config(
         lines += [f"    {key}: {json.dumps(value)}" for key, value in trickle_caps.items()]
     config_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
     return config_path
-
-
-def _encode_cwd(cwd: str) -> str:
-    """Mirror inventory.encode_cwd (kept independent -- this is fixture code,
-    not a reuse of the module under test).
-
-    '/', '.' and '_' all map to '-'. "Independent" means SEPARATELY WRITTEN,
-    not unchecked: test_legibility_inventory.py's TestEncoderLockstep pins
-    this copy to the canonical (orchestrator.session_records.encode_cwd) and
-    to real on-disk dir names (task 3272, which found this fixture and three
-    production copies all missing the '_' rule at once). Deliberately does
-    NOT import the canonical -- a fixture that calls the code under test
-    moves in lockstep with its bugs, which is exactly how that divergence
-    survived a green suite."""
-    return cwd.replace('/', '-').replace('.', '-').replace('_', '-')
 
 
 def _write_transcript(
@@ -268,7 +259,7 @@ def test_select_scored_records_includes_matching_session(tmp_path):
     work_cwd = str(tmp_path / 'work')
     cfg = load_config(_write_config(tmp_path, project_id='proj_a', cwd_prefixes=[work_cwd]))
     projects_root = tmp_path / 'projects'
-    session_path = projects_root / _encode_cwd(work_cwd) / 'session-1.jsonl'
+    session_path = projects_root / encode_cwd(work_cwd) / 'session-1.jsonl'
     _write_transcript(session_path, cwd=work_cwd, timestamp='2026-07-13T10:00:00Z')
 
     scored = nightly.select_scored_records(cfg, projects_root, date(2026, 7, 13))
@@ -291,7 +282,7 @@ def _two_session_night(tmp_path) -> tuple[config_mod.LegibilityConfig, Path]:
         ('session-b', 'why does the merge lane keep parking my task'),
     ):
         _write_transcript(
-            projects_root / _encode_cwd(work_cwd) / f'{session_id}.jsonl',
+            projects_root / encode_cwd(work_cwd) / f'{session_id}.jsonl',
             cwd=work_cwd, timestamp='2026-07-13T10:00:00Z',
             session_id=session_id, user_text=user_text,
         )
@@ -399,13 +390,13 @@ def test_select_scored_records_excludes_out_of_scope_sessions(tmp_path):
     # Wrong cwd -- outside cfg.cwd_prefixes.
     other_cwd = str(tmp_path / 'elsewhere')
     _write_transcript(
-        projects_root / _encode_cwd(other_cwd) / 'session-2.jsonl',
+        projects_root / encode_cwd(other_cwd) / 'session-2.jsonl',
         cwd=other_cwd, timestamp='2026-07-13T10:00:00Z',
     )
 
     # Right cwd, wrong date.
     _write_transcript(
-        projects_root / _encode_cwd(work_cwd) / 'session-3.jsonl',
+        projects_root / encode_cwd(work_cwd) / 'session-3.jsonl',
         cwd=work_cwd, timestamp='2026-07-01T10:00:00Z',
     )
 
@@ -467,7 +458,7 @@ def test_select_digest_sessions_charges_real_digest_bytes(tmp_path):
     work_cwd = str(tmp_path / 'work')
     cfg = load_config(_write_config(tmp_path, project_id='proj_a', cwd_prefixes=[work_cwd]))
     projects_root = tmp_path / 'projects'
-    session_path = projects_root / _encode_cwd(work_cwd) / 'session-1.jsonl'
+    session_path = projects_root / encode_cwd(work_cwd) / 'session-1.jsonl'
     _write_transcript(session_path, cwd=work_cwd, timestamp='2026-07-13T10:00:00Z')
 
     sample = nightly.select_digest_sessions(cfg, projects_root, date(2026, 7, 13))
@@ -500,7 +491,7 @@ def test_select_digest_sessions_costs_at_the_max_bytes_build_digests_renders_wit
     work_cwd = str(tmp_path / 'work')
     cfg = load_config(_write_config(tmp_path, project_id='proj_a', cwd_prefixes=[work_cwd]))
     projects_root = tmp_path / 'projects'
-    session_path = projects_root / _encode_cwd(work_cwd) / 'session-1.jsonl'
+    session_path = projects_root / encode_cwd(work_cwd) / 'session-1.jsonl'
     _write_transcript(session_path, cwd=work_cwd, timestamp='2026-07-13T10:00:00Z')
 
     caps = []
@@ -539,7 +530,7 @@ def test_select_digest_sessions_selects_multi_mb_session_under_stock_budget(tmp_
     assert cfg.budgets.max_daily_digest_bytes == 300000, 'fixture must use the STOCK budget'
 
     projects_root = tmp_path / 'projects'
-    session_path = projects_root / _encode_cwd(work_cwd) / 'session-big.jsonl'
+    session_path = projects_root / encode_cwd(work_cwd) / 'session-big.jsonl'
     _write_multi_mb_transcript(
         session_path, cwd=work_cwd, timestamp='2026-07-13T10:00:00Z',
     )
@@ -563,7 +554,7 @@ def test_select_digest_sessions_returns_the_whole_sample_result(tmp_path):
     work_cwd = str(tmp_path / 'work')
     cfg = load_config(_write_config(tmp_path, project_id='proj_a', cwd_prefixes=[work_cwd]))
     projects_root = tmp_path / 'projects'
-    session_path = projects_root / _encode_cwd(work_cwd) / 'session-1.jsonl'
+    session_path = projects_root / encode_cwd(work_cwd) / 'session-1.jsonl'
     _write_transcript(session_path, cwd=work_cwd, timestamp='2026-07-13T10:00:00Z')
 
     result = nightly.select_digest_sessions(cfg, projects_root, date(2026, 7, 13))
@@ -586,7 +577,7 @@ def test_build_digests_happy_path(tmp_path):
     work_cwd = str(tmp_path / 'work')
     cfg = load_config(_write_config(tmp_path, project_id='proj_a', cwd_prefixes=[work_cwd]))
     projects_root = tmp_path / 'projects'
-    session_path = projects_root / _encode_cwd(work_cwd) / 'session-1.jsonl'
+    session_path = projects_root / encode_cwd(work_cwd) / 'session-1.jsonl'
     _write_transcript(session_path, cwd=work_cwd, timestamp='2026-07-13T10:00:00Z')
     selected = nightly.select_scored_records(cfg, projects_root, date(2026, 7, 13))
 
@@ -613,7 +604,7 @@ def test_build_digests_reuses_the_costing_render(tmp_path):
     work_cwd = str(tmp_path / 'work')
     cfg = load_config(_write_config(tmp_path, project_id='proj_a', cwd_prefixes=[work_cwd]))
     projects_root = tmp_path / 'projects'
-    session_path = projects_root / _encode_cwd(work_cwd) / 'session-1.jsonl'
+    session_path = projects_root / encode_cwd(work_cwd) / 'session-1.jsonl'
     _write_transcript(session_path, cwd=work_cwd, timestamp='2026-07-13T10:00:00Z')
 
     renders = []
@@ -650,7 +641,7 @@ def test_build_digests_re_renders_when_no_cache_is_shared(tmp_path):
     work_cwd = str(tmp_path / 'work')
     cfg = load_config(_write_config(tmp_path, project_id='proj_a', cwd_prefixes=[work_cwd]))
     projects_root = tmp_path / 'projects'
-    session_path = projects_root / _encode_cwd(work_cwd) / 'session-1.jsonl'
+    session_path = projects_root / encode_cwd(work_cwd) / 'session-1.jsonl'
     _write_transcript(session_path, cwd=work_cwd, timestamp='2026-07-13T10:00:00Z')
 
     sample = nightly.select_digest_sessions(cfg, projects_root, date(2026, 7, 13))
@@ -667,7 +658,7 @@ def test_run_nightly_shares_one_render_cache_across_both_stages(tmp_path):
     work_cwd = str(tmp_path / 'work')
     repo, config_path = _init_e2e_repo(tmp_path, work_cwd=work_cwd)
     projects_root = tmp_path / 'projects'
-    session_path = projects_root / _encode_cwd(work_cwd) / 'session-1.jsonl'
+    session_path = projects_root / encode_cwd(work_cwd) / 'session-1.jsonl'
     _write_transcript(
         session_path, cwd=work_cwd, timestamp='2026-07-13T10:00:00Z', session_id='session-1',
     )
@@ -705,7 +696,7 @@ def test_build_digests_isolates_extractor_crash(tmp_path):
     work_cwd = str(tmp_path / 'work')
     cfg = load_config(_write_config(tmp_path, project_id='proj_a', cwd_prefixes=[work_cwd]))
     projects_root = tmp_path / 'projects'
-    session_path = projects_root / _encode_cwd(work_cwd) / 'session-1.jsonl'
+    session_path = projects_root / encode_cwd(work_cwd) / 'session-1.jsonl'
     _write_transcript(session_path, cwd=work_cwd, timestamp='2026-07-13T10:00:00Z')
     selected = nightly.select_scored_records(cfg, projects_root, date(2026, 7, 13))
 
@@ -1678,7 +1669,7 @@ def _run_one_digest_night(tmp_path, **kwargs):
     _repo, config_path = _init_e2e_repo(tmp_path, work_cwd=work_cwd)
     projects_root = tmp_path / 'projects'
     _write_transcript(
-        projects_root / _encode_cwd(work_cwd) / 'session-1.jsonl',
+        projects_root / encode_cwd(work_cwd) / 'session-1.jsonl',
         cwd=work_cwd, timestamp='2026-07-13T10:00:00Z', session_id='session-1',
     )
     poster, escalations = _capture_poster()
@@ -2074,7 +2065,7 @@ def test_run_nightly_happy_path_end_to_end(tmp_path):
     repo, config_path = _init_e2e_repo(tmp_path, work_cwd=work_cwd)
 
     projects_root = tmp_path / 'projects'
-    session_path = projects_root / _encode_cwd(work_cwd) / 'session-1.jsonl'
+    session_path = projects_root / encode_cwd(work_cwd) / 'session-1.jsonl'
     target_date = date(2026, 7, 13)
     _write_transcript(
         session_path, cwd=work_cwd, timestamp='2026-07-13T10:00:00Z', session_id='session-1',
@@ -2178,7 +2169,7 @@ def test_run_nightly_logs_the_sampler_summary_on_a_healthy_night(tmp_path, caplo
     repo, config_path = _init_e2e_repo(tmp_path, work_cwd=work_cwd)
     projects_root = tmp_path / 'projects'
     _write_transcript(
-        projects_root / _encode_cwd(work_cwd) / 'session-1.jsonl',
+        projects_root / encode_cwd(work_cwd) / 'session-1.jsonl',
         cwd=work_cwd, timestamp='2026-07-13T10:00:00Z', session_id='session-1',
     )
 
@@ -2287,7 +2278,7 @@ def test_run_nightly_reports_a_totally_budget_suppressed_night(tmp_path, caplog)
 
     projects_root = tmp_path / 'projects'
     _write_transcript(
-        projects_root / _encode_cwd(work_cwd) / 'session-1.jsonl',
+        projects_root / encode_cwd(work_cwd) / 'session-1.jsonl',
         cwd=work_cwd, timestamp='2026-07-13T10:00:00Z', session_id='session-1',
     )
 
@@ -2365,7 +2356,7 @@ def test_run_nightly_quiet_night_is_not_reported_as_suppressed(tmp_path, caplog)
     projects_root = tmp_path / 'projects'
     for session_id in ('session-quiet-a', 'session-quiet-b'):
         _write_quiet_transcript(
-            projects_root / _encode_cwd(work_cwd) / f'{session_id}.jsonl',
+            projects_root / encode_cwd(work_cwd) / f'{session_id}.jsonl',
             cwd=work_cwd, timestamp='2026-07-13T10:00:00Z', session_id=session_id,
         )
 
@@ -2423,6 +2414,26 @@ def _fake_invoke_capped(prompt: str, model: str):
         "claude CLI exited 1 (model='haiku', claude_bin='claude', cwd=None): "
         f'stdout="{_CAP_BANNER_4736}" stderr=\'\'',
     )
+
+
+def _reserve_refusal(clears_at: datetime) -> session_runner.NoHeadroom:
+    """The refusal ``session_runner._exhaustion_error`` raises while the
+    allowance reserve is the pool's only open account: worded as the live
+    trickle journals it, with the pool's release carried typed."""
+    return session_runner.NoHeadroom(
+        f"trickle[coder]: Usage pool refused the reserve 'max-h' until "
+        f"{clears_at.isoformat()}: capped: max-b, max-c; auth-failed: none -- "
+        f"background work waits for the reserve until its release",
+        clears_at=clears_at,
+    )
+
+
+def _fake_invoke_reserve_refused(clears_at: datetime):
+    """Every digest is refused the reserve until *clears_at*: a deferral the
+    pool promised lifts by itself (task 14287)."""
+    def invoke(prompt: str, model: str):
+        raise _reserve_refusal(clears_at)
+    return invoke
 
 
 def _fake_invoke_unparseable(prompt: str, model: str) -> str:
@@ -2505,7 +2516,7 @@ def test_run_nightly_capped_leaves_the_codebook_byte_identical(tmp_path):
     repo, config_path = _init_e2e_repo(tmp_path, work_cwd=work_cwd)
     projects_root = tmp_path / 'projects'
     _write_transcript(
-        projects_root / _encode_cwd(work_cwd) / 'session-1.jsonl',
+        projects_root / encode_cwd(work_cwd) / 'session-1.jsonl',
         cwd=work_cwd, timestamp='2026-07-13T10:00:00Z', session_id='session-1',
     )
     codebook_path = repo / 'docs' / 'legibility' / 'confusion-codebook.yaml'
@@ -2565,7 +2576,7 @@ def test_run_nightly_fail_loud_on_coder_storm(tmp_path):
     repo, config_path = _init_e2e_repo(tmp_path, work_cwd=work_cwd)
 
     projects_root = tmp_path / 'projects'
-    session_path = projects_root / _encode_cwd(work_cwd) / 'session-1.jsonl'
+    session_path = projects_root / encode_cwd(work_cwd) / 'session-1.jsonl'
     target_date = date(2026, 7, 13)
     _write_transcript(
         session_path, cwd=work_cwd, timestamp='2026-07-13T10:00:00Z', session_id='session-1',
@@ -2630,7 +2641,7 @@ def test_run_nightly_fail_loud_on_commit_failure(tmp_path):
     repo, config_path = _init_e2e_repo(tmp_path, work_cwd=work_cwd)
 
     projects_root = tmp_path / 'projects'
-    session_path = projects_root / _encode_cwd(work_cwd) / 'session-1.jsonl'
+    session_path = projects_root / encode_cwd(work_cwd) / 'session-1.jsonl'
     target_date = date(2026, 7, 13)
     _write_transcript(
         session_path, cwd=work_cwd, timestamp='2026-07-13T10:00:00Z', session_id='session-1',
@@ -2678,6 +2689,27 @@ def test_run_nightly_fail_loud_on_commit_failure(tmp_path):
     quarantine_dir = _assert_refused_dump_rolled_back(repo, head_bytes, result)
     assert 'cannot lock ref (simulated)' in arguments['detail']
     assert str(quarantine_dir) in arguments['detail']
+
+
+def test_a_landing_whose_request_may_still_land_says_so(tmp_path):
+    """A merge-queue landing that was not confirmed but whose request may
+    still land: the alarm says so instead of reading as plainly not landed."""
+
+    def _unconfirmed_committer(repo, paths, message):
+        return unlanded.CommitResult(
+            ok=False, sha=None, stderr='timed_out: still verifying', attempts=1,
+            may_still_land=True,
+        )
+
+    poster, posted = _capture_poster()
+    result, _repo = _run_e2e_nightly(tmp_path, committer=_unconfirmed_committer, poster=poster)
+
+    assert result.outcome is _Outcome.FAILED
+    assert [alarm.kind for alarm in result.alarms] == [_Kind.COMMIT_FAILED]
+    escalation = _one_escalation(posted)
+    assert 'may still land' in escalation['summary']
+    assert 'timed_out: still verifying' in escalation['detail']
+    assert 'Do not re-apply the quarantine' in escalation['detail']
 
 
 def test_run_nightly_rolls_back_the_dump_when_the_committer_raises(tmp_path):
@@ -2773,7 +2805,7 @@ def test_run_nightly_commit_refused_by_pre_commit_hook_restores_the_checkout(tmp
     )
 
     projects_root = tmp_path / 'projects'
-    session_path = projects_root / _encode_cwd(work_cwd) / 'session-1.jsonl'
+    session_path = projects_root / encode_cwd(work_cwd) / 'session-1.jsonl'
     target_date = date(2026, 7, 13)
     _write_transcript(
         session_path, cwd=work_cwd, timestamp='2026-07-13T10:00:00Z', session_id='session-1',
@@ -2852,7 +2884,7 @@ def test_run_nightly_skips_deletion_directive_record_without_crashing(tmp_path, 
     repo, config_path = _init_e2e_repo(tmp_path, work_cwd=work_cwd)
 
     projects_root = tmp_path / 'projects'
-    session_path = projects_root / _encode_cwd(work_cwd) / 'session-1.jsonl'
+    session_path = projects_root / encode_cwd(work_cwd) / 'session-1.jsonl'
     target_date = date(2026, 7, 13)
     _write_transcript(
         session_path, cwd=work_cwd, timestamp='2026-07-13T10:00:00Z', session_id='session-1',
@@ -2912,7 +2944,7 @@ def test_run_nightly_deletion_directive_does_not_cost_the_rest_of_the_batch(tmp_
     repo, config_path = _init_e2e_repo(tmp_path, work_cwd=work_cwd)
 
     projects_root = tmp_path / 'projects'
-    session_dir = projects_root / _encode_cwd(work_cwd)
+    session_dir = projects_root / encode_cwd(work_cwd)
     target_date = date(2026, 7, 13)
     _write_transcript(
         session_dir / 'session-1.jsonl', cwd=work_cwd,
@@ -2994,7 +3026,7 @@ def test_run_nightly_aggregates_deletion_directive_escalations(tmp_path):
     repo, config_path = _init_e2e_repo(tmp_path, work_cwd=work_cwd)
 
     projects_root = tmp_path / 'projects'
-    session_dir = projects_root / _encode_cwd(work_cwd)
+    session_dir = projects_root / encode_cwd(work_cwd)
     target_date = date(2026, 7, 13)
     _write_transcript(
         session_dir / 'session-1.jsonl', cwd=work_cwd,
@@ -3044,7 +3076,7 @@ def test_run_nightly_records_a_reason_when_the_escalation_post_fails(tmp_path):
     repo, config_path = _init_e2e_repo(tmp_path, work_cwd=work_cwd)
 
     projects_root = tmp_path / 'projects'
-    session_path = projects_root / _encode_cwd(work_cwd) / 'session-1.jsonl'
+    session_path = projects_root / encode_cwd(work_cwd) / 'session-1.jsonl'
     target_date = date(2026, 7, 13)
     _write_transcript(
         session_path, cwd=work_cwd, timestamp='2026-07-13T10:00:00Z', session_id='session-1',
@@ -3104,7 +3136,7 @@ def test_run_nightly_persists_a_disposition_conflict_sighting(tmp_path):
     repo, config_path = _init_e2e_repo(tmp_path, work_cwd=work_cwd)
 
     projects_root = tmp_path / 'projects'
-    session_path = projects_root / _encode_cwd(work_cwd) / 'session-1.jsonl'
+    session_path = projects_root / encode_cwd(work_cwd) / 'session-1.jsonl'
     target_date = date(2026, 7, 13)
     _write_transcript(
         session_path, cwd=work_cwd, timestamp='2026-07-13T10:00:00Z', session_id='session-1',
@@ -3211,7 +3243,7 @@ def test_run_nightly_persists_a_corrections_only_night(tmp_path, monkeypatch):
     repo, config_path = _init_e2e_repo(tmp_path, work_cwd=work_cwd)
 
     projects_root = tmp_path / 'projects'
-    session_path = projects_root / _encode_cwd(work_cwd) / 'session-1.jsonl'
+    session_path = projects_root / encode_cwd(work_cwd) / 'session-1.jsonl'
     target_date = date(2026, 7, 13)
     _write_transcript(
         session_path, cwd=work_cwd, timestamp='2026-07-13T10:00:00Z', session_id='session-1',
@@ -3260,7 +3292,7 @@ def test_run_nightly_no_change_night_commits_nothing(tmp_path, caplog):
     repo, config_path = _init_e2e_repo(tmp_path, work_cwd=work_cwd)
 
     projects_root = tmp_path / 'projects'
-    session_path = projects_root / _encode_cwd(work_cwd) / 'session-1.jsonl'
+    session_path = projects_root / encode_cwd(work_cwd) / 'session-1.jsonl'
     target_date = date(2026, 7, 13)
     _write_transcript(
         session_path, cwd=work_cwd, timestamp='2026-07-13T10:00:00Z', session_id='session-1',
@@ -3328,7 +3360,7 @@ def test_run_nightly_fail_loud_on_extractor_crash(tmp_path):
     repo, config_path = _init_e2e_repo(tmp_path, work_cwd=work_cwd)
 
     projects_root = tmp_path / 'projects'
-    session_path = projects_root / _encode_cwd(work_cwd) / 'session-1.jsonl'
+    session_path = projects_root / encode_cwd(work_cwd) / 'session-1.jsonl'
     target_date = date(2026, 7, 13)
     _write_transcript(
         session_path, cwd=work_cwd, timestamp='2026-07-13T10:00:00Z', session_id='session-1',
@@ -3782,7 +3814,7 @@ def _run_e2e_nightly(tmp_path, *, branch=None, recorder=None, budget_bytes=None,
     projects_root = tmp_path / 'projects'
     if transcript:
         _write_transcript(
-            projects_root / _encode_cwd(work_cwd) / 'session-1.jsonl',
+            projects_root / encode_cwd(work_cwd) / 'session-1.jsonl',
             cwd=work_cwd, timestamp='2026-07-13T10:00:00Z',
             session_id='session-1',
         )
@@ -4813,7 +4845,7 @@ class _NightRunner:
         )
         if kind in ('barren', 'productive', 'storm', 'capped'):
             _write_transcript(
-                self.projects_root / _encode_cwd(self.work_cwd)
+                self.projects_root / encode_cwd(self.work_cwd)
                 / f'session-{day}.jsonl',
                 cwd=self.work_cwd,
                 timestamp=f'2026-07-{day:02d}T10:00:00Z',
@@ -5280,6 +5312,175 @@ class TestADeferredNightIsRecordedAsDeferred:
             f'stdout={probe.stdout!r} stderr={probe.stderr!r}'
         )
         assert 'deferred' in probe.stdout
+
+
+# ---------------------------------------------------------------------------
+# task 14287: a pool-refusal deferral is the trickle's own expected state
+# ---------------------------------------------------------------------------
+
+_RESERVE_RELEASE = datetime(2026, 7, 15, 9, 0, 0, tzinfo=UTC)
+"""Between night 14's clock (07-15 03:00) and night 15's (07-16 03:00)."""
+
+_NEXT_RESERVE_RELEASE = datetime(2026, 7, 22, 9, 0, 0, tzinfo=UTC)
+
+
+class TestAPoolRefusalDeferral:
+    """A deferral the pool promised to lift at a known instant files nothing:
+    no escalate_info is posted, so the info-L0 router has nothing to convert
+    into a project task (tasks 9315, 11686, 13726, 14173). It is journaled
+    and recorded instead. A deferral naming no release, or one that has
+    outlived the release promised to its streak, still posts."""
+
+    @staticmethod
+    def _deferral_warnings(caplog) -> list[str]:
+        return [
+            record.getMessage() for record in caplog.records
+            if record.name == 'legibility.nightly'
+            and record.levelno == logging.WARNING
+            and 'legibility trickle coder DEFERRED' in record.getMessage()
+        ]
+
+    def test_a_pool_refusal_deferral_files_no_task(self, tmp_path, caplog):
+        runner = _NightRunner(tmp_path)
+
+        with caplog.at_level(logging.INFO, logger='legibility.nightly'):
+            result = runner.night(
+                13, 'capped', invoke=_fake_invoke_reserve_refused(_RESERVE_RELEASE),
+            )
+
+        assert result.outcome is _Outcome.DEFERRED
+        assert result.exit_code == 0
+        assert runner.escalations == [], (
+            'a self-clearing deferral must post no escalate_info, or the info-L0 '
+            'router files it as a project task'
+        )
+        assert result.alarms == ()
+        doc = runner.recorded()
+        assert doc['deferral_release_at'] == _RESERVE_RELEASE.isoformat()
+        assert doc['consecutive_deferred_runs'] == 1
+        [warning] = self._deferral_warnings(caplog)
+        assert _RESERVE_RELEASE.isoformat() in warning, warning
+        nightly_messages = [
+            record.getMessage() for record in caplog.records
+            if record.name == 'legibility.nightly'
+        ]
+        assert nightly_messages[-1] == result.journal_line()
+
+    def test_a_deferral_still_inside_its_release_posts_nothing(self, tmp_path):
+        runner = _NightRunner(tmp_path)
+        refused = _fake_invoke_reserve_refused(_RESERVE_RELEASE)
+        runner.night(13, 'capped', invoke=refused)
+
+        second = runner.night(14, 'capped', invoke=refused)
+
+        assert second.outcome is _Outcome.DEFERRED
+        assert second.alarms == ()
+        assert runner.escalations == []
+        doc = runner.recorded()
+        assert doc['consecutive_deferred_runs'] == 2
+        assert doc['deferral_release_at'] == _RESERVE_RELEASE.isoformat()
+
+    def test_a_deferral_past_its_release_still_surfaces(self, tmp_path):
+        runner = _NightRunner(tmp_path)
+        refused = _fake_invoke_reserve_refused(_RESERVE_RELEASE)
+        runner.night(13, 'capped', invoke=refused)
+        runner.night(14, 'capped', invoke=refused)
+
+        third = runner.night(
+            15, 'capped', invoke=_fake_invoke_reserve_refused(_NEXT_RESERVE_RELEASE),
+        )
+
+        assert third.outcome is _Outcome.DEFERRED
+        assert third.exit_code == 0
+        [(_url, arguments)] = runner.escalations
+        assert 'DEFERRED' in arguments['summary'], arguments['summary']
+        assert _RESERVE_RELEASE.isoformat() in arguments['summary'], (
+            f'the post must name the release the streak outlived; got '
+            f'{arguments["summary"]!r}'
+        )
+        assert [alarm.kind for alarm in third.alarms] == [_Kind.CODER_DEFERRED]
+        assert runner.recorded()['deferral_release_at'] == _RESERVE_RELEASE.isoformat(), (
+            'a fresh release must not reset the clock on a stuck streak'
+        )
+
+    def test_a_deferral_naming_no_release_still_surfaces(self, tmp_path):
+        runner = _NightRunner(tmp_path)
+
+        result = runner.night(13, 'capped')
+
+        assert result.outcome is _Outcome.DEFERRED
+        [(_url, arguments)] = runner.escalations
+        assert 'DEFERRED' in arguments['summary'], arguments['summary']
+        assert [alarm.kind for alarm in result.alarms] == [_Kind.CODER_DEFERRED]
+        assert runner.recorded()['deferral_release_at'] is None
+
+    @staticmethod
+    def _raising_recorder(night, *, barren_escalated, completion_alarm_landed):
+        raise OSError('synthetic state-write failure')
+
+    @pytest.mark.parametrize('broken', ['recorder-raises', 'state-file-garbage'])
+    def test_a_deferral_naming_no_release_posts_even_when_its_state_is_broken(
+        self, tmp_path, broken,
+    ):
+        """The alarm is decided inside the pass's best-effort recording, which
+        swallows a state failure. A deferral naming no release must still post
+        exactly once when the record cannot be written or the prior cannot be
+        read."""
+        if broken == 'recorder-raises':
+            runner = _NightRunner(tmp_path, recorder=self._raising_recorder)
+        else:
+            runner = _NightRunner(tmp_path)
+            path = trickle_state.trickle_state_path('testproj')
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text('{not json')
+
+        result = runner.night(13, 'capped')
+
+        assert result.outcome is _Outcome.DEFERRED
+        assert result.exit_code == 0
+        [(_url, arguments)] = runner.escalations
+        assert 'DEFERRED' in arguments['summary'], arguments['summary']
+        assert [alarm.kind for alarm in result.alarms] == [_Kind.CODER_DEFERRED]
+
+    @pytest.mark.parametrize(('invoke', 'posts'), [
+        pytest.param(_fake_invoke_reserve_refused(_RESERVE_RELEASE), 0, id='promised'),
+        pytest.param(_fake_invoke_capped, 1, id='no-release'),
+    ])
+    def test_a_retry_pass_posts_only_a_deferral_naming_no_release(
+        self, tmp_path, invoke, posts,
+    ):
+        runner, _before = _owed_after_storm_then_productive(tmp_path)
+        posted_before = len(runner.escalations)
+
+        result = runner.retry(13, on_night=14, invoke=invoke)
+
+        assert result.outcome is _Outcome.DEFERRED
+        assert len(runner.escalations) - posted_before == posts
+        assert [alarm.kind for alarm in result.alarms] == [_Kind.CODER_DEFERRED] * posts
+
+    def test_one_digest_refused_without_a_release_keeps_the_night_loud(self, tmp_path):
+        runner = _NightRunner(tmp_path)
+        _write_transcript(
+            runner.projects_root / encode_cwd(runner.work_cwd) / 'session-13-b.jsonl',
+            cwd=runner.work_cwd, timestamp='2026-07-13T11:00:00Z',
+            session_id='session-13-b',
+            user_text='why does the deploy keep failing on the second host',
+        )
+
+        def invoke(prompt: str, model: str):
+            if 'session-13-b' in prompt:
+                raise session_runner.NoHeadroom('trickle[coder]: all 2 pool accounts capped')
+            raise _reserve_refusal(_RESERVE_RELEASE)
+
+        result = runner.night(13, 'capped', invoke=invoke)
+
+        assert result.outcome is _Outcome.DEFERRED
+        assert '2/2 digests' in (result.reason or ''), (
+            f'the premise: both digests were coded; got {result.reason!r}'
+        )
+        [(_url, arguments)] = runner.escalations
+        assert 'DEFERRED' in arguments['summary'], arguments['summary']
+        assert [alarm.kind for alarm in result.alarms] == [_Kind.CODER_DEFERRED]
 
 
 # ---------------------------------------------------------------------------
@@ -5933,7 +6134,7 @@ class TestScheduledPassOverAReachedDate:
     ):
         runner = _NightRunner(tmp_path)
         _write_transcript(
-            runner.projects_root / _encode_cwd(runner.work_cwd) / 'unlanded-13.jsonl',
+            runner.projects_root / encode_cwd(runner.work_cwd) / 'unlanded-13.jsonl',
             cwd=runner.work_cwd, timestamp='2026-07-13T11:00:00Z',
             session_id='unlanded-13',
             user_text='why does the merge lane keep parking my task',
@@ -5975,7 +6176,7 @@ class TestScheduledPassOverAReachedDate:
     ):
         runner = _NightRunner(tmp_path)
         _write_transcript(
-            runner.projects_root / _encode_cwd(runner.work_cwd) / 'session-13-clone.jsonl',
+            runner.projects_root / encode_cwd(runner.work_cwd) / 'session-13-clone.jsonl',
             cwd=runner.work_cwd, timestamp='2026-07-13T11:00:00Z',
             session_id='session-13-clone',
         )
@@ -6478,7 +6679,7 @@ def test_deletion_directive_aggregate_journals_once_at_warning(tmp_path, caplog)
     _repo, config_path = _init_e2e_repo(tmp_path, work_cwd=work_cwd)
     projects_root = tmp_path / 'projects'
     _write_transcript(
-        projects_root / _encode_cwd(work_cwd) / 'session-1.jsonl',
+        projects_root / encode_cwd(work_cwd) / 'session-1.jsonl',
         cwd=work_cwd, timestamp='2026-07-13T10:00:00Z', session_id='session-1',
     )
 
@@ -6738,3 +6939,228 @@ class TestRunNightlyInvariantSlugs:
         assert definition_body() in prompt
         for headline in heuristic_headlines():
             assert headline not in prompt
+
+
+# ---------------------------------------------------------------------------
+# task 8260: the merge-queue landing route (legibility.yaml `landing: merge_queue`)
+# ---------------------------------------------------------------------------
+
+_QUEUE_CODEBOOK = 'docs/legibility/confusion-codebook.yaml'
+
+
+def _git_porcelain(repo: Path) -> str:
+    return subprocess.run(
+        ['git', 'status', '--porcelain'], cwd=repo, check=True, capture_output=True, text=True,
+    ).stdout
+
+
+def _main_sha(repo: Path) -> str:
+    return subprocess.run(
+        ['git', 'rev-parse', 'main'], cwd=repo, check=True, capture_output=True, text=True,
+    ).stdout.strip()
+
+
+def _queue_route_repo(tmp_path: Path, port: int) -> tuple[Path, Path, Path]:
+    """The e2e repo with its committed config landing through the merge queue
+    whose escalation MCP listens on *port*, plus one transcript for the
+    night. Returns (repo, config_path, projects_root)."""
+    work_cwd = str(tmp_path / 'work')
+    repo, config_path = _init_e2e_repo(tmp_path, work_cwd=work_cwd)
+    _write_config(repo, project_id='testproj', escalation_port=port, cwd_prefixes=[work_cwd])
+    with config_path.open('a', encoding='utf-8') as handle:
+        handle.write('landing: merge_queue\n')
+    subprocess.run(['git', 'commit', '-q', '-am', 'land through the queue'], cwd=repo, check=True)
+    projects_root = tmp_path / 'projects'
+    _write_transcript(
+        projects_root / encode_cwd(work_cwd) / 'session-1.jsonl',
+        cwd=work_cwd, timestamp='2026-07-13T10:00:00Z', session_id='session-1',
+    )
+    return repo, config_path, projects_root
+
+
+def _queue_route_night(config_path, projects_root, **kwargs):
+    return nightly.run_nightly(
+        config_path=config_path, projects_root=projects_root, target_date=date(2026, 7, 13),
+        now=datetime(2026, 7, 14, 3, 0, 0, tzinfo=UTC), invoke=_fake_invoke_known_cause,
+        completion_runner=_passing_completion_runner, pass_kind=nightly.PassKind.MANUAL,
+        **kwargs,
+    )
+
+
+class TestRunNightlyMergeQueueRoute:
+
+    def test_a_mutating_night_lands_its_codebook_through_the_queue(self, tmp_path, private_tempdir):
+
+        porcelain_at_submit = []
+        launcher, launches = _recording_census_launcher()
+        poster, posted = _capture_poster()
+        with FakeEscalationMcp(tool_handlers={}) as server:
+            repo, config_path, projects_root = _queue_route_repo(tmp_path, server.port)
+            queue = FakeMergeQueue(repo, states=['verifying', 'done'])
+            handlers = queue.handlers()
+            submit = handlers['merge_request']
+
+            def observed_submit(arguments):
+                porcelain_at_submit.append(_git_porcelain(repo))
+                return submit(arguments)
+
+            server.tool_handlers.update({**handlers, 'merge_request': observed_submit})
+            base = _main_sha(repo)
+            result = _queue_route_night(
+                config_path, projects_root, poster=poster, census_launcher=launcher,
+            )
+
+        assert result.exit_code == 0, result
+        assert result.commit_made is True
+        assert posted == []
+        assert porcelain_at_submit == ['']
+        assert _main_sha(repo) != base
+        [entry] = [e for e in _committed_codebook(repo)['entries'] if e['id'] == 'known-cause']
+        assert [s['session'] for s in entry['sightings']] == ['session-1']
+        assert result.census_line is not None
+        assert_target_checkout_clean(repo)
+
+    def test_the_census_stage_runs_after_the_generation_worktree_is_gone(
+            self, tmp_path, private_tempdir):
+        """The trickle's generation worktree lives only through the commit
+        stage, not through the hours-long census it launches."""
+
+        worktrees_at_launch = []
+
+        def count_worktrees(project_root):
+            listed = subprocess.run(
+                ['git', '-C', str(project_root), 'worktree', 'list', '--porcelain'],
+                check=True, capture_output=True, text=True,
+            ).stdout
+            worktrees_at_launch.append(
+                sum(line.startswith('worktree ') for line in listed.splitlines()),
+            )
+
+        launcher, launches = _recording_census_launcher(on_launch=count_worktrees)
+        with FakeEscalationMcp(tool_handlers={}) as server:
+            repo, config_path, projects_root = _queue_route_repo(tmp_path, server.port)
+            _write_census_state(repo, _OLD_CENSUS)
+            subprocess.run(['git', 'add', '-A'], cwd=repo, check=True)
+            subprocess.run(['git', 'commit', '-q', '-m', 'an old census'], cwd=repo, check=True)
+            server.tool_handlers.update(FakeMergeQueue(repo, states=['done']).handlers())
+            result = _queue_route_night(config_path, projects_root, census_launcher=launcher)
+
+        assert result.exit_code == 0, result
+        assert result.commit_made is True
+        assert len(launches) == 1
+        assert worktrees_at_launch == [1], 'the generation worktree outlived the commit stage'
+
+    def test_a_refused_landing_fails_the_night_and_quarantines_the_dump(
+            self, tmp_path, private_tempdir):
+
+        launcher, launches = _recording_census_launcher()
+        poster, posted = _capture_poster()
+        with FakeEscalationMcp(tool_handlers={}) as server:
+            repo, config_path, projects_root = _queue_route_repo(tmp_path, server.port)
+            queue = FakeMergeQueue(
+                repo, states=[{'state': 'blocked', 'reason': 'verify failed: 2 tests'}],
+            )
+            server.tool_handlers.update(queue.handlers())
+            base = _main_sha(repo)
+            head_bytes = (repo / _QUEUE_CODEBOOK).read_bytes()
+            result = _queue_route_night(
+                config_path, projects_root, poster=poster, census_launcher=launcher,
+            )
+
+        assert result.outcome is _Outcome.FAILED
+        assert [alarm.kind for alarm in result.alarms] == [_Kind.COMMIT_FAILED]
+        detail = _one_escalation(posted)['detail']
+        assert 'verify failed: 2 tests' in detail
+        rollback = result.rollback
+        assert rollback is not None and rollback.quarantine_dir is not None
+        assert str(rollback.quarantine_dir) in detail
+        quarantined = codebook.load(rollback.quarantine_dir / _QUEUE_CODEBOOK)
+        [entry] = [e for e in quarantined['entries'] if e['id'] == 'known-cause']
+        assert [s['session'] for s in entry['sightings']] == ['session-1']
+        assert _main_sha(repo) == base
+        assert (repo / _QUEUE_CODEBOOK).read_bytes() == head_bytes
+        assert launches == []
+        assert_target_checkout_clean(repo)
+
+    def test_an_incomplete_roll_back_keeps_the_nights_codebook_where_the_alarm_says(
+            self, tmp_path, private_tempdir):
+
+        block_quarantine('testproj')
+        launcher, launches = _recording_census_launcher()
+        poster, posted = _capture_poster()
+        with FakeEscalationMcp(tool_handlers={}) as server:
+            repo, config_path, projects_root = _queue_route_repo(tmp_path, server.port)
+            queue = FakeMergeQueue(
+                repo, states=[{'state': 'blocked', 'reason': 'verify failed: 2 tests'}],
+            )
+            server.tool_handlers.update(queue.handlers())
+            base = _main_sha(repo)
+            result = _queue_route_night(
+                config_path, projects_root, poster=poster, census_launcher=launcher,
+            )
+
+        assert result.outcome is _Outcome.FAILED
+        assert [alarm.kind for alarm in result.alarms] == [_Kind.COMMIT_FAILED]
+        rollback = result.rollback
+        assert rollback is not None
+        assert rollback.quarantine_dir is None
+        assert rollback.left_in is not None
+        assert str(rollback.left_in) in _one_escalation(posted)['detail']
+        kept = codebook.load(Path(rollback.left_in) / _QUEUE_CODEBOOK)
+        [entry] = [e for e in kept['entries'] if e['id'] == 'known-cause']
+        assert [s['session'] for s in entry['sightings']] == ['session-1']
+        assert _main_sha(repo) == base
+        assert _git_porcelain(repo) == ''
+        assert launches == []
+
+    def test_a_night_without_a_generation_worktree_raises_its_own_alarm(
+            self, tmp_path, private_tempdir, monkeypatch):
+
+        @contextlib.contextmanager
+        def no_generation_tree(repo):
+            raise queue_landing.GenerationTreeUnavailable(f'{repo} has no main branch')
+            yield
+
+        monkeypatch.setattr(queue_landing, 'open_generation_tree', no_generation_tree)
+        poster, posted = _capture_poster()
+        with FakeEscalationMcp(tool_handlers={}) as server:
+            repo, config_path, projects_root = _queue_route_repo(tmp_path, server.port)
+            server.tool_handlers.update(FakeMergeQueue(repo, states={}).handlers())
+            result = _queue_route_night(
+                config_path, projects_root, poster=poster, census_launcher=_no_census_launch,
+            )
+
+        assert result.outcome is _Outcome.FAILED
+        assert [alarm.kind for alarm in result.alarms] == [_Kind.NO_GENERATION_TREE]
+        assert 'could not prepare a generation worktree' in _one_escalation(posted)['detail']
+
+    def test_a_night_that_finds_a_landing_in_flight_ends_before_sampling(
+            self, tmp_path, private_tempdir):
+
+        selected = []
+
+        def selector(*args, **kwargs):
+            selected.append(args)
+            return nightly.select_digest_sessions(*args, **kwargs)
+
+        poster, posted = _capture_poster()
+        with FakeEscalationMcp(tool_handlers={}) as server:
+            repo, config_path, projects_root = _queue_route_repo(tmp_path, server.port)
+            branch, _ = retained_deploy(
+                repo, {_QUEUE_CODEBOOK: b'version: 2\n'},
+                label=queue_landing.landing_label('testproj'),
+            )
+            queue = FakeMergeQueue(repo, states={branch.removeprefix('task/'): ['queued']})
+            server.tool_handlers.update(queue.handlers())
+            result = _queue_route_night(
+                config_path, projects_root, poster=poster, selector=selector,
+                census_launcher=_no_census_launch,
+            )
+
+        assert selected == []
+        assert result.outcome is _Outcome.FAILED
+        assert result.reason is not None and branch in result.reason
+        assert [alarm.kind for alarm in result.alarms] == [_Kind.LANDING_IN_FLIGHT]
+        escalation = _one_escalation(posted)
+        assert 'testproj' in escalation['summary']
+        assert branch in escalation['detail']

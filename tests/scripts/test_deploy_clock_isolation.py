@@ -37,15 +37,24 @@ from types import ModuleType
 
 import pytest
 from nested_pytest_session import arming_conftest, run_nested_pytest
+from shared.fleet_coordination import (
+    FLEET_DEPLOY_CLOCK,
+    FM_DEPLOY_CLOCK,
+    FM_ON_MERGE_CLOCK,
+    PROTECTED_FILES,
+    REDEPLOY_LEASE,
+    SUPERVISION_STATE,
+    fleet_home,
+)
 
 import df_pytest_isolation
 from df_pytest_isolation import (
     CLOCK_PROVENANCE_SESSION_KEY,
     CLOCK_PROVENANCE_SOURCE_KEY,
-    FLEET_LEASE_RELPATH,
     PROTECTED_DEPLOY_CLOCK_ENV_VARS,
     PROTECTED_DEPLOY_CLOCK_RELPATHS,
     PYTEST_SESSION_TOKEN_ENV,
+    REDIRECT_ONLY_RELPATHS,
     ClockVerdict,
     DeployClockRedeployWarning,
     clock_stamp_provenance,
@@ -67,8 +76,6 @@ pytestmark = [pytest.mark.whole_tree_guard]
 # defence it exists to detect. Reach it through the module instead.
 _GUARD_NAME = '_df_deploy_clocks_unwritten'
 
-_FLEET_RELPATH = 'data/orchestrator/last_redeploy_orchestrator.json'
-_FM_RELPATH = 'data/fused-memory/last_redeploy_fused_memory.json'
 
 
 def _write(root: Path, relpath: str, body: bytes) -> Path:
@@ -89,7 +96,7 @@ class TestProtectedRelpaths:
         assert PROTECTED_DEPLOY_CLOCK_RELPATHS
 
     def test_it_covers_the_orchestrator_fleet_clock(self) -> None:
-        assert _FLEET_RELPATH in PROTECTED_DEPLOY_CLOCK_RELPATHS
+        assert FLEET_DEPLOY_CLOCK.relpath in PROTECTED_DEPLOY_CLOCK_RELPATHS
 
     def test_it_covers_the_fused_memory_deploy_clock(self) -> None:
         """The identical defect class, not an adjacent one.
@@ -99,7 +106,7 @@ class TestProtectedRelpaths:
         SUBPROCESS — the same shape (a spawned process resolving a path from the
         environment) that produced the fleet-clock bug.
         """
-        assert _FM_RELPATH in PROTECTED_DEPLOY_CLOCK_RELPATHS
+        assert FM_DEPLOY_CLOCK.relpath in PROTECTED_DEPLOY_CLOCK_RELPATHS
 
     def test_it_covers_the_in_flight_lease_for_the_REDIRECT_ONLY(self) -> None:
         """The lease gets the redirect half of the guard and NOT the other half.
@@ -120,12 +127,12 @@ class TestProtectedRelpaths:
         the lease for changes fails innocent branches at roughly (sweep + run)
         / 8h, re-opening exactly the false-positive class task 4823 closed.
         """
-        assert FLEET_LEASE_RELPATH in PROTECTED_DEPLOY_CLOCK_ENV_VARS, (
-            f'{FLEET_LEASE_RELPATH!r} must stay in the env-var table: that is '
+        assert REDEPLOY_LEASE.relpath in PROTECTED_DEPLOY_CLOCK_ENV_VARS, (
+            f'{REDEPLOY_LEASE.relpath!r} must stay in the env-var table: that is '
             'what drives the suite-wide redirect away from the live lease path.'
         )
-        assert FLEET_LEASE_RELPATH not in PROTECTED_DEPLOY_CLOCK_RELPATHS, (
-            f'{FLEET_LEASE_RELPATH!r} is CHANGE-DETECTED again. A real fleet '
+        assert REDEPLOY_LEASE.relpath not in PROTECTED_DEPLOY_CLOCK_RELPATHS, (
+            f'{REDEPLOY_LEASE.relpath!r} is CHANGE-DETECTED again. A real fleet '
             'sweep writes, rewrites and removes the live lease for its whole '
             'duration, so any verify run straddling either end of one fails an '
             'innocent branch (REWRITTEN / DELETED / CREATED) -- the false-'
@@ -142,9 +149,9 @@ class TestProtectedRelpaths:
         lease key appearing here would mean the guard is still watching it by
         another name.
         """
-        _write(tmp_path, FLEET_LEASE_RELPATH, b'{"pid": 1, "started_ts": 0}')
+        _write(tmp_path, REDEPLOY_LEASE.relpath, b'{"pid": 1, "started_ts": 0}')
 
-        assert FLEET_LEASE_RELPATH not in deploy_clock_snapshot(tmp_path)
+        assert REDEPLOY_LEASE.relpath not in deploy_clock_snapshot(tmp_path)
 
     def test_the_relpaths_are_relative(self) -> None:
         """They are joined onto a root by the snapshot; an absolute entry would
@@ -152,6 +159,55 @@ class TestProtectedRelpaths:
         """
         for relpath in PROTECTED_DEPLOY_CLOCK_RELPATHS:
             assert not Path(relpath).is_absolute(), relpath
+
+
+class TestTheProtectedTableIsFleetCoordinations:
+    """The guard's table is derived from shared.fleet_coordination's PROTECTED_FILES."""
+
+    def test_the_env_var_table_is_protected_files_in_order(self) -> None:
+        expected = {f.relpath: f.env_var for f in PROTECTED_FILES}
+        assert list(PROTECTED_DEPLOY_CLOCK_ENV_VARS.items()) == list(expected.items())
+
+    def test_the_redirect_only_set_is_the_redirect_only_files(self) -> None:
+        assert {f.relpath for f in PROTECTED_FILES if f.redirect_only} == REDIRECT_ONLY_RELPATHS
+
+    def test_every_protected_file_has_a_distinct_basename(self) -> None:
+        """The suite-wide redirect names each tmp file by its relpath's basename,
+        so two protected files sharing one would share one redirected file."""
+        basenames = [Path(f.relpath).name for f in PROTECTED_FILES]
+
+        assert len(set(basenames)) == len(basenames), basenames
+
+    @pytest.mark.parametrize('state_file', list(SUPERVISION_STATE.values()), ids=list(SUPERVISION_STATE))
+    def test_a_supervision_state_file_is_never_change_detected(
+        self, tmp_path: Path, state_file,
+    ) -> None:
+        _write(tmp_path, state_file.relpath, b'{}')
+
+        assert state_file.relpath not in PROTECTED_DEPLOY_CLOCK_RELPATHS
+        assert state_file.relpath not in deploy_clock_snapshot(tmp_path)
+
+    @pytest.mark.parametrize('state_file', list(SUPERVISION_STATE.values()), ids=list(SUPERVISION_STATE))
+    def test_this_session_redirects_the_supervision_state_file(
+        self, tmp_path_factory: pytest.TempPathFactory, state_file,
+    ) -> None:
+        basetemp = tmp_path_factory.getbasetemp().resolve()
+        redirected = Path(os.environ[state_file.env_var]).resolve()
+
+        assert redirected.is_relative_to(basetemp), (state_file.env_var, redirected)
+
+    def test_the_fm_on_merge_clock_is_change_detected(self) -> None:
+        assert FM_ON_MERGE_CLOCK.relpath in PROTECTED_DEPLOY_CLOCK_RELPATHS
+        assert FM_ON_MERGE_CLOCK.relpath not in REDIRECT_ONLY_RELPATHS
+
+    def test_this_session_redirects_the_fm_on_merge_clock(
+        self, tmp_path_factory: pytest.TempPathFactory,
+    ) -> None:
+        basetemp = tmp_path_factory.getbasetemp().resolve()
+        redirected = Path(os.environ[FM_ON_MERGE_CLOCK.env_var]).resolve()
+
+        assert redirected != (fleet_home() / FM_ON_MERGE_CLOCK.relpath).resolve()
+        assert redirected.is_relative_to(basetemp), redirected
 
 
 # The gitignored worktree-root vocabulary, .gitignore:15-17.  Spelled out here
@@ -177,10 +233,11 @@ class TestDeployClockGuardRoots:
     ) -> None:
         """The whole point of this helper.
 
-        ``scripts/orchestrator-watchdog.py`` HARDCODES ``REPO_DIR =
-        "/home/leo/src/dark-factory"`` (line 96), so its ``FM_DEPLOY_CLOCK_PATH``
-        default and the fleet restart script it spawns resolve into the MAIN
-        checkout no matter which worktree the suite runs from.  A guard rooted
+        ``scripts/orchestrator-watchdog.py`` resolves its clocks through
+        ``shared.fleet_coordination.fleet_home()``, the main checkout, so its
+        ``FM_DEPLOY_CLOCK_PATH`` default and the fleet restart script it spawns
+        resolve into the MAIN checkout no matter which worktree the suite runs
+        from.  A guard rooted
         only at the worktree would report all-clear while the REAL production
         clock was falsified — the fused-memory entry in the protected set would
         be watching a path nothing under a worktree can even write.
@@ -260,19 +317,19 @@ class TestDeployClockSnapshot:
         deploy_clock_snapshot(tmp_path)  # must not raise
 
     def test_a_present_clock_snapshots_as_bytes_and_mtime(self, tmp_path: Path) -> None:
-        clock = _write(tmp_path, _FLEET_RELPATH, b'{"ts": 1, "iso": "x"}\n')
+        clock = _write(tmp_path, FLEET_DEPLOY_CLOCK.relpath, b'{"ts": 1, "iso": "x"}\n')
 
         snapshot = deploy_clock_snapshot(tmp_path)
 
-        assert snapshot[_FLEET_RELPATH] == (clock.read_bytes(), clock.stat().st_mtime_ns)
+        assert snapshot[FLEET_DEPLOY_CLOCK.relpath] == (clock.read_bytes(), clock.stat().st_mtime_ns)
 
     def test_every_protected_path_is_keyed_independently(self, tmp_path: Path) -> None:
-        _write(tmp_path, _FLEET_RELPATH, b'fleet')
+        _write(tmp_path, FLEET_DEPLOY_CLOCK.relpath, b'fleet')
 
         snapshot = deploy_clock_snapshot(tmp_path)
 
-        assert snapshot[_FLEET_RELPATH] is not None
-        assert snapshot[_FM_RELPATH] is None
+        assert snapshot[FLEET_DEPLOY_CLOCK.relpath] is not None
+        assert snapshot[FM_DEPLOY_CLOCK.relpath] is None
 
 
 def _entry(body: bytes, mtime_ns: int = 1_700_000_000_000_000_000) -> tuple[bytes, int]:
@@ -420,7 +477,7 @@ class TestDeployClockViolationReason:
         """A suite that merely READS the clock must stay green — the guard
         watches for writes, not for access.
         """
-        _write(tmp_path, _FLEET_RELPATH, b'{"ts": 1, "iso": "x"}\n')
+        _write(tmp_path, FLEET_DEPLOY_CLOCK.relpath, b'{"ts": 1, "iso": "x"}\n')
         before = deploy_clock_snapshot(tmp_path)
 
         assert deploy_clock_violation_reason(before, deploy_clock_snapshot(tmp_path)) is None
@@ -428,22 +485,22 @@ class TestDeployClockViolationReason:
     def test_a_created_clock_is_a_violation(self, tmp_path: Path) -> None:
         """The exact 3797 shape: absent before, stamped by a test, present after."""
         before = deploy_clock_snapshot(tmp_path)
-        _write(tmp_path, _FLEET_RELPATH, b'{"ts": 1786033966, "iso": "..."}\n')
+        _write(tmp_path, FLEET_DEPLOY_CLOCK.relpath, b'{"ts": 1786033966, "iso": "..."}\n')
 
         reason = deploy_clock_violation_reason(before, deploy_clock_snapshot(tmp_path))
 
         assert reason is not None
-        assert _FLEET_RELPATH in reason
+        assert FLEET_DEPLOY_CLOCK.relpath in reason
 
     def test_changed_bytes_are_a_violation(self, tmp_path: Path) -> None:
-        _write(tmp_path, _FLEET_RELPATH, b'{"ts": 1, "iso": "x"}\n')
+        _write(tmp_path, FLEET_DEPLOY_CLOCK.relpath, b'{"ts": 1, "iso": "x"}\n')
         before = deploy_clock_snapshot(tmp_path)
-        _write(tmp_path, _FLEET_RELPATH, b'{"ts": 2, "iso": "y"}\n')
+        _write(tmp_path, FLEET_DEPLOY_CLOCK.relpath, b'{"ts": 2, "iso": "y"}\n')
 
         reason = deploy_clock_violation_reason(before, deploy_clock_snapshot(tmp_path))
 
         assert reason is not None
-        assert _FLEET_RELPATH in reason
+        assert FLEET_DEPLOY_CLOCK.relpath in reason
 
     def test_identical_bytes_with_a_moved_mtime_are_a_violation(self, tmp_path: Path) -> None:
         """NOT pedantry — the case a bytes-only guard would silently miss.
@@ -453,13 +510,13 @@ class TestDeployClockViolationReason:
         are byte-identical.  A test suite restamping in a tight loop produces
         exactly that, and mtime is the only signal left.
         """
-        clock = _write(tmp_path, _FLEET_RELPATH, b'{"ts": 1, "iso": "x"}\n')
+        clock = _write(tmp_path, FLEET_DEPLOY_CLOCK.relpath, b'{"ts": 1, "iso": "x"}\n')
         before = deploy_clock_snapshot(tmp_path)
         stat = clock.stat()
         os.utime(clock, ns=(stat.st_atime_ns, stat.st_mtime_ns + 1_000_000_000))
 
         after = deploy_clock_snapshot(tmp_path)
-        before_entry, after_entry = before[_FLEET_RELPATH], after[_FLEET_RELPATH]
+        before_entry, after_entry = before[FLEET_DEPLOY_CLOCK.relpath], after[FLEET_DEPLOY_CLOCK.relpath]
         # Bound before subscripting: the snapshot value is `tuple | None`, and
         # a None on either side would mean the clock vanished rather than being
         # restamped — a different violation, and one that would make the
@@ -470,29 +527,29 @@ class TestDeployClockViolationReason:
         reason = deploy_clock_violation_reason(before, after)
 
         assert reason is not None
-        assert _FLEET_RELPATH in reason
+        assert FLEET_DEPLOY_CLOCK.relpath in reason
 
     def test_a_deleted_clock_is_a_violation(self, tmp_path: Path) -> None:
         """Deletion is as damaging as a stamp, in the other direction: it makes
         the watchdog see "never redeployed" and lose the real last-deploy time.
         """
-        clock = _write(tmp_path, _FLEET_RELPATH, b'{"ts": 1, "iso": "x"}\n')
+        clock = _write(tmp_path, FLEET_DEPLOY_CLOCK.relpath, b'{"ts": 1, "iso": "x"}\n')
         before = deploy_clock_snapshot(tmp_path)
         clock.unlink()
 
         reason = deploy_clock_violation_reason(before, deploy_clock_snapshot(tmp_path))
 
         assert reason is not None
-        assert _FLEET_RELPATH in reason
+        assert FLEET_DEPLOY_CLOCK.relpath in reason
 
     def test_the_fm_clock_is_watched_too(self, tmp_path: Path) -> None:
         before = deploy_clock_snapshot(tmp_path)
-        _write(tmp_path, _FM_RELPATH, b'{"ts": 1, "iso": "x"}\n')
+        _write(tmp_path, FM_DEPLOY_CLOCK.relpath, b'{"ts": 1, "iso": "x"}\n')
 
         reason = deploy_clock_violation_reason(before, deploy_clock_snapshot(tmp_path))
 
         assert reason is not None
-        assert _FM_RELPATH in reason
+        assert FM_DEPLOY_CLOCK.relpath in reason
 
     def test_the_reason_names_the_remedy_and_the_benign_alternative(
         self, tmp_path: Path,
@@ -506,7 +563,7 @@ class TestDeployClockViolationReason:
         they thought of first.
         """
         before = deploy_clock_snapshot(tmp_path)
-        _write(tmp_path, _FLEET_RELPATH, b'{"ts": 1, "iso": "x"}\n')
+        _write(tmp_path, FLEET_DEPLOY_CLOCK.relpath, b'{"ts": 1, "iso": "x"}\n')
 
         reason = deploy_clock_violation_reason(before, deploy_clock_snapshot(tmp_path))
 
@@ -523,9 +580,9 @@ class TestDeployClockViolationReason:
         reads the ERROR the file may have moved again, so re-reading it is not the
         same observation.  Both readings are already in hand in the snapshots.
         """
-        _write(tmp_path, _FLEET_RELPATH, b'{"ts": 111, "iso": "2026-08-06T00:00:00+00:00"}')
+        _write(tmp_path, FLEET_DEPLOY_CLOCK.relpath, b'{"ts": 111, "iso": "2026-08-06T00:00:00+00:00"}')
         before = deploy_clock_snapshot(tmp_path)
-        _write(tmp_path, _FLEET_RELPATH, b'{"ts": 222, "iso": "2026-08-07T00:00:00+00:00"}')
+        _write(tmp_path, FLEET_DEPLOY_CLOCK.relpath, b'{"ts": 222, "iso": "2026-08-07T00:00:00+00:00"}')
         after = deploy_clock_snapshot(tmp_path)
 
         reason = deploy_clock_violation_reason(before, after)
@@ -533,7 +590,7 @@ class TestDeployClockViolationReason:
         assert reason is not None
         assert '"ts": 111' in reason, reason
         assert '"ts": 222' in reason, reason
-        before_entry, after_entry = before[_FLEET_RELPATH], after[_FLEET_RELPATH]
+        before_entry, after_entry = before[FLEET_DEPLOY_CLOCK.relpath], after[FLEET_DEPLOY_CLOCK.relpath]
         # Bound before subscripting: a snapshot value is `tuple | None` by design.
         assert before_entry is not None and after_entry is not None
         assert str(before_entry[1]) in reason, 'the before mtime_ns must be printed'
@@ -547,7 +604,7 @@ class TestDeployClockViolationReason:
         did not exist".
         """
         before = deploy_clock_snapshot(tmp_path)
-        _write(tmp_path, _FLEET_RELPATH, b'{"ts": 1, "iso": "x"}')
+        _write(tmp_path, FLEET_DEPLOY_CLOCK.relpath, b'{"ts": 1, "iso": "x"}')
 
         reason = deploy_clock_violation_reason(before, deploy_clock_snapshot(tmp_path))
 
@@ -559,13 +616,13 @@ class TestDeployClockViolationReason:
         a bare relpath leaves the reader unable to tell which one was falsified.
         """
         before = deploy_clock_snapshot(tmp_path)
-        _write(tmp_path, _FLEET_RELPATH, b'{"ts": 1, "iso": "x"}')
+        _write(tmp_path, FLEET_DEPLOY_CLOCK.relpath, b'{"ts": 1, "iso": "x"}')
         after = deploy_clock_snapshot(tmp_path)
 
         reason = deploy_clock_violation_reason(before, after, root=tmp_path)
 
         assert reason is not None
-        assert str(tmp_path / _FLEET_RELPATH) in reason, reason
+        assert str(tmp_path / FLEET_DEPLOY_CLOCK.relpath) in reason, reason
 
     def test_the_detector_is_not_vacuous_end_to_end(self, tmp_path: Path) -> None:
         """Self-test: snapshot and detector agree on a dict shape that WORKS.
@@ -580,7 +637,7 @@ class TestDeployClockViolationReason:
         clean = deploy_clock_snapshot(tmp_path)
         assert deploy_clock_violation_reason(clean, deploy_clock_snapshot(tmp_path)) is None
 
-        _write(tmp_path, _FLEET_RELPATH, b'stamped by a test\n')
+        _write(tmp_path, FLEET_DEPLOY_CLOCK.relpath, b'stamped by a test\n')
 
         assert deploy_clock_violation_reason(clean, deploy_clock_snapshot(tmp_path)) is not None
 
@@ -635,7 +692,7 @@ class TestDeployClockChangeReport:
 
     def test_an_unchanged_present_clock_reports_nothing(self, tmp_path: Path) -> None:
         """Reading a clock is not writing it — provenance never even gets parsed."""
-        _write(tmp_path, _FLEET_RELPATH, _stamp(token=''))
+        _write(tmp_path, FLEET_DEPLOY_CLOCK.relpath, _stamp(token=''))
         before = deploy_clock_snapshot(tmp_path)
 
         assert deploy_clock_change_report(
@@ -652,7 +709,7 @@ class TestDeployClockChangeReport:
         real redeploy did it".
         """
         before = deploy_clock_snapshot(tmp_path)
-        _write(tmp_path, _FLEET_RELPATH, _stamp(token=_THIS_SESSION))
+        _write(tmp_path, FLEET_DEPLOY_CLOCK.relpath, _stamp(token=_THIS_SESSION))
 
         report = deploy_clock_change_report(
             before, deploy_clock_snapshot(tmp_path), session_token=_THIS_SESSION,
@@ -676,7 +733,7 @@ class TestDeployClockChangeReport:
         be reached by a pre-4823 or half-migrated writer.
         """
         before = deploy_clock_snapshot(tmp_path)
-        _write(tmp_path, _FLEET_RELPATH, _stamp(token=''))
+        _write(tmp_path, FLEET_DEPLOY_CLOCK.relpath, _stamp(token=''))
 
         report = deploy_clock_change_report(
             before, deploy_clock_snapshot(tmp_path), session_token=_THIS_SESSION,
@@ -700,7 +757,7 @@ class TestDeployClockChangeReport:
         ``deploy_clock_change_report`` owns the ruling and its reasons.
         """
         before = deploy_clock_snapshot(tmp_path)
-        _write(tmp_path, _FLEET_RELPATH, _stamp(token=_OTHER_SESSION))
+        _write(tmp_path, FLEET_DEPLOY_CLOCK.relpath, _stamp(token=_OTHER_SESSION))
 
         report = deploy_clock_change_report(
             before, deploy_clock_snapshot(tmp_path), session_token=_THIS_SESSION,
@@ -719,7 +776,7 @@ class TestDeployClockChangeReport:
     def test_a_legacy_provenance_free_stamp_still_fails(self, tmp_path: Path) -> None:
         """Today's behaviour, preserved: no provenance means no exemption."""
         before = deploy_clock_snapshot(tmp_path)
-        _write(tmp_path, _FLEET_RELPATH, b'{"ts": 1787849070, "iso": "..."}\n')
+        _write(tmp_path, FLEET_DEPLOY_CLOCK.relpath, b'{"ts": 1787849070, "iso": "..."}\n')
 
         report = deploy_clock_change_report(
             before, deploy_clock_snapshot(tmp_path), session_token=_THIS_SESSION,
@@ -737,8 +794,8 @@ class TestDeployClockChangeReport:
         stamp exactly this way.
         """
         before = deploy_clock_snapshot(tmp_path)
-        assert before[_FLEET_RELPATH] is None
-        _write(tmp_path, _FLEET_RELPATH, _stamp(token=''))
+        assert before[FLEET_DEPLOY_CLOCK.relpath] is None
+        _write(tmp_path, FLEET_DEPLOY_CLOCK.relpath, _stamp(token=''))
 
         report = deploy_clock_change_report(
             before, deploy_clock_snapshot(tmp_path), session_token=_THIS_SESSION,
@@ -749,7 +806,7 @@ class TestDeployClockChangeReport:
 
     def test_a_created_provenance_free_stamp_fails(self, tmp_path: Path) -> None:
         before = deploy_clock_snapshot(tmp_path)
-        _write(tmp_path, _FLEET_RELPATH, b'{"ts": 1, "iso": "x"}\n')
+        _write(tmp_path, FLEET_DEPLOY_CLOCK.relpath, b'{"ts": 1, "iso": "x"}\n')
 
         report = deploy_clock_change_report(
             before, deploy_clock_snapshot(tmp_path), session_token=_THIS_SESSION,
@@ -763,7 +820,7 @@ class TestDeployClockChangeReport:
         live clock — the watchdog would read "never redeployed" and lose the
         real last-deploy time.
         """
-        clock = _write(tmp_path, _FLEET_RELPATH, _stamp(token=''))
+        clock = _write(tmp_path, FLEET_DEPLOY_CLOCK.relpath, _stamp(token=''))
         before = deploy_clock_snapshot(tmp_path)
         clock.unlink()
 
@@ -785,12 +842,12 @@ class TestDeployClockChangeReport:
         straddled — the exact bug being fixed, surviving in its narrowest form.
         """
         body = _stamp(token='')
-        clock = _write(tmp_path, _FLEET_RELPATH, body)
+        clock = _write(tmp_path, FLEET_DEPLOY_CLOCK.relpath, body)
         before = deploy_clock_snapshot(tmp_path)
         stat = clock.stat()
         os.utime(clock, ns=(stat.st_atime_ns, stat.st_mtime_ns + 1_000_000_000))
         after = deploy_clock_snapshot(tmp_path)
-        before_entry, after_entry = before[_FLEET_RELPATH], after[_FLEET_RELPATH]
+        before_entry, after_entry = before[FLEET_DEPLOY_CLOCK.relpath], after[FLEET_DEPLOY_CLOCK.relpath]
         assert before_entry is not None and after_entry is not None
         assert after_entry[0] == before_entry[0], 'bytes must be identical'
 
@@ -812,7 +869,7 @@ class TestDeployClockChangeReport:
         guard would silently forgive every write instead of failing loudly.
         """
         before = deploy_clock_snapshot(tmp_path)
-        _write(tmp_path, _FLEET_RELPATH, _stamp(token=''))
+        _write(tmp_path, FLEET_DEPLOY_CLOCK.relpath, _stamp(token=''))
 
         report = deploy_clock_change_report(
             before, deploy_clock_snapshot(tmp_path), session_token=token,
@@ -836,7 +893,7 @@ class TestDeployClockChangeReport:
         accusing one.
         """
         before = deploy_clock_snapshot(tmp_path)
-        _write(tmp_path, _FLEET_RELPATH, _stamp(token=token))
+        _write(tmp_path, FLEET_DEPLOY_CLOCK.relpath, _stamp(token=token))
 
         report = deploy_clock_change_report(
             before, deploy_clock_snapshot(tmp_path),
@@ -846,7 +903,7 @@ class TestDeployClockChangeReport:
         assert report is not None
         verdict, message = report
         assert verdict is expected
-        assert str(tmp_path / _FLEET_RELPATH) in message, message
+        assert str(tmp_path / FLEET_DEPLOY_CLOCK.relpath) in message, message
 
     @pytest.mark.parametrize('token,expected', [
         ('', ClockVerdict.EXTERNAL_REDEPLOY),
@@ -860,7 +917,7 @@ class TestDeployClockChangeReport:
         from the fleet clock's cases alone.
         """
         before = deploy_clock_snapshot(tmp_path)
-        _write(tmp_path, _FM_RELPATH, _stamp(token=token, source=_WATCHDOG_SOURCE))
+        _write(tmp_path, FM_DEPLOY_CLOCK.relpath, _stamp(token=token, source=_WATCHDOG_SOURCE))
 
         report = deploy_clock_change_report(
             before, deploy_clock_snapshot(tmp_path),
@@ -870,7 +927,7 @@ class TestDeployClockChangeReport:
         assert report is not None
         verdict, message = report
         assert verdict is expected
-        assert str(tmp_path / _FM_RELPATH) in message, message
+        assert str(tmp_path / FM_DEPLOY_CLOCK.relpath) in message, message
 
     def test_both_observed_bodies_are_printed_in_the_benign_verdict_too(
         self, tmp_path: Path,
@@ -880,9 +937,9 @@ class TestDeployClockChangeReport:
         able to check the {ts, iso} against the deploy they expect without
         re-reading a file that has since moved again.
         """
-        _write(tmp_path, _FLEET_RELPATH, _stamp(token='', ts=111))
+        _write(tmp_path, FLEET_DEPLOY_CLOCK.relpath, _stamp(token='', ts=111))
         before = deploy_clock_snapshot(tmp_path)
-        _write(tmp_path, _FLEET_RELPATH, _stamp(token='', ts=222))
+        _write(tmp_path, FLEET_DEPLOY_CLOCK.relpath, _stamp(token='', ts=222))
 
         report = deploy_clock_change_report(
             before, deploy_clock_snapshot(tmp_path), session_token=_THIS_SESSION,
@@ -901,8 +958,8 @@ class TestDeployClockChangeReport:
         one report per root, in PROTECTED_DEPLOY_CLOCK_RELPATHS order.
         """
         before = deploy_clock_snapshot(tmp_path)
-        _write(tmp_path, _FLEET_RELPATH, b'{"ts": 1, "iso": "x"}\n')
-        _write(tmp_path, _FM_RELPATH, b'{"ts": 2, "iso": "y"}\n')
+        _write(tmp_path, FLEET_DEPLOY_CLOCK.relpath, b'{"ts": 1, "iso": "x"}\n')
+        _write(tmp_path, FM_DEPLOY_CLOCK.relpath, b'{"ts": 2, "iso": "y"}\n')
 
         report = deploy_clock_change_report(
             before, deploy_clock_snapshot(tmp_path),
@@ -950,9 +1007,9 @@ class TestAFalsificationIsNeverMaskedByABenignChange:
         must survive a real redeploy being in flight.
         """
         before = deploy_clock_snapshot(tmp_path)
-        _write(tmp_path, _FLEET_RELPATH, _stamp(token=''))
+        _write(tmp_path, FLEET_DEPLOY_CLOCK.relpath, _stamp(token=''))
         _write(
-            tmp_path, _FM_RELPATH,
+            tmp_path, FM_DEPLOY_CLOCK.relpath,
             _stamp(token=_THIS_SESSION, source=_WATCHDOG_SOURCE),
         )
 
@@ -964,7 +1021,7 @@ class TestAFalsificationIsNeverMaskedByABenignChange:
             'a real redeploy on the fleet clock masked a self-stamped '
             f'falsification of the fm clock. report={report!r}'
         )
-        assert str(tmp_path / _FM_RELPATH) in message, (
+        assert str(tmp_path / FM_DEPLOY_CLOCK.relpath) in message, (
             'the message names the benign clock instead of the falsified one, '
             f'which sends triage to the wrong file. message={message!r}'
         )
@@ -976,9 +1033,9 @@ class TestAFalsificationIsNeverMaskedByABenignChange:
         either — a downgrade reachable only by ordering is not a policy.
         """
         before = deploy_clock_snapshot(tmp_path)
-        _write(tmp_path, _FLEET_RELPATH, _stamp(token=''))
+        _write(tmp_path, FLEET_DEPLOY_CLOCK.relpath, _stamp(token=''))
         _write(
-            tmp_path, _FM_RELPATH,
+            tmp_path, FM_DEPLOY_CLOCK.relpath,
             _stamp(token=_OTHER_SESSION, source=_WATCHDOG_SOURCE),
         )
 
@@ -986,7 +1043,7 @@ class TestAFalsificationIsNeverMaskedByABenignChange:
 
         assert report is not None
         assert report[0] is ClockVerdict.FALSIFIED, report
-        assert str(tmp_path / _FM_RELPATH) in report[1], report[1]
+        assert str(tmp_path / FM_DEPLOY_CLOCK.relpath) in report[1], report[1]
 
     def test_a_benign_fleet_stamp_does_not_mask_an_unattributable_fm_write(
         self, tmp_path: Path,
@@ -998,29 +1055,29 @@ class TestAFalsificationIsNeverMaskedByABenignChange:
         exists for, so it is the one masking hurts most.
         """
         before = deploy_clock_snapshot(tmp_path)
-        _write(tmp_path, _FLEET_RELPATH, _stamp(token=''))
-        _write(tmp_path, _FM_RELPATH, _LEGACY_BODY)
+        _write(tmp_path, FLEET_DEPLOY_CLOCK.relpath, _stamp(token=''))
+        _write(tmp_path, FM_DEPLOY_CLOCK.relpath, _LEGACY_BODY)
 
         report = self._report(tmp_path, before)
 
         assert report is not None
         assert report[0] is ClockVerdict.FALSIFIED, report
-        assert str(tmp_path / _FM_RELPATH) in report[1], report[1]
+        assert str(tmp_path / FM_DEPLOY_CLOCK.relpath) in report[1], report[1]
 
     def test_a_benign_fleet_stamp_does_not_mask_a_deleted_fm_clock(
         self, tmp_path: Path,
     ) -> None:
         """A DELETED clock has no body to attribute, so it can never be benign."""
-        _write(tmp_path, _FM_RELPATH, _stamp(token='', source=_WATCHDOG_SOURCE))
+        _write(tmp_path, FM_DEPLOY_CLOCK.relpath, _stamp(token='', source=_WATCHDOG_SOURCE))
         before = deploy_clock_snapshot(tmp_path)
-        _write(tmp_path, _FLEET_RELPATH, _stamp(token=''))
-        (tmp_path / _FM_RELPATH).unlink()
+        _write(tmp_path, FLEET_DEPLOY_CLOCK.relpath, _stamp(token=''))
+        (tmp_path / FM_DEPLOY_CLOCK.relpath).unlink()
 
         report = self._report(tmp_path, before)
 
         assert report is not None
         assert report[0] is ClockVerdict.FALSIFIED, report
-        assert str(tmp_path / _FM_RELPATH) in report[1], report[1]
+        assert str(tmp_path / FM_DEPLOY_CLOCK.relpath) in report[1], report[1]
 
     def test_the_benign_verdict_survives_only_when_every_change_is_attributed(
         self, tmp_path: Path,
@@ -1030,8 +1087,8 @@ class TestAFalsificationIsNeverMaskedByABenignChange:
         still names the FIRST in protected order.
         """
         before = deploy_clock_snapshot(tmp_path)
-        _write(tmp_path, _FLEET_RELPATH, _stamp(token=''))
-        _write(tmp_path, _FM_RELPATH, _stamp(token='', source=_WATCHDOG_SOURCE))
+        _write(tmp_path, FLEET_DEPLOY_CLOCK.relpath, _stamp(token=''))
+        _write(tmp_path, FM_DEPLOY_CLOCK.relpath, _stamp(token='', source=_WATCHDOG_SOURCE))
 
         report = self._report(tmp_path, before)
 
@@ -1045,14 +1102,14 @@ class TestAFalsificationIsNeverMaskedByABenignChange:
     ) -> None:
         """The already-correct direction, pinned so the fix cannot invert it."""
         before = deploy_clock_snapshot(tmp_path)
-        _write(tmp_path, _FLEET_RELPATH, _LEGACY_BODY)
-        _write(tmp_path, _FM_RELPATH, _stamp(token='', source=_WATCHDOG_SOURCE))
+        _write(tmp_path, FLEET_DEPLOY_CLOCK.relpath, _LEGACY_BODY)
+        _write(tmp_path, FM_DEPLOY_CLOCK.relpath, _stamp(token='', source=_WATCHDOG_SOURCE))
 
         report = self._report(tmp_path, before)
 
         assert report is not None
         assert report[0] is ClockVerdict.FALSIFIED, report
-        assert str(tmp_path / _FLEET_RELPATH) in report[1], report[1]
+        assert str(tmp_path / FLEET_DEPLOY_CLOCK.relpath) in report[1], report[1]
 
     def test_the_public_wrapper_is_not_maskable_either(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
@@ -1063,9 +1120,9 @@ class TestAFalsificationIsNeverMaskedByABenignChange:
         """
         monkeypatch.setenv(PYTEST_SESSION_TOKEN_ENV, _THIS_SESSION)
         before = deploy_clock_snapshot(tmp_path)
-        _write(tmp_path, _FLEET_RELPATH, _stamp(token=''))
+        _write(tmp_path, FLEET_DEPLOY_CLOCK.relpath, _stamp(token=''))
         _write(
-            tmp_path, _FM_RELPATH,
+            tmp_path, FM_DEPLOY_CLOCK.relpath,
             _stamp(token=_THIS_SESSION, source=_WATCHDOG_SOURCE),
         )
 
@@ -1078,7 +1135,7 @@ class TestAFalsificationIsNeverMaskedByABenignChange:
             'its own token, because a real redeploy had moved the fleet clock '
             'first — task 3797 is disarmed whenever a deploy is in flight.'
         )
-        assert str(tmp_path / _FM_RELPATH) in reason, reason
+        assert str(tmp_path / FM_DEPLOY_CLOCK.relpath) in reason, reason
 
 
 class TestViolationReasonIsTheFalsifiedHalfOfTheReport:
@@ -1104,7 +1161,7 @@ class TestViolationReasonIsTheFalsifiedHalfOfTheReport:
         """
         monkeypatch.setenv(PYTEST_SESSION_TOKEN_ENV, _THIS_SESSION)
         before = deploy_clock_snapshot(tmp_path)
-        _write(tmp_path, _FLEET_RELPATH, _stamp(token=''))
+        _write(tmp_path, FLEET_DEPLOY_CLOCK.relpath, _stamp(token=''))
 
         assert deploy_clock_violation_reason(
             before, deploy_clock_snapshot(tmp_path),
@@ -1116,7 +1173,7 @@ class TestViolationReasonIsTheFalsifiedHalfOfTheReport:
         """Non-vacuity control for the test above, in the same harness."""
         monkeypatch.setenv(PYTEST_SESSION_TOKEN_ENV, _THIS_SESSION)
         before = deploy_clock_snapshot(tmp_path)
-        _write(tmp_path, _FLEET_RELPATH, b'{"ts": 1, "iso": "x"}\n')
+        _write(tmp_path, FLEET_DEPLOY_CLOCK.relpath, b'{"ts": 1, "iso": "x"}\n')
 
         reason = deploy_clock_violation_reason(before, deploy_clock_snapshot(tmp_path))
 
@@ -1132,7 +1189,7 @@ class TestViolationReasonIsTheFalsifiedHalfOfTheReport:
         """
         monkeypatch.delenv(PYTEST_SESSION_TOKEN_ENV, raising=False)
         before = deploy_clock_snapshot(tmp_path)
-        _write(tmp_path, _FLEET_RELPATH, _stamp(token=''))
+        _write(tmp_path, FLEET_DEPLOY_CLOCK.relpath, _stamp(token=''))
 
         assert deploy_clock_violation_reason(
             before, deploy_clock_snapshot(tmp_path),
@@ -1147,7 +1204,7 @@ class TestViolationReasonIsTheFalsifiedHalfOfTheReport:
         """
         monkeypatch.setenv(PYTEST_SESSION_TOKEN_ENV, _THIS_SESSION)
         before = deploy_clock_snapshot(tmp_path)
-        _write(tmp_path, _FLEET_RELPATH, _stamp(token=_THIS_SESSION))
+        _write(tmp_path, FLEET_DEPLOY_CLOCK.relpath, _stamp(token=_THIS_SESSION))
 
         reason = deploy_clock_violation_reason(
             before, deploy_clock_snapshot(tmp_path), root=tmp_path,
@@ -1356,8 +1413,8 @@ def _nested_preamble() -> str:
         'import os\n'
         'from pathlib import Path\n'
         '\n'
-        f'RELPATH = {_FLEET_RELPATH!r}\n'
-        f'FM_RELPATH = {_FM_RELPATH!r}\n'
+        f'RELPATH = {FLEET_DEPLOY_CLOCK.relpath!r}\n'
+        f'FM_RELPATH = {FM_DEPLOY_CLOCK.relpath!r}\n'
         f'TOKEN_ENV = {PYTEST_SESSION_TOKEN_ENV!r}\n'
         f'LEGACY_BODY = {_NESTED_STAMP_BODY!r}\n'
         '\n'
@@ -1453,7 +1510,7 @@ class TestTheGuardFailsTheRunEndToEnd:
         # The BASENAME, not the relpath: the message names the absolute file, and
         # asserting on a 48-char segment of a long tmp path would be hostage to
         # terminal-width wrapping rather than to the guard's behaviour.
-        assert Path(_FLEET_RELPATH).name in combined, combined
+        assert Path(FLEET_DEPLOY_CLOCK.relpath).name in combined, combined
 
     @pytest.mark.large
     def test_the_same_harness_without_the_write_exits_zero(self, tmp_path: Path) -> None:
@@ -1570,7 +1627,7 @@ class TestTheGuardAttributesTheStampEndToEnd:
         assert 'falsified a REAL deploy clock' in combined, combined
         # The BASENAME, for the same wrapping reason as the sibling assertions
         # above: the failure must name the clock that was actually falsified.
-        assert Path(_FM_RELPATH).name in combined, combined
+        assert Path(FM_DEPLOY_CLOCK.relpath).name in combined, combined
 
     @pytest.mark.large
     def test_a_foreign_token_still_fails_the_run_and_names_a_concurrent_session(
@@ -1745,15 +1802,15 @@ class TestALeaseOnlyChangeIsNeverReported:
     def test_a_sweep_starting_mid_run_is_not_reported(self, tmp_path: Path) -> None:
         """CREATED: the run began before the sweep did."""
         before = deploy_clock_snapshot(tmp_path)
-        _write(tmp_path, FLEET_LEASE_RELPATH, self._LEASE_BODY)
+        _write(tmp_path, REDEPLOY_LEASE.relpath, self._LEASE_BODY)
 
         assert self._report(tmp_path, before) is None
 
     def test_a_sweep_advancing_mid_run_is_not_reported(self, tmp_path: Path) -> None:
         """REWRITTEN: lease_set_current_unit fires once per unit, ~7 times."""
-        _write(tmp_path, FLEET_LEASE_RELPATH, self._LEASE_BODY)
+        _write(tmp_path, REDEPLOY_LEASE.relpath, self._LEASE_BODY)
         before = deploy_clock_snapshot(tmp_path)
-        _write(tmp_path, FLEET_LEASE_RELPATH, self._LEASE_BODY_AFTER)
+        _write(tmp_path, REDEPLOY_LEASE.relpath, self._LEASE_BODY_AFTER)
 
         assert self._report(tmp_path, before) is None
 
@@ -1763,9 +1820,9 @@ class TestALeaseOnlyChangeIsNeverReported:
         The shape no provenance scheme could ever rescue: ``after`` is None, so
         there is no body left to attribute.
         """
-        _write(tmp_path, FLEET_LEASE_RELPATH, self._LEASE_BODY)
+        _write(tmp_path, REDEPLOY_LEASE.relpath, self._LEASE_BODY)
         before = deploy_clock_snapshot(tmp_path)
-        (tmp_path / FLEET_LEASE_RELPATH).unlink()
+        (tmp_path / REDEPLOY_LEASE.relpath).unlink()
 
         assert self._report(tmp_path, before) is None
 
@@ -1776,14 +1833,14 @@ class TestALeaseOnlyChangeIsNeverReported:
         ByABenignChange`` pins cross-clock: an exemption for one file is no
         evidence at all about a different one.
         """
-        _write(tmp_path, FLEET_LEASE_RELPATH, self._LEASE_BODY)
+        _write(tmp_path, REDEPLOY_LEASE.relpath, self._LEASE_BODY)
         before = deploy_clock_snapshot(tmp_path)
-        (tmp_path / FLEET_LEASE_RELPATH).unlink()
-        _write(tmp_path, _FLEET_RELPATH, _stamp(token=_THIS_SESSION))
+        (tmp_path / REDEPLOY_LEASE.relpath).unlink()
+        _write(tmp_path, FLEET_DEPLOY_CLOCK.relpath, _stamp(token=_THIS_SESSION))
 
         report = self._report(tmp_path, before)
 
         assert report is not None, 'the lease exclusion masked a falsified clock'
         verdict, message = report
         assert verdict is ClockVerdict.FALSIFIED
-        assert str(tmp_path / _FLEET_RELPATH) in message, message
+        assert str(tmp_path / FLEET_DEPLOY_CLOCK.relpath) in message, message

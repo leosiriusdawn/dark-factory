@@ -46,13 +46,14 @@ class DbPool:
     during shutdown.
 
     **_open_locks growth is bounded by construction.**
-    Every path passed to :meth:`get` is ``root / <fixed-rel-path>`` where
-    ``root`` ∈ ``{config.project_root} ∪ config.known_project_roots``.
+    Every path passed to :meth:`get` is ``locate(root)`` for a fixed layout
+    locator, where ``root`` ∈ ``{config.project_root} ∪ config.known_project_roots``.
     Both sets are fixed once at startup (``DashboardConfig.from_env`` reads
     ``DASHBOARD_KNOWN_PROJECT_ROOTS``; ``__post_init__`` resolves them; they
-    are never mutated at runtime).  The ``rel-path`` values are fixed literals
-    (``data/orchestrator/runs.db``, ``data/burndown/burndown.db``,
-    ``.taskmaster/tasks/tasks.db`` — ``project_dbs.py::TASKS_DB_REL_PATH``)
+    are never mutated at runtime).  The locators are three fixed functions
+    (``shared/src/shared/project_layout.py::runs_db``,
+    ``dashboard/src/dashboard/config.py::burndown_db_of`` and
+    ``shared/src/shared/project_layout.py::tasks_db``)
     plus the six fixed ``@property`` paths on ``DashboardConfig``.  The ``@property``
     paths (``reconciliation_db``, ``tickets_db``, ``metrics_db``,
     ``write_journal_db``, etc.) are called only with ``config.project_root``,
@@ -76,7 +77,7 @@ class DbPool:
     connect completes, so between ``aiosqlite.connect(...)`` and the value
     landing in ``_conns`` there is a live OS thread that ``close_all()`` cannot
     see.  A caller cancelled in that window (``lifespan()`` cancelling
-    ``_metrics_loop`` at shutdown; ``_probe_db`` abandoning a /healthz probe on
+    ``metrics_loop`` at shutdown; ``_probe_db`` abandoning a /healthz probe on
     its deadline) would strand that thread permanently — and DbPool connects
     via plain ``aiosqlite.connect``, whose thread is NOT a daemon, so a
     stranded one also blocks process exit.  Every in-flight connect is

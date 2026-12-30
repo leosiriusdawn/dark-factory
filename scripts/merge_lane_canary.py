@@ -908,7 +908,7 @@ def _episode(failure_run: FailureRun, landed: Mapping[str, datetime]) -> RedEpis
     )
 
 
-def red_episodes(sweeps: Sequence[SweepVerdict], landed_at: Mapping[str, datetime]) -> RedEpisodes:
+def red_episodes(sweeps: Sequence[SweepVerdict], landed_at: Mapping[str, datetime]) -> RedEpisodes | None:
     """Red-main episodes: a run of failed sweep verdicts holding a confirmed (L1-filed) failure.
 
     The span runs from the landing of the run's first red swept SHA to the
@@ -916,7 +916,11 @@ def red_episodes(sweeps: Sequence[SweepVerdict], landed_at: Mapping[str, datetim
     matched on the 12-char prefix), falling back to that sweep's start / verdict
     instant. A run with no filed failure is stale or transient by the sweep's
     own rule: it opens no episode, and every unconfirmed failure is counted.
+    No sweep verdict at all means main's colour was not measured, so the
+    result is None rather than zero episodes.
     """
+    if not sweeps:
+        return None
     landed = {sha[:12]: moment for sha, moment in landed_at.items()}
     runs = _failure_runs(sorted(sweeps, key=lambda v: v.started_at))
     return RedEpisodes(

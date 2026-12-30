@@ -57,6 +57,7 @@ import pytest
 from _git_fixtures import RepoSeed, seed_repo
 from _merge_lane_fakes import FakeVerifier, hangs_until, lane_scene_config, lane_state
 from _orch_helpers import wait_responsive
+from shared.branch_names import QueuedBranch
 from shared.task_metadata import RetryLedger
 
 from orchestrator.config import GitConfig, OrchestratorConfig
@@ -64,7 +65,7 @@ from orchestrator.git_ops import GitOps
 from orchestrator.merge_lane import MergeLane
 from orchestrator.merge_lane.intake import MERGE_LANES
 from orchestrator.merge_lane.outcome_facts import ConflictEvidence, MergeBlockCategory
-from orchestrator.merge_lane.types import MergeBounceRegistry, QueuedBranch
+from orchestrator.merge_lane.types import MergeBounceRegistry
 from orchestrator.merge_lane.worker import (
     NEEDS_REBASE_REASON_PREFIX,
     ItemLifecycleState,
@@ -301,7 +302,7 @@ def _make_tracker(
         frozen_requests=lambda: (),
         frozen_prefix_tip=lambda _main_sha: frozen_tip,
         retire_item=_record,
-        is_reserved=lambda rid: rid in reserved,
+        is_hidden=lambda rid: rid in reserved,
         waiting=lambda: [req for lane in MERGE_LANES for req in lane_buffers[lane]],
         settings=MergePoolConfig() if settings is None else settings,
     )

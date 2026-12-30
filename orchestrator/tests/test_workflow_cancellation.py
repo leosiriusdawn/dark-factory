@@ -46,6 +46,7 @@ from _orch_helpers import (
     CANCEL_SCOPE_PURE_UNIT_TIMEOUT,
     VERIFY_CLI_PER_TEST_TIMEOUT,
     _init_harness_state_for_test,
+    wait_responsive,
     wire_scheduler_liveness_mock,
 )
 from _workflow_helpers import (
@@ -687,6 +688,121 @@ class TestRunSingleCatchHardCancel:
         last_status = await scheduler.get_status(workflow.task_id)
         assert last_status == 'in-progress'
         assert not outcome_allows_status(report.outcome, last_status)
+
+    def _workflow_wedged_in_verify(self, config, git_ops, task_assignment, monkeypatch):
+        """A workflow whose VERIFY step sets the returned event, then wedges."""
+        stub = AgentStub()
+        workflow, scheduler = _build_workflow(config, git_ops, task_assignment, stub)
+        monkeypatch.setattr('orchestrator.workflow.invoke_agent', stub.invoke_agent)
+        wedged = asyncio.Event()
+        monkeypatch.setattr(workflow, '_verify_debugfix_loop', _make_wedge(wedged))
+        return workflow, scheduler, wedged
+
+    async def _start_until_wedged(
+        self, workflow, wedged: asyncio.Event, label: str,
+    ) -> asyncio.Task[TerminalReport]:
+        run_task = asyncio.create_task(workflow.run())
+        await wait_responsive(wedged.wait(), timeout=CANCEL_SCOPE_BARRIER_TIMEOUT, label=label)
+        return run_task
+
+    @staticmethod
+    def _cancel(run_task: asyncio.Task[TerminalReport], workflow, *, hard: bool) -> None:
+        """Cancel as the harness does (``task.cancel()``) or by the workflow's own soft event."""
+        if hard:
+            run_task.cancel()
+        else:
+            workflow._cancel_event.set()
+
+    async def _cancel_mid_verify(
+        self, config, git_ops, task_assignment, monkeypatch, *, hard: bool,
+    ) -> TerminalReport:
+        """Wedge ``run()`` in VERIFY, cancel it, return its report."""
+        workflow, _scheduler, wedged = self._workflow_wedged_in_verify(
+            config, git_ops, task_assignment, monkeypatch,
+        )
+        run_task = await self._start_until_wedged(workflow, wedged, 'run() wedged in VERIFY')
+        assert workflow.machine.state == WorkflowState.VERIFY
+        self._cancel(run_task, workflow, hard=hard)
+        return await _assert_cancel_report(
+            run_task, workflow,
+            WorkflowOutcome.CANCELLED if hard else WorkflowOutcome.SOFT_CANCELLED,
+        )
+
+    async def test_hard_cancel_mid_verify_reports_the_interrupted_phase(
+        self, config, git_ops, task_assignment, monkeypatch,
+    ):
+        report = await self._cancel_mid_verify(
+            config, git_ops, task_assignment, monkeypatch, hard=True,
+        )
+
+        assert report.blocked_from_phase == WorkflowState.VERIFY, (
+            'a cancel exit must name the working phase it interrupted, as the '
+            "harness's own except-CancelledError path does"
+        )
+
+    async def test_soft_cancel_mid_verify_reports_the_interrupted_phase(
+        self, config, git_ops, task_assignment, monkeypatch,
+    ):
+        report = await self._cancel_mid_verify(
+            config, git_ops, task_assignment, monkeypatch, hard=False,
+        )
+
+        assert report.blocked_from_phase == WorkflowState.VERIFY
+
+    async def test_soft_cancel_that_observes_a_done_row_reports_no_phase(
+        self, config, git_ops, task_assignment, monkeypatch,
+    ):
+        workflow, scheduler, wedged = self._workflow_wedged_in_verify(
+            config, git_ops, task_assignment, monkeypatch,
+        )
+        run_task = await self._start_until_wedged(workflow, wedged, 'run() wedged in VERIFY')
+        # Finished out of band while the slot sat in VERIFY.
+        await scheduler.set_task_status(workflow.task_id, 'done')
+        self._cancel(run_task, workflow, hard=False)
+
+        report = await wait_responsive(
+            run_task, timeout=CANCEL_SCOPE_BARRIER_TIMEOUT,
+            label='run() returned after a soft cancel that observed a done row',
+        )
+
+        assert report.outcome == WorkflowOutcome.DONE
+        assert report.blocked_from_phase is None, (
+            'a soft cancel that observed a done row is a clean DONE exit and '
+            'must not stamp a block phase on it'
+        )
+
+    async def test_hard_cancel_inside_mark_blocked_reports_the_pre_block_phase(
+        self, config, git_ops, task_assignment, monkeypatch,
+    ):
+        stub = AgentStub()
+        workflow, scheduler = _build_workflow(config, git_ops, task_assignment, stub)
+        monkeypatch.setattr('orchestrator.workflow.invoke_agent', stub.invoke_agent)
+        wedged = asyncio.Event()
+        write_status = scheduler.set_task_status
+
+        async def _wedge_the_block_write(task_id: str, status: str, **kwargs: Any) -> None:
+            if status == 'blocked' and not wedged.is_set():
+                wedged.set()
+                await asyncio.Event().wait()
+            await write_status(task_id, status, **kwargs)
+
+        async def _verify_blocks() -> WorkflowOutcome:
+            return await workflow._mark_blocked('verify failed')
+
+        monkeypatch.setattr(scheduler, 'set_task_status', _wedge_the_block_write)
+        monkeypatch.setattr(workflow, '_verify_debugfix_loop', _verify_blocks)
+        run_task = await self._start_until_wedged(
+            workflow, wedged, "run() wedged in _mark_blocked's block write",
+        )
+        assert workflow.machine.state == WorkflowState.BLOCKED
+        self._cancel(run_task, workflow, hard=True)
+
+        report = await _assert_cancel_report(run_task, workflow, WorkflowOutcome.CANCELLED)
+
+        assert report.blocked_from_phase == WorkflowState.VERIFY, (
+            'a cancel landing after _mark_blocked entered BLOCKED must name the '
+            'working phase the task was blocked from, not BLOCKED'
+        )
 
 
 @pytest.mark.asyncio

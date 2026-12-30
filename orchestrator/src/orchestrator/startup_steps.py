@@ -16,7 +16,8 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from escalation.categories import EscalationCategory
-from escalation.file_or_refresh import RefreshableAlarm, file_or_refresh
+from escalation.filing import EscalationDraft, EscalationFiler, FilingPolicy, SentinelSubject
+from escalation.models import Sentinel
 from pydantic import BaseModel, ConfigDict, Field
 from shared.safe_io import atomic_write_text
 
@@ -27,24 +28,20 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
-STARTUP_STEP_SENTINEL_PREFIX = 'orchestrator-startup-'
+STARTUP_STEP_SENTINEL_PREFIX = Sentinel.ORCHESTRATOR_STARTUP.value
 _STEP_NAME_PATTERN = re.compile(r'[0-9a-z][0-9a-z-]*')
 _AGENT_ROLE = 'orchestrator-startup'
 _SUMMARY_LIMIT = 200
 CRASH_LOOP_THRESHOLD = 3
-CRASH_LOOP_SENTINEL = 'orchestrator-startup-crash-loop'
-_CRASH_LOOP_ALARM = RefreshableAlarm(
-    task_id=CRASH_LOOP_SENTINEL,
-    level=2,
-    agent_role=_AGENT_ROLE,
-    severity='critical',
-    category=EscalationCategory.INFRA_ISSUE,
-    suggested_action='investigate_startup_crash_loop',
-)
+CRASH_LOOP_SENTINEL = Sentinel.ORCHESTRATOR_STARTUP_CRASH_LOOP.value
+#: One pending level-1 alarm per step, refreshed in place on every later failure.
+_STEP_POLICY = FilingPolicy.refresh_open(level=1)
+#: One pending born-at-L2 crash-loop page, refreshed in place on every later start.
+_CRASH_LOOP_POLICY = FilingPolicy.refresh_open(level=2)
 
 
 def sentinel_task_id(step_name: str) -> str:
-    return f'{STARTUP_STEP_SENTINEL_PREFIX}{step_name}'
+    return SentinelSubject(Sentinel.ORCHESTRATOR_STARTUP, step_name).task_id
 
 
 class StepStatus(StrEnum):
@@ -246,7 +243,7 @@ class StartupJournal:
             )
 
 
-def page_crash_loop(
+async def page_crash_loop(
     journal: StartupJournal,
     escalation_queue: EscalationQueue | None,
     *,
@@ -259,12 +256,8 @@ def page_crash_loop(
     if streak is None or not streak.reached_threshold:
         return
     try:
-        file_or_refresh(
-            escalation_queue,
-            _CRASH_LOOP_ALARM,
-            summary=_crash_loop_summary(streak)[:_SUMMARY_LIMIT],
-            detail=_crash_loop_detail(streak, journal.path),
-            filing_claimant_run_id=filing_claimant_run_id,
+        await EscalationFiler(escalation_queue).file(
+            _crash_loop_draft(streak, journal.path, filing_claimant_run_id), _CRASH_LOOP_POLICY,
         )
     except Exception:
         logger.warning(
@@ -272,6 +265,21 @@ def page_crash_loop(
         )
         return
     journal.mark_crash_loop_paged()
+
+
+def _crash_loop_draft(
+    streak: StartupFailureStreak, journal_path: Path, filing_claimant_run_id: str | None,
+) -> EscalationDraft:
+    return EscalationDraft(
+        subject=SentinelSubject(Sentinel.ORCHESTRATOR_STARTUP_CRASH_LOOP),
+        agent_role=_AGENT_ROLE,
+        severity='critical',
+        category=EscalationCategory.INFRA_ISSUE,
+        summary=_crash_loop_summary(streak)[:_SUMMARY_LIMIT],
+        detail=_crash_loop_detail(streak, journal_path),
+        suggested_action='investigate_startup_crash_loop',
+        filing_claimant_run_id=filing_claimant_run_id,
+    )
 
 
 def _crash_loop_summary(streak: StartupFailureStreak) -> str:
@@ -337,7 +345,7 @@ async def run_startup_step(
             outcome.exception_type, outcome.message, exc_info=exc,
         )
         journal.record_failure(step.name, type(exc).__name__, str(exc))
-        _report(outcome, step.fatal, event_store, escalation_queue, filing_claimant_run_id)
+        await _report(outcome, step.fatal, event_store, escalation_queue, filing_claimant_run_id)
         if step.fatal:
             raise
         journal.record_returned(step.name)
@@ -348,7 +356,7 @@ async def run_startup_step(
             'startup step %s partial: %d entr(ies) failed: %s',
             step.name, len(outcome.failed_entries), _entry_names(outcome),
         )
-        _report(outcome, step.fatal, event_store, escalation_queue, filing_claimant_run_id)
+        await _report(outcome, step.fatal, event_store, escalation_queue, filing_claimant_run_id)
     journal.record_returned(step.name)
     return outcome
 
@@ -379,7 +387,7 @@ def _entry_names(outcome: StepOutcome) -> str:
     return ', '.join(failure.entry for failure in outcome.failed_entries)
 
 
-def _report(
+async def _report(
     outcome: StepOutcome,
     fatal: bool,
     event_store: EventStore | None,
@@ -391,12 +399,9 @@ def _report(
     if escalation_queue is None:
         return
     try:
-        file_or_refresh(
-            escalation_queue,
-            _step_alarm(outcome.step),
-            summary=_l1_summary(outcome)[:_SUMMARY_LIMIT],
-            detail=_l1_detail(outcome, fatal=fatal),
-            filing_claimant_run_id=filing_claimant_run_id,
+        await EscalationFiler(escalation_queue).file(
+            _step_draft(outcome, fatal=fatal, filing_claimant_run_id=filing_claimant_run_id),
+            _STEP_POLICY,
         )
     except Exception:
         logger.warning(
@@ -414,14 +419,18 @@ def _event_data(outcome: StepOutcome) -> dict:
     }
 
 
-def _step_alarm(step: str) -> RefreshableAlarm:
-    return RefreshableAlarm(
-        task_id=sentinel_task_id(step),
-        level=1,
+def _step_draft(
+    outcome: StepOutcome, *, fatal: bool, filing_claimant_run_id: str | None,
+) -> EscalationDraft:
+    return EscalationDraft(
+        subject=SentinelSubject(Sentinel.ORCHESTRATOR_STARTUP, outcome.step),
         agent_role=_AGENT_ROLE,
         severity='blocking',
         category=EscalationCategory.INFRA_ISSUE,
+        summary=_l1_summary(outcome)[:_SUMMARY_LIMIT],
+        detail=_l1_detail(outcome, fatal=fatal),
         suggested_action='investigate_startup_step',
+        filing_claimant_run_id=filing_claimant_run_id,
     )
 
 

@@ -371,6 +371,10 @@ def _withdraw(tools: ClosedTools, ref: str, fix: TaskView, defect_status: Defect
     return True
 
 
+def _ruled_note(ref: str) -> str:
+    return f'defect {ref} was ruled on through the portal'
+
+
 def _withdraw_and_cancel_fix(tools: ClosedTools, ref: str, project_id: str) -> None:
     """The filer's fix of a ruled ref: its defect withdrawn while the fix is live, and the fix cancelled unless started."""
     lookup = tools.lookup_defect_ref(ref)
@@ -379,7 +383,7 @@ def _withdraw_and_cancel_fix(tools: ClosedTools, ref: str, project_id: str) -> N
     if fix is None or fix.status in _TERMINAL:
         return
     if _withdraw(tools, ref, fix, defect_statuses.get(fix.task_id)) and fix.status in _CANCELLABLE_FIX:
-        tools.cancel(fix.task_id)
+        tools.cancel(fix.task_id, note=_ruled_note(ref))
 
 
 def converge_ruling(tools: ClosedTools, ref: str, project_id: str, record: RefRecord | None) -> _Outcome:
@@ -389,7 +393,7 @@ def converge_ruling(tools: ClosedTools, ref: str, project_id: str, record: RefRe
             _withdraw_and_cancel_fix(tools, ref, project_id)
             for gate in _filer_tasks(tools, tools.find_gates(ref)):
                 if gate.status not in _TERMINAL:
-                    tools.cancel(gate.task_id)
+                    tools.cancel(gate.task_id, note=_ruled_note(ref))
     except _RefusedWithRecord as refusal:
         return _stopped(ref, refusal)
     return _Outcome()

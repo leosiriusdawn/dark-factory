@@ -100,6 +100,7 @@ def _make_e2e_workflow(tmp_path: Path, event_store: EventStore | None) -> TaskWo
         ],
     }
     wf.artifacts.write_plan(plan)
+    wf.artifacts.confirm_injected_plan()
     wf.artifacts.stamp_plan_provenance(wf.session_id)
     return wf
 

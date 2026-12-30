@@ -22,9 +22,12 @@ runtime coordinator stays dark.
 
 This file guards the committed ``orchestrator_restart_*`` block against
 silent DRIFT — the YAML-key-to-pydantic-field binding
-(``tests/scripts/test_orchestrator_restart_config_drift.py::_assert_key_binds``),
-the restart script's existence, and the watch prefixes' existence — and
-deliberately does NOT pin the VALUE of ``orchestrator_restart_on_merge_enabled``.
+(``tests/scripts/test_orchestrator_restart_config_drift.py::_assert_key_binds``)
+and the restart script's existence. The watched-path facts, both on-merge
+coordinators' watch prefixes and the fused-memory coordinator's interval and
+switch included, are row 24 in
+``tests/scripts/test_fleet_supervision_boundary.py::TestRow24ClosureTable``.
+It deliberately does NOT pin the VALUE of ``orchestrator_restart_on_merge_enabled``.
 That flag is an operator lever, not a code contract: it was flipped ``true``
 -> ``false`` on 2026-09-03 by the fleet deploy pause (see the ``DEPLOY PAUSE``
 comment block above the key in dark-factory-orchestrator.yaml; task 5020 is
@@ -116,34 +119,6 @@ def test_orchestrator_restart_script_exists_and_is_executable() -> None:
     )
 
 
-def test_orchestrator_restart_watch_prefixes_all_exist() -> None:
-    """Every watch_prefixes entry must resolve to a real file or directory.
-
-    diff_touches_watched_paths (service_restart.py) does pure string
-    prefix-matching against changed_files with no filesystem check, so a
-    typo'd prefix here would silently never match rather than error —
-    the restart hook would just never fire for that subtree.
-
-    This enforces a project convention that is deliberately STRICTER than
-    that runtime semantics (see the WATCH-PREFIX CONVENTION note above
-    ``orchestrator_restart_watch_prefixes`` in dark-factory-orchestrator.yaml):
-    every configured entry must be a full, existing path. The runtime
-    matcher would also accept a bare string prefix of a real path that is
-    not itself on disk (e.g. a partial-filename prefix meant to match
-    several sibling files); no configured entry needs that today, so the
-    stricter existence check is used here to catch typos.
-    """
-    cfg = _load_df_config()
-    prefixes = cfg.get("orchestrator_restart_watch_prefixes")
-    assert prefixes, "orchestrator_restart_watch_prefixes must be a non-empty list"
-
-    missing = [p for p in prefixes if not (REPO_ROOT / p).exists()]
-    assert not missing, (
-        f"orchestrator_restart_watch_prefixes entries missing on disk: {missing} "
-        f"(checked relative to {REPO_ROOT})"
-    )
-
-
 def test_orchestrator_restart_config_round_trips_through_config_model(
     root_config: OrchestratorConfig,
 ) -> None:
@@ -170,7 +145,6 @@ def test_orchestrator_restart_config_round_trips_through_config_model(
     cfg = _load_df_config()
     _assert_key_binds(cfg, root_config, "orchestrator_restart_on_merge_enabled")
     _assert_key_binds(cfg, root_config, "orchestrator_restart_script")
-    _assert_key_binds(cfg, root_config, "orchestrator_restart_watch_prefixes")
     # Self-redeploy rate cap (task 2371): committed explicitly since Leo's
     # 2026-10-19 72h ruling. The value equals the field's own default, so the
     # equality term is vacuous here and the two presence terms carry the guard.

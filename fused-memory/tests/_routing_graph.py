@@ -70,12 +70,13 @@ def entity_edge(
     group: str,
     fact: str | None = None,
     invalid_at: datetime | None = None,
+    episodes: Sequence[str] = (),
 ):
     return EntityEdge(
         uuid=uuid, group_id=group, source_node_uuid=source, target_node_uuid=target,
         created_at=datetime(2026, 11, 1, tzinfo=UTC), name='RELATES',
         fact=f'fact {uuid}' if fact is None else fact,
-        episodes=[], invalid_at=invalid_at,
+        episodes=list(episodes), invalid_at=invalid_at,
     )
 
 

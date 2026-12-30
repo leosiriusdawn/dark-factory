@@ -65,9 +65,10 @@ file path, and `ToolSearch` as the way to discover the current termination
 tool. The hole has little left to bite on.
 
 THE DENY TWIN. The module also checks one fleet-wide DENY, not a grant: no
-scanned prompt may name a tool in `roles.UNCALLED_BUILTIN_TOOLS`, because a
-denied built-in is removed from the session's registry, unlike an
-`allowed_tools` omission.
+scanned prompt may name a tool in
+`shared/src/shared/uncalled_builtins.py::UNCALLED_BUILTIN_TOOLS`, which
+`invoke_agent` denies for every spawn, because a denied built-in is removed
+from the session's registry, unlike an `allowed_tools` omission.
 
 WHAT THIS DOES NOT COVER, deliberately:
   * prompt text assembled outside those two modules -- `briefing.py`'s
@@ -99,10 +100,11 @@ from collections.abc import Iterable
 from typing import NamedTuple
 
 import pytest
+from shared.uncalled_builtins import UNCALLED_BUILTIN_TOOLS
 
 from orchestrator.agents import harness_guidance as harness_guidance_module
 from orchestrator.agents import roles as roles_module
-from orchestrator.agents.roles import ROLES, UNCALLED_BUILTIN_TOOLS
+from orchestrator.agents.roles import ROLES
 
 # Harness tools measured PRESENT on 2026-09-20, from this dispatched session's
 # own tool list (Agent .. Write below) plus its deferred-tool list, which
@@ -402,14 +404,15 @@ def test_prompt_constant_names_no_phantom_harness_tool(constant: _PromptConstant
 
 
 def _denied_tool_tokens(text: str) -> list[str]:
-    """Backticked tool names in `text` that AgentRole denies for every role."""
+    """Backticked tool names in `text` that invoke_agent denies for every spawn."""
     return sorted(set(_BACKTICKED.findall(text)) & set(UNCALLED_BUILTIN_TOOLS))
 
 
 def _denied_message(where: str, denied: list[str]) -> str:
     return (
-        f'{where} names {denied}, which no role can call: AgentRole denies '
-        'roles.UNCALLED_BUILTIN_TOOLS for every role. Drop the mention.'
+        f'{where} names {denied}, which no role can call: invoke_agent denies '
+        'shared/src/shared/uncalled_builtins.py::UNCALLED_BUILTIN_TOOLS for every '
+        'spawn. Drop the mention.'
     )
 
 

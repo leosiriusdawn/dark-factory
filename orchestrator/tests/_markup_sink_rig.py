@@ -1,20 +1,24 @@
 """What a suite needs to drive ``orchestrator.mcp.markup_sink.make_escalation_sink``.
 
-Shared by every suite that builds the sink directly or reads who a server's
-sink attributed a record to, so a change to the queue interface the sink
-drives, to its loss-sink contract or to how a subject is seeded is one edit
-here.
+Shared by every suite that builds the sink directly, reads who a server's
+sink attributed a record to, or steers a server's markup channels, so a change
+to the queue interface the sink drives, to its loss-sink contract, to how a
+subject is seeded or to how channels are steered is one edit here.
 """
 
 from __future__ import annotations
 
+import dataclasses
+from pathlib import Path
 from typing import Any
 
 import pytest
+from escalation.filing import EscalationFiler
 from escalation.models import Escalation
+from escalation.queue import EscalationQueue
 
 from orchestrator.artifacts import TaskArtifacts
-from orchestrator.mcp.markup_sink import LossCause
+from orchestrator.mcp.markup_sink import LossCause, MarkupChannels
 
 
 class LossRecorder:
@@ -27,31 +31,23 @@ class LossRecorder:
         self.records.append(record)
 
 
-class RefusingQueue:
-    """A queue that opens, but whose ``submit`` fails as a full disk would."""
+class RefusingQueue(EscalationQueue):
+    """A real queue under *queue_dir* whose ``submit`` fails as a full disk would."""
 
-    def make_id(self, anchor: str) -> str:
-        return f'esc-{anchor}-1'
-
-    def submit(self, esc: Any) -> str:
+    def submit(self, escalation: Escalation) -> str:
         raise OSError('No space left on device')
 
 
-class RecordingQueue:
-    """A queue that takes every record and keeps it for the row to read."""
+class RecordingQueue(EscalationQueue):
+    """A real queue under *queue_dir* that keeps every record it takes for the row to read."""
 
-    def __init__(self) -> None:
-        self.submitted: list[Any] = []
+    def __init__(self, queue_dir: Path) -> None:
+        super().__init__(queue_dir)
+        self.submitted: list[Escalation] = []
 
-    def make_id(self, anchor: str) -> str:
-        return f'esc-{anchor}-1'
-
-    def get_by_task(self, anchor: str, status: str = '') -> list[Any]:
-        return []
-
-    def submit(self, esc: Any) -> str:
-        self.submitted.append(esc)
-        return esc.id
+    def submit(self, escalation: Escalation) -> str:
+        self.submitted.append(escalation)
+        return super().submit(escalation)
 
 
 #: Every way the queue can fail to take a record, as
@@ -67,7 +63,7 @@ QUEUE_LOSS_SHAPES = [
         LossCause.QUEUE_UNOPENED, id='queue-unopened',
     ),
     pytest.param(
-        lambda worktree: worktree, lambda root: (Escalation, RefusingQueue()),
+        lambda worktree: worktree, lambda root: EscalationFiler(RefusingQueue(Path(root) / 'queue')),
         LossCause.SUBMIT_FAILED, id='submit-raised',
     ),
 ]
@@ -88,3 +84,14 @@ def seed_plan(artifacts: TaskArtifacts, task_id: str) -> None:
         'prerequisites': [],
         'steps': [],
     })
+
+
+def channels_rooted_at(root: Path | None) -> MarkupChannels:
+    """Production markup channels whose project root is *root* for every worktree.
+
+    The real opener files into *root*'s queue and the fact journal lands
+    under *root*; ``None`` makes the root unresolvable, so neither is reached.
+    """
+    return dataclasses.replace(
+        MarkupChannels.production(), resolve_project_root=lambda _worktree: root,
+    )

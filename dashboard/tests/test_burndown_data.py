@@ -34,6 +34,7 @@ from dashboard.data.burndown import (
     get_burndown_projects,
     get_burndown_series,
 )
+from dashboard.data.ttl_cache import CachePolicy, CacheRegistry, install_caches
 
 
 def _raw_task(task_id, status, **fields) -> dict:
@@ -726,14 +727,14 @@ class TestCollectSnapshot:
         link = tmp_path / 'link'
         link.symlink_to(real_dir)
 
-        # Orchestrator resolves the same project via _resolve_project_root to the real path
+        # Orchestrator resolves the same project via resolve_project_root to the real path
         fake_orchestrators = [{'prd': 'fake_prd.md', 'config_path': None}]
 
         async with burndown_conn_with_config(project_root=link) as (db_path, config, conn):
             with (
                 _serve(_CannedStore({real_dir: []})),
                 patch('dashboard.data.burndown.find_running_orchestrators', return_value=fake_orchestrators),
-                patch('dashboard.data.burndown._resolve_project_root', return_value=real_dir.resolve()),
+                patch('dashboard.data.burndown.resolve_project_root', return_value=real_dir.resolve()),
             ):
                 await collect_snapshot(conn, config, client=dummy_client)
 
@@ -745,7 +746,7 @@ class TestCollectSnapshot:
             # Distinct from test_main_project_id_is_resolved_path: verifies that the
             # resolved path is used as the project_id specifically in the orchestrator-
             # dedup scenario, where both config.project_root and the mocked
-            # _resolve_project_root resolve to the same real_dir.
+            # resolve_project_root resolve to the same real_dir.
             async with conn.execute('SELECT project_id FROM snapshots') as cur:
                 rows = list(await cur.fetchall())
             assert len(rows) == 1
@@ -761,7 +762,7 @@ class TestCollectSnapshot:
         with (
             _serve(_CannedStore({config.project_root: []})),
             patch('dashboard.data.burndown.find_running_orchestrators', return_value=fake_orchestrators),
-            patch('dashboard.data.burndown._resolve_project_root', return_value=config.project_root),
+            patch('dashboard.data.burndown.resolve_project_root', return_value=config.project_root),
         ):
             await collect_snapshot(conn, config, client=dummy_client)
 
@@ -900,7 +901,7 @@ class TestCollectSnapshot:
         # Path-keyed dispatch because asyncio.gather fires calls concurrently —
         # an ordered side_effect list can race on thread scheduling.
         # NOTE: the orchestrator entry's key intentionally omits .resolve() because
-        # _read_project_root_from_config is mocked to return the raw (unresolved)
+        # read_project_root_from_config is mocked to return the raw (unresolved)
         # reify_root, and production burndown.py passes that raw value through to the
         # tasks.json path construction (see roots_to_snapshot.append around line 100).
         _tasks_map = {
@@ -911,7 +912,7 @@ class TestCollectSnapshot:
         with (
             _serve(_CannedStore(_tasks_map)),
             patch('dashboard.data.burndown.find_running_orchestrators', return_value=fake_orchestrators),
-            patch('dashboard.data.burndown._read_project_root_from_config', return_value=reify_root),
+            patch('dashboard.data.burndown.read_project_root_from_config', return_value=reify_root),
         ):
             await collect_snapshot(conn, config, client=dummy_client)
 
@@ -964,7 +965,7 @@ class TestCollectSnapshot:
         with (
             _serve(_CannedStore(_tasks_map)),
             patch('dashboard.data.burndown.find_running_orchestrators', return_value=fake_orchestrators),
-            patch('dashboard.data.burndown._read_project_root_from_config', return_value=reify_root),
+            patch('dashboard.data.burndown.read_project_root_from_config', return_value=reify_root),
         ):
             await collect_snapshot(conn, config, client=dummy_client)
 
@@ -1046,13 +1047,13 @@ class TestCollectSnapshot:
 
     @pytest.mark.asyncio
     async def test_orchestrator_fallback_deduplicates_against_resolved_root(self, tmp_path, burndown_conn_with_config, dummy_client):
-        """When _resolve_project_root falls back to the symlinked config.project_root, it still deduplicates."""
+        """When resolve_project_root falls back to the symlinked config.project_root, it still deduplicates."""
         real_dir = tmp_path / 'real'
         real_dir.mkdir()
         link = tmp_path / 'link'
         link.symlink_to(real_dir)
 
-        # Guard: _resolve_project_root walks up from prd_path looking for .taskmaster.
+        # Guard: resolve_project_root walks up from prd_path looking for .taskmaster.
         # If any ancestor of tmp_path has one, the fallback branch never fires and
         # this test silently verifies the wrong code path.  Skip (not fail) when the
         # environment doesn't meet this precondition — a skip is a clearer signal than
@@ -1061,11 +1062,11 @@ class TestCollectSnapshot:
             if (ancestor / '.taskmaster').is_dir():
                 pytest.skip(
                     f'{ancestor} contains .taskmaster — cannot exercise '
-                    f'_resolve_project_root fallback branch in this environment'
+                    f'resolve_project_root fallback branch in this environment'
                 )
 
         # PRD path lives directly under tmp_path (not under real_dir), so
-        # _resolve_project_root will walk up from tmp_path, find no .taskmaster,
+        # resolve_project_root will walk up from tmp_path, find no .taskmaster,
         # and fall back to config.project_root (the unresolved symlink).
         prd_path = str(tmp_path / 'fake_prd.md')
         fake_orchestrators = [{'prd': prd_path, 'config_path': None}]
@@ -1074,7 +1075,7 @@ class TestCollectSnapshot:
             with (
                 _serve(_CannedStore({real_dir: []})),
                 patch('dashboard.data.burndown.find_running_orchestrators', return_value=fake_orchestrators),
-                # _resolve_project_root is NOT mocked — it runs for real and falls
+                # resolve_project_root is NOT mocked — it runs for real and falls
                 # back to config.project_root (the symlink) because prd_path has no
                 # .taskmaster in its ancestor chain.
             ):
@@ -1250,13 +1251,13 @@ class TestCollectSnapshot:
         [
             pytest.param(
                 {'prd': None, 'config_path': '/home/leo/src/contract-sentinel/orchestrator.yaml'},
-                'dashboard.data.burndown._read_project_root_from_config',
+                'dashboard.data.burndown.read_project_root_from_config',
                 Path('/home/leo/src/contract-sentinel'),
                 id='config_path_branch',
             ),
             pytest.param(
                 {'prd': '/home/leo/src/contract-sentinel-prd/prd.md', 'config_path': None},
-                'dashboard.data.burndown._resolve_project_root',
+                'dashboard.data.burndown.resolve_project_root',
                 Path('/home/leo/src/contract-sentinel-prd'),
                 id='prd_branch',
             ),
@@ -1268,7 +1269,7 @@ class TestCollectSnapshot:
     ):
         """project_id stored for orchestrators matches str(helper_return) exactly.
 
-        Contract: both _resolve_project_root and _read_project_root_from_config already
+        Contract: both resolve_project_root and read_project_root_from_config already
         return canonical (resolved) paths, so root_str must equal str(helper_return)
         without any additional .resolve(). Parametrized across both code branches
         (config_path and prd) to cover the full invariant.
@@ -1299,7 +1300,7 @@ class TestCollectSnapshot:
 
     @pytest.mark.asyncio
     async def test_orchestrator_skipped_when_config_helper_returns_none(self, burndown_env, dummy_client):
-        """Orchestrators are silently skipped when _read_project_root_from_config returns None.
+        """Orchestrators are silently skipped when read_project_root_from_config returns None.
 
         Documents the guard at burndown.py lines 129-130: when the helper cannot
         determine the project root (e.g. a relative path in the YAML config that cannot
@@ -1315,7 +1316,7 @@ class TestCollectSnapshot:
         with (
             _serve(_CannedStore({config.project_root: []})),
             patch('dashboard.data.burndown.find_running_orchestrators', return_value=fake_orchestrators),
-            patch('dashboard.data.burndown._read_project_root_from_config', return_value=None),
+            patch('dashboard.data.burndown.read_project_root_from_config', return_value=None),
         ):
             await collect_snapshot(conn, config, client=dummy_client)
 
@@ -1872,17 +1873,22 @@ class TestCollectSnapshotWritesGapRows:
         _assert_one_gap(await _rows_by_project(conn), config.project_root, 'something-weird')
 
     async def test_a_stale_unit_is_not_restamped_at_a_later_tick(
-        self, burndown_env, dummy_client, monkeypatch,
+        self, burndown_env, dummy_client, fake_clock,
     ):
         _, config, conn = burndown_env
-        monkeypatch.setattr(task_snapshot, 'SNAPSHOT_TTL_SECONDS', 0)
+        ttl = 15.0
+        install_caches(CacheRegistry.build(
+            {'task_snapshot': CachePolicy(ttl_seconds=ttl, clock=fake_clock)},
+        ))
         store = _CannedStore({config.project_root: [_raw_task(1, 'review'), _raw_task(2, 'pending')]})
 
         await _collect(conn, config, dummy_client, store)
         store.fail_when = lambda root, tool: True
+        fake_clock.advance(ttl)  # each tick reads its unit afresh
         await _collect(conn, config, dummy_client, store)
 
         # Precondition: the unit really is serving tick 1's census as STALE.
+        fake_clock.advance(ttl)
         with _serve(store):
             unit = await task_snapshot.acquire_snapshot(
                 dummy_client, config, config.project_root, now=datetime.now(UTC),
@@ -1943,7 +1949,7 @@ class TestCollectSnapshotWritesGapRows:
             await asyncio.Event().wait()
 
         monkeypatch.setattr(burndown_module, '_SNAPSHOT_PER_ROOT_BUDGET', 0.05)
-        monkeypatch.setattr(task_snapshot, 'SNAPSHOT_TTL_SECONDS', math.inf)
+        install_caches(CacheRegistry.build({'task_snapshot': CachePolicy(ttl_seconds=math.inf)}))
         now = datetime.now(UTC)
         async with burndown_conn_with_config(known_project_roots=[hung]) as (_db, config, conn):
             store = _CannedStore({config.project_root: [_raw_task(1, 'pending')]})
@@ -2769,9 +2775,9 @@ class TestCollectSnapshotOrchestratorDiscoveryFailure:
     A single parameterized test covers three injection points:
 
     (a) ``find_running_orchestrators()`` itself raises — outer try/except catches it.
-    (b) ``_resolve_project_root()`` raises for a PRD-based entry — inner per-entry
+    (b) ``resolve_project_root()`` raises for a PRD-based entry — inner per-entry
         try/except catches it; other entries and known_project_roots still proceed.
-    (c) ``_read_project_root_from_config()`` raises for a config_path-based entry —
+    (c) ``read_project_root_from_config()`` raises for a config_path-based entry —
         same inner try/except handles it.
 
     In all cases collect_snapshot must not raise, must commit both the main
@@ -2791,14 +2797,14 @@ class TestCollectSnapshotOrchestratorDiscoveryFailure:
             ),
             pytest.param(
                 {'return_value': [{'prd': 'fake_prd.md', 'config_path': None}]},
-                'dashboard.data.burndown._resolve_project_root',
+                'dashboard.data.burndown.resolve_project_root',
                 {'side_effect': OSError('prd path not found')},
                 'orch_disc_test_b',
                 id='resolve_project_root_raises',
             ),
             pytest.param(
                 {'return_value': [{'prd': None, 'config_path': '/fake/orchestrator.yaml'}]},
-                'dashboard.data.burndown._read_project_root_from_config',
+                'dashboard.data.burndown.read_project_root_from_config',
                 {'side_effect': OSError('YAML parse error')},
                 'orch_disc_test_c',
                 id='read_project_root_from_config_raises',
@@ -2906,7 +2912,7 @@ class TestCollectSnapshotOrchestratorDiscoveryFailure:
             caplog.at_level(logging.WARNING, logger='dashboard.data.burndown'),
             _serve(store),
             patch('dashboard.data.burndown.find_running_orchestrators', return_value=orchestrator_entries),
-            patch('dashboard.data.burndown._resolve_project_root', side_effect=fake_resolve_project_root),
+            patch('dashboard.data.burndown.resolve_project_root', side_effect=fake_resolve_project_root),
         ):
             # Must NOT raise despite the injected OSError.
             await collect_snapshot(conn, config, client=dummy_client)

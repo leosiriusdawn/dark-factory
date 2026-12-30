@@ -586,7 +586,7 @@ class TestUniqueBasenameFallback:
         head = await _head_of(wt)
 
         spy = _RunSpy()
-        monkeypatch.setattr('orchestrator.merge_lane.gates._run', spy)
+        monkeypatch.setattr('orchestrator.merge_lane.gates.run_in_worktree_triple', spy)
         result = await _check_plan_files_touched_in_branch(
             [old_a, old_b], base, head, git_ops, task_id='basename-two',
         )
@@ -1358,7 +1358,7 @@ class TestGitErrorArmsFailClosed:
         head = await _head_of(wt)
 
         spy = _RunSpy(fail_when=_is_existence_probe)
-        monkeypatch.setattr('orchestrator.merge_lane.gates._run', spy)
+        monkeypatch.setattr('orchestrator.merge_lane.gates.run_in_worktree_triple', spy)
         with caplog.at_level(logging.WARNING, logger='orchestrator.merge_lane'):
             result = await _check_plan_files_touched_in_branch(
                 [declared], base, head, git_ops, task_id='probe-error',
@@ -1415,7 +1415,7 @@ class TestGitErrorArmsFailClosed:
         head = await _head_of(wt)
 
         spy = _RunSpy(fail_when=_is_tree_listing)
-        monkeypatch.setattr('orchestrator.merge_lane.gates._run', spy)
+        monkeypatch.setattr('orchestrator.merge_lane.gates.run_in_worktree_triple', spy)
         with caplog.at_level(logging.WARNING, logger='orchestrator.merge_lane'):
             result = await _check_plan_files_touched_in_branch(
                 [old_a, old_b], base, head, git_ops, task_id='tree-listing-error',
@@ -1473,7 +1473,7 @@ class TestGitErrorArmsFailClosed:
         head = await _head_of(wt)
 
         spy = _RunSpy(fail_when=_is_rename_delete_probe)
-        monkeypatch.setattr('orchestrator.merge_lane.gates._run', spy)
+        monkeypatch.setattr('orchestrator.merge_lane.gates.run_in_worktree_triple', spy)
         with caplog.at_level(logging.WARNING, logger='orchestrator.merge_lane'):
             result = await _check_plan_files_touched_in_branch(
                 [old], base, head, git_ops, task_id='rename-delete-error',
@@ -1534,7 +1534,7 @@ class TestGitErrorArmsFailClosed:
         head = await _head_of(wt)
 
         spy = _RunSpy(fail_when=_is_rename_show_probe)
-        monkeypatch.setattr('orchestrator.merge_lane.gates._run', spy)
+        monkeypatch.setattr('orchestrator.merge_lane.gates.run_in_worktree_triple', spy)
         with caplog.at_level(logging.WARNING, logger='orchestrator.merge_lane'):
             result = await _check_plan_files_touched_in_branch(
                 [old], base, head, git_ops, task_id='rename-show-error',
@@ -1610,7 +1610,7 @@ class TestGitErrorArmsFailClosed:
             return _is_rename_delete_probe(cmd) and hop1 in cmd
 
         spy = _RunSpy(fail_when=_is_hop1_delete_probe)
-        monkeypatch.setattr('orchestrator.merge_lane.gates._run', spy)
+        monkeypatch.setattr('orchestrator.merge_lane.gates.run_in_worktree_triple', spy)
         with caplog.at_level(logging.WARNING, logger='orchestrator.merge_lane'):
             result = await _check_plan_files_touched_in_branch(
                 [declared], base, head, git_ops, task_id='rename-delete-error-hop2',

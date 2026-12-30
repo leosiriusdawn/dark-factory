@@ -83,6 +83,8 @@ from typing import Any, NamedTuple
 
 from shared.task_statuses import TERMINAL
 
+from fused_memory.backends.task_backend_errors import StatusCensusUnavailable
+
 logger = logging.getLogger(__name__)
 
 # The two recon stale families this reaper covers.  Both are pending L1
@@ -333,12 +335,11 @@ def classify_orphan(esc, statuses):
 
     *statuses* must also be a successfully-read census.  An errored or partial
     read must never reach here: it would render as ``missing`` for every record.
-    That guarantee does NOT rest on the backend raising —
-    ``backends/sqlite_task_backend.py::get_statuses_fresh`` never does, it
-    "fails open to ``{}`` on any error" — so ``_project_status_census``
-    additionally rejects an EMPTY read as a failed one, and returns ``None``
-    for the whole project rather than a census this function could mistake
-    for evidence of absence.
+    ``backends/sqlite_task_backend.py::SqliteTaskBackend.get_statuses_fresh``
+    raises ``StatusCensusUnavailable`` rather than answering ``{}`` for a
+    failed read, and ``_project_status_census`` then returns ``None`` for the
+    whole project rather than a census this function could mistake for
+    evidence of absence.
 
     Pure: no I/O, no side effects.
     """
@@ -557,24 +558,21 @@ async def _project_status_census(taskmaster, project_root, *, log = logger):
     falling back would perform precisely the single-tag read this helper
     exists to avoid.
 
-    AN EMPTY CENSUS IS ALSO A FAILURE, not an empty store.  The production
-    backend never raises: ``backends/sqlite_task_backend.py::get_statuses_fresh``
-    "fails open to ``{}`` on any error" — a non-existent DB file, a permission
-    error, a disk I/O failure, a corrupt file, an exhausted 5000ms WAL
-    ``busy_timeout`` under write contention — and only logs a warning.  The
-    except ladders above would therefore never fire for it, and a failed read
-    would arrive here as a clean ``{}`` that ``classify_orphan`` renders
-    ``'missing'`` for every record.  ``list_tags`` is
-    ``SELECT DISTINCT tag FROM tasks``, so every tag it returns has at least
-    one row by construction: an empty per-tag map is PROOF of a fail-open
-    read.  The emptiness check below is what makes that proof load-bearing.
+    A failed read RAISES: ``backends/sqlite_task_backend.py::SqliteTaskBackend.get_statuses_fresh``
+    raises ``StatusCensusUnavailable`` (logged here as a WARNING naming its
+    cause) rather than answering ``{}``, and any read raising fails the whole
+    project, because a partial census is indistinguishable from a failed one.
+    An empty per-tag map is therefore evidence: ``list_tags`` is
+    ``SELECT DISTINCT tag``, so it means the tag's last row went between the
+    two reads, and its subjects are genuinely absent.
 
-    We deliberately do NOT try to tell a fail-open apart from the vanishingly
-    rare, benign race where a listed tag's last row was deleted between
-    ``list_tags`` and the read.  Both resolve to "classify nothing this
-    cycle", which costs at most one cycle of detection — the next cycle
-    re-checks — whereas the opposite error is an irreversible close of a live
-    record by the sole closer.
+    One emptiness rule stays, and it is about evidence, not read failure: an
+    empty tag list with an empty untagged read is refused.  ``list_tags``
+    opens, and so creates, a missing store
+    (``SqliteTaskBackend._get_read_access`` -> ``_get_write_access``), so
+    ``store_absent`` cannot surface past it, and a store with no task rows in
+    any tag is no evidence about any subject.  Classifying against it would
+    hand every record naming the project to the sole closer as ``'missing'``.
 
     ``asyncio.CancelledError``/``KeyboardInterrupt``/``SystemExit`` propagate
     unchanged.
@@ -593,20 +591,19 @@ async def _project_status_census(taskmaster, project_root, *, log = logger):
         return None
 
     census: dict[str, set[str]] = {}
+    tag: str | None = None  # the tag being read, for the unavailable-census WARNING
     try:
         if not tags:
-            # No tags reported: one untagged read, held to the same standard.
-            # This helper only runs for a project with >=1 pending reapable
-            # record naming it, and a store with zero task rows in any tag
-            # cannot have produced a gate-backlog escalation naming a
-            # `blocked` subject — so an all-empty census here is far likelier
-            # an unreadable or not-yet-created DB than ground truth.
+            # No tags reported: one untagged read.  list_tags has just opened,
+            # and so created, a missing store, so an empty read here is a
+            # store with no task rows in any tag: no evidence about any
+            # subject, and never grounds for a 'missing' reap.
             untagged = await taskmaster.get_statuses_fresh(project_root)
             if not untagged:
                 log.warning(
-                    'orphaned_recon_escalation_sweep: empty untagged census for '
-                    'project_root=%s — treating as a FAILED read (get_statuses_fresh '
-                    'fails open to {} on any error) and classifying nothing',
+                    'orphaned_recon_escalation_sweep: no task rows in any tag for '
+                    'project_root=%s — no evidence about any subject; '
+                    'classifying nothing',
                     project_root,
                 )
                 return None
@@ -614,20 +611,16 @@ async def _project_status_census(taskmaster, project_root, *, log = logger):
         else:
             for tag in tags:
                 per_tag = await taskmaster.get_statuses_fresh(project_root, tag=tag)
-                if not per_tag:
-                    log.warning(
-                        'orphaned_recon_escalation_sweep: empty census for '
-                        'project_root=%s tag=%s, which list_tags just reported — '
-                        'SELECT DISTINCT tag FROM tasks only yields a tag with >=1 '
-                        'row, so this is a fail-open read; classifying nothing for '
-                        'this project (a partial census is indistinguishable from a '
-                        'failed one)',
-                        project_root, tag,
-                    )
-                    return None
                 _merge_tag_census(census, per_tag)
     except (asyncio.CancelledError, KeyboardInterrupt, SystemExit):
         raise
+    except StatusCensusUnavailable as exc:
+        log.warning(
+            'orphaned_recon_escalation_sweep: status census unavailable for '
+            'project_root=%s tag=%s (cause=%s) — classifying nothing for this project',
+            project_root, tag, exc.cause,
+        )
+        return None
     except Exception:
         log.exception(
             'orphaned_recon_escalation_sweep: get_statuses_fresh failed for '

@@ -18,7 +18,9 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import json
 import os
+import sqlite3
 import subprocess
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -39,15 +41,17 @@ from _orch_helpers import (
 from _recording_event_store import _RecordingEventStore
 from _workflow_helpers import FakeMetadataBackend, wire_metadata_backend
 from escalation.queue import EscalationQueue
+from shared.locking import strip_directory_locks
 from shared.task_statuses import TaskStatus
 
 from orchestrator.agents.invoke import AgentResult
-from orchestrator.artifacts import TaskArtifacts
+from orchestrator.artifacts import TaskArtifacts, meta_root_for_worktree
 from orchestrator.config import OrchestratorConfig
+from orchestrator.event_store import EventStore
 from orchestrator.git_ops import WorktreeConflictError
 from orchestrator.merge_lane.gates import PlanFilesTouchedResult
-from orchestrator.merge_lane.worker import MergeOutcome, MergeRequest
-from orchestrator.module_charter import derive_modules, sanitize_files_for_persist
+from orchestrator.merge_lane.worker import InFlightMergeRegistry, MergeOutcome, MergeRequest
+from orchestrator.module_charter import derive_modules
 from orchestrator.rebase_drops import DroppedCommit
 from orchestrator.verify import VerifyResult
 from orchestrator.workflow import (
@@ -60,7 +64,6 @@ from orchestrator.workflow import (
     WorkflowCancelled,
     WorkflowOutcome,
     WorkflowState,
-    _meta_root_for_worktree,
 )
 from orchestrator.workflow_types import PublishedStewardOutcome
 
@@ -152,7 +155,7 @@ def _wire_scope_backend(
     if for_module is not None:
         cast(MagicMock, wf.config).for_module.side_effect = for_module
     wf._module_configs = wf._resolve_module_configs()
-    wf.task['metadata'] = {'files': sanitize_files_for_persist(files)}
+    wf.task['metadata'] = {'files': strip_directory_locks(files)}
     backend = FakeMetadataBackend(lock_depth=wf.config.lock_depth)
     wire_metadata_backend(
         cast(MagicMock, wf.scheduler), backend,
@@ -197,7 +200,7 @@ async def _assert_declined_pass_left_scope_untouched(
     assert wf.artifacts.read_plan()['files'] == pre
     assert backend.blast_radius_calls == []
     assert backend.update_task_calls == []
-    assert backend.blob['files'] == sanitize_files_for_persist(pre)
+    assert backend.blob['files'] == strip_directory_locks(pre)
     assert wf.escalation_queue is not None
     await wf._check_scope_invariant()
     assert wf.escalation_queue.get_by_task(wf.task_id, status='pending') == []
@@ -254,9 +257,9 @@ def _merge_attempt_outcomes(store: _RecordingEventStore) -> list[str]:
     return [d['data']['outcome'] for t, d in store.events if 'merge_attempt' in t]
 
 
-def _merge_coalesced_count(store: _RecordingEventStore) -> int:
-    """How many ``merge_coalesced`` events an injected event store recorded."""
-    return sum(1 for t, _ in store.events if 'merge_coalesced' in t)
+def _merge_deduplicated_count(store: _RecordingEventStore) -> int:
+    """How many ``merge_deduplicated`` events an injected event store recorded."""
+    return sum(1 for t, _ in store.events if 'merge_deduplicated' in t)
 
 
 @dataclass(frozen=True)
@@ -289,7 +292,7 @@ async def _drive_merge_submission(
 
     async def fake_run(cmd, **kwargs):
         return 0, 'fake_head_sha\n', ''
-    monkeypatch.setattr('orchestrator.workflow._run', fake_run)
+    monkeypatch.setattr('orchestrator.workflow.run_in_worktree_triple', fake_run)
 
     events = _RecordingEventStore()
     wf.event_store = events  # type: ignore[assignment]
@@ -519,7 +522,7 @@ class TestSubmitToMergeQueuePlanTightening:
 
         async def fake_run(cmd, **kwargs):
             return 0, 'fake_head_sha\n', ''
-        monkeypatch.setattr('orchestrator.workflow._run', fake_run)
+        monkeypatch.setattr('orchestrator.workflow.run_in_worktree_triple', fake_run)
 
         events = _RecordingEventStore()
         wf.event_store = events  # type: ignore[assignment]
@@ -561,7 +564,7 @@ class TestSubmitToMergeQueuePlanTightening:
 
         async def fake_run(cmd, **kwargs):
             return 0, 'fake_head_sha\n', ''
-        monkeypatch.setattr('orchestrator.workflow._run', fake_run)
+        monkeypatch.setattr('orchestrator.workflow.run_in_worktree_triple', fake_run)
 
         events = _RecordingEventStore()
         wf.event_store = events  # type: ignore[assignment]
@@ -625,7 +628,7 @@ class TestSubmitToMergeQueueCrossRepo:
         """
         async def fake_run(cmd, **kwargs):
             return 0, 'fake_head_sha\n', ''
-        monkeypatch.setattr('orchestrator.workflow._run', fake_run)
+        monkeypatch.setattr('orchestrator.workflow.run_in_worktree_triple', fake_run)
 
         async def fake_check(*a, **k):
             return PlanFilesTouchedResult(not_touched=['__unreached__'])
@@ -706,7 +709,7 @@ def _wire_plan_files_gate(wf, monkeypatch, results, *, narrowed=False):
 
     async def fake_run(cmd, **kwargs):
         return 0, 'fake_head_sha\n', ''
-    monkeypatch.setattr('orchestrator.workflow._run', fake_run)
+    monkeypatch.setattr('orchestrator.workflow.run_in_worktree_triple', fake_run)
 
     events = _RecordingEventStore()
     wf.event_store = events
@@ -1173,7 +1176,7 @@ class TestRunMergeDeferredGuard:
         async def fake_run(cmd, **kwargs):
             return 0, 'fake_sha\n', ''
 
-        monkeypatch.setattr('orchestrator.workflow._run', fake_run)
+        monkeypatch.setattr('orchestrator.workflow.run_in_worktree_triple', fake_run)
         monkeypatch.setattr(
             'orchestrator.workflow.run_scoped_verification',
             AsyncMock(return_value=_PASSING_VERIFY_RESULT),
@@ -1197,7 +1200,7 @@ class TestRunMergeDeferredGuard:
         async def fake_run(cmd, **kwargs):
             return 0, 'fake_sha\n', ''
 
-        monkeypatch.setattr('orchestrator.workflow._run', fake_run)
+        monkeypatch.setattr('orchestrator.workflow.run_in_worktree_triple', fake_run)
         monkeypatch.setattr(
             'orchestrator.workflow.run_scoped_verification',
             AsyncMock(return_value=_PASSING_VERIFY_RESULT),
@@ -1342,7 +1345,7 @@ def _merge_phase_ready_workflow(
     async def fake_run(cmd, **kwargs):
         return 0, 'branch_head_sha\n', ''
 
-    monkeypatch.setattr('orchestrator.workflow._run', fake_run)
+    monkeypatch.setattr('orchestrator.workflow.run_in_worktree_triple', fake_run)
     monkeypatch.setattr(
         'orchestrator.workflow.run_scoped_verification',
         AsyncMock(return_value=_PASSING_VERIFY_RESULT),
@@ -1367,6 +1370,66 @@ def _merge_phase_ready_workflow(
     return wf
 
 
+async def _submit_with_a_resolving_consumer(
+    tmp_path: Path,
+    *,
+    scheduler: MagicMock | None = None,
+    merge_worker: object | None = None,
+    event_store: EventStore | None = None,
+) -> WorkflowOutcome:
+    """Task B's ``_submit_to_merge_queue`` outcome over a real queue and registry.
+
+    One consumer takes the request off the queue and resolves it ``done``. The
+    plan is empty, so the plan-files gate is skipped.
+    """
+    real_queue: asyncio.Queue = asyncio.Queue()
+
+    assignment = MagicMock()
+    assignment.task_id = 'B'
+    assignment.task = {'id': 'B', 'title': 'T', 'description': 'd'}
+    assignment.modules = []
+
+    config = MagicMock(spec_set=pydantic_spec(OrchestratorConfig))
+    config.git.branch_prefix = 'task/'  # task ν: real str prefix for QueuedBranch.parse
+    config.fused_memory.project_id = 'dark_factory'
+    config.fused_memory.url = 'http://localhost:8002'
+    config.max_review_cycles = 2
+    config.max_amendment_rounds = 1
+    config.lock_depth = 2
+    config.steward_completion_timeout = 300.0
+    config.project_root = tmp_path
+
+    wt = tmp_path / 'wt'
+    wt.mkdir(parents=True, exist_ok=True)
+
+    wf = TaskWorkflow(
+        assignment=assignment,
+        config=config,
+        git_ops=MagicMock(),
+        scheduler=scheduler if scheduler is not None else MagicMock(),
+        briefing=MagicMock(),
+        mcp=MagicMock(),
+        merge_queue=real_queue,
+        merge_inflight_registry=InFlightMergeRegistry(),
+        merge_worker=merge_worker,
+        event_store=event_store,
+    )
+    wf.worktree = wt
+    wf.plan = {}          # empty → _task_files=None → gate skipped
+    wf._base_commit = None
+    wf._module_configs = []
+    wf.git_ops.rebind_branch_to_head = AsyncMock(return_value=True)  # task-1923
+
+    async def _consumer():
+        req = await real_queue.get()
+        req.result.set_result(MergeOutcome(status='done', merge_sha='sha'))
+
+    consumer_task = asyncio.create_task(_consumer())
+    outcome = await wf._submit_to_merge_queue('B')
+    await consumer_task
+    return outcome
+
+
 @pytest.mark.asyncio
 class TestMergePhaseGraceStampLifecycle:
     """task 2753: TaskWorkflow drives the Scheduler merge-phase grace stamp —
@@ -1380,55 +1443,9 @@ class TestMergePhaseGraceStampLifecycle:
         """_submit_to_merge_queue calls scheduler.clear_merge_phase(task_id)
         once the durable enqueue/attach resolves (the merge_queued durability
         line)."""
-        import asyncio
-
-        from orchestrator.merge_lane.worker import InFlightMergeRegistry, MergeOutcome
-
-        real_queue: asyncio.Queue = asyncio.Queue()
-        registry = InFlightMergeRegistry()
-
-        assignment = MagicMock()
-        assignment.task_id = 'B'
-        assignment.task = {'id': 'B', 'title': 'T', 'description': 'd'}
-        assignment.modules = []
-
-        config = MagicMock(spec_set=pydantic_spec(OrchestratorConfig))
-        config.git.branch_prefix = 'task/'  # task ν: real str prefix for QueuedBranch.parse
-        config.fused_memory.project_id = 'dark_factory'
-        config.fused_memory.url = 'http://localhost:8002'
-        config.max_review_cycles = 2
-        config.max_amendment_rounds = 1
-        config.lock_depth = 2
-        config.steward_completion_timeout = 300.0
-        config.project_root = tmp_path
-
-        wt = tmp_path / 'wt'
-        wt.mkdir(parents=True, exist_ok=True)
-
         scheduler = MagicMock()
-        wf = TaskWorkflow(
-            assignment=assignment,
-            config=config,
-            git_ops=MagicMock(),
-            scheduler=scheduler,
-            briefing=MagicMock(),
-            mcp=MagicMock(),
-            merge_queue=real_queue,
-            merge_inflight_registry=registry,
-        )
-        wf.worktree = wt
-        wf.plan = {}          # empty → _task_files=None → gate skipped
-        wf._base_commit = None
-        wf._module_configs = []
-        wf.git_ops.rebind_branch_to_head = AsyncMock(return_value=True)  # task-1923
 
-        async def _worker():
-            req = await real_queue.get()
-            req.result.set_result(MergeOutcome(status='done', merge_sha='sha'))
-
-        worker_task = asyncio.create_task(_worker())
-        outcome = await wf._submit_to_merge_queue('B')
-        await worker_task
+        outcome = await _submit_with_a_resolving_consumer(tmp_path, scheduler=scheduler)
 
         assert outcome == WorkflowOutcome.DONE
         scheduler.clear_merge_phase.assert_called_once_with('B')
@@ -1469,6 +1486,41 @@ class TestMergePhaseGraceStampLifecycle:
         await wf._run_merge_phase('task/2656')
 
         assert stamps_seen_in_probe == [[call('2656')]]
+
+
+@pytest.mark.asyncio
+class TestSubmitRecordsTheWorkersPipelineDepth:
+    """_submit_to_merge_queue hands the merge worker's pipeline depth to the
+    merge_queued row (task 5622); with no worker the row omits it."""
+
+    @staticmethod
+    async def _submit(tmp_path: Path, merge_worker: object | None) -> list[dict]:
+        db_path = tmp_path / 'events.db'
+        outcome = await _submit_with_a_resolving_consumer(
+            tmp_path, merge_worker=merge_worker, event_store=EventStore(db_path, 'run-5622'),
+        )
+        assert outcome == WorkflowOutcome.DONE
+
+        conn = sqlite3.connect(str(db_path))
+        try:
+            rows = conn.execute(
+                "SELECT data FROM events WHERE event_type = 'merge_queued' ORDER BY id",
+            ).fetchall()
+        finally:
+            conn.close()
+        return [json.loads(data) for (data,) in rows]
+
+    async def test_the_row_carries_the_worker_s_depth(self, tmp_path: Path) -> None:
+        worker = SimpleNamespace(pipeline_depth=lambda: 7)
+
+        [queued] = await self._submit(tmp_path, worker)
+
+        assert queued['queue_depth'] == 7
+
+    async def test_without_a_worker_the_row_omits_the_depth(self, tmp_path: Path) -> None:
+        [queued] = await self._submit(tmp_path, None)
+
+        assert 'queue_depth' not in queued
 
 
 @pytest.mark.asyncio
@@ -1540,7 +1592,7 @@ class TestSubmitToMergeQueueAttachesAsPeer:
                 return 0, TIP + '\n', ''
             return 0, '', ''
 
-        monkeypatch.setattr('orchestrator.workflow._run', fake_run)
+        monkeypatch.setattr('orchestrator.workflow.run_in_worktree_triple', fake_run)
 
         events = _RecordingEventStore()
         wf.event_store = events  # type: ignore[assignment]
@@ -1569,8 +1621,8 @@ class TestSubmitToMergeQueueAttachesAsPeer:
 
         assert outcome == WorkflowOutcome.DONE
 
-        # (4) merge_coalesced event emitted
-        assert _merge_coalesced_count(events) == 1
+        # (4) merge_deduplicated event emitted
+        assert _merge_deduplicated_count(events) == 1
 
     async def test_superset_tip_resnapshots_before_attach(
         self, tmp_path, monkeypatch,
@@ -1602,7 +1654,7 @@ class TestSubmitToMergeQueueAttachesAsPeer:
                 return 0, NEW + '\n', ''
             return 0, '', ''
 
-        monkeypatch.setattr('orchestrator.workflow._run', fake_run)
+        monkeypatch.setattr('orchestrator.workflow.run_in_worktree_triple', fake_run)
         re_snapshot_calls: list[tuple] = []
         real_re_snapshot = registry.re_snapshot
         registry.re_snapshot = lambda branch, tip: (  # type: ignore[method-assign]
@@ -1640,7 +1692,7 @@ class TestSubmitToMergeQueueAttachesAsPeer:
         """ATTACH_AND_CHAIN (verifying=True + SUPERSET) → independent re-enqueue, no peer-attach.
 
         RED today: the code logs a warning then peer-attaches (qsize stays 0, waiters==2,
-        merge_coalesced IS emitted).  GREEN after the fix leaves attached=False so control
+        merge_deduplicated IS emitted).  GREEN after the fix leaves attached=False so control
         falls through to register_and_enqueue_merge_request (qsize==1, waiters==1, no event).
         """
         import asyncio
@@ -1671,7 +1723,7 @@ class TestSubmitToMergeQueueAttachesAsPeer:
                 return 0, NEW + '\n', ''
             return 0, '', ''
 
-        monkeypatch.setattr('orchestrator.workflow._run', fake_run)
+        monkeypatch.setattr('orchestrator.workflow.run_in_worktree_triple', fake_run)
 
         events = _RecordingEventStore()
         wf.event_store = events  # type: ignore[assignment]
@@ -1695,9 +1747,9 @@ class TestSubmitToMergeQueueAttachesAsPeer:
             f'waiters={_entry.waiters!r}'
         )
 
-        # (3) No merge_coalesced event for an independent re-enqueue
-        assert _merge_coalesced_count(events) == 0, (
-            f'no merge_coalesced event may be emitted for ATTACH_AND_CHAIN; '
+        # (3) No merge_deduplicated event for an independent re-enqueue
+        assert _merge_deduplicated_count(events) == 0, (
+            f'no merge_deduplicated event may be emitted for ATTACH_AND_CHAIN; '
             f'events={events.events}'
         )
 
@@ -1705,11 +1757,73 @@ class TestSubmitToMergeQueueAttachesAsPeer:
         enqueued_req = real_queue.get_nowait()
         assert enqueued_req.branch.bare_id == 'B'
 
+        # (5) The independent enqueue beside the live primary is reported as one twin (task 10116)
+        twins = [d['data'] for t, d in events.events if t == 'merge_twin_enqueued']
+        assert len(twins) == 1, f'events={events.events}'
+        assert twins[0]['request_id'] == enqueued_req.request_id
+        assert twins[0]['holder_request_id'] == 'mr-mcp'
+        assert twins[0]['holder_snapshot_tip'] == OLD
+
         # Complete the workflow: resolve the independently enqueued request's own future.
         # (The primary P is unresolved — the workflow must be awaiting its OWN future.)
         enqueued_req.result.set_result(MergeOutcome(status='done', merge_sha='sha'))
         outcome = await submit_task
         assert outcome == WorkflowOutcome.DONE
+
+    async def test_tips_unavailable_enqueue_beside_a_recovered_holder_is_reported_once(
+        self, tmp_path, monkeypatch,
+    ):
+        """A recovered holder with no snapshot tip → independent enqueue, reported as one twin.
+
+        The 2026-11-14 shape (task 10116): a journal-recovered request holds the
+        branch's slot with no snapshot_tip, so the workflow cannot classify the
+        tips and enqueues beside it.  That second live request is reported once.
+        """
+        import asyncio
+
+        from orchestrator.merge_lane.worker import InFlightMergeRegistry, MergeOutcome
+
+        TIP = 'newtip000000000003'
+
+        real_queue: asyncio.Queue = asyncio.Queue()
+        registry = InFlightMergeRegistry()
+
+        P: asyncio.Future[MergeOutcome] = asyncio.get_running_loop().create_future()
+        registry.acquire('B', 'B', P, request_id='mr-recovered', source='recovery')
+
+        wf = self._make_attach_workflow(tmp_path, real_queue, registry)
+
+        async def fake_run(cmd, cwd=None, timeout=None):
+            if 'rev-parse' in cmd:
+                return 0, TIP + '\n', ''
+            return 0, '', ''
+
+        monkeypatch.setattr('orchestrator.workflow.run_in_worktree_triple', fake_run)
+
+        events = _RecordingEventStore()
+        wf.event_store = events
+
+        submit_task = asyncio.create_task(
+            wf._submit_to_merge_queue('B', merge_phase=True)
+        )
+        enqueued_req = await real_queue.get()
+        assert enqueued_req.snapshot_tip == TIP
+        twins = [d['data'] for t, d in events.events if t == 'merge_twin_enqueued']
+        assert len(twins) == 1, f'events={events.events}'
+        [twin] = twins
+        assert twin['holder_request_id'] == 'mr-recovered'
+        assert twin['holder_source'] == 'recovery'
+        assert twin['holder_task_id'] == 'B'
+        assert twin['holder_snapshot_tip'] is None
+        assert twin['request_id'] == enqueued_req.request_id
+        assert twin['snapshot_tip'] == TIP
+        assert _merge_deduplicated_count(events) == 0
+        entry = registry.entry('B')
+        assert entry is not None and len(entry.waiters) == 1
+
+        enqueued_req.result.set_result(MergeOutcome(status='done', merge_sha='sha'))
+        assert await submit_task == WorkflowOutcome.DONE
+        P.cancel()
 
     async def test_divergent_tip_resolves_and_attaches(
         self, tmp_path, monkeypatch,
@@ -1745,7 +1859,7 @@ class TestSubmitToMergeQueueAttachesAsPeer:
                 return 0, NEW + '\n', ''
             return 0, '', ''
 
-        monkeypatch.setattr('orchestrator.workflow._run', fake_run)
+        monkeypatch.setattr('orchestrator.workflow.run_in_worktree_triple', fake_run)
         # SUBSET and SUPERSET differ by exactly one observable call: the
         # RESNAPSHOT arm re_snapshots and then falls through into the SAME
         # attach the containment arm takes.  Without this spy the test passes
@@ -1810,7 +1924,7 @@ class TestSubmitToMergeQueueAttachesAsPeer:
                 return 0, TIP + '\n', ''
             return 0, '', ''
 
-        monkeypatch.setattr('orchestrator.workflow._run', fake_run)
+        monkeypatch.setattr('orchestrator.workflow.run_in_worktree_triple', fake_run)
         # Force attach() to return False (entry released during classify await)
         registry.attach = lambda branch, waiter: False  # type: ignore[method-assign]
 
@@ -1885,7 +1999,7 @@ class TestAttachedWaiterOutcomeMapping:
                 return 0, TIP + '\n', ''
             return 0, '', ''
 
-        monkeypatch.setattr('orchestrator.workflow._run', fake_run)
+        monkeypatch.setattr('orchestrator.workflow.run_in_worktree_triple', fake_run)
         return wf, P, registry
 
     async def test_conflict_outcome_routes_to_resolve_and_resubmit(
@@ -2204,7 +2318,7 @@ class TestSubmitToMergeQueueEnqueuePathEdgeCases:
                 return 1, '', 'fatal: not a git repository'
             return 0, '', ''
 
-        monkeypatch.setattr('orchestrator.workflow._run', fake_run_fail)
+        monkeypatch.setattr('orchestrator.workflow.run_in_worktree_triple', fake_run_fail)
         # Run without cancel so the test can drive completion normally.
         submit_task = asyncio.create_task(wf._submit_to_merge_queue('B', merge_phase=True))
         for _ in range(10):
@@ -2315,7 +2429,7 @@ class TestBoundaryTableWorkflow:
                 return 0, TIP + '\n', ''
             return 0, '', ''
 
-        monkeypatch.setattr('orchestrator.workflow._run', fake_run)
+        monkeypatch.setattr('orchestrator.workflow.run_in_worktree_triple', fake_run)
         # ── (1)+(2) First call: soft-cancel → detach ───────────────────────
         # W9-θ: cancel-win now raises WorkflowCancelled('soft') instead of
         # returning SOFT_CANCELLED — propagates to run()'s single catch site.
@@ -2613,7 +2727,9 @@ class TestSpawnDryRunUnblockBlockClass:
 # task 2282: a WorktreeConflictError surfacing from the execute/verify path
 # (e.g. a WIP-save commit() hitting an unresolved stash-pop conflict during
 # _inter_iteration_rebase) must halt the task with a targeted human
-# escalation (category='wip_conflict'), not the generic 'Workflow error:'
+# escalation (category='worktree_rebase_conflict' since task 4838: a
+# task-worktree conflict owns no merge-queue halt, so it is not a
+# MERGE_HALT_CATEGORIES member), not the generic 'Workflow error:'
 # steward-routed path. Mirrors test_workflow_verify_infra_resume.py's
 # TestBareInfraOSErrorDefensiveNet fixture/patch convention for exercising
 # run()'s top-level exception routing without a full plan/execute setup.
@@ -2665,8 +2781,9 @@ def _make_wip_conflict_workflow(*, task_id: str = '2282') -> TaskWorkflow:
 
     wf.worktree = Path('/tmp/fake-worktree-2282')
     wf.artifacts = MagicMock()
-    wf.artifacts.read_iteration_log = MagicMock(return_value=([], []))
+    wf.artifacts.read_iteration_entries = MagicMock(return_value=([], []))
     wf.artifacts.lane_plan_fault = MagicMock(return_value=None)
+    wf.artifacts.read_plan = MagicMock(return_value={})
     wf.plan = {'task_id': task_id, 'steps': []}
     wf.initial_plan = {'task_id': task_id, 'steps': []}
 
@@ -2681,10 +2798,12 @@ def _make_wip_conflict_workflow(*, task_id: str = '2282') -> TaskWorkflow:
 @pytest.mark.asyncio
 class TestWorktreeConflictErrorRouting:
     """run(): a WorktreeConflictError escaping the execute/verify path routes
-    to _mark_blocked(category='wip_conflict', escalate_to_human=True) —
-    not the generic 'Workflow error:' handler (task 2282)."""
+    to _mark_blocked(category='worktree_rebase_conflict',
+    escalate_to_human=True) — not the generic 'Workflow error:' handler
+    (task 2282).  The category is outside MERGE_HALT_CATEGORIES because a
+    task-worktree conflict owns no merge-queue halt (task 4838)."""
 
-    async def test_worktree_conflict_error_routes_to_wip_conflict_block(self):
+    async def test_worktree_conflict_error_routes_to_worktree_rebase_conflict_block(self):
         wf = _make_wip_conflict_workflow()
         worktree = wf.worktree
         assert worktree is not None
@@ -2709,13 +2828,18 @@ class TestWorktreeConflictErrorRouting:
 
         wf._mark_blocked.assert_awaited_once()  # type: ignore[attr-defined]
         call_kwargs = wf._mark_blocked.await_args.kwargs  # type: ignore[attr-defined]
-        assert call_kwargs.get('category') == 'wip_conflict', (
-            f"Expected _mark_blocked(category='wip_conflict') but got "
+        assert call_kwargs.get('category') == 'worktree_rebase_conflict', (
+            f"Expected _mark_blocked(category='worktree_rebase_conflict') but got "
             f"category={call_kwargs.get('category')!r}. A WorktreeConflictError "
             f"must not fall through to the generic 'Workflow error:' handler."
         )
+        # A record that owns no halt must never reach the halt-owner /
+        # never-auto-resolve path (rehydration, the owner check, Rule 6).
+        from orchestrator.merge_halt_escalation import MERGE_HALT_CATEGORIES
+        assert call_kwargs.get('category') not in MERGE_HALT_CATEGORIES
         assert call_kwargs.get('escalate_to_human') is True, (
-            'wip_conflict block must set escalate_to_human=True (L1, skips steward)'
+            'worktree_rebase_conflict block must set escalate_to_human=True '
+            '(L1, skips steward)'
         )
 
         # No commit was attempted while handling the conflict — run() must not
@@ -2818,6 +2942,9 @@ class _RecordingFakeSteward:
 
     def set_wip_probe(self, probe) -> None:
         self.wip_probe = probe
+
+    def set_cause_resolver(self, resolver) -> None:
+        pass
 
     async def start(self) -> None:
         pass
@@ -3067,7 +3194,7 @@ def _make_rebased_divergent_pair(path: Path) -> tuple[str, str]:
 class TestSetupWiresLanePlanSymlink:
     """`_setup_worktree_and_artifacts` single-sources plan.json: after setup,
     the lane copy `<worktree>/.task/plan.json` is a symlink into the durable
-    meta-root plan.json (`_meta_root_for_worktree(worktree)/plan.json`). This
+    meta-root plan.json (`meta_root_for_worktree(worktree)/plan.json`). This
     drives the REAL method via the external-worktree branch (every other test
     fully mocks `_setup_worktree_and_artifacts`).
     """
@@ -3094,7 +3221,7 @@ class TestSetupWiresLanePlanSymlink:
 
         lane_plan = worktree / '.task' / 'plan.json'
         assert lane_plan.is_symlink()
-        expected_meta = _meta_root_for_worktree(worktree)
+        expected_meta = meta_root_for_worktree(worktree)
         assert lane_plan.resolve() == (expected_meta / 'plan.json').resolve()
         # It resolves under the durable meta-root sibling, not the worktree.
         assert str(expected_meta) in str(os.readlink(lane_plan))
@@ -3141,17 +3268,34 @@ class TestUnionTrainScopeAlphaStrip:
         assert 'crates' in union_files
         assert 'crates/reify-eval/src/lib.rs' in union_files
 
-    def test_file_level_member_files_behaviour_preserved(self, tmp_path: Path):
+    @pytest.mark.parametrize('member_metadata', [
+        pytest.param(
+            {'files': ['crates/reify-compiler/src/foo.rs']}, id='file-level-list',
+        ),
+        pytest.param(
+            {
+                'files': 'crates/reify-compiler/src/foo.rs',
+                'files_to_modify': ['other/pkg/b.py'],
+            },
+            id='plain-string-files-and-retired-key',
+        ),
+    ])
+    def test_file_level_member_files_behaviour_preserved(
+        self, tmp_path: Path, member_metadata: dict,
+    ):
         """Non-regression: an all-file-level metadata.files list derives the
-        same module set as before the migration (no dirs to strip)."""
+        same module set as before the migration (no dirs to strip).
+
+        A member's str metadata.files is one declared path (PRD
+        review-all-s10 C4), never walked character by character, and its
+        retired files_to_modify contributes neither files nor locks."""
         wf = _make_workflow(tmp_path=tmp_path)
         wf.plan = {'files': []}
         wf._resolve_module_configs = lambda modules=None: modules  # type: ignore[method-assign,return-value]
 
-        members = [
-            {'metadata': {'files': ['crates/reify-compiler/src/foo.rs']}},
-        ]
+        members = [{'metadata': member_metadata}]
 
-        _union_files, union_modules = wf._union_train_scope(members)
+        union_files, union_modules = wf._union_train_scope(members)
 
+        assert union_files == ['crates/reify-compiler/src/foo.rs']
         assert union_modules == ['mod_a', 'crates/reify-compiler']

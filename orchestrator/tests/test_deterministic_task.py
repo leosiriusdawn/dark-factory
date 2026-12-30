@@ -21,11 +21,13 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 from escalation.models import Escalation
 from escalation.queue import EscalationQueue
+from shared.task_metadata_wire import MetadataMode
 
 from orchestrator.deterministic_runner import DeterministicRunner
 from orchestrator.harness import Harness
 from orchestrator.scheduler import ProvenanceValidationRejection, Scheduler, TaskAssignment
 from orchestrator.slot_lease import SlotLease
+from orchestrator.task_write import MetadataWriteFailed
 from orchestrator.workflow import WorkflowOutcome
 
 # Repo root of this worktree: <root>/orchestrator/tests/<this file> -> <root>.
@@ -157,17 +159,18 @@ class _StoreScheduler:
         task_id: str,
         fields: dict,
         *,
-        metadata_mode: str = 'merge',
-    ) -> bool:
+        metadata_mode: MetadataMode,
+    ) -> None:
         tid = str(task_id)
         if tid not in self._tasks:
-            return False
+            raise MetadataWriteFailed.refused(
+                tid, {'error': f'task {tid} not found', 'error_type': 'TaskNotFoundError'},
+            )
         meta = self._tasks[tid].setdefault('metadata', {})
         if metadata_mode == 'merge':
             meta.update(fields)
         else:
             self._tasks[tid]['metadata'] = dict(fields)
-        return True
 
     def release(self, task_id: str, *, requeued: bool = False) -> None:
         """No-op — no module lock table in this stand-in."""
@@ -303,7 +306,7 @@ class TestSmoke:
         store.seed(task)
 
         stamp = '2026-01-01T00:00:00+00:00'
-        await store.update_task('smoke-1', {'gate_escalated_at': stamp})
+        await store.update_task('smoke-1', {'gate_escalated_at': stamp}, metadata_mode='merge')
 
         retrieved = await store.get_task('smoke-1')
         assert retrieved is not None
@@ -1458,11 +1461,11 @@ class _RaisingScheduledStampStoreScheduler(_StoreScheduler):
         task_id: str,
         fields: dict,
         *,
-        metadata_mode: str = 'merge',
-    ) -> bool:
+        metadata_mode: MetadataMode,
+    ) -> None:
         if 'before_done_scheduled_at' in fields:
             raise RuntimeError('simulated before_done_scheduled_at write failure')
-        return await super().update_task(task_id, fields, metadata_mode=metadata_mode)
+        await super().update_task(task_id, fields, metadata_mode=metadata_mode)
 
 
 @pytest.mark.asyncio

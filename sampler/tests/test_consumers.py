@@ -171,7 +171,6 @@ class TestLeafRules:
             'dark-factory-dashboard.service',
             'reify-warm-lane-gc.service',
             'reify-jobserver.service',
-            'pytest-jobserver.service',
             'cliproxyapi.service',
             'dark-factory-load-sampler.service',
         ],

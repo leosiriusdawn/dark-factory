@@ -18,9 +18,10 @@ from _fm_helpers import make_db_without_claimant_columns
 from pydantic import ValidationError
 from shared.project_layout import tasks_db
 from shared.task_metadata import SchemaWarning
+from shared.task_metadata_wire import WriteModeError
+from shared.task_transitions import ActorClass
 
 from fused_memory.backends.sqlite_task_backend import (
-    _REPLACE_ONLY_FIELDS,
     _SCHEMA_VERSION,
     SqliteTaskBackend,
     _classify_residual_group,
@@ -30,8 +31,6 @@ from fused_memory.backends.sqlite_task_backend import (
     _migrate_v3_to_v4,
     _parse_qualified_dep,
     _parse_task_id,
-    _reject_append_on_replace_only_fields,
-    _resolve_metadata_mode,
     _StatusWriteNotPersisted,
 )
 from fused_memory.backends.task_backend_errors import (
@@ -41,6 +40,7 @@ from fused_memory.backends.task_backend_errors import (
     MetadataNotAnObjectError,
     MetadataTooDeepError,
     NoFieldsToUpdateError,
+    StatusCensusUnavailable,
     StatusWriteAuthorityError,
     TaskmasterError,
     TaskNotFoundError,
@@ -48,9 +48,9 @@ from fused_memory.backends.task_backend_errors import (
     metadata_not_an_object_error,
     status_via_update_task_error,
 )
-from fused_memory.backends.task_backend_protocol import TaskBackendProtocol
+from fused_memory.backends.task_backend_protocol import PrivilegedAuditWriter, TaskBackendProtocol
 from fused_memory.config.schema import TaskmasterConfig
-from fused_memory.middleware.candidate_key import compute_candidate_key
+from fused_memory.utils.candidate_key import compute_candidate_key
 from fused_memory.utils.stage_trace import StageTrace, stage_trace
 
 
@@ -345,15 +345,39 @@ async def test_add_task_computes_and_exposes_candidate_key(backend, project_root
 
 
 @pytest.mark.asyncio
-async def test_add_task_candidate_key_falls_back_to_files_to_modify(backend, project_root):
-    """metadata['files_to_modify'] is accepted when 'files' is absent (Open Q #5)."""
+async def test_add_task_candidate_key_ignores_retired_files_to_modify(backend, project_root):
+    """The retired metadata['files_to_modify'] contributes nothing to candidate_key (D4)."""
     await backend.add_task(
         project_root=project_root,
         title='Fix parser',
         metadata=json.dumps({'files_to_modify': ['x.py']}),
     )
     one = await backend.get_task('1', project_root=project_root)
-    assert one['candidate_key'] == compute_candidate_key('Fix parser', ['x.py'])
+    assert one['candidate_key'] == compute_candidate_key('Fix parser', [])
+
+
+@pytest.mark.asyncio
+async def test_add_task_candidate_key_reads_a_str_files_value_as_one_path(backend, project_root):
+    """metadata['files'] given as a bare str keys as that one path (declared_files)."""
+    await backend.add_task(
+        project_root=project_root,
+        title='Fix parser',
+        metadata=json.dumps({'files': 'a.py'}),
+    )
+    one = await backend.get_task('1', project_root=project_root)
+    assert one['candidate_key'] == compute_candidate_key('Fix parser', ['a.py'])
+
+
+@pytest.mark.asyncio
+async def test_add_task_candidate_key_drops_non_str_and_blank_entries(backend, project_root):
+    """Non-str and blank metadata['files'] entries contribute nothing to candidate_key."""
+    await backend.add_task(
+        project_root=project_root,
+        title='Fix parser',
+        metadata=json.dumps({'files': ['a.py', 5, '']}),
+    )
+    one = await backend.get_task('1', project_root=project_root)
+    assert one['candidate_key'] == compute_candidate_key('Fix parser', ['a.py'])
 
 
 @pytest.mark.asyncio
@@ -669,7 +693,7 @@ async def test_get_tasks_surfaces_claimant_columns_default_none(backend, project
 async def test_set_task_status_returns_per_id_payload(backend, project_root):
     await backend.add_task(project_root=project_root, title='x')
     result = await backend.set_task_status(
-        '1', 'done', project_root=project_root,
+        '1', 'done', project_root=project_root, actor=ActorClass.HUMAN,
     )
     assert 'done' in result['message']
     assert result['tasks'] == [{
@@ -682,7 +706,7 @@ async def test_set_task_status_returns_per_id_payload(backend, project_root):
 @pytest.mark.asyncio
 async def test_set_task_status_unknown_id_raises(backend, project_root):
     with pytest.raises(TaskmasterError):
-        await backend.set_task_status('99', 'done', project_root=project_root)
+        await backend.set_task_status('99', 'done', project_root=project_root, actor=ActorClass.HUMAN)
 
 
 # ── set_task_claimant ──────────────────────────────────────────────
@@ -692,7 +716,7 @@ async def test_set_task_status_unknown_id_raises(backend, project_root):
 async def test_set_task_claimant_persists_without_changing_status(backend, project_root):
     """set_task_claimant stamps both columns and leaves status untouched."""
     await backend.add_task(project_root=project_root, title='x')
-    await backend.set_task_status('1', 'in-progress', project_root=project_root)
+    await backend.set_task_status('1', 'in-progress', project_root=project_root, actor=ActorClass.HUMAN)
 
     await backend.set_task_claimant(
         '1', project_root=project_root,
@@ -754,7 +778,7 @@ async def test_set_task_claimant_on_terminal_row_logs_error_and_still_persists(
     observation, not refusal.
     """
     await backend.add_task(project_root=project_root, title='x')
-    await backend.set_task_status('1', terminal_status, project_root=project_root)
+    await backend.set_task_status('1', terminal_status, project_root=project_root, actor=ActorClass.HUMAN)
 
     with caplog.at_level(logging.ERROR, logger='fused_memory.backends.sqlite_task_backend'):
         await backend.set_task_claimant(
@@ -793,7 +817,7 @@ async def test_set_task_claimant_heartbeat_only_tick_on_terminal_row_is_silent(
         claimant_run_id='run-live',
         heartbeat_at='2026-08-24T00:00:00+00:00',
     )
-    await backend.set_task_status('1', 'done', project_root=project_root)
+    await backend.set_task_status('1', 'done', project_root=project_root, actor=ActorClass.HUMAN)
 
     caplog.clear()
     with caplog.at_level(logging.ERROR, logger='fused_memory.backends.sqlite_task_backend'):
@@ -826,7 +850,7 @@ async def test_set_task_claimant_explicit_clear_on_terminal_row_is_silent(
         claimant_run_id='run-live',
         heartbeat_at='2026-08-24T00:00:00+00:00',
     )
-    await backend.set_task_status('1', 'done', project_root=project_root)
+    await backend.set_task_status('1', 'done', project_root=project_root, actor=ActorClass.HUMAN)
 
     caplog.clear()
     with caplog.at_level(logging.ERROR, logger='fused_memory.backends.sqlite_task_backend'):
@@ -853,7 +877,7 @@ async def test_set_task_claimant_on_non_terminal_row_is_silent(
 ):
     """The ordinary dispatch claim onto a non-terminal row must stay silent — regression guard."""
     await backend.add_task(project_root=project_root, title='x')
-    await backend.set_task_status('1', 'in-progress', project_root=project_root)
+    await backend.set_task_status('1', 'in-progress', project_root=project_root, actor=ActorClass.HUMAN)
 
     with caplog.at_level(logging.ERROR, logger='fused_memory.backends.sqlite_task_backend'):
         await backend.set_task_claimant(
@@ -881,7 +905,7 @@ async def test_set_task_status_claimant_kwargs_persist(backend, project_root):
     await backend.add_task(project_root=project_root, title='x')
     await backend.set_task_status(
         '1', 'in-progress', project_root=project_root,
-        claimant_run_id='run-x', heartbeat_at='2026-07-07T00:00:00+00:00',
+        claimant_run_id='run-x', heartbeat_at='2026-07-07T00:00:00+00:00', actor=ActorClass.HUMAN,
     )
     one = await backend.get_task('1', project_root=project_root)
     assert one['status'] == 'in-progress'
@@ -895,12 +919,12 @@ async def test_set_task_status_claimant_none_releases_on_status_change(backend, 
     await backend.add_task(project_root=project_root, title='x')
     await backend.set_task_status(
         '1', 'in-progress', project_root=project_root,
-        claimant_run_id='run-x', heartbeat_at='2026-07-07T00:00:00+00:00',
+        claimant_run_id='run-x', heartbeat_at='2026-07-07T00:00:00+00:00', actor=ActorClass.HUMAN,
     )
 
     await backend.set_task_status(
         '1', 'done', project_root=project_root,
-        claimant_run_id=None, heartbeat_at=None,
+        claimant_run_id=None, heartbeat_at=None, actor=ActorClass.HUMAN,
     )
 
     one = await backend.get_task('1', project_root=project_root)
@@ -915,10 +939,10 @@ async def test_set_task_status_without_claimant_kwargs_leaves_claimant_intact(ba
     await backend.add_task(project_root=project_root, title='x')
     await backend.set_task_status(
         '1', 'in-progress', project_root=project_root,
-        claimant_run_id='run-x', heartbeat_at='2026-07-07T00:00:00+00:00',
+        claimant_run_id='run-x', heartbeat_at='2026-07-07T00:00:00+00:00', actor=ActorClass.HUMAN,
     )
 
-    await backend.set_task_status('1', 'review', project_root=project_root)
+    await backend.set_task_status('1', 'review', project_root=project_root, actor=ActorClass.HUMAN)
 
     one = await backend.get_task('1', project_root=project_root)
     assert one['status'] == 'review'
@@ -940,7 +964,7 @@ async def test_set_task_status_claimant_fails_safe_when_columns_absent(tmp_path,
         with caplog.at_level(logging.WARNING, logger='fused_memory.backends.sqlite_task_backend'):
             result = await b.set_task_status(
                 '1', 'in-progress', project_root=project_root,
-                claimant_run_id='run-x', heartbeat_at='2026-07-07T00:00:00+00:00',
+                claimant_run_id='run-x', heartbeat_at='2026-07-07T00:00:00+00:00', actor=ActorClass.HUMAN,
             )
         one = await b.get_task('1', project_root=project_root)
     finally:
@@ -1036,7 +1060,7 @@ async def test_set_task_status_rejects_unknown_status(backend, project_root):
     """
     await backend.add_task(project_root=project_root, title='x')
     with pytest.raises(TaskmasterError) as exc:
-        await backend.set_task_status('1', 'in_progress', project_root=project_root)
+        await backend.set_task_status('1', 'in_progress', project_root=project_root, actor=ActorClass.HUMAN)
     assert exc.value.code == 'TASKMASTER_TOOL_ERROR'
     assert 'Invalid status' in exc.value.message
     task = await backend.get_task('1', project_root=project_root)
@@ -1049,7 +1073,7 @@ async def test_set_task_status_unknown_status_rejection_precedes_existence_check
 ):
     """Vocabulary guard runs BEFORE the task SELECT, so it beats 'No tasks found'."""
     with pytest.raises(TaskmasterError) as exc:
-        await backend.set_task_status('999', 'in_progress', project_root=project_root)
+        await backend.set_task_status('999', 'in_progress', project_root=project_root, actor=ActorClass.HUMAN)
     assert exc.value.code == 'TASKMASTER_TOOL_ERROR'
     assert 'Invalid status' in exc.value.message
     assert 'No tasks found' not in exc.value.message
@@ -1063,7 +1087,7 @@ async def test_set_task_status_unknown_status_rejection_precedes_existence_check
 async def test_set_task_status_accepts_valid_statuses(backend, project_root, status):
     """The guard must not over-reject — every shared-vocabulary status is accepted."""
     await backend.add_task(project_root=project_root, title='x')
-    result = await backend.set_task_status('1', status, project_root=project_root)
+    result = await backend.set_task_status('1', status, project_root=project_root, actor=ActorClass.HUMAN)
     assert result['tasks'][0]['newStatus'] == status
     task = await backend.get_task('1', project_root=project_root)
     assert task['status'] == status
@@ -1158,7 +1182,7 @@ async def test_update_task_rejects_done_provenance_in_metadata(backend, project_
     with pytest.raises(DoneProvenanceWriteAuthorityError) as exc:
         await backend.update_task(
             '1', project_root=project_root,
-            metadata=json.dumps({'done_provenance': {'kind': 'merged', 'commit': 'abc'}}),
+            metadata=json.dumps({'done_provenance': {'kind': 'merged', 'commit': 'abc'}}), metadata_mode='merge',
         )
     assert exc.value.to_error_dict() == done_provenance_via_update_task_error('1')
     task = await backend.get_task('1', project_root=project_root)
@@ -1178,7 +1202,7 @@ async def test_update_task_rejects_done_provenance_in_dict_metadata(backend, pro
     with pytest.raises(DoneProvenanceWriteAuthorityError) as exc:
         await backend.update_task(
             '1', project_root=project_root,
-            metadata={'done_provenance': {'kind': 'merged', 'commit': 'abc'}},
+            metadata={'done_provenance': {'kind': 'merged', 'commit': 'abc'}}, metadata_mode='merge',
         )
     assert exc.value.to_error_dict() == done_provenance_via_update_task_error('1')
     task = await backend.get_task('1', project_root=project_root)
@@ -1191,7 +1215,7 @@ async def test_update_task_done_provenance_rejection_precedes_existence_check(ba
     with pytest.raises(DoneProvenanceWriteAuthorityError) as exc:
         await backend.update_task(
             '999', project_root=project_root,
-            metadata=json.dumps({'done_provenance': {'kind': 'merged', 'commit': 'abc'}}),
+            metadata=json.dumps({'done_provenance': {'kind': 'merged', 'commit': 'abc'}}), metadata_mode='merge',
         )
     assert exc.value.to_error_dict() == done_provenance_via_update_task_error('999')
     assert 'No tasks found' not in exc.value.message
@@ -1203,7 +1227,7 @@ async def test_update_task_allows_metadata_without_done_provenance(backend, proj
     await backend.add_task(project_root=project_root, title='x')
     await backend.update_task(
         '1', project_root=project_root,
-        metadata=json.dumps({'files': ['src']}),
+        metadata=json.dumps({'files': ['src']}), metadata_mode='merge',
     )
     task = await backend.get_task('1', project_root=project_root)
     assert task['metadata']['files'] == ['src']
@@ -1410,13 +1434,11 @@ async def test_update_task_replace_done_provenance_on_missing_task_reports_not_f
 _NON_OBJECT_MODES = pytest.mark.parametrize(
     'mode_kwargs',
     [
-        {},
         {'metadata_mode': 'merge'},
         {'metadata_mode': 'additive'},
-        {'append': True},
         {'metadata_mode': 'replace'},
     ],
-    ids=['default', 'merge', 'additive', 'append-shim', 'replace'],
+    ids=['merge', 'additive', 'replace'],
 )
 
 
@@ -1478,7 +1500,7 @@ async def test_update_task_rejects_non_object_metadata_on_task_without_done_prov
     )
     before = (await backend.get_task('1', project_root=project_root))['metadata']
     with pytest.raises(MetadataNotAnObjectError) as exc:
-        await backend.update_task('1', project_root=project_root, metadata=payload)
+        await backend.update_task('1', project_root=project_root, metadata=payload, metadata_mode='merge')
     assert not isinstance(exc.value, DoneProvenanceWriteAuthorityError)
     assert exc.value.received == received
     task = await backend.get_task('1', project_root=project_root)
@@ -1487,7 +1509,7 @@ async def test_update_task_rejects_non_object_metadata_on_task_without_done_prov
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    'mode_kwargs', [{}, {'metadata_mode': 'replace'}], ids=['default', 'replace'],
+    'mode_kwargs', [{'metadata_mode': 'merge'}, {'metadata_mode': 'replace'}], ids=['merge', 'replace'],
 )
 async def test_update_task_non_object_metadata_rejection_precedes_existence_check(
     backend, project_root, mode_kwargs,
@@ -1522,7 +1544,7 @@ async def test_update_task_non_object_metadata_is_typed_under_enforce_mode(
         )
         before = (await backend.get_task('1', project_root=project_root))['metadata']
         with pytest.raises(MetadataNotAnObjectError) as exc:
-            await backend.update_task('1', project_root=project_root, metadata='[]')
+            await backend.update_task('1', project_root=project_root, metadata='[]', metadata_mode='merge')
         assert exc.value.received == 'array'
         task = await backend.get_task('1', project_root=project_root)
         assert task['metadata'] == before
@@ -1563,8 +1585,8 @@ async def _seed_row_with_deep_key(
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     'mode_kwargs',
-    [{'metadata_mode': 'additive'}, {'append': True}],
-    ids=['additive', 'append-shim'],
+    [{'metadata_mode': 'additive'}],
+    ids=['additive'],
 )
 async def test_update_task_additive_merge_too_deep_never_drops_stored_done_provenance(
     backend, project_root, mode_kwargs,
@@ -1645,7 +1667,7 @@ async def test_update_task_appends_metadata(backend, project_root):
     dto = await backend.update_task(
         '1', project_root=project_root,
         metadata=json.dumps({'files': ['src']}),
-        append=True,
+        metadata_mode='additive',
     )
     assert dto['updated'] is True
     one = await backend.get_task('1', project_root=project_root)
@@ -1703,6 +1725,22 @@ async def test_update_task_recomputes_candidate_key_on_metadata_files_change(bac
     )
     one = await backend.get_task('1', project_root=project_root)
     assert one['candidate_key'] == compute_candidate_key('Fix parser', ['a.py', 'b.py'])
+
+
+@pytest.mark.asyncio
+async def test_update_task_recomputes_candidate_key_over_a_str_files_value(backend, project_root):
+    """A merge-mode write setting metadata['files'] to a str re-keys over that one path."""
+    await backend.add_task(
+        project_root=project_root, title='Fix parser',
+        metadata=json.dumps({'files': ['a.py', 'b.py']}),
+    )
+    await backend.update_task(
+        '1', project_root=project_root,
+        metadata=json.dumps({'files': 'c.py'}),
+        metadata_mode='merge',
+    )
+    one = await backend.get_task('1', project_root=project_root)
+    assert one['candidate_key'] == compute_candidate_key('Fix parser', ['c.py'])
 
 
 @pytest.mark.asyncio
@@ -1851,6 +1889,7 @@ def test_stamp_audit_metadata_is_privileged_non_protocol_seam():
         'stamp_audit_metadata must NOT be part of TaskBackendProtocol — '
         'it is a privileged seam reachable only from TaskInterceptor.'
     )
+    assert hasattr(PrivilegedAuditWriter, 'stamp_audit_metadata')
 
 
 # ── set_status_and_stamp_audit: atomic status+audit writer (task 2649) ──
@@ -1869,7 +1908,7 @@ async def test_set_status_and_stamp_audit_persists_status_and_metadata_atomicall
         project_root=project_root, title='x',
         metadata=json.dumps({'memory_hints': {'entities': ['A'], 'queries': ['q1']}}),
     )
-    await backend.set_task_status('1', 'done', project_root=project_root)
+    await backend.set_task_status('1', 'done', project_root=project_root, actor=ActorClass.HUMAN)
     await backend.stamp_audit_metadata(
         '1', project_root,
         {'done_provenance': {'kind': kind, 'commit': 'abc123'}},
@@ -1881,7 +1920,7 @@ async def test_set_status_and_stamp_audit_persists_status_and_metadata_atomicall
             'reopen_reason': 'regression found',
             'reopen_from': 'done',
             'reopen_at': '2026-07-09T00:00:00+00:00',
-        },
+        }, actor=ActorClass.HUMAN, reopen_reason='regression found',
     )
 
     assert result['tasks'] == [{
@@ -1949,7 +1988,7 @@ async def test_set_task_status_reports_explicit_error_when_write_not_persisted(t
     await suppressed.start()
     try:
         await suppressed.add_task(project_root=project_root, title='x')
-        result = await suppressed.set_task_status('1', 'done', project_root=project_root)
+        result = await suppressed.set_task_status('1', 'done', project_root=project_root, actor=ActorClass.HUMAN)
         task = await suppressed.get_task('1', project_root=project_root)
     finally:
         await suppressed.close()
@@ -1974,7 +2013,7 @@ async def test_set_task_status_routes_through_write_status_and_verify(tmp_path):
     await spy.start()
     try:
         await spy.add_task(project_root=project_root, title='x')
-        result = await spy.set_task_status('1', 'done', project_root=project_root)
+        result = await spy.set_task_status('1', 'done', project_root=project_root, actor=ActorClass.HUMAN)
         task = await spy.get_task('1', project_root=project_root)
     finally:
         await spy.close()
@@ -2002,7 +2041,7 @@ async def test_set_status_and_stamp_audit_reports_explicit_error_when_write_not_
     setup = SqliteTaskBackend(TaskmasterConfig(project_root=project_root))
     await setup.start()
     await setup.add_task(project_root=project_root, title='x')
-    await setup.set_task_status('1', 'done', project_root=project_root)
+    await setup.set_task_status('1', 'done', project_root=project_root, actor=ActorClass.HUMAN)
     await setup.close()
 
     suppressed = _RowUpdateSuppressedBackend(TaskmasterConfig(project_root=project_root))
@@ -2014,7 +2053,7 @@ async def test_set_status_and_stamp_audit_reports_explicit_error_when_write_not_
                 'reopen_reason': 'regression found',
                 'reopen_from': 'done',
                 'reopen_at': '2026-07-09T00:00:00+00:00',
-            },
+            }, actor=ActorClass.HUMAN, reopen_reason='regression found',
         )
         task = await suppressed.get_task('1', project_root=project_root)
     finally:
@@ -2049,7 +2088,7 @@ async def test_set_status_and_stamp_audit_routes_through_write_status_and_verify
     setup = SqliteTaskBackend(TaskmasterConfig(project_root=project_root))
     await setup.start()
     await setup.add_task(project_root=project_root, title='x')
-    await setup.set_task_status('1', 'done', project_root=project_root)
+    await setup.set_task_status('1', 'done', project_root=project_root, actor=ActorClass.HUMAN)
     await setup.close()
 
     spy = _WriteStatusSeamSpyBackend(TaskmasterConfig(project_root=project_root))
@@ -2060,7 +2099,7 @@ async def test_set_status_and_stamp_audit_routes_through_write_status_and_verify
             audit_fields={
                 'reopen_reason': 'regression found',
                 'reopen_from': 'done',
-            },
+            }, actor=ActorClass.HUMAN,
         )
     finally:
         await spy.close()
@@ -2081,7 +2120,7 @@ async def test_set_status_and_stamp_audit_routes_through_write_status_and_verify
 async def test_set_task_status_newstatus_is_grounded_in_readback(backend, project_root):
     """Happy-path: newStatus reflects an actual read-back, not a fabricated echo."""
     await backend.add_task(project_root=project_root, title='x')
-    result = await backend.set_task_status('1', 'done', project_root=project_root)
+    result = await backend.set_task_status('1', 'done', project_root=project_root, actor=ActorClass.HUMAN)
     task = await backend.get_task('1', project_root=project_root)
     assert result['tasks'][0]['newStatus'] == task['status'] == 'done'
 
@@ -2157,7 +2196,7 @@ async def test_update_task_memory_hints_union(backend, project_root):
     await backend.update_task(
         '1', project_root=project_root,
         metadata=json.dumps({'memory_hints': {'entities': ['B'], 'queries': ['q2']}}),
-        append=True,
+        metadata_mode='additive',
     )
     task = await backend.get_task('1', project_root=project_root)
     hints = task['metadata']['memory_hints']
@@ -2186,7 +2225,7 @@ async def test_update_task_preserves_sibling_keys_during_memory_hints_append(bac
     await backend.update_task(
         '1', project_root=project_root,
         metadata=json.dumps({'memory_hints': {'entities': ['E1'], 'queries': ['q1']}}),
-        append=True,
+        metadata_mode='additive',
     )
     task = await backend.get_task('1', project_root=project_root)
     assert task['metadata'] == {
@@ -2298,7 +2337,7 @@ async def test_update_task_legacy_list_hints_coerce_under_append_true(backend, p
     await backend.update_task(
         '1', project_root=project_root,
         metadata=json.dumps({'memory_hints': {'entities': ['E2'], 'queries': ['q2']}}),
-        append=True,
+        metadata_mode='additive',
     )
     task = await backend.get_task('1', project_root=project_root)
     assert task['metadata']['memory_hints'] == {
@@ -2333,7 +2372,7 @@ async def test_update_task_legacy_hints_migration_preserves_sibling_metadata(bac
     await backend.update_task(
         '1', project_root=project_root,
         metadata=json.dumps({'memory_hints': {'entities': ['E2'], 'queries': ['q2']}}),
-        append=True,
+        metadata_mode='additive',
     )
     task = await backend.get_task('1', project_root=project_root)
     assert task['metadata'] == {
@@ -2360,18 +2399,15 @@ async def test_update_task_legacy_hints_migration_preserves_sibling_metadata(bac
 # RED is localized to these tests rather than failing module collection.
 
 
-def test_reserved_metadata_control_keys_names_append_and_metadata_mode():
-    """`_RESERVED_METADATA_CONTROL_KEYS` names at least the two update_task call-flags.
+def test_reserved_metadata_control_keys_names_every_update_task_call_flag():
+    """`_RESERVED_METADATA_CONTROL_KEYS` is the retired flag plus the two write axes.
 
-    Membership, not exact-equality: the behavioral tests below already
-    exercise 'append' and 'metadata_mode' end-to-end, so this only guards
-    against accidentally dropping one of them from the set. Pinning the
-    whole frozenset would force an edit here every time a legitimate third
-    reserved key is added, without adding failure-mode coverage.
+    A call-flag name is the class of key the Stage-2 LLM once leaked into
+    metadata (task 2682), so each one is stripped from an incoming payload.
     """
     from fused_memory.backends.sqlite_task_backend import _RESERVED_METADATA_CONTROL_KEYS
 
-    assert {'append', 'metadata_mode'} <= _RESERVED_METADATA_CONTROL_KEYS
+    assert frozenset({'append', 'metadata_mode', 'text_mode'}) == _RESERVED_METADATA_CONTROL_KEYS
 
 
 def test_drop_reserved_control_keys_removes_append_and_metadata_mode():
@@ -2448,7 +2484,7 @@ async def test_update_task_never_persists_reserved_control_keys(backend, project
             'append': True,
             'metadata_mode': 'additive',
         }),
-        append=True,
+        metadata_mode='additive',
     )
     task = await backend.get_task('1', project_root=project_root)
     metadata = task['metadata']
@@ -2456,6 +2492,25 @@ async def test_update_task_never_persists_reserved_control_keys(backend, project
     assert 'metadata_mode' not in metadata
     assert metadata['source'] == 'x'
     assert metadata['memory_hints'] == {'entities': ['A', 'B'], 'queries': ['q1', 'q2']}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('flag', ['append', 'metadata_mode', 'text_mode'])
+async def test_update_task_never_stores_a_call_flag_sent_inside_metadata(
+    backend, project_root, flag,
+):
+    """Each update_task call flag, the retired one and both write axes, is dropped from the stored blob (task 2682)."""
+    await backend.add_task(project_root=project_root, title='t', metadata=json.dumps({'source': 'x'}))
+
+    await backend.update_task(
+        '1', project_root=project_root,
+        metadata=json.dumps({flag: 'append', 'k': 1}), metadata_mode='merge',
+    )
+
+    metadata = (await backend.get_task('1', project_root=project_root))['metadata']
+    assert metadata['k'] == 1
+    assert metadata['source'] == 'x'
+    assert flag not in metadata
 
 
 @pytest.mark.asyncio
@@ -2843,7 +2898,7 @@ async def test_add_dependency_refuses_a_cycle_through_a_done_task(backend, proje
     await _add_tasks(backend, project_root, 3)
     await backend.add_dependency('1', '2', project_root=project_root)
     await backend.add_dependency('2', '3', project_root=project_root)
-    await backend.set_task_status('2', 'done', project_root=project_root)
+    await backend.set_task_status('2', 'done', project_root=project_root, actor=ActorClass.HUMAN)
 
     with pytest.raises(DependencyCycle) as caught:
         await backend.add_dependency('3', '1', project_root=project_root)
@@ -2933,7 +2988,7 @@ async def test_qualified_dep_preserves_sibling_metadata(backend, project_root):
     """Qualified add_dependency preserves other metadata keys (e.g. memory_hints)."""
     import json as _json
     await backend.add_task(project_root=project_root, title='a')
-    await backend.update_task('1', project_root, metadata=_json.dumps({'sibling_key': 'preserved'}))
+    await backend.update_task('1', project_root, metadata=_json.dumps({'sibling_key': 'preserved'}), metadata_mode='merge')
     await backend.add_dependency('1', 'dark_factory:13', project_root=project_root)
 
     task = await backend.get_task('1', project_root)
@@ -3038,7 +3093,7 @@ async def test_qualified_remove_dep_removes_one_leaves_other(backend, project_ro
     await backend.add_dependency('1', 'reify:7', project_root=project_root)
     # Also set a sibling key to verify it survives.
     sibling_meta = _json.dumps({'extra': 'keep'})
-    await backend.update_task('1', project_root, metadata=sibling_meta, append=True)
+    await backend.update_task('1', project_root, metadata=sibling_meta, metadata_mode='additive')
 
     await backend.remove_dependency('1', 'dark_factory:13', project_root=project_root)
 
@@ -4737,8 +4792,8 @@ async def test_v3_to_v4_midloop_heal_failure_leaves_no_partial_heal_on_cached_co
     ])
     # Corrupt id=3's blob directly rather than widening the shared seeding
     # helper. Files must stay empty on every row (see module docstring on
-    # _make_v3_db_with_dup_groups / plan rationale): _files_for_key falls
-    # back to [] on a malformed blob, so the corrupt row only recomputes to
+    # _make_v3_db_with_dup_groups / plan rationale): declared_files reads
+    # () from a malformed blob, so the corrupt row only recomputes to
     # the group's stored candidate_key -- and stays classified `heal` rather
     # than `title_divergent` -- when that key was itself computed from an
     # empty files list.
@@ -5064,7 +5119,7 @@ async def test_reaudit_candidate_key_index_builds_on_live_connection_without_res
 
         # Operator resolves the residual on the SAME live backend -- no
         # reopen/restart anywhere in this test.
-        await b.set_task_status('2', 'cancelled', project_root=project_root)
+        await b.set_task_status('2', 'cancelled', project_root=project_root, actor=ActorClass.HUMAN)
 
         result = await b.reaudit_candidate_key_index(project_root)
         assert result['index_built'] is True, result
@@ -5269,7 +5324,7 @@ async def test_update_task_dedup_guard_rejects_recompute_collision_when_index_ab
                 task_id='4',
                 project_root=project_root,
                 title='Task A',
-                metadata=json.dumps({'files': ['a.py']}),
+                metadata=json.dumps({'files': ['a.py']}), metadata_mode='merge',
             )
         exc = exc_info.value
         assert exc.existing_id == 3, f'Expected the collision to name survivor id=3; got {exc.existing_id!r}'
@@ -5345,7 +5400,7 @@ async def test_add_task_cancelled_row_allows_refile(backend, project_root):
         title='Fix parser',
         metadata=json.dumps({'files': ['a.py', 'b.py']}),
     )
-    await backend.set_task_status(first['id'], 'cancelled', project_root=project_root)
+    await backend.set_task_status(first['id'], 'cancelled', project_root=project_root, actor=ActorClass.HUMAN)
 
     second = await backend.add_task(
         project_root=project_root,
@@ -5378,7 +5433,7 @@ async def test_set_task_status_uncancel_collision_raises_duplicate_candidate_key
         title='Fix parser',
         metadata=json.dumps({'files': ['a.py', 'b.py']}),
     )
-    await backend.set_task_status(first['id'], 'cancelled', project_root=project_root)
+    await backend.set_task_status(first['id'], 'cancelled', project_root=project_root, actor=ActorClass.HUMAN)
     # BT-A5 refile: succeeds because the partial index excludes cancelled rows.
     second = await backend.add_task(
         project_root=project_root,
@@ -5388,7 +5443,10 @@ async def test_set_task_status_uncancel_collision_raises_duplicate_candidate_key
     assert second['id'] == '2'
 
     with pytest.raises(DuplicateCandidateKeyError) as exc_info:
-        await backend.set_task_status(first['id'], 'pending', project_root=project_root)
+        await backend.set_task_status(
+            first['id'], 'pending', project_root=project_root,
+            actor=ActorClass.HUMAN, reopen_reason='un-cancel collision',
+        )
 
     exc = exc_info.value
     assert exc.existing_id == 2, (
@@ -5430,7 +5488,7 @@ async def test_update_task_recompute_collision_raises_duplicate_candidate_key_er
             other['id'],
             project_root=project_root,
             title='fix  parser',
-            metadata=json.dumps({'files': ['b.py', 'a.py']}),
+            metadata=json.dumps({'files': ['b.py', 'a.py']}), metadata_mode='merge',
         )
 
     exc = exc_info.value
@@ -5598,7 +5656,7 @@ async def test_set_status_cancellation_leaves_connection_clean(
     try:
         with pytest.raises(asyncio.TimeoutError):
             await asyncio.wait_for(
-                backend.set_task_status('1', 'in-progress', project_root),
+                backend.set_task_status('1', 'in-progress', project_root, actor=ActorClass.HUMAN),
                 timeout=0.001,
             )
     finally:
@@ -5606,7 +5664,7 @@ async def test_set_status_cancellation_leaves_connection_clean(
         await holder
 
     # Connection state must be clean: the next mutation succeeds.
-    res = await backend.set_task_status('1', 'done', project_root)
+    res = await backend.set_task_status('1', 'done', project_root, actor=ActorClass.HUMAN)
     assert res['tasks'][0]['newStatus'] == 'done'
     assert (await backend.get_task('1', project_root))['status'] == 'done'
 
@@ -5802,8 +5860,8 @@ async def _pin_write_connection_then_commit_out_of_band(backend, project_root) -
     # Seed two tasks and mark both 'done'.
     await backend.add_task(project_root=project_root, title='T1')  # id=1
     await backend.add_task(project_root=project_root, title='T2')  # id=2
-    await backend.set_task_status('1', 'done', project_root)
-    await backend.set_task_status('2', 'done', project_root)
+    await backend.set_task_status('1', 'done', project_root, actor=ActorClass.HUMAN)
+    await backend.set_task_status('2', 'done', project_root, actor=ActorClass.HUMAN)
 
     # Pin the cached WRITE connection's WAL read-snapshot by leaving a read
     # transaction open on it (materialize the snapshot via fetchall()).
@@ -5859,44 +5917,37 @@ async def test_get_statuses_fresh_sees_committed_write_despite_pinned_cached_sna
 
 
 @pytest.mark.asyncio
-async def test_get_statuses_fresh_returns_empty_when_db_file_missing(backend, project_root):
-    """get_statuses_fresh fails open to {} when the project's tasks.db file
-    has never been created — e.g. reconciliation runs for a project before
-    any task has ever been written for it. Must not raise; this pins the
-    ``if not db_path.exists(): return {}`` fast path documented on
-    get_statuses_fresh ("{} if the DB file does not exist yet...").
+async def test_get_statuses_fresh_raises_store_absent_when_db_file_missing(backend, project_root):
+    """A project whose tasks.db has never been created has no census to give:
+    get_statuses_fresh raises StatusCensusUnavailable('store_absent') rather
+    than answering an empty census, and it never creates the store.
     """
     assert not tasks_db(project_root).exists()
 
-    result = await backend.get_statuses_fresh(project_root)
+    with pytest.raises(StatusCensusUnavailable) as excinfo:
+        await backend.get_statuses_fresh(project_root)
 
-    assert result == {}
+    assert excinfo.value.cause == 'store_absent'
+    assert excinfo.value.project_root == project_root
+    assert excinfo.value.db_path == tasks_db(project_root)
+    assert not tasks_db(project_root).exists()
 
 
 @pytest.mark.asyncio
-async def test_get_statuses_fresh_returns_empty_when_connection_open_raises(
-    backend, project_root, monkeypatch,
-):
-    """get_statuses_fresh fails open to {} when opening its dedicated
-    short-lived connection raises for any reason (permission error, disk
-    I/O failure, corrupt file, ...) — not just when a read on an
-    already-open connection fails. Pins the ``except Exception: return {}``
-    branch that the reconciliation cycle relies on never raising through.
+async def test_get_statuses_fresh_raises_read_failed_on_a_corrupt_db_file(backend, project_root):
+    """A store file that does not read as SQLite raises
+    StatusCensusUnavailable('read_failed'), chained from the sqlite error,
+    rather than answering an empty census.
     """
-    from fused_memory.backends import sqlite_task_backend as _sb
+    db_path = tasks_db(project_root)
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    db_path.write_bytes(b'not a sqlite database' * 64)
 
-    # Seed via the real connect_daemon first so the DB file exists and we
-    # get past the "missing file" fast path exercised above.
-    await backend.add_task(project_root=project_root, title='T1')
+    with pytest.raises(StatusCensusUnavailable) as excinfo:
+        await backend.get_statuses_fresh(project_root)
 
-    def _boom(*_args, **_kwargs):
-        raise OSError('simulated connection-open failure')
-
-    monkeypatch.setattr(_sb, 'connect_daemon', _boom)
-
-    result = await backend.get_statuses_fresh(project_root)
-
-    assert result == {}
+    assert excinfo.value.cause == 'read_failed'
+    assert isinstance(excinfo.value.__cause__, sqlite3.DatabaseError)
 
 
 # ── get_statuses hot-path freshness (task 2455) ─────────────────────────
@@ -6095,8 +6146,8 @@ async def test_warm_cached_reader_sees_out_of_band_commit(
     await backend.add_task(project_root=cold_root, title='C1')  # warms only the write side
     await backend.add_task(project_root=project_root, title='T1')  # id=1
     await backend.add_task(project_root=project_root, title='T2')  # id=2
-    await backend.set_task_status('1', 'done', project_root)
-    await backend.set_task_status('2', 'done', project_root)
+    await backend.set_task_status('1', 'done', project_root, actor=ActorClass.HUMAN)
+    await backend.set_task_status('2', 'done', project_root, actor=ActorClass.HUMAN)
 
     assert await read(backend, project_root) == stale
 
@@ -6326,16 +6377,15 @@ async def test_get_statuses_raw_propagates_when_read_connection_open_raises(
     backend, project_root, monkeypatch,
 ):
     """get_statuses_raw (and get_statuses) must PROPAGATE an error raised
-    while opening the cached read connection — NOT fail open to ``{}`` the
-    way get_statuses_fresh does.
+    while opening the cached read connection — never fail open to ``{}``.
 
-    Contrasts with
-    ``test_get_statuses_fresh_returns_empty_when_connection_open_raises``:
-    get_statuses_fresh's fail-open-to-``{}`` behavior is safe for its
-    best-effort census caller, but get_statuses/get_statuses_raw feed the
-    scheduler dispatch gate and ``get_external_statuses``, which must see a
-    failure surface as an error rather than silently misreading ``{}`` as
-    "no tasks" (see get_statuses_raw's and _get_read_access's
+    Both status readers raise on a failed read: get_statuses_fresh as
+    ``StatusCensusUnavailable`` (see
+    ``test_get_statuses_fresh_raises_read_failed_on_a_corrupt_db_file``),
+    and get_statuses/get_statuses_raw with the underlying error. They feed
+    the scheduler dispatch gate and ``get_external_statuses``, which must
+    see a failure surface as an error rather than silently misreading
+    ``{}`` as "no tasks" (see get_statuses_raw's and _get_read_access's
     docstrings). Pins that _get_read_access's error surface survived
     task 2455's move of get_statuses_raw onto it — a future refactor of
     _get_read_access that accidentally swallowed a
@@ -6444,7 +6494,7 @@ async def test_update_task_refuses_to_clobber_corrupt_metadata(
         await backend.update_task(
             '1', project_root=project_root,
             metadata=json.dumps({'note': 'incoming'}),
-            append=True,
+            metadata_mode='additive',
         )
 
     # Exactly one deduped malformed-metadata WARNING must have been emitted.
@@ -6712,7 +6762,7 @@ async def test_malformed_metadata_warn_dedup_shared_across_read_and_write(
             await backend.update_task(
                 '1', project_root=project_root,
                 metadata=json.dumps({'x': 1}),
-                append=True,
+                metadata_mode='additive',
             )
 
     warn_records = [
@@ -6723,243 +6773,6 @@ async def test_malformed_metadata_warn_dedup_shared_across_read_and_write(
         f'Expected exactly 1 malformed-metadata WARNING (deduped across '
         f'read+write paths on same key); got {len(warn_records)}: '
         f'{[r.message for r in warn_records]}'
-    )
-
-
-# ── _resolve_metadata_mode (step-1 RED / step-2 GREEN) ──────────────────────
-
-
-@pytest.mark.parametrize(
-    'metadata_mode, append, expected',
-    [
-        # (a) explicit metadata_mode returned verbatim regardless of append
-        ('merge',    None,  'merge'),
-        ('additive', None,  'additive'),
-        ('replace',  None,  'replace'),
-        # (b) metadata_mode=None + append=True -> 'additive'
-        (None, True,  'additive'),
-        # NOTE: (None, False) is intentionally ABSENT — a bare append=False
-        # with no explicit metadata_mode now RAISES (task 2180 metadata-wipe
-        # guard); see test_resolve_metadata_mode_bare_append_false_raises.
-        # (d) metadata_mode=None + append=None -> 'merge' (new default)
-        (None, None,  'merge'),
-        # (f) explicit metadata_mode wins over conflicting append (distinct combos)
-        # NOTE: ('merge', True) is intentionally ABSENT — that pair used to
-        # resolve to 'merge' and SHALLOW-clobber nested metadata (the task-3581 /
-        # DF-3260 memory_hints clobber); it now RAISES. See
-        # test_resolve_metadata_mode_merge_plus_append_true_raises.
-        ('additive', True,  'additive'),
-        ('additive', False, 'additive'),
-        ('replace',  True,  'replace'),
-    ],
-)
-def test_resolve_metadata_mode_mapping(metadata_mode, append, expected):
-    """_resolve_metadata_mode returns the correct mode for all precedence cases."""
-    result = _resolve_metadata_mode(metadata_mode, append)
-    assert result == expected, (
-        f'_resolve_metadata_mode({metadata_mode!r}, {append!r}) -> '
-        f'{result!r}, expected {expected!r}'
-    )
-
-
-def test_resolve_metadata_mode_invalid_raises():
-    """An invalid metadata_mode raises TaskmasterError(TASKMASTER_TOOL_ERROR)."""
-    with pytest.raises(TaskmasterError) as exc:
-        _resolve_metadata_mode('bogus', None)
-    assert exc.value.code == 'TASKMASTER_TOOL_ERROR', (
-        f'Expected TASKMASTER_TOOL_ERROR; got {exc.value.code!r}'
-    )
-
-
-def test_resolve_metadata_mode_bare_append_false_raises():
-    """A bare append=False (no explicit metadata_mode, metadata present) is
-    REJECTED — the task-2180 metadata-wipe guard. It must raise
-    TaskmasterError(TASKMASTER_TOOL_ERROR) rather than silently resolve to the
-    old destructive 'replace' default that wiped a live task's whole blob."""
-    with pytest.raises(TaskmasterError) as exc:
-        _resolve_metadata_mode(None, False)  # metadata_present defaults True
-    assert exc.value.code == 'TASKMASTER_TOOL_ERROR', (
-        f'Expected TASKMASTER_TOOL_ERROR; got {exc.value.code!r}'
-    )
-    msg = exc.value.message
-    assert "metadata_mode='replace'" in msg, (
-        f"message must instruct the metadata_mode='replace' co-signal; got: {msg!r}"
-    )
-    # NB: intentionally do NOT assert on the '2180' incident number. That tag is
-    # cosmetic prose, not part of the actionable contract — the load-bearing
-    # requirement is that the message points the caller at the metadata_mode=
-    # 'replace' escape hatch (asserted above). Incident traceability lives in the
-    # source error message and the _resolve_metadata_mode docstring, not here, so
-    # a future reword that keeps the guidance but drops the tag won't break this.
-
-
-def test_resolve_metadata_mode_merge_plus_append_true_raises():
-    """metadata_mode='merge' alongside append=True is a CONTRADICTION and is
-    REJECTED (task 3581). ``append=True`` means exactly one thing — 'additive',
-    the recursive union merge — while 'merge' is shallow last-write-wins, so the
-    pair asks for two incompatible resolutions of the same write. It used to
-    resolve silently to 'merge', shallow-clobbering nested metadata: the whole
-    ``memory_hints`` key (with its authored ``entities``/``queries``) was
-    overwritten wholesale by the incoming stub — the DF-3260 clobber."""
-    with pytest.raises(TaskmasterError) as exc:
-        _resolve_metadata_mode('merge', True)  # metadata_present defaults True
-    assert exc.value.code == 'TASKMASTER_TOOL_ERROR', (
-        f'Expected TASKMASTER_TOOL_ERROR; got {exc.value.code!r}'
-    )
-    msg = exc.value.message
-    assert 'additive' in msg, (
-        f"message must point the caller at the 'additive' escape hatch; got: {msg!r}"
-    )
-    # NB: as with the task-2180 guard above, deliberately do NOT assert on the
-    # incident number or the full prose. The load-bearing contract is that the
-    # caller is told about the actionable 'additive' resolution; traceability
-    # lives in the source message and the _resolve_metadata_mode docstring.
-
-
-def test_resolve_metadata_mode_merge_plus_append_true_no_metadata_ok():
-    """metadata_mode='merge' + append=True with metadata_present=False (a
-    details-only write, no metadata) is NOT rejected — the task-3581 guard is
-    scoped to metadata-present writes exactly like the task-2180 one. With no
-    metadata there is nothing to clobber and ``append`` is independently driving
-    the details-append path, so the pair is not contradictory. Returns 'merge'
-    (unused by the caller since no metadata is written)."""
-    assert _resolve_metadata_mode('merge', True, metadata_present=False) == 'merge'
-
-
-def test_resolve_metadata_mode_append_false_cosignal_replace():
-    """An explicit metadata_mode='replace' co-signal alongside append=False is
-    honored (still resolves to 'replace') — the sanctioned way to confirm a
-    whole-blob overwrite. Explicit metadata_mode wins unconditionally."""
-    assert _resolve_metadata_mode('replace', False) == 'replace'
-
-
-def test_resolve_metadata_mode_append_false_no_metadata_ok():
-    """append=False with metadata_present=False (a details-only write, no
-    metadata) is NOT rejected — the guard is scoped to metadata-present writes
-    so the details/prompt-append path is unaffected. Returns 'replace' (unused
-    by the caller since no metadata is written)."""
-    assert _resolve_metadata_mode(None, False, metadata_present=False) == 'replace'
-
-
-# ── _reject_append_on_replace_only_fields (task 4039) ──────────────────────
-#
-# The pure-function twin of _resolve_metadata_mode's guards, for the three
-# text columns that can only ever REPLACE. See the guard's docstring for the
-# defect (append=True silently overwrote description instead of appending).
-
-
-def test_replace_only_fields_pinned():
-    """The covered field set is pinned so adding a fourth replace-only column
-    is a DELIBERATE act, not an accident. ``dependencies`` is also
-    replace-only and is deliberately NOT covered (design decision 3): a
-    dependency list is short, structurally visible in ``get_task`` and cheap
-    to re-derive, unlike the multi-KB authored prose the recorded repros
-    destroyed."""
-    assert _REPLACE_ONLY_FIELDS == ('title', 'description', 'priority'), (
-        f'unexpected replace-only field set: {_REPLACE_ONLY_FIELDS!r}'
-    )
-
-
-@pytest.mark.parametrize(
-    'field, value',
-    [
-        ('description', 'x'),
-        ('title', 'x'),
-        ('priority', 'high'),
-    ],
-)
-def test_reject_append_on_replace_only_fields_raises_per_field(field, value):
-    """append=True with any single replace-only field raises, and the message
-    names that field so the caller knows which one to fix."""
-    with pytest.raises(AppendUnsupportedFieldError) as exc:
-        _reject_append_on_replace_only_fields(True, **{field: value})
-    assert field in str(exc.value), (
-        f'message must name the offending field {field!r}; got: {exc.value!s}'
-    )
-
-
-def test_reject_append_on_replace_only_fields_names_all_offenders_in_order():
-    """A call carrying several offenders raises ONCE and names them all, in
-    _REPLACE_ONLY_FIELDS order — deterministic, not set-iteration order."""
-    with pytest.raises(AppendUnsupportedFieldError) as exc:
-        _reject_append_on_replace_only_fields(True, description='d', title='t')
-    assert exc.value.fields == ('title', 'description'), (
-        f'offending fields must be in _REPLACE_ONLY_FIELDS order; '
-        f'got {exc.value.fields!r}'
-    )
-    msg = str(exc.value)
-    assert 'title' in msg and 'description' in msg, (
-        f'message must name BOTH offending fields; got: {msg!r}'
-    )
-    assert msg.index('title') < msg.index('description'), (
-        f'message must list offenders in _REPLACE_ONLY_FIELDS order; got: {msg!r}'
-    )
-
-
-def test_reject_append_on_replace_only_fields_typed_error_contract():
-    """The raised error keeps the TaskmasterError/TASKMASTER_TOOL_ERROR shape so
-    every existing ``except TaskmasterError`` site and ``err.code ==
-    'TASKMASTER_TOOL_ERROR'`` branch keeps working unchanged; the subclass
-    exists for isinstance discrimination and a specific wire ``error_type``.
-    Also carries the offending field names and the task id for callers that
-    want to branch structurally rather than on prose."""
-    with pytest.raises(AppendUnsupportedFieldError) as exc:
-        _reject_append_on_replace_only_fields(True, description='x', task_id='7')
-    assert isinstance(exc.value, TaskmasterError), (
-        f'must subclass TaskmasterError; mro={type(exc.value).__mro__}'
-    )
-    assert exc.value.code == 'TASKMASTER_TOOL_ERROR', (
-        f'Expected TASKMASTER_TOOL_ERROR; got {exc.value.code!r}'
-    )
-    assert exc.value.fields == ('description',), (
-        f'Expected fields == (description,); got {exc.value.fields!r}'
-    )
-    assert exc.value.task_id == '7', (
-        f'Expected task_id == "7"; got {exc.value.task_id!r}'
-    )
-
-
-@pytest.mark.parametrize(
-    'append, kwargs',
-    [
-        # append=True but none of the three replace-only fields — a
-        # details-only or metadata-only write, which is exactly what append
-        # is FOR. Inert.
-        (True,  {}),
-        (True,  {'title': None, 'description': None, 'priority': None}),
-        # append is not the sanctioned True: replace-only fields are honored
-        # as plain overwrites, exactly as before this guard existed.
-        (False, {'description': 'x'}),
-        (None,  {'description': 'x'}),
-        (None,  {'title': 't', 'description': 'd', 'priority': 'high'}),
-        (False, {'title': 't', 'description': 'd', 'priority': 'high'}),
-    ],
-)
-def test_reject_append_on_replace_only_fields_inert_cases(append, kwargs):
-    """The guard is inert for every combination that is not the trap — it must
-    not broaden into a general validator."""
-    assert _reject_append_on_replace_only_fields(append, **kwargs) is None, (
-        f'guard must be inert for append={append!r}, {kwargs!r}'
-    )
-
-
-def test_reject_append_on_replace_only_fields_keys_on_identity_not_truthiness():
-    """``append`` is checked with ``is True``, not truthiness — the same
-    identity check _resolve_metadata_mode's merge+append carve-out uses. A
-    truthy non-bool (e.g. ``1``) is not the sanctioned flag value and does not
-    trip the guard, keeping the two sibling guards on this method consistent
-    about what counts as append=True.
-
-    This pins a cell that is KNOWINGLY left to the details/prompt path (which
-    does key on truthiness), not an oversight, and it is only reachable from
-    an in-process caller that bypasses the wire annotation — the reasoning and
-    the coercion measurement live with the guard itself,
-    sqlite_task_backend.py::_reject_append_on_replace_only_fields."""
-    assert _reject_append_on_replace_only_fields(
-        1,  # pyright: ignore[reportArgumentType] - off-type BY DESIGN, see docstring
-        description='x',
-    ) is None, (
-        'guard must key on `append is True`, not truthiness'
     )
 
 
@@ -7059,7 +6872,7 @@ async def test_update_task_default_merge_regression_4271(backend, project_root):
     )
     await backend.update_task(
         '1', project_root=project_root,
-        metadata=json.dumps({'files': ['src/a.py']}),
+        metadata=json.dumps({'files': ['src/a.py']}), metadata_mode='merge',
     )
     task = await backend.get_task('1', project_root=project_root)
     meta = task['metadata']
@@ -7079,7 +6892,7 @@ async def test_update_task_default_merge_updates_existing_scalar(backend, projec
     )
     await backend.update_task(
         '1', project_root=project_root,
-        metadata=json.dumps({'branch_base_sha': 'bbb'}),
+        metadata=json.dumps({'branch_base_sha': 'bbb'}), metadata_mode='merge',
     )
     task = await backend.get_task('1', project_root=project_root)
     meta = task['metadata']
@@ -7126,56 +6939,11 @@ async def test_update_task_metadata_mode_replace_overwrites(backend, project_roo
     assert meta['files'] == ['f.py']
 
 
-@pytest.mark.asyncio
-async def test_update_task_legacy_append_true_additive(backend, project_root):
-    """Legacy append=True -> additive union (shim end-to-end)."""
-    await backend.add_task(
-        project_root=project_root, title='t',
-        metadata=json.dumps({'items': [1]}),
-    )
-    await backend.update_task(
-        '1', project_root=project_root,
-        metadata=json.dumps({'items': [2]}),
-        append=True,
-    )
-    task = await backend.get_task('1', project_root=project_root)
-    assert task['metadata']['items'] == [1, 2], (
-        f'legacy append=True should additive-union: {task["metadata"]}'
-    )
-
-
-@pytest.mark.asyncio
-async def test_update_task_bare_append_false_rejected_preserves_blob(backend, project_root):
-    """A bare append=False metadata write (no metadata_mode) is REJECTED and
-    the stored blob is left intact — the task-2180 metadata-wipe guard,
-    end-to-end through the backend. The raise fires before the DB txn, so the
-    original metadata is never touched (no wipe, and the rejected write's
-    ``files`` key never lands)."""
-    await backend.add_task(
-        project_root=project_root, title='t',
-        metadata=json.dumps({'_causation_id': 'keep', 'extra': 'keep2'}),
-    )
-    with pytest.raises(TaskmasterError) as exc:
-        await backend.update_task(
-            '1', project_root=project_root,
-            metadata=json.dumps({'files': ['f.py']}),
-            append=False,
-        )
-    assert exc.value.code == 'TASKMASTER_TOOL_ERROR', (
-        f'Expected TASKMASTER_TOOL_ERROR; got {exc.value.code!r}'
-    )
-    task = await backend.get_task('1', project_root=project_root)
-    meta = task['metadata']
-    assert meta.get('_causation_id') == 'keep', f'original blob wiped: {meta}'
-    assert meta.get('extra') == 'keep2', f'original blob wiped: {meta}'
-    assert 'files' not in meta, f'rejected write must not land: {meta}'
-
-
-# ── update_task append-on-replace-only-fields, end-to-end (task 4039) ──────
+# ── update_task write axes: metadata_mode and text_mode (task 9180) ───────
 #
-# The headline defect: update_task(description=…, append=True) silently
-# OVERWROTE the description instead of appending. Tests 1-5 pin the
-# rejection; the fence below them pins everything the guard must NOT touch.
+# One check, shared.task_metadata_wire::write_modes, resolves both axes; the
+# replace-only text floor (task 4039) precedes it and the fieldless refusal
+# follows it.
 
 _ORIGINAL_DESCRIPTION = (
     'ORIGINAL defect report. ' * 40
@@ -7185,190 +6953,181 @@ _ORIGINAL_DESCRIPTION = (
 
 
 @pytest.mark.asyncio
-async def test_update_task_description_append_true_rejected_preserves_description(
+async def test_update_task_metadata_without_a_mode_is_refused_and_writes_nothing(
     backend, project_root,
 ):
-    """The headline task-4039 repro: an append=True description write is
-    REJECTED and the stored description is left byte-identical. The raise
-    fires before the DB txn, so the original is never touched and the
-    rejected addendum never lands."""
+    """Boundary row 1, backend half: the old omitted-mode default is gone."""
     await backend.add_task(
-        project_root=project_root, title='t', description=_ORIGINAL_DESCRIPTION,
+        project_root=project_root, title='t', metadata=json.dumps({'k': 'old'}),
     )
-    addendum = '\n\n--- PRD ADOPTION ---\nthis was meant to be appended'
-    with pytest.raises(AppendUnsupportedFieldError) as exc:
+    before = await backend.get_task('1', project_root=project_root)
+
+    with pytest.raises(WriteModeError) as exc:
         await backend.update_task(
-            '1', project_root=project_root, description=addendum, append=True,
+            '1', project_root=project_root, metadata=json.dumps({'k': 'new'}),
         )
-    assert exc.value.code == 'TASKMASTER_TOOL_ERROR', (
-        f'Expected TASKMASTER_TOOL_ERROR; got {exc.value.code!r}'
-    )
-    assert 'description' in str(exc.value), (
-        f'message must name the offending field; got: {exc.value!s}'
-    )
-    task = await backend.get_task('1', project_root=project_root)
-    assert task['description'] == _ORIGINAL_DESCRIPTION, (
-        f'original description must survive verbatim; got: '
-        f'{task["description"]!r}'
-    )
-    assert 'PRD ADOPTION' not in task['description'], (
-        f'rejected write must not land: {task["description"]!r}'
-    )
+
+    assert exc.value.code == 'metadata_mode_required'
+    assert await backend.get_task('1', project_root=project_root) == before
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    'field, original, incoming',
-    [
-        ('title', 'ORIGINAL TITLE', 'x-new'),
-        ('priority', 'high', 'low'),
-    ],
-)
-async def test_update_task_title_and_priority_append_true_rejected(
-    backend, project_root, field, original, incoming,
+async def test_update_task_mode_without_metadata_outranks_the_fieldless_refusal(
+    backend, project_root,
 ):
-    """title and priority share description's unconditional-overwrite
-    treatment, so they are covered in the same pass — rejected, and the
-    seeded original survives."""
-    await backend.add_task(
-        project_root=project_root,
-        title=original if field == 'title' else 't',
-        priority=original if field == 'priority' else 'medium',
-    )
-    with pytest.raises(AppendUnsupportedFieldError) as exc:
-        await backend.update_task(
-            '1', project_root=project_root, append=True, **{field: incoming},
-        )
-    assert field in str(exc.value), (
-        f'message must name {field!r}; got: {exc.value!s}'
-    )
-    task = await backend.get_task('1', project_root=project_root)
-    assert task[field] == original, (
-        f'{field} must be unchanged after the rejection; got {task[field]!r}'
-    )
+    await backend.add_task(project_root=project_root, title='t')
+
+    with pytest.raises(WriteModeError) as exc:
+        await backend.update_task('1', project_root=project_root, metadata_mode='merge')
+
+    assert exc.value.code == 'metadata_mode_without_metadata'
 
 
 @pytest.mark.asyncio
-async def test_update_task_append_rejection_names_all_offending_fields(
-    backend, project_root,
-):
-    """One call carrying several offenders raises ONCE and reports them all,
-    so the caller fixes every field in a single round-trip."""
-    await backend.add_task(
-        project_root=project_root, title='ORIGINAL TITLE',
-        description=_ORIGINAL_DESCRIPTION,
-    )
-    with pytest.raises(AppendUnsupportedFieldError) as exc:
+@pytest.mark.parametrize(('kwargs', 'code'), [
+    ({'metadata': '{"k": 1}', 'metadata_mode': 'bogus'}, 'invalid_metadata_mode'),
+    ({'metadata_mode': 'bogus'}, 'invalid_metadata_mode'),
+    ({'details': 'x', 'text_mode': 'bogus'}, 'invalid_text_mode'),
+    ({'title': 'x', 'text_mode': 'bogus'}, 'invalid_text_mode'),
+], ids=['metadata-mode-with-metadata', 'metadata-mode-alone', 'text-mode-with-details', 'text-mode-with-title'])
+async def test_update_task_invalid_mode_value_raises_its_code(backend, project_root, kwargs, code):
+    await backend.add_task(project_root=project_root, title='t')
+    before = await backend.get_task('1', project_root=project_root)
+
+    with pytest.raises(WriteModeError) as exc:
+        await backend.update_task('1', project_root=project_root, **kwargs)
+
+    assert exc.value.code == code
+    assert await backend.get_task('1', project_root=project_root) == before
+
+
+@pytest.mark.asyncio
+async def test_update_task_text_append_without_text_is_refused(backend, project_root):
+    await backend.add_task(project_root=project_root, title='t')
+
+    with pytest.raises(WriteModeError) as exc:
         await backend.update_task(
             '1', project_root=project_root,
-            description='addendum', title='new title', append=True,
+            metadata=json.dumps({'k': 1}), metadata_mode='merge', text_mode='append',
         )
-    assert exc.value.fields == ('title', 'description'), (
-        f'Expected offenders in _REPLACE_ONLY_FIELDS order; '
-        f'got {exc.value.fields!r}'
+
+    assert exc.value.code == 'text_mode_without_text'
+
+
+_HINTED_ROW = {
+    'memory_hints': {'entities': ['A'], 'queries': ['q-old']},
+    'files': ['a.py'],
+}
+_INCOMING_HINTS = {'memory_hints': {'queries': ['q-new']}}
+
+
+@pytest.mark.asyncio
+async def test_update_task_text_append_and_merge_ride_one_call(backend, project_root):
+    """Boundary row 3: the axes are independent. details concatenates once
+    and memory_hints merges shallowly (the incoming key replaces)."""
+    await backend.add_task(
+        project_root=project_root, title='t', details='body',
+        metadata=json.dumps(_HINTED_ROW),
     )
-    msg = str(exc.value)
-    assert 'title' in msg and 'description' in msg, (
-        f'message must name both offenders; got: {msg!r}'
+    await backend.update_task(
+        '1', project_root=project_root,
+        details='x', text_mode='append',
+        metadata=json.dumps(_INCOMING_HINTS), metadata_mode='merge',
     )
     task = await backend.get_task('1', project_root=project_root)
-    assert task['title'] == 'ORIGINAL TITLE', f'title clobbered: {task["title"]!r}'
-    assert task['description'] == _ORIGINAL_DESCRIPTION, (
-        f'description clobbered: {task["description"]!r}'
-    )
+
+    assert task['details'] == 'body\n\nx'
+    assert task['metadata']['memory_hints'] == {'queries': ['q-new']}
+    assert task['metadata']['files'] == ['a.py']
 
 
 @pytest.mark.asyncio
-async def test_update_task_append_rejection_precedes_existence_check(
-    backend, project_root,
-):
-    """The guard runs BEFORE the task SELECT, so the rejection beats
-    'No tasks found' — mirroring the status write-authority floor and its
-    test_update_task_status_rejection_precedes_existence_check. This is what
-    makes the guard a pure pre-connection floor rather than a row-aware
-    check."""
-    with pytest.raises(AppendUnsupportedFieldError) as exc:
-        await backend.update_task(
-            '99999', project_root=project_root, description='x', append=True,
-        )
-    assert exc.value.code == 'TASKMASTER_TOOL_ERROR'
-    assert 'No tasks found' not in str(exc.value), (
-        f'append rejection must precede the existence check; got: {exc.value!s}'
+async def test_update_task_text_append_and_additive_ride_one_call(backend, project_root):
+    await backend.add_task(
+        project_root=project_root, title='t', details='body',
+        metadata=json.dumps(_HINTED_ROW),
     )
-    assert not isinstance(exc.value, TaskNotFoundError), (
-        f'Expected AppendUnsupportedFieldError, not a not-found error: '
-        f'{type(exc.value).__name__}'
+    await backend.update_task(
+        '1', project_root=project_root,
+        details='x', text_mode='append',
+        metadata=json.dumps(_INCOMING_HINTS), metadata_mode='additive',
     )
+    task = await backend.get_task('1', project_root=project_root)
+
+    assert task['details'] == 'body\n\nx'
+    assert task['metadata']['memory_hints'] == {'entities': ['A'], 'queries': ['q-old', 'q-new']}
 
 
 @pytest.mark.asyncio
-async def test_update_task_append_rejection_precedes_metadata_mode_resolution(
-    backend, project_root,
+async def test_update_task_prompt_appends_as_details_does(backend, project_root):
+    """OQ-4: prompt is details' alias and appends the same way."""
+    await backend.add_task(project_root=project_root, title='t', details='body')
+    await backend.update_task('1', project_root=project_root, prompt='x', text_mode='append')
+
+    assert (await backend.get_task('1', project_root=project_root))['details'] == 'body\n\nx'
+
+
+@pytest.mark.asyncio
+async def test_update_task_details_wins_over_prompt(backend, project_root):
+    await backend.add_task(project_root=project_root, title='t', details='body')
+    await backend.update_task(
+        '1', project_root=project_root, details='d', prompt='p', text_mode='append',
+    )
+
+    assert (await backend.get_task('1', project_root=project_root))['details'] == 'body\n\nd'
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('kwargs', [{}, {'text_mode': 'replace'}], ids=['default', 'explicit'])
+async def test_update_task_text_replace_overwrites_details(backend, project_root, kwargs):
+    await backend.add_task(project_root=project_root, title='t', details='body')
+    await backend.update_task('1', project_root=project_root, details='x', **kwargs)
+
+    assert (await backend.get_task('1', project_root=project_root))['details'] == 'x'
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(('kwargs', 'fields'), [
+    ({'title': 't2'}, ('title',)),
+    ({'description': 'more'}, ('description',)),
+    ({'priority': 'low'}, ('priority',)),
+    ({'priority': 'low', 'description': 'more', 'title': 't2'}, ('title', 'description', 'priority')),
+], ids=['title', 'description', 'priority', 'all-three'])
+async def test_update_task_text_append_on_a_replace_only_field_is_refused(
+    backend, project_root, kwargs, fields,
 ):
-    """A call tripping BOTH this guard and _resolve_metadata_mode's
-    merge+append carve-out raises AppendUnsupportedFieldError — the
-    content-loss guard wins. Either ordering is correct (nothing is written
-    both ways), so it is chosen on which message helps more: the
-    description-wipe is the failure mode that was SILENT and destroyed
-    content four times, while the metadata contradiction already raises
-    today. Pinned so it cannot drift."""
+    """Boundary row 4: the floor names the fields and text_mode, writes nothing,
+    and precedes write_modes' text_mode_without_text."""
     await backend.add_task(
         project_root=project_root, title='t', description=_ORIGINAL_DESCRIPTION,
-        metadata=json.dumps({'_causation_id': 'keep', 'extra': 'keep2'}),
     )
+    before = await backend.get_task('1', project_root=project_root)
+
+    with pytest.raises(AppendUnsupportedFieldError) as exc:
+        await backend.update_task('1', project_root=project_root, text_mode='append', **kwargs)
+
+    assert exc.value.fields == fields
+    for name in fields:
+        assert name in str(exc.value)
+    assert 'text_mode' in str(exc.value)
+    assert await backend.get_task('1', project_root=project_root) == before
+
+
+@pytest.mark.asyncio
+async def test_update_task_replace_only_refusal_precedes_the_existence_lookup(
+    backend, project_root,
+):
     with pytest.raises(AppendUnsupportedFieldError):
         await backend.update_task(
-            '1', project_root=project_root, description='x',
-            metadata=json.dumps({'k': 'v'}), metadata_mode='merge', append=True,
+            '9999', project_root=project_root, description='x', text_mode='append',
         )
-    task = await backend.get_task('1', project_root=project_root)
-    meta = task['metadata']
-    assert meta.get('_causation_id') == 'keep', f'metadata disturbed: {meta}'
-    assert meta.get('extra') == 'keep2', f'metadata disturbed: {meta}'
-    assert 'k' not in meta, f'rejected write must not land: {meta}'
-    assert task['description'] == _ORIGINAL_DESCRIPTION, (
-        f'description clobbered: {task["description"]!r}'
-    )
 
 
 # ── Non-regression fence for the task-4039 guard ───────────────────────────
 #
 # These pass on pre-guard code too — deliberately green-on-arrival. They
 # exist so the wiring step fails loudly if the guard is over-broadened past
-# `append is True` + the three replace-only columns.
-
-
-@pytest.mark.asyncio
-async def test_update_task_details_append_true_still_concatenates(
-    backend, project_root,
-):
-    """A plain details append=True write (no metadata_mode) still
-    concatenates. append's ACTUAL job must be untouched by the guard; the
-    suite otherwise covers this only via the metadata_mode='merge' variant."""
-    await backend.add_task(project_root=project_root, title='t', details='D0')
-    await backend.update_task(
-        '1', project_root=project_root, details='D1', append=True,
-    )
-    task = await backend.get_task('1', project_root=project_root)
-    assert task['details'] == 'D0\n\nD1', (
-        f'details append=True must concatenate; got {task["details"]!r}'
-    )
-
-
-@pytest.mark.asyncio
-async def test_update_task_prompt_append_true_still_concatenates(
-    backend, project_root,
-):
-    """Same for the legacy prompt= path, which feeds details when no explicit
-    details is passed."""
-    await backend.add_task(project_root=project_root, title='t', details='D0')
-    await backend.update_task(
-        '1', project_root=project_root, prompt='D1', append=True,
-    )
-    task = await backend.get_task('1', project_root=project_root)
-    assert task['details'] == 'D0\n\nD1', (
-        f'prompt append=True must concatenate; got {task["details"]!r}'
-    )
+# text_mode='append' + the three replace-only columns.
 
 
 @pytest.mark.asyncio
@@ -7383,9 +7142,8 @@ async def test_update_task_prompt_append_true_still_concatenates(
 async def test_update_task_replace_only_fields_unaffected_when_append_omitted(
     backend, project_root, field, original, incoming,
 ):
-    """With append omitted the three columns still overwrite, exactly as
-    before — the guard closes the trap without changing any call shape that
-    works today."""
+    """Under the default text_mode the three columns still overwrite — the
+    guard closes the trap without changing any call shape that works today."""
     await backend.add_task(
         project_root=project_root,
         title=original if field == 'title' else 't',
@@ -7397,70 +7155,15 @@ async def test_update_task_replace_only_fields_unaffected_when_append_omitted(
     )
     task = await backend.get_task('1', project_root=project_root)
     assert task[field] == incoming, (
-        f'{field} must still overwrite when append is omitted; '
+        f'{field} must still overwrite under the default text_mode; '
         f'got {task[field]!r}'
-    )
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    'field, original, incoming',
-    [
-        ('title', 'old title', 'new title'),
-        ('description', 'old description', 'new description'),
-        ('priority', 'high', 'low'),
-    ],
-)
-async def test_update_task_replace_only_fields_unaffected_under_append_false(
-    backend, project_root, field, original, incoming,
-):
-    """An explicit append=False overwrites without raising — the guard is
-    scoped to `append is True` only, so append=False stays the way a caller
-    confirms a deliberate replace."""
-    await backend.add_task(
-        project_root=project_root,
-        title=original if field == 'title' else 't',
-        description=original if field == 'description' else None,
-        priority=original if field == 'priority' else 'medium',
-    )
-    await backend.update_task(
-        '1', project_root=project_root, append=False, **{field: incoming},
-    )
-    task = await backend.get_task('1', project_root=project_root)
-    assert task[field] == incoming, (
-        f'{field} must still overwrite under append=False; got {task[field]!r}'
-    )
-
-
-@pytest.mark.asyncio
-async def test_update_task_metadata_only_append_true_still_additive(
-    backend, project_root,
-):
-    """A metadata-only append=True write still resolves to the additive union
-    — _resolve_metadata_mode's legacy shim must be untouched by the new
-    guard."""
-    await backend.add_task(
-        project_root=project_root, title='t',
-        metadata=json.dumps({'items': [1], '_causation_id': 'keep'}),
-    )
-    await backend.update_task(
-        '1', project_root=project_root,
-        metadata=json.dumps({'items': [2]}), append=True,
-    )
-    task = await backend.get_task('1', project_root=project_root)
-    assert task['metadata']['items'] == [1, 2], (
-        f'metadata-only append=True must additive-union: {task["metadata"]}'
-    )
-    assert task['metadata'].get('_causation_id') == 'keep', (
-        f'sibling key lost: {task["metadata"]}'
     )
 
 
 @pytest.mark.asyncio
 async def test_update_task_metadata_mode_replace_replaces(backend, project_root):
     """The explicit metadata_mode='replace' co-signal still performs a
-    whole-blob overwrite (the sanctioned destructive path — how a caller
-    confirms a deliberate replace after the bare-append=False rejection)."""
+    whole-blob overwrite (the sanctioned destructive path)."""
     await backend.add_task(
         project_root=project_root, title='t',
         metadata=json.dumps({'_causation_id': 'keep', 'extra': 'gone'}),
@@ -7474,24 +7177,6 @@ async def test_update_task_metadata_mode_replace_replaces(backend, project_root)
     meta = task['metadata']
     assert 'extra' not in meta, f"metadata_mode='replace' should overwrite: {meta}"
     assert meta['files'] == ['f.py']
-
-
-@pytest.mark.asyncio
-async def test_update_task_details_only_append_false_ok(backend, project_root):
-    """A details-only append=False write (NO metadata) is NOT rejected — the
-    guard is scoped to metadata-present writes so the details-replace path is
-    unaffected. append=False replaces details wholesale."""
-    await backend.add_task(
-        project_root=project_root, title='t', details='old',
-    )
-    await backend.update_task(
-        '1', project_root=project_root,
-        details='new', append=False,
-    )
-    task = await backend.get_task('1', project_root=project_root)
-    assert task['details'] == 'new', (
-        f'details-only append=False should replace: {task["details"]!r}'
-    )
 
 
 # ── update_task end-to-end: merge+append=True clobber guard (task 3581) ──────
@@ -7536,57 +7221,9 @@ async def _raw_metadata_bytes(backend, project_root, task_id: int = 1) -> str:
 
 
 @pytest.mark.asyncio
-async def test_update_task_merge_plus_append_true_rejected_and_blob_untouched(
-    backend, project_root,
-):
-    """The contradictory metadata_mode='merge' + append=True pair is REJECTED
-    and the stored blob is left byte-for-byte intact (task 3581).
-
-    The load-bearing assertion is the second one: _resolve_metadata_mode is
-    called before ensure_connected() and before the write unit, so a rejection
-    can never leave a half-applied write. Rejecting is therefore strictly safer
-    than the old silent 'merge', which clobbered memory_hints wholesale."""
-    await backend.add_task(
-        project_root=project_root, title='t',
-        metadata=json.dumps(_DF3857_SEED_METADATA),
-    )
-    before = await _raw_metadata_bytes(backend, project_root)
-
-    with pytest.raises(TaskmasterError) as exc:
-        await backend.update_task(
-            '1', project_root=project_root,
-            metadata=json.dumps(_DF3857_INCOMING_HINTS),
-            metadata_mode='merge', append=True,
-        )
-    assert exc.value.code == 'TASKMASTER_TOOL_ERROR', (
-        f'Expected TASKMASTER_TOOL_ERROR; got {exc.value.code!r}'
-    )
-
-    after = await _raw_metadata_bytes(backend, project_root)
-    assert after == before, (
-        f'rejected write must leave stored bytes untouched.\n'
-        f'before={before!r}\nafter={after!r}'
-    )
-
-    # Belt and braces on the parsed view: the authored query survives, the
-    # siblings survive, and neither incoming query was written.
-    task = await backend.get_task('1', project_root=project_root)
-    meta = task['metadata']
-    hints = meta['memory_hints']
-    assert hints['queries'] == _DF3857_SEED_METADATA['memory_hints']['queries'], (
-        f'authored memory_hints.queries must be untouched: {meta}'
-    )
-    assert meta.get('files') == ['dashboard/src/poller.py'], f'sibling lost: {meta}'
-    assert meta.get('_causation_id') == 'caus-df3857', f'sibling lost: {meta}'
-    for q in _DF3857_INCOMING_HINTS['memory_hints']['queries']:
-        assert q not in hints['queries'], f'rejected write must not land: {meta}'
-
-
-@pytest.mark.asyncio
 @pytest.mark.parametrize(
     'kwargs',
     [
-        pytest.param({'append': True}, id='append-true-alone'),
         pytest.param({'metadata_mode': 'additive'}, id='metadata_mode-additive'),
     ],
 )
@@ -7596,8 +7233,7 @@ async def test_update_task_append_true_unions_nested_memory_hints(
     """The positive control: the CORRECT spellings of the same intent union the
     nested memory_hints lists instead of replacing them (task 3581).
 
-    Both ``append=True`` alone and the explicit ``metadata_mode='additive'``
-    resolve to 'additive', which recursively unions list/dict values — so the
+    ``metadata_mode='additive'`` recursively unions list/dict values — so the
     pre-existing authored query survives alongside both incoming ones and the
     top-level siblings are preserved."""
     await backend.add_task(
@@ -7660,206 +7296,6 @@ async def test_update_task_explicit_merge_without_append_still_shallow(
 
 
 @pytest.mark.asyncio
-async def test_update_task_details_only_merge_plus_append_true_ok(backend, project_root):
-    """A details-only merge+append=True write (NO metadata) is NOT rejected —
-    the task-3581 guard is scoped to metadata-present writes, so the
-    details-append path stays green even when an inert metadata_mode='merge'
-    rides along. append=True appends to details rather than replacing it."""
-    await backend.add_task(
-        project_root=project_root, title='t', details='old',
-        metadata=json.dumps({'_causation_id': 'keep'}),
-    )
-    await backend.update_task(
-        '1', project_root=project_root,
-        details='new', metadata_mode='merge', append=True,
-    )
-    task = await backend.get_task('1', project_root=project_root)
-    assert 'new' in task['details'], (
-        f'details-only append=True should append: {task["details"]!r}'
-    )
-    assert 'old' in task['details'], (
-        f'details-only append=True must not replace: {task["details"]!r}'
-    )
-    assert task['metadata'].get('_causation_id') == 'keep', (
-        f'a details-only write must not disturb metadata: {task["metadata"]}'
-    )
-
-
-@pytest.mark.asyncio
-async def test_update_task_details_and_metadata_append_true_concatenates_details(
-    backend, project_root,
-):
-    """CHARACTERIZATION PIN (task 4216): ``append`` is NOT scoped to metadata.
-
-    A single ``update_task`` carrying BOTH a ``details`` rewrite and a
-    ``memory_hints`` metadata attach under ``append=True`` splits in two:
-
-    * the METADATA half behaves exactly as advertised — ``append=True`` with
-      metadata present resolves to 'additive' (``_resolve_metadata_mode``),
-      so hints union and sibling keys survive;
-    * the DETAILS half silently CONCATENATES ``existing + '\\n\\n' + new``
-      (``update_task``'s details branch), because the very same flag also
-      drives the ``details``/``prompt`` TEXT columns.
-
-    The metadata success makes the response read as a clean write while the
-    details body is duplicated — the silent-duplication hazard the Stage-2
-    prompt now warns about. This test pins CURRENT behaviour and is GREEN on
-    first run by design: task 4216 is a prompt/payload text correction and
-    changes no merge semantics. Do NOT "fix" the backend to make it fail.
-
-    Scope: the ``details=`` spelling of the combined call only. Its two
-    siblings pin the rest of the same contract independently, so a
-    regression in one cannot mask the others:
-    ``test_update_task_prompt_and_metadata_append_true_concatenates_details``
-    (the ``prompt=`` spelling of this same hazard) and
-    ``test_update_task_split_call_details_rewrite_leaves_one_body_and_unions_hints``
-    (the split-call remedy the corrected Stage-2 prompt prescribes).
-    """
-    await backend.add_task(
-        project_root=project_root,
-        title='combined-row',
-        details='ORIGINAL BODY',
-        metadata=json.dumps({
-            'files': ['src/a.py'],
-            'spawned_from': 'task-100',
-            'memory_hints': {'entities': ['E1'], 'queries': ['q1']},
-        }),
-    )
-    # The insert stamped the pending-wait anchor (task 3816); it is a sibling
-    # like any other, so it must survive the append too.
-    anchor = (await backend.get_task('1', project_root=project_root))['metadata'][
-        'pending_since'
-    ]
-    await backend.update_task(
-        '1', project_root=project_root,
-        details='REWRITTEN BODY',
-        metadata=json.dumps({'memory_hints': {'entities': ['E2'], 'queries': ['q2']}}),
-        append=True,
-    )
-    task = await backend.get_task('1', project_root=project_root)
-
-    # (a) append is NOT scoped to metadata — the details TEXT column is
-    #     concatenated, not replaced. The intended rewrite is duplicated.
-    assert task['details'] == 'ORIGINAL BODY\n\nREWRITTEN BODY', (
-        'append=True must concatenate the details column even when the call '
-        f'also carries metadata; got: {task["details"]!r}'
-    )
-
-    # (b) the metadata half behaves exactly as advertised — union + siblings.
-    assert task['metadata'] == {
-        'files': ['src/a.py'],
-        'spawned_from': 'task-100',
-        'memory_hints': {'entities': ['E1', 'E2'], 'queries': ['q1', 'q2']},
-        'pending_since': anchor,
-    }, f'metadata half must union hints and preserve siblings: {task["metadata"]}'
-
-
-@pytest.mark.asyncio
-async def test_update_task_prompt_and_metadata_append_true_concatenates_details(
-    backend, project_root,
-):
-    """The ``prompt=`` spelling of the same hazard (task 4216).
-
-    ``update_task``'s body branch is ``details`` first, ``prompt`` as the
-    fallback — and BOTH write the same ``details`` TEXT column under the
-    same ``append`` flag. A caller that reaches for the legacy ``prompt=``
-    parameter alongside a ``memory_hints`` attach therefore duplicates the
-    body exactly as the ``details=`` sibling above does.
-
-    This exists because the backend comment and the Stage-2 prompt both
-    state the hazard covers ``details`` AND ``prompt``; without this case
-    the ``prompt`` half of that claim would be asserted in two places and
-    pinned in none. GREEN on first run by design — characterization, not a
-    behaviour change.
-    """
-    await backend.add_task(
-        project_root=project_root,
-        title='prompt-row',
-        details='ORIGINAL BODY',
-        metadata=json.dumps({
-            'files': ['src/c.py'],
-            'memory_hints': {'entities': ['E1'], 'queries': ['q1']},
-        }),
-    )
-    # The insert stamped the pending-wait anchor (task 3816); it is a sibling
-    # like any other, so it must survive the append too.
-    anchor = (await backend.get_task('1', project_root=project_root))['metadata'][
-        'pending_since'
-    ]
-    await backend.update_task(
-        '1', project_root=project_root,
-        prompt='REWRITTEN BODY',
-        metadata=json.dumps({'memory_hints': {'entities': ['E2'], 'queries': ['q2']}}),
-        append=True,
-    )
-    task = await backend.get_task('1', project_root=project_root)
-
-    assert task['details'] == 'ORIGINAL BODY\n\nREWRITTEN BODY', (
-        'append=True must concatenate the details column via the prompt '
-        f'branch too; got: {task["details"]!r}'
-    )
-    assert task['metadata'] == {
-        'files': ['src/c.py'],
-        'memory_hints': {'entities': ['E1', 'E2'], 'queries': ['q1', 'q2']},
-        'pending_since': anchor,
-    }, f'metadata half must union hints and preserve siblings: {task["metadata"]}'
-
-
-@pytest.mark.asyncio
-async def test_update_task_split_call_details_rewrite_leaves_one_body_and_unions_hints(
-    backend, project_root,
-):
-    """The SPLIT-CALL REMEDY prescribed by the corrected Stage-2 prompt (task 4216).
-
-    A metadata-only ``append=True`` attach followed by a details-only call
-    with ``append`` OMITTED leaves exactly ONE copy of the details body
-    while the hints still union and sibling keys survive.
-
-    Split out from
-    ``test_update_task_details_and_metadata_append_true_concatenates_details``
-    deliberately: the remedy is the shape Stage 2 is now told to emit, so a
-    regression here must surface on its own rather than be masked behind a
-    failure of the combined-call hazard characterization.
-    """
-    await backend.add_task(
-        project_root=project_root,
-        title='split-row',
-        details='ORIGINAL BODY',
-        metadata=json.dumps({
-            'files': ['src/b.py'],
-            'memory_hints': {'entities': ['E1'], 'queries': ['q1']},
-        }),
-    )
-    # The insert stamped the pending-wait anchor (task 3816); it is a sibling
-    # like any other, so it must survive the append too.
-    anchor = (await backend.get_task('1', project_root=project_root))['metadata'][
-        'pending_since'
-    ]
-    # call 1 — metadata only, append=True (the hints attach)
-    await backend.update_task(
-        '1', project_root=project_root,
-        metadata=json.dumps({'memory_hints': {'entities': ['E2'], 'queries': ['q2']}}),
-        append=True,
-    )
-    # call 2 — details only, append OMITTED (the clean rewrite)
-    await backend.update_task(
-        '1', project_root=project_root,
-        details='REWRITTEN BODY',
-    )
-    split = await backend.get_task('1', project_root=project_root)
-
-    assert split['details'] == 'REWRITTEN BODY', (
-        'the split-call remedy must leave exactly ONE copy of the details '
-        f'body; got: {split["details"]!r}'
-    )
-    assert split['metadata'] == {
-        'files': ['src/b.py'],
-        'memory_hints': {'entities': ['E1', 'E2'], 'queries': ['q1', 'q2']},
-        'pending_since': anchor,
-    }, f'the hints attach must still union under the split: {split["metadata"]}'
-
-
-@pytest.mark.asyncio
 async def test_update_task_default_corrupt_blob_refused(backend, project_root, caplog):
     """Default (no-arg) merge refuses a corrupt existing blob — raises TaskmasterError
     and leaves stored bytes unchanged."""
@@ -7874,7 +7310,7 @@ async def test_update_task_default_corrupt_blob_refused(backend, project_root, c
     ), pytest.raises(TaskmasterError):
         await backend.update_task(
             '1', project_root=project_root,
-            metadata=json.dumps({'note': 'x'}),
+            metadata=json.dumps({'note': 'x'}), metadata_mode='merge',
         )
 
     raw_conn = await _raw_write_conn(backend, project_root)
@@ -7884,36 +7320,6 @@ async def test_update_task_default_corrupt_blob_refused(backend, project_root, c
     assert row['metadata'] == _CORRUPT_BLOB, (
         f'corrupt blob must be byte-for-byte unchanged; got: {row["metadata"]!r}'
     )
-
-
-@pytest.mark.asyncio
-async def test_update_task_invalid_metadata_mode_always_raises(
-    backend, project_root,
-):
-    """Invalid metadata_mode must raise immediately regardless of whether
-    ``metadata`` is supplied (regression guard for the unconditional validation
-    introduced in the amendment pass — previously the check only fired inside
-    the ``if metadata is not None:`` block)."""
-    await backend.add_task(project_root=project_root, title='t')
-
-    # Without metadata — the original bug: bad mode was silently ignored.
-    with pytest.raises(TaskmasterError) as exc:
-        await backend.update_task(
-            '1', project_root=project_root,
-            metadata_mode='bogus',
-        )
-    assert exc.value.code == 'TASKMASTER_TOOL_ERROR', (
-        f'Expected TASKMASTER_TOOL_ERROR; got {exc.value.code!r}'
-    )
-
-    # With metadata — should also raise (sanity check, same code path).
-    with pytest.raises(TaskmasterError) as exc2:
-        await backend.update_task(
-            '1', project_root=project_root,
-            metadata=json.dumps({'k': 'v'}),
-            metadata_mode='bogus',
-        )
-    assert exc2.value.code == 'TASKMASTER_TOOL_ERROR'
 
 
 # ── fieldless update_task is refused (task 4867) ──
@@ -7929,12 +7335,10 @@ async def _updated_at(backend, project_root, task_id='1') -> str:
     'ignored_arguments',
     [
         pytest.param({}, id='nothing-at-all'),
-        pytest.param({'append': True}, id='append-only'),
-        pytest.param({'append': False}, id='append-false-only'),
-        pytest.param({'metadata_mode': 'merge'}, id='metadata_mode-only'),
         pytest.param({'tag': 'master'}, id='tag-only'),
+        pytest.param({'text_mode': 'replace'}, id='text_mode-replace-only'),
         pytest.param(
-            {'append': True, 'metadata_mode': 'additive', 'tag': 'master'},
+            {'text_mode': 'replace', 'tag': 'master'},
             id='every-non-mutating-parameter',
         ),
     ],
@@ -8000,13 +7404,28 @@ async def test_update_task_bad_metadata_mode_outranks_the_fieldless_refusal(
     """A supplied-but-wrong argument is reported before an absent one."""
     await backend.add_task(project_root=project_root, title='t')
 
-    with pytest.raises(TaskmasterError) as exc:
+    with pytest.raises(WriteModeError) as exc:
         await backend.update_task(
             '1', project_root=project_root, metadata_mode='bogus',
         )
 
-    assert not isinstance(exc.value, NoFieldsToUpdateError)
-    assert 'bogus' in str(exc.value)
+    assert exc.value.code == 'invalid_metadata_mode'
+    assert 'bogus' in repr(exc.value.value)
+
+
+@pytest.mark.asyncio
+async def test_update_task_metadata_mode_only_is_a_mode_without_metadata(
+    backend, project_root,
+):
+    """The fieldless 'metadata_mode-only' case moved: write_modes refuses it first."""
+    await backend.add_task(project_root=project_root, title='t')
+
+    with pytest.raises(WriteModeError) as exc:
+        await backend.update_task(
+            '1', project_root=project_root, metadata_mode='merge', tag='master',
+        )
+
+    assert exc.value.code == 'metadata_mode_without_metadata'
 
 
 @pytest.mark.asyncio
@@ -8049,7 +7468,7 @@ async def test_update_task_refuses_a_cycle_through_a_cancelled_task(backend, pro
     await _add_tasks(backend, project_root, 3)
     await backend.add_dependency('2', '1', project_root=project_root)
     await backend.add_dependency('3', '2', project_root=project_root)
-    await backend.set_task_status('2', 'cancelled', project_root=project_root)
+    await backend.set_task_status('2', 'cancelled', project_root=project_root, actor=ActorClass.HUMAN)
 
     with pytest.raises(DependencyCycle) as caught:
         await backend.update_task('1', project_root=project_root, dependencies=['3'])
@@ -8132,7 +7551,7 @@ async def test_update_task_empty_metadata_object_is_a_real_write(
     before = await _updated_at(backend, project_root)
     await asyncio.sleep(0.01)
 
-    result = await backend.update_task('1', project_root=project_root, metadata='{}')
+    result = await backend.update_task('1', project_root=project_root, metadata='{}', metadata_mode='merge')
 
     assert result['updated'] is True
     assert await _updated_at(backend, project_root) != before
@@ -8142,7 +7561,7 @@ async def test_update_task_empty_metadata_object_is_a_real_write(
 @pytest.mark.parametrize(
     'field',
     [
-        {'prompt': 'p'}, {'metadata': '{"k": "v"}'}, {'title': 'new'},
+        {'prompt': 'p'}, {'metadata': '{"k": "v"}', 'metadata_mode': 'merge'}, {'title': 'new'},
         {'description': 'd'}, {'details': 'x'}, {'priority': 'high'},
         {'dependencies': []},
     ],
@@ -8201,7 +7620,7 @@ async def test_update_task_warn_mode_emits_schema_warning_and_proceeds(
     with caplog.at_level(logging.WARNING, logger='fused_memory.backends.sqlite_task_backend'):
         result = await backend.update_task(
             tid, project_root=project_root,
-            metadata=json.dumps({'task_kind': 'deterministic'}),
+            metadata=json.dumps({'task_kind': 'deterministic'}), metadata_mode='merge',
         )
     assert result['updated'] is True
 
@@ -8246,7 +7665,7 @@ async def test_update_task_valid_metadata_emits_no_schema_warning(
     with caplog.at_level(logging.WARNING, logger='fused_memory.backends.sqlite_task_backend'):
         await backend.update_task(
             '1', project_root=project_root,
-            metadata=json.dumps({'files': ['b.py']}),
+            metadata=json.dumps({'files': ['b.py']}), metadata_mode='merge',
         )
 
     census_msgs = [
@@ -8285,7 +7704,7 @@ async def test_update_task_enforce_mode_rejects_invariant_violation(tmp_path, pr
         with pytest.raises(ValidationError):
             await backend.update_task(
                 tid, project_root=project_root,
-                metadata=json.dumps({'task_kind': 'deterministic'}),
+                metadata=json.dumps({'task_kind': 'deterministic'}), metadata_mode='merge',
             )
 
         task = await backend.get_task(tid, project_root=project_root)
@@ -8338,7 +7757,7 @@ async def test_update_task_tolerates_untouched_invalid_done_provenance(tmp_path,
         # done_provenance survives, and the new field lands.
         await backend.update_task(
             dto['id'], project_root=project_root,
-            metadata=json.dumps({'files': ['b.py']}),
+            metadata=json.dumps({'files': ['b.py']}), metadata_mode='merge',
         )
         task = await backend.get_task(dto['id'], project_root=project_root)
         assert task['metadata']['files'] == ['b.py']
@@ -8355,7 +7774,7 @@ async def test_update_task_tolerates_untouched_invalid_done_provenance(tmp_path,
         with pytest.raises(DoneProvenanceWriteAuthorityError):
             await backend.update_task(
                 dto['id'], project_root=project_root,
-                metadata=json.dumps({'done_provenance': {'commit': 'x'}}),
+                metadata=json.dumps({'done_provenance': {'commit': 'x'}}), metadata_mode='merge',
             )
     finally:
         await backend.close()
@@ -8439,7 +7858,7 @@ async def test_update_task_unknown_key_patch_tolerates_untouched_invalid_done_pr
                 metadata=json.dumps({
                     'done_provenance': {'commit': 'x'},
                     'duplicate_check_required': True,
-                }),
+                }), metadata_mode='merge',
             )
     finally:
         await backend.close()

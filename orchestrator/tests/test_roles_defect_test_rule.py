@@ -36,12 +36,13 @@ from orchestrator.agents.roles import (
 from orchestrator.artifacts import TaskArtifacts
 from orchestrator.defect_record_writes import DECLARE_DEFECT_TOOL
 from orchestrator.mcp import plan_tools
+from orchestrator.mcp.markup_sink import MarkupChannels
 
 _SENTINEL = '\n## DEFECT-TEST-RULE-SENTINEL-7047\n'
 
 #: The roles that fix code (PRD decision 17). Editorial, not derived: ARCHITECT
 #: also runs the replan and IMPLEMENTER the amender.
-_FIXING_ROLES = frozenset({'architect', 'implementer', 'simple_task', 'debugger', 'steward'})
+_FIXING_ROLES = frozenset({'architect', 'implementer', 'simple_task', 'leaf_owner', 'debugger', 'steward'})
 
 _RULE_CONTRACT = SpliceContract(
     constant_name='DEFECT_TEST_RULE',
@@ -173,7 +174,8 @@ class TestFixingRolePrompts:
 
 def _registered_plan_tools(root: Path) -> frozenset[str]:
     async def listed() -> frozenset[str]:
-        async with Client(plan_tools.create_server(TaskArtifacts(root))) as client:
+        server = plan_tools.create_server(TaskArtifacts(root), channels=MarkupChannels.production())
+        async with Client(server) as client:
             return frozenset(tool.name for tool in await client.list_tools())
 
     return asyncio.run(listed())

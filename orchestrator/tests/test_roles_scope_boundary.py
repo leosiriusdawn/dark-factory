@@ -64,8 +64,10 @@ from _role_splice_contract import is_sandboxed_writer
 from orchestrator.agents.roles import (
     DEBUGGER,
     IMPLEMENTER,
+    LEAF_OWNER,
     ROLES,
     SCOPE_BOUNDARY_GUIDANCE,
+    SCOPE_BOUNDARY_GUIDANCE_LEAF_OWNER,
     SCOPE_BOUNDARY_GUIDANCE_SIMPLE,
     SIMPLE_TASK,
 )
@@ -101,6 +103,22 @@ def test_simple_task_carries_the_simple_variant() -> None:
     )
 
 
+def test_leaf_owner_carries_its_own_variant() -> None:
+    """LEAF_OWNER owns its plan, so it widens the plan's files itself (task 5372)."""
+    assert SCOPE_BOUNDARY_GUIDANCE_LEAF_OWNER in LEAF_OWNER.system_prompt, (
+        'LEAF_OWNER is missing SCOPE_BOUNDARY_GUIDANCE_LEAF_OWNER from its '
+        'system_prompt. It holds no report_missing_plan_file and has no architect '
+        'to hand back to, so neither shared variant fits it.'
+    )
+
+
+_SCOPE_BOUNDARY_VARIANTS = (
+    SCOPE_BOUNDARY_GUIDANCE,
+    SCOPE_BOUNDARY_GUIDANCE_SIMPLE,
+    SCOPE_BOUNDARY_GUIDANCE_LEAF_OWNER,
+)
+
+
 def test_every_sandboxed_role_carries_scope_boundary_guidance() -> None:
     """Every sandboxed writer role in ROLES carries a Scope Boundary variant.
 
@@ -116,11 +134,10 @@ def test_every_sandboxed_role_carries_scope_boundary_guidance() -> None:
     offenders = [
         role.name for role in ROLES.values()
         if is_sandboxed_writer(role)
-        and SCOPE_BOUNDARY_GUIDANCE not in role.system_prompt
-        and SCOPE_BOUNDARY_GUIDANCE_SIMPLE not in role.system_prompt
+        and not any(variant in role.system_prompt for variant in _SCOPE_BOUNDARY_VARIANTS)
     ]
     assert offenders == [], (
-        f'Sandboxed role(s) missing both Scope Boundary variants from '
+        f'Sandboxed role(s) missing every Scope Boundary variant from '
         f'system_prompt: {offenders}. Splice SCOPE_BOUNDARY_GUIDANCE (or '
         'SCOPE_BOUNDARY_GUIDANCE_SIMPLE for an architect-handback role like '
         'SIMPLE_TASK) into this role rather than leaving a sandboxed role '

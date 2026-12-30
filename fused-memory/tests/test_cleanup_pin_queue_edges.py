@@ -12,6 +12,7 @@ from __future__ import annotations
 import argparse
 import logging
 import types
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
@@ -24,6 +25,8 @@ from _store_mutation_preflight_contract import (
     fail_closed_records,
     neutralise_fixture,
 )
+from shared.project_layout import scheduler_overrides_db
+from shared.scheduler_overrides import OverrideStore
 
 from fused_memory.utils.store_mutation_preflight import StoreMutationUnavailable
 
@@ -232,6 +235,36 @@ class TestScan:
             ['ep-4880', 'ep-5166'], 'ent-a', 'ent-b',
         )
         return episodes, edge
+
+
+# ===========================================================================
+# Tests: read_live_overrides
+# ===========================================================================
+
+class TestReadLiveOverrides:
+    """The live-row read maps the shared store's rows to the dict ``scan`` compares."""
+
+    def test_an_absent_db_reads_as_no_live_rows_and_is_not_created(self, tmp_path):
+        assert _mod.read_live_overrides(str(tmp_path)) == {}
+        assert not scheduler_overrides_db(str(tmp_path)).exists()
+
+    def test_it_returns_every_row_pinned_or_not_with_an_iso_ttl(self, tmp_path):
+        root = str(tmp_path)
+        ttl = datetime(2027, 1, 2, 3, 4, 5, tzinfo=UTC)
+        store = OverrideStore(scheduler_overrides_db(root))
+        store.set_override(root, '101', pinned=True, boost_tier='high', ttl_until=ttl)
+        store.set_override(root, '202', boost_tier='low')
+
+        assert _mod.read_live_overrides(root) == {
+            '101': {
+                'boost_tier': 'high', 'pinned': True, 'pin_order': 1,
+                'ttl_until': ttl.isoformat(),
+            },
+            '202': {
+                'boost_tier': 'low', 'pinned': False, 'pin_order': None,
+                'ttl_until': None,
+            },
+        }
 
 
 # ===========================================================================

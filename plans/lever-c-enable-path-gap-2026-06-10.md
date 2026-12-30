@@ -121,8 +121,9 @@ pushes thin).
 5. Run λ's real signal: one window of two-overlapping-verify spans + throughput delta
    vs single-host baseline.
 6. **Land-path cost decision (operator ruling 2026-08-12, task-2822 suggestion):**
-   with `verify_runners` non-empty, `verify_cross_check_remote_green` (default
-   True, green-tier reloadable) runs a FULL synchronous local merge-verify under
+   with `verify_runners` non-empty, `verify_cross_check_remote_green` (opt-in,
+   default False since task 5291, green-tier reloadable; turning it on for a
+   soak period is the deliberate act) runs a FULL synchronous local merge-verify under
    the lane lease before every remote-green land — re-serializing every land on
    the local host and largely re-creating the serial bottleneck Lever C exists
    to relieve (only fail-fast parallelism survives). There is no sampling knob

@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import Final
 
 from pydantic import BaseModel, ConfigDict, StrictInt, ValidationError
+from shared.project_layout import verify_logs_dir
 
 from client_feed.contract import (
     NOT_RECORDED,
@@ -28,8 +29,6 @@ from client_feed.contract import (
     VerifyLeg,
 )
 from client_feed.redact import redact_paths
-
-ARCHIVE_RELPATH: Final = Path('data', 'verify-logs')
 
 _STAMP_FORMAT: Final = '%Y%m%dT%H%M%S_%fZ'
 _ARCHIVE_NAME: Final = re.compile(
@@ -297,7 +296,7 @@ def read_archived_run(
     ended_at = _require_aware('ended_at', ended_at)
     if started_at > ended_at:
         raise ValueError(f'started_at {started_at} is after ended_at {ended_at}')
-    run = _run_files(_listed(root, root / ARCHIVE_RELPATH / str(task_id)), started_at, ended_at)
+    run = _run_files(_listed(root, verify_logs_dir(root) / str(task_id)), started_at, ended_at)
     summaries = [_read_summary(root, file.path) for file in run if file.kind is ArchiveFileKind.SUMMARY]
     junits = [file.path for file in run if file.kind is ArchiveFileKind.JUNIT]
     reports = [_read_junit(root, junit) for junit in junits]

@@ -1,0 +1,144 @@
+# Task 7866, section "Between-phase resets of live tasks".
+# One-off evidence. Run after gc_arms.py.txt: python3 -I between_phase.py.txt
+# Inputs: /tmp/7866-gc.json, /tmp/7866-orch-{pre,post}.log, /tmp/7866-verify-runs.jsonl, reify runs.db (ro).
+import re, json, sqlite3, collections, datetime as dt
+
+U = dt.timezone.utc
+def T(s): return dt.datetime.fromisoformat(s).astimezone(U).timestamp()
+def iso(t): return dt.datetime.fromtimestamp(t, U).strftime('%Y-%m-%dT%H:%M:%SZ')
+PRE0 = T('2026-12-08T16:57:15+00:00'); POST0 = T('2026-12-15T19:55:28+00:00')
+WIN = {'PRE': (PRE0, PRE0 + 7 * 86400), 'POST': (POST0, POST0 + 7 * 86400)}
+G = json.load(open('/tmp/7866-gc.json'))
+
+# ---- (1) mechanism count: the only ways dark-factory's copy resets an assigned lane ----
+print('== (1) mechanism count ==')
+for w, (a, b) in WIN.items():
+    P = [p for p in G['passes'] if a <= p['end'] < b]
+    dg = sum(p['fields'].get('downgraded_assigned', 0) for p in P)
+    has = sum(1 for p in P if 'downgraded_assigned' in p['fields'])
+    dp_timer = [x for x in G['timer_lane_resets'] if a <= x[0] < b and x[2]]
+    print(f'{w}: downgraded_assigned sum {dg} over {has} passes carrying the field; '
+          f'timer disk-pressure lane resets {len(dp_timer)}')
+# The orchestrator never passes --disk-pressure (git_ops.py::GitOps._run_warm_lane_gc_reclaim builds
+# 'reclaim --mount' [+ --seed-script] only); its soft guard only defers allocations. Free-space minimum:
+free = [(t, f) for t, f in G['free']]
+for w, (a, b) in WIN.items():
+    F = [f for t, f in free if a <= t < b]
+    print(f'{w}: pool free min {min(F)} GiB (soft floor 500, emergency 200, hard 50)')
+
+# ---- acquire events from the orchestrator journal ----
+LINE = re.compile(r'^(\S+) \S+ (\S+?)\[(\d+)\]: (.*)$')
+SEEDING = {'recycle', 'create_once_fresh', 'create_once_reattach'}   # lane_lifecycle.py::AcquireRoute
+acq = collections.defaultdict(list)   # lane -> [(t, kind, task)]
+for f in ('/tmp/7866-orch-pre.log', '/tmp/7866-orch-post.log'):
+    for raw in open(f, errors='replace'):
+        m = LINE.match(raw.rstrip('\n'))
+        if not m: continue
+        t = T(m.group(1)); msg = m.group(4)
+        r = re.search(r'acquire_warm_lane: route=(\S+) edge=\S+ lane=(\S+) task=(\S+)', msg)
+        if r: acq[r.group(2)].append((t, r.group(1), r.group(3))); continue
+        s = re.search(r'stole lane (\S+) from non-dispatched task \'(\S+)\' for \'(\S+)\'', msg)
+        if s: acq[s.group(1)].append((t, 'steal', s.group(3))); acq[s.group(1)].append((t, 'stolen_from', s.group(2))); continue
+        r = re.search(r'_reuse_warm_lane: reused (\S+)', msg)
+        if r: acq[r.group(1)].append((t, 'reused_line', None))
+
+# ---- (2) outcome count from the frozen ledger ----
+rows = []
+for l in open('/tmp/7866-verify-runs.jsonl', errors='replace'):
+    try: r = json.loads(l)
+    except Exception: continue
+    br = r.get('branch') or ''
+    mt = re.fullmatch(r'task/(\d+)', br)
+    if not mt or '/_lane-' not in r.get('lane', ''): continue
+    seed = (r.get('lane_seed') or {}).get('seed') or {}
+    rows.append(dict(task=mt.group(1), lane=r['lane'], start=r['started_at'], end=r['ended_at'],
+                     seed_id=seed.get('seed_id'), seed_start=seed.get('started_at'), seed_end=seed.get('exited_at'),
+                     action=r.get('action'), role=r.get('role')))
+by = collections.defaultdict(list)
+for r in rows: by[(r['task'], r['lane'])].append(r)
+pass_iv = [(p['start'], p['end'], 'orch') for p in G['passes']] + [(x['start'], x['end'], 'timer') for x in G['timer_runs']]
+timer_lane = collections.defaultdict(list)
+for t, lane, dp in G['timer_lane_resets']: timer_lane[lane].append(t)
+db = sqlite3.connect('file:/home/leo/src/reify/data/orchestrator/runs.db?mode=ro', uri=True)
+def task_events(task, a, b):
+    q = ("select event_type, timestamp from events where task_id=? and timestamp>=? and timestamp<? and event_type in "
+         "('task_completed','task_started','merge_finalized','workflow_evicted')")
+    return db.execute(q, (task, iso(a).replace('Z', ''), iso(b).replace('Z', ''))).fetchall()
+
+print('\n== (2) outcome count: consecutive same-task same-lane verify pairs ==')
+for w, (a, b) in WIN.items():
+    c = collections.Counter(); rem = []
+    for key, L in by.items():
+        L.sort(key=lambda r: r['start'])
+        for r1, r2 in zip(L, L[1:]):
+            if not (a <= r2['start'] < b): continue
+            c['pairs'] += 1
+            if r1['seed_id'] is None or r2['seed_id'] is None: c['no_stamp'] += 1; continue
+            if r1['seed_id'] == r2['seed_id']: c['same_seed'] += 1; continue
+            c['seed_changed'] += 1
+            ev = [e for e in acq.get(r2['lane'], []) if r1['start'] <= e[0] <= r2['start']]
+            seeding = [e for e in ev if (e[1] in SEEDING or e[1] == 'steal') and e[2] == r2['task']]
+            if seeding: c['by_design:' + ','.join(sorted({e[1] for e in seeding}))] += 1; continue
+            ss = r2['seed_start'] or 0
+            inpass = [k for s, e, k in pass_iv if s - 60 <= ss <= e + 60]
+            tl = [t for t in timer_lane.get(r2['lane'].rsplit('/', 1)[1], []) if r1['start'] <= t <= r2['start']]
+            c['remainder'] += 1
+            rem.append((r2['task'], r2['lane'].rsplit('/', 1)[1], iso(r1['end']), iso(r2['start']),
+                        round((r2['start'] - r1['end']) / 3600, 2), iso(ss), inpass[:2], len(tl),
+                        [(iso(e[0]), e[1], e[2]) for e in ev][:4]))
+    print(f'{w}: {dict(c)}; remainder/day {c["remainder"]/7:.2f}')
+    if w == 'POST' or len(rem) <= 12:
+        for x in rem:
+            ev = task_events(x[0], T(x[2].replace('Z', '+00:00')), T(x[3].replace('Z', '+00:00')))
+            print('  ', x, 'task events between:', ev[:4])
+    else:
+        print('   remainder by new-seed origin:', collections.Counter(
+            ('in_gc_pass:' + ','.join(sorted(set(x[6])))) if x[6] else 'not_in_gc_pass' for x in rem))
+        print('   remainder with a timer [ok] reset of that lane between the rows:', sum(1 for x in rem if x[7] > 0))
+
+# ---- (3) cross-check closer to Round 4's method: PRE timer-arm per-lane resets that hit a lane
+# while it held an assignment (between an acquire route line and the next release line for it) ----
+print('\n== (3) PRE timer resets of lanes holding an assignment (journal acquire/release intervals) ==')
+ev = collections.defaultdict(list)   # lane basename -> [(t, 'acq'|'rel', task)]
+for f in ('/tmp/7866-orch-pre.log', '/tmp/7866-orch-post.log'):
+    for raw in open(f, errors='replace'):
+        m = LINE.match(raw.rstrip('\n'))
+        if not m: continue
+        t = T(m.group(1)); msg = m.group(4)
+        r = re.search(r'acquire_warm_lane: route=\S+ edge=\S+ lane=\S+/(_lane-\d+) task=(\S+)', msg)
+        if r: ev[r.group(1)].append((t, 'acq', r.group(2))); continue
+        r = re.search(r'release_warm_lane: released \S+/(_lane-\d+)\b', msg) or \
+            re.search(r'release_lane_for_terminal_task: released lane \S+/(_lane-\d+) for task \'(\S+)\'', msg)
+        if r: ev[r.group(1)].append((t, 'rel', None))
+a, b = WIN['PRE']
+hit = 0; tot = 0; unknown = 0; per_task = collections.Counter()
+for t, lane, dp in G['timer_lane_resets']:
+    if not (a <= t < b) or not lane.startswith('_lane-'): continue
+    tot += 1
+    E = sorted(ev.get(lane, []))
+    prev = [e for e in E if e[0] <= t]; nxt = [e for e in E if e[0] > t]
+    if prev:
+        state = prev[-1][1]
+    elif nxt:
+        state = 'acq' if nxt[0][1] == 'rel' else 'rel'   # first event a release => assigned at window start
+    else:
+        unknown += 1; continue
+    if state == 'acq':
+        hit += 1; per_task[prev[-1][2] if prev else '?'] += 1
+print(f'PRE timer [ok] resets of _lane-*: {tot}; while assigned: {hit} ({hit/7:.1f}/day); lane with no acquire/release events: {unknown}')
+print('   tasks most often hit:', per_task.most_common(6))
+
+# ---- (3b) Round 4's shape with verifies as the activity proxy: a PRE timer reset of a lane that
+# had a verify of the SAME task in that lane within 6 h before AND within 6 h after ----
+H = 6 * 3600
+lane_rows = collections.defaultdict(list)
+for r in rows: lane_rows[r['lane'].rsplit('/', 1)[1]].append(r)
+c3 = 0; tasks3 = collections.Counter()
+for t, lane, dp in G['timer_lane_resets']:
+    if not (a <= t < b): continue
+    L = lane_rows.get(lane, [])
+    before = {r['task'] for r in L if t - H <= r['end'] <= t}
+    after = {r['task'] for r in L if t < r['start'] <= t + H}
+    both = before & after
+    if both: c3 += 1; tasks3.update(both)
+print(f'PRE timer resets with a same-task verify in that lane within 6 h before and after: {c3} ({c3/7:.2f}/day); tasks {tasks3.most_common(8)}')

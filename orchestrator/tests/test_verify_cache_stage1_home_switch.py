@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
-import subprocess
 from pathlib import Path
 
 import pytest
+from _git_fixtures import seed_repo
+from _scene_git import git
+from _stage1_report_fixtures import commit_home_switch_guard
 
 from orchestrator.verify_cache.stage1.home_switch import HOME_SWITCH_GUARD, holds_home_switch
 from orchestrator.verify_cache.tree_objects import TreeReadError
@@ -13,30 +15,12 @@ from orchestrator.verify_cache.tree_objects import TreeReadError
 pytestmark = pytest.mark.medium
 
 
-def _git(repo: Path, *args: str) -> str:
-    done = subprocess.run(
-        ['git', '-c', 'user.email=t@t', '-c', 'user.name=t', *args],
-        cwd=repo, check=True, capture_output=True, text=True,
-    )
-    return done.stdout.strip()
-
-
 @pytest.fixture
 def repo(tmp_path: Path) -> tuple[Path, str, str]:
     """A repository of two commits, the second adding the home switch's guard; with both shas."""
-    repo = tmp_path / 'repo'
-    repo.mkdir()
-    _git(repo, 'init')
-    (repo / 'README').write_text('readme\n')
-    _git(repo, 'add', 'README')
-    _git(repo, 'commit', '-m', 'first')
-    first = _git(repo, 'rev-parse', 'HEAD')
-    guard = repo / HOME_SWITCH_GUARD
-    guard.parent.mkdir(parents=True)
-    guard.write_text('def test_masked():\n    pass\n')
-    _git(repo, 'add', HOME_SWITCH_GUARD)
-    _git(repo, 'commit', '-m', 'second')
-    return repo, first, _git(repo, 'rev-parse', 'HEAD')
+    repo = seed_repo(tmp_path / 'repo')
+    first = git(repo, 'rev-parse', 'HEAD')
+    return repo, first, commit_home_switch_guard(repo)
 
 
 @pytest.mark.asyncio

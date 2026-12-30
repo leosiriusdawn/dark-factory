@@ -44,7 +44,8 @@ async def run_task_verify_on_worktree(
     Exactly the workstation's task-role verify: no lane flock, no unscoped
     typecheck, no flake suppression.  It decides against the registry view the
     dispatcher shipped and writes nothing, since a registry is the dispatcher's
-    (I8); its report of its units is what the dispatcher records.  The returned log
+    (I8); its report of its units is what the dispatcher records.  Its plan records
+    the selector input the dispatcher shipped, never one read from this host.  The returned log
     paths are this host's, meaningless to the dispatcher, so both lists are emptied;
     its test legs' junit reports cross instead as their per-test timings tables and
     per-test outcomes, read here while the worktree still holds them.
@@ -62,6 +63,7 @@ async def run_task_verify_on_worktree(
         force_workspace=spec.force_workspace,
         role='task',
         verify_cache=await CacheAccess.on_runner(spec.verify_cache),
+        task_selector=spec.task_selector,
     )
     return dataclasses.replace(
         with_cache_report(result),

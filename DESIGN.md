@@ -478,14 +478,14 @@ This is enforced at three independent levels:
 
 **Routing consequence for the cancel proxy.** Because only one instance can own a given ticket,
 a `not_found` response from the first reachable instance is authoritative: no other URL in the
-list can hold the ticket.  `dashboard/src/dashboard/app.py:api_curator_cancel` short-circuits
+list can hold the ticket.  `dashboard/src/dashboard/api/write_proxy.py::api_curator_cancel` short-circuits
 on `not_found` and returns 404 immediately.  The executable contract for this behavior is
 `dashboard/tests/test_api_curator_cancel.py:test_two_url_not_found_short_circuits_loop`
 (asserts `call_count == 1`, only URL[0] called).
 
 **Routing consequence for every write proxy.** Because the URLs are network paths to one store,
 a write that may have reached the server is never retried on another URL: the second attempt
-would apply it again, and none of the tools behind `dashboard/src/dashboard/app.py::_mcp_write_proxy`
+would apply it again, and none of the tools behind `dashboard/src/dashboard/api/write_proxy.py::_mcp_write_proxy`
 dedupes server-side. Only connect-phase failures, raised before a request byte is sent and
 listed in `dashboard/src/dashboard/data/mcp_fanout.py::_UNDELIVERED_FAILURES`, fail over. Anything else, the
 whole-operation deadline included, answers 502 `fused_memory_outcome_unknown`. The mechanism is
@@ -511,7 +511,7 @@ which has subtler resume semantics than same-task folding.
 When task 99 submits a blocker that dedupes into task 42's pending parent:
 
 - No escalation file is written under task 99.  The child's escalation object
-  exists only in memory during the `_submit_or_dedupe` call; the on-disk change
+  exists only in memory during the `EscalationFiler.file` call; the on-disk change
   is a mutation of task 42's parent file (incrementing `dedupe_count` and
   appending the child's synthetic id to `dedupe_children`).
 - Task 99's agent receives `{'status': 'dedup_skipped', 'action': 'terminate_cleanly'}`

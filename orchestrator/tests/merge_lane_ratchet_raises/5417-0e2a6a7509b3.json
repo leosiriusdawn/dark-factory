@@ -1,0 +1,12 @@
+{
+  "task_id": "5417",
+  "reason": "net-additive: new merge_lane/harness_gate_would_take.py, the harness-gate log-mode observer's allowlist parser (HarnessAllowlist, load_allowlist); no existing path changes",
+  "measures": [
+    {
+      "measure": "total:cognitive",
+      "key": "<cluster>",
+      "baseline": 7266,
+      "current": 7274
+    }
+  ]
+}

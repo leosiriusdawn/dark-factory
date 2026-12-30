@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
+import enum
 import logging
 import time
 from collections.abc import Awaitable, Callable, Collection, Coroutine, Mapping
@@ -229,6 +230,56 @@ class _NullFinalizedSink:
 NULL_FINALIZED_SINK: MergeFinalizedSink = _NullFinalizedSink()
 
 
+class UnawaitedLandingKind(enum.StrEnum):
+    """How a single request no workflow awaits reached main (task 13019)."""
+
+    LANDED = 'landed'
+    """The request settled ``done``: this lane advanced main to ``merge_sha``."""
+    ALREADY_ON_MAIN = 'already_on_main'
+    """The request settled ``already_merged``: its work was found on main, and
+    this lane merged nothing, so it names no commit."""
+
+
+@dataclasses.dataclass(frozen=True)
+class UnawaitedLanding:
+    """One single request that reached main with no workflow awaiting its result."""
+
+    task_id: str
+    request_id: str
+    branch: str
+    """The full branch name, e.g. ``'task/4778'``."""
+    kind: UnawaitedLandingKind
+    merge_sha: str | None
+    """The commit main advanced to; set exactly when *kind* is ``LANDED``."""
+
+    def __post_init__(self) -> None:
+        if (self.kind is UnawaitedLandingKind.LANDED) != (self.merge_sha is not None):
+            raise ValueError(
+                f'an UnawaitedLanding names a merge_sha exactly when it LANDED; got '
+                f'kind={self.kind.value!r} with merge_sha={self.merge_sha!r}',
+            )
+
+
+class UnawaitedLandingSink(Protocol):
+    """Who hears that a single request no workflow awaits reached main (task 13019):
+    the harness's carrier-landing closer, which marks a parked carrier done.
+
+    Called from the request future's done-callback
+    (``merge_lane/intake_buffers.py::_tell_unawaited_landing``), so an
+    implementation never raises and never blocks.
+    """
+
+    def note_unawaited_landing(self, landing: UnawaitedLanding) -> None: ...
+
+
+class _NullUnawaitedLandingSink:
+    def note_unawaited_landing(self, landing: UnawaitedLanding) -> None:
+        """Hear nothing: the lane of a process with no task rows to settle."""
+
+
+NULL_UNAWAITED_LANDING_SINK: UnawaitedLandingSink = _NullUnawaitedLandingSink()
+
+
 class ContainmentPredicate(Protocol):
     """Whether every commit of *head* is already in *upstream* by patch-id.
 
@@ -240,15 +291,29 @@ class ContainmentPredicate(Protocol):
     async def __call__(self, head: str, upstream: str, git_ops: GitOps, /) -> bool: ...
 
 
+class FreeSpaceProbe(Protocol):
+    """Bytes free to a non-root writer on the volume holding *path*.
+
+    ``OSError`` when the volume cannot be read, which makes the pre-verify disk
+    guard fail open. Production implementation:
+    ``orchestrator/src/orchestrator/host_disk.py::volume_free_bytes``.
+    """
+
+    def __call__(self, path: Path, /) -> int: ...
+
+
 @dataclasses.dataclass(frozen=True)
 class ProductionVerifier:
     """``VerifyPort`` as the running orchestrator wires it.
 
     Every method resolves its function and forwards the call exactly as
     received -- positional arguments positionally, keywords by keyword -- so
-    the function sees the same call it saw before the port existed. The one
-    addition is ``cold_shadow``'s ``verifier=self``: the cold leg verifies
+    the function sees the same call it saw before the port existed. There are
+    two additions. ``cold_shadow`` adds ``verifier=self``: the cold leg verifies
     through the port it was asked through, whichever instance that is.
+    ``ensure_disk_space`` adds ``free_space_probe=self.free_space_probe``: the
+    guard reads the host's free space through this port's probe. The probe is
+    held directly rather than resolved, because nothing patches it by name.
     ``verify_cache`` is held for the callers that opt into it and is never
     injected into a forwarded call.
     """
@@ -260,6 +325,7 @@ class ProductionVerifier:
     disk_guard: Resolver[Callable[..., Awaitable[str | None]]]
     cold_shadow_verify: Resolver[Callable[..., Awaitable[dict[str, str]]]]
     dry_run: Resolver[Callable[..., Coroutine[Any, Any, None]]]
+    free_space_probe: FreeSpaceProbe
     verify_cache: CacheAccess | None = None
 
     def joined_to(self, access: CacheAccess | None) -> ProductionVerifier:
@@ -278,7 +344,9 @@ class ProductionVerifier:
         return await self.post_merge_equivalence()(*args, **options)
 
     async def ensure_disk_space(self, *args: Any, **options: Any) -> DiskGuardOutcome:
-        return DiskGuardOutcome(reason=await self.disk_guard()(*args, **options))
+        return DiskGuardOutcome(reason=await self.disk_guard()(
+            *args, free_space_probe=self.free_space_probe, **options,
+        ))
 
     async def cold_shadow(self, *args: Any, **options: Any) -> dict[str, str]:
         return await self.cold_shadow_verify()(*args, verifier=self, **options)

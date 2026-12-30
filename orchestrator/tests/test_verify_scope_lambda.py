@@ -35,7 +35,7 @@ WHERE that helper's registry comes FROM when the merge runs off-host —
 i.e. for the Lever C consumer, ``verify_runner.run_merge_verify_on_worktree``
 (the CLI ``verify-merge`` subcommand's host entry). The helper reads
 ``config.module_configs_or_empty``, which on that leg used to be the REMOTE
-host's own ``_discover_module_configs`` walk, so a stale/divergent laptop
+host's own ``discover_module_configs`` walk, so a stale/divergent laptop
 checkout silently decided the merge — both DROPPING modules the spec named
 (the task-2822 false-green class) and INJECTING modules it never did. The
 dispatcher's spec is authoritative for the module SET, so these tests drive
@@ -242,6 +242,115 @@ class TestRoleBreadthExecutionGoldens:
             f'docs-only diff must execute zero commands (role={role!r}); '
             f'got {mock_run_verification.await_count} call(s)'
         )
+
+
+_UNION_COMMAND = 'uv run --project shared pytest tests/scripts/ scripts/tests/ -q --import-mode=importlib'
+_SUBSET_COMMAND = 'uv run --project shared pytest tests/scripts/ -q'
+
+
+def _overlapping_registry(
+    tmp_path: Path, *, breadth: Literal['scoped', 'full'] = 'full',
+) -> tuple[ModuleConfig, ModuleConfig, OrchestratorConfig]:
+    """The live scripts / tests/scripts shape: a union leg reaching into a sibling's tree."""
+    union = ModuleConfig(prefix='scripts', test_command=_UNION_COMMAND)
+    subset = ModuleConfig(prefix='tests/scripts', test_command=_SUBSET_COMMAND)
+    config = OrchestratorConfig(project_root=tmp_path, merge_verify_breadth=breadth)
+    config._module_configs = {'scripts': union, 'tests/scripts': subset}
+    source = tmp_path / 'scripts' / 'tool.py'
+    source.parent.mkdir(parents=True, exist_ok=True)
+    source.write_text('def tool():\n    return 1\n')
+    return union, subset, config
+
+
+def _executed_tests(mock: AsyncMock) -> dict[str, str | None]:
+    return {mc.prefix: mc.test_command for mc in _executed_module_configs(mock)}
+
+
+def _targets(command: str | None) -> tuple[str, ...]:
+    assert command is not None
+    return parse_config_command(command).targets
+
+
+class TestFullBreadthRunsEachTreeOnce:
+    """A full-breadth pass runs a tree only under the leg that owns it (task 5280).
+
+    full_breadth_targets.drop_foreign_test_targets is applied where every
+    listed module runs its whole suite in one pass; everywhere else the
+    declared union command runs verbatim.
+    """
+
+    @pytest.mark.asyncio
+    async def test_merge_full_breadth_drops_the_siblings_tree_from_the_union_leg(self, tmp_path: Path):
+        union, _subset, config = _overlapping_registry(tmp_path)
+
+        spy = _run_verification_spy()
+        with patch.object(verify, 'run_verification', new=spy):
+            result = await run_scoped_verification(
+                tmp_path, config, [union], task_files=['scripts/tool.py'], role='merge',
+            )
+
+        assert result.passed
+        executed = _executed_tests(spy)
+        assert _targets(executed['scripts']) == ('scripts/tests/',)
+        assert executed['tests/scripts'] == _SUBSET_COMMAND
+
+    @pytest.mark.asyncio
+    async def test_force_workspace_merge_full_breadth_drops_it_too(self, tmp_path: Path):
+        union, _subset, config = _overlapping_registry(tmp_path)
+
+        spy = _run_verification_spy()
+        with patch.object(verify, 'run_verification', new=spy):
+            result = await run_scoped_verification(
+                tmp_path, config, [union], force_workspace=True, role='merge',
+            )
+
+        assert result.passed
+        executed = _executed_tests(spy)
+        assert _targets(executed['scripts']) == ('scripts/tests/',)
+        assert executed['tests/scripts'] == _SUBSET_COMMAND
+
+    @pytest.mark.asyncio
+    async def test_full_verification_hands_run_verification_the_pruned_set(self, tmp_path: Path):
+        _union, _subset, config = _overlapping_registry(tmp_path)
+
+        spy = _run_verification_spy()
+        with patch.object(verify, 'run_verification', new=spy):
+            result = await verify.run_full_verification(tmp_path, config)
+
+        assert result.passed
+        executed = _executed_tests(spy)
+        assert _targets(executed['scripts']) == ('scripts/tests/',)
+        assert executed['tests/scripts'] == _SUBSET_COMMAND
+
+    @pytest.mark.asyncio
+    async def test_task_role_runs_the_declared_union_verbatim(self, tmp_path: Path):
+        union, subset, config = _overlapping_registry(tmp_path)
+
+        spy = _run_verification_spy()
+        with patch.object(verify, 'run_verification', new=spy):
+            result = await run_scoped_verification(
+                tmp_path, config, [union, subset], task_files=['scripts/tool.py'], role='task',
+            )
+
+        assert result.passed
+        assert _executed_tests(spy)['scripts'] == _UNION_COMMAND
+
+    @pytest.mark.asyncio
+    async def test_scoped_merge_breadth_runs_the_declared_union_verbatim(self, tmp_path: Path):
+        """A touched conftest full-suites its module at scoped breadth, unpruned."""
+        union, _subset, config = _overlapping_registry(tmp_path, breadth='scoped')
+        conftest = tmp_path / 'scripts' / 'tests' / 'conftest.py'
+        conftest.parent.mkdir(parents=True)
+        conftest.write_text('import pytest\n')
+
+        spy = _run_verification_spy()
+        with patch.object(verify, 'run_verification', new=spy):
+            result = await run_scoped_verification(
+                tmp_path, config, [union], task_files=['scripts/tests/conftest.py'], role='merge',
+            )
+
+        assert result.passed
+        assert _executed_tests(spy)['scripts'] == _UNION_COMMAND
 
 
 # ---------------------------------------------------------------------------
@@ -1031,7 +1140,7 @@ class TestRemoteSpecAuthoritativeModuleRegistry:
     — but under ``merge_verify_breadth='full'``
     ``verify_plan.effective_merge_module_configs`` prefers
     ``config.module_configs_or_empty``, which on this leg is the REMOTE host's
-    own ``_discover_module_configs`` walk. So the passed set was thrown away
+    own ``discover_module_configs`` walk. So the passed set was thrown away
     and a divergent laptop checkout decided the merge.
 
     Each test below pins BOTH halves of the infidelity, which are distinct

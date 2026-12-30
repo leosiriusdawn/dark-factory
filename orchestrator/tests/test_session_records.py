@@ -1,4 +1,4 @@
-"""Tests for orchestrator.session_records: the session-record schema and its store under the fleet root.
+"""Tests for shared.session.records: the session-record schema and its store under the fleet root.
 
 Covers the schema/contract round-trips (SCHEMA_VERSION, the enums, SessionRecord
 to/from dict/json and its field coercions), slug sanitization and the
@@ -16,8 +16,7 @@ import pytest
 from _session_record_fixtures import make_record
 from _utf8_codec import names_the_utf8_codec
 from shared.process_identity import ProcessIdentity
-
-from orchestrator import session_records
+from shared.session import records as session_records
 
 # ---------------------------------------------------------------------------
 # Step-1: schema / contract

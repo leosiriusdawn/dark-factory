@@ -8,7 +8,7 @@ from typing import Any
 
 import pytest
 from _eval_refusal import answered
-from shared.cli_invoke import AgentResult
+from shared.cli_result import AgentResult
 
 from orchestrator.evals import compare
 from orchestrator.evals.compare import (

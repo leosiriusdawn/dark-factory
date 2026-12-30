@@ -12,6 +12,7 @@ from unittest.mock import AsyncMock
 import pytest
 
 from fused_memory.config.schema import ReconciliationConfig
+from fused_memory.memory_metadata import CHILD_KINDS, PARENT_ID_KEY
 from fused_memory.models.memory import MemoryCategory, MemoryResult, SourceStore
 from fused_memory.models.reconciliation import (
     EventSource,
@@ -21,7 +22,6 @@ from fused_memory.models.reconciliation import (
 )
 from fused_memory.reconciliation.context_assembler import ContextAssembler
 from fused_memory.reconciliation.prompts.stage1 import CHILD_MEMORY_AUTHORITY_RULE
-from fused_memory.server.grouped_read import CHILD_KINDS, PARENT_ID_KEY
 from reconciliation.consolidator_fixtures import make_consolidator
 from reconciliation.stage_builders import assemble
 
@@ -183,6 +183,10 @@ _NON_CHILD_METADATA = [
     pytest.param(
         {'category': 'procedural_knowledge', PARENT_ID_KEY: 42, 'kind': min(CHILD_KINDS)},
         id='child-kind-with-non-string-parent-id',
+    ),
+    pytest.param(
+        {'category': 'procedural_knowledge', PARENT_ID_KEY: _PARENT_ID, 'kind': ['amendment']},
+        id='unhashable-kind',
     ),
 ]
 

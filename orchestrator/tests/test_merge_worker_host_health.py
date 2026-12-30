@@ -34,10 +34,10 @@ from _merge_lane_fakes import (
 )
 from _orch_helpers import wait_responsive
 from escalation.queue import EscalationQueue
+from shared.branch_names import QueuedBranch
 
 from orchestrator.config import GitConfig, OrchestratorConfig, VerifyRunnerConfig
 from orchestrator.git_ops import GitOps
-from orchestrator.merge_lane.types import QueuedBranch
 from orchestrator.merge_lane.worker import MergeRequest, SpeculativeMergeWorker
 from orchestrator.verify import VerifyResult
 from orchestrator.verify_runner import MergeVerifySpec
@@ -86,7 +86,7 @@ class _Laptop:
     async def cancel_verify(self) -> int:
         return self.cancel_rc
 
-    async def reap_idle_gates(self) -> None:
+    async def launch_remote_reapers(self) -> None:
         return None
 
     async def run_merge_verify(self, merge_sha: str, spec: MergeVerifySpec) -> VerifyResult:

@@ -41,12 +41,12 @@ from unittest.mock import patch
 
 import pytest
 from _canned_mcp import CannedMCP
-from escalation.archive import archive_dir_for_date
 from escalation.classify import effective_benign
 from escalation.models import NOTE_TO_FILE_CLASS, RESOLUTION_CLASSES, Escalation
-from escalation.note_to_file import file_note_to_file
+from escalation.note_to_file import NOTE_TO_FILE_RESOLUTION, NOTE_TO_FILE_RESOLVER
 from escalation.queue import EscalationQueue
 from escalation.server import create_server
+from shared.escalation_layout import archive_dir_for_date
 from starlette.testclient import (
     TestClient,  # noqa: F401  (route tests use the `client` conftest fixture)
 )
@@ -74,7 +74,7 @@ SRC_ROW4 = 'gate-src-row4'          # PENDING (rejected class) → unclassified
 SRC_ROW5 = 'gate-src-row5'          # benign, stamped (L0 age-out auto-dismiss)
 SRC_STRAND = 'gate-src-strand'      # stale-strand, stamped (L0 strand sweep)
 SRC_MOOT = 'gate-src-moot'          # moot-terminal-subject, stamped (via the server)
-SRC_NOTE = 'gate-src-note-to-file'  # note-to-file, stamped (filed resolved by file_note_to_file)
+SRC_NOTE = 'gate-src-note-to-file'  # note-to-file, stamped (seeded resolved, as the filing door files a note)
 SRC_SKETCH = 'gate-src-sketch10'    # PENDING, root and archive (PRD sketch #10)
 
 # Deterministic escalation ids (task_id embedded per the esc-{task}-{seq} form).
@@ -116,7 +116,7 @@ def _live_queue(tmp_path: Path) -> EscalationQueue:
 
 
 def _make_config(tmp_path: Path, *, known_project_roots: list[Path] | None = None) -> DashboardConfig:
-    """DashboardConfig pointed at *tmp_path* (mirrors test_tab_escalation_analytics._make_config)."""
+    """DashboardConfig pointed at *tmp_path* (mirrors test_api_escalation_analytics._make_config)."""
     return DashboardConfig(project_root=tmp_path, known_project_roots=known_project_roots or [])
 
 
@@ -266,7 +266,7 @@ async def _build_live_boundary_archive(queue: EscalationQueue, server: Any) -> _
     ))
 
     # --- Row 2: L2 cluster resolved with class='benign'; members inherit the
-    #     stamp via the cascade (resolved_by='l2-cascade:<L2 id>'). ---
+    #     stamp via the cascade (cascade_parent_id=<L2 id>, the L2's resolver). ---
     _submit_pending(queue, ID_ROW2_M1, 'g2m1', SRC_ROW2_MEMBER, level=1, filed_at=_BASE + timedelta(hours=1))
     _submit_pending(queue, ID_ROW2_M2, 'g2m2', SRC_ROW2_MEMBER, level=1, filed_at=_BASE + timedelta(hours=2))
     _submit_pending(
@@ -274,7 +274,7 @@ async def _build_live_boundary_archive(queue: EscalationQueue, server: Any) -> _
         members=[ID_ROW2_M1, ID_ROW2_M2],
     )
     queue.resolve(ID_ROW2_L2, 'cluster ruling', resolution_class='benign')
-    cascade_by = f'l2-cascade:{ID_ROW2_L2}'
+    cascade_by = None  # the L2's own resolver, which this close leaves unset
     arch.records.append(_RecordExpectation(
         ID_ROW2_L2, SRC_ROW2_L2, 2, 'resolved', 'benign', 'stamped', resolved_by=None,
     ))
@@ -325,7 +325,8 @@ async def _build_every_class_archive(queue: EscalationQueue, server: Any) -> _Li
     (``dismiss_all_pending`` with a strand threshold, the reaper's path) stamps
     ``'stale-strand'``, the server's ``resolve_issue`` stamps
     ``'moot-terminal-subject'`` and every remaining class except
-    ``'note-to-file'``, which ``file_note_to_file`` files already resolved.
+    ``'note-to-file'``, which is seeded already resolved with the note-to-file
+    vocabulary, as the filing door's note step writes it.
     """
     arch = await _build_live_boundary_archive(queue, server)
 
@@ -355,12 +356,20 @@ async def _build_every_class_archive(queue: EscalationQueue, server: Any) -> _Li
             esc_id, source, 0, 'resolved', cls, 'stamped', resolved_by='interactive',
         ))
 
-    file_note_to_file(queue, Escalation(
-        id=ID_NOTE, task_id='gnote', agent_role=SRC_NOTE, severity='info',
-        category='design_concern', summary=f'boundary gate {ID_NOTE}',
-        timestamp=_iso(_BASE + timedelta(hours=30)), status='pending', level=0,
-        note_to_file=True,
-    ))
+    # A reader fixture: the archive builder pins the note's explicit id and its
+    # seeded timestamp, which the filing door would mint and stamp itself, so
+    # the note is seeded through the queue with the note-to-file vocabulary.
+    queue.submit_resolved(
+        Escalation(
+            id=ID_NOTE, task_id='gnote', agent_role=SRC_NOTE, severity='info',
+            category='design_concern', summary=f'boundary gate {ID_NOTE}',
+            timestamp=_iso(_BASE + timedelta(hours=30)), status='pending', level=0,
+            note_to_file=True, resolution_action='close_only',
+        ),
+        NOTE_TO_FILE_RESOLUTION,
+        resolved_by=NOTE_TO_FILE_RESOLVER,
+        resolution_class=NOTE_TO_FILE_CLASS,
+    )
     arch.records.append(_RecordExpectation(
         ID_NOTE, SRC_NOTE, 0, 'resolved', NOTE_TO_FILE_CLASS, 'stamped',
         resolved_by='escalation-server',
@@ -458,7 +467,7 @@ class TestAlphaChokepointRoundTrip:
         assert r4_after is not None and r4_after.status == 'pending'  # queue reject left it untouched too
 
         # --- Row 2: resolving the L2 with class='benign' cascades the stamp to
-        #     every member L1 (stamped-inherited via resolved_by='l2-cascade:<id>'). ---
+        #     every member L1 (stamped-inherited; each names the L2 in cascade_parent_id). ---
         l2 = queue.get(ID_ROW2_L2)
         assert l2 is not None and l2.status == 'resolved'
         assert l2.resolution_class == 'benign'
@@ -469,7 +478,8 @@ class TestAlphaChokepointRoundTrip:
             assert m.status in ('resolved', 'dismissed')
             assert m.resolution_class == 'benign'
             assert effective_benign(m) == ('benign', 'stamped')
-            assert m.resolved_by == f'l2-cascade:{ID_ROW2_L2}'
+            assert m.cascade_parent_id == ID_ROW2_L2
+            assert m.resolved_by == l2.resolved_by
 
         # --- Row 5: age-out auto-dismiss → the reaper-sweep per-path benign
         #     default is stamped (resolved_by='auto-dismissed'). ---
@@ -511,7 +521,8 @@ class TestAggregateOverLiveArchive:
         # truth (cascade members + age-out record → benign & stamped; the
         # unstamped resume → actionable & inferred; the rejected row-4 record →
         # pending, unclassified). effective_benign is the shared predicate (INV-5).
-        payload = build_escalation_analytics(corpus)
+        # Off the loop, as the route runs it (api/escalations.py; INV-8).
+        payload = await asyncio.to_thread(build_escalation_analytics, corpus)
         (entry,) = payload['per_project']
         _assert_origin_matches(entry['origin']['sources'], arch)
 
@@ -525,7 +536,8 @@ class TestAggregateOverLiveArchive:
         server = _make_server(queue)
         arch = await _build_live_boundary_archive(queue, server)
 
-        (entry,) = build_escalation_analytics(_walk(tmp_path))['per_project']
+        payload = await asyncio.to_thread(build_escalation_analytics, _walk(tmp_path))
+        (entry,) = payload['per_project']
 
         samples = entry['lifespan']['samples']
         flow_daily = entry['workflow']['flow_daily']
@@ -678,11 +690,11 @@ class TestEndpointOverLiveArchive:
 class TestFrontendPayloadContract:
     """Every leaf key the δ/ε/ζ components consume is present + typed over the live payload.
 
-    Pins the producer (γ) to its three consumers without a JS runtime: the
-    fields asserted here are exactly those read by the analytics tab (δ,
-    test_tab_escalation_analytics.py), the StatTile strip (ε,
-    test_tab_escalations.py), and the mini-Sankey flow diagram (ζ,
-    test_esc_flow_diagram.py). A subset (``<=``) check per object so a
+    Pins the producer (γ) to its three consumers: the fields asserted here
+    are exactly those read by the analytics tab (δ), the StatTile strip (ε)
+    and the mini-Sankey flow diagram (ζ), rendered in
+    dashboard/tests/js/render_escalation_analytics.test.mjs (δ, ζ) and
+    dashboard/tests/js/render_escalation_tabs.test.mjs (ε). A subset (``<=``) check per object so a
     render-when-present extra (e.g. ``triage_segments``, ``samples_downsampled``)
     never trips the contract, while a DROPPED consumed key fails loudly.
     """

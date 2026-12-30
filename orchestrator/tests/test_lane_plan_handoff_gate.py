@@ -33,7 +33,7 @@ from _workflow_helpers import (
 )
 from escalation.models import Escalation
 from escalation.queue import EscalationQueue
-from shared.cli_invoke import AgentResult
+from shared.cli_result import AgentResult
 
 from orchestrator.agents.review_briefing import ReviewBriefing
 from orchestrator.artifacts import LanePlanFaultKind

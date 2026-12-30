@@ -62,6 +62,7 @@ import sys
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 
+from fused_memory.backends.graphiti_client import IdentityCaller
 from fused_memory.models.scope import Scope
 from fused_memory.services.journaled_ops import journaled_op
 from fused_memory.utils.store_mutation_preflight import assert_store_mutation_allowed
@@ -147,16 +148,22 @@ async def enumerate_graphiti_namespace(
 
 
 async def purge_graphiti_namespace(graphiti: GraphitiBackend, namespace: str) -> dict:
-    """Best-effort ``MATCH (n) DETACH DELETE n`` against the *namespace* graph."""
-    graph = graphiti.graph_access.graph(namespace)
-    try:
-        await graph.query('MATCH (n) DETACH DELETE n', op='purge_graphiti_namespace')
-    except Exception as e:
-        logger.warning(
-            "purge_knowlive_namespace: failed to purge graph '%s': %s",
-            namespace, e,
-        )
-        return {'ok': False, 'error': str(e)}
+    """Best-effort ``MATCH (n) DETACH DELETE n`` against the *namespace* graph,
+    under its MAINTENANCE identity lock.
+
+    A busy lock raises IdentityLockBusy before the delete; a failed delete is
+    reported in the result instead.
+    """
+    async with graphiti.bounded_identity_locks((namespace,), caller=IdentityCaller.MAINTENANCE):
+        graph = graphiti.graph_access.graph(namespace)
+        try:
+            await graph.query('MATCH (n) DETACH DELETE n', op='purge_graphiti_namespace')
+        except Exception as e:
+            logger.warning(
+                "purge_knowlive_namespace: failed to purge graph '%s': %s",
+                namespace, e,
+            )
+            return {'ok': False, 'error': str(e)}
     return {'ok': True, 'error': None}
 
 
@@ -367,6 +374,8 @@ async def run(
         return report
 
     # --- Mutate: purge both stores, then retire the stale-flag edges. ---
+    # A busy namespace graph raises IdentityLockBusy out of the graph purge
+    # and ends the run here, before either store is touched.
     async with journaled_op(
         stores.write_journal, 'purge_knowlive_namespace_graph_purge', {'namespace': namespace},
         source='maintenance', project_id=namespace,

@@ -14,16 +14,17 @@ later extraction replaces one port with its module object.
 """
 from __future__ import annotations
 
-from collections.abc import Awaitable, Callable, Collection
+from collections.abc import Awaitable, Callable, Collection, MutableMapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Protocol
 
 from orchestrator.event_store import EventStore
+from orchestrator.merge_lane.batch_state import EntryVerdict
 from orchestrator.merge_lane.dead_base_ledger import DeadBaseSite, VoidPoint
+from orchestrator.merge_lane.known_red_arm import KnownRedHandles
 from orchestrator.merge_lane.main_health_probe import MainHealthProbeHandles
 from orchestrator.merge_lane.remerge_base import DispatchAnchor, RemergeClaim
-from orchestrator.merge_lane.scan_lane import EntryVerdict
 from orchestrator.merge_lane.tested_tree import TestedTree
 from orchestrator.merge_lane.types import (
     CapPermit,
@@ -33,7 +34,6 @@ from orchestrator.merge_lane.types import (
     InflightEntrySlot,
     InflightVerifyResult,
     ItemLifecycleState,
-    MergeOutcome,
     MergeRequest,
     RealMergeItem,
     RemergeBase,
@@ -43,7 +43,6 @@ from orchestrator.merge_lane.types import (
 )
 from orchestrator.merge_lane.verify_failure_outcome import DryRunInvestigationHandles
 from orchestrator.merge_lane.vouching_verdict import Vouch
-from orchestrator.merge_verify_facts import ChainDepthReason
 from orchestrator.verify_runner import HostLease, RunnerUnavailable
 
 
@@ -109,7 +108,6 @@ class ChainPlanning:
     it returns, and an external cancel propagates after releasing it."""
     decide_successor_base: Callable[[InflightEntrySlot], None]
     """Decide what the merger held on the slot's entry stacks on."""
-    note_tip_result: Callable[[ChainDepthReason | None, int, MergeOutcome | None], None]
     note_verdict: Callable[[EntryVerdict], bool]
     """Settle a verdict over the dispatch's own members in the batch state,
     before their reservation ends; True when it began a culprit scan."""
@@ -148,8 +146,8 @@ class DispatchRemerge:
     claim_remerge_base: Callable[[RealMergeItem, str, SpecPermit | None], RemergeClaim]
     emit_stale_discard: Callable[[str, str, RemergeBase], None]
     """``(task_id, reason, anchor)``: the ``speculative_discard`` row of a stale merge."""
-    remerge: Callable[[MergeRequest, float | None, RemergeClaim], Awaitable[SpeculativeItem]]
-    """``(req, started_monotonic, claim)``: re-merge *req* onto the claim's anchor."""
+    remerge: Callable[[RealMergeItem, RemergeClaim], Awaitable[SpeculativeItem]]
+    """``(item, claim)``: re-merge *item*'s request onto the claim's anchor, keeping the CAS retries it spent."""
     dispatch_anchor: Callable[[RealMergeItem, str], DispatchAnchor]
     """(item, main_sha): the base policy for *item*, whether its tree lacks the live tip, and whether that tip is still provisional (``tip_pending``, task 12569) (merge_lane/remerge_base.py::dispatch_anchor)"""
 
@@ -215,12 +213,10 @@ class VerifyRetryBudgets:
     """The per-task post-merge verify retry ledgers and their caps, shared by
     reference with the train path and finalize."""
 
-    timeouts: dict[str, int]
-    enospc_retries: dict[str, int]
-    narrowed_retries: dict[str, int]
+    timeouts: MutableMapping[str, int]
+    enospc_retries: MutableMapping[str, int]
     max_timeouts: int
     max_enospc: int
-    max_narrowed: int
 
 
 @dataclass(frozen=True)
@@ -230,10 +226,12 @@ class LaneVerifyContext:
     retry_budgets: Callable[[], VerifyRetryBudgets]
     event_store: Callable[[], EventStore | None]
     escalation_queue: Callable[[], Any]
-    quarantine_divergent: Callable[[str], None]
+    quarantine_divergent: Callable[[str, str], None]
     halt_hook: Callable[[str], None]
     """The synchronous all-lane halt a concluded cross-check divergence fires,
     so the queue stops before any further adoption (task 2886)."""
     dry_run_handles: Callable[[], DryRunInvestigationHandles]
     main_health_probe: Callable[[], MainHealthProbeHandles]
+    known_red: Callable[[], KnownRedHandles | None] = lambda: None
+    """The known-red book and control spawner the lane's own in-flight verify carries (task 12435)."""
 

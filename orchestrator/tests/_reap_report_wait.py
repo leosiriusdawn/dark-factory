@@ -6,8 +6,7 @@ import time
 from pathlib import Path
 
 import pytest
-
-from orchestrator import session_reaper
+from shared.session import reaper as session_reaper
 
 
 def await_reap_report(root: Path, *, deadline_secs: float = 120.0) -> None:

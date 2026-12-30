@@ -4,10 +4,8 @@ Task 2165: ``OutcomeKind(StrEnum)`` is the enumerated contract for the
 ``data['outcome']`` values emitted by ``_emit_merge_attempt`` (merge_queue.py).
 These tests pin: the exact 26-member vocabulary, str-compatibility (existing
 ``==``/``in``/json comparisons must keep working unchanged), the
-``is_terminal`` classification, byte-identical payloads through the real
-``EventStore`` emit chokepoint, and the non-terminal set as a frozen contract
-(stated at ``orchestrator/src/orchestrator/merge_lane/types.py::_NON_TERMINAL_OUTCOMES``)
-and its scripts/ mirror.
+``is_terminal`` classification, and byte-identical payloads through the real
+``EventStore`` emit chokepoint.
 """
 
 from __future__ import annotations
@@ -17,7 +15,7 @@ import sqlite3
 from pathlib import Path
 
 import pytest
-from _scripts_loader import load_script
+from shared.merge_outcomes import NON_TERMINAL_OUTCOMES
 
 from orchestrator.event_store import EventStore
 from orchestrator.merge_lane.types import OutcomeKind
@@ -104,11 +102,9 @@ class TestOutcomeKindIsTerminal:
         legitimately EMPTY, so there is nothing a retry could add.  Keeping it
         OUT of the non-terminal frozen set is what classifies an already-landed
         attempt as finished rather than still live."""
-        from orchestrator.merge_lane.types import _NON_TERMINAL_OUTCOMES
-
         assert OutcomeKind.plan_files_already_landed.is_terminal is True
         assert (
-            OutcomeKind.plan_files_already_landed not in _NON_TERMINAL_OUTCOMES
+            OutcomeKind.plan_files_already_landed not in NON_TERMINAL_OUTCOMES
         )
 
     def test_screen_failed_is_terminal(self) -> None:
@@ -119,8 +115,7 @@ class TestOutcomeKindIsTerminal:
 
     def test_plan_files_cross_repo_is_terminal(self) -> None:
         """The new cross-repo outcome is TERMINAL (ends the merge attempt) and
-        stays OUT of the non-terminal frozen set, so the frozen contract pinned
-        by ``TestOutcomeKindFrozenContract`` is unaffected."""
+        stays OUT of the non-terminal set."""
         assert OutcomeKind('plan_files_cross_repo').is_terminal is True
         assert 'plan_files_cross_repo' not in _NON_TERMINAL_VALUES
 
@@ -151,33 +146,6 @@ class TestOutcomeKindPayloadIdentity:
         conn.close()
         assert rows == [(member.value,)], f'rows={rows}'
         assert isinstance(rows[0][0], str)
-
-
-class TestOutcomeKindFrozenContract:
-    """Pins the non-terminal set as a frozen contract, and its scripts/ mirror to it.
-
-    The set decides which merge_attempt outcomes mean the attempt or merge is
-    still live; the contract lives at
-    ``orchestrator/src/orchestrator/merge_lane/types.py::_NON_TERMINAL_OUTCOMES``.
-    ``test_non_terminal_set_is_frozen`` pins it against this file's literal.
-    ``scripts/merge_lane_throughput.py::NON_TERMINAL_OUTCOMES`` keeps it as
-    literal strings because scripts/ must import without orchestrator;
-    ``test_merge_lane_throughput_mirror_matches`` loads that script by path and
-    compares its copy to ``OutcomeKind.is_terminal``.
-    """
-
-    def test_non_terminal_set_is_frozen(self) -> None:
-        non_terminal = {m for m in OutcomeKind if not m.is_terminal}
-        assert non_terminal == {OutcomeKind(v) for v in _NON_TERMINAL_VALUES}
-
-    def test_merge_lane_throughput_mirror_matches(self) -> None:
-        script = load_script('merge_lane_throughput.py', '_merge_lane_throughput_outcome_mirror')
-        expected = {m.value for m in OutcomeKind if not m.is_terminal}
-        assert expected == script.NON_TERMINAL_OUTCOMES, (
-            'scripts/merge_lane_throughput.py::NON_TERMINAL_OUTCOMES has drifted from '
-            'orchestrator/src/orchestrator/merge_lane/types.py::_NON_TERMINAL_OUTCOMES: '
-            f'mirror={sorted(script.NON_TERMINAL_OUTCOMES)} canonical={sorted(expected)}'
-        )
 
 
 # ---------------------------------------------------------------------------

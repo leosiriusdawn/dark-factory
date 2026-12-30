@@ -13,7 +13,15 @@ from df_pytest_child_env import workspace_child_env
 pytestmark = pytest.mark.medium
 
 FORBIDDEN_ROOTS = frozenset({'orchestrator', 'fused_memory', 'dashboard', 'escalation'})
-ALLOWED_SHARED_MODULES = ('shared.defects', 'shared.project_layout', 'shared.task_metadata')
+ALLOWED_SHARED_MODULES = (
+    'shared.defects',
+    'shared.project_layout',
+    'shared.run_events',
+    'shared.runs_read',
+    'shared.task_metadata',
+    'shared.task_priorities',
+    'shared.tasks_db_readonly',
+)
 FILER_TOOLS_ONLY_MODULES = ('shared.mcp_session', 'httpx')
 FILER_LAYERS = ('filer_tools', 'filer_tasks', 'filer_state', 'filer')
 FILER_CLIENT_FEED_IMPORTS = frozenset({'contract', 'defect_ref', 'policy', 'inbox', *FILER_LAYERS})

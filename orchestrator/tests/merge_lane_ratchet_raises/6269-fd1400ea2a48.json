@@ -1,0 +1,18 @@
+{
+  "task_id": "6269",
+  "reason": "the budget carry across re-merges, review fix: rebased_head.py::carry_cas_retries adds the one branch that keeps a request's spent CAS retries on a RealMergeItem re-merge (written as a match, which measures 1 where the if/and form measured 2)",
+  "measures": [
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/rebased_head.py",
+      "baseline": 6,
+      "current": 7
+    },
+    {
+      "measure": "total:cognitive",
+      "key": "<cluster>",
+      "baseline": 6075,
+      "current": 6076
+    }
+  ]
+}

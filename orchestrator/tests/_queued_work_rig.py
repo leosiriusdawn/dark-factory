@@ -16,19 +16,21 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import Any
 from unittest.mock import AsyncMock
 
 import pytest
 from _orch_helpers import HermeticMcpSession
 from _park_test_helpers import make_task
+from _scheduler_owner import Schedulers
 from escalation.queue import EscalationQueue
+from shared.scheduler_overrides import OverrideStore
 from shared.task_read import TaskAbsent, TaskFound, TaskRead
 
 from orchestrator.attempt_register import AttemptOrigin
-from orchestrator.config import EarlyStartConfig, OrchestratorConfig
+from orchestrator.config import OrchestratorConfig
 from orchestrator.event_store import EventStore, EventType
 from orchestrator.lock_table import Edge, EdgeKind
-from orchestrator.overrides import OverrideStore
 from orchestrator.scheduler import Scheduler
 
 FIXED_DT = datetime(2026, 12, 4, 0, 0, 0, tzinfo=UTC)
@@ -78,43 +80,61 @@ class Rig:
         )
 
 
+def rig_config(project_root: Path, **fields: Any) -> OrchestratorConfig:
+    """The rig's holder limits on the code defaults, the switch at its code default; *fields* set or override any other field."""
+    return OrchestratorConfig(**{
+        'project_root': project_root,
+        'max_per_module': 1,
+        'lock_depth': 12,
+        'max_concurrent_tasks': 36,
+        'module_overrides': {'two.py': 2, 'wide.py': 36},
+        **fields,
+    })
+
+
+def pin_switch(config: OrchestratorConfig, switch: bool | None) -> None:
+    """Pin *config*'s ``early_start.enabled`` to *switch*; None leaves the code default."""
+    if switch is not None:
+        config.early_start.enabled = switch
+
+
 def build_rig(
+    schedulers: Schedulers,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     *,
-    switch: bool = True,
+    switch: bool | None = None,
     project_root: Path | None = None,
     pinned: tuple[str, ...] = (),
     time_source: Callable[[], float] | None = None,
     escalations: Path | None = None,
+    config: OrchestratorConfig | None = None,
+    mcp_session: HermeticMcpSession | None = None,
 ) -> Rig:
     """A started Scheduler whose status writes are mocked.
 
-    *project_root* defaults to *tmp_path*; each id in *pinned* is pinned in
-    order; *time_source* is the monotonic clock (the real one when None).
-    *escalations*, when given, is the escalation queue's directory, wired
-    before start-up as the harness wires it.
+    *switch* goes to :func:`pin_switch`.  *project_root* defaults to
+    *tmp_path*; each id in *pinned* is pinned in order; *time_source* is the
+    monotonic clock (the real one when None).  *escalations*, when given, is the escalation queue's directory,
+    wired before start-up as the harness wires it.  *config*, when given,
+    replaces the one *switch* and *project_root* describe; *mcp_session*
+    replaces a fresh :class:`HermeticMcpSession`.
     """
-    config = OrchestratorConfig(
-        project_root=project_root or tmp_path,
-        max_per_module=1,
-        lock_depth=12,
-        max_concurrent_tasks=36,
-        module_overrides={'two.py': 2, 'wide.py': 36},
-        early_start=EarlyStartConfig(enabled=switch),
-    )
+    if config is None:
+        config = rig_config(project_root or tmp_path)
+        pin_switch(config, switch)
     overrides = OverrideStore(tmp_path / 'overrides.db')
     for task_id in pinned:
         overrides.set_override(str(config.project_root), task_id, pinned=True)
     store = EventStore(tmp_path / 'runs.db', 'run-1')
-    scheduler = Scheduler(
+    scheduler = schedulers.own(Scheduler(
         config,
-        mcp_session=HermeticMcpSession(),
+        mcp_session=mcp_session if mcp_session is not None else HermeticMcpSession(),
         wall_time_source=lambda: FIXED_DT,
         time_source=time_source,
         event_store=store,
         override_store=overrides,
-    )
+    ))
     if escalations is not None:
         scheduler.escalation_queue = EscalationQueue(escalations)
     scheduler.finish_startup()

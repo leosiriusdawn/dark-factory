@@ -22,7 +22,7 @@ from escalation.categories import (
     UnregisteredEscalationCategory,
     require_registered_category,
 )
-from escalation.models import Escalation
+from escalation.models import Escalation, ResolutionEvent
 from escalation.queue import EscalationQueue
 from escalation.server import create_server
 
@@ -166,7 +166,7 @@ class TestQueueChokepoint:
         assert stored.category == 'review_due'
 
     def test_submit_resolved_rejects_before_mutating(self, queue: EscalationQueue):
-        resolved: list[Escalation] = []
+        resolved: list[ResolutionEvent] = []
         queue.set_resolve_callback(resolved.append)
         esc = _esc(queue, 'nope')
 

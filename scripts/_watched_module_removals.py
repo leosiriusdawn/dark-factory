@@ -8,9 +8,10 @@ of the moment and absent at HEAD, plus when the first mainline commit removing
 one of them landed.
 
 Pure in its inputs: the caller names the repository, the moment, the watched
-paths and the logger, so nothing here reads a clock, the environment or a
-module global. Stdlib-only, like its importer. Every failure is reported
-through ``log.warning`` and answers "no removals": a probe that cannot read the
+paths, the logger and the Runner git goes through, so nothing here reads a
+clock, the environment or a module global. It imports only the stdlib and the
+sibling scripts/_systemd.py's Runner. Every failure is reported through
+``log.warning`` and answers "no removals": a probe that cannot read the
 history must never be taken to have found one.
 
 Import-resolution contract: this stays a flat sibling in scripts/, which a
@@ -19,10 +20,11 @@ directly executed script finds because its own directory is sys.path[0].
 
 from __future__ import annotations
 
-import subprocess
 from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Protocol
+
+from _systemd import Runner, default_runner
 
 GIT_TIMEOUT_SECS = 5
 
@@ -42,7 +44,11 @@ class ModuleRemovals:
 
 
 def removals_since(
-    repo_dir: str, since: float, watched: Sequence[str], log: Warns
+    repo_dir: str,
+    since: float,
+    watched: Sequence[str],
+    log: Warns,
+    run: Runner = default_runner,
 ) -> ModuleRemovals | None:
     """Return the watched .py files the mainline of *repo_dir* has removed since *since*.
 
@@ -53,75 +59,67 @@ def removals_since(
     Returns None when nothing was removed, and after a WARNING when git could
     not answer.
     """
-    base = _mainline_commit_at(repo_dir, since, log)
+    git = _Git(repo_dir, log, run)
+    base = _mainline_commit_at(git, since)
     if base is None:
         return None
-    removed = _removed_paths(repo_dir, base, watched, log)
+    removed = _removed_paths(git, base, watched)
     if not removed:
         return None
-    first_landed = _first_removal_epoch(repo_dir, base, removed, log)
+    first_landed = _first_removal_epoch(git, base, removed)
     if first_landed is None:
         return None
     return ModuleRemovals(removed, first_landed)
 
 
-def _git_stdout(repo_dir: str, args: list[str], purpose: str, log: Warns) -> str | None:
-    """Return the stdout of ``git -C <repo_dir> <args>``, or None after a WARNING naming *purpose*."""
-    try:
-        result = subprocess.run(
-            ["git", "-C", repo_dir, *args],
-            capture_output=True,
-            text=True,
-            timeout=GIT_TIMEOUT_SECS,
-        )
-    except Exception as exc:
-        log.warning(f"{purpose}: git raised {exc!r}; {_NO_ANSWER}")
-        return None
-    if result.returncode != 0:
-        log.warning(
-            f"{purpose}: git exited {result.returncode}: {result.stderr.strip()}; {_NO_ANSWER}"
-        )
-        return None
-    return result.stdout
+@dataclass(frozen=True)
+class _Git:
+    repo_dir: str
+    log: Warns
+    run: Runner
+
+    def stdout(self, args: list[str], purpose: str) -> str | None:
+        """Return the stdout of ``git -C <repo_dir> <args>``, or None after a WARNING naming *purpose*."""
+        result = self.run(["git", "-C", self.repo_dir, *args], GIT_TIMEOUT_SECS)
+        if result.rc is None:
+            self.log.warning(f"{purpose}: git could not run ({result.failure}); {_NO_ANSWER}")
+            return None
+        if result.rc != 0:
+            self.log.warning(
+                f"{purpose}: git exited {result.rc}: {result.stderr.strip()}; {_NO_ANSWER}"
+            )
+            return None
+        return result.stdout
 
 
-def _mainline_commit_at(repo_dir: str, epoch: float, log: Warns) -> str | None:
-    stdout = _git_stdout(
-        repo_dir,
+def _mainline_commit_at(git: _Git, epoch: float) -> str | None:
+    stdout = git.stdout(
         ["rev-list", "-1", "--first-parent", f"--before=@{int(epoch)}", "HEAD"],
         "module-removal probe: mainline commit at the baseline",
-        log,
     )
     if stdout is None:
         return None
     commit = stdout.strip()
     if not commit:
-        log.warning(
+        git.log.warning(
             f"module-removal probe: no mainline commit at or before {int(epoch)}; {_NO_ANSWER}"
         )
         return None
     return commit
 
 
-def _removed_paths(
-    repo_dir: str, base: str, watched: Sequence[str], log: Warns
-) -> tuple[str, ...]:
-    stdout = _git_stdout(
-        repo_dir,
+def _removed_paths(git: _Git, base: str, watched: Sequence[str]) -> tuple[str, ...]:
+    stdout = git.stdout(
         ["diff", "--no-renames", "--name-only", "-z", "--diff-filter=D", base, "HEAD", "--", *watched],
         "module-removal probe: watched modules removed since the baseline",
-        log,
     )
     if stdout is None:
         return ()
     return tuple(path for path in stdout.split("\0") if path.endswith(".py"))
 
 
-def _first_removal_epoch(
-    repo_dir: str, base: str, removed: tuple[str, ...], log: Warns
-) -> int | None:
-    stdout = _git_stdout(
-        repo_dir,
+def _first_removal_epoch(git: _Git, base: str, removed: tuple[str, ...]) -> int | None:
+    stdout = git.stdout(
         [
             "log",
             "--first-parent",
@@ -133,14 +131,13 @@ def _first_removal_epoch(
             *removed,
         ],
         "module-removal probe: landing time of the first removal",
-        log,
     )
     if stdout is None:
         return None
     try:
         return min(int(epoch) for epoch in stdout.split())
     except ValueError:
-        log.warning(
+        git.log.warning(
             f"module-removal probe: no landing time for {list(removed)} in {stdout!r}; "
             f"{_NO_ANSWER}"
         )

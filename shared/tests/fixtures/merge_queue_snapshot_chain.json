@@ -1,0 +1,250 @@
+{
+  "entries": [
+    {
+      "task_id": "14669",
+      "branch": "14669",
+      "state": "verifying",
+      "enqueued_at": 1797752479.784768,
+      "age_secs": 302.6522126197815,
+      "position": 0,
+      "waiter_alive": true,
+      "worktree": "/home/leo/src/dark-factory/.worktrees/_merge-57e15a59",
+      "pre_rebased": true,
+      "request_id": "mr-197f8f8d",
+      "lane": "normal",
+      "host": "verify-trial",
+      "verify_started_at": 1797752524.4521372,
+      "verify_age_secs": 257.98484349250793,
+      "verify_base": {
+        "main_sha": "3264e904528b5c728fbe8f23ddf0e5f2eaae8e66",
+        "merge_base_sha": "3264e904528b5c728fbe8f23ddf0e5f2eaae8e66"
+      },
+      "tree": {
+        "base_commit": "3264e904528b5c728fbe8f23ddf0e5f2eaae8e66",
+        "root_commit": "3264e904528b5c728fbe8f23ddf0e5f2eaae8e66",
+        "members": [
+          {
+            "request_id": "mr-197f8f8d",
+            "task_id": "14669",
+            "merge_commit": "d80c24dee9b8e4d19b2e5e9b07a33b93d2aa7034",
+            "tip": "4a428e43eb73097b4dad14ca0d3baa43f7f5eb80",
+            "own": true
+          },
+          {
+            "request_id": "mr-938d09ae",
+            "task_id": "10621",
+            "merge_commit": "d8e580472bbd2639b29fe07238bb24c4624e348e",
+            "tip": "4b213d979bfacf05a0e06c14563bbda89e9d12ef",
+            "own": true
+          }
+        ]
+      },
+      "cleared_at": null,
+      "alone": false,
+      "in_scan": false
+    },
+    {
+      "task_id": "10621",
+      "branch": "10621",
+      "state": "queued",
+      "enqueued_at": 1797752518.756002,
+      "age_secs": 263.6809787750244,
+      "position": 1,
+      "waiter_alive": true,
+      "worktree": null,
+      "pre_rebased": true,
+      "request_id": "mr-938d09ae",
+      "lane": "normal",
+      "host": null,
+      "verify_started_at": null,
+      "verify_age_secs": null,
+      "verify_base": null,
+      "tree": null,
+      "cleared_at": null,
+      "alone": false,
+      "in_scan": false
+    }
+  ],
+  "depth": 2,
+  "head_of_line": "14669",
+  "verify_in_progress": {
+    "task_id": "14669",
+    "phase": "verifying",
+    "age_secs": 302.6522126197815,
+    "verify_age_secs": 257.98484349250793
+  },
+  "is_wip_halted": false,
+  "halt_owner_esc_id": null,
+  "lane_halt_kind": null,
+  "operator_halt": null,
+  "occupancy": {
+    "hosts_total": 3,
+    "hosts_busy": 1,
+    "by_host": {
+      "verify-trial": "14669"
+    },
+    "inflight_by_host": {
+      "verify-trial": [
+        "14669"
+      ]
+    },
+    "inflight_total": 1,
+    "leases": [
+      {
+        "host": "verify-trial",
+        "task_id": "14669",
+        "request_id": "mr-197f8f8d",
+        "activity": "verifying",
+        "host_quarantined": false
+      }
+    ],
+    "verifying_by_host": {
+      "verify-trial": [
+        "14669"
+      ]
+    }
+  },
+  "evidence": {
+    "rebuilt_ok": true,
+    "scanning": true,
+    "scan_queue": []
+  },
+  "rates": {
+    "defect_rate": 0.0765840220385675,
+    "cleared_defect_rate": 0.003076923076923077,
+    "unscannable_share": 0.19444444444444445,
+    "scan_tree_cost": 0.09892096987976223,
+    "n": {
+      "defect_rate": 343,
+      "cleared_defect_rate": 45,
+      "unscannable_share": 16,
+      "scan_tree_cost": 99
+    }
+  },
+  "timing_budgets": {
+    "authorised_command_budget_secs": 7200,
+    "no_progress_budget_secs": 7800,
+    "no_progress_probe_secs": 60,
+    "worktree_grace_secs": 9000,
+    "periodic_reap_min_age_secs": 18000
+  },
+  "restart_drain": {
+    "admission_halted": false,
+    "admission_halt_reason": null,
+    "verifies_in_flight": [
+      {
+        "task_id": "14669",
+        "host": "verify-trial",
+        "kind": "verify",
+        "started_ts": 1797752524.4521372,
+        "deadline_ts": 1797759724.4521372
+      }
+    ]
+  },
+  "hosts": [
+    {
+      "name": "local",
+      "is_local": true,
+      "slot_state": "free",
+      "quarantined": false,
+      "quarantine_class": null,
+      "unavailable_since": null,
+      "unavailable_secs": null,
+      "streak": null,
+      "reason": null,
+      "kind": null,
+      "sticky": null,
+      "identity": null,
+      "task_held_by": null
+    },
+    {
+      "name": "verify-trial",
+      "is_local": false,
+      "slot_state": "busy",
+      "quarantined": false,
+      "quarantine_class": null,
+      "unavailable_since": null,
+      "unavailable_secs": null,
+      "streak": null,
+      "reason": null,
+      "kind": null,
+      "sticky": null,
+      "identity": null,
+      "task_held_by": null
+    },
+    {
+      "name": "laptop",
+      "is_local": false,
+      "slot_state": "free",
+      "quarantined": false,
+      "quarantine_class": null,
+      "unavailable_since": null,
+      "unavailable_secs": null,
+      "streak": null,
+      "reason": null,
+      "kind": null,
+      "sticky": null,
+      "identity": null,
+      "task_held_by": null
+    }
+  ],
+  "suffix_conflict_graph": {
+    "nodes": [
+      "mr-938d09ae"
+    ],
+    "textual_edges": [],
+    "footprint_edges": [],
+    "conflicts_with_main": []
+  },
+  "metrics": {
+    "retries_per_landing": 0,
+    "drift_at_detection": {
+      "count": 0,
+      "last": null,
+      "mean": null,
+      "max": null
+    },
+    "landings_total": 3,
+    "retries_total": 0
+  },
+  "frozen_prefix": {
+    "request_ids": [
+      "mr-197f8f8d"
+    ],
+    "tip_merge_commit": "d8e580472bbd2639b29fe07238bb24c4624e348e",
+    "verify_depth": 1
+  },
+  "two_layer_invariants": [],
+  "verify_base_divergences": [],
+  "chain_reservations": [
+    {
+      "owner_task_id": "14669",
+      "link_task_ids": [
+        "10621"
+      ],
+      "tip": "d8e580472bbd2639b29fe07238bb24c4624e348e",
+      "seconds_left": 6948.032258065417
+    }
+  ],
+  "parked_dispatches": {
+    "no_host": 0,
+    "anchor_pending": 0
+  },
+  "speculation": {
+    "depth": 4,
+    "held_by_merger": 1,
+    "spec_base": null,
+    "prefetched_task_id": null,
+    "pending_spec_base": "d8e580472bbd2639b29fe07238bb24c4624e348e",
+    "pending_predecessor_task_id": "14669",
+    "slot_available": 3,
+    "inflight_speculative": 0
+  },
+  "resource_audit": {
+    "speculation_accounting": [],
+    "worktree_ledger": []
+  },
+  "owned_merge_worktrees": [
+    "/home/leo/src/dark-factory/.worktrees/_merge-57e15a59"
+  ]
+}

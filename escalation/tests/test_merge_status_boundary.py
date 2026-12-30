@@ -34,15 +34,15 @@ from orchestrator.merge_lane import (
     InFlightMergeRegistry,
     MergeOutcome,
     MergeRequest,
-    QueuedBranch,
     WaiterRecord,
-    coalesce_or_enqueue_merge_request,
+    dedupe_merge_request,
     enqueue_merge_request,
     landing_evidence,
 )
 from orchestrator.merge_lane import worker as merge_worker
 from orchestrator.merge_lane.intake import register_and_enqueue_merge_request
 from orchestrator.merge_lane.queue_store import MergeQueueStore
+from shared.branch_names import QueuedBranch
 from shared.merge_state import (
     EPISTEMIC_STATES,
     LIVE_STATES,
@@ -336,8 +336,8 @@ async def _absorb_by_door_coalesce(
 ) -> str:
     queue: asyncio.Queue[MergeRequest] = asyncio.Queue()
     loser = _request(world, primary.task_id)
-    assert (await coalesce_or_enqueue_merge_request(queue, primary, store, registry)).dispatched
-    assert (await coalesce_or_enqueue_merge_request(queue, loser, store, registry)).in_flight
+    assert (await dedupe_merge_request(queue, primary, store, registry)).dispatched
+    assert (await dedupe_merge_request(queue, loser, store, registry)).in_flight
     return loser.request_id
 
 

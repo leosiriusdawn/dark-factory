@@ -12,6 +12,7 @@ from unittest.mock import patch
 
 import pytest
 from _canned_mcp import CannedMCP, _raw_row
+from _escalation_rows import escalation_queue_row
 from _served_reads import forget_served_reads
 from escalation.models import Escalation
 from escalation.queue import EscalationQueue
@@ -111,13 +112,7 @@ def _views() -> dict:
 
 def _queues(*esc_ids: str) -> dict:
     """``build_escalation_queues`` output: one projA subsection holding a pending row per id."""
-    rows = [
-        {
-            'id': esc_id, 'task_id': '1', 'level': 0, 'status': 'pending',
-            'summary': 'oops', 'project': 'projA', 'project_root': '/p/projA',
-        }
-        for esc_id in esc_ids
-    ]
+    rows = [escalation_queue_row(esc_id, summary='oops') for esc_id in esc_ids]
     return {
         'subsections': [{
             'id': '/p/projA', 'label': 'projA', 'kind': 'orchestrator',

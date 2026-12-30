@@ -22,7 +22,7 @@ carries the runs that may be.
 
 Registering a real module config makes the list non-empty, which is by itself
 sufficient to bypass the fallback builder entirely. These tests assert that
-routing against the PRODUCTION functions (``_discover_module_configs``,
+routing against the PRODUCTION functions (``config.discover_module_configs``,
 ``derive_modules``, ``OrchestratorConfig.for_module``,
 ``derive_verify_plan``, ``_executed_module_configs_from_plan``) rather than
 reimplementations, so the guard cannot drift from the routing it protects.
@@ -39,11 +39,11 @@ from collections.abc import Callable
 
 import pytest
 import yaml
-from module_budget_family import min_budget
 from orchestrator.config import ModuleConfig, OrchestratorConfig
 from orchestrator.module_charter import derive_modules
+from verify_budget_policy import min_budget
 
-from orchestrator import verify
+from orchestrator import verify_budget
 
 pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]
 
@@ -115,7 +115,7 @@ def test_tests_scripts_is_a_registered_module_config(
     # (1) Discovery registers it at all.
     assert MODULE_PREFIX in discovered, (
         f'{MODULE_PREFIX}/orchestrator.yaml is not discovered by the production '
-        f'config._discover_module_configs walk (task 3350). Without it, a diff '
+        f'config.discover_module_configs walk (task 3350). Without it, a diff '
         f'confined to {MODULE_PREFIX}/ leaves module_configs EMPTY, which is the '
         'sole trigger for _build_fallback_config — whose __fallback__ branch '
         'hands back the whole-fleet test_command that measured 1800.66s / '
@@ -310,7 +310,7 @@ def test_executed_for_touched_is_hermetic_against_the_ambient_orch_config_path(
     dependency exists at all.
 
     The post-fix GREEN is reachable rather than assumed, measured at that same
-    base: ``_discover_module_configs``, ``derive_verify_plan`` and
+    base: ``config.discover_module_configs``, ``derive_verify_plan`` and
     ``verify._executed_module_configs_from_plan`` are all unaffected by the
     poisoned env — they read this module's own yaml and the config they are
     handed, never ``ORCH_CONFIG_PATH``.
@@ -392,12 +392,12 @@ def test_executed_for_touched_is_hermetic_against_the_ambient_orch_config_path(
 # produced it, and the sizing rule are recorded ONCE, in the MEASUREMENT
 # PROVENANCE block above verify_command_timeout_secs in
 # tests/scripts/orchestrator.yaml. Read them there rather than copying them here.
-MEASURED_SUITE_WORST_SECS = 735.0351408086717
+MEASURED_SUITE_WORST_SECS = 843.4122545998544
 # DERIVED from the measurement above, never hand-set beside it, so the two
-# cannot silently diverge again — see module_budget_family.min_budget's docstring
-# for the rot that motivated this and
-# test_min_module_budget_is_derived_from_the_measured_worst_run for the guard
-# that makes it a property here.
+# cannot silently diverge again — see the docstring of
+# test_min_module_budget_is_derived_from_the_measured_worst_run below for the
+# rot that motivated this (task 3703) and for the guard that makes it a
+# property here.
 #
 # CORRECTED IN PLACE (task 4320): this used to call a LOCAL `_min_budget` copy
 # defined a few lines above, one of three spellings of a single derivation
@@ -417,10 +417,10 @@ def test_min_module_budget_is_derived_from_the_measured_worst_run() -> None:
     had since recorded a 233.50s worst run of the VERBATIM command this module
     declares — so the yaml's own worst figure was gated by NOTHING, and the two
     sibling guards could only NAME the staleness in their comment blocks
-    (``test_scripts_module_config.py``'s ``MIN_MODULE_BUDGET_SECS`` comment and
-    ``module_budget_family.min_budget``'s docstring, which inherited it from
-    ``test_module_verify_budgets.py``, both call it
-    out verbatim) rather than fail on it. Deriving the floor is what turns that
+    (``test_scripts_module_config.py``'s ``MIN_MODULE_BUDGET_SECS`` comment and,
+    at the time, the shared ``min_budget`` helper's docstring, which inherited
+    it from ``test_module_verify_budgets.py``, both called it out verbatim)
+    rather than fail on it. Deriving the floor is what turns that
     from a documented observation into a property.
 
     SCOPE (task 3703 amendment pass, CORRECTED IN PLACE by task 4320). This
@@ -434,7 +434,7 @@ def test_min_module_budget_is_derived_from_the_measured_worst_run() -> None:
     claimed here."
 
     THAT FOLLOW-UP IS TASK 4320 AND IT LANDED. There is no local copy any more:
-    ``min_budget`` is imported from ``module_budget_family``, the family's one
+    ``min_budget`` is imported from ``verify_budget_policy``, the family's one
     implementation, and ``test_module_verify_budgets.py::
     test_the_budget_family_derives_every_floor_from_one_canonical_expression``
     reads EVERY member's published pair and evaluates each floor expression in a
@@ -471,8 +471,9 @@ def test_min_module_budget_is_derived_from_the_measured_worst_run() -> None:
 
     (iii) The derivation is NON-DEGENERATE for this suite. ``min_budget``
         floors to the nearest 100s, so a cheap suite derives a floor of ZERO:
-        ``test_module_verify_budgets.py`` documents exactly that case for
-        sampler (``min_budget(22.49) == 0``), where the corresponding budget
+        ``test_module_verify_budgets.py`` documents that case, which held for
+        sampler (``min_budget(22.49) == 0``) until task 5280 re-measured it,
+        and where the corresponding budget
         assertion becomes VACUOUSLY true. At this suite's measured cost it does
         not degenerate, and this pins that — so assertion (b) of
         ``test_tests_scripts_module_carries_its_own_tight_verify_budget`` below
@@ -512,7 +513,7 @@ def test_min_module_budget_is_derived_from_the_measured_worst_run() -> None:
         f'MEASURED_SUITE_WORST_SECS={MEASURED_SUITE_WORST_SECS} (task 3703). '
         'min_budget floors to the nearest 100s, so a worst run under 50s '
         'derives a ZERO floor — the degenerate case test_module_verify_budgets.py '
-        'records for sampler (min_budget(22.49) == 0), where the >= floor '
+        'documents (sampler was in it, min_budget(22.49) == 0, until task 5280), where the >= floor '
         'assertion passes for ANY declared budget. This suite measures far above '
         'that, so a zero here means the measurement was lost, not that the suite '
         'got cheap'
@@ -553,7 +554,7 @@ def test_tests_scripts_module_carries_its_own_tight_verify_budget(
       here, at the level where it can actually hold: a hang in this suite
       surfaces in minutes instead of consuming the whole-fleet budget.
 
-    (d) exercises the REAL precedence mechanism (``verify._resolve_verify_timeout``)
+    (d) exercises the REAL precedence mechanism (``verify_budget.resolve_verify_timeout``)
     rather than restating it, so the assertion cannot drift from the code that
     implements it.
     """
@@ -613,13 +614,13 @@ def test_tests_scripts_module_carries_its_own_tight_verify_budget(
     cfg = OrchestratorConfig(
         project_root=REPO_ROOT, verify_command_timeout_secs=root_budget
     )
-    resolved = verify._resolve_verify_timeout(cfg, mc, is_cold=False)
+    resolved = verify_budget.resolve_verify_timeout(cfg, mc, is_cold=False, merge_cold=False)
     assert resolved == mc.verify_command_timeout_secs, (
-        f'_resolve_verify_timeout returned {resolved} for a warm verify, not the '
+        f'verify_budget.resolve_verify_timeout returned {resolved} for a warm verify, not the '
         f'module budget {mc.verify_command_timeout_secs} (task 3350) — the '
         'per-module override is not reaching the code path that enforces it'
     )
     assert resolved != root_budget, (
-        f'_resolve_verify_timeout returned the repo-root global {root_budget} '
+        f'verify_budget.resolve_verify_timeout returned the repo-root global {root_budget} '
         f'rather than the module budget for {MODULE_PREFIX}'
     )

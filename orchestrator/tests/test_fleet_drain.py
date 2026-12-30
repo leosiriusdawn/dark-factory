@@ -56,6 +56,13 @@ def _request_fields(**overrides: object) -> dict[str, object]:
     return fields
 
 
+def _request() -> DrainRequest:
+    """The record ``_request_fields()`` reads as, typed for direct use."""
+    return DrainRequest(
+        unit=UNIT, invocation_id=INVOCATION, sweep_pid=SWEEP_PID, requested_ts=REQUESTED_TS,
+    )
+
+
 def _write_request(tmp_path: Path, payload: object) -> Path:
     path = drain_request_path(tmp_path, UNIT)
     path.write_text(json.dumps(payload))
@@ -297,6 +304,16 @@ class TestDrainEventTracker:
         assert tracker.shutdown([_verify('a')], now=REQUESTED_TS + 3.0) == ()
 
 
+class TestDrainRequestHolder:
+    def test_the_holder_names_the_sweep_pid_and_the_invocation_it_targets(self) -> None:
+        """A halt's holder identifies the sweep process and the incarnation it
+        targets, so an operator reading get_merge_halt_status can find it."""
+        holder = _request().holder
+
+        assert str(SWEEP_PID) in holder
+        assert INVOCATION in holder
+
+
 class _FakeLane:
     """An ``AdmissionPort`` whose snapshot reports what it was told to hold."""
 
@@ -309,9 +326,11 @@ class _FakeLane:
         self.obeys = obeys
         self.halted = False
         self.halt_reasons: list[str] = []
+        self.halt_holders: list[str | None] = []
 
-    def halt_admission(self, reason: str) -> None:
+    def halt_admission(self, reason: str, *, holder: str | None = None) -> None:
         self.halt_reasons.append(reason)
+        self.halt_holders.append(holder)
         self.halted = self.obeys
 
     def resume_admission(self) -> None:
@@ -360,6 +379,16 @@ class TestDrainParticipant:
         assert lane.halted is True
         assert lane.halt_reasons[0] == f'fleet restart drain requested_ts={REQUESTED_TS}'
         assert [(e.outcome, e.waited_secs) for e in events] == [(DrainOutcome.DRAINED, 30.0)]
+
+    async def test_an_honoured_request_names_its_sweep_as_the_halt_holder(
+        self, tmp_path: Path,
+    ) -> None:
+        lane = _FakeLane()
+        _write_request(tmp_path, _request_fields())
+
+        await self._participant(tmp_path, lane, []).on_heartbeat_pass()
+
+        assert lane.halt_holders == [_request().holder]
 
     async def test_the_acknowledgement_is_read_back_from_the_lane(self, tmp_path: Path) -> None:
         lane = _FakeLane(obeys=False)

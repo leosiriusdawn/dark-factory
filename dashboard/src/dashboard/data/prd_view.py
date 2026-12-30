@@ -30,15 +30,18 @@ from types import MappingProxyType
 from typing import Any, TypeVar
 
 from shared.capability_manifest import CapabilityManifestDoc, ManifestTask
+from shared.gate_declaration import gate_declaration
 from shared.process_identity import Liveness
 from shared.task_deferral import (
     CALLER_KINDS,
     STALE_CONDITION_AFTER_SECS,
     CarriedByDeferral,
     Deferral,
+    EscalationState,
     InvalidRecord,
     NeedsHumanReason,
     PlanningDeferral,
+    UntilEscalationDeferral,
     needs_human,
     parse_record,
 )
@@ -187,6 +190,7 @@ class ViewInput(enum.StrEnum):
     ACTIVITY = 'activity'
     SIGNALS = 'signals'
     LIVENESS = 'liveness'
+    HOLD_ESCALATIONS = 'hold_escalations'
     SCHEDULER_STATE = 'scheduler_state'
 
 
@@ -338,11 +342,6 @@ _LISTED_IDS_CAP = 5
 V = TypeVar('V')
 
 
-def is_human_gate(metadata: Mapping[str, Any]) -> bool:
-    """A deterministic task that always escalates: it waits on a human, never a dispatch."""
-    return metadata.get('task_kind') == 'deterministic' and metadata.get('always_escalates') is True
-
-
 def is_ready(
     task_id: int,
     row: Mapping[str, Any] | None,
@@ -364,7 +363,7 @@ def is_ready(
     return (
         _dependencies_met(row, status_map)
         and milestone_status(metadata, now) not in _UNDISPATCHABLE_MILESTONES
-        and not is_human_gate(metadata)
+        and not gate_declaration(metadata).is_human_gate
     )
 
 
@@ -765,7 +764,8 @@ class PrdViewInputs:
     cannot disagree. ``escalations`` maps a task to its pending human-level
     escalations; ``documents`` holds a document for every PRD
     :func:`open_work_keys` names; ``liveness`` carries the active rows'
-    provenance.
+    provenance, and so does ``hold_escalations``, each until_escalation hold's
+    escalation by id, where an absent id means it was not read.
     """
 
     project_root: str
@@ -776,6 +776,7 @@ class PrdViewInputs:
     activity: Datum[TaskActivity]
     documents: Datum[Mapping[str, PrdDocument]]
     liveness: Datum[Mapping[int, Liveness | None]]
+    hold_escalations: Datum[Mapping[str, EscalationState | None]]
 
 
 # ---------------------------------------------------------------------------
@@ -800,6 +801,7 @@ def build_prd_view(inputs: PrdViewInputs, *, now: datetime) -> Datum[PrdView]:
         ViewInput.ACTIVITY: aged_at(inputs.activity, now),
         ViewInput.SIGNALS: aged_at(inputs.documents, now),
         ViewInput.LIVENESS: aged_at(inputs.liveness, now),
+        ViewInput.HOLD_ESCALATIONS: aged_at(inputs.hold_escalations, now),
     }
     population = aged[ViewInput.STATUS_MAP]
     if not population.value:
@@ -942,6 +944,7 @@ class _RowContext:
     escalations: Mapping[int, tuple[str, ...]]
     activity: TaskActivity
     liveness: Mapping[int, Liveness | None]
+    hold_escalations: Mapping[str, EscalationState | None]
     now: datetime
 
     def document(self, key: str) -> PrdDocument:
@@ -972,6 +975,7 @@ def _shape_view(
         escalations=value(ViewInput.ESCALATIONS),
         activity=value(ViewInput.ACTIVITY),
         liveness=value(ViewInput.LIVENESS),
+        hold_escalations=value(ViewInput.HOLD_ESCALATIONS),
         now=now,
     )
     by_prd: dict[str, list[_Member]] = {}
@@ -1148,6 +1152,9 @@ NEEDS_HUMAN_TEXT: MappingProxyType[NeedsHumanReason, str] = MappingProxyType({
     NeedsHumanReason.HOLDER_DEAD: 'holder dead',
     NeedsHumanReason.HOLDER_OTHER_HOST: 'holder on another host',
     NeedsHumanReason.LIVENESS_UNKNOWN: 'holder liveness unknown',
+    NeedsHumanReason.ESCALATION_RULED: 'escalation ruled',
+    NeedsHumanReason.ESCALATION_MISSING: 'escalation missing',
+    NeedsHumanReason.ESCALATION_UNKNOWN: 'escalation status unknown',
 })
 
 _RECORD_AGAIN = frozenset({NeedsHumanReason.INVALID_RECORD, NeedsHumanReason.LEGACY_UNKNOWN})
@@ -1324,7 +1331,7 @@ def _ruling_refs(open_members: Sequence[_Member], context: _RowContext) -> tuple
 def _actionable_gate(member: _Member, context: _RowContext) -> bool:
     """A human gate that can be ruled on now: no milestone to wait for, blocked or deps met."""
     metadata = _metadata_of(member.row)
-    if member.row is None or not is_human_gate(metadata):
+    if member.row is None or not gate_declaration(metadata).is_human_gate:
         return False
     if milestone_status(metadata, context.now) in _UNDISPATCHABLE_MILESTONES:
         return False
@@ -1358,6 +1365,10 @@ def _deferral_hold(
         context.now,
         _carrier_status(record, context.status_map),
         context.liveness.get(task_id),
+        escalation=(
+            context.hold_escalations.get(record.escalation_id)
+            if isinstance(record, UntilEscalationDeferral) else None
+        ),
     )
     if verdict is not None:
         return verdict

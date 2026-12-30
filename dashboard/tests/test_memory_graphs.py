@@ -181,7 +181,7 @@ def test_a_missing_journal_is_unknown_not_a_quiet_day(client):
 
 def test_a_failed_read_is_unknown_naming_the_error_not_a_500(client):
     with patch(
-        'dashboard.app.get_memory_ops', new=AsyncMock(side_effect=RuntimeError('boom')),
+        'dashboard.api.memory_graphs.get_memory_ops', new=AsyncMock(side_effect=RuntimeError('boom')),
     ):
         resp = client.get(MEMORY_GRAPHS)
 
@@ -194,7 +194,7 @@ def test_a_failed_read_is_unknown_naming_the_error_not_a_500(client):
 
 def test_a_fresh_read_serves_one_reconciling_memory_ops_block(client):
     measured = Datum(_memory_ops(), datetime.now(UTC), DatumState.FRESH, None, BOUND)
-    with patch('dashboard.app.get_memory_ops', new=AsyncMock(return_value=measured)):
+    with patch('dashboard.api.memory_graphs.get_memory_ops', new=AsyncMock(return_value=measured)):
         resp = client.get(MEMORY_GRAPHS)
 
     assert resp.status_code == 200

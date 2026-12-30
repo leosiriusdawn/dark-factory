@@ -1,0 +1,12 @@
+{
+  "task_id": "9152",
+  "reason": "Net-additive (PRD plans/review-all-s3-escalation-server-and-queue-boundary-prd.md task alpha, C1): new merge_lane/queries.py, the typed MergeLaneQueries port and its two state records, whose constructors refuse a state outside their MergeState partition (heuristic 10). total:cognitive 6512 -> 6517 (+5) is exactly queries.py's cognitive 5: _require_state 2 (the isinstance-and-membership check shared by both records), TerminalRequestState.__post_init__ 2 (the partition call plus the reason None-or-MergeReason check) and QueryUnavailable.__init__ 1 (rendering its call arguments into the message). The file adds 125 lines and 35 prose_lines; no other measure moves, and the newly enrolled orchestrator/tests/test_merge_lane_queries.py has private_reads 0. Not a failed refactor.",
+  "measures": [
+    {
+      "measure": "total:cognitive",
+      "key": "<cluster>",
+      "baseline": 6512,
+      "current": 6517
+    }
+  ]
+}

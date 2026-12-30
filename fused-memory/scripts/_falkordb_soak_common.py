@@ -1,9 +1,11 @@
-"""What the fused-memory FalkorDB soak scripts share (task 12459).
+"""What the fused-memory FalkorDB soak scripts share (tasks 12459 and 14521).
 
-falkordb_soak_census.py, falkordb_soak_shapes.py and falkordb_soak_workload.py
-each import this module and never one another: the production refusal every
-entry point applies before it connects, the client it then connects with, the
-server's versions, and the operator listing of an EXPLAIN plan.
+falkordb_soak_census.py, falkordb_soak_shapes.py, falkordb_soak_workload.py and
+falkordb_soak_probes.py each import this module and never one another: the
+refusal of production and of the shared scratch server that every entry point
+applies before it connects, the client it then connects with, the timeout of a
+full-scan count read, the server's versions, and the operator listing of an
+EXPLAIN plan.
 
 A script imports this module beside itself::
 
@@ -21,6 +23,7 @@ from fused_memory.config.falkordb_endpoints import (
     FalkorEndpoint,
     ProductionFalkorDBTarget,
     is_production_falkordb,
+    is_scratch_falkordb,
 )
 
 EXIT_REFUSED = 2
@@ -28,11 +31,22 @@ GRAPH_MODULE_NAME = 'graph'
 COUNT_READ_TIMEOUT_MS = 300_000
 
 
+class ScratchFalkorDBTarget(RuntimeError):
+    """A soak target that is the shared scratch FalkorDB, which tests and evals use."""
+
+
+REFUSED_TARGETS = (ProductionFalkorDBTarget, ScratchFalkorDBTarget)
+
+
 def require_soak_endpoint(host: str, port: int) -> FalkorEndpoint:
     endpoint = FalkorEndpoint(host, port)
     if is_production_falkordb(endpoint):
         raise ProductionFalkorDBTarget(
             f'{endpoint.uri} is the production FalkorDB; the soak tools act only on private soak containers'
+        )
+    if is_scratch_falkordb(endpoint):
+        raise ScratchFalkorDBTarget(
+            f'{endpoint.uri} is the shared scratch FalkorDB; the soak tools act only on private soak containers'
         )
     return endpoint
 

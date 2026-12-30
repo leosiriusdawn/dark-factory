@@ -34,7 +34,9 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 from _orch_helpers import pydantic_spec
 from _recording_event_store import _RecordingEventStore
+from _session_trigger_doubles import DIRECT_INVOKE_TRIGGER
 from _workflow_helpers import fixed_prompt
+from shared.route_rejection import RejectionLayer, RejectionReason, RouteRejection
 
 import orchestrator.routing
 from orchestrator.agents.invoke import AgentResult
@@ -178,7 +180,7 @@ async def _invoke_role(
         ),
         patch.object(wf, '_build_agent_env', return_value=None),
     ):
-        await wf._invoke(role, build_prompt=fixed_prompt(prompt), cwd=cwd)
+        await wf._invoke(role, build_prompt=fixed_prompt(prompt), cwd=cwd, trigger=DIRECT_INVOKE_TRIGGER)
 
 
 async def _invoke_implementer(
@@ -390,7 +392,6 @@ class TestInvokeAdoptsResolveRoute:
             max_turns=17,
             source_layer='policy_rule',
             rule_id='some-rule',
-            rejected=(),
         )
         with (
             patch(
@@ -403,7 +404,7 @@ class TestInvokeAdoptsResolveRoute:
             ) as mock_invoke,
             patch.object(wf, '_build_agent_env', return_value=None),
         ):
-            await wf._invoke(IMPLEMENTER, build_prompt=fixed_prompt('x'), cwd=tmp_path)
+            await wf._invoke(IMPLEMENTER, build_prompt=fixed_prompt('x'), cwd=tmp_path, trigger=DIRECT_INVOKE_TRIGGER)
 
         mock_resolve.assert_called_once()
         route_inputs = mock_resolve.call_args.args[0]
@@ -441,7 +442,7 @@ class TestInvokeThreadsConfigPrices:
             ) as mock_invoke,
             patch.object(wf, '_build_agent_env', return_value=None),
         ):
-            await wf._invoke(IMPLEMENTER, build_prompt=fixed_prompt('x'), cwd=tmp_path)
+            await wf._invoke(IMPLEMENTER, build_prompt=fixed_prompt('x'), cwd=tmp_path, trigger=DIRECT_INVOKE_TRIGGER)
 
         assert mock_invoke.call_args.kwargs.get('prices') is wf.config.prices
 
@@ -462,7 +463,13 @@ class TestInvokeRoutingDecisionRejectedField:
             max_turns=_MAX_TURNS,
             source_layer='policy_rule',
             rule_id='some-rule',
-            rejected=('metadata_override:model-not-in-allowlist',),
+            rejections=(
+                RouteRejection(
+                    RejectionLayer.METADATA_OVERRIDE,
+                    RejectionReason.NOT_IN_ALLOWLIST,
+                    'claude-fable-5',
+                ),
+            ),
         )
         with (
             patch('orchestrator.workflow.resolve_route', return_value=fake_decision),
@@ -472,7 +479,7 @@ class TestInvokeRoutingDecisionRejectedField:
             ),
             patch.object(wf, '_build_agent_env', return_value=None),
         ):
-            await wf._invoke(IMPLEMENTER, build_prompt=fixed_prompt('x'), cwd=tmp_path)
+            await wf._invoke(IMPLEMENTER, build_prompt=fixed_prompt('x'), cwd=tmp_path, trigger=DIRECT_INVOKE_TRIGGER)
 
         entries = _routing_decision_entries(rec)
         assert len(entries) == 1
@@ -480,11 +487,20 @@ class TestInvokeRoutingDecisionRejectedField:
         assert data['source_layer'] == 'policy_rule'
         assert data['rule_id'] == 'some-rule'
         assert data['rejected'] == ['metadata_override:model-not-in-allowlist']
+        assert data['rejections'] == [
+            {
+                'layer': 'metadata_override',
+                'reason': 'model-not-in-allowlist',
+                'model': 'claude-fable-5',
+            },
+        ]
 
         latest = wf.task['metadata']['routing']['latest']
         assert latest['source_layer'] == 'policy_rule'
         assert latest['rule_id'] == 'some-rule'
         assert latest['rejected'] == ['metadata_override:model-not-in-allowlist']
+        # D7: the structured values travel on the event only.
+        assert 'rejections' not in latest
 
 
 @pytest.mark.asyncio
@@ -542,7 +558,6 @@ class TestInvokeThreadsScopeCapacity:
             max_turns=_MAX_TURNS,
             source_layer='config',
             rule_id=None,
-            rejected=(),
         )
         with (
             patch(
@@ -555,7 +570,7 @@ class TestInvokeThreadsScopeCapacity:
             ),
             patch.object(wf, '_build_agent_env', return_value=None),
         ):
-            await wf._invoke(IMPLEMENTER, build_prompt=fixed_prompt('x'), cwd=tmp_path)
+            await wf._invoke(IMPLEMENTER, build_prompt=fixed_prompt('x'), cwd=tmp_path, trigger=DIRECT_INVOKE_TRIGGER)
 
         route_inputs = mock_resolve.call_args.args[0]
         assert route_inputs.scope_capacity == {'claude-fable-5': False}
@@ -573,7 +588,6 @@ class TestInvokeThreadsScopeCapacity:
             max_turns=_MAX_TURNS,
             source_layer='config',
             rule_id=None,
-            rejected=(),
         )
         with (
             patch(
@@ -586,7 +600,7 @@ class TestInvokeThreadsScopeCapacity:
             ),
             patch.object(wf, '_build_agent_env', return_value=None),
         ):
-            await wf._invoke(IMPLEMENTER, build_prompt=fixed_prompt('x'), cwd=tmp_path)
+            await wf._invoke(IMPLEMENTER, build_prompt=fixed_prompt('x'), cwd=tmp_path, trigger=DIRECT_INVOKE_TRIGGER)
 
         route_inputs = mock_resolve.call_args.args[0]
         assert route_inputs.scope_capacity is None
@@ -612,12 +626,17 @@ class TestInvokeThreadsScopeCapacity:
             ) as mock_invoke,
             patch.object(wf, '_build_agent_env', return_value=None),
         ):
-            await wf._invoke(IMPLEMENTER, build_prompt=fixed_prompt('x'), cwd=tmp_path)
+            await wf._invoke(IMPLEMENTER, build_prompt=fixed_prompt('x'), cwd=tmp_path, trigger=DIRECT_INVOKE_TRIGGER)
 
         entries = _routing_decision_entries(rec)
         assert len(entries) == 1
         data = entries[0]['data']
         assert 'metadata_override:model-capacity-exhausted' in data['rejected']
+        assert {
+            'layer': 'metadata_override',
+            'reason': 'model-capacity-exhausted',
+            'model': 'claude-fable-5',
+        } in data['rejections']
         assert data['model'] == 'sonnet'
         assert data['source_layer'] == 'config'
         # Dispatch proceeded with the fallback model (S7: capacity never blocks).
@@ -708,7 +727,7 @@ class TestInvokeRecordsPlanShape:
             ),
             patch.object(wf, '_build_agent_env', return_value=None),
         ):
-            await wf._invoke(IMPLEMENTER, build_prompt=fixed_prompt('x'), cwd=tmp_path)
+            await wf._invoke(IMPLEMENTER, build_prompt=fixed_prompt('x'), cwd=tmp_path, trigger=DIRECT_INVOKE_TRIGGER)
 
         assert seen_shapes == [PlanShape(7, ('a', 'b'))]
         (entry,) = _routing_decision_entries(rec)

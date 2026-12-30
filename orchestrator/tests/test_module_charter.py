@@ -2,9 +2,8 @@
 composition of Lock-charter Contract 1 (metadata.files is ALWAYS file-level;
 coarsen at READ only).
 
-derive_modules and sanitize_files_for_persist replace 4+ per-site
-re-implementations of the strip_directory_locks -> files_to_modules(depth)
-pipeline (see scheduler.py._get_modules / handle_blast_radius_expansion for
+derive_modules replaces 4+ per-site re-implementations of the
+strip_directory_locks -> files_to_modules(depth) pipeline (see scheduler.py._get_modules / handle_blast_radius_expansion for
 the call sites this module consolidates).
 """
 
@@ -15,7 +14,8 @@ import logging
 import pytest
 
 from orchestrator.config import OrchestratorConfig
-from orchestrator.module_charter import derive_modules, sanitize_files_for_persist
+from orchestrator.module_charter import contested_paths, derive_modules
+from orchestrator.pin_reservation import Blocker, BlockerKind
 from orchestrator.scheduler import Scheduler
 
 
@@ -53,22 +53,6 @@ class TestDeriveModules:
             f'Expected an INFO log naming the stripped directory entry; got '
             f'{[record.getMessage() for record in caplog.records]!r}'
         )
-
-
-class TestSanitizeFilesForPersist:
-    """sanitize_files_for_persist(files) -> list[str]."""
-
-    def test_strips_directory_shaped_entries(self):
-        files = ['crates/reify-eval/src', 'a/b.py', 'crates/reify-eval/tests', 'c.rs']
-        assert sanitize_files_for_persist(files) == ['a/b.py', 'c.rs']
-
-    def test_drops_non_string_and_blank_and_whitespace_tokens(self):
-        files = [None, 42, '', '   ', 'src/foo.py']
-        assert sanitize_files_for_persist(files) == ['src/foo.py']
-
-    def test_preserves_order_of_surviving_file_level_entries(self):
-        files = ['z/mod/foo.py', 'crates/reify-eval/src', 'a/mod/bar.py']
-        assert sanitize_files_for_persist(files) == ['z/mod/foo.py', 'a/mod/bar.py']
 
 
 # ---------------------------------------------------------------------------
@@ -208,30 +192,6 @@ class TestGetModulesDoesNotFallThroughToSyntheticLock:
         )
 
 
-class TestSanitizeFilesForPersistKeepsExtensionlessFiles:
-    """The WRITE-path half of the same defect.
-
-    Every ``metadata.files`` write path calls ``sanitize_files_for_persist``.
-    While extension-less files classified as directories, this erased them from
-    ``metadata.files`` on EVERY persist — so even a correctly-declared charter
-    decayed to empty behind the task's back.
-    """
-
-    def test_extensionless_entry_is_preserved(self):
-        assert sanitize_files_for_persist(['hooks/project-checks']) == [
-            'hooks/project-checks'
-        ], (
-            'sanitize_files_for_persist erased a real tracked file from '
-            'metadata.files; the charter would decay to empty on next persist'
-        )
-
-    def test_mixed_list_preserves_both(self):
-        result = sanitize_files_for_persist(
-            ['hooks/pre-commit', 'shared/src/shared/locking.py']
-        )
-        assert result == ['hooks/pre-commit', 'shared/src/shared/locking.py']
-
-
 class TestAlphaStripStillRejectsRealDirectories:
     """Regression pin: the fix must not be over-broad.
 
@@ -263,3 +223,56 @@ class TestAlphaStripStillRejectsRealDirectories:
             f'{path!r} is a submodule mount point and must stay a DIRECTORY; '
             f'admitting it would make a whole vendored submodule declarable'
         )
+
+
+def _key(path: str, depth: int) -> str:
+    return derive_modules([path], depth)[0]
+
+
+class TestContestedPaths:
+    """Lock-key blockers fold back onto the file paths they contest (task 5733)."""
+
+    def test_each_contested_file_is_paired_with_its_holder_in_files_order(self):
+        files = ['a/x.py', 'b/y.py']
+        blockers = [
+            Blocker(_key('b/y.py', 12), 'o2', BlockerKind.HELD),
+            Blocker(_key('a/x.py', 12), 'o1', BlockerKind.HELD),
+        ]
+
+        assert contested_paths(files, blockers, 12) == (('a/x.py', 'o1'), ('b/y.py', 'o2'))
+
+    def test_every_file_under_one_coarse_contested_key_names_its_holder(self):
+        assert _key('pkg/x.py', 1) == _key('pkg/z.py', 1)
+        blockers = [Blocker(_key('pkg/x.py', 1), 'holder', BlockerKind.HELD)]
+
+        assert contested_paths(['pkg/x.py', 'pkg/z.py'], blockers, 1) == (
+            ('pkg/x.py', 'holder'),
+            ('pkg/z.py', 'holder'),
+        )
+
+    def test_the_lowest_blocker_on_a_key_is_the_recorded_holder(self):
+        key = _key('a/x.py', 12)
+        blockers = [
+            Blocker(key, '9', BlockerKind.HELD),
+            Blocker(key, '10', BlockerKind.HELD),
+        ]
+
+        assert contested_paths(['a/x.py'], blockers, 12) == (('a/x.py', '10'),), (
+            'owner ids compare as strings, so "10" sorts before "9"'
+        )
+
+    def test_an_uncontested_file_is_absent(self):
+        blockers = [Blocker(_key('a/x.py', 12), 'o1', BlockerKind.HELD)]
+
+        assert contested_paths(['a/x.py', 'c/free.py'], blockers, 12) == (('a/x.py', 'o1'),)
+
+    def test_a_directory_entry_under_a_contested_key_is_absent(self):
+        assert _key('src/pkg/x.py', 2) == 'src/pkg'
+        blockers = [Blocker('src/pkg', 'o3', BlockerKind.HELD)]
+
+        assert contested_paths(['src/pkg/x.py', 'src/pkg/'], blockers, 2) == (
+            ('src/pkg/x.py', 'o3'),
+        )
+
+    def test_no_blockers_contest_nothing(self):
+        assert contested_paths(['a/x.py', 'b/y.py'], [], 12) == ()

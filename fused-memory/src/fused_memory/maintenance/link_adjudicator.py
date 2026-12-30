@@ -22,8 +22,10 @@ attributable to the one prompt it was asked under. The model is named as
 same adjudicator after the CLI moves it to a newer model.
 :class:`ClaudeShardAsker` is the production asker, in the shape of
 ``middleware/path_scope_adjudicator.py::PathScopeAdjudicator.adjudicate`` and
-``reconciliation/judge.py::Judge._call_judge_cli``: the Claude CLI over OAuth,
-schema-bound output, every tool denied, no MCP servers, a neutral cwd.
+``reconciliation/judge.py::Judge._call_judge_cli``: the Claude CLI,
+schema-bound output, every tool denied, no MCP servers, a neutral cwd. A
+production call runs on the account-pool gate its caller passes (task 10768);
+an asker built without a gate dispatches with no token of its own.
 """
 
 from __future__ import annotations
@@ -38,7 +40,10 @@ from enum import StrEnum
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol, TypeAlias
 
-from shared.cli_invoke import AgentResult, invoke_with_cap_retry, no_mcp_servers_config
+from shared.account_reserve import WorkClass, WorkKind
+from shared.claude_argv import no_mcp_servers_config
+from shared.cli_invoke import AllAccountsCappedException, invoke_with_cap_retry
+from shared.cli_result import AgentResult
 from shared.neutral_cwd import neutral_cli_cwd
 from shared.streak import KeyedStreaks
 
@@ -46,6 +51,8 @@ from fused_memory.maintenance.link_heal import Verdict
 from fused_memory.models.invocation_ledger import InvocationLedger, ledger_invoke_kwargs
 
 if TYPE_CHECKING:
+    from shared.usage_gate import UsageGate
+
     from fused_memory.config.schema import LinkHealConfig
 
 RATER_BRIEF_PATH = (
@@ -200,7 +207,9 @@ async def adjudicate_links(
 
     *ask* defaults to a :class:`ClaudeShardAsker`. *failure_streak* consecutive
     failed shards stop the run: *on_failure_storm* gets the storm summary, and
-    every pair not yet asked fails as not_attempted.
+    every pair not yet asked fails as not_attempted. A usage cap is not a
+    failure: an :class:`~shared.cli_invoke.AllAccountsCappedException` (the
+    cap patience ran out) propagates, and no verdict is returned.
     """
     _refuse_duplicate_keys(pairs)
     ask = ask if ask is not None else ClaudeShardAsker()
@@ -272,8 +281,13 @@ async def _judge_chunk(
 
 
 async def _ask(ask: ShardAsker, shard: Shard) -> ShardReply:
+    # A cap is waited out by invoke_with_cap_retry and is never a failed shard;
+    # only its 14-day sanity bound ends the run, and the caller holds its window
+    # (link_heal asks before ledger.start_run).
     try:
         return await ask(shard)
+    except AllAccountsCappedException:
+        raise
     except Exception as exc:  # any asker fault fails its shard, never the run
         return ShardReply(success=False, detail=f'{type(exc).__name__}: {exc}')
 
@@ -363,8 +377,9 @@ _MAX_TURNS = 3
 #: One shard is up to 40 pairs of two 4,000-character texts: ~80k input tokens.
 _SHARD_TIMEOUT_SECONDS = 900.0
 _SHARD_MAX_BUDGET_USD = 5.0
-#: An operator-run script waits out a usage cap for at most this long per shard.
-_CAP_WAIT_SANITY_SECONDS = 3600.0
+#: The call site's class for the allowance reserve: background work, kept off the
+#: reserve account unless the roster's ``reserve.admit_background_roles`` lists the role.
+WORK_CLASS = WorkClass(kind=WorkKind.BACKGROUND, role='link_adjudicator')
 
 Invoke: TypeAlias = Callable[..., Awaitable[AgentResult]]
 
@@ -372,7 +387,8 @@ Invoke: TypeAlias = Callable[..., Awaitable[AgentResult]]
 class ClaudeShardAsker:
     """Asks one shard of the Claude CLI with the rater brief as its instructions:
     *brief_text* when given, else the brief at *brief_path* read afresh per shard.
-    Each shard's call writes one row to *ledger*; None writes none."""
+    Each shard's call writes one row to *ledger*; None writes none. The call runs
+    on *usage_gate*, the account pool; None dispatches with no token of its own."""
 
     def __init__(
         self,
@@ -384,6 +400,7 @@ class ClaudeShardAsker:
         max_budget_usd: float = _SHARD_MAX_BUDGET_USD,
         max_turns: int = _MAX_TURNS,
         ledger: InvocationLedger | None = None,
+        usage_gate: UsageGate | None = None,
     ) -> None:
         self._brief_text = brief_text
         self._brief_path = brief_path
@@ -392,6 +409,7 @@ class ClaudeShardAsker:
         self._max_budget_usd = max_budget_usd
         self._max_turns = max_turns
         self._ledger = ledger
+        self._usage_gate = usage_gate
 
     async def __call__(self, shard: Shard) -> ShardReply:
         try:
@@ -399,7 +417,7 @@ class ClaudeShardAsker:
             if brief is None:
                 brief = await asyncio.to_thread(self._brief_path.read_text, encoding='utf-8')
             result = await self._invoke(
-                usage_gate=None,
+                usage_gate=self._usage_gate,
                 label=f'link-adjudicator[{shard.model}]',
                 prompt=render_user_prompt(shard),
                 system_prompt=render_system_prompt(brief),
@@ -413,9 +431,11 @@ class ClaudeShardAsker:
                 strict_mcp_config=True,
                 permission_mode='bypassPermissions',
                 timeout_seconds=self._timeout_seconds,
-                cap_wait_sanity_secs=_CAP_WAIT_SANITY_SECONDS,
+                work_class=WORK_CLASS,
                 **ledger_invoke_kwargs(self._ledger),
             )
+        except AllAccountsCappedException:
+            raise
         except Exception as exc:  # a failed call is a failed shard
             return ShardReply(success=False, detail=f'{type(exc).__name__}: {exc}')
         return _shard_reply(result)
@@ -489,17 +509,21 @@ def configured_adjudicator(
     brief_path: Path = RATER_BRIEF_PATH,
     invoke: Invoke = invoke_with_cap_retry,
     ledger: InvocationLedger | None = None,
+    usage_gate: UsageGate | None = None,
 ) -> ConfiguredAdjudicator:
     """The ``link_heal`` leaves and the brief, both read now, bound for a run.
 
     *brief_text* defaults to the brief at *brief_path*, read once here; *ask*
     defaults to a :class:`ClaudeShardAsker` over that same text, calling the CLI
-    through *invoke* and writing each call's row to *ledger*, whose ``run_id`` the
-    adjudicator then names as its ``invocation_run_id`` (*ledger* is unused with *ask*).
+    through *invoke* on *usage_gate* and writing each call's row to *ledger*, whose
+    ``run_id`` the adjudicator then names as its ``invocation_run_id`` (*ledger*
+    and *usage_gate* are unused with *ask*).
     """
     brief = brief_path.read_text(encoding='utf-8') if brief_text is None else brief_text
     if ask is None:
-        ask = ClaudeShardAsker(brief_text=brief, invoke=invoke, ledger=ledger)
+        ask = ClaudeShardAsker(
+            brief_text=brief, invoke=invoke, ledger=ledger, usage_gate=usage_gate,
+        )
         invocation_run_id = None if ledger is None else ledger.run_id
     else:
         invocation_run_id = None

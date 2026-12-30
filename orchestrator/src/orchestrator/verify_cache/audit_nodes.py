@@ -9,9 +9,10 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
+from orchestrator.failing_test_owner import MEMBER_SEPARATOR, FailingTest
 from orchestrator.verify_evidence import Leg, module_leg_name, per_test_unit_id
 
-NODE_SEPARATOR = '::'
+NODE_SEPARATOR = MEMBER_SEPARATOR
 LEG_FILE = '__leg__.py'
 
 #: The legs a LegNode names: the lint and type legs, whose reds name no test.
@@ -69,8 +70,9 @@ AuditNode = PytestNode | LegNode
 
 def parse_node(text: str) -> AuditNode | None:
     """The audit node *text* names, or None for an id the audit never prints."""
-    module, separator, rest = text.partition(NODE_SEPARATOR)
-    if not separator or not module or not rest or module.endswith('.py'):
+    named = FailingTest.parse(text)
+    module, rest = named.member, named.node
+    if module is None:
         return None
     for leg in LEG_NODE_LEGS:
         if rest == f'{LEG_FILE}{NODE_SEPARATOR}{leg}':

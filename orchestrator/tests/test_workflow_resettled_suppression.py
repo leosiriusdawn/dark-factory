@@ -208,6 +208,8 @@ class TestAdjudicateResettled:
         assert role.mcp_families == frozenset()
         assert 'verdict_tools' not in role.mcp_families
         assert role.allowed_tools == []
+        # A no-tool judge (task 14135): '*' with the schema renders `--tools ''`.
+        assert role.disallowed_tools == ['*']
         # Not the comprehensive-reviewer contract (which mandates a verdict call).
         assert role.system_prompt != REVIEWER_COMPREHENSIVE.system_prompt
         # The decisions schema must ride along as output_schema.

@@ -63,6 +63,10 @@ class TestAddMemory:
         assert service.add_memory.await_args.kwargs['content'] == content
         assert reply['task_facts']['tasks'] == [{
             'ref': f'{PROJECT}:{task_id}', 'binding': 'mentioned', 'result_ids': reply['memory_ids'],
+            'links': [
+                {'result_id': memory_id, 'binding': 'mentioned', 'relation': None, 'reading': None}
+                for memory_id in reply['memory_ids']
+            ],
             'lookup': 'found', 'status': 'done', 'title': 'Ship the fix',
             'waits_on': [], 'finished': {'how': 'merged', 'commit': 'abc123def'},
         }]

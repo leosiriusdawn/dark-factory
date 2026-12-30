@@ -8,7 +8,7 @@ from enum import StrEnum
 
 from shared.task_text_fingerprint import TaskTextDrift, task_text_drift, task_text_fingerprint
 
-from orchestrator.artifacts import plan_task_text_fp
+from orchestrator.artifacts import Plan
 from orchestrator.workflow_types import WorkflowState
 
 __all__ = ['PlanTextDriftFinding', 'PlanTextDriftSite', 'find_plan_text_drift']
@@ -47,11 +47,11 @@ class PlanTextDriftFinding:
 
 
 def find_plan_text_drift(
-    plan: Mapping[str, object], task: Mapping[str, object], *, site: PlanTextDriftSite,
+    plan: Plan, task: Mapping[str, object], *, site: PlanTextDriftSite,
 ) -> PlanTextDriftFinding | None:
     """How *plan*'s stamp differs from *task*'s description and details; None when it is current."""
     task_fp = task_text_fingerprint(_text(task, 'description'), _text(task, 'details'))
-    plan_fp = plan_task_text_fp(plan)
+    plan_fp = plan.lifecycle.task_text_fp
     drift = task_text_drift(plan_fp, task_fp)
     if drift is TaskTextDrift.CURRENT:
         return None
@@ -60,7 +60,7 @@ def find_plan_text_drift(
         drift=drift,
         plan_text_fp=plan_fp,
         task_text_fp=task_fp,
-        plan_session_id=str(plan.get('_session_id') or ''),
+        plan_session_id=plan.lifecycle.session_id or '',
     )
 
 

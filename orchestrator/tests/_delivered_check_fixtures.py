@@ -94,3 +94,29 @@ class MarkerRepo:
             return _git(self.root, 'rev-parse', 'HEAD')
         finally:
             _git(self.root, 'checkout', '--quiet', 'main')
+
+    def move_on(self, branch: str, src: str, dst: str, *, text: str | None = None) -> str:
+        """Commit ``git mv src dst`` on top of *branch* (rewriting *dst* with *text* when given);
+        return the new tip."""
+        _git(self.root, 'checkout', '--quiet', branch)
+        try:
+            target = self.root / dst
+            target.parent.mkdir(parents=True, exist_ok=True)
+            _git(self.root, 'mv', src, dst)
+            if text is not None:
+                target.write_text(text, encoding='utf-8')
+                _git(self.root, 'add', dst)
+            _git(self.root, 'commit', '-m', f'move {src} to {dst}')
+            return _git(self.root, 'rev-parse', 'HEAD')
+        finally:
+            _git(self.root, 'checkout', '--quiet', 'main')
+
+    def remove_on(self, branch: str, rel_path: str) -> str:
+        """Commit ``git rm rel_path`` on top of *branch*; return the new tip."""
+        _git(self.root, 'checkout', '--quiet', branch)
+        try:
+            _git(self.root, 'rm', '--quiet', rel_path)
+            _git(self.root, 'commit', '-m', f'remove {rel_path}')
+            return _git(self.root, 'rev-parse', 'HEAD')
+        finally:
+            _git(self.root, 'checkout', '--quiet', 'main')

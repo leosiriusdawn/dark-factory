@@ -56,6 +56,7 @@ from __future__ import annotations
 
 import json
 import re
+import uuid
 from collections.abc import Iterable, Mapping
 from typing import Any, NamedTuple
 
@@ -63,6 +64,7 @@ __all__ = [
     'UUID_PREFIX_OVERRIDE_KEY',
     'PrefixToken',
     'WalkableArguments',
+    'could_prefix_canonical_uuid',
     'find_prefix_tokens',
     'strip_uuid_prefix_override',
     'substitute',
@@ -81,6 +83,28 @@ __all__ = [
 #: ``(?![0-9a-f-])``  not followed by a hex char, and not followed by '-'
 #:                    (so group 1 of a full uuid never matches)
 _PREFIX_RE = re.compile(r'(?<![0-9a-f])(?<![-_])[0-9a-f]{8,31}(?![0-9a-f-])')
+
+
+#: The canonical 8-4-4-4-12 rendering, taken from the stdlib rather than
+#: restated, so the group widths have one source.
+_CANONICAL_UUID_LAYOUT = str(uuid.UUID(int=0))
+_HEX_DIGITS = frozenset('0123456789abcdef')
+
+
+def could_prefix_canonical_uuid(text: str) -> bool:
+    """True iff some canonical uuid rendering starts with *text*.
+
+    The guard uses it to classify a C1 token. A C1 token is always hyphen-free,
+    so only an 8-hex token can qualify, and every id the resolver can return is
+    a canonical rendering: rationale in ``plans/uuid-prefix-resolution-prd.md``
+    §4-C3, erratum 2026-12-24. Pure; never raises.
+    """
+    if len(text) > len(_CANONICAL_UUID_LAYOUT):
+        return False
+    return all(
+        char == '-' if slot == '-' else char in _HEX_DIGITS
+        for char, slot in zip(text, _CANONICAL_UUID_LAYOUT[: len(text)], strict=True)
+    )
 
 
 class PrefixToken(NamedTuple):

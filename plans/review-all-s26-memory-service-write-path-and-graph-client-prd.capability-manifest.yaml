@@ -459,7 +459,7 @@ tasks:
         delivered_check:
           kind: grep
           pattern: "class IdentityLockBusy"
-          paths: ["fused-memory/src/fused_memory/backends/graphiti_client.py"]
+          paths: ["fused-memory/src/fused_memory/backends/identity_lock.py"]
           expect: present
       - name: "lock-wait-bounded-by-config"
         binding: "producer (λ) — identity_lock.acquire_timeout_seconds, default in the schema only (INV-7)"
@@ -475,7 +475,7 @@ tasks:
         delivered_check:
           kind: grep
           pattern: "class IdentityLockReentry"
-          paths: ["fused-memory/src/fused_memory/backends/graphiti_client.py"]
+          paths: ["fused-memory/src/fused_memory/backends/identity_lock.py"]
           expect: present
   - label: "σ"
     task_id: 9198

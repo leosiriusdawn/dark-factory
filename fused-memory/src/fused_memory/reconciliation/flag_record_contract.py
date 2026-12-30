@@ -30,6 +30,8 @@ from dataclasses import dataclass
 from types import MappingProxyType
 from typing import Any, Final, Literal
 
+from shared.agent_identity import parse_agent_identity
+
 __all__ = [
     'FLAG_RECORD_SHAPES',
     'RECON_STAGE_FLAG_KIND_REFUSALS',
@@ -50,8 +52,6 @@ __all__ = [
 STAGE1_FLAG_MARKER_KIND: Final = 'stage1_flag_marker'
 STAGE1_FLAG_KIND: Final = 'stage1_flag'
 STAGE1_FLAG_SUPPRESSION_KIND: Final = 'stage1_flag_suppression'
-
-_RECON_STAGE_AGENT_PREFIX: Final = 'recon-stage-'
 
 FlagTypeField = Literal['flag_type', 'flag_types']
 
@@ -199,7 +199,7 @@ def _as_flag_type_list(value: object) -> list[object]:
 
 def recon_stage_flag_kind_refusal(agent_id: object, metadata: object) -> FlagKindRefusal | None:
     """Return the refusal for a recon-stage write naming a stage-forbidden flag kind, else None."""
-    if not (isinstance(agent_id, str) and agent_id.startswith(_RECON_STAGE_AGENT_PREFIX)):
+    if not parse_agent_identity(agent_id).is_recon_stage:
         return None
     for kind in sorted(flag_record_kinds(metadata)):
         refusal = RECON_STAGE_FLAG_KIND_REFUSALS.get(kind)

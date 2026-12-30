@@ -2267,10 +2267,14 @@ async def fetch_production_rankings(
     no probes, no measurement — carrying the same three non-negotiables,
     each of which exists because of a specific way this can go wrong:
 
-    * the durable write queue is repointed at a per-run temp dir, so this
-      never recovers the live server's in-flight rows into a collection it is
-      about to destroy (``run_bake_off``:3934-3954 states that failure in
-      full);
+    * the service is opened as ``ServiceOpen.NONE``, so no queue store,
+      write journal or graph connection is opened: the pass reaches only the
+      lazily-connecting ``stores.mem0``.  The durable write queue is still
+      repointed at a per-run temp dir, so a future FULL opening here is
+      refused with ``QueueNotServed`` rather than recovering the live
+      server's in-flight rows into a collection it is about to destroy
+      (``bake_off_storage_shape.py::run_bake_off`` states that failure in
+      full; plans/fm-cross-process-identity-exclusion-prd.md ζ the refusal);
     * the pinned embedder key is cleared so mem0 falls back to the real
       ``OPENAI_API_KEY`` — a stub constant vector would make every ranking
       here meaningless;
@@ -2281,7 +2285,7 @@ async def fetch_production_rankings(
     import tempfile
 
     from fused_memory.config.schema import FusedMemoryConfig
-    from fused_memory.maintenance._utils import maintenance_stores
+    from fused_memory.maintenance._utils import ServiceOpen, maintenance_stores
 
     bake = bake_off()
     search_limit: int = int(bake.DEFAULT_SEARCH_LIMIT if limit is None else limit)
@@ -2329,7 +2333,9 @@ async def fetch_production_rankings(
     with reaper.hold_lease(owner=f'read_transform_selection {bake.worker_suffix()}'):
         try:
             bake.drop_collections([collection], qdrant_url=qdrant_url)
-            async with maintenance_stores(config=config) as stores:
+            async with maintenance_stores(
+                config=config, open_as=ServiceOpen.NONE,
+            ) as stores:
                 await bake.seed_arm(stores.mem0, seeded, concurrency=seed_concurrency)
                 fetched = await bake.fetch_arm(
                     stores.mem0, seeded, list(production_queries), [], limit=search_limit,

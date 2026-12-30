@@ -8,10 +8,10 @@ from pathlib import Path
 from unittest.mock import AsyncMock
 
 import pytest
+from _plan_model_helpers import read_model
 from test_plan_revalidation_skip import (
     _confirm,
     _confirm_plan_architect,
-    _finalize_fixture_plan,
     _Fixture,
     _make,
     _scripted_architect,
@@ -24,7 +24,7 @@ from test_workflow_metadata_files_reconcile import (
     _make_replan_workflow,
 )
 
-from orchestrator.artifacts import PLAN_BASE_COMMIT_KEY, TaskArtifacts, plan_base_commit
+from orchestrator.artifacts import PLAN_BASE_COMMIT_KEY, Plan, TaskArtifacts
 from orchestrator.scheduler import files_to_modules
 from orchestrator.workflow import WorkflowOutcome
 
@@ -46,11 +46,12 @@ def _dual_root_artifacts(tmp_path: Path) -> TaskArtifacts:
     artifacts = TaskArtifacts.for_task(worktree, '101')
     artifacts.init('101', 'T', 'd', base_commit='fork111')
     artifacts.write_plan(_one_step_plan())
+    artifacts.confirm_injected_plan()
     return artifacts
 
 
-def test_plan_base_commit_reads_a_stamped_sha():
-    assert plan_base_commit({PLAN_BASE_COMMIT_KEY: 'abc123'}) == 'abc123'
+def test_the_lifecycle_reads_a_stamped_base():
+    assert Plan.from_json({PLAN_BASE_COMMIT_KEY: 'abc123'}).lifecycle.base_commit == 'abc123'
 
 
 @pytest.mark.parametrize('plan', [
@@ -60,8 +61,8 @@ def test_plan_base_commit_reads_a_stamped_sha():
     {PLAN_BASE_COMMIT_KEY: 123},
     {PLAN_BASE_COMMIT_KEY: ['abc']},
 ], ids=['absent', 'empty', 'none', 'int', 'list'])
-def test_plan_base_commit_is_none_for_an_absent_or_malformed_stamp(plan: dict):
-    assert plan_base_commit(plan) is None
+def test_the_lifecycle_base_is_none_for_an_absent_or_malformed_stamp(plan: dict):
+    assert Plan.from_json(plan).lifecycle.base_commit is None
 
 
 def test_stamp_with_base_writes_the_plan_not_the_dispatch_base(tmp_path: Path):
@@ -151,7 +152,7 @@ async def test_confirmed_revalidation_stamps_the_dispatch_base(
 
     assert outcome == WorkflowOutcome.PLANNED
     assert f.artifacts.read_base_commit() == 'oldmain123'
-    assert plan_base_commit(f.artifacts.read_plan()) == 'oldmain123'
+    assert read_model(f.artifacts).lifecycle.base_commit == 'oldmain123'
 
 
 @pytest.mark.parametrize('success', [False, True], ids=['capped', 'no_confirm'])
@@ -163,13 +164,12 @@ async def test_unconfirmed_revalidation_keeps_the_prior_stamp(
         worktree=tmp_path / 'wt', project_root=tmp_path / 'proj',
         changed_files=['mod_a/file.py'], plan_base_commit='planbase789',
     )
-    _finalize_fixture_plan(f)
     _untouching_architect(f, monkeypatch, success=success)
 
     outcome = await f.wf._plan()
 
     assert outcome == WorkflowOutcome.PLANNED
-    assert plan_base_commit(f.artifacts.read_plan()) == 'planbase789'
+    assert read_model(f.artifacts).lifecycle.base_commit == 'planbase789'
 
 
 @pytest.mark.parametrize('stamped_base', ['planbase789', None], ids=['stamped', 'unstamped'])
@@ -192,4 +192,4 @@ async def test_post_review_replan_restores_the_prior_plan_base(
 
     assert outcome == WorkflowOutcome.DONE
     replan.assert_awaited_once()
-    assert plan_base_commit(wf.artifacts.read_plan()) == stamped_base
+    assert read_model(wf.artifacts).lifecycle.base_commit == stamped_base

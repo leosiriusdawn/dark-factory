@@ -29,12 +29,13 @@ from unittest.mock import AsyncMock
 
 import pytest
 from _git_fixtures import seed_repo
-from _merge_lane_fakes import lane_scene_config
+from _merge_lane_fakes import FakeVerifier, lane_scene_config
 from _merge_queue_harness import drive_verify_and_advance
+from shared.branch_names import QueuedBranch
 
 from orchestrator.config import GitConfig, OrchestratorConfig
 from orchestrator.git_ops import GitOps
-from orchestrator.merge_lane.types import InflightEntry, QueuedBranch
+from orchestrator.merge_lane.types import InflightEntry
 from orchestrator.merge_lane.worker import (
     DecidedItem,
     GroupMergeRequest,
@@ -116,7 +117,7 @@ async def test_real_merge_item_lands_via_harness(
     must still land merges exactly as the pre-split product type did.
     """
     queue: asyncio.Queue[MergeRequest] = asyncio.Queue()
-    worker = SpeculativeMergeWorker(git_ops, queue)
+    worker = SpeculativeMergeWorker(git_ops, queue, verifier=FakeVerifier())
 
     wt = await _make_branch_with_file(git_ops, 'union-real', 'real_arm.py', 'x = 1\n')
     req = _make_req('union-real', 'union-real', wt, config)

@@ -15,7 +15,7 @@ from pathlib import Path
 
 from shared.task_store_schema import TASK_STORE_DDL
 
-from fused_memory.middleware.candidate_key import compute_candidate_key
+from fused_memory.utils.candidate_key import compute_candidate_key
 
 CREATED_AT_COLUMNS = ('created_at', 'created_at_source')
 LANDED_FILES_TABLES = ('task_landed_files', 'task_landings')

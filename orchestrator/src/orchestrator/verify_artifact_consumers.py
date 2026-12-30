@@ -1,10 +1,13 @@
 """Which tests consume a behavioural artifact, and which modules own those tests.
 
-A behavioural artifact is a non-``.py``/``.rs`` file whose content is
-behaviour: a script the tests execute, a ``SKILL.md`` loaded verbatim into an
-agent prompt, or the operational yaml the test suites bind to. A diff touching
-one is not trivial, so ``orchestrator/src/orchestrator/verify_plan.py`` routes
-it to the consumers listed here.
+A behavioural artifact is a file whose content is behaviour the change
+classifiers do not see as code: a non-``.py``/``.rs`` file (a script the tests
+execute, a ``SKILL.md`` loaded verbatim into an agent prompt, the operational
+yaml the test suites bind to), or a ``.py`` module whose docstrings or string
+constants an MCP server serves to agents as tool descriptions or instructions.
+A diff touching one is not trivial, so ``orchestrator/src/orchestrator/verify_plan.py``
+and ``orchestrator/src/orchestrator/narrow_gate_plan.py`` route it to the
+consumers listed here. Why: ``docs/narrow-merge-gate.md`` §"Accepted residual risk".
 """
 
 from __future__ import annotations
@@ -62,6 +65,21 @@ BEHAVIOURAL_ARTIFACTS: tuple[ArtifactConsumers, ...] = (
     ArtifactConsumers(
         globs=('dark-factory-orchestrator.yaml',),
         full_suites=('tests/scripts',),
+    ),
+    ArtifactConsumers(
+        globs=(
+            'fused-memory/src/fused_memory/server/tools.py',
+            'fused-memory/src/fused_memory/server/agent_tool_descriptions.py',
+        ),
+        test_files=('fused-memory/tests/test_fused_memory_tool_description_budget.py',),
+    ),
+    ArtifactConsumers(
+        globs=(
+            'escalation/src/escalation/server.py',
+            'escalation/src/escalation/agent_tool_descriptions.py',
+            'escalation/src/escalation/server_instructions.py',
+        ),
+        test_files=('escalation/tests/test_escalation_tool_description_budget.py',),
     ),
 )
 

@@ -18,7 +18,8 @@ from typing import Any
 
 from shared.git_async import GitResult, run_git
 
-from orchestrator.git_ops import GitOps, GitQueryFailed
+from orchestrator.git_ops import GitOps
+from orchestrator.git_run import GitQueryError
 from orchestrator.merge_lane.outcome_facts import ConflictEvidence
 
 logger = logging.getLogger(__name__)
@@ -67,7 +68,7 @@ async def worktree_head(worktree: Path) -> str:
     """*worktree*'s HEAD as a sha, for GitOps methods that run at project_root."""
     result = await _git(worktree, 'rev-parse', 'HEAD')
     if not result.ok or not result.stdout:
-        raise GitQueryFailed(f'cannot resolve HEAD in {worktree}: {result.stderr}')
+        raise GitQueryError(f'cannot resolve HEAD in {worktree}: {result.stderr}')
     return result.stdout
 
 
@@ -191,10 +192,11 @@ async def settle_base_conflict(
 async def _merge_main_in(
     git_ops: GitOps, worktree: Path, conflict: BaseConflict, branch: str, merger: MergerCall,
 ) -> Settlement:
-    merge = await run_git(
-        ['git', 'merge', '--no-ff', '-m', f'Merge main into {branch}', conflict.main_sha],
-        cwd=worktree, timeout=_MERGE_TIMEOUT_SECS, bounded=False,
-    )
+    async with git_ops.skip_worktree_cleared(worktree):
+        merge = await run_git(
+            ['git', 'merge', '--no-ff', '-m', f'Merge main into {branch}', conflict.main_sha],
+            cwd=worktree, timeout=_MERGE_TIMEOUT_SECS, bounded=False,
+        )
     if merge.ok:
         return await _checked_settlement(git_ops, worktree, conflict, branch)
     paths = await _unmerged_paths(git_ops, worktree)
@@ -313,7 +315,7 @@ async def _abort_after_exception(git_ops: GitOps, worktree: Path) -> None:
 async def _head_or_none(worktree: Path) -> str | None:
     try:
         return await worktree_head(worktree)
-    except GitQueryFailed:
+    except GitQueryError:
         return None
 
 

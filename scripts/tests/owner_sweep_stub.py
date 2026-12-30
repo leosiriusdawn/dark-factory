@@ -16,7 +16,7 @@ from pathlib import Path
 
 from _task_db_scan import decode_metadata, tasks_db_path
 from exception_owner_sweep import ActOutcome, Ports, RegisterView, Tally, act, scan
-from fused_memory.middleware.candidate_key import compute_candidate_key
+from fused_memory.utils.candidate_key import compute_candidate_key
 
 NOW = datetime.datetime(2026, 10, 17, 6, 0, tzinfo=datetime.UTC)
 
@@ -48,7 +48,9 @@ class StubMcp:
 
     On the escalation side it keeps the archive: every ``escalate_info`` is a
     record in ``filed`` with the real ``esc-<task_id>-<seq>`` id, and
-    ``get_task_escalations`` answers from it at every level and status.
+    ``get_task_escalations`` answers from it at every level and status.  Both
+    list reads answer a bare record list, as the port carries the real
+    server's list-annotated tools.
     :meth:`route_info_notes` plays the info-L0 router: it converts a note into
     a task titled by the note's summary, which folds onto any non-cancelled
     row of the same candidate key, as a submission does.
@@ -150,20 +152,18 @@ class StubMcp:
             )
         return {'id': task_id, 'updated': True}
 
-    def escalation(self, tool: str, args: Mapping[str, object]) -> Mapping[str, object]:
+    def escalation(self, tool: str, args: Mapping[str, object]) -> object:
         self._record('escalation', tool, args)
         if tool == 'get_pending_escalations':
             own = [{'task_id': entry['task_id']} for entry in self.pending]
-            return {'result': [*self.foreign_pending, *own]}
+            return [*self.foreign_pending, *own]
         if tool == 'get_task_escalations':
             fields = ('id', 'task_id', 'status', 'level')
-            return {
-                'result': [
-                    {field: record[field] for field in fields}
-                    for record in self.filed
-                    if record['task_id'] == args['task_id']
-                ]
-            }
+            return [
+                {field: record[field] for field in fields}
+                for record in self.filed
+                if record['task_id'] == args['task_id']
+            ]
         if tool == 'escalate_info':
             record = self._file_record(dict(args), level=0, status='pending')
             self.pending.append(record)

@@ -34,6 +34,7 @@ from falkordb.asyncio import FalkorDB
 from graphiti_core.errors import EdgeNotFoundError
 
 from fused_memory.backends.graphiti_client import (
+    EdgeEndpointChangedError,
     GraphitiBackend,
     NodeNotFoundError,
     _MultiTenantFalkorDriver,
@@ -246,6 +247,62 @@ def _topology_graph(make_graph_mock, *, source_uuid, target_uuid, node_exists=Tr
     graph = make_graph_mock([])
     graph.ro_query = AsyncMock(side_effect=ro_router)
     return graph
+
+
+class TestReassignEdgeBackendCompareAndSwap:
+    """expected_old_endpoint_uuid (task 3010): move an end only if it is still
+    the node the caller read. Checked after the topology read and before any
+    write; a retry of a landed move stays a no-op rather than a refusal."""
+
+    @pytest.mark.asyncio
+    async def test_a_changed_end_is_refused_before_any_write(
+        self, mock_config, make_backend, make_graph_mock,
+    ):
+        graph = _topology_graph(make_graph_mock, source_uuid='src-uuid', target_uuid='tgt-uuid')
+        backend = make_backend(mock_config, graph_access=FakeGraphAccess({'test': graph}))
+
+        with pytest.raises(EdgeEndpointChangedError) as exc_info:
+            await backend.reassign_edge(
+                'edge-uuid', 'new-src-uuid', which_end='source', group_id='test',
+                expected_old_endpoint_uuid='someone-else',
+            )
+
+        message = str(exc_info.value)
+        for fragment in ('edge-uuid', 'source', 'someone-else', 'src-uuid'):
+            assert fragment in message
+        graph.query.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_the_expected_end_moves_as_without_the_guard(
+        self, mock_config, make_backend, make_graph_mock,
+    ):
+        graph = _topology_graph(make_graph_mock, source_uuid='src-uuid', target_uuid='tgt-uuid')
+        backend = make_backend(mock_config, graph_access=FakeGraphAccess({'test': graph}))
+        backend.refresh_entity_summary = AsyncMock(return_value={})
+
+        result = await backend.reassign_edge(
+            'edge-uuid', 'new-src-uuid', which_end='source', group_id='test',
+            expected_old_endpoint_uuid='src-uuid',
+        )
+
+        create_calls = [c for c in graph.query.call_args_list if 'CREATE' in extract_cypher(c)]
+        assert len(create_calls) == 1
+        assert result['moved'] is True
+
+    @pytest.mark.asyncio
+    async def test_a_retry_of_a_landed_move_is_a_noop_not_a_refusal(
+        self, mock_config, make_backend, make_graph_mock,
+    ):
+        graph = _topology_graph(make_graph_mock, source_uuid='src-uuid', target_uuid='tgt-uuid')
+        backend = make_backend(mock_config, graph_access=FakeGraphAccess({'test': graph}))
+
+        result = await backend.reassign_edge(
+            'edge-uuid', 'src-uuid', which_end='source', group_id='test',
+            expected_old_endpoint_uuid='old-src',
+        )
+
+        assert result['moved'] is False
+        graph.query.assert_not_awaited()
 
 
 # ---------------------------------------------------------------------------
@@ -643,12 +700,53 @@ class TestMemoryServiceReassignEdge:
         )
         injected_backends(service).graphiti.reassign_edge.assert_awaited_once_with(
             'edge-uuid', 'new-uuid', which_end='source', group_id='dark_factory',
+            expected_old_endpoint_uuid=None,
         )
         assert result['status'] == 'reassigned'
         assert result['store'] == 'graphiti'
         # backend audit keys pass through
         assert result['moved'] is True
         assert result['old_endpoint_uuid'] == 'old-uuid'
+
+    @pytest.mark.asyncio
+    async def test_forwards_the_expected_old_endpoint_to_the_backend(self, service):
+        await service.reassign_edge(
+            edge_uuid='edge-uuid',
+            new_endpoint_uuid='new-uuid',
+            which_end='source',
+            project_id='dark_factory',
+            expected_old_endpoint_uuid='old-uuid',
+        )
+        backend_call = injected_backends(service).graphiti.reassign_edge.await_args
+        assert backend_call.kwargs['expected_old_endpoint_uuid'] == 'old-uuid'
+
+    @pytest.mark.asyncio
+    async def test_journal_params_carry_the_expected_old_endpoint_when_given(self, service):
+        await service.reassign_edge(
+            edge_uuid='edge-uuid',
+            new_endpoint_uuid='new-uuid',
+            which_end='source',
+            project_id='dark_factory',
+            expected_old_endpoint_uuid='old-uuid',
+        )
+        params = service.write_journal.log_write_op.call_args[1]['params']
+        assert params['expected_old_endpoint_uuid'] == 'old-uuid'
+
+    @pytest.mark.asyncio
+    async def test_a_changed_endpoint_propagates_and_is_journaled_as_failed(self, service):
+        injected_backends(service).graphiti.reassign_edge = AsyncMock(
+            side_effect=EdgeEndpointChangedError('edge-uuid', 'source', 'old-uuid', 'other-uuid'),
+        )
+        with pytest.raises(EdgeEndpointChangedError):
+            await service.reassign_edge(
+                edge_uuid='edge-uuid',
+                new_endpoint_uuid='new-uuid',
+                which_end='source',
+                project_id='dark_factory',
+                expected_old_endpoint_uuid='old-uuid',
+            )
+        service.write_journal.log_write_op.assert_awaited_once()
+        assert service.write_journal.log_write_op.call_args[1]['success'] is False
 
     @pytest.mark.asyncio
     async def test_logs_via_write_journal_when_present(self, service):
@@ -799,6 +897,37 @@ class TestReassignEdgeMcpTool:
         assert call_kwargs.get('new_endpoint_uuid') == 'new-uuid'
         assert call_kwargs.get('which_end') == 'source'
         assert call_kwargs.get('project_id') == 'dark_factory'
+
+    @pytest.mark.asyncio
+    async def test_forwards_a_full_expected_old_endpoint_uuid(self, mcp_server, mock_service):
+        expected = '00000000-0000-4000-8000-000000000001'
+        await mcp_server._tool_manager.call_tool(
+            'reassign_edge',
+            {'edge_uuid': 'edge-uuid', 'new_endpoint_uuid': 'new-uuid', 'which_end': 'source',
+             'project_id': 'dark_factory', 'expected_old_endpoint_uuid': expected},
+        )
+        assert mock_service.reassign_edge.call_args[1]['expected_old_endpoint_uuid'] == expected
+
+    @pytest.mark.asyncio
+    async def test_an_expected_old_endpoint_that_is_not_a_full_uuid_is_refused(
+        self, mcp_server, mock_service,
+    ):
+        result = await mcp_server._tool_manager.call_tool(
+            'reassign_edge',
+            {'edge_uuid': 'edge-uuid', 'new_endpoint_uuid': 'new-uuid', 'which_end': 'source',
+             'project_id': 'dark_factory', 'expected_old_endpoint_uuid': 'old-uu'},
+        )
+        assert _parse_tool_result(result).get('error_type') == 'ValidationError'
+        mock_service.reassign_edge.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_omitting_the_expected_old_endpoint_forwards_none(self, mcp_server, mock_service):
+        await mcp_server._tool_manager.call_tool(
+            'reassign_edge',
+            {'edge_uuid': 'edge-uuid', 'new_endpoint_uuid': 'new-uuid',
+             'which_end': 'source', 'project_id': 'dark_factory'},
+        )
+        assert mock_service.reassign_edge.call_args[1]['expected_old_endpoint_uuid'] is None
 
     @pytest.mark.asyncio
     async def test_empty_edge_uuid_returns_error(self, mcp_server, mock_service):

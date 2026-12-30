@@ -23,15 +23,11 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 from _sdk_client_stubs import sdk_client_double
 
+from fused_memory.memory_metadata import AMENDMENT_KIND, PARENT_ID_KEY, SIGHTING_KIND
 from fused_memory.models.enums import MemoryCategory, SourceStore
 from fused_memory.models.memory import MemoryResult
 from fused_memory.server import tools
-from fused_memory.server.grouped_read import (
-    AMENDMENT_KIND,
-    PARENT_ID_KEY,
-    SIGHTING_KIND,
-    is_contested_child,
-)
+from fused_memory.server.grouped_read import is_contested_child
 from fused_memory.server.tools import create_mcp_server
 from fused_memory.server.write_triage import (
     CANONICAL_ID_KEY,

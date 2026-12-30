@@ -1,7 +1,9 @@
 """The markup sink's two halves: the shell every record passes through, and where it goes.
 
-``markup_sink.make_record_sink`` is the shell: subject, eval-lane gate, thread
-hop, never-raises floor and loss accounting. ``markup_sink.queue_delivery`` is
+``markup_sink.make_record_sink`` is the shell: subject, thread hop,
+never-raises floor and loss accounting. It gates nothing: an eval-lane record is
+handed to the delivery like any other, and the filing door contains it
+(``escalation/src/escalation/filing.py::EscalationFiler``). ``markup_sink.queue_delivery`` is
 one place a record can go, the main checkout's escalation queue. A sandboxed
 plan-tools spools to a task-root outbox through the same shell, and the
 orchestrator relays that outbox through the same delivery (task 7927), so both
@@ -19,6 +21,7 @@ from _git_checkouts import main_checkout_with_lane
 from _markup_helpers import closer
 from _markup_records import residue_record, storm_record
 from _markup_sink_rig import LossRecorder, RefusingQueue
+from escalation.filing import EscalationFiler
 from escalation.models import Escalation
 from escalation.queue import EscalationQueue
 from shared.mcp_markup_middleware import SpooledResidue
@@ -36,12 +39,13 @@ RAW = 'the caller payload ' + closer('parameter') + ' and its tail'
 class RememberingRefusal(RefusingQueue):
     """A queue whose ``submit`` fails, keeping the exception it raised."""
 
-    def __init__(self) -> None:
+    def __init__(self, queue_dir: Path) -> None:
+        super().__init__(queue_dir)
         self.raised: list[BaseException] = []
 
-    def submit(self, esc: Any) -> str:
+    def submit(self, escalation: Escalation) -> str:
         try:
-            return super().submit(esc)
+            return super().submit(escalation)
         except OSError as exc:
             self.raised.append(exc)
             raise
@@ -104,9 +108,9 @@ class TestQueueDeliveryAnswersALossAsAValue:
         )
 
     def test_a_refused_submit_carries_the_queues_exception(self, tmp_path):
-        queue = RememberingRefusal()
+        queue = RememberingRefusal(tmp_path / 'queue')
         deliver = markup_sink.queue_delivery(
-            spec=SPEC, resolve_root=lambda wt: wt, open_channel=lambda _root: (Escalation, queue),
+            spec=SPEC, resolve_root=lambda wt: wt, open_channel=lambda _root: EscalationFiler(queue),
         )
 
         lost = deliver(tmp_path, SUBJECT, residue_record(RAW))
@@ -115,6 +119,25 @@ class TestQueueDeliveryAnswersALossAsAValue:
         assert lost.cause is markup_sink.LossCause.SUBMIT_FAILED
         (raised,) = queue.raised
         assert lost.error is raised
+
+    def test_a_refused_storm_is_tried_once_and_not_called_unreadable(self, tmp_path, caplog):
+        """A write the queue refused is the loss it is: one attempt, so no duplicate alarm and one report."""
+        queue = RememberingRefusal(tmp_path / 'queue')
+        deliver = markup_sink.queue_delivery(
+            spec=SPEC, resolve_root=lambda wt: wt, open_channel=lambda _root: EscalationFiler(queue),
+        )
+
+        with caplog.at_level(logging.INFO, logger='orchestrator.mcp.markup_sink'):
+            lost = deliver(tmp_path, SUBJECT, storm_record())
+
+        assert isinstance(lost, markup_sink.RecordLost)
+        assert lost.cause is markup_sink.LossCause.SUBMIT_FAILED
+        (raised,) = queue.raised
+        assert lost.error is raised
+        assert [
+            r.getMessage() for r in caplog.records
+            if r.name == 'orchestrator.mcp.markup_sink' and r.levelno >= logging.ERROR
+        ] == []
 
     def test_a_raising_resolver_propagates_to_the_shell(self, tmp_path):
         def exploding_root(worktree: Path) -> Path | None:
@@ -201,11 +224,13 @@ class TestTheRecordSinkShell:
         assert deliver.calls == [(tmp_path, 'T', record)]
 
     @pytest.mark.asyncio
-    async def test_an_eval_lane_record_never_reaches_the_delivery(self, tmp_path):
+    async def test_an_eval_lane_record_reaches_the_delivery_like_any_other(self, tmp_path):
+        """Containment is the filing door's, not the shell's."""
         deliver = FakeDelivery('esc-1')
         losses = LossRecorder()
+        record = residue_record(RAW)
         sink = record_sink(tmp_path, deliver, losses, subject='df_task_2430_adv_plan')
 
-        assert await sink(residue_record(RAW)) is None
-        assert deliver.calls == []
+        assert await sink(record) == 'esc-1'
+        assert deliver.calls == [(tmp_path, 'df_task_2430_adv_plan', record)]
         assert losses.records == []

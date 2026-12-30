@@ -29,14 +29,9 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import Any
 
-# Self-bootstrap for standalone `python scripts/legibility/sampling.py` runs
-# — must run BEFORE the `legibility.*` imports below, since a direct script
-# invocation puts only scripts/legibility/ (not scripts/) on sys.path.
-# Skipped under pytest/normal package import: __name__ is 'legibility.sampling'.
-if __name__ == '__main__':
-    sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-
-from legibility import detectors, digest, layout  # noqa: E402  # debt: task 6760
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import _checkout as _checkout
+from legibility import detectors, digest, layout
 from legibility.config import LegibilityConfig, load_config
 from legibility.inventory import (
     SessionRecord,

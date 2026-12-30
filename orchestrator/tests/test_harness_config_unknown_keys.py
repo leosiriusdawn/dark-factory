@@ -164,13 +164,9 @@ async def test_none_queue_is_noop(tmp_path: Path):
 
 
 def _reload_harness(tmp_path):
-    """Minimal Harness for driving reload_config() (uses self.config + event_store)."""
-    h = Harness.__new__(Harness)
-    _init_harness_state_for_test(h)
-    h.config = OrchestratorConfig(project_root=tmp_path)
-    h.event_store = None
-    h._run_id = 'run-test'
-    return h
+    """A Harness built by the real constructor, so reload_config's collaborators
+    are whatever __init__ builds: no event store and no escalation queue."""
+    return Harness(OrchestratorConfig(project_root=tmp_path))
 
 
 @pytest.mark.usefixtures("code_default_config")
@@ -262,18 +258,21 @@ async def test_reload_config_files_and_self_heals_l2(tmp_path: Path, monkeypatch
 # =============================================================================
 
 
-# The measured reify shape: reify-owned knobs living in the SAME yaml blocks as
-# real OrchestratorConfig fields (cpu_governance.enabled, fairness.skip_threshold).
+# Modelled on reify's measured mixed-consumer shape (cpu_governance): reify-owned
+# knobs living in the SAME yaml blocks as real OrchestratorConfig fields
+# (cpu_governance.enabled). starvation_watchdog.reify_knob is a synthetic
+# sibling of a real field (starvation_watchdog.skip_threshold); reify has no
+# such key.
 _REIFY_HATCHED = {
     'cpu_governance': {
         'enabled': True,
         'weights': {'task': 100},
         'agent_admit': {'enabled': True},
     },
-    'fairness': {'skip_threshold': 3, 'scheduler_v2': True},
+    'starvation_watchdog': {'skip_threshold': 3, 'reify_knob': True},
 }
 _REIFY_ALLOWLIST = {
-    'config_key_census': {'ignore': ['cpu_governance.*', 'fairness.scheduler_v2']}
+    'config_key_census': {'ignore': ['cpu_governance.*', 'starvation_watchdog.reify_knob']}
 }
 
 
@@ -371,7 +370,7 @@ async def test_genuine_signal_survives_the_hatch(tmp_path: Path):
     assert 'warm_lane_pool' in esc.detail
     assert 'git.warm_lane_pool' in esc.detail  # advisory placement hint
     for hatched in ('cpu_governance.weights', 'cpu_governance.agent_admit',
-                    'fairness.scheduler_v2'):
+                    'starvation_watchdog.reify_knob'):
         assert hatched not in esc.detail, f'excused key {hatched} must not be escalated'
 
 

@@ -37,9 +37,13 @@ of :func:`~orchestrator.flake_ledger.open_debt` and
 :func:`~orchestrator.flake_ledger.resolve_debt` stays on it, unchanged, bounded by those
 functions' connection counts and by 50 calls per pass.
 
-Import discipline: ``flake_ledger`` and ``shared`` only, and ``escalation.models`` lazily.
-Never a lane module or ``git_ops``: the ancestry read arrives through
-:class:`AncestryPort`.
+Every escalation a pass writes goes through one lookup-less
+``escalation/filing.py::EscalationFiler`` per pass, which :func:`run_drain_pass` drains
+before it returns.
+
+Import discipline: ``flake_ledger``, ``shared``, ``escalation.filing`` and
+``escalation.models`` only (neither imports ``orchestrator``).  Never a lane module or
+``git_ops``: the ancestry read arrives through :class:`AncestryPort`.
 """
 
 from __future__ import annotations
@@ -47,14 +51,23 @@ from __future__ import annotations
 import asyncio
 import functools
 import logging
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from enum import StrEnum
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Final, Protocol
+from typing import Any, Final, Protocol
 
 from escalation.categories import EscalationCategory
+from escalation.filing import (
+    EscalationDraft,
+    EscalationFiler,
+    FilingPolicy,
+    OpenAtLevel,
+    SentinelSubject,
+    expect_written,
+)
+from escalation.models import EvidenceEntry, Sentinel
 from shared.task_statuses import OwnerLiveness, owner_liveness
 from shared.task_submit import SubmitFailed, SubmitOutcome
 
@@ -70,6 +83,7 @@ from orchestrator.flake_ledger import (
     DueSummary,
     FlakeCallSite,
     FlakeLedgerTaskClient,
+    deferred_owner_is_held,
     delete_due_item,
     due_item_context,
     fix_contained,
@@ -84,20 +98,19 @@ from orchestrator.flake_ledger import (
     summarize_due,
 )
 
-if TYPE_CHECKING:
-    from escalation.models import EvidenceEntry
-
 logger = logging.getLogger(__name__)
 
 DRAIN_INTERVAL_SECS: Final = 30.0
 RESOLUTION_INTERVAL_SECS: Final = 3600.0
-STALE_DUE_ESCALATION_SENTINEL: Final = '__flake_debt_due_stale__'
+STALE_DUE_ESCALATION_SENTINEL: Final = Sentinel.FLAKE_DEBT_DUE_STALE
 STALE_DUE_ESCALATION_ROLE: Final = 'orchestrator-flake-debt-drain'
 
 _ITEMS_PER_PASS = 50
 _PASS_BUDGET = timedelta(minutes=5)
 _FIRST_RETRY_DELAY = timedelta(minutes=5)
 _MAX_RETRY_DELAY = timedelta(hours=1)
+#: How long a pass waits, before it returns, for the regression filings it scheduled.
+_FILING_DRAIN_SECS: Final = 30.0
 # Backstops above the adapter's own bounds (30s submit and commit, 15s dispatch).
 _TASK_CLIENT_CALL_TIMEOUT_SECS = 60.0
 _ANCESTRY_TIMEOUT_SECS = 30.0
@@ -220,6 +233,42 @@ class _WatchedTaskClient:
         except Exception:
             self.failed = True
 
+    async def find_tasks_by_metadata(
+        self, key: str, value: str | None, statuses: Sequence[str], *, include_value: bool = False,
+    ) -> tuple[list[dict], Exception | None]:
+        try:
+            rows, error = await asyncio.wait_for(
+                self._inner.find_tasks_by_metadata(key, value, statuses, include_value=include_value),
+                _TASK_CLIENT_CALL_TIMEOUT_SECS,
+            )
+        except asyncio.CancelledError:
+            self.failed = True
+            raise
+        except Exception as exc:
+            self.failed = True
+            return [], exc
+        if error is not None:
+            self.failed = True
+        return rows, error
+
+    async def merge_task_metadata(
+        self, task_id: str, metadata: dict, *, additive: bool,
+    ) -> Exception | None:
+        try:
+            error = await asyncio.wait_for(
+                self._inner.merge_task_metadata(task_id, metadata, additive=additive),
+                _TASK_CLIENT_CALL_TIMEOUT_SECS,
+            )
+        except asyncio.CancelledError:
+            self.failed = True
+            raise
+        except Exception as exc:
+            self.failed = True
+            return exc
+        if error is not None:
+            self.failed = True
+        return error
+
 
 class _HeadCheck:
     """One item's stale-head check: δ1's fix containment
@@ -259,25 +308,27 @@ class _HeadCheck:
 #: test re-entered flake debt after its de-flake task finished, so the fix did not hold.
 REGRESSED_AFTER_RESOLUTION = EscalationCategory.REGRESSED_AFTER_RESOLUTION
 
-#: ``make_id`` namespace for those escalations.  It names a counter FILE
-#: (``esc-{key}.seq``), so it is fixed and filename-safe, never the raw pytest node-id;
-#: each regression's identity lives in :func:`_regression_sentinel` instead.
-_REGRESSION_ESCALATION_KEY = 'flake-regressed-after-resolution'
+#: The id namespace for those escalations: the registered prefix without its ``:``.  It
+#: names a counter FILE (``esc-{key}.seq``), so it is fixed and filename-safe, never the
+#: raw pytest node-id; each regression's identity lives in :func:`_regression_subject`.
+_REGRESSION_ESCALATION_KEY: Final = Sentinel.FLAKE_REGRESSED_AFTER_RESOLUTION.value.rstrip(':')
 
 #: The ``orchestrator-`` prefix marks a harness sentinel, which the escalation server
 #: never downgrades from ``critical``.
 _REGRESSION_AGENT_ROLE = 'orchestrator-flake-ledger'
 
 
-def _regression_sentinel(row: DebtRow) -> str:
-    """The dedup task_id for *row*'s regression: one per (test, cycle).
+def _regression_subject(row: DebtRow) -> SentinelSubject:
+    """The dedup subject for *row*'s regression: one per (test, cycle).
 
     Not a single fixed sentinel, because each regression is a DISTINCT failed fix citing
     a distinct commit: one pending L2 must not swallow another test's regression, or a
-    later cycle's.  It lives only in the stored ``task_id`` field, which ``get_by_task``
-    filters on.
+    later cycle's.  It lives only in the stored ``task_id`` field, which the open-record
+    dedup filters on.
     """
-    return f'{_REGRESSION_ESCALATION_KEY}:{row.test_id}:cycle-{row.open_count}'
+    return SentinelSubject(
+        Sentinel.FLAKE_REGRESSED_AFTER_RESOLUTION, f'{row.test_id}:cycle-{row.open_count}',
+    )
 
 
 def _cited_commit(row: DebtRow) -> str:
@@ -394,20 +445,22 @@ def _regression_detail(row: DebtRow, *, item: DueRow, context: DebtContext | Non
 
 
 def _escalate_regressed_after_resolution(
-    escalation_queue: Any, row: DebtRow, *, item: DueRow, context: DebtContext | None,
+    filer: EscalationFiler | None, row: DebtRow, *, item: DueRow, context: DebtContext | None,
 ) -> None:
-    """File the born-at-L2 ``regressed_after_resolution`` escalation for *row*, a test
+    """Schedule the born-at-L2 ``regressed_after_resolution`` escalation for *row*, a test
     that re-entered flake debt after its de-flake task finished (task η).
 
-    ``severity='critical'``, ``level=2`` and a harness-sentinel ``agent_role``, deduped
-    on an open L2 through ``get_by_task``'s root-only ``'pending'`` fast path, never the
-    archive-wide scan.  The dedup is belt-and-braces — ``open_debt`` reports each
-    re-entry once — and it is per (test, cycle): see :func:`_regression_sentinel`.
+    ``severity='critical'`` under a harness-sentinel ``agent_role``, which the door stamps
+    level 2, deduped on an open record at that level about the same subject.  The dedup
+    is belt-and-braces — ``open_debt`` reports each re-entry once — and it is per (test,
+    cycle): see :func:`_regression_subject`.  This hook is synchronous and runs on the
+    loop before the owner filing awaits (``flake_ledger.py::open_debt``), so it schedules
+    the write with ``file_soon``; :func:`run_drain_pass` drains it, and a failing write is
+    logged by the filer naming its cause.
 
-    None-safe but LOUD: with no queue the regression is logged as a WARNING.  A failing
-    submit raises, and ``open_debt``'s hook guard reports that loss.
+    None-safe but LOUD: with no queue the regression is logged as a WARNING.
     """
-    if escalation_queue is None:
+    if filer is None:
         logger.warning(
             'flake_debt_drain: %s — test_id=%s re-entered flake debt (cycle %d) after its '
             'fix landed (prior resolving commit %s), but no escalation queue is wired, '
@@ -423,18 +476,6 @@ def _escalate_regressed_after_resolution(
         )
         return
 
-    from escalation.models import Escalation  # local, escalation optional dep
-
-    sentinel = _regression_sentinel(row)
-    if escalation_queue.get_by_task(sentinel, status='pending', level=2):
-        logger.info(
-            'flake_debt_drain: an open %s escalation already covers test_id=%s cycle %d',
-            REGRESSED_AFTER_RESOLUTION,
-            row.test_id,
-            row.open_count,
-        )
-        return
-
     commit = row.prior_resolving_commit
     if commit:
         inspect_the_fix = f'Inspect the fix that did not hold (git show {commit})'
@@ -443,37 +484,35 @@ def _escalate_regressed_after_resolution(
             'No resolving commit was recorded for the fix that did not hold; find the '
             "prior de-flake task's change"
         )
-    escalation_queue.submit(
-        Escalation(
-            id=escalation_queue.make_id(_REGRESSION_ESCALATION_KEY),
-            task_id=sentinel,
-            agent_role=_REGRESSION_AGENT_ROLE,
-            severity='critical',
-            level=2,
-            category=REGRESSED_AFTER_RESOLUTION,
-            summary=(
-                f'Flake regressed after its fix: {row.test_id} re-entered flake debt '
-                f'(cycle {row.open_count})'
-            ),
-            detail=_regression_detail(row, item=item, context=context),
-            suggested_action=(
-                f'{inspect_the_fix} and judge whether it was cosmetic — a widened '
-                'timeout, a lengthened sleep, an added retry — before the new '
-                "cycle's de-flake task repeats it."
-            ),
-            evidence=[
-                {
-                    'observation': (
-                        f'{row.test_id} re-entered flake debt: open_count '
-                        f'{row.open_count}, prior cycle resolved at {row.prior_resolved_at}'
-                    ),
-                    'measured_at': f'opened_at={row.opened_at}',
-                    'ref': f'prior_resolving_commit={_cited_commit(row)}',
-                },
-                call_site_evidence(item.call_site, observed_at=item.observed_at),
-            ],
-        )
+    draft = EscalationDraft(
+        subject=_regression_subject(row),
+        id_namespace=_REGRESSION_ESCALATION_KEY,
+        agent_role=_REGRESSION_AGENT_ROLE,
+        severity='critical',
+        category=REGRESSED_AFTER_RESOLUTION,
+        summary=(
+            f'Flake regressed after its fix: {row.test_id} re-entered flake debt '
+            f'(cycle {row.open_count})'
+        ),
+        detail=_regression_detail(row, item=item, context=context),
+        suggested_action=(
+            f'{inspect_the_fix} and judge whether it was cosmetic — a widened '
+            'timeout, a lengthened sleep, an added retry — before the new '
+            "cycle's de-flake task repeats it."
+        ),
+        evidence=(
+            {
+                'observation': (
+                    f'{row.test_id} re-entered flake debt: open_count '
+                    f'{row.open_count}, prior cycle resolved at {row.prior_resolved_at}'
+                ),
+                'measured_at': f'opened_at={row.opened_at}',
+                'ref': f'prior_resolving_commit={_cited_commit(row)}',
+            },
+            call_site_evidence(item.call_site, observed_at=item.observed_at),
+        ),
     )
+    filer.file_soon(draft, FilingPolicy(dedup=OpenAtLevel()))
 
 
 # ---------------------------------------------------------------------------
@@ -522,7 +561,8 @@ def _stale_detail(summary: DueSummary) -> str:
 
 
 async def _surface_stale_items(
-    db_path: Path, escalation_queue: Any, *, now: datetime, filing_claimant_run_id: str | None,
+    db_path: Path, filer: EscalationFiler | None, *, now: datetime,
+    filing_claimant_run_id: str | None,
 ) -> None:
     """Open, amend or resolve the ONE stale-item escalation to match the due list.
 
@@ -536,7 +576,7 @@ async def _surface_stale_items(
         if summary is None:
             logger.warning('flake_debt_drain: could not read the due list to surface stale items')
             return
-        if escalation_queue is None:
+        if filer is None:
             if summary.stale:
                 logger.warning(
                     'flake_debt_drain: %d due item(s) are stale but no escalation queue '
@@ -544,6 +584,7 @@ async def _surface_stale_items(
                     summary.stale,
                 )
             return
+        escalation_queue = filer.queue
         pending = escalation_queue.get_by_task(
             STALE_DUE_ESCALATION_SENTINEL, status='pending', agent_role=STALE_DUE_ESCALATION_ROLE,
         )
@@ -563,14 +604,13 @@ async def _surface_stale_items(
         if pending:
             record_id = pending[0].id
         else:
-            from escalation.models import Escalation
-
-            esc = Escalation(
-                id=escalation_queue.make_id(STALE_DUE_ESCALATION_SENTINEL),
-                task_id=STALE_DUE_ESCALATION_SENTINEL,
+            # NoDedup: the pending read above decides open versus new, and drives the
+            # amend and resolve branches too.
+            draft = EscalationDraft(
+                subject=SentinelSubject(Sentinel.FLAKE_DEBT_DUE_STALE),
                 agent_role=STALE_DUE_ESCALATION_ROLE,
                 severity='blocking',
-                category='infra_issue',
+                category=EscalationCategory.INFRA_ISSUE,
                 summary=title,
                 detail=detail,
                 suggested_action=(
@@ -579,11 +619,12 @@ async def _surface_stale_items(
                     'persistent no_owner means the task store refused the filing: escalate to '
                     "the operator. See OPERATIONS.md 'Reading the flake ledger'."
                 ),
-                level=1,
                 filing_claimant_run_id=filing_claimant_run_id,
             )
-            escalation_queue.submit(esc)
-            record_id = esc.id
+            record_id = expect_written(
+                await filer.file(draft, FilingPolicy.none()),
+                'flake-debt stale-item filing (FilingPolicy.none())',
+            )
         await asyncio.to_thread(
             name_stale_due_items, db_path, record_id, stale_before=stale_before,
         )
@@ -606,10 +647,23 @@ async def _delete(db_path: Path, item: DueRow) -> DueFailure | None:
 
 
 _FAILURE_BY_LIVENESS: Final = {
-    OwnerLiveness.DEFERRED: DueFailure.OWNER_DEFERRED,
     OwnerLiveness.DONE: DueFailure.OWNER_DONE,
     OwnerLiveness.CLOSED: DueFailure.OWNER_CLOSED,
 }
+
+
+async def _settle_deferred_owner(
+    db_path: Path, item: DueRow, client: _WatchedTaskClient, owner: str,
+) -> DueFailure | None:
+    """A ``deferred`` *owner* settles *item* when its deferral holds it, the ledger's own
+    held verdict (D-13).  A half-filed owner stays due, and so does one that cannot be
+    read: the next attempt reads it again."""
+    task, error = await client.get_task(owner)
+    if error is not None or client.failed:
+        return DueFailure.TASK_CLIENT_FAILED
+    if task is None or not deferred_owner_is_held(task):
+        return DueFailure.OWNER_DEFERRED
+    return await _delete(db_path, item)
 
 
 async def _settle(
@@ -619,7 +673,7 @@ async def _settle(
     *,
     task_client: FlakeLedgerTaskClient,
     git: AncestryPort | None,
-    escalation_queue: Any,
+    filer: EscalationFiler | None,
 ) -> DueFailure | None:
     """One attempt at *item*: ``None`` once its debt is settled and the item deleted,
     otherwise why it stays due."""
@@ -652,7 +706,7 @@ async def _settle(
         item.test_id,
         task_client=client,
         on_regressed_after_resolution=functools.partial(
-            _escalate_regressed_after_resolution, escalation_queue, item=item, context=context,
+            _escalate_regressed_after_resolution, filer, item=item, context=context,
         ),
         head_contains_fix=None if check is None else check.for_task,
         context=context,
@@ -673,7 +727,10 @@ async def _settle(
     statuses, error = await client.get_statuses([owner])
     if error is not None or client.failed:
         return DueFailure.TASK_CLIENT_FAILED
-    failure = _FAILURE_BY_LIVENESS.get(owner_liveness(statuses.get(owner)))
+    liveness = owner_liveness(statuses.get(owner))
+    if liveness is OwnerLiveness.DEFERRED:
+        return await _settle_deferred_owner(db_path, item, client, owner)
+    failure = _FAILURE_BY_LIVENESS.get(liveness)
     return failure if failure is not None else await _delete(db_path, item)
 
 
@@ -684,7 +741,7 @@ async def _attempt(
     *,
     task_client: FlakeLedgerTaskClient,
     git: AncestryPort | None,
-    escalation_queue: Any,
+    filer: EscalationFiler | None,
     clock: Callable[[], datetime],
 ) -> DueFailure | None:
     """:func:`_settle` under a guard that turns a raise into one failed attempt, which it
@@ -692,7 +749,7 @@ async def _attempt(
     try:
         failure = await _settle(
             db_path, project_id, item,
-            task_client=task_client, git=git, escalation_queue=escalation_queue,
+            task_client=task_client, git=git, filer=filer,
         )
     except Exception:
         logger.warning(
@@ -728,14 +785,16 @@ async def run_drain_pass(
     *git* ``None`` runs no stale-head check.  *clock* drives the stale bound, the due
     read, the backoff and the pass budget; :func:`open_debt` stamps with its own wall
     clock, so a retry can never read as a re-entry.  Never raises; a cancellation
-    propagates.
+    propagates.  The pass's one filer is drained before it returns, so the regression
+    filings it scheduled complete inside the pass.
     """
     attempted = settled = failed = 0
     stop: DrainStop | None = None
+    filer = None if escalation_queue is None else EscalationFiler(escalation_queue)
     try:
         started = clock()
         await _surface_stale_items(
-            db_path, escalation_queue, now=started, filing_claimant_run_id=filing_claimant_run_id,
+            db_path, filer, now=started, filing_claimant_run_id=filing_claimant_run_id,
         )
         items = await asyncio.to_thread(
             read_due_items, db_path, now=clock(), limit=_ITEMS_PER_PASS,
@@ -753,7 +812,7 @@ async def run_drain_pass(
             attempted += 1
             failure = await _attempt(
                 db_path, project_id, item,
-                task_client=task_client, git=git, escalation_queue=escalation_queue,
+                task_client=task_client, git=git, filer=filer,
                 clock=clock,
             )
             if failure is None:
@@ -766,7 +825,21 @@ async def run_drain_pass(
                 break
     except Exception:
         logger.warning('flake_debt_drain: the pass failed', exc_info=True)
+    finally:
+        if filer is not None:
+            await _drain_filings(filer)
     return DrainPassReport(attempted, settled, failed, stop)
+
+
+async def _drain_filings(filer: EscalationFiler) -> None:
+    """Await the pass's scheduled filings, saying how many are still running at the bound."""
+    still_running = await filer.drain(_FILING_DRAIN_SECS)
+    if still_running:
+        logger.warning(
+            'flake_debt_drain: %d escalation filing(s) were still running %.0f s after the '
+            'pass; they finish on the loop, and the filer logs each outcome',
+            still_running, _FILING_DRAIN_SECS,
+        )
 
 
 # ---------------------------------------------------------------------------

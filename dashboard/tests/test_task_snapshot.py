@@ -20,15 +20,53 @@ from unittest.mock import patch
 import httpx
 import pytest
 from _canned_mcp import CannedMCP, _raw_row, is_metadata_projection
+from _deferral_fixture import (
+    ESCALATION_MISSING,
+    ESCALATION_PENDING,
+    ESCALATION_RULED,
+    deferral_fixture,
+    fixture_escalation_states,
+    raw_rows,
+    status_map,
+    write_fixture_escalations,
+)
+from _deferral_fixture import NOW as DEFERRAL_NOW
+from escalation.models import Escalation
+from escalation.queue import EscalationQueue
 from shared.process_identity import Liveness, ProcessIdentity, capture
+from shared.project_layout import escalation_queue_dir
 from shared.task_deferral import (
     CarriedByDeferral,
+    EscalationState,
     HeldBySessionDeferral,
     PlanningDeferral,
+    UntilEscalationDeferral,
     record_to_json,
+)
+from shared.testing_fake_clock import FakeClock
+
+from dashboard.config import DashboardConfig
+from dashboard.data.deferral_summary import HoldReads, deferral_row_fields
+from dashboard.data.escalation_corpus import corpus_queues, serve_corpus
+from dashboard.data.ttl_cache import (
+    TASK_SNAPSHOT_POLICY,
+    CachePolicy,
+    CacheRegistry,
+    SlotPhase,
+    caches,
+    install_caches,
 )
 
 pytestmark = pytest.mark.medium
+
+UNIT_TTL = 15.0
+"""The snapshot unit's TTL in the policies these tests install."""
+
+
+def _unit_on(clock: FakeClock, ttl: float = UNIT_TTL) -> None:
+    """Install a registry whose snapshot unit cache is *ttl* long on *clock*."""
+    install_caches(CacheRegistry.build({'task_snapshot': CachePolicy(ttl_seconds=ttl, clock=clock)}))
+
 
 NOW = datetime(2026, 9, 20, 12, 0, 0, tzinfo=UTC)
 """The one injected instant every test stamps against.
@@ -453,9 +491,9 @@ class TestAcquireSnapshotHappyPath:
         own correct output.
         """
         from dashboard.data.datum import DatumContractError, DatumInvariant, validate_datum
-        from dashboard.data.task_snapshot import FRESHNESS_BOUND_SECONDS, SNAPSHOT_TTL_SECONDS
+        from dashboard.data.task_snapshot import FRESHNESS_BOUND_SECONDS
 
-        assert FRESHNESS_BOUND_SECONDS == 2 * SNAPSHOT_TTL_SECONDS
+        assert 2 * TASK_SNAPSHOT_POLICY.ttl_seconds == FRESHNESS_BOUND_SECONDS
 
         rows, status_map = _tree()
         canned = CannedMCP(rows=rows, status_map=status_map, status_page_size=2000)
@@ -566,7 +604,7 @@ class TestAcquireSnapshotHappyPath:
             assert {'dependencies', 'metadata'} <= set(row), sorted(row)
 
     async def test_one_unit_one_ttl_and_an_uncached_row_read(
-        self, project_root, dashboard_config, dummy_client, monkeypatch
+        self, project_root, dashboard_config, dummy_client, fake_clock
     ):
         """(g) The unit owns the only TTL on this path.
 
@@ -574,8 +612,7 @@ class TestAcquireSnapshotHappyPath:
         live, so neither can be older than the ``as_of`` this unit is about to
         stamp on it.
         """
-        import dashboard.data.task_snapshot as snapshot_mod
-
+        _unit_on(fake_clock)
         rows, status_map = _tree()
         canned = CannedMCP(rows=rows, status_map=status_map, status_page_size=2000)
 
@@ -589,7 +626,7 @@ class TestAcquireSnapshotHappyPath:
         )
 
         # Past the unit TTL.
-        monkeypatch.setattr(snapshot_mod, 'SNAPSHOT_TTL_SECONDS', 0.0)
+        fake_clock.advance(UNIT_TTL)
         later = NOW + timedelta(seconds=16)
         third = await self._acquire(canned, dummy_client, dashboard_config, project_root, now=later)
 
@@ -600,6 +637,30 @@ class TestAcquireSnapshotHappyPath:
             'newer than the rows it stamps'
         )
         assert len(canned.calls_to('get_status_counts')) == 2
+
+    async def test_the_unit_is_served_from_the_installed_registrys_cache(
+        self, project_root, dashboard_config, dummy_client, fake_clock,
+    ):
+        """``acquire_snapshot`` reads through ``caches().task_snapshot``, on its installed policy."""
+        ttl = 7.0
+        _unit_on(fake_clock, ttl)
+        rows, status_map = _tree()
+        canned = CannedMCP(rows=rows, status_map=status_map, status_page_size=2000)
+
+        await self._acquire(canned, dummy_client, dashboard_config, project_root, now=NOW)
+        fake_clock.advance(ttl - 1)
+        await self._acquire(canned, dummy_client, dashboard_config, project_root, now=NOW)
+        assert len(canned.calls_to('get_tasks')) == 1, (
+            'inside the installed TTL the unit must be served warm'
+        )
+
+        fake_clock.advance(1)
+        later = NOW + timedelta(seconds=ttl)
+        third = await self._acquire(canned, dummy_client, dashboard_config, project_root, now=later)
+        assert len(canned.calls_to('get_tasks')) == 2, (
+            "past the installed TTL, on that policy's own clock, the unit must be read again"
+        )
+        assert third.rows.as_of == later
 
     async def test_a_vocabulary_drift_degrades_the_census_and_spares_the_rows(
         self, project_root, dashboard_config, dummy_client
@@ -654,12 +715,14 @@ class TestSnapshotDegradation:
         with patch('dashboard.data.tasks.mcp_tool_call', new=canned):
             return await acquire_snapshot(client, config, root, now=now)
 
-    @staticmethod
-    def _expire_unit(monkeypatch):
-        """Retire the cached unit without touching the last-good store."""
-        import dashboard.data.task_snapshot as snapshot_mod
+    @pytest.fixture(autouse=True)
+    def _unit_on_fake_time(self, fake_clock):
+        _unit_on(fake_clock)
 
-        monkeypatch.setattr(snapshot_mod, 'SNAPSHOT_TTL_SECONDS', 0.0)
+    @staticmethod
+    def _expire_unit(clock: FakeClock) -> None:
+        """Retire the cached unit without touching the last-good store."""
+        clock.advance(UNIT_TTL)
 
     async def test_a_cold_failure_is_unknown_and_never_a_zero_census(
         self, project_root, dashboard_config, dummy_client
@@ -683,7 +746,7 @@ class TestSnapshotDegradation:
         assert snapshot.in_progress_stranded is None
 
     async def test_a_failed_count_read_serves_the_previous_census_as_stale(
-        self, project_root, dashboard_config, dummy_client, monkeypatch
+        self, project_root, dashboard_config, dummy_client, fake_clock
     ):
         """(b) The badge ages, the rows do not, and the reason is verbatim."""
         from dashboard.data.datum import DatumState
@@ -694,7 +757,7 @@ class TestSnapshotDegradation:
         good = await self._acquire(canned, dummy_client, dashboard_config,
                                    project_root, now=NOW)
 
-        self._expire_unit(monkeypatch)
+        self._expire_unit(fake_clock)
         canned.fail_when = lambda call: call['tool'] == 'get_status_counts'
         later = NOW + timedelta(seconds=20)
         degraded = await self._acquire(canned, dummy_client, dashboard_config,
@@ -717,7 +780,7 @@ class TestSnapshotDegradation:
         )
 
     async def test_recovery_returns_the_census_to_fresh(
-        self, project_root, dashboard_config, dummy_client, monkeypatch
+        self, project_root, dashboard_config, dummy_client, fake_clock
     ):
         """(c) A stale badge is not a latch."""
         from dashboard.data.datum import DatumState
@@ -728,11 +791,12 @@ class TestSnapshotDegradation:
         await self._acquire(canned, dummy_client, dashboard_config,
                             project_root, now=NOW)
 
-        self._expire_unit(monkeypatch)
+        self._expire_unit(fake_clock)
         canned.fail_when = lambda call: call['tool'] == 'get_status_counts'
         await self._acquire(canned, dummy_client, dashboard_config,
                             project_root, now=NOW + timedelta(seconds=20))
 
+        self._expire_unit(fake_clock)
         canned.fail_when = lambda call: False
         recovered_at = NOW + timedelta(seconds=40)
         recovered = await self._acquire(canned, dummy_client, dashboard_config,
@@ -745,7 +809,7 @@ class TestSnapshotDegradation:
         assert classify(recovered) is SnapshotHealth.OK
 
     async def test_failed_rows_keep_their_split_judged_at_their_own_instant(
-        self, project_root, dashboard_config, dummy_client, monkeypatch
+        self, project_root, dashboard_config, dummy_client, fake_clock
     ):
         """(d) The mirror case — and the split ages with the rows, not the clock.
 
@@ -766,7 +830,7 @@ class TestSnapshotDegradation:
                                    project_root, now=NOW)
         assert (good.in_progress_live, good.in_progress_stranded) == (1, 0)
 
-        self._expire_unit(monkeypatch)
+        self._expire_unit(fake_clock)
         canned.fail_when = lambda call: call['tool'] == 'get_tasks'
         much_later = NOW + timedelta(hours=1)
         degraded = await self._acquire(canned, dummy_client, dashboard_config,
@@ -807,7 +871,7 @@ class TestSnapshotDegradation:
             assert (half.reason or '').strip()
 
     async def test_a_last_good_past_retention_degrades_to_unknown(
-        self, project_root, dashboard_config, dummy_client, monkeypatch
+        self, project_root, dashboard_config, dummy_client, fake_clock
     ):
         """(f) Staleness is bounded: past the bound it is no longer evidence."""
         from dashboard.data.datum import DatumState
@@ -822,7 +886,7 @@ class TestSnapshotDegradation:
         await self._acquire(canned, dummy_client, dashboard_config,
                             project_root, now=NOW)
 
-        self._expire_unit(monkeypatch)
+        self._expire_unit(fake_clock)
         canned.fail_when = lambda call: call['tool'] == 'get_status_counts'
         past_retention = NOW + timedelta(seconds=_RETENTION_BOUND_SECONDS + 1)
         expired = await self._acquire(canned, dummy_client, dashboard_config,
@@ -1075,6 +1139,133 @@ class TestHoldReads:
         assert snapshot.holder_liveness == {}
 
 
+class TestHoldEscalations:
+    """Each until_escalation hold's escalation, read once per unit from the corpus (task 6579)."""
+
+    @staticmethod
+    async def _acquire(rows, project_root, client):
+        """Acquire the unit over a corpus walked beforehand, so no wait deadline decides it."""
+        from dashboard.data.task_snapshot import acquire_snapshot
+
+        canned = CannedMCP(rows=raw_rows(rows), status_map=status_map(rows))
+        config = DashboardConfig(project_root=project_root)
+        await serve_corpus(corpus_queues(config), now=DEFERRAL_NOW, wait_seconds=None)
+        with patch('dashboard.data.tasks.mcp_tool_call', new=canned):
+            return await acquire_snapshot(client, config, config.project_root, now=DEFERRAL_NOW)
+
+    @pytest.fixture()
+    def fixture_rows(self):
+        live_holder = capture(os.getpid())
+        assert live_holder is not None
+        return deferral_fixture(now=DEFERRAL_NOW, live_holder=live_holder)
+
+    async def test_the_units_escalation_holds_are_read_from_its_queue(
+        self, project_root, dummy_client, fixture_rows
+    ):
+        write_fixture_escalations(project_root)
+
+        snapshot = await self._acquire(fixture_rows, project_root, dummy_client)
+
+        assert snapshot.hold_escalations == fixture_escalation_states()
+        assert set(snapshot.hold_escalations) == {
+            ESCALATION_PENDING, ESCALATION_RULED, ESCALATION_MISSING,
+        }
+
+    async def test_an_unreached_queue_reads_every_escalation_as_unread(
+        self, project_root, dummy_client, fixture_rows
+    ):
+        snapshot = await self._acquire(fixture_rows, project_root, dummy_client)
+
+        assert snapshot.hold_escalations == dict.fromkeys(
+            (ESCALATION_PENDING, ESCALATION_RULED, ESCALATION_MISSING), None,
+        )
+
+    async def test_a_unit_with_no_escalation_hold_reads_no_corpus(
+        self, project_root, dummy_client
+    ):
+        planning = record_to_json(PlanningDeferral(deferred_at=NOW, stamped_at=NOW))
+        rows = [_raw_row(PLANNING_ROW, 'deferred', metadata={'deferral': planning})]
+        canned = CannedMCP(rows=rows, status_map={PLANNING_ROW: 'deferred'})
+        config = DashboardConfig(project_root=project_root)
+        from dashboard.data.task_snapshot import acquire_snapshot
+
+        with patch('dashboard.data.tasks.mcp_tool_call', new=canned):
+            snapshot = await acquire_snapshot(dummy_client, config, project_root, now=NOW)
+
+        assert snapshot.hold_escalations == {}
+        corpus_key = tuple(corpus_queues(config))
+        assert caches().escalation_corpus.key_state(corpus_key).phase is SlotPhase.COLD
+
+    @pytest.mark.defect('review:6579:ca6d773f8d6d')
+    async def test_a_corpus_walk_older_than_the_hold_never_reads_it_orphaned(
+        self, project_root, dummy_client, fake_clock
+    ):
+        from dashboard.data.task_snapshot import acquire_snapshot
+
+        corpus_ttl = 60.0
+        install_caches(CacheRegistry.build({
+            'task_snapshot': CachePolicy(ttl_seconds=UNIT_TTL, clock=fake_clock),
+            'escalation_corpus': CachePolicy(ttl_seconds=corpus_ttl, clock=fake_clock),
+        }))
+        config = DashboardConfig(project_root=project_root)
+        queue = EscalationQueue(escalation_queue_dir(project_root))
+        walk_at = NOW
+        hold_at = walk_at + timedelta(seconds=10)
+        escalation_id = 'esc-4690-1'
+
+        walk = await serve_corpus(corpus_queues(config), now=walk_at, wait_seconds=None)
+        assert walk.as_of == walk_at
+
+        queue.submit(Escalation(
+            id=escalation_id, task_id='4690', agent_role='escalation-watcher',
+            severity='info', category='design_concern', summary='a question for a human',
+        ))
+        hold = UntilEscalationDeferral(
+            escalation_id=escalation_id, deferred_at=hold_at, stamped_at=hold_at,
+        )
+        row_id = 4691
+        canned = CannedMCP(
+            rows=[_raw_row(row_id, 'deferred', metadata={'deferral': record_to_json(hold)})],
+            status_map={row_id: 'deferred'},
+        )
+
+        async def _acquire(now):
+            with patch('dashboard.data.tasks.mcp_tool_call', new=canned):
+                return await acquire_snapshot(dummy_client, config, project_root, now=now)
+
+        def _hold(snapshot, now):
+            assert snapshot.rows.value is not None
+            [row] = snapshot.rows.value
+            reads = HoldReads(
+                carrier_statuses={}, holder_liveness={},
+                escalation_states=snapshot.hold_escalations,
+            )
+            fields = deferral_row_fields(row, now=now, reads=reads)
+            assert fields['deferral'] is not None
+            return fields['deferral']
+
+        fake_clock.advance(UNIT_TTL + 1)
+        early = hold_at + timedelta(seconds=20)
+        snapshot = await _acquire(early)
+
+        assert snapshot.hold_escalations == {escalation_id: None}
+        hold_summary = _hold(snapshot, early)
+        assert hold_summary['label'] == (
+            f'parked until {escalation_id} is ruled (escalation status unknown)'
+        )
+        assert hold_summary['needs_human'] == 'escalation_unknown'
+
+        fake_clock.advance(corpus_ttl)
+        later = early + timedelta(seconds=corpus_ttl)
+        await serve_corpus(corpus_queues(config), now=later, wait_seconds=None)
+        snapshot = await _acquire(later)
+
+        assert snapshot.hold_escalations == {escalation_id: EscalationState.PENDING}
+        hold_summary = _hold(snapshot, later)
+        assert hold_summary['label'] == f'parked until {escalation_id} is ruled'
+        assert hold_summary['needs_human'] is None
+
+
 # ---------------------------------------------------------------------------
 # known_statuses — the statuses the unit itself measured (task 9310)
 # ---------------------------------------------------------------------------
@@ -1209,18 +1400,19 @@ class TestCountAndReferencedReads:
 
     @pytest.mark.timing(reason="the count read's budget expiry is the behaviour under test")
     async def test_a_count_read_past_its_budget_is_worded_as_the_budget(
-        self, project_root, dashboard_config, dummy_client, monkeypatch,
+        self, project_root, dashboard_config, dummy_client, monkeypatch, fake_clock,
     ):
         """(b) A timeout names the count read and its budget, and the last good is served stale."""
         import dashboard.data.task_snapshot as snapshot_mod
         from dashboard.data.datum import DatumState
         from dashboard.data.task_snapshot import SnapshotHealth, classify
 
+        _unit_on(fake_clock)
         rows, status_map = _referencing_tree()
         canned = CannedMCP(rows=rows, status_map=status_map, status_page_size=2000)
         good = await self._acquire(canned, dummy_client, dashboard_config, project_root)
 
-        monkeypatch.setattr(snapshot_mod, 'SNAPSHOT_TTL_SECONDS', 0.0)
+        fake_clock.advance(UNIT_TTL)
         monkeypatch.setattr(snapshot_mod, 'PER_CALL_TIMEOUT', 0.05)
 
         async def _slow_counts(client, url, tool, args, **kwargs):
@@ -1322,16 +1514,16 @@ class TestCountAndReferencedReads:
         assert known_statuses_if_referenced_read(snapshot) is None
 
     async def test_last_good_rows_after_a_failed_rows_read_issue_no_referenced_read(
-        self, project_root, dashboard_config, dummy_client, monkeypatch,
+        self, project_root, dashboard_config, dummy_client, fake_clock,
     ):
         """(h) A refresh whose rows read failed does not ask the same store about its last good."""
-        import dashboard.data.task_snapshot as snapshot_mod
         from dashboard.data.datum import DatumState
 
-        monkeypatch.setattr(snapshot_mod, 'SNAPSHOT_TTL_SECONDS', 0.0)
+        _unit_on(fake_clock)
         rows, status_map = _referencing_tree()
         canned = CannedMCP(rows=rows, status_map=status_map, status_page_size=2000)
         await self._acquire(canned, dummy_client, dashboard_config, project_root)
+        fake_clock.advance(UNIT_TTL)
         canned.fail_when = lambda call: call['tool'] == 'get_tasks'
         snapshot = await self._acquire(
             canned, dummy_client, dashboard_config, project_root, now=NOW + timedelta(seconds=20),
@@ -1342,12 +1534,12 @@ class TestCountAndReferencedReads:
         assert snapshot.referenced_statuses is None
 
     async def test_a_run_of_failed_referenced_reads_warns_once(
-        self, project_root, dashboard_config, dummy_client, monkeypatch, caplog,
+        self, project_root, dashboard_config, dummy_client, fake_clock, caplog,
     ):
         """(g) WARNING when a root's run of failures opens, DEBUG while it lasts, re-armed by a success."""
         import dashboard.data.task_snapshot as snapshot_mod
 
-        monkeypatch.setattr(snapshot_mod, 'SNAPSHOT_TTL_SECONDS', 0.0)
+        _unit_on(fake_clock)
         rows, status_map = _referencing_tree()
         canned = CannedMCP(rows=rows, status_map=status_map, status_page_size=2000)
 
@@ -1359,6 +1551,7 @@ class TestCountAndReferencedReads:
             )
 
         async def refresh(fails: bool) -> None:
+            fake_clock.advance(UNIT_TTL)  # each refresh is a new unit
             canned.fail_when = lambda call: fails and call['tool'] == 'get_statuses'
             await self._acquire(canned, dummy_client, dashboard_config, project_root)
 

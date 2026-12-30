@@ -27,7 +27,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Final, Protocol, TypeGuard
 
-from shared.mcp_envelope import EnvelopeParseError, parse_tool_result, tool_error_text
+from shared.mcp_envelope import EnvelopeParseError, McpErrorType, parse_tool_result, tool_error_text
 from shared.status_paging import (
     StatusPage,
     StatusPagingError,
@@ -35,7 +35,6 @@ from shared.status_paging import (
     status_page_arguments,
     walk_status_pages,
 )
-from shared.task_read import TASK_NOT_FOUND_ERROR_TYPE
 from shared.task_submit import SubmitFailed, SubmitOutcome
 
 from orchestrator.flake_ledger import (
@@ -49,6 +48,7 @@ from orchestrator.flake_ledger import (
     RecentOccurrence,
 )
 from orchestrator.flake_recorder import record_call_site_observations
+from orchestrator.task_write import metadata_write_failure
 
 logger = logging.getLogger(__name__)
 
@@ -357,7 +357,7 @@ def _extract_task(result: object) -> tuple[dict | None, Exception | None]:
 
     - ``(task, None)`` — a dict carrying ``status``, after descending one ``data``
       layer (the wrapper ``scheduler.py::Scheduler.get_task`` also unwraps);
-    - ``(None, None)`` — :data:`TASK_NOT_FOUND_ERROR_TYPE`, a CORROBORATED ABSENCE;
+    - ``(None, None)`` — :data:`McpErrorType.TASK_NOT_FOUND`, a CORROBORATED ABSENCE;
     - ``(None, exc)`` — any other ``error``, or an answer with no task in it.
 
     Construct-don't-raise.  ``metadata`` is deliberately left as the tool sent it: the
@@ -365,7 +365,7 @@ def _extract_task(result: object) -> tuple[dict | None, Exception | None]:
     dict, a JSON string or ``None``.
     """
     envelope = _unwrap_dispatch_envelope(result)
-    if envelope.get('error_type') == TASK_NOT_FOUND_ERROR_TYPE:
+    if envelope.get('error_type') == McpErrorType.TASK_NOT_FOUND:
         return None, None
     if 'error' in envelope:
         return None, _response_error('get_task answered with an error', envelope)
@@ -595,6 +595,26 @@ class SchedulerChronicFlakeTaskClient:
             )
             return [], False, exc
         return _extract_metadata_matches(result)
+
+    async def merge_task_metadata(
+        self, task_id: str, metadata: dict, *, additive: bool,
+    ) -> Exception | None:
+        """Write *metadata* onto *task_id* via ``dispatch_tool('update_task', ...)``,
+        ``additive`` (lists union, the stored scalar wins) or ``merge`` (shallow,
+        last write wins).  Never raises: a failure is the returned exception, read by
+        ``orchestrator/src/orchestrator/task_write.py::metadata_write_failure``."""
+        arguments = {
+            'id': str(task_id), 'project_root': self._project_root, 'metadata': metadata,
+            'metadata_mode': 'additive' if additive else 'merge',
+        }
+        try:
+            result = await self._scheduler.dispatch_tool('update_task', arguments)
+        except Exception as exc:
+            logger.warning(
+                'chronic_flake: update_task dispatch failed for task_id=%s', task_id, exc_info=True,
+            )
+            return exc
+        return metadata_write_failure(str(task_id), result)
 
     async def commit_planning(self, task_ids: list[str]) -> None:
         """Release planning-mode tasks from ``deferred`` to ``pending`` via

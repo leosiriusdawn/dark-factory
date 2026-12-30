@@ -14,6 +14,7 @@ from enum import StrEnum
 from pathlib import Path
 from typing import Any, Final, get_args
 
+from escalation.queue import EscalationQueue
 from shared import process_identity
 from shared.process_identity import ProcessIdentity, ProcessIdentityUnreadable
 from shared.task_deferral import (
@@ -24,13 +25,17 @@ from shared.task_deferral import (
     DeferralInvalidReason,
     DeferralRefusalCode,
     DeferralRequest,
+    EscalationState,
     HeldBySessionRequest,
     InvalidRecord,
     LegacyUnknownRequest,
     PlanningDeferral,
+    UntilEscalationRequest,
+    escalation_state_of,
     parse_record,
     parse_request,
     parse_utc_timestamp,
+    planning_commit_releases,
     record_to_json,
     stamp,
 )
@@ -120,6 +125,18 @@ _INVALID_HINT: Final = (
     'The `deferral` request was refused: reason_code names the rule, field the offending '
     f'field and value what was sent. {_KINDS_AND_ALTERNATIVES} {_ECHO_CHECK}'
 )
+_NOT_PLANNING_HOLD_HINT: Final = (
+    'commit_planning releases only a planning hold, or a deferred task with no record. This '
+    'task carries another hold (`value` names it) and stays deferred; every other id is judged '
+    'on its own. If that hold is over, release this task with set_task_status, which ends any '
+    'hold.'
+)
+_CHANGED_HINT: Final = (
+    'Nothing was written: the task is not deferred with the record that expected_stamped_at '
+    'names (omitted names no record). current_status and current_stamped_at say what it is now. '
+    'Re-read the task with get_task and decide again; to act on the record it holds now, resend '
+    'with expected_stamped_at set to current_stamped_at.'
+)
 
 
 def _json_safe(value: object) -> object:
@@ -169,7 +186,11 @@ class DeferralInvalidRefusal:
             'reason_code': self.reason.value,
             'field': self.field,
             'value': _json_safe(self.value),
-            'hint': _INVALID_HINT,
+            'hint': (
+                _NOT_PLANNING_HOLD_HINT
+                if self.reason == DeferralInvalidReason.NOT_PLANNING_HOLD
+                else _INVALID_HINT
+            ),
         }
 
     def journal_text(self) -> str:
@@ -194,6 +215,7 @@ class _DeferralChangedRefusal:
             'expected_stamped_at': self.expected_stamped_at,
             'current_stamped_at': self.current_stamped_at,
             'current_status': self.current_status,
+            'hint': _CHANGED_HINT,
         }
 
     def journal_text(self) -> str:
@@ -324,6 +346,19 @@ def _read_holder(pid: int, proc_root: Path) -> ProcessIdentity:
     return identity
 
 
+def _require_pending_escalation(escalation_id: str, queue_dir: Path) -> None:
+    """Refuse unless *escalation_id* is pending in the queue at *queue_dir*; creates nothing."""
+    escalation = EscalationQueue(queue_dir).get(escalation_id) if queue_dir.is_dir() else None
+    if escalation is None:
+        raise DeferralInvalid(
+            DeferralInvalidReason.ESCALATION_NOT_FOUND, 'escalation_id', escalation_id,
+        )
+    if escalation_state_of(escalation.status) is EscalationState.RULED:
+        raise DeferralInvalid(
+            DeferralInvalidReason.ESCALATION_NOT_PENDING, 'escalation_id', escalation_id,
+        )
+
+
 def _check_request_shape(
     *,
     task_id: str,
@@ -356,9 +391,12 @@ async def _corroborate_request(
     *,
     read_task: Callable[[str], Awaitable[object]],
     proc_root: Path,
+    escalation_queue: Path,
 ) -> ProcessIdentity | None:
     if isinstance(request, HeldBySessionRequest):
         return await asyncio.to_thread(_read_holder, request.holder_pid, proc_root)
+    if isinstance(request, UntilEscalationRequest):
+        await asyncio.to_thread(_require_pending_escalation, request.escalation_id, escalation_queue)
     if isinstance(request, CarriedByRequest):
         try:
             await read_task(str(request.carrier_task_id))
@@ -379,12 +417,15 @@ async def corroborate(
     scope: StatusWriteScope,
     read_task: Callable[[str], Awaitable[object]],
     proc_root: Path,
+    escalation_queue: Path,
     now: datetime,
 ) -> DeferralCall | DeferralInvalidRefusal:
     """The row-independent checks, run once per call before the write lock.
 
     *task_id* is the caller's raw id argument (a CSV for a batch); *read_task* reads a
-    carrier row and raises TaskNotFoundError when it does not exist.
+    carrier row and raises TaskNotFoundError when it does not exist; *escalation_queue*
+    is the task's own project queue, where an until_escalation hold's escalation must be
+    pending. An OSError reading that queue propagates rather than becoming a refusal.
     """
     try:
         _check_request_shape(
@@ -396,7 +437,9 @@ async def corroborate(
         )
         expected = _parse_expected(expected_stamped_at)
         request = None if raw_deferral is None else parse_request(raw_deferral, now=now)
-        holder = await _corroborate_request(request, read_task=read_task, proc_root=proc_root)
+        holder = await _corroborate_request(
+            request, read_task=read_task, proc_root=proc_root, escalation_queue=escalation_queue,
+        )
     except DeferralInvalid as exc:
         return DeferralInvalidRefusal.from_exception(task_id, exc)
     return DeferralCall(
@@ -451,7 +494,7 @@ def _cas_refusal(
 
 def _not_planning_refusal(stored: _StoredRecord, task_id: str) -> DeferralInvalidRefusal | None:
     """commit_planning releases only a planning hold or an unrecorded one (decision 3)."""
-    if stored.parsed is None or isinstance(stored.parsed, PlanningDeferral):
+    if stored.parsed is None or planning_commit_releases(stored.parsed):
         return None
     held_by = (
         stored.parsed.detail if isinstance(stored.parsed, InvalidRecord)

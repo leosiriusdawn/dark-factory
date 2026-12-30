@@ -140,7 +140,7 @@ class TestAListedCandidate:
         )
         [line] = report.lines
         assert (line.key.candidate, line.pairs) == (CANDIDATE, 1)
-        assert line.incumbent_cost.usd_per_usable == PRODUCTION_SPEND_USD
+        assert line.incumbent_cost.usd_per_outcome == PRODUCTION_SPEND_USD
 
 
 @pytest.mark.asyncio

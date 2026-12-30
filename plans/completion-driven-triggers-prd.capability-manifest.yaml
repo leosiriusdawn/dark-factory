@@ -110,14 +110,14 @@ tasks:
       expect: present
   - name: predicate-rearmed-event
     binding: capability→producer — producer:β adds EventType.predicate_rearmed and
-      predicate_recheck_stalled to orchestrator/src/orchestrator/event_store.py::EventType;
+      predicate_recheck_stalled to shared/src/shared/run_events.py::EventType;
       emitted through scheduler.event_store
     verdict: PASS
     delivered_check:
       kind: grep
       pattern: predicate_rearmed
       paths:
-      - orchestrator/src/orchestrator/event_store.py
+      - shared/src/shared/run_events.py
       expect: present
   - name: stall-cap-config-green-tier
     binding: capability→producer — producer:β; no deterministic sub-config exists

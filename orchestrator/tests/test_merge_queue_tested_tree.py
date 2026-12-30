@@ -23,11 +23,12 @@ from _merge_lane_fakes import (
     lane_entry,
     lane_scene_config,
     make_lane,
+    pinned_batch_size,
     running_lane,
 )
 from _orch_helpers import MERGE_GATE_BARRIER_TIMEOUT, wait_responsive
 
-from orchestrator.config import DepthRow, GitConfig, MergeDeepConfig
+from orchestrator.config import GitConfig, MergeDeepConfig
 from orchestrator.event_store import EventStore
 from orchestrator.git_ops import GitOps
 
@@ -39,7 +40,7 @@ _GIT = GitConfig(
 )
 _DEEP = MergeDeepConfig(
     chain_cap=3, chain_build_timeout_secs=300,
-    chain_reservation_timeout_secs=1e9, depth_table=[DepthRow(0.0, 3)],
+    chain_reservation_timeout_secs=1e9,
 )
 _NAMES = ('H', 'S', 'F1', 'F2', 'X')
 
@@ -94,7 +95,7 @@ async def test_each_in_flight_entry_shows_the_tree_it_verifies(tmp_path: Path) -
     queue: asyncio.Queue[Any] = asyncio.Queue()
     lane = make_lane(
         git_ops, queue, verifier=FakeVerifier(), clock=healthy_verify_clock(),
-        speculation_depth=3,
+        speculation_depth=3, merge_evidence=pinned_batch_size(_DEEP.chain_cap),
         remote_runners=[head_host.runner, s_host.runner, spare.runner],
         event_store=EventStore(db_path=tmp_path / 'events.db', run_id='tested-tree'),
     )

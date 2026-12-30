@@ -37,7 +37,7 @@ from _cross_account_evidence import (
     select_token_pair,
 )
 
-from shared.cli_invoke import AgentResult
+from shared.cli_result import AgentResult
 
 
 def _env(*letters: str, **extra: str) -> dict[str, str]:

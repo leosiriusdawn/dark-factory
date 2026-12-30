@@ -20,12 +20,14 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from _git_fixtures import LIB_FUNCTION_SEED, seed_repo
+from _session_trigger_doubles import DIRECT_INVOKE_TRIGGER
 from _workflow_helpers import (
     FakeBriefing,
     FakeMcp,
     FakeScheduler,
     _make_resolving_steward,
     _make_status_setting_steward,
+    built_prompt,
     fixed_prompt,
     same_module_siblings,
 )
@@ -33,7 +35,7 @@ from escalation.models import Escalation
 from escalation.queue import EscalationQueue
 
 from orchestrator.agents.invoke import AgentResult
-from orchestrator.artifacts import TaskArtifacts
+from orchestrator.artifacts import ImplementerIteration, TaskArtifacts
 from orchestrator.config import GitConfig, OrchestratorConfig
 from orchestrator.git_ops import GitOps, _run
 from orchestrator.pin_reservation import Blocker, BlockerKind
@@ -271,6 +273,9 @@ def _make_granting_steward(
         def set_wip_probe(self, probe) -> None:
             self._wip_probe = probe
 
+        def set_cause_resolver(self, resolver) -> None:
+            pass
+
         async def start(self) -> None:
             if during_the_wait:
                 assert isinstance(queue, _EntryScanSignallingQueue), 'during_the_wait needs an _EntryScanSignallingQueue'
@@ -494,7 +499,7 @@ class TestStatusPreservationOnResume:
 
         workflow.briefing.build_resume_prompt = build_resume_prompt  # type: ignore[method-assign]
 
-        async def invoke_building_twice(role, build_prompt, cwd, output_schema=None):
+        async def invoke_building_twice(role, build_prompt, cwd, output_schema=None, **_kwargs):
             await build_prompt()
             assert workflow.artifacts is not None
             plan = workflow.artifacts.read_plan()
@@ -864,6 +869,7 @@ class TestStatusPreservationOnResume:
                 queue, task_assignment.task_id, ['new.py'],
             ),
         )
+        workflow.modules = files_to_modules(PLAN['files'], config.lock_depth)
         # Sibling holds the additional lock the grant needs.
         scheduler.blast_radius_result = BlastRadiusResult(applied=False)
         evrl_mock, state = _make_evrl_returner(
@@ -977,7 +983,7 @@ class TestStatusPreservationOnResume:
 
         monkeypatch.setattr(workflow.briefing, 'build_resume_prompt', build_resume_prompt)
 
-        async def invoke_taking_a_turn(role, build_prompt, cwd, output_schema=None):
+        async def invoke_taking_a_turn(role, build_prompt, cwd, output_schema=None, **_kwargs):
             await build_prompt()
             return AgentResult(success=True, output='', turns=2)
 
@@ -1032,7 +1038,9 @@ class TestStatusPreservationOnResume:
         workflow._has_prior_implementation = MagicMock(  # type: ignore[method-assign]
             return_value=_PriorImplStatus(
                 has_work=True,
-                entries=[{'agent': 'implementer', 'steps_completed': ['step-1']}],
+                entries=[ImplementerIteration(
+                    iteration=1, steps_completed=('step-1',), summary='step-1',
+                )],
                 base_commit='base',
             ),
         )
@@ -1082,6 +1090,7 @@ class TestSetTaskScope:
         plan = dict(PLAN)
         plan['files'] = ['lib.py']
         workflow.artifacts.write_plan(plan)
+        workflow.artifacts.confirm_injected_plan()
         workflow.artifacts.stamp_plan_provenance(workflow.session_id)
         workflow.plan = workflow.artifacts.read_plan()
         return workflow, scheduler
@@ -1172,6 +1181,7 @@ class TestSetTaskScope:
         plan = dict(PLAN)
         plan['files'] = [f1]
         workflow.artifacts.write_plan(plan)
+        workflow.artifacts.confirm_injected_plan()
         workflow.artifacts.stamp_plan_provenance(workflow.session_id)
         workflow.plan = workflow.artifacts.read_plan()
         workflow.modules = files_to_modules([f1], config.lock_depth)
@@ -1338,12 +1348,15 @@ class TestCheckScopeInvariant:
             'lock-module granularity, not file granularity'
         )
 
+    @pytest.mark.parametrize(('plan_files', 'metadata_files'), [
+        pytest.param(['a.py', 'b.py'], ['a.py', 'b.py'], id='equal-lists'),
+        pytest.param(['pkg_a/mod/x.py'], 'pkg_a/mod/x.py', id='plain-string-files'),
+    ])
     async def test_consistent_plan_and_metadata_files_no_escalation(
-        self, config, git_ops, task_assignment, tmp_path,
+        self, config, git_ops, task_assignment, tmp_path, plan_files, metadata_files,
     ):
         workflow, scheduler, queue = self._arrange(
-            config, git_ops, task_assignment, tmp_path,
-            ['a.py', 'b.py'], ['a.py', 'b.py'],
+            config, git_ops, task_assignment, tmp_path, plan_files, metadata_files,
         )
 
         await workflow._check_scope_invariant()
@@ -1514,15 +1527,13 @@ class TestCheckScopeInvariant:
     ):
         """Same robustness gap, reached via the other route: every
         plan.files entry is directory-shaped (no recognised file
-        extension), so ``sanitize_files_for_persist`` alpha-strips the list
+        extension), so ``strip_directory_locks`` alpha-strips the list
         to empty before ``_check_scope_invariant`` ever computes
         ``plan_modules`` — structurally identical to a genuinely empty
         plan.files from this method's point of view, and must escalate for
         the same reason.
         """
-        from shared.locking import is_file_path
-
-        from orchestrator.module_charter import sanitize_files_for_persist
+        from shared.locking import is_file_path, strip_directory_locks
 
         plan_files = ['pkg']  # directory-shaped: no '.', stripped on sanitize
         metadata_files = ['a.py']
@@ -1531,7 +1542,7 @@ class TestCheckScopeInvariant:
             f'recognised extension); is_file_path({plan_files[0]!r}) says '
             'otherwise'
         )
-        sanitized_plan_files = sanitize_files_for_persist(plan_files)
+        sanitized_plan_files = strip_directory_locks(plan_files)
         plan_modules = set(
             files_to_modules(sanitized_plan_files, config.lock_depth)
         )
@@ -1541,7 +1552,7 @@ class TestCheckScopeInvariant:
         assert not plan_modules and metadata_modules, (
             'precondition: an all-directory plan_files must derive NO lock '
             f'modules once sanitized (mirroring _check_scope_invariant\'s '
-            f'own sanitize_files_for_persist call); '
+            f'own strip_directory_locks call); '
             f'sanitized={sanitized_plan_files!r} plan_modules={plan_modules!r}'
         )
         workflow, scheduler, queue = self._arrange(
@@ -1571,14 +1582,17 @@ class TestRealPromptPassedToCliInvokeOnResume:
     Before the fix, workflow.py:3753 overwrote invoke_prompt = 'continue' and
     passed that as prompt= to invoke_with_cap_retry.  cli_invoke then captured
     original_prompt = 'continue', so on fresh-fallback the agent started with
-    zero context.  After the fix, workflow always passes the real prompt and
-    cli_invoke owns the substitution.
+    zero context.  After the fix, workflow hands down a builder of the real
+    prompt (since task 6657 its only prompt source) and cli_invoke owns the
+    substitution.
     """
 
     async def test_invoke_passes_real_prompt_when_resuming_via_sidecar(
         self, config, git_ops, task_assignment,
     ):
-        """_invoke forwards the real task prompt to invoke_with_cap_retry alongside resume_session_id."""
+        """_invoke hands invoke_with_cap_retry the real task prompt's builder alongside
+        resume_session_id, so a fresh fallback is briefed with the real prompt, not the
+        continuation string (task 6657: the builder is the only prompt source)."""
         wt_info = await git_ops.create_worktree(task_assignment.task_id)
         cwd = wt_info.path
 
@@ -1599,14 +1613,15 @@ class TestRealPromptPassedToCliInvokeOnResume:
             new_callable=AsyncMock,
             return_value=AgentResult(success=True, output=''),
         ) as mock_cap_retry:
-            await workflow._invoke(IMPLEMENTER, fixed_prompt('REAL TASK PROMPT'), cwd)
+            await workflow._invoke(IMPLEMENTER, fixed_prompt('REAL TASK PROMPT'), cwd, trigger=DIRECT_INVOKE_TRIGGER)
 
         assert mock_cap_retry.await_count == 1, 'invoke_with_cap_retry must be called once'
         assert mock_cap_retry.await_args is not None, 'await_args must not be None'
         call_kwargs = mock_cap_retry.await_args.kwargs
-        assert call_kwargs.get('prompt') == 'REAL TASK PROMPT', (
-            f"Expected prompt='REAL TASK PROMPT' but got {call_kwargs.get('prompt')!r}. "
-            'workflow._invoke must pass the real task prompt, not the continuation string.'
+        assert 'prompt' not in call_kwargs
+        assert await built_prompt(call_kwargs) == 'REAL TASK PROMPT', (
+            'workflow._invoke must hand down a builder of the real task prompt, '
+            'not the continuation string.'
         )
         assert call_kwargs.get('resume_session_id') == 'sid-1', (
             f"Expected resume_session_id='sid-1' but got {call_kwargs.get('resume_session_id')!r}."
@@ -1658,7 +1673,7 @@ class TestStartupGraceSecsReachesWatchdog:
             new_callable=AsyncMock,
             return_value=AgentResult(success=True, output=''),
         ) as mock_cap_retry:
-            await workflow._invoke(IMPLEMENTER, fixed_prompt('PROMPT'), cwd)
+            await workflow._invoke(IMPLEMENTER, fixed_prompt('PROMPT'), cwd, trigger=DIRECT_INVOKE_TRIGGER)
 
         assert mock_cap_retry.await_count == 1, 'invoke_with_cap_retry must be called once'
         assert mock_cap_retry.await_args is not None, 'await_args must be set after one await'

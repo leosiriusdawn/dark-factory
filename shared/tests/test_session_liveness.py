@@ -1,4 +1,4 @@
-"""shared.session_liveness's judge and capture_for_record against a real child process and fake proc roots.
+"""shared.session.liveness's judge and capture_for_record against a real child process and fake proc roots.
 
 Fake proc roots go through the public ``proc_root`` keyword and the legacy pid
 predicate through the public ``pid_alive`` keyword; nothing private is patched.
@@ -16,7 +16,7 @@ import pytest
 from _child_processes import spawned_children
 
 from shared.process_identity import Liveness, ProcessIdentity, capture
-from shared.session_liveness import capture_for_record, judge
+from shared.session.liveness import capture_for_record, judge
 
 pytestmark = pytest.mark.medium
 
@@ -101,7 +101,7 @@ def test_no_identity_is_judged_by_the_injected_pid_predicate(answer, expected):
 def test_an_unreadable_proc_is_alive_and_warns(live_child, tmp_path, caplog):
     identity = _captured(live_child.pid)
 
-    with caplog.at_level(logging.WARNING, logger='shared.session_liveness'):
+    with caplog.at_level(logging.WARNING, logger='shared.session.liveness'):
         verdict = judge(identity, live_child.pid, pid_alive=_never_called, proc_root=tmp_path)
 
     assert verdict is Liveness.ALIVE
@@ -137,7 +137,7 @@ def test_capture_for_record_of_an_exited_and_reaped_pid_is_none(live_child):
 def test_capture_for_record_reads_an_unreadable_proc_as_none_and_warns(
     live_child, tmp_path, caplog
 ):
-    with caplog.at_level(logging.WARNING, logger='shared.session_liveness'):
+    with caplog.at_level(logging.WARNING, logger='shared.session.liveness'):
         identity = capture_for_record(live_child.pid, proc_root=tmp_path)
 
     assert identity is None

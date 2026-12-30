@@ -23,6 +23,7 @@ import pytest
 
 from fused_memory.backends.mem0_client import MEM0_MANAGED_METADATA_KEYS
 from fused_memory.config.schema import Mem0UpdateConfig
+from fused_memory.content_amend_contract import parent_content_amend_refused
 from fused_memory.models.enums import MemoryCategory
 
 _PROJECT_ID = 'dark_factory'
@@ -582,3 +583,37 @@ class TestVocabularyRejectionIsNeverSwallowed:
                 f'{tool_name} lost @mcp_tool_errors(); a seam rejection would '
                 'then escape as a raw exception on that path only'
             )
+
+
+class TestRedactionArgument:
+    """`redaction` is a flag on the content arm and is forwarded to the service seam that judges it."""
+
+    @pytest.mark.asyncio
+    async def test_redaction_without_content_is_rejected(self):
+        mock_service = _mock_service()
+        result = await _call_tool(mock_service, metadata_patch={'topic': 'x'}, redaction=True)
+        _assert_rejected(result, mock_service, 'redaction', 'content')
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('redaction', [True, False], ids=['redaction', 'plain'])
+    async def test_a_content_call_forwards_the_flag(self, redaction):
+        mock_service = _mock_service()
+        args = {'redaction': True} if redaction else {}
+
+        result = await _call_tool(mock_service, content='a', reason='r', **args)
+
+        assert result.get('error_type') is None, result
+        assert mock_service.update_memory.await_args.kwargs['redaction'] is redaction
+
+    @pytest.mark.asyncio
+    async def test_a_parent_refusal_passes_through_unchanged(self):
+        refusal = parent_content_amend_refused(
+            _MEMORY_ID, ['05ba0405-0000-4000-8000-00000000000a'], truncated=False,
+        )
+        mock_service = _mock_service()
+        mock_service.update_memory = AsyncMock(return_value=refusal)
+
+        result = await _call_tool(mock_service, content='task 3127 is fixed', reason='r')
+
+        assert result == refusal
+        assert 'task_facts' not in result

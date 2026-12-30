@@ -12,7 +12,7 @@ import yaml
 from config_reload_script_fakes import git, init_repo
 from orchestrator.config import PROJECT_CONFIG_FILENAME, OrchestratorConfig, load_config
 
-#: The file whose presence under a directory declares it a module (orchestrator/config.py::_discover_module_configs).
+#: The file whose presence under a directory declares it a module (orchestrator/config.py::discover_module_configs).
 MODULE_CONFIG_FILENAME = 'orchestrator.yaml'
 
 

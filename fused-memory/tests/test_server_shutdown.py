@@ -911,6 +911,20 @@ class TestShutdownBudgetArithmetic:
         default_timeout = ServerConfig().graceful_shutdown_timeout
         assert default_timeout + main_mod._FORCE_EXIT_BUDGET < main_mod._SYSTEMD_TIMEOUT_STOP_SECS
 
+    def test_the_triage_controller_close_fits_inside_the_margin(self):
+        """run_server's finally awaits TriageController.aclose before the force-exit
+        watchdog is armed, so its own bound is one more serialized slot in the same
+        sum (server/triage_controller.py::ACLOSE_BUDGET_SECONDS)."""
+        import fused_memory.server.main as main_mod
+        from fused_memory.config.schema import ServerConfig
+        from fused_memory.server.triage_controller import ACLOSE_BUDGET_SECONDS
+
+        default_timeout = ServerConfig().graceful_shutdown_timeout
+        assert (
+            default_timeout + ACLOSE_BUDGET_SECONDS + main_mod._FORCE_EXIT_BUDGET
+            < main_mod._SYSTEMD_TIMEOUT_STOP_SECS
+        )
+
     def test_repeat_stop_window_stays_below_the_drain(self):
         """A window reaching the drain would ignore a deliberate second signal
         for the whole drain, removing the force-exit escape hatch."""
@@ -971,10 +985,11 @@ class TestShutdownBudgetArithmetic:
         assert main_mod._MEMORY_CLOSE_STEP_TIMEOUT > main_mod._CLEANUP_STEP_TIMEOUT
         # Dominates the worst-case bounded close: every sub-close's budget,
         # summed by MemoryService.close_budget_secs, runs sequentially inside
-        # the one step.
+        # the one step. Strictly, so the margin cannot silently reach zero and
+        # let the outer step cut the last sub-close short.
         assert (
             build_memory_service(mock_config).close_budget_secs()
-            <= main_mod._MEMORY_CLOSE_STEP_TIMEOUT
+            < main_mod._MEMORY_CLOSE_STEP_TIMEOUT
         )
 
         # Illustrative worst-case step sum with the resized memory-close budget

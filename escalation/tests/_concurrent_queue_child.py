@@ -1,7 +1,8 @@
 """Subprocess child-runner for two-OS-process concurrency tests.
 
 Called by TestAddMembersToL2Concurrency and TestAttachDedupeChildConcurrency
-in test_queue.py.  This script is intentionally self-contained: it injects
+in test_queue.py, and by the concurrent-amend test in test_queue_mutation.py.
+This script is intentionally self-contained: it injects
 the worktree ``src`` onto sys.path exactly as conftest.py does, so it
 imports the in-tree escalation package rather than any editable/installed copy.
 
@@ -23,6 +24,9 @@ op
       cross-process contention.
     - ``attach`` — calls ``attach_dedupe_child(parent_id, f'{prefix}-{i}')`` on
       each iteration.
+    - ``amend`` — calls ``amend(parent_id, agent_role=prefix,
+      summary=f'{prefix}-{i}', detail=...)`` on each iteration, and exits
+      non-zero unless every call answers status ``'amended'``.
     - ``make_id_submit`` — calls ``eid = queue.make_id(parent_id)`` (here
       *parent_id* is reused as the ``task_id`` — no pre-seeded parent
       escalation is required for this op) then
@@ -85,6 +89,15 @@ def main() -> None:
     elif op == 'attach':
         for i in range(count):
             queue.attach_dedupe_child(parent_id, f'{prefix}-{i}')
+    elif op == 'amend':
+        for i in range(count):
+            result = queue.amend(
+                parent_id, agent_role=prefix, summary=f'{prefix}-{i}',
+                detail=f'concurrent amend {prefix} {i}',
+            )
+            if result['status'] != 'amended':
+                print(f'amend {prefix}-{i} answered {result["status"]!r}', file=sys.stderr)
+                sys.exit(3)
     elif op == 'resolve':
         # count is ignored; call resolve once per process (idempotent after first call).
         queue.resolve(parent_id, f'resolved-by-{prefix}')

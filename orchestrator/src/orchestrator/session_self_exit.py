@@ -6,8 +6,8 @@ A spawned session that has finished touches ``exit-requested`` in its record
 dir. On a proven-owner Stop, ``SelfExit.evaluate`` checks every precondition
 and returns the ``ExitRequest`` the hook stamps in its one write;
 ``SelfExit.enact`` then signals the owning ``claude`` and deletes the marker.
-Stdlib plus the ``shared`` leaves below the ``session_records`` import, whose
-bootstrap appends shared/src: ``session_hooks.py`` imports this at module scope
+Stdlib plus this checkout's stdlib-only ``shared`` leaves, reached through the
+shared/src bootstrap below: ``session_hooks.py`` imports this at module scope
 and runs from a bare shell with only ``PYTHONPATH=orchestrator/src``, pinned by
 ``orchestrator/tests/test_session_registry.py::TestStdlibOnlySelfContainment``.
 Contract: plans/review-all-program-tooling-prd.md §4 H5 and §5 decision 10.
@@ -19,6 +19,7 @@ import errno
 import logging
 import os
 import signal
+import sys
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
@@ -26,13 +27,18 @@ from enum import StrEnum
 from pathlib import Path
 from typing import Any
 
-from orchestrator import session_identity, session_records
+# Reach this checkout's stdlib-only shared leaves from a bare shell; rationale in
+# test_session_registry.py::TestStdlibOnlySelfContainment.
+if (
+    _CHECKOUT_SHARED_SRC := str(Path(__file__).resolve().parents[3] / 'shared' / 'src')
+) not in sys.path and Path(_CHECKOUT_SHARED_SRC).is_dir():
+    sys.path.append(_CHECKOUT_SHARED_SRC)
 
-# session_records' import puts this checkout's shared/src on sys.path for the bare shell.
-# isort: split
 from shared.proc_liveness import pid_alive
 from shared.process_identity import Liveness
-from shared.session_liveness import judge
+from shared.session import identity as session_identity
+from shared.session import records as session_records
+from shared.session.liveness import judge
 
 logger = logging.getLogger(__name__)
 

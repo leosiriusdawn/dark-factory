@@ -13,7 +13,6 @@ from __future__ import annotations
 
 import logging
 from datetime import datetime
-from typing import Protocol
 
 from pydantic import ValidationError
 from shared.strand_conversion import StrandConverted
@@ -21,18 +20,11 @@ from shared.strand_conversion import StrandConverted
 from orchestrator.event_store import EventStore, EventType
 from orchestrator.recovery_emission import emit_recovery_event, escalation_ages_secs, pin_buckets
 from orchestrator.task_ground_truth import TruthReport, recovery_shape_str
+from orchestrator.task_write import TaskMetadataWriter
 
-__all__ = ['TaskMetadataWriter', 'record_strand_conversion', 'strand_converted_payload']
+__all__ = ['record_strand_conversion', 'strand_converted_payload']
 
 logger = logging.getLogger(__name__)
-
-
-class TaskMetadataWriter(Protocol):
-    """The ``update_task`` this module writes the stamp through; the merge mode is always explicit."""
-
-    async def __call__(
-        self, task_id: str, metadata: dict[str, dict], /, *, metadata_mode: str,
-    ) -> bool: ...
 
 
 def strand_converted_payload(
@@ -103,15 +95,10 @@ async def _write_stamp(
     task_id: str, stamp: StrandConverted, update_task: TaskMetadataWriter,
 ) -> bool:
     try:
-        accepted = await update_task(task_id, stamp.to_metadata(), metadata_mode='merge')
+        await update_task(task_id, stamp.to_metadata(), metadata_mode='merge')
     except Exception as exc:
         logger.warning(
-            'strand conversion of task %s: metadata.strand_converted write raised: %s', task_id, exc,
-        )
-        return False
-    if not accepted:
-        logger.warning(
-            'strand conversion of task %s: metadata.strand_converted write was refused', task_id,
+            'strand conversion of task %s: metadata.strand_converted write failed: %s', task_id, exc,
         )
         return False
     return True

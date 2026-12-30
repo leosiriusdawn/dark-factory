@@ -1,6 +1,6 @@
 """The steward shape's runner: one eval worktree per production steward lineage.
 
-Implements ``shadow_eval.ShadowRunner`` for steward cells
+Implements ``shadow_run_contract.ShadowRunner`` for steward cells
 (``plans/live-shadow-eval-prd.md``, task 5820). A lineage is one production
 ``TaskSteward`` instance, and its L0s are paired in order: the resume arm keeps
 one session across them, which needs a stable cwd, so the lineage owns a single
@@ -40,7 +40,7 @@ from orchestrator.evals.shadow_cell import (
 )
 from orchestrator.evals.snapshots import eval_worktree_root, reseed_eval_worktree
 from orchestrator.evals.steward_shadow import StewardL0Outcome, StewardL0Run, run_steward_l0
-from orchestrator.shadow_eval import CellRequest, CellRunOutcome
+from orchestrator.shadow_run_contract import CellRequest, CellRunOutcome
 from orchestrator.shadow_types import ShadowShape
 from orchestrator.steward_session_mode import (
     StewardSessionMode,

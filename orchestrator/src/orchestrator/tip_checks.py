@@ -5,6 +5,10 @@ sealed dependency only when the dependency's declared checks pass at its
 branch tip.  A commit's tree is immutable, so a definitive verdict at a fixed
 tip and descriptor is kept; ERRORED is not, so a transient git error is read
 again on the next pass.
+
+INV-15 (c), dropped (plans/start-on-queued-work-prd.md 5.8): the delivered
+checks read at a tip are dropped at a restart and evaluated again.  Owner:
+task 12588.
 """
 
 from __future__ import annotations
@@ -17,12 +21,12 @@ from typing import Any
 from shared.branch_names import canonical_queued_branch_name
 from shared.declared_checks import declared_checks
 
-from orchestrator import git_ops
 from orchestrator.delivered_checks import (
     ChecksAtCommit,
     descriptor_digest,
     evaluate_delivered_checks_at,
 )
+from orchestrator.git_run import run_in_worktree_triple
 
 logger = logging.getLogger(__name__)
 
@@ -37,7 +41,7 @@ class TipChecks:
         project_root: str | Path,
         branch_prefix: str,
         *,
-        runner: _Runner = git_ops._run,
+        runner: _Runner = run_in_worktree_triple,
     ) -> None:
         self._project_root = Path(project_root)
         self._branch_prefix = branch_prefix

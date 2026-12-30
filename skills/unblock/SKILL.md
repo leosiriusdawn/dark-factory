@@ -871,7 +871,7 @@ If `merge_cancel` answers an epistemic state on the `request_id` handle (or the 
 **This site's dispositions** — you are deciding whether anything still needs abandoning:
 - a `done` whose sha step 7's polled-`done` bullet says is stampable (its exception included; otherwise the sha the ladder yields), or a `landing_unattributable` whose ladder yields a stampable sha → nothing to abandon; proceed to **step 8** with `done_provenance={"kind": "found_on_main", "commit": "<that sha>", "note": "<the note the ladder specifies for that arm>"}`; both fields are required.
 - `never_submitted` or `prior_run_terminal` → nothing in flight to abandon; report `last_outcome` if present.
-- a live state → the merge is still in flight, so cancel it: `merge_cancel(request_id=<that answer's request_id>)`. The merge lane cancels it by id even when this server holds no waiter for it (`escalation/src/escalation/server.py::merge_cancel`, task 5248). A `cancelled: false` carrying a `code` (`finalize_window`, `train_cancel_unsupported`) is the lane refusing: report that code and the state, never retry into it.
+- a live state → the merge is still in flight, so cancel it: `merge_cancel(request_id=<that answer's request_id>)`. The merge lane cancels it by id even when this server holds no waiter for it (`escalation/src/escalation/server.py::merge_cancel`, task 5248). A `cancelled: false` carrying a `code` is the lane refusing (`finalize_window`: landing, or a train whose outcome is decided; `train_cancel_unsupported`: a coalesce train only): report that code and the state, never retry into it.
 - a wait-state reason (a **WAIT** row of [the shared reason switch](../_shared/merge-status-reasons.md#the-switch)) → the server cannot currently see the entry, which is not evidence that none is live (the switch's meaning column says why for each reason): report it rather than retrying.
 
 Never fall back to direct merge in response to an epistemic answer.
@@ -890,8 +890,9 @@ Choose one of these based on the analysis:
   ```
   resolve_issue(escalation_id="<id>", resolution="<reason for restart>", action='restart', resolved_by="interactive", resolution_turns=<N>)
   ```
-  Then create or update tasks as needed. Task goes to `pending`. A plain restart reuses the branch, worktree and plan, so a recent plan can skip the architect entirely. When the plan or branch itself is wrong, add `recut=True`: the next dispatch parks the old incarnation (nothing is deleted) and re-plans on current main. See `escalation/src/escalation/server.py::resolve_issue` and `orchestrator/src/orchestrator/recut_ruling.py`.
+  Then create or update tasks as needed. Task goes to `pending`. A plain restart reuses the branch and worktree; a plan confirmed before this resolution is revalidated by the architect, which is shown your ruling. When your ruling changes the approach but committed branch work may still be reusable, add `replan=True`: the next dispatch archives the old plan as reference (nothing is deleted) and plans fresh on the same branch. When the branch itself is wrong, add `recut=True` instead: the next dispatch parks the old incarnation (nothing is deleted) and re-plans on current main. See `escalation/src/escalation/server.py::resolve_issue`, `orchestrator/src/orchestrator/superseded_plan.py` and `orchestrator/src/orchestrator/recut_ruling.py`.
   ```
+  resolve_issue(escalation_id="<id>", resolution="<the new approach>", action='restart', replan=True, resolved_by="interactive", resolution_turns=<N>)
   resolve_issue(escalation_id="<id>", resolution="<reason for re-cut>", action='restart', recut=True, resolved_by="interactive", resolution_turns=<N>)
   ```
 

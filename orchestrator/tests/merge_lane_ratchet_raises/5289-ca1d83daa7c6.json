@@ -1,0 +1,24 @@
+{
+  "task_id": "5289",
+  "reason": "net-additive evidence-strength assessment for the integration_skew directive tier",
+  "measures": [
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/disposition.py",
+      "baseline": 56,
+      "current": 67
+    },
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/disposition.py::classify_merge_failure_disposition",
+      "baseline": 9,
+      "current": 10
+    },
+    {
+      "measure": "total:cognitive",
+      "key": "<cluster>",
+      "baseline": 7389,
+      "current": 7400
+    }
+  ]
+}

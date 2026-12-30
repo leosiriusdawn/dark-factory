@@ -10,17 +10,18 @@
 // they lived inside a Babel-transformed .jsx, and the three structural
 // weaknesses of the source-as-text Python suite that was the only alternative.
 // It is deliberately not restated here: four independently-maintained copies
-// of one explanation drift, and the alarm-derivation guard in
-// test_tab_memory_evals.py scans comments, so that prose is load-bearing for
-// CI too. The short version is that these assertions EXECUTE the branching
-// (91 verdict × parity combinations, not a grep for `+ ' · ' +`), and both
-// badge vocabularies are driven off the module's EXPORTED tables rather than
-// a copy pinned here.
+// of one explanation drift. The short version is that these assertions
+// EXECUTE the branching (91 verdict × parity combinations, not a grep for
+// `+ ' · ' +`), and both badge vocabularies are driven off the module's
+// EXPORTED tables rather than a copy pinned here.
 //
 // What stays in Python is exactly what node cannot do: cross-language
 // completeness against the PYTHON frozensets `memory_evals.PARITY_STATES` and
-// `memory_evals._KNOWN_VERDICTS`, the PRD-section-8 G6/INV-5 source guard,
-// index.html load order, and JSX/React render wiring.
+// `memory_evals._KNOWN_VERDICTS` (dashboard/tests/test_memory_evals_client_contract.py,
+// which reads this module's exported tables through a node probe), and
+// index.html load order (test_index_html.py). The section's render wiring,
+// including the PRD-section-8 G6/INV-5 rule that no badge is derived from a
+// value against a limit, is rendered in jsdom by render_memory_tabs.test.mjs.
 //
 // memory_evals_fmt.js has no package.json in the repo, so it resolves as
 // CommonJS (`module.exports = <object>`). Node's cjs-module-lexer cannot
@@ -198,9 +199,7 @@ test('dash: a positive value passes through unchanged', () => {
 // staleness THRESHOLD lives server-side and is deliberately absent from the
 // payload, so nothing here can re-derive `stale`. The `h < 1` / `h < 48`
 // comparisons below are DISPLAY unit boundaries, not judgments about a metric
-// value against a limit (see the G6/INV-5 guard in
-// dashboard/tests/test_tab_memory_evals.py, which matches on threshold-FIELD
-// member access rather than banning `<` outright, precisely so these are legal).
+// value against a limit, which PRD section 8 (G6/INV-5) forbids the client.
 //
 // The boundaries are read off the source and asserted at the exact hinge
 // values, where an off-by-one between `<` and `<=` is visible.
@@ -246,11 +245,10 @@ test('ageText: beyond 48h reads in days, rounded', () => {
 // are in fact fully explained and train operators to ignore the one signal
 // that catches a real parity orphan (memory_evals._unmatched_projection()).
 //
-// This is the executable replacement for the regex at
-// test_tab_memory_evals.py:1724-1750, which recognised only single-quoted
-// ternaries and therefore silently matched NOTHING for a body that uses `if`
-// returns and a double-quoted string — the vacuous-pass failure mode this
-// whole migration exists to end.
+// This is the executable replacement for an earlier Python source regex,
+// which recognised only single-quoted ternaries and therefore silently
+// matched NOTHING for a body that uses `if` returns and a double-quoted
+// string — the vacuous-pass failure mode this whole migration exists to end.
 // ---------------------------------------------------------------------------
 
 test('unmatchedReasonText: each known reason gets its own non-blank wording', () => {
@@ -488,11 +486,9 @@ test('trendGaps: non-finite garbage counts as a hole, not as a measurement', () 
 //
 // `verdict` and `parity` are the ONLY badge inputs. Re-deriving alarm state
 // from value-vs-limit in the browser is forbidden by PRD section 8 (G6/INV-5);
-// the source-level guard for that lives in Python
-// (test_tab_memory_evals.py::test_no_client_side_alarm_derivation, which scans
-// BOTH this module and tab_memory_evals.jsx). What this suite adds is the half
-// a regex could never reach: which label and class each COMBINATION actually
-// produces.
+// render_memory_tabs.test.mjs renders that rule, over metrics whose values
+// contradict their limits. What this suite adds is which label and class each
+// COMBINATION actually produces.
 //
 // The state axis is built from the module's EXPORTED tables, never a copy — see
 // EXPECTED_DATA_NAMES above.
@@ -512,7 +508,8 @@ test('trendGaps: non-finite garbage counts as a hole, not as a measurement', () 
 // The two rows the table CANNOT supply are appended: absent and
 // present-but-unreadable are not members of the vocabulary (they are what
 // happens to a value that is not in it), so they are not table entries — see
-// test_tab_memory_evals.py::test_verdict_vocabulary_fully_covered, which would
+// test_memory_evals_client_contract.py::
+// test_every_producer_verdict_has_a_badge_base_and_no_base_is_dead, which would
 // report either as a dead branch against memory_evals._KNOWN_VERDICTS.
 const ABSENT_VERDICT = { base: 'no verdict', cls: 'badge muted' };
 const UNREADABLE_VERDICT = { base: 'unreadable verdict', cls: 'badge bad' };
@@ -554,7 +551,7 @@ test('verdictBadge: the exported parity vocabulary is the full 13-state split', 
 test('verdictBadge: the exported verdict vocabulary is a closed set of distinct badges', () => {
   // The cross-language half — that these keys are exactly the producer's
   // `memory_evals._KNOWN_VERDICTS` — stays in Python
-  // (test_verdict_vocabulary_fully_covered), the only place that frozenset can
+  // (test_memory_evals_client_contract.py), the only place that frozenset can
   // be imported. What is checkable here is that the table is WELL-FORMED, which
   // no source grep could establish.
   const verdicts = Object.keys(VERDICT_BASES);

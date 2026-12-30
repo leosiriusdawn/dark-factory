@@ -367,6 +367,13 @@ dispatch entry.
 | 24 | Inherited prerequisite and the watchdog | an inherited `pinned` prerequisite is lock-blocked for 200 dispatching scans | it gets no automatic pin and its refusals are not counted |
 | 25 | Broken lookup | the lookup returns no tier for ten consecutive picks | one L1 is filed |
 
+- **Changed 2026-12-21** (task 9941). Row 18's tier park is void. Task 12326 retired skip-earned parks
+  (`orchestrator/src/orchestrator/scheduler.py::Scheduler._bump_skip` parks nothing), so no
+  skip earns one. The row asserts instead that the score-top critical task accrues its skips while a
+  pinned-tier candidate waits or dispatches (D6). Row 24 runs at a configured
+  `starvation_watchdog.skip_threshold` with four times as many pinned-tier scans as the threshold, the same
+  ratio as 200 at the default 50. Both rows are in `orchestrator/tests/test_priority_gates_boundary.py::TestPinTierBoundary`.
+
 ## 8. Decomposition plan
 
 Greek labels are this plan's; ids are assigned at decompose. "Signal" is what an operator observes.

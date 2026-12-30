@@ -27,6 +27,7 @@ import pytest
 from _git_fixtures import seed_repo
 from _merge_lane_fakes import lane_scene_config
 from _orch_helpers import make_placeholder_future
+from shared.branch_names import QueuedBranch
 from test_merge_queue_concurrent_verify import _inject_two_host_allocator
 
 from orchestrator.config import GitConfig, OrchestratorConfig
@@ -34,7 +35,6 @@ from orchestrator.git_ops import GitOps
 from orchestrator.merge_lane.types import (
     InflightEntry,
     ItemLifecycleState,
-    QueuedBranch,
     RealMergeItem,
 )
 from orchestrator.merge_lane.worker import MergeRequest, SpeculativeMergeWorker

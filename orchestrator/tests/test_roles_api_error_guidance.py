@@ -12,7 +12,7 @@ family rule stated in ``test_roles_merge_halt_safety.py``'s module docstring.
 from __future__ import annotations
 
 import pytest
-from shared.cli_invoke import AgentFailureKind, classify_agent_failure
+from shared.agent_failure import AgentFailureKind, classify_agent_failure
 
 from orchestrator.agents.invoke import AgentResult
 from orchestrator.agents.roles import STEWARD, STEWARD_API_ERROR_GUIDANCE

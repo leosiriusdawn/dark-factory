@@ -1,4 +1,4 @@
-"""Tests for orchestrator.session_identity: THIS session's identity, resolved from its env."""
+"""Tests for shared.session.identity: THIS session's identity, resolved from its env."""
 
 from __future__ import annotations
 
@@ -6,8 +6,7 @@ import logging
 
 import pytest
 from shared import proc_liveness
-
-from orchestrator import session_identity
+from shared.session import identity as session_identity
 
 
 def test_session_pid_env_names_claude_pid() -> None:

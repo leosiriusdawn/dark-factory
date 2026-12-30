@@ -70,15 +70,24 @@ class TestIsScorablePlan:
         assert score_plan_structure(plan) == 0.0
 
 
+_CONFIRMED_AT = '2026-07-19T12:00:00+00:00'
+
+
 class TestPlanConfirmed:
+    """``plan_confirmed`` reads the plan's PlanState: a confirmed plan has steps and a confirmation."""
+
     def test_finalized_stamp_confirms(self):
-        assert plan_confirmed({'_finalized_at': '2026-07-19T12:00:00+00:00'}) is True
+        assert plan_confirmed({**_plan_with_steps(), '_finalized_at': _CONFIRMED_AT}) is True
 
-    def test_absent_stamp_does_not_confirm(self):
-        assert plan_confirmed({}) is False
-
-    def test_empty_stamp_does_not_confirm(self):
-        assert plan_confirmed({'_finalized_at': ''}) is False
+    @pytest.mark.parametrize('plan', [
+        pytest.param({'_finalized_at': _CONFIRMED_AT}, id='stepless_shell'),
+        pytest.param({}, id='absent_stamp'),
+        pytest.param({**_plan_with_steps(), '_finalized_at': ''}, id='empty_stamp'),
+        pytest.param(_lonely_step_plan(), id='unconfirmed_with_steps'),
+        pytest.param([{'_finalized_at': _CONFIRMED_AT}], id='not_a_mapping'),
+    ])
+    def test_anything_but_a_confirmed_plan_with_steps_does_not_confirm(self, plan: object):
+        assert plan_confirmed(plan) is False
 
 
 class TestProducedAPlan:

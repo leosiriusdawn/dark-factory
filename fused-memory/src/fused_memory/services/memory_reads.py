@@ -12,7 +12,9 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any, NamedTuple, TypeVar, cast
 
+from fused_memory.backends.graphiti_client import NodeNotFoundError
 from fused_memory.backends.relates_to_schema import edge_is_active
+from fused_memory.memory_metadata import declaration
 from fused_memory.models.enums import GRAPHITI_PRIMARY, MemoryCategory, SourceStore
 from fused_memory.models.memory import (
     MemoryResult,
@@ -42,6 +44,8 @@ from fused_memory.services.store_records import (
 )
 from fused_memory.services.topic_anchor import apply_topic_anchor, resolve_topic_anchor_enabled
 from fused_memory.utils.async_utils import gather_or_raise
+from fused_memory.utils.referent_resolution import DeclaredLink, union_links
+from fused_memory.utils.validation import canonicalize_project_id
 
 if TYPE_CHECKING:
     from fused_memory.backends.edge_detail import EdgeDetail
@@ -140,20 +144,39 @@ def _edge_endpoint_uuids(edge: Any) -> tuple[str, ...]:
     return tuple(dict.fromkeys(node_uuid for node_uuid in ends if node_uuid))
 
 
+def _episode_record(ep: Any) -> dict:
+    """One Graphiti episode node as the record get_episodes and get_episode reply with."""
+    return {
+        'uuid': getattr(ep, 'uuid', None),
+        'name': getattr(ep, 'name', None),
+        'content': getattr(ep, 'content', None),
+        'created_at': created_at_to_utc_iso(getattr(ep, 'created_at', None)),
+        'source': getattr(ep, 'source', None),
+        'group_id': getattr(ep, 'group_id', None),
+    }
+
+
 def _graph_search_result(
-    edge: Any, rank: int, *, is_planned: bool, node_names: Mapping[str, str],
+    edge: Any,
+    rank: int,
+    *,
+    is_planned: bool,
+    node_names: Mapping[str, str],
+    episode_links: Mapping[str, tuple[DeclaredLink, ...]],
 ) -> MemoryResult:
-    """A surviving search edge as a MemoryResult naming its endpoints, source first."""
+    """A surviving search edge as a MemoryResult naming its endpoints, source first,
+    declaring the union of its provenance episodes' links."""
     metadata: dict[str, Any] = {'store_rank': rank, 'store_score': None}
     if is_planned:
         metadata['planned'] = True
+    provenance = _edge_provenance(edge)
     return MemoryResult(
         id=getattr(edge, 'uuid', str(rank)),
         content=getattr(edge, 'fact', str(edge)),
         category=None,
         source_store=SourceStore.graphiti,
         relevance_score=_rrf_score(rank),
-        provenance=_edge_provenance(edge),
+        provenance=provenance,
         temporal=serialize_temporal(
             getattr(edge, 'valid_at', None), getattr(edge, 'invalid_at', None),
         ),
@@ -165,6 +188,9 @@ def _graph_search_result(
         metadata=metadata,
         created_at=created_at_to_utc_iso(getattr(edge, 'created_at', None)),
         **graphiti_hit_attribution(getattr(edge, 'group_id', None)),
+        declared_links=union_links(
+            link for episode in provenance for link in episode_links.get(episode, ())
+        ),
     )
 
 
@@ -176,6 +202,9 @@ class SearchResults(list):
         failed_stores: The failed stores' ``SourceStore.value`` names.
         failure_diagnostics: One structured dict per failed store
             (``store_failure_diagnostics``); empty when not degraded.
+        declared_links_unavailable: Why the graph hits' declared links could
+            not be read, or None. The hits are returned without them; this is
+            not a degrade.
 
     Slicing, sorting, concatenation and comprehensions return a plain ``list``
     without these attributes: read them before transforming.
@@ -188,9 +217,11 @@ class SearchResults(list):
         degraded: bool = False,
         failed_stores=None,
         failure_diagnostics=None,
+        declared_links_unavailable: str | None = None,
     ):
         super().__init__(iterable)
         self.degraded = degraded
+        self.declared_links_unavailable = declared_links_unavailable
         self.failed_stores: list[str] = failed_stores if failed_stores is not None else []
         self.failure_diagnostics: list[dict] = (
             failure_diagnostics if failure_diagnostics is not None else []
@@ -216,13 +247,25 @@ def _search_result_summary(results: SearchResults, project_id: str) -> dict[str,
         return fallback_search_summary(len(results), failed_stores=results.failed_stores)
 
 
+class StoreLeg(NamedTuple):
+    """One store's hits, and why their declared links could not be read, if a leg reads them and could not."""
+
+    hits: list[MemoryResult]
+    declared_links_unavailable: str | None = None
+
+
+class DeclaredLinksNotOpen(RuntimeError):
+    """No declared link registry is open: a steady condition its opener already logged, not a read failure."""
+
+
 class StoreFanOut(NamedTuple):
-    """Every hit the routed stores returned, unranked, and which stores failed."""
+    """Every hit the routed stores returned, unranked, which stores failed, and any unread declared links."""
 
     hits: list[MemoryResult]
     primary_store: SourceStore
     failed_stores: tuple[SourceStore, ...]
     failure_diagnostics: tuple[dict, ...]
+    declared_links_unavailable: str | None = None
 
     def search_results(self, window: list[MemoryResult]) -> SearchResults:
         """*window* carrying this fan-out's degrade metadata."""
@@ -231,6 +274,7 @@ class StoreFanOut(NamedTuple):
             degraded=bool(self.failed_stores),
             failed_stores=[s.value for s in self.failed_stores],
             failure_diagnostics=list(self.failure_diagnostics),
+            declared_links_unavailable=self.declared_links_unavailable,
         )
 
 
@@ -329,8 +373,10 @@ class MemoryReads:
         recon_ledger: ReconLedgerStore | None,
         recon_journal: ReconciliationJournal | None,
         planned_uuids: Callable[[str], Awaitable[set[str]]],
+        declared_links: Callable[[Sequence[str]], Awaitable[Mapping[str, tuple[DeclaredLink, ...]]]],
     ) -> None:
-        """*config* is read live per call; *planned_uuids* answers a graph group's planned-only episode uuids at search time."""
+        """*config* is read live per call; *planned_uuids* answers a graph group's planned-only episode uuids
+        at search time, and *declared_links* the links each asked episode's writer declared."""
         self._graphiti = graphiti
         self._mem0 = mem0
         self._router = router
@@ -339,6 +385,7 @@ class MemoryReads:
         self._recon_ledger = recon_ledger
         self._recon_journal = recon_journal
         self._planned_uuids = planned_uuids
+        self._declared_links = declared_links
 
     @property
     def _journaled_op(self):
@@ -365,7 +412,7 @@ class MemoryReads:
         causation_id: str | None = None,
         include_planned: bool = False,
         anchor_topics: bool = True,
-    ) -> list[MemoryResult]:
+    ) -> SearchResults:
         """Search the routed stores concurrently and fuse their hits by rank.
 
         ``include_planned=False`` drops edges and memories from planning episodes;
@@ -483,6 +530,7 @@ class MemoryReads:
         hits: list[MemoryResult] = []
         failed_stores: list[SourceStore] = []
         failure_diagnostics: list[dict] = []
+        declared_links_unavailable: str | None = None
         if task_list:
             done, pending = await asyncio.wait(
                 task_list, timeout=search_timeout, return_when=asyncio.ALL_COMPLETED
@@ -509,7 +557,7 @@ class MemoryReads:
                 if t not in done:
                     continue
                 try:
-                    hits.extend(t.result())
+                    leg = t.result()
                 except Exception as e:
                     diag = store_failure_diagnostics(
                         store_list[i], e, query=query, project_id=project_id, reason='exception'
@@ -517,14 +565,18 @@ class MemoryReads:
                     logger.warning('search.store_failed', extra=diag)
                     failed_stores.append(store_list[i])
                     failure_diagnostics.append(diag)
+                    continue
+                hits.extend(leg.hits)
+                declared_links_unavailable = declared_links_unavailable or leg.declared_links_unavailable
 
         return StoreFanOut(
             hits, route.primary_store, tuple(failed_stores), tuple(failure_diagnostics),
+            declared_links_unavailable,
         )
 
     async def _search_graphiti(
         self, query: str, scope: Scope, limit: int, include_planned: bool = False
-    ) -> list[MemoryResult]:
+    ) -> StoreLeg:
         """Graphiti's hits as MemoryResults, in backend rank order over the surviving edges.
 
         Retired edges are dropped, and so are planned-only edges (every provenance
@@ -532,6 +584,9 @@ class MemoryReads:
         ``metadata['planned']``. ``store_rank`` counts survivors only, since it
         fixes the score; ``store_score`` is ``None``. ``entities`` names each hit's
         endpoints, source first, from one read whose failure fails this leg.
+        ``declared_links`` comes from one registry read, concurrent with the
+        name read, whose failure only leaves the hits without them, its reason
+        returned beside them.
         """
         edges = await self._graphiti.search(
             query=query,
@@ -548,16 +603,41 @@ class MemoryReads:
         endpoint_uuids = list(dict.fromkeys(
             node_uuid for edge, _ in survivors for node_uuid in _edge_endpoint_uuids(edge)
         ))
-        names = (
-            await self._graphiti.get_node_names_by_uuids(
-                endpoint_uuids, group_id=scope.graphiti_group_id,
-            )
-            if endpoint_uuids else {}
+        names, (episode_links, unavailable) = await asyncio.gather(
+            self._endpoint_names(endpoint_uuids, scope.graphiti_group_id),
+            self._episode_links(survivors),
         )
-        return [
-            _graph_search_result(edge, rank, is_planned=is_planned, node_names=names)
+        return StoreLeg([
+            _graph_search_result(
+                edge, rank, is_planned=is_planned, node_names=names, episode_links=episode_links,
+            )
             for rank, (edge, is_planned) in enumerate(survivors, start=1)
-        ]
+        ], unavailable)
+
+    async def _endpoint_names(self, endpoint_uuids: list[str], group_id: str) -> Mapping[str, str]:
+        if not endpoint_uuids:
+            return {}
+        return await self._graphiti.get_node_names_by_uuids(endpoint_uuids, group_id=group_id)
+
+    async def _episode_links(
+        self, survivors: Sequence[tuple[Any, bool]],
+    ) -> tuple[Mapping[str, tuple[DeclaredLink, ...]], str | None]:
+        """The declared links of every survivor's provenance episodes, from one read; a failed read gives none and its reason."""
+        episodes = list(dict.fromkeys(
+            episode for edge, _ in survivors for episode in _edge_provenance(edge)
+        ))
+        if not episodes:
+            return {}, None
+        try:
+            return await self._declared_links(episodes), None
+        except DeclaredLinksNotOpen as exc:
+            reason = f'declared link registry could not be read: {exc}'
+            logger.debug('search: %s', reason)
+            return {}, reason
+        except Exception as exc:
+            reason = f'declared link registry could not be read: {type(exc).__name__}: {exc}'
+            logger.warning('search: %s', reason, exc_info=True)
+            return {}, reason
 
     async def _search_mem0(
         self,
@@ -566,7 +646,7 @@ class MemoryReads:
         limit: int,
         include_planned: bool = False,
         categories: list[str] | None = None,
-    ) -> list[MemoryResult]:
+    ) -> StoreLeg:
         """Mem0's hits as MemoryResults, in cosine order over the surviving results.
 
         Planned hits are dropped unless *include_planned*. ``store_rank`` counts
@@ -602,8 +682,9 @@ class MemoryReads:
                 metadata=metadata,
                 created_at=item.get('created_at'),
                 **mem0_hit_attribution(item, meta),
+                declared_links=declaration(meta).task_links,
             ))
-        return results
+        return StoreLeg(results)
 
     # ------------------------------------------------------------------
     # Read: get_entity
@@ -766,17 +847,31 @@ class MemoryReads:
             group_ids=[project_id],
             last_n=last_n,
         )
-        return [
-            {
-                'uuid': getattr(ep, 'uuid', None),
-                'name': getattr(ep, 'name', None),
-                'content': getattr(ep, 'content', None),
-                'created_at': created_at_to_utc_iso(getattr(ep, 'created_at', None)),
-                'source': getattr(ep, 'source', None),
-                'group_id': getattr(ep, 'group_id', None),
-            }
-            for ep in episodes
-        ]
+        return [_episode_record(ep) for ep in episodes]
+
+    # ------------------------------------------------------------------
+    # Read: get_episode (one episode by uuid)
+    # ------------------------------------------------------------------
+
+    async def get_episode(self, episode_uuid: str, project_id: str) -> dict:
+        """Episode *episode_uuid* as a get_episodes record.
+
+        Scoped as redact_episode_content's write is (uuid AND the canonical
+        group_id the backend stores): a node whose own group_id names another
+        project is a miss, so the read never offers text the redaction cannot
+        reach, and a non-canonical *project_id* reaches what the redaction
+        reaches.
+
+        Raises:
+            NodeNotFoundError: no such episode in *project_id*, carrying the
+                message redaction's own miss carries.
+            TimeoutError: the Graphiti read overran, never read as a miss.
+        """
+        group_id = canonicalize_project_id(project_id)
+        node = await self._graphiti.get_episode_by_uuid(episode_uuid, group_id=group_id)
+        if node is None or getattr(node, 'group_id', None) != group_id:
+            raise NodeNotFoundError(f'Episodic node not found in group {group_id}: {episode_uuid}')
+        return _episode_record(node)
 
     # ------------------------------------------------------------------
     # Read: get_episode_content
@@ -851,6 +946,11 @@ class MemoryReads:
         memory_id: str,
     ) -> dict | None:
         return await store_records.get_memory_by_id(self._mem0, project_id, memory_id)
+
+    async def get_memories_by_ids(
+        self, project_id: str, memory_ids: Sequence[str],
+    ) -> dict[str, dict]:
+        return await store_records.get_memories_by_ids(self._mem0, project_id, memory_ids)
 
     async def cosine_to_memories(
         self, *, query: str, memory_ids: Sequence[str], project_id: str,

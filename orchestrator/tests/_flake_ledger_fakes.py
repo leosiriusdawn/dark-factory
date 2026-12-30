@@ -9,7 +9,7 @@ without one test file importing another.
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from pathlib import Path
 
 from escalation.queue import EscalationQueue
@@ -47,7 +47,8 @@ class FakeLedgerTaskClient:
     store's candidate key: a submission whose title matches an existing task that is not
     cancelled is answered as COMBINED into that task, a ``done`` one included.
     *get_task_hangs* (toggleable) makes ``get_task`` never answer, setting
-    :attr:`get_task_entered` first.
+    :attr:`get_task_entered` first.  *deferrals* (toggleable) maps an id to the
+    ``metadata.deferral`` its ``get_task`` carries.
     """
 
     def __init__(
@@ -67,8 +68,10 @@ class FakeLedgerTaskClient:
         on_call: Callable[[], None] | None = None,
         folds_titles: bool = False,
         get_task_hangs: bool = False,
+        deferrals: dict[str, dict] | None = None,
     ) -> None:
         self.folds_titles = folds_titles
+        self.deferrals: dict[str, dict] = dict(deferrals or {})
         self.get_task_hangs = get_task_hangs
         self._titles: dict[str, str] = {}
         self.submit_calls: list[dict] = []
@@ -147,6 +150,8 @@ class FakeLedgerTaskClient:
             metadata = {
                 'done_provenance': {'kind': 'merged', 'commit': self._commits[task_id]},
             }
+        if task_id in self.deferrals:
+            metadata['deferral'] = self.deferrals[task_id]
         return {'id': task_id, 'status': status, 'metadata': metadata}, None
 
     async def commit_planning(self, task_ids: list[str]) -> None:
@@ -160,6 +165,17 @@ class FakeLedgerTaskClient:
         for task_id in task_ids:
             if self._statuses.get(task_id) == 'deferred':
                 self._statuses[task_id] = 'pending'
+
+    async def find_tasks_by_metadata(
+        self, key: str, value: str | None, statuses: Sequence[str], *, include_value: bool = False,
+    ) -> tuple[list[dict], Exception | None]:
+        """The owner index, empty: every filing here is the ledger's own."""
+        return [], None
+
+    async def merge_task_metadata(
+        self, task_id: str, metadata: dict, *, additive: bool,
+    ) -> Exception | None:
+        return None
 
     def finish(self, task_id: str, *, commit: str | None = None) -> None:
         """*task_id* goes ``done``, its fix merged at *commit* when one is recorded."""

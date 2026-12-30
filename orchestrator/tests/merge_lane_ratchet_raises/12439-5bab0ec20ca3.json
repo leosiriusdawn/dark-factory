@@ -1,0 +1,18 @@
+{
+  "task_id": "12439",
+  "reason": "Task 12439 step-8: net-additive known-red dispatch cover (PRD 6.7 K2). New merge_lane modules known_red_ancestry.py and known_red_pass.py join the cluster, post_merge_verify.py gains the once-per-call cover phase and the book-owned subtraction in the partial-pass withholding, known_red_arm.py and worker.py gain the prefetch/scanning handles.",
+  "measures": [
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/post_merge_verify.py",
+      "baseline": 67,
+      "current": 72
+    },
+    {
+      "measure": "total:cognitive",
+      "key": "<cluster>",
+      "baseline": 6986,
+      "current": 7005
+    }
+  ]
+}

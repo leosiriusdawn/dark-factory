@@ -29,6 +29,7 @@ from orchestrator.agents.roles import (
 )
 from orchestrator.artifacts import TaskArtifacts
 from orchestrator.mcp import plan_tools
+from orchestrator.mcp.markup_sink import MarkupChannels
 
 #: The roles that execute a frozen plan and may record where its text was wrong.
 _DEVIATION_TOOL_HOLDERS = frozenset({'implementer', 'debugger'})
@@ -117,7 +118,7 @@ class TestPlanDeviationToolGrant:
     async def test_every_deviation_tool_is_registered_on_the_plan_tools_server(self, tmp_path):
         artifacts = TaskArtifacts(tmp_path / 'wt')
         artifacts.init('5753', 'T', 'd')
-        server = plan_tools.create_server(artifacts)
+        server = plan_tools.create_server(artifacts, channels=MarkupChannels.production())
         # Qualify the registry rather than parse the grant: no name is split apart.
         registry = {_PLAN_TOOLS_PREFIX + tool.name for tool in await server.list_tools()}
 

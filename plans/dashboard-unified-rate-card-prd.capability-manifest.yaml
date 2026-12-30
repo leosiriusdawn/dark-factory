@@ -1,0 +1,207 @@
+# Machine-readable twin of dashboard-unified-rate-card-prd.capability-manifest.md
+prd: plans/dashboard-unified-rate-card-prd.md
+schema_version: 1
+signal_leaves: ["ω"]
+tasks:
+  - label: "α"
+    task_id: 14545
+    title: "Pure backend rate_series.py builder, typed UTC ladder, validation and adapter"
+    capabilities:
+      - name: "rate-series-module-exists"
+        binding: "built here"
+        verdict: PASS
+        delivered_check:
+          kind: path
+          paths: ["dashboard/src/dashboard/data/rate_series.py"]
+          expect: present
+      - name: "build-rate-series-defined"
+        binding: "built here"
+        verdict: PASS
+        delivered_check:
+          kind: grep
+          pattern: "def build_rate_series"
+          paths: ["dashboard/src/dashboard/data/rate_series.py"]
+          expect: present
+      - name: "rate-series-datum-adapter-defined"
+        binding: "built here; wraps `grep:dashboard/src/dashboard/data/datum.py::Datum`, validated by `grep:dashboard/src/dashboard/data/datum.py::validate_datum`"
+        verdict: PASS
+        delivered_check:
+          kind: grep
+          pattern: "def rate_series_datum"
+          paths: ["dashboard/src/dashboard/data/rate_series.py"]
+          expect: present
+      - name: "ladder-replaces-merge-queue-ladder"
+        binding: "`grep:dashboard/src/dashboard/data/merge_queue.py::TRAILING_WINDOW_LADDER` `grep:dashboard/src/dashboard/data/merge_queue.py::_align_bucket` are the ladder and alignment generalised here; task 14518 (done) added the 6h tier"
+        verdict: PASS
+        delivered_check:
+          kind: manual
+          reason: "ladder invariants are proved by alpha's own unit and property tests"
+  - label: "β"
+    task_id: 14546
+    title: "Shared frontend rate_axis.js, rate_bars.js, instantMarks, useSharedPersistedState and RateCard"
+    capabilities:
+      - name: "rate-frontend-modules-exist"
+        binding: "built here"
+        verdict: PASS
+        delivered_check:
+          kind: path
+          paths:
+            - "dashboard/src/dashboard/static/redux/rate_axis.js"
+            - "dashboard/src/dashboard/static/redux/rate_bars.js"
+            - "dashboard/src/dashboard/static/redux/rate_card.jsx"
+          expect: present
+      - name: "instant-marks-in-chart-marks"
+        binding: "built here; extends `grep:dashboard/src/dashboard/static/redux/chart_marks.js`"
+        verdict: PASS
+        delivered_check:
+          kind: grep
+          pattern: "instantMarks"
+          paths: ["dashboard/src/dashboard/static/redux/chart_marks.js"]
+          expect: present
+      - name: "shared-persisted-state-subscription"
+        binding: "built here; extends `grep:dashboard/src/dashboard/static/redux/persisted_state.js`"
+        verdict: PASS
+        delivered_check:
+          kind: grep
+          pattern: "useSharedPersistedState"
+          paths: ["dashboard/src/dashboard/static/redux/persisted_state.js"]
+          expect: present
+      - name: "rate-card-registered-as-window-global"
+        binding: "built here; registration checked by `grep:dashboard/tests/js/classic_script_scope.test.mjs` and `grep:dashboard/tests/test_index_html.py::_MODULE_EDGES`"
+        verdict: PASS
+        delivered_check:
+          kind: grep
+          pattern: "DF_RATE_CARD"
+          paths: ["dashboard/src/dashboard/static/redux/rate_card.jsx"]
+          expect: present
+  - label: "γ"
+    task_id: 14547
+    title: "Adopt RateCard on Merge Queue Throughput"
+    capabilities:
+      - name: "merge-queue-uses-rate-series"
+        binding: "built here; landing instants from `grep:shared/src/shared/quality_series/landings.py::recorded_landing_instants`, shaped by `grep:dashboard/src/dashboard/data/redux_api.py::_shape_landing_rate`"
+        verdict: PASS
+        delivered_check:
+          kind: grep
+          pattern: "rate_series"
+          paths: ["dashboard/src/dashboard/data/merge_queue.py"]
+          expect: present
+      - name: "legacy-trailing-ladder-retired"
+        binding: "built here; the ladder is `grep:dashboard/src/dashboard/data/merge_queue.py::TRAILING_WINDOW_LADDER`"
+        verdict: PASS
+        delivered_check:
+          kind: grep
+          pattern: "TRAILING_WINDOW_LADDER"
+          paths: ["dashboard/src/dashboard/data/merge_queue.py"]
+          expect: absent
+      - name: "merge-tab-mounts-rate-card"
+        binding: "built here; producer of RateCard is beta, upstream"
+        verdict: PASS
+        delivered_check:
+          kind: grep
+          pattern: "RateCard"
+          paths: ["dashboard/src/dashboard/static/redux/tabs.jsx"]
+          expect: present
+  - label: "δ"
+    task_id: 14548
+    title: "Adopt RateCard on Costs Spend trend (usd/day weighted instants)"
+    capabilities:
+      - name: "costs-uses-rate-series"
+        binding: "built here; replaces `grep:dashboard/src/dashboard/data/costs.py::get_cost_trend` over `grep:shared/src/shared/cost_store.py::CostStore`"
+        verdict: PASS
+        delivered_check:
+          kind: grep
+          pattern: "rate_series"
+          paths: ["dashboard/src/dashboard/data/costs.py"]
+          expect: present
+      - name: "spend-rate-wire-key"
+        binding: "built here"
+        verdict: PASS
+        delivered_check:
+          kind: grep
+          pattern: "spend_rate"
+          paths: ["dashboard/src/dashboard/"]
+          expect: present
+  - label: "ε"
+    task_id: 14549
+    title: "Adopt RateCard on Burndown Velocity and Orchestrators Closed / day"
+    capabilities:
+      - name: "backlog-delta-rate-wire-key"
+        binding: "built here; reads `grep:dashboard/src/dashboard/data/burndown.py::get_burndown_series`, cadence per `grep:dashboard/src/dashboard/data/retention.py::apply_retention`"
+        verdict: PASS
+        delivered_check:
+          kind: grep
+          pattern: "backlog_delta_rate"
+          paths: ["dashboard/src/dashboard/"]
+          expect: present
+      - name: "client-velocity-smoothing-retired-from-tabs"
+        binding: "built here"
+        verdict: PASS
+        delivered_check:
+          kind: grep
+          pattern: "deriveVelocitySeries"
+          paths: ["dashboard/src/dashboard/static/redux/tabs.jsx"]
+          expect: absent
+      - name: "orch-closed-per-day-honours-served-window"
+        binding: "`grep:dashboard/src/dashboard/api/burndown.py::_BURNDOWN_WINDOWS` served by `grep:dashboard/src/dashboard/api/burndown.py::api_burndown`"
+        verdict: PASS
+        delivered_check:
+          kind: manual
+          reason: "default-bins mode and the served bin-width caption are render behaviour, proved by epsilon's jsdom test"
+  - label: "ζ"
+    task_id: 14550
+    title: "Adopt RateCard on Memory Reads vs writes and Overview Activity timeline"
+    capabilities:
+      - name: "memory-ops-uses-rate-series"
+        binding: "built here; the hourly reader is `grep:dashboard/src/dashboard/data/write_journal.py::get_memory_ops`"
+        verdict: PASS
+        delivered_check:
+          kind: grep
+          pattern: "rate_series"
+          paths: ["dashboard/src/dashboard/data/write_journal.py"]
+          expect: present
+      - name: "complete-hour-headline-and-partial-bin"
+        binding: "built here"
+        verdict: PASS
+        delivered_check:
+          kind: manual
+          reason: "the 31-hour query and last-complete-hour headline are arithmetic, proved by zeta's tests"
+  - label: "η"
+    task_id: 14551
+    title: "Adopt RateCard on Escalation Analytics (Churn, Esc/done, Origin stack)"
+    capabilities:
+      - name: "analytics-by-window-projection"
+        binding: "built here; reshapes `grep:dashboard/src/dashboard/data/escalation_analytics.py::_workflow_block`, served by `grep:dashboard/src/dashboard/api/escalations.py::api_escalation_analytics`"
+        verdict: PASS
+        delivered_check:
+          kind: grep
+          pattern: "by_window"
+          paths: ["dashboard/src/dashboard/data/escalation_analytics.py"]
+          expect: present
+      - name: "esc-per-done-ratio-series"
+        binding: "built here; done instants from `grep:shared/src/shared/runs_read/task_results.py::task_results_in_window`"
+        verdict: PASS
+        delivered_check:
+          kind: grep
+          pattern: "esc_per_done_rate"
+          paths: ["dashboard/src/dashboard/"]
+          expect: present
+  - label: "ω"
+    task_id: 14552
+    title: "B+H integration gate: unified RateCard end-to-end boundary suite"
+    capabilities:
+      - name: "boundary-suite-exists"
+        binding: "built here; harness `grep:dashboard/tests/js/dom_harness.mjs`, fixtures `grep:shared/src/shared/runs_read/fixture.py::write_runs_db_fixture`"
+        verdict: PASS
+        delivered_check:
+          kind: path
+          paths:
+            - "dashboard/tests/test_rate_card_boundary.py"
+            - "dashboard/tests/boundary_js/rate_card.test.mjs"
+          expect: present
+      - name: "all-seven-sketch-rows-pass"
+        binding: "built here; every adopted surface comes from beta through eta, upstream"
+        verdict: PASS
+        delivered_check:
+          kind: manual
+          reason: "the seven PRD section 6 scenarios pass in the merge gate; a text match cannot prove that"

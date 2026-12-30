@@ -125,8 +125,8 @@ tasks:
         verdict: PASS
         delivered_check:
           kind: grep
-          pattern: "audit_outcome"
-          paths: ["orchestrator/src/orchestrator/session_registry.py"]
+          pattern: "audit_outcomes:[[:space:]]*tuple\\[AuditOutcome"
+          paths: ["shared/src/shared/session/decisions.py"]
           expect: present
       - name: "policy-state-verb"
         binding: "capability→producer (resolved at decompose) — the shadow→live writer η1/η2 need"

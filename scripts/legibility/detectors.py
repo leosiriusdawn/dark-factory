@@ -661,7 +661,7 @@ AGENT_CLASS_MARKERS: tuple[AgentMarker, ...] = (
         'operating in sleep mode', '## reconciliation run', '## stage 2: task-knowledge sync',
         'memory_consolidator',
     )),
-    # escalation/src/escalation/authority.py::_WATCHER_AUTO_IDENTITY, and the
+    # escalation/src/escalation/models.py::WATCHER_AUTO_IDENTITY, and the
     # skills/recon-escalation-watcher slash command.
     AgentMarker(AgentClass.WATCHER, ('escalation-watcher-auto', 'recon-escalation-watcher')),
     # fused_memory/middleware/task_curator.py's system prompt, the code-module

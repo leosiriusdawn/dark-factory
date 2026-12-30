@@ -16,6 +16,8 @@ escalation's *instruction* — that is task **3774** (§7).
 
 > **Amended 2026-12-06** by κ (task 3794): the chronic marker feed is live, from merge-verify output, and the 3-in-20 gate, the JSONL reader and the legacy filing path are deleted. The decisions sit where they apply: §5.10's κ paragraph, the note under §9's table (B14), and §11 Q2 and Q4.
 
+> **Amended 2026-12-19** by task 13157: §5.6 class 1 is not applicable at a call site whose isolated rerun cannot run any of the project's tests. That is derived from config in `orchestrator/src/orchestrator/isolated_rerun_reach.py`: at merge_gate and main_probe, either modules are registered and none of their test_commands has a pytest clause the isolated rerun can scope (`isolated_rerun_reach.py::isolation_scope`, the rule verify.py's rerun uses), whatever the root test_command, or no module is registered and the root test_command is not one pytest run from the worktree root. Such a call site is reported (`not applicable (<reason>)` in `orchestrator flake-ledger`, rate still shown), not escalated. A pytest project at the same rate alarms as before.
+
 Goal, in Leo's words: *not to accept flaky tests, but to efficiently detect them, track them, limit
 the damage for as long as they exist, and de-flake them conclusively* — as a **mostly-unattended
 orchestrator subsystem** that escalates only on exceptional difficulty.

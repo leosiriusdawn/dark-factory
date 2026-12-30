@@ -35,7 +35,7 @@ from dashboard.data.quality_store import (
     read_landing_rows,
     read_samples,
 )
-from dashboard.loops import _quality_loop, _QualityStore
+from dashboard.loops import QualityStore, quality_loop
 
 pytestmark = pytest.mark.medium
 
@@ -49,7 +49,7 @@ def project(tmp_path: Path) -> QualityProject:
 
 @pytest.fixture
 async def conn(tmp_path: Path) -> AsyncIterator[aiosqlite.Connection]:
-    store = _QualityStore(tmp_path / 'quality.db')
+    store = QualityStore(tmp_path / 'quality.db')
     await store.open()
     try:
         yield store.connection
@@ -273,9 +273,9 @@ async def test_the_quality_loop_samples_a_landing_within_its_first_tick(
 ) -> None:
     """PRD sketch row 1 at loop level: the first tick runs before the loop's first aligned sleep."""
     pid = project_id_for_root(project.root)
-    store = _QualityStore(tmp_path / 'quality.db')
+    store = QualityStore(tmp_path / 'quality.db')
     await store.open()
-    loop = asyncio.create_task(_quality_loop(store, DashboardConfig(project_root=project.root)))
+    loop = asyncio.create_task(quality_loop(store, DashboardConfig(project_root=project.root)))
     try:
         async with asyncio.timeout(60):
             while not (samples := await read_samples(store.connection, pid)):
@@ -296,7 +296,7 @@ async def test_the_quality_loop_samples_a_landing_within_its_first_tick(
     ), f'expected a value sample naming the train merge as cursor, got {first}'
 
 
-def _stub_checkpoint(store: _QualityStore, on_call: asyncio.Event | None = None) -> AsyncMock:
+def _stub_checkpoint(store: QualityStore, on_call: asyncio.Event | None = None) -> AsyncMock:
     async def _checkpoint(*_args: object, **_kwargs: object) -> CheckpointResult:
         if on_call is not None:
             on_call.set()
@@ -310,7 +310,7 @@ def _stub_checkpoint(store: _QualityStore, on_call: asyncio.Event | None = None)
 async def test_the_quality_loop_checkpoints_its_store(tmp_path: Path) -> None:
     """The WAL checkpoint every sampler store owes (the pragma-triad directive), on the quality loop."""
     checkpointed = asyncio.Event()
-    async with _QualityStore(tmp_path / 'quality.db') as store:
+    async with QualityStore(tmp_path / 'quality.db') as store:
         stub = _stub_checkpoint(store, checkpointed)
         with (
             patch('dashboard.loops.collect_quality', new=AsyncMock(return_value=None)),
@@ -318,10 +318,10 @@ async def test_the_quality_loop_checkpoints_its_store(tmp_path: Path) -> None:
             patch('dashboard.loops._CHECKPOINT_INTERVAL_SECONDS', 0),
         ):
             await drive_loop_until(
-                _quality_loop(store, DashboardConfig(project_root=tmp_path)), checkpointed,
+                quality_loop(store, DashboardConfig(project_root=tmp_path)), checkpointed,
             )
 
-    assert stub.called, '_quality_loop never called store.checkpoint()'
+    assert stub.called, 'quality_loop never called store.checkpoint()'
 
 
 async def test_the_quality_loop_checkpoints_at_most_once_per_interval(tmp_path: Path) -> None:
@@ -334,7 +334,7 @@ async def test_the_quality_loop_checkpoints_at_most_once_per_interval(tmp_path: 
         if ticks >= 6:
             six_ticks.set()
 
-    async with _QualityStore(tmp_path / 'quality.db') as store:
+    async with QualityStore(tmp_path / 'quality.db') as store:
         stub = _stub_checkpoint(store)
         with (
             patch('dashboard.loops.collect_quality', new=AsyncMock(side_effect=_count_tick)),
@@ -342,7 +342,7 @@ async def test_the_quality_loop_checkpoints_at_most_once_per_interval(tmp_path: 
             patch('dashboard.loops._CHECKPOINT_INTERVAL_SECONDS', 3600),
         ):
             await drive_loop_until(
-                _quality_loop(store, DashboardConfig(project_root=tmp_path)), six_ticks,
+                quality_loop(store, DashboardConfig(project_root=tmp_path)), six_ticks,
             )
 
     assert six_ticks.is_set(), f'the loop ran only {ticks} ticks, so the bound below is vacuous'

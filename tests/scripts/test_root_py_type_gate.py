@@ -8,7 +8,7 @@ a wide rule set and carry a type error nothing ever runs a type checker over.
 
 THE HOLE THIS CLOSES, traced against the production helpers rather than assumed.
 A repo-root ``.py`` can never belong to a module config:
-``config._discover_module_configs`` explicitly SKIPS a root-level config
+``config.discover_module_configs`` explicitly SKIPS a root-level config
 (``prefix == '.'``), and ``config.OrchestratorConfig.for_module`` splits the
 path on ``/`` — for ``df_pytest_isolation.py`` the single candidate is the bare
 filename, which is never a registry key. So neither ``scripts/`` nor
@@ -179,7 +179,7 @@ def test_repo_root_py_is_pyright_clean() -> None:
     errors = _errors(payload)
     assert not errors, (
         f"repo-root *.py files are not pyright-clean (task 3960): {errors}. "
-        f"Nothing else type-checks them: _discover_module_configs skips a "
+        f"Nothing else type-checks them: discover_module_configs skips a "
         f"root-level config (prefix == '.') and for_module splits the path on "
         f"'/', so a repo-root .py can never belong to a module config, and the "
         f"repo-root type_check_command is truncated at its first `pyright` on "

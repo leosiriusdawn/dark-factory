@@ -53,6 +53,13 @@ def write_archive_record(root: Path, task_id: str, name: str) -> Path:
     return path
 
 
+def write_archived_summary(root: Path, task_id: str, name: str, payload: dict[str, Any]) -> Path:
+    """An archive record named *name* holding *payload*, where `write_archive_record` puts one."""
+    path = write_archive_record(root, task_id, name)
+    path.write_text(json.dumps(payload), encoding='utf-8')
+    return path
+
+
 # The orchestrator module's declared test_command, as of this writing. Used
 # ONLY to shape the synthetic fixtures below — never as the value under test.
 # The census reads the real one out of `<root>/<prefix>/orchestrator.yaml`,

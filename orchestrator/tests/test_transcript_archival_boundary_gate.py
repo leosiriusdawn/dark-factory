@@ -51,6 +51,7 @@ from typing import Any
 from unittest.mock import AsyncMock, patch
 
 import pytest
+from _session_trigger_doubles import DIRECT_INVOKE_TRIGGER
 from _workflow_helpers import (
     ENC,
     _archive_root,
@@ -176,7 +177,7 @@ async def _producer_invoke(
         new_callable=AsyncMock,
         side_effect=_side_effect,
     ):
-        result = await workflow._invoke(SIMPLE_TASK, fixed_prompt('p'), cwd)
+        result = await workflow._invoke(SIMPLE_TASK, fixed_prompt('p'), cwd, trigger=DIRECT_INVOKE_TRIGGER)
 
     return result, captured['sid'], captured['src']
 

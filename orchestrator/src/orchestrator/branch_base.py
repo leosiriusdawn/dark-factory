@@ -1,4 +1,4 @@
-"""Where a task branch's own work starts, derived at use time.
+"""Where a task branch's own work starts, and how many commits sit above it, derived at use time.
 
 A write-once base stored at worktree creation goes stale once main is merged
 into the branch, so the base is re-derived from git whenever it is needed
@@ -31,6 +31,19 @@ async def own_work_base(checkout: Path, main_branch: str, stored_base: str | Non
     if fork_point is None:
         _warn_fork_point_unresolved(checkout, main_branch, merge_base, stored_base)
     return stored_base or main_branch
+
+
+async def commits_above(checkout: Path, base: str) -> int | None:
+    """The number of commits in ``<base>..HEAD`` in *checkout*; None, logged, when git cannot count them."""
+    result = await _git(checkout, 'rev-list', '--count', f'{base}..HEAD')
+    if result.ok and result.stdout.isdigit():
+        return int(result.stdout)
+    logger.warning(
+        'git rev-list --count %s..HEAD failed in %s (returncode=%d, timed_out=%s, stdout=%r, stderr=%r); '
+        'the commit count is unknown',
+        base, checkout, result.returncode, result.timed_out, result.stdout, result.stderr,
+    )
+    return None
 
 
 async def _git(checkout: Path, *args: str) -> GitResult:

@@ -231,13 +231,12 @@ class TestStubMcpSessionUpdateTask:
 
     @pytest.mark.asyncio
     async def test_update_task_returns_non_error_envelope(self):
-        """update_task returns a non-error envelope so Scheduler.update_task returns True.
+        """update_task returns a non-error envelope, which Scheduler.update_task reads as a landed write."""
+        from orchestrator.task_write import metadata_write_failure
 
-        Scheduler.update_task checks result.get('result', result).get('isError').
-        No isError key means success → True.
-        """
         stub = _StubMcpSession()
         result = await stub.call_tool('update_task', {'id': 'task-20', 'metadata': '{}'})
+        assert metadata_write_failure('task-20', result) is None
         # The envelope must not have isError set
         content_wrapper = result.get('result', result)
         assert not content_wrapper.get('isError')

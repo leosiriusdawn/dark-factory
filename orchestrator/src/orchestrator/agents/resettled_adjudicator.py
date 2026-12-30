@@ -3,6 +3,10 @@
 Its config role is ``RoleName.RESETTLED_ADJUDICATOR``
 (``orchestrator/tests/test_config_role_parity.py``); it is not in
 ``orchestrator.agents.roles.ROLES``.
+
+Its ``'*'`` deny with the caller's output schema renders ``--tools ''``, so
+StructuredOutput is the session's only tool; it runs strict-MCP through
+``AgentRole.strict_mcp_scope``.
 """
 
 from __future__ import annotations
@@ -26,7 +30,7 @@ RESETTLED_ADJUDICATOR = AgentRole(
     name='resettled_adjudicator',
     system_prompt=_SYSTEM_PROMPT,
     allowed_tools=[],
-    disallowed_tools=[],
+    disallowed_tools=['*'],
     default_model=REVIEWER_COMPREHENSIVE.default_model,
     default_budget=REVIEWER_COMPREHENSIVE.default_budget,
     default_max_turns=REVIEWER_COMPREHENSIVE.default_max_turns,

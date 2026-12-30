@@ -4,9 +4,10 @@ The 6.2.1-redis soak loads one copy of production's data into a private 4.18.0
 control and a private 6.2.1-redis server, then compares them through this
 census: server identity and ``GRAPH.CONFIG GET *``, fused-memory's own startup
 settings check (fused_memory/backends/falkor_server_settings.py) and identity
-read, and per graph its label and relationship-type counts and its index
+read, and per graph its label and relationship-type counts, its index
 catalog normalized the way fused-memory's index health reads it
-(fused_memory/backends/falkor_indices.py). A catalog the normal form cannot
+(fused_memory/backends/falkor_indices.py), and its VECTOR index rows, which
+that normal form projects away. A catalog the normal form cannot
 parse is recorded against its graph, and the census goes on.
 
 Every graph read goes through ``GRAPH.RO_QUERY``; the module issues no write.
@@ -38,16 +39,18 @@ from fused_memory.backends.falkor_indices import (
     normalize_index_records,
     read_index_records,
     unsettled_index_statuses,
+    vector_index_properties,
 )
 from fused_memory.backends.falkor_server_identity import read_falkor_server_identity
 from fused_memory.backends.falkor_server_settings import read_falkor_server_settings
-from fused_memory.config.falkordb_endpoints import FalkorEndpoint, ProductionFalkorDBTarget
+from fused_memory.config.falkordb_endpoints import FalkorEndpoint
 from fused_memory.config.schema import FusedMemoryConfig
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from _falkordb_soak_common import (
     COUNT_READ_TIMEOUT_MS,
     EXIT_REFUSED,
+    REFUSED_TARGETS,
     open_client,
     read_server_versions,
     require_soak_endpoint,
@@ -75,6 +78,7 @@ class GraphCensus:
     label_counts: Mapping[str, int]
     type_counts: Mapping[str, int]
     index_specs: tuple[IndexSpec, ...]
+    vector_indexes: tuple[tuple[str, str, str], ...]
     missing_expected_indexes: tuple[IndexSpec, ...]
     unsettled_indexes: tuple[tuple[Any, Any], ...]
     read_errors: tuple[tuple[str, str], ...]
@@ -84,6 +88,7 @@ class GraphCensus:
             'label_counts': dict(self.label_counts),
             'type_counts': dict(self.type_counts),
             'index_specs': [list(spec) for spec in self.index_specs],
+            'vector_indexes': [list(row) for row in self.vector_indexes],
             'missing_expected_indexes': [list(spec) for spec in self.missing_expected_indexes],
             'unsettled_indexes': [list(pair) for pair in self.unsettled_indexes],
             'read_errors': [{'type': kind, 'message': message} for kind, message in self.read_errors],
@@ -95,6 +100,7 @@ class GraphCensus:
             label_counts=dict(data['label_counts']),
             type_counts=dict(data['type_counts']),
             index_specs=_specs(data['index_specs']),
+            vector_indexes=tuple((label, entity_type, field) for label, entity_type, field in data['vector_indexes']),
             missing_expected_indexes=_specs(data['missing_expected_indexes']),
             unsettled_indexes=tuple((label, status) for label, status in data['unsettled_indexes']),
             read_errors=tuple((error['type'], error['message']) for error in data['read_errors']),
@@ -160,11 +166,12 @@ async def read_graph_census(graph: Any, expected: set[IndexSpec]) -> GraphCensus
     label_counts = await attempt(lambda: _counts(graph, LABEL_COUNTS_QUERY, LABEL_JOINER.join), {})
     type_counts = await attempt(lambda: _counts(graph, TYPE_COUNTS_QUERY, str), {})
     catalog = await attempt(lambda: _catalog(graph), None)
-    specs, unsettled = catalog if catalog is not None else (set(), [])
+    specs, vectors, unsettled = catalog if catalog is not None else (set(), set(), [])
     return GraphCensus(
         label_counts=label_counts,
         type_counts=type_counts,
         index_specs=tuple(sorted(specs)),
+        vector_indexes=tuple(sorted(vectors)),
         missing_expected_indexes=tuple(sorted(expected - specs)) if catalog is not None else (),
         unsettled_indexes=tuple(unsettled),
         read_errors=tuple(errors),
@@ -179,9 +186,12 @@ async def _counts(graph: Any, query: str, key: Callable[[Any], str]) -> dict[str
     return counts
 
 
-async def _catalog(graph: Any) -> tuple[set[IndexSpec], list[tuple[object, object]]]:
+async def _catalog(
+        graph: Any) -> tuple[set[IndexSpec], set[tuple[str, str, str]], list[tuple[object, object]]]:
     records = await read_index_records(graph)
-    return normalize_index_records(records), unsettled_index_statuses(records)
+    vectors = {(record['label'], record['entity_type'], field)
+               for record in records for field in vector_index_properties(record)}
+    return normalize_index_records(records), vectors, unsettled_index_statuses(records)
 
 
 def _plain(value: Any) -> Any:
@@ -230,6 +240,11 @@ def _diff_graph(scope: str, left: GraphCensus, right: GraphCensus) -> list[Diffe
         Difference(scope, 'index_specs', spec if spec in left.index_specs else None,
                     spec if spec in right.index_specs else None)
         for spec in sorted(set(left.index_specs) ^ set(right.index_specs))
+    ]
+    differences += [
+        Difference(scope, 'vector_indexes', row if row in left.vector_indexes else None,
+                    row if row in right.vector_indexes else None)
+        for row in sorted(set(left.vector_indexes) ^ set(right.vector_indexes))
     ]
     for field in ('missing_expected_indexes', 'unsettled_indexes', 'read_errors'):
         if getattr(left, field) != getattr(right, field):
@@ -286,7 +301,7 @@ def main(argv: list[str] | None = None, *, connect: Callable[[FalkorEndpoint], A
         return 0
     try:
         endpoint = require_soak_endpoint(args.host, args.port)
-    except ProductionFalkorDBTarget as exc:
+    except REFUSED_TARGETS as exc:
         print(f'REFUSED: {exc}', file=sys.stderr)
         return EXIT_REFUSED
     read_at = datetime.now(UTC).isoformat(timespec='seconds')

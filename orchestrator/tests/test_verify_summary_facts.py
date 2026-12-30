@@ -15,6 +15,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
+import subprocess
 import threading
 import time
 from pathlib import Path
@@ -22,6 +23,8 @@ from typing import TYPE_CHECKING, Literal
 
 import pytest
 from _command_capture_files import write_capture_directory
+from _git_fixtures import seed_repo
+from _orch_helpers import git_env_with_ceiling
 from _verify_virtual_clock import virtual_clock_leg_io
 from shared.testing_virtual_clock import virtual_clock_test
 
@@ -130,7 +133,7 @@ class TestTheSummaryCarriesTheRole:
     def test_the_payload_names_its_role(self, role):
         from orchestrator.verify import _build_summary_payload
 
-        payload = _build_summary_payload([_run('test')], 'clean', '', role=role)
+        payload = _build_summary_payload([_run('test')], 'clean', '', role=role, tested_commit=None)
 
         assert payload['role'] == role
 
@@ -138,7 +141,7 @@ class TestTheSummaryCarriesTheRole:
         from orchestrator.verify import _build_summary_payload
 
         payload = _build_summary_payload(
-            [_run('test', cmd=None), _run('lint', cmd=None)], 'clean', '', role='task',
+            [_run('test', cmd=None), _run('lint', cmd=None)], 'clean', '', role='task', tested_commit=None,
         )
 
         assert payload['role'] == 'task'
@@ -160,10 +163,103 @@ class TestTheSummaryCarriesTheRole:
         archive_root = tmp_path / 'archive'
         archive_verify_logs(
             [_run('test', rc=1)], archive_root, '5671', 1, 'test_failure', '',
-            role=role,
+            role=role, tested_commit=None,
         )
 
         assert _read_archived_summary(archive_root)['role'] == role
+
+
+def _git_out(cwd: Path, *args: str) -> str:
+    return subprocess.run(
+        ['git', *args], cwd=cwd, env=git_env_with_ceiling(cwd),
+        check=True, capture_output=True, text=True,
+    ).stdout.strip()
+
+
+def _commit_a_file(repo: Path, name: str) -> str:
+    (repo / name).write_text(f'{name}\n', encoding='utf-8')
+    _git_out(repo, 'add', name)
+    _git_out(repo, 'commit', '-q', '-m', f'add {name}')
+    return _git_out(repo, 'rev-parse', 'HEAD')
+
+
+class TestTheSummaryNamesTheCommitItTested:
+    """``tested_commit`` (task 3962) is the worktree HEAD the legs started on.
+
+    Task 3618's red was blamed on a branch that had moved under its verify,
+    and no summary named the tree it tested: proving it took three indirect
+    git reads. Every summary now names that commit, None when git cannot say.
+    """
+
+    @pytest.mark.asyncio
+    async def test_the_task_summary_names_the_worktree_head(self, tmp_path):
+        seed_repo(tmp_path)
+        head = _git_out(tmp_path, 'rev-parse', 'HEAD')
+        archive_root = tmp_path.parent / f'{tmp_path.name}-archive'
+
+        await _run_task_verification(tmp_path, archive_root=archive_root)
+
+        assert _read_worktree_summary(tmp_path)['tested_commit'] == head
+        assert _read_archived_summary(archive_root)['tested_commit'] == head
+
+    @pytest.mark.asyncio
+    async def test_the_commit_is_read_before_the_legs_run(self, tmp_path):
+        seed_repo(tmp_path)
+        before = _git_out(tmp_path, 'rev-parse', 'HEAD')
+        moved: list[str] = []
+
+        async def committing_test_leg(cmd, cwd, timeout, env=None, log_path=None, **_kw):
+            if 'pytest' in cmd and not moved:
+                moved.append(_commit_a_file(tmp_path, 'during-the-leg.txt'))
+            return 0, 'ok', False
+
+        await _run_task_verification(tmp_path, run_cmd=committing_test_leg)
+
+        assert moved and moved[0] != before
+        assert _read_worktree_summary(tmp_path)['tested_commit'] == before
+
+    @pytest.mark.asyncio
+    async def test_a_recorded_run_names_the_head_its_outcome_store_read(self, tmp_path):
+        """One read of HEAD feeds the outcome store and the summary, so they cannot disagree."""
+        from orchestrator import verify_outcome_store
+
+        seed_repo(tmp_path)
+        recorded = 'f' * 40
+        assert _git_out(tmp_path, 'rev-parse', 'HEAD') != recorded
+        outcome_run = verify_outcome_store.RunIdentity(
+            run_key='run-3962', stage=verify_outcome_store.Stage('task'),
+            runner=verify_outcome_store.LOCAL_RUNNER, task_id='5671', attempt=1,
+            sha=recorded, base_sha=None, chain_task_ids=None,
+        )
+
+        await _run_task_verification(tmp_path, outcome_run=outcome_run)
+
+        assert _read_worktree_summary(tmp_path)['tested_commit'] == recorded
+
+    @pytest.mark.asyncio
+    async def test_a_worktree_git_cannot_answer_for_names_none(self, tmp_path):
+        await _run_task_verification(tmp_path)
+
+        summary = _read_worktree_summary(tmp_path)
+        assert 'tested_commit' in summary
+        assert summary['tested_commit'] is None
+
+    @pytest.mark.asyncio
+    async def test_the_archived_merge_summary_names_the_worktree_head(self, tmp_path):
+        seed_repo(tmp_path)
+        head = _git_out(tmp_path, 'rev-parse', 'HEAD')
+        archive_root = tmp_path.parent / f'{tmp_path.name}-archive'
+
+        async def failing_pytest(cmd, cwd, timeout, env=None, log_path=None, **_kw):
+            if 'pytest' in cmd:
+                return 1, 'FAILED tests/test_x.py::test_y - assert 0', False
+            return 0, 'ok', False
+
+        await _run_task_verification(
+            tmp_path, role='merge', run_cmd=failing_pytest, archive_root=archive_root,
+        )
+
+        assert _read_archived_summary(archive_root)['tested_commit'] == head
 
 
 class TestTheWhitelistCarriesTheResourcesRecord:
@@ -176,7 +272,7 @@ class TestTheWhitelistCarriesTheResourcesRecord:
         hand_built = _run('lint')
 
         payload = _build_summary_payload(
-            [_run('test', resources=record), hand_built], 'clean', '', role='merge',
+            [_run('test', resources=record), hand_built], 'clean', '', role='merge', tested_commit=None,
         )
 
         assert 'resources' not in hand_built
@@ -199,7 +295,7 @@ class TestTheTopLevelNamesItsCommand:
     def _payload(runs):
         from orchestrator.verify import _build_summary_payload
 
-        payload = _build_summary_payload(runs, 'lint_failure', '', role='task')
+        payload = _build_summary_payload(runs, 'lint_failure', '', role='task', tested_commit=None)
         named = [c for c in payload['commands'] if c['label'] == payload['label']]
         if payload['label'] is not None:
             assert [c['cmd'] for c in named] == [payload['cmd']], (

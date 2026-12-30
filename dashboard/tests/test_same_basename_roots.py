@@ -10,6 +10,8 @@ from unittest.mock import AsyncMock, patch
 import pytest
 import yaml
 from _task_units import rows_in_root_order, units_by_label
+from shared.chain_telemetry import ChainTelemetry
+from shared.runs_read.merge_lane import MergeVerifyActivity
 from shared.task_runtime_state import TaskRuntimeEntry, TaskRuntimeSnapshot
 
 from dashboard.config import DashboardConfig
@@ -21,6 +23,7 @@ from dashboard.data.active_tasks import (
 )
 from dashboard.data.datum import Datum, DatumState
 from dashboard.data.escalation_corpus import QueueKind, corpus_queues
+from dashboard.data.merge_chains import VerifyingNow
 from dashboard.data.merge_queue import MergeAttempts
 from dashboard.data.root_invariants import RootInvariants, ScanStatus
 from dashboard.data.scheduler import clear_scheduler_state, collect_scheduler_state
@@ -381,11 +384,10 @@ def _measured_merge_queue(depth: int) -> dict:
         'in_queue': Datum(0, _NOW, DatumState.FRESH, None, 30),
         'live_probe_configured': True,
         'runs_db_present': True,
-        'speculative': Datum(
-            {'hit_count': 0, 'discard_count': 0, 'total': 0, 'hit_rate': None},
-            _NOW, DatumState.FRESH, None, 30,
-        ),
         'recent_total': Datum(0, _NOW, DatumState.FRESH, None, 30),
+        'chains': Datum(ChainTelemetry(), _NOW, DatumState.FRESH, None, 30),
+        'verifies': Datum(MergeVerifyActivity(), _NOW, DatumState.FRESH, None, 30),
+        'verifying_now': Datum(VerifyingNow((), ()), _NOW, DatumState.FRESH, None, 30),
     }
 
 
@@ -464,9 +466,15 @@ def test_the_merge_queue_route_reads_each_roots_own_live_probe(client, roots):
         'task_id': '7', 'branch': 'task/7', 'state': 'queued',
         'age_secs': 60.0, 'position': 1, 'waiter_alive': True,
     }
+    idle = Datum(VerifyingNow((), ()), datetime.now(UTC), DatumState.FRESH, None, 30)
     live_map = {
-        A_LABEL: {'reachable': True, 'entries': [entry], 'metrics': {'probe': 'a'}},
-        B_LABEL: {'reachable': True, 'entries': [entry, entry], 'metrics': {'probe': 'b'}},
+        A_LABEL: {
+            'reachable': True, 'entries': [entry], 'metrics': {'probe': 'a'}, 'verifying_now': idle,
+        },
+        B_LABEL: {
+            'reachable': True, 'entries': [entry, entry], 'metrics': {'probe': 'b'},
+            'verifying_now': idle,
+        },
     }
     per_root = {str(root): _measured_merge_queue(0) for root in roots}
     with (

@@ -1,0 +1,36 @@
+{
+  "task_id": "7038",
+  "reason": "amendment of the remote verify-host disk gate: a disk bench after a floor-0 readmission is sticky and files at once, and a disk reprobe that cannot reach the host says so (reviewer suggestions 1 and 8)",
+  "measures": [
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/host_quarantine.py",
+      "baseline": 114,
+      "current": 127
+    },
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/host_quarantine.py::HostQuarantine::_disk_evidence",
+      "baseline": 3,
+      "current": 8
+    },
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/host_quarantine.py::HostQuarantine::_record_runner_unavailable",
+      "baseline": 3,
+      "current": 6
+    },
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/verify_host_low_disk.py",
+      "baseline": 6,
+      "current": 10
+    },
+    {
+      "measure": "total:cognitive",
+      "key": "<cluster>",
+      "baseline": 6544,
+      "current": 6561
+    }
+  ]
+}

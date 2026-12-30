@@ -38,8 +38,7 @@ const DASH = '/api/v2/dashboard';
 // ── TAB_ENDPOINTS is machine-checked against the real sources ──────────────
 
 // app.jsx is `type="text/babel"` and cannot be imported here, so the tab ids
-// are read out of its source — the same source-text contract idiom the Python
-// suite uses for .jsx (see test_tab_escalation_analytics.py).
+// are read out of its source.
 function appTabIds() {
   const src = fs.readFileSync(path.join(REDUX_DIR, 'app.jsx'), 'utf8');
   const block = src.match(/const tabs = \[([\s\S]*?)\];/);

@@ -9,11 +9,13 @@ fixtures, and feed its report to the readiness gate Γ_A runs.
 from __future__ import annotations
 
 import contextlib
+import functools
 import json
 import os
 import subprocess
 import sys
 from pathlib import Path
+from unittest.mock import AsyncMock
 
 import pytest
 import pytest_asyncio
@@ -24,12 +26,16 @@ from _link_heal_harness import (
     LinkHealHarness,
     build_harness,
 )
+from shared.cli_invoke import invoke_with_cap_retry
+from shared.cli_result import AgentResult
+from shared.config_models import UsageCapConfig
+from shared.testing_reserve import fake_tokens, write_reserve_accounts_file
 
-from fused_memory.config.schema import FusedMemoryConfig
+from fused_memory.config.schema import FusedMemoryConfig, LinkHealConfig
 from fused_memory.maintenance.link_adjudicator import AdjudicationFailure, LinkVerdict
 from fused_memory.maintenance.link_heal import Verdict
 from fused_memory.maintenance.link_heal_store import text_sha256
-from fused_memory.server.grouped_read import SIGHTING_KIND
+from fused_memory.memory_metadata import SIGHTING_KIND
 
 pytestmark = pytest.mark.medium
 
@@ -511,6 +517,91 @@ class TestTriageModeRefusesMalformedInput:
         assert code == 2
         assert named in capsys.readouterr().err
         assert not out.exists()
+
+
+POOL_ACCOUNTS = ('max-t',)
+
+
+def _pool_config(tmp_path: Path) -> FusedMemoryConfig:
+    """A config whose usage_cap is a one-account test roster, its shards one pair each."""
+    roster = write_reserve_accounts_file(tmp_path, POOL_ACCOUNTS, block=None)
+    return FusedMemoryConfig().model_copy(update={
+        'usage_cap': UsageCapConfig(accounts_file=str(roster)),
+        'link_heal': LinkHealConfig(shard_size=1),
+    })
+
+
+def _triage_argv(arms: str, out: Path) -> list[str]:
+    return [
+        '--corpus', str(TRIAGE_VERDICTS), '--pairs', str(TRIAGE_PAIRS),
+        '--arms', arms, '--out', str(out),
+    ]
+
+
+class TestTheAccountPool:
+    """A real arm is scored on the fleet account pool, never the host login (task 10768)."""
+
+    @pytest.mark.asyncio
+    async def test_a_real_arm_is_scored_on_the_pool(self, monkeypatch, tmp_path, capsys):
+        for name, token in fake_tokens(POOL_ACCOUNTS).items():
+            monkeypatch.setenv(name, token)
+        mock = AsyncMock(return_value=AgentResult(success=True, output='', structured_output={
+            'verdicts': [{'id': 'p1', 'verdict': 'SAME', 'reason': 'r'}],
+        }))
+        config = _pool_config(tmp_path)
+        out = tmp_path / 'report.json'
+
+        code = await ev.run(_triage_argv('sonnet', out), ev.EvalEnv(
+            config_loader=lambda _path: config,
+            # The production ask_for, with only the CLI subprocess replaced.
+            ask_for=functools.partial(
+                ev.default_ask_for, invoke=functools.partial(invoke_with_cap_retry, invoke_fn=mock),
+            ),
+        ))
+
+        assert code == 0
+        capsys.readouterr()
+        assert [row['arm'] for row in json.loads(out.read_text())['arms']] == ['sonnet']
+        assert mock.await_args_list
+        assert {call.kwargs.get('oauth_token') for call in mock.await_args_list} == {
+            'fake-token-max-t',
+        }
+
+    @pytest.mark.asyncio
+    async def test_a_fake_only_run_opens_no_pool(self, monkeypatch, tmp_path, capsys):
+        for name in fake_tokens(POOL_ACCOUNTS):
+            monkeypatch.delenv(name, raising=False)
+        config = _pool_config(tmp_path)
+        out = tmp_path / 'report.json'
+
+        code = await ev.run(_triage_argv('fake', out), ev.EvalEnv(config_loader=lambda _path: config))
+
+        assert code == 0
+        capsys.readouterr()
+        assert out.exists()
+
+    @pytest.mark.asyncio
+    async def test_no_pool_account_refuses_a_real_arm(self, monkeypatch, tmp_path, capsys):
+        for name in fake_tokens(POOL_ACCOUNTS):
+            monkeypatch.delenv(name, raising=False)
+        config = _pool_config(tmp_path)
+        out = tmp_path / 'report.json'
+        asked: list[str] = []
+
+        def ask_for(arm, _gate):
+            asked.append(arm)
+            raise AssertionError(f'arm {arm} was asked for an asker without a pool')
+
+        code = await ev.run(
+            _triage_argv('sonnet', out), ev.EvalEnv(config_loader=lambda _path: config, ask_for=ask_for),
+        )
+
+        err = capsys.readouterr().err
+        assert code == 2
+        assert 'eval_link_adjudicator refused' in err
+        assert 'max-t' in err
+        assert not out.exists()
+        assert asked == []
 
 
 class TestArmsArgument:

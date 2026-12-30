@@ -69,8 +69,8 @@ premise below survived two task cycles in the first place.
   (test_harness_kloc_cap.sh), 5300 x3 (test_verify_scope.sh), 5566 x2
   (test_reify_audit_ptodo.sh), 5321
   (test_deterministic_gate_closure_staleness_sweep.sh). Each told a debugger
-  to "port the landed commit — do not hunt your own diff" about a failure
-  that was not a skew. reify 5187 (a Rust-shaped id) was the ONE genuine skew
+  to "port the landed commit — do not hunt your own diff" (the directive's
+  wording before task 5289) about a failure that was not a skew. reify 5187 (a Rust-shaped id) was the ONE genuine skew
   in that population and is provably unaffected: ``_RUST_FAILED_ID_RE`` has
   always required ``::`` by construction, so the shape floor only mirrors an
   invariant the sibling regex already had.
@@ -104,11 +104,12 @@ from pathlib import Path
 from typing import TYPE_CHECKING, NamedTuple
 
 from orchestrator.event_store import EventType
-from orchestrator.git_ops import _run
+from orchestrator.git_run import run_in_worktree_triple
+from orchestrator.verify import strip_xdist_group_suffix
 from orchestrator.verify_evidence import counts_as_branch_verdict
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable
+    from collections.abc import Iterable, Mapping
 
     from orchestrator.event_store import EventStore
     from orchestrator.verify import VerifyResult
@@ -125,9 +126,25 @@ class MergeFailureDisposition(StrEnum):
     INDETERMINATE = 'indeterminate'
 
 
+class WeakEvidenceReason(StrEnum):
+    """Why a gathered skew bundle is weak evidence; see :class:`SkewEvidence`."""
+
+    NO_NODE_SHAPED_TEST_ID = 'no_node_shaped_test_id'
+    CITATION_NOT_CONFIRMED_ON_MAIN = 'citation_not_confirmed_on_main'
+    GUARD_CLASS_FAILURE = 'guard_class_failure'
+    REGISTRY_ONLY_OVERLAP = 'registry_only_overlap'
+
+
+class EvidenceStrength(StrEnum):
+    """Which directive tier a skew bundle earns."""
+
+    STRONG = 'strong'
+    WEAK = 'weak'
+
+
 @dataclass(frozen=True)
 class SkewEvidence:
-    """Evidence bundle attached to an INTEGRATION_SKEW disposition.
+    """Evidence bundle gathered when landings on main are implicated.
 
     ``implicated_commits`` — SHAs of commits landed on main (within
     ``merge_base_sha..main_sha``) that touched a candidate file.
@@ -135,49 +152,57 @@ class SkewEvidence:
     VerifyResult.
     ``overlap_files`` — candidate files that are both implicated by a
     failing test AND touched by an implicated landing.
+    ``weak_reasons`` — every condition below that holds. The attribution is by
+    file overlap, never causal proof, and each condition is a known way for
+    that overlap to mislead:
+
+    - ``NO_NODE_SHAPED_TEST_ID``: no failing id names a test node, so nothing
+      ties the failure to a particular test.
+    - ``CITATION_NOT_CONFIRMED_ON_MAIN``: real main's HEAD was unknown, or not
+      every cited commit is confirmed as its ancestor.
+    - ``GUARD_CLASS_FAILURE``: the failure output names a ``.sh`` file. Shell
+      guards and ratchets fail on the branch's own new files (a standalone
+      test against a baseline manifest), whatever landed on main.
+    - ``REGISTRY_ONLY_OVERLAP``: every overlap file is a per-path registry
+      (``PER_PATH_REGISTRY_FILES``). Such a file is touched by many unrelated
+      landings, and its failures usually concern an entry keyed by the
+      branch's own path.
+
+    ``strength`` is STRONG only when none holds.
     """
 
     implicated_commits: tuple[str, ...]
     failing_tests: tuple[str, ...]
     overlap_files: tuple[str, ...]
+    weak_reasons: frozenset[WeakEvidenceReason]
+
+    @property
+    def strength(self) -> EvidenceStrength:
+        return EvidenceStrength.WEAK if self.weak_reasons else EvidenceStrength.STRONG
+
+    @property
+    def weak_reason_values(self) -> tuple[str, ...]:
+        """The weak reasons as their sorted values: the one spelling every
+        surface (directive, diagnostic, merge_attempt row) writes."""
+        return tuple(sorted(map(str, self.weak_reasons)))
 
 
 class ClassificationResult(NamedTuple):
     """What ``classify_merge_failure_disposition`` returns.
 
-    A NamedTuple, so every existing positional unpack keeps working while call
-    sites can read the two evidence slots BY NAME. That matters here because
-    the slots differ only in their gate, not their type, and picking the wrong
-    one silently re-creates the bug this module was fixed for.
-
-    ``evidence`` — the ADJUDICATED attribution: non-``None`` **iff**
-    ``disposition is INTEGRATION_SKEW``. This is what
-    ``_render_skew_surfaces`` turns into the "port the landed commit … do not
-    hunt your own diff" directive, so its non-``None``-ness must keep meaning
-    "this IS a skew".
-
-    ``observed_evidence`` — the bundle GATHERED (task 3178): non-``None``
-    whenever implicated landings were found, REGARDLESS of verdict. On the
-    promoted path it is the same object as ``evidence``; on an I7/I5 DEGRADE it
-    is the evidence the gate refused to promote — which is what makes the
-    degrade measurable. ``None`` when no landings were implicated, when
+    ``observed_evidence`` is the bundle GATHERED (task 3178): non-``None``
+    whenever implicated landings were found, WHATEVER the verdict. On an I7/I5
+    degrade it is the evidence the gate refused to promote, which is what makes
+    the degrade measurable. ``None`` when no landings were implicated, when
     classification could not proceed (no candidate files / no repo), and on the
     fail-open path.
 
-    Explicitly NOT a skew verdict: read ``disposition`` for that. The
-    adjudicated slot is deliberately kept narrow — "a non-empty evidence field
-    means this is a skew" is the inference that let the false I7 premise
-    survive two task cycles (see the module docstring's I7 account).
-
-    Known redundancy: ``evidence`` is derivable from the other two fields (it is
-    ``observed_evidence`` when the disposition is INTEGRATION_SKEW, else
-    ``None``), and its sole consumer already gates on ``disposition``. Task 3261
-    tracks collapsing it away, which removes the over-readable slot structurally
-    rather than by docstring.
+    It is NOT a skew verdict: read ``disposition`` for that. "A non-empty
+    evidence field means this is a skew" is the inference that let the false I7
+    premise survive two task cycles (see the module docstring's I7 account).
     """
 
     disposition: MergeFailureDisposition
-    evidence: SkewEvidence | None
     observed_evidence: SkewEvidence | None
 
 
@@ -205,6 +230,21 @@ _FILE_TOKEN_RE = re.compile(
 )
 
 
+# Files keyed by other files' paths (allowlists, debt registries). A landing
+# that touches one is touched by many unrelated changes, so overlap on it
+# alone is weak evidence (esc-4926-5, esc-5024-9, esc-4949-8).
+PER_PATH_REGISTRY_FILES = frozenset({
+    'fused-memory/scripts/check_bare_magicmock_config.py',
+    'tests/repo_guards/silent_fallthrough_allowlist.py',
+})
+
+
+def _is_node_shaped_test_id(test_id: str) -> bool:
+    """The node-id SHAPE floor (task 3178): a test node id names a test inside
+    a file or module, ``path::test``. A bare filename is not one."""
+    return '::' in test_id
+
+
 def _extract_failing_tests_and_candidate_files(
     verify_result: VerifyResult,
 ) -> tuple[tuple[str, ...], tuple[str, ...]]:
@@ -229,8 +269,8 @@ def _extract_failing_tests_and_candidate_files(
             failing_tests.append(test_id)
 
     for m in _PYTEST_FAILED_ID_RE.finditer(combined):
-        tid = m.group(1)
-        if '::' not in tid:
+        tid = strip_xdist_group_suffix(m.group(1))
+        if not _is_node_shaped_test_id(tid):
             # Node-id SHAPE floor — see the module docstring's I7 incident
             # account (task 3178). ACCEPTED edge case: a pytest COLLECTION-level
             # ``FAILED tests/test_foo.py`` (no ``::``) now parses zero ids and
@@ -296,7 +336,7 @@ async def _is_commit_ancestor_of(
     add/mutation. I3 (fail-open): degrades to None on any uncertainty.
     """
     try:
-        rc, _stdout, _stderr = await _run(
+        rc, _stdout, _stderr = await run_in_worktree_triple(
             ['git', 'merge-base', '--is-ancestor', commit, ancestor_ref],
             cwd=repo_root,
         )
@@ -316,13 +356,61 @@ async def _is_commit_ancestor_of(
     return None
 
 
+def _text_weak_reasons(
+    failing_tests: tuple[str, ...],
+    candidate_files: tuple[str, ...],
+    overlap_files: tuple[str, ...],
+) -> frozenset[WeakEvidenceReason]:
+    """The weak-evidence conditions readable from the failure text and the
+    overlap alone (see :class:`SkewEvidence`)."""
+    reasons: set[WeakEvidenceReason] = set()
+    if not any(_is_node_shaped_test_id(test_id) for test_id in failing_tests):
+        reasons.add(WeakEvidenceReason.NO_NODE_SHAPED_TEST_ID)
+    if any(path.endswith('.sh') for path in candidate_files):
+        reasons.add(WeakEvidenceReason.GUARD_CLASS_FAILURE)
+    if overlap_files and PER_PATH_REGISTRY_FILES.issuperset(overlap_files):
+        reasons.add(WeakEvidenceReason.REGISTRY_ONLY_OVERLAP)
+    return frozenset(reasons)
+
+
+class _ImplicatedLandings(NamedTuple):
+    """What ``_implicated_landings`` found. ``real_main_ancestry`` holds the
+    ancestor filter's verdict for each surviving commit, and is empty when the
+    filter did not run."""
+
+    commits: tuple[str, ...]
+    overlap_files: tuple[str, ...]
+    real_main_ancestry: Mapping[str, bool | None]
+
+
+_NO_LANDINGS = _ImplicatedLandings((), (), {})
+
+
+async def _citations_confirmed_on_main(
+    repo_root: Path,
+    landings: _ImplicatedLandings,
+    real_main_head_sha: str | None,
+) -> bool:
+    """True only when real main's HEAD is known and EVERY cited commit is
+    positively its ancestor; an uncertain answer is not a confirmation. A
+    commit the ancestor filter already confirmed is not asked again."""
+    if not real_main_head_sha:
+        return False
+    for commit in landings.commits:
+        if landings.real_main_ancestry.get(commit) is not True and (
+            await _is_commit_ancestor_of(repo_root, commit, real_main_head_sha) is not True
+        ):
+            return False
+    return True
+
+
 async def _implicated_landings(
     repo_root: Path,
     merge_base_sha: str,
     main_sha: str,
     candidate_files: Iterable[str],
     real_main_head_sha: str | None = None,
-) -> tuple[tuple[str, ...], tuple[str, ...]]:
+) -> _ImplicatedLandings:
     """Read-only ``git log --name-only`` over ``merge_base_sha..main_sha``,
     restricted to *candidate_files*, to find landings on main that touched a
     file implicated by the branch's failing tests.
@@ -357,7 +445,7 @@ async def _implicated_landings(
     opposite failure mode from the false-INTEGRATION_SKEW this filter targets.
     See the SHA-identity note at the filter site below for the full rationale.
 
-    Returns ``(implicated_commits, overlap_files)`` — empty tuples when
+    Returns ``(commits, overlap_files, real_main_ancestry)`` — empty when
     *candidate_files* is empty, on any git error (non-zero exit, missing/
     non-git *repo_root*), or on any exception (fail-safe: never raises).
     ``overlap_files`` is rebuilt from the SURVIVING commits only, so the
@@ -365,10 +453,10 @@ async def _implicated_landings(
     """
     candidate_files = tuple(candidate_files)
     if not candidate_files:
-        return (), ()
+        return _NO_LANDINGS
 
     try:
-        rc, stdout, _stderr = await _run(
+        rc, stdout, _stderr = await run_in_worktree_triple(
             [
                 'git', 'log', '--name-only', '--format=%H',
                 f'{merge_base_sha}..{main_sha}', '--', *candidate_files,
@@ -376,7 +464,7 @@ async def _implicated_landings(
             cwd=repo_root,
         )
         if rc != 0:
-            return (), ()
+            return _NO_LANDINGS
 
         candidate_set = set(candidate_files)
         # Parse the git-log output into ORDERED per-commit groups: each %H SHA
@@ -419,13 +507,14 @@ async def _implicated_landings(
         # reachable, that genuine landing's speculative SHA is correctly not an
         # ancestor of the resolved real main and is pruned — so classify() falls
         # through to BRANCH_BUG. That is the OPPOSITE failure mode from the
-        # original bug: it never fabricates a phantom "port landed commit X"
+        # original bug: it never fabricates a phantom integration_skew
         # citation for a commit that is not on real main; at worst it under-cites
         # a genuine skew and degrades to the same "nothing implicated -> hunt
         # your own diff" the module already emits, self-healing on the next
         # classification once the advance/read catches up. A rebased-under-a-new-
         # SHA landing is therefore INTENTIONALLY treated as BRANCH_BUG rather
         # than risk re-citing a dangling SHA.
+        real_main_ancestry: dict[str, bool | None] = {}
         if real_main_head_sha and real_main_head_sha != main_sha:
             surviving: list[tuple[str, set[str]]] = []
             for sha, files in groups:
@@ -435,6 +524,7 @@ async def _implicated_landings(
                 if is_ancestor is False:
                     continue  # definitively not on real main -> orphan, prune
                 surviving.append((sha, files))
+                real_main_ancestry[sha] = is_ancestor
             groups = surviving
 
         # Rebuild implicated_commits (ordered, deduped) and overlap_files
@@ -446,7 +536,9 @@ async def _implicated_landings(
                 implicated_commits.append(sha)
             overlap_files.update(files)
 
-        return tuple(implicated_commits), tuple(sorted(overlap_files))
+        return _ImplicatedLandings(
+            tuple(implicated_commits), tuple(sorted(overlap_files)), real_main_ancestry,
+        )
     except Exception:
         logger.warning(
             '_implicated_landings: git log failed for repo_root=%s '
@@ -455,7 +547,7 @@ async def _implicated_landings(
             repo_root, merge_base_sha, main_sha,
             exc_info=True,
         )
-        return (), ()
+        return _NO_LANDINGS
 
 
 def _branch_pre_merge_verify_green(
@@ -582,15 +674,14 @@ async def classify_merge_failure_disposition(
 
     Returns:
         A :class:`ClassificationResult` — see its docstring for the contract
-        distinguishing the ADJUDICATED ``evidence`` slot from the GATHERED
-        ``observed_evidence`` slot. Unpacks positionally as
-        ``(disposition, evidence, observed_evidence)``.
+        of its GATHERED ``observed_evidence`` slot. Unpacks positionally as
+        ``(disposition, observed_evidence)``.
     """
     try:
         if preexisting:
             # [boundary row 1] I1: refine the caller-computed bucket only —
             # never re-probe verify_failure_is_preexisting_on_main.
-            return ClassificationResult(MergeFailureDisposition.MAIN_RED, None, None)
+            return ClassificationResult(MergeFailureDisposition.MAIN_RED, None)
 
         # Extract the branch's failing-test ids and the source/test files they
         # implicate (Open Q1: VerifyResult carries no structured per-test list,
@@ -603,7 +694,7 @@ async def classify_merge_failure_disposition(
         # failure, or there is no repo to search -> evidence is unavailable ->
         # INDETERMINATE. Never guess BRANCH_BUG from an empty extraction.
         if not candidate_files or repo_root is None:
-            return ClassificationResult(MergeFailureDisposition.INDETERMINATE, None, None)
+            return ClassificationResult(MergeFailureDisposition.INDETERMINATE, None)
 
         # Map candidate files to landings on main between the branch's merge-base
         # and main's tip (I2 read-only git log; 2357: both SHAs are the
@@ -611,10 +702,11 @@ async def classify_merge_failure_disposition(
         # re-derived here). I6 (task 2869): implicated landings are filtered to
         # ancestors of the CURRENT real main HEAD, so an orphaned speculative
         # main_sha train tip never cites its dangling commits.
-        implicated_commits, overlap_files = await _implicated_landings(
+        landings = await _implicated_landings(
             repo_root, merge_base_sha, main_sha, candidate_files,
             real_main_head_sha=real_main_head_sha,
         )
+        implicated_commits, overlap_files = landings.commits, landings.overlap_files
 
         # Searched, and nothing on main touching a failing file is implicated
         # -> the failure is the branch's own. (workflow_verify presence is
@@ -642,7 +734,7 @@ async def classify_merge_failure_disposition(
             # No landings -> nothing gathered, so observed_evidence is None too
             # (task 3178). That is what keeps the BRANCH_BUG merge_attempt row's
             # payload byte-identical under the widened emit guard.
-            return ClassificationResult(MergeFailureDisposition.BRANCH_BUG, None, None)
+            return ClassificationResult(MergeFailureDisposition.BRANCH_BUG, None)
 
         # A landing IS implicated. I5: call it INTEGRATION_SKEW only when the
         # branch is *positively confirmed* green pre-merge (workflow_verify).
@@ -671,15 +763,19 @@ async def classify_merge_failure_disposition(
         # The bundle GATHERED — built exactly once, returned as
         # observed_evidence on BOTH the promoted and the degraded path (see
         # ClassificationResult).
+        weak_reasons = _text_weak_reasons(failing_tests, candidate_files, overlap_files)
+        if not await _citations_confirmed_on_main(repo_root, landings, real_main_head_sha):
+            weak_reasons |= {WeakEvidenceReason.CITATION_NOT_CONFIRMED_ON_MAIN}
         observed = SkewEvidence(
             implicated_commits=implicated_commits,
             failing_tests=failing_tests,
             overlap_files=overlap_files,
+            weak_reasons=weak_reasons,
         )
         green = _branch_pre_merge_verify_green(event_store, task_id)
         if failing_tests and green is True:
             return ClassificationResult(
-                MergeFailureDisposition.INTEGRATION_SKEW, observed, observed,
+                MergeFailureDisposition.INTEGRATION_SKEW, observed,
             )
 
         # Loud degrade (task 3178). This complements — does not replace — the
@@ -712,7 +808,7 @@ async def classify_merge_failure_disposition(
             overlap_files[:_MAX_LOGGED_EVIDENCE_ITEMS],
         )
         return ClassificationResult(
-            MergeFailureDisposition.INDETERMINATE, None, observed,
+            MergeFailureDisposition.INDETERMINATE, observed,
         )
     except Exception:
         logger.warning(
@@ -723,4 +819,4 @@ async def classify_merge_failure_disposition(
         # A classifier fault gathered nothing and MUST NOT fabricate a bundle:
         # observed_evidence stays None, which is what keeps I3's fail-open path
         # byte-identical downstream (no merge_attempt row is emitted for it).
-        return ClassificationResult(MergeFailureDisposition.INDETERMINATE, None, None)
+        return ClassificationResult(MergeFailureDisposition.INDETERMINATE, None)

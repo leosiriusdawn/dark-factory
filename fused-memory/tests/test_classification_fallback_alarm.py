@@ -9,7 +9,7 @@ from pathlib import Path
 
 import pytest
 
-from fused_memory.middleware import _folded_escalation
+from fused_memory.escalators import folded_escalation
 from fused_memory.models.enums import ClassificationFallback
 from fused_memory.models.known_projects_remedy import KNOWN_PROJECTS_REMEDY
 from fused_memory.services import classification_fallback_alarm
@@ -25,7 +25,7 @@ from fused_memory.services.classification_fallback_alarm import (
 _ALARM_LOGGER = classification_fallback_alarm.__name__
 
 _needs_escalation = pytest.mark.skipif(
-    not _folded_escalation.HAS_ESCALATION,
+    not folded_escalation.HAS_ESCALATION,
     reason='escalation package unavailable (minimal env); filing is a logged no-op there',
 )
 

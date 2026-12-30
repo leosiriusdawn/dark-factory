@@ -13,9 +13,9 @@ from _session_hook_fixtures import (
     launching_record,
     owner_ppid_env,
 )
+from shared.session import records as session_records
 
 from orchestrator import session_hooks as sh
-from orchestrator import session_records
 
 
 @pytest.fixture(autouse=True)

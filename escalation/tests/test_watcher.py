@@ -16,6 +16,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import pytest
+from _raw_records import write_raw_record
 from inotify_simple import Event, flags
 
 from escalation.models import Escalation
@@ -819,6 +820,27 @@ class TestWatch:
             r.levelno == logging.WARNING
             and 'watcher.watch' in r.getMessage()
             and 'esc-binary.json' in r.getMessage()
+            for r in caplog.records
+        ), [(r.levelname, r.getMessage()) for r in caplog.records]
+
+    def test_unknown_status_record_at_scan_is_warned_and_sibling_returned(
+        self, queue_dir: Path, caplog: pytest.LogCaptureFixture,
+    ):
+        """A record whose status is outside the vocabulary (task 9687) is
+        skipped by the scan with a WARNING naming the file and the field; the
+        watch loop survives and returns the valid sibling."""
+        write_raw_record(queue_dir, _esc('esc-57-9'), status='superseded')
+        esc = _esc('esc-57-1')
+        _arrive(queue_dir, esc)
+
+        with caplog.at_level(logging.WARNING):
+            result = _watch(queue_dir, ScriptedSource([]))
+
+        assert result is not None and result.id == esc.id
+        assert any(
+            r.levelno == logging.WARNING
+            and 'esc-57-9.json' in r.getMessage()
+            and 'status' in r.getMessage()
             for r in caplog.records
         ), [(r.levelname, r.getMessage()) for r in caplog.records]
 

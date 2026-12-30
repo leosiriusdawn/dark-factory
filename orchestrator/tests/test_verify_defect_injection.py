@@ -25,7 +25,7 @@ from unittest.mock import patch
 
 import pytest
 from _orch_helpers import VERIFY_CLI_PER_TEST_TIMEOUT
-from shared.defect_plugin_location import DEFECT_PLUGIN_DIR
+from shared.defect_plugin_location import DEFECT_PLUGIN_DIR, DEFECT_PLUGIN_MODULE
 
 from orchestrator import verify as verify_module
 from orchestrator.config import GitConfig, ModuleConfig, OrchestratorConfig
@@ -40,7 +40,6 @@ from orchestrator.verify import (
     run_verification,
 )
 from orchestrator.verify_cmd import (
-    DEFECT_PLUGIN_MODULE,
     ToolKind,
     apply_pytest_numprocesses,
     carries_defect_plugin,

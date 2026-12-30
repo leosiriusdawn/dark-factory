@@ -29,11 +29,12 @@ from _merge_lane_fakes import (
 from _orch_helpers import git_env_with_ceiling, wait_responsive
 from _recording_event_store import _RecordingEventStore
 from df_pytest_isolation import git_redirect_env
+from shared.branch_names import QueuedBranch
 from test_merge_queue_concurrent_verify import _gated_runner, _inject_two_host_allocator
 
 from orchestrator.config import GitConfig, MergeDeepConfig, OrchestratorConfig
 from orchestrator.git_ops import GitOps
-from orchestrator.merge_lane import MergeLane, MergeRequest, QueuedBranch
+from orchestrator.merge_lane import MergeLane, MergeRequest
 from orchestrator.verify import VerifyResult
 
 pytestmark = [pytest.mark.asyncio, pytest.mark.medium]
@@ -171,6 +172,32 @@ async def test_head_carried_onto_main_by_a_successor_finalizes_done_without_a_ga
     assert _git(scene.repo, 'rev-parse', 'main') == verify.drift
     assert _is_ancestor(scene.repo, merge_commit, 'main')
     assert 'gate_retry' not in _attempt_outcomes(store, 'carried')
+
+
+async def test_a_carried_head_leaves_the_main_sha_cache_at_mains_tip(tmp_path: Path) -> None:
+    """Finalizing a carried head records main's tip, never the head's own merge commit.
+
+    The cache is read inside the running block, right after the outcome
+    resolves: stopping the lane wakes the merger for one more acquire cycle,
+    whose suffix-graph recompute refreshes the cache from git and would hide a
+    dropped write.
+    """
+    scene = _scene(tmp_path)
+    request = await _request(scene, 'carried')
+    verify = _MovingVerify(scene.repo, _successor_lands)
+    store = _RecordingEventStore()
+    lane, queue = _lane(scene, verify, store)
+
+    async with running_lane(lane) as run:
+        await queue.put(request)
+        outcome = await run.outcome(request)
+        cached = lane.last_known_main_sha
+
+    assert outcome.status == 'done', outcome
+    assert cached == verify.drift, (
+        f"the main-sha cache holds {cached!r}; it must hold main's tip {verify.drift!r}, "
+        f'not the verified merge commit {verify.heads[0]!r}'
+    )
 
 
 async def test_head_whose_main_moved_by_an_unrelated_commit_still_goes_through_the_gate(

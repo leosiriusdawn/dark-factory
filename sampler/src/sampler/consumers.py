@@ -41,7 +41,7 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import NamedTuple
 
-from shared.cgroup_slice import is_project_slice_name
+from shared.cgroup_slice import AGENT_CHILD_PREFIX, is_project_slice_name
 from shared.cgroup_stats import (
     CGROUP_ROOT,
     CgroupReading,
@@ -135,7 +135,6 @@ _USER_ANCHOR = re.compile(r'user-\d+\.slice|user@\d+\.service')
 _ORCHESTRATOR_SERVICE = re.compile(r'orchestrator-.+\.service')
 _WATCHDOG = 'orchestrator-watchdog.service'
 _REIFY_SLICE = 'reify.slice'
-_AGENT_CHILD_PREFIX = 'agent-'
 _FACTORY_SERVICES = frozenset(
     {
         'sccache.service',
@@ -144,7 +143,6 @@ _FACTORY_SERVICES = frozenset(
         _WATCHDOG,
         'reify-warm-lane-gc.service',
         'reify-jobserver.service',
-        'pytest-jobserver.service',
         'cliproxyapi.service',
         'dark-factory-load-sampler.service',
         'app-quality\\x2dsnapshot.slice',
@@ -192,7 +190,7 @@ def _orchestrator_service(segments: Segments) -> Consumer | None:
     if index is None:
         return None
     child = segments[index + 1] if index + 1 < len(segments) else ''
-    role = Role.AGENTS if child.startswith(_AGENT_CHILD_PREFIX) else Role.SERVICE
+    role = Role.AGENTS if child.startswith(AGENT_CHILD_PREFIX) else Role.SERVICE
     return Consumer(role, _service_key(segments, index))
 
 

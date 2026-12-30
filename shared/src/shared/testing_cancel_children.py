@@ -48,7 +48,6 @@ def family_view(
     task_id: int,
     *rows: ChildRow,
     status: TaskStatus = TaskStatus.BLOCKED,
-    enforce: bool = True,
     superseded_by: tuple[int, ...] = (),
 ) -> CancelChildrenView:
     """Task *task_id*'s get_cancel_children view listing *rows* as its live children."""
@@ -59,5 +58,5 @@ def family_view(
         children=rows,
         superseded_by=superseded_by,
         external_dependents_checked=True,
-        enforce=enforce,
+        enforce=True,
     )

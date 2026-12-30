@@ -1,0 +1,18 @@
+{
+  "task_id": "12440",
+  "reason": "B4 review fixes: the known-red book's fix-task brief carries every distinct search note of a joined episode (KnownRedBook._ensure_owner), so both episodes' findings reach the one fix task",
+  "measures": [
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/known_red.py",
+      "baseline": 171,
+      "current": 173
+    },
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/known_red.py::KnownRedBook::_ensure_owner",
+      "baseline": 4,
+      "current": 6
+    }
+  ]
+}

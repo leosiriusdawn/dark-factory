@@ -25,7 +25,7 @@ from shared.eval_lane import SHADOW_FIXTURE_ID_RE
 from orchestrator.config import OrchestratorConfig
 from orchestrator.evals.shadow_cell import ShapeNotWired
 from orchestrator.evals.steward_shadow_runner import StewardShadowRunner
-from orchestrator.shadow_eval import CellRequest, RunEnd
+from orchestrator.shadow_run_contract import CellRequest, RunEnd
 from orchestrator.shadow_steward import steward_arm_config
 from orchestrator.shadow_types import ShadowShape, ShadowSubject
 from orchestrator.steward_session_mode import StewardSessionMode, other_session_mode

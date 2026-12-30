@@ -2,7 +2,9 @@
 
 The channel is newline-delimited C2 v1 JSON records. This module writes DF's own
 ``channel_open`` header and applies C3 rules 1 (presence) and 3 (the failed
-run_all members). The contract's home is reify
+run_all members), and reads the ``build_cache`` events of the canonical build
+primitive (plans/canonical-build-path-shared-cache-prd.md C6) through
+``build_cache_facts.py``. The contract's home is reify
 ``docs/prds/v0_6/run-all-runner-infra-harness.md`` §4 C2/C3, as amended by reify
 retro-critic ruling R1; reify's reference reader is
 ``tests/infra/verify_events.py``.
@@ -26,6 +28,7 @@ from pathlib import Path
 
 from shared.asyncio_tasks import await_all_through_cancels
 
+from orchestrator.build_cache_facts import BuildCacheFacts, from_event
 from orchestrator.verify_categories import IncompleteRunCause
 
 logger = logging.getLogger(__name__)
@@ -33,6 +36,7 @@ logger = logging.getLogger(__name__)
 VERIFY_EVENT_LOG_ENV = 'REIFY_VERIFY_EVENT_LOG'
 SCHEMA_VERSION = 1
 CHANNEL_OPEN_EVENT = 'channel_open'
+BUILD_CACHE_EVENT = 'build_cache'
 
 # A run_all member whose last attempt exited with one of these did not finish:
 # timeout's TERM (124) or KILL (137), per reify
@@ -77,12 +81,17 @@ class VerifyEventChannel:
     fatal_slot_timeouts: int = 0
     soft_slot_timeouts: int = 0
     skipped_lines: int = 0
+    build_cache: tuple[BuildCacheFacts, ...] = ()
 
     def _ran_run_all(self) -> bool:
         return self.present and bool(self.run_starts or self.run_finishes)
 
     def failed_run_all_members(self) -> list[str] | None:
-        """C3 rule 3: None = no run_all reported here (the text parse governs); [] = full suite."""
+        """C3 rule 3: None = no run_all reported here, so DF names no members.
+
+        [] names no member: from an interrupted run, or from a complete one
+        that recorded no failure; :meth:`incomplete_run_cause` tells them apart.
+        """
         if not self._ran_run_all():
             return None
         if len(self.run_finishes) != self.run_starts:
@@ -164,6 +173,9 @@ def _channel_from(
         fatal_slot_timeouts=dispositions.count('fatal'),
         soft_slot_timeouts=dispositions.count('soft'),
         skipped_lines=skipped_lines,
+        build_cache=tuple(
+            facts for r in of_event(BUILD_CACHE_EVENT) if (facts := from_event(r)) is not None
+        ),
     )
 
 

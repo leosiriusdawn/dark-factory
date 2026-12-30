@@ -28,8 +28,9 @@ namespace at import time, so the patch on the merge_queue attribute would
 silently fail to reach the helper's reference and the pass-mock would be
 ignored.  Attribute lookup resolves against the live module exactly as the
 in-class shim's module-global reads did.  Worker methods
-(``worker._ensure_host_allocator`` / ``_run_inflight_verify`` /
-``_finalize_inflight``) are already call-time-dynamic through the instance.
+(the public allocator build ``worker.ensure_host_allocator`` /
+``_run_inflight_verify`` / ``_finalize_inflight``) are already
+call-time-dynamic through the instance.
 """
 
 from __future__ import annotations
@@ -74,7 +75,7 @@ async def _launch_local_verify(
     """Launch *item*'s verify on a LOCAL lease; None when no slot can be had,
     with the request resolved blocked."""
     req = item.request
-    allocator = worker._ensure_host_allocator(req.config)
+    allocator = worker.ensure_host_allocator(req.config)
 
     _item_for_factory = item
     _req_for_factory = req

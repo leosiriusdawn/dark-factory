@@ -880,3 +880,34 @@ and T10 listed row 47's `"P,H"` as a batch that can file a false residue. The re
 holder, and a held one is excluded from the view, so the backstop cannot name it; the bullet now
 says so and T10 drops that example. §4.11, §4.12's body, row 34's assertions, rows 35 and 47,
 D2 and D11 are unchanged. Corrected before δ (task 8145) is planned.
+
+## Amendment (2026-12-15 — task 8264)
+
+What changed: a cancel now says why. The contract prose lives in `docs/task-authoring.md` §9
+("Retiring a task: every cancel says why"); the shapes in
+`shared/src/shared/cancel_dispositions.py` (`CancelReasonKind`, `CancelReason`,
+`CancelReasonRecord`). Briefly:
+
+- §4.1: `set_task_status` and `commit_planning` gain `cancel_reason`, stamped as
+  `metadata.cancel_reason` and echoed in the answer.
+- §4.4: two new refusal slugs, `cancel_reason_required` and `cancel_reason_invalid`.
+- The kinds are `superseded_by`, `folded_into`, `duplicate_of`, `wont_fix`, `false_positive` and
+  `moot`. Only `folded_into` and `duplicate_of` name a `target`. `superseded_by` reuses this
+  PRD's `metadata.superseded_by` (D3) for its superseders rather than copying them.
+- Two enforcement points: the children gate's pre-check, before any child write, and the
+  transition's stamp under the write lock
+  (`fused-memory/src/fused_memory/middleware/cancel_reason_gate.py`). Only a transition into
+  `cancelled` needs a reason; the late path never does.
+- Machine paths pass or derive their reason: fold and moot children from their disposition
+  entry; harness abandons as `superseded_by` or `moot`; auto-eval and client-feed cancels as
+  `moot` or `superseded_by`.
+- The separate `cancel_reason.enforce` leaf shipped off. Task 14073 turned it on once the fleet
+  ran these callers, and task 13129 retires it.
+- `scripts/migrate_cancel_reasons.py` stamps the server-only `legacy` kind on pre-gate
+  cancelled rows; task 13128 applies it.
+- Task 14074 adds a write-authority floor: `update_task` and `submit_task` refuse any add,
+  alteration or removal of `metadata.cancel_reason` with `cancel_reason_write_authority` (an
+  unchanged echo passes), so the status write is its only writer. The migration now stamps through
+  a restamp-only seam, the `stamp_legacy_cancel_reason` tool, which computes the record
+  server-side and stamps only a cancelled row with no record. Task 13128 applies the migration only
+  after fused-memory restarts onto this change.

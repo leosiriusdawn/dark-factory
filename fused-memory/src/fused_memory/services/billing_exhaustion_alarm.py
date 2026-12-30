@@ -34,7 +34,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 
-from fused_memory.middleware._folded_escalation import (
+from fused_memory.escalators.folded_escalation import (
     file_folded_escalation,
     pending_folded_escalations,
     resolve_folded_escalations,

@@ -26,6 +26,7 @@ from df_access_classes import (
     TrackedTree,
     TreeEntry,
     UnixSocket,
+    tracked_tree_from_ls_files,
 )
 
 pytestmark = pytest.mark.whole_tree_guard
@@ -543,3 +544,33 @@ def test_the_platform_list_is_absolute_sorted_unique_and_flat() -> None:
     assert all(entry.is_absolute() and '..' not in entry.parts for entry in entries)
     assert list(entries) == sorted(set(entries))
     assert nested == []
+
+
+class TestTrackedTreeFromLsFiles:
+    """``git ls-files -s -z`` output: ``<mode> <object> <stage>\\t<path>`` entries, each ended by NUL."""
+
+    def test_a_gitlink_mode_entry_is_a_gitlink_and_every_other_entry_a_file(self) -> None:
+        listing = (
+            '100644 ce013625030ba8dba906f756967f9e9ca394464a 0\tREADME.md\0'
+            '100755 ce013625030ba8dba906f756967f9e9ca394464a 0\tpkg/run.sh\0'
+            '120000 ce013625030ba8dba906f756967f9e9ca394464a 0\tpkg/link\0'
+            '160000 4b825dc642cb6eb9a060e54bf8d69288fbee4904 0\tgraphiti\0'
+        )
+
+        assert tracked_tree_from_ls_files(listing) == TrackedTree(
+            files=frozenset({P('README.md'), P('pkg/run.sh'), P('pkg/link')}),
+            gitlinks=frozenset({P('graphiti')}),
+        )
+
+    def test_an_empty_listing_is_an_empty_tree(self) -> None:
+        assert tracked_tree_from_ls_files('') == TrackedTree(frozenset(), frozenset())
+
+    @pytest.mark.parametrize('entry', [
+        '100644 ce013625030ba8dba906f756967f9e9ca394464a 0 README.md',
+        '100644 ce013625030ba8dba906f756967f9e9ca394464a\tREADME.md',
+        'mode ce013625030ba8dba906f756967f9e9ca394464a 0\tREADME.md',
+        '100644 ce013625030ba8dba906f756967f9e9ca394464a x\tREADME.md',
+    ], ids=['no-tab', 'no-stage-number', 'mode-not-octal', 'stage-not-a-number'])
+    def test_a_malformed_entry_raises_naming_it(self, entry: str) -> None:
+        with pytest.raises(ValueError, match='README.md'):
+            tracked_tree_from_ls_files(f'{entry}\0')

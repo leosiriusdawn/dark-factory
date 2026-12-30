@@ -24,14 +24,15 @@ from _review_loop_harness import review_loop_workflow
 from _workflow_helpers import PLAN, AgentStub, FakeBriefing, FakeMcp
 from _workflow_run import WorkflowRun
 from escalation.queue import EscalationQueue
-from shared.cli_invoke import AgentResult
+from shared.cli_result import AgentResult
 from shared.testing_mcp_stub import StubMcpServer
 
 from orchestrator.agents.review_briefing import ReviewBriefing
 from orchestrator.artifacts import TaskArtifacts
 from orchestrator.config import GitConfig, OrchestratorConfig
 from orchestrator.delivered_checks import DeliveredChecksBlock
-from orchestrator.git_ops import GitOps, GitQueryFailed
+from orchestrator.git_ops import GitOps
+from orchestrator.git_run import GitQueryError
 from orchestrator.review_suggestions.deferral import DeferredSuggestion, ReviewedTip
 from orchestrator.review_suggestions.disposition import SuggestionDisposition
 from orchestrator.review_suggestions.not_filed import (
@@ -188,7 +189,7 @@ class TestDeferReviewSuggestions:
         assert disposition is SuggestionDisposition.NOT_FILED
         assert _queue(scene.wf) == []
         scene.wf.scheduler.update_task.assert_awaited_once_with(
-            scene.wf.task_id, {NOT_FILED_METADATA_KEY: [note]}, append=True,
+            scene.wf.task_id, {NOT_FILED_METADATA_KEY: [note]}, metadata_mode='additive',
         )
         assert _noted(scene.wf) == [note]
 
@@ -228,7 +229,7 @@ class TestDeferReviewSuggestions:
     async def test_when_git_cannot_place_the_commit_the_suggestion_is_queued(self, scene):
         class _Unanswering:
             async def commits_named(self, tokens: Sequence[str]) -> dict[str, str]:
-                raise GitQueryFailed('git could not answer')
+                raise GitQueryError('git could not answer')
 
         scene.wf.git_ops = _Unanswering()
         suggestion = _located(f'commit {scene.c1[:7]}')
@@ -292,7 +293,7 @@ class TestRouteDeferredReviewSuggestions:
         assert disposition is SuggestionDisposition.NOT_FILED
         flush_scene.route.assert_not_awaited()
         flush_scene.wf.scheduler.update_task.assert_awaited_once_with(
-            flush_scene.wf.task_id, {NOT_FILED_METADATA_KEY: [note]}, append=True,
+            flush_scene.wf.task_id, {NOT_FILED_METADATA_KEY: [note]}, metadata_mode='additive',
         )
         assert _noted(flush_scene.wf) == [note]
 
@@ -402,7 +403,7 @@ class _MergeScene:
         async def head() -> str:
             return 'REBASED' if self._merged else 'H'
 
-        async def merge(branch_name: str) -> WorkflowOutcome | None:
+        async def merge(branch_name: str, *, repair_first: object = None) -> WorkflowOutcome | None:
             self._merged = True
             self.calls.append('merge')
             return merge_result

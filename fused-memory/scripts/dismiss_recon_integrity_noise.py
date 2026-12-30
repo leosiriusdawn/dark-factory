@@ -72,6 +72,7 @@ from collections import Counter
 from pathlib import Path
 
 from escalation.queue import EscalationQueue
+from shared.project_layout import reconciliation_escalation_queue_dir
 
 from fused_memory.utils.target_store_preflight import assert_queue_dir_populated
 
@@ -154,8 +155,8 @@ def main() -> int:
     )
     parser.add_argument(
         '--queue-dir',
-        default='./data/reconciliation/escalations',
-        help='Path to the escalation queue directory (default: ./data/reconciliation/escalations).',
+        default=reconciliation_escalation_queue_dir('.'),
+        help='Path to the escalation queue directory (default: %(default)s).',
     )
     parser.add_argument(
         '--apply',

@@ -20,6 +20,7 @@ import pytest_asyncio
 from _live_merge_worker import running_merge_worker
 from _merge_lane_fakes import lane_scene_config
 from _workflow_helpers import FakeScheduler
+from shared.branch_names import QueuedBranch
 from test_git_ops_unstack import _commit_files, _init_repo, _make_git_ops
 from test_merge_lane_member_redrive import add_unlanded, land_attributed
 
@@ -29,7 +30,6 @@ from orchestrator.merge_lane import (
     GroupMergeRequest,
     MemberRedriveOutcome,
     MergeOutcome,
-    QueuedBranch,
 )
 from orchestrator.merge_lane.worker import SpeculativeMergeWorker
 

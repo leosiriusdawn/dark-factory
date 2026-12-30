@@ -1,0 +1,18 @@
+{
+  "task_id": "13663",
+  "reason": "Task 13663 item 2: the settle-failure L1 is filed once per start (a flag reset in start) and its detail is chosen from how the scan actually ended (the settle _run_one attempted, or ABANDONED when containment abandoned a still-open scan), instead of one L1 per failing scan that always claimed the fallback. The open-scan test moved into its own _is_open read to keep _contain_settle_failure at its baseline score; the file total rises by the one added branch. Net-additive bug fix, not a refactor.",
+  "measures": [
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/scan_lane.py",
+      "baseline": 76,
+      "current": 77
+    },
+    {
+      "measure": "total:cognitive",
+      "key": "<cluster>",
+      "baseline": 6528,
+      "current": 6529
+    }
+  ]
+}

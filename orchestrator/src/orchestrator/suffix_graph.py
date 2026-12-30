@@ -45,6 +45,7 @@ from __future__ import annotations
 import collections
 import dataclasses
 import functools
+import itertools
 import logging
 import secrets
 from collections.abc import Callable, Iterable, Mapping
@@ -60,7 +61,6 @@ from orchestrator.merge_lane.types import (
     MergeRequest,
 )
 from orchestrator.merge_pool_config import MergePoolConfig, MergePoolOrder
-from orchestrator.overlap_footprint import Footprint, get_overlap_detector
 from orchestrator.rebase_recovery import WedgedWorktreeError
 
 logger = logging.getLogger('orchestrator.merge_lane')
@@ -72,14 +72,20 @@ class SuffixConflictGraph:
 
     Holds two distinct pair-edge relations and one per-item marker:
 
-    * **footprint_edges** — pairs whose changed-path footprints overlap (γ seam).
-      Drives future ζ (ordering) consumers; computed cheaply via path-set
-      intersection without forking git.
+    * **footprint_edges** — pairs whose changed-path footprints share a path,
+      found by path-set intersection without forking git.  The arrival pick
+      order reads it through :meth:`footprint_neighbors`
+      (``orchestrator/src/orchestrator/merge_lane/pool_order.py::pick_next``),
+      and :meth:`SuffixConflictTracker.recompute` probes only these pairs for
+      a textual conflict.
 
-    * **textual_edges** — pairs with genuine 3-way textual conflicts (β seam).
-      Pruned to footprint-overlapping pairs only (textual ⇒ footprint contract).
-      Drives future η (bounce) consumers; each entry represents a confirmed
-      git merge-tree conflict.
+    * **textual_edges** — pairs with a confirmed 3-way textual conflict from a
+      git merge-tree probe, probed only over footprint_edges.  It is reported
+      (:meth:`to_snapshot_dict`; ``textual_conflict_pairs`` in
+      ``orchestrator/src/orchestrator/merge_pool_facts.py::PickRecords``) and
+      checked to be a subset of footprint_edges by
+      ``orchestrator/src/orchestrator/merge_lane/worker.py::SpeculativeMergeWorker.two_layer_invariants``.
+      The bounce does not read it: it reads conflicts_with_main.
 
     * **conflicts_with_main** — request_ids of suffix items that conflict with
       the current main tip (the δ user-signal).
@@ -201,11 +207,12 @@ class SuffixConflictTracker:
 
     Constructed with six narrow accessor callables — ``git_ops``,
     ``lane_buffers``, ``frozen_requests``, ``frozen_prefix_tip``,
-    ``retire_item``, ``is_reserved`` — instead of a worker reference, so the
+    ``retire_item``, ``is_hidden`` — instead of a worker reference, so the
     tracker is fully unit-testable without a :class:`SpeculativeMergeWorker`.
     ``retire_item`` is required: a request diverted out of its lane must leave
-    the caller's lifecycle registry too. ``is_reserved`` names the requests a
-    deep chain holds for its tip verify, which the bounce leaves alone.  All
+    the caller's lifecycle registry too. ``is_hidden`` names the requests the
+    bounce leaves alone: a deep chain's link under its tip verify, and a
+    member waiting in a culprit scan.  All
     six are captured as callables (not
     their values, and not a bound-method snapshot) so the tracker always
     re-reads the caller's live state at call time, including a
@@ -221,7 +228,8 @@ class SuffixConflictTracker:
             invalidation by a bounce).
         last_known_main_sha: The real main SHA cached at the last successful
             :meth:`recompute` call.
-        bounce_registry: Per-branch bounce counter for the needs-rebase cap.
+        bounce_registry: Per-branch bounce counter for the needs-rebase cap;
+            the one passed in, else a fresh in-memory one.
     """
 
     def __init__(
@@ -232,14 +240,15 @@ class SuffixConflictTracker:
         frozen_requests: Callable[[], tuple[MergeRequest, ...]],
         frozen_prefix_tip: Callable[[str], str],
         retire_item: Callable[[str], None],
-        is_reserved: Callable[[str], bool],
+        is_hidden: Callable[[str], bool],
         waiting: Callable[[], Iterable[MergeRequest]],
         settings: MergePoolConfig,
+        bounce_registry: MergeBounceRegistry | None = None,
     ) -> None:
         self._git_ops = git_ops
         self._waiting = waiting
         self._settings = settings
-        self._is_reserved = is_reserved
+        self._is_hidden = is_hidden
         self._lane_buffers = lane_buffers
         self._frozen_requests = frozen_requests
         self._frozen_prefix_tip = frozen_prefix_tip
@@ -247,15 +256,42 @@ class SuffixConflictTracker:
         self.graph: SuffixConflictGraph = EMPTY_SUFFIX_CONFLICT_GRAPH
         self.signature: SuffixSignature | None = None
         self.last_known_main_sha: str | None = None
-        self.bounce_registry: MergeBounceRegistry = MergeBounceRegistry()
+        self.bounce_registry: MergeBounceRegistry = (
+            MergeBounceRegistry() if bounce_registry is None else bounce_registry
+        )
         self._escalations_issued: int = 0
         self._incarnation: str = secrets.token_hex(4)
 
+    def _lane_holding(self, req: MergeRequest) -> str | None:
+        """The lane whose buffer holds *req* now (identity match), or None.
+
+        Read at the moment of use (task 7494).  The bounce runs on the merger
+        task and awaits a rebase per item; during that await two removers on
+        other coroutines can take a request out of the buffers: the verifier
+        task's deep-chain walk
+        (``orchestrator/src/orchestrator/merge_lane/intake_buffers.py::MergeIntake.take_buffered``)
+        and ``stop()``'s ``MergeIntake.drain_lanes_for_shutdown``.  A relane
+        (``MergeIntake.relane_waiting``) changes only ``req.lane``: the
+        request stays in the buffer it sits in until the merger re-buckets it
+        at its next pick, so it is found there, whatever ``req.lane`` says.
+        """
+        buffers = self._lane_buffers()
+        for lane in MERGE_LANES:
+            if any(held is req for held in buffers[lane]):
+                return lane
+        return None
+
     def _escalate(
-        self, lane: str, req: MergeRequest, detail: str, evidence: ConflictEvidence | None,
-    ) -> int:
-        """Divert *req* out of *lane*, retire it from the caller's lifecycle
-        registry, and resolve it blocked; return the ordinal.
+        self, req: MergeRequest, detail: str, evidence: ConflictEvidence | None,
+    ) -> int | None:
+        """Divert *req* out of the lane holding it now, retire it from the
+        caller's lifecycle registry, and resolve it blocked; return the ordinal.
+
+        The lane is looked up at call time by identity, through
+        :meth:`_lane_holding`, not taken from the bounce's pre-loop index or
+        from ``req.lane``.  When no lane buffer holds *req* any more, whoever
+        took it out during an earlier await owns it, so return None without
+        retiring or resolving anything (task 7494).
 
         Its reason never repeats, not even across a restart (guard and why:
         ``orchestrator/tests/test_merge_queue_bounce.py::TestBounceEscalationsNeverFeedTheThrashLadder``).
@@ -266,6 +302,9 @@ class SuffixConflictTracker:
         item that never lands.  Accepted: the steward resolves it, and if the
         frozen item fails, the branch requeues without prejudice.
         """
+        lane = self._lane_holding(req)
+        if lane is None:
+            return None
         NEEDS_REBASE_REASON_PREFIX = _needs_rebase_reason_prefix()
         self._escalations_issued += 1
         ordinal = self._escalations_issued
@@ -291,8 +330,8 @@ class SuffixConflictTracker:
 
         Enumerates the waiting requests in pool order (the ``waiting`` port,
         task 9935), resolves each item's branch head SHA and changed-paths footprint,
-        builds footprint_edges (γ path-overlap) and textual_edges (β 3-way merge
-        probe), and marks items that conflict with the current main tip.
+        builds footprint_edges (path-set intersection) and textual_edges (3-way
+        merge probe), and marks items that conflict with the current main tip.
 
         **Debounce** — short-circuits when the :class:`SuffixSignature` (the SET
         of waiting request_ids, main_sha, ``merge_pool.order``) is unchanged
@@ -302,8 +341,16 @@ class SuffixConflictTracker:
         requests does not, because no edge depends on the order.  Within a recompute, merge_tree_conflicts results are
         memoized by (base_sha, head_sha) to avoid duplicate probes.
 
-        **Fail-open** — any probe error → conservative (treat as conflict/edge);
-        items with missing branch refs are skipped without aborting.  Never raises.
+        **Probe failures** — every git probe failure is caught.  A failed
+        ``get_main_sha`` skips the recompute and leaves the graph as it was.  A
+        branch ref that fails to resolve, or raises, marks the item missing: it
+        gets no footprint edge and no main probe.  A failed footprint probe
+        leaves that item's footprint unknown, so it gets no footprint edge.  A
+        merge-tree probe that raises counts as a conflict: a textual edge, or
+        membership of conflicts_with_main.  A failed footprint or merge-tree
+        probe also leaves the signature uncached, so the next call re-probes.
+        The injected ports (``waiting``, ``frozen_requests``,
+        ``frozen_prefix_tip``) are not guarded: a raise from one propagates.
 
         **Footprint** — under ``merge_pool.order`` ``'priority'`` it is what
         the branch itself changed, ``get_branch_changed_files(head)``
@@ -313,14 +360,12 @@ class SuffixConflictTracker:
         changed after the branch was cut, and can under-report a branch's
         footprint when main has since converged to identical content.
 
-        **Textual pruning** — the β/γ contract idealises textual-conflict ⇒
-        footprint-overlap.
-        Downstream ζ/η consumers should treat ``footprint_edges`` as a
-        best-effort (not guaranteed-complete) superset.  Only
-        footprint-overlapping pairs are probed via merge_tree_conflicts,
-        collapsing the O(n²) forks to the overlap subset; a missed footprint
-        edge means the textual probe is skipped, so a genuine textual conflict
-        could be silently omitted from ``textual_edges``.
+        **Textual pruning** — a textual conflict needs a path both branches
+        changed, so only footprint-overlapping pairs are probed via
+        merge_tree_conflicts, collapsing the O(n²) forks to the overlap subset.
+        Under ``'arrival'`` the current-main..head footprint can under-report
+        (above), and a missed footprint edge skips the textual probe, so a
+        genuine textual conflict can be absent from ``textual_edges``.
 
         This method is async (forks git subprocesses) while snapshot() stays
         synchronous and cheap (reads the stored graph; no await).
@@ -378,10 +423,9 @@ class SuffixConflictTracker:
                 # SHA in the same pass avoids a redundant third rev-parse vs
                 # the previous resolve_queued_branch_ref + resolve_branch_sha
                 # pattern (each call forks a git subprocess).
-                # task ν: req.branch.full_name IS the canonical ref, so a single
-                # resolve replaces the old prefixed-then-bare try-both (the bare
-                # fallback only ever mattered for a non-task shape, which a typed
-                # QueuedBranch no longer produces).
+                # task ν: req.branch.full_name IS the branch's real ref (a
+                # non-task branch was resolved to it at intake), so a single
+                # resolve replaces the old prefixed-then-bare try-both.
                 prefixed = req.branch.full_name
                 sha = await self._git_ops().resolve_branch_sha(prefixed)
                 if sha is not None:
@@ -403,66 +447,40 @@ class SuffixConflictTracker:
             changed_paths_list.append(paths)
 
         # ── 5. Build footprint_edges via path-set intersection ────────────────
-        detector = get_overlap_detector(None)
-        footprint_edges: set[frozenset[str]] = set()
-
-        # Precompute footprints once per item — avoids O(E·n) recomputation
-        # inside the O(n²) pairwise loop (each detector.footprint() call
-        # allocates a fresh frozenset; hoisting it drops that to O(n)).
-        footprints_list: list[Footprint | None] = [
-            detector.footprint(p) if p is not None else None
-            for p in changed_paths_list
+        # An item whose footprint is unknown (missing ref, failed probe) has no edge.
+        known_footprints = [
+            (req.request_id, frozenset(paths))
+            for req, paths in zip(suffix, changed_paths_list, strict=True)
+            if paths is not None
         ]
+        footprint_edges: set[frozenset[str]] = {
+            frozenset({rid_a, rid_b})
+            for (rid_a, paths_a), (rid_b, paths_b) in itertools.combinations(known_footprints, 2)
+            if paths_a & paths_b
+        }
 
-        for i in range(len(suffix)):
-            fp_i = footprints_list[i]
-            if fp_i is None:
-                continue  # missing ref — skip pairwise comparison for this item
-            for j in range(i + 1, len(suffix)):
-                fp_j = footprints_list[j]
-                if fp_j is None:
-                    continue
-                try:
-                    overlap = detector.overlaps(fp_i, fp_j)
-                except Exception:
-                    logger.warning(
-                        'recompute_suffix_conflict_graph: footprint overlap check '
-                        'raised for pair (%s, %s); treating as overlap (fail-open)',
-                        suffix[i].request_id, suffix[j].request_id,
-                        exc_info=True,
-                    )
-                    overlap = True
-                if overlap:
-                    footprint_edges.add(frozenset({
-                        suffix[i].request_id,
-                        suffix[j].request_id,
-                    }))
-
-        # ── 6. Build textual_edges via merge_tree_conflicts (β) ──────────────
-        # Only probe footprint-overlapping pairs (textual ⇒ footprint contract
-        # from γ; note footprint is an approximation — see docstring caveat —
-        # so a genuine textual conflict without a footprint edge is possible).
+        # ── 6. Build textual_edges via merge_tree_conflicts ───────────────────
+        # Only probe footprint-overlapping pairs: a textual conflict needs a
+        # shared path.  Under 'arrival' the footprint can under-report (see the
+        # docstring), so a genuine textual conflict without a footprint edge is
+        # possible.
         # Memoize results by frozenset({head_a, head_b}) within this recompute
         # so a pair is probed at most once even when re-ordered.
         # None = the probe raised; treated as a conflict (fail-open).
         _probe_cache: dict[frozenset[str], ConflictProbe | None] = {}
         textual_edges: set[frozenset[str]] = set()
 
-        # Build once — invariant across all footprint-edge iterations (O(n) vs O(E·n)).
-        idx_map = {req.request_id: k for k, req in enumerate(suffix)}
+        # A footprint is known only for a resolved head, so every edge end is here.
+        head_of = {
+            req.request_id: head
+            for req, head in zip(suffix, heads, strict=True)
+            if head is not None
+        }
 
         for fp_edge in footprint_edges:
-            rids = tuple(fp_edge)
-            i_idx = idx_map.get(rids[0])
-            j_idx = idx_map.get(rids[1])
-            if i_idx is None or j_idx is None:
-                continue
-            head_i = heads[i_idx]
-            head_j = heads[j_idx]
-            if head_i is None or head_j is None:
-                # Conservative: missing ref → treat as textual conflict
-                textual_edges.add(fp_edge)
-                continue
+            rid_i, rid_j = fp_edge
+            head_i = head_of[rid_i]
+            head_j = head_of[rid_j]
             cache_key = frozenset({head_i, head_j})
             if cache_key in _probe_cache:
                 pair_probe = _probe_cache[cache_key]
@@ -473,7 +491,7 @@ class SuffixConflictTracker:
                     logger.warning(
                         'recompute_suffix_conflict_graph: merge_tree_conflicts raised '
                         'for pair (%s, %s); treating as conflict (fail-open)',
-                        suffix[i_idx].request_id, suffix[j_idx].request_id,
+                        rid_i, rid_j,
                         exc_info=True,
                     )
                     pair_probe = None
@@ -592,7 +610,15 @@ class SuffixConflictTracker:
         For each request_id in ``graph.conflicts_with_main``:
 
         1. Skip :class:`GroupMergeRequest` items (trains keep their existing
-           TRAIN_REBASE_CONFLICT path), and requests a deep chain reserves.
+           TRAIN_REBASE_CONFLICT path), requests a deep chain reserves, and
+           requests no lane buffer holds any more.  During an earlier item's
+           rebase await, the verifier task's deep-chain walk
+           (``MergeIntake.take_buffered``) or ``stop()``'s
+           ``MergeIntake.drain_lanes_for_shutdown`` can take a request out of
+           the buffers; its new owner has it, so it is neither rebased,
+           counted, retired nor resolved here.  A relane during that await
+           changes only ``req.lane``, so the request is bounced from the
+           buffer it still occupies (task 7494; :meth:`_lane_holding`).
         2. Emit a structured ``needs_rebase`` log line.
         3. Bump the bounce registry; if the count exceeds
            ``merge_pool.bounce_cap`` (read now, so a reload retunes it) → escalate via :meth:`_escalate` (ordinal-bearing reason) WITHOUT
@@ -642,25 +668,31 @@ class SuffixConflictTracker:
 
         frozen_tip = self._frozen_prefix_tip(main_sha)
 
-        # Build a rid → (lane, MergeRequest) index over all lane buffers,
-        # keyed by the lane each request was FOUND in.
-        rid_to_req: dict[str, tuple[str, MergeRequest]] = {}
+        # A rid → MergeRequest index over all lane buffers, used only to find
+        # the request object.  Its buffer is looked up when the request is
+        # used: an earlier item's rebase await can let another coroutine take
+        # it out of the buffers (task 7494; _lane_holding names who).
+        rid_to_req: dict[str, MergeRequest] = {}
         for lane in MERGE_LANES:
             for req in self._lane_buffers()[lane]:
-                rid_to_req[req.request_id] = (lane, req)
+                rid_to_req[req.request_id] = req
 
         _any_bounced = False
 
         for rid in self.graph.conflicts_with_main:
-            found = rid_to_req.get(rid)
-            if found is None:
+            req = rid_to_req.get(rid)
+            if req is None:
                 continue  # item already gone (escalated or removed)
-            lane, req = found
             if isinstance(req, GroupMergeRequest):
                 continue  # trains keep their own TRAIN_REBASE_CONFLICT path
-            if self._is_reserved(rid):
-                # A deep chain's link (task 7720): its tree is under a tip
-                # verify, and the walk lands its built merge commit, not its branch.
+            if self._is_hidden(rid):
+                # A deep chain's link (task 7720) is under a tip verify, and
+                # the walk lands its built merge commit, not its branch; a
+                # culprit scan's member (task 11052) waits for its scan.
+                continue
+            if self._lane_holding(req) is None:
+                # Left the buffers during an earlier item's await: its new
+                # owner has it.
                 continue
 
             branch = req.branch.bare_id
@@ -677,14 +709,15 @@ class SuffixConflictTracker:
             if count > bounce_cap:
                 # Cap exceeded — escalate WITHOUT rebasing.
                 ordinal = self._escalate(
-                    lane, req, f'bounce cap exceeded (count={count}, cap={bounce_cap})',
+                    req, f'bounce cap exceeded (count={count}, cap={bounce_cap})',
                     self.graph.conflict_evidence.get(rid),
                 )
-                logger.warning(
-                    '_bounce_conflicting_suffix_items: cap exceeded task_id=%s '
-                    'branch=%s count=%d cap=%d escalation=#%d; escalating without rebase',
-                    req.task_id, branch, count, bounce_cap, ordinal,
-                )
+                if ordinal is not None:
+                    logger.warning(
+                        '_bounce_conflicting_suffix_items: cap exceeded task_id=%s '
+                        'branch=%s count=%d cap=%d escalation=#%d; escalating without rebase',
+                        req.task_id, branch, count, bounce_cap, ordinal,
+                    )
                 continue
 
             # Attempt mechanical rebase onto the frozen tip.
@@ -711,13 +744,14 @@ class SuffixConflictTracker:
             else:
                 # Real conflict or wedged worktree — remove from lane buffer and escalate.
                 ordinal = self._escalate(
-                    lane, req, unlanded, self.graph.conflict_evidence.get(rid),
+                    req, unlanded, self.graph.conflict_evidence.get(rid),
                 )
-                logger.warning(
-                    '_bounce_conflicting_suffix_items: rebase did not land task_id=%s '
-                    'branch=%s onto=%s escalation=#%d; escalating: %s',
-                    req.task_id, branch, frozen_tip, ordinal, unlanded,
-                )
+                if ordinal is not None:
+                    logger.warning(
+                        '_bounce_conflicting_suffix_items: rebase did not land task_id=%s '
+                        'branch=%s onto=%s escalation=#%d; escalating: %s',
+                        req.task_id, branch, frozen_tip, ordinal, unlanded,
+                    )
 
         if _any_bounced:
             # Invalidate the debounce signature so the next recompute re-probes

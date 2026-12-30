@@ -15,11 +15,11 @@ non-inferiority margin is an exposed policy parameter, never an asserted bound).
 
 from __future__ import annotations
 
-import importlib.util
 from pathlib import Path
 from typing import Any
 
 import pytest
+from _scripts_loader import load_script
 
 
 def _row(
@@ -412,16 +412,9 @@ class TestAnalyzeJudgeOfat:
 # operator/CI can gate the models.judge flip on the process result.
 # ---------------------------------------------------------------------------
 
-_CLI_PATH = Path(__file__).resolve().parents[2] / 'scripts' / 'run_judge_ofat_pilot.py'
-
-
 def _load_cli():
     """Load the operator CLI from its scripts/ path (scripts/ is not importable)."""
-    spec = importlib.util.spec_from_file_location('_run_judge_ofat_pilot', _CLI_PATH)
-    assert spec is not None and spec.loader is not None
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-    return mod
+    return load_script('run_judge_ofat_pilot.py', '_run_judge_ofat_pilot')
 
 
 def _write_result(results_dir: Path, task_id: str, config: str, *, quality: float, cost_usd: float):

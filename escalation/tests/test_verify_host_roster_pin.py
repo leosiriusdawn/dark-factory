@@ -1,7 +1,7 @@
 """The escalation suite's autouse roster pin points away from the operator's roster file.
 
-Escalation tests drive the real load_config (test_reload_config_integration.py),
-and since task 11734 load_config reads the verify-host roster.
+Any escalation test that reaches orchestrator.config.load_config must not read
+the operator's roster file, and since task 11734 load_config reads the verify-host roster.
 conftest.py::_isolate_verify_host_roster spells the env name out, because the
 conftest must collect without orchestrator installed. The real constant and
 resolver are imported here, so a rename that leaves the conftest literal stale

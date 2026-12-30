@@ -4,8 +4,9 @@ THE DEFECT. Stage 1 (``stages/memory_consolidator.py``) sometimes writes a
 finding's ``suggested_action`` in words that read as authorizing Stage 2 to
 DECIDE — the observed offenders being "Stage 2 or operator should decide",
 "enumerate" and "extend" — when the finding's cited task is a HUMAN GATE
-(``metadata.operational_mode == 'gate'`` and/or
-``metadata.always_escalates == true``).  Stage 2 holds
+(``metadata.task_kind == 'deterministic'`` and ``metadata.always_escalates ==
+true``; ``shared/src/shared/gate_declaration.py::GateDeclaration.is_human_gate``).
+Stage 2 holds
 ``update_task``/``set_task_status``, so that phrasing invites a stage to close
 a question only a human may answer.  Observed in autopilot_video run 8b2d3371,
 findings 640d4ceb (cited task 645) and 66af9601 (cited task 652).
@@ -55,6 +56,8 @@ from __future__ import annotations
 
 from collections.abc import Iterable
 
+from shared.gate_declaration import gate_declaration
+
 from fused_memory.reconciliation.curator_gate_resolution_sweep import (
     GATE_RESOLUTION_FLAG_TYPE,
 )
@@ -80,7 +83,7 @@ CANONICAL_HUMAN_GATE_ACTION_MARKER = 'HUMAN DECISION GATE:'
 #: escape hatch either.  Carrying no brace at all satisfies both.
 CANONICAL_HUMAN_GATE_ACTION = (
     CANONICAL_HUMAN_GATE_ACTION_MARKER + ' the cited task is a human decision '
-    "gate (metadata.operational_mode = 'gate' and/or "
+    "gate (metadata.task_kind = 'deterministic' and "
     'metadata.always_escalates = true), so it is awaiting human-operator '
     'sign-off only. No reconciliation stage may decide this question, and no '
     'stage may record a decision on the task (update_task / set_task_status) '
@@ -132,8 +135,8 @@ def render_gate_owned_action_norm() -> str:
         GATE_OWNED_ACTION_NORM_HEADING + '\n'
         'Before you write a finding, check whether the task it cites is a human '
         'decision gate — the structured markers are '
-        "metadata.operational_mode = 'gate' and metadata.always_escalates = "
-        'true, and EITHER one is sufficient. When it is, the finding is '
+        "metadata.task_kind = 'deterministic' and metadata.always_escalates = "
+        'true, and BOTH together make a human gate. When it is, the finding is '
         'evidence for a human, not work for a stage.\n\n'
         'PHRASE suggested_action ACCORDINGLY. Write it as awaiting '
         'human-operator sign-off only. Do NOT write it in any form that reads '
@@ -170,62 +173,26 @@ def render_gate_owned_action_norm() -> str:
 def extract_human_gated_task_ids(tasks: Iterable[object]) -> list[str]:
     """Return sorted, deduped str ids of human-gate-owned tasks.
 
-    A task qualifies when it is a ``dict`` with a ``dict`` ``metadata``
-    carrying ``operational_mode == 'gate'`` OR ``always_escalates is True``,
-    and a non-``None`` ``id`` (coerced to ``str``).  Malformed shapes are
-    skipped rather than raised on.  Callers pass
+    A task qualifies when it is a ``dict`` with a ``dict`` ``metadata`` that
+    is a human gate, and a non-``None`` ``id`` (coerced to ``str``).
+    Malformed shapes are skipped rather than raised on.  Callers pass
     ``task_filter.FilteredTaskTree.active_tasks``, which excludes done and
     cancelled tasks while keeping ``status == 'blocked'`` — the state a filed
     human gate sits in.
 
-    Three facts about this predicate that the code cannot show:
-
-    1. WHY THE SIBLING IS NOT REUSED.
-       ``curator_gate_resolution_sweep.extract_open_gate_task_ids`` filters on
-       ``operational_mode`` ALONE because its evidence is a
-       ``curator_gate_{id}`` Mem0 key that only exists for mode-gated tasks —
-       widening it in place would spend one Qdrant count per non-gate task to
-       learn nothing, breaking its documented contract.  Task 4814 needs the
-       broader population: the operational-routing coercion can produce a pure
-       human gate carrying ``always_escalates=true`` while leaving
-       ``operational_mode='llm'`` in place (see ``stage1_stall_detector``'s
-       rationale for ignoring ``operational_mode``), and the task names
-       "and/or" explicitly.
-
-    2. WHY ``TaskInterceptor._is_gate_metadata`` IS NOT IMPORTED.
-       ``middleware/task_interceptor.py::_is_gate_metadata`` (task 3446) is the
-       canonical gate predicate and implements both clauses above — but it
-       carries a THIRD, ``execution_class == 'operational'``, which answers
-       True on its own.  Importing it would rewrite findings citing
-       operational-class tasks that are not human gates.  The sibling selector
-       in this package resolved the same choice the same way, citing
-       ``_is_gate_metadata`` rather than importing a private staticmethod on a
-       middleware class whose contract is free to change for middleware
-       reasons.  That citation is what keeps the duplicated boolean honest.
-
-    3. WHY ``always_escalates`` IS MATCHED WITH ``is True``, NOT TRUTHILY.
-       Quoting ``_is_gate_metadata``'s own rationale: ``bool('false')`` is
-       True, so a loose read would silently accept the opposite of the
-       caller's intent.  ``'true'``, ``'false'``, ``1`` and
-       ``operational_mode == 'GATE'`` are all non-matches.
+    Selection is the C6 rule,
+    ``shared/src/shared/gate_declaration.py::GateDeclaration.is_human_gate``;
+    traversal is ``task_metadata_selection.py::select_task_ids_by_metadata``.
 
     This strictness bounds SELECTION, not the whole correction: a task that is
     not selected is never rewritten.  The one residual ambiguity is on the
     other side — a flag's top-level ``task_id`` channel carries no project, so
     see :func:`_flag_cited_task_ids` for what that costs.
 
-    The traversal — skips, ``str`` coercion, sorted dedup — is
-    ``task_metadata_selection.py::select_task_ids_by_metadata``; this function
-    supplies only the predicate.
-
     Pure: no I/O, no side effects.  Empty input returns ``[]``.
     """
     return select_task_ids_by_metadata(
-        tasks,
-        lambda metadata: (
-            metadata.get('operational_mode') == 'gate'
-            or metadata.get('always_escalates') is True
-        ),
+        tasks, lambda metadata: gate_declaration(metadata).is_human_gate,
     )
 
 

@@ -7,7 +7,8 @@ import pytest
 from _git_fixtures import seed_repo
 
 from orchestrator.config import GitConfig
-from orchestrator.git_ops import CitationPatternInvalid, GitOps, GitQueryFailed
+from orchestrator.git_ops import CitationPatternInvalid, GitOps
+from orchestrator.git_run import GitQueryError
 
 pytestmark = pytest.mark.medium
 
@@ -26,7 +27,7 @@ class TestCheckedCitationLookup:
     async def test_an_unreadable_main_raises_while_the_fail_safe_twin_answers_none(self, repo: Path):
         git_ops = _git_ops(repo, main_branch='no-such-main')
 
-        with pytest.raises(GitQueryFailed):
+        with pytest.raises(GitQueryError):
             await git_ops.find_task_citation_commit_checked('101')
         assert await git_ops.find_task_citation_commit('101') is None
 
@@ -68,7 +69,7 @@ class TestCheckedMergeMarkerLookup:
     async def test_an_unreadable_main_raises_while_the_fail_safe_twin_answers_none(self, repo: Path):
         git_ops = _git_ops(repo, main_branch='no-such-main')
 
-        with pytest.raises(GitQueryFailed):
+        with pytest.raises(GitQueryError):
             await git_ops.find_merge_marker_checked('task/101')
         assert await git_ops.find_merge_marker('task/101') is None
 

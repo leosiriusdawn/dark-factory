@@ -3,9 +3,9 @@
 The cell DECISION is tested as a pure function in
 ``dashboard/tests/js/deferral_cell.test.mjs``. This module covers what that
 suite cannot see. First, the module is reachable from the browser, tagged in
-``index.html`` exactly once with its siblings' cache-buster, and evaluated
-before the JSX that reads its global; those tests assert structural facts about
-served HTML, never JSX source text. Second, rows the REAL collector shaped from
+``index.html`` exactly once, and evaluated before the JSX that reads its
+global; those tests assert structural facts about served HTML, never JSX
+source text. Second, rows the REAL collector shaped from
 ``_deferral_fixture.py`` render in the real Tasks tab, and each project's
 header count equals the count ``shared.task_deferral.needs_human`` gives over
 the same rows. ``js/tasks_deferral_render.mjs`` is the node half. Its name is
@@ -24,7 +24,6 @@ from typing import Any
 from unittest.mock import patch
 
 import pytest
-from _cache_buster_helpers import redux_cache_buster_versions
 from _canned_mcp import CannedMCP
 from _dashboard_helpers import node_path
 from _deferral_fixture import (
@@ -35,12 +34,14 @@ from _deferral_fixture import (
     raw_rows,
     second_project_fixture,
     status_map,
+    write_fixture_escalations,
 )
 from _jsx_source_helpers import ScriptTagCollector, assert_script_loads_before
 from shared.process_identity import capture
 
 from dashboard.config import DashboardConfig
 from dashboard.data.active_tasks import collect_tasks_with_counts
+from dashboard.data.escalation_corpus import corpus_queues, serve_corpus
 
 _CELL_SRC = '/static/redux/deferral_cell.js'
 _JS_DIR = Path(__file__).parent / 'js'
@@ -59,21 +60,12 @@ def test_cell_module_is_served(_client):
     resp = _client.get(_CELL_SRC)
 
     assert resp.status_code == 200
-    assert 'deferralCellState' in resp.text
 
 
-def test_index_html_tags_the_cell_once_with_the_sibling_cache_buster(index_html_body):
+def test_index_html_tags_the_cell_once(index_html_body):
     srcs = _redux_script_srcs(index_html_body)
     cell = [src for src in srcs if src.startswith(_CELL_SRC)]
     assert len(cell) == 1, f'expected exactly one {_CELL_SRC} tag, got {cell}'
-
-    sibling_versions = redux_cache_buster_versions(
-        ' '.join(src for src in srcs if not src.startswith(_CELL_SRC))
-    )
-    assert len(sibling_versions) == 1, f'the redux siblings disagree on ?v=: {sibling_versions}'
-    assert redux_cache_buster_versions(cell[0]) == sibling_versions, (
-        f'{cell[0]} does not carry its siblings\' ?v={sibling_versions}'
-    )
 
 
 def test_cell_module_loads_before_tab_tasks_jsx(index_html_body):
@@ -97,10 +89,10 @@ async def _collected_entry(
     """*fixture* served to the real collector for one root: its label and wire entry."""
     root.mkdir(parents=True, exist_ok=True)
     canned = CannedMCP(rows=raw_rows(fixture), status_map=status_map(fixture))
+    config = DashboardConfig(project_root=root)
+    await serve_corpus(corpus_queues(config), now=NOW, wait_seconds=None)
     with patch('dashboard.data.tasks.mcp_tool_call', new=canned):
-        snapshots = await collect_tasks_with_counts(
-            client, DashboardConfig(project_root=root), now=NOW,
-        )
+        snapshots = await collect_tasks_with_counts(client, config, now=NOW)
     ((label, snapshot),) = snapshots.items()
     return label, snapshot.to_wire()
 
@@ -125,6 +117,7 @@ async def render_payload(tmp_path, dummy_client, monkeypatch) -> dict[str, Any]:
     assert live_holder is not None
     first = deferral_fixture(now=NOW, live_holder=live_holder)
     second = second_project_fixture(now=NOW)
+    write_fixture_escalations(tmp_path / 'alpha')
     first_label, first_entry = await _collected_entry(first, tmp_path / 'alpha', dummy_client)
     second_label, second_entry = await _collected_entry(second, tmp_path / 'beta', dummy_client)
     return {

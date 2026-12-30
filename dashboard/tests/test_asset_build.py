@@ -243,7 +243,7 @@ def test_every_dashboard_api_response_carries_both_identities(client) -> None:
     unknown = client.get('/api/v2/dashboard/no-such-endpoint')
     invalid_post = client.post('/api/v2/dashboard/curator/cancel', json={})
     assert unknown.status_code == 404
-    assert invalid_post.status_code == 400
+    assert invalid_post.status_code == 422
     responses['unknown path'] = unknown
     responses['invalid POST'] = invalid_post
 

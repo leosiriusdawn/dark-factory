@@ -24,19 +24,12 @@ from collections import Counter, defaultdict
 from itertools import combinations
 from pathlib import Path
 
+import _checkout as _checkout
+from orchestrator.evals.snapshots import eval_worktree_root
+
 logger = logging.getLogger(__name__)
 
 REPO = Path('/home/leo/src/dark-factory')
-
-# Make the canonical relocated-eval-worktree-root helper importable. Resolve
-# orchestrator/src via a __file__-relative path (NOT a hardcoded absolute) so
-# we bind to the SAME checkout as this script — this works standalone (`python
-# scripts/...`) and avoids a main-checkout path shadowing a worktree's
-# orchestrator when imported under pytest (task 2882 / 2881).
-_ORCH_SRC = Path(__file__).resolve().parent.parent / 'orchestrator' / 'src'
-if str(_ORCH_SRC) not in sys.path:
-    sys.path.insert(0, str(_ORCH_SRC))
-from orchestrator.evals.snapshots import eval_worktree_root  # noqa: E402
 
 # Post-2881 eval worktrees live at eval_worktree_root(REPO) — a SIBLING of REPO,
 # not the in-repo REPO/.eval-worktrees — so nested runs can't walk up into the

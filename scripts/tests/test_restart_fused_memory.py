@@ -14,24 +14,42 @@ a busy/idle body it controls) and the journalctl drained-marker contract
 suite drives the REAL recon_busy_check.py gate logic with no HTTP server.
 Short RECON_GATE_TIMEOUT/RECON_GATE_POLL_INTERVAL/DRAIN_TIMEOUT/HEALTH_TIMEOUT
 are env-injected so the cap/timeout paths exercise in seconds, not 35 min.
+
+Every run points ORCH_FLEET_LEASE at a per-test file, so each test owns its
+own sweep locks; the fakes record the fused-memory lease entry's
+current_units at every call.
 """
 from __future__ import annotations
 
+import contextlib
 import json
 import os
+import re
+import shutil
+import signal
 import stat
 import subprocess
+import time
 from pathlib import Path
 
 import pytest
+from escalation.filing import SentinelSubject, subject_for
+from escalation.models import Sentinel
+from escalation.queue import EscalationQueue
+from escalation.submit import main as escalation_submit
+from shared.fleet_coordination import FM_DRAIN_MAX_WAIT_SECS, Tier, sweep_held, sweep_lock
+from shared.project_layout import escalation_queue_dir
+from shared.testing_fleet_lease import hold_sweep_lock, write_lease_body
 
 pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]
 
 SCRIPT = Path(__file__).parent.parent / "restart-fused-memory.sh"
 SOCKET_TEMPLATE = SCRIPT.parent / "fused-memory.socket.template"
+REPO_ROOT = SCRIPT.parent.parent
 UNIT = "fused-memory"
 STALENESS_REDEPLOY_UNIT = "fm-staleness-redeploy.service"
 STALENESS_PROBE = ["is-active", STALENESS_REDEPLOY_UNIT]
+PUBLISHED_UNITS = ["fused-memory.service"]
 STOP_THEN_START = [["stop", UNIT], ["start", "fused-memory.socket", UNIT]]
 DRAIN_SIGNAL = ["kill", "--kill-who=main", "--signal=SIGUSR1", UNIT]
 _FAKE_CHECK_NAME = "fake_check_network_exposure.py"
@@ -52,7 +70,10 @@ it prints the state and exits 0 for "active", 3 otherwise; a null state
 prints nothing and exits 1 (no answer). A list answers its states in order,
 repeating the last. `daemon-reload` snapshots the installed socket unit's
 text (null if absent) as `socket_unit_at_daemon_reload`, and the curl-call
-count as `curl_calls_at_daemon_reload`. Every other call succeeds."""
+count as `curl_calls_at_daemon_reload`. `kill` exits `kill_rc`. Every other call
+succeeds. Each
+call also records the fused-memory lease entry's current_units beside it in
+`lease_units_at_systemctl`."""
 import json
 import os
 import sys
@@ -83,6 +104,17 @@ def _read_socket_unit():
         return None
 
 
+def _fm_lease_units():
+    """The fused-memory lease entry's current_units, or "absent"."""
+    try:
+        with open(os.environ["ORCH_FLEET_LEASE"]) as f:
+            body = json.load(f)
+        entry = body["tiers"]["fused-memory"]
+        return entry["current_units"]
+    except (OSError, ValueError, KeyError, TypeError):
+        return "absent"
+
+
 def _next_unit_state(state, unit):
     answer = state.get("unit_states", {}).get(unit, "inactive")
     if not isinstance(answer, list):
@@ -94,6 +126,7 @@ def main(argv):
     state = _load()
     call = [a for a in argv[1:] if a != "--user"]
     state.setdefault("systemctl_calls", []).append(call)
+    state.setdefault("lease_units_at_systemctl", []).append([call, _fm_lease_units()])
     verb = call[0] if call else None
     if verb in ("restart", "start") and "curl_calls_at_restart" not in state:
         state["curl_calls_at_restart"] = len(state.get("curl_calls", []))
@@ -102,7 +135,7 @@ def main(argv):
         state["curl_calls_at_daemon_reload"] = len(state.get("curl_calls", []))
     if verb != "is-active":
         _save(state)
-        return 0
+        return state.get("kill_rc", 0) if verb == "kill" else 0
     unit_state = _next_unit_state(state, call[1])
     _save(state)
     if unit_state is None:
@@ -228,9 +261,21 @@ def _save(state):
         json.dump(state, f)
 
 
+def _fm_lease_units():
+    """The fused-memory lease entry's current_units, or "absent"."""
+    try:
+        with open(os.environ["ORCH_FLEET_LEASE"]) as f:
+            body = json.load(f)
+        entry = body["tiers"]["fused-memory"]
+        return entry["current_units"]
+    except (OSError, ValueError, KeyError, TypeError):
+        return "absent"
+
+
 def main(argv):
     state = _load()
     state.setdefault("journalctl_calls", []).append(argv[1:])
+    state.setdefault("lease_units_at_journalctl", []).append(_fm_lease_units())
     marker = state.get("journalctl_marker", "")
     after = state.get("journalctl_marker_after", 0)
     padding_bytes = state.get("journalctl_marker_padding_bytes", 0)
@@ -273,6 +318,35 @@ sys.exit(state["check_rc"])
 '''
 
 
+_FAKE_UV_SRC = '''#!/usr/bin/env python3
+"""Fake uv for the drain-timeout escalation filing: record the argv and the
+systemctl call count at the submit, then act on `uv_mode`: 'ok' prints one
+line and exits 0, 'fail' refuses with 1, 'hang' sleeps past any test's
+submit bound."""
+import json
+import os
+import sys
+import time
+
+STATE_PATH = os.environ["FAKE_STATE_PATH"]
+
+with open(STATE_PATH) as f:
+    state = json.load(f)
+state.setdefault("uv_calls", []).append(sys.argv[1:])
+state["systemctl_calls_at_submit"] = len(state.get("systemctl_calls", []))
+with open(STATE_PATH, "w") as f:
+    json.dump(state, f)
+mode = state.get("uv_mode", "ok")
+if mode == "fail":
+    sys.stderr.write("fake submit refused\\n")
+    sys.exit(1)
+if mode == "hang":
+    time.sleep(30)
+print("INFO: Submitted born-at-L2 escalation: esc-fake [urgent]")
+sys.exit(0)
+'''
+
+
 def _state_path(tmp_path):
     return tmp_path / "fake_state.json"
 
@@ -289,6 +363,8 @@ def _write_fakes(
     journalctl_marker_padding_bytes=0,
     unit_states=None,
     check_rc=0,
+    uv_mode="ok",
+    kill_rc=0,
 ):
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir(exist_ok=True)
@@ -297,6 +373,7 @@ def _write_fakes(
         ("curl", _FAKE_CURL_SRC),
         ("journalctl", _FAKE_JOURNALCTL_SRC),
         (_FAKE_CHECK_NAME, _FAKE_CHECK_NETWORK_EXPOSURE_SRC),
+        ("uv", _FAKE_UV_SRC),
     ):
         fake = bin_dir / name
         fake.write_text(src)
@@ -317,6 +394,9 @@ def _write_fakes(
         "unit_states": unit_states or {},
         "check_rc": check_rc,
         "check_calls": [],
+        "uv_mode": uv_mode,
+        "uv_calls": [],
+        "kill_rc": kill_rc,
     }))
     return bin_dir, state_path
 
@@ -329,9 +409,17 @@ def _socket_unit_path(tmp_path):
     return tmp_path / "config" / "systemd" / "user" / "fused-memory.socket"
 
 
-def _run_script(
+def _lease_path(tmp_path):
+    return tmp_path / "lease.json"
+
+
+def _lease_env(tmp_path):
+    return {"ORCH_FLEET_LEASE": str(_lease_path(tmp_path))}
+
+
+def _script_env(
     tmp_path,
-    *args,
+    *,
     env=None,
     recon_busy_remaining=0,
     recon_busy_entry_count=1,
@@ -342,7 +430,13 @@ def _run_script(
     journalctl_marker_padding_bytes=0,
     unit_states=None,
     check_rc=0,
+    uv_mode="ok",
+    kill_rc=0,
+    drain_timeout_unset=False,
 ):
+    """Write the fakes and return the environment a script run gets.
+    *drain_timeout_unset* leaves DRAIN_TIMEOUT out, so --drain reads the
+    shared bound."""
     bin_dir, state_path = _write_fakes(
         tmp_path,
         recon_busy_remaining=recon_busy_remaining,
@@ -354,6 +448,8 @@ def _run_script(
         journalctl_marker_padding_bytes=journalctl_marker_padding_bytes,
         unit_states=unit_states,
         check_rc=check_rc,
+        uv_mode=uv_mode,
+        kill_rc=kill_rc,
     )
     _socket_unit_path(tmp_path).parent.mkdir(parents=True, exist_ok=True)
     (tmp_path / "home").mkdir(exist_ok=True)
@@ -368,18 +464,29 @@ def _run_script(
     full_env.setdefault("HEALTH_TIMEOUT", "3")
     full_env.setdefault("CURL_MAX_TIME", "2")
     full_env["NETWORK_EXPOSURE_CHECK"] = str(bin_dir / _FAKE_CHECK_NAME)
+    # Before `env`, so a test can pin a non-executable UV_BIN: that stops
+    # resolve_uv.sh's ladder, so no run can reach a real uv and a live queue.
+    full_env["UV_BIN"] = str(bin_dir / "uv")
     if env:
         full_env.update(env)
     # Unconditional, after `env`: no run may install into the live
     # ~/.config/systemd/user/fused-memory.socket.
     full_env["XDG_CONFIG_HOME"] = str(tmp_path / "config")
     full_env["HOME"] = str(tmp_path / "home")
+    if drain_timeout_unset:
+        full_env.pop("DRAIN_TIMEOUT", None)
+    # Unconditional too: no run may take the live sweep locks or lease.
+    full_env.update(_lease_env(tmp_path))
+    return full_env
+
+
+def _run_script(tmp_path, *args, script=SCRIPT, timeout=30, **fakes):
     return subprocess.run(
-        ["bash", str(SCRIPT), *args],
-        env=full_env,
+        ["bash", str(script), *args],
+        env=_script_env(tmp_path, **fakes),
         capture_output=True,
         text=True,
-        timeout=30,
+        timeout=timeout,
     )
 
 
@@ -525,6 +632,8 @@ def test_drain_signals_sigusr1_and_waits_for_marker(tmp_path):
     )
     assert DRAIN_MARKER.lower() in result.stdout.lower(), f"stdout={result.stdout!r}"
     assert ["restart", UNIT] in state["systemctl_calls"], f"state={state!r}"
+    assert state["uv_calls"] == [], f"state={state!r}"
+    assert "Drain timed out" not in result.stderr, f"stderr={result.stderr!r}"
 
 
 # ---------------------------------------------------------------------------
@@ -575,6 +684,21 @@ def test_drain_survives_large_journal_output_without_sigpipe(tmp_path):
     assert ["restart", UNIT] in state["systemctl_calls"], f"state={state!r}"
 
 
+def test_drain_restarts_without_waiting_when_the_signal_cannot_be_sent(tmp_path):
+    """No marker can follow an undelivered SIGUSR1, so the run must not sit
+    out the 600 s bound (the 30 s subprocess timeout would cut it), nor file
+    a drain-timeout escalation that blames a reconciliation run."""
+    result = _run_script(tmp_path, "--drain", kill_rc=1, env={"DRAIN_TIMEOUT": "600"})
+    state = _state(tmp_path)
+    context = f"stdout={result.stdout!r} stderr={result.stderr!r} state={state!r}"
+    assert result.returncode == 0, context
+    assert state["systemctl_calls"].count(DRAIN_SIGNAL) == 1, context
+    assert state["journalctl_calls"] == [], context
+    assert state["uv_calls"] == [], context
+    assert "failed to signal" in result.stderr, context
+    assert ["restart", UNIT] in state["systemctl_calls"], context
+
+
 # ---------------------------------------------------------------------------
 # (f) post-start /health never healthy -> exit 1 (retained verify behaviour)
 # ---------------------------------------------------------------------------
@@ -611,7 +735,22 @@ def test_unknown_argument_prints_usage_naming_rebind_socket_and_exits_2(tmp_path
     assert "--bogus" in result.stderr, f"stderr={result.stderr!r}"
     usage = [line for line in result.stderr.splitlines() if line.startswith("Usage:")]
     assert usage and "--rebind-socket" in usage[0], f"stderr={result.stderr!r}"
+    assert "--lease-wait" in usage[0], f"stderr={result.stderr!r}"
     assert _state(tmp_path)["systemctl_calls"] == []
+
+
+@pytest.mark.parametrize(
+    "args", [["--lease-wait"], ["--lease-wait", "soon"], ["--lease-wait", "-1"], ["--now", "--lease-wait"]],
+    ids=["missing", "word", "negative", "missing-after-gate"],
+)
+def test_lease_wait_without_a_non_negative_integer_exits_2(tmp_path, args):
+    result = _run_script(tmp_path, *args)
+    assert result.returncode == 2, (
+        f"stdout={result.stdout!r} stderr={result.stderr!r}"
+    )
+    assert any(line.startswith("Usage:") for line in result.stderr.splitlines()), result.stderr
+    assert _state(tmp_path)["systemctl_calls"] == []
+    assert not _lease_path(tmp_path).exists()
 
 
 def test_now_and_drain_are_mutually_exclusive(tmp_path):
@@ -626,46 +765,14 @@ def test_now_and_drain_are_mutually_exclusive(tmp_path):
 
 
 # ---------------------------------------------------------------------------
-# (h) --rebind-socket, before the service comes back: refuse while a
-# staleness redeploy runs, before the gate and again after it; keep the
-# chosen gate; then install the committed socket template, reload, and stop
-# and start instead of restarting
+# (h) --rebind-socket, before the service comes back: keep the chosen gate;
+# then install the committed socket template, reload, and stop and start
+# instead of restarting. No staleness-redeploy probe: the sweep lock (j)
+# is the exclusion
 # ---------------------------------------------------------------------------
 
 def _stops_then_starts(calls):
     return any(calls[i:i + 2] == STOP_THEN_START for i in range(len(calls)))
-
-
-@pytest.mark.parametrize("redeploy_state", ["active", "activating", "deactivating", None])
-def test_rebind_refuses_while_staleness_redeploy_is_in_flight(tmp_path, redeploy_state):
-    result = _run_script(
-        tmp_path, "--rebind-socket",
-        unit_states={STALENESS_REDEPLOY_UNIT: redeploy_state},
-    )
-    assert result.returncode == 3, (
-        f"stdout={result.stdout!r} stderr={result.stderr!r}"
-    )
-    read_state = redeploy_state or "no answer"
-    refusals = [
-        line for line in (result.stdout + result.stderr).splitlines()
-        if line.startswith("rebind_socket:")
-        and STALENESS_REDEPLOY_UNIT in line and read_state in line
-    ]
-    assert refusals, f"stdout={result.stdout!r} stderr={result.stderr!r}"
-    assert _state(tmp_path)["systemctl_calls"] == [STALENESS_PROBE]
-    assert not _socket_unit_path(tmp_path).exists()
-
-
-@pytest.mark.parametrize("redeploy_state", ["inactive", "failed"])
-def test_rebind_proceeds_when_staleness_redeploy_is_not_running(tmp_path, redeploy_state):
-    result = _run_script(
-        tmp_path, "--rebind-socket", "--now",
-        unit_states={STALENESS_REDEPLOY_UNIT: redeploy_state},
-    )
-    assert result.returncode == 0, (
-        f"stdout={result.stdout!r} stderr={result.stderr!r}"
-    )
-    assert _stops_then_starts(_state(tmp_path)["systemctl_calls"])
 
 
 def test_rebind_installs_the_template_verbatim_then_reloads(tmp_path):
@@ -687,31 +794,7 @@ def test_rebind_stops_then_starts_instead_of_restarting(tmp_path):
     assert result.returncode == 0, (
         f"stdout={result.stdout!r} stderr={result.stderr!r}"
     )
-    assert _state(tmp_path)["systemctl_calls"] == [
-        STALENESS_PROBE, STALENESS_PROBE, ["daemon-reload"], *STOP_THEN_START,
-    ]
-
-
-@pytest.mark.parametrize(
-    ("args", "gate_calls"),
-    [(["--rebind-socket"], []), (["--rebind-socket", "--drain"], [DRAIN_SIGNAL])],
-    ids=["recon-gate", "drain"],
-)
-def test_rebind_rechecks_the_staleness_redeploy_after_the_gate(tmp_path, args, gate_calls):
-    result = _run_script(
-        tmp_path, *args,
-        recon_busy_remaining=1,
-        journalctl_marker=DRAIN_MARKER,
-        unit_states={STALENESS_REDEPLOY_UNIT: ["inactive", "active"]},
-    )
-    assert result.returncode == 3, (
-        f"stdout={result.stdout!r} stderr={result.stderr!r}"
-    )
-    state = _state(tmp_path)
-    assert state["systemctl_calls"] == [STALENESS_PROBE, *gate_calls, STALENESS_PROBE], (
-        f"state={state!r}"
-    )
-    assert not _socket_unit_path(tmp_path).exists()
+    assert _state(tmp_path)["systemctl_calls"] == [["daemon-reload"], *STOP_THEN_START]
 
 
 def test_rebind_reloads_the_socket_unit_only_after_the_recon_gate(tmp_path):
@@ -769,7 +852,7 @@ def test_rebind_composes_with_drain_in_either_order(tmp_path, args):
     )
     state = _state(tmp_path)
     assert state["systemctl_calls"] == [
-        STALENESS_PROBE, DRAIN_SIGNAL, STALENESS_PROBE, ["daemon-reload"], *STOP_THEN_START,
+        DRAIN_SIGNAL, ["daemon-reload"], *STOP_THEN_START,
     ], f"state={state!r}"
     assert len(state["journalctl_calls"]) == 2, f"state={state!r}"
     assert DRAIN_MARKER.lower() in result.stdout.lower(), f"stdout={result.stdout!r}"
@@ -854,3 +937,431 @@ def test_plain_modes_never_run_the_exposure_check(tmp_path):
         f"stdout={result.stdout!r} stderr={result.stderr!r}"
     )
     assert _state(tmp_path)["check_calls"] == []
+
+
+# ---------------------------------------------------------------------------
+# (j) the fused-memory sweep lock (S24 C2): held for the script's whole life,
+# so a second fused-memory restart -- by hand or the staleness redeploy -- is
+# refused with 75 before any gate, signal, install or restart. The entry names
+# fused-memory.service only for the restart step.
+# ---------------------------------------------------------------------------
+
+def _units_at(state, verb):
+    """The fused-memory entry's current_units at each systemctl *verb* call."""
+    return [units for call, units in state["lease_units_at_systemctl"] if call[0] == verb]
+
+
+def _fm_held(tmp_path):
+    return sweep_held(Tier.FUSED_MEMORY, _lease_env(tmp_path), log=print)
+
+
+def _seed_fm_holder_entry(tmp_path, pid):
+    write_lease_body(_lease_env(tmp_path), {
+        "schema": 1,
+        "tiers": {"fused-memory": {
+            "pid": pid, "started_ts": time.time(), "current_units": [],
+        }},
+    })
+
+
+def test_drain_proceeds_while_the_orchestrator_fleet_lock_is_held(tmp_path):
+    """Row 10: the tiers are independent. The entry publishes no unit through
+    the drain, and fused-memory.service at the restart; it is gone at exit."""
+    with hold_sweep_lock(Tier.ORCHESTRATOR_FLEET, _lease_env(tmp_path)):
+        result = _run_script(
+            tmp_path, "--drain",
+            journalctl_marker=DRAIN_MARKER, journalctl_marker_after=2,
+        )
+    assert result.returncode == 0, (
+        f"stdout={result.stdout!r} stderr={result.stderr!r}"
+    )
+    state = _state(tmp_path)
+    assert _units_at(state, "kill") == [[]], f"state={state!r}"
+    assert state["lease_units_at_journalctl"] == [[], [], []], f"state={state!r}"
+    assert _units_at(state, "restart") == [PUBLISHED_UNITS], f"state={state!r}"
+    assert not _lease_path(tmp_path).exists(), _lease_path(tmp_path).read_text()
+    assert not _fm_held(tmp_path)
+
+
+def test_rebind_publishes_the_unit_only_for_the_stop_and_start(tmp_path):
+    result = _run_script(tmp_path, "--rebind-socket", "--now")
+    assert result.returncode == 0, (
+        f"stdout={result.stdout!r} stderr={result.stderr!r}"
+    )
+    state = _state(tmp_path)
+    assert _units_at(state, "daemon-reload") == [[]], f"state={state!r}"
+    assert _units_at(state, "stop") == [PUBLISHED_UNITS], f"state={state!r}"
+    assert _units_at(state, "start") == [PUBLISHED_UNITS], f"state={state!r}"
+    assert not _lease_path(tmp_path).exists()
+
+
+def test_rebind_is_refused_75_while_another_fm_restart_holds_the_lock(tmp_path):
+    """Row 10b (replaces the staleness-redeploy is-active refusal): nothing is
+    signalled, installed, reloaded or restarted, and no probe is made."""
+    holder_pid = os.getpid()
+    _seed_fm_holder_entry(tmp_path, holder_pid)
+    before = _lease_path(tmp_path).read_bytes()
+    with hold_sweep_lock(Tier.FUSED_MEMORY, _lease_env(tmp_path)):
+        result = _run_script(
+            tmp_path, "--rebind-socket", "--drain", "--lease-wait", "0",
+            journalctl_marker=DRAIN_MARKER,
+        )
+    context = f"stdout={result.stdout!r} stderr={result.stderr!r}"
+    assert result.returncode == 75, context
+    state = _state(tmp_path)
+    assert state["systemctl_calls"] == [], f"{context} state={state!r}"
+    assert STALENESS_PROBE not in state["systemctl_calls"]
+    assert state["journalctl_calls"] == [], f"{context} state={state!r}"
+    assert not _socket_unit_path(tmp_path).exists()
+    assert "FLEET-LEASE: fused-memory" in result.stderr, context
+    assert f"pid {holder_pid}" in result.stderr, context
+    assert _lease_path(tmp_path).read_bytes() == before, context
+
+
+def test_a_second_fm_restart_is_refused_75_after_the_default_wait(tmp_path):
+    with hold_sweep_lock(Tier.FUSED_MEMORY, _lease_env(tmp_path)):
+        result = _run_script(tmp_path, "--now")
+    context = f"stdout={result.stdout!r} stderr={result.stderr!r}"
+    assert result.returncode == 75, context
+    assert _state(tmp_path)["systemctl_calls"] == [], context
+    assert "FLEET-LEASE: fused-memory" in result.stderr, context
+
+
+def _child_named(pid, name):
+    """Whether *pid* has a direct child whose comm is *name*, read from /proc."""
+    for stat_file in Path("/proc").glob("[0-9]*/stat"):
+        try:
+            text = stat_file.read_text()
+        except OSError:
+            continue
+        comm = text[text.index("(") + 1:text.rindex(")")]
+        ppid = int(text[text.rindex(")") + 2:].split()[1])
+        if ppid == pid and comm == name:
+            return True
+    return False
+
+
+def _await(condition, what, *, proc=None, secs=20):
+    deadline = time.monotonic() + secs
+    while not condition():
+        if proc is not None and proc.poll() is not None:
+            stdout, stderr = proc.communicate(timeout=10)
+            pytest.fail(f"exited rc={proc.returncode} before {what}; stdout={stdout!r} stderr={stderr!r}")
+        assert time.monotonic() < deadline, f"never {what}"
+        time.sleep(0.05)
+
+
+@contextlib.contextmanager
+def _in_background(argv, env):
+    """Spawn *argv* in its own session; always SIGKILL the whole group on exit."""
+    proc = subprocess.Popen(
+        argv, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        text=True, start_new_session=True,
+    )
+    pgid = proc.pid
+    try:
+        yield proc, pgid
+    finally:
+        with contextlib.suppress(ProcessLookupError, PermissionError):
+            os.killpg(pgid, signal.SIGKILL)
+        with contextlib.suppress(subprocess.TimeoutExpired):
+            proc.communicate(timeout=10)
+
+
+def test_lease_wait_proceeds_once_the_holder_releases_the_lock(tmp_path):
+    lock = sweep_lock(Tier.FUSED_MEMORY, _lease_env(tmp_path))
+    lock.parent.mkdir(parents=True, exist_ok=True)
+    env = _script_env(tmp_path)
+    with _in_background(["flock", str(lock), "sleep", "600"], env) as (holder, holder_pgid):
+        _await(lambda: _fm_held(tmp_path), "held the lock", proc=holder)
+        with _in_background(["bash", str(SCRIPT), "--now", "--lease-wait", "120"], env) as (waiter, _):
+            _await(lambda: _child_named(waiter.pid, "flock"), "waited on the lock", proc=waiter)
+            assert _state(tmp_path)["systemctl_calls"] == []
+            os.killpg(holder_pgid, signal.SIGKILL)
+            stdout, stderr = waiter.communicate(timeout=60)
+    assert waiter.returncode == 0, f"stdout={stdout!r} stderr={stderr!r}"
+    assert ["restart", UNIT] in _state(tmp_path)["systemctl_calls"]
+
+
+_REAL_SHARED_PACKAGE = SCRIPT.parent.parent / "shared" / "src" / "shared"
+
+
+def _planted_tree(tmp_path, init_src, leaf_src):
+    """Copy the script and the helpers it runs from SCRIPT_DIR into a tree
+    whose shared/src/shared package is planted, and return the copied script.
+    The script puts $REPO_DIR/shared/src first on PYTHONPATH, so the planted
+    package shadows the editable install."""
+    scripts = tmp_path / "tree" / "scripts"
+    (scripts / "lib").mkdir(parents=True)
+    copy = scripts / SCRIPT.name
+    shutil.copy2(SCRIPT, copy)
+    shutil.copy2(SCRIPT.parent / "recon_busy_check.py", scripts / "recon_busy_check.py")
+    shutil.copy2(SCRIPT.parent / "lib" / "resolve_uv.sh", scripts / "lib" / "resolve_uv.sh")
+    leaf = tmp_path / "tree" / "shared" / "src" / "shared"
+    leaf.mkdir(parents=True)
+    (leaf / "__init__.py").write_text(init_src)
+    (leaf / "fleet_coordination.py").write_text(leaf_src)
+    return copy
+
+
+def _delegating_leaf(answer_src):
+    """(init_src, leaf_src) for a planted package whose leaf runs
+    *answer_src* for `drain max-wait` and hands every other verb to the real
+    fleet_coordination, so the sweep lock and lease verbs stay real."""
+    init_src = f"__path__.append({str(_REAL_SHARED_PACKAGE)!r})\n"
+    leaf_src = (
+        "import importlib.util\n"
+        "import sys\n"
+        "if sys.argv[1:] == ['drain', 'max-wait']:\n"
+        + "".join(f"    {line}\n" for line in answer_src.splitlines())
+        + "else:\n"
+        "    spec = importlib.util.spec_from_file_location(\n"
+        f"        '_real_fleet_coordination', {str(_REAL_SHARED_PACKAGE / 'fleet_coordination.py')!r}\n"
+        "    )\n"
+        "    real = importlib.util.module_from_spec(spec)\n"
+        "    sys.modules['_real_fleet_coordination'] = real\n"
+        "    spec.loader.exec_module(real)\n"
+        "    sys.exit(real.main())\n"
+    )
+    return init_src, leaf_src
+
+
+def test_a_broken_lease_cli_exits_70_before_any_restart(tmp_path):
+    """Row 9b (fm): a fleet_coordination leaf that fails at import ends the
+    run with 70 and its ImportError, having signalled, restarted and written
+    nothing. A broken leaf earlier on PYTHONPATH shadows the editable install."""
+    copy = _planted_tree(
+        tmp_path, "", 'raise ImportError("planted broken fleet_coordination leaf")\n'
+    )
+    result = _run_script(tmp_path, "--drain", script=copy, journalctl_marker=DRAIN_MARKER)
+    context = f"stdout={result.stdout!r} stderr={result.stderr!r}"
+    assert result.returncode == 70, context
+    assert "planted broken fleet_coordination leaf" in result.stderr, context
+    assert _state(tmp_path)["systemctl_calls"] == [], context
+    assert not _lease_path(tmp_path).exists(), context
+    assert not sweep_lock(Tier.FUSED_MEMORY, _lease_env(tmp_path)).exists(), context
+
+
+# ---------------------------------------------------------------------------
+# (k) the --drain bound (row 27): read through `drain max-wait` after the
+# sweep lock, unless DRAIN_TIMEOUT overrides it; a broken read exits 70
+# before SIGUSR1.
+# ---------------------------------------------------------------------------
+
+def test_drain_waits_the_cli_bound_when_drain_timeout_is_unset(tmp_path):
+    copy = _planted_tree(tmp_path, *_delegating_leaf("print(2)"))
+    result = _run_script(
+        tmp_path, "--drain", script=copy, drain_timeout_unset=True, env={"DRAIN_POLL_INTERVAL": "0.2"},
+    )
+    context = f"stdout={result.stdout!r} stderr={result.stderr!r}"
+    assert result.returncode == 0, context
+    (warning,) = [line for line in result.stderr.splitlines() if "Drain timed out" in line]
+    assert re.search(r"\b2s\b", warning), context
+    assert ["restart", UNIT] in _state(tmp_path)["systemctl_calls"], context
+
+
+def test_drain_announces_the_shared_bound_when_drain_timeout_is_unset(tmp_path):
+    result = _run_script(tmp_path, "--drain", drain_timeout_unset=True, journalctl_marker=DRAIN_MARKER)
+    context = f"stdout={result.stdout!r} stderr={result.stderr!r}"
+    assert result.returncode == 0, context
+    (announce,) = [line for line in result.stdout.splitlines() if line.startswith("Draining")]
+    assert f"{FM_DRAIN_MAX_WAIT_SECS}s" in announce, context
+
+
+def test_a_broken_drain_max_wait_exits_70_before_the_signal(tmp_path):
+    copy = _planted_tree(
+        tmp_path,
+        *_delegating_leaf("sys.stderr.write('planted drain max-wait failure\\n')\nsys.exit(1)"),
+    )
+    result = _run_script(
+        tmp_path, "--drain", script=copy, drain_timeout_unset=True, journalctl_marker=DRAIN_MARKER,
+    )
+    context = f"stdout={result.stdout!r} stderr={result.stderr!r}"
+    assert result.returncode == 70, context
+    assert "drain max-wait" in result.stderr, context
+    assert _state(tmp_path)["systemctl_calls"] == [], context
+    assert not _lease_path(tmp_path).exists(), context
+    assert not _fm_held(tmp_path)
+
+
+# ---------------------------------------------------------------------------
+# (l) a drain that times out (row 26): one /health read, one
+# fused-memory-drain-timeout escalation, then the restart; the filing never
+# blocks it.
+# ---------------------------------------------------------------------------
+
+DRAIN_TIMEOUT_TASK = "fused-memory-drain-timeout"
+_DRAIN_TIMES_OUT = {"DRAIN_TIMEOUT": "2", "DRAIN_POLL_INTERVAL": "0.2"}
+
+
+def _flag(argv, name):
+    return argv[argv.index(name) + 1]
+
+
+def _timed_out_drain(tmp_path, *, env=None, **fakes):
+    result = _run_script(
+        tmp_path, "--drain", recon_busy_remaining=1, env={**_DRAIN_TIMES_OUT, **(env or {})}, **fakes,
+    )
+    return result, _state(tmp_path)
+
+
+def test_drain_timeout_files_one_escalation_then_restarts(tmp_path):
+    result, state = _timed_out_drain(tmp_path)
+    context = f"stdout={result.stdout!r} stderr={result.stderr!r} state={state!r}"
+    assert result.returncode == 0, context
+    (argv,) = state["uv_calls"]
+    assert argv[:6] == ["run", "--no-sync", "--project", str(REPO_ROOT / "escalation"), "escalation", "submit"]
+    assert _flag(argv, "--queue-dir") == str(escalation_queue_dir(REPO_ROOT))
+    assert _flag(argv, "--task") == DRAIN_TIMEOUT_TASK
+    assert _flag(argv, "--severity") == "urgent"
+    assert _flag(argv, "--category") == "infra_issue"
+    assert _flag(argv, "--agent-role") == "harness-fused-memory-restart"
+    detail = _flag(argv, "--detail")
+    assert re.search(r"\b2s\b", detail), detail
+    assert re.search(r"after \d+s", detail), detail
+    assert "run_id=run-xyz" in detail, detail
+    assert state["systemctl_calls_at_submit"] == 1, context
+    assert ["restart", UNIT] in state["systemctl_calls"], context
+    assert state["curl_calls_at_restart"] == 1, context
+    assert "Drain timed out" in result.stderr, context
+
+
+def test_the_drain_timeout_argv_files_through_escalation_submit(tmp_path):
+    _, state = _timed_out_drain(tmp_path)
+    (argv,) = state["uv_calls"]
+    replay = argv[argv.index("submit"):]
+    queue_dir = tmp_path / "queue"
+    replay[replay.index("--queue-dir") + 1] = str(queue_dir)
+    assert escalation_submit(replay) == 0
+    (record,) = EscalationQueue(queue_dir).get_by_task(DRAIN_TIMEOUT_TASK)
+    assert (record.severity, record.category, record.agent_role) == (
+        "urgent", "infra_issue", "harness-fused-memory-restart",
+    )
+    assert subject_for(_flag(argv, "--task")) == SentinelSubject(Sentinel.FUSED_MEMORY_DRAIN_TIMEOUT)
+
+
+@pytest.mark.parametrize(
+    ("uv_mode", "env", "status"),
+    [
+        ("fail", {}, 1),
+        ("hang", {"DRAIN_ESCALATION_SUBMIT_TIMEOUT": "1"}, 124),
+        ("ok", {"UV_BIN": None}, 127),
+    ],
+    ids=["refused", "hung", "no-uv"],
+)
+def test_a_failed_drain_timeout_filing_still_restarts(tmp_path, uv_mode, env, status):
+    if "UV_BIN" in env:
+        not_executable = tmp_path / "uv-without-exec-bit"
+        not_executable.write_text("")
+        env = {**env, "UV_BIN": str(not_executable)}
+    result, state = _timed_out_drain(tmp_path, env=env, uv_mode=uv_mode)
+    context = f"stdout={result.stdout!r} stderr={result.stderr!r} state={state!r}"
+    assert result.returncode == 0, context
+    assert ["restart", UNIT] in state["systemctl_calls"], context
+    (not_filed,) = [
+        line for line in result.stderr.splitlines() if DRAIN_TIMEOUT_TASK in line and "not filed" in line
+    ]
+    assert re.search(rf"(exited|status) {status}\b", not_filed), context
+    assert ("cut at the" in not_filed) == (status == 124), context
+
+
+# ---------------------------------------------------------------------------
+# (m) a drain is never abandoned (row 26b): once SIGUSR1 is sent, every exit
+# before the restart step still restarts fused-memory with --no-block, with
+# its status unchanged; a run refused before the signal restarts nothing.
+# ---------------------------------------------------------------------------
+
+def _journal_polled(tmp_path):
+    try:
+        return bool(_state(tmp_path)["journalctl_calls"])
+    except (ValueError, KeyError):
+        return False
+
+
+_ABANDONED_DRAIN_ENV = {"DRAIN_TIMEOUT": "600", "DRAIN_POLL_INTERVAL": "0.2"}
+
+
+def _abandon_by_signal(tmp_path, sig):
+    env = _script_env(tmp_path, env=_ABANDONED_DRAIN_ENV)
+    with _in_background(["bash", str(SCRIPT), "--drain"], env) as (proc, pgid):
+        _await(lambda: _journal_polled(tmp_path), "polled the journal", proc=proc)
+        assert _fm_held(tmp_path)
+        os.killpg(pgid, sig)
+        stdout, stderr = proc.communicate(timeout=30)
+    return proc.returncode, stdout, stderr
+
+
+def _abandon_by_error(tmp_path):
+    result = _run_script(
+        tmp_path, "--drain", env={**_ABANDONED_DRAIN_ENV, "DRAIN_POLL_INTERVAL": "not-a-number"},
+    )
+    return result.returncode, result.stdout, result.stderr
+
+
+@pytest.mark.parametrize(
+    ("abandon", "rc"),
+    [
+        (lambda tmp_path: _abandon_by_signal(tmp_path, signal.SIGTERM), 143),
+        (lambda tmp_path: _abandon_by_signal(tmp_path, signal.SIGINT), 130),
+        (_abandon_by_error, 1),
+    ],
+    ids=["TERM", "INT", "set-e-error"],
+)
+def test_drain_is_never_abandoned_after_the_signal(tmp_path, abandon, rc):
+    returncode, stdout, stderr = abandon(tmp_path)
+    context = f"stdout={stdout!r} stderr={stderr!r} state={_state(tmp_path)!r}"
+    assert returncode == rc, context
+    (abandoned,) = [line for line in stderr.splitlines() if "drain abandoned" in line]
+    assert re.search(rf"\b{rc}\b", abandoned), context
+    _assert_abandoned_drain_restarted(tmp_path, context)
+
+
+def _assert_abandoned_drain_restarted(tmp_path, context):
+    calls = _state(tmp_path)["systemctl_calls"]
+    assert calls.count(["restart", "--no-block", UNIT]) == 1, context
+    assert ["restart", UNIT] not in calls, context
+    assert not _lease_path(tmp_path).exists(), _lease_path(tmp_path).read_text()
+    assert not _fm_held(tmp_path)
+
+
+def _run_with_unwritable_stderr(tmp_path, stderr_kind):
+    """Abandon a drain by a set -e error after SIGUSR1 while stderr cannot be
+    written: closed, full (every write fails ENOSPC), or a pipe whose reader
+    is gone (the deterministic form of a dead `| tee`)."""
+    env = _script_env(tmp_path, env={**_ABANDONED_DRAIN_ENV, "DRAIN_POLL_INTERVAL": "not-a-number"})
+    spawn = {"env": env, "stdout": subprocess.PIPE, "text": True, "timeout": 30}
+    if stderr_kind == "closed":
+        return subprocess.run(
+            ["bash", "-c", 'exec 2>&-; exec bash "$0" --drain', str(SCRIPT)], **spawn,
+        )
+    argv = ["bash", str(SCRIPT), "--drain"]
+    if stderr_kind == "full":
+        with open("/dev/full", "w") as full:
+            return subprocess.run(argv, stderr=full, **spawn)
+    read_end, write_end = os.pipe()
+    os.close(read_end)
+    try:
+        return subprocess.run(argv, stderr=write_end, **spawn)
+    finally:
+        os.close(write_end)
+
+
+@pytest.mark.defect("review:9795:0ff9914145ac")
+@pytest.mark.parametrize(
+    ("stderr_kind", "rc"),
+    [("closed", 1), ("full", 1), ("reader-gone", 141)],
+    ids=["closed", "full", "reader-gone"],
+)
+def test_an_abandoned_drain_restarts_even_when_stderr_cannot_be_written(tmp_path, stderr_kind, rc):
+    result = _run_with_unwritable_stderr(tmp_path, stderr_kind)
+    context = f"stdout={result.stdout!r} state={_state(tmp_path)!r}"
+    assert result.returncode == rc, context
+    _assert_abandoned_drain_restarted(tmp_path, context)
+
+
+def test_a_drain_refused_before_the_signal_restarts_nothing(tmp_path):
+    with hold_sweep_lock(Tier.FUSED_MEMORY, _lease_env(tmp_path)):
+        result = _run_script(tmp_path, "--drain", "--lease-wait", "0", journalctl_marker=DRAIN_MARKER)
+    context = f"stdout={result.stdout!r} stderr={result.stderr!r}"
+    assert result.returncode == 75, context
+    assert _state(tmp_path)["systemctl_calls"] == [], context

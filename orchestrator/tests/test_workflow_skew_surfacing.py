@@ -25,7 +25,12 @@ from orchestrator.artifacts import TaskArtifacts
 from orchestrator.config import GitConfig, OrchestratorConfig
 from orchestrator.event_store import EventStore, EventType
 from orchestrator.git_ops import GitOps
-from orchestrator.merge_lane.disposition import MergeFailureDisposition
+from orchestrator.merge_lane.disposition import (
+    MergeFailureDisposition,
+    SkewEvidence,
+    WeakEvidenceReason,
+)
+from orchestrator.merge_lane.skew_directive import render_skew_surfaces
 from orchestrator.merge_lane.worker import MergeOutcome
 from orchestrator.scheduler import TaskAssignment
 from orchestrator.workflow import TaskWorkflow, WorkflowOutcome, WorkflowState
@@ -220,30 +225,37 @@ class TestSubmitToMergeQueueIntegrationSkewRouting:
     byte-identical to today's generic path.
     """
 
-    def test_integration_skew_routes_to_l1_escalation(self, tmp_path: Path) -> None:
+    @staticmethod
+    def _route_skew_outcome(
+        tmp_path: Path, weak_reasons: frozenset[WeakEvidenceReason],
+    ) -> tuple[WorkflowOutcome, AsyncMock]:
+        """Drive _submit_to_merge_queue with an INTEGRATION_SKEW outcome whose
+        reason and diagnostic are rendered from a bundle with *weak_reasons*."""
         config = _make_routing_config(tmp_path)
         worktree = tmp_path / 'task-wt'
         worktree.mkdir()
         workflow = _make_routing_workflow(config, worktree)
 
-        skew_reason = (
-            f'Post-merge verification failed: pytest failed '
-            f'[category: test_failure]\n\n'
-            f'...failure details...\n\n'
-            f'integration_skew: port landed commit(s) {SKEW_SHA} touching '
-            f'{SKEW_FILES} — do not hunt your own diff'
+        evidence = SkewEvidence(
+            implicated_commits=(SKEW_SHA,),
+            failing_tests=(SKEW_TESTS,),
+            overlap_files=tuple(SKEW_FILES.split(', ')),
+            weak_reasons=weak_reasons,
+        )
+        reason_suffix, failure_diagnostic = render_skew_surfaces(
+            MergeFailureDisposition.INTEGRATION_SKEW, evidence,
         )
         skew_outcome = MergeOutcome(
             'blocked',
-            reason=skew_reason,
+            reason=(
+                'Post-merge verification failed: pytest failed '
+                '[category: test_failure]\n\n'
+                f'...failure details...\n\n{reason_suffix}'
+            ),
             failure_category='test_failure',
             disposition=MergeFailureDisposition.INTEGRATION_SKEW,
-            failure_diagnostic={
-                'disposition': 'integration_skew',
-                'implicated_commits': SKEW_SHA,
-                'overlap_files': SKEW_FILES,
-                'failing_tests': SKEW_TESTS,
-            },
+            failure_diagnostic=failure_diagnostic,
+            skew_evidence=evidence,
         )
 
         mark_blocked_mock = AsyncMock(return_value=WorkflowOutcome.BLOCKED)
@@ -260,6 +272,10 @@ class TestSubmitToMergeQueueIntegrationSkewRouting:
             result = asyncio.run(
                 workflow._submit_to_merge_queue('task/42', pre_rebased=False, merge_phase=True)
             )
+        return result, mark_blocked_mock
+
+    def test_integration_skew_routes_to_l1_escalation(self, tmp_path: Path) -> None:
+        result, mark_blocked_mock = self._route_skew_outcome(tmp_path, frozenset())
 
         assert result == WorkflowOutcome.BLOCKED
         mark_blocked_mock.assert_called_once()
@@ -285,6 +301,20 @@ class TestSubmitToMergeQueueIntegrationSkewRouting:
             assert SKEW_SHA in carrier, carrier
             assert 'src/module/foo.py' in carrier, carrier
             assert 'src/module/bar.py' in carrier, carrier
+
+    def test_weak_evidence_integration_skew_suggests_verifying_causality(
+        self, tmp_path: Path,
+    ) -> None:
+        result, mark_blocked_mock = self._route_skew_outcome(
+            tmp_path, frozenset({WeakEvidenceReason.CITATION_NOT_CONFIRMED_ON_MAIN}),
+        )
+
+        assert result == WorkflowOutcome.BLOCKED
+        mark_blocked_mock.assert_called_once()
+        call_kwargs = mark_blocked_mock.call_args[1]
+        assert call_kwargs.get('category') == 'integration_skew', call_kwargs
+        assert call_kwargs.get('escalate_to_human') is True, call_kwargs
+        assert call_kwargs.get('suggested_action') == 'verify_skew_causality', call_kwargs
 
     def test_non_skew_blocked_falls_through_to_generic_path(
         self, tmp_path: Path,
@@ -329,4 +359,7 @@ class TestSubmitToMergeQueueIntegrationSkewRouting:
         )
         assert call_kwargs.get('suggested_action') != 'port_landed_change', (
             f'Generic path must not set suggested_action=port_landed_change; got {call_kwargs}'
+        )
+        assert call_kwargs.get('suggested_action') != 'verify_skew_causality', (
+            f'Generic path must not set suggested_action=verify_skew_causality; got {call_kwargs}'
         )

@@ -18,7 +18,7 @@ from _injected_backends import injected_backends
 from _sdk_client_stubs import completion_client, raising_client
 from shared.testing_timeout_headroom import UNDER_LOAD_HEADROOM_FACTOR
 
-from fused_memory.middleware import _folded_escalation
+from fused_memory.escalators import folded_escalation
 from fused_memory.models.enums import ClassificationFallback, MemoryCategory
 from fused_memory.routing.classifier import WriteClassifier
 from fused_memory.services.classification_fallback_alarm import (
@@ -31,7 +31,7 @@ from fused_memory.services.memory_service import MemoryService
 _NO_HEURISTIC_MATCH = 'Hello world'
 
 _needs_escalation = pytest.mark.skipif(
-    not _folded_escalation.HAS_ESCALATION,
+    not folded_escalation.HAS_ESCALATION,
     reason='escalation package unavailable (minimal env); filing is a logged no-op there',
 )
 

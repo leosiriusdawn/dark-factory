@@ -30,6 +30,7 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 from _merge_lane_fakes import FakeVerifier, VerifyScript
 from escalation.queue import EscalationQueue
+from shared.branch_names import QueuedBranch
 
 from orchestrator.artifacts import TaskArtifacts
 from orchestrator.config import GitConfig, OrchestratorConfig
@@ -42,7 +43,6 @@ from orchestrator.merge_lane.worker import (
     InflightEntry,
     MergeOutcome,
     MergeRequest,
-    QueuedBranch,
     RealMergeItem,
     SpeculativeMergeWorker,
 )
@@ -452,7 +452,9 @@ class TestFirstAttemptSkewFailureDiagnostic:
         assert topology['landing_sha'] in diag_joined, diag_joined
         assert 'src/x.py' in diag_joined, diag_joined
 
-        assert 'port landed commit' in outcome.reason, outcome.reason
+        # Tier-neutral: get_main_sha is deliberately unresolvable here, so the
+        # citation is unconfirmed and the weak tier renders.
+        assert 'integration_skew' in outcome.reason, outcome.reason
         assert topology['landing_sha'] in outcome.reason, outcome.reason
         assert 'src/x.py' in outcome.reason, outcome.reason
 
@@ -684,8 +686,7 @@ class TestAdjudicatedIndeterminateEmitsEvidenceRow:
 
     * CORRECTNESS (already green after steps 2/4): the verdict degrades to the
       honest INDETERMINATE, ``failure_diagnostic`` is ``None``, and the blocked
-      reason carries NO "port landed commit" directive — nobody is steered off
-      their own diff any more.
+      reason carries NO integration_skew directive in either tier.
     * OBSERVABILITY (new here): the degrade is now MEASURABLE. A merge_attempt
       row is emitted carrying ``disposition == 'indeterminate'`` together with
       the gathered evidence, so a census can read straight out of runs.db that
@@ -737,7 +738,6 @@ class TestAdjudicatedIndeterminateEmitsEvidenceRow:
             f'got {outcome.disposition!r}'
         )
         assert outcome.failure_diagnostic is None, outcome.failure_diagnostic
-        assert 'port landed commit' not in outcome.reason, outcome.reason
         assert 'integration_skew' not in outcome.reason, outcome.reason
 
     def test_reify_5566_shell_guard_degrades_and_is_measurable(
@@ -755,7 +755,6 @@ class TestAdjudicatedIndeterminateEmitsEvidenceRow:
             f'got {outcome.disposition!r}'
         )
         assert outcome.failure_diagnostic is None, outcome.failure_diagnostic
-        assert 'port landed commit' not in outcome.reason, outcome.reason
         assert 'integration_skew' not in outcome.reason, outcome.reason
 
         # --- observability half (steps 9/10) ------------------------------
@@ -777,6 +776,8 @@ class TestAdjudicatedIndeterminateEmitsEvidenceRow:
         assert topology['landing_sha'] in data.get('implicated_commits', []), data
         assert data.get('implicated_commits'), data
         assert _SHELL_GUARD_NAME in data.get('overlap_files', []), data
+        assert 'guard_class_failure' in data.get('weak_evidence_reasons', []), data
+        assert 'no_node_shaped_test_id' in data.get('weak_evidence_reasons', []), data
         _assert_evidence_bounded(data)
 
     def test_reify_5321_sweep_guard_degrades_and_is_measurable(
@@ -791,7 +792,7 @@ class TestAdjudicatedIndeterminateEmitsEvidenceRow:
         assert outcome is not None
         assert outcome.disposition == MergeFailureDisposition.INDETERMINATE
         assert outcome.failure_diagnostic is None
-        assert 'port landed commit' not in outcome.reason, outcome.reason
+        assert 'integration_skew' not in outcome.reason, outcome.reason
         data = self._only_row_data(rows)
         assert data.get('disposition') == 'indeterminate', data
         assert data.get('failing_tests') == [], data

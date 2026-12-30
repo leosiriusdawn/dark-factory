@@ -1,0 +1,54 @@
+{
+  "task_id": "3235",
+  "reason": "esc-3235-3 review fix: phantom finalize-head detector gains a finalize-running veto (marker set inside _finalize_inflight's existing try/finally), per-candidate fault isolation in the sweep, an EventSink protocol and a relative-gitdir/.git-file guard; net-additive correctness guards, not a failed refactor",
+  "measures": [
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/finalize_head_liveness.py",
+      "baseline": 30,
+      "current": 32
+    },
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/finalize_head_liveness.py::_registered_with_git",
+      "baseline": 6,
+      "current": 7
+    },
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/finalize_head_liveness.py::assess_finalize_head",
+      "baseline": 5,
+      "current": 6
+    },
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/worker.py",
+      "baseline": 1950,
+      "current": 1952
+    },
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/worker.py::SpeculativeMergeWorker::_check_phantom_finalize_heads",
+      "baseline": 5,
+      "current": 7
+    },
+    {
+      "measure": "private_reads",
+      "key": "orchestrator/tests/test_merge_queue_phantom_finalize_head.py",
+      "baseline": 10,
+      "current": 15
+    },
+    {
+      "measure": "total:cognitive",
+      "key": "<cluster>",
+      "baseline": 5043,
+      "current": 5047
+    },
+    {
+      "measure": "total:private_reads",
+      "key": "<cluster>",
+      "baseline": 6355,
+      "current": 6360
+    }
+  ]
+}

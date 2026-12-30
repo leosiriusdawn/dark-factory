@@ -1,8 +1,9 @@
 """Resolved human-curator-gate detection via a Mem0 ``source`` sweep — task 3084.
 
 Stage 1 (``MemoryConsolidator``) has no deterministic sweep that notices when
-a human-curator gate task (``metadata.operational_mode == 'gate'``) has in
-fact already been resolved.  Today that detection is an ad-hoc Stage-3
+a human-curator gate task (one whose ``curator_gate_<id>`` Mem0 key can
+exist: ``GateDeclaration.carries_curator_resolution_mode``) has in fact
+already been resolved.  Today that detection is an ad-hoc Stage-3
 spot-check, and it misses roughly a quarter of cases: reify run ec45eed0
 (Stage 1 finding c8e9b86e) closed 3 gates and flagged 6, but two more —
 gates 5561 and 5563 — were resolved-but-stale and went undetected.
@@ -87,6 +88,8 @@ import asyncio
 import logging
 from collections.abc import Iterable
 
+from shared.gate_declaration import gate_declaration
+
 from fused_memory.reconciliation.task_metadata_selection import select_task_ids_by_metadata
 
 logger = logging.getLogger(__name__)
@@ -133,9 +136,10 @@ def extract_open_gate_task_ids(tasks: Iterable[object]) -> list[str]:
     - it is a ``dict`` (a non-dict element is skipped, never fed to ``.get``);
     - ``task['metadata']`` is a ``dict`` (absent/``None``/str/list metadata is
       skipped — a gate's markers are only readable off a parsed dict);
-    - ``metadata['operational_mode'] == 'gate'`` — an EXACT, value-sensitive
-      match, mirroring ``TaskInterceptor._is_gate_metadata``'s deliberate
-      strictness.  ``'llm'``, ``'GATE'`` and ``None`` are all non-matches;
+    - ``GateDeclaration.carries_curator_resolution_mode``
+      (``shared/src/shared/gate_declaration.py``): the population whose
+      ``curator_gate_<id>`` Mem0 key exists, never a gate test.  ``'llm'``,
+      ``'GATE'`` and ``None`` are all non-matches;
     - ``task['id']`` is not ``None`` (coerced to ``str``).  A gate with a
       missing/``None`` id is dropped rather than contributing a spurious id:
       the id is formatted straight into the Mem0 source key, so a wrong id
@@ -171,7 +175,7 @@ def extract_open_gate_task_ids(tasks: Iterable[object]) -> list[str]:
     Pure: no I/O, no side effects.  Empty input returns ``[]``.
     """
     return select_task_ids_by_metadata(
-        tasks, lambda metadata: metadata.get('operational_mode') == 'gate',
+        tasks, lambda metadata: gate_declaration(metadata).carries_curator_resolution_mode,
     )
 
 

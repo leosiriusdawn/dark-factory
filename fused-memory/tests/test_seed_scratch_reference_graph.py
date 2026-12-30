@@ -51,7 +51,7 @@ SEED_CYPHER = (
     'fact: "the merge worker waits on the index lock"}]->(b)'
 )
 RANGE_INDEX_CYPHER = 'CREATE INDEX FOR (n:Entity) ON (n.uuid)'
-FULLTEXT_INDEX_CYPHER = "CALL db.idx.fulltext.createNodeIndex('Entity', 'name')"
+FULLTEXT_INDEX_CYPHER = 'CREATE FULLTEXT INDEX FOR (n:Entity) ON (n.name)'
 FULLTEXT_QUERY = (
     "CALL db.idx.fulltext.queryNodes('Entity', 'merge') YIELD node RETURN node.uuid"
 )

@@ -14,6 +14,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from enum import StrEnum
 
+from shared.gate_declaration import gate_declaration
 from shared.task_claimant import DEFAULT_CLAIMANT_HEARTBEAT_TTL
 from shared.timestamps import parse_timestamp_or_warn
 
@@ -34,7 +35,6 @@ from fused_memory.services.live_workflow_detector import (
     claimant_label,
     corroboration_verdict,
     detect_live_workflow,
-    is_pure_gate_metadata,
     read_corroboration_inputs,
     worktree_index_kwargs,
 )
@@ -355,7 +355,7 @@ async def build_live_workflow_snapshot(
     task 2964's render/Gate-2 agreement holds by construction (task 4430).
 
     Each task's ``status``, ``metadata.task_kind``, pure-gate shape
-    (:func:`is_pure_gate_metadata`) and, for an in-progress task, its
+    (``GateDeclaration.is_pure_human_gate``) and, for an in-progress task, its
     corroboration verdict (:func:`corroboration_verdict`, task 2963) are
     forwarded to :func:`detect_live_workflow`, whose docstring owns the rules
     those inputs drive.  A detector error for one task is logged at WARNING and
@@ -586,7 +586,7 @@ async def _detect_one(
         return await detect_live_workflow(
             task_id, project_root,
             status=task.get('status'), task_kind=metadata.get('task_kind'),
-            pure_gate=is_pure_gate_metadata(metadata),
+            pure_gate=gate_declaration(metadata).is_pure_human_gate,
             corroborated=corroborated, **kwargs
         )
     except Exception:

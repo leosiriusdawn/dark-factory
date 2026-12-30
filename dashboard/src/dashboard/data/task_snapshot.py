@@ -17,9 +17,14 @@ A third read follows the rows: the REFERENCED read, one ids-filtered
 ``get_statuses`` for the tasks the rows name but do not hold (their outside
 dependencies and the carriers of their carried_by holds). It is raw material
 for row shaping, not a half: it has no ``Datum``, no last good, and never
-reaches the wire. Nothing on this path walks the whole population.
+reaches the wire. Nothing on this path walks the whole task population.
 
-WHAT LIVES HERE AND WHY. This module owns the three reads, the budgets that
+Two more raw-material reads run beside it, only when the rows hold a deferred
+record that needs one: each held_by_session holder's liveness, read from /proc,
+and each until_escalation hold's escalation, read from the escalation corpus
+walk that ``escalation_corpus`` caches and shares with the Escalations tab.
+
+WHAT LIVES HERE AND WHY. This module owns these reads, the budgets that
 bound them, and the state machine that turns a read outcome into a ``Datum``.
 It does NOT shape task rows: ``active_tasks`` does that, consuming
 ``snapshot.rows.value`` and ``snapshot.referenced_statuses``. The split is the
@@ -52,12 +57,14 @@ from collections.abc import Awaitable, Mapping
 from dataclasses import dataclass, replace
 from datetime import datetime
 from types import MappingProxyType
-from typing import Any, Generic, TypeVar
+from typing import Any, Final, Generic, TypeVar
 
 import httpx
 from shared.followup_hold_records import FOLLOWUP_HOLDER_METADATA_KEY
+from shared.gate_declaration import GATE_DECLARATION_METADATA_KEYS
 from shared.process_identity import Liveness
 from shared.streak import KeyedStreaks
+from shared.task_deferral import EscalationState
 from shared.task_statuses import ACTIVE, TERMINAL, TaskStatus
 
 from dashboard.config import DashboardConfig
@@ -68,8 +75,14 @@ from dashboard.data.census import (
     census_from_counts,
 )
 from dashboard.data.datum import Datum, DatumState, aged_at, unknown_datum, validate_datum
-from dashboard.data.deferral_summary import carrier_ids, read_liveness, session_holders
-from dashboard.data.mcp_fanout import TTLCache
+from dashboard.data.deferral_summary import (
+    carrier_ids,
+    escalation_holds,
+    escalation_states,
+    read_liveness,
+    session_holders,
+)
+from dashboard.data.escalation_corpus import corpus_queues, escalation_statuses, serve_corpus
 from dashboard.data.prd_attribution import LINEAGE_METADATA_KEYS
 from dashboard.data.tasks import (
     SHAPED_ROW_FIELDS,
@@ -79,6 +92,7 @@ from dashboard.data.tasks import (
     fetch_tasks,
     task_is_stranded,
 )
+from dashboard.data.ttl_cache import TASK_SNAPSHOT_POLICY, TTLCache, caches
 
 logger = logging.getLogger(__name__)
 
@@ -145,7 +159,7 @@ the bound: those 2, and 2 in one minute in which every read of both trees ran
 about 3-14x its median at once. Every overrun fell in a window
 where all reads in flight were slow together; none was one slow read amid
 normal ones. The PRD confirmation read (``prd_population.ids_to_confirm``),
-with lineage aged up to ``task_lineage.LINEAGE_TTL_SECONDS``, asked 0 ids in
+with lineage aged up to one ``ttl_cache.py::LINEAGE_POLICY`` TTL, asked 0 ids in
 all 66 refreshes, so it issued no call.
 
 DECISION: unchanged. The bound clears the measured service time with the 1.5x
@@ -154,12 +168,12 @@ margin it was calibrated on. A rows-read overrun is served as
 A counts or referenced overrun degrades only its own half: the census is
 served aged (``SnapshotHealth.COUNT_STALE``, or ``COUNT_UNKNOWN`` before any
 count was measured), or the outside dependency chips and carrier verdicts go
-unknown. Each is retried at the next :data:`SNAPSHOT_TTL_SECONDS` refresh: the
+unknown. Each is retried at the next unit refresh, one TTL later: the
 designed outcome for a stall. No value the shipped budgets admit reaches a
 stall's tail: ``test_tasks_budget.py`` assertion (a) caps this term at
 ``active_tasks.TASKS_PER_PROJECT_BUDGET / len(PER_PROJECT_MCP_STAGES)``, and
-that per-root budget must stay under
-``mcp_fanout.LOCK_ACQUIRE_TIMEOUT_SECONDS``. Reopen the decision when the
+that per-root budget must stay under the lock bound of
+``ttl_cache.py::TASK_SNAPSHOT_POLICY``. Reopen the decision when the
 rows-read median at this host's normal load reaches ``PER_CALL_TIMEOUT / 1.5``.
 
 THE BINDING READ is the active rows read. The count read that replaced the
@@ -192,23 +206,22 @@ none of which fetches a 5 000-task tree. ``test_tasks_budget.py`` assertion
 (e) pins both halves.
 """
 
-SNAPSHOT_TTL_SECONDS = 15.0
-"""How long one acquired unit is served before all of its reads are re-issued.
+# THE UNIT'S TTL, ``dashboard/src/dashboard/data/ttl_cache.py::TASK_SNAPSHOT_POLICY``:
+# how long one acquired unit is served before all of its reads are re-issued.
+#
+# THE ONLY TTL ON THIS PATH. Nothing beneath the unit caches, so no read
+# underneath can return a value older than the ``as_of`` this unit stamps on it.
+#
+# 15 s sits inside the PRD's 15-30 s staleness window for a monitoring view, and
+# is five times ``data.js``'s 3 s poll, so a browser polling two endpoints that
+# both reach this unit costs one unit's reads per root per 15 s rather than one
+# set per poll.
 
-THE ONLY TTL ON THIS PATH. Nothing beneath the unit caches, so no read
-underneath can return a value older than the ``as_of`` this unit stamps on it.
-
-15 s sits inside the PRD's 15-30 s staleness window for a monitoring view, and
-is five times ``data.js``'s 3 s poll, so a browser polling two endpoints that
-both reach this unit costs one unit's reads per root per 15 s rather than one
-set per poll.
-"""
-
-FRESHNESS_BOUND_SECONDS = 30
+FRESHNESS_BOUND_SECONDS = int(2 * TASK_SNAPSHOT_POLICY.ttl_seconds)
 """The age past which a half of this unit stops calling itself fresh.
 
-Twice :data:`SNAPSHOT_TTL_SECONDS`, and derived from it rather than from the
-browser's poll interval. ``validate_datum`` raises ``DatumContractError`` when
+Twice the unit's TTL (``ttl_cache.py::TASK_SNAPSHOT_POLICY``), and derived from
+it rather than from the browser's poll interval. ``validate_datum`` raises ``DatumContractError`` when
 a ``FRESH`` datum is older than this bound, and a unit legitimately served
 from its own cache at age 14.9 s is fresh by its producer's own refresh
 contract — so any bound below the TTL would make this layer raise on its own
@@ -227,9 +240,10 @@ ROW_READ_FIELDS: tuple[str, ...] = (
     *SHAPED_ROW_FIELDS,
     *(f'metadata.{key}' for key in (
         'files', 'train', 'external_deps', 'deferral', 'infra_hold',
-        'task_kind', 'always_escalates', 'milestone', 'milestone_deps_satisfied_at',
+        'milestone', 'milestone_deps_satisfied_at',
         'pending_since', 'pending_since_backfilled', 'source', FOLLOWUP_HOLDER_METADATA_KEY,
         *LINEAGE_METADATA_KEYS,
+        *GATE_DECLARATION_METADATA_KEYS,
     )),
 )
 """The wire fields every dashboard row read asks ``get_tasks`` for:
@@ -292,7 +306,8 @@ class TaskSnapshot:
               the raw MCP rows;
             * SHAPED — the unit ``active_tasks.collect_tasks_with_counts``
               returns holds the shaped ``TaskRow`` list, and its rows cross
-              the wire on the full render through ``active_tasks.wire_rows``;
+              the wire on the full render through
+              ``dashboard/src/dashboard/data/tasks_wire.py::snapshot_entry``;
             * WITHHELD — the unit ``active_tasks.collect_census_snapshots``
               returns holds no rows at all: :func:`withhold_rows` replaced a
               measured half with an ``unknown`` ``Datum`` naming the census
@@ -334,6 +349,10 @@ class TaskSnapshot:
             ``referenced_statuses``, not part of the wire shape. Empty when
             the unit read none, which every reader takes as "not read", never
             as "live".
+        hold_escalations: Each deferred until_escalation hold's escalation,
+            by escalation id, read once per unit from the escalation corpus.
+            RAW MATERIAL like ``holder_liveness``, not part of the wire shape.
+            An absent id or ``None`` means the escalation was not read.
     """
 
     census: Datum[TaskCensus]
@@ -344,6 +363,7 @@ class TaskSnapshot:
     referenced_statuses: Mapping[int, str] | None
     failure: SnapshotFailure
     holder_liveness: Mapping[int, Liveness | None] = MappingProxyType({})
+    hold_escalations: Mapping[str, EscalationState | None] = MappingProxyType({})
 
     def to_wire(self) -> dict[str, object]:
         """Render the five contract keys; the raw material stops here."""
@@ -354,16 +374,6 @@ class TaskSnapshot:
             'in_progress_stranded': self.in_progress_stranded,
             'skew_seconds': self.skew_seconds,
         }
-
-
-# One unit per project root. ``TTLCache`` rather than a hand-rolled lock: it
-# carries the per-key single-flight that keeps two concurrent endpoint polls
-# from each issuing their own unit reads, the bounded lock bypass, and the
-# ``_evict_expired`` reclamation that every other call site already depends on.
-# The key space — project-root strings — is small and bounded.
-_snapshot_cache: TTLCache[TaskSnapshot, str] = TTLCache(
-    ttl_seconds=lambda: SNAPSHOT_TTL_SECONDS
-)
 
 
 @dataclass(frozen=True, slots=True)
@@ -393,7 +403,7 @@ def clear_snapshot_cache() -> None:
     the previous test's values as ``stale`` — the one thing a clear hook exists
     to prevent. ``active_tasks.reset_task_snapshot_state`` composes it.
     """
-    _snapshot_cache.clear()
+    caches().task_snapshot.clear()
     _last_good.clear()
     _referenced_failures.forget(_referenced_failures.tracked_keys)
 
@@ -413,7 +423,7 @@ async def _bounded(coro: Awaitable[Any], *, label: str) -> _HalfRead[Any]:
     as an orchestrator outage.
 
     The ``wait_for`` is deliberately bounded at ``PER_CALL_TIMEOUT`` itself, NOT
-    at ``memory.py::enclosing_deadline``. The equal bound keeps every
+    at ``mcp_client.py::enclosing_deadline``. The equal bound keeps every
     client-side timeout, a saturated pool included, in ``BUDGET``; a larger one
     would let the fan-out fold it into an offline marker, reported as
     ``UNREACHABLE``. ``PER_CALL_TIMEOUT`` is also the operation term in
@@ -560,7 +570,8 @@ def _assemble(
     failure: SnapshotFailure,
     now: datetime,
     project_root: str,
-    holder_liveness: Mapping[int, Liveness | None] = MappingProxyType({}),
+    holder_liveness: Mapping[int, Liveness | None],
+    hold_escalations: Mapping[str, EscalationState | None],
 ) -> TaskSnapshot:
     """Turn a rows ``Datum`` and a count outcome into one stamped, contract-checked unit.
 
@@ -592,6 +603,7 @@ def _assemble(
         ),
         failure=failure,
         holder_liveness=MappingProxyType(dict(holder_liveness)),
+        hold_escalations=MappingProxyType(dict(hold_escalations)),
     )
     # Check the contract HERE, where the producer still has the context to
     # name what it built, rather than letting a break surface as a shaping
@@ -637,14 +649,15 @@ async def _read_unit(
     )
     root = str(project_root)
     rows = _datum(rows_half, now=now, project_root=root, name='rows')
-    referenced_statuses, holder_liveness = await asyncio.gather(
+    referenced_statuses, holder_liveness, hold_escalations = await asyncio.gather(
         _read_referenced(client, config, project_root, rows_half),
         _read_holder_liveness(rows),
+        _read_hold_escalations(config, root, rows, now=now),
     )
     return _assemble(
         rows, counts_half, referenced_statuses=referenced_statuses,
         failure=rows_half.failure, now=now, project_root=root,
-        holder_liveness=holder_liveness,
+        holder_liveness=holder_liveness, hold_escalations=hold_escalations,
     )
 
 
@@ -716,6 +729,26 @@ async def _read_holder_liveness(rows: Datum[list[dict]]) -> Mapping[int, Livenes
     return await asyncio.to_thread(read_liveness, holders)
 
 
+HOLD_ESCALATIONS_WAIT_SECONDS: Final = 2.0
+"""How long a unit waits on the escalation corpus; ``api/prds.py``'s REQUEST_READS_WAIT_SECONDS."""
+
+
+async def _read_hold_escalations(
+    config: DashboardConfig, project_root: str, rows: Datum[list[dict]], *, now: datetime,
+) -> Mapping[str, EscalationState | None]:
+    """Each deferred until_escalation hold's escalation in *project_root*'s queue.
+
+    A unit with no such hold reads no corpus. A walk older than a hold leaves that hold's escalation unread.
+    """
+    holds = escalation_holds(rows.value or [])
+    if not holds:
+        return {}
+    corpus = await serve_corpus(
+        corpus_queues(config), now=now, wait_seconds=HOLD_ESCALATIONS_WAIT_SECONDS,
+    )
+    return escalation_states(holds, escalation_statuses(corpus, project_root, holds))
+
+
 def unmeasured_snapshot(
     project_root: str | bytes | os.PathLike[str],
     *,
@@ -752,6 +785,7 @@ def unmeasured_snapshot(
         _HalfRead(None, failure, reason),
         referenced_statuses=None,
         failure=failure, now=now, project_root=str(project_root),
+        holder_liveness={}, hold_escalations={},
     )
 
 
@@ -878,7 +912,13 @@ async def acquire_snapshot(
     async def _refresh() -> TaskSnapshot:
         return await _read_unit(client, config, project_root, now=now)
 
-    return await _snapshot_cache.get_or_refresh(str(project_root), _refresh)
+    # One unit per project root, in the installed registry's cache. A
+    # ``TTLCache`` rather than a hand-rolled lock: it carries the per-key
+    # single-flight that keeps two concurrent endpoint polls from each issuing
+    # their own unit reads, and the bounded lock bypass. The key space —
+    # project-root strings — is small and bounded.
+    cache: TTLCache[TaskSnapshot, str] = caches().task_snapshot
+    return await cache.get_or_refresh(str(project_root), _refresh)
 
 
 # ---------------------------------------------------------------------------

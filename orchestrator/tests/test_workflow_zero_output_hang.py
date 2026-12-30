@@ -52,6 +52,7 @@ def _make_workflow(
 
     _spec = pydantic_spec(OrchestratorConfig)
     config = MagicMock(spec_set=_spec)
+    config.plan_growth_revalidation_commits = 0  # the growth trigger (task 5732) stays off
     config.fused_memory.project_id = 'dark_factory'
     config.fused_memory.url = 'http://localhost:8002'
     config.max_review_cycles = 2
@@ -136,8 +137,8 @@ def _stub_iteration_helpers(wf: TaskWorkflow, invoke_result: AgentResult) -> Asy
             'steps': [{'id': 'step-1', 'status': 'pending'}],
         },
     )
-    wf.artifacts.read_iteration_log = MagicMock(return_value=([], []))  # type: ignore[method-assign]
-    wf.artifacts.append_iteration_log = MagicMock()  # type: ignore[method-assign]
+    assert wf.artifacts is not None
+    wf.artifacts.read_iteration_entries = MagicMock(return_value=([], []))
     wf.artifacts.stamp_plan_provenance = MagicMock()  # type: ignore[method-assign]
 
     # workflow methods

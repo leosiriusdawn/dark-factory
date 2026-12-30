@@ -15,13 +15,19 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from orchestrator.flake_ledger import FlakeOccurrenceRow, ledger_db_path, read_occurrences
 from orchestrator.merge_lane.tested_tree import TestedTree, TreeMember
 from orchestrator.merge_test_schedule.git_reads import GitCli
-from orchestrator.merge_test_schedule.model import FileClass, Mode, RunReason
+from orchestrator.merge_test_schedule.model import (
+    PRICED_CLASSES,
+    FileClass,
+    Mode,
+    ModelFit,
+    RunReason,
+)
 from orchestrator.merge_test_schedule.plan import (
     FileDecision,
     MergeTestSelection,
+    ScheduleSnapshot,
     ScheduleUnavailable,
     ScheduleUnavailableReason,
     select_or_unavailable,
@@ -33,6 +39,7 @@ from orchestrator.merge_test_schedule.state import (
     read_mode_state,
     read_model_fit,
     read_snapshot,
+    recent_red_rows,
     schedule_db_path,
 )
 from orchestrator.verify_plan import effective_merge_module_configs
@@ -53,21 +60,23 @@ async def _plan_report(config: OrchestratorConfig, tip: str, now: datetime) -> l
     schedule = config.merge_test_schedule
     store = ScheduleStore(schedule_db_path(project_root))
     git = GitCli(project_root, config.git.main_branch)
-    header = _header(schedule.mode, await read_mode_state(store))
+    fit = await read_model_fit(store)
+    header = [*_header(schedule.mode, await read_mode_state(store)), *_fit_lines(fit, now)]
     tree = await asyncio.to_thread(_tree_for_tip, git, tip)
     if isinstance(tree, ScheduleUnavailable):
         return [*header, _unavailable_line(tree)]
     modules = effective_merge_module_configs(config, list(config.module_configs_or_empty.values()))
     since = now - timedelta(days=schedule.older_red_days)
-    flake_rows = await asyncio.to_thread(_recent_reds, project_root, since)
+    flake_rows = await asyncio.to_thread(recent_red_rows, project_root, since)
     snapshot = await read_snapshot(
         store, git, flake_rows, tree, 0, modules, frozenset(), False, now, config=schedule,
     )
-    planned = select_or_unavailable(Mode.LOG, snapshot, await read_model_fit(store), schedule.schedule_params())
+    planned = select_or_unavailable(Mode.LOG, snapshot, fit, schedule.schedule_params())
     tree_line = f'tip {tree.verified_commit} on root {tree.root_commit}'
     if isinstance(planned, ScheduleUnavailable):
         return [*header, tree_line, _unavailable_line(planned)]
-    return [*header, tree_line, *_selection_lines(planned, new_members=len(tree.members))]
+    assert isinstance(snapshot, ScheduleSnapshot)  # a selection is planned only from a snapshot
+    return [*header, tree_line, *_selection_lines(planned, new_members=snapshot.new_members)]
 
 
 def _tree_for_tip(git: GitCli, tip: str) -> TestedTree | ScheduleUnavailable:
@@ -83,12 +92,6 @@ def _tree_for_tip(git: GitCli, tip: str) -> TestedTree | ScheduleUnavailable:
     return TestedTree(base_commit=root, root_commit=root, members=(own,))
 
 
-def _recent_reds(project_root: Path, since: datetime) -> list[FlakeOccurrenceRow]:
-    """The flake ledger's rows since *since*; none when the project has no runs.db, which is never created."""
-    ledger = ledger_db_path(project_root)
-    return read_occurrences(ledger, since=since.isoformat()) if ledger.exists() else []
-
-
 def _header(configured: Mode, state: ModeState | ScheduleUnavailable) -> list[str]:
     effective = (
         effective_mode(configured, state).value
@@ -98,6 +101,24 @@ def _header(configured: Mode, state: ModeState | ScheduleUnavailable) -> list[st
     return [
         f'merge test schedule: configured mode {configured.value}, effective mode {effective}',
         'plan shown as a record-only (log) dispatch would make it; a record-only dispatch still runs every file',
+    ]
+
+
+def _fit_lines(fit: ModelFit | ScheduleUnavailable, now: datetime) -> list[str]:
+    if isinstance(fit, ScheduleUnavailable):
+        return [f'fit: {fit.reason.value} ({fit.detail})']
+    age_hours = (now - fit.fitted_at).total_seconds() / 3600
+    flake = (
+        'flake rate: absent (no executions in the outcome store)'
+        if fit.flake_rate is None
+        else f'flake rate: {len(fit.flake_rate)} files, {sum(1 for rate in fit.flake_rate.values() if rate > 0)} above zero'
+    )
+    return [
+        f'fit {fit.fit_id}, fitted {fit.fitted_at.isoformat()}, {age_hours:.1f} h old; '
+        f'full run {fit.full_run_seconds:.1f} s; {len(fit.seconds)} files timed',
+        flake,
+        'hazard per file per request:',
+        *(f'  {cls.value}: {fit.hazard[cls]:.2e} from {fit.catches[cls]} catches' for cls in PRICED_CLASSES),
     ]
 
 

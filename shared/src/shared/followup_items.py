@@ -2,8 +2,8 @@
 
 Contract: plans/follow-up-filing-shape-prd.md §4.1 and §3 decisions 1, 3 and 4. Each item's
 ``key``, ``origin_task`` and ``origin_escalation_id`` are server-owned, and :func:`merge_items` is
-the one union every writer uses. The slice registers itself at import, like ``shared.defects``, and
-is not re-exported from ``shared/__init__.py``.
+the one union every writer uses. The slice is a ``shared.task_metadata.SLICES`` row, and is not
+re-exported from ``shared/__init__.py``.
 """
 
 from __future__ import annotations
@@ -18,7 +18,6 @@ from typing import Annotated, Final
 from pydantic import AfterValidator, BaseModel, BeforeValidator, ConfigDict, ValidationError
 
 from shared.defects import DEFECTS_METADATA_KEY, DefectOrigin, mint_followup_ref, ref_task_id
-from shared.task_metadata import register_metadata_submodel
 
 __all__ = [
     'BUNDLE_MINTED_DEFECT_ORIGIN',
@@ -378,8 +377,3 @@ def _require_declared_files(items: Iterable[FollowupItem], declared: object) -> 
 
 def _bundle_suggestion_hash(items: Iterable[FollowupItem]) -> str:
     return _sha256_16(_KEY_MATERIAL_SEPARATOR.join(sorted(item.key for item in items)))
-
-
-# An import side effect of THIS module, never of shared.task_metadata; why is
-# shared/src/shared/deploy_state.py::DeployState's module docstring.
-register_metadata_submodel(FOLLOWUP_ITEMS_METADATA_KEY, FollowupItem, cardinality='list')

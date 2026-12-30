@@ -12,16 +12,23 @@ from shared.elision import word_boundary_head
 from shared.project_id import normalize_project_id
 
 __all__ = [
+    'ITEM_JOIN',
     'TASK_FACTS_KEY',
     'Binding',
     'FactsUnavailable',
     'LiveTaskFacts',
     'Lookup',
+    'Relation',
+    'ResultLink',
     'TaskRef',
     'TaskStatusEntry',
     'combine_task_facts',
+    'lookup_fields_defect',
     'parse_task_facts',
+    'parse_task_ref',
     'render_live_task_status',
+    'short_commit',
+    'titled_label',
 ]
 
 TASK_FACTS_KEY = 'task_facts'
@@ -36,6 +43,43 @@ class Lookup(StrEnum):
     FOUND = 'found'
     NO_SUCH_TASK = 'no_such_task'
     COULD_NOT_CHECK = 'could_not_check'
+
+
+class Relation(StrEnum):
+    """How a memory leans on a task it declares: fused-memory's four words, spelled a second time.
+
+    fused-memory's copy is fused-memory/src/fused_memory/utils/referent_resolution.py::Relation;
+    shared/tests/fixtures/task_facts/README.md says how the two are kept from drifting apart.
+    """
+
+    BLOCKER = 'blocker'
+    CAUSE = 'cause'
+    FIX = 'fix'
+    RELEVANT = 'relevant'
+
+
+@dataclass(frozen=True)
+class ResultLink:
+    """How one result ties to a task: its binding, the relation declared, and the server's reading of it."""
+
+    result_id: str
+    binding: Binding
+    relation: Relation | None
+    reading: str | None
+
+    def __post_init__(self) -> None:
+        broken = _link_defect(self.binding, self.relation, self.reading)
+        if broken is not None:
+            raise ValueError(f'ResultLink {self.result_id!r} breaks an invariant: {broken}')
+
+
+def _link_defect(binding: Binding, relation: Relation | None, reading: str | None) -> str | None:
+    """C3's rules that a reading comes only with a relation and a relation only on a structural link: the broken rule, or None."""
+    if reading is not None and relation is None:
+        return f'a reading only with a relation (reading={reading!r})'
+    if relation is not None and binding is not Binding.STRUCTURAL:
+        return f'a relation only on a structural link (binding={binding.value}, relation={relation.value})'
+    return None
 
 
 @dataclass(frozen=True)
@@ -67,6 +111,8 @@ class TaskStatusEntry:
     waits_on: WaitsOn
     finished_how: str | None
     finished_commit: str | None
+    links: tuple[ResultLink, ...] = ()
+    """One per result tying the task; () when the server sent no links."""
 
     def __post_init__(self) -> None:
         broken = _entry_defect(self)
@@ -80,10 +126,17 @@ def _entry_defect(entry: TaskStatusEntry) -> str | None:
         return f'the ref and every waits_on ref are TaskRefs (got {refs!r})'
     if not isinstance(entry.binding, Binding) or not isinstance(entry.lookup, Lookup):
         return f'binding and lookup are enum members (got {entry.binding!r}, {entry.lookup!r})'
-    if (entry.reason is not None) != (entry.lookup is Lookup.COULD_NOT_CHECK):
-        return f'reason is set iff COULD_NOT_CHECK (lookup={entry.lookup}, reason={entry.reason!r})'
-    if (entry.status is not None) != (entry.lookup is Lookup.FOUND):
-        return f'status is set iff FOUND (lookup={entry.lookup}, status={entry.status!r})'
+    if not all(isinstance(link, ResultLink) for link in entry.links):
+        return f'every link is a ResultLink (got {entry.links!r})'
+    return lookup_fields_defect(entry.lookup, entry.status, entry.reason)
+
+
+def lookup_fields_defect(lookup: Lookup, status: str | None, reason: str | None) -> str | None:
+    """C3's rule that status is set iff FOUND and reason iff COULD_NOT_CHECK: the broken rule with the offending values, or None."""
+    if (reason is not None) != (lookup is Lookup.COULD_NOT_CHECK):
+        return f'reason is set iff COULD_NOT_CHECK (lookup={lookup}, reason={reason!r})'
+    if (status is not None) != (lookup is Lookup.FOUND):
+        return f'status is set iff FOUND (lookup={lookup}, status={status!r})'
     return None
 
 
@@ -157,7 +210,7 @@ def _entry(value: object, where: str) -> TaskStatusEntry:
     entry = _mapping(value, where)
     finished_how, finished_commit = _finished_parts(entry.get('finished'), f'{where}.finished')
     return TaskStatusEntry(
-        ref=_ref(entry.get('ref'), f'{where}.ref'),
+        ref=parse_task_ref(entry.get('ref'), f'{where}.ref'),
         binding=_member(Binding, entry, 'binding', where),
         lookup=_member(Lookup, entry, 'lookup', where),
         status=_optional_text(entry, 'status', where),
@@ -166,7 +219,25 @@ def _entry(value: object, where: str) -> TaskStatusEntry:
         waits_on=_waits_on(entry.get('waits_on', []), f'{where}.waits_on'),
         finished_how=finished_how,
         finished_commit=finished_commit,
+        links=_links(entry.get('links', []), f'{where}.links'),
     )
+
+
+def _links(value: object, where: str) -> tuple[ResultLink, ...]:
+    if not isinstance(value, list):
+        raise TypeError(f'{where} is not a list: {value!r}')
+    return tuple(_link(item, f'{where}[{index}]') for index, item in enumerate(value))
+
+
+def _link(value: object, where: str) -> ResultLink:
+    link = _mapping(value, where)
+    binding = _member(Binding, link, 'binding', where)
+    relation = _optional_member(Relation, link, 'relation', where)
+    reading = _optional_text(link, 'reading', where)
+    broken = _link_defect(binding, relation, reading)
+    if broken is not None:
+        raise ValueError(f'{where}: {broken}')
+    return ResultLink(_text(link, 'result_id', where), binding, relation, reading)
 
 
 def _waits_on(value: object, where: str) -> WaitsOn:
@@ -174,7 +245,7 @@ def _waits_on(value: object, where: str) -> WaitsOn:
         raise TypeError(f'{where} is not a list: {value!r}')
     waiting = [_mapping(item, f'{where}[{index}]') for index, item in enumerate(value)]
     return tuple(
-        (_ref(item.get('ref'), f'{where}[{index}].ref'), _text(item, 'status', f'{where}[{index}]'))
+        (parse_task_ref(item.get('ref'), f'{where}[{index}].ref'), _text(item, 'status', f'{where}[{index}]'))
         for index, item in enumerate(waiting)
     )
 
@@ -198,7 +269,7 @@ def _read_at(value: object) -> datetime:
     return read_at
 
 
-def _ref(value: object, where: str) -> TaskRef:
+def parse_task_ref(value: object, where: str) -> TaskRef:
     if isinstance(value, str):
         project_id, colon, task_id = value.partition(':')
         if colon and project_id and task_id:
@@ -216,6 +287,10 @@ def _member(kind: type[_E], mapping: Mapping[str, Any], key: str, where: str) ->
     except ValueError:
         allowed = [member.value for member in kind]
         raise ValueError(f'{where}.{key} is not one of {allowed} (got {value!r})') from None
+
+
+def _optional_member(kind: type[_E], mapping: Mapping[str, Any], key: str, where: str) -> _E | None:
+    return None if mapping.get(key) is None else _member(kind, mapping, key, where)
 
 
 def _mapping(value: object, where: str) -> Mapping[str, Any]:
@@ -259,7 +334,8 @@ def combine_task_facts(
     """One dispatch's reply fields as the one block its briefing prints; None when no reply carried one.
 
     A ref several replies name appears once: structural if any bound it so,
-    and answered by whichever reply could check it. A mix of readable and
+    answered by whichever reply could check it, with every reply's links, each link's reading
+    agreeing with the facts kept. A mix of readable and
     unreadable fields keeps what was read and names the rest in ``unread``.
     """
     available = [field for field in fields if isinstance(field, LiveTaskFacts)]
@@ -293,9 +369,30 @@ def _merged_entries(fields: Sequence[LiveTaskFacts]) -> tuple[TaskStatusEntry, .
 
 def _merged_entry(kept: TaskStatusEntry, later: TaskStatusEntry) -> TaskStatusEntry:
     unanswered = kept.lookup is Lookup.COULD_NOT_CHECK and later.lookup is not Lookup.COULD_NOT_CHECK
-    answered = later if unanswered else kept
+    answered, other = (later, kept) if unanswered else (kept, later)
     structural = Binding.STRUCTURAL in (kept.binding, later.binding)
-    return replace(answered, binding=Binding.STRUCTURAL if structural else Binding.MENTIONED)
+    reread = _reread_links(other, answered)
+    return replace(
+        answered,
+        binding=Binding.STRUCTURAL if structural else Binding.MENTIONED,
+        links=tuple(dict.fromkeys((*reread, *answered.links) if unanswered else (*answered.links, *reread))),
+    )
+
+
+def _reread_links(other: TaskStatusEntry, answered: TaskStatusEntry) -> tuple[ResultLink, ...]:
+    """*other*'s links with readings that agree with *answered*'s facts, which the merged entry keeps.
+
+    A reading follows from the lookup and status alone, so when those match
+    *other*'s readings stand; otherwise each takes *answered*'s reading of the
+    same relation, or none when *answered* reads no such relation.
+    """
+    if (other.lookup, other.status) == (answered.lookup, answered.status):
+        return other.links
+    readings = {link.relation: link.reading for link in answered.links if link.relation is not None}
+    return tuple(
+        replace(link, reading=readings.get(link.relation)) if link.relation is not None else link
+        for link in other.links
+    )
 
 
 def _merged_ambiguous(fields: Sequence[LiveTaskFacts], tasks: Sequence[TaskStatusEntry]) -> tuple[str, ...]:
@@ -308,7 +405,7 @@ def _merged_ambiguous(fields: Sequence[LiveTaskFacts], tasks: Sequence[TaskStatu
 TITLE_LIMIT = 60
 """The most characters of a task's title the block shows, as fused-memory's renderer does."""
 
-_ITEM_JOIN = ' · '
+ITEM_JOIN = ' · '
 _MENTIONED_HEADING = 'mentioned in the text only, check the title'
 
 
@@ -365,7 +462,16 @@ def _status_lines(structural: Sequence[TaskStatusEntry], project: str) -> Iterat
 
 
 def _found_item(entry: TaskStatusEntry, project: str) -> str:
-    return _titled(entry, project) + _finished(entry) + _waits(entry, project)
+    return _titled(entry, project) + _finished(entry) + _declared(entry) + _waits(entry, project)
+
+
+def _declared(entry: TaskStatusEntry) -> str:
+    """' (declared R: reading)' or ' (declared R)' per distinct (relation, reading) the links carry, in link order."""
+    declarations = dict.fromkeys((link.relation, link.reading) for link in entry.links if link.relation is not None)
+    return ''.join(
+        f' (declared {relation}: {reading})' if reading is not None else f' (declared {relation})'
+        for relation, reading in declarations
+    )
 
 
 def _finished(entry: TaskStatusEntry) -> str:
@@ -373,7 +479,7 @@ def _finished(entry: TaskStatusEntry) -> str:
     if entry.finished_how:
         parts.append(entry.finished_how.replace('_', ' '))
     if entry.finished_commit:
-        parts.append(entry.finished_commit[:10])
+        parts.append(short_commit(entry.finished_commit))
     return f' ({" ".join(parts)})' if parts else ''
 
 
@@ -383,11 +489,21 @@ def _waits(entry: TaskStatusEntry, project: str) -> str:
     return ', waits on ' + ', '.join(f'{_label(ref, project)} ({status})' for ref, status in entry.waits_on)
 
 
+def short_commit(sha: str) -> str:
+    """A commit as every task block abbreviates it."""
+    return sha[:10]
+
+
 def _titled(entry: TaskStatusEntry, project: str) -> str:
-    label = _label(entry.ref, project)
-    if entry.title is None:
+    return titled_label(entry.ref, entry.title, project)
+
+
+def titled_label(ref: TaskRef, title: str | None, project: str) -> str:
+    """*ref*'s label, then its title made one line, double quotes made single, and fitted to TITLE_LIMIT."""
+    label = _label(ref, project)
+    if title is None:
         return label
-    one_line = ' '.join(entry.title.split()).replace('"', "'")
+    one_line = ' '.join(title.split()).replace('"', "'")
     return f'{label} "{_fit_title(one_line)}"'
 
 
@@ -409,7 +525,7 @@ def _line_if(heading: str, items: Sequence[str]) -> Iterator[str]:
 
 
 def _line(heading: str, items: Sequence[str]) -> str:
-    return f'- {heading}: {_ITEM_JOIN.join(items)}'
+    return f'- {heading}: {ITEM_JOIN.join(items)}'
 
 
 def _trailing_lines(facts: LiveTaskFacts) -> Iterator[str]:

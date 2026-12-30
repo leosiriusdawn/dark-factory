@@ -176,6 +176,15 @@ _OVERRIDE_SENTENCE = (
     'argument, so it works there too.'
 )
 
+#: Follows :data:`_OVERRIDE_SENTENCE` in every refusal hint that offers the
+#: override. The override is for markup quoted on purpose; a caller cleaning up
+#: a record an earlier leak polluted is not quoting it, and re-quoting the
+#: fragment under the override would carry the leak forward.
+_LEAK_CLEANUP_CLAUSE = (
+    ' Cleaning up a record that a leak polluted is NOT deliberate quoting: '
+    'leave the fragment out and describe the removed fragment in words.'
+)
+
 #: Appended to a refusal or reject hint when the leaking value itself carries
 #: the override (:func:`~shared.toolcall_markup.swallowed_markup_override`).
 #: A genuine quotation never makes the harness over-consume, so the flag found
@@ -209,7 +218,7 @@ _REJECT_HINT = (
     '(see recovered_params). Do NOT reword the payload around the fragment: the '
     'leak is a serialization defect in your own tool-call envelope, not a '
     'content problem. If the markup is quoted DELIBERATELY (e.g. documenting '
-    'the leak itself), ' + _OVERRIDE_SENTENCE
+    'the leak itself), ' + _OVERRIDE_SENTENCE + _LEAK_CLEANUP_CLAUSE
 )
 
 #: Surfaced when the value's boundary is a GUESS. It deliberately does NOT
@@ -225,7 +234,7 @@ _UNREPAIRABLE_PREFIX = (
     'drop whatever arguments hide in the residue. '
 )
 _UNREPAIRABLE_SUFFIX = (
-    ' If the markup is quoted DELIBERATELY, ' + _OVERRIDE_SENTENCE
+    ' If the markup is quoted DELIBERATELY, ' + _OVERRIDE_SENTENCE + _LEAK_CLEANUP_CLAUSE
 )
 
 #: WHY THE CLAIM IS CONDITIONAL. This hint is read by an agent deciding whether

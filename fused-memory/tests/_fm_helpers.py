@@ -219,9 +219,10 @@ def install_identity_mocks(
         ``GraphitiBackend._identity_lock_for`` returns it, so a test can probe
         ``mock_graphiti._identity_lock_for(gid).locked()``.
       - ``identity_lock``, ``identity_lock_held``, ``identity_locks``,
-        ``bounded_identity_locks`` and ``foreign_hold``: the REAL GraphitiBackend methods bound over
-        that registry and the current test's hold namespace, so the mock
-        serializes, refuses re-entry and times out exactly as production does.
+        ``bounded_identity_locks``, ``foreign_hold`` and ``identity_holder``: the
+        REAL GraphitiBackend methods bound over that registry and the current
+        test's hold namespace, so the mock serializes, refuses re-entry and
+        times out exactly as production does.
       - ``config``: *config* when given, so the double shares its service's
         config as production does (pass ``svc.config`` when a test tunes
         ``identity_lock.*``); otherwise the schema-default identity-lock bounds.
@@ -250,6 +251,7 @@ def install_identity_mocks(
     )
     mock_graphiti.identity_locks = functools.partial(GraphitiBackend.identity_locks, mock_graphiti)
     mock_graphiti.foreign_hold = functools.partial(GraphitiBackend.foreign_hold, mock_graphiti)
+    mock_graphiti.identity_holder = functools.partial(GraphitiBackend.identity_holder, mock_graphiti)
     mock_graphiti.bounded_identity_locks = functools.partial(
         GraphitiBackend.bounded_identity_locks, mock_graphiti,
     )
@@ -1510,13 +1512,16 @@ async def build_journal_with_closed_run(
     ``model_dump(mode='json')`` re-serialize on write).
 
     ``findings`` becomes ``stage_reports[stage].items_flagged``.
-    ``extra_stage_reports`` is merged in verbatim AFTER that entry, so a caller
-    can seed a second real stage or a raw non-``StageReport`` entry
-    (``{'_error': {...}}``) to prove the stage scan tolerates it.
+    ``extra_stage_reports`` is merged in verbatim AFTER that entry, and the whole
+    blob is written raw (``_stored_run_rows.write_stored_stage_reports``), so a
+    caller can seed a second stage or a legacy stored key (``{'_error': {...}}``,
+    ``_resume``) and read it back through the journal's decoder.
 
     Returns the OPEN journal — the caller closes it (``await journal.close()``).
     """
     from datetime import UTC, datetime
+
+    from _stored_run_rows import write_stored_stage_reports
 
     from fused_memory.models.reconciliation import (
         ReconciliationRun,
@@ -1545,16 +1550,16 @@ async def build_journal_with_closed_run(
             status=RunStatus(status),
         )
     )
-    reports: dict[str, Any] = {
+    blob: dict[str, Any] = {
         stage: StageReport(
             stage=StageId(stage),
             started_at=now,
             completed_at=now,
             items_flagged=findings,
-        )
+        ).model_dump(mode='json')
     }
-    reports.update(extra_stage_reports or {})
-    await journal.update_run_stage_reports(run_id, reports)
+    blob.update(extra_stage_reports or {})
+    write_stored_stage_reports(journal, run_id, blob)
     return journal
 
 

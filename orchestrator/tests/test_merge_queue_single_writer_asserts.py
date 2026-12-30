@@ -63,11 +63,11 @@ from _git_fixtures import seed_repo
 from _live_merge_worker import REAL_GIT_MERGE_RESULT_TIMEOUT, running_merge_worker
 from _merge_lane_fakes import FakeVerifier, lane_scene_config
 from _orch_helpers import wait_responsive
+from shared.branch_names import QueuedBranch
 
 from orchestrator.config import GitConfig, OrchestratorConfig
 from orchestrator.git_ops import GitOps
 from orchestrator.merge_lane import worker as merge_queue
-from orchestrator.merge_lane.types import QueuedBranch
 from orchestrator.merge_lane.worker import InflightEntry, MergeRequest, SpeculativeMergeWorker
 
 pytestmark = pytest.mark.medium

@@ -17,14 +17,14 @@ from shared.streak import KeyedStreaks
 
 from fused_memory.backends.graphiti_client import ActiveEdgesError, AmbiguousEntityError
 from fused_memory.backends.relates_to_schema import edge_is_active
-from fused_memory.middleware.dependency_direction_check import (
+from fused_memory.escalators.referent_repair_storm_escalator import (
+    emit_referent_repair_storm_escalation,
+)
+from fused_memory.recon_state.dependency_direction_check import (
     DependencyDirectionFinding,
     build_dependency_index,
     check_dependency_direction,
     extract_dependency_facts,
-)
-from fused_memory.middleware.referent_repair_storm_escalator import (
-    emit_referent_repair_storm_escalation,
 )
 from fused_memory.services.corroboration_commentary import remove_corroboration_commentary_edges
 from fused_memory.utils.canonical_labels import Referent, parse_node_name, scan_content
@@ -811,7 +811,7 @@ class EpisodeIdentityReconciler:
         """Report extracted dependency facts whose direction Taskmaster rejects.
 
         The classification rules live in
-        ``middleware/dependency_direction_check.py``.
+        ``recon_state/dependency_direction_check.py``.
 
         - An episode with no dependency fact returns ``[]`` without reading
           Taskmaster.

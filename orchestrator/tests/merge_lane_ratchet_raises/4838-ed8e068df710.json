@@ -1,0 +1,54 @@
+{
+  "task_id": "4838",
+  "reason": "Net-additive (task 4838 plan step D, plus pinning tests): HaltState records the operator halt as a frozen OperatorHalt and derives a HaltKind so an ownerless lane halt is told apart from a sanctioned operator halt; worker.snapshot exposes lane_halt_kind and operator_halt. The halt-owner test files gain tests driving the private merge-halt handlers (_handle_wip_conflict durable retry stamp, no dry-run spawn at the five block exits, train halt no spawn).",
+  "measures": [
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/halt.py",
+      "baseline": 32,
+      "current": 37
+    },
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/halt.py::HaltState::operator_halt",
+      "baseline": 1,
+      "current": 3
+    },
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/worker.py",
+      "baseline": 1537,
+      "current": 1539
+    },
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/worker.py::SpeculativeMergeWorker::snapshot",
+      "baseline": 6,
+      "current": 8
+    },
+    {
+      "measure": "private_reads",
+      "key": "orchestrator/tests/test_workflow_halt_owner.py",
+      "baseline": 20,
+      "current": 23
+    },
+    {
+      "measure": "private_reads",
+      "key": "orchestrator/tests/test_workflow_train_halt_owner.py",
+      "baseline": 8,
+      "current": 10
+    },
+    {
+      "measure": "total:cognitive",
+      "key": "<cluster>",
+      "baseline": 6505,
+      "current": 6512
+    },
+    {
+      "measure": "total:private_reads",
+      "key": "<cluster>",
+      "baseline": 6101,
+      "current": 6106
+    }
+  ]
+}

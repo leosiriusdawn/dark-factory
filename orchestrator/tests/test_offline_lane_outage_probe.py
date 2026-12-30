@@ -311,7 +311,9 @@ async def test_a_level_2_holding_another_member_is_amended_not_resolved_when_the
     await _in_outage(lane)
     l1 = lane.record().outage_escalation_id
     assert l1 is not None
-    other = file_unlanded_red(lane.queue, UnlandedRed(COMMAND, '9001', 'pending', (A,), lane.clock(), ()))
+    other = await asyncio.to_thread(
+        file_unlanded_red, lane.queue, UnlandedRed(COMMAND, '9001', 'pending', (A,), lane.clock(), ()),
+    )
     l2 = (await _promoted(lane.queue, l1))['id']
     folded = await _promoted(lane.queue, other)
     assert (folded['id'], folded['members']) == (l2, [l1, other])
@@ -406,7 +408,9 @@ async def test_a_level_2_under_any_task_id_is_found_by_membership_and_amended_wh
     await _in_outage(lane)
     l1 = lane.record().outage_escalation_id
     assert l1 is not None
-    other = file_unlanded_red(lane.queue, UnlandedRed(COMMAND, '9001', 'pending', (A,), lane.clock(), ()))
+    other = await asyncio.to_thread(
+        file_unlanded_red, lane.queue, UnlandedRed(COMMAND, '9001', 'pending', (A,), lane.clock(), ()),
+    )
     holder = lane.queue.submit(Escalation(
         id=lane.queue.make_id('4242'), task_id='4242', agent_role=WATCHER, severity='blocking',
         category='infra_issue', summary='qdrant is down', detail='tracked by a human', level=2,

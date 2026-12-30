@@ -12,11 +12,21 @@ config there.  Field classification (the task-5295 audit pattern):
   (non-empty replaces the host's; '' keeps the host's own), ``verify_cache``
   (the dispatcher's registry view, plans/verify-result-cache-prd.md A5; set
   only by RemoteRunner.run_task_verify), ``tests_only_selection`` (the
-  dispatcher's ``verify_task_tests_only_selection``, docs/tests-only-task-selection.md).
+  dispatcher's ``verify_task_tests_only_selection``, docs/tests-only-task-selection.md),
+  ``merge_screen_manifest`` (the dispatcher's ``merge_screen.manifest``, None
+  being its kill switch; replaces the host's either way, task 13954),
+  ``task_selector`` (the task selector's input, computed on the dispatcher by
+  task_selector_source.py::TaskSelectorSource; the host reads no
+  ``task_test_selector`` config, task 8396).
+  ``orchestrator/tests/test_task_verify_config_fidelity.py::TASK_PATH_CONFIG_READS``
+  classifies every config read these fields come from; each SPEC_CARRIED row
+  there is proved by a probe.
 - IDENTITY: ``attempt_id``, ``task_id``, ``tip_sha`` (the pushed ref's target).
-- HOST-SHAPED, deliberately absent: role (the type is the role), pytest_n /
-  verify_admission_pytest_n, base_sha, every timeout, verify_timeout_retries,
-  concurrent_verify, the nice/cgroup knobs and clock-stop.
+- HOST-SHAPED, deliberately absent: role (the type is the role) and base_sha.
+  Every OrchestratorConfig read on the remote task leg that the spec does not
+  carry is classified TASK_NEUTRAL or HOST_DECIDING in
+  ``orchestrator/tests/test_task_verify_config_fidelity.py::TASK_PATH_CONFIG_READS``,
+  the census-guarded single home.
 - COLLAPSED: a per-module ``verify_env`` (``verify.py::_resolve_verify_env``
   merges it per module) or per-module ``scope_cargo`` cannot ride one
   spec-level value, so ``collapsed_module_overrides`` names them and the
@@ -35,7 +45,10 @@ from dataclasses import dataclass
 from types import MappingProxyType
 from typing import Literal
 
-from orchestrator.config import ModuleConfig, OrchestratorConfig
+from pydantic import ValidationError
+
+from orchestrator.config import MergeScreenConfig, ModuleConfig, OrchestratorConfig
+from orchestrator.task_selector import TaskSelectorInput
 from orchestrator.verify_cache.remote_view import ShippedView
 from orchestrator.verify_selection import SelectorMode
 from orchestrator.verify_spec_shared import (
@@ -76,6 +89,8 @@ class TaskVerifySpec:
     tip_sha: str
     verify_cache: ShippedView | None = None
     tests_only_selection: SelectorMode = SelectorMode.OFF
+    merge_screen_manifest: str | None = None
+    task_selector: TaskSelectorInput | None = None
 
     def __post_init__(self) -> None:
         _require('verify_commands', self.verify_commands,
@@ -93,6 +108,9 @@ class TaskVerifySpec:
         _require('tip_sha', self.tip_sha, _is_str, 'a str')
         _require('verify_cache', self.verify_cache, _is_optional_view, 'a ShippedView or None')
         _require('tests_only_selection', self.tests_only_selection, _is_selector_mode, _SELECTOR_MODE_EXPECTED)
+        _require('merge_screen_manifest', self.merge_screen_manifest, _is_optional_str, 'a str or None')
+        _require_screen_manifest_path(self.merge_screen_manifest)
+        _require('task_selector', self.task_selector, _is_optional_selector_input, _SELECTOR_INPUT_EXPECTED)
         if not _FULL_SHA.fullmatch(self.tip_sha):
             raise ValueError(
                 f'TaskVerifySpec.tip_sha must be a full 40-hex lowercase SHA, '
@@ -104,6 +122,16 @@ class TaskVerifySpec:
 def _require(field: str, value: object, holds: Callable[[object], bool], expected: str) -> None:
     if not holds(value):
         raise _mistyped(field, expected, value)
+
+
+def _require_screen_manifest_path(manifest: str | None) -> None:
+    try:
+        MergeScreenConfig(manifest=manifest)
+    except ValidationError as error:
+        raise ValueError(
+            f'TaskVerifySpec.merge_screen_manifest must be a repo-relative path or None, '
+            f'got {manifest!r}'
+        ) from error
 
 
 def _mistyped(field: str, expected: str, value: object) -> TypeError:
@@ -122,12 +150,23 @@ def _is_str(value: object) -> bool:
     return isinstance(value, str)
 
 
+def _is_optional_str(value: object) -> bool:
+    return value is None or isinstance(value, str)
+
+
 def _is_optional_command(value: object) -> bool:
     return value is None or isinstance(value, VerifyCommand)
 
 
 def _is_optional_view(value: object) -> bool:
     return value is None or isinstance(value, ShippedView)
+
+
+_SELECTOR_INPUT_EXPECTED = 'a TaskSelectorInput or None'
+
+
+def _is_optional_selector_input(value: object) -> bool:
+    return value is None or isinstance(value, TaskSelectorInput)
 
 
 _SELECTOR_MODE_VALUES = frozenset(str(mode) for mode in SelectorMode)
@@ -184,6 +223,7 @@ def build_task_verify_spec(
     attempt_id: int,
     task_id: str,
     tip_sha: str,
+    task_selector: TaskSelectorInput | None = None,
 ) -> TaskVerifySpec:
     """Project the dispatching workstation's config and module set into a spec.
 
@@ -208,6 +248,8 @@ def build_task_verify_spec(
         task_id=task_id,
         tip_sha=tip_sha,
         tests_only_selection=config.verify_task_tests_only_selection,
+        merge_screen_manifest=config.merge_screen.manifest,
+        task_selector=task_selector,
     )
 
 
@@ -220,12 +262,16 @@ def apply_task_verify_spec(
     The modules are host-shaped (no per-module env, no cold timeout): the spec
     env is applied once, at config level. Each module's verify_cache rides its
     VerifyCommand. A shipped view pins the task role's cache mode in place of
-    the host's.
+    the host's. The spec's screen manifest replaces the host's, None included,
+    on a fresh MergeScreenConfig keeping the host's merge-lane leaves.
     """
     module_configs = [module_config_from_command(vc) for vc in spec.verify_commands]
     field_overrides: dict[str, object] = {
         'scope_cargo': spec.scope_cargo,
         'verify_task_tests_only_selection': spec.tests_only_selection,
+        'merge_screen': MergeScreenConfig.model_validate(
+            {**config.merge_screen.model_dump(), 'manifest': spec.merge_screen_manifest},
+        ),
     }
     if spec.verify_cache is not None:
         field_overrides['verify_cache'] = config.verify_cache.with_mode('task', spec.verify_cache.mode)
@@ -243,6 +289,7 @@ def apply_task_verify_spec(
 
 _FIELD_NAMES = frozenset(f.name for f in dataclasses.fields(TaskVerifySpec))
 _COMMAND_KEYS = frozenset(f.name for f in dataclasses.fields(VerifyCommand))
+_SELECTOR_INPUT_KEYS = frozenset(f.name for f in dataclasses.fields(TaskSelectorInput))
 
 
 def spec_to_dict(spec: TaskVerifySpec) -> dict:
@@ -263,6 +310,8 @@ def spec_to_dict(spec: TaskVerifySpec) -> dict:
         'tip_sha': spec.tip_sha,
         'verify_cache': spec.verify_cache.to_wire() if spec.verify_cache is not None else None,
         'tests_only_selection': str(spec.tests_only_selection),
+        'merge_screen_manifest': spec.merge_screen_manifest,
+        'task_selector': spec.task_selector.to_dict() if spec.task_selector is not None else None,
     }
 
 
@@ -271,13 +320,25 @@ def _command_from_dict(d: dict) -> VerifyCommand:
     return VerifyCommand.from_dict(d)
 
 
+def _decoded_selector_input(value: object) -> TaskSelectorInput | None:
+    """Null is no input, and an object decodes strictly to one; any other value raises the field's TypeError."""
+    if value is None:
+        return None
+    if not isinstance(value, dict):
+        raise _mistyped('task_selector', _SELECTOR_INPUT_EXPECTED, value)
+    require_exact_keys(value, _SELECTOR_INPUT_KEYS, 'TaskSelectorInput')
+    return TaskSelectorInput.from_dict(value)
+
+
 def spec_from_dict(d: dict) -> TaskVerifySpec:
     """Decode strictly: unknown or missing keys, at top level or in any command, are a TypeError.
 
     Arrays become tuples only when they ARE arrays, so every other top-level
     wire value reaches ``__post_init__`` unchanged and is type-checked there,
     a mismatch raising a TypeError that names the field. The selector mode is
-    the one decoded value, and a string naming no mode raises that same error.
+    the one decoded value, and a string naming no mode raises that same error;
+    the selector input decodes from its own strict object, any other non-null
+    value raising that error too.
     """
     require_exact_keys(d, _FIELD_NAMES, 'TaskVerifySpec')
     commands = d['verify_commands']
@@ -303,6 +364,8 @@ def spec_from_dict(d: dict) -> TaskVerifySpec:
         tip_sha=d['tip_sha'],
         verify_cache=ShippedView.from_wire(raw_view) if raw_view is not None else None,
         tests_only_selection=_decoded_selector_mode(d['tests_only_selection']),
+        merge_screen_manifest=d['merge_screen_manifest'],
+        task_selector=_decoded_selector_input(d['task_selector']),
     )
 
 

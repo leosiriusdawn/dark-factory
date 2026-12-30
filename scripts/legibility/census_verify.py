@@ -3,14 +3,8 @@ from __future__ import annotations
 
 import json
 import logging
-import sys
-from pathlib import Path
 
-if (_SHARED_SRC := str(Path(__file__).resolve().parents[2] / "shared" / "src")) not in sys.path:
-    sys.path.insert(0, _SHARED_SRC)
-if (_ORCH_SRC := str(Path(__file__).resolve().parents[2] / "orchestrator" / "src")) not in sys.path:
-    sys.path.insert(0, _ORCH_SRC)
-
+import _checkout as _checkout
 from legibility import census_headroom, census_verdicts, coder
 from legibility import verdict as verdict_mod
 from orchestrator.agents import code_quality
@@ -89,12 +83,14 @@ def build_verify_fn(
     and refuted clusters carry their parsed Verdict under ``"verdict"``.
 
     Fail-closed per cluster: any per-cluster failure (an invocation error,
-    unparseable output, a reply that is no verdict) rejects that cluster
+    unparseable output, a reply that is no verdict, a reply that abstains
+    because it could not read the tree) rejects that cluster
     rather than crashing the census, and no "fixed" entry is ever reported.
-    A rejection is evidence against the claim, not a sign the verifier could
-    not see the tree, only because ``census.census_stage_specs`` roots the
-    verifier's cwd in *project_root*; ``census_run.run_census`` flags the
-    all-rejected signature any other infra cause leaves.
+    A refutation that carries a Verdict is evidence against the claim, only
+    because ``census.census_stage_specs`` roots the verifier's cwd in
+    *project_root*. A verdict-less rejection (invocation error, unparseable
+    reply, abstention) is not; ``census_run._detect_mass_rejection`` flags an
+    all-rejected call that left any offered cluster without a Verdict.
 
     A usage cap is carved out of that default: it is an infra failure, never
     a verdict. With *headroom_probe* supplied, three detectors raise

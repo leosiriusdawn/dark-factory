@@ -43,7 +43,7 @@ SHIPPED_DEFAULTS = 'orchestrator/src/orchestrator/defaults.yaml'
 FACTORY_INIT_TEMPLATE = 'skills/factory-init/references/config-templates.md'
 _YAML_FENCE = re.compile(r'^```yaml\n(.*?)^```', re.DOTALL | re.MULTILINE)
 # The canonical `--config` name, plus the module-config name that
-# orchestrator/src/orchestrator/config.py::_discover_module_configs walks for.
+# orchestrator/src/orchestrator/config.py::discover_module_configs walks for.
 CONFIG_BASENAMES = frozenset({'dark-factory-orchestrator.yaml', 'orchestrator.yaml'})
 
 

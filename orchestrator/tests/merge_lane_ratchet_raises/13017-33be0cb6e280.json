@@ -1,0 +1,24 @@
+{
+  "task_id": "13017",
+  "reason": "review fix (task 13017): the worktree minted for a declined red's landing is released if the landing raises; the except arm is the +1, and a try/finally cannot replace it because a gate re-verify parked on the rebased candidate keeps running in that worktree",
+  "measures": [
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/worker.py",
+      "baseline": 1553,
+      "current": 1554
+    },
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/worker.py::SpeculativeMergeWorker::_landing_worktree",
+      "baseline": 2,
+      "current": 3
+    },
+    {
+      "measure": "total:cognitive",
+      "key": "<cluster>",
+      "baseline": 6440,
+      "current": 6441
+    }
+  ]
+}

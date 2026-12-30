@@ -1,0 +1,24 @@
+{
+  "task_id": "6451",
+  "reason": "net-additive: the admission halt records its holder and start for get_merge_halt_status; snapshot()['restart_drain'] now derives admission_halt_reason from the optional AdmissionHalt value, one None-guard (+1 cognitive) with no lower-complexity spelling that does not hide the branch",
+  "measures": [
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/worker.py",
+      "baseline": 1548,
+      "current": 1549
+    },
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/worker.py::SpeculativeMergeWorker::snapshot",
+      "baseline": 36,
+      "current": 37
+    },
+    {
+      "measure": "total:cognitive",
+      "key": "<cluster>",
+      "baseline": 6484,
+      "current": 6485
+    }
+  ]
+}

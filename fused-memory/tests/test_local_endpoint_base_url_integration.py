@@ -26,14 +26,14 @@ construction, no real graph. The LLM path is exercised through the extracted
 
 import json
 from typing import Literal
-from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from _mock_openai_server import mock_openai_server
 from graphiti_core.prompts.models import Message
 from pydantic import BaseModel, ValidationError
 
-from fused_memory.backends.graphiti_client import build_llm_client
+from fused_memory.backends.graphiti_client import build_embedder, build_llm_client
+from fused_memory.backends.sdk_client_lifecycle import close_wrapped_sdk_clients
 from fused_memory.config.schema import (
     EmbedderConfig,
     EmbedderProvidersConfig,
@@ -42,7 +42,6 @@ from fused_memory.config.schema import (
     LLMProvidersConfig,
     OpenAIProviderConfig,
 )
-from fused_memory.maintenance.reindex import run_reindex
 
 # Unroutable: port 1 on loopback. Any fallback to an ambient env var lands here
 # and fails loudly with a connection error rather than reaching a real host.
@@ -300,44 +299,22 @@ class TestGraphitiLLMPathReachesConfiguredEndpoint:
             assert 'previous response attempt was invalid' in final_prompt
 
 
-class TestReindexEmbedderPathReachesConfiguredEndpoint:
-    """Test B — the reindex embedder, with OpenAIEmbedderConfig/OpenAIEmbedder
-    left REAL so the extra='ignore' silent-drop is actually exercised."""
+class TestBuildEmbedderPathReachesConfiguredEndpoint:
+    """Test B — the embedder ``build_embedder`` returns, with OpenAIEmbedderConfig/
+    OpenAIEmbedder left REAL so the extra='ignore' silent-drop is actually exercised."""
 
     @pytest.mark.asyncio
     async def test_embedder_request_lands_on_the_configured_local_endpoint(
-        self, no_ambient_openai_env, make_fake_maintenance_stores,
+        self, no_ambient_openai_env,
     ):
-        from fused_memory.maintenance.reindex import ReindexResult
-
         with mock_openai_server() as server:
-            cfg = _config(server.base_url, server.base_url)
-
-            mock_service = AsyncMock()
-            mock_service.durable_queue = MagicMock()
-            mock_result = {'reindex_result': ReindexResult(), 'replay_count': 0}
-
-            fake_stores = make_fake_maintenance_stores(cfg, mock_service)
-            with (
-                patch(
-                    'fused_memory.maintenance.reindex.maintenance_stores',
-                    side_effect=fake_stores,
-                ),
-                patch('fused_memory.maintenance.reindex.ReindexManager') as mock_mgr_cls,
-            ):
-                # The REAL embedder run_reindex built is used while the run
-                # still owns it: run_reindex closes it on the way out.
-                async def embed_during_the_run(*_args, **_kwargs):
-                    embedder = mock_mgr_cls.call_args.kwargs['embedder']
-                    assert server.requests == [], 'no traffic expected before create()'
-                    await embedder.create(['some stale content'])
-                    return mock_result
-
-                mock_mgr = MagicMock()
-                mock_mgr.reindex_and_replay = AsyncMock(side_effect=embed_during_the_run)
-                mock_mgr_cls.return_value = mock_mgr
-
-                await run_reindex()
+            embedder = build_embedder(_config(server.base_url, server.base_url))
+            assert embedder is not None
+            try:
+                assert server.requests == [], 'no traffic expected before create()'
+                await embedder.create(['some content'])
+            finally:
+                await close_wrapped_sdk_clients([embedder])
 
             embedding_requests = server.requests_to('/embeddings')
             assert len(embedding_requests) == 1, (
@@ -352,11 +329,7 @@ class TestIndependentLLMAndEmbedderEndpoints:
     genuinely independent endpoints, not one reused for both."""
 
     @pytest.mark.asyncio
-    async def test_each_block_receives_only_its_own_traffic(
-        self, no_ambient_openai_env, make_fake_maintenance_stores,
-    ):
-        from fused_memory.maintenance.reindex import ReindexResult
-
+    async def test_each_block_receives_only_its_own_traffic(self, no_ambient_openai_env):
         with mock_openai_server() as llm_server, mock_openai_server() as embedder_server:
             assert llm_server.base_url != embedder_server.base_url
             llm_server.chat_content = VALID_EXTRACTION
@@ -369,26 +342,12 @@ class TestIndependentLLMAndEmbedderEndpoints:
                 response_model=_Extraction,
             )
 
-            mock_service = AsyncMock()
-            mock_service.durable_queue = MagicMock()
-            mock_result = {'reindex_result': ReindexResult(), 'replay_count': 0}
-
-            fake_stores = make_fake_maintenance_stores(cfg, mock_service)
-            with (
-                patch(
-                    'fused_memory.maintenance.reindex.maintenance_stores',
-                    side_effect=fake_stores,
-                ),
-                patch('fused_memory.maintenance.reindex.ReindexManager') as mock_mgr_cls,
-            ):
-                async def embed_during_the_run(*_args, **_kwargs):
-                    await mock_mgr_cls.call_args.kwargs['embedder'].create(['stale'])
-                    return mock_result
-
-                mock_mgr = MagicMock()
-                mock_mgr.reindex_and_replay = AsyncMock(side_effect=embed_during_the_run)
-                mock_mgr_cls.return_value = mock_mgr
-                await run_reindex()
+            embedder = build_embedder(cfg)
+            assert embedder is not None
+            try:
+                await embedder.create(['some content'])
+            finally:
+                await close_wrapped_sdk_clients([embedder])
 
             # Exact counts, not "contains" — a base_url that is plumbed but
             # ignored would show up as a server that saw nothing.

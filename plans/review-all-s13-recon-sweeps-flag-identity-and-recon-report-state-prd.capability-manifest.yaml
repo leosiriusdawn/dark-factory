@@ -111,7 +111,7 @@ tasks:
         verdict: PASS
         delivered_check:
           kind: grep
-          pattern: "^COUNT_SNAPSHOT_RE"
+          pattern: "^PRIOR_STATE_RE"
           paths: ["fused-memory/src/fused_memory/reconciliation/recon_prose_grammar.py"]
           expect: present
       - name: "task-filter-holds-no-regex"

@@ -21,6 +21,7 @@ import pytest
 from escalation.models import Escalation
 from escalation.queue import EscalationQueue
 from shared.task_metadata import HUMAN_CURATOR_ADJUDICATED_AT_KEY, HUMAN_CURATOR_GATE_KEY
+from shared.task_metadata_wire import MetadataMode
 
 from orchestrator.deterministic_runner import DETERMINISTIC_AGENT_ROLE, DeterministicRunner
 from orchestrator.scheduler import (
@@ -48,11 +49,9 @@ class _RefusingScheduler:
         return self.task
 
     async def update_task(
-        self, task_id: str, metadata: dict, *, metadata_mode: str | None = None,
-        append: bool = False,
-    ) -> bool:
+        self, task_id: str, metadata: dict, *, metadata_mode: MetadataMode,
+    ) -> None:
         self.task['metadata'].update(metadata)
-        return True
 
     async def set_task_status(self, task_id: str, status: str, **kwargs: Any) -> None:
         self.statuses.append(status)

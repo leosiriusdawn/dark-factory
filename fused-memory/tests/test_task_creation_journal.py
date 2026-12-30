@@ -527,7 +527,7 @@ class TestCuratorWorkerJournal:
             target_id='42',
             target_fingerprint='Existing Task',
             rewritten_task=RewrittenTask(
-                title='Combined', description='d', details='', files_to_modify=[],
+                title='Combined', description='d', details='', files=[],
                 priority='medium',
             ),
             justification='similar scope',

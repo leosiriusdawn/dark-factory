@@ -5,7 +5,6 @@ the projects it verifies. Schema only lives here: remote path rules belong to
 orchestrator.config.VerifyRunnerConfig, which every consumer validates through.
 """
 
-import os
 import re
 from collections.abc import Hashable, Mapping
 from dataclasses import dataclass
@@ -15,11 +14,16 @@ from typing import Any, Literal
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, ValidationError, field_validator
 
+from orchestrator.operator_config_home import operator_config_dir
+
 ROSTER_FILE_ENV = 'ORCH_VERIFY_HOSTS_FILE'
 
 Trust = Literal['probation', 'trusted']
 
 _SHELL_NAME = re.compile(r'[A-Za-z_][A-Za-z0-9_]*')
+
+# The host_config key (an OrchestratorConfig field) naming the project's checkout on the host.
+_HOST_PROJECT_ROOT_KEY = 'project_root'
 
 
 class RosterFileError(ValueError):
@@ -30,15 +34,12 @@ def roster_file_path(env: Mapping[str, str]) -> Path:
     override = env.get(ROSTER_FILE_ENV)
     if override:
         return Path(override)
-    config_home = env.get('XDG_CONFIG_HOME')
-    if not config_home:
-        home = env.get('HOME')
-        if not home:
-            raise RosterFileError(
-                f'cannot locate the verify-host roster: none of {ROSTER_FILE_ENV}, XDG_CONFIG_HOME and HOME is set'
-            )
-        config_home = os.path.join(home, '.config')
-    return Path(config_home) / 'orchestrator' / 'verify-hosts.yaml'
+    config_dir = operator_config_dir(env)
+    if config_dir is None:
+        raise RosterFileError(
+            f'cannot locate the verify-host roster: none of {ROSTER_FILE_ENV}, XDG_CONFIG_HOME and HOME is set'
+        )
+    return config_dir / 'verify-hosts.yaml'
 
 
 class _Frozen(BaseModel):
@@ -51,6 +52,7 @@ class RosterProject(_Frozen):
     task_slots: int | None = Field(default=None, ge=0)
     trust: Trust = 'probation'
     disk_footprint_gib: int | None = Field(default=None, ge=0)
+    min_free_disk_gib: int = Field(default=0, ge=0)
     host_config: dict[str, Any] = {}
 
 
@@ -98,6 +100,8 @@ class RosterRunner:
     task_slots: int | None
     trust: Trust
     watchdog_heartbeat_timeout_secs: float | None = None
+    project_checkout_path: str | None = None
+    min_free_disk_gib: int = 0
 
 
 class Roster(_Frozen):
@@ -141,6 +145,8 @@ def _runner(name: str, host: RosterHost, project: RosterProject) -> RosterRunner
         task_slots=project.task_slots,
         trust=project.trust,
         watchdog_heartbeat_timeout_secs=host.watchdog_heartbeat_timeout_secs,
+        project_checkout_path=project.host_config.get(_HOST_PROJECT_ROOT_KEY),
+        min_free_disk_gib=project.min_free_disk_gib,
     )
 
 

@@ -23,7 +23,7 @@ tasks:
         delivered_check:
           kind: grep
           pattern: "startup_step_failed"
-          paths: ["orchestrator/src/orchestrator/event_store.py"]
+          paths: ["shared/src/shared/run_events.py"]
           expect: present
       - name: "ad-hoc-startup-try-except-removed"
         binding: "rejection-mechanism — 1c0a's ad-hoc 'Failed to recover pending merges' block is gone once the runner owns the policy"
@@ -60,7 +60,7 @@ tasks:
         verdict: PASS
         delivered_check:
           kind: grep
-          pattern: "orchestrator-startup-crash-loop"
+          pattern: "Sentinel\\.ORCHESTRATOR_STARTUP_CRASH_LOOP"
           paths: ["orchestrator/src/orchestrator/"]
           expect: present
       - name: "runs-startup-completed-at-column"

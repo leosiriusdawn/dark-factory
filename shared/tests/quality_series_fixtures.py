@@ -10,6 +10,7 @@ import orchestrator, so they are restated here. The builders hold no expectation
 
 from __future__ import annotations
 
+import asyncio
 import json
 import sqlite3
 import subprocess
@@ -19,6 +20,8 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import MappingProxyType
 from typing import Any, ClassVar
+
+from shared.cost_store import CostStore
 
 Timestamp = datetime | str
 
@@ -481,3 +484,35 @@ def build_late_claim_scenario(root: Path) -> LateClaimScenario:
     db.merge_done(at_hour(11.0), '203', x)
     db.merge_done(at_hour(11.5), '204', z)
     return LateClaimScenario(repo, db, c0, r203, x, y, z)
+
+
+def save_attempts_of_one_invocation(
+    db_path: Path,
+    *,
+    task_id: str = '107',
+    role: str = 'implementer',
+    costs: Sequence[float] = (0.5, 0.25, 1.25),
+    start_hour: float = 13.0,
+) -> None:
+    """One invocation of ``task_id`` written as one attempt per cost, through the real CostStore.
+
+    Only the last attempt is returned; attempt n starts at ``at_hour(start_hour + n / 10)``.
+    CostStore.open() migrates a legacy-shaped invocations table first. Sync: asyncio.run
+    drives the store, so call it from a sync test or fixture.
+    """
+
+    async def save() -> None:
+        async with CostStore(db_path) as store:
+            for attempt, cost_usd in enumerate(costs, start=1):
+                started_at = at_hour(start_hour + attempt / 10).isoformat()
+                await store.save_invocation(
+                    run_id='run-attempts', task_id=task_id, project_id=_PROJECT_ID,
+                    account_name='fixture-account', model='opus', role=role,
+                    cost_usd=cost_usd, input_tokens=None, output_tokens=None,
+                    cache_read_tokens=None, cache_create_tokens=None, duration_ms=1000,
+                    capped=False, started_at=started_at, completed_at=started_at,
+                    invocation_id=f'inv-{task_id}', attempt=attempt,
+                    returned=attempt == len(costs),
+                )
+
+    asyncio.run(save())

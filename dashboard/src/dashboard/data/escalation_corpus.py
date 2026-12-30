@@ -2,8 +2,8 @@
 
 Declared by ``plans/dashboard-one-datum-one-path-prd.md``, decision 13, and
 this module is that datum's single access implementation: every escalation
-surface — the Escalations tab's live-queue table and the analytics
-aggregates — reads the same walk through :func:`acquire_corpus` and its one
+surface — the Escalations tab's live-queue table, its sidebar's one-record
+read (:func:`live_record`) and the analytics aggregates — reads the same walk through :func:`acquire_corpus` and its one
 cache, directly or through :func:`serve_corpus`'s bounded wait. "Pending in the live queue" and "open in history" are two named views
 over that walk (:class:`EscalationView`), so the two can no longer count
 different populations at different freshnesses.
@@ -38,24 +38,25 @@ from types import MappingProxyType
 from typing import TypeVar
 
 from escalation.models import Escalation
-from escalation.queue import iter_all_escalation_paths
+from escalation.scan import iter_all_escalation_paths
+from shared.project_layout import escalation_queue_dir, runs_db
 from shared.task_tags import DEFAULT_TAG
 
 from dashboard.config import DashboardConfig
 from dashboard.data.datum import Datum, DatumState, unknown_datum
-from dashboard.data.mcp_fanout import TTLCache
 from dashboard.data.served_read import ServedRead
 from dashboard.data.task_ids import parse_task_id
+from dashboard.data.ttl_cache import ESCALATION_CORPUS_POLICY, TTLCache, caches
 
 logger = logging.getLogger(__name__)
 
 _TaskKey = TypeVar('_TaskKey', str, int)
 
-CORPUS_TTL_SECONDS = 60.0
-"""How long one walk is served before the next request walks again."""
+# One walk is served for the TTL of ``ttl_cache.py::ESCALATION_CORPUS_POLICY``
+# before the next request walks again.
 
-CORPUS_FRESHNESS_BOUND_SECONDS = int(2 * CORPUS_TTL_SECONDS)
-"""Twice the TTL, so a walk served at any age inside it is still fresh."""
+CORPUS_FRESHNESS_BOUND_SECONDS = int(2 * ESCALATION_CORPUS_POLICY.ttl_seconds)
+"""Twice the walk TTL, so a walk served at any age inside it is still fresh."""
 
 
 class QueueKind(enum.StrEnum):
@@ -149,10 +150,9 @@ class EscalationCorpus:
 
 def _orchestrator_queue(root: Path, label: str) -> QueueRef:
     """The escalation queue of the project at *root*, beside that project's run ledger."""
-    data = root / 'data'
     return QueueRef(
         id=str(root), label=label, kind=QueueKind.ORCHESTRATOR,
-        directory=data / 'escalations', runs_db=data / 'orchestrator' / 'runs.db',
+        directory=escalation_queue_dir(root), runs_db=runs_db(root),
     )
 
 
@@ -227,20 +227,11 @@ def _partial_disclosure(scans: Iterable[QueueScan]) -> str | None:
     return 'partial scan, so at least this many — ' + '; '.join(partial)
 
 
-_corpus_cache: TTLCache[Datum[EscalationCorpus], tuple[QueueRef, ...]] = TTLCache(
-    ttl_seconds=lambda: CORPUS_TTL_SECONDS
-)
-
-
-_served_corpus: ServedRead[tuple[QueueRef, ...], EscalationCorpus] = ServedRead(
-    ttl_seconds=lambda: 0.0, freshness_bound_seconds=CORPUS_FRESHNESS_BOUND_SECONDS,
-)
-
-
 def _corpus_cache_clear() -> None:
     """Clear the corpus cache and its last good walk (test/admin hook)."""
-    _corpus_cache.clear()
-    _served_corpus.clear()
+    registry = caches()
+    registry.escalation_corpus.clear()
+    registry.served_corpus.clear()
 
 
 def measure_corpus(queues: Iterable[QueueRef], *, now: datetime) -> Datum[EscalationCorpus]:
@@ -256,11 +247,12 @@ async def acquire_corpus(
 ) -> Datum[EscalationCorpus]:
     """The corpus over *queues*, walked at most once per TTL; *now* stamps a new walk."""
     key = tuple(queues)
+    cache: TTLCache[Datum[EscalationCorpus], tuple[QueueRef, ...]] = caches().escalation_corpus
 
     async def _refresh() -> Datum[EscalationCorpus]:
         return await asyncio.to_thread(measure_corpus, key, now=now)
 
-    return await _corpus_cache.get_or_refresh(
+    return await cache.get_or_refresh(
         key, _refresh, cache_ok=lambda datum: datum.value is not None and datum.value.reached_any,
     )
 
@@ -274,8 +266,10 @@ async def serve_corpus(
     or unknown before any; a slow walk still lands in the one walk cache.
     """
     key = tuple(queues)
-    return await _served_corpus.serve(
-        key, lambda: acquire_corpus(key, now=now), now=now, wait_seconds=wait_seconds,
+    served: ServedRead[tuple[QueueRef, ...], EscalationCorpus] = caches().served_corpus
+    return await served.serve(
+        key, lambda: acquire_corpus(key, now=now), now=now,
+        freshness_bound_seconds=CORPUS_FRESHNESS_BOUND_SECONDS, wait_seconds=wait_seconds,
     )
 
 
@@ -403,3 +397,118 @@ def pending_escalation_ids(
     if not _live_queue_fully_read(scan):
         return None
     return PendingEscalations(_pending_ids_by(scan, lambda escalation: escalation.task_id))
+
+
+@dataclass(frozen=True, slots=True)
+class StatusLookup:
+    """The statuses of named escalations in one queue, and whether an absent id is truly absent.
+
+    Attributes:
+        found: Each named escalation the walk found, by id, with its status.
+        complete: Every file at that queue's root and archive was read, so an
+            id absent from ``found`` is in neither tier.
+        as_of: The instant the corpus walk was stamped.
+    """
+
+    found: Mapping[str, str]
+    complete: bool
+    as_of: datetime
+
+    def proves_absent(self, escalation_id: str, *, existed_by: datetime) -> bool:
+        """Whether the walk shows *escalation_id* absent, given it is known to exist by *existed_by*.
+
+        A partial walk, or one older than *existed_by*, proves nothing.
+        """
+        return (
+            self.complete
+            and escalation_id not in self.found
+            and self.as_of >= existed_by
+        )
+
+
+def _statuses_by_id(scan: QueueScan, ids: frozenset[str]) -> dict[str, str]:
+    """Each id's status in *scan*.
+
+    A walk carries at most one copy of an id: the root-wins rule lives in
+    ``escalation/src/escalation/scan.py::iter_all_escalation_paths``.
+    """
+    return {
+        record.escalation.id: record.escalation.status
+        for record in scan.records
+        if record.escalation.id in ids
+    }
+
+
+def escalation_statuses(
+    corpus_datum: Datum[EscalationCorpus], queue_id: str, ids: Iterable[str],
+) -> StatusLookup | None:
+    """The statuses of *ids* in the queue *queue_id*; None when the corpus or queue was not read."""
+    corpus = corpus_datum.value
+    if corpus is None:
+        return None
+    try:
+        scan = corpus.scan(queue_id)
+    except KeyError:
+        return None
+    if corpus_datum.as_of is None:
+        raise ValueError(f'the escalation corpus walk over {queue_id} carries no as_of')
+    return StatusLookup(
+        found=MappingProxyType(_statuses_by_id(scan, frozenset(ids))),
+        complete=scan.reached and not scan.unreadable,
+        as_of=corpus_datum.as_of,
+    )
+
+
+class MissKind(enum.StrEnum):
+    """Why no escalation record was served: the record is not there, or the queue was not read."""
+
+    UNKNOWN_QUEUE = 'unknown_queue'
+    CORPUS_UNREAD = 'corpus_unread'
+    UNREACHED = 'unreached'
+    ABSENT = 'absent'
+    AMBIGUOUS = 'ambiguous'
+
+
+@dataclass(frozen=True, slots=True)
+class RecordMiss:
+    """Why :func:`live_record` found no record to serve: its kind, and in words for the reader."""
+
+    kind: MissKind
+    reason: str
+
+
+def live_record(
+    corpus: EscalationCorpus, queue_id: str, escalation_id: str,
+) -> Escalation | RecordMiss:
+    """The full record of *escalation_id* at *queue_id*'s live-queue root, or why there is none.
+
+    Only root records are looked up, the population the /escalations rows come
+    from: the archive can hold several records under one re-filed id, and an
+    id is unique only within its queue.
+    """
+    try:
+        scan = corpus.scan(queue_id)
+    except KeyError:
+        return RecordMiss(MissKind.UNKNOWN_QUEUE, f'no escalation queue {queue_id!r}')
+    if not scan.reached:
+        return RecordMiss(
+            MissKind.UNREACHED, f'the queue directory {scan.queue.directory} was not reached',
+        )
+    found = [
+        record.escalation for record in scan.records
+        if record.location is Location.ROOT and record.escalation.id == escalation_id
+    ]
+    match found:
+        case [record]:
+            return record
+        case []:
+            return RecordMiss(
+                MissKind.ABSENT,
+                f'{escalation_id} is not in the live queue {scan.queue.label} '
+                '(resolved or archived since the list was served?)'
+            )
+        case _:
+            return RecordMiss(
+                MissKind.AMBIGUOUS,
+                f'{len(found)} records in the live queue {scan.queue.label} carry the id {escalation_id}'
+            )

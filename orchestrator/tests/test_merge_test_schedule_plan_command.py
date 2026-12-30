@@ -2,8 +2,9 @@
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import hashlib
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
@@ -13,10 +14,12 @@ from _merge_test_schedule_fixtures import SchedRepo
 from click.testing import CliRunner
 
 from orchestrator.cli import main
+from orchestrator.config import OrchestratorConfig
 from orchestrator.flake_ledger import ledger_db_path
 from orchestrator.merge_test_schedule.git_reads import GitCli
-from orchestrator.merge_test_schedule.model import FileClass, Mode, ModelFit, value
+from orchestrator.merge_test_schedule.model import PRICED_CLASSES, FileClass, Mode, ModelFit, value
 from orchestrator.merge_test_schedule.plan import is_rotation_turn
+from orchestrator.merge_test_schedule.plan_command import plan_report
 from orchestrator.merge_test_schedule.state import (
     ScheduleStore,
     advance_cursor,
@@ -60,8 +63,9 @@ async def _seed(store: ScheduleStore, repo: SchedRepo, tip: str) -> ModelFit:
         store, model_fit(fit_id=0, full_run_seconds=700.0, seconds={SLOW: 700.0}), source_counts={'file_runs': 0},
     )
     await record_verdict(
-        store, None, {'A': frozenset({SLOW, FAST, EDITED}), 'tests/repo_guards': frozenset({GUARD})},
-        tip_commit=repo.head(), run_key='r0', mode=Mode.LOG, now=datetime(2026, 12, 7, tzinfo=UTC),
+        store, GitCli(repo.root, 'main'), None,
+        {'A': frozenset({SLOW, FAST, EDITED}), 'tests/repo_guards': frozenset({GUARD})},
+        tip_commit=repo.head(), run_key='r0', mode=Mode.LOG, now=datetime(2026, 12, 7, tzinfo=UTC), config=CONFIG,
     )
     await cache_guard_flags(store, GitCli(repo.root, 'main'), tip)
     for _ in range(3):
@@ -82,6 +86,7 @@ class TestPlanCommand:
         assert result.exit_code == 0, result.output
         for shown in ('configured mode off', 'effective mode off', 'record-only', 'no_model_fit', 'every file runs'):
             assert shown in result.output, result.output
+        assert 'fit: no_model_fit (' in result.output, result.output
         assert not schedule_db_path(tmp_path).exists(), result.output
         assert not ledger_db_path(tmp_path).exists(), result.output
 
@@ -144,3 +149,51 @@ class TestPlanCommand:
         assert result.exit_code == 0, result.output
         assert 'tip_unresolved' in result.output, result.output
         assert 'every file runs' in result.output, result.output
+        assert 'fit: no_model_fit (' in result.output, result.output
+
+
+_NOW = datetime(2026, 12, 22, 10, 0, tzinfo=UTC)
+
+
+def _stored_fit(tmp_path: Path, **fields) -> ModelFit:
+    fit = dataclasses.replace(
+        model_fit(fit_id=0, full_run_seconds=700.0, seconds={SLOW: 600.0, FAST: 100.0}, fitted_at=_NOW - timedelta(hours=5)),
+        catches={cls: 2 if cls is FileClass.RECENT_RED else 0 for cls in PRICED_CLASSES},
+        **fields,
+    )
+    return asyncio.run(write_model_fit(ScheduleStore(schedule_db_path(tmp_path)), fit, {'file_runs': 0}))
+
+
+class TestFitLines:
+    def test_the_report_names_the_newest_fit_and_each_priced_hazard(self, tmp_path):
+        repo = SchedRepo.init(tmp_path, _FILES)
+        fit = _stored_fit(tmp_path)
+
+        lines = plan_report(OrchestratorConfig(project_root=tmp_path), repo.head(), _NOW)
+
+        report = '\n'.join(lines)
+        (fit_line,) = [line for line in lines if line.startswith(f'fit {fit.fit_id}, fitted ')]
+        assert '5.0 h old' in fit_line and 'full run 700.0 s' in fit_line and '2 files timed' in fit_line, report
+        assert any(line.startswith('flake rate: absent') for line in lines), report
+        assert 'hazard per file per request:' in lines, report
+        for cls in PRICED_CLASSES:
+            shown = f'{cls.value}: {fit.hazard[cls]:.2e} from {fit.catches[cls]} catches'
+            assert any(line.strip() == shown for line in lines), report
+        assert any(line.strip().endswith('from 2 catches') for line in lines if 'recent_red' in line), report
+
+    def test_a_fitted_flake_rate_counts_its_files(self, tmp_path):
+        repo = SchedRepo.init(tmp_path, _FILES)
+        _stored_fit(tmp_path, flake_rate={SLOW: 0.1, FAST: 0.0})
+
+        lines = plan_report(OrchestratorConfig(project_root=tmp_path), repo.head(), _NOW)
+
+        assert 'flake rate: 2 files, 1 above zero' in lines, lines
+
+    def test_an_unresolvable_tip_still_prints_the_fit_lines(self, tmp_path):
+        SchedRepo.init(tmp_path, _FILES)
+        fit = _stored_fit(tmp_path)
+
+        lines = plan_report(OrchestratorConfig(project_root=tmp_path), 'deadbeef', _NOW)
+
+        assert any(line.startswith(f'fit {fit.fit_id}, fitted ') for line in lines), lines
+        assert any('tip_unresolved' in line for line in lines), lines

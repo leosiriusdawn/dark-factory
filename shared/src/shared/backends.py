@@ -24,7 +24,7 @@ __all__ = [
 class Backend(StrEnum):
     CLAUDE = 'claude'  # the Claude Code CLI
     CODEX = 'codex'
-    GEMINI = 'gemini'
+    GEMINI = 'gemini'  # Google's Gemini models through the Antigravity CLI (agy)
     PI = 'pi'
     ZCODE = 'zcode'
     MIMO = 'mimo'

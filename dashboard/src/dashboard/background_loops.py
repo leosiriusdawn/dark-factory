@@ -13,23 +13,23 @@ from dashboard.config import DashboardConfig
 from dashboard.data.db import DbPool
 from dashboard.http_pool import reaper_loop
 from dashboard.loops import (
-    _burndown_loop,
-    _BurndownStore,
-    _metrics_loop,
-    _MetricsStore,
-    _quality_loop,
-    _QualityStore,
+    BurndownStore,
+    MetricsStore,
+    QualityStore,
+    burndown_loop,
+    metrics_loop,
+    quality_loop,
 )
 
-BurndownLoop = Callable[[_BurndownStore, DashboardConfig, httpx.AsyncClient], Coroutine[Any, Any, None]]
-QualityLoop = Callable[[_QualityStore, DashboardConfig], Coroutine[Any, Any, None]]
+BurndownLoop = Callable[[BurndownStore, DashboardConfig, httpx.AsyncClient], Coroutine[Any, Any, None]]
+QualityLoop = Callable[[QualityStore, DashboardConfig], Coroutine[Any, Any, None]]
 ReaperLoop = Callable[[httpx.AsyncClient], Coroutine[Any, Any, None]]
 
 
 class MetricsLoop(Protocol):
     def __call__(
         self,
-        store: _MetricsStore,
+        store: MetricsStore,
         app: FastAPI,
         /,
         *,
@@ -47,8 +47,8 @@ class BackgroundLoops:
 
 
 PRODUCTION_LOOPS = BackgroundLoops(
-    burndown=_burndown_loop,
-    metrics=_metrics_loop,
-    quality=_quality_loop,
+    burndown=burndown_loop,
+    metrics=metrics_loop,
+    quality=quality_loop,
     reaper=reaper_loop,
 )

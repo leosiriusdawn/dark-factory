@@ -55,6 +55,13 @@ def test_a_misplaced_key_names_its_real_home():
     assert 'git.spare_warm_lanes' in result.output
 
 
+@pytest.mark.parametrize('path', ['fairness.skip_threshold', 'fairness'])
+def test_the_retired_fairness_threshold_is_not_a_key(path):
+    """The skip-triggered automatic reservation and its knob are gone (task 12326)."""
+    result = _describe(path)
+    assert result.exit_code == 1, result.output
+
+
 @pytest.mark.parametrize(
     ('path', 'declared'),
     [('VERIFY_HOST_POLICY', 'verify_host_policy'), ('Git.main_branch', 'git.main_branch')],

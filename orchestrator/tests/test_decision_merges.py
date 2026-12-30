@@ -15,8 +15,7 @@ from pathlib import Path
 
 import pytest
 from _decision_fixtures import make_decision, two_queues
-
-from orchestrator import decision_registry as dr
+from shared.session import decisions as dr
 
 
 @pytest.mark.parametrize(

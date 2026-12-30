@@ -17,10 +17,10 @@ import pytest
 from _pending_tool_fixtures import _file
 from _resolve_issue_call import call_resolve_issue
 
-from escalation.models import Escalation
+from escalation.models import Escalation, Sentinel
 from escalation.queue import EscalationQueue
 from escalation.related_pending import related_pending
-from escalation.server import _AMENDMENT_TRUNCATION_ANCHOR_TASK_ID, create_server
+from escalation.server import create_server
 
 _ENTRY_KEYS = {'id', 'category', 'severity', 'level', 'same_task', 'shared_member'}
 
@@ -99,7 +99,7 @@ class TestRelatedPending:
 
     def test_records_under_one_synthetic_anchor_are_all_same_task_twins(self):
         """Documented breadth: a synthetic anchor is one task_id for every instance."""
-        anchor = _AMENDMENT_TRUNCATION_ANCHOR_TASK_ID
+        anchor = Sentinel.L2_AMENDMENT_TRUNCATION.value
         resolved = _esc('esc-a-1', task_id=anchor, severity='info', category='infra_issue')
         others = [
             _esc(f'esc-a-{i}', task_id=anchor, severity='info', category='infra_issue')

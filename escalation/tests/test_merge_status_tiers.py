@@ -24,6 +24,7 @@ from unittest.mock import AsyncMock, Mock
 
 import pytest
 from _merge_tool_calls import call_merge_cancel, call_merge_request, call_merge_status
+from _submit_callers import record_submit_callers
 from orchestrator.config import (
     GitConfig,
     OrchestratorConfig,
@@ -39,13 +40,13 @@ from orchestrator.merge_lane import (
     MergeOutcome,
     MergeRequest,
     OperatorMergeCancel,
-    QueuedBranch,
     WaiterRecord,
     enqueue_merge_request,
 )
 from orchestrator.merge_lane.queue_store import (
     MergeQueueStore,
 )
+from shared.branch_names import QueuedBranch
 from shared.merge_state import CANCEL_STATES, OUTCOME_STATES, MergeReason, MergeState
 
 from escalation import git_authority
@@ -1033,6 +1034,40 @@ class TestMergeCancelThroughTheLane:
         assert request.request_id in escalation.summary
         assert _TASK in escalation.summary
 
+    async def test_the_workflowless_cancel_l1_files_through_the_door(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Row 10: the L1's persisted fields are unchanged, and the filer writes it."""
+        _, current = _event_stores(tmp_path)
+        request = _lane_request(tmp_path)
+        server = await self._lane_holding(tmp_path, current, request)
+        callers = record_submit_callers(monkeypatch)
+
+        response = await call_merge_cancel(server, request_id=request.request_id)
+
+        assert response['cancelled'] is True
+        [escalation] = self._escalations(tmp_path)
+        assert escalation.task_id == _TASK
+        assert escalation.agent_role == 'escalation-server'
+        assert escalation.severity == 'blocking'
+        assert escalation.category == 'merge_cancelled_by_operator'
+        assert escalation.level == 1
+        assert escalation.status == 'pending'
+        assert escalation.filing_claimant_run_id is None
+        assert escalation.summary == (
+            f'Merge request {request.request_id} for task {_TASK} cancelled by an '
+            'operator (merge_cancel); no workflow awaited it and the branch '
+            'was not merged. A later workflow for this task may resubmit; '
+            'block the task to stop it'
+        )
+        assert escalation.detail == (
+            f'request_id={request.request_id} branch={request.branch.bare_id} task_id={_TASK}. The '
+            'request was submitted with no TaskWorkflow awaiting it (journal '
+            'recovery, the stranded-branch reaper, or an MCP merge_request '
+            'whose submitter is gone).'
+        )
+        assert callers == ['escalation.filing']
+
     async def test_an_attached_workflow_peer_receives_the_operator_cancel(
         self, tmp_path: Path,
     ) -> None:
@@ -1059,16 +1094,39 @@ class TestMergeCancelThroughTheLane:
         )
         assert self._escalations(tmp_path) == [], 'the attached workflow owns the cancel'
 
-    async def test_a_train_is_refused_with_its_code(self, tmp_path: Path) -> None:
-        _, current = _event_stores(tmp_path)
-        train = _lane_request(tmp_path, train=dict(
-            train_id='train-1',
+    def _train(self, tmp_path: Path, train_id: str, **flags: Any) -> MergeRequest:
+        return _lane_request(tmp_path, train=dict(
+            train_id=train_id,
             member_task_ids=['41', _TASK],
             tip_branch=QueuedBranch.parse(_BRANCH, 'task/'),
             tip_task_id=_TASK,
             status_check=AsyncMock(return_value={}),
             mark_member_done=AsyncMock(),
-        ))
+        ), **flags)
+
+    async def test_a_declared_train_is_cancelled_and_its_tip_workflow_owns_the_l1(
+        self, tmp_path: Path,
+    ) -> None:
+        """A declared train is built awaited_by_workflow, as its tip workflow
+        builds it (task 7309); that workflow files the L1, this server none."""
+        _, current = _event_stores(tmp_path)
+        train = self._train(tmp_path, 'train-1', awaited_by_workflow=True)
+        server = await self._lane_holding(tmp_path, current, train)
+
+        response = await call_merge_cancel(server, request_id=train.request_id)
+
+        assert response == {'cancelled': True, 'state': MergeState.abandoned, 'reason': None}
+        assert train.result.cancelled()
+        with pytest.raises(asyncio.CancelledError) as cancelled:
+            train.result.result()
+        assert OperatorMergeCancel.carried_by(cancelled.value) == (
+            OperatorMergeCancel(train.request_id)
+        )
+        assert self._escalations(tmp_path) == [], 'the tip workflow owns the cancel'
+
+    async def test_a_coalesce_train_is_refused_with_its_code(self, tmp_path: Path) -> None:
+        _, current = _event_stores(tmp_path)
+        train = self._train(tmp_path, 'coalesce-1')
         server = await self._lane_holding(tmp_path, current, train)
 
         response = await call_merge_cancel(server, request_id=train.request_id)
@@ -1076,6 +1134,6 @@ class TestMergeCancelThroughTheLane:
         assert response['cancelled'] is False
         assert response['state'] is MergeState.queued
         assert response['code'] == 'train_cancel_unsupported'
-        assert 'Block the member' in response['reason']
+        assert 'coalesce' in response['reason']
         assert not train.result.done()
         assert self._escalations(tmp_path) == []

@@ -25,7 +25,8 @@ import re
 from collections.abc import Iterable
 from typing import Any
 
-from shared.task_metadata import ExternalDep
+from shared.agent_identity import parse_agent_identity
+from shared.external_dep import ExternalDep
 
 from fused_memory.reconciliation.recon_prose_grammar import TERMINAL_OUTCOME_RE
 
@@ -184,7 +185,8 @@ def stale_gate_citation_error(
         details: The ``details`` text being written. Anything that is not a
             non-empty string is a no-op.
         agent_id: The resolved caller identity. Enforcement fires only for a
-            string starting with ``'recon-stage-'`` — the scoping lives inside
+            recon stage in either spelling
+            (``shared/agent_identity.py::AgentIdentity.is_recon_stage``) — the scoping lives inside
             the function (as in ``premise_lint_error``) so the predicate is
             safe to unit-test and safe to call from any boundary.
         live_dependencies: The dependency array the write LEAVES BEHIND — the
@@ -193,7 +195,7 @@ def stale_gate_citation_error(
             ``metadata`` write. Their ``external_deps`` task ids count as live
             gates alongside ``live_dependencies``.
     """
-    if not (isinstance(agent_id, str) and agent_id.startswith('recon-stage-')):
+    if not parse_agent_identity(agent_id).is_recon_stage:
         return None
     if not isinstance(details, str) or not details:
         return None

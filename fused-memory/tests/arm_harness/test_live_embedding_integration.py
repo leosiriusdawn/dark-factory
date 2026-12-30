@@ -95,7 +95,7 @@ def _base(mock_config: FusedMemoryConfig) -> FusedMemoryConfig:
 @contextlib.asynccontextmanager
 async def _index_builder(base: FusedMemoryConfig) -> AsyncIterator[Any]:
     backend = scratch_graphiti_backend(base)
-    await backend.initialize(skip_maintenance=True)
+    await backend.initialize()
     try:
         yield backend
     finally:

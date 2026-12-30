@@ -116,7 +116,7 @@ _PROSE_HOME = 'shared/src/shared/transcript_archive.py (module docstring)'
 # subagents) inside one function, and the function is the unit that carries the
 # reason.
 _LIVE_CONFIG_TREE_ALLOWLIST: dict[tuple[str, str], str] = {
-    ('shared/src/shared/cli_invoke.py', '_resolve_transcript_path'):
+    ('shared/src/shared/transcript.py', 'transcript_path'):
         'the CLI-facing locator for the CLI\'s OWN config tree '
         '(<config_dir>/projects/*/<sid>.jsonl) — a different store with a '
         'different layout, and the thing the archive is a copy OF.',

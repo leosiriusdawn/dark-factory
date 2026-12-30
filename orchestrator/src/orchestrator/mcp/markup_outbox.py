@@ -35,12 +35,15 @@ from collections import Counter
 from collections.abc import Awaitable, Callable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, TypeVar
+from typing import TYPE_CHECKING, Any, TypeVar
 
 from shared import safe_io
 from shared.mcp_markup_middleware import ResiduePreservation, SpooledResidue
 
 from orchestrator.mcp import markup_journal, markup_sink
+
+if TYPE_CHECKING:
+    from escalation.filing import EscalationFiler
 
 logger = logging.getLogger(__name__)
 
@@ -142,12 +145,24 @@ def _read_entry(dir_fd: int, name: str) -> OutboxEntry:
     return OutboxEntry.from_json(text)
 
 
+def has_outbox(root: Path) -> bool:
+    """Whether anything is at the outbox root *root* for a delivery to read.
+
+    Nothing creates the root ahead of time: the first spool creates it
+    (:func:`_spool`), so a task whose servers never spooled has none. One
+    ``lstat``. A symlink or a stray file there still counts, so the delivery
+    reaches it and refuses it with a log line (:func:`_open_records_dir`).
+    """
+    return os.path.lexists(root)
+
+
 def _spool(records_dir: Path, entry: OutboxEntry) -> SpooledResidue | markup_sink.RecordLost:
-    """Write *entry* atomically under *records_dir*.
+    """Write *entry* atomically under *records_dir*, creating the outbox if it is the first.
 
     Written durably through ``shared/src/shared/safe_io.py::atomic_write_text``,
     so a delivery never reads a partial entry. The name leads with the write
-    time, so the sorted names are the write order.
+    time, so the sorted names are the write order. :func:`has_outbox` relies
+    on this being what creates the outbox root.
     """
     name = f'{time.time_ns():020d}-{os.getpid()}-{uuid.uuid4().hex}{_ENTRY_SUFFIX}'
     final = (records_dir / name).absolute()
@@ -167,8 +182,8 @@ def outbox_escalation_sink(
 ) -> Callable[[dict[str, Any]], Awaitable[ResiduePreservation]]:
     """The escalation sink of a guard that cannot write the queue: it spools instead.
 
-    The record sink's shell is ``markup_sink``'s, so attribution, the eval-lane
-    gate and loss accounting are the direct sink's. Each record answers the
+    The record sink's shell is ``markup_sink``'s, so attribution and loss
+    accounting are the direct sink's. Each record answers the
     ``SpooledResidue`` naming its entry, so the caller is told where its
     payload is, or ``None`` when the outbox could not be written.
     """
@@ -201,7 +216,7 @@ def deliver_outbox(
     *,
     worktree: Path,
     resolve_root: Callable[[Path], Path | None] = markup_sink.resolve_project_root,
-    open_channel: Callable[[Path], tuple[Any, Any] | None] = markup_sink.open_escalation_channel,
+    open_channel: Callable[[Path], EscalationFiler | None] = markup_sink.open_escalation_channel,
 ) -> OutboxDelivery:
     """File every entry in *outbox* into the main checkout's queue. NEVER raises.
 
@@ -291,7 +306,7 @@ def _deliver_entries(
     spec: markup_sink.MarkupSinkSpec,
     worktree: Path,
     resolve_root: Callable[[Path], Path | None],
-    open_channel: Callable[[Path], tuple[Any, Any] | None],
+    open_channel: Callable[[Path], EscalationFiler | None],
 ) -> Iterator[_Settled]:
     """File the entries *names* in *dir_fd* in order, yielding each one that was settled.
 

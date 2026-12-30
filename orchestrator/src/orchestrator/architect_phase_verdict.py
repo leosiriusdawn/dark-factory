@@ -64,6 +64,34 @@ def clear_exit_reports(artifacts: TaskArtifacts, reports: Iterable[ExitReport]) 
         clear(artifacts)
 
 
+def discard_reports_written_since(
+    artifacts: TaskArtifacts, before: Mapping[ExitReport, Mapping],
+) -> dict[ExitReport, dict]:
+    """Remove the exit reports a run wrote since *before* was read, i.e. those of an untrusted run, and return them."""
+    written = {
+        report: payload for report, payload in read_exit_reports(artifacts).items()
+        if before.get(report) != payload
+    }
+    clear_exit_reports(artifacts, written)
+    return written
+
+
+_DISCARDED_REPORT_LIMIT = 500
+
+
+def discarded_reports_detail(reports: Mapping[ExitReport, Mapping]) -> str:
+    """A block-detail suffix quoting each discarded report, each line clipped; empty when *reports* is."""
+    if not reports:
+        return ''
+    lines = [_truncated(_report_line(report, payload), _DISCARDED_REPORT_LIMIT) for report, payload in reports.items()]
+    return '\n'.join(['', 'Exit report(s) written by this timed-out run, discarded as untrusted:', *lines])
+
+
+def _report_line(report: ExitReport, payload: Mapping) -> str:
+    """One exit report quoted on one line: its kind, then its payload as JSON."""
+    return f'{report.value}: {json.dumps(dict(payload), ensure_ascii=False, default=str)}'
+
+
 @dataclass(frozen=True)
 class PlanExitConflict:
     """One architect phase both confirmed a plan and wrote exit reports: two verdicts that need a ruling."""
@@ -85,10 +113,7 @@ class PlanExitConflict:
             f'(_finalized_at {self.plan.lifecycle.confirmed_at}) and also wrote '
             f'{len(self.reports)} exit report(s).'
         )
-        report_lines = [
-            f'{report.value}: {json.dumps(dict(payload), ensure_ascii=False, default=str)}'
-            for report, payload in self.reports.items()
-        ]
+        report_lines = [_report_line(report, payload) for report, payload in self.reports.items()]
         step_lines = [
             f"{step.get('id')}: {' '.join(str(step.get('description', '')).split())}" for step in self.plan.steps
         ]

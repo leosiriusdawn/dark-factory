@@ -27,9 +27,11 @@ from typing import Any, ClassVar, Self, TypeGuard, get_args
 from fused_memory.utils.canonical_labels import Referent
 from fused_memory.utils.referent_resolution import (
     REFERENT_SOURCES,
+    DeclaredLink,
     ReferentResolution,
     ReferentSet,
     ReferentSource,
+    Relation,
 )
 from fused_memory.utils.validation import _safe_repr
 
@@ -145,11 +147,12 @@ class WriteEnvelope:
         )
 
 
+def _referent_scalar(r: Referent) -> dict[str, str]:
+    return {'kind': r.kind, 'project_id': r.project_id, 'number': r.number}
+
+
 def _referent_scalars(referents: ReferentSet) -> list[dict[str, str]]:
-    return [
-        {'kind': r.kind, 'project_id': r.project_id, 'number': r.number}
-        for r in referents
-    ]
+    return [_referent_scalar(r) for r in referents]
 
 
 #: The "no such key" answer for the ``'ambiguous'`` lookup, distinct from a
@@ -231,7 +234,7 @@ def _is_referent_source(value: object) -> TypeGuard[ReferentSource]:
 
 
 class _UnreadableReferents(Exception):
-    """Why a present referent blob cannot be read; :meth:`DecodedReferents.from_wire` degrades on it."""
+    """Why a present referent or declared-link blob cannot be read; its decoder degrades on it."""
 
 
 def _decode_referent_list(key: str, raw: object) -> ReferentSet:
@@ -265,6 +268,56 @@ def _decode_referent_list(key: str, raw: object) -> ReferentSet:
 
 
 NO_REFERENTS = DecodedReferents((), 'none', None)
+
+#: The wire key of a Graphiti write's declared task links, kept apart from
+#: ``'referents'`` so an unreadable link list never costs the referent set.
+_DECLARED_LINKS_KEY = 'declared_links'
+
+
+def _declared_links_wire(links: tuple[DeclaredLink, ...]) -> list[dict[str, str | None]]:
+    return [
+        {
+            **_referent_scalar(link.referent),
+            'relation': link.relation.value if link.relation is not None else None,
+        }
+        for link in links
+    ]
+
+
+def _decode_declared_links(raw: object) -> tuple[DeclaredLink, ...]:
+    """A declared-link list; an absent key, or any unreadable part of a present one, is ``()``.
+
+    Never raises, so a corrupt link field cannot dead-letter a memory, and
+    never returns part of a list. An unreadable list logs a WARNING; an absent
+    key is a legacy row and does not.
+    """
+    if raw is _ABSENT:
+        return ()
+    try:
+        if not isinstance(raw, list):
+            raise _UnreadableReferents(f'expected a list, got {type(raw).__name__}')
+        referents = _decode_referent_list(_DECLARED_LINKS_KEY, raw)
+        return tuple(
+            DeclaredLink(referent, _decode_relation(entry))
+            for referent, entry in zip(referents, raw, strict=True)
+        )
+    except _UnreadableReferents as exc:
+        logger.warning(
+            "Unreadable %r payload key (%s); treating the write as declaring no "
+            'task links. Blob: %s',
+            _DECLARED_LINKS_KEY, exc, _safe_repr(raw),
+        )
+        return ()
+
+
+def _decode_relation(entry: Mapping[str, Any]) -> Relation | None:
+    raw = entry.get('relation')
+    if raw is None:
+        return None
+    try:
+        return Relation(raw)
+    except ValueError as e:
+        raise _UnreadableReferents(f'relation {_safe_repr(raw)} is not a relation word') from e
 
 
 def _decode_reference_time(raw: object) -> datetime | None:
@@ -301,6 +354,7 @@ def _graphiti_fields(
         'envelope': WriteEnvelope.from_wire(body, group_id=group_id, project_id_default=group_id),
         'content': _required_str(body, 'content'),
         'referents': DecodedReferents.from_wire(body.get('referents')),
+        'declared_links': _decode_declared_links(body.get(_DECLARED_LINKS_KEY, _ABSENT)),
         **_present_strs(body, 'name', 'source', 'source_description'),
         **_present_flag(body, 'unverified_claim'),
     }
@@ -320,6 +374,7 @@ class QueuedEpisodeWrite:
     unverified_claim: bool = False
     reference_time: datetime | None = None
     referents: DecodedReferents = NO_REFERENTS
+    declared_links: tuple[DeclaredLink, ...] = ()
 
     @property
     def written_text(self) -> str:
@@ -338,6 +393,7 @@ class QueuedEpisodeWrite:
                 self.reference_time.isoformat() if self.reference_time is not None else None
             ),
             'referents': self.referents.to_wire(),
+            _DECLARED_LINKS_KEY: _declared_links_wire(self.declared_links),
         })
 
     @classmethod
@@ -364,6 +420,7 @@ class QueuedGraphitiMemoryWrite:
     source_description: str = ''
     memory_category: str | None = None
     referents: DecodedReferents = NO_REFERENTS
+    declared_links: tuple[DeclaredLink, ...] = ()
     unverified_claim: bool = False
 
     @property
@@ -378,6 +435,7 @@ class QueuedGraphitiMemoryWrite:
             'source_description': self.source_description,
             'memory_category': self.memory_category,
             'referents': self.referents.to_wire(),
+            _DECLARED_LINKS_KEY: _declared_links_wire(self.declared_links),
             'unverified_claim': self.unverified_claim,
         })
 

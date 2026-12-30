@@ -18,7 +18,7 @@ from orchestrator.artifacts import TaskArtifacts
 from orchestrator.review_payload import ReviewPayload, ReviewPayloadError, normalize_review
 
 from .elo import PAIRWISE_RESULT
-from .judge import _strip_metadata, parse_confidence, parse_winner
+from .judge import parse_confidence, parse_winner, strip_metadata
 from .measurement import (
     MeasurementStage,
     Unmeasured,
@@ -358,8 +358,8 @@ def _build_assessor_prompt(
     ma = result_a.metrics
     mb = result_b.metrics
 
-    diff_a_display = _strip_metadata(diff_a) if diff_a else '(no diff available)'
-    diff_b_display = _strip_metadata(diff_b) if diff_b else '(no diff available)'
+    diff_a_display = strip_metadata(diff_a) if diff_a else '(no diff available)'
+    diff_b_display = strip_metadata(diff_b) if diff_b else '(no diff available)'
 
     # Truncate very large diffs to avoid blowing context
     max_diff_chars = 30_000

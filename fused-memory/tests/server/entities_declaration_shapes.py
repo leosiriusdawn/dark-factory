@@ -28,4 +28,13 @@ MALFORMED_SHAPES = (
     pytest.param([[1]], id='a-list-of-non-dicts'),
     pytest.param({'kind': 'task', 'id': 3127}, id='an-unwrapped-single-dict'),
     *(pytest.param(value, id=f'falsy-{label}') for label, value in FALSY_NON_LIST_SHAPES),
+    pytest.param([{'id': 3127, 'relation': 'depends'}], id='unknown-relation-word'),
+    pytest.param(
+        [{'id': 3127, 'relation': 'blocker'}, {'id': 3127, 'relation': 'fix'}],
+        id='two-relation-words-one-task',
+    ),
+    pytest.param([{'kind': 'file', 'path': '/etc/x'}], id='absolute-path'),
+    pytest.param([{'kind': 'file', 'path': '../x'}], id='dotdot-path'),
+    pytest.param([{'kind': 'file', 'path': f'f{n}.py'} for n in range(11)], id='eleven-file-entries'),
+    pytest.param([{'kind': 'file', 'path': 'a.py', 'id': 3127}], id='file-entry-with-an-id'),
 )

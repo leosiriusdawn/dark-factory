@@ -1,15 +1,12 @@
-"""Tests for scripts/_task_db_scan.py — the shared plumbing extracted out of
-the four READ-ONLY tasks.db sweep scripts (tasks 3336 and 3616, following task
-3286's "~134 identical lines" finding).
+"""Tests for scripts/_task_db_scan.py — the shared plumbing of the READ-ONLY
+tasks.db sweep scripts (tasks 3336 and 3616, following task 3286's "~134
+identical lines" finding).
 
-Tier 1 (discovery: tasks_db_path / runs_db_path / decode_metadata /
-resolve_project_roots / discover_project_roots / discover_db_paths) is adopted
-by ALL FOUR sweep scripts — except decode_metadata, which is Tier 1 by SHAPE
-(pure, no per-script semantics) rather than by adoption count, and is used only
-by the two AUDIT scripts (task 4782). Tier 2 (leak-scanner CLI plumbing) is
-adopted by the two LEAK SCANNERS only; Tier 3 (audit-script CLI plumbing:
-run_audit_cli / sweep_project_roots / the AUDIT_EXIT_* codes / format_kv_line /
-format_coverage_block) by the two AUDIT scripts only. The split is
+Tier 1 is discovery: tasks_db_path / runs_db_path / decode_metadata /
+resolve_project_roots / discover_project_roots / discover_db_paths. Tier 2 is
+the leak-scanner CLI plumbing (run_scan_cli / sweep_databases / ScanExit).
+Tier 3 is the audit-script CLI plumbing (run_audit_cli / sweep_project_roots /
+AuditExit / format_kv_line / format_coverage_block). The Tier-2/Tier-3 split is
 load-bearing rather than cosmetic: Tier 2 sweeps db PATHS and accumulates
 MATCHES, Tier 3 sweeps project ROOTS and collects exactly one audit per root,
 which is why their exit-3 gates are spelled differently (see
@@ -19,13 +16,13 @@ Tier-2 sibling).
 connect_ro's own contract is pinned in shared/tests/test_tasks_db_readonly.py;
 this file keeps only the sweep tiers' handling of its refusal.
 
-Both audit scripts keep their own format_report/format_json/_build_parser,
-whose --min-fidelity filter, --project-id handling, object-shaped JSON, epilog
-wording and COVERAGE caveat/labels are genuinely different behaviour rather
-than duplication. Exit 3 is NOT one of those differences: task 3474 gave
-run_scan_cli the same "nothing was scanned, so this is not a clean run"
-semantics (see test_run_scan_cli_exits_3_when_every_db_is_unreadable below), so
-that exit code is shared by every tier rather than a differentiator.
+Each audit script keeps its own format_report/format_json/_build_parser, whose
+filters, JSON shape, epilog note and COVERAGE caveat/labels are genuinely
+different behaviour rather than duplication. Exit 3 is NOT one of those
+differences: task 3474 gave run_scan_cli the same "nothing was scanned, so
+this is not a clean run" semantics (see
+test_run_scan_cli_exits_3_when_every_db_is_unreadable below), so that exit
+code is shared by every tier rather than a differentiator.
 
 The precedence cases below are the consolidated single home for assertions
 that previously lived duplicated across test_scan_task_toolcall_leaks.py,
@@ -65,14 +62,16 @@ from pathlib import Path
 from typing import NamedTuple
 
 import pytest
+from _exit_table import never_clean, render_exit_table
 from _task_db_scan import (
-    AUDIT_EXIT_FINDINGS,
-    AUDIT_EXIT_NO_ROOT,
-    AUDIT_EXIT_NOTHING_AUDITED,
-    AUDIT_EXIT_OK,
     NO_DB_RESOLVED_MESSAGE,
     NO_PROJECT_ROOT_RESOLVED_MESSAGE,
+    SCAN_EXIT_CODE_EPILOG,
+    SCAN_EXIT_MEANINGS,
+    AuditExit,
+    ScanExit,
     add_db_discovery_args,
+    audit_exit_meanings,
     decode_metadata,
     discover_db_paths,
     discover_or_report_no_default_root,
@@ -371,10 +370,11 @@ def test_decode_metadata_accepts_bytes():
 
 
 # ---------------------------------------------------------------------------
-# Tier 2 — leak-scanner CLI plumbing (the two leak scanners only).
+# Tier 2 — leak-scanner CLI plumbing.
 #
-# audit_wiped_metadata_files.py deliberately does NOT adopt this tier; see the
-# module docstring of scripts/_task_db_scan.py for why.
+# Sweeps db PATHS into MATCHES. The audit scripts sweep ROOTS into one audit
+# each, so they use Tier 3 instead; see the Tier 2 section comment in
+# scripts/_task_db_scan.py.
 # ---------------------------------------------------------------------------
 
 class _Match(NamedTuple):
@@ -550,7 +550,7 @@ def test_sweep_databases_does_not_swallow_non_sqlite_errors():
     raise AssertionError("a non-sqlite3 error must propagate, not be skipped")
 
 
-# --- run_scan_cli(argv, parser=, scan_fn=, render=) -> int ------------------
+# --- run_scan_cli(argv, parser=, scan_fn=, render=) -> ScanExit -------------
 
 def _cli(argv, scan_fn, render=lambda matches, args: f"rendered:{len(matches)}"):
     parser = argparse.ArgumentParser()
@@ -561,7 +561,9 @@ def _cli(argv, scan_fn, render=lambda matches, args: f"rendered:{len(matches)}")
 def test_run_scan_cli_exits_2_when_nothing_resolves(tmp_path, capsys):
     missing = tmp_path / "nope.db"
 
-    assert _cli(["--db", str(missing)], lambda db_path: []) == 2
+    exit_code = _cli(["--db", str(missing)], lambda db_path: [])
+    assert exit_code == 2
+    assert exit_code is ScanExit.NO_DB
     assert NO_DB_RESOLVED_MESSAGE in capsys.readouterr().err
 
 
@@ -569,7 +571,9 @@ def test_run_scan_cli_exits_0_when_the_scan_finds_nothing(tmp_path, capsys):
     db = tmp_path / "a.db"
     db.write_text("")
 
-    assert _cli(["--db", str(db)], lambda db_path: []) == 0
+    exit_code = _cli(["--db", str(db)], lambda db_path: [])
+    assert exit_code == 0
+    assert exit_code is ScanExit.CLEAN
     assert capsys.readouterr().out.strip() == "rendered:0"
 
 
@@ -577,7 +581,9 @@ def test_run_scan_cli_exits_1_when_the_scan_finds_a_match(tmp_path, capsys):
     db = tmp_path / "a.db"
     db.write_text("")
 
-    assert _cli(["--db", str(db)], lambda db_path: [_match(db_path=db_path)]) == 1
+    exit_code = _cli(["--db", str(db)], lambda db_path: [_match(db_path=db_path)])
+    assert exit_code == 1
+    assert exit_code is ScanExit.MATCHES
     assert capsys.readouterr().out.strip() == "rendered:1"
 
 
@@ -599,7 +605,9 @@ def test_run_scan_cli_exits_3_when_every_db_is_unreadable(tmp_path, capsys):
     def scan(db_path):
         raise sqlite3.Error("file is not a database")
 
-    assert _cli(["--db", str(db)], scan) == 3
+    exit_code = _cli(["--db", str(db)], scan)
+    assert exit_code == 3
+    assert exit_code is ScanExit.NOTHING_SCANNED
 
     captured = capsys.readouterr()
     # The report is still printed, so stdout alone STILL reads clean — it is
@@ -623,6 +631,7 @@ def test_run_scan_cli_exits_3_when_connect_ro_refuses_every_real_stub(tmp_path, 
     exit_code = _cli(["--db", str(stub_a), "--db", str(stub_b)], _scan_through_connect_ro)
 
     assert exit_code == 3
+    assert exit_code is ScanExit.NOTHING_SCANNED
     err = capsys.readouterr().err
     assert str(TaskDbUnreadable(stub_a.resolve(), TaskDbProblem.EMPTY_STUB)) in err
     assert "NOTHING was scanned" in err
@@ -688,36 +697,57 @@ def test_run_scan_cli_prints_exactly_the_render_output(tmp_path, capsys):
 # audits` here while Tier 2 must count (see run_scan_cli's comment).
 # ---------------------------------------------------------------------------
 
-# --- AUDIT_EXIT_* constants ------------------------------------------------
+# --- AuditExit / ScanExit -----------------------------------------------
 #
-# Numerically frozen in lockstep with repair_wiped_metadata_files.py's EXIT_*
-# ladder; guard: tests/scripts/test_repair_wiped_metadata_files.py::
+# AuditExit is numerically frozen in lockstep with repair_wiped_metadata_files.py's
+# RepairExit; guard: tests/scripts/test_repair_wiped_metadata_files.py::
 # test_exit_codes_stay_in_lockstep_with_the_shared_audit_ladder (task 3817,
-# rationale in _task_db_scan.py's module docstring).
+# rationale in its record, plans/review-all-s25-scripts-instruments-prd.md D12).
 
-def test_audit_exit_constants_carry_the_documented_values():
-    assert AUDIT_EXIT_OK == 0
-    assert AUDIT_EXIT_FINDINGS == 1
-    assert AUDIT_EXIT_NO_ROOT == 2
-    assert AUDIT_EXIT_NOTHING_AUDITED == 3
+def test_scan_exit_values_and_names_are_the_frozen_contract():
+    """These numbers are the operator/cron contract; a renumber breaks consumers."""
+    assert [m.value for m in ScanExit] == [0, 1, 2, 3]
+    assert [m.name for m in ScanExit] == ["CLEAN", "MATCHES", "NO_DB", "NOTHING_SCANNED"]
 
 
-def test_audit_exit_constants_are_pairwise_distinct():
-    """3 must never collapse into 0.
+def test_audit_exit_values_and_names_are_the_frozen_contract():
+    """3 must never collapse into 0: each member denotes EXACTLY ONE outcome.
 
-    Each constant denotes EXACTLY ONE outcome. Folding "audited nothing at all"
-    into "audited everything, found nothing" is the silent fail-soft that
-    docs/legibility/design-invariants.md's no-silent-fail-soft rule forbids, and
-    a careless renumbering is exactly how it would come back.
+    The enum is @unique, so a careless renumber that duplicated a value would
+    fail at import; this pin catches a renumber that stays distinct.
     """
-    codes = [
-        AUDIT_EXIT_OK,
-        AUDIT_EXIT_FINDINGS,
-        AUDIT_EXIT_NO_ROOT,
-        AUDIT_EXIT_NOTHING_AUDITED,
-    ]
+    assert [m.value for m in AuditExit] == [0, 1, 2, 3]
+    assert [m.name for m in AuditExit] == ["OK", "FINDINGS", "NO_ROOT", "NOTHING_AUDITED"]
 
-    assert len(set(codes)) == len(codes)
+
+def test_scan_exit_meanings_cover_every_member_and_render_the_epilog():
+    assert set(SCAN_EXIT_MEANINGS) == set(ScanExit)
+    assert render_exit_table(SCAN_EXIT_MEANINGS) == SCAN_EXIT_CODE_EPILOG
+
+
+def test_scan_exit_meanings_is_read_only():
+    assert not hasattr(SCAN_EXIT_MEANINGS, "__setitem__")
+
+
+def test_each_tier_s_exit_3_sentence_carries_the_never_clean_clause():
+    assert never_clean(ScanExit.NOTHING_SCANNED) in SCAN_EXIT_MEANINGS[ScanExit.NOTHING_SCANNED]
+    meanings = audit_exit_meanings(ok="o", findings="f")
+    assert never_clean(AuditExit.NOTHING_AUDITED) in meanings[AuditExit.NOTHING_AUDITED]
+
+
+def test_audit_exit_meanings_takes_ok_and_findings_verbatim_and_owns_the_rest():
+    first = audit_exit_meanings(ok="o", findings="f")
+    second = audit_exit_meanings(ok="other ok", findings="other findings")
+
+    assert set(first) == set(AuditExit)
+    assert first[AuditExit.OK] == "o"
+    assert first[AuditExit.FINDINGS] == "f"
+    for member in (AuditExit.NO_ROOT, AuditExit.NOTHING_AUDITED):
+        assert first[member] == second[member]
+
+
+def test_audit_exit_meanings_returns_a_read_only_mapping():
+    assert not hasattr(audit_exit_meanings(ok="o", findings="f"), "__setitem__")
 
 
 # --- sweep_project_roots(roots, audit_fn) -> (audits, unreadable) ----------
@@ -850,7 +880,9 @@ def test_run_audit_cli_exits_2_when_no_root_resolves(tmp_path, capsys):
     """
     missing = tmp_path / "nope"
 
-    assert _audit_cli(["--project-root", str(missing)], lambda root, args: "a") == 2
+    exit_code = _audit_cli(["--project-root", str(missing)], lambda root, args: "a")
+    assert exit_code == 2
+    assert exit_code is AuditExit.NO_ROOT
 
     captured = capsys.readouterr()
     assert NO_PROJECT_ROOT_RESOLVED_MESSAGE in captured.err
@@ -868,6 +900,7 @@ def test_run_audit_cli_exits_0_when_nothing_is_dirty(project_root_with_tasks_db,
     )
 
     assert exit_code == 0
+    assert exit_code is AuditExit.OK
     assert capsys.readouterr().out.strip() == "rendered:1"
 
 
@@ -882,6 +915,7 @@ def test_run_audit_cli_exits_1_when_is_dirty_fires(project_root_with_tasks_db, t
     )
 
     assert exit_code == 1
+    assert exit_code is AuditExit.FINDINGS
 
 
 def test_run_audit_cli_exits_3_when_every_root_is_unreadable(
@@ -897,7 +931,9 @@ def test_run_audit_cli_exits_3_when_every_root_is_unreadable(
     root = tmp_path / "proj"
     project_root_with_tasks_db(root)
 
-    assert _audit_cli(["--project-root", str(root)], _unreadable) == 3
+    exit_code = _audit_cli(["--project-root", str(root)], _unreadable)
+    assert exit_code == 3
+    assert exit_code is AuditExit.NOTHING_AUDITED
 
     captured = capsys.readouterr()
     assert captured.out.strip() == "rendered:0"
@@ -921,7 +957,7 @@ def test_run_audit_cli_exits_3_when_connect_ro_refuses_every_real_stub(
         ["--project-root", str(root_a), "--project-root", str(root_b)], audit
     )
 
-    assert exit_code == AUDIT_EXIT_NOTHING_AUDITED
+    assert exit_code is AuditExit.NOTHING_AUDITED
     err = capsys.readouterr().err
     assert str(TaskDbUnreadable(stub_a.resolve(), TaskDbProblem.EMPTY_STUB)) in err
 

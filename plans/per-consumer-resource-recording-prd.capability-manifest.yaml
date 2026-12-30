@@ -111,7 +111,7 @@ tasks:
         binding: "producer:task-1 upstream"
         verdict: PASS
       - name: "hold-events-carry-own-cgroup"
-        binding: "`grep:orchestrator/src/orchestrator/scheduler.py::Scheduler._note_heavy_deferral` `grep:orchestrator/src/orchestrator/event_store.py::EventType` wired: _note_heavy_deferral emits dispatch_deferred with the whole pressure sample, own_cgroup included"
+        binding: "`grep:orchestrator/src/orchestrator/scheduler.py::Scheduler._note_heavy_deferral` `grep:shared/src/shared/run_events.py::EventType` wired: _note_heavy_deferral emits dispatch_deferred with the whole pressure sample, own_cgroup included"
         verdict: PASS
       - name: "project-id-from-the-root"
         binding: "`grep:orchestrator/src/orchestrator/config.py::OrchestratorConfig._derive_fused_memory_project_id` `grep:orchestrator/src/orchestrator/config.py::load_config` wired: the config derives the project id through shared.project_id.project_id_for_root"
@@ -238,7 +238,7 @@ tasks:
         binding: "`grep:orchestrator/src/orchestrator/verify_runner.py::_task_pass_summary_payload`; `grep:orchestrator/src/orchestrator/verify_runner.py::_merge_pass_summary_payload`; `grep:orchestrator/src/orchestrator/verify_runner.py::RemoteRunner._archive_failure_streams`"
         verdict: PASS
       - name: "event-registry-and-local-emit-precedent"
-        binding: "`grep:orchestrator/src/orchestrator/event_store.py::EventType` `grep:orchestrator/src/orchestrator/verify.py::_recorded_admission_plan` `grep:orchestrator/src/orchestrator/task_verify_dispatch.py` wired: EventType is the registry; _recorded_admission_plan is the local emit point beside the admission-plan event; remote dispatch is in task_verify_dispatch"
+        binding: "`grep:shared/src/shared/run_events.py::EventType` `grep:orchestrator/src/orchestrator/verify.py::_recorded_admission_plan` `grep:orchestrator/src/orchestrator/task_verify_dispatch.py` wired: EventType is the registry; _recorded_admission_plan is the local emit point beside the admission-plan event; remote dispatch is in task_verify_dispatch"
         verdict: PASS
       - name: "event-type-registered"
         binding: "built here; verify_command_resources in the EventType registry; absent on main"

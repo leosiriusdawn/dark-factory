@@ -8,7 +8,11 @@ follow by hand (see e.g. ``set_task_status`` and ``search_tasks``):
         raise
     except Exception as e:
         logger.exception(f'{op} error: {e}')
-        return {'error': str(e), 'error_type': type(e).__name__}
+        return error_envelope(e)
+
+``error_envelope`` (``shared/src/shared/mcp_envelope.py::error_envelope``)
+answers the exception's declared ``McpErrorType`` code, or its class name when
+it declares none.
 
 ``_install_safe_tool_wrapper`` (fused_memory.server.main) remains as a
 central defence-in-depth backstop beneath this decorator; this module does
@@ -35,6 +39,8 @@ import functools
 import logging
 from collections.abc import Awaitable, Callable
 from typing import Any
+
+from shared.mcp_envelope import error_envelope
 
 from fused_memory.backends.identity_lock import IdentityLockBusy
 from fused_memory.backends.task_backend_errors import is_invalid_task_id
@@ -68,8 +74,7 @@ def mcp_tool_errors(
                 logger.warning(f'{op} refused: {e}')
                 return {
                     'status': 'refused',
-                    'error': str(e),
-                    'error_type': type(e).__name__,
+                    **error_envelope(e),
                     'group_id': e.group_id,
                     'waited_s': e.waited_s,
                     'holder_pid': e.holder_pid,
@@ -94,7 +99,7 @@ def mcp_tool_errors(
                     logger.warning(f'{op} rejected a malformed task id: {e}')
                 else:
                     logger.exception(f'{op} error: {e}')
-                return {'error': str(e), 'error_type': type(e).__name__}
+                return error_envelope(e)
 
         # Set after functools.wraps: update_wrapper copies fn.__dict__ onto
         # wrapper, which would otherwise clobber this marker. pyright types

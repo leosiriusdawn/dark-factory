@@ -20,6 +20,7 @@ import logging
 import math
 import os
 import sys
+import threading
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
@@ -28,6 +29,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from _fake_task_store import additive_union
 from _git_fixtures import RepoSeed, seed_repo
 from _lane_episode_fakes import Clock
 from _orch_helpers import (
@@ -153,7 +155,8 @@ class Run:
     """One scripted sub-run of the stub: what it prints, reports in junit, and how it ends.
 
     ``exit`` defaults to 1 when any test failed or errored, else 0; ``signal`` kills
-    the stub with that signal after its output is flushed.
+    the stub with that signal after its output is flushed.  ``writes`` maps a path
+    relative to the stub's cwd to the text it writes there before printing anything.
     """
 
     failed: Mapping[str, str] = field(default_factory=dict)
@@ -165,6 +168,7 @@ class Run:
     complete: bool = True
     exit: int | None = None
     signal: int | None = None
+    writes: Mapping[str, str] = field(default_factory=dict)
 
     def to_json(self) -> dict[str, Any]:
         red = bool(self.failed or self.errors)
@@ -178,6 +182,7 @@ class Run:
             'complete': self.complete,
             'exit': int(red) if self.exit is None else self.exit,
             'signal': None if self.signal is None else int(self.signal),
+            'writes': dict(self.writes),
         }
 
 
@@ -197,7 +202,7 @@ RUNS = Path(CTL, 'runs.json')
 INVOCATIONS = Path(CTL, 'invocations.jsonl')
 GREEN = {
     'failed': [], 'errors': [], 'passed': [], 'skipped': [], 'printed': [],
-    'junit': True, 'complete': True, 'exit': 0, 'signal': None,
+    'junit': True, 'complete': True, 'exit': 0, 'signal': None, 'writes': {},
 }
 
 
@@ -261,6 +266,10 @@ def main():
     with INVOCATIONS.open('a') as log:
         log.write(json.dumps({'program': Path(sys.argv[0]).name, 'argv': argv, 'cwd': os.getcwd()}) + '\n')
     run = pop_run()
+    for relative, text in run['writes'].items():
+        written = Path(relative)
+        written.parent.mkdir(parents=True, exist_ok=True)
+        written.write_text(text)
     for line in run['printed']:
         print(line)
     for node, line in run['failed']:
@@ -593,6 +602,8 @@ class FakeTaskStore:
                 return {'statuses': {i: self.tasks[i]['status'] for i in map(str, arguments['ids']) if i in self.tasks}}
             case 'find_tasks_by_metadata':
                 return self.found(arguments)
+            case 'update_task':
+                return self.updated(arguments)
             case 'commit_planning':
                 return self.committed(str(arguments['task_ids']).split(','), arguments['target_status'])
             case _:
@@ -630,20 +641,41 @@ class FakeTaskStore:
         return {'data': copy.deepcopy(self.tasks[task_id])}
 
     def found(self, arguments: Mapping[str, Any]) -> dict[str, Any]:
-        statuses = arguments.get('statuses')
+        """A ``value`` matches by equality or membership; no ``value`` is a presence lookup."""
+        statuses, key = arguments.get('statuses'), arguments['key']
         matches = [
             task for task in self.tasks.values()
             if (statuses is None or task['status'] in statuses)
-            and metadata_holds(task['metadata'].get(arguments['key']), arguments.get('value'))
+            and key in task['metadata']
+            and ('value' not in arguments or metadata_holds(task['metadata'][key], arguments['value']))
         ]
         offset, limit = arguments.get('offset', 0), arguments.get('limit', 100)
         page = matches[offset:offset + limit]
         return {
-            'results': [{'task_id': int(task['id']), 'status': task['status']} for task in page],
+            'results': [self._row(task, key, bool(arguments.get('include_value'))) for task in page],
             'pagination': {
                 'offset': offset, 'limit': limit, 'returned': len(page), 'has_more': offset + len(page) < len(matches),
             },
         }
+
+    @staticmethod
+    def _row(task: Mapping[str, Any], key: str, include_value: bool) -> dict[str, Any]:
+        row: dict[str, Any] = {'task_id': int(task['id']), 'status': task['status']}
+        if include_value:
+            row['matched_value'] = copy.deepcopy(task['metadata'][key])
+        return row
+
+    def updated(self, arguments: Mapping[str, Any]) -> dict[str, Any]:
+        """A metadata write: ``additive`` unions (the stored scalar wins), ``merge`` is shallow."""
+        task = self.tasks.get(str(arguments['id']))
+        if task is None:
+            return {'error': f'Task {arguments["id"]} not found', 'error_type': 'TaskNotFoundError'}
+        incoming = copy.deepcopy(arguments['metadata'])
+        stored = task['metadata']
+        task['metadata'] = (
+            additive_union(stored, incoming) if arguments['metadata_mode'] == 'additive' else {**stored, **incoming}
+        )
+        return {'success': True, 'task_id': task['id']}
 
     def committed(self, task_ids: Sequence[str], target_status: str) -> dict[str, Any]:
         for task_id in task_ids:
@@ -750,6 +782,37 @@ class ScriptedPressure:
         return HostStallSnapshot(at_secs=self._at_secs, cpu_some_us=self._cpu_some_us, io_some_us=0)
 
 
+@contextlib.contextmanager
+def stall_episode_saves() -> Iterator[asyncio.Event]:
+    """Inside, an episode save stalls on its executor thread until the context exits, then raises ``OSError``.
+
+    Enter it on the loop's thread.  The yielded event is set, through the loop, when a save
+    is attempted.  A drive held until then stops the worker with that save still in flight,
+    as a restart would.  A save made on the loop's own thread would freeze the loop, so it
+    raises ``AssertionError`` at once instead.
+    """
+    attempted = asyncio.Event()
+    loop = asyncio.get_running_loop()
+    loop_thread = threading.get_ident()
+    released = threading.Event()
+
+    def stalled_save(store: EpisodeStore, record: CommandRecord) -> None:
+        if threading.get_ident() == loop_thread:
+            raise AssertionError(
+                'stall_episode_saves: a save on the loop thread would deadlock the loop; saves must run off-loop',
+            )
+        loop.call_soon_threadsafe(attempted.set)
+        released.wait()
+        raise OSError(f'the test refuses to save the episodes of {record.command}')
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(EpisodeStore, 'save', stalled_save)
+        try:
+            yield attempted
+        finally:
+            released.set()
+
+
 class RedPathLane:
     """One real offline-lane worker over a seeded repo, a stub test runner, a fake task store, a real queue and a fake clock."""
 
@@ -842,23 +905,6 @@ class RedPathLane:
     def restart(self) -> None:
         """A process restart: a fresh worker, holding nothing in memory, over the same stores, git, queue and clock."""
         self.worker = self.build_worker()
-
-    @contextlib.contextmanager
-    def fail_episode_saves(self) -> Iterator[asyncio.Event]:
-        """Inside, every episode save raises ``OSError``; the yielded event is set when one is attempted.
-
-        The engine saves off the loop, so the event is set through the loop.
-        """
-        attempted = asyncio.Event()
-        loop = asyncio.get_running_loop()
-
-        def refused_save(store: EpisodeStore, record: CommandRecord) -> None:
-            loop.call_soon_threadsafe(attempted.set)
-            raise OSError(f'the test refuses to save the episodes of {record.command}')
-
-        with pytest.MonkeyPatch.context() as patch:
-            patch.setattr(EpisodeStore, 'save', refused_save)
-            yield attempted
 
     def build_worker(self) -> OfflineLaneWorker:
         return OfflineLaneWorker(

@@ -1,6 +1,7 @@
 """A liveness probe that fails must not suppress a stranded-work escalation (S8-22).
 
-In ``_run_remediation_pass``'s live-workflow gate a LIVE cited task SUPPRESSES
+In a remediation pass's live-workflow gate
+(``ReconciliationHarness._escalate_persistent_findings``) a LIVE cited task SUPPRESSES
 the persistent-finding escalation, so LIVE is the permissive answer there. A
 probe that could not run — corroboration raised, the detector raised, or the
 corroboration inputs could not be read — is UNKNOWN: it never suppresses.

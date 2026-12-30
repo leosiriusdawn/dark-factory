@@ -1391,3 +1391,66 @@ class TestBucketiseCapSparkline:
         )
         assert res_minus8['values'] == res_utc['values']
         assert res_minus8['labels'] == res_utc['labels']
+
+
+# ---------------------------------------------------------------------------
+# B12 (task 9804): rows a real UsageGate writes close every cap it ends
+# ---------------------------------------------------------------------------
+
+
+class TestGateWrittenCapsClose:
+    """Every cap a real gate ends by the clock or by SIGHUP reads as closed.
+
+    The gate writes its rows through a real CostStore.  Before task 9804 the
+    clock and SIGHUP exits wrote no ``resumed``, so a SIGHUP-ended cap whose
+    reset was unknown stayed open here (``end=None``).
+    """
+
+    async def test_clock_and_sighup_ended_caps_have_an_end(self, tmp_path, monkeypatch):
+        from unittest.mock import AsyncMock, patch
+
+        from shared.config_models import AccountConfig, UsageCapConfig
+        from shared.cost_store import CostStore
+        from shared.invocation_outcome import CapHit
+        from shared.usage_gate import InvokeSlot, UsageGate
+
+        names = ['clock', 'sighup']
+        for name in names:
+            monkeypatch.setenv(f'TEST_CAP_HISTORY_{name.upper()}', f'fake-token-{name}')
+        config = UsageCapConfig(
+            accounts=[
+                AccountConfig(name=n, oauth_token_env=f'TEST_CAP_HISTORY_{n.upper()}')
+                for n in names
+            ],
+            wait_for_reset=False,
+        )
+        db_path = tmp_path / 'runs.db'
+
+        def report_on(gate: UsageGate, name: str, resets_at: datetime | None) -> None:
+            lease = gate.try_lease(exclude=[n for n in names if n != name])
+            assert lease is not None and lease.name == name
+            InvokeSlot(gate, lease).report(CapHit(resets_at=resets_at, reason=f'{name} limit'))
+
+        async with CostStore(db_path) as store:
+            gate = UsageGate(config, cost_store=store)
+            gate._run_probe = AsyncMock(return_value=True)
+            try:
+                report_on(gate, 'clock', datetime.now(UTC) + timedelta(hours=1))
+                clock = next(a for a in gate._accounts if a.name == 'clock')
+                clock.resets_at = datetime.now(UTC) - timedelta(seconds=1)
+                assert await gate._refresh_capped_accounts() is True
+
+                report_on(gate, 'sighup', None)
+                with patch('shared.usage_gate.load_dotenv'):
+                    await gate._on_sighup_async()
+
+                # The gate writes its rows fire-and-forget; await them all
+                # before shutdown() cancels any still pending.
+                await gate.flush_events()
+            finally:
+                await gate.shutdown()
+
+        intervals = await _read_intervals_at(db_path, datetime.now(UTC))
+
+        assert sorted(iv.account_name for iv in intervals) == names
+        assert all(iv.end is not None for iv in intervals), intervals

@@ -17,6 +17,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 import pytest_asyncio
+from _escalation_events import deliver
 from _harness_mock_rig import make_harness_with_mocks, query_events
 from escalation.models import Escalation
 from escalation.queue import EscalationQueue
@@ -253,7 +254,7 @@ class TestSentinelIsolation:
         await _tripping_step(rig.harness)
         assert len(rig.pending_on(EWA_SENTINEL)) == 1
 
-        await rig.harness.pause_scheduler('watcher_crashloop: test', PauseClass.WATCHER_GUARD)
+        await rig.harness.pause_scheduler('cost_ceiling_orch_exceeded: test', PauseClass.COST_CEILING)
 
         [pause_l1] = rig.pending_on(SCHEDULER_SENTINEL)
         assert pause_l1.category == 'scheduler_paused'
@@ -278,17 +279,17 @@ class TestSentinelIsolation:
         monkeypatch.setattr(scheduler, 'get_status', AsyncMock(return_value=None))
         monkeypatch.setattr(scheduler, 'set_task_status', AsyncMock())
         monkeypatch.setattr(scheduler, 'update_task', AsyncMock(return_value=True))
-        await harness.pause_scheduler('watcher_crashloop: test', PauseClass.WATCHER_GUARD)
+        await harness.pause_scheduler('cost_ceiling_orch_exceeded: test', PauseClass.COST_CEILING)
         await _tripping_step(harness)
         record = _the_ewa_record(rig)
 
         resolved = rig.queue.resolve(record.id, 'triaged the storm')
         assert resolved is not None
-        harness._on_escalation_resolved(resolved)
+        deliver(harness, resolved)
         await asyncio.gather(*list(harness._background_tasks))
 
         assert harness.scheduler.is_paused is True
-        assert harness.scheduler.pause_class is PauseClass.WATCHER_GUARD
+        assert harness.scheduler.pause_class is PauseClass.COST_CEILING
 
 
 class TestATripWhilePausedForAnotherClass:
@@ -333,7 +334,7 @@ class TestTheStoredEwaIsEvidenceOnly:
         await harness._load_persisted_scheduler_pause()
 
         assert harness.scheduler.is_paused is False
-        assert run_store.load_scheduler_pause(project_id) is None
+        assert run_store.load_scheduler_pauses(project_id) == []
         assert harness._restored_pause_reason is None
         assert harness._ewa_value == 0.0
         [event] = query_events(event_store, 'scheduler_pause_restored')
@@ -348,12 +349,11 @@ class TestTheStoredEwaIsEvidenceOnly:
         harness._run_store = run_store
         harness._ewa_value = 5.0
         await harness.pause_scheduler(
-            'watcher_crashloop: 5 exits in 600s', PauseClass.WATCHER_GUARD,
+            'cost_ceiling_orch_exceeded', PauseClass.COST_CEILING,
         )
 
         await _tripping_step(harness)
 
         assert harness._ewa_value != 5.0
-        row = run_store.load_scheduler_pause(harness.config.fused_memory.project_id)
-        assert row is not None
+        [row] = run_store.load_scheduler_pauses(harness.config.fused_memory.project_id)
         assert row['ewa_value'] == 5.0

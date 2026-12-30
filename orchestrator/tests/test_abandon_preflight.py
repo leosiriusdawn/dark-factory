@@ -14,7 +14,6 @@ from pathlib import Path
 
 import pytest
 from _abandon_rig import build_abandon_harness, wire_abandon_rig
-from _orch_helpers import wait_responsive
 from escalation.abandon_children import (
     AbandonDispositions,
     Refused,
@@ -93,25 +92,6 @@ class TestRefusedBeforeAnyWrite:
         [call] = rig.get_cancel_children.await_args_list
         assert call.args == (P,)
         assert list(call.kwargs['superseded_by']) == [30]
-
-
-@pytest.mark.asyncio
-class TestObserveMode:
-    async def test_an_undispositioned_child_is_reported_and_the_parent_cancelled(
-        self, harness, tmp_path,
-    ):
-        rig = wire_abandon_rig(harness, tmp_path, {P: family_view(P, child_row(C2), enforce=False)})
-        head = rig.submit(P, level=2)
-
-        result = await rig.abandon(head.id)
-
-        assert 'code' not in result
-        would_refuse = result['cancel_children_would_refuse']
-        assert would_refuse['error'] == CancelChildrenRefusalCode.UNDISPOSITIONED.value
-        assert would_refuse['undispositioned'] == [str(C2)]
-        assert rig.status(head.id) == 'dismissed'
-        await wait_responsive(rig.written.wait(), label="the observe-mode parent's cancel")
-        rig.set_task_status.assert_awaited_once_with(str(P), 'cancelled')
 
 
 @pytest.mark.asyncio

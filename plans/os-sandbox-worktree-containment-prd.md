@@ -168,12 +168,13 @@ admin name (`.git` file → `gitdir`), main-repo common `.git` dir, task id,
 | `<main>/.git/worktrees/<name>/` | RW | index, HEAD.lock, logs/HEAD, COMMIT_EDITMSG, MERGE_* (incl. unlink) |
 | `~/.cache/uv/` | RW | uv cache locks (even warm) |
 | `~/.claude/fleet/` | RW | session-registry hooks |
+| *conditional (codex backend):* enumerated `$CODEX_HOME` subpaths | RW | see `plans/os-sandbox-codex-home-writer-audit.md` |
 | `<main>/data/orchestrator/markup-guard/` | RW | the plan-tools/verdict-tools stdio servers' markup fact journal (task 12150); the only grant under the main checkout's data/, and data/escalations stays read-only |
 | `~/.claude/hooks/state/` | RW | hook state (α1 may drop — see D5) |
 | `/tmp/`, `/dev/` | RW | orchestrator temp files, pytest FIFO, verify-slot semaphores, device nodes |
 | *conditional:* `<project_root>/.git/` | RW | docs-only tasks only — the hook-gated direct-main docs commit (§Docs-only main grant) |
 | *conditional:* each declared docs path: a file grant if it exists, else its nearest existing ancestor dir, only when that dir lies in a top-level `docs/` | RW | docs-only tasks only — the edits that commit lands |
-| **Everything else** — `<main>` tree, sibling worktrees, other tasks' `.task-meta/`, `~/.claude` remainder, `.git` root (`packed-refs`, `config`, `HEAD`), `refs/heads/main`, `~/.local/share/uv` | **RO**, unless the docs-only rows apply | the containment |
+| **Everything else** — `<main>` tree, sibling worktrees, other tasks' `.task-meta/`, `~/.claude` remainder, the `$CODEX_HOME` remainder, `.git` root (`packed-refs`, `config`, `HEAD`), `refs/heads/main`, `~/.local/share/uv` | **RO**, unless the docs-only rows apply | the containment |
 
 The two conditional rows exist only when
 `orchestrator/src/orchestrator/agents/docs_scope.py::docs_only_paths(declared_files)`

@@ -11,7 +11,12 @@ import logging
 
 import pytest
 import yaml
+from _shipped_config import shipped_config
 
+from orchestrator.agents.blocker_severity_checker import BLOCKER_SEVERITY_CHECKER
+from orchestrator.agents.invocation_scope import invocation_scope
+from orchestrator.agents.resettled_adjudicator import RESETTLED_ADJUDICATOR
+from orchestrator.agents.roles import ROLES, reviewers_for
 from orchestrator.config import (
     RELOADABLE_FIELDS,
     OrchestratorConfig,
@@ -90,3 +95,22 @@ def test_check_config_census_knows_the_key(tmp_path):
     path.write_text(yaml.safe_dump({_FIELD: ['steward']}))
     unknown_paths = [key.path for key in census_config_keys(path).unknown]
     assert _FIELD not in unknown_paths
+
+
+_RULED_CARRIERS = {'reviewer_comprehensive', 'architect', 'implementer', 'debugger', 'steward', 'simple_task'}
+
+
+@pytest.mark.medium
+def test_the_shipped_config_carries_claude_md_for_the_ruled_roles_alone(monkeypatch):
+    """Gates 10455 and 13884 as dispatch reads them: the live reviewers and the five ruled roles; merger and the rest stay off."""
+    shipped = shipped_config(monkeypatch)
+
+    live_reviewers = reviewers_for(shipped.review.reviewer_briefing)
+    dispatched_roles = [*ROLES.values(), RESETTLED_ADJUDICATOR, BLOCKER_SEVERITY_CHECKER]
+    carrying = {role.name for role in dispatched_roles if invocation_scope(shipped, role).claude_md_in_system_prompt}
+
+    assert set(shipped.claude_md_in_system_prompt) == _RULED_CARRIERS
+    assert live_reviewers
+    assert all(invocation_scope(shipped, role).claude_md_in_system_prompt for role in live_reviewers)
+    assert carrying == _RULED_CARRIERS
+    assert 'merger' not in carrying

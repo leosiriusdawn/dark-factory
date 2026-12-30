@@ -86,6 +86,23 @@ class TestSetTaskStatusForwardsTheCancelArguments:
 
         assert not set(_NEW_ARGUMENTS) & set(arguments)
 
+    async def test_a_cancel_reason_is_sent(self, tmp_path):
+        reason = {'kind': 'moot', 'note': 'n'}
+        with StubMcpServer(stateful=False, tools=_answering(_LANDED)) as server:
+            await _scheduler(server, tmp_path).set_task_status(
+                str(TASK), TaskStatus.CANCELLED, cancel_reason=reason,
+            )
+            [(_, arguments)] = _tool_calls(server)
+
+        assert arguments['cancel_reason'] == reason
+
+    async def test_an_omitted_cancel_reason_is_not_sent(self, tmp_path):
+        with StubMcpServer(stateful=False, tools=_answering(_LANDED)) as server:
+            await _scheduler(server, tmp_path).set_task_status(str(TASK), TaskStatus.CANCELLED)
+            [(_, arguments)] = _tool_calls(server)
+
+        assert 'cancel_reason' not in arguments
+
 
 class TestCancelCallTimeout:
     def test_a_single_row_write_keeps_the_default(self):

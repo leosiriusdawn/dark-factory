@@ -11,8 +11,6 @@ from __future__ import annotations
 import json
 import logging
 import re
-import subprocess
-import sys
 from typing import Any
 
 import pytest
@@ -255,17 +253,3 @@ async def test_indexing_a_malformed_stored_bundle_records_the_candidate_without_
         and FOLLOWUP_ITEMS_METADATA_KEY in record.getMessage()
     ]
     assert len(census) == 1, census
-
-
-def test_the_interceptor_import_chain_registers_the_slice() -> None:
-    """``-I`` isolates the interceptor's own import closure from what this pytest process loaded."""
-    probe = (
-        'import fused_memory.middleware.task_interceptor\n'
-        'from shared.task_metadata import is_known_metadata_key\n'
-        f'print(is_known_metadata_key({FOLLOWUP_ITEMS_METADATA_KEY!r}))\n'
-    )
-    result = subprocess.run(
-        [sys.executable, '-I', '-c', probe], capture_output=True, text=True, timeout=120,
-    )
-    assert result.returncode == 0, result.stderr
-    assert result.stdout.strip() == 'True'

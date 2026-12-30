@@ -1,0 +1,18 @@
+{
+  "task_id": "6451",
+  "reason": "SpeculativeMergeWorker.holds_new_merges moves the harness's inline 'lane halt OR admission halt' predicate into the lane, which owns halt policy (review suggestion, heuristics 11 and 7). Its one boolean 'or' is irreducible; harness.py, outside the cluster, loses the same 'or'.",
+  "measures": [
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/worker.py",
+      "baseline": 1549,
+      "current": 1550
+    },
+    {
+      "measure": "total:cognitive",
+      "key": "<cluster>",
+      "baseline": 6485,
+      "current": 6486
+    }
+  ]
+}

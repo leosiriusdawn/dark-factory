@@ -336,6 +336,8 @@ def _public_group_arg_methods() -> set[str]:
 #
 # `foreign_hold` (task 13035) joined because it names the group's host-wide
 # hold; its row pins the refusal before any bind.
+#
+# `identity_holder` (task 13036) joined because it names the holder of that hold.
 _ALL_GROUP_ARG_SWEEP_CASES = [
     ('get_episode_by_uuid', ('ep1',), {'group_id': _PATH_SHAPED}),
     ('remove_episode', ('ep1',), {'group_id': _PATH_SHAPED}),
@@ -348,8 +350,6 @@ _ALL_GROUP_ARG_SWEEP_CASES = [
         ('e1', 'n2'),
         {'which_end': 'source', 'group_id': _PATH_SHAPED},
     ),
-    ('query_stale_node_embeddings', (10,), {'group_id': _PATH_SHAPED}),
-    ('query_stale_edge_embeddings', (10,), {'group_id': _PATH_SHAPED}),
     ('entity_uuids_with_prefix', ('ab',), {'group_id': _PATH_SHAPED}),
     ('edge_uuids_with_prefix', ('ab',), {'group_id': _PATH_SHAPED}),
     ('query_edges_by_time_range', ('2020-01-01', '2020-01-02'), {'group_id': _PATH_SHAPED}),
@@ -388,20 +388,14 @@ _ALL_GROUP_ARG_SWEEP_CASES = [
     ('get_edge_invalid_at', ('e1',), {'group_id': _PATH_SHAPED}),
     ('get_edges_by_uuids', (['e1'],), {'group_id': _PATH_SHAPED}),
     ('update_node_embedding', ('n1', [0.1]), {'group_id': _PATH_SHAPED}),
-    ('update_edge_embedding', ('e1', [0.1]), {'group_id': _PATH_SHAPED}),
     ('list_indices', (), {'group_id': _PATH_SHAPED}),
     ('ensure_indices', (), {'group_id': _PATH_SHAPED}),
     ('drop_index', ('Entity', 'name'), {'group_id': _PATH_SHAPED}),
-    (
-        'drop_vector_index',
-        ('Entity', 'name_embedding'),
-        {'entity_type': 'NODE', 'group_id': _PATH_SHAPED},
-    ),
-    ('drop_vector_indices', (), {'group_id': _PATH_SHAPED}),
     ('retrieve_episodes', (), {'group_ids': [_PATH_SHAPED]}),
     ('identity_lock', (), {'group_id': _PATH_SHAPED, 'timeout': None}),
     ('identity_lock_held', (), {'group_id': _PATH_SHAPED}),
     ('foreign_hold', (), {'group_id': _PATH_SHAPED}),
+    ('identity_holder', (), {'group_id': _PATH_SHAPED}),  # task 13036
 ]
 
 

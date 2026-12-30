@@ -3,7 +3,7 @@
 Each hold on the scheduler carries a ``PauseClass``; ``PAUSE_POLICY`` records,
 per class, whether it may halt, whether its predicate stays measurable while
 held, whether it persists, how it rehydrates on restart, how it recovers live,
-and what bounds it. Contract: ``plans/scheduler-pause-halt-retirement-prd.md`` §6.
+what bounds it, and whether resolving the scheduler-pause L1 releases it. Contract: ``plans/scheduler-pause-halt-retirement-prd.md`` §6.
 """
 from __future__ import annotations
 
@@ -61,6 +61,7 @@ class PausePolicy:
     rehydration: Rehydration
     live_recovery: LiveRecovery
     bound: Bound
+    released_by_pause_escalation: bool
 
     def require_may_halt(self) -> None:
         if not self.may_halt:
@@ -70,24 +71,26 @@ class PausePolicy:
             )
 
 
-_EWA_RATE = PausePolicy(
-    pause_class=PauseClass.EWA_RATE,
-    may_halt=False,
-    predicate_retestable=Retestability.NO,
-    persisted=False,
-    rehydration=Rehydration.NOT_APPLICABLE,
-    live_recovery=LiveRecovery.NOT_APPLICABLE,
-    bound=Bound.NOT_APPLICABLE,
-)
-_PARK_STOP = PausePolicy(
-    pause_class=PauseClass.PARK_STOP,
-    may_halt=False,
-    predicate_retestable=Retestability.NO,
-    persisted=False,
-    rehydration=Rehydration.NOT_APPLICABLE,
-    live_recovery=LiveRecovery.NOT_APPLICABLE,
-    bound=Bound.NOT_APPLICABLE,
-)
+def _never_halts(pause_class: PauseClass) -> PausePolicy:
+    """The row of a class retired from halting: it escalates and never holds.
+
+    The one home of that row's shape, shared by every retired class (EWA,
+    park-stop, watcher guard; PRD §6).
+    """
+    return PausePolicy(
+        pause_class=pause_class,
+        may_halt=False,
+        predicate_retestable=Retestability.NO,
+        persisted=False,
+        rehydration=Rehydration.NOT_APPLICABLE,
+        live_recovery=LiveRecovery.NOT_APPLICABLE,
+        bound=Bound.NOT_APPLICABLE,
+        released_by_pause_escalation=False,
+    )
+
+
+_EWA_RATE = _never_halts(PauseClass.EWA_RATE)
+_PARK_STOP = _never_halts(PauseClass.PARK_STOP)
 _COST_CEILING = PausePolicy(
     pause_class=PauseClass.COST_CEILING,
     may_halt=True,
@@ -96,6 +99,7 @@ _COST_CEILING = PausePolicy(
     rehydration=Rehydration.REASSERT,
     live_recovery=LiveRecovery.NEVER,
     bound=Bound.UNBOUNDED,
+    released_by_pause_escalation=True,
 )
 _NO_LANDINGS = PausePolicy(
     pause_class=PauseClass.NO_LANDINGS,
@@ -105,16 +109,13 @@ _NO_LANDINGS = PausePolicy(
     rehydration=Rehydration.REASSERT,
     live_recovery=LiveRecovery.OWN_EVIDENCE,
     bound=Bound.UNBOUNDED,
+    released_by_pause_escalation=True,
 )
-_WATCHER_GUARD = PausePolicy(
-    pause_class=PauseClass.WATCHER_GUARD,
-    may_halt=True,
-    predicate_retestable=Retestability.NO,
-    persisted=True,
-    rehydration=Rehydration.REASSERT,
-    live_recovery=LiveRecovery.NEVER,
-    bound=Bound.UNBOUNDED,
-)
+# A watcher-guard trip stops only the escalation-watcher supervisor and files
+# the born-at-L2 watcher-outage escalation (ruling 2026-10-07, task 4721;
+# task 6473). The member stays so a legacy persisted row reads as this class
+# and is declined at restart, not read as an operator hold (stored_pause_class).
+_WATCHER_GUARD = _never_halts(PauseClass.WATCHER_GUARD)
 _OPERATOR = PausePolicy(
     pause_class=PauseClass.OPERATOR,
     may_halt=True,
@@ -123,6 +124,7 @@ _OPERATOR = PausePolicy(
     rehydration=Rehydration.REASSERT,
     live_recovery=LiveRecovery.NEVER,
     bound=Bound.UNBOUNDED,
+    released_by_pause_escalation=False,
 )
 
 PAUSE_POLICY: Mapping[PauseClass, PausePolicy] = MappingProxyType({
@@ -156,6 +158,11 @@ def policy_for(pause_class: PauseClass | str) -> PausePolicy:
             f'{pause_class!r} is not a pause class; valid values: {_valid_values()}'
         ) from None
     return PAUSE_POLICY[member]
+
+
+def classes_released_by_pause_escalation() -> tuple[PauseClass, ...]:
+    """The classes a resolved scheduler-pause L1 releases, in enum order."""
+    return tuple(c for c in PauseClass if PAUSE_POLICY[c].released_by_pause_escalation)
 
 
 def stored_pause_class(value: str | None) -> PauseClass:

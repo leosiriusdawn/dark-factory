@@ -5,8 +5,8 @@
 module boundary, the pre-verify disk guard, the merge gate decision (narrow
 or full, docs/narrow-merge-gate.md), task-file derivation and the wire spec,
 the runner pool, dispatch with the ENOSPC and infra-transient retry
-budgets, flake-observation recording, and then exactly one of the land-time
-cross-check of a remote green
+budgets, flake-observation recording, harness-gate would-take recording, and
+then exactly one of the land-time cross-check of a remote green
 (``orchestrator/src/orchestrator/merge_lane/verify_cross_check.py``), the
 red-verify outcome
 (``orchestrator/src/orchestrator/merge_lane/verify_failure_outcome.py``), or
@@ -17,36 +17,52 @@ from __future__ import annotations
 
 import contextlib
 import dataclasses
+import functools
 import logging
 import time
-from collections.abc import Callable, Collection
+from collections.abc import Callable, Collection, MutableMapping
+from datetime import UTC, datetime
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, overload
+
+from shared.merge_evidence import VerdictFacts
+from shared.project_layout import verify_logs_dir
 
 from orchestrator import chronic_flake
 from orchestrator.event_store import EventStore, EventType
 from orchestrator.flake_recorder import record_merge_flake_suppression
 from orchestrator.git_ops import GitOps
+from orchestrator.known_red_wire import WireCover
 from orchestrator.merge_lane.disposition import MergeFailureDisposition
+from orchestrator.merge_lane.harness_gate_would_take import record_would_take
 from orchestrator.merge_lane.history_leg import HistoryLegRunner
+from orchestrator.merge_lane.known_red import Cover, MainRedRelease
+from orchestrator.merge_lane.known_red_arm import KnownRedHandles
+from orchestrator.merge_lane.known_red_pass import dispatch_cover, unowned_ids, wire_cover
 from orchestrator.merge_lane.main_health_probe import MainHealthProbeHandles
 from orchestrator.merge_lane.observation import VerdictSink, verdict_facts
 from orchestrator.merge_lane.ports import VerifyPort
-from orchestrator.merge_lane.retry_verify_env import (
-    assemble_retry_verify_env,
-    build_attempt0_payload,
-)
 from orchestrator.merge_lane.types import MergeOutcome, MergeRequest
 from orchestrator.merge_lane.verify_cross_check import CrossCheck, cross_check_remote_green
 from orchestrator.merge_lane.verify_failure_outcome import (
     DryRunInvestigationHandles,
+    InfraRed,
     RedVerifyContext,
+    infra_red,
     red_verify_outcome,
     verify_hit_enospc,
+)
+from orchestrator.merge_test_schedule.record import (
+    ScheduledDispatch,
+    ScheduleTree,
+    main_probe_answered,
+    plan_dispatch,
+    record_verdict_outcome,
 )
 from orchestrator.merge_verify_facts import MergeVerifyDispatchFacts, RunnerReason
 from orchestrator.narrow_gate_class import MergeGateResolution
 from orchestrator.narrow_gate_plan import NarrowGateDecision, planned_commands
+from orchestrator.narrow_gate_wire import NarrowGateWire
 from orchestrator.verify import (
     VerifyResult,
     _derive_task_files_from_git,
@@ -60,14 +76,17 @@ from orchestrator.verify_plan import effective_merge_module_configs
 from orchestrator.verify_runner import (
     LocalRunner,
     MergeVerifySpec,
+    RunnerUnavailable,
     VerifyRunner,
     VerifyRunnerPool,
     build_merge_verify_spec,
+    merge_spec_fits_one_remote_argument,
 )
 
 if TYPE_CHECKING:
     from orchestrator.config import ModuleConfig, OrchestratorConfig
     from orchestrator.merge_lane.reverify_gate_decision import DecidedGate
+    from orchestrator.merge_test_schedule.wire import WireSelection
 
 logger = logging.getLogger('orchestrator.merge_lane')
 
@@ -84,8 +103,9 @@ main tip whose cached failing-id baseline is known-red (task 2823, gate-hole
 
 A trivial pass ran NO test suite, so it is no evidence the red cleared; letting
 it CAS-advance main would persist the red. The gate keys on
-``VerifyResult.is_whole_tree_evidence``, so a narrow gate's pass (task 5411) is
-withheld the same way and its reason names the resolution after this prefix. A
+``VerifyResult.partial_evidence_label``, so a narrow gate's pass (task 5411) is
+withheld the same way and its reason names the resolution after this prefix; a
+failing id the known-red book holds open withholds nothing (task 12439). A
 pass of the full merge suite on the merged tree legitimately heals a red main
 and is never blocked.
 It is a CACHE-ONLY peek (:func:`verify.known_failing_ids_on_main`) that
@@ -120,9 +140,10 @@ def merge_boundary_module_configs(
     ``WorkflowRunner._resolve_module_configs`` returns ``[]`` whenever
     ``self.modules`` is empty, i.e. docs-only and root-file tasks — is
     verified today, even at breadth='full', through the GLOBAL fallback on
-    BOTH legs: ``build_merge_verify_spec`` sources ``global_verify_command``
-    precisely because the projected set is empty (INV-1, task 2883), and
-    ``run_scoped_verification``'s own widening sits INSIDE its ``if
+    BOTH legs: the empty projected set routes both to
+    ``run_scoped_verification``'s no-module global fallback, which runs the
+    dispatcher's globals because the spec always carries them (INV-1, task
+    2883; task 7467), and ``run_scoped_verification``'s own widening sits INSIDE its ``if
     module_configs:`` guard, so an empty set falls through to
     ``_derive_fallback_runs``. Widening ``[]`` to the whole registry here
     would silently re-point both of those legs at a per-module full-suite
@@ -167,24 +188,22 @@ def placeholder_local_runner(
     )
 
 
+@overload
 async def run_post_merge_verify(
     git_ops: GitOps,
     req: MergeRequest,
     merge_wt: Path,
     *,
-    timeouts: dict[str, int],
-    enospc_retries: dict[str, int],
+    timeouts: MutableMapping[str, int],
+    enospc_retries: MutableMapping[str, int],
     max_timeouts: int,
     max_enospc: int,
     verifier: VerifyPort,
-    max_narrowed: int = 1,
-    narrowed_retries: dict[str, int] | None = None,
     event_store: EventStore | None = None,
     merge_sha: str = '',
     on_result: Callable[[VerifyResult], None] | None = None,
     verdict_sink: VerdictSink | None = None,
-    shadow_baseline_sink: dict[str, str] | None = None,
-    quarantine_divergent: Callable[[str], None] | None = None,
+    quarantine_divergent: Callable[[str, str], None] | None = None,
     keep_worktrees: Collection[Path] | None = None,
     runner: VerifyRunner | None = None,
     escalation_queue: Any = None,
@@ -201,12 +220,88 @@ async def run_post_merge_verify(
     dispatch_facts: MergeVerifyDispatchFacts | None = None,
     narrow_gate_base: str | None = None,
     decided_gate: DecidedGate | None = None,
-) -> MergeOutcome | None:
+    schedule_tree: ScheduleTree | None = None,
+    known_red: None = None,
+) -> MergeOutcome | None: ...
+
+
+@overload
+async def run_post_merge_verify(
+    git_ops: GitOps,
+    req: MergeRequest,
+    merge_wt: Path,
+    *,
+    timeouts: MutableMapping[str, int],
+    enospc_retries: MutableMapping[str, int],
+    max_timeouts: int,
+    max_enospc: int,
+    verifier: VerifyPort,
+    event_store: EventStore | None = None,
+    merge_sha: str = '',
+    on_result: Callable[[VerifyResult], None] | None = None,
+    verdict_sink: VerdictSink | None = None,
+    quarantine_divergent: Callable[[str, str], None] | None = None,
+    keep_worktrees: Collection[Path] | None = None,
+    runner: VerifyRunner | None = None,
+    escalation_queue: Any = None,
+    halt_hook: Callable[[str], None] | None = None,
+    dry_run_handles: DryRunInvestigationHandles | None = None,
+    main_health_probe_handles: MainHealthProbeHandles | None = None,
+    depth: int | None = None,
+    speculative: bool | None = None,
+    chain_items: int = 1,
+    chain_build_ms: int | None = None,
+    merge_base_sha: str | None = None,
+    main_sha: str | None = None,
+    history_leg_command: str | None = None,
+    dispatch_facts: MergeVerifyDispatchFacts | None = None,
+    narrow_gate_base: str | None = None,
+    decided_gate: DecidedGate | None = None,
+    schedule_tree: ScheduleTree | None = None,
+    known_red: KnownRedHandles,
+) -> MergeOutcome | MainRedRelease | None: ...
+
+
+async def run_post_merge_verify(
+    git_ops: GitOps,
+    req: MergeRequest,
+    merge_wt: Path,
+    *,
+    timeouts: MutableMapping[str, int],
+    enospc_retries: MutableMapping[str, int],
+    max_timeouts: int,
+    max_enospc: int,
+    verifier: VerifyPort,
+    event_store: EventStore | None = None,
+    merge_sha: str = '',
+    on_result: Callable[[VerifyResult], None] | None = None,
+    verdict_sink: VerdictSink | None = None,
+    quarantine_divergent: Callable[[str, str], None] | None = None,
+    keep_worktrees: Collection[Path] | None = None,
+    runner: VerifyRunner | None = None,
+    escalation_queue: Any = None,
+    halt_hook: Callable[[str], None] | None = None,
+    dry_run_handles: DryRunInvestigationHandles | None = None,
+    main_health_probe_handles: MainHealthProbeHandles | None = None,
+    depth: int | None = None,
+    speculative: bool | None = None,
+    chain_items: int = 1,
+    chain_build_ms: int | None = None,
+    merge_base_sha: str | None = None,
+    main_sha: str | None = None,
+    history_leg_command: str | None = None,
+    dispatch_facts: MergeVerifyDispatchFacts | None = None,
+    narrow_gate_base: str | None = None,
+    decided_gate: DecidedGate | None = None,
+    schedule_tree: ScheduleTree | None = None,
+    known_red: KnownRedHandles | None = None,
+) -> MergeOutcome | MainRedRelease | None:
     """Run post-merge verification for a single task.
 
     Returns ``None`` when verification passes; returns a ``MergeOutcome``
     (and cleans up *merge_wt*) when it fails via a controlled path (disk
-    guard, verify-not-passed).  Does **not** contain a ``try/except`` — any
+    guard, verify-not-passed), or, only with *known_red* in mode on, a
+    ``MainRedRelease`` when every failing check fails on the root.  Does **not** contain a ``try/except`` — any
     exception from the verify propagates to the caller;
     ``SpeculativeMergeWorker`` wraps the call in a ``try/except`` that maps a
     raised verify to a ``'Verification error: ...'`` outcome.
@@ -216,17 +311,6 @@ async def run_post_merge_verify(
             Required: the worker passes its own (``PRODUCTION_VERIFIER`` in
             production), so a verifier's cross-check and dry-run always run
             through that same verifier.
-        max_narrowed: Budget for the classified-infra-transient retry loop
-            (task 2835) when this call's failed-only retry was actually
-            NARROWED — the D2 producer built a payload from attempt-0's own
-            result and merged ``retry_env``.  A non-narrowed retry (flag off,
-            a payload that could not be built or corroborated, or a remote
-            dispatch) always uses ``max_enospc`` instead.
-        narrowed_retries: Per-task counter dict for the narrowed budget
-            above, mirroring ``enospc_retries`` but DECOUPLED from it (an
-            earlier ENOSPC event never starves a narrowed retry, and vice
-            versa).  ``None`` (default) is normalized to a fresh, throwaway
-            ``{}`` local to this call.
         on_result: Optional callback invoked with the final
             :class:`~orchestrator.verify.VerifyResult` BEFORE the pass/fail
             branch.  Used by :class:`SpeculativeMergeWorker` to capture warm
@@ -240,15 +324,10 @@ async def run_post_merge_verify(
             verify that raises hand it nothing, and a failed delivery is logged,
             never raised.  The lane's in-flight verify passes a
             ``observation.py::VerdictCapture``.
-        shadow_baseline_sink: Optional mutable out-param (PRD
-            verify-retry-failed-only D4, §5.4).  When supplied AND this call
-            actually narrowed the retry, the attempt-0 ``debug_verdicts`` ∪
-            ``release_verdicts`` map is copied into it, so the worker can union
-            it with the PARTIAL narrowed-retry warm output before storing the
-            warm shadow baseline (no phantom ``only_cold`` divergence).
         quarantine_divergent: The divergence-quarantine sink for the land-time
             cross-check (task 2822): on a remote PASS / local trust-anchor FAIL
-            split it is handed the remote's name — the lane passes
+            split it is handed the remote's name and the bench reason
+            (task 7267) — the lane passes
             ``host_quarantine.py::HostQuarantine.quarantine_divergent``.
             ``None`` records no host name; the cross-check still fails closed.
         keep_worktrees: Additional worktrees to protect during any disk-pressure
@@ -268,7 +347,10 @@ async def run_post_merge_verify(
             pool — the recovery paths stay on the trust anchor and out of slot
             accounting.  A remote runner verifies on ``VerifyRunnerPool([runner])``
             with NO LocalRunner, so a ``RunnerUnavailable`` propagates to the
-            caller, which owns the bench-and-redispatch decision.
+            caller, which owns the bench-and-redispatch decision.  A narrow
+            gate runs there too, its plan on ``MergeVerifySpec.narrow_gate``;
+            a remote verdict lacking its evidence raises ``RunnerUnavailable``
+            (task 14033).
         escalation_queue: Live escalation queue or ``None`` (default).  Files
             the born-at-L2 flock-worktree-contention escalation (task 2307 β),
             the cross-check divergence escalation and the flake recorder's
@@ -327,16 +409,25 @@ async def run_post_merge_verify(
         narrow_gate_base: The main sha the merge was built on.  When set and
             ``narrow_merge_gate`` is enabled, the merge's real tree delta
             decides its gate (``verify.py::narrow_merge_gate_decision``): a
-            narrow one runs on the local host whatever *runner* is, and the
-            decision is recorded as a ``merge_gate_resolution`` event.
-            ``None`` (default) keeps the full gate and records nothing.
+            narrow one runs on *runner* like any verify, riding the wire
+            spec to a remote (task 14033), and the decision is recorded as a
+            ``merge_gate_resolution`` event naming the host whose verdict it
+            is.  ``None`` (default) keeps the full gate and records nothing.
         decided_gate: A gate the caller already decided: the re-verify
             gate's docs-class main delta (task 6661,
-            ``gates.py::_reverify_rebased_tree``).  It runs as handed, on the
-            local host like any narrow gate, and is recorded as a
+            ``gates.py::_reverify_rebased_tree``).  It runs as handed, on
+            *runner* like any narrow gate, and is recorded as a
             ``merge_gate_resolution`` event naming its base and
             ``decided_by: reverify_gate``.  Exclusive with
             *narrow_gate_base* and *history_leg_command*.
+        schedule_tree: The tested tree this verify runs, for the rotating merge test
+            schedule (plans/rotating-merge-test-schedule-prd.md §6.3), which plans once per
+            call through ``merge_test_schedule/record.py::plan_dispatch``.  ``None`` plans
+            no tree: the schedule records the plan unavailable, and everything runs.
+            Mode off plans nothing at all.  Its root commit is also the known-red control's root.
+        known_red: The known-red book and the lane's control spawner (task 12435); only the
+            lane's own in-flight verify passes them, and a red verify the arm would take then
+            starts a detached root control.  ``None`` starts nothing.
     """
     # THE merge-request boundary resolution (flake-ledger PRD §8.2, task 3787
     # γ), resolved ONCE here so the local runner, the wire spec (and hence the
@@ -351,10 +442,8 @@ async def run_post_merge_verify(
         effective_module_configs=effective_module_configs,
         timeouts=timeouts, enospc_retries=enospc_retries,
         max_timeouts=max_timeouts, max_enospc=max_enospc, verifier=verifier,
-        max_narrowed=max_narrowed,
-        narrowed_retries={} if narrowed_retries is None else narrowed_retries,
         event_store=event_store, merge_sha=merge_sha, on_result=on_result,
-        verdict_sink=verdict_sink, shadow_baseline_sink=shadow_baseline_sink,
+        verdict_sink=verdict_sink,
         quarantine_divergent=quarantine_divergent, keep_worktrees=keep_worktrees,
         runner=runner, escalation_queue=escalation_queue, halt_hook=halt_hook,
         dry_run_handles=dry_run_handles,
@@ -363,7 +452,7 @@ async def run_post_merge_verify(
         chain_build_ms=chain_build_ms, merge_base_sha=merge_base_sha,
         main_sha=main_sha, history_leg_command=history_leg_command,
         dispatch_facts=dispatch_facts, narrow_gate_base=narrow_gate_base,
-        decided_gate=decided_gate,
+        decided_gate=decided_gate, schedule_tree=schedule_tree, known_red=known_red,
     ).run()
 
 
@@ -375,19 +464,16 @@ class _PostMergeVerify:
     req: MergeRequest
     merge_wt: Path
     effective_module_configs: list[ModuleConfig]
-    timeouts: dict[str, int]
-    enospc_retries: dict[str, int]
+    timeouts: MutableMapping[str, int]
+    enospc_retries: MutableMapping[str, int]
     max_timeouts: int
     max_enospc: int
     verifier: VerifyPort
-    max_narrowed: int
-    narrowed_retries: dict[str, int]
     event_store: EventStore | None
     merge_sha: str
     on_result: Callable[[VerifyResult], None] | None
     verdict_sink: VerdictSink | None
-    shadow_baseline_sink: dict[str, str] | None
-    quarantine_divergent: Callable[[str], None] | None
+    quarantine_divergent: Callable[[str, str], None] | None
     keep_worktrees: Collection[Path] | None
     runner: VerifyRunner | None
     escalation_queue: Any
@@ -404,7 +490,11 @@ class _PostMergeVerify:
     dispatch_facts: MergeVerifyDispatchFacts | None
     narrow_gate_base: str | None
     decided_gate: DecidedGate | None
+    schedule_tree: ScheduleTree | None = None
+    known_red: KnownRedHandles | None = None
     gate_decision: NarrowGateDecision | None = None
+    schedule: ScheduledDispatch | None = None
+    cover: Cover | None = None
 
     def __post_init__(self) -> None:
         if self.decided_gate is None:
@@ -425,10 +515,15 @@ class _PostMergeVerify:
         return self.req.task_id
 
     @property
-    def archive_root(self) -> Path:
-        return self.req.config.project_root / 'data' / 'verify-logs'
+    def _own_gate_base(self) -> str | None:
+        """The delta base of a verify whose gate this dispatcher decides; None with no narrow_gate_base or for a history leg."""
+        return self.narrow_gate_base if self.history_leg_command is None else None
 
-    async def run(self) -> MergeOutcome | None:
+    @property
+    def archive_root(self) -> Path:
+        return verify_logs_dir(self.req.config.project_root)
+
+    async def run(self) -> MergeOutcome | MainRedRelease | None:
         # Pre-verify disk guard: if free space is low, prune stale merge
         # worktrees; if still low, skip the build and escalate as transient
         # infra rather than entering a doomed multi-minute ENOSPC build.
@@ -450,36 +545,83 @@ class _PostMergeVerify:
         """
         if self.decided_gate is not None:
             return self.decided_gate.decision
-        if (
-            self.narrow_gate_base is None
-            or self.history_leg_command is not None
-            or not self.req.config.narrow_merge_gate.enabled
-        ):
+        base_sha = self._own_gate_base
+        if base_sha is None or not self.req.config.narrow_merge_gate.enabled:
             return None
         return await narrow_merge_gate_decision(
-            self.merge_wt, self.req.config, base_sha=self.narrow_gate_base, merge_sha=self.merge_sha,
+            self.merge_wt, self.req.config, base_sha=base_sha, merge_sha=self.merge_sha,
         )
 
     def _under_gate(self, decision: NarrowGateDecision | None) -> _PostMergeVerify:
-        """This verify under *decision*: a narrow gate verifies on the local host, never an injected remote.
+        """This verify under *decision*, on the host it was handed.
 
-        The wire spec carries no narrow plan, so a remote could only run the full gate; and every
-        host-keyed step after dispatch (the lane lease, the retry producer, the cross-check, the red
-        outcome's origin) then sees the verify where it actually ran.
+        A narrow decision dispatched to a remote rides the wire spec as
+        ``MergeVerifySpec.narrow_gate``, and the remote's verdict counts only with its
+        per-command evidence (docs/narrow-merge-gate.md, task 14033).
         """
-        runner = None if _narrow(decision) is not None else self.runner
-        return dataclasses.replace(self, gate_decision=decision, runner=runner)
+        return dataclasses.replace(self, gate_decision=decision)
 
-    async def _verify(self) -> MergeOutcome | None:
+    async def _verify(self) -> MergeOutcome | MainRedRelease | None:
+        planned = dataclasses.replace(self, schedule=await self._plan_schedule(), cover=await self._plan_cover())
+        return await planned._verify_planned()
+
+    async def _plan_schedule(self) -> ScheduledDispatch | None:
+        """The schedule's one plan for this call (S5): None in mode off, and for a narrow gate or a history leg."""
+        if _narrow(self.gate_decision) is not None or self.history_leg_command is not None:
+            return None
+        return await plan_dispatch(
+            self.req.config, self.effective_module_configs, self.schedule_tree, now=datetime.now(UTC),
+        )
+
+    async def _plan_cover(self) -> Cover | None:
+        """The known-red cover for this call (PRD §6.7, K2): None outside mode on or without a root."""
+        return await dispatch_cover(
+            self.known_red, mode=self.req.config.merge_known_red.mode,
+            root=None if self.schedule_tree is None else self.schedule_tree.tree.root_commit,
+            member_task_ids=self._member_task_ids,
+        )
+
+    @property
+    def _member_task_ids(self) -> frozenset[str]:
+        """Every task in the tested tree: its members when known, else the request and its chain links."""
+        if self.schedule_tree is not None:
+            return self.schedule_tree.tree.task_ids
+        members = None if self.dispatch_facts is None else self.dispatch_facts.members
+        return frozenset((self.task_id, *(() if members is None else members.task_ids)))
+
+    @property
+    def _wire_cover(self) -> WireCover | None:
+        return None if self.cover is None else wire_cover(self.cover)
+
+    @property
+    def _test_selection(self) -> WireSelection | None:
+        return None if self.schedule is None else self.schedule.wire
+
+    async def _verify_planned(self) -> MergeOutcome | MainRedRelease | None:
         task_files = await self._task_files()
         # Projected from the SAME effective set the LocalRunner receives
         # (INV-5), so the remote's reconstruction of it yields the identical
-        # module set.  build_merge_verify_spec sources global_verify_command
-        # ONLY when the projected set is empty, and the boundary never widens
-        # an empty set, so a zero-module task keeps its global fallback
+        # module set.  The boundary never widens an empty set, so a
+        # zero-module task keeps its global fallback
         # (test_merge_boundary_effective_module_configs.py::
         # TestMergeBoundaryLeavesTheZeroModuleTaskAlone).
         spec = build_merge_verify_spec(self.req.config, self.effective_module_configs, task_files)
+        remote_spec = self._remote_spec(spec)
+        if (
+            self.runner is not None and remote_spec.narrow_gate is not None
+            and not merge_spec_fits_one_remote_argument(remote_spec)
+        ):
+            logger.warning(
+                'Task %s: the %s plan of merge %s does not fit one remote argument with its cache view; '
+                'it verifies on the local host instead of %s',
+                self.task_id, remote_spec.narrow_gate.resolution.value, self.merge_sha, self.runner.name,
+            )
+            return await dataclasses.replace(self, runner=None)._verdict(task_files, spec)
+        return await self._verdict(task_files, remote_spec)
+
+    async def _verdict(
+        self, task_files: tuple[str, ...] | None, spec: MergeVerifySpec,
+    ) -> MergeOutcome | MainRedRelease | None:
         started = time.monotonic()
         attempts = await self._dispatch_attempts(self._pool(task_files), spec)
         duration_ms = int((time.monotonic() - started) * 1000)
@@ -487,34 +629,59 @@ class _PostMergeVerify:
         await self._record_observations(attempts)
         # Called with the FINAL VerifyResult (after any retry) so the warm
         # per-test results are always the last-observed verify for this commit.
-        # A verdict that is no whole-tree evidence leaves the shadow map-less (INV-5).
-        if self.on_result is not None and verify.is_whole_tree_evidence:
+        # A verdict that ran no suite (narrow or trivial) leaves the shadow map-less (INV-5).
+        if self.on_result is not None and verify.ran_a_suite:
             self.on_result(verify)
         remote = self._cross_check_remote(verify)
         if remote is not None:
             verify = await cross_check_remote_green(
                 verify, self._cross_check(spec, task_files, remote),
             )
-        self._record_gate_resolution(verify, duration_ms=duration_ms)
-        self._deliver_verdict(verify, dispatched=attempts[-1], started=started)
+        if self.cover is not None:
+            verify = dataclasses.replace(verify, known_red_cover=self._wire_cover)
+        if self.schedule is not None:
+            verify = dataclasses.replace(verify, schedule_dispatch=self.schedule)
+            await record_verdict_outcome(
+                self.schedule, verify, self.effective_module_configs, tip_commit=self.merge_sha,
+                infrastructure_red=infra_red(verify) is not None, now=datetime.now(UTC),
+            )
+        self._record_gate_resolution(verify, duration_ms=duration_ms, dispatched=attempts[-1])
+        facts = self._verdict_facts(verify, dispatched=attempts[-1], started=started)
+        await self._record_harness_would_take(verify, duration_ms=duration_ms, dispatched=attempts[-1])
+        self._deliver_verdict(verify, facts)
         if not verify.passed:
             await self.git_ops.cleanup_merge_worktree(self.merge_wt)
-            return await red_verify_outcome(verify, self._red_verify_context())
+            return await red_verify_outcome(verify, self._red_verify_context(verify, facts))
         return await self._pass_outcome(verify)
 
-    async def _task_files(self) -> tuple[str, ...] | None:
-        """The verify's task files: the request's own, else derived on THIS host.
+    def _remote_spec(self, spec: MergeVerifySpec) -> MergeVerifySpec:
+        """*spec* with what only a remote reads off it: the schedule's selection, the narrow plan and the known-red cover.
 
-        Mechanism 5b: when Lever C is on and task_files was not supplied, the
-        scope is derived on the DISPATCHING host (which has a fresh main), so
-        the spec ships a faithful non-None task_files and the remote never
-        derives it against its own possibly-stale main.  Lever C off keeps the
-        local-only path byte-identical.
+        The local runners get all three by constructor. A narrow plan rides with the registry
+        verify.py::run_scoped_verification hands _run_narrow_gate locally (task 14033).
+        """
+        narrow = _narrow(self.gate_decision)
+        if self.runner is None:
+            return spec
+        return dataclasses.replace(
+            spec,
+            test_selection=self._test_selection or spec.test_selection,
+            narrow_gate=None if narrow is None else NarrowGateWire.of(
+                narrow, list(self.req.config.module_configs_or_empty.values()),
+            ),
+            known_red=self._wire_cover,
+        )
+
+    async def _task_files(self) -> tuple[str, ...] | None:
+        """The verify's scope, decided once, here on the dispatching host.
+
+        The scope is the request's own files, else ``_derive_task_files_from_git``
+        against this host's fresh main.  None (no diff, or git failed) is the
+        full gate, which every leg then runs (verify_runner.py::LocalRunner).
+        No leg derives a scope of its own.
         """
         if self.req.task_files is not None:
             return tuple(self.req.task_files)
-        if not self.req.config.enabled_verify_runners:
-            return None
         derived = await _derive_task_files_from_git(self.merge_wt, self.req.config)
         return tuple(derived) if derived else None
 
@@ -587,6 +754,8 @@ class _PostMergeVerify:
             narrow_gate=narrow_gate,
             chain_task_ids=None if members is None else members.task_ids,
             dispatch_reason=dispatch_reason,
+            test_selection=self._test_selection,
+            known_red=self._wire_cover,
         )
 
     def _holds_merge_lane_lease(self) -> bool:
@@ -612,7 +781,13 @@ class _PostMergeVerify:
         max_retries=0 inside the pool: post-merge verify hangs are usually
         deterministic, so only the two classified retries below re-dispatch.
         An ENOSPC red takes the prune-and-retry; any other infra-transient
-        red the bounded (possibly narrowed) retry loop — never both.
+        red the bounded retry loop — never both.  A
+        REMOTE run's disk-full red (:func:`infra_red` is ``DISK_FULL``, so an
+        unscoped-gate red carrying disk-full text stays a red) raises
+        ``RunnerUnavailable('host_disk_pressure')`` instead (task 7038):
+        pruning this dispatcher's worktrees frees nothing on the remote, so the
+        caller benches the host in the 'disk' class and re-runs the verify
+        elsewhere.
         """
         async with contextlib.AsyncExitStack() as stack:
             if self._holds_merge_lane_lease():
@@ -620,9 +795,14 @@ class _PostMergeVerify:
             first = await pool.dispatch(
                 self.merge_sha, spec, depth=self.depth, speculative=self.speculative,
                 chain_items=self.chain_items, chain_build_ms=self.chain_build_ms,
-                dispatch_facts=self.dispatch_facts,
+                dispatch_facts=self.dispatch_facts, schedule=self.schedule,
             )
             if not first.passed and verify_hit_enospc(first):
+                if self.runner is not None and infra_red(first) is InfraRed.DISK_FULL:
+                    raise RunnerUnavailable(
+                        f'{self.runner.name!r} ran out of disk during the verify: {first.summary}',
+                        kind='host_disk_pressure',
+                    )
                 return [first, *await self._retry_after_enospc(pool, spec)]
             if _infra_transient_red(first):
                 return [first, *await self._retry_infra_transient(pool, spec, first)]
@@ -636,6 +816,7 @@ class _PostMergeVerify:
             speculative=self.speculative, chain_items=self.chain_items,
             chain_build_ms=self.chain_build_ms,
             dispatch_facts=(self.dispatch_facts or MergeVerifyDispatchFacts()).as_retry(),
+            schedule=self.schedule,
         )
 
     async def _retry_after_enospc(
@@ -644,7 +825,8 @@ class _PostMergeVerify:
         """Prune stale _merge-* worktrees (never task worktrees) and retry once, within budget.
 
         ENOSPC is often a self-healing host condition, and always comes from
-        the scoped phase, before the unscoped gate runs.
+        the scoped phase, before the unscoped gate runs.  Local verifies only:
+        a remote's ENOSPC benches the host (:meth:`_dispatch_attempts`).
         """
         prior_enospc = self.enospc_retries.get(self.task_id, 0)
         if prior_enospc >= self.max_enospc:
@@ -664,11 +846,8 @@ class _PostMergeVerify:
     ) -> list[VerifyResult]:
         """The bounded retry of a classified infra-transient red (task ν, verify-scope-inversion-prd.md).
 
-        A NARROWED (failed-only) retry earns its own budget
-        (max_narrowed/narrowed_retries, task 2835), decoupled from the legacy
-        enospc_retries/max_enospc budget so an unrelated earlier ENOSPC can
-        never starve it; a non-narrowed retry shares the legacy budget.
-        reverify_member_solo never sets retry_failed_only; its budget is
+        Every retry re-runs the full gate on the
+        enospc_retries/max_enospc budget.  reverify_member_solo's budget is
         pinned by
         orchestrator/tests/test_merge_queue_train_attribution.py::TestReverifyMemberSoloContract::test_persistent_infra_transient_red_earns_one_full_retry
 
@@ -676,63 +855,19 @@ class _PostMergeVerify:
         storm-escape): a retry whose fresh category flips to a deterministic
         red exits at once and falls through to the generic block.
         """
-        narrowed_spec = await self._narrowed_retry_spec(first, spec)
-        narrowed = narrowed_spec is not None
-        if narrowed_spec is not None:
-            spec = narrowed_spec
-        retries, budget = (
-            (self.narrowed_retries, self.max_narrowed) if narrowed
-            else (self.enospc_retries, self.max_enospc)
-        )
+        retries, budget = self.enospc_retries, self.max_enospc
         attempts: list[VerifyResult] = []
         verify = first
         while _infra_transient_red(verify) and retries.get(self.task_id, 0) < budget:
             retries[self.task_id] = retries.get(self.task_id, 0) + 1
             logger.warning(
                 'Task %s: post-merge verify classified infra-transient '
-                '(category=%s); retrying verify (attempt=%d, budget=%d, narrowed=%s)',
-                self.task_id, verify.category, retries[self.task_id], budget, narrowed,
+                '(category=%s); retrying verify (attempt=%d, budget=%d)',
+                self.task_id, verify.category, retries[self.task_id], budget,
             )
             verify = await self._redispatch(pool, spec, retries[self.task_id])
             attempts.append(verify)
         return attempts
-
-    async def _narrowed_retry_spec(
-        self, attempt0_result: VerifyResult, spec: MergeVerifySpec,
-    ) -> MergeVerifySpec | None:
-        """The retry's spec narrowed to attempt-0's did-not-pass subset, or None to retry FULL.
-
-        Failed-only merge-verify retry PRODUCER (PRD verify-retry-failed-only
-        D2, re-wired in task 3059), built from THIS call's own attempt-0
-        result: build_attempt0_payload, then the INV-3 tree-OID corroboration
-        in assemble_retry_verify_env.  Guarded by req.retry_failed_only (D1,
-        task 2833).  Every fail-safe route returns None, so the retry runs
-        FULL on the legacy budget; a REMOTE dispatch skips the producer
-        altogether (verify_runner.py::MergeVerifySpec).  On a narrowed retry
-        the attempt-0 verdict map is copied into the shadow-baseline sink
-        (D4, §5.4) — only here, so an uncorroborated tree never seeds a stale
-        baseline.
-        """
-        if not self.req.retry_failed_only or self.runner is not None:
-            return None
-        # spec.verify_env is attempt-0's OWN build environment; threading it
-        # makes the `cargo nextest list` probe model the same build the verify
-        # performs — without it a warm lane's probe compiles cold.
-        attempt0 = await build_attempt0_payload(
-            self.merge_wt, attempt0_result, verify_env=spec.verify_env
-        )
-        if attempt0 is None:
-            return None
-        retry_env = await assemble_retry_verify_env(
-            self.git_ops, self.req, self.merge_wt, attempt0
-        )
-        if retry_env is None:
-            return None
-        if self.shadow_baseline_sink is not None:
-            self.shadow_baseline_sink.update(
-                {**attempt0.debug_verdicts, **attempt0.release_verdicts}
-            )
-        return dataclasses.replace(spec, verify_env={**spec.verify_env, **retry_env})
 
     async def _record_observations(self, attempts: list[VerifyResult]) -> None:
         """Record EVERY attempt's flake observations, oldest first (task ε).
@@ -784,14 +919,15 @@ class _PostMergeVerify:
         """The remote whose green the local trust anchor must re-verify before it lands, if any.
 
         A REMOTE dispatch's REAL-suite green, with
-        verify_cross_check_remote_green on.  A verdict that is no whole-tree
-        evidence (a trivial config-only pass, or a narrow gate's) has no full
-        suite to cross-check; it is left to the known-red gate.
+        verify_cross_check_remote_green on; a pass over a known red counts, and
+        the trust anchor subtracts the same cover.  A verdict that ran no suite
+        (a trivial config-only pass, or a narrow gate's) has nothing to
+        cross-check; it is left to the known-red gate.
         """
         if (
             self.runner is not None
             and verify.passed
-            and verify.is_whole_tree_evidence
+            and verify.ran_a_suite
             and self.req.config.verify_cross_check_remote_green
         ):
             return self.runner
@@ -809,9 +945,9 @@ class _PostMergeVerify:
             record_observation=self._record_observation,
         )
 
-    def _record_gate_resolution(self, verify: VerifyResult, *, duration_ms: int) -> None:
+    def _record_gate_resolution(self, verify: VerifyResult, *, duration_ms: int, dispatched: VerifyResult) -> None:
         """Record the gate this verify decided, the gate its final verdict ran, a narrow verdict's commands,
-        and the *duration_ms* wall time of its dispatch attempts.
+        the host whose verdict it is, and the *duration_ms* wall time of its dispatch attempts.
 
         ``base_sha`` is where the classified delta starts: ``narrow_gate_base`` for a gate this verify
         decided, the handed base for a ``decided_gate``; ``decided_by`` says which.
@@ -836,22 +972,47 @@ class _PostMergeVerify:
             'decided_by': 'merge_verify' if self.decided_gate is None else self.decided_gate.decided_by,
             'merge_sha': self.merge_sha,
             'duration_ms': duration_ms,
+            'runner': self._verdict_host(verify, dispatched),
         })
 
-    def _deliver_verdict(self, verify: VerifyResult, *, dispatched: VerifyResult, started: float) -> None:
+    async def _record_harness_would_take(
+        self, verify: VerifyResult, *, duration_ms: int, dispatched: VerifyResult,
+    ) -> None:
+        """Record the log-mode harness-gate evidence (task 5417); it never alters the verdict."""
+        base_sha = self._own_gate_base
+        if base_sha is None:
+            return
+        await record_would_take(
+            self.event_store, task_id=self.task_id, merge_wt=self.merge_wt,
+            base_sha=base_sha, merge_sha=self.merge_sha, verdict=verify,
+            runner=self._verdict_host(verify, dispatched), duration_ms=duration_ms,
+        )
+
+    def _verdict_host(self, verify: VerifyResult, dispatched: VerifyResult) -> str:
+        """The host whose verdict *verify* is: the handed remote for its own dispatched verdict, else local."""
+        return self.runner.name if self.runner is not None and verify is dispatched else LocalRunner.name
+
+    def _verdict_facts(self, verify: VerifyResult, *, dispatched: VerifyResult, started: float) -> VerdictFacts | None:
+        """*verify*'s facts, computed once for the verdict sink and the red path; None when they cannot be."""
+        try:
+            host = self._verdict_host(verify, dispatched)
+            return verdict_facts(verify, duration_secs=time.monotonic() - started, host=host)
+        except Exception:
+            logger.exception('Task %s: the facts of merge %s could not be read', self.task_id, self.merge_sha)
+            return None
+
+    def _deliver_verdict(self, verify: VerifyResult, facts: VerdictFacts | None) -> None:
         """Hand the verdict sink *verify*'s facts and *verify*, once; a failed delivery never fails the verify."""
-        if self.verdict_sink is None:
+        if self.verdict_sink is None or facts is None:
             return
         try:
-            host = self.runner.name if self.runner is not None and verify is dispatched else LocalRunner.name
-            facts = verdict_facts(verify, duration_secs=time.monotonic() - started, host=host)
             self.verdict_sink(facts, verify)
         except Exception:
             logger.exception(
                 'Task %s: the verdict of merge %s did not reach the lane', self.task_id, self.merge_sha,
             )
 
-    def _red_verify_context(self) -> RedVerifyContext:
+    def _red_verify_context(self, verify: VerifyResult, facts: VerdictFacts | None) -> RedVerifyContext:
         # HOST-AFFINITY (task 2565): recorded, never steered by.  getattr's
         # True default covers a runner-like object that omits is_local.
         return RedVerifyContext(
@@ -860,10 +1021,28 @@ class _PostMergeVerify:
             event_store=self.event_store, escalation_queue=self.escalation_queue,
             dry_run_handles=self.dry_run_handles,
             main_health_probe_handles=self.main_health_probe_handles,
-            merge_base_sha=self.merge_base_sha, main_sha=self.main_sha,
+            merge_base_sha=self.merge_base_sha, main_sha=self.main_sha, merge_sha=self.merge_sha or None,
             origin_is_local=self.runner is None or getattr(self.runner, 'is_local', True),
             own_members=self.chain_items,
+            on_main_probe_answer=(
+                None if self.schedule is None else functools.partial(main_probe_answered, self.schedule)
+            ),
+            root_commit=None if self.schedule_tree is None else self.schedule_tree.tree.root_commit,
+            known_red=self.known_red,
+            facts=facts,
+            # The schedule's Mode has no `on` until leaf C1, so every failing file counts as stale.
+            stale_files=None,
+            member_task_ids=self._member_task_ids,
+            will_be_scanned=self._will_be_scanned(verify, facts),
         )
+
+    def _will_be_scanned(self, verify: VerifyResult, facts: VerdictFacts | None) -> bool:
+        """Whether the culprit scan takes this red, by its one rule
+        (``merge_lane/scan_lane.py::ScanQueue.would_scan``), over the tree the scan queue is later handed."""
+        if self.known_red is None:
+            return False
+        tree = None if self.schedule_tree is None else self.schedule_tree.tree
+        return self.known_red.would_scan(self.chain_items, facts, tree, verify)
 
     async def _pass_outcome(self, verify: VerifyResult) -> MergeOutcome | None:
         withheld = await self._withheld_partial_pass(verify)
@@ -888,7 +1067,10 @@ class _PostMergeVerify:
             _pass_main_sha = await self.git_ops.get_main_sha()
         except Exception:
             _pass_main_sha = ''
-        _known_red_ids = known_failing_ids_on_main(_pass_main_sha) if _pass_main_sha else frozenset()
+        _known_red_ids = unowned_ids(
+            self.known_red, known_failing_ids_on_main(_pass_main_sha) if _pass_main_sha else frozenset(),
+            mode=self.req.config.merge_known_red.mode,
+        )
         if not _known_red_ids:
             return None
         # A distinct WITHHELD warning, not the ordinary main-red-churn line, so

@@ -14,6 +14,7 @@ import re
 from collections.abc import Sequence
 from dataclasses import dataclass
 
+from fused_memory.content_amend_contract import PARENT_CONTENT_FROZEN_NOTE
 from fused_memory.models.reconciliation import EventType, ReconciliationEvent
 from fused_memory.services.unlanded_branch_paths import (
     ProbeOutcome,
@@ -105,7 +106,8 @@ def build_unlanded_path_flag(task_id: object, probe: UnlandedPathsProbe, offende
             'Read each cited memory. If it presents a listed path as part of the '
             "task's delivered work, amend it in place with update_memory (keep the "
             'memory id) to record that the branch removed that path before merge '
-            f'{merge}. If the memory already records the removal, dismiss this flag.'
+            f'{merge}. If the memory already records the removal, dismiss this flag. '
+            + PARENT_CONTENT_FROZEN_NOTE
         ),
         'cited_memories': [{'memory_id': memory_id, 'store': 'mem0'} for memory_id, _ in offenders],
     }

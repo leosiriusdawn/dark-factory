@@ -18,7 +18,7 @@ import pytest
 import pytest_asyncio
 
 from fused_memory.config.schema import WriteJournalGrowthAlarmConfig
-from fused_memory.middleware import _folded_escalation
+from fused_memory.escalators import folded_escalation
 from fused_memory.services.journal_growth_alarm import (
     JournalCeiling,
     JournalGrowthAlarm,
@@ -375,7 +375,7 @@ class TestCheck:
 
 
 _needs_escalation = pytest.mark.skipif(
-    not _folded_escalation.HAS_ESCALATION,
+    not folded_escalation.HAS_ESCALATION,
     reason='escalation package unavailable (minimal env); the HAS_ESCALATION '
            'no-op arm is covered separately below',
 )
@@ -467,7 +467,7 @@ class TestEscalationFailSoft:
     async def test_without_the_escalation_package_both_the_breach_and_the_lost_escalation_warn(
         self, journal, tmp_path, caplog, monkeypatch
     ):
-        monkeypatch.setattr(_folded_escalation, 'HAS_ESCALATION', False)
+        monkeypatch.setattr(folded_escalation, 'HAS_ESCALATION', False)
         caplog.set_level(logging.WARNING, logger=_ALARM_LOGGER)
         alarm = JournalGrowthAlarm(
             journal,

@@ -9,7 +9,7 @@ reads joins it here.
 from __future__ import annotations
 
 from dashboard.api.escalations import _analytics_memo_clear
-from dashboard.app import _memory_evals_cache_clear
+from dashboard.api.memory_evals import _memory_evals_cache_clear
 from dashboard.data import escalation_corpus
 from dashboard.data.active_tasks import reset_task_snapshot_state
 from dashboard.data.prd_signal import clear_prd_documents

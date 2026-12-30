@@ -32,6 +32,7 @@ from legibility import config as config_mod
 from legibility import plan_deviation_census as mod
 from orchestrator.artifacts import TaskArtifacts
 from orchestrator.mcp import plan_tools
+from orchestrator.mcp.markup_sink import MarkupChannels
 from shared.plan_deviation import DEVIATION_KINDS, DeviationRecord
 from shared.testing_mcp_stub import StubMcpServer
 
@@ -461,7 +462,8 @@ def test_plan_reader_returns_one_utc_finalized_plan_per_finalized_document(tmp_p
 async def _plan_and_deviate(worktree: Path, task_id: str, kind: str) -> None:
     artifacts = TaskArtifacts.for_task(worktree, task_id)
     artifacts.init(task_id, f'title {task_id}', 'description')
-    async with Client(plan_tools.create_server(artifacts)) as client:
+    server = plan_tools.create_server(artifacts, channels=MarkupChannels.production())
+    async with Client(server) as client:
         for tool, arguments in (
             ('create_plan', {
                 'task_id': task_id, 'title': f'title {task_id}', 'analysis': 'analysis',
@@ -1010,7 +1012,7 @@ class _FakeCallTool:
     def __init__(self, **responses: object) -> None:
         self.calls: list[tuple[str, dict]] = []
         self.responses: dict[str, object] = {
-            'get_pending_escalations': {'result': []},
+            'get_pending_escalations': [],
             'escalate_info': {'id': MINTED_ID, 'status': 'queued', 'level': 0},
             **responses,
         }
@@ -1128,7 +1130,7 @@ def test_run_files_through_the_escalation_server_on_the_configured_port(tmp_path
     named by cfg.escalation_port and files exactly one escalate_info."""
     _write_positive_control(tmp_path)
     answers = {
-        'get_pending_escalations': {'result': []},
+        'get_pending_escalations': [],
         'escalate_info': {'id': MINTED_ID, 'status': 'queued', 'level': 0},
     }
 
@@ -1289,9 +1291,9 @@ def test_run_after_the_cooldown_files_again(tmp_path, days_ago):
 
 def test_run_a_pending_census_escalation_blocks_a_refile(tmp_path):
     _write_positive_control(tmp_path)
-    fake = _FakeCallTool(get_pending_escalations={
-        'result': [{'id': 'esc-x', 'task_id': SYNTHETIC_TASK_ID, 'status': 'pending'}],
-    })
+    fake = _FakeCallTool(get_pending_escalations=[
+        {'id': 'esc-x', 'task_id': SYNTHETIC_TASK_ID, 'status': 'pending'},
+    ])
 
     line = _run(tmp_path, fake)
 
@@ -1304,9 +1306,10 @@ def test_run_a_pending_census_escalation_blocks_a_refile(tmp_path):
 @pytest.mark.parametrize('response', [
     ConnectionError('connection refused'),
     {'unexpected': 'shape'},
-    [{'id': 'esc-x'}],
+    {'result': [{'id': 'esc-x'}]},
+    {'error': 'refused', 'error_type': 'Boom'},
     {'result': 'not a list'},
-])
+], ids=['unreachable', 'unexpected-shape', 'pre-6722-wrapper', 'error-refusal', 'result-not-a-list'])
 def test_run_a_failed_pending_check_files_nothing(tmp_path, caplog, response):
     caplog.set_level(logging.DEBUG, logger=_LOGGER)
     _write_positive_control(tmp_path)

@@ -16,9 +16,9 @@ import pytest
 from _process_tree_fakes import claude_process_tree
 from _session_hook_fixtures import assert_hook_env_isolated, isolate_hook_env
 from _shared_host_fixtures import REQUIRES_PROC, running_shared_host, write_legacy_host_pointer
+from shared.session import records as session_records
 
 from orchestrator import session_hooks as sh
-from orchestrator import session_records
 
 pytestmark = [REQUIRES_PROC, pytest.mark.medium]
 

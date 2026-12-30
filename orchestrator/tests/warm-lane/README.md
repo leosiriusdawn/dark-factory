@@ -132,6 +132,34 @@ are the test half of
 
 Neither block has a skip guard.
 
+**Task 14277** ported reify task 8635's coverage of the worktrees-dir env
+contract, from reify branch `task/8635` at `dffe35b355` (2026-12-16; not yet on
+reify main when copied). It is the test half of
+[`orchestrator/scripts/warm-lane/README.md`](../../scripts/warm-lane/README.md)
+"Delta 21":
+
+- **`test_warm_lane_gc.sh`** gains A5's extra assert (the missing-option
+  error names `REIFY_WARM_LANE_WORKTREES`) and **A13** (3 asserts), reify's A11
+  renamed because `test_warm_lane_gc_native.sh` already owns A10, A11a-A11n
+  and A12. A13's fixture stages every lib whose guard precedes the new one, so
+  it swaps reify's `lib_lane_lock.sh` for dark-factory's `lib_lane_state.sh`.
+  It also gains **H7-H10**, verbatim: retired names refused before anything is
+  reset; the ambient `REIFY_WARM_LANE_MOUNT` / `REIFY_WARM_LANE_WORKTREES`
+  default; and the no-half-fill rule.
+- **`test_warm_lane_gc_sweep.sh`** gains **Block E** (E1-E5, 18 asserts).
+  E5 stages `lib_live_refs.sh` from `$WARM_LANE_SCRIPTS_DIR`, per Delta 1.
+- Two dark-factory-native cases, **gc A14** and **sweep A5** (3 asserts each),
+  pin that each script's `--help` renders the retired names from the lib's
+  `WARM_LANE_WORKTREES_RETIRED` array rather than typing them out. Each copies
+  the script and its libs into a temp dir, appends a made-up fifth name to the
+  copied lib's array, and asserts `--help` names it.
+- Both ported suites carry reify's six-name ambient-env scrub verbatim, right
+  after their banner line, so they stay diffable against reify.
+  `test_warm_lane_gc_native.sh` gets no scrub of its own: the pytest driver's
+  `_sanitized_env` already strips every `REIFY_*` name before any suite runs.
+
+None of it adds a skip guard.
+
 Six suites carry further dark-factory-native asserts:
 
 - **Task 5940:** `test_provision_warm_lane_fs.sh` N4, `test_warm_lane_disk_guard.sh` A10,
@@ -1112,17 +1140,22 @@ obligations follow:
   deliverable as "a recorded go/no-go with the log evidence", which the lane's
   record satisfies.
 
-Each item carries `@pytest.mark.timeout(960)` with an inner subprocess timeout
-of 900s (raised from 360/300 on 2026-07-30 — rationale and arithmetic on
-`SUBPROC_TIMEOUT`). The two move together and never independently: the marker
-must stay strictly above the subprocess timeout, and the 60s gap is the
-post-kill recovery `communicate(timeout=30)` doubled. The marker is required
-because `orchestrator/pyproject.toml` sets
-`timeout = 60` with `timeout_method = "thread"` and `--max-worker-restart=0`: a
-bare local `pytest tests/warm-lane` would otherwise get 60s, and an over-limit
-item `os._exit()`s its whole xdist worker. Keeping the subprocess timeout
-strictly below the pytest timeout means a hung bash test fails as one clean
-pytest failure with its stdout/stderr captured.
+Each item carries `@pytest.mark.timeout(960, func_only=True)` with an inner
+subprocess timeout of 900s (raised from 360/300 on 2026-07-30 — rationale and
+arithmetic on `SUBPROC_TIMEOUT`). The two move together and never
+independently: the marker must stay strictly above the subprocess timeout, and
+the 60s gap is the post-kill recovery `communicate(timeout=30)` doubled. The
+marker exists so that a bare local `pytest tests/warm-lane` does not inherit the
+much smaller default timeout in `orchestrator/pyproject.toml`. `func_only`
+confines its alarm to the test function: without it the alarm also covers
+pytest's own report formatting. On 2026-12-23 `test_warm_lane_gc.sh` overran
+900s under host load, the 960s alarm fired while pytest was formatting that
+failure, the xdist worker died with INTERNALERROR (exit 3), the remaining suites
+never ran, and the offline lane could name no failing test (task 15208; passes
+20261223T103506-f49272 and 20261223T211948-ec8d5e). With `func_only` a hung bash
+test fails as one clean pytest failure with its stdout/stderr captured;
+`orchestrator/tests/test_warm_lane_bash_timeout_scope.py` is the executable
+proof.
 
 Delivering that failure shape takes an explicit `Popen` with
 `start_new_session=True` plus a `killpg` on timeout, not a plain

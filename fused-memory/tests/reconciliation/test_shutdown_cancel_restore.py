@@ -1,7 +1,7 @@
-"""A cancellation between a run's drain and its journal row re-buffers that run's
-events, and a cancellation during a failed chunk's restore does not suppress its
-escalation (task 6695). A cancellation after the run row but before the stages
-ends that run failed and re-buffers its events (task 9655)."""
+"""A run's drain follows its journal row (task 9757), so a cancellation before the
+row leaves that run's events never drained. A cancellation after the row but
+before the stages ends that run failed and re-buffers its events (task 9655), and
+a cancellation during a failed chunk's restore does not suppress its escalation."""
 from __future__ import annotations
 
 import asyncio
@@ -21,10 +21,12 @@ from fused_memory.models.reconciliation import (
     EventType,
     ReconciliationEvent,
     RunStatus,
+    StageId,
+    StageReport,
 )
 from fused_memory.reconciliation.harness import BacklogIterator
 from reconciliation.blocked_calls import block_first_call, wait_until_entered
-from reconciliation.harness_fixtures import make_harness_config, open_harness
+from reconciliation.harness_fixtures import make_harness_config, open_harness, stub_stage_runs
 
 pytestmark = pytest.mark.medium
 
@@ -73,7 +75,7 @@ async def _cancel_once_entered(
 
 
 @pytest.mark.asyncio
-async def test_project_loop_shutdown_cancel_before_the_run_row_restores_the_drained_events(
+async def test_project_loop_shutdown_cancel_before_the_run_row_leaves_the_events_buffered(
     harness, monkeypatch,
 ):
     await _push_events(harness, 2)
@@ -88,7 +90,7 @@ async def test_project_loop_shutdown_cancel_before_the_run_row_restores_the_drai
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize('blocked', ['record_chunk_boundary', 'start_run'])
-async def test_backlog_iterator_shutdown_cancel_before_the_run_row_restores_the_in_flight_chunk(
+async def test_backlog_iterator_shutdown_cancel_before_the_run_row_leaves_the_in_flight_chunk_buffered(
     harness, monkeypatch, blocked,
 ):
     await _push_events(harness, 3)
@@ -106,16 +108,24 @@ async def test_backlog_iterator_shutdown_cancel_before_the_run_row_restores_the_
 async def test_backlog_chunk_failure_escalates_even_when_a_cancel_lands_during_its_restore(
     harness, escalation_queue, monkeypatch,
 ):
-    """The cancel stands in for the iteration deadline expiring mid-restore."""
+    """The cancel stands in for the iteration deadline expiring mid-restore. The
+    chunk run's recon_failure is filed before its bookkeeping (task 5545), so the
+    cancel cannot suppress it, and the restore still lands."""
     await _push_events(harness, 1)
-    monkeypatch.setattr(
-        harness.journal, 'record_chunk_boundary',
-        AsyncMock(side_effect=RuntimeError('disk I/O error')),
-    )
+
+    async def stage_1_raises(self, events, watermark, prior_reports, run):
+        if self.stage_id is StageId.memory_consolidator:
+            raise RuntimeError('chunk exploded')
+        now = datetime.now(UTC)
+        return StageReport(stage=self.stage_id, started_at=now, completed_at=now)
+
+    stub_stage_runs(monkeypatch, stage_1_raises)
     original_restore = harness.buffer.restore_drained
     iterator_task_ref: list[asyncio.Task[None]] = []
+    restores_entered: list[str] = []
 
     async def restore_cancelling_the_iterator(*args, **kwargs):
+        restores_entered.append(kwargs['run_id'])
         iterator_task_ref[0].cancel()
         return await original_restore(*args, **kwargs)
 
@@ -130,8 +140,29 @@ async def test_backlog_chunk_failure_escalates_even_when_a_cancel_lands_during_i
     await asyncio.gather(*(asyncio.all_tasks() - tasks_before))
 
     assert task.cancelled()
+    assert [e for e in escalation_queue.get_pending() if e.category == 'recon_failure']
+    [run] = await harness.journal.get_recent_runs(PROJECT_ID)
+    assert restores_entered == [run.id]
+    assert run.status == RunStatus.failed
+    assert await harness.buffer.count_buffered(PROJECT_ID) == 1
+
+
+@pytest.mark.asyncio
+async def test_backlog_chunk_boundary_failure_escalates_and_drains_nothing(
+    harness, escalation_queue, monkeypatch,
+):
+    await _push_events(harness, 1)
+    monkeypatch.setattr(
+        harness.journal, 'record_chunk_boundary',
+        AsyncMock(side_effect=RuntimeError('disk I/O error')),
+    )
+    iterator = BacklogIterator(harness.config, harness.journal, harness.buffer, harness)
+
+    await iterator.run(PROJECT_ID)
+
     assert [e for e in escalation_queue.get_pending() if e.category == 'recon_backlog_overflow']
     assert await harness.buffer.count_buffered(PROJECT_ID) == 1
+    assert await harness.journal.get_recent_runs(PROJECT_ID) == []
 
 
 @pytest.mark.asyncio
@@ -154,8 +185,9 @@ async def test_run_full_cycle_cancel_during_the_pre_stage_reads_ends_the_run_fai
     run = await harness.journal.get_run(RUN_ID)
     assert run is not None
     assert run.status == RunStatus.failed
-    assert run.stage_reports['_error']['error_type'] == 'CancelledError'
-    assert run.stage_reports['_error']['failed_stage'] is None
+    assert run.error is not None
+    assert run.error.error_type == 'CancelledError'
+    assert run.error.failed_stage is None
     assert await harness.buffer.count_buffered(PROJECT_ID) == 2
     assert harness.recon_busy_snapshot() == []
 

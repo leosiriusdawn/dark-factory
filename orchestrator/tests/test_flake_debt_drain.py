@@ -16,16 +16,22 @@ import asyncio
 import contextlib
 import functools
 import logging
+import threading
+from collections.abc import Sequence
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
 from _flake_golden import merge_gate_regression_detail
 from _flake_ledger_fakes import FakeLedgerTaskClient, RecordingQueue
+from escalation.filing import SentinelSubject, subject_for
+from escalation.models import Sentinel
 from escalation.queue import EscalationQueue
+from shared.task_deferral import UntilConditionDeferral, record_to_json
 from shared.task_submit import SubmitOutcome
 
 from orchestrator import flake_debt_drain
+from orchestrator.failing_test_owner import FAILING_TEST_KEYS, FailingTest, owner_metadata
 from orchestrator.flake_debt_drain import (
     REGRESSED_AFTER_RESOLUTION,
     STALE_DUE_ESCALATION_ROLE,
@@ -83,6 +89,16 @@ class _RaisingTaskClient:
     async def commit_planning(self, task_ids: list[str]) -> None:
         raise RuntimeError('commit_planning exploded')
 
+    async def find_tasks_by_metadata(
+        self, key: str, value: str | None, statuses: Sequence[str], *, include_value: bool = False,
+    ) -> tuple[list[dict], Exception | None]:
+        raise RuntimeError('find_tasks_by_metadata exploded')
+
+    async def merge_task_metadata(
+        self, task_id: str, metadata: dict, *, additive: bool,
+    ) -> Exception | None:
+        raise RuntimeError('merge_task_metadata exploded')
+
 
 class _FakeAncestry:
     """The drain's ancestry port: ``{(commit, head): True | False | None}``, *default* for
@@ -98,6 +114,18 @@ class _FakeAncestry:
     async def is_ancestor_checked(self, ancestor: str, descendant: str) -> bool | None:
         self.calls.append((ancestor, descendant))
         return self.answers.get((ancestor, descendant), self.default)
+
+
+class _ThreadRecordingQueue(RecordingQueue):
+    """A recording queue that also keeps the thread each submit ran on, by record id."""
+
+    def __init__(self, queue_dir: Path) -> None:
+        super().__init__(queue_dir)
+        self.submit_threads: dict[str, int] = {}
+
+    def submit(self, escalation) -> str:
+        self.submit_threads[escalation.id] = threading.get_ident()
+        return super().submit(escalation)
 
 
 class _Clock:
@@ -206,6 +234,35 @@ class TestDrainFilesTheOwner:
         assert _items(db) == []
         assert client.filed == ['deflake-1'], 'the retry completes the owner, files no second'
         assert client.status('deflake-1') == 'pending'
+
+    async def test_an_owner_held_by_its_deferral_settles_the_item(
+        self, tmp_path: Path,
+    ) -> None:
+        """An owner parked by an until_condition hold answers for its debt: the ledger
+        keeps it and commits nothing, so the drain's verdict is the ledger's and the item
+        settles rather than retrying OWNER_DEFERRED until the hold is lifted."""
+        db, clock = _db(tmp_path), _Clock()
+        held = UntilConditionDeferral(
+            condition='the flaky fixture is rewritten upstream',
+            deferred_at=clock.now,
+            stamped_at=clock.now,
+            stamped_by='claude-interactive',
+        )
+        client = FakeLedgerTaskClient(
+            status_after_submit='deferred',
+            planning_commits=False,
+            deferrals={'deflake-1': record_to_json(held)},
+        )
+        _enqueue(db, A, 0, at=clock.now)
+
+        report = await _pass(db, client, clock)
+
+        assert report.settled == 1
+        assert _items(db) == []
+        assert client.filed == ['deflake-1'], 'a held owner is kept, never refiled'
+        assert client.status('deflake-1') == 'deferred'
+        row = read_debt(db, A)
+        assert row is not None and row.owner_task_id == 'deflake-1'
 
     async def test_a_failed_filing_stays_due_until_the_backoff_and_files_once(
         self, tmp_path: Path,
@@ -521,6 +578,26 @@ class TestRegressionFromTheDrain:
             assert test_id in task_id and f'cycle-{cycle}' in task_id, task_id
             assert f'(cycle {cycle})' in summary, summary
             assert commit in ref, ref
+
+    async def test_the_regression_is_written_off_the_loop_through_the_registered_prefix(
+        self, tmp_path: Path,
+    ) -> None:
+        loop_thread = threading.get_ident()
+        db, clock, client = _db(tmp_path), _Clock(), FakeLedgerTaskClient()
+        queue = _ThreadRecordingQueue(tmp_path / 'queue')
+
+        await self._regress(db, client, clock, queue)
+
+        (esc,) = queue.regressions()
+        assert queue.submit_threads[esc.id] != loop_thread
+        assert (esc.level, esc.severity, esc.agent_role) == (
+            2, 'critical', 'orchestrator-flake-ledger',
+        )
+        assert esc.task_id == f'flake-regressed-after-resolution:{A}:cycle-2'
+        assert esc.id.startswith('esc-flake-regressed-after-resolution-'), esc.id
+        subject = subject_for(esc.task_id)
+        assert isinstance(subject, SentinelSubject)
+        assert subject.sentinel is Sentinel.FLAKE_REGRESSED_AFTER_RESOLUTION
 
     async def test_a_commitless_resolution_is_named_as_such(self, tmp_path: Path) -> None:
         db, clock, client = _db(tmp_path), _Clock(), FakeLedgerTaskClient()
@@ -856,6 +933,27 @@ class TestStaleItemEscalation:
         assert resolved.resolved_by == STALE_DUE_ESCALATION_ROLE
         assert len([e for e in queue.submitted if e.task_id == STALE_DUE_ESCALATION_SENTINEL]) == 2
 
+    async def test_the_stale_record_is_written_off_the_loop_carrying_the_claimant(
+        self, tmp_path: Path,
+    ) -> None:
+        loop_thread = threading.get_ident()
+        db, clock = _db(tmp_path), _Clock(T0 + timedelta(minutes=31))
+        client = FakeLedgerTaskClient(unreachable=True)
+        queue = _ThreadRecordingQueue(tmp_path / 'queue')
+        _enqueue(db, A, 0, at=T0)
+
+        await run_drain_pass(
+            db, PROJECT, task_client=client, git=None, escalation_queue=queue,
+            filing_claimant_run_id='run-9810', clock=clock,
+        )
+
+        (stale,) = queue.stale_records()
+        assert queue.submit_threads[stale.id] != loop_thread
+        assert stale.filing_claimant_run_id == 'run-9810'
+        assert (stale.level, stale.severity, stale.category, stale.agent_role) == (
+            1, 'blocking', 'infra_issue', STALE_DUE_ESCALATION_ROLE,
+        )
+
     async def test_a_parked_stale_record_closes_with_a_resolution_class(
         self, tmp_path: Path,
     ) -> None:
@@ -948,6 +1046,89 @@ class TestTaskClientBounds:
 
         assert report.stop is DrainStop.TASK_CLIENT_FAILED
         assert _item(db, A).last_error == DueFailure.TASK_CLIENT_FAILED.value
+
+
+
+class _IndexFaultClient(FakeLedgerTaskClient):
+    """The ledger fake, with an owner index that can fail: *lookup* and *write* name a
+    fault ('raises', 'error', 'hangs'), *owner* is an open task indexed for :data:`A`."""
+
+    def __init__(self, *, lookup: str | None = None, write: str | None = None,
+                 owner: str | None = None) -> None:
+        super().__init__(statuses={owner: 'pending'} if owner else None)
+        self.lookup, self.write, self.owner = lookup, write, owner
+        self.lookup_calls: list[tuple[str, str | None, tuple[str, ...], bool]] = []
+        self.write_calls: list[tuple[str, dict, bool]] = []
+
+    @staticmethod
+    async def _fault(kind: str | None, name: str) -> Exception | None:
+        if kind == 'hangs':
+            await asyncio.Event().wait()
+        if kind == 'raises':
+            raise RuntimeError(f'{name} exploded')
+        return ConnectionError(f'{name} unreachable') if kind == 'error' else None
+
+    async def find_tasks_by_metadata(
+        self, key: str, value: str | None, statuses: Sequence[str], *, include_value: bool = False,
+    ) -> tuple[list[dict], Exception | None]:
+        self.lookup_calls.append((key, value, tuple(statuses), include_value))
+        if (error := await self._fault(self.lookup, 'find_tasks_by_metadata')) is not None:
+            return [], error
+        if self.owner is None:
+            return [], None
+        keys = owner_metadata([FailingTest.parse(A)])[FAILING_TEST_KEYS]
+        return [{'task_id': self.owner, 'status': 'pending', 'matched_value': keys}], None
+
+    async def merge_task_metadata(
+        self, task_id: str, metadata: dict, *, additive: bool,
+    ) -> Exception | None:
+        self.write_calls.append((task_id, metadata, additive))
+        return await self._fault(self.write, 'merge_task_metadata')
+
+
+@pytest.mark.asyncio
+class TestTheOwnerIndexSeamIsWatched:
+    """The drain watches the two owner-index methods as it watches the other four: a
+    raise, a timeout or an error half fails the attempt, in band, and it is retried."""
+
+    async def test_both_methods_are_forwarded_include_value_too(self, tmp_path: Path) -> None:
+        db, clock, client = _db(tmp_path), _Clock(), _IndexFaultClient(owner='9001')
+        _enqueue(db, A, 0, at=clock.now)
+
+        report = await _pass(db, client, clock)
+
+        assert report == DrainPassReport(attempted=1, settled=1, failed=0, stop=None)
+        assert [call[3] for call in client.lookup_calls] == [True]
+        assert [call[0] for call in client.write_calls] == ['9001']
+        assert client.filed == []
+
+    @pytest.mark.parametrize(('lookup', 'write'), [
+        ('raises', None), ('error', None), (None, 'raises'), (None, 'error'),
+        pytest.param('hangs', None, marks=pytest.mark.timing(reason='the drain per-call timeout is the behaviour under test')),
+        pytest.param(None, 'hangs', marks=pytest.mark.timing(reason='the drain per-call timeout is the behaviour under test')),
+    ])
+    async def test_a_failure_fails_the_attempt_and_is_retried_with_backoff(
+        self, tmp_path: Path, monkeypatch, lookup: str | None, write: str | None,
+    ) -> None:
+        if 'hangs' in (lookup, write):
+            monkeypatch.setattr(flake_debt_drain, '_TASK_CLIENT_CALL_TIMEOUT_SECS', 0.05)
+        db, clock = _db(tmp_path), _Clock()
+        client = _IndexFaultClient(lookup=lookup, write=write, owner='9001')
+        _enqueue(db, A, 0, at=clock.now)
+
+        report = await _pass(db, client, clock)
+
+        assert (report.attempted, report.failed, report.stop) == (1, 1, DrainStop.TASK_CLIENT_FAILED)
+        assert _item(db, A).last_error == DueFailure.TASK_CLIENT_FAILED.value
+        assert client.filed == []
+        client.lookup = client.write = None
+        clock.advance(timedelta(minutes=1))
+        assert (await _pass(db, client, clock)).attempted == 0, 'not retried before the backoff'
+        clock.advance(timedelta(minutes=5))
+        assert (await _pass(db, client, clock)).settled == 1
+        row = read_debt(db, A)
+        assert row is not None and row.owner_task_id == '9001'
+        assert _items(db) == []
 
 
 # ---------------------------------------------------------------------------

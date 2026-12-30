@@ -19,57 +19,60 @@ behaviour with no committed anchor, so the fix has to author the guardrail on
 both sides — a prompt policy up front and this registry-backed code gate as
 the backstop.
 
-**Why a new registry rather than reusing a near-neighbour.**  Three existing
-allowlists answer different questions and each would give a wrong answer here:
+**Why a registry of its own rather than reusing a near-neighbour.**  The
+agent_id grammar itself lives once, in
+``shared/agent_identity.py::AGENT_KIND_PREFIXES``: this module classifies by
+``parse_agent_identity`` and decides only WHICH kinds count as house writers.
+Three neighbouring questions get different answers from that same parse, and
+each would be wrong here:
 
-* ``shared.task_transitions.derive_actor_class`` maps every *unrecognised*
-  agent_id to ``ActorClass.HUMAN`` as its safe-open default, so
-  ``claude-task-3138-architect`` and ``attacker-xyz`` classify identically.
+* ``shared/agent_identity.py::AgentIdentity.actor_class`` maps every
+  *unrecognised* agent_id to ``ActorClass.HUMAN`` as its safe-open default, so
+  ``claude-task-3138-architect`` and ``attacker-xyz`` share an actor class.
   It structurally cannot separate known-house from unknown — which is the
-  entire gate.
-* ``stats_verifier._KNOWN_STAGE_AGENT_IDS`` covers only the three exact
+  entire gate.  The kind (``TASK_AGENT`` against ``OTHER``) can.
+* ``stats_verifier._KNOWN_STAGE_AGENT_IDS`` covers only the canonical
   recon-stage ids, missing ``claude-task-*`` / ``orchestrator-task-*`` /
   ``claude-interactive``.
-* ``standing_decision_writer.HUMAN_AUTHORED_AGENT_ID_PREFIXES`` is
-  ``('claude-interactive',)`` and *deliberately* excludes agent/stage ids to
-  preserve an under-suppression bias (PRD decision 10); widening it would
-  silently change standing-decision authorization.
+* ``standing_decision_writer.HUMAN_AUTHORED_KINDS`` is ``{INTERACTIVE}`` and
+  *deliberately* excludes agent/stage kinds to preserve an under-suppression
+  bias (PRD decision 10); widening it would silently change standing-decision
+  authorization.
 
-This is not INV-5 lockstep duplication: "is this a recognised house writer?"
-can evolve independently of the authority taxonomy without the two needing to
-agree byte-for-byte.
-
-**Adding a prefix here widens what the gate refuses to flag.**  Every entry
-must therefore be a house-operated writer family — an agent_id space this
-deployment itself mints.  A prefix that could be claimed by an outside writer
-would let injected content clear the gate by naming itself accordingly.
+**Adding a kind here widens what the gate refuses to flag.**  Every kind must
+therefore be a house-operated writer family — an agent_id space this
+deployment itself mints.  A kind whose prefixes could be claimed by an outside
+writer would let injected content clear the gate by naming itself accordingly.
+``ORCHESTRATOR`` is in the set because the orchestrator mints memory writes as
+``orchestrator-task-<id>``; that also admits the bare ``orchestrator``,
+``harness*`` and ``steward*`` ids, all minted by this deployment.
+``DETERMINISTIC`` (``orchestrator-deterministic*``) is left out, and the
+population note names it as an exclusion.
 """
 
 from __future__ import annotations
 
 from typing import Any
 
-# An ``agent_id`` counts as house-operated iff it starts with one of these.
-# Prefixes (not exact ids) because every family below is open-ended: the
-# recon stages, per-task agents, and orchestrator workers all mint ids with a
-# variable suffix.  Sourced from the CLAUDE.md write-tagging convention plus
-# the runtime ids observed on reconciliation writes.
-INTERNAL_WRITER_AGENT_ID_PREFIXES: tuple[str, ...] = (
-    # Reconciliation stage writers — the esc-5564-1 population itself
-    # (``recon-stage-memory_consolidator``, ``recon-stage-task_knowledge_sync``,
-    # …).
-    'recon-stage-',
-    # Defensive: the ``reconciliation-stage-N`` spelling used in CLAUDE.md's
-    # write-tagging examples and in older memory rows, kept so a
-    # doc-convention write is not read as foreign.
-    'reconciliation-stage',
-    # Orchestrator-dispatched per-task agents (``claude-task-3138-architect``,
-    # ``claude-task-7``, …).
-    'claude-task-',
-    # Orchestrator worker writes tagged by task rather than by role.
-    'orchestrator-task-',
-    # The documented interactive/operator agent id.
-    'claude-interactive',
+from shared.agent_identity import AgentKind, describe_agent_kinds, parse_agent_identity
+
+# The agent kinds whose writes count as house-operated.  Kinds rather than
+# prefixes: each family is open-ended (the recon stages, per-task agents and
+# orchestrator workers all mint ids with a variable suffix), and the prefixes
+# each kind covers live once, in shared.agent_identity.AGENT_KIND_PREFIXES --
+# both recon-stage spellings included.
+INTERNAL_WRITER_KINDS: frozenset[AgentKind] = frozenset(
+    {
+        # Reconciliation stage writers — the esc-5564-1 population itself
+        # (``recon-stage-memory_consolidator``, ``reconciliation-stage-1``, …).
+        AgentKind.RECON_STAGE,
+        # Orchestrator worker writes (``orchestrator-task-3138``, …).
+        AgentKind.ORCHESTRATOR,
+        # Orchestrator-dispatched per-task agents (``claude-task-3138-architect``, …).
+        AgentKind.TASK_AGENT,
+        # The documented interactive/operator agent id.
+        AgentKind.INTERACTIVE,
+    }
 )
 
 
@@ -81,16 +84,11 @@ def is_internal_writer(agent_id: Any) -> bool:
     a foreign id, ``None``, ``''``, or a non-string — returns False and leaves
     the flag standing.  Unknown authorship is unknown, never internal.
     """
-    if not isinstance(agent_id, str) or not agent_id:
-        return False
-    return any(agent_id.startswith(prefix) for prefix in INTERNAL_WRITER_AGENT_ID_PREFIXES)
+    return parse_agent_identity(agent_id).kind in INTERNAL_WRITER_KINDS
 
 
-# Agent-facing rendering of the population above, built by joining the tuple so
-# the Stage-1 prompt interpolates the registry instead of restating it — adding
-# a family below can never leave the prompt stale (INV-5).  Mirrors the
-# ``standing_decision_writer._ARM1_REMEDY`` render-from-constant idiom.
-INTERNAL_WRITER_POPULATION_NOTE: str = (
-    'an agent_id starting with any of: '
-    + ', '.join(f'`{prefix}`' for prefix in INTERNAL_WRITER_AGENT_ID_PREFIXES)
-)
+# Agent-facing rendering of the population above, rendered from the kind set
+# and the shared prefix table so the Stage-1 prompt interpolates the registry
+# instead of restating it — adding a kind can never leave the prompt stale
+# (INV-5).  ``standing_decision_writer._ARM1_REMEDY`` renders the same way.
+INTERNAL_WRITER_POPULATION_NOTE: str = describe_agent_kinds(INTERNAL_WRITER_KINDS)

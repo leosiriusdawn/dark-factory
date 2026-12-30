@@ -10,7 +10,6 @@ from escalation.models import (
     NOTE_TO_FILE_CLASS,
     PRE_SUBMIT_CHECK_RESOLVER,
     Escalation,
-    cascade_resolved_by,
 )
 from escalation.note_to_file import NOTE_TO_FILE_RESOLUTION, NOTE_TO_FILE_RESOLVER
 
@@ -24,6 +23,7 @@ from orchestrator.escalation_rulings import (
     render_rulings_section,
     ruling_resolution,
     select_rulings,
+    superseding_replan_ruling,
 )
 from orchestrator.resume_resolution import select_carried_resolutions
 
@@ -41,6 +41,8 @@ def _esc(
     severity: str = 'blocking',
     note_to_file: bool = False,
     resolution_class: str | None = None,
+    cascade_parent_id: str | None = None,
+    replan: bool = False,
 ) -> Escalation:
     return Escalation(
         id=esc_id,
@@ -57,6 +59,8 @@ def _esc(
         level=level,
         note_to_file=note_to_file,
         resolution_class=resolution_class,
+        cascade_parent_id=cascade_parent_id,
+        replan=replan,
     )
 
 
@@ -187,16 +191,84 @@ class TestSelectRulings:
 
     def test_a_cascade_member_is_dropped_when_its_parent_is_selected(self):
         records = [
-            _esc('esc-4764-1', level=1, resolved_by=cascade_resolved_by('esc-L2-4764-1')),
+            _esc('esc-4764-1', level=1, cascade_parent_id='esc-L2-4764-1'),
             _esc('esc-L2-4764-1', level=2),
         ]
 
         assert _ids(select_rulings(records, since=None)) == ['esc-L2-4764-1']
 
     def test_a_cascade_member_is_kept_when_its_parent_is_not_selected(self):
-        records = [_esc('esc-4764-1', level=1, resolved_by=cascade_resolved_by('esc-L2-9999-1'))]
+        records = [_esc('esc-4764-1', level=1, cascade_parent_id='esc-L2-9999-1')]
 
         assert _ids(select_rulings(records, since=None)) == ['esc-4764-1']
+
+    def test_a_ruling_carries_its_record_replan_flag(self):
+        records = [
+            _esc('esc-7708-1', resolution_action='restart', replan=True),
+            _esc('esc-7708-2', resolution_action='restart'),
+        ]
+
+        assert [
+            (r.escalation_id, r.replan) for r in select_rulings(records, since=None)
+        ] == [('esc-7708-1', True), ('esc-7708-2', False)]
+
+    def test_a_ruling_built_without_replan_defaults_false(self):
+        assert _ruling().replan is False
+
+
+_CONFIRMED = datetime(2026, 12, 1, 12, tzinfo=UTC)
+
+
+def _replan_esc(esc_id: str, resolved_at: str | None, *, replan: bool = True) -> Escalation:
+    return _esc(esc_id, resolved_at=resolved_at, resolution_action='restart', replan=replan)
+
+
+def _superseding_id(records: list[Escalation], confirmed_at: datetime | None) -> str | None:
+    ruling = superseding_replan_ruling(
+        select_rulings(records, since=None), confirmed_at=confirmed_at,
+    )
+    return None if ruling is None else ruling.escalation_id
+
+
+class TestSupersedingReplanRuling:
+    def test_a_replan_ruling_resolved_after_confirmation_supersedes_the_plan(self):
+        records = [_replan_esc('esc-7708-1', '2026-12-01T13:00:00+00:00')]
+
+        assert _superseding_id(records, _CONFIRMED) == 'esc-7708-1'
+
+    @pytest.mark.parametrize(
+        'resolved_at', ['2026-12-01T11:00:00+00:00', '2026-12-01T12:00:00+00:00'],
+        ids=['before', 'at'],
+    )
+    def test_a_replan_ruling_resolved_at_or_before_confirmation_does_not(self, resolved_at):
+        records = [_replan_esc('esc-7708-1', resolved_at)]
+
+        assert _superseding_id(records, _CONFIRMED) is None
+
+    def test_a_non_replan_ruling_after_confirmation_does_not(self):
+        records = [_replan_esc('esc-7708-1', '2026-12-01T13:00:00+00:00', replan=False)]
+
+        assert _superseding_id(records, _CONFIRMED) is None
+
+    def test_an_unconfirmed_plan_is_never_superseded(self):
+        records = [_replan_esc('esc-7708-1', '2026-12-01T13:00:00+00:00')]
+
+        assert _superseding_id(records, None) is None
+
+    @pytest.mark.parametrize('resolved_at', [None, 'not-a-timestamp'])
+    def test_a_replan_ruling_with_an_unknown_resolution_time_never_qualifies(self, resolved_at):
+        records = [_replan_esc('esc-7708-1', resolved_at)]
+
+        assert _superseding_id(records, _CONFIRMED) is None
+
+    def test_the_latest_of_two_qualifying_replan_rulings_is_picked(self):
+        records = [
+            _replan_esc('esc-7708-2', '2026-12-03T00:00:00+00:00'),
+            _replan_esc('esc-7708-3', '2026-12-02T00:00:00+00:00'),
+            _replan_esc('esc-7708-1', '2026-11-30T00:00:00+00:00'),
+        ]
+
+        assert _superseding_id(records, _CONFIRMED) == 'esc-7708-2'
 
 
 class TestPlanConfirmedAt:

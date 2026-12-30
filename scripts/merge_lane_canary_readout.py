@@ -6,8 +6,11 @@ and a committed extract of the orchestrator journal, computes every figure and
 predicate with `merge_lane_canary`, and writes a markdown readout to --out.
 
 Usage:
-    merge_lane_canary_readout.py --window <iso>..<iso> --journal-extract PATH --out PATH
+    merge_lane_canary_readout.py --window SPEC --journal-extract PATH --out PATH
         [--project-root ROOT] [--git-root ROOT] [--laptop-host laptop] [--local-host local]
+
+SPEC is the shared grammar scripts/_report_stats.py::WINDOW_GRAMMAR; the dated
+<iso>..<iso> form is the one that reproduces a readout on a re-run.
 
 STRICTLY READ-ONLY: runs.db is opened through a ``mode=ro`` URI, git is only
 read, and --out is the one file written.
@@ -34,8 +37,10 @@ from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
+import _checkout as _checkout
 import merge_lane_canary as canary
 import merge_lane_throughput as mlt
+from _report_stats import WINDOW_GRAMMAR, parse_window
 from merge_lane_canary import Event
 from shared.project_layout import runs_db
 
@@ -339,8 +344,8 @@ class Readout:
     gate_split: dict[canary.GateRange, int]
     frozen: canary.FrozenTipResult
     accounting: canary.AccountingTally
-    red: canary.RedEpisodes
-    red_starts: canary.RedStarts
+    red: canary.RedEpisodes | None
+    red_starts: canary.RedStarts | None
     journal: JournalRecords
 
 
@@ -375,7 +380,7 @@ def compute(
         laptop_finished_share=canary.host_finished_share(events.heartbeats, hi, host=hosts.laptop),
         frozen_tip_violations=len(frozen.violations),
         speculation_accounting_violations=accounting.distinct_texts,
-        chain_attributed_red_main=canary.chain_attributed_episodes(
+        chain_attributed_red_main=None if red is None else canary.chain_attributed_episodes(
             red.episodes, commits,
             [row.merge_sha for row in lookback_ledger if row.via_chain and row.merge_sha is not None],
         ),
@@ -393,7 +398,9 @@ def compute(
         wall=canary.per_item_chain_wall(events.verify, min_items=PER_ITEM_WALL_MIN_ITEMS),
         gate_split=canary.gate_reverify_split(events.gates, history.gate_ranges, commits.classes),
         frozen=frozen, accounting=accounting, red=red,
-        red_starts=canary.verifies_started_on_red(red.episodes, events.verify, events.cancelled, task_starts),
+        red_starts=None if red is None else canary.verifies_started_on_red(
+            red.episodes, events.verify, events.cancelled, task_starts,
+        ),
         journal=journal,
     )
 
@@ -522,6 +529,14 @@ def _started_line(kind: str, s: canary.StartedOnRed) -> str:
 
 
 def _red_section(r: Readout) -> list[str]:
+    escalations = f'- L1 escalations filed by the sweep: {", ".join(r.journal.escalations) or "none"}'
+    if r.red is None or r.red_starts is None:
+        return [
+            '## Red-main episodes', '',
+            '- red-main episodes: not measured: the journal extract holds no main-tip sweep verdict '
+            '(the sweep was retired by task 12492)',
+            escalations,
+        ]
     unconfirmed = [v for v in r.journal.sweeps if not v.passed and v.filed is False]
     return [
         '## Red-main episodes', '',
@@ -530,7 +545,7 @@ def _red_section(r: Readout) -> list[str]:
         *[f'  - {v.sha12} ({v.category}) at {_when(v.verdict_at)}' for v in unconfirmed],
         _started_line('merge', r.red_starts.merge),
         _started_line('task', r.red_starts.task),
-        f'- L1 escalations filed by the sweep: {", ".join(r.journal.escalations) or "none"}',
+        escalations,
     ]
 
 
@@ -576,7 +591,10 @@ def render_refusal(missing: Sequence[str], lo: datetime, hi: datetime) -> str:
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0] if __doc__ else None)
-    parser.add_argument('--window', required=True, help='<iso>..<iso>, half-open')
+    parser.add_argument(
+        '--window', required=True, metavar='SPEC',
+        help=f'{WINDOW_GRAMMAR}, half-open; <iso>..<iso> reproduces a readout',
+    )
     parser.add_argument('--project-root', help="the project whose runs.db is read (default: this checkout's main)")
     parser.add_argument('--git-root', help="the checkout whose main reflog is read (default: the project root)")
     parser.add_argument('--journal-extract', required=True, type=Path)
@@ -594,7 +612,7 @@ def _fault(message: object) -> int:
 def main(argv: Sequence[str], now: datetime | None = None) -> int:
     args = build_parser().parse_args(argv)
     try:
-        lo, hi = mlt.parse_window(args.window, now or datetime.now(UTC))
+        lo, hi = parse_window(args.window, now or datetime.now(UTC))
     except argparse.ArgumentTypeError as exc:
         return _fault(exc)
     root = mlt.resolve_project_roots([args.project_root] if args.project_root else None)[0]

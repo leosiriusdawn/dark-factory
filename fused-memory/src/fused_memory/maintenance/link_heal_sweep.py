@@ -8,10 +8,15 @@ a dry run, and the exact model and prompt version the adjudicator asks under has
 a passing calibration, and its own plan run finished. At write time,
 ``link_heal_executor.py::run_apply`` re-checks that each sweep heal's verdict
 came from an adjudicator with a passing calibration, and withholds any other.
-Every run, writing or not, leaves its records in the ledger, one report on disk,
-its metric series and the rolling summary under the metrics root, and one info
-escalation naming the report and the summary, or naming why either could not be
-written.
+A ``--dry-run`` sweep's heals wait for an attended apply or a later non-dry-run
+sweep that re-examines their link, while a writes-off sweep's heals wait for the
+first writing run (PRD H1). Each run also re-reads, whatever its window
+admits, the links of the sweep heals that ended withheld, stale or failed
+(``link_heal_ledger.py::LinkHealLedger.sweep_revisits``), so a heal the window
+has passed is examined and staged afresh (task 9602). Every run, writing or not, leaves its records in the
+ledger, one report on disk, its metric series and the rolling summary under the
+metrics root, and one info escalation naming the report and the summary, or
+naming why either could not be written.
 """
 
 from __future__ import annotations
@@ -36,6 +41,7 @@ from fused_memory.maintenance.link_heal_executor import (
     run_report_escape,
 )
 from fused_memory.maintenance.link_heal_ledger import (
+    ActionRow,
     AdjudicatorCalibration,
     CandidateRecord,
     LinkHealLedger,
@@ -121,10 +127,10 @@ class SweepSettings:
     def withheld(self, calibration: AdjudicatorCalibration) -> WritesWithheld | None:
         """Why this sweep may not write, given its adjudicator's *calibration*;
         ``None`` when it may."""
-        if not self.writes:
-            return WritesWithheld.WRITES_OFF
         if self.dry_run:
             return WritesWithheld.DRY_RUN
+        if not self.writes:
+            return WritesWithheld.WRITES_OFF
         if calibration.calibration is None:
             return WritesWithheld.UNCALIBRATED
         if not calibration.passed:
@@ -226,7 +232,14 @@ async def run_sweep(
     adjudications are reused, pending heals are deduped, and a pending heal the
     newest ruling no longer plans is superseded. A sweep that may write
     files its adjudicator storm. One that may not only forecasts it.
+
+    Before planning, the run also takes the heals of earlier sweeps that ended
+    withheld, stale or failed (``LinkHealLedger.sweep_revisits``) and re-reads their
+    links whatever the window admits, so each is examined, asked about (within
+    *max_adjudications*) and staged afresh like a window link. A link a landed heal
+    already removed reads as no link.
     """
+    revisits = tuple(ledger.sweep_revisits(settings.projects))
     window = resolve_window(
         ledger, now=now, since=since, window_hours=settings.window_hours,
         projects=settings.projects,
@@ -249,6 +262,8 @@ async def run_sweep(
         filer=filer if withheld is None else None,
         presence_projects=settings.presence_projects,
         max_adjudications=settings.max_adjudications,
+        dry_run=settings.dry_run,
+        revisit=_revisit_children(revisits),
     )
     ledger.record_sweep_window(
         plan.run_id, window, projects=settings.projects, complete=plan.counts.complete,
@@ -257,6 +272,7 @@ async def run_sweep(
         withheld = WritesWithheld.PLAN_STOPPED
     applied = None if withheld is not None else await run_apply(
         store=store, ledger=ledger, limits=limits, filer=filer, source=RunSource.SWEEP,
+        projects=settings.projects,
     )
     acted = (plan.run_id,) if applied is None else (plan.run_id, applied.run_id)
     records = tuple(ledger.run_records(plan.run_id))
@@ -269,6 +285,8 @@ async def run_sweep(
         withheld=withheld,
         ledger_path=ledger.db_path,
         carried=_carried(ledger, acted, records),
+        apply_actions=() if applied is None else tuple(ledger.executed_actions(applied.run_id)),
+        revisited=revisits,
     )
     json_path, report_path = report_paths(reports_dir, now, plan.run_id)
     unwritten = _write_report(view, json_path, report_path)
@@ -283,6 +301,15 @@ async def run_sweep(
         view=view, json_path=json_path, report_path=report_path, escalation_id=escalation_id,
         metrics=emitted, report_unwritten=unwritten,
     )
+
+
+def _revisit_children(revisits: Sequence[ActionRow]) -> dict[str, list[str]]:
+    """Project -> the children of *revisits*, oldest heal first (``read_links``
+    reads each child once)."""
+    children: dict[str, list[str]] = {}
+    for row in revisits:
+        children.setdefault(row.planned.project_id, []).append(row.planned.child_id)
+    return children
 
 
 def _write_report(view: SweepRunView, json_path: Path, report_path: Path) -> str | None:

@@ -110,11 +110,13 @@ async def _census(client: FakeClient):
 
 
 class TestEndpointGuard:
+    @pytest.mark.parametrize('port', ['6379', '6380'])
     @pytest.mark.parametrize('host', ['localhost', '127.0.0.1', '::1'])
-    def test_production_is_refused_before_connecting(self, host: str, tmp_path: Path) -> None:
+    def test_production_and_shared_scratch_are_refused_before_connecting(self, host: str, port: str,
+                                                                          tmp_path: Path) -> None:
         connected = []
 
-        rc = _mod.main(['read', '--host', host, '--port', '6379', '--out', str(tmp_path / 'c.json')],
+        rc = _mod.main(['read', '--host', host, '--port', port, '--out', str(tmp_path / 'c.json')],
                        connect=lambda endpoint: connected.append(endpoint))
 
         assert rc != 0
@@ -266,6 +268,74 @@ class TestDiffCensus:
         assert settings['ok'] == (True, False)
         assert settings['appendonly'] == ('yes', 'no')
         assert settings['shortfalls'][0] == ()
+
+
+VECTOR_ROWS = (
+    ('Entity', 'NODE', 'name_embedding'),
+    ('RELATES_TO', 'RELATIONSHIP', 'fact_embedding'),
+)
+
+
+def _vector_rows(*, entity: bool = True, relates_to: bool = True) -> list:
+    """Production's catalog plus VECTOR indexes: ``name_embedding`` VECTOR alone, ``fact_embedding`` mixed."""
+    rows = rows_for(expected_index_set())
+    for row in rows:
+        if entity and (row[0], row[6]) == ('Entity', 'NODE'):
+            row[1].append('name_embedding')
+            row[2]['name_embedding'] = ['VECTOR']
+        if relates_to and (row[0], row[6]) == ('RELATES_TO', 'RELATIONSHIP'):
+            row[1].append('fact_embedding')
+            row[2]['fact_embedding'] = ['RANGE', 'VECTOR']
+    return rows
+
+
+class TestVectorIndexes:
+    @pytest.mark.asyncio
+    async def test_vector_rows_are_recorded_sorted_including_a_mixed_property(self) -> None:
+        census = await _census(FakeClient({'dark_factory': _graph(catalog_rows=_vector_rows())}))
+
+        assert census.graphs['dark_factory'].vector_indexes == tuple(sorted(VECTOR_ROWS))
+
+    @pytest.mark.asyncio
+    async def test_a_catalog_with_no_vector_index_has_no_vector_rows(self) -> None:
+        census = await _census(FakeClient({'dark_factory': _graph()}))
+
+        assert census.graphs['dark_factory'].vector_indexes == ()
+
+    @pytest.mark.asyncio
+    async def test_a_vector_row_on_one_side_only_is_a_difference(self) -> None:
+        left = await _census(FakeClient({'dark_factory': _graph(catalog_rows=_vector_rows())}))
+        right = await _census(FakeClient({'dark_factory': _graph(catalog_rows=_vector_rows(entity=False))}))
+
+        vector_differences = [d for d in _mod.diff_census(left, right) if d.field == 'vector_indexes']
+
+        assert vector_differences == [
+            _mod.Difference('graph dark_factory', 'vector_indexes', ('Entity', 'NODE', 'name_embedding'), None)]
+
+    @pytest.mark.asyncio
+    async def test_equal_vector_rows_report_nothing(self) -> None:
+        left = await _census(FakeClient({'dark_factory': _graph(catalog_rows=_vector_rows())}))
+        right = await _census(FakeClient({'dark_factory': _graph(catalog_rows=_vector_rows())}))
+
+        assert _mod.diff_census(left, right) == []
+
+    @pytest.mark.asyncio
+    async def test_vector_rows_round_trip_through_json(self) -> None:
+        census = await _census(FakeClient({'dark_factory': _graph(catalog_rows=_vector_rows())}))
+
+        data = json.loads(json.dumps(census.to_json()))
+
+        assert data['graphs']['dark_factory']['vector_indexes'] == [list(row) for row in sorted(VECTOR_ROWS)]
+        assert _mod.Census.from_json(data) == census
+
+    @pytest.mark.asyncio
+    async def test_a_census_file_without_vector_indexes_is_refused_not_read_as_none(self) -> None:
+        census = await _census(FakeClient({'dark_factory': _graph()}))
+        data = json.loads(json.dumps(census.to_json()))
+        del data['graphs']['dark_factory']['vector_indexes']
+
+        with pytest.raises(KeyError, match='vector_indexes'):
+            _mod.Census.from_json(data)
 
 
 class TestJsonRoundTrip:

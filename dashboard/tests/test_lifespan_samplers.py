@@ -18,7 +18,7 @@ from starlette.testclient import TestClient
 from dashboard.app import _build_http_limits, lifespan
 from dashboard.background_loops import BackgroundLoops
 from dashboard.config import DashboardConfig
-from dashboard.loops import _QualityStore
+from dashboard.loops import QualityStore
 
 pytestmark = pytest.mark.medium
 
@@ -135,7 +135,7 @@ def test_the_quality_loop_is_handed_the_lifespans_own_store_and_config(
     [(args, kwargs)] = calls['quality']
     store, config = args
     assert kwargs == {}
-    assert isinstance(store, _QualityStore)
+    assert isinstance(store, QualityStore)
     assert isinstance(config, DashboardConfig)
     assert store.db_path == config.quality_db
     assert config is not swapped

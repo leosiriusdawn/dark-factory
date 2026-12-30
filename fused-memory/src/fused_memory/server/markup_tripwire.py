@@ -73,7 +73,7 @@ from shared.toolcall_markup import (  # noqa: F401
     strip_markup_override,
 )
 
-from fused_memory.middleware._folded_escalation import file_folded_escalation
+from fused_memory.escalators.folded_escalation import file_folded_escalation
 
 logger = logging.getLogger(__name__)
 
@@ -124,7 +124,7 @@ _MARKUP_STORM_WINDOW_SECONDS = 3600.0
 # Escalation wiring. _ANCHOR_TASK_ID is a stable per-project anchor (not a real
 # task id) so the resulting ids form one greppable ``esc-markup-tripwire-N``
 # series and the dedup check has something to key on. Anchors must be unique
-# across filers — see the ``middleware/_folded_escalation`` module docstring.
+# across filers — see the ``escalators/folded_escalation`` module docstring.
 _ANCHOR_TASK_ID: str = 'markup-tripwire'
 _AGENT_ROLE: str = 'fused-memory/markup-tripwire'
 _CATEGORY: str = 'mcp_markup_write_storm'
@@ -251,7 +251,7 @@ def emit_markup_storm_escalation(
     already been decided, so escalation is purely additive: every failure mode
     degrades to ``None`` plus a log line rather than changing the write's
     outcome. Copied shape-for-shape from
-    :func:`middleware.candidate_key_escalation.emit_residual_candidate_key_escalation`,
+    :func:`escalators.candidate_key_escalation.emit_residual_candidate_key_escalation`,
     adding an early return for a ``None`` *project_root* — ``add_memory`` /
     ``add_episode`` take a ``project_id``, which for an unknown project resolves
     to no root at all, and that must be a quiet no-op rather than a crash.

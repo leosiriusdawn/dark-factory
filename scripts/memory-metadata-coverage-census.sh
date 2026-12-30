@@ -201,7 +201,8 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 mode, script_dir, repo, label, *mode_args = sys.argv[1:]
-sys.path.insert(0, script_dir)
+# `python -` puts the caller's cwd ('') on sys.path; import from script_dir and installed packages only.
+sys.path[:] = [script_dir, *(entry for entry in sys.path if entry != "")]
 FAILED = 1
 
 
@@ -214,14 +215,14 @@ def answer(line, narration, *, rc):
 try:
     import _checkout as _checkout
     from _merge_queue_landing import LandingNotConfirmed, land_files, reclaim_retained_deploys
-    from dashboard.config import discover_root_escalation_url
+    from shared.escalation_endpoint import escalation_url_for_root
 except ImportError as exc:
     from _config_reload_gate import transport_not_importable_remedy
     answer("failed:transport_not_importable", transport_not_importable_remedy(exc), rc=FAILED)
 
 
 def reclaim(in_flight_rc):
-    url = discover_root_escalation_url(Path(repo))
+    url = escalation_url_for_root(Path(repo))
     try:
         port = urlsplit(url).port if url else None
     except ValueError:

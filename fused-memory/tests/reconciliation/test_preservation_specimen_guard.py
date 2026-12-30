@@ -2096,8 +2096,8 @@ class TestUnresolvedCorroborationPersistence:
     @pytest.mark.asyncio
     async def test_passes_that_say_nothing_about_the_task_are_skipped(self, queue):
         """Interleaved passes need not re-flag the task, so they must not reset it."""
-        integrity_only: dict[str, StageReport | dict] = {
-            StageId.integrity_check.value: StageReport(
+        integrity_only: dict[StageId, StageReport] = {
+            StageId.integrity_check: StageReport(
                 stage=StageId.integrity_check,
                 started_at=datetime.now(UTC),
                 completed_at=datetime.now(UTC),
@@ -2111,10 +2111,9 @@ class TestUnresolvedCorroborationPersistence:
                 'pre-change-row', stats={'preservation_specimen_unresolved': 1},
                 minutes_ago=40,
             ),
-            _prior_run(
-                'malformed-report', stage_reports={STAGE1_KEY: {'error': 'cli crashed'}},
-                minutes_ago=50,
-            ),
+            # What the journal decodes a legacy Stage-1 dict without 'stage'
+            # into: a report carrying none of the observation stats.
+            _prior_run('malformed-report', stats={}, minutes_ago=50),
             *_unresolved_passes('3105', count=self._K - 2, start=6),
         ]
 
@@ -2327,19 +2326,21 @@ class TestObservationSurvivesTheRealJournal:
     @staticmethod
     async def _persist_pass(journal, write_journal, run_id, result, *, minutes_ago):
         at = datetime.now(UTC) - timedelta(minutes=minutes_ago)
-        await journal.start_run(ReconciliationRun(
+        run = ReconciliationRun(
             id=run_id, project_id=PROJECT, run_type=RunType.full,
             trigger_reason='test', started_at=at,
-        ))
-        stage_reports: dict[str, StageReport | dict] = {
-            STAGE1_KEY: observation_report(
+        )
+        await journal.start_run(run)
+        stage_reports: dict[StageId, StageReport] = {
+            StageId.memory_consolidator: observation_report(
                 at=at,
                 candidates=result.candidate_task_ids,
                 unresolved=result.unresolved_task_ids,
             ),
         }
         await verify_and_rewrite_stats(run_id, stage_reports, write_journal)
-        await journal.update_run_stage_reports(run_id, stage_reports)
+        run.stage_reports = stage_reports
+        await journal.update_run_stage_reports(run)
 
     @pytest.mark.asyncio
     async def test_persisted_passes_bring_a_task_to_the_threshold(

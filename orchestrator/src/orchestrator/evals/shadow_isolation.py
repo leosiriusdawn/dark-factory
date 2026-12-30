@@ -15,6 +15,7 @@ from pathlib import Path
 
 from shared.eval_lane import is_eval_fixture_task_id, is_eval_worktree_path
 
+from orchestrator.agents.briefing import caller_agent_id
 from orchestrator.agents.invocation_scope import invocation_scope
 from orchestrator.agents.roles import ARCHITECT, ROLES, STEWARD, AgentRole
 from orchestrator.agents.sandbox_dispatch import Backend, resolve_active_backend
@@ -29,8 +30,8 @@ from orchestrator.evals.snapshots import eval_worktree_root
 from orchestrator.evals.steward_shadow import steward_shadow_isolation
 from orchestrator.fm_retry import is_fm_null_sentinel
 from orchestrator.mcp.escalation_recorder import is_recorder_entry
+from orchestrator.session_mcp_registration import PER_INVOCATION_MCP_SERVERS
 from orchestrator.workflow import (
-    PER_INVOCATION_MCP_SERVERS,
     McpConfigSource,
     compose_invocation_mcp_config,
     escalation_mcp_url,
@@ -134,6 +135,7 @@ def workflow_leg(
         role,
         mcp=mcp,
         escalation_url=escalation_mcp_url(config.escalation),
+        escalation_identity=caller_agent_id(task_id, role.name),
         cwd=cwd,
         task_root=TaskArtifacts.meta_root_for(cwd.parent, cwd.name),
         strict_mcp_config=scope.strict_mcp_config,
@@ -293,7 +295,7 @@ def _escalation_uncontained(leg: LegInvocation) -> str | None:
     return f'task_id={leg.task_id!r} cwd={str(leg.cwd)!r}'
 
 
-# Ordered like shadow_eval.py::_OPEN_GATES: each rule returns the offending
+# Ordered like shadow_open_policy.py::_OPEN_GATES: each rule returns the offending
 # value it observed, or None when the leg passes it.
 _ISOLATION_RULES: tuple[tuple[IsolationGap, Callable[[LegInvocation], str | None]], ...] = (
     (IsolationGap.STRICT_MCP_OFF, _strict_mcp_off),

@@ -1,6 +1,7 @@
 """Real escalation servers over fixture project roots, and a recording fused-memory fake.
 
-For the sitting-tooling suites that apply rulings across more than one queue.
+For the sitting-tooling suites that apply rulings across more than one queue,
+and for the scripts' MCP-port wire tests that read a real escalation server.
 A non-test sibling module, importable by bare name because conftest.py appends
 scripts/tests/ to sys.path (see cli_subprocess_timeout for the convention).
 

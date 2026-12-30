@@ -27,8 +27,9 @@ from pathlib import Path
 from unittest.mock import AsyncMock
 
 import pytest
-from _merge_lane_fakes import lane_scene_config
+from _merge_lane_fakes import FakeVerifier, lane_scene_config
 from _orch_helpers import wait_responsive
+from shared.branch_names import QueuedBranch
 
 from orchestrator.branch_stack import (
     STACKED_ON_UNLANDED_BASE_REASON_PREFIX,
@@ -38,7 +39,6 @@ from orchestrator.branch_stack import (
 from orchestrator.config import GitConfig, OrchestratorConfig
 from orchestrator.event_store import EventStore
 from orchestrator.git_ops import GitOps, _run
-from orchestrator.merge_lane.types import QueuedBranch
 from orchestrator.merge_lane.worker import (
     Decided,
     GroupMergeRequest,
@@ -330,6 +330,7 @@ async def _run_through_merger(
     worker = SpeculativeMergeWorker(
         git_ops, queue,
         event_store=EventStore(db_path=tmp_path / 'events.db', run_id='unstack-train'),
+        verifier=FakeVerifier(),
     )
     await queue.put(train.request)
     worker_task = asyncio.create_task(worker.run())

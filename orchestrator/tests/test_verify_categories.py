@@ -552,7 +552,7 @@ class TestAssertSentinelsDisjoint:
 
 
 class TestCrossModulePreexistingSingleSourced:
-    """merge_queue.py and workflow.py must single-source
+    """merge_lane/main_health_probe.py and main_probe_record.py must single-source
     PREEXISTING_BREAK_SKIP_CATEGORIES from verify_categories (identity, not
     just equality) — step-12 switches both imports directly to
     orchestrator.verify_categories instead of via orchestrator.verify.
@@ -572,10 +572,10 @@ class TestCrossModulePreexistingSingleSourced:
             is verify_categories.PREEXISTING_BREAK_SKIP_CATEGORIES
         )
 
-    def test_workflow_preexisting_is_the_derived_object(self):
-        from orchestrator import verify_categories, workflow
+    def test_main_probe_record_preexisting_is_the_derived_object(self):
+        from orchestrator import main_probe_record, verify_categories
         assert (
-            workflow.PREEXISTING_BREAK_SKIP_CATEGORIES
+            main_probe_record.PREEXISTING_BREAK_SKIP_CATEGORIES
             is verify_categories.PREEXISTING_BREAK_SKIP_CATEGORIES
         )
 
@@ -696,9 +696,8 @@ class TestDiskFullArchivesForHumanTriage:
       * merge_queue.py:3134 terminates post-merge verify with a
         TRANSIENT_INFRA_REASON_PREFIX blocked outcome → workflow.py:10305 →
         the same blocking L1.
-      * verify.py:7255's isolated-confirm gate consumes one of
-        ``_SWEEP_CONFIRM_MAX_ATTEMPTS`` per infra-transient hit → a red-main
-        blocking L1 at harness.py:11325.
+      * verify.py's isolated re-run engine consumes one of
+        ``_ISOLATED_RERUN_MAX_ATTEMPTS`` per infra-transient hit.
 
     Archival is decided PER ATTEMPT from the category alone
     (verify.py:1902), inside the retry loop, with no knowledge of whether this
@@ -746,9 +745,8 @@ class TestPytestInternalerrorArchivesForHumanTriage:
       * merge_queue.py:2761/:3134 — post-merge verify, bounded retry budget,
         then a TRANSIENT_INFRA_REASON_PREFIX blocked outcome →
         workflow.py:10305 → the same blocking L1.
-      * verify.py:7255 — the isolated-confirm gate, where an infra-transient
-        hit CONSUMES one of ``_SWEEP_CONFIRM_MAX_ATTEMPTS = 2``; two of them
-        convert the result into a blocking red-main L1 at harness.py:11325.
+      * verify.py's isolated re-run engine, where an infra-transient hit
+        CONSUMES one of ``_ISOLATED_RERUN_MAX_ATTEMPTS = 2``.
 
     Each of those tests flat ``in INFRA_TRANSIENT_CATEGORIES`` membership with
     no per-category branch, so PYTEST_INTERNALERROR cannot be structurally

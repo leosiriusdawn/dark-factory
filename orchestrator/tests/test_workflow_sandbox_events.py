@@ -23,18 +23,19 @@ from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
 import pytest
+from _session_trigger_doubles import DIRECT_INVOKE_TRIGGER
 from _workflow_helpers import FakeBriefing, FakeScheduler, _init_git_repo, fixed_prompt
 from _write_set_helpers import make_write_set
 
 from orchestrator.agents import sandbox_dispatch
 from orchestrator.agents.invoke import AgentResult
-from orchestrator.agents.roles import JUDGE, MERGER, REVIEWER_COMPREHENSIVE
+from orchestrator.agents.roles import JUDGE, MERGER, REVIEWER_COMPREHENSIVE, SIMPLE_TASK
 from orchestrator.agents.write_set import WriteSet, sandbox_tool_env
 from orchestrator.config import GitConfig, OrchestratorConfig
 from orchestrator.event_store import EventStore, EventType
 from orchestrator.git_ops import GitOps
 from orchestrator.scheduler import TaskAssignment
-from orchestrator.workflow import ARCHITECT, IMPLEMENTER, SIMPLE_TASK, TaskWorkflow
+from orchestrator.workflow import ARCHITECT, IMPLEMENTER, TaskWorkflow
 from orchestrator.workflow_types import WorkflowState, WorkflowStateMachine
 
 pytestmark = pytest.mark.medium
@@ -249,7 +250,7 @@ class TestInvokeWiresEnsureSandboxDirs:
 
 
 async def _task42_workflow(
-    tmp_path: Path, *, metadata_files: list[str],
+    tmp_path: Path, *, metadata_files: object,
     role_env_overrides: dict[str, dict[str, str]] | None = None,
 ) -> tuple[TaskWorkflow, Path]:
     """A fully-constructed TaskWorkflow for task 42 over a real repo and
@@ -308,7 +309,7 @@ async def _invoke_unconfined(workflow: TaskWorkflow, role, cwd: Path) -> AsyncMo
             new_callable=AsyncMock,
             return_value=AgentResult(success=True, output=''),
         ) as mock_cap_retry:
-            await workflow._invoke(role, fixed_prompt('PROMPT'), cwd)
+            await workflow._invoke(role, fixed_prompt('PROMPT'), cwd, trigger=DIRECT_INVOKE_TRIGGER)
     finally:
         sandbox_dispatch.set_backend(saved_backend)
     return mock_cap_retry
@@ -336,7 +337,7 @@ class TestInvokeEmitsSandboxAppliedForReadMostlyRoles:
 
 
 async def _declared_files_seen(
-    tmp_path: Path, monkeypatch, *, role, plan: dict, metadata_files: list[str],
+    tmp_path: Path, monkeypatch, *, role, plan: dict, metadata_files: object,
     write_set: WriteSet,
 ) -> list[object]:
     """The ``declared_files`` each ``compute_write_set`` call received while
@@ -368,14 +369,17 @@ class TestInvokeForwardsDeclaredFiles:
         )
         assert seen == [['docs/a.md']]
 
+    @pytest.mark.parametrize(
+        'metadata_files', [['docs/a.md'], 'docs/a.md'], ids=['list', 'plain-string'],
+    )
     async def test_simple_task_without_plan_falls_back_to_metadata_files(
-        self, tmp_path, monkeypatch, caplog,
+        self, tmp_path, monkeypatch, caplog, metadata_files,
     ):
         granted = _docs_grant_write_set(tmp_path)
         with caplog.at_level(logging.INFO, logger='orchestrator.workflow'):
             seen = await _declared_files_seen(
                 tmp_path, monkeypatch, role=SIMPLE_TASK,
-                plan={}, metadata_files=['docs/a.md'], write_set=granted,
+                plan={}, metadata_files=metadata_files, write_set=granted,
             )
 
         assert seen == [['docs/a.md']]

@@ -7,7 +7,8 @@ against the same classifier every caller reaches through it.
 from __future__ import annotations
 
 import pytest
-from shared.cli_invoke import AgentFailureKind, AgentResult
+from shared.agent_failure import AgentFailureKind
+from shared.cli_result import AgentResult
 
 from orchestrator.zero_work_failure import ZERO_WORK_FAILURE_KINDS, is_zero_work_failure
 

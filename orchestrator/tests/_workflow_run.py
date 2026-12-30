@@ -39,6 +39,7 @@ class WorkflowRun(Generic[_Recorder]):
         self, tmp_path: Path, monkeypatch, stub: AgentStub, recorder: _Recorder,
         assignment: TaskAssignment, *, briefing: ReviewBriefing, router_enabled: bool,
         steward_factory: type | None = None, spawn_merge_worker: bool = True,
+        resume_session_id: dict | None = None,
     ) -> None:
         repo = tmp_path / 'repo'
         repo.mkdir()
@@ -47,6 +48,7 @@ class WorkflowRun(Generic[_Recorder]):
         self.workflow, self.scheduler, self.queue = _build_workflow_with_escalation(
             config, _make_git_ops(config.project_root), assignment, stub, tmp_path,
             spawn_merge_worker=spawn_merge_worker, steward_factory=steward_factory,
+            resume_session_id=resume_session_id,
         )
         self.briefing = recorder
         self.workflow.briefing = recorder

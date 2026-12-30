@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import pytest
+from shared.task_read import TaskAbsent, TaskFound, TaskReadFailed
 
 from orchestrator.evals.judge import score_plan_structure
 from orchestrator.evals.metrics import DECLINE_KINDS, EvalMetrics, compute_composite
@@ -10,11 +11,13 @@ from orchestrator.shadow_scoring import (
     ArchitectScore,
     CellVerdict,
     ImplementerScore,
+    MergeFinalized,
     ShadowReference,
     consequence_leg_warranted,
     implementer_verdict,
     score_architect_cell,
     score_implementer_cell,
+    task_is_cancelled,
 )
 from orchestrator.shadow_types import ReferenceKind
 
@@ -234,3 +237,61 @@ def test_the_rules_never_mutate_the_metrics(call):
     call(metrics)
 
     assert metrics.to_dict() == before
+
+
+class TestTaskIsCancelled:
+    """Only a read that found the task with status 'cancelled' says it will not land."""
+
+    def test_a_cancelled_task_is_cancelled(self):
+        assert task_is_cancelled(TaskFound({'status': 'cancelled'})) is True
+
+    @pytest.mark.parametrize(
+        'task',
+        [{'status': 'blocked'}, {'status': 'done'}, {}, {'status': 'no-such-status'}],
+        ids=['blocked', 'done', 'missing', 'unknown'],
+    )
+    def test_any_other_status_is_not(self, task):
+        assert task_is_cancelled(TaskFound(task)) is False
+
+    @pytest.mark.parametrize(
+        'read', [TaskAbsent(), TaskReadFailed(reason='transport down')], ids=['absent', 'failed'],
+    )
+    def test_a_read_that_found_no_task_is_not(self, read):
+        assert task_is_cancelled(read) is False
+
+
+_MERGE_SHA = 'd' * 40
+
+
+class TestMergeFinalizedReference:
+    """What a ``merge_finalized`` payload landed, as a settle reads it."""
+
+    @pytest.mark.parametrize('state', ['done', 'done_wip_recovery'])
+    def test_a_landing_state_with_a_sha_is_landed(self, state):
+        payload = {'task_id': '4242', 'state': state, 'merge_sha': _MERGE_SHA}
+
+        assert MergeFinalized.from_payload(payload).reference() == ShadowReference.landed(_MERGE_SHA)
+
+    @pytest.mark.parametrize('state', ['superseded', 'conflict', 'abandoned'])
+    def test_a_state_that_lands_nothing_has_no_reference(self, state):
+        payload = {'task_id': '4242', 'state': state, 'merge_sha': _MERGE_SHA}
+
+        assert MergeFinalized.from_payload(payload).reference() is None
+
+    @pytest.mark.parametrize('sha', [{'merge_sha': '  '}, {}], ids=['blank', 'missing'])
+    def test_a_landing_without_a_sha_has_no_reference(self, sha):
+        payload = {'task_id': '4242', 'state': 'done', **sha}
+
+        assert MergeFinalized.from_payload(payload).reference() is None
+
+    @pytest.mark.parametrize('field', ['task_id', 'state'])
+    @pytest.mark.parametrize('value', [{'value': '   '}, {}], ids=['blank', 'missing'])
+    def test_a_payload_without_its_identity_is_refused_naming_the_field(self, field, value):
+        payload = {'task_id': '4242', 'state': 'done', 'merge_sha': _MERGE_SHA}
+        if 'value' in value:
+            payload[field] = value['value']
+        else:
+            del payload[field]
+
+        with pytest.raises(ValueError, match=field):
+            MergeFinalized.from_payload(payload)

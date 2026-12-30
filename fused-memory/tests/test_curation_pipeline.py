@@ -67,7 +67,7 @@ _OPERATIONAL = CandidateTask(
 _RECENTLY_CREATED = CandidateTask(
     title='Teach the janitor to sweep stale tickets',
     description='The first filing.',
-    files_to_modify=['fused-memory/src/fused_memory/middleware/ticket_janitor.py'],
+    files=['fused-memory/src/fused_memory/middleware/ticket_janitor.py'],
 )
 
 
@@ -213,7 +213,7 @@ class TestOnePipeline:
         reworded = CandidateTask(
             title=_RECENTLY_CREATED.title,
             description='Filed again, worded differently.',
-            files_to_modify=list(_RECENTLY_CREATED.files_to_modify),
+            files=list(_RECENTLY_CREATED.files),
         )
         assert reworded.payload_hash() != _RECENTLY_CREATED.payload_hash()
 

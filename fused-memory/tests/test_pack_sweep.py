@@ -35,7 +35,8 @@ from _pack_sweep_fixtures import (
     sweep_world,
     whole_pack_answer,
 )
-from shared.cli_invoke import AgentResult, AllAccountsCappedException
+from shared.cli_invoke import AllAccountsCappedException
+from shared.cli_result import AgentResult
 from shared.followup_hold_records import FOLLOWUP_HOLD_METADATA_KEY
 from shared.followup_items import FollowupItem, merge_items, task_items
 from shared.task_statuses import TaskStatus
@@ -214,7 +215,7 @@ class TestObserveTick:
             title=f'Pack of {list(pool.pack_a)}',
             description=f'One task for {list(pool.pack_a)}',
             details=f'Do {list(pool.pack_a)} as one change',
-            files_to_modify=['pa/k1.py', 'pa/k2.py', 'pa/k3.py', 'pa/k4.py', 'pa/shared_a.py'],
+            files=['pa/k1.py', 'pa/k2.py', 'pa/k3.py', 'pa/k4.py', 'pa/shared_a.py'],
             priority='low',
         )
         assert proposal.items == merge_items(await _items(world, survivor), await _items(world, other))
@@ -284,7 +285,7 @@ class TestNoRejudge:
             str(pool.pack_a[1]), world.root, description='second a, reworded',
         )
         await world.backend.update_task(
-            str(pool.pack_b[0]), world.root, metadata=json.dumps({'x_note': 'stamped'}),
+            str(pool.pack_b[0]), world.root, metadata=json.dumps({'x_note': 'stamped'}), metadata_mode='merge',
         )
         calls = world.invoke.await_count
 
@@ -373,7 +374,7 @@ class TestReimage:
         world.ledger.record_outcome(PackOutcome(
             proposal_id=stale.proposal_id, state=ProposalState.STALE, at=world.sweep_now,
         ))
-        await world.backend.update_task(str(member), world.root, metadata=json.dumps(metadata))
+        await world.backend.update_task(str(member), world.root, metadata=json.dumps(metadata), metadata_mode='merge')
         calls = world.invoke.await_count
 
         await sweep.tick()
@@ -656,6 +657,52 @@ class TestVerdictRecording:
 
         [row] = world.ledger.proposals(world.project_id)
         assert row.proposal.rider_decline_hints == ((five[0], FIVE_PACK_DECLINE),)
+
+
+def _proposals_with(world: SweepWorld, task_id: int) -> list[LedgeredProposal]:
+    return [row for row in world.ledger.proposals(world.project_id) if task_id in _member_ids(row)]
+
+
+class TestDeclaredFiles:
+    """A held member's files are ``shared.declared_files``' reading of its metadata (task 9204)."""
+
+    @pytest.mark.asyncio
+    async def test_a_str_files_value_is_one_path_a_member_packs_on(self, world: SweepWorld) -> None:
+        one_path = await world.seed(
+            'Name the cache bound', parent=701, files=(),
+            metadata={'files': 'pf/cache.py', 'suggestion_hash': 'f1-hash'},
+        )
+        listed = await world.seed(
+            'Log the cache bound', parent=701, files=('pf/cache.py', 'pf/log.py'),
+            metadata={'suggestion_hash': 'f2-hash'},
+        )
+        await world.seed_padding()
+        await world.hold_all()
+
+        await world.build_sweep().tick()
+
+        [row] = _proposals_with(world, one_path)
+        assert sorted(_member_ids(row)) == sorted((one_path, listed))
+        assert row.proposal.rewrite is not None
+        assert row.proposal.rewrite.files == ['pf/cache.py', 'pf/log.py']
+
+    @pytest.mark.asyncio
+    async def test_the_retired_files_to_modify_key_gives_a_member_no_files(self, world: SweepWorld) -> None:
+        declared = await world.seed(
+            'Name the pool bound', parent=702, files=('pg/pool.py',),
+            metadata={'suggestion_hash': 'g1-hash'},
+        )
+        legacy = await world.seed(
+            'Log the pool bound', parent=702, files=(),
+            metadata={'files_to_modify': ['pg/pool.py'], 'suggestion_hash': 'g2-hash'},
+        )
+        await world.seed_padding()
+        await world.hold_all()
+
+        await world.build_sweep().tick()
+
+        assert _proposals_with(world, legacy) == []
+        assert _proposals_with(world, declared) == []
 
 
 DAY = 86400.0

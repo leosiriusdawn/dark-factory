@@ -15,6 +15,7 @@ from orchestrator.config import GitConfig, OrchestratorConfig
 from orchestrator.event_store import EventStore
 from orchestrator.git_ops import GitOps
 from orchestrator.scheduler import TaskAssignment
+from orchestrator.task_verify_dispatch import TaskSelectorSourcePort
 from orchestrator.verify_cache.replay import CacheAccess
 from orchestrator.workflow import TaskWorkflow
 
@@ -54,7 +55,7 @@ def scene_git_ops(config: OrchestratorConfig) -> GitOps:
 
 async def task_workflow(
     config: OrchestratorConfig, git_ops: GitOps, store: EventStore, monkeypatch: pytest.MonkeyPatch,
-    *, verify_cache: CacheAccess | None = None,
+    *, verify_cache: CacheAccess | None = None, task_selector: TaskSelectorSourcePort | None = None,
 ) -> TaskWorkflow:
     worktree = await git_ops.create_worktree(SCENE_TASK_ID)
     workflow = TaskWorkflow(
@@ -68,7 +69,7 @@ async def task_workflow(
         ),
         config=config, git_ops=git_ops,
         scheduler=MagicMock(), briefing=MagicMock(), mcp=MagicMock(),
-        event_store=store, verify_cache=verify_cache,
+        event_store=store, verify_cache=verify_cache, task_selector=task_selector,
     )
     workflow.worktree = worktree.path
     workflow._base_commit = worktree.base_commit
@@ -83,10 +84,12 @@ async def task_workflow(
 
 async def forked_task_workflow(
     config: OrchestratorConfig, git_ops: GitOps, store: EventStore, monkeypatch: pytest.MonkeyPatch,
-    *, verify_cache: CacheAccess | None = None,
+    *, verify_cache: CacheAccess | None = None, task_selector: TaskSelectorSourcePort | None = None,
 ) -> TaskWorkflow:
     """A task branch with one commit of its own, forked one commit behind main's tip."""
-    workflow = await task_workflow(config, git_ops, store, monkeypatch, verify_cache=verify_cache)
+    workflow = await task_workflow(
+        config, git_ops, store, monkeypatch, verify_cache=verify_cache, task_selector=task_selector,
+    )
     assert workflow.worktree is not None
     scene_commit(workflow.worktree, 'task_change.py')
     scene_commit(config.project_root, 'main_change.py')

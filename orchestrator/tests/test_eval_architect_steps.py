@@ -23,19 +23,20 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from _campaign_gate_helpers import eval_base_config
+from _eval_refusal import cap_retry_without_patience
 from _orch_helpers import build_usage_gate
-from shared.cli_invoke import (
-    AgentResult,
-    AllAccountsCappedException,
-    invoke_with_cap_retry,
-)
+from shared.backends import AGENT_CLI_BACKENDS, Backend
+from shared.cli_invoke import AllAccountsCappedException, invoke_with_cap_retry
+from shared.cli_result import AgentResult
 from shared.config_models import AccountConfig
 from shared.testing import make_gate_mock
+from shared.usage_gate import UsageGate
 
-from orchestrator.agents.invoke import invoke_agent
+from orchestrator.agents.invoke import WALL_CLOCK_ONLY_BACKENDS, invoke_agent
 from orchestrator.config import OrchestratorConfig, SandboxConfig
 from orchestrator.evals import eval_gate, runner, snapshots
 from orchestrator.evals.architect_eval import (
+    CANDIDATE_ATTRIBUTABLE_CAUSES,
     ArchitectAttempt,
     ArchitectEvalDeps,
     ArchitectUsage,
@@ -390,15 +391,15 @@ def _warnings(caplog: pytest.LogCaptureFixture) -> list[str]:
 
 @pytest.mark.asyncio
 class TestJudgePlan:
-    async def test_the_judge_sees_the_plan_the_diff_and_the_task(self, tmp_path: Path):
+    async def test_the_judge_sees_the_plan_the_diff_the_task_and_the_gate(self, tmp_path: Path):
         verdict = _scored()
         judge = AsyncMock(return_value=verdict)
         deps = ArchitectEvalDeps(store=ResultStore(tmp_path), judge=judge)
-        plan, task = _scorable_plan(), _arch_task()
+        plan, task, gate = _scorable_plan(), _arch_task(), make_gate_mock()
 
-        judgement = await judge_plan(plan, '--- a\n+++ b\n', task, deps)
+        judgement = await judge_plan(plan, '--- a\n+++ b\n', task, deps, usage_gate=gate)
 
-        judge.assert_awaited_once_with(plan, '--- a\n+++ b\n', task)
+        judge.assert_awaited_once_with(plan, '--- a\n+++ b\n', task, usage_gate=gate)
         assert judgement == PlanJudgement(verdict, blind=False)
 
     async def test_an_empty_reference_judges_blind_and_says_so_once(
@@ -409,7 +410,7 @@ class TestJudgePlan:
             store=ResultStore(tmp_path), judge=AsyncMock(return_value=_scored()),
         )
 
-        judgement = await judge_plan(_scorable_plan(), '', _arch_task(), deps)
+        judgement = await judge_plan(_scorable_plan(), '', _arch_task(), deps, usage_gate=None)
 
         assert judgement.blind is True
         empty_lines = [m for m in _warnings(caplog) if 'EMPTY reference diff' in m]
@@ -422,7 +423,9 @@ class TestJudgePlan:
             judge=AsyncMock(side_effect=RuntimeError('judge exploded')),
         )
 
-        judgement = await judge_plan(_scorable_plan(), 'diff', _arch_task(), deps)
+        judgement = await judge_plan(
+            _scorable_plan(), 'diff', _arch_task(), deps, usage_gate=None,
+        )
 
         assert judgement == PlanJudgement(
             Unmeasured(
@@ -520,6 +523,11 @@ def _capped(**over) -> AgentResult:
     return AgentResult(**(fields | over))
 
 
+def _server_refused(**over) -> AgentResult:
+    """A transport refusal that is not a cap: the loop returns it rather than waiting."""
+    return _capped(**({'output': 'API Error: 529 Overloaded', 'api_error_status': 529} | over))
+
+
 def _one_account_gate():
     return build_usage_gate(
         [AccountConfig(name='max-only', oauth_token_env='CLAUDE_OAUTH_ONLY')],
@@ -567,6 +575,17 @@ class _FakeArtifacts:
         return self._plan
 
 
+def _base_without_sandbox(project_root: Path) -> OrchestratorConfig:
+    """A cell base config whose sandbox is off.
+
+    The worktree is a bare tmp dir, not a linked worktree, so the sandbox write
+    set cannot be derived; these cells are not about the sandbox.
+    """
+    return eval_base_config(project_root).model_copy(
+        update={'sandbox': SandboxConfig(enabled=False)},
+    )
+
+
 @dataclasses.dataclass
 class _Cell:
     """One architect cell's doubles, the deps that carry them, and what they saw."""
@@ -579,6 +598,7 @@ class _Cell:
     build_prompt: AsyncMock
     cleanup_worktree: AsyncMock
     invoke: AsyncMock
+    judge: AsyncMock
     gate_factory: AsyncMock
     deps: ArchitectEvalDeps
 
@@ -587,12 +607,9 @@ class _Cell:
         return _arch_task(project_root=str(self.project_root))
 
     def orch_config(self) -> OrchestratorConfig:
-        # The worktree is a bare tmp dir, not a linked worktree, so the sandbox
-        # write set cannot be derived; these cells are not about the sandbox.
-        base = eval_base_config(self.project_root).model_copy(
-            update={'sandbox': SandboxConfig(enabled=False)},
+        return runner.build_eval_orch_config(
+            _CFG, self.task, _base_without_sandbox(self.project_root),
         )
-        return runner.build_eval_orch_config(_CFG, self.task, base)
 
 
 def _cell(
@@ -625,6 +642,7 @@ def _cell(
     gate_factory = (
         gate_factory if gate_factory is not None else AsyncMock(return_value=None)
     )
+    judge = AsyncMock(return_value=_scored())
     deps = ArchitectEvalDeps(
         store=ResultStore(tmp_path / 'results'),
         create_worktree=AsyncMock(side_effect=create_worktree),
@@ -632,14 +650,14 @@ def _cell(
         open_artifacts=open_artifacts,
         build_prompt=build_prompt,
         invoke=invoke,
-        judge=AsyncMock(return_value=_scored()),
+        judge=judge,
         read_reference_diff=AsyncMock(return_value='--- a\n+++ b\n'),
         gate_factory=gate_factory,
         cap_retry=cap_retry,
     )
     return _Cell(
         events, artifacts, tmp_path, worktree, open_artifacts, build_prompt, cleanup,
-        invoke, gate_factory, deps,
+        invoke, judge, gate_factory, deps,
     )
 
 
@@ -649,7 +667,7 @@ async def _invoke(
     config: EvalConfig = _CFG,
     build_orch_config: Callable[[], OrchestratorConfig] | None = None,
     timeout_minutes: float = 60,
-    usage_gate: eval_gate.InjectedGate = eval_gate.GATE_UNSET,
+    usage_gate: UsageGate | None = None,
 ) -> ArchitectAttempt:
     return await invoke_architect(
         cell.task, config, cell.deps,
@@ -737,19 +755,26 @@ class TestInvokeArchitectExits:
         assert attempt.outcome is EvalOutcome.BLOCKED
         assert attempt.plan == _scorable_plan()
 
-    async def test_a_refusal_is_marked_with_the_banked_spend(self, tmp_path: Path):
-        cell = _cell(tmp_path, invoke=AsyncMock(return_value=_capped(cost_usd=0.9)))
+    async def test_a_cap_whose_patience_is_spent_is_marked_with_the_banked_spend(
+        self, tmp_path: Path,
+    ):
+        # A cap is waited out, never returned (Leo's rule 2026-12-20), so a
+        # capped cell ends only when the loop's patience is spent.
+        cell = _cell(
+            tmp_path, invoke=AsyncMock(return_value=_capped(cost_usd=0.9)),
+            cap_retry=cap_retry_without_patience(),
+        )
 
         attempt = await _invoke(cell)
 
         assert attempt.outcome is EvalOutcome.BLOCKED
         marker = _marker(attempt)
-        assert marker.cause is UnmeasuredCause.CAP_HIT
+        assert marker.cause is UnmeasuredCause.CAP_EXHAUSTED
         assert marker.cost_usd == pytest.approx(0.9)
         assert attempt.cost_usd == pytest.approx(0.9)
 
     @pytest.mark.parametrize(('result', 'cause'), [
-        (_capped(), UnmeasuredCause.CAP_HIT),
+        (_server_refused(), UnmeasuredCause.SERVER_ERROR),
         (_answered(), UnmeasuredCause.HARNESS_ERROR),
     ], ids=['after-a-refusal', 'after-an-answer'])
     async def test_an_unreadable_plan_keeps_the_result_and_the_more_specific_marker(
@@ -866,7 +891,7 @@ class TestInvokeArchitectExits:
 _EXIT_ROWS: dict[str, Callable[[Path], _Cell]] = {
     'answered': lambda tmp_path: _cell(tmp_path, plan=_scorable_plan()),
     'refused': lambda tmp_path: _cell(
-        tmp_path, invoke=AsyncMock(return_value=_capped()),
+        tmp_path, invoke=AsyncMock(return_value=_server_refused()),
     ),
     'plan-unreadable': lambda tmp_path: _cell(tmp_path, plan_error=OSError('x')),
     'timeout': lambda tmp_path: _cell(
@@ -914,6 +939,14 @@ class TestInvokeArchitectCleansUpLast:
         assert not _DECLINE_READS & set(cell.events)
 
 
+_WALL_CLOCK_ONLY = ['codex', 'gemini', 'pi', 'zcode', 'mimo']
+
+
+def _vendor_timed_out() -> AgentResult:
+    """What a vendor CLI's own watchdog returns once the wall clock it was handed runs out."""
+    return AgentResult(success=False, output='', timed_out=True, turns=0, cost_usd=0.4)
+
+
 @pytest.mark.asyncio
 class TestInvokeArchitectBounds:
     async def test_the_operator_timeout_bounds_an_attempt_not_the_cap_wait(
@@ -949,44 +982,107 @@ class TestInvokeArchitectBounds:
         cell = _cell(
             tmp_path, invoke=AsyncMock(return_value=_capped()),
             cap_retry=functools.partial(invoke_with_cap_retry, cap_wait_sanity_secs=0.0),
-            gate_factory=AsyncMock(return_value=_one_account_gate()),
         )
+        gate = _one_account_gate()
 
-        attempt = await asyncio.wait_for(_invoke(cell), timeout=30)
+        try:
+            attempt = await asyncio.wait_for(_invoke(cell, usage_gate=gate), timeout=30)
+        finally:
+            await gate.shutdown()
 
         assert attempt.outcome is EvalOutcome.BLOCKED
         assert _marker(attempt).cause is UnmeasuredCause.CAP_EXHAUSTED
 
-
-@pytest.mark.asyncio
-class TestInvokeArchitectGateOwnership:
-    async def test_an_omitted_gate_is_built_ridden_and_shut_down(self, tmp_path: Path):
-        gate = make_gate_mock()
-        cell = _cell(tmp_path, plan=_scorable_plan(),
-                     gate_factory=AsyncMock(return_value=gate))
-        orch = cell.orch_config()
-
-        await _invoke(cell, build_orch_config=lambda: orch)
-
-        cell.gate_factory.assert_awaited_once_with(orch)
-        gate.before_invoke.assert_awaited()
-        gate.shutdown.assert_awaited_once()
-
-    async def test_a_built_gate_is_shut_down_when_the_invoke_raises(
-        self, tmp_path: Path,
+    @pytest.mark.parametrize('backend', _WALL_CLOCK_ONLY)
+    async def test_a_wall_clock_only_backend_is_handed_the_cells_ceiling_with_plan_tools_alone(
+        self, tmp_path: Path, backend: str,
     ):
-        gate = make_gate_mock()
-        cell = _cell(
-            tmp_path, gate_factory=AsyncMock(return_value=gate),
-            invoke=AsyncMock(side_effect=RuntimeError('architect exploded')),
+        """The wiring proof of a vendor architect: plan-tools under strict scope, and a wall clock."""
+        cell = _cell(tmp_path, plan=_scorable_plan())
+
+        await _invoke(cell, config=dataclasses.replace(_CFG, backend=backend), timeout_minutes=7)
+
+        assert cell.invoke.await_args is not None
+        kwargs = cell.invoke.await_args.kwargs
+        assert kwargs['timeout_seconds'] == 420
+        assert kwargs['backend'] == backend
+        assert set(kwargs['mcp_config']['mcpServers']) == {'plan-tools'}
+        assert kwargs['strict_mcp_config'] is True
+
+    async def test_a_claude_architect_is_handed_no_wall_clock(self, tmp_path: Path):
+        cell = _cell(tmp_path, plan=_scorable_plan())
+
+        await _invoke(cell, timeout_minutes=7)
+
+        assert cell.invoke.await_args is not None
+        assert 'timeout_seconds' not in cell.invoke.await_args.kwargs
+
+    async def test_a_wall_clock_only_backends_own_timeout_is_the_cells_timeout(self, tmp_path: Path):
+        cell = _cell(tmp_path, invoke=AsyncMock(return_value=_vendor_timed_out()))
+
+        attempt = await _invoke(cell, config=dataclasses.replace(_CFG, backend='zcode'), timeout_minutes=7)
+
+        assert attempt.outcome is EvalOutcome.TIMEOUT
+        marker = _marker(attempt)
+        assert marker.cause is UnmeasuredCause.TIMEOUT
+        assert marker.cause in CANDIDATE_ATTRIBUTABLE_CAUSES
+        assert marker.cost_usd == pytest.approx(0.4)
+
+    async def test_a_timed_out_claude_result_keeps_its_classification(self, tmp_path: Path):
+        cell = _cell(tmp_path, invoke=AsyncMock(return_value=_vendor_timed_out()))
+
+        attempt = await _invoke(cell, timeout_minutes=7)
+
+        assert (attempt.outcome, attempt.unmeasured) == (EvalOutcome.BLOCKED, None)
+        assert attempt.cost_usd == pytest.approx(0.4)
+
+    @pytest.mark.parametrize(('backend', 'banked_usd'), [('gemini', 0.4), ('claude', 0.0)])
+    async def test_only_a_wall_clock_only_backends_watchdog_outlasts_the_cells_ceiling(
+        self, tmp_path: Path, backend: str, banked_usd: float,
+    ):
+        """A vendor watchdog handed the ceiling returns after it, and the cell's clock waits for it."""
+        async def returns_past_the_ceiling(**_kwargs) -> AgentResult:
+            await _REAL_SLEEP(0.3)
+            return _vendor_timed_out()
+
+        cell = _cell(tmp_path, invoke=AsyncMock(side_effect=returns_past_the_ceiling))
+
+        attempt = await _invoke(
+            cell, config=dataclasses.replace(_CFG, backend=backend), timeout_minutes=0.001,
         )
 
-        attempt = await _invoke(cell)
+        assert attempt.outcome is EvalOutcome.TIMEOUT
+        assert _marker(attempt).cost_usd == pytest.approx(banked_usd)
 
-        assert _marker(attempt).cause is UnmeasuredCause.HARNESS_ERROR
-        gate.shutdown.assert_awaited_once()
+    async def test_the_cells_clock_backstops_a_vendor_watchdog_that_never_returns(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ):
+        async def never_returns(**_kwargs) -> AgentResult:
+            await asyncio.Event().wait()
+            raise AssertionError('unreachable')
 
-    async def test_an_injected_gate_is_ridden_and_never_shut_down(self, tmp_path: Path):
+        monkeypatch.setattr('orchestrator.evals.architect_eval.WALL_CLOCK_WIND_DOWN_SECS', 0.05)
+        cell = _cell(tmp_path, invoke=AsyncMock(side_effect=never_returns))
+
+        attempt = await _invoke(
+            cell, config=dataclasses.replace(_CFG, backend='zcode'), timeout_minutes=0.001,
+        )
+
+        assert attempt.outcome is EvalOutcome.TIMEOUT
+        assert _marker(attempt).cause is UnmeasuredCause.TIMEOUT
+
+
+def test_every_agent_cli_but_claudes_is_wall_clock_only():
+    """A new agent CLI is handed a wall clock, and the wiring test above covers every member."""
+    assert WALL_CLOCK_ONLY_BACKENDS | {Backend.CLAUDE} == AGENT_CLI_BACKENDS
+    assert sorted(WALL_CLOCK_ONLY_BACKENDS) == sorted(_WALL_CLOCK_ONLY)
+
+
+@pytest.mark.asyncio
+class TestInvokeArchitectRidesTheGateItIsHanded:
+    """invoke_architect borrows its gate; run_architect_eval owns the cell's (task 14765)."""
+
+    async def test_a_handed_gate_is_ridden_and_never_shut_down(self, tmp_path: Path):
         gate = make_gate_mock()
         cell = _cell(tmp_path, plan=_scorable_plan())
 
@@ -996,13 +1092,14 @@ class TestInvokeArchitectGateOwnership:
         gate.before_invoke.assert_awaited()
         gate.shutdown.assert_not_awaited()
 
-    async def test_an_injected_none_is_one_ungated_invoke(self, tmp_path: Path):
+    async def test_none_is_one_ungated_invoke(self, tmp_path: Path):
         cell = _cell(tmp_path, plan=_scorable_plan())
 
         await _invoke(cell, usage_gate=None)
 
         cell.gate_factory.assert_not_awaited()
         cell.invoke.assert_awaited_once()
+        assert 'oauth_token' not in cell.invoke.call_args.kwargs
 
 
 def _write_fixture(tmp_path: Path) -> Path:
@@ -1043,3 +1140,84 @@ class TestRunArchitectEvalComposesTheSteps:
         assert 'store' in str(refused.value)
         assert 'deps' in str(refused.value)
         cell.invoke.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+class TestRunArchitectEvalOwnsTheCellsGate:
+    """One gate spans the cell: the architect and the plan judge both ride it (task 14765)."""
+
+    async def test_an_omitted_gate_is_built_once_ridden_by_the_architect_handed_to_the_judge_and_shut_down_after_it(
+        self, tmp_path: Path,
+    ):
+        order: list[str] = []
+        gate = make_gate_mock(shutdown=AsyncMock(side_effect=lambda: order.append('shutdown')))
+        cell = _cell(tmp_path, plan=_scorable_plan(), gate_factory=AsyncMock(return_value=gate))
+
+        def judged(*_args, **_kwargs) -> Scored:
+            order.append('judge')
+            return _scored()
+
+        cell.judge.side_effect = judged
+
+        await runner.run_architect_eval(
+            _write_fixture(tmp_path), _CFG, _base_without_sandbox(tmp_path), deps=cell.deps,
+        )
+
+        cell.judge.assert_awaited_once()
+        cell.gate_factory.assert_awaited_once()
+        # Built from the cell's own config, the one the architect's prompt is
+        # built from, not from base_config or a fresh default.
+        cell.build_prompt.assert_awaited_once()
+        assert cell.gate_factory.await_args.args[0] is cell.build_prompt.await_args.args[0]
+        gate.before_invoke.assert_awaited()
+        assert cell.judge.call_args.kwargs['usage_gate'] is gate
+        gate.shutdown.assert_awaited_once()
+        assert order == ['judge', 'shutdown']
+
+    async def test_an_injected_gate_reaches_the_judge_and_is_never_shut_down(
+        self, tmp_path: Path,
+    ):
+        gate = make_gate_mock()
+        cell = _cell(tmp_path, plan=_scorable_plan())
+
+        await runner.run_architect_eval(
+            _write_fixture(tmp_path), _CFG, _base_without_sandbox(tmp_path),
+            usage_gate=gate, deps=cell.deps,
+        )
+
+        cell.judge.assert_awaited_once()
+        assert cell.judge.call_args.kwargs['usage_gate'] is gate
+        cell.gate_factory.assert_not_awaited()
+        gate.shutdown.assert_not_awaited()
+
+    async def test_an_injected_none_reaches_the_judge_as_none(self, tmp_path: Path):
+        cell = _cell(tmp_path, plan=_scorable_plan())
+
+        await runner.run_architect_eval(
+            _write_fixture(tmp_path), _CFG, _base_without_sandbox(tmp_path),
+            usage_gate=None, deps=cell.deps,
+        )
+
+        cell.judge.assert_awaited_once()
+        assert 'usage_gate' in cell.judge.call_args.kwargs
+        assert cell.judge.call_args.kwargs['usage_gate'] is None
+        cell.gate_factory.assert_not_awaited()
+
+    async def test_a_built_gate_is_shut_down_when_the_architect_raises(
+        self, tmp_path: Path,
+    ):
+        gate = make_gate_mock()
+        cell = _cell(
+            tmp_path, gate_factory=AsyncMock(return_value=gate),
+            invoke=AsyncMock(side_effect=RuntimeError('architect exploded')),
+        )
+
+        result = await runner.run_architect_eval(
+            _write_fixture(tmp_path), _CFG, _base_without_sandbox(tmp_path), deps=cell.deps,
+        )
+
+        # A harness error with no plan is tainted, so the judge is never asked.
+        cell.judge.assert_not_awaited()
+        [record] = result.metrics['invocation_errors']
+        assert record['cause'] == UnmeasuredCause.HARNESS_ERROR.value
+        gate.shutdown.assert_awaited_once()

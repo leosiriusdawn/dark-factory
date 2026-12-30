@@ -1,0 +1,4 @@
+{"type":"object","additionalProperties":false,"required":["verdicts"],"properties":{"verdicts":{"type":"array","items":{"type":"object","additionalProperties":false,
+"required":["id","verdict","introduced_by_change","severity_opinion","confidence","evidence"],
+"properties":{"id":{"type":"string"},"verdict":{"type":"string","enum":["real","not_real"]},"introduced_by_change":{"type":"string","enum":["yes","no","unclear"]},
+"severity_opinion":{"type":"string","enum":["blocking","suggestion","n/a"]},"confidence":{"type":"string","enum":["high","medium","low"]},"evidence":{"type":"string"}}}}}}

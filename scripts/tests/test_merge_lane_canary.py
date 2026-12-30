@@ -600,6 +600,7 @@ def test_red_episodes_open_only_at_a_filed_failure_and_close_at_the_next_green()
 
     result = canary.red_episodes(sweeps, landed_at)
 
+    assert result is not None
     closed, still_open = result.episodes
     assert (closed.first_red_sha12, closed.opening_sha12, closed.green_sha12) == (
         full('b')[:12], full('c')[:12], full('e')[:12],
@@ -613,9 +614,19 @@ def test_red_episodes_open_only_at_a_filed_failure_and_close_at_the_next_green()
 def test_an_episode_whose_shas_never_landed_falls_back_to_the_sweep_clock():
     sweeps = [sweep(100, 'b', False, True), sweep(140, 'e', True)]
 
-    (episode,) = canary.red_episodes(sweeps, {}).episodes
+    result = canary.red_episodes(sweeps, {})
 
+    assert result is not None
+    (episode,) = result.episodes
     assert (episode.candidate_after, episode.start, episode.end) == (None, at(100), at(145))
+
+
+@pytest.mark.defect('review:12492:efce0cd8b094')
+def test_red_episodes_of_no_sweep_verdict_are_unmeasured():
+    # The main-tip sweep was retired (task 12492): an extract with no sweep
+    # verdict did not measure main's colour, so it is not "zero episodes".
+    assert canary.red_episodes([], {}) is None
+    assert canary.red_episodes([sweep(100, 'a', True)], {}) == canary.RedEpisodes(episodes=(), unconfirmed=0)
 
 
 def episode(start: float, end: float | None, after: float | None = None) -> canary.RedEpisode:

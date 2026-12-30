@@ -19,6 +19,7 @@ from orchestrator.task_ground_truth import (
     TruthReport,
     recovery_shape_str,
 )
+from orchestrator.task_write import MetadataWriteFailed
 
 _TID = 'T9'
 _NOW = datetime(2026, 10, 13, 12, 0, tzinfo=UTC)
@@ -56,7 +57,7 @@ def store(tmp_path) -> EventStore:
 
 @pytest.fixture
 def update_task() -> AsyncMock:
-    return AsyncMock(return_value=True)
+    return AsyncMock(return_value=None)
 
 
 def _rows(store: EventStore) -> list[dict]:
@@ -123,7 +124,12 @@ async def test_returns_the_stamp_it_recorded(store, update_task):
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     'refusal',
-    [{'return_value': False}, {'side_effect': RuntimeError('boom')}],
+    [
+        {'side_effect': MetadataWriteFailed.refused(
+            _TID, {'error': 'refused', 'error_type': 'LockCharterViolation'},
+        )},
+        {'side_effect': RuntimeError('boom')},
+    ],
     ids=['refused', 'raised'],
 )
 async def test_a_failed_stamp_warns_and_still_emits(store, caplog, refusal):

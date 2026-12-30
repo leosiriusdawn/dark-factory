@@ -85,7 +85,10 @@ The orchestrator runs three commands per task: tests, lint, type-check. They run
     },
     "escalation": {
       "type": "http",
-      "url": "http://127.0.0.1:<PORT>/mcp"
+      "url": "http://127.0.0.1:<PORT>/mcp",
+      "headers": {
+        "X-Escalation-Identity": "${ESCALATION_IDENTITY:-interactive}"
+      }
     }
   }
 }

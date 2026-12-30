@@ -20,7 +20,7 @@ from enum import StrEnum
 from types import MappingProxyType
 from typing import TYPE_CHECKING
 
-from escalation.models import cascade_parent_id, closed_at_filing
+from escalation.models import closed_at_filing
 
 if TYPE_CHECKING:
     from escalation.models import Escalation
@@ -80,6 +80,7 @@ class Ruling:
     resolved_at: str | None
     resolved_by: str | None
     resolution_action: str | None
+    replan: bool = False
 
 
 def ruling_resolution(record: Escalation) -> str | None:
@@ -98,7 +99,7 @@ def select_rulings(
     cascade member is dropped when the L2 that resolved it is selected too.
     """
     chosen = [
-        Ruling(
+        (record.cascade_parent_id, Ruling(
             escalation_id=record.id,
             level=record.level,
             summary=record.summary,
@@ -106,13 +107,14 @@ def select_rulings(
             resolved_at=record.resolved_at,
             resolved_by=record.resolved_by,
             resolution_action=record.resolution_action,
-        )
+            replan=record.replan,
+        ))
         for record in records
         if (resolution := ruling_resolution(record)) is not None
         and _resolved_after(record.resolved_at, since)
     ]
-    chosen_ids = {ruling.escalation_id for ruling in chosen}
-    kept = [ruling for ruling in chosen if cascade_parent_id(ruling.resolved_by) not in chosen_ids]
+    chosen_ids = {ruling.escalation_id for _, ruling in chosen}
+    kept = [ruling for parent_id, ruling in chosen if parent_id not in chosen_ids]
     return tuple(sorted(kept, key=_chronological))
 
 
@@ -171,6 +173,24 @@ def plan_confirmed_at(plan: Mapping[str, object]) -> datetime | None:
     input, so neither dates the plan's authorship.
     """
     return _parse_utc(plan.get('_finalized_at'))
+
+
+def superseding_replan_ruling(
+    rulings: Sequence[Ruling], *, confirmed_at: datetime | None,
+) -> Ruling | None:
+    """The latest replan ruling resolved strictly after *confirmed_at*; None when the plan is unconfirmed or none qualifies."""
+    if confirmed_at is None:
+        return None
+    qualifying = [
+        (resolved, ruling)
+        for ruling in rulings
+        if ruling.replan
+        and (resolved := _parse_utc(ruling.resolved_at)) is not None
+        and resolved > confirmed_at
+    ]
+    if not qualifying:
+        return None
+    return max(qualifying, key=lambda pair: (pair[0], pair[1].escalation_id))[1]
 
 
 def _chronological(ruling: Ruling) -> tuple[datetime, str]:

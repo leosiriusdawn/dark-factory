@@ -29,7 +29,7 @@ from _fm_helpers import FakeMemoryLookup, build_journal_with_closed_run
 from _injected_backends import injected_backends
 from _mem0_record_shapes import mem0_record, raw_record
 
-from fused_memory.models.reconciliation import RunStatus, StageReport
+from fused_memory.models.reconciliation import RunStatus, StageId, StageReport
 from fused_memory.reconciliation import citation_repair
 from fused_memory.reconciliation.citation_repair import CITATION_REPAIRS_KEY
 
@@ -74,16 +74,15 @@ WHY_WRONG = (
     'via get_task(182)'
 )
 
-# A raw, non-StageReport ``stage_reports`` entry, shaped like the ones
-# ``harness`` actually writes. Note it carries ``failed_stage``, NOT ``stage``:
-# ``journal.get_run`` discriminates on ``'stage' in v`` to decide whether to
-# parse an entry as a StageReport, so a fixture using ``stage`` here would not
-# be a raw entry at all — it would fail model validation on read-back.
+# A stored ``_error`` record, shaped like the ones the harness writes (a real
+# traceback included). ``journal.get_run`` decodes it into ``run.error``, and a
+# repair's compare-and-set writes it back from there, so it must survive a
+# repair verbatim.
 RAW_ERROR_ENTRY: dict[str, Any] = {
     'error_type': 'CancelledError',
     'error_message': 'Run cancelled (timeout or external cancellation)',
     'failed_stage': 'integrity_check',
-    'traceback': '',
+    'traceback': 'Traceback (most recent call last):\n  ...\nasyncio.exceptions.CancelledError\n',
 }
 
 
@@ -110,18 +109,22 @@ def _citation(memory_id: str, store: str = 'mem0') -> dict[str, Any]:
 
 
 def _dump(run: Any) -> dict[str, Any]:
-    """A JSON-comparable snapshot of a run's whole ``stage_reports`` blob."""
-    serialized = {
-        key: value.model_dump(mode='json') if hasattr(value, 'model_dump') else value
-        for key, value in run.stage_reports.items()
+    """A JSON-comparable snapshot of everything a run's ``stage_reports`` column
+    holds: its reports by stage, its error under ``_error`` and its legacy keys."""
+    serialized: dict[str, Any] = {
+        str(stage): report.model_dump(mode='json')
+        for stage, report in run.stage_reports.items()
     }
+    if run.error is not None:
+        serialized['_error'] = run.error.model_dump(mode='json')
+    serialized.update(run.legacy_meta)
     return json.loads(json.dumps(serialized, sort_keys=True, default=str))
 
 
 def _assert_only_the_target_finding_moved(before: dict[str, Any], after: dict[str, Any]) -> None:
     """Nothing outside ``items_flagged[0]``'s two citation keys changed.
 
-    The sibling finding, the raw non-StageReport entry and every stat/summary
+    The sibling finding, the run's error record and every stat/summary
     field must survive a repair untouched, so the run's flagged_count and the
     judge's stat verification stay exactly as the original run reported them.
     """
@@ -1186,17 +1189,19 @@ class TestRepairResolutionErrors:
 
     @pytest.mark.asyncio
     async def test_raw_non_stage_report_entry_is_inert(self, tmp_path):
-        """The cross-stage scan skips raw entries and finds the real stage.
+        """A repair on a run whose stored blob holds ``_error`` and ``_resume``
+        finds the finding in a later stage and writes both keys back verbatim.
 
-        ``journal.get_run`` deliberately keeps ``_error`` / ``_resume`` entries
-        as plain dicts. A scan that assumed every value was a StageReport would
-        crash on exactly the runs most likely to need repair.
+        ``journal.get_run`` decodes them into ``run.error`` and
+        ``run.legacy_meta``, outside the stage map the scan walks, and the
+        compare-and-set encodes the whole run, so they ride along unchanged on
+        exactly the runs most likely to need repair.
         """
         journal = await build_journal_with_closed_run(
             tmp_path,
             run_id=RUN_ID,
-            # The finding lives in a LATER stage, behind the raw entry, so the
-            # scan must both skip the raw value and keep going.
+            # The finding lives in a LATER stage than the stored ``_error`` and
+            # ``_resume`` keys, which decode outside the stage map.
             findings=[],
             extra_stage_reports={
                 '_error': RAW_ERROR_ENTRY,
@@ -1226,9 +1231,12 @@ class TestRepairResolutionErrors:
 
             assert outcome['status'] == 'repaired'
             assert outcome['stage'] == 'integrity_check'
-            after = _dump(await journal.get_run(RUN_ID))
-            assert after['_error'] == RAW_ERROR_ENTRY
-            assert after['_resume'] == {'resumed_at': '2026-07-26T04:00:00Z'}
+            fetched = await journal.get_run_with_stage_reports_text(RUN_ID)
+            assert fetched is not None and fetched[1] is not None
+            stored = json.loads(fetched[1])
+            assert stored['_error'] == RAW_ERROR_ENTRY
+            assert stored['_resume'] == {'resumed_at': '2026-07-26T04:00:00Z'}
+            after = _dump(fetched[0])
             repaired = after['integrity_check']['items_flagged'][0]
             assert [c['memory_id'] for c in repaired['cited_memories']] == [SUCCESSOR]
         finally:
@@ -2092,21 +2100,19 @@ class TestRepairReadAfterWrite:
             assert other_writers_copy is not None
             real_cas = journal.compare_and_set_run_stage_reports
 
-            async def cas_then_get_clobbered(run_id: str, stage_reports: Any, **kw: Any):
+            async def cas_then_get_clobbered(run: Any, **kw: Any):
                 # The repair's own write SUCCEEDS — the CAS token was still
                 # valid, so this is not the concurrent_modification window.
-                applied = await real_cas(run_id, stage_reports, **kw)
+                applied = await real_cas(run, **kw)
                 assert applied is True
                 # Only THEN does the competing writer win wholesale, through a
                 # raw compare-and-set on a fresh token rather than the owner's
                 # repair-preserving write: it writes back its own loaded copy,
                 # which predates the repair, so the just-written provenance
                 # record is overwritten.
-                fresh = await journal.get_run_with_stage_reports_text(run_id)
+                fresh = await journal.get_run_with_stage_reports_text(run.id)
                 assert fresh is not None
-                clobbered = await real_cas(
-                    run_id, other_writers_copy.stage_reports, expected_text=fresh[1]
-                )
+                clobbered = await real_cas(other_writers_copy, expected_text=fresh[1])
                 assert clobbered is True
                 return applied
 
@@ -2164,7 +2170,7 @@ class TestRepairReadAfterWrite:
 
             other_writers_copy = await journal.get_run(RUN_ID)
             assert other_writers_copy is not None
-            other_writers_report = other_writers_copy.stage_reports['memory_consolidator']
+            other_writers_report = other_writers_copy.stage_reports[StageId.memory_consolidator]
             assert isinstance(other_writers_report, StageReport)
             clobbering_finding = other_writers_report.items_flagged[0]
             clobbering_finding['cited_memories'] = [_citation(SUCCESSOR)]
@@ -2172,14 +2178,12 @@ class TestRepairReadAfterWrite:
 
             real_cas = journal.compare_and_set_run_stage_reports
 
-            async def cas_then_get_clobbered(run_id: str, stage_reports: Any, **kw: Any):
-                applied = await real_cas(run_id, stage_reports, **kw)
+            async def cas_then_get_clobbered(run: Any, **kw: Any):
+                applied = await real_cas(run, **kw)
                 assert applied is True
-                fresh = await journal.get_run_with_stage_reports_text(run_id)
+                fresh = await journal.get_run_with_stage_reports_text(run.id)
                 assert fresh is not None
-                clobbered = await real_cas(
-                    run_id, other_writers_copy.stage_reports, expected_text=fresh[1]
-                )
+                clobbered = await real_cas(other_writers_copy, expected_text=fresh[1])
                 assert clobbered is True
                 return applied
 
@@ -2235,7 +2239,7 @@ class TestRepairReadAfterWrite:
             )
             assert outcome['status'] == 'repaired'
 
-            await journal.update_run_stage_reports(RUN_ID, other_writers_copy.stage_reports)
+            await journal.update_run_stage_reports(other_writers_copy)
 
             after = _dump(await journal.get_run(RUN_ID))
             repaired = after['memory_consolidator']['items_flagged'][0]
@@ -2352,7 +2356,7 @@ class TestRepairConcurrentModification:
             # competing write that changed something.
             other_writers_copy = await journal.get_run(RUN_ID)
             assert other_writers_copy is not None
-            other_writers_report = other_writers_copy.stage_reports['memory_consolidator']
+            other_writers_report = other_writers_copy.stage_reports[StageId.memory_consolidator]
             assert isinstance(other_writers_report, StageReport)
             other_writers_report.items_flagged[1]['description'] = (
                 'rewritten by the competing writer'
@@ -2367,9 +2371,7 @@ class TestRepairConcurrentModification:
                 # the interleaving the read-after-write cannot catch.
                 result = await real_read(run_id)
                 competing_writes.append(1)
-                await journal.update_run_stage_reports(
-                    run_id, other_writers_copy.stage_reports
-                )
+                await journal.update_run_stage_reports(other_writers_copy)
                 return result
 
             journal.get_run_with_stage_reports_text = read_then_let_a_competitor_win

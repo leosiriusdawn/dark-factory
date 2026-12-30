@@ -22,6 +22,7 @@ from shared.followup_items import (
     observed_item,
     with_derived_bundle_keys,
 )
+from shared.task_transitions import ActorClass
 
 from fused_memory.middleware.curator_types import PreparedCandidate
 from fused_memory.middleware.r4_idempotency import LiveOwner, R4Lookup, check_r4
@@ -136,7 +137,7 @@ async def test_a_finished_owner_owns_no_item(
     stack: Stack, curator_creates: list[PreparedCandidate], status: str,
 ) -> None:
     owner = await _file_bundle(stack)
-    await stack.backend.set_task_status(owner, status, stack.root)
+    await stack.backend.set_task_status(owner, status, stack.root, actor=ActorClass.HUMAN)
 
     _ticket, resolved = await stack.submit(**_filing(_bundle(_I1), title='The retry loop again'))
 
@@ -148,7 +149,7 @@ async def test_refiling_a_done_bundle_exactly_creates(
     stack: Stack, curator_creates: list[PreparedCandidate],
 ) -> None:
     owner = await _file_bundle(stack)
-    await stack.backend.set_task_status(owner, 'done', stack.root)
+    await stack.backend.set_task_status(owner, 'done', stack.root, actor=ActorClass.HUMAN)
 
     _ticket, resolved = await stack.submit(**_filing(_bundle(_I1, _I2, _I3), title='Follow-ups again'))
 

@@ -13,7 +13,7 @@ contract every fused-memory escalator has, for the same reason: it is called
 from the live write path, and a raise here would fail a write because the
 COMPLAINT ABOUT the write failed.
 
-Modelled on `middleware/candidate_key_escalation` (the module-function shape)
+Modelled on `escalators/candidate_key_escalation` (the module-function shape)
 rather than `mem0_update_storm_escalator` (the class shape): attribution here
 is per-PROJECT, not per-agent.
 """
@@ -26,8 +26,8 @@ import logging
 
 import pytest
 
-from fused_memory.middleware import referent_repair_storm_escalator as rrse_mod
-from fused_memory.middleware.referent_repair_storm_escalator import (
+from fused_memory.escalators import referent_repair_storm_escalator as rrse_mod
+from fused_memory.escalators.referent_repair_storm_escalator import (
     emit_referent_repair_storm_escalation,
 )
 
@@ -301,7 +301,7 @@ def test_the_fold_is_announced_at_warning_on_this_modules_own_logger(
     assert second == first
     folds = [
         r for r in caplog.records
-        if r.name == 'fused_memory.middleware.referent_repair_storm_escalator'
+        if r.name == 'fused_memory.escalators.referent_repair_storm_escalator'
         and r.levelno == logging.WARNING
     ]
     assert len(folds) == 1, (

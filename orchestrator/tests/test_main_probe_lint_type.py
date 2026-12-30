@@ -19,6 +19,7 @@ from _verify_artifact_fixtures import registry_config
 
 from orchestrator import verify
 from orchestrator.config import ModuleConfig, OrchestratorConfig
+from orchestrator.main_probe_answer import MainProbeAnswer, MainProbeVerdict
 from orchestrator.verify import VerifyResult
 from orchestrator.verify_categories import FailureCategory
 from orchestrator.verify_evidence import (
@@ -298,6 +299,34 @@ def _merge_probe(
     config: OrchestratorConfig, harness: MainProbeHarness, failing: VerifyResult, main_side: _LegSide,
 ) -> tuple[bool, str]:
     return _probe(config, harness, failing, main_side, role='merge')
+
+
+class _RaisingLegSide(_LegSide):
+    """A main side whose every module run raises, so the unit probe on main cannot answer."""
+
+    async def run_verification(self, worktree, config, module_config=None, **kwargs) -> VerifyResult:
+        raise RuntimeError('the module run on main was cut off')
+
+
+class TestAUnitProbeThatCannotAnswer:
+    @pytest.mark.defect('review:12427:62f66a42cf8f')
+    def test_is_dropped_and_still_reads_false(self, merge_config, merge_harness):
+        reds = {'module:A:lint': LINT}
+        failing = _merge_failing(reds)
+        main_side = _RaisingLegSide(reds)
+
+        async def ask() -> MainProbeVerdict:
+            return await verify.main_probe_verdict(
+                merge_config.project_root, merge_config, list(MODULES.values()), TASK_FILES, failing,
+                merge_harness.git_ops, role='merge',
+            )
+
+        with patch.object(verify, 'run_verification', side_effect=main_side.run_verification):
+            verdict = asyncio.run(ask())
+
+        assert verdict.answer is MainProbeAnswer.DROPPED
+        assert verdict.main_sha == ''
+        assert _merge_probe(merge_config, merge_harness, failing, main_side) == (False, '')
 
 
 class TestMergeRole:

@@ -584,13 +584,17 @@ the repo's `.env` and needs:
   `~/.config/systemd/user/fused-memory.service` unit. The wrapper therefore
   imports it from that live unit (`systemctl --user show
   fused-memory.service -p Environment`) and exports it before resolving the
-  list. Reading it back off the same unit the fused-memory server itself runs
-  under makes drift structurally impossible — there is one declaration of the
-  fleet's roots, not a second host-specific copy in a committed unit file that
-  rots the first time a project is added. Same technique and source as
-  `skills/factory-init/scripts/find_escalation_port.py:57-63`. When it cannot
-  be resolved the sweep narrows to `dark_factory` alone and **says so loudly**
-  (a `WARNING:` line naming both the fallback and the cause), at exit 0 —
+  list. The import lives in `scripts/lib/known_project_roots.sh`, shared with
+  the overtaken-claim timer (task 14095), and the unit's value replaces an
+  inherited one. Reading it back off the same unit the fused-memory server
+  itself runs under makes drift structurally impossible — there is one
+  declaration of the fleet's roots, not a second host-specific copy in a
+  committed unit file that rots the first time a project is added. Same
+  technique and source as
+  `skills/factory-init/scripts/find_escalation_port.py::known_project_roots`.
+  When it cannot be resolved the sweep narrows to `dark_factory` alone and
+  **says so loudly** (a `WARNING:` line naming both the fallback and the
+  cause), at exit 0 —
   the degradation is persistent, and a non-zero exit would park the `.timer`
   in `failed` state forever, the same footgun described under
   "Why no `--check` in the recurring service".

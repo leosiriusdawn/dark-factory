@@ -26,10 +26,10 @@ import pytest
 from _git_fixtures import seed_repo
 from _merge_lane_fakes import FakeClock, FakeVerifier, RecordingEscalations, lane_scene_config
 from _orch_helpers import wait_responsive
+from shared.branch_names import QueuedBranch
 
 from orchestrator.config import GitConfig, OrchestratorConfig
 from orchestrator.git_ops import GitOps
-from orchestrator.merge_lane.types import QueuedBranch
 from orchestrator.merge_lane.worker import (
     DecidedItem,
     InflightEntry,

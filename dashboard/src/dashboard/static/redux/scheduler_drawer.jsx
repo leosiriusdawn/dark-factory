@@ -7,6 +7,8 @@ const { useState: sdUseState, useCallback: sdUseCallback, useRef: sdUseRef, useE
 const { timeago, fmtDateTime } = window.DF_SHELL;
 // Shared helpers loaded by scheduler_utils.jsx (must come before this script).
 const { fmtAge, totalEvents, avgWaitSeconds, labelFor, lockHeldAgainst, holdersLabel } = window.DF_SCHED_UTILS;
+// The pinned-tier badge the heatmap row draws too (scheduler_heatmap.jsx loads first).
+const { pinnedTierBadge } = window.DF_SCHED_HEATMAP;
 
 // Derive which modules are currently blocking this task.
 // A module blocks this task when it is in the task's lock_set AND its holders
@@ -250,6 +252,7 @@ function SchedulerDrawer({ task, modules, eventsForTask, allRows, onClose, onSub
   if (!task) return null;
 
   const spark = eventsForTask || { labels: [], values: [] };
+  const pinBadge = pinnedTierBadge(task);
 
   return (
     <div className="sched-drawer" role="dialog" aria-label={`Override controls for T-${task.task_id}`}>
@@ -259,8 +262,12 @@ function SchedulerDrawer({ task, modules, eventsForTask, allRows, onClose, onSub
           <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 4 }}>
             <span className="mono" style={{ fontSize: 11, color: 'var(--fg-3)' }}>T-{task.task_id}</span>
             {task.priority_differs && (
-              <span className="badge warn" style={{ fontSize: 9, padding: '1px 5px' }}>
-                {task.effective_priority}
+              <span
+                className="badge warn"
+                style={{ fontSize: 9, padding: '1px 5px' }}
+                title={(pinBadge && pinBadge.title) || undefined}
+              >
+                {pinBadge ? pinBadge.label : task.effective_priority}
               </span>
             )}
             {task.pinned && <span className="badge ok" style={{ fontSize: 9, padding: '1px 5px' }}>pinned</span>}

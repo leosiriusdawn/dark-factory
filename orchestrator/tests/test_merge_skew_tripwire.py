@@ -25,14 +25,40 @@ from unittest.mock import AsyncMock
 import pytest
 import pytest_asyncio
 
+from orchestrator.task_write import MetadataWriteFailed
+
 pytestmark = pytest.mark.medium
+
+
+@pytest_asyncio.fixture()
+async def _drained_oracle_registry():
+    """Yield ``_ABANDONED_ORACLES``; on teardown, cancel + drain whatever
+    remains.
+
+    Teardown-ONLY: deliberately does not ``.clear()`` the registry at
+    setup. Clearing would drop the strong reference to a task left
+    in-flight by an earlier test, which would GC it mid-flight — exactly
+    the hazard this registry exists to prevent. Mirrors
+    ``_drained_probe_registry`` in dashboard/tests/test_healthz_deadline.py.
+    A RED assertion failure here must fail loudly, not leak a pending
+    task into the rest of the orchestrator suite.
+    """
+    from orchestrator.merge_lane import skew_tripwire as merge_skew_tripwire
+
+    registry = merge_skew_tripwire._ABANDONED_ORACLES
+    yield registry
+    pending = set(registry)
+    if pending:
+        for task in pending:
+            task.cancel()
+        await asyncio.wait(pending, timeout=5.0)
 
 
 class TestLoadBearingOracle:
     """Unit tests for _run_load_bearing_oracle(project_root, oracle_cmd, changed_files).
 
     Mirrors TestVerifyPipelineGuard (test_verify.py) — real executable bash
-    scripts written into tmp_path so the real git_ops._run subprocess
+    scripts written into tmp_path so the default runner's real subprocess
     executes them; no subprocess mock.
     """
 
@@ -147,6 +173,7 @@ exit 0
         assert result is False
 
     @pytest.mark.asyncio
+    @pytest.mark.usefixtures('_drained_oracle_registry')
     async def test_hanging_script_times_out_and_returns_false(
         self, tmp_path: Path,
     ) -> None:
@@ -187,8 +214,8 @@ class TestAbandonedOracleRegistry:
     task 4089) — the landed sibling fix for the same defect class in
     ``dashboard/app.py::_probe_db``.
 
-    Uses a stub replacing ``orchestrator.git_ops._run`` rather than the real
-    bash-script subprocess ``TestLoadBearingOracle`` drives above: a real
+    Injects a stub runner rather than letting the default runner spawn the
+    real bash-script subprocess ``TestLoadBearingOracle`` drives above: a real
     subprocess's ``communicate()`` internally ``gather()``s per-pipe reader
     tasks, so identifying "the one abandoned task" by set-diffing
     ``asyncio.all_tasks()`` (4089's trick) would not isolate a single task
@@ -197,10 +224,10 @@ class TestAbandonedOracleRegistry:
     """
 
     class _StubRun:
-        """Replaces ``orchestrator.git_ops._run``: records the calling task,
-        signals ``started``, then blocks until cancelled.
+        """The injected runner: records the calling task, signals
+        ``started``, then blocks until cancelled.
 
-        ``cleanup_raises`` models ``_run``'s real kill+reap cleanup (task
+        ``cleanup_raises`` models the default runner's real kill+reap cleanup (task
         2608) RAISING during unwinding instead of completing the
         cancellation cleanly — the realistic failure shape that is the
         entire reason this call site abandons the task rather than awaiting
@@ -225,29 +252,6 @@ class TestAbandonedOracleRegistry:
                 raise
             return (0, '', '')  # pragma: no cover — unreachable: the Event above is never set
 
-    @pytest_asyncio.fixture()
-    async def _drained_oracle_registry(self):
-        """Yield ``_ABANDONED_ORACLES``; on teardown, cancel + drain whatever
-        remains.
-
-        Teardown-ONLY: deliberately does not ``.clear()`` the registry at
-        setup. Clearing would drop the strong reference to a task left
-        in-flight by an earlier test, which would GC it mid-flight — exactly
-        the hazard this registry exists to prevent. Mirrors
-        ``_drained_probe_registry`` in dashboard/tests/test_healthz_deadline.py.
-        A RED assertion failure here must fail loudly, not leak a pending
-        task into the rest of the orchestrator suite.
-        """
-        from orchestrator.merge_lane import skew_tripwire as merge_skew_tripwire
-
-        registry = merge_skew_tripwire._ABANDONED_ORACLES
-        yield registry
-        pending = set(registry)
-        if pending:
-            for task in pending:
-                task.cancel()
-            await asyncio.wait(pending, timeout=5.0)
-
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
         'cleanup_raises', [False, True], ids=['cancels_cleanly', 'raises_during_cleanup'],
@@ -255,7 +259,6 @@ class TestAbandonedOracleRegistry:
     async def test_timeout_abandons_and_tracks_until_drained(
         self,
         tmp_path: Path,
-        monkeypatch: pytest.MonkeyPatch,
         _drained_oracle_registry,
         cleanup_raises: bool,
     ) -> None:
@@ -270,10 +273,9 @@ class TestAbandonedOracleRegistry:
 
         registry = _drained_oracle_registry
         stub = self._StubRun(cleanup_raises=cleanup_raises)
-        monkeypatch.setattr('orchestrator.git_ops._run', stub)
 
         result = await _run_load_bearing_oracle(
-            tmp_path, ['fake-oracle'], ['a.py'], timeout_secs=0.05,
+            tmp_path, ['fake-oracle'], ['a.py'], timeout_secs=0.05, runner=stub,
         )
 
         assert result is False, 'fail-open contract unchanged: a timed-out oracle returns False'
@@ -292,7 +294,6 @@ class TestAbandonedOracleRegistry:
     async def test_caller_cancellation_abandons_and_tracks_until_drained(
         self,
         tmp_path: Path,
-        monkeypatch: pytest.MonkeyPatch,
         _drained_oracle_registry,
     ) -> None:
         """Cancelling the CALLER of ``_run_load_bearing_oracle`` must not
@@ -319,10 +320,11 @@ class TestAbandonedOracleRegistry:
 
         registry = _drained_oracle_registry
         stub = self._StubRun(cleanup_raises=False)
-        monkeypatch.setattr('orchestrator.git_ops._run', stub)
 
         caller = asyncio.create_task(
-            _run_load_bearing_oracle(tmp_path, ['fake-oracle'], ['a.py'], timeout_secs=60.0),
+            _run_load_bearing_oracle(
+                tmp_path, ['fake-oracle'], ['a.py'], timeout_secs=60.0, runner=stub,
+            ),
         )
         await asyncio.wait_for(stub.started.wait(), timeout=5.0)
         inner = stub.task
@@ -547,7 +549,7 @@ class TestEmitTripwire:
         script = _write_oracle_script(tmp_path, exit_code=1)  # not load-bearing
         fake_eq = _FakeEscalationQueue()
         get_branch_diff = AsyncMock(return_value=['src/a.py'])
-        update_task = AsyncMock(return_value=True)
+        update_task = AsyncMock(return_value=None)
 
         await emit_pipeline_landing_tripwire(
             project_root=tmp_path,
@@ -578,7 +580,7 @@ class TestEmitTripwire:
 
         script = _write_oracle_script(tmp_path, exit_code=0)  # load-bearing
         fake_eq = _FakeEscalationQueue()
-        update_task = AsyncMock(return_value=True)
+        update_task = AsyncMock(return_value=None)
 
         branch_diffs = {
             'task/101': ['src/a.py', 'unrelated_101.py'],  # overlaps landing's src/a.py
@@ -674,7 +676,7 @@ class TestEmitTripwire:
         landing_sha = 'b' * 40
         sentinel = f'pipeline-landing-tripwire-{landing_sha[:12]}'
         fake_eq = _FakeEscalationQueue(by_task={sentinel: [object()]})
-        update_task = AsyncMock(return_value=True)
+        update_task = AsyncMock(return_value=None)
 
         async def get_branch_diff(branch: str) -> list[str] | None:
             return ['src/a.py']
@@ -706,7 +708,7 @@ class TestEmitTripwire:
 
         script = _write_oracle_script(tmp_path, exit_code=0)
         fake_eq = _FakeEscalationQueue()
-        update_task = AsyncMock(return_value=True)
+        update_task = AsyncMock(return_value=None)
 
         async def get_branch_diff(branch: str) -> list[str] | None:
             if branch == 'task/101':
@@ -746,7 +748,9 @@ class TestEmitTripwire:
 
         script = _write_oracle_script(tmp_path, exit_code=0)
         fake_eq = _FakeEscalationQueue()
-        update_task = AsyncMock(side_effect=RuntimeError('update boom'))
+        update_task = AsyncMock(
+            side_effect=MetadataWriteFailed.unreachable('202', ConnectionError('update boom')),
+        )
 
         async def get_branch_diff(branch: str) -> list[str] | None:
             return ['src/a.py']
@@ -779,7 +783,7 @@ class TestEmitTripwire:
                 raise RuntimeError('submit boom')
 
         fake_eq = _RaisingSubmitQueue()
-        update_task = AsyncMock(return_value=True)
+        update_task = AsyncMock(return_value=None)
 
         async def get_branch_diff(branch: str) -> list[str] | None:
             return ['src/a.py']
@@ -797,6 +801,7 @@ class TestEmitTripwire:
             update_task=update_task,
         )
 
+    @pytest.mark.usefixtures('_drained_oracle_registry')
     async def test_oracle_timeout_secs_forwarded_bounds_a_hanging_oracle(
         self, tmp_path: Path,
     ) -> None:
@@ -814,7 +819,7 @@ exit 0
 """)
         script.chmod(0o755)
         fake_eq = _FakeEscalationQueue()
-        update_task = AsyncMock(return_value=True)
+        update_task = AsyncMock(return_value=None)
 
         async def get_branch_diff(branch: str) -> list[str] | None:
             return ['src/a.py']

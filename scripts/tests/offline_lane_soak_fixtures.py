@@ -216,6 +216,36 @@ class FakeTaskStore:
             if self.tasks.get(task_id, {}).get('status') == 'deferred':
                 self.tasks[task_id]['status'] = 'pending'
 
+    async def find_tasks_by_metadata(
+        self, key: str, value: str | None, statuses: Sequence[str], *, include_value: bool = False,
+    ) -> tuple[list[dict], Exception | None]:
+        """Tasks in *statuses* carrying *key*: holding *value*, or any value when it is ``None``."""
+        if self.lookups_fail:
+            return [], ConnectionError(f'task store unreachable looking up {key}={value}')
+        rows = []
+        for task_id, task in sorted(self.tasks.items(), key=lambda item: int(item[0])):
+            metadata = task.get('metadata')
+            if task_id in self.absent or task['status'] not in statuses or not isinstance(metadata, dict):
+                continue
+            held = metadata.get(key)
+            if key not in metadata or (value is not None and held != value and not (isinstance(held, list) and value in held)):
+                continue
+            row = {'task_id': int(task_id), 'status': task['status']}
+            if include_value:
+                row['matched_value'] = copy.deepcopy(held)
+            rows.append(row)
+        return rows, None
+
+    async def merge_task_metadata(self, task_id: str, metadata: dict, *, additive: bool) -> Exception | None:
+        """A metadata write: lists union and the stored scalar wins under *additive*; otherwise shallow."""
+        stored = self.tasks[task_id]['metadata']
+        for key, value in copy.deepcopy(metadata).items():
+            if not additive or key not in stored:
+                stored[key] = value
+            elif isinstance(stored[key], list) and isinstance(value, list):
+                stored[key] = stored[key] + [item for item in value if item not in stored[key]]
+        return None
+
 
 def lane_command(command: str) -> LaneCommand:
     return LaneCommand(name=command, command='pytest tests', cwd='.')

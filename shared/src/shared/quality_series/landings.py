@@ -13,6 +13,13 @@ from enum import StrEnum
 
 from shared.project_id import project_id_for_root
 from shared.quality_series.git_lines import git_output
+from shared.runs_read.quality import (
+    attributed_train_landings,
+    coalesced_train_landings,
+    done_merge_landings,
+    unrecognised_train_event_ids,
+)
+from shared.runs_read.query import parse_producer_timestamp, run_query
 
 __all__ = [
     'CursorNotOnMain',
@@ -74,11 +81,11 @@ class UnrecognisedTrainEvent(Exception):
 
 
 def parse_utc(text: str) -> datetime:
-    """A runs.db timestamp as a timezone-aware datetime; a naive one is refused rather than guessed."""
-    parsed = datetime.fromisoformat(text)
-    if parsed.tzinfo is None:
-        raise ValueError(f'a runs.db timestamp must carry its offset (timestamp={text!r})')
-    return parsed
+    """A runs.db timestamp as a timezone-aware datetime; a naive one is refused rather than guessed.
+
+    The rule's home is shared/src/shared/runs_read/query.py::parse_producer_timestamp.
+    """
+    return parse_producer_timestamp(text)
 
 
 @dataclass(frozen=True)
@@ -189,63 +196,21 @@ class _Recorded:
         return self.landed, self.merge_sha, self.position, self.task_id
 
 
-_DONE_SQL = """
-SELECT id, timestamp, task_id, json_extract(data, '$.merge_sha')
-  FROM events
- WHERE event_type = 'merge_finalized'
-   AND json_extract(data, '$.state') = 'done'
-   AND json_extract(data, '$.merge_sha') IS NOT NULL
-"""
-
-_COALESCED_TRAIN = """
-json_type(data, '$.member_task_ids') = 'array'
-AND json_array_length(data, '$.member_task_ids') > 0
-AND json_extract(data, '$.merge_commit_sha') IS NOT NULL
-"""
-
-_ATTRIBUTED_TRAIN = """
-json_extract(data, '$.verdict') = 'attributed'
-AND json_extract(data, '$.merge_sha') IS NOT NULL
-"""
-
-_COALESCED_TRAIN_SQL = f"""
-SELECT events.id, events.timestamp, json_extract(data, '$.merge_commit_sha'),
-       member.key, member.value, json_array_length(data, '$.member_task_ids')
-  FROM events, json_each(events.data, '$.member_task_ids') AS member
- WHERE event_type = 'train_merged' AND {_COALESCED_TRAIN}
-"""
-
-_ATTRIBUTED_TRAIN_SQL = f"""
-SELECT id, timestamp, task_id, json_extract(data, '$.merge_sha')
-  FROM events
- WHERE event_type = 'train_merged' AND {_ATTRIBUTED_TRAIN}
-"""
-
-_UNRECOGNISED_TRAIN_SQL = f"""
-SELECT id
-  FROM events
- WHERE event_type = 'train_merged'
-   AND NOT COALESCE(({_COALESCED_TRAIN}), 0)
-   AND NOT COALESCE(({_ATTRIBUTED_TRAIN}), 0)
- ORDER BY id
-"""
-
-
 def _recorded_history(conn: sqlite3.Connection) -> list[_Recorded]:
     """Every landing in the store, deduplicated on (merge_sha, task_id) by earliest event."""
-    unrecognised = [event_id for (event_id,) in conn.execute(_UNRECOGNISED_TRAIN_SQL)]
+    unrecognised = run_query(conn, unrecognised_train_event_ids())
     if unrecognised:
         raise UnrecognisedTrainEvent(unrecognised)
     found: list[_Recorded] = []
-    for event_id, ts, task_id, sha in conn.execute(_DONE_SQL):
-        found.append(_Recorded(parse_utc(ts), sha, 0, str(task_id),
-                               LandingSource.MERGE_FINALIZED, 1, event_id))
-    for event_id, ts, sha, position, member, size in conn.execute(_COALESCED_TRAIN_SQL):
-        found.append(_Recorded(parse_utc(ts), sha, position, str(member),
-                               LandingSource.TRAIN_MERGED, size, event_id))
-    for event_id, ts, task_id, sha in conn.execute(_ATTRIBUTED_TRAIN_SQL):
-        found.append(_Recorded(parse_utc(ts), sha, 0, str(task_id),
-                               LandingSource.TRAIN_ATTRIBUTED, 1, event_id))
+    for done in run_query(conn, done_merge_landings()):
+        found.append(_Recorded(done.at, done.merge_sha, 0, done.task_id,
+                               LandingSource.MERGE_FINALIZED, 1, done.event_id))
+    for member in run_query(conn, coalesced_train_landings()):
+        found.append(_Recorded(member.at, member.merge_sha, member.position, member.task_id,
+                               LandingSource.TRAIN_MERGED, member.train_size, member.event_id))
+    for attributed in run_query(conn, attributed_train_landings()):
+        found.append(_Recorded(attributed.at, attributed.merge_sha, 0, attributed.task_id,
+                               LandingSource.TRAIN_ATTRIBUTED, 1, attributed.event_id))
     earliest: dict[tuple[str, str], _Recorded] = {}
     for recorded in sorted(found, key=lambda r: (r.landed, r.event_id)):
         earliest.setdefault((recorded.merge_sha, recorded.task_id), recorded)

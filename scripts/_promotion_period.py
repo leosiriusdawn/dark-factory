@@ -16,6 +16,9 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
+import _checkout as _checkout
+from shared.tasks_db_readonly import TaskDbUnreadable
+
 SECS_PER_HOUR = 3600
 DEFAULT_DAYS = 14.0
 
@@ -72,6 +75,6 @@ def run_cli(argv: list[str] | None, *, description: str | None, report: Callable
     end = args.end if args.end is not None else datetime.now(UTC)
     try:
         return report(args.db, window_ending(end, days=args.days))
-    except sqlite3.OperationalError as exc:
+    except (TaskDbUnreadable, sqlite3.Error) as exc:
         print(f'{args.db}: {exc}', file=sys.stderr)
         return 1

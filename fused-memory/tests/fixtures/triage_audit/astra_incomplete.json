@@ -1,0 +1,39 @@
+{
+  "id": "resp_synthetic_04",
+  "object": "response",
+  "created_at": 1766000004,
+  "model": "gpt-6.3-astra-2026-11-15",
+  "status": "incomplete",
+  "output": [
+    {
+      "type": "message",
+      "id": "msg_out_04",
+      "status": "incomplete",
+      "role": "assistant",
+      "content": [
+        {
+          "type": "output_text",
+          "text": "{\"id\": \"{{ITEM_ID}}\", \"home\": \"YES\", \"confl",
+          "annotations": []
+        }
+      ]
+    }
+  ],
+  "parallel_tool_calls": false,
+  "tool_choice": "auto",
+  "tools": [],
+  "usage": {
+    "input_tokens": 1910,
+    "output_tokens": 4096,
+    "total_tokens": 6006,
+    "input_tokens_details": {
+      "cached_tokens": 0
+    },
+    "output_tokens_details": {
+      "reasoning_tokens": 4000
+    }
+  },
+  "incomplete_details": {
+    "reason": "max_output_tokens"
+  }
+}

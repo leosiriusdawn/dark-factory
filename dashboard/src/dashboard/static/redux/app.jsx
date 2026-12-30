@@ -205,9 +205,7 @@ function App() {
   // there, and poll_scope.test.mjs fails loudly if a mapped endpoint
   // stops existing or a tab id goes unmapped. The per-tab toolbar config map
   // further down this function is the sibling per-tab map; keep the two
-  // tab-id lists in step. (Spelled out rather than naming that binding,
-  // because test_tab_escalation_analytics.py locates it by splitting this
-  // source on the bare identifier — a second mention would shift its slice.)
+  // tab-id lists in step.
   //
   // No new timer and no second listener: the df-data-refresh effect above
   // already re-renders every poll cycle, so the reported age advances on its

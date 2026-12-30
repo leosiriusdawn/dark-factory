@@ -259,7 +259,7 @@ def collect_escalation_id_violations(
 
 
 def _build_memory_evals(config) -> dict[str, Any]:
-    """The MEMORY_EVALS block, composed the way ``app.py::api_memory_evals`` composes it."""
+    """The MEMORY_EVALS block, composed the way ``api/memory_evals.py::api_memory_evals`` composes it."""
     from dashboard.data.memory_evals import build_memory_evals
 
     queue = reconciliation_queue(config)

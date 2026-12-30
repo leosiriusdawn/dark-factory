@@ -38,6 +38,7 @@ from shared.lane_probe import OUTAGE_EXIT_STATUS
 from shared.psi import PsiSample
 
 from orchestrator import flake_recorder
+from orchestrator.failing_test_owner import FAILING_TEST_KEYS
 from orchestrator.flake_ledger import (
     UNKNOWN_TEST_ID,
     DebtTrigger,
@@ -233,6 +234,43 @@ async def test_scenario_25_the_legacy_numeric_leg_is_recorded(tmp_path: Path):
         (UNKNOWN_TEST_ID, 'unconfirmable', NUMERIC_UNNAMED_CLEAR),
         (UNKNOWN_TEST_ID, 'unconfirmable', 'numeric_exit'),
     ]
+    assert [_detail(r)['command'] for r in _rows(lane)] == [LEGACY_NUMERIC_COMMAND] * 3
+
+
+@pytest.mark.asyncio
+async def test_scenario_25_every_generic_row_names_its_command(tmp_path: Path):
+    lane = Lane(tmp_path)
+    await lane.red(reproduced=(A,), cleared=(B,))
+    lane.clock.advance(minutes=30)
+
+    await lane.unconfirmable()
+
+    rows = _rows(lane)
+    assert sorted(r.test_id for r in rows) == sorted([A, B, UNKNOWN_TEST_ID])
+    assert [_detail(r)['command'] for r in rows] == [COMMAND] * 3
+
+
+@pytest.mark.asyncio
+async def test_scenario_25_a_numeric_clear_reifys_record_names_writes_a_passes_in_isolation_row(tmp_path: Path):
+    lane = Lane(tmp_path)
+
+    await _numeric(lane, Confirmed(ConfirmMode.LEG_NATIVE, (), (B,), ()))
+
+    assert [(r.test_id, r.verdict, _detail(r).get('unconfirmable_reason')) for r in _rows(lane)] == [
+        (B, 'passes_in_isolation', None),
+    ]
+    assert _rows(lane, UNKNOWN_TEST_ID) == []
+
+
+@pytest.mark.asyncio
+async def test_scenario_25_a_refused_numeric_confirm_is_counted_under_its_own_reason(tmp_path: Path):
+    lane = Lane(tmp_path)
+
+    await _numeric(lane, Unconfirmable(UnconfirmableReason.CONFIRM_REFUSED, 'unnamed red — step 5 exited 1'))
+
+    assert [(r.test_id, r.verdict, _detail(r).get('unconfirmable_reason')) for r in _rows(lane)] == [
+        (UNKNOWN_TEST_ID, 'unconfirmable', 'confirm_refused'),
+    ]
 
 
 @pytest.mark.asyncio
@@ -310,6 +348,63 @@ async def test_the_lanes_rows_leave_the_merge_gates_report_counters_unchanged(tm
     assert 'offline_lane' in after.call_sites_written
     assert (before.gate_blind_by_call_site['offline_lane'].total, after.gate_blind_by_call_site['offline_lane'].total) == (0, 3)
     assert after.systemic_by_call_site['offline_lane'].peak_distinct_tests == 1
+
+
+# --- a command that names no test tells the ledger nothing (task 14537) ------------------
+
+
+REPORT = LANE_COMMAND.model_copy(update={'names_tests': False})
+
+
+@pytest.mark.asyncio
+async def test_a_command_naming_no_test_writes_no_row_and_still_files_its_fix_task(tmp_path: Path):
+    lane = Lane(tmp_path, lane_command=REPORT)
+    await lane.unconfirmable()
+    lane.clock.advance(minutes=30)
+
+    effect = await lane.unconfirmable()
+
+    assert _rows(lane) == []
+    assert len(effect.tasks_filed) == 1
+    assert lane.lane_metadata()['nodes'] == [unconfirmable_node(COMMAND)]
+
+
+@pytest.mark.asyncio
+async def test_a_command_naming_no_test_owes_no_debt_for_a_clear_or_a_recovery(tmp_path: Path):
+    lane = Lane(tmp_path, lane_command=REPORT)
+    effects = [await lane.red(reproduced=(), cleared=(A,))]
+    lane.clock.advance(minutes=30)
+    effects.append(await lane.red())
+    lane.clock.advance(minutes=10)
+
+    effects.append(await lane.green())
+
+    assert _rows(lane) == []
+    assert _due(lane) == []
+    assert [effect.debts_offered for effect in effects] == [()] * 3
+
+
+def _contradictions(caplog: pytest.LogCaptureFixture) -> list[str]:
+    return [
+        r.getMessage() for r in caplog.records
+        if r.levelno == logging.WARNING and 'names_tests: false' in r.getMessage()
+    ]
+
+
+@pytest.mark.asyncio
+async def test_a_command_naming_no_test_that_names_one_anyway_warns_of_the_contradiction(tmp_path: Path, caplog):
+    lane = Lane(tmp_path, lane_command=REPORT)
+    named_none = Unconfirmable(UnconfirmableReason.DETECT_RED_NAMED_NO_TEST, '1')
+    with caplog.at_level(logging.WARNING, logger='orchestrator.offline_lane_episodes'):
+        await lane.pass_with(HEAD1, named_none, _run('detect', HEAD1, lane.clock(), returncode=1), None)
+        assert _contradictions(caplog) == []
+        lane.clock.advance(minutes=30)
+
+        await lane.red(reproduced=(A,), cleared=(B,))
+
+    (message,) = _contradictions(caplog)
+    assert COMMAND in message and A in message and B in message
+    assert _rows(lane) == []
 
 
 # --- a cleared test owes debt unless an open fix task covers it ---------------------------
@@ -860,11 +955,30 @@ async def _owed(lane: Lane, node: str = A) -> str:
     return debt.owner_task_id
 
 
+def _unindexed(lane: Lane, owner: str) -> str:
+    """*owner* as a de-flake task filed before the failing-test owner index (task 12715): it carries no keys."""
+    lane.client.tasks[owner]['metadata'].pop(FAILING_TEST_KEYS)
+    return owner
+
+
+@pytest.mark.asyncio
+async def test_an_indexed_open_de_flake_owner_is_adopted_and_no_fix_is_filed(tmp_path: Path):
+    lane = Lane(tmp_path)
+    owner = await _owed(lane)
+    await lane.red()
+
+    effect = await lane.spaced_red()
+
+    assert effect.tasks_filed == ()
+    assert len(lane.client.submitted) == 1, 'only the de-flake owner was filed'
+    assert lane.episode().covering_task_id == owner
+
+
 @pytest.mark.parametrize(('status', 'named'), [('pending', True), ('deferred', True), ('done', False)])
 @pytest.mark.asyncio
 async def test_the_fix_digest_names_a_live_de_flake_owner(tmp_path: Path, status: str, named: bool):
     lane = Lane(tmp_path)
-    owner = await _owed(lane)
+    owner = _unindexed(lane, await _owed(lane))
     lane.client.tasks[owner]['status'] = status
 
     await _fix_filed(lane)
@@ -877,7 +991,7 @@ async def test_the_fix_digest_names_a_live_de_flake_owner(tmp_path: Path, status
 @pytest.mark.asyncio
 async def test_an_unreadable_owner_status_is_named_as_unreadable_and_the_fix_is_still_filed(tmp_path: Path):
     lane = Lane(tmp_path)
-    owner = await _owed(lane)
+    owner = _unindexed(lane, await _owed(lane))
     await lane.red()
     lane.client.statuses_error = ConnectionError('task store unreachable')
 
@@ -890,7 +1004,7 @@ async def test_an_unreadable_owner_status_is_named_as_unreadable_and_the_fix_is_
 @pytest.mark.asyncio
 async def test_only_the_tests_owing_debt_are_listed(tmp_path: Path):
     lane = Lane(tmp_path)
-    owner = await _owed(lane, B)
+    owner = _unindexed(lane, await _owed(lane, B))
     await lane.red((A, B))
 
     await lane.spaced_red(A, B)

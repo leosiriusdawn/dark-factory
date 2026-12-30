@@ -23,9 +23,10 @@ import logging
 from pathlib import Path
 
 import pytest
+from shared.branch_names import QueuedBranch
 
 from orchestrator.config import OrchestratorConfig
-from orchestrator.merge_lane.types import MergeOutcome, MergeRequest, QueuedBranch
+from orchestrator.merge_lane.types import MergeOutcome, MergeRequest
 
 # ---------------------------------------------------------------------------
 # Helpers (per-file duplication convention — see test_merge_queue_resolve_release.py

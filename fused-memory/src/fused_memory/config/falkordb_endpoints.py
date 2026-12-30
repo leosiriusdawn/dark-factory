@@ -50,6 +50,11 @@ def is_production_falkordb(endpoint: FalkorEndpoint) -> bool:
     return endpoint.port == PRODUCTION_FALKORDB.port and _names_this_host(endpoint.host)
 
 
+def is_scratch_falkordb(endpoint: FalkorEndpoint) -> bool:
+    """The shared scratch server tests and evals use, in any spelling of this host."""
+    return endpoint.port == SCRATCH_FALKORDB.port and _names_this_host(endpoint.host)
+
+
 def _names_this_host(host: str) -> bool:
     """Whether a connect to *host* lands on this machine, in any spelling: localhost, loopback, unspecified."""
     name = host.strip().strip('[]').rstrip('.').lower()

@@ -26,6 +26,8 @@ from _merge_lane_fakes import (
     delegates_to,
     fails,
     hangs_until,
+    lane_scene_config,
+    lane_scene_pins,
     passes,
     raises,
     real_paced_verify_clock,
@@ -33,6 +35,10 @@ from _merge_lane_fakes import (
 from _orch_helpers import wait_responsive
 from shared.testing_virtual_clock import virtual_clock_test
 
+from orchestrator.config import GitConfig, OrchestratorConfig
+from orchestrator.merge_evidence_config import MergeEvidenceConfig
+from orchestrator.merge_test_schedule.model import Mode
+from orchestrator.merge_test_schedule_config import MergeTestScheduleConfig
 from orchestrator.verify import VerifyResult
 
 
@@ -42,16 +48,18 @@ async def _verify(verifier: FakeVerifier, task_id: str) -> VerifyResult:
 
 class TestFakeVerifierRecordsEachScopedVerify:
     @pytest.mark.asyncio
-    async def test_each_call_records_task_id_worktree_and_module_configs_in_order(self):
+    async def test_each_call_records_task_id_worktree_module_configs_and_task_files_in_order(self):
         verifier = FakeVerifier()
         m1, m2 = object(), object()
 
         await verifier.run_scoped(Path('wt-a'), None, [m1, m2], task_id='a')
-        await verifier.run_scoped(Path('wt-b'), None, [], task_id='b')
+        await verifier.run_scoped(Path('wt-b'), None, [], task_files=['x.py'], task_id='b')
 
         assert verifier.verify_calls == [
             ScopedVerifyCall(task_id='a', worktree=Path('wt-a'), module_configs=(m1, m2)),
-            ScopedVerifyCall(task_id='b', worktree=Path('wt-b'), module_configs=()),
+            ScopedVerifyCall(
+                task_id='b', worktree=Path('wt-b'), module_configs=(), task_files=('x.py',),
+            ),
         ]
         assert verifier.verified == ['a', 'b']
 
@@ -847,3 +855,75 @@ class TestLaneRunOutcome:
         async with _lane_run() as run:
             with _leaves_no_task_pending():
                 assert await run.outcome(request, timeout=None) == 'merged'
+
+
+class TestLaneSceneConfigHoldsTheScheduleOff:
+    """A lane scene runs the rotating merge test schedule off unless it names a mode.
+
+    The suite reads the operational ``dark-factory-orchestrator.yaml``, which
+    runs the schedule in mode log; each test here points ``ORCH_CONFIG_PATH``
+    at its own log-mode yaml so the contract holds whatever that file says.
+    """
+
+    @staticmethod
+    def _log_mode_project_yaml(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        project_yaml = tmp_path / 'project.yaml'
+        project_yaml.write_text('merge_test_schedule:\n  mode: log\n')
+        monkeypatch.setenv('ORCH_CONFIG_PATH', str(project_yaml))
+
+    @pytest.mark.defect('review:12432:f1ceaacb9f44')
+    def test_a_log_mode_project_yaml_leaves_the_scene_schedule_at_its_defaults(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ):
+        self._log_mode_project_yaml(tmp_path, monkeypatch)
+
+        config = lane_scene_config(tmp_path, GitConfig())
+
+        assert config.merge_test_schedule == MergeTestScheduleConfig()
+
+    def test_a_scene_that_names_the_schedule_keeps_its_own(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ):
+        self._log_mode_project_yaml(tmp_path, monkeypatch)
+
+        config = lane_scene_config(
+            tmp_path, GitConfig(), merge_test_schedule=MergeTestScheduleConfig(mode=Mode.LOG),
+        )
+
+        assert config.merge_test_schedule.mode is Mode.LOG
+
+
+class TestLaneScenePins:
+    """``lane_scene_pins`` is the one home of the knobs a lane scene holds at their code defaults.
+
+    Each test points ``ORCH_CONFIG_PATH`` at a yaml that switches every pinned
+    knob on, the way the operational ``dark-factory-orchestrator.yaml`` does,
+    so the contract holds whatever that file says.
+    """
+
+    @staticmethod
+    def _switched_on_project_yaml(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        project_yaml = tmp_path / 'project.yaml'
+        project_yaml.write_text('merge_evidence:\n  scan: auto\nmerge_test_schedule:\n  mode: log\n')
+        monkeypatch.setenv('ORCH_CONFIG_PATH', str(project_yaml))
+
+    def test_a_config_built_with_the_pins_holds_each_knob_at_its_default(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ):
+        self._switched_on_project_yaml(tmp_path, monkeypatch)
+
+        config = OrchestratorConfig(project_root=tmp_path, **lane_scene_pins())
+
+        assert (config.merge_evidence, config.merge_test_schedule) == (
+            MergeEvidenceConfig(), MergeTestScheduleConfig(),
+        )
+
+    def test_lane_scene_config_holds_every_pin(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ):
+        self._switched_on_project_yaml(tmp_path, monkeypatch)
+        pins = lane_scene_pins()
+
+        config = lane_scene_config(tmp_path, GitConfig())
+
+        assert {name: getattr(config, name) for name in pins} == pins

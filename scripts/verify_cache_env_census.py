@@ -64,6 +64,7 @@ from enum import StrEnum
 from pathlib import Path
 from typing import ClassVar, Protocol, TypeVar
 
+import _checkout as _checkout
 import _repo_root as _repo_root
 from _predicate_exit import EXIT_ERROR, EXIT_NOT_YET, PredicateParser
 from orchestrator.config import (

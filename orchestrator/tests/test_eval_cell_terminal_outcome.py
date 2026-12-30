@@ -8,7 +8,6 @@ fields, and only those, onto the cell's outcome.
 
 from __future__ import annotations
 
-import asyncio
 import json
 import subprocess
 from pathlib import Path
@@ -16,9 +15,12 @@ from unittest.mock import AsyncMock
 
 import pytest
 from _briefing_helpers import MEMORY_TRANSPORT
+from _codex_dispatch_probe import CodexDispatchProbe
+from _codex_login_fixture import CODEX_CREDENTIAL_NAMES, codex_sol_candidate, write_chatgpt_login
 from _git_fixtures import seed_repo
 from _workflow_helpers import PLAN, AgentStub
-from shared.cli_invoke import AgentResult, AllAccountsCappedException
+from shared.cli_invoke import AllAccountsCappedException
+from shared.cli_result import AgentResult
 
 from orchestrator.config import load_config
 from orchestrator.evals import runner
@@ -63,12 +65,6 @@ class _ImplementerFails(AgentStub):
         return answer
 
 
-class _HangingImplementer(AgentStub):
-    async def _implementer(self, cwd: Path) -> AgentResult:
-        await asyncio.Event().wait()
-        raise AssertionError('the event is never set')
-
-
 def _git_head(repo: Path) -> str:
     return subprocess.run(
         ['git', 'rev-parse', 'HEAD'], cwd=repo, check=True, capture_output=True, text=True,
@@ -76,7 +72,7 @@ def _git_head(repo: Path) -> str:
 
 
 class _Cell:
-    def __init__(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    def __init__(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, config_yaml: str = '') -> None:
         repo = seed_repo(tmp_path / 'repo')
         fixture = build_live_fixture(
             {'id': '4242', 'title': PLAN['title'], 'description': PLAN['analysis'], 'metadata': {}},
@@ -88,11 +84,10 @@ class _Cell:
             cell_id='0123456789abcdef0123456789abcdef',
         )
         fixture['plan']['task_id'] = fixture['id']
-        self._fixture = fixture
         self.task_path = tmp_path / 'fixture.json'
         self.task_path.write_text(json.dumps(fixture))
         config_path = tmp_path / 'orch.yaml'
-        config_path.write_text(f'project_root: {repo}\n')
+        config_path.write_text(f'project_root: {repo}\n{config_yaml}')
         monkeypatch.setenv('ORCH_CONFIG_PATH', str(config_path))
         monkeypatch.setenv('ORCH_PROJECT_ROOT', str(repo))
         self.base = load_config(config_path)
@@ -116,10 +111,7 @@ class _Cell:
 
         self._monkeypatch.setattr(TaskWorkflow, 'run', recording_run)
 
-    def ceiling(self, minutes: float) -> None:
-        self.task_path.write_text(json.dumps({**self._fixture, 'timeout_minutes': minutes}))
-
-    def agents(self, stub: AgentStub) -> None:
+    def agents(self, stub: AgentStub | CodexDispatchProbe) -> None:
         self._monkeypatch.setattr('orchestrator.workflow.invoke_agent', stub.invoke_agent)
 
     async def run(self, candidate: EvalConfig) -> str:
@@ -202,11 +194,19 @@ async def test_a_clean_run_is_done(cell: _Cell) -> None:
 
 
 @pytest.mark.asyncio
-async def test_a_fired_ceiling_is_a_timeout(cell: _Cell) -> None:
-    cell.agents(_HangingImplementer())
-    cell.ceiling(0.05)
+async def test_a_codex_cells_children_keep_no_codex_api_key(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Acceptance (a), offline: the eval profile holds every codex child of the cell to the ChatGPT login."""
+    # Unsandboxed, so the real codex dispatch the probe renders wraps nothing.
+    cell = _Cell(tmp_path, monkeypatch, config_yaml='sandbox:\n  enabled: false\n')
+    for name in CODEX_CREDENTIAL_NAMES:
+        monkeypatch.setenv(name, f'parent-{name.lower()}-value')
+    write_chatgpt_login(tmp_path / 'codex-home')
+    monkeypatch.setenv('CODEX_HOME', str(tmp_path / 'codex-home'))
+    probe = CodexDispatchProbe(AgentStub().invoke_agent)
+    cell.agents(probe)
 
-    outcome = await cell.run(_NATIVE)
+    await cell.run(codex_sol_candidate())
 
-    assert outcome is EvalOutcome.TIMEOUT
-    assert all(report.cap_patience_spent is False for report in cell.reports)
+    assert probe.envs, 'the cell dispatched no codex child'
+    assert [sorted(set(env) & set(CODEX_CREDENTIAL_NAMES)) for env in probe.envs] == [[] for _ in probe.envs]
+    assert [result.success for result in probe.results] == [True for _ in probe.envs]

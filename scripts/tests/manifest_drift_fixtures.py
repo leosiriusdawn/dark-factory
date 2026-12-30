@@ -109,8 +109,11 @@ def finding_triples(audit) -> set[tuple[str, int, str]]:
     return {(d.manifest, d.task_id, d.capability) for d in audit.findings}
 
 
-def labelled_row(task_id, *, status="pending", prd_path="plans/x-prd.md", label="α", **extra):
-    """A task row whose metadata carries prd_path + prd_task_label (plus *extra*)."""
+def labelled_row(task_id, *, status="pending", prd_path: object = "plans/x-prd.md", label="α", **extra):
+    """A task row whose metadata carries prd_path + prd_task_label (plus *extra*).
+
+    *prd_path* is ``object``: rows may seed a malformed (non-str) prd_path.
+    """
     return {"id": task_id, "status": status,
             "metadata": {"prd_path": prd_path, "prd_task_label": label, **extra}}
 

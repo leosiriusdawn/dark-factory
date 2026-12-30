@@ -20,7 +20,9 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 from _orch_helpers import pydantic_spec
 from _recording_event_store import _RecordingEventStore
+from _session_trigger_doubles import DIRECT_INVOKE_TRIGGER
 from shared.testing import make_gate_mock
+from shared.usage_gate import AccountVerdict
 
 from orchestrator.agents.invoke import AgentResult
 from orchestrator.architect_phase_verdict import ExitReport
@@ -36,8 +38,17 @@ T1 = '2026-11-23T11:00:00+00:00'
 
 
 def _make_workflow(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, event_store: _RecordingEventStore | None = None,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    event_store: _RecordingEventStore | None = None,
+    verdicts: tuple[AccountVerdict, ...] = (),
 ) -> TaskWorkflow:
+    """A workflow over real artifacts whose gate answers one observe per entry of *verdicts*.
+
+    The default scripts none, so a test that never reaches the cap-retry loop
+    says so: an unexpected observe fails in ``make_gate_mock``.
+    """
     assignment = MagicMock()
     assignment.task_id = _TASK_ID
     assignment.task = {'id': _TASK_ID, 'title': 'T', 'description': 'd'}
@@ -79,10 +90,15 @@ def _make_workflow(
     monkeypatch.setattr(wf, '_build_agent_env', MagicMock(return_value=None))
     wf.usage_gate = make_gate_mock(
         account_count=2,
-        detect_cap_hit=MagicMock(side_effect=[True, False]),
+        verdicts=verdicts,
         scope_capacity_snapshot=MagicMock(return_value={}),
     )
     return wf
+
+
+# A declined retry observes once (the cap); a retry that dispatches observes twice.
+_CAPPED_ONLY = (AccountVerdict.CAPPED,)
+_CAPPED_THEN_SERVED = (AccountVerdict.CAPPED, AccountVerdict.SERVED)
 
 
 def _write_plan(artifacts: TaskArtifacts, *, finalized_at: str | None) -> None:
@@ -118,7 +134,7 @@ async def _run_architect(wf: TaskWorkflow, agent: Callable, builder: AsyncMock) 
         patch('orchestrator.workflow.invoke_agent', new_callable=AsyncMock, side_effect=agent) as inv,
         patch('shared.cli_invoke.asyncio.sleep', new_callable=AsyncMock),
     ):
-        outcome = await wf._run_architect_for_plan(builder)
+        outcome = await wf._run_architect_for_plan(builder, trigger=DIRECT_INVOKE_TRIGGER)
     return outcome, inv
 
 
@@ -130,7 +146,7 @@ def _events(rec: _RecordingEventStore, event_type: EventType) -> list[dict]:
 class TestReDispatchAfterConfirmIsDeclined:
     async def test_retry_after_the_run_confirmed_its_plan_is_declined_and_salvaged(self, tmp_path, monkeypatch):
         rec = _RecordingEventStore()
-        wf = _make_workflow(tmp_path, monkeypatch, event_store=rec)
+        wf = _make_workflow(tmp_path, monkeypatch, event_store=rec, verdicts=_CAPPED_ONLY)
         artifacts = wf.artifacts
         assert artifacts is not None
         builder = AsyncMock(return_value='BRIEF')
@@ -148,7 +164,7 @@ class TestReDispatchAfterConfirmIsDeclined:
         assert _events(rec, EventType.plan_salvaged)
 
     async def test_retry_of_an_unconfirmed_plan_still_dispatches(self, tmp_path, monkeypatch):
-        wf = _make_workflow(tmp_path, monkeypatch)
+        wf = _make_workflow(tmp_path, monkeypatch, verdicts=_CAPPED_THEN_SERVED)
         artifacts = wf.artifacts
         assert artifacts is not None
         builder = AsyncMock(return_value='BRIEF')
@@ -169,7 +185,7 @@ class TestReDispatchAfterConfirmIsDeclined:
         assert outcome is None
 
     async def test_revalidation_reconfirmed_with_a_new_stamp_is_declined(self, tmp_path, monkeypatch):
-        wf = _make_workflow(tmp_path, monkeypatch)
+        wf = _make_workflow(tmp_path, monkeypatch, verdicts=_CAPPED_ONLY)
         artifacts = wf.artifacts
         assert artifacts is not None
         _write_plan(artifacts, finalized_at=T0)
@@ -186,7 +202,7 @@ class TestReDispatchAfterConfirmIsDeclined:
         assert wf.plan['_finalized_at'] == T1
 
     async def test_revalidation_leaving_the_prior_stamp_still_retries(self, tmp_path, monkeypatch):
-        wf = _make_workflow(tmp_path, monkeypatch)
+        wf = _make_workflow(tmp_path, monkeypatch, verdicts=_CAPPED_THEN_SERVED)
         artifacts = wf.artifacts
         assert artifacts is not None
         _write_plan(artifacts, finalized_at=T0)
@@ -221,7 +237,7 @@ def _make_scripted(
     artifacts = wf.artifacts
     assert artifacts is not None
 
-    async def invoke(role, build_prompt, cwd, output_schema=None):
+    async def invoke(role, build_prompt, cwd, output_schema=None, **_kwargs):
         architect_run(artifacts)
         return run_result()
 
@@ -262,7 +278,7 @@ class TestConfirmedPlanAndExitReportConflict:
         artifacts = wf.artifacts
         assert artifacts is not None
 
-        outcome = await wf._run_architect_for_plan(AsyncMock(return_value='BRIEF'))
+        outcome = await wf._run_architect_for_plan(AsyncMock(return_value='BRIEF'), trigger=DIRECT_INVOKE_TRIGGER)
 
         assert outcome == WorkflowOutcome.BLOCKED
         reason, kwargs = _only_block(mark_blocked)
@@ -282,7 +298,7 @@ class TestConfirmedPlanAndExitReportConflict:
         handle_dep = AsyncMock(return_value=WorkflowOutcome.BLOCKED)
         monkeypatch.setattr(wf, '_handle_blocking_dep_report', handle_dep)
 
-        outcome = await wf._run_architect_for_plan(AsyncMock(return_value='BRIEF'))
+        outcome = await wf._run_architect_for_plan(AsyncMock(return_value='BRIEF'), trigger=DIRECT_INVOKE_TRIGGER)
 
         assert outcome == WorkflowOutcome.BLOCKED
         _reason, kwargs = _only_block(mark_blocked)
@@ -297,7 +313,7 @@ class TestConfirmedPlanAndExitReportConflict:
         assert wf.artifacts is not None
         _write_plan(wf.artifacts, finalized_at=T0)
 
-        outcome = await wf._run_architect_for_plan(AsyncMock(return_value='BRIEF'))
+        outcome = await wf._run_architect_for_plan(AsyncMock(return_value='BRIEF'), trigger=DIRECT_INVOKE_TRIGGER)
 
         assert outcome == WorkflowOutcome.BLOCKED
         reason, _kwargs = _only_block(mark_blocked)
@@ -306,7 +322,7 @@ class TestConfirmedPlanAndExitReportConflict:
     async def test_a_confirmed_plan_without_a_report_proceeds(self, tmp_path, monkeypatch):
         wf, mark_blocked = _make_scripted(tmp_path, monkeypatch, lambda artifacts: _write_plan(artifacts, finalized_at=T1))
 
-        outcome = await wf._run_architect_for_plan(AsyncMock(return_value='BRIEF'))
+        outcome = await wf._run_architect_for_plan(AsyncMock(return_value='BRIEF'), trigger=DIRECT_INVOKE_TRIGGER)
 
         assert outcome is None
         mark_blocked.assert_not_awaited()
@@ -316,7 +332,7 @@ class TestConfirmedPlanAndExitReportConflict:
             tmp_path, monkeypatch, _confirm_and(_unactionable), run_result=_cap_hit_fresh,
         )
 
-        outcome = await wf._run_architect_for_plan(AsyncMock(return_value='BRIEF'))
+        outcome = await wf._run_architect_for_plan(AsyncMock(return_value='BRIEF'), trigger=DIRECT_INVOKE_TRIGGER)
 
         assert outcome == WorkflowOutcome.BLOCKED
         _reason, kwargs = _only_block(mark_blocked)
@@ -328,7 +344,7 @@ class TestConfirmedPlanAndExitReportConflict:
         steward = MagicMock(stop=AsyncMock())
         monkeypatch.setattr(wf, '_steward', steward)
 
-        await wf._run_architect_for_plan(AsyncMock(return_value='BRIEF'))
+        await wf._run_architect_for_plan(AsyncMock(return_value='BRIEF'), trigger=DIRECT_INVOKE_TRIGGER)
 
         steward.stop.assert_awaited_once()
         assert wf._steward is None
@@ -338,7 +354,7 @@ class TestConfirmedPlanAndExitReportConflict:
         monkeypatch.setattr(wf, '_mark_blocked', AsyncMock(side_effect=RuntimeError('escalation queue down')))
 
         with pytest.raises(RuntimeError, match='escalation queue down'):
-            await wf._run_architect_for_plan(AsyncMock(return_value='BRIEF'))
+            await wf._run_architect_for_plan(AsyncMock(return_value='BRIEF'), trigger=DIRECT_INVOKE_TRIGGER)
 
         assert wf.artifacts is not None
         assert wf.artifacts.read_unactionable_task() is not None

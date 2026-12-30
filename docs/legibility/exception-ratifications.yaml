@@ -128,9 +128,10 @@
   date: 2026-10-19
   source: esc-5603-1
   covers: >-
-    agent_id prefixes that identify a memory write as house-operated, so a
-    possible-injection or fabricated-content flag citing it is dropped
-    (fused-memory/src/fused_memory/reconciliation/internal_writers.py::INTERNAL_WRITER_AGENT_ID_PREFIXES).
+    Agent kinds (shared.agent_identity.AgentKind) that identify a memory write
+    as house-operated, so a possible-injection or fabricated-content flag
+    citing it is dropped
+    (fused-memory/src/fused_memory/reconciliation/internal_writers.py::INTERNAL_WRITER_KINDS).
 
 - id: inv12-mem0-tombstone-protected-audit-kinds
   date: 2026-10-19
@@ -154,7 +155,7 @@
   covers: >-
     Pathspecs (tests, docs, prompts) excluded from the recon claim-verification
     presence probe, so an example token there never verifies a fabricated claim
-    (fused-memory/src/fused_memory/middleware/recon_claim_verification_guard.py::_EXCLUDED_PATHSPECS).
+    (fused-memory/src/fused_memory/recon_state/recon_claim_verification_guard.py::_EXCLUDED_PATHSPECS).
 
 - id: inv12-routing-intent-exempt-classes
   date: 2026-10-19
@@ -451,3 +452,19 @@
     /usr/share, the distribution's architecture-independent data (locales,
     time zones, certificates), which df_access_classes.py::PLATFORM_PATHS
     ignores with everything beneath it because the toolchain covers it.
+
+- id: inv12-merge-lane-restart-drops-by-design
+  date: 2026-12-26
+  source: plans/merge-pool-batches-prd.md
+  covers: >-
+    Merge-lane in-memory state that an orchestrator restart ends by
+    construction, after which every waiting request is re-read from the merge
+    journal: chain reservations, the look-ahead hold, speculation permits,
+    in-flight entries and their verifies, the running culprit scan, a declared
+    train mid-landing, coalescing in progress, the restart drain's admission
+    halt, a recovered request's dead awaiting workflow and its pre-rebased
+    mark (it is rebased again, as main has usually moved), main-probe turns,
+    verify leases, allocator slots and host benches, and loop supervision; the
+    entries are listed in
+    orchestrator/src/orchestrator/merge_lane/restart_state.py (Leo, 2026-11-20,
+    PRD L13).

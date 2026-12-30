@@ -1,25 +1,24 @@
 """Read-only access to the ``verify_admission_plan`` events in an orchestrator runs.db."""
 from __future__ import annotations
 
-import json
-import sqlite3
 from pathlib import Path
 from typing import Any
 
-# Copied from orchestrator/src/orchestrator/event_store.py::EventType.verify_admission_plan, not
-# imported: scripts/tests run under `uv run --project shared`, which installs no orchestrator.
-PLAN_EVENT_TYPE = 'verify_admission_plan'
+import _checkout as _checkout
+from shared.run_events import EventType
+from shared.runs_read.events import events_of_types
+from shared.runs_read.query import open_runs_db, run_query
 
 
 def plan_rows(db_path: Path) -> list[tuple[str, dict[str, Any]]]:
     """Every ``verify_admission_plan`` event in *db_path* as ``(timestamp, payload)``, in write order.
 
-    The database is opened read-only: a live orchestrator's runs.db is never written."""
-    conn = sqlite3.connect(f'{db_path.resolve().as_uri()}?mode=ro', uri=True)
+    Read through shared.runs_read: the store is opened read-only and never created. A missing or
+    unreadable store raises TaskDbUnreadable, a failed query sqlite3.Error, and a row no producer
+    could have written MalformedEventRow."""
+    conn = open_runs_db(db_path)
     try:
-        rows = conn.execute(
-            'SELECT timestamp, data FROM events WHERE event_type = ? ORDER BY id', (PLAN_EVENT_TYPE,),
-        ).fetchall()
+        rows = run_query(conn, events_of_types([EventType.verify_admission_plan]))
     finally:
         conn.close()
-    return [(timestamp, json.loads(data)) for timestamp, data in rows]
+    return [(row.timestamp.isoformat(), dict(row.data)) for row in rows]

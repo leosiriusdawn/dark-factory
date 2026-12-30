@@ -15,7 +15,7 @@ def make_agent_result(*, success=True, cost_usd=0.50, structured_output=None,
                       timed_out=False, transcript_turns=None, session_id='',
                       stderr='', turns=0, api_error_status=None,
                       schema_salvaged=False, output_tokens=None,
-                      ended_awaiting_background=False):
+                      ended_awaiting_background=False, failed_mcp_servers=()):
     """A MagicMock AgentResult with every field classify_agent_failure() reads set explicitly.
 
     A bare MagicMock auto-vivifies every unset attribute as a truthy MagicMock,
@@ -23,7 +23,9 @@ def make_agent_result(*, success=True, cost_usd=0.50, structured_output=None,
     .ended_awaiting_background misclassifies every failure as
     ENDED_AWAITING_BACKGROUND, a truthy .timed_out as TIMED_OUT, and a truthy
     .schema_salvaged a generic failure as STRUCTURAL instead of UNKNOWN.
-    .output_tokens is read when formatting the MAX_TURNS summary.
+    .output_tokens is read when formatting the MAX_TURNS summary. A truthy
+    .failed_mcp_servers makes shared.cli_invoke.invoke_with_cap_retry hand the
+    result straight back as an MCP connect failure (task 14083).
     """
     r = MagicMock()
     r.success = success
@@ -41,4 +43,5 @@ def make_agent_result(*, success=True, cost_usd=0.50, structured_output=None,
     r.schema_salvaged = schema_salvaged
     r.output_tokens = output_tokens
     r.ended_awaiting_background = ended_awaiting_background
+    r.failed_mcp_servers = failed_mcp_servers
     return r

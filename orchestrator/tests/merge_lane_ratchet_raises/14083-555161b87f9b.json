@@ -1,0 +1,18 @@
+{
+  "task_id": "14083",
+  "reason": "Net-additive tests for task 14083's MCP-loss resume recovery in TaskWorkflow._invoke, which has no public surface: a second scenario driver calls workflow._invoke, and the concurrency test must call workflow._invoke_session to plant an interleaved resumed session and read the shared _last_invoke_resume_count it clobbers, to prove the resume counts its own session.",
+  "measures": [
+    {
+      "measure": "private_reads",
+      "key": "orchestrator/tests/test_workflow_mcp_registration_retry.py",
+      "baseline": 1,
+      "current": 4
+    },
+    {
+      "measure": "total:private_reads",
+      "key": "<cluster>",
+      "baseline": 6086,
+      "current": 6089
+    }
+  ]
+}

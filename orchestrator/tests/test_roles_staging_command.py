@@ -39,9 +39,9 @@ from orchestrator.agents.roles import MANDATED_STAGING_COMMAND, ROLES
 
 pytestmark = pytest.mark.medium
 
-# The 5 roles whose system_prompt carries a "## CRITICAL: Git Staging Rules"
+# The 6 roles whose system_prompt carries a "## CRITICAL: Git Staging Rules"
 # section mandating a staging command -- see roles.py.
-_STAGING_RULES_ROLES = ('implementer', 'debugger', 'merger', 'steward', 'simple_task')
+_STAGING_RULES_ROLES = ('implementer', 'debugger', 'merger', 'steward', 'simple_task', 'leaf_owner')
 
 # Resolved from THIS FILE (orchestrator/tests/ -> repo root), never from the
 # process CWD or an ascending `git rev-parse` probe: pytest's --basetemp may

@@ -185,7 +185,7 @@ the task out of this state.
 | Status | Means exactly | Entry writer(s) | Exit owner | Exit triggers | Bound |
 |---|---|---|---|---|---|
 | `pending` | dispatchable when gates pass | submit/curator; requeue writers; resolution actions; recovery revert | scheduler | dispatch (pending-only by design) | starvation/fairness ladder; dispatch gates are visible per-tick |
-| `deferred` | parked off the scheduler with a recorded hold (`metadata.deferral`) | `planning_mode` submit (server stamps `planning`); any caller via `set_task_status` with a `deferral` record (`carried_by` / `until_condition` / `held_by_session`) | whoever the record's kind names: the planning session, the carrier's human, the human judging an `until_condition`, the holding session; for a `legacy_unknown` row, the human the census surfaces it to; for a dead holder or lapsed `expires_at`, the deferral sweep (task 6526, not yet landed) | `set_task_status(pending)`, or a direct `done`/`cancelled` write; `commit_planning` for `planning` holds and unrecorded rows; sweep release (not yet landed) | age surfacing by the deferral census (`scripts/deferral_census.py` over `shared/src/shared/task_deferral.py::needs_human`; `/review-briefing` check 6); the holder lease and `expires_at` once the sweep lands. Not tied to a planning session. Kinds, refusals and release rules: `docs/task-authoring.md` §9 "Deferring a task" |
+| `deferred` | parked off the scheduler with a recorded hold (`metadata.deferral`) | `planning_mode` submit (server stamps `planning`); any caller via `set_task_status` with a `deferral` record (`carried_by` / `until_condition` / `held_by_session` / `until_escalation`) | whoever the record's kind names: `planning`, the planning session; `carried_by`, the carrier's human; `until_condition`, the human judging the condition; `held_by_session`, the holding session; `until_escalation`, whoever rules the named escalation, who re-pends the row while carrying out the ruling; `legacy_unknown`, the human the census surfaces it to. The only automatic exit is the deferral sweep (`orchestrator/src/orchestrator/deferral_sweep.py`), which releases a `held_by_session` row whose holder has been dead for its grace and an `until_condition` row whose `expires_at` has passed; it never releases an `until_escalation` row, which the census and dashboard list as closable once its escalation leaves `pending` | `set_task_status(pending)`, or a direct `done`/`cancelled` write; `commit_planning` for `planning` holds and unrecorded rows; the sweep's release to `pending` | age surfacing by the deferral census (`scripts/deferral_census.py` over `shared/src/shared/task_deferral.py::needs_human`; `/review-briefing` check 6); the sweep's holder-liveness read and `expires_at` lapse. Not tied to a planning session. Kinds, refusals and release rules: `docs/task-authoring.md` §9 "Deferring a task" |
 | `in-progress` | a live claimant owns it (running, or Path-A escalated-waiting) | the dispatching workflow (claim stamp + heartbeat) | the workflow slot | `run()` outcome via its choke point (S1/S2) | heartbeat TTL; steward-wait idle window (task 3170) for the escalated case |
 | `blocked` | parked with an open escalation record or gate marker that owns re-entry (S3) | `_mark_blocked`; Table B `park`; deterministic gate; recovery conversion (S4) | the record's consumer tier (L0 steward / L1 watcher / L2 human); scheduler blocked-redispatch after close | resolve actions (Table B); redispatch when record closed + deps clear | ladder promotion (L0 reaper 600s); watcher supervision + outage tripwire; L2 age surfacing; `park` = explicit unbounded |
 | `merge-deferred` | parked in an atomic train; train worker owns it | train park choke point | group-merge worker | train lands / fails / re-drives | train terminal outcome (worker supervised; queue state durable and rehydrated across restarts — two-layer merge queue) |
@@ -362,11 +362,13 @@ against code on 2026-10-26 (task 6082).
   handlers: each files its halt-owning L1 (`_file_halt_owning_l1`) and
   returns `_mark_blocked(...)` without waiting. The record's resolution is
   the sole unhalt edge, and `harness.py::Harness._rehydrate_merge_halt`
-  matches the halt categories at `level >= 1`. Outside this entry's list
-  and still open: `_handle_wip_conflict` and `_handle_wip_recovery` still
-  await `_submit_halt_escalation_and_wait`'s unbounded
-  `_escalation_event.wait()` in-slot (live claimant, so no strand, but no
-  S5 bound). Task 4224 owns that.
+  matches the halt categories at `level >= 1`. Outside this entry's list,
+  task 4838 closed the two remaining waiters with the same shape:
+  `_handle_wip_conflict` files its halt-owning L1 and returns BLOCKED with a
+  durable `merge_retry_pending` stamp (the re-dispatch resumes straight to
+  the merge via `_resume_merge_retry_if_pending`), and `_handle_wip_recovery`
+  files its halt-owning L1 and returns DONE, since its merge already landed.
+  `_submit_halt_escalation_and_wait` is deleted.
 - **E4 — REQUEUED without `pending`**: `WarmLaneRequeue`
   (`workflow.py:2853-2901`) and the soft-cancel spurious-wakeup fallback
   rely on the sweep; any open escalation converts a transient capacity
@@ -388,22 +390,30 @@ against code on 2026-10-26 (task 6082).
   write escalates via `_escalate_cascade_status_rejection` (pinned by
   `orchestrator/tests/test_harness_infra_resume_truthful.py`).
 - **E6 — blast-radius requeue pending-write failure**
-  (`scheduler.py:7024-7037`): held in-memory locks make the row read as
+  (`scheduler.py::Scheduler.handle_blast_radius_expansion`): held in-memory locks make the row read as
   actively-held → LEAVE until restart; the "next reconcile cycle"
   comment is false. Partly closed by task 6051 (spawned from θ's review;
   not a PRD leaf): `scheduler.py::Scheduler.handle_blast_radius_expansion`
   returns `BlastRadiusResult(applied=False, repend_error=e)` instead of a
   bare `False`, and `workflow.py::TaskWorkflow._requeue_on_lock_conflict`
   records the error in the run()-exit write-failure ledger, so the failure
-  yields one STORE_UNAVAILABLE exit-contract record. Still open: the
-  scheduler keeps its locks "for reconcile to recover", but
-  `harness.py::Harness._run_slot`'s exit releases them anyway
-  (`SlotLease.release` → `Scheduler.release`). The row is left
-  `(in-progress, NULL claimant)`, an ordinary strand for the stranded
-  sweep rather than the actively-held LEAVE described above. Task 5735
-  owns making that contract explicit; task 6119 owns
-  `TaskWorkflow._apply_revalidation_skip` falling through on a
-  not-applied result instead of exiting.
+  yields one STORE_UNAVAILABLE exit-contract record. Task 6119 closed the
+  revalidation-skip consumer: a not-applied result on that path
+  (`orchestrator/src/orchestrator/workflow.py::TaskWorkflow._apply_revalidation_skip`)
+  now exits through `orchestrator/src/orchestrator/workflow.py::TaskWorkflow._requeue_on_lock_conflict`
+  like the other plan-boundary consumers, instead of falling through to
+  the architect. Closed by task 5735: the scheduler no longer promises
+  to keep its locks. Both not-applied arms release through
+  `Scheduler.release` after the attempted pending write, so a dead-write
+  row is left `(in-progress, NULL claimant)`, an ordinary crash-shaped
+  strand for the stranded sweep (`exit_contract.py` relaxation 2).
+  Holding the locks instead would keep the task in
+  `Scheduler.held_task_ids()` and `Scheduler.is_actively_held`: the
+  claimant lease (`claimant_lease.py::ClaimantLease`) would keep stamping
+  the row, the stranded sweep would read it as a live claimant, and
+  nothing else releases those locks. Every acquire-failure requeue now
+  leaves a `blast_radius_requeue` event whose `repended` field tells the
+  two arms apart.
 - **E7 — the recovery veto is `bool(open)` at any level/severity**,
   five hand-rolled copies (task_ground_truth `_shape`; harness
   `:5560`; scheduler `:5719`; harness `:11759`+`:11373`), silent at

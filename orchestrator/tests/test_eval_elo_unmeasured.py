@@ -10,8 +10,8 @@ from collections.abc import Awaitable, Callable
 from typing import Any
 
 import pytest
-from _eval_refusal import answered, refused_agent_result
-from shared.cli_invoke import AgentResult
+from _eval_refusal import answered, server_refused_agent_result
+from shared.cli_result import AgentResult
 
 from orchestrator.evals import elo, judge
 from orchestrator.evals.elo import (
@@ -153,7 +153,7 @@ async def test_every_refused_call_leaves_the_pool_untouched_and_is_bounded_per_p
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     calls: list[str] = []
-    monkeypatch.setattr(judge, 'invoke_agent', _scripted([], refused_agent_result(), calls))
+    monkeypatch.setattr(judge, 'invoke_agent', _scripted([], server_refused_agent_result(), calls))
     pool = TaskPool()
 
     tally = await judge.run_elo_tournament(_contenders('A', 'B', 'C'), _TASK, pool, max_rounds=50)
@@ -171,7 +171,7 @@ async def test_an_unmeasured_verdict_does_not_count_toward_max_per_pair(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     calls: list[str] = []
-    monkeypatch.setattr(judge, 'invoke_agent', _scripted([refused_agent_result()], _TIE, calls))
+    monkeypatch.setattr(judge, 'invoke_agent', _scripted([server_refused_agent_result()], _TIE, calls))
     pool = TaskPool()
 
     tally = await judge.run_elo_tournament(_contenders('A', 'B'), _TASK, pool)
@@ -184,7 +184,7 @@ async def test_an_unmeasured_verdict_does_not_count_toward_max_per_pair(
 @pytest.mark.asyncio
 async def test_max_unmeasured_per_pair_is_a_parameter(monkeypatch: pytest.MonkeyPatch) -> None:
     calls: list[str] = []
-    monkeypatch.setattr(judge, 'invoke_agent', _scripted([], refused_agent_result(), calls))
+    monkeypatch.setattr(judge, 'invoke_agent', _scripted([], server_refused_agent_result(), calls))
 
     await judge.run_elo_tournament(
         _contenders('A', 'B', 'C'), _TASK, TaskPool(), max_unmeasured_per_pair=1,
@@ -196,7 +196,7 @@ async def test_max_unmeasured_per_pair_is_a_parameter(monkeypatch: pytest.Monkey
 @pytest.mark.asyncio
 async def test_unmeasured_calls_spend_the_round_budget(monkeypatch: pytest.MonkeyPatch) -> None:
     calls: list[str] = []
-    monkeypatch.setattr(judge, 'invoke_agent', _scripted([], refused_agent_result(), calls))
+    monkeypatch.setattr(judge, 'invoke_agent', _scripted([], server_refused_agent_result(), calls))
 
     tally = await judge.run_elo_tournament(_contenders('A', 'B', 'C'), _TASK, TaskPool(), max_rounds=2)
 

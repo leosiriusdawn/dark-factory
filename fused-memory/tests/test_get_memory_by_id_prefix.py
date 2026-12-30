@@ -14,6 +14,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 from _id_resolver_fakes import FakeGraphiti, FakeMem0, RecordingTombstones, make_resolver
+from server.grouped_read_doubles import childless_read_service
 
 from fused_memory.server.tools import create_mcp_server
 
@@ -24,10 +25,8 @@ _PAYLOAD = {'data': 'the raw memory content', 'category': 'observations_and_summ
 
 
 def _service(record: dict | None) -> AsyncMock:
-    service = AsyncMock()
+    service = childless_read_service()
     service.get_memory_by_id = AsyncMock(return_value=record)
-    service.get_mem0_deletion_tombstone = AsyncMock(return_value=None)
-    service.count_memories_by_metadata = AsyncMock(return_value=0)
     return service
 
 

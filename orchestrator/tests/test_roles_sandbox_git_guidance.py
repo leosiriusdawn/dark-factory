@@ -29,7 +29,7 @@ from orchestrator.agents.sandbox_git_guidance import SANDBOX_PICK_MARKER_GUIDANC
 
 #: The roles dispatched inside the OS sandbox that commit, so run the picks,
 #: reverts and rebases whose markers a sandboxed git cannot delete.
-_SANDBOXED_WRITER_ROLES = frozenset({'implementer', 'debugger', 'simple_task'})
+_SANDBOXED_WRITER_ROLES = frozenset({'implementer', 'debugger', 'simple_task', 'leaf_owner'})
 
 _CONTRACT = SpliceContract(
     constant_name='SANDBOX_PICK_MARKER_GUIDANCE',

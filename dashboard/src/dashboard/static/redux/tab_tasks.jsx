@@ -15,7 +15,8 @@ const { rtCell, rtAge, rtProbe, rtProbeSummary } = window.DF_RUNTIME_FMT;
 const { tasksBannerNoticesFor } = window.DF_TASKS_OFFLINE_BANNER;
 const { invariantChipFor, chainChipFor } = window.DF_INVARIANT_CHIP;
 const { deferralCellState, deferralNeedsHumanChip } = window.DF_DEFERRAL_CELL;
-// Const exports renamed, function exports not: test_tab_tasks_prose.py::_LOAD_SAFETY_MECHANISM.
+// Const exports renamed, function exports not: the SCOPE note in
+// dashboard/tests/js/classic_script_scope.test.mjs, whose text/babel collision test enforces it.
 const {
   projectCensus, projectRows, viewRows, snapshotRowsOver, unrequestedTerminalRows, terminalWindowProjects,
   terminalWindowEntrants,
@@ -271,7 +272,10 @@ function TaskGraph({ tasks, selectedId, onSelect, onEnterFocus }) {
   );
 }
 
-function fmtAge(t) {
+// Not `fmtAge`: every .jsx top-level binding is a global var (the SCOPE note
+// in dashboard/tests/js/classic_script_scope.test.mjs), and scheduler_drawer.jsx,
+// loaded later, binds fmtAge to DF_SCHED_UTILS's seconds formatter.
+function taskAgeText(t) {
   if (t.status === 'done')             return t.completed ? window.DF_SHELL.timeago(t.completed) : '—';
   if (t.status === 'pending')          return 'unstarted';
   if (t.status === 'merge-deferred')   return 'parked for train';
@@ -367,6 +371,36 @@ function TaskProse({ uid }) {
   }
 }
 
+// A start on queued work (task 12593; plans/start-on-queued-work-prd.md 5.2,
+// 5.6): one chip per attempt the task is built on, the other sealed holders of
+// each of its files, and the live attempts it waits on at merge entry. Drawn
+// only when the row's queued_work facet is non-null.
+function QueuedWorkSection({ facet }) {
+  const { taskId } = window.DF_SHELL;
+  const builtOn = facet.built_on || [];
+  const holders = Object.entries(facet.sealed_holders || {});
+  const wait = facet.merge_entry_wait || [];
+  return (<>
+    <div className="section-lbl">Built on ({builtOn.length})</div>
+    {builtOn.length === 0
+      ? <span className="chip-empty">no built-on attempts</span>
+      : <div className="chips multiline">{builtOn.map(b =>
+          <span key={`${b.task_id}:${b.attempt}`} className={`chip ${b.state === 'ended' ? 'dep-done' : 'dep-pending'}`}
+            title={`built on attempt ${b.attempt} of task ${b.task_id} by a ${b.kind} edge; that attempt is ${b.state}`}>
+            {`${taskId(b.task_id)} · attempt ${b.attempt} · ${b.kind} · ${b.state}`}
+          </span>)}
+        </div>}
+    {holders.map(([file, sealed]) =>
+      <div key={file} data-testid="queued-work-sealed-holders" style={{ fontFamily: 'var(--mono)', fontSize: 11 }}>
+        {`${file}: sealed by ${sealed.map(taskId).join(', ')}`}
+      </div>)}
+    {wait.length > 0 &&
+      <div data-testid="queued-work-merge-entry-wait" style={{ fontSize: 11 }}>
+        {`Waits at merge entry on ${wait.map(b => `${taskId(b.task_id)} (attempt ${b.attempt}, ${b.state})`).join(', ')}`}
+      </div>}
+  </>);
+}
+
 function TaskDetail({ task, allTasks }) {
   if (!task) {
     return <div className="placeholder">Click a task in the graph to see its full description, dependencies, and locks.</div>;
@@ -382,7 +416,7 @@ function TaskDetail({ task, allTasks }) {
   return (
     <div className="task-detail">
       <h4>{task.title}</h4>
-      <div className="sub">{window.DF_SHELL.taskId(task.id)} · {task.project} · {fmtAge(task)}</div>
+      <div className="sub">{window.DF_SHELL.taskId(task.id)} · {task.project} · {taskAgeText(task)}</div>
 
       <div className="kv">
         <span className="k">status</span>
@@ -423,6 +457,8 @@ function TaskDetail({ task, allTasks }) {
         : <div className="chips multiline">{deps.map(d =>
             <span key={d.id} className={`chip ${d.done ? 'dep-done' : 'dep-pending'}`} title={d.title}>{window.DF_SHELL.taskId(d.id)}{d.title ? ` · ${d.title}` : ''}</span>)}
           </div>}
+
+      {task.queued_work && <QueuedWorkSection facet={task.queued_work} />}
 
       <div className="section-lbl">Blocks ({dependents.length})</div>
       {dependents.length === 0
@@ -574,8 +610,9 @@ function TasksTab({ projectFilter, search }) {
   // single global notice and never evaluates the other kinds — so a probe
   // notice routed through it would vanish during precisely the fused-memory
   // outage we must not gate on, which is when an operator is already
-  // mid-triage and least able to afford a missing signal. Pinned by
-  // test_tab_tasks_runtime.py::test_probe_banner_is_not_a_tasksbannernotices_kind.
+  // mid-triage and least able to afford a missing signal. Rendered by
+  // dashboard/tests/js/render_tasks_tab.test.mjs (the probe banner beside the
+  // offline notice).
   //
   // Computed over the UNFILTERED rows, and deliberately NOT narrowable.
   // `selfInflicted` is an assertion about the DASHBOARD's own health — that it

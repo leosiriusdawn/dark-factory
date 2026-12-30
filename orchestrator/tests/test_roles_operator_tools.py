@@ -10,7 +10,7 @@ autonomous agents a factory-wide stop button.
 
 No server-side role gate is used (that would add an agent_role param + human
 caller friction, asymmetric with the un-pause siblings); restriction is purely
-by allow-list omission.  See escalation/server.py halt_merge_queue / halt_scheduler.
+by allow-list omission.  See orchestrator/src/orchestrator/mcp/ops_tools.py::register_ops_tools.
 """
 
 from __future__ import annotations

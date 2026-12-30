@@ -536,6 +536,51 @@ def test_publish_into_a_missing_plans_dir_names_it(decomposed: DocRun) -> None:
     assert not plans.exists()
 
 
+def _publish_lines(proc: subprocess.CompletedProcess[str]) -> tuple[str, list[str]]:
+    """``--publish``'s header line and its path list."""
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    lines = proc.stdout.splitlines()
+    (header,) = [i for i, line in enumerate(lines) if line.startswith('published ')]
+    (footer,) = [i for i, line in enumerate(lines) if line.startswith('store read ')]
+    return lines[header], lines[header + 1:footer]
+
+
+def _other_checkout(tmp_path: Path) -> Path:
+    """A git checkout other than project_root, with a plans/ dir to publish into."""
+    other = tmp_path / 'worktree'
+    (other / 'plans').mkdir(parents=True)
+    subprocess.run(['git', 'init', '-q', '-b', 'task-branch', str(other)], check=True)
+    return other
+
+
+def test_publish_into_another_checkout_copies_there_and_writes_nothing_under_project_root(
+    decomposed: DocRun, tmp_path: Path,
+) -> None:
+    drafts = [_draft(decomposed, 'S1', name) for name in S1_DRAFTS]
+    other = _other_checkout(tmp_path)
+
+    header, paths = _publish_lines(decomposed.doc('--publish', '--into', other))
+
+    assert paths == [*SNAPSHOT_PATHS, *(f'plans/{name}' for name in sorted(S1_DRAFTS)), DOC_PATH]
+    assert str(other) in header
+    assert (other / DOC_PATH).read_bytes() == decomposed.render_doc.read_bytes()
+    for draft in drafts:
+        assert (other / 'plans' / draft.name).read_bytes() == draft.read_bytes()
+    for path in SNAPSHOT_PATHS:
+        assert (other / path).is_file(), path
+    assert _published_files(decomposed) == {}
+
+
+def test_the_publish_line_names_the_merge_queue_route(decomposed: DocRun) -> None:
+    header, paths = _publish_lines(decomposed.doc('--publish'))
+
+    assert '/merge-queue' in header
+    assert 'commit --only' not in header
+    assert str(decomposed.project) in header
+    assert (decomposed.project / DOC_PATH).is_file()
+    assert paths == [*SNAPSHOT_PATHS, DOC_PATH]
+
+
 def test_publish_without_the_checkout_names_project_root(decomposed: DocRun) -> None:
     (decomposed.project / 'plans').rmdir()
     decomposed.project.rmdir()

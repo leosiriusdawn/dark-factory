@@ -35,9 +35,9 @@ from _typecheck_scene import (
     traced_checks,
     traced_type_module,
 )
+from shared.branch_names import QueuedBranch
 
 from orchestrator.config import (
-    DepthRow,
     GitConfig,
     MergeDeepConfig,
     OrchestratorConfig,
@@ -50,7 +50,7 @@ from orchestrator.merge_lane.typecheck_coverage import (
     TypecheckCoverage,
     post_landing_typecheck,
 )
-from orchestrator.merge_lane.types import MergeOutcome, MergeRequest, QueuedBranch
+from orchestrator.merge_lane.types import MergeOutcome, MergeRequest
 from orchestrator.verify_cache import tree_objects
 
 pytestmark = pytest.mark.medium
@@ -188,7 +188,7 @@ def _scene(tmp_path: Path) -> _Scene:
     repo = seed_repo(tmp_path / 'repo')
     deep = MergeDeepConfig(
         chain_cap=4, chain_build_timeout_secs=300.0,
-        chain_reservation_timeout_secs=1e9, depth_table=[DepthRow(0.0, 4)],
+        chain_reservation_timeout_secs=1e9,
     )
     config = lane_scene_config(
         repo, _GIT, verify_cold_preprovision_command='', verify_host_policy='prefer_remote',

@@ -1,17 +1,19 @@
-"""Builders for the stage-1 report's fixture stores, written through the real writers.
+"""Builders for what the stage-1 report reads, each written through its real writer.
 
-A pass record goes in through ObservationStore.start_observed_pass and write_record, and each
+A pass record goes in through ObservationStore.start_pass and write_record, and each
 module's first-run observation files through df_observation_file.ObservationWriter, so a test
-reads back exactly what an observed pass would have left. Imports no test module.
+reads back exactly what an observed pass would have left. A pass's head commit, whose tree
+says whether it holds the home switch, is built through git. Imports no test module.
 """
 from __future__ import annotations
 
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path, PurePosixPath
 from types import MappingProxyType
 
+from _scene_git import git
 from df_access_classes import Access, Connection, PathAccess, PathAccessKind, Row
 from df_observation_file import (
     COLLECTION,
@@ -48,12 +50,17 @@ from orchestrator.verify_cache.observation_store import (
     PassRun,
     ShimBuilt,
     TestRef,
+    Writer,
     observation_dir,
 )
+from orchestrator.verify_cache.run_budget import RunBudget
+from orchestrator.verify_cache.stage1.flagged_seconds import FlaggedSecondsMemo
+from orchestrator.verify_cache.stage1.home_switch import HOME_SWITCH_GUARD
 
 STARTED = datetime(2026, 12, 9, 3, 0, tzinfo=UTC)
 HEAD = 'a' * 40
 WORKER = 'gw0'
+BUDGET_DEADLINE = datetime(2026, 12, 9, 11, 0, tzinfo=UTC)
 
 
 def header(
@@ -160,7 +167,8 @@ class Flags:
 
 @dataclass(frozen=True)
 class PassSpec:
-    """One observed pass: its start and head, its first run's modules and which left observations."""
+    """One observed pass: its start and head, its first run's modules and which left observations, and the CPU
+    of a module named in *cpu* (one user second otherwise)."""
 
     started_at: datetime = STARTED
     head: str = HEAD
@@ -169,6 +177,7 @@ class PassSpec:
     not_run: tuple[ModuleNotRun, ...] = ()
     silent: frozenset[str] = frozenset()
     flags: Flags = Flags()
+    cpu: Mapping[str, CpuTimes] = field(default_factory=dict)
 
 
 def observed_pass(store: ObservationStore, spec: PassSpec) -> Path:
@@ -177,11 +186,11 @@ def observed_pass(store: ObservationStore, spec: PassSpec) -> Path:
     Each module of ``spec.observations`` ran and completed unless named in ``spec.incomplete``,
     and left observations unless named in ``spec.silent``; its records are written as one worker's file.
     """
-    run_dir = store.start_observed_pass(spec.started_at)
+    run_dir = store.start_pass(spec.started_at, Observed.YES)
     modules = tuple(
         ModulePass(
             module,
-            CpuTimes(1.0, 0.0),
+            spec.cpu.get(module, CpuTimes(1.0, 0.0)),
             EndedBy.EXIT if module not in spec.incomplete else EndedBy.TIMEOUT,
             module not in spec.incomplete,
         )
@@ -192,7 +201,6 @@ def observed_pass(store: ObservationStore, spec: PassSpec) -> Path:
         write_observations(run_dir, module, spec.observations[module])
     observation = PassObservation(
         shim=ShimBuilt(run_dir / 'shim' / 'df_child_trace_shim.so'),
-        not_run=spec.not_run,
         left_observations=left,
         failed_only_observed=spec.flags.failed_only_observed,
         failed_unobserved_too=spec.flags.failed_unobserved_too,
@@ -200,7 +208,8 @@ def observed_pass(store: ObservationStore, spec: PassSpec) -> Path:
         no_longer_observed=spec.flags.no_longer_observed,
         second=None,
     )
-    store.write_record(run_dir, PassRecord(spec.head, Observed.YES, spec.started_at, modules, observation))
+    record = PassRecord(spec.head, Observed.YES, spec.started_at, modules, observation, not_run=spec.not_run)
+    store.write_record(run_dir, record)
     return run_dir
 
 
@@ -208,5 +217,39 @@ def audit_pass(store: ObservationStore, started_at: datetime = STARTED) -> Path:
     """An unobserved audit pass's record in *store*; its run directory."""
     run_dir = store.new_run_directory(started_at)
     modules = (ModulePass('alpha', CpuTimes(1.0, 0.0), EndedBy.EXIT, True),)
-    store.write_record(run_dir, PassRecord(HEAD, Observed.NO, started_at, modules))
+    store.write_record(run_dir, PassRecord(HEAD, Observed.NO, started_at, modules, writer=Writer.AUDIT))
     return run_dir
+
+
+def commit_home_switch_guard(repo: Path) -> str:
+    """Commit the home switch's guard into *repo*; the new head's sha."""
+    guard = repo / HOME_SWITCH_GUARD
+    guard.parent.mkdir(parents=True, exist_ok=True)
+    guard.write_text('def test_masked():\n    pass\n')
+    git(repo, 'add', HOME_SWITCH_GUARD)
+    git(repo, '-c', 'user.email=t@t', '-c', 'user.name=t', 'commit', '-m', 'the home switch')
+    return git(repo, 'rev-parse', 'HEAD')
+
+
+def budget_spent_once(event: Callable[[], bool]) -> RunBudget:
+    """A budget whose clock reads one second before its deadline until a reading finds *event()* true, and its
+    deadline at that reading and every later one. A test ties the cut to what the run has done, such as a module
+    delivered, never to how many times the run checks its budget."""
+    happened = False
+
+    def clock() -> datetime:
+        nonlocal happened
+        happened = happened or event()
+        return BUDGET_DEADLINE if happened else BUDGET_DEADLINE - timedelta(seconds=1)
+
+    return RunBudget(BUDGET_DEADLINE, clock)
+
+
+def spent_budget() -> RunBudget:
+    """A budget already spent at its first check."""
+    return budget_spent_once(lambda: True)
+
+
+def memo_beside(store: ObservationStore) -> FlaggedSecondsMemo:
+    """The flagged-seconds memo a test's read of *store* keeps, in the directory ``memo`` beside the store's root."""
+    return FlaggedSecondsMemo(store.root.parent / 'memo')

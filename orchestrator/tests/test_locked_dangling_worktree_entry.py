@@ -25,14 +25,14 @@ from pathlib import Path
 import pytest
 from _git_fixtures import seed_repo
 from _worktree_registrations import lane_admin_dir, registered_worktree_paths
+from shared.branch_names import QueuedBranch
 
 from orchestrator.config import GitConfig, OrchestratorConfig
 from orchestrator.git_ops import GitOps
-from orchestrator.merge_lane.intake import coalesce_or_enqueue_merge_request
+from orchestrator.merge_lane.intake import dedupe_merge_request
 from orchestrator.merge_lane.types import (
     InFlightMergeRegistry,
     MergeRequest,
-    QueuedBranch,
 )
 from orchestrator.warm_lane_pool import WarmLanePool
 
@@ -126,7 +126,7 @@ class TestLockedDanglingEntryDoesNotPoisonMergeEnumeration:
         )
         queue: asyncio.Queue = asyncio.Queue()
 
-        result = await coalesce_or_enqueue_merge_request(
+        result = await dedupe_merge_request(
             queue, req, None, InFlightMergeRegistry(), git_ops=git_ops,
         )
 

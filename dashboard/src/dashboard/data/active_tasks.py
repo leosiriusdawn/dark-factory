@@ -55,6 +55,9 @@ fetches them for the selected task from
                                      # runtime_offline False; a per-task read failure on an online
                                      # snapshot yields None fields with runtime_offline still False
                                      # (honest error != offline). See _runtime_fields.
+        'queued_work': None,        # TaskRuntimeEntry.queued_work as JSON (task 12593): what a
+                                    # start on queued work is built on, the other sealed holders
+                                    # of its files, and its merge-entry wait; None when absent
         'runtime_status': 'ok',     # WHY runtime_offline is what it is — see RuntimeStatus.
                                      # runtime_offline alone cannot tell an operator whether the
                                      # orchestrator is down ('unreachable'), the dashboard was too
@@ -68,7 +71,7 @@ fetches them for the selected task from
         'deps': [{'id': 'dark_factory/T-15', 'done': True}, ...],  # titled client-side from
                                                                  # the dep's own row
         'meta_files': ['src/...py', ...],  # taskmaster metadata.files; in-process only (the
-                                           # scheduler's lock set) — wire_rows strips it
+                                           # scheduler's lock set) — never served
         'train': {'id': 'demo', 'order': 0},  # present when metadata.train is set; None otherwise
         'deferral': {...},  # ONLY on a deferred row: dashboard.data.deferral_summary's summary,
                             # or None when the row carries no record
@@ -168,7 +171,7 @@ RuntimeStatus = Literal[
 # layers are complementary, not redundant (the same two-layer note
 # ``dashboard/src/dashboard/data/task_runtime.py``'s module docstring carries).
 TASKS_PER_PROJECT_BUDGET = 14.0
-"""Shipped per-root deadline of the Tasks tab and census projection; shorter than ``mcp_fanout.LOCK_ACQUIRE_TIMEOUT_SECONDS``.
+"""Shipped per-root deadline of the Tasks tab and census projection; shorter than the lock bound of ``ttl_cache.py::TASK_SNAPSHOT_POLICY``.
 
 The collectors read it only through ``TASKS_BUDGET.per_project``, copied at import, so patching this name changes nothing: pass ``budget=`` instead.
 """
@@ -194,7 +197,7 @@ The collectors read it only through ``TASKS_BUDGET.per_project``, copied at impo
 #
 # Raising any one of these constants requires re-checking the others — they
 # are mutually constrained, and ``test_tasks_budget.py`` enforces that.
-# None of them may be raised toward ``memory.mcp_tool_call``'s 10 s default.
+# None of them may be raised toward ``mcp_client.mcp_tool_call``'s 10 s default.
 #
 # AFTER-STATE, measured 2026-09-07 (task 4884 step-20), same method as the
 # before-numbers above: caches cleared, then a cold ``GET
@@ -406,7 +409,9 @@ IN_PROCESS_ROW_FIELDS: frozenset[str] = frozenset({'meta_files'})
 """The row fields only in-process consumers read; never served.
 
 ``scheduler.py::_compose_rows`` derives each task's lock set from
-``meta_files``. :func:`wire_rows` strips these before a row crosses the wire.
+``meta_files``. A row crosses the wire without them: a terminal window's
+through :func:`wire_rows`, a ``TASKS_SNAPSHOT`` entry's through
+``dashboard/src/dashboard/data/tasks_wire.py::snapshot_entry``.
 """
 
 
@@ -452,7 +457,7 @@ def _build_task_row(
 
     *rt* is the runtime-fields dict produced by :func:`_runtime_fields`
     (``agent``/``loops``/``attempts``/``lane``/``phase``/``lane_state``/
-    ``runtime_offline``/``runtime_status`` — ``started`` is handled separately by the caller,
+    ``runtime_offline``/``runtime_status``/``queued_work`` — ``started`` is handled separately by the caller,
     since active rows use ``rt['started']`` while terminal rows hard-code
     ``0``). Missing keys default to ``None``/``False`` so a bare ``{}`` is
     still valid: :func:`_unit_rows` passes one to get the placeholders a
@@ -498,6 +503,7 @@ def _build_task_row(
         'lane_state': rt.get('lane_state'),
         'runtime_offline': rt.get('runtime_offline', False),
         'runtime_status': rt.get('runtime_status', 'ok'),
+        'queued_work': rt.get('queued_work'),
         'claimant_run_id': task.get('claimant_run_id'),
         'heartbeat_at': task.get('heartbeat_at'),
         'stranded': task_is_stranded(task, now=now),
@@ -567,14 +573,14 @@ def _runtime_fields(
         return {
             'agent': None, 'loops': None, 'attempts': None, 'started': None,
             'lane': None, 'phase': None, 'lane_state': None,
-            'runtime_offline': True, 'runtime_status': status,
+            'runtime_offline': True, 'runtime_status': status, 'queued_work': None,
         }
     entry = index.get(task_id)
     if entry is None:
         return {
             'agent': None, 'loops': 0, 'attempts': 0, 'started': 0,
             'lane': None, 'phase': None, 'lane_state': None,
-            'runtime_offline': False, 'runtime_status': status,
+            'runtime_offline': False, 'runtime_status': status, 'queued_work': None,
         }
     return {
         # ``agent`` is a WORKTREE-PRESENCE signal, not evidence of liveness: it
@@ -592,6 +598,7 @@ def _runtime_fields(
         'lane_state': entry.lane_state,
         'runtime_offline': False,
         'runtime_status': status,
+        'queued_work': entry.queued_work.model_dump(mode='json') if entry.queued_work is not None else None,
     }
 
 
@@ -652,6 +659,7 @@ def _unit_rows(
     hold_reads = HoldReads(
         carrier_statuses=known_statuses_if_referenced_read(snapshot),
         holder_liveness=snapshot.holder_liveness,
+        escalation_states=snapshot.hold_escalations,
     )
     unit_rows: list[UnitRow] = []
     for task in tasks:
@@ -673,7 +681,7 @@ def _unit_rows(
 def _with_render_facts(unit_row: UnitRow, rt: dict) -> dict:
     """A new in-process row: *unit_row*'s fields under one render's runtime fields *rt*.
 
-    It still carries ``meta_files``; :func:`wire_rows` makes it a wire row.
+    It still carries ``meta_files``; ``tasks_wire.snapshot_entry`` makes it a wire row.
 
     Every key of *rt* is already on the row, so each keeps its wire position.
     Every container on the row is copied too, so a render owns its row as

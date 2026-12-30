@@ -1,0 +1,24 @@
+{
+  "task_id": "5289",
+  "reason": "net-additive strong/weak tiering of the integration_skew directive and its suggested action",
+  "measures": [
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/skew_directive.py",
+      "baseline": 2,
+      "current": 7
+    },
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/skew_directive.py::render_skew_surfaces",
+      "baseline": 2,
+      "current": 4
+    },
+    {
+      "measure": "total:cognitive",
+      "key": "<cluster>",
+      "baseline": 7400,
+      "current": 7405
+    }
+  ]
+}

@@ -669,6 +669,7 @@ class TestExecuteIterationsForwardsWipNotice:
             'steps': [{'id': 'step-1', 'type': 'impl', 'status': 'pending', 'commit': None}],
         }
         artifacts.write_plan(plan)
+        artifacts.confirm_injected_plan()
         artifacts.stamp_plan_provenance(workflow.session_id)
         workflow.plan = artifacts.read_plan()
 

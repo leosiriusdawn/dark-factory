@@ -11,8 +11,10 @@ task depends on 2451, so dispatch is gated on that.
 
 Design (idempotent + create-before-delete throughout, so re-run on resume is
 safe -- matching the predicate re-run-on-resume contract):
-  1. Lean GraphitiBackend shim (identity-scan + index build stubbed) -- NO
-     second MemoryService, no Graphiti maintenance writes on init.
+  1. Lean GraphitiBackend -- NO second MemoryService. Its initialize()
+     performs no Graphiti maintenance write (graph startup maintenance is the
+     server's, PRD epsilon of plans/fm-cross-process-identity-exclusion-prd.md),
+     so nothing is stubbed.
   2. Fresh dry-run census -> manifest (written to a dated durable file).
   3. Pre-apply recovery dump: full content (fact + best-effort embedding +
      endpoints) of every cross-target edge that WILL be dropped, so the
@@ -53,14 +55,6 @@ def _load_migrate():
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
     return mod
-
-
-async def _noop_idx(self, g):
-    return None
-
-
-async def _noop_scan(self):
-    return {'stubbed': True}
 
 
 def _log(msg: str) -> None:
@@ -188,8 +182,6 @@ async def main() -> int:
     from fused_memory.config.schema import FusedMemoryConfig
 
     backend = GraphitiBackend(FusedMemoryConfig())
-    backend._ensure_indices = types.MethodType(_noop_idx, backend)
-    backend._run_startup_identity_scan = types.MethodType(_noop_scan, backend)
     await backend.initialize()
     migrate = _load_migrate()
 

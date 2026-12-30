@@ -16,9 +16,10 @@ from typing import Any, get_args, get_type_hints
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
-from escalation.models import Escalation
+from escalation.models import Escalation, ResolutionEvent
 from escalation.queue import EscalationQueue
-from shared.merge_rejoin_record import RejoinKind, RejoinStamp
+from shared.branch_names import QueuedBranch
+from shared.merge_rejoin_record import RecordedVerifyFailure, RejoinKind, RejoinStamp
 
 from orchestrator.event_store import EventType
 from orchestrator.merge_halt_escalation import (
@@ -30,9 +31,9 @@ from orchestrator.merge_lane import (
     InFlightMergeRegistry,
     MergeBlockCategory,
     MergeOutcome,
-    QueuedBranch,
     WaiterRecord,
 )
+from orchestrator.merge_lane.disposition import MergeFailureDisposition
 from orchestrator.merge_rejoin import RejoinStampUnwritten, RejoinStep, RejoinWrite
 from orchestrator.recovered_merge_owner import (
     REJOIN_ON,
@@ -128,9 +129,10 @@ class FakeMergeHalt:
         self.halt_owner_esc_id = None
 
 
-def _unhalt_when_its_owner_resolves(halt: FakeMergeHalt) -> Callable[[Escalation], None]:
+def _unhalt_when_its_owner_resolves(halt: FakeMergeHalt) -> Callable[[ResolutionEvent], None]:
     """The halt rule of ``harness.py::Harness._on_escalation_resolved``."""
-    def on_resolved(esc: Escalation) -> None:
+    def on_resolved(event: ResolutionEvent) -> None:
+        esc = event.record
         if esc.status != 'pending' and halt.is_halt_owner(esc.id):
             halt.unhalt_wip()
     return on_resolved
@@ -144,6 +146,7 @@ class Request:
     branch: QueuedBranch = QueuedBranch.parse(_TID, 'task/')
     task_files: list[str] | None = field(default_factory=lambda: ['orchestrator/a.py', 'docs/b.md'])
     snapshot_tip: str | None = None
+    route: str = 'restart-recovery'
 
 
 @dataclass
@@ -343,6 +346,7 @@ class TestLandingDrivesTheLandedOutboxDoneWrite:
     @pytest.mark.parametrize('disposition,settled', [
         ('marked_done', Settled.LANDED),
         ('already_done_pruned', Settled.LANDED),
+        ('skipped_parked', Settled.LANDED),
         ('skipped', Settled.LANDING_NOT_DONE),
         ('stale_conflict', Settled.LANDING_NOT_DONE),
         ('delivered_checks_withheld', Settled.LANDING_NOT_DONE),
@@ -851,6 +855,47 @@ class TestAFixableOutcomeRejoinsTheTasksWorkflow:
         assert settled == Settled.REJOINED
         [(_tid, stamp)] = store.stamps
         assert stamp.outcome_kind is RejoinKind.RED_VERIFY
+
+    async def test_a_task_fault_red_verify_stamps_its_typed_failure_and_full_reason(
+        self, queue: EscalationQueue, reconcile_landing: AsyncMock,
+    ) -> None:
+        store = FakeTaskStore('in-progress')
+        skew = MergeOutcome(
+            status='blocked',
+            reason='Post-merge verification failed: 2 tests red\n\n<full verify report>',
+            block_category=MergeBlockCategory.POST_MERGE_VERIFY,
+            failure_category='pytest',
+            failure_cause_hint='tests/test_x.py::test_y',
+            disposition=MergeFailureDisposition.INTEGRATION_SKEW,
+        )
+
+        settled = await _owner(store, queue, reconcile_landing, holds=FakeHolds()).settle(_request(), skew)
+
+        assert settled == Settled.REJOINED
+        [(_tid, stamp)] = store.stamps
+        assert stamp.reason == skew.reason
+        assert stamp.verify_failure == RecordedVerifyFailure(
+            category='pytest', cause_hint='tests/test_x.py::test_y', disposition='integration_skew',
+        )
+
+    @pytest.mark.parametrize('outcome', [
+        _CONFLICT,
+        MergeOutcome(
+            status='blocked', reason='train suffix needs rebase',
+            block_category=MergeBlockCategory.MERGE_NEEDS_REBASE,
+        ),
+    ], ids=['conflict', 'needs_rebase'])
+    async def test_a_content_conflict_stamp_records_no_verify_failure(
+        self, queue: EscalationQueue, reconcile_landing: AsyncMock, outcome: MergeOutcome,
+    ) -> None:
+        store = FakeTaskStore('in-progress')
+
+        settled = await _owner(store, queue, reconcile_landing, holds=FakeHolds()).settle(_request(), outcome)
+
+        assert settled == Settled.REJOINED
+        [(_tid, stamp)] = store.stamps
+        assert stamp.outcome_kind is RejoinKind.CONTENT_CONFLICT
+        assert stamp.verify_failure is None
 
     async def test_a_branch_tip_reader_that_raises_stamps_no_tip(
         self, queue: EscalationQueue, reconcile_landing: AsyncMock,

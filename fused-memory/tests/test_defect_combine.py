@@ -40,7 +40,7 @@ _REWRITE = RewrittenTask(
     title='Harden the src/app request path',
     description='Fold the request-path defects into one task.',
     details='- retry timeout\n- tenant cache key',
-    files_to_modify=list(_FILES),
+    files=list(_FILES),
     priority='medium',
 )
 

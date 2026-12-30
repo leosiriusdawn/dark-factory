@@ -1,0 +1,24 @@
+{
+  "task_id": "11056",
+  "reason": "batch_size on merge_verify_cancelled and its writer-owned decoder for the \u03b5 readout",
+  "measures": [
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/verify_cancellation.py",
+      "baseline": 14,
+      "current": 15
+    },
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/verify_cancellation.py::VerifyCancel::of",
+      "baseline": 3,
+      "current": 4
+    },
+    {
+      "measure": "total:cognitive",
+      "key": "<cluster>",
+      "baseline": 6462,
+      "current": 6463
+    }
+  ]
+}

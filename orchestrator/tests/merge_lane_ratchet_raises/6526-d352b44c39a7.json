@@ -1,0 +1,18 @@
+{
+  "task_id": "6526",
+  "reason": "Net-additive: a new test pins the deferral-sweep pass's pass-time wiring by attaching an escalation queue and holding a real merge-lane slot through Harness._escalation_queue and Harness._merge_inflight_registry, which have no public seam; the same file already attaches the queue this way.",
+  "measures": [
+    {
+      "measure": "private_reads",
+      "key": "orchestrator/tests/test_harness_lifecycle_registry.py",
+      "baseline": 99,
+      "current": 101
+    },
+    {
+      "measure": "total:private_reads",
+      "key": "<cluster>",
+      "baseline": 6261,
+      "current": 6263
+    }
+  ]
+}

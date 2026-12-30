@@ -110,8 +110,8 @@ class TestReconcileLandedOutboxRC1CrashBeforeAdvance:
 
         scheduler.mark_done.assert_not_called()
         assert reopened.lookup('Z') is None, 'RC-1 row must be pruned (consumed)'
-        assert report['pruned_not_landed'] == 1
-        assert report['marked_done'] == 0
+        assert report.counts['pruned_not_landed'] == 1
+        assert report.counts['marked_done'] == 0
 
 
 # ---------------------------------------------------------------------------
@@ -151,7 +151,7 @@ class TestReconcileLandedOutboxRC2CrashBeforeDoneWrite:
         assert reopened.lookup('Z') is None, (
             'RC-2 row must be consumed AFTER the done-write'
         )
-        assert report['marked_done'] == 1
+        assert report.counts['marked_done'] == 1
 
 
 # ---------------------------------------------------------------------------
@@ -161,7 +161,7 @@ class TestReconcileLandedOutboxRC2CrashBeforeDoneWrite:
 
 @pytest.mark.asyncio
 class TestReconcileLandedOutboxRC3AlreadyDone:
-    """RC-3: task already 'done' at reconcile time → prune only, no 2nd done-write."""
+    """RC-3: a terminal status prunes only; a parked status keeps the row (task 4646)."""
 
     async def test_already_done_row_is_pruned_without_second_done_write(
         self, tmp_path: Path,
@@ -184,23 +184,15 @@ class TestReconcileLandedOutboxRC3AlreadyDone:
 
         scheduler.mark_done.assert_not_called()
         assert reopened.lookup('Z') is None, 'RC-3 row must be pruned'
-        assert report['already_done_pruned'] == 1
-        assert report['marked_done'] == 0
+        assert report.counts['already_done_pruned'] == 1
+        assert report.counts['marked_done'] == 0
 
-    @pytest.mark.parametrize('preserved_status', ['cancelled', 'blocked', 'deferred', 'merge-deferred'])
-    async def test_workflow_preserve_status_row_is_pruned_without_being_resurrected(
-        self, tmp_path: Path, preserved_status: str,
+    async def test_cancelled_row_is_pruned_without_being_resurrected(
+        self, tmp_path: Path,
     ) -> None:
-        """A task the steward moved to a WORKFLOW_PRESERVE_STATUSES resting
-        state (amendment, reviewer_comprehensive #2) after its merge landed
-        but before the done-write must NOT be resurrected to 'done' by this
-        reconciler — the row is pruned exactly like the literal-'done' RC-3
-        case, and 'merge-deferred' stays owned by the train-merge worker.
-
-        Locks in the generalization of RC-3 from ``status == 'done'`` to
-        ``status in WORKFLOW_PRESERVE_STATUSES`` — a landed merge must never
-        override a status the workflow itself is forbidden from overwriting.
-        """
+        """A task the steward cancelled after its merge landed is terminal:
+        the row is pruned exactly like the literal-'done' case, and the task
+        is never resurrected to 'done'."""
         path = tmp_path / 'landed_outbox.json'
         outbox = LandedOutbox(path)
         outbox.record(LandedRow(
@@ -209,16 +201,83 @@ class TestReconcileLandedOutboxRC3AlreadyDone:
 
         reopened = LandedOutbox(path)
         git_ops_recon = _reconciler_git_ops(main_sha='MAIN', is_ancestor_result=True)
-        scheduler = _fake_scheduler(get_status_result=preserved_status)
+        scheduler = _fake_scheduler(get_status_result='cancelled')
 
         report = await reconcile_landed_outbox(reopened, git_ops_recon, scheduler)
 
         scheduler.mark_done.assert_not_called()
-        assert reopened.lookup('Z') is None, (
-            f'{preserved_status!r} row must be pruned, not resurrected to done'
+        assert reopened.lookup('Z') is None, 'a cancelled row must be pruned'
+        assert report.counts['already_done_pruned'] == 1
+        assert report.counts['marked_done'] == 0
+        assert report.parked == ()
+
+    @pytest.mark.parametrize('parked_status', ['blocked', 'deferred', 'merge-deferred'])
+    async def test_parked_status_row_is_retained_without_being_resurrected(
+        self, tmp_path: Path, parked_status: str,
+    ) -> None:
+        """A landed task the steward parked is NOT terminal (task 4646).
+
+        The row is the durable proof that the task's merge reached main, and
+        the parked task's exit route still needs it. RC-3 must neither
+        resurrect the task to 'done' nor consume the row: it reports
+        'skipped_parked' and hands the row back on the report.
+
+        The previous version of this test parametrized 'blocked', 'deferred'
+        and 'merge-deferred' together with 'cancelled' and asserted a prune.
+        That pinned the defect: pruning a parked task's row destroyed the only
+        record that its work had already landed.
+        """
+        path = tmp_path / 'landed_outbox.json'
+        outbox = LandedOutbox(path)
+        row = LandedRow(
+            task_id='Z', branch_tip_sha='tip', advanced_sha='ADV', landed_at=1.0,
         )
-        assert report['already_done_pruned'] == 1
-        assert report['marked_done'] == 0
+        outbox.record(row)
+
+        reopened = LandedOutbox(path)
+        git_ops_recon = _reconciler_git_ops(main_sha='MAIN', is_ancestor_result=True)
+        scheduler = _fake_scheduler(get_status_result=parked_status)
+
+        report = await reconcile_landed_outbox(reopened, git_ops_recon, scheduler)
+
+        scheduler.mark_done.assert_not_called()
+        assert report.counts['skipped_parked'] == 1
+        assert report.counts['already_done_pruned'] == 0
+        assert report.parked == (row,)
+        assert LandedOutbox(path).lookup('Z') == row, (
+            f'{parked_status!r} row must survive a restart'
+        )
+        assert 'Z' in json.loads(path.read_text())
+
+    async def test_mixed_outbox_prunes_terminal_drives_active_and_keeps_parked(
+        self, tmp_path: Path,
+    ) -> None:
+        path = tmp_path / 'landed_outbox.json'
+        outbox = LandedOutbox(path)
+        row_a = LandedRow(task_id='A', branch_tip_sha='tip', advanced_sha='ADV-A', landed_at=1.0)
+        row_p = LandedRow(task_id='P', branch_tip_sha='tip', advanced_sha='ADV-P', landed_at=2.0)
+        row_c = LandedRow(task_id='C', branch_tip_sha='tip', advanced_sha='ADV-C', landed_at=3.0)
+        for row in (row_a, row_p, row_c):
+            outbox.record(row)
+
+        def _get_status_side_effect(task_id: str) -> str | None:
+            return {'A': 'done', 'P': 'merge-deferred', 'C': 'in-progress'}.get(task_id)
+
+        git_ops_recon = _reconciler_git_ops(main_sha='MAIN', is_ancestor_result=True)
+        scheduler = _fake_scheduler()
+        scheduler.get_status = AsyncMock(side_effect=_get_status_side_effect)
+
+        report = await reconcile_landed_outbox(outbox, git_ops_recon, scheduler)
+
+        scheduler.mark_done.assert_called_once_with('C', kind='merged', sha='ADV-C')
+        reopened = LandedOutbox(path)
+        assert reopened.lookup('A') is None
+        assert reopened.lookup('C') is None
+        assert reopened.lookup('P') == row_p
+        assert report.parked == (row_p,)
+        assert report.counts['already_done_pruned'] == 1
+        assert report.counts['marked_done'] == 1
+        assert report.counts['skipped_parked'] == 1
 
 
 # ---------------------------------------------------------------------------
@@ -239,7 +298,7 @@ class TestReconcileLandedOutboxRobustness:
 
         report = await reconcile_landed_outbox(outbox, git_ops_recon, scheduler)
 
-        assert report == {
+        assert report.counts == {
             'pruned_not_landed': 0,
             'marked_done': 0,
             'already_done_pruned': 0,
@@ -249,8 +308,10 @@ class TestReconcileLandedOutboxRobustness:
             # task 3057 — every disposition key is present at zero so a report
             # reader never has to distinguish "absent" from "none of these".
             'delivered_checks_withheld': 0,
+            'skipped_parked': 0,
             'errors': 0,
         }
+        assert report.parked == ()
         scheduler.get_status.assert_not_called()
         scheduler.mark_done.assert_not_called()
 
@@ -287,9 +348,9 @@ class TestReconcileLandedOutboxRobustness:
         assert outbox.lookup('A') is None, 'row A (already-done) must be pruned'
         assert outbox.lookup('C') is None, 'row C (RC-2) must be pruned after its done-write'
         scheduler.mark_done.assert_called_once_with('C', kind='merged', sha='ADV-C')
-        assert report['already_done_pruned'] == 1
-        assert report['marked_done'] == 1
-        assert report['errors'] == 1
+        assert report.counts['already_done_pruned'] == 1
+        assert report.counts['marked_done'] == 1
+        assert report.counts['errors'] == 1
 
     async def test_status_unknown_row_is_left_unconsumed(self, tmp_path: Path) -> None:
         """A transient get_status() failure (None) must fail-safe: no phantom-done,
@@ -310,7 +371,7 @@ class TestReconcileLandedOutboxRobustness:
         assert reopened.lookup('Z') is not None, (
             'status-unknown row must be LEFT unconsumed for the next startup to retry'
         )
-        assert report['skipped'] == 1
+        assert report.counts['skipped'] == 1
 
     async def test_mark_done_raising_leaves_row_unconsumed_for_retry(
         self, tmp_path: Path,
@@ -340,8 +401,8 @@ class TestReconcileLandedOutboxRobustness:
             'row must be LEFT unconsumed when mark_done raises — consume() '
             'must never run before a successful done-write'
         )
-        assert report['errors'] == 1
-        assert report['marked_done'] == 0
+        assert report.counts['errors'] == 1
+        assert report.counts['marked_done'] == 0
 
 
 # ---------------------------------------------------------------------------
@@ -536,8 +597,8 @@ class TestReconcileLandedRowStaleEvidenceBareBackCompat:
 
         report = await reconcile_landed_outbox(outbox, git_ops_recon, scheduler)
 
-        assert report['errors'] == 1
-        assert report['marked_done'] == 0
+        assert report.counts['errors'] == 1
+        assert report.counts['marked_done'] == 0
         assert outbox.lookup('Z') is not None, 'row must be left unconsumed for retry'
 
 
@@ -629,7 +690,7 @@ class TestProvenStaleRowIsDisposedNotRetried:
             outbox, git_ops, scheduler, provenance_conflict_sink=sink,
         )
 
-        assert report['pruned_stale_evidence'] == 1, report
+        assert report.counts['pruned_stale_evidence'] == 1, report
         assert outbox.lookup('Z') is None
         pending = _conflicts(queue, status='pending')
         assert len(pending) == 1, pending
@@ -1022,6 +1083,26 @@ class TestReconcileLandedRowDeliveredChecksGuard:
         assert disposition == 'already_done_pruned'
         guard.assert_not_awaited()
 
+    async def test_parked_status_still_skips_before_the_guard(
+        self, tmp_path: Path,
+    ) -> None:
+        outbox, git_ops, scheduler, row = _mq_row_fixture(
+            tmp_path, status='merge-deferred',
+        )
+        guard = AsyncMock(return_value=None)
+
+        with patch(_MQ_GATE_TARGET, guard):
+            disposition = await reconcile_landed_row(
+                row, git_ops=git_ops, scheduler=scheduler, outbox=outbox,
+                main_sha='MAIN', project_root=tmp_path / 'proj',
+                check_timeout_secs=7.5,
+            )
+
+        assert disposition == 'skipped_parked'
+        guard.assert_not_awaited()
+        scheduler.mark_done.assert_not_called()
+        assert outbox.lookup('Z') == row
+
     async def test_contested_row_still_reports_stale_conflict_before_the_guard(
         self, tmp_path: Path,
     ) -> None:
@@ -1075,9 +1156,9 @@ class TestReconcileLandedRowDeliveredChecksGuard:
                 project_root=tmp_path / 'proj', check_timeout_secs=7.5,
             )
 
-        assert report['delivered_checks_withheld'] == 1
-        assert report['marked_done'] == 0
-        assert report['errors'] == 0, 'a withholding is a disposition, not an error'
+        assert report.counts['delivered_checks_withheld'] == 1
+        assert report.counts['marked_done'] == 0
+        assert report.counts['errors'] == 0, 'a withholding is a disposition, not an error'
         assert outbox.lookup('Z') is not None
 
     async def test_outbox_scan_report_key_present_when_zero(
@@ -1089,8 +1170,8 @@ class TestReconcileLandedRowDeliveredChecksGuard:
 
         report = await reconcile_landed_outbox(outbox, git_ops, scheduler)
 
-        assert report['delivered_checks_withheld'] == 0
-        assert report['marked_done'] == 1
+        assert report.counts['delivered_checks_withheld'] == 0
+        assert report.counts['marked_done'] == 1
 
 
 @pytest.mark.asyncio
@@ -1190,7 +1271,7 @@ class TestWrappersForwardDeliveredChecksParamsToTheRow:
             outbox, git_ops, scheduler, **self._armed(tmp_path, enabled=enabled),
         )
 
-        assert report[disposition] == 1, report
+        assert report.counts[disposition] == 1, report
         assert scheduler.get_task.called is consults_task
         assert (outbox.lookup('Z') is not None) is row_retained
 

@@ -20,6 +20,8 @@ import pytest
 from _workflow_helpers import _init_git_repo, _make
 from escalation.queue import EscalationQueue
 
+from orchestrator.merge_lane import MergeOutcome
+from orchestrator.module_charter import derive_modules
 from orchestrator.workflow import WorkflowOutcome
 
 pytestmark = pytest.mark.medium
@@ -36,6 +38,7 @@ async def test_clean_merge_resume_reaches_the_queue_without_a_scope_escalation(
     _init_git_repo(worktree)
     f = _make(worktree=worktree, project_root=tmp_path / 'proj', branch_on_main=False)
     wf = f.wf
+    wf.modules = derive_modules(PLAN_FILES, 2)
     head = subprocess.run(
         ['git', 'rev-parse', 'HEAD'], cwd=worktree,
         capture_output=True, text=True, check=True,
@@ -77,10 +80,7 @@ async def test_clean_merge_resume_reaches_the_queue_without_a_scope_escalation(
     async def _merge_worker() -> None:
         req = await merge_queue.get()
         requests.append(req)
-        req.result.set_result(SimpleNamespace(
-            status='done', merge_sha=MERGE_SHA,
-            superseded_by=None, reason='', landed_via_chain=None, vouched_by=None,
-        ))
+        req.result.set_result(MergeOutcome(status='done', merge_sha=MERGE_SHA))
 
     worker = asyncio.create_task(_merge_worker())
     try:

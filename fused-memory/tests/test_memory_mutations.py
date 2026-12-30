@@ -12,6 +12,7 @@ forwarding to the wrong collaborator method fails.
 
 from __future__ import annotations
 
+import json
 import logging
 from dataclasses import dataclass
 from typing import Any
@@ -30,7 +31,9 @@ from _memory_mutations_fixtures import (
 
 from fused_memory.backends.mem0_client import split_managed_metadata
 from fused_memory.config.schema import FusedMemoryConfig
-from fused_memory.memory_metadata import ParentHasChildrenError
+from fused_memory.content_amend_contract import PARENT_CONTENT_AMEND_REFUSED, REDACTION_ADDS_TEXT
+from fused_memory.curator_retain import CuratorRetainedError
+from fused_memory.memory_metadata import SUPERSEDED_BY_METADATA_KEY, ParentHasChildrenError
 from fused_memory.models.enums import SourceStore
 from fused_memory.models.scope import Scope
 from fused_memory.services import memory_mutations
@@ -56,6 +59,10 @@ _DM_CHILD_B = _dm_uuid('d00b')
 _DM_GRANDCHILD = _dm_uuid('d0aa')
 _DM_ABSENT = _dm_uuid('dead')
 _AMENDED = _dm_uuid('a001')
+_CR_RETAINED = _dm_uuid('c001')
+_CR_OTHER_RETAINED = _dm_uuid('c003')
+_CR_PLAIN = _dm_uuid('c002')
+_RETAINED_PAYLOAD = {**DEFAULT_POINT_PAYLOAD, 'curator_retain': True}
 
 
 @pytest.fixture
@@ -174,6 +181,49 @@ class TestServiceDelegateParity:
         assert len(direct_escalator.reports) == 1
 
     @pytest.mark.asyncio
+    async def test_a_parent_content_amend_is_refused_alike_and_journals_nothing(
+        self, mock_config, build_memory_service, open_journal, escalators,
+    ):
+        (service, service_journal), (direct, direct_journal) = await _both_paths(
+            mock_config, build_memory_service, open_journal, _family(),
+        )
+        amend: dict[str, Any] = {
+            'memory_id': _DM_PARENT, 'project_id': 'proj', 'content': 'rewritten',
+            'reason': 'parity', 'agent_id': 'recon-stage-1',
+        }
+
+        via_service = await service.update_memory(**amend)
+        via_direct = await direct.update_memory(**amend)
+
+        assert via_service == via_direct
+        assert via_direct['error_type'] == PARENT_CONTENT_AMEND_REFUSED
+        for journal in (service_journal, direct_journal):
+            assert await comparable_journal_rows(journal, 'update_memory') == ([], [])
+
+    @pytest.mark.asyncio
+    async def test_a_parent_redaction_agrees_on_result_and_rows(
+        self, mock_config, build_memory_service, open_journal, escalators,
+    ):
+        (service, service_journal), (direct, direct_journal) = await _both_paths(
+            mock_config, build_memory_service, open_journal, _secret_family(),
+        )
+        redaction: dict[str, Any] = {
+            'memory_id': _DM_PARENT, 'project_id': 'proj',
+            'content': 'deploy uses token [REDACTED: api token] for the api',
+            'reason': 'remove leaked token', 'redaction': True, 'agent_id': 'curator-x',
+        }
+
+        via_service = await service.update_memory(**redaction)
+        via_direct = await direct.update_memory(**redaction)
+
+        assert via_service == via_direct
+        assert via_direct['status'] == 'updated'
+        service_rows = await comparable_journal_rows(service_journal, 'update_memory')
+        direct_rows = await comparable_journal_rows(direct_journal, 'update_memory')
+        assert service_rows == direct_rows
+        assert direct_rows[0][0]['params']['redaction'] is True
+
+    @pytest.mark.asyncio
     async def test_hierarchy_reads_agree_and_journal_nothing(
         self, mock_config, build_memory_service, open_journal, escalators,
     ):
@@ -204,6 +254,26 @@ class TestServiceDelegateParity:
         for journal in (service_journal, direct_journal):
             for operation in ('delete_memory', 'update_memory'):
                 assert await comparable_journal_rows(journal, operation) == ([], [])
+
+    @pytest.mark.asyncio
+    async def test_a_curator_retained_record_is_refused_alike_and_journals_nothing(
+        self, mock_config, build_memory_service, open_journal, escalators,
+    ):
+        (service, service_journal), (direct, direct_journal) = await _both_paths(
+            mock_config, build_memory_service, open_journal, {_CR_RETAINED: dict(_RETAINED_PAYLOAD)},
+        )
+
+        refusals = []
+        for path in (service, direct):
+            with pytest.raises(CuratorRetainedError) as refused_delete:
+                await path.delete_memory(_CR_RETAINED, 'mem0', project_id='proj')
+            with pytest.raises(CuratorRetainedError) as refused_preflight:
+                await path.refuse_if_curator_retained([_CR_RETAINED], project_id='proj')
+            refusals.append((refused_delete.value.retained, refused_preflight.value.retained))
+
+        assert refusals[0] == refusals[1] == ({_CR_RETAINED: True}, {_CR_RETAINED: True})
+        for journal in (service_journal, direct_journal):
+            assert await comparable_journal_rows(journal, 'delete_memory') == ([], [])
 
 
 class TestConstruction:
@@ -693,3 +763,526 @@ class TestListChildIds:
         mem0.delete.assert_not_awaited()
         children.journal.log_write_op.assert_not_awaited()
         children.buffer.push.assert_not_awaited()
+
+
+# ---------------------------------------------------------------------------
+# Declared links survive update_memory (fused-recall plan 2 α, B15; task 12464)
+# ---------------------------------------------------------------------------
+
+_LINKS = {
+    'task_links': ['dark_factory:3127'],
+    'task_link_relations': {'dark_factory:3127': 'blocker'},
+    'file_links': ['scripts/x.py'],
+}
+_LINKED_PARENT = _dm_uuid('1a01')
+
+
+class _PayloadPoints(FakeMem0Points):
+    """FakeMem0Points plus Qdrant's payload primitives and mem0's fresh-payload update."""
+
+    def __init__(self, points) -> None:
+        super().__init__(points)
+        self.writes: list[str] = []
+
+    async def set_payload(self, memory_id: str, payload: dict, scope: Any) -> bool:
+        self.writes.append('set_payload')
+        self.points[memory_id] = {**self.points[memory_id], **payload}
+        return True
+
+    async def delete_payload(self, memory_id: str, keys: list[str], scope: Any) -> bool:
+        self.writes.append('delete_payload')
+        self.points[memory_id] = {
+            k: v for k, v in self.points[memory_id].items() if k not in keys
+        }
+        return True
+
+    async def overwrite_payload(self, memory_id: str, payload: dict, scope: Any) -> bool:
+        self.writes.append('overwrite_payload')
+        self.points[memory_id] = dict(payload)
+        return True
+
+    async def update(self, memory_id: str, content: str, scope: Any, *, metadata: Any = None) -> dict:
+        return self._rewrite('update', memory_id, content, metadata)
+
+    async def redact(self, memory_id: str, content: str, scope: Any, *, metadata: Any = None) -> dict:
+        return self._rewrite('redact', memory_id, content, metadata)
+
+    def _rewrite(self, writer: str, memory_id: str, content: str, metadata: Any) -> dict:
+        self.writes.append(writer)
+        managed, _ = split_managed_metadata(self.points[memory_id])
+        self.points[memory_id] = {**dict(metadata or {}), **managed, 'data': content}
+        return {'message': 'Memory updated successfully!'}
+
+
+@pytest.fixture
+def linked_points() -> _PayloadPoints:
+    return _PayloadPoints({
+        _AMENDED: {**DEFAULT_POINT_PAYLOAD, **_LINKS},
+        _LINKED_PARENT: dict(DEFAULT_POINT_PAYLOAD),
+    })
+
+
+@pytest.fixture
+def linked_mutations(mock_config, linked_points) -> MemoryMutations:
+    return build_memory_mutations(mock_config, linked_points)
+
+
+def _stored_links(points: _PayloadPoints) -> dict[str, Any]:
+    return {k: v for k, v in points.points[_AMENDED].items() if k in _LINKS}
+
+
+class TestDeclaredLinksSurviveUpdate:
+    """Only the writer of a declaration writes its link keys: update_memory never does."""
+
+    @pytest.mark.asyncio
+    async def test_a_merge_patch_cannot_overwrite_a_link_key(self, linked_mutations, linked_points):
+        result = await linked_mutations.update_memory(
+            _AMENDED, project_id='testproject',
+            metadata_patch={'task_links': ['dark_factory:1'], 'topic': 'cgl-eta'},
+        )
+
+        assert 'error_type' not in result
+        assert _stored_links(linked_points) == _LINKS
+        assert linked_points.points[_AMENDED]['topic'] == 'cgl-eta'
+        assert result['ignored_metadata_keys'] == ['task_links']
+
+    @pytest.mark.asyncio
+    async def test_a_delete_key_cannot_remove_a_link_key(self, linked_mutations, linked_points):
+        result = await linked_mutations.update_memory(
+            _AMENDED, project_id='testproject',
+            metadata_delete_keys=['task_link_relations', 'topic'],
+        )
+
+        assert _stored_links(linked_points) == _LINKS
+        assert 'topic' not in linked_points.points[_AMENDED]
+        assert result['ignored_metadata_keys'] == ['task_link_relations']
+
+    @pytest.mark.asyncio
+    async def test_replace_mode_carries_the_link_keys_over(self, linked_mutations, linked_points):
+        await linked_mutations.update_memory(
+            _AMENDED, project_id='testproject',
+            metadata_patch={'topic': 'cgl-eta'}, metadata_mode='replace',
+        )
+
+        assert _stored_links(linked_points) == _LINKS
+        assert 'kind' not in linked_points.points[_AMENDED]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        'patch', [None, {'topic': 'cgl-eta'}], ids=['content-only', 'content-and-patch'],
+    )
+    async def test_a_content_amend_keeps_the_link_keys(self, linked_mutations, linked_points, patch):
+        await linked_mutations.update_memory(
+            _AMENDED, project_id='testproject', content='amended text', metadata_patch=patch,
+        )
+
+        assert linked_points.points[_AMENDED]['data'] == 'amended text'
+        assert _stored_links(linked_points) == _LINKS
+
+    @pytest.mark.asyncio
+    async def test_a_link_heal_patch_keeps_the_link_keys(self, linked_mutations, linked_points):
+        result = await linked_mutations.update_memory(
+            _AMENDED, project_id='testproject',
+            metadata_patch={'parent_id': _LINKED_PARENT, 'kind': 'amendment'},
+        )
+
+        assert 'error_type' not in result
+        assert linked_points.points[_AMENDED]['parent_id'] == _LINKED_PARENT
+        assert _stored_links(linked_points) == _LINKS
+        assert 'ignored_metadata_keys' not in result
+
+    @pytest.mark.asyncio
+    async def test_a_patch_of_only_link_keys_writes_nothing(self, linked_mutations, linked_points):
+        before = dict(linked_points.points[_AMENDED])
+
+        result = await linked_mutations.update_memory(
+            _AMENDED, project_id='testproject',
+            metadata_patch={'task_links': [], 'file_links': []},
+            metadata_delete_keys=['task_link_relations'],
+        )
+
+        assert linked_points.writes == []
+        assert linked_points.points[_AMENDED] == before
+        assert 'error_type' not in result
+        assert result['id'] == _AMENDED
+        assert result['metadata_patched'] is False
+        assert result['ignored_metadata_keys'] == ['file_links', 'task_link_relations', 'task_links']
+
+    def test_the_replace_seed_keeps_the_link_keys(self):
+        existing = {'category': 'observations_and_summaries', 'topic': 'old', **_LINKS}
+
+        replaced = apply_metadata_delta(
+            existing, metadata_patch={'topic': 'new'}, metadata_delete_keys=None,
+            metadata_mode='replace',
+        )
+
+        assert replaced == {'category': 'observations_and_summaries', 'topic': 'new', **_LINKS}
+
+
+# ---------------------------------------------------------------------------
+# A parent's text is frozen (task 7163)
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class _Family:
+    """A stateful parent-and-children store behind a MemoryMutations with a real journal and an observed event buffer."""
+
+    points: _PayloadPoints
+    journal: WriteJournal
+    buffer: MagicMock
+    mutations: MemoryMutations
+
+    async def update_rows(self) -> tuple[list[dict], list[dict]]:
+        return await comparable_journal_rows(self.journal, 'update_memory')
+
+    async def delete_rows(self) -> tuple[list[dict], list[dict]]:
+        return await comparable_journal_rows(self.journal, 'delete_memory')
+
+
+@pytest_asyncio.fixture
+async def family_store(mock_config, open_journal):
+    """Factory: a _Family over *payloads* (default ``_family()``)."""
+
+    async def _build(payloads: dict[str, dict] | None = None) -> _Family:
+        points = _PayloadPoints(_family() if payloads is None else payloads)
+        journal = await open_journal('family')
+        buffer = MagicMock()
+        buffer.push = AsyncMock()
+        events = EventSink()
+        events.wire(buffer)
+        mutations = build_memory_mutations(mock_config, points, write_journal=journal, events=events)
+        return _Family(points=points, journal=journal, buffer=buffer, mutations=mutations)
+
+    return _build
+
+
+class TestParentContentIsFrozen:
+    @pytest.mark.asyncio
+    async def test_a_content_amend_of_a_parent_is_refused_and_a_childless_one_lands(self, family_store):
+        family = await family_store()
+        amend = {'content': 'rewritten', 'reason': 'x', 'agent_id': 'recon-stage-1', 'project_id': 'proj'}
+
+        refused = await family.mutations.update_memory(_DM_PARENT, **amend)
+
+        assert refused['error_type'] == PARENT_CONTENT_AMEND_REFUSED
+        assert refused['child_ids'] == [_DM_CHILD_A, _DM_CHILD_B]
+        assert refused['truncated'] is False
+        assert refused['remedy']['metadata']['supersedes'] == [_DM_PARENT]
+        assert family.points.points[_DM_PARENT]['data'] == 'original content'
+        assert family.points.writes == []
+        assert await family.update_rows() == ([], [])
+        family.buffer.push.assert_not_awaited()
+
+        landed = await family.mutations.update_memory(_DM_CHILD_A, **amend)
+
+        assert landed['status'] == 'updated'
+        assert family.points.points[_DM_CHILD_A]['data'] == 'rewritten'
+        write_rows, _ = await family.update_rows()
+        assert len(write_rows) == 1
+        family.buffer.push.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    async def test_a_combined_content_and_metadata_amend_of_a_parent_is_refused_whole(self, family_store):
+        family = await family_store()
+
+        refused = await family.mutations.update_memory(
+            _DM_PARENT, project_id='proj', content='rewritten', reason='x',
+            metadata_patch={'topic': 'cgl-eta'},
+        )
+
+        assert refused['error_type'] == PARENT_CONTENT_AMEND_REFUSED
+        assert family.points.points[_DM_PARENT]['data'] == 'original content'
+        assert family.points.points[_DM_PARENT]['topic'] == 'docs-prd-landing'
+        assert family.points.writes == []
+
+    @pytest.mark.asyncio
+    async def test_a_metadata_only_patch_of_a_parent_lands(self, family_store):
+        family = await family_store()
+
+        tagged = await family.mutations.update_memory(
+            _DM_PARENT, project_id='proj', metadata_patch={'topic': 'cgl-eta'},
+        )
+        marked = await family.mutations.update_memory(
+            _DM_PARENT, project_id='proj', metadata_patch={SUPERSEDED_BY_METADATA_KEY: _AMENDED},
+        )
+
+        for result in (tagged, marked):
+            assert result['status'] == 'updated'
+            assert result['metadata_patched'] is True
+        assert family.points.points[_DM_PARENT]['topic'] == 'cgl-eta'
+        assert family.points.points[_DM_PARENT][SUPERSEDED_BY_METADATA_KEY] == _AMENDED
+        assert family.points.points[_DM_PARENT]['data'] == 'original content'
+
+    @pytest.mark.asyncio
+    async def test_a_count_scroll_disagreement_still_refuses(self, children):
+        mutations, mem0 = children([], count=1)
+
+        refused = await mutations.update_memory(
+            _DM_PARENT, project_id='test', content='rewritten', reason='x',
+        )
+
+        assert refused['error_type'] == PARENT_CONTENT_AMEND_REFUSED
+        assert refused['truncated'] is True
+        mem0.update.assert_not_awaited()
+
+
+_SECRET = 'sk-FAKE-123'
+_SECRET_TEXT = f'deploy uses token {_SECRET} for the api'
+
+
+def _secret_family() -> dict[str, dict]:
+    """``_family()`` with a leaked secret in the parent's text."""
+    family = _family()
+    family[_DM_PARENT] = {**family[_DM_PARENT], 'data': _SECRET_TEXT}
+    return family
+
+
+def _warnings_naming(caplog, memory_id: str) -> list[logging.LogRecord]:
+    return [
+        record for record in caplog.records
+        if record.name == memory_mutations.logger.name
+        and record.levelno >= logging.WARNING
+        and memory_id in record.getMessage()
+    ]
+
+
+class TestRedactionEscape:
+    @pytest.mark.asyncio
+    async def test_a_marked_redaction_of_a_parent_lands_logged_without_its_pre_image(
+        self, family_store, caplog,
+    ):
+        family = await family_store(_secret_family())
+        redacted = 'deploy uses token [REDACTED: api token] for the api'
+
+        with caplog.at_level(logging.WARNING, logger=memory_mutations.logger.name):
+            result = await family.mutations.update_memory(
+                _DM_PARENT, project_id='proj', content=redacted,
+                reason='remove leaked token', redaction=True, agent_id='curator-x',
+            )
+
+        assert result['status'] == 'updated'
+        assert family.points.points[_DM_PARENT]['data'] == redacted
+        [warning] = _warnings_naming(caplog, _DM_PARENT)
+        assert _DM_CHILD_A in warning.getMessage()
+        assert _DM_CHILD_B in warning.getMessage()
+        assert f'cutting {len(_SECRET)} character(s)' in warning.getMessage()
+        rows = await family.update_rows()
+        [write_row], _ = rows
+        assert write_row['params']['redaction'] is True
+        assert write_row['params']['redaction_removed_chars'] == len(_SECRET)
+        assert 'content_before' not in json.dumps(rows, default=str)
+        assert _SECRET not in json.dumps(rows, default=str)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ('memory_id', 'content'),
+        [
+            pytest.param(
+                _DM_PARENT, 'deploy uses token [REDACTED] for the api, verified working', id='parent',
+            ),
+            pytest.param(_DM_CHILD_A, 'child a, verified working', id='childless'),
+        ],
+    )
+    async def test_a_redaction_that_adds_text_is_refused(self, family_store, memory_id, content):
+        family = await family_store(_secret_family())
+
+        refused = await family.mutations.update_memory(
+            memory_id, project_id='proj', content=content, reason='x', redaction=True,
+        )
+
+        assert refused['error_type'] == REDACTION_ADDS_TEXT
+        assert refused['id'] == memory_id
+        assert family.points.writes == []
+        assert await family.update_rows() == ([], [])
+
+    @pytest.mark.asyncio
+    async def test_an_unmarked_tail_cut_of_a_parent_lands(self, family_store):
+        family = await family_store(_secret_family())
+
+        result = await family.mutations.update_memory(
+            _DM_PARENT, project_id='proj', content='deploy uses token', reason='x', redaction=True,
+        )
+
+        assert result['status'] == 'updated'
+        assert family.points.points[_DM_PARENT]['data'] == 'deploy uses token'
+        [write_row], _ = await family.update_rows()
+        assert write_row['params']['redaction_removed_chars'] == len(_SECRET_TEXT) - len('deploy uses token')
+
+    @pytest.mark.asyncio
+    async def test_a_redaction_writes_through_the_history_erasing_writer(self, family_store):
+        family = await family_store(_secret_family())
+
+        await family.mutations.update_memory(
+            _DM_PARENT, project_id='proj', content='deploy uses token [REDACTED] for the api',
+            reason='remove leaked token', redaction=True,
+        )
+
+        assert family.points.writes == ['redact']
+
+    @pytest.mark.asyncio
+    async def test_a_plain_content_amend_writes_through_update(self, family_store):
+        family = await family_store()
+
+        await family.mutations.update_memory(
+            _DM_CHILD_A, project_id='proj', content='rewritten', reason='x',
+        )
+
+        assert family.points.writes == ['update']
+
+    @pytest.mark.asyncio
+    async def test_a_redaction_of_a_parent_behind_a_truncated_scan_lands_as_at_least(
+        self, children, caplog,
+    ):
+        mutations, mem0 = children([], count=1)
+
+        with caplog.at_level(logging.WARNING, logger=memory_mutations.logger.name):
+            result = await mutations.update_memory(
+                _DM_PARENT, project_id='test', content='original', reason='x', redaction=True,
+            )
+
+        assert result['status'] == 'updated'
+        mem0.redact.assert_awaited_once()
+        mem0.update.assert_not_awaited()
+        [warning] = _warnings_naming(caplog, _DM_PARENT)
+        assert 'at least' in warning.getMessage()
+
+    @pytest.mark.asyncio
+    async def test_a_redaction_of_a_childless_record_lands_without_a_parent_warning(
+        self, family_store, caplog,
+    ):
+        family = await family_store(_secret_family())
+
+        with caplog.at_level(logging.WARNING, logger=memory_mutations.logger.name):
+            result = await family.mutations.update_memory(
+                _DM_CHILD_A, project_id='proj', content='child', reason='x', redaction=True,
+            )
+
+        assert result['status'] == 'updated'
+        assert family.points.points[_DM_CHILD_A]['data'] == 'child'
+        assert _warnings_naming(caplog, _DM_CHILD_A) == []
+
+
+def _retained_grandchild() -> dict[str, dict]:
+    """Parent -> child -> grandchild, where only the grandchild carries curator_retain."""
+    family = _three_generations()
+    family[_DM_GRANDCHILD] = {**family[_DM_GRANDCHILD], 'curator_retain': True}
+    return family
+
+
+def _wide_family_with_a_hidden_retained_child() -> tuple[dict[str, dict], list[str]]:
+    """A parent with ``CHILD_SCAN_LIMIT + 1`` children, the LAST of which carries curator_retain.
+
+    The descendant listing stops at ``CHILD_SCAN_LIMIT``, so the top-level
+    pre-flight cannot see the retained child; only the cascade reaches it.
+    """
+    children = [_dm_uuid(f'e{n:03x}') for n in range(CHILD_SCAN_LIMIT + 1)]
+    family: dict[str, dict] = {_DM_PARENT: dict(DEFAULT_POINT_PAYLOAD)}
+    for child_id in children:
+        family[child_id] = {**DEFAULT_POINT_PAYLOAD, 'parent_id': _DM_PARENT}
+    family[children[-1]]['curator_retain'] = True
+    return family, children
+
+
+class TestCuratorRetainGate:
+    @pytest.mark.asyncio
+    async def test_a_retained_record_is_refused_before_any_backend_call_or_journal_row(
+        self, family_store,
+    ):
+        family = await family_store({_CR_RETAINED: dict(_RETAINED_PAYLOAD)})
+
+        with pytest.raises(CuratorRetainedError) as refused:
+            await family.mutations.delete_memory(_CR_RETAINED, 'mem0', project_id='proj')
+
+        assert refused.value.retained == {_CR_RETAINED: True}
+        assert _CR_RETAINED in family.points.points
+        assert await family.delete_rows() == ([], [])
+        family.buffer.push.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_a_plain_record_still_deletes(self, family_store):
+        family = await family_store({_CR_PLAIN: dict(DEFAULT_POINT_PAYLOAD)})
+
+        result = await family.mutations.delete_memory(_CR_PLAIN, 'mem0', project_id='proj')
+
+        assert result['status'] == 'deleted'
+        assert _CR_PLAIN not in family.points.points
+
+    @pytest.mark.asyncio
+    async def test_a_cascade_reaching_a_retained_descendant_destroys_nothing(self, family_store):
+        family = await family_store(_retained_grandchild())
+
+        with pytest.raises(CuratorRetainedError) as refused:
+            await family.mutations.delete_memory(
+                _DM_PARENT, 'mem0', project_id='proj', cascade=True,
+            )
+
+        assert refused.value.retained == {_DM_GRANDCHILD: True}
+        assert set(family.points.points) == {_DM_PARENT, _DM_CHILD_A, _DM_GRANDCHILD}
+        assert await family.delete_rows() == ([], [])
+        family.buffer.push.assert_not_awaited()
+        assert 'nothing was deleted' in str(refused.value)
+
+    @pytest.mark.asyncio
+    async def test_a_missing_target_is_not_found_even_over_a_retained_orphan(self, family_store):
+        family = await family_store({
+            _CR_RETAINED: {**_RETAINED_PAYLOAD, 'parent_id': _DM_ABSENT},
+        })
+
+        result = await family.mutations.delete_memory(
+            _DM_ABSENT, 'mem0', project_id='proj', cascade=True,
+        )
+
+        assert result['error_type'] == 'MemoryNotFound'
+        assert _CR_RETAINED in family.points.points
+        assert await family.delete_rows() == ([], [])
+        family.buffer.push.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_the_preflight_names_every_retained_id_in_one_refusal(self, family_store):
+        family = await family_store({
+            _CR_RETAINED: dict(_RETAINED_PAYLOAD),
+            _CR_PLAIN: dict(DEFAULT_POINT_PAYLOAD),
+            _CR_OTHER_RETAINED: {**DEFAULT_POINT_PAYLOAD, 'curator_retain': 'true'},
+        })
+
+        with pytest.raises(CuratorRetainedError) as refused:
+            await family.mutations.refuse_if_curator_retained(
+                [_CR_RETAINED, _CR_PLAIN, _CR_OTHER_RETAINED], project_id='proj',
+            )
+
+        assert refused.value.retained == {_CR_RETAINED: True, _CR_OTHER_RETAINED: 'true'}
+        assert set(family.points.points) == {_CR_RETAINED, _CR_PLAIN, _CR_OTHER_RETAINED}
+        family.buffer.push.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_the_preflight_passes_when_nothing_is_retained(self, family_store):
+        family = await family_store({_CR_PLAIN: dict(DEFAULT_POINT_PAYLOAD)})
+
+        assert await family.mutations.refuse_if_curator_retained(
+            [_CR_PLAIN, _DM_ABSENT], project_id='proj',
+        ) is None
+        assert await family.mutations.refuse_if_curator_retained([], project_id='proj') is None
+
+    @pytest.mark.asyncio
+    async def test_a_retained_child_hidden_from_the_preflight_stops_the_cascade_and_names_its_deletes(
+        self, family_store,
+    ):
+        payloads, children = _wide_family_with_a_hidden_retained_child()
+        family = await family_store(payloads)
+        *taken, hidden = children
+
+        with pytest.raises(CuratorRetainedError) as refused:
+            await family.mutations.delete_memory(
+                _DM_PARENT, 'mem0', project_id='proj', cascade=True,
+            )
+
+        assert refused.value.retained == {hidden: True}
+        assert refused.value.cascade_deleted == taken
+        assert set(family.points.points) == {_DM_PARENT, hidden}
+        message = str(refused.value)
+        assert 'nothing was deleted' not in message
+        assert all(child_id in message for child_id in taken)
+        write_rows, _ = await family.delete_rows()
+        assert [row['params']['memory_id'] for row in write_rows] == taken
+        assert family.buffer.push.await_count == len(taken)

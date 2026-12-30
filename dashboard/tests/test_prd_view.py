@@ -36,7 +36,6 @@ from dashboard.data.prd_view import (
     Segment,
     TaskActivity,
     build_prd_view,
-    is_human_gate,
     is_ready,
     open_work_keys,
     segment_of,
@@ -143,19 +142,34 @@ def test_a_task_not_pending_in_the_status_map_is_never_ready():
 
 
 @pytest.mark.parametrize(
-    ('metadata', 'expected'),
+    ('metadata', 'ready'),
     [
-        ({'task_kind': 'deterministic', 'always_escalates': True}, True),
-        ({'task_kind': 'deterministic', 'always_escalates': 1}, False),
-        ({'task_kind': 'deterministic', 'always_escalates': 'yes'}, False),
-        ({'task_kind': 'deterministic'}, False),
-        ({'task_kind': 'llm', 'always_escalates': True}, False),
-        ({}, False),
+        ({'execution_class': 'operational'}, True),
+        ({'task_kind': 'normal', 'operational_mode': 'gate'}, True),
+        ({'task_kind': 'deterministic', 'always_escalates': True}, False),
+        (
+            {
+                'task_kind': 'deterministic',
+                'always_escalates': True,
+                'before_done': {'kind': 'deploy', 'script': 'scripts/deploy.sh'},
+            },
+            False,
+        ),
     ],
-    ids=['gate', 'truthy_int', 'truthy_str', 'no_flag', 'not_deterministic', 'empty'],
+    ids=[
+        'reify-5376-operational-normal-task',
+        'dark-factory-2963-stray-gate-mode',
+        'human-gate',
+        'act-then-ask-human-gate',
+    ],
 )
-def test_is_human_gate(metadata, expected):
-    assert is_human_gate(metadata) is expected
+def test_a_human_gate_is_never_dispatch_ready(metadata, ready):
+    """Boundary row 23: is_ready reads shared.gate_declaration's is_human_gate.
+
+    Only a deterministic task whose always_escalates is True waits on a human;
+    the two legacy shapes dispatch to an agent.
+    """
+    assert is_ready(10, _row(10, **metadata), _status_map(10), now=NOW) is ready
 
 
 def test_segments_are_declared_in_display_order():
@@ -243,6 +257,7 @@ def _inputs(
     activity: Datum[TaskActivity] | None = None,
     documents: Datum[Any] | None = None,
     liveness: Datum[Any] | None = None,
+    hold_escalations: Datum[Any] | None = None,
 ) -> PrdViewInputs:
     status_map = (
         {task_id: status for task_id, (status, _, _) in tasks.items()}
@@ -261,6 +276,9 @@ def _inputs(
         activity=activity or _fresh(NO_ACTIVITY, ACTIVITY_AS_OF, ACTIVITY_BOUND),
         documents=documents or _fresh(MappingProxyType({}), DOCUMENTS_AS_OF, DOCUMENTS_BOUND),
         liveness=liveness or _fresh(MappingProxyType({}), SNAPSHOT_AS_OF, SNAPSHOT_BOUND),
+        hold_escalations=hold_escalations or _fresh(
+            MappingProxyType({}), SNAPSHOT_AS_OF, SNAPSHOT_BOUND,
+        ),
     )
 
 
@@ -487,6 +505,7 @@ def test_the_view_lists_each_input_with_its_own_provenance():
         fresh_at('activity', ACTIVITY_AS_OF),
         fresh_at('signals', DOCUMENTS_AS_OF),
         fresh_at('liveness', SNAPSHOT_AS_OF),
+        fresh_at('hold_escalations', SNAPSHOT_AS_OF),
     ]
 
 
@@ -506,7 +525,7 @@ def test_an_input_past_its_own_bound_at_now_is_judged_stale():
     assert datum.reason == 'active_rows: measured 31s before it was served, past the 30s freshness bound'
     assert datum.value is not None
     assert [state.state for state in datum.value.inputs] == [
-        DatumState.FRESH, DatumState.STALE, *[DatumState.FRESH] * 5,
+        DatumState.FRESH, DatumState.STALE, *[DatumState.FRESH] * 6,
     ]
 
 
@@ -540,7 +559,7 @@ def test_unknown_documents_make_an_unknown_view_naming_the_signals_input():
     validate_datum(datum, NOW)
 
 
-@pytest.mark.parametrize('name', ['escalations', 'activity', 'liveness'])
+@pytest.mark.parametrize('name', ['escalations', 'activity', 'liveness', 'hold_escalations'])
 def test_an_unknown_escalations_activity_or_liveness_input_makes_an_unknown_view(name):
     inputs = dataclasses.replace(_inputs(), **{name: unknown_datum('boom', 60)})
     datum = build_prd_view(inputs, now=NOW)

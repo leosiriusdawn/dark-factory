@@ -6,7 +6,7 @@ The seam that keeps judgement in the loop: carve-out gates 1-4 and
 default to unknown, so ``--apply-closes`` alone never makes anything closeable.
 The agent must first ``record`` evidence for each gate it asserts. The script
 measures only what the stores state outright: the pin markers, the DO-NOT-CLOSE
-companions, and the member chain read by resolution text.
+companions, and the member chain read by duplicate_of.
 
 Every store of record is read, never written. The only files this writes are
 the ``--ledger`` and ``--preparation`` paths it is handed; each mutation of a
@@ -29,29 +29,24 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import Any, Literal
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import _checkout as _checkout
+from _task_db_scan import discover_project_roots
+from escalation.models import SEVERITY_RANK, Escalation
 from shared.project_id import fold_project_token
-from shared.task_statuses import TERMINAL as TERMINAL_TASK_STATUSES
-
-# Bind scripts/ and orchestrator/ to THIS checkout, never an editable install's (tasks 2881/2882).
-_REPO_ROOT = Path(__file__).resolve().parents[2]
-for _path in (_REPO_ROOT / 'orchestrator' / 'src', _REPO_ROOT / 'scripts'):
-    if str(_path) not in sys.path:
-        sys.path.insert(0, str(_path))
-
-from _task_db_scan import discover_project_roots  # noqa: E402
-from escalation.models import SEVERITY_RANK, Escalation  # noqa: E402
-from orchestrator.decision_registry import (  # noqa: E402  # debt: task 6760
+from shared.session.decisions import (
     DecisionState,
     decisions_dir,
     list_decisions,
 )
-from orchestrator.fleet_files import fleet_root  # noqa: E402  # debt: task 6760
-from orchestrator.session_records import sessions_dir  # noqa: E402  # debt: task 6760
-from sitting import brief, gates, inventory, ownership, payloads  # noqa: E402
-from sitting import ledger as ledgers  # noqa: E402
-from sitting import preparation as preparations  # noqa: E402
-from sitting.gates import CarveoutFacts, Fact, MemberOutcome, Verdict  # noqa: E402
-from sitting.inventory import (  # noqa: E402
+from shared.session.fleet_files import fleet_root
+from shared.session.records import sessions_dir
+from shared.task_statuses import TERMINAL as TERMINAL_TASK_STATUSES
+from sitting import brief, gates, inventory, ownership, payloads
+from sitting import ledger as ledgers
+from sitting import preparation as preparations
+from sitting.gates import CarveoutFacts, Fact, MemberOutcome, Verdict
+from sitting.inventory import (
     Glossary,
     Inventory,
     OpenItem,
@@ -61,9 +56,9 @@ from sitting.inventory import (  # noqa: E402
     key_str,
     parse_key,
 )
-from sitting.ownership import OwnershipFinding, SessionIndex, TaskRows  # noqa: E402
-from sitting.payloads import ApplyPayload  # noqa: E402
-from sitting.preparation import (  # noqa: E402
+from sitting.ownership import OwnershipFinding, SessionIndex, TaskRows
+from sitting.payloads import ApplyPayload
+from sitting.preparation import (
     EscalationClosed,
     GateFacts,
     Manual,
@@ -74,6 +69,9 @@ from sitting.preparation import (  # noqa: E402
     Standing,
     TaskStatusIs,
 )
+from sitting.queue_reads import read_indexed
+
+_REPO_ROOT = Path(__file__).resolve().parents[2]
 
 Bucket = Literal['live', 'standing', 'closeable', 'report_only']
 BUCKETS: tuple[Bucket, ...] = ('live', 'standing', 'closeable', 'report_only')
@@ -208,7 +206,6 @@ def gather_facts(item: OpenItem, sources: Sources, preparation: Preparation | No
         session_terminated=agent.session_terminated,
         pins_recovery=agent.pins_recovery,
         pin_declared_by=item.pin_declared_by,
-        root_cause=item.root_cause,
         do_not_close_companions=_do_not_close_companions(item, sources.inventory.pending),
         sideways=sideways,
         members=members,
@@ -406,12 +403,11 @@ def _load_preparations(path: Path) -> tuple[PreparationStore, Shortfall | None]:
 
 
 def _read_in_queue(found: Inventory, queue_dir: str, esc_id: str) -> Escalation | None:
-    path = found.escalation_index.get(queue_dir, {}).get(esc_id)
-    return inventory.read_escalation(path)[0] if path is not None else None
+    return read_indexed(found.escalation_index.get(queue_dir, {}), esc_id)
 
 
 def _member_chain(item: OpenItem, found: Inventory) -> tuple[tuple[MemberOutcome, ...], Fact]:
-    """Each member located across the archive and read by resolution text, and the gate-6 sideways finding."""
+    """Each member located across the archive and classified by duplicate_of, and the gate-6 sideways finding."""
     if item.kind != 'esc' or item.queue_dir not in found.escalation_index:
         return (), Fact(None, 'not a pending escalation in a scanned queue; the sideways check cannot run')
     outcomes, unreadable = [], []
@@ -419,8 +415,11 @@ def _member_chain(item: OpenItem, found: Inventory) -> tuple[tuple[MemberOutcome
         member = _read_in_queue(found, item.queue_dir, member_id)
         if member is None:
             unreadable.append(member_id)
+            outcomes.append(gates.MemberOutcome(member_id, 'unreadable', 'unknown'))
         else:
-            outcomes.append(MemberOutcome(member_id, member.status, member.resolution or ''))
+            parent = (_read_in_queue(found, item.queue_dir, member.cascade_parent_id)
+                      if member.cascade_parent_id else None)
+            outcomes.append(gates.member_outcome(member, parent))
     twins = sorted(
         other.escalation_id or '' for other in found.items
         if other.kind == 'esc' and other.queue_dir == item.queue_dir and other.key != item.key
@@ -430,8 +429,7 @@ def _member_chain(item: OpenItem, found: Inventory) -> tuple[tuple[MemberOutcome
         return tuple(outcomes), Fact(None, f'members {unreadable} are not readable in {item.queue_dir}')
     if twins:
         return tuple(outcomes), Fact(False, f'pending L2s {twins} share a member; disposition them in this sitting')
-    chain = ', '.join(f'{m.member_id} {m.status} ({gates.classify_member(m.status, m.resolution)})'
-                      for m in outcomes) or 'no members'
+    chain = ', '.join(f'{m.member_id} {m.status} ({m.member_class})' for m in outcomes) or 'no members'
     return tuple(outcomes), Fact(True, f'{chain}; no other pending L2 in {item.queue_dir} shares a member')
 
 
@@ -441,7 +439,7 @@ def _do_not_close_companions(item: OpenItem, pending: Mapping[str, PendingRecord
         return None
     return tuple(
         esc.id for esc in records.by_task.get(item.task_id, ())
-        if esc.id != item.escalation_id and esc.root_cause.startswith(gates.VETO_PIN_PREFIX)
+        if esc.id != item.escalation_id and esc.pin_declared_by
     )
 
 
@@ -453,10 +451,9 @@ def _standing(
         return recorded, 'ledger'
     if prep is not None and prep.standing is not None:
         return prep.standing, 'preparation'
-    if item.pin_declared_by or item.root_cause.startswith(gates.VETO_PIN_PREFIX):
+    if item.pin_declared_by:
         return Standing(
-            'pin', ', '.join(item.pin_declared_by) or item.root_cause, PIN_RELEASE,
-            f'pin_declared_by={list(item.pin_declared_by)} root_cause={item.root_cause!r}',
+            'pin', ', '.join(item.pin_declared_by), PIN_RELEASE, f'pin_declared_by={list(item.pin_declared_by)}',
         ), 'pin'
     if finding.owned:
         owner = finding.owners[0]
@@ -473,7 +470,7 @@ def _bucket(standing: Standing | None, verdict: Verdict, facts: CarveoutFacts) -
         return 'standing'
     if verdict.disposition == 'closeable':
         return 'closeable'
-    ruled_member = any(gates.classify_member(m.status, m.resolution) == 'ruled' for m in facts.members)
+    ruled_member = any(m.member_class == 'ruled' for m in facts.members)
     return 'report_only' if facts.ruling.held is True or ruled_member else 'live'
 
 

@@ -630,7 +630,7 @@ class TestManifestScriptCoherence:
         assert delivered_check['timeout_secs'] > 0
 
     def test_grep_only_fields_are_absent(self, delivered_check):
-        """`_check_kind_conditional_fields` FORBIDS these for kind: script."""
+        """`check_kind_conditional_fields` FORBIDS these for kind: script."""
         assert not delivered_check.get('pattern')
         assert not delivered_check.get('expect')
         assert not delivered_check.get('paths')

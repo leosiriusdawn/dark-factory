@@ -16,6 +16,7 @@ from typing import cast
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from _escalation_events import deliver
 from _orch_helpers import wire_scheduler_liveness_mock
 from escalation.models import Escalation
 from escalation.queue import EscalationQueue
@@ -394,7 +395,7 @@ class TestEventAtDispatchOrphanFlipSuppression:
         )
 
         harness._loop = asyncio.get_running_loop()
-        harness._on_escalation_resolved(esc)
+        deliver(harness, esc)
         await asyncio.gather(*list(harness._background_tasks))
 
         # The registered event means Fix #1a sees task_id in _escalation_events

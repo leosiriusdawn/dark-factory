@@ -21,9 +21,10 @@ from unittest.mock import AsyncMock, patch
 
 import pytest
 from _eval_probe_fixture import a_wins_assessment, eval_result, fixture_task
-from _eval_refusal import answered, refused_agent_result
+from _eval_refusal import answered, refused_agent_result, server_refused_agent_result
 from _orch_helpers import build_usage_gate
-from shared.cli_invoke import AgentResult, apply_spawn_env
+from shared.claude_argv import apply_spawn_env
+from shared.cli_result import AgentResult
 from shared.config_models import AccountConfig
 
 from orchestrator.config import OrchestratorConfig
@@ -136,14 +137,14 @@ async def test_gated_measured_call_declares_the_identity_on_every_attempt() -> N
 # ---------------------------------------------------------------------------
 
 async def _pairwise_judge(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> list[dict[str, Any]]:
-    invoke, calls = _recording_invoke(refused_agent_result())
+    invoke, calls = _recording_invoke(server_refused_agent_result())
     monkeypatch.setattr('orchestrator.evals.judge.invoke_agent', invoke)
     await run_judge({'diff': '+a', 'config_name': 'A'}, {'diff': '+b', 'config_name': 'B'}, fixture_task())
     return calls
 
 
 async def _plan_judge(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> list[dict[str, Any]]:
-    invoke, calls = _recording_invoke(refused_agent_result())
+    invoke, calls = _recording_invoke(server_refused_agent_result())
     monkeypatch.setattr('orchestrator.evals.judge.invoke_agent', invoke)
     plan = {'steps': [{'id': 'step-1', 'type': 'test', 'description': 'write the test'}]}
     await judge_plan_quality(plan, '+landed', fixture_task())
@@ -158,7 +159,7 @@ async def _compare_models_calls(
     The assessment must measure, because only a measured assessment reaches
     the synthesizer.
     """
-    invoke, calls = _recording_invoke(answered(a_wins_assessment()), refused_agent_result())
+    invoke, calls = _recording_invoke(answered(a_wins_assessment()), server_refused_agent_result())
     monkeypatch.setattr('orchestrator.evals.compare.invoke_agent', invoke)
     monkeypatch.setattr('orchestrator.evals.compare.get_diff', AsyncMock(return_value='+x'))
     task = fixture_task()

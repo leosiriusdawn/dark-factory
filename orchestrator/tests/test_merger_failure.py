@@ -5,7 +5,8 @@ Pinned on real ``AgentResult`` values through the module's public API only.
 
 from __future__ import annotations
 
-from shared.cli_invoke import AgentFailureKind, AgentResult, classify_agent_failure
+from shared.agent_failure import AgentFailureKind, classify_agent_failure
+from shared.cli_result import AgentResult
 
 from orchestrator.merger_failure import (
     CHECK_MERGE_STATUS_BEFORE_RETRY,

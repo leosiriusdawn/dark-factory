@@ -24,18 +24,23 @@ from _review_payloads import blocking_review, pass_review
 from escalation.disposition import ReviewerDisposition
 from shared import safe_io
 from shared.defects import IssueKind, IssueKindFlag, RulingSubject
+from shared.session_trigger import SessionCause, TriggerKind
 
 from orchestrator.artifacts import (
     LANE_SYMLINKED_ARTIFACTS,
     PLAN_BASE_COMMIT_KEY,
     PLAN_SCHEMA_VERSION,
     PLAN_TASK_TEXT_FP_KEY,
+    AgentAuthored,
+    Amendment,
     ArtifactWriteError,
+    ImplementerIteration,
     LanePlanFault,
     LanePlanFaultKind,
     LanePlanOccupant,
     PlanConfirmation,
     PlanMutexNotHeld,
+    PlanNotConfirmed,
     PlanState,
     ReviewAggregation,
     ReviewsRootMissing,
@@ -43,8 +48,7 @@ from orchestrator.artifacts import (
     ZeroOutputEvidencePhase,
     _normalize_plan,
     format_issue_section,
-    iteration_entry_written_by_orchestrator,
-    plan_task_text_fp,
+    meta_root_for_worktree,
     recorded_reviewer_fingerprint,
     verdict_minted_under,
 )
@@ -309,40 +313,32 @@ class TestMarkStepCommitted:
 
 class TestIterationLog:
     def test_append_and_read(self, artifacts: TaskArtifacts):
-        artifacts.append_iteration_log({
-            'iteration': 1,
-            'agent': 'implementer',
-            'steps_completed': ['step-1'],
-            'summary': 'First iteration',
-        })
-        artifacts.append_iteration_log({
-            'iteration': 2,
-            'agent': 'implementer',
-            'steps_completed': ['step-2'],
-            'summary': 'Second iteration',
-        })
+        artifacts.append_iteration_entry(ImplementerIteration(
+            iteration=1, steps_completed=('step-1',), summary='First iteration',
+        ))
+        artifacts.append_iteration_entry(ImplementerIteration(
+            iteration=2, steps_completed=('step-2',), summary='Second iteration',
+        ))
 
-        log, corrupted = artifacts.read_iteration_log()
-        assert len(log) == 2
+        log, corrupted = artifacts.read_iteration_entries()
         assert corrupted == []
-        assert log[0]['iteration'] == 1
-        assert log[1]['iteration'] == 2
-        assert 'timestamp' in log[0]
+        assert [type(e) for e in log] == [ImplementerIteration, ImplementerIteration]
+        assert [e.iteration for e in log if isinstance(e, ImplementerIteration)] == [1, 2]
+        assert all(isinstance(e, ImplementerIteration) and e.timestamp for e in log)
 
     def test_read_skips_corrupted_lines(self, artifacts: TaskArtifacts):
         """Good/bad/good lines → 2 entries, 1 corrupted."""
         log_path = artifacts.artifact_path('iterations.jsonl')
         lines = [
-            json.dumps({'iteration': 1, 'agent': 'implementer', 'summary': 'ok'}),
+            json.dumps({'iteration': 1, 'agent': 'implementer', 'summary': 'ok', 'source': 'orchestrator'}),
             r'{"iteration": 2, "summary": "has bad escape \!"}',
-            json.dumps({'iteration': 3, 'agent': 'implementer', 'summary': 'also ok'}),
+            json.dumps({'iteration': 3, 'agent': 'implementer', 'summary': 'also ok', 'source': 'orchestrator'}),
         ]
         log_path.write_text('\n'.join(lines) + '\n')
 
-        entries, corrupted = artifacts.read_iteration_log()
+        entries, corrupted = artifacts.read_iteration_entries()
+        assert [e.iteration for e in entries if isinstance(e, ImplementerIteration)] == [1, 3]
         assert len(entries) == 2
-        assert entries[0]['iteration'] == 1
-        assert entries[1]['iteration'] == 3
         assert len(corrupted) == 1
         assert r'\!' in corrupted[0]
 
@@ -356,7 +352,7 @@ class TestIterationLog:
         ]
         log_path.write_text('\n'.join(bad_lines) + '\n')
 
-        entries, corrupted = artifacts.read_iteration_log()
+        entries, corrupted = artifacts.read_iteration_entries()
         assert entries == []
         assert len(corrupted) == 3
 
@@ -367,16 +363,14 @@ class TestIterationLog:
         Layer B (task 2372): called on re-dispatch onto a new fork point so a
         prior dispatch's entries never masquerade as current-branch evidence.
         """
-        artifacts.append_iteration_log({
-            'iteration': 1, 'agent': 'implementer', 'summary': 'stale',
-        })
+        artifacts.append_iteration_entry(ImplementerIteration(iteration=1, summary='stale'))
         log_path = artifacts.artifact_path('iterations.jsonl')
         assert log_path.exists()
 
         artifacts.clear_iteration_log()
 
         assert not log_path.exists()
-        assert artifacts.read_iteration_log() == ([], [])
+        assert artifacts.read_iteration_entries() == ([], [])
 
     def test_clear_iteration_log_missing_ok(self, artifacts: TaskArtifacts):
         """clear_iteration_log() on a never-written log must not raise."""
@@ -385,7 +379,7 @@ class TestIterationLog:
 
         artifacts.clear_iteration_log()  # must not raise
 
-        assert artifacts.read_iteration_log() == ([], [])
+        assert artifacts.read_iteration_entries() == ([], [])
 
 
 _AGENT_AUTHORED_SHAPES = [
@@ -435,51 +429,59 @@ _AGENT_AUTHORED_SHAPES = [
 
 
 class TestIterationLogProvenance:
-    """Only entries written through append_iteration_log count as orchestrator-written.
+    """Only entries written through append_iteration_entry parse as orchestrator kinds.
 
     Agents also append to iterations.jsonl by hand from their own shell
-    (task 5726); those lines must never pass the provenance predicate.
+    (task 5726); those lines must always parse as ``AgentAuthored``.
     """
 
-    def test_entry_without_source_is_stamped_orchestrator(self, artifacts: TaskArtifacts):
-        artifacts.append_iteration_log({'agent': 'implementer', 'steps_completed': ['step-1']})
+    def _disk_line(self, artifacts: TaskArtifacts) -> dict:
+        (line,) = artifacts.artifact_path('iterations.jsonl').read_text().splitlines()
+        return json.loads(line)
 
-        (entry,), _ = artifacts.read_iteration_log()
-        assert entry['source'] == 'orchestrator'
-        assert iteration_entry_written_by_orchestrator(entry) is True
+    def test_orchestrator_kind_is_written_with_the_orchestrator_source(
+        self, artifacts: TaskArtifacts,
+    ):
+        artifacts.append_iteration_entry(ImplementerIteration(
+            iteration=1, steps_completed=('step-1',), summary='s',
+        ))
 
-    def test_amendment_source_is_preserved(self, artifacts: TaskArtifacts):
-        artifacts.append_iteration_log({
-            'agent': 'implementer', 'steps_completed': ['step-1'], 'source': 'amendment',
-        })
+        assert self._disk_line(artifacts)['source'] == 'orchestrator'
+        (entry,), _ = artifacts.read_iteration_entries()
+        assert isinstance(entry, ImplementerIteration)
 
-        (entry,), _ = artifacts.read_iteration_log()
-        assert entry['source'] == 'amendment'
-        assert iteration_entry_written_by_orchestrator(entry) is True
+    def test_amendment_is_written_with_the_amendment_source(self, artifacts: TaskArtifacts):
+        artifacts.append_iteration_entry(Amendment(
+            iteration=1, amendment_round=1, findings='suggestions',
+            suggestions_count=2, committed=True, summary='s',
+        ))
 
-    def test_unknown_source_is_refused_before_writing(self, artifacts: TaskArtifacts):
-        with pytest.raises(ValueError, match='iteration-log source') as exc_info:
-            artifacts.append_iteration_log({'agent': 'implementer', 'source': 'agent'})
-
-        message = str(exc_info.value)
-        assert "'agent'" in message
-        assert 'orchestrator' in message
-        assert 'amendment' in message
-        assert artifacts.read_iteration_log() == ([], [])
+        assert self._disk_line(artifacts)['source'] == 'amendment'
+        (entry,), _ = artifacts.read_iteration_entries()
+        assert isinstance(entry, Amendment)
 
     @pytest.mark.parametrize('agent_entry', _AGENT_AUTHORED_SHAPES)
-    def test_hand_appended_agent_entries_are_not_orchestrator_written(
+    def test_hand_appended_agent_entries_parse_as_agent_authored(
         self, artifacts: TaskArtifacts, agent_entry: dict,
     ):
         with open(artifacts.artifact_path('iterations.jsonl'), 'a') as log:
             log.write(json.dumps(agent_entry) + '\n')
 
-        (entry,), _ = artifacts.read_iteration_log()
-        assert iteration_entry_written_by_orchestrator(entry) is False
+        (entry,), _ = artifacts.read_iteration_entries()
+        assert isinstance(entry, AgentAuthored)
+        assert entry.raw == agent_entry
+        assert entry.is_work is False
 
     @pytest.mark.parametrize('value', ['orchestrator', ['orchestrator'], None])
-    def test_predicate_is_total_over_non_dict_values(self, value: object):
-        assert iteration_entry_written_by_orchestrator(value) is False
+    def test_non_object_lines_parse_as_agent_authored(
+        self, artifacts: TaskArtifacts, value: object,
+    ):
+        with open(artifacts.artifact_path('iterations.jsonl'), 'a') as log:
+            log.write(json.dumps(value) + '\n')
+
+        (entry,), _ = artifacts.read_iteration_entries()
+        assert isinstance(entry, AgentAuthored)
+        assert entry.raw == value
 
 
 VALID_PLAN_WITH_STEPS = {
@@ -510,19 +512,16 @@ class TestPlanProvenance:
         assert updated['_session_id'] == 'session-abc123'
         assert '_created_at' in updated
 
-    def test_stamping_an_unconfirmed_plan_confirms_it_injected_and_warns(
-        self, artifacts: TaskArtifacts, caplog: pytest.LogCaptureFixture,
-    ):
+    def test_stamping_an_unconfirmed_plan_raises_and_leaves_plan_json_unchanged(self, artifacts: TaskArtifacts):
         artifacts.write_plan(dict(VALID_PLAN_WITH_STEPS))
-        with caplog.at_level('WARNING', logger='orchestrator.artifacts'):
+        path = artifacts.artifact_path('plan.json')
+        before = path.read_bytes()
+        assert read_model(artifacts).state is PlanState.PARTIAL
+        with pytest.raises(PlanNotConfirmed) as excinfo:
             artifacts.stamp_plan_provenance('session-abc123')
-        plan = read_model(artifacts)
-        assert plan.state is PlanState.STAMPED
-        assert plan.lifecycle.confirmation is PlanConfirmation.INJECTED
-        assert artifacts.read_plan()['_confirmed_by'] == 'injected'
-        (warning,) = _artifacts_warnings(caplog)
-        assert 'task-1' in warning
-        assert 'partial' in warning
+        assert 'task-1' in str(excinfo.value)
+        assert 'partial' in str(excinfo.value)
+        assert path.read_bytes() == before
 
     def test_stamping_a_confirmed_plan_keeps_its_confirmation_silently_and_returns_the_plan(
         self, artifacts: TaskArtifacts, caplog: pytest.LogCaptureFixture,
@@ -596,14 +595,34 @@ class TestPlanProvenance:
         artifacts.stamp_plan_provenance('session-abc123')
         assert PLAN_TASK_TEXT_FP_KEY not in artifacts.read_plan()
 
-    def test_plan_task_text_fp_reads_a_stamped_fingerprint(self):
-        assert plan_task_text_fp({PLAN_TASK_TEXT_FP_KEY: 'tfp:x'}) == 'tfp:x'
+    def test_confirm_injected_plan_confirms_a_partial_plan_injected(self, artifacts: TaskArtifacts):
+        artifacts.write_plan(dict(VALID_PLAN_WITH_STEPS))
+        confirmed = artifacts.confirm_injected_plan()
+        on_disk = artifacts.read_plan()
+        assert on_disk['_confirmed_by'] == 'injected'
+        assert isinstance(on_disk['_finalized_at'], str) and on_disk['_finalized_at']
+        assert confirmed.state is PlanState.CONFIRMED
+        assert confirmed.lifecycle.confirmation is PlanConfirmation.INJECTED
+        assert confirmed == read_model(artifacts)
 
-    @pytest.mark.parametrize('plan', [
-        {}, {PLAN_TASK_TEXT_FP_KEY: ''}, {PLAN_TASK_TEXT_FP_KEY: None}, {PLAN_TASK_TEXT_FP_KEY: 7},
-    ], ids=['absent', 'empty', 'none', 'int'])
-    def test_plan_task_text_fp_is_none_for_an_absent_or_malformed_stamp(self, plan: dict):
-        assert plan_task_text_fp(plan) is None
+    def test_confirm_injected_plan_leaves_an_architect_confirmed_plan_byte_for_byte(
+        self, artifacts: TaskArtifacts,
+    ):
+        artifacts.write_plan({**CONFIRMED_PLAN_WITH_STEPS, '_confirmed_by': 'architect'})
+        before = artifacts.artifact_path('plan.json').read_bytes()
+        confirmed = artifacts.confirm_injected_plan()
+        assert artifacts.artifact_path('plan.json').read_bytes() == before
+        assert confirmed.lifecycle.confirmation is PlanConfirmation.ARCHITECT
+        assert confirmed.state is PlanState.CONFIRMED
+
+    @pytest.mark.parametrize('plan', [None, {'task_id': 'task-1', 'steps': []}], ids=['no-plan', 'stepless'])
+    def test_confirm_injected_plan_refuses_a_missing_or_stepless_plan(
+        self, artifacts: TaskArtifacts, plan: dict | None,
+    ):
+        if plan is not None:
+            artifacts.write_plan(plan)
+        with pytest.raises(ValueError, match='steps'):
+            artifacts.confirm_injected_plan()
 
     def test_validate_plan_owner_true_for_matching_session(self, artifacts: TaskArtifacts):
         artifacts.write_plan(dict(CONFIRMED_PLAN_WITH_STEPS))
@@ -967,7 +986,7 @@ class TestAgentSession:
         # v2 fields exposed as attributes.
         assert data.task_id == 't-42'
         assert data.resume_count == 0
-        assert data.schema_version == 2
+        assert data.schema_version == 3
 
     def test_read_returns_none_when_missing(self, artifacts: TaskArtifacts):
         assert artifacts.read_agent_session() is None
@@ -992,16 +1011,16 @@ class TestAgentSession:
         data = artifacts.read_agent_session()
         assert data is not None
         assert data.resume_count == 3
-        assert data.schema_version == 2
+        assert data.schema_version == 3
 
-    def test_write_emits_v2_on_disk(self, artifacts: TaskArtifacts):
-        """The on-disk JSON always carries schema_version:2 and the two new
-        keys — the delivered-check contract shape for this task."""
+    def test_write_emits_the_current_version_on_disk(self, artifacts: TaskArtifacts):
+        """The on-disk JSON always carries the current schema_version (3 since
+        task 12339 added the trigger) and the two v2 keys."""
         artifacts.write_agent_session(
             'sess-d', 'architect', 'now', task_id='t-9', resume_count=1,
         )
         raw = json.loads(artifacts.artifact_path('agent_session.json').read_text())
-        assert raw['schema_version'] == 2
+        assert raw['schema_version'] == 3
         assert 'task_id' in raw
         assert 'resume_count' in raw
 
@@ -1282,6 +1301,12 @@ class TestJsonSidecarReadersFailSafe:
                 lambda ta: ta.read_agent_session(),
                 None,
                 id='agent_session',
+            ),
+            pytest.param(
+                'session_cause.json',
+                lambda ta: ta.read_session_cause(),
+                None,
+                id='session_cause',
             ),
             pytest.param(
                 'reconcile_state.json',
@@ -2341,6 +2366,13 @@ class TestMetaRootDerivation:
             Path('/other/base/.task-meta/task-42')
         )
 
+    def test_meta_root_for_worktree_is_the_sibling_task_meta_root(self):
+        worktree = Path('/repo/.worktrees/9175')
+        root = meta_root_for_worktree(worktree)
+        assert root == TaskArtifacts.meta_root_for(worktree.parent, worktree.name)
+        assert root == Path('/repo/.worktrees/.task-meta/9175')
+        assert root != worktree / '.task'
+
 
 class TestTaskRootFor:
     """`task_root_for` owns the task-lifetime `.task-meta/task-<id>` shape
@@ -2602,7 +2634,7 @@ class TestReadReviewsMergesLegacyAndNew:
         """A corrupt reviewer JSON file under the new path is NOT silently
         tolerated — a malformed review aborts read_reviews (and therefore
         aggregate_reviews) instead of being skipped. Unlike
-        read_iteration_log (which tolerates corrupted *lines*), read_reviews
+        read_iteration_entries (which tolerates corrupted *lines*), read_reviews
         has no per-file error handling.
         """
         worktree.mkdir()
@@ -2875,7 +2907,7 @@ class TestDefectPlanRepairsCounter:
 
 _LANE_ARTIFACT_WRITERS: dict[str, Callable[[TaskArtifacts], None]] = {
     'plan.json': lambda a: a.write_plan({'steps': [{'id': 'step-1', 'status': 'pending', 'commit': None}]}),
-    'iterations.jsonl': lambda a: a.append_iteration_log({'iteration': 1}),
+    'iterations.jsonl': lambda a: a.append_iteration_entry(ImplementerIteration(iteration=1, summary='s')),
 }
 """Plants each `LANE_SYMLINKED_ARTIFACTS` name through its public writer."""
 
@@ -3018,7 +3050,7 @@ _LANE_ARTIFACT_NAMES = (
 )
 _TASK_ARTIFACT_NAMES = (
     'plan.json', 'plan.lock', 'iterations.jsonl', 'reviews', 'verdicts',
-    'review_state.json', 'reconcile_state.json',
+    'review_state.json', 'reconcile_state.json', 'session_cause.json',
 )
 _PLAN = {'steps': [{'id': 'step-1', 'status': 'pending', 'commit': None}]}
 _VERDICT = {
@@ -3058,7 +3090,7 @@ def _names(root: Path) -> set[str]:
 def _write_every_task_artifact(arts: TaskArtifacts) -> None:
     arts.write_plan(copy.deepcopy(_PLAN))
     arts.lock_plan('42-abc')
-    arts.append_iteration_log({'iteration': 1})
+    arts.append_iteration_entry(ImplementerIteration(iteration=1, summary='s'))
     arts.write_review('r', {'verdict': 'PASS', 'issues': []})
     arts.write_verdict('judge', _VERDICT)
     arts.set_review_counters(amendment_rounds_total=1)
@@ -3092,7 +3124,7 @@ class TestDualRootRouting(_DualRootLayout):
     @pytest.mark.parametrize(('write', 'relpath'), [
         (lambda a: a.write_plan(copy.deepcopy(_PLAN)), 'plan.json'),
         (lambda a: a.lock_plan('42-abc'), 'plan.lock'),
-        (lambda a: a.append_iteration_log({'iteration': 1}), 'iterations.jsonl'),
+        (lambda a: a.append_iteration_entry(ImplementerIteration(iteration=1, summary='s')), 'iterations.jsonl'),
         (lambda a: a.write_review('r', {'verdict': 'PASS'}), 'reviews/r.json'),
         (lambda a: a.write_verdict('judge', _VERDICT), 'verdicts/judge.json'),
         (lambda a: a.set_review_counters(review_cycles_total=2), 'review_state.json'),
@@ -3214,10 +3246,10 @@ class TestDualRootRouting(_DualRootLayout):
         with open(lane_log, 'a') as f:
             f.write(json.dumps({'iteration': 0, 'source': 'agent'}) + '\n')
         assert task_log.is_file()
-        entries, _ = arts.read_iteration_log()
-        assert entries == [{'iteration': 0, 'source': 'agent'}]
+        entries, _ = arts.read_iteration_entries()
+        assert entries == [AgentAuthored(raw={'iteration': 0, 'source': 'agent'})]
 
-        arts.append_iteration_log({'iteration': 1})
+        arts.append_iteration_entry(ImplementerIteration(iteration=1, summary='s'))
         assert [json.loads(line)['iteration'] for line in lane_log.read_text().splitlines()] == [0, 1]
 
         arts.clear_iteration_log()
@@ -4139,3 +4171,32 @@ class TestWriteJsonDelegatesToSharedSafeIo:
         assert [c['kwargs'].get('fsync') for c in calls] == [True]
         assert calls[0]['path'] == artifacts.artifact_path('verdicts') / 'judge.json'
         assert artifacts.read_verdict('judge') is not None
+
+
+class TestSessionCause:
+    """The task's pass cause, persisted in the task root (task 12339)."""
+
+    def test_an_absent_file_reads_none(self, artifacts: TaskArtifacts):
+        assert artifacts.read_session_cause() is None
+
+    def test_a_written_cause_reads_back(self, artifacts: TaskArtifacts):
+        cause = SessionCause(TriggerKind.REVIEW_ISSUES, review_cycle=2, event_id=17)
+
+        artifacts.write_session_cause(cause)
+
+        assert artifacts.read_session_cause() == cause
+
+    def test_a_cause_breaking_its_kinds_rule_reads_none_with_a_warning(
+        self, artifacts: TaskArtifacts, caplog,
+    ):
+        artifacts.artifact_path('session_cause.json').write_text(
+            json.dumps({'kind': 'review_issues', 'review_cycle': 0}),
+        )
+
+        with caplog.at_level('WARNING'):
+            assert artifacts.read_session_cause() is None
+
+        assert any(
+            'session_cause.json' in r.getMessage() and 'review_cycle' in r.getMessage()
+            for r in caplog.records if r.levelname == 'WARNING'
+        )

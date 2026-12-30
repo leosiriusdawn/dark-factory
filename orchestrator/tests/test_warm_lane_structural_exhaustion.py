@@ -237,7 +237,7 @@ def _exhausting_git_ops(wl_git_repo: Path, threshold: int):
 
 
 class TestConsecutiveExhaustedCounter:
-    """GitOps ``_consecutive_exhausted`` counter + ``_on_structural_exhaustion``
+    """GitOps ``_exhaustion_streak`` counter + ``_on_structural_exhaustion``
     callback mechanics (task 2988, PRD ε pole-2).
     """
 
@@ -258,7 +258,7 @@ class TestConsecutiveExhaustedCounter:
         for i in range(1, threshold):  # 1 .. threshold-1
             result = asyncio.run(git_ops.acquire_warm_lane(f'A{i}', 'HEAD'))
             assert result is WarmLaneUnavailable.EXHAUSTED
-            assert git_ops._consecutive_exhausted == i, (
+            assert git_ops._exhaustion_streak.value(None) == i, (
                 f'counter must increment on each EXHAUSTED (i={i})'
             )
             assert fires == [], 'callback must NOT fire below the threshold'
@@ -280,7 +280,7 @@ class TestConsecutiveExhaustedCounter:
             result = asyncio.run(git_ops.acquire_warm_lane(f'A{i}', 'HEAD'))
             assert result is WarmLaneUnavailable.EXHAUSTED
 
-        assert git_ops._consecutive_exhausted == threshold
+        assert git_ops._exhaustion_streak.value(None) == threshold
         assert len(fires) == 1, (
             f'callback must fire exactly once at the threshold, got {len(fires)}'
         )
@@ -322,7 +322,7 @@ class TestConsecutiveExhaustedCounter:
             threshold + 2 * _STRUCTURAL_EXHAUSTION_L2_REFIRE_EVERY,
         ], f'callback must be rate-limited past threshold, got fires={fires}'
         assert len(fires) < n, 'must NOT fire on every trip past the threshold'
-        assert git_ops._consecutive_exhausted == n
+        assert git_ops._exhaustion_streak.value(None) == n
 
     def test_fresh_acquire_resets_counter(self, wl_git_repo: Path):
         """A successful FRESH acquire (acquire_for returns ``(lane, reused=False)``)
@@ -337,7 +337,7 @@ class TestConsecutiveExhaustedCounter:
         # Build the counter up via forced exhaustion (stays below threshold).
         for i in range(2):
             asyncio.run(git_ops.acquire_warm_lane(f'A{i}', 'HEAD'))
-        assert git_ops._consecutive_exhausted == 2
+        assert git_ops._exhaustion_streak.value(None) == 2
 
         # A genuinely fresh allocation resets the counter.
         lane = wl_git_repo / '.worktrees' / '_lane-reset'
@@ -345,9 +345,41 @@ class TestConsecutiveExhaustedCounter:
             return_value=(lane, False)
         )
         asyncio.run(git_ops.acquire_warm_lane('B', 'HEAD'))
-        assert git_ops._consecutive_exhausted == 0, (
+        assert git_ops._exhaustion_streak.value(None) == 0, (
             'a successful fresh acquire must reset the consecutive-EXHAUSTED counter'
         )
+
+    def test_fires_at_threshold_then_every_refire_and_rearms_after_a_fresh_allocation(
+        self, wl_git_repo: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        """One exhaustion run fires at the crossing and every
+        ``_STRUCTURAL_EXHAUSTION_L2_REFIRE_EVERY``-th trip after it, never in
+        between; a fresh allocation ends the run, so the next run fires again
+        at exactly the threshold."""
+        from orchestrator.git_ops import _STRUCTURAL_EXHAUSTION_L2_REFIRE_EVERY as REFIRE
+
+        threshold = 3
+        git_ops = _exhausting_git_ops(wl_git_repo, threshold)
+        fires: list[int] = []
+        git_ops._on_structural_exhaustion = lambda count, census: fires.append(count)
+        census = _census()
+
+        for _ in range(threshold + REFIRE + 1):
+            git_ops._note_structural_exhaustion(census)
+        assert fires == [threshold, threshold + REFIRE]
+
+        lane = wl_git_repo / '.worktrees' / '_lane-rearm'
+        monkeypatch.setattr(
+            git_ops.warm_lane_pool, 'acquire_for', AsyncMock(return_value=(lane, False))
+        )
+        asyncio.run(git_ops.acquire_warm_lane('B', 'HEAD'))
+        fires.clear()
+
+        for _ in range(threshold - 1):
+            git_ops._note_structural_exhaustion(census)
+        assert fires == [], 'the fresh allocation must have ended the run'
+        git_ops._note_structural_exhaustion(census)
+        assert fires == [threshold]
 
 
 # ---------------------------------------------------------------------------
@@ -603,4 +635,4 @@ class TestStructuralExhaustionEndToEnd:
             return_value=(lane, False)
         )
         asyncio.run(git_ops.acquire_warm_lane('B', 'HEAD'))
-        assert git_ops._consecutive_exhausted == 0
+        assert git_ops._exhaustion_streak.value(None) == 0

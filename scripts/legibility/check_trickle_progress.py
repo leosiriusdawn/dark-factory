@@ -66,11 +66,12 @@ from pathlib import Path
 # The deterministic runner (`deterministic_runner._default_run_script` ->
 # `asyncio.create_subprocess_exec(script, *args)`) and check_trickle_health
 # EXEC this file directly: no `uv run` wrapper, no project venv, no package
-# context. So it binds scripts/ itself and reaches its siblings by the one
-# package spelling, `legibility.<mod>`, which a namespace package resolves
-# even under `python3 -I -S`.
+# context. So it binds scripts/ itself, then this checkout's members through
+# the stdlib-only _checkout, and reaches its siblings by the one package
+# spelling, `legibility.<mod>`, which a namespace package resolves even under
+# `python3 -I -S`.
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-
+import _checkout as _checkout
 from legibility import state_docs, trickle_state
 
 USAGE = (
@@ -172,6 +173,7 @@ def _judge(
         f'consecutive_failed_runs={state.consecutive_failed_runs} '
         f'(threshold {limits.max_failed_runs}), '
         f'consecutive_deferred_runs={state.consecutive_deferred_runs}, '
+        f'{_deferral_fact(state)}, '
         f'{_retry_backlog_fact(state)}, '
         f'last_productive_at={trickle_state.isoformat_or_none(state.last_productive_at)}, '
         f'{_escalation_fact(state)}.'
@@ -240,9 +242,10 @@ def _past_recovery_verdict(
         f'the DEFERRED reason, and for a failed run its error. `no pool '
         f'accounts resolved` is a config fault that never clears on its own '
         f"(check the unit's EnvironmentFile), and accounts named there with "
-        f'credentials rejected need operator action; only an all-capped pool '
-        f'is weather. '
+        f'credentials rejected need operator action; only an all-capped pool, '
+        f'or a reserve refusal with its release still ahead, is weather. '
         f'consecutive_barren_runs={state.consecutive_barren_runs}, '
+        f'{_deferral_fact(state)}, '
         f'{_retry_backlog_fact(state)}, '
         f'last_productive_at={trickle_state.isoformat_or_none(state.last_productive_at)}. '
         f'{_escalation_fact(state)}. State file: {path}'
@@ -318,6 +321,13 @@ def _retry_backlog_fact(state: trickle_state.TrickleState) -> str:
         f'{min(state.retry_backlog).isoformat()}, window '
         f'{trickle_state.RETRY_MAX_AGE_DAYS} days)'
     )
+
+
+def _deferral_fact(state: trickle_state.TrickleState) -> str:
+    """The release the pool promised the standing deferral streak, which the
+    nightly does not escalate before it passes (task 14287); ``None`` when
+    no promise stands."""
+    return f'deferral_release_at={trickle_state.isoformat_or_none(state.deferral_release_at)}'
 
 
 def _escalation_fact(state: trickle_state.TrickleState) -> str:

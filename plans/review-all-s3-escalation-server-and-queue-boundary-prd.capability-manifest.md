@@ -96,7 +96,7 @@ probe's deletion is a substrate row produced by 4833.
 | The models module already holds the sentinel prefixes the constants join | `escalation/src/escalation/models.py::HARNESS_SENTINEL_ROLE_PREFIXES` (task 5224); substrate | PASS |
 | The supervisor's header injection point exists | `orchestrator/src/orchestrator/mcp_lifecycle.py::mcp_config_json(escalation_headers=)`; substrate | PASS |
 | fastmcp lower-cases inbound header names | fastmcp 3.2.2 `fastmcp/server/dependencies.py::get_http_headers` (`name.lower()`); substrate | PASS |
-| One home, one reader | produced by κ — `IDENTITY_HEADER` and `def read_caller_headers` present in `models.py`; `_IDENTITY_HEADER` absent from `escalation/src/`; `_WATCHER_ESCALATION_HEADERS` absent from `orchestrator/src`; `_WATCHER_AUTO_IDENTITY = ` absent from `authority.py`; `IDENTITY_HEADER = ` absent from `scripts/sitting/` | PASS (κ delivers) |
+| One home, one reader | produced by κ — `IDENTITY_HEADER` and `def parse_caller_identity` (S2's successor to `read_caller_headers`) present in `models.py`; `_IDENTITY_HEADER` absent from `escalation/src/`; `_WATCHER_ESCALATION_HEADERS` absent from `orchestrator/src`; `_WATCHER_AUTO_IDENTITY = ` absent from `authority.py`; `IDENTITY_HEADER = ` absent from `scripts/sitting/` | PASS (κ delivers) |
 
 ## ε1 — merge read/cancel/relane tools from `orchestrator/mcp/merge_tools.py`; three modules move; filing port
 

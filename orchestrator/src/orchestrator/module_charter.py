@@ -8,13 +8,17 @@ that composes the ``shared.locking`` primitives (``directory_locks``,
 every ``scheduler.py`` / ``harness.py`` call site needs:
 
 - ``derive_modules``: files -> depth-coarsened module lock keys (READ path).
-- ``sanitize_files_for_persist``: files -> file-level-only files (WRITE path).
+- ``contested_paths``: refusing lock keys -> the file paths they contest
+  (the conflict READ path).
 
-``scheduler.py`` (``_get_modules``, the blast-radius cache write,
-``_persist_files_metadata``) routes through this module instead of
-re-implementing the strip -> coarsen pipeline inline (the pre-task-2122
-state had 4+ divergent copies of this logic across scheduler.py and the
-since-retired harness module tagger).
+The WRITE path has nothing to compose, so it has no operation here: every
+``metadata.files`` writer calls ``shared.locking.strip_directory_locks``
+directly, the one sanctioned sanitizer (PRD review-all-s10 D5).
+
+``scheduler.py`` (``_get_modules``, the blast-radius cache write) routes
+through this module instead of re-implementing the strip -> coarsen
+pipeline inline (the pre-task-2122 state had 4+ divergent copies of this
+logic across scheduler.py and the since-retired harness module tagger).
 
 ``workflow.py``'s plan-scoped / train-scoped module lock derivations
 (``_union_train_scope``, ``_reconcile_scope_locks``, and the plan-file
@@ -28,20 +32,23 @@ scope-grant conflict diagnostic (which builds the ``block_detail``'s
 real conflict detection in ``_reconcile_scope_locks``.  The only remaining
 raw ``files_to_modules`` uses in ``workflow.py`` are ``_check_scope_invariant``'s
 task-2505 divergence tripwire, whose plan side is already α-stripped via
-``sanitize_files_for_persist`` and whose metadata side reads Contract-1
+``strip_directory_locks`` and whose metadata side reads Contract-1
 file-level ``metadata.files`` — deliberately left as-is.
 """
 
 from __future__ import annotations
 
 import logging
+from collections.abc import Iterable
 
 from shared.locking import directory_locks, files_to_modules, strip_directory_locks
+
+from orchestrator.pin_reservation import Blocker
 
 logger = logging.getLogger(__name__)
 
 
-def derive_modules(files: list, depth: int, *, task_id: str = '') -> list[str]:
+def derive_modules(files: list[str] | tuple[str, ...], depth: int, *, task_id: str = '') -> list[str]:
     """Derive depth-coarsened module lock keys from *files*.
 
     α strip: remove entries the α predicate (``shared.locking.is_file_path``)
@@ -76,14 +83,23 @@ def derive_modules(files: list, depth: int, *, task_id: str = '') -> list[str]:
     return files_to_modules(strip_directory_locks(files), depth)
 
 
-def sanitize_files_for_persist(files: list) -> list[str]:
-    """Return only the file-level entries from *files*, for persisting to
-    ``metadata.files``.
+def contested_paths(
+    files: Iterable[str], blockers: Iterable[Blocker], depth: int, *, task_id: str = ''
+) -> tuple[tuple[str, str], ...]:
+    """The file-level view of a refused lock request: each file a blocker's key covers, with its holder.
 
-    Every ``metadata.files`` write path must call this before persisting so
-    the field always holds genuine file-level paths (never a directory-shaped
-    entry) — the incident class fixed by commit 54ec90fefc, where a
-    directory entry written to ``metadata.files`` re-derived a subtree-wide
-    lock on the next read.
+    The single spelling of a contested ``{path: holder}`` map; the lowest blocker on a key is its holder.
     """
-    return strip_directory_locks(files)
+    holder_by_module: dict[str, str] = {}
+    for blocker in sorted(blockers):
+        holder_by_module.setdefault(blocker.module, blocker.owner)
+    pairs: list[tuple[str, str]] = []
+    for path in files:
+        holders = [
+            holder_by_module[key]
+            for key in derive_modules([path], depth, task_id=task_id)
+            if key in holder_by_module
+        ]
+        if holders:
+            pairs.append((path, holders[0]))
+    return tuple(pairs)

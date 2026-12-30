@@ -18,9 +18,14 @@ from typing import Any
 
 import pytest
 from _git_fixtures import README_SEED, seed_repo
-from _merge_intake_fixtures import INTAKE_GIT, build_intake, fresh_request, settled
+from _merge_intake_fixtures import (
+    INTAKE_GIT,
+    RecordingLifecycle,
+    build_intake,
+    fresh_request,
+    settled,
+)
 from _merge_lane_fakes import branch_merge_request, lane_scene_config, make_lane, merge_through_lane
-from test_merge_lane_intake_buffers import RecordingLifecycle
 
 from orchestrator.event_store import EventStore, EventType
 from orchestrator.git_ops import GitOps

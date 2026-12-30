@@ -7,6 +7,7 @@ from collections.abc import Callable, Mapping
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
+from _edge_detail_builder import edge_detail
 from _fm_helpers import install_identity_mocks
 
 from fused_memory.backends.graphiti_client import ReadCompleteness, StaleSummaryResult
@@ -40,6 +41,7 @@ def graph_double(config: FusedMemoryConfig | None = None) -> MagicMock:
         'moved': True,
         'refreshed_nodes': ['old-uuid', 'new-uuid'],
     })
+    graphiti.get_edge_detail = AsyncMock(return_value=edge_detail())
     graphiti.get_nodes_by_exact_name = AsyncMock(return_value=[])
     graphiti._mint_entity_node = AsyncMock(return_value='uuid-new')
     graphiti.remove_episode = AsyncMock(return_value=None)

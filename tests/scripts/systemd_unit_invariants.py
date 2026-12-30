@@ -226,6 +226,20 @@ def config_arg_from_exec_start(
     return None
 
 
+# Read by tests/scripts/test_orchestrator_socket_units.py, which pins every
+# socket template's port against its unit's --config, and by
+# tests/scripts/test_orchestrator_watchdog.py's restart-unit default pin. Its
+# negative-case guard lives in test_orchestrator_socket_units.py.
+def extract_escalation_port(cfg: object, config_path: pathlib.Path) -> int:
+    """*cfg*'s ``escalation.port``; an AssertionError naming *config_path* when the schema lacks it, never a bare KeyError."""
+    escalation = cfg.get("escalation") if isinstance(cfg, dict) else None
+    port = escalation.get("port") if isinstance(escalation, dict) else None
+    assert port is not None, (
+        f"{config_path}: missing 'escalation.port' (schema may have changed)"
+    )
+    return port
+
+
 # ---------------------------------------------------------------------------
 # The effective ExecStart= command
 #

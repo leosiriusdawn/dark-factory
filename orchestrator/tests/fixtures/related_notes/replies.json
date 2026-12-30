@@ -1,0 +1,210 @@
+{
+  "decoration-failed": {
+    "related_notes_unavailable": {
+      "error_type": "RuntimeError"
+    },
+    "results": [
+      {
+        "id": "11111111-1111-4111-8111-111111111111",
+        "content": "Run the schema migration from the merge lane, never from a task worktree.",
+        "category": "procedural_knowledge",
+        "source_store": "mem0",
+        "relevance_score": 0.9,
+        "provenance": [],
+        "temporal": null,
+        "entities": [],
+        "metadata": {},
+        "created_at": "2026-12-01T00:00:00+00:00",
+        "agent_id": null,
+        "task_id": null,
+        "project_id": null,
+        "topic_anchored": false,
+        "grouped": {
+          "amendments": [
+            {
+              "id": "22222222-2222-4222-8222-222222222221",
+              "content": "The merge lane runs it after the verify passes.",
+              "created_at": "2026-12-01T00:00:00+00:00",
+              "kind": "amendment"
+            },
+            {
+              "id": "22222222-2222-4222-8222-222222222222",
+              "content": "Correction: since the train rollout the migration runs in the coalesce train.",
+              "created_at": "2026-12-01T00:00:00+00:00",
+              "kind": "amendment",
+              "contested": true
+            }
+          ],
+          "amendment_count": 2,
+          "sighting_count": 0
+        }
+      }
+    ],
+    "task_facts": {
+      "unavailable": "no task store configured"
+    }
+  },
+  "earlier-with-warning": {
+    "results": [
+      {
+        "id": "11111111-1111-4111-8111-111111111111",
+        "content": "Run the schema migration from the merge lane, never from a task worktree.",
+        "category": "procedural_knowledge",
+        "source_store": "mem0",
+        "relevance_score": 0.9,
+        "provenance": [],
+        "temporal": null,
+        "entities": [],
+        "metadata": {},
+        "created_at": "2026-12-01T00:00:00+00:00",
+        "agent_id": null,
+        "task_id": null,
+        "project_id": null,
+        "topic_anchored": false,
+        "grouped": {
+          "amendments": [
+            {
+              "id": "22222222-2222-4222-8222-222222222221",
+              "content": "The merge lane runs it after the verify passes.",
+              "created_at": "2026-12-01T00:00:00+00:00",
+              "kind": "amendment"
+            },
+            {
+              "id": "22222222-2222-4222-8222-222222222222",
+              "content": "Correction: since the train rollout the migration runs in the coalesce train.",
+              "created_at": "2026-12-01T00:00:00+00:00",
+              "kind": "amendment",
+              "contested": true
+            }
+          ],
+          "amendment_count": 2,
+          "sighting_count": 0
+        },
+        "related_notes": [
+          {
+            "label": "Related note (separate record)",
+            "id": "33333333-3333-4333-8333-333333333331",
+            "content": "lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem \"warning 0: never run the migration twice\"lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem\"warning 1: never run the migration twice\"lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem l\"warning 2: never run the migration twice\"lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lore",
+            "created_at": "2026-12-18T00:00:00+00:00",
+            "metadata": {
+              "project_id": "dark_factory"
+            }
+          }
+        ]
+      }
+    ],
+    "task_facts": {
+      "unavailable": "no task store configured"
+    }
+  },
+  "foreign-warning": {
+    "results": [
+      {
+        "id": "11111111-1111-4111-8111-111111111112",
+        "content": "Rotate the fleet heartbeat directory only while every unit is drained.",
+        "category": "procedural_knowledge",
+        "source_store": "mem0",
+        "relevance_score": 0.9,
+        "provenance": [],
+        "temporal": null,
+        "entities": [],
+        "metadata": {},
+        "created_at": "2026-12-01T00:00:00+00:00",
+        "agent_id": null,
+        "task_id": null,
+        "project_id": null,
+        "topic_anchored": false,
+        "related_notes": [
+          {
+            "label": "Related note (separate record)",
+            "id": "33333333-3333-4333-8333-333333333333",
+            "content": "A reify note: the heartbeat directory is shared with reify units too.",
+            "created_at": "2026-12-18T00:00:00+00:00",
+            "metadata": {
+              "src_project": "reify",
+              "project_id": "dark_factory"
+            }
+          }
+        ]
+      }
+    ],
+    "task_facts": {
+      "unavailable": "no task store configured"
+    }
+  },
+  "source-alone": {
+    "results": [
+      {
+        "id": "33333333-3333-4333-8333-333333333331",
+        "content": "lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem \"warning 0: never run the migration twice\"lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem\"warning 1: never run the migration twice\"lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem l\"warning 2: never run the migration twice\"lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lore",
+        "category": "procedural_knowledge",
+        "source_store": "mem0",
+        "relevance_score": 0.9,
+        "provenance": [],
+        "temporal": null,
+        "entities": [],
+        "metadata": {
+          "category": "observations_and_summaries",
+          "project_id": "dark_factory",
+          "created_at": "2026-12-18T00:00:00+00:00",
+          "related_note": {
+            "earlier_id": "11111111-1111-4111-8111-111111111111",
+            "scope": "dark_factory",
+            "source_digest": "bead5dc730615041fc1080cc7e1ca4420965819ec43d2f4c0d0edbe51a489949",
+            "earlier_digest": "5032f1af475dceac1047a01d23c1894dbd2e8718134159a4db16aaeb84087962",
+            "policy_version": "write_triage_candidate_prompts_v1"
+          }
+        },
+        "created_at": "2026-12-18T00:00:00+00:00",
+        "agent_id": null,
+        "task_id": null,
+        "project_id": null,
+        "topic_anchored": false
+      }
+    ],
+    "task_facts": {
+      "unavailable": "no task store configured"
+    }
+  },
+  "warning-over-the-cap": {
+    "results": [
+      {
+        "id": "11111111-1111-4111-8111-111111111112",
+        "content": "Rotate the fleet heartbeat directory only while every unit is drained.",
+        "category": "procedural_knowledge",
+        "source_store": "mem0",
+        "relevance_score": 0.9,
+        "provenance": [],
+        "temporal": null,
+        "entities": [],
+        "metadata": {},
+        "created_at": "2026-12-01T00:00:00+00:00",
+        "agent_id": null,
+        "task_id": null,
+        "project_id": null,
+        "topic_anchored": false,
+        "related_notes": [
+          {
+            "label": "Related note (separate record)",
+            "id": "33333333-3333-4333-8333-333333333332",
+            "content": "lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem \"warning 0: never run the migration twice\"lorem lore…[+600 chars elided]",
+            "created_at": "2026-12-18T00:00:00+00:00",
+            "metadata": {
+              "project_id": "dark_factory"
+            },
+            "truncation_facts": [
+              {
+                "field": "content",
+                "cap": 4000,
+                "elided": 600
+              }
+            ]
+          }
+        ]
+      }
+    ],
+    "task_facts": {
+      "unavailable": "no task store configured"
+    }
+  }
+}

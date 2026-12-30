@@ -10,7 +10,6 @@ orchestrator.lock naming this process.
 
 from __future__ import annotations
 
-import json
 import os
 from collections.abc import AsyncIterator
 from pathlib import Path
@@ -30,15 +29,10 @@ from reconciliation.orchestrator_lock_fixtures import write_orchestrator_lock
 from shared.cancel_dispositions import (
     CancelDispositionEntryVariant,
     ChildRow,
-    DispositionSource,
     InvalidEntries,
-    MootEntry,
     RepointEntry,
     parse_entries,
 )
-
-from fused_memory.config.reload import apply_reload
-from fused_memory.config.schema import FusedMemoryConfig
 
 pytestmark = pytest.mark.medium
 
@@ -206,63 +200,3 @@ async def test_a_co_cancelled_child_whose_cancel_is_lost_is_one_residue_record(
     assert row.existing_disposition is not None
     assert (str(row.id), row.existing_disposition.action) == (child, 'co_cancelled')
 
-
-# Rows 31 and 17 in observe mode.
-
-
-@pytest.mark.asyncio
-async def test_observe_mode_hands_an_undispositioned_cancel_to_the_backstop(
-    build_stack: StackBuilder,
-) -> None:
-    """Observe mode lets the bare cancel through and the backstop settles its family.
-
-    Task 8148 (η) deletes the observe branch, and this test with it."""
-    stack = await build_stack(enforce=False, backstop=True)
-    _orchestrator_live(stack)
-    parent = await stack.seed('pending', 'P')
-    review = await stack.seed('pending', 'C_review', {
-        'spawned_from': parent, 'escalation_id': 'esc-1-1', 'files': ['gone/never.py'],
-    })
-    dependent = await stack.seed('pending', 'C2', dependencies=[parent])
-
-    result = await _cancel(stack, parent, agent_id=_CANCELLER)
-    await stack.settle()
-
-    assert 'error' not in result, result
-    assert (await stack.read(parent))['status'] == 'cancelled'
-    [would_refuse] = await stack.journal_rows('cancel_children_would_refuse')
-    payload = json.loads(would_refuse['params'])
-    assert sorted(payload['undispositioned']) == sorted([review, dependent])
-    mooted = await stack.read(review)
-    assert mooted['status'] == 'cancelled'
-    moot = _only_entry(mooted)
-    assert isinstance(moot, MootEntry)
-    assert (moot.parent, moot.source) == (stack.ref(parent), DispositionSource.BACKSTOP)
-    [record] = stack.pending_escalations()
-    assert record.task_id == parent
-    assert [str(row.id) for row in _rows(record)] == [dependent]
-
-
-# Row 27 after the flip: the shipped config, reloaded into a server still in observe mode.
-
-
-@pytest.mark.asyncio
-async def test_reloading_the_shipped_config_enforces_the_gate(build_stack: StackBuilder) -> None:
-    """An operator's reload_config turns a running observe-mode server into an enforcing one.
-
-    ``FusedMemoryConfig()`` re-reads the tracked fused-memory/config/config.yaml, which
-    tests/conftest.py pins CONFIG_PATH at: the file reload_config re-reads."""
-    stack = await build_stack(enforce=False, backstop=True)
-    _orchestrator_live(stack)
-    parent = await stack.seed('pending', 'P')
-    dependent = await stack.seed('pending', 'C2', dependencies=[parent])
-
-    report = apply_reload(stack.config, FusedMemoryConfig())
-    result = await _cancel(stack, parent, agent_id=_CANCELLER)
-    await stack.settle()
-
-    assert report['applied'] == {'cancel_children.enforce': {'old': False, 'new': True}}
-    assert (result['success'], result['error']) == (False, 'cancel_children_undispositioned')
-    assert result['undispositioned'] == [dependent]
-    assert (await stack.read(parent))['status'] == 'pending'
-    assert await stack.journal_rows('cancel_children_would_refuse') == []

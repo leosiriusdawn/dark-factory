@@ -7,7 +7,7 @@ import os
 import subprocess
 import sys
 import textwrap
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from pathlib import Path
 from typing import Any
 
@@ -15,6 +15,10 @@ import pytest
 import yaml
 from cli_subprocess_timeout import cli_timeout_from_env
 from orchestrator.config import GitConfig, OrchestratorConfig, VerifyCgroupMemoryConfig
+from orchestrator.verify_cancel import (
+    WATCHDOG_HEARTBEAT_TIMEOUT_ENV,
+    WATCHDOG_HEARTBEAT_TIMEOUT_SECS,
+)
 from orchestrator.verify_host_roster_file import load_roster
 from orchestrator.verify_runner import GIT_PUSH_SSH_CONFIG, REMOTE_TOOL_PATH_PRELUDE
 from stand_in_daemon import fake_tool, reaped_pid, stand_in_daemon
@@ -30,7 +34,7 @@ DAEMON_PID_ENV = 'VERIFY_HOST_DAEMON_PID'
 
 TABLE_IDS = [
     'network', 'os_and_user', 'time_zone_and_locale', 'toolchain', 'systemd', 'kernel',
-    'memory', 'disk', 'checkouts', 'wrapper', 'per_host_yaml', 'no_credentials',
+    'memory', 'disk', 'checkouts', 'bwrap', 'wrapper', 'per_host_yaml', 'no_credentials',
 ]
 
 PORTABLE_ARTIFACTS = [
@@ -81,17 +85,17 @@ P_HOST_CONFIG = """
 
 def _roster(
     tmp_path: Path, *, df: str | None = None, p_host_config: str = P_HOST_CONFIG,
-    waived: dict[str, str] | None = None,
+    waived: dict[str, str] | None = None, wrapper_env: Mapping[str, str] | None = None,
 ) -> Path:
     df = df if df is not None else str(tmp_path / 'host' / 'df')
+    if wrapper_env is None:
+        wrapper_env = {'ORCH_WATCHDOG_HEARTBEAT_TIMEOUT_SECS': '600', 'SPACED': 'a b'}
     text = f"""\
 hosts:
   box:
     ssh_host: box-alias
     df_checkout_path: '{df}'
-    wrapper_env:
-      ORCH_WATCHDOG_HEARTBEAT_TIMEOUT_SECS: '600'
-      SPACED: 'a b'
+    wrapper_env: {json.dumps(dict(wrapper_env))}
     projects:
       p:
         git_remote: box
@@ -184,6 +188,8 @@ class TestRender:
         assert _sourced(env_file, 'PROJECT_MAIN_BRANCHES') == ['trunk', contract.DEFAULT_MAIN_BRANCH]
         assert _sourced(env_file, 'REQUIRED_OS_ID') == [contract.REQUIRED_OS[0]]
         assert _sourced(env_file, 'REQUIRED_OS_VERSION_ID') == [contract.REQUIRED_OS[1]]
+        assert _sourced(env_file, 'BWRAP_PROBE') == list(contract.verify_host_observe.BWRAP_PROBE)
+        assert _sourced(env_file, 'SETUP_BWRAP_PATH') == [f'{tmp_path}/host/df/orchestrator/scripts/setup-bwrap.sh']
 
     def test_the_wrapper_is_written(self, tmp_path: Path) -> None:
         assert (_rendered(tmp_path, _roster(tmp_path)) / 'wrapper.sh').is_file()
@@ -210,16 +216,36 @@ class TestRender:
         assert (tmp_path / 'out' / 'p.yaml').is_file()
 
 
+def _installed_wrapper(tmp_path: Path, roster: Path) -> Path:
+    orchestrator = tmp_path / 'host' / 'df' / '.venv' / 'bin' / 'orchestrator'
+    orchestrator.parent.mkdir(parents=True)
+    orchestrator.write_text('#!/bin/sh\nexit 3\n')
+    orchestrator.chmod(0o755)
+    wrapper = _rendered(tmp_path, roster) / 'wrapper.sh'
+    wrapper.chmod(0o755)
+    return wrapper
+
+
+def _logged_start_and_exit(tmp_path: Path) -> tuple[list[str], list[str]]:
+    lines = (tmp_path / 'state' / 'orchestrator' / 'wrapper.log').read_text().splitlines()
+    [start] = [line for line in lines if ' START ' in line]
+    [exit_] = [line for line in lines if ' EXIT ' in line]
+    return start.split(), exit_.split()
+
+
+NO_TIMEOUT_SET = pytest.mark.parametrize(
+    'ambient', [{}, {WATCHDOG_HEARTBEAT_TIMEOUT_ENV: ''}], ids=['absent', 'empty'],
+)
+
+
 class TestTheRenderedWrapper:
     @pytest.fixture
     def wrapper(self, tmp_path: Path) -> Path:
-        orchestrator = tmp_path / 'host' / 'df' / '.venv' / 'bin' / 'orchestrator'
-        orchestrator.parent.mkdir(parents=True)
-        orchestrator.write_text('#!/bin/sh\nexit 3\n')
-        orchestrator.chmod(0o755)
-        wrapper = _rendered(tmp_path, _roster(tmp_path)) / 'wrapper.sh'
-        wrapper.chmod(0o755)
-        return wrapper
+        return _installed_wrapper(tmp_path, _roster(tmp_path))
+
+    @pytest.fixture
+    def wrapper_with_no_timeout_default(self, tmp_path: Path) -> Path:
+        return _installed_wrapper(tmp_path, _roster(tmp_path, wrapper_env={'SPACED': 'a b'}))
 
     @staticmethod
     def _call(tmp_path: Path, wrapper: Path, *args: str, **env: str) -> subprocess.CompletedProcess[str]:
@@ -271,6 +297,41 @@ class TestTheRenderedWrapper:
             tmp_path, wrapper, ORCH_GATE_BIN='/usr/bin/env', ORCH_WATCHDOG_HEARTBEAT_TIMEOUT_SECS='900',
         ).stdout.splitlines()
         assert 'ORCH_WATCHDOG_HEARTBEAT_TIMEOUT_SECS=900' in overridden
+
+    def test_the_start_and_exit_lines_name_the_watchdog_timeout_and_the_exit_line_its_rc(
+        self, tmp_path: Path, wrapper: Path,
+    ) -> None:
+        self._call(tmp_path, wrapper, 'verify-merge')
+        start, exit_ = _logged_start_and_exit(tmp_path)
+        assert 'watchdog_heartbeat_timeout_secs=600' in start
+        assert 'watchdog_heartbeat_timeout_secs=600' in exit_
+        assert 'rc=3' in exit_
+
+    def test_a_dispatched_timeout_is_the_one_logged(self, tmp_path: Path, wrapper: Path) -> None:
+        self._call(tmp_path, wrapper, 'verify-merge', **{WATCHDOG_HEARTBEAT_TIMEOUT_ENV: '45.0'})
+        start, exit_ = _logged_start_and_exit(tmp_path)
+        assert 'watchdog_heartbeat_timeout_secs=45.0' in start
+        assert 'watchdog_heartbeat_timeout_secs=45.0' in exit_
+
+    @NO_TIMEOUT_SET
+    def test_with_no_timeout_set_the_log_names_the_codes_derived_default(
+        self, tmp_path: Path, wrapper_with_no_timeout_default: Path, ambient: dict[str, str],
+    ) -> None:
+        self._call(tmp_path, wrapper_with_no_timeout_default, 'verify-merge', **ambient)
+        start, exit_ = _logged_start_and_exit(tmp_path)
+        derived = f'watchdog_heartbeat_timeout_secs={float(WATCHDOG_HEARTBEAT_TIMEOUT_SECS)!r}'
+        assert derived in start
+        assert derived in exit_
+
+    @NO_TIMEOUT_SET
+    def test_the_logged_default_never_reaches_the_childs_environment(
+        self, tmp_path: Path, wrapper_with_no_timeout_default: Path, ambient: dict[str, str],
+    ) -> None:
+        child_env = self._call(
+            tmp_path, wrapper_with_no_timeout_default, ORCH_GATE_BIN='/usr/bin/env', **ambient,
+        ).stdout.splitlines()
+        timeout_lines = [line for line in child_env if line.startswith(f'{WATCHDOG_HEARTBEAT_TIMEOUT_ENV}=')]
+        assert timeout_lines == [f'{name}={value}' for name, value in ambient.items()]
 
 
 class TestRenderRefuses:
@@ -346,6 +407,11 @@ class TestPins:
         assert max_gib_key in VerifyCgroupMemoryConfig.model_fields
         assert git_key in OrchestratorConfig.model_fields
         assert main_branch_key in GitConfig.model_fields
+
+    def test_the_setup_bwrap_script_is_an_executable_file(self) -> None:
+        script = REPO_ROOT / _contract().SETUP_BWRAP
+        assert script.is_file()
+        assert os.access(script, os.X_OK)
 
 
 @pytest.mark.parametrize('artifact', PORTABLE_ARTIFACTS, ids=lambda path: path.name)
@@ -424,6 +490,7 @@ class Scene:
             'df_orchestrator_executable': True,
             'wrapper_text': self.contract.render_wrapper(self.spec),
             'wrapper_probe_stdout': 'gate-identity', 'wrapper_probe_rc': 0,
+            'bwrap_probe_rc': 0, 'bwrap_probe_stderr': None, 'apparmor_restrict_unprivileged_userns': '1',
             'configs': {
                 project.config_path: self.contract.render_host_config(project.host_config)
                 for project in self.spec.projects
@@ -605,6 +672,35 @@ class TestCheckouts:
         assert scene.changed('checkouts', _set('df_orchestrator_executable', False)) == 'fail'
 
 
+BWRAP_UID_MAP_DENIED = 'bwrap: setting up uid map: Permission denied'
+
+
+class TestBwrap:
+    def test_the_probe_exiting_0_is_ok(self, scene: Scene) -> None:
+        verdict = scene.verdict('bwrap')
+        assert verdict.verdict == 'ok'
+        assert ' '.join(scene.observer.BWRAP_PROBE) in verdict.needed
+
+    def test_the_restriction_on_and_no_profile_fails_naming_the_remedy(self, scene: Scene) -> None:
+        facts = scene.baseline()
+        facts.update(
+            bwrap_probe_rc=1, bwrap_probe_stderr=BWRAP_UID_MAP_DENIED, apparmor_restrict_unprivileged_userns='1',
+        )
+        verdict = scene.verdict('bwrap', scene.observation(facts))
+        assert verdict.verdict == 'fail'
+        assert BWRAP_UID_MAP_DENIED in verdict.observed
+        assert 'apparmor_restrict_unprivileged_userns=1' in verdict.observed
+        assert 'bubblewrap' in verdict.observed
+        assert '/srv/box/df/orchestrator/scripts/setup-bwrap.sh' in verdict.observed
+
+    def test_a_probe_that_could_not_run_fails_naming_bubblewrap(self, scene: Scene) -> None:
+        facts = scene.baseline()
+        facts.update(bwrap_probe_rc=None, bwrap_probe_stderr=None)
+        verdict = scene.verdict('bwrap', scene.observation(facts))
+        assert verdict.verdict == 'fail'
+        assert 'bubblewrap' in verdict.observed
+
+
 class TestWrapper:
     def test_an_installed_wrapper_differing_from_the_render_fails(self, scene: Scene) -> None:
         def change(facts: dict[str, Any]) -> None:
@@ -649,6 +745,7 @@ EVERY_HOST_ROW_FAILING = {
     'memory': _set('mem_available_kib', 19 * GIB_IN_KIB),
     'disk': _set('disk_free_gib', 49),
     'checkouts': _set('df_orchestrator_executable', False),
+    'bwrap': _set('bwrap_probe_rc', 1),
     'wrapper': _set('wrapper_probe_stdout', 'usage: orchestrator'),
     'per_host_yaml': _set('configs', {}),
     'no_credentials': _set('credentials_present', True),

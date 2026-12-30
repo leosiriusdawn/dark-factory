@@ -8,6 +8,7 @@ regime-markers loader, and the pure-sync `build_escalation_analytics` core.
 from __future__ import annotations
 
 import json
+import logging
 import sqlite3
 from collections import Counter
 from datetime import UTC, datetime, timedelta
@@ -16,6 +17,7 @@ from pathlib import Path
 import pytest
 from _work_count import instructions_to_run, per_item_growth
 from escalation.models import RESOLUTION_CLASSES
+from shared.runs_read.fixture import write_runs_db_fixture
 
 from dashboard.data.escalation_analytics import build_escalation_analytics, load_regime_markers
 from dashboard.data.escalation_corpus import (
@@ -25,65 +27,14 @@ from dashboard.data.escalation_corpus import (
     measure_corpus,
 )
 
-# ---------------------------------------------------------------------------
-# Schema (mirrors RUNS_SCHEMA in test_performance.py — task_results is the
-# only table _done_by_day reads).
-# ---------------------------------------------------------------------------
-
-RUNS_SCHEMA = """\
-CREATE TABLE IF NOT EXISTS runs (
-    run_id         TEXT PRIMARY KEY,
-    project_id     TEXT NOT NULL,
-    prd_path       TEXT,
-    started_at     TEXT NOT NULL,
-    completed_at   TEXT,
-    total_tasks    INTEGER DEFAULT 0,
-    completed      INTEGER DEFAULT 0,
-    blocked        INTEGER DEFAULT 0,
-    escalated      INTEGER DEFAULT 0,
-    total_cost_usd REAL DEFAULT 0.0,
-    paused_for_cap INTEGER DEFAULT 0,
-    cap_pause_secs REAL DEFAULT 0.0
-);
-
-CREATE TABLE IF NOT EXISTS task_results (
-    run_id              TEXT NOT NULL REFERENCES runs(run_id),
-    task_id              TEXT NOT NULL,
-    project_id          TEXT NOT NULL,
-    title               TEXT,
-    outcome             TEXT NOT NULL,
-    cost_usd            REAL DEFAULT 0.0,
-    duration_ms         INTEGER DEFAULT 0,
-    agent_invocations   INTEGER DEFAULT 0,
-    execute_iterations  INTEGER DEFAULT 0,
-    verify_attempts     INTEGER DEFAULT 0,
-    review_cycles       INTEGER DEFAULT 0,
-    steward_cost_usd    REAL DEFAULT 0.0,
-    steward_invocations INTEGER DEFAULT 0,
-    completed_at        TEXT,
-    PRIMARY KEY (run_id, task_id)
-);
-"""
-
 
 def _make_runs_db(tmp_path: Path, rows: list[tuple[str, str, str | None]]) -> Path:
     """Create a runs.db with task_results rows: (task_id, outcome, completed_at)."""
-    db_path = tmp_path / 'runs.db'
-    conn = sqlite3.connect(str(db_path))
-    conn.executescript(RUNS_SCHEMA)
-    conn.execute(
-        "INSERT INTO runs (run_id, project_id, started_at) VALUES ('run-001', 'dark_factory', ?)",
-        (datetime.now(UTC).isoformat(),),
-    )
-    for task_id, outcome, completed_at in rows:
-        conn.execute(
-            'INSERT INTO task_results (run_id, task_id, project_id, outcome, completed_at) '
-            "VALUES ('run-001', ?, 'dark_factory', ?, ?)",
-            (task_id, outcome, completed_at),
-        )
-    conn.commit()
-    conn.close()
-    return db_path
+    return write_runs_db_fixture(tmp_path / 'runs.db', task_results=[
+        {'run_id': 'run-001', 'task_id': task_id, 'project_id': 'dark_factory',
+         'outcome': outcome, 'completed_at': completed_at}
+        for task_id, outcome, completed_at in rows
+    ])
 
 
 def _orchestrator_queue(label: str, esc_dir: Path, runs_db: Path) -> QueueRef:
@@ -201,53 +152,77 @@ class TestLoadRegimeMarkers:
 
 
 # ---------------------------------------------------------------------------
-# step-3: _done_by_day
+# The workflow block's done counts, read through the shared read model
 # ---------------------------------------------------------------------------
 
 
-class TestDoneByDay:
-    """_done_by_day(runs_db) -> {date: count of outcome='done' rows}."""
+class TestDoneCounts:
+    """``workflow``'s done counts come from runs.db's task_results, through
+    shared/src/shared/runs_read/task_results.py::done_results_by_day."""
 
-    def test_counts_only_done_bucketed_by_completed_at_date(self, tmp_path):
-        from dashboard.data.escalation_analytics import _done_by_day
+    _ANALYTICS_LOGGER = 'dashboard.data.escalation_analytics'
 
-        db_path = _make_runs_db(tmp_path, [
-            # Two 'done' rows on day 1
+    def _workflow(self, tmp_path: Path, runs_db: Path) -> dict:
+        esc_dir = tmp_path / 'escalations'
+        build_golden_archive(esc_dir, golden_now())
+        entry, _ = _aggregate('dark_factory', esc_dir, runs_db, now=golden_now())
+        return entry['workflow']
+
+    def _warnings(self, caplog) -> list[logging.LogRecord]:
+        return [
+            record for record in caplog.records
+            if record.name == self._ANALYTICS_LOGGER and record.levelno >= logging.WARNING
+        ]
+
+    def test_done_counts_are_read_per_completion_date(self, tmp_path):
+        runs_db = _make_runs_db(tmp_path, [
             ('t1', 'done', '2026-07-10T09:00:00+00:00'),
             ('t2', 'done', '2026-07-10T15:30:00+00:00'),
-            # One 'done' row on day 2
             ('t3', 'done', '2026-07-11T08:00:00+00:00'),
-            # Non-done outcomes on day 1 — must be excluded
+            # Only done completions with a completion time count.
             ('t4', 'blocked', '2026-07-10T10:00:00+00:00'),
             ('t5', 'cancelled', '2026-07-10T11:00:00+00:00'),
-            # 'done' but NULL completed_at — must be excluded
             ('t6', 'done', None),
+            ('t7', 'done', ''),
         ])
 
-        result = _done_by_day(db_path)
+        workflow = self._workflow(tmp_path, runs_db)
 
-        assert result == {'2026-07-10': 2, '2026-07-11': 1}
+        assert workflow['done_counts_read'] is True
+        done = {row['date']: row['done'] for row in workflow['esc_per_done_daily']}
+        assert {day: n for day, n in done.items() if n} == {'2026-07-10': 2, '2026-07-11': 1}
 
-    def test_missing_db_is_unreadable(self, tmp_path):
-        """No runs.db is no reading — never {}, which would claim no task completed."""
-        from dashboard.data.escalation_analytics import _done_by_day
+    def test_a_missing_runs_db_is_unread_and_logs_no_warning(self, tmp_path, caplog):
+        caplog.set_level(logging.DEBUG, logger=self._ANALYTICS_LOGGER)
 
-        missing = tmp_path / 'does-not-exist' / 'runs.db'
+        workflow = self._workflow(tmp_path, tmp_path / 'absent' / 'runs.db')
 
-        assert _done_by_day(missing) is None
+        assert workflow['done_counts_read'] is False
+        assert workflow['esc_per_done_daily']
+        assert all(row['done'] is None and row['ratio'] is None for row in workflow['esc_per_done_daily'])
+        assert self._warnings(caplog) == []
 
-    def test_a_failing_query_is_unreadable(self, tmp_path):
-        from dashboard.data.escalation_analytics import _done_by_day
+    def test_a_runs_db_without_task_results_is_unread_with_one_warning_naming_it(self, tmp_path, caplog):
+        runs_db = _make_runs_db(tmp_path, [('t1', 'done', '2026-07-10T09:00:00+00:00')])
+        with sqlite3.connect(runs_db) as conn:
+            conn.execute('DROP TABLE task_results')
+        conn.close()
 
-        tableless = tmp_path / 'runs.db'
-        sqlite3.connect(str(tableless)).close()
+        workflow = self._workflow(tmp_path, runs_db)
 
-        assert _done_by_day(tableless) is None
+        assert workflow['done_counts_read'] is False
+        assert all(row['done'] is None and row['ratio'] is None for row in workflow['esc_per_done_daily'])
+        [warning] = self._warnings(caplog)
+        message = warning.getMessage()
+        for fragment in (str(runs_db.resolve()), 'OperationalError', 'no such table: task_results'):
+            assert fragment in message, (fragment, message)
 
-    def test_a_readable_empty_db_is_a_measured_empty_dict(self, tmp_path):
-        from dashboard.data.escalation_analytics import _done_by_day
+    def test_an_empty_task_results_is_read_as_no_completions(self, tmp_path):
+        workflow = self._workflow(tmp_path, _make_runs_db(tmp_path, []))
 
-        assert _done_by_day(_make_runs_db(tmp_path, [])) == {}
+        assert workflow['done_counts_read'] is True
+        assert workflow['esc_per_done_daily']
+        assert all(row['done'] == 0 and row['ratio'] is None for row in workflow['esc_per_done_daily'])
 
 
 # ---------------------------------------------------------------------------
@@ -313,7 +288,7 @@ def build_golden_archive(esc_dir: Path, now: datetime) -> dict:
         'status': 'resolved', 'level': 0,
         'resolved_at': _iso(now - timedelta(days=7)),
         'resolved_by': 'interactive',  # tier=human; unstamped -> actionable inferred
-        'resolution_action': 'fix_forward',
+        'resolution_action': 'resume',
         # row-10 field: 18h after filing (timestamp=-8d), 6h before
         # resolution (resolved_at=-7d) -> filed_to_triaged=64800s,
         # triaged_to_resolved=21600s.
@@ -358,7 +333,7 @@ def build_golden_archive(esc_dir: Path, now: datetime) -> dict:
         'status': 'resolved', 'level': 2,
         'resolved_at': _iso(now - timedelta(days=5) + timedelta(hours=3)),
         'resolved_by': 'interactive',  # tier=human; unstamped -> actionable inferred
-        'resolution_action': 'design_ruling',
+        'resolution_action': 'close_only',
         'members': ['esc-104-0'],
     }
     # L1->L2 cluster #2: esc-105-0 (pending L1 member) under esc-105-1 (L2).
@@ -661,7 +636,8 @@ class TestAggregateProjectLifespan:
 
 class TestResolverTierFromTheRecord:
     """Every block tiers a record through escalation.classify.resolver_tier
-    (plans/instruments-honesty-prd.md decision 10): the human-ruling flag first."""
+    (plans/instruments-honesty-prd.md decision 10): a cascade first (S2 β1),
+    then the human-ruling flag."""
 
     def _one_terminal(self, esc_dir: Path, now: datetime, **fields) -> None:
         esc = {
@@ -693,7 +669,17 @@ class TestResolverTierFromTheRecord:
         assert tiers == ({'attended-seat'},) * 3
 
     def test_a_cascade_close_keeps_its_tier(self, tmp_path):
-        tiers = self._tiers(tmp_path, resolved_by='l2-cascade:esc-76-1')
+        tiers = self._tiers(
+            tmp_path, resolved_by='interactive:coordinator', cascade_parent_id='esc-76-1',
+        )
+        assert tiers == ({'cascade'},) * 3
+
+    @pytest.mark.parametrize('resolved_by', ['interactive:coordinator', 'l2-cascade:esc-76-1'])
+    def test_a_member_of_a_ruled_l2_is_cascade_in_every_block(self, tmp_path, resolved_by):
+        """Lead ruling S2/OQ-8: the cluster's ruling is scored once, on the L2."""
+        tiers = self._tiers(
+            tmp_path, resolved_by=resolved_by, cascade_parent_id='esc-76-1', ruled_by_human=True,
+        )
         assert tiers == ({'cascade'},) * 3
 
     def test_an_unstamped_legacy_resolve_still_infers_actionable(self, tmp_path):
@@ -754,11 +740,11 @@ class TestAggregateProjectWorkflow:
 
         # action_mix: terminal resolution_action, None -> 'unspecified'.
         # 101-1 & 103-1 carry no resolution_action key -> unspecified;
-        # 102-1 -> fix_forward; 104-1 -> design_ruling; 105-1 -> restart.
+        # 102-1 -> resume; 104-1 -> close_only; 105-1 -> restart.
         assert workflow['action_mix'] == {
             'unspecified': 2,
-            'fix_forward': 1,
-            'design_ruling': 1,
+            'resume': 1,
+            'close_only': 1,
             'restart': 1,
         }
 

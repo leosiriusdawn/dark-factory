@@ -9,7 +9,7 @@ from unittest.mock import AsyncMock, patch
 import pytest
 from _eval_refusal import answered
 from _orch_helpers import build_usage_gate
-from shared.cli_invoke import AgentResult
+from shared.cli_result import AgentResult
 from shared.config_models import AccountConfig
 
 from orchestrator.evals.measurement import (

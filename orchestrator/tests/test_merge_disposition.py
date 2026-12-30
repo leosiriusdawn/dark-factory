@@ -33,6 +33,15 @@ from pathlib import Path
 import pytest
 
 from orchestrator.event_store import EventStore, EventType
+from orchestrator.merge_lane.disposition import (
+    PER_PATH_REGISTRY_FILES,
+    EvidenceStrength,
+    MergeFailureDisposition,
+    SkewEvidence,
+    WeakEvidenceReason,
+    classify_merge_failure_disposition,
+)
+from orchestrator.merge_lane.skew_directive import render_skew_surfaces
 from orchestrator.verify import VerifyResult
 
 pytestmark = pytest.mark.medium
@@ -65,6 +74,13 @@ def _commit_file(root: Path, rel_path: str, content: str, message: str) -> str:
     return subprocess.run(
         ['git', 'rev-parse', 'HEAD'], cwd=root, capture_output=True, text=True, check=True,
     ).stdout.strip()
+
+
+def _assert_renders_no_directive(
+    disposition: MergeFailureDisposition, observed: SkewEvidence | None,
+) -> None:
+    """Only INTEGRATION_SKEW renders a directive, whatever bundle was gathered."""
+    assert render_skew_surfaces(disposition, observed) == ('', None)
 
 
 ANY_VERIFY_RESULT = VerifyResult(
@@ -118,6 +134,7 @@ class TestSkewEvidenceFrozenDataclass:
             implicated_commits=('abc123',),
             failing_tests=('test_foo',),
             overlap_files=('src/foo.py',),
+            weak_reasons=frozenset(),
         )
         assert evidence.implicated_commits == ('abc123',)
         assert evidence.failing_tests == ('test_foo',)
@@ -129,9 +146,27 @@ class TestSkewEvidenceFrozenDataclass:
             implicated_commits=('abc123',),
             failing_tests=('test_foo',),
             overlap_files=('src/foo.py',),
+            weak_reasons=frozenset(),
         )
         with pytest.raises(dataclasses.FrozenInstanceError):
             evidence.implicated_commits = ('def456',)  # type: ignore[misc]
+
+    @pytest.mark.parametrize(('weak_reasons', 'strength'), [
+        (frozenset(), EvidenceStrength.STRONG),
+        (frozenset({WeakEvidenceReason.GUARD_CLASS_FAILURE}), EvidenceStrength.WEAK),
+    ])
+    def test_strength_is_strong_only_without_weak_reasons(
+        self,
+        weak_reasons: frozenset[WeakEvidenceReason],
+        strength: EvidenceStrength,
+    ):
+        evidence = SkewEvidence(
+            implicated_commits=('abc123',),
+            failing_tests=('src/foo.py::test_foo',),
+            overlap_files=('src/foo.py',),
+            weak_reasons=weak_reasons,
+        )
+        assert evidence.strength is strength
 
 
 class TestMergeOutcomeDispositionField:
@@ -205,9 +240,9 @@ class TestMainRedShortCircuit:
             main_sha='main111',
             preexisting=True,
         ))
-        # (disposition, evidence, observed_evidence) — MAIN_RED short-circuits
-        # before any evidence is gathered, so both bundles are None.
-        assert result == (MergeFailureDisposition.MAIN_RED, None, None)
+        # (disposition, observed_evidence) — MAIN_RED short-circuits before
+        # any evidence is gathered.
+        assert result == (MergeFailureDisposition.MAIN_RED, None)
 
     def test_preexisting_true_never_reprobes_verify_failure_is_preexisting_on_main(
         self, monkeypatch: pytest.MonkeyPatch,
@@ -237,9 +272,9 @@ class TestMainRedShortCircuit:
             main_sha='main111',
             preexisting=True,
         ))
-        # (disposition, evidence, observed_evidence) — MAIN_RED short-circuits
-        # before any evidence is gathered, so both bundles are None.
-        assert result == (MergeFailureDisposition.MAIN_RED, None, None)
+        # (disposition, observed_evidence) — MAIN_RED short-circuits before
+        # any evidence is gathered.
+        assert result == (MergeFailureDisposition.MAIN_RED, None)
 
 
 # ---------------------------------------------------------------------------
@@ -513,7 +548,7 @@ class TestImplicatedLandings:
         merge_base_sha = _commit_file(repo, 'src/x.py', 'v1', 'init x')
         landing_sha = _commit_file(repo, 'src/x.py', 'v2', 'edit x on main')
 
-        implicated_commits, overlap_files = asyncio.run(
+        implicated_commits, overlap_files, _ancestry = asyncio.run(
             _implicated_landings(repo, merge_base_sha, landing_sha, {'src/x.py'}),
         )
         assert landing_sha in implicated_commits
@@ -528,7 +563,7 @@ class TestImplicatedLandings:
         merge_base_sha = _commit_file(repo, 'src/x.py', 'v1', 'init x')
         main_sha = _commit_file(repo, 'src/y.py', 'v1', 'add y on main')
 
-        implicated_commits, overlap_files = asyncio.run(
+        implicated_commits, overlap_files, _ancestry = asyncio.run(
             _implicated_landings(repo, merge_base_sha, main_sha, {'src/x.py'}),
         )
         assert implicated_commits == ()
@@ -543,7 +578,7 @@ class TestImplicatedLandings:
         non_git_dir = tmp_path / 'not_a_repo'
         non_git_dir.mkdir()
 
-        implicated_commits, overlap_files = asyncio.run(
+        implicated_commits, overlap_files, _ancestry = asyncio.run(
             _implicated_landings(non_git_dir, 'deadbeef', 'cafef00d', {'src/x.py'}),
         )
         assert implicated_commits == ()
@@ -601,7 +636,7 @@ class TestImplicatedLandingsAncestorFilter:
         merge_base, real_main_head, orphan_tip = _build_orphan_repo(repo)
 
         head_before = _head_sha(repo)
-        implicated_commits, overlap_files = asyncio.run(
+        implicated_commits, overlap_files, _ancestry = asyncio.run(
             _implicated_landings(
                 repo, merge_base, orphan_tip, {'src/x.py'},
                 real_main_head_sha=real_main_head,
@@ -631,7 +666,7 @@ class TestImplicatedLandingsAncestorFilter:
         # the landing remains an ancestor of the new real main HEAD.
         real_main_head = _commit_file(repo, 'src/z.py', 'zzz', 'later unrelated main tip')
 
-        implicated_commits, overlap_files = asyncio.run(
+        implicated_commits, overlap_files, _ancestry = asyncio.run(
             _implicated_landings(
                 repo, merge_base, landing, {'src/x.py'},
                 real_main_head_sha=real_main_head,
@@ -649,7 +684,7 @@ class TestImplicatedLandingsAncestorFilter:
         repo.mkdir()
         merge_base, _real_main_head, orphan_tip = _build_orphan_repo(repo)
 
-        implicated_commits, overlap_files = asyncio.run(
+        implicated_commits, overlap_files, _ancestry = asyncio.run(
             _implicated_landings(
                 repo, merge_base, orphan_tip, {'src/x.py'},
                 real_main_head_sha=None,
@@ -666,7 +701,7 @@ class TestImplicatedLandingsAncestorFilter:
         repo.mkdir()
         merge_base, _real_main_head, orphan_tip = _build_orphan_repo(repo)
 
-        implicated_commits, overlap_files = asyncio.run(
+        implicated_commits, overlap_files, _ancestry = asyncio.run(
             _implicated_landings(
                 repo, merge_base, orphan_tip, {'src/x.py'},
                 real_main_head_sha='0' * 40,  # a 40-hex SHA absent from the repo
@@ -861,7 +896,7 @@ class TestClassifyIntegrationSkew:
         _emit_workflow_verify(store, '2381', passed=True, branch='task/2381')
 
         head_before = _head_sha(repo)
-        disposition, evidence, _observed = asyncio.run(classify_merge_failure_disposition(
+        disposition, observed = asyncio.run(classify_merge_failure_disposition(
             verify_result=_XPY_FAILURE,
             branch='task/2381',
             merge_base_sha=merge_base_sha,
@@ -873,10 +908,10 @@ class TestClassifyIntegrationSkew:
         ))
 
         assert disposition == MergeFailureDisposition.INTEGRATION_SKEW
-        assert isinstance(evidence, SkewEvidence)
-        assert landing_sha in evidence.implicated_commits
-        assert 'src/x.py' in evidence.overlap_files
-        assert 'src/x.py::test_bar' in evidence.failing_tests
+        assert isinstance(observed, SkewEvidence)
+        assert landing_sha in observed.implicated_commits
+        assert 'src/x.py' in observed.overlap_files
+        assert 'src/x.py::test_bar' in observed.failing_tests
         # I2 read-only: the classifier never mutated the repo.
         assert _head_sha(repo) == head_before
         assert subprocess.run(
@@ -924,7 +959,7 @@ class TestClassifyIntegrationSkewCrossRun:
         # classify runs in a fresh post-restart run with NO green of its own.
         store_now = EventStore(db_path, run_id='run-now')
 
-        disposition, evidence, _observed = asyncio.run(classify_merge_failure_disposition(
+        disposition, observed = asyncio.run(classify_merge_failure_disposition(
             verify_result=_XPY_FAILURE,
             branch='task/2381',
             merge_base_sha=merge_base_sha,
@@ -936,7 +971,7 @@ class TestClassifyIntegrationSkewCrossRun:
         ))
 
         assert disposition == MergeFailureDisposition.INTEGRATION_SKEW
-        assert isinstance(evidence, SkewEvidence)
+        assert isinstance(observed, SkewEvidence)
 
 
 class TestClassifyBranchBug:
@@ -960,7 +995,7 @@ class TestClassifyBranchBug:
         store = _make_event_store(tmp_path)
         _emit_workflow_verify(store, '2381', passed=True, branch='task/2381')
 
-        disposition, evidence, _observed = asyncio.run(classify_merge_failure_disposition(
+        disposition, observed = asyncio.run(classify_merge_failure_disposition(
             verify_result=_XPY_FAILURE,
             branch='task/2381',
             merge_base_sha=merge_base_sha,
@@ -972,7 +1007,7 @@ class TestClassifyBranchBug:
         ))
 
         assert disposition == MergeFailureDisposition.BRANCH_BUG
-        assert evidence is None
+        _assert_renders_no_directive(disposition, observed)
 
 
 class TestClassifyIndeterminate:
@@ -1000,7 +1035,7 @@ class TestClassifyIndeterminate:
         repo, merge_base_sha, landing_sha = self._repo_with_implicated_landing(tmp_path)
         store = _make_event_store(tmp_path)  # empty: no workflow_verify rows
 
-        disposition, evidence, _observed = asyncio.run(classify_merge_failure_disposition(
+        disposition, observed = asyncio.run(classify_merge_failure_disposition(
             verify_result=_XPY_FAILURE,
             branch='task/2381',
             merge_base_sha=merge_base_sha,
@@ -1011,7 +1046,7 @@ class TestClassifyIndeterminate:
             event_store=store,
         ))
         assert disposition == MergeFailureDisposition.INDETERMINATE
-        assert evidence is None
+        _assert_renders_no_directive(disposition, observed)
 
     def test_implicated_landing_but_workflow_verify_failed_is_indeterminate(
         self, tmp_path: Path,
@@ -1025,7 +1060,7 @@ class TestClassifyIndeterminate:
         store = _make_event_store(tmp_path)
         _emit_workflow_verify(store, '2381', passed=False, branch='task/2381')
 
-        disposition, evidence, _observed = asyncio.run(classify_merge_failure_disposition(
+        disposition, observed = asyncio.run(classify_merge_failure_disposition(
             verify_result=_XPY_FAILURE,
             branch='task/2381',
             merge_base_sha=merge_base_sha,
@@ -1036,7 +1071,7 @@ class TestClassifyIndeterminate:
             event_store=store,
         ))
         assert disposition == MergeFailureDisposition.INDETERMINATE
-        assert evidence is None
+        _assert_renders_no_directive(disposition, observed)
 
     def test_repo_root_none_is_indeterminate(self, tmp_path: Path):
         """No repo to search -> evidence unavailable -> INDETERMINATE (never
@@ -1049,7 +1084,7 @@ class TestClassifyIndeterminate:
         store = _make_event_store(tmp_path)
         _emit_workflow_verify(store, '2381', passed=True)
 
-        disposition, evidence, _observed = asyncio.run(classify_merge_failure_disposition(
+        disposition, observed = asyncio.run(classify_merge_failure_disposition(
             verify_result=_XPY_FAILURE,
             branch='task/2381',
             merge_base_sha='base',
@@ -1060,7 +1095,7 @@ class TestClassifyIndeterminate:
             event_store=store,
         ))
         assert disposition == MergeFailureDisposition.INDETERMINATE
-        assert evidence is None
+        _assert_renders_no_directive(disposition, observed)
 
     def test_unextractable_failure_is_indeterminate(self, tmp_path: Path):
         """No candidate file could be identified from the failure (ambiguity)
@@ -1083,7 +1118,7 @@ class TestClassifyIndeterminate:
             cause_hint='',
             category='unknown',
         )
-        disposition, evidence, _observed = asyncio.run(classify_merge_failure_disposition(
+        disposition, observed = asyncio.run(classify_merge_failure_disposition(
             verify_result=opaque,
             branch='task/2381',
             merge_base_sha=merge_base_sha,
@@ -1094,7 +1129,7 @@ class TestClassifyIndeterminate:
             event_store=store,
         ))
         assert disposition == MergeFailureDisposition.INDETERMINATE
-        assert evidence is None
+        _assert_renders_no_directive(disposition, observed)
 
 
 class TestClassifyFailOpen:
@@ -1114,7 +1149,7 @@ class TestClassifyFailOpen:
 
         monkeypatch.setattr(md, '_extract_failing_tests_and_candidate_files', _boom)
 
-        disposition, evidence, _observed = asyncio.run(classify_merge_failure_disposition(
+        disposition, observed = asyncio.run(classify_merge_failure_disposition(
             verify_result=_XPY_FAILURE,
             branch='task/2381',
             merge_base_sha='base',
@@ -1125,7 +1160,7 @@ class TestClassifyFailOpen:
             event_store=None,
         ))
         assert disposition == MergeFailureDisposition.INDETERMINATE
-        assert evidence is None
+        _assert_renders_no_directive(disposition, observed)
 
 
 # ---------------------------------------------------------------------------
@@ -1157,7 +1192,7 @@ class TestClassifyOrphanSpeculativeNotSkew:
         store = _make_event_store(tmp_path)
         _emit_workflow_verify(store, '2381', passed=True, branch='task/2381')
 
-        disposition, evidence, _observed = asyncio.run(classify_merge_failure_disposition(
+        disposition, observed = asyncio.run(classify_merge_failure_disposition(
             verify_result=_XPY_FAILURE,
             branch='task/2381',
             merge_base_sha=merge_base,
@@ -1172,7 +1207,7 @@ class TestClassifyOrphanSpeculativeNotSkew:
         # ancestor filter the orphan is pruned -> empty implicated set falls
         # through to the honest BRANCH_BUG.
         assert disposition == MergeFailureDisposition.BRANCH_BUG
-        assert evidence is None
+        _assert_renders_no_directive(disposition, observed)
 
     def test_genuine_landing_plus_green_still_integration_skew(self, tmp_path: Path):
         from orchestrator.merge_lane.disposition import (
@@ -1192,7 +1227,7 @@ class TestClassifyOrphanSpeculativeNotSkew:
         store = _make_event_store(tmp_path)
         _emit_workflow_verify(store, '2381', passed=True, branch='task/2381')
 
-        disposition, evidence, _observed = asyncio.run(classify_merge_failure_disposition(
+        disposition, observed = asyncio.run(classify_merge_failure_disposition(
             verify_result=_XPY_FAILURE,
             branch='task/2381',
             merge_base_sha=merge_base,
@@ -1204,8 +1239,8 @@ class TestClassifyOrphanSpeculativeNotSkew:
             event_store=store,
         ))
         assert disposition == MergeFailureDisposition.INTEGRATION_SKEW
-        assert isinstance(evidence, SkewEvidence)
-        assert landing in evidence.implicated_commits
+        assert isinstance(observed, SkewEvidence)
+        assert landing in observed.implicated_commits
 
     def test_real_main_head_none_fails_open_to_integration_skew(self, tmp_path: Path):
         """An unresolved real-main (real_main_head_sha=None) degrades to today's
@@ -1223,7 +1258,7 @@ class TestClassifyOrphanSpeculativeNotSkew:
         store = _make_event_store(tmp_path)
         _emit_workflow_verify(store, '2381', passed=True, branch='task/2381')
 
-        disposition, evidence, _observed = asyncio.run(classify_merge_failure_disposition(
+        disposition, observed = asyncio.run(classify_merge_failure_disposition(
             verify_result=_XPY_FAILURE,
             branch='task/2381',
             merge_base_sha=merge_base,
@@ -1235,7 +1270,7 @@ class TestClassifyOrphanSpeculativeNotSkew:
             event_store=store,
         ))
         assert disposition == MergeFailureDisposition.INTEGRATION_SKEW
-        assert evidence is not None
+        assert observed is not None
 
 
 # ---------------------------------------------------------------------------
@@ -1301,7 +1336,7 @@ class TestClassifyHarnessRatchetNotSkew:
             category='test_failure',
         )
 
-        disposition, evidence, _observed = asyncio.run(classify_merge_failure_disposition(
+        disposition, observed = asyncio.run(classify_merge_failure_disposition(
             verify_result=kloc_cap_failure,
             branch='task/2381',
             merge_base_sha=merge_base,
@@ -1316,7 +1351,7 @@ class TestClassifyHarnessRatchetNotSkew:
         # INTEGRATION_SKEW today; zero parsed failing-test ids (I7) degrades
         # it to the honest INDETERMINATE instead.
         assert disposition == MergeFailureDisposition.INDETERMINATE
-        assert evidence is None
+        _assert_renders_no_directive(disposition, observed)
 
     def test_baseline_manifest_grandfathering_with_genuine_landing_is_indeterminate_not_skew(
         self, tmp_path: Path,
@@ -1351,7 +1386,7 @@ class TestClassifyHarnessRatchetNotSkew:
             category='test_failure',
         )
 
-        disposition, evidence, _observed = asyncio.run(classify_merge_failure_disposition(
+        disposition, observed = asyncio.run(classify_merge_failure_disposition(
             verify_result=baseline_failure,
             branch='task/2381',
             merge_base_sha=merge_base,
@@ -1365,7 +1400,7 @@ class TestClassifyHarnessRatchetNotSkew:
         # Same shape as the kLOC-cap case, over a SOURCE-file overlap: the
         # fix covers the whole guard/ratchet class, not just one guard.
         assert disposition == MergeFailureDisposition.INDETERMINATE
-        assert evidence is None
+        _assert_renders_no_directive(disposition, observed)
 
     def test_minimal_pair_genuine_failing_test_id_still_integration_skew(
         self, tmp_path: Path,
@@ -1392,7 +1427,7 @@ class TestClassifyHarnessRatchetNotSkew:
         store = _make_event_store(tmp_path)
         _emit_workflow_verify(store, '2381', passed=True, branch='task/2381')
 
-        disposition, evidence, _observed = asyncio.run(classify_merge_failure_disposition(
+        disposition, observed = asyncio.run(classify_merge_failure_disposition(
             verify_result=_XPY_FAILURE,
             branch='task/2381',
             merge_base_sha=merge_base,
@@ -1404,8 +1439,8 @@ class TestClassifyHarnessRatchetNotSkew:
             event_store=store,
         ))
         assert disposition == MergeFailureDisposition.INTEGRATION_SKEW
-        assert isinstance(evidence, SkewEvidence)
-        assert landing in evidence.implicated_commits
+        assert isinstance(observed, SkewEvidence)
+        assert landing in observed.implicated_commits
 
 
 # ---------------------------------------------------------------------------
@@ -1422,9 +1457,8 @@ class TestShellGuardNameWithGenuineLandingIsIndeterminate:
     honest INDETERMINATE.
 
     Each degrade case also asserts ``ClassificationResult.observed_evidence`` —
-    the GATHERED bundle, non-None regardless of verdict — stays distinct from
-    the adjudicated ``evidence``, which keeps its "non-None iff
-    INTEGRATION_SKEW" meaning."""
+    the GATHERED bundle, non-None regardless of verdict — and that it renders
+    no directive: only ``disposition`` says whether it IS a skew."""
 
     @staticmethod
     def _guard_landing_repo(repo: Path, guard_filename: str) -> tuple[str, str, str]:
@@ -1481,7 +1515,7 @@ class TestShellGuardNameWithGenuineLandingIsIndeterminate:
         with caplog.at_level(
             logging.WARNING, logger='orchestrator.merge_lane',
         ):
-            disposition, evidence, observed = asyncio.run(
+            disposition, observed = asyncio.run(
                 classify_merge_failure_disposition(
                     verify_result=guard_failure,
                     branch='task/2381',
@@ -1500,8 +1534,8 @@ class TestShellGuardNameWithGenuineLandingIsIndeterminate:
         assert disposition == MergeFailureDisposition.INDETERMINATE, (
             f'reify {reify_task}: guard name must not promote to skew'
         )
-        # The adjudicated slot stays narrow — non-None iff INTEGRATION_SKEW.
-        assert evidence is None
+        # A gathered bundle is not a skew verdict: no directive renders.
+        _assert_renders_no_directive(disposition, observed)
         # ...but the GATHERED bundle escapes, so a census can read out of
         # runs.db WHY the gate bit: landings were cited, zero node-shaped ids.
         assert observed is not None
@@ -1535,7 +1569,7 @@ class TestShellGuardNameWithGenuineLandingIsIndeterminate:
             guard_failure,
         )
         assert guard_filename in candidate_files
-        implicated_commits, _overlap = asyncio.run(
+        implicated_commits, _overlap, _ancestry = asyncio.run(
             _implicated_landings(
                 repo, merge_base, landing, candidate_files,
                 real_main_head_sha=real_main_head,
@@ -1576,7 +1610,7 @@ class TestShellGuardNameWithGenuineLandingIsIndeterminate:
         with caplog.at_level(
             logging.WARNING, logger='orchestrator.merge_lane',
         ):
-            disposition, evidence, observed = asyncio.run(
+            disposition, observed = asyncio.run(
                 classify_merge_failure_disposition(
                     verify_result=node_shaped_failure,
                     branch='task/2381',
@@ -1591,7 +1625,7 @@ class TestShellGuardNameWithGenuineLandingIsIndeterminate:
             )
 
         assert disposition == MergeFailureDisposition.INDETERMINATE
-        assert evidence is None
+        _assert_renders_no_directive(disposition, observed)
         assert observed is not None
         assert observed.failing_tests == ('tests/test_foo.py::test_bar',)
         assert landing in observed.implicated_commits
@@ -1613,8 +1647,8 @@ class TestShellGuardNameWithGenuineLandingIsIndeterminate:
         """reify 5187 — the ONE true skew in the 07-24..07-28 population. Same
         repo/landing/green shape as the degrade cases above but over a source
         file with a Rust-shaped failing-test id. This is the must-not-
-        over-correct boundary: on the PROMOTED path the gathered bundle and the
-        adjudicated bundle coincide."""
+        over-correct boundary: the PROMOTED path carries the same gathered
+        bundle as the degrade cases, now with an INTEGRATION_SKEW verdict."""
         from orchestrator.merge_lane.disposition import (
             MergeFailureDisposition,
             SkewEvidence,
@@ -1647,7 +1681,7 @@ class TestShellGuardNameWithGenuineLandingIsIndeterminate:
             category='test_failure',
         )
 
-        disposition, evidence, observed = asyncio.run(
+        disposition, observed = asyncio.run(
             classify_merge_failure_disposition(
                 verify_result=rust_failure,
                 branch='task/2381',
@@ -1661,18 +1695,16 @@ class TestShellGuardNameWithGenuineLandingIsIndeterminate:
             ),
         )
         assert disposition == MergeFailureDisposition.INTEGRATION_SKEW
-        assert isinstance(evidence, SkewEvidence)
-        assert landing in evidence.implicated_commits
-        assert 'objective_inheritance_e2e::inherits_from_parent' in evidence.failing_tests
-        # On the promoted path the gathered bundle IS the adjudicated bundle.
-        assert observed == evidence
+        assert isinstance(observed, SkewEvidence)
+        assert landing in observed.implicated_commits
+        assert 'objective_inheritance_e2e::inherits_from_parent' in observed.failing_tests
 
     def test_no_landings_control_is_branch_bug_with_no_observed_bundle(
         self, tmp_path: Path,
     ):
         """A shell-guard cause_hint whose file token matches NOTHING on main:
-        no landings implicated means there is no bundle to persist, so BOTH
-        elements are None. That is what keeps the BRANCH_BUG merge_attempt
+        no landings implicated means there is no bundle to persist, so
+        observed_evidence is None. That is what keeps the BRANCH_BUG merge_attempt
         row's payload byte-identical when step-10 widens the emit guard."""
         from orchestrator.merge_lane.disposition import (
             MergeFailureDisposition,
@@ -1689,7 +1721,7 @@ class TestShellGuardNameWithGenuineLandingIsIndeterminate:
         store = _make_event_store(tmp_path)
         _emit_workflow_verify(store, '2381', passed=True, branch='task/2381')
 
-        disposition, evidence, observed = asyncio.run(
+        disposition, observed = asyncio.run(
             classify_merge_failure_disposition(
                 # 'test_verify_scope.sh' is nowhere in this repo's history.
                 verify_result=_guard_failure('FAILED test_verify_scope.sh'),
@@ -1704,5 +1736,243 @@ class TestShellGuardNameWithGenuineLandingIsIndeterminate:
             ),
         )
         assert disposition == MergeFailureDisposition.BRANCH_BUG
-        assert evidence is None
+        _assert_renders_no_directive(disposition, observed)
         assert observed is None
+
+
+# ---------------------------------------------------------------------------
+# task 5289 — every gathered bundle is assessed for weak-evidence conditions
+# ---------------------------------------------------------------------------
+
+_REGISTRY_FILE = 'fused-memory/scripts/check_bare_magicmock_config.py'
+
+# Modelled on esc-4926-5: a node-shaped id whose assertion names a per-path
+# registry file and an unrelated key path inside it.
+_REGISTRY_FAILURE = VerifyResult(
+    passed=False,
+    test_output=(
+        'FAILED fused-memory/tests/test_bare_magicmock_config.py::test_registry_current'
+        f" - AssertionError: {_REGISTRY_FILE}: lower "
+        "_WALL_CLOCK_DEADLINE_DEBT['orchestrator/tests/test_merge_queue.py'] "
+        'from 317 to 309'
+    ),
+    lint_output='',
+    type_output='',
+    summary='1 failed',
+    cause_hint='',
+    category='test_failure',
+)
+
+_SILENT_FALLTHROUGH_ALLOWLIST = 'tests/repo_guards/silent_fallthrough_allowlist.py'
+
+# Modelled on esc-4949-8: the whole-tree silent-fallthrough gate names the
+# allowlist it found stale.
+_SILENT_FALLTHROUGH_FAILURE = VerifyResult(
+    passed=False,
+    test_output=(
+        'FAILED tests/repo_guards/test_silent_fallthrough_gate.py'
+        '::TestWholeTreeGate::test_no_violations_outside_allowlist'
+        ' - AssertionError: sites missing from ' + _SILENT_FALLTHROUGH_ALLOWLIST
+        + ': scripts/check_write_triage_attach_consumption.py:301'
+        ' [_import_judge_if_present] [sig-b]'
+    ),
+    lint_output='',
+    type_output='',
+    summary='1 failed',
+    cause_hint='',
+    category='test_failure',
+)
+
+
+def _classify_landing(
+    tmp_path: Path,
+    verify_result: VerifyResult,
+    landing_files: dict[str, str],
+    *,
+    confirm_on_main: bool = True,
+    real_main_head: str | None = None,
+) -> tuple[MergeFailureDisposition, SkewEvidence | None, str]:
+    """merge-base -> one landing touching *landing_files* -> a later
+    unrelated main tip. With *confirm_on_main* that tip is the real main
+    HEAD, so the landing is a confirmed ancestor; without it
+    *real_main_head* is passed through verbatim."""
+    repo = tmp_path / 'repo'
+    repo.mkdir()
+    _init_git_repo(repo)
+    for rel in landing_files:
+        merge_base = _commit_file(repo, rel, 'v1', f'init {rel}')
+    for rel, content in landing_files.items():
+        (repo / rel).write_text(content)
+        subprocess.run(['git', 'add', rel], cwd=repo, check=True, capture_output=True)
+    subprocess.run(
+        ['git', 'commit', '-q', '-m', 'landing on main'],
+        cwd=repo, check=True, capture_output=True,
+    )
+    landing = _head_sha(repo)
+    tip = _commit_file(repo, 'src/z.py', 'zzz', 'later unrelated main tip')
+    head = tip if confirm_on_main else real_main_head
+
+    store = _make_event_store(tmp_path)
+    _emit_workflow_verify(store, '5289', passed=True, branch='task/5289')
+    disposition, observed = asyncio.run(classify_merge_failure_disposition(
+        verify_result=verify_result,
+        branch='task/5289',
+        merge_base_sha=merge_base,
+        main_sha=landing,
+        real_main_head_sha=head,
+        preexisting=False,
+        task_id='5289',
+        repo_root=repo,
+        event_store=store,
+    ))
+    return disposition, observed, landing
+
+
+class TestSkewEvidenceWeakReasons:
+    """The classifier assesses every gathered bundle (promoted and degraded)
+    for the conditions that make a file-overlap citation weak evidence. The
+    disposition decision itself is untouched by the assessment."""
+
+    def test_confirmed_node_shaped_source_overlap_is_strong(self, tmp_path: Path):
+        disposition, observed, landing = _classify_landing(
+            tmp_path, _XPY_FAILURE, {'src/x.py': 'v2'},
+        )
+        assert disposition == MergeFailureDisposition.INTEGRATION_SKEW
+        assert observed is not None
+        assert landing in observed.implicated_commits
+        assert observed.weak_reasons == frozenset()
+        assert observed.strength is EvidenceStrength.STRONG
+
+    @pytest.mark.parametrize('real_main_head', [None, 'f' * 40], ids=['absent', 'unknown-sha'])
+    def test_unconfirmed_citation_is_weak_but_still_skew(
+        self, tmp_path: Path, real_main_head: str | None,
+    ):
+        disposition, observed, _landing = _classify_landing(
+            tmp_path, _XPY_FAILURE, {'src/x.py': 'v2'},
+            confirm_on_main=False, real_main_head=real_main_head,
+        )
+        assert disposition == MergeFailureDisposition.INTEGRATION_SKEW
+        assert observed is not None
+        assert observed.weak_reasons == frozenset(
+            {WeakEvidenceReason.CITATION_NOT_CONFIRMED_ON_MAIN},
+        )
+
+    def test_confirmation_reuses_the_ancestor_filter_verdicts(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ):
+        """When real main's HEAD differs from main_sha, the ancestor filter has
+        already asked ``git merge-base --is-ancestor`` of every cited SHA, so
+        the confirmation reuses those verdicts: one spawn per SHA, not two."""
+        from orchestrator.merge_lane import disposition as disposition_module
+
+        checked: list[tuple[str, str]] = []
+        real_check = disposition_module._is_commit_ancestor_of
+
+        async def counting_check(repo_root: Path, commit: str, ancestor_ref: str):
+            checked.append((commit, ancestor_ref))
+            return await real_check(repo_root, commit, ancestor_ref)
+
+        monkeypatch.setattr(disposition_module, '_is_commit_ancestor_of', counting_check)
+        disposition, observed, landing = _classify_landing(
+            tmp_path, _XPY_FAILURE, {'src/x.py': 'v2'},
+        )
+        assert disposition == MergeFailureDisposition.INTEGRATION_SKEW
+        assert observed is not None
+        assert observed.weak_reasons == frozenset()
+        assert [commit for commit, _ref in checked] == [landing]
+
+    def test_mixed_guard_output_is_weak_but_still_skew(self, tmp_path: Path):
+        mixed = dataclasses.replace(
+            _XPY_FAILURE, cause_hint='FAILED test_harness_kloc_cap.sh',
+        )
+        disposition, observed, _landing = _classify_landing(
+            tmp_path, mixed, {'src/x.py': 'v2', 'test_harness_kloc_cap.sh': 'v2'},
+        )
+        assert disposition == MergeFailureDisposition.INTEGRATION_SKEW
+        assert observed is not None
+        assert observed.weak_reasons == frozenset({WeakEvidenceReason.GUARD_CLASS_FAILURE})
+
+    def test_registry_only_overlap_is_weak(self, tmp_path: Path):
+        disposition, observed, _landing = _classify_landing(
+            tmp_path, _REGISTRY_FAILURE, {_REGISTRY_FILE: 'v2'},
+        )
+        assert disposition == MergeFailureDisposition.INTEGRATION_SKEW
+        assert observed is not None
+        assert observed.overlap_files == (_REGISTRY_FILE,)
+        assert observed.weak_reasons == frozenset({WeakEvidenceReason.REGISTRY_ONLY_OVERLAP})
+
+    @pytest.mark.defect('review:5289:3ac1426ff826')
+    def test_silent_fallthrough_allowlist_only_overlap_is_weak(self, tmp_path: Path):
+        disposition, observed, _landing = _classify_landing(
+            tmp_path, _SILENT_FALLTHROUGH_FAILURE, {_SILENT_FALLTHROUGH_ALLOWLIST: 'v2'},
+        )
+        assert disposition == MergeFailureDisposition.INTEGRATION_SKEW
+        assert observed is not None
+        assert observed.overlap_files == (_SILENT_FALLTHROUGH_ALLOWLIST,)
+        assert observed.weak_reasons == frozenset({WeakEvidenceReason.REGISTRY_ONLY_OVERLAP})
+
+    def test_registry_plus_named_source_overlap_is_not_registry_only(self, tmp_path: Path):
+        disposition, observed, _landing = _classify_landing(
+            tmp_path, _REGISTRY_FAILURE,
+            {_REGISTRY_FILE: 'v2', 'orchestrator/tests/test_merge_queue.py': 'v2'},
+        )
+        assert disposition == MergeFailureDisposition.INTEGRATION_SKEW
+        assert observed is not None
+        assert 'orchestrator/tests/test_merge_queue.py' in observed.overlap_files
+        assert WeakEvidenceReason.REGISTRY_ONLY_OVERLAP not in observed.weak_reasons
+
+    def test_degraded_guard_only_bundle_is_assessed_too(self, tmp_path: Path):
+        cause_hint, guard_filename, _reify_task = _LIVE_SHELL_GUARD_CAUSE_HINTS[0]
+        disposition, observed, _landing = _classify_landing(
+            tmp_path, _guard_failure(cause_hint), {guard_filename: 'v2'},
+        )
+        assert disposition == MergeFailureDisposition.INDETERMINATE
+        assert observed is not None
+        assert {
+            WeakEvidenceReason.NO_NODE_SHAPED_TEST_ID,
+            WeakEvidenceReason.GUARD_CLASS_FAILURE,
+        } <= observed.weak_reasons
+
+    def test_xdist_group_suffix_is_stripped_from_failing_ids(self, tmp_path: Path):
+        grouped = dataclasses.replace(
+            _XPY_FAILURE,
+            test_output='FAILED src/x.py::test_bar@merge_lane_ratchet - AssertionError',
+        )
+        _disposition, observed, _landing = _classify_landing(
+            tmp_path, grouped, {'src/x.py': 'v2'},
+        )
+        assert observed is not None
+        assert observed.failing_tests == ('src/x.py::test_bar',)
+
+
+class TestPerPathRegistryFiles:
+    """Every registry entry must be a tracked path that earns
+    REGISTRY_ONLY_OVERLAP on its own, so a moved registry file cannot leave a
+    dead entry behind."""
+
+    @pytest.mark.parametrize('path', sorted(PER_PATH_REGISTRY_FILES), ids=str)
+    def test_entry_is_a_tracked_file(self, path: str):
+        checkout_root = Path(__file__).resolve().parents[2]
+        result = subprocess.run(
+            ['git', 'ls-files', '--error-unmatch', '--', path],
+            cwd=checkout_root, capture_output=True, text=True,
+        )
+        assert result.returncode == 0, (
+            f'registry entry {path} is not a tracked file: {result.stderr}'
+        )
+
+    @pytest.mark.parametrize('path', sorted(PER_PATH_REGISTRY_FILES), ids=str)
+    def test_entry_alone_earns_registry_only_overlap(self, tmp_path: Path, path: str):
+        failure = dataclasses.replace(
+            _REGISTRY_FAILURE,
+            test_output=(
+                'FAILED tests/test_registry_gate.py::test_registry_current'
+                f' - AssertionError: stale entry in {path}'
+            ),
+        )
+        _disposition, observed, _landing = _classify_landing(
+            tmp_path, failure, {path: 'v2'},
+        )
+        assert observed is not None
+        assert observed.overlap_files == (path,)
+        assert observed.weak_reasons == frozenset({WeakEvidenceReason.REGISTRY_ONLY_OVERLAP})

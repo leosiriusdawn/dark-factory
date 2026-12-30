@@ -1,0 +1,361 @@
+prd: plans/write-triage-shadow-prd.md
+schema_version: 1
+signal_leaves:
+- κ
+tasks:
+- label: α
+  title: Check an ordinary amendment against its final parent
+  capabilities:
+  - name: existing-wiring
+    binding: '`grep:fused-memory/src/fused_memory/server/write_triage_judge.py::_call_openai_responses` `grep:fused-memory/src/fused_memory/server/write_triage.py::_guard_attach` The judge calls Responses and the guard checks canonical_id separately from source.'
+    verdict: PASS
+  - name: guarded-decision
+    binding: built here by α in fused-memory/src/fused_memory/server/triage_candidate.py
+    verdict: PASS
+    delivered_check:
+      kind: grep
+      pattern: def decide_candidate
+      expect: present
+      paths:
+      - fused-memory/src/fused_memory/server/triage_candidate.py
+  - name: limits-and-fallback
+    binding: built here by α in fused-memory/tests/test_triage_candidate.py
+    verdict: PASS
+    delivered_check:
+      kind: grep
+      pattern: test_candidate_boundaries
+      expect: present
+      paths:
+      - fused-memory/tests/test_triage_candidate.py
+  task_id: 14594
+- label: β
+  title: Persist rollout epochs and reconcile observations after a crash
+  capabilities:
+  - name: existing-wiring
+    binding: '`grep:fused-memory/src/fused_memory/server/main.py::run_server` `grep:fused-memory/src/fused_memory/services/write_journal.py::WriteJournal.log_mem0_intent` Service startup opens the existing stores. The journal records intents. Neither owns rollout authority today.'
+    verdict: PASS
+  - name: durable-state
+    binding: built here by β in fused-memory/src/fused_memory/services/triage_store.py
+    verdict: PASS
+    delivered_check:
+      kind: grep
+      pattern: class TriageStore
+      expect: present
+      paths:
+      - fused-memory/src/fused_memory/services/triage_store.py
+  - name: recovery
+    binding: built here by β in fused-memory/tests/test_triage_store.py
+    verdict: PASS
+    delivered_check:
+      kind: grep
+      pattern: test_epoch_recovery
+      expect: present
+      paths:
+      - fused-memory/tests/test_triage_store.py
+  task_id: 14595
+- label: γ
+  title: Correlate shadow decisions with durable writes and baseline costs
+  capabilities:
+  - name: existing-wiring
+    binding: '`grep:fused-memory/src/fused_memory/server/tools.py::create_mcp_server` `grep:fused-memory/src/fused_memory/services/memory_service.py::MemoryService._write_mem0_leg` MCP derives write_key, enters replay and invokes triage_write. The service logs the Mem0 intent before the backend call.'
+    verdict: PASS
+  - name: observer
+    binding: built here by γ in fused-memory/src/fused_memory/server/triage_observer.py
+    verdict: PASS
+    delivered_check:
+      kind: grep
+      pattern: class TriageObserver
+      expect: present
+      paths:
+      - fused-memory/src/fused_memory/server/triage_observer.py
+  - name: handler-hook
+    binding: built here by γ in fused-memory/src/fused_memory/server/tools.py
+    verdict: PASS
+    delivered_check:
+      kind: grep
+      pattern: triage_observer
+      expect: present
+      paths:
+      - fused-memory/src/fused_memory/server/tools.py
+  - name: replay-once
+    binding: built here by γ in fused-memory/tests/test_triage_replay.py
+    verdict: PASS
+    delivered_check:
+      kind: grep
+      pattern: test_shadow_replay_once
+      expect: present
+      paths:
+      - fused-memory/tests/test_triage_replay.py
+  task_id: 14596
+- label: δ
+  title: Show authorized related notes without grouping standalone hits
+  capabilities:
+  - name: existing-wiring
+    binding: '`grep:fused-memory/src/fused_memory/server/tools.py::create_mcp_server` `grep:fused-memory/src/fused_memory/server/grouped_read.py::group_search_results` Search groups hits and exact reads use group_memory_document. Metadata reads have a separate raw response path.'
+    verdict: PASS
+  - name: bounded-decoration
+    binding: built here by δ in fused-memory/src/fused_memory/server/related_notes.py
+    verdict: PASS
+    delivered_check:
+      kind: grep
+      pattern: def decorate_related_notes
+      expect: present
+      paths:
+      - fused-memory/src/fused_memory/server/related_notes.py
+  - name: server-ownership
+    binding: built here by δ in fused-memory/src/fused_memory/memory_metadata.py
+    verdict: PASS
+    delivered_check:
+      kind: grep
+      pattern: RELATED_NOTE
+      expect: present
+      paths:
+      - fused-memory/src/fused_memory/memory_metadata.py
+  - name: rank-preserved
+    binding: built here by δ in fused-memory/tests/test_related_notes.py
+    verdict: PASS
+    delivered_check:
+      kind: grep
+      pattern: test_direct_hit_order
+      expect: present
+      paths:
+      - fused-memory/tests/test_related_notes.py
+  task_id: 14597
+- label: δ2
+  title: Render related notes in dispatched context and task hints
+  capabilities:
+  - name: existing-wiring
+    binding: '`grep:orchestrator/src/orchestrator/agents/memory_recall.py::render_results` The dispatch renderer consumes grouped child bullets. It needs an explicit related_notes path.'
+    verdict: PASS
+  - name: briefing-wire
+    binding: built here by δ2 in orchestrator/src/orchestrator/agents/memory_recall.py
+    verdict: PASS
+    delivered_check:
+      kind: grep
+      pattern: related_notes
+      expect: present
+      paths:
+      - orchestrator/src/orchestrator/agents/memory_recall.py
+  - name: dispatch-evidence
+    binding: built here by δ2 in orchestrator/tests/test_related_note_briefing.py
+    verdict: PASS
+    delivered_check:
+      kind: grep
+      pattern: test_related_note_context
+      expect: present
+      paths:
+      - orchestrator/tests/test_related_note_briefing.py
+  task_id: 14598
+- label: ε
+  title: Audit paired sweep records, reader harm and briefing clutter
+  capabilities:
+  - name: existing-wiring
+    binding: '`grep:fused-memory/src/fused_memory/maintenance/link_heal_sweep.py::run_sweep` `grep:fused-memory/src/fused_memory/maintenance/link_adjudicator.py::configured_adjudicator` `grep:fused-memory/calibration/write_triage_rater_brief_v2.md` Nightly planning writes examinations via the ledger. The calibrated brief supplies the separate conflict and loss questions.'
+    verdict: PASS
+  - name: paired-sweep
+    binding: built here by ε in fused-memory/src/fused_memory/maintenance/triage_sweep_evidence.py
+    verdict: PASS
+    delivered_check:
+      kind: grep
+      pattern: def first_examinations
+      expect: present
+      paths:
+      - fused-memory/src/fused_memory/maintenance/triage_sweep_evidence.py
+  - name: audit-runner
+    binding: built here by ε in fused-memory/scripts/triage_audit.py
+    verdict: PASS
+    delivered_check:
+      kind: grep
+      pattern: def main
+      expect: present
+      paths:
+      - fused-memory/scripts/triage_audit.py
+  - name: blind-review
+    binding: built here by ε in fused-memory/tests/test_triage_audit.py
+    verdict: PASS
+    delivered_check:
+      kind: grep
+      pattern: test_blind_preview_audit
+      expect: present
+      paths:
+      - fused-memory/tests/test_triage_audit.py
+  task_id: 14599
+- label: ζ
+  title: Compute frozen shadow decisions and cumulative rollout health
+  capabilities:
+  - name: existing-wiring
+    binding: '`grep:fused-memory/src/fused_memory/maintenance/link_heal.py::verdict_outcome` The repair outcome table consumes the same membership vocabulary. No historical rollout gate is assumed.'
+    verdict: PASS
+  - name: decision-policy
+    binding: built here by ζ in fused-memory/src/fused_memory/maintenance/triage_gates.py
+    verdict: PASS
+    delivered_check:
+      kind: grep
+      pattern: def evaluate_rollout
+      expect: present
+      paths:
+      - fused-memory/src/fused_memory/maintenance/triage_gates.py
+  - name: historical-replay
+    binding: built here by ζ in fused-memory/tests/test_triage_gates.py
+    verdict: PASS
+    delivered_check:
+      kind: grep
+      pattern: test_guarded_replay
+      expect: present
+      paths:
+      - fused-memory/tests/test_triage_gates.py
+  - name: paired-bounds
+    binding: built here by ζ in fused-memory/src/fused_memory/maintenance/triage_statistics.py
+    verdict: PASS
+    delivered_check:
+      kind: grep
+      pattern: def paired_interval
+      expect: present
+      paths:
+      - fused-memory/src/fused_memory/maintenance/triage_statistics.py
+  task_id: 14600
+- label: η
+  title: Supervise the trial and give operators durable status and stop controls
+  capabilities:
+  - name: existing-wiring
+    binding: '`grep:fused-memory/src/fused_memory/server/main.py::run_server` `grep:scripts/orchestrator-watchdog.py::_cli` `grep:fused-memory/src/fused_memory/config/reload.py::apply_reload` Startup owns background work and the watchdog drives deployment checks. Restart-only settings must resist reload.'
+    verdict: PASS
+  - name: controller
+    binding: built here by η in fused-memory/src/fused_memory/server/triage_controller.py
+    verdict: PASS
+    delivered_check:
+      kind: grep
+      pattern: class TriageController
+      expect: present
+      paths:
+      - fused-memory/src/fused_memory/server/triage_controller.py
+  - name: startup
+    binding: built here by η in fused-memory/src/fused_memory/server/main.py
+    verdict: PASS
+    delivered_check:
+      kind: grep
+      pattern: triage_controller
+      expect: present
+      paths:
+      - fused-memory/src/fused_memory/server/main.py
+  - name: independent-watch
+    binding: built here by η in scripts/orchestrator-watchdog.py
+    verdict: PASS
+    delivered_check:
+      kind: grep
+      pattern: triage_watchdog
+      expect: present
+      paths:
+      - scripts/orchestrator-watchdog.py
+  - name: operator-control
+    binding: built here by η in fused-memory/scripts/triage_rollout.py
+    verdict: PASS
+    delivered_check:
+      kind: grep
+      pattern: def main
+      expect: present
+      paths:
+      - fused-memory/scripts/triage_rollout.py
+  task_id: 14601
+- label: θ
+  title: Apply one authorized filing decision at the live write boundary
+  capabilities:
+  - name: existing-wiring
+    binding: '`grep:fused-memory/src/fused_memory/server/tools.py::create_mcp_server` `grep:fused-memory/src/fused_memory/services/memory_service.py::MemoryService.add_memory` The handler reaches a journaled service add. No second write path is required.'
+    verdict: PASS
+  - name: live-coordinator
+    binding: built here by θ in fused-memory/src/fused_memory/server/triage_writer.py
+    verdict: PASS
+    delivered_check:
+      kind: grep
+      pattern: def finalize_triage
+      expect: present
+      paths:
+      - fused-memory/src/fused_memory/server/triage_writer.py
+  - name: live-hook
+    binding: built here by θ in fused-memory/src/fused_memory/server/tools.py
+    verdict: PASS
+    delivered_check:
+      kind: grep
+      pattern: triage_writer
+      expect: present
+      paths:
+      - fused-memory/src/fused_memory/server/tools.py
+  - name: stop-race
+    binding: built here by θ in fused-memory/tests/test_triage_stop_race.py
+    verdict: PASS
+    delivered_check:
+      kind: grep
+      pattern: test_stop_at_intent
+      expect: present
+      paths:
+      - fused-memory/tests/test_triage_stop_race.py
+  task_id: 14602
+- label: ι
+  title: Prove the full shadow to canary sequence and safe stops end to end
+  capabilities:
+  - name: existing-wiring
+    binding: '`grep:fused-memory/src/fused_memory/server/main.py::run_server` `grep:orchestrator/src/orchestrator/agents/memory_recall.py::render_results` Existing process and dispatch entry points anchor both ends of the integration proof.'
+    verdict: PASS
+  - name: full-sequence
+    binding: built here by ι in fused-memory/tests/test_triage_rollout_integration.py
+    verdict: PASS
+    delivered_check:
+      kind: grep
+      pattern: test_shadow_canary_full
+      expect: present
+      paths:
+      - fused-memory/tests/test_triage_rollout_integration.py
+  - name: abort-sequence
+    binding: built here by ι in fused-memory/tests/test_triage_rollout_integration.py
+    verdict: PASS
+    delivered_check:
+      kind: grep
+      pattern: test_rollout_safe_stop
+      expect: present
+      paths:
+      - fused-memory/tests/test_triage_rollout_integration.py
+  - name: gate-runner
+    binding: built here by ι in scripts/check-triage-rollout.py
+    verdict: PASS
+    delivered_check:
+      kind: grep
+      pattern: def main
+      expect: present
+      paths:
+      - scripts/check-triage-rollout.py
+  task_id: 14603
+- label: κ
+  title: Commission baseline measurement after recalibration and integration proof
+  capabilities:
+  - name: existing-wiring
+    binding: '`grep:scripts/orchestrator-watchdog.py::FM_WATCHED_PATHS` `grep:scripts/orchestrator-watchdog.py::fused_memory_staleness_pass` `grep:plans/local-embedder-cutover-prd.md` Watched source changes trigger the normal staleness deployment path. Task 6807 supplies effective bands.'
+    verdict: PASS
+  - name: watched-release
+    binding: built here by κ in fused-memory/src/fused_memory/server/triage_release.py
+    verdict: PASS
+    delivered_check:
+      kind: grep
+      pattern: COMMISSIONED_POLICY
+      expect: present
+      paths:
+      - fused-memory/src/fused_memory/server/triage_release.py
+  - name: matching-config
+    binding: built here by κ in fused-memory/config/config.yaml
+    verdict: PASS
+    delivered_check:
+      kind: grep
+      pattern: triage_rollout
+      expect: present
+      paths:
+      - fused-memory/config/config.yaml
+  - name: commissioning-test
+    binding: built here by κ in fused-memory/tests/test_triage_commission.py
+    verdict: PASS
+    delivered_check:
+      kind: grep
+      pattern: test_commission_baseline
+      expect: present
+      paths:
+      - fused-memory/tests/test_triage_commission.py
+  task_id: 14604

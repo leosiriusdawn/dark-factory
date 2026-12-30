@@ -23,14 +23,18 @@ class _UnsetGate:
 GATE_UNSET = _UnsetGate()
 
 InjectedGate = UsageGate | None | _UnsetGate
-"""A ``usage_gate=`` argument: a borrowed gate, ``None`` (deliberately ungated), or
-:data:`GATE_UNSET` (build one and own it)."""
+"""A ``usage_gate=`` argument: a borrowed gate, ``None`` (no account pool: dispatch on
+the ambient credential; a cap is still waited out, see
+``shared/src/shared/cli_invoke.py``), or :data:`GATE_UNSET` (build one and own it)."""
 
 GateFactory = Callable[[OrchestratorConfig], Awaitable[UsageGate | None]]
 
 
 async def build_eval_usage_gate(orch_config: OrchestratorConfig) -> UsageGate | None:
-    """The account-failover gate for an eval, or ``None`` when it degrades to ungated."""
+    """The account-failover gate for an eval, or ``None`` when it degrades to ungated.
+
+    ``None`` means no failover, not no cap wait: the retry loop still waits a cap out.
+    """
     if not orch_config.usage_cap.enabled:
         return None
     try:

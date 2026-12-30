@@ -28,6 +28,15 @@ const {
   CHROME_ENDPOINTS: POLL_CHROME_ENDPOINTS,
 } = window.DF_POLL_SCOPE;
 
+// scheduler_wire.js's inverse of the compact /scheduler wire. Module scope, no
+// fallback, RENAMED, like the destructures above: scheduler_wire.js owns the
+// bare name.
+const { expandSchedulerWire: expandSchedulerPayload } = window.DF_SCHEDULER_WIRE;
+
+// tasks_wire.js's inverse of the compact /tasks TASKS_SNAPSHOT entries. RENAMED
+// for the same reason: tasks_wire.js owns the bare name.
+const { expandTasksSnapshot: expandTasksPayload } = window.DF_TASKS_WIRE;
+
 // How the wire delivers a key: 'plain' is a bare value, 'datum' is the
 // five-key envelope data/datum.py::Datum.to_wire() emits. Two shared frozen
 // objects rather than a fresh literal per row — a spec is a declaration, not
@@ -42,6 +51,13 @@ const {
 // done-count pips at their seed, which looks exactly like a wedged endpoint.
 // Consumers of those nested Datums stamp them with the /tasks receipt
 // (withReceipt). This registry is the ONE place a later leaf flips a row.
+//
+// A spec may also carry `decode`, which heldValue runs over the value before
+// it is stored. refreshOne decodes every key of a response before storing any,
+// so a throw refuses the WHOLE response: it reaches refreshOne's catch, every
+// key keeps its prior value, and the response is recorded as failed. A decoded
+// key may therefore share its endpoint with plain ones, as TASKS_SNAPSHOT
+// shares /tasks with the banner keys.
 const PLAIN = Object.freeze({ kind: 'plain' });
 const DATUM = Object.freeze({ kind: 'datum' });
 
@@ -52,16 +68,19 @@ function fromBody(bodyKey, spec) {
   return Object.freeze({ ...spec, bodyKey });
 }
 
+// A keySpec whose wire value is decoded into the shape DF_DATA holds.
+function decodedBy(decode, spec = PLAIN) {
+  return Object.freeze({ ...spec, decode });
+}
+
 // Endpoint → {DF_DATA key: spec} map, parameterised on the active window chip.
 // Only the four windowed endpoints append ?window=; the rest stay static.
 //
-// THE KEY NAMES ARE QUOTED, and must stay quoted. Four Python structural tests
-// — test_tab_curator.py, test_tab_escalations.py,
-// test_tab_escalation_analytics.py and test_tab_memory_evals.py — assert their
-// endpoint is registered here by searching this shipped source for `'KEY'` or
-// `"KEY"`. Unquoting them is silent: the registry still works and those four
-// tests fail with "add it as the mapped key", naming a key that is in fact
-// already present.
+// THE KEY NAMES ARE QUOTED, and must stay quoted. A Python structural test,
+// test_tab_curator.py, asserts its endpoint is registered here by searching
+// this shipped source for `'KEY'` or `"KEY"`. Unquoting them is silent: the
+// registry still works and that test fails with "add it as the mapped key",
+// naming a key that is in fact already present.
 function endpointsFor(win) {
   const w = encodeURIComponent(win);
   return {
@@ -69,7 +88,7 @@ function endpointsFor(win) {
     '/api/v2/dashboard/tasks':                        { 'TASKS_OFFLINE': PLAIN, 'TASKS_OFFLINE_PROJECTS': PLAIN,
                                                         'TASKS_DEGRADED_PROJECTS': PLAIN, 'TASKS_COUNT_UNKNOWN_PROJECTS': PLAIN,
                                                         'TASKS_COUNT_STALE_PROJECTS': PLAIN, 'TASKS_PROJECT_COUNT': PLAIN,
-                                                        'TASKS_SNAPSHOT': PLAIN },
+                                                        'TASKS_SNAPSHOT': decodedBy(expandTasksPayload) },
     '/api/v2/dashboard/invariants':                   { 'INVARIANTS': PLAIN },
     '/api/v2/dashboard/memory':                       { 'MEMORY_STATUS': PLAIN },
     '/api/v2/dashboard/memory-graphs':                { 'MEMORY_OPS': PLAIN },
@@ -80,7 +99,7 @@ function endpointsFor(win) {
     [`/api/v2/dashboard/performance?window=${w}`]:    { 'PERFORMANCE': PLAIN, 'PERFORMANCE_LISTING': PLAIN },
     [`/api/v2/dashboard/burndown?window=${w}`]:       { 'BURNDOWN': PLAIN, 'BURNDOWN_BY_PROJECT': PLAIN },
     '/api/v2/dashboard/curator':                      { 'CURATOR_STATE': PLAIN },
-    '/api/v2/dashboard/scheduler':                    { 'SCHEDULER': PLAIN },
+    '/api/v2/dashboard/scheduler':                    { 'SCHEDULER': decodedBy(expandSchedulerPayload) },
     '/api/v2/dashboard/escalations':                  { 'ESCALATIONS': PLAIN },
     '/api/v2/dashboard/escalation-analytics':         { 'ESCALATION_ANALYTICS': PLAIN },
     '/api/v2/dashboard/memory-evals':                 { 'MEMORY_EVALS': PLAIN },
@@ -98,15 +117,17 @@ const NARROWED_POLL_URLS = Object.freeze({
 });
 
 // Keys fetched on a USER ACTION rather than by the poll loop, each parameterised
-// by the one value its caller already holds. Four declared rows today:
+// by the one value its caller already holds. Five declared rows today:
 // `terminal`, through which tab_tasks.jsx and, via
 // task_snapshot.js::createTerminalWindowHooks, tabs.jsx::OrchTab fetch
 // `?terminal=<project>`; `taskProse`, a task's description/details
 // addressed by its row's own uid (`<project>/T-<id>`), which the Task Detail
 // pane reads for the selected task and the Escalations drawer for the linked
 // one; `quality`, the Quality tab's one read, addressed by the canonical
-// query qualityQuery builds; and `qualitySnapshotDiff`, one snapshot point's
-// instrument --diff text, addressed by the query snapshotDiffQuery builds.
+// query qualityQuery builds; `qualitySnapshotDiff`, one snapshot point's
+// instrument --diff text, addressed by the query snapshotDiffQuery builds;
+// and `escalationRecord`, one escalation's full record, which the Escalations
+// sidebar reads, addressed by the path suffix escalationAddress builds.
 //
 // A ROW CARRIES BUILDERS, NOT TEMPLATE STRINGS, and nothing re-derives either
 // one at a call site — a caller holds the parameter and asks for the row, so
@@ -167,6 +188,15 @@ const ON_DEMAND_KEYS = {
     fields: Object.freeze(['QUALITY_SNAPSHOT_DIFF']),
     retain: 8,
   },
+  // One escalation's full record, for the Escalations sidebar. PLAIN: the
+  // record is prose, not a measurement.
+  escalationRecord: {
+    url: address => '/api/v2/dashboard/escalation/' + address,
+    key: (address, field = 'ESCALATION_RECORD') => `${field}:${address}`,
+    spec: PLAIN,
+    fields: Object.freeze(['ESCALATION_RECORD']),
+    retain: 8,
+  },
 };
 
 // A task row's uid, `<project>/T-<id>`: the taskProse param. It restates
@@ -186,6 +216,14 @@ function qualityQuery({ project, window: landingWindow, module: moduleName }) {
 // The qualitySnapshotDiff param, in one fixed key order as qualityQuery's is.
 function snapshotDiffQuery({ project, point }) {
   return encodedQuery([['project', project], ['point', point]]);
+}
+
+// The escalationRecord param, the route's path suffix built once here: the
+// id, then the queue encoded as ONE segment. An opaque identity, never parsed
+// back. The queue is the ESCALATIONS subsection id, as escalation_focus.js
+// keys a focus.
+function escalationAddress({ queue, id }) {
+  return `${encodeURIComponent(id)}/${encodeURIComponent(queue)}`;
 }
 
 function encodedQuery(parts) {
@@ -226,9 +264,13 @@ window.DF_DATA = {
   //   Seeded EMPTY, so a read before the first fetch finds no entry, which
   //   task_snapshot.js::projectCensus answers as an unknown Datum rather
   //   than a zero.
+  //   The wire's entries are compact: a row omits every key equal to its
+  //   entry's row_defaults (dashboard/src/dashboard/data/tasks_wire.py::
+  //   snapshot_entry). tasks_wire.js expands them on arrival, so DF_DATA
+  //   always holds the full row shape below and no entry holds row_defaults.
   //   Each rows Datum's value is a list of rows shaped {id, project, title,
   //   status, agent, started, loops, attempts, lane, phase, lane_state,
-  //   runtime_offline, deps, train, external_deps, prd,
+  //   runtime_offline, queued_work, deps, train, external_deps, prd,
   //   claimant_run_id, heartbeat_at, stranded, created_at,
   //   created_at_source}, plus `deferral` on a deferred
   //   row from a backend that emits it: dashboard/src/dashboard/data/
@@ -243,6 +285,8 @@ window.DF_DATA = {
   //   (shared/src/shared/task_created_at.py::CreatedAtSource); both are null
   //   when the store predates the columns or the row is not yet backfilled
   //   (dashboard/src/dashboard/data/tasks.py::_shape_task).
+  //   `queued_work` (task 12593) is null, or {built_on, sealed_holders,
+  //   merge_entry_wait}: shared/src/shared/task_runtime_state.py::QueuedWorkEntry.
   //   Rows carry no description/details: the Task Detail pane fetches those
   //   for the selected task only, via ON_DEMAND_KEYS.taskProse.
   TASKS_SNAPSHOT: {},
@@ -259,8 +303,8 @@ window.DF_DATA = {
   // performance_cards.js::cardsListing answers a missing Datum, so no zero is seeded.
   PERFORMANCE_LISTING: null,
   MEMORY_STATUS: {
-    graphiti: { connected: null, node_count: 0, edge_count: 0, episode_count: 0 },
-    mem0: { connected: null, memory_count: 0 },
+    graphiti: { connected: null, node_count: null },
+    mem0: { connected: null, memory_count: null },
     queue: { stats: null, spark: { labels: [], values: [] } },
     projects: {},
     wal: { status: 'offline', reason: null, rows: [] },
@@ -279,10 +323,13 @@ window.DF_DATA = {
   //   landing_rate: Datum ({labels, values, trailing_minutes, window_mean_per_day}),
   //   attempts: Datum ({outcomes, latency: {p50, p95, p99,
   //   mean_ms, with_duration, without_duration}}), recent, recent_total: Datum,
-  //   speculative: Datum, active, in_queue: Datum, live_probe_configured,
+  //   active, in_queue: Datum, live_probe_configured,
   //   runs_db_present, active_spark, halt, train_events:
   //   [{event_type, task_id, run_id, timestamp, data: {train_id,
-  //   member_task_ids, ...event-specific keys}}], train_throughput: Datum}};
+  //   member_task_ids, ...event-specific keys}}], train_throughput: Datum,
+  //   chains: Datum ({histogram: [{chain_items, passed, total}], deep_verifies,
+  //   deep_failures, deep_fail_rate, items_landed_via_chain,
+  //   items_landed_per_deep_verify, excluded_legacy_depth})}};
   //   every recent and active row's title is a Datum. The payload's top-level
   //   served_at is the receipt merge_queue.js stamps those Datums with.
   MERGE_QUEUE: {},
@@ -296,6 +343,9 @@ window.DF_DATA = {
     // Per-(model×role) outcome rollup (task 2534 δ): invocation/done/blocked
     // counts+rates, cap-hit rate, $/done, plus per-role turn-cap saturation.
     by_model_role: { rows: [], turn_cap_saturation: {} },
+    // The api_error series (task 3328), null until /costs serves one, so a
+    // cold client reads 'no provider-health data', never a benign zero.
+    provider_health: null,
   },
   // The parity_* fields are the server's cap-breach verdict (task 3543). Seeded
   // so a cold client renders empty bands and no banner, never `undefined` ones.
@@ -451,7 +501,9 @@ window.DF_DATA = {
   __receipt: {},
 };
 
-// Apply one key of a response body to DF_DATA.
+// The value DF_DATA holds for one key of a response body, or undefined when
+// the key is not to be stored. Stores nothing, so refreshOne can hold every
+// key of a response before storing any. A decode throw propagates.
 //
 // `spec` declares how the wire delivers this key and defaults to PLAIN, so
 // every existing two-argument caller is unaffected. On a datum-kinded row the
@@ -462,8 +514,8 @@ window.DF_DATA = {
 // number where a Datum was declared would otherwise replace a provenanced
 // value with an unprovenanced one that renders as though freshly measured,
 // which is the single failure this envelope exists to remove.
-function applyKey(key, value, spec, receipt) {
-  if (value === undefined || value === null) return;
+function heldValue(key, value, spec, receipt) {
+  if (value === undefined || value === null) return undefined;
   // `__`-prefixed names are DF_DATA's internal namespace (__loaded, __stale)
   // — never endpoint keys, and never anything a server payload may write.
   // The invariant was previously structural only (no endpointsFor() key list
@@ -471,7 +523,7 @@ function applyKey(key, value, spec, receipt) {
   // being silently overwritten: a payload key literally named `__loaded`
   // would flip every marker, and one named `__stale` would erase the very
   // record that reports the server is failing. Enforce it here instead.
-  if (typeof key === 'string' && key.startsWith('__')) return;
+  if (typeof key === 'string' && key.startsWith('__')) return undefined;
   let applied = value;
   if ((spec || PLAIN).kind === 'datum') {
     if (!isDatumPayload(value)) {
@@ -482,20 +534,33 @@ function applyKey(key, value, spec, receipt) {
       // catch arm already warns on a fetch failure; this is the same
       // loud-over-silent rule applied to the one failure the UI cannot show.
       console.warn('DF_DATA: refused a non-Datum payload for datum-kinded key', key, value);
-      return;
+      return undefined;
     }
     applied = stampWithReceipt(value, receipt);
   }
-  if (STABLE_ARRAY_KEYS.has(key) && Array.isArray(window.DF_DATA[key]) && Array.isArray(applied)) {
+  if (spec && spec.decode) applied = spec.decode(applied);
+  return applied;
+}
+
+// Store a value heldValue produced. A value of undefined is a refusal and
+// stores nothing.
+function storeKey(key, held) {
+  if (held === undefined) return;
+  if (STABLE_ARRAY_KEYS.has(key) && Array.isArray(window.DF_DATA[key]) && Array.isArray(held)) {
     window.DF_DATA[key].length = 0;
-    window.DF_DATA[key].push(...applied);
+    window.DF_DATA[key].push(...held);
   } else {
-    window.DF_DATA[key] = applied;
+    window.DF_DATA[key] = held;
   }
-  // Marked AFTER the apply, and only past the null/undefined guard above, so
+  // Marked AFTER the store, and only for a value heldValue did not refuse, so
   // the marker means "a real server value for this key has LANDED" — never
   // "a fetch was attempted" and never "the response omitted this key".
   window.DF_DATA.__loaded[key] = true;
+}
+
+// Apply one key of a response body to DF_DATA.
+function applyKey(key, value, spec, receipt) {
+  storeKey(key, heldValue(key, value, spec, receipt));
 }
 
 // The Datum now sitting under *key*, or an unknown one saying nothing has
@@ -779,8 +844,8 @@ function createOnDemandHook({ useState, useEffect }) {
 // its own key instead; see requestOnDemand for why it must.
 //
 // RETURNS A REFRESH_OUTCOMES VALUE on every path, including the two skips.
-// `applied` means the response landed and its keys were offered to applyKey —
-// a datum-kinded key applyKey then REFUSED is reported by its own console.warn
+// `applied` means the response landed and its keys were offered to heldValue —
+// a datum-kinded key heldValue then REFUSED is reported by its own console.warn
 // above, because that is a server schema break rather than an outcome this
 // request can act on.
 //
@@ -851,7 +916,8 @@ async function refreshOne(url, keySpecs, state, deps, stateKey = pollKey(url)) {
       pacingHoldMs,
       assetBuild: assetBuildOfResponse(resp),
     };
-    Object.entries(keySpecs).forEach(([k, spec]) => applyKey(k, body[(spec && spec.bodyKey) || k], spec, receipt));
+    const held = Object.entries(keySpecs).map(([k, spec]) => [k, heldValue(k, body[(spec && spec.bodyKey) || k], spec, receipt)]);
+    held.forEach(([k, value]) => storeKey(k, value));
     recordSuccess(st, startedAt, receivedAt, pacingHoldMs);
     publishReceipt(stateKey, receipt);
     return REFRESH_OUTCOMES.applied;
@@ -1227,6 +1293,7 @@ const DF_DATA_LOADER_API = {
   taskUid,
   qualityQuery,
   snapshotDiffQuery,
+  escalationAddress,
   requestOnDemand,
   onDemandReceipt,
   REFRESH_OUTCOMES,

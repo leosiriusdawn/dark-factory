@@ -18,12 +18,13 @@ from pathlib import Path
 
 import pytest
 from _orch_helpers import VERIFY_CLI_PER_TEST_TIMEOUT
+from shared.branch_names import QueuedBranch
 
 from orchestrator.branch_stack import StackBaseLedger
 from orchestrator.config import GitConfig, OrchestratorConfig
 from orchestrator.git_ops import GitOps, _run
 from orchestrator.merge_lane.liveness import release_chain_build_lane
-from orchestrator.merge_lane.types import ChainResult, GroupMergeRequest, QueuedBranch
+from orchestrator.merge_lane.types import ChainResult, GroupMergeRequest
 from orchestrator.merge_lane.worker import MergeRequest, build_chain
 
 pytestmark = pytest.mark.medium
@@ -173,9 +174,7 @@ async def _build(
     git_ops: GitOps, config: OrchestratorConfig, task_ids: list[str], head: str,
 ) -> tuple[ChainResult, list[MergeRequest]]:
     requests = [_make_request(tid, git_ops, config) for tid in task_ids]
-    result = await build_chain(
-        git_ops, requests, head, cap=len(requests), target_depth=len(requests),
-    )
+    result = await build_chain(git_ops, requests, head)
     return result, requests
 
 
@@ -282,7 +281,7 @@ class TestBuildChainRefusesStackedLink:
         head = await _stack_m_on_unlanded_p(git_ops)
         train = _make_train_request('M', ['P', 'M'], git_ops, config)
 
-        result = await build_chain(git_ops, [train], head, cap=1, target_depth=1)
+        result = await build_chain(git_ops, [train], head)
 
         assert result.links == [], f'{result=}'
         assert result.truncated_at == 'M', f'{result=}'
