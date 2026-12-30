@@ -1,7 +1,8 @@
 # Provenance — `warm_lane_golden` fixtures
 
-Canonical golden records for reify's warm-lane-audit. Reify vendors a
-byte-for-byte copy in `tests/infra/fixtures/warm_lane_golden/`.
+Canonical golden records for the two copies of warm-lane-audit, this repo's and
+reify's. Reify vendors a byte-for-byte copy in
+`tests/infra/fixtures/warm_lane_golden/`.
 
 ## The rule
 
@@ -12,7 +13,7 @@ byte-for-byte copy in `tests/infra/fixtures/warm_lane_golden/`.
 
 | File | Producing code site | Pinning test | Consumer |
 |---|---|---|---|
-| `lane-state.json` | `orchestrator/src/orchestrator/lane_lifecycle.py::LaneRecord.to_json` (ASSIGNED, every field set) | `orchestrator/tests/test_warm_lane_golden_records.py` | reify `tests/infra/fixtures/warm_lane_golden/`, driven by reify `tests/infra/test_warm_lane_audit.sh` |
-| `lane-state-released.json` | `orchestrator/src/orchestrator/lane_lifecycle.py::LaneRecord.to_json` (RELEASED, optional fields null) | `orchestrator/tests/test_warm_lane_golden_records.py` | reify `tests/infra/fixtures/warm_lane_golden/`, driven by reify `tests/infra/test_warm_lane_audit.sh` |
+| `lane-state.json` | `orchestrator/src/orchestrator/lane_lifecycle.py::LaneRecord.to_json` (ASSIGNED, every field set) | `orchestrator/tests/test_warm_lane_golden_records.py` | `orchestrator/tests/warm-lane/test_warm_lane_audit_plan_sync.sh` Block AA; reify `tests/infra/fixtures/warm_lane_golden/`, driven by reify `tests/infra/test_warm_lane_audit.sh` |
+| `lane-state-released.json` | `orchestrator/src/orchestrator/lane_lifecycle.py::LaneRecord.to_json` (RELEASED, optional fields null) | `orchestrator/tests/test_warm_lane_golden_records.py` | `orchestrator/tests/warm-lane/test_warm_lane_audit_plan_sync.sh` Block AA; reify `tests/infra/fixtures/warm_lane_golden/`, driven by reify `tests/infra/test_warm_lane_audit.sh` |
 | `lane-states.json` | member values of `orchestrator/src/orchestrator/lane_lifecycle.py::LaneState`, in enum order; the JSON-list framing is the pinning test's, as no production code writes this file | `orchestrator/tests/test_warm_lane_golden_records.py` | reify `tests/infra/fixtures/warm_lane_golden/`, driven by reify `tests/infra/test_warm_lane_audit.sh` |
-| `plan.json` | `orchestrator/src/orchestrator/mcp/plan_tools.py::create_server` through `orchestrator/src/orchestrator/artifacts.py::TaskArtifacts` | `orchestrator/tests/test_warm_lane_golden_records.py` | reify `tests/infra/fixtures/warm_lane_golden/`, driven by reify `tests/infra/test_warm_lane_audit.sh` |
+| `plan.json` | `orchestrator/src/orchestrator/mcp/plan_tools.py::create_server` through `orchestrator/src/orchestrator/artifacts.py::TaskArtifacts` | `orchestrator/tests/test_warm_lane_golden_records.py` | `orchestrator/tests/warm-lane/test_warm_lane_audit_plan_sync.sh` Block AA; `orchestrator/tests/_golden_plan.py`, for that suite and `orchestrator/tests/test_plan_sync_lib.py`; reify `tests/infra/fixtures/warm_lane_golden/`, driven by reify `tests/infra/test_warm_lane_audit.sh` |

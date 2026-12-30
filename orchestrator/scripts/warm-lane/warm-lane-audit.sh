@@ -21,7 +21,10 @@
 # age_min (whole minutes since the lane-state record's updated_at, else since
 # the lane dir's mtime) · classification (LIVE|PINNED|QUARANTINED|RECLAIMABLE|
 # LEAKED|PRESERVED-OK, ranked in that order) · age_source (record|dir-mtime:
-# which clock age_min was read off).
+# which clock age_min was read off) · plan_sync (OK|REWRITTEN|STRANDED|UNKNOWN,
+# `-` when the lane's plan records no commit yet) · plan_task (MATCH|MISMATCH,
+# `-` when there is nothing to compare). A new column is appended, never
+# interposed.
 #
 # `live`, `assigned` and `pin` answer THREE independent questions, and are
 # three columns for that reason: is a consumer PROCESS holding this lane's
@@ -29,21 +32,37 @@
 # <state-dir>/<lane>.json, never inferred from the lock); and, when it is
 # reserved with nothing running, WHO holds it.
 #
-# Two summary lines follow the per-lane rows:
+# `plan_sync` and `plan_task` ask about the lane's branch, not its occupancy.
+# plan_sync: does HEAD still hold the last commit the lane's .task/plan.json
+# records as done? REWRITTEN (a rebase gave the same patch a new sha) is the
+# steady state of a healthy pool. STRANDED (no such patch in HEAD's history) is
+# a reason to investigate, never to repair the ref unattended. plan_task: is the
+# lane on the branch of the task its plan belongs to?
+#
+# Three summary blocks follow the per-lane rows:
 #
 #     HEADROOM resident=… live=… pinned=… quarantined=… free=… assigned=…
 #              state_unknown=… reclaimable=… leaked=… leak_unknown=…
-#              divergent_gib=… free_gib=… budget_gib=…
+#              divergent_gib=… free_gib=… budget_gib=… plan_stranded=…
+#              plan_unknown=… plan_rewritten=… plan_mismatch=…
+#              stash_entries=… stash_unknown=…
 #     PINNED   total=… pending=… infra-hold=… blocked=… terminal=… other=…
 #              unknown=…
+#     STASH    total=… unknown=…
+#     STASH    entry ref=… branch=… message=…        (one line per entry)
 #
 # HEADROOM's occupancy figures are an ORDERED, mutually exclusive PARTITION --
 # `resident = live + pinned + quarantined + free`, with `free` the residue --
-# while `assigned` and `state_unknown` are CROSS-CUTS never added into it (see
-# the counter block at the resident walk, which is where that identity is
-# enforced). PINNED breaks `pinned` down by WHY each pin is held: a fixed,
-# closed bucket vocabulary in a fixed order, always emitted, zeros included
-# (JSON: a sibling "pinned_by_status" object whose total is headroom.pinned).
+# while `assigned`, `state_unknown`, the `plan_*` counts and the `stash_*`
+# figures are CROSS-CUTS never added into it (see the counter block at the
+# resident walk, which is where that identity is enforced). PINNED breaks
+# `pinned` down by WHY each pin is held: a fixed, closed bucket vocabulary in a
+# fixed order, always emitted, zeros included (JSON: a sibling
+# "pinned_by_status" object whose total is headroom.pinned).
+# STASH is the repo's shared `git stash` stack, one per pool rather than per lane
+# (JSON: a sibling "stash_stack" array whose length is headroom.stash_entries).
+# stash_unknown=1 means the stack could not be read, so its stash_entries=0 is
+# not an all-clear.
 #
 # Why the columns are split this way, the two pool misreads that motivated it,
 # and how to read a PINNED-heavy pool: docs/notes/warm-lane-audit-runbook.md.
@@ -89,16 +108,21 @@
 #                                         missing dir is not an error (every
 #                                         lane simply reports
 #                                         assigned=UNKNOWN -- see A5).
+#   REIFY_WARM_LANE_AUDIT_STASH_REPO     Repo whose stash stack is reported
+#                                         (default: the first resident lane;
+#                                         they all share one stack).
 #
 # Exit codes:
 #   0  — Always, on every valid invocation (advisory/observability — this
 #        script must never gate anything; PRD §9.5 inv.12). A status-lookup
-#        failure or a df/du measurement failure degrades gracefully rather
-#        than aborting.
+#        failure, a df/du measurement failure, a plan that cannot be judged or
+#        a stash stack that cannot be read degrades gracefully rather than
+#        aborting.
 #   2  — Usage/WIRING error: unknown flag, missing flag value, invalid
 #        --format/--stale-age-min/--safety, an unset/empty or non-directory
 #        mount, or a missing sibling library
-#        (scripts/lib_portable.sh, scripts/lib_lane_state.sh). The library
+#        (scripts/lib_portable.sh, scripts/lib_lane_state.sh,
+#        scripts/lib_plan_sync.sh). The library
 #        case is a wiring error, not a runtime one: nothing about the
 #        invocation could have avoided it and no retry will fix it — the
 #        deployment is incomplete. Same class as an unknown flag, hence 2.
@@ -148,6 +172,11 @@
 #        unresolvable backing-task status. A state dir that is absent ENTIRELY
 #        warns ONCE for the directory instead of once per lane, so the per-lane
 #        naming keeps meaning "this lane, unlike its neighbours".
+#   A6 — the plan read is fail-safe and read-only: it never aborts the run and
+#        never creates, repairs or moves a plan or a ref. A plan that cannot be
+#        parsed, and an anchor commit this repo does not hold or git cannot
+#        compare, read plan_sync=UNKNOWN with a warning naming the cause, never
+#        STRANDED. A STRANDED lane warns too; REWRITTEN is only counted.
 
 set -euo pipefail
 
@@ -247,6 +276,15 @@ Usage: $(basename "$0") [--mount DIR] [--format table|json] [--status-cmd CMD]
               stamp) the lane dir's mtime.
     age_source
               record|dir-mtime — which of those two clocks age_min used.
+    plan_sync OK|REWRITTEN|STRANDED|UNKNOWN|\`-\` — does HEAD still hold the
+              last commit <lane>/.task/plan.json records as done? REWRITTEN: a
+              rebase gave that patch a new sha; benign, and most of a healthy
+              pool. STRANDED: no equivalent patch is in HEAD's history. Either
+              the work is off the branch, or a rebase resolved a conflict in
+              it; investigate, never auto-repair the ref. UNKNOWN: it could not
+              be judged. \`-\`: the plan records no commit yet.
+    plan_task MATCH|MISMATCH|\`-\` — is the lane on its plan's own task branch?
+              \`-\` when there is nothing to compare.
 
   Classification, ranked: LIVE > PINNED > QUARANTINED >
   RECLAIMABLE|LEAKED|PRESERVED-OK -- the HEADROOM partition's order exactly.
@@ -256,11 +294,17 @@ Usage: $(basename "$0") [--mount DIR] [--format table|json] [--status-cmd CMD]
     HEADROOM  occupancy is an ordered, exclusive PARTITION --
               resident = live + pinned + quarantined + free -- so \`free\` is
               the residue and never absorbs a reserved-but-idle lane.
-              \`assigned\` and \`state_unknown\` are cross-cuts, not partition
-              members.
+              \`assigned\`, \`state_unknown\`, the \`plan_*\` counts of the two
+              columns above and the \`stash_*\` figures are cross-cuts, not
+              partition members.
     PINNED    why the pins are held: total + the fixed buckets pending,
               infra-hold, blocked, terminal, other, unknown. Always emitted,
               zeros included.
+    STASH     the repo's shared \`git stash\` stack: its depth, then one line per
+              entry. unknown=1 (and HEADROOM stash_unknown=1) means it could not
+              be read, so total=0 is not an all-clear.
+              \$REIFY_WARM_LANE_AUDIT_STASH_REPO picks the repo (default: the
+              first resident lane; they all share one stack).
 
   Options:
     --mount DIR           Warm-lane worktrees dir holding the lanes (default:
@@ -279,7 +323,8 @@ Usage: $(basename "$0") [--mount DIR] [--format table|json] [--status-cmd CMD]
   Exit codes:
     0  — Always, on every valid invocation (advisory-only; never gates).
     2  — Usage/wiring error (incl. an unset/empty or non-directory mount, and
-         a missing sibling scripts/lib_portable.sh or scripts/lib_lane_state.sh).
+         a missing sibling scripts/lib_portable.sh, scripts/lib_lane_state.sh
+         or scripts/lib_plan_sync.sh).
 EOF
 }
 

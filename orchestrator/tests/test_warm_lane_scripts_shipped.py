@@ -28,9 +28,10 @@ ship five scripts that cannot execute:
   Both gc scripts now also source ``$SCRIPT_DIR/lib_warm_lane_worktrees.sh``
   (reify task 8635's worktrees-dir env contract) behind the same exit-2 guard
   (task 14277).
-* ``warm-lane-audit.sh`` sources TWO: ``$SCRIPT_DIR/lib_portable.sh``, and —
-  since dark-factory task 3074 (leaf β) — ``$SCRIPT_DIR/lib_lane_state.sh``.
-  Both now sit behind the same ``exit 2`` guard shape copied from
+* ``warm-lane-audit.sh`` sources THREE: ``$SCRIPT_DIR/lib_portable.sh``;
+  since dark-factory task 3074 (leaf β), ``$SCRIPT_DIR/lib_lane_state.sh``; and
+  since task 15694, ``$SCRIPT_DIR/lib_plan_sync.sh``, its ``plan_sync`` column.
+  All sit behind the same ``exit 2`` guard shape copied from
   ``warm-lane-gc.sh``'s; ``lib_portable.sh``'s was added by task 3370 (README
   "Delta 8") and is ordered FIRST, so a copy carrying neither sibling reports
   it rather than the lane-state one.  Unlike the other two libs

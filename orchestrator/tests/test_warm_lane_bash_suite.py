@@ -222,6 +222,12 @@ SCRIPT_COVERAGE = {
 #: 263 → 266 and 148 → 151, re-measured as ``Results: 274 passed`` (less the
 #: same 8) and ``Results: 151 passed``.  Against the hand-typed ``--help`` lists
 #: each suite reported exactly 1 failure, the probe name assert.
+#:
+#: Dark-factory task 15694 then ported reify's ``plan_sync`` and shared-stash
+#: coverage of ``warm-lane-audit.sh``: two new suites at 95 and 32, and Block Z,
+#: which moved the audit floor 232 → 244.  Each is the measured count, less L9's
+#: 3 for the audit suite; the new asserts carry no skip guard.  NON-VACUOUS by
+#: construction: each block was committed red before the script change it pins.
 ASSERT_FLOORS = {
     'test_warm_lane_disk_guard.sh': 89,  # 79 + 10 (A10, task 5940)
     'test_warm_lane_degenerate_ref.sh': 95,  # 70 + 11 (K1-K6: the conventional-commit citation arm)
@@ -424,6 +430,9 @@ def test_every_invocable_script_has_ported_coverage() -> None:
       invocation;
     * ``lib_lane_state.sh`` by the same audit suite's Block L and by
       ``test_lane_state_lib.py``, which pins it directly;
+    * ``lib_plan_sync.sh``, and the ``read_plan_record.py`` it runs, by
+      ``test_warm_lane_audit_plan_sync.sh`` and by ``test_plan_sync_lib.py``,
+      which pins them directly (task 15694);
     * ``lib_lane_seed.sh`` by ``test_warm_lane_gc_native.sh`` Block V, which
       drives its one predicate through gc.sh's Pass 1, and A12, its
       missing-sibling guard (task 7859);
