@@ -20,8 +20,8 @@ This module adds only what ζ leaves to its caller:
   holds a PROMOTE while the renderer witness is not CURRENT or a stop stands.
   A STOP latches the independent stop flag, keeps the affected op ids behind
   the report in the owner-only control store, enqueues one alert and stops
-  the epoch. Every application is recorded as the EVALUATION beat, which
-  status reads.
+  the epoch. Every application is recorded as the EVALUATION beat, with the
+  health and separation checks the evaluation judged, which status reads.
 * :func:`evaluate_once`: collect, then ζ off the loop, inside one wall bound.
   A cut evaluation makes no transition, stop or hold and is counted on the
   beat; the carry its collection already saved stands.
@@ -34,6 +34,7 @@ controller (PRD write-triage-shadow η)".
 from __future__ import annotations
 
 import asyncio
+import collections
 import dataclasses
 import hashlib
 import logging
@@ -133,6 +134,9 @@ _UNLANDED: Final = frozenset({TrialState.FAILED, TrialState.AMBIGUOUS})
 EVALUATION_ACTION: Final = 'action'
 EVALUATION_HOLD: Final = 'hold'
 EVALUATION_TIMEOUTS: Final = 'timeouts'
+#: What the evaluation judged; ``None`` when it was cut or had no live phase to measure.
+EVALUATION_HEALTH: Final = 'health'
+EVALUATION_SEPARATIONS: Final = 'separations'
 
 
 def arm_of(phase: Phase, bucket: int) -> Arm:
@@ -498,9 +502,27 @@ async def _stop(
     )
 
 
+def _tally(answers: Iterable[bool | None]) -> dict[str, int]:
+    counts = collections.Counter(answers)
+    return {'yes': counts[True], 'no': counts[False], 'unmeasured': counts[None]}
+
+
+def _measured(inputs: RolloutInputs) -> dict[str, Any]:
+    """The health and the separation checks *inputs* carry, as the beat publishes them: counts, never an op id."""
+    changed = [op for op in inputs.ops if op.changed]
+    return {
+        EVALUATION_HEALTH: inputs.health.as_record(),
+        EVALUATION_SEPARATIONS: {
+            'changed': len(changed),
+            'duplicate': _tally(op.duplicate for op in changed),
+            'delivered': _tally(op.delivered for op in changed if op.arm is Arm.TREATED),
+        },
+    }
+
+
 async def _record(
     control: TriageControlStore, epoch: EpochState, applied: Applied, now: datetime,
-    decision: RolloutDecision | None = None,
+    decision: RolloutDecision | None = None, measured: Mapping[str, Any] | None = None,
 ) -> None:
     """Write the EVALUATION beat status reads, carrying the epoch's count of cut evaluations."""
     prior = (await control.beats()).get(Pulse.EVALUATION)
@@ -523,6 +545,7 @@ async def _record(
         'inputs_digest': None if decision is None else decision.inputs_digest,
         'evaluated_at': now.isoformat(),
         EVALUATION_TIMEOUTS: timeouts,
+        **({EVALUATION_HEALTH: None, EVALUATION_SEPARATIONS: None} if measured is None else measured),
     })
 
 
@@ -535,6 +558,7 @@ async def apply_decision(
     renderer_ok: bool,
     now: datetime,
     suspended: bool = False,
+    measured: Mapping[str, Any] | None = None,
 ) -> Applied:
     """Apply *decision*, made on *epoch* as read, through β's CAS methods and the control store.
 
@@ -544,7 +568,8 @@ async def apply_decision(
     is False (a hold). STOP latches the flag, keeps the
     findings' op ids behind the report, enqueues one alert under
     ``stop:<epoch>:<report>`` and stops the epoch. WAIT, CONTINUE and INERT
-    are recorded only. A decision about another epoch or phase raises
+    are recorded only. *measured* (:func:`_measured`) goes on the EVALUATION
+    beat with the application. A decision about another epoch or phase raises
     ValueError before anything is written.
     """
     if decision.epoch_id != epoch.epoch_id or decision.phase is not epoch.phase:
@@ -564,7 +589,7 @@ async def apply_decision(
     else:
         applied = Applied(AppliedAction.RECORDED, epoch.epoch_id, epoch.version, decision.outcome)
     applied = dataclasses.replace(applied, cut=cut)
-    await _record(control, epoch, applied, now, decision)
+    await _record(control, epoch, applied, now, decision, measured)
     if applied.action is not AppliedAction.RECORDED:
         logger.info(
             'triage evaluation: epoch %s %s -> %s (%s)', epoch.epoch_id, decision.outcome.value,
@@ -619,5 +644,5 @@ async def evaluate_once(
     renderer_ok = not blocked_renderers(renderers, now=now, expiry_seconds=config.renderer_witness_expiry_seconds)
     return await apply_decision(
         decision, epoch=epoch, store=store, control=control, renderer_ok=renderer_ok, now=now,
-        suspended=suspended,
+        suspended=suspended, measured=_measured(inputs) if epoch.phase in TRIAL_PHASES else None,
     )
