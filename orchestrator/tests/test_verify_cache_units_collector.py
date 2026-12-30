@@ -6,6 +6,7 @@ them out, over a checkout that is a plain directory with its TrackedTree written
 """
 from __future__ import annotations
 
+import json
 import os
 import shutil
 import sys
@@ -168,30 +169,64 @@ class TestNotRecorded:
         assert collected.writes == (observations.UnitWrite('openat', 'made.txt'),)
 
 
+def _kept(scene: _Scene, *units: collector.CollectedUnit) -> tuple[collector.CollectedUnit, ...]:
+    """*units* dumped, then what load_collected gives of the session."""
+    for unit in units:
+        collector.dump_collected(scene.session_dir, unit)
+    return collector.load_collected(scene.session_dir)
+
+
 class TestTheCollectedDocument:
-    def test_a_collected_unit_round_trips_through_the_wire(self, scene: _Scene) -> None:
+    def test_a_collected_unit_is_loaded_as_it_was_dumped(self, scene: _Scene) -> None:
         collected = _collect(scene, UnitSpec(trace=_read_data(scene), outputs={str(scene.root.parent / 'c'): b'3'}))
 
-        assert collector.CollectedUnit.from_wire(collected.to_wire()) == collected
+        assert _kept(scene, collected) == (collected,)
 
-    def test_a_fault_round_trips_through_the_wire(self, scene: _Scene) -> None:
+    def test_a_fault_is_loaded_as_it_was_dumped(self, scene: _Scene) -> None:
         collected = _collect(scene, UnitSpec(command=b'not a command'))
 
-        assert collector.CollectedUnit.from_wire(collected.to_wire()) == collected
+        assert _kept(scene, collected) == (collected,)
 
     def test_load_collected_returns_every_collected_unit_of_the_session(self, scene: _Scene) -> None:
         first = _collect(scene, UnitSpec(trace=_read_data(scene)))
         second = _collect(scene, UnitSpec(unit_dir='u-000002', test_unit='scripts/two.sh', exit_code=3))
-        for collected in (first, second):
-            collector.dump_collected(scene.session_dir, collected)
 
-        assert collector.load_collected(scene.session_dir) == (first, second)
+        assert _kept(scene, first, second) == (first, second)
 
-    def test_a_wire_document_with_an_unknown_key_is_refused(self, scene: _Scene) -> None:
-        wire: dict[str, Any] = {**_collect(scene, UnitSpec()).to_wire(), 'colour': 'blue'}
+    def test_units_with_equal_observations_keep_one_set_of_them_and_load_sharing_it(self, scene: _Scene) -> None:
+        first = _collect(scene, UnitSpec(trace=_read_data(scene)))
+        second = _collect(scene, UnitSpec(unit_dir='u-000002', test_unit='scripts/two.sh', trace=_read_data(scene)))
+        [observation] = first.observations
 
-        with pytest.raises((TypeError, ValueError), match='colour'):
-            collector.CollectedUnit.from_wire(wire)
+        loaded = _kept(scene, first, second)
+
+        assert loaded == (first, second)
+        assert loaded[0].observations is loaded[1].observations
+        [kept] = (scene.session_dir / journal.OBSERVATION_SETS_DIR).iterdir()
+        assert kept.read_text().count(observation.path) == 1
+        for unit in (first, second):
+            document = journal.unit_directory(scene.session_dir, unit.unit_dir) / journal.COLLECTED
+            assert observation.path not in document.read_text()
+
+    @pytest.mark.parametrize('damage', [Path.unlink, lambda path: path.write_text('{"not": "a set"}')],
+                             ids=['missing', 'no-set'])
+    def test_a_unit_whose_set_cannot_be_read_is_refused_naming_the_set(
+        self, scene: _Scene, damage: Callable[[Path], object],
+    ) -> None:
+        _kept(scene, _collect(scene, UnitSpec(trace=_read_data(scene))))
+        [kept] = (scene.session_dir / journal.OBSERVATION_SETS_DIR).iterdir()
+        damage(kept)
+
+        with pytest.raises(docs.DocumentError, match=kept.name):
+            collector.load_collected(scene.session_dir)
+
+    def test_a_document_with_an_unknown_key_is_refused(self, scene: _Scene) -> None:
+        _kept(scene, _collect(scene, UnitSpec()))
+        document = journal.unit_directory(scene.session_dir, 'u-000001') / journal.COLLECTED
+        document.write_text(json.dumps({**json.loads(document.read_text()), 'colour': 'blue'}))
+
+        with pytest.raises(docs.DocumentError, match='colour'):
+            collector.load_collected(scene.session_dir)
 
 
 class TestTheCommandFile:

@@ -321,12 +321,24 @@ class TestAdmission:
             await store.build_recordings([PROGRAM])
 
     @pytest.mark.asyncio
-    async def test_a_recording_whose_content_row_is_gone_is_a_registry_error(self, store, db_path):
+    @pytest.mark.parametrize('content', ['command', 'launch', 'observations'])
+    async def test_a_recording_whose_content_row_is_gone_is_a_registry_error_naming_it(self, store, db_path, content):
         [recorded] = await _record(store, run())
-        _execute(db_path, 'DELETE FROM test_unit_contents WHERE digest = (SELECT launch FROM test_unit_recordings)')
+        _execute(db_path, f'DELETE FROM test_unit_contents WHERE digest = (SELECT {content} FROM test_unit_recordings)')
 
-        with pytest.raises(registry.RegistryError, match='test_unit_contents'):
-            await store.recordings([recorded.run.test_unit])
+        for read in (store.recordings([recorded.run.test_unit]), store.snapshot()):
+            with pytest.raises(registry.RegistryError, match='test_unit_contents') as caught:
+                await read
+            assert f'recording {recorded.recording_id} ' in str(caught.value), str(caught.value)
+
+    @pytest.mark.asyncio
+    async def test_a_build_recording_whose_inputs_row_is_gone_is_a_registry_error_naming_it(self, store, db_path):
+        [recorded] = await _record_build(store, build())
+        _execute(db_path, 'DELETE FROM test_unit_contents WHERE digest = (SELECT inputs FROM test_unit_builds)')
+
+        with pytest.raises(registry.RegistryError, match='test_unit_contents') as caught:
+            await store.build_recordings([PROGRAM])
+        assert f'build recording {recorded.build_id} ' in str(caught.value), str(caught.value)
 
     def test_a_recording_citing_no_verify_event_cannot_be_built(self):
         with pytest.raises(ValueError, match='evidence_event_id'):
@@ -534,6 +546,26 @@ class TestSnapshot:
 
         assert snapshot.runs == (docs.CitedRun(docs.Citation(recorded.recording_id, 42), recorded.run),)
         assert snapshot.builds == (docs.CitedBuild(built.build_id, 7, built.build),)
+
+    @pytest.mark.asyncio
+    async def test_recordings_of_one_content_are_read_and_snapshotted_as_one_object(self, store):
+        unit, other = rust_unit('beam::cantilever'), rust_unit('beam::plate')
+        await _record(store, run(unit), run(other))
+        await _record_build(store, build(), build(OTHER_PROGRAM))
+
+        read = await store.recordings([unit, other])
+        built = await store.build_recordings([PROGRAM, OTHER_PROGRAM])
+        snapshot = await store.snapshot()
+
+        for first, second in (
+            (read[unit][0].run, read[other][0].run), tuple(cited.run for cited in snapshot.runs),
+        ):
+            assert first.observations == OBSERVATIONS and first.observations is second.observations
+            assert first.launch == run().launch and first.launch is second.launch
+        for first, second in (
+            (built[PROGRAM][0].build, built[OTHER_PROGRAM][0].build), tuple(cited.build for cited in snapshot.builds),
+        ):
+            assert first.inputs == build().inputs and first.inputs is second.inputs
 
     @pytest.mark.asyncio
     async def test_a_snapshot_of_a_missing_file_is_empty_and_creates_nothing(self, store, db_path):
