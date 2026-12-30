@@ -7,10 +7,7 @@
 # (REIFY_LANE_LEAK_STATUS_CMD) and the <lane_dir>.lock flock convention from
 # scripts/warm-lane-gc.sh / tests/infra/test_warm_lane_gc.sh.
 #
-# run_helper captures STDOUT, STDERR, and RC separately:
-#   OUT     — captured stdout from the script
-#   ERR_OUT — captured stderr from the script
-#   RC      — exit code
+# run_helper and the fixture builders come from lib_warm_lane_audit_harness.sh.
 #
 # Blocks:
 #   A — CLI guard: --help, unknown flag
@@ -27,8 +24,8 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-# shellcheck source=orchestrator/tests/warm-lane/lib_warm_lane_paths.sh
-source "$SCRIPT_DIR/lib_warm_lane_paths.sh"
+# shellcheck source=orchestrator/tests/warm-lane/lib_warm_lane_audit_harness.sh
+source "$SCRIPT_DIR/lib_warm_lane_audit_harness.sh"
 SCRIPT="$WARM_LANE_SCRIPTS_DIR/warm-lane-audit.sh"
 
 [ -f "$SCRIPT_DIR/test_helpers.sh" ] || {
@@ -55,16 +52,6 @@ trap cleanup EXIT
 
 ERR_FILE="$(mktemp /tmp/test-warm-lane-audit-err-XXXXXX)"
 _TMPDIRS+=("$ERR_FILE")
-
-# ── run_helper ─────────────────────────────────────────────────────────────────
-# Invokes warm-lane-audit.sh, capturing OUT (stdout), ERR_OUT (stderr), RC.
-run_helper() {
-    local rc=0
-    > "$ERR_FILE"
-    OUT="$(bash "$SCRIPT" "$@" 2>"$ERR_FILE")" || rc=$?
-    ERR_OUT="$(cat "$ERR_FILE")"
-    RC=$rc
-}
 
 # ──────────────────────────────────────────────────────────────────────────────
 # Block A — CLI guard
@@ -95,34 +82,8 @@ assert "A4: multi-line --safety names its validator" \
     bash -c 'grep -qF -- "--safety" <<<"$1"' _ "$ERR_OUT"
 
 # ──────────────────────────────────────────────────────────────────────────────
-# Shared fixture scaffolding: make_lane + _wait_for_reader_lock
+# Shared fixture scaffolding: lock holders
 # ──────────────────────────────────────────────────────────────────────────────
-
-# make_lane DIR [BRANCH]
-# Creates a minimal standalone git repo at DIR (one initial commit on main).
-# BRANCH: task/NNNN -> checkout a new branch; DETACH -> detach HEAD;
-# main/"" -> stay on main. Mirrors tests/infra/test_warm_lane_preflight.sh's
-# identically-named helper (Block D) — each lane is its OWN independent repo
-# (not a linked worktree of a shared primary), which is sufficient for
-# warm-lane-audit.sh's per-lane git predicates (merge-base/status/symbolic-ref
-# all operate within a single lane's own repo).
-make_lane() {
-    local dir="$1" branch="${2:-}"
-    git init -q -b main "$dir"
-    git -C "$dir" config user.email "test@test.local"
-    git -C "$dir" config user.name "Test"
-    touch "$dir/README.md"
-    git -C "$dir" add README.md
-    git -C "$dir" commit -q -m "initial"
-    case "$branch" in
-        task/*)
-            git -C "$dir" checkout -q -b "$branch" ;;
-        DETACH)
-            git -C "$dir" checkout -q --detach ;;
-        main|"")
-            : ;;
-    esac
-}
 
 # _wait_for_reader_lock <ready-marker> <deadline-seconds>
 # Causal ordering (technique R, docs/prds/infra-test-wallclock-deflake.md,
@@ -205,46 +166,8 @@ _hold_lane_lock_shared() {
     _wait_for_reader_lock "$ready" 30
 }
 
-# ── summary-line readers (shared: first used in Block L, again in N/O/P) ──────
-# _report_field <audit-stdout> <line-prefix> <key>
-# Prints the integer value of <key> on the <line-prefix> summary line, or
-# NOTHING when the field is absent. Deliberately does not default to 0: a
-# missing field must read as missing, so an assertion can never pass against a
-# field the script does not actually emit.
-_report_field() {
-    local out="$1" prefix="$2" key="$3"
-    printf '%s\n' "$out" | grep "^${prefix} " | tr ' ' '\n' \
-        | sed -n -E "s/^${key}=([0-9]+)$/\1/p" || true
-    return 0
-}
-
-# _headroom_field <audit-stdout> <key> — the HEADROOM line's <key>.
-_headroom_field() { _report_field "$1" HEADROOM "$2"; }
-
 # _pinned_field <audit-stdout> <key> — the PINNED breakdown line's <key>.
 _pinned_field() { _report_field "$1" PINNED "$2"; }
-
-# _sum_holds <total> <part>...
-# True iff every argument is a non-empty integer AND <total> equals the sum of
-# the parts. An ABSENT field fails (empty is NOT 0): a summing identity must be
-# proven against fields that actually exist, or it passes vacuously against a
-# report that never emitted them.
-_sum_holds() {
-    local total="$1"; shift
-    local v sum=0
-    for v in "$total" "$@"; do
-        case "$v" in
-            ''|*[!0-9]*) return 1 ;;
-        esac
-    done
-    for v in "$@"; do
-        sum=$(( sum + v ))
-    done
-    [ "$total" -eq "$sum" ]
-}
-
-# _partition_holds <resident> <live> <pinned> <quarantined> <free>
-_partition_holds() { _sum_holds "$@"; }
 
 # _strict_max <candidate> <other>...
 # True iff every argument is a non-empty integer AND <candidate> is STRICTLY
@@ -261,13 +184,6 @@ _strict_max() {
         [ "$cand" -gt "$v" ] || return 1
     done
     return 0
-}
-
-# _py_json_check <json> <python3-arg>...
-# Feeds <json> to python3 on stdin; why it is shaped this way:
-# orchestrator/tests/warm-lane/README.md "Delta 11".
-_py_json_check() {
-    printf '%s' "$1" | python3 -I "${@:2}"
 }
 
 # ──────────────────────────────────────────────────────────────────────────────
@@ -311,16 +227,8 @@ kill "$B_LOCK_PID" 2>/dev/null || true
 _BGPIDS=()  # clear so cleanup doesn't double-kill
 
 # ──────────────────────────────────────────────────────────────────────────────
-# Shared scaffolding: status-oracle stub + ahead-of-main commit helper
+# Shared scaffolding: status-oracle stubs
 # ──────────────────────────────────────────────────────────────────────────────
-
-# _add_ahead_commit DIR — add a committed change NOT reachable from main.
-_add_ahead_commit() {
-    local dir="$1"
-    echo "ahead" >> "$dir/README.md"
-    git -C "$dir" add README.md
-    git -C "$dir" commit -q -m "ahead-of-main commit"
-}
 
 # leak-oracle.sh: given task-id $1, looks up status in ORACLE_MAP file (one
 # "id status" pair per line). Exits 0 with empty output for unknown ids.
