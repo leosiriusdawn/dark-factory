@@ -11,6 +11,7 @@ never raises.
 from __future__ import annotations
 
 import json
+import logging
 from pathlib import Path
 
 import pytest
@@ -116,20 +117,37 @@ def _raise_permission_error() -> None:
     raise PermissionError('denied')
 
 
+def _locator_warnings(caplog: pytest.LogCaptureFixture) -> list[str]:
+    return [
+        r.getMessage() for r in caplog.records
+        if r.name == 'shared.transcript' and r.levelno >= logging.WARNING
+    ]
+
+
 class TestTranscriptPath:
     def test_finds_the_written_transcript(self, tmp_path: Path) -> None:
         written = write_transcript(tmp_path, 'sid-1', [{'type': 'user'}])
         assert transcript_path(tmp_path, 'sid-1') == written
 
-    def test_none_when_no_file_exists(self, tmp_path: Path) -> None:
+    def test_none_when_no_file_exists(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture
+    ) -> None:
         write_transcript(tmp_path, 'other', [{'type': 'user'}])
-        assert transcript_path(tmp_path, 'sid-1') is None
+        with caplog.at_level(logging.WARNING, logger='shared.transcript'):
+            assert transcript_path(tmp_path, 'sid-1') is None
+        assert _locator_warnings(caplog) == []
 
-    def test_none_when_the_glob_raises(self, tmp_path: Path) -> None:
+    def test_none_when_the_glob_raises(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture
+    ) -> None:
         write_transcript(tmp_path, 'sid-1', [{'type': 'user'}])
         take_hook_errors()
         unreadable = observed_config_dir(tmp_path, _raise_permission_error)
-        assert transcript_path(unreadable, 'sid-1') is None
+        with caplog.at_level(logging.WARNING, logger='shared.transcript'):
+            assert transcript_path(unreadable, 'sid-1') is None
+        (warning,) = _locator_warnings(caplog)
+        for needle in ('sid-1', str(tmp_path), 'PermissionError', 'denied'):
+            assert needle in warning
         errors = take_hook_errors()
         assert [type(e) for e in errors] == [PermissionError], (
             f'the locator must have reached the raising glob exactly once; got {errors!r}'
