@@ -11,6 +11,7 @@ verdict built on a dead base at adoption.
 
 from __future__ import annotations
 
+from enum import StrEnum
 from typing import Any
 
 from escalation.categories import EscalationCategory
@@ -81,21 +82,52 @@ def _kind_of(anchor: RemergeBase | None) -> VerifyBaseDivergenceKind:
     return VerifyBaseDivergenceKind.OFF_FROZEN_TIP
 
 
+class L1Filing(StrEnum):
+    """What became of one hit's L1, as its event row records it."""
+
+    FILED = 'filed'
+    COVERED_BY_OPEN_L1 = 'covered_by_open_l1'
+    #: There was no queue, or the filing raised.
+    NOT_FILED = 'not_filed'
+
+
 def alarm_verify_base_divergence(
     escalation_queue: Any,
     divergence: VerifyBaseDivergence,
     *,
     event_store: Any = None,
 ) -> None:
-    """File *divergence* as an L1, unless one is already open for the sentinel.
+    """Record *divergence* as an event row, and file it as an L1 unless one is
+    already open for the sentinel.
 
-    Observation only: the verify it describes runs on regardless.
+    The row is written even when the filing raises, and the error then
+    propagates.  Observation only: the verify it describes runs on regardless.
     """
+    filing, escalation_id = L1Filing.NOT_FILED, None
+    try:
+        filing, escalation_id = _file_l1(escalation_queue, divergence, event_store)
+    finally:
+        if event_store is not None:
+            event_store.emit(
+                EventType.merge_verify_base_divergence,
+                task_id=VERIFY_BASE_DIVERGENCE_SENTINEL,
+                data={
+                    **divergence.to_wire(),
+                    'l1': filing.value,
+                    'escalation_id': escalation_id,
+                },
+            )
+
+
+def _file_l1(
+    escalation_queue: Any, divergence: VerifyBaseDivergence, event_store: Any,
+) -> tuple[L1Filing, str | None]:
+    """File *divergence*'s L1 if none is open: what became of it, and its id."""
     if escalation_queue is None:
-        return
+        return L1Filing.NOT_FILED, None
     sentinel = VERIFY_BASE_DIVERGENCE_SENTINEL
     if escalation_queue.has_open_l1(sentinel):
-        return
+        return L1Filing.COVERED_BY_OPEN_L1, None
     wire = divergence.to_wire()
     esc = Escalation(
         id=escalation_queue.make_id(sentinel),
@@ -165,3 +197,4 @@ def alarm_verify_base_divergence(
                 'summary': esc.summary,
             },
         )
+    return L1Filing.FILED, esc.id

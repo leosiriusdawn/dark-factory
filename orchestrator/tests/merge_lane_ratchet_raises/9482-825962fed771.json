@@ -1,0 +1,18 @@
+{
+  "task_id": "9482",
+  "reason": "step-6: every detector hit writes its own event row, whatever became of its L1, so the row write needs one more no-event-store guard beside the escalation_created emit's",
+  "measures": [
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/verify_base_detector.py",
+      "baseline": 10,
+      "current": 11
+    },
+    {
+      "measure": "total:cognitive",
+      "key": "<cluster>",
+      "baseline": 6985,
+      "current": 6986
+    }
+  ]
+}
