@@ -1285,8 +1285,8 @@ assert "U13: gc-script still invoked (the lane scan does not abort the sweep)" \
 #
 # Y2 and Y3 are that pair, read straight off gc.sh's own `skipping protected:`
 # log line. The entries are plain directories, not git worktrees: gc.sh tests
-# the protect glob BEFORE `_is_git_worktree` (warm-lane-gc.sh, Pass-1
-# enumeration), so a bare mkdir is enough to observe the applied set — and
+# the protect glob BEFORE `lane_entry_is_git_worktree` (warm-lane-gc.sh, the
+# enumeration loop), so a bare mkdir is enough to observe the applied set — and
 # nothing is destroyed, so this block is non-destructive as well as hermetic.
 #
 # COST. This block adds NO render: it drives the real gc.sh through run_sweep,

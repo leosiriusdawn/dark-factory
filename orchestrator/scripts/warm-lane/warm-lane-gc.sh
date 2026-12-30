@@ -143,10 +143,10 @@
 #        missing sibling library
 #        (scripts/lib_live_refs.sh, scripts/lib_lane_state.sh,
 #        scripts/lib_lane_seed.sh, scripts/lib_warm_lane_worktrees.sh,
-#        scripts/lib_lane_lock.sh). The library case is a wiring error, not a
-#        runtime one: nothing about the
-#        invocation could have avoided it and no retry will fix it — the
-#        deployment is incomplete. Same class as an unknown flag, hence 2.
+#        scripts/lib_lane_lock.sh, scripts/lib_lane_entry.sh). The library case
+#        is a wiring error, not a runtime one: nothing about the invocation could
+#        have avoided it and no retry will fix it — the deployment is incomplete.
+#        Same class as an unknown flag, hence 2.
 #
 # Env knobs (all overridable by flags):
 #   REIFY_WARM_LANE_WORKTREES           — default --mount (the worktrees dir;
@@ -405,6 +405,16 @@ if [ ! -f "$SCRIPT_DIR/lib_lane_lock.sh" ]; then
 fi
 # shellcheck source=scripts/lib_lane_lock.sh
 source "$SCRIPT_DIR/lib_lane_lock.sh"
+
+# The enumeration loop's two predicates (lane_entry_matches_glob,
+# lane_entry_is_git_worktree), task 14403. Same guard, same exit 2, last in the
+# order (test_warm_lane_gc_native.sh A15).
+if [ ! -f "$SCRIPT_DIR/lib_lane_entry.sh" ]; then
+    echo "warm-lane-gc.sh: ERROR — scripts/lib_lane_entry.sh not found next to warm-lane-gc.sh" >&2
+    exit 2
+fi
+# shellcheck source=scripts/lib_lane_entry.sh
+source "$SCRIPT_DIR/lib_lane_entry.sh"
 
 # ── log helpers (all write to stderr) ─────────────────────────────────────────
 info()  { printf '\033[1;34m[info]\033[0m  %s\n' "$*" >&2; }
@@ -731,8 +741,8 @@ fi
 # entries it names itself, WITHOUT restating the default list (avoiding a G7
 # lockstep-duplication hit). It is not the liveness guard: a live process
 # reference is detected per entry by this script, in both passes (task 5572).
-# It flows through the SAME _matches_glob path in the enumeration loop, so a
-# matched entry is skipped ENTIRELY in Pass 1 (reset) and Pass 2 (remove) and
+# It flows through the SAME lane_entry_matches_glob call in the enumeration loop,
+# so a matched entry is skipped ENTIRELY in Pass 1 (reset) and Pass 2 (remove) and
 # counted as preserved. PROTECT_GLOB is always non-empty here (defaulted just
 # above), so the comma-join never yields a leading comma / empty pattern.
 if [ -n "$EXTRA_PROTECT_GLOB" ]; then
@@ -833,30 +843,6 @@ fi
 # lanes visited later in the pass are judged against an older cutoff, so they
 # are preserved rather than reclaimed. The idiom is warm-lane-audit.sh::NOW_EPOCH's.
 NOW_EPOCH="$(date +%s)"
-
-# ── helper: name matches a glob pattern ───────────────────────────────────────
-# _matches_glob <name> <comma-separated-globs>
-_matches_glob() {
-    local name="$1"
-    local globs="$2"
-    local g
-    # Split comma-separated globs
-    local IFS=","
-    for g in $globs; do
-        # shellcheck disable=SC2254
-        case "$name" in
-            $g) return 0 ;;
-        esac
-    done
-    return 1
-}
-
-# ── helper: is this dir a git worktree? ───────────────────────────────────────
-_is_git_worktree() {
-    local dir="$1"
-    [ -d "$dir" ] || return 1
-    git -C "$dir" rev-parse --git-dir >/dev/null 2>&1 || return 1
-}
 
 # ── shared reclaimability predicate ───────────────────────────────────────────
 # _is_reclaimable <dir>
@@ -1104,19 +1090,19 @@ _do_reclaim() {
 
         # Skip protected entries entirely — count them as preserved in the summary
         # (they are not reclaimed, which is the user-visible meaning of "preserved").
-        if _matches_glob "$name" "$PROTECT_GLOB"; then
+        if lane_entry_matches_glob "$name" "$PROTECT_GLOB"; then
             info "  skipping protected: $name"
             preserved_count=$((preserved_count + 1))
             continue
         fi
 
         # Only process git worktrees
-        if ! _is_git_worktree "$entry"; then
+        if ! lane_entry_is_git_worktree "$entry"; then
             info "  skipping non-git-worktree: $name"
             continue
         fi
 
-        if _matches_glob "$name" "$LANE_GLOB"; then
+        if lane_entry_matches_glob "$name" "$LANE_GLOB"; then
             lane_candidates+=("$entry")
         else
             orphan_candidates+=("$entry")
