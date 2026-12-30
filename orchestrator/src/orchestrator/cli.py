@@ -658,14 +658,21 @@ def verify_cache_observe_run_cmd(config: OrchestratorConfig, every_hours: float,
     to the observation store under the tree's main checkout's data/. One due pass in --plain-every
     runs plain instead: each module once, unobserved, timed as the baseline (A7.22). Exits 0 when no
     pass is due or the pass left a usable record, 1 when it could not run or left none; it never names a test.
+    At the retry bound it exits 77 when the offline lane says it reads that status (DF_LANE_READS_NO_VERDICT=1,
+    shared/src/shared/lane_probe.py::NO_VERDICT_EXIT_STATUS), else 1.
     """
+    from shared.lane_probe import lane_reads_no_verdict
+
     from orchestrator.verify_cache.audit_run import drop_runner_only_env
     from orchestrator.verify_cache.observation_store import store_of
     from orchestrator.verify_cache.observed_pass import ObservedPassInputs, observe_run, real_seams
 
+    reads_no_verdict = lane_reads_no_verdict(os.environ)
     drop_runner_only_env(os.environ)
     tree = Path(config.project_root)
-    inputs = ObservedPassInputs(tree, config, store_of(tree), every_hours, plain_every=plain_every)
+    inputs = ObservedPassInputs(
+        tree, config, store_of(tree), every_hours, plain_every=plain_every, lane_reads_no_verdict=reads_no_verdict,
+    )
     sys.exit(asyncio.run(observe_run(inputs, real_seams(tree, config))))
 
 
@@ -892,14 +899,12 @@ def merge_test_schedule_replay_cmd(config: OrchestratorConfig, nodes: tuple[str,
     appends them), it re-runs only those tests on the commit the newest replay record replayed (the
     detect's, however main has moved since), writes no record, and exits 0 when it did not run.
     """
-    from shared.lane_probe import NO_VERDICT_VARIABLE, lane_reads_no_verdict
+    from shared.lane_probe import lane_reads_no_verdict
 
     from orchestrator.merge_test_schedule.replay import run_replay
     from orchestrator.verify_cache.audit_run import drop_runner_only_env
 
     reads_no_verdict = lane_reads_no_verdict(os.environ)
-    # The lane's instruction is the replay's own: no replayed leg's pytest session inherits it.
-    os.environ.pop(NO_VERDICT_VARIABLE, None)
     drop_runner_only_env(os.environ)
     sys.exit(asyncio.run(run_replay(config, nodes, lane_reads_no_verdict=reads_no_verdict)))
 

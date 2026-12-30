@@ -418,7 +418,8 @@ a digest mismatch) or ran no test, so a capped or gated recheck never clears
 a held red. It does not file it either: a no-verdict recheck still uses up
 its head's one recheck (D12), so on an idle main the held red waits for the
 next head's pass, or expires unfiled `red_unlanded_hours` after its last
-counted pass.
+counted pass. `verify-cache-observe` exits 77 while its retry bound holds
+("Stage 1: a failure of the machinery never changes a verdict").
 
 **Escalations.** The lane files them as role `orchestrator-offline-lane`,
 level 1, against a per-command sentinel task id `__offline_lane__<command-slug>`
@@ -8714,19 +8715,37 @@ Each is a change to `dark-factory-orchestrator.yaml` followed by
 The observed pass reports to the store and exits 0 when a usable pass ran to
 its end, whatever its tests did; a failure seen under observation never reaches
 the lane as a failing test. It does not fall back to an unobserved pass: if the
-store is missing or cannot be read or written, the retry bound is reached, the
-tree cannot be provisioned, the observer does not start, or the pass ends
-unusable, it exits 1 naming no test, and the lane files it as a broken command.
+store is missing or cannot be read or written, the tree cannot be provisioned,
+the observer does not start, or the pass ends unusable, it exits 1 naming no test, and the lane files it as a broken command.
 A pass says so in its own output: `unusable: …`, `the observer did not start in
 <module> (see <log>); the pass stopped there`,
 `verify_cold_preprovision_command failed in <tree>; no module ran`, or `the pass
 could not run: …` followed by why, for example `the pass could not run: the
-store <path> cannot be read: …`. The retry bound is two passes started within
-24 hours without a usable one: every lane pass then exits 1 with `the pass could
-not run: the retry bound is reached: …; the next may start <time>`, until the
-24-hour window lets that next pass start. A module whose time limit no longer
-fits the pass's budget is recorded in `pass.json` as not run, with the reason,
-and goes first in the next pass.
+store <path> cannot be read: …`. A module whose time limit no longer fits the
+pass's budget is recorded in `pass.json` as not run, with the reason, and goes
+first in the next pass.
+
+The retry bound is two passes started within 24 hours without a usable one.
+Until the window lets the next pass start, every lane pass prints `the pass did
+not run: the retry bound is reached: …; the next may start <time>` and gives no
+verdict: it exits 77 (see "A run that gives no verdict"), or 1 when run by hand,
+without the lane's handshake. The refusal is no evidence of its own: a start
+that failed was already red on its own lane pass, and a start that an
+orchestrator restart cut short is not a failure
+(`orchestrator/src/orchestrator/verify_cache/observed_pass.py::observe_run`).
+When restarts keep interrupting passes, no task is filed. What you see is
+`status=NO_VERDICT` lines for `verify-cache-observe` in the journal, pass
+directories in the store with a `started.json` and no `pass.json`, and an old
+start time in the report's `from the observed pass started …` line.
+
+A real failure can wait too. The lane files at two counted passes, and a
+no-verdict pass neither counts nor renews a held red. So when one start fails
+and a restart cuts the next one short, the failure stays at one counted pass
+while the bound holds and expires unfiled `red_unlanded_hours` after it, about
+when the next pass may start. A task is then filed only once two later starts
+fail. (When the cut start came first, one later failure is enough.) Before
+reading `status=NO_VERDICT` lines as restarts alone, look above them for a
+`status=FAIL` line for `verify-cache-observe`.
 
 Of the store's own problems, only a failure to prune old pass directories lets
 the pass go on: it is noted in `store.log` of the new pass's directory
