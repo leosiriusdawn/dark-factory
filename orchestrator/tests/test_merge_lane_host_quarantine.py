@@ -12,6 +12,8 @@ zero-argument resolver the way the worker hands over its live allocator.
 
 from __future__ import annotations
 
+import asyncio
+import json
 import logging
 import shlex
 from collections.abc import Awaitable, Callable
@@ -21,15 +23,19 @@ from typing import Any, ClassVar
 import pytest
 from _gate_fixtures import TEST_DEPLOYED_SHA, gated_remote_runner
 from _merge_lane_fakes import FakeClock
+from _orch_helpers import wait_responsive
+from _verify_boundary_harness import fast_spec
 from escalation.queue import EscalationQueue
 
-from orchestrator.config import OrchestratorConfig
+from orchestrator.config import OrchestratorConfig, VerifyRunnerConfig
 from orchestrator.env_probe_seam import EnvProbeSeam
 from orchestrator.event_store import EventStore, EventType
+from orchestrator.host_disk import HostDiskReading
 from orchestrator.merge_lane.host_quarantine import HostQuarantine
 from orchestrator.merge_lane.types import RecoveryEvidence
 from orchestrator.merge_verify_facts import RunnerReason
 from orchestrator.remote_gate import ReapStamp, RunnerUnavailableKind
+from orchestrator.verify_host_roster import HostPlan, plan_host_changes
 from orchestrator.verify_hosts import HostPool
 from orchestrator.verify_runner import HostAllocator, RemoteRunner, RunnerUnavailable
 
@@ -57,6 +63,8 @@ class _RemoteWithoutProbeClean:
         self.power_reads = 0
         self.during_next_power_read: Callable[[], Awaitable[None]] | None = None
         self.during_next_health: Callable[[], None] | None = None
+        self.gate_error: RunnerUnavailable | None = None
+        self.cancelled_request_id: str | None = None
 
     async def env_probe_run(self) -> EnvProbeSeam:
         if not self.power_reachable:
@@ -80,8 +88,15 @@ class _RemoteWithoutProbeClean:
 
     async def ensure_gate(self, *, event_store: Any = None, task_id: str | None = None) -> None:
         self.probes.append('ensure')
+        if self.gate_error is not None:
+            raise self.gate_error
+
+    async def disk_reading(self) -> HostDiskReading:
+        self.probes.append('disk')
+        return _AMPLE_DISK
 
     async def cancel_verify(self) -> int:
+        self.cancelled_request_id = 'cancelled-1'
         return 1
 
     async def launch_remote_reapers(self) -> ReapStamp | None:
@@ -153,6 +168,22 @@ class _Scene:
             on_host_readmitted=on_host_readmitted,
         )
         self.allocator = self.quarantine.allocator_over(list(self.remotes.values()))
+        self.declared = [_runner_entry(name) for name in hosts]
+
+    def reload(self, fresh: list[VerifyRunnerConfig]) -> HostPlan:
+        """Plan *fresh* against the declared runners as a config reload does, and apply it to the lane."""
+        assert isinstance(self.allocator, HostAllocator)
+        plan = plan_host_changes(
+            self.declared, fresh, gate_available=True, draining=self.allocator.draining_hosts(),
+        )
+        self.quarantine.apply_host_plan(plan, build_runner=self._build_runner)
+        self.declared = list(plan.runners_to_write)
+        return plan
+
+    def _build_runner(self, entry: VerifyRunnerConfig) -> _RemoteWithoutProbeClean:
+        """A fresh runner for every admit, as production builds one."""
+        remote = self.remotes[entry.name] = _Remote(entry.name)
+        return remote
 
     def adopt(self, *, after_n: int, after_secs: float) -> None:
         self.quarantine.adopt_config(OrchestratorConfig.model_validate({
@@ -187,6 +218,15 @@ class _Scene:
 
     def open_l1s(self) -> list[Any]:
         return [esc for esc in self.escalations.get_pending() if esc.level == 1]
+
+
+def _runner_entry(name: str, **fields: Any) -> VerifyRunnerConfig:
+    return VerifyRunnerConfig.model_validate(
+        {
+            'name': name, 'ssh_host': f'{name}-ssh', 'git_remote': name,
+            'df_checkout_path': f'/srv/{name}/dark-factory', **fields,
+        },
+    )
 
 
 @pytest.fixture
@@ -531,31 +571,36 @@ _UNTRACKED = {
     'unavailable_since': None, 'unavailable_secs': None, 'streak': None, 'reason': None,
     'kind': None, 'sticky': None, 'identity': None, 'task_held_by': None,
 }
+_ACTIVE = {'membership': 'active', 'draining_since': None, 'task_slots': None}
 
 
 def test_host_states_is_the_snapshot_hosts_block(tmp_path: Path) -> None:
     scene = _Scene(tmp_path, hosts=(_HOST, _OTHER))
+    built = scene.allocator
     started = scene.clock.now()
+    scene.allocator = None
+    scene.quarantine.quarantine_unreachable('gone', 'renamed away', started)
+    scene.allocator = built
     scene.bench()
     scene.quarantine.quarantine_divergent(_OTHER, _DIVERGENCE)
-    scene.quarantine.quarantine_unreachable('gone', 'renamed away', started)
     now = started + 30.0
 
     assert scene.quarantine.host_states(now) == [
         {'name': 'local', 'is_local': True, 'slot_state': 'free', 'quarantined': False,
-         'quarantine_class': None, **_UNTRACKED},
+         'quarantine_class': None, **_UNTRACKED, **_ACTIVE},
         {'name': _HOST, 'is_local': False, 'slot_state': 'free', 'quarantined': True,
          'quarantine_class': 'ru', 'unavailable_since': started, 'unavailable_secs': 30.0,
          'streak': 1, 'reason': 'boom', 'kind': 'transport', 'sticky': False, 'identity': None,
-         'task_held_by': None},
+         'task_held_by': None, **_ACTIVE},
         {'name': _OTHER, 'is_local': False, 'slot_state': 'free', 'quarantined': True,
          'quarantine_class': 'divergence', 'unavailable_since': started,
          'unavailable_secs': 30.0, 'streak': None, 'reason': _DIVERGENCE, 'kind': None,
-         'sticky': None, 'identity': None, 'task_held_by': None},
+         'sticky': None, 'identity': None, 'task_held_by': None, **_ACTIVE},
         {'name': 'gone', 'is_local': False, 'slot_state': None, 'quarantined': True,
          'quarantine_class': 'ru', 'unavailable_since': started, 'unavailable_secs': 30.0,
          'streak': 1, 'reason': 'renamed away', 'kind': 'transport', 'sticky': False,
-         'identity': None, 'task_held_by': None},
+         'identity': None, 'task_held_by': None, 'membership': None, 'draining_since': None,
+         'task_slots': None},
     ]
 
 
@@ -836,8 +881,8 @@ def _local_runner() -> object:
     return object()
 
 
-def _no_turn_runner(name: str) -> RemoteRunner:
-    raise AssertionError(f'no task turn is dispatched to {name!r} here')
+def _no_turn_runner(entry: VerifyRunnerConfig) -> RemoteRunner:
+    raise AssertionError(f'no task turn is dispatched to {entry.name!r} here')
 
 
 @pytest.fixture
@@ -864,7 +909,7 @@ async def test_a_host_draining_below_the_floor_is_benched_as_power_on_both_tiers
     assert lease is not None and lease.is_local
     assert lease.reason is RunnerReason.REMOTE_QUARANTINED
     pool = HostPool(
-        (_HOST,), runner_for=_no_turn_runner, quarantine=shared,
+        [_runner_entry(_HOST)], runner_for=_no_turn_runner, quarantine=shared,
         on_unavailable=gated.quarantine.bench,
     )
     assert pool.policy(_HOST, OrchestratorConfig(project_root=gated.tmp_path)).slots == 0
@@ -1112,3 +1157,520 @@ async def test_the_gate_reaper_l1_names_the_ssh_target_of_the_held_remote_runner
 
     [alarm] = scene.escalations.get_by_task('__gate_reaper_stale__laptop', status='pending')
     assert f'SSH target: {_SSH_TARGET}\n' in alarm.detail
+
+
+@pytest.mark.asyncio
+@pytest.mark.defect('review:11735:aa6355289e96')
+async def test_retiring_a_host_resolves_its_gate_reaper_alarm(scene: _Scene) -> None:
+    _over_a_remote_runner(scene)
+    await scene.sweep()
+    for _ in range(2):
+        await scene.sweep(advance=HostQuarantine.GATE_REAP_INTERVAL_SECS)
+    [alarm] = scene.escalations.get_by_task('__gate_reaper_stale__laptop', status='pending')
+
+    scene.reload([_disabled()])
+
+    assert scene.escalations.get_by_task('__gate_reaper_stale__laptop', status='pending') == []
+    [resolved] = [esc for esc in scene.escalations.get_by_task(alarm.task_id) if esc.id == alarm.id]
+    assert 'host_retired' in (resolved.resolution or '')
+    [retired] = scene.events.of(EventType.verify_host_retired)
+    assert retired['resolved_alarms'] == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.defect('review:11735:aa6355289e96')
+async def test_a_retire_during_a_reaper_launch_files_no_gate_reaper_alarm(
+    scene: _Scene, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    runner = _over_a_remote_runner(scene)
+    await scene.sweep()
+    await scene.sweep(advance=HostQuarantine.GATE_REAP_INTERVAL_SECS)
+    launch = runner.launch_remote_reapers
+
+    async def launch_then_retire() -> Any:
+        reading = await launch()
+        scene.reload([_disabled()])
+        return reading
+
+    monkeypatch.setattr(runner, 'launch_remote_reapers', launch_then_retire)
+    await scene.sweep(advance=HostQuarantine.GATE_REAP_INTERVAL_SECS)
+
+    assert _names(scene) == ['local']
+    assert scene.escalations.get_by_task('__gate_reaper_stale__laptop', status='pending') == []
+
+
+# ---------------------------------------------------------------------------
+# (l) The live roster: a config reload admits, drains and retires hosts (task 11735)
+# ---------------------------------------------------------------------------
+
+_BOX = 'box'
+
+
+def _disabled(name: str = _HOST) -> VerifyRunnerConfig:
+    return _runner_entry(name, enabled=False)
+
+
+def _busy(scene: _Scene, host: str = _HOST) -> Any:
+    assert isinstance(scene.allocator, HostAllocator)
+    lease = scene.allocator.acquire_remote(name=host)
+    assert lease is not None
+    return lease
+
+
+def _names(scene: _Scene) -> list[str]:
+    return [row['name'] for row in scene.quarantine.host_states(scene.clock.now())]
+
+
+@pytest.fixture
+def bare(tmp_path: Path) -> _Scene:
+    return _Scene(tmp_path, hosts=())
+
+
+def test_an_admitted_host_is_free_but_benched_in_class_admission(bare: _Scene) -> None:
+    bare.reload([_runner_entry(_BOX)])
+
+    row = bare.row(_BOX)
+    assert (row['slot_state'], row['quarantined'], row['quarantine_class']) == (
+        'free', True, 'admission',
+    )
+    assert row['membership'] == 'active'
+    assert bare.handed_out() is None, 'an admission bench is never handed out'
+    assert bare.events.of(EventType.verify_host_admitted) == [{'host': _BOX, 'action': 'admit'}]
+
+
+@pytest.mark.asyncio
+async def test_an_admitted_host_joins_once_ensure_gate_passes_and_it_probes_clean(
+    bare: _Scene,
+) -> None:
+    bare.reload([_runner_entry(_BOX)])
+
+    await bare.sweep()
+
+    assert bare.remotes[_BOX].probes == ['ensure']
+    assert not bare.quarantine.is_quarantined(_BOX)
+    assert bare.quarantine.unavailability(_BOX) is None
+    assert bare.handed_out() == _BOX
+
+
+_AMPLE_DISK = HostDiskReading(path='/w', free_bytes=2, floor_bytes=1)
+
+
+class _HostWhoseCancelFails:
+    """The ssh of one verify host whose cancel RPC fails; ``stale_runs`` says whether the verify outlived it."""
+
+    def __init__(self) -> None:
+        self.stale_runs = True
+        self.verify_started = asyncio.Event()
+        self.verify_ends = asyncio.Event()
+
+    async def __call__(self, argv: list[str], *, cwd: Any = None) -> tuple[int, str, str]:
+        command = argv[-1]
+        if 'pgrep' in command:
+            return (0 if self.stale_runs else 1), '', ''
+        if 'cancel-verify' in command:
+            return 1, '', 'connection lost'
+        if 'host-disk' in command:
+            return 0, json.dumps(_AMPLE_DISK.to_wire()), ''
+        if 'verify-merge' in command:
+            self.verify_started.set()
+            await self.verify_ends.wait()
+            return 255, '', 'connection lost'
+        return 0, '', ''
+
+
+async def _retire_with_a_failed_cancel(
+    scene: _Scene, host: _HostWhoseCancelFails, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Lease the host over a real RemoteRunner, retire it mid-verify and fail the cancel."""
+
+    def build(entry: VerifyRunnerConfig) -> RemoteRunner:
+        return gated_remote_runner(
+            name=entry.name, ssh_host=entry.ssh_host, git_remote=entry.git_remote,
+            cwd=scene.tmp_path, run=host,
+        )
+
+    monkeypatch.setattr(scene, '_build_runner', build)
+    scene.allocator = scene.quarantine.allocator_over([build(_runner_entry(_HOST))])
+    lease = _busy(scene)
+    verify = asyncio.create_task(
+        lease.runner.run_merge_verify('abc123', fast_spec()),
+    )
+    await wait_responsive(host.verify_started.wait(), label='the leased verify reaches the host')
+    scene.reload([_disabled()])
+    assert isinstance(scene.allocator, HostAllocator)
+    assert await scene.allocator.cancel_and_release(lease, max_attempts=0) is False
+    host.verify_ends.set()
+    await asyncio.gather(verify, return_exceptions=True)
+    assert _names(scene) == ['local']
+
+
+@pytest.mark.asyncio
+@pytest.mark.defect('review:11735:e9d4dfd10aa5')
+async def test_a_host_whose_cancel_failed_is_readmitted_only_once_that_verify_has_ended(
+    scene: _Scene, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    host = _HostWhoseCancelFails()
+    await _retire_with_a_failed_cancel(scene, host, monkeypatch)
+    scene.reload([_runner_entry(_HOST)])
+    scene.reload([_disabled()])
+    scene.reload([_runner_entry(_HOST)])
+
+    await scene.sweep()
+
+    assert scene.row()['quarantine_class'] == 'admission'
+    refused = await scene.quarantine.clear(_HOST)
+    assert refused['cleared'] is False
+    assert 'may still be running there' in refused['reason']
+    assert scene.handed_out() is None
+
+    host.stale_runs = False
+    await scene.sweep()
+
+    assert scene.handed_out() == _HOST
+
+
+@pytest.mark.asyncio
+@pytest.mark.defect('review:11735:e9d4dfd10aa5')
+@pytest.mark.defect('review:11735:78574205ce6d')
+@pytest.mark.parametrize('kind', ['no_verdict', 'gate', 'host_disk_pressure', 'transport'])
+async def test_a_later_bench_of_another_class_does_not_hide_the_verify_whose_cancel_failed(
+    scene: _Scene, monkeypatch: pytest.MonkeyPatch, kind: RunnerUnavailableKind,
+) -> None:
+    host = _HostWhoseCancelFails()
+    await _retire_with_a_failed_cancel(scene, host, monkeypatch)
+    scene.reload([_runner_entry(_HOST)])
+    scene.bench(kind)
+
+    refused = await scene.quarantine.clear(_HOST)
+    assert (refused['cleared'], 'may still be running there' in refused['reason']) == (False, True)
+    await scene.sweep()
+
+    assert scene.handed_out() is None
+    assert scene.row()['quarantine_class'] == 'admission'
+
+    host.stale_runs = False
+    await scene.sweep()
+
+    assert scene.handed_out() == _HOST
+
+
+@pytest.mark.asyncio
+@pytest.mark.defect('review:11735:78574205ce6d')
+async def test_a_power_bench_does_not_hide_the_verify_whose_cancel_failed(
+    scene: _Scene, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    host = _HostWhoseCancelFails()
+    await _retire_with_a_failed_cancel(scene, host, monkeypatch)
+    scene.reload([_runner_entry(_HOST)])
+    scene.quarantine.quarantine_unreachable(
+        _HOST, 'BAT0 Discharging 30%', scene.clock.now(), kind='power',
+    )
+    assert scene.row()['quarantine_class'] == 'power'
+
+    refused = await scene.quarantine.clear(_HOST)
+    assert (refused['cleared'], 'may still be running there' in refused['reason']) == (False, True)
+    await scene.sweep()
+
+    assert scene.handed_out() is None
+    assert scene.row()['quarantine_class'] == 'admission'
+
+    host.stale_runs = False
+    await scene.sweep()
+
+    assert scene.handed_out() == _HOST
+
+
+@pytest.mark.asyncio
+async def test_the_operator_clear_of_a_divergence_bench_is_refused_while_a_cancelled_verify_may_run(
+    scene: _Scene, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    host = _HostWhoseCancelFails()
+    await _retire_with_a_failed_cancel(scene, host, monkeypatch)
+    scene.reload([_runner_entry(_HOST)])
+    scene.quarantine.quarantine_divergent(_HOST, _DIVERGENCE)
+
+    assert (await scene.quarantine.clear(_HOST))['cleared'] is False
+    assert scene.handed_out() is None
+
+    host.stale_runs = False
+    assert (await scene.quarantine.clear(_HOST))['cleared'] is True
+    assert scene.handed_out() == _HOST
+
+
+@pytest.mark.asyncio
+async def test_a_retire_while_the_cancelled_verify_is_probed_leaves_no_record(
+    scene: _Scene, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    host = _HostWhoseCancelFails()
+    await _retire_with_a_failed_cancel(scene, host, monkeypatch)
+    scene.adopt(after_n=1, after_secs=1.0)
+    scene.reload([_runner_entry(_HOST)])
+    scene.bench('no_verdict')
+    assert scene.allocator is not None
+
+    async def retire_then_answer(request_id: str) -> bool:
+        scene.reload([_disabled()])
+        return False
+
+    monkeypatch.setattr(
+        scene.allocator.remote_runner(_HOST), 'request_has_ended', retire_then_answer,
+    )
+    await scene.sweep()
+
+    assert _names(scene) == ['local']
+    assert scene.quarantine.unavailability(_HOST) is None
+    assert scene.open_l1s() == []
+
+
+@pytest.mark.asyncio
+async def test_the_operator_clear_of_an_admission_bench_needs_ensure_gate(bare: _Scene) -> None:
+    bare.reload([_runner_entry(_BOX)])
+    bare.remotes[_BOX].gate_error = RunnerUnavailable('gate build failed', kind='gate')
+
+    refused = await bare.quarantine.clear(_BOX)
+
+    assert (refused['cleared'], refused['reason']) == (
+        False, 'ensure-gate does not pass there (gate): gate build failed',
+    )
+    assert bare.handed_out() is None
+
+    bare.remotes[_BOX].gate_error = None
+    assert (await bare.quarantine.clear(_BOX))['cleared'] is True
+    assert bare.handed_out() == _BOX
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('kind', ['no_verdict', 'gate', 'host_disk_pressure', 'transport'])
+async def test_a_later_bench_of_another_class_does_not_readmit_a_host_whose_gate_never_passed(
+    bare: _Scene, kind: RunnerUnavailableKind,
+) -> None:
+    bare.reload([_runner_entry(_BOX)])
+    bare.remotes[_BOX].gate_error = RunnerUnavailable('gate build failed', kind='gate')
+    for _ in range(2):
+        bare.bench(kind, host=_BOX)
+
+    refused = await bare.quarantine.clear(_BOX)
+    await bare.sweep()
+
+    assert refused['cleared'] is False
+    assert bare.handed_out() is None
+    assert bare.remotes[_BOX].probes == ['ensure', 'ensure']
+    row = bare.row(_BOX)
+    assert (row['quarantine_class'], row['sticky']) == ('admission', False)
+    assert bare.events.of(EventType.verify_host_skew) == []
+
+    bare.remotes[_BOX].gate_error = None
+    await bare.sweep()
+
+    assert bare.handed_out() == _BOX
+
+
+@pytest.mark.asyncio
+async def test_a_retire_during_the_battery_read_benches_nothing(gated: _Scene) -> None:
+    gated.report_battery(_DRAINING)
+
+    async def retire() -> None:
+        gated.reload([_disabled()])
+
+    gated.remotes[_HOST].during_next_power_read = retire
+
+    await gated.sweep()
+
+    assert _names(gated) == ['local']
+    assert gated.events.of(EventType.verify_host_bench_ignored) == []
+
+
+@pytest.mark.asyncio
+async def test_an_admission_whose_gate_fails_alarms_once_and_recovers_on_ensure_gate(
+    bare: _Scene,
+) -> None:
+    bare.adopt(after_n=3, after_secs=600.0)
+    bare.reload([_runner_entry(_BOX)])
+    bare.remotes[_BOX].gate_error = RunnerUnavailable('gate build failed', kind='gate')
+
+    await bare.sweep(advance=599.0)
+    assert bare.open_l1s() == []
+    for _ in range(3):
+        await bare.sweep(advance=60.0)
+
+    [l1] = bare.open_l1s()
+    assert l1.category == 'verify_host_unreachable'
+    assert 'not admitted' in l1.summary and 'gate build failed' in l1.summary
+    assert 'ensure-gate' in l1.suggested_action
+    assert 'SSH connectivity' not in l1.suggested_action
+    row = bare.row(_BOX)
+    assert row['quarantine_class'] == 'admission'
+    assert 'gate build failed' in row['reason']
+    assert bare.handed_out() is None
+
+    bare.remotes[_BOX].gate_error = None
+    await bare.sweep()
+
+    assert bare.handed_out() == _BOX
+    [resolved] = [esc for esc in bare.escalations.get_by_task(l1.task_id) if esc.id == l1.id]
+    assert 'ensure_gate' in (resolved.resolution or '')
+    assert bare.events.of(EventType.verify_host_recovered)[-1]['evidence'] == 'ensure_gate'
+
+
+def test_a_free_host_retired_leaves_at_once(scene: _Scene) -> None:
+    scene.reload([_disabled()])
+
+    assert _names(scene) == ['local']
+    assert scene.allocator is not None and scene.allocator.remote_runner(_HOST) is None
+    assert scene.events.of(EventType.verify_host_retired) == [
+        {'host': _HOST, 'drained_secs': 0.0, 'parked_at_retire': False, 'resolved_alarms': 0},
+    ]
+
+
+@pytest.mark.asyncio
+async def test_a_busy_host_retired_drains_until_its_lease_is_released(scene: _Scene) -> None:
+    lease = _busy(scene)
+    retired_at = scene.clock.now()
+
+    scene.reload([_disabled()])
+
+    row = scene.row()
+    assert (row['membership'], row['draining_since'], row['slot_state']) == (
+        'draining', retired_at, 'busy',
+    )
+    assert scene.events.of(EventType.verify_host_retiring) == [{'host': _HOST}]
+    assert scene.events.of(EventType.verify_host_retired) == []
+
+    scene.clock.time += 90.0
+    assert scene.allocator is not None
+    await scene.allocator.release(lease)
+
+    assert _names(scene) == ['local']
+    assert scene.events.of(EventType.verify_host_retired) == [
+        {'host': _HOST, 'drained_secs': 90.0, 'parked_at_retire': False, 'resolved_alarms': 0},
+    ]
+
+
+@pytest.mark.asyncio
+async def test_a_draining_host_whose_cancel_fails_leaves_without_parking(scene: _Scene) -> None:
+    lease = _busy(scene)
+    scene.reload([_disabled()])
+    assert scene.allocator is not None
+
+    assert await scene.allocator.cancel_and_release(lease, max_attempts=0) is False
+    scene.quarantine.quarantine_unreachable(
+        _HOST, 'verify cancel/probe failed; slot PARKED', scene.clock.now(),
+    )
+
+    assert _names(scene) == ['local']
+    assert scene.quarantine.unavailability(_HOST) is None
+    [retired] = scene.events.of(EventType.verify_host_retired)
+    assert retired['parked_at_retire'] is True
+
+
+def test_retiring_a_benched_host_forgets_its_bench_and_resolves_its_alarm(scene: _Scene) -> None:
+    scene.adopt(after_n=1, after_secs=0.0)
+    scene.bench()
+    [l1] = scene.open_l1s()
+
+    scene.reload([_disabled()])
+
+    assert scene.quarantine.unavailability(_HOST) is None
+    assert _HOST not in scene.quarantine.quarantined_hosts()
+    assert scene.open_l1s() == []
+    [resolved] = [esc for esc in scene.escalations.get_by_task(l1.task_id) if esc.id == l1.id]
+    assert 'host_retired' in (resolved.resolution or '')
+    [retired] = scene.events.of(EventType.verify_host_retired)
+    assert retired['resolved_alarms'] == 1
+    assert scene.events.of(EventType.verify_host_recovered) == [], 'a retirement is no recovery'
+
+
+@pytest.mark.asyncio
+@pytest.mark.defect('review:11735:ec3e423a17fd')
+async def test_a_retire_during_a_failed_reprobe_files_no_alarm_for_the_retired_host(
+    scene: _Scene,
+) -> None:
+    scene.adopt(after_n=1, after_secs=0.0)
+    scene.bench()
+    [l1] = scene.open_l1s()
+    scene.remotes[_HOST].healthy = False
+
+    def retire_mid_probe() -> None:
+        scene.reload([_disabled()])
+
+    scene.remotes[_HOST].during_next_health = retire_mid_probe
+
+    await scene.sweep()
+
+    assert scene.remotes[_HOST].probes == ['health'], 'the probe was in flight when the retire landed'
+    assert scene.open_l1s() == []
+    assert scene.quarantine.unavailability(_HOST) is None
+    assert _names(scene) == ['local']
+    [retired] = scene.events.of(EventType.verify_host_retired)
+    assert retired['resolved_alarms'] == 1
+
+
+@pytest.mark.asyncio
+async def test_a_draining_host_enabled_again_keeps_its_lease(scene: _Scene) -> None:
+    lease = _busy(scene)
+    scene.reload([_disabled()])
+
+    scene.reload([_runner_entry(_HOST)])
+
+    row = scene.row()
+    assert (row['membership'], row['draining_since'], row['slot_state']) == ('active', None, 'busy')
+    assert scene.events.of(EventType.verify_host_admitted) == [{'host': _HOST, 'action': 'undrain'}]
+    assert scene.allocator is not None
+    await scene.allocator.release(lease)
+    assert scene.row()['slot_state'] == 'free'
+    assert scene.events.of(EventType.verify_host_retired) == []
+
+
+def test_a_retune_changes_no_slot_state_and_says_what_changed(scene: _Scene) -> None:
+    scene.reload([_runner_entry(_HOST, task_slots=2)])
+
+    row = scene.row()
+    assert (row['slot_state'], row['quarantined'], row['membership']) == ('free', False, 'active')
+    assert scene.events.of(EventType.verify_host_retuned) == [
+        {'host': _HOST, 'changed_fields': ['task_slots']},
+    ]
+
+
+def _request_bench(scene: _Scene, sink: str, host: str) -> str:
+    if sink == 'bench':
+        scene.bench(host=host)
+        return 'boom'
+    scene.quarantine.quarantine_divergent(host, _DIVERGENCE)
+    return _DIVERGENCE
+
+
+@pytest.mark.parametrize('sink', ['bench', 'divergent'])
+def test_a_bench_for_a_draining_host_records_nothing(scene: _Scene, sink: str) -> None:
+    _busy(scene)
+    scene.reload([_disabled()])
+
+    reason = _request_bench(scene, sink, _HOST)
+
+    assert scene.quarantine.unavailability(_HOST) is None
+    assert not scene.quarantine.is_quarantined(_HOST)
+    assert scene.events.of(EventType.verify_host_bench_ignored) == [
+        {'host': _HOST, 'membership': 'draining', 'reason': reason},
+    ]
+
+
+@pytest.mark.parametrize('sink', ['bench', 'divergent'])
+def test_a_bench_for_a_host_the_allocator_does_not_manage_records_nothing(
+    scene: _Scene, sink: str,
+) -> None:
+    reason = _request_bench(scene, sink, 'nowhere')
+
+    assert scene.quarantine.unavailability('nowhere') is None
+    assert not scene.quarantine.is_quarantined('nowhere')
+    assert _names(scene) == ['local', _HOST]
+    assert scene.events.of(EventType.verify_host_bench_ignored) == [
+        {'host': 'nowhere', 'membership': 'unmanaged', 'reason': reason},
+    ]
+
+
+def test_a_bench_before_any_allocator_is_built_is_still_recorded(scene: _Scene) -> None:
+    scene.allocator = None
+
+    scene.quarantine.quarantine_unreachable('nowhere', 'boom', scene.clock.now())
+
+    assert scene.quarantine.unavailability('nowhere') is not None
+    assert scene.events.of(EventType.verify_host_bench_ignored) == []

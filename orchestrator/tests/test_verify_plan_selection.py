@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import threading
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -794,6 +795,63 @@ class TestOnModeSelector:
         assert run.cmd == parse_config_command(ARTIFACT_SCRIPTS_MC.test_command or '')
 
 
+class _RecordingTree:
+    """A lister and a reader over *contents*, recording every path each was asked for."""
+
+    def __init__(self, contents: dict[str, str]) -> None:
+        self.contents = contents
+        self.listed: list[str] = []
+        self.read: list[str] = []
+
+    def list_py_under(self, root: str) -> list[str]:
+        self.listed.append(root)
+        return sorted(path for path in self.contents if path.startswith(f'{root}/'))
+
+    def reader(self, path: str) -> str | None:
+        self.read.append(path)
+        return self.contents.get(path)
+
+    def plan(self, files: list[str], modules: list[ModuleConfig], **kwargs: Any) -> VerifyPlan:
+        return derive_verify_plan(
+            files, modules, None, self.reader, role='task', list_py_under=self.list_py_under, **kwargs,
+        )
+
+
+class TestOneGuardScanPerPlan:
+    @pytest.mark.parametrize('mode', [SelectorMode.LOG, SelectorMode.ON])
+    def test_the_floor_and_the_selector_share_one_scan_of_the_leg(self, mode: SelectorMode):
+        tree = _RecordingTree(CONTENTS)
+
+        tree.plan([SOURCE, TOUCHED_TEST], [ARTIFACT_ORCH_MC], task_selector=selector_input(mode))
+
+        assert tree.listed == ['orchestrator/tests']
+        # Only the guard scan reads the bystander; the deselection probe also reads the leg's targets.
+        assert tree.read.count(BYSTANDER) == 1
+
+    def test_each_leg_is_scanned_on_its_own_roots(self):
+        scripts_guard = 'scripts/tests/test_scripts_guard.py'
+        tree = _RecordingTree({**CONTENTS, scripts_guard: GUARD_CONTENT})
+
+        plan = tree.plan(
+            [SOURCE, 'scripts/some_tool.py'], [ARTIFACT_ORCH_MC, ARTIFACT_SCRIPTS_MC], task_selector=selector_input(),
+        )
+
+        assert sorted(tree.listed) == ['orchestrator/tests', 'scripts/tests', 'tests/scripts']
+        assert pytest_run(plan).kept_by == ((GUARD_A, REPO_WIDE), (GUARD_B, REPO_WIDE))
+        assert pytest_run(plan, 'scripts').kept_by == ((scripts_guard, REPO_WIDE),)
+
+    def test_a_later_plan_scans_the_tree_again(self):
+        new_guard = 'orchestrator/tests/test_tree_guard_new.py'
+        tree = _RecordingTree(dict(CONTENTS))
+        first = tree.plan([SOURCE], [ARTIFACT_ORCH_MC])
+
+        tree.contents[new_guard] = GUARD_CONTENT
+        second = tree.plan([SOURCE], [ARTIFACT_ORCH_MC])
+
+        assert pytest_run(first).scoped_targets == GUARD_FAMILY
+        assert pytest_run(second).scoped_targets == (*GUARD_FAMILY, new_guard)
+
+
 class TestRestrictedPlanSelector:
     def _plan(self) -> VerifyPlan:
         return task_plan([SOURCE], [ARTIFACT_ORCH_MC, NEVER_CACHED_MC], task_selector=selector_input())
@@ -816,7 +874,7 @@ class TestRestrictedPlanSelector:
         assert SCENARIOS['production_with_guard_family'].restricted_to(frozenset({'orchestrator'})).selector is None
 
 
-def _scoped_verify(worktree: Path, **kwargs: Any) -> VerifyResult:
+def _scoped_verify(worktree: Path, *, modules: list[ModuleConfig] | None = None, **kwargs: Any) -> VerifyResult:
     """A task-scope run_scoped_verification of SOURCE and TOUCHED_TEST whose per-module runs pass unrun."""
     for path, text in {SOURCE: 'X = 1\n', **CONTENTS}.items():
         (worktree / path).parent.mkdir(parents=True, exist_ok=True)
@@ -828,8 +886,8 @@ def _scoped_verify(worktree: Path, **kwargs: Any) -> VerifyResult:
     config = registry_config([ARTIFACT_ORCH_MC], project_root=worktree, verify_admission_enabled=False)
     with patch.object(verify, 'run_verification', side_effect=ran):
         return asyncio.run(verify.run_scoped_verification(
-            worktree, config, [ARTIFACT_ORCH_MC], task_files=[SOURCE, TOUCHED_TEST], max_retries=0,
-            role='task', **kwargs,
+            worktree, config, [ARTIFACT_ORCH_MC] if modules is None else modules,
+            task_files=[SOURCE, TOUCHED_TEST], max_retries=0, role='task', **kwargs,
         ))
 
 
@@ -852,3 +910,35 @@ class TestScopedVerificationCarriesTheSelector:
 
         assert result.plan is not None
         assert 'selector' not in result.plan
+
+
+class TestScopedVerificationPlansOffTheLoop:
+    @pytest.mark.parametrize('selector', [None, selector_input()], ids=['no-selector', 'log-selector'])
+    def test_the_planner_reads_the_worktree_off_the_loop_thread(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, selector: TaskSelectorInput | None,
+    ):
+        real_lister = verify.worktree_py_lister
+        listing_threads: list[int] = []
+
+        def recording_lister(worktree: Path) -> Callable[[str], list[str]]:
+            real_list = real_lister(worktree)
+
+            def list_and_record(root: str) -> list[str]:
+                listing_threads.append(threading.get_ident())
+                return real_list(root)
+
+            return list_and_record
+
+        monkeypatch.setattr(verify, 'worktree_py_lister', recording_lister)
+
+        _scoped_verify(tmp_path, task_selector=selector)
+
+        loop_thread = threading.get_ident()
+        assert listing_threads
+        assert loop_thread not in listing_threads
+
+    def test_a_failing_on_selector_still_fails_the_verify(self, tmp_path: Path):
+        with pytest.raises(ValueError, match='one leg per module'):
+            _scoped_verify(
+                tmp_path, modules=[ARTIFACT_ORCH_MC, ARTIFACT_ORCH_MC], task_selector=selector_input(SelectorMode.ON),
+            )

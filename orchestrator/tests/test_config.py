@@ -17,6 +17,7 @@ import yaml
 from _packaged_defaults import load_packaged_defaults
 from df_pytest_child_env import workspace_child_env
 from pydantic import ValidationError
+from shared.config_models import AccountConfig, UsageCapConfig
 from shared.project_id import project_id_for_root
 from shared.task_priorities import PINNED, PRIORITY_TIERS
 
@@ -1777,14 +1778,13 @@ class TestEnvProbeConfig:
         """Pinned here too, beside the field's own tests, not only in the
         RELOADABLE_FIELDS suite (see test_restart_only_members_absent).
 
-        The probe list is consulted only alongside the verify_runners pool,
-        which is itself restart-only, so a hot-reloaded probe list could not
-        take effect without the runners it accompanies — an operator would get
-        a `reloaded: true` disposition for a knob that did nothing.
+        The probe list stayed restart-only when verify_runners became
+        reloadable (task 11735): a host a reload admits is compared under the
+        probe set the process started with.
         """
         assert 'verify_env_probes' not in RELOADABLE_FIELDS, (
-            "verify_env_probes is consulted only alongside the restart-only "
-            "verify_runners pool, so it must NOT be hot-reloadable"
+            "verify_env_probes is restart-only by choice; a reload-admitted host "
+            "is compared under the probe set the process started with"
         )
 
 
@@ -3306,6 +3306,8 @@ class TestConfigReload:
         'git.offline_lane_recheck_secs',
         'git.offline_lane_red_unlanded_hours',
         'merge_verify_max_concurrent_modules',
+        # task 11735: Harness.reload_config's host reconcile is its only writer.
+        'verify_runners',
     ])
     def test_representative_reloadable_members_present(self, path):
         assert path in RELOADABLE_FIELDS, (
@@ -3315,9 +3317,8 @@ class TestConfigReload:
 
     @pytest.mark.parametrize('path', [
         'max_concurrent_tasks',
-        'verify_runners',
-        # task 4537: restart-only for the same reason as verify_runners — the
-        # probe list is only consulted alongside the runner pool it accompanies.
+        # task 4537: the probe list is only consulted alongside the runner pool
+        # it accompanies.
         'verify_env_probes',
         'sandbox.backend',
         'escalation.port',
@@ -3959,6 +3960,45 @@ class TestApplyReload:
             'old': {},
             'new': {'RUSTC_WRAPPER': 'sccache', 'SCCACHE_REDIS': 'redis://h:6379'},
         }
+
+    @pytest.mark.parametrize(
+        'fresh_overrides',
+        [
+            pytest.param(lambda: {'verify_runners': [_reload_runner('box')]}, id='verify_runners'),
+            pytest.param(
+                lambda: {'usage_cap': UsageCapConfig(
+                    accounts=[AccountConfig(name='a', oauth_token_env='TOK_A')],
+                )},
+                id='usage_cap.accounts',
+            ),
+        ],
+    )
+    def test_a_report_of_model_valued_leaves_is_plain_json(self, fresh_overrides):
+        """The report reaches runs.db and the MCP caller, so every leaf renders to plain JSON."""
+        live = OrchestratorConfig()
+        fresh = OrchestratorConfig(**fresh_overrides())
+
+        report = apply_reload(live, fresh)
+
+        assert report['applied'] or report['restart_required']
+        assert json.loads(json.dumps(report)) == report
+
+    def test_a_secret_env_value_is_still_masked_beside_a_model_valued_leaf(self):
+        live = OrchestratorConfig(verify_env={})
+        fresh = OrchestratorConfig(
+            verify_env={'X_TOKEN': 'tok-test', 'PLAIN': 'shown'},
+            verify_runners=[_reload_runner('box')],
+        )
+
+        report = apply_reload(live, fresh)
+
+        assert json.loads(json.dumps(report)) == report
+        assert report['applied']['verify_env']['new'] == {'X_TOKEN': '<redacted:X_TOKEN>', 'PLAIN': 'shown'}
+        assert 'tok-test' not in json.dumps(report)
+
+
+def _reload_runner(name: str) -> VerifyRunnerConfig:
+    return VerifyRunnerConfig(name=name, ssh_host=f'{name}-ssh', git_remote=name, df_checkout_path='/df')
 
 
 @pytest.mark.usefixtures("code_default_config")

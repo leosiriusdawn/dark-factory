@@ -4,8 +4,7 @@ An operator holding only a request id from ``get_merge_queue``/``merge_status``
 must be able to cancel it whether it is queued, verifying or re-verifying a
 rebased tree, with no caller blocked on its future.  A declared merge train is
 cancellable as a whole too (task 7309).  A request mid-CAS, a declared train
-whose CAS is in progress or whose outcome is decided, a coalesce train, and a
-single being stacked into one are refused.
+whose CAS is in progress and one whose outcome is decided are refused.
 Every scene runs a real lane over a tmp repo, and reads the outcome back off
 the lane's public census, the request's own future, and main.
 """
@@ -48,7 +47,6 @@ from orchestrator.merge_lane import (
     WaiterRecord,
 )
 from orchestrator.merge_lane.queue_store import MergeQueueStore
-from orchestrator.merge_lane.types import TrainCallbacks
 from orchestrator.verify import VerifyResult
 
 pytestmark = [pytest.mark.asyncio, pytest.mark.medium]
@@ -131,15 +129,6 @@ async def _declared_train(
         status_check=AsyncMock(return_value=dict.fromkeys(members, 'merge-deferred')),
         mark_member_done=mark_member_done or AsyncMock(),
     )
-
-
-def _coalescing_lane(git_ops: GitOps, queue: asyncio.Queue[Any], **kwargs: Any) -> Any:
-    return make_lane(git_ops, queue, train_callback_factory=lambda _train_id: (
-        TrainCallbacks(
-            status_check=AsyncMock(return_value={}), mark_member_done=AsyncMock(),
-            redrive_member=AsyncMock(),
-        )
-    ), **kwargs)
 
 
 async def _merge_cancel(server, request_id: str) -> dict[str, Any]:
@@ -614,19 +603,6 @@ class TestRefused:
             release.set()
             assert (await run.outcome(request)).status == 'done'
 
-    async def test_a_coalesce_train_is_refused(
-        self, git_ops: GitOps, config: OrchestratorConfig,
-    ) -> None:
-        queue: asyncio.Queue[Any] = asyncio.Queue()
-        lane = make_lane(git_ops, queue)
-        train = await _declared_train(git_ops, config, train_id='coalesce-x')
-        await queue.put(train)
-
-        verdict = lane.cancel_request(train.request_id)
-
-        assert verdict.refusal is MergeCancelRefusal.TRAIN_CANCEL_UNSUPPORTED
-        assert not train.result.done()
-
     async def test_an_unknown_or_decided_request_is_not_live(
         self, git_ops: GitOps, config: OrchestratorConfig,
     ) -> None:
@@ -642,44 +618,6 @@ class TestRefused:
         assert again.refusal is MergeCancelRefusal.NOT_LIVE
         assert unknown.refusal is MergeCancelRefusal.NOT_LIVE
         assert (unknown.task_id, unknown.branch) == (None, None)
-
-    async def test_a_single_being_stacked_into_a_train_is_refused(
-        self, git_ops: GitOps, git_repo: Path, git_config: GitConfig,
-        monkeypatch: pytest.MonkeyPatch,
-    ) -> None:
-        config = lane_scene_config(git_repo, git_config, merge_train_coalesce_enabled=True)
-        queue: asyncio.Queue[Any] = asyncio.Queue()
-        lane = make_lane(git_ops, queue, train_callback_factory=lambda _train_id: (
-            TrainCallbacks(
-                status_check=AsyncMock(return_value={}), mark_member_done=AsyncMock(),
-                redrive_member=AsyncMock(),
-            )
-        ))
-        first, second = [
-            _request(name, await _branch(git_ops, name), config, awaited_by_workflow=True)
-            for name in ('st-a', 'st-b')
-        ]
-        stacking, release = asyncio.Event(), asyncio.Event()
-        line_ranges = git_ops.get_changed_line_ranges
-
-        async def _held_line_ranges(task_id: str) -> Any:
-            stacking.set()
-            await release.wait()
-            return await line_ranges(task_id)
-
-        monkeypatch.setattr(git_ops, 'get_changed_line_ranges', _held_line_ranges)
-        for request in (first, second):
-            queue.put_nowait(request)
-        async with running_lane(lane) as run:
-            await wait_responsive(
-                stacking.wait(), timeout=_SCENE_TIMEOUT, label='the coalesce stack to start'
-            )
-
-            verdict = lane.cancel_request(first.request_id)
-            release.set()
-
-            assert verdict.refusal is MergeCancelRefusal.TRAIN_CANCEL_UNSUPPORTED
-            assert (await run.outcome(first)).status == 'superseded'
 
 
 class TestAttachedWaiters:
@@ -713,52 +651,3 @@ class TestAttachedWaiters:
         registry.release('br', detach_waiters=True)
 
         assert self._carried(peer) == OperatorMergeCancel('mr-primary')
-
-
-class TestCoalescingReleasesItsSingles:
-    """A single the coalescing pass did not absorb is cancellable again after it."""
-
-    async def test_a_single_left_unselected_is_cancellable(
-        self, git_ops: GitOps, git_repo: Path, git_config: GitConfig,
-    ) -> None:
-        config = lane_scene_config(git_repo, git_config, merge_train_coalesce_enabled=True)
-        queue: asyncio.Queue[Any] = asyncio.Queue()
-        verifier = FakeVerifier(default=hangs_until(asyncio.Event()))
-        lane = _coalescing_lane(git_ops, queue, verifier=verifier)
-        first, second = [
-            _request(name, await _branch(git_ops, name, 'same.py'), config,
-                     awaited_by_workflow=True)
-            for name in ('un-a', 'un-b')
-        ]
-        for request in (first, second):
-            queue.put_nowait(request)
-        async with running_lane(lane):
-            await asyncio.wait_for(verifier.await_entry(), _SCENE_TIMEOUT)
-
-            verdict = lane.cancel_request(second.request_id)
-
-        assert verdict.cancelled, verdict
-
-    async def test_a_single_is_cancellable_after_a_pass_that_raised(
-        self, git_ops: GitOps, git_repo: Path, git_config: GitConfig,
-        monkeypatch: pytest.MonkeyPatch,
-    ) -> None:
-        """Driven by the pass itself: an exception out of it ends the merger, so a
-        running lane cannot host this scene."""
-        config = lane_scene_config(git_repo, git_config, merge_train_coalesce_enabled=True)
-        queue: asyncio.Queue[Any] = asyncio.Queue()
-        lane = _coalescing_lane(git_ops, queue)
-        first, second = [
-            _request(name, await _branch(git_ops, name), config, awaited_by_workflow=True)
-            for name in ('rs-a', 'rs-b')
-        ]
-        for request in (first, second):
-            queue.put_nowait(request)
-        monkeypatch.setattr(
-            git_ops, 'stack_train_branches', AsyncMock(side_effect=RuntimeError('stack')),
-        )
-
-        with pytest.raises(RuntimeError):
-            await lane._maybe_coalesce_waiting_singles()
-
-        assert lane.cancel_request(first.request_id).cancelled

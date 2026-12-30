@@ -804,7 +804,9 @@ async def get_memory_24h_ago(
         ) as cur:
             rows = await cur.fetchall()
     except Exception:
-        logger.debug('memory 24h-ago query failed', exc_info=True)
+        logger.warning(
+            'memory 24h-ago query failed; the 24h deltas are omitted', exc_info=True
+        )
         return {}
     return {r[0]: {'graphiti_nodes': r[1], 'mem0_memories': r[2]} for r in rows}
 

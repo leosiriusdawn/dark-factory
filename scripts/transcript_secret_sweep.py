@@ -16,16 +16,18 @@ Gzipped junit is redacted by decompressing, replacing and
 recompressing it, and XML gets an entity-escaped placeholder so a report still
 parses; a ``.gz`` that does not decompress is reported unreadable and left as
 found. It matches the values its OWN environment holds (the wrapper sources
-the repo ``.env``), and replaces them with ``shared.secret_redaction``'s
-same-length placeholders. It reads only regular files, and skips those
-modified within ``min_age_secs``, which a live session or test run may still
-be appending to. A sweep that redacted or refused anything files one
+the repo ``.env``) and the client keys the host's CLI proxy files store
+(``shared.cli_proxy.proxy_client_keys``), and replaces them with
+``shared.secret_redaction``'s same-length placeholders. It reads only regular
+files, and skips those modified within ``min_age_secs``, which a live session or
+test run may still be appending to. A sweep that redacted or refused anything files one
 ``risk_identified`` info escalation, whose detail lists refused lines first and
 one by one, then summarises redacted files by directory; a sweep that could
-not run, found a required root absent, could not read an orchestrator unit or
-found no unit naming a project root files one ``infra_issue`` info escalation
-naming each shortfall. A dry run (``--dry-run``) rewrites and files nothing and lists what
-a real run would redact under ``matched``. On a host with no orchestrator
+not run, found a required root absent, could not read an orchestrator unit or a
+CLI proxy file, held a stored key too short to match, or found no unit naming a
+project root files one ``infra_issue`` info escalation naming each shortfall. A
+dry run (``--dry-run``) rewrites and files nothing and lists what a real run
+would redact under ``matched``. On a host with no orchestrator
 units (the laptop), ``--host-configs-dir`` takes project roots from its verify
 configs, whose transcript archive is not required (a verify host archives no
 agent transcripts), and ``--no-escalation`` leaves the record line as the only
@@ -50,6 +52,7 @@ import tempfile
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
+from types import MappingProxyType
 from typing import Protocol
 
 try:
@@ -57,6 +60,7 @@ try:
     import orchestrator_projects
     import yaml
     from dashboard.config import DashboardConfig
+    from shared.cli_proxy import PROXY_DIR, proxy_client_keys
     from shared.mcp_post import mcp_server_base
     from shared.mcp_session import SyncMcpSession
     from shared.project_layout import (
@@ -67,6 +71,7 @@ try:
     )
     from shared.secret_env import secret_env_values
     from shared.secret_redaction import (
+        MIN_REDACTABLE_LEN,
         Codec,
         CorruptCompressedFile,
         FileChangedDuringRedaction,
@@ -280,8 +285,10 @@ def run(
     *,
     environ: Mapping[str, str],
     post_escalation: PostEscalation | None,
+    stored_secrets: Mapping[str, str] = MappingProxyType({}),
 ) -> SweepResult:
-    result = _sweep(config, environ)
+    """Sweep for the live values *environ* holds and for *stored_secrets*, those the host stores elsewhere."""
+    result = _sweep(config, secret_env_values(environ), stored_secrets)
     if config.dry_run or post_escalation is None:
         return result
     errors: list[str] = []
@@ -291,15 +298,35 @@ def run(
     return dataclasses.replace(result, escalation_error='; '.join(errors) or None)
 
 
-def _sweep(config: SweepConfig, environ: Mapping[str, str]) -> SweepResult:
-    secrets = secret_env_values(environ)
-    needles = {markup: redaction_needles(secrets, markup=markup) for markup in Markup}
-    if needles[Markup.JSON]:
-        result = _scan(config, needles)
+def _sweep(
+    config: SweepConfig, environ_secrets: Mapping[str, str], stored_secrets: Mapping[str, str]
+) -> SweepResult:
+    if redaction_needles(environ_secrets):
+        result = _scan(config, _needles_by_markup(environ_secrets, stored_secrets))
     else:
         result = SweepResult(ok=False, cause=NO_SECRETS_CAUSE, dry_run=config.dry_run)
     missing = tuple(tree.root for tree in config.trees if tree.required and not tree.root.is_dir())
-    return dataclasses.replace(result, missing=missing, unswept=config.unswept)
+    return dataclasses.replace(result, missing=missing, unswept=(*config.unswept, *_unmatchable(stored_secrets)))
+
+
+def _unmatchable(stored_secrets: Mapping[str, str]) -> tuple[str, ...]:
+    return tuple(
+        f'{label}: its stored value has fewer than {MIN_REDACTABLE_LEN} characters, so it is never matched'
+        for label, value in stored_secrets.items()
+        if not redaction_needles({label: value})
+    )
+
+
+def _needles_by_markup(
+    environ_secrets: Mapping[str, str], stored_secrets: Mapping[str, str]
+) -> NeedlesByMarkup:
+    """One needle set per source, so a name both sources use keeps both values."""
+    known = frozenset(environ_secrets.values())
+    stored_only = {label: value for label, value in stored_secrets.items() if value not in known}
+    return {
+        markup: (*redaction_needles(environ_secrets, markup=markup), *redaction_needles(stored_only, markup=markup))
+        for markup in Markup
+    }
 
 
 def _escalations(result: SweepResult, now: datetime.datetime) -> list[dict[str, object]]:
@@ -498,7 +525,8 @@ def _shortfall_arguments(result: SweepResult, now: datetime.datetime) -> dict[st
             'orchestrator unit files are readable and name each project. Each orchestrator creates its '
             'transcript archive when it starts, so a missing one means its project archives somewhere '
             'other than the default root (a transcript_archive.root override), or its orchestrator has '
-            'not started since it was onboarded or last deployed; restart it.'
+            'not started since it was onboarded or last deployed; restart it. A CLI proxy file named here '
+            'must parse and list its client keys; a client key too short to match needs a longer replacement.'
         ),
         'evidence': [{'observation': summary, 'measured_at': now.isoformat(), 'ref': SHORTFALL_TASK_ID}],
     }
@@ -550,6 +578,12 @@ def _parser() -> argparse.ArgumentParser:
         help="pytest's per-user base temp, swept for environment dumps (default: <tmpdir>/pytest-of-<user>)",
     )
     parser.add_argument(
+        '--cli-proxy-dir',
+        type=Path,
+        default=None,
+        help="the host CLI proxy's own files, whose client keys are swept for too (default: ~/.config/cliproxyapi)",
+    )
+    parser.add_argument(
         '--escalation-url',
         default=None,
         help="the escalation server's MCP URL (default: this checkout's configured escalation server)",
@@ -586,6 +620,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     host_scan = scan_host_configs(args.host_configs_dir) if args.host_configs_dir else HostConfigScan()
     for problem in host_scan.problems:
         print(f'transcript_secret_sweep.py: {problem.path}: {problem.reason}', file=sys.stderr)
+    proxy = proxy_client_keys(args.cli_proxy_dir or PROXY_DIR)
     unit_roots = [target.root for target in targets]
     claude_projects = args.claude_projects_dir or Path.home() / '.claude' / 'projects'
     config = SweepConfig(
@@ -597,12 +632,16 @@ def main(argv: Sequence[str] | None = None) -> int:
         ),
         now=datetime.datetime.now(datetime.UTC),
         min_age_secs=args.min_age_secs,
-        unswept=_unit_shortfall([*unit_roots, *host_scan.roots], unit_scan, args.units_dir),
+        unswept=(
+            *_unit_shortfall([*unit_roots, *host_scan.roots], unit_scan, args.units_dir),
+            *(f"a CLI proxy file's client keys were not read: {problem}" for problem in proxy.problems),
+        ),
         dry_run=args.dry_run,
     )
     result = run(
         config,
         environ=os.environ,
+        stored_secrets=proxy.keys,
         post_escalation=None if args.no_escalation else functools.partial(_post_escalate_info, args.escalation_url),
     )
     print(json.dumps(result.record(), sort_keys=True))

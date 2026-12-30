@@ -1123,17 +1123,3 @@ class TestMergeCancelThroughTheLane:
             OperatorMergeCancel(train.request_id)
         )
         assert self._escalations(tmp_path) == [], 'the tip workflow owns the cancel'
-
-    async def test_a_coalesce_train_is_refused_with_its_code(self, tmp_path: Path) -> None:
-        _, current = _event_stores(tmp_path)
-        train = self._train(tmp_path, 'coalesce-1')
-        server = await self._lane_holding(tmp_path, current, train)
-
-        response = await call_merge_cancel(server, request_id=train.request_id)
-
-        assert response['cancelled'] is False
-        assert response['state'] is MergeState.queued
-        assert response['code'] == 'train_cancel_unsupported'
-        assert 'coalesce' in response['reason']
-        assert not train.result.done()
-        assert self._escalations(tmp_path) == []

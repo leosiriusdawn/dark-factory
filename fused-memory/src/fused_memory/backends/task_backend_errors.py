@@ -568,6 +568,40 @@ class DeclaredScopeWriteAuthorityError(TaskmasterError):
         }
 
 
+_RIDER_WRITE_AUTHORITY_HINT = (
+    'metadata.rider_of and metadata.rider_ledger are written only by the harness, through '
+    'apply_rider_verdicts; submit_task and update_task may not add, alter or remove either. An '
+    "unchanged echo of the stored value is accepted, so a metadata_mode='replace' payload must "
+    'carry both through verbatim. See docs/task-authoring.md §8.'
+)
+
+
+class RiderWriteAuthorityError(TaskmasterError):
+    """Raised when a caller would add, alter or remove ``metadata.rider_of`` or ``metadata.rider_ledger``.
+
+    PRD plans/followup-riders-prd.md §3 decision 7. ``keys`` are the metadata keys the write would
+    change. Call :meth:`to_error_dict` for the wire shape; callers branch on ``error == ERROR``.
+    """
+
+    error_type: ClassVar[McpErrorType] = McpErrorType.RIDER_WRITE_AUTHORITY
+    ERROR: ClassVar[str] = 'rider_write_authority'
+
+    def __init__(self, task_id: str | None, keys: tuple[str, ...]) -> None:
+        self.task_id = task_id
+        self.paths = tuple(f'metadata.{key}' for key in keys)
+        super().__init__('TASKMASTER_TOOL_ERROR', f'{", ".join(self.paths)}: {_RIDER_WRITE_AUTHORITY_HINT}')
+
+    def to_error_dict(self) -> dict[str, Any]:
+        return {
+            'success': False,
+            'error': self.ERROR,
+            'error_type': self.error_type.value,
+            'task_id': self.task_id,
+            'paths': list(self.paths),
+            'hint': _RIDER_WRITE_AUTHORITY_HINT,
+        }
+
+
 class PinnedPriorityRefusedError(TaskmasterError):
     """Raised when a caller would store the effective-only tier ``'pinned'`` as a priority.
 
@@ -912,6 +946,7 @@ __all__ = [
     'LegacyCancelReasonRefusedError',
     'DeclaredScopeWriteAuthorityError',
     'PinnedPriorityRefusedError',
+    'RiderWriteAuthorityError',
     'FollowupItemsRefusedError',
     'DependencyCycle',
     'MetadataNotAnObjectError',

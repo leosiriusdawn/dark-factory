@@ -405,11 +405,8 @@ async def test_submit_to_merge_queue_threads_first_enqueued_at_onto_request(
 
 @pytest.mark.asyncio
 async def test_submit_to_merge_queue_marks_its_request_workflow_awaited(tmp_path: Path):
-    """The workflow parks its task merge-deferred on a 'superseded' outcome, so
-    its request is the one kind the coalescing pass may absorb (task 4953).
-
-    If this site forgot the flag, coalescing would silently stop for everyone.
-    """
+    """An operator's cancel of this request is the workflow's to escalate; without
+    the flag the escalation server would file a second L1 for it (task 7309)."""
     driven = await _drive_submission(_make(), tmp_path / 'wt')
 
     assert driven.request.awaited_by_workflow is True

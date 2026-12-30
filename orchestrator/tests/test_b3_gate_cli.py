@@ -158,11 +158,11 @@ class TestReadLatestProposal:
 # ---------------------------------------------------------------------------
 
 class TestReaderFailureWarning:
-    """_read_task_description / _read_latest_proposal emit a deduped WARNING
-    when their read genuinely fails (e.g. tasks.db lacks the expected
-    column — an older/foreign schema) rather than degrading silently (task
-    2509 review amendment). The benign "no data yet" branches (missing db,
-    missing row, empty column) stay silent — only a raised exception warns.
+    """_read_task_description / _read_latest_proposal emit a WARNING when their
+    read genuinely fails (e.g. tasks.db lacks the expected column — an
+    older/foreign schema) rather than degrading silently. The benign "no data
+    yet" branches (missing db, missing row, empty column) stay silent — only a
+    raised exception warns.
     """
 
     def _seed_tasks_without_description_column(self, tmp_path, task_id=42):
@@ -244,19 +244,7 @@ class TestReaderFailureWarning:
             f'{[r.message for r in warn_records]}'
         )
 
-    def test_latest_proposal_missing_metadata_column_stays_silent(self, tmp_path, caplog):
-        """_read_latest_proposal is deliberately NOT given the same WARNING
-        instrumentation as _read_task_description above, despite having the
-        identical fail-open shape (review finding explicitly named it as an
-        "ideal" sibling fix). This exact site already has a pre-existing,
-        reasoned entry in shared/tests/silent_fallthrough_allowlist.py
-        ("narrow fix deferred to follow-up"); adding a WARNING here would
-        change the handler's AST shape and require also editing that
-        allowlist file — which sits outside this task's locked module scope
-        (task 2509 review amendment: scope discipline). Locks in the
-        intentional asymmetry so a future edit doesn't "fix" this half
-        without the matching allowlist update.
-        """
+    def test_latest_proposal_missing_metadata_column_warns(self, tmp_path, caplog):
         import logging as _logging
 
         from orchestrator.b3_gate import _read_latest_proposal
@@ -280,15 +268,28 @@ class TestReaderFailureWarning:
             result = _read_latest_proposal(42, tmp_path)
 
         assert result is None
-        warn_records = [
-            r for r in caplog.records
-            if r.levelno == _logging.WARNING and r.name == 'orchestrator.b3_gate'
+        (warning,) = self._gate_warnings(caplog)
+        assert '_read_latest_proposal' in warning
+        assert 'task_id=42' in warning
+        assert 'OperationalError: no such column: metadata' in warning
+
+    def test_latest_proposal_missing_db_stays_silent(self, tmp_path, caplog):
+        import logging as _logging
+
+        from orchestrator.b3_gate import _read_latest_proposal
+
+        with caplog.at_level(_logging.WARNING, logger='orchestrator.b3_gate'):
+            assert _read_latest_proposal(42, tmp_path) is None
+
+        assert self._gate_warnings(caplog) == []
+
+    def _gate_warnings(self, caplog):
+        import logging as _logging
+
+        return [
+            r.getMessage() for r in caplog.records
+            if r.levelno >= _logging.WARNING and r.name == 'orchestrator.b3_gate'
         ]
-        assert len(warn_records) == 0, (
-            f'_read_latest_proposal is intentionally NOT warning-instrumented '
-            f'in this amendment pass (scope discipline — see docstring); got: '
-            f'{[r.message for r in warn_records]}'
-        )
 
     def _seed_stub_tasks_db(self, tmp_path):
         """The 0-byte decoy shape: a tasks.db that exists and holds nothing."""
@@ -301,8 +302,8 @@ class TestReaderFailureWarning:
         """Run the public 'check' verb; return its verdict and EVERY warning.
 
         Every warning, not only those naming the store: run_check reads tasks.db
-        through both readers, and _read_latest_proposal must stay silent while
-        _read_task_description warns once, so a second warning is a regression.
+        through both readers, and each owes exactly one, so a third is a
+        regression.
         """
         import argparse
         import logging as _logging
@@ -326,7 +327,13 @@ class TestReaderFailureWarning:
         warnings = [r.getMessage() for r in caplog.records if r.levelno >= _logging.WARNING]
         return result, warnings
 
-    def test_run_check_on_a_stub_store_warns_once_naming_the_refusal(
+    def _assert_each_reader_warned_once(self, warnings, error):
+        assert len(warnings) == 2, warnings
+        for reader in ('_read_latest_proposal', '_read_task_description'):
+            (warning,) = [w for w in warnings if reader in w]
+            assert error in warning
+
+    def test_run_check_on_a_stub_store_warns_once_per_reader_naming_the_refusal(
         self, tmp_path, capsys, caplog,
     ):
         db = self._seed_stub_tasks_db(tmp_path)
@@ -335,15 +342,16 @@ class TestReaderFailureWarning:
 
         assert 'verdict' in result
         refusal = str(TaskDbUnreadable(db.resolve(), TaskDbProblem.EMPTY_STUB))
-        assert len(warnings) == 1, warnings
-        assert refusal in warnings[0]
+        self._assert_each_reader_warned_once(warnings, refusal)
 
     @pytest.mark.skipif(os.geteuid() == 0, reason='mode 000 does not deny root')
-    def test_run_check_on_an_unopenable_store_warns_once(self, tmp_path, capsys, caplog):
+    def test_run_check_on_an_unopenable_store_warns_once_per_reader(
+        self, tmp_path, capsys, caplog,
+    ):
         """A store connect_ro cannot OPEN raises sqlite3.Error, not a refusal.
 
-        It propagates out of _open_tasks_db like a non-ABSENT refusal, so the
-        description reader warns instead of answering a silent None.
+        It propagates out of _open_tasks_db like a non-ABSENT refusal, so each
+        reader warns instead of answering a silent None.
         """
         _seed_tasks_db(tmp_path, 42, [])
         db = tmp_path / '.taskmaster' / 'tasks' / 'tasks.db'
@@ -354,8 +362,7 @@ class TestReaderFailureWarning:
             db.chmod(0o600)
 
         assert 'verdict' in result
-        assert len(warnings) == 1, warnings
-        assert sqlite3.OperationalError.__name__ in warnings[0]
+        self._assert_each_reader_warned_once(warnings, sqlite3.OperationalError.__name__)
 
 
 # ---------------------------------------------------------------------------

@@ -8,6 +8,8 @@ every spelling here is a source string and nothing is imported from the tree.
 from __future__ import annotations
 
 import ast
+import uuid
+from typing import Any
 
 import pytest
 
@@ -154,3 +156,49 @@ def test_the_tree_level_core_admits_what_the_source_predicate_admits(source: str
 @pytest.mark.parametrize('source', _parseable(_REJECTED_SOURCES))
 def test_the_tree_level_core_rejects_what_the_source_predicate_rejects(source: str) -> None:
     assert is_whole_tree_guard_ast(ast.parse(source)) is False
+
+
+def _guard_source() -> str:
+    """A guard module no other test, nor an earlier run in this process, has asked about."""
+    return f'import pytest\npytestmark = pytest.mark.whole_tree_guard\n# {uuid.uuid4()}\n'
+
+
+def _comment_only_source() -> str:
+    return f'import pytest\npytestmark = pytest.mark.medium\n# whole_tree_guard {uuid.uuid4()}\n'
+
+
+@pytest.mark.parametrize(('make_source', 'verdict'), [
+    pytest.param(_guard_source, True, id='member'),
+    pytest.param(_comment_only_source, False, id='no-member'),
+])
+def test_equal_content_is_parsed_once(monkeypatch: pytest.MonkeyPatch, make_source, verdict: bool) -> None:
+    parsed: list[Any] = []
+    real_parse = ast.parse
+
+    def recording_parse(source: Any, *args: Any, **kwargs: Any) -> Any:
+        parsed.append(source)
+        return real_parse(source, *args, **kwargs)
+
+    monkeypatch.setattr(ast, 'parse', recording_parse)
+    source = make_source()
+    equal_source = source.encode().decode()
+    assert equal_source is not source
+
+    assert is_whole_tree_guard_module(source) is verdict
+    assert is_whole_tree_guard_module(equal_source) is verdict
+    assert parsed.count(source) == 1
+
+
+def test_edited_content_gets_its_own_verdict() -> None:
+    guard = _guard_source()
+    edited = guard.replace('pytest.mark.whole_tree_guard', 'pytest.mark.medium  # not whole_tree_guard')
+
+    assert is_whole_tree_guard_module(guard) is True
+    assert is_whole_tree_guard_module(edited) is False
+    assert is_whole_tree_guard_module(guard) is True
+
+
+def test_a_source_that_cannot_be_encoded_is_no_member() -> None:
+    source = _guard_source() + "LONE_SURROGATE = '\ud800'\n"
+
+    assert is_whole_tree_guard_module(source) is False

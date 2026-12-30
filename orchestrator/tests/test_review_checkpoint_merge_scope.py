@@ -16,11 +16,12 @@ import re
 from collections.abc import Iterator, Mapping
 from datetime import UTC, datetime
 from pathlib import Path
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import MagicMock
 
 import pytest
 from _review_landings import record_landing
 from _review_merge_repo import git_out, land_task_merge, scratch_review_repo
+from _review_phase1 import phase1_runner
 from shared.cli_invoke import AllAccountsCappedException
 from shared.cli_result import AgentResult
 
@@ -28,7 +29,6 @@ from orchestrator.config import OrchestratorConfig, ReviewConfig
 from orchestrator.event_store import EventStore
 from orchestrator.review_cadence import ReviewMode
 from orchestrator.review_checkpoint import ReviewCheckpoint, ReviewOutcome
-from orchestrator.verify import VerifyResult
 
 pytestmark = [pytest.mark.asyncio, pytest.mark.usefixtures('code_default_config'), pytest.mark.medium]
 
@@ -117,7 +117,7 @@ def checkpoint(
     )
     mcp = MagicMock()
     mcp.mcp_config_json.return_value = {'mcpServers': {}}
-    checkpoint = ReviewCheckpoint(config, mcp=mcp, usage_gate=None)
+    checkpoint = ReviewCheckpoint(config, mcp=mcp, usage_gate=None, phase1=phase1_runner())
     checkpoint.event_store = store
     return checkpoint
 
@@ -128,12 +128,6 @@ def reviewer(
 ) -> _Reviewer:
     reviewer = _Reviewer(checkpoint, store, repo)
     monkeypatch.setattr('orchestrator.review_checkpoint.invoke_with_cap_retry', reviewer)
-    monkeypatch.setattr(
-        'orchestrator.review_checkpoint.run_full_verification',
-        AsyncMock(return_value=VerifyResult(
-            passed=True, summary='OK', test_output='', lint_output='', type_output='',
-        )),
-    )
     return reviewer
 
 

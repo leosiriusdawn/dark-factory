@@ -15,6 +15,8 @@ from typing import Any
 import pytest
 from _orch_helpers import mcp_tool_envelope
 from shared.declared_files import declared_files
+from shared.followup_items import MAX_FOLLOWUP_ITEMS, FollowupItem, task_items
+from shared.rider_ledger import CarriedHost, RiderApplied, RiderApplyResult, RiderOutcome, RiderSkip
 from shared.task_metadata_wire import coerce_task_metadata
 
 from orchestrator import riders as riders_module
@@ -24,11 +26,13 @@ from orchestrator.riders import (
     RiderLedgerWriteFailed,
     RiderOffer,
     SkipReason,
+    applied_outcomes,
+    apply_result,
+    host_item_count,
     host_view,
     may_take_riders,
     offerable,
     pending_host_views,
-    recorded_rider_ids,
     select_rider_offers,
 )
 
@@ -370,8 +374,24 @@ class TestRiderOfferFields:
         (offer,) = _select(_host(HOST, A, B), [row])
 
         assert offer == RiderOffer(
-            rider_id=1, rank=1, keys=_keys(A, B), files=(A, B), item_count=2, relation='none', declines=0,
+            rider_id=1, rank=1, keys=_keys(A, B), files=(A, B), relation='none', declines=0,
+            title='task 1', description='', items=task_items(title='task 1', files=(A, B), metadata=row['metadata']),
         )
+        assert [item.key for item in offer.items] == ['k1', 'k2']
+        assert offer.item_count == 2
+
+    def test_it_carries_the_riders_own_words(self) -> None:
+        row = {**held_row(1, [A], suggestion_hash='abc123', title='Tidy a'), 'description': 'What a needs.'}
+
+        (offer,) = _select(_host(HOST, A, B), [row])
+
+        assert (offer.title, offer.description) == ('Tidy a', 'What a needs.')
+        assert [item.summary for item in offer.items] == ['Tidy a']
+
+    def test_a_rider_with_no_items_still_counts_one(self) -> None:
+        (offer,) = _select(_host(HOST, A, B), [held_row(1, [A])])
+
+        assert (offer.items, offer.item_count) == ((), 1)
 
     def test_a_legacy_single_counts_one_item(self) -> None:
         row = held_row(1, [A], suggestion_hash='abc123', rider_ledger={'declines': 1})
@@ -454,20 +474,48 @@ def test_the_skip_reasons_are_the_three_enumerated() -> None:
     assert {reason.value for reason in SkipReason} == {'pool_unreadable', 'selection_failed', 'ledger_write_failed'}
 
 
-class TestRecordedRiderIds:
+class TestHostItemCount:
+    @pytest.mark.parametrize(
+        ('metadata', 'count'),
+        [
+            ({'followup_items': [_item('k1', [A]), _item('k2', [B])]}, 2),
+            ({'suggestion_hash': 'abc123'}, 1),
+            ({}, 0),
+            ({'followup_items': [{'key': 'k1'}]}, MAX_FOLLOWUP_ITEMS),
+        ],
+        ids=['bundle', 'legacy-single', 'none', 'malformed-reads-full'],
+    )
+    def test_it_counts_the_hosts_own_items(self, metadata: dict[str, Any], count: int) -> None:
+        assert host_item_count(_row(HOST, files=[A, B], **metadata)) == count
+
+
+def _carried_reply() -> RiderApplyResult:
+    return RiderApplyResult(
+        host_id=HOST,
+        outcomes=(
+            RiderOutcome(rider_id=7, applied=RiderApplied.CARRIED, merged_keys=('k1',)),
+            RiderOutcome(rider_id=8, applied=RiderApplied.DECLINED),
+            RiderOutcome(rider_id=9, applied=RiderApplied.SKIPPED, reason=RiderSkip.NOT_FOUND),
+        ),
+        host=CarriedHost(
+            text_fp_before='tfp:1', text_fp_after='tfp:2', details='Riders',
+            followup_items=(FollowupItem(key='k1', summary='Tidy a', files=(A,), origin_task='501'),),
+        ),
+    )
+
+
+class TestApplyResult:
     """Reading the ``apply_rider_verdicts`` reply out of the JSON-RPC body ``dispatch_tool`` returns."""
 
-    def test_the_offered_outcomes_are_the_recorded_riders(self) -> None:
-        body = mcp_tool_envelope({
-            'host_id': HOST,
-            'outcomes': [
-                {'rider_id': 7, 'applied': 'offered', 'reason': None},
-                {'rider_id': '8', 'applied': 'offered', 'reason': None},
-                {'rider_id': 9, 'applied': 'skipped', 'reason': 'not_found'},
-            ],
-        })
+    def test_a_successful_reply_is_the_validated_result(self) -> None:
+        result = _carried_reply()
 
-        assert recorded_rider_ids(body) == frozenset({7, 8})
+        assert apply_result(mcp_tool_envelope(result.model_dump(mode='json'))) == result
+
+    def test_the_applied_outcomes_leave_the_skipped_ones_out(self) -> None:
+        result = _carried_reply()
+
+        assert applied_outcomes(result) == {7: result.outcomes[0], 8: result.outcomes[1]}
 
     @pytest.mark.parametrize(
         'body',
@@ -475,20 +523,21 @@ class TestRecordedRiderIds:
             mcp_tool_envelope({'error': 'store is down', 'error_type': 'TaskmasterError'}),
             mcp_tool_envelope({'host_id': HOST}),
             mcp_tool_envelope({'host_id': HOST, 'outcomes': 'all of them'}),
-            mcp_tool_envelope({'host_id': HOST, 'outcomes': [{'rider_id': 7, 'applied': 'carried', 'reason': None}]}),
+            mcp_tool_envelope({'host_id': HOST, 'outcomes': [{'rider_id': 7, 'applied': 'promoted', 'reason': None}]}),
             mcp_tool_envelope({'host_id': HOST, 'outcomes': [{'rider_id': 7, 'applied': 'skipped', 'reason': None}]}),
+            mcp_tool_envelope({'host_id': HOST, 'outcomes': [{'rider_id': 7, 'applied': 'carried'}]}),
             mcp_tool_envelope({'host_id': HOST, 'outcomes': [{'applied': 'offered', 'reason': None}]}),
             {'host_id': HOST, 'outcomes': []},
             None,
         ],
         ids=[
             'error-reply', 'no-outcomes', 'outcomes-not-a-list', 'unknown-applied', 'skipped-without-reason',
-            'no-rider-id', 'no-envelope', 'none',
+            'carried-without-host', 'no-rider-id', 'no-envelope', 'none',
         ],
     )
     def test_an_unsuccessful_reply_is_a_write_failure(self, body: object) -> None:
         with pytest.raises(RiderLedgerWriteFailed):
-            recorded_rider_ids(body)
+            apply_result(body)
 
 
 class TestMalformedRecordsWarnOnce:

@@ -2,8 +2,7 @@
 
 Task 5070.  Every scenario drives a real three-member train through the
 production lane over a real git repo.  The members are stacked by
-``GitOps.stack_train_branches`` -- the former a coalesced train is built
-with -- and main is moved from inside the merge verify, which is the window
+``GitOps.stack_train_branches``, and main is moved from inside the merge verify, which is the window
 in which a direct commit or a queued landing really moves it.
 """
 from __future__ import annotations
@@ -24,7 +23,6 @@ from _moved_main_scene import (
     disjoint_drift,
     events,
     files_at,
-    git,
     main_sha,
     parents_of,
     queue_landed,
@@ -71,7 +69,6 @@ class _Scene:
 class _Train:
     request: GroupMergeRequest
     mark_member_done: AsyncMock
-    redrive_member: AsyncMock
 
 
 async def _member_worktree(git_ops: GitOps, member: str) -> Path:
@@ -101,7 +98,6 @@ async def _stacked_train_scene(tmp_path: Path, **config_overrides: Any) -> _Scen
 def _train(scene: _Scene, *, train_id: str = 'train-5070') -> _Train:
     tip = QueuedBranch.parse(_TIP, scene.config.git.branch_prefix)
     mark_member_done = AsyncMock()
-    redrive_member = AsyncMock()
     request = GroupMergeRequest(
         task_id=_TIP,
         branch=tip,
@@ -117,9 +113,8 @@ def _train(scene: _Scene, *, train_id: str = 'train-5070') -> _Train:
         tip_task_id=_TIP,
         status_check=AsyncMock(return_value=dict.fromkeys(_MEMBERS, 'merge-deferred')),
         mark_member_done=mark_member_done,
-        redrive_member=redrive_member,
     )
-    return _Train(request, mark_member_done, redrive_member)
+    return _Train(request, mark_member_done)
 
 
 async def _run_train(
@@ -393,41 +388,3 @@ async def test_lost_cases_and_rebases_spend_one_budget(tmp_path: Path) -> None:
     assert exhausted['attempt'] == MergeLane.MAX_CAS_RETRIES + 1
     assert len(verify.calls) == 1
     train.mark_member_done.assert_not_awaited()
-
-
-# ─── (H) no coalesced member is stranded, on either arm ─────────────────────
-
-
-async def test_coalesced_train_landing_after_a_moved_main_flips_every_member(
-    tmp_path: Path,
-) -> None:
-    scene = await _stacked_train_scene(tmp_path)
-    train = _train(scene, train_id='coalesce-5070-land')
-    verify = VerifyDouble(scene.repo, mover=disjoint_drift)
-
-    outcome = await _run_train(scene, train, verify, _RecordingEventStore())
-
-    assert outcome.status == 'done', outcome
-    landed = main_sha(scene.repo)
-    assert train.mark_member_done.await_args_list == _every_member_flipped(landed)
-    train.redrive_member.assert_not_awaited()
-
-
-async def test_coalesced_train_derailed_by_its_reverify_redrives_every_member_unstacked(
-    tmp_path: Path,
-) -> None:
-    scene = await _stacked_train_scene(tmp_path)
-    train = _train(scene, train_id='coalesce-5070-derail')
-    verify = VerifyDouble(scene.repo, mover=disjoint_drift, fail_on=(2,))
-
-    outcome = await _run_train(scene, train, verify, _RecordingEventStore())
-
-    assert outcome.status == 'blocked', outcome
-    assert outcome.reason.startswith(TRAIN_VERIFY_FAILED_REASON_PREFIX), outcome.reason
-    train.mark_member_done.assert_not_awaited()
-    assert train.redrive_member.await_args_list == [
-        call(member, False, None) for member in _MEMBERS
-    ]
-    for member in _MEMBERS:
-        subjects = git(scene.repo, 'log', '--format=%s', f'main..task/{member}').splitlines()
-        assert subjects == [f'{member}: own work'], (member, subjects)

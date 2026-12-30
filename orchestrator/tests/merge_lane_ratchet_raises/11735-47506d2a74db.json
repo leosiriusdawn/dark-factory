@@ -1,0 +1,54 @@
+{
+  "task_id": "11735",
+  "reason": "Live verify-host roster (PRD verify-host-roster gamma, step-8): HostQuarantine gains the lane's host-plan applier (apply_host_plan and small admit/undrain/retire/retune helpers, the on_dropped forgetting hook), the bench-ignored guard in quarantine_unreachable and quarantine_divergent for a draining or unmanaged host, and probe_host's 'admission' arm; types.quarantine_class gains the 'admission' class; liveness gains resolve_bench_alarms_on_retire. New behaviour, each new function at cognitive <= 15, not a refactor.",
+  "measures": [
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/host_quarantine.py",
+      "baseline": 127,
+      "current": 150
+    },
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/host_quarantine.py::HostQuarantine::probe_host",
+      "baseline": 5,
+      "current": 6
+    },
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/host_quarantine.py::HostQuarantine::quarantine_divergent",
+      "baseline": 2,
+      "current": 3
+    },
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/host_quarantine.py::HostQuarantine::quarantine_unreachable",
+      "baseline": 4,
+      "current": 5
+    },
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/liveness.py",
+      "baseline": 70,
+      "current": 72
+    },
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/types.py",
+      "baseline": 137,
+      "current": 138
+    },
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/types.py::quarantine_class",
+      "baseline": 3,
+      "current": 4
+    },
+    {
+      "measure": "total:cognitive",
+      "key": "<cluster>",
+      "baseline": 7286,
+      "current": 7312
+    }
+  ]
+}

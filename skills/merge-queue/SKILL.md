@@ -395,7 +395,7 @@ mcp__escalation__merge_cancel(request_id="<request_id from submit>")
 The response is `{ cancelled, state, reason }`:
 
 - **`cancelled: true`** with `state: "abandoned"` — a pending waiter was dropped. The merge will not proceed.
-- **`cancelled: false`** — the request was already finalized (terminal), answered an epistemic state, or already cancelled. The `state` and `reason` fields explain why. When it also carries a `code`, the merge lane refused a live request: report the code rather than retrying. `finalize_window` means the request is landing, or is a merge train whose outcome is already decided; `train_cancel_unsupported` means a coalesce train (or a single being stacked into one); `not_live` means it left the live queue before the cancel reached it.
+- **`cancelled: false`** — the request was already finalized (terminal), answered an epistemic state, or already cancelled. The `state` and `reason` fields explain why. When it also carries a `code`, the merge lane refused a live request: report the code rather than retrying. `finalize_window` means the request is landing, or is a merge train whose outcome is already decided; `not_live` means it left the live queue before the cancel reached it.
 
 A declared merge train (task `metadata.train`) IS cancellable by the `request_id` that `get_merge_queue` / `merge_status` list for it: its tip task is then blocked with a `merge_cancelled_by_operator` L1, and its other members stay merge-deferred until a human unblocks the tip.
 

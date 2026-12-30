@@ -187,9 +187,9 @@ class TestTaskHeldBy:
         worker = _worker(
             repo, remote_runners=[_Laptop()], host_holder_reader=lambda: {'gone': 'task:9'},
         )
-        worker.ensure_host_allocator(_config(repo))
-
         worker.bench_unavailable_runner('gone', transport_down('gone is gone'))
+
+        worker.ensure_host_allocator(_config(repo))
 
         orphan = _rows(worker)['gone']
         assert (orphan['slot_state'], orphan['task_held_by']) == (None, 'task:9')

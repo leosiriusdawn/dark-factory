@@ -40,15 +40,6 @@ DESIGN_INVARIANT_PINNED_SITES_LIST = governed_exceptions(
 )
 
 
-SILENT_FALLTHROUGH_ALLOWLIST = governed_exceptions(
-    'tests.repo_guards.silent_fallthrough_allowlist.ALLOWLIST_ENTRIES',
-    'A pre-existing site that swallows an error into an empty value or a discarded '
-    'error slot, tolerated by the silent-fallthrough gate until it is fixed.',
-    occurrence_keys(entry[:3] for entry in silent_fallthrough_allowlist.ALLOWLIST_ENTRIES),
-    default=Debt(TaskRef(7139)),
-    default_covers=9,
-)
-
 _UNARCHIVED_CONFIG_DIR_SITES = tuple(
     site
     for site in config_dir_archival_allowlist.AUDITED_SITES
@@ -211,6 +202,17 @@ def test_config_dir_overrides_follow_the_allowlist_vocabulary() -> None:
         'which borrows the Policy default, and a Debt for UNARCHIVED_GAP. Correct the override '
         'in this module, or the row in config_dir_archival_allowlist.py:\n  '
         + '\n  '.join(mismatches)
+    )
+
+
+def test_the_undeclared_silent_fallthrough_allowlist_is_empty() -> None:
+    entries = silent_fallthrough_allowlist.ALLOWLIST_ENTRIES
+    assert not entries, (
+        'silent_fallthrough_allowlist.ALLOWLIST_ENTRIES has entries but no INV-12 declaration. '
+        'Fix each site instead: log its error at WARNING or above, or re-raise it. If a site '
+        'has to stay tolerated, replace this test with a governed_exceptions(...) declaration '
+        'of that list, which gives every entry an owner or a ratified policy:\n  '
+        + '\n  '.join(occurrence_keys(entry[:3] for entry in entries))
     )
 
 

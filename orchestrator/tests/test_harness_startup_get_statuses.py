@@ -6,6 +6,9 @@ when no PRD is given, and the total_tasks count after reconcile.  Two
 companion tests cover the transport-failure vs genuinely-empty distinction
 introduced by task 1010.
 
+A failed read of either advisory site (the pre_ids snapshot and the
+total_tasks count) is logged and survived.
+
 Task 1563 removed the 'No pending tasks found' startup refusal so the
 orchestrator can cold-start and idle on an empty queue under the
 run-until-stopped lifecycle.  The transport-failure raise is preserved.
@@ -13,7 +16,9 @@ run-until-stopped lifecycle.  The transport-failure raise is preserved.
 
 from __future__ import annotations
 
+import itertools
 import logging
+from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import cast
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -172,6 +177,90 @@ async def test_populate_prd_uses_get_statuses_for_pre_ids(
     get_statuses_mock.assert_called()
     # get_tasks must NOT be called for the pre_ids snapshot.
     get_tasks_mock.assert_not_called()
+
+
+# ---------------------------------------------------------------------------
+# A failed advisory read is logged and survived
+# ---------------------------------------------------------------------------
+
+def _statuses_failing_on_read(failing: int) -> Callable[..., Awaitable[tuple[dict[str, str], Exception | None]]]:
+    """A get_statuses whose *failing*-th whole-tree read fails; every other read sees two pending tasks."""
+    whole_tree_reads = itertools.count(1)
+
+    async def get_statuses(ids: list[str] | None = None) -> tuple[dict[str, str], Exception | None]:
+        if ids is None and next(whole_tree_reads) == failing:
+            return {}, OSError('store down')
+        return {'10': 'pending', '20': 'pending'}, None
+
+    return get_statuses
+
+
+def _failed_read_warnings(caplog: pytest.LogCaptureFixture) -> list[str]:
+    return [
+        r.getMessage() for r in caplog.records
+        if r.name == 'orchestrator.harness'
+        and r.levelno == logging.WARNING
+        and 'status read failed' in r.getMessage()
+    ]
+
+
+@pytest.mark.asyncio
+async def test_failed_prd_pre_scan_warns_and_startup_continues(
+    startup_harness: Harness, tmp_path: Path, caplog: pytest.LogCaptureFixture,
+):
+    prd = tmp_path / 'feature.md'
+    prd.write_text('# PRD')
+    h = startup_harness
+    cast(AsyncMock, h.scheduler.get_statuses).side_effect = _statuses_failing_on_read(1)
+
+    with (
+        caplog.at_level(logging.WARNING, logger='orchestrator.harness'),
+        pytest.raises(RuntimeError, match='__loop_reached_sentinel__'),
+    ):
+        await h.run(prd_path=prd)
+
+    cast(AsyncMock, h._tag_prd_metadata).assert_awaited_once_with(prd, set())
+    (warning,) = _failed_read_warnings(caplog)
+    assert 'PRD tagging' in warning
+    assert 'OSError: store down' in warning
+
+
+@pytest.mark.asyncio
+async def test_failed_startup_count_warns_and_startup_continues(
+    startup_harness: Harness, caplog: pytest.LogCaptureFixture,
+):
+    h = startup_harness
+    cast(AsyncMock, h.scheduler.get_statuses).side_effect = _statuses_failing_on_read(2)
+
+    with (
+        caplog.at_level(logging.WARNING, logger='orchestrator.harness'),
+        pytest.raises(RuntimeError, match='__loop_reached_sentinel__'),
+    ):
+        await h.run(prd_path=None)
+
+    assert h.report.total_tasks == 0
+    (warning,) = _failed_read_warnings(caplog)
+    assert 'pending tasks' in warning
+    assert 'OSError: store down' in warning
+
+
+@pytest.mark.asyncio
+async def test_healthy_advisory_reads_warn_about_nothing(
+    startup_harness: Harness, tmp_path: Path, caplog: pytest.LogCaptureFixture,
+):
+    prd = tmp_path / 'feature.md'
+    prd.write_text('# PRD')
+    h = startup_harness
+    cast(AsyncMock, h.scheduler.get_statuses).return_value = ({'10': 'pending'}, None)
+
+    with (
+        caplog.at_level(logging.WARNING, logger='orchestrator.harness'),
+        pytest.raises(RuntimeError, match='__loop_reached_sentinel__'),
+    ):
+        await h.run(prd_path=prd)
+
+    assert h.report.total_tasks == 1
+    assert _failed_read_warnings(caplog) == []
 
 
 # ---------------------------------------------------------------------------

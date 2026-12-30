@@ -41,12 +41,13 @@ import asyncio
 import dataclasses
 from pathlib import Path
 from typing import Literal
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock
 
 import pytest
 from _git_fixtures import seed_repo
 from _merge_lane_fakes import VerifyTasks, inflight_entry, lane_scene_config
 from _merge_lane_fakes import verifies as verifies
+from _verify_host_fakes import fake_local_allocator
 from shared.branch_names import QueuedBranch
 from test_merge_queue_two_layer_integration import _make_merged_item
 
@@ -70,7 +71,6 @@ from orchestrator.merge_lane.worker import (
     SpeculativeItem,
     SpeculativeMergeWorker,
 )
-from orchestrator.verify_runner import HostLease
 
 pytestmark = pytest.mark.medium
 
@@ -405,21 +405,6 @@ class TestRemergeCarveOutAfterTheSplit:
 # ── DEFECT 2 (task 2357): dequeue/dispatch-time refresh of last_known_main_sha ──
 
 
-def _fake_local_allocator() -> MagicMock:
-    """A MagicMock HostAllocator stub with a free local slot and a patched
-    ``acquire`` that returns a fake local HostLease directly — bypasses the
-    real LocalRunner factory closure entirely (merge_wt realness is
-    irrelevant to this guard-refresh test), mirroring the established
-    pattern at test_merge_queue_concurrent_verify.py:499.
-    """
-    allocator = MagicMock()
-    allocator.free_host_count.return_value = 1
-    allocator.acquire = AsyncMock(
-        return_value=HostLease(name='local', runner=MagicMock(), is_local=True)
-    )
-    return allocator
-
-
 @pytest.mark.asyncio
 class TestDispatchRefreshesLastKnownMainSha:
     """The ε=1890 §5.3 dispatch guard in `VerifyDispatcher.dispatch` refreshes the cached
@@ -450,7 +435,7 @@ class TestDispatchRefreshesLastKnownMainSha:
         )
         assert isinstance(item, RealMergeItem)  # narrow union arm for item.merge_wt (pyright)
 
-        worker._host_allocator = _fake_local_allocator()
+        worker._host_allocator = fake_local_allocator()
         worker.verify_dispatch.run_inflight_verify = AsyncMock(
             return_value=InflightVerifyResult(outcome=None, merge_wt=item.merge_wt)
         )
@@ -490,7 +475,7 @@ class TestDispatchRefreshesLastKnownMainSha:
             config=config, git_repo=git_repo,
         )
         assert isinstance(item, RealMergeItem)  # narrow union arm for item.merge_wt (pyright)
-        worker._host_allocator = _fake_local_allocator()
+        worker._host_allocator = fake_local_allocator()
         worker.verify_dispatch.run_inflight_verify = AsyncMock(
             return_value=InflightVerifyResult(outcome=None, merge_wt=item.merge_wt)
         )
@@ -524,7 +509,7 @@ class TestDispatchRefreshesLastKnownMainSha:
             config=config, git_repo=git_repo,
         )
         assert isinstance(item, RealMergeItem)  # narrow union arm for item.merge_wt (pyright)
-        worker._host_allocator = _fake_local_allocator()
+        worker._host_allocator = fake_local_allocator()
         worker.verify_dispatch.run_inflight_verify = AsyncMock(
             return_value=InflightVerifyResult(outcome=None, merge_wt=item.merge_wt)
         )
@@ -647,7 +632,7 @@ class TestAdvisoryContractRegressionPins:
         )
         assert isinstance(item, RealMergeItem)  # narrow for item.merge_wt (pyright)
 
-        allocator = _fake_local_allocator()
+        allocator = fake_local_allocator()
         worker._host_allocator = allocator
         worker.verify_dispatch.run_inflight_verify = AsyncMock(
             return_value=InflightVerifyResult(outcome=None, merge_wt=item.merge_wt)
@@ -691,7 +676,7 @@ class TestAdvisoryContractRegressionPins:
             config=config, git_repo=git_repo,
         )
         assert isinstance(item, RealMergeItem)
-        worker._host_allocator = _fake_local_allocator()
+        worker._host_allocator = fake_local_allocator()
         worker.verify_dispatch.run_inflight_verify = AsyncMock(
             return_value=InflightVerifyResult(outcome=None, merge_wt=item.merge_wt)
         )
@@ -735,7 +720,7 @@ class TestAdvisoryContractRegressionPins:
             config=config, git_repo=git_repo,
         )
         assert isinstance(item, RealMergeItem)
-        allocator = _fake_local_allocator()
+        allocator = fake_local_allocator()
         worker._host_allocator = allocator
         worker.verify_dispatch.run_inflight_verify = AsyncMock(
             return_value=InflightVerifyResult(outcome=None, merge_wt=item.merge_wt)
@@ -777,7 +762,7 @@ class TestAdvisoryContractRegressionPins:
             config=config, git_repo=git_repo,
         )
         assert isinstance(item, RealMergeItem)
-        worker._host_allocator = _fake_local_allocator()
+        worker._host_allocator = fake_local_allocator()
         worker.verify_dispatch.run_inflight_verify = AsyncMock(
             return_value=InflightVerifyResult(outcome=None, merge_wt=item.merge_wt)
         )
@@ -809,7 +794,7 @@ async def _straggler_dispatch(
     entry whose verify is running and whose status is *tip_status*.  Returns
     the worker, the dispatched entry and that frontier entry's commit."""
     worker = _make_worker(git_ops)
-    worker._host_allocator = _fake_local_allocator()
+    worker._host_allocator = fake_local_allocator()
     monkeypatch.setattr(worker, '_cleanup_owned_merge_worktree', AsyncMock())
     monkeypatch.setattr(worker.verify_dispatch, 'run_inflight_verify', AsyncMock(
         return_value=InflightVerifyResult(outcome=None, merge_wt=Path('/fake/merge-wt')),
@@ -848,6 +833,9 @@ class TestReanchorDivergenceAtTheWorker:
         assert entry.item.remerge_base == RemergeBase(None, RemergeReason.TIP_VACATED)
         worker._inflight.append(entry)
         assert worker.verify_base_divergences() == ()
+        assert entry.verify_task is not None
+        await entry.verify_task
+        assert entry.status is InflightStatus.VERIFIED_PENDING_LANDING
 
     async def test_a_live_tip_reanchor_on_the_frozen_tip_records_no_divergence(
         self, git_ops: GitOps, config: OrchestratorConfig,

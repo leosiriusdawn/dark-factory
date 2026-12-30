@@ -7,10 +7,8 @@ the admission-halt predicate and re-reading git/frozen-prefix callables. Every
 case observes only what that surface reports back: the buffers, the park, the
 registry the port recorded into, request futures and stored events.
 
-Boundary row 4b then drives the worker's coalesce-train pass, which now reads
-the lane buffers only through ``MergeIntake``, on a real repository; rows 19
-and 46 of ``plans/start-on-queued-work-prd.md`` drive the real worker to show
-which arrivals keep their place in line.
+Rows 19 and 46 of ``plans/start-on-queued-work-prd.md`` then drive the real
+worker, on a real repository, to show which arrivals keep their place in line.
 """
 from __future__ import annotations
 
@@ -36,7 +34,6 @@ from _merge_lane_fakes import (
 from _merge_pool_fixtures import PriorityTable, drain_picks
 from _orch_helpers import wait_responsive
 from shared.branch_names import QueuedBranch
-from test_merge_lane_coalesce_admission import _TrainHooks
 
 from orchestrator.config import GitConfig, MergeDeepConfig, OrchestratorConfig
 from orchestrator.event_store import EventStore, EventType
@@ -265,7 +262,7 @@ async def test_a_request_buffered_in_a_halted_lane_is_its_tasks_halted_lane_wait
     assert scene.intake.halted_lane_waiter('101') is req
 
 
-async def test_a_coalesced_train_is_each_members_halted_lane_waiter(scene: Scene) -> None:
+async def test_a_train_is_each_members_halted_lane_waiter(scene: Scene) -> None:
     """A member holding locks is reported with the group's request (task 12013)."""
     tip = request(scene, '102')
 
@@ -559,51 +556,6 @@ async def test_the_suffix_state_starts_empty_and_remembers_main(scene: Scene) ->
     scene.intake.note_main_sha('a' * 40)
 
     assert scene.intake.last_known_main_sha == 'a' * 40
-
-
-# ---------------------------------------------------------------------------
-# Boundary row 4b: two waiting singles coalesce into one train
-# ---------------------------------------------------------------------------
-
-
-async def test_two_awaited_singles_coalesce_into_one_train_through_the_intake(
-    tmp_path: Path,
-) -> None:
-    """Built on ``test_merge_lane_coalesce_admission.py``'s scene: the worker's
-    train pass reads and rewrites the normal lane only through ``MergeIntake``."""
-    repo = seed_repo(tmp_path / 'repo', README_SEED)
-    git_ops = GitOps(_GIT, repo)
-    events = EventStore(db_path=tmp_path / 'lane-events.db', run_id='row-4b')
-    config = lane_scene_config(repo, _GIT, merge_train_coalesce_enabled=True)
-    names = ('wf-a', 'wf-b')
-    singles = []
-    for name in names:
-        worktree = (await git_ops.create_worktree(name)).path
-        (worktree / f'{name}.txt').write_text(f'{name}\n')
-        await git_ops.commit(worktree, f'{name}: own work')
-        singles.append(MergeRequest(
-            task_id=name, branch=QueuedBranch.parse(name, _GIT.branch_prefix),
-            worktree=worktree, pre_rebased=False, task_files=None, module_configs=[],
-            config=config, result=asyncio.get_running_loop().create_future(),
-            awaited_by_workflow=True,
-        ))
-    queue: asyncio.Queue[Any] = asyncio.Queue()
-    for single in singles:
-        queue.put_nowait(single)
-    hooks = _TrainHooks(parked=set(names))
-    lane = make_lane(git_ops, queue, event_store=events, train_callback_factory=hooks.factory)
-
-    async with running_lane(lane) as run:
-        outcomes = [await run.outcome(single) for single in singles]
-        await hooks.wait_landed()
-
-    (train,) = [event['data'] for event in events.fetch_events_by_type(EventType.train_coalesced)]
-    assert train['train_id'].startswith('coalesce-')
-    assert train['member_task_ids'] == list(names)
-    assert [(o.status, o.superseded_by) for o in outcomes] == [
-        ('superseded', train['train_id']), ('superseded', train['train_id']),
-    ]
-    assert sorted(hooks.marked_done) == sorted(names)
 
 
 # ---------------------------------------------------------------------------
@@ -957,16 +909,14 @@ async def test_note_pick_hears_each_picked_requests_priority(tmp_path: Path) -> 
 
 class PlaceInLine:
     """A real merge worker over a real repository, under ``merge_pool.order``
-    'arrival' with deep chains and coalescing off: each request commits its own
+    'arrival' with deep chains off: each request commits its own
     root-level file, so no two share a footprint and buffer position alone
     decides which is served first."""
 
     def __init__(self, root: Path, verifier: FakeVerifier | None = None) -> None:
         repo = seed_repo(root / 'repo', README_SEED)
         self.git_ops = GitOps(_GIT, repo)
-        self.config = lane_scene_config(
-            repo, _GIT, merge_deep=MergeDeepConfig(chain_cap=0), merge_train_coalesce_enabled=False,
-        )
+        self.config = lane_scene_config(repo, _GIT, merge_deep=MergeDeepConfig(chain_cap=0))
         self.events = EventStore(db_path=root / 'lane-events.db', run_id='place-in-line')
         self.queue: asyncio.Queue[Any] = asyncio.Queue()
         self.lane = make_lane(

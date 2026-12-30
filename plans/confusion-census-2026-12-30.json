@@ -1,0 +1,1747 @@
+{
+  "record_version": 2,
+  "run_id": "census-dark_factory-20261230",
+  "date": "2026-12-30",
+  "project_id": "dark_factory",
+  "project_root": "/home/leo/src/dark-factory",
+  "force": false,
+  "method": {
+    "run_id": "census-dark_factory-20261230",
+    "as_of_sha": "dadd3b54fc0e951c5db14f97b7e9ba7d2074119a",
+    "since": "edb2ef89326a07864b30d7d443646a052b8788bc",
+    "evidence": {
+      "window": [
+        "2026-11-30T00:00:00+00:00",
+        "2026-12-30T00:00:00+00:00"
+      ],
+      "sessions_enumerated": 18934,
+      "skipped_coded": 718,
+      "skipped_zero_signal": 13303,
+      "mined": 40,
+      "ledger_rows": 981
+    },
+    "verification": {
+      "confirmed": 4,
+      "weakened": 0,
+      "refuted": 6,
+      "unverified": 0
+    },
+    "cost": {
+      "miner_calls": 40,
+      "verify_calls": 13,
+      "synthesis_calls": 1,
+      "probe_calls": 3,
+      "embedding_calls": 1,
+      "wall_clock_secs": 1145.272
+    },
+    "inputs_consumed": [
+      "review-dark_factory-20261009",
+      "hotspot-survey-dark_factory-20261009",
+      "review-all-dark_factory-20261008"
+    ],
+    "extra": {
+      "inputs_consumed_note": null,
+      "screened": {
+        "title": 0,
+        "session": 0,
+        "key": 0,
+        "cross_instrument": 0
+      },
+      "attached": 0,
+      "adjudicated": 11,
+      "ledger_created_this_run": false,
+      "ledger_state": "ok",
+      "ledger_pruned": 182,
+      "ledger_error": null,
+      "verify_normalisations": {
+        "anchor_rewritten": 0,
+        "anchor_from_remediation": 0,
+        "anchor_from_title": 0,
+        "tag_dropped": 0,
+        "severity_missing": 0,
+        "severity_substituted": 0,
+        "severity_reason_missing": 0,
+        "route_defaulted": 0,
+        "remediation_rejected": 0,
+        "reason_missing": 0
+      },
+      "reverify": {
+        "due": 3,
+        "offered": 3,
+        "gone": 3,
+        "present": 0,
+        "inconclusive": 0,
+        "deferred": 0
+      },
+      "slug_rejections": {
+        "count": 0,
+        "values": [],
+        "values_omitted": 0
+      }
+    }
+  },
+  "mining": {
+    "batch_stats": [
+      {
+        "index": 0,
+        "total": 20,
+        "succeeded": 20,
+        "failed": 0,
+        "dup_rate": 1.0,
+        "saturated": true,
+        "status": "ok"
+      },
+      {
+        "index": 1,
+        "total": 20,
+        "succeeded": 20,
+        "failed": 0,
+        "dup_rate": 1.0,
+        "saturated": true,
+        "status": "ok"
+      }
+    ],
+    "stop_reason": "saturated",
+    "max_batches": 50
+  },
+  "verify_coverage": {
+    "novel": 0,
+    "offered": 0,
+    "cap": 150
+  },
+  "mass_rejection": null,
+  "dropped_verdicts": [],
+  "matrix_md": "| origin \\ manifested | recon | ops | unknown |\n| --- | --- | --- | --- |\n| implement | 1 | 0 | 0 |\n| unknown | 0 | 1 | 2 |\n",
+  "synthesis": {
+    "outcome": "ok",
+    "calls": 1,
+    "reason": null,
+    "brief": {
+      "run_id": "census-dark_factory-20261230",
+      "new": [
+        {
+          "key": "fk-cbcbf7dffbaf",
+          "entry_id": "entry-cand-20261229-1",
+          "title": "Standalone probe script cannot import test-fleet helpers because their wiring lives in tests/conftest.py, so only a throwaway pytest file works",
+          "cause": "The payload-fleet helpers (_payload_fleet_seed and the CacheRegistry install) are only initialised when pytest loads dashboard/tests/conftest.py. A standalone script that imports them gets ModuleNotFoundError and then a runtime 'no CacheRegistry is installed' error. Nothing in the code or docs says the helpers need conftest loaded, so the agent has to discover a workaround by trial: write a throwaway test file inside dashboard/tests.",
+          "area": "dashboard",
+          "anchor": "dashboard/tests/_payload_fleet.py::open_fleet_client",
+          "tags": [
+            "h7",
+            "h13",
+            "tests",
+            "kind:confusion"
+          ],
+          "origin_phase": "unknown",
+          "manifested_phase": "recon",
+          "sessions": [
+            "1deeda8b-1e2e-45f0-bfc1-7eb19b6ae63b"
+          ],
+          "verdict": {
+            "severity": "low",
+            "severity_reason": "It only affects ad-hoc probing of the payload fleet outside pytest; the sweep itself works, and the error message points to the missing install call.",
+            "reason": "Confirmed in narrowed form. dashboard/tests/_payload_fleet.py imports its sibling helpers by bare name, and dashboard/tests/conftest.py is what puts that directory on sys.path. open_fleet_client calls _clear_caches(), and so forget_served_reads(), before entering the TestClient whose lifespan would install a CacheRegistry. It therefore relies on a registry already being installed, which under pytest comes from conftest's _session_cache_registry fixture, and neither its docstring nor the module docstring says so. Two parts of the claim are overstated: conftest's fixture docstring does say forget_served_reads callers need a registry, and the caches() LookupError names the install_caches(CacheRegistry.build()) call to make. A throwaway pytest file is also not shown to be the only workaround, though I did not run a standalone script.",
+            "proposal": "Have open_fleet_client call install_caches(CacheRegistry.build()) before its first _clear_caches(), and state in the module docstring that use outside pytest needs dashboard/tests on sys.path.",
+            "route": "mechanical"
+          }
+        },
+        {
+          "key": "fk-8c1d00755fcc",
+          "entry_id": "entry-cand-20261225-1",
+          "title": "Task-worktree agent's detached `git worktree add` fails under sandbox permissions because the worktree admin dir lives in the main repo's .git",
+          "cause": "A reproduction attempt inside a task worktree tried to create a nested detached worktree. Git writes its admin directory under the main repository's .git, which the sandbox does not permit, so the command fails with Permission denied. The agent is not told that worktree creation is unavailable from inside a task worktree and has no documented alternative for reproducing against a clean HEAD.",
+          "area": "orchestrator",
+          "anchor": "orchestrator/src/orchestrator/agents/roles.py::_SCOPE_BOUNDARY_FACTS",
+          "tags": [
+            "h10",
+            "kind:confusion"
+          ],
+          "origin_phase": "unknown",
+          "manifested_phase": "unknown",
+          "sessions": [
+            "51549da0-e2e0-45a0-93fd-22d4b2944732"
+          ],
+          "verdict": {
+            "severity": "low",
+            "severity_reason": "The command fails loudly with no damage, and the cost is contained to a few turns spent finding another way to reproduce against a clean HEAD.",
+            "reason": "In the current tree, `write_set.py` grants a sandboxed task worktree only its own `.git/worktrees/<name>/` admin dir (plus objects and task refs and logs; the docs-only exception widens this to the whole main `.git`), so an ordinary task's `git worktree add` cannot create a new admin entry. `_SCOPE_BOUNDARY_FACTS` says writes outside the worktree fail but does not mention worktree creation or a way to get a clean HEAD copy, and I found none in the agent guidance I searched. `DELETED_CWD_GUIDANCE` even cites a 'throwaway `git worktree add`' as an ordinary scratch directory. I did not reproduce the failure or establish which role hit it.",
+            "proposal": "In `DELETED_CWD_GUIDANCE`, which reaches every Bash-capable role through the shared preamble, replace the 'throwaway `git worktree add`' example and state that a sandboxed task agent cannot add a worktree and should get a clean HEAD copy with `git clone --shared` or `git archive` into a `mktemp -d` directory.",
+            "route": "mechanical"
+          }
+        },
+        {
+          "key": "fk-3b11f201a37c",
+          "entry_id": "entry-cand-20261222-3",
+          "title": "Unblock skill's metadata-restore step rests on stale merge semantics and doubles dry_run_proposals on re-apply",
+          "cause": "The unblock skill documents the 'additive' restore as merging into existing metadata and relies on an older claim that set_task_status drops metadata keys. Additive merge concatenates lists of dicts with no dedup, so following the step duplicates entries.",
+          "area": "repo",
+          "anchor": "skills/unblock-low-risk/SKILL.md",
+          "tags": [
+            "h11",
+            "kind:confusion"
+          ],
+          "origin_phase": "unknown",
+          "manifested_phase": "ops",
+          "sessions": [
+            "99ee52ca-eab2-451d-95be-363ddd1a41b3"
+          ],
+          "verdict": {
+            "severity": "medium",
+            "severity_reason": "Following the skill on its successful-merge path duplicates the task's `dry_run_proposals` entries and teaches a false account of status writes, though the damage is limited to the metadata of a task just marked done.",
+            "reason": "The text is in `skills/unblock-low-risk/SKILL.md` (not `skills/unblock`): step b and a closing Constraints bullet say `set_task_status` drops `dry_run_proposals`, `memory_hints` and `files`, and tell the agent to re-send them with `metadata_mode='additive'`. In `sqlite_task_backend.py`, `set_task_status` writes metadata only to add a `pending_since` stamp, and `set_status_and_stamp_audit` uses a shallow merge that keeps sibling keys. `_merge_values` falls back to plain concatenation when list items are unhashable, so re-sending the dict entries of `dry_run_proposals` duplicates them.",
+            "proposal": "Delete the 'Restore metadata' step b and the matching Constraints bullet about restoring metadata after `set_task_status` (relettering the later sub-steps and any references to them), since status writes preserve those keys.",
+            "route": "mechanical"
+          }
+        },
+        {
+          "key": "fk-f526ac04ddf6",
+          "entry_id": "entry-cand-20261222-1",
+          "title": "Orchestrated agent repeatedly re-reads and tails background suite output files instead of blocking on completion",
+          "cause": "A session with no user turns polls background test-run output through repeated Read and tail calls (one output file read 10 times, step-log tails repeated 4 to 6 times), spending context-window budget on near-identical progress checks rather than a single blocking wait for completion.",
+          "area": "orchestrator",
+          "anchor": "orchestrator/src/orchestrator/agents/harness_guidance.py::WAIT_PATTERN_GUIDANCE",
+          "tags": [
+            "h10",
+            "kind:confusion"
+          ],
+          "origin_phase": "unknown",
+          "manifested_phase": "unknown",
+          "sessions": [
+            "145e4d95-52d1-4c8c-8602-bbf645410eb9"
+          ],
+          "verdict": {
+            "severity": "medium",
+            "severity_reason": "Every Bash-capable role carrying this preamble can spend turns and context budget on empty progress reads during long suite runs; the cost is waste, not wrong changes or operational breakage.",
+            "reason": "The archived transcript for session 145e4d95 (task 6760) shows 10 Reads of bq1j5z41r.output, and the results checked at 02:17:30, 02:17:36 and 02:17:42 each said the file was empty, so the agent re-read an unchanged file seconds apart. The current WAIT_PATTERN_GUIDANCE tells agents to collect a background command by reading its output file until the exit trailer appears, and BACKGROUND_TASK_WARNING forbids ending the turn first. It also forbids foreground sleep, foreground until-loops and reading an unchanged file as a delay. The only foreground wait it offers is a pid-based last resort, so it names no ordinary blocking way to wait between reads.",
+            "proposal": "Give WAIT_PATTERN_GUIDANCE one measured, bounded blocking wait to use between reads of a still-running background command (sized under the session idle watchdog and the sleep guard), and reconcile 'keep reading until you have the trailer' with the ban on re-reading an unchanged file.",
+            "route": "structural"
+          }
+        }
+      ],
+      "re_observed": [
+        {
+          "key": "fk-924b3184f5e3",
+          "entry_id": "entry-cand-20261118-6",
+          "title": "Digest guard-trip detector counts source-diff text containing 'blocked:' as a guard trip",
+          "cause": "The signal scorer keyed on the substring 'blocked:' and matched an added test-helper line (`def _reasons(mark_blocked: AsyncMock)`), where it is an identifier plus a type annotation. It was recorded as a df_guard and given a score of 3.0, although no guard fired. Later triage reads this as evidence of a refused call and has to re-read the raw transcript to find out otherwise.",
+          "gained_sessions": [
+            "90033795-6ea3-488e-88b3-7d69da2a47fb"
+          ],
+          "standing": {
+            "severity": "medium",
+            "status": "open",
+            "origin_phase": "unknown",
+            "manifested_phase": "unknown"
+          },
+          "verdict": null,
+          "adopted_from": null
+        },
+        {
+          "key": "fk-0f5f8c88a148",
+          "entry_id": "entry-cand-20261110-4",
+          "title": "Ad-hoc probe scripts guess the shape of structured models (DeliveredCheck attributes, nested dict layout) and fail with AttributeError/KeyError",
+          "cause": "The agent writes throwaway scripts against pydantic models and loaded JSON without first inspecting their fields. It reads `.name` on `DeliveredCheck` and slices a dict as if it were a list. Each guess costs a failed run and a retry, and no schema lookup is offered. This matches the pattern of entry-cand-20261008-5 and entry-cand-20260912-25, applied to a different structure.",
+          "gained_sessions": [
+            "17f53d3d-15c8-4b7c-88bc-d39a6e7ab9fb",
+            "94787665-c778-4074-a9b4-9c8bb88b3c46/subagents/agent-a43e45503e910a276"
+          ],
+          "standing": {
+            "severity": "low",
+            "status": "fixed",
+            "origin_phase": "unknown",
+            "manifested_phase": "unknown"
+          },
+          "verdict": null,
+          "adopted_from": null
+        },
+        {
+          "key": "fk-96c0ff94a356",
+          "entry_id": "entry-cand-20261206-5",
+          "title": "Digest not_found signal fires on command-not-found text quoted from documentation prose rather than an actual failed command",
+          "cause": "The digest's not_found extractor matches the phrase 'command not found' inside a tool result that is prose quoting a doc line about exit code 127, so the signal counts a non-failure as a real command failure.",
+          "gained_sessions": [
+            "f6d27726-bb48-4d6d-8f5d-0549023f2d1d",
+            "bf909aa2-42c9-48e5-82a0-7f609839f96a",
+            "fb6fcfcb-b5af-4ae2-aff2-c1de9c5a63e4",
+            "1fb5640c-daff-49be-9890-c5bfb9f76bb0/subagents/agent-ab49c87b14a6908bf",
+            "5e7c610e-4fc6-4137-83ad-af33dd84546f",
+            "68a21e24-932e-4c40-86bb-b7d3f9dac01d/subagents/agent-aee946b61f46839e6",
+            "1c9abf0c-2ecd-400b-ade3-9b2eca35d073",
+            "59ac3503-e509-47e0-b1c8-fb2acdcf8136",
+            "3af4d0bd-a58d-41e1-9d1c-bed7d832ac7f",
+            "bd200437-c0f7-44ce-aea0-bb3771a11478",
+            "408332ba-f7b3-46a1-a9d8-14170d2d2268/subagents/agent-a2d886147f9383e62",
+            "86aa2abf-e8e2-4f09-b91b-24e399e13299",
+            "bb71bd63-0381-4253-9f6a-2850427a9a3b",
+            "a5a3f13f-807c-445f-8bf0-f33cd3469ed5/subagents/agent-abacae968ebdf70b3",
+            "d125483d-6067-46c3-92a9-981128fbec34/subagents/agent-ac6c042c6039c2103",
+            "e58affe3-5803-482b-94ed-9dddc274a992",
+            "bc60c045-8d6b-4e7d-804d-fb69f3d66e7d/subagents/agent-a656a4f0b511e9842",
+            "81a49597-aa7d-473d-91bf-5851aae8eb1d/subagents/agent-a4a58e175958c8493"
+          ],
+          "standing": {
+            "severity": "low",
+            "status": "open",
+            "origin_phase": "unknown",
+            "manifested_phase": "unknown"
+          },
+          "verdict": null,
+          "adopted_from": null
+        },
+        {
+          "key": "fk-a1fdb3bf95d4",
+          "entry_id": "entry-cand-20261214-4",
+          "title": "Offline-lane pass detector files a missing-dependency import failure as an unconfirmable test verdict",
+          "cause": "When a qdrant-integration pass exits rc=4 from a ModuleNotFoundError in fused-memory's conftest, the detector files it as unconfirmable/detect_red_named_no_test. The environment-level import failure is hidden behind a test-level category, so the next agent has to open detect.log to learn the real cause.",
+          "gained_sessions": [
+            "e58affe3-5803-482b-94ed-9dddc274a992"
+          ],
+          "standing": {
+            "severity": "low",
+            "status": "fixed",
+            "origin_phase": "verify",
+            "manifested_phase": "recon"
+          },
+          "verdict": null,
+          "adopted_from": null
+        }
+      ],
+      "unkeyed_re_observed": 5,
+      "invariant_counts": {},
+      "counts": {
+        "mined": 40,
+        "confirmed": 4,
+        "refuted": 6,
+        "screened_title": 0,
+        "screened_session": 0,
+        "screened_key": 0,
+        "screened_cross_instrument": 0,
+        "attached": 0,
+        "adjudicated": 11
+      }
+    },
+    "document": {
+      "new": [
+        {
+          "key": "fk-cbcbf7dffbaf",
+          "observation": "Confirmed in narrowed form, severity low. `dashboard/tests/_payload_fleet.py` imports its sibling helpers by bare name, and `dashboard/tests/conftest.py` is what puts that directory on `sys.path`. `open_fleet_client` calls `_clear_caches()` (and so `forget_served_reads()`) before entering the TestClient whose lifespan would install a CacheRegistry, so it relies on a registry that under pytest comes from conftest's `_session_cache_registry` fixture. Neither its docstring nor the module docstring says so. This rests on heuristic 13, files make internal sense in isolation (the helper's preconditions are only visible in conftest), on heuristic 7, prefer stateless interactions between modules (a temporal coupling on a prior install call), and on the Tests stance. Two parts of the original claim are overstated: conftest's fixture docstring does say `forget_served_reads` callers need a registry, and the `caches()` LookupError names the `install_caches(CacheRegistry.build())` call to make. A throwaway pytest file was not shown to be the only workaround, and the verifier did not run a standalone script. Proposed mechanical fix: have `open_fleet_client` install a registry before its first `_clear_caches()` and state the `sys.path` requirement in the module docstring."
+        },
+        {
+          "key": "fk-8c1d00755fcc",
+          "observation": "Confirmed by reading the tree, not by reproduction, severity low. `write_set.py` grants a sandboxed task worktree only its own `.git/worktrees/<name>/` admin dir, plus objects and task refs and logs, so an ordinary task's `git worktree add` cannot create a new admin entry; the docs-only exception widens the grant to the whole main `.git`. `_SCOPE_BOUNDARY_FACTS` says writes outside the worktree fail but does not mention worktree creation or a way to get a clean HEAD copy, and the verifier found none in the agent guidance it searched. `DELETED_CWD_GUIDANCE` cites a throwaway `git worktree add` as an ordinary scratch directory. This rests on heuristic 10, clear invariants, informatively, redundantly, uniformly enforced: the write-set boundary is enforced, but the guidance that states it does not cover this case and another guidance text offers the refused command as an example. The failure is loud and does no damage. The verifier did not establish which role hit it. Proposed mechanical fix: replace the example in `DELETED_CWD_GUIDANCE` and name `git clone --shared` or `git archive` into a `mktemp -d` directory as the clean-HEAD route."
+        },
+        {
+          "key": "fk-3b11f201a37c",
+          "observation": "Confirmed, severity medium. The text is in `skills/unblock-low-risk/SKILL.md`, not `skills/unblock`. Step b and a closing Constraints bullet say `set_task_status` drops `dry_run_proposals`, `memory_hints` and `files`, and tell the agent to re-send them with `metadata_mode='additive'`. In `sqlite_task_backend.py`, `set_task_status` writes metadata only to add a `pending_since` stamp, and `set_status_and_stamp_audit` uses a shallow merge that keeps sibling keys. `_merge_values` falls back to plain concatenation when list items are unhashable, so re-sending the dict entries of `dry_run_proposals` duplicates them. This rests on heuristic 11, SPOT \u2014 single point of truth: the skill restates status-write semantics that the backend owns, and the restatement no longer matches. The damage is limited to the metadata of a task just marked done. Proposed mechanical fix: delete step b and the matching Constraints bullet, relettering later sub-steps."
+        },
+        {
+          "key": "fk-f526ac04ddf6",
+          "observation": "Confirmed, severity medium. The archived transcript for session 145e4d95 (task 6760) shows 10 Reads of `bq1j5z41r.output`; the results checked at 02:17:30, 02:17:36 and 02:17:42 each said the file was empty, so an unchanged file was re-read seconds apart. `WAIT_PATTERN_GUIDANCE` tells agents to collect a background command by reading its output file until the exit trailer appears, and `BACKGROUND_TASK_WARNING` forbids ending the turn first. The same guidance forbids foreground sleep, foreground until-loops and reading an unchanged file as a delay, and the only foreground wait it offers is a pid-based last resort. It therefore names no ordinary blocking way to wait between reads. This rests on heuristic 10, clear invariants, informatively, redundantly, uniformly enforced: the read-until-trailer rule and the ban on re-reading an unchanged file are stated together with no compliant path between them. The cost is turns and context budget, not wrong changes. The proposal is structural: give the guidance one measured, bounded blocking wait and reconcile the two rules."
+        }
+      ],
+      "re_observed": [],
+      "phase_refinements": [
+        {
+          "key": "fk-cbcbf7dffbaf",
+          "origin_phase": "implement",
+          "manifested_phase": "recon",
+          "why": "The verdict locates the gap in authored test-helper code: `open_fleet_client` calls `_clear_caches()` before any registry install, and neither its docstring nor the module docstring states the conftest dependency. That is an implement-phase artifact, not an unknown origin. The manifested stamp is left as it was."
+        }
+      ],
+      "corrections": [],
+      "notes": [
+        {
+          "claim": "The four re-observed findings gained sessions but the brief carries no new evidence about their content, so no severity, verdict or phase change is proposed for any of them.",
+          "evidence": "All four re_observed entries have verdict null and list only gained_sessions.",
+          "verified": false
+        },
+        {
+          "claim": "Two findings whose standing status is fixed gained sessions this run (fk-0f5f8c88a148 and fk-a1fdb3bf95d4). The brief does not say whether those sessions predate or postdate the fixes, so this is not evidence that either fix failed.",
+          "evidence": "fk-0f5f8c88a148 (status fixed) gained 17f53d3d-15c8-4b7c-88bc-d39a6e7ab9fb and a subagent of 94787665-c778-4074-a9b4-9c8bb88b3c46; fk-a1fdb3bf95d4 (status fixed) gained e58affe3-5803-482b-94ed-9dddc274a992. No session dates are in the brief.",
+          "verified": false
+        },
+        {
+          "claim": "fk-96c0ff94a356 (digest not_found signal matching quoted documentation prose) gained 18 sessions in one run while standing at low severity. That breadth may merit a severity re-judgement, but no session was examined to confirm each match is the same false positive.",
+          "evidence": "The gained_sessions list for fk-96c0ff94a356 has 18 entries, 7 of them subagent sessions; standing severity is low and status open.",
+          "verified": false
+        },
+        {
+          "claim": "Session e58affe3-5803-482b-94ed-9dddc274a992 was attached to two different findings this run, fk-96c0ff94a356 and fk-a1fdb3bf95d4.",
+          "evidence": "The same session id appears in both gained_sessions lists.",
+          "verified": false
+        },
+        {
+          "claim": "The title and cause of new finding fk-cbcbf7dffbaf are stronger than its verdict supports. They say nothing in code or docs states the dependency and that only a throwaway pytest file works; the verdict found both overstated.",
+          "evidence": "The verdict says conftest's fixture docstring does state the registry requirement, the caches() LookupError names the install call, and a throwaway pytest file is not shown to be the only workaround.",
+          "verified": false
+        },
+        {
+          "claim": "The title of new finding fk-3b11f201a37c says 'Unblock skill', but the verified location is the unblock-low-risk skill.",
+          "evidence": "The verdict states the text is in skills/unblock-low-risk/SKILL.md, not skills/unblock; the anchor already uses the correct path.",
+          "verified": false
+        },
+        {
+          "claim": "The role that hit the worktree-add refusal in fk-8c1d00755fcc and the role of the polling session in fk-f526ac04ddf6 are not established, so both phases of each stay unknown.",
+          "evidence": "The fk-8c1d00755fcc verdict says it did not reproduce the failure or establish which role hit it; the fk-f526ac04ddf6 brief identifies only task 6760 and a session with no user turns.",
+          "verified": false
+        }
+      ]
+    },
+    "applied": {
+      "clusters_refined": 1,
+      "entries_refined": 1,
+      "corrections_applied": 0,
+      "correction_skipped": 0,
+      "skipped_unknown_entry": 0
+    },
+    "standing": 97
+  },
+  "filing": {
+    "decisions": [
+      {
+        "entry_id": "entry-cand-20261229-1",
+        "finding_key": "fk-cbcbf7dffbaf",
+        "title": "Standalone probe script cannot import test-fleet helpers because their wiring lives in tests/conftest.py, so only a throwaway pytest file works",
+        "project_root": "/home/leo/src/dark-factory",
+        "step": "curator",
+        "standing": "filed",
+        "ticket": "tkt_0RYQNPFAQRFCKV9DS2NH3XV2DE",
+        "task_id": 10050,
+        "resolution": "combined",
+        "note": null,
+        "disposition": "filed:10050"
+      },
+      {
+        "entry_id": "entry-cand-20261225-1",
+        "finding_key": "fk-8c1d00755fcc",
+        "title": "Task-worktree agent's detached `git worktree add` fails under sandbox permissions because the worktree admin dir lives in the main repo's .git",
+        "project_root": "/home/leo/src/dark-factory",
+        "step": "curator",
+        "standing": "filed",
+        "ticket": "tkt_0RYQNPG37689SREWPD576WB3XP",
+        "task_id": 15605,
+        "resolution": "created",
+        "note": null,
+        "disposition": "filed:15605"
+      },
+      {
+        "entry_id": "entry-cand-20261222-3",
+        "finding_key": "fk-3b11f201a37c",
+        "title": "Unblock skill's metadata-restore step rests on stale merge semantics and doubles dry_run_proposals on re-apply",
+        "project_root": "/home/leo/src/dark-factory",
+        "step": "semantic",
+        "standing": "filed",
+        "ticket": null,
+        "task_id": 14943,
+        "resolution": "existing",
+        "note": null,
+        "disposition": "filed:14943"
+      }
+    ],
+    "unfiled": [],
+    "unreachable": null,
+    "carried": [],
+    "pending_tickets": [],
+    "budget_exhausted": false,
+    "errors": [],
+    "backfill": {
+      "linked": [],
+      "unmatched": [],
+      "error": null,
+      "done_in_run": "census-dark_factory-20261024"
+    },
+    "structural": [
+      {
+        "entry_id": "entry-cand-20261222-1",
+        "title": "Orchestrated agent repeatedly re-reads and tails background suite output files instead of blocking on completion",
+        "finding_key": "fk-f526ac04ddf6",
+        "anchor": "orchestrator/src/orchestrator/agents/harness_guidance.py::WAIT_PATTERN_GUIDANCE"
+      }
+    ]
+  },
+  "dispositions": {
+    "any_back_links": true,
+    "statuses_error": null,
+    "rows": [
+      {
+        "entry_id": "entry-cand-20260809-16",
+        "finding_key": null,
+        "project_root": "/home/leo/src/dark-factory",
+        "ticket": null,
+        "task_id": 3959,
+        "task_status": "done",
+        "outcome": "settled",
+        "detail": "fixed",
+        "disposition": "fixed:cd48063adec0e9f824e16e9577d1609b854a7e18"
+      },
+      {
+        "entry_id": "entry-cand-20260815-17",
+        "finding_key": null,
+        "project_root": "/home/leo/src/dark-factory",
+        "ticket": null,
+        "task_id": 4273,
+        "task_status": "done",
+        "outcome": "settled",
+        "detail": "fixed",
+        "disposition": "fixed:cd48063adec0e9f824e16e9577d1609b854a7e18"
+      },
+      {
+        "entry_id": "entry-cand-20260811-6",
+        "finding_key": null,
+        "project_root": "/home/leo/src/dark-factory",
+        "ticket": null,
+        "task_id": 4274,
+        "task_status": "done",
+        "outcome": "settled",
+        "detail": "fixed",
+        "disposition": "fixed:cd48063adec0e9f824e16e9577d1609b854a7e18"
+      },
+      {
+        "entry_id": "entry-cand-20260812-20",
+        "finding_key": null,
+        "project_root": "/home/leo/src/dark-factory",
+        "ticket": null,
+        "task_id": 4275,
+        "task_status": "done",
+        "outcome": "settled",
+        "detail": "fixed",
+        "disposition": "fixed:cd48063adec0e9f824e16e9577d1609b854a7e18"
+      },
+      {
+        "entry_id": "entry-cand-20260817-1",
+        "finding_key": null,
+        "project_root": "/home/leo/src/dark-factory",
+        "ticket": null,
+        "task_id": 4578,
+        "task_status": "done",
+        "outcome": "settled",
+        "detail": "fixed",
+        "disposition": "fixed:cd48063adec0e9f824e16e9577d1609b854a7e18"
+      },
+      {
+        "entry_id": "entry-cand-20260824-28",
+        "finding_key": null,
+        "project_root": "/home/leo/src/dark-factory",
+        "ticket": null,
+        "task_id": 4751,
+        "task_status": "done",
+        "outcome": "answered",
+        "detail": "re-verified present at cd48063adec0e9f824e16e9577d1609b854a7e18 in run census-dark_factory-20261024, but structural (contract \u00a76: not re-filed); not re-verified while this task decides the entry",
+        "disposition": "open"
+      },
+      {
+        "entry_id": "entry-cand-20260827-23",
+        "finding_key": null,
+        "project_root": "/home/leo/src/dark-factory",
+        "ticket": null,
+        "task_id": 4964,
+        "task_status": "done",
+        "outcome": "settled",
+        "detail": "fixed",
+        "disposition": "fixed:cd48063adec0e9f824e16e9577d1609b854a7e18"
+      },
+      {
+        "entry_id": "entry-cand-20260831-16",
+        "finding_key": null,
+        "project_root": "/home/leo/src/dark-factory",
+        "ticket": null,
+        "task_id": 5120,
+        "task_status": "cancelled",
+        "outcome": "abandoned",
+        "detail": "not sighted this run",
+        "disposition": "open"
+      },
+      {
+        "entry_id": "entry-cand-20260907-21",
+        "finding_key": null,
+        "project_root": "/home/leo/src/dark-factory",
+        "ticket": null,
+        "task_id": 5332,
+        "task_status": "done",
+        "outcome": "settled",
+        "detail": "fixed",
+        "disposition": "fixed:cd48063adec0e9f824e16e9577d1609b854a7e18"
+      },
+      {
+        "entry_id": "entry-cand-20260912-25",
+        "finding_key": null,
+        "project_root": "/home/leo/src/dark-factory",
+        "ticket": null,
+        "task_id": 5520,
+        "task_status": "cancelled",
+        "outcome": "abandoned",
+        "detail": "not sighted this run",
+        "disposition": "open"
+      },
+      {
+        "entry_id": "entry-cand-20260918-19",
+        "finding_key": null,
+        "project_root": "/home/leo/src/dark-factory",
+        "ticket": null,
+        "task_id": 5683,
+        "task_status": "done",
+        "outcome": "settled",
+        "detail": "fixed",
+        "disposition": "open"
+      },
+      {
+        "entry_id": "entry-cand-20260915-20",
+        "finding_key": null,
+        "project_root": "/home/leo/src/dark-factory",
+        "ticket": null,
+        "task_id": 5684,
+        "task_status": "done",
+        "outcome": "settled",
+        "detail": "fixed",
+        "disposition": "fixed:cd48063adec0e9f824e16e9577d1609b854a7e18"
+      },
+      {
+        "entry_id": "entry-cand-20260915-21",
+        "finding_key": null,
+        "project_root": "/home/leo/src/dark-factory",
+        "ticket": null,
+        "task_id": 5685,
+        "task_status": "done",
+        "outcome": "settled",
+        "detail": "fixed",
+        "disposition": "fixed:cd48063adec0e9f824e16e9577d1609b854a7e18"
+      },
+      {
+        "entry_id": "entry-cand-20260919-1",
+        "finding_key": null,
+        "project_root": "/home/leo/src/dark-factory",
+        "ticket": null,
+        "task_id": 5686,
+        "task_status": "done",
+        "outcome": "settled",
+        "detail": "fixed",
+        "disposition": "open"
+      },
+      {
+        "entry_id": "entry-cand-20260919-2",
+        "finding_key": null,
+        "project_root": "/home/leo/src/dark-factory",
+        "ticket": null,
+        "task_id": 5687,
+        "task_status": "done",
+        "outcome": "corrected",
+        "detail": null,
+        "disposition": "open"
+      },
+      {
+        "entry_id": "entry-cand-20260919-3",
+        "finding_key": null,
+        "project_root": "/home/leo/src/dark-factory",
+        "ticket": null,
+        "task_id": 5688,
+        "task_status": "done",
+        "outcome": "settled",
+        "detail": "fixed",
+        "disposition": "open"
+      },
+      {
+        "entry_id": "entry-cand-20260916-17",
+        "finding_key": null,
+        "project_root": "/home/leo/src/dark-factory",
+        "ticket": null,
+        "task_id": 5689,
+        "task_status": "done",
+        "outcome": "settled",
+        "detail": "fixed",
+        "disposition": "fixed:cd48063adec0e9f824e16e9577d1609b854a7e18"
+      },
+      {
+        "entry_id": "entry-cand-20260916-18",
+        "finding_key": null,
+        "project_root": "/home/leo/src/dark-factory",
+        "ticket": null,
+        "task_id": 5690,
+        "task_status": "done",
+        "outcome": "settled",
+        "detail": "fixed",
+        "disposition": "fixed:cd48063adec0e9f824e16e9577d1609b854a7e18"
+      },
+      {
+        "entry_id": "entry-cand-20260921-25",
+        "finding_key": null,
+        "project_root": "/home/leo/src/dark-factory",
+        "ticket": null,
+        "task_id": 5876,
+        "task_status": "done",
+        "outcome": "settled",
+        "detail": "fixed",
+        "disposition": "fixed:cd48063adec0e9f824e16e9577d1609b854a7e18"
+      },
+      {
+        "entry_id": "entry-cand-20260921-26",
+        "finding_key": "fk-c1df06e83aa5",
+        "project_root": "/home/leo/src/dark-factory",
+        "ticket": null,
+        "task_id": 7073,
+        "task_status": "done",
+        "outcome": "outranked",
+        "detail": 11555,
+        "disposition": "fixed:3200ad0ea5efa1dc2b84c786a4224496971a7001"
+      },
+      {
+        "entry_id": "entry-cand-20260921-26",
+        "finding_key": "fk-c1df06e83aa5",
+        "project_root": "/home/leo/src/dark-factory",
+        "ticket": "tkt_0RXBESWYBADD907JBVD0V8N0CW",
+        "task_id": 11555,
+        "task_status": "done",
+        "outcome": "settled",
+        "detail": "fixed",
+        "disposition": "fixed:3200ad0ea5efa1dc2b84c786a4224496971a7001"
+      },
+      {
+        "entry_id": "entry-cand-20260929-1",
+        "finding_key": "fk-282c6e761d54",
+        "project_root": "/home/leo/src/dark-factory",
+        "ticket": null,
+        "task_id": 7074,
+        "task_status": "done",
+        "outcome": "settled",
+        "detail": "fixed",
+        "disposition": "fixed:d575b86d667efce5b6fe883f20c6c4810729e9c0"
+      },
+      {
+        "entry_id": "entry-cand-20261008-5",
+        "finding_key": "fk-9c36e1e93a30",
+        "project_root": "/home/leo/src/dark-factory",
+        "ticket": "tkt_0RW5FRBDGRGS9ZC4KJCHG6JN0B",
+        "task_id": 7438,
+        "task_status": "done",
+        "outcome": "settled",
+        "detail": "fixed",
+        "disposition": "fixed:d575b86d667efce5b6fe883f20c6c4810729e9c0"
+      },
+      {
+        "entry_id": "entry-cand-20260922-3",
+        "finding_key": "fk-69414b6740fe",
+        "project_root": "/home/leo/src/dark-factory",
+        "ticket": "tkt_0RW5FRBTQM864TQ7K3NFHM6H5K",
+        "task_id": 7439,
+        "task_status": "done",
+        "outcome": "settled",
+        "detail": "fixed",
+        "disposition": "fixed:d575b86d667efce5b6fe883f20c6c4810729e9c0"
+      },
+      {
+        "entry_id": "entry-cand-20260911-28",
+        "finding_key": "fk-e18c7f482a29",
+        "project_root": "/home/leo/src/dark-factory",
+        "ticket": "tkt_0RW5FRC08TTDX8HFPEYMBKZKDV",
+        "task_id": 7440,
+        "task_status": "done",
+        "outcome": "outranked",
+        "detail": 11556,
+        "disposition": "fixed:3200ad0ea5efa1dc2b84c786a4224496971a7001"
+      },
+      {
+        "entry_id": "entry-cand-20260911-28",
+        "finding_key": "fk-e18c7f482a29",
+        "project_root": "/home/leo/src/dark-factory",
+        "ticket": "tkt_0RXBESX4BCWVYFAAGYHXMZCV7N",
+        "task_id": 11556,
+        "task_status": "done",
+        "outcome": "settled",
+        "detail": "fixed",
+        "disposition": "fixed:3200ad0ea5efa1dc2b84c786a4224496971a7001"
+      },
+      {
+        "entry_id": "entry-cand-20260918-18",
+        "finding_key": "fk-a69ec55ddc08",
+        "project_root": "/home/leo/src/dark-factory",
+        "ticket": "tkt_0RW5FRC7ET51RZA763BVXH7ZAA",
+        "task_id": 7441,
+        "task_status": "done",
+        "outcome": "outranked",
+        "detail": 7442,
+        "disposition": "open"
+      },
+      {
+        "entry_id": "entry-cand-20260918-18",
+        "finding_key": "fk-a69ec55ddc08",
+        "project_root": "/home/leo/src/dark-factory",
+        "ticket": null,
+        "task_id": 7442,
+        "task_status": "done",
+        "outcome": "answered",
+        "detail": "re-verified present at d575b86d667efce5b6fe883f20c6c4810729e9c0 in run census-dark_factory-20261124, but structural (contract \u00a76: not re-filed); not re-verified while this task decides the entry",
+        "disposition": "open"
+      },
+      {
+        "entry_id": "entry-cand-20260916-1",
+        "finding_key": "fk-c2e12c9e2b12",
+        "project_root": "/home/leo/src/dark-factory",
+        "ticket": "tkt_0RW5FRCC10XP47EPHA3X9HRK50",
+        "task_id": 7442,
+        "task_status": "done",
+        "outcome": "outranked",
+        "detail": 11557,
+        "disposition": "fixed:3200ad0ea5efa1dc2b84c786a4224496971a7001"
+      },
+      {
+        "entry_id": "entry-cand-20260916-1",
+        "finding_key": "fk-c2e12c9e2b12",
+        "project_root": "/home/leo/src/dark-factory",
+        "ticket": "tkt_0RXBESXC06EWRRDVJ9WR7FMX81",
+        "task_id": 11557,
+        "task_status": "done",
+        "outcome": "settled",
+        "detail": "fixed",
+        "disposition": "fixed:3200ad0ea5efa1dc2b84c786a4224496971a7001"
+      },
+      {
+        "entry_id": "entry-cand-20261030-3",
+        "finding_key": "fk-8dabfa972cc0",
+        "project_root": "/home/leo/src/dark-factory",
+        "ticket": null,
+        "task_id": 6203,
+        "task_status": "done",
+        "outcome": "outranked",
+        "detail": 12149,
+        "disposition": "open"
+      },
+      {
+        "entry_id": "entry-cand-20261030-3",
+        "finding_key": "fk-8dabfa972cc0",
+        "project_root": "/home/leo/src/dark-factory",
+        "ticket": "tkt_0RWPNGV8JKNXD6N0J024SV0ANK",
+        "task_id": 8704,
+        "task_status": "done",
+        "outcome": "outranked",
+        "detail": 12149,
+        "disposition": "open"
+      },
+      {
+        "entry_id": "entry-cand-20261030-3",
+        "finding_key": "fk-8dabfa972cc0",
+        "project_root": "/home/leo/src/dark-factory",
+        "ticket": "tkt_0RXHK5TZ6W52Y1TJSZEYHPZ1Q9",
+        "task_id": 12149,
+        "task_status": "done",
+        "outcome": "answered",
+        "detail": "re-filing tkt_0RXQQS3PY1VG84J6YZPTYW6KVR from run census-dark_factory-20261204 combined into this task by the curator; not re-filed while this task decides the entry",
+        "disposition": "open"
+      },
+      {
+        "entry_id": "entry-cand-20261002-10",
+        "finding_key": "fk-a6083fb7ed86",
+        "project_root": "/home/leo/src/dark-factory",
+        "ticket": null,
+        "task_id": 3160,
+        "task_status": "done",
+        "outcome": "outranked",
+        "detail": 11558,
+        "disposition": "fixed:3200ad0ea5efa1dc2b84c786a4224496971a7001"
+      },
+      {
+        "entry_id": "entry-cand-20261002-10",
+        "finding_key": "fk-a6083fb7ed86",
+        "project_root": "/home/leo/src/dark-factory",
+        "ticket": "tkt_0RWPNGVF759WQH288G1WG14GA3",
+        "task_id": 8705,
+        "task_status": "done",
+        "outcome": "outranked",
+        "detail": 11558,
+        "disposition": "fixed:3200ad0ea5efa1dc2b84c786a4224496971a7001"
+      },
+      {
+        "entry_id": "entry-cand-20261002-10",
+        "finding_key": "fk-a6083fb7ed86",
+        "project_root": "/home/leo/src/dark-factory",
+        "ticket": "tkt_0RXBESXHE29FQ7N49GP45ZGH8Y",
+        "task_id": 11558,
+        "task_status": "done",
+        "outcome": "settled",
+        "detail": "fixed",
+        "disposition": "fixed:3200ad0ea5efa1dc2b84c786a4224496971a7001"
+      },
+      {
+        "entry_id": "entry-cand-20260921-15",
+        "finding_key": "fk-3335098ac5e9",
+        "project_root": "/home/leo/src/dark-factory",
+        "ticket": null,
+        "task_id": 6123,
+        "task_status": "pending",
+        "outcome": "live",
+        "detail": null,
+        "disposition": "filed:6123"
+      },
+      {
+        "entry_id": "entry-cand-20260912-7",
+        "finding_key": "fk-f9b718ee0766",
+        "project_root": "/home/leo/src/dark-factory",
+        "ticket": "tkt_0RWPNGTE5V8SDX0JVH1Z4EZ55W",
+        "task_id": 5683,
+        "task_status": "done",
+        "outcome": "settled",
+        "detail": "fixed",
+        "disposition": "fixed:d575b86d667efce5b6fe883f20c6c4810729e9c0"
+      },
+      {
+        "entry_id": "entry-cand-20260828-22",
+        "finding_key": "fk-534838662cfc",
+        "project_root": "/home/leo/src/dark-factory",
+        "ticket": "tkt_0RWPNGTRS39ZWPVWQQHMDH0MXA",
+        "task_id": 2761,
+        "task_status": "done",
+        "outcome": "settled",
+        "detail": "fixed",
+        "disposition": "fixed:d575b86d667efce5b6fe883f20c6c4810729e9c0"
+      },
+      {
+        "entry_id": "entry-cand-20260825-12",
+        "finding_key": "fk-cef39957cd50",
+        "project_root": "/home/leo/src/dark-factory",
+        "ticket": "tkt_0RWPNGTWB2092RMRM1JP3SM9FK",
+        "task_id": 4696,
+        "task_status": "done",
+        "outcome": "outranked",
+        "detail": 12150,
+        "disposition": "open"
+      },
+      {
+        "entry_id": "entry-cand-20260825-12",
+        "finding_key": "fk-cef39957cd50",
+        "project_root": "/home/leo/src/dark-factory",
+        "ticket": "tkt_0RXBESXK1BWDA061S4ZSDC4TQS",
+        "task_id": 5055,
+        "task_status": "done",
+        "outcome": "outranked",
+        "detail": 12150,
+        "disposition": "open"
+      },
+      {
+        "entry_id": "entry-cand-20260825-12",
+        "finding_key": "fk-cef39957cd50",
+        "project_root": "/home/leo/src/dark-factory",
+        "ticket": "tkt_0RXHK5V0AHY3BEDW0STQAQ1TW7",
+        "task_id": 12150,
+        "task_status": "done",
+        "outcome": "answered",
+        "detail": "re-filing tkt_0RXQQS3RJG6SX389HMCGW2RTQF from run census-dark_factory-20261204 combined into this task by the curator; not re-filed while this task decides the entry",
+        "disposition": "open"
+      },
+      {
+        "entry_id": "entry-cand-20261122-3",
+        "finding_key": "fk-bb99b8dda638",
+        "project_root": "/home/leo/src/dark-factory",
+        "ticket": "tkt_0RXBESWAC6KZRNAPJM1FQMF63B",
+        "task_id": 11553,
+        "task_status": "done",
+        "outcome": "settled",
+        "detail": "fixed",
+        "disposition": "fixed:3200ad0ea5efa1dc2b84c786a4224496971a7001"
+      },
+      {
+        "entry_id": "entry-cand-20261122-2",
+        "finding_key": "fk-f1449a2f494f",
+        "project_root": "/home/leo/src/dark-factory",
+        "ticket": null,
+        "task_id": 5968,
+        "task_status": "done",
+        "outcome": "outranked",
+        "detail": 13523,
+        "disposition": "fixed:14382f460bb00d9eb323bb9f5e746d101b2095bb"
+      },
+      {
+        "entry_id": "entry-cand-20261122-2",
+        "finding_key": "fk-f1449a2f494f",
+        "project_root": "/home/leo/src/dark-factory",
+        "ticket": "tkt_0RXZ3N0CQHBAFWSKFSTWDE4XNE",
+        "task_id": 13523,
+        "task_status": "done",
+        "outcome": "settled",
+        "detail": "fixed",
+        "disposition": "fixed:14382f460bb00d9eb323bb9f5e746d101b2095bb"
+      },
+      {
+        "entry_id": "entry-cand-20261118-2",
+        "finding_key": "fk-7c4ee0eb5759",
+        "project_root": "/home/leo/src/dark-factory",
+        "ticket": "tkt_0RXBESWRHS50VR4C793YPRE9PY",
+        "task_id": 11554,
+        "task_status": "done",
+        "outcome": "outranked",
+        "detail": 12151,
+        "disposition": "fixed:d7fc1fc85d042413a3f7dcc54d37498f5ffb4616"
+      },
+      {
+        "entry_id": "entry-cand-20261118-2",
+        "finding_key": "fk-7c4ee0eb5759",
+        "project_root": "/home/leo/src/dark-factory",
+        "ticket": "tkt_0RXHK5V67R16BH72AWPN4QKSTS",
+        "task_id": 12151,
+        "task_status": "done",
+        "outcome": "settled",
+        "detail": "fixed",
+        "disposition": "fixed:d7fc1fc85d042413a3f7dcc54d37498f5ffb4616"
+      },
+      {
+        "entry_id": "entry-cand-20261128-3",
+        "finding_key": "fk-754ea68ea523",
+        "project_root": "/home/leo/src/dark-factory",
+        "ticket": "tkt_0RXHK5TS8H4SR102455RJQD0PC",
+        "task_id": 12148,
+        "task_status": "done",
+        "outcome": "settled",
+        "detail": "fixed",
+        "disposition": "fixed:d9c692d93d5927c4ab741b543508db81f6c66125"
+      },
+      {
+        "entry_id": "entry-cand-20261110-3",
+        "finding_key": "fk-d3c1fe2ee2c0",
+        "project_root": "/home/leo/src/dark-factory",
+        "ticket": "tkt_0RXQQS2RVPHZASQ72N1GXB9MQF",
+        "task_id": 12664,
+        "task_status": "done",
+        "outcome": "settled",
+        "detail": "fixed",
+        "disposition": "fixed:d9c692d93d5927c4ab741b543508db81f6c66125"
+      },
+      {
+        "entry_id": "entry-cand-20261203-1",
+        "finding_key": "fk-8b6a0dabc09c",
+        "project_root": "/home/leo/src/dark-factory",
+        "ticket": "tkt_0RXQQS31QA3HT3JTB21HR32P94",
+        "task_id": 12665,
+        "task_status": "done",
+        "outcome": "settled",
+        "detail": "fixed",
+        "disposition": "fixed:d9c692d93d5927c4ab741b543508db81f6c66125"
+      },
+      {
+        "entry_id": "entry-cand-20261202-3",
+        "finding_key": "fk-1e0484acaeaf",
+        "project_root": "/home/leo/src/dark-factory",
+        "ticket": "tkt_0RXQQS39A789Q1H5GQF3WHEJN1",
+        "task_id": 12666,
+        "task_status": "done",
+        "outcome": "outranked",
+        "detail": 13524,
+        "disposition": "open"
+      },
+      {
+        "entry_id": "entry-cand-20261202-3",
+        "finding_key": "fk-1e0484acaeaf",
+        "project_root": "/home/leo/src/dark-factory",
+        "ticket": "tkt_0RXZ3N0K0STYZWQN2SFP4Y2BG2",
+        "task_id": 13524,
+        "task_status": "done",
+        "outcome": "answered",
+        "detail": "re-filing tkt_0RY57PQF3EJXN7VFF4K9X2YJWJ from run census-dark_factory-20261215 combined into this task by the curator; not re-filed while this task decides the entry",
+        "disposition": "open"
+      },
+      {
+        "entry_id": "entry-cand-20261130-3",
+        "finding_key": "fk-5c8de9e8dd40",
+        "project_root": "/home/leo/src/dark-factory",
+        "ticket": null,
+        "task_id": 12257,
+        "task_status": "pending",
+        "outcome": "live",
+        "detail": null,
+        "disposition": "filed:12257"
+      },
+      {
+        "entry_id": "entry-cand-20261118-6",
+        "finding_key": "fk-924b3184f5e3",
+        "project_root": "/home/leo/src/dark-factory",
+        "ticket": "tkt_0RXZ3MRRATKSWGCCHMAWYBMKKQ",
+        "task_id": 13520,
+        "task_status": "done",
+        "outcome": "answered",
+        "detail": "re-filing tkt_0RY57PQTD56ZQDW5A43M64212D from run census-dark_factory-20261215 combined into this task by the curator; not re-filed while this task decides the entry",
+        "disposition": "open"
+      },
+      {
+        "entry_id": "entry-cand-20261118-7",
+        "finding_key": "fk-9c36e1e93a30",
+        "project_root": "/home/leo/src/dark-factory",
+        "ticket": "tkt_0RXZ3MWS2R0E9TZ2AF7SP84HHE",
+        "task_id": 13521,
+        "task_status": "done",
+        "outcome": "outranked",
+        "detail": 14690,
+        "disposition": "open"
+      },
+      {
+        "entry_id": "entry-cand-20261118-7",
+        "finding_key": "fk-9c36e1e93a30",
+        "project_root": "/home/leo/src/dark-factory",
+        "ticket": "tkt_0RYBD5N2FRD34V2Z10PDD3V407",
+        "task_id": 14690,
+        "task_status": "done",
+        "outcome": "answered",
+        "detail": "re-filing tkt_0RYHJEKRQCXS32KZD3AYVRQXDN from run census-dark_factory-20261225 combined into this task by the curator; not re-filed while this task decides the entry",
+        "disposition": "open"
+      },
+      {
+        "entry_id": "entry-cand-20261120-2",
+        "finding_key": "fk-77ff6c03f960",
+        "project_root": "/home/leo/src/dark-factory",
+        "ticket": "tkt_0RXZ3MZQQN82MT4EZV2YEPQK81",
+        "task_id": 13521,
+        "task_status": "done",
+        "outcome": "outranked",
+        "detail": 14690,
+        "disposition": "open"
+      },
+      {
+        "entry_id": "entry-cand-20261120-2",
+        "finding_key": "fk-77ff6c03f960",
+        "project_root": "/home/leo/src/dark-factory",
+        "ticket": "tkt_0RYBD5RM8YWD929BSJNY11KFK7",
+        "task_id": 14690,
+        "task_status": "done",
+        "outcome": "answered",
+        "detail": "re-filing tkt_0RYHJEPM2M5GMEB2VXMFT3C4CN from run census-dark_factory-20261225 combined into this task by the curator; not re-filed while this task decides the entry",
+        "disposition": "open"
+      },
+      {
+        "entry_id": "entry-cand-20261110-4",
+        "finding_key": "fk-0f5f8c88a148",
+        "project_root": "/home/leo/src/dark-factory",
+        "ticket": "tkt_0RY57PQ2XZN32P49QA6RYDC3HQ",
+        "task_id": 14067,
+        "task_status": "done",
+        "outcome": "settled",
+        "detail": "fixed",
+        "disposition": "fixed:6de732bb2d3721fb7dc13c30a6cd074982dcf535"
+      },
+      {
+        "entry_id": "entry-cand-20261209-6",
+        "finding_key": "fk-69c51ef1187a",
+        "project_root": "/home/leo/src/dark-factory",
+        "ticket": "tkt_0RXZ3N01T6F1V0NE1WV3WAKQFM",
+        "task_id": 13522,
+        "task_status": "done",
+        "outcome": "settled",
+        "detail": "fixed",
+        "disposition": "fixed:14382f460bb00d9eb323bb9f5e746d101b2095bb"
+      },
+      {
+        "entry_id": "entry-cand-20261206-6",
+        "finding_key": "fk-dae2a050b5d3",
+        "project_root": "/home/leo/src/dark-factory",
+        "ticket": null,
+        "task_id": 9721,
+        "task_status": "pending",
+        "outcome": "live",
+        "detail": null,
+        "disposition": "filed:9721"
+      },
+      {
+        "entry_id": "entry-cand-20261214-4",
+        "finding_key": "fk-a1fdb3bf95d4",
+        "project_root": "/home/leo/src/dark-factory",
+        "ticket": "tkt_0RY57PPRH39PH34CT7V0XP34R2",
+        "task_id": 14066,
+        "task_status": "done",
+        "outcome": "settled",
+        "detail": "fixed",
+        "disposition": "fixed:6de732bb2d3721fb7dc13c30a6cd074982dcf535"
+      },
+      {
+        "entry_id": "entry-cand-20261217-3",
+        "finding_key": "fk-12e74a11354f",
+        "project_root": "/home/leo/src/dark-factory",
+        "ticket": "tkt_0RYBD5H2VGV5J95NDSX2236PQK",
+        "task_id": 14689,
+        "task_status": "done",
+        "outcome": "settled",
+        "detail": "fixed",
+        "disposition": "fixed:edb2ef89326a07864b30d7d443646a052b8788bc"
+      },
+      {
+        "entry_id": "entry-cand-20261214-6",
+        "finding_key": "fk-ba332d964ae9",
+        "project_root": "/home/leo/src/dark-factory",
+        "ticket": "tkt_0RYHJEF72DXZP5JVAPE4XWGSNN",
+        "task_id": 15386,
+        "task_status": "done",
+        "outcome": "gone",
+        "detail": "dadd3b54fc0e951c5db14f97b7e9ba7d2074119a",
+        "disposition": "fixed:dadd3b54fc0e951c5db14f97b7e9ba7d2074119a"
+      },
+      {
+        "entry_id": "entry-cand-20261224-1",
+        "finding_key": "fk-c5b02953d4f1",
+        "project_root": "/home/leo/src/dark-factory",
+        "ticket": "tkt_0RYHJEFHH9X5D4SEWKW5ZZTAQA",
+        "task_id": 15387,
+        "task_status": "done",
+        "outcome": "gone",
+        "detail": "dadd3b54fc0e951c5db14f97b7e9ba7d2074119a",
+        "disposition": "fixed:dadd3b54fc0e951c5db14f97b7e9ba7d2074119a"
+      },
+      {
+        "entry_id": "entry-cand-20261223-2",
+        "finding_key": "fk-20b67e8d1dc2",
+        "project_root": "/home/leo/src/dark-factory",
+        "ticket": "tkt_0RYHJEFSS7A1W7C28ZZ0S2345M",
+        "task_id": 15388,
+        "task_status": "done",
+        "outcome": "gone",
+        "detail": "dadd3b54fc0e951c5db14f97b7e9ba7d2074119a",
+        "disposition": "fixed:dadd3b54fc0e951c5db14f97b7e9ba7d2074119a"
+      }
+    ],
+    "reverify": {
+      "due": 3,
+      "offered": 3,
+      "gone": 3,
+      "present": 0,
+      "inconclusive": 0,
+      "deferred": 0
+    },
+    "changes": [
+      {
+        "entry_id": "entry-cand-20261214-6",
+        "from_status": "open",
+        "to_status": "fixed",
+        "accepted_by": null,
+        "fixed_at_sha": "dadd3b54fc0e951c5db14f97b7e9ba7d2074119a"
+      },
+      {
+        "entry_id": "entry-cand-20261224-1",
+        "from_status": "open",
+        "to_status": "fixed",
+        "accepted_by": null,
+        "fixed_at_sha": "dadd3b54fc0e951c5db14f97b7e9ba7d2074119a"
+      },
+      {
+        "entry_id": "entry-cand-20261223-2",
+        "from_status": "open",
+        "to_status": "fixed",
+        "accepted_by": null,
+        "fixed_at_sha": "dadd3b54fc0e951c5db14f97b7e9ba7d2074119a"
+      }
+    ],
+    "refiled": []
+  },
+  "screened": {
+    "counts": {
+      "title": 0,
+      "session": 0,
+      "key": 0,
+      "cross_instrument": 0
+    },
+    "inputs": {
+      "consumed": [
+        "review-dark_factory-20261009",
+        "hotspot-survey-dark_factory-20261009",
+        "review-all-dark_factory-20261008"
+      ],
+      "note": null
+    },
+    "screened": [],
+    "surfaced": [],
+    "attached": [],
+    "re_observed": []
+  },
+  "adjudication": {
+    "model": "text-embedding-3-small",
+    "thresholds": {
+      "attach_min_similarity": 0.9,
+      "cluster_min_similarity": 0.85
+    },
+    "max_clusters_per_run": 10,
+    "skipped": null,
+    "embedding": {
+      "requests": 1,
+      "embedded": 12,
+      "cached": 1125,
+      "pruned": 11
+    },
+    "queue_depth": {
+      "candidates": 1020,
+      "clusters": 1019
+    },
+    "processed": [
+      {
+        "representative": "cand-20261226-1",
+        "title": "Task-to-branch ref mapping double-prefixes slash-named tasks, so merge resolves no ref and falls back to worktree HEAD",
+        "members": [
+          "cand-20261220-1",
+          "cand-20261226-1"
+        ],
+        "sessions": 2,
+        "outcome": "rejected"
+      },
+      {
+        "representative": "cand-20261229-3",
+        "title": "Suggestion text emits a nonexistent source path with a repo-name prefix that an agent following it cannot resolve",
+        "members": [
+          "cand-20261229-3"
+        ],
+        "sessions": 1,
+        "outcome": "rejected"
+      },
+      {
+        "representative": "cand-20261229-2",
+        "title": "Recon agent invokes a complexity tool absent from project dependencies, and the sandbox denies the uvx fallback",
+        "members": [
+          "cand-20261229-2"
+        ],
+        "sessions": 1,
+        "outcome": "rejected"
+      },
+      {
+        "representative": "cand-20261229-1",
+        "title": "Standalone probe script cannot import test-fleet helpers because their wiring lives in tests/conftest.py, so only a throwaway pytest file works",
+        "members": [
+          "cand-20261229-1"
+        ],
+        "sessions": 1,
+        "outcome": "verified"
+      },
+      {
+        "representative": "cand-20261225-2",
+        "title": "Revised memory record leaves a superseded, contradicting correction in place because no removal or supersede primitive is available",
+        "members": [
+          "cand-20261225-2"
+        ],
+        "sessions": 1,
+        "outcome": "rejected"
+      },
+      {
+        "representative": "cand-20261225-1",
+        "title": "Task-worktree agent's detached `git worktree add` fails under sandbox permissions because the worktree admin dir lives in the main repo's .git",
+        "members": [
+          "cand-20261225-1"
+        ],
+        "sessions": 1,
+        "outcome": "verified"
+      },
+      {
+        "representative": "cand-20261222-3",
+        "title": "Unblock skill's metadata-restore step rests on stale merge semantics and doubles dry_run_proposals on re-apply",
+        "members": [
+          "cand-20261222-3"
+        ],
+        "sessions": 1,
+        "outcome": "verified"
+      },
+      {
+        "representative": "cand-20261222-2",
+        "title": "Ad-hoc analysis scripts run under system python3 instead of the project venv, failing on missing numpy before the agent switches interpreters",
+        "members": [
+          "cand-20261222-2"
+        ],
+        "sessions": 1,
+        "outcome": "rejected"
+      },
+      {
+        "representative": "cand-20261222-1",
+        "title": "Orchestrated agent repeatedly re-reads and tails background suite output files instead of blocking on completion",
+        "members": [
+          "cand-20261222-1"
+        ],
+        "sessions": 1,
+        "outcome": "verified"
+      },
+      {
+        "representative": "cand-20261218-2",
+        "title": "Antigravity read_file denies skill paths injected via symlink chains that resolve into a protected repo path",
+        "members": [
+          "cand-20261218-2"
+        ],
+        "sessions": 1,
+        "outcome": "rejected"
+      }
+    ],
+    "attached": [],
+    "inconclusive": null,
+    "mass_rejection": null
+  },
+  "dry_run": null,
+  "withheld": [],
+  "sighting_fit": [],
+  "findings": [
+    {
+      "id": "entry-cand-20261229-1",
+      "key": "fk-cbcbf7dffbaf",
+      "area": "dashboard",
+      "sub_area": null,
+      "anchor": "dashboard/tests/_payload_fleet.py::open_fleet_client",
+      "tags": [
+        "h7",
+        "h13",
+        "tests",
+        "kind:confusion"
+      ],
+      "severity": "low",
+      "evidence_source": [
+        "agent-transcripts",
+        "present-tree"
+      ],
+      "statement": "The payload-fleet helpers (_payload_fleet_seed and the CacheRegistry install) are only initialised when pytest loads dashboard/tests/conftest.py. A standalone script that imports them gets ModuleNotFoundError and then a runtime 'no CacheRegistry is installed' error. Nothing in the code or docs says the helpers need conftest loaded, so the agent has to discover a workaround by trial: write a throwaway test file inside dashboard/tests. Verifier: Confirmed in narrowed form. dashboard/tests/_payload_fleet.py imports its sibling helpers by bare name, and dashboard/tests/conftest.py is what puts that directory on sys.path. open_fleet_client calls _clear_caches(), and so forget_served_reads(), before entering the TestClient whose lifespan would install a CacheRegistry. It therefore relies on a registry already being installed, which under pytest comes from conftest's _session_cache_registry fixture, and neither its docstring nor the module docstring says so. Two parts of the claim are overstated: conftest's fixture docstring does say forget_served_reads callers need a registry, and the caches() LookupError names the install_caches(CacheRegistry.build()) call to make. A throwaway pytest file is also not shown to be the only workaround, though I did not run a standalone script.",
+      "proposal": "Have open_fleet_client call install_caches(CacheRegistry.build()) before its first _clear_caches(), and state in the module docstring that use outside pytest needs dashboard/tests on sys.path.",
+      "verdict": "confirmed",
+      "disposition": "filed:10050",
+      "first_seen": "census-dark_factory-20261230",
+      "last_seen": [
+        "census-dark_factory-20261230"
+      ],
+      "supersedes": []
+    },
+    {
+      "id": "entry-cand-20261225-1",
+      "key": "fk-8c1d00755fcc",
+      "area": "orchestrator",
+      "sub_area": null,
+      "anchor": "orchestrator/src/orchestrator/agents/roles.py::_SCOPE_BOUNDARY_FACTS",
+      "tags": [
+        "h10",
+        "kind:confusion"
+      ],
+      "severity": "low",
+      "evidence_source": [
+        "agent-transcripts",
+        "present-tree"
+      ],
+      "statement": "A reproduction attempt inside a task worktree tried to create a nested detached worktree. Git writes its admin directory under the main repository's .git, which the sandbox does not permit, so the command fails with Permission denied. The agent is not told that worktree creation is unavailable from inside a task worktree and has no documented alternative for reproducing against a clean HEAD. Verifier: In the current tree, `write_set.py` grants a sandboxed task worktree only its own `.git/worktrees/<name>/` admin dir (plus objects and task refs and logs; the docs-only exception widens this to the whole main `.git`), so an ordinary task's `git worktree add` cannot create a new admin entry. `_SCOPE_BOUNDARY_FACTS` says writes outside the worktree fail but does not mention worktree creation or a way to get a clean HEAD copy, and I found none in the agent guidance I searched. `DELETED_CWD_GUIDANCE` even cites a 'throwaway `git worktree add`' as an ordinary scratch directory. I did not reproduce the failure or establish which role hit it.",
+      "proposal": "In `DELETED_CWD_GUIDANCE`, which reaches every Bash-capable role through the shared preamble, replace the 'throwaway `git worktree add`' example and state that a sandboxed task agent cannot add a worktree and should get a clean HEAD copy with `git clone --shared` or `git archive` into a `mktemp -d` directory.",
+      "verdict": "confirmed",
+      "disposition": "filed:15605",
+      "first_seen": "census-dark_factory-20261230",
+      "last_seen": [
+        "census-dark_factory-20261230"
+      ],
+      "supersedes": []
+    },
+    {
+      "id": "entry-cand-20261222-3",
+      "key": "fk-3b11f201a37c",
+      "area": "repo",
+      "sub_area": null,
+      "anchor": "skills/unblock-low-risk/SKILL.md",
+      "tags": [
+        "h11",
+        "kind:confusion"
+      ],
+      "severity": "medium",
+      "evidence_source": [
+        "agent-transcripts",
+        "present-tree"
+      ],
+      "statement": "The unblock skill documents the 'additive' restore as merging into existing metadata and relies on an older claim that set_task_status drops metadata keys. Additive merge concatenates lists of dicts with no dedup, so following the step duplicates entries. Verifier: The text is in `skills/unblock-low-risk/SKILL.md` (not `skills/unblock`): step b and a closing Constraints bullet say `set_task_status` drops `dry_run_proposals`, `memory_hints` and `files`, and tell the agent to re-send them with `metadata_mode='additive'`. In `sqlite_task_backend.py`, `set_task_status` writes metadata only to add a `pending_since` stamp, and `set_status_and_stamp_audit` uses a shallow merge that keeps sibling keys. `_merge_values` falls back to plain concatenation when list items are unhashable, so re-sending the dict entries of `dry_run_proposals` duplicates them.",
+      "proposal": "Delete the 'Restore metadata' step b and the matching Constraints bullet about restoring metadata after `set_task_status` (relettering the later sub-steps and any references to them), since status writes preserve those keys.",
+      "verdict": "confirmed",
+      "disposition": "filed:14943",
+      "first_seen": "census-dark_factory-20261230",
+      "last_seen": [
+        "census-dark_factory-20261230"
+      ],
+      "supersedes": []
+    },
+    {
+      "id": "entry-cand-20261222-1",
+      "key": "fk-f526ac04ddf6",
+      "area": "orchestrator",
+      "sub_area": null,
+      "anchor": "orchestrator/src/orchestrator/agents/harness_guidance.py::WAIT_PATTERN_GUIDANCE",
+      "tags": [
+        "h10",
+        "kind:confusion"
+      ],
+      "severity": "medium",
+      "evidence_source": [
+        "agent-transcripts",
+        "present-tree"
+      ],
+      "statement": "A session with no user turns polls background test-run output through repeated Read and tail calls (one output file read 10 times, step-log tails repeated 4 to 6 times), spending context-window budget on near-identical progress checks rather than a single blocking wait for completion. Verifier: The archived transcript for session 145e4d95 (task 6760) shows 10 Reads of bq1j5z41r.output, and the results checked at 02:17:30, 02:17:36 and 02:17:42 each said the file was empty, so the agent re-read an unchanged file seconds apart. The current WAIT_PATTERN_GUIDANCE tells agents to collect a background command by reading its output file until the exit trailer appears, and BACKGROUND_TASK_WARNING forbids ending the turn first. It also forbids foreground sleep, foreground until-loops and reading an unchanged file as a delay. The only foreground wait it offers is a pid-based last resort, so it names no ordinary blocking way to wait between reads.",
+      "proposal": "Give WAIT_PATTERN_GUIDANCE one measured, bounded blocking wait to use between reads of a still-running background command (sized under the session idle watchdog and the sleep guard), and reconcile 'keep reading until you have the trailer' with the ban on re-reading an unchanged file.",
+      "verdict": "confirmed",
+      "disposition": "open",
+      "first_seen": "census-dark_factory-20261230",
+      "last_seen": [
+        "census-dark_factory-20261230"
+      ],
+      "supersedes": []
+    },
+    {
+      "id": "cand-20261226-1",
+      "key": "fk-b56a465eda7d",
+      "area": "shared",
+      "sub_area": null,
+      "anchor": "shared/src/shared/branch_names.py::resolve_queued_ref",
+      "tags": [
+        "h11",
+        "kind:confusion"
+      ],
+      "severity": "low",
+      "evidence_source": [
+        "agent-transcripts"
+      ],
+      "statement": "Ref construction prepends 'task/' to a name that already carries the namespace (e.g. 'docs/x' becomes 'task/docs/x'), so the ref does not exist. merge_to_main then falls back to the worktree HEAD and writes the merge subject for 'task/task/docs/x'. The intake already_merged fast path and snapshot_tip also miss, so the wrong ref is used silently. Verifier: The current tree does not show the claimed behaviour for a live slash-named branch. `shared/src/shared/branch_names.py::queued_branch_ref_candidates` probes `task/docs/x` and then `docs/x` as-is, and `canonical_queued_branch_name` never prepends an existing prefix again. `GitOps._resolve_merge_branch_names` (used by `merge_to_main`) and `resolve_queued_branch_ref` use that probe, so both the merge source and the subject name `docs/x`. The merge_request intake in `escalation/src/escalation/server.py` resolves the name through `resolve_queued_branch` before reading the tip, and its comment names the `docs/x` case. `orchestrator/tests/test_merge_queue.py` has a case requiring the subject to name the real branch rather than `task/task/docs/...`. The one remaining edge is that a slash-named ref which no longer exists falls back to the canonical `task/docs/x`; this is not the reported silent miss of a live ref, and it does not produce `task/task/docs/x`.",
+      "proposal": null,
+      "verdict": "refuted",
+      "disposition": "refuted",
+      "first_seen": "census-dark_factory-20261230",
+      "last_seen": [
+        "census-dark_factory-20261230"
+      ],
+      "supersedes": []
+    },
+    {
+      "id": "cand-20261229-3",
+      "key": "fk-6b9f4569b37a",
+      "area": "repo",
+      "sub_area": null,
+      "anchor": "slug:cross-project-comment-path-shorthand",
+      "tags": [
+        "comments",
+        "kind:confusion"
+      ],
+      "severity": "low",
+      "evidence_source": [
+        "agent-transcripts"
+      ],
+      "statement": "A suggestion or pointer generator writes a file path that does not exist in the repo (a 'dark-factory' prefix in front of the package path), and nothing checks the path against the tree before the text reaches the reader. Verifier: No suggestion or pointer generator in this tree emits the path. The flagged recon session (e29ba8c3) shows a review suggestion about pump_web_ui quoting a hand-written comment at /home/leo/src/pump-web-ui/backend/tests/test_npm_cache_sandbox_safe.py:100, which reads \"dark-factory orchestrator/agents/roles.py\". The text reporting that the path does not exist was catching the error, not producing it, and it gave the correct location, orchestrator/src/orchestrator/agents/roles.py, which exists here. A search of this tree's .py, .md, .j2 and .sh files for that prefix form found no generator writing this roles.py path. The faulty comment lives in another project, outside this tree.",
+      "proposal": null,
+      "verdict": "refuted",
+      "disposition": "refuted",
+      "first_seen": "census-dark_factory-20261230",
+      "last_seen": [
+        "census-dark_factory-20261230"
+      ],
+      "supersedes": []
+    },
+    {
+      "id": "cand-20261229-2",
+      "key": "fk-2e3236f44c45",
+      "area": "orchestrator",
+      "sub_area": null,
+      "anchor": "orchestrator/pyproject.toml",
+      "tags": [
+        "h11",
+        "kind:confusion"
+      ],
+      "severity": "low",
+      "evidence_source": [
+        "agent-transcripts"
+      ],
+      "statement": "The agent ran `complexipy` against a file, but the tool is not declared in pyproject.toml's dependencies or dev group, so the call failed with command-not-found. The retry path `uvx complexipy` was refused by the sandbox, which denied the temp-file write under the uv tools directory. No documented route exists for recon agents to run undeclared analysis tools, so they guess and fail. Verifier: The central premise is false for the current tree: `complexipy>=6.2,<7` is declared in orchestrator/pyproject.toml's `[dependency-groups] dev`, and `.venv/bin/complexipy` exists in the main checkout. The root pyproject.toml does not name it, but the orchestrator workspace member does. A route is also documented: skills/review-all/SKILL.md says to run `uv sync --all-packages`, .claude/skills/review-all/project.md says it is in the workspace venv, and CLAUDE.md says dispatched shells lack the venv's bin on PATH, so the checkout's `.venv` must be named explicitly. The sandbox refusing `uvx` is runtime behaviour that these reads cannot confirm as a fact about the tree.",
+      "proposal": null,
+      "verdict": "refuted",
+      "disposition": "refuted",
+      "first_seen": "census-dark_factory-20261230",
+      "last_seen": [
+        "census-dark_factory-20261230"
+      ],
+      "supersedes": []
+    },
+    {
+      "id": "cand-20261225-2",
+      "key": "fk-5e79bb48f503",
+      "area": "fused-memory",
+      "sub_area": null,
+      "anchor": "fused-memory/src/fused_memory/server/agent_tool_descriptions.py::ADD_MEMORY_DESCRIPTION",
+      "tags": [
+        "h11",
+        "kind:confusion"
+      ],
+      "severity": "low",
+      "evidence_source": [
+        "agent-transcripts"
+      ],
+      "statement": "The agent re-recorded corrected premises, but the earlier wording stayed alongside the revision. The agent had no tool to delete or supersede the stale record, so a future reader can find a claim that the current plan contradicts. Verifier: The claim that no supersede primitive is available is refuted by the current tree: `add_memory` with `metadata={'supersedes': [<id>]}` stores the correction standalone and marks each replaced record `x_superseded_by`, and the served tool description teaches this under 'Corrections' (fused-memory/src/fused_memory/server/agent_tool_descriptions.py::ADD_MEMORY_DESCRIPTION; implemented in services/supersession_mark.py::mark_superseded). Narrower limits remain: dispatched roles' `_MEMORY_TOOLS` grant no delete or update tool, and the mark needs the new write to land exactly one Mem0 id, so a graph-only write marks nothing. The sighting does not say which store or role was involved, so it cannot be shown that either limit applied.",
+      "proposal": null,
+      "verdict": "refuted",
+      "disposition": "refuted",
+      "first_seen": "census-dark_factory-20261230",
+      "last_seen": [
+        "census-dark_factory-20261230"
+      ],
+      "supersedes": []
+    },
+    {
+      "id": "cand-20261222-2",
+      "key": "fk-eefaca92ebd4",
+      "area": "repo",
+      "sub_area": null,
+      "anchor": "CLAUDE.md",
+      "tags": [
+        "kind:confusion"
+      ],
+      "severity": "low",
+      "evidence_source": [
+        "agent-transcripts"
+      ],
+      "statement": "The agent ran analysis scripts with bare python3 from a cache directory, outside the project's .venv. numpy was not importable there, so the script failed. Only after the failure did the agent switch to .venv/bin/python. Nothing in the working context told the agent which interpreter holds the project dependencies, so the wrong-interpreter attempt cost a turn and was resolved by trial and error. Verifier: The cluster's tree-level claim, that nothing in the working context says which interpreter holds the project dependencies, is contradicted by CLAUDE.md \u00a7\"Locating installed code\". It says the workspace has one root `.venv` per tree at `<project_root>/.venv`, that in a dispatched agent's shell a bare `python` is the system interpreter, and that the checkout's own `.venv/bin/python` should be named instead. It also warns that an interactive session's inherited environment varies. The session transcript does show `python3` run after `cd ~/.cache/df-13884-week-read-2026-12-22` ending in `No module named 'numpy'`, followed by `.venv/bin/python` runs. That is one agent's choice of interpreter despite the guidance, not a gap observable in the current tree.",
+      "proposal": null,
+      "verdict": "refuted",
+      "disposition": "refuted",
+      "first_seen": "census-dark_factory-20261230",
+      "last_seen": [
+        "census-dark_factory-20261230"
+      ],
+      "supersedes": []
+    },
+    {
+      "id": "cand-20261218-2",
+      "key": "fk-6ba06c2bcfd9",
+      "area": "repo",
+      "sub_area": null,
+      "anchor": "scripts/setup-host.sh",
+      "tags": [
+        "kind:confusion"
+      ],
+      "severity": "low",
+      "evidence_source": [
+        "agent-transcripts"
+      ],
+      "statement": "Skills listed in the Antigravity <skills> prompt point at T3 config-dir paths that are symlinks (config/skills -> ~/.gemini/config/skills -> ~/.claude/skills). The read_file permission check appears to evaluate the resolved target, which falls under the repo's hardcoded system-protection boundary, so the agent can discover a skill but cannot read it. Successful reads of other paths in the same session show the denial is path-specific, not a blanket read failure. Verifier: The tree now guards against this: `scripts/setup-host.sh` \u00a78 removes a `~/.gemini/config/skills` link that resolves to `~/.claude/skills` and writes a `skills.json` manifest instead. `SETUP.md` \u00a78 documents the read_file denial and the step for T3 profile config dirs, and `tests/scripts/test_setup_host_skill_symlinks.py` has tests for the manifest and link handling. On this host, neither `~/.gemini/config` nor the one T3 Antigravity profile config dir listed shows a `skills` entry, and both hold a `skills.json`. The cluster also misattributes the rule to a repo protection boundary: `SETUP.md` says Antigravity refuses reads inside its own config dir, following symlinks.",
+      "proposal": null,
+      "verdict": "refuted",
+      "disposition": "refuted",
+      "first_seen": "census-dark_factory-20261230",
+      "last_seen": [
+        "census-dark_factory-20261230"
+      ],
+      "supersedes": []
+    },
+    {
+      "id": "entry-cand-20261118-6",
+      "key": "fk-924b3184f5e3",
+      "area": "shared",
+      "sub_area": null,
+      "anchor": "scripts/legibility/detectors.py::DF_GUARD_PATTERNS",
+      "tags": [
+        "h12",
+        "h10",
+        "h1",
+        "kind:confusion"
+      ],
+      "severity": "medium",
+      "evidence_source": [
+        "agent-transcripts"
+      ],
+      "statement": "The signal scorer keyed on the substring 'blocked:' and matched an added test-helper line (`def _reasons(mark_blocked: AsyncMock)`), where it is an identifier plus a type annotation. It was recorded as a df_guard and given a score of 3.0, although no guard fired. Later triage reads this as evidence of a refused call and has to re-read the raw transcript to find out otherwise.",
+      "proposal": null,
+      "verdict": "unverified",
+      "disposition": "open",
+      "first_seen": "census-dark_factory-20261210",
+      "last_seen": [
+        "census-dark_factory-20261210",
+        "census-dark_factory-20261225",
+        "census-dark_factory-20261230"
+      ],
+      "supersedes": []
+    },
+    {
+      "id": "entry-cand-20261110-4",
+      "key": "fk-0f5f8c88a148",
+      "area": "shared",
+      "sub_area": null,
+      "anchor": "shared/src/shared/capability_manifest.py::DeliveredCheck",
+      "tags": [
+        "h1",
+        "h12",
+        "kind:confusion"
+      ],
+      "severity": "low",
+      "evidence_source": [
+        "agent-transcripts"
+      ],
+      "statement": "The agent writes throwaway scripts against pydantic models and loaded JSON without first inspecting their fields. It reads `.name` on `DeliveredCheck` and slices a dict as if it were a list. Each guess costs a failed run and a retry, and no schema lookup is offered. This matches the pattern of entry-cand-20261008-5 and entry-cand-20260912-25, applied to a different structure.",
+      "proposal": null,
+      "verdict": "unverified",
+      "disposition": "fixed:6de732bb2d3721fb7dc13c30a6cd074982dcf535",
+      "first_seen": "census-dark_factory-20261210",
+      "last_seen": [
+        "census-dark_factory-20261210",
+        "census-dark_factory-20261220",
+        "census-dark_factory-20261225",
+        "census-dark_factory-20261230"
+      ],
+      "supersedes": []
+    },
+    {
+      "id": "entry-cand-20261206-5",
+      "key": "fk-96c0ff94a356",
+      "area": "shared",
+      "sub_area": null,
+      "anchor": "scripts/legibility/detectors.py::NOT_FOUND_PATTERNS",
+      "tags": [
+        "h12",
+        "h10",
+        "kind:confusion"
+      ],
+      "severity": "low",
+      "evidence_source": [
+        "agent-transcripts"
+      ],
+      "statement": "The digest's not_found extractor matches the phrase 'command not found' inside a tool result that is prose quoting a doc line about exit code 127, so the signal counts a non-failure as a real command failure.",
+      "proposal": null,
+      "verdict": "unverified",
+      "disposition": "open",
+      "first_seen": "census-dark_factory-20261210",
+      "last_seen": [
+        "census-dark_factory-20261210",
+        "census-dark_factory-20261215",
+        "census-dark_factory-20261220",
+        "census-dark_factory-20261225",
+        "census-dark_factory-20261230"
+      ],
+      "supersedes": []
+    },
+    {
+      "id": "entry-cand-20261214-4",
+      "key": "fk-a1fdb3bf95d4",
+      "area": "orchestrator",
+      "sub_area": null,
+      "anchor": "orchestrator/src/orchestrator/offline_lane_confirm.py::confirm",
+      "tags": [
+        "h1",
+        "h12",
+        "h3",
+        "kind:confusion"
+      ],
+      "severity": "low",
+      "evidence_source": [
+        "agent-transcripts"
+      ],
+      "statement": "When a qdrant-integration pass exits rc=4 from a ModuleNotFoundError in fused-memory's conftest, the detector files it as unconfirmable/detect_red_named_no_test. The environment-level import failure is hidden behind a test-level category, so the next agent has to open detect.log to learn the real cause.",
+      "proposal": null,
+      "verdict": "unverified",
+      "disposition": "fixed:6de732bb2d3721fb7dc13c30a6cd074982dcf535",
+      "first_seen": "census-dark_factory-20261215",
+      "last_seen": [
+        "census-dark_factory-20261215",
+        "census-dark_factory-20261230"
+      ],
+      "supersedes": []
+    }
+  ],
+  "area_map": {
+    "briefing": "review/briefing.yaml",
+    "areas": [
+      "dashboard",
+      "escalation",
+      "fused-memory",
+      "orchestrator",
+      "repo",
+      "sampler",
+      "shared"
+    ],
+    "overlay": ".claude/skills/review-all/project.md",
+    "rules": [
+      [
+        "scripts/legibility/**",
+        "shared"
+      ],
+      [
+        "scripts/**",
+        "repo"
+      ]
+    ],
+    "notes": []
+  },
+  "cost_note": "invoke calls: sonnet miner=40, sonnet verify=13, fable synthesis=1, haiku headroom-probe=3"
+}

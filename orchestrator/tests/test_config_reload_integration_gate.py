@@ -546,8 +546,8 @@ class TestS9OfflineLaneThreadsIdentity:
 # ---------------------------------------------------------------------------
 # The private verify-host roster file (task 11734, PRD
 # verify-host-roster-and-rented-trial-prd.md §6.3) is read by load_config, so
-# a reload re-reads it: an edit is restart-tier and a malformed file fails
-# closed.
+# a reload re-reads it: an edit is planned host by host (task 11735) and a
+# malformed file fails closed.
 # ---------------------------------------------------------------------------
 
 
@@ -565,9 +565,10 @@ def _roster_for(project_id: str) -> str:
 
 class TestRosterFileAtReload:
     @pytest.mark.asyncio
-    async def test_a_roster_edit_at_reload_is_restart_required(
+    async def test_a_host_added_without_a_deployed_sha_is_restart_required(
         self, tmp_path: Path, monkeypatch,
     ) -> None:
+        """Row 4 (task 11735): with no gate to push, a new host waits for a restart."""
         roster_path = tmp_path / 'roster.yaml'
         monkeypatch.setenv(ROSTER_FILE_ENV, str(roster_path))
         harness, _ = yaml_reload_harness(tmp_path, monkeypatch, _PINNED_DOC)
@@ -576,7 +577,11 @@ class TestRosterFileAtReload:
         report = await harness.reload_config()
 
         assert report['reloaded'] is True
-        assert 'verify_runners' in report['restart_required']
+        [row] = report['verify_hosts']
+        assert (row['name'], row['action'], row['disposition']) == (
+            'box-a', 'refused', 'restart_required',
+        )
+        assert 'verify_runners' not in report['restart_required']
         assert harness.config.verify_runners == []
 
     @pytest.mark.asyncio

@@ -38,7 +38,6 @@ from shared.merge_evidence import MergeEvidenceViolation, VerdictFacts
 from shared.merge_outcomes import OutcomeKind as OutcomeKind
 from shared.merge_state import MergeState
 
-from orchestrator.branch_stack import PreStackTip
 from orchestrator.config import package_defaults_config
 from orchestrator.critical_gate import critical_filing_gate
 from orchestrator.failing_test_owner import FailingTest
@@ -836,9 +835,6 @@ class MergeCancelRefusal(StrEnum):
     """The request is landing, or is a declared merge train whose CAS is in
     progress or whose outcome is decided; a cancel could abandon a merge that
     still lands."""
-    TRAIN_CANCEL_UNSUPPORTED = 'train_cancel_unsupported'
-    """The request is a coalesce train, or a single being stacked into one; see
-    ``worker.py::_train_cancel_refusal``."""
 
 
 @dataclass(frozen=True)
@@ -1042,14 +1038,11 @@ class MergeRequest:
     or a declared train, which its tip workflow awaits
     (``TaskWorkflow._maybe_enqueue_group_merge``, task 7309).
 
-    The coalescing pass absorbs only such singles: a coalesce train lands only
-    once every member is merge-deferred, and only a workflow parks a task
-    there. The default covers the MCP ``merge_request``, the stranded-branch
-    reaper and journal recovery, whose submitters never park. Not journaled: a
-    recovered request's workflow died with the process. The coalescing pass
-    reads it only on singles; a GroupMergeRequest is never a coalesce
-    candidate. ``MergeLane.cancel_request`` reports it, so the escalation
-    server files no second L1 for a cancel the awaiting workflow escalates."""
+    ``MergeLane.cancel_request`` reports it, so the escalation server files no
+    second L1 for a cancel the awaiting workflow escalates. The default covers
+    the MCP ``merge_request``, the stranded-branch reaper and journal recovery,
+    which no workflow awaits. Not journaled: a recovered request's workflow died
+    with the process."""
     submitted_by_settle: bool = field(default=False, kw_only=True)
     """True only on the first submission after the settle at merge entry
     (``orchestrator/src/orchestrator/queued_work_settle.py``): the task's own
@@ -1092,7 +1085,7 @@ class LaneMetadataWrite:
 class RelaneOutcome:
     """What an operator's ``merge_relane`` did to a waiting merge (task 5246).
 
-    ``relaned`` is True when the addressed request, or for a coalesced member
+    ``relaned`` is True when the addressed request, or for a train member
     the train carrying it (``via_train``), now belongs to ``lane``.
     ``request_id`` and ``from_lane`` name that queue entry, and ``task_ids``
     lists the tasks it carries: the request's own task, or every member of
@@ -1133,21 +1126,23 @@ class TrainCallbacks:
     """Scheduler-backed callbacks for a single train, built in the harness.
 
     Holds async callables captured over a live scheduler + train_id so
-    the merge worker (a pure git engine with no scheduler import) can flip
-    member tasks done after a train advance.  Built by
-    :func:`harness.build_train_callback_factory` and consumed by task γ when
-    it constructs :class:`GroupMergeRequest` inside SpeculativeMergeWorker.
+    the merge worker (a pure git engine with no scheduler import) can hand
+    back members no train will land.  Built by
+    :func:`harness.build_train_callback_factory` and consumed by
+    ``SpeculativeMergeWorker.redrive_abandoned_members``, which reads
+    ``status_check`` and ``redrive_member``.  A landed train's members are
+    stamped through :attr:`GroupMergeRequest.mark_member_done` instead.
     """
 
     status_check: Callable[[list[str]], Awaitable[dict[str, str]]]
     """Async callback: given member_task_ids, return {task_id: status}."""
 
     mark_member_done: Callable[[str, str], Awaitable[None]]
-    """Async callback: mark a single member task done with the merge SHA."""
+    """No production caller: see :func:`harness.build_train_callback_factory`."""
 
     redrive_member: Callable[[str, bool, str | None], Awaitable[None]] | None = None
-    """Async callback: re-drive an absorbed member that is still merge-deferred
-    after a coalesce-train derail.  Signature: (mid, found_on_main, sha) -> None.
+    """Async callback: hand back a member still parked merge-deferred that no
+    train will land.  Signature: (mid, found_on_main, sha) -> None.
     found_on_main=True → mark done with found_on_main provenance (double-landing
     guard); False → flip to pending so the scheduler re-dispatches a solo merge.
     None when the callback is not available (back-compat with existing callers
@@ -1157,14 +1152,6 @@ class TrainCallbacks:
 # Type alias for the factory that produces per-train callbacks.
 # Called with a train_id str; returns a TrainCallbacks for that train.
 TrainCallbackFactory = Callable[[str], TrainCallbacks]
-
-
-# Type alias for the injectable merge-ready predicate (δ/1720 confidence gate).
-# Called with a MergeRequest; returns an exclusion REASON string (truthy →
-# exclude from train) or None (eligible).  Returning the reason (not a bool)
-# lets the same value flow uniformly into the log line and the event
-# data['exclusions'] entry, for both built-in and injected predicates.
-MergeReadyPredicate = Callable[['MergeRequest'], 'str | None']
 
 
 @dataclass
@@ -1198,18 +1185,6 @@ class GroupMergeRequest(MergeRequest):
 
     mark_member_done: Callable[[str, str], Awaitable[None]]
     """Async callback: mark a single member task done with the merge SHA."""
-
-    redrive_member: Callable[[str, bool, str | None], Awaitable[None]] | None = field(
-        default=None, kw_only=True,
-    )
-    """Optional async callback: re-drive an absorbed member still merge-deferred
-    after a coalesce-train derail.  Signature: (mid, found_on_main, sha) -> None.
-    None when not wired (back-compat with existing test constructions)."""
-
-    member_pre_stack_tips: tuple[PreStackTip, ...] = field(default=(), kw_only=True)
-    """The tip each stacked member had before the coalescing pass stacked it,
-    so a train that does not land can hand its members back.  Empty on a
-    declared train, whose tip workflow re-fires it."""
 
 
 MergeOutcomeStatus: TypeAlias = Literal['done', 'conflict', 'blocked', 'already_merged', 'wip_halted', 'done_wip_recovery', 'wip_recovery_no_advance', 'unmerged_state', 'stash_failed', 'unknown_branch', 'superseded', 'error']
@@ -1246,8 +1221,7 @@ class MergeOutcome:
     called.  Lets callers distinguish a disk-guard short-circuit from an actual
     verification failure in log messages."""
     superseded_by: str | None = None
-    """The ``coalesce-*`` train id that absorbed this request, set by
-    ``worker.py::SpeculativeMergeWorker._maybe_coalesce_waiting_singles``."""
+    """The id of the successor that superseded this request."""
     dedupe_fingerprint: str = ''
     """Carries the preexisting-main-break dedupe fingerprint so the workflow
     can fold N concurrent failing merges into one parent escalation via
@@ -2497,7 +2471,7 @@ class VerifyInFlightKind(StrEnum):
 
     ``verify``: a dispatched verify (ordinary or speculative); ``gate_reverify``
     and ``finalizing``: the finalize head's re-verify and landing;
-    ``train``: a coalesce/declared train held by the merger, whose verify runs
+    ``train``: a declared train held by the merger, whose verify runs
     inline there; ``merging`` and ``dispatching``: any other item the lane
     holds mid-merge or mid-dispatch, about to start a verify.
     """
@@ -2558,17 +2532,20 @@ class VerifyInFlight:
         }
 
 
-# What benched a remote host: a RunnerUnavailable's kind, or 'power' for a
-# reached host whose battery is draining below the floor (task 9050), which is
-# never raised as a RunnerUnavailable.
-BenchKind = RunnerUnavailableKind | Literal['power']
+# What benched a remote host: a RunnerUnavailable's kind, 'power' for a
+# reached host whose battery is draining below the floor (task 9050), or
+# 'admission' for a host a config reload has just admitted (task 11735).
+# Neither of the last two is ever raised as a RunnerUnavailable.
+BenchKind = RunnerUnavailableKind | Literal['power', 'admission']
 
 # How a benched remote host is held and re-probed (design D6): 'ru' hosts are
 # unreachable and come back when ``ssh true`` answers; 'skew' hosts were reached
 # but could not run the dispatcher's gate, and come back when ensure-gate passes;
 # 'power' hosts come back once their battery recharges (task 9050).
 # 'disk' hosts were below their disk floor and come back when `host-disk` reads it (task 7038).
-QuarantineClass = Literal['ru', 'skew', 'power', 'disk']
+# 'admission' hosts were admitted by a config reload and come back once
+# ensure-gate passes and they probe clean (task 11735); they alarm on the 'ru' ladder.
+QuarantineClass = Literal['ru', 'skew', 'power', 'disk', 'admission']
 
 # When a bench files its L1: at once, on the 3-consecutive / 600 s ladder, never,
 # or 'timed': only once the bench has lasted its after_secs (> 0).  A benched host
@@ -2580,6 +2557,8 @@ def quarantine_class(kind: BenchKind) -> QuarantineClass:
     """The quarantine class of a bench *kind* (design D6)."""
     if kind == 'power':
         return 'power'
+    if kind == 'admission':
+        return 'admission'
     if kind == 'host_disk_pressure':
         return 'disk'
     return 'ru' if kind == 'transport' else 'skew'
@@ -2590,10 +2569,14 @@ def replaces_bench(kind: BenchKind, current: BenchKind) -> bool:
 
     A 'transport' bench replaces only an 'ru'-class entry (it refreshes the
     reason).  A 'host_disk_pressure' bench replaces anything but a 'skew'-class
-    entry: a skew host cannot run the gate the disk probe needs.  Every other
+    entry: a skew host cannot run the gate the disk probe needs.  An 'admission'
+    entry yields only to 'power', applied once its ensure-gate has passed: any
+    other class would readmit a new host whose gate never did.  Every other
     kind replaces, which is how a power refusal turns a skew entry whose probe
     passed into 'power'.
     """
+    if quarantine_class(current) == 'admission':
+        return kind in ('power', 'admission')
     if kind == 'transport':
         return quarantine_class(current) == 'ru'
     if kind == 'host_disk_pressure':
@@ -2618,10 +2601,11 @@ def escalation_policy(kind: BenchKind, *, sticky: bool) -> EscalationTiming:
 
 
 class RecoveryEvidence(StrEnum):
-    """What re-admitted a benched host: the only facts a verify-host alarm may be resolved on.
+    """What re-admitted or retired a benched host: the only facts a verify-host alarm may be resolved on.
 
     Occupancy is deliberately not a member (task 5290): a lease on a host is
     a proxy, and recovery is a measurement or an explicit operator act.
+    ``HOST_RETIRED`` closes a bench by removing the host, not by readmitting it.
     """
 
     SSH_HEALTH_PROBE = 'ssh_health_probe'
@@ -2629,6 +2613,7 @@ class RecoveryEvidence(StrEnum):
     OPERATOR_CLEAR = 'operator_clear'
     BATTERY_RECOVERED = 'battery_recovered'
     HOST_DISK_PROBE = 'host_disk_probe'
+    HOST_RETIRED = 'host_retired'
 
     def describe(self) -> str:
         """The clause an alarm resolution names this evidence with, led by its value."""
@@ -2642,12 +2627,15 @@ _RECOVERY_EVIDENCE_DETAIL: Mapping[RecoveryEvidence, str] = MappingProxyType({
         "ensure-gate passed: this dispatcher's gate was published, built or reused, "
         'and handshaken',
     RecoveryEvidence.OPERATOR_CLEAR:
-        'an operator called clear_verify_host_quarantine; health was not probed',
+        'an operator called clear_verify_host_quarantine; health was not probed '
+        "(an 'admission' bench also passed ensure-gate)",
     RecoveryEvidence.BATTERY_RECOVERED:
         'the host was reached and its battery read at the readmit level, '
         'or charging at the floor or above, or could not be read (fail-open)',
     RecoveryEvidence.HOST_DISK_PROBE:
         'the host reported at least its disk floor free (`orchestrator host-disk` through the gate)',
+    RecoveryEvidence.HOST_RETIRED:
+        'a config reload disabled or removed the host, so it left the verify pool and its bench no longer applies',
 })
 
 

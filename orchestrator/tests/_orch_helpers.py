@@ -1367,6 +1367,11 @@ def _init_harness_state_for_test(h: Harness) -> None:
         (), runner_for=_no_remote_verify_runner, quarantine=set(),
         on_unavailable=lambda _host, _exc: None,
     )
+    # Task 11735: what reload_config's verify-host reconcile reads, as
+    # Harness.__init__ leaves them with no remote host and no merge worker.
+    h._deployed_sha = None
+    h._merge_worker = None
+    h._declared_remote_hosts = 0
 
 
 _LANE_TIMING_INPUTS = (

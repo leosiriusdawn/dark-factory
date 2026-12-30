@@ -19,22 +19,20 @@ from __future__ import annotations
 from unittest.mock import MagicMock
 
 from _orch_helpers import pydantic_spec
+from _review_phase1 import phase1_result, phase1_runner
 
 from orchestrator.config import OrchestratorConfig
 from orchestrator.review_checkpoint import ReviewCheckpoint, render_reflection_instructions
-from orchestrator.verify import VerifyResult
 
 
 def test_assembled_review_prompt_carries_the_rendered_reflection_instructions(tmp_path):
     config = MagicMock(spec_set=pydantic_spec(OrchestratorConfig))
     config.project_root = tmp_path
     config.fused_memory.project_id = 'splice-proj'
-    checkpoint = ReviewCheckpoint(config, mcp=MagicMock(), usage_gate=None)
+    checkpoint = ReviewCheckpoint(config, mcp=MagicMock(), usage_gate=None, phase1=phase1_runner())
 
     prompt = checkpoint._build_prompt(
-        phase1=VerifyResult(
-            passed=True, summary='OK', test_output='', lint_output='', type_output=''
-        ),
+        phase1=phase1_result(),
         scope=None,
         briefing_content='',
         review_id='REV-TEST',

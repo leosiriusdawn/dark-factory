@@ -75,14 +75,17 @@ def transcript_path(config_dir: Path, session_id: str) -> Path | None:
     Globs ``<config_dir>/projects/*/<session_id>.jsonl`` and returns the first
     match, or None if nothing is found or an error occurs.  Uses session_id
     (a unique UUID) as the glob anchor — version-robust per PRD decision #2.
-    Never raises, for any input: every reader here locates through it.
+    Never raises, for any input: every reader here locates through it.  A miss
+    is silent, because it is the common case; a failed lookup is logged at
+    WARNING.
     """
     try:
         matches = list(config_dir.glob(f'projects/*/{session_id}.jsonl'))
         return matches[0] if matches else None
-    except Exception:
-        logger.debug(
-            f'transcript_path: failed to glob for session {session_id} under {config_dir}'
+    except Exception as exc:
+        logger.warning(
+            f'transcript_path: failed to glob for session {session_id} under {config_dir}: '
+            f'{type(exc).__name__}: {exc}'
         )
         return None
 

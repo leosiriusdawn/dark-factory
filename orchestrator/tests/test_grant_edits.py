@@ -163,6 +163,24 @@ class TestAppendGrantSteps:
             assert after[key] == before[key], key
         assert [step['id'] for step in artifacts.get_pending_steps()] == ['grant-esc-42-4']
 
+    def test_a_grant_step_lands_before_the_pending_rider_steps(self, tmp_path: Path) -> None:
+        artifacts = _artifacts_with_done_plan(tmp_path)
+        before = [step['id'] for step in _plan_on_disk(artifacts)['steps']]
+        plan = artifacts.read_plan()
+        plan['steps'].append({
+            'id': 'rider-1', 'type': 'impl', 'description': 'd', 'status': 'pending', 'commit': None, 'rider_id': 8601,
+        })
+        artifacts.write_plan(plan)
+        edits = [
+            UnmadeGrantEdit(escalation_id=f'esc-42-{seq}', files=('lib.py',), resolution='edit lib.py') for seq in (4, 5)
+        ]
+
+        assert append_grant_steps(artifacts, edits) == ('grant-esc-42-4', 'grant-esc-42-5')
+
+        assert [step['id'] for step in _plan_on_disk(artifacts)['steps']] == [
+            *before, 'grant-esc-42-4', 'grant-esc-42-5', 'rider-1',
+        ]
+
     def test_an_existing_grant_step_is_never_appended_again(self, tmp_path: Path) -> None:
         artifacts = _artifacts_with_done_plan(tmp_path)
         edit = UnmadeGrantEdit(escalation_id='esc-42-4', files=('lib.py',), resolution='edit lib.py')

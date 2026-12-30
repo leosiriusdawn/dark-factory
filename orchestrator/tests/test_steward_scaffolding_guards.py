@@ -1105,7 +1105,7 @@ class _Adjudicated(NamedTuple):
 # TWO FAMILIES survive here, and they are exceptions for DIFFERENT reasons:
 #   * the canonical constant in `_orch_helpers.py`, which the 16 Family-A sites
 #     now reference rather than re-spell;
-#   * the REVIEW family, six sites that must stay outside pytest's tmp_path
+#   * the REVIEW family, whose sites must stay outside pytest's tmp_path
 #     because `ReviewCheckpoint._run_review` raises ValueError on `/tmp/pytest`.
 #
 # Adding an entry is a DECISION, not a formality — see the failure message.
@@ -1152,15 +1152,6 @@ _ADJUDICATED_TMP_PROJECT_ROOT_LITERALS: dict[str, _Adjudicated] = {
             'from that list as already-adjudicated'
         ),
     ),
-    'test_review_checkpoint_pre_test.py': _Adjudicated(
-        sites=1,
-        reason=(
-            'same ReviewCheckpoint `/tmp/pytest`-guard family as '
-            'test_review_checkpoint_cap.py; the pre-test setup commands need a '
-            'real cwd, so the inert MOCK_WORKFLOW_PROJECT_ROOT cannot stand in '
-            '(task 6020)'
-        ),
-    ),
     'test_task_creation_migration.py': _Adjudicated(
         sites=1,
         reason=(
@@ -1170,15 +1161,6 @@ _ADJUDICATED_TMP_PROJECT_ROOT_LITERALS: dict[str, _Adjudicated] = {
             'prove `_build_prompt` interpolates project_root, and it feeds a '
             'real ReviewCheckpoint, so it is also in the `/tmp/pytest`-guard '
             'family'
-        ),
-    ),
-    'test_verify_admission_call_sites.py': _Adjudicated(
-        sites=1,
-        reason=(
-            'same ReviewCheckpoint `/tmp/pytest`-guard family as '
-            'test_review_checkpoint_cap.py: its review-checkpoint call-site '
-            'spy builds a real ReviewCheckpoint, whose _run_review refuses any '
-            'tmp_path project_root (task 5628, esc-5628-1)'
         ),
     ),
     '_gated_call_sites.py': _Adjudicated(
@@ -1197,8 +1179,8 @@ _ADJUDICATED_TMP_PROJECT_ROOT_LITERALS: dict[str, _Adjudicated] = {
 def _tmp_literal(value: ast.expr) -> str | None:
     """The ``/tmp`` string *value* denotes, or ``None`` if it does not denote one.
 
-    Two shapes, and both are needed.  ``Path('/tmp/x')`` is how 20 of the 21
-    sites in the tree are spelled, but the ``Path(...)`` wrapper is not what
+    Two shapes, and both are needed.  ``Path('/tmp/x')`` is how all but
+    one of the sites in the tree are spelled, but the ``Path(...)`` wrapper is not what
     makes a literal an escape — a bare ``'/tmp/x'`` points just as far outside
     pytest's sandbox, and several seams in the tree accept a ``str`` root.
     Matching only the wrapped form would leave the plainer spelling invisible.

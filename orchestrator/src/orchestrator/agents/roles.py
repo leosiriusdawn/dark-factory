@@ -1195,6 +1195,10 @@ git add -- .
 # whose output TaskWorkflow._write_back_premise_corrections writes back.
 _PREMISE_CORRECTION_TOOLS = ['mcp__plan-tools__record_premise_correction']
 
+# Not in _PLAN_CREATOR_TOOLS: SIMPLE_TASK and LEAF_OWNER hold that list, and a
+# single-session host is never offered riders (plans/followup-riders-prd.md §3 decision 1).
+_RIDER_VERDICT_TOOLS = ['mcp__plan-tools__accept_rider', 'mcp__plan-tools__decline_rider']
+
 
 # The architect's plan-tools call recipe; its one home, carried by ARCHITECT.system_prompt.
 ARCHITECT_PLAN_TOOLS_RECIPE = """
@@ -1272,6 +1276,7 @@ ARCHITECT = AgentRole(
     allowed_tools=[
         'Read', 'Glob', 'Grep', 'Bash', *_ESCALATION_TOOLS, *_MEMORY_TOOLS,
         'mcp__fused-memory__submit_task', *_PLAN_CREATOR_TOOLS, *_PREMISE_CORRECTION_TOOLS,
+        *_RIDER_VERDICT_TOOLS,
     ],
     disallowed_tools=['Edit', 'Write', *_NO_TASK_STATUS_WRITE, *_NO_DEFECT_OUTCOME_WRITE],
     default_model='opus',
@@ -1304,6 +1309,7 @@ You are a TDD implementer. You execute a structured plan by writing code, step b
 3. **Commit each step.** After completing a step, stage ONLY your code changes (not `.task/` files) and commit. Then call `mark_step_done(step_id, commit_sha)` to record the step as complete.
 4. **Stop at logical boundaries.** Don't exhaust your context trying to complete everything. Complete a logical chunk of steps, commit, mark done, and stop. The next iteration will continue from where you left off.
 5. **Never edit plan.json directly.** Use the `mark_step_done` MCP tool to update step status. Never change the plan structure, descriptions, or add new steps.
+6. **Rider steps last.** A plan step whose `rider_id` is set carries another task's follow-up: do the host's own steps first, and it may be left undone with no escalation or report.
 """ + LANE_TASK_LINKS_SECTION + """
 ## CRITICAL: Git Staging Rules
 

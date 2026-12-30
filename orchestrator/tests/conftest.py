@@ -452,8 +452,8 @@ def code_default_config(monkeypatch, tmp_path):
     ``settings_customise_sources`` (config.py) falls back to the *relative*
     ``Path('config.yaml')`` -> the tracked ``orchestrator/config.yaml``, whose
     live operational overrides (commit b012af0e0e:
-    ``merge_verify_breadth='full'``, ``merge_train_former_enabled=true``,
-    ``merge_train_coalesce_enabled=true``) then bleed into any bare
+    ``merge_verify_breadth='full'``, ``merge_train_former_enabled=true``)
+    then bleed into any bare
     ``OrchestratorConfig()``.  Since task 7008 the code defaults carry
     ``merge_verify_breadth='full'`` too, so breadth no longer differs between
     them.

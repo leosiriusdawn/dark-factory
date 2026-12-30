@@ -142,9 +142,9 @@ def take_hook_errors() -> list[Exception]:
     """Every exception an ``on_lookup`` hook has raised since the last call, then clear.
 
     A hook runs inside the locator's blanket ``except Exception``, which turns
-    the exception into a None read with only a DEBUG log. Without this record a
-    broken hook would show up only as a wrong read count or a run held until
-    its valve, never as its own traceback.
+    the exception into a None read with only a one-line WARNING. Without this
+    record a broken hook would show up only as a wrong read count or a run held
+    until its valve, never as its own traceback.
     """
     taken = list(_HOOK_ERRORS)
     _HOOK_ERRORS.clear()

@@ -1134,7 +1134,7 @@ class TestBD1ReviewCheckpointConsultsSharedClassifier:
         import logging
 
         from shared.cli_invoke import AllAccountsCappedException
-        from test_review_checkpoint_cap import _PHASE1_RESULT, _make_checkpoint
+        from test_review_checkpoint_cap import _make_checkpoint
 
         from orchestrator.unblock_types import BlockClass
         from orchestrator.workflow_types import BlockDisposition, RequeueKind
@@ -1155,10 +1155,6 @@ class TestBD1ReviewCheckpointConsultsSharedClassifier:
         monkeypatch.setattr(
             'orchestrator.review_checkpoint.invoke_with_cap_retry',
             AsyncMock(side_effect=cap_exc),
-        )
-        monkeypatch.setattr(
-            'orchestrator.review_checkpoint.run_full_verification',
-            AsyncMock(return_value=_PHASE1_RESULT),
         )
         monkeypatch.setattr(
             'orchestrator.review_checkpoint.classify_failure', lambda _e: sentinel,

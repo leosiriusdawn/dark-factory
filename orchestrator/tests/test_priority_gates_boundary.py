@@ -260,7 +260,7 @@ class _LaneScene:
         self.config = lane_scene_config(
             self.repo, _GIT,
             merge_deep=MergeDeepConfig(chain_cap=0),
-            merge_train_coalesce_enabled=False, verify_host_policy='prefer_local',
+            verify_host_policy='prefer_local',
         )
         self.store = EventStore(root / 'events.db', 'run-9940-lane')
         self.queue: asyncio.Queue[MergeRequest] = asyncio.Queue()

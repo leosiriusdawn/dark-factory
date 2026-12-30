@@ -4,13 +4,15 @@
 splices `BASH_CWD_ANCHOR_GUIDANCE` into every role holding unqualified `Bash`.
 It is a leaf module, imported downward by harness_guidance.py. Provenance:
 reify #7924 via task 5971; dark_factory codebook entry-cand-20260729-4;
-codebook entry-cand-20261118-2 via tasks 11554 and 12151.
+codebook entry-cand-20261118-2 via tasks 11554 and 12151; codebook
+cand-20261225-1 via task 15605.
 
 The block is one section built from two named halves.
 `LINGERING_CD_GUIDANCE` covers a `cd` that outlives its call and moves every
 later relative path. `DELETED_CWD_GUIDANCE` covers the directory the shell
 stands in being removed, by its own call or by another process, which strands
-the shell.
+the shell. It also covers how a sandboxed role makes a scratch checkout, since
+`git worktree add` is denied there.
 
 The mechanical counterpart is
 `orchestrator/src/orchestrator/agents/invoke.py::apply_bash_cwd_reset_env`.
@@ -60,9 +62,9 @@ behaviour:
 
 DELETED_CWD_GUIDANCE = """
 LEAVE A DIRECTORY BEFORE YOU DELETE IT. A call that `cd`s into a scratch
-directory (a `mktemp -d` dir, a throwaway `git worktree add`) and then removes
-it leaves the shell standing in a directory that no longer exists. Measured
-2026-11-25 (Claude Code CLI 2.1.330, dispatched session):
+directory (a `mktemp -d` dir, a scratch clone) and then removes it leaves the
+shell standing in a directory that no longer exists. Measured 2026-11-25
+(Claude Code CLI 2.1.330, dispatched session):
 `D=$(mktemp -d) && cd "$D" && rm -rf "$D"; echo after` printed `after`, then
 "pwd: error retrieving current directory: getcwd: cannot access parent
 directories: No such file or directory". The call reported "Exit code 1",
@@ -78,8 +80,8 @@ process removing the directory your shell stands in strands it the same way.
   child it starts still runs in your shell's directory.
 - Before removing a directory you may be inside, `cd` to an absolute path
   outside it. `cd ..` from a subdirectory of it does not get you out. Nor does
-  `cd "$(git rev-parse --show-toplevel)"` from inside a scratch worktree: that
-  answers with the scratch worktree itself.
+  `cd "$(git rev-parse --show-toplevel)"` from inside a scratch checkout: that
+  answers with the scratch checkout itself.
 - Another process can remove the directory your shell stands in: a task
   worktree is removed when its task merges or is cleaned up, and another
   session can `git worktree remove` a scratch tree. You cannot prevent that,
@@ -89,6 +91,25 @@ process removing the directory your shell stands in strands it the same way.
   shell, not a failure of your commands: read their own output. A call refused
   as "not run" did nothing, and the shell is back at its launch directory, so
   re-issue it with absolute paths.
+- To reproduce something against a clean HEAD or another commit, make the
+  scratch directory a clone, not a worktree. `git worktree add` writes under
+  the main repository's `.git/worktrees/`, which a sandboxed task agent cannot
+  write: it fails with "could not create directory of ...: Permission denied",
+  and no other path or flag avoids that. Use
+  `D=$(mktemp -d) && git clone -q --shared "$(git rev-parse --show-toplevel)" "$D"`:
+  a real repository at your checkout's HEAD, without your uncommitted edits.
+  `git -C "$D" checkout -q --detach <sha>` moves it to another commit. For the
+  files alone,
+  `git -C "$(git rev-parse --show-toplevel)" archive <sha> | tar -x -C "$D"`
+  into an empty `$D` is enough, but git commands fail in that copy. Keep the
+  `-C`: from a subdirectory, a bare `git archive` silently copies only that
+  subdirectory. Neither copy has your `.venv` or other untracked files, and a
+  virtualenv borrowed from your checkout can import your checkout's source
+  instead of the copy's: `uv run --directory "$D"` builds the copy its own. In
+  a uv workspace, name the member's directory instead,
+  `uv run --directory "$D/<member>"`: the root's environment leaves out every
+  member the root does not depend on, so an import or `pytest` can fail there
+  although the copy is sound. Remove either copy with `rm -rf "$D"`.
 """
 
 BASH_CWD_ANCHOR_GUIDANCE = LINGERING_CD_GUIDANCE + DELETED_CWD_GUIDANCE

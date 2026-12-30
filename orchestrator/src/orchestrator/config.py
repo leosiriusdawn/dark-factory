@@ -30,6 +30,7 @@ from pydantic import (
     field_validator,
     model_validator,
 )
+from pydantic_core import to_jsonable_python
 from pydantic_settings import (
     BaseSettings,
     PydanticBaseSettingsSource,
@@ -733,8 +734,9 @@ class ReviewConfig(BaseModel):
     pre_test_commands: list[str] = Field(
         default_factory=list,
         description=(
-            'Shell commands run in order, in the main checkout (cwd = '
-            'project_root), before each review checkpoint\'s Phase 1 — e.g. '
+            'Shell commands run in order, in the throwaway worktree each '
+            'review checkpoint\'s Phase 1 verifies (cwd = its root, never the '
+            'main checkout), before its checks — e.g. '
             'rebuilding frontend bundles that e2e tests serve.  Fail-soft: a '
             'failing or timed-out command is logged and reported in the '
             'reviewer prompt and in the saved review report when one is '
@@ -4007,6 +4009,15 @@ class VerifyRunnerConfig(BaseModel):
             'disk_footprint_gib.'
         ),
     )
+    task_slots: int | None = Field(
+        default=None,
+        ge=0,
+        description=(
+            'Task-verify turns this dispatcher may run on this host at once, '
+            'from the roster project\'s task_slots.  None = the global '
+            'verify_admission_task_slots; 0 = merge verifies only, no task turns.'
+        ),
+    )
 
     @model_validator(mode='after')
     def _require_an_absolute_project_checkout(self) -> 'VerifyRunnerConfig':
@@ -4231,9 +4242,8 @@ def discover_module_configs(project_root: Path) -> dict[str, ModuleConfig]:
     ``{}``) in ``OrchestratorConfig._module_configs``.  ``run_full_verification`` reuses that
     cached dict whenever ``_module_configs is not None`` (the ``None`` sentinel means
     "discovery never ran") and *project_root* resolves to the same absolute path as
-    ``config.project_root``.  This means the typical case — including a monorepo with no
-    subproject yamls, which stores ``{}`` — truly avoids the redundant walk on every
-    ``run_full_verification`` call.  On large repositories with many non-excluded
+    ``config.project_root``.  The review checkpoint passes a worktree instead, so its module
+    configs are discovered from that tree on each run.  On large repositories with many non-excluded
     subdirectories the walk can be noticeable; adding project-specific directories to
     ``_DISCOVERY_EXCLUDED_DIRS`` or reducing the nesting depth of your module layout will
     help when the fallback walk path is exercised.
@@ -4655,13 +4665,19 @@ class RidersConfig(BaseModel):
     """Follow-up riders (plans/followup-riders-prd.md §4.1, §3 decision 14), under ``riders:``.
 
     A medium-or-higher host is offered held follow-ups whose lock keys fit inside its own at its
-    plan boundary. Task 8438 delivers ``observe`` only: the offers are recorded and nothing rides.
+    plan boundary. In shadow and offer mode the architect then answers them in one extra pass
+    (``workflow.py::TaskWorkflow._run_rider_pass``).
     """
 
     enabled: bool = Field(default=False, description='Master switch; off reads no pool and records no offer.')
     mode: RiderMode = Field(
         default=RiderMode.OBSERVE,
-        description='observe records offers only; shadow and offer need the rider pass of task 8439.',
+        description=(
+            'observe records offers only. shadow also runs the rider pass on a sampled share of hosts, '
+            'records its verdicts and cost, and applies nothing. offer runs it on every host with offers '
+            'and carries the accepted riders; do not switch it on before task 8440 lands, because until '
+            'then nothing closes or releases a carried rider.'
+        ),
     )
     shadow_sample: _SampleRate = Field(
         default=0.2, description='The share of hosts whose rider pass runs in shadow mode.',
@@ -4670,15 +4686,6 @@ class RidersConfig(BaseModel):
         default=False, description='When true, a PRD host (metadata.prd_path) is offered no riders.',
     )
     max_offers: int = Field(default=5, ge=1, description='The most riders one host is offered.')
-
-    @field_validator('mode')
-    @classmethod
-    def _delivered_modes_only(cls, mode: RiderMode) -> RiderMode:
-        if mode is not RiderMode.OBSERVE:
-            raise ValueError(
-                f'riders.mode={mode.value} needs the rider pass of task 8439; only observe is delivered'
-            )
-        return mode
 
 
 _MODULE_VERIFY_TIMEOUTS = ('verify_command_timeout_secs', 'verify_cold_command_timeout_secs')
@@ -5430,10 +5437,6 @@ class OrchestratorConfig(BaseSettings):
     # and route members to merge-deferred with no stacking (γ) in place, which
     # would strand members indefinitely.  Projects opt in once γ,δ,ε land.
     merge_train_former_enabled: bool = Field(default=False)
-    # Retroactive coalescing pass (γ/1719).  OFF by default — human-flips after
-    # soak (fold-the-decision norm).  Requires merge_train_max_members >= 2.
-    # When False (default) the merger loop is byte-identical to pre-γ behaviour.
-    merge_train_coalesce_enabled: bool = Field(default=False)
     # Maximum members per train (inclusive of the anchor).  Defaults to 3 per
     # the s(N) go/no-go gate resolved GO at N=3 (reify esc-4455-16;
     # s(3)=0.962 ≫ 1/3, true coupling-failure rate 0/104 at N≥3).  ge=2
@@ -6999,9 +7002,9 @@ class OrchestratorConfig(BaseSettings):
     # Deliberately NOT in RELOADABLE_FIELDS (restart-only), by choice rather
     # than necessity: merge_lane/drift.py::DriftCheck reads it live when it
     # runs the env probes, at the tick that makes a check owed, so a reload
-    # WOULD apply, but the probe set describes
-    # the verify_runners pool (itself restart-only) and is kept changing in
-    # the same restart as the hosts it compares.
+    # WOULD apply.  It stayed restart-only when verify_runners became
+    # reloadable (task 11735): a host admitted by a reload is compared under
+    # the probe set the process started with.
     verify_env_probes: list[EnvProbeConfig] = Field(
         default_factory=list,
         description=(
@@ -8778,6 +8781,10 @@ RELOADABLE_FIELDS: frozenset[str] = frozenset().union(
         # (workflow.py::TaskWorkflow._check_blocker_severity), so a reload is a
         # live kill switch for the blocker severity check (task 12182).
         'review_blocker_severity_check',
+        # The verify-host runner list (task 11735). Its only writer is
+        # harness.py::Harness.reload_config's host reconcile, which substitutes
+        # verify_host_roster.py::HostPlan.runners_to_write before this diff.
+        'verify_runners',
     },
 )
 
@@ -8880,9 +8887,9 @@ def _set_leaf(model: 'OrchestratorConfig', path: str, value: Any) -> None:
 
 
 def _redacted_report_entries(entries: dict[str, dict[str, Any]]) -> dict[str, dict[str, Any]]:
-    """Copy reload-report {old, new} entries with secret-named env values masked."""
+    """Copy reload-report {old, new} entries as plain JSON with secret-named env values masked."""
     return {
-        path: {side: redact_secret_env_values(value) for side, value in old_new.items()}
+        path: {side: redact_secret_env_values(to_jsonable_python(value)) for side, value in old_new.items()}
         for path, old_new in entries.items()
     }
 

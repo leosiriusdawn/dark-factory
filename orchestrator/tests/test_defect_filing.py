@@ -11,6 +11,7 @@ from unittest.mock import MagicMock
 
 import pytest
 from _orch_helpers import pydantic_spec
+from _review_phase1 import phase1_result, phase1_runner
 from shared.defects import (
     DEFECTS_METADATA_KEY,
     DefectDeclaration,
@@ -32,7 +33,6 @@ from orchestrator.agents.roles import (
 )
 from orchestrator.config import OrchestratorConfig
 from orchestrator.review_checkpoint import ReviewCheckpoint
-from orchestrator.verify import VerifyResult
 
 _EXPLORE_SOURCES = {'run': 'the review_id you send', 'n': "the finding's 1-based number"}
 _FRESH_ENTRY_FIELDS = ('origin', 'summary', 'declared_at', 'declared_by', 'status')
@@ -232,12 +232,10 @@ class TestSiteFilings:
         config = MagicMock(spec_set=pydantic_spec(OrchestratorConfig))
         config.project_root = tmp_path
         config.fused_memory.project_id = 'defect-filing-proj'
-        checkpoint = ReviewCheckpoint(config, mcp=MagicMock(), usage_gate=None)
+        checkpoint = ReviewCheckpoint(config, mcp=MagicMock(), usage_gate=None, phase1=phase1_runner())
 
         prompt = checkpoint._build_prompt(
-            phase1=VerifyResult(
-                passed=True, summary='OK', test_output='', lint_output='', type_output=''
-            ),
+            phase1=phase1_result(),
             scope=None,
             briefing_content='',
             review_id='20261128T093000',

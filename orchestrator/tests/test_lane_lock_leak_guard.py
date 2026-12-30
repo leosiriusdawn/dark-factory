@@ -68,7 +68,7 @@ from shared.testing_own_time import (
 
 # Real-git fixtures + helpers reused from the sibling lease-guard module (the
 # suite's established cross-module-helper convention, cf.
-# test_verify_scope_kappa.py / test_coalesce_integration_gate.py).  `git_repo`
+# test_verify_scope_kappa.py).  `git_repo`
 # and `real_git_ops` are pytest FIXTURES: importing them binds them as module
 # attributes here, which is what makes them requestable by the tests below.
 from test_merge_verify_lease_guard import (  # fixtures used by name

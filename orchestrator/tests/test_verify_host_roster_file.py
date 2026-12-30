@@ -291,6 +291,7 @@ class TestTheConfigSeam:
             'gate_checkouts_path': '/srv/a/gates',
             'project_checkout_path': '/srv/a/p',
             'min_free_disk_gib': 66,
+            'task_slots': 2,
         },
         {
             'name': 'box-b',

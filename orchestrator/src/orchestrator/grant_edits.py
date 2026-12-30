@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 from orchestrator.artifacts import Plan, TaskArtifacts
+from orchestrator.plan_riders import with_step_placed
 from orchestrator.plan_step_vocabulary import StepStatus
 
 if TYPE_CHECKING:
@@ -66,7 +67,7 @@ def unmade_grant_edits(records: Iterable[Escalation], *, untouched: Collection[s
 
 
 def append_grant_steps(artifacts: TaskArtifacts, edits: Iterable[UnmadeGrantEdit]) -> tuple[str, ...]:
-    """Append each edit's step the plan does not already hold; return the ids added.
+    """Add each edit's step the plan does not already hold, before any pending rider step; return the ids added.
 
     Unlike an architect's step-set edit (``mcp/plan_tools.py::_step_set_edit``), this keeps the
     plan's confirmation: the step carries out a ruling already resolved, so no re-confirm is due,
@@ -77,7 +78,6 @@ def append_grant_steps(artifacts: TaskArtifacts, edits: Iterable[UnmadeGrantEdit
         if plan is None:
             return ()
         document = plan.to_json()
-        steps = document.setdefault('steps', [])
         existing = {
             item.get('id')
             for column in _STEP_COLUMNS
@@ -87,7 +87,8 @@ def append_grant_steps(artifacts: TaskArtifacts, edits: Iterable[UnmadeGrantEdit
         added = [edit.as_step() for edit in edits if edit.step_id not in existing]
         if not added:
             return ()
-        steps.extend(added)
+        for step in added:
+            document['steps'] = with_step_placed(document.get('steps') or [], step)
         artifacts.write_plan_model(Plan.from_json(document), mutex_held=True)
         return tuple(step['id'] for step in added)
 

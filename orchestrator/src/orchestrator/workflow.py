@@ -68,6 +68,7 @@ from shared.defects import PlanCheck
 from shared.dependency_ref import DependencyRef
 from shared.early_start_mark import has_early_start_mark
 from shared.execution_path import ExecutionPath, declared_execution_path
+from shared.followup_items import FOLLOWUP_ITEMS_METADATA_KEY
 from shared.locking import strip_directory_locks
 from shared.mcp_envelope import tool_write_failure
 from shared.mcp_post import open_mcp_client, post_mcp_tool_call
@@ -77,7 +78,7 @@ from shared.merge_retry_pending import MERGE_RETRY_PENDING_KEY, merge_retry_pend
 from shared.project_layout import verify_logs_dir, verify_outcomes_db
 from shared.prompt_artifact import PromptArtifactStore, default_artifacts_root
 from shared.quality_series.rows import CharterClass
-from shared.rider_ledger import OfferedRider
+from shared.rider_ledger import CarriedHost, RiderApplyResult, RiderMode
 from shared.route_rejection import RouteRejection
 from shared.session.records import build_session_slug
 from shared.session_trigger import (
@@ -375,6 +376,20 @@ from orchestrator.plan_descope import (
     done_step_records,
 )
 from orchestrator.plan_restamp import PlanRestamp, restamp_after_agent_edit
+from orchestrator.plan_riders import (
+    RiderPassFault,
+    RiderSettlement,
+    RiderVerdict,
+    abandoned_pass,
+    apply_outcomes,
+    closed_pass,
+    invalid_pass,
+    offered_riders,
+    only_rider_steps,
+    opened_pass,
+    pass_mode,
+    settle_pass,
+)
 from orchestrator.plan_step_vocabulary import StepStatus
 from orchestrator.queued_work_launch import QueuedWorkLaunch, QueuedWorkStartAbandoned
 from orchestrator.queued_work_settle import (
@@ -476,12 +491,16 @@ from orchestrator.reviewer_failure import (
 )
 from orchestrator.reviewer_fingerprint import reviewer_config_fingerprint
 from orchestrator.riders import (
+    HostView,
     RiderOffer,
     SkipReason,
+    applied_outcomes,
+    apply_result,
+    host_item_count,
     host_view,
     may_take_riders,
-    recorded_rider_ids,
     select_rider_offers,
+    wire_offers,
 )
 from orchestrator.routing import (
     DispatchedRoute,
@@ -1118,6 +1137,9 @@ class _BriefingLike(Protocol):
     async def build_plan_tightening_prompt(
         self, task: dict, plan: dict, not_touched: list[str],
         worktree: Path | None = ..., context: str | None = ...,
+    ) -> str: ...
+    async def build_rider_offer_prompt(
+        self, task: dict, plan: dict, offers: Sequence[RiderOffer], context: str | None = ...,
     ) -> str: ...
     async def build_plan_schema_repair_prompt(
         self, task: dict, context: str | None = ...,
@@ -6849,6 +6871,8 @@ class TaskWorkflow:
             if stale is not None and stale.state is PlanState.SHELL:
                 self.artifacts.artifact_path('plan.json').unlink(missing_ok=True)
 
+        self._abandon_unfinished_rider_pass()
+
         # A replan ruling resolved after the plan's confirmation retires it
         # before the state dispatch reads it, so `case _:` plans fresh (task 7708).
         superseded = await self._retire_superseded_plan()
@@ -7066,12 +7090,13 @@ class TaskWorkflow:
         return None
 
     async def _offer_riders(self) -> None:
-        """Offer held follow-ups to this host at its plan boundary, in observe mode (plans/followup-riders-prd.md §4.1).
+        """Offer held follow-ups to this host at its plan boundary (plans/followup-riders-prd.md §4.1).
 
-        Glue only: every rule is ``orchestrator/src/orchestrator/riders.py``'s. The offers are
-        recorded on each rider's ledger first, then one ``rider_offered`` row is emitted per offer
-        the ledger recorded, so runs.db and the ledgers agree. Total: every failure is one
-        ``rider_offers_skipped`` row, and the plan outcome never changes. A host that may not
+        Glue only: which riders are offered is ``orchestrator/src/orchestrator/riders.py``'s to
+        say, and what a pass's answers do to the plan ``plan_riders.py``'s. In observe mode, and
+        for a shadow host outside the sample, the offers are only recorded; otherwise one architect
+        pass answers them (:meth:`_run_rider_pass`). Total: every failed step is one
+        ``rider_offers_skipped`` or ``rider_pass_failed`` row, and the plan outcome never changes. A host that may not
         take riders reads no pool. Only ``_plan`` calls this, never ``_settle_architect_plan``:
         an EXECUTE growth revalidation also runs that tail and would offer the same dispatch twice.
         """
@@ -7099,43 +7124,212 @@ class TaskWorkflow:
             return
         if not offers:
             return
+        mode = pass_mode(
+            riders.mode, run_id=self._process_run_id or '', host_id=host_id, sample=riders.shadow_sample,
+        )
+        if mode is not RiderMode.OBSERVE:
+            await self._run_rider_pass(host, offers, mode)
+            return
+        applied = await self._apply_rider_offers(host_id, offers, (), mode)
+        self._emit_rider_offers(host_id, offers, applied, mode)
+
+    async def _run_rider_pass(self, host: HostView, offers: Sequence[RiderOffer], mode: RiderMode) -> None:
+        """One architect pass that answers *offers*, then the store and the events (PRD §4.3).
+
+        ``orchestrator/src/orchestrator/plan_riders.py`` decides what the pass came to. Whatever
+        that is, the host's dispatch goes on: a discarded pass leaves the plan it began with.
+        Shadow mode always puts that plan back and only records the verdicts. Offer mode keeps the
+        settled plan and has the store carry the accepted riders. In both, the offers leave
+        plan.json when the pass ends. A pass cancelled before the store answers puts the host's plan
+        back and drops its session sidecar, or the next architect dispatch would resume this pass.
+        No path here writes ``metadata.files`` or a lock: an accepted rider's lock keys are inside
+        the host's. A dispatch runs one pass, because ``_plan``, the only caller above this, runs
+        once per dispatch.
+        """
+        assert self.artifacts is not None
+        host_id = int(host.task_id)
+        carries = mode is RiderMode.OFFER
+        host_plan = self.artifacts.read_plan()
+        began = opened_pass(
+            host_plan, offers, host_keys=host.keys, host_item_count=host_item_count(self.task),
+        )
         try:
-            recorded = recorded_rider_ids(await self.scheduler.dispatch_tool(
+            self._restore_plan(began)
+            result = await self._invoke_rider_pass(offers)
+            settlement = self._settle_rider_pass(began, invoked=result is not None and result.success)
+            self._restore_plan(settlement.plan if carries else host_plan)
+            applied = await self._apply_rider_offers(host_id, offers, settlement.verdicts, mode)
+        except BaseException:
+            self._restore_plan_under_exception(host_plan)
+            self.artifacts.clear_agent_session()
+            raise
+        if carries:
+            settlement = await self._carry_riders(began, settlement, applied)
+        self._emit_rider_offers(host_id, offers, applied, mode)
+        self._emit_rider_settlement(host_id, settlement, result, mode, carried=carries)
+
+    def _settle_rider_pass(self, began: dict[str, Any], *, invoked: bool) -> RiderSettlement:
+        """What the pass that opened as *began* came to; a plan it left that cannot be read discards it."""
+        assert self.artifacts is not None
+        try:
+            return settle_pass(
+                began, self.artifacts.read_plan(), invoked=invoked, holds_host_locks=self._holds_exactly_the_locks_of,
+            )
+        except Exception:
+            logger.warning(
+                'Task %s: the rider pass left an unreadable plan; its plan edits are discarded',
+                self.task_id, exc_info=True,
+            )
+            return invalid_pass(began, RiderPassFault.INVOCATION_ERROR)
+
+    async def _carry_riders(
+        self, began: dict[str, Any], settlement: RiderSettlement, applied: RiderApplyResult | None,
+    ) -> RiderSettlement:
+        """Bring the settled plan and ``self.task`` in line with what the store *applied*; None is a failed call.
+
+        A failed call discards the pass: its riders are still in the pool, so doing their steps
+        here would do that work twice. The store has answered by now, so the closed plan is
+        written before anything here awaits: a cancellation cannot lose a rider the store carries.
+        """
+        if applied is None:
+            if settlement.fault is None:
+                settlement = invalid_pass(began, RiderPassFault.APPLY_FAILED)
+        else:
+            settlement = apply_outcomes(settlement, applied_outcomes(applied))
+        self._restore_plan(closed_pass(settlement.plan))
+        if applied is not None and applied.host is not None:
+            await self._take_carried_host(applied.host)
+        return settlement
+
+    def _abandon_unfinished_rider_pass(self) -> None:
+        """Undo the rider pass an earlier process died in, before this dispatch reads its plan.
+
+        The plan still offers its riders then, and may hold one the store never carried. The pending
+        resume is that pass's own session, so it goes too.
+        """
+        assert self.artifacts is not None
+        plan = self.artifacts.peek_plan()
+        undone = abandoned_pass(plan)
+        if undone == plan:
+            return
+        self.artifacts.write_plan(undone)
+        self._clear_pending_resume()
+        logger.warning(
+            'Task %s: an earlier process died in its rider pass; rolled back its offers to riders %s',
+            self.task_id, list(offered_riders(plan)),
+        )
+
+    async def _take_carried_host(self, host: CarriedHost) -> None:
+        """Take the host text and items a carry wrote, and move the plan's text fingerprint with them.
+
+        The fingerprint moves only when the plan was written for the text the store read before the
+        carry. If someone edited the task meanwhile it stays, so the next dispatch sees that drift
+        (plans/task-amendment-delivery-prd.md C1).
+        """
+        assert self.artifacts is not None
+        self.task['details'] = host.details
+        if host.followup_items:
+            self._mutable_task_metadata()[FOLLOWUP_ITEMS_METADATA_KEY] = [
+                item.model_dump(mode='json') for item in host.followup_items
+            ]
+        if self._stamped_task_text_fp() != host.text_fp_before:
+            return
+        stamped = self.artifacts.stamp_plan_provenance(self.session_id, task_text_fp=host.text_fp_after)
+        self.plan = stamped.to_json()
+        await self._mirror_plan_text_fp(host.text_fp_after, stamped.lifecycle.created_at)
+
+    async def _invoke_rider_pass(self, offers: Sequence[RiderOffer]) -> AgentResult | None:
+        """Run the architect once over *offers*; None when the run raised.
+
+        Its exit reports are discarded: they would judge a task whose plan is already settled.
+        """
+        assert self.artifacts is not None
+        assert self.worktree is not None
+
+        async def build_prompt() -> str:
+            return await self.briefing.build_rider_offer_prompt(self.task, self._live_plan(), offers)
+
+        reports_before = read_exit_reports(self.artifacts)
+        try:
+            return await self._invoke(
+                ARCHITECT, build_prompt, self.worktree,
+                trigger=self._pass_cause().at(SpawnSite.ARCHITECT_RIDER_PASS),
+            )
+        except Exception:
+            logger.warning('Task %s: the rider pass raised; its plan edits are discarded', self.task_id, exc_info=True)
+            return None
+        finally:
+            discard_reports_written_since(self.artifacts, reports_before)
+
+    def _holds_exactly_the_locks_of(self, files: Sequence[str]) -> bool:
+        needed = derive_modules(list(files), self.config.lock_depth, task_id=self.task_id)
+        return set(needed) == set(self.modules)
+
+    async def _apply_rider_offers(
+        self, host_id: int, offers: Sequence[RiderOffer], verdicts: Sequence[RiderVerdict], mode: RiderMode,
+    ) -> RiderApplyResult | None:
+        """Send *offers*, with their *verdicts* when a pass answered them, to the store; None after a recorded failure."""
+        try:
+            return apply_result(await self.scheduler.dispatch_tool(
                 'apply_rider_verdicts',
                 {
                     'project_root': str(self.config.project_root),
                     'host_id': host_id,
-                    'offers': [
-                        OfferedRider(rider_id=offer.rider_id, rank=offer.rank).model_dump() for offer in offers
-                    ],
-                    'mode': riders.mode.value,
+                    'offers': wire_offers(offers, verdicts),
+                    'mode': mode.value,
                 },
                 timeout=15,
             ))
         except Exception as exc:
             logger.warning('Task %s: rider offers not recorded: %s', self.task_id, exc)
             self._emit_rider_offers_skipped(host_id, SkipReason.LEDGER_WRITE_FAILED, exc)
-            return
+            return None
+
+    def _emit_rider_offers(
+        self, host_id: int, offers: Sequence[RiderOffer], applied: RiderApplyResult | None, mode: RiderMode,
+    ) -> None:
+        """One ``rider_offered`` row per offer the store recorded, so runs.db and the ledgers agree."""
+        recorded = {} if applied is None else applied_outcomes(applied)
         for offer in offers:
             if offer.rider_id in recorded:
-                self._emit_rider_offered(host_id, offer)
-
-    def _emit_rider_offered(self, host_id: int, offer: RiderOffer) -> None:
-        if self.event_store:
-            self.event_store.emit(
-                EventType.rider_offered, task_id=self.task_id, phase='plan',
-                data={
+                self._emit_rider_event(EventType.rider_offered, {
                     'host': host_id, 'rider': offer.rider_id, 'rank': offer.rank,
-                    'relation': offer.relation, 'mode': self.config.riders.mode.value,
-                },
+                    'relation': offer.relation, 'mode': mode.value,
+                })
+
+    def _emit_rider_settlement(
+        self, host_id: int, settlement: RiderSettlement, result: AgentResult | None, mode: RiderMode,
+        *, carried: bool,
+    ) -> None:
+        """The rows of one finished pass: each final verdict, the carries when *carried*, the fault if any, and its cost."""
+        for verdict in settlement.verdicts:
+            self._emit_rider_event(EventType.rider_verdict, {
+                'mode': mode.value, 'host': host_id, 'rider': verdict.rider_id, 'verdict': verdict.verdict.value,
+                'reason': verdict.reason, 'authority': verdict.authority.value,
+            })
+            if carried and verdict.accepted:
+                self._emit_rider_event(EventType.rider_carried, {'host': host_id, 'rider': verdict.rider_id})
+        if settlement.fault is not None:
+            self._emit_rider_event(
+                EventType.rider_pass_failed, {'host': host_id, 'reason': settlement.fault.value},
             )
+        accepted = sum(verdict.accepted for verdict in settlement.verdicts)
+        self._emit_rider_event(EventType.rider_pass, {
+            'mode': mode.value, 'host': host_id, 'offers': len(settlement.verdicts),
+            'accepted': accepted, 'declined': len(settlement.verdicts) - accepted,
+            'cost_usd': result.cost_usd if result else 0.0,
+            'duration_ms': result.duration_ms if result else 0,
+            'turns': result.turns if result else 0,
+        })
+
+    def _emit_rider_event(self, event_type: EventType, data: dict[str, Any]) -> None:
+        if self.event_store:
+            self.event_store.emit(event_type, task_id=self.task_id, phase='plan', data=data)
 
     def _emit_rider_offers_skipped(self, host_id: int, reason: SkipReason, error: BaseException) -> None:
-        if self.event_store:
-            self.event_store.emit(
-                EventType.rider_offers_skipped, task_id=self.task_id, phase='plan',
-                data={'host': host_id, 'reason': reason.value, 'error': f'{type(error).__name__}: {error}'},
-            )
+        self._emit_rider_event(EventType.rider_offers_skipped, {
+            'host': host_id, 'reason': reason.value, 'error': f'{type(error).__name__}: {error}',
+        })
 
     def _completion_prompt_builder(self) -> PromptBuilder:
         """The completion pass's prompt builder: the architect finishes the PARTIAL plan on disk.
@@ -7889,6 +8083,7 @@ class TaskWorkflow:
         """
         assert self.artifacts is not None and self.initial_plan is not None
         self.artifacts.write_plan(self.initial_plan)
+        self._abandon_unfinished_rider_pass()
         if self.initial_plan_origin == 'injected':
             self.artifacts.confirm_injected_plan()
         plan = self.artifacts.read_plan_model()
@@ -11851,6 +12046,13 @@ class TaskWorkflow:
                 self.metrics.execute_iterations - self.metrics.progress_resume_total
                 >= iteration_cap
             ):
+                undone = self.artifacts.get_pending_steps()
+                if only_rider_steps(undone):
+                    logger.info(
+                        'Task %s: EXECUTE ends at its iteration cap with only rider steps undone: %s',
+                        self.task_id, [step.get('id') for step in undone],
+                    )
+                    return await self._finish_execute()
                 # Iteration cap reached (progress-resumes excluded from the
                 # count — see progress_resume_total above).  If the most-recent
                 # batch of iterations were all zero-output timeouts

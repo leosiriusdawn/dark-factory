@@ -910,7 +910,7 @@ def _derive_module_runs(
     worktree_reader: Callable[[str], str | None],
     role: Literal['merge', 'task'] = 'task',
     *,
-    list_py_under: Callable[[str], list[str]] | None = None,
+    scan_leg: Callable[[tuple[str, ...]], _LegScan],
 ) -> list[PlannedRun]:
     """Derive one ModuleConfig's PlannedRuns — one per (module, tool) slot.
 
@@ -1104,7 +1104,7 @@ def _derive_module_runs(
         elif role == 'task' and production_trigger is not None:
             runs.append(_task_role_production_pytest_run(
                 mc.prefix, mc.test_command, production_trigger, collectable_tests,
-                whole_tree_guard_family(_collection_roots(mc), list_py_under, worktree_reader),
+                scan_leg(_collection_roots(mc)).guard_family,
                 worktree_reader,
             ))
         elif collectable_tests:
@@ -1185,6 +1185,29 @@ def whole_tree_guard_family(
         path for root in roots for path in list_py_under(root)
         if is_whole_tree_guard_module(worktree_reader(path)) and is_collectable_test_file(path)
     }))
+
+
+@dataclass(frozen=True)
+class _LegScan:
+    """What one listing of a leg's collection roots found; *files* is None when no lister was supplied."""
+
+    files: frozenset[str] | None
+    guard_family: tuple[str, ...]
+
+
+def _scan_leg(
+    roots: tuple[str, ...],
+    *,
+    list_py_under: Callable[[str], list[str]] | None,
+    worktree_reader: Callable[[str], str | None],
+) -> _LegScan:
+    if list_py_under is None:
+        return _LegScan(files=None, guard_family=whole_tree_guard_family(roots, None, worktree_reader))
+    listed = {root: list_py_under(root) for root in roots}
+    return _LegScan(
+        files=frozenset(path for paths in listed.values() for path in paths),
+        guard_family=whole_tree_guard_family(roots, listed.__getitem__, worktree_reader),
+    )
 
 
 def _task_role_production_pytest_run(
@@ -2309,7 +2332,8 @@ def derive_verify_plan(
     (a worktree-root-relative path to the root-relative ``.py`` files at or
     under it, collectable or not) is how the task-role floor enumerates a
     module's whole-tree guard family; without it that floor stays the
-    owning-module full suite.
+    owning-module full suite. A leg's roots are listed and scanned once per
+    plan, for the floor and the selector alike.
 
     Fallback branch (*module_configs* empty): a single synthetic
     ``'__fallback__'`` module is derived from *config*'s global commands via
@@ -2368,16 +2392,19 @@ def derive_verify_plan(
     selector that fails is logged and leaves the floor plan, recorded with no
     selector; an ``on`` one raises.
     """
+    scan_leg = functools.cache(
+        functools.partial(_scan_leg, list_py_under=list_py_under, worktree_reader=worktree_reader),
+    )
     plan = _floor_plan(
         existing_files, module_configs, config, worktree_reader, role,
-        list_py_under=list_py_under, fallback_test_floor=fallback_test_floor, screen=screen, selection=selection,
+        scan_leg=scan_leg, fallback_test_floor=fallback_test_floor, screen=screen, selection=selection,
     )
     if role != 'task' or task_selector is None:
         return plan
     if task_selector.mode is SelectorMode.ON:
-        return _with_task_selector(plan, module_configs, task_selector, worktree_reader, list_py_under)
+        return _with_task_selector(plan, module_configs, task_selector, worktree_reader, scan_leg)
     try:
-        return _with_task_selector(plan, module_configs, task_selector, worktree_reader, list_py_under)
+        return _with_task_selector(plan, module_configs, task_selector, worktree_reader, scan_leg)
     except Exception:
         logger.warning(
             'task selector (%s): no would-be selection for this verify; it runs and records its floor',
@@ -2393,7 +2420,7 @@ def _floor_plan(
     worktree_reader: Callable[[str], str | None],
     role: Literal['merge', 'task'],
     *,
-    list_py_under: Callable[[str], list[str]] | None,
+    scan_leg: Callable[[tuple[str, ...]], _LegScan],
     fallback_test_floor: bool,
     screen: TaskScreen | None,
     selection: LeftOut | None,
@@ -2436,7 +2463,7 @@ def _floor_plan(
             else:
                 module_runs = _derive_module_runs(
                     mc, existing_files, worktree_reader, role=role,
-                    list_py_under=list_py_under,
+                    scan_leg=scan_leg,
                 )
                 if never_cached_trigger and _runs_on_every_production_diff(mc):
                     module_runs = _with_never_cached_suite(module_runs, mc, never_cached_trigger)
@@ -2461,7 +2488,7 @@ def _with_task_selector(
     module_configs: Sequence[ModuleConfig],
     selector_input: TaskSelectorInput,
     worktree_reader: Callable[[str], str | None],
-    list_py_under: Callable[[str], list[str]] | None,
+    scan_leg: Callable[[tuple[str, ...]], _LegScan],
 ) -> VerifyPlan:
     """*plan* with the selector's decision for every registered test leg it runs, each run rewritten when ON.
 
@@ -2476,7 +2503,7 @@ def _with_task_selector(
         if mc is None or not mc.test_command or not _runs_a_test_leg(run):
             runs.append(run)
             continue
-        decision = select_leg(selector_input, _leg_facts(run, mc, worktree_reader, list_py_under))
+        decision = select_leg(selector_input, _leg_facts(run, mc, scan_leg))
         decisions.append(decision)
         on = selector_input.mode is SelectorMode.ON
         runs.append(_run_as_selected(run, mc.test_command, decision, selector_input, worktree_reader) if on else run)
@@ -2486,24 +2513,21 @@ def _with_task_selector(
 def _leg_facts(
     run: PlannedRun,
     mc: ModuleConfig,
-    worktree_reader: Callable[[str], str | None],
-    list_py_under: Callable[[str], list[str]] | None,
+    scan_leg: Callable[[tuple[str, ...]], _LegScan],
 ) -> LegFacts:
-    """What the selector needs of *run*'s leg; the roots are listed once, and not at all for a leg run whole."""
+    """What the selector needs of *run*'s leg, which is not scanned at all when the plan runs it whole."""
     roots = _collection_roots(mc)
     module = _leg_module(run.module_prefix)
     if run.scope_kind is ScopeKind.FULL_SUITE:
         return LegFacts(module=module, roots=roots, floor=(), plan_full=True, guard_family=())
-    listed = None if list_py_under is None else {root: list_py_under(root) for root in roots}
+    scan = scan_leg(roots)
     return LegFacts(
         module=module,
         roots=roots,
         floor=_selected_files(run.to_dict()),
         plan_full=False,
-        guard_family=whole_tree_guard_family(roots, None if listed is None else listed.__getitem__, worktree_reader),
-        collectable=None if listed is None else frozenset(
-            path for paths in listed.values() for path in paths if is_collectable_test_file(path)
-        ),
+        guard_family=scan.guard_family,
+        collectable=None if scan.files is None else frozenset(filter(is_collectable_test_file, scan.files)),
     )
 
 

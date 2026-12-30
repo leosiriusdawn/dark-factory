@@ -59,8 +59,10 @@ a recording needs no declared input list.
 
 It fails only where something the process depends on was not observed. Known cases, which nothing here prevents
 and only the loop or the spot check can find: time and date, randomness (random devices included), scheduling,
-the modification times and sizes a `stat` returns, and a shared path that is changed and put back, or made and
-removed, between a decision and the end of its session. A8.4 closes the others that were found in review.
+the modification times and sizes a `stat` returns, how much memory is free and how fast the processor runs now, a
+file of `/proc` or `/sys` that changed between the test's read and the collector's, and a shared path that is
+changed and put back, or made and removed, between a decision and the end of its session. A8.4 closes the others
+that were found in review.
 
 **Why this is not stage 2's design.** A pytest test shares a process with others, so its inputs must be
 inferred from the functions it executed. These units do not. Stage 2 (task 13342) stays as it is.
@@ -98,7 +100,10 @@ before they take effect, and how each unit that ran ended, a stop by the runner 
 
 The *report* (`df.verify-report/1`) holds the host, how the session ended, the programs built and left out with
 their tests, and per unit what was decided, the reason, how it ended, its CPU and the tracer's; the new
-recordings; the divergences with their traces; the draw; and the canary's result. It is complete when its last field
+recordings; the divergences with their traces; the draw; and the canary's result. For a unit whose recording did
+not hold it also names the first observation of the most recent one that no longer answered. The report, the
+recordings and what `open` keeps of a pass write each observation, observation set, launch and variable once and
+name it by number, because the units of a session repeat most of them. The report is complete when its last field
 says so. The dispatcher joins the reports of a verify's commands: it counts the verify once, and applies R1, R2 and
 R7 to all of them together.
 
@@ -184,9 +189,12 @@ parser drops the rename and removal calls strace prints. It also resolves `..` i
 wrong behind a symbolic link, and it misses changes made through an open descriptor: strace is not asked for
 `fchmod` and `ftruncate`, and a `utimensat` that names no path is not parsed. Leaf B adds a start outside pytest,
 the parsing of writes, those three, and the path as the program gave it; a path it cannot resolve for certain
-makes the unit unrecordable. `df_access_classes.py::classify` stays the one table of what kind of path an access
-touched. The table below says what is stored for each kind, and is where A8 differs from A7: A7 ignores host
-libraries, A8 hashes them.
+makes the unit unrecordable. A `..` behind a directory that is missing when the collector looks is certain, as the
+absence it is, only when the test asked for that directory's own `..` and got no such file. That the directory is
+missing now proves nothing by itself: those of `/proc` and `/sys` come and go, and a second root may be mounted in
+the test's own namespace, where the collector does not see what the test saw.
+`df_access_classes.py::classify` stays the one table of what kind of path an access touched. The table below says
+what is stored for each kind, and is where A8 differs from A7: A7 ignores host libraries, A8 hashes them.
 
 | Observed | Stored as |
 |---|---|
@@ -198,6 +206,7 @@ libraries, A8 hashes them.
 | a directory opened | the names and types of its entries |
 | a Python bytecode file | its content, and that of the source file it was compiled from. Without that source, the unit is not recorded. Python compares only the source's time and size, so the source's content is asked too |
 | a device, pipe or terminal | its type |
+| a file or directory of `/proc` or `/sys`, unless a row below names it | as the rows above say for its kind, but of `/proc/cpuinfo` everything except `cpu MHz` and `bogomips`, and of `/proc/meminfo` and each node's `meminfo` only the totals and the huge page size |
 | anything the unit's own process tree made inside its temporary directory | nothing |
 | a path on the ignore list (`/proc/self`, cgroup files, `/dev/null`) | nothing |
 | a write anywhere else, except to an `--output` | the unit is not recorded: another unit may depend on it. A write is an open that is not read-only, and any call that creates, removes, renames, links or changes a file's metadata |
@@ -205,7 +214,16 @@ libraries, A8 hashes them.
 
 **What the unit saw, and not what came later.** The collector reads these answers after the unit has ended, so it
 must know that nothing changed in between. An observed file outside the unit's temporary directory counts only if
-its change time is older than the unit's start. Otherwise the unit is not recorded.
+its change time is older than the unit's start. Otherwise the unit is not recorded. The units that are final when
+the collector looks are read together: each question is asked once, after all of them have ended, and each unit
+compares the answer's change time with its own start.
+
+**The kernel's own files.** The change-time rule leaves out `/proc` and `/sys`. The kernel sets that time when it
+makes the inode in memory, at the first look, so the rule would refuse units that read unchanged files and would
+not show the changed ones. Three kinds of these files also mix what the machine is with what it is doing. In
+`cpuinfo`, `cpu MHz` moves at every read and `bogomips` from one boot to the next; both are left out by name, so a
+line nobody listed costs replays and cannot hide an input. In a `meminfo` about half the lines move, so there the
+lines that are kept are named. All measured on 2026-12-30, kernel 7.0.
 
 **Tests that write for each other.** This concerns paths in a directory a verify can write: `target/`, anything
 untracked in the checkout, `/tmp`. An answer about one counts for a recording only if the path has not changed
@@ -228,7 +246,8 @@ command it was really given with the recorded one. If they differ, the unit runs
 as of no use to `begin`. An infra or GUI unit is long enough that its `run` may start Python once to decide. The
 first call of a session starts the collector and `close` ends it; it also ends by itself when the command's
 process tree is gone. `begin` and `close` return only after it has read every unit that ended before them, so
-that the next pass's build does not change files it has yet to read.
+that the next pass's build does not change files it has yet to read. The end of a session, by `close` or without
+it, deletes the temporary directories of units nobody read; their traces stay in the session directory.
 
 Units not recorded are counted by reason in the report. No task is filed for them in this version: by text
 search 72 of 315 reify infra scripts touch git's store and 74 of 439 files of infra tests name a fixed `/tmp`
@@ -249,6 +268,17 @@ count, affinity and resource limits the unit starts with are part of the command
 A checkout can be seen at two roots (reify's scripts run at the real path, its cargo children at
 `/opt/reify-canon/ws`); the policy names the second, and both map to one relative path. The path a program was
 built at is a fact of the build, so a host that builds elsewhere does not match.
+A path that a `..` takes across the checkout's edge, out of a root or into one, makes the unit unrecordable,
+unless it leads somewhere nothing is stored for. The roots have different neighbours, and the stored command
+does not say at which root the unit ran, so neither a relative nor an absolute path would name the same file at
+the next run. Beneath a root, a `..` is followed from where the symlinks before it lead, as the kernel follows
+it. Outside, a path goes by its text: one that enters the checkout through a symlink is stored as given, because
+the stored command names it that way too, whichever root the unit ran at. A path that stays inside, such as
+`sub/../data.txt`, and one through a symlink that leads out of the checkout with no `..` after it are stored as
+given. A path is found to lie beneath a root by its names, so a repeated `/`, a trailing one and a `.` count for
+nothing there and are left out of the stored relative path. A unit that found a path missing only because of a
+trailing `/` (`test -d data.txt/` on a regular file) is therefore not recorded, and is counted as changed since
+it started.
 
 ### Invariants
 
@@ -298,7 +328,9 @@ second channel: before the verify, the recordings go as one compressed file into
 runner, readable by its user only; after it, the report comes back the same way. Both are removed with the
 session. A transfer that fails means a verify without the cache, and the event says so. Recordings that would
 exceed a stated size are sent newest first, and the report says how many were not (I10). Recordings serve
-across hosts (A6): a host whose libraries differ observes different content and misses.
+across hosts (A6): a host whose libraries differ observes different content and misses. A test that loads hwloc
+(reify_eval's do, through TBB) reads `/proc/cmdline` and the machine's DMI names, so its recording holds only on
+the host that made it, and until that host's next kernel update.
 
 Preparing, sending, parsing and backing all handle tens of thousands of rows, so they run off the event loop,
 with one batched read (I7).
@@ -312,6 +344,8 @@ with one batched read (I7).
 | Observations of a Rust test | median 0 repository files, about 126 host files, about 60 absent paths; 5 distinct host sets in 55 tests |
 | Starting Python once per test | about 110 ms of CPU with the tracer's module imported, three times the tracing itself |
 | The first verify, a new toolchain, or a changed host library | every recording misses: a full traced run |
+| The collector | 12 to 16 ms of CPU per test of 973 observations, in sweeps of 300 real `reify_eval` tests (2026-12-30, workstation with 32 threads, load 50 to 185). That is about the rate at which reify's pass ends tests, so on a loaded host `close` finishes a backlog |
+| `open` for reify's full debug pass, 837 programs and 36,789 tests | 21 to 83 s of wall time with no recordings, and 64 to 65 s when every test has one that holds, which writes three files a test instead of one (same day and host, load 50 to 130, the programs' contents in the page cache) |
 | Log mode | the tracing cost on every verify, with no saving, until the class turns on |
 | The spot check | about 2% of what is saved |
 | The canary | a few short runs in one session a day per host; not part of the time in which `begin` counts as late |
@@ -551,7 +585,8 @@ must run. Leaving out binaries that tests start. Dark-factory's own suite.
 3. Whether git commands that only read the index can be stored as the tracked file list instead of being
    live. Decide from the counts of the first log-mode week.
 4. The time limit after which a call counts as late (R1). Suggested: 120 s for `begin` and `open`, measured
-   on a loaded host. Decide in C2.
+   on a loaded host. Decide in C2. Decided, and it stands for `open` at reify's size: 21 to 83 s at a load of
+   50 to 130 (A8.5).
 5. Function-level records. Not built. Look again if, once Rust has been on for a month, more than half of the
    Rust test time still run belongs to programs whose content changed; measure then on consecutive merges.
    `entered_functions.c` in the evidence folder is a working recorder.

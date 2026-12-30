@@ -479,6 +479,15 @@ deleted past 30 days, then oldest-first until the tree is under 500MB
 (`verify.py::_prune_archive`). `flaky-ledger.jsonl` sits one level up, in
 `data/verify-logs/` itself, and is deliberately outside that sweep.
 
+**A review checkpoint's Phase 1 keeps its logs in the same tree**, at
+`review-phase1/<stamp>-<sha12>/<module>/<leg>.run-<n>.log`
+(`orchestrator/src/orchestrator/leg_logs.py::LegLogs`), where `<sha12>` is the
+commit it measured and `<module>` is `__global__` for the project-wide commands.
+Green and red legs alike get one file per run, so a retry never overwrites the
+run it repeats. Each file is streamed while its leg runs, so the log of a leg
+killed at its command timeout stops where the leg died. These directories hold no
+plan, summary or junit, and the retention above covers them.
+
 ### The per-test outcome store (`data/orchestrator/verify_outcomes.db`)
 
 Every test a recorded verify leg ran, kept past the verify-logs junit
@@ -1841,7 +1850,7 @@ through the **B3 low-risk gate** instead of spawning an interactive
   sub-agent hands its `request_id` back to the watcher, which resumes
   polling it to terminal in a fresh background sub-agent. Only an entry
   still queued at the ceiling is cancelled. A submission superseded by a
-  coalesce train that has not resolved by the ceiling is handed back and
+  successor that has not resolved by the ceiling is handed back and
   resumed the same way, never cancelled.
 - Anything else (drift, an aborted low-risk attempt, a capped budget) is
   left pending, written to the project's `afk-digest.md`, and recorded as
@@ -2642,9 +2651,8 @@ worker for the same ref. Always go through `/merge-queue`:
    <!-- merge-state-vocab:end -->
 4. Poll `merge_status(request_id)` on a 15s→60s backoff (or the server's
    `eta_seconds` if given) until terminal. `state: "superseded"` means your
-   request was absorbed into an in-flight coalesced train — poll
-   `superseded_by` instead of falling back to a direct merge, which would
-   race the train.
+   request was replaced by a successor — poll `superseded_by` instead of
+   falling back to a direct merge, which would race the successor.
 5. **Direct-merge fallback** is only for the escalation MCP being
    genuinely unreachable (orchestrator not running) — never as a shortcut
    when the queue is merely slow.
@@ -3901,8 +3909,11 @@ this is the order to run them in. `<host>` is the host's name in the roster.
    its exit code.
 3. **Check:** `scripts/deploy/check_verify_host.py <host>` on its own, at any
    later time; `--json` for a record.
-4. **Restart the project's orchestrator.** The roster entry is its runner
-   list, and the roster is restart-tier.
+4. **Reload each orchestrator whose project the entry names**
+   (`mcp__escalation__reload_config` on each). The host joins benched in
+   class `admission` until a reprobe sweep finds it ready; see "Taking a
+   verify host in or out of service by reload" below. An orchestrator started
+   without a deployed sha refuses the host as `restart_required`: restart it.
 5. **Preflight** with `orchestrator verify-host-preflight --runner <host>`
    once task β has landed: it runs the project's full gate on the host
    through the production dispatch path.
@@ -4037,14 +4048,15 @@ orchestrator restart, or via the operator clear. A transport failure never
 makes a bench sticky and never downgrades a skew bench.
 
 The operator clear is the escalation MCP tool
-`clear_verify_host_quarantine(host)`. It frees the host without probing it
+`clear_verify_host_quarantine(host)`. It frees the host without probing its health
 (use it once the cause is fixed), resolves the open unreachability, skew and
 low-disk L1s, and returns `{host, cleared, quarantine_class, was_sticky, bench_reason,
 benched_since}`, plus `reason` only when nothing was cleared. `bench_reason`
 and `benched_since` describe the bench the clear found, even when it did not
 clear it (None when the host was not benched), and a clear drops a divergence bench's stored reason. A PARKED
 slot is still freed only after a clean probe shows no stale verify running
-there. Like a restart, a clear resets the host's per-commit sticky count, so
+there, and an `admission` bench only once `ensure-gate` passes on the host and
+no verify whose cancel failed before the host was retired still runs there. Like a restart, a clear resets the host's per-commit sticky count, so
 its next skew bench is a first one again.
 
 **When a drift check runs** (task 11001). Every
@@ -4059,12 +4071,13 @@ remote verdict is accepted as that host's leg; otherwise that leg runs too.
 Each leg that runs takes its host's next free slot, ahead of queued merges. It
 honours the operator halt and the restart drain, and while it holds the slot
 it shows in `merge_heartbeat` `occupancy.leases` with activity `drift_check`.
-A remote leg whose host is quarantined or no longer a verify host moves to an
-eligible remote (logged at INFO) and stays there across a restart (task 7316).
+A remote leg whose host is quarantined, retiring (task 11735) or no longer a
+verify host moves to an eligible remote (logged at INFO) and stays there across
+a restart (task 7316).
 A leg held by a halt, by a remote it cannot claim when no other remote is
-eligible, by a warm lane that cannot be seeded, or by a busy persistent
-merge-verify lane runs nothing, logs why at INFO, and stays owed until a later
-landing re-arms it.
+eligible, by a remote that retired while the leg waited for it, by a warm lane
+that cannot be seeded, or by a busy persistent merge-verify lane runs nothing,
+logs why at INFO, and stays owed until a later landing re-arms it.
 The owed check, its sample and each recorded leg persist in
 `data/orchestrator/drift_check_state.json`, so a restart resumes a killed leg
 on the same commit. The env probes run once, at the tick that makes a check
@@ -4169,6 +4182,86 @@ shows the reading that triggered it.
 unit: the commit each unit's verify wire path was imported from, read from
 its fleet heartbeat. Units at different commits build different gate
 directories; they never share or overwrite one.
+
+### Taking a verify host in or out of service by reload (task 11735)
+
+A verify host joins or leaves a running orchestrator with no commit and no
+restart (`plans/verify-host-roster-and-rented-trial-prd.md` §6.3). Edit the
+roster file (or an inline `verify_runners` entry), then call
+`mcp__escalation__reload_config` on **every** orchestrator whose project uses
+the host: each process has its own pool, and nothing reloads the others for
+you.
+
+- **Out of service, or benched on purpose:** set `enabled: false` on the host
+  (or remove it) and reload. A host no merge verify holds leaves at once. A
+  host whose slot a merge or drift verify holds is **draining**: it takes no
+  new merge, drift or task verify, the running verify finishes to its verdict,
+  and the host leaves when that lease is released. A task verify already
+  running there finishes too; the host's task gate grants no new turn.
+- **Into service:** set `enabled: true` (or add the host) and reload. The host
+  joins benched in class `admission` and takes no verify until a reprobe sweep
+  (at most `verify_host_reprobe_interval_s`, default 120 s, later) finds
+  `ensure-gate` passing and, when a cancel failed on the host before it was
+  retired, that cancelled verify no longer running there. A bench for another
+  reason in the meantime skips neither check.
+  `clear_verify_host_quarantine(host)` runs the same two checks at once. While
+  it is not admitted, the row's bench reason names the last refusal, and it
+  alarms on the unreachable ladder (`verify_host_unreachable`). Enabling a draining
+  host again (`undrain`) keeps its running lease, but only when it was
+  disabled with `enabled: false`: a host removed from the roster while it
+  drains is refused until it has left, even when it is put back disabled.
+- **Live fields** are `enabled` and `task_slots`. A host's `task_slots` is how
+  many task-verify turns it takes: unset means `verify_admission_task_slots`,
+  `0` means merge verifies only. A changed value applies at the next grant,
+  and queued task legs are re-offered in the same reload.
+- **Identity fields** are every other runner field (`ssh_host`, `git_remote`,
+  `config_path`, `df_checkout_path`, `gate_checkouts_path`,
+  `project_checkout_path`, `watchdog_heartbeat_timeout_secs`,
+  `min_free_disk_gib`). The host's runner is built from them, so a change is
+  refused for that host as `restart_required` and its running entry is kept.
+  To change one without a restart, add the host under a new name and disable
+  the old one.
+
+**Reading the reload's `verify_hosts` rows.** There is one row per host the
+reload moved, `{name, action, disposition, reason, speculation_headroom}`;
+`action` is `admit`, `undrain`, `retire`, `retune` or `refused`.
+
+- `applied`: the change took effect.
+- `restart_required`: the action is `refused`, and `reason` says why: this
+  orchestrator has no deployed sha (no gate to push to the host), an identity
+  field changed, or the host is still draining, under its old identity or
+  after its removal (reload again once it has left). The running entry is kept.
+- `refused`: the whole reload rolled back (`reloaded: false`), so no host
+  change was applied; `reason` carries the reload's error.
+
+A roster or yaml that fails to load fails the whole reload closed:
+`reloaded: false`, `error` names the file, `verify_hosts` is `[]`, and the
+running hosts are untouched. A roster that fails to parse is never read as
+"no hosts". `speculation_headroom` is the remote hosts declared at start,
+enabled or not, less the hosts enabled after the reload. The merge lane's
+speculation depth is sized once at start from the declared count, so below 0
+an admitted host may idle until the next restart; declare a future host with
+`enabled: false` to keep its room.
+
+**Reading `get_merge_queue()` host rows.** Each row carries `membership`
+(`active` or `draining`), `draining_since` (when the host was retired, else
+null) and `task_slots` (its declared task-verify turns). An admitted host shows
+`quarantined: true` with `quarantine_class: 'admission'` until it is
+readmitted. A draining host's row goes when it leaves.
+
+**Events** (runs.db; every payload carries `host`): `verify_host_admitted`
+(`action` `admit` or `undrain`), `verify_host_retiring` (a busy host began
+draining), `verify_host_retired` (`drained_secs`, `parked_at_retire`, and
+`resolved_alarms`: its open unreachable, skew, low-disk and gate-reaper alarms are resolved
+on evidence `host_retired`), `verify_host_retuned` (`changed_fields`) and
+`verify_host_bench_ignored` (a bench requested for a draining host, or for one
+the lane no longer manages, recorded nothing). Every reload also writes a
+`config_reload` row holding the whole report.
+
+**At a restart** membership is rebuilt from the roster: every enabled host
+starts free and unbenched, draining is forgotten and the admission bench is
+dropped. Bench alarms an earlier process left open are resolved as for any
+restart (see "Reading a verify-host bench" above).
 
 ### The remote gate reaper and its `gate_reaper_stale` L1 (task 8520)
 
@@ -5071,13 +5164,18 @@ write it.
   every attempt, so a resumed session gets the current composition. A role
   name no dispatch uses logs a WARNING. Human gate task 10455 runs a
   behavioural check before any production yaml sets it.
+- `verify_runners` (task 11735), inline or from the roster file, planned host
+  by host: a host's `enabled` and `task_slots` reload, while its identity
+  fields are restart-tier for that host. Read the report's `verify_hosts`
+  rows; see [Taking a verify host in or out of service by
+  reload](#taking-a-verify-host-in-or-out-of-service-by-reload-task-11735).
 
 **Red tier (restart-only — the edit is accepted into the file but has no
 effect until a full restart):**
 
 - `max_concurrent_tasks`
 - `main_health_fix_reserved_slots`
-- Pool sizes / `verify_runners`
+- Pool sizes
 - `escalation` bind host/port
 - `sandbox.backend`
 - `project_root`
@@ -8975,7 +9073,7 @@ declared registry and its `LoadState`-aware detector).
 | 03:15 | Scheduled memory evals (produce, judge, file `eval_regression`); runs for hours because of e6, see its section | `fused-memory-memory-eval.timer` |
 | 03:30 | fused-memory flag-marker drain | `fused-memory-flag-marker-sweep.timer` |
 | 03:45 | Quality-metrics snapshot of main, one instance per Python project (no LLM, never commits) | `quality-snapshot@.timer` |
-| 04:30 | Legibility trickle health probe | `legibility-trickle-health@.timer` |
+| 04:30 | Legibility trickle health probe (starts once that project's 03:00 run has ended) | `legibility-trickle-health@.timer` |
 | 05:00 | Canonical/topic coverage census + retro-stamp rehearsal | `memory-metadata-coverage-census.timer` |
 | 05:30 | Cross-project return brief (Fable prepare + render) | `return-brief.timer` |
 | 06:00 | INV-12 owner sweep | `exception-owner-sweep.timer` |
@@ -9516,9 +9614,21 @@ everything already on disk.
   has no verify logs before its first verify, and a host that has not run
   pytest has no base temp. The full tree list, with each root's required
   flag, is `scripts/transcript_secret_sweep.py::swept_trees`.
-- **What it matches.** Only the live values the sweep's own environment holds.
-  The wrapper sources the repo `.env` for them. It never matches a token-shaped
-  pattern. A value is matched in the form the file holds it: JSON-escaped in
+- **What it matches.** Only live values, from two sources. The first is the
+  sweep's own environment, for which the wrapper sources the repo `.env`. The
+  second is the host CLI proxy's client keys, which
+  `shared/src/shared/cli_proxy.py::proxy_client_keys` reads from `client.env`
+  and `config.yaml` in `~/.config/cliproxyapi` (`--cli-proxy-dir`). A report
+  names this host's own key `CLI_PROXY_CLIENT_KEY`, and names each other key
+  `CLI_PROXY_ACCESS_KEY_<n>`: entry n, counted from 1, of `access.api-keys` in
+  `config.yaml` when the sweep ran. That entry is the key to rotate. A key
+  `.env` also holds keeps its `.env` name. The proxy's keys are matched because
+  a line-based `sed` over `config.yaml` hides none of them: they are list items
+  on the lines below `api-keys:` (task 15604). It never matches a token-shaped
+  pattern, nor a value shorter than
+  `shared/src/shared/secret_redaction.py::MIN_REDACTABLE_LEN` characters. A
+  proxy key that short is reported as a shortfall; a short environment value is
+  not. A value is matched in the form the file holds it: JSON-escaped in
   `*.jsonl` and `*.json`, raw or JSON-escaped in a `*.log`, a `*.bin` or an
   `env-dump`, and entity-escaped in junit text and attribute values. A value a
   log cut short is matched too: at least
@@ -9536,8 +9646,9 @@ everything already on disk.
   redacted, and the escalation names the path, the line and the variable.
 - **What it cannot see.** A secret defined only in another factory project's
   own `.env` (simple-algo's `KRAKEN_API_KEY`, say). The wrapper sources
-  dark-factory's `.env` alone, so such a value is never matched. Task 6820
-  filed this gap as a follow-up.
+  dark-factory's `.env` alone, and the only other files the sweep takes values
+  from are the CLI proxy's, so such a value is never matched. Task 7542 tracks
+  this gap.
 - **What it files.** One `risk_identified` info escalation per sweep that
   redacted or refused anything. Its detail lists each refused line first
   (path, line number, variable), then one line per directory group: the first
@@ -9556,8 +9667,10 @@ everything already on disk.
 - **What it files when it cannot cover its roots.** When the sweep cannot run
   (no secret-bearing values in its environment, e.g. `.env` moved or its
   variables renamed), cannot find a required root, cannot read an
-  orchestrator unit, or finds no unit naming a project root (a renamed or
-  moved unit), it files one `infra_issue` info escalation (task_id
+  orchestrator unit, finds no unit naming a project root (a renamed or
+  moved unit), finds a CLI proxy file that does not parse or lists no
+  client key (the other file's keys are still swept), or finds a proxy key too
+  short to match, it files one `infra_issue` info escalation (task_id
   `transcript-secret-sweep-shortfall`) naming each shortfall, and exits 2.
   The wrapper still exits 0, as every §12 job does, so the escalation is the
   signal. A failing night re-files: one escalation per night until it is
@@ -9570,7 +9683,8 @@ everything already on disk.
   (`--host-configs-dir`, the laptop) has no archive requirement: a verify host
   archives no agent transcripts, and none of the laptop's four roots had an
   archive when measured on 2026-11-19. Under `--dry-run` or `--no-escalation`
-  a shortfall is printed and exits 2 but is not filed. The wrapper resolves
+  a shortfall is printed and exits 2 but is not filed. A host with no CLI proxy
+  files has no proxy, which is not a shortfall. The wrapper resolves
   `uv` via `scripts/lib/resolve_uv.sh`, so a boot catch-up run without the
   login PATH still finds it.
 - **What it skips.** Files modified in the last 15 minutes, which a live
@@ -10163,6 +10277,24 @@ dark_factory's one-off backfill since 2026-10-08 is task 9986.
 escalation if the pipeline has stopped producing, or if a census the trigger
 fired never advanced census-state.
 
+**When it runs.** The timer fires at 04:30, but the unit is `After=` its own
+project's `legibility-trickle@`, so the probe starts, and its verdict arrives,
+once that night's run has ended, possibly hours later. The slot alone does not
+give that order: since task 8260 each pass waits for its merge-queue landing,
+and the night of 2026-12-17 took 5h24m. systemd reports an empty
+`ExecMainExitTimestamp` while a run is in flight as well as before the first
+one since boot, so `check_trickle_liveness.sh` run by hand during a night still
+answers "has never run". `TimeoutStartSec=82800` on the trickle bounds the
+wait; without it a wedged night would hold the probe back forever, silently.
+
+One case stays unordered: `After=` waits only for a run already queued, and
+after a boot each timer's catch-up takes its own random delay of up to 300 s,
+so the probe can start first. The progress probe then judges the previous
+record, and passes its freshness check unless that record is already past
+72 h. The liveness probe fails whatever the window: systemd forgot the exit
+timestamp at the boot, so it answers "has never run". That run is DEGRADED in
+the journal, and posts nothing unless another probe fails too.
+
 **Why it exists** — this section is the single home for that argument; the
 code, unit and test sites cite it rather than restating it. Before task 4514
 nothing ran either probe. Every repo-wide reference to them was prose, a
@@ -10220,6 +10352,12 @@ checkout without `check_trickle_health.py` goes `Result=failed` nightly):
 ```bash
 scripts/legibility/install-trickle-health-timer.sh <project_id>
 ```
+
+The installed units are copies, so an edit to a unit template reaches the host
+only when its installer is re-run: this one for `legibility-trickle-health@`,
+`install-trickle-timer.sh` for `legibility-trickle@`. Every project's instance
+shares the one installed template, so a re-run for any project updates them
+all.
 
 An agent session cannot run the installer: `~/.config/systemd/user/` is
 outside the sandbox write-set
@@ -10394,6 +10532,15 @@ unadvanced-fire streak. A non-zero exit is the authoritative signal whether or
 not the POST landed. The owed-date-past-recovery verdict posts like any other
 failing progress verdict. When its last night was deferred or failed, that
 night recorded `barren_escalated: false`, so nothing suppresses it.
+
+Two liveness-only failures have no nightly escalation behind them, so only the
+journal shows them. One is the boot catch-up under "When it runs" above. The
+other is a night stopped by `TimeoutStartSec` (`Result=timeout`). A pass
+stopped inside its own landing still posts the refused commit; stopped anywhere
+else, it posts nothing and records nothing. If that was the retry pass, the
+scheduled pass had already recorded, and nothing posts unless the owed date
+nears the end of its 7-day window. If it was the scheduled pass, the previous
+record stands, and posts once past 72 h unless a later night records first.
 
 The nightly escalates when the barren streak reaches its threshold
 (`trickle_state.DEFAULT_MAX_BARREN_RUNS` (3), or

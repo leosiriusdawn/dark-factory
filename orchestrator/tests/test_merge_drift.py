@@ -1633,6 +1633,92 @@ class TestARemoteLegMovesOffAnUnclaimableHost:
 
 
 # ---------------------------------------------------------------------------
+# task 11735: a host a config reload retires is never claimed by a drift leg
+# ---------------------------------------------------------------------------
+
+
+def _held_because(caplog: pytest.LogCaptureFixture, reason: str) -> bool:
+    return any(
+        r.levelno == logging.INFO and 'held a leg' in r.getMessage() and reason in r.getMessage()
+        for r in caplog.records
+    )
+
+
+@pytest.mark.asyncio
+class TestARetiringHostIsNeverClaimed:
+    """A draining host takes no drift leg; a leg already waiting on it when it leaves is held."""
+
+    async def test_a_draining_host_holds_its_owed_leg_naming_retiring(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        scene = _DriftScene.build(tmp_path, merge_verify_breadth='scoped')
+        merge = scene.allocator.acquire_remote(name='laptop')
+        assert merge is not None
+        assert scene.allocator.retire('laptop') == 'draining'
+
+        with caplog.at_level(logging.INFO, logger='orchestrator.merge_lane'):
+            legs = await scene.land(scene.check(), _laptop_verdict())
+            assert legs is not None
+            await _until(legs.done)
+            await legs
+
+        assert _held_because(caplog, 'remote laptop is retiring'), caplog.text
+        scene.remote.run_merge_verify.assert_not_awaited()
+        sample = scene.store.load().sample
+        assert sample is not None and sample.pending_legs == (DriftLeg.REMOTE,)
+        assert scene.allocator.is_draining('laptop') and scene.slot('laptop') == 'busy'
+
+    async def test_a_draining_first_host_moves_the_leg_to_an_eligible_remote(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        scene = _DriftScene.build(tmp_path, merge_verify_breadth='scoped')
+        desktop = scene.add_remote('desktop', AsyncMock(return_value=_PASS))
+        merge = scene.allocator.acquire_remote(name='laptop')
+        assert merge is not None
+        assert scene.allocator.retire('laptop') == 'draining'
+
+        with caplog.at_level(logging.INFO, logger='orchestrator.merge_lane'):
+            legs = await scene.land(scene.check(), _laptop_verdict())
+            assert legs is not None
+            await _until(legs.done)
+            await legs
+
+        desktop.run_merge_verify.assert_awaited_once()
+        scene.remote.run_merge_verify.assert_not_awaited()
+        assert _parity_remote_runners(scene) == ['desktop']
+        assert any(
+            'from laptop' in r.getMessage() and 'retiring' in r.getMessage() and 'to desktop' in r.getMessage()
+            for r in caplog.records
+        ), caplog.text
+
+    async def test_a_leg_waiting_on_a_host_that_leaves_is_held_and_holds_no_slot(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        scene = _DriftScene.build(tmp_path, merge_verify_breadth='scoped')
+        merge = scene.allocator.acquire_remote(name='laptop')
+        assert merge is not None
+
+        with caplog.at_level(logging.INFO, logger='orchestrator.merge_lane'):
+            legs = await scene.land(scene.check(), _laptop_verdict())
+            assert legs is not None
+            await _settle()
+            assert not legs.done(), 'the leg waits for the merge on the laptop'
+
+            assert scene.allocator.retire('laptop') == 'draining'
+            await scene.allocator.release(merge)
+            await _until(legs.done)
+            await legs
+
+        assert _held_because(caplog, 'remote laptop retired while the leg waited'), caplog.text
+        assert [r for r in caplog.records if r.levelno >= logging.WARNING] == []
+        scene.remote.run_merge_verify.assert_not_awaited()
+        sample = scene.store.load().sample
+        assert sample is not None and sample.pending_legs == (DriftLeg.REMOTE,)
+        assert [h['name'] for h in scene.allocator.host_states()] == ['local']
+        assert {h['slot_state'] for h in scene.allocator.host_states()} == {'free'}
+
+
+# ---------------------------------------------------------------------------
 # task 11001: a held leg (halt, unseedable lane) stays owed; no result resamples
 # ---------------------------------------------------------------------------
 

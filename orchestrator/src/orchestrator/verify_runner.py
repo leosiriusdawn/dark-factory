@@ -250,6 +250,7 @@ __all__ = [
     # β additions
     "HostLease",
     "HostAllocator",
+    "HostRetired",
     # α additions (task 2306 — laptop flock-guard contention outcome)
     "FLOCK_CONTENTION_CATEGORY",
     "make_flock_contention_result",
@@ -3159,18 +3160,24 @@ class RemoteRunner:
         except OSError:
             return 1  # non-zero → caller treats as cancel failure
 
+    @property
+    def cancelled_request_id(self) -> str | None:
+        """The request :meth:`cancel_verify` last signalled; None when this runner cancelled nothing."""
+        return self._cancelled_request_id
+
     async def probe_clean(self) -> bool:
-        """Probe whether the request this runner last cancelled still runs on its host.
+        """Whether the request this runner last cancelled has ended on its host; True, with no ssh, when it cancelled none."""
+        request_id = self._cancelled_request_id
+        return request_id is None or await self.request_has_ended(request_id)
+
+    async def request_has_ended(self, request_id: str) -> bool:
+        """Whether *request_id*, whichever runner sent it, no longer runs on this host.
 
         Only that request is probed (``remote_verify_process_pattern``), so a
         PARKED merge slot clears while a sibling task verify or another
-        project's verify runs there; with nothing cancelled there is nothing to
-        probe and no ssh is issued. Clean only when pgrep finds no match (rc 1):
-        any other rc, or an ssh failure, keeps the slot PARKED.
+        project's verify runs there. True only when pgrep finds no match (rc 1):
+        any other rc, or an ssh failure, says it may still run.
         """
-        request_id = self._cancelled_request_id
-        if request_id is None:
-            return True
         pattern = remote_verify_process_pattern(request_id)
         try:
             rc, _, _ = await self._run(
@@ -3178,7 +3185,7 @@ class RemoteRunner:
             )
             return rc == 1
         except Exception:
-            return False  # fail-safe: stay PARKED on any transport error
+            return False
 
     async def env_probe_run(self) -> EnvProbeSeam:
         """Open (or reuse) the probe ssh master, then return a probe seam for it.
@@ -5185,6 +5192,13 @@ def _with_reason(lease: HostLease | None, reason: RunnerReason) -> HostLease | N
     return None if lease is None else dataclasses.replace(lease, reason=reason)
 
 
+class HostRetired(Exception):
+    """The verify host a claimant waited on was retired from the allocator (task 11735)."""
+
+
+HostRetirement = Literal['dropped', 'draining', 'absent']
+
+
 @dataclass(eq=False)
 class _SlotClaim:
     """A claimant parked for *host*'s next free slot; *local_factory* builds a local lease's runner."""
@@ -5232,6 +5246,13 @@ class HostAllocator:
     BUSY   : slot is held by an in-flight verify
     PARKED : cancel-fail path — held + non-acquirable, pending pgrep probe
 
+    Membership (task 11735) is a separate dimension.  :meth:`admit` adds a
+    FREE remote.  :meth:`retire` drops a FREE or PARKED remote at once and
+    marks a BUSY one *draining*: never acquirable, its lease runs to its
+    verdict, and any release path drops it, including a failed cancel that
+    would otherwise PARK it.  :meth:`undrain` makes it active again under the
+    same lease.  A drop calls ``on_dropped(runner, parked_at_retire)``.
+
     PARKED is distinct from the shared quarantine set.  The inline probe in
     :meth:`cancel_and_release` frees the slot once ``probe_clean()`` reports
     clean; if that probe gives up, the slot stays PARKED until a later clean
@@ -5258,8 +5279,11 @@ class HostAllocator:
         *,
         quarantine: set[str] | None = None,
         local_name: str = LOCAL_VERIFY_HOST_NAME,
+        on_dropped: Callable[[Any, bool], None] | None = None,
     ) -> None:
         self._local_name = local_name
+        self._on_dropped = on_dropped
+        self._draining: set[str] = set()
         # Preserve insertion order: remote runners keyed by name
         self._remote_runners: dict[str, Any] = {r.name: r for r in remote_runners}
         # Slot state per host name (local first, then remotes in declaration order)
@@ -5278,8 +5302,8 @@ class HostAllocator:
         return list(self._slots.keys())
 
     def _is_acquirable(self, name: str) -> bool:
-        """FREE, and for a remote also not quarantined (local is the trust anchor)."""
-        if self._slots[name] != _SLOT_FREE:
+        """FREE and not draining, and for a remote also not quarantined (local is the trust anchor)."""
+        if self._slots.get(name) != _SLOT_FREE or name in self._draining:
             return False
         return name == self._local_name or name not in self._quarantine
 
@@ -5368,6 +5392,8 @@ class HostAllocator:
         """
         if name not in self._remote_runners:
             raise ValueError(f'acquire_remote_when_free: {name!r} is not a remote host of this allocator')
+        if name in self._draining:
+            raise HostRetired(f'verify host {name!r} is being retired')
         lease = self.acquire_remote(name=name)
         if lease is not None:
             return lease
@@ -5388,7 +5414,7 @@ class HostAllocator:
         elif claim.lease.done() and not claim.lease.cancelled() and claim.lease.exception() is None:
             lease = claim.lease.result()
             if self._admits(lease):
-                self._free(lease.name)
+                self._vacate(lease.name)
 
     def _offer(self, name: str) -> None:
         """Hand slot *name*, while acquirable, to the longest-waiting live claimant for that host."""
@@ -5435,6 +5461,13 @@ class HostAllocator:
         )
         return False
 
+    def _vacate(self, name: str) -> None:
+        """End the hold on slot *name*: a draining host leaves, any other goes back to FREE."""
+        if name in self._draining:
+            self._drop(name, parked_at_retire=False)
+        else:
+            self._free(name)
+
     def _free(self, name: str) -> None:
         """Set slot *name* FREE, unless a waiting claimant takes it first."""
         self._slots[name] = _SLOT_FREE
@@ -5444,16 +5477,16 @@ class HostAllocator:
         """Why no remote was taken; read before local is, so slot state is current."""
         if not self._remote_runners:
             return RunnerReason.LOCAL_ONLY_RULE
-        if any(self._slots[name] == _SLOT_BUSY for name in self._remote_runners):
+        if any(self._slots.get(name) == _SLOT_BUSY for name in self._remote_runners):
             return RunnerReason.REMOTE_BUSY
         return RunnerReason.REMOTE_QUARANTINED
 
     async def release(self, lease: HostLease) -> None:
-        """Release a held slot: to a waiting claimant, else back to FREE.  Idempotent."""
+        """Release a held slot: to a waiting claimant, else back to FREE; a draining host leaves.  Idempotent."""
         if not self._admits(lease):
             return
         if self._slots.get(lease.name) == _SLOT_BUSY:
-            self._free(lease.name)
+            self._vacate(lease.name)
         else:
             self._unpark(lease.name, expect_epoch=None, source='release')
 
@@ -5468,7 +5501,7 @@ class HostAllocator:
         the unhealthy remote host and free its lease before re-merge.  It is
         exercised by :class:`TestHostAllocatorQuarantine` unit tests.
         """
-        if not lease.is_local:
+        if not lease.is_local and lease.name not in self._draining:
             self._quarantine.add(lease.name)
         await self.release(lease)
 
@@ -5559,8 +5592,9 @@ class HostAllocator:
         Ordering matches the :attr:`host_names` property: ``_slots`` insertion
         order, i.e. local first, then remotes in declaration order.
 
-        Each dict is ``{'name', 'is_local', 'slot_state', 'quarantined'}`` —
-        a uniform schema, every key always present.
+        Each dict is ``{'name', 'is_local', 'slot_state', 'quarantined',
+        'membership'}`` — a uniform schema, every key always present;
+        ``membership`` is ``active`` or ``draining``.
 
         Notes
         -----
@@ -5582,9 +5616,61 @@ class HostAllocator:
                 'is_local': name == self._local_name,
                 'slot_state': _SLOT_WIRE[state],
                 'quarantined': name in self._quarantine,
+                'membership': 'draining' if name in self._draining else 'active',
             }
             for name, state in self._slots.items()
         ]
+
+    def admit(self, runner: Any) -> None:
+        """Manage remote *runner* as a FREE slot; a name already managed is refused."""
+        if runner.name in self._slots:
+            raise ValueError(f'admit: {runner.name!r} is already a host of this allocator')
+        self._remote_runners[runner.name] = runner
+        self._slots[runner.name] = _SLOT_FREE
+
+    def retire(self, name: str) -> HostRetirement:
+        """Drop remote *name* now, or mark it draining while a lease holds it."""
+        if name == self._local_name:
+            raise ValueError(f'retire: {name!r} is the local trust anchor and cannot be retired')
+        state = self._slots.get(name)
+        if state is None:
+            return 'absent'
+        if state == _SLOT_BUSY:
+            self._draining.add(name)
+            return 'draining'
+        self._drop(name, parked_at_retire=state == _SLOT_PARKED)
+        return 'dropped'
+
+    def undrain(self, name: str) -> bool:
+        """Make draining host *name* active again under its running lease; False when it was not draining."""
+        if name not in self._draining:
+            return False
+        self._draining.discard(name)
+        return True
+
+    def is_draining(self, name: str) -> bool:
+        return name in self._draining
+
+    def draining_hosts(self) -> frozenset[str]:
+        return frozenset(self._draining)
+
+    def _drop(self, name: str, *, parked_at_retire: bool) -> None:
+        """The single writer that removes a host; its waiting claimants fail with HostRetired.
+
+        The park-epoch counter is kept, so a probe begun before the drop never
+        matches an episode of a host later re-admitted under the same name.
+        """
+        self._slots.pop(name, None)
+        runner = self._remote_runners.pop(name)
+        self._handed_over.pop(name, None)
+        self._draining.discard(name)
+        for claim in [waiting for waiting in self._claimants if waiting.host == name]:
+            self._claimants.remove(claim)
+            if not claim.lease.done():
+                claim.lease.set_exception(HostRetired(f'verify host {name!r} was retired while this claim waited'))
+        logger.info('HostAllocator: host %r dropped (parked_at_retire=%s)', name, parked_at_retire)
+        if self._on_dropped is not None:
+            self._on_dropped(runner, parked_at_retire)
 
     @property
     def local_name(self) -> str:
@@ -5688,7 +5774,10 @@ class HostAllocator:
         changed, so a busy remote is still named and stays with its holder.
         """
         return next(
-            (runner for name, runner in self._remote_runners.items() if name not in self._quarantine),
+            (
+                runner for name, runner in self._remote_runners.items()
+                if name not in self._quarantine and name not in self._draining
+            ),
             None,
         )
 
@@ -5819,6 +5908,11 @@ class HostAllocator:
         if rc == 0:
             await self.release(lease)
             return True
+        if lease.name not in self._slots:
+            return False
+        if lease.name in self._draining:
+            self._drop(lease.name, parked_at_retire=True)
+            return False
 
         # Cancel failed: PARK the slot and poll until the host is clean,
         # for as long as this park episode is still the current one.

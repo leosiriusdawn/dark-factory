@@ -988,6 +988,54 @@ async def merge_in_object_store(
     )
 
 
+async def holds_no_unlanded_work(
+    run: GitRunner, repo_root: Path, *, upstream: str, head: str,
+) -> bool:
+    """Is every commit of ``<upstream>..<head>`` proven to carry no work that
+    *upstream* lacks?
+
+    An ordinary commit is proven by a patch-equivalent on *upstream*
+    (:func:`read_cherry`).  A merge is proven by git making the same tree when
+    it merges the two parents again, as it does for an early-start base; a
+    merge that was edited, resolved by hand, or has more than two parents is
+    work of its own.
+
+    Raises :class:`GitReadError` when a git read fails, when a merge cannot be
+    made again for a reason other than a conflict, and when the range lists no
+    commit, since callers ask only about a range they counted commits in.
+    """
+    listing = ('rev-list', '--parents', f'{upstream}..{head}')
+    rows = [line.split() for line in await git_lines(run, repo_root, *listing)]
+    if not rows:
+        raise GitReadError(('git', *listing), 'listed no commits')
+    ordinary = {commit for commit, *parents in rows if len(parents) < 2}
+    if ordinary:
+        cherry = await read_cherry(run, repo_root, upstream=upstream, head=head)
+        if not ordinary.issubset(cherry.equivalent):
+            return False
+    for commit, *parents in rows:
+        if commit in ordinary:
+            continue
+        if not await _merge_changed_nothing(run, repo_root, commit, parents):
+            return False
+    return True
+
+
+async def _merge_changed_nothing(
+    run: GitRunner, repo_root: Path, commit: str, parents: list[str],
+) -> bool:
+    """Is merge *commit* exactly what git makes of its *parents*?"""
+    if len(parents) != 2:
+        return False
+    ours, theirs = parents
+    merged = await merge_in_object_store(run, repo_root, ours=ours, theirs=theirs)
+    if merged.outcome is TreeMergeOutcome.UNKNOWN:
+        raise GitReadError(('git', 'merge-tree', ours, theirs), merged.detail)
+    if merged.outcome is TreeMergeOutcome.CONFLICT:
+        return False
+    return merged.tree == await _tree_of(run, repo_root, commit)
+
+
 class RestackTrialOutcome(StrEnum):
     CLEAN = 'clean'
     CONFLICT = 'conflict'

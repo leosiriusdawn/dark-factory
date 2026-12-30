@@ -10480,21 +10480,25 @@ def create_mcp_server(
         offers: Any,
         mode: str = RiderMode.OBSERVE.value,
     ) -> dict[str, Any]:
-        """Record a host's rider offers on each rider's metadata.rider_ledger (plans/followup-riders-prd.md §4.4).
+        """Record a host's rider offers and apply their verdicts (plans/followup-riders-prd.md §4.4).
 
         The orchestrator harness is the one caller, at a host's plan boundary; recon stages are
-        denied it. Only the observe arm is delivered: each offer adds one to rider_ledger.offers
-        and stamps last_host and last_offered_at. Nothing else changes; metadata.files is never
-        written. mode 'shadow' and 'offer' are refused (RiderModeNotDelivered, task 8439).
+        denied it. Every offer counts on its rider's metadata.rider_ledger. In mode 'observe' and
+        'shadow' that is all. In mode 'offer' a decline counts too, and an accept the store still
+        allows is carried: rider_of and the host edge on the rider, its items and a Riders: block
+        on the host. metadata.files is never written.
 
         Args:
         - project_root: absolute path of the project root. host_id: the host task.
-        - offers: a list of {rider_id, rank} (rank 1-based), or a JSON string of one.
-        - mode: 'observe' (default).
+        - offers: a list of {rider_id, rank, verdict?, reason?} (rank 1-based; verdict 'accept' or
+          'decline'; reason only on a decline), or a JSON string of one. Mode 'offer' needs every verdict.
+        - mode: 'observe' (default), 'shadow' or 'offer'.
 
-        Reply: {host_id, outcomes: [{rider_id, applied, reason}]}, one per offer in order.
-        applied is 'offered', or 'skipped' with reason 'not_found' or 'ledger_malformed' (left
-        as stored). A malformed payload or mode is an {error, error_type} reply.
+        Reply: {host_id, outcomes: [{rider_id, applied, reason, merged_keys?}], host?}, outcomes in
+        offer order. applied is 'offered', 'shadow', 'carried', 'declined', 'stale_offer' (an accept
+        the store refused, counted as a decline) or 'skipped' with reason 'not_found' or
+        'ledger_malformed'. merged_keys (what a carry added) and host (as written) are present only
+        on a carry. A malformed payload or mode is an {error, error_type} reply.
         """
         _normalized = await asyncio.to_thread(_normalize_project_root, project_root)
         if isinstance(_normalized, dict):

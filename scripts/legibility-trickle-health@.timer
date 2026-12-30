@@ -16,15 +16,16 @@ Description=Daily timer for the legibility trickle health probe (%i)
 # that looks wrong. Pinned as a RELATION between the two timers, not as a
 # literal, by
 # scripts/tests/test_install_trickle_health_timer.py::test_health_probe_runs_strictly_after_the_nightly_trickle,
-# so a future re-cadence of the TRICKLE past this slot fails there.
+# so a future re-cadence of the TRICKLE past this slot fails there. The slot
+# orders the two TIMERS; After= in legibility-trickle-health@.service orders the
+# two RUNS. See OPERATIONS.md §"Legibility trickle health probe (04:30)".
 #
 # 04:30 was freed by task 5247 and is taken by this job as of task 4514.
 OnCalendar=*-*-* 04:30:00
 # Catches up a probe missed to a sleeping laptop instead of silently skipping
-# it. Safe to catch up out of order: the progress probe's freshness window is
-# max_age_hours=72, which leaves enough slack that a health catch-up firing
-# BEFORE the nightly's own catch-up reports staleness rather than a false
-# alarm. (Contrast legibility-trickle@.timer, where Persistent=true has a
+# it. When both catch-ups elapse together (a resume), the service's After= runs
+# the trickle first; after a boot this one can still go first, see OPERATIONS.md
+# as above. (Contrast legibility-trickle@.timer, where Persistent=true has a
 # sharper edge -- its one catch-up attempt CONSUMES the missed target_date.)
 Persistent=true
 # Keeps every project's instance of this timer from firing at the same instant.

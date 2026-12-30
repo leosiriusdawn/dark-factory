@@ -107,11 +107,11 @@ CHAINS = Dropped('a restart ends every chain and frees its reservations; recover
 LOOKAHEAD = Dropped('a restart forgets every look-ahead hold; the next pick decides afresh over the recovered requests', BY_DESIGN)
 TRAIN_LANDING = Dropped("a restart ends the train mid-landing; the landed outbox reconciles a train whose CAS already landed", BY_DESIGN)
 HOSTS = Dropped('a restart builds every verify host free and unbenched, and re-probes each before use', BY_DESIGN)
+RETIRING = Dropped('a restart ends the lease a retiring host was waiting out, and builds only the hosts the config still enables', BY_DESIGN)
 LOOPS = Dropped('a restart starts fresh merger, verifier and heartbeat loops with no restart history', BY_DESIGN)
-COALESCING = Dropped('a restart ends any coalescing in progress; the next pass coalesces afresh from the recovered requests', BY_DESIGN)
 ADMISSION = Dropped("the admission halt exists only to drain this process for its restart; the next process admits", BY_DESIGN)
 PROBE_TURNS = Dropped('a restart ends every main probe waiting for or holding a turn; the next process grants turns afresh', BY_DESIGN)
-WORKFLOW = Dropped("the awaiting workflow died with the process, so a recovered request is no coalesce candidate", BY_DESIGN)
+WORKFLOW = Dropped("the awaiting workflow died with the process, so no workflow awaits a recovered request", BY_DESIGN)
 
 MAIN_HEALTH = Dropped('a main-health hold and its auto-heal attempts start empty; the next probe of main decides afresh', OwnerTask(9176))
 REDISPATCH = Dropped('a parked redispatch loses its front priority: its request is recovered from the journal and joins its lane at the back', OwnerTask(10217))
@@ -130,6 +130,9 @@ JOURNAL_STORE = Restored(JOURNAL_FILE, RestartTest(
     TESTS + 'test_merge_queue_journal_admission.py', 'test_a_request_accepted_but_never_buffered_comes_back_after_a_restart'))
 LANE_STATE_ROWS = RestartTest(DURABLE, 'TestBudgetCounters::test_a_restart_reads_every_kinds_counts')
 OPERATOR_HALT = Restored('operator_halt.json', RestartTest(BUDGETS, 'TestOperatorHaltSurvivesARestart::test_the_halt_holds_until_it_is_lifted'))
+HOST_MEMBERSHIP = Rebuilt('the declared verify hosts (the roster file, or an inline verify_runners block)', RestartTest(
+    TESTS + 'test_harness_verify_host_reload.py',
+    'TestRestart::test_a_restart_rebuilds_membership_and_drops_draining_and_the_admission_bench'))
 LANE_HALT = ByKind(parts=(
     ('operator halt', OPERATOR_HALT),
     ('WIP halt', Rebuilt('the open escalations a halt preserved (merge_halt_rehydration.py::rehydrate_merge_halt)', RestartTest(
@@ -194,11 +197,12 @@ ENTRIES: Entries = (
     *_held('history_leg.py', 'HistoryLegRunner', ('_archive_root', '_command', '_config', '_merge_wt', '_task_id'), CALL),
     *_held('host_quarantine.py', 'HostQuarantine', (
         '_allocator', '_clock', '_deployed_sha', '_escalation_queue', '_event_store', '_host_holder_reader',
-        '_low_disk_escalate_after_secs', '_on_host_readmitted', '_power_gate', '_unreachable_escalate_after_n',
+        '_host_task_slots_reader', '_low_disk_escalate_after_secs', '_on_host_readmitted', '_power_gate', '_unreachable_escalate_after_n',
         '_unreachable_escalate_after_secs', '_verify_hosts'), WIRED),
     *_held('host_quarantine.py', 'HostQuarantine', (
         '_disk_probes_without_a_floor', '_divergence_benched', '_reprobe_last_info', '_runner_quarantine',
-        '_runner_unavailable', '_skew_benches'), HOSTS),
+        '_runner_unavailable', '_skew_benches', '_unresolved_cancels'), HOSTS),
+    *_held('host_quarantine.py', 'HostQuarantine', ('_draining_since',), OBSERVED),
     *_held('host_quarantine.py', 'HostQuarantine', ('_last_gate_reap_at',), PROCESS),
     *_held('host_quarantine.py', 'HostQuarantine', ('_gate_reaper_watch',), COMPONENT),
     *_held('inflight_verify.py', 'InflightVerifyCounters', ('_dead_verify_aborts', '_verify_attempts'), VERIFY_COUNTS),
@@ -343,7 +347,7 @@ ENTRIES: Entries = (
         '_git_ops', '_timing', '_queue', '_screen', '_event_store', '_scheduler', '_mcp', '_usage_gate', '_cost_store',
         '_known_red', '_dry_run_handles', '_on_merge_landed', '_merge_store', '_speculation_depth', '_escalation_queue',
         '_verifier', '_clock', '_escalation', '_merge_evidence', '_task_metadata', '_provenance_conflict_sink',
-        '_train_callback_factory', '_merge_ready_predicate', '_shadow_state_path', '_reprobe_interval_s',
+        '_train_callback_factory', '_shadow_state_path', '_reprobe_interval_s',
         '_remote_runners', '_shutdown_timeout', '_heartbeat_interval_s', '_reap_interval_s', '_reap_sweep_timeout_s',
         '_max_loop_restarts', '_loop_restart_window_s', '_restart_clock', 'main_fix_filer'), WIRED),
     *_held('worker.py', 'SpeculativeMergeWorker', (
@@ -369,8 +373,6 @@ ENTRIES: Entries = (
         BUDGETS, 'TestRetryBudgetsSurviveARestart::test_a_tasks_verify_timeouts_carry_into_the_next_process'))),
     *_held('worker.py', 'SpeculativeMergeWorker', ('_post_merge_verify_enospc_retries',),
         _lane_budget('its budget kind', LANE_STATE_ROWS)),
-    *_held('worker.py', 'SpeculativeMergeWorker', ('_coalesce_derailed_task_ids',), Restored('coalesce_derailed_task_ids.json', RestartTest(
-        TESTS + 'test_restart_durable_guards.py', 'TestCoalesceDerailSurvivesRedeploy::test_a_derailed_member_is_still_excluded_after_a_restart'))),
     *_held('worker.py', 'SpeculativeMergeWorker', (
         '_contended_lease_requeues', '_contended_lease_first_defer_at', '_contended_lease_last_defer_at'), CONTENDED),
     *_held('worker.py', 'SpeculativeMergeWorker', (
@@ -380,7 +382,6 @@ ENTRIES: Entries = (
         '_verifier_queue', '_live_items', '_inflight', '_n_failed', '_finalize_running', '_docs_awaiting_host',
         '_landing_link_ids'), IN_FLIGHT),
     *_held('worker.py', 'SpeculativeMergeWorker', ('_train_landing',), TRAIN_LANDING),
-    *_held('worker.py', 'SpeculativeMergeWorker', ('_coalescing_ids', '_last_coalesce_signature'), COALESCING),
     *_held('worker.py', 'SpeculativeMergeWorker', ('_admission_halt',), ADMISSION),
     *_held('worker.py', 'SpeculativeMergeWorker', (
         '_resume_signal', '_loop_restart_times', '_live_loops', '_loops_finished', '_supervisor_halted',
@@ -389,8 +390,8 @@ ENTRIES: Entries = (
     *(
         (StateName('orchestrator/src/orchestrator/verify_runner.py', 'HostAllocator', name), disposition)
         for name, disposition in (
-            ('_local_name', WIRED), ('_remote_runners', WIRED), ('_slots', HOSTS), ('_claimants', HOSTS),
-            ('_handed_over', HOSTS), ('_quarantine', HOSTS), ('_park_epoch', HOSTS),
+            ('_local_name', WIRED), ('_on_dropped', WIRED), ('_remote_runners', HOST_MEMBERSHIP), ('_draining', RETIRING),
+            ('_slots', HOSTS), ('_claimants', HOSTS), ('_handed_over', HOSTS), ('_quarantine', HOSTS), ('_park_epoch', HOSTS),
         )
     ),
 )

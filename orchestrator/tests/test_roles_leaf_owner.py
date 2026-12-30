@@ -51,6 +51,8 @@ class TestRoleShape:
 
 _PLAN_TOOLS_PREFIX = 'mcp__plan-tools__'
 _WITHHELD_PLAN_TOOLS = [
+    _PLAN_TOOLS_PREFIX + 'accept_rider',
+    _PLAN_TOOLS_PREFIX + 'decline_rider',
     _PLAN_TOOLS_PREFIX + 'record_premise_correction',
     _PLAN_TOOLS_PREFIX + 'record_step_deviation',
     _PLAN_TOOLS_PREFIX + 'report_missing_plan_file',

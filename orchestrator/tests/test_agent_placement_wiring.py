@@ -22,6 +22,7 @@ from _named_project_root import named_project_root
 from _orch_helpers import pydantic_spec
 from _recording_event_store import _RecordingEventStore
 from _review_checkpoint_root import review_scratch_root
+from _review_phase1 import phase1_runner
 from _run_slot_driver import build_slot_harness, run_slot_with
 from _session_trigger_doubles import DIRECT_INVOKE_TRIGGER
 from _steward_helpers import _make_escalation, _make_result
@@ -41,7 +42,6 @@ from orchestrator.config import OrchestratorConfig
 from orchestrator.harness import Harness
 from orchestrator.review_checkpoint import ReviewCheckpoint
 from orchestrator.routing import RoutingDecision
-from orchestrator.verify import VerifyResult
 from orchestrator.workflow import TaskWorkflow, build_workflow
 from orchestrator.workflow_types import TerminalReport, WorkflowOutcome, WorkflowState
 
@@ -258,12 +258,6 @@ class TestTaskWorkflowInvoke:
 def _patch_review_dispatch(monkeypatch: pytest.MonkeyPatch, result: AgentResult) -> AsyncMock:
     dispatch = AsyncMock(return_value=result)
     monkeypatch.setattr('orchestrator.review_checkpoint.invoke_with_cap_retry', dispatch)
-    monkeypatch.setattr(
-        'orchestrator.review_checkpoint.run_full_verification',
-        AsyncMock(return_value=VerifyResult(
-            passed=True, summary='OK', test_output='', lint_output='', type_output='',
-        )),
-    )
     return dispatch
 
 
@@ -272,7 +266,9 @@ async def _run_review(agent_cgroups: AgentCgroups, cost_store: MagicMock) -> Non
     with review_scratch_root('review-placement-') as project_root:
         rig.config.project_root = project_root
         rig.config.review.reports_dir = 'reports'
-        checkpoint = ReviewCheckpoint(rig.config, rig.mcp, None, agent_cgroups=agent_cgroups)
+        checkpoint = ReviewCheckpoint(
+            rig.config, rig.mcp, None, phase1=phase1_runner(), agent_cgroups=agent_cgroups,
+        )
         checkpoint.event_store = _RecordingEventStore()
         checkpoint.cost_store = cost_store
         await checkpoint.run_focused()

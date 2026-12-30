@@ -26,8 +26,8 @@ from types import MappingProxyType
 from typing import Final
 
 from orchestrator.verify_cache.units import journal
-from orchestrator.verify_cache.units.documents import Observation, ObservationKind
 from orchestrator.verify_cache.units.observations import Ask, Asked
+from orchestrator.verify_cache.units.parts import Observation, ObservationKind
 
 TMP: Final = '/tmp'
 

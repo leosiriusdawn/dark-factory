@@ -127,6 +127,7 @@ from orchestrator.isolated_rerun_reach import (
     require_pytest_rerun_call_sites,
 )
 from orchestrator.known_red_wire import CoveredCheck, WireCover, covered_from_wire, not_passed_over
+from orchestrator.leg_logs import KilledRun, LegLogs
 from orchestrator.leg_outcomes import LegOutcomes
 from orchestrator.leg_timings import JunitReportRef, LegCaseTimings
 from orchestrator.main_probe_answer import MainProbeAnswer, MainProbeVerdict
@@ -4508,9 +4509,9 @@ _DEFAULT_ARCHIVE_MAX_AGE_DAYS = 30
 _DEFAULT_ARCHIVE_MAX_BYTES = 500 * 1024 * 1024
 # Process-local throttle: at most one rglob walk per process per 30 min.
 # Cross-process redundancy is accepted as a cost-only trade-off; see task 1102.
-# Thread-safety: _maybe_prune_archive has no awaits, so concurrent async coroutines
-# cannot interleave the check + update. This is NOT safe for multi-threaded callers
-# (e.g. asyncio.to_thread) without a threading.Lock — add one if that ever changes.
+# Thread-safety: _claim_prune_slot checks and updates the throttle in one synchronous
+# step on the loop thread, before the walk is awaited, so concurrent coroutines cannot
+# both claim a window. It is NOT safe to call from a worker thread.
 _PRUNE_THROTTLE_SECS: float = 1800  # 30 minutes
 _LAST_PRUNE_AT: float | None = None
 # Module-level reference capture for test injection: patch `verify._monotonic`
@@ -4584,25 +4585,9 @@ def _prune_archive(
                 logger.warning('_prune_archive: could not delete %s: %s', path, exc)
 
 
-def _maybe_prune_archive(archive_root: Path | None) -> bool:
-    """Thin wrapper around ``_prune_archive`` with None-guard and time throttle.
-
-    Returns True if ``_prune_archive`` was invoked, False otherwise.
-
-    - ``archive_root=None`` short-circuits immediately without updating the
-      throttle timestamp (preserves semantics: None means no archival/pruning).
-    - First call in a process always fires (``_LAST_PRUNE_AT is None``).
-    - Subsequent calls within ``_PRUNE_THROTTLE_SECS`` are skipped.
-    - After the window elapses, the next call fires and slides the window forward.
-    - If ``_prune_archive`` raises OSError (e.g. ``archive_root.exists()`` or
-      ``rglob`` fails on a permission-broken FS), the error is logged at warning
-      level and ``_LAST_PRUNE_AT`` still advances — preventing the same exception
-      from being raised on every subsequent verification call within the throttle
-      window.  Non-OSError exceptions still propagate.
-    """
+def _claim_prune_slot() -> bool:
+    """Whether the throttle window is open, claiming it for the caller when it is."""
     global _LAST_PRUNE_AT
-    if archive_root is None:
-        return False
     now = _monotonic()
     if _LAST_PRUNE_AT is not None and now - _LAST_PRUNE_AT < _PRUNE_THROTTLE_SECS:
         logger.debug(
@@ -4611,18 +4596,40 @@ def _maybe_prune_archive(archive_root: Path | None) -> bool:
             _PRUNE_THROTTLE_SECS,
         )
         return False
+    _LAST_PRUNE_AT = now
+    return True
+
+
+async def _maybe_prune_archive(archive_root: Path | None) -> bool:
+    """Run ``_prune_archive`` on a worker thread, with None-guard and time throttle.
+
+    Returns True if ``_prune_archive`` was invoked, False otherwise.
+
+    - ``archive_root=None`` short-circuits immediately without updating the
+      throttle timestamp (preserves semantics: None means no archival/pruning).
+    - First call in a process always fires (``_LAST_PRUNE_AT is None``).
+    - Subsequent calls within ``_PRUNE_THROTTLE_SECS`` are skipped.
+    - After the window elapses, the next call fires and slides the window forward.
+    - The window is claimed before the walk, so a walk that fails for any reason,
+      or whose caller is cancelled, still counts.  A cancelled caller stops
+      waiting while the thread finishes its walk.
+    - An OSError from ``_prune_archive`` (e.g. ``archive_root.exists()`` or
+      ``rglob`` fails on a permission-broken FS) is logged at warning level;
+      any other exception propagates.
+    """
+    if archive_root is None or not _claim_prune_slot():
+        return False
     try:
-        _prune_archive(archive_root)
+        await asyncio.to_thread(_prune_archive, archive_root)
     except OSError as exc:
         # Deliberate OSError-only scope: _prune_archive uses path.unlink() (not
         # shutil.rmtree), so shutil.Error cannot arise.  PermissionError /
         # FileNotFoundError are OSError subclasses on Python ≥ 3.3.  Programming
         # bugs (RuntimeError, AttributeError, etc.) still propagate uncaught.
         logger.warning(
-            '_maybe_prune_archive: prune raised %s; advancing throttle to suppress retry storm',
+            '_maybe_prune_archive: prune raised %s; the throttle window stays claimed to suppress a retry storm',
             exc,
         )
-    _LAST_PRUNE_AT = now
     return True
 
 
@@ -5716,6 +5723,9 @@ class CheckRun:
     # C4 (task 6355): shape and states at verify_command_resources.py::CommandResources.
     # None when no single command ran (skipped, or segmented: see segments[].resources).
     resources: 'CommandResources | None' = None
+    # The file this run streamed to, kept out of ``to_dict``; None when it
+    # streamed nowhere, or segmented (each segment has its own).
+    stream_log: 'Path | None' = None
 
     def __post_init__(self) -> None:
         if self.carried_over and self.cmd is None:
@@ -6166,6 +6176,9 @@ class VerifyResult:
     # Task 12439: the dispatcher's known-red cover for this verify, carried to its landing the way
     # schedule_dispatch rides; None outside merge_known_red.mode on.
     known_red_cover: WireCover | None = remote_gate.off_wire_field(default=None, compare=False)
+    # Task 15583: every leg run killed at its command timeout, in run order, those a retry
+    # replaced included (`units` holds only each leg's last run). Off-wire: the paths are this host's.
+    killed_runs: tuple[KilledRun, ...] = remote_gate.off_wire_field(default=(), compare=False)
 
     def __post_init__(self) -> None:
         mismatch = _module_attribution_mismatch(
@@ -8268,8 +8281,8 @@ def _is_verify_cold(worktree: Path, module_prefix: str | None = None) -> bool:
 
     A worktree is considered cold when its ``.task/`` scratch directory exists
     but the ``verify_warmed`` marker inside it does not.  Paths without
-    ``.task/`` (e.g., the project root used by review checkpoints) are treated
-    as warm so that review-checkpoint verifies always use the standard timeout.
+    ``.task/`` (e.g., a review's Phase 1 worktree) are treated as warm, so that
+    review-checkpoint verifies always use the standard timeout.
 
     When *module_prefix* is provided the check uses a per-subproject marker
     (``verify_warmed_{prefix}``), so one subproject completing successfully
@@ -8772,6 +8785,11 @@ async def provision_merge_tree(worktree: Path, config: OrchestratorConfig) -> bo
     return await _provision_main_tip_worktree(worktree, config, role='merge')
 
 
+async def provision_background_tree(worktree: Path, config: OrchestratorConfig) -> bool:
+    """Provision a tree a background verify will measure: ``provision_merge_tree`` in the background role."""
+    return await _provision_main_tip_worktree(worktree, config, role='background')
+
+
 @dataclass(frozen=True)
 class _ProvisionedTree:
     """An ephemeral main-tip worktree, and whether its provisioning succeeded.
@@ -8878,6 +8896,19 @@ def _lint_error_tally(output: str) -> str | None:
     return tallies[-1].strip()[:200] if tallies else None
 
 
+def _killed_runs(module_prefix: str | None, ran: Sequence[CheckRun]) -> tuple[KilledRun, ...]:
+    """The runs among *ran*, one module's checks in the order they ran, that hit their command timeout."""
+    return tuple(
+        KilledRun(
+            unit=verify_evidence.module_leg_name(module_prefix, check.label),
+            reason=_extract_cause_hint(check.output),
+            log=check.stream_log,
+            run_again=any(later.label == check.label and later.cmd is not None for later in ran[index + 1:]),
+        )
+        for index, check in enumerate(ran) if check.timed_out
+    )
+
+
 @_holding_worktree_in_use
 async def run_verification(
     worktree: Path,
@@ -8897,6 +8928,7 @@ async def run_verification(
     junit_report: Path | None = None,
     in_verify_cache: bool = False,
     outcome_run: verify_outcome_store.RunIdentity | None = None,
+    leg_logs: LegLogs | None = None,
 ) -> VerifyResult:
     """Run test suite, linter, and type checker. Return structured result.
 
@@ -8922,6 +8954,10 @@ async def run_verification(
     order (task 5628). A caller verifying several modules as one plan passes
     each module its plan's request; when it is None a gated role gets a plan
     of its own, stamped once here so every retry keeps its arrival.
+
+    *leg_logs* streams each run of each leg to a file of its own there, for a
+    caller whose worktree has no ``.task/``. A leg that streams nowhere gets no
+    clock-stop, and a kill at its timeout loses its output.
 
     *segment_chained_test* (task 3338 / esc-3062-2) opts the TEST leg into
     per-segment execution: when the configured command is an `&&` chain
@@ -9089,14 +9125,17 @@ async def run_verification(
         config.build_canon, worktree, config.git.reap_build_artifact_dirs,
     )
 
-    # Resolve the streaming log path for each label.  Identical to the
+    # Resolve the streaming log path for each label: a caller's *leg_logs*
+    # names it, else the attempt log under ``.task/verify/``.  That one is the
     # filename computed in ``_persist_attempt_logs`` so that ``_run_cmd``'s
     # streamed file is the same file ``_persist_attempt_logs`` would have
     # written via ``write_text`` — the latter now skips the rewrite when the
-    # streamed file already exists on disk.  Returns None when ``.task/`` is
-    # absent (review-checkpoint / merge-queue paths), preserving the legacy
-    # buffered behaviour for those callers.
+    # streamed file already exists on disk.  Returns None when neither exists
+    # (merge-queue paths have no ``.task/``), preserving the legacy buffered
+    # behaviour for those callers.
     def _stream_log_path(label: str, current_attempt: int) -> 'Path | None':
+        if leg_logs is not None:
+            return leg_logs.new_run(module_prefix or verify_evidence.GLOBAL_MODULE, label)
         if attempt_id is None:
             return None
         task_dir = worktree / '.task'
@@ -9481,15 +9520,17 @@ async def run_verification(
                         segment_dicts,
                     )
                     resources = None
+                    stream_log = None
                 else:
                     segment_dicts = None
+                    stream_log = _stream_log_path(label, current_attempt)
                     capture = await captures.enter_async_context(allocate_command_capture())
                     outcome = await _run_cmd(
                         cmd,
                         worktree,
                         timeout,
                         env=leg_env or None,
-                        log_path=_stream_log_path(label, current_attempt),
+                        log_path=stream_log,
                         **_scope_kw,
                         **_clock_kw,
                         **_plugin_kw,
@@ -9625,6 +9666,7 @@ async def run_verification(
             ),
             launch_refused=launch_refused,
             resources=resources,
+            stream_log=stream_log,
         )
 
     async def _run_or_skip_timed(
@@ -10036,6 +10078,7 @@ async def run_verification(
             )
             for check in attempt.checks if check.cmd is not None
         ),
+        killed_runs=_killed_runs(module_prefix, ran),
         cache_record=CacheRecord(
             role=role, modes=config.verify_cache,
             legs=_leg_runs(attempt.checks, module_config, junit_testcases=junit_testcases, attested=attested),
@@ -10073,7 +10116,7 @@ async def run_verification(
             else:
                 logger.info(log_msg, result.category, hint_part, log_ref)
         else:
-            # Legacy format — no log path available (merge-queue, review-checkpoint,
+            # Legacy format — no attempt log to name (merge-queue, review-checkpoint,
             # or path outside .task/).
             detail_tail = f' — {cause_hint}' if cause_hint else ''
             if timed_out:
@@ -10317,6 +10360,7 @@ def _aggregate_results(results: list[VerifyResult]) -> VerifyResult:
         command_resources=_aggregate_command_resources(results),
         attempt_summaries=tuple(s for r in results for s in (r.attempt_summaries or ())) or None,
         units=_aggregate_units(results),
+        killed_runs=tuple(run for r in results for run in r.killed_runs),
         cache_record=CacheRecord.concat(r.cache_record for r in results),
         junit_reports=tuple(report for r in results for report in r.junit_reports),
         build_cache=fold_build_cache(r.build_cache for r in results if r.build_cache is not None),
@@ -10331,19 +10375,19 @@ async def run_full_verification(
     role: Literal['merge', 'task', 'background'] = 'task',
     max_retries: int | None = None,
     event_store: 'EventStore | None' = None,
+    leg_logs: LegLogs | None = None,
 ) -> VerifyResult:
-    """Run verification for ALL subprojects against the project root.
+    """Run verification for ALL subprojects of the tree at *project_root*.
 
     Unlike run_scoped_verification, this runs full (unscoped) test suites
-    for every subproject that has an orchestrator.yaml. Used by review
-    checkpoints to check integration health across the whole codebase.
+    for every subproject that has an orchestrator.yaml. Its production caller
+    is ``review_phase1.py::run_phase1``, which passes a review's Phase 1
+    worktree to check integration health across the whole codebase.
 
     *role* is threaded to every internal :func:`run_verification` call
     (both the per-subproject fan-out and the no-subproject global-fallback
-    branch).  Defaults to ``'task'``, which keeps the primary production
-    caller ``review_checkpoint.py`` (and every other existing caller)
-    byte-identical.  ``review_checkpoint.py`` passes ``role='background'`` so
-    its fan-out runs in the nice-19/ionice-idle CPU tier.  Admission,
+    branch).  Defaults to ``'task'``.  ``run_phase1`` passes
+    ``role='background'`` so its fan-out runs in the nice-19/ionice-idle CPU tier.  Admission,
     however, comes from the SHARED task pool (``verify_admission_task_slots``
     — no dedicated background pool exists), so at the default single slot a
     background leg can add latency to task verifies while it holds the slot.
@@ -10353,6 +10397,10 @@ async def run_full_verification(
 
     *max_retries* overrides ``config.verify_timeout_retries`` for every
     internal :func:`run_verification`; ``None`` keeps the config default.
+    ``run_phase1`` caps it, by docs/module-verify-budgets.md rule (h).
+
+    *leg_logs* streams each run of each leg to a file of its own there, for a
+    tree without a ``.task/``; see :func:`run_verification`.
 
     A gated *role* verifies its subprojects as ONE admission plan, recorded on
     *event_store* as a ``verify_admission_plan`` event (task 5628), and each
@@ -10371,17 +10419,10 @@ async def run_full_verification(
 
     **Staleness note**: the reuse path reads a load_config-time snapshot, so a
     subproject whose ``orchestrator.yaml`` is added or merged *after* startup
-    is absent from full verification for the remainder of the run.  This is an
-    intentional trade-off: the snapshot eliminates the redundant filesystem walk
-    on the hot production review-checkpoint path, where the vast majority of
-    runs see a stable module set.  A mid-run addition is rare; documenting the
-    trade-off and providing an explicit escape hatch is the right balance.
-
-    To force fresh discovery (e.g. after a merge that introduces a new module),
-    pass ``force_rediscover=True``.  The primary production caller
-    ``review_checkpoint.py`` does **not** pass this flag — it keeps the fast
-    snapshot path.  The ``force_rediscover`` parameter is keyword-only so call
-    sites that opt in must state the intent explicitly.
+    is absent from it for the remainder of the run.  Pass
+    ``force_rediscover=True`` for fresh discovery.  ``run_phase1`` never takes
+    the reuse path: its worktree is not ``config.project_root``, so its module
+    configs are those of the commit it verifies.
     """
     resolved = project_root.resolve()
     if not force_rediscover and config._module_configs is not None and resolved == config.project_root:
@@ -10396,6 +10437,7 @@ async def run_full_verification(
             return await run_verification(
                 project_root, config, role=role, max_retries=max_retries,
                 admission_request=plan_request(admission_plan, None),
+                leg_logs=leg_logs,
             )
         logger.info(
             'Full verification: running %d subprojects in parallel',
@@ -10406,6 +10448,7 @@ async def run_full_verification(
                 run_verification(
                     project_root, config, mc, role=role, max_retries=max_retries,
                     admission_request=plan_request(admission_plan, mc.prefix),
+                    leg_logs=leg_logs,
                 )
                 for mc in drop_foreign_test_targets(list(module_configs.values()))
             )
@@ -11673,7 +11716,8 @@ async def _run_scoped_verification_body(
                 # executes; a module whose only run is "no files under
                 # prefix" is dropped entirely (mirrors scope_module_config's
                 # `return None` "caller must skip this subproject" contract).
-                plan = verify_plan.derive_verify_plan(
+                plan = await asyncio.to_thread(
+                    verify_plan.derive_verify_plan,
                     existing_files, module_configs, config,
                     _worktree_reader(worktree, cache=_content_cache), role=role,
                     list_py_under=worktree_py_lister(worktree),
@@ -12137,7 +12181,7 @@ async def _run_scoped_verification_body(
         logger.info(_global_mode_line(task_files))
         return await _execute(None, [None], _verify_alone)
     finally:
-        _maybe_prune_archive(archive_root)
+        await _maybe_prune_archive(archive_root)
 
 
 #: Receives the task-mu fork's ``passes_in_isolation`` observation and the main

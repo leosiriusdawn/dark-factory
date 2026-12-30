@@ -15,7 +15,8 @@ from pathlib import Path
 from types import MappingProxyType
 
 from orchestrator.verify_cache.units import collector, journal
-from orchestrator.verify_cache.units.documents import ProcessStart, TestUnitClass, TestUnitCommand
+from orchestrator.verify_cache.units.documents import TestUnitClass
+from orchestrator.verify_cache.units.parts import ProcessStart, TestUnitCommand
 
 TRACED_PID = 200
 TRACER_CPU_LINE = b'201 0.010000 0.020000\n'

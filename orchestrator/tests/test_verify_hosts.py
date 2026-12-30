@@ -8,8 +8,9 @@ fed small runners that implement only ``CancellableRunner``.
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import logging
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -27,6 +28,7 @@ from orchestrator.verify_admission_gate import (
     AdmissionPolicy,
     AdmissionPriorityWiring,
 )
+from orchestrator.verify_host_roster import HostPlan, plan_host_changes
 from orchestrator.verify_hosts import HostPool
 from orchestrator.verify_runner import RemoteRunner, RunnerUnavailable
 
@@ -68,8 +70,19 @@ async def _no_sleep(_seconds: float) -> None:
     return None
 
 
-def _remote_runner(name: str) -> RemoteRunner:
-    return gated_remote_runner(name, name, f'ssh://{name}/repo.git', Path('/nonexistent'))
+def _remote_runner(entry: VerifyRunnerConfig) -> RemoteRunner:
+    return gated_remote_runner(
+        entry.name, entry.ssh_host, f'ssh://{entry.name}/repo.git', Path('/nonexistent'),
+    )
+
+
+def _runner_config(name: str, **overrides: Any) -> VerifyRunnerConfig:
+    fields: dict[str, Any] = {
+        'name': name, 'ssh_host': f'{name}.local', 'git_remote': f'{name}-remote',
+        'df_checkout_path': f'/home/{name}/dark-factory', 'config_path': f'/etc/{name}.yaml',
+    }
+    fields.update(overrides)
+    return VerifyRunnerConfig(**fields)
 
 
 def _pool(
@@ -77,11 +90,12 @@ def _pool(
     *,
     quarantine: set[str] | None = None,
     hooks: _Hooks | None = None,
-    runner_for: Callable[[str], RemoteRunner] = _remote_runner,
+    runner_for: Callable[[VerifyRunnerConfig], RemoteRunner] = _remote_runner,
     probe_attempts: int = 3,
+    members: Sequence[VerifyRunnerConfig] | None = None,
 ) -> HostPool:
     return HostPool(
-        hosts,
+        members if members is not None else [_runner_config(host) for host in hosts],
         runner_for=runner_for,
         quarantine=quarantine if quarantine is not None else set(),
         on_unavailable=(hooks or _Hooks()).on_unavailable,
@@ -186,9 +200,9 @@ class TestRunnerForTurn:
     def test_each_turn_gets_a_fresh_runner(self):
         built: list[str] = []
 
-        def runner_for(host: str) -> RemoteRunner:
-            built.append(host)
-            return _remote_runner(host)
+        def runner_for(entry: VerifyRunnerConfig) -> RemoteRunner:
+            built.append(entry.name)
+            return _remote_runner(entry)
 
         pool = _pool(runner_for=runner_for)
 
@@ -198,7 +212,7 @@ class TestRunnerForTurn:
         assert built == ['laptop', 'laptop']
 
     def test_a_runner_named_otherwise_is_refused(self):
-        pool = _pool(runner_for=lambda host: _remote_runner('desk'))
+        pool = _pool(runner_for=lambda _entry: _remote_runner(_runner_config('desk')))
 
         with pytest.raises(ValueError, match=r"'desk'.*'laptop'|'laptop'.*'desk'"):
             pool.runner_for_turn('laptop')
@@ -439,19 +453,291 @@ class TestCancelInFlight:
 
 
 # ---------------------------------------------------------------------------
+# The live roster: a config reload's host plan admits, retires and retunes members
+# (plans/verify-host-roster-and-rented-trial-prd.md §6.3, task 11735)
+# ---------------------------------------------------------------------------
+
+
+def _plan(
+    live: Sequence[VerifyRunnerConfig], fresh: Sequence[VerifyRunnerConfig],
+    *, draining: frozenset[str] = frozenset(),
+) -> HostPlan:
+    return plan_host_changes(live, fresh, gate_available=True, draining=draining)
+
+
+def _wait_request(task_id: str) -> Any:
+    return AdmissionPlan.begin(role='task', task_id=task_id).request(module=None, scope_kind=None)
+
+
+@pytest.mark.usefixtures('code_default_config')
+class TestMembership:
+    def test_an_admitted_host_joins_the_hosts_with_a_gate(self):
+        laptop, box = _runner_config('laptop'), _runner_config('box')
+        pool = _pool(members=[laptop])
+
+        pool.apply_host_plan(_plan([laptop], [laptop, box]))
+
+        assert pool.hosts == ('laptop', 'box')
+        assert pool.is_member('box')
+        assert pool.gate('box') is pool.gate('box')
+
+    def test_a_retired_host_leaves_the_hosts_and_takes_its_gate(self):
+        laptop, desk = _runner_config('laptop'), _runner_config('desk')
+        pool = _pool(members=[laptop, desk])
+
+        pool.apply_host_plan(_plan([laptop, desk], [desk]))
+
+        assert pool.hosts == ('desk',)
+        assert not pool.is_member('laptop')
+        with pytest.raises(ValueError, match='laptop'):
+            pool.gate('laptop')
+        with pytest.raises(ValueError, match='laptop'):
+            pool.runner_for_turn('laptop')
+
+    def test_a_refused_change_leaves_the_member_as_it_was(self):
+        laptop = _runner_config('laptop')
+        built: list[str] = []
+
+        def runner_for(entry: VerifyRunnerConfig) -> RemoteRunner:
+            built.append(entry.ssh_host)
+            return _remote_runner(entry)
+
+        pool = _pool(members=[laptop], runner_for=runner_for)
+        gate = pool.gate('laptop')
+
+        pool.apply_host_plan(_plan([laptop], [_runner_config('laptop', ssh_host='moved.local')]))
+        pool.runner_for_turn('laptop')
+
+        assert pool.hosts == ('laptop',)
+        assert pool.gate('laptop') is gate
+        assert built == ['laptop.local']
+
+    def test_a_retired_host_keeps_its_gate_until_its_last_hold_leaves(self, tmp_path):
+        config = _config(tmp_path, verify_admission_task_slots=2)
+        laptop = _runner_config('laptop')
+        pool = _pool(members=[laptop])
+        gate = pool.gate('laptop')
+
+        with pool.holding('laptop', '7'):
+            pool.apply_host_plan(_plan([laptop], []))
+
+            assert pool.hosts == ()
+            assert pool.gate('laptop') is gate
+            assert pool.policy('laptop', config).slots == 0
+            assert pool.holders() == {'laptop': 'task:7'}
+
+        assert pool.holders() == {}
+        with pytest.raises(ValueError, match='laptop'):
+            pool.gate('laptop')
+
+    def test_a_host_admitted_again_while_held_reuses_its_gate(self):
+        laptop, off = _runner_config('laptop'), _runner_config('laptop', enabled=False)
+        pool = _pool(members=[laptop])
+        gate = pool.gate('laptop')
+
+        with pool.holding('laptop', '7'):
+            pool.apply_host_plan(_plan([laptop], [off]))
+            pool.apply_host_plan(_plan([off], [laptop]))
+
+        assert pool.hosts == ('laptop',)
+        assert pool.gate('laptop') is gate
+
+    def test_an_undrained_host_rejoins_with_its_gate(self):
+        laptop, off = _runner_config('laptop'), _runner_config('laptop', enabled=False)
+        pool = _pool(members=[laptop])
+        gate = pool.gate('laptop')
+
+        with pool.holding('laptop', '7'):
+            pool.apply_host_plan(_plan([laptop], [off]))
+            undrain = _plan([off], [laptop], draining=frozenset({'laptop'}))
+            assert [change.action for change in undrain.changes] == ['undrain']
+            pool.apply_host_plan(undrain)
+
+        assert pool.hosts == ('laptop',)
+        assert pool.gate('laptop') is gate
+
+    def test_readmission_of_a_non_member_does_nothing(self, tmp_path):
+        laptop = _runner_config('laptop')
+        pool = _pool(members=[laptop])
+        pool.apply_host_plan(_plan([laptop], []))
+
+        pool.note_readmitted('laptop', _config(tmp_path))
+        pool.note_readmitted('nope', _config(tmp_path))
+
+        assert pool.hosts == ()
+
+    def test_declared_task_slots_maps_each_member_to_its_declared_count(self, tmp_path):
+        config = _config(tmp_path, verify_admission_task_slots=2)
+        pool = _pool(
+            members=[
+                _runner_config('laptop', task_slots=0), _runner_config('desk'),
+                _runner_config('box', task_slots=3), _runner_config('old'),
+            ],
+            quarantine={'box'},
+        )
+        pool.apply_host_plan(_plan(
+            [_runner_config('laptop', task_slots=0), _runner_config('desk'),
+             _runner_config('box', task_slots=3), _runner_config('old')],
+            [_runner_config('laptop', task_slots=0), _runner_config('desk'),
+             _runner_config('box', task_slots=3)],
+        ))
+
+        assert pool.declared_task_slots(config) == {'laptop': 0, 'desk': 2, 'box': 3}
+
+
+@pytest.mark.usefixtures('code_default_config')
+class TestMemberPolicy:
+    def test_a_name_that_is_not_a_member_reads_zero_slots_and_never_raises(self, tmp_path):
+        config = _config(tmp_path, verify_admission_task_slots=2)
+
+        assert _pool().policy('nope', config).slots == 0
+
+    @pytest.mark.parametrize(('task_slots', 'slots'), [(0, 0), (3, 3), (None, 2)])
+    def test_a_members_task_slots_override_the_global_count(self, tmp_path, task_slots, slots):
+        config = _config(tmp_path, verify_admission_task_slots=2, verify_admission_order='priority')
+
+        policy = _pool(members=[_runner_config('laptop', task_slots=task_slots)]).policy('laptop', config)
+
+        assert policy == dataclasses.replace(admission_policy(config), slots=slots)
+
+    def test_a_benched_member_reads_zero_slots_whatever_it_declares(self, tmp_path):
+        config = _config(tmp_path)
+        pool = _pool(members=[_runner_config('laptop', task_slots=3)], quarantine={'laptop'})
+
+        assert pool.policy('laptop', config).slots == 0
+
+    def test_a_retune_changes_the_slots_of_the_next_policy_read(self, tmp_path):
+        config = _config(tmp_path, verify_admission_task_slots=1)
+        closed = _runner_config('laptop', task_slots=0)
+        pool = _pool(members=[closed])
+        assert pool.policy('laptop', config).slots == 0
+
+        pool.apply_host_plan(_plan([closed], [_runner_config('laptop', task_slots=2)]))
+
+        assert pool.policy('laptop', config).slots == 2
+
+
+@pytest.mark.usefixtures('code_default_config')
+@pytest.mark.asyncio
+class TestMemberGates:
+    async def test_a_retune_to_more_task_slots_grants_a_queued_turn_at_the_redispatch(self, tmp_path):
+        config = _config(tmp_path, verify_admission_task_slots=1)
+        closed = _runner_config('laptop', task_slots=0)
+        pool = _pool(members=[closed])
+        gate = pool.gate('laptop')
+        release = asyncio.Event()
+
+        async def wait_turn() -> None:
+            async with gate.admit(_wait_request('7'), lambda: pool.policy('laptop', config)):
+                await release.wait()
+
+        waiter = asyncio.create_task(wait_turn())
+        await settle(lambda: gate.snapshot().depth == 1, label='7 queues on the closed laptop')
+        assert gate.snapshot().holders == ()
+
+        pool.apply_host_plan(_plan([closed], [_runner_config('laptop', task_slots=2)]))
+        pool.redispatch_all(config)
+
+        assert [h.request.task_id for h in gate.snapshot().holders] == ['7']
+        release.set()
+        await waiter
+
+    async def test_a_retired_but_held_gate_grants_no_new_turn(self, tmp_path):
+        config = _config(tmp_path, verify_admission_task_slots=2)
+        laptop = _runner_config('laptop')
+        pool = _pool(members=[laptop])
+        gate = pool.gate('laptop')
+
+        async def wait_turn() -> None:
+            async with gate.admit(_wait_request('8'), lambda: pool.policy('laptop', config)):
+                pass
+
+        with pool.holding('laptop', '7'):
+            pool.apply_host_plan(_plan([laptop], []))
+            waiter = asyncio.create_task(wait_turn())
+            await settle(lambda: gate.snapshot().depth == 1, label='8 queues on the retired laptop')
+
+            pool.redispatch_all(config)
+
+            assert gate.snapshot().holders == ()
+        waiter.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await waiter
+
+    @pytest.mark.defect('followup:11735:retired-gate-waiters')
+    async def test_a_host_admitted_again_grants_the_turn_still_queued_from_before_it_retired(
+        self, tmp_path,
+    ):
+        config = _config(tmp_path)
+        laptop, off = _runner_config('laptop'), _runner_config('laptop', enabled=False)
+        quarantine = {'laptop'}
+        pool = _pool(members=[laptop], quarantine=quarantine)
+        release = asyncio.Event()
+
+        async def wait_turn() -> None:
+            async with pool.gate('laptop').admit(
+                _wait_request('7'), lambda: pool.policy('laptop', config),
+            ):
+                await release.wait()
+
+        waiter = asyncio.create_task(wait_turn())
+        await settle(
+            lambda: pool.gate('laptop').snapshot().depth == 1, label='7 queues on the benched laptop',
+        )
+
+        pool.apply_host_plan(_plan([laptop], [off]))
+        pool.apply_host_plan(_plan([off], [laptop]))
+        quarantine.discard('laptop')
+        pool.note_readmitted('laptop', config)
+
+        readmitted = pool.gate('laptop').snapshot()
+        assert [h.request.task_id for h in readmitted.holders] == ['7']
+        assert readmitted.depth == 0
+        release.set()
+        await waiter
+
+    @pytest.mark.parametrize(
+        ('quarantine', 'waiting', 'granted'),
+        [
+            pytest.param({'laptop'}, 1, 0, id='waiting'),
+            pytest.param(set(), 0, 1, id='granted-but-not-yet-holding'),
+        ],
+    )
+    async def test_a_retired_hosts_gate_goes_with_its_last_attempt(
+        self, tmp_path, quarantine: set[str], waiting: int, granted: int,
+    ):
+        config = _config(tmp_path)
+        laptop = _runner_config('laptop')
+        pool = _pool(members=[laptop], quarantine=quarantine)
+        gate = pool.gate('laptop')
+
+        async def take_turn() -> None:
+            async with gate.admit(_wait_request('7'), lambda: pool.policy('laptop', config)):
+                await asyncio.Event().wait()
+
+        def attempts() -> tuple[int, int]:
+            seen = gate.snapshot()
+            return seen.depth, len(seen.holders)
+
+        attempt = asyncio.create_task(take_turn())
+        await settle(lambda: attempts() == (waiting, granted), label='7 is on the laptop gate')
+        assert pool.holders() == {}
+
+        pool.apply_host_plan(_plan([laptop], []))
+        assert pool.gate('laptop') is gate
+
+        attempt.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await attempt
+        with pytest.raises(ValueError, match='laptop'):
+            pool.gate('laptop')
+
+
+# ---------------------------------------------------------------------------
 # The harness's construction seams: which hosts, and a per-turn runner builder
 # ---------------------------------------------------------------------------
 
 _HOSTS_LOGGER = 'orchestrator.verify_hosts'
-
-
-def _runner_config(name: str, **overrides: Any) -> VerifyRunnerConfig:
-    fields: dict[str, Any] = {
-        'name': name, 'ssh_host': f'{name}.local', 'git_remote': f'{name}-remote',
-        'df_checkout_path': f'/home/{name}/dark-factory', 'config_path': f'/etc/{name}.yaml',
-    }
-    fields.update(overrides)
-    return VerifyRunnerConfig(**fields)
 
 
 def _runners_config(tmp_path: Path, *runners: VerifyRunnerConfig) -> OrchestratorConfig:
@@ -463,15 +749,13 @@ def _runners_config(tmp_path: Path, *runners: VerifyRunnerConfig) -> Orchestrato
 
 @pytest.mark.usefixtures('code_default_config')
 class TestTaskVerifyHosts:
-    def test_enabled_runners_in_config_order(self, tmp_path):
-        config = _runners_config(
-            tmp_path, _runner_config('laptop'), _runner_config('spare', enabled=False),
-            _runner_config('desk'),
-        )
+    def test_the_enabled_runner_entries_in_config_order(self, tmp_path):
+        laptop, desk = _runner_config('laptop'), _runner_config('desk')
+        config = _runners_config(tmp_path, laptop, _runner_config('spare', enabled=False), desk)
 
         hosts = verify_hosts.task_verify_hosts(config, deployed_sha=TEST_DEPLOYED_SHA)
 
-        assert hosts == ('laptop', 'desk')
+        assert hosts == (laptop, desk)
 
     def test_no_enabled_runner_is_no_host_and_no_warning(self, tmp_path, caplog):
         caplog.set_level(logging.WARNING, logger=_HOSTS_LOGGER)
@@ -517,7 +801,7 @@ class TestRemoteRunnerFactory:
 
         runner = verify_hosts.remote_runner_factory(
             config, '/repo', deployed_sha=TEST_DEPLOYED_SHA,
-        )('laptop')
+        )(laptop)
 
         assert isinstance(runner, RemoteRunner)
         assert runner.name == 'laptop'
@@ -540,7 +824,7 @@ class TestRemoteRunnerFactory:
         laptop = _runner_config('laptop', project_checkout_path='/home/verify/src/p')
         config = _runners_config(tmp_path, laptop)
 
-        verify_hosts.remote_runner_factory(config, '/repo', deployed_sha=TEST_DEPLOYED_SHA)('laptop')
+        verify_hosts.remote_runner_factory(config, '/repo', deployed_sha=TEST_DEPLOYED_SHA)(laptop)
         verify_hosts.remote_runner_for(
             config, laptop, '/repo', deployed_sha=TEST_DEPLOYED_SHA, code_checkout=TEST_CODE_CHECKOUT,
         )
@@ -551,9 +835,10 @@ class TestRemoteRunnerFactory:
     def test_a_runner_without_a_project_checkout_has_no_project_roots(self, tmp_path, monkeypatch):
         spy = _ConstructionSpy()
         monkeypatch.setattr(verify_hosts, 'RemoteRunner', spy)
-        config = _runners_config(tmp_path, _runner_config('laptop'))
+        laptop = _runner_config('laptop')
+        config = _runners_config(tmp_path, laptop)
 
-        verify_hosts.remote_runner_factory(config, '/repo', deployed_sha=TEST_DEPLOYED_SHA)('laptop')
+        verify_hosts.remote_runner_factory(config, '/repo', deployed_sha=TEST_DEPLOYED_SHA)(laptop)
 
         [kwargs] = spy.calls
         assert kwargs['project_roots'] is None
@@ -561,36 +846,56 @@ class TestRemoteRunnerFactory:
     def test_build_remote_runners_constructs_the_same_runner(self, tmp_path, monkeypatch):
         spy = _ConstructionSpy()
         monkeypatch.setattr(verify_hosts, 'RemoteRunner', spy)
-        config = _runners_config(
-            tmp_path, _runner_config('laptop', project_checkout_path='/home/verify/src/p'),
-        )
+        laptop = _runner_config('laptop', project_checkout_path='/home/verify/src/p')
+        config = _runners_config(tmp_path, laptop)
 
-        verify_hosts.remote_runner_factory(config, '/repo', deployed_sha=TEST_DEPLOYED_SHA)('laptop')
+        verify_hosts.remote_runner_factory(config, '/repo', deployed_sha=TEST_DEPLOYED_SHA)(laptop)
         verify_hosts.build_remote_runners(config, '/repo', deployed_sha=TEST_DEPLOYED_SHA)
 
         factory_kwargs, list_kwargs = spy.calls
         assert factory_kwargs == list_kwargs
 
     def test_each_call_builds_a_fresh_runner(self, tmp_path):
+        laptop = _runner_config('laptop')
+        config = _runners_config(tmp_path, laptop)
+        build = verify_hosts.remote_runner_factory(config, '/repo', deployed_sha=TEST_DEPLOYED_SHA)
+
+        assert build(laptop) is not build(laptop)
+
+    def test_the_entry_given_is_built_whatever_the_live_runner_list_says(
+        self, tmp_path, monkeypatch,
+    ):
+        spy = _ConstructionSpy()
+        monkeypatch.setattr(verify_hosts, 'RemoteRunner', spy)
         config = _runners_config(tmp_path, _runner_config('laptop'))
         build = verify_hosts.remote_runner_factory(config, '/repo', deployed_sha=TEST_DEPLOYED_SHA)
 
-        assert build('laptop') is not build('laptop')
+        build(_runner_config('box', ssh_host='box.rented'))
 
-    @pytest.mark.parametrize('name', ['desk', 'spare'])
-    def test_an_unknown_or_disabled_name_is_refused(self, tmp_path, name):
-        config = _runners_config(
-            tmp_path, _runner_config('laptop'), _runner_config('spare', enabled=False),
+        [kwargs] = spy.calls
+        assert (kwargs['name'], kwargs['ssh_host']) == ('box', 'box.rented')
+
+    def test_a_turns_runner_is_built_from_the_entry_captured_at_admit(self, tmp_path, monkeypatch):
+        spy = _ConstructionSpy()
+        monkeypatch.setattr(verify_hosts, 'RemoteRunner', spy)
+        laptop = _runner_config('laptop')
+        config = _runners_config(tmp_path, laptop)
+        pool = HostPool(
+            [laptop],
+            runner_for=verify_hosts.remote_runner_factory(config, '/repo', deployed_sha=TEST_DEPLOYED_SHA),
+            quarantine=set(), on_unavailable=_Hooks().on_unavailable,
         )
-        build = verify_hosts.remote_runner_factory(config, '/repo', deployed_sha=TEST_DEPLOYED_SHA)
+        config.verify_runners = [_runner_config('laptop', ssh_host='moved.local')]
 
-        with pytest.raises(ValueError, match=name):
-            build(name)
+        pool.runner_for_turn('laptop')
+
+        [kwargs] = spy.calls
+        assert kwargs['ssh_host'] == 'laptop.local'
 
     def test_a_benched_host_is_still_built(self, tmp_path):
         config = _runners_config(tmp_path, _runner_config('laptop'))
         pool = HostPool(
-            ('laptop',),
+            config.verify_runners,
             runner_for=verify_hosts.remote_runner_factory(
                 config, '/repo', deployed_sha=TEST_DEPLOYED_SHA,
             ),
@@ -603,8 +908,9 @@ class TestRemoteRunnerFactory:
         config = _runners_config(tmp_path, _runner_config('laptop'))
         build = verify_hosts.remote_runner_factory(config, '/repo', deployed_sha=None)
 
-        with pytest.raises(RuntimeError, match='6565'):
-            build('laptop')
+        with pytest.raises(RuntimeError, match=r"6565.*|'laptop'") as raised:
+            build(_runner_config('laptop'))
+        assert 'laptop' in str(raised.value) and '6565' in str(raised.value)
 
 
 @pytest.mark.usefixtures('code_default_config')

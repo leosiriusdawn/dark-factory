@@ -256,6 +256,8 @@ def test_health_probe_runs_strictly_after_the_nightly_trickle(unit_values):
     the trickle would make it report on the previous night forever — stale by
     exactly one day, and never wrong in a way that looks wrong. A literal pin
     on 04:30 cannot catch a future re-cadence of the TRICKLE past it; this can.
+    The service's `After=` does not replace this relation: it can only wait for
+    a run that has already been queued.
     """
     assert _on_calendar_time(unit_values, TIMER_NAME) > _on_calendar_time(unit_values, TRICKLE_TIMER_NAME), (
         f'the health probe ({_on_calendar_time(unit_values, TIMER_NAME)}) must fire after '
@@ -264,12 +266,27 @@ def test_health_probe_runs_strictly_after_the_nightly_trickle(unit_values):
     )
 
 
+def test_health_unit_waits_for_its_own_trickle_run_without_starting_one(unit_values):
+    """The slots order the two timers; `After=` orders the two RUNS, so a night
+    still in flight at 04:30 is judged once it has ended.
+
+    `%i` keeps each instance on its own project's night. Ordering only: a
+    pull-in would start a second nightly run, or skip the probe on exactly the
+    failed night it exists to report.
+    """
+    assert unit_values(SERVICE, 'Unit', 'After') == ['legibility-trickle@%i.service']
+
+    for pull_in in ('Wants', 'Requires', 'Requisite', 'BindsTo', 'PartOf', 'Upholds'):
+        named = ' '.join(unit_values(SERVICE, 'Unit', pull_in))
+        assert 'legibility-trickle@' not in named, f'{pull_in}={named}'
+
+
 def test_timer_catches_up_a_missed_night_and_avoids_a_thundering_herd(unit_values):
     """`Persistent=true` catches up a probe missed to a sleeping laptop instead
-    of silently skipping it — and `max_age_hours=72` gives the freshness check
-    enough slack that a catch-up firing BEFORE the nightly's own catch-up
-    cannot false-alarm. `RandomizedDelaySec` keeps every project's timer from
-    firing at the same instant."""
+    of silently skipping it. A catch-up that elapses together with the
+    nightly's own still judges that night's run, because the service is ordered
+    `After=` it. `RandomizedDelaySec` keeps every project's timer from firing
+    at the same instant."""
     timer = TEMPLATES_DIR / TIMER_NAME
     assert unit_values(timer, 'Timer', 'Persistent') == ['true']
     assert unit_values(timer, 'Timer', 'RandomizedDelaySec'), (

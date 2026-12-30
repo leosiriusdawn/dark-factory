@@ -166,7 +166,7 @@ Keyed by name. Enabled in `fresh` only: `refused` when no deployed sha exists, `
 
 A bench requested for a draining or unmanaged host records nothing and emits `verify_host_bench_ignored`.
 
-**Task side.** `verify_hosts.py::HostPool` admits and retires members. A retired host's gate is kept until its held turns leave; it grants no new turn. `task_verify_dispatch.py::TaskVerifyDispatcher` re-checks membership in the same step as the claim, and the runner for a turn is built at the claim from the entry captured at admit. `HostPool.policy` returns zero slots for a host that is not a member, is quarantined, or is on probation; otherwise the entry's `task_slots`, else the global value.
+**Task side.** `verify_hosts.py::HostPool` admits and retires members. A retired host's gate outlives the retirement: it grants no turn while the host is retired, and attempts still waiting on it are granted if the host is admitted again. `task_verify_dispatch.py::TaskVerifyDispatcher` re-checks membership in the same step as the claim, and the runner for a turn is built at the claim from the entry captured at admit. `HostPool.policy` returns zero slots for a host that is not a member, is quarantined, or is on probation; otherwise the entry's `task_slots`, else the global value.
 
 **Restart dispositions** (`scheduling-state-survives-restart`): membership is rebuilt from the roster file; draining and the admission bench are dropped by construction, because a restart ends every lease and builds remotes free as today; trust is rebuilt from event rows.
 
