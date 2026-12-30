@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import dataclasses
+import hashlib
 import itertools
 import json
 import logging
@@ -55,6 +56,9 @@ from orchestrator.agent_protocol import (
     FrameBase,
     FrameDecoder,
     Heartbeat,
+    InputEntry,
+    InputKind,
+    InputManifest,
     Inspect,
     Interrupted,
     NotLaunched,
@@ -82,6 +86,7 @@ from orchestrator.agent_protocol import (
     WorkerIdentity,
     encode_frame,
     protocol_identity,
+    protocol_schema,
 )
 from orchestrator.agents.codex_login import CodexAuth
 
@@ -510,10 +515,84 @@ class TestLengthsAreBounded:
     @pytest.mark.parametrize('limits', [
         {'max_control_bytes': 0}, {'max_chunk_bytes': -1}, {'max_file_bytes': 2**20 - 1},
         {'max_artifact_bytes': 1}, {'max_control_bytes': 2**32},
-    ], ids=lambda limits: '-'.join(limits))
-    def test_a_policy_that_bounds_nothing_or_contradicts_itself_is_refused(self, limits: dict[str, int]) -> None:
+        {'heartbeat_secs': 0.0}, {'heartbeat_secs': -1.0}, {'heartbeat_secs': float('nan')},
+        {'lease_secs': 0.0}, {'lease_secs': float('inf')}, {'lease_secs': 19.0, 'heartbeat_secs': 10.0},
+    ], ids=lambda limits: '-'.join(f'{name}={value}' for name, value in limits.items()))
+    def test_a_policy_that_bounds_nothing_or_contradicts_itself_is_refused(self, limits: dict[str, Any]) -> None:
         with pytest.raises(ValueError, match=next(iter(limits))):
             TransportPolicy(**limits)
+
+
+    def test_a_peer_may_miss_two_heartbeats_before_its_lease_is_up(self) -> None:
+        policy = TransportPolicy()
+
+        assert (policy.heartbeat_secs, policy.lease_secs) == (10.0, 30.0)
+        assert TransportPolicy(heartbeat_secs=0.5, lease_secs=1.0).lease_secs == 1.0
+
+
+def _inputs(*entries: InputEntry) -> InputManifest:
+    return InputManifest(entries=entries or (
+        InputEntry(kind=InputKind.PLAN, size=12, sha256='1' * 64),
+        InputEntry(kind=InputKind.ITERATIONS, size=0, sha256=hashlib.sha256(b'').hexdigest()),
+    ))
+
+
+def _read_inputs(data: bytes, policy: TransportPolicy = _POLICY) -> InputManifest:
+    return InputManifest.from_object(data, hashlib.sha256(data).hexdigest(), policy)
+
+
+class TestAnInputManifestIsOneExactObject:
+    def test_it_reads_back_as_it_was_written_under_the_digest_a_spec_pins(self) -> None:
+        manifest = _inputs()
+
+        assert manifest.content_digest() == hashlib.sha256(manifest.canonical_json()).hexdigest()
+        assert InputManifest.from_object(manifest.canonical_json(), manifest.content_digest(), _POLICY) == manifest
+        assert _read_inputs(InputManifest(entries=()).canonical_json()) == InputManifest(entries=())
+
+    def test_bytes_that_are_not_the_pinned_ones_are_refused(self) -> None:
+        refused = _refusal(lambda: InputManifest.from_object(_inputs().canonical_json(), 'd' * 64, _POLICY))
+
+        assert refused.code is FaultCode.MISMATCHED_IDENTITY
+
+    @pytest.mark.parametrize(('data', 'code'), [
+        (b'{"entries":[{"kind":"plan.json","sha256":"%s","size":1},{"kind":"plan.json","sha256":"%s","size":2}]}'
+         % (b'1' * 64, b'2' * 64), FaultCode.INVALID_FIELD),
+        (b'{"entries":[{"kind":"/home/me/.netrc","sha256":"%s","size":1}]}' % (b'1' * 64), FaultCode.INVALID_FIELD),
+        (b'{"entries":[],"path":"/home/me/.netrc"}', FaultCode.INVALID_FIELD),
+        (b'{"entries":[],"entries":[]}', FaultCode.DUPLICATE_KEY),
+        (b'{"entries":[{"size":1,"kind":"plan.json","sha256":"%s"}]}' % (b'1' * 64), FaultCode.MALFORMED),
+        (b'{"entries": []}', FaultCode.MALFORMED),
+        (b'/home/me/.netrc', FaultCode.MALFORMED),
+    ], ids=['repeated-kind', 'unknown-kind', 'unknown-field', 'duplicate-key', 'reordered', 'spaced', 'not-json'])
+    def test_bytes_that_are_not_the_one_spelling_of_a_manifest_are_refused(
+        self, data: bytes, code: FaultCode,
+    ) -> None:
+        refused = _refusal(lambda: _read_inputs(data))
+
+        assert refused.code is code
+        assert '/home/me' not in str(refused) and '1111' not in str(refused)
+
+    @pytest.mark.parametrize(('sizes', 'named'), [
+        ((101, 0), 'input plan.json of 101 bytes'), ((80, 80), 'all inputs of 160 bytes'),
+    ], ids=['one-file', 'all-together'])
+    def test_a_manifest_that_promises_too_much_is_refused(self, sizes: tuple[int, int], named: str) -> None:
+        small_files = TransportPolicy(max_chunk_bytes=64, max_file_bytes=100, max_artifact_bytes=150)
+        promised = _inputs(*(
+            InputEntry(kind=kind, size=size, sha256='1' * 64) for kind, size in zip(InputKind, sizes, strict=True)))
+
+        refused = _refusal(lambda: _read_inputs(promised.canonical_json(), small_files))
+
+        assert refused.code is FaultCode.OVERSIZE
+        assert named in refused.detail
+
+    def test_the_fingerprint_covers_its_shape_as_well_as_the_frames(self) -> None:
+        schema = protocol_schema()
+        written = json.dumps(schema, sort_keys=True, separators=(',', ':')).encode()
+
+        assert protocol_identity().fingerprint == hashlib.sha256(written).hexdigest()
+        assert 'Prepare' in schema['frames']['$defs']
+        assert 'InputEntry' in schema['input_manifest']['$defs']
+        assert set(schema['input_manifest']['properties']) == {'entries'}
 
 
 class TestASecretIsOnlyOnTheWire:
@@ -563,6 +642,17 @@ class TestASealedManifestAccountsForItsAttempt:
     def test_a_manifest_that_contradicts_itself_is_refused(self, broken: dict[str, Any]) -> None:
         with pytest.raises(ValidationError):
             _manifest(**broken)
+
+    @pytest.mark.parametrize('outcome', [Completed(result=_RESULT), Interrupted(reason='cancelled')],
+                             ids=['completed', 'interrupted'])
+    def test_an_attempt_that_ran_may_be_proven_over_by_its_missing_descendants(
+        self, outcome: Completed | Interrupted,
+    ) -> None:
+        proof = ExitProof(evidence=ExitEvidence.DESCENDANTS_GONE, observed_at=_NOW, boot_id='boot-1')
+
+        assert _manifest(outcome=outcome, exit_proof=proof).exit_proof == proof
+        with pytest.raises(ValidationError, match='descendants_gone'):
+            _manifest(outcome=NotLaunched(reason='no sandbox'), exit_proof=proof)
 
     def test_an_attempt_that_never_launched_seals_with_proof_of_it(self) -> None:
         manifest = _manifest(
