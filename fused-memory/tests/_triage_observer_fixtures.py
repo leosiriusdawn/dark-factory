@@ -13,7 +13,7 @@ import hashlib
 import json
 import re
 import uuid
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -404,7 +404,7 @@ def sequential_id(n: int) -> str:
 
 
 class ShadowMem0:
-    """Mem0 at the backend seam: ``add``, ``search``, ``get_point_by_id`` and a payload-filter scroll.
+    """Mem0 at the backend seam: ``add``, ``search``, points by id, and a payload-filter scroll and count.
 
     Ids are minted in sequence (:func:`sequential_id`), so two instances given
     the same writes answer the same ids. Search answers every point of the
@@ -446,6 +446,13 @@ class ShadowMem0:
     async def get_point_by_id(self, memory_id: str, scope: Any) -> dict | None:
         payload = self.points.get(memory_id)
         return None if payload is None or payload['project_id'] != scope.project_id else dict(payload)
+
+    async def get_points_by_ids(self, memory_ids: Sequence[str], scope: Any) -> dict[str, dict[str, Any]]:
+        found = {memory_id: await self.get_point_by_id(memory_id, scope) for memory_id in memory_ids}
+        return {memory_id: payload for memory_id, payload in found.items() if payload is not None}
+
+    async def count_by_metadata(self, scope: Any, filters: dict[str, Any]) -> int:
+        return len(await self.scroll_by_metadata(scope, filters, limit=len(self.points)))
 
     async def scroll_by_metadata(
         self, scope: Any, filters: dict[str, Any], limit: int = 1000, *, with_vectors: bool = False,

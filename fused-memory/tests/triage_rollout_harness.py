@@ -12,7 +12,9 @@ evaluation inputs of ``StoreInputs``, the gates at the shipped ``GATE_POLICY``,
 and the operator and audit commands through their public ``main``.
 
 Substituted: Mem0 at the backend seam, the judge's provider client, the
-candidate and reader transports, and the clock.
+candidate and reader transports, the clock, and the renderer's process start:
+:class:`WarmRenderer` serves the deployed renderer's own ``main`` from one
+process, because a survey renders about a hundred documents.
 
 Injected, through :class:`InjectedInputs` only: the measurements of
 :class:`Measurements` and, in BASELINE, whether the readers are live. Nothing in
@@ -29,8 +31,12 @@ import functools
 import io
 import json
 import math
+import random
+import subprocess
+import sys
+import tempfile
 import types
-from collections.abc import AsyncIterator, Callable, Collection, Mapping, Sequence
+from collections.abc import AsyncIterator, Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from enum import StrEnum
@@ -41,8 +47,10 @@ from unittest.mock import patch
 import pytest
 import yaml
 from _fm_helpers import load_script_module
+from _fm_polling import poll_until
 from _sdk_client_stubs import sdk_client_double
 from _triage_audit_fixtures import LinkHealBuilder, SweptLink, fill, question_of
+from _triage_gate_fixtures import CohortSpec
 from _triage_observer_fixtures import (
     PROJECT,
     REPLAY_WINDOW,
@@ -52,11 +60,14 @@ from _triage_observer_fixtures import (
     store_at,
 )
 from _triage_writer_fixtures import EXTENSION, IN_BAND_SCORE, SEPARATE, CheckTransport, HookedMem0
+from df_pytest_child_env import workspace_child_env
+from pydantic_core import to_jsonable_python
 from shared.project_layout import escalation_queue_dir
 
 from fused_memory.llm.openai_responses import ResponsesReply, TokenUsage
 from fused_memory.maintenance.link_heal import Verdict
 from fused_memory.maintenance.link_heal_ledger import LEDGER_FILENAME
+from fused_memory.maintenance.triage_audit_render import RendererCommand
 from fused_memory.maintenance.triage_audit_setup import GroupedSiblings, expected_adjudicator
 from fused_memory.maintenance.triage_cohort import (
     Arm,
@@ -66,12 +77,12 @@ from fused_memory.maintenance.triage_cohort import (
     RolloutInputs,
 )
 from fused_memory.maintenance.triage_readers import ReaderId, ReaderReply, ReaderRoute
-from fused_memory.server.add_memory_replay import AddMemoryReplay
+from fused_memory.server.add_memory_replay import AddMemoryReplay, write_key
 from fused_memory.server.related_notes import RelatedNotes
 from fused_memory.server.tools import create_mcp_server
 from fused_memory.server.triage_candidate import CANDIDATE_POLICY_DIGEST, Check
 from fused_memory.server.triage_controller import TriageController
-from fused_memory.server.triage_evaluation import InputsSource, StoreInputs
+from fused_memory.server.triage_evaluation import InputsSource, StoreInputs, arm_of
 from fused_memory.server.triage_freeze import current_freeze, epoch_scope
 from fused_memory.server.triage_writer import build_triage_writer
 from fused_memory.server.write_triage_judge import CANDIDATE_ID_KEY, VERDICT_KEY
@@ -96,6 +107,8 @@ RELEASE = 'rel-integration'
 RENDERER_UNIT = 'orchestrator-dark-factory'
 #: A word every note text here carries and nothing text-free may: find it to prove a leak.
 NOTE_TEXT_MARK = 'quillfeather'
+#: What a note that earns a preview ends with: a caveat past the first 400 characters, where a short cut would lose it.
+_LATE_CAVEAT = f'{"Background no reader needs. " * 16}"Never rotate the {NOTE_TEXT_MARK} key twice in an hour."'
 
 _ENVIRONMENT = {'OPUS_KEY': 'opus-key', 'ASTRA_KEY': 'astra-key'}
 
@@ -283,6 +296,136 @@ class ScriptedJudge:
 
 
 # ---------------------------------------------------------------------------
+# A cohort's writes.
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class PlannedWrite:
+    """One write of a cohort: what the candidate and the sweep say of its link, and which readers call it useful."""
+
+    linked: bool
+    candidate: Candidate = Candidate.KEEP
+    verdict: Verdict = Verdict.SAME
+    useful_to: frozenset[ReaderId] = frozenset()
+
+
+def kept_writes(spec: CohortSpec) -> list[PlannedWrite]:
+    """*spec*'s standalones and the links its candidate keeps, in one fixed shuffled order."""
+    wrong = PlannedWrite(linked=True, verdict=Verdict.UNRELATED)
+    writes = [
+        *[wrong] * (spec.matched_wrong - spec.vetoed_wrong),
+        *[PlannedWrite(linked=True)] * (spec.matched_useful - spec.vetoed_useful),
+        *[PlannedWrite(linked=False)] * (spec.writes - spec.linked),
+    ]
+    random.Random(0).shuffle(writes)
+    return writes
+
+
+def separated_writes(spec: CohortSpec) -> list[PlannedWrite]:
+    """*spec*'s separations, wrong links first; each reader calls the last ones useful, as many as it lost."""
+    changes = (
+        [(Candidate.PREVIEW, Verdict.UNRELATED)] * spec.preview_wrong
+        + [(Candidate.VETO, Verdict.UNRELATED)] * (spec.vetoed_wrong - spec.preview_wrong)
+        + [(Candidate.PREVIEW, Verdict.SAME)] * spec.preview_useful
+        + [(Candidate.VETO, Verdict.SAME)] * (spec.vetoed_useful - spec.preview_useful)
+    )
+    avoided: dict[ReaderId, int] = dict(zip((ReaderId.OPUS, ReaderId.ASTRA), spec.avoided, strict=True))
+    return [
+        PlannedWrite(True, candidate, verdict, frozenset(reader for reader in ReaderId if n >= avoided[reader]))
+        for n, (candidate, verdict) in enumerate(changes)
+    ]
+
+
+# ---------------------------------------------------------------------------
+# The renderer, warm.
+# ---------------------------------------------------------------------------
+
+_RENDERER_SERVER = """
+import io, pathlib, socketserver, sys, time
+from orchestrator.agents import recorded_recall
+
+HOME = pathlib.Path(sys.argv[1])
+
+class Render(socketserver.StreamRequestHandler):
+    def handle(self):
+        document = self.rfile.read().decode()
+        if (HOME / 'hold').exists():
+            (HOME / 'entered').touch()
+        while (HOME / 'hold').exists():
+            time.sleep(0.01)
+        out = io.StringIO()
+        code = recorded_recall.main([], stdin=io.StringIO(document), stdout=out, stderr=sys.stderr)
+        self.wfile.write(bytes([code]) + out.getvalue().encode())
+
+class Server(socketserver.ThreadingUnixStreamServer):
+    daemon_threads = True
+    request_queue_size = 64
+
+with Server(str(HOME / 'socket'), Render) as server:
+    print('ready', flush=True)
+    server.serve_forever()
+"""
+
+_RENDERER_CLIENT = """
+import socket, sys
+connection = socket.socket(socket.AF_UNIX)
+connection.connect(sys.argv[1])
+connection.sendall(sys.stdin.buffer.read())
+connection.shutdown(socket.SHUT_WR)
+answer = connection.makefile('rb').read()
+sys.stdout.buffer.write(answer[1:])
+sys.exit(answer[0] if answer else 70)
+"""
+
+
+class WarmRenderer:
+    """``orchestrator.agents.recorded_recall``'s ``main``, served from one process that imported it once.
+
+    *command* is what a survey runs in place of the deployed command: a client
+    that passes the document through and exits with the renderer's own code.
+    """
+
+    def __init__(self, home: Path) -> None:
+        self._home = home
+        self.command = RendererCommand(
+            argv=(sys.executable, '-S', '-c', _RENDERER_CLIENT, str(home / 'socket')), timeout=120.0,
+        )
+
+    @contextlib.contextmanager
+    def held(self) -> Iterator[None]:
+        """Every render asked for in the block waits until it ends; :meth:`entered` says one is waiting."""
+        hold = self._home / 'hold'
+        (self._home / 'entered').unlink(missing_ok=True)
+        hold.touch()
+        try:
+            yield
+        finally:
+            hold.unlink()
+
+    async def entered(self) -> None:
+        """Wait until a render is held."""
+        await poll_until((self._home / 'entered').exists, timeout=None)
+
+
+@pytest.fixture(name='renderer', scope='module')
+def renderer_fixture() -> Iterator[WarmRenderer]:
+    """One warm renderer process for the module's tests."""
+    with tempfile.TemporaryDirectory(prefix='fm-render-') as directory:
+        home = Path(directory)
+        with subprocess.Popen(
+            [sys.executable, '-c', _RENDERER_SERVER, str(home)], env=workspace_child_env(),
+            stdout=subprocess.PIPE, text=True,
+        ) as server:
+            try:
+                assert server.stdout is not None
+                assert server.stdout.readline() == 'ready\n', 'the renderer server did not start'
+                yield WarmRenderer(home)
+            finally:
+                server.terminate()
+
+
+# ---------------------------------------------------------------------------
 # The world.
 # ---------------------------------------------------------------------------
 
@@ -333,12 +476,13 @@ class World:
 
     def __init__(
         self, root: Path, build_memory_service: Callable[..., Any], *, measurements: Measurements = HEALTHY,
-        config: ConfigSections | None = None,
+        config: ConfigSections | None = None, renderer: WarmRenderer | None = None,
     ) -> None:
         self.root = root
         self.data_dir = root / 'data'
         self.data_dir.mkdir(parents=True)
         self._build = build_memory_service
+        self._renderer = renderer
         self._config_path = root / 'config.yaml'
         self._config_path.write_text(yaml.safe_dump(_config_document(root, config or {})))
         self.config = rollout_command.load_config(str(self._config_path))
@@ -394,7 +538,7 @@ class World:
         control = TriageControlStore.in_data_dir(self.data_dir)
         await control.open()
         stack.push_async_callback(control.close)
-        audit = await stack.enter_async_context(self._audit_deps_factory()(str(self._config_path)))
+        audit = await stack.enter_async_context(self._audit_deps_factory(self._renderer)(str(self._config_path)))
         self.inputs = InjectedInputs(
             StoreInputs(
                 audit=audit.audit_deps(GroupedSiblings(service)), control=control, config=self.config.triage_rollout,
@@ -420,10 +564,22 @@ class World:
         self._measurements = self.inputs.measurements
         await self._stack.aclose()
 
+    async def restart(self) -> None:
+        await self.close()
+        await self.open()
+
     # -- writes, reads and sweeps -------------------------------------------------
 
     async def call(self, tool: str, **arguments: Any) -> Any:
         return await self._server._tool_manager.call_tool(tool, {'project_id': PROJECT, **arguments})
+
+    async def read(self, tool: str, **arguments: Any) -> dict[str, Any]:
+        """A read tool's reply as its caller receives it: JSON values only."""
+        return to_jsonable_python(await self.call(tool, **arguments))
+
+    async def search(self, query: str, **arguments: Any) -> dict[str, Any]:
+        """A search of the Mem0 store alone; naming the store and category keeps the read router's model out."""
+        return await self.read('search', query=query, stores=['mem0'], categories=[CATEGORY], **arguments)
 
     async def add(self, content: str, **arguments: Any) -> dict[str, Any]:
         ack = await self.call('add_memory', content=content, category=CATEGORY, agent_id=AGENT, **arguments)
@@ -440,20 +596,32 @@ class World:
         )
         return memory_id
 
+    async def standalone(self, *, canary_arm: Arm | None = None) -> dict[str, Any]:
+        """One add_memory no earlier record is near; its ack."""
+        self._notes += 1
+        return await self.add(await self._routed(f'A {NOTE_TEXT_MARK} fact {self._notes}, on its own.', canary_arm))
+
+    async def write(self, planned: PlannedWrite, *, parent: str | None = None) -> dict[str, Any]:
+        if not planned.linked:
+            return await self.standalone()
+        return await self.amend(
+            candidate=planned.candidate, verdict=planned.verdict, parent=parent, useful_to=planned.useful_to,
+        )
+
     async def amend(
         self, *, candidate: Candidate = Candidate.KEEP, verdict: Verdict = Verdict.SAME, parent: str | None = None,
-        useful_to: Collection[ReaderId] = (),
+        useful_to: frozenset[ReaderId] = frozenset(), canary_arm: Arm | None = None,
     ) -> dict[str, Any]:
         """One add_memory the judge calls an amendment of *parent* (a new record when None); its ack.
 
         *candidate* is what the candidate answers, *verdict* what the sweep
-        will rate the link if the write files as one, and *useful_to* the
-        blind readers that would call that link useful.
+        will rate the link if the write files as one, *useful_to* the blind
+        readers that would call that link useful, and *canary_arm* the arm the
+        epoch's canary routes the write to (any when None).
         """
         parent = parent or self.earlier_record()
         self._notes += 1
-        markers = ' '.join((candidate.marker, *(_useful_marker(reader) for reader in useful_to)))
-        text = f'Note {self._notes} on the {NOTE_TEXT_MARK} key: jobs in flight need a grace period. {markers}'
+        text = await self._routed(self._amendment_text(candidate, useful_to), canary_arm)
         self.judge.candidate_id = parent
         self.mem0.score(parent, IN_BAND_SCORE)
         try:
@@ -464,6 +632,27 @@ class World:
             self.links.append(self._link(ack['memory_ids'][0], parent, text, verdict))
         return ack
 
+    def _amendment_text(self, candidate: Candidate, useful_to: frozenset[ReaderId]) -> str:
+        markers = ' '.join((candidate.marker, *(_useful_marker(reader) for reader in sorted(useful_to))))
+        text = f'Note {self._notes} on the {NOTE_TEXT_MARK} key: jobs in flight need a grace period. {markers}'
+        return f'{text} {_LATE_CAVEAT}' if candidate is Candidate.PREVIEW else text
+
+    async def _routed(self, text: str, canary_arm: Arm | None) -> str:
+        """*text*, extended until this epoch's canary would route its write to *canary_arm*."""
+        if canary_arm is None:
+            return text
+        epoch = await self.controller.store.current_epoch()
+        assert epoch is not None
+        for n in range(1000):
+            routed = f'{text} Case {n}.'
+            key = write_key(
+                project_id=PROJECT, agent_id=AGENT, category=CATEGORY, dual_write=False, content=routed,
+                metadata=None, entities=None,
+            )
+            if arm_of(Phase.CANARY, epoch.bucket(key)) is canary_arm:
+                return routed
+        raise AssertionError(f'no case of the note routes to {canary_arm}')
+
     def _link(self, child_id: str, parent_id: str, child_text: str, verdict: Verdict) -> SweptLink:
         adjudicator = expected_adjudicator(self.config)
         return SweptLink(
@@ -472,11 +661,14 @@ class World:
             model=adjudicator.model, prompt_sha256=adjudicator.prompt_sha256,
         )
 
-    def sweep(self, *again: SweptLink) -> None:
-        """One finished sweep, now, over the links made since the last one and then those examined *again*."""
-        run_id = self._healer.run([*self.links[self._swept:], *again])
-        self._healer.backdate_run_finish(run_id, self.clock.now)
+    def sweep(self) -> None:
+        """One finished sweep, now, over the links made since the last one."""
+        self.examine(*self.links[self._swept:])
         self._swept = len(self.links)
+
+    def examine(self, *links: SweptLink) -> None:
+        """One finished sweep, now, over exactly *links*."""
+        self._healer.backdate_run_finish(self._healer.run(links), self.clock.now)
 
     # -- the worker, the evaluation and the operator's commands --------------------
 
@@ -495,6 +687,11 @@ class World:
         return await self._command(
             rollout_command.main, functools.partial(rollout_command.open_deps, clock=self.clock), argv,
         )
+
+    async def audit(self, *argv: str, deployed_renderer: bool = False) -> CommandRun:
+        """One run of ``scripts/triage_audit.py``, with a service of its own over this world's Mem0 and readers."""
+        renderer = None if deployed_renderer else self._renderer
+        return await self._command(audit_command.main, self._audit_deps_factory(renderer), argv)
 
     async def _command(self, main: Callable[..., int], deps_factory: Any, argv: Sequence[str]) -> CommandRun:
         """*main* in a thread of its own, because it runs its own event loop, with its JSON output parsed."""
@@ -528,15 +725,18 @@ class World:
         queue = escalation_queue_dir(self.root / 'operator')
         return [json.loads(path.read_text()) for path in sorted(queue.glob('esc-*.json'))]
 
-    def _audit_deps_factory(self) -> Callable[..., Any]:
-        """``scripts/triage_audit.py``'s dependencies over this world's Mem0, readers and clock."""
+    def _audit_deps_factory(self, renderer: WarmRenderer | None) -> Callable[..., Any]:
+        """``scripts/triage_audit.py``'s dependencies over this world's Mem0, readers and clock.
+
+        They run *renderer*, or the deployed command when it is None.
+        """
 
         def reader(route: ReaderRoute) -> MarkedReader:
             return self._readers[route.reader]
 
         return functools.partial(
             audit_command.open_deps, stores_factory=self._maintenance_stores, call_factory=reader,
-            environ=_ENVIRONMENT, clock=self.clock,
+            environ=_ENVIRONMENT, clock=self.clock, renderer=None if renderer is None else renderer.command,
         )
 
     @contextlib.asynccontextmanager
@@ -547,10 +747,10 @@ class World:
 @contextlib.asynccontextmanager
 async def rollout_world(
     tmp_path: Path, build_memory_service: Callable[..., Any], *, measurements: Measurements = HEALTHY,
-    config: ConfigSections | None = None,
+    config: ConfigSections | None = None, renderer: WarmRenderer | None = None,
 ) -> AsyncIterator[World]:
     """A :class:`World` with an armed epoch and its service open; closed on exit."""
-    world = World(tmp_path, build_memory_service, measurements=measurements, config=config)
+    world = World(tmp_path, build_memory_service, measurements=measurements, config=config, renderer=renderer)
     with patch('openai.AsyncOpenAI', return_value=world.judge.client()):
         await world.arm()
         await world.open()
