@@ -107,7 +107,7 @@ class TopicClosure:
 
     ``members`` are the RAW scroll rows, because the tool's topic-guard seed
     (step 7c) reads each row's text through
-    ``services/store_records.py::metadata_row_text``; the envelope projects
+    ``utils/mem0_content_keys.py::metadata_row_text``; the envelope projects
     them, in ``server/consolidation.py::build_consolidation_result``.
     """
 

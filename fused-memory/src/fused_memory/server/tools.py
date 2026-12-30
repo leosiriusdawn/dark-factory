@@ -388,10 +388,9 @@ from fused_memory.services.referent_telemetry import (
     read_referent_source_window,
 )
 from fused_memory.services.rejected_writes import RejectingGate, SubmittedWrite
-from fused_memory.services.store_records import metadata_row_text
 from fused_memory.services.supersession_mark import mark_superseded
 from fused_memory.utils.clip_disclosure import truncation_fields
-from fused_memory.utils.mem0_content_keys import payload_without_text
+from fused_memory.utils.mem0_content_keys import metadata_row_text, payload_without_text
 from fused_memory.utils.stage_trace import mark_stage
 from fused_memory.utils.validation import (
     PathShapedProjectIdError,

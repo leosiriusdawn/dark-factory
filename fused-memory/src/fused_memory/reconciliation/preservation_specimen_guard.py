@@ -66,8 +66,8 @@ LEAF CONTRACT.  This module imports only from
 ``standing_decision_constants`` (for the one genuinely shared fact, the
 ``investigation_outcome`` mem0 kind), ``flag_identity`` (the shared
 task-id parser and ``FlagTypeFamily``), ``flag_shape`` (the leaf
-``contains_any_casefolded`` matcher), ``services.store_records`` (for the canonical raw-payload content
-extractor), ``shared.task_statuses`` (the closed status vocabulary),
+``contains_any_casefolded`` matcher), ``utils.mem0_content_keys`` (for the
+canonical raw-payload content extractor), ``shared.task_statuses`` (the closed status vocabulary),
 type-only ``models.reconciliation`` (the journal run shape) and,
 optionally, ``escalation.dedupe.file_or_fold_l1``.  It reaches
 nothing in ``stages/``, ``middleware/`` or ``prompts/``; the consolidator
@@ -111,12 +111,7 @@ from fused_memory.reconciliation.flag_identity import (
     parse_flag_subject,
 )
 from fused_memory.reconciliation.flag_shape import contains_any_casefolded
-
-# The scroll-row text reader, IMPORTED rather than re-spelled: it reads the
-# canonical raw-payload key fallback through
-# ``utils/mem0_content_keys.py::mem0_payload_text``, and a second copy would be
-# one more place for the two to drift (INV-5).
-from fused_memory.services.store_records import metadata_row_text
+from fused_memory.utils.mem0_content_keys import metadata_row_text
 
 if TYPE_CHECKING:
     from fused_memory.models.reconciliation import ReconciliationRun, StageReport

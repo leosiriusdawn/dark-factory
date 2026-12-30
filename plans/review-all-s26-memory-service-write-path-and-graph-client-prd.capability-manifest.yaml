@@ -650,7 +650,7 @@ tasks:
         delivered_check:
           kind: grep
           pattern: "^def metadata_row_text\\("
-          paths: ["fused-memory/src/fused_memory/services/store_records.py"]
+          paths: ["fused-memory/src/fused_memory/utils/mem0_content_keys.py"]
           expect: present
       - name: "codec-readers-left-the-service"
         binding: "anti-inversion — server/tools.py and reconciliation/preservation_specimen_guard.py import metadata_row_text from store_records, not memory_service (grouped_read.py has read fm/utils/mem0_content_keys.py since task 4857)"
