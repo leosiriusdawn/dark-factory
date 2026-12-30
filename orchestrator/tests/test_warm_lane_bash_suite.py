@@ -234,7 +234,7 @@ ASSERT_FLOORS = {
                                         # + 18 (Block E) + 3 (A5) (task 14277)
     'test_warm_lane_audit.sh': 244,  # 247 measured − 3 (L9, root-guarded); incl. Block R's 3 (task 10896)
                                      # and Block Z's 12 (task 15694)
-    'test_warm_lane_audit_plan_sync.sh': 52,
+    'test_warm_lane_audit_plan_sync.sh': 95,
     'test_warm_lane_sizing_lifecycle.sh': 65,
     'test_provision_warm_lane_fs.sh': 110,  # 115 measured − 5 (Block I, xfsprogs)
 }

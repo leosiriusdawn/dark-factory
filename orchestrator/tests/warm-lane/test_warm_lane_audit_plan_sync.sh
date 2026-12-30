@@ -1,10 +1,11 @@
 #!/usr/bin/env bash
 # orchestrator/tests/warm-lane/test_warm_lane_audit_plan_sync.sh
 # What warm-lane-audit.sh does with a lane's .task/plan.json: the plan_sync and
-# plan_task columns.
+# plan_task columns, their HEADROOM counters, and the per-lane warnings.
 #
 # Ported from reify tests/infra/test_warm_lane_audit.sh with its case labels
-# kept, so the two copies stay comparable: Block R (R0-R33). A label like R3/R3b
+# kept, so the two copies stay comparable: Block R (R0-R33), and the parts of
+# Blocks Y and AA that concern plan records (Y3, AA0-AA7). A label like R3/R3b
 # is one assert deciding both of reify's. What was left out, and why these cases
 # are not in test_warm_lane_audit.sh: README.md "Delta 12".
 # How each verdict is reached is pinned one level down, at the merge gate, by
@@ -111,6 +112,16 @@ _row_has() { grep -qE " $2( |\$)" <<<"$(_row "$1")"; }
 # _row_value LANE KEY — KEY's value on LANE's table row in $OUT.
 _row_value() { _row "$1" | tr ' ' '\n' | sed -n "s/^$2=//p"; }
 
+# _warns LANE TEXT — a stderr line about LANE's plan contains TEXT.
+_warns() {
+    local line
+    line="$(grep -F "lane=$1: plan_sync=" <<<"$ERR_OUT")" || return 1
+    [[ "$line" == *"$2"* ]]
+}
+
+# _warns_nothing_about LANE — no stderr line names LANE and its plan.
+_warns_nothing_about() { ! grep -qE "lane=$1:.*plan" <<<"$ERR_OUT"; }
+
 _occupancy_partition_holds() {
     _partition_holds \
         "$(_headroom_field "$OUT" resident)" "$(_headroom_field "$OUT" live)" \
@@ -200,6 +211,8 @@ assert "R5e: the partition identity still holds with corrupt records present" \
     _occupancy_partition_holds
 assert "R6b/R6c: an ABSENT anchor object reports plan_sync=UNKNOWN, never STRANDED" \
     _row_has _lane-absent plan_sync=UNKNOWN
+assert "R20d: an ABSENT anchor object warns with the anchor-object-absent:<sha> cause" \
+    _warns _lane-absent "plan_sync=UNKNOWN (anchor-object-absent:deadbeef0123)"
 assert "R7a/R7b: an all-pending plan reports plan_sync=- (nothing recorded yet), not UNKNOWN" \
     _row_has _lane-allpending plan_sync=-
 assert "R7c: a .task/ dir holding no plan.json reports plan_sync=-" \
@@ -305,6 +318,10 @@ assert "R32/R32b: a ROOT-COMMIT anchor reports plan_sync=UNKNOWN, never STRANDED
     _row_has _lane-rootanchor plan_sync=UNKNOWN
 assert "R33/R33b: a MERGE-COMMIT anchor reports plan_sync=UNKNOWN, never STRANDED" \
     _row_has _lane-mergeanchor plan_sync=UNKNOWN
+assert "R20e: an UNDECIDABLE equivalence warns with the equivalence-undecidable:<sha> cause" \
+    _warns _lane-mergeanchor "plan_sync=UNKNOWN (equivalence-undecidable:${R33_MERGE:0:10})"
+assert "R20f: an UNDECIDABLE equivalence is never dressed up as a strand accusation" \
+    bash -c '! grep "lane=_lane-mergeanchor:" <<<"$1" | grep -qiE "strand|repair"' _ "$ERR_OUT"
 
 # ──────────────────────────────────────────────────────────────────────────────
 # Block R11-R15 — the HEADROOM counters, over one lane per verdict, in both formats
@@ -360,6 +377,27 @@ assert "R12b/R12c: a STRANDED lane's classification is IDENTICAL to its otherwis
     "$(_row_value _lane-c-stranded classification)" "$(_row_value _lane-c-none classification)"
 assert "R13a/R13b/R13c: the new counters come AFTER budget_gib on a HEADROOM line that still BEGINS resident= (appended, never interposed)" \
     grep -qE '^HEADROOM resident=.* budget_gib=[0-9]+ plan_stranded=' <<<"$OUT"
+
+assert "R19a: a STRANDED lane warns on stderr, naming the lane, the anchor entry id and the anchor commit" \
+    _warns _lane-c-stranded "(step-1 @ ${R11_STR:0:10})"
+assert "R19b: the STRANDED warning tells the operator NOT to auto-repair the ref" \
+    _warns _lane-c-stranded "Do not auto-repair the ref"
+assert "R19b2: the STRANDED warning points at the HEADROOM counter (A3/A5 shape)" \
+    _warns _lane-c-stranded "See HEADROOM plan_stranded."
+assert "R19b3: the STRANDED warning does not claim the work is lost: a conflict-resolved rebase reads the same" \
+    _warns _lane-c-stranded "a rebase resolved a conflict"
+assert "R19c: a REWRITTEN lane emits NO per-lane warning (counter-only — it is the expected steady state)" \
+    _warns_nothing_about _lane-c-rewritten
+assert "R19d: an OK lane and a lane with no plan emit no plan warning either" \
+    _warns_nothing_about "_lane-c-(ok|none)"
+assert "R20a: an UNPARSEABLE plan record warns, naming its cause verbatim" \
+    _warns _lane-c-unknown "plan_sync=UNKNOWN (unparseable-record)"
+assert "R20a: ...and quotes the reader's own message" \
+    _warns _lane-c-unknown "Reader stderr: \"read_plan_record.py: $R11_MOUNT/_lane-c-unknown/.task/plan.json: "
+assert "R20b: the UNKNOWN warning points at HEADROOM plan_unknown" \
+    _warns _lane-c-unknown "See HEADROOM plan_unknown."
+assert "R20c: the STRANDED and UNKNOWN warnings are textually distinguishable (triage is not sent to the wrong place)" \
+    bash -c '! grep "lane=_lane-c-unknown:" <<<"$1" | grep -qi strand' _ "$ERR_OUT"
 
 R11_COUNTERS_IN_TABLE="$(_plan_counters_in_table)"
 R11_STRANDED_IN_TABLE="$(_row_value _lane-c-stranded plan_sync)"
@@ -436,5 +474,140 @@ assert "R18e/R18f: HEADROOM plan_mismatch equals the number of MISMATCH rows" \
     _counts_its_rows plan_mismatch plan_task=MISMATCH
 assert "R18g: plan_mismatch is a cross-cut too — the occupancy partition is untouched" \
     _occupancy_partition_holds
+
+# ──────────────────────────────────────────────────────────────────────────────
+# Block R21 — finding a stranded lane changes nothing
+# ──────────────────────────────────────────────────────────────────────────────
+# The dangling commits and the plan are the evidence a recovery needs.
+echo ""
+echo "--- Block R21: a run that reports STRANDED is read-only ---"
+
+R21_MOUNT="$_POOLS/r21"
+mkdir -p "$R21_MOUNT"
+R21_ANCHOR="$(_r_stranded_lane "$R21_MOUNT/_lane-ro-stranded" task/9030)"
+make_plan "$R21_MOUNT/_lane-ro-stranded" 9030 "step:step-1:done:${R21_ANCHOR:0:10}"
+make_lane "$R21_MOUNT/_lane-ro-noplan" "task/9031"
+make_lane "$R21_MOUNT/_lane-ro-dangling" "task/9032"
+mkdir -p "$R21_MOUNT/_lane-ro-dangling/.task"
+ln -s "$R21_MOUNT/no-task-meta/plan.json" "$R21_MOUNT/_lane-ro-dangling/.task/plan.json"
+
+R21_PLAN="$R21_MOUNT/_lane-ro-stranded/.task/plan.json"
+_r21_refs() { git -C "$R21_MOUNT/_lane-ro-stranded" show-ref --head; }
+_r21_plan() { stat -c '%y %s' "$R21_PLAN"; cat "$R21_PLAN"; }
+_r21_files() { find "$R21_MOUNT" -name .git -prune -o -printf '%P %y %l\n' | sort; }
+R21_REFS_BEFORE="$(_r21_refs)"
+R21_PLAN_BEFORE="$(_r21_plan)"
+R21_FILES_BEFORE="$(_r21_files)"
+
+run_helper --mount "$R21_MOUNT"
+
+assert "R21-0: exit 0" test "$RC" -eq 0
+assert "R21-fix: the read-only fixture really did trip the detector (else this proves nothing)" \
+    _row_has _lane-ro-stranded plan_sync=STRANDED
+assert "R21a: no ref was created, moved or deleted by the audit" \
+    test "$(_r21_refs)" = "$R21_REFS_BEFORE"
+assert "R21b/R21c: the plan record's BYTES, mtime and size are unchanged" \
+    test "$(_r21_plan)" = "$R21_PLAN_BEFORE"
+assert "R21d/R21e: a lane with NO .task/ dir still has none, and a DANGLING plan symlink still dangles" \
+    test "$(_r21_files)" = "$R21_FILES_BEFORE"
+
+# ──────────────────────────────────────────────────────────────────────────────
+# Block Y3 — a host without python3
+# ──────────────────────────────────────────────────────────────────────────────
+echo ""
+echo "--- Block Y3: python3 absent from the audit's PATH ---"
+
+# The host's own commands minus python*. A name in both dirs is linked once.
+Y_FARM="$_POOLS/path-farm"
+mkdir -p "$Y_FARM"
+ln -s -t "$Y_FARM" /usr/bin/* /bin/* 2>/dev/null || true
+rm -f "$Y_FARM"/python*
+assert "Y3: fixture control — python3 is not on the farm PATH" \
+    bash -c '! PATH="$1" command -v python3' _ "$Y_FARM"
+for y_tool in git flock awk sed df du; do
+    assert "Y3: fixture control — $y_tool is on the farm PATH" test -x "$Y_FARM/$y_tool"
+done
+
+Y3_MOUNT="$_POOLS/y3"
+mkdir -p "$Y3_MOUNT"
+Y3_ANCHOR="$(_r_ok_lane "$Y3_MOUNT/_lane-y-plan" task/9043)"
+make_plan "$Y3_MOUNT/_lane-y-plan" 9043 "step:step-1:done:${Y3_ANCHOR:0:10}"
+make_lane "$Y3_MOUNT/_lane-y-state" task/9044
+make_lane_state "$Y3_MOUNT" _lane-y-state assigned 9044
+make_lane "$Y3_MOUNT/_lane-y-bare" task/9045
+
+PATH="$Y_FARM" run_helper --mount "$Y3_MOUNT"
+assert "Y3: exit 0 with python3 off PATH (degrades, never aborts)" test "$RC" -eq 0
+assert "Y3: the plan-carrying lane reports plan_sync=UNKNOWN" \
+    _row_has _lane-y-plan plan_sync=UNKNOWN
+assert "Y3: ...and stderr names the cause reader-unavailable" \
+    _warns _lane-y-plan "plan_sync=UNKNOWN (reader-unavailable)"
+assert "Y3: ...and the warning quotes the shell's message naming python3" \
+    bash -c 'grep "lane=_lane-y-plan:" <<<"$1" | grep -qE "Reader stderr: \"[^\"]*python3"' _ "$ERR_OUT"
+# reify reports UNKNOWN here: its lane-state read needs python3, lib_lane_state.sh does not.
+assert "Y3: the lane with an assigned record still reports assigned=ASSIGNED" \
+    _row_has _lane-y-state assigned=ASSIGNED
+assert "Y3: a lane with no record stays plan_sync=- (the reader is never consulted)" \
+    _row_has _lane-y-bare plan_sync=-
+assert "Y3: HEADROOM is emitted with plan_unknown=1" \
+    test "$(_headroom_field "$OUT" plan_unknown)" = 1
+assert "Y3: the partition identity holds" _occupancy_partition_holds
+
+run_helper --mount "$Y3_MOUNT"
+assert "Y3: control — on the normal PATH the plan-carrying lane reports plan_sync=OK" \
+    _row_has _lane-y-plan plan_sync=OK
+
+# ──────────────────────────────────────────────────────────────────────────────
+# Block AA — the producers' own bytes drive the audit
+# ──────────────────────────────────────────────────────────────────────────────
+# Unmodified copies of the golden records, so a producer change to a field the
+# audit reads fails here. The golden plan's shas are in no repo: its verdict is
+# anchor-object-absent, and the sha in the cause shows which entry was chosen.
+echo ""
+echo "--- Block AA: dark-factory's golden records, byte for byte ---"
+
+GOLDEN_DIR="$SCRIPT_DIR/../fixtures/warm_lane_golden"
+AA_MOUNT="$_POOLS/aa"
+AA_STATE="$AA_MOUNT/.lane-state"
+mkdir -p "$AA_STATE"
+
+make_lane "$AA_MOUNT/_lane-aa-golden-plan" task/4242
+mkdir -p "$AA_MOUNT/_lane-aa-golden-plan/.task"
+cp "$GOLDEN_DIR/plan.json" "$AA_MOUNT/_lane-aa-golden-plan/.task/plan.json"
+cp "$GOLDEN_DIR/lane-state.json" "$AA_STATE/_lane-aa-golden-plan.json"
+# On main, where the branch names no task: a pin can only come from the record.
+make_lane "$AA_MOUNT/_lane-aa-golden-assigned" main
+cp "$GOLDEN_DIR/lane-state.json" "$AA_STATE/_lane-aa-golden-assigned.json"
+make_lane "$AA_MOUNT/_lane-aa-golden-released" main
+cp "$GOLDEN_DIR/lane-state-released.json" "$AA_STATE/_lane-aa-golden-released.json"
+
+read -r AA_PRE1_COMMIT AA_STEP1_COMMIT < <(python3 -I -c '
+import json, sys
+plan = json.load(open(sys.argv[1]))
+print(plan["prerequisites"][0]["commit"], plan["steps"][0]["commit"])' "$GOLDEN_DIR/plan.json")
+assert "AA-fix: step-1's commit differs from pre-1's, so a cause naming step-1's commit proves the anchor" \
+    test "$AA_PRE1_COMMIT" != "$AA_STEP1_COMMIT"
+
+AA_STATUS_CMD="$_POOLS/aa-status.sh"
+printf '%s\n' '#!/usr/bin/env bash' '[ "$1" != 4242 ] || echo in-progress' > "$AA_STATUS_CMD"
+chmod +x "$AA_STATUS_CMD"
+
+run_helper --mount "$AA_MOUNT" --status-cmd "$AA_STATUS_CMD"
+
+assert "AA0: exit 0 over the unmodified golden records" test "$RC" -eq 0
+assert "AA1: the golden plan reports plan_sync=UNKNOWN (its synthetic anchor is in no repo)" \
+    _row_has _lane-aa-golden-plan plan_sync=UNKNOWN
+assert "AA2: ...and the cause names step-1's commit: anchor-object-absent:<step-1 commit>" \
+    _warns _lane-aa-golden-plan "plan_sync=UNKNOWN (anchor-object-absent:$AA_STEP1_COMMIT)"
+assert "AA3: the golden plan's task_id 4242 matches the lane's branch: plan_task=MATCH" \
+    _row_has _lane-aa-golden-plan plan_task=MATCH
+assert "AA4: the golden ASSIGNED record reports assigned=ASSIGNED and, on main, its pin comes from the record's task_id 4242" \
+    _row_has _lane-aa-golden-assigned "assigned=ASSIGNED pin=in-progress"
+assert "AA5: the golden RELEASED record reports assigned=RELEASED and is not pinned" \
+    _row_has _lane-aa-golden-released "assigned=RELEASED pin=-"
+assert "AA6/AA7: HEADROOM state_unknown=0 (every golden record parsed, null fields included)" \
+    test "$(_headroom_field "$OUT" state_unknown)" = 0
+assert "AA7: HEADROOM plan_unknown=1 (the golden plan, and only it)" \
+    test "$(_headroom_field "$OUT" plan_unknown)" = 1
 
 test_summary
