@@ -236,9 +236,11 @@ ASSERT_FLOORS = {
                                              # + 6 (M1-M3: merge arm from shared.merge_subject, task 6716)
                                              # + 5 (M4-M5: the lib refuses an empty merge arm, task 6716)
     'test_thin_warm_lane.sh': 74,  # 45 + 29 (A12 3, B3 2, B3b 6, Block F 18)
-    'test_warm_lane_gc.sh': 266,  # 274 measured − 8 (S-discard3, root-guarded);
+    'test_warm_lane_gc.sh': 313,  # 321 measured − 8 (S-discard3, root-guarded);
                                   # incl. A5 extra, A13, A14, H7-H10 (40, task 14277)
-    'test_warm_lane_gc_native.sh': 217,  # 215 moved from test_warm_lane_gc.sh + 2 (its own TRASH pair)
+                                  # and A9b, F-lockdir, T5, U, W (47, task 14403)
+    'test_warm_lane_gc_native.sh': 247,  # 215 moved from test_warm_lane_gc.sh + 2 (its own TRASH pair)
+                                         # + 30 (A15 3, L 3, W 24, task 14403)
     'test_warm_lane_gc_sweep.sh': 151,  # 99 + 3 (G6g, task 5940) + 28 (Z, task 7859)
                                         # + 18 (Block E) + 3 (A5) (task 14277)
     'test_warm_lane_audit.sh': 245,  # 248 measured − 3 (L9, root-guarded); incl. Block R's 3 (task 10896)
@@ -448,7 +450,13 @@ def test_every_invocable_script_has_ported_coverage() -> None:
       already carry, recorded in
       ``orchestrator/scripts/warm-lane/README.md`` Delta 11 (task 5566);
     * ``lib_warm_lane_worktrees.sh`` by ``test_warm_lane_gc.sh`` A13, A14 and
-      H7-H10, and by ``test_warm_lane_gc_sweep.sh`` A5 and Block E (task 14277).
+      H7-H10, and by ``test_warm_lane_gc_sweep.sh`` A5 and Block E (task 14277);
+    * ``lib_lane_lock.sh`` by ``test_warm_lane_gc.sh`` A9b and F-lockdir, by
+      ``test_warm_lane_gc_native.sh`` Block L, and by ``test_lane_lock_lib.py``,
+      which pins it directly (task 14403);
+    * ``lib_lane_entry.sh`` by ``test_warm_lane_gc.sh`` Block U, by
+      ``test_warm_lane_gc_native.sh`` A15, and by ``test_lane_entry_lib.py``,
+      which pins it directly (task 14403).
     """
     invocable = {
         p.name for p in WARM_LANE_SCRIPT_DIR.glob('*.sh')

@@ -492,8 +492,9 @@ had landed in `test_warm_lane_gc.sh`, which grew to 4245 lines against its
   lists this file in `NATIVE_TESTS`, so nothing invites a diff against reify.
 
 **Why this seam.** Provenance decides how each half changes. The ported half
-changes by re-sync from reify, which still lands changes to this file (its
-Block U, reify `9f01c9c0ae`, is not yet ported), and its drift check is one
+changes by re-sync from reify, which still landed changes to this file after the
+split (its Block U, reify `9f01c9c0ae`, came over with Delta 13), and its drift
+check is one
 `diff` against the anchor. Before the split (base `2c2f34db14`) that diff was
 almost purely additive: 24 hunks, 21 reify lines removed and 2327 added. At the
 split itself (`c922a744f4`, task/6931, "carve the dark-factory-native gc blocks
@@ -536,7 +537,7 @@ so the ported suite's `test-gc` would claim a `test-gc-native` suite's litter.
 **Why the ported file is not split further.** It is still past the 2000-line
 alarm. It is the one-to-one mirror of reify's single
 `tests/infra/test_warm_lane_gc.sh`, and both this README's one-diff drift check
-and the pending Block U port rely on that mapping. The partition tried and the
+and each later port (Delta 13) rely on that mapping. The partition tried and the
 measurement are in the commit that created `test_warm_lane_gc_native.sh`.
 
 ### Delta 11 — `test_warm_lane_audit.sh`: JSON checkers run under `python3 -I` via `_py_json_check`; Block R (3 asserts) (task 10896)
@@ -627,6 +628,53 @@ which inside double quotes ran a command.
 - Z2 and Z3 (table/JSON parity on more pools): R15c and S5 compare the counts
   they add.
 - T, U, V and W: other reify features, outside this port.
+
+### Delta 13 — gc suites: reify's lane-lock, glob, gen-lock and one-tally cases; native Blocks L and W (task 14403)
+
+Added by **task 14403**. It is the test half of
+[`orchestrator/scripts/warm-lane/README.md`](../../scripts/warm-lane/README.md)
+"Delta 23". Reify's cases came from its main at `c07482848414` (2026-12-30) and
+keep their labels.
+
+**`test_warm_lane_gc.sh`** gains A9b (a missing `lib_lane_lock.sh`), F-lockdir
+(F7-F12, a lock that cannot be opened), T5 (a gen with no reader lock), Block U (the
+globs from a CWD that holds matching names) and W1-W3 of Block W (every outcome in
+one pool, by the exact summary line).
+
+- A9b's fixture stages this script's four older libs, not reify's two, so that no
+  earlier guard can account for the exit.
+- U runs through `run_helper_live_default`, because it asserts what the DEFAULT
+  protects.
+- W's lines carry this copy's eight fields.
+- T4 changed its fixture, not its asserts. A lock path that is a directory opens
+  fine read-only, so it no longer models a lock that cannot be opened; it is now a
+  self-referencing symlink, as in reify. T1's and T2's rotations create the new
+  gen's lock with the gen, as reify's refresh does.
+
+**`test_warm_lane_gc_native.sh`** gains three pieces with no reify counterpart:
+
+- **A15**: a missing `lib_lane_entry.sh`, the last guard in the order.
+- **Block L**: a process the seed left behind still holds FD 8, and the lane is free
+  the moment gc returns.
+- **Block W**: the record gate through the same tally. WR1 is a pool of records
+  ending in every outcome a downgraded lane can reach, WR2 the two `--disk-pressure`
+  endings, WR3 a degraded `/proc` warned about once per run, and WR4 a record gate
+  that breaks, which fails the run and leaves the lane alone.
+
+**The harness** gains the fixture steps both suites' Block W and Block V share:
+`make_seed_stamp` and `_current_gen`, moved from the native suite,
+`_every_outcome_seed_stub_body` and `_rm_fail_stub_body`, `add_divergent_lane`,
+`age_cargo_target`, `make_lane_unchanged`, `assert_out_is` and `assert_err_has`.
+`make_seed_stamp` no longer reads the caller's `V_EXITED`.
+
+**Copies of gc.sh that are not about a missing lib** (A14, X-degrade, WR4) take
+every shipped `lib_*.sh`, so adding a sibling does not mean editing them.
+
+**Reify's W4 is left out.** It counts each counter's increment sites in the
+script's source, while W1-W3 pin every outcome by exact line however the script is
+written. The parity run in the scripts README's Delta 23 did run it, and it passes.
+
+None of it adds a skip guard.
 
 ### Not a delta — α's provision Deltas 1–2 needed no test-side change
 
