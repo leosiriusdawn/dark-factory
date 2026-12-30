@@ -20,7 +20,6 @@ from fused_memory.services.store_records import (
     get_memories_by_metadata,
     get_memory_by_id,
     is_rate_limit_or_quota_error,
-    metadata_row_text,
     serialize_temporal,
     store_failure_diagnostics,
 )
@@ -202,37 +201,6 @@ class TestSerializeTemporal:
         assert result['invalid_at'] is None
 
 
-class TestMetadataRowText:
-    """metadata_row_text: the text of one get_memories_by_metadata row.
-
-    Rows take the real scroll shape ``{'id', 'created_at', 'metadata'}`` of
-    backends/mem0_client.py::Mem0Backend._normalise_point, where ``metadata``
-    is the full payload.
-    """
-
-    def test_reads_the_text_from_the_payload_under_metadata(self):
-        row = {
-            'id': 'u',
-            'created_at': '2026-01-01T00:00:00+00:00',
-            'metadata': {'data': 'the text', 'topic': 't', 'created_at': '2026-01-01T00:00:00+00:00'},
-        }
-
-        assert metadata_row_text(row) == 'the text'
-
-    def test_a_top_level_content_key_is_not_the_rows_text(self):
-        row = {'id': 'u', 'content': 'stray', 'created_at': None, 'metadata': {'topic': 't'}}
-
-        assert metadata_row_text(row) == ''
-
-    @pytest.mark.parametrize(
-        'row',
-        [{'id': 'u'}, {'id': 'u', 'metadata': None}, {'id': 'u', 'metadata': 'not-a-dict'}],
-        ids=['no-metadata-key', 'metadata-none', 'metadata-not-a-dict'],
-    )
-    def test_a_row_without_a_payload_dict_reads_as_empty(self, row):
-        assert metadata_row_text(row) == ''
-
-
 class TestStoreFailureDiagnosticsHelper:
     """store_failure_diagnostics builds the diagnostic dict for one failed store read (task 2653)."""
 
@@ -359,5 +327,3 @@ def test_store_records_reads_the_shared_content_keys_and_restates_none():
     assert 'mem0_payload_text' in imported_names_from(tree, 'fused_memory.utils.mem0_content_keys')
     restating = [lit for lit in _collection_literal_strings(tree) if lit & set(MEM0_CONTENT_KEYS)]
     assert restating == []
-    for key in MEM0_CONTENT_KEYS:
-        assert metadata_row_text({'metadata': {key: 't'}}) == 't'
