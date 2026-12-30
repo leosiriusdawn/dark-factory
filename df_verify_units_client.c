@@ -1028,12 +1028,73 @@ static int ended_within(pid_t child, double limit, struct timespec since, const 
     return ready > 0;
 }
 
+/* Reaps every child that has ended, *leader*'s status into *status* when it is among them; whether no
+   child is left. */
+static int reap(pid_t leader, int *status) {
+    for (;;) {
+        int ended_as;
+        pid_t ended = waitpid(-1, &ended_as, WNOHANG);
+        if (ended < 0 && errno == EINTR) continue;
+        if (ended <= 0) return ended < 0;
+        if (ended == leader) *status = ended_as;
+    }
+}
+
+/* Whether a tracer is attached to *pid*. */
+static int is_traced(long pid) {
+    static const char field[] = "\nTracerPid:";
+    Buffer status = {0};
+    char *path = format("/proc/%ld/status", pid);
+    const char *found = read_file(path, &status) == 0 ? strstr(status.data, field) : NULL;
+    int traced = found && strtol(found + strlen(field), NULL, 10) != 0;
+    free(path);
+    free(status.data);
+    return traced;
+}
+
+/* Kills each child that is traced, or each of them when *untraced_too*. This process has one thread, so
+   the kernel's list of that thread's children has them all. */
+static void kill_children(int untraced_too) {
+    Buffer children = {0};
+    char *path = format("/proc/self/task/%ld/children", (long)getpid());
+    if (read_file(path, &children) == 0) {
+        char *end;
+        for (char *at = children.data; *at; at = end) {
+            long pid = strtol(at, &end, 10);
+            if (end == at) break;
+            if (pid > 0 && (untraced_too || is_traced(pid))) kill((pid_t)pid, SIGKILL);
+        }
+    }
+    free(path);
+    free(children.data);
+}
+
+/* Ends a later run: kills *leader*'s process group while the leader is unreaped, so its number cannot be
+   another's yet, then this process's children until none is left. As a subreaper it is handed every
+   process the run orphaned, whatever group that is in, so no child left is no process left. The run's
+   tracer, the one process of it that is not traced, is spared for DF_VU_TRACER_WAIT_MS: with nothing
+   left to trace it ends by itself, and killed first it would cut its trace short. -1 when some process
+   is still there after DF_VU_LATER_OVERHEAD_MS; else 0, with the leader's *status*. */
+static int stop_later_run(pid_t leader, int *status) {
+    static const struct timespec pause = {0, 5000000};
+    struct timespec since;
+    clock_gettime(CLOCK_MONOTONIC, &since);
+    kill(-leader, SIGKILL);
+    while (!reap(leader, status)) {
+        double waited_ms = elapsed(since) * 1e3;
+        if (waited_ms > (double)DF_VU_LATER_OVERHEAD_MS) return -1;
+        kill_children(waited_ms > (double)DF_VU_TRACER_WAIT_MS);
+        nanosleep(&pause, NULL);
+    }
+    return 0;
+}
+
 /* Runs *unit*, a later run's copy of the first attempt's, traced and started as that was, except that it
    leads a process group of its own, reads /dev/null and prints into its own directory. At its limit, or
-   when a signal stops this client, it is stopped. Its whole group is killed before its leader is reaped,
-   so nothing it started outlives it and the group's number cannot be another's yet. A strace that cannot
-   be started ends the run: one that is not observed says nothing. */
-static void perform_later_run(const Unit *unit, int number, double limit) {
+   when a signal stops this client, it is stopped. However it ended, every process it started has ended
+   when this returns 1, and its end is journalled; 0 when that cannot be said, or it was not started. A
+   strace that cannot be started ends the run: one that is not observed says nothing. */
+static int perform_later_run(const Unit *unit, int number, double limit) {
     Environment test = test_environment(unit->conf, unit->unit_temp);
     char **strace = strace_argv(unit->conf, unit, &test);
     Environment strace_env = strace_environment(unit->conf, unit, &test);
@@ -1060,19 +1121,19 @@ static void perform_later_run(const Unit *unit, int number, double limit) {
     if (child < 0) {
         sigprocmask(SIG_SETMASK, &previous, NULL);
         journal_fault("a later run cannot be started: fork failed");
-        return;
+        return 0;
     }
     setpgid(child, child);
     test_pid = -child;
     int ended = ended_within(child, limit, wall, &previous);
     double wall_seconds = elapsed(wall);
-    kill(-child, SIGKILL);
-    int status;
-    pid_t reaped;
-    while ((reaped = waitpid(child, &status, 0)) < 0 && errno == EINTR) continue;
+    int status = 0;
+    int stopped_whole = stop_later_run(child, &status) == 0;
     test_pid = 0;
     sigprocmask(SIG_SETMASK, &previous, NULL);
-    if (reaped == child) append_later_run_ended(unit, number, status, !ended || stopped_by != 0, wall_seconds);
+    if (stopped_whole) append_later_run_ended(unit, number, status, !ended || stopped_by != 0, wall_seconds);
+    else journal_fault("a later run's processes cannot be ended; the unit is not run again");
+    return stopped_whole;
 }
 
 /* Makes the later run *number* when Python grants it; whether another may be asked for. */
@@ -1092,13 +1153,22 @@ static int later_run(const FailedAttempt *first, int number) {
         rmdir(unit_temp);
         return 0;
     }
-    perform_later_run(&unit, number, limit);
-    return !stopped_by;
+    return perform_later_run(&unit, number, limit) && !stopped_by;
 }
 
 /* Runs a unit that failed although its recording held again, so that close can tell why (A8.6). The
-   caller finds what the first failure left: its outputs, and no process of a later run. */
+   caller finds what the first failure left: its outputs, and no process of a later run. stop_later_run
+   ends every child of this process, so one it was started with, a job of the shell that became this
+   client, forbids the later runs. */
 static void run_again(const FailedAttempt *first) {
+    if (!reap(0, NULL)) {
+        journal_fault("the client has a child it did not start; the unit is not run again");
+        return;
+    }
+    if (prctl(PR_SET_CHILD_SUBREAPER, 1) != 0) {
+        journal_fault("the client cannot be made a subreaper; the unit is not run again");
+        return;
+    }
     char **aside = calloc(first->unit->options.output_count + 1, sizeof *aside);
     if (!aside || set_outputs_aside(first->unit, aside) != 0) {
         journal_fault("an output cannot be set aside; the unit is not run again");

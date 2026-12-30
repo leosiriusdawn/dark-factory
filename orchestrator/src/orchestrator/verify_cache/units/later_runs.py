@@ -34,7 +34,8 @@ from orchestrator.verify_cache.units.documents import LaterRunOutcome, load_sess
 MAX_LATER_RUNS: Final = 3
 #: What all the later runs of one session may take together (A8.6).
 SESSION_SECONDS: Final = 600.0
-#: What one later run costs beside its test: the call that grants it, on a loaded host, and the kill.
+#: What one later run costs beside its test: the call that grants it, on a loaded host, and the kill,
+#: which the client gives up on after this long.
 OVERHEAD_SECONDS: Final = 5.0
 _CAP_TIMES: Final = 3
 _CAP_SECONDS: Final = 10.0

@@ -398,9 +398,10 @@ three runs as long as the longer of the first attempt and the recorded run fit i
 for the session, of the command's own limit, and of `--limit`, the time the project's runner gives this unit; so
 no lane budget changes (INV-16), and a failure does not become a timeout. Each may take its share: at least as
 long as the longer of the first attempt and the recorded run, at most its part of what is left. `run` stops one
-that outlives its share, with every process it started, and it counts for neither side. The first attempt's end
-is in the journal before they begin. Without enough time the divergence is unclassified. They never change a
-verdict: `run` returns the first failure, and the project's own rules, its retries included, decide from there.
+that outlives its share, and it counts for neither side. However a later run ended, every process it started has
+ended before the next one begins and before the outputs are put back. The first attempt's end is in the journal
+before they begin. Without enough time the divergence is unclassified. They never change a verdict: `run`
+returns the first failure, and the project's own rules, its retries included, decide from there.
 
 **On every divergence, with no human involved:**
 1. Every recording of the unit is evicted at once, in `log` and in `on`; for a wrong build, every build recording

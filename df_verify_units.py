@@ -81,6 +81,7 @@ from orchestrator.verify_cache.units.store import TestUnitStore
 from df_child_trace import (
     COMMAND_TOKEN,
     CPU_TOKEN,
+    FINAL_WAIT_SECONDS,
     LOCK_TOKEN,
     PRELOAD_ENV,
     PRELOAD_TOKEN,
@@ -162,6 +163,8 @@ def client_defines(shim: Path) -> dict[str, str | int]:
         'DF_VU_UNIT_TEMP_PREFIX': journal.UNIT_TEMP_PREFIX,
         'DF_VU_LATER_RUN_PREFIX': journal.LATER_RUN_PREFIX, 'DF_VU_LATER_LIMIT': journal.LATER_LIMIT,
         'DF_VU_LATER_OUTPUT': journal.LATER_OUTPUT, 'DF_VU_LATER_RUNS': later_runs.MAX_LATER_RUNS,
+        'DF_VU_LATER_OVERHEAD_MS': round(later_runs.OVERHEAD_SECONDS * 1000),
+        'DF_VU_TRACER_WAIT_MS': round(FINAL_WAIT_SECONDS * 1000),
         'DF_VU_CLASS_OFF': reasons.CLASS_OFF.value,
         'DF_VU_LATER_ATTEMPT': reasons.LATER_ATTEMPT.value, 'DF_VU_RETRY': reasons.RETRY.value,
         'DF_VU_NEVER_TRACE': reasons.NEVER_TRACE.value, 'DF_VU_NO_TRACER': reasons.NO_TRACER.value,
