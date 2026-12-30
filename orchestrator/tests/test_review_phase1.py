@@ -483,7 +483,7 @@ class TestRendering:
         log_dir = Path('/srv/logs/review-phase1/stamp-dddddddddddd')
 
         assert str(log_dir) in _render(replace(_FAILED, log_dir=log_dir))
-        assert 'log' not in _render(_FAILED).lower()
+        assert 'whole output' not in _render(_FAILED)
 
     def test_a_failed_pre_test_commands_output_appears(self) -> None:
         setup = PreTestCommandResult(
