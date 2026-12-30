@@ -183,6 +183,8 @@ ENTRIES: Entries = (
     *_held('durable_state.py', 'PersistedOperatorHalt', ('_rows',), Restored('operator_halt.json', RestartTest(
         DURABLE, 'TestPersistedOperatorHalt::test_a_saved_halt_loads_after_a_restart'))),
     *_held('finalize_head_liveness.py', 'PhantomHeadMonitor', ('_episodes',), OBSERVED),
+    *_held('gate_measurement.py', 'GateUnmeasuredReporter', ('_escalations', '_event_store', '_policy'), WIRED),
+    *_held('gate_measurement.py', 'GateUnmeasuredReporter', ('_storms',), OBSERVED),
     *_held('gate_reaper_watch.py', 'GateReaperWatch', ('_escalation_queue',), WIRED),
     *_held('gate_reaper_watch.py', 'GateReaperWatch', ('_tracks',), OBSERVED),
     *_held('gates.py', None, ('POST_ADVANCE_GATES', '_OVERLAP_GIT_ERROR_SENTINEL'), CONSTANT),
@@ -354,7 +356,7 @@ ENTRIES: Entries = (
         '_batch_state', '_rate_window', '_scan_queue', '_drift', '_landed_outbox', '_lifecycle', '_host_quarantine',
         '_host_allocator', '_dead_base_commits', '_lineage_shadow', '_verify_durations', '_cancelled_dispatches',
         '_duplicate_render_log', '_halt_state', '_verify_dispatch', '_chain_reservations', '_lookahead_hold', '_intake',
-        '_merge_metrics', '_request_ledger', '_phantom_heads'), COMPONENT),
+        '_merge_metrics', '_request_ledger', '_phantom_heads', '_gate_reporter'), COMPONENT),
     *_held('worker.py', 'SpeculativeMergeWorker', ('_main_probe_turns',), PROBE_TURNS),
     *_held('worker.py', 'SpeculativeMergeWorker', (
         '_warm_base_pin_alarm', '_resource_audit_log_gate', '_resource_audit_violations'), OBSERVED),
