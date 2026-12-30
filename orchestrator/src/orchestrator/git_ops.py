@@ -72,7 +72,7 @@ from shared.branch_names import (
     canonical_queued_branch_name,
     resolve_queued_ref,
 )
-from shared.git_async import run_git
+from shared.git_async import GitRunner, run_git
 from shared.merge_subject import (
     MergeSubject,
     format_merge_subject,
@@ -123,6 +123,7 @@ from orchestrator.config import (
 )
 from orchestrator.git_run import (
     GitQueryError,
+    TripleRunner,
     WorktreeMissing,
     none_if_query_failed,
     run_in_worktree_triple,
@@ -1235,7 +1236,9 @@ def classify_worktree_entry(name: str) -> WorktreeClass:
 # Final-defense gate helpers (advance_main)
 # ---------------------------------------------------------------------------
 
-async def _assert_no_conflict_markers(sha: str, cwd: Path, context: str) -> None:
+async def _assert_no_conflict_markers(
+    run: TripleRunner, sha: str, cwd: Path, context: str,
+) -> None:
     """Raise RuntimeError if the given commit SHA's tree has tracked files
     carrying unresolved git conflict markers at column 0 (esc-2128-8).
 
@@ -1262,7 +1265,7 @@ async def _assert_no_conflict_markers(sha: str, cwd: Path, context: str) -> None
     logged at WARNING (with stderr) so operators can tell a genuinely clean
     tree apart from one this gate failed to evaluate.
     """
-    rc, out, err = await _run(
+    rc, out, err = await run(
         ['git', 'grep', '-lE', r'^(<{7}|>{7}) ', sha, '--', '.'],
         cwd=cwd,
     )
@@ -3262,9 +3265,11 @@ class GitOps:
         holder_scanner: IndexLockHolderScanner = scan_index_lock_holders,
         cold_fallbacks: ColdFallbackReporter | None = None,
         spec_lane_seed_lock_wait: SpecLaneSeedLockWait = DEFAULT_SPEC_LANE_SEED_LOCK_WAIT,
+        runner: GitRunner = run_git,
     ):
         self.config = config
         self.project_root = project_root
+        self._runner = runner
         # How long acquire_spec_lane waits on held _spec- lane locks, in all.
         self._spec_lane_seed_lock_wait = spec_lane_seed_lock_wait
         # Reports a warm lane wanted and not obtained (cold_fallback.py).  The
@@ -3418,6 +3423,29 @@ class GitOps:
         # See task 292 for design rationale (ghost loops, lock starvation,
         # branch drift at 64 max concurrency with external actors).
 
+    async def _git(
+        self, cmd: list[str], cwd: Path | None = None, *, input_text: str | None = None,
+    ) -> tuple[int, str, str]:
+        """:func:`orchestrator.git_run.run_in_worktree_triple` over this instance's runner: a
+        :data:`~orchestrator.git_run.TripleRunner`, so collaborators are handed it as is."""
+        # Bridge, removed in step-13 (task 9258): fakes not yet on the port patch module-level _run.
+        if self._runner is run_git:
+            if input_text is None:
+                return await _run(cmd, cwd=cwd)
+            return await _run(cmd, cwd=cwd, input_text=input_text)
+        return await run_in_worktree_triple(
+            cmd, cwd, input_text=input_text, runner=self._runner,
+        )
+
+    async def _query(
+        self, cmd: list[str], cwd: Path, *, input_text: str | None = None,
+    ) -> str:
+        """*cmd*'s stdout; raises :class:`GitQueryError` when it exits non-zero."""
+        rc, out, err = await self._git(cmd, cwd=cwd, input_text=input_text)
+        if rc != 0:
+            raise GitQueryError(f"{' '.join(cmd)} exited {rc}: {err.strip()[:200]}")
+        return out
+
     def protected_prefixes(self) -> dict[str, str]:
         """Authoritative band-ownership registry for this instance.
 
@@ -3563,7 +3591,7 @@ class GitOps:
         path_predates_call = path.exists()
         rc, out, err, attempt = 1, '', 'not attempted', 0
         for attempt in range(1, _WORKTREE_ADD_MAX_ATTEMPTS + 1):
-            rc, out, err = await _run(argv, cwd=self.project_root)
+            rc, out, err = await self._git(argv, cwd=self.project_root)
             if rc == 0:
                 return rc, out, err, attempt
             if not _worktree_add_failure_is_retryable(rc, out, err):
@@ -3854,7 +3882,7 @@ class GitOps:
     async def _remove_ephemeral_worktree(self, path: Path, kind: WorktreeKind) -> None:
         """Scoped ``git worktree remove --force``, never a prune (DD5), then ``remove_tree``, then drop *path*'s own admin entry if git's remove left it; failures are WARNINGs."""
         try:
-            rc, _out, err = await _run(
+            rc, _out, err = await self._git(
                 ['git', 'worktree', 'remove', '--force', str(path)],
                 cwd=self.project_root,
             )
@@ -3941,9 +3969,9 @@ class GitOps:
         and returns False; a git failure never raises.
         """
         try:
-            _rc, head, _err = await _run(['git', 'rev-parse', 'HEAD'], cwd=worktree)
+            _rc, head, _err = await self._git(['git', 'rev-parse', 'HEAD'], cwd=worktree)
             message = f'culprit scan: {commit[:12]} alone on {head.strip()[:12]}'
-            rc, _out, err = await _run(
+            rc, _out, err = await self._git(
                 ['git', 'merge', '--no-ff', '-m', message, commit], cwd=worktree,
             )
         except Exception:
@@ -4812,7 +4840,7 @@ class GitOps:
         that were never registered.
         """
         resolved = path.resolve()
-        rc, output, _ = await _run(
+        rc, output, _ = await self._git(
             ['git', 'worktree', 'list', '--porcelain'],
             cwd=self.project_root,
         )
@@ -4852,7 +4880,7 @@ class GitOps:
         """
         if not lane.exists():
             return False
-        rc, _, err = await _run(
+        rc, _, err = await self._git(
             ['git', 'worktree', 'repair', str(lane)], cwd=self.project_root,
         )
         if await self._is_registered_worktree(lane):
@@ -4897,7 +4925,7 @@ class GitOps:
         remote_ref = f'{self.config.remote}/{self.config.main_branch}'
 
         # Best-effort fetch — silently ignore failure (no remote in tests)
-        rc, _, _ = await _run(
+        rc, _, _ = await self._git(
             ['git', 'fetch', self.config.remote, self.config.main_branch],
             cwd=self.project_root,
         )
@@ -4909,7 +4937,7 @@ class GitOps:
             return self.config.main_branch
 
         # Count commits local main is BEHIND origin/main
-        rc, behind_out, _ = await _run(
+        rc, behind_out, _ = await self._git(
             ['git', 'rev-list', '--count',
              f'{self.config.main_branch}..{remote_ref}'],
             cwd=self.project_root,
@@ -4932,7 +4960,7 @@ class GitOps:
             return self.config.main_branch
 
         # Check for divergence: count commits local main is AHEAD of origin/main
-        rc, ahead_out, _ = await _run(
+        rc, ahead_out, _ = await self._git(
             ['git', 'rev-list', '--count',
              f'{remote_ref}..{self.config.main_branch}'],
             cwd=self.project_root,
@@ -5061,7 +5089,7 @@ class GitOps:
         orchestrator startup or a task dispatch (loud-over-silent-degradation).
         """
         for key, value in (('gc.auto', '0'), ('maintenance.auto', 'false')):
-            rc, _, stderr = await _run(
+            rc, _, stderr = await self._git(
                 ['git', 'config', '--replace-all', key, value],
                 cwd=self.project_root,
             )
@@ -5145,7 +5173,7 @@ class GitOps:
         # Discarding the rc is precisely what let the exit-5 duplicate-value
         # jam run unnoticed on every worktree-create, so log a non-zero rc
         # rather than raising (a wrong hooksPath must not block dispatch).
-        rc, _, stderr = await _run(
+        rc, _, stderr = await self._git(
             ['git', 'config', '--replace-all', 'core.hooksPath', 'hooks'],
             cwd=self.project_root,
         )
@@ -5192,7 +5220,7 @@ class GitOps:
         logger.info('create_worktree: start ref=%s', start_ref)
 
         # Capture the freshened ref's SHA (used as stable base for diffs)
-        rc, base_sha, _ = await _run(
+        rc, base_sha, _ = await self._git(
             ['git', 'rev-parse', start_ref] if stack is None
             else ['git', 'rev-parse', '--verify', f'{start_ref}^{{commit}}'],
             cwd=self.project_root,
@@ -5213,7 +5241,7 @@ class GitOps:
                 start_ref, rc, self.config.main_branch,
             )
             start_ref = self.config.main_branch
-            rc, base_sha, _ = await _run(
+            rc, base_sha, _ = await self._git(
                 ['git', 'rev-parse', start_ref],
                 cwd=self.project_root,
             )
@@ -5422,7 +5450,7 @@ class GitOps:
                 # The worktree's own merge-base: race-immune to concurrent
                 # base-ref advances during rev-parse / rebase, and truthful
                 # when the move failed and the branch stayed on its old base.
-                _, mb_out, _ = await _run(
+                _, mb_out, _ = await self._git(
                     ['git', 'merge-base', base_ref, 'HEAD'],
                     cwd=worktree_path,
                 )
@@ -5464,7 +5492,7 @@ class GitOps:
                 entries = {p.name for p in worktree_path.iterdir()}
                 has_git_link = '.git' in entries
                 has_substantive_content = bool(entries - {'.task', '.git'})
-                rc_v, _, _ = await _run(
+                rc_v, _, _ = await self._git(
                     ['git', 'rev-parse', '--verify', full_branch],
                     cwd=self.project_root,
                 )
@@ -5518,7 +5546,7 @@ class GitOps:
         # have destroyed orphan work.  Hard rule: never delete uncommitted WIP
         # or orphan commits — prove the cleanup is non-destructive, else raise
         # (→ blocked + L1, now non-stranding via Harness Fix #1a).
-        rc, _, _ = await _run(
+        rc, _, _ = await self._git(
             ['git', 'rev-parse', '--verify', full_branch],
             cwd=self.project_root,
         )
@@ -5553,7 +5581,7 @@ class GitOps:
         # Branch first, then a retried add of it: `git worktree add -b` creates
         # its branch BEFORE the step that races concurrent `.git/worktrees/`
         # churn, so retrying `-b` itself would fail on its own leftover branch.
-        rc, out, err = await _run(
+        rc, out, err = await self._git(
             ['git', 'branch', full_branch, start_ref], cwd=self.project_root,
         )
         if rc != 0:
@@ -5585,7 +5613,7 @@ class GitOps:
         # origin/main when local main lags) rather than
         # self.config.main_branch, so the freshen-from-remote semantic is
         # preserved (see test_create_worktree_freshens_from_remote).
-        _, mb_out, _ = await _run(
+        _, mb_out, _ = await self._git(
             ['git', 'merge-base', start_ref, 'HEAD'],
             cwd=worktree_path,
         )
@@ -5718,7 +5746,7 @@ class GitOps:
             full_branch, worktree_path,
         )
         worktree_path.parent.mkdir(parents=True, exist_ok=True)
-        rc, _, err = await _run(
+        rc, _, err = await self._git(
             ['git', 'worktree', 'add', str(worktree_path), full_branch],
             cwd=self.project_root,
         )
@@ -5891,7 +5919,7 @@ class GitOps:
             path = self.worktree_base / f'{self.config.iact_prefix}{slug}'
             full_branch = f'{self.config.branch_prefix}{slug}'
 
-            ref_rc, ref_out, ref_err = await _run(
+            ref_rc, ref_out, ref_err = await self._git(
                 ['git', 'rev-parse', start_ref or self.config.main_branch],
                 cwd=self.project_root,
             )
@@ -5932,13 +5960,13 @@ class GitOps:
             # ONLY when _cleanup_leftover_branch proves it non-destructive (no
             # commits beyond main, no dirty tree); it raises RuntimeError
             # rather than delete anything it cannot prove safe.
-            branch_exists_rc, _, _ = await _run(
+            branch_exists_rc, _, _ = await self._git(
                 ['git', 'rev-parse', '--verify', full_branch], cwd=self.project_root,
             )
             if branch_exists_rc == 0:
                 await self._cleanup_leftover_branch(full_branch, slug)
 
-            add_rc, _, add_err = await _run(
+            add_rc, _, add_err = await self._git(
                 ['git', 'worktree', 'add', '-b', full_branch, str(path), base_ref],
                 cwd=self.project_root,
             )
@@ -6242,7 +6270,7 @@ class GitOps:
                     *lane_lock_flock,
                     str(script), base_target, str(lane_dir), mode, *seed_flags,
                 ]
-            rc, _, err = await _run(cmd, cwd=lane_dir)
+            rc, _, err = await self._git(cmd, cwd=lane_dir)
             if rc == _SEED_WARM_LANE_LOCK_TIMEOUT_RC:
                 logger.warning(
                     '_seed_warm_lane: timed out after %.1fs waiting for '
@@ -6380,7 +6408,7 @@ class GitOps:
             # D10: derive --landed-commit from HEAD of the _merge-verify worktree
             # (fail-soft: rev-parse failure omits the flag rather than blocking).
             if landed_commit is None:
-                rc_h, head_out, _ = await _run(
+                rc_h, head_out, _ = await self._git(
                     ['git', 'rev-parse', 'HEAD'],
                     cwd=self.persistent_merge_worktree_path,
                 )
@@ -6397,7 +6425,7 @@ class GitOps:
             if landed_commit:
                 argv += ['--landed-commit', landed_commit]
 
-            rc, _, err = await _run(argv, cwd=self.persistent_merge_worktree_path,
+            rc, _, err = await self._git(argv, cwd=self.persistent_merge_worktree_path,
             )
             if rc != 0:
                 logger.warning(
@@ -6583,7 +6611,7 @@ class GitOps:
                 '--min-free-gib', str(self.config.warm_lane_min_free_gib),
                 '--min-free-inodes', str(self.config.warm_lane_min_free_inodes),
             ]
-            rc, _, err = await _run(cmd, cwd=self.project_root)
+            rc, _, err = await self._git(cmd, cwd=self.project_root)
             if rc not in (0, 75):
                 logger.warning(
                     '_run_warm_lane_disk_guard: script exited %d (stderr=%r)', rc, err,
@@ -6646,7 +6674,7 @@ class GitOps:
                 '--soft-free-gib', str(self.config.warm_lane_soft_free_gib),
                 '--soft-free-inodes', str(self.config.warm_lane_soft_free_inodes),
             ]
-            rc, _, err = await _run(cmd, cwd=self.project_root)
+            rc, _, err = await self._git(cmd, cwd=self.project_root)
             if rc not in (0, 3, 75):
                 logger.warning(
                     '_run_warm_lane_soft_guard: script exited %d (stderr=%r)', rc, err,
@@ -6694,7 +6722,7 @@ class GitOps:
                 return None
             script, _origin = resolved
             cmd = [str(script), '--mount', str(self.worktree_base)]
-            rc, out, err = await _run(cmd, cwd=self.project_root)
+            rc, out, err = await self._git(cmd, cwd=self.project_root)
             if rc != 0:
                 logger.debug(
                     '_run_warm_lane_audit: script exited %d (stderr=%r) — no headroom',
@@ -6890,7 +6918,7 @@ class GitOps:
                     seed, script,
                 )
             started = time.monotonic()
-            rc, out, err = await _run(cmd, cwd=self.project_root)
+            rc, out, err = await self._git(cmd, cwd=self.project_root)
             log_reclaim_outcome(
                 context='_run_warm_lane_gc_reclaim', rc=rc, stdout=out, stderr=err,
                 script=script, origin=origin, duration_secs=time.monotonic() - started,
@@ -6946,7 +6974,7 @@ class GitOps:
                 '--branch-prefix', self.config.branch_prefix,
                 '--repo', str(self.project_root),
             ]
-            rc, _, err = await _run(cmd, cwd=self.project_root)
+            rc, _, err = await self._git(cmd, cwd=self.project_root)
             if rc != 0:
                 logger.debug(
                     'warm_lane_ref_is_degenerate: script exited %d for task %s '
@@ -7076,7 +7104,7 @@ class GitOps:
                 return 127
             script, _origin = resolved
             cmd = [str(script), str(lane_dir)]
-            rc, _, err = await _run(cmd, cwd=self.project_root)
+            rc, _, err = await self._git(cmd, cwd=self.project_root)
             if rc == 0:
                 logger.info(
                     'thin_warm_lane: thinned %s (stderr=%r)', lane_dir, err,
@@ -7365,7 +7393,7 @@ class GitOps:
         else:
             # Reset-in-place: mirror reset_persistent_merge_worktree's exact sequence
             # (git reset --hard + ONE git clean with all -e flags in a single pass).
-            rc, _, err = await _run(
+            rc, _, err = await self._git(
                 ['git', 'reset', '--hard', merge_commit],
                 cwd=lane,
             )
@@ -7404,7 +7432,7 @@ class GitOps:
             return False
         if lane.is_dir():
             return True
-        rc, _, err = await _run(
+        rc, _, err = await self._git(
             ['git', 'worktree', 'remove', '--force', str(lane)],
             cwd=self.project_root,
         )
@@ -7466,7 +7494,7 @@ class GitOps:
             if lane.exists():
                 await remove_tree(lane)
             lane.parent.mkdir(parents=True, exist_ok=True)
-            rc, _, err = await _run(
+            rc, _, err = await self._git(
                 ['git', 'worktree', 'add', '--detach', str(lane), merge_commit],
                 cwd=self.project_root,
             )
@@ -8077,7 +8105,7 @@ class GitOps:
                 # lane. Then CoW-seed target/ so the resident spare is a genuine
                 # warm lane. Leave the pool slot FREE (never acquire_for/
                 # note_assignment).
-                add_rc, _, add_err = await _run(
+                add_rc, _, add_err = await self._git(
                     ['git', 'worktree', 'add', '--detach', str(lane), start_ref],
                     cwd=self.project_root,
                 )
@@ -8187,7 +8215,7 @@ class GitOps:
         ``_abort_lane_acquisition``, which must gate branch deletion.
         """
         try:
-            rc, _, err = await _run(
+            rc, _, err = await self._git(
                 ['git', 'worktree', 'remove', '--force', str(lane)],
                 cwd=self.project_root,
             )
@@ -8745,7 +8773,7 @@ class GitOps:
                         full_branch, _orphan_confirmed_unregistered, lane,
                     )
                     route = AcquireRoute.CREATE_ONCE_REATTACH
-                    _co_add_rc, _, _co_err = await _run(
+                    _co_add_rc, _, _co_err = await self._git(
                         ['git', 'worktree', 'add', str(lane), full_branch],
                         cwd=self.project_root,
                     )
@@ -8807,7 +8835,7 @@ class GitOps:
                     )
                     return info
 
-                git_add_rc, _, err = await _run(
+                git_add_rc, _, err = await self._git(
                     ['git', 'worktree', 'add', '-b', full_branch, str(lane), start_ref],
                     cwd=self.project_root,
                 )
@@ -8954,8 +8982,8 @@ class GitOps:
                     )
                     route = AcquireRoute.RESET_IN_PLACE_REATTACH
                     # See orchestrator/src/orchestrator/skip_worktree.py (task 14286).
-                    await skip_worktree.clear_skip_worktree(_run, lane)
-                    _co_rc, _, _co_err = await _run(
+                    await skip_worktree.clear_skip_worktree(self._git, lane)
+                    _co_rc, _, _co_err = await self._git(
                         ['git', 'checkout', '-f', full_branch], cwd=lane,
                     )
                     if _co_rc != 0:
@@ -9028,7 +9056,7 @@ class GitOps:
             if route in (
                 AcquireRoute.RECYCLE, AcquireRoute.CREATE_ONCE_FRESH,
             ) and not await self._reseed_verified_clean(lane, full_branch, start_ref):
-                _, offending_head, _ = await _run(
+                _, offending_head, _ = await self._git(
                     ['git', 'rev-parse', 'HEAD'], cwd=lane,
                 )
                 logger.warning(
@@ -9045,11 +9073,11 @@ class GitOps:
                 return WarmLaneUnavailable.RESEED_CONTAMINATED
 
             # ── Shared tail: base, debug-port ──────────────────────────────
-            _, mb_out, _ = await _run(
+            _, mb_out, _ = await self._git(
                 ['git', 'merge-base', start_ref, 'HEAD'],
                 cwd=lane,
             )
-            _, head_sha, _ = await _run(['git', 'rev-parse', 'HEAD'], cwd=lane)
+            _, head_sha, _ = await self._git(['git', 'rev-parse', 'HEAD'], cwd=lane)
             base_commit = mb_out.strip() or head_sha.strip()
 
             port = await self._provision_reify_debug_port(lane)
@@ -9187,7 +9215,7 @@ class GitOps:
             propagate to the caller's try/except-release wrapper.
         """
         # 0. Lift skip-worktree flags so no tree move below is refused (task 14286).
-        await skip_worktree.clear_skip_worktree(_run, lane_dir)
+        await skip_worktree.clear_skip_worktree(self._git, lane_dir)
 
         # 1. Attach the lane, which release_warm_lane may have detached or a
         #    foreign checkout may have left elsewhere, BEFORE the WIP commit
@@ -9199,7 +9227,7 @@ class GitOps:
         #    its old base; a refused foreign check-out raises.  The attach is
         #    guarded here, before the un-stack drops base commits by design;
         #    the rebase guard in step 3 measures from after it.
-        entry_tip = await branch_tip(_run, lane_dir, full_branch)
+        entry_tip = await branch_tip(self._git, lane_dir, full_branch)
         await self._attach_lane_to_branch(lane_dir, full_branch)
         await self._restore_if_attach_dropped_commits(lane_dir, full_branch, entry_tip)
 
@@ -9225,11 +9253,11 @@ class GitOps:
                 )
 
             # 4. Recompute base: merge-base between main_branch and HEAD
-            _, mb_out, _ = await _run(
+            _, mb_out, _ = await self._git(
                 ['git', 'merge-base', self.config.main_branch, 'HEAD'],
                 cwd=lane_dir,
             )
-            _, head_sha, _ = await _run(['git', 'rev-parse', 'HEAD'], cwd=lane_dir)
+            _, head_sha, _ = await self._git(['git', 'rev-parse', 'HEAD'], cwd=lane_dir)
             base_commit = mb_out.strip() or head_sha.strip()
 
         # 5. Arm the stash-guard hooks (no --fresh-checkout seed ran here)
@@ -9254,9 +9282,9 @@ class GitOps:
         (``orchestrator/src/orchestrator/lane_attach.py::check_out_branch_over_foreign_head``).
         HEAD is classified once, and the rebind acts on that classification.
         """
-        relation = await head_relation(_run, lane_dir, full_branch)
+        relation = await head_relation(self._git, lane_dir, full_branch)
         if relation is HeadRelation.FOREIGN:
-            await check_out_branch_over_foreign_head(_run, lane_dir, full_branch)
+            await check_out_branch_over_foreign_head(self._git, lane_dir, full_branch)
             return
         await self.rebind_branch_to_head(lane_dir, full_branch, relation=relation)
 
@@ -9276,15 +9304,15 @@ class GitOps:
         """
         if entry_tip is None:
             return
-        _, head, _ = await _run(['git', 'rev-parse', 'HEAD'], cwd=lane_dir)
+        _, head, _ = await self._git(['git', 'rev-parse', 'HEAD'], cwd=lane_dir)
         if head.strip() and await self.is_ancestor(entry_tip, head.strip()):
             return
-        rc, count, _ = await _run(
+        rc, count, _ = await self._git(
             ['git', 'rev-list', '--count', f'{self.config.main_branch}..{entry_tip}'],
             cwd=lane_dir,
         )
         n_carried = int(count.strip()) if rc == 0 and count.strip().isdigit() else 0
-        restored = await restore_branch_tip(_run, lane_dir, full_branch, entry_tip)
+        restored = await restore_branch_tip(self._git, lane_dir, full_branch, entry_tip)
         raise BranchResetError(
             lane_dir, None, entry_tip, n_carried,
             restore_ok=restored, step=GuardedStep.RESUME_ATTACH,
@@ -9387,7 +9415,7 @@ class GitOps:
                 old_tip, record.base, f'its own commits cannot be told apart: {exc}',
             )
         return await branch_stack.restack_own_delta(
-            _run, worktree, ledger=self._stack_ledger(), branch=full_branch,
+            self._git, worktree, ledger=self._stack_ledger(), branch=full_branch,
             onto=target.commit, record=record, upstream=cut or main_sha,
         )
 
@@ -9420,16 +9448,16 @@ class GitOps:
             True when the branch was rebound; False when refused or git failed.
         """
         if relation is None:
-            relation = await head_relation(_run, worktree, full_branch)
+            relation = await head_relation(self._git, worktree, full_branch)
         if relation is HeadRelation.FOREIGN:
             logger.warning(
                 'rebind_branch_to_head: refusing to rebind %s (tip %s) to HEAD '
                 '%s of %s: HEAD is neither on the branch nor at or past its tip',
-                full_branch, await branch_tip(_run, worktree, full_branch),
-                await describe_head(_run, worktree), worktree,
+                full_branch, await branch_tip(self._git, worktree, full_branch),
+                await describe_head(self._git, worktree), worktree,
             )
             return False
-        rc, _, err = await _run(
+        rc, _, err = await self._git(
             ['git', 'checkout', '-B', full_branch],
             cwd=worktree,
         )
@@ -9479,7 +9507,7 @@ class GitOps:
         ]
         for artifact_dir in self.config.reap_build_artifact_dirs:
             clean_cmd += ['-e', artifact_dir, '-e', f'{artifact_dir}.reseed-trash.*']
-        rc, _, err = await _run(clean_cmd, cwd=cwd)
+        rc, _, err = await self._git(clean_cmd, cwd=cwd)
         if rc == 0:
             return True, ''
         if _git_clean_failure_is_benign(err):
@@ -9585,11 +9613,11 @@ class GitOps:
         rather than deleted unarchived.
         """
         # See orchestrator/src/orchestrator/skip_worktree.py (task 14286).
-        await skip_worktree.clear_skip_worktree(_run, lane_dir)
+        await skip_worktree.clear_skip_worktree(self._git, lane_dir)
         # -f (force) discards local modifications to tracked files before the
         # branch switch — required when the lane is being reused from a prior
         # task that left uncommitted work.  -B creates or resets the branch.
-        rc, _, err = await _run(
+        rc, _, err = await self._git(
             ['git', 'checkout', '-f', '-B', full_branch, target_commit],
             cwd=lane_dir,
         )
@@ -9770,7 +9798,7 @@ class GitOps:
         try:
             # Detach HEAD so the task branch can be deleted while the lane
             # remains checked out warm (target/ survives).
-            rc, _, err = await _run(
+            rc, _, err = await self._git(
                 ['git', 'checkout', '--detach'],
                 cwd=lane_dir,
             )
@@ -9832,7 +9860,7 @@ class GitOps:
             )
             return False
 
-        rc, _, err = await _run(['git', 'checkout', '--detach'], cwd=lane)
+        rc, _, err = await self._git(['git', 'checkout', '--detach'], cwd=lane)
         if rc != 0:
             logger.error(
                 'detach_lane_checkout: checkout --detach failed for %s (task %s): %s',
@@ -9879,7 +9907,7 @@ class GitOps:
         # be a commit() failure (e.g. the _reuse_warm_lane commit()
         # RuntimeError) — never re-raise.
         try:
-            _rc_head, _cur_branch, _ = await _run(
+            _rc_head, _cur_branch, _ = await self._git(
                 ['git', 'rev-parse', '--abbrev-ref', 'HEAD'], cwd=lane,
             )
             if _rc_head == 0 and _cur_branch.strip() == full_branch:
@@ -9897,7 +9925,7 @@ class GitOps:
                 # garbage — defeating the degenerate-gated retention below.
                 # Fail toward committing (never-discard-WIP) if the status
                 # probe itself errors.
-                _rc_status, _status_out, _ = await _run(
+                _rc_status, _status_out, _ = await self._git(
                     ['git', 'status', '--porcelain', '--', '.', ':!target'],
                     cwd=lane,
                 )
@@ -9927,7 +9955,7 @@ class GitOps:
         # fix: a lane must never be released FREE while task/<bare_id> is
         # still checked out).
         try:
-            rc, _, err = await _run(['git', 'checkout', '--detach'], cwd=lane)
+            rc, _, err = await self._git(['git', 'checkout', '--detach'], cwd=lane)
             if rc != 0:
                 logger.warning(
                     '_abort_lane_acquisition: checkout --detach failed for '
@@ -9956,7 +9984,7 @@ class GitOps:
 
         if remove_worktree:
             try:
-                rc, _, err = await _run(
+                rc, _, err = await self._git(
                     ['git', 'worktree', 'remove', '--force', str(lane)],
                     cwd=self.project_root,
                 )
@@ -10128,7 +10156,7 @@ class GitOps:
             script = worktree_path / 'scripts' / 'setup-worktree-debug-port.sh'
             if not script.exists():
                 return None
-            rc, out, err = await _run([str(script), str(worktree_path)], cwd=worktree_path)
+            rc, out, err = await self._git([str(script), str(worktree_path)], cwd=worktree_path)
             if rc != 0:
                 logger.warning(
                     '_provision_reify_debug_port: script exited %d for %s (stderr=%r)',
@@ -10158,7 +10186,7 @@ class GitOps:
         a dangling ref has no working tree to be dirty, so only commits-beyond-
         main can carry work, and that is checked separately and fail-safe.
         """
-        rc, out, _ = await _run(
+        rc, out, _ = await self._git(
             ['git', 'worktree', 'list', '--porcelain'], cwd=self.project_root,
         )
         if rc != 0:
@@ -10196,7 +10224,7 @@ class GitOps:
         if pool is None:
             return None
 
-        rc, out, _ = await _run(
+        rc, out, _ = await self._git(
             ['git', 'worktree', 'list', '--porcelain'], cwd=self.project_root,
         )
         if rc != 0:
@@ -10221,7 +10249,7 @@ class GitOps:
 
     async def commits_beyond_main(self, full_branch: str) -> int | None:
         """How many commits *full_branch* carries beyond main; None on any git error or unparseable output."""
-        rc, out, _ = await _run(
+        rc, out, _ = await self._git(
             ['git', 'rev-list', '--count',
              f'{self.config.main_branch}..{full_branch}'],
             cwd=self.project_root,
@@ -10263,7 +10291,7 @@ class GitOps:
 
     async def _branch_exists(self, full_branch: str) -> bool:
         """Whether *full_branch* resolves (``git rev-parse --verify``)."""
-        rc, _, _ = await _run(
+        rc, _, _ = await self._git(
             ['git', 'rev-parse', '--verify', '--quiet', full_branch],
             cwd=self.project_root,
         )
@@ -10344,7 +10372,7 @@ class GitOps:
         """
         # (1) HEAD must be on full_branch — the reseed must have switched the
         # checkout, not left a detached or foreign (prior-occupant) branch.
-        rc, cur_branch, _ = await _run(
+        rc, cur_branch, _ = await self._git(
             ['git', 'rev-parse', '--abbrev-ref', 'HEAD'], cwd=lane,
         )
         if rc != 0 or cur_branch.strip() != full_branch:
@@ -10353,7 +10381,7 @@ class GitOps:
         # rev-list --count idiom from _branch_has_commits_beyond_main, but
         # base-parameterized on start_ref and run in the lane against HEAD,
         # fail-closed instead of fail-safe-True).
-        rc, out, _ = await _run(
+        rc, out, _ = await self._git(
             ['git', 'rev-list', '--count', f'{base_ref}..HEAD'], cwd=lane,
         )
         if rc != 0:
@@ -10389,7 +10417,7 @@ class GitOps:
                     context, full_branch, self.config.main_branch,
                 )
             else:
-                rc, _, err = await _run(
+                rc, _, err = await self._git(
                     ['git', 'branch', '-D', full_branch],
                     cwd=self.project_root,
                 )
@@ -10442,7 +10470,7 @@ class GitOps:
         # its admin entry) holding the branch first, else `git branch -D` fails
         # with "branch is checked out" (the silent-failure that caused 3576).
         if holding is not None:
-            rc_rm, _, err_rm = await _run(
+            rc_rm, _, err_rm = await self._git(
                 ['git', 'worktree', 'remove', '--force', str(holding)],
                 cwd=self.project_root,
             )
@@ -10454,7 +10482,7 @@ class GitOps:
                 )
             await self._prune_registrations(context='create_worktree-leftover')
 
-        rc_del, _, err_del = await _run(
+        rc_del, _, err_del = await self._git(
             ['git', 'branch', '-D', full_branch], cwd=self.project_root,
         )
         if rc_del != 0:
@@ -10466,7 +10494,7 @@ class GitOps:
             )
 
         # Re-verify the ref is actually gone before `git worktree add` collides.
-        rc_chk, _, _ = await _run(
+        rc_chk, _, _ = await self._git(
             ['git', 'rev-parse', '--verify', full_branch], cwd=self.project_root,
         )
         if rc_chk == 0:
@@ -10510,22 +10538,22 @@ class GitOps:
         if conflicted:
             raise WorktreeConflictError(worktree, conflicted)
 
-        await _run(
+        await self._git(
             ['git', 'add', '-A', '--ignore-errors', '--', '.', ':!.claude'], cwd=worktree,
         )
-        await unstage_new_gitlinks(worktree, _run)
+        await unstage_new_gitlinks(worktree, self._git)
 
         # Check for changes
-        rc, _, _ = await _run(['git', 'diff', '--cached', '--quiet'], cwd=worktree)
+        rc, _, _ = await self._git(['git', 'diff', '--cached', '--quiet'], cwd=worktree)
         if rc == 0:
             return None  # nothing staged
 
-        rc, out, err = await _run(['git', 'commit', '-m', message], cwd=worktree)
+        rc, out, err = await self._git(['git', 'commit', '-m', message], cwd=worktree)
         if rc != 0:
             raise RuntimeError(f'Commit failed: {err}')
 
         # Get sha
-        _, sha, _ = await _run(['git', 'rev-parse', 'HEAD'], cwd=worktree)
+        _, sha, _ = await self._git(['git', 'rev-parse', 'HEAD'], cwd=worktree)
         return sha
 
     async def get_diff_from_base(self, worktree: Path, base_commit: str) -> str:
@@ -10534,7 +10562,7 @@ class GitOps:
         Review and judge callers resolve *base_commit* with
         ``orchestrator/src/orchestrator/branch_base.py::own_work_base``.
         """
-        _, diff, _ = await _run(
+        _, diff, _ = await self._git(
             ['git', 'diff', f'{base_commit}...HEAD'],
             cwd=worktree,
         )
@@ -10567,7 +10595,7 @@ class GitOps:
                 stderr.
         """
         branch = canonical_queued_branch_name(ref, self.config.branch_prefix)
-        diff = await _git_query(
+        diff = await self._query(
             ['git', 'diff', f'{self.config.main_branch}...{branch}',
              '--unified=0', '--no-color'],
             cwd=self.project_root,
@@ -10593,7 +10621,7 @@ class GitOps:
 
         Returns an empty dict when the diff is empty (no changes in the range).
         """
-        _, diff, _ = await _run(
+        _, diff, _ = await self._git(
             ['git', 'diff', f'{from_sha}..{to_sha}',
              '--unified=0', '--no-color'],
             cwd=worktree,
@@ -10602,7 +10630,7 @@ class GitOps:
 
     async def get_current_branch(self, worktree: Path) -> str:
         """Get the current branch name in a worktree."""
-        _, branch, _ = await _run(
+        _, branch, _ = await self._git(
             ['git', 'rev-parse', '--abbrev-ref', 'HEAD'],
             cwd=worktree,
         )
@@ -10610,7 +10638,7 @@ class GitOps:
 
     async def get_main_sha(self) -> str:
         """Return current main branch SHA."""
-        _, sha, _ = await _run(
+        _, sha, _ = await self._git(
             ['git', 'rev-parse', self.config.main_branch],
             cwd=self.project_root,
         )
@@ -10636,7 +10664,7 @@ class GitOps:
 
     async def _rev_parse_tree(self, rev: str, cwd: Path) -> str | None:
         try:
-            rc, stdout, stderr = await _run(
+            rc, stdout, stderr = await self._git(
                 ['git', 'rev-parse', f'{rev}^{{tree}}'],
                 cwd=cwd,
             )
@@ -10664,7 +10692,7 @@ class GitOps:
         Returns the SHA on success, or None when the ref does not exist or
         cannot be resolved (e.g. branch deleted post-merge, malformed name).
         """
-        rc, sha, _ = await _run(
+        rc, sha, _ = await self._git(
             ['git', 'rev-parse', '--verify', f'refs/heads/{branch_name}'],
             cwd=self.project_root,
         )
@@ -10677,7 +10705,7 @@ class GitOps:
         never that there are no branches.
         """
         try:
-            rc, stdout, stderr = await _run(
+            rc, stdout, stderr = await self._git(
                 ['git', 'for-each-ref', '--format=%(refname:lstrip=2)', 'refs/heads/'],
                 cwd=self.project_root,
             )
@@ -10800,7 +10828,7 @@ class GitOps:
         "main's history could not be read", e.g. one that writes on a miss.
         Always scans (never the index) and never gates on the branch ref.
         """
-        rc, out, err = await _run(
+        rc, out, err = await self._git(
             [
                 'git', 'log', self.config.main_branch,
                 '--fixed-strings', f'--grep={branch}',
@@ -10822,7 +10850,7 @@ class GitOps:
         cached empty index would pin a spurious marker-absent verdict for the
         life of the current HEAD.
         """
-        rc, out, _ = await _run(
+        rc, out, _ = await self._git(
             ['git', 'log', self.config.main_branch, *_MERGE_MARKER_LOG_FORMAT],
             cwd=self.project_root,
         )
@@ -10959,7 +10987,7 @@ class GitOps:
         if pattern_str is None:
             return None
         compiled = re.compile(pattern_str)
-        rc, out, err = await _run(
+        rc, out, err = await self._git(
             [
                 'git', 'log', self.config.main_branch,
                 '--extended-regexp',
@@ -11011,9 +11039,9 @@ class GitOps:
         if prior is rebase_recovery.PriorRebase.IN_PROGRESS:
             return False
         target = onto if onto is not None else self.config.main_branch
-        rebased = await run_rebase_reporting_drops(_run, worktree, onto=target)
+        rebased = await run_rebase_reporting_drops(self._git, worktree, onto=target)
         if not rebased.ok:
-            aborted = await rebase_recovery.guarded_abort('rebase', worktree, _run)
+            aborted = await rebase_recovery.guarded_abort('rebase', worktree, self._git)
             logger.info(f'Pre-merge rebase failed in {worktree}: {rebased.stderr}')
             if aborted.wedged:
                 raise rebase_recovery.WedgedWorktreeError(aborted)
@@ -11101,15 +11129,15 @@ class GitOps:
         (:meth:`_restore_if_attach_dropped_commits`, task 10991), not here.
         """
         baseline_ref = onto if onto is not None else self.config.main_branch
-        rc, baseline_out, _ = await _run(
+        rc, baseline_out, _ = await self._git(
             ['git', 'rev-parse', baseline_ref], cwd=worktree,
         )
         baseline_sha = baseline_out.strip() if rc == 0 else baseline_ref
 
-        rc, head_out, _ = await _run(['git', 'rev-parse', 'HEAD'], cwd=worktree)
+        rc, head_out, _ = await self._git(['git', 'rev-parse', 'HEAD'], cwd=worktree)
         pre_rebase_head = head_out.strip() if rc == 0 else ''
 
-        rc, before_out, _ = await _run(
+        rc, before_out, _ = await self._git(
             ['git', 'rev-list', '--count', f'{baseline_sha}..HEAD'],
             cwd=worktree,
         )
@@ -11131,7 +11159,7 @@ class GitOps:
             return False
 
         if n_before > 0:
-            rc, after_out, _ = await _run(
+            rc, after_out, _ = await self._git(
                 ['git', 'rev-list', '--count', f'{baseline_sha}..HEAD'],
                 cwd=worktree,
             )
@@ -11153,7 +11181,7 @@ class GitOps:
                     )
                     return True
 
-                reset_rc, _, reset_err = await _run(
+                reset_rc, _, reset_err = await self._git(
                     ['git', 'reset', '--hard', pre_rebase_head], cwd=worktree,
                 )
                 if reset_rc != 0:
@@ -11179,7 +11207,7 @@ class GitOps:
         answer is ``False``."""
         try:
             return await branch_stack.holds_no_unlanded_work(
-                _run, worktree, upstream=baseline_sha, head=pre_rebase_head,
+                self._git, worktree, upstream=baseline_sha, head=pre_rebase_head,
             )
         except branch_stack.StackInspectionError as exc:
             logger.warning(
@@ -11235,7 +11263,7 @@ class GitOps:
         # 3-way merge writing ONLY loose tree/blob objects to the object store;
         # it does not create worktrees, mutate the index, perform a checkout,
         # or write any refs.  Consumers δ/η/ι depend on this invariant.
-        rc, out, err = await _run(
+        rc, out, err = await self._git(
             [
                 'git', '-c', 'core.quotePath=false',
                 'merge-tree', '--write-tree', '--name-only', '-z',
@@ -11427,7 +11455,7 @@ class GitOps:
         await self._stack_ledger().record(member_branch, base_sha)
 
     def _stack_ledger(self) -> StackBaseLedger:
-        return StackBaseLedger(self.project_root, _run)
+        return StackBaseLedger(self.project_root, self._git)
 
     async def stack_base_read(self, full_branch: str) -> StackBaseRead:
         """What the stack-base ledger says of *full_branch*: no record, its
@@ -11446,7 +11474,7 @@ class GitOps:
                 detail=f'{full_branch}: record {record.state} {record.detail}, tip {tip}',
             )
         return await branch_stack.restack_trial(
-            _run, self.project_root, base=record.base, onto=target.commit, tip=tip,
+            self._git, self.project_root, base=record.base, onto=target.commit, tip=tip,
         )
 
     async def forget_stack_bases(self, task_ids: Iterable[str]) -> None:
@@ -11603,7 +11631,7 @@ class GitOps:
         if wt is not None and await self.has_uncommitted_work(wt):
             return TipRestoreOutcome.DIRTY, wt, f'worktree {wt} has uncommitted changes'
         ref = f'refs/heads/{branch}'
-        rc, _, err = await _run(
+        rc, _, err = await self._git(
             ['git', 'update-ref', ref, tip.sha, found], cwd=self.project_root,
         )
         if rc != 0:
@@ -11625,7 +11653,7 @@ class GitOps:
         """
         if found == tip.stacked_sha:
             return ''
-        rc, out, err = await _run(
+        rc, out, err = await self._git(
             ['git', 'rev-list', '--right-only', '--cherry-pick',
              f'{tip.stacked_sha}...{found}', '--not', self.config.main_branch, '--'],
             cwd=self.project_root,
@@ -11640,14 +11668,14 @@ class GitOps:
         """Bring *wt*'s index and files to its HEAD; the failure, or ''.
         A worktree deleted meanwhile needs no reset."""
         try:
-            rc, _, err = await _run(['git', 'reset', '--hard'], cwd=wt)
+            rc, _, err = await self._git(['git', 'reset', '--hard'], cwd=wt)
         except WorktreeMissing:
             return ''
         return '' if rc == 0 else (' '.join(err.split()) or f'exit {rc}')
 
     async def _swap_ref_forward(self, ref: str, pre: str, found: str, why: str) -> str:
         """Put *ref* back from *pre* on *found*, where its worktree still is."""
-        rc, _, err = await _run(['git', 'update-ref', ref, found, pre], cwd=self.project_root)
+        rc, _, err = await self._git(['git', 'update-ref', ref, found, pre], cwd=self.project_root)
         if rc != 0:
             return f'{why}; putting {ref} back on {found} failed too: {" ".join(err.split())}'
         return f'{why}; {ref} is back on {found}'
@@ -11658,7 +11686,7 @@ class GitOps:
         if tip is None or await self.is_ancestor(base, main_sha):
             return None
         return await foreign_commit_cut(
-            _run, self.project_root, tip=tip, main_ref=main_sha, base=base,
+            self._git, self.project_root, tip=tip, main_ref=main_sha, base=base,
         )
 
     async def _unstack_recorded(
@@ -11692,7 +11720,7 @@ class GitOps:
             main_branch=self.config.main_branch,
             base=base,
             cut=cut,
-            base_owners=await base_owners(_run, self.project_root, base),
+            base_owners=await base_owners(self._git, self.project_root, base),
         )
         wt = await self._worktree_holding_branch(full_branch)
         if wt is None:
@@ -11706,7 +11734,7 @@ class GitOps:
                 detail=f'worktree {wt} has uncommitted changes',
             )
         foreign_count = await self.get_rebase_distance(main_sha, cut)
-        rebased = await rebase_own_delta(_run, wt, onto=main_sha, cut=cut)
+        rebased = await rebase_own_delta(self._git, wt, onto=main_sha, cut=cut)
         if rebased.conflicted_paths:
             return verdict(
                 outcome=UnstackOutcome.CONFLICT,
@@ -11784,15 +11812,15 @@ class GitOps:
         # -b _solo-<id>` fail (rc!=0) → materialize returns None → member is
         # mis-classified as 'unstackable'.  All three commands are best-effort
         # (we ignore their rc) — if there is nothing stale they are no-ops.
-        await _run(['git', 'worktree', 'remove', str(solo_wt), '--force'],
+        await self._git(['git', 'worktree', 'remove', str(solo_wt), '--force'],
                    cwd=self.project_root)
         await self._prune_registrations(context='materialize_member_solo')
-        await _run(['git', 'branch', '-D', solo_name], cwd=self.project_root)
+        await self._git(['git', 'branch', '-D', solo_name], cwd=self.project_root)
 
         # Create a temporary branch _solo-<member_id> starting at the member's
         # current tip and check it out in an isolated worktree.  Using -b with
         # the member branch as start-point avoids modifying the original branch.
-        rc, _, err = await _run(
+        rc, _, err = await self._git(
             ['git', 'worktree', 'add', '-b', solo_name, str(solo_wt), member_branch],
             cwd=self.project_root,
         )
@@ -11805,17 +11833,17 @@ class GitOps:
 
         # Rebase the temporary branch's commits (predecessor_ref..HEAD) onto main.
         rc, _, err = await rebase_recovery.guarded_rebase(
-            _run, solo_wt, '--onto', self.config.main_branch, predecessor_ref,
+            self._git, solo_wt, '--onto', self.config.main_branch, predecessor_ref,
         )
         if rc != 0:
-            await rebase_recovery.guarded_abort('rebase', solo_wt, _run)
+            await rebase_recovery.guarded_abort('rebase', solo_wt, self._git)
             logger.info(
                 'materialize_member_solo: rebase conflict for member %s '
                 '(predecessor=%s): %s — cleaning up',
                 member_id, predecessor_ref, err,
             )
             # Remove the worktree first, then delete the branch.
-            rm_rc, _, rm_err = await _run(
+            rm_rc, _, rm_err = await self._git(
                 ['git', 'worktree', 'remove', str(solo_wt), '--force'],
                 cwd=self.project_root,
             )
@@ -11824,7 +11852,7 @@ class GitOps:
                     'materialize_member_solo: failed to remove worktree %s: %s',
                     solo_wt, rm_err,
                 )
-            del_rc, _, del_err = await _run(
+            del_rc, _, del_err = await self._git(
                 ['git', 'branch', '-D', solo_name],
                 cwd=self.project_root,
             )
@@ -11836,7 +11864,7 @@ class GitOps:
             return None
 
         # Resolve the rebased tip SHA.
-        _, tip_sha_raw, _ = await _run(['git', 'rev-parse', 'HEAD'], cwd=solo_wt)
+        _, tip_sha_raw, _ = await self._git(['git', 'rev-parse', 'HEAD'], cwd=solo_wt)
         tip_sha = tip_sha_raw.strip()
 
         logger.info(
@@ -11871,7 +11899,7 @@ class GitOps:
         # logged by the chokepoint itself (context-tagged 'delete_solo_branch').
         await self._prune_registrations(context='delete_solo_branch')
 
-        del_rc, _, del_err = await _run(
+        del_rc, _, del_err = await self._git(
             ['git', 'branch', '-D', solo_branch], cwd=self.project_root,
         )
         if del_rc != 0:
@@ -11886,7 +11914,7 @@ class GitOps:
         self, ancestor: str, descendant: str,
     ) -> bool | None:
         """True if *ancestor* is an ancestor of *descendant*, False if not, None on a git error."""
-        rc, _, _ = await _run(
+        rc, _, _ = await self._git(
             ['git', 'merge-base', '--is-ancestor', ancestor, descendant],
             cwd=self.project_root,
         )
@@ -11907,7 +11935,7 @@ class GitOps:
         hunk's context reads as missing: the safe direction. An unknown *tip*
         and a missing *worktree* are both unanswerable, not missing.
         """
-        rc, out, err = await _run(['git', '-C', str(worktree), 'cherry', 'HEAD', tip], cwd=self.project_root)
+        rc, out, err = await self._git(['git', '-C', str(worktree), 'cherry', 'HEAD', tip], cwd=self.project_root)
         if rc != 0:
             logger.warning(
                 'git cherry HEAD %s in %s failed (rc=%s): %s; whether HEAD carries the tip is unread',
@@ -11925,7 +11953,7 @@ class GitOps:
         None on any git failure or an unresolvable ref — callers must treat it
         as "no baseline available" and degrade, never substitute a guess.
         """
-        rc, out, _ = await _run(
+        rc, out, _ = await self._git(
             ['git', 'merge-base', self.config.main_branch, ref],
             cwd=self.project_root,
         )
@@ -11983,13 +12011,13 @@ class GitOps:
         main (see ``Harness._already_landed_dispatch_gate``, which anchors on
         such a citation when one is present).
         """
-        rc, merge_base, _ = await _run(
+        rc, merge_base, _ = await self._git(
             ['git', 'merge-base', self.config.main_branch, branch],
             cwd=self.project_root,
         )
         if rc != 0 or not merge_base:
             return False
-        rc, changed_out, _ = await _run(
+        rc, changed_out, _ = await self._git(
             ['git', 'diff', '--name-only', merge_base, branch],
             cwd=self.project_root,
         )
@@ -11998,7 +12026,7 @@ class GitOps:
         changed = [f for f in changed_out.strip().splitlines() if f.strip()]
         if not changed:
             return False
-        rc, _, _ = await _run(
+        rc, _, _ = await self._git(
             ['git', 'diff', '--quiet', self.config.main_branch, branch, '--', *changed],
             cwd=self.project_root,
         )
@@ -12070,7 +12098,7 @@ class GitOps:
         # the original maps it to failure='unresolvable_commit', this maps it
         # to the tri-state None.  This also doubles as head's resolvability
         # check, so an unresolvable head never reaches merge-base.
-        rc, parents_out, _ = await _run(
+        rc, parents_out, _ = await self._git(
             ['git', 'rev-list', '--parents', '-n', '1', head],
             cwd=self.project_root,
         )
@@ -12080,7 +12108,7 @@ class GitOps:
         if probe is not None:
             probe['net_diff_head_parents'] = parents
 
-        rc, merge_base, _ = await _run(
+        rc, merge_base, _ = await self._git(
             ['git', 'merge-base', upstream, head],
             cwd=self.project_root,
         )
@@ -12092,7 +12120,7 @@ class GitOps:
         if probe is not None:
             probe['net_diff_merge_base'] = merge_base
 
-        rc, _, _ = await _run(
+        rc, _, _ = await self._git(
             ['git', 'diff', '--quiet', merge_base, head],
             cwd=self.project_root,
         )
@@ -12139,7 +12167,7 @@ class GitOps:
         guessing), and it re-probes repo health itself before deciding whether
         a refusal is ``not_landed`` or ``git_error``.
         """
-        rc, out, _ = await _run(
+        rc, out, _ = await self._git(
             ['git', 'rev-list', '--topo-order', '--ancestry-path', '--merges',
              '--reverse', f'{head}..{upstream}'],
             cwd=self.project_root,
@@ -12317,7 +12345,7 @@ class GitOps:
         run against exactly that commit for the cached value to mean what
         its key says.
         """
-        rc, parents_out, _ = await _run(
+        rc, parents_out, _ = await self._git(
             ['git', 'rev-list', '--parents', '-n', '1', commit_sha],
             cwd=self.project_root,
         )
@@ -12340,7 +12368,7 @@ class GitOps:
             first_parent = parents[0]
             last_probe = CommitEffectProbe(present=True, anchor_sha=parents[-1])
             for other_parent in parents[1:]:
-                rc, merge_base, _ = await _run(
+                rc, merge_base, _ = await self._git(
                     ['git', 'merge-base', first_parent, other_parent],
                     cwd=self.project_root,
                 )
@@ -12350,7 +12378,7 @@ class GitOps:
                         anchor_sha=other_parent,
                         failure='merge_base_unresolved',
                     )
-                rc, touched_out, _ = await _run(
+                rc, touched_out, _ = await self._git(
                     [
                         'git', '-c', 'core.quotePath=false',
                         'diff', '--name-only', '-z', merge_base, other_parent,
@@ -12389,7 +12417,7 @@ class GitOps:
             return last_probe
 
         # Non-merge (root or single-parent) commit: unchanged existing logic.
-        rc, touched_out, _ = await _run(
+        rc, touched_out, _ = await self._git(
             [
                 'git', '-c', 'core.quotePath=false',
                 'diff-tree', '--no-commit-id', '--name-only', '-r', '-z', commit_sha,
@@ -12454,7 +12482,7 @@ class GitOps:
         "nothing was added").
         """
         try:
-            rc, out, _ = await _run(
+            rc, out, _ = await self._git(
                 [
                     'git', '-c', 'core.quotePath=false',
                     'diff', '--unified=0', base_sha, anchor_sha, '--', path,
@@ -12556,7 +12584,7 @@ class GitOps:
         paths into one block.  Every one of these is a fall-back to the slower
         but definitive path, never a fabricated count.
         """
-        rc, order_out, _ = await _run(
+        rc, order_out, _ = await self._git(
             [
                 'git', '-c', 'core.quotePath=false',
                 'diff', '--name-only', '-z', base_sha, anchor_sha, '--', *paths,
@@ -12569,7 +12597,7 @@ class GitOps:
         if set(ordered) != set(paths) or len(ordered) != len(paths):
             return None
         try:
-            rc, patch_out, _ = await _run(
+            rc, patch_out, _ = await self._git(
                 [
                     'git', '-c', 'core.quotePath=false',
                     'diff', '--unified=0', base_sha, anchor_sha, '--', *paths,
@@ -12610,14 +12638,14 @@ class GitOps:
 
     async def _path_exists_at(self, rev: str, path: str) -> bool:
         """True iff *path* resolves to a blob at *rev*."""
-        rc, _, _ = await _run(
+        rc, _, _ = await self._git(
             ['git', 'cat-file', '-e', f'{rev}:{path}'], cwd=self.project_root,
         )
         return rc == 0
 
     async def _blob_oid_at(self, rev: str, path: str) -> str | None:
         """Return *path*'s blob oid at *rev*, or None if it does not resolve."""
-        rc, out, _ = await _run(
+        rc, out, _ = await self._git(
             ['git', 'rev-parse', f'{rev}:{path}'], cwd=self.project_root,
         )
         return out.strip() if rc == 0 and out.strip() else None
@@ -12723,7 +12751,7 @@ class GitOps:
         predicate and so needs its own corpus re-measurement.
         """
         try:
-            rc, content, _ = await _run(
+            rc, content, _ = await self._git(
                 ['git', 'show', f'{main_sha}:{path}'],
                 cwd=self.project_root,
             )
@@ -12795,7 +12823,7 @@ class GitOps:
         Fail-safe throughout: any git error yields ``present=False``, never a
         fabricated True.
         """
-        rc, diff_out, _ = await _run(
+        rc, diff_out, _ = await self._git(
             [
                 'git', '-c', 'core.quotePath=false',
                 'diff', '--name-only', '-z', anchor_sha,
@@ -13131,7 +13159,7 @@ class GitOps:
             worktree belongs to the intended task before relying on this
             fallback.
         """
-        rc_head, head_sha_raw, _ = await _run(
+        rc_head, head_sha_raw, _ = await self._git(
             ['git', 'rev-parse', 'HEAD'], cwd=worktree,
         )
         if rc_head != 0:
@@ -13150,7 +13178,7 @@ class GitOps:
         so it never surfaces in ``git status`` output — no pathspec
         exclusion is needed here.
         """
-        rc, output, _ = await _run(
+        rc, output, _ = await self._git(
             ['git', 'status', '--porcelain', '--', '.'],
             cwd=worktree,
         )
@@ -13169,7 +13197,7 @@ class GitOps:
         Used by ``TaskWorkflow._detect_tip_wip_commits`` to scan for
         WIP safety-commits sitting at branch HEAD.
         """
-        rc, out, _ = await _run(
+        rc, out, _ = await self._git(
             ['git', 'log', '--format=%H\x1f%s', f'{base_sha}..HEAD'],
             cwd=worktree,
         )
@@ -13279,12 +13307,12 @@ class GitOps:
         """
         # Tier 1: patch-id equivalence. Compute the target's patch-id from its
         # own diff.
-        target_diff = await _git_query(
+        target_diff = await self._query(
             ['git', 'log', '-p', '-1', '--no-color', target_sha], cwd=cwd,
         )
         if not target_diff.strip():
             return None
-        target_pid_out = await _git_query(
+        target_pid_out = await self._query(
             ['git', 'patch-id', '--stable'], cwd=cwd, input_text=target_diff,
         )
         target_pid = target_pid_out.split()[0] if target_pid_out.strip() else None
@@ -13298,12 +13326,12 @@ class GitOps:
         # in rev_range shares the target's subject, so we never mis-point at a
         # commit whose subject two replayed commits happen to share (e.g. a
         # generic "feat: GREEN — implementation").
-        target_subject = await _git_query(
+        target_subject = await self._query(
             ['git', 'log', '-1', '--format=%s', target_sha], cwd=cwd,
         )
         if not target_subject.strip():
             return None
-        subj_out = await _git_query(
+        subj_out = await self._query(
             ['git', 'log', '--format=%H\x1f%s', rev_range], cwd=cwd,
         )
         if not subj_out.strip():
@@ -13333,10 +13361,10 @@ class GitOps:
             ]
         else:
             return {}
-        range_diff = await _git_query(range_log, cwd=cwd)
+        range_diff = await self._query(range_log, cwd=cwd)
         if not range_diff.strip():
             return {}
-        range_pid_out = await _git_query(
+        range_pid_out = await self._query(
             ['git', 'patch-id', '--stable'], cwd=cwd, input_text=range_diff,
         )
         pid_to_sha: dict[str, str] = {}
@@ -13361,7 +13389,7 @@ class GitOps:
         a non-commit object is omitted. One ``git cat-file --batch-check`` at
         project_root whatever the token count. Raises GitQueryError when git
         could not answer."""
-        out = await _git_query(
+        out = await self._query(
             ['git', 'cat-file', '--batch-check=%(objectname)'],
             cwd=self.project_root,
             input_text=''.join(f'{t}^{{commit}}\n' for t in tokens),
@@ -13423,7 +13451,7 @@ class GitOps:
         if match is None:
             return None
         landed, method = match
-        subject = await _git_query(
+        subject = await self._query(
             ['git', 'log', '-1', '--format=%s', landed], cwd=self.project_root,
         )
         return RebasedCitation(landed=landed, subject=subject.strip(), method=method)
@@ -13437,7 +13465,7 @@ class GitOps:
         tell them apart uses :meth:`get_merge_diff_files`' ``(files, error)``
         contract instead.
         """
-        rc, output, stderr = await _run(
+        rc, output, stderr = await self._git(
             ['git', 'diff', '--name-only', from_sha, to_sha],
             cwd=self.project_root,
         )
@@ -13474,7 +13502,7 @@ class GitOps:
 
     async def _commit_paths(self, sha: str) -> list[str]:
         """The files *sha* itself changed; raises GitQueryError on a git error."""
-        output = await _git_query(
+        output = await self._query(
             ['git', 'diff-tree', '--no-commit-id', '--name-only', '-r', '--root', sha],
             cwd=self.project_root,
         )
@@ -13491,7 +13519,7 @@ class GitOps:
         used in ``_freshen_main`` (line ~561) and
         ``_branch_has_commits_beyond_main`` (line ~1508).
         """
-        rc, out, _ = await _run(
+        rc, out, _ = await self._git(
             ['git', 'rev-list', '--count', f'{old_base}..{new_base}'],
             cwd=self.project_root,
         )
@@ -13539,7 +13567,7 @@ class GitOps:
             base_sha, head_sha, '--', ':!.task/',
         ]
         try:
-            rc, output, stderr = await _run(cmd, cwd=self.project_root)
+            rc, output, stderr = await self._git(cmd, cwd=self.project_root)
         except Exception as exc:
             return [], exc
         if rc != 0:
@@ -13613,7 +13641,7 @@ class GitOps:
             '--', ':!.task/',
         ]
         try:
-            rc, output, stderr = await _run(cmd, cwd=self.project_root)
+            rc, output, stderr = await self._git(cmd, cwd=self.project_root)
         except Exception as exc:
             return [], exc
         if rc != 0:
@@ -13652,7 +13680,7 @@ class GitOps:
             f'{self.config.main_branch}...{ref}', '--', ':!.task/',
         ]
         try:
-            rc, output, stderr = await _run(cmd, cwd=self.project_root)
+            rc, output, stderr = await self._git(cmd, cwd=self.project_root)
         except Exception as exc:
             return [], exc
         if rc != 0:
@@ -13726,7 +13754,7 @@ class GitOps:
             ``(rc, stdout, stderr, conflicts)``, where ``conflicts`` is the
             textual-conflict verdict and is only meaningful when ``rc != 0``.
         """
-        rc, out, err = await _run(
+        rc, out, err = await self._git(
             ['git', 'merge', '--no-ff', merge_source,
              '-m', format_merge_subject(full_branch, self.config.main_branch)],
             cwd=worktree,
@@ -13826,7 +13854,7 @@ class GitOps:
                     pre_merge_sha=pre_merge_sha,
                 )
 
-            _, sha, _ = await _run(['git', 'rev-parse', 'HEAD'], cwd=merge_wt)
+            _, sha, _ = await self._git(['git', 'rev-parse', 'HEAD'], cwd=merge_wt)
             return MergeResult(
                 success=True, merge_commit=sha,
                 pre_merge_sha=pre_merge_sha,
@@ -13976,7 +14004,7 @@ class GitOps:
         # ChainResult.links and .tip.  That is the same phantom-sha class
         # divergence 5 exists to prevent, reached by a different route, so both
         # reads fail loudly instead.
-        rc_pre, pre, pre_err = await _run(['git', 'rev-parse', 'HEAD'], cwd=worktree)
+        rc_pre, pre, pre_err = await self._git(['git', 'rev-parse', 'HEAD'], cwd=worktree)
         pre_merge_sha = pre.strip()
         if rc_pre != 0 or len(pre_merge_sha) != 40:
             # Fail BEFORE merging: without a trustworthy base sha the
@@ -14022,7 +14050,7 @@ class GitOps:
                 merge_worktree=worktree,
             )
 
-        rc_post, sha, post_err = await _run(['git', 'rev-parse', 'HEAD'], cwd=worktree)
+        rc_post, sha, post_err = await self._git(['git', 'rev-parse', 'HEAD'], cwd=worktree)
         post_merge_sha = sha.strip()
         if rc_post != 0 or len(post_merge_sha) != 40:
             # The merge itself succeeded (rc 0) but its commit cannot be NAMED,
@@ -14035,7 +14063,7 @@ class GitOps:
             # and stays reusable; rc is discarded because the worktree is
             # already in a state we could not read, and a failed reset must not
             # mask the diagnosis below.
-            await _run(['git', 'reset', '--hard', pre_merge_sha], cwd=worktree)
+            await self._git(['git', 'reset', '--hard', pre_merge_sha], cwd=worktree)
             return MergeResult(
                 success=False,
                 conflicts=False,
@@ -14102,12 +14130,12 @@ class GitOps:
 
         if base_sha is None:
             # Fetch latest (best-effort — no remote in tests)
-            await _run(
+            await self._git(
                 ['git', 'fetch', self.config.remote, self.config.main_branch],
                 cwd=self.project_root,
             )
             # Capture current main SHA
-            _, pre_merge_sha, _ = await _run(
+            _, pre_merge_sha, _ = await self._git(
                 ['git', 'rev-parse', self.config.main_branch],
                 cwd=self.project_root,
             )
@@ -14328,7 +14356,7 @@ class GitOps:
                 unlink_lock = True
                 return 'not_present'
             try:
-                rc, _, err = await _run(
+                rc, _, err = await self._git(
                     _merge_worktree_remove_argv(path), cwd=self.project_root,
                 )
             except OSError as exc:
@@ -15134,7 +15162,7 @@ class GitOps:
             )
             await remove_tree(path)
         path.parent.mkdir(parents=True, exist_ok=True)
-        rc, _, err = await _run(
+        rc, _, err = await self._git(
             ['git', 'worktree', 'add', '--detach', str(path), sha], cwd=self.project_root,
         )
         if rc != 0:
@@ -15144,7 +15172,7 @@ class GitOps:
     async def _reset_persistent_worktree(
         self, path: Path, sha: str, *, label: str, caller: str, also_retain: tuple[str, ...],
     ) -> None:
-        rc, _, err = await _run(['git', 'reset', '--hard', sha], cwd=path)
+        rc, _, err = await self._git(['git', 'reset', '--hard', sha], cwd=path)
         if rc != 0:
             raise RuntimeError(f'Failed to reset {label} {path} to {sha}: {err}')
         ok, err = await self._clean_lane_retaining_artifacts(
@@ -15173,7 +15201,7 @@ class GitOps:
         invariant 4) and :meth:`find_inflight_merge_worktree` never touch or
         return the warm worktree.
         """
-        rc, out, _ = await _run(
+        rc, out, _ = await self._git(
             ['git', 'worktree', 'list', '--porcelain'],
             cwd=self.project_root,
         )
@@ -15249,7 +15277,7 @@ class GitOps:
                 wt_path, frozenset({'_merge-'}), 'prune_stale_merge_worktrees',
             ):
                 continue
-            rc_rm, _, err = await _run(
+            rc_rm, _, err = await self._git(
                 _merge_worktree_remove_argv(wt_path), cwd=self.project_root,
             )
             if rc_rm == 0:
@@ -15301,7 +15329,7 @@ class GitOps:
         async for wt_path, _ in self._iter_merge_worktrees():
             # Read HEAD commit subject of this candidate
             try:
-                rc_log, subject, err_log = await _run(
+                rc_log, subject, err_log = await self._git(
                     ['git', 'log', '-1', '--format=%s'],
                     cwd=wt_path,
                 )
@@ -15342,7 +15370,7 @@ class GitOps:
         equivalent of the always-on ``_merge-verify`` worktree.  Yields
         nothing on git error (fail-closed, matching ``_iter_merge_worktrees``).
         """
-        rc, out, _ = await _run(
+        rc, out, _ = await self._git(
             ['git', 'worktree', 'list', '--porcelain'],
             cwd=self.project_root,
         )
@@ -15404,7 +15432,7 @@ class GitOps:
         "clean" reading. This mirrors :meth:`_branch_has_commits_beyond_main`'s
         fail-safe-toward-retention convention.
         """
-        rc, out, _ = await _run(['git', 'status', '--porcelain'], cwd=worktree)
+        rc, out, _ = await self._git(['git', 'status', '--porcelain'], cwd=worktree)
         if rc != 0:
             return True
         return bool(out.strip())
@@ -15421,7 +15449,7 @@ class GitOps:
         actually carries unmerged commits must never be force-removed just
         because HEAD happened to be unreadable for one sweep.
         """
-        rc, _, _ = await _run(['git', 'rev-parse', 'HEAD'], cwd=worktree)
+        rc, _, _ = await self._git(['git', 'rev-parse', 'HEAD'], cwd=worktree)
         return rc == 0
 
     async def reap_interactive_worktrees(
@@ -15596,7 +15624,7 @@ class GitOps:
                     # and preserves the worktree outright, since a
                     # session can be actively editing for hours between
                     # commits.
-                    rc_ct, ct_out, _ = await _run(
+                    rc_ct, ct_out, _ = await self._git(
                         ['git', 'show', '-s', '--format=%ct', 'HEAD'],
                         cwd=wt_path,
                     )
@@ -15616,7 +15644,7 @@ class GitOps:
                 ):
                     continue
 
-                rc_rm, _, err = await _run(
+                rc_rm, _, err = await self._git(
                     ['git', 'worktree', 'remove', '--force', str(wt_path)],
                     cwd=self.project_root,
                 )
@@ -15787,7 +15815,7 @@ class GitOps:
         # CAS loop, so the re-merge fallback can pin to this SHA rather than
         # re-resolving the moving full_branch ref.
         verified_branch_tip: str | None = None
-        _vbt_rc, _vbt_sha, _ = await _run(
+        _vbt_rc, _vbt_sha, _ = await self._git(
             ['git', 'rev-parse', f'{merge_sha}^2'],
             cwd=self.project_root,
         )
@@ -15798,14 +15826,14 @@ class GitOps:
             # ── conflict-marker gate (FINAL DEFENSE, esc-2128-8 Layer-2) ──
             try:
                 await _assert_no_conflict_markers(
-                    merge_sha, self.project_root,
+                    self._git, merge_sha, self.project_root,
                     f'advance_main(attempt={attempt + 1})',
                 )
             except RuntimeError as e:
                 logger.error(str(e))
                 return AdvanceOutcome('conflict_markers')
 
-            rc, _, _ = await _run(
+            rc, _, _ = await self._git(
                 ['git', 'merge-base', '--is-ancestor',
                  self.config.main_branch, merge_sha],
                 cwd=self.project_root,
@@ -15827,10 +15855,10 @@ class GitOps:
 
             # Try rebasing the merge commit onto current main
             rebase_rc, _, rebase_err = await rebase_recovery.guarded_rebase(
-                _run, merge_worktree, self.config.main_branch,
+                self._git, merge_worktree, self.config.main_branch,
             )
             if rebase_rc == 0:
-                _, new_sha, _ = await _run(
+                _, new_sha, _ = await self._git(
                     ['git', 'rev-parse', 'HEAD'], cwd=merge_worktree,
                 )
                 merge_sha = new_sha.strip()
@@ -15842,7 +15870,7 @@ class GitOps:
             logger.warning(
                 f'Rebase failed (attempt {attempt + 1}): {rebase_err}'
             )
-            await rebase_recovery.guarded_abort('rebase', merge_worktree, _run)
+            await rebase_recovery.guarded_abort('rebase', merge_worktree, self._git)
 
             if full_branch is None:
                 # No branch to re-merge from — cannot recover
@@ -15859,7 +15887,7 @@ class GitOps:
             # mismatch is self-evident in logs.  Fail-open: a rev-parse error
             # must not block the advance.
             if verified_branch_tip and full_branch:
-                _live_rc, _live_sha, _ = await _run(
+                _live_rc, _live_sha, _ = await self._git(
                     ['git', 'rev-parse', full_branch],
                     cwd=self.project_root,
                 )
@@ -15875,11 +15903,11 @@ class GitOps:
                             _live_tip[:8],
                         )
 
-            await _run(
+            await self._git(
                 ['git', 'reset', '--hard', self.config.main_branch],
                 cwd=merge_worktree,
             )
-            merge_rc, merge_out, merge_err = await _run(
+            merge_rc, merge_out, merge_err = await self._git(
                 ['git', 'merge', '--no-ff', _remerge_target,
                  '-m', format_merge_subject(full_branch, self.config.main_branch)],
                 cwd=merge_worktree,
@@ -15891,7 +15919,7 @@ class GitOps:
                 )
                 return AdvanceOutcome('not_descendant')
 
-            _, new_sha, _ = await _run(
+            _, new_sha, _ = await self._git(
                 ['git', 'rev-parse', 'HEAD'], cwd=merge_worktree,
             )
             merge_sha = new_sha.strip()
@@ -15913,7 +15941,7 @@ class GitOps:
         # intervening delta with the branch-touched file set; if overlapping it
         # must re-verify the rebased tree before calling advance_main again.
         if reverify_on_rebase and rebased:
-            _, onto_sha, _ = await _run(
+            _, onto_sha, _ = await self._git(
                 ['git', 'rev-parse', self.config.main_branch],
                 cwd=self.project_root,
             )
@@ -15963,7 +15991,7 @@ class GitOps:
         is_on_main = False
         did_park = False
 
-        rc, current_branch, _ = await _run(
+        rc, current_branch, _ = await self._git(
             ['git', 'symbolic-ref', '--short', 'HEAD'],
             cwd=self.project_root,
         )
@@ -16068,7 +16096,7 @@ class GitOps:
                 return AdvanceOutcome('park_lock_contended')
 
             # Check for uncommitted changes (staged or unstaged)
-            _, porcelain, _ = await _run(
+            _, porcelain, _ = await self._git(
                 ['git', 'status', '--porcelain'],
                 cwd=self.project_root,
             )
@@ -16085,12 +16113,12 @@ class GitOps:
                 # .task/ is covered by this repo's root .gitignore .task/
                 # entry.
                 wt_dir = self.config.worktree_dir
-                _, unstaged_files, _ = await _run(
+                _, unstaged_files, _ = await self._git(
                     ['git', 'diff', '--name-only', '--',
                      '.', f':!{wt_dir}'],
                     cwd=self.project_root,
                 )
-                _, staged_files, _ = await _run(
+                _, staged_files, _ = await self._git(
                     ['git', 'diff', '--name-only', '--cached', '--',
                      '.', f':!{wt_dir}'],
                     cwd=self.project_root,
@@ -16101,7 +16129,7 @@ class GitOps:
                     if f.strip()
                 }
                 if dirty_tracked:
-                    _, merge_diff_files, _ = await _run(
+                    _, merge_diff_files, _ = await self._git(
                         ['git', 'diff', '--name-only',
                          await self.get_main_sha(), merge_sha],
                         cwd=self.project_root,
@@ -16219,7 +16247,7 @@ class GitOps:
         # at most ONE intervening non-orchestrator move before the next
         # advance_main invocation re-marks + consumes it.
         if self.config.main_gate_mark_command:
-            mark_rc, _, mark_err = await _run(
+            mark_rc, _, mark_err = await self._git(
                 ['sh', '-c', self.config.main_gate_mark_command],
                 cwd=self.project_root,
             )
@@ -16236,7 +16264,7 @@ class GitOps:
         ]
         if expected_main is not None:
             update_cmd.append(expected_main)
-        rc, _, err = await _run(update_cmd, cwd=self.project_root)
+        rc, _, err = await self._git(update_cmd, cwd=self.project_root)
         if rc != 0:
             # ── Main-gate unmark (best-effort cleanup) ────────────────────
             # A mark written immediately before this failed/aborted update-ref
@@ -16250,7 +16278,7 @@ class GitOps:
             # before the next advance_main invocation re-marks+consumes it.
             # This is documented and accepted ("prefer explicit cleanup").
             if self.config.main_gate_unmark_command:
-                unmark_rc, _, unmark_err = await _run(
+                unmark_rc, _, unmark_err = await self._git(
                     ['sh', '-c', self.config.main_gate_unmark_command],
                     cwd=self.project_root,
                 )
@@ -16293,7 +16321,7 @@ class GitOps:
         # read-tree syncs the index and working tree to the new HEAD.
         # Then pop the stash to restore any in-progress user work.
         if is_on_main:
-            sync_rc, _, sync_err = await _run(
+            sync_rc, _, sync_err = await self._git(
                 ['git', 'read-tree', '-u', '--reset', 'HEAD'],
                 cwd=self.project_root,
             )
@@ -16335,7 +16363,7 @@ class GitOps:
                         ),
                     )
                     if standoff.cleared:
-                        sync_rc, _, sync_err = await _run(
+                        sync_rc, _, sync_err = await self._git(
                             ['git', 'read-tree', '-u', '--reset', 'HEAD'],
                             cwd=self.project_root,
                         )
@@ -16410,7 +16438,7 @@ class GitOps:
         """
         # ── Check working tree ────────────────────────────────────────────
         is_on_main = False
-        rc, branch_out, _ = await _run(
+        rc, branch_out, _ = await self._git(
             ['git', 'symbolic-ref', '--short', 'HEAD'],
             cwd=self.project_root,
         )
@@ -16426,7 +16454,7 @@ class GitOps:
             ('target_sha', target_sha),
             ('expected_main', expected_main),
         ):
-            _v_rc, _, _v_err = await _run(
+            _v_rc, _, _v_err = await self._git(
                 ['git', 'rev-parse', '--verify', f'{_sha_val}^{{commit}}'],
                 cwd=self.project_root,
             )
@@ -16480,7 +16508,7 @@ class GitOps:
                 # a partially-applied bypass whose _run then raises is still
                 # cleared by the finally.
                 bypass_engaged = True
-                bypass_rc, _, bypass_err = await _run(
+                bypass_rc, _, bypass_err = await self._git(
                     ['sh', '-c', self.config.main_gate_bypass_command],
                     cwd=self.project_root,
                 )
@@ -16490,7 +16518,7 @@ class GitOps:
                         bypass_rc, bypass_err,
                     )
             elif self.config.main_gate_mark_command:
-                mark_rc, _, mark_err = await _run(
+                mark_rc, _, mark_err = await self._git(
                     ['sh', '-c', self.config.main_gate_mark_command],
                     cwd=self.project_root,
                 )
@@ -16501,7 +16529,7 @@ class GitOps:
                     )
 
             # ── CAS move of refs/heads/main ───────────────────────────────
-            rc, _, err = await _run(
+            rc, _, err = await self._git(
                 ['git', 'update-ref',
                  f'refs/heads/{self.config.main_branch}',
                  target_sha, expected_main],
@@ -16510,7 +16538,7 @@ class GitOps:
         finally:
             if bypass_engaged:
                 if self.config.main_gate_bypass_clear_command:
-                    clear_rc, _, clear_err = await _run(
+                    clear_rc, _, clear_err = await self._git(
                         ['sh', '-c', self.config.main_gate_bypass_clear_command],
                         cwd=self.project_root,
                     )
@@ -16542,7 +16570,7 @@ class GitOps:
             # unmark — and the durable bypass has already been cleared in the
             # finally above.
             if not bypass_engaged and self.config.main_gate_unmark_command:
-                unmark_rc, _, unmark_err = await _run(
+                unmark_rc, _, unmark_err = await self._git(
                     ['sh', '-c', self.config.main_gate_unmark_command],
                     cwd=self.project_root,
                 )
@@ -16568,7 +16596,7 @@ class GitOps:
             # uncommitted tracked changes.  The caller/runbook is expected to
             # clean up first; this is a last-resort advisory so an operator
             # under stress isn't silently burned.
-            _st_rc, _st_out, _ = await _run(
+            _st_rc, _st_out, _ = await self._git(
                 ['git', 'status', '--porcelain'],
                 cwd=self.project_root,
             )
@@ -16579,7 +16607,7 @@ class GitOps:
                     'git read-tree will silently discard tracked WIP. '
                     'Ensure project_root is clean before break-glass recovery.',
                 )
-            sync_rc, _, sync_err = await _run(
+            sync_rc, _, sync_err = await self._git(
                 ['git', 'read-tree', '-u', '--reset', 'HEAD'],
                 cwd=self.project_root,
             )
@@ -16610,7 +16638,7 @@ class GitOps:
             return 'noop'
 
         refspec = f'{self.config.main_branch}:{self.config.main_branch}'
-        rc, _, err = await _run(
+        rc, _, err = await self._git(
             ['git', 'push', self.config.remote, refspec],
             cwd=self.project_root,
         )
@@ -16659,7 +16687,7 @@ class GitOps:
         if dot_git.is_dir():
             resolved = dot_git / 'index.lock'
         else:
-            rc, git_dir, _ = await _run(
+            rc, git_dir, _ = await self._git(
                 ['git', 'rev-parse', '--absolute-git-dir'],
                 cwd=self.project_root,
             )
@@ -16882,7 +16910,7 @@ class GitOps:
         # fails loudly with a clear message rather than via the terser
         # update-ref rc=128 below (which is a belt-and-braces backstop for
         # the TOCTOU window, not the primary signal).
-        guard_rc, guard_sha, _ = await _run(
+        guard_rc, guard_sha, _ = await self._git(
             ['git', 'rev-parse', '--verify', '--quiet', MERGE_PARK_REF],
             cwd=self.project_root,
         )
@@ -16892,7 +16920,7 @@ class GitOps:
                 'refusing to overwrite (stale or contended park).'
             )
 
-        stash_rc, stash_sha, stash_err = await _run(
+        stash_rc, stash_sha, stash_err = await self._git(
             ['git', 'stash', 'create', f'merge-queue: pre-advance for {label}'],
             cwd=self.project_root,
         )
@@ -16922,7 +16950,7 @@ class GitOps:
         # backstop closing the TOCTOU window between the guard check above
         # and this update-ref (the merge worker's serialization precludes
         # this in practice, but the atomic form costs nothing).
-        update_rc, _, update_err = await _run(
+        update_rc, _, update_err = await self._git(
             ['git', 'update-ref', MERGE_PARK_REF, stash_sha, '0' * 40],
             cwd=self.project_root,
         )
@@ -16932,7 +16960,7 @@ class GitOps:
                 f'appeared concurrently: {update_err!r}'
             )
 
-        reset_rc, _, reset_err = await _run(
+        reset_rc, _, reset_err = await self._git(
             ['git', 'read-tree', '-u', '--reset', 'HEAD'],
             cwd=self.project_root,
         )
@@ -16974,7 +17002,7 @@ class GitOps:
         name = f'wip/recovery-{label}-{iso}'
 
         # Create branch pointing at the parked commit
-        await _run(
+        await self._git(
             ['git', 'branch', name, MERGE_PARK_REF],
             cwd=self.project_root,
         )
@@ -16983,7 +17011,7 @@ class GitOps:
         # already anchors it), but the leak would surface as a confusing
         # MergeParkContentionError halt on the *next* park — log loudly now
         # so the real cause is diagnosable.
-        del_rc, _, del_err = await _run(
+        del_rc, _, del_err = await self._git(
             ['git', 'update-ref', '-d', MERGE_PARK_REF], cwd=self.project_root,
         )
         if del_rc != 0:
@@ -16994,7 +17022,7 @@ class GitOps:
                 MERGE_PARK_REF, name, del_rc, del_err,
             )
         # Reset working tree to HEAD (removes conflict markers / UU state)
-        await _run(
+        await self._git(
             ['git', 'read-tree', '-u', '--reset', 'HEAD'],
             cwd=self.project_root,
         )
@@ -17018,7 +17046,7 @@ class GitOps:
         5. Return ``(True, None)`` on clean apply, or
            ``(False, recovery_branch_name)`` on conflict.
         """
-        apply_rc, _, apply_err = await _run(
+        apply_rc, _, apply_err = await self._git(
             ['git', 'stash', 'apply', MERGE_PARK_REF], cwd=self.project_root,
         )
         unmerged = await self._detect_unmerged_paths(self.project_root)
@@ -17037,7 +17065,7 @@ class GitOps:
         # applied), but the leak surfaces as a confusing spurious
         # MergeParkContentionError halt on the *next* park; log loudly now
         # so the real cause is diagnosable.
-        del_rc, _, del_err = await _run(
+        del_rc, _, del_err = await self._git(
             ['git', 'update-ref', '-d', MERGE_PARK_REF], cwd=self.project_root,
         )
         if del_rc != 0:
@@ -17056,11 +17084,11 @@ class GitOps:
         covered by this repo's root ``.gitignore`` ``.task/`` entry, so it
         never appears here without a pathspec exclusion.
         """
-        _, unstaged, _ = await _run(
+        _, unstaged, _ = await self._git(
             ['git', 'diff', '--name-only', '--', '.'],
             cwd=self.project_root,
         )
-        _, staged, _ = await _run(
+        _, staged, _ = await self._git(
             ['git', 'diff', '--name-only', '--cached', '--', '.'],
             cwd=self.project_root,
         )
@@ -17076,7 +17104,7 @@ class GitOps:
 
         Returns an empty list when the tree is clean or fully merged.
         """
-        _, porcelain, _ = await _run(
+        _, porcelain, _ = await self._git(
             ['git', 'status', '--porcelain'],
             cwd=cwd,
         )
@@ -17094,7 +17122,7 @@ class GitOps:
         self, worktree: Path,
     ) -> contextlib.AbstractAsyncContextManager[skip_worktree.ClearedSkipWorktree]:
         """orchestrator/src/orchestrator/skip_worktree.py::skip_worktree_cleared over this module's runner."""
-        return skip_worktree.skip_worktree_cleared(_run, worktree)
+        return skip_worktree.skip_worktree_cleared(self._git, worktree)
 
     async def unmerged_paths(self, cwd: Path) -> tuple[str, ...]:
         """The paths left unmerged in *cwd*'s index by a conflicted merge.
@@ -17103,7 +17131,7 @@ class GitOps:
         as in :meth:`merge_tree_conflicts`. Raises ``RuntimeError`` when git
         cannot list them.
         """
-        rc, out, err = await _run(
+        rc, out, err = await self._git(
             [
                 'git', '-c', 'core.quotePath=false',
                 'diff', '--name-only', '--diff-filter=U', '-z',
@@ -17141,14 +17169,14 @@ class GitOps:
 
         details = ['Conflicting files:\n' + '\n'.join(conflicted_paths) + '\n']
         for filepath in conflicted_paths:
-            _, diff, _ = await _run(['git', 'diff', '--', filepath], cwd=cwd)
+            _, diff, _ = await self._git(['git', 'diff', '--', filepath], cwd=cwd)
             details.append(f'--- {filepath} ---\n{diff[:2000]}')
 
         return '\n'.join(details)
 
     async def abort_merge(self, cwd: Path) -> None:
         """Abort an in-progress merge."""
-        await rebase_recovery.guarded_abort('merge', cwd, _run)
+        await rebase_recovery.guarded_abort('merge', cwd, self._git)
         logger.info('Merge aborted')
 
     async def rename_worktree(
@@ -17182,7 +17210,7 @@ class GitOps:
 
         await self._move_registered_worktree(old_path, new_path)
 
-        rc, _, err = await _run(
+        rc, _, err = await self._git(
             ['git', 'branch', '-m', full_old, full_new],
             cwd=self.project_root,
         )
@@ -17190,7 +17218,7 @@ class GitOps:
             # Best-effort rollback of the worktree move so the caller can
             # retry. The directory rename is the half that actually
             # surfaces conflicts; the branch rename rarely fails alone.
-            await _run(
+            await self._git(
                 ['git', 'worktree', 'move', str(new_path), str(old_path)],
                 cwd=self.project_root,
             )
@@ -17318,7 +17346,7 @@ class GitOps:
         full_branch = f'{self.config.branch_prefix}{branch}'
 
         # Remove worktree
-        rc, _, err = await _run(
+        rc, _, err = await self._git(
             ['git', 'worktree', 'remove', str(worktree), '--force'],
             cwd=self.project_root,
         )
@@ -17405,7 +17433,7 @@ class GitOps:
         full_branch = f'{self.config.branch_prefix}{branch}'
         try:
             # Commits beyond main.  A missing branch makes rev-list fail → True.
-            rc, out, _ = await _run(
+            rc, out, _ = await self._git(
                 ['git', 'rev-list', '--count',
                  f'{self.config.main_branch}..{full_branch}'],
                 cwd=self.project_root,
@@ -17415,7 +17443,7 @@ class GitOps:
             if int(out.strip()) > 0:
                 return True
             # No commits beyond main — check for uncommitted WIP in the tree.
-            rc, status_out, _ = await _run(
+            rc, status_out, _ = await self._git(
                 ['git', 'status', '--porcelain'],
                 cwd=worktree,
             )
@@ -17514,7 +17542,7 @@ class GitOps:
 
     async def _worktree_checkouts(self) -> dict[Path, str | None]:
         """Every registered worktree's resolved path, mapped to its checked-out ref (None when detached); raises when git cannot list them."""
-        rc, out, err = await _run(
+        rc, out, err = await self._git(
             ['git', 'worktree', 'list', '--porcelain'], cwd=self.project_root,
         )
         if rc != 0:
@@ -17531,7 +17559,7 @@ class GitOps:
 
     async def _move_registered_worktree(self, old_path: Path, new_path: Path) -> None:
         new_path.parent.mkdir(parents=True, exist_ok=True)
-        rc, _, err = await _run(
+        rc, _, err = await self._git(
             ['git', 'worktree', 'move', str(old_path), str(new_path)],
             cwd=self.project_root,
         )
@@ -17556,7 +17584,7 @@ class GitOps:
         if not rename_branch or await self.resolve_branch_sha(full_old) is None:
             await move()
             return None
-        rc, _, err = await _run(['git', 'branch', '-m', full_old, full_new], cwd=self.project_root)
+        rc, _, err = await self._git(['git', 'branch', '-m', full_old, full_new], cwd=self.project_root)
         if rc != 0:
             raise RuntimeError(f'git branch -m {full_old} -> {full_new} failed (rc={rc}): {err}')
         try:
@@ -17570,7 +17598,7 @@ class GitOps:
 
     async def _rename_branch_back(self, parked: str, original: str) -> bool:
         """Rename *parked* back to *original*; False, logging the work as STRANDED on *parked*, when git refuses."""
-        rc, _, err = await _run(['git', 'branch', '-m', parked, original], cwd=self.project_root)
+        rc, _, err = await self._git(['git', 'branch', '-m', parked, original], cwd=self.project_root)
         if rc != 0:
             logger.error(
                 'quarantine_worktree: move failed and the branch rename-back '
@@ -17616,7 +17644,7 @@ class GitOps:
         gitfile = worktree / '.git'
         if not gitfile.is_file():
             return None
-        rc, common_dir, err = await _run(
+        rc, common_dir, err = await self._git(
             ['git', 'rev-parse', '--path-format=absolute', '--git-common-dir'],
             cwd=self.project_root,
         )
@@ -17697,7 +17725,7 @@ class GitOps:
         """Free any lane checkout of ``task/<branch_name>``, then rename it."""
         await self._free_lane_checkout(branch_name)
         prefix = self.config.branch_prefix
-        rc, _, err = await _run(
+        rc, _, err = await self._git(
             ['git', 'branch', '-m', f'{prefix}{branch_name}', f'{prefix}{parked_name}'],
             cwd=self.project_root,
         )
@@ -17712,7 +17740,7 @@ class GitOps:
         """Re-key *full_old*'s stack-base and rebase-drop records to *full_new*,
         its new name, so a branch re-cut under the old name starts with none."""
         await self._stack_ledger().move_branch(full_old, full_new)
-        await RebaseDropLedger(self.project_root, _run).move_branch(full_old, full_new)
+        await RebaseDropLedger(self.project_root, self._git).move_branch(full_old, full_new)
 
     async def _free_lane_checkout(self, branch_name: str) -> None:
         """Commit WIP on and detach the lane holding ``task/<branch_name>``.
@@ -17862,7 +17890,7 @@ class GitOps:
             self.project_root / '.git', self.worktree_base, context,
         )
         try:
-            rc, _, err = await _run(
+            rc, _, err = await self._git(
                 ['git', 'worktree', 'prune'], cwd=self.project_root,
             )
             if rc != 0:

@@ -4038,7 +4038,7 @@ class TestAssertNoConflictMarkers:
         sha = sha.strip()
 
         with pytest.raises(RuntimeError) as excinfo:
-            await _assert_no_conflict_markers(sha, git_repo, 'test')
+            await _assert_no_conflict_markers(_run, sha, git_repo, 'test')
 
         msg = str(excinfo.value)
         assert conflicted_path in msg
@@ -4061,7 +4061,7 @@ class TestAssertNoConflictMarkers:
         _, sha, _ = await _run(['git', 'rev-parse', 'HEAD'], cwd=git_repo)
         sha = sha.strip()
 
-        await _assert_no_conflict_markers(sha, git_repo, 'test')  # must not raise
+        await _assert_no_conflict_markers(_run, sha, git_repo, 'test')  # must not raise
 
     async def test_does_not_raise_on_bare_equals_separator(self, git_repo: Path):
         """A bare column-0 '=======' line (e.g. a reStructuredText/Markdown
@@ -4075,7 +4075,7 @@ class TestAssertNoConflictMarkers:
         _, sha, _ = await _run(['git', 'rev-parse', 'HEAD'], cwd=git_repo)
         sha = sha.strip()
 
-        await _assert_no_conflict_markers(sha, git_repo, 'test')  # must not raise
+        await _assert_no_conflict_markers(_run, sha, git_repo, 'test')  # must not raise
 
     async def test_does_not_raise_on_indented_marker_like_text(self, git_repo: Path):
         """Marker-like text that is NOT anchored at column 0 (e.g. a string
@@ -4090,7 +4090,7 @@ class TestAssertNoConflictMarkers:
         _, sha, _ = await _run(['git', 'rev-parse', 'HEAD'], cwd=git_repo)
         sha = sha.strip()
 
-        await _assert_no_conflict_markers(sha, git_repo, 'test')  # must not raise
+        await _assert_no_conflict_markers(_run, sha, git_repo, 'test')  # must not raise
 
 
 @pytest.mark.asyncio
