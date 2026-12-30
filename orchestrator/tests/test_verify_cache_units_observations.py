@@ -652,6 +652,36 @@ class TestPaths:
 
         assert R.UNRESOLVED_PATH in observed.reasons
 
+    def test_a_dotdot_path_behind_a_missing_directory_is_the_absence_it_was(self, scene: _Scene) -> None:
+        observed = _observe(scene, _trace(_absent(f'{scene.root}/gone/../x')))
+
+        _recordable(observed)
+        assert observed.observations == (Observation(K.ABSENT, 'gone/../x', observations.ABSENCE),)
+
+    def test_a_missing_directory_of_the_kernels_before_a_dotdot_is_an_absence(self, scene: _Scene) -> None:
+        given = '/proc/sys/df-missing/..'
+
+        observed = _observe(scene, _trace(_absent(given)))
+
+        _recordable(observed)
+        assert _stored(observed) == [(K.ABSENT, given)]
+
+    def test_a_dotdot_path_behind_a_missing_directory_is_classified_where_its_walk_stopped(self, scene: _Scene) -> None:
+        observed = _observe(scene, _trace(_absent(f'{scene.git_store}/gone/../x')))
+
+        assert observed.reasons == {R.LIVE}
+        assert [item.cause for item in observed.live] == [observations.LiveCause.GIT_STORE]
+
+    def test_a_directory_missing_from_one_changed_since_the_start_leaves_a_dotdot_path_unresolved(
+        self, scene: _Scene,
+    ) -> None:
+        started = os.stat(scene.root).st_ctime_ns
+
+        observed = _observe(scene, _trace(_absent(f'{scene.root}/gone/../x')), started_ns=started)
+
+        assert observed.reasons == {R.UNRESOLVED_PATH}
+        assert observed.observations == ()
+
     def test_a_second_root_maps_to_the_same_relative_path_as_the_root(self, scene: _Scene, tmp_path: Path) -> None:
         canon = tmp_path / 'canon'
         canon.symlink_to(scene.root)

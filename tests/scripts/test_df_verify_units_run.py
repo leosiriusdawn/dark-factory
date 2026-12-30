@@ -788,15 +788,20 @@ READS = 'scripts/reads.sh'
 
 
 class TestSessionsOnOnePrivateStore:
-    def _session_running_reads(
-        self, scene: Scene, on: Sequence[str] = (),
+    def _session_running(
+        self, scene: Scene, unit: str, *argv: str, on: Sequence[str] = (),
     ) -> tuple[dict[str, str], subprocess.CompletedProcess[str]]:
         session = scene.session(on=on)
-        ran = scene.call(_run_arguments(READS, 'sh', READS), session)
+        ran = scene.call(_run_arguments(unit, *argv), session)
         assert ran.returncode == 0, ran.stderr
         closed = scene.call(['close'], session)
         assert closed.returncode == 0, closed.stderr
         return session, closed
+
+    def _session_running_reads(
+        self, scene: Scene, on: Sequence[str] = (),
+    ) -> tuple[dict[str, str], subprocess.CompletedProcess[str]]:
+        return self._session_running(scene, READS, 'sh', READS, on=on)
 
     def test_close_reports_admits_then_would_replay_then_replays_then_runs_what_no_longer_holds(
         self, scene: Scene,
@@ -831,6 +836,19 @@ class TestSessionsOnOnePrivateStore:
         assert (unit.decision, unit.reason) == (docs.TestUnitDecision.RUN, docs.DecisionReason.NOT_HELD), unit
         assert _entries(fourth, READS) and _replayed(fourth, READS) == []
         assert _unit_block(closed.stdout, READS)[0].startswith(f'{READS} run not_held, passed, cpu '), closed.stdout
+
+    def test_a_unit_that_reads_the_kernels_moving_files_is_recorded_and_replays(self, scene: Scene) -> None:
+        """What every test that loads hwloc reads: how fast the processors run, how much memory is
+        free, and a '..' behind a directory /proc or /sys does not have."""
+        unit = 'scripts/kernel_files.sh'
+        reads = 'cat /proc/cpuinfo /proc/meminfo > /dev/null; test -e /proc/sys/df-missing/.. || true'
+
+        first, _ = self._session_running(scene, unit, 'sh', '-c', reads)
+        assert [run.test_unit for run in _report(first).recordings] == [unit], _unit_report(first, unit)
+
+        second, _ = self._session_running(scene, unit, 'sh', '-c', reads, on=['infra'])
+        assert len(_replayed(second, unit)) == 1 and _entries(second, unit) == [], _unit_report(second, unit)
+        assert _unit_report(second, unit).ended is docs.TestUnitEnding.REPLAYED
 
     def test_a_replay_voided_by_a_shared_path_is_evicted_from_the_private_store(self, scene: Scene) -> None:
         unit = 'scripts/shared.sh'
