@@ -664,6 +664,74 @@ class TestMemberGates:
         with pytest.raises(asyncio.CancelledError):
             await waiter
 
+    @pytest.mark.defect('followup:11735:retired-gate-waiters')
+    async def test_a_host_admitted_again_grants_the_turn_still_queued_from_before_it_retired(
+        self, tmp_path,
+    ):
+        config = _config(tmp_path)
+        laptop, off = _runner_config('laptop'), _runner_config('laptop', enabled=False)
+        quarantine = {'laptop'}
+        pool = _pool(members=[laptop], quarantine=quarantine)
+        release = asyncio.Event()
+
+        async def wait_turn() -> None:
+            async with pool.gate('laptop').admit(
+                _wait_request('7'), lambda: pool.policy('laptop', config),
+            ):
+                await release.wait()
+
+        waiter = asyncio.create_task(wait_turn())
+        await settle(
+            lambda: pool.gate('laptop').snapshot().depth == 1, label='7 queues on the benched laptop',
+        )
+
+        pool.apply_host_plan(_plan([laptop], [off]))
+        pool.apply_host_plan(_plan([off], [laptop]))
+        quarantine.discard('laptop')
+        pool.note_readmitted('laptop', config)
+
+        readmitted = pool.gate('laptop').snapshot()
+        assert [h.request.task_id for h in readmitted.holders] == ['7']
+        assert readmitted.depth == 0
+        release.set()
+        await waiter
+
+    @pytest.mark.parametrize(
+        ('quarantine', 'waiting', 'granted'),
+        [
+            pytest.param({'laptop'}, 1, 0, id='waiting'),
+            pytest.param(set(), 0, 1, id='granted-but-not-yet-holding'),
+        ],
+    )
+    async def test_a_retired_hosts_gate_goes_with_its_last_attempt(
+        self, tmp_path, quarantine: set[str], waiting: int, granted: int,
+    ):
+        config = _config(tmp_path)
+        laptop = _runner_config('laptop')
+        pool = _pool(members=[laptop], quarantine=quarantine)
+        gate = pool.gate('laptop')
+
+        async def take_turn() -> None:
+            async with gate.admit(_wait_request('7'), lambda: pool.policy('laptop', config)):
+                await asyncio.Event().wait()
+
+        def attempts() -> tuple[int, int]:
+            seen = gate.snapshot()
+            return seen.depth, len(seen.holders)
+
+        attempt = asyncio.create_task(take_turn())
+        await settle(lambda: attempts() == (waiting, granted), label='7 is on the laptop gate')
+        assert pool.holders() == {}
+
+        pool.apply_host_plan(_plan([laptop], []))
+        assert pool.gate('laptop') is gate
+
+        attempt.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await attempt
+        with pytest.raises(ValueError, match='laptop'):
+            pool.gate('laptop')
+
 
 # ---------------------------------------------------------------------------
 # The harness's construction seams: which hosts, and a per-turn runner builder
