@@ -25,6 +25,7 @@ from df_access_classes import TrackedTree
 
 from orchestrator.verify_cache.units import collector, journal, observations, parts, tagged_fields
 from orchestrator.verify_cache.units import documents as docs
+from orchestrator.verify_cache.units import session as session_report
 
 R = docs.NotRecordedReason
 NOW = datetime(2026, 12, 25, 19, 0, tzinfo=UTC)
@@ -465,6 +466,40 @@ class TestServe:
         served = collector.Collector(scene.session_dir, _seams(scene, now=lambda: NOW + timedelta(hours=25))).serve()
 
         assert served is collector.Served.ABANDONED
+
+    @pytest.mark.defect('followup:12929:65dd1f52e0496e2c')
+    def test_told_to_stop_in_the_middle_of_a_sweep_it_lets_go_and_stop_collects_every_unit_left(
+        self, scene: _Scene,
+    ) -> None:
+        units = ('u-000001', 'u-000002', 'u-000003')
+        for index, unit_dir in enumerate(units):
+            _ended_unit(scene, unit_dir, test_unit=f'scripts/{unit_dir}.sh', policy_key=f'policy-{index}')
+
+        def checkout_of(session_dir: Path, policy_key: str) -> collector.Checkout:
+            (session_dir / journal.COLLECTOR_STOP).touch()
+            return scene.checkout
+
+        seams = _seams(scene, checkout_of=checkout_of)
+
+        served = collector.Collector(scene.session_dir, seams).serve()
+
+        assert served is collector.Served.STOPPED
+        assert _collected_dirs(scene) == [units[0]]
+        assert not journal.collector_running(scene.session_dir)
+
+        stopped = collector.stop(scene.session_dir, seams.clock(), seams)
+
+        assert stopped == collector.Drained()
+        report = session_report.build_report(scene.session_dir, _report_seams(scene))
+        assert report.complete
+        assert sorted(run.test_unit for run in report.recordings) == [f'scripts/{unit_dir}.sh' for unit_dir in units]
+
+
+def _report_seams(scene: _Scene) -> session_report.Seams:
+    asker = observations.Asker(object_format='sha1')
+    roots = scene.checkout.roots
+    return session_report.Seams(ask=lambda session_dir, policy_key: lambda kind, stored: asker.ask(
+        kind, roots.asked(stored), roots))
 
 
 class TestDrain:
