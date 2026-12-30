@@ -185,6 +185,58 @@ class TestRecordGreens:
         assert str(db_path) in outcome.reason
 
 
+class TestALegRestingOnTestUnitReplays:
+    """R7: a leg whose test-unit session replayed a unit or left a program out did not run all its
+    tests, so neither its module green nor the tree's is recorded (A8.8 row 30)."""
+
+    @staticmethod
+    def _resting_test_leg() -> tuple[ReplayPlan, CacheRecord]:
+        replay, ran, legs = _all_admitted()
+        resting = (LegRun(legs[0].unit_id, clean_leg(Leg.TEST, rests_on_test_unit_replays=True)), legs[1])
+        _units, record = replay.settle(ran, resting)
+        return replay, record
+
+    @pytest.mark.asyncio
+    async def test_its_module_green_is_refused_and_the_other_legs_admitted(self, registry):
+        replay, record = self._resting_test_leg()
+
+        outcome = await record_greens(registry, record, flake_suppressed=False, evidence=_evidence())
+
+        assert replay.tree.key is not None
+        assert set(await recorded_entries(registry, replay.tree.key, *_keys_of(replay))) == {'module:alpha:lint'}
+        assert 'module:alpha:test: rests on test-unit replays' in outcome.reason
+
+    @pytest.mark.asyncio
+    async def test_the_tree_is_refused_naming_the_leg_though_the_verdict_passed(self, registry):
+        _replay, record = self._resting_test_leg()
+
+        outcome = await record_greens(registry, record, flake_suppressed=False, evidence=_evidence(passed=True))
+
+        assert not outcome.tree.admitted
+        assert outcome.tree.reason == 'units rest on test-unit replays: module:alpha:test'
+
+    @pytest.mark.asyncio
+    async def test_legs_that_rest_on_no_replay_record_as_before(self, registry):
+        replay, ran, legs = _all_admitted()
+        _units, record = replay.settle(ran, legs)
+
+        outcome = await record_greens(registry, record, flake_suppressed=False, evidence=_evidence())
+
+        assert replay.tree.key is not None
+        recorded = await recorded_entries(registry, replay.tree.key, *_keys_of(replay))
+        assert set(recorded) == {'tree', 'module:alpha:test', 'module:alpha:lint'}
+        assert outcome.tree.admitted
+
+    def test_a_runner_reports_the_leg_refused(self):
+        _replay, record = self._resting_test_leg()
+
+        units = _reported(report_of(record, flake_suppressed=False))
+
+        assert units['module:alpha:test'].admission == Admission(False, 'rests on test-unit replays')
+        lint = units['module:alpha:lint'].admission
+        assert lint is not None and lint.admitted
+
+
 def _test_units(count: int, outcome: UnitOutcome) -> list[tuple[UnitKey, RecordedUnit]]:
     """*count* TEST units settled *outcome* with no leg, each with its key, citing a never-recorded green."""
     units = []

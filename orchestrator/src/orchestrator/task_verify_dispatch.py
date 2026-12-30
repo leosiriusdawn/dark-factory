@@ -27,6 +27,7 @@ from typing import (
     Final,
     Literal,
     Protocol,
+    TypedDict,
     assert_never,
     get_args,
     runtime_checkable,
@@ -72,7 +73,8 @@ _SIDECAR_STAMP_FMT = '%Y%m%dT%H%M%S_%fZ'
 
 
 class TaskVerifyPort(Protocol):
-    """The workflow's task-verify call shape, which ``run_scoped_verification`` satisfies."""
+    """The workflow's task-verify call shape, which ``run_scoped_verification`` satisfies;
+    *retry* marks a re-run of a red attempt's tree (A8.8 row 10)."""
 
     async def __call__(
         self,
@@ -87,7 +89,14 @@ class TaskVerifyPort(Protocol):
         force_workspace: bool = False,
         role: Literal['task'] = 'task',
         event_store: EventStore | None = None,
+        retry: bool = False,
     ) -> VerifyResult: ...
+
+
+class RetryKeyword(TypedDict, total=False):
+    """A task-verify port's ``retry`` keyword, passed only to a re-run, so a port without it still works."""
+
+    retry: bool
 
 
 class LocalVerifyPort(TaskVerifyPort, Protocol):
@@ -112,6 +121,7 @@ class LocalVerifyPort(TaskVerifyPort, Protocol):
         verify_cache: CacheAccess | None = None,
         dispatch_reason: str | None = None,
         task_selector: TaskSelectorInput | None = None,
+        retry: bool = False,
     ) -> VerifyResult: ...
 
 
@@ -341,6 +351,7 @@ class _VerifyCall:
     event_store: EventStore | None
     verify_cache: CacheAccess | None
     task_selector: TaskSelectorInput | None
+    retry: bool = False
 
     async def run(
         self, port: LocalVerifyPort, *,
@@ -360,12 +371,15 @@ class _VerifyCall:
         self, port: LocalVerifyPort, admission_plan: AdmissionPlan, verify_cache: CacheAccess | None,
         dispatch_reason: DispatchReason | None,
     ) -> VerifyResult:
-        """Hand *port* *dispatch_reason* only when given (the ``local`` policy passes none), and likewise the selector input."""
+        """Hand *port* *dispatch_reason* only when given (the ``local`` policy passes none), and likewise the
+        selector input and a retry."""
         reason: dict[str, Any] = {}
         if dispatch_reason is not None:
             reason['dispatch_reason'] = dispatch_reason
         if self.task_selector is not None:
             reason['task_selector'] = self.task_selector
+        if self.retry:
+            reason['retry'] = True
         result = await port(
             self.worktree, self.config, self.module_configs,
             task_files=self.task_files,
@@ -632,11 +646,12 @@ class TaskVerifyDispatcher(DispatchRecords):
         force_workspace: bool = False,
         role: Literal['task'] = 'task',
         event_store: EventStore | None = None,
+        retry: bool = False,
     ) -> VerifyResult:
         call = _VerifyCall(
             worktree, config, module_configs, task_files, attempt_id, task_id,
             archive_root, force_workspace, role, event_store, self._verify_cache,
-            await selector_input_for(self._task_selector, config, task_files),
+            await selector_input_for(self._task_selector, config, task_files), retry,
         )
         policy = self._policy_of(config)
         if policy.host_policy == 'local':

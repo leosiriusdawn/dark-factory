@@ -893,3 +893,27 @@ def test_an_infra_unit_in_a_retry_session_is_reported_run_for_retry(scene: Scene
     assert (unit.decision, unit.reason) == (docs.TestUnitDecision.RUN, docs.DecisionReason.RETRY), unit
     line = _unit_block(closed.stdout, READS)[0]
     assert line.startswith(f'{READS} run retry, '), line
+
+
+def test_a_unit_of_a_class_the_session_does_not_list_runs_untraced_and_is_not_recorded(scene: Scene) -> None:
+    session = scene.session()
+    session_file = _session_dir(session) / journal.SESSION_FILE
+    only_rust = {docs.TestUnitClass.RUST: docs.ClassState.LOG}
+    session_file.write_text(docs.dump_session(replace(docs.load_session(session_file.read_bytes()), classes=only_rust)))
+
+    infra = scene.call(_run_arguments(READS, 'sh', READS), session)
+    rust = scene.call(_run_arguments(RUST_UNIT, 'sh', READS, unit_class='rust'), session)
+    closed = scene.call(['close'], session)
+
+    assert (infra.returncode, rust.returncode, closed.returncode) == (0, 0, 0), (infra.stderr, rust.stderr, closed.stderr)
+    assert _entered(session, READS).untraced_reason is journal.UntracedReason.CLASS_OFF
+    assert _entered(session, RUST_UNIT).untraced_reason is None
+    with pytest.raises(OSError):
+        decide.read_decision(_session_dir(session), READS, lambda _recording_id: None)
+    unit = _unit_report(session, READS)
+    assert (unit.decision, unit.reason) == (docs.TestUnitDecision.RUN, docs.DecisionReason.CLASS_OFF), unit
+    assert _collected(session)[READS].reasons == {R.CLASS_OFF}
+    report = _report(session)
+    assert report.not_recorded.get(R.CLASS_OFF) == 1, report.not_recorded
+    assert READS not in {run.test_unit for run in report.recordings}
+    assert _stored(scene, READS) == ()

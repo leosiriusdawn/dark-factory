@@ -101,7 +101,14 @@ from orchestrator.steward_session_mode import StewardSessionMode
 from orchestrator.task_selector_config import TaskTestSelectorConfig
 from orchestrator.verify_admission_gate import AdmissionOrder
 from orchestrator.verify_budget import derive_registry_lane_timing
-from orchestrator.verify_cache.modes import CacheMode, VerifyRole, forced_off, most_conservative
+from orchestrator.verify_cache.modes import (
+    CacheMode,
+    TestUnitClass,
+    TestUnitSwitch,
+    VerifyRole,
+    forced_off,
+    most_conservative,
+)
 from orchestrator.verify_cancel import check_watchdog_heartbeat_timeout
 from orchestrator.verify_host_battery_config import VerifyHostBatteryConfig
 from orchestrator.verify_host_roster_file import RosterFileError, load_roster, roster_file_path
@@ -1635,6 +1642,57 @@ class VerifyCacheConfig(BaseModel):
     remote_task_mode: CacheMode = CacheMode.OFF
     remote_merge_mode: CacheMode = CacheMode.OFF
     remote_candidates_per_unit: int = Field(default=16, ge=1)
+    units_rust: TestUnitSwitch = Field(
+        default=TestUnitSwitch.OFF,
+        description=(
+            'Whether Rust test units may use the test-unit cache (plans/verify-result-cache-prd-a8-recorded-runs.md '
+            'A8.6): auto lets the registry\'s class state decide, off forbids it. Read at each dispatch.'
+        ),
+    )
+    units_infra: TestUnitSwitch = Field(
+        default=TestUnitSwitch.OFF,
+        description='As units_rust, for infra script units. Read at each dispatch.',
+    )
+    units_gui: TestUnitSwitch = Field(
+        default=TestUnitSwitch.OFF,
+        description='As units_rust, for GUI test units. Read at each dispatch.',
+    )
+    units_spot_check_share: float = Field(
+        default=0.02,
+        ge=0,
+        le=1,
+        description=(
+            'The probability with which each Rust program, and each infra or GUI unit, is drawn in every verify '
+            'before anything is decided about it; what is drawn is built and run (A8.6 The spot check). '
+            'Read at each dispatch.'
+        ),
+    )
+    units_offline_recording: tuple[TestUnitClass, ...] = Field(
+        default=(),
+        description='The classes the offline lane records on the landed head (A8.5). Read at each dispatch.',
+    )
+
+    @field_validator(
+        'task_mode', 'merge_mode', 'remote_task_mode', 'remote_merge_mode', 'units_rust', 'units_infra', 'units_gui',
+        mode='before',
+    )
+    @classmethod
+    def _yaml_bare_words(cls, raw: object) -> object:
+        # YAML 1.1 reads a bare off/on as a boolean.
+        if raw is False:
+            return CacheMode.OFF.value
+        if raw is True:
+            return CacheMode.ON.value
+        return raw
+
+    def allowed_test_unit_classes(self) -> frozenset[TestUnitClass]:
+        """The classes whose switch is auto; a class not allowed is never traced, recorded or replayed."""
+        switches = {
+            TestUnitClass.RUST: self.units_rust,
+            TestUnitClass.INFRA: self.units_infra,
+            TestUnitClass.GUI: self.units_gui,
+        }
+        return frozenset(unit_class for unit_class, switch in switches.items() if switch is TestUnitSwitch.AUTO)
 
     def mode_for(self, role: VerifyRole) -> CacheMode:
         """*role*'s mode; the cache has no background role, so that is always OFF.

@@ -6121,13 +6121,7 @@ class TestMergeVerifyTimeoutLoopBreaker:
         async def counting_timeout_verify(*args, **kwargs):
             nonlocal verify_call_count
             verify_call_count += 1
-            result = AsyncMock()
-            result.test_output = ''
-            result.passed = False
-            result.summary = 'Verification timed out'
-            result.timed_out = True
-            result.failure_report = lambda: ''
-            return result
+            return times_out().result
 
         try:
             with patch(

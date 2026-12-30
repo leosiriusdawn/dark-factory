@@ -97,6 +97,13 @@ async def test_an_infra_transient_red_gets_one_full_retry_with_attempt_0s_env(tm
         assert 'retry_subset_sizes' not in row['data']
 
 
+async def test_the_retry_is_dispatched_as_a_retry_verify_and_attempt_0_is_not(tmp_path: Path) -> None:
+    """A unit that fails and then passes on a retry verify is never recorded (task 15449, A8.8 row 10)."""
+    _, host, _ = await _merge_on_flaky_host(tmp_path)
+
+    assert [spec.retry for spec in host.specs] == [False, True]
+
+
 async def test_the_retry_is_charged_to_the_max_enospc_budget(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:

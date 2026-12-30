@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import os
 import resource
-from collections.abc import Mapping
+from collections.abc import Collection, Mapping
 from types import MappingProxyType
 from typing import Final
 
@@ -29,10 +29,16 @@ _LIMITS: Final = MappingProxyType({
 })
 
 
-def process_start_now(policy: Policy, environ: Mapping[str, str]) -> ProcessStart:
-    """This process's start: *environ* without the session's variables, with the policy's removed
-    variables removed and its fixed ones set, and this process's processor count, affinity and limits."""
-    env = {name: value for name, value in environ.items() if not name.startswith(SESSION_VARIABLE_PREFIX)}
+def process_start_now(
+    policy: Policy, environ: Mapping[str, str], *, dispatcher_variables: Collection[str] = (),
+) -> ProcessStart:
+    """This process's start: *environ* without the session's variables and *dispatcher_variables*,
+    with the policy's removed variables removed and its fixed ones set, and this process's processor
+    count, affinity and limits."""
+    env = {
+        name: value for name, value in environ.items()
+        if not name.startswith(SESSION_VARIABLE_PREFIX) and name not in dispatcher_variables
+    }
     for removed in policy.remove:
         env.pop(removed.name, None)
     env.update((fixed.name, fixed.value) for fixed in policy.fix)

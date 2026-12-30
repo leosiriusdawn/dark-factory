@@ -36,6 +36,7 @@ from _verify_cache_fixtures import (
     cache_module,
     put_pytest_on_path,
 )
+from _verify_cache_units_sessions import DEPLOYED, RUST, report, shared_path
 from shared.junit_cases import CaseOutcome, CaseTimingTable, JunitCase
 from shared.testing_virtual_clock import virtual_clock_test
 
@@ -45,6 +46,7 @@ from orchestrator.drift_conclusion import DriftLeg, DriftOutcome
 from orchestrator.env_probe_seam import EnvProbeSeam
 from orchestrator.event_store import EventStore, EventType
 from orchestrator.host_disk import HostDiskReading
+from orchestrator.known_red_wire import CoveredCheck, WireCover
 from orchestrator.leg_timings import JunitReportRef, LegCaseTimings
 from orchestrator.merge_lane.gates import PostMergePyrightResult
 from orchestrator.narrow_gate_class import GateClassification, MergeGateResolution
@@ -52,8 +54,23 @@ from orchestrator.narrow_gate_plan import NarrowGateDecision
 from orchestrator.narrow_gate_wire import NarrowGateWire
 from orchestrator.verify import VerifyResult, run_scoped_verification
 from orchestrator.verify_cache.registry import registry_db_path
+from orchestrator.verify_cache.units.verify_record import (
+    LegSession,
+    NoVerdict,
+    OffReason,
+    SessionUse,
+    TestUnitsRecord,
+    UnreportedReason,
+)
 from orchestrator.verify_cmd import parse_config_command
-from orchestrator.verify_evidence import UnitOutcome
+from orchestrator.verify_evidence import (
+    Leg,
+    UnitOutcome,
+    UnitTier,
+    VerifyUnit,
+    module_leg_name,
+    verify_event_fields,
+)
 from orchestrator.verify_plan import PlannedRun, ScopeKind, VerifyPlan
 from orchestrator.verify_runner import (
     CANCEL_PROBE_INTERVAL_SECS,
@@ -404,6 +421,15 @@ class TestMergeVerifySpec:
         restored = MergeVerifySpec.from_dict(legacy)
         assert restored.scope_cargo is None
         assert restored.merge_config_only_full_gate_globs is None
+
+    def test_a_retry_spec_round_trips_and_a_first_attempts_carries_no_retry_key(self):
+        """A retry verify re-runs the same tree after a red attempt (task 15449, A8.8 row 10)."""
+        retried = dataclasses.replace(self._make_spec(), retry=True)
+
+        assert MergeVerifySpec.from_dict(retried.to_dict()).retry is True
+        assert spec_from_json(spec_to_json(retried)) == retried
+        assert 'retry' not in self._make_spec().to_dict()
+        assert MergeVerifySpec.from_dict(self._make_spec().to_dict()).retry is False
 
     def test_empty_globs_round_trip_as_carried(self):
         """() is a carried value that replaces the host's globs, never None."""
@@ -1456,6 +1482,28 @@ class TestLocalRunnerBundle:
 
         assert result.incomplete_causes == expected_causes
 
+    @pytest.mark.defect('review:15449:ca3c104be53c')
+    @pytest.mark.parametrize('timed_out', [False, True], ids=['findings', 'timeout'])
+    async def test_a_broken_unscoped_gate_keeps_the_scoped_runs_test_unit_record(self, timed_out):
+        record = TestUnitsRecord.of(DEPLOYED, [LegSession.off('src/a', Leg.TEST, OffReason.NO_CLASS_ALLOWED)])
+        gate = MagicMock(
+            broken=True,
+            timed_out=timed_out,
+            timed_out_subprojects=['src/a'] if timed_out else [],
+            failing_subprojects=['src/a'],
+            detail='' if timed_out else 'type error line 10',
+        )
+        runner = _make_local_runner(
+            run_scoped=AsyncMock(return_value=dataclasses.replace(_make_pass_result(), test_units=record)),
+            run_unscoped=AsyncMock(return_value=gate),
+        )
+
+        result = await runner.run_merge_verify('abc123', _make_spec())
+
+        assert result.passed is False
+        assert result.test_units is record
+        assert verify_event_fields(result)['test_unit'] == record.event_fields()
+
     async def test_scoped_called_with_correct_kwargs(self):
         run_scoped = AsyncMock(return_value=_make_pass_result())
         run_unscoped = AsyncMock(return_value=MagicMock(broken=False))
@@ -1500,6 +1548,18 @@ class TestLocalRunnerBundle:
 
         assert run_scoped.await_args is not None
         assert run_scoped.await_args.kwargs['task_files'] == ()
+
+    async def test_a_retry_spec_hands_run_scoped_retry_and_a_first_attempts_no_retry_keyword(self):
+        """The spec is a LocalRunner's one per-dispatch channel, so it says a verify is a retry (task 15449)."""
+        run_scoped = AsyncMock(return_value=_make_pass_result())
+        runner = _make_local_runner(run_scoped=run_scoped)
+
+        await runner.run_merge_verify('abc123', dataclasses.replace(_make_spec(), retry=True))
+        await runner.run_merge_verify('abc123', _make_spec())
+
+        retried, first = (awaited.kwargs for awaited in run_scoped.await_args_list)
+        assert retried['retry'] is True
+        assert 'retry' not in first
 
     async def test_an_archive_subdirectory_reaches_run_scoped_with_its_archive_and_reason(self, tmp_path):
         """A drift leg's LocalRunner hands run_scoped where to archive and why it ran (task 8927)."""
@@ -1574,6 +1634,71 @@ class TestLocalRunnerHandsTheUnscopedGateWhatRan:
 
         (options,) = calls
         assert options['executed'] is suppressed
+
+
+_VOID_SESSION = LegSession(
+    'beta', Leg.TEST, SessionUse.VOID, None, report(divergences=(shared_path('beta@debug$tests::adds'),)),
+    False, False, False, frozenset({RUST}),
+)
+_UNREPORTED_SESSION = LegSession(
+    'beta', Leg.TEST, SessionUse.UNREPORTED, UnreportedReason.INCOMPLETE_REPORT, None,
+    False, False, False, frozenset({RUST}),
+)
+
+
+@pytest.mark.asyncio
+class TestARedWhoseSessionsAPassCouldNotRestOnStaysRed:
+    """A8.4 R1: the scoped verify settled its sessions while it was red, so the runner must not turn
+    that red into a pass R1 would have refused."""
+
+    _TEST_ID = 'tests/test_t.py::test_t'
+    _COVER = WireCover(
+        root_sha='b' * 40, checks=(CoveredCheck(module='alpha', test_id=_TEST_ID, file='alpha/tests/test_t.py'),),
+    )
+
+    @classmethod
+    def _red(cls, record: TestUnitsRecord) -> VerifyResult:
+        """A red only on the one test the known-red cover lists."""
+        return _make_fail_result(
+            test_output=f'FAILED {cls._TEST_ID} - AssertionError\n', category='test', failing_test_ids=[cls._TEST_ID],
+            failing_test_ids_by_module={'alpha': [cls._TEST_ID]}, failing_leg_categories=['test_failure'],
+            incomplete_causes=[], test_units=record,
+            units=(VerifyUnit(module_leg_name('alpha', Leg.TEST), UnitTier.MODULE, None, UnitOutcome.RAN_RED),),
+        )
+
+    async def _merged(self, record: TestUnitsRecord, *, known_red: bool) -> VerifyResult:
+        """The merge verdict on that red, by the known-red cover, or else by a re-run that passes in isolation."""
+        from orchestrator import verify as verify_module
+
+        async def suppress(result: VerifyResult, **_kwargs: Any) -> VerifyResult:
+            return dataclasses.replace(result, passed=True, category='merge_flake_suppressed')
+
+        runner = LocalRunner(
+            MagicMock(), OrchestratorConfig(), [], None,
+            run_scoped=AsyncMock(return_value=self._red(record)),
+            run_unscoped=AsyncMock(return_value=MagicMock(broken=False, timed_out=False)),
+            known_red=self._COVER if known_red else None,
+        )
+        with patch.object(verify_module, 'apply_merge_flake_suppression', suppress):
+            return await runner.run_merge_verify('abc123', _make_spec())
+
+    @pytest.mark.defect('review:15449:39389d7586c1')
+    @pytest.mark.parametrize('known_red', [False, True], ids=['flake-suppression', 'known-red'])
+    @pytest.mark.parametrize('session', [_VOID_SESSION, _UNREPORTED_SESSION], ids=['void', 'unreported'])
+    async def test_whichever_conversion_would_have_passed_it(self, session, known_red):
+        record = TestUnitsRecord.of(DEPLOYED, [session])
+
+        result = await self._merged(record, known_red=known_red)
+
+        assert not result.passed
+        assert result.failing_test_ids == [self._TEST_ID]
+        assert result.test_units is record
+
+    @pytest.mark.parametrize('known_red', [False, True], ids=['flake-suppression', 'known-red'])
+    async def test_but_the_red_of_a_second_run_with_no_sessions_is_converted(self, known_red):
+        record = TestUnitsRecord.of(DEPLOYED, [_VOID_SESSION]).settled(NoVerdict.VOID).second_ran()
+
+        assert (await self._merged(record, known_red=known_red)).passed
 
 
 # ---------------------------------------------------------------------------

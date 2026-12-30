@@ -10,6 +10,7 @@ import fcntl
 import os
 from collections.abc import Iterator
 from contextlib import contextmanager
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -137,6 +138,41 @@ class TestTheConf:
         assert read_meanwhile == before
         assert client_setup.read_client_conf(written).fixed == (('LANG', 'C'),)
         assert sorted(path.name for path in written.parent.iterdir()) == [written.name]
+
+
+class TestTheOffClasses:
+    def test_the_conf_names_every_class_the_session_does_not_list(self, session_dir: Path, checkout: Path) -> None:
+        conf = client_setup.read_client_conf(_prepare(session_dir, checkout / 'ci' / 'policy.toml'))
+
+        assert conf.off_classes == (docs.TestUnitClass.RUST, docs.TestUnitClass.GUI)
+
+    def test_a_session_listing_every_class_names_none(self, session_dir: Path, checkout: Path) -> None:
+        every = replace(_session(retry=False), classes={member: docs.ClassState.LOG for member in docs.TestUnitClass})
+        (session_dir / journal.SESSION_FILE).write_text(docs.dump_session(every))
+
+        conf = client_setup.read_client_conf(_prepare(session_dir, checkout / 'ci' / 'policy.toml'))
+
+        assert conf.off_classes == ()
+
+    def test_a_session_listing_no_class_names_every_class(self, session_dir: Path, checkout: Path) -> None:
+        (session_dir / journal.SESSION_FILE).write_text(docs.dump_session(replace(_session(retry=False), classes={})))
+
+        conf = client_setup.read_client_conf(_prepare(session_dir, checkout / 'ci' / 'policy.toml'))
+
+        assert conf.off_classes == tuple(docs.TestUnitClass)
+
+
+class TestTheDispatcherVariables:
+    def test_the_conf_removes_the_sessions_dispatcher_variables_and_then_the_policys(
+        self, session_dir: Path, checkout: Path,
+    ) -> None:
+        handed = replace(_session(retry=False), dispatcher_variables=frozenset({'REIFY_VERIFY_EVENT_LOG', 'NEXTEST_RUN_ID'}))
+        (session_dir / journal.SESSION_FILE).write_text(docs.dump_session(handed))
+
+        conf = client_setup.read_client_conf(_prepare(session_dir, checkout / 'ci' / 'policy.toml'))
+
+        assert conf.removed == ('NEXTEST_RUN_ID', 'REIFY_VERIFY_EVENT_LOG')
+        assert conf.fixed == (('LANG', 'C.UTF-8'),)
 
 
 class TestSpawnCollector:

@@ -139,6 +139,45 @@ class TestDecide:
         assert _decide(why_not=_holding(5, 6)).reason is DecisionReason.NOT_HELD
 
 
+_ONLY_INFRA = {TestUnitClass.INFRA: ClassState.LOG}
+_RUST_ANYWAY = {
+    'retry': True, 'pinned_units': frozenset({_UNIT}), 'flake_debt': docs.FlakeDebt(False, frozenset()),
+}
+
+
+class TestAClassTheSessionDoesNotList:
+    """A class whose switch is off is absent from the session's classes: its units run, untraced and unrecorded."""
+
+    def test_its_unit_runs_class_off_though_a_recording_holds(self) -> None:
+        decided = _decide(classes=_ONLY_INFRA)
+
+        assert (decided.decision, decided.reason, decided.held) == (
+            TestUnitDecision.RUN, DecisionReason.CLASS_OFF, None,
+        )
+
+    def test_a_session_listing_no_class_runs_every_unit_class_off(self) -> None:
+        assert _decide(classes={}).reason is DecisionReason.CLASS_OFF
+
+    def test_class_off_comes_before_retry_pins_and_flake_debt(self) -> None:
+        assert _decide(classes=_ONLY_INFRA, **_RUST_ANYWAY).reason is DecisionReason.CLASS_OFF
+
+    def test_a_faulted_or_undecided_unit_of_it_ran_class_off(self) -> None:
+        given = session(classes=_ONLY_INFRA, **_RUST_ANYWAY)
+        expected = decide.Decided(_UNIT, TestUnitClass.RUST, TestUnitDecision.RUN, DecisionReason.CLASS_OFF, None)
+
+        assert decide.faulted(TestUnitClass.RUST, _UNIT, given) == expected
+        assert decide.undecided(TestUnitClass.RUST, _UNIT, given) == expected
+
+    @pytest.mark.parametrize('state', [ClassState.LOG, ClassState.ON])
+    def test_a_listed_class_decides_as_before(self, state: ClassState) -> None:
+        listed = {TestUnitClass.RUST: state}
+
+        assert _decide(why_not=_holding(3), classes=listed).reason is DecisionReason.HELD
+        assert _decide(classes=listed, retry=True).reason is DecisionReason.RETRY
+        assert decide.faulted(TestUnitClass.RUST, _UNIT, session(classes=listed)).reason is DecisionReason.FAULT
+        assert decide.undecided(TestUnitClass.RUST, _UNIT, session(classes=listed)).reason is DecisionReason.UNDECIDED
+
+
 def _ask(answers: Mapping[tuple[ObservationKind, str], Asked | NotAskable]):
     return lambda kind, path: answers[(kind, path)]
 
@@ -453,6 +492,7 @@ class TestWriteRecordings:
 
 
 _UNDECIDED_DEFECT = 'review:15447:1c39b008daf8'
+_EVERY_CLASS = {member: ClassState.LOG for member in TestUnitClass}
 
 
 class TestUndecided:
@@ -461,18 +501,20 @@ class TestUndecided:
     def test_in_a_retry_session_a_unit_no_call_decided_ran_for_retry(
         self, unit_class: TestUnitClass, test_unit: str,
     ) -> None:
-        decided = decide.undecided(unit_class, test_unit, session(retry=True))
+        decided = decide.undecided(unit_class, test_unit, session(retry=True, classes=_EVERY_CLASS))
 
         assert decided == decide.Decided(test_unit, unit_class, TestUnitDecision.RUN, DecisionReason.RETRY, None)
 
     @pytest.mark.defect(_UNDECIDED_DEFECT)
     def test_a_pinned_unit_no_call_decided_ran_as_pinned(self) -> None:
-        decided = decide.undecided(TestUnitClass.INFRA, _INFRA, session(pinned_units=frozenset({_INFRA})))
+        decided = decide.undecided(
+            TestUnitClass.INFRA, _INFRA, session(pinned_units=frozenset({_INFRA}), classes=_EVERY_CLASS),
+        )
 
         assert (decided.decision, decided.reason) == (TestUnitDecision.RUN, DecisionReason.PINNED)
 
     @pytest.mark.defect(_UNDECIDED_DEFECT)
     def test_otherwise_a_unit_no_call_decided_ran_undecided(self) -> None:
-        decided = decide.undecided(TestUnitClass.INFRA, _INFRA, session())
+        decided = decide.undecided(TestUnitClass.INFRA, _INFRA, session(classes=_EVERY_CLASS))
 
         assert (decided.decision, decided.reason) == (TestUnitDecision.RUN, DecisionReason.UNDECIDED)

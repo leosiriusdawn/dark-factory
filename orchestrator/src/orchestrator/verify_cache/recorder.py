@@ -310,6 +310,8 @@ def _admission(record: CacheRecord, unit: RecordedUnit, *, flake_suppressed: boo
         return Admission(False, 'a replay is not new evidence')
     if unit.leg is None:
         return Admission(False, 'no leg ran for this unit')
+    if unit.leg.rests_on_test_unit_replays:
+        return Admission(False, 'rests on test-unit replays')
     return policy.admissible(record.modes, record.role, dataclasses.replace(unit.leg, flake_suppressed=flake_suppressed))
 
 
@@ -332,6 +334,9 @@ def _tree_admission(
         return Admission(False, 'the verify verdict did not pass')
     if not admissions:
         return Admission(False, 'no unit ran')
+    resting = [unit.unit.unit for unit, _ in admissions if unit.leg is not None and unit.leg.rests_on_test_unit_replays]
+    if resting:
+        return Admission(False, f'units rest on test-unit replays: {_listed(resting, str, ", ")}')
     if blocking:
         return Admission(False, f'units neither admitted nor replayed: {", ".join(blocking)}')
     return Admission(True, 'a passing verdict whose every unit was admitted or replayed')

@@ -560,6 +560,7 @@ from orchestrator.task_status import (
 )
 from orchestrator.task_verify_dispatch import (
     LOCAL_RUNNER,
+    RetryKeyword,
     TaskSelectorSourcePort,
     TaskVerifyPort,
     selector_input_for,
@@ -3426,20 +3427,33 @@ class TaskWorkflow:
     async def _record_task_verify_cache(
         self, result: VerifyResult | None, event_id: int | None, tip: str | TipUnresolved,
     ) -> None:
-        """Record *result*'s admitted greens into the joined cache, citing the workflow_verify row *event_id* at *tip*.
+        """Record *result*'s admitted greens into the joined cache, citing the workflow_verify row *event_id* at *tip*,
+        and admit its test-unit reports citing that row, whether or not the cache joined.
 
-        Records nothing outside the cache, without a cache record, a row id, or
+        Records no green outside the cache, without a cache record, a row id, or
         a resolved tip. The task role writes no consumed rows: I6 is merge-role only.
         """
-        registry = self._verify_cache.registry if self._verify_cache is not None else None
-        if registry is None or result is None or result.cache_record is None or event_id is None or not isinstance(tip, str):
+        await self._admit_test_units(result, event_id)
+        access = self._verify_cache
+        if access is None or result is None or event_id is None:
             return
         assert self.event_store is not None  # event_id is one of its rows
+        registry = access.registry
+        if registry is None or result.cache_record is None or not isinstance(tip, str):
+            return
         await record_greens(
             registry, result.cache_record,
             flake_suppressed=result.flake_suppression is not None,
             evidence=VerifyEvidenceRef(event_id, self.event_store.run_id, tip, result.passed),
         )
+
+    async def _admit_test_units(self, result: VerifyResult | None, event_id: int | None) -> None:
+        """Admit *result*'s test-unit reports citing its verify row *event_id*; without a row they cite nothing."""
+        access = self._verify_cache
+        if access is None or access.units is None or result is None or result.test_units is None or event_id is None:
+            return
+        assert self.event_store is not None  # event_id is one of its rows
+        await access.units.admit(result.test_units, evidence_event_id=event_id, run_id=self.event_store.run_id)
 
     async def _record_green_after_red(self, event_id: int | None, tip: str | TipUnresolved) -> None:
         """Link the green workflow_verify row *event_id* at *tip* to the red it followed, if any."""
@@ -3485,7 +3499,8 @@ class TaskWorkflow:
         )
 
     async def _record_task_verify_red(self, result: VerifyResult, *, attempt_id: int) -> None:
-        """Record the red verdict *result* of verify attempt *attempt_id* as a task_verify_red row."""
+        """Record the red verdict *result* of verify attempt *attempt_id* as a task_verify_red row, and
+        admit its test-unit reports citing that row: an implement-phase red writes no workflow_verify row."""
         if self.event_store is None:
             return
         self._verify_red_event_id = await record_task_verify_red(
@@ -3497,6 +3512,7 @@ class TaskWorkflow:
             runner=verdict_runner(self._task_verify, self.task_id, attempt_id),
             outcomes_db=verify_outcomes_db(self.config.project_root),
         )
+        await self._admit_test_units(result, self._verify_red_event_id)
 
     async def _restamp_branch_base_if_no_own_commits(self) -> bool:
         """Re-stamp ``branch_base_sha`` to the tip when the branch holds no work of its own.
@@ -13664,6 +13680,8 @@ class TaskWorkflow:
                 verify: TaskVerifyPort = (
                     run_scoped_verification if self._task_verify is None else self._task_verify
                 )
+                # A re-run of the same tree after an infra red is a retry verify (A8.8 row 10).
+                retried: RetryKeyword = {'retry': True} if infra_attempt > 0 else {}
                 async with (
                     self.git_ops.task_verify_lease(self.worktree),
                     self.git_ops.lane_in_use(self.worktree),
@@ -13677,6 +13695,7 @@ class TaskWorkflow:
                         force_workspace=self._train is not None,
                         role='task',
                         event_store=self.event_store,
+                        **retried,
                     )
             except VerifyInfraError as exc:
                 last_infra_exc = exc

@@ -281,13 +281,14 @@ typedef struct {
     Buffer bytes;
     const char *root, *policy, *retry, *not_tracing;
     Pair *fixed, *strace_env;
-    const char **removed, **never_trace, **strace_args, **second_roots;
-    size_t fixed_count, strace_env_count, removed_count, never_trace_count, strace_arg_count, second_root_count;
+    const char **removed, **never_trace, **off_classes, **strace_args, **second_roots;
+    size_t fixed_count, strace_env_count, removed_count, never_trace_count, off_class_count, strace_arg_count,
+        second_root_count;
 } Conf;
 
 static int conf_arity(const char *tag) {
-    static const char *const one[] = {"root", "retry", "policy", "remove", "never_trace", "second_root",
-                                      "strace_arg", "not_tracing"};
+    static const char *const one[] = {"root", "retry", "policy", "remove", "never_trace", "off_class",
+                                      "second_root", "strace_arg", "not_tracing"};
     for (size_t index = 0; index < sizeof one / sizeof *one; index++)
         if (strcmp(tag, one[index]) == 0) return 1;
     return strcmp(tag, "fix") == 0 || strcmp(tag, "strace_env") == 0 ? 2 : -1;
@@ -300,6 +301,7 @@ static void keep_field(Conf *conf, const char *tag, const char *const values[2])
     else if (strcmp(tag, "not_tracing") == 0) conf->not_tracing = values[0];
     else if (strcmp(tag, "remove") == 0) conf->removed[conf->removed_count++] = values[0];
     else if (strcmp(tag, "never_trace") == 0) conf->never_trace[conf->never_trace_count++] = values[0];
+    else if (strcmp(tag, "off_class") == 0) conf->off_classes[conf->off_class_count++] = values[0];
     else if (strcmp(tag, "strace_arg") == 0) conf->strace_args[conf->strace_arg_count++] = values[0];
     else if (strcmp(tag, "second_root") == 0) conf->second_roots[conf->second_root_count++] = values[0];
     else if (strcmp(tag, "fix") == 0) conf->fixed[conf->fixed_count++] = (Pair){values[0], values[1]};
@@ -319,6 +321,7 @@ static int read_conf(const char *path, Conf *conf) {
     conf->strace_env = calloc(tokens, sizeof *conf->strace_env);
     conf->removed = calloc(tokens, sizeof *conf->removed);
     conf->never_trace = calloc(tokens, sizeof *conf->never_trace);
+    conf->off_classes = calloc(tokens, sizeof *conf->off_classes);
     conf->strace_args = calloc(tokens, sizeof *conf->strace_args);
     conf->second_roots = calloc(tokens, sizeof *conf->second_roots);
     for (char *at = data + version; at < end;) {
@@ -666,10 +669,11 @@ static int decide_unit(const Unit *unit, const char *policy) {
 }
 
 /* The unit's decision directory, after deciding the unit when its class is decided at run and it
-   has none; NULL when no decision applies (a later attempt, or a retry session; the report gives
-   such a unit the reason from decide.py::undecided). */
+   has none; NULL when no decision applies (a later attempt, a retry session, or a class that is off;
+   the report gives such a unit the reason from decide.py::undecided). */
 static char *decision_directory(const Unit *unit, const char *policy) {
-    if (unit->options.attempt != 1 || strcmp(unit->conf->retry, "1") == 0) return NULL;
+    int class_off = unit->untraced && strcmp(unit->untraced, DF_VU_CLASS_OFF) == 0;
+    if (unit->options.attempt != 1 || strcmp(unit->conf->retry, "1") == 0 || class_off) return NULL;
     char key[17];
     fnv_key(unit->options.unit, key);
     char *directory = format("%s/%s/%s", unit->session, DF_VU_DECIDED_DIR, key);
@@ -870,8 +874,10 @@ static void exit_as(int status) {
     exit(WIFEXITED(status) ? WEXITSTATUS(status) : 1);
 }
 
-/* Why a unit runs untraced: no recording could be made of it, or there is no tracer. */
+/* Why a unit runs untraced: its class is off, no recording could be made of it, or there is no tracer. */
 static const char *untraced_reason(const Options *options, const Conf *conf) {
+    for (size_t index = 0; index < conf->off_class_count; index++)
+        if (strcmp(options->unit_class, conf->off_classes[index]) == 0) return DF_VU_CLASS_OFF;
     if (options->attempt > 1) return DF_VU_LATER_ATTEMPT;
     if (strcmp(conf->retry, "1") == 0) return DF_VU_RETRY;
     for (size_t index = 0; index < conf->never_trace_count; index++)

@@ -213,7 +213,9 @@ def begin_pass(
     moment = Moment(checkout, Asker(object_format=checkout.object_format))
     changes = decide.Changes(moment.ask_stored)
     now = _Now(
-        launch=recorded_launch(programs.launch, moment, process_start_now(policy, environ)),
+        launch=recorded_launch(programs.launch, moment, process_start_now(
+            policy, environ, dispatcher_variables=session.dispatcher_variables,
+        )),
         environ=environ, changes=changes, judged=_Judged(changes, _places(environ)),
     )
     verdicts = _judge(programs, session, decide.session_recordings(session), now)

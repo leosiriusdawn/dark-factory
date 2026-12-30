@@ -30,8 +30,9 @@ import pytest
 from _command_capture_files import write_capture_directory
 from _fake_systemd_run import fake_systemd_run as fake_systemd_run
 from _fake_systemd_run import recorded_scope_spawns
-from _real_project_slice import RealProjectSlice
+from _real_project_slice import SYSTEMD_CALL_TIMEOUT_SECS, RealProjectSlice
 from _real_project_slice import real_project_slice as real_project_slice
+from _real_project_slice import real_user_scopes as real_user_scopes
 from shared.cgroup_stats import (
     CPU_STAT,
     MEMORY_EVENTS,
@@ -68,7 +69,6 @@ from orchestrator.verify_runner import (
 pytestmark = pytest.mark.medium
 
 UNREACHED_COMMAND_TIMEOUT_SECS = 120
-SYSTEMD_CALL_TIMEOUT_SECS = 60
 
 LAUNCHED = 'df-verify-proj-0123abcd-0123456789ab.scope'
 LAUNCH_CGROUP = f'/user.slice/user-1000.slice/user@1000.service/df.slice/{LAUNCHED}'
@@ -1090,20 +1090,6 @@ class TestWrapScriptText:
 
 
 MIB = 1024 * 1024
-
-
-@pytest.fixture(scope='module')
-def real_user_scopes() -> None:
-    try:
-        probe = subprocess.run(
-            ['systemd-run', '--user', '--scope', '--quiet', '--collect', '/bin/true'],
-            capture_output=True,
-            timeout=SYSTEMD_CALL_TIMEOUT_SECS,
-        )
-    except (OSError, subprocess.TimeoutExpired) as exc:
-        pytest.skip(f'no working systemd-run --user --scope: {exc}')
-    if probe.returncode != 0:
-        pytest.skip(f'systemd-run --user --scope refused: {probe.stderr!r}')
 
 
 @pytest.fixture

@@ -22,9 +22,10 @@ prints it. A serving collector ends by itself, recording SessionEnding.ABANDONED
 process carries the session id journalled at first use (asked every ALIVE_CHECK_SECONDS), the
 session's stop_at has passed, or its directory is gone.
 
-A session's end, by stop or by a collector that ends by itself, deletes the temporary directories
-of the units nobody collected, since nothing observes them and only the units ran in them. Their
-traces stay with the session directory, as evidence of why they were not read.
+A session's end, by stop, by a collector that ends by itself, or by delete_unit_temps when the
+collector was killed with the command, deletes the temporary directories of the units nobody
+collected, since nothing observes them and only the units ran in them. Their traces stay with the
+session directory, as evidence of why they were not read.
 """
 from __future__ import annotations
 
@@ -95,6 +96,7 @@ _COMMAND_ARITY: Final = {_ARG: 1, _CWD: 1, _ENV: 2, _CPUS: 1, _CPU: 1, _LIMIT: 3
 _UNLIMITED: Final = b'unlimited'
 _EPOCH: Final = datetime(1970, 1, 1, tzinfo=UTC)
 _UNTRACED: Final = MappingProxyType({
+    journal.UntracedReason.CLASS_OFF: NotRecordedReason.CLASS_OFF,
     journal.UntracedReason.LATER_ATTEMPT: NotRecordedReason.LATER_ATTEMPT,
     journal.UntracedReason.RETRY: NotRecordedReason.RETRY,
     journal.UntracedReason.NEVER_TRACE: NotRecordedReason.NEVER_TRACE,
@@ -376,8 +378,11 @@ def _traced(read: _Untraced | _FinalTrace, entered: journal.Entered, moment: Mom
 
 
 def _run_reasons(entered: journal.Entered, ended: journal.Ended, session: Session) -> frozenset[NotRecordedReason]:
-    """R3's reasons that need no trace: how the run ended, its attempt and the session's retry."""
+    """R3's reasons that need no trace: how the run ended, its attempt, the session's retry, and a
+    class the session does not list, whatever the client journalled."""
     reasons: set[NotRecordedReason] = set()
+    if entered.unit_class not in session.classes:
+        reasons.add(NotRecordedReason.CLASS_OFF)
     if ended.stopped:
         reasons.add(NotRecordedReason.INCOMPLETE)
     elif ended.exit_code != 0:
@@ -840,10 +845,16 @@ def stop(session_dir: Path, deadline: float, seams: Seams = REAL_SEAMS) -> Drain
     in-process until every unit that ended before the call is collected. Whether or not that was in
     time, it then deletes the temporary directory of every unit the session entered."""
     stopped = _stopped(session_dir, deadline, seams)
+    delete_unit_temps(session_dir)
+    return stopped
+
+
+def delete_unit_temps(session_dir: Path) -> None:
+    """Deletes the temporary directory of every unit the session entered, for a session no
+    collector reads any longer."""
     for line in journal.read_lines(session_dir)[0]:
         if isinstance(line.record, journal.Entered):
             _delete_unit_temp(line.record)
-    return stopped
 
 
 def _stopped(session_dir: Path, deadline: float, seams: Seams) -> Drained | Late:

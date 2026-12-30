@@ -2543,7 +2543,9 @@ class Harness:
             quarantine=self._runner_quarantine,
             on_unavailable=self._bench_verify_host,
         )
-        self._verify_cache = CacheAccess.on_dispatcher(config.project_root, deployed=deployed_sha)
+        self._verify_cache = CacheAccess.on_dispatcher(
+            config.project_root, deployed=deployed_sha, persistent_lane=self.git_ops.is_persistent_merge_lane,
+        )
         self._task_selector = TaskSelectorSource(config.project_root)
         self._task_verify_lane_alarm = DegradedLaneAlarm(self._cold_fallbacks)
         self._task_verify_dispatcher = TaskVerifyDispatcher(

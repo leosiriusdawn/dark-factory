@@ -105,3 +105,14 @@ class TestHarnessKeysTheCacheOnItsDeployedSha:
         for unit in units.values():
             assert unit.outcome is UnitOutcome.UNAVAILABLE, unit
             assert 'no deployed sha' in (unit.reason or ''), unit
+
+
+@pytest.mark.usefixtures('code_default_config')
+def test_the_harness_units_access_asks_its_git_ops_whether_a_worktree_is_the_persistent_lane(repo):
+    harness = _harness_over(cache_config(repo, LOG_MODES), deployed_at(CODE_D1))
+
+    units = harness._verify_cache.units
+
+    assert units is not None
+    assert units.persistent_lane == harness.git_ops.is_persistent_merge_lane
+    assert units.deployed == deployed_at(CODE_D1)

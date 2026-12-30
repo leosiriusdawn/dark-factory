@@ -68,6 +68,7 @@ class TestTheRedRecord:
             'failing_test_count': 3,
             'failing_test_ids': sorted(_FAILING),
             'failing_test_files': [FAILING_TEST_FILE, OTHER_TEST_FILE],
+            'test_unit': None,
         }
 
     @pytest.mark.asyncio

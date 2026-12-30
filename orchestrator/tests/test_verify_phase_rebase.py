@@ -434,6 +434,7 @@ class _MainAdvancingVerify:
         force_workspace: bool = False,
         role: Literal['task'] = 'task',
         event_store: EventStore | None = None,
+        retry: bool = False,
     ) -> VerifyResult:
         if self.landed:
             rc, _, _ = await _run(
