@@ -198,13 +198,15 @@ fn has_five_bytes() {
 })
 
 
-async def _units_status(dispatcher: _Dispatcher, monkeypatch: pytest.MonkeyPatch) -> list[str]:
-    """What `verify-cache units status` prints for the dispatcher's project."""
+async def _units_status(dispatcher: _Dispatcher) -> list[str]:
+    """What `verify-cache units status` prints for the dispatcher's project. The runner puts back both
+    variables, the second of which loading a config sets: were either to stay, the units of the next
+    verify would start in another environment than their recordings."""
     config = dispatcher.project_root / 'dark-factory-orchestrator.yaml'
     config.write_text(yaml.dump({'project_root': str(dispatcher.project_root)}))
-    monkeypatch.setenv('ORCH_PROJECT_ROOT', str(dispatcher.project_root))
-    status = ['verify-cache', 'units', 'status', '--config', str(config)]
-    shown = await asyncio.to_thread(CliRunner().invoke, main, status)
+    runner = CliRunner(env={'ORCH_PROJECT_ROOT': str(dispatcher.project_root), 'ORCH_CONFIG_PATH': None})
+    shown = await asyncio.to_thread(
+        runner.invoke, main, ['verify-cache', 'units', 'status', '--config', str(config)])
     assert shown.exit_code == 0, shown.output
     return [line.strip() for line in shown.output.splitlines()]
 
@@ -212,7 +214,7 @@ async def _units_status(dispatcher: _Dispatcher, monkeypatch: pytest.MonkeyPatch
 @pytest.mark.host
 @pytest.mark.asyncio
 async def test_a_missed_input_is_counted_on_the_row_evicted_pinned_shown_and_run_from_then_on(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
 ) -> None:
     dispatcher = _Dispatcher(tmp_path, _SIZED)
     first = await dispatcher.verify()
@@ -228,7 +230,7 @@ async def test_a_missed_input_is_counted_on_the_row_evicted_pinned_shown_and_run
     assert fields['would_replay'] == len(_RUST_UNITS) + 1, fields
     assert await dispatcher.units.store.recordings([_SIZED_UNIT]) == {}
 
-    shown = await _units_status(dispatcher, monkeypatch)
+    shown = await _units_status(dispatcher)
     assert any(line.startswith(f'pin test_unit {_SIZED_UNIT}: missed_input, not filed') for line in shown), shown
 
     third = await dispatcher.verify()
