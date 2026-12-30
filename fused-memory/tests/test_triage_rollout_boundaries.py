@@ -14,9 +14,10 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
-from collections.abc import Awaitable, Callable, Iterator, Mapping
+from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from typing import Any
 from unittest.mock import patch
 
@@ -29,23 +30,27 @@ from _triage_writer_fixtures import (
     IN_BAND_SCORE,
     PARENT_ID,
     PARENT_TEXT,
+    PROJECT,
     SEPARATE,
     CheckTransport,
     WriterRig,
     once,
     writer_rig,
 )
-from triage_rollout_harness import Boundary, Polarity, rollout_world
+from pydantic_core import to_jsonable_python
+from triage_rollout_harness import Boundary, Polarity, World, rollout_world
 from triage_rollout_harness import evidences_fixture as evidences_fixture
 
 from fused_memory.llm.openai_responses import ResponsesReply
 from fused_memory.maintenance.link_heal import KIND_KEY
 from fused_memory.server.grouped_read import CONTESTED_METADATA_KEY
+from fused_memory.server.related_notes import RELATED_NOTE_LABEL, RELATED_NOTES_KEY
+from fused_memory.server.tools import create_mcp_server
 from fused_memory.server.triage_candidate import Check, KeepReason
 from fused_memory.server.triage_writer import LiveKeep
 from fused_memory.services.triage_evidence import Phase
 
-pytestmark = pytest.mark.medium
+pytestmark = [pytest.mark.medium, pytest.mark.whole_tree_guard]
 
 # ---------------------------------------------------------------------------
 # Decision to writer.
@@ -289,3 +294,236 @@ async def test_a_write_no_observer_saw_is_a_gap_and_never_counts(tmp_path, build
         collected = await world.collected()
         assert collected.ops == ()
         assert (collected.health.reconciled_writes, collected.health.journal_writes) == (0, 1)
+
+
+# ---------------------------------------------------------------------------
+# Reference to reader.
+# ---------------------------------------------------------------------------
+
+#: The recorded ``search`` replies ``orchestrator/tests/test_triage_prompt_contract.py`` renders.
+OBSERVATIONS = Path(__file__).resolve().parent / 'fixtures' / 'triage_rollout' / 'observations.json'
+#: Where the three passages the PRD's study found necessary ended in their note.
+STUDY_ENDS = (324, 665, 924)
+
+
+def caveat(number: int) -> str:
+    return f'"caveat {number}: never rotate the signing key twice"'
+
+
+def caveated_note(ends: Sequence[int] = STUDY_ENDS) -> str:
+    """A note whose quoted caveats end at each of *ends*, with filler between them."""
+    note = ''
+    for number, end in enumerate(ends):
+        length = end - len(note) - len(caveat(number))
+        note += ('lorem ' * length)[:length] + caveat(number)
+    return note
+
+
+@dataclass(frozen=True)
+class Preview:
+    """An earlier record and the standalones its live vetoes filed, oldest first."""
+
+    earlier: str
+    sources: tuple[str, ...]
+
+
+async def previewed(world: World, *, notes: int = 1) -> Preview:
+    """*notes* writes that amended one new earlier record, each filed by a live preview veto, an hour apart."""
+    await world.tick()
+    earlier = world.earlier_record()
+    sources = []
+    for hour in range(notes):
+        ack = await world.amend(candidate=Candidate.PREVIEW, parent=earlier, note=caveated_note())
+        (source,) = ack['memory_ids']
+        created_at = datetime(2026, 12, 20, hour, tzinfo=UTC)
+        world.mem0.points[source]['created_at'] = created_at.isoformat()
+        sources.append(source)
+    return Preview(earlier, tuple(sources))
+
+
+async def search_hitting(world: World, *memory_ids: str, limit: int | None = None) -> dict[str, Any]:
+    """A search whose best hits are *memory_ids*, in that order, and which shows no more than *limit* (just those)."""
+    for rank, memory_id in enumerate(memory_ids):
+        world.mem0.score(memory_id, 0.9 - rank / 100)
+    try:
+        return await world.search('how to rotate the signing key', limit=limit or len(memory_ids))
+    finally:
+        world.mem0.scores.clear()
+
+
+async def spoof(world: World, shown: Preview) -> None:
+    """The real source is gone, and a caller writes a note carrying its reference by hand."""
+    (source,) = shown.sources
+    reference = world.mem0.points.pop(source)['related_note']
+    ack = await world.add('A caller-made note on key rotation.', metadata={'related_note': reference})
+    assert ack['routed'] == 'stored'
+
+
+async def delete_source(world: World, shown: Preview) -> None:
+    del world.mem0.points[shown.sources[0]]
+
+
+async def edit_source(world: World, shown: Preview) -> None:
+    world.mem0.points[shown.sources[0]]['data'] += ' Edited.'
+
+
+async def edit_earlier(world: World, shown: Preview) -> None:
+    world.mem0.points[shown.earlier]['data'] += ' Edited.'
+
+
+async def move_source_to_another_project(world: World, shown: Preview) -> None:
+    world.mem0.points[shown.sources[0]]['project_id'] = 'reify'
+
+
+Disturbance = Callable[[World, Preview], Awaitable[None]]
+
+
+async def disturbed(world: World, disturb: Disturbance) -> dict[str, Any]:
+    """The earlier record's own search, after *disturb* has invalidated its one source."""
+    shown = await previewed(world)
+    await disturb(world, shown)
+    return await search_hitting(world, shown.earlier)
+
+
+#: A display cap a live note can pass: the candidate judges no note past 4,000 characters, the shipped cap.
+LOW_CAP = 700
+
+
+async def recorded_scenarios(tmp_path: Path, build_memory_service: Any) -> dict[str, dict[str, Any]]:
+    """Every scenario of ``observations.json``, each over records of its own, by name."""
+    async with rollout_world(tmp_path / 'shipped-cap', build_memory_service, phase=Phase.FULL) as world:
+        shown = await previewed(world)
+        (source,) = shown.sources
+        several = await previewed(world, notes=3)
+        scenarios = {
+            'earlier-alone': await search_hitting(world, shown.earlier),
+            'source-alone': await search_hitting(world, source),
+            'earlier-then-source': await search_hitting(world, shown.earlier, source),
+            'source-then-earlier': await search_hitting(world, source, shown.earlier),
+            'three-sources': await search_hitting(world, several.earlier),
+            'spoofed-reference': await disturbed(world, spoof),
+            'source-deleted': await disturbed(world, delete_source),
+            'source-edited': await disturbed(world, edit_source),
+            'other-project': await disturbed(world, move_source_to_another_project),
+        }
+    async with rollout_world(
+        tmp_path / 'low-cap', build_memory_service, phase=Phase.FULL,
+        config={'write_triage': {'judge_field_chars': LOW_CAP}},
+    ) as world:
+        shown = await previewed(world)
+        scenarios['caveat-past-the-cap'] = await search_hitting(world, shown.earlier)
+    return scenarios
+
+
+def without_previews(entry: Mapping[str, Any]) -> dict[str, Any]:
+    return {key: value for key, value in entry.items() if key != RELATED_NOTES_KEY}
+
+
+def assert_one_whole_preview(entry: Mapping[str, Any], source: str) -> None:
+    (note,) = entry[RELATED_NOTES_KEY]
+    assert (note['label'], note['id']) == (RELATED_NOTE_LABEL, source)
+    assert note['content'].startswith(caveated_note())
+    assert [note['content'].count(caveat(number)) for number in range(3)] == [1, 1, 1]
+
+
+@pytest.mark.asyncio
+async def test_a_preview_shows_once_beside_the_earlier_record_unless_its_source_is_visible(
+    tmp_path, build_memory_service, evidences,
+) -> None:
+    evidences(Boundary.REFERENCE_READER, Polarity.POSITIVE)
+    async with rollout_world(tmp_path, build_memory_service, phase=Phase.FULL) as world:
+        shown = await previewed(world)
+        (source,) = shown.sources
+        undecorated = create_mcp_server(world.service)
+
+        async def plain(tool: str, **arguments: Any) -> Any:
+            return to_jsonable_python(
+                await undecorated._tool_manager.call_tool(tool, {'project_id': PROJECT, **arguments}),
+            )
+
+        alone = await search_hitting(world, shown.earlier)
+        (hit,) = alone['results']
+        assert_one_whole_preview(hit, source)
+
+        for hits in ((source,), (shown.earlier, source), (source, shown.earlier)):
+            reply = await search_hitting(world, *hits)
+            assert [entry['id'] for entry in reply['results']] == list(hits)
+            assert not any(RELATED_NOTES_KEY in entry for entry in reply['results'])
+
+        world.mem0.points[shown.earlier]['topic'] = 'signing-key'
+        exact = await world.read('get_memory_by_id', memory_id=shown.earlier)
+        assert_one_whole_preview(exact, source)
+        assert without_previews(exact) == await plain('get_memory_by_id', memory_id=shown.earlier)
+        by_metadata = await world.read('get_memories_by_metadata', filters={'topic': 'signing-key'})
+        (row,) = by_metadata['memories']
+        assert_one_whole_preview(row, source)
+        plain_reply = await plain('get_memories_by_metadata', filters={'topic': 'signing-key'})
+        assert {**by_metadata, 'memories': [without_previews(row)]} == plain_reply
+
+
+@pytest.mark.asyncio
+async def test_a_preview_moves_no_hit_and_adds_none(tmp_path, build_memory_service, evidences) -> None:
+    evidences(Boundary.REFERENCE_READER, Polarity.NEGATIVE)
+    async with rollout_world(tmp_path, build_memory_service, phase=Phase.FULL) as world:
+        shown = await previewed(world)
+        others = [world.earlier_record() for _ in range(3)]
+        hits = (others[0], shown.earlier, *others[1:])
+        decorated = await search_hitting(world, *hits, limit=len(hits))
+        assert [RELATED_NOTES_KEY in entry for entry in decorated['results']] == [False, True, False, False]
+        await delete_source(world, shown)
+        assert {
+            **decorated, 'results': [without_previews(entry) for entry in decorated['results']],
+        } == await search_hitting(world, *hits, limit=len(hits))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('disturb', [
+    spoof, delete_source, edit_source, edit_earlier, move_source_to_another_project,
+])
+async def test_a_reference_that_no_longer_holds_shows_no_preview(
+    tmp_path, build_memory_service, evidences, disturb: Disturbance,
+) -> None:
+    evidences(Boundary.REFERENCE_READER, Polarity.NEGATIVE)
+    async with rollout_world(tmp_path, build_memory_service, phase=Phase.FULL) as world:
+        reply = await disturbed(world, disturb)
+        (hit,) = reply['results']
+        assert RELATED_NOTES_KEY not in hit
+        assert 'related_notes_unavailable' not in reply
+
+
+@pytest.mark.asyncio
+async def test_the_newest_two_of_three_sources_show(tmp_path, build_memory_service, evidences) -> None:
+    evidences(Boundary.REFERENCE_READER, Polarity.NEGATIVE)
+    async with rollout_world(tmp_path, build_memory_service, phase=Phase.FULL) as world:
+        shown = await previewed(world, notes=3)
+        (hit,) = (await search_hitting(world, shown.earlier))['results']
+        assert [note['id'] for note in hit[RELATED_NOTES_KEY]] == [shown.sources[2], shown.sources[1]]
+
+
+@pytest.mark.asyncio
+async def test_a_caveat_past_the_cap_is_cut_and_the_cut_is_stated(tmp_path, build_memory_service, evidences) -> None:
+    evidences(Boundary.REFERENCE_READER, Polarity.NEGATIVE)
+    async with rollout_world(
+        tmp_path, build_memory_service, phase=Phase.FULL, config={'write_triage': {'judge_field_chars': LOW_CAP}},
+    ) as world:
+        shown = await previewed(world)
+        (hit,) = (await search_hitting(world, shown.earlier))['results']
+        (note,) = hit[RELATED_NOTES_KEY]
+        written = world.mem0.points[shown.sources[0]]['data']
+        assert note['content'].startswith(written[:LOW_CAP])
+        assert [caveat(number) in note['content'] for number in range(3)] == [True, True, False]
+        assert f'+{len(written) - LOW_CAP} chars' in note['content']
+        assert note['truncation_facts']
+
+
+@pytest.mark.asyncio
+async def test_the_recorded_observations_are_what_the_handlers_answer(
+    tmp_path, build_memory_service, evidences,
+) -> None:
+    evidences(Boundary.REFERENCE_READER, Polarity.POSITIVE)
+    produced = await recorded_scenarios(tmp_path, build_memory_service)
+    assert produced['earlier-alone']['results'][0][RELATED_NOTES_KEY]
+    recorded = json.loads(OBSERVATIONS.read_text()) if OBSERVATIONS.exists() else None
+    if produced != recorded:
+        print(json.dumps(produced, indent=2, ensure_ascii=False, sort_keys=True))
+    assert produced == recorded, f'{OBSERVATIONS} no longer matches the handlers; re-record it from the output above'
