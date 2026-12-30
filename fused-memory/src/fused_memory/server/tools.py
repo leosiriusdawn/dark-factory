@@ -4424,7 +4424,6 @@ def create_mcp_server(
                 project_id=project_id,
                 write_key=write_key,
                 write_op_id=write_op_id,
-                category=category or '',
                 content=content,
                 decision=triage_decision,
                 caller_controls=caller_controls,

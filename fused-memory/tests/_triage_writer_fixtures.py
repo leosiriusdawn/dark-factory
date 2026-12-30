@@ -322,7 +322,7 @@ class WriterRig:
 def live_request(write_op_id: str, content: str = CHILD_TEXT) -> LiveRequest:
     """A fresh, bound, judged amendment of the parent, as the handler hands it to ``propose``."""
     return LiveRequest(
-        project_id=PROJECT, write_key=f'wk-{write_op_id}', write_op_id=write_op_id, category='procedural_knowledge',
+        project_id=PROJECT, write_key=f'wk-{write_op_id}', write_op_id=write_op_id,
         content=content, decision=attach_decision(PARENT_ID), caller_controls=frozenset(), dual_write=False,
         previews_readable=True,
     )

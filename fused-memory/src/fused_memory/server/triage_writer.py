@@ -42,8 +42,7 @@ from types import MappingProxyType
 from typing import Any, Final, Protocol
 
 from fused_memory.maintenance.link_heal_store import text_sha256
-from fused_memory.maintenance.triage_readers import normalized
-from fused_memory.memory_metadata import RelatedNoteReference, child_parent_id
+from fused_memory.memory_metadata import RelatedNoteReference
 from fused_memory.models.memory import AddMemoryResponse, Mem0WriteState
 from fused_memory.server.triage_candidate import (
     CANDIDATE_POLICY,
@@ -61,6 +60,7 @@ from fused_memory.server.triage_controller import (
     TriageController,
     mem0_parent_reader,
 )
+from fused_memory.server.triage_duplicates import DuplicateProbe, mem0_duplicate_probe
 from fused_memory.server.triage_observer import ParentReader
 from fused_memory.server.write_triage import BandDecision
 from fused_memory.services.write_journal import IntentAuthorization, Mem0IntentNotCommitted
@@ -77,7 +77,6 @@ __all__ = [
     'TriageWriter',
     'WriterStatus',
     'build_triage_writer',
-    'mem0_duplicate_probe',
 ]
 
 #: The total extra work one write may take, validation included (PRD §1).
@@ -86,11 +85,6 @@ LIVE_BUDGET_SECONDS: Final = CANDIDATE_POLICY.budget_seconds
 CANCELLATION_ALLOWANCE_SECONDS: Final = 0.1
 #: The longest the intent gate may hold the journal's write unit.
 GATE_SECONDS: Final = 1.0
-#: The search hits the duplicate probe compares.
-DUPLICATE_PROBE_LIMIT: Final = 5
-
-#: ``duplicate_probe(project_id, category, content)``: whether a standalone in scope already holds *content*.
-DuplicateProbe = Callable[[str, str, str], Awaitable[bool]]
 
 
 class StandaloneWrite(Protocol):
@@ -159,7 +153,6 @@ class LiveRequest:
     project_id: str
     write_key: str
     write_op_id: str | None
-    category: str
     content: str = field(repr=False)
     decision: BandDecision
     caller_controls: frozenset[CallerControl]
@@ -481,7 +474,7 @@ class TriageWriter:
                 current = await self._parent_reader(request.project_id, override.target.memory_id)
                 if not _same_target(current, override.target):
                     return LiveKeep.TARGET_CHANGED
-                if await self._duplicate_probe(request.project_id, request.category, request.content):
+                if await self._duplicate_probe(request.project_id, request.content):
                     return LiveKeep.DUPLICATE_RISK
         except TimeoutError:
             return await self._past_deadline(grant, override.deadline) or LiveKeep.LATE
@@ -510,23 +503,6 @@ def _reference(request: LiveRequest, target: TargetRecord) -> RelatedNoteReferen
         )
     except ValueError:
         return None
-
-
-def mem0_duplicate_probe(memory_service: Any) -> DuplicateProbe:
-    """The production :data:`DuplicateProbe`: a Mem0 search in scope for a standalone with the same normalized text.
-
-    Normalized as the readers compare (``maintenance/triage_readers.py::normalized``).
-    """
-
-    async def probe(project_id: str, category: str, content: str) -> bool:
-        hits = await memory_service.search(
-            query=content, project_id=project_id, categories=[category], stores=['mem0'],
-            limit=DUPLICATE_PROBE_LIMIT, anchor_topics=False,
-        )
-        wanted = normalized(content)
-        return any(child_parent_id(hit.metadata) is None and normalized(hit.content) == wanted for hit in hits)
-
-    return probe
 
 
 def build_triage_writer(controller: TriageController, memory_service: Any) -> TriageWriter:

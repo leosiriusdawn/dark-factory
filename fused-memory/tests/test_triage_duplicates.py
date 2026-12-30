@@ -19,6 +19,8 @@ from fused_memory.server.write_triage import PARENT_ID_KEY
 
 pytestmark = pytest.mark.medium
 
+#: How a stored amendment says whose child it is.
+CHILD = {'kind': 'amendment', PARENT_ID_KEY: 'm-parent'}
 TEXT = 'Invoices are batched hourly by the billing worker.'
 
 
@@ -46,7 +48,7 @@ class TestWhatCountsAsADuplicate:
 
     @pytest.mark.asyncio
     async def test_a_child_another_project_or_another_text_does_not(self, mem0: ShadowMem0, probe: DuplicateProbe):
-        mem0.put('m-child', TEXT, **{PARENT_ID_KEY: 'm-parent'})
+        mem0.put('m-child', TEXT, **CHILD)
         mem0.put('m-elsewhere', TEXT, project_id='reify')
         mem0.put('m-other', f'{TEXT} Retries wait.')
 
@@ -81,10 +83,10 @@ class TestWhatTheProbeCannotTell:
     @pytest.mark.asyncio
     async def test_a_full_window_of_the_same_text_counts(self, mem0: ShadowMem0, probe: DuplicateProbe):
         for n in range(DUPLICATE_PROBE_LIMIT - 1):
-            mem0.put(f'm-child-{n}', TEXT, **{PARENT_ID_KEY: 'm-parent'})
+            mem0.put(f'm-child-{n}', TEXT, **CHILD)
         assert await probe(PROJECT, TEXT) is False
 
-        mem0.put('m-child-last', TEXT, **{PARENT_ID_KEY: 'm-parent'})
+        mem0.put('m-child-last', TEXT, **CHILD)
 
         assert await probe(PROJECT, TEXT) is True
 
