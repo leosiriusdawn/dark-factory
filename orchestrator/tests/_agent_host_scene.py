@@ -25,6 +25,7 @@ from typing import Any
 
 import pytest
 import yaml
+from df_pytest_child_env import workspace_child_env
 
 from orchestrator.agent_bootstrap import AgentHostProof, check_agent_host, ensure_agent_host
 from orchestrator.agent_host_readiness import AgentHostReport
@@ -78,7 +79,7 @@ printf '{"code_sha": "%s", "wire_fingerprint": "%s"}\n' "$sha" "$(printf 'a%.0s'
 BIN
 cat > .venv/bin/python <<'BIN'
 #!/usr/bin/env bash
-exec @@PYTHON@@ @@HOST@@/gate_python.py "$(cd "$(dirname "$0")/../.." && pwd)" "$@"
+PYTHONPATH=@@PYTHONPATH@@ exec @@PYTHON@@ @@HOST@@/gate_python.py "$(cd "$(dirname "$0")/../.." && pwd)" "$@"
 BIN
 chmod +x .venv/bin/orchestrator .venv/bin/python
 '''
@@ -242,7 +243,10 @@ def build_agent_host_scene(root: Path, monkeypatch: pytest.MonkeyPatch) -> Agent
         subprocess.run(['git', 'init', '-q', '--bare', str(host / repository)], check=True)
     shutil.copytree(approved, host / 'home/.claude')
     executable(host / 'home/.local/bin/orchestrator', (_REPO_ROOT / 'scripts/deploy/agent-gate-shim.sh').read_text())
-    substitutions = {'@@HOST@@': shlex.quote(str(host)), '@@PYTHON@@': shlex.quote(sys.executable)}
+    substitutions = {
+        '@@HOST@@': shlex.quote(str(host)), '@@PYTHON@@': shlex.quote(sys.executable),
+        '@@PYTHONPATH@@': shlex.quote(workspace_child_env()['PYTHONPATH']),
+    }
     uv = _FAKE_UV
     for name, value in substitutions.items():
         uv = uv.replace(name, value)

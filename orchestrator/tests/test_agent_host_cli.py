@@ -11,6 +11,7 @@ import pytest
 import yaml
 from _agent_host_scene import HOST_NAME, PROJECT_ID, AgentHostScene, build_agent_host_scene
 from click.testing import CliRunner, Result
+from df_pytest_child_env import workspace_child_env
 
 from orchestrator.agent_host_readiness import Requirement
 from orchestrator.cli import main
@@ -150,6 +151,6 @@ def test_the_group_lists_check():
 def test_the_cli_does_not_load_the_bootstrap_until_it_is_asked():
     loaded = subprocess.run(
         [sys.executable, '-c', 'import sys, orchestrator.cli; print("orchestrator.agent_bootstrap" in sys.modules)'],
-        capture_output=True, text=True, check=True, timeout=120,
+        env=workspace_child_env(), capture_output=True, text=True, check=True, timeout=120,
     ).stdout
     assert loaded.strip() == 'False'
