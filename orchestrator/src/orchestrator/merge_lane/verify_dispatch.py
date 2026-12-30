@@ -723,8 +723,9 @@ class VerifyDispatcher:
         no await separates the reservation from the verify task that builds the
         chain (task 7824).
         """
-        divergence, guard_main = await self._observe_verify_base(item)
+        guard_main = await self._read_guard_main()
         landed = await self._base_landed(item, guard_main)
+        divergence = self._observe_verify_base(item, guard_main, landed)
         stacked_on, rebased_heads = self._frontier.frontier_base_commits()
         facts = MergeVerifyDispatchFacts(
             runner_reason=lease.reason,
@@ -743,6 +744,14 @@ class VerifyDispatcher:
             divergence=divergence,
             base_on_main=landed is True,
         )
+
+    async def _read_guard_main(self) -> str | None:
+        """This dispatch's fresh main, or None on any git error (fail-open)."""
+        guard_main: str | None = None
+        with contextlib.suppress(Exception):
+            guard_main = await self._git_ops().get_main_sha()
+            self._main_tip.note_main_sha(guard_main)
+        return guard_main
 
     async def _base_landed(self, item: RealMergeItem, guard_main: str | None) -> bool | None:
         """Whether main contains *item*'s base: ``None`` when undecided (no
@@ -768,22 +777,20 @@ class VerifyDispatcher:
             )
             return None
 
-    async def _observe_verify_base(
-        self, item: RealMergeItem,
-    ) -> tuple[VerifyBaseDivergence | None, str | None]:
-        """The PRD §5.3 frozen-tip detector, fail-open on any git error.
+    def _observe_verify_base(
+        self, item: RealMergeItem, guard_main: str | None, landed: bool | None,
+    ) -> VerifyBaseDivergence | None:
+        """The PRD §5.3 verify-base detector, skipped when main was unreadable.
 
         A detector, never a refusal (esc-3206-3): INV-3 enforces soundness at
         adoption. Making the detector raise would be swallowed here, and a
         refusal returning from this window would leak the lease.
         """
-        divergence: VerifyBaseDivergence | None = None
-        guard_main: str | None = None
+        if guard_main is None:
+            return None
         with contextlib.suppress(Exception):
-            guard_main = await self._git_ops().get_main_sha()
-            self._main_tip.note_main_sha(guard_main)
-            divergence = self._frontier.verify_base_divergence(item, guard_main)
-        return divergence, guard_main
+            return self._frontier.verify_base_divergence(item, guard_main, landed)
+        return None
 
     def _start_verify(
         self, item: RealMergeItem, lease: HostLease, placement: _Placement,

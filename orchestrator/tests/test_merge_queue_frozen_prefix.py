@@ -1617,8 +1617,11 @@ class _DetectorScene:
     main: str
     calls: list[dict[str, Any]] = dataclasses.field(default_factory=list)
 
-    def facts(self) -> dict[str, Any]:
-        """The one launched verify's merge_verify dispatch fields."""
+    async def facts(self, entry: InflightEntry) -> dict[str, Any]:
+        """The merge_verify dispatch fields handed to *entry*'s verify, the
+        only one launched; its task runs first, so the call is recorded."""
+        assert entry.verify_task is not None
+        await asyncio.wait({entry.verify_task})
         [call] = self.calls
         return call['dispatch_facts'].event_fields()
 
@@ -1688,7 +1691,7 @@ class TestVerifyBaseDetectorKey:
         assert published[0]['base_landed'] is False
         filed = scene.filed()
         assert len(filed) == 1 and filed[0].level == 1
-        assert scene.facts()['base_relation'] == 'unlanded'
+        assert (await scene.facts(entry))['base_relation'] == 'unlanded'
         await _settle(entry)
 
     async def test_a_failed_filing_neither_blocks_dispatch_nor_goes_silent(
@@ -1787,7 +1790,7 @@ class TestVerifyBaseDetectorKey:
 
         assert scene.filed() == []
         assert worker.snapshot()['verify_base_divergences'] == []
-        assert scene.facts()['base_relation'] == 'main'
+        assert (await scene.facts(entry))['base_relation'] == 'main'
         await _settle(entry)
 
     async def test_a_fresh_build_on_main_behind_a_red_frozen_entry_is_silent(
@@ -1854,7 +1857,7 @@ class TestVerifyBaseDetectorKey:
 
         assert scene.filed() == []
         assert scene.worker.snapshot()['verify_base_divergences'] == []
-        facts = scene.facts()
+        facts = await scene.facts(entry)
         assert (facts['base_relation'], facts['anchor_reason']) == ('older_main', 'no_permit')
         await _settle(entry)
 
@@ -1880,7 +1883,7 @@ class TestVerifyBaseDetectorKey:
         assert record.kind is VerifyBaseDivergenceKind.OFF_FROZEN_TIP
         assert record.base_landed is False
         assert record.expected_tip == scene.c_g
-        assert scene.facts()['base_relation'] == relation
+        assert (await scene.facts(entry))['base_relation'] == relation
         await _settle(entry)
 
     async def test_an_item_on_the_live_tip_records_nothing(

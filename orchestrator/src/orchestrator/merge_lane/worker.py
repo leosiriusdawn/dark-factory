@@ -6434,8 +6434,8 @@ class SpeculativeMergeWorker:
                 has_inflight_verify=lambda: any(e.in_verify_frontier for e in self._inflight),
                 frontier_depth=lambda: self._verify_frontier_depth(),
                 frontier_base_commits=lambda: self._frontier_base_commits(),
-                verify_base_divergence=lambda item, main: (
-                    self._verify_base_divergence_at_dispatch(item, main)
+                verify_base_divergence=lambda item, main, landed: (
+                    self._verify_base_divergence_at_dispatch(item, main, landed)
                 ),
                 live_trees=lambda: self._live_tested_trees(),
             ),
@@ -8281,9 +8281,11 @@ class SpeculativeMergeWorker:
         self,
         item: SpeculativeItem,
         main_sha: str,
+        base_landed: bool | None,
     ) -> VerifyBaseDivergence | None:
-        """Detect, log and escalate a real-verify dispatched off both the
-        frozen tip and the newest live tip (PRD §5.3; task 11002).
+        """Detect, log and escalate a real-verify dispatched on an unlanded
+        base off both the frozen tip and the newest live tip (PRD §5.3; tasks
+        11002 and 9482).
 
         A DETECTOR, never a refusal (esc-3206-3): it changes no control flow
         and mutates no lane state.  The soundness property §5.3 reaches for is
@@ -8294,7 +8296,8 @@ class SpeculativeMergeWorker:
 
         Called from VerifyDispatcher.dispatch immediately before launching the real-verify
         task, with that call's freshly fetched main (fail-open: skipped on a
-        get_main_sha error).  VerifyDispatcher.dispatch stamps the returned record on the
+        get_main_sha error) and its *base_landed*, whether that main contains
+        the base (None: undecided).  VerifyDispatcher.dispatch stamps the returned record on the
         entry, so the WARNING, the L1 and :meth:`verify_base_divergences` are
         one computation.  The policy, fell-to-main carve-out included, is
         :func:`detect_verify_base_divergence`.
@@ -8305,6 +8308,7 @@ class SpeculativeMergeWorker:
             item,
             self.frozen_prefix_tip(main_sha),
             live_tip=None if live_tip is None else live_tip.sha,
+            base_landed=base_landed,
             verify_depth=len(self.frozen_prefix()),
             observed_at=self._clock.now(),
         )
@@ -8313,13 +8317,14 @@ class SpeculativeMergeWorker:
         logger.warning(
             'ε=1890 §5.3 guard (verify-base detector): task %s (rid=%s) dispatched for '
             'real-verify against a base (%r) that is NOT the frozen-prefix tip '
-            "(%r) nor the newest live tip; verify_depth=%d.  Recorded in snapshot()['verify_base_divergences'] "
+            "(%r) nor the newest live tip; base_landed=%r; verify_depth=%d.  Recorded in snapshot()['verify_base_divergences'] "
             'and filed as an L1 merge_verify_base_divergence; control flow '
             'unchanged (esc-3206-3, PRD §5.3).',
             divergence.task_id,
             divergence.request_id,
             divergence.base_sha,
             divergence.expected_tip,
+            divergence.base_landed,
             divergence.verify_depth,
         )
         try:

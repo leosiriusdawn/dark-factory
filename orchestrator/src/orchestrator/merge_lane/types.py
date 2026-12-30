@@ -1880,23 +1880,25 @@ class VerifyBaseFacts:
 
 class VerifyBaseDivergenceKind(StrEnum):
     """Which item a :class:`VerifyBaseDivergence` caught off the tip: an
-    ordinary stacked dispatch, or a recovery re-merge re-anchored on a live
-    tip that died or was vacated before dispatch
+    ordinary stacked dispatch, or a recovery re-merge whose re-anchored tip
+    was, by dispatch, neither tip: it died, was vacated or was superseded
     (plans/merge-lane-policy-prd.md D12)."""
 
     OFF_FROZEN_TIP = 'off_frozen_tip'
-    REANCHOR_ONTO_DEAD_TIP = 'reanchor_onto_dead_tip'
+    REANCHORED_OFF_TIP = 'reanchored_off_tip'
 
 
 @dataclass(frozen=True)
 class VerifyBaseDivergence:
-    """A real-verify dispatched on a base that was not the frozen-prefix tip
-    (PRD §5.3, task 5302).
+    """A real-verify dispatched on an unlanded base off both the frozen-prefix
+    tip and the newest live tip (PRD §5.3, tasks 5302 and 9482).
 
     Recorded once, at dispatch, against that moment's freshly read main, so a
     later move of main can never create or change one.  ``verify_depth`` is
     the frozen-prefix height the verify joined; ``observed_at`` is the lane
-    clock's reading at dispatch; ``kind`` says which item it caught.
+    clock's reading at dispatch; ``base_landed`` is False when git said main
+    does not contain the base and None when it could not decide; ``kind`` says
+    which item it caught.
     """
 
     request_id: str
@@ -1905,9 +1907,10 @@ class VerifyBaseDivergence:
     expected_tip: str
     verify_depth: int
     observed_at: float
+    base_landed: bool | None
     kind: VerifyBaseDivergenceKind = VerifyBaseDivergenceKind.OFF_FROZEN_TIP
 
-    def to_wire(self) -> dict[str, str | int | float]:
+    def to_wire(self) -> dict[str, str | int | float | None]:
         return {
             'request_id': self.request_id,
             'task_id': self.task_id,
@@ -1915,6 +1918,7 @@ class VerifyBaseDivergence:
             'expected_tip': self.expected_tip,
             'verify_depth': self.verify_depth,
             'observed_at': self.observed_at,
+            'base_landed': self.base_landed,
             'kind': self.kind.value,
         }
 

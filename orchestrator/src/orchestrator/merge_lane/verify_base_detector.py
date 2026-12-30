@@ -1,11 +1,10 @@
 """The §5.3 verify-base detector: what counts as a dispatch-time divergence,
 and how one is escalated.
 
-A real verify should start on the frozen-prefix tip (plans/two-layer-merge-queue-prd.md
-§5.3), or on the base policy's newest live tip beneath it
-(plans/merge-lane-policy-prd.md D1 as amended by task 11002).  The rule is a DETECTOR, not an invariant: it is judged once, when the
-verify is dispatched, against that moment's main, and a hit is recorded and
-escalated but never refused.  Refusing would be enforcement at dispatch, which
+The rule, and which bases it exempts, is plans/two-layer-merge-queue-prd.md §5.3
+as amended by task 9482.  It is a DETECTOR, not an invariant: it is judged once,
+when the verify is dispatched, against that moment's main, and a hit is recorded
+and escalated but never refused.  Refusing would be enforcement at dispatch, which
 esc-3206-3 ruled out; the soundness property belongs to INV-3, which voids a
 verdict built on a dead base at adoption.
 """
@@ -35,11 +34,16 @@ def detect_verify_base_divergence(
     expected_tip: str,
     *,
     live_tip: str | None = None,
+    base_landed: bool | None,
     verify_depth: int,
     observed_at: float,
 ) -> VerifyBaseDivergence | None:
-    """The divergence *item* commits by verifying off both *expected_tip*
-    and the base policy's *live_tip*, or None.
+    """The divergence *item* commits by verifying on an unlanded base off both
+    *expected_tip* and the base policy's *live_tip*, or None.
+
+    *base_landed* is the dispatch's own answer to "does main contain the
+    base?".  A landed base is never a divergence; an undecided one (None) is
+    judged unlanded (PRD §5.3 as amended by task 9482).
 
     Only a real merge has a verify base.  A recovery re-merge that fell to
     main targets main by construction, so it is carved out (PRD §5.3; task
@@ -49,7 +53,12 @@ def detect_verify_base_divergence(
     tip when the newest frontier entry cannot land (task 11002), so a base on
     either is no divergence; the frozen-prefix tip stays the recorded one.
     """
-    if not isinstance(item, RealMergeItem) or not item.base_sha or fell_to_main(item.remerge_base):
+    if (
+        base_landed is True
+        or not isinstance(item, RealMergeItem)
+        or not item.base_sha
+        or fell_to_main(item.remerge_base)
+    ):
         return None
     base = item.base_sha.strip()
     if base == expected_tip.strip() or (live_tip is not None and base == live_tip.strip()):
@@ -61,13 +70,14 @@ def detect_verify_base_divergence(
         expected_tip=expected_tip,
         verify_depth=verify_depth,
         observed_at=observed_at,
+        base_landed=base_landed,
         kind=_kind_of(item.remerge_base),
     )
 
 
 def _kind_of(anchor: RemergeBase | None) -> VerifyBaseDivergenceKind:
     if anchor is not None and anchor.speculative:
-        return VerifyBaseDivergenceKind.REANCHOR_ONTO_DEAD_TIP
+        return VerifyBaseDivergenceKind.REANCHORED_OFF_TIP
     return VerifyBaseDivergenceKind.OFF_FROZEN_TIP
 
 
@@ -138,7 +148,7 @@ def alarm_verify_base_divergence(
             'fresh_dequeue_offer offers no tip then, so it falls to main by '
             'design.  A recovery re-merge '
             'that fell to main is exempt and the cached main is never read, '
-            'so neither explains a hit; a reanchor_onto_dead_tip hit means a '
+            'so neither explains a hit; a reanchored_off_tip hit means a '
             're-anchored tip died or was vacated between re-merge and '
             'dispatch (expected 0; plans/merge-lane-policy-prd.md D12).'
         ),
