@@ -9,19 +9,13 @@ from __future__ import annotations
 
 import os
 import resource
-from collections.abc import Mapping
+from collections.abc import Collection, Mapping
 from types import MappingProxyType
 from typing import Final
 
-from orchestrator.verify_cache.units.collector import Checkout
-from orchestrator.verify_cache.units.documents import (
-    SESSION_VARIABLE_PREFIX,
-    LaunchSpec,
-    Policy,
-    ProcessStart,
-    RecordedLaunch,
-)
-from orchestrator.verify_cache.units.observations import Asker, input_file
+from orchestrator.verify_cache.units.documents import SESSION_VARIABLE_PREFIX, LaunchSpec, Policy
+from orchestrator.verify_cache.units.observations import Moment, input_file
+from orchestrator.verify_cache.units.parts import ProcessStart, RecordedLaunch
 
 #: Linux's RLIMIT_LOCKS, which Python's resource module does not name.
 _RLIMIT_LOCKS: Final = 10
@@ -35,10 +29,16 @@ _LIMITS: Final = MappingProxyType({
 })
 
 
-def process_start_now(policy: Policy, environ: Mapping[str, str]) -> ProcessStart:
-    """This process's start: *environ* without the session's variables, with the policy's removed
-    variables removed and its fixed ones set, and this process's processor count, affinity and limits."""
-    env = {name: value for name, value in environ.items() if not name.startswith(SESSION_VARIABLE_PREFIX)}
+def process_start_now(
+    policy: Policy, environ: Mapping[str, str], *, dispatcher_variables: Collection[str] = (),
+) -> ProcessStart:
+    """This process's start: *environ* without the session's variables and *dispatcher_variables*,
+    with the policy's removed variables removed and its fixed ones set, and this process's processor
+    count, affinity and limits."""
+    env = {
+        name: value for name, value in environ.items()
+        if not name.startswith(SESSION_VARIABLE_PREFIX) and name not in dispatcher_variables
+    }
     for removed in policy.remove:
         env.pop(removed.name, None)
     env.update((fixed.name, fixed.value) for fixed in policy.fix)
@@ -50,9 +50,9 @@ def process_start_now(policy: Policy, environ: Mapping[str, str]) -> ProcessStar
     )
 
 
-def recorded_launch(spec: LaunchSpec, checkout: Checkout, asker: Asker, start: ProcessStart) -> RecordedLaunch:
-    """The launch a recording keeps: *start*, each of *spec*'s files by its answer now, and its facts."""
-    files = (input_file(path, checkout.roots, checkout.tree, asker) for path in spec.files)
+def recorded_launch(spec: LaunchSpec, moment: Moment, start: ProcessStart) -> RecordedLaunch:
+    """The launch a recording keeps: *start*, each of *spec*'s files by its answer at *moment*, and its facts."""
+    files = (input_file(path, moment) for path in spec.files)
     return RecordedLaunch(
         start, MappingProxyType({file.path: file.answer for file in files}), MappingProxyType(dict(spec.facts)),
     )

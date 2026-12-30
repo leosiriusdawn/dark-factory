@@ -742,7 +742,7 @@ class TestHostAllocatorCancelReleaseIdempotent:
 # ---------------------------------------------------------------------------
 
 
-_STATE_KEYS = {'name', 'is_local', 'slot_state', 'quarantined'}
+_STATE_KEYS = {'name', 'is_local', 'slot_state', 'quarantined', 'membership'}
 
 
 @pytest.mark.asyncio
@@ -781,7 +781,7 @@ class TestHostAllocatorStateAccessors:
         assert [h['name'] for h in states] == alloc.host_names
 
     async def test_host_states_uniform_schema(self):
-        """Every entry carries exactly {name, is_local, slot_state, quarantined}."""
+        """Every entry carries exactly {name, is_local, slot_state, quarantined, membership}."""
         alloc = self._make_allocator()
         for entry in alloc.host_states():
             assert set(entry) == _STATE_KEYS, (
@@ -2879,3 +2879,212 @@ class TestHostAllocatorAcquireNamedRemote:
 
         assert alloc.acquire_remote(name='nowhere') is None
         assert alloc.free_host_count() == 3
+
+
+async def _no_sleep(_secs: float) -> None:
+    return None
+
+
+class _DropLog:
+    """Records the allocator's on_dropped(runner, parked_at_retire) calls, by host name."""
+
+    def __init__(self) -> None:
+        self.calls: list[tuple[str, bool]] = []
+
+    def __call__(self, runner, parked_at_retire: bool) -> None:
+        self.calls.append((runner.name, parked_at_retire))
+
+
+def _membership_allocator(*remotes, quarantine=None):
+    from orchestrator.verify_runner import HostAllocator
+
+    dropped = _DropLog()
+    alloc = HostAllocator(
+        list(remotes), quarantine=quarantine if quarantine is not None else set(), on_dropped=dropped,
+    )
+    return alloc, dropped
+
+
+def _membership(alloc) -> dict[str, str]:
+    return {row['name']: row['membership'] for row in alloc.host_states()}
+
+
+@pytest.mark.asyncio
+class TestHostAllocatorMembership:
+    """admit/retire/undrain: membership is its own dimension beside slot state (task 11735)."""
+
+    async def test_an_admitted_host_is_a_free_remote(self):
+        alloc, _ = _membership_allocator()
+        box = _FakeRemoteRunner('box')
+
+        alloc.admit(box)
+
+        lease = alloc.acquire_remote()
+        assert lease is not None and (lease.name, lease.runner) == ('box', box)
+        assert alloc.host_names == ['local', 'box']
+
+    async def test_admitting_a_managed_name_is_refused_naming_it(self):
+        alloc, _ = _membership_allocator(_FakeRemoteRunner('laptop'))
+
+        with pytest.raises(ValueError, match='laptop'):
+            alloc.admit(_FakeRemoteRunner('laptop'))
+        with pytest.raises(ValueError, match='local'):
+            alloc.admit(_FakeRemoteRunner('local'))
+
+    async def test_a_free_host_is_dropped_at_once_and_local_takes_its_place(self):
+        from orchestrator.merge_verify_facts import RunnerReason
+
+        alloc, dropped = _membership_allocator(_FakeRemoteRunner('laptop'))
+
+        assert alloc.retire('laptop') == 'dropped'
+
+        assert alloc.host_names == ['local']
+        assert alloc.remote_runner('laptop') is None
+        assert alloc.park_epoch('laptop') is None
+        assert not alloc.is_draining('laptop')
+        lease = await alloc.acquire(_local_factory, policy='prefer_remote')
+        assert lease is not None and lease.name == 'local'
+        assert lease.reason is RunnerReason.LOCAL_ONLY_RULE
+        assert dropped.calls == [('laptop', False)]
+
+    async def test_a_parked_host_is_dropped_with_its_park_recorded(self):
+        laptop = _FakeRemoteRunnerCancellable('laptop', cancel_rc=1, probe_sequence=[False])
+        alloc, dropped = _membership_allocator(laptop)
+        lease = alloc.acquire_remote(name='laptop')
+        assert await alloc.cancel_and_release(lease, sleep=_no_sleep, max_attempts=1) is False
+        assert alloc.is_parked('laptop')
+
+        assert alloc.retire('laptop') == 'dropped'
+
+        assert not alloc.is_parked('laptop') and alloc.park_epoch('laptop') is None
+        assert alloc.host_names == ['local']
+        assert dropped.calls == [('laptop', True)]
+
+    async def test_a_busy_host_drains_and_leaves_on_release(self):
+        alloc, dropped = _membership_allocator(_FakeRemoteRunner('laptop'))
+        lease = alloc.acquire_remote(name='laptop')
+        assert lease is not None
+
+        assert alloc.retire('laptop') == 'draining'
+
+        (row,) = [row for row in alloc.host_states() if row['name'] == 'laptop']
+        assert (row['membership'], row['slot_state']) == ('draining', 'busy')
+        assert alloc.is_draining('laptop') and alloc.draining_hosts() == frozenset({'laptop'})
+        fallback = await alloc.acquire(_local_factory, policy='prefer_remote')
+        assert fallback is not None and fallback.name == 'local'
+        await alloc.release(fallback)
+        assert alloc.acquire_remote(name='laptop') is None
+        assert alloc.unleased_remote() is None
+        assert dropped.calls == []
+
+        await alloc.release(lease)
+
+        assert alloc.host_names == ['local']
+        assert alloc.draining_hosts() == frozenset()
+        assert dropped.calls == [('laptop', False)]
+
+    async def test_a_draining_host_whose_cancel_fails_is_dropped_not_parked(self):
+        laptop = _FakeRemoteRunnerCancellable('laptop', cancel_rc=1, probe_sequence=[False])
+        alloc, dropped = _membership_allocator(laptop)
+        lease = alloc.acquire_remote(name='laptop')
+        assert alloc.retire('laptop') == 'draining'
+
+        clean = await alloc.cancel_and_release(lease, sleep=_no_sleep, max_attempts=1)
+
+        assert clean is False
+        assert not alloc.is_parked('laptop')
+        assert 'laptop' not in alloc.host_names
+        assert [row['slot_state'] for row in alloc.host_states()] == ['free']
+        assert dropped.calls == [('laptop', True)]
+
+    async def test_a_draining_host_benched_on_release_is_dropped_and_not_quarantined(self):
+        quarantine: set[str] = set()
+        alloc, dropped = _membership_allocator(_FakeRemoteRunner('laptop'), quarantine=quarantine)
+        lease = alloc.acquire_remote(name='laptop')
+        assert lease is not None
+        assert alloc.retire('laptop') == 'draining'
+
+        await alloc.quarantine_and_release(lease)
+
+        assert 'laptop' not in alloc.host_names
+        assert quarantine == set()
+        assert dropped.calls == [('laptop', False)]
+
+    async def test_undrain_keeps_the_running_lease_and_its_release_frees_the_host(self):
+        alloc, dropped = _membership_allocator(_FakeRemoteRunner('laptop'))
+        lease = alloc.acquire_remote(name='laptop')
+        assert lease is not None
+        assert alloc.retire('laptop') == 'draining'
+
+        assert alloc.undrain('laptop') is True
+
+        assert _membership(alloc)['laptop'] == 'active'
+        assert alloc.is_busy('laptop')
+        await alloc.release(lease)
+        assert not alloc.is_busy('laptop') and 'laptop' in alloc.host_names
+        assert dropped.calls == []
+        assert alloc.undrain('laptop') is False
+
+    async def test_a_claimant_waiting_on_a_dropped_host_is_failed_and_leaves_no_claim(self):
+        import asyncio
+
+        from orchestrator.verify_runner import HostRetired
+
+        alloc, _ = _membership_allocator(_FakeRemoteRunner('laptop'))
+        holder = alloc.acquire_remote(name='laptop')
+        assert holder is not None
+        claimant = await _parked_on_remote(alloc, 'laptop')
+        assert alloc.retire('laptop') == 'draining'
+
+        await alloc.release(holder)
+        await asyncio.sleep(0)
+
+        with pytest.raises(HostRetired, match='laptop'):
+            await claimant
+        alloc.admit(_FakeRemoteRunner('laptop'))
+        again = alloc.acquire_remote(name='laptop')
+        assert again is not None
+        await alloc.release(again)
+        assert not alloc.is_busy('laptop')
+
+    async def test_a_claimant_cancelled_after_its_handover_on_a_retired_host_lets_the_host_leave(self):
+        import asyncio
+
+        alloc, dropped = _membership_allocator(_FakeRemoteRunner('laptop'))
+        holder = alloc.acquire_remote(name='laptop')
+        assert holder is not None
+        claimant = await _parked_on_remote(alloc, 'laptop')
+        await alloc.release(holder)
+        assert alloc.retire('laptop') == 'draining'
+
+        claimant.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await claimant
+
+        assert dropped.calls == [('laptop', False)]
+        assert 'laptop' not in alloc.host_names
+
+    async def test_a_claim_on_a_draining_host_is_refused_at_once(self):
+        from orchestrator.verify_runner import HostRetired
+
+        alloc, _ = _membership_allocator(_FakeRemoteRunner('laptop'))
+        alloc.acquire_remote(name='laptop')
+        assert alloc.retire('laptop') == 'draining'
+
+        with pytest.raises(HostRetired, match='laptop'):
+            await alloc.acquire_remote_when_free('laptop')
+
+    async def test_retire_answers_absent_for_an_unmanaged_name_and_refuses_local(self):
+        alloc, dropped = _membership_allocator()
+
+        assert alloc.retire('ghost') == 'absent'
+        with pytest.raises(ValueError, match='local'):
+            alloc.retire('local')
+        assert dropped.calls == []
+
+    async def test_every_host_row_carries_its_membership(self):
+        alloc, _ = _membership_allocator(_FakeRemoteRunner('a'), _FakeRemoteRunner('b'))
+        alloc.acquire_remote(name='b')
+        alloc.retire('b')
+
+        assert _membership(alloc) == {'local': 'active', 'a': 'active', 'b': 'draining'}

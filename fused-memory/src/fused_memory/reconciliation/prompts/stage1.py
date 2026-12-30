@@ -9,6 +9,13 @@ from fused_memory.memory_metadata import (
     render_metadata_vocabulary_guidance,
 )
 from fused_memory.models.reconciliation import FindingSeverity
+from fused_memory.recon_state.consolidation_gate import (
+    render_consolidation_gate_section,
+)
+from fused_memory.recon_state.preservation_specimen_guard import (
+    PRESERVED_SPECIMEN_COMPONENTS_KEY,
+    preservation_mem0_filters,
+)
 from fused_memory.recon_state.recon_pool_map import (
     CYCLE_SUMMARY_KIND,
     CYCLE_SUMMARY_RECORD_TYPE_LEDGER_STAMP,
@@ -21,9 +28,7 @@ from fused_memory.recon_state.recon_self_model import (
     render_source_completion_section,
     render_suppression_schema_section,
 )
-from fused_memory.reconciliation.consolidation_gate import (
-    render_consolidation_gate_section,
-)
+from fused_memory.recon_state.task_filter import ACTIVE_TASK_TREE_HEADER
 from fused_memory.reconciliation.gate_owned_finding_phrasing import (
     render_gate_owned_action_norm,
 )
@@ -33,10 +38,6 @@ from fused_memory.reconciliation.internal_writers import (
 from fused_memory.reconciliation.live_workflow_section import (
     NOT_LIVE_TOKEN,
     render_live_workflow_authority_rules,
-)
-from fused_memory.reconciliation.preservation_specimen_guard import (
-    PRESERVED_SPECIMEN_COMPONENTS_KEY,
-    preservation_mem0_filters,
 )
 from fused_memory.reconciliation.prompts import (
     AMEND_AND_EPISODE_TOOLS_BLOCK,
@@ -56,7 +57,6 @@ from fused_memory.reconciliation.prompts import (
 from fused_memory.reconciliation.stage1_stall_detector import (
     STAGE1_GATE_BACKLOG_STALL_THRESHOLD_SECS,
 )
-from fused_memory.reconciliation.task_filter import ACTIVE_TASK_TREE_HEADER
 
 _STAGE1_GATE_STALL_THRESHOLD_HOURS = int(
     STAGE1_GATE_BACKLOG_STALL_THRESHOLD_SECS // 3600

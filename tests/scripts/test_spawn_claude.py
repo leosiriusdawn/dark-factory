@@ -46,6 +46,13 @@ from _fake_t3_server import (
     replies_in_turn,
 )
 from _t3_catalogue import NON_CLAUDE_EFFORT_PROVIDERS
+from held_claude_launch import (
+    HeldClaude,
+    WatchdogStillRunning,
+    await_watchdog_return,
+    run_launcher_holding,
+    write_held_claude,
+)
 from shared.session import reaper as session_reaper
 from shared.session import records as session_records
 from shared.testing_ceiling_anchors import WHOLE_TREE_SCAN_TEST_TIMEOUT
@@ -387,14 +394,12 @@ def _wait_for_path(
 # _NOT_FLAGGED_GRACE_BASE_SECS), whereas a readiness-wait cap IS paid in full
 # on the failure path, so it stays tight rather than inheriting that raise.
 #
-# Headroom against the real per-test ceiling: `pytest --collect-only` reports
-# configfile: pyproject.toml (the repo root, which sets no `timeout`); the
-# value that actually governs this file is the --timeout=300 passed by
-# scripts/orchestrator.yaml:17. Worst case in the busiest rewired test
+# Headroom against the per-test ceiling (this module's own pytestmark; see
+# _SPAWN_RUN_CAP_SECS): worst case in the busiest rewired test
 # (test_window_close_129_robust_to_delayed_trap_install, whose readyfile
 # gate overrides cap_secs to 60 -- see _wait_for_path_scaled) is
 # 30 (pidfile) + 60 + 1.0 DELAY (readyfile) + 30 (proc.wait) = 121s,
-# comfortably inside 300s.
+# comfortably inside it.
 _READINESS_WAIT_CAP_SECS = 30
 
 
@@ -591,19 +596,23 @@ def _sentinel_test_env(
     return env
 
 
-# _SPAWN_RUN_CAP_SECS: derived, not tuned. Worst-case single-test
-# composition on this channel is one _run_spawn/proc.wait budget plus at
-# most one _wait_for_path_scaled readiness gate (verified across every
+# _SPAWN_RUN_CAP_SECS: derived, not tuned. The governing ceiling is this
+# module's own pytestmark timeout, WHOLE_TREE_SCAN_TEST_TIMEOUT (2520s),
+# which overrides the --timeout=300 in scripts/orchestrator.yaml's
+# test_command key. The worst-case single-test composition on this channel
+# is _run_spawn_holding, which spends the capped budget twice, to start
+# claude and to exit, around the watchdog's: 120 + (_set_started_grace's
+# 60s cap + _WATCHDOG_RETURN_MARGIN_SECS (30)) + 120 = 330s.
+#
+# Elsewhere on this channel a test spends one _run_spawn/proc.wait budget
+# plus at most one _wait_for_path_scaled readiness gate (verified across every
 # _run_spawn call site that is followed by a _wait_for_path_scaled call:
 # _run_sibling_capture_spawn, test_sibling_mode_is_fire_and_forget, and
 # test_sibling_mode_foreground_emulator_is_fire_and_forget -- named by
 # function rather than line number, since line numbers rot as the file
-# shifts), so 120 + _READINESS_WAIT_CAP_SECS (30) = 150s, 2x headroom
-# inside the governing --timeout=300 (scripts/orchestrator.yaml's
-# test_command key -- the repo-root pyproject.toml sets no timeout and
-# shared/pyproject.toml's timeout=60 does not govern this file). Measured
-# happy path for the flaking test: 1.36-2.19s per param (n=6) at
-# load-per-core 2.2, so 120 is ~55x.
+# shifts), so 120 + _READINESS_WAIT_CAP_SECS (30) = 150s, which would fit
+# twice even inside that 300. Measured happy path for the flaking test:
+# 1.36-2.19s per param (n=6) at load-per-core 2.2, so 120 is ~55x.
 #
 # Deliberately LARGER than _READINESS_WAIT_CAP_SECS (30): a readiness-wait
 # cap is paid in full on the failure path, whereas a subprocess wall-clock
@@ -656,7 +665,7 @@ def _run_spawn(
     the opt-out for a caller that already computed a load-adaptive value
     (e.g. via _set_started_grace or _load_scaled_grace) and adds fixed
     margin on top -- as the "must-not-be-flagged" family below does
-    (grace + sleep + margin). Without it _spawn_run_budget scales an
+    (grace + margin). Without it _spawn_run_budget scales an
     already-scaled number a second time, discarding that site's own
     derivation under load instead of honoring it.
     """
@@ -666,6 +675,27 @@ def _run_spawn(
         env=env,
         capture_output=True,
         timeout=budget,
+    )
+
+
+_WATCHDOG_RETURN_MARGIN_SECS = 30
+
+
+def _run_spawn_holding(
+    claude: HeldClaude, env: dict[str, str], cwd: pathlib.Path, *, grace: int
+) -> subprocess.CompletedProcess[bytes]:
+    """_run_spawn with *claude* held until the started-watchdog has returned.
+
+    *grace* is what _set_started_grace returned, already load-scaled: the
+    watchdog cannot outlast it, except by the margin it needs to flag and exit.
+    """
+    return run_launcher_holding(
+        claude,
+        [str(SPAWN_SCRIPT), str(cwd), "false", "", "test prompt"],
+        env=env,
+        start_budget_secs=_spawn_run_budget(30),
+        watchdog_budget_secs=grace + _WATCHDOG_RETURN_MARGIN_SECS,
+        exit_budget_secs=_spawn_run_budget(30),
     )
 
 
@@ -972,12 +1002,9 @@ def test_window_close_yields_129_not_hang(
     # budget (base 15s, capped at _READINESS_WAIT_CAP_SECS -- named
     # explicitly rather than relying on _load_scaled_grace's own matching
     # default) cleanly separates pass from hang while staying well under the
-    # governing 300s pytest-timeout: this file's rootdir/configfile is the
-    # repo-root pyproject.toml (verified via `pytest --collect-only`), whose
-    # [tool.pytest.ini_options] sets no `timeout` of its own -- so
-    # shared/pyproject.toml's timeout=60 does NOT govern this file, and the
-    # real ceiling is the --timeout=300 scripts/orchestrator.yaml:17 passes.
-    # This descriptive pytest.fail still fires well before that blunt kill.
+    # governing pytest-timeout, this module's own pytestmark (see
+    # _SPAWN_RUN_CAP_SECS), so this descriptive pytest.fail fires well before
+    # that blunt kill.
     #
     # Deliberately NOT routed through _spawn_run_budget/_SPAWN_RUN_CAP_SECS
     # (task 3599): this readiness-adjacent policy (cap 30) is a separate
@@ -2030,11 +2057,11 @@ def test_wait_for_path_scaled_forwards_require_nonempty(
 
 
 def test_spawn_run_cap_leaves_headroom_inside_governing_timeout() -> None:
-    """_SPAWN_RUN_CAP_SECS must leave headroom inside the governing
-    --timeout=300 (scripts/orchestrator.yaml's test_command key) even
-    stacked with one _wait_for_path_scaled readiness gate -- the worst-case
-    single-test composition _run_sibling_capture_spawn,
-    test_sibling_mode_is_fire_and_forget, and
+    """_SPAWN_RUN_CAP_SECS must leave headroom inside test_command's
+    --timeout=300 (scripts/orchestrator.yaml), stricter than the module mark
+    that governs here, even stacked with one _wait_for_path_scaled readiness
+    gate -- the worst case outside _run_spawn_holding, which
+    _run_sibling_capture_spawn, test_sibling_mode_is_fire_and_forget, and
     test_sibling_mode_foreground_emulator_is_fire_and_forget each exercise
     (a _run_spawn call followed by a _wait_for_path_scaled call).
 
@@ -2133,7 +2160,7 @@ def test_run_spawn_scale_timeout_false_forwards_base_unchanged(
     monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path
 ) -> None:
     """scale_timeout=False forwards `timeout` unscaled: the opt-out the
-    grace + sleep + margin sites rely on, whose budget is already
+    grace + margin sites rely on, whose budget is already
     load-scaled and must not be scaled a second time. Pinned as a contract
     here rather than left as an undocumented convention, so a future edit
     to _run_spawn cannot silently drop it.
@@ -2229,35 +2256,14 @@ def test_transcript_appearance_suppresses_flag(tmp_path: pathlib.Path) -> None:
     Proves the transcript detector is load-bearing. Uses a DETACHING launcher
     (custom-term, routing through resolve_detached's launch_rc==0 branch --
     the incident path) whose fake claude writes a transcript file under
-    $CLAUDE_PROJECTS_DIR/<enc>/ the moment it starts, then sleeps a fixed 8s
-    before exiting and letting $inner write the sentinel -- so the
-    transcript evidence is available from t~0, long before the sentinel can
-    possibly exist, and _started_watchdog (which polls continuously and
-    returns on first evidence) observes only the transcript. <enc> is COMPUTED
-    by session_records.encode_cwd (the canonical: every '/', '.' and '_' maps
-    to '-', case preserved) rather than restated in prose or hand-copied here
-    -- see the comment at the assignment below for why.
-
-    Grace is load-adaptive via _set_started_grace (task 3451), which shares
-    one policy across all three must-not-be-flagged sites in this file.
-    Originally task 2733's bare _load_scaled_grace(3) -- but a base of 3s
-    was ALSO below the measured 4.71s worst-case happy-path chain latency
-    (load-per-core 6.6), leaving residual exposure at low-but-nonzero load.
-    Under merge-verify xdist contention the fake launcher->claude->transcript
-    startup chain can take longer than any fixed margin -- this is the THIRD
-    recurrence of this exact flake (task 2367 already bumped the fixed value
-    1s/2s -> 3s/8s six days before task 2733's fix, which task 3451 now
-    supersedes here).
-
-    The fake-claude sleep stays FIXED at 8s, decoupled from the now-larger
-    grace: the only validity requirement is that the exit sentinel lands
-    AFTER the transcript evidence appears, and since the transcript file
-    persists once written (and the watchdog polls continuously within the
-    grace window), a fixed modest sleep keeps the sentinel strictly after
-    evidence while keeping the happy path fast (runs ~startup+sleep, not
-    ~startup+grace). The outer _run_spawn timeout is grace-relative
-    (grace + sleep + margin) so the same load that enlarges grace cannot
-    convert a 144-flake into a subprocess-TimeoutExpired flake.
+    $CLAUDE_PROJECTS_DIR/<enc>/ the moment it starts. The transcript is the
+    only evidence the watchdog can find: claude is held until the watchdog has
+    returned, so no exit sentinel exists before then, and a pgrep stub that
+    finds nothing silences the process probe, which would otherwise see the
+    held claude itself. <enc> is COMPUTED by session_records.encode_cwd (the
+    canonical: every '/', '.' and '_' maps to '-', case preserved) rather than
+    restated in prose or hand-copied here -- see the comment at the assignment
+    below for why.
     """
     bin_dir = _make_bin_dir(tmp_path)
 
@@ -2271,20 +2277,17 @@ def test_transcript_appearance_suppresses_flag(tmp_path: pathlib.Path) -> None:
     # strongest option, is not available: tmp_path is generated per run.)
     enc = session_records.encode_cwd(str(tmp_path))
 
-    # Fake claude: write the transcript file immediately (mirroring a real
-    # Claude Code session creating ~/.claude/projects/<enc>/*.jsonl the moment
-    # it starts), then sleep a fixed 8s before exiting -- the transcript
-    # lands at t~0, long before the sentinel can exist, so only the
-    # transcript probe (not the sentinel) can suppress the flag.
-    claude = bin_dir / "claude"
-    claude.write_text(
-        "#!/usr/bin/env bash\n"
-        f'mkdir -p "$CLAUDE_PROJECTS_DIR/{enc}"\n'
-        f'touch "$CLAUDE_PROJECTS_DIR/{enc}/session.jsonl"\n'
-        "sleep 8\n"
-        "exit 0\n"
+    # Mirrors a real Claude Code session creating
+    # ~/.claude/projects/<enc>/*.jsonl the moment it starts.
+    transcript_dir = f"$CLAUDE_PROJECTS_DIR/{enc}"
+    claude = write_held_claude(
+        bin_dir,
+        tmp_path,
+        on_start=f'mkdir -p "{transcript_dir}"\ntouch "{transcript_dir}/session.jsonl"',
     )
-    claude.chmod(0o755)
+    pgrep = bin_dir / "pgrep"
+    pgrep.write_text("#!/usr/bin/env bash\nexit 1\n")
+    pgrep.chmod(0o755)
 
     pidfile = tmp_path / "leader.pid"
     _write_detaching_terminal(bin_dir, "custom-term", pidfile)
@@ -2292,13 +2295,7 @@ def test_transcript_appearance_suppresses_flag(tmp_path: pathlib.Path) -> None:
     env = _base_env(bin_dir, "custom-term")
     grace = _set_started_grace(env)
 
-    # scale_timeout=False (task 3599 amendment): `grace` is already
-    # load-scaled (_set_started_grace delegates to _load_scaled_grace), so
-    # routing grace + 8 + 6 through _spawn_run_budget would scale an
-    # already-scaled number a second time -- e.g. at load-per-core 3.0,
-    # grace=24 and the sum 38 would become ceil(38*3)=114, discarding this
-    # margin's own derivation instead of honoring it.
-    result = _run_spawn(env, tmp_path, timeout=grace + 8 + 6, scale_timeout=False)
+    result = _run_spawn_holding(claude, env, tmp_path, grace=grace)
 
     stderr = result.stderr.decode()
     assert result.returncode == 0, (
@@ -2329,47 +2326,20 @@ def test_foreground_claude_descendant_suppresses_flag_without_transcript(
     evidence (the only positive signal available on this path).
 
     Uses a FOREGROUND launcher (xterm) whose fake claude writes no transcript
-    at all under $CLAUDE_PROJECTS_DIR, but stays alive (sleeping) for a fixed
-    6s before exiting -- so the watchdog observes it as a live child of the
-    payload shell long before it exits, regardless of grace. The
+    at all under $CLAUDE_PROJECTS_DIR and is held until the watchdog has
+    returned, so no exit sentinel can suppress the flag either. The
     non-descendant lanes are covered by
     test_live_claude_without_transcript_is_not_flagged_when_payload_is_not_the_launchers_descendant.
-
-    Grace is load-adaptive via _set_started_grace (task 3451), the same
-    policy as test_transcript_appearance_suppresses_flag. Originally task
-    2733's bare _load_scaled_grace(2) -- but a base of 2s was ALSO below
-    the measured 4.71s worst-case happy-path chain latency (load-per-core
-    6.6), leaving residual exposure at low-but-nonzero load. All three
-    must-not-be-flagged sites in this file now share one policy.
-
-    The fake-claude sleep stays FIXED at 6s, decoupled from the now-larger
-    grace: the only validity requirement is that the exit sentinel lands
-    AFTER _payload_claude_alive observes the live claude, and since
-    the 6s live window hugely exceeds the watchdog's 0.25s poll interval (and
-    the watchdog polls continuously within the grace window), a fixed modest
-    sleep keeps the sentinel strictly after evidence while keeping the happy
-    path fast. The outer _run_spawn timeout is grace-relative
-    (grace + sleep + margin) so the same load that enlarges grace cannot
-    convert a 144-flake into a subprocess-TimeoutExpired flake.
     """
     bin_dir = _make_bin_dir(tmp_path)
     _write_foreground_terminal(bin_dir, "xterm")
 
-    # Fake claude: writes NO transcript anywhere, just stays alive (sleeping)
-    # for a fixed 6s before exiting -- so only _payload_claude_alive (not
-    # the transcript probe) can suppress the flag.
-    claude = bin_dir / "claude"
-    claude.write_text("#!/usr/bin/env bash\nsleep 6\nexit 0\n")
-    claude.chmod(0o755)
+    claude = write_held_claude(bin_dir, tmp_path)
 
     env = _base_env(bin_dir, "xterm")
     grace = _set_started_grace(env)
 
-    # scale_timeout=False (task 3599 amendment): `grace` is already
-    # load-scaled (_set_started_grace delegates to _load_scaled_grace), so
-    # a second pass through _spawn_run_budget would double-count contention
-    # -- see the identical rationale on the transcript-evidence test above.
-    result = _run_spawn(env, tmp_path, timeout=grace + 6 + 6, scale_timeout=False)
+    result = _run_spawn_holding(claude, env, tmp_path, grace=grace)
 
     stderr = result.stderr.decode()
     assert result.returncode == 0, (
@@ -2455,16 +2425,8 @@ def test_live_claude_without_transcript_is_not_flagged_when_payload_is_not_the_l
         env["CLAUDE_SPAWN_PROJECT"] = "proj"
     grace = _set_started_grace(env)
 
-    # No transcript, and no `exec`, so the process keeps its claude argv and
-    # stays alive past the started-grace deadline.
-    claude = bin_dir / "claude"
-    claude.write_text(f"#!/usr/bin/env bash\nsleep {grace + 4}\nexit 0\n")
-    claude.chmod(0o755)
-
-    # scale_timeout=False: `grace` is already load-scaled (task 3599).
-    result = _run_spawn(
-        env, tmp_path, timeout=2 * grace + 4 + 10, scale_timeout=False
-    )
+    claude = write_held_claude(bin_dir, tmp_path)
+    result = _run_spawn_holding(claude, env, tmp_path, grace=grace)
 
     stderr = result.stderr.decode()
     assert result.returncode == 0, (
@@ -2486,6 +2448,40 @@ def test_live_claude_without_transcript_is_not_flagged_when_payload_is_not_the_l
 
     leftover = list((tmp_path / "spawntmp").glob("spawn-claude-*.pid"))
     assert not leftover, f"the launcher must remove its payload pidfile: {leftover}"
+
+
+def test_a_launch_with_no_start_evidence_keeps_its_watchdog(
+    tmp_path: pathlib.Path,
+) -> None:
+    """The real launcher's watchdog is still visible to await_watchdog_return
+    while a launch shows no start evidence.
+
+    Every _run_spawn_holding test rests on that. If the watchdog stopped being
+    a subshell of the launcher, the wait would return at once and those tests
+    would release claude before the watchdog had judged it.
+    """
+    bin_dir = _make_bin_dir(tmp_path)
+    window_created = tmp_path / "tmux_used"
+    _write_fake_tmux(bin_dir, window_created, run_payload=False)
+    env = _sentinel_test_env(bin_dir, "xterm", tmp_path)
+    env["CLAUDE_SPAWN_BACKEND"] = "tmux"
+    env["CLAUDE_SPAWN_PROJECT"] = "proj"
+    env["SPAWN_STARTED_GRACE_SECS"] = "90"
+
+    launcher = subprocess.Popen(
+        [str(SPAWN_SCRIPT), str(tmp_path), "false", "", "test prompt"],
+        env=env,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        process_group=0,
+    )
+    try:
+        _wait_for_path_scaled(window_created, 10)
+        with pytest.raises(WatchdogStillRunning):
+            await_watchdog_return(launcher.pid, budget_secs=1)
+    finally:
+        os.killpg(launcher.pid, signal.SIGTERM)
+        launcher.wait(timeout=_spawn_run_budget(10))
 
 
 def test_tmux_lane_payload_that_never_runs_is_still_flagged(
@@ -2611,10 +2607,7 @@ def test_normal_spawn_exit0_not_flagged(tmp_path: pathlib.Path) -> None:
     env = _base_env(bin_dir, "xterm")
     grace = _set_started_grace(env)
 
-    # scale_timeout=False (task 3599 amendment): `grace` is already
-    # load-scaled (_set_started_grace delegates to _load_scaled_grace) --
-    # see the identical double-scaling rationale on the two must-not-be-
-    # flagged tests above.
+    # scale_timeout=False (task 3599 amendment): `grace` is already load-scaled.
     result = _run_spawn(env, tmp_path, timeout=grace + 20, scale_timeout=False)
 
     stderr = result.stderr.decode()

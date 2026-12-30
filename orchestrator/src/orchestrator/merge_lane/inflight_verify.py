@@ -219,11 +219,10 @@ class PlannedChainBuild:
 class InflightVerifyCall:
     """One dispatch's verify arguments.
 
-    *depth* (task 2340) and *probe_base* (task 2359) are attribution labels for
-    the merge-skew classifier: a firing probe relabels the verify onto a deeper
-    built stack it never exercises, and *item* is never mutated. *chain_items*
-    is a fact about the tree that actually runs, in chain-item units (the
-    dispatching item is #1); ``chain_items >= 2`` is the deep-verify
+    *depth* (task 2340) labels the verify with the height of the frontier it
+    was dispatched behind. *chain_items* is a fact about the tree that
+    actually runs, in chain-item units (the dispatching item is #1);
+    ``chain_items >= 2`` is the deep-verify
     discriminator scripts/merge-deep-canary-predicate.sh keys on. *chain*
     (task 3185) REDIRECTS the verify onto its cumulative tip, inside its lane,
     whose release is this verify's obligation. *planned_build* (task 7824) is
@@ -237,7 +236,6 @@ class InflightVerifyCall:
     item: RealMergeItem
     lease: HostLease
     depth: int | None = None
-    probe_base: str | None = None
     chain_items: int = 1
     chain: ChainResult | None = None
     verify_wt: VerifyWorktreeHandle | None = None
@@ -436,12 +434,11 @@ class InflightVerifyRun:
 
     async def _publish_verify_base(self) -> VerifyBaseFacts:
         """The merge-skew attribution base: see merge_lane/types.py::VerifyBaseFacts."""
-        item, probe_base = self._item, self._call.probe_base
-        main_sha = item.base_sha if probe_base is None else probe_base
+        item = self._item
         verify_base = VerifyBaseFacts(
-            main_sha=main_sha,
+            main_sha=item.base_sha,
             merge_base_sha=await resolve_dispatch_time_merge_base(
-                self._req.config.project_root, main_sha, item.merged_branch_tip,
+                self._req.config.project_root, item.base_sha, item.merged_branch_tip,
             ),
         )
         if self._slot is not None:

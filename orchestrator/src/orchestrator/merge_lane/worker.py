@@ -19,12 +19,10 @@ import enum
 import functools
 import itertools
 import logging
-import math
 import os
 import re
 import time
 import traceback
-import uuid
 from collections.abc import (
     AsyncIterator,
     Awaitable,
@@ -35,7 +33,6 @@ from collections.abc import (
     Iterator,
     Mapping,
     MutableMapping,
-    MutableSet,
     Sequence,
 )
 from datetime import UTC, datetime
@@ -64,7 +61,6 @@ from orchestrator.git_ops import (
     MergeVerifyLeaseHeld,
 )
 from orchestrator.git_run import WorktreeMissing, run_in_worktree_triple
-from orchestrator.guard_state import PersistentSet, guard_path
 from orchestrator.host_disk import volume_free_bytes
 from orchestrator.log_coalesce import ExponentialLogCoalescer
 from orchestrator.main_health_actions import MainHealthNextAction
@@ -94,7 +90,6 @@ from orchestrator.merge_lane.cas_loop import (
     open_gate,
 )
 from orchestrator.merge_lane.chain_reservation import ChainReservations
-from orchestrator.merge_lane.coalesce_unwind import restore_pre_stack_tips
 from orchestrator.merge_lane.contained_entries import (
     contained_entries,
     entries_to_adopt,
@@ -136,7 +131,6 @@ from orchestrator.merge_lane.docs_landing import (
 from orchestrator.merge_lane.drift import DriftCheck, DriftCheckPorts
 from orchestrator.merge_lane.drift_state import DriftStateStore
 from orchestrator.merge_lane.durable_state import (
-    MERGE_QUEUE_RESIDENCY_BOUND,
     BudgetKind,
     LaneDurableState,
 )
@@ -146,16 +140,18 @@ from orchestrator.merge_lane.finalize_head_liveness import (
     alarm_phantom_finalize_head,
     assess_finalize_head,
 )
+from orchestrator.merge_lane.gate_measurement import (
+    UNMEASURED_POLICY,
+    GateUnmeasuredReporter,
+)
 from orchestrator.merge_lane.gates import (
     DROPPED_PLAN_TARGETS_REASON_PREFIX,
-    POST_MERGE_EQUIVALENCE_FAILED_REASON_PREFIX,
     _check_plan_targets_in_tree,
     _check_post_merge_equivalence,
     _check_post_merge_pyright,
     _elapsed_ms,
     _emit_merge_attempt,
     _finalize_advanced_merge,
-    _GenerationChainContext,
     _map_advance_failure,
     _resolve_second_parent,
     _reverify_rebased_tree,
@@ -167,7 +163,6 @@ from orchestrator.merge_lane.host_quarantine import HostQuarantine
 from orchestrator.merge_lane.intake import (
     MERGE_LANES,
     SUBMITTER_LANES,
-    enqueue_merge_request,
     normalize_lane,
     pipeline_depth_field,
 )
@@ -191,6 +186,11 @@ from orchestrator.merge_lane.known_red_arm import (
     known_red_status as known_red_block,
 )
 from orchestrator.merge_lane.known_red_pass import clear_at_landing, cover_holds
+from orchestrator.merge_lane.landed_disposition import (
+    LANDED_RECONCILE_ERRORS,
+    LandedDisposition,
+    zeroed_landed_counts,
+)
 from orchestrator.merge_lane.landed_outbox import LandedOutbox, LandedRow, MergeProvenance
 from orchestrator.merge_lane.landing_evidence import branch_is_degenerate, patch_content_contained
 from orchestrator.merge_lane.lane_assignment import LaneAssignment
@@ -288,11 +288,6 @@ from orchestrator.merge_lane.speculation_controller import (
 )
 from orchestrator.merge_lane.suspension import MERGE_WORKER_SHUTDOWN_REASON
 from orchestrator.merge_lane.tested_tree import TestedTree
-from orchestrator.merge_lane.tip_relation import (
-    TipRelation,
-    classify_tip_relation,
-    resolve_divergent,
-)
 from orchestrator.merge_lane.train_cancel import (
     TrainAbandoned,
     TrainAbandonPoint,
@@ -301,7 +296,6 @@ from orchestrator.merge_lane.train_cancel import (
     declared_train_refusal,
     train_cancel_cause,
 )
-from orchestrator.merge_lane.train_selection import select_train_members
 from orchestrator.merge_lane.typecheck_coverage import TypecheckCoverage
 from orchestrator.merge_lane.types import (
     NO_DEEP_PLACEMENT,
@@ -332,7 +326,6 @@ from orchestrator.merge_lane.types import (
     MergedOk,
     MergeLaneName,
     MergeOutcome,
-    MergeReadyPredicate,
     MergeRequest,
     NoHost,
     OperatorMergeCancel,
@@ -395,7 +388,6 @@ from orchestrator.merge_verify_facts import (
     classify_base_relation,
 )
 from orchestrator.narrow_gate_class import GateMiss
-from orchestrator.narrow_gate_delta import train_exclusions
 from orchestrator.provenance_conflict import evidence_proven_stale
 from orchestrator.rebase_recovery import WedgedWorktreeError
 from orchestrator.scheduler import StaleEvidenceRejection
@@ -407,6 +399,7 @@ from orchestrator.verify import (
     run_scoped_verification,
 )
 from orchestrator.verify_cancel import elide_middle
+from orchestrator.verify_host_roster import HostPlan
 from orchestrator.verify_runner import (
     HostAllocator,
     HostLease,
@@ -443,14 +436,6 @@ Two cases produce this prefix:
   name in :class:`MergeBounceRegistry`, so a clean rebase that advances the
   HEAD still counts toward the cap.
 """
-
-MAX_AUTO_CHAINED_GENERATIONS = 2
-"""Maximum number of consecutive auto-chained generations per branch lineage (γ2 / PRD D3).
-
-When the branch tip advances during verify (tip-advanced pathology), the worker
-auto-chains a gen-(n+1) MergeRequest for the delta.  After this many consecutive
-advances the chain is broken and the request is escalated to humans via a 'blocked'
-outcome using the :data:`POST_MERGE_EQUIVALENCE_FAILED_REASON_PREFIX`.  Not configurable."""
 
 _DEAD_BASE_COMMITS_CAP = 256
 """FIFO cap for the INV-3 dead-base ledger (``_dead_base_commits``).
@@ -927,213 +912,11 @@ def _emit_train_event(
     event_store.emit(event_type, task_id=task_id, phase='merge', data=payload)
 
 
-async def _maybe_auto_chain_generation(
-    req: MergeRequest,
-    advanced_sha: str,
-    git_ops: GitOps,
-    event_store: EventStore | None,
-    *,
-    merged_branch_tip: str | None,
-    counts: MutableMapping[str, int],
-    queue: asyncio.Queue,
-    max_auto_generations: int,
-    task_priority: TaskPriorityLookup | None = None,
-) -> MergeOutcome | None:
-    """Check whether a post-merge equivalence failure was caused by a tip advance,
-    and if so, enqueue a gen-(n+1) MergeRequest for the delta (γ2).
-
-    Returns:
-    - ``MergeOutcome('superseded', ...)`` if the tip advanced and the chain is
-      within the bound — a gen-(n+1) request has been placed on *queue*.
-    - ``MergeOutcome('blocked', ...)`` if the chain-generation bound is exceeded
-      (consecutive tip advances > *max_auto_generations*) — the branch counter
-      is reset.  Uses POST_MERGE_EQUIVALENCE_FAILED_REASON_PREFIX so the
-      existing workflow blocked-handler routes to _mark_blocked(escalate_to_human=True).
-    - ``None`` if the tip has NOT advanced (genuine drop; caller should block
-      as before).
-
-    The *counts* dict is mutated in-place: incremented on a chain, reset on
-    bound-exceeded.  A clean 'done' landing pops the branch key (handled by
-    the caller: _finalize_advanced_merge).
-
-    NOTE: this function is only reachable when :data:`AUTO_CHAIN_GENERATIONS_ENABLED`
-    is ``True`` (the kill-switch in _finalize_advanced_merge gates the call site).
-    The in-flight-registry SLOT HANDOFF for gen-(n+1) (re-acquiring the branch
-    slot without tripping the gen-1 done-callback double-release, plus threading
-    InFlightMergeRegistry from the harness into the workers) belongs to γ3's
-    ATTACH_AND_CHAIN scope and is the second precondition guarded by the
-    kill-switch.
-
-    KNOWN RACE (accepted until γ3 slot-handoff lands):
-    :func:`_inflight_entry_is_stale` has a sub-tick window in this code path.
-    After gen-1's future resolves as ``'superseded'`` and gen_next is enqueued,
-    the registry slot still holds gen-1's request_id until the done-callback
-    ``_release`` fires (scheduled via ``call_soon``).  An inbound
-    ``merge_request`` arriving in that window sees a registry slot pointing at
-    gen-1's id (absent from the live snapshot, which now shows gen_next's id),
-    causing :func:`_inflight_entry_is_stale` to judge the slot stale and reap
-    it — dispatching a third concurrent request alongside *gen_next* (double
-    dispatch).  Resolving this requires γ3's ATTACH_AND_CHAIN to update the
-    registry entry's ``request_id`` to gen_next atomically with the enqueue,
-    so the slot always tracks the live generation.  While the kill-switch is
-    OFF (the production default) this code path is unreachable, so the race is
-    accepted.
-    """
-    if not merged_branch_tip:
-        return None
-
-    # Rev-parse the branch's current HEAD in its worktree.
-    rc, head_out, _ = await run_in_worktree_triple(['git', 'rev-parse', 'HEAD'], cwd=req.worktree)
-    if rc != 0:
-        # Fail-open: treat as genuine drop so the caller blocks as today.
-        return None
-    current_head = head_out.strip()
-
-    if current_head == merged_branch_tip:
-        # Tip has not moved — genuine drop.
-        return None
-
-    # Classify the topological relationship.
-    rel = await classify_tip_relation(current_head, merged_branch_tip, git_ops)
-    if rel is TipRelation.DIVERGENT:
-        rel = await resolve_divergent(current_head, merged_branch_tip, git_ops)
-
-    if rel is not TipRelation.SUPERSET:
-        # SUBSET (patch-contained) or SAME: no new content — genuine drop.
-        return None
-
-    # Tip advanced.  Enforce the per-branch generation bound.
-    new_count = counts.get(req.branch.bare_id, 0) + 1
-    if new_count > max_auto_generations:
-        counts.pop(req.branch.bare_id, None)
-        return MergeOutcome(
-            'blocked',
-            reason=(
-                f'{POST_MERGE_EQUIVALENCE_FAILED_REASON_PREFIX}: '
-                f'branch tip advanced past the merged snapshot for the '
-                f'{max_auto_generations}-generation auto-chain bound '
-                f'(consecutive tip advances). Manual review required.'
-            ),
-        )
-
-    # Within bound — build the gen-(n+1) request and enqueue it.
-    gen_next = dataclasses.replace(
-        req,
-        result=asyncio.get_running_loop().create_future(),
-        request_id=f'mr-{uuid.uuid4().hex[:8]}',
-        generation=req.generation + 1,
-        snapshot_tip=current_head,
-        pre_rebased=False,
-    )
-
-    # Set the counter BEFORE enqueue so the cleanup callback can safely
-    # pop it on any terminal path — including if the worker finalizes
-    # gen_next before the post-await resumes (closes the set-after-pop race).
-    counts[req.branch.bare_id] = new_count
-
-    # Register a fire-and-forget cleanup callback that pops the per-branch
-    # lineage counter on EVERY terminal outcome EXCEPT 'superseded'.
-    # 'superseded' means _maybe_auto_chain_generation already enqueued a
-    # gen-(n+2) successor and incremented counts[branch] for it; popping
-    # there would reset the MAX_AUTO_CHAINED_GENERATIONS bound to 0 every
-    # generation.  This is a SECOND, independent add_done_callback alongside
-    # the _on_finalized registered by enqueue_merge_request (which emits
-    # merge_finalized) — both coexist on gen_next.result.  The callback fires whichever path
-    # finalizes gen_next.
-    _branch = req.branch.bare_id  # close over the bare branch name (dict key)
-    def _cleanup_chain_counter(fut: asyncio.Future) -> None:
-        try:
-            if fut.cancelled():
-                # Cancellation — lineage ends; pop the counter.
-                counts.pop(_branch, None)
-            elif fut.exception() is not None:
-                # Unhandled exception — lineage ends; pop the counter.
-                counts.pop(_branch, None)
-            else:
-                outcome: MergeOutcome = fut.result()
-                if outcome.status != 'superseded':
-                    # Terminal that doesn't hand off to a gen-(n+2) successor
-                    # (e.g. 'done', 'blocked', 'conflict', 'cancelled', …):
-                    # release the lineage counter.  'done' is also caught here
-                    # but is already popped by _finalize_advanced_merge — the
-                    # pop() is idempotent so both callbacks are harmless.
-                    counts.pop(_branch, None)
-                # 'superseded': lineage continues; keep the counter.
-        except Exception:
-            logger.warning(
-                '_maybe_auto_chain_generation: _cleanup_chain_counter failed '
-                'for branch=%s', _branch, exc_info=True,
-            )
-
-    gen_next.result.add_done_callback(_cleanup_chain_counter)
-    await enqueue_merge_request(queue, gen_next, event_store, task_priority=task_priority)
-    return MergeOutcome('superseded', superseded_by=gen_next.request_id, merge_sha=advanced_sha)
-
-
 _FINALIZE_WINDOW_STATES = frozenset({ItemLifecycleState.FINALIZING})
 """The states in which ``SpeculativeMergeWorker._finalize_inflight`` may be mid-CAS.
 Its CAS loop consults the cancel only on a halt result, so a cancel there could
 abandon a merge that still lands.  GATE_REVERIFY is not among them: main has not
 moved, and the loop checks the cancel before it CASes again."""
-
-
-def _train_cancel_refusal(
-    req: MergeRequest, state: ItemLifecycleState,
-    coalescing_ids: frozenset[str], landing: TrainLandingWindow,
-) -> MergeCancelRefusal | None:
-    """Why an operator may not cancel *req* for being, or joining, a merge train; None for a plain single.
-
-    A coalesce train, or a single the coalescing pass is stacking right now
-    (*coalescing_ids*), is refused: a coalesce train has no safe unwind on
-    cancel, so its members would stay merge-deferred on their stacked tips, and
-    the pass would absorb a stacking single whatever its future says.
-    Coalescing is being removed by task 13389, which deletes this arm.  A
-    declared train is cancellable until its CAS (task 7309,
-    ``train_cancel.py::declared_train_refusal``).
-    """
-    if req.request_id in coalescing_ids or (
-        isinstance(req, GroupMergeRequest)
-        and req.train_id.startswith(_COALESCE_TRAIN_ID_PREFIX)
-    ):
-        return MergeCancelRefusal.TRAIN_CANCEL_UNSUPPORTED
-    if isinstance(req, GroupMergeRequest):
-        return declared_train_refusal(req.request_id, state, landing)
-    return None
-
-
-def _split_coalesce_exclusions(
-    candidates: Sequence[MergeRequest],
-    reason_of: Callable[[MergeRequest], str | None],
-    exclusions: list[dict[str, str]],
-) -> list[MergeRequest]:
-    """The *candidates* *reason_of* leaves eligible; each excluded one is logged and appended to *exclusions*."""
-    eligible: list[MergeRequest] = []
-    for candidate in candidates:
-        reason = reason_of(candidate)
-        if not reason:
-            eligible.append(candidate)
-            continue
-        exclusions.append({'request_id': candidate.request_id, 'reason': reason})
-        logger.info(
-            'Coalesce exclusion: request_id=%s task_id=%s branch=%s reason=%s',
-            candidate.request_id, candidate.task_id, candidate.branch.bare_id, reason,
-        )
-    return eligible
-
-
-def _coalesce_suppressed(eligible: Sequence[MergeRequest], exclusions: list[dict[str, str]]) -> bool:
-    """Log a near-train the *exclusions* cut below two members, auditable without an event; always False.
-
-    The pass starts from at least two candidates, so only an exclusion can leave fewer.
-    """
-    logger.info(
-        'Coalesce near-train suppressed: exclusion gate left only %d '
-        'eligible candidate(s) (need ≥2); tasks will merge solo. '
-        'exclusions=%r',
-        len(eligible),
-        exclusions,
-    )
-    return False
 
 
 _MERGE_CANCEL_RETIRE_REASON = 'merge_cancel_retire'
@@ -1345,26 +1128,7 @@ class _DuplicateRenderLog:
             )
 
 
-# δ/1720 merge-ready confidence gate constants.
-# Prefix used when constructing coalesce-formed train IDs in
-# _maybe_coalesce_waiting_singles.  Used as the single source of truth
-# so the merger-loop recording hook can identify coalesce-formed trains
-# without a separate flag field on GroupMergeRequest.
-_COALESCE_TRAIN_ID_PREFIX = 'coalesce-'
 
-# Terminal merge outcomes in this set are treated as "risky" by the default
-# predicate — a waiting single whose branch's most-recent merge_finalized
-# event has one of these states is excluded from train formation.
-_COALESCE_RISKY_TERMINAL_STATES: frozenset[str] = frozenset({'blocked', 'error'})
-
-# Exclusion reason for a waiting single no TaskWorkflow awaits (task 4953):
-# nothing would park it merge-deferred, so a train holding it could never land.
-COALESCE_EXCLUDED_NO_AWAITING_WORKFLOW = 'no_awaiting_workflow'
-
-# Exclusion reason for a waiting single the narrow merge gate would verify
-# narrowly (task 5411, docs/narrow-merge-gate.md): a train would make it pay the
-# full gate it was routed away from.
-COALESCE_EXCLUDED_NARROW_MERGE_GATE = 'narrow_merge_gate'
 
 class _GateHost(Protocol):
     """The worker handles a rebased tip's re-verify gate runs on (:func:`_gate_rebased_tip`)."""
@@ -1815,11 +1579,11 @@ async def classify_and_merge(
     CONVERGENCE, not a preserved divergence.  Pre-kappa, ``_do_merge``
     preferred ``snapshot_tip`` over worktree HEAD while ``_merger_loop``'s
     inline copy used worktree HEAD unconditionally.  Non-speculative
-    ``_merger_loop`` requests CAN carry a ``snapshot_tip`` — e.g. the
-    auto-chain-generation successor built by ``_maybe_auto_chain_generation``
-    (:1669, ``snapshot_tip=current_head``) is enqueued generically and may be
-    dispatched to either worker — so unifying the basis here is a deliberate
-    fix, not an oversight.  See
+    ``_merger_loop`` requests CAN carry a ``snapshot_tip`` — the submitters in
+    ``escalation/src/escalation/server.py`` and
+    ``orchestrator/src/orchestrator/workflow.py`` record the branch tip they
+    submitted — so unifying the basis here is a deliberate fix, not an
+    oversight.  See
     ``test_non_speculative_request_honors_snapshot_tip`` in
     test_merge_guard_pipeline.py.
 
@@ -2474,14 +2238,16 @@ async def reconcile_landed_row(
     project_root: str | Path | None = None,
     check_timeout_secs: float | None = None,
     delivered_checks_enabled: bool = True,
-) -> str:
+) -> LandedDisposition:
     """Reconcile a single :class:`LandedRow` against RC-1/RC-2/RC-3 (task 2155, W1 γ).
 
     A landed row is write-ahead INTENT, not confirmed landed (see
     ``_journal_landed_then_advance``'s docstring) — this is the shared
     per-row routine that closes the crash window between a merge advancing
-    main and the task being marked done. Returns a disposition string used
-    by :func:`reconcile_landed_outbox` to tally its report:
+    main and the task being marked done. Returns the
+    :class:`~orchestrator.merge_lane.landed_disposition.LandedDisposition`
+    that :func:`reconcile_landed_outbox` tallies into its report, each
+    member named here by its value:
 
     * ``'pruned_not_landed'`` (RC-1) — ``row.advanced_sha`` is NOT an
       ancestor of ``main_sha``: the process crashed between the fsync'd
@@ -2563,11 +2329,9 @@ async def reconcile_landed_row(
       so stamping ``kind='merged'`` here would write a hollow done. Like
       ``'skipped'``/``'stale_conflict'`` the row is left UNCONSUMED — the task
       is not done, and the row is the only surviving record of the
-      crash-window intent — and :func:`reconcile_landed_task` maps this
-      disposition to ``False`` so the task stays DISPATCHABLE and an agent
-      actually delivers the capability. Deliberately NOT folded into
-      ``'skipped'``, which maps to ``True`` (do not dispatch) and would
-      convert a misattribution into a permanent strand.
+      crash-window intent. How :func:`reconcile_landed_task` reads this
+      disposition, and why, is stated on its member of
+      :class:`~orchestrator.merge_lane.landed_disposition.LandedDisposition`.
 
       The guard is OPT-IN: it runs only when BOTH *project_root* and
       *check_timeout_secs* are supplied (the harness arms them from live
@@ -2584,11 +2348,11 @@ async def reconcile_landed_row(
     """
     if not await git_ops.is_ancestor(row.advanced_sha, main_sha):
         outbox.consume(row.task_id)
-        return 'pruned_not_landed'
+        return LandedDisposition.PRUNED_NOT_LANDED
 
     status = await scheduler.get_status(row.task_id)
     if status is None:
-        return 'skipped'
+        return LandedDisposition.SKIPPED
     if status in WORKFLOW_PRESERVE_STATUSES:
         return _settle_preserved_status(row, status, outbox=outbox)
     # A LandedRow carries no task metadata, so no reopen_at is passed. Keying
@@ -2600,7 +2364,7 @@ async def reconcile_landed_row(
             row.task_id, evidence_commit=row.advanced_sha,
         )
     ):
-        return 'stale_conflict'
+        return LandedDisposition.STALE_CONFLICT
     # task 3057 — delivered-capability guard on the RC-2 done-write. Ancestry
     # above proves the branch TIP reached main; it never proves THIS task's
     # declared capability rode along with it. Placed last so the cheap
@@ -2628,7 +2392,7 @@ async def reconcile_landed_row(
                 'for the next pass',
                 row.task_id, exc_info=True,
             )
-            return 'delivered_checks_withheld'
+            return LandedDisposition.DELIVERED_CHECKS_WITHHELD
         if task is None:
             logger.warning(
                 'reconcile_landed_row: task %s has no scheduler record — '
@@ -2636,7 +2400,7 @@ async def reconcile_landed_row(
                 'for the next pass',
                 row.task_id,
             )
-            return 'delivered_checks_withheld'
+            return LandedDisposition.DELIVERED_CHECKS_WITHHELD
         if await gate_mark_done_on_delivered_checks(
             row.task_id,
             (task.get('metadata') or {}),
@@ -2647,7 +2411,7 @@ async def reconcile_landed_row(
             site='landed-reconcile-rc2',
             log=logger,
         ) is not None:
-            return 'delivered_checks_withheld'
+            return LandedDisposition.DELIVERED_CHECKS_WITHHELD
     try:
         await scheduler.mark_done(row.task_id, kind='merged', sha=row.advanced_sha)
     except StaleEvidenceRejection as exc:
@@ -2679,15 +2443,17 @@ async def reconcile_landed_row(
             'the next pass to prune rather than risk a ghost re-dispatch',
             row.task_id, exc_info=True,
         )
-    return 'marked_done'
+    return LandedDisposition.MARKED_DONE
 
 
-def _settle_preserved_status(row: LandedRow, status: str, *, outbox: LandedOutbox) -> str:
+def _settle_preserved_status(
+    row: LandedRow, status: str, *, outbox: LandedOutbox,
+) -> LandedDisposition:
     """RC-3: prune a terminal task's row, keep a parked one's; see :func:`reconcile_landed_row`."""
     if status in TERMINAL_STATUSES:
         outbox.consume(row.task_id)
-        return 'already_done_pruned'
-    return 'skipped_parked'
+        return LandedDisposition.ALREADY_DONE_PRUNED
+    return LandedDisposition.SKIPPED_PARKED
 
 
 def _settle_stale_rejection(
@@ -2696,7 +2462,7 @@ def _settle_stale_rejection(
     *,
     outbox: LandedOutbox,
     provenance_conflict_sink: Any,
-) -> str:
+) -> LandedDisposition:
     """Dispose of an RC-2 ``done_evidence_stale`` refusal; see :func:`reconcile_landed_row`."""
     if provenance_conflict_sink is None:
         raise exc
@@ -2712,7 +2478,7 @@ def _settle_stale_rejection(
             row.task_id, exc.evidence_commit, exc.evidence_committed_at,
             exc.reopen_at, escalation_id,
         )
-        return 'pruned_stale_evidence'
+        return LandedDisposition.PRUNED_STALE_EVIDENCE
     logger.warning(
         'reconcile_landed_row: task %s done_evidence_stale — evidence %s '
         '(%s), reopen_at %s; staleness unproven or the provenance_conflict '
@@ -2721,7 +2487,7 @@ def _settle_stale_rejection(
         row.task_id, exc.evidence_commit, exc.evidence_committed_at,
         exc.reopen_at, escalation_id,
     )
-    return 'stale_conflict'
+    return LandedDisposition.STALE_CONFLICT
 
 
 async def reconcile_landed_task(
@@ -2757,26 +2523,12 @@ async def reconcile_landed_task(
     startup reconciler converge through one done-write path and can never
     diverge.
 
-    Returns ``True`` ⟺ ``row.advanced_sha`` is an ancestor of ``main`` and
-    the landing still settles the task ⟺ the task must NOT be dispatched —
-    the disposition (drive to done via ``'marked_done'``, preserve via
-    ``'already_done_pruned'``, keep a parked task's row via
-    ``'skipped_parked'`` — task 4646: the work already landed, so an agent
-    must not be dispatched to redo it — fail-safe wait via ``'skipped'``, or
-    gate via ``'stale_conflict'`` — task 2677: a contested task under
-    provenance-conflict arbitration must never dispatch) has already
-    happened inline via ``reconcile_landed_row``.
-    Returns ``False`` when there is no row, when the row's disposition is
-    ``'pruned_not_landed'`` — the task never actually landed (crash before
-    the CAS advance), so it stays normally dispatchable and its stale row
-    has already been pruned — when it is ``'pruned_stale_evidence'``
-    (task 13178): the landing predates a deliberate reopen, so the task
-    must run again — or when it is ``'delivered_checks_withheld'``
-    (task 3057): the RC-2 done-write was refused because the task's declared
-    ``metadata.delivered_checks`` are not verifiably on main, and the correct
-    recovery is precisely to DISPATCH so an agent delivers them. Gating there
-    would wedge the task forever, converting a would-be misattribution into a
-    permanent strand. The three delivered-checks params are forwarded
+    Returns the row's disposition's ``blocks_dispatch`` — ``True`` means the
+    task must NOT be dispatched, the disposition having already happened
+    inline via ``reconcile_landed_row`` — and ``False`` when there is no row.
+    Why each disposition holds or dispatches is stated on its member of
+    :class:`~orchestrator.merge_lane.landed_disposition.LandedDisposition`.
+    The three delivered-checks params are forwarded
     verbatim to :func:`reconcile_landed_row`; leaving *project_root* /
     *check_timeout_secs* at their ``None`` defaults keeps the guard unarmed
     and this function byte-identical to its pre-3057 behavior.
@@ -2792,9 +2544,7 @@ async def reconcile_landed_task(
         check_timeout_secs=check_timeout_secs,
         delivered_checks_enabled=delivered_checks_enabled,
     )
-    return disposition not in (
-        'pruned_not_landed', 'pruned_stale_evidence', 'delivered_checks_withheld',
-    )
+    return disposition.blocks_dispatch
 
 
 @dataclasses.dataclass(frozen=True)
@@ -2839,9 +2589,9 @@ async def reconcile_landed_outbox(
     task 2155): every done-write path now consumes its row inline on
     completion. The single-branch happy path (``_finalise_merged_done``,
     workflow.py) landed first in 2681; task 2280 extended the same
-    ``MergeProvenance.consume`` call to the train paths — the
-    ``mark_member_done`` and found_on_main ``redrive_member`` callbacks in
-    ``harness.py``'s ``build_train_callback_factory``, the workflow inline
+    ``MergeProvenance.consume`` call to the train paths — the found_on_main
+    ``redrive_member`` callback in ``harness.py``'s
+    ``build_train_callback_factory``, the workflow inline
     ``_mark_member_done`` closure, and the ``_attribute_train_failure``
     solo-passer landing (both workflow.py). Each fires
     ``MergeProvenance.consume`` the moment its ``Scheduler.mark_done`` succeeds
@@ -2863,21 +2613,9 @@ async def reconcile_landed_outbox(
     when BOTH *project_root* and *check_timeout_secs* are supplied. A refused
     done-write is tallied under ``'delivered_checks_withheld'`` — a
     first-class disposition, NOT an error — and its row is deliberately left
-    unconsumed so the next pass re-evaluates it. The key is always present in
-    the report (initialised to 0) so a reader never has to distinguish
-    "absent" from "none withheld".
+    unconsumed so the next pass re-evaluates it.
     """
-    counts = {
-        'pruned_not_landed': 0,
-        'marked_done': 0,
-        'already_done_pruned': 0,
-        'skipped': 0,
-        'stale_conflict': 0,
-        'pruned_stale_evidence': 0,
-        'delivered_checks_withheld': 0,
-        'skipped_parked': 0,
-        'errors': 0,
-    }
+    counts = zeroed_landed_counts()
     parked: list[LandedRow] = []
     main_sha = await git_ops.get_main_sha()
     for row in outbox.all():
@@ -2890,14 +2628,14 @@ async def reconcile_landed_outbox(
                 delivered_checks_enabled=delivered_checks_enabled,
             )
             counts[disposition] += 1
-            if disposition == 'skipped_parked':
+            if disposition is LandedDisposition.SKIPPED_PARKED:
                 parked.append(row)
         except Exception:
             logger.warning(
                 'reconcile_landed_outbox: failed to reconcile row task_id=%s',
                 row.task_id, exc_info=True,
             )
-            counts['errors'] += 1
+            counts[LANDED_RECONCILE_ERRORS] += 1
     return LandedReconcileReport(counts=MappingProxyType(counts), parked=tuple(parked))
 
 
@@ -3863,11 +3601,6 @@ async def _do_train_merge(
     # merge_wt has already been cleaned up above (caller contract for finalize).
     # t0 is passed as started_monotonic so finalize's duration_ms is accurate
     # for the whole train attempt, not just the post-advance window.
-    #
-    # PRD D9: trains are bit-identical, multi-waiter merges — γ2 auto-chaining
-    # applies ONLY to single-branch MergeRequest paths.  chain_ctx=None is
-    # passed explicitly here so the invariant is visible at the call site and
-    # not left implicit.
     outcome = await _finalize_advanced_merge(
         git_ops, req, event_store,
         merge_commit_fallback=merge_commit,
@@ -3879,7 +3612,6 @@ async def _do_train_merge(
         log_label=' (train)',
         train_id=req.train_id,
         member_task_ids=req.member_task_ids,
-        chain_ctx=None,  # PRD D9: trains never auto-chain
         advanced_sha=adv_outcome.advanced_sha,
     )
     if outcome.status != 'done':
@@ -4540,11 +4272,9 @@ class ItemLifecycle:
 
         Raises ``ValueError`` if *request_id* is already registered — a
         duplicate ``register()`` call is a programming error. The
-        request_id namespace is per-attempt: conflict auto-chain
-        regeneration mints a NEW request_id for a fresh attempt
-        (``_maybe_auto_chain_generation``) rather than re-registering an
-        existing one, so a genuine duplicate here means two callers raced
-        to register the same attempt.
+        request_id namespace is per-attempt: every attempt carries its own
+        request_id, so a genuine duplicate here means two callers raced to
+        register the same attempt.
 
         Deliberately ``ValueError``, not :class:`IllegalLifecycleTransition`:
         the latter models an illegal EDGE in ``_LEGAL_TRANSITIONS`` (or a
@@ -4760,11 +4490,10 @@ unmerged, to re-anchor on that commit at its own dispatch.  It also adds
 GATE_REVERIFY -> QUEUED: a head whose rebased commit gets no worktree is
 re-queued to merge afresh.
 
-TERMINAL is absorbing (empty out-set): conflict auto-chain regeneration
-mints a NEW request_id for the regenerated attempt
-(``_maybe_auto_chain_generation``), so a request's lifecycle is always
-forward-to-TERMINAL under its OWN id — a "restart" is a different registry
-key entirely, never a backward edge on this one.
+TERMINAL is absorbing (empty out-set): every attempt carries its own
+request_id, so a request's lifecycle is always forward-to-TERMINAL under its
+OWN id — a "restart" is a different registry key entirely, never a backward
+edge on this one.
 """
 
 
@@ -4930,11 +4659,6 @@ def _settled_by_own_verify(entry: InflightEntry, finished: InflightStatus | None
     return entry.vacated or finished in _VERIFY_SETTLED_STATUSES
 
 
-# Outcome of a coalesce train dissolved, unstarted, by an admission halt.
-_COALESCE_DISSOLVED_REASON = (
-    'Coalesce train dissolved before its verify started (restart-drain '
-    'admission halt); its members were re-driven to solo merges'
-)
 
 _REGISTRY_STATE_TO_WIRE: dict[ItemLifecycleState, str] = {
     ItemLifecycleState.QUEUED: 'queued',
@@ -4972,89 +4696,7 @@ fallback.
 """
 
 
-# ── Variable-depth speculative verify placement (task 2359, sibling of task
-# 2340's depth telemetry) ─────────────────────────────────────────────────
-#
-# select_probe_depth() is the PURE decision core: given the operator knobs
-# (probe_fraction/probe_depths/suppress_flake_rate) and the worker's current
-# round/availability/flake-rate inputs, decide whether THIS second-slot
-# dispatch round should probe a deeper already-built speculative stack, and
-# if so, at which depth. No I/O, no clock, no RNG -- fully deterministic in
-# its inputs, mirroring the codebase's existing pure-helper testing style
-# (e.g. _verify_frontier_depth() delegating to _frozen_inflight_entries()).
-# The stateful counterpart, SpeculativeMergeWorker._probe_verify_placement,
-# owns the live round counter / rolling fail-rate window / built-depth
-# introspection and resolves the probed depth's already-built base commit.
-
-
-def select_probe_depth(
-    probe_fraction: float,
-    probe_depths: list[int],
-    round_index: int,
-    available_built_depth: int,
-    recent_fail_rate: float | None,
-    suppress_flake_rate: float,
-) -> int | None:
-    """Decide whether round *round_index* should probe a deeper stack.
-
-    Returns the probed cumulative depth ``d`` (a member of *probe_depths*),
-    or ``None`` when this round should use the normal adjacent depth-1
-    placement instead. Order of checks:
-
-      1. ``probe_fraction <= 0.0`` -> ``None`` unconditionally. This is the
-         task's byte-identical guarantee: at the default fraction (0.0),
-         every call returns ``None`` regardless of the other arguments, so
-         callers always fall through to the pre-task-2359
-         ``_verify_frontier_depth()`` path.
-      2. Flake-rate suppression: if *recent_fail_rate* is not ``None`` and
-         ``recent_fail_rate >= suppress_flake_rate`` -> ``None``
-         unconditionally. Checked immediately after the fraction<=0
-         short-circuit -- i.e. *before* the frequency gate/depth cycling
-         below -- so a suppressed round returns without advancing the
-         depth cycle (a suppressed round is not "spent"; the next
-         non-suppressed firing still resumes the cycle at the same
-         ``probe_index`` it would have reached anyway, since
-         ``probe_index`` is derived from ``round_index``, not from a
-         separate advancing counter). A ``None`` fail rate (no rolling-
-         window data yet) never suppresses.
-      3. Deterministic frequency gate: ``period = max(1, math.ceil(1 /
-         probe_fraction))``; a round only fires when ``round_index % period
-         == 0``. ``ceil`` (not ``round``) is required for the firing rate to
-         actually stay <= probe_fraction: ``1/period <= probe_fraction`` iff
-         ``period >= 1/probe_fraction``, which ``ceil`` guarantees for every
-         fraction in (0, 1]. ``round`` would violate the bound across a wide
-         mid-to-high range -- e.g. fraction=0.4 rounds ``1/0.4``=2.5 DOWN to
-         period 2 (50% firing, not 40%), and fraction=0.7 rounds ``1/0.7``
-         ~= 1.43 down to period 1 (100% firing, not 70%). No RNG/seed
-         plumbing -- reproducible in unit tests by construction.
-      4. Depth cycling: on a firing round, ``probe_index = round_index //
-         period`` selects ``probe_depths[probe_index % len(probe_depths)]``,
-         so consecutive firings advance through *probe_depths* in order
-         (wrapping).
-      5. Availability fallback: if the sampled depth ``d`` exceeds
-         *available_built_depth* (the deepest already-built speculative
-         stack), return ``None`` instead of ``d``. A probe only ever
-         targets an ALREADY-built cumulative commit -- it must never
-         trigger building or rebasing a deeper stack to satisfy itself
-         (task 1890's frozen-prefix invariant).
-
-    Pure/synchronous -- no I/O, no clock, no RNG.
-    """
-    if probe_fraction <= 0.0:
-        return None
-    if recent_fail_rate is not None and recent_fail_rate >= suppress_flake_rate:
-        return None
-    period = max(1, math.ceil(1 / probe_fraction))
-    if round_index % period != 0:
-        return None
-    probe_index = round_index // period
-    d = probe_depths[probe_index % len(probe_depths)]
-    if d > available_built_depth:
-        return None
-    return d
-
-
-# ── deep merge-ahead (PRD γ, task 3185): the SECOND second-slot policy ───────
+# ── deep merge-ahead (PRD γ, task 3185): the chain policy ────────────────────
 #
 # Whether a dispatch may chain at all.  Which requests ride with it is the
 # batch rule's (merge_lane/batch_rule.py, plans/merge-pool-batches-prd.md 6.5),
@@ -5084,41 +4726,6 @@ class _ClaimedVerify:
     entry: InflightEntry
     task: asyncio.Task
     lease: HostLease | None
-
-
-@dataclasses.dataclass(frozen=True)
-class ProbePlacement:
-    """Result of a firing variable-depth speculative verify probe (task 2359).
-
-    Returned by :meth:`SpeculativeMergeWorker._probe_verify_placement` when
-    ``select_probe_depth()`` selects a deeper stack to probe this round.
-
-    KNOWN PHASE-1 LIMITATION (reviewer_comprehensive amendment, task 2359):
-    ``depth``/``base`` are ATTRIBUTION facts only -- the verify that consumes
-    this placement still runs against the dispatched item's OWN (typically
-    shallower) ``merge_wt``, never against *base*'s worktree content. So the
-    resulting ``merge_verify`` record's ``depth=d`` says "a depth-d stack
-    was already built and healthy at this dispatch's decision time", NOT
-    "this specific verify exercised d cumulative layers of diff" -- the two
-    coincide only when the dispatched item happens to itself be the depth-d
-    tip. Chain readers key on ``chain_items``, so a probe-era ``depth``
-    label is counted as a legacy row, never bucketed
-    (shared/src/shared/chain_telemetry.py::_is_legacy_deep_label).
-
-    Attributes:
-        depth: The probed cumulative stack depth (a member of
-            ``probe_depths``) -- flows into the merge_verify event's
-            ``depth`` field via task 2340's existing plumbing, OVERRIDING
-            the normal ``_verify_frontier_depth()`` label for this dispatch.
-        base: The merge_commit of the already-built item at that cumulative
-            depth (the depth-d built cumulative tip) -- the base this
-            probed verify is attributed to. A DIFFERENT commit than the
-            dispatched item's own merge_commit whenever the probe fires at
-            d > 1 (see the limitation note above).
-    """
-
-    depth: int
-    base: str
 
 
 class _LookAhead(enum.Enum):
@@ -5265,14 +4872,6 @@ class SpeculativeMergeWorker:
     # gate re-reads it through `self` on every observe, so an override set
     # after __init__ takes effect.
     RESOURCE_AUDIT_LOG_COALESCE_CAP_POLLS: int = 120
-    # task 2359: bounded rolling window (count of most-recent post-merge
-    # verify outcomes) feeding _recent_verify_fail_rate() -- the flake-rate
-    # signal that suppresses variable-depth speculative probing while the
-    # pipeline is already thrashing (see select_probe_depth()). Kept as a
-    # class attribute so tests can monkeypatch it small for fast,
-    # deterministic eviction coverage. Mirrors the RESOURCE_AUDIT_*/MAX_*
-    # monkeypatch convention above.
-    RECENT_VERIFY_OUTCOME_WINDOW: int = 20
     # How long stop() and run()'s exit wait in all for their detached tasks once
     # they cancel them, split 2/3 then 1/3 between two cancels by cancel_all_within_rounds;
     # overridable per instance (task 5817).
@@ -5287,7 +4886,6 @@ class SpeculativeMergeWorker:
         speculation_depth: int = _MERGE_AHEAD_BOUND,
         escalation_queue: Any = None,
         train_callback_factory: TrainCallbackFactory | None = None,
-        merge_ready_predicate: MergeReadyPredicate | None = None,
         merge_store: MergeQueueStore | None = None,
         scheduler: Any = None,
         mcp: Any = None,
@@ -5302,6 +4900,7 @@ class SpeculativeMergeWorker:
         runner_quarantine: set[str] | None = None,
         host_holder_reader: Callable[[], Mapping[str, str]] | None = None,
         on_host_readmitted: Callable[[str], None] | None = None,
+        host_task_slots_reader: Callable[[], Mapping[str, int]] | None = None,
         task_priority: TaskPriorityLookup | None = None,
         screen: ScreenPort | None = None,
         shadow_coordinator: MergeFinalizedSink = NULL_FINALIZED_SINK,
@@ -5379,6 +4978,12 @@ class SpeculativeMergeWorker:
         self._clock: ClockPort = clock
         self._escalation: EscalationPort = escalation_port(escalation_queue)
         self._warm_base_pin_alarm = WarmBasePinAlarm(escalation_queue)
+        self._gate_reporter = GateUnmeasuredReporter(
+            event_store=event_store,
+            escalations=escalation_queue,
+            policy=UNMEASURED_POLICY,
+            clock=clock.monotonic,
+        )
         self._phantom_heads = PhantomHeadMonitor()
         self._finalize_running: set[str] = set()
         # Alone, cleared, released and in scan, per request (task 11051,
@@ -5403,25 +5008,18 @@ class SpeculativeMergeWorker:
         self._task_metadata: TaskMetadataPort = task_metadata_port(scheduler)
         # Shared done_evidence_stale sink (task 2677): injected BY REFERENCE
         # from the harness's single ProvenanceConflictSink instance so a
-        # coalesce re-drive's rejection folds into the same memo + dedupe
+        # parked member's re-drive rejection folds into the same memo + dedupe
         # fingerprint namespace as the dispatch gate / stranded sweep /
         # landed-outbox reconcile sites. None-safe (mirrors
         # _escalation_queue above) so bare-worker tests without a sink stay
-        # green — see _redrive_coalesce_members' None-guard.
+        # green — see member_redrive.py::MemberRedriver's None-guards.
         self._provenance_conflict_sink: Any = provenance_conflict_sink
         # Opaque factory for building per-train GroupMergeRequest callbacks.
         # Built by harness.build_train_callback_factory(self.scheduler) and
-        # injected here so task γ can construct GroupMergeRequests without the
-        # worker importing the scheduler (pure-git-engine layering preserved).
-        # The worker itself does NOT call this factory in this task; γ uses it.
+        # injected here so redrive_abandoned_members can hand parked members back
+        # without the worker importing the scheduler (pure-git-engine layering
+        # preserved).
         self._train_callback_factory: TrainCallbackFactory | None = train_callback_factory
-        # δ/1720 merge-ready confidence gate: injectable predicate for excluding
-        # known-risky candidates from coalescing.  None → use the built-in
-        # _default_coalesce_exclusion_reason (event-store history + one-strike).
-        # The injectable seam keeps the worker a pure git engine while letting
-        # the harness thread richer closures (flakiness counters, dry-run
-        # proposals) later without re-opening the worker layering.
-        self._merge_ready_predicate: MergeReadyPredicate | None = merge_ready_predicate
         # Tracks in-flight shadow compare asyncio.Tasks (single-in-flight guard).
         self._shadow_compare_tasks: set[asyncio.Task] = set()  # type: ignore[type-arg]
         # Persisted cadence state path — under project_root/data/orchestrator/
@@ -5501,13 +5099,6 @@ class SpeculativeMergeWorker:
         # submissions and restarts, reset on a successful CAS advance.
         self._post_merge_verify_enospc_retries: MutableMapping[str, int] = durable.counters(
             BudgetKind.VERIFY_FULL_DISK,
-        )
-        # γ2 per-branch generation auto-chain counter, bounded by the
-        # module-level MAX_AUTO_CHAINED_GENERATIONS.  Incremented on each
-        # consecutive tip-advance equivalence failure; popped on a clean
-        # 'done' landing or bound-exceeded escalation.  Restart-durable.
-        self._generation_chain_counts: MutableMapping[str, int] = durable.counters(
-            BudgetKind.CHAIN_GENERATION,
         )
         # task 2828 amend (reviewer_comprehensive, robustness): per-task
         # consecutive contended-lease requeue counter.  Incremented each time
@@ -5676,6 +5267,7 @@ class SpeculativeMergeWorker:
             quarantine=runner_quarantine,
             host_holder_reader=host_holder_reader,
             on_host_readmitted=on_host_readmitted,
+            host_task_slots_reader=host_task_slots_reader,
         )
         # How often _reprobe_loop runs HostQuarantine.sweep (copy of the
         # config knob set by _ensure_host_allocator; the default keeps
@@ -5754,14 +5346,14 @@ class SpeculativeMergeWorker:
         # Bounds a single periodic-reap sweep (task 3018 amendment —
         # reviewer_comprehensive robustness finding). reap_orphaned_merge_worktrees
         # runs os.scandir plus one `git worktree remove --force` subprocess per
-        # aged orphan via GitOps._run, which has NO internal timeout. A wedged
+        # aged orphan via GitOps._git, which has NO internal timeout. A wedged
         # git (repo lock contention, NFS, many orphans in one sweep) would
         # otherwise block this loop indefinitely — starving step 1's
         # owned-worktree touch well past the liveness-margin's touch-miss
-        # floor (_HEARTBEAT_POLL_S x TOUCH_MISS_TOLERANCE = 600s). _run's own
-        # docstring documents asyncio.wait_for(..., timeout=...) wrapping as
-        # cancellation-safe (best-effort kills + reaps the child before
-        # re-raising) — the same pattern delivered_checks.py's
+        # floor (_HEARTBEAT_POLL_S x TOUCH_MISS_TOLERANCE = 600s).
+        # git_run.py::run_in_worktree documents asyncio.wait_for(..., timeout=...)
+        # wrapping as cancellation-safe (best-effort kills + reaps the child
+        # before re-raising) — the same pattern delivered_checks.py's
         # _run_script_check already relies on. Override in tests for
         # deterministic bounded-hang checks (mirrors the precedents above).
         self._reap_sweep_timeout_s: float = 120.0
@@ -5782,7 +5374,6 @@ class SpeculativeMergeWorker:
         # Where the merger waits, before its look-ahead pop, for the chain
         # decision on the speculative item it just queued (task 7720).
         self._lookahead_hold = LookaheadHold()
-        self._task_priority = task_priority
         # The lane buffers, the redispatch park and the suffix-conflict state.
         # Every port re-reads the live worker attribute on each call.
         self._intake = MergeIntake(
@@ -5836,13 +5427,6 @@ class SpeculativeMergeWorker:
         # _acquire_next_request can drain remaining lane-buffer items before
         # returning None.  Cleared by stop() on full reset.
         self._shutdown_signaled: bool = False
-        # γ/1719 debounce signature — frozenset of candidate request_ids from
-        # the last _maybe_coalesce_waiting_singles attempt (incl. no-viable-train
-        # attempts).  Short-circuits when the waiting set is unchanged.
-        self._last_coalesce_signature: frozenset[str] | None = None
-        # The candidates the coalescing pass is stacking across its awaits;
-        # cancel_request refuses them (_train_cancel_refusal's coalesce arm).
-        self._coalescing_ids: frozenset[str] = frozenset()
         # The declared train whose CAS is in progress, from its first CAS until
         # the merger has handed its outcome on; cancel_request refuses it.
         self._train_landing = TrainLandingWindow()
@@ -5858,21 +5442,6 @@ class SpeculativeMergeWorker:
         # post-put success site in _merger_loop; never explicitly cleared,
         # because both readers skip a request whose Future is already done.
         self._last_merged_request: MergeRequest | None = None
-        # δ/1720 one-strike registry — task_ids of members whose coalesce-formed
-        # train derailed (MergeOutcome('blocked') on a train with train_id
-        # startswith _COALESCE_TRAIN_ID_PREFIX).  Keyed by task_id so the marker
-        # survives re-dispatch as a new MergeRequest with the same task_id —
-        # and, since task 5352, a worker restart too: the marker is persisted
-        # under project_root/data/orchestrator/guards/ and decays only via
-        # MERGE_QUEUE_RESIDENCY_BOUND, which IS the decay policy this comment
-        # used to defer to a richer injectable predicate.  Unlike the sibling
-        # _..._state_path attributes above there is no Path|None to thread and
-        # no is-None branch at the call site: guard_path returns None for an
-        # absent project_root and PersistentSet absorbs it as the in-memory mode.
-        self._coalesce_derailed_task_ids: MutableSet[str] = PersistentSet(
-            guard_path(_root, 'coalesce_derailed_task_ids.json'),
-            ttl=MERGE_QUEUE_RESIDENCY_BOUND,
-        )
         # α liveness ledger: ephemeral _merge-<uuid> worktrees owned by THIS
         # SpeculativeMergeWorker instance.  Touched every _heartbeat_loop tick
         # so the stale-worktree reaper (coalesce_or_enqueue_merge_request) never
@@ -5889,7 +5458,7 @@ class SpeculativeMergeWorker:
         #   (c) reverify_member_solo's _solo-* worktrees (git_ops.materialize_
         #       member_solo) use a different prefix the reaper never scans
         #       (git_ops.py:2069) — out of ledger scope.
-        #   (d) Coalesced GroupMergeRequest merge worktrees ARE in scope;
+        #   (d) GroupMergeRequest merge worktrees ARE in scope;
         #       registered automatically at _merger_loop handoff (:5703).
         self._owned_merge_worktrees: set[Path] = set()
         # task 3148: resolved-string memo for the ledger above, maintained by
@@ -5974,18 +5543,6 @@ class SpeculativeMergeWorker:
         self._resource_audit_log_gate = ExponentialLogCoalescer(
             cap_polls=self.RESOURCE_AUDIT_LOG_COALESCE_CAP_POLLS,
         )
-        # task 2359: bounded rolling window of per-verify pass/fail outcomes,
-        # and the SECOND-SLOT dispatch round counter select_probe_depth()
-        # cycles on (taken only for speculative items, see
-        # _probe_verify_placement).  The window is fed by
-        # _record_verify_outcome() (called from the verify-finalize path) and
-        # read by _recent_verify_fail_rate() to suppress variable-depth
-        # speculative probing while the pipeline is already thrashing.  Both
-        # are restored at start (task 11061), minus any outcome older than
-        # durable_state.py::RECENT_VERIFY_MAX_AGE, so a restart never acts
-        # on stale flakiness; an empty window reads None, which
-        # select_probe_depth() treats as "do not suppress".
-        self._probe_history = durable.probe_history(window=self.RECENT_VERIFY_OUTCOME_WINDOW)
 
     # ── MQ-reliability kappa (task 2169): ItemLifecycle chokepoint helpers ──
     # register/transition/retire an item's lifecycle state + the lockstep
@@ -6769,13 +6326,11 @@ class SpeculativeMergeWorker:
         is valid from ``git_ops.project_root`` regardless of which worktree
         built the merge commit.
 
-        Caching assumption: ``config.enabled_verify_runners`` (and therefore
-        the resolved remote set) is assumed stable for the worker's lifetime.
-        If a later MergeRequest carries a different runner list the cached
-        allocator silently keeps the set it was first built from, which may be
-        the harness's config rather than a MergeRequest's — this is acceptable
-        because worker lifetime maps to a single scheduler dispatch session,
-        within which runner configuration does not change.
+        Caching assumption: the remote set is built once from the first
+        config and afterwards changes only through
+        :meth:`apply_verify_host_plan`, the config reload's host plan (task
+        11735).  A later MergeRequest carrying a different runner list does not
+        rebuild it.
 
         None-safe: when ``git_ops`` has no ``project_root`` the allocator is
         built transiently (no cache) with an empty remote list so that a later
@@ -6819,6 +6374,11 @@ class SpeculativeMergeWorker:
     def verify_dispatch(self) -> VerifyDispatcher:
         """The lane's verify dispatcher: its verifies, their tuning and counts."""
         return self._verify_dispatch
+
+    @property
+    def gate_reporter(self) -> GateUnmeasuredReporter:
+        """The lane's one reporter of unmeasured merge gates, so a lane has one storm window."""
+        return self._gate_reporter
 
     def _compose_verify_dispatch(self) -> VerifyDispatcher:
         """Build the dispatcher over ports that re-read this worker on every call."""
@@ -6880,7 +6440,6 @@ class SpeculativeMergeWorker:
                 live_trees=lambda: self._live_tested_trees(),
             ),
             chain_planning=ChainPlanning(
-                probe_placement=lambda item: self._probe_verify_placement(item),
                 deep_chain_placement=lambda item, depth, is_local: self._deep_chain_placement(
                     item, frontier_depth=depth, verify_is_local=is_local,
                 ),
@@ -6950,6 +6509,26 @@ class SpeculativeMergeWorker:
     def bench_unavailable_runner(self, name: str, exc: RunnerUnavailable) -> None:
         """Bench remote *name* for *exc*: the ``on_unavailable`` sink pools, drift and trains hold."""
         self._host_quarantine.bench(name, exc)
+
+    def apply_verify_host_plan(self, plan: HostPlan, config: OrchestratorConfig) -> None:
+        """Apply a config reload's host *plan* to this lane: :meth:`HostQuarantine.apply_host_plan`.
+
+        Before the allocator is built it applies nothing: the build reads the
+        reloaded *config*.  An admitted host's runner is built from *config*.
+        """
+        if self._host_allocator is None:
+            logger.info('verify host plan not applied: no host allocator is built yet')
+            return
+        self._host_quarantine.apply_host_plan(
+            plan,
+            build_runner=self._host_quarantine.runner_builder(
+                config, Path(self._git_ops.project_root),
+            ),
+        )
+
+    def draining_verify_hosts(self) -> frozenset[str]:
+        """The verify hosts retired while a lease held them, still waiting for its release."""
+        return self._host_quarantine.draining_hosts()
 
     async def clear_host_quarantine(self, name: str) -> dict[str, Any]:
         """The operator clear (escalation tool ``clear_verify_host_quarantine``): :meth:`HostQuarantine.clear`."""
@@ -7170,17 +6749,15 @@ class SpeculativeMergeWorker:
         The operator's lever on an ALREADY-ENQUEUED request.
         ``metadata.merge_lane`` is read once, at enqueue, so editing it later
         moves nothing.  Address the request by *request_id*, or by *task_id*:
-        a coalesced member is reachable only by task id, because coalescing
-        retired its own request id, and it moves its whole train
-        (``via_train``).  Moving to ``'normal'`` demotes.
+        a train member is reachable only by task id, since the train waits as one
+        request, and it moves its whole train (``via_train``).  Moving to ``'normal'`` demotes.
 
         Only ``req.lane`` changes here, plus a solo request's journal record
         so a restart keeps it (a train is never journaled; the durable lane is
         the caller's ``metadata.merge_lane`` write, see
         :class:`RelaneOutcome`) — both in
         ``orchestrator/src/orchestrator/merge_lane/intake_buffers.py::MergeIntake.relane_waiting``.
-        The lane buffers belong to ``_merger_task``, and the coalescing pass
-        holds a view of them across awaits, so the move itself is the
+        The lane buffers belong to ``_merger_task``, so the move itself is the
         owner's: the intake re-buckets at the top of
         ``MergeIntake.pop_next_pickable``, and the merger is woken to reach
         it.  A request the merger has already taken is refused, since no lane
@@ -7391,8 +6968,7 @@ class SpeculativeMergeWorker:
         needs a same-halt-state caveat.
 
         **Requests owned by another round are excluded** too (task 7720): a
-        link another chain reserves, and a candidate of an in-flight coalesce.
-        Chaining one would duplicate a link or race a stack. So are a request
+        link another chain reserves. Chaining one would duplicate a link. So are a request
         whose outcome is already decided (its result future is done) and one
         whose next dispatch must verify un-chained (task 10617). That is the
         twin invariant's second caveat: it holds item for item only while none
@@ -7417,7 +6993,6 @@ class SpeculativeMergeWorker:
         return (
             not isinstance(req, GroupMergeRequest)
             and not self._intake.is_hidden(req.request_id)
-            and req.request_id not in self._coalescing_ids
             and not req.result.done()
             and not self._batch_state.alone(req.request_id)
         )
@@ -7619,7 +7194,7 @@ class SpeculativeMergeWorker:
         DEPTH-AGNOSTIC by construction: a LIVE deep base — a still-in-flight
         predecessor's merge_commit — is NOT in the dead set, so a deep
         multi-merge PASS with an intact chain returns None (never voided) and
-        the deep-frontier probe campaign stays unimpeded (PRD §6).  A benign
+        deep merge-ahead stays unimpeded (PRD §6).  A benign
         stale-but-LANDED base is likewise never in the dead set, so the existing
         CAS-rebase path still handles it — only a genuinely orphaned base breaks
         the chain.
@@ -7844,41 +7419,6 @@ class SpeculativeMergeWorker:
 
         return violations
 
-    # task 2359: variable-depth speculative verify placement -- stateful
-    # counterpart to select_probe_depth() (the pure decision core, defined
-    # module-level above this class). These methods own the live state
-    # select_probe_depth() needs: the rolling per-verify fail-rate window
-    # and the deepest already-built speculative stack depth.
-
-    def _record_verify_outcome(self, passed: bool) -> None:
-        """Record one post-merge verify outcome into the rolling window.
-
-        Feeds :meth:`_recent_verify_fail_rate`'s flake-rate suppression
-        signal. The deque is bounded to RECENT_VERIFY_OUTCOME_WINDOW entries
-        (oldest evicted first) so the rate always reflects only the most
-        recent verifies, not a lifetime average.
-
-        Synchronous; the window is kept across a restart.
-        """
-        self._probe_history.record(passed)
-
-    def _recent_verify_fail_rate(self) -> float | None:
-        """Return the rolling per-verify FAIL rate, or ``None`` if no
-        outcomes have been recorded yet.
-
-        ``None`` is deliberately NOT the same as ``0.0``:
-        select_probe_depth()'s suppression guard treats a ``None`` rate as
-        "do not suppress" (a freshly-started/restarted worker has no flake
-        signal yet), while a genuine ``0.0`` (every recent verify passed)
-        is an equally-valid "do not suppress" value reached through actual
-        data. No additional minimum-sample floor beyond "non-empty" -- a
-        single recorded outcome is enough to produce a rate once the
-        window has anything in it.
-
-        Pure/synchronous.
-        """
-        return self._probe_history.fail_rate()
-
     @property
     def batch_state(self) -> BatchState:
         """The lane's batch state, read by the batch rule, the scans and tests (task 11051)."""
@@ -7890,156 +7430,6 @@ class SpeculativeMergeWorker:
             return set()
         return {record.request_id for record in self._merge_store.load()}
 
-    def _available_built_depth(self) -> int:
-        """Return the deepest already-built speculative cumulative stack depth.
-
-        Counts frozen/verifying entries (:meth:`_frozen_inflight_entries`)
-        plus :class:`RealMergeItem` entries sitting BUILT-BUT-UNVERIFIED in
-        ``_verifier_queue`` (merged by the Merger, not yet dispatched to a
-        verify runner). These queued items extend the SAME chain one level
-        further each, since every speculative merge is built against its
-        predecessor's already-computed merge commit.
-
-        ``0`` when nothing is built (empty frontier, empty queue).
-
-        AMENDMENT (reviewer_comprehensive, task 2359): applies the EXACT
-        SAME predicate as :meth:`_built_depth_tip` to both scans --
-        ``isinstance(entry_or_item, RealMergeItem)`` AND a truthy
-        ``merge_result.merge_commit`` -- so the two methods are provably in
-        lockstep. Previously this method counted frozen entries via a bare
-        ``len(_frozen_inflight_entries())`` (no type/commit filter at all)
-        and queued entries via ``isinstance`` alone (no commit-truthiness
-        check), while :meth:`_built_depth_tip` required BOTH on both scans.
-        A frozen or queued entry that is a non-:class:`RealMergeItem`
-        passthrough, or a :class:`RealMergeItem` with an empty/``None``
-        ``merge_commit``, would inflate this method's count past what
-        :meth:`_built_depth_tip` can actually resolve -- a depth accepted by
-        ``select_probe_depth()``'s availability guard could then walk past
-        the commit-less entry and resolve to the WRONG (shallower) commit
-        instead of failing closed, silently mislabelling a probe's
-        ``merge_verify`` telemetry with an incorrect base commit. Matching
-        predicates exactly makes that divergence structurally impossible.
-
-        :class:`DecidedItem` passthroughs (conflict / already_merged /
-        etc.) and the ``None`` shutdown sentinel never extend the chain --
-        a passthrough carries no merge commit -- and are excluded via the
-        ``isinstance(..., RealMergeItem)`` check.
-
-        Read-only: scans ``_verifier_queue._queue`` (the same CPython-
-        internal-deque-snapshot idiom used by
-        :meth:`speculation_accounting_violations` / :meth:`snapshot`)
-        without draining or reordering it.
-
-        Pure/synchronous (no await).
-        """
-        depth = 0
-        for entry in self._frozen_inflight_entries():
-            if isinstance(entry.item, RealMergeItem) and entry.item.merge_result.merge_commit:
-                depth += 1
-        for vq_item in self._verifier_queue._queue:  # type: ignore[attr-defined]
-            if isinstance(vq_item, RealMergeItem) and vq_item.merge_result.merge_commit:
-                depth += 1
-        return depth
-
-    def _built_depth_tip(self, depth: int) -> str | None:
-        """Return the merge_commit of the already-built item at cumulative
-        *depth* (1-indexed: depth 1 = the shallowest built item), or
-        ``None`` if *depth* exceeds :meth:`_available_built_depth`.
-
-        Walks the identical two sources ``_available_built_depth()`` counts,
-        in the same order -- frozen/verifying entries
-        (:meth:`_frozen_inflight_entries`) first, then built-but-unverified
-        :class:`RealMergeItem`\\ s still sitting in ``_verifier_queue``
-        (read-only snapshot; never drains or reorders it) -- so any *depth*
-        accepted by ``select_probe_depth()``'s availability guard (``d <=
-        available_built_depth``) always resolves to a real commit here.
-
-        Pure/synchronous (no await); must not dequeue or reorder
-        ``_verifier_queue``.
-        """
-        remaining = depth
-        for entry in self._frozen_inflight_entries():
-            if isinstance(entry.item, RealMergeItem) and entry.item.merge_result.merge_commit:
-                remaining -= 1
-                if remaining == 0:
-                    return entry.item.merge_result.merge_commit.strip()
-        for vq_item in self._verifier_queue._queue:  # type: ignore[attr-defined]
-            if isinstance(vq_item, RealMergeItem) and vq_item.merge_result.merge_commit:
-                remaining -= 1
-                if remaining == 0:
-                    return vq_item.merge_result.merge_commit.strip()
-        return None
-
-    def _probe_verify_placement(self, item: SpeculativeItem) -> ProbePlacement | None:
-        """Decide whether THIS second-slot dispatch should probe a deeper
-        already-built speculative stack instead of the normal adjacent
-        depth-1 placement (task 2359).
-
-        Returns ``None`` for a non-speculative item -- the head trust-anchor
-        verify (against real main) is never probed -- and for a disabled
-        config (``cfg.probe_fraction <= 0.0``, the default) via an early
-        short-circuit that skips :meth:`_available_built_depth` and
-        :meth:`_recent_verify_fail_rate` entirely, so the byte-identical
-        default path never pays for either introspection scan (mirrors
-        :func:`select_probe_depth`'s own first guard, just hoisted a layer
-        up so the cost disappears too, not only the output). When probing is
-        enabled, delegates to the pure :func:`select_probe_depth` policy,
-        which may itself still return ``None`` (flake-rate suppression, an
-        off-cycle round, or a sampled depth exceeding
-        :meth:`_available_built_depth`).
-
-        *item* itself is ALWAYS the one the caller already chose to dispatch
-        (the FIFO front of ``_verifier_queue``/the redispatch park) -- this
-        method never selects a different item to verify, only whether to
-        relabel THIS dispatch's depth/base attribution. See
-        :class:`ProbePlacement`'s docstring for the resulting label-vs-
-        actually-verified-content caveat (the returned ``base`` is usually a
-        DIFFERENT, deeper item's commit than *item*'s own).
-
-        Reads ``item.request.config.speculation_probe`` LIVE on every call
-        (never cached at worker-construction time), so a hot-reloaded config
-        change takes effect on the very next dispatch.
-
-        Takes a round from ``self._probe_history`` on every call for a
-        SPECULATIVE item WHILE PROBING IS ENABLED -- matching the counter's
-        role as the second-slot round index ``select_probe_depth()`` cycles
-        on. A non-speculative item's dispatch, and a disabled-probe dispatch
-        (``probe_fraction<=0.0``), do not consume a probe round.
-
-        Pure/synchronous (no await); does not mutate ``_verifier_queue`` or
-        ``_inflight``.
-        """
-        if not item.speculative:
-            return None
-        cfg = item.request.config.speculation_probe
-        if cfg.probe_fraction <= 0.0:
-            # Zero-cost disabled path: under stock config every speculative
-            # dispatch takes this branch, so skip the two O(n) introspection
-            # scans below rather than compute them only for
-            # select_probe_depth() to discard them on its own probe_fraction
-            # guard. Restores the "no cost, not just no effect" half of the
-            # byte-identical guarantee.
-            return None
-        round_index = self._probe_history.take_round()
-        d = select_probe_depth(
-            cfg.probe_fraction,
-            cfg.probe_depths,
-            round_index,
-            self._available_built_depth(),
-            self._recent_verify_fail_rate(),
-            cfg.suppress_flake_rate,
-        )
-        if d is None:
-            return None
-        base = self._built_depth_tip(d)
-        if base is None:
-            # Defensive fail-open: _available_built_depth() and
-            # _built_depth_tip() must stay in lockstep so this should be
-            # unreachable, but a bookkeeping mismatch must never crash the
-            # dispatch hot path -- fall back to the unprobed placement.
-            return None
-        return ProbePlacement(depth=d, base=base)
-
     def _deep_chain_placement(
         self, item: RealMergeItem, *, frontier_depth: int | None = None,
         verify_is_local: bool = True,
@@ -8048,17 +7438,12 @@ class SpeculativeMergeWorker:
         of the item's own adjacent merge commit (task 3185, PRD γ; task 8527
         extends it to a head alone in the verify frontier).
 
-        The deep twin of :meth:`_probe_verify_placement`, and deliberately the
-        same shape: an eligibility guard, a hoisted zero-cost kill-switch guard,
-        then the pure policy.  The one structural difference is what a firing
-        placement MEANS.  A :class:`ProbePlacement` only RELABELS the dispatch's
-        depth/base attribution — the verify still exercises *item*'s own tree
-        (its "KNOWN PHASE-1 LIMITATION").  A :class:`ChainPlan` genuinely
-        REDIRECTS it: the dispatch's verify task builds the plan, and the
-        :class:`ChainResult` that build returns is what
-        :meth:`VerifyDispatcher.run_inflight_verify` verifies, ``chain.tip``
-        inside ``chain.lane``, a cumulative tree containing *item* plus every
-        chained successor.  That redirect is the capability γ adds.
+        An eligibility guard, a hoisted zero-cost kill-switch guard, then the
+        pure policy.  A firing placement's :class:`ChainPlan` REDIRECTS the
+        dispatch: its verify task builds the plan, and the :class:`ChainResult`
+        that build returns is what :meth:`VerifyDispatcher.run_inflight_verify`
+        verifies, ``chain.tip`` inside ``chain.lane``, a cumulative tree
+        containing *item* plus every chained successor.
 
         A placement with no plan means **"take today's adjacent-verify path,
         unchanged"** — byte-identical to pre-γ dispatch, not merely equivalent
@@ -8078,9 +7463,8 @@ class SpeculativeMergeWorker:
              :meth:`VerifyDispatcher.dispatch` also hands :meth:`VerifyDispatcher.run_inflight_verify`;
              ``None`` (a direct caller) never licenses a head.
           2. ``item.request.config.merge_deep.chain_cap <= 0`` -> the same.
-             The kill switch, hoisted ABOVE the queue scan for the
-             same reason :meth:`_probe_verify_placement` hoists its
-             ``probe_fraction`` guard: under stock config every speculative
+             The kill switch, hoisted ABOVE the queue scan so that a disabled
+             chain costs nothing: under stock config every speculative
              dispatch takes this branch, so the default path must not pay for
              an O(n) walk whose result the policy would only discard.  The cost
              disappears, not just the output.  Read LIVE off the dispatching
@@ -8298,10 +7682,10 @@ class SpeculativeMergeWorker:
             )
             return None
         except Exception:
-            # Same fail-open contract as acquire_chain_build_lane's never-raise
-            # promise (merge_liveness.py:777-780) and _probe_verify_placement's
-            # defensive fall-back: a bug in the OPTIONAL deep path must never
-            # crash the dispatch hot path the whole queue depends on.
+            # Same fail-open contract as the never-raise promise of
+            # merge_lane/liveness.py::acquire_chain_build_lane: a bug in the
+            # OPTIONAL deep path must never crash the dispatch hot path the
+            # whole queue depends on.
             logger.exception(
                 'deep chain build failed for %s -- falling back to the '
                 'adjacent verify', item.request.task_id,
@@ -8993,10 +8377,6 @@ class SpeculativeMergeWorker:
             # Lane buffers empty — check shutdown before blocking.
             if self._shutdown_signaled:
                 return None
-            # Checked with no await before the resume-signal clear below, so a
-            # halt_admission arriving during the awaits above is never lost.
-            if await self._dissolve_coalesce_trains_if_halted():
-                continue
             if self._stop_requested.is_set():
                 return None
 
@@ -9241,9 +8621,8 @@ class SpeculativeMergeWorker:
         item reaching dispatch is requeued as under :meth:`operator_halt`,
         but unlike that halt no in-flight verify is aborted, no lane reads
         WIP-halted and no escalation owns it: :meth:`resume_admission` alone
-        reverses it. No coalesce train forms, and one that has not started is
-        dissolved rather than left for a restart to drop; the merger is woken
-        to do that. Idempotent.
+        reverses it. A dequeued train that has not started its verify is
+        requeued (:meth:`_stand_down_train`). Idempotent.
 
         The halt is recorded as an :class:`AdmissionHalt` (task 6451).
         *holder* is display text naming whoever halts, None meaning
@@ -9348,8 +8727,8 @@ class SpeculativeMergeWorker:
         request and reaps what it holds, including a running verify.  A declared
         train is checked by ``_do_train_merge``'s abandonment checkpoints, and
         the lane reaps its merge worktree itself.  Refuses a request in its
-        finalize window, a declared train from its CAS on, and a coalesce train
-        or a single being stacked into one (:func:`_train_cancel_refusal`).
+        finalize window, and a declared train from its CAS on (task 7309,
+        ``train_cancel.py::declared_train_refusal``).
         Synchronous, so the merger and verifier cannot move the request between
         the lookup and the cancel.
         """
@@ -9357,13 +8736,7 @@ class SpeculativeMergeWorker:
         if found is None:
             return MergeCancelVerdict(request_id, MergeCancelRefusal.NOT_LIVE)
         req, state = found
-        refusal = _train_cancel_refusal(
-            req, state, self._coalescing_ids, self._train_landing,
-        )
-        if refusal is None and (
-            state in _FINALIZE_WINDOW_STATES or request_id in self._landing_link_ids
-        ):
-            refusal = MergeCancelRefusal.FINALIZE_WINDOW
+        refusal = self._cancel_refusal(req, state)
         if refusal is None:
             req.result.cancel(OperatorMergeCancel(request_id))
         return MergeCancelVerdict(
@@ -9375,6 +8748,16 @@ class SpeculativeMergeWorker:
                 or state is ItemLifecycleState.GATE_REVERIFY
             ),
         )
+
+    def _cancel_refusal(
+        self, req: MergeRequest, state: ItemLifecycleState,
+    ) -> MergeCancelRefusal | None:
+        """Why an operator may not cancel *req*, now in *state*, or None."""
+        if isinstance(req, GroupMergeRequest):
+            return declared_train_refusal(req.request_id, state, self._train_landing)
+        if state in _FINALIZE_WINDOW_STATES or req.request_id in self._landing_link_ids:
+            return MergeCancelRefusal.FINALIZE_WINDOW
+        return None
 
     def _undecided_request(
         self, request_id: str,
@@ -9800,7 +9183,7 @@ class SpeculativeMergeWorker:
           verify_in_progress: {task_id, phase, age_secs, verify_age_secs} when the
             deque head is actively verifying (phase in verifying/gate_reverify/finalizing);
             otherwise the first verify the merger runs inline on a host (a
-            coalesce train, a docs landing; task 5245), phase 'verifying';
+            train, a docs landing; task 5245), phase 'verifying';
             else None.  Passthrough entries (no verify task) produce None, and
             so does an inline verify's landing: its advance and post-advance
             gates have no 'finalizing' phase.
@@ -9879,9 +9262,7 @@ class SpeculativeMergeWorker:
           operator_halt: {reason, holder, since_ts} of the operator halt in
             force (:class:`OperatorHalt`), or None; it survives a restart.
           speculation: the speculation controller's counters, plus
-            inflight_speculative and recent_verify — {outcomes, fail_rate,
-            probe_round}, the recent-verify window as restored across a
-            restart (task 11061; durable_state.py::ProbeHistory).
+            inflight_speculative.
           restart_drain: {admission_halted, admission_halt_reason,
             verifies_in_flight} (task 5371) — the admission halt and every merge
             verify a restart would kill, from :meth:`_verifies_in_flight`.
@@ -10025,7 +9406,6 @@ class SpeculativeMergeWorker:
             'speculation': {
                 **self._speculation_controller.snapshot(),
                 'inflight_speculative': self._inflight_speculative_count(),
-                'recent_verify': self._probe_history.to_wire(),
             },
             # ι=1994 additive key: resource-conservation audits (I4 permits/
             # caps + I6 worktree ledger). Each sub-key is the direct list[str]
@@ -11439,74 +10819,8 @@ class SpeculativeMergeWorker:
         return True
 
     # ------------------------------------------------------------------
-    # Retroactive coalescing pass (γ/1719)
+    # Parked members no train will land
     # ------------------------------------------------------------------
-
-    def _mark_coalesce_derailed(self, member_task_ids: list[str]) -> None:
-        """Record the members of a derailed coalesce-formed train as one-strike.
-
-        Called by _merger_loop after _do_train_merge returns a blocked outcome
-        for a train whose train_id startswith _COALESCE_TRAIN_ID_PREFIX.  Adds
-        each task_id to self._coalesce_derailed_task_ids so the next coalescing
-        pass (default predicate) excludes them from train formation.
-
-        The marks are durable (task 5352): before that, they lived only in this
-        worker's memory, so the ~8-15h fleet redeploy cleared them and the
-        identical poison train re-formed on that cadence.  The whole batch is
-        recorded with one ``|=``, which the registry persists as a single
-        write.
-        """
-        if not member_task_ids:
-            return
-        self._coalesce_derailed_task_ids |= set(member_task_ids)
-        logger.info(
-            'Coalesce one-strike: marked %d task(s) after coalesce-train derail: %s',
-            len(member_task_ids), member_task_ids,
-        )
-
-    async def _unwind_coalesce_train(self, train: GroupMergeRequest, main_sha: str) -> None:
-        """Hand back every member of a coalesce train that did not land (task 4953).
-
-        Each stacked member first goes back on its pre-stack tip
-        (``orchestrator/src/orchestrator/merge_lane/coalesce_unwind.py::restore_pre_stack_tips``);
-        then the 1867 re-drive sends each still-deferred member to a solo
-        merge.  In that order because the re-drive flips members to pending
-        and the scheduler may re-dispatch them at once.  The one policy for
-        every exit of a coalesce train that does not land: derail, incomplete
-        train and admission-halt dissolution.  Never raises.
-        """
-        await restore_pre_stack_tips(self._git_ops, train)
-        try:
-            await self._redrive_coalesce_members(train, main_sha)
-        except Exception:
-            logger.exception(
-                'Coalesce train %s: _redrive_coalesce_members raised unexpectedly '
-                '— members may remain stranded', train.train_id,
-            )
-
-    async def _redrive_coalesce_members(
-        self, req: GroupMergeRequest, main_sha: str,
-    ) -> None:
-        """Re-drive absorbed members still merge-deferred after a coalesce train
-        does not land; see ``orchestrator/src/orchestrator/merge_lane/member_redrive.py::MemberRedriver.redrive``.
-
-        A member :meth:`_unwind_coalesce_train` already put back on its
-        pre-stack tip has no stack record left, so the un-stack leaves it
-        there.  req.redrive_member=None is a back-compat no-op.
-        """
-        if req.redrive_member is None:
-            logger.warning(
-                'Coalesce train %s: _redrive_coalesce_members called but '
-                'req.redrive_member is None — cannot re-drive stranded members',
-                req.train_id,
-            )
-            return
-        await self._member_redriver().redrive(
-            req.train_id, req.member_task_ids,
-            status_check=req.status_check,
-            redrive_member=req.redrive_member,
-            strip_unlanded_base=True,
-        )
 
     def _member_redriver(self) -> MemberRedriver:
         """Built per call, so it always sees the worker's current collaborators."""
@@ -11558,60 +10872,6 @@ class SpeculativeMergeWorker:
             strip_unlanded_base=strip_unlanded_base,
         )
         return dict.fromkeys(held, MemberRedriveOutcome.HELD_BY_LIVE_TRAIN) | outcomes
-
-    def _coalesce_exclusion_reason(self, candidate: MergeRequest) -> str | None:
-        """Why the coalescing pass must leave *candidate* solo, or None.
-
-        The capability precondition comes first and outside the injectable
-        merge-ready predicate, so no injected predicate can readmit a single
-        that no workflow would park merge-deferred.
-        """
-        if not candidate.awaited_by_workflow:
-            return COALESCE_EXCLUDED_NO_AWAITING_WORKFLOW
-        predicate = self._merge_ready_predicate or self._default_coalesce_exclusion_reason
-        try:
-            return predicate(candidate)
-        except Exception:
-            # An injected predicate raised — degrade gracefully: log the
-            # error and treat the candidate as eligible so a buggy closure
-            # does not kill the merger loop.  The default predicate is
-            # fire-safe (latest_merge_finalized swallows its own errors).
-            logger.exception(
-                'Coalesce predicate raised for request_id=%s task_id=%s '
-                'branch=%s; treating as eligible (safe-degrade)',
-                candidate.request_id, candidate.task_id, candidate.branch.bare_id,
-            )
-            return None
-
-    def _default_coalesce_exclusion_reason(self, req: MergeRequest) -> str | None:
-        """Built-in merge-ready predicate (δ/1720 confidence gate): the RISK signals.
-
-        Returns an exclusion REASON string (truthy → exclude from coalescing) or
-        None (eligible).  The capability precondition — a workflow awaits the
-        request — is checked before this, outside the injectable seam
-        (:meth:`_coalesce_exclusion_reason`).  Signals implemented here use only
-        worker-reachable substrate (no scheduler import):
-
-          1. One-strike registry (cheapest — check first):
-             If req.task_id is in self._coalesce_derailed_task_ids (a prior
-             coalesce-formed train that included this task derailed), exclude.
-             Still the cheaper signal — a lookup against a warm in-process
-             cache, versus signal 2's sqlite query — but no longer purely
-             in-memory: the registry is restart-durable (task 5352).
-
-          2. Event-store blocked history:
-             If the branch's most-recent terminal merge outcome was 'blocked' or
-             'error', exclude.
-        """
-        # Signal 1: one-strike registry (cheapest — check first).
-        if req.task_id in self._coalesce_derailed_task_ids:
-            return 'coalesce_derailed_one_strike'
-        # Signal 2: event-store blocked history.
-        if self._event_store is not None:
-            rec = self._event_store.latest_merge_finalized(branch=req.branch.bare_id)
-            if rec is not None and rec.get('state') in _COALESCE_RISKY_TERMINAL_STATES:
-                return f'recent_terminal_{rec["state"]}'
-        return None
 
     def _docs_route(self, req: MergeRequest) -> DocsRoute | None:
         """Where picked *req* goes, by :func:`docs_route` over the lane's live facts; None off the docs lane."""
@@ -11702,86 +10962,36 @@ class SpeculativeMergeWorker:
         self._drift_base.pop(req.request_id, None)
         self._requeue_request(req)
 
-    async def _hold_back_unstarted_train(self, req: GroupMergeRequest, main_sha: str) -> bool:
+    def _hold_back_unstarted_train(self, req: GroupMergeRequest) -> bool:
         """Whether a dequeued train must not start its merge; True means skip it.
 
         Stopping: nothing is done here, because :meth:`_merger_loop`'s outer
         finally resolves the train, still MERGING, as shutdown-blocked and
         retires it via :meth:`_end_merging_requests` (tasks 12944, 7494).
-        Admission halted: the
-        train is stood down (:meth:`_stand_down_train`).
+        Admission halted: the train is stood down (:meth:`_stand_down_train`).
         """
         if not self._running:
             return True
         if self.is_admission_halted:
-            await self._stand_down_train(req, main_sha)
+            self._stand_down_train(req)
             return True
         return False
 
-    async def _stand_down_train(self, req: GroupMergeRequest, main_sha: str) -> None:
-        """Keep a dequeued train from starting its verify under an admission halt (task 5371).
+    def _stand_down_train(self, req: GroupMergeRequest) -> None:
+        """Requeue a dequeued train before its verify starts, under an admission halt (task 5371).
 
         A train verifies inline, past the pick-time gate, so this is its own
-        gate. A coalesce train is dissolved (:meth:`_dissolve_coalesce_train`);
-        a declared train is requeued like any queued one. Its tip workflow awaits it within one process
+        gate. Its tip workflow awaits it within one process
         (``orchestrator/src/orchestrator/workflow.py::TaskWorkflow._maybe_enqueue_group_merge``);
         across a restart that workflow dies and recovery is the tip task's
         re-dispatch after boot, pre-existing behaviour this does not add.
         """
         self._speculation_controller.on_abort()
         self._drift_base.pop(req.request_id, None)
-        if req.train_id.startswith(_COALESCE_TRAIN_ID_PREFIX):
-            await self._dissolve_coalesce_train(req, main_sha)
-            return
         logger.warning(
             'Train %s: admission halted before its verify started; requeued', req.train_id,
         )
         self._requeue_request(req)
-
-    async def _dissolve_coalesce_trains_if_halted(self) -> bool:
-        """Under an admission halt, dissolve every coalesce train waiting in a
-        lane buffer (task 5371).
-
-        Returns whether there was one; returns False without suspending.
-        """
-        if not self.is_admission_halted:
-            return False
-        trains = [
-            req for lane in MERGE_LANES for req in self._intake.buffered(lane)
-            if isinstance(req, GroupMergeRequest)
-            and req.train_id.startswith(_COALESCE_TRAIN_ID_PREFIX)
-        ]
-        if not trains:
-            return False
-        self._intake.remove_buffered({train.request_id for train in trains})
-        main_sha = await self._git_ops.get_main_sha()
-        for train in trains:
-            await self._dissolve_coalesce_train(train, main_sha)
-        return True
-
-    async def _dissolve_coalesce_train(self, train: GroupMergeRequest, main_sha: str) -> None:
-        """Re-drive an unstarted coalesce train's members solo, then retire it (task 5371).
-
-        Nothing journals a train and its absorbed singles have already left
-        the journal, so a restart that drops an unstarted coalesce train
-        strands every member merge-deferred (recovered in general by
-        ``orchestrator/src/orchestrator/merge_deferred_recovery.py::AbandonedMemberSweep``).
-        Under an admission halt such a train can never start before the
-        restart, so it is dissolved first through
-        :meth:`_unwind_coalesce_train`: each member goes back on its
-        pre-stack tip, then each still-deferred member goes done when already
-        on main and back to pending otherwise. Not a derail: no one-strike
-        mark and no derail event.
-        """
-        logger.warning(
-            'Coalesce train %s: admission halted before its verify started; '
-            'dissolving it and re-driving members %s to solo merges',
-            train.train_id, train.member_task_ids,
-        )
-        await self._unwind_coalesce_train(train, main_sha)
-        if not train.result.done():
-            train.result.set_result(MergeOutcome('superseded', reason=_COALESCE_DISSOLVED_REASON))
-        self._retire_item(train.request_id)
 
     async def _merge_and_hand_on_train(
         self, req: GroupMergeRequest, actual_main: str, t0: float,
@@ -11799,50 +11009,6 @@ class SpeculativeMergeWorker:
             # awaits an outcome.
             self._drop_abandoned(req)
             return
-        # 1867: coalesce-train derail recovery.
-        # Both hooks below are gated on the coalesce prefix so
-        # declared trains (kept alive by the tip workflow's re-fire)
-        # are never touched.
-        if req.train_id.startswith(_COALESCE_TRAIN_ID_PREFIX):
-            # δ/1720: one-strike exclusion on risky outcomes so
-            # derailed members are not immediately re-coalesced.
-            # Kept on the narrower _COALESCE_RISKY_TERMINAL_STATES
-            # set ('blocked','error') — conflicts and wip_halted are
-            # excluded intentionally (conflict may resolve, wip_halted
-            # is policy-driven).
-            if outcome.status in _COALESCE_RISKY_TERMINAL_STATES:
-                self._mark_coalesce_derailed(req.member_task_ids)
-            # 1867: durable re-drive — re-drive any absorbed members
-            # that are still merge-deferred to solo merge, after
-            # handing each back on its pre-stack tip (task 4953,
-            # _unwind_coalesce_train).  Gated on
-            # outcome != 'done' (success path owns all member flips).
-            # Broader than _COALESCE_RISKY_TERMINAL_STATES: the
-            # per-member is_ancestor guard makes all non-done outcomes
-            # safe (already-landed members flip done, genuinely-
-            # unlanded members flip pending for solo re-dispatch).
-            #
-            # Note — wip_halted IS included here (unlike one-strike
-            # exclusion).  A coalesce GroupMergeRequest with
-            # wip_halted has no awaiter to re-fire it, so absorbed
-            # members would be permanently stranded in merge-deferred
-            # if we skipped re-drive.  Re-pending sends them back to
-            # the scheduler as solo candidates; each fresh workflow
-            # will hit the WIP-halt barrier independently and wait
-            # correctly.  The one-strike exclusion rationale (wip_halted
-            # is "policy-driven") governs whether to EXCLUDE members
-            # from the NEXT coalescing pass, which is a separate gate.
-            #
-            # Known gap (out of scope): if _do_train_merge returns
-            # 'done' but mark_member_done suffers a transient
-            # get_statuses error, one or more members may be left
-            # un-flipped in merge-deferred.  The re-drive below is
-            # intentionally excluded for the 'done' path because the
-            # success flow already logs "manual cleanup required" for
-            # TRAIN_PARTIAL_FLIP.  Covering the done-path gap is a
-            # follow-up task.
-            if outcome.status != 'done':
-                await self._unwind_coalesce_train(req, actual_main)
         _train_decided_item = DecidedItem(
             request=req,
             base_sha=actual_main, speculative=False,
@@ -11950,285 +11116,6 @@ class SpeculativeMergeWorker:
                 train_id, pred.task_id, waited_secs,
             )
 
-    async def _maybe_coalesce_waiting_singles(self) -> bool:
-        """Attempt to coalesce waiting single MergeRequests into one GroupMergeRequest.
-
-        Called once per _merger_loop iteration, immediately after
-        ``SpeculationController.take_prefetched()`` has consumed any look-ahead
-        item, gated on ``SpeculationController.can_coalesce()`` — no look-ahead
-        item still in hand and no ARMED late-arrival attach.  It is
-        deliberately NOT gated on total speculation idleness
-        (``SpeculationController.is_idle()``, the pre-2026-08-28 gate): a
-        leftover ``spec_base`` is the normal steady state of a healthy
-        pipeline, so that gate made trains form only when merges were FAILING.
-        See ``merge_speculation_controller.py::SpeculationController.
-        can_coalesce`` for the full rationale.
-
-        Whichever request this iteration goes on to merge is already out of the
-        lane buffers when this runs (``MergeIntake.pop_next_pickable`` popped it, either
-        just now via ``_acquire_next_request`` or on a prior iteration via the
-        look-ahead), so it is structurally excluded from the candidate scan.
-
-        Returns True when a GroupMergeRequest was formed and appended to
-        the normal lane buffer; False in all no-op / guard-exit cases.
-
-        Config is read from the first candidate MergeRequest's .config field
-        (OrchestratorConfig), mirroring the pattern in _do_train_merge (req.config).
-        """
-        # Guard: factory required to build callbacks; no train forms while
-        # admission is halted (task 5371), since none could start.
-        if self._train_callback_factory is None or self.is_admission_halted:
-            return False
-
-        # Drain any newly arrived items so the candidate list is current.
-        self._drain_queue_into_lanes()
-
-        # Build candidate list: single MergeRequests in the normal lane whose
-        # futures are still live (not done and not cancelled).
-        #
-        # STRUCTURAL EXCLUSIONS (no new MergeRequest field needed):
-        #  · GroupMergeRequest: a pre-existing or re-formed train — excluded by
-        #    isinstance check; it stays in the buffer untouched and its future is
-        #    never resolved here (idempotency guarantee).
-        #  · req.result.done() / req.result.cancelled(): an absorbed request has
-        #    its future resolved ('superseded') — excluded; a detached/cancelled
-        #    waiter has its future cancelled — excluded AND never receives
-        #    set_result (so it stays cancelled, not overwritten with 'superseded').
-        #  · In-flight / verifying request: registered at MERGING in the
-        #    registry (formerly "lives in self._inflight_req", task 2435
-        #    kappa-b — that field is deleted) or carried by an InflightEntry
-        #    in self._inflight — structurally absent from the lane buffers,
-        #    so it is excluded without any explicit filter.  No buffer scan
-        #    of the registry/self._inflight is required or performed.
-        candidates = [
-            req for req in self._intake.buffered('normal')
-            if not isinstance(req, GroupMergeRequest)
-            and req.lane == 'normal'
-            and not req.result.done()
-            and not req.result.cancelled()
-            and not self._intake.is_hidden(req.request_id)
-            and not self._batch_state.alone(req.request_id)
-        ]
-
-        # Guard: need at least 2 candidates to form a train.
-        if len(candidates) < 2:
-            return False
-
-        # Read OrchestratorConfig from the first candidate (all requests in the
-        # queue share the same config since the worker is per-project).
-        orch_config = candidates[0].config
-
-        # Guard: feature knob (OFF by default — fold-the-decision norm).
-        if not orch_config.merge_train_coalesce_enabled:
-            return False
-        # Guard: max_members ≥ 2 (the ge=2 Pydantic constraint should catch this,
-        # but guard defensively so the invariant is local to this method).
-        if orch_config.merge_train_max_members < 2:
-            return False
-
-        # ── Step-12: debounce ──────────────────────────────────────────────────
-        # Compute the candidate-set signature.  Short-circuit on an unchanged set
-        # so a steady stream of waiting singles does not re-run get_changed_line_ranges
-        # + stack_train_branches every merger tick.  Setting the signature BEFORE the
-        # selection/stack work means both the no-viable-train AND the successful-coalesce
-        # paths record the attempt — a composition change re-arms (new request_id in set
-        # → different frozenset → inequality → re-runs).
-        sig: frozenset[str] = frozenset(c.request_id for c in candidates)
-        if sig == self._last_coalesce_signature:
-            return False
-        self._last_coalesce_signature = sig
-
-        # ── δ/1720: merge-ready exclusion filter ──────────────────────────────
-        # Split structural candidates into eligible + exclusions.  Each REASON
-        # string (truthy → exclude) or None (eligible) comes from
-        # _coalesce_exclusion_reason.  Run AFTER recording the debounce
-        # signature (keyed on the structural waiting set) so risk signals —
-        # which are monotonic within a process — only re-evaluate when the
-        # structural set changes, avoiding per-tick event-store reads.
-        exclusions: list[dict[str, str]] = []
-        candidates = _split_coalesce_exclusions(candidates, self._coalesce_exclusion_reason, exclusions)
-        if len(candidates) < 2:
-            return _coalesce_suppressed(candidates, exclusions)
-
-        # The narrow-gate signal reads git, so it runs while _coalescing_ids
-        # guards the eligible set, and drops its items before any anchor is chosen.
-        self._coalescing_ids = frozenset(c.request_id for c in candidates)
-        try:
-            narrow = await train_exclusions(
-                orch_config.narrow_merge_gate, self._git_ops.project_root, self._git_ops.config.main_branch,
-                {c.task_id: c.branch.full_name for c in candidates},
-            )
-            narrow_reasons = dict.fromkeys(narrow, COALESCE_EXCLUDED_NARROW_MERGE_GATE)
-            candidates = _split_coalesce_exclusions(
-                candidates, lambda c: narrow_reasons.get(c.task_id), exclusions,
-            )
-            if len(candidates) < 2:
-                return _coalesce_suppressed(candidates, exclusions)
-            self._coalescing_ids = frozenset(c.request_id for c in candidates)
-            return await self._stack_coalesce_train(candidates, exclusions, orch_config)
-        finally:
-            self._coalescing_ids = frozenset()
-
-    async def _stack_coalesce_train(
-        self,
-        candidates: list[MergeRequest],
-        exclusions: list[dict[str, str]],
-        orch_config: OrchestratorConfig,
-    ) -> bool:
-        """The await-bearing half of :meth:`_maybe_coalesce_waiting_singles`.
-
-        Stacks the eligible *candidates* into one GroupMergeRequest; runs while
-        ``_coalescing_ids`` names them, so no operator cancel lands mid-stack.
-        """
-        # ── Step-6: core pass body ─────────────────────────────────────────────
-        # SELECTION: fan out line-range fetches concurrently (one git subprocess
-        # per candidate), then delegate to the greedy mutually-stackable selector.
-
-        anchor = candidates[0]
-        other_ids = [c.task_id for c in candidates[1:]]
-        all_ids = [c.task_id for c in candidates]
-
-        range_results = await asyncio.gather(*[
-            self._git_ops.get_changed_line_ranges(task_id) for task_id in all_ids
-        ])
-        ranges_by_id: dict[str, dict] = {
-            tid: r for tid, r in zip(all_ids, range_results, strict=True)
-        }
-        selected = select_train_members(
-            anchor.task_id, other_ids, ranges_by_id,
-            orch_config.merge_train_max_members,
-        )
-        if len(selected) < 2:
-            # Signature already recorded above; no further work needed.
-            return False
-
-        # STACK: rebase successors onto the previous survivor's branch.  Rebase
-        # conflicts or missing worktrees produce ejected members that stay solo.
-        stack_result = await self._git_ops.stack_train_branches(selected)
-        survivors: list[str] = stack_result.survivors
-        ejected: list[str] = stack_result.ejected
-
-        if len(survivors) < 2:
-            # Abort cleanly: sig already recorded; no buffer mutation, no future
-            # resolution, no event emitted.  Non-selected and ejected members
-            # remain in the lane buffers with unresolved futures (they may yet join a
-            # future train when a new stackable partner arrives and re-arms the sig).
-            return False
-
-        # BUILD GroupMergeRequest from the tip (last survivor) request.
-        req_by_task_id: dict[str, MergeRequest] = {c.task_id: c for c in candidates}
-        tip_id = survivors[-1]
-        tip_req = req_by_task_id[tip_id]
-        survivor_reqs = [req_by_task_id[sid] for sid in survivors]
-
-        # Union scope: if workspace-wide verify, use tip's scope (no per-module
-        # constraint); otherwise union task_files + module_configs across survivors.
-        if orch_config.merge_verify_workspace:
-            union_task_files = tip_req.task_files
-            union_module_configs = tip_req.module_configs
-        else:
-            # task_files=None means "all files"; any None in the set wins.
-            if any(r.task_files is None for r in survivor_reqs):
-                union_task_files = None
-            else:
-                _seen_files: set[str] = set()
-                union_task_files = []
-                for sr in survivor_reqs:
-                    for f in (sr.task_files or []):
-                        if f not in _seen_files:
-                            _seen_files.add(f)
-                            union_task_files.append(f)
-            # module_configs: deduplicate by mc.prefix (semantic identity),
-            # matching workflow._union_train_scope.  Using id(mc) would retain
-            # duplicate configs for equal-but-distinct objects and produce
-            # redundant verify-scope entries.
-            union_module_configs = []
-            _seen_mc: set[str] = set()
-            for sr in survivor_reqs:
-                for mc in sr.module_configs:
-                    if mc.prefix not in _seen_mc:
-                        _seen_mc.add(mc.prefix)
-                        union_module_configs.append(mc)
-
-        train_id = f'{_COALESCE_TRAIN_ID_PREFIX}{tip_id}-{uuid.uuid4().hex[:8]}'
-        callbacks = self._train_callback_factory(train_id)  # type: ignore[misc]
-        future: asyncio.Future[MergeOutcome] = asyncio.get_running_loop().create_future()
-
-        group_req = GroupMergeRequest(
-            task_id=tip_req.task_id,
-            branch=tip_req.branch,
-            worktree=tip_req.worktree,
-            pre_rebased=False,
-            task_files=union_task_files,
-            module_configs=union_module_configs,
-            config=tip_req.config,
-            result=future,
-            train_id=train_id,
-            member_task_ids=list(survivors),
-            tip_branch=tip_req.branch,
-            tip_task_id=tip_id,
-            status_check=callbacks.status_check,
-            mark_member_done=callbacks.mark_member_done,
-            redrive_member=callbacks.redrive_member,
-            member_pre_stack_tips=stack_result.pre_stack_tips,
-            lane='high' if any(r.lane == 'high' for r in survivor_reqs) else 'normal',
-        )
-        # MQ-reliability kappa (task 2169): group_req is a brand-new
-        # request_id (GroupMergeRequest.request_id auto-generated at
-        # construction, merge_types.py) that never passed through the
-        # `_queue` drain, so it has no QUEUED registry entry to transition
-        # from — register it directly at LANE_BUFFERED, matching the QUEUE
-        # SURGERY below that places it straight into a lane buffer.
-        self._register_item(group_req, initial=ItemLifecycleState.LANE_BUFFERED)
-
-        # QUEUE SURGERY: rebuild the normal lane preserving FIFO order for
-        # non-survivor + ejected solos, then append the new train at the tail.
-        survivor_set = set(survivors)
-        new_buffer: list[MergeRequest] = []
-        for buf_req in self._intake.buffered('normal'):
-            # Keep GroupMergeRequests and non-survivor singles intact.
-            if isinstance(buf_req, GroupMergeRequest) or buf_req.task_id not in survivor_set:
-                new_buffer.append(buf_req)
-        new_buffer.append(group_req)
-        self._intake.replace_lane('normal', new_buffer)
-
-        # RESOLVE absorbed futures: every absorbed single is workflow-awaited by
-        # construction (_coalesce_exclusion_reason), so its workflow's
-        # _handle_superseded consumer (α/1717) parks the task merge-deferred;
-        # mark_member_done flips it done after the train lands.
-        # Detached/cancelled requests were filtered from candidates in step 1, so
-        # no set_result is ever called on a cancelled future here.
-        for s_req in survivor_reqs:
-            if not s_req.result.done():
-                s_req.result.set_result(
-                    MergeOutcome('superseded', superseded_by=train_id)
-                )
-            # MQ-reliability kappa (task 2169): each absorbed single's OWN
-            # request_id is a genuine terminal exit here — it never proceeds
-            # past coalescing under its own id (the new GroupMergeRequest is
-            # a separate, already-registered request_id) — so retire it
-            # unconditionally, mirroring _resolve_or_drop_abandoned's
-            # always-retire semantics.
-            self._retire_item(s_req.request_id)
-
-        # EMIT train_coalesced lifecycle event.
-        _emit_train_event(
-            self._event_store,
-            EventType.train_coalesced,
-            task_id=tip_id,
-            train_id=train_id,
-            member_task_ids=list(survivors),
-            data={
-                'absorbed_request_ids': [r.request_id for r in survivor_reqs],
-                'tip_task_id': tip_id,
-                'ejected': ejected,
-                'size': len(survivors),
-                'exclusions': exclusions,
-            },
-        )
-
-        return True
-
     # ------------------------------------------------------------------
     # Merger coroutine
     # ------------------------------------------------------------------
@@ -12270,61 +11157,6 @@ class SpeculativeMergeWorker:
                 # otherwise acquire from the lane-priority pick system.
                 req = self._speculation_controller.take_prefetched()
                 merging = req
-                if req is not None:
-                    # MQ-invariants eta (task 1992): arm the request-liveness
-                    # ledger NOW rather than only at the shared hook below.  A
-                    # prefetched item is already out of the lane buffers, and
-                    # the coalescing pass immediately below awaits git work, so
-                    # without this the item would sit un-armed across that
-                    # await.  RequestLedger.on_dequeue is idempotent (it keeps
-                    # the earliest dequeued_at), so the shared hook below still
-                    # covers both branches and re-arming there is a no-op.
-                    self._request_ledger.on_dequeue(req, now=self._clock.now())
-
-                # γ/1719 retroactive coalescing pass — design decisions summary:
-                # • DD1: gated on controller.can_coalesce() — no prefetched item
-                #   still in hand and no ARMED late-arrival attach
-                #   (pending_spec_base whose predecessor is still in flight).
-                #   Runs HERE, straight after take_prefetched() rather than
-                #   before it as the pre-2026-08-28 gate did.  The move is half
-                #   the fix: at the old point `prefetched` (queue non-empty) or
-                #   `pending_spec_base` (queue dry) was set on EVERY iteration
-                #   that followed a successful merge, because _merger_loop ends
-                #   every successful merge with an unconditional look-ahead —
-                #   so the pass was unreachable in a healthy pipeline.  Consuming
-                #   the look-ahead item first is what opens it; dropping
-                #   `spec_base` from the predicate is the other half (see
-                #   SpeculationController.can_coalesce).  Whatever `req` is, it
-                #   is out of the lane buffers by now, so the candidate scan
-                #   cannot absorb the item this iteration is about to merge.
-                #   The old gate's stated invariant ("a train is never enqueued
-                #   behind an unverified speculative merge commit") is NOT
-                #   preserved, by decision: a coalesced train is appended to the
-                #   TAIL of the lane buffer, so the speculation state at
-                #   formation time says nothing about the state when the train
-                #   is eventually dequeued.  That dequeue-time case is the one
-                #   that actually matters, and it is enforced where it is
-                #   knowable — the GroupMergeRequest branch below parks the
-                #   train behind any unadvanced predecessor
-                #   (_await_unadvanced_predecessor).
-                # • DD2: idempotency via candidate filter (excludes GroupMergeRequests,
-                #   done/cancelled futures); no new MergeRequest field required.
-                # • DD3: debounce via _last_coalesce_signature prevents re-stacking an
-                #   unchanged waiting set on every tick.  NOTE: the signature is set
-                #   before the stack attempt, so a transient stack/worktree error
-                #   (survivors<2 due to env issue, not a deterministic rebase conflict)
-                #   permanently skips the set until the candidate composition changes.
-                #   Tracked for δ/ζ follow-up.
-                # • DD6 (timing): absorbed members park merge-deferred asynchronously;
-                #   _do_train_merge's status pre-check may return TRAIN_INCOMPLETE on a
-                #   prematurely-dequeued train — same retryable 'blocked' the β/δ path
-                #   uses; full retry is left to δ/ζ.
-                # When merge_train_coalesce_enabled=False (default) the call has
-                # near-zero overhead: it drains the queue, builds the candidate
-                # list, reads the knob, and returns False.
-                if self._speculation_controller.can_coalesce():
-                    await self._maybe_coalesce_waiting_singles()
-
                 if req is None:
                     req = await self._acquire_next_request()
                     if req is None:
@@ -12369,9 +11201,7 @@ class SpeculativeMergeWorker:
                 # is itself already armed and being actively processed — so a
                 # hang cannot silently vanish, it will simply attribute to the
                 # request that owns the in-flight iteration until `prefetched`
-                # is consumed.  Consumption itself is covered: the top of the
-                # loop arms a just-taken prefetched item BEFORE the coalescing
-                # pass's awaits, so the window never spans those either.
+                # is consumed.
                 self._request_ledger.on_dequeue(req, now=self._clock.now())
 
                 # MQ-reliability kappa-b (task 2435): no self._inflight_req
@@ -12424,33 +11254,25 @@ class SpeculativeMergeWorker:
                     # verifier queue via immediate_outcome so the standard future-resolution
                     # path handles it.
                     #
-                    # Dequeue-time speculation overlap.  A coalesced train is
-                    # appended to the TAIL of the lane buffer and dequeued many
-                    # iterations later, so no enqueue-time gate can control the
-                    # speculation state it is dequeued into — the pre-2026-08-28
-                    # coalesce gate tried, and only succeeded in confining trains
-                    # to unhealthy pipelines (see
-                    # SpeculationController.can_coalesce).  Enforce it HERE, at
-                    # the dequeue, where the condition is actually knowable:
-                    # park the train until the previous merge commit has been
-                    # CAS-advanced, so that main does not move under the train
-                    # verify and cost it a re-verify of its rebased tip.  See
-                    # _await_unadvanced_predecessor.
+                    # Dequeue-time speculation overlap.  A train is dequeued many
+                    # iterations after it is enqueued, so only here is it known
+                    # whether the previous merge commit is still unadvanced: park
+                    # the train until it has been CAS-advanced, so that main does
+                    # not move under the train verify and cost it a re-verify of
+                    # its rebased tip.  See _await_unadvanced_predecessor.
                     if isinstance(req, GroupMergeRequest):
                         if await self._await_unadvanced_predecessor(
                             req.train_id, abandoned=req.result,
                         ):
                             # main moved (or the predecessor failed) while we
                             # waited — actual_main above is stale, and it feeds
-                            # the train's DecidedItem base_sha and the
-                            # _redrive_coalesce_members is-ancestor checks.
+                            # the train's DecidedItem base_sha.
                             actual_main = await self._git_ops.get_main_sha()
-                        if await self._hold_back_unstarted_train(req, actual_main):
+                        if self._hold_back_unstarted_train(req):
                             # Stopping leaves the train MERGING in `merging`,
                             # for the outer finally to end.  A stand-down has
-                            # requeued or retired it, and it never reached the
-                            # verifier, so the finally's MERGING gate passes
-                            # over it.
+                            # requeued it, and it never reached the verifier, so
+                            # the finally's MERGING gate passes over it.
                             continue
                         try:
                             await self._merge_and_hand_on_train(req, actual_main, t0)
@@ -12602,7 +11424,7 @@ class SpeculativeMergeWorker:
                             merge_wt=merge_result.merge_worktree,
                             base_sha=base_for_merge, speculative=speculative,
                             started_monotonic=t0,
-                            merged_branch_tip=branch_head,  # γ2: branch tip at merge time
+                            merged_branch_tip=branch_head,  # the tip this merge was built from
                             cap_permit=cap_permit,
                         )
                         await self._verifier_queue.put(_real_item)
@@ -14073,7 +12895,7 @@ class SpeculativeMergeWorker:
                 request=req, merge_result=result.merge_result,
                 merge_wt=result.merge_wt,
                 base_sha=base_sha, speculative=speculative,
-                merged_branch_tip=result.branch_tip,  # γ2: parity with merger loop
+                merged_branch_tip=result.branch_tip,  # the tip this re-merge was built from
                 started_monotonic=started_monotonic,
             )
         return DecidedItem(
@@ -14181,7 +13003,7 @@ class SpeculativeMergeWorker:
                     request=req, merge_result=retry.merge_result,
                     merge_wt=retry.merge_wt,
                     base_sha=retry_main, speculative=False,
-                    merged_branch_tip=retry.branch_tip,  # γ2: parity with merger loop
+                    merged_branch_tip=retry.branch_tip,  # the tip this retry was built from
                     started_monotonic=started_monotonic,
                 )
 
@@ -15126,7 +13948,7 @@ class SpeculativeMergeWorker:
         merge_queue.py extraction bar asks for a straight factoring or none at
         all, and this is not one: the head path owns a CAS RETRY LOOP, an
         ephemeral/warm ``merge_wt`` to dispose, ``_maybe_schedule_shadow_compare``,
-        ``promote_warm_base_if_due``, a ``_GenerationChainContext`` and a
+        ``promote_warm_base_if_due`` and a
         ``started_monotonic`` — none of which a link has (it has no
         ``RealMergeItem`` at all, only a queued ``MergeRequest`` and a SHA).
         A landed link does tell the drift check, uncounted: the tip link's
@@ -15232,10 +14054,6 @@ class SpeculativeMergeWorker:
                     timeouts=self._post_merge_verify_timeouts,
                     enospc_retries=self._post_merge_verify_enospc_retries,
                     log_label=' (deep chain)',
-                    # None, matching trains (PRD D9): γ2 generation auto-chaining
-                    # is an equivalence-gate-FAILURE interceptor, and a link that
-                    # reaches here was verified as part of the green tip.
-                    chain_ctx=None,
                     merged_branch_tip=branch_tip,
                     advanced_sha=adv_outcome.advanced_sha,
                     typecheck_coverage=tip_coverage,
@@ -15964,14 +14782,6 @@ class SpeculativeMergeWorker:
                 self._intake.request_redispatch(_remerged_ru, front=True)
                 return False
 
-            # task 2359: feed the rolling per-verify FAIL-rate window (a
-            # normal pass/fail verify only — DROPPED/REQUEUED/
-            # RUNNER_UNAVAILABLE sentinels already returned above and never
-            # reach here). A skip (vr.outcome is not None) counts as a
-            # non-pass for the flake-suppression heuristic.
-            if vr is not None:
-                self._record_verify_outcome(vr.outcome is None)
-
             # ── INV-3 chain-intact enforcement — adoption (PASS or FAIL) ─────
             # (PRD plans/merge-verdict-integrity-prd.md leaf γ, §1 INV-3.)
             # Hoisted to a single point BEFORE both the FAIL adoption branch and
@@ -15991,8 +14801,8 @@ class SpeculativeMergeWorker:
             # DEPTH-AGNOSTIC: _chain_dead_link returns None for a live deep base
             # (a still-in-flight predecessor's merge_commit is not in the dead
             # set), so a deep multi-merge PASS with an intact chain falls straight
-            # through to the normal CAS path — the deep-frontier probe campaign
-            # stays unimpeded (PRD §6).
+            # through to the normal CAS path — deep merge-ahead stays unimpeded
+            # (PRD §6).
             #
             # Fail-open: a get_main_sha() error (or an empty read) SKIPS the check
             # and proceeds to normal FAIL/PASS adoption — INV-3 must never wedge
@@ -16285,13 +15095,6 @@ class SpeculativeMergeWorker:
             timeouts=self._post_merge_verify_timeouts,
             enospc_retries=self._post_merge_verify_enospc_retries,
             log_label=' (speculative)',
-            chain_ctx=_GenerationChainContext(
-                queue=self._queue,
-                counts=self._generation_chain_counts,
-                max_auto_generations=MAX_AUTO_CHAINED_GENERATIONS,
-                maybe_auto_chain_generation=_maybe_auto_chain_generation,
-                task_priority=self._task_priority,
-            ),
             merged_branch_tip=item.merged_branch_tip,
             advanced_sha=advanced_sha,
             typecheck_coverage=candidate.typecheck_coverage,

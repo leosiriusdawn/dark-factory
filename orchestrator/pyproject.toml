@@ -188,7 +188,7 @@ filterwarnings = [
 # is large rather than the original 60: the cap is WALL-CLOCK, so a healthy test
 # starved of CPU on a loaded 32-core host trips it; under signal it reds
 # itself, where thread mode plus --max-worker-restart=0 used to red a SHIFTING
-# VICTIM). 420 is DERIVED FROM MEASUREMENT — worst unmarked per-test wall clock
+# VICTIM). 1980 is DERIVED FROM MEASUREMENT — worst unmarked per-test wall clock
 # under real fleet load x the 8x headroom factor — and no longer judgement-picked;
 # the measurement and the value's history are in
 # plans/pytest-per-test-timeout-measurement-2026-09-17.md.
@@ -214,7 +214,7 @@ filterwarnings = [
 # MIRRORED by tests/_orch_helpers.py::PYPROJECT_DEFAULT_TIMEOUT, which
 # test_whole_tree_scan_timeout_guard.py::TestTimeoutConstants asserts against
 # this value with tomllib at runtime — edit the two together.
-timeout = 420
+timeout = 1980
 timeout_method = "signal"
 # A test still running after this many seconds dumps every thread's stack to
 # the worker's stderr, which the verify log carries. Kept under verify's CLI
@@ -365,7 +365,6 @@ pytest_add_cli_args_test_selection = [
     "tests/test_atomic_train_merge.py",
     "tests/test_block_disposition.py",
     "tests/test_cli_verify_merge.py",
-    "tests/test_coalesce_integration_gate.py",
     "tests/test_concurrent_verify_boundary.py",
     "tests/test_config_disjoint_skip_reload.py",
     "tests/test_config_reload_integration_gate.py",
@@ -411,7 +410,6 @@ pytest_add_cli_args_test_selection = [
     "tests/test_merge_queue_build_chain.py",
     "tests/test_merge_queue_c3_submit_identity.py",
     "tests/test_merge_queue_chain_intact.py",
-    "tests/test_merge_queue_coalesce.py",
     "tests/test_merge_queue_concurrent_verify.py",
     "tests/test_merge_queue_conflict_graph.py",
     "tests/test_merge_queue_deep_dispatch.py",
@@ -443,7 +441,6 @@ pytest_add_cli_args_test_selection = [
     "tests/test_merge_queue_resource_audit.py",
     "tests/test_merge_queue_restart_hook.py",
     "tests/test_merge_queue_single_writer_asserts.py",
-    "tests/test_merge_queue_speculative_probe.py",
     "tests/test_merge_queue_store.py",
     "tests/test_merge_queue_supervisor.py",
     "tests/test_merge_queue_train_attribution.py",

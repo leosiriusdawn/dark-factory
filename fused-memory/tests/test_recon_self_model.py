@@ -14,22 +14,21 @@ drift invariant to own.
 
 from __future__ import annotations
 
-import time
-
 import pytest
+from _fm_thread_cpu import median_thread_cpu_ms
 
 from fused_memory.recon_state import recon_self_model as m
 from fused_memory.recon_state import standing_decision_constants as sdc
-from fused_memory.recon_state.graphiti_degradation_probe import (
-    NEGATIVE_SET_VERDICT_TEMPLATE,
-    PROBE_LIMIT_LADDER,
-)
-from fused_memory.reconciliation.consolidation_gate import (
+from fused_memory.recon_state.consolidation_gate import (
     GATE_METADATA_KEY,
     render_consolidation_gate_section,
     render_end_state_brief,
 )
-from fused_memory.reconciliation.flag_record_contract import STAGE1_FLAG_SUPPRESSION_KIND
+from fused_memory.recon_state.flag_record_contract import STAGE1_FLAG_SUPPRESSION_KIND
+from fused_memory.recon_state.graphiti_degradation_probe import (
+    NEGATIVE_SET_VERDICT_TEMPLATE,
+    PROBE_LIMIT_LADDER,
+)
 from fused_memory.reconciliation.prompts.stage1 import STAGE1_SYSTEM_PROMPT
 from fused_memory.reconciliation.prompts.stage2 import STAGE2_SYSTEM_PROMPT
 
@@ -667,6 +666,20 @@ class TestPremiseLint:
             setattr(v, 'premise', 'mutated')  # noqa: B010
 
 
+#: Thread CPU, so waiting for a CPU on a loaded host is not charged. A linear
+#: lint of the inputs below costs under 30 ms; the rules that re-scanned a
+#: clause at every candidate position cost 4 to 10 s.
+_LINT_CPU_BUDGET_MS = 1000
+
+
+def _assert_lint_is_within_cpu_budget(text: str) -> None:
+    median_ms = median_thread_cpu_ms(lambda: m.premise_lint(text), warmup=0, samples=3)
+    assert median_ms < _LINT_CPU_BUDGET_MS, (
+        f'premise_lint took {median_ms:.1f}ms of thread CPU on {len(text)} '
+        f'characters (budget {_LINT_CPU_BUDGET_MS}ms)'
+    )
+
+
 class TestMarkerDeletionPremise:
     """The rule flags "Stage 3 / remediation / the LLM deletes a marker"
     within one clause. A clause ends at `.`, `;`, a newline or a negation cue
@@ -707,8 +720,6 @@ class TestMarkerDeletionPremise:
     def test_does_not_flag(self, text):
         assert self.INVARIANT not in self._invariants(text)
 
-    BUDGET_SECONDS = 1.0
-
     @pytest.mark.parametrize(
         ('near_miss', 'length'),
         [
@@ -726,14 +737,8 @@ class TestMarkerDeletionPremise:
             + '. '
             + 'Stage 3 remediation deletes the flag marker.'
         )
-        started = time.perf_counter()
-        invariants = self._invariants(text)
-        elapsed = time.perf_counter() - started
-        assert self.INVARIANT in invariants
-        assert elapsed < self.BUDGET_SECONDS, (
-            f'premise_lint took {elapsed:.3f}s on {len(text)} characters '
-            f'(budget {self.BUDGET_SECONDS}s)'
-        )
+        assert self.INVARIANT in self._invariants(text)
+        _assert_lint_is_within_cpu_budget(text)
 
 
 class TestNegativeProbeSetPremise:
@@ -995,19 +1000,13 @@ class TestNegativeProbeSetPremise:
             'watch it.'
         )
 
-    #: Wall-clock budget for linting one ~40K-character field. Measured
-    #: post-fix at ~30ms, far from the CI-flake boundary.
-    BUDGET_SECONDS = 1.0
-
     @pytest.mark.parametrize(
         ('near_miss', 'claim'),
         [
-            # measured pre-fix: ~5.9s
             (
                 'graphiti did not reproduce ',
                 'The degradation did not reproduce this cycle.',
             ),
-            # measured pre-fix: ~8.1s
             ('no ongoing ', 'There is no ongoing mixed-store degradation.'),
         ],
         ids=['negated-reproduction', 'scoped-absence'],
@@ -1023,14 +1022,8 @@ class TestNegativeProbeSetPremise:
         cost: a rule that met the budget by no longer matching would fail
         here too."""
         text = near_miss * (40_000 // len(near_miss)) + '. ' + claim
-        started = time.perf_counter()
-        invariants = self._invariants(text)
-        elapsed = time.perf_counter() - started
-        assert self.INVARIANT in invariants
-        assert elapsed < self.BUDGET_SECONDS, (
-            f'premise_lint took {elapsed:.3f}s on {len(text)} characters '
-            f'(budget {self.BUDGET_SECONDS}s)'
-        )
+        assert self.INVARIANT in self._invariants(text)
+        _assert_lint_is_within_cpu_budget(text)
 
 
 # --------------------------------------------------------------------------- #

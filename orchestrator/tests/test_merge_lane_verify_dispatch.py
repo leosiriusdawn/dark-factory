@@ -296,7 +296,6 @@ class _Ports:
 
     def chain_planning(self) -> ChainPlanning:
         return ChainPlanning(
-            probe_placement=lambda item: None,
             deep_chain_placement=self._deep_chain_placement,
             build_planned_chain=self._build_planned_chain,
             decide_successor_base=self._decide_successor_base,
@@ -503,11 +502,8 @@ def _local_lease() -> HostLease:
 
 async def _verify(
     dispatcher: VerifyDispatcher, item: RealMergeItem, lease: HostLease,
-    probe_base: str | None = None,
 ) -> InflightVerifyResult:
-    return await asyncio.wait_for(
-        dispatcher.run_inflight_verify(item, lease, probe_base=probe_base), timeout=30.0,
-    )
+    return await asyncio.wait_for(dispatcher.run_inflight_verify(item, lease), timeout=30.0)
 
 
 @pytest.mark.asyncio
@@ -829,16 +825,16 @@ class TestNarrowGateBase:
 
         assert [call['narrow_gate_base'] for call in calls] == [item.base_sha]
 
-    async def test_a_probe_base_relabels_attribution_but_not_the_gate_base(self, scene: _Scene, monkeypatch: pytest.MonkeyPatch) -> None:
+    async def test_the_items_base_is_also_the_attribution_base(self, scene: _Scene, monkeypatch: pytest.MonkeyPatch) -> None:
+        """The verify's ``main_sha``, its merge-skew attribution base, is the base the gate narrows from."""
         dispatcher = scene.dispatcher(FakeVerifier(passes()))
         calls = _recorded_per_call(dispatcher, monkeypatch)
         item = await scene.merged_item()
-        probe_base = 'e' * 40
 
-        await _verify(dispatcher, item, _local_lease(), probe_base=probe_base)
+        await _verify(dispatcher, item, _local_lease())
 
         [call] = calls
-        assert (call['narrow_gate_base'], call['main_sha']) == (item.base_sha, probe_base)
+        assert (call['narrow_gate_base'], call['main_sha']) == (item.base_sha, item.base_sha)
 
     async def test_a_gate_inline_verify_offers_no_base(self, scene: _Scene, monkeypatch: pytest.MonkeyPatch) -> None:
         dispatcher = scene.dispatcher(FakeVerifier(passes()))

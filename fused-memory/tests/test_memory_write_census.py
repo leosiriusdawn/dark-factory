@@ -90,7 +90,7 @@ CENSUS: dict[CensusKey, CensusRow] = {
         1, Disposition.CODE_WRITER, 'flag escalation marker; its subject is a flag id, not a task',
         tests=('test_stages.py::TestWriteEscalationMarkers::test_marker_written_with_correct_metadata',),
     ),
-    ('reconciliation/standing_decision_writer.py', 'write_entity_standing_decision', 'add_memory'): CensusRow(
+    ('recon_state/standing_decision_writer.py', 'write_entity_standing_decision', 'add_memory'): CensusRow(
         1, Disposition.CODE_WRITER, 'standing decision about an entity, not a task',
         tests=(
             'reconciliation/test_standing_decision_writer.py::TestWriteEntityStandingDecision'

@@ -36,11 +36,11 @@ from fused_memory.backends.graphiti_client import (
     NodeNotFoundError,
 )
 from fused_memory.backends.identity_lock import IdentityLockBusy
+from fused_memory.recon_state.task_filter import FilteredTaskTree
 from fused_memory.reconciliation.degenerate_task_node_sweep import (
     extract_terminal_task_ids,
     sweep_degenerate_task_nodes,
 )
-from fused_memory.reconciliation.task_filter import FilteredTaskTree
 from fused_memory.services.write_journal import WriteJournal
 
 _PROJECT = 'reify'

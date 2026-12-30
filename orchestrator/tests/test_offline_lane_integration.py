@@ -68,7 +68,10 @@ from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from _git import run as _run
 from _git_fixtures import SEED_REPO_MAX_GIT_SPAWNS, seed_repo
+from _git_runner_fakes import ScriptedGitRunner
+from _git_runner_fakes import git_runner as git_runner
 from _lane_episode_fakes import Clock, FakeLedgerClient
 from _offline_lane_drive import await_lane_passes
 from _orch_helpers import (
@@ -88,7 +91,7 @@ from orchestrator.flake_ledger import (
     ledger_db_path,
     read_occurrences,
 )
-from orchestrator.git_ops import GitOps, _run
+from orchestrator.git_ops import GitOps
 from orchestrator.harness import Harness
 from orchestrator.offline_lane import OfflineLaneWorker
 from orchestrator.offline_lane_episode_state import (
@@ -244,9 +247,9 @@ def repo(tmp_path: Path) -> Path:
 
 
 @pytest.fixture
-def git_ops(git_config: GitConfig, repo: Path) -> GitOps:
+def git_ops(git_config: GitConfig, repo: Path, git_runner: ScriptedGitRunner) -> GitOps:
     """Real GitOps bound to the real tmp repo (B1 from-head snapshots, B8 isolation)."""
-    return GitOps(git_config, repo)
+    return GitOps(git_config, repo, runner=git_runner)
 
 
 @pytest.fixture
@@ -1253,6 +1256,7 @@ def test_lane_bounds_clear_the_measured_floor_and_the_global_ceiling(pytestconfi
 @pytest.mark.asyncio
 async def test_out_of_bound_spawn_counts_are_measured_not_asserted(
     harness: Harness, git_ops: GitOps, repo: Path, tmp_path: Path,
+    git_runner: ScriptedGitRunner,
 ) -> None:
     """`_SPAWNS_PER_DRIVE_ADVANCE` / `_SPAWNS_PER_FIXTURE_COMMIT` /
     `_SPAWNS_PER_RED_PATH_PASS` are multiplicands `required_timeout_secs` (task 4203) prices at
@@ -1293,29 +1297,23 @@ async def test_out_of_bound_spawn_counts_are_measured_not_asserted(
     override it now carries. The decision survives on the reason above; only
     its justification changed.)
 
-    SEAM VERIFICATION (must hold before a single monkeypatch target can be
-    trusted to observe every spawn): this module does ``from
-    orchestrator.git_ops import GitOps, _run`` at the top of the file. That
-    `import` statement copies a REFERENCE to the `_run` function object into
-    this module's own globals — a name distinct from ``orchestrator.git_ops
-    ._run``, the attribute a `unittest.mock.patch` target string resolves
-    against. `_advance_main` / `_commit_files` (defined in THIS module) call
-    the bare name `_run`, which Python resolves through THIS module's own
-    globals at call time — so patching only ``'orchestrator.git_ops._run'``
-    silently misses them (confirmed directly: doing so undercounts
-    `_drive_advance` at 1 spawn instead of 4). `GitOps.get_main_sha`, by
-    contrast, calls `_run` via ``orchestrator.git_ops``'s OWN globals, so it
-    is only ever observed by patching ``'orchestrator.git_ops._run'``. Both
-    targets are patched below with the same counting wrapper so neither leg
-    is silently missed.
+    SEAM VERIFICATION (must hold before a count can be trusted to see every
+    spawn): the measured blocks spawn git from two places. `GitOps` runs
+    everything through the runner it was built with, which the `git_ops`
+    fixture sets to `git_runner`. `_advance_main` / `_commit_files` (defined in
+    THIS module) call the bare name `_run`, which Python resolves through this
+    module's own globals at call time, so each block patches that one name with
+    ``git_runner.triple``. Both legs then land in the one ``git_runner.calls``
+    list. A GitOps built inside a measured block without that runner would be
+    missed, and would show as a count below its pin.
 
     THIRD LEG, MEASURED RATHER THAN ASSUMED: in PRODUCTION, `_note_merge_all`
     (`harness.py:10377`) unconditionally calls
     ``self.git_ops.get_merge_diff_files(...)`` — a real ``git diff`` spawn.
     But the `harness` fixture above replaces ``h.git_ops.get_merge_diff_files``
     wholesale with an ``AsyncMock(return_value=([], None))``, so under THIS
-    integration harness that leg reaches neither `_run` nor any subprocess at
-    all — it is a pure in-memory stub. (`_maybe_pipeline_landing_tripwire`,
+    integration harness that leg reaches neither the runner nor any subprocess
+    at all — it is a pure in-memory stub. (`_maybe_pipeline_landing_tripwire`,
     also reached from `_note_merge_all` after the diff fetch, is confirmed
     separately to no-op whenever ``config.git.load_bearing_oracle_cmd`` is
     falsy — `harness.py:10438-10444` — and the `git_config` fixture never
@@ -1343,19 +1341,9 @@ async def test_out_of_bound_spawn_counts_are_measured_not_asserted(
     `test_every_composing_caller_carries_a_timeout_override`'s row for this
     test, not by this prose.
     """
-    import orchestrator.git_ops as git_ops_mod
-
-    calls: list[list[str]] = []
-    orig_run = git_ops_mod._run
-
-    async def _counting_run(*args, **kwargs):
-        cmd = args[0] if args else kwargs.get('cmd')
-        assert cmd is not None, '_run must be called with a cmd list, positional or keyword'
-        calls.append(list(cmd))
-        return await orig_run(*args, **kwargs)
-
-    with patch('orchestrator.git_ops._run', side_effect=_counting_run), \
-         patch(f'{__name__}._run', side_effect=_counting_run):
+    calls = git_runner.calls
+    calls.clear()
+    with patch(f'{__name__}._run', git_runner.triple):
         await _drive_advance(harness, repo)
 
     assert len(calls) == _SPAWNS_PER_DRIVE_ADVANCE, (
@@ -1369,8 +1357,7 @@ async def test_out_of_bound_spawn_counts_are_measured_not_asserted(
 
     fresh_repo = seed_repo(tmp_path / 'fresh_repo_for_spawn_count')
     calls.clear()
-    with patch('orchestrator.git_ops._run', side_effect=_counting_run), \
-         patch(f'{__name__}._run', side_effect=_counting_run):
+    with patch(f'{__name__}._run', git_runner.triple):
         await _commit_files(fresh_repo, {'fixture.txt': 'fixture\n'})
 
     assert len(calls) == _SPAWNS_PER_FIXTURE_COMMIT, (
@@ -1393,8 +1380,7 @@ async def test_out_of_bound_spawn_counts_are_measured_not_asserted(
     # constructor or wiring call that quietly spawned git would inflate this
     # test's real footprint past the timeout its own guard row sizes for it.
     calls.clear()
-    with patch('orchestrator.git_ops._run', side_effect=_counting_run), \
-         patch(f'{__name__}._run', side_effect=_counting_run):
+    with patch(f'{__name__}._run', git_runner.triple):
         runner = _ControllableSuiteRunner()
         queue = EscalationQueue(tmp_path / 'escalations')
         worker = _build_worker(git_ops, tmp_path, suite_runner=runner, escalation_queue=queue)
@@ -1411,8 +1397,7 @@ async def test_out_of_bound_spawn_counts_are_measured_not_asserted(
         f'@pytest.mark.timeout override.'
     )
 
-    with patch('orchestrator.git_ops._run', side_effect=_counting_run), \
-         patch(f'{__name__}._run', side_effect=_counting_run):
+    with patch(f'{__name__}._run', git_runner.triple):
         await _assert_never_a_gate(harness, worker, runner, repo, git_ops, queue)
 
     assert len(calls) == _SPAWNS_PER_ASSERT_NEVER_A_GATE, (
@@ -1436,8 +1421,7 @@ async def test_out_of_bound_spawn_counts_are_measured_not_asserted(
     await _drive_advance(harness, lane.project_root)
 
     calls.clear()
-    with patch('orchestrator.git_ops._run', side_effect=_counting_run), \
-         patch(f'{__name__}._run', side_effect=_counting_run):
+    with patch(f'{__name__}._run', git_runner.triple):
         await await_lane_passes(lane.worker, 1)
 
     pass_id = lane.record().last_pass_id

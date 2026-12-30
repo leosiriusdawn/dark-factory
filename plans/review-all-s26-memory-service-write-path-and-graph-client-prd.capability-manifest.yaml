@@ -650,7 +650,7 @@ tasks:
         delivered_check:
           kind: grep
           pattern: "^def metadata_row_text\\("
-          paths: ["fused-memory/src/fused_memory/services/store_records.py"]
+          paths: ["fused-memory/src/fused_memory/utils/mem0_content_keys.py"]
           expect: present
       - name: "codec-readers-left-the-service"
         binding: "anti-inversion — server/tools.py and reconciliation/preservation_specimen_guard.py import metadata_row_text from store_records, not memory_service (grouped_read.py has read fm/utils/mem0_content_keys.py since task 4857)"
@@ -658,7 +658,7 @@ tasks:
         delivered_check:
           kind: grep
           pattern: "memory_service import .*\\bmetadata_row_text\\b"
-          paths: ["fused-memory/src/fused_memory/server/tools.py", "fused-memory/src/fused_memory/reconciliation/preservation_specimen_guard.py"]
+          paths: ["fused-memory/src/fused_memory/server/tools.py", "fused-memory/src/fused_memory/recon_state/preservation_specimen_guard.py"]
           expect: absent
       - name: "codec-left-the-service"
         binding: "anti-inversion — metadata_row_text is no longer defined in memory_service.py, so an import of it from there fails even where codec-readers-left-the-service's line-level grep cannot see it (a parenthesized multi-line import)"

@@ -50,6 +50,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from _code_default_hatch import require_code_default_config
+from _git import run as _run
 from _git_fixtures import LIB_FUNCTION_SEED, RepoSeed, seed_repo
 from _orch_helpers import wait_responsive
 from _session_trigger_doubles import DIRECT_INVOKE_TRIGGER
@@ -77,7 +78,7 @@ from orchestrator.config import (
     TranscriptArchiveConfig,
 )
 from orchestrator.event_store import EventType
-from orchestrator.git_ops import GitOps, _run
+from orchestrator.git_ops import GitOps
 from orchestrator.harness import Harness
 from orchestrator.lane_lifecycle import LaneLifecycle
 from orchestrator.lane_lifecycle import LaneState as DurableLaneState
@@ -2561,7 +2562,8 @@ async def test_epsilon_no_sink_leaves_the_dispatch_byte_identical(
         id, so a handful of values differ by construction: the two paths, the
         project id the config derives from the repo's basename, the
         config-dir handle, the pytest record dir (its last component minted
-        fresh for each invocation), the session-start callback and the reserve's
+        fresh for each invocation), the claimant the attempts run under, the
+        session-start callback and the reserve's
         work-class function (objects with no value equality) and everything
         derived from the session id, the spawn parent slug included.
         Neutralised rather than dropped, so every key stays in the comparison
@@ -2587,6 +2589,9 @@ async def test_epsilon_no_sink_leaves_the_dispatch_byte_identical(
         out['spawn_env'] = spawn
         out['session_id'] = '<sid>'
         out['build_prompt'] = prompt.replace(str(repo), '<repo>')
+        out['invoke_fn'] = dataclasses.replace(
+            out['invoke_fn'], project_id='<project>', claimant='<claimant>',
+        )
         out['on_session_start'] = callable(out['on_session_start'])
         out['work_class'] = dataclasses.replace(
             resolve_work_class(out['work_class']), project_id='<project>',

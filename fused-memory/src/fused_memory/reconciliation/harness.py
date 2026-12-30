@@ -54,6 +54,14 @@ from fused_memory.recon_state.backlog_policy import BacklogPolicy
 from fused_memory.recon_state.event_buffer import EventBuffer
 from fused_memory.recon_state.journal import ReconciliationJournal
 from fused_memory.recon_state.run_archive import announce_recon_archive_root, recon_archive_root
+from fused_memory.recon_state.task_filter import (
+    FilteredTaskTree,
+    TaskTreeUnavailableReason,
+    available_tree,
+    cross_verify_task_counts,
+    diff_status_correction,
+    filter_task_tree,
+)
 from fused_memory.reconciliation import context_assembler
 from fused_memory.reconciliation.active_runs import ActiveRunRegistry, RunActivity
 from fused_memory.reconciliation.cli_stage_runner import (
@@ -133,14 +141,6 @@ from fused_memory.reconciliation.stages.task_knowledge_sync import (
     write_stage2_cycle_summary,
 )
 from fused_memory.reconciliation.stats_verifier import verify_and_rewrite_stats
-from fused_memory.reconciliation.task_filter import (
-    FilteredTaskTree,
-    TaskTreeUnavailableReason,
-    available_tree,
-    cross_verify_task_counts,
-    diff_status_correction,
-    filter_task_tree,
-)
 from fused_memory.server.embedded_uvicorn import EmbeddedUvicornServer, embedded_uvicorn_config
 from fused_memory.services.live_workflow_detector import (
     Corroboration,

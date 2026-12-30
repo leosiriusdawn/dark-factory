@@ -12,11 +12,12 @@ test_warm_lane_pool.py.
 from pathlib import Path
 
 import pytest
+from _git import run as _run
 from _git_fixtures import seed_repo
 from _warm_base_fixtures import make_stamped_base, pinned_built_commit
 
 from orchestrator.config import GitConfig
-from orchestrator.git_ops import GitOps, _run
+from orchestrator.git_ops import GitOps
 from orchestrator.warm_base_promote import PromoteReason, pin_built_commit
 
 pytestmark = pytest.mark.medium

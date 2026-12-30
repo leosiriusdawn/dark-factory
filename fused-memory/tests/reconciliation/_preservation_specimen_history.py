@@ -20,7 +20,7 @@ from fused_memory.models.reconciliation import (
     StageId,
     StageReport,
 )
-from fused_memory.reconciliation.preservation_specimen_guard import (
+from fused_memory.recon_state.preservation_specimen_guard import (
     CANDIDATE_TASK_IDS_STAT,
     UNRESOLVED_TASK_IDS_STAT,
 )

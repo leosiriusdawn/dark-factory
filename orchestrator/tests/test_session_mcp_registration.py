@@ -33,10 +33,13 @@ from orchestrator.agents.roles import (
     SIMPLE_TASK,
     STEWARD,
 )
-from orchestrator.session_mcp_registration import (
-    PER_INVOCATION_MCP_SERVERS,
+from orchestrator.mcp_lifecycle import (
     PLAN_TOOLS_MCP_SERVER,
     VERDICT_TOOLS_MCP_SERVER,
+    compose_invocation_mcp_config,
+)
+from orchestrator.session_mcp_registration import (
+    PER_INVOCATION_MCP_SERVERS,
     McpLossPath,
     SessionMcpLoss,
     escalations_about_lost_servers,
@@ -45,7 +48,6 @@ from orchestrator.session_mcp_registration import (
     required_session_servers,
     session_mcp_loss,
 )
-from orchestrator.workflow import compose_invocation_mcp_config
 
 
 class TestRegisteredMcpServers:

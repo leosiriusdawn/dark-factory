@@ -20,7 +20,11 @@ from typing import Any, Literal
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from _git_runner_fakes import GitCall, ScriptedGitRunner, succeed_without_git
+from _git_runner_fakes import gitless_runner as gitless_runner
 from _main_probe_doubles import PROBE_MODULES, MainProbeHarness
+from _orch_helpers import count_git_spawns
+from shared.git_async import GitResult
 
 from orchestrator import verify as verify_module
 from orchestrator.config import GitConfig, OrchestratorConfig
@@ -112,7 +116,9 @@ def _make_config(tmp_path: Path) -> OrchestratorConfig:
 class TestVerifyFailureIsPreexistingOnMain:
     """Step-1 / test-expectation #1: same (category, cause_hint) on main -> True."""
 
-    def test_returns_true_when_same_signature_on_main(self, tmp_path: Path) -> None:
+    def test_returns_true_when_same_signature_on_main(
+        self, tmp_path: Path, gitless_runner: ScriptedGitRunner,
+    ) -> None:
         """When main probe reproduces the same (category, cause_hint) -> True."""
         from orchestrator import verify as verify_module
 
@@ -122,10 +128,8 @@ class TestVerifyFailureIsPreexistingOnMain:
         module_configs: list = []
         task_files = ['src/foo.tsx']
 
-        # Real GitOps (behavior-preserving swap from MagicMock — the helper
-        # only touches get_main_sha/worktree_base/module-level _run, all
-        # present on a real instance) with get_main_sha patched.
-        mock_git_ops = GitOps(config.git, config.project_root)
+        # Real GitOps with get_main_sha patched and a runner that answers without git.
+        mock_git_ops = GitOps(config.git, config.project_root, runner=gitless_runner)
         mock_git_ops.get_main_sha = AsyncMock(return_value=MAIN_SHA)  # type: ignore[method-assign]
         mock_git_ops.worktree_base.mkdir(parents=True, exist_ok=True)
 
@@ -133,17 +137,7 @@ class TestVerifyFailureIsPreexistingOnMain:
         async def _fake_verify(*args, **kwargs) -> VerifyResult:
             return SAME_RESULT
 
-        # _run (git) -> always succeed (rc=0)
-        async def _fake_run(cmd, **kwargs):
-            return (0, '', '')
-
-        with (
-            patch.object(verify_module, 'run_scoped_verification', side_effect=_fake_verify),
-            patch(
-                'orchestrator.git_ops._run',  # lazy-imported inside the helper
-                side_effect=_fake_run,
-            ),
-        ):
+        with patch.object(verify_module, 'run_scoped_verification', side_effect=_fake_verify):
             result = asyncio.run(
                 verify_module.verify_failure_is_preexisting_on_main(
                     worktree, config, module_configs, task_files,
@@ -162,7 +156,9 @@ class TestNoTestsRanIsNeverInheritedFromMain:
     over the same files, so a signature match there would halt the queue for a
     property of the diff's scoping (task 7041)."""
 
-    def test_identical_signature_on_main_is_not_probed(self, tmp_path: Path) -> None:
+    def test_identical_signature_on_main_is_not_probed(
+        self, tmp_path: Path, gitless_runner: ScriptedGitRunner,
+    ) -> None:
         config = _make_config(tmp_path)
         worktree = tmp_path / 'task-wt'
         worktree.mkdir()
@@ -176,18 +172,14 @@ class TestNoTestsRanIsNeverInheritedFromMain:
             cause_hint='no_tests_ran: pkg/mod.py',
         )
 
-        git_ops = GitOps(config.git, config.project_root)
+        git_ops = GitOps(config.git, config.project_root, runner=gitless_runner)
         get_main_sha = AsyncMock(return_value=MAIN_SHA)
         git_ops.worktree_base.mkdir(parents=True, exist_ok=True)
         probe = AsyncMock(return_value=failing_result)
 
-        async def _fake_run(cmd, **kwargs):
-            return (0, '', '')
-
         with (
             patch.object(git_ops, 'get_main_sha', new=get_main_sha),
             patch.object(verify_module, 'run_scoped_verification', new=probe),
-            patch('orchestrator.git_ops._run', side_effect=_fake_run),
         ):
             result = asyncio.run(
                 verify_module.verify_failure_is_preexisting_on_main(
@@ -218,20 +210,17 @@ class TestVerifyFailureIsPreexistingFalseCases:
         worktree = tmp_path / 'task-wt'
         worktree.mkdir()
 
-        mock_git_ops = GitOps(config.git, config.project_root)
+        mock_git_ops = GitOps(
+            config.git, config.project_root,
+            runner=ScriptedGitRunner(unscripted=succeed_without_git),
+        )
         mock_git_ops.get_main_sha = AsyncMock(return_value=MAIN_SHA)  # type: ignore[method-assign]
         mock_git_ops.worktree_base.mkdir(parents=True, exist_ok=True)
 
         async def _fake_verify(*args, **kwargs) -> VerifyResult:
             return main_result
 
-        async def _fake_run(cmd, **kwargs):
-            return (0, '', '')
-
-        with (
-            patch.object(verify_module, 'run_scoped_verification', side_effect=_fake_verify),
-            patch('orchestrator.git_ops._run', side_effect=_fake_run),
-        ):
+        with patch.object(verify_module, 'run_scoped_verification', side_effect=_fake_verify):
             return asyncio.run(
                 verify_module.verify_failure_is_preexisting_on_main(
                     worktree, config, [], ['src/foo.tsx'], failing_result, mock_git_ops,
@@ -268,22 +257,19 @@ class TestVerifyFailureIsPreexistingFalseCases:
 class TestVerifyFailureIsPreexistingLifecycle:
     """Step-5 / test-expectation #6: cleanup runs even when probe raises; task-wt untouched."""
 
-    def test_worktree_add_and_remove_are_called(self, tmp_path: Path) -> None:
+    def test_worktree_add_and_remove_are_called(
+        self, tmp_path: Path, gitless_runner: ScriptedGitRunner,
+    ) -> None:
         """A ``git worktree add --detach <tmp> <sha>`` and matching remove are issued."""
         from orchestrator import verify as verify_module
 
         config = _make_config(tmp_path)
         worktree = tmp_path / 'task-wt'
         worktree.mkdir()
-        mock_git_ops = GitOps(config.git, config.project_root)
+        mock_git_ops = GitOps(config.git, config.project_root, runner=gitless_runner)
         mock_git_ops.get_main_sha = AsyncMock(return_value=MAIN_SHA)  # type: ignore[method-assign]
         mock_git_ops.worktree_base.mkdir(parents=True, exist_ok=True)
 
-        run_calls: list[list[str]] = []
-
-        async def _fake_run(cmd, **kwargs):
-            run_calls.append(list(cmd))
-            return (0, '', '')
 
         with (
             # AsyncMock is required because run_scoped_verification is awaited;
@@ -292,7 +278,6 @@ class TestVerifyFailureIsPreexistingLifecycle:
             # intended happy probe path.
             patch.object(verify_module, 'run_scoped_verification',
                          new=AsyncMock(return_value=SAME_RESULT)),
-            patch('orchestrator.git_ops._run', side_effect=_fake_run),
         ):
             asyncio.run(
                 verify_module.verify_failure_is_preexisting_on_main(
@@ -301,43 +286,37 @@ class TestVerifyFailureIsPreexistingLifecycle:
                 )
             )
 
-        add_calls = [c for c in run_calls if 'worktree' in c and 'add' in c]
-        remove_calls = [c for c in run_calls if 'worktree' in c and 'remove' in c]
+        add_calls = [c.argv for c in gitless_runner.matching('git', 'worktree', 'add')]
+        remove_calls = [c.argv for c in gitless_runner.matching('git', 'worktree', 'remove')]
         assert len(add_calls) == 1, f'Expected 1 worktree add; got: {add_calls}'
         assert len(remove_calls) == 1, f'Expected 1 worktree remove; got: {remove_calls}'
         add_cmd = add_calls[0]
         assert '--detach' in add_cmd, f'worktree add must use --detach: {add_cmd}'
         assert MAIN_SHA in add_cmd, f'worktree add must target main_sha: {add_cmd}'
-        # The task worktree path must NOT appear in any _run invocation
-        for c in run_calls:
-            assert str(worktree) not in c, (
+        # The task worktree path must NOT appear in any git invocation
+        for c in gitless_runner.calls:
+            assert str(worktree) not in c.argv, (
                 f'Task worktree path leaked into git command: {c}'
             )
 
-    def test_cleanup_runs_even_when_probe_raises(self, tmp_path: Path) -> None:
+    def test_cleanup_runs_even_when_probe_raises(
+        self, tmp_path: Path, gitless_runner: ScriptedGitRunner,
+    ) -> None:
         """Cleanup (worktree remove + rmtree) runs even when run_scoped_verification raises."""
         from orchestrator import verify as verify_module
 
         config = _make_config(tmp_path)
         worktree = tmp_path / 'task-wt'
         worktree.mkdir()
-        mock_git_ops = GitOps(config.git, config.project_root)
+        mock_git_ops = GitOps(config.git, config.project_root, runner=gitless_runner)
         mock_git_ops.get_main_sha = AsyncMock(return_value=MAIN_SHA)  # type: ignore[method-assign]
         mock_git_ops.worktree_base.mkdir(parents=True, exist_ok=True)
 
-        run_calls: list[list[str]] = []
-
-        async def _fake_run(cmd, **kwargs):
-            run_calls.append(list(cmd))
-            return (0, '', '')
 
         async def _raising_verify(*args, **kwargs):
             raise RuntimeError('simulated probe crash')
 
-        with (
-            patch.object(verify_module, 'run_scoped_verification', side_effect=_raising_verify),
-            patch('orchestrator.git_ops._run', side_effect=_fake_run),
-        ):
+        with patch.object(verify_module, 'run_scoped_verification', side_effect=_raising_verify):
             result = asyncio.run(
                 verify_module.verify_failure_is_preexisting_on_main(
                     worktree, config, [], ['src/foo.tsx'], FAILING_RESULT, mock_git_ops,
@@ -348,7 +327,7 @@ class TestVerifyFailureIsPreexistingLifecycle:
         # Fail-safe: exception does not propagate; returns (False, '') tuple
         is_preexisting, probe_sha = result
         assert not is_preexisting, 'Probe exception must return (False, ...) (fail-safe), not propagate.'
-        remove_calls = [c for c in run_calls if 'worktree' in c and 'remove' in c]
+        remove_calls = [c.argv for c in gitless_runner.matching('git', 'worktree', 'remove')]
         assert len(remove_calls) == 1, (
             f'Cleanup must run even when probe raises; remove calls: {remove_calls}'
         )
@@ -379,7 +358,10 @@ class TestMainProbeVerdictTellsADropFromAnAnswer:
     """``main_probe_verdict`` answers PREEXISTING, NOT_MAIN or DROPPED; the (bool, sha) wrapper is unchanged."""
 
     def _git_ops(self, config: OrchestratorConfig) -> GitOps:
-        git_ops = GitOps(config.git, config.project_root)
+        git_ops = GitOps(
+            config.git, config.project_root,
+            runner=ScriptedGitRunner(unscripted=succeed_without_git),
+        )
         git_ops.worktree_base.mkdir(parents=True, exist_ok=True)
         return git_ops
 
@@ -394,9 +376,6 @@ class TestMainProbeVerdictTellsADropFromAnAnswer:
         if drop is not None:
             overrides.update(drop())
 
-        async def _fake_run(cmd, **kwargs):
-            return (0, '', '')
-
         async def ask() -> tuple[MainProbeVerdict, tuple[bool, str]]:
             args = (worktree, config, [], ['src/foo.tsx'], failing, git_ops)
             verdict = await verify_module.main_probe_verdict(*args, role='task')
@@ -408,7 +387,6 @@ class TestMainProbeVerdictTellsADropFromAnAnswer:
                 verify_module, 'run_scoped_verification',
                 side_effect=main_verify or AsyncMock(return_value=PASSING_RESULT),
             ),
-            patch('orchestrator.git_ops._run', side_effect=_fake_run),
             patch.multiple(git_ops, **overrides),
         ):
             return asyncio.run(ask())
@@ -473,7 +451,9 @@ class TestVerifyFailureProbeWorktreePlacement:
     pressure prune targets '_merge-*' only).
     """
 
-    def test_probe_path_is_under_worktree_base_not_tmp(self, tmp_path: Path) -> None:
+    def test_probe_path_is_under_worktree_base_not_tmp(
+        self, tmp_path: Path, gitless_runner: ScriptedGitRunner,
+    ) -> None:
         """The 'git worktree add --detach' target must be a child of git_ops.worktree_base."""
         from orchestrator import verify as verify_module
 
@@ -483,22 +463,13 @@ class TestVerifyFailureProbeWorktreePlacement:
 
         # Real GitOps so git_ops.worktree_base is the actual resolved value
         # (not a manually-built parallel path) — pins the placement invariant.
-        mock_git_ops = GitOps(config.git, config.project_root)
+        mock_git_ops = GitOps(config.git, config.project_root, runner=gitless_runner)
         mock_git_ops.get_main_sha = AsyncMock(return_value=MAIN_SHA)  # type: ignore[method-assign]
         mock_git_ops.worktree_base.mkdir(parents=True, exist_ok=True)
-
-        probe_paths: list[str] = []
-
-        async def _spy_run(cmd, **kwargs):
-            if 'worktree' in cmd and 'add' in cmd and '--detach' in cmd:
-                detach_idx = cmd.index('--detach')
-                probe_paths.append(cmd[detach_idx + 1])
-            return (0, '', '')
 
         with (
             patch.object(verify_module, 'run_scoped_verification',
                          new=AsyncMock(return_value=SAME_RESULT)),
-            patch('orchestrator.git_ops._run', side_effect=_spy_run),
         ):
             asyncio.run(
                 verify_module.verify_failure_is_preexisting_on_main(
@@ -507,6 +478,10 @@ class TestVerifyFailureProbeWorktreePlacement:
                 )
             )
 
+        probe_paths = [
+            c.argv[c.argv.index('--detach') + 1]
+            for c in gitless_runner.matching('git', 'worktree', 'add')
+        ]
         assert len(probe_paths) == 1, f'Expected exactly 1 worktree add call; got: {probe_paths}'
         probe_path = Path(probe_paths[0])
 
@@ -663,24 +638,20 @@ class TestVerifyFailureProbeWarmSeed:
     """
 
     def test_probe_calls_ephemeral_worktree_with_warm_seed_true(
-        self, tmp_path: Path,
+        self, tmp_path: Path, gitless_runner: ScriptedGitRunner,
     ) -> None:
         from orchestrator import verify as verify_module
 
         config = _make_config(tmp_path)
         worktree = tmp_path / 'task-wt'
         worktree.mkdir()
-        git_ops = GitOps(config.git, config.project_root)
+        git_ops = GitOps(config.git, config.project_root, runner=gitless_runner)
         git_ops.get_main_sha = AsyncMock(return_value=MAIN_SHA)  # type: ignore[method-assign]
         git_ops.worktree_base.mkdir(parents=True, exist_ok=True)
-
-        async def _fake_run(cmd, **kwargs):
-            return (0, '', '')
 
         with (
             patch.object(verify_module, 'run_scoped_verification',
                          new=AsyncMock(return_value=SAME_RESULT)),
-            patch('orchestrator.git_ops._run', side_effect=_fake_run),
             patch.object(
                 git_ops, 'ephemeral_worktree', wraps=git_ops.ephemeral_worktree,
             ) as spied_cm,
@@ -705,7 +676,9 @@ class TestVerifyFailureProbeWarmSeed:
             f'ephemeral_worktree(..., warm_seed=True); got kwargs={call_kwargs!r}'
         )
 
-    def test_probe_stays_in_warm_timeout_tier(self, tmp_path: Path) -> None:
+    def test_probe_stays_in_warm_timeout_tier(
+        self, tmp_path: Path, gitless_runner: ScriptedGitRunner,
+    ) -> None:
         """Warm-tier regression: no .task/ dir and is_merge_verify is not
         forced True, so the probe resolves the WARM verify-timeout budget
         (matching its now-warm-seeded build) rather than the cold one."""
@@ -714,24 +687,18 @@ class TestVerifyFailureProbeWarmSeed:
         config = _make_config(tmp_path)
         worktree = tmp_path / 'task-wt'
         worktree.mkdir()
-        git_ops = GitOps(config.git, config.project_root)
+        git_ops = GitOps(config.git, config.project_root, runner=gitless_runner)
         git_ops.get_main_sha = AsyncMock(return_value=MAIN_SHA)  # type: ignore[method-assign]
         git_ops.worktree_base.mkdir(parents=True, exist_ok=True)
 
         captured: dict[str, Any] = {}
-
-        async def _fake_run(cmd, **kwargs):
-            return (0, '', '')
 
         async def _capturing_verify(worktree_arg, *args, **kwargs) -> VerifyResult:
             captured['worktree'] = worktree_arg
             captured['kwargs'] = kwargs
             return SAME_RESULT
 
-        with (
-            patch.object(verify_module, 'run_scoped_verification', side_effect=_capturing_verify),
-            patch('orchestrator.git_ops._run', side_effect=_fake_run),
-        ):
+        with patch.object(verify_module, 'run_scoped_verification', side_effect=_capturing_verify):
             asyncio.run(
                 verify_module.verify_failure_is_preexisting_on_main(
                     worktree, config, [], ['src/foo.tsx'], FAILING_RESULT, git_ops,
@@ -753,7 +720,9 @@ class TestVerifyFailureProbeWarmSeed:
             'push it onto the cold verify-timeout tier)'
         )
 
-    def test_probe_verdict_unchanged_when_seed_fails_soft(self, tmp_path: Path) -> None:
+    def test_probe_verdict_unchanged_when_seed_fails_soft(
+        self, tmp_path: Path, gitless_runner: ScriptedGitRunner,
+    ) -> None:
         """End-to-end fail-soft: base resolvable OK on disk, but
         _seed_warm_lane itself faults (rc=75) — the probe must still
         degrade to cold and produce the SAME verdict as before this task
@@ -763,7 +732,7 @@ class TestVerifyFailureProbeWarmSeed:
         config = _make_config(tmp_path)
         worktree = tmp_path / 'task-wt'
         worktree.mkdir()
-        git_ops = GitOps(config.git, config.project_root)
+        git_ops = GitOps(config.git, config.project_root, runner=gitless_runner)
         git_ops.get_main_sha = AsyncMock(return_value=MAIN_SHA)  # type: ignore[method-assign]
         git_ops.worktree_base.mkdir(parents=True, exist_ok=True)
 
@@ -773,13 +742,9 @@ class TestVerifyFailureProbeWarmSeed:
         base.mkdir(parents=True, exist_ok=True)
         (base / 'sentinel').write_text('base content')
 
-        async def _fake_run(cmd, **kwargs):
-            return (0, '', '')
-
         with (
             patch.object(verify_module, 'run_scoped_verification',
                          new=AsyncMock(return_value=SAME_RESULT)),
-            patch('orchestrator.git_ops._run', side_effect=_fake_run),
             patch.object(git_ops, '_seed_warm_lane', new=AsyncMock(return_value=75)) as mock_seed,
         ):
             result = asyncio.run(
@@ -867,10 +832,6 @@ class TestBaselineDiffHelpers:
 # ---------------------------------------------------------------------------
 
 
-async def _fake_git_run(cmd, **kwargs):
-    return (0, '', '')
-
-
 class TestMainBaselineFailingIds:
     """seed_main_baseline seeds the cache for free (B2, every successful gate
     run); main_baseline_failing_ids is cache-first and probes (ONE full-suite,
@@ -911,14 +872,16 @@ class TestMainBaselineFailingIds:
 
         assert result == frozenset(), f'expected the seeded (empty) baseline; got {result!r}'
 
-    def test_cache_miss_probes_once_full_suite_merge_role_and_caches(self, tmp_path: Path) -> None:
+    def test_cache_miss_probes_once_full_suite_merge_role_and_caches(
+        self, tmp_path: Path, gitless_runner: ScriptedGitRunner,
+    ) -> None:
         """A cold sha invokes exactly ONE probe — full-suite (no task_files
         scoping) and merge-role — and the result is cached: a second call
         for the same sha does not re-probe."""
         from orchestrator import verify as verify_module
 
         config = _make_config(tmp_path)
-        git_ops = GitOps(config.git, config.project_root)
+        git_ops = GitOps(config.git, config.project_root, runner=gitless_runner)
         git_ops.worktree_base.mkdir(parents=True, exist_ok=True)
 
         probe_result = VerifyResult(
@@ -931,10 +894,7 @@ class TestMainBaselineFailingIds:
             probe_calls.append(kwargs)
             return probe_result
 
-        with (
-            patch.object(verify_module, 'run_scoped_verification', side_effect=_fake_verify),
-            patch('orchestrator.git_ops._run', side_effect=_fake_git_run),
-        ):
+        with patch.object(verify_module, 'run_scoped_verification', side_effect=_fake_verify):
             result = asyncio.run(
                 verify_module.main_baseline_failing_ids(config, [], git_ops, MAIN_SHA)
             )
@@ -957,7 +917,7 @@ class TestMainBaselineFailingIds:
         assert len(probe_calls) == 1, 'second call must be served from cache, no re-probe'
 
     def test_probe_yielding_no_failing_test_ids_degrades_to_none_and_is_not_cached(
-        self, tmp_path: Path,
+        self, tmp_path: Path, gitless_runner: ScriptedGitRunner,
     ) -> None:
         """A probe result with failing_test_ids=None (OPAQUE / unreadable junit)
         degrades to None (B3) and must NOT be cached — a transient hiccup
@@ -965,7 +925,7 @@ class TestMainBaselineFailingIds:
         from orchestrator import verify as verify_module
 
         config = _make_config(tmp_path)
-        git_ops = GitOps(config.git, config.project_root)
+        git_ops = GitOps(config.git, config.project_root, runner=gitless_runner)
         git_ops.worktree_base.mkdir(parents=True, exist_ok=True)
 
         opaque_result = VerifyResult(
@@ -978,10 +938,7 @@ class TestMainBaselineFailingIds:
             probe_calls.append(kwargs)
             return opaque_result
 
-        with (
-            patch.object(verify_module, 'run_scoped_verification', side_effect=_fake_verify),
-            patch('orchestrator.git_ops._run', side_effect=_fake_git_run),
-        ):
+        with patch.object(verify_module, 'run_scoped_verification', side_effect=_fake_verify):
             result = asyncio.run(
                 verify_module.main_baseline_failing_ids(config, [], git_ops, 'anothersha')
             )
@@ -1004,7 +961,10 @@ class TestMainBaselineFailingIds:
     ) -> tuple[frozenset[str] | None, int]:
         """The first answer for MAIN_SHA, and how many probes two asks made."""
         config = _make_config(tmp_path)
-        git_ops = GitOps(config.git, config.project_root)
+        git_ops = GitOps(
+            config.git, config.project_root,
+            runner=ScriptedGitRunner(unscripted=succeed_without_git),
+        )
         git_ops.worktree_base.mkdir(parents=True, exist_ok=True)
         probe_calls: list[dict] = []
 
@@ -1012,10 +972,7 @@ class TestMainBaselineFailingIds:
             probe_calls.append(kwargs)
             return probe_result
 
-        with (
-            patch.object(verify_module, 'run_scoped_verification', side_effect=_fake_verify),
-            patch('orchestrator.git_ops._run', side_effect=_fake_git_run),
-        ):
+        with patch.object(verify_module, 'run_scoped_verification', side_effect=_fake_verify):
             first = asyncio.run(
                 verify_module.main_baseline_failing_ids(config, [], git_ops, MAIN_SHA)
             )
@@ -1540,7 +1497,9 @@ class TestVerifyFailureIsPreexistingBaselineDiffFork:
         baseline_mock.assert_awaited_once()
         legacy_probe_mock.assert_not_awaited()
 
-    def test_baseline_none_falls_back_to_legacy_probe_path(self, tmp_path: Path) -> None:
+    def test_baseline_none_falls_back_to_legacy_probe_path(
+        self, tmp_path: Path, gitless_runner: ScriptedGitRunner,
+    ) -> None:
         """A None baseline (degrade signal, B3) must fall through to today's
         category+cause_hint probe — NOT short-circuit to (False, '')."""
         from orchestrator import verify as verify_module
@@ -1548,7 +1507,7 @@ class TestVerifyFailureIsPreexistingBaselineDiffFork:
         config = _make_config(tmp_path)
         worktree = tmp_path / 'task-wt'
         worktree.mkdir()
-        mock_git_ops = GitOps(config.git, config.project_root)
+        mock_git_ops = GitOps(config.git, config.project_root, runner=gitless_runner)
         mock_git_ops.get_main_sha = AsyncMock(return_value=MAIN_SHA)  # type: ignore[method-assign]
         mock_git_ops.worktree_base.mkdir(parents=True, exist_ok=True)
 
@@ -1562,13 +1521,9 @@ class TestVerifyFailureIsPreexistingBaselineDiffFork:
         baseline_mock = AsyncMock(return_value=None)
         legacy_probe_mock = AsyncMock(return_value=SAME_RESULT)
 
-        async def _fake_run(cmd, **kwargs):
-            return (0, '', '')
-
         with (
             patch.object(verify_module, 'main_baseline_failing_ids', new=baseline_mock),
             patch.object(verify_module, 'run_scoped_verification', new=legacy_probe_mock),
-            patch('orchestrator.git_ops._run', side_effect=_fake_run),
         ):
             result = asyncio.run(
                 verify_module.verify_failure_is_preexisting_on_main(
@@ -1584,7 +1539,9 @@ class TestVerifyFailureIsPreexistingBaselineDiffFork:
         baseline_mock.assert_awaited_once()
         legacy_probe_mock.assert_awaited_once()
 
-    def test_failing_test_ids_none_takes_legacy_path_unchanged(self, tmp_path: Path) -> None:
+    def test_failing_test_ids_none_takes_legacy_path_unchanged(
+        self, tmp_path: Path, gitless_runner: ScriptedGitRunner,
+    ) -> None:
         """failing_test_ids=None (e.g. task-verify at workflow.py:5848) must take
         the EXISTING category+cause_hint path byte-identically; the new
         baseline-diff helper must not even be called."""
@@ -1593,7 +1550,7 @@ class TestVerifyFailureIsPreexistingBaselineDiffFork:
         config = _make_config(tmp_path)
         worktree = tmp_path / 'task-wt'
         worktree.mkdir()
-        mock_git_ops = GitOps(config.git, config.project_root)
+        mock_git_ops = GitOps(config.git, config.project_root, runner=gitless_runner)
         mock_git_ops.get_main_sha = AsyncMock(return_value=MAIN_SHA)  # type: ignore[method-assign]
         mock_git_ops.worktree_base.mkdir(parents=True, exist_ok=True)
 
@@ -1602,13 +1559,9 @@ class TestVerifyFailureIsPreexistingBaselineDiffFork:
         baseline_mock = AsyncMock(return_value=frozenset())
         legacy_probe_mock = AsyncMock(return_value=SAME_RESULT)
 
-        async def _fake_run(cmd, **kwargs):
-            return (0, '', '')
-
         with (
             patch.object(verify_module, 'main_baseline_failing_ids', new=baseline_mock),
             patch.object(verify_module, 'run_scoped_verification', new=legacy_probe_mock),
-            patch('orchestrator.git_ops._run', side_effect=_fake_run),
         ):
             result = asyncio.run(
                 verify_module.verify_failure_is_preexisting_on_main(
@@ -1719,7 +1672,9 @@ class TestMainProbeIsolatedFlakeConfirmGate:
 
     # -- step-1: POSITIVE path ---------------------------------------------
 
-    def test_returns_node_ids_when_isolated_rerun_passes(self, tmp_path: Path) -> None:
+    def test_returns_node_ids_when_isolated_rerun_passes(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
         """All named failing tests pass on isolated re-run -> passes_in_isolation
         naming the confirmed node-ids, run against the SAME probe worktree (no second `git
         worktree add`).
@@ -1746,17 +1701,8 @@ class TestMainProbeIsolatedFlakeConfirmGate:
 
         rv = AsyncMock(return_value=PASSING_RESULT)
 
-        def _fail_if_called(cmd, *args, **kwargs):
-            raise AssertionError(
-                f'no git runner should be called (same-tree gate, no second '
-                f'worktree) — got {cmd!r}'
-            )
-
-        with (
-            patch.object(verify_module, 'run_verification', rv),
-            patch('orchestrator.git_ops._run', side_effect=_fail_if_called),
-            patch('orchestrator.verify.run_in_worktree_triple', side_effect=_fail_if_called),
-        ):
+        git_spawns = count_git_spawns(monkeypatch)
+        with patch.object(verify_module, 'run_verification', rv):
             result = asyncio.run(
                 verify_module._main_probe_failure_is_isolated_flake(
                     probe_worktree, config, module_configs, LOAD_FLAKE_MAIN_RESULT,
@@ -1764,6 +1710,10 @@ class TestMainProbeIsolatedFlakeConfirmGate:
                 )
             )
 
+        assert git_spawns() == 0, (
+            f'no git runner should be called (same-tree gate, no second worktree); '
+            f'got {git_spawns()} spawns'
+        )
         assert (result.verdict, result.test_ids) == (FlakeVerdict.passes_in_isolation, (PROBE_NODE_ID,)), result
 
         rv.assert_awaited_once()
@@ -2227,10 +2177,8 @@ class TestPreexistingVerdictDowngradedByIsolatedRerun:
     verdict, gate never runs on non-match paths, cache-hit path untouched)."""
 
     def _setup(self, tmp_path: Path):
-        """Shared fixture: real GitOps (get_main_sha AsyncMock'd) + a fake
-        ``orchestrator.git_ops._run`` that, on a ``git worktree add --detach
-        <path> <sha>`` (path at cmd[4] — the exact argv
-        GitOps.ephemeral_worktree issues), materializes an ``orchestrator/``
+        """Shared fixture: real GitOps (get_main_sha AsyncMock'd) whose
+        runner answers without git and, on a ``git worktree add``, materializes an ``orchestrator/``
         subproject layout under <path> so _group_node_ids_by_subproject can
         map PROBE_NODE_ID."""
         from orchestrator.config import ModuleConfig
@@ -2239,7 +2187,14 @@ class TestPreexistingVerdictDowngradedByIsolatedRerun:
         worktree = tmp_path / 'task-wt'
         worktree.mkdir()
 
-        git_ops = GitOps(config.git, config.project_root)
+        async def add_with_the_project_layout(call: GitCall) -> GitResult:
+            result = await succeed_without_git(call)
+            _write_probe_layout(Path(call.argv[-2]), _PROBE_CONFIRM_PROJECT_LAYOUT)
+            return result
+
+        runner = ScriptedGitRunner(unscripted=succeed_without_git)
+        runner.answer('git', 'worktree', 'add', reply=add_with_the_project_layout)
+        git_ops = GitOps(config.git, config.project_root, runner=runner)
         git_ops.get_main_sha = AsyncMock(return_value=MAIN_SHA)  # type: ignore[method-assign]
         git_ops.worktree_base.mkdir(parents=True, exist_ok=True)
 
@@ -2253,20 +2208,7 @@ class TestPreexistingVerdictDowngradedByIsolatedRerun:
             )
         ]
 
-        run_calls: list = []
-
-        async def _fake_run(cmd, **kwargs):
-            run_calls.append(list(cmd))
-            if 'worktree' in cmd and 'add' in cmd:
-                target = Path(cmd[4])
-                target.mkdir(parents=True, exist_ok=True)
-                for relpath, content in _PROBE_CONFIRM_PROJECT_LAYOUT.items():
-                    p = target / relpath
-                    p.parent.mkdir(parents=True, exist_ok=True)
-                    p.write_text(content)
-            return (0, '', '')
-
-        return config, worktree, git_ops, module_configs, run_calls, _fake_run
+        return config, worktree, git_ops, module_configs
 
     def test_load_flake_signature_match_downgrades_to_false(self, tmp_path: Path) -> None:
         """(step-5) Branch and main-probe share a load-flake signature
@@ -2282,7 +2224,7 @@ class TestPreexistingVerdictDowngradedByIsolatedRerun:
         """
         from orchestrator import verify as verify_module
 
-        config, worktree, git_ops, module_configs, _run_calls, fake_run = self._setup(tmp_path)
+        config, worktree, git_ops, module_configs = self._setup(tmp_path)
 
         scoped_probe_mock = AsyncMock(return_value=LOAD_FLAKE_MAIN_RESULT)
         isolated_rerun_mock = AsyncMock(return_value=PASSING_RESULT)
@@ -2291,7 +2233,6 @@ class TestPreexistingVerdictDowngradedByIsolatedRerun:
         with (
             patch.object(verify_module, 'run_scoped_verification', scoped_probe_mock),
             patch.object(verify_module, 'run_verification', isolated_rerun_mock),
-            patch('orchestrator.git_ops._run', side_effect=fake_run),
             patch.object(verify_module, 'logger') as mock_logger,
         ):
             result = asyncio.run(
@@ -2386,7 +2327,7 @@ class TestPreexistingVerdictDowngradedByIsolatedRerun:
         before, IS cached, and no suppressed-flake record is appended."""
         from orchestrator import verify as verify_module
 
-        config, worktree, git_ops, module_configs, _run_calls, fake_run = self._setup(tmp_path)
+        config, worktree, git_ops, module_configs = self._setup(tmp_path)
 
         scoped_probe_mock = AsyncMock(return_value=LOAD_FLAKE_MAIN_RESULT)
         still_failing = VerifyResult(
@@ -2404,7 +2345,6 @@ class TestPreexistingVerdictDowngradedByIsolatedRerun:
         with (
             patch.object(verify_module, 'run_scoped_verification', scoped_probe_mock),
             patch.object(verify_module, 'run_verification', isolated_rerun_mock),
-            patch('orchestrator.git_ops._run', side_effect=fake_run),
         ):
             result = asyncio.run(
                 verify_module.verify_failure_is_preexisting_on_main(
@@ -2424,7 +2364,9 @@ class TestPreexistingVerdictDowngradedByIsolatedRerun:
         new_records = verify_module._suppressed_flake_records[pre_run_registry_len:]
         assert new_records == [], f'Expected no new suppressed-flake record, got {new_records!r}'
 
-    def test_unconfirmable_keeps_todays_verdict(self, tmp_path: Path) -> None:
+    def test_unconfirmable_keeps_todays_verdict(
+        self, tmp_path: Path, gitless_runner: ScriptedGitRunner,
+    ) -> None:
         """(step-7b) A compile_error-shaped signature match with
         module_configs=[] (no recoverable node-id / no discovered
         subproject — the shape the whole pre-existing 993-line suite uses)
@@ -2435,12 +2377,9 @@ class TestPreexistingVerdictDowngradedByIsolatedRerun:
         config = _make_config(tmp_path)
         worktree = tmp_path / 'task-wt'
         worktree.mkdir()
-        mock_git_ops = GitOps(config.git, config.project_root)
+        mock_git_ops = GitOps(config.git, config.project_root, runner=gitless_runner)
         mock_git_ops.get_main_sha = AsyncMock(return_value=MAIN_SHA)  # type: ignore[method-assign]
         mock_git_ops.worktree_base.mkdir(parents=True, exist_ok=True)
-
-        async def _fake_run(cmd, **kwargs):
-            return (0, '', '')
 
         isolated_rerun_mock = AsyncMock(return_value=PASSING_RESULT)
 
@@ -2448,7 +2387,6 @@ class TestPreexistingVerdictDowngradedByIsolatedRerun:
             patch.object(verify_module, 'run_scoped_verification',
                          new=AsyncMock(return_value=SAME_RESULT)),
             patch.object(verify_module, 'run_verification', isolated_rerun_mock),
-            patch('orchestrator.git_ops._run', side_effect=_fake_run),
         ):
             result = asyncio.run(
                 verify_module.verify_failure_is_preexisting_on_main(
@@ -2461,7 +2399,9 @@ class TestPreexistingVerdictDowngradedByIsolatedRerun:
         assert verify_module._signature_probe_cache('task') != {}, 'Expected the verdict to be cached'
         isolated_rerun_mock.assert_not_awaited()
 
-    def test_gate_never_runs_when_main_passes(self, tmp_path: Path) -> None:
+    def test_gate_never_runs_when_main_passes(
+        self, tmp_path: Path, gitless_runner: ScriptedGitRunner,
+    ) -> None:
         """(step-7c) Main probe PASSES -> (False, '') with run_verification
         never awaited — the gate only runs after a signature match. Stubs
         run_verification to return PASSING_RESULT so an accidental
@@ -2471,12 +2411,9 @@ class TestPreexistingVerdictDowngradedByIsolatedRerun:
         config = _make_config(tmp_path)
         worktree = tmp_path / 'task-wt'
         worktree.mkdir()
-        mock_git_ops = GitOps(config.git, config.project_root)
+        mock_git_ops = GitOps(config.git, config.project_root, runner=gitless_runner)
         mock_git_ops.get_main_sha = AsyncMock(return_value=MAIN_SHA)  # type: ignore[method-assign]
         mock_git_ops.worktree_base.mkdir(parents=True, exist_ok=True)
-
-        async def _fake_run(cmd, **kwargs):
-            return (0, '', '')
 
         isolated_rerun_mock = AsyncMock(return_value=PASSING_RESULT)
 
@@ -2484,7 +2421,6 @@ class TestPreexistingVerdictDowngradedByIsolatedRerun:
             patch.object(verify_module, 'run_scoped_verification',
                          new=AsyncMock(return_value=PASSING_RESULT)),
             patch.object(verify_module, 'run_verification', isolated_rerun_mock),
-            patch('orchestrator.git_ops._run', side_effect=_fake_run),
         ):
             result = asyncio.run(
                 verify_module.verify_failure_is_preexisting_on_main(
@@ -2496,7 +2432,9 @@ class TestPreexistingVerdictDowngradedByIsolatedRerun:
         assert result == (False, ''), result
         isolated_rerun_mock.assert_not_awaited()
 
-    def test_gate_never_runs_on_different_signature(self, tmp_path: Path) -> None:
+    def test_gate_never_runs_on_different_signature(
+        self, tmp_path: Path, gitless_runner: ScriptedGitRunner,
+    ) -> None:
         """(step-7c) A DIFFERENT (category, cause_hint) on main -> (False, '')
         with run_verification never awaited."""
         from orchestrator import verify as verify_module
@@ -2504,12 +2442,9 @@ class TestPreexistingVerdictDowngradedByIsolatedRerun:
         config = _make_config(tmp_path)
         worktree = tmp_path / 'task-wt'
         worktree.mkdir()
-        mock_git_ops = GitOps(config.git, config.project_root)
+        mock_git_ops = GitOps(config.git, config.project_root, runner=gitless_runner)
         mock_git_ops.get_main_sha = AsyncMock(return_value=MAIN_SHA)  # type: ignore[method-assign]
         mock_git_ops.worktree_base.mkdir(parents=True, exist_ok=True)
-
-        async def _fake_run(cmd, **kwargs):
-            return (0, '', '')
 
         isolated_rerun_mock = AsyncMock(return_value=PASSING_RESULT)
 
@@ -2517,7 +2452,6 @@ class TestPreexistingVerdictDowngradedByIsolatedRerun:
             patch.object(verify_module, 'run_scoped_verification',
                          new=AsyncMock(return_value=DIFFERENT_RESULT)),
             patch.object(verify_module, 'run_verification', isolated_rerun_mock),
-            patch('orchestrator.git_ops._run', side_effect=_fake_run),
         ):
             result = asyncio.run(
                 verify_module.verify_failure_is_preexisting_on_main(
@@ -2622,14 +2556,16 @@ class TestMainBaselineSkippedIds:
             'an evicted sha must not keep a skipped entry'
         )
 
-    def test_one_probe_seeds_both_caches(self, tmp_path: Path) -> None:
+    def test_one_probe_seeds_both_caches(
+        self, tmp_path: Path, gitless_runner: ScriptedGitRunner,
+    ) -> None:
         """A single cache-miss probe of bare main seeds the failing AND the
         skipped baseline — one probe, two caches, so a later cache-only peek at
         either side sees the same sha as probed."""
         from orchestrator import verify as verify_module
 
         config = _make_config(tmp_path)
-        git_ops = GitOps(config.git, config.project_root)
+        git_ops = GitOps(config.git, config.project_root, runner=gitless_runner)
         git_ops.worktree_base.mkdir(parents=True, exist_ok=True)
 
         probe_result = VerifyResult(
@@ -2642,10 +2578,7 @@ class TestMainBaselineSkippedIds:
         async def _fake_verify(*args, **kwargs) -> VerifyResult:
             return probe_result
 
-        with (
-            patch.object(verify_module, 'run_scoped_verification', side_effect=_fake_verify),
-            patch('orchestrator.git_ops._run', side_effect=_fake_git_run),
-        ):
+        with patch.object(verify_module, 'run_scoped_verification', side_effect=_fake_verify):
             failing = asyncio.run(
                 verify_module.main_baseline_failing_ids(config, [], git_ops, MAIN_SHA)
             )
@@ -2656,7 +2589,7 @@ class TestMainBaselineSkippedIds:
         ), 'the same probe must seed the skipped baseline'
 
     def test_probe_with_no_skip_evidence_leaves_the_skipped_side_unknown(
-        self, tmp_path: Path,
+        self, tmp_path: Path, gitless_runner: ScriptedGitRunner,
     ) -> None:
         """A probe whose skipped_test_ids is None collected no skip evidence, so
         the skipped side reads None ("unknown"), NOT frozenset() ("main skipped
@@ -2664,7 +2597,7 @@ class TestMainBaselineSkippedIds:
         from orchestrator import verify as verify_module
 
         config = _make_config(tmp_path)
-        git_ops = GitOps(config.git, config.project_root)
+        git_ops = GitOps(config.git, config.project_root, runner=gitless_runner)
         git_ops.worktree_base.mkdir(parents=True, exist_ok=True)
 
         probe_result = VerifyResult(
@@ -2677,10 +2610,7 @@ class TestMainBaselineSkippedIds:
         async def _fake_verify(*args, **kwargs) -> VerifyResult:
             return probe_result
 
-        with (
-            patch.object(verify_module, 'run_scoped_verification', side_effect=_fake_verify),
-            patch('orchestrator.git_ops._run', side_effect=_fake_git_run),
-        ):
+        with patch.object(verify_module, 'run_scoped_verification', side_effect=_fake_verify):
             asyncio.run(
                 verify_module.main_baseline_failing_ids(config, [], git_ops, MAIN_SHA)
             )
@@ -2711,13 +2641,15 @@ class TestMainBaselineSkippedIds:
         assert verify_module.cached_main_baseline_failing_ids(MAIN_SHA) == frozenset({'t::new'})
         assert verify_module.cached_main_baseline_skipped_ids(MAIN_SHA) is None
 
-    def test_degraded_probe_seeds_neither_cache(self, tmp_path: Path) -> None:
+    def test_degraded_probe_seeds_neither_cache(
+        self, tmp_path: Path, gitless_runner: ScriptedGitRunner,
+    ) -> None:
         """The B3 degrade (failing_test_ids is None) still caches nothing on
         EITHER side — the early return above the seed call is untouched."""
         from orchestrator import verify as verify_module
 
         config = _make_config(tmp_path)
-        git_ops = GitOps(config.git, config.project_root)
+        git_ops = GitOps(config.git, config.project_root, runner=gitless_runner)
         git_ops.worktree_base.mkdir(parents=True, exist_ok=True)
 
         opaque = VerifyResult(
@@ -2728,10 +2660,7 @@ class TestMainBaselineSkippedIds:
         async def _fake_verify(*args, **kwargs) -> VerifyResult:
             return opaque
 
-        with (
-            patch.object(verify_module, 'run_scoped_verification', side_effect=_fake_verify),
-            patch('orchestrator.git_ops._run', side_effect=_fake_git_run),
-        ):
+        with patch.object(verify_module, 'run_scoped_verification', side_effect=_fake_verify):
             result = asyncio.run(
                 verify_module.main_baseline_failing_ids(config, [], git_ops, 'degradedsha')
             )

@@ -31,6 +31,7 @@ import contextlib
 import dataclasses
 import inspect
 import logging
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any, TypeGuard
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -1845,7 +1846,7 @@ class TestSingleHostSerialByteIdentical:
         assert outcome_b.status == 'done', f'Item B: expected done, got {outcome_b}'
 
         # Both files must be on main
-        from orchestrator.git_ops import _run as _git_run
+        from _git import run as _git_run
         _, main_files, _ = await _git_run(
             ['git', 'ls-tree', '-r', '--name-only', 'main'],
             cwd=git_ops.project_root,
@@ -2024,7 +2025,7 @@ class TestOverlapSignal:
         assert outcome_b.status == 'done', f'N+1: expected done, got {outcome_b}'
 
         # Both files on main (submission order preserved)
-        from orchestrator.git_ops import _run as _git_run
+        from _git import run as _git_run
         _, main_files, _ = await _git_run(
             ['git', 'ls-tree', '-r', '--name-only', 'main'],
             cwd=git_ops.project_root,
@@ -2118,7 +2119,7 @@ class TestLastItemOfBurstFinalizes:
 
         assert outcome.status == 'done', f'expected done, got {outcome}'
 
-        from orchestrator.git_ops import _run as _git_run
+        from _git import run as _git_run
         _, main_files, _ = await _git_run(
             ['git', 'ls-tree', '-r', '--name-only', 'main'],
             cwd=git_ops.project_root,
@@ -2284,7 +2285,7 @@ class TestChainInvalidationUnderOverlap:
         )
 
         # ── Main state: N+1 landed, N never did ─────────────────────────────
-        from orchestrator.git_ops import _run as _git_run
+        from _git import run as _git_run
         _, main_files, _ = await _git_run(
             ['git', 'ls-tree', '-r', '--name-only', 'main'],
             cwd=git_ops.project_root,
@@ -3410,7 +3411,7 @@ class TestRunnerUnavailableHeadCascade:
         gated_remote.cancel_verify.assert_called()
 
         # ── Main has both files (submission order preserved) ──────────────────
-        from orchestrator.git_ops import _run as _git_run
+        from _git import run as _git_run
         _, main_files, _ = await _git_run(
             ['git', 'ls-tree', '-r', '--name-only', 'main'],
             cwd=git_ops.project_root,
@@ -5130,8 +5131,13 @@ class TestStopDrainSurvivesARaisingRemoteAbort:
         remote_b = _remote_whose_abort_raises('remote-b', entered=entered_b, reaped=reaped_b)
 
         class _AlsoManagesRemoteB(HostAllocator):
-            def __init__(self, remote_runners: list, *, quarantine: set[str] | None = None) -> None:
-                super().__init__([*remote_runners, remote_b], quarantine=quarantine)
+            def __init__(
+                self, remote_runners: list, *, quarantine: set[str] | None = None,
+                on_dropped: Callable[[Any, bool], None] | None = None,
+            ) -> None:
+                super().__init__(
+                    [*remote_runners, remote_b], quarantine=quarantine, on_dropped=on_dropped,
+                )
 
         config = lane_scene_config(git_repo, git_config, verify_host_policy='prefer_remote')
         wt_a = await _make_branch_with_file(git_ops, 'task/drain-a', 'drain_a.py', 'a = 1\n')
@@ -5439,7 +5445,7 @@ class TestRedispatchSpeculativeConservation:
             f'Expected zero merge_resource_leak escalations, got {leak_escalations!r}'
         )
 
-        from orchestrator.git_ops import _run as _git_run
+        from _git import run as _git_run
         _, main_files, _ = await _git_run(
             ['git', 'ls-tree', '-r', '--name-only', 'main'], cwd=git_ops.project_root,
         )

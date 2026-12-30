@@ -26,17 +26,31 @@ below fails collection until step-2 implements them.
 
 from __future__ import annotations
 
+from collections.abc import Awaitable, Callable
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from _git import run as _run
 from _git_fixtures import seed_repo
+from _git_runner_fakes import ScriptedGitRunner
+from _git_runner_fakes import git_runner as git_runner
 from _orch_helpers import MOCK_WORKFLOW_PROJECT_ROOT, pydantic_spec
 from _seed_script_stubs import seed_default_warm_base
+from _stacked_repo import (
+    add_worktree,
+    build_base_on_main,
+    commit_files,
+    create_stacked_worktree,
+    git,
+    rev_parse,
+)
+from shared.git_async import GitResult
 
 from orchestrator.artifacts import TaskArtifacts
+from orchestrator.branch_stack import BaseEdge, EdgeKind, holds_no_unlanded_work
 from orchestrator.config import GitConfig, OrchestratorConfig
-from orchestrator.git_ops import BranchResetError, GitOps, WorktreeInfo, _run
+from orchestrator.git_ops import BranchResetError, GitOps, WorktreeInfo
 from orchestrator.rebase_recovery import AbortOutcome, WedgedWorktreeError
 from orchestrator.scheduler import TaskAssignment
 from orchestrator.workflow import TaskWorkflow, WorkflowOutcome
@@ -68,8 +82,8 @@ def git_config() -> GitConfig:
 
 
 @pytest.fixture
-def git_ops(git_config: GitConfig, git_repo: Path) -> GitOps:
-    return GitOps(git_config, git_repo)
+def git_ops(git_config: GitConfig, git_repo: Path, git_runner: ScriptedGitRunner) -> GitOps:
+    return GitOps(git_config, git_repo, runner=git_runner)
 
 
 async def _assert_no_rebase_in_progress(wt_path: Path) -> None:
@@ -313,6 +327,7 @@ class TestRebasePreservingTaskCommitsGuard:
         monkeypatch,
         cherry_rc: int,
         cherry_out: str,
+        git_runner: ScriptedGitRunner,
     ):
         """Reviewer follow-up to test_guard_returns_true_on_patch_id_dedup_not_wipe:
         the patch-id dedup exemption must only apply on a CONFIRMED all-'-'
@@ -332,16 +347,10 @@ class TestRebasePreservingTaskCommitsGuard:
 
         monkeypatch.setattr(git_ops, 'rebase_onto_main', _wipe_via_reset)
 
-        import orchestrator.git_ops as git_ops_module
-
-        real_run = git_ops_module._run
-
-        async def _unreliable_cherry_run(cmd: list[str], cwd: Path | None = None):
-            if cmd[:2] == ['git', 'cherry']:
-                return cherry_rc, cherry_out, 'simulated: cherry check unreliable'
-            return await real_run(cmd, cwd=cwd)
-
-        monkeypatch.setattr(git_ops_module, '_run', _unreliable_cherry_run)
+        git_runner.answer(
+            'git', 'cherry',
+            reply=GitResult(cherry_rc, cherry_out, 'simulated: cherry check unreliable'),
+        )
 
         with pytest.raises(BranchResetError):
             await git_ops.rebase_preserving_task_commits(wt)
@@ -350,7 +359,7 @@ class TestRebasePreservingTaskCommitsGuard:
         assert await _commits_over_main(wt) == 1, 'task commit must survive'
 
     async def test_guard_branch_reset_error_reports_failed_restore(
-        self, git_ops: GitOps, git_repo: Path, monkeypatch,
+        self, git_ops: GitOps, git_repo: Path, monkeypatch, git_runner: ScriptedGitRunner,
     ):
         """Amendment review finding #3: if the recovery
         ``git reset --hard`` itself fails after a wipe is detected,
@@ -365,16 +374,10 @@ class TestRebasePreservingTaskCommitsGuard:
 
         monkeypatch.setattr(git_ops, 'rebase_onto_main', _wipe_via_reset)
 
-        import orchestrator.git_ops as git_ops_module
-
-        real_run = git_ops_module._run
-
-        async def _failing_restore_run(cmd: list[str], cwd: Path | None = None):
-            if cmd[:3] == ['git', 'reset', '--hard'] and cmd[3:] == [pre_head]:
-                return 1, '', 'simulated: recovery reset failed'
-            return await real_run(cmd, cwd=cwd)
-
-        monkeypatch.setattr(git_ops_module, '_run', _failing_restore_run)
+        git_runner.fail(
+            'git', 'reset', '--hard', pre_head, returncode=1,
+            stderr='simulated: recovery reset failed',
+        )
 
         with pytest.raises(BranchResetError) as exc_info:
             await git_ops.rebase_preserving_task_commits(wt)
@@ -384,6 +387,217 @@ class TestRebasePreservingTaskCommitsGuard:
         # The (simulated-failed) restore never actually happened — HEAD is
         # left wherever the wipe left it, NOT back at pre_head.
         assert await _head_sha(wt) != pre_head
+
+
+# ---------------------------------------------------------------------------
+# Merge commits in the wiped range, dropped by a real rebase (task 15586)
+# ---------------------------------------------------------------------------
+
+
+async def _queue_task(git_ops: GitOps, name: str) -> str:
+    """A branch task/<name> off main with one commit adding its own file, after
+    which main moves, so landing that commit gives it a new sha."""
+    wt = await add_worktree(git_ops, name, 'main')
+    tip = await commit_files(wt, {f'{name}.txt': f'{name}\n'}, f'{name}: own work')
+    await commit_files(git_ops.project_root, {f'moved-{name}.txt': 'moved\n'}, 'main moves')
+    return tip
+
+
+async def _start_early_on(git_ops: GitOps, *queued: str) -> Path:
+    """task/N's worktree on the early-start base merging each *queued* task's
+    branch into main, with no commit of its own."""
+    edges = [BaseEdge(name, await _queue_task(git_ops, name), EdgeKind.LOCK) for name in queued]
+    base = await build_base_on_main(git_ops, *edges)
+    return await create_stacked_worktree(git_ops, 'N', base)
+
+
+async def _merge_writing(worktree: Path, *branches: str, writes: dict[str, str]) -> str:
+    """Merge *branches* into *worktree*'s branch as one commit that also writes
+    *writes*, which must resolve any conflict the merge stops on."""
+    await _run(['git', 'merge', '--no-ff', '--no-commit', *branches], cwd=worktree)
+    merge = await commit_files(worktree, writes, f'merge {", ".join(branches)} by hand')
+    parents = (await git(worktree, 'rev-list', '--parents', '-1', merge)).split()[1:]
+    assert len(parents) == 1 + len(branches), 'the scene needs one merge commit'
+    return merge
+
+
+async def _land_by_merge(git_ops: GitOps, *names: str, options: tuple[str, ...] = ()) -> None:
+    for name in names:
+        await git(
+            git_ops.project_root, 'merge', '--no-ff', *options, '-m', f'land {name}', f'task/{name}',
+        )
+
+
+async def _edited_merge(git_ops: GitOps) -> Path:
+    await _queue_task(git_ops, 'S')
+    wt = await add_worktree(git_ops, 'N', 'main')
+    await _merge_writing(wt, 'task/S', writes={'own.txt': 'own\n'})
+    await _land_by_merge(git_ops, 'S')
+    return wt
+
+
+async def _hand_resolved_merge(git_ops: GitOps) -> Path:
+    s_wt = await add_worktree(git_ops, 'S', 'main')
+    await commit_files(s_wt, {'c.txt': 'theirs\n'}, 'S: write c.txt')
+    await commit_files(git_ops.project_root, {'c.txt': 'ours\n'}, 'main writes c.txt')
+    wt = await add_worktree(git_ops, 'N', 'main')
+    await _merge_writing(wt, 'task/S', writes={'c.txt': 'ours\ntheirs\n'})
+    await _land_by_merge(git_ops, 'S', options=('-X', 'ours'))
+    return wt
+
+
+async def _edited_octopus_merge(git_ops: GitOps) -> Path:
+    for name in ('S', 'T'):
+        await _queue_task(git_ops, name)
+    wt = await add_worktree(git_ops, 'N', 'main')
+    await _merge_writing(wt, 'task/S', 'task/T', writes={'own.txt': 'own\n'})
+    await _land_by_merge(git_ops, 'S', 'T')
+    return wt
+
+
+@pytest.mark.asyncio
+class TestWipeOfMergeCommits:
+    """``git rebase`` drops merge commits, so a branch whose commits over main
+    are merges collapses onto main.  That is a wipe only when a dropped merge
+    carried a change of its own."""
+
+    @pytest.mark.parametrize('queued', [('S',), ('S', 'T')], ids=['one-task', 'two-tasks'])
+    async def test_a_branch_holding_only_its_early_start_base_is_rebased_onto_main(
+        self, git_ops: GitOps, queued: tuple[str, ...],
+    ):
+        wt = await _start_early_on(git_ops, *queued)
+        await _land_by_merge(git_ops, *queued)
+        assert await _commits_over_main(wt) == len(queued), 'one base merge per queued task'
+
+        assert await git_ops.rebase_preserving_task_commits(wt) is True
+
+        assert await rev_parse(wt, 'HEAD') == await rev_parse(wt, 'main')
+
+    async def test_an_edited_merge_over_landed_commits_is_restored(self, git_ops: GitOps):
+        """The only ordinary commit in the range is on main already, so what
+        the rebase loses is the merge's own edit."""
+        s1 = await _queue_task(git_ops, 'S')
+        wt = await add_worktree(git_ops, 'N', 'main')
+        merge = await _merge_writing(wt, 'task/S', writes={'own.txt': 'own\n'})
+        await commit_files(git_ops.project_root, {'moved-again.txt': 'moved\n'}, 'main moves')
+        await git(git_ops.project_root, 'cherry-pick', s1)
+        assert (await git(wt, 'cherry', 'main', 'HEAD')).split() == ['-', s1]
+
+        with pytest.raises(BranchResetError):
+            await git_ops.rebase_preserving_task_commits(wt)
+
+        assert await rev_parse(wt, 'HEAD') == merge
+        assert (wt / 'own.txt').read_text() == 'own\n'
+
+    @pytest.mark.parametrize(
+        ('build', 'own_file', 'own_content'),
+        [
+            pytest.param(_edited_merge, 'own.txt', 'own\n', id='edited'),
+            pytest.param(_hand_resolved_merge, 'c.txt', 'ours\ntheirs\n', id='hand-resolved'),
+            pytest.param(_edited_octopus_merge, 'own.txt', 'own\n', id='octopus'),
+        ],
+    )
+    async def test_a_dropped_merge_with_its_own_change_is_restored(
+        self, git_ops: GitOps, build: Callable[[GitOps], Awaitable[Path]],
+        own_file: str, own_content: str,
+    ):
+        wt = await build(git_ops)
+        merge = await rev_parse(wt, 'HEAD')
+        assert (await git(wt, 'rev-list', 'main..HEAD')).split() == [merge]
+
+        with pytest.raises(BranchResetError) as exc_info:
+            await git_ops.rebase_preserving_task_commits(wt)
+
+        assert exc_info.value.restore_ok is True
+        assert await rev_parse(wt, 'HEAD') == merge
+        assert (wt / own_file).read_text() == own_content
+
+    @pytest.mark.parametrize('edited', ['S', 'T'], ids=['older', 'newer'])
+    async def test_one_edited_merge_beside_an_unchanged_one_is_restored(
+        self, git_ops: GitOps, edited: str,
+    ):
+        for name in ('S', 'T'):
+            await _queue_task(git_ops, name)
+        wt = await add_worktree(git_ops, 'N', 'main')
+        older = await _merge_writing(
+            wt, 'task/S', writes={'own.txt': 'own\n'} if edited == 'S' else {},
+        )
+        newer = await _merge_writing(
+            wt, 'task/T', writes={'own.txt': 'own\n'} if edited == 'T' else {},
+        )
+        await _land_by_merge(git_ops, 'S', 'T')
+        assert (await git(wt, 'rev-list', 'main..HEAD')).split() == [newer, older]
+
+        with pytest.raises(BranchResetError):
+            await git_ops.rebase_preserving_task_commits(wt)
+
+        assert await rev_parse(wt, 'HEAD') == newer
+        assert (wt / 'own.txt').read_text() == 'own\n'
+
+    async def test_an_early_start_base_whose_task_landed_rebased_is_exempt(
+        self, git_ops: GitOps,
+    ):
+        wt = await _start_early_on(git_ops, 'S')
+        await git(git_ops.project_root, 'cherry-pick', 'task/S')
+        assert await _commits_over_main(wt) == 2, "S's own commit and the base merge"
+
+        assert await git_ops.rebase_preserving_task_commits(wt) is True
+
+        assert await rev_parse(wt, 'HEAD') == await rev_parse(wt, 'main')
+
+    @pytest.mark.parametrize('failing', [('merge-tree',), ('rev-list', '--parents')])
+    async def test_a_failed_read_about_a_merge_is_a_wipe(
+        self, git_ops: GitOps, git_runner: ScriptedGitRunner, failing: tuple[str, ...],
+    ):
+        wt = await _start_early_on(git_ops, 'S')
+        await _land_by_merge(git_ops, 'S')
+        base = await rev_parse(wt, 'HEAD')
+        git_runner.fail('git', *failing)
+
+        with pytest.raises(BranchResetError):
+            await git_ops.rebase_preserving_task_commits(wt)
+
+        assert git_runner.matching('git', *failing)
+        assert await rev_parse(wt, 'HEAD') == base
+
+    async def test_an_empty_listing_of_a_range_with_a_merge_is_a_wipe(
+        self, git_ops: GitOps, git_runner: ScriptedGitRunner,
+    ):
+        wt = await _start_early_on(git_ops, 'S')
+        await _land_by_merge(git_ops, 'S')
+        base = await rev_parse(wt, 'HEAD')
+        git_runner.answer('git', 'rev-list', '--parents', reply=GitResult(0, '', ''))
+
+        with pytest.raises(BranchResetError):
+            await git_ops.rebase_preserving_task_commits(wt)
+
+        assert await rev_parse(wt, 'HEAD') == base
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('landed_first', ['older', 'newer'])
+async def test_a_range_holds_unlanded_work_until_every_ordinary_commit_lands(
+    git_ops: GitOps, landed_first: str,
+):
+    """Asked of the predicate itself: a real rebase keeps the commit that has
+    not landed, so it never reaches the guard's wipe check."""
+    wt = await add_worktree(git_ops, 'N', 'main')
+    own = {
+        name: await commit_files(wt, {f'{name}.txt': f'{name}\n'}, f'N: {name} commit')
+        for name in ('older', 'newer')
+    }
+    await commit_files(git_ops.project_root, {'moved.txt': 'moved\n'}, 'main moves')
+
+    async def holds_none() -> bool:
+        return await holds_no_unlanded_work(
+            _run, git_ops.project_root, upstream='main', head='task/N',
+        )
+
+    await git(git_ops.project_root, 'cherry-pick', own.pop(landed_first))
+    assert await holds_none() is False
+
+    await git(git_ops.project_root, 'cherry-pick', *own.values())
+    assert await holds_none() is True
 
 
 # ---------------------------------------------------------------------------

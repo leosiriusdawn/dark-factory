@@ -13,7 +13,7 @@ import shutil
 import signal
 import subprocess
 import sys
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -62,15 +62,17 @@ def _walk_cwd_env(tmp_path: Path, scratch: Path | None = None) -> tuple[Path, di
 
 def _walk(
     walk: Path, tmp_path: Path, scratch: Path | None = None, *,
+    rows: Sequence[str] = (),
     own_time_budget: float = WALK_OWN_TIME_BUDGET_SECS,
     stall_clock: Callable[[int], Callable[[], float]] = ProcessTreeOwnTimeClock,
 ) -> subprocess.CompletedProcess[str]:
     """Run *walk* in its own process group, stopped once the own time *stall_clock* reads for it
-    passes *own_time_budget* seconds; time its processes spend queued for a CPU is not counted."""
+    passes *own_time_budget* seconds; time its processes spend queued for a CPU is not counted.
+    *rows* limits the walk to those scenario ids; empty walks them all."""
     cwd, env = _walk_cwd_env(tmp_path, scratch)
     try:
         return run_in_new_session_while_progressing(
-            [sys.executable, '-I', '-S', str(walk)], progress=lambda: None,
+            [sys.executable, '-I', '-S', str(walk), *(('--only', *rows) if rows else ())], progress=lambda: None,
             stall_timeout=own_time_budget, stall_clock=stall_clock, env=env, cwd=cwd,
         )
     except subprocess.TimeoutExpired as exc:
@@ -164,13 +166,31 @@ def test_a_third_party_import_fails_the_walk_at_b14(tmp_path: Path) -> None:
     walk = _mirror_checkout(tmp_path / 'mirror')
     _plant_third_party_import(tmp_path / 'mirror')
 
-    proc = _walk(walk, tmp_path)
+    proc = _walk(walk, tmp_path, rows=('B1', 'B2', 'B14'))
 
     assert proc.returncode == 1, _output(proc)
+    assert _verdicts(proc.stdout) == {'B1': ['ok'], 'B2': ['FAIL'], 'B14': ['FAIL']}, _output(proc)
+    # A partial walk fails B14 for the entry points it never ran too, so the verdict alone proves nothing.
     (b14,) = _lines_of(proc.stdout, 'B14')
-    assert b14.startswith('B14 FAIL ') and 'seam_scan.py' in b14 and 'httpx' in b14, _output(proc)
-    assert _verdicts(proc.stdout)['B2'] == ['FAIL'], _output(proc)
-    assert _verdicts(proc.stdout)['B1'] == ['ok'], _output(proc)
+    assert 'seam_scan.py --help exits 1' in b14 and 'httpx' in b14, _output(proc)
+
+
+@pytest.mark.timeout(WALK_WALL_BACKSTOP_SECS)
+def test_only_runs_the_named_rows_in_walk_order_and_counts_them(tmp_path: Path) -> None:
+    proc = _walk(WALK, tmp_path, rows=('B3', 'B1'))
+
+    assert proc.returncode == 0, _output(proc)
+    assert list(_verdicts(proc.stdout).items()) == [('B1', ['ok']), ('B3', ['ok'])], _output(proc)
+    assert f'{SUMMARY_PREFIX}2/2 scenarios hold' in proc.stdout, _output(proc)
+
+
+@pytest.mark.timeout(WALK_WALL_BACKSTOP_SECS)
+def test_only_refuses_a_row_the_walk_does_not_have(tmp_path: Path) -> None:
+    proc = _walk(WALK, tmp_path, rows=('B1', 'B99'))
+
+    assert proc.returncode == 2, _output(proc)
+    assert _verdicts(proc.stdout) == {}, _output(proc)
+    assert 'B99' in proc.stderr and 'unrecognized arguments' not in proc.stderr, _output(proc)
 
 
 def _assert_cannot_run(proc: subprocess.CompletedProcess[str], reason: str) -> None:

@@ -3,7 +3,7 @@
 The commits above the branch's recorded stack base move onto main; a conflict
 pauses the replay rather than aborting it, and the record is dropped only once
 the replay is complete.  Real temp git repositories (``_stacked_repo``'s PRD
-row 42 scene); a git failure is forced only through the PATH git shim.
+row 42 scene); a git failure is forced only through a scripted runner.
 """
 
 from __future__ import annotations
@@ -13,7 +13,9 @@ from pathlib import Path
 
 import pytest
 import pytest_asyncio
-from _git_fault_shim import fail_git
+from _git import run as _run
+from _git_runner_fakes import ScriptedGitRunner
+from _git_runner_fakes import git_runner as git_runner
 from _stacked_repo import (
     D_FILE,
     G_FILE,
@@ -37,7 +39,7 @@ from _stacked_repo import (
 )
 
 from orchestrator.branch_stack import BaseEdge, EdgeKind, StackBaseLedger, StackRecordState
-from orchestrator.git_ops import _run
+from orchestrator.git_run import TripleRunner
 from orchestrator.own_work_replay import (
     CARRIED_TIP_REF_NAMESPACE,
     CarryEvidence,
@@ -74,9 +76,10 @@ async def conflict_scene(tmp_path: Path) -> RestackScene:
     return scene
 
 
-async def _replay(scene: RestackScene) -> OwnWorkReplay:
+async def _replay(scene: RestackScene, run: TripleRunner = _run) -> OwnWorkReplay:
     return await replay_own_work_onto_main(
-        _run, scene.d_worktree, ledger=scene.ledger, branch=_D_BRANCH, main_ref='main',
+        run, scene.d_worktree, ledger=StackBaseLedger(scene.root, run), branch=_D_BRANCH,
+        main_ref='main',
     )
 
 
@@ -137,11 +140,11 @@ class TestReplayNotStarted:
         assert await _d_tip(scene) == scene.d_tip
 
     async def test_an_unreadable_record_refuses(
-        self, scene: RestackScene, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+        self, scene: RestackScene, git_runner: ScriptedGitRunner,
     ) -> None:
-        fail_git(monkeypatch, tmp_path / 'bin', 'for-each-ref*')
+        git_runner.fail('git', 'for-each-ref')
 
-        result = await _replay(scene)
+        result = await _replay(scene, git_runner.triple)
 
         assert result.outcome is ReplayOutcome.REFUSED
         assert 'unreadable' in result.detail
@@ -195,11 +198,11 @@ class TestReplayNotStarted:
 @pytest.mark.asyncio
 class TestAFailedCheckRollsTheBranchBack:
     async def test_a_failed_drop_puts_the_branch_back_and_the_record_stays(
-        self, scene: RestackScene, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+        self, scene: RestackScene, git_runner: ScriptedGitRunner,
     ) -> None:
-        fail_git(monkeypatch, tmp_path / 'bin', 'update-ref -d*')
+        git_runner.fail('git', 'update-ref', '-d')
 
-        result = await _replay(scene)
+        result = await _replay(scene, git_runner.triple)
 
         assert result.outcome is ReplayOutcome.CHECK_FAILED
         assert scene.ledger.ref_for(_D_BRANCH) in result.detail
@@ -307,13 +310,13 @@ class TestConflictPausesTheReplay:
         assert (await scene.ledger.read(_D_BRANCH)).names(scene.p_old)
 
     async def test_an_abort_git_refuses_is_an_abort_failure_with_the_recovery(
-        self, conflict_scene: RestackScene, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+        self, conflict_scene: RestackScene, git_runner: ScriptedGitRunner,
     ) -> None:
         scene = conflict_scene
         paused = await _replay(scene)
-        fail_git(monkeypatch, tmp_path / 'bin', '*rebase --abort*')
+        git_runner.fail('git', 'rebase', '--abort')
 
-        result = await abort_own_work_replay(_run, paused)
+        result = await abort_own_work_replay(git_runner.triple, paused)
 
         assert result.outcome is ReplayOutcome.ABORT_FAILED
         assert abort_recovery_hint(scene.d_worktree) in result.detail
@@ -408,10 +411,10 @@ async def merged_scene(tmp_path: Path) -> MergedMainScene:
     return await build_merged_main_scene(await make_repo(tmp_path / 'repo'))
 
 
-async def _evidence(scene: MergedMainScene) -> CarryEvidence:
+async def _evidence(scene: MergedMainScene, run: TripleRunner = _run) -> CarryEvidence:
     return await read_carry_evidence(
-        _run, scene.n_worktree, ledger=scene.ledger, branch=_N_BRANCH, main_ref='main',
-        edge_landings={},
+        run, scene.n_worktree, ledger=StackBaseLedger(scene.root, run), branch=_N_BRANCH,
+        main_ref='main', edge_landings={},
     )
 
 
@@ -612,16 +615,15 @@ class TestCarryEvidenceUndetermined:
         assert (await scene.ledger.read(_N_BRANCH)).state is StackRecordState.ABSENT
 
     async def test_an_unreadable_record(
-        self, merged_scene: MergedMainScene, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+        self, merged_scene: MergedMainScene, git_runner: ScriptedGitRunner,
     ) -> None:
         scene = merged_scene
-        fail_git(monkeypatch, tmp_path / 'bin', 'for-each-ref*')
+        git_runner.fail('git', 'for-each-ref')
 
-        evidence = await _evidence(scene)
+        evidence = await _evidence(scene, git_runner.triple)
 
         assert evidence.kind is CarryEvidenceKind.UNDETERMINED
         assert 'unreadable' in evidence.detail
-        monkeypatch.undo()
         await _assert_nothing_moved(scene)
 
 

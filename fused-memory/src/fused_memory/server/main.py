@@ -70,12 +70,12 @@ from fused_memory.models.scope import (  # noqa: E402  # debt: task 10130
 from fused_memory.recon_state.audit_trail_rotation import (  # noqa: E402  # debt: task 10130
     memory_service_archive,
 )
+from fused_memory.recon_state.consolidation_gate import (  # noqa: E402  # debt: task 10130
+    closure_exists_probe,
+)
 from fused_memory.recon_state.event_buffer import EventBuffer  # noqa: E402  # debt: task 10130
 from fused_memory.recon_state.journal import ReconciliationJournal  # noqa: E402  # debt: task 10130
 from fused_memory.recon_state.recon_ledger import ReconLedgerStore  # noqa: E402  # debt: task 10130
-from fused_memory.reconciliation.consolidation_gate import (  # noqa: E402
-    closure_exists_probe,
-)
 from fused_memory.server.add_memory_replay import AddMemoryReplay  # noqa: E402  # debt: task 10130
 from fused_memory.server.background_loops import (  # noqa: E402  # debt: task 10130
     CHECKPOINT_INTERVAL,

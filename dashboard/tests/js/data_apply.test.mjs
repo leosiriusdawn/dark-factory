@@ -470,3 +470,77 @@ test('registry: a census-projection /tasks body, rows withheld, lands unchanged'
 
   assert.deepEqual(win.DF_DATA.TASKS_SNAPSHOT, { alpha: withheld });
 });
+
+// ---------------------------------------------------------------------------
+// /escalations serves a compact ESCALATIONS (data/escalations_wire.py::
+// compact_escalations); its registry row expands it on arrival, so DF_DATA
+// holds the shape every escalation reader expects.
+// ---------------------------------------------------------------------------
+
+const ESCALATIONS_PATH = '/api/v2/dashboard/escalations';
+
+const ESCALATION_CARD_ENVELOPE = Object.freeze({
+  as_of: '2026-12-30T16:46:00+00:00', state: 'fresh', reason: null, freshness_bound_seconds: 45,
+});
+
+function compactEscalationsBody() {
+  const card = n => ({ id: n, title: `task ${n}`, status: 'pending' });
+  return {
+    ESCALATIONS: {
+      subsections: [{
+        id: '/srv/alpha', label: 'alpha', kind: 'orchestrator', summary: { skipped_count: 0 }, skipped: [], views: {},
+        escalations: [
+          { id: 'esc-1-1', summary: 'one', card: card(1) },
+          { id: 'esc-2-1', summary: 'two', card: card(2), level: 1 },
+        ],
+        row_defaults: { status: 'pending', level: 2, envelope_ix: 0 },
+        card_envelopes: [{ ...ESCALATION_CARD_ENVELOPE }],
+      }],
+      summary: { skipped_count: 0 },
+      views: {},
+    },
+    served_at: '2026-12-30T16:46:01+00:00',
+  };
+}
+
+function refreshEscalations(api, body) {
+  const deps = { fetchImpl: () => Promise.resolve({ ok: true, json: async () => body }), now: () => 0 };
+  return api.refreshOne(ESCALATIONS_PATH, api.endpointsFor('24h')[ESCALATIONS_PATH], api.createPollState(), deps);
+}
+
+test('registry: /escalations\'s compact ESCALATIONS lands in DF_DATA expanded', async () => {
+  const { api, window: win } = loadDataJs();
+
+  assert.equal(await refreshEscalations(api, compactEscalationsBody()), 'applied');
+
+  const [alpha] = win.DF_DATA.ESCALATIONS.subsections;
+  const task = n => ({ value: { id: n, title: `task ${n}`, status: 'pending' }, ...ESCALATION_CARD_ENVELOPE });
+  assert.deepEqual(alpha.escalations, [
+    { id: 'esc-1-1', summary: 'one', status: 'pending', level: 2, task: task(1) },
+    { id: 'esc-2-1', summary: 'two', status: 'pending', level: 1, task: task(2) },
+  ]);
+  for (const table of ['row_defaults', 'card_envelopes']) {
+    assert.ok(!(table in alpha), `DF_DATA.ESCALATIONS still carries the wire's ${table}`);
+  }
+  assert.equal(win.DF_DATA.__loaded.ESCALATIONS, true);
+});
+
+test('registry: an /escalations body that cannot be expanded is refused, the prior ESCALATIONS kept', async () => {
+  const { api, window: win } = loadDataJs();
+  await refreshEscalations(api, compactEscalationsBody());
+  const prior = win.DF_DATA.ESCALATIONS;
+  const broken = compactEscalationsBody();
+  delete broken.ESCALATIONS.subsections[0].row_defaults;
+
+  let outcome;
+  const calls = await warningsFrom(async () => {
+    outcome = await refreshEscalations(api, broken);
+  });
+
+  assert.equal(outcome, 'failed');
+  assert.equal(win.DF_DATA.ESCALATIONS, prior, 'a refused body must leave the prior ESCALATIONS in place');
+  assert.ok(
+    calls.some(args => args[0] === 'DF_DATA fetch failed' && args[1] === ESCALATIONS_PATH),
+    'a refused body must warn, naming the endpoint',
+  );
+});

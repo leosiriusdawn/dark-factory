@@ -234,7 +234,7 @@ async def classify_main_health_red(
     Returns a :class:`MergeOutcome` with reason starting with
     :data:`MAIN_HEALTH_RED_REASON_PREFIX` when the break is confirmed
     pre-existing.  Returns ``None`` to fall through to the normal task-fault
-    outcome.
+    outcome.  A raising probe is logged at WARNING and returns ``None``.
 
     Guards (short-circuit to None before calling the probe): see
     :func:`_classification_skipped`.
@@ -256,6 +256,11 @@ async def classify_main_health_red(
             origin_is_local=origin_is_local,
         )
     except Exception:
+        logger.warning(
+            "Task %s: the main-health probe raised; treating the failed post-merge verify as the task's own",
+            req.task_id,
+            exc_info=True,
+        )
         return None
     await _tell_probe_answer(on_answer, req, verdict)
     if not verdict.is_preexisting:

@@ -1,7 +1,7 @@
 """answer_landed_question: has the work under one built-on tip landed? (task 10474)
 
 Real temp git repositories (``_stacked_repo``); a git failure is forced only
-through the PATH git shim.  Row numbers are the early-start PRD's
+through a scripted runner.  Row numbers are the early-start PRD's
 (plans/early-start-on-predecessor-branch-prd.md).
 """
 
@@ -12,10 +12,13 @@ from pathlib import Path
 
 import pytest
 import pytest_asyncio
-from _git_fault_shim import answer_git, fail_git
+from _git import run as _run
+from _git_runner_fakes import ScriptedGitRunner
+from _git_runner_fakes import git_runner as git_runner
 from _stacked_repo import add_worktree, commit_files, git, make_repo, rev_parse
+from shared.git_async import GitResult
 
-from orchestrator.git_ops import GitOps, _run
+from orchestrator.git_ops import GitOps
 from orchestrator.landed_question import (
     BuiltOnStart,
     LandedAnswer,
@@ -50,8 +53,8 @@ class Scene:
 
 
 @pytest_asyncio.fixture
-async def scene(tmp_path: Path) -> Scene:
-    git_ops = await make_repo(tmp_path / 'repo')
+async def scene(tmp_path: Path, git_runner: ScriptedGitRunner) -> Scene:
+    git_ops = await make_repo(tmp_path / 'repo', runner=git_runner)
     start_main = await commit_files(git_ops.project_root, {'f.txt': _f_text()}, 'main: f.txt')
     s_wt = await add_worktree(git_ops, 'S', 'main')
     s1 = await commit_files(s_wt, {'f.txt': _f_text(e='e by S')}, 's1: rewrite line e')
@@ -138,10 +141,13 @@ class TestRow18ContainmentUnreadable:
         assert verdict.detail
 
     async def test_a_failing_cherry_read_is_unknown(
-        self, scene: Scene, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+        self, scene: Scene, git_runner: ScriptedGitRunner, monkeypatch: pytest.MonkeyPatch,
     ) -> None:
         await _merge_into_main(scene, 'task/S')
-        fail_git(monkeypatch, tmp_path / 'bin', 'cherry*')
+        git_runner.fail('git', 'cherry')
+        monkeypatch.setattr(
+            'orchestrator.merge_lane.landing_evidence.run_in_worktree_triple', git_runner.triple,
+        )
 
         verdict = await _ask(scene, scene.s1)
 
@@ -152,12 +158,12 @@ class TestRow18ContainmentUnreadable:
 @pytest.mark.asyncio
 class TestMainIsResolvedOnce:
     async def test_every_read_asks_of_the_one_resolution_of_main(
-        self, scene: Scene, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+        self, scene: Scene, git_runner: ScriptedGitRunner,
     ) -> None:
         landed = await _merge_into_main(scene, 'task/S')
-        answer_git(
-            monkeypatch, tmp_path / 'bin', 'rev-parse --verify refs/heads/main*',
-            scene.start.main_tip,
+        git_runner.answer(
+            'git', 'rev-parse', '--verify', 'refs/heads/main*',
+            reply=GitResult(0, scene.start.main_tip, ''),
         )
 
         verdict = await _ask(scene, scene.s1, (_after_start(landed),))
@@ -165,10 +171,10 @@ class TestMainIsResolvedOnce:
         assert verdict.answer is LandedAnswer.NOT_LANDED
 
     async def test_an_unresolvable_main_is_unknown(
-        self, scene: Scene, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+        self, scene: Scene, git_runner: ScriptedGitRunner,
     ) -> None:
         await _merge_into_main(scene, 'task/S')
-        fail_git(monkeypatch, tmp_path / 'bin', 'rev-parse --verify refs/heads/main*')
+        git_runner.fail('git', 'rev-parse', '--verify', 'refs/heads/main*')
 
         verdict = await _ask(scene, scene.s1)
 
@@ -283,10 +289,10 @@ class TestRow18LandingsUnreadable:
         assert verdict.detail
 
     async def test_a_failing_ancestry_read_is_unknown(
-        self, scene: Scene, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+        self, scene: Scene, git_runner: ScriptedGitRunner,
     ) -> None:
         landed = await _main_moves_elsewhere(scene)
-        fail_git(monkeypatch, tmp_path / 'bin', 'merge-base --is-ancestor*')
+        git_runner.fail('git', 'merge-base', '--is-ancestor')
 
         verdict = await _ask(scene, scene.s1, (_after_start(landed),))
 

@@ -59,11 +59,27 @@ from fused_memory.models.reconciliation import (
     Watermark,
 )
 from fused_memory.models.scope import ProjectId, ProjectRoot, ProjectScope
+from fused_memory.recon_state.preservation_specimen_guard import (
+    CANDIDATE_TASK_IDS_STAT,
+    PRESERVATION_SUPPRESSION_STORM_THRESHOLD_PER_CYCLE,
+    UNRESOLVED_CORROBORATION_STREAK_THRESHOLD,
+    UNRESOLVED_CORROBORATION_SUBJECT,
+    UNRESOLVED_TASK_IDS_STAT,
+)
 from fused_memory.recon_state.standing_decision_constants import (
     CATEGORY_STANDING_DECISION_STORM,
     GROUNDS_STRUCTURAL_SIZE_CONFLATION,
     SUPPRESSION_STORM_THRESHOLD_PER_CYCLE,
     SUPPRESSION_STREAK_THRESHOLD_CYCLES,
+)
+from fused_memory.recon_state.task_filter import (
+    MAX_CANCELLED_TASKS_RETAINED,
+    MAX_DONE_TASKS_RETAINED,
+    FilteredTaskTree,
+    TaskTreeUnavailableReason,
+    filter_task_tree,
+    format_task_list,
+    id_key,
 )
 from fused_memory.reconciliation.blocked_gate_audit_section import BLOCKED_GATE_AUDIT_HEADER
 from fused_memory.reconciliation.cli_stage_runner import (
@@ -97,13 +113,6 @@ from fused_memory.reconciliation.policies.briefing_refresh import (
     run_briefing_known_gaps_script,
     run_briefing_refresh,
 )
-from fused_memory.reconciliation.preservation_specimen_guard import (
-    CANDIDATE_TASK_IDS_STAT,
-    PRESERVATION_SUPPRESSION_STORM_THRESHOLD_PER_CYCLE,
-    UNRESOLVED_CORROBORATION_STREAK_THRESHOLD,
-    UNRESOLVED_CORROBORATION_SUBJECT,
-    UNRESOLVED_TASK_IDS_STAT,
-)
 from fused_memory.reconciliation.prompts import (
     ESCALATION_BOUNDARY_NOTE,
     FLAG_FOR_STAGE2_MARKER_KIND,
@@ -135,15 +144,6 @@ from fused_memory.reconciliation.stages.task_knowledge_sync import (
     _sweep_stale_mem0_flag_markers,
     retire_flag_markers_for_terminal_task,
     select_tasks_needing_hint_attention,
-)
-from fused_memory.reconciliation.task_filter import (
-    MAX_CANCELLED_TASKS_RETAINED,
-    MAX_DONE_TASKS_RETAINED,
-    FilteredTaskTree,
-    TaskTreeUnavailableReason,
-    filter_task_tree,
-    format_task_list,
-    id_key,
 )
 
 pytestmark = pytest.mark.medium
@@ -4097,7 +4097,7 @@ class TestMemoryConsolidatorFilteredTaskTree:
         return Watermark(project_id='test_project')
 
     def _make_active_tree(self, count: int = 3):
-        from fused_memory.reconciliation.task_filter import FilteredTaskTree
+        from fused_memory.recon_state.task_filter import FilteredTaskTree
         active = [
             {'id': i, 'title': f'Active task {i}', 'status': 'pending', 'dependencies': []}
             for i in range(1, count + 1)
@@ -4184,7 +4184,7 @@ class TestMemoryConsolidatorFilteredTaskTree:
 
     def test_make_active_tree_summary_line_has_consistent_total(self):
         """_make_active_tree(3) total_count must equal 3 active + 0 done + 2 cancelled = 5."""
-        from fused_memory.reconciliation.task_filter import format_filtered_task_tree
+        from fused_memory.recon_state.task_filter import format_filtered_task_tree
         tree = self._make_active_tree(3)
         rendered = format_filtered_task_tree(tree)
         assert '5 total' in rendered, (
@@ -4213,7 +4213,7 @@ class TestTaskKnowledgeSyncFilteredTaskTree:
     def _make_tree(self, tasks: list[dict], done_count: int = 0, cancelled_count: int = 0,
                    done_tasks: list[dict] | None = None,
                    cancelled_tasks: list[dict] | None = None):
-        from fused_memory.reconciliation.task_filter import FilteredTaskTree
+        from fused_memory.recon_state.task_filter import FilteredTaskTree
         return FilteredTaskTree(
             active_tasks=tasks,
             done_tasks=done_tasks or [],
@@ -17652,7 +17652,7 @@ class TestRenderLiveWorkflowSectionCapsFanOut:
         The prefix slice must match `render_active_section`'s, so the section
         can never name a task the Active Task Tree omitted.
         """
-        from fused_memory.reconciliation.task_filter import MAX_ACTIVE_TASKS_RENDERED
+        from fused_memory.recon_state.task_filter import MAX_ACTIVE_TASKS_RENDERED
 
         tasks = self._tasks(60)
         result, probed = await self._render(tasks, monkeypatch)
@@ -17669,7 +17669,7 @@ class TestRenderLiveWorkflowSectionCapsFanOut:
     @pytest.mark.asyncio
     async def test_overflow_is_logged_loudly(self, monkeypatch, caplog):
         """(b) No silent truncation: a WARNING names total, rendered, omitted."""
-        from fused_memory.reconciliation.task_filter import MAX_ACTIVE_TASKS_RENDERED
+        from fused_memory.recon_state.task_filter import MAX_ACTIVE_TASKS_RENDERED
 
         with caplog.at_level(logging.WARNING, logger=self._LOGGER):
             await self._render(self._tasks(60), monkeypatch)
@@ -17748,7 +17748,7 @@ class TestRenderLiveWorkflowSectionCapsFanOut:
         docstring or the operator's log. So the header itself has to carry the
         qualification.
         """
-        from fused_memory.reconciliation.task_filter import MAX_ACTIVE_TASKS_RENDERED
+        from fused_memory.recon_state.task_filter import MAX_ACTIVE_TASKS_RENDERED
 
         result, _probed = await self._render(self._tasks(60), monkeypatch)
 
@@ -18701,7 +18701,7 @@ class TestMemoryConsolidatorPreservationSpecimenGuard:
         """The INV-4 escape is wired, and only where an escalation queue exists."""
         from escalation.queue import EscalationQueue
 
-        from fused_memory.reconciliation.preservation_specimen_guard import (
+        from fused_memory.recon_state.preservation_specimen_guard import (
             PRESERVATION_SUPPRESSION_STORM_THRESHOLD_PER_CYCLE,
         )
 

@@ -30,6 +30,7 @@ import asyncio
 from pathlib import Path
 
 import pytest
+from _git import run as _run
 from _seed_script_stubs import (
     CURRENT_LOCKING_SEED_SCRIPT,
     LANE_LOCK_HELD_PROBE_SEED_SCRIPT,
@@ -39,7 +40,7 @@ from _seed_script_stubs import (
     warm_pool_git_config,
 )
 
-from orchestrator.git_ops import GitOps, SeedLaneLock, WorktreeKind, _run
+from orchestrator.git_ops import GitOps, SeedLaneLock, WorktreeKind
 from orchestrator.verify_cancel import (
     acquire_merge_verify_flock,
     lane_lock_path,

@@ -24,7 +24,7 @@ from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
-from _orch_helpers import pydantic_spec
+from _orch_helpers import give_real_launch_settings, pydantic_spec
 from _session_trigger_doubles import DIRECT_INVOKE_TRIGGER
 from _workflow_helpers import fixed_prompt, start_session
 from shared.cli_invoke import CRASH_RECOVERY_RESUME_PROMPT, PROGRESS_TIMEOUT_RESUME_PROMPT
@@ -63,6 +63,7 @@ def _make_workflow(
 
     _spec = pydantic_spec(OrchestratorConfig)
     config = MagicMock(spec_set=_spec)
+    give_real_launch_settings(config)
     config.plan_growth_revalidation_commits = 0  # the growth trigger (task 5732) stays off
     config.fused_memory.project_id = 'dark_factory'
     config.fused_memory.url = 'http://localhost:8002'

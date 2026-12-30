@@ -15,7 +15,7 @@ from typing import Any, Final, Protocol
 
 from orchestrator import verify_outcome_store
 from orchestrator.event_store import EventStore, EventType
-from orchestrator.verify_evidence import VerifySite
+from orchestrator.verify_evidence import TestUnitsEvidence, VerifySite, test_unit_field
 from orchestrator.verify_plan import FileKind, classify_file
 
 __all__ = [
@@ -83,6 +83,7 @@ class TaskVerifyRed:
     category: str
     run_key: str | None
     failing: FailingTests | None
+    test_unit: Mapping[str, Any] | None = None
 
     def event_data(self) -> dict:
         failing = self.failing
@@ -97,6 +98,7 @@ class TaskVerifyRed:
             'failing_test_count': None if failing is None else failing.count,
             'failing_test_ids': None if failing is None else list(failing.ids),
             'failing_test_files': None if failing is None else list(failing.files),
+            'test_unit': self.test_unit,
         }
 
     @classmethod
@@ -113,6 +115,7 @@ class TaskVerifyRed:
             failing=None if count is None else FailingTests(
                 count=count, ids=tuple(data['failing_test_ids']), files=tuple(data['failing_test_files']),
             ),
+            test_unit=data.get('test_unit'),  # absent from a row written before the field
         )
 
 
@@ -185,6 +188,8 @@ class RedVerdict(Protocol):
     def duration_secs(self) -> float: ...
     @property
     def run_key(self) -> str | None: ...
+    @property
+    def test_units(self) -> TestUnitsEvidence | None: ...
 
 
 class TaskVerifyGit(Protocol):
@@ -214,6 +219,7 @@ async def record_task_verify_red(
             category=verdict.category,
             run_key=verdict.run_key,
             failing=await _failing_tests(outcomes_db, verdict.run_key),
+            test_unit=test_unit_field(verdict.test_units),
         )
         return store.emit(EventType.task_verify_red, task_id=task_id, phase='verify', data=red.event_data())
     except Exception:

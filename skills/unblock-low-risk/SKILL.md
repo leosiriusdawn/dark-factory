@@ -385,23 +385,18 @@ Run these strictly in order. Stop and ABORT at the first step that is not cleanl
      submit-terminal and is not a live state, so it reaches this step either straight from step 8's
      submission or on the first poll tick that returns it — step 8's loop exits immediately
      because `superseded ∉ {queued, verifying, gate, finalizing}`. It means your request was
-     replaced by a successor that may still be in flight and whose landing will carry this
-     branch's work. Reporting it as a failure would report a **false failure** and leave the
-     escalation pending on a branch that is about to land.
+     absorbed into a coalesce train, a successor that may still be in flight and whose landing
+     will carry this branch's work. Reporting it as a failure would report a **false failure** and
+     leave the escalation pending on a branch that is about to land.
      - **Do not call `merge_cancel(request_id)`.** On an absorbed id that call is a no-op which
        answers an epistemic state (`escalation/src/escalation/server.py::merge_cancel`, its
        no-waiter path), so it buys nothing and muddies the record. There is no
        cancel path for an in-flight train at all.
-     - **Read `superseded_by`'s shape.** It names one of two mechanisms, and only one of them is a
-       request id:
-       - **`coalesce-*`** → a **train** id, not a request id: this submission was absorbed into a
-         coalesce train (`MergeOutcome('superseded', superseded_by=train_id)`,
-         `orchestrator/src/orchestrator/merge_lane/worker.py::SpeculativeMergeWorker._maybe_coalesce_waiting_singles`). Do **not** poll it by `request_id` —
-         it answers `stale_record` with reason `coalesce_train_id`: a member's record, never
-         this submission's outcome.
-       - **`mr-*`** → a generation advance: this same branch re-enqueued at a newer generation
-         (`MergeOutcome('superseded', superseded_by=gen_next.request_id, ...)`, same module).
-         Nothing was absorbed, and that id *is* pollable by `request_id`.
+     - **Read `superseded_by`.** It is a `coalesce-*` id: a **train** id, not a request id
+       (`MergeOutcome('superseded', superseded_by=train_id)`,
+       `orchestrator/src/orchestrator/merge_lane/worker.py::SpeculativeMergeWorker._maybe_coalesce_waiting_singles`). Do **not** poll it by `request_id` —
+       it answers `stale_record` with reason `coalesce_train_id`: a member's record, never
+       this submission's outcome.
      - **Resolve it by ancestry, not by re-polling the id you already hold.** Run the ancestry
        disposition in [Deriving the landed sha](#deriving-the-landed-sha) — it already carries the
        `coalesce-*` carve-outs, so do not restate or improvise any ladder text here. With the
@@ -436,7 +431,7 @@ Run these strictly in order. Stop and ABORT at the first step that is not cleanl
        was never entered, so that deadline is 20 min from the `merge_request` call (in resume
        mode, the resume deadline; see [resume mode](#resuming-a-handed-off-merge-resume-mode)).
        A tick that serves a `superseded` record whose `superseded_by` differs from the one you
-       hold names a new successor: re-read its shape above and continue against it, per
+       hold names a new successor: continue against it, per
        [merge-queue rule 1](../merge-queue/SKILL.md#follow-the-superseded-successor). If the
        successor is still unresolved at the deadline, **HAND OFF**: return `outcome:
        "handed_off"` carrying this run's `request_id` and the `superseded_by` you then hold (the
@@ -500,7 +495,7 @@ is not a second attempt.
 
 - **Inputs:** `task_id`, `escalation_id`, `project_root`, `worktree`, `request_id`, and an
   optional `superseded_by`. `superseded_by` is present exactly when the hand-off came from step
-  9's `superseded` arm, and is the `mr-*` or `coalesce-*` value that run last held. If a required
+  9's `superseded` arm, and is the `coalesce-*` train id that run last held. If a required
   input is missing, ABORT without `merge_cancel`.
 - **Skip** preconditions 0–6 and Procedure steps 1–7. **Never** call `merge_request`,
   `b3_gate check`, `record-launch` or `charge`: the fix is already committed, gated and charged,
@@ -525,8 +520,8 @@ is not a second attempt.
     treating the given `superseded_by` as the value read. It is where the arm starts, not a
     fixed value: a fresh branch-handle record that is `superseded` with a different
     `superseded_by` replaces it, per [merge-queue rule
-    1](../merge-queue/SKILL.md#follow-the-superseded-successor). Keep its `mr-*`/`coalesce-*`
-    reading and every `coalesce-*` carve-out, including no self-stamp on either arm.
+    1](../merge-queue/SKILL.md#follow-the-superseded-successor). Keep every `coalesce-*`
+    carve-out, including no self-stamp on either arm.
 - **At the resume deadline** step 8's deadline disposition applies unchanged to a request-id
   resume: still `queued` → `merge_cancel` and ABORT;
   picked up, or still answering a wait-state reason → `handed_off` again. A superseded
@@ -758,7 +753,7 @@ Return ONLY this JSON object (no prose):
   "task_id": "<id>",
   "escalation_id": "<id>",
   "request_id": "<merge request id when this run submitted or resumed one (on step 9's re-poll hand-off, the re-poll's when it has one), else null — always set for handed_off>",
-  "superseded_by": "<latest successor id (mr-* or coalesce-*) when handed_off from step 9's superseded arm, else null>",
+  "superseded_by": "<latest successor train id (coalesce-*) when handed_off from step 9's superseded arm, else null>",
   "reason": "<merged: what changed + merge sha | aborted: which precondition/step failed and why | handed_off: the merge state (with its `reason` when epistemic) at the polling deadline or on step 9's re-poll, or the unresolved successor and the ladder's last verdict>",
   "commit": "<merge sha if merged, else null>"
 }

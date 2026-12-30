@@ -54,6 +54,7 @@ from orchestrator.config import (
     ModuleConfig,
     OrchestratorConfig,
     VerifyCacheConfig,
+    VerifyRunnerConfig,
     apply_reload,
 )
 from orchestrator.event_store import EventType
@@ -569,6 +570,13 @@ class _Harness:
         return sidecars[0]
 
 
+def _host_entry(name: str) -> VerifyRunnerConfig:
+    return VerifyRunnerConfig(
+        name=name, ssh_host=f'{name}.local', git_remote=f'{name}-remote',
+        df_checkout_path=f'/home/{name}/dark-factory',
+    )
+
+
 class _SelectorSource:
     """A TaskSelectorSource stand-in answering *answer*; each ``input_for`` call is kept in *asked*."""
 
@@ -603,7 +611,8 @@ def _harness(
     transport = transport if transport is not None else _Transport()
     built: list[RemoteRunner] = []
 
-    def runner_for(name: str) -> RemoteRunner:
+    def runner_for(entry: VerifyRunnerConfig) -> RemoteRunner:
+        name = entry.name
         runner = gated_remote_runner(
             name, f'{name}.local', f'{name}-remote', repo,
             run=transport.run, ssh_run=transport.ssh_run, id_factory=lambda: 'req1',
@@ -615,7 +624,7 @@ def _harness(
     quarantine: set[str] = set()
     hooks = _Hooks(quarantine)
     pool = HostPool(
-        remotes, runner_for=runner_for, quarantine=quarantine,
+        [_host_entry(name) for name in remotes], runner_for=runner_for, quarantine=quarantine,
         on_unavailable=hooks.on_unavailable, probe_sleep=_no_sleep,
     )
     tiers = {'7': TaskPriority(tier='high', pinned=False, base_tier='high')}
@@ -2243,6 +2252,30 @@ class TestStaleDecisionAfterRollback:
         assert h.local.reasons == ['no_host', _NOT_HANDED]
         assert len(h.sidecars()) == 1
         assert h.dispatcher.decision_for('7', 1) is None
+
+
+# ---------------------------------------------------------------------------
+# Task 15449: a retry verify reaches the local port as one (A8.8 row 10)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+class TestARetryVerifyReachesTheLocalPort:
+    async def test_retry_is_forwarded_and_a_call_without_it_hands_no_retry_keyword(self, tmp_path: Path) -> None:
+        h = _harness(tmp_path, TaskVerifyPolicy())
+
+        await h.call(retry=True)
+        await h.call()
+
+        assert h.local.calls == [h.expected_call(retry=True), h.expected_call()]
+
+    async def test_a_local_run_the_dispatcher_falls_back_to_is_a_retry_too(self, tmp_path: Path) -> None:
+        h = _harness(tmp_path, TaskVerifyPolicy(host_policy='remote_all'), remotes=())
+
+        await h.call(retry=True)
+
+        assert h.local.calls == [h.expected_call(retry=True)]
+        assert h.local.reasons == ['no_host']
 
 
 # ---------------------------------------------------------------------------

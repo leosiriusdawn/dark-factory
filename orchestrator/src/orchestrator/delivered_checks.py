@@ -366,7 +366,8 @@ async def verify_delivered_checks_on_main(
     - ``Harness._already_landed_dispatch_gate`` — all three evidence arms
       (ancestry / merge-marker / content-equivalent);
     - ``Harness.build_train_callback_factory``'s ``mark_member_done`` and
-      ``redrive_member`` closures (train-member flip; coalesce-derail redrive);
+      ``redrive_member`` closures (train-member flip, which has no production
+      caller; parked-member re-drive);
     - ``TaskWorkflow._finalise_recovery_done`` — the single funnel for all six
       recovery stamps (3x journal ``kind='merged'`` + 3x fallback
       ``kind='found_on_main'``);
@@ -374,7 +375,8 @@ async def verify_delivered_checks_on_main(
       "already done" claim;
     - ``TaskWorkflow._on_architect_merge_done`` — the architect-desync
       merge-landed flip;
-    - ``TaskWorkflow``'s inline ``_mark_member_done`` closure and the
+    - ``TaskWorkflow``'s inline ``_mark_member_done`` closure (the live
+      train-member flip) and the
       solo-passer arm of ``TaskWorkflow._attribute_train_failure``;
     - ``merge_queue.reconcile_landed_row`` — the RC-2 crash-window journal
       recovery;

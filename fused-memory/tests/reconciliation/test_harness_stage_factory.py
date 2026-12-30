@@ -20,6 +20,7 @@ from escalation.queue import EscalationQueue
 from fused_memory.config.schema import FusedMemoryConfig, ServerConfig
 from fused_memory.models.reconciliation import AssembledPayload, RunStatus, StageId, StageReport
 from fused_memory.models.scope import ProjectScope
+from fused_memory.recon_state.task_filter import FilteredTaskTree
 from fused_memory.reconciliation.harness import ReconciliationHarness, build_pipeline_stages
 from fused_memory.reconciliation.run_context import (
     EscalationEndpoint,
@@ -29,7 +30,6 @@ from fused_memory.reconciliation.run_context import (
     TierConfig,
 )
 from fused_memory.reconciliation.stages.base import BaseStage
-from fused_memory.reconciliation.task_filter import FilteredTaskTree
 from fused_memory.services.overreach_shadow import OverreachFlagPage
 from reconciliation.escalation_server_capture import create_escalation_server_kwargs
 from reconciliation.harness_fixtures import (

@@ -1,6 +1,5 @@
 """Tests for git operations — worktree lifecycle."""
 
-import ast
 import asyncio
 import contextlib
 import fcntl
@@ -21,6 +20,7 @@ import pytest
 from _backdated_index_lock import REIFY_LOCK_AGE_S, index_lock_written_ago
 from _blocked_commit_fixture import commit_blocked_in_pre_commit_hook
 from _constructed_proc_table import add_git_process, empty_proc_table
+from _git import run as _run
 from _git_fixtures import (
     README_SEED,
     GitScene,
@@ -30,6 +30,8 @@ from _git_fixtures import (
     copy_scene,
     seed_repo,
 )
+from _git_runner_fakes import GitCall, ScriptedGitRunner, run_for_real
+from _git_runner_fakes import git_runner as git_runner
 from _orch_helpers import (
     NonIsolatedGitRepoError,
     assert_isolated_git_repo,
@@ -51,7 +53,6 @@ from _worktree_registrations import lane_admin_dir, registered_worktree_paths
 from shared.git_async import GitResult
 from shared.merge_subject import format_merge_subject
 
-from orchestrator import git_ops as git_ops_module
 from orchestrator.artifacts import ImplementerIteration, TaskArtifacts
 from orchestrator.config import GitConfig
 from orchestrator.git_ops import (
@@ -72,14 +73,12 @@ from orchestrator.git_ops import (
     WorktreeInfo,
     _assert_no_conflict_markers,
     _git_stderr_is_unresolved_ref,
-    _run,
 )
-from orchestrator.git_run import GitQueryError, WorktreeMissing
+from orchestrator.git_run import GitQueryError
 from orchestrator.index_lock_liveness import GitProcess, GitProcessScan, scan_index_lock_holders
 from orchestrator.lane_branch_holder import BranchCheckedOutElsewhere, BranchHolderAction
 from orchestrator.merge_lane.gates import _map_advance_failure
 from orchestrator.quarantine_provenance import NOT_RELOCATED
-from orchestrator.rebase_recovery import RECOVERY_GIT
 
 if TYPE_CHECKING:
     from _typeshed import DataclassInstance
@@ -171,8 +170,8 @@ def git_config() -> GitConfig:
 
 
 @pytest.fixture
-def git_ops(git_config: GitConfig, git_repo: Path) -> GitOps:
-    return GitOps(git_config, git_repo)
+def git_ops(git_config: GitConfig, git_repo: Path, git_runner: ScriptedGitRunner) -> GitOps:
+    return GitOps(git_config, git_repo, runner=git_runner)
 
 
 @dataclass(frozen=True)
@@ -265,20 +264,22 @@ SceneFacts = TypeVar('SceneFacts', bound='DataclassInstance')
 class SceneOps:
     """Copies a scene into the test's repo dir and puts a GitOps (*config*, default git_config) on it."""
 
-    def __init__(self, dest: Path, git_config: GitConfig) -> None:
+    def __init__(self, dest: Path, git_config: GitConfig, runner: ScriptedGitRunner) -> None:
         self._dest = dest
         self._git_config = git_config
+        self._runner = runner
 
     def __call__(
         self, scene: GitScene[SceneFacts], config: GitConfig | None = None,
     ) -> tuple[GitOps, SceneFacts]:
         copied = copy_scene(self._dest, scene)
-        return GitOps(config or self._git_config, copied.root), copied.facts
+        git_ops = GitOps(config or self._git_config, copied.root, runner=self._runner)
+        return git_ops, copied.facts
 
 
 @pytest.fixture
-def scene_ops(tmp_path: Path, git_config: GitConfig) -> SceneOps:
-    return SceneOps(tmp_path / 'repo', git_config)
+def scene_ops(tmp_path: Path, git_config: GitConfig, git_runner: ScriptedGitRunner) -> SceneOps:
+    return SceneOps(tmp_path / 'repo', git_config, git_runner)
 
 
 CopyMerged = Callable[..., Merged]
@@ -688,10 +689,11 @@ def git_repo_with_remote(tmp_path: Path) -> tuple[Path, Path]:
 def git_ops_with_remote(
     git_config: GitConfig,
     git_repo_with_remote: tuple[Path, Path],
+    git_runner: ScriptedGitRunner,
 ) -> tuple[GitOps, Path]:
     """GitOps against a local clone that has a configured remote (origin)."""
     origin, local = git_repo_with_remote
-    return GitOps(git_config, local), origin
+    return GitOps(git_config, local, runner=git_runner), origin
 
 
 async def _push_n_commits_to_origin(
@@ -918,7 +920,7 @@ class TestWorktreeLifecycle:
         assert resolved.strip().splitlines() == ['hooks']
 
     async def test_create_worktree_logs_hooks_path_set_failure(
-        self, git_ops: GitOps, caplog,
+        self, git_ops: GitOps, caplog, git_runner: ScriptedGitRunner,
     ):
         """A failed core.hooksPath write is logged, not silently discarded (4570).
 
@@ -930,16 +932,11 @@ class TestWorktreeLifecycle:
         worktree-create, so the write must stay best-effort (never raises) while
         no longer being silent.
         """
-        async def fake_run(cmd, cwd=None, **kwargs):
-            if cmd[:2] == ['git', 'config'] and 'core.hooksPath' in cmd:
-                return (
-                    255, '',
-                    "error: could not lock config file .git/config: File exists\n",
-                )
-            return await _run(cmd, cwd=cwd, **kwargs)
-
-        with caplog.at_level(logging.WARNING, logger='orchestrator.git_ops'), \
-                patch('orchestrator.git_ops._run', side_effect=fake_run):
+        git_runner.fail(
+            'git', 'config', '--replace-all', 'core.hooksPath', returncode=255,
+            stderr='error: could not lock config file .git/config: File exists',
+        )
+        with caplog.at_level(logging.WARNING, logger='orchestrator.git_ops'):
             worktree_info = await git_ops.create_worktree('hooks-path-set-failed')
 
         # Best-effort: a wrong hooksPath must not block worktree create/dispatch.
@@ -1497,7 +1494,7 @@ class TestWorktreeLifecycle:
         assert branch == f'task/{created.task_id}'
 
     async def test_merge_to_main_cleans_worktree_on_cancellation(
-        self, committed: TaskWorktree,
+        self, committed: TaskWorktree, git_runner: ScriptedGitRunner,
     ):
         """merge_to_main must clean up the merge worktree on CancelledError.
 
@@ -1509,25 +1506,13 @@ class TestWorktreeLifecycle:
         # The scene set up a task branch with a committed file.
         git_ops, worktree_info = committed.git_ops, committed
 
-        # Patch the module-level _run to raise CancelledError on the `git
-        # merge` invocation, simulating task cancellation at the point where
-        # merge_wt has already been assigned (git merge runs after merge_wt
-        # is set in merge_to_main's try-body) but the merge commit does not
-        # yet exist and cleanup has not yet been called.  Delegate to the
-        # real _run for every other command so create_worktree/commit
-        # (already done above) and merge_to_main's own worktree setup
-        # proceed normally.
-        original_run = _run
+        # Cancel at the `git merge` call: merge_wt has already been assigned
+        # (git merge runs after merge_wt is set in merge_to_main's try-body)
+        # but the merge commit does not yet exist and cleanup has not yet
+        # been called.
 
-        async def _cancel_on_merge(cmd, cwd=None, **kwargs):
-            if cmd[:2] == ['git', 'merge']:
-                raise asyncio.CancelledError
-            return await original_run(cmd, cwd=cwd, **kwargs)
-
-        with patch(
-            'orchestrator.git_ops._run',
-            side_effect=_cancel_on_merge,
-        ), pytest.raises(asyncio.CancelledError):
+        git_runner.answer('git', 'merge', reply=asyncio.CancelledError())
+        with pytest.raises(asyncio.CancelledError):
             await git_ops.merge_to_main(worktree_info.path, committed.task_id)
 
         # After CancelledError, no _merge-* worktrees should be registered.
@@ -1552,7 +1537,7 @@ class TestWorktreeLifecycle:
             )
 
     async def test_create_worktree_base_commit_race_safe_new_path(
-        self, git_ops: GitOps,
+        self, git_ops: GitOps, git_runner: ScriptedGitRunner,
     ):
         """Race regression: main advances between rev-parse and `worktree add`.
 
@@ -1569,50 +1554,27 @@ class TestWorktreeLifecycle:
         has done zero implementation work, and silently mark the task DONE.
         See ``~/.claude/plans/do-2-3-misty-marshmallow.md``.
         """
-        from orchestrator import git_ops as git_ops_mod
 
-        real_run = git_ops_mod._run
-        advance_state = {'fired': False, 'pre_race_sha': None}
+        pre_race_shas: list[str] = []
 
-        async def racing_run(cmd, cwd=None):
-            # Detect the pre-positioning rev-parse on main and inject a
-            # racing commit between its return and the subsequent
-            # `git worktree add ... main`.  Only fire once so the
-            # subsequent merge-base lookup runs unmodified.
-            is_pre_positioning_revparse = (
-                cmd[:2] == ['git', 'rev-parse']
-                and len(cmd) == 3
-                and cmd[2] == git_ops.config.main_branch
-                and cwd == git_ops.project_root
-                and not advance_state['fired']
-            )
-            result = await real_run(cmd, cwd=cwd)
-            if is_pre_positioning_revparse:
-                advance_state['fired'] = True
-                advance_state['pre_race_sha'] = result[1].strip()
-                # Inject the race: advance main with a new commit before
-                # `git worktree add` runs.  This mirrors any concurrent
-                # commit landing during the rev-parse → worktree-add window.
-                (git_ops.project_root / 'racing_commit.txt').write_text(
-                    'committed during create_worktree race window\n'
-                )
-                await real_run(
-                    ['git', 'add', 'racing_commit.txt'],
-                    cwd=git_ops.project_root,
-                )
-                await real_run(
-                    ['git', 'commit', '-m', 'race: advance main mid-create_worktree'],
-                    cwd=git_ops.project_root,
-                )
+        async def commit_on_main_after_the_read(call: GitCall) -> GitResult:
+            result = await run_for_real(call)
+            pre_race_shas.append(result.stdout)
+            # Lands in the window between this read and `git worktree add ... main`.
+            (git_ops.project_root / 'racing_commit.txt').write_text('raced\n')
+            await _run(['git', 'add', 'racing_commit.txt'], cwd=git_ops.project_root)
+            await _run(['git', 'commit', '-m', 'race: advance main'], cwd=git_ops.project_root)
             return result
 
-        with patch('orchestrator.git_ops._run', side_effect=racing_run):
-            wt_info = await git_ops.create_worktree('race-new-path')
+        git_runner.answer(
+            'git', 'rev-parse', git_ops.config.main_branch,
+            cwd=git_ops.project_root, times=1, reply=commit_on_main_after_the_read,
+        )
+        wt_info = await git_ops.create_worktree('race-new-path')
 
         # Sanity: the race actually fired
-        assert advance_state['fired'], (
-            'Race injection never fired — test setup is broken'
-        )
+        assert pre_race_shas, 'Race injection never fired — test setup is broken'
+        [pre_race_sha] = pre_race_shas
 
         # Read post-race state
         _, post_race_main_sha, _ = await _run(
@@ -1626,7 +1588,7 @@ class TestWorktreeLifecycle:
         wt_head_sha = wt_head_sha.strip()
 
         # The pre-race SHA differs from the post-race main SHA — race is real
-        assert advance_state['pre_race_sha'] != post_race_main_sha, (
+        assert pre_race_sha != post_race_main_sha, (
             'Pre-race SHA must differ from post-race main SHA — race injection '
             'did not actually advance main'
         )
@@ -1644,16 +1606,16 @@ class TestWorktreeLifecycle:
         assert wt_info.base_commit == wt_head_sha, (
             f'base_commit ({wt_info.base_commit[:8]}) must equal post-positioning '
             f'merge-base/HEAD ({wt_head_sha[:8]}), not the pre-race captured SHA '
-            f'({advance_state["pre_race_sha"][:8]}). The fix in create_worktree '
+            f'({pre_race_sha[:8]}). The fix in create_worktree '
             f'must compute base_commit from `git merge-base main HEAD` inside '
             f'the worktree AFTER positioning, not from rev-parse before it.'
         )
-        assert wt_info.base_commit != advance_state['pre_race_sha'], (
+        assert wt_info.base_commit != pre_race_sha, (
             'base_commit must NOT equal the pre-race SHA — that is the bug'
         )
 
     async def test_create_worktree_base_commit_race_safe_reused_path(
-        self, committed: TaskWorktree,
+        self, committed: TaskWorktree, git_runner: ScriptedGitRunner,
     ):
         """Race regression for the reused-worktree path: main advances during rebase.
 
@@ -1671,7 +1633,6 @@ class TestWorktreeLifecycle:
         branch returns the stale pre-race SHA — producing the same false-
         positive in ``_recover_if_already_merged`` as the new-path bug.
         """
-        from orchestrator import git_ops as git_ops_mod
 
         # 1. The scene pre-created the worktree and made a real branch commit
         git_ops, wt_info1 = committed.git_ops, committed
@@ -1686,44 +1647,27 @@ class TestWorktreeLifecycle:
         )
 
         # 3. Set up race injection for the second advance
-        real_run = git_ops_mod._run
-        advance_state = {'fired': False, 'pre_race_sha': None}
-
-        async def racing_run(cmd, cwd=None):
-            is_pre_positioning_revparse = (
-                cmd[:2] == ['git', 'rev-parse']
-                and len(cmd) == 3
-                and cmd[2] == git_ops.config.main_branch
-                and cwd == git_ops.project_root
-                and not advance_state['fired']
-            )
-            result = await real_run(cmd, cwd=cwd)
-            if is_pre_positioning_revparse:
-                advance_state['fired'] = True
-                advance_state['pre_race_sha'] = result[1].strip()
-                # Inject a SECOND advance to main — between the rev-parse
-                # in create_worktree and the rebase_onto_main inside it.
-                (git_ops.project_root / 'racing_advance.py').write_text(
-                    'b = 2\n'
-                )
-                await real_run(
-                    ['git', 'add', 'racing_advance.py'],
-                    cwd=git_ops.project_root,
-                )
-                await real_run(
-                    ['git', 'commit', '-m', 'race: advance main mid-reuse'],
-                    cwd=git_ops.project_root,
-                )
-            return result
+        pre_race_shas: list[str] = []
 
         # 4. Call create_worktree again → reused-worktree path → rebase →
         #    new merge-base capture.
-        with patch('orchestrator.git_ops._run', side_effect=racing_run):
-            wt_info2 = await git_ops.create_worktree(committed.task_id)
+        async def commit_on_main_after_the_read(call: GitCall) -> GitResult:
+            result = await run_for_real(call)
+            pre_race_shas.append(result.stdout)
+            # A SECOND advance, between create_worktree's read and the rebase_onto_main inside it.
+            (git_ops.project_root / 'racing_advance.py').write_text('b = 2\n')
+            await _run(['git', 'add', 'racing_advance.py'], cwd=git_ops.project_root)
+            await _run(['git', 'commit', '-m', 'race: advance main'], cwd=git_ops.project_root)
+            return result
 
-        assert advance_state['fired'], (
-            'Race injection never fired — test setup is broken'
+        git_runner.answer(
+            'git', 'rev-parse', git_ops.config.main_branch,
+            cwd=git_ops.project_root, times=1, reply=commit_on_main_after_the_read,
         )
+        wt_info2 = await git_ops.create_worktree(committed.task_id)
+
+        assert pre_race_shas, 'Race injection never fired — test setup is broken'
+        [pre_race_sha] = pre_race_shas
         assert wt_info2.path == wt_info1.path, (
             'Reused-worktree path must return the same worktree path'
         )
@@ -1742,7 +1686,7 @@ class TestWorktreeLifecycle:
         mb_actual = mb_actual.strip()
 
         # The pre-race SHA differs from the post-race main SHA
-        assert advance_state['pre_race_sha'] != post_race_main_sha, (
+        assert pre_race_sha != post_race_main_sha, (
             'Pre-race SHA must differ from post-race main SHA — race injection '
             'did not actually advance main'
         )
@@ -1759,11 +1703,11 @@ class TestWorktreeLifecycle:
         assert wt_info2.base_commit == mb_actual, (
             f'base_commit ({wt_info2.base_commit[:8]}) must equal '
             f'post-rebase merge-base ({mb_actual[:8]}), not the pre-race '
-            f'captured SHA ({advance_state["pre_race_sha"][:8]}). The fix in '
+            f'captured SHA ({pre_race_sha[:8]}). The fix in '
             f'create_worktree must promote the merge-base capture to the '
             f'rebase-success branch as well as the rebase-failed branch.'
         )
-        assert wt_info2.base_commit != advance_state['pre_race_sha'], (
+        assert wt_info2.base_commit != pre_race_sha, (
             'base_commit must NOT equal the pre-race SHA — that is the bug'
         )
 
@@ -1875,83 +1819,66 @@ class TestFreshenMain:
         )
 
     async def test_freshen_main_behind_rev_list_fails(
-        self, git_ops_with_remote: tuple[GitOps, Path],
+        self, git_ops_with_remote: tuple[GitOps, Path], git_runner: ScriptedGitRunner,
     ):
         """When behind rev-list exits non-zero, _freshen_main returns main_branch."""
         git_ops, _origin = git_ops_with_remote
 
-        async def fake_run(cmd, cwd=None):
-            if 'fetch' in cmd:
-                return (0, '', '')          # fetch succeeds
-            return (128, '', 'fatal: bad revision')   # rev-list fails
-
-        with patch('orchestrator.git_ops._run', side_effect=fake_run):
-            ref = await git_ops._freshen_main()
+        git_runner.answer('git', 'fetch', reply=GitResult(0, '', ''))
+        git_runner.fail('git', 'rev-list', stderr='fatal: bad revision')
+        ref = await git_ops._freshen_main()
 
         assert ref == git_ops.config.main_branch
 
     async def test_freshen_main_behind_count_value_error(
-        self, git_ops_with_remote: tuple[GitOps, Path],
+        self, git_ops_with_remote: tuple[GitOps, Path], git_runner: ScriptedGitRunner,
     ):
         """When behind rev-list returns non-numeric stdout, _freshen_main returns main_branch."""
         git_ops, _origin = git_ops_with_remote
 
-        async def fake_run(cmd, cwd=None):
-            if 'fetch' in cmd:
-                return (0, '', '')           # fetch succeeds
-            return (0, 'not-a-number', '')   # rev-list returns garbage
-
-        with patch('orchestrator.git_ops._run', side_effect=fake_run):
-            ref = await git_ops._freshen_main()
+        git_runner.answer('git', 'fetch', reply=GitResult(0, '', ''))
+        git_runner.answer('git', 'rev-list', reply=GitResult(0, 'not-a-number', ''))
+        ref = await git_ops._freshen_main()
 
         assert ref == git_ops.config.main_branch
 
     async def test_freshen_main_ahead_count_value_error(
-        self, git_ops_with_remote: tuple[GitOps, Path],
+        self, git_ops_with_remote: tuple[GitOps, Path], git_runner: ScriptedGitRunner,
     ):
         """When ahead rev-list returns non-numeric stdout, falls back to main_branch."""
         git_ops, _origin = git_ops_with_remote
 
-        remote_ref = f'{git_ops.config.remote}/'
-
-        async def fake_run(cmd, cwd=None):
-            if 'fetch' in cmd:
-                return (0, '', '')           # fetch succeeds
-            if 'rev-list' in cmd:
-                # Distinguish behind vs ahead by which side of '..' the remote ref is on:
-                #   behind range: <local>..<remote>  (e.g. main..origin/main)
-                #   ahead  range: <remote>..<local>  (e.g. origin/main..main)
-                range_arg = next((arg for arg in cmd if '..' in arg), '')
-                if range_arg.startswith(remote_ref):
-                    return (0, 'not-a-number', '')  # ahead rev-list: garbage
-                return (0, '3', '')                 # behind rev-list: 3 behind
-            return (0, '', '')
-
-        with patch('orchestrator.git_ops._run', side_effect=fake_run):
-            ref = await git_ops._freshen_main()
+        git_runner.answer('git', 'fetch', reply=GitResult(0, '', ''))
+        local = git_ops.config.main_branch
+        remote = f'{git_ops.config.remote}/{local}'
+        git_runner.answer(
+            'git', 'rev-list', '--count', f'{local}..{remote}', reply=GitResult(0, '3', ''),
+        )
+        git_runner.answer(
+            'git', 'rev-list', '--count', f'{remote}..{local}',
+            reply=GitResult(0, 'not-a-number', ''),
+        )
+        ref = await git_ops._freshen_main()
 
         # Falls back to local main
         assert ref == git_ops.config.main_branch
 
     async def test_freshen_main_ahead_rev_list_fails(
-        self, git_ops_with_remote: tuple[GitOps, Path], caplog,
+        self, git_ops_with_remote: tuple[GitOps, Path], caplog, git_runner: ScriptedGitRunner,
     ):
         """When ahead rev-list exits non-zero, _freshen_main returns main_branch and logs a warning."""
         git_ops, _origin = git_ops_with_remote
 
-        call_count = 0
-
-        async def fake_run(cmd, cwd=None):
-            nonlocal call_count
-            call_count += 1
-            if call_count == 1:
-                return (0, '', '')                      # fetch succeeds
-            elif call_count == 2:
-                return (0, '3', '')                     # behind rev-list: 3 commits behind
-            return (128, '', 'fatal: bad revision')     # ahead rev-list fails
-
-        with caplog.at_level(logging.WARNING, logger='orchestrator.git_ops'), \
-             patch('orchestrator.git_ops._run', side_effect=fake_run):
+        git_runner.answer('git', 'fetch', reply=GitResult(0, '', ''))
+        local = git_ops.config.main_branch
+        remote = f'{git_ops.config.remote}/{local}'
+        git_runner.answer(
+            'git', 'rev-list', '--count', f'{local}..{remote}', reply=GitResult(0, '3', ''),
+        )
+        git_runner.fail(
+            'git', 'rev-list', '--count', f'{remote}..{local}', stderr='fatal: bad revision',
+        )
+        with caplog.at_level(logging.WARNING, logger='orchestrator.git_ops'):
             ref = await git_ops._freshen_main()
 
         assert ref == git_ops.config.main_branch
@@ -2173,15 +2100,11 @@ class TestAdvanceMainCasRetrySha:
 # -- Shared helpers for re-merge-fallback tests --------------------------------
 
 
-async def _failing_rebase_run(cmd, cwd=None):
-    """Selective _run wrapper: forces 'git rebase main' to return rc=1.
-
-    Used to deterministically route advance_main into the re-merge fallback.
-    All other git commands are delegated to the real _run.
-    """
-    if cmd == [*RECOVERY_GIT, 'rebase', 'main']:
-        return (1, '', 'forced rebase failure for test')
-    return await _run(cmd, cwd=cwd)
+def _fail_rebase_onto_main(git_runner: ScriptedGitRunner) -> None:
+    """Route advance_main into the re-merge fallback: its rebase onto main exits 1."""
+    git_runner.fail(
+        'git', 'rebase', 'main', returncode=1, stderr='forced rebase failure for test',
+    )
 
 
 @pytest.mark.asyncio
@@ -2194,7 +2117,7 @@ class TestAdvanceMainRemergePin:
     """
 
     async def test_advance_main_remerge_pins_to_verified_branch_tip(
-        self, copy_remerge: CopyRemerge,
+        self, copy_remerge: CopyRemerge, git_runner: ScriptedGitRunner,
     ):
         """When the rebase fallback runs, the landed tree must match M^2 (the
         verified branch tip), not the current live branch ref.
@@ -2212,12 +2135,12 @@ class TestAdvanceMainRemergePin:
         (merge_b.branch_b_worktree / 'stale.py').write_text('stale = True\n')
         await git_ops.commit(merge_b.branch_b_worktree, 'Post-verify stale commit')
 
-        with patch('orchestrator.git_ops._run', side_effect=_failing_rebase_run):
-            result = await git_ops.advance_main(
-                merge_b.merge_commit,
-                merge_worktree=merge_b.merge_worktree,
-                branch=merge_b.facts.branch_b,
-            )
+        _fail_rebase_onto_main(git_runner)
+        result = await git_ops.advance_main(
+            merge_b.merge_commit,
+            merge_worktree=merge_b.merge_worktree,
+            branch=merge_b.facts.branch_b,
+        )
 
         assert result.result == 'advanced', f'Expected advanced, got {result!r}'
 
@@ -2246,7 +2169,7 @@ class TestAdvanceMainDivergenceWarning:
     """
 
     async def test_advance_main_warns_on_stale_branch_ref_divergence(
-        self, copy_remerge: CopyRemerge, caplog,
+        self, copy_remerge: CopyRemerge, caplog, git_runner: ScriptedGitRunner,
     ):
         """When the live branch ref has advanced past verified M^2, a WARNING
         is emitted recording both verified_branch_tip and the live ref tip.
@@ -2266,8 +2189,8 @@ class TestAdvanceMainDivergenceWarning:
         live_tip = live_tip_raw.strip()
         assert live_tip != verified_tip, 'Live tip must have moved past M^2 for this test'
 
-        with caplog.at_level(logging.WARNING, logger='orchestrator.git_ops'), \
-             patch('orchestrator.git_ops._run', side_effect=_failing_rebase_run):
+        _fail_rebase_onto_main(git_runner)
+        with caplog.at_level(logging.WARNING, logger='orchestrator.git_ops'):
             result = await git_ops.advance_main(
                 merge_b.merge_commit,
                 merge_worktree=merge_b.merge_worktree,
@@ -2295,7 +2218,7 @@ class TestAdvanceMainDivergenceWarning:
         await git_ops.cleanup_merge_worktree(merge_b.merge_worktree)
 
     async def test_no_divergence_warning_when_branch_did_not_move(
-        self, copy_remerge: CopyRemerge, caplog,
+        self, copy_remerge: CopyRemerge, caplog, git_runner: ScriptedGitRunner,
     ):
         """When the live branch ref matches M^2 (no post-verify commits),
         no divergence WARNING is emitted.
@@ -2304,8 +2227,8 @@ class TestAdvanceMainDivergenceWarning:
         git_ops = merge_b.git_ops
         # Deliberately omit the post-verify commit — live ref == M^2.
 
-        with caplog.at_level(logging.WARNING, logger='orchestrator.git_ops'), \
-             patch('orchestrator.git_ops._run', side_effect=_failing_rebase_run):
+        _fail_rebase_onto_main(git_runner)
+        with caplog.at_level(logging.WARNING, logger='orchestrator.git_ops'):
             result = await git_ops.advance_main(
                 merge_b.merge_commit,
                 merge_worktree=merge_b.merge_worktree,
@@ -2514,23 +2437,19 @@ class TestWorkingTreeSync:
         # Overlap detected before stash — staged README.md overlaps merge diff
         assert result.result == 'wip_overlap'
 
-    async def test_pop_conflict_recovery_via_mock(self, merged: Merged):
+    async def test_pop_conflict_recovery_via_mock(
+        self, merged: Merged, git_runner: ScriptedGitRunner,
+    ):
         """When stash apply fails, advance_main creates recovery branch and returns 'pop_conflict'."""
         git_ops, merge_result = merged.git_ops, merged
 
         # Modify a tracked file (not overlapping merge diff) to trigger stash
         (git_ops.project_root / 'README.md').write_text('# WIP edit\n')
 
-        # Mock _run: park (stash create) succeeds, stash apply fails (simulating conflict)
-        original_run = _run
+        # Park (stash create) succeeds, stash apply fails (simulating conflict)
 
-        async def mock_run(cmd, cwd=None):
-            if cmd[:3] == ['git', 'stash', 'apply']:
-                return (1, '', 'CONFLICT: merge conflict in README.md')
-            return await original_run(cmd, cwd=cwd)
-
-        with patch('orchestrator.git_ops._run', side_effect=mock_run):
-            result = await git_ops.advance_main(merge_result.merge_commit)
+        git_runner.fail('git', 'stash', 'apply', returncode=1, stderr='CONFLICT: README.md')
+        result = await git_ops.advance_main(merge_result.merge_commit)
 
         await git_ops.cleanup_merge_worktree(merge_result.merge_worktree)
         assert result.result == 'pop_conflict'
@@ -2541,24 +2460,21 @@ class TestWorkingTreeSync:
         assert recovery is not None
         assert recovery.startswith('wip/recovery-')
 
-    async def test_consecutive_advance_after_pop_conflict(self, merged: Merged):
+    async def test_consecutive_advance_after_pop_conflict(
+        self, merged: Merged, git_runner: ScriptedGitRunner,
+    ):
         """After pop_conflict recovery, a subsequent advance_main succeeds normally."""
         # The scene merged the first file
         git_ops, merge1 = merged.git_ops, merged
 
         # Modify a tracked file so a park is triggered, mock stash apply failure
         (git_ops.project_root / 'README.md').write_text('# WIP edit\n')
-        original_run = _run
 
-        async def mock_run(cmd, cwd=None):
-            if cmd[:3] == ['git', 'stash', 'apply']:
-                return (1, '', 'CONFLICT: merge conflict')
-            return await original_run(cmd, cwd=cwd)
-
-        with patch('orchestrator.git_ops._run', side_effect=mock_run):
-            result1 = await git_ops.advance_main(merge1.merge_commit)
+        git_runner.fail('git', 'stash', 'apply', returncode=1, stderr='CONFLICT: README.md')
+        result1 = await git_ops.advance_main(merge1.merge_commit)
         await git_ops.cleanup_merge_worktree(merge1.merge_worktree)
         assert result1.result == 'pop_conflict'
+        git_runner.disarm()
 
         # Working tree should be clean after recovery (read-tree reset)
         _, unstaged, _ = await _run(
@@ -2649,7 +2565,9 @@ class TestWorkingTreeSync:
         # README should be unchanged
         assert (git_ops.project_root / 'README.md').read_text() == marker_content
 
-    async def test_stash_failure_returns_stash_failed(self, merged: Merged):
+    async def test_stash_failure_returns_stash_failed(
+        self, merged: Merged, git_runner: ScriptedGitRunner,
+    ):
         """If git stash create fails, advance_main returns 'stash_failed' without moving the ref."""
         # The scene holds a merge commit that could be advanced
         git_ops, merge_result = merged.git_ops, merged
@@ -2662,19 +2580,9 @@ class TestWorkingTreeSync:
         # trigger stash — only tracked modifications do)
         (git_ops.project_root / 'README.md').write_text('# dirty tracked edit\n')
 
-        # Sabotage git stash by making .git/refs/stash unwritable
-        # Instead, use a simpler approach: lock the index
-        from unittest.mock import patch
 
-        original_run = _run
-
-        async def mock_run(cmd, cwd=None):
-            if cmd[:3] == ['git', 'stash', 'create']:
-                return (1, '', 'fatal: cannot stash changes')
-            return await original_run(cmd, cwd=cwd)
-
-        with patch('orchestrator.git_ops._run', side_effect=mock_run):
-            result = await git_ops.advance_main(merge_result.merge_commit)
+        git_runner.fail('git', 'stash', 'create', returncode=1, stderr='fatal: cannot stash')
+        result = await git_ops.advance_main(merge_result.merge_commit)
 
         await git_ops.cleanup_merge_worktree(merge_result.merge_worktree)
         assert result.result == 'stash_failed'
@@ -2713,7 +2621,7 @@ class TestWorkingTreeSync:
         assert stash_list.strip() == ''
 
     async def test_sync_path_pop_conflict_still_uses_safe_helper(
-        self, merged: Merged,
+        self, merged: Merged, git_runner: ScriptedGitRunner,
     ):
         """After refactor, sync-path pop still returns 'pop_conflict' and leaves tree clean.
 
@@ -2727,16 +2635,10 @@ class TestWorkingTreeSync:
         # Dirty tracked file so a park is created
         (git_ops.project_root / 'README.md').write_text('# WIP sync guard\n')
 
-        # Mock: stash apply returns failure (simulates sync-path restore conflict)
-        original_run = _run
+        # stash apply returns failure (simulates sync-path restore conflict)
 
-        async def mock_run(cmd, cwd=None):
-            if cmd[:3] == ['git', 'stash', 'apply']:
-                return (1, '', 'CONFLICT: merge conflict in README.md')
-            return await original_run(cmd, cwd=cwd)
-
-        with patch('orchestrator.git_ops._run', side_effect=mock_run):
-            result = await git_ops.advance_main(merge_result.merge_commit)
+        git_runner.fail('git', 'stash', 'apply', returncode=1, stderr='CONFLICT: README.md')
+        result = await git_ops.advance_main(merge_result.merge_commit)
         await git_ops.cleanup_merge_worktree(merge_result.merge_worktree)
 
         # Sync path: merge DID advance, WIP conflicted — must still be 'pop_conflict'
@@ -2747,7 +2649,7 @@ class TestWorkingTreeSync:
         assert unmerged == [], f'Expected clean tree after recovery, got: {unmerged}'
 
     async def test_cas_failure_pop_conflict_returns_pop_conflict_no_advance(
-        self, merged: Merged,
+        self, merged: Merged, git_runner: ScriptedGitRunner,
     ):
         """When CAS fails AND stash pop conflicts, advance_main returns 'pop_conflict_no_advance'.
 
@@ -2764,21 +2666,15 @@ class TestWorkingTreeSync:
             ['git', 'rev-parse', 'main'], cwd=git_ops.project_root,
         )
 
-        # Mock: stash apply returns failure (simulates restore conflict after CAS failure)
-        original_run = _run
+        # stash apply returns failure (simulates restore conflict after CAS failure)
 
-        async def mock_run(cmd, cwd=None):
-            if cmd[:3] == ['git', 'stash', 'apply']:
-                return (1, '', 'CONFLICT: merge conflict in README.md')
-            return await original_run(cmd, cwd=cwd)
-
-        with patch('orchestrator.git_ops._run', side_effect=mock_run):
-            result = await git_ops.advance_main(
-                merge_result.merge_commit,
-                merge_result.merge_worktree,
-                branch=merged.facts.branch,
-                expected_main='0' * 40,  # force CAS failure
-            )
+        git_runner.fail('git', 'stash', 'apply', returncode=1, stderr='CONFLICT: README.md')
+        result = await git_ops.advance_main(
+            merge_result.merge_commit,
+            merge_result.merge_worktree,
+            branch=merged.facts.branch,
+            expected_main='0' * 40,  # force CAS failure
+        )
         await git_ops.cleanup_merge_worktree(merge_result.merge_worktree)
 
         assert result.result == 'pop_conflict_no_advance'
@@ -2842,7 +2738,7 @@ class TestWorkingTreeSync:
         assert stash_before.strip() == stash_after.strip()
 
     async def test_advance_main_halts_on_preexisting_unmerged_state_speculative_shape(
-        self, merged: Merged,
+        self, merged: Merged, git_runner: ScriptedGitRunner,
     ):
         """advance_main with full speculative-worker call shape returns 'unmerged_state' without stash.
 
@@ -2889,32 +2785,26 @@ class TestWorkingTreeSync:
         # would succeed and the ref would advance.  A passing test therefore certifies
         # the guard fires BEFORE the entire happy path, not just before CAS.
         #
-        # Orthogonal probe: record every _run invocation during advance_main to
+        # Orthogonal probe: the runner records every call advance_main makes, to
         # assert that git stash create was never attempted (decisive narrowing that
         # the unmerged-state guard short-circuited the working-tree protection block).
-        original_run = _run
-        recorded: list[list[str]] = []
 
-        async def recording_run(cmd, cwd=None, **kwargs):
-            recorded.append(list(cmd))
-            return await original_run(cmd, cwd=cwd, **kwargs)
-
-        with patch('orchestrator.git_ops._run', side_effect=recording_run):
-            result = await git_ops.advance_main(
-                merge_result.merge_commit,
-                merge_result.merge_worktree,
-                branch=merged.facts.branch,
-                expected_main=main_before.strip(),
-            )
+        git_runner.calls.clear()
+        result = await git_ops.advance_main(
+            merge_result.merge_commit,
+            merge_result.merge_worktree,
+            branch=merged.facts.branch,
+            expected_main=main_before.strip(),
+        )
         await git_ops.cleanup_merge_worktree(merge_result.merge_worktree)
 
         assert result.result == 'unmerged_state'
 
         # Decisive narrowing: the guard returned before the working-tree protection
         # block had any chance to invoke git stash create.
-        assert not any(c[:3] == ['git', 'stash', 'create'] for c in recorded), (
+        assert not git_runner.matching('git', 'stash', 'create'), (
             f'guard should fire before stash create; recorded stash cmds: '
-            f'{[c for c in recorded if c[:2] == ["git", "stash"]]}'
+            f'{git_runner.matching("git", "stash")}'
         )
 
         # Positive-path: confirm the unmerged-state guard was actually entered.
@@ -2922,9 +2812,9 @@ class TestWorkingTreeSync:
         # command does not appear in the pre-guard path (ls-tree / merge-base),
         # so its presence uniquely certifies that the guard ran rather than
         # short-circuiting for an unrelated reason.
-        assert any(c[:2] == ['git', 'status'] and '--porcelain' in c for c in recorded), (
+        assert any('--porcelain' in call.argv for call in git_runner.matching('git', 'status')), (
             f'expected _detect_unmerged_paths to invoke git status --porcelain '
-            f'(guard path marker); recorded commands: {recorded}'
+            f'(guard path marker); recorded commands: {git_runner.calls}'
         )
 
         # Main ref must NOT have moved
@@ -2935,14 +2825,14 @@ class TestWorkingTreeSync:
 
         # Corroborating: stash list is unchanged (the guard returned before the stash
         # block, and even if the stash block had been entered it would have failed to
-        # create an entry -- the decisive narrowing is the recording-_run probe above).
+        # create an entry -- the decisive narrowing is the recorded-calls probe above).
         _, stash_after, _ = await _run(
             ['git', 'stash', 'list'], cwd=git_ops.project_root,
         )
         assert stash_before.strip() == stash_after.strip()
 
     async def test_cas_failure_pop_conflict_does_not_cascade_to_stash_failed(
-        self, merged: Merged,
+        self, merged: Merged, git_runner: ScriptedGitRunner,
     ):
         """Full cascade regression guard: after pop_conflict_no_advance the tree is clean.
 
@@ -2958,21 +2848,15 @@ class TestWorkingTreeSync:
         # Dirty a tracked file so advance_main creates a stash
         (git_ops.project_root / 'README.md').write_text('# WIP cascade regression\n')
 
-        # First call: force CAS failure AND mock stash apply to conflict
-        original_run = _run
+        # First call: force CAS failure AND make stash apply conflict
 
-        async def mock_run_conflict(cmd, cwd=None):
-            if cmd[:3] == ['git', 'stash', 'apply']:
-                return (1, '', 'CONFLICT: merge conflict in README.md')
-            return await original_run(cmd, cwd=cwd)
-
-        with patch('orchestrator.git_ops._run', side_effect=mock_run_conflict):
-            result1 = await git_ops.advance_main(
-                merge_result.merge_commit,
-                merge_result.merge_worktree,
-                branch=merged.facts.branch,
-                expected_main='0' * 40,  # force CAS failure
-            )
+        git_runner.fail('git', 'stash', 'apply', returncode=1, stderr='CONFLICT: README.md')
+        result1 = await git_ops.advance_main(
+            merge_result.merge_commit,
+            merge_result.merge_worktree,
+            branch=merged.facts.branch,
+            expected_main='0' * 40,  # force CAS failure
+        )
         await git_ops.cleanup_merge_worktree(merge_result.merge_worktree)
 
         assert result1.result == 'pop_conflict_no_advance', f'Expected pop_conflict_no_advance, got {result1}'
@@ -2981,7 +2865,8 @@ class TestWorkingTreeSync:
         unmerged = await git_ops._detect_unmerged_paths(git_ops.project_root)
         assert unmerged == [], f'Tree not clean after first advance: {unmerged}'
 
-        # Second call: create a fresh merge commit, no patching, no dirty WIP
+        # Second call: create a fresh merge commit, nothing scripted, no dirty WIP
+        git_runner.disarm()
         wt2 = await git_ops.create_worktree('cascade-regr-2')
         (wt2.path / 'cascade2.py').write_text('y = 2\n')
         await git_ops.commit(wt2.path, 'Add cascade2')
@@ -3003,7 +2888,9 @@ class TestWorkingTreeSync:
             f'no mocks, no dirty WIP \u2014 cas_failed indicates an environmental regression)'
         )
 
-    async def test_advance_main_mark_before_update_ref(self, copy_merged: CopyMerged):
+    async def test_advance_main_mark_before_update_ref(
+        self, copy_merged: CopyMerged, git_runner: ScriptedGitRunner,
+    ):
         """main_gate_mark_command fires immediately before the update-ref CAS call."""
         mark_cmd = 'echo mark-test'
         # The scene holds a merge commit to advance
@@ -3017,30 +2904,23 @@ class TestWorkingTreeSync:
         )
         mark_ops = merge_result.git_ops
 
-        original_run = _run
-        recorded: list[tuple[list[str], object]] = []
-
-        async def recording_run(cmd, cwd=None):
-            recorded.append((list(cmd), cwd))
-            return await original_run(cmd, cwd=cwd)
-
-        with patch('orchestrator.git_ops._run', side_effect=recording_run):
-            result = await mark_ops.advance_main(merge_result.merge_commit)
+        git_runner.calls.clear()
+        result = await mark_ops.advance_main(merge_result.merge_commit)
         if merge_result.merge_worktree:
             await mark_ops.cleanup_merge_worktree(merge_result.merge_worktree)
 
         assert result.result == 'advanced'
 
         # Find the mark call and update-ref call in the recorded sequence
+        calls = git_runner.calls
         mark_indices = [
-            i for i, (cmd, _) in enumerate(recorded)
-            if cmd == ['sh', '-c', mark_cmd]
+            i for i, call in enumerate(calls) if call.argv == ('sh', '-c', mark_cmd)
         ]
         update_ref_indices = [
-            i for i, (cmd, _) in enumerate(recorded)
-            if cmd[:2] == ['git', 'update-ref'] and 'refs/heads/main' in cmd
+            i for i, call in enumerate(calls)
+            if call.argv[:2] == ('git', 'update-ref') and 'refs/heads/main' in call.argv
         ]
-        assert len(mark_indices) >= 1, f'No mark call recorded; calls: {[c for c, _ in recorded]}'
+        assert len(mark_indices) >= 1, f'No mark call recorded; calls: {calls}'
         assert len(update_ref_indices) >= 1, 'No update-ref call recorded'
 
         # The last mark before update-ref must be immediately adjacent (no other
@@ -3054,34 +2934,31 @@ class TestWorkingTreeSync:
         assert mark_idx == update_ref_idx - 1, (
             f'mark must be IMMEDIATELY before update-ref; '
             f'mark_idx={mark_idx}, update_ref_idx={update_ref_idx}, '
-            f'intervening: {[c for c, _ in recorded[mark_idx+1:update_ref_idx]]}'
+            f'intervening: {calls[mark_idx+1:update_ref_idx]}'
         )
         # Mark runs with cwd=project_root
-        assert recorded[mark_idx][1] == mark_ops.project_root
+        assert calls[mark_idx].cwd == mark_ops.project_root
 
-    async def test_advance_main_no_mark_when_unset(self, merged: Merged):
+    async def test_advance_main_no_mark_when_unset(
+        self, merged: Merged, git_runner: ScriptedGitRunner,
+    ):
         """With default git_config (main_gate_mark_command=None), no sh -c call is recorded."""
         git_ops, merge_result = merged.git_ops, merged
 
-        original_run = _run
-        recorded: list[list[str]] = []
-
-        async def recording_run(cmd, cwd=None):
-            recorded.append(list(cmd))
-            return await original_run(cmd, cwd=cwd)
-
-        with patch('orchestrator.git_ops._run', side_effect=recording_run):
-            result = await git_ops.advance_main(merge_result.merge_commit)
+        git_runner.calls.clear()
+        result = await git_ops.advance_main(merge_result.merge_commit)
         if merge_result.merge_worktree:
             await git_ops.cleanup_merge_worktree(merge_result.merge_worktree)
 
         assert result.result == 'advanced'
         # No shell invocation via sh -c
-        assert not any(c[:2] == ['sh', '-c'] for c in recorded), (
-            f'Unexpected sh -c call with feature off; recorded: {recorded}'
+        assert not git_runner.matching('sh', '-c'), (
+            f'Unexpected sh -c call with feature off; recorded: {git_runner.calls}'
         )
 
-    async def test_advance_main_mark_runs_per_attempt(self, copy_merged: CopyMerged):
+    async def test_advance_main_mark_runs_per_attempt(
+        self, copy_merged: CopyMerged, git_runner: ScriptedGitRunner,
+    ):
         """mark command fires once per advance_main invocation (re-runs each attempt)."""
         mark_cmd = 'echo mark-per-attempt'
         # The scene holds the first merge; it is advanced below
@@ -3095,23 +2972,13 @@ class TestWorkingTreeSync:
         )
         mark_ops = merge1.git_ops
 
-        original_run = _run
-        all_recorded: list[list[str]] = []
-
-        async def recording_run(cmd, cwd=None):
-            all_recorded.append(list(cmd))
-            return await original_run(cmd, cwd=cwd)
-
-        with patch('orchestrator.git_ops._run', side_effect=recording_run):
-            result1 = await mark_ops.advance_main(merge1.merge_commit)
+        git_runner.calls.clear()
+        result1 = await mark_ops.advance_main(merge1.merge_commit)
         if merge1.merge_worktree:
             await mark_ops.cleanup_merge_worktree(merge1.merge_worktree)
         assert result1.result == 'advanced'
 
-        # Count marks from first advance
-        marks_first = sum(1 for c in all_recorded if c == ['sh', '-c', mark_cmd])
-
-        all_recorded.clear()
+        marks_first = len(git_runner.matching('sh', '-c', mark_cmd))
 
         # Second merge + advance
         wt2 = await mark_ops.create_worktree('mark-attempt-2')
@@ -3120,25 +2987,26 @@ class TestWorkingTreeSync:
         merge2 = await mark_ops.merge_to_main(wt2.path, 'mark-attempt-2')
         assert merge2.success and merge2.merge_commit is not None
 
-        with patch('orchestrator.git_ops._run', side_effect=recording_run):
-            result2 = await mark_ops.advance_main(merge2.merge_commit)
+        git_runner.calls.clear()
+        result2 = await mark_ops.advance_main(merge2.merge_commit)
         if merge2.merge_worktree:
             await mark_ops.cleanup_merge_worktree(merge2.merge_worktree)
         assert result2.result == 'advanced'
 
-        marks_second = sum(1 for c in all_recorded if c == ['sh', '-c', mark_cmd])
+        marks_second = len(git_runner.matching('sh', '-c', mark_cmd))
 
         # Each invocation emits exactly one mark call
         assert marks_first == 1, f'Expected 1 mark in first advance, got {marks_first}'
         assert marks_second == 1, f'Expected 1 mark in second advance, got {marks_second}'
 
-    async def test_advance_main_unmarks_on_cas_failure(self, copy_merged: CopyMerged):
+    async def test_advance_main_unmarks_on_cas_failure(
+        self, copy_merged: CopyMerged, git_runner: ScriptedGitRunner,
+    ):
         """main_gate_unmark_command fires after a failed update-ref, clearing the sentinel.
 
         Setup:
         - GitOps with both mark and unmark commands set.
-        - Patch _run: returns (1,'','CAS mismatch') for update-ref, delegates
-          everything else to the real _run so merge setup runs normally.
+        - The runner answers update-ref with (1, '', 'CAS mismatch').
         - After advance_main, assert:
           (1) result == 'cas_failed'
           (2) mark call occurred BEFORE the failed update-ref
@@ -3158,30 +3026,23 @@ class TestWorkingTreeSync:
         )
         mark_ops = merge_result.git_ops
 
-        original_run = _run
-        recorded: list[tuple[list[str], object]] = []
-
-        async def recording_run(cmd, cwd=None):
-            # Fail on update-ref to simulate CAS mismatch
-            if cmd[:2] == ['git', 'update-ref']:
-                recorded.append((list(cmd), cwd))
-                return (1, '', 'CAS mismatch: refs/heads/main has been updated')
-            recorded.append((list(cmd), cwd))
-            return await original_run(cmd, cwd=cwd)
-
-        with patch('orchestrator.git_ops._run', side_effect=recording_run):
-            result = await mark_ops.advance_main(merge_result.merge_commit)
+        git_runner.fail(
+            'git', 'update-ref', returncode=1,
+            stderr='CAS mismatch: refs/heads/main has been updated',
+        )
+        git_runner.calls.clear()
+        result = await mark_ops.advance_main(merge_result.merge_commit)
         if merge_result.merge_worktree:
             await mark_ops.cleanup_merge_worktree(merge_result.merge_worktree)
 
         assert result.result == 'cas_failed', f'Expected cas_failed, got {result!r}'
 
-        commands = [cmd for cmd, _ in recorded]
-        mark_indices = [i for i, c in enumerate(commands) if c == ['sh', '-c', mark_cmd]]
-        unmark_indices = [i for i, c in enumerate(commands) if c == ['sh', '-c', unmark_cmd]]
+        commands = [call.argv for call in git_runner.calls]
+        mark_indices = [i for i, c in enumerate(commands) if c == ('sh', '-c', mark_cmd)]
+        unmark_indices = [i for i, c in enumerate(commands) if c == ('sh', '-c', unmark_cmd)]
         update_ref_indices = [
             i for i, c in enumerate(commands)
-            if c[:2] == ['git', 'update-ref'] and 'refs/heads/main' in c
+            if c[:2] == ('git', 'update-ref') and 'refs/heads/main' in c
         ]
 
         assert len(mark_indices) >= 1, f'No mark call; commands: {commands}'
@@ -3200,7 +3061,9 @@ class TestWorkingTreeSync:
             f'commands: {commands}'
         )
 
-    async def test_advance_main_no_unmark_on_success(self, copy_merged: CopyMerged):
+    async def test_advance_main_no_unmark_on_success(
+        self, copy_merged: CopyMerged, git_runner: ScriptedGitRunner,
+    ):
         """unmark command is NOT invoked when update-ref succeeds.
 
         With both mark and unmark configured, a successful advance must fire
@@ -3222,31 +3085,25 @@ class TestWorkingTreeSync:
         )
         mark_ops = merge_result.git_ops
 
-        original_run = _run
-        recorded: list[tuple[list[str], object]] = []
-
-        async def recording_run(cmd, cwd=None):
-            recorded.append((list(cmd), cwd))
-            return await original_run(cmd, cwd=cwd)
-
-        with patch('orchestrator.git_ops._run', side_effect=recording_run):
-            result = await mark_ops.advance_main(merge_result.merge_commit)
+        git_runner.calls.clear()
+        result = await mark_ops.advance_main(merge_result.merge_commit)
         if merge_result.merge_worktree:
             await mark_ops.cleanup_merge_worktree(merge_result.merge_worktree)
 
         assert result.result == 'advanced', f'Expected advanced, got {result!r}'
 
-        commands = [cmd for cmd, _ in recorded]
         # mark must have fired on the success path
-        assert any(c == ['sh', '-c', mark_cmd] for c in commands), (
-            f'No mark call recorded on success path; commands: {commands}'
+        assert git_runner.matching('sh', '-c', mark_cmd), (
+            f'No mark call recorded on success path; commands: {git_runner.calls}'
         )
         # unmark must NOT have fired — it is failure cleanup only
-        assert not any(c == ['sh', '-c', unmark_cmd] for c in commands), (
-            f'Unexpected unmark call on success path; commands: {commands}'
+        assert not git_runner.matching('sh', '-c', unmark_cmd), (
+            f'Unexpected unmark call on success path; commands: {git_runner.calls}'
         )
 
-    async def test_advance_main_mark_failure_still_advances(self, copy_merged: CopyMerged):
+    async def test_advance_main_mark_failure_still_advances(
+        self, copy_merged: CopyMerged, git_runner: ScriptedGitRunner,
+    ):
         """A non-zero mark command is best-effort: advance_main continues to
         update-ref and returns 'advanced' even when the mark exits non-zero.
 
@@ -3264,15 +3121,8 @@ class TestWorkingTreeSync:
         )
         mark_ops = merge_result.git_ops
 
-        original_run = _run
-        recorded: list[list[str]] = []
-
-        async def recording_run(cmd, cwd=None):
-            recorded.append(list(cmd))
-            return await original_run(cmd, cwd=cwd)
-
-        with patch('orchestrator.git_ops._run', side_effect=recording_run):
-            result = await mark_ops.advance_main(merge_result.merge_commit)
+        git_runner.calls.clear()
+        result = await mark_ops.advance_main(merge_result.merge_commit)
         if merge_result.merge_worktree:
             await mark_ops.cleanup_merge_worktree(merge_result.merge_worktree)
 
@@ -3282,9 +3132,8 @@ class TestWorkingTreeSync:
         )
         # update-ref was still called despite the failed mark
         assert any(
-            c[:2] == ['git', 'update-ref'] and 'refs/heads/main' in c
-            for c in recorded
-        ), f'update-ref not called after failed mark; commands: {recorded}'
+            'refs/heads/main' in call.argv for call in git_runner.matching('git', 'update-ref')
+        ), f'update-ref not called after failed mark; commands: {git_runner.calls}'
 
     async def test_preexisting_user_stash_survives_advance(self, git_ops: GitOps):
         """A pre-existing human stash entry survives a full merge+advance untouched.
@@ -3425,7 +3274,9 @@ class TestWorkingTreeSync:
         _, main_after, _ = await _run(['git', 'rev-parse', 'main'], cwd=git_ops.project_root)
         assert main_before.strip() == main_after.strip()
 
-    async def test_stash_failed_captures_dirty_tracked_files(self, merged: Merged):
+    async def test_stash_failed_captures_dirty_tracked_files(
+        self, merged: Merged, git_runner: ScriptedGitRunner,
+    ):
         """When park fails (MergeParkError from a sabotaged `git stash create`),
         advance_main returns 'stash_failed' AND records the dirty TRACKED
         file(s) on the git_ops._last_stash_dirty_files side channel — so
@@ -3439,17 +3290,8 @@ class TestWorkingTreeSync:
         # Dirty a TRACKED file so the park attempt is armed.
         (git_ops.project_root / 'README.md').write_text('# dirty tracked edit\n')
 
-        from unittest.mock import patch
-
-        original_run = _run
-
-        async def mock_run(cmd, cwd=None):
-            if cmd[:3] == ['git', 'stash', 'create']:
-                return (1, '', 'fatal: cannot stash changes')
-            return await original_run(cmd, cwd=cwd)
-
-        with patch('orchestrator.git_ops._run', side_effect=mock_run):
-            result = await git_ops.advance_main(merge_result.merge_commit)
+        git_runner.fail('git', 'stash', 'create', returncode=1, stderr='fatal: cannot stash')
+        result = await git_ops.advance_main(merge_result.merge_commit)
 
         await git_ops.cleanup_merge_worktree(merge_result.merge_worktree)
 
@@ -3850,7 +3692,7 @@ class TestMergeParkRef:
         assert stash_list.strip() == ''
 
     async def test_park_wip_update_ref_race_raises_contention(
-        self, git_ops: GitOps,
+        self, git_ops: GitOps, git_runner: ScriptedGitRunner,
     ):
         """The atomic create-only update-ref backstop raises when it loses a race.
 
@@ -3864,24 +3706,14 @@ class TestMergeParkRef:
         """
         (git_ops.project_root / 'README.md').write_text('# WIP racing update-ref\n')
 
-        original_run = _run
-
-        async def mock_run(cmd, cwd=None):
-            if cmd[:5] == ['git', 'rev-parse', '--verify', '--quiet', MERGE_PARK_REF]:
-                return (1, '', '')
-            if (
-                cmd[:2] == ['git', 'update-ref']
-                and len(cmd) == 5
-                and cmd[2] == MERGE_PARK_REF
-                and cmd[4] == '0' * 40
-            ):
-                return (128, '', "fatal: cannot lock ref 'refs/dark-factory/merge-park'")
-            return await original_run(cmd, cwd=cwd)
-
-        with (
-            patch('orchestrator.git_ops._run', side_effect=mock_run),
-            pytest.raises(MergeParkContentionError, match='appeared concurrently'),
-        ):
+        git_runner.fail(
+            'git', 'rev-parse', '--verify', '--quiet', MERGE_PARK_REF, returncode=1, stderr='',
+        )
+        git_runner.fail(
+            'git', 'update-ref', MERGE_PARK_REF, '*', '0' * 40,
+            stderr="fatal: cannot lock ref 'refs/dark-factory/merge-park'",
+        )
+        with pytest.raises(MergeParkContentionError, match='appeared concurrently'):
             await git_ops._park_wip_on_private_ref('lbl')
 
         # The failed create-only update-ref must not leave a ref behind.
@@ -4038,7 +3870,7 @@ class TestAssertNoConflictMarkers:
         sha = sha.strip()
 
         with pytest.raises(RuntimeError) as excinfo:
-            await _assert_no_conflict_markers(sha, git_repo, 'test')
+            await _assert_no_conflict_markers(_run, sha, git_repo, 'test')
 
         msg = str(excinfo.value)
         assert conflicted_path in msg
@@ -4061,7 +3893,7 @@ class TestAssertNoConflictMarkers:
         _, sha, _ = await _run(['git', 'rev-parse', 'HEAD'], cwd=git_repo)
         sha = sha.strip()
 
-        await _assert_no_conflict_markers(sha, git_repo, 'test')  # must not raise
+        await _assert_no_conflict_markers(_run, sha, git_repo, 'test')  # must not raise
 
     async def test_does_not_raise_on_bare_equals_separator(self, git_repo: Path):
         """A bare column-0 '=======' line (e.g. a reStructuredText/Markdown
@@ -4075,7 +3907,7 @@ class TestAssertNoConflictMarkers:
         _, sha, _ = await _run(['git', 'rev-parse', 'HEAD'], cwd=git_repo)
         sha = sha.strip()
 
-        await _assert_no_conflict_markers(sha, git_repo, 'test')  # must not raise
+        await _assert_no_conflict_markers(_run, sha, git_repo, 'test')  # must not raise
 
     async def test_does_not_raise_on_indented_marker_like_text(self, git_repo: Path):
         """Marker-like text that is NOT anchored at column 0 (e.g. a string
@@ -4090,7 +3922,7 @@ class TestAssertNoConflictMarkers:
         _, sha, _ = await _run(['git', 'rev-parse', 'HEAD'], cwd=git_repo)
         sha = sha.strip()
 
-        await _assert_no_conflict_markers(sha, git_repo, 'test')  # must not raise
+        await _assert_no_conflict_markers(_run, sha, git_repo, 'test')  # must not raise
 
 
 @pytest.mark.asyncio
@@ -5747,7 +5579,7 @@ class TestCommitEffectSurvival:
         assert probe.aggregate_survival == 0.0
 
     async def test_clean_paths_are_costed_in_one_batched_read(
-        self, git_ops: GitOps, git_repo: Path,
+        self, git_ops: GitOps, git_repo: Path, git_runner: ScriptedGitRunner,
     ) -> None:
         """Paths that did NOT diverge are read in ONE batch, not ~5 subprocesses
         each.
@@ -5766,9 +5598,9 @@ class TestCommitEffectSurvival:
         files = {f'pkg/mod_{i:02d}.py': _numbered(f'body{i}', 30) for i in range(12)}
         merge_sha = await _land_branch(git_repo, '9103', files)
 
-        with _git_command_spy() as recorded:
-            probe = await git_ops.describe_commit_effect_in_main(merge_sha)
-            cold = list(recorded)
+        git_runner.calls.clear()
+        probe = await git_ops.describe_commit_effect_in_main(merge_sha)
+        cold = [call.argv for call in git_runner.calls]
 
         assert probe.present is True
         assert probe.added_lines_total == 12 * 30
@@ -6122,23 +5954,6 @@ class TestCommitEffectSurvivalVacuousCases:
         assert probe.vacuous_paths == ('obsolete.py',)
 
 
-@contextlib.contextmanager
-def _git_command_spy():
-    """Record every git command GitOps issues, delegating to the real ``_run``.
-
-    Counting invocations through the module's ``_run`` seam is the only
-    non-flaky way to assert a memo actually elided work: timing a subprocess
-    round-trip on a loaded CI box measures the box, not the cache.
-    """
-    original_run = _run
-    recorded: list[list[str]] = []
-
-    async def recording_run(cmd, cwd=None, **kwargs):
-        recorded.append(list(cmd))
-        return await original_run(cmd, cwd=cwd, **kwargs)
-
-    with patch('orchestrator.git_ops._run', side_effect=recording_run):
-        yield recorded
 
 
 @pytest.mark.asyncio
@@ -6166,7 +5981,7 @@ class TestCommitEffectProbeMemo:
     """
 
     async def test_repeat_probe_at_same_main_head_issues_git_work_once(
-        self, scene_ops: SceneOps,
+        self, scene_ops: SceneOps, git_runner: ScriptedGitRunner,
     ) -> None:
         """(a) Two consecutive probes for the same commit at the same main
         HEAD return EQUAL probes, and the second issues no git work beyond the
@@ -6175,24 +5990,24 @@ class TestCommitEffectProbeMemo:
         git_ops, landed = scene_ops(LANDED_MOD_SCENE)
         merge_sha = landed.sha
 
-        with _git_command_spy() as recorded:
-            first = await git_ops.describe_commit_effect_in_main(merge_sha)
-            cold_cost = len(recorded)
-            recorded.clear()
-            second = await git_ops.describe_commit_effect_in_main(merge_sha)
-            warm = list(recorded)
+        git_runner.calls.clear()
+        first = await git_ops.describe_commit_effect_in_main(merge_sha)
+        cold_cost = len(git_runner.calls)
+        git_runner.calls.clear()
+        second = await git_ops.describe_commit_effect_in_main(merge_sha)
+        warm = [call.argv for call in git_runner.calls]
 
         assert first.present is True
         assert second == first, 'a warm hit must return the same verdict and facts'
         assert cold_cost > 1, (
             f'sanity: the cold probe must actually do git work, saw {cold_cost}'
         )
-        assert warm == [['git', 'rev-parse', 'main']], (
+        assert warm == [('git', 'rev-parse', 'main')], (
             f'a warm hit must cost exactly the HEAD resolution, saw {warm}'
         )
 
     async def test_main_head_advance_invalidates_and_can_flip_the_verdict(
-        self, scene_ops: SceneOps,
+        self, scene_ops: SceneOps, git_runner: ScriptedGitRunner,
     ) -> None:
         """(b) THE correctness core: the memo must not survive the HEAD
         movement that changes the answer.
@@ -6213,12 +6028,12 @@ class TestCommitEffectProbeMemo:
         (git_repo / 'mod.py').write_text(_numbered('base', 40))
         await _commit_all(git_repo, 'revert the deliverable on main')
 
-        with _git_command_spy() as recorded:
-            after = await git_ops.describe_commit_effect_in_main(merge_sha)
-            recompute_cost = len(recorded)
-            recorded.clear()
-            again = await git_ops.describe_commit_effect_in_main(merge_sha)
-            warm = list(recorded)
+        git_runner.calls.clear()
+        after = await git_ops.describe_commit_effect_in_main(merge_sha)
+        recompute_cost = len(git_runner.calls)
+        git_runner.calls.clear()
+        again = await git_ops.describe_commit_effect_in_main(merge_sha)
+        warm = [call.argv for call in git_runner.calls]
 
         assert after.present is False, 'the advance must be seen, not memoized away'
         assert after.failure == 'effect_not_survived'
@@ -6226,7 +6041,7 @@ class TestCommitEffectProbeMemo:
             f'a new HEAD must force real recomputation, saw {recompute_cost} commands'
         )
         assert again == after, 'the recomputed verdict is itself memoized'
-        assert warm == [['git', 'rev-parse', 'main']]
+        assert warm == [('git', 'rev-parse', 'main')]
 
     async def test_memo_drops_entries_keyed_on_a_superseded_main_head(
         self, scene_ops: SceneOps,
@@ -6288,7 +6103,7 @@ class TestCommitEffectProbeMemo:
         assert (await git_ops.describe_commit_effect_in_main(lost_sha)).present is False
 
     async def test_bool_wrapper_shares_the_memo_with_the_probe(
-        self, scene_ops: SceneOps,
+        self, scene_ops: SceneOps, git_runner: ScriptedGitRunner,
     ) -> None:
         """(d) The decision call (the bool) and the reject-path enrichment
         call (the probe) together cost ONE computation.
@@ -6300,19 +6115,19 @@ class TestCommitEffectProbeMemo:
         git_ops, landed = scene_ops(LANDED_MOD_SCENE)
         merge_sha = landed.sha
 
-        with _git_command_spy() as recorded:
-            probe = await git_ops.describe_commit_effect_in_main(merge_sha)
-            recorded.clear()
-            present = await git_ops.commit_effect_present_in_main(merge_sha)
-            after_probe = list(recorded)
+        git_runner.calls.clear()
+        probe = await git_ops.describe_commit_effect_in_main(merge_sha)
+        git_runner.calls.clear()
+        present = await git_ops.commit_effect_present_in_main(merge_sha)
+        after_probe = [call.argv for call in git_runner.calls]
 
         assert present is probe.present
-        assert after_probe == [['git', 'rev-parse', 'main']], (
+        assert after_probe == [('git', 'rev-parse', 'main')], (
             f'the bool must reuse the probe memo, saw {after_probe}'
         )
 
     async def test_probe_reuses_a_memo_warmed_by_the_bool_wrapper(
-        self, scene_ops: SceneOps,
+        self, scene_ops: SceneOps, git_runner: ScriptedGitRunner,
     ) -> None:
         """(d), other order: the bool warms the same memo the probe reads, so
         the enrichment call after a False decision is free too — which is the
@@ -6324,22 +6139,22 @@ class TestCommitEffectProbeMemo:
         (git_repo / 'mod.py').write_text(_numbered('base', 40))
         await _commit_all(git_repo, 'revert the deliverable on main')
 
-        with _git_command_spy() as recorded:
-            present = await git_ops.commit_effect_present_in_main(merge_sha)
-            recorded.clear()
-            probe = await git_ops.describe_commit_effect_in_main(merge_sha)
-            after_bool = list(recorded)
+        git_runner.calls.clear()
+        present = await git_ops.commit_effect_present_in_main(merge_sha)
+        git_runner.calls.clear()
+        probe = await git_ops.describe_commit_effect_in_main(merge_sha)
+        after_bool = [call.argv for call in git_runner.calls]
 
         assert present is False
         assert probe.present is False
         assert probe.failure == 'effect_not_survived'
-        assert after_bool == [['git', 'rev-parse', 'main']], (
+        assert after_bool == [('git', 'rev-parse', 'main')], (
             f'the enrichment probe must reuse the bool\'s computation, '
             f'saw {after_bool}'
         )
 
     async def test_memo_is_per_instance_and_does_not_leak_across_gitops(
-        self, scene_ops: SceneOps, git_config: GitConfig,
+        self, scene_ops: SceneOps, git_config: GitConfig, git_runner: ScriptedGitRunner,
     ) -> None:
         """(e) The memo lives on the instance, not in a module global.
 
@@ -6352,20 +6167,20 @@ class TestCommitEffectProbeMemo:
         git_repo = git_ops.project_root
 
         warmed = await git_ops.describe_commit_effect_in_main(merge_sha)
-        other = GitOps(git_config, git_repo)
+        other = GitOps(git_config, git_repo, runner=git_runner)
         assert other._effect_probe_memo == {}, 'a fresh instance starts cold'
 
-        with _git_command_spy() as recorded:
-            fresh = await other.describe_commit_effect_in_main(merge_sha)
+        git_runner.calls.clear()
+        fresh = await other.describe_commit_effect_in_main(merge_sha)
 
         assert fresh == warmed
-        assert len(recorded) > 1, (
+        assert len(git_runner.calls) > 1, (
             f'a second instance must recompute, not read a module global; '
-            f'saw {len(recorded)} commands'
+            f'saw {len(git_runner.calls)} commands'
         )
 
     async def test_transient_git_failures_are_never_memoized(
-        self, scene_ops: SceneOps,
+        self, scene_ops: SceneOps, git_runner: ScriptedGitRunner,
     ) -> None:
         """A subprocess failure is NOT a repository fact and must not be
         pinned for the life of the current HEAD.
@@ -6378,15 +6193,9 @@ class TestCommitEffectProbeMemo:
         """
         git_ops, landed = scene_ops(LANDED_MOD_SCENE)
         merge_sha = landed.sha
-        original_run = _run
 
-        async def flaky_run(cmd, cwd=None, **kwargs):
-            if cmd[:2] == ['git', 'merge-base']:
-                return 128, '', 'fatal: simulated transient git failure'
-            return await original_run(cmd, cwd=cwd, **kwargs)
-
-        with patch('orchestrator.git_ops._run', side_effect=flaky_run):
-            failed = await git_ops.describe_commit_effect_in_main(merge_sha)
+        git_runner.fail('git', 'merge-base', stderr='fatal: simulated transient git failure')
+        failed = await git_ops.describe_commit_effect_in_main(merge_sha)
 
         assert failed.present is False
         assert failed.failure == 'merge_base_unresolved'
@@ -6394,6 +6203,7 @@ class TestCommitEffectProbeMemo:
             'a transient git failure must not be cached'
         )
 
+        git_runner.disarm()
         recovered = await git_ops.describe_commit_effect_in_main(merge_sha)
         assert recovered.present is True, (
             'the next tick must re-measure, not replay the cached failure'
@@ -6843,245 +6653,6 @@ class TestMergeSubjectContract:
         # find_merge_marker must locate the same commit
         marker_sha = await git_ops.find_merge_marker(full_branch)
         assert marker_sha == result.merge_commit
-
-
-@pytest.mark.asyncio
-class TestRunWorktreeMissing:
-    """``_run`` raises typed :class:`WorktreeMissing` for deleted cwd.
-
-    Distinguishes a deleted task worktree (recoverable race) from a
-    PATH-missing binary (real bug).
-    """
-
-    async def test_deleted_cwd_raises_worktree_missing(self, tmp_path: Path) -> None:
-        missing = tmp_path / 'gone'
-        # Path does not exist — pre-flight should classify it.
-        with pytest.raises(WorktreeMissing) as exc:
-            await _run(['git', 'status'], cwd=missing)
-        assert exc.value.path == missing
-        assert isinstance(exc.value, FileNotFoundError)
-
-    async def test_missing_binary_raises_plain_filenotfound(
-        self, tmp_path: Path
-    ) -> None:
-        # cwd exists, but the binary does not — must be plain FileNotFoundError,
-        # not WorktreeMissing.
-        with pytest.raises(FileNotFoundError) as exc:
-            await _run(['definitely-not-a-real-binary-xyz'], cwd=tmp_path)
-        assert not isinstance(exc.value, WorktreeMissing)
-
-    async def test_no_cwd_does_not_classify(self) -> None:
-        # cwd=None — pre-flight is skipped; missing binary surfaces as plain.
-        with pytest.raises(FileNotFoundError) as exc:
-            await _run(['definitely-not-a-real-binary-xyz'])
-        assert not isinstance(exc.value, WorktreeMissing)
-
-
-async def _wait_for_child_pid(
-    pid_file: Path, *, timeout: float = 30.0, interval: float = 0.1,
-) -> int:
-    """Poll for *pid_file* to appear and return its pid.
-
-    The child writes its pid to a sibling ``<path>.tmp`` file and
-    ``os.replace()``s it into place, so the *moment* ``pid_file.exists()``
-    the file is guaranteed to hold complete, parseable content — no window
-    where the parent can observe a just-created-but-empty file (the old
-    ``open(path, 'w').write(...)`` pattern raced ``open``'s truncate against
-    the buffered ``write``) nor a torn/partial read of an in-progress write
-    (task 3851). Mirrors the monotonic-deadline + ``timeout``/``interval``
-    convention used by ``wait_for_pgid_file`` in
-    test_laptop_warm_verify_boundary.py.
-
-    After task 4109, this poll is the sole remaining startup-timing bound in
-    ``TestRunCancellationReapsChild``. ``timeout`` here is a diagnostic
-    CEILING, not a deadline that must be beaten: the loop returns the
-    instant ``pid_file`` exists, so the value is paid only when the child
-    genuinely never starts. It is kept well under the 60s
-    ``timeout``/``timeout_method = "thread"`` cap configured in
-    ``orchestrator/pyproject.toml``, so a genuine never-started child surfaces
-    as this function's own ``pytest.fail`` message below, not a generic
-    thread-method kill. Contrast ``_assert_child_reaped``'s 5.0s, which is
-    deliberately left unwidened — that is an ASSERTION window (prompt
-    reaping is the property under test), not an arrange wait.
-    """
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        if pid_file.exists():
-            with contextlib.suppress(ValueError):
-                return int(pid_file.read_text().strip())
-        await asyncio.sleep(interval)
-    pytest.fail(
-        f'child never wrote its pid to {pid_file} within {timeout}s (it may '
-        'never have started, or was killed before it could flush the pid '
-        'write)'
-    )
-
-
-async def _assert_child_reaped(
-    child_pid: int, *, timeout: float = 5.0, interval: float = 0.1,
-) -> None:
-    """Poll until *child_pid* is gone; fail if it outlives *timeout*."""
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        try:
-            os.kill(child_pid, 0)
-        except ProcessLookupError:
-            return
-        await asyncio.sleep(interval)
-    pytest.fail(f'child pid {child_pid} was not reaped after cancellation')
-
-
-# Cancellation timeout for the wait_for-shaped caller in
-# TestRunCancellationReapsChild. NOT a tuned threshold: the child sleeps 60s
-# AFTER publishing its pid, and _start_hung_child does not return until that
-# pid is on disk, so this value only has to be SHORTER than 60s (a ~1200x
-# margin). It fails safe — a slower box makes the timeout MORE likely to
-# fire, never less. Contrast the single 5.0s deadline this replaced, which
-# had to do both jobs at once and was tuned down to 0/40 misses on one box
-# rather than eliminated (task 4109).
-#
-# A cancel landing while _run is still inside create_subprocess_exec's
-# post-fork setup is closed structurally (task 6346):
-# shared/src/shared/git_async.py::_spawn_session_leader shields the spawn and
-# kills what it forked.
-_CANCEL_TIMEOUT = 0.05
-
-
-async def _start_hung_child(
-    pid_file: Path, *, startup_delay: float = 0.0,
-) -> tuple[asyncio.Task[tuple[int, str, str]], int]:
-    """Spawn a child that publishes its pid then sleeps, and confirm it started.
-
-    The single spawn-and-confirm arrange path shared by both tests in
-    ``TestRunCancellationReapsChild``. Returns only once the child has
-    PUBLISHED its pid, so the caller's cancellation is guaranteed to hit a
-    live child and no caller-side timeout has to cover interpreter startup
-    (task 4109). ``startup_delay`` exists so the contract guard can inject a
-    startup slower than any caller timeout.
-    """
-    script = (
-        'import os, time\n'
-        f'time.sleep({startup_delay!r})\n'
-        f"tmp = {str(pid_file)!r} + '.tmp'\n"
-        "open(tmp, 'w').write(str(os.getpid()))\n"
-        # Atomic tmp-write + rename — see _wait_for_child_pid (task 3851).
-        f"os.replace(tmp, {str(pid_file)!r})\n"
-        'time.sleep(60)\n'
-    )
-    task = asyncio.ensure_future(_run(['python3', '-c', script]))
-    try:
-        child_pid = await _wait_for_child_pid(pid_file)
-    except BaseException:
-        # Drive the cancellation to completion rather than just scheduling
-        # it: _wait_for_child_pid's pytest.fail() raises a BaseException, and
-        # if we returned immediately after task.cancel() the event loop would
-        # never get a turn to run _run's own except BaseException: proc.kill()
-        # + await proc.wait() cleanup. Without this await, a genuine
-        # never-started-child diagnostic would itself leak the orphan
-        # sleeping child this test class exists to catch (task 4109).
-        task.cancel()
-        with contextlib.suppress(BaseException):
-            await task
-        raise
-    return task, child_pid
-
-
-@pytest.mark.asyncio
-class TestHungChildHelperContract:
-    """Contract for the ``_start_hung_child`` arrange helper.
-
-    Pins that the helper's arrange phase is deadline-independent: it waits
-    for the observable fact of the child's pid landing on disk, however long
-    interpreter startup takes, rather than racing a fixed clock (task 4109).
-    """
-
-    async def test_returns_only_after_pid_published_and_alive(
-        self, tmp_path: Path
-    ) -> None:
-        pid_file = tmp_path / 'child.pid'
-        # 4x _CANCEL_TIMEOUT (0.05s) — the discriminating leg. A helper that
-        # folded the spawn into any sub-second fixed deadline, or that
-        # returned before the pid was published, fails the assertions below
-        # here. This is the slow-interpreter-startup condition the old fixed
-        # 5.0s deadline could only cover probabilistically, applied
-        # deterministically instead of hoped for.
-        task, child_pid = await _start_hung_child(pid_file, startup_delay=0.2)
-
-        try:
-            assert pid_file.read_text().strip() == str(child_pid), (
-                f'pid_file contents {pid_file.read_text().strip()!r} do not '
-                f'match the pid the helper returned ({child_pid!r}) — the '
-                'returned pid must be the one the child actually published, '
-                'not a guess'
-            )
-
-            try:
-                os.kill(child_pid, 0)
-            except ProcessLookupError:
-                pytest.fail(
-                    f'child pid {child_pid} is not alive immediately after '
-                    '_start_hung_child returned — any cancellation the '
-                    'caller drives next would race a child that may already '
-                    'be gone'
-                )
-
-            assert not task.done(), (
-                'task is already done right after _start_hung_child '
-                'returned — the _run future must still be pending inside '
-                'await proc.communicate() so cancelling it exercises the '
-                'kill+reap path under test rather than an already-completed '
-                'no-op'
-            )
-        finally:
-            task.cancel()
-            with pytest.raises(asyncio.CancelledError):
-                await task
-            await _assert_child_reaped(child_pid)
-
-
-@pytest.mark.asyncio
-class TestRunCancellationReapsChild:
-    """``_run`` kills+reaps the spawned child on cancellation (task 2608).
-
-    Regression coverage for the orphan-process leak: a caller wrapping
-    ``_run`` in ``asyncio.wait_for(..., timeout=...)`` (as
-    delivered_checks.py's ``_run_script_check`` does for script-kind
-    delivered checks) cancels the ``await proc.communicate()`` inside
-    ``_run`` on timeout. Before the fix, the spawned child kept running as
-    an orphan with its stdout/stderr pipes open, leaking a process + FDs on
-    every scheduler sweep for a persistently-hung script.
-
-    Both tests below arrange through ``_start_hung_child``, which returns
-    only once the child has published its pid, so neither cancellation path
-    depends on interpreter-startup timing (task 4109).
-    """
-
-    async def test_timeout_kills_and_reaps_hung_child(self, tmp_path: Path) -> None:
-        pid_file = tmp_path / 'child.pid'
-        task, child_pid = await _start_hung_child(pid_file)
-
-        # The wait_for-shaped caller this test exists to model
-        # (delivered_checks._run_script_check) — but driven against an
-        # ALREADY-STARTED future. The child is confirmed alive before the clock
-        # starts, so _CANCEL_TIMEOUT does not have to cover interpreter startup;
-        # it only has to be shorter than the child's 60s sleep. That removed a
-        # fixed 5.0s from every run and the load-sensitive miss with it (task 4109).
-        with pytest.raises(asyncio.TimeoutError):
-            await asyncio.wait_for(task, timeout=_CANCEL_TIMEOUT)
-
-        # The cancelled _run must have killed + reaped the child — no zombie,
-        # no orphan still sleeping.
-        await _assert_child_reaped(child_pid)
-
-    async def test_cancelled_error_kills_and_reaps_child(self, tmp_path: Path) -> None:
-        pid_file = tmp_path / 'child.pid'
-        task, child_pid = await _start_hung_child(pid_file)
-
-        task.cancel()
-        with pytest.raises(asyncio.CancelledError):
-            await task
-
-        await _assert_child_reaped(child_pid)
 
 
 def _write_stored_title(worktree: Path, title: str) -> None:
@@ -9565,24 +9136,19 @@ class TestGetNewSideChangedLineRanges:
     """
 
     async def test_invokes_correct_git_command_in_worktree(
-        self, git_config, git_repo,
+        self, git_config, git_repo, git_runner: ScriptedGitRunner,
     ):
         """git diff {from_sha}..HEAD --unified=0 --no-color, cwd=worktree."""
-        ops = GitOps(git_config, git_repo)
+        ops = GitOps(git_config, git_repo, runner=git_runner)
         worktree = git_repo / 'wt'
+        worktree.mkdir()
         from_sha = 'abc123'
 
-        captured: list[tuple[list[str], object]] = []
+        git_runner.answer('git', 'diff', reply=GitResult(0, CANNED_DIFF_TWO_FILES, ''))
+        await ops.get_new_side_changed_line_ranges(worktree, from_sha)
 
-        async def mock_run(cmd, cwd=None):
-            captured.append((cmd, cwd))
-            return (0, CANNED_DIFF_TWO_FILES, '')
-
-        with patch('orchestrator.git_ops._run', side_effect=mock_run):
-            await ops.get_new_side_changed_line_ranges(worktree, from_sha)
-
-        assert len(captured) == 1
-        cmd, cwd = captured[0]
+        [call] = git_runner.calls
+        cmd, cwd = call.argv, call.cwd
         assert 'git' in cmd
         assert 'diff' in cmd
         assert f'{from_sha}..HEAD' in cmd
@@ -9590,33 +9156,33 @@ class TestGetNewSideChangedLineRanges:
         assert '--no-color' in cmd
         assert cwd == worktree
 
-    async def test_returns_new_side_parsed_ranges(self, git_config, git_repo):
+    async def test_returns_new_side_parsed_ranges(
+        self, git_config, git_repo, git_runner: ScriptedGitRunner,
+    ):
         """Returns exactly parse_diff_added_line_ranges(<canned diff>)."""
         from orchestrator.git_ops import parse_diff_added_line_ranges
-        ops = GitOps(git_config, git_repo)
+        ops = GitOps(git_config, git_repo, runner=git_runner)
         worktree = git_repo / 'wt'
+        worktree.mkdir()
 
-        async def mock_run(cmd, cwd=None):
-            return (0, CANNED_DIFF_TWO_FILES, '')
-
-        with patch('orchestrator.git_ops._run', side_effect=mock_run):
-            result = await ops.get_new_side_changed_line_ranges(
-                worktree, 'base-sha',
-            )
+        git_runner.answer('git', 'diff', reply=GitResult(0, CANNED_DIFF_TWO_FILES, ''))
+        result = await ops.get_new_side_changed_line_ranges(
+            worktree, 'base-sha',
+        )
 
         assert result == parse_diff_added_line_ranges(CANNED_DIFF_TWO_FILES)
 
-    async def test_empty_diff_returns_empty_dict(self, git_config, git_repo):
-        ops = GitOps(git_config, git_repo)
+    async def test_empty_diff_returns_empty_dict(
+        self, git_config, git_repo, git_runner: ScriptedGitRunner,
+    ):
+        ops = GitOps(git_config, git_repo, runner=git_runner)
         worktree = git_repo / 'wt'
+        worktree.mkdir()
 
-        async def mock_run(cmd, cwd=None):
-            return (0, '', '')
-
-        with patch('orchestrator.git_ops._run', side_effect=mock_run):
-            result = await ops.get_new_side_changed_line_ranges(
-                worktree, 'base-sha',
-            )
+        git_runner.answer('git', 'diff', reply=GitResult(0, '', ''))
+        result = await ops.get_new_side_changed_line_ranges(
+            worktree, 'base-sha',
+        )
 
         assert result == {}
 
@@ -9946,7 +9512,9 @@ class TestRecoverRedMain:
         """This class's repo is the red-main scene, on main."""
         return red_main.root
 
-    async def test_recover_mark_before_update_ref(self, git_repo: Path, red_main: SceneCopy[RedMainFacts]):
+    async def test_recover_mark_before_update_ref(
+        self, git_repo: Path, red_main: SceneCopy[RedMainFacts], git_runner: ScriptedGitRunner,
+    ):
         """main_gate_mark_command fires immediately before the CAS update-ref call."""
         mark_cmd = 'echo recover-mark-test'
         ops = GitOps(
@@ -9957,30 +9525,24 @@ class TestRecoverRedMain:
                 main_gate_mark_command=mark_cmd,
             ),
             git_repo,
+            runner=git_runner,
         )
         target_sha, expected_main = red_main.facts.target_sha, red_main.facts.expected_main
 
-        original_run = _run
-        recorded: list[tuple[list[str], object]] = []
-
-        async def recording_run(cmd, cwd=None):
-            recorded.append((list(cmd), cwd))
-            return await original_run(cmd, cwd=cwd)
-
-        with patch('orchestrator.git_ops._run', side_effect=recording_run):
-            result = await ops.recover_red_main(target_sha, expected_main)
+        result = await ops.recover_red_main(target_sha, expected_main)
+        recorded = git_runner.calls
 
         assert result == 'rewound', f'Expected rewound, got {result!r}'
 
         mark_indices = [
-            i for i, (cmd, _) in enumerate(recorded)
-            if cmd == ['sh', '-c', mark_cmd]
+            i for i, call in enumerate(recorded)
+            if call.argv == ('sh', '-c', mark_cmd)
         ]
         update_ref_indices = [
-            i for i, (cmd, _) in enumerate(recorded)
-            if cmd[:2] == ['git', 'update-ref'] and 'refs/heads/main' in cmd
+            i for i, call in enumerate(recorded)
+            if call.argv[:2] == ('git', 'update-ref') and 'refs/heads/main' in call.argv
         ]
-        assert len(mark_indices) >= 1, f'No mark call; commands: {[c for c, _ in recorded]}'
+        assert len(mark_indices) >= 1, f'No mark call; commands: {recorded}'
         assert len(update_ref_indices) >= 1, 'No update-ref call recorded'
 
         mark_idx = mark_indices[-1]
@@ -9989,14 +9551,14 @@ class TestRecoverRedMain:
         assert mark_idx == update_ref_idx - 1, (
             f'mark must be IMMEDIATELY before update-ref; '
             f'mark_idx={mark_idx}, update_ref_idx={update_ref_idx}, '
-            f'intervening: {[c for c, _ in recorded[mark_idx + 1:update_ref_idx]]}'
+            f'intervening: {recorded[mark_idx + 1:update_ref_idx]}'
         )
-        assert recorded[mark_idx][1] == ops.project_root, (
-            f'mark must run with cwd=project_root; got {recorded[mark_idx][1]}'
+        assert recorded[mark_idx].cwd == ops.project_root, (
+            f'mark must run with cwd=project_root; got {recorded[mark_idx].cwd}'
         )
 
         # CAS: update-ref must include expected_main as old-value
-        update_ref_cmd = recorded[update_ref_idx][0]
+        update_ref_cmd = recorded[update_ref_idx].argv
         assert target_sha in update_ref_cmd, (
             f'target_sha not in update-ref args: {update_ref_cmd}'
         )
@@ -10004,33 +9566,31 @@ class TestRecoverRedMain:
             f'expected_main (CAS old-value) not in update-ref args: {update_ref_cmd}'
         )
 
-    async def test_recover_no_mark_when_unset(self, git_repo: Path, red_main: SceneCopy[RedMainFacts]):
+    async def test_recover_no_mark_when_unset(
+        self, git_repo: Path, red_main: SceneCopy[RedMainFacts], git_runner: ScriptedGitRunner,
+    ):
         """With default GitConfig (main_gate_mark_command=None), no sh -c call is recorded."""
         ops = GitOps(
             GitConfig(main_branch='main', branch_prefix='task/', push_after_advance=False),
             git_repo,
+            runner=git_runner,
         )
         target_sha, expected_main = red_main.facts.target_sha, red_main.facts.expected_main
 
-        original_run = _run
-        recorded: list[list[str]] = []
-
-        async def recording_run(cmd, cwd=None):
-            recorded.append(list(cmd))
-            return await original_run(cmd, cwd=cwd)
-
-        with patch('orchestrator.git_ops._run', side_effect=recording_run):
-            result = await ops.recover_red_main(target_sha, expected_main)
+        result = await ops.recover_red_main(target_sha, expected_main)
+        recorded = [call.argv for call in git_runner.calls]
 
         assert result == 'rewound', f'Expected rewound, got {result!r}'
-        assert not any(c[:2] == ['sh', '-c'] for c in recorded), (
+        assert not any(c[:2] == ('sh', '-c') for c in recorded), (
             f'Unexpected sh -c call with feature off; recorded: {recorded}'
         )
 
-    async def test_recover_unmarks_on_cas_failure(self, git_repo: Path, red_main: SceneCopy[RedMainFacts]):
+    async def test_recover_unmarks_on_cas_failure(
+        self, git_repo: Path, red_main: SceneCopy[RedMainFacts], git_runner: ScriptedGitRunner,
+    ):
         """main_gate_unmark_command fires after a failed update-ref, clearing the sentinel.
 
-        Setup: GitOps with both mark and unmark set; patch _run to fail on
+        Setup: GitOps with both mark and unmark set; the runner fails
         update-ref only; assert result=='cas_failed', mark before update-ref,
         unmark after update-ref.  Mirrors advance_main's unmark-on-CAS-failure
         test (TestWorkingTreeSync.test_advance_main_unmarks_on_cas_failure).
@@ -10046,30 +9606,24 @@ class TestRecoverRedMain:
                 main_gate_unmark_command=unmark_cmd,
             ),
             git_repo,
+            runner=git_runner,
         )
         target_sha, expected_main = red_main.facts.target_sha, red_main.facts.expected_main
 
-        original_run = _run
-        recorded: list[tuple[list[str], object]] = []
-
-        async def recording_run(cmd, cwd=None):
-            if cmd[:2] == ['git', 'update-ref']:
-                recorded.append((list(cmd), cwd))
-                return (1, '', 'CAS mismatch: refs/heads/main has been updated')
-            recorded.append((list(cmd), cwd))
-            return await original_run(cmd, cwd=cwd)
-
-        with patch('orchestrator.git_ops._run', side_effect=recording_run):
-            result = await ops.recover_red_main(target_sha, expected_main)
+        git_runner.fail(
+            'git', 'update-ref', returncode=1,
+            stderr='CAS mismatch: refs/heads/main has been updated',
+        )
+        result = await ops.recover_red_main(target_sha, expected_main)
 
         assert result == 'cas_failed', f'Expected cas_failed, got {result!r}'
 
-        commands = [cmd for cmd, _ in recorded]
-        mark_indices = [i for i, c in enumerate(commands) if c == ['sh', '-c', mark_cmd]]
-        unmark_indices = [i for i, c in enumerate(commands) if c == ['sh', '-c', unmark_cmd]]
+        commands = [call.argv for call in git_runner.calls]
+        mark_indices = [i for i, c in enumerate(commands) if c == ('sh', '-c', mark_cmd)]
+        unmark_indices = [i for i, c in enumerate(commands) if c == ('sh', '-c', unmark_cmd)]
         update_ref_indices = [
             i for i, c in enumerate(commands)
-            if c[:2] == ['git', 'update-ref'] and 'refs/heads/main' in c
+            if c[:2] == ('git', 'update-ref') and 'refs/heads/main' in c
         ]
 
         assert len(mark_indices) >= 1, f'No mark call; commands: {commands}'
@@ -10088,7 +9642,9 @@ class TestRecoverRedMain:
             f'commands: {commands}'
         )
 
-    async def test_recover_no_unmark_when_unmark_command_unset(self, git_repo: Path, red_main: SceneCopy[RedMainFacts]):
+    async def test_recover_no_unmark_when_unmark_command_unset(
+        self, git_repo: Path, red_main: SceneCopy[RedMainFacts], git_runner: ScriptedGitRunner,
+    ):
         """With main_gate_unmark_command=None, CAS failure returns 'cas_failed' without raising."""
         mark_cmd = 'echo recover-mark-only'
         ops = GitOps(
@@ -10100,30 +9656,22 @@ class TestRecoverRedMain:
                 # main_gate_unmark_command intentionally unset
             ),
             git_repo,
+            runner=git_runner,
         )
         target_sha, expected_main = red_main.facts.target_sha, red_main.facts.expected_main
 
-        original_run = _run
-        recorded: list[list[str]] = []
-
-        async def recording_run(cmd, cwd=None):
-            if cmd[:2] == ['git', 'update-ref']:
-                recorded.append(list(cmd))
-                return (1, '', 'CAS mismatch')
-            recorded.append(list(cmd))
-            return await original_run(cmd, cwd=cwd)
-
-        with patch('orchestrator.git_ops._run', side_effect=recording_run):
-            result = await ops.recover_red_main(target_sha, expected_main)
+        git_runner.fail('git', 'update-ref', returncode=1, stderr='CAS mismatch')
+        result = await ops.recover_red_main(target_sha, expected_main)
+        recorded = [call.argv for call in git_runner.calls]
 
         assert result == 'cas_failed', f'Expected cas_failed, got {result!r}'
         # No sh -c after the update-ref failure (no unmark command set)
         update_ref_idx = next(
             i for i, c in enumerate(recorded)
-            if c[:2] == ['git', 'update-ref'] and 'refs/heads/main' in c
+            if c[:2] == ('git', 'update-ref') and 'refs/heads/main' in c
         )
         post_cmds = recorded[update_ref_idx + 1:]
-        assert not any(c[:2] == ['sh', '-c'] for c in post_cmds), (
+        assert not any(c[:2] == ('sh', '-c') for c in post_cmds), (
             f'Unexpected sh -c after failed update-ref with unmark unset; post: {post_cmds}'
         )
 
@@ -10133,7 +9681,9 @@ class TestRecoverRedMain:
     # durable bypass must be engaged for exactly the CAS window and cleared on
     # every path.  These mirror the mark/unmark ordering tests above.
 
-    async def test_recover_bypass_engaged_before_update_ref(self, git_repo: Path, red_main: SceneCopy[RedMainFacts]):
+    async def test_recover_bypass_engaged_before_update_ref(
+        self, git_repo: Path, red_main: SceneCopy[RedMainFacts], git_runner: ScriptedGitRunner,
+    ):
         """main_gate_bypass_command fires IMMEDIATELY before the CAS update-ref (no mark)."""
         bypass_cmd = 'echo recover-bypass-engage'
         # A clear command is required alongside the bypass (GitConfig rejects
@@ -10149,30 +9699,24 @@ class TestRecoverRedMain:
                 main_gate_bypass_clear_command=clear_cmd,
             ),
             git_repo,
+            runner=git_runner,
         )
         target_sha, expected_main = red_main.facts.target_sha, red_main.facts.expected_main
 
-        original_run = _run
-        recorded: list[tuple[list[str], object]] = []
-
-        async def recording_run(cmd, cwd=None):
-            recorded.append((list(cmd), cwd))
-            return await original_run(cmd, cwd=cwd)
-
-        with patch('orchestrator.git_ops._run', side_effect=recording_run):
-            result = await ops.recover_red_main(target_sha, expected_main)
+        result = await ops.recover_red_main(target_sha, expected_main)
+        recorded = git_runner.calls
 
         assert result == 'rewound', f'Expected rewound, got {result!r}'
 
         bypass_indices = [
-            i for i, (cmd, _) in enumerate(recorded)
-            if cmd == ['sh', '-c', bypass_cmd]
+            i for i, call in enumerate(recorded)
+            if call.argv == ('sh', '-c', bypass_cmd)
         ]
         update_ref_indices = [
-            i for i, (cmd, _) in enumerate(recorded)
-            if cmd[:2] == ['git', 'update-ref'] and 'refs/heads/main' in cmd
+            i for i, call in enumerate(recorded)
+            if call.argv[:2] == ('git', 'update-ref') and 'refs/heads/main' in call.argv
         ]
-        assert len(bypass_indices) >= 1, f'No bypass call; commands: {[c for c, _ in recorded]}'
+        assert len(bypass_indices) >= 1, f'No bypass call; commands: {recorded}'
         assert len(update_ref_indices) >= 1, 'No update-ref call recorded'
 
         bypass_idx = bypass_indices[-1]
@@ -10181,14 +9725,14 @@ class TestRecoverRedMain:
         assert bypass_idx == update_ref_idx - 1, (
             f'bypass must be IMMEDIATELY before update-ref; '
             f'bypass_idx={bypass_idx}, update_ref_idx={update_ref_idx}, '
-            f'intervening: {[c for c, _ in recorded[bypass_idx + 1:update_ref_idx]]}'
+            f'intervening: {recorded[bypass_idx + 1:update_ref_idx]}'
         )
-        assert recorded[bypass_idx][1] == ops.project_root, (
-            f'bypass must run with cwd=project_root; got {recorded[bypass_idx][1]}'
+        assert recorded[bypass_idx].cwd == ops.project_root, (
+            f'bypass must run with cwd=project_root; got {recorded[bypass_idx].cwd}'
         )
 
         # CAS: update-ref must include both target_sha (new) and expected_main (old)
-        update_ref_cmd = recorded[update_ref_idx][0]
+        update_ref_cmd = recorded[update_ref_idx].argv
         assert target_sha in update_ref_cmd, (
             f'target_sha not in update-ref args: {update_ref_cmd}'
         )
@@ -10196,7 +9740,9 @@ class TestRecoverRedMain:
             f'expected_main (CAS old-value) not in update-ref args: {update_ref_cmd}'
         )
 
-    async def test_recover_bypass_cleared_after_success(self, git_repo: Path, red_main: SceneCopy[RedMainFacts]):
+    async def test_recover_bypass_cleared_after_success(
+        self, git_repo: Path, red_main: SceneCopy[RedMainFacts], git_runner: ScriptedGitRunner,
+    ):
         """main_gate_bypass_clear_command fires AFTER a successful update-ref."""
         bypass_cmd = 'echo recover-bypass-engage'
         clear_cmd = 'echo recover-bypass-clear'
@@ -10209,25 +9755,19 @@ class TestRecoverRedMain:
                 main_gate_bypass_clear_command=clear_cmd,
             ),
             git_repo,
+            runner=git_runner,
         )
         target_sha, expected_main = red_main.facts.target_sha, red_main.facts.expected_main
 
-        original_run = _run
-        recorded: list[list[str]] = []
-
-        async def recording_run(cmd, cwd=None):
-            recorded.append(list(cmd))
-            return await original_run(cmd, cwd=cwd)
-
-        with patch('orchestrator.git_ops._run', side_effect=recording_run):
-            result = await ops.recover_red_main(target_sha, expected_main)
+        result = await ops.recover_red_main(target_sha, expected_main)
+        recorded = [call.argv for call in git_runner.calls]
 
         assert result == 'rewound', f'Expected rewound, got {result!r}'
 
-        clear_indices = [i for i, c in enumerate(recorded) if c == ['sh', '-c', clear_cmd]]
+        clear_indices = [i for i, c in enumerate(recorded) if c == ('sh', '-c', clear_cmd)]
         update_ref_indices = [
             i for i, c in enumerate(recorded)
-            if c[:2] == ['git', 'update-ref'] and 'refs/heads/main' in c
+            if c[:2] == ('git', 'update-ref') and 'refs/heads/main' in c
         ]
         assert len(clear_indices) >= 1, f'No clear call; commands: {recorded}'
         assert len(update_ref_indices) >= 1, 'No update-ref call recorded'
@@ -10241,6 +9781,7 @@ class TestRecoverRedMain:
 
     async def test_recover_bypass_clear_nonzero_rc_logs_warning(
         self, git_repo: Path, red_main: SceneCopy[RedMainFacts], caplog,
+        git_runner: ScriptedGitRunner,
     ):
         """A non-zero clear rc is surfaced as a WARNING and does NOT change the result.
 
@@ -10250,7 +9791,7 @@ class TestRecoverRedMain:
         ('rewound') — a failed clear must not mask an otherwise-successful recovery.
         """
         bypass_cmd = 'echo recover-bypass-engage'
-        clear_cmd = 'exit 7'  # real non-zero rc via `sh -c 'exit 7'` (no _run patch)
+        clear_cmd = 'exit 7'  # real non-zero rc via `sh -c 'exit 7'`
         ops = GitOps(
             GitConfig(
                 main_branch='main',
@@ -10260,26 +9801,20 @@ class TestRecoverRedMain:
                 main_gate_bypass_clear_command=clear_cmd,
             ),
             git_repo,
+            runner=git_runner,
         )
         target_sha, expected_main = red_main.facts.target_sha, red_main.facts.expected_main
 
-        original_run = _run
-        recorded: list[list[str]] = []
-
-        async def recording_run(cmd, cwd=None):
-            recorded.append(list(cmd))
-            return await original_run(cmd, cwd=cwd)
-
-        with caplog.at_level(logging.WARNING, logger='orchestrator.git_ops'), \
-                patch('orchestrator.git_ops._run', side_effect=recording_run):
+        with caplog.at_level(logging.WARNING, logger='orchestrator.git_ops'):
             result = await ops.recover_red_main(target_sha, expected_main)
+        recorded = [call.argv for call in git_runner.calls]
 
         # A failed clear must NOT change the recovery outcome.
         assert result == 'rewound', (
             f'A non-zero clear rc must not change the result; got {result!r}'
         )
         # The clear command still ran (best-effort, in the finally) ...
-        assert ['sh', '-c', clear_cmd] in recorded, (
+        assert ('sh', '-c', clear_cmd) in recorded, (
             f'clear command must still run; commands: {recorded}'
         )
         # ... and its non-zero rc was surfaced LOUDLY, not swallowed.
@@ -10293,7 +9828,9 @@ class TestRecoverRedMain:
             f'{[r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING]}'
         )
 
-    async def test_recover_bypass_cleared_on_cas_failure(self, git_repo: Path, red_main: SceneCopy[RedMainFacts]):
+    async def test_recover_bypass_cleared_on_cas_failure(
+        self, git_repo: Path, red_main: SceneCopy[RedMainFacts], git_runner: ScriptedGitRunner,
+    ):
         """bypass_clear STILL runs after a FAILED update-ref (both-paths clear via try/finally).
 
         This is the guarantee the mark's unmark does NOT provide: the durable
@@ -10310,28 +9847,23 @@ class TestRecoverRedMain:
                 main_gate_bypass_clear_command=clear_cmd,
             ),
             git_repo,
+            runner=git_runner,
         )
         target_sha, expected_main = red_main.facts.target_sha, red_main.facts.expected_main
 
-        original_run = _run
-        recorded: list[list[str]] = []
-
-        async def recording_run(cmd, cwd=None):
-            if cmd[:2] == ['git', 'update-ref']:
-                recorded.append(list(cmd))
-                return (1, '', 'CAS mismatch: refs/heads/main has been updated')
-            recorded.append(list(cmd))
-            return await original_run(cmd, cwd=cwd)
-
-        with patch('orchestrator.git_ops._run', side_effect=recording_run):
-            result = await ops.recover_red_main(target_sha, expected_main)
+        git_runner.fail(
+            'git', 'update-ref', returncode=1,
+            stderr='CAS mismatch: refs/heads/main has been updated',
+        )
+        result = await ops.recover_red_main(target_sha, expected_main)
+        recorded = [call.argv for call in git_runner.calls]
 
         assert result == 'cas_failed', f'Expected cas_failed, got {result!r}'
 
-        clear_indices = [i for i, c in enumerate(recorded) if c == ['sh', '-c', clear_cmd]]
+        clear_indices = [i for i, c in enumerate(recorded) if c == ('sh', '-c', clear_cmd)]
         update_ref_indices = [
             i for i, c in enumerate(recorded)
-            if c[:2] == ['git', 'update-ref'] and 'refs/heads/main' in c
+            if c[:2] == ('git', 'update-ref') and 'refs/heads/main' in c
         ]
         assert len(clear_indices) >= 1, (
             f'No clear call after CAS failure — durable bypass would leak; commands: {recorded}'
@@ -10345,7 +9877,9 @@ class TestRecoverRedMain:
             f'(idx={update_ref_idx}); commands: {recorded}'
         )
 
-    async def test_recover_bypass_supersedes_mark(self, git_repo: Path, red_main: SceneCopy[RedMainFacts]):
+    async def test_recover_bypass_supersedes_mark(
+        self, git_repo: Path, red_main: SceneCopy[RedMainFacts], git_runner: ScriptedGitRunner,
+    ):
         """With BOTH mark AND bypass set (reify's real config), bypass supersedes mark.
 
         bypass runs; mark does NOT run (a written-but-unconsumed sentinel would
@@ -10368,33 +9902,29 @@ class TestRecoverRedMain:
                 main_gate_bypass_clear_command=clear_cmd,
             ),
             git_repo,
+            runner=git_runner,
         )
         target_sha, expected_main = red_main.facts.target_sha, red_main.facts.expected_main
 
-        original_run = _run
-        recorded: list[list[str]] = []
-
-        async def recording_run(cmd, cwd=None):
-            recorded.append(list(cmd))
-            return await original_run(cmd, cwd=cwd)
-
-        with patch('orchestrator.git_ops._run', side_effect=recording_run):
-            result = await ops.recover_red_main(target_sha, expected_main)
+        result = await ops.recover_red_main(target_sha, expected_main)
+        recorded = [call.argv for call in git_runner.calls]
 
         assert result == 'rewound', f'Expected rewound, got {result!r}'
 
-        assert ['sh', '-c', bypass_cmd] in recorded, f'bypass must run; commands: {recorded}'
-        assert ['sh', '-c', clear_cmd] in recorded, f'bypass_clear must run; commands: {recorded}'
-        assert ['sh', '-c', mark_cmd] not in recorded, (
+        assert ('sh', '-c', bypass_cmd) in recorded, f'bypass must run; commands: {recorded}'
+        assert ('sh', '-c', clear_cmd) in recorded, f'bypass_clear must run; commands: {recorded}'
+        assert ('sh', '-c', mark_cmd) not in recorded, (
             f'mark must NOT run when bypass supersedes it (unconsumed sentinel would '
             f'leak); commands: {recorded}'
         )
-        assert ['sh', '-c', unmark_cmd] not in recorded, (
+        assert ('sh', '-c', unmark_cmd) not in recorded, (
             f'unmark must NOT run on success (and mark was never written); '
             f'commands: {recorded}'
         )
 
-    async def test_recover_mark_path_unchanged_when_bypass_unset(self, git_repo: Path, red_main: SceneCopy[RedMainFacts]):
+    async def test_recover_mark_path_unchanged_when_bypass_unset(
+        self, git_repo: Path, red_main: SceneCopy[RedMainFacts], git_runner: ScriptedGitRunner,
+    ):
         """With only mark set (bypass unset), the sanction-only mark path is unchanged.
 
         Backward-compat guard: mark still immediately precedes update-ref and no
@@ -10410,25 +9940,19 @@ class TestRecoverRedMain:
                 main_gate_mark_command=mark_cmd,
             ),
             git_repo,
+            runner=git_runner,
         )
         target_sha, expected_main = red_main.facts.target_sha, red_main.facts.expected_main
 
-        original_run = _run
-        recorded: list[list[str]] = []
-
-        async def recording_run(cmd, cwd=None):
-            recorded.append(list(cmd))
-            return await original_run(cmd, cwd=cwd)
-
-        with patch('orchestrator.git_ops._run', side_effect=recording_run):
-            result = await ops.recover_red_main(target_sha, expected_main)
+        result = await ops.recover_red_main(target_sha, expected_main)
+        recorded = [call.argv for call in git_runner.calls]
 
         assert result == 'rewound', f'Expected rewound, got {result!r}'
 
-        mark_indices = [i for i, c in enumerate(recorded) if c == ['sh', '-c', mark_cmd]]
+        mark_indices = [i for i, c in enumerate(recorded) if c == ('sh', '-c', mark_cmd)]
         update_ref_indices = [
             i for i, c in enumerate(recorded)
-            if c[:2] == ['git', 'update-ref'] and 'refs/heads/main' in c
+            if c[:2] == ('git', 'update-ref') and 'refs/heads/main' in c
         ]
         assert len(mark_indices) >= 1, f'No mark call; commands: {recorded}'
         assert len(update_ref_indices) >= 1, 'No update-ref call recorded'
@@ -10436,12 +9960,14 @@ class TestRecoverRedMain:
             f'mark must remain IMMEDIATELY before update-ref; commands: {recorded}'
         )
         # Only the mark sh -c should fire — no bypass/clear commands
-        sh_c_cmds = [c for c in recorded if c[:2] == ['sh', '-c']]
-        assert sh_c_cmds == [['sh', '-c', mark_cmd]], (
+        sh_c_cmds = [c for c in recorded if c[:2] == ('sh', '-c')]
+        assert sh_c_cmds == [('sh', '-c', mark_cmd)], (
             f'Only the mark sh -c should fire (no bypass/clear); got: {sh_c_cmds}'
         )
 
-    async def test_recover_syncs_working_tree_when_on_main(self, git_repo: Path, red_main: SceneCopy[RedMainFacts]):
+    async def test_recover_syncs_working_tree_when_on_main(
+        self, git_repo: Path, red_main: SceneCopy[RedMainFacts], git_runner: ScriptedGitRunner,
+    ):
         """After a successful move, read-tree fires when project_root is on main.
 
         Mirrors advance_main's post-advance sync (TestWorkingTreeSync).
@@ -10449,30 +9975,27 @@ class TestRecoverRedMain:
         ops = GitOps(
             GitConfig(main_branch='main', branch_prefix='task/', push_after_advance=False),
             git_repo,
+            runner=git_runner,
         )
         target_sha, expected_main = red_main.facts.target_sha, red_main.facts.expected_main
         # git_repo starts on main (git init -b main in _git_fixtures.py::build_repo)
 
-        original_run = _run
-        recorded: list[list[str]] = []
-
-        async def recording_run(cmd, cwd=None):
-            recorded.append(list(cmd))
-            return await original_run(cmd, cwd=cwd)
-
-        with patch('orchestrator.git_ops._run', side_effect=recording_run):
-            result = await ops.recover_red_main(target_sha, expected_main)
+        result = await ops.recover_red_main(target_sha, expected_main)
+        recorded = [call.argv for call in git_runner.calls]
 
         assert result == 'rewound', f'Expected rewound, got {result!r}'
         assert any(
-            c[:3] == ['git', 'read-tree', '-u'] for c in recorded
+            c[:3] == ('git', 'read-tree', '-u') for c in recorded
         ), f'read-tree not called when on main; commands: {recorded}'
 
-    async def test_recover_skips_read_tree_when_not_on_main(self, git_repo: Path, red_main: SceneCopy[RedMainFacts]):
+    async def test_recover_skips_read_tree_when_not_on_main(
+        self, git_repo: Path, red_main: SceneCopy[RedMainFacts], git_runner: ScriptedGitRunner,
+    ):
         """read-tree is NOT called when project_root is not on main."""
         ops = GitOps(
             GitConfig(main_branch='main', branch_prefix='task/', push_after_advance=False),
             git_repo,
+            runner=git_runner,
         )
         target_sha, expected_main = red_main.facts.target_sha, red_main.facts.expected_main
 
@@ -10482,22 +10005,17 @@ class TestRecoverRedMain:
         # (recover_red_main's update-ref uses expected_main as old-value;
         # HEAD is detached so is_on_main will be False)
 
-        original_run = _run
-        recorded: list[list[str]] = []
-
-        async def recording_run(cmd, cwd=None):
-            recorded.append(list(cmd))
-            return await original_run(cmd, cwd=cwd)
-
-        with patch('orchestrator.git_ops._run', side_effect=recording_run):
-            result = await ops.recover_red_main(target_sha, expected_main)
+        result = await ops.recover_red_main(target_sha, expected_main)
+        recorded = [call.argv for call in git_runner.calls]
 
         assert result == 'rewound', f'Expected rewound, got {result!r}'
         assert not any(
-            c[:3] == ['git', 'read-tree', '-u'] for c in recorded
+            c[:3] == ('git', 'read-tree', '-u') for c in recorded
         ), f'read-tree called when not on main; commands: {recorded}'
 
-    async def test_recover_returns_error_for_invalid_sha(self, git_repo: Path, red_main: SceneCopy[RedMainFacts]):
+    async def test_recover_returns_error_for_invalid_sha(
+        self, git_repo: Path, red_main: SceneCopy[RedMainFacts], git_runner: ScriptedGitRunner,
+    ):
         """recover_red_main returns 'error' (not 'cas_failed') when SHA pre-validation fails.
 
         A typo'd or non-existent target_sha must route the operator to 'fix the
@@ -10512,25 +10030,18 @@ class TestRecoverRedMain:
                 main_gate_mark_command='echo should-not-run',
             ),
             git_repo,
+            runner=git_runner,
         )
         target_sha, expected_main = red_main.facts.target_sha, red_main.facts.expected_main
 
-        original_run = _run
-        recorded: list[list[str]] = []
-
-        async def recording_run(cmd, cwd=None):
-            recorded.append(list(cmd))
-            # Fail ALL rev-parse --verify calls (simulates invalid SHA)
-            if cmd[:3] == ['git', 'rev-parse', '--verify']:
-                return (128, '', f'fatal: Not a valid object name {cmd[-1]}')
-            return await original_run(cmd, cwd=cwd)
-
-        with patch('orchestrator.git_ops._run', side_effect=recording_run):
-            result = await ops.recover_red_main(target_sha, expected_main)
+        # Fail ALL rev-parse --verify calls (simulates invalid SHA)
+        git_runner.fail('git', 'rev-parse', '--verify', stderr='fatal: Not a valid object name')
+        result = await ops.recover_red_main(target_sha, expected_main)
+        recorded = [call.argv for call in git_runner.calls]
 
         assert result == 'error', f'Expected error for invalid SHA; got {result!r}'
         # Mark command must NOT have been issued (fail-fast before mark)
-        assert not any(c[:2] == ['sh', '-c'] for c in recorded), (
+        assert not any(c[:2] == ('sh', '-c') for c in recorded), (
             f'Unexpected sh -c (mark) fired before pre-validation completed; recorded: {recorded}'
         )
 
@@ -13549,11 +13060,11 @@ class TestWarmLaneRefIsDegenerate:
         assert f'--repo {git_repo}' in line
 
     async def test_run_exception_returns_false(
-        self, git_ops: GitOps, git_repo: Path, caplog,
+        self, git_ops: GitOps, git_repo: Path, caplog, git_runner: ScriptedGitRunner,
     ):
         """The except-Exception branch of the fail-soft contract.
 
-        An unexpected exception from ``_run`` (e.g. an OS-level exec
+        An unexpected exception from the runner (e.g. an OS-level exec
         failure) must fail-soft to False — never raise — and log a
         WARNING, mirroring ``_run_warm_lane_disk_guard``'s exception
         handling.
@@ -13563,14 +13074,14 @@ class TestWarmLaneRefIsDegenerate:
         _write_degenerate_ref_check_stub(scripts_dir)
         _set_degenerate_ref_exit(git_repo, 0)
 
-        with (
-            caplog.at_level(logging.WARNING, logger='orchestrator.git_ops'),
-            patch('orchestrator.git_ops._run', side_effect=RuntimeError('boom')),
-        ):
+        git_runner.answer(
+            str(scripts_dir / 'warm-lane-degenerate-ref-check.sh'), reply=RuntimeError('boom'),
+        )
+        with caplog.at_level(logging.WARNING, logger='orchestrator.git_ops'):
             result = await git_ops.warm_lane_ref_is_degenerate('789')
 
         assert result is False, (
-            'an exception from _run must fail-soft to False, never raise'
+            'an exception from the runner must fail-soft to False, never raise'
         )
         warnings = [r for r in caplog.records if r.levelno >= logging.WARNING]
         assert any(
@@ -13634,20 +13145,17 @@ class TestThinWarmLane:
     """
 
     async def test_absent_script_returns_127_no_spawn(
-        self, git_ops: GitOps, git_repo: Path,
+        self, git_ops: GitOps, git_repo: Path, git_runner: ScriptedGitRunner,
     ):
         """No scripts/ dir at all (fresh git_repo fixture) → fail-soft 127, no spawn."""
-        from unittest.mock import AsyncMock
 
         lane = git_repo / '_lane-0'
         lane.mkdir()
-        mock_run = AsyncMock(return_value=(0, '', ''))
 
-        with patch('orchestrator.git_ops._run', mock_run):
-            rc = await git_ops.thin_warm_lane(lane)
+        rc = await git_ops.thin_warm_lane(lane)
 
         assert rc == 127
-        mock_run.assert_not_called()
+        assert git_runner.calls == []
 
     async def test_exit_0_returns_0_and_invokes_expected_argv(
         self, git_ops: GitOps, git_repo: Path,
@@ -13710,7 +13218,7 @@ class TestThinWarmLane:
         )
 
     async def test_run_exception_returns_127_and_logs_warning(
-        self, git_ops: GitOps, git_repo: Path, caplog,
+        self, git_ops: GitOps, git_repo: Path, caplog, git_runner: ScriptedGitRunner,
     ):
         scripts_dir = git_repo / 'scripts'
         scripts_dir.mkdir(parents=True, exist_ok=True)
@@ -13719,13 +13227,11 @@ class TestThinWarmLane:
         lane = git_repo / '_lane-0'
         lane.mkdir()
 
-        with (
-            caplog.at_level(logging.WARNING, logger='orchestrator.git_ops'),
-            patch('orchestrator.git_ops._run', side_effect=RuntimeError('boom')),
-        ):
+        git_runner.answer(str(scripts_dir / 'thin-warm-lane.sh'), reply=RuntimeError('boom'))
+        with caplog.at_level(logging.WARNING, logger='orchestrator.git_ops'):
             rc = await git_ops.thin_warm_lane(lane)
 
-        assert rc == 127, 'an exception from _run must fail-soft to 127, never raise'
+        assert rc == 127, 'an exception from the runner must fail-soft to 127, never raise'
         warnings = [r for r in caplog.records if r.levelno >= logging.WARNING]
         assert any('thin_warm_lane' in r.getMessage() for r in warnings), (
             f'Expected a WARNING naming thin_warm_lane, got '
@@ -14440,33 +13946,6 @@ class TestGetCommitTreeHash:
         assert await git_ops.get_commit_tree_hash('0123456789abcdef' * 2 + '01234567') is None
 
 
-# ---------------------------------------------------------------------------
-# step-1 RED: module-level _run helper feeds optional input_text to child stdin
-# ---------------------------------------------------------------------------
-#
-# git patch-id reads its patch only from stdin, so find_equivalent_commit needs
-# _run to be able to feed a diff to a child process. This is the primitive that
-# capability rests on; keep it hermetic (cat echoes stdin; git --version needs
-# no stdin).
-
-
-@pytest.mark.asyncio
-class TestRunInputText:
-    async def test_input_text_is_fed_to_child_stdin(self):
-        """When input_text is provided, it is written to the child stdin and
-        the child sees it (cat echoes stdin verbatim)."""
-        rc, out, _ = await _run(['cat'], input_text='hello world')
-        assert rc == 0
-        assert out == 'hello world'
-
-    async def test_input_text_omitted_still_runs_with_no_stdin(self):
-        """The default (input_text omitted) path is unchanged: a command that
-        needs no stdin still runs and returns its output."""
-        rc, out, _ = await _run(['git', '--version'])
-        assert rc == 0
-        assert out.startswith('git version')
-
-
 @pytest.mark.asyncio
 class TestDisableSharedRepoAutoMaintenance:
     """PRD plans/os-sandbox-worktree-containment-prd.md task α5 (D2 corollary).
@@ -14535,7 +14014,7 @@ class TestDisableSharedRepoAutoMaintenance:
         assert out.splitlines() == [value]
 
     async def test_disable_shared_repo_auto_maintenance_degrades_loudly_on_rc(
-        self, git_ops: GitOps, caplog,
+        self, git_ops: GitOps, caplog, git_runner: ScriptedGitRunner,
     ):
         """A non-zero git rc degrades loudly, not fatally: the method returns
         normally (never raises) and emits a WARNING naming each failed key + rc.
@@ -14547,12 +14026,9 @@ class TestDisableSharedRepoAutoMaintenance:
         turned the WARNING into a raise, or dropped the rc!=0 check, is caught
         here.
         """
-        async def fake_run(cmd, cwd=None):
-            # Both `git config <key> <val>` writes fail with a non-zero rc.
-            return (1, '', 'fatal: could not write config')
-
-        with caplog.at_level(logging.WARNING, logger='orchestrator.git_ops'), \
-                patch('orchestrator.git_ops._run', side_effect=fake_run):
+        # Both `git config <key> <val>` writes fail with a non-zero rc.
+        git_runner.fail('git', 'config', returncode=1, stderr='fatal: could not write config')
+        with caplog.at_level(logging.WARNING, logger='orchestrator.git_ops'):
             # Returns normally — a config-set failure must never raise.
             result = await git_ops.disable_shared_repo_auto_maintenance()
         assert result is None
@@ -14592,82 +14068,6 @@ class TestDisableSharedRepoAutoMaintenance:
         assert rc_mt == 0
         assert mt_val.strip() == 'false'
 
-
-# ---------------------------------------------------------------------------
-# task 3778 step-3: _run delegates its spawn to shared.git_async (INV-5)
-# ---------------------------------------------------------------------------
-
-
-@pytest.mark.asyncio
-class TestRunDelegatesToSharedGitAsync:
-    """``_run`` delegates to ``orchestrator.git_run``; ``shared.git_async`` owns the spawn.
-
-    The WorktreeMissing pre-flight and re-classification live in
-    ``orchestrator/src/orchestrator/git_run.py::run_in_worktree`` and are
-    tested in test_git_run.py.  What these tests pin is ``_run``'s own
-    surface until it is retired: ``git_ops.run_git`` stays the patchable
-    spawn seam, and the ``(returncode, stdout, stderr)`` 3-tuple that
-    git_ops' call sites destructure is unchanged.
-    """
-
-    async def test_shared_helper_is_the_single_spawn_seam(self, tmp_path: Path) -> None:
-        """Patching the shared entry point AS BOUND IN git_ops intercepts _run.
-
-        Bare-name binding (``from shared.git_async import run_git``) is what
-        makes ``git_ops.run_git`` the patchable seam; a qualified
-        ``shared.git_async.run_git(...)`` call would leave this patch applying
-        cleanly but no longer intercepting.
-        """
-        sentinel = GitResult(returncode=7, stdout='intercepted', stderr='se')
-        with patch('orchestrator.git_ops.run_git', return_value=sentinel) as spawn:
-            rc, out, err = await _run(['git', 'status'], cwd=tmp_path)
-
-        assert spawn.await_count == 1, 'the spawn did not route through shared.git_async'
-        assert (rc, out, err) == (7, 'intercepted', 'se')
-
-    async def test_returns_the_same_three_tuple_shape(self, tmp_path: Path) -> None:
-        """Not the new GitResult dataclass — no call site changes."""
-        result = await _run(['git', 'init', '-q'], cwd=tmp_path)
-
-        assert isinstance(result, tuple)
-        assert len(result) == 3
-        rc, out, err = result
-        assert isinstance(rc, int)
-        assert isinstance(out, str)
-        assert isinstance(err, str)
-        assert rc == 0
-
-
-class TestGitOpsHoldsNoSecondSpawnPrimitive:
-    """Source-level guard against a REGROWN duplicate of the spawn primitive.
-
-    A source scan rather than a behavioural assertion because the failure mode
-    is additive: a future edit that reintroduces a second
-    ``create_subprocess_exec`` into git_ops would leave every behavioural test
-    in the sibling class green while the two copies silently drift apart.
-
-    AST-based, not a substring scan: prose may legitimately NAME
-    ``asyncio.create_subprocess_exec``, and it should not be collateral
-    damage of a guard aimed at calls.
-    """
-
-    def test_git_ops_makes_no_direct_create_subprocess_exec_call(self) -> None:
-        source = Path(git_ops_module.__file__).read_text()
-        tree = ast.parse(source)
-
-        offenders = [
-            node.lineno
-            for node in ast.walk(tree)
-            if isinstance(node, ast.Call)
-            and isinstance(node.func, ast.Attribute)
-            and node.func.attr == 'create_subprocess_exec'
-        ]
-
-        assert offenders == [], (
-            f'git_ops calls create_subprocess_exec directly at line(s) {offenders}; '
-            'it must delegate its spawn to shared.git_async instead of keeping a '
-            'second copy of the primitive (INV-5 no-lockstep-duplication)'
-        )
 
 # task 3060: advance_main stands off from a FOREIGN project_root index.lock
 # ---------------------------------------------------------------------------
@@ -14949,7 +14349,7 @@ class TestAdvanceMainIndexLockStandoff:
         assert main_before.strip() == main_after.strip()
 
     async def test_lock_appearing_after_the_gate_is_still_transient(
-        self, merged: Merged, tmp_path: Path,
+        self, merged: Merged, tmp_path: Path, git_runner: ScriptedGitRunner,
     ):
         """TOCTOU: a lock that appears BETWEEN the gate and `git stash create`
         must still be classified as transient, not halt the queue.
@@ -14966,20 +14366,18 @@ class TestAdvanceMainIndexLockStandoff:
         git_ops.proc_root = empty_proc_table(tmp_path)
 
         lock_path = git_ops.project_root / '.git' / 'index.lock'
-        original_run = _run
 
-        async def mock_run(cmd, cwd=None, **kwargs):
-            if cmd[:3] == ['git', 'stash', 'create']:
-                # The concurrent `git commit --only` grabs the index right
-                # after the gate probed it clear. Reproduce git 2.43's real
-                # signature: rc=1 with EMPTY stdout AND stderr.
-                lock_path.write_text('')
-                return (1, '', '')
-            return await original_run(cmd, cwd=cwd, **kwargs)
+        async def fail_under_a_foreign_lock(_call: GitCall) -> GitResult:
+            # The concurrent `git commit --only` grabs the index right
+            # after the gate probed it clear. Reproduce git 2.43's real
+            # signature: rc=1 with EMPTY stdout AND stderr.
+            lock_path.write_text('')
+            return GitResult(1, '', '')
+
+        git_runner.answer('git', 'stash', 'create', reply=fail_under_a_foreign_lock)
 
         try:
-            with patch('orchestrator.git_ops._run', side_effect=mock_run):
-                result = await git_ops.advance_main(merge_result.merge_commit)
+            result = await git_ops.advance_main(merge_result.merge_commit)
         finally:
             if lock_path.exists():
                 lock_path.unlink()
@@ -14999,7 +14397,7 @@ class TestAdvanceMainIndexLockStandoff:
         )
 
     async def test_park_raises_lock_contention_error_when_lock_present(
-        self, git_ops: GitOps,
+        self, git_ops: GitOps, git_runner: ScriptedGitRunner,
     ):
         """_park_wip_on_private_ref itself raises the subclass, so the
         classification lives at the source rather than being re-derived by
@@ -15007,19 +14405,16 @@ class TestAdvanceMainIndexLockStandoff:
         (git_ops.project_root / 'README.md').write_text('# dirty for park\n')
 
         lock_path = git_ops.project_root / '.git' / 'index.lock'
-        original_run = _run
 
-        async def mock_run(cmd, cwd=None, **kwargs):
-            if cmd[:3] == ['git', 'stash', 'create']:
-                lock_path.write_text('')
-                return (1, '', '')
-            return await original_run(cmd, cwd=cwd, **kwargs)
+        async def fail_under_a_foreign_lock(_call: GitCall) -> GitResult:
+
+            lock_path.write_text('')
+            return GitResult(1, '', '')
+
+        git_runner.answer('git', 'stash', 'create', reply=fail_under_a_foreign_lock)
 
         try:
-            with (
-                patch('orchestrator.git_ops._run', side_effect=mock_run),
-                pytest.raises(MergeParkLockContentionError),
-            ):
+            with pytest.raises(MergeParkLockContentionError):
                 await git_ops._park_wip_on_private_ref('lbl')
         finally:
             if lock_path.exists():
@@ -15030,7 +14425,7 @@ class TestAdvanceMainIndexLockStandoff:
         assert issubclass(MergeParkLockContentionError, MergeParkError)
 
     async def test_read_tree_failure_under_a_lock_is_NOT_transient(
-        self, git_ops: GitOps,
+        self, git_ops: GitOps, git_runner: ScriptedGitRunner,
     ):
         """A read-tree failure must halt loudly even with a lock present.
 
@@ -15046,21 +14441,17 @@ class TestAdvanceMainIndexLockStandoff:
         (git_ops.project_root / 'README.md').write_text('# dirty for read-tree\n')
 
         lock_path = git_ops.project_root / '.git' / 'index.lock'
-        original_run = _run
 
-        async def mock_run(cmd, cwd=None, **kwargs):
-            if cmd[:3] == ['git', 'read-tree', '-u']:
-                # A foreign `git commit --only` grabs the index between the
-                # successful update-ref and the tree clean.
-                lock_path.write_text('')
-                return (1, '', '')
-            return await original_run(cmd, cwd=cwd, **kwargs)
+        async def fail_under_a_foreign_lock(_call: GitCall) -> GitResult:
+            # A foreign `git commit --only` grabs the index between the
+            # successful update-ref and the tree clean.
+            lock_path.write_text('')
+            return GitResult(1, '', '')
+
+        git_runner.answer('git', 'read-tree', '-u', reply=fail_under_a_foreign_lock)
 
         try:
-            with (
-                patch('orchestrator.git_ops._run', side_effect=mock_run),
-                pytest.raises(MergeParkError) as excinfo,
-            ):
+            with pytest.raises(MergeParkError) as excinfo:
                 await git_ops._park_wip_on_private_ref('lbl')
         finally:
             if lock_path.exists():
@@ -15087,7 +14478,9 @@ class TestAdvanceMainIndexLockStandoff:
             cwd=git_ops.project_root,
         )
 
-    async def test_stash_failure_without_a_lock_still_halts(self, merged: Merged):
+    async def test_stash_failure_without_a_lock_still_halts(
+        self, merged: Merged, git_runner: ScriptedGitRunner,
+    ):
         """NON-REGRESSION: a genuine park failure with NO index.lock present
         keeps its existing loud queue-halt semantics.
 
@@ -15101,15 +14494,8 @@ class TestAdvanceMainIndexLockStandoff:
         lock_path = git_ops.project_root / '.git' / 'index.lock'
         assert not lock_path.exists(), 'this test requires NO index.lock present'
 
-        original_run = _run
-
-        async def mock_run(cmd, cwd=None, **kwargs):
-            if cmd[:3] == ['git', 'stash', 'create']:
-                return (1, '', 'fatal: cannot stash changes')
-            return await original_run(cmd, cwd=cwd, **kwargs)
-
-        with patch('orchestrator.git_ops._run', side_effect=mock_run):
-            result = await git_ops.advance_main(merge_result.merge_commit)
+        git_runner.fail('git', 'stash', 'create', returncode=1, stderr='fatal: cannot stash')
+        result = await git_ops.advance_main(merge_result.merge_commit)
 
         await git_ops.cleanup_merge_worktree(merge_result.merge_worktree)
 
@@ -15504,7 +14890,7 @@ class TestAdvanceMainIndexLockStandoff:
         )
 
     async def test_post_advance_sync_failure_under_a_lock_is_retried(
-        self, merged: Merged,
+        self, merged: Merged, git_runner: ScriptedGitRunner,
     ):
         """The RESIDUAL TOCTOU window at the post-advance tree sync.
 
@@ -15532,19 +14918,6 @@ class TestAdvanceMainIndexLockStandoff:
         git_ops.config.merge_park_lock_grace_seconds = 5
 
         lock_path = git_ops.project_root / '.git' / 'index.lock'
-        original_run = _run
-        read_tree_calls: list[int] = []
-
-        async def mock_run(cmd, cwd=None, **kwargs):
-            if cmd[:3] == ['git', 'read-tree', '-u'] and cwd == git_ops.project_root:
-                read_tree_calls.append(1)
-                if len(read_tree_calls) == 1:
-                    # A foreign `git commit --only` grabbed the index in the
-                    # window the gate cannot cover. git 2.43's real signature:
-                    # rc=1 with EMPTY stdout AND stderr.
-                    lock_path.write_text('')
-                    return (1, '', '')
-            return await original_run(cmd, cwd=cwd, **kwargs)
 
         original_state = git_ops._index_lock_state
         held_observations: list[bool] = []
@@ -15559,9 +14932,21 @@ class TestAdvanceMainIndexLockStandoff:
                     lock_path.unlink()
             return (present, age)
 
+        async def fail_under_a_foreign_lock(_call: GitCall) -> GitResult:
+            # A foreign `git commit --only` grabbed the index in the
+            # window the gate cannot cover. git 2.43's real signature:
+            # rc=1 with EMPTY stdout AND stderr.
+            lock_path.write_text('')
+            return GitResult(1, '', '')
+
+        git_runner.answer(
+            'git', 'read-tree', '-u', cwd=git_ops.project_root, times=1,
+            reply=fail_under_a_foreign_lock,
+        )
+        git_runner.calls.clear()
+
         try:
             with (
-                patch('orchestrator.git_ops._run', side_effect=mock_run),
                 patch.object(
                     git_ops, '_index_lock_state',
                     side_effect=spy_index_lock_state,
@@ -15580,9 +14965,13 @@ class TestAdvanceMainIndexLockStandoff:
         )
 
         # (2) The sync was RETRIED, not merely logged and abandoned.
-        assert len(read_tree_calls) >= 2, (
+        read_trees = [
+            call for call in git_runner.matching('git', 'read-tree', '-u')
+            if call.cwd == git_ops.project_root
+        ]
+        assert len(read_trees) >= 2, (
             'a read-tree failure with a foreign lock held must be retried '
-            f'after standing off; got {len(read_tree_calls)} call(s)'
+            f'after standing off; got {len(read_trees)} call(s)'
         )
         assert any(held_observations), (
             'the retry path must have observed the foreign lock held; got '

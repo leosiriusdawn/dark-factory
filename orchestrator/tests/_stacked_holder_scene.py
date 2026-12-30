@@ -13,10 +13,11 @@ from __future__ import annotations
 from dataclasses import dataclass
 from pathlib import Path
 
+from _git import run as _run
 from _stacked_repo import add_worktree, commit_files, ledger_of, make_repo
 
 from orchestrator.branch_stack import BaseEdge, EdgeKind
-from orchestrator.git_ops import GitOps, _run
+from orchestrator.git_ops import GitOps
 from orchestrator.stack_base_builder import BaseTip, BuiltBase, build_base
 
 HOLDER = 'H'

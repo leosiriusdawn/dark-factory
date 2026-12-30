@@ -8,7 +8,7 @@ import pytest
 from shared.task_statuses import TaskStatus
 
 from fused_memory.backends.task_backend_errors import TaskmasterError, TaskNotFoundError
-from fused_memory.reconciliation.flag_identity import FamilyMatch
+from fused_memory.recon_state.flag_identity import FamilyMatch
 
 
 class RenamedAbsence(TaskNotFoundError):
@@ -489,7 +489,7 @@ class TestFilterFalseAbsenceFlags:
             {'task_id': '3438', 'flag_type': 'task_absent'},
         ]
 
-        with caplog.at_level(logging.INFO, logger='fused_memory.reconciliation.flag_identity'):
+        with caplog.at_level(logging.INFO, logger='fused_memory.recon_state.flag_identity'):
             await filter_false_absence_flags(taskmaster, '/proj', flags)
 
         drift = [
@@ -813,7 +813,7 @@ class TestFilterTerminalMetadataFlags:
             {'task_id': None, 'flag_type': 'orphaned_knowledge'},
         ]
 
-        with caplog.at_level(logging.INFO, logger='fused_memory.reconciliation.flag_identity'):
+        with caplog.at_level(logging.INFO, logger='fused_memory.recon_state.flag_identity'):
             await filter_terminal_metadata_flags(AsyncMock(), '/proj', flags)
 
         drift = [
@@ -1158,7 +1158,7 @@ class TestFilterStaleBulkGetStatusesFlags:
             {'task_id': None, 'flag_type': 'Bulk-Get-Statuses-Stale'},
         ]
 
-        with caplog.at_level(logging.INFO, logger='fused_memory.reconciliation.flag_identity'):
+        with caplog.at_level(logging.INFO, logger='fused_memory.recon_state.flag_identity'):
             await filter_stale_bulk_get_statuses_flags(taskmaster, '/proj', flags)
 
         drift = [

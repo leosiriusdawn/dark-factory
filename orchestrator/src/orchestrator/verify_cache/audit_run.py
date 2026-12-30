@@ -17,6 +17,8 @@ from enum import StrEnum
 from pathlib import Path
 from typing import NamedTuple
 
+from shared.lane_probe import NO_VERDICT_VARIABLE
+
 from orchestrator.config import ModuleConfig, OrchestratorConfig
 from orchestrator.offline_lane_confirm import CONFIRM_TEST_TIMEOUT_SECS
 from orchestrator.offline_lane_records import EndedBy, classify_exit
@@ -71,9 +73,9 @@ TAIL_LINE_MAX_CHARS = 500
 
 _QUOTE = '#   | '
 
-# The verify-cache-audit lane command sets these only so the runner's config load resolves
-# dark-factory-orchestrator.yaml's project_root to the lane tree; the gate's children never carry them.
-RUNNER_ONLY_ENV = ('PROJECT_ROOT',)
+# PROJECT_ROOT is set only so the runner's config load resolves dark-factory-orchestrator.yaml's project_root
+# to the lane tree, and the no-verdict handshake is the lane's word to the runner itself; no child carries either.
+RUNNER_ONLY_ENV = ('PROJECT_ROOT', NO_VERDICT_VARIABLE)
 
 
 @dataclass(frozen=True)
@@ -279,7 +281,7 @@ def _module_relative(run: ModuleRun, selection: AuditSelection) -> ModuleRun:
 
 
 def drop_runner_only_env(environ: MutableMapping[str, str]) -> None:
-    """Remove from the runner's own *environ* what only its config load needed, before any child inherits it."""
+    """Remove from the runner's own *environ* what only the runner itself reads, before any child inherits it."""
     for name in RUNNER_ONLY_ENV:
         environ.pop(name, None)
 

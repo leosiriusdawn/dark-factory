@@ -11,7 +11,6 @@ import logging
 import os
 import re
 import string
-import sys
 import time
 import uuid
 from collections.abc import Awaitable, Callable, Collection, Mapping, Sequence
@@ -42,7 +41,6 @@ from escalation.filing import FilingFailed
 from escalation.models import Escalation
 from escalation.pins import is_queue_handoff, needs_human
 from pydantic import ValidationError
-from shared.backends import parse_backend
 from shared.billing_mode import BillingMode, invocation_billing_mode
 from shared.branch_names import QueuedBranch, canonical_queued_branch_name
 from shared.cli_invoke import (
@@ -56,7 +54,6 @@ from shared.cli_invoke import (
     is_server_error_status,
     is_timed_out_with_progress,
     is_zero_output_timeout,
-    no_mcp_servers_config,
     read_transcript_records,
     transcript_exists,
 )
@@ -68,6 +65,7 @@ from shared.defects import PlanCheck
 from shared.dependency_ref import DependencyRef
 from shared.early_start_mark import has_early_start_mark
 from shared.execution_path import ExecutionPath, declared_execution_path
+from shared.followup_items import FOLLOWUP_ITEMS_METADATA_KEY
 from shared.locking import strip_directory_locks
 from shared.mcp_envelope import tool_write_failure
 from shared.mcp_post import open_mcp_client, post_mcp_tool_call
@@ -77,7 +75,9 @@ from shared.merge_retry_pending import MERGE_RETRY_PENDING_KEY, merge_retry_pend
 from shared.project_layout import verify_logs_dir, verify_outcomes_db
 from shared.prompt_artifact import PromptArtifactStore, default_artifacts_root
 from shared.quality_series.rows import CharterClass
+from shared.rider_ledger import CarriedHost, RiderApplyResult, RiderMode
 from shared.route_rejection import RouteRejection
+from shared.sandbox.backends import ResolvedBackend
 from shared.session.records import build_session_slug
 from shared.session_trigger import (
     CARRIED_KINDS,
@@ -107,6 +107,8 @@ from shared.wait_ledger import TimeLedger
 
 from orchestrator import premise_correction
 from orchestrator.agent_cgroups import AgentCgroups, placement_kwargs
+from orchestrator.agent_execution import AttemptLauncher, LocalExecutor
+from orchestrator.agent_preparation import prepare_launch
 from orchestrator.agent_pytest_runs import (
     discard_record_dir,
     ingest_record_dir,
@@ -134,12 +136,7 @@ from orchestrator.agents.roles import (
 )
 from orchestrator.agents.sandbox_dispatch import SandboxUnavailable, resolve_backend_or_refuse
 from orchestrator.agents.token_pricing import TokenUsage
-from orchestrator.agents.write_set import (
-    WriteSet,
-    compute_write_set,
-    ensure_sandbox_dirs,
-    sandbox_tool_env,
-)
+from orchestrator.agents.write_set import WriteSet
 from orchestrator.architect_phase_verdict import (
     ExitReport,
     clear_exit_reports,
@@ -200,7 +197,6 @@ from orchestrator.build_canon import with_canon_path
 from orchestrator.completion_record import completion_record_metadata
 from orchestrator.config import (
     ENV_OVERRIDE_ROLES,
-    EscalationConfig,
     ModuleConfig,
     OrchestratorConfig,
     resolve_module_configs,
@@ -307,8 +303,7 @@ from orchestrator.mcp.verdict_tools import (
 )
 from orchestrator.mcp_lifecycle import (
     ESCALATION_IDENTITY_ENV,
-    plan_tools_mcp_server,
-    verdict_tools_mcp_server,
+    escalation_mcp_url,
 )
 from orchestrator.merge_halt_escalation import (
     MERGE_HALT_CATEGORIES,
@@ -323,6 +318,8 @@ from orchestrator.merge_halt_escalation import (
 from orchestrator.merge_lane import gates as merge_gates
 from orchestrator.merge_lane.disposition import MergeFailureDisposition
 from orchestrator.merge_lane.gates import (
+    DROPPED_PLAN_TARGETS_REASON_PREFIX,
+    POST_MERGE_EQUIVALENCE_FAILED_REASON_PREFIX,
     PlanFilesTouchedResult,
     check_descope_dispositions,
     declaration_coverage,
@@ -371,6 +368,20 @@ from orchestrator.plan_descope import (
     done_step_records,
 )
 from orchestrator.plan_restamp import PlanRestamp, restamp_after_agent_edit
+from orchestrator.plan_riders import (
+    RiderPassFault,
+    RiderSettlement,
+    RiderVerdict,
+    abandoned_pass,
+    apply_outcomes,
+    closed_pass,
+    invalid_pass,
+    offered_riders,
+    only_rider_steps,
+    opened_pass,
+    pass_mode,
+    settle_pass,
+)
 from orchestrator.plan_step_vocabulary import StepStatus
 from orchestrator.plan_text_drift import PlanTextDriftSite, find_plan_text_drift
 from orchestrator.queued_work_launch import QueuedWorkLaunch, QueuedWorkStartAbandoned
@@ -472,6 +483,18 @@ from orchestrator.reviewer_failure import (
     triage_reviewer_errors,
 )
 from orchestrator.reviewer_fingerprint import reviewer_config_fingerprint
+from orchestrator.riders import (
+    HostView,
+    RiderOffer,
+    SkipReason,
+    applied_outcomes,
+    apply_result,
+    host_item_count,
+    host_view,
+    may_take_riders,
+    select_rider_offers,
+    wire_offers,
+)
 from orchestrator.routing import (
     DispatchedRoute,
     PlanShape,
@@ -490,6 +513,7 @@ from orchestrator.scheduler import (
     BlastRadiusResult,
     SetTaskStatusRejected,
     TaskAssignment,
+    TaskStoreUnreadable,
     TerminalExitRejection,
     files_to_modules,
     normalize_lock,
@@ -504,8 +528,6 @@ from orchestrator.scope_drift import (
 from orchestrator.server_error_failure import is_server_error_failure
 from orchestrator.session_mcp_registration import (
     MCP_RECOVERY_MAX_ATTEMPTS,
-    PLAN_TOOLS_MCP_SERVER,
-    VERDICT_TOOLS_MCP_SERVER,
     SessionMcpLoss,
     escalations_about_lost_servers,
     mcp_reconnect_resume_prompt,
@@ -529,6 +551,7 @@ from orchestrator.task_status import (
 )
 from orchestrator.task_verify_dispatch import (
     LOCAL_RUNNER,
+    RetryKeyword,
     TaskSelectorSourcePort,
     TaskVerifyPort,
     selector_input_for,
@@ -579,187 +602,6 @@ from orchestrator.workflow_types import (  # noqa: F401  re-export shim
     classify_failure,
 )
 from orchestrator.zero_work_failure import is_zero_work_failure
-
-# Orchestrator package directory — used to resolve ``uv run --project`` for
-# the plan-tools stdio MCP server.
-_ORCH_PROJECT_DIR = Path(__file__).resolve().parents[2]
-
-# Role gates for per-invocation MCP/sandbox wiring in _invoke() are read
-# directly off the AgentRole object (role.mcp_families / role.sandboxed) —
-# see orchestrator/agents/roles.py's AgentRole.__post_init__ and per-role
-# mcp_families/sandboxed declarations (W9-η, reify esc-4943-54: simple_task's
-# allowed_tools referenced fused-memory/escalation/plan-tools tools, but the
-# name-string gate tuples formerly here forgot to list it, so its sessions
-# were told to call tools that did not exist and the Lever-C fast-path
-# silently always fell through to the architect). The former
-# _MCP_CONFIG_ROLES / _PLAN_TOOLS_ROLES name-string tuples are retired in
-# favor of this role-object read — a role whose allowed_tools reference a
-# tool family now MUST declare the matching mcp_families entry or
-# AgentRole's import-time assertion raises, so the two can no longer drift.
-
-
-def _inject_plan_tools_mcp(
-    mcp_config: dict | None, cwd: Path, role: AgentRole, *, task_root: Path,
-    markup_outbox: bool,
-) -> dict:
-    """Inject the plan-tools stdio MCP server entry into *mcp_config*.
-
-    Creates a minimal ``{'mcpServers': {}}`` skeleton when *mcp_config* is
-    ``None``; otherwise preserves all pre-existing server entries and adds
-    (or replaces) the ``plan-tools`` key.
-
-    The server exposes only ``role.plan_tools_grants``: dispatches run under
-    ``bypassPermissions``, where ``allowed_tools`` neither hides nor denies a
-    tool, so the grant is enforced by the server registering only these names.
-    ``role.name`` is passed as ``--caller-role``, so the server's markup
-    records name the role they came from (task 5055).
-
-    The plan-tools server is launched via the direct-interpreter no-uv hot path
-    (task 1776): ``sys.executable -m orchestrator.mcp.plan_tools --worktree <wt>``.
-    This eliminates ``uv``-internal lock contention that caused 0-turn
-    ``error_empty_output`` failures when many agents launch concurrently under
-    load (reify esc-4415-240, esc-4437-123).  The orchestrator process runs
-    inside the already-synced orchestrator venv, so ``sys.executable`` is a
-    guaranteed-present interpreter with the ``orchestrator`` package importable.
-
-    Defense-in-depth composition:
-    - Task 1771: ``apply_mcp_startup_env`` injects the default ``MCP_TIMEOUT``
-      (``orchestrator/src/orchestrator/mcp_connect_limit.py::DEFAULT_MCP_CONNECT_LIMIT_MS``)
-      so any residual slow start is bounded rather than hanging to the wall.
-    - Task 1775: the ``uv --no-sync --frozen`` fallback is retained in
-      ``plan_tools_mcp_server`` for callers that cannot supply an interpreter.
-    - Task 1776 (this): ``python_executable=sys.executable`` eliminates ``uv``
-      from the hot path entirely, collapsing the proc tree to ``claude → python3``.
-    - Task 2258 (W11-ε1) and task 3155: the lane root
-      (``artifacts.meta_root_for_worktree(cwd)``) and *task_root* pass through as
-      ``--meta-root`` / ``--task-root``, so the agent-side plan-tools server
-      writes each artifact to the root the orchestrator's own
-      ``TaskArtifacts`` reads it from. *task_root* is required so a call site
-      cannot silently fall back to a single root.
-
-    *markup_outbox* is required for the same reason: it launches the server
-    with ``--markup-outbox``, which a sandboxed invocation needs (task 7927).
-    """
-    if not mcp_config:
-        mcp_config = {'mcpServers': {}}
-    mcp_config.setdefault('mcpServers', {})[PLAN_TOOLS_MCP_SERVER] = plan_tools_mcp_server(
-        _ORCH_PROJECT_DIR, cwd, python_executable=sys.executable,
-        meta_root=meta_root_for_worktree(cwd), task_root=task_root,
-        granted_tools=role.plan_tools_grants, caller_role=role.name,
-        markup_outbox=markup_outbox,
-    )
-    return mcp_config
-
-
-def _inject_verdict_tools_mcp(
-    mcp_config: dict | None, cwd: Path, role: AgentRole, *, task_root: Path,
-    markup_outbox: bool,
-) -> dict:
-    """Inject the verdict-tools stdio MCP server entry into *mcp_config*.
-
-    Creates a minimal ``{'mcpServers': {}}`` skeleton when *mcp_config* is
-    ``None`` — the same None-skeleton path ``_inject_plan_tools_mcp`` uses.
-    This is what lets the reviewer (which declares NO ``'orchestrator'``
-    family, so its ``mcp_config`` would otherwise stay ``None``) still
-    acquire the verdict-tools server: the family check that gates this
-    injector (PRD task β's spawn-site gate) is independent of the
-    ``'orchestrator'`` gate, so a role with only ``'verdict_tools'`` in
-    ``mcp_families`` gets a config built from scratch here.
-
-    ``role.name`` is passed as ``--verdict-role`` — the authoritative
-    selector for both the single tool the verdict-tools server registers
-    (judge/merger/reviewer-name, see ``verdict_tools.create_server``) and the
-    ``verdicts/<role>.json`` filename it writes (α's I-AUTHORITATIVE-PATH
-    invariant: never an agent-supplied field). This mirrors the existing
-    review-key convention (``write_review(role.name)`` elsewhere in this
-    file), so ``verdicts/reviewer_comprehensive.json`` mirrors
-    ``reviews/reviewer_comprehensive.json``.
-
-    Modeled on ``_inject_plan_tools_mcp``: same direct-interpreter no-uv hot
-    path (``python_executable=sys.executable``) and the same lane-root and
-    required *task_root* passthrough, so the agent-side verdict-tools server
-    writes ``verdicts/`` to the task root the orchestrator's own
-    ``TaskArtifacts`` reads it from.
-
-    Deliberately passes no ``--session-id`` to ``verdict_tools_mcp_server``,
-    even though the active session id is available here at the ``_invoke``
-    spawn site — see that function's docstring (task 2482 design_decisions
-    #4) for why this is an intentional v1 scope boundary rather than an
-    oversight.
-
-    *markup_outbox* is required, as it is for ``_inject_plan_tools_mcp``: it
-    launches the server with ``--markup-outbox``, which a sandboxed reviewer
-    or judge needs (task 3262).
-    """
-    if not mcp_config:
-        mcp_config = {'mcpServers': {}}
-    mcp_config.setdefault('mcpServers', {})[VERDICT_TOOLS_MCP_SERVER] = verdict_tools_mcp_server(
-        _ORCH_PROJECT_DIR, cwd, role.name, python_executable=sys.executable,
-        meta_root=meta_root_for_worktree(cwd), task_root=task_root,
-        markup_outbox=markup_outbox,
-    )
-    return mcp_config
-
-
-class McpConfigSource(Protocol):
-    """The harness MCP lifecycle's half of an invocation's ``--mcp-config``."""
-
-    def mcp_config_json(
-        self, escalation_url: str | None = None, *, escalation_identity: str | None = None,
-    ) -> dict: ...
-
-
-def escalation_mcp_url(escalation: EscalationConfig) -> str:
-    return f'http://{escalation.host}:{escalation.port}/mcp'
-
-
-def compose_invocation_mcp_config(
-    role: AgentRole,
-    *,
-    mcp: McpConfigSource | None,
-    escalation_url: str | None,
-    escalation_identity: str | None,
-    cwd: Path,
-    task_root: Path,
-    strict_mcp_config: bool,
-    sandboxed: bool,
-) -> dict | None:
-    """The ``mcp_config`` one *role* invocation in *cwd* is dispatched with.
-
-    Each server is gated on ``role.mcp_families`` (W9-η). The ``orchestrator``
-    family takes the harness lifecycle's servers, the escalation one sent as
-    *escalation_identity*. ``plan_tools`` and
-    ``verdict_tools`` each add a stdio server bound to *cwd*. The injectors
-    build a skeleton when the config is None, so the reviewer, which has no
-    ``orchestrator`` family, still gets verdict-tools.
-
-    ``--strict-mcp-config`` stops the CLI from merging in the ambient
-    project and user ``.mcp.json``. Strict scoping does nothing without a
-    truthy ``--mcp-config``, so a strict role whose families composed no
-    servers gets the zero-server config, not the worktree's ambient one.
-
-    A *sandboxed* invocation's plan-tools and verdict-tools cannot write the
-    main checkout's escalation queue, so each spools its markup escalation
-    records to the task-root outbox, which ``TaskWorkflow._invoke`` delivers
-    (tasks 7927, 3262).
-    """
-    mcp_config = None
-    if 'orchestrator' in role.mcp_families and mcp is not None:
-        mcp_config = mcp.mcp_config_json(
-            escalation_url=escalation_url, escalation_identity=escalation_identity,
-        )
-    if 'plan_tools' in role.mcp_families and cwd:
-        mcp_config = _inject_plan_tools_mcp(
-            mcp_config, cwd, role, task_root=task_root, markup_outbox=sandboxed,
-        )
-    if 'verdict_tools' in role.mcp_families and cwd:
-        mcp_config = _inject_verdict_tools_mcp(
-            mcp_config, cwd, role, task_root=task_root, markup_outbox=sandboxed,
-        )
-    if strict_mcp_config and not mcp_config:
-        mcp_config = no_mcp_servers_config()
-    return mcp_config
-
 
 # Roles whose allowed_tools include at least one 'mcp__escalation__escalate*' tool.
 # 'steward' and 'deep_reviewer' are excluded: they run in their own dispatchers
@@ -1106,6 +948,9 @@ class _BriefingLike(Protocol):
     async def build_plan_tightening_prompt(
         self, task: dict, plan: dict, not_touched: list[str],
         worktree: Path | None = ..., context: str | None = ...,
+    ) -> str: ...
+    async def build_rider_offer_prompt(
+        self, task: dict, plan: dict, offers: Sequence[RiderOffer], context: str | None = ...,
     ) -> str: ...
     async def build_plan_schema_repair_prompt(
         self, task: dict, context: str | None = ...,
@@ -2396,15 +2241,15 @@ class TaskWorkflow:
         )
 
     async def _handle_superseded(self, result: MergeOutcome) -> WorkflowOutcome:
-        """Park a single-task workflow whose merge was absorbed by a coalesced train or γ2 chain.
+        """Park a single-task workflow whose merge was absorbed by a coalesced train.
 
         Mirrors the PARK sequence of :meth:`_enter_merge_deferred` without the
         train-only ``_maybe_enqueue_group_merge()`` trigger — a superseded single
         task is not necessarily a train member, so that path must not be invoked.
 
-        The absorbing request's ``mark_member_done`` callback (or the γ2 chain's
-        terminal handler) is responsible for flipping status merge-deferred→done
-        with merged provenance once the absorbing request lands.
+        The absorbing train's ``mark_member_done`` callback is responsible for
+        flipping status merge-deferred→done with merged provenance once the
+        train lands.
         """
         self._enter_phase(WorkflowState.MERGE_DEFERRED)
         await self.scheduler.set_task_status(self.task_id, TaskStatus.MERGE_DEFERRED)
@@ -3392,20 +3237,33 @@ class TaskWorkflow:
     async def _record_task_verify_cache(
         self, result: VerifyResult | None, event_id: int | None, tip: str | TipUnresolved,
     ) -> None:
-        """Record *result*'s admitted greens into the joined cache, citing the workflow_verify row *event_id* at *tip*.
+        """Record *result*'s admitted greens into the joined cache, citing the workflow_verify row *event_id* at *tip*,
+        and admit its test-unit reports citing that row, whether or not the cache joined.
 
-        Records nothing outside the cache, without a cache record, a row id, or
+        Records no green outside the cache, without a cache record, a row id, or
         a resolved tip. The task role writes no consumed rows: I6 is merge-role only.
         """
-        registry = self._verify_cache.registry if self._verify_cache is not None else None
-        if registry is None or result is None or result.cache_record is None or event_id is None or not isinstance(tip, str):
+        await self._admit_test_units(result, event_id)
+        access = self._verify_cache
+        if access is None or result is None or event_id is None:
             return
         assert self.event_store is not None  # event_id is one of its rows
+        registry = access.registry
+        if registry is None or result.cache_record is None or not isinstance(tip, str):
+            return
         await record_greens(
             registry, result.cache_record,
             flake_suppressed=result.flake_suppression is not None,
             evidence=VerifyEvidenceRef(event_id, self.event_store.run_id, tip, result.passed),
         )
+
+    async def _admit_test_units(self, result: VerifyResult | None, event_id: int | None) -> None:
+        """Admit *result*'s test-unit reports citing its verify row *event_id*; without a row they cite nothing."""
+        access = self._verify_cache
+        if access is None or access.units is None or result is None or result.test_units is None or event_id is None:
+            return
+        assert self.event_store is not None  # event_id is one of its rows
+        await access.units.admit(result.test_units, evidence_event_id=event_id, run_id=self.event_store.run_id)
 
     async def _record_green_after_red(self, event_id: int | None, tip: str | TipUnresolved) -> None:
         """Link the green workflow_verify row *event_id* at *tip* to the red it followed, if any."""
@@ -3451,7 +3309,8 @@ class TaskWorkflow:
         )
 
     async def _record_task_verify_red(self, result: VerifyResult, *, attempt_id: int) -> None:
-        """Record the red verdict *result* of verify attempt *attempt_id* as a task_verify_red row."""
+        """Record the red verdict *result* of verify attempt *attempt_id* as a task_verify_red row, and
+        admit its test-unit reports citing that row: an implement-phase red writes no workflow_verify row."""
         if self.event_store is None:
             return
         self._verify_red_event_id = await record_task_verify_red(
@@ -3463,6 +3322,7 @@ class TaskWorkflow:
             runner=verdict_runner(self._task_verify, self.task_id, attempt_id),
             outcomes_db=verify_outcomes_db(self.config.project_root),
         )
+        await self._admit_test_units(result, self._verify_red_event_id)
 
     async def _restamp_branch_base_if_no_own_commits(self) -> bool:
         """Re-stamp ``branch_base_sha`` to the tip when the branch holds no work of its own.
@@ -6859,6 +6719,8 @@ class TaskWorkflow:
             if stale is not None and stale.state is PlanState.SHELL:
                 self.artifacts.artifact_path('plan.json').unlink(missing_ok=True)
 
+        self._abandon_unfinished_rider_pass()
+
         # A replan ruling resolved after the plan's confirmation retires it
         # before the state dispatch reads it, so `case _:` plans fresh (task 7708).
         superseded = await self._retire_superseded_plan()
@@ -6927,6 +6789,8 @@ class TaskWorkflow:
                         reconciled, current_main,
                     )
                     if skipped is not None:
+                        if skipped is WorkflowOutcome.PLANNED:
+                            await self._offer_riders()
                         return skipped
                     # A pre-flight check inside _apply_revalidation_skip declined
                     # the skip (e.g. a plan check, or plan.lock contended) —
@@ -7002,6 +6866,8 @@ class TaskWorkflow:
         ):
             return outcome
 
+        await self._offer_riders()
+
         logger.info(
             f'Task {self.task_id}: plan created with '
             f'{len(self.plan.get("prerequisites", []))} prerequisites, '
@@ -7068,9 +6934,250 @@ class TaskWorkflow:
             )
         # self.modules/_module_configs already updated by
         # _reconcile_plan_scope on success (unchanged if the module set is).
-
         await self._write_decisions_to_memory()
         return None
+
+    async def _offer_riders(self) -> None:
+        """Offer held follow-ups to this host at its plan boundary (plans/followup-riders-prd.md §4.1).
+
+        Glue only: which riders are offered is ``orchestrator/src/orchestrator/riders.py``'s to
+        say, and what a pass's answers do to the plan ``plan_riders.py``'s. In observe mode, and
+        for a shadow host outside the sample, the offers are only recorded; otherwise one architect
+        pass answers them (:meth:`_run_rider_pass`). Total: every failed step is one
+        ``rider_offers_skipped`` or ``rider_pass_failed`` row, and the plan outcome never changes. A host that may not
+        take riders reads no pool. Only ``_plan`` calls this, never ``_settle_architect_plan``:
+        an EXECUTE growth revalidation also runs that tail and would offer the same dispatch twice.
+        """
+        riders = self.config.riders
+        if riders.enabled is not True:
+            return
+        host = host_view(self.task, self.modules)
+        if host is None or not may_take_riders(host, exclude_prd_hosts=riders.exclude_prd_hosts):
+            return
+        host_id = int(host.task_id)
+        try:
+            rows = await self.scheduler.read_tasks(statuses=[TaskStatus.PENDING])
+            offers = select_rider_offers(
+                host, rows, self.scheduler.lock_keys_for,
+                lock_depth=self.config.lock_depth,
+                max_offers=riders.max_offers,
+                exclude_prd_hosts=riders.exclude_prd_hosts,
+            )
+        except TaskStoreUnreadable as exc:
+            self._emit_rider_offers_skipped(host_id, SkipReason.POOL_UNREADABLE, exc)
+            return
+        except Exception as exc:
+            logger.warning('Task %s: rider selection failed; no riders offered', self.task_id, exc_info=True)
+            self._emit_rider_offers_skipped(host_id, SkipReason.SELECTION_FAILED, exc)
+            return
+        if not offers:
+            return
+        mode = pass_mode(
+            riders.mode, run_id=self._process_run_id or '', host_id=host_id, sample=riders.shadow_sample,
+        )
+        if mode is not RiderMode.OBSERVE:
+            await self._run_rider_pass(host, offers, mode)
+            return
+        applied = await self._apply_rider_offers(host_id, offers, (), mode)
+        self._emit_rider_offers(host_id, offers, applied, mode)
+
+    async def _run_rider_pass(self, host: HostView, offers: Sequence[RiderOffer], mode: RiderMode) -> None:
+        """One architect pass that answers *offers*, then the store and the events (PRD §4.3).
+
+        ``orchestrator/src/orchestrator/plan_riders.py`` decides what the pass came to. Whatever
+        that is, the host's dispatch goes on: a discarded pass leaves the plan it began with.
+        Shadow mode always puts that plan back and only records the verdicts. Offer mode keeps the
+        settled plan and has the store carry the accepted riders. In both, the offers leave
+        plan.json when the pass ends. A pass cancelled before the store answers puts the host's plan
+        back and drops its session sidecar, or the next architect dispatch would resume this pass.
+        No path here writes ``metadata.files`` or a lock: an accepted rider's lock keys are inside
+        the host's. A dispatch runs one pass, because ``_plan``, the only caller above this, runs
+        once per dispatch.
+        """
+        assert self.artifacts is not None
+        host_id = int(host.task_id)
+        carries = mode is RiderMode.OFFER
+        host_plan = self.artifacts.read_plan()
+        began = opened_pass(
+            host_plan, offers, host_keys=host.keys, host_item_count=host_item_count(self.task),
+        )
+        try:
+            self._restore_plan(began)
+            result = await self._invoke_rider_pass(offers)
+            settlement = self._settle_rider_pass(began, invoked=result is not None and result.success)
+            self._restore_plan(settlement.plan if carries else host_plan)
+            applied = await self._apply_rider_offers(host_id, offers, settlement.verdicts, mode)
+        except BaseException:
+            self._restore_plan_under_exception(host_plan)
+            self.artifacts.clear_agent_session()
+            raise
+        if carries:
+            settlement = await self._carry_riders(began, settlement, applied)
+        self._emit_rider_offers(host_id, offers, applied, mode)
+        self._emit_rider_settlement(host_id, settlement, result, mode, carried=carries)
+
+    def _settle_rider_pass(self, began: dict[str, Any], *, invoked: bool) -> RiderSettlement:
+        """What the pass that opened as *began* came to; a plan it left that cannot be read discards it."""
+        assert self.artifacts is not None
+        try:
+            return settle_pass(
+                began, self.artifacts.read_plan(), invoked=invoked, holds_host_locks=self._holds_exactly_the_locks_of,
+            )
+        except Exception:
+            logger.warning(
+                'Task %s: the rider pass left an unreadable plan; its plan edits are discarded',
+                self.task_id, exc_info=True,
+            )
+            return invalid_pass(began, RiderPassFault.INVOCATION_ERROR)
+
+    async def _carry_riders(
+        self, began: dict[str, Any], settlement: RiderSettlement, applied: RiderApplyResult | None,
+    ) -> RiderSettlement:
+        """Bring the settled plan and ``self.task`` in line with what the store *applied*; None is a failed call.
+
+        A failed call discards the pass: its riders are still in the pool, so doing their steps
+        here would do that work twice. The store has answered by now, so the closed plan is
+        written before anything here awaits: a cancellation cannot lose a rider the store carries.
+        """
+        if applied is None:
+            if settlement.fault is None:
+                settlement = invalid_pass(began, RiderPassFault.APPLY_FAILED)
+        else:
+            settlement = apply_outcomes(settlement, applied_outcomes(applied))
+        self._restore_plan(closed_pass(settlement.plan))
+        if applied is not None and applied.host is not None:
+            await self._take_carried_host(applied.host)
+        return settlement
+
+    def _abandon_unfinished_rider_pass(self) -> None:
+        """Undo the rider pass an earlier process died in, before this dispatch reads its plan.
+
+        The plan still offers its riders then, and may hold one the store never carried. The pending
+        resume is that pass's own session, so it goes too.
+        """
+        assert self.artifacts is not None
+        plan = self.artifacts.peek_plan()
+        undone = abandoned_pass(plan)
+        if undone == plan:
+            return
+        self.artifacts.write_plan(undone)
+        self._clear_pending_resume()
+        logger.warning(
+            'Task %s: an earlier process died in its rider pass; rolled back its offers to riders %s',
+            self.task_id, list(offered_riders(plan)),
+        )
+
+    async def _take_carried_host(self, host: CarriedHost) -> None:
+        """Take the host text and items a carry wrote, and move the plan's text fingerprint with them.
+
+        The fingerprint moves only when the plan was written for the text the store read before the
+        carry. If someone edited the task meanwhile it stays, so the next dispatch sees that drift
+        (plans/task-amendment-delivery-prd.md C1).
+        """
+        assert self.artifacts is not None
+        self.task['details'] = host.details
+        if host.followup_items:
+            self._mutable_task_metadata()[FOLLOWUP_ITEMS_METADATA_KEY] = [
+                item.model_dump(mode='json') for item in host.followup_items
+            ]
+        if self._stamped_task_text_fp() != host.text_fp_before:
+            return
+        stamped = self.artifacts.stamp_plan_provenance(self.session_id, task_text_fp=host.text_fp_after)
+        self.plan = stamped.to_json()
+        await self._mirror_plan_text_fp(host.text_fp_after, stamped.lifecycle.created_at)
+
+    async def _invoke_rider_pass(self, offers: Sequence[RiderOffer]) -> AgentResult | None:
+        """Run the architect once over *offers*; None when the run raised.
+
+        Its exit reports are discarded: they would judge a task whose plan is already settled.
+        """
+        assert self.artifacts is not None
+        assert self.worktree is not None
+
+        async def build_prompt() -> str:
+            return await self.briefing.build_rider_offer_prompt(self.task, self._live_plan(), offers)
+
+        reports_before = read_exit_reports(self.artifacts)
+        try:
+            return await self._invoke(
+                ARCHITECT, build_prompt, self.worktree,
+                trigger=self._pass_cause().at(SpawnSite.ARCHITECT_RIDER_PASS),
+            )
+        except Exception:
+            logger.warning('Task %s: the rider pass raised; its plan edits are discarded', self.task_id, exc_info=True)
+            return None
+        finally:
+            discard_reports_written_since(self.artifacts, reports_before)
+
+    def _holds_exactly_the_locks_of(self, files: Sequence[str]) -> bool:
+        needed = derive_modules(list(files), self.config.lock_depth, task_id=self.task_id)
+        return set(needed) == set(self.modules)
+
+    async def _apply_rider_offers(
+        self, host_id: int, offers: Sequence[RiderOffer], verdicts: Sequence[RiderVerdict], mode: RiderMode,
+    ) -> RiderApplyResult | None:
+        """Send *offers*, with their *verdicts* when a pass answered them, to the store; None after a recorded failure."""
+        try:
+            return apply_result(await self.scheduler.dispatch_tool(
+                'apply_rider_verdicts',
+                {
+                    'project_root': str(self.config.project_root),
+                    'host_id': host_id,
+                    'offers': wire_offers(offers, verdicts),
+                    'mode': mode.value,
+                },
+                timeout=15,
+            ))
+        except Exception as exc:
+            logger.warning('Task %s: rider offers not recorded: %s', self.task_id, exc)
+            self._emit_rider_offers_skipped(host_id, SkipReason.LEDGER_WRITE_FAILED, exc)
+            return None
+
+    def _emit_rider_offers(
+        self, host_id: int, offers: Sequence[RiderOffer], applied: RiderApplyResult | None, mode: RiderMode,
+    ) -> None:
+        """One ``rider_offered`` row per offer the store recorded, so runs.db and the ledgers agree."""
+        recorded = {} if applied is None else applied_outcomes(applied)
+        for offer in offers:
+            if offer.rider_id in recorded:
+                self._emit_rider_event(EventType.rider_offered, {
+                    'host': host_id, 'rider': offer.rider_id, 'rank': offer.rank,
+                    'relation': offer.relation, 'mode': mode.value,
+                })
+
+    def _emit_rider_settlement(
+        self, host_id: int, settlement: RiderSettlement, result: AgentResult | None, mode: RiderMode,
+        *, carried: bool,
+    ) -> None:
+        """The rows of one finished pass: each final verdict, the carries when *carried*, the fault if any, and its cost."""
+        for verdict in settlement.verdicts:
+            self._emit_rider_event(EventType.rider_verdict, {
+                'mode': mode.value, 'host': host_id, 'rider': verdict.rider_id, 'verdict': verdict.verdict.value,
+                'reason': verdict.reason, 'authority': verdict.authority.value,
+            })
+            if carried and verdict.accepted:
+                self._emit_rider_event(EventType.rider_carried, {'host': host_id, 'rider': verdict.rider_id})
+        if settlement.fault is not None:
+            self._emit_rider_event(
+                EventType.rider_pass_failed, {'host': host_id, 'reason': settlement.fault.value},
+            )
+        accepted = sum(verdict.accepted for verdict in settlement.verdicts)
+        self._emit_rider_event(EventType.rider_pass, {
+            'mode': mode.value, 'host': host_id, 'offers': len(settlement.verdicts),
+            'accepted': accepted, 'declined': len(settlement.verdicts) - accepted,
+            'cost_usd': result.cost_usd if result else 0.0,
+            'duration_ms': result.duration_ms if result else 0,
+            'turns': result.turns if result else 0,
+        })
+
+    def _emit_rider_event(self, event_type: EventType, data: dict[str, Any]) -> None:
+        if self.event_store:
+            self.event_store.emit(event_type, task_id=self.task_id, phase='plan', data=data)
+
+    def _emit_rider_offers_skipped(self, host_id: int, reason: SkipReason, error: BaseException) -> None:
+        self._emit_rider_event(EventType.rider_offers_skipped, {
+            'host': host_id, 'reason': reason.value, 'error': f'{type(error).__name__}: {error}',
+        })
 
     def _completion_prompt_builder(self) -> PromptBuilder:
         """The completion pass's prompt builder: the architect finishes the PARTIAL plan on disk.
@@ -7846,6 +7953,7 @@ class TaskWorkflow:
         """
         assert self.artifacts is not None and self.initial_plan is not None
         self.artifacts.write_plan(self.initial_plan)
+        self._abandon_unfinished_rider_pass()
         if self.initial_plan_origin == 'injected':
             self.artifacts.confirm_injected_plan()
         plan = self.artifacts.read_plan_model()
@@ -11808,6 +11916,13 @@ class TaskWorkflow:
                 self.metrics.execute_iterations - self.metrics.progress_resume_total
                 >= iteration_cap
             ):
+                undone = self.artifacts.get_pending_steps()
+                if only_rider_steps(undone):
+                    logger.info(
+                        'Task %s: EXECUTE ends at its iteration cap with only rider steps undone: %s',
+                        self.task_id, [step.get('id') for step in undone],
+                    )
+                    return await self._finish_execute()
                 # Iteration cap reached (progress-resumes excluded from the
                 # count — see progress_resume_total above).  If the most-recent
                 # batch of iterations were all zero-output timeouts
@@ -13419,6 +13534,8 @@ class TaskWorkflow:
                 verify: TaskVerifyPort = (
                     run_scoped_verification if self._task_verify is None else self._task_verify
                 )
+                # A re-run of the same tree after an infra red is a retry verify (A8.8 row 10).
+                retried: RetryKeyword = {'retry': True} if infra_attempt > 0 else {}
                 async with (
                     self.git_ops.task_verify_lease(self.worktree),
                     self.git_ops.lane_in_use(self.worktree),
@@ -13432,6 +13549,7 @@ class TaskWorkflow:
                         force_workspace=self._train is not None,
                         role='task',
                         event_store=self.event_store,
+                        **retried,
                     )
             except VerifyInfraError as exc:
                 last_infra_exc = exc
@@ -15373,8 +15491,6 @@ class TaskWorkflow:
                     # a silent drop.  Leave attached=False so control falls
                     # through to register_and_enqueue_merge_request, giving the
                     # new tip its own merge+verify on its own future.
-                    # Full registry slot-handoff (gen-(n+1) coordination) remains
-                    # γ3 / task-1641 scope; this removes the silent no-op.
                     logger.info(
                         f'Task {self.task_id}: ATTACH_AND_CHAIN — SUPERSET delta '
                         f're-enqueued independently for its own merge+verify pass.'
@@ -15529,10 +15645,6 @@ class TaskWorkflow:
         from orchestrator.merge_lane import (
             MAIN_HEALTH_RED_REASON_PREFIX,
             TRANSIENT_INFRA_REASON_PREFIX,
-        )
-        from orchestrator.merge_lane.worker import (
-            DROPPED_PLAN_TARGETS_REASON_PREFIX,
-            POST_MERGE_EQUIVALENCE_FAILED_REASON_PREFIX,
         )
         if (
             merge_phase
@@ -17716,75 +17828,36 @@ class TaskWorkflow:
 
         scope = invocation_scope(self.config, role)
 
-        # The full contract write set (worktree root + carve-outs) rides on
-        # sandbox_extras via compute_write_set — the INV-5 single source —
-        # alongside scope's sandbox-on gate, so a broken half-state (extras
-        # without the gate) never arises. compute_write_set is allowed to raise
-        # on a malformed worktree (fail-loud; the fail-closed
-        # backend-unavailable posture is a separate concern, not folded in here).
-        # A docs-only declared scope also grants the main checkout's .git and
-        # those paths: write_set.py::compute_write_set owns that gate. Only a
-        # role that edits files is handed the scope; the read-only roles never
-        # commit to main (task 3262).
-        sandbox_modules = scope.sandbox_modules
-        sandbox_extras = None
-        tool_env: dict[str, str] = {}
-        if sandbox_modules is not None:
-            write_set = compute_write_set(
-                cwd, task_id=self.task_id, task_root=self._artifact_roots(cwd)[1],
-                declared_files=(
-                    (self._task_files or list(declared_files(task_metadata))) if role.edits_files
-                    else None
-                ),
-                backend=parse_backend(backend_val),
-            )
-            tool_env = sandbox_tool_env(write_set)
-            if write_set.docs_main_paths:
-                logger.info(
-                    'Task %s: %s granted the main checkout for its docs-only scope: %s',
-                    self.task_id, role.name, [str(p) for p in write_set.docs_main_paths],
-                )
-            # Pre-create the carve-outs ensure_sandbox_dirs owns OUTSIDE the
-            # sandbox at this single INV-5/D11 write-set consumption point, so
-            # they exist before sandbox_extras (below) is built — see
-            # ensure_sandbox_dirs for which ones and the backend rationale.
-            self._ensure_sandbox_dirs(write_set)
-            sandbox_extras = [str(p) for p in write_set.writable_paths()]
-            # Fail-CLOSED (task 2908, PRD D4 / INV-4): refuse to dispatch this
-            # sandboxed role when no OS backend resolves rather than silently
-            # running unconfined. backend=none is the explicit operator escape
-            # hatch (runs UNSANDBOXED with a WARN, no refusal); a
-            # required-yet-unavailable backend raises SandboxUnavailable, which
-            # propagates out of _invoke to refuse the invocation. On the
-            # non-refusing path _guard_sandbox returns the resolved backend,
-            # which we record here via the per-invocation sandbox_applied event
-            # (task 2909 β2, PRD §Goal 3 / INV-2): real backend AND the
-            # none-escape hatch both emit sandbox_applied, while a refusal
-            # instead emits sandbox_unavailable inside the guard — so every
-            # sandboxed invocation emits exactly one of the two.
-            resolved_backend = self._guard_sandbox(role.name)
-            self._emit_sandbox_applied(role.name, resolved_backend, write_set)
-            # Never start a sandboxed agent on residue; see stale_pick_markers.py.
-            await asyncio.to_thread(clear_stale_pick_markers, cwd)
-
-        # Warn once per workflow instance when an escalation-capable role is
-        # dispatched without an escalation queue wired up.
-        self._maybe_warn_missing_escalation(role.name)
-
-        strict_mcp = scope.strict_mcp_config
-        agent_id = caller_agent_id(self.task_id, role.name)
-        mcp_config = compose_invocation_mcp_config(
+        # Every sandboxed invocation emits exactly one event: sandbox_applied
+        # here (a real backend or the backend=none escape hatch), or
+        # sandbox_unavailable from _guard_sandbox, which refuses the
+        # invocation (PRD os-sandbox D4 / INV-2).
+        launch = await prepare_launch(
             role,
+            scope,
+            worktree=cwd,
+            task_id=str(self.task_id),
+            task_root=self._artifact_roots(cwd)[1],
+            cli_backend=backend_val,
+            declared_files=self._task_files or list(declared_files(task_metadata)),
             mcp=self.mcp,
             escalation_url=(
                 escalation_mcp_url(self.config.escalation) if self.escalation_queue else None
             ),
-            escalation_identity=agent_id,
-            cwd=cwd,
-            task_root=self._artifact_roots(cwd)[1],
-            strict_mcp_config=strict_mcp,
-            sandboxed=scope.sandboxed,
+            resolve_backend=partial(self._guard_sandbox, role.name),
         )
+        if launch.sandbox is not None:
+            self._emit_sandbox_applied(role.name, launch.sandbox.backend, launch.sandbox.write_set)
+            if launch.sandbox.write_set.docs_main_paths:
+                logger.info(
+                    'Task %s: %s granted the main checkout for its docs-only scope: %s',
+                    self.task_id, role.name,
+                    [str(p) for p in launch.sandbox.write_set.docs_main_paths],
+                )
+
+        # Warn once per workflow instance when an escalation-capable role is
+        # dispatched without an escalation queue wired up.
+        self._maybe_warn_missing_escalation(role.name)
 
         # Session-resume lifecycle: if the harness recovered a sidecar that
         # matches the role we're about to invoke, resume the prior session
@@ -18069,7 +18142,7 @@ class TaskWorkflow:
         if role.name == 'architect':
             self._architect_spawn_session_id = session_id_val
 
-        agent_env = self._build_agent_env(role, tool_env)
+        agent_env = self._build_agent_env(role, launch.tool_env)
         billing = invocation_billing_mode(
             self.config.billing_mode, backend=backend_val, child_env=agent_env, role=role.name,
         )
@@ -18101,7 +18174,14 @@ class TaskWorkflow:
                     api_health=self._api_health,
                     task_id=str(self.task_id),
                     role=role.name,
-                    invoke_fn=invoke_agent,
+                    invoke_fn=AttemptLauncher(
+                        executor=LocalExecutor(invoke_agent),
+                        project_id=self.config.fused_memory.project_id,
+                        task_id=str(self.task_id),
+                        claimant=self.claimant_run_id,
+                        role=role.name,
+                        billing=billing,
+                    ),
                     build_prompt=build_prompt,
                     system_prompt=system_prompt,
                     cwd=cwd,
@@ -18110,13 +18190,13 @@ class TaskWorkflow:
                     max_budget_usd=budget,
                     allowed_tools=role.allowed_tools or None,
                     disallowed_tools=role.disallowed_tools or None,
-                    mcp_config=mcp_config,
-                    strict_mcp_config=strict_mcp,
+                    mcp_config=launch.mcp_config,
+                    strict_mcp_config=scope.strict_mcp_config,
                     claude_md_in_system_prompt=scope.claude_md_in_system_prompt,
                     codex_auth=scope.codex_auth,
                     output_schema=output_schema,
-                    sandbox_modules=sandbox_modules,
-                    sandbox_extras=sandbox_extras,
+                    sandbox_modules=scope.sandbox_modules,
+                    sandbox_extras=launch.sandbox_extras,
                     canon_root=self.config.build_canon.root,
                     effort=effort_val,
                     backend=backend_val,
@@ -18160,7 +18240,10 @@ class TaskWorkflow:
                     # by UsageGate account failover (wired in runner.py for eval mode).
                     # Every role names itself to the ambient .mcp.json's escalation
                     # entry (task 9817).
-                    env_overrides={**(agent_env or {}), ESCALATION_IDENTITY_ENV: agent_id},
+                    env_overrides={
+                        **(agent_env or {}),
+                        ESCALATION_IDENTITY_ENV: caller_agent_id(self.task_id, role.name),
+                    },
                     # Spawn-identity env for the SessionStart hook (task 2512) —
                     # independent of env_overrides (None by default for
                     # merger/judge/reviewer); spawn_env is built for every role.
@@ -18266,7 +18349,7 @@ class TaskWorkflow:
                 else:
                     discard_record_dir(pytest_record_dir)
         completed_at = datetime.now(UTC).isoformat()
-        if sandbox_modules is not None:
+        if launch.sandbox is not None:
             # The marker its sandboxed git could not delete; see stale_pick_markers.py.
             await asyncio.to_thread(clear_stale_pick_markers, cwd)
 
@@ -20135,38 +20218,11 @@ class TaskWorkflow:
                     self.task_id, server, exc_info=True,
                 )
 
-    def _ensure_sandbox_dirs(self, write_set: WriteSet) -> None:
-        """Pre-create the carve-outs ``orchestrator.agents.write_set.ensure_sandbox_dirs``
-        owns OUTSIDE the sandbox before dispatch — see that helper for which
-        ones and why neither the pure ``compute_write_set`` nor either backend
-        can materialize them from inside the sandbox.
-
-        This wrapper owns the operator-facing failure posture: best-effort, so
-        for each path that could not be created it WARNs with the task_id and
-        THAT path, then CONTINUES. The backends' own notice of the dropped grant
-        names no task; this is the orchestrator-log signal an operator can
-        triage. A missing carve-out degrades the one capability that writes
-        beneath it, not the agent's task, so aborting the whole dispatch would
-        be a disproportionate fail-closed.
-
-        The codex rows are the exception: fail-loud, so their OSError propagates out of
-        _invoke (``orchestrator/src/orchestrator/agents/write_set.py::ensure_codex_home``).
-        """
-        for failed_path in ensure_sandbox_dirs(write_set):
-            logger.warning(
-                'task %s: could not pre-create %s outside the sandbox — both '
-                'backends skip a nonexistent writable path, so this carve-out '
-                'will be dropped from the sandbox and in-sandbox writes beneath '
-                'it will fail with EACCES',
-                self.task_id,
-                failed_path,
-            )
-
-    def _guard_sandbox(self, role_name: str) -> str:
+    def _guard_sandbox(self, role_name: str) -> ResolvedBackend:
         """Fail-CLOSED sandbox check for the sandboxed-dispatch call-site (task 2908).
 
-        Called from :meth:`_invoke` inside the ``config.sandbox.enabled +
-        role.sandboxed`` block. Delegates backend resolution to
+        The backend resolution ``agent_preparation.py::prepare_launch`` runs for
+        a sandboxed role. Delegates backend resolution to
         ``sandbox_dispatch.resolve_backend_or_refuse`` and RETURNS the resolved
         backend string (``'none'``/``'landlock'``/``'bwrap'``) on the
         non-refusing path — the single authoritative value :meth:`_invoke`

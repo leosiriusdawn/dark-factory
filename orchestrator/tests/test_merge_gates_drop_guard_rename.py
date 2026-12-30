@@ -45,11 +45,12 @@ from collections.abc import Callable, Sequence
 from pathlib import Path
 
 import pytest
+from _git import run as _run
 from _git_fixtures import seed_repo
 from _resolution_merges import resolution_merge
 
 from orchestrator.config import GitConfig
-from orchestrator.git_ops import GitOps, _run
+from orchestrator.git_ops import GitOps
 from orchestrator.merge_lane.gates import _check_plan_targets_in_tree
 
 pytestmark = pytest.mark.medium
@@ -490,7 +491,7 @@ class TestDropGuardSuppressionIsContentVerified:
 # ---------------------------------------------------------------------------
 # Binary staging — the same esc-6436-4 shape with an UNDECODABLE payload.
 #
-# ``git_ops._run`` returns ``stdout.decode()``, so any content probe that
+# ``git_run.py::run_in_worktree`` decodes stdout strictly, so any content probe that
 # reads a blob as text raises ``UnicodeDecodeError`` on a binary file.  That
 # exception escapes the guard entirely: ``merge_queue.classify_and_merge``
 # re-raises it after cleaning up the merge worktree, so the merge dies with a

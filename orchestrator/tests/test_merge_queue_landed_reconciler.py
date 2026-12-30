@@ -34,6 +34,7 @@ from escalation.queue import EscalationQueue
 
 from orchestrator.delivered_checks import DeliveredChecksBlock
 from orchestrator.git_ops import AdvanceOutcome
+from orchestrator.merge_lane.landed_disposition import LandedDisposition
 from orchestrator.merge_lane.landed_outbox import LandedOutbox, LandedRow
 from orchestrator.merge_lane.worker import (
     _journal_landed_then_advance,
@@ -860,6 +861,7 @@ class TestReconcileLandedRowDeliveredChecksGuard:
             )
 
         assert disposition == 'delivered_checks_withheld'
+        assert disposition is LandedDisposition.DELIVERED_CHECKS_WITHHELD
         scheduler.mark_done.assert_not_called()
         assert outbox.lookup('Z') is not None, (
             'the row is the only record of the crash-window intent'

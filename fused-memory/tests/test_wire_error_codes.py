@@ -53,6 +53,7 @@ from fused_memory.backends.task_backend_errors import (
     MetadataTooDeepError,
     NoFieldsToUpdateError,
     PinnedPriorityRefusedError,
+    RiderWriteAuthorityError,
     StatusCensusUnavailable,
     StatusWriteAuthorityError,
     TaskmasterError,
@@ -83,6 +84,7 @@ WIRE_CODES: dict[type[BaseException], str] = {
     LegacyCancelReasonRefusedError: 'LegacyCancelReasonRefusedError',
     DeclaredScopeWriteAuthorityError: 'DeclaredScopeWriteAuthorityError',
     PinnedPriorityRefusedError: 'PinnedPriorityRefusedError',
+    RiderWriteAuthorityError: 'RiderWriteAuthorityError',
     FollowupItemsRefusedError: 'FollowupItemsRefusedError',
     DependencyCycle: 'DependencyCycle',
     MetadataNotAnObjectError: 'MetadataNotAnObjectError',
@@ -214,6 +216,10 @@ _ERROR_DICT_CASES: list[tuple[type[TaskmasterError | WriteModeError], Callable[[
     (
         PinnedPriorityRefusedError,
         lambda cls: cls('42', "priority='pinned' is effective-only"),
+    ),
+    (
+        RiderWriteAuthorityError,
+        lambda cls: cls('42', ('rider_of',)),
     ),
     (
         FollowupItemsRefusedError,

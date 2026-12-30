@@ -1,15 +1,16 @@
-"""Review Phase 1 spawns the configured checks in the main checkout, even one moved after its venv was built.
+"""Review Phase 1 spawns the configured checks in its own worktree, out of reach of the main checkout's venv.
 
-Drives the public ``ReviewCheckpoint.run_focused`` with a real config and the
-real verify spawn path.  The only double is ``uv`` itself: a fake on PATH that
-behaves like uv where this bug lives.  It uses ``<cwd>/.venv`` (building it
-when absent), trusts packages already installed there, and execs
+Drives the public ``ReviewCheckpoint.run_focused`` with a real config, the real
+``run_phase1`` and the real verify spawn path.  Besides the reviewer, the only
+double is ``uv``: a fake on PATH that uses ``<cwd>/.venv`` (building it when
+absent), trusts packages already installed there, and execs
 ``.venv/bin/<tool>``, printing uv's own "Failed to spawn" text when that exec
 fails.
 """
 
 from __future__ import annotations
 
+import functools
 import json
 import os
 import shlex
@@ -22,11 +23,14 @@ from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from _git_fixtures import seed_repo
 from _venv_fixtures import make_venv
 from shared.cli_result import AgentResult
 
 from orchestrator.config import OrchestratorConfig
+from orchestrator.git_ops import GitOps, WorktreeKind
 from orchestrator.review_checkpoint import ReviewCheckpoint, ReviewReport
+from orchestrator.review_phase1 import run_phase1
 
 pytestmark = [pytest.mark.asyncio, pytest.mark.usefixtures('code_default_config'), pytest.mark.medium]
 
@@ -95,8 +99,7 @@ class Scene:
 def scene(monkeypatch: pytest.MonkeyPatch) -> Iterator[Scene]:
     with tempfile.TemporaryDirectory(prefix='df-7077-phase1-spawn-') as scratch:
         root = Path(scratch)
-        project = root / 'checkout'
-        project.mkdir()
+        project = seed_repo(root / 'checkout')
         assert '/tmp/pytest' not in str(project), (
             f'{project} contains "/tmp/pytest", which ReviewCheckpoint._run_review refuses '
             'as a project_root; this fixture must live outside pytest basetemp'
@@ -141,7 +144,10 @@ def _checkpoint(project: Path) -> ReviewCheckpoint:
     )
     mcp = MagicMock()
     mcp.mcp_config_json.return_value = {'mcpServers': {}}
-    return ReviewCheckpoint(config, mcp=mcp, usage_gate=None)
+    return ReviewCheckpoint(
+        config, mcp=mcp, usage_gate=None,
+        phase1=functools.partial(run_phase1, config, GitOps(config.git, config.project_root)),
+    )
 
 
 def _saved_report(cp: ReviewCheckpoint, report: ReviewReport) -> dict[str, Any]:
@@ -150,25 +156,38 @@ def _saved_report(cp: ReviewCheckpoint, report: ReviewReport) -> dict[str, Any]:
 
 
 def _phase1_output(report: ReviewReport) -> str:
-    return f'{report.phase1.summary}\n{report.phase1.test_output}\n{report.phase1.type_output}'
+    verify = report.phase1.verify
+    return f'{verify.summary}\n{verify.test_output}\n{verify.type_output}'
 
 
-async def test_relocated_venv_is_rebuilt_and_phase1_measures_the_configured_commands(
+def _file_bytes(root: Path) -> dict[str, bytes]:
+    return {
+        path.relative_to(root).as_posix(): path.read_bytes()
+        for path in root.rglob('*') if path.is_file()
+    }
+
+
+async def test_a_relocated_venv_in_the_main_checkout_does_not_reach_phase1(
     scene: Scene, reviewer: AsyncMock,
 ) -> None:
-    make_venv(scene.project / '.venv', built_at=scene.project.parent / 'my-checkout' / '.venv')
+    relocated = make_venv(
+        scene.project / '.venv', built_at=scene.project.parent / 'my-checkout' / '.venv',
+    )
+    relocated_before = _file_bytes(relocated)
     cp = _checkpoint(scene.project)
 
     report = await cp.run_focused()
 
-    assert report.phase1.passed is True, _phase1_output(report)
+    assert report.phase1.verify.passed is True, _phase1_output(report)
     assert _saved_report(cp, report)['phase1_passed'] is True
+    assert _file_bytes(relocated) == relocated_before
     calls = scene.uv_calls()
     by_tool = {call['argv'][len(_UV_RUN)]: call for call in calls}
     assert sorted(call['argv'][len(_UV_RUN)] for call in calls) == ['mypy', 'pytest']
     assert calls[0]['venv_existed'] is False
+    [tree] = {Path(call['cwd']) for call in calls}
+    assert tree.name.startswith(WorktreeKind.REVIEW_PHASE1.value)
     for call in calls:
-        assert call['cwd'] == str(scene.project)
         assert call['virtual_env'] is None
         assert call['uv_run_recursion_depth'] is None
     pytest_argv = by_tool['pytest']['argv']
@@ -176,16 +195,3 @@ async def test_relocated_venv_is_rebuilt_and_phase1_measures_the_configured_comm
     assert pytest_argv[pytest_argv.index('-m') + 1] == 'not slow and not e2e'
     assert '--ignore=tests/e2e' in pytest_argv
     assert by_tool['mypy']['argv'] == [*_UV_RUN, 'mypy', 'src/solar_challenge']
-
-
-async def test_healthy_venv_is_measured_in_place(scene: Scene, reviewer: AsyncMock) -> None:
-    venv = make_venv(scene.project / '.venv')
-    sentinel = venv / 'sentinel'
-    sentinel.write_text('keep')
-
-    report = await _checkpoint(scene.project).run_focused()
-
-    assert report.phase1.passed is True, _phase1_output(report)
-    calls = scene.uv_calls()
-    assert calls and all(call['venv_existed'] for call in calls)
-    assert sentinel.read_text() == 'keep'

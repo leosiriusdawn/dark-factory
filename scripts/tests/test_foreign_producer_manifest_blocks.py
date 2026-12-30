@@ -13,11 +13,20 @@ import pytest
 import yaml
 from audit_delivered_checks import load_manifest_checks
 from committed_git_repo import committed_repo
+from fixture_consumers import module_consumers_of
 from git_checkout_root import checkout_root_or_skip
 from shared.capability_manifest import load_capability_manifest
 from shared.testing_ceiling_anchors import WHOLE_TREE_SCAN_TEST_TIMEOUT
+from shared.testing_xdist_groups import single_xdist_group
 
-pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT), pytest.mark.medium]
+# One loadgroup worker builds the `live_manifest_rows` module fixture once.
+_LIVE_MANIFEST_ROWS_GROUP_NAME = "foreign_producer_live_manifest_rows"
+pytestmark = [
+    pytest.mark.xdist_group(_LIVE_MANIFEST_ROWS_GROUP_NAME),
+    pytest.mark.whole_tree_guard,
+    pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT),
+    pytest.mark.medium,
+]
 
 # ---------------------------------------------------------------------------
 # The tracked manifest blocks whose PRODUCER lives in another project's
@@ -185,3 +194,11 @@ def test_live_foreign_producer_block_contributes_no_audit_row(
         f"{len(leaked)} audit row(s) {leaked}: its foreign producer is being "
         f"joined by NUMBER to a local task."
     )
+
+
+def test_every_live_manifest_rows_consumer_shares_one_xdist_worker(request):
+    consumers = module_consumers_of(request, "live_manifest_rows")
+    if not consumers:
+        pytest.skip("no live_manifest_rows consumer is selected in this session")
+
+    assert single_xdist_group(consumers) == _LIVE_MANIFEST_ROWS_GROUP_NAME

@@ -377,15 +377,13 @@ def _scanned_names() -> dict[str, str]:
 @functools.cache
 def _live_uses() -> tuple[MovedNameUse, ...]:
     """Every moved-name use in the tracked tree; computed once per session."""
-    leaf = OLD_MODULE.rpartition('.')[2]
+    scanned_names = _scanned_names()
     uses: list[MovedNameUse] = []
     for path in tracked_python_files(_REPO_ROOT):
         if path in _EXCLUDED:
             continue
         source = (_REPO_ROOT / path).read_text(encoding='utf-8', errors='replace')
-        if leaf not in source:
-            continue
-        uses.extend(moved_name_uses(path, source, old_module=OLD_MODULE, moved=_scanned_names()))
+        uses.extend(moved_name_uses(path, source, old_module=OLD_MODULE, moved=scanned_names))
     return tuple(uses)
 
 

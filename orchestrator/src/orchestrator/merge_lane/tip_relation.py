@@ -27,14 +27,9 @@ class TipRelation(Enum):
     - DIVERGENT: neither tip is an ancestor of the other; must be resolved via
       :func:`resolve_divergent` before passing to :func:`decide_attach_action`.
 
-    Consumer wiring (pending as of γ1):
-    - γ2 (task 1640): wires :func:`classify_tip_relation` /
-      :func:`decide_attach_action` into the worker's post-merge-equivalence
-      path to trigger generation auto-chaining; flips ``entry.verifying`` via
-      :meth:`InFlightMergeRegistry.set_verifying`.
-    - γ3 (task 1641): wires :func:`classify_tip_relation` /
-      :func:`decide_attach_action` at the workflow merge-phase submission
-      site to attach as a peer waiter.
+    Consumers: the workflow's merge submission (:func:`resolve_attach_action`),
+    the C3 submit gate (``intake.py::_c3_submit_gate``) and journal recovery
+    (:func:`select_recovery_winner`).
     """
 
     SAME = 'same'
@@ -57,9 +52,6 @@ async def classify_tip_relation(
     3. ``is_ancestor(new_tip, old_tip)`` → SUBSET (new is strictly behind old).
     4. Neither → DIVERGENT (no ancestor relation; caller must use
        :func:`resolve_divergent` to determine the patch-id relationship).
-
-    Consumed by γ2 (worker wiring) and γ3 (workflow caller) via the pure
-    :func:`decide_attach_action` mapping.
     """
     if new_tip == old_tip:
         return TipRelation.SAME
@@ -104,12 +96,10 @@ class AttachAction(Enum):
     - RESNAPSHOT: new tip is a superset and merge hasn't started verifying —
       update snapshot_tip and re-try the merge with the new tip.
     - ATTACH_AND_CHAIN: new tip is a superset but verify is already running —
-      attach as peer and set up gen-2 chaining (γ2 worker wiring).
+      the new tip is not attached; it is enqueued on its own, for its own
+      merge and verify.
     - ATTACH_CONTAINMENT: new tip is a subset — attach as peer; at finalize
       time the worker resolves via containment logic (boundary test 13).
-
-    Consumer wiring (pending as of γ1): γ2 (task 1640) and γ3 (task 1641).
-    See :class:`TipRelation` for per-phase details.
     """
 
     COALESCE = 'coalesce'

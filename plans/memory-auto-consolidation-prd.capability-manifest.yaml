@@ -271,7 +271,7 @@ tasks:
       kind: grep
       pattern: reason_codes
       paths:
-      - fused-memory/src/fused_memory/reconciliation/consolidation_gate.py
+      - fused-memory/src/fused_memory/recon_state/consolidation_gate.py
       expect: present
   - name: closure-uses-4808-helper
     binding: producer:task-4808 upstream (branch task/4808 tip 60e05ccea3, not on
@@ -292,7 +292,7 @@ tasks:
       pattern: '''task_kind'': ''deterministic'''
       paths:
       - fused-memory/src/fused_memory/reconciliation/consolidation_auto_executor.py
-      - fused-memory/src/fused_memory/reconciliation/consolidation_gate.py
+      - fused-memory/src/fused_memory/recon_state/consolidation_gate.py
       expect: present
   - name: stats-disclosed
     binding: summary_pool.py::write_cycle_summary serialises report.stats whole (INV-2/INV-11)

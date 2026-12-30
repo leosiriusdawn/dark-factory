@@ -28,13 +28,14 @@ from typing import Literal
 from unittest.mock import AsyncMock
 
 import pytest
+from _git import run as _run
 from _git_fixtures import RepoSeed, seed_repo
 from _merge_lane_fakes import lane_scene_config
 from shared.branch_names import QueuedBranch
 
 import orchestrator.suffix_graph as suffix_graph
 from orchestrator.config import GitConfig, OrchestratorConfig
-from orchestrator.git_ops import GitOps, _run
+from orchestrator.git_ops import GitOps
 from orchestrator.merge_lane.intake import MERGE_LANES
 from orchestrator.merge_lane.outcome_facts import ConflictEvidence, MergeBlockCategory
 from orchestrator.merge_lane.types import MergeBounceRegistry

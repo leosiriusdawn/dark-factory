@@ -50,6 +50,7 @@ from typing import Any, cast
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from _git import run as _run
 from _git_fixtures import seed_repo
 from _merge_lane_fakes import (
     FakeVerifier,
@@ -93,7 +94,6 @@ from orchestrator.git_ops import (  # noqa: F401
     AdvanceResult,
     GitOps,
     WorktreeInfo,
-    _run,
 )
 from orchestrator.merge_lane import MergeLane
 from orchestrator.merge_lane.disposition import (

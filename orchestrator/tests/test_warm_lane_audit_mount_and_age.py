@@ -283,14 +283,13 @@ class TestAuditAgesALaneByItsRecord:
         row = aged_pool.json_lanes[case.lane]
         assert row['classification'] == case.classification, row
 
-    def test_age_source_is_the_appended_last_column(
+    def test_columns_added_after_classification_keep_their_order(
         self, aged_pool: _AgedPoolReport,
     ) -> None:
         assert len(aged_pool.table_lines) == len(_AGE_CASES), aged_pool.table_lines
         for line in aged_pool.table_lines:
-            fields = line.split()
-            assert fields[-1].startswith('age_source='), line
-            assert fields[-2].startswith('classification='), line
+            keys = [field.partition('=')[0] for field in line.split()]
+            assert keys[-4:] == ['classification', 'age_source', 'plan_sync', 'plan_task'], line
 
     def test_headroom_leaked_counts_the_record_aged_verdicts(
         self, aged_pool: _AgedPoolReport,

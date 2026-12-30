@@ -1,10 +1,10 @@
-"""Tests for fused_memory.reconciliation.flag_shape — the leaf flag-text matcher."""
+"""Tests for fused_memory.recon_state.flag_shape — the leaf flag-text matcher."""
 
 from __future__ import annotations
 
 import pytest
 
-from fused_memory.reconciliation.flag_shape import collect_str_values, contains_any_casefolded
+from fused_memory.recon_state.flag_shape import collect_str_values, contains_any_casefolded
 
 
 class TestContainsAnyCasefolded:

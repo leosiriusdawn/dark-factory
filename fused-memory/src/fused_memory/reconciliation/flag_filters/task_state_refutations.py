@@ -9,7 +9,7 @@ from typing import Any
 from shared.mcp_envelope import McpErrorType
 from shared.task_statuses import TERMINAL
 
-from fused_memory.reconciliation.flag_identity import FamilyMatch, FlagTypeFamily
+from fused_memory.recon_state.flag_identity import FamilyMatch, FlagTypeFamily
 from fused_memory.reconciliation.task_corroboration import safe_get_task, safe_get_task_or_none
 
 logger = logging.getLogger(__name__)

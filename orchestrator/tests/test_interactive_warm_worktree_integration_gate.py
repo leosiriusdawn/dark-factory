@@ -51,11 +51,11 @@ from unittest.mock import patch
 
 import pytest
 from _escalation_server_factory import dark_factory_server
+from _git import run as _run
 from _git_fixtures import seed_repo
 from escalation.queue import EscalationQueue
 
 from orchestrator.config import GitConfig, OrchestratorConfig
-from orchestrator.git_ops import _run
 from orchestrator.harness import Harness
 from orchestrator.warm_lane_pool import LaneState, WarmLanePool
 

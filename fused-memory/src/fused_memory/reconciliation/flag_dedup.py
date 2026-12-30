@@ -317,7 +317,7 @@ because the ledger is absent.
 Public API
 ----------
 Flag identity (signatures, the content fingerprint, marker-key validation and
-flag_type families) lives in :mod:`fused_memory.reconciliation.flag_identity`.
+flag_type families) lives in :mod:`fused_memory.recon_state.flag_identity`.
 
 - ``filter_suppressed(memory_service, project_id, flags, *, run_id)`` — async,
   one indexed ``recon_ledger`` query; drops flags sharing any task_id
@@ -361,16 +361,7 @@ from typing import Any, Literal, NamedTuple, NotRequired, TypedDict
 from shared.task_statuses import TaskStatus
 
 from fused_memory.models.memory import AddMemoryResponse
-from fused_memory.recon_state.recon_ledger import (
-    SUPPRESSION_STATE_ACTIVE,
-    ReconLedgerRecord,
-    nonnegative_int_from_payload,
-)
-from fused_memory.recon_state.standing_decision_constants import (
-    GROUNDS_TOKEN_FAMILIES,
-    STATE_ACTIVE,
-)
-from fused_memory.reconciliation.flag_identity import (
+from fused_memory.recon_state.flag_identity import (
     FamilyMatch,
     FlagSubject,
     FlagTypeFamily,
@@ -381,11 +372,20 @@ from fused_memory.reconciliation.flag_identity import (
     is_valid_marker_task_id,
     parse_flag_subject,
 )
-from fused_memory.reconciliation.flag_record_contract import (
+from fused_memory.recon_state.flag_record_contract import (
     STAGE1_FLAG_MARKER_KIND,
     STAGE1_FLAG_SUPPRESSION_KIND,
     canonical_flag_types,
     normalize_flag_record_metadata,
+)
+from fused_memory.recon_state.recon_ledger import (
+    SUPPRESSION_STATE_ACTIVE,
+    ReconLedgerRecord,
+    nonnegative_int_from_payload,
+)
+from fused_memory.recon_state.standing_decision_constants import (
+    GROUNDS_TOKEN_FAMILIES,
+    STATE_ACTIVE,
 )
 from fused_memory.reconciliation.task_corroboration import (
     MAX_CITED_TASK_STR_CHARS,

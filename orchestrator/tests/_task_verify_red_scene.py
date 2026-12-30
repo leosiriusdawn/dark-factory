@@ -41,6 +41,8 @@ from orchestrator.event_store import EventStore, EventType
 from orchestrator.scheduler import TaskAssignment
 from orchestrator.task_verify_dispatch import DispatchDecision
 from orchestrator.verify import VerifyResult
+from orchestrator.verify_cache.replay import CacheAccess
+from orchestrator.verify_cache.units.verify_record import TestUnitsRecord
 from orchestrator.verify_outcome_store import (
     LOCAL_RUNNER,
     NodeExecution,
@@ -82,14 +84,20 @@ class Verdict:
     category: str = ''
     failing: tuple[str, ...] = ()
     duration_secs: float = 12.345
+    test_units: TestUnitsRecord | None = None
 
 
 def green() -> Verdict:
     return Verdict(passed=True)
 
 
-def red(failing: Sequence[str], *, category: str = 'test_failure', duration_secs: float = 12.345) -> Verdict:
-    return Verdict(passed=False, category=category, failing=tuple(failing), duration_secs=duration_secs)
+def red(
+    failing: Sequence[str], *, category: str = 'test_failure', duration_secs: float = 12.345,
+    test_units: TestUnitsRecord | None = None,
+) -> Verdict:
+    return Verdict(
+        passed=False, category=category, failing=tuple(failing), duration_secs=duration_secs, test_units=test_units,
+    )
 
 
 def infra_red(category: str = 'semaphore_timeout') -> Verdict:
@@ -138,6 +146,7 @@ class ScriptedVerifyPort:
         force_workspace: bool = False,
         role: str = 'task',
         event_store: EventStore | None = None,
+        retry: bool = False,
     ) -> VerifyResult:
         assert self.verdicts, f'verify call {len(self.calls) + 1} was not scripted'
         verdict = self.verdicts.pop(0)
@@ -149,6 +158,7 @@ class ScriptedVerifyPort:
             summary='ok' if verdict.passed else f'{len(verdict.failing)} failed',
             cause_hint=verdict.failing[0] if verdict.failing else '',
             category=verdict.category, duration_secs=verdict.duration_secs, run_key=run_key,
+            test_units=verdict.test_units,
         )
 
     def decision_for(self, task_id: str, attempt_id: int) -> DispatchDecision | None:
@@ -209,13 +219,16 @@ class Dispatch:
 
 
 class TaskVerifyRedScene:
-    def __init__(self, tmp_path: Path, *, max_verify_attempts: int = 5) -> None:
+    def __init__(
+        self, tmp_path: Path, *, max_verify_attempts: int = 5, verify_cache: CacheAccess | None = None,
+    ) -> None:
         self.repo = seed_repo(tmp_path / 'repo', _SEED)
         self.worktree = tmp_path / 'wt'
         git(self.repo, 'worktree', 'add', '-q', '-b', f'task/{TASK_ID}', str(self.worktree))
         self.task_commit = self.commit({SOURCE_FILE: 'def app():\n    return 1\n'}, 'task work')
         self.git_ops = _make_git_ops(self.repo)
         self.max_verify_attempts = max_verify_attempts
+        self.verify_cache = verify_cache
         self.db_path = tmp_path / 'runs.db'
         self.outcomes_db = verify_outcomes_db(self.repo)
         self._dispatches = 0
@@ -329,6 +342,7 @@ class TaskVerifyRedScene:
             mcp=FakeMcp(),
             event_store=store,
             task_verify=port,
+            verify_cache=self.verify_cache,
         )
         workflow.worktree = self.worktree
         self._open_artifacts(workflow)

@@ -214,7 +214,7 @@ from typing import TYPE_CHECKING, Any
 from shared.cli_boundary import LoudArgumentParser, run_cli
 
 from fused_memory.canonical_marker import is_canonical
-from fused_memory.reconciliation.recon_prose_grammar import (
+from fused_memory.recon_state.recon_prose_grammar import (
     LIVE_TASK_STATUS_RE,
     POINT_IN_TIME_CHECK_RE,
     TASK_REF_RE,

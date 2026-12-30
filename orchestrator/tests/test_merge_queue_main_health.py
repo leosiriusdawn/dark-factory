@@ -8,7 +8,9 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import logging
 import time
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Literal, cast
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -19,7 +21,7 @@ from _merge_lane_fakes import FakeVerifier, VerifyScript
 from _orch_helpers import make_placeholder_future
 from shared.branch_names import QueuedBranch
 
-from orchestrator.config import GitConfig, OrchestratorConfig
+from orchestrator.config import GitConfig, ModuleConfig, OrchestratorConfig
 from orchestrator.event_store import EventStore
 from orchestrator.git_ops import GitOps
 from orchestrator.merge_lane.main_health_probe import (
@@ -27,6 +29,7 @@ from orchestrator.merge_lane.main_health_probe import (
     MainHealthProbeHandles,
     _build_main_health_outcome,
     _main_health_fingerprint,
+    classify_main_health_red,
 )
 from orchestrator.merge_lane.post_merge_verify import run_post_merge_verify
 from orchestrator.merge_lane.verify_failure_outcome import TRANSIENT_INFRA_REASON_PREFIX
@@ -596,10 +599,18 @@ class TestDedupeFingerprrintAndCacheReuse:
 # ---------------------------------------------------------------------------
 
 
+class _UnreadableModuleConfigs(list[ModuleConfig]):
+    """Module configs that raise when the probe reads them."""
+
+    def __iter__(self) -> Iterator[ModuleConfig]:
+        raise RuntimeError('module configs unreadable')
+
+
 class TestClassifyFailSafeBranches:
-    """Cover the two silent fail-safe paths around the main-health probe:
+    """Cover the fail-safe paths around the main-health probe:
     (1) the probe blows up internally → falls through to normal task-fault
-    (2) probe confirms preexisting but fingerprint helper returns '' →
+    (2) asking the probe raises → None, and a WARNING carrying the error
+    (3) probe confirms preexisting but fingerprint helper returns '' →
         outcome is still main_health_red with empty dedupe_fingerprint.
     """
 
@@ -614,12 +625,10 @@ class TestClassifyFailSafeBranches:
         so an exploding git handle sends it down its own documented
         crash-fail-safe (``(False, '')``), which classify_main_health_red
         then reads as "not preexisting". That is the whole public contract —
-        a probe that dies never takes the merge down with it. The narrower
-        pin on classify_main_health_red's own ``except Exception`` is gone
-        with the patch that used to force it: that branch cannot be reached
-        through the real collaborator, whose entire body is wrapped in
-        ``except Exception: return False, ''``, so the only thing that ever
-        exercised it was the mock standing in its place.
+        a probe that dies never takes the merge down with it.
+        classify_main_health_red's own ``except Exception`` covers what raises
+        around the probe instead:
+        test_a_raising_probe_call_returns_none_and_warns.
         """
         config = _make_config(tmp_path)
         git_ops = _make_git_ops(tmp_path)
@@ -646,6 +655,26 @@ class TestClassifyFailSafeBranches:
             f'Task-fault outcome must have empty dedupe_fingerprint; '
             f'got {outcome.dedupe_fingerprint!r}'
         )
+
+    def test_a_raising_probe_call_returns_none_and_warns(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        req = _make_req('99', tmp_path / 'task-wt', _make_config(tmp_path))
+        req.module_configs = _UnreadableModuleConfigs()
+
+        with caplog.at_level(logging.WARNING, logger='orchestrator.merge_lane'):
+            outcome = asyncio.run(
+                classify_main_health_red(_make_git_ops(tmp_path), req, COMPILE_ERROR_RESULT)
+            )
+
+        assert outcome is None
+        (warning,) = [
+            r for r in caplog.records
+            if r.name == 'orchestrator.merge_lane' and r.levelno >= logging.WARNING
+        ]
+        assert 'Task 99:' in warning.getMessage()
+        assert warning.exc_info
+        assert 'module configs unreadable' in str(warning.exc_info[1])
 
     def test_empty_fingerprint_still_routes_main_health_red(
         self, tmp_path: Path,
@@ -706,8 +735,6 @@ class TestMainHealthFingerprintWarning:
     """
 
     def test_fingerprint_failure_emits_warning(self, caplog) -> None:
-        import logging
-
         from orchestrator.merge_lane.main_health_probe import _main_health_fingerprint
 
         with (

@@ -299,32 +299,10 @@ routing:
       set:
         model: opus
         max_turns: 120
-    # Experiment 1 of plans/routing-experiment-substrate-prd.md moves the
-    # large-plan-modules threshold from 3 to 4 on arm 1 of split salt
-    # routing-exp-1 (2 buckets); arm 0 keeps today's >=3 rule. An arm-1 plan
-    # with exactly 3 modules and <12 steps falls through to the role's
-    # configured model and max_turns. Revert: delete `split` from both rules
-    # and reload. dark-factory-orchestrator.yaml deliberately keeps the
-    # pre-experiment table (dark-factory is out of experiment 1).
-    - id: large-plan-modules-4
-      match:
-        role: [implementer, debugger]
-        plan_min_modules: 4
-        split:
-          salt: routing-exp-1
-          buckets: 2
-          bucket: 1
-      set:
-        model: opus
-        max_turns: 120
     - id: large-plan-modules
       match:
         role: [implementer, debugger]
         plan_min_modules: 3
-        split:
-          salt: routing-exp-1
-          buckets: 2
-          bucket: 0
       set:
         model: opus
         max_turns: 120
@@ -369,9 +347,7 @@ routing:
     # Listed LAST, deliberately: first-match-wins means a large-plan retry
     # matches large-plan-steps/large-plan-modules FIRST and keeps their opus +
     # max_turns=120 headroom (retry-tier-up sets no max_turns). Placing it
-    # before them would strip that headroom from large-plan retries. On
-    # experiment 1's arm 1 a 3-module, <12-step plan is not a large plan, so
-    # its retry lands here: opus at the role's configured max_turns.
+    # before them would strip that headroom from large-plan retries.
     #
     # Inert at tier 0 (min_routing_tier>=1), so the default-tier resolution is
     # byte-equivalent to pre-mu (invariant 3) -- a fresh dispatch never matches
@@ -449,7 +425,12 @@ max_turns:
   reviewer: 90
   merger: 50
   steward: 100
-  deep_reviewer: 100
+  # 100 -> 180 (2026-12-29, task 15585). Since 2026-11-01 the cap ended 6 of reify's 15 runs and
+  # 13 of dark-factory's 38, at $5.87-$9.11 of the $15 budget. Of the 19 sessions with a transcript
+  # (2026-12-17 to 12-29), 12 were cut at 100 and the 7 that finished used 50-100 turns, three of
+  # them exactly 100. At its late per-turn cost an Opus 5.5 run reaches $15 at about turn 165-231, so
+  # 180 puts both ceilings at a similar height. Demand above 100 is censored by the old cap.
+  deep_reviewer: 180
   judge: 15
   # task λ (2797) / PRD adaptive-model-routing Open-Q 4: 30→50. simple_task's
   # 28.6% turn-cap saturation was the worst of any role; δ/2534's per-role
@@ -676,8 +657,8 @@ git:
   warm_verify_shadow_compare_nightly_interval_secs: 86400.0
   # PRD §9.5 merge-speculation warm-lane pool (reify B9).
   # When true, LOCAL speculative verify slots allocate from a per-box pool of K
-  # CoW-seeded _spec-{0..K-1} warm lanes (K = speculation_depth =
-  # 1+len(enabled_verify_runners)).  Each acquire re-seeds target/ from the
+  # CoW-seeded _spec-{0..K-1} warm lanes (K = the speculation depth, sized at
+  # start from the declared runners: harness.py::Harness._speculation_k).  Each acquire re-seeds target/ from the
   # current warm base (inv.8).  Pool exhaustion/seed-fail → cold ephemeral
   # fallback (inv.6, never blocks).  The existing warm_verify_shadow_compare
   # valve covers spec-lane warm verifies automatically.  Default false.
@@ -1040,34 +1021,19 @@ watcher_backend: claude
 watcher_daily_cost_ceiling_usd: 500.0
 orch_daily_cost_ceiling_usd: 10000.0
 
-# Merge-queue train coalescing (tasks 1717-1722)
+# Workflow-side merge-train former (task 1718)
 #
 # merge_train_former_enabled: enable the train-former opt-in (β, task 1718).
 #   Off by default — projects opt in once the full α–ε stack is in place.
 #   When false the scheduler never assigns metadata.train and never routes
-#   members to 'merge-deferred'; coalescing (below) has no effect.
+#   members to 'merge-deferred'.
 #
 # merge_train_max_members: maximum members per train, inclusive of anchor.
 #   Default 3 — calibrated to the s(N) go/no-go gate resolved GO at N=3
 #   (reify esc-4455-16; s(3)=0.962 >> 1/3, true coupling-failure rate 0/104
 #   at N>=3).  ge=2 because a single-member "train" is meaningless.
-#
-# merge_train_coalesce_enabled: retroactive queue-coalescing pass (γ/1719,
-#   task 1722).  When true, the merger loop runs
-#   _maybe_coalesce_waiting_singles before dispatching the next item.  The
-#   pass groups ≥2 stackable waiting singles (disjoint changed-line-ranges,
-#   all merge-ready by the confidence gate) into a GroupMergeRequest that
-#   lands as a single atomic merge commit, then resolves each absorbed
-#   member's future as 'superseded' with the train_id.  The train bypasses
-#   the speculative look-ahead (speculative=False) and is exempt from the
-#   merge-ahead cap.  Requires merge_train_max_members >= 2 (already the
-#   default).  Off by default — human-flip after an observation soak confirms
-#   the coalescing pass behaves safely under the project's actual queue load
-#   (fold-the-decision norm).  When false, the merger loop is byte-identical
-#   to pre-γ behaviour.
 merge_train_former_enabled: false
 merge_train_max_members: 3
-merge_train_coalesce_enabled: false
 
 # merge_verify_breadth: the breadth of the MERGE-role verify gate.
 #   'full' (shipped default; task 7008, Leo's 2026-10-15 ruling): every

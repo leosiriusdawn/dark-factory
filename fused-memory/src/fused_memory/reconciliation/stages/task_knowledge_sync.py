@@ -25,8 +25,25 @@ from fused_memory.models.reconciliation import (
     Watermark,
 )
 from fused_memory.models.scope import ProjectRoot, ProjectScope
+from fused_memory.recon_state.flag_identity import (
+    compute_flag_signature,
+    content_fingerprint,
+    normalize_description,
+)
+from fused_memory.recon_state.flag_record_contract import STAGE1_FLAG_MARKER_KIND
 from fused_memory.recon_state.recon_pool_map import (
     STAGE2_CYCLE_SUMMARY_RECON_POOL as _STAGE2_CYCLE_SUMMARY_RECON_POOL,
+)
+from fused_memory.recon_state.task_filter import (
+    FilteredTaskTree,
+    filter_task_tree,
+    format_task_list,
+    id_key,
+    render_active_section,
+    render_retained_done_tasks,
+    select_done_since_boundary,
+    status_rank,
+    tree_unavailable_notice,
 )
 from fused_memory.reconciliation.blocked_gate_audit_section import (
     render_blocked_gate_audit_section,
@@ -38,12 +55,6 @@ from fused_memory.reconciliation.cli_stage_runner import (
 from fused_memory.reconciliation.flag_dedup import (
     acknowledge_resolved_flags,
 )
-from fused_memory.reconciliation.flag_identity import (
-    compute_flag_signature,
-    content_fingerprint,
-    normalize_description,
-)
-from fused_memory.reconciliation.flag_record_contract import STAGE1_FLAG_MARKER_KIND
 from fused_memory.reconciliation.known_projects_section import render_known_projects_section
 from fused_memory.reconciliation.live_workflow_section import (
     render_live_workflow_section,
@@ -83,17 +94,6 @@ from fused_memory.reconciliation.standing_decision_growth_sweep import (
 from fused_memory.reconciliation.summary_pool import (
     trailing_incomplete_agent_run_ids,
     write_cycle_summary,
-)
-from fused_memory.reconciliation.task_filter import (
-    FilteredTaskTree,
-    filter_task_tree,
-    format_task_list,
-    id_key,
-    render_active_section,
-    render_retained_done_tasks,
-    select_done_since_boundary,
-    status_rank,
-    tree_unavailable_notice,
 )
 from fused_memory.reconciliation.tree_read_instant import resolve_tree_read_instant
 from fused_memory.utils.async_utils import gather_collect
@@ -3571,7 +3571,7 @@ def _flag_content_fingerprint(item: dict) -> str | None:
     polled recon_report_systemic finding (keyed on ``description``).
 
     Deliberately NOT a call site of
-    :func:`~fused_memory.reconciliation.flag_identity.compute_content_fingerprint_signature`:
+    :func:`~fused_memory.recon_state.flag_identity.compute_content_fingerprint_signature`:
     that helper is gated on ``task_id``/``cited_tasks`` being absent and
     returns a ``(fp, flag_type)`` tuple for marker write/match in
     ``dedup_flags``, whereas this helper is ungated (any item with non-blank

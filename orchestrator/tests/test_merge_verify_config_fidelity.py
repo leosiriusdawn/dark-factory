@@ -165,7 +165,13 @@ MERGE_PATH_CONFIG_READS: Mapping[str, Classified] = MappingProxyType({
         'without a view CacheAccess.on_runner() holds no registry, so every unit is UNAVAILABLE '
         'and every leg runs. The dispatcher backs every replay the runner reports before it counts. '
         "A module's verify_cache rides VerifyCommand (task 9123), so a runner never replays or admits "
-        'a never-cache module, and RemoteCache.settle refuses its replays and greens again on the dispatcher.',
+        'a never-cache module, and RemoteCache.settle refuses its replays and greens again on the dispatcher. '
+        "Task 15449 (A8 D1): the units_* switches decide only whether the host's own local sessions are "
+        'handed the test-unit variables, and on_runner() holds no units access, so a remote leg\'s '
+        'sessions are off for no_access. A missing or late report is a no-verdict that runs the verify '
+        'once more with no session (R1), and every replay is backed against the dispatcher\'s registry '
+        'in one TestUnitStore.backed read before the verdict counts (R2), so no host value turns a red '
+        'into a green.',
     ),
     'defect_tests': Classified(
         Fidelity.MERGE_NEUTRAL,

@@ -134,7 +134,7 @@ def _warnings_naming(caplog: pytest.LogCaptureFixture, path: Path) -> list[str]:
 
 def _stub_compute_write_set(monkeypatch: pytest.MonkeyPatch, write_set: WriteSet) -> None:
     monkeypatch.setattr(
-        'orchestrator.workflow.compute_write_set', lambda _cwd, **_kw: write_set,
+        'orchestrator.agent_preparation.compute_write_set', lambda _cwd, **_kw: write_set,
     )
 
 
@@ -193,11 +193,11 @@ class TestInvokeWiresEnsureSandboxDirs:
             'sandbox_extras must be built from write_set.writable_paths()'
         )
         # ...and every carve-out ALREADY existed on disk at that first
-        # consumption, i.e. _ensure_sandbox_dirs ran before it — the wiring
+        # consumption, i.e. ensure_sandbox_dirs ran before it — the wiring
         # under test.
         assert observations[0] == (True, True, True), (
             'claude_fleet, tree_sitter_cache and markup_guard_journal must be '
-            'pre-created BEFORE sandbox_extras is built: _ensure_sandbox_dirs is wired after '
+            'pre-created BEFORE sandbox_extras is built: ensure_sandbox_dirs is wired after '
             'compute_write_set and before the write_set.writable_paths() '
             'consumption'
         )
@@ -350,7 +350,7 @@ async def _declared_files_seen(
         seen.append(kwargs['declared_files'])
         return write_set
 
-    monkeypatch.setattr('orchestrator.workflow.compute_write_set', _record)
+    monkeypatch.setattr('orchestrator.agent_preparation.compute_write_set', _record)
     await _invoke_unconfined(workflow, role, cwd)
     return seen
 

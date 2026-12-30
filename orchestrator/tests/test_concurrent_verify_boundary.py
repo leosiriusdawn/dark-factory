@@ -427,7 +427,7 @@ class TestB2ChainInvalidationUnderOverlap:
         )
 
         # Confirm N+1's file landed on main
-        from orchestrator.git_ops import _run as _git_run
+        from _git import run as _git_run
         _, main_files, _ = await _git_run(
             ['git', 'ls-tree', '-r', '--name-only', 'main'],
             cwd=git_ops.project_root,

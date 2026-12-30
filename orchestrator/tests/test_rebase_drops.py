@@ -6,7 +6,8 @@ dropped from (RebaseDropLedger), so a later reader can tell "this branch never
 wrote the change" from "this branch wrote it and a rebase dropped it".
 
 Every test runs against a REAL temp git repository; the git runner is
-orchestrator.git_ops._run, injected exactly as production injects it.
+``orchestrator/src/orchestrator/git_run.py::run_in_worktree_triple``, injected
+exactly as production injects it.
 """
 
 from __future__ import annotations
@@ -18,8 +19,8 @@ from pathlib import Path
 
 import pytest
 import pytest_asyncio
+from _git import run as _run
 
-from orchestrator.git_ops import _run
 from orchestrator.rebase_drops import (
     REBASE_DROP_REF_NAMESPACE,
     DroppedCommit,

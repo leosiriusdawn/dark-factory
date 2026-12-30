@@ -12,11 +12,12 @@ import logging
 from collections.abc import Iterator
 from datetime import UTC, datetime
 from pathlib import Path
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import MagicMock
 
 import pytest
 from _review_checkpoint_root import review_scratch_root
 from _review_landings import record_landing
+from _review_phase1 import phase1_runner
 from shared.cli_invoke import AllAccountsCappedException
 from shared.cli_result import AgentResult
 
@@ -24,7 +25,6 @@ from orchestrator.config import OrchestratorConfig, ReviewConfig
 from orchestrator.event_store import EventStore, EventType
 from orchestrator.review_cadence import ReviewMode
 from orchestrator.review_checkpoint import MAX_FILINGS_PER_REVIEW, ReviewCheckpoint, ReviewOutcome
-from orchestrator.verify import VerifyResult
 
 pytestmark = [pytest.mark.asyncio, pytest.mark.usefixtures('code_default_config'), pytest.mark.medium]
 
@@ -96,7 +96,7 @@ def _checkpoint(root: Path, tmp_path: Path, store: EventStore, *, full: bool = F
     )
     mcp = MagicMock()
     mcp.mcp_config_json.return_value = {'mcpServers': {}}
-    checkpoint = ReviewCheckpoint(config, mcp=mcp, usage_gate=None)
+    checkpoint = ReviewCheckpoint(config, mcp=mcp, usage_gate=None, phase1=phase1_runner())
     checkpoint.event_store = store
     return checkpoint
 
@@ -111,12 +111,6 @@ def root() -> Iterator[Path]:
 def reviewer(store: EventStore, monkeypatch: pytest.MonkeyPatch) -> _Reviewer:
     reviewer = _Reviewer(store)
     monkeypatch.setattr('orchestrator.review_checkpoint.invoke_with_cap_retry', reviewer)
-    monkeypatch.setattr(
-        'orchestrator.review_checkpoint.run_full_verification',
-        AsyncMock(return_value=VerifyResult(
-            passed=True, summary='OK', test_output='', lint_output='', type_output='',
-        )),
-    )
     return reviewer
 
 
@@ -144,6 +138,7 @@ async def test_a_focused_review_that_ran_writes_one_row_describing_it(
         'cost_usd': 3.5,
         'reviewed_through': newest_at_start,
         'landings_covered': 2,
+        'conclusive': True,
     }]
 
 

@@ -2,8 +2,8 @@
 what was decided for each unit the command started, how its first attempt ended, the recordings and
 build recordings it made, why the rest made none, and the divergences close found.
 
-build_report reads the session directory alone: session.json, the journal, the pass documents open
-saved, each unit's decision (decide.py) and each collected unit (collector.py). A unit's first
+build_report reads the session alone: session.json, the journal, the pass documents open saved, each
+unit's decision (decide.py), the recordings those cite, and each collected unit (collector.py). A unit's first
 attempt fixes its decision and ending; a later attempt changes neither (R10).
 
 A unit that ran is recorded when the collector found no reason against it and every shared
@@ -23,6 +23,7 @@ import socket
 from collections import Counter
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
+from functools import cached_property
 from pathlib import Path, PurePosixPath
 from types import MappingProxyType
 from typing import Final, NamedTuple
@@ -34,6 +35,7 @@ from orchestrator.verify_cache.units.collector import CollectedUnit
 from orchestrator.verify_cache.units.decide import Decided
 from orchestrator.verify_cache.units.documents import (
     CanaryResult,
+    CitedRun,
     CommandPart,
     DecisionReason,
     Divergence,
@@ -41,14 +43,14 @@ from orchestrator.verify_cache.units.documents import (
     NotRecordedReason,
     ProgramTests,
     RecordedBuild,
-    RecordedLaunch,
     RecordedRun,
     SavedPass,
     SavedProgram,
+    Session,
     SessionEnding,
+    SessionRecordings,
     SessionReport,
     TestUnitClass,
-    TestUnitCommand,
     TestUnitDecision,
     TestUnitEnding,
     TestUnitReport,
@@ -57,12 +59,13 @@ from orchestrator.verify_cache.units.documents import (
     load_session,
     rust_unit_program,
 )
-from orchestrator.verify_cache.units.observations import Ask, Asker
+from orchestrator.verify_cache.units.observations import Ask, Asker, Moment
+from orchestrator.verify_cache.units.parts import RecordedLaunch, TestUnitCommand
 
 
 def _real_ask(session_dir: Path, policy_key: str) -> Ask:
     checkout = collector.checkout_from_conf(session_dir, policy_key)
-    return decide.real_ask(checkout, Asker(object_format=checkout.object_format))
+    return Moment(checkout, Asker(object_format=checkout.object_format)).ask_stored
 
 
 @dataclass(frozen=True)
@@ -127,8 +130,9 @@ def build_report(session_dir: Path, seams: Seams = REAL_SEAMS) -> SessionReport:
     thresholds = shared_paths.thresholds_ns(records)
     tally = _Tally([], Counter(reason for unit in collected.values() for reason in unit.reasons), [])
     units: list[TestUnitReport] = []
+    held_runs = _HeldRuns(session)
     for first in _first_attempts(records):
-        decided = _decision(session_dir, first.test_unit)
+        decided = _decision(session_dir, first.test_unit, held_runs)
         if isinstance(first, journal.Replayed):
             units.append(_replayed_unit(first, decided))
             _recheck_replayed(first, decided, asks.of(first.policy_key), places, tally)
@@ -195,9 +199,23 @@ def _first_attempts(records: Iterable[journal.Record]) -> tuple[journal.Entered 
     return tuple(firsts)
 
 
-def _decision(session_dir: Path, test_unit: str) -> Decided | None:
+class _HeldRuns:
+    """The runs a session's decisions hold, its recordings read once the first decision cites one."""
+
+    def __init__(self, session: Session) -> None:
+        self._session = session
+
+    @cached_property
+    def _recordings(self) -> SessionRecordings | None:
+        return decide.session_recordings(self._session)
+
+    def cited_run(self, recording_id: int) -> CitedRun | None:
+        return None if self._recordings is None else self._recordings.cited_run(recording_id)
+
+
+def _decision(session_dir: Path, test_unit: str, held_runs: _HeldRuns) -> Decided | None:
     try:
-        return decide.read_decision(session_dir, test_unit)
+        return decide.read_decision(session_dir, test_unit, held_runs.cited_run)
     except (OSError, ValueError):
         return None
 
@@ -223,7 +241,7 @@ def _ran_unit(
     return TestUnitReport(
         entered.test_unit, entered.unit_class, reported.decision, reported.reason, ending, cpu, tracer,
         None if held is None else held.cites, None if held is None else held.run.cpu_seconds, reported.differing,
-        reported.differed, reported.of_no_use_to_begin,
+        reported.differed, reported.of_no_use_to_begin, decided.unheld,
     )
 
 

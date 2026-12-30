@@ -73,6 +73,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 import pytest_asyncio
+from _git import run as _run
 from _git_fixtures import seed_repo
 from _merge_deep_scene import (
     DEEP_SCENE_SEED,
@@ -144,7 +145,7 @@ from _verify_result_doubles import real_verify_result
 
 from orchestrator.config import GitConfig, OrchestratorConfig, VerifyRunnerConfig
 from orchestrator.event_store import EventStore, EventType
-from orchestrator.git_ops import PERSISTENT_MERGE_WORKTREE_NAME, GitOps, _run
+from orchestrator.git_ops import PERSISTENT_MERGE_WORKTREE_NAME, GitOps
 from orchestrator.merge_evidence_config import MergeEvidenceConfig
 from orchestrator.merge_lane import MergeLane
 from orchestrator.merge_lane import worker as merge_queue
@@ -3714,7 +3715,6 @@ def _delta_round_transcript(scene: _DeltaScene, idx: int) -> dict:
         'chain': rec['chain'],
         'chain_items': verify['chain_items'],
         'depth': verify['depth'],
-        'probe_base': rec['probe_base'],
         'result_status': rec['result'].status,
         'result_has_worktree': rec['result'].merge_wt is not None,
         'advanced': rec['advanced'],
@@ -3896,7 +3896,6 @@ class TestDeepLandingEndToEnd:
             'chain': None,
             'chain_items': 1,
             'depth': 0,
-            'probe_base': None,
             'result_status': rec['result'].status,
             'result_has_worktree': True,
             'advanced': True,

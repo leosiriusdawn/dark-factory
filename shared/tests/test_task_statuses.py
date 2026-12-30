@@ -40,7 +40,7 @@ from shared.task_statuses import (
 _LEGACY_TERMINAL = frozenset({'done', 'cancelled'})
 
 # orchestrator/src/orchestrator/task_status.py:24-33 ACTIVE_TASK_STATUSES
-# fused-memory/src/fused_memory/reconciliation/task_filter.py:217-230 ACTIVE_TASK_STATUSES
+# fused-memory/src/fused_memory/recon_state/task_filter.py::ACTIVE_TASK_STATUSES
 _LEGACY_ACTIVE = frozenset(
     {'pending', 'in-progress', 'blocked', 'deferred', 'review', 'merge-deferred'}
 )
@@ -208,8 +208,6 @@ class TestCrossPackageDriftGuardPlaceholder:
         assert TaskInterceptor.STATUS_TRIGGERS == STATUS_TRIGGERS
 
     def test_fused_memory_task_filter_matches_shared(self):
-        from fused_memory.reconciliation.task_filter import (  # pyright: ignore[reportMissingImports]
-            ACTIVE_TASK_STATUSES,
-        )
+        from fused_memory.recon_state.task_filter import ACTIVE_TASK_STATUSES
 
         assert ACTIVE_TASK_STATUSES == ACTIVE

@@ -25,6 +25,18 @@ def mem0_payload_text(payload: Mapping[str, Any]) -> str:
     return ''
 
 
+def metadata_row_text(row: Mapping[str, Any]) -> str:
+    """The text of one ``get_memories_by_metadata`` row, or ``''``.
+
+    That row is ``{'id', 'created_at', 'metadata'}``
+    (``backends/mem0_client.py::Mem0Backend._normalise_point``) with no
+    top-level text key: the text lives only inside the ``metadata`` payload,
+    read by :func:`mem0_payload_text`.
+    """
+    payload = row.get('metadata')
+    return mem0_payload_text(payload) if isinstance(payload, dict) else ''
+
+
 def payload_without_text(payload: Mapping[str, Any]) -> dict[str, Any]:
     """A new dict of *payload*'s keys other than :data:`MEM0_CONTENT_KEYS`."""
     return {key: value for key, value in payload.items() if key not in MEM0_CONTENT_KEYS}

@@ -57,7 +57,7 @@ from shared.testing_mcp_stub import StubMcpServer
 
 from fused_memory.maintenance.topic_slug_gates import GateCensus, pair_gate_blocks
 from fused_memory.maintenance.topic_slug_plan import Rename, plan_renames
-from fused_memory.reconciliation.consolidation_gate import GATE_METADATA_KEY
+from fused_memory.recon_state.consolidation_gate import GATE_METADATA_KEY
 from fused_memory.utils.store_mutation_preflight import StoreMutationUnavailable
 
 pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]
@@ -1740,7 +1740,7 @@ BACKEND_FREE_MODULES: frozenset[str] = frozenset({
     'fused_memory.maintenance.topic_slug_plan',
     'fused_memory.maintenance.topic_slug_gates',
     'fused_memory.maintenance.topic_slug_lockstep',
-    'fused_memory.reconciliation.consolidation_gate',
+    'fused_memory.recon_state.consolidation_gate',
 })
 
 #: The home of ``MemoryService``.  Every factory and server that builds one

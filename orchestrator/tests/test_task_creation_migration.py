@@ -17,6 +17,7 @@ from unittest.mock import MagicMock
 
 import pytest
 from _orch_helpers import pydantic_spec
+from _review_phase1 import phase1_result, phase1_runner
 from shared.agent_filing_sources import AgentFilingSource
 from shared.followup_items import FOLLOWUP_ITEMS_METADATA_KEY, FOLLOWUP_ITEMS_REFUSED_ERROR
 from shared.task_metadata import HUMAN_CURATOR_GATE_KEY
@@ -31,7 +32,6 @@ from orchestrator.agents.roles import (
 )
 from orchestrator.config import OrchestratorConfig
 from orchestrator.review_checkpoint import ReviewCheckpoint
-from orchestrator.verify import VerifyResult
 
 # ---------------------------------------------------------------------------
 # Site-wiring tests (minimal behavioral assertions)
@@ -256,12 +256,7 @@ def _make_review_checkpoint() -> ReviewCheckpoint:
     mcp = MagicMock()
     mcp.mcp_config_json.return_value = {'mcpServers': {}}
 
-    return ReviewCheckpoint(config, mcp=mcp, usage_gate=None)
-
-
-_PHASE1_RESULT = VerifyResult(
-    passed=True, summary='OK', test_output='', lint_output='', type_output=''
-)
+    return ReviewCheckpoint(config, mcp=mcp, usage_gate=None, phase1=phase1_runner())
 
 
 # ---------------------------------------------------------------------------
@@ -283,7 +278,7 @@ _ROUTING_RUBRIC_TOKENS = (
 
 def _review_checkpoint_prompt() -> str:
     return _make_review_checkpoint()._build_prompt(
-        phase1=_PHASE1_RESULT,
+        phase1=phase1_result(),
         scope=None,
         briefing_content='',
         review_id='REV-TEST',
@@ -362,7 +357,7 @@ class TestReviewCheckpointSite:
     def test_review_checkpoint_site_uses_helper(self):
         cp = _make_review_checkpoint()
         prompt = cp._build_prompt(
-            phase1=_PHASE1_RESULT,
+            phase1=phase1_result(),
             scope=None,
             briefing_content='',
             review_id='REV-TEST',

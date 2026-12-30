@@ -11,7 +11,7 @@ import sys
 from collections.abc import Iterator
 from dataclasses import replace
 from pathlib import Path, PurePosixPath
-from typing import Any
+from typing import Any, BinaryIO
 
 import df_verify_units
 import pytest
@@ -19,17 +19,31 @@ from _verify_cache_test_units import NOW, run, session
 from _verify_cache_units_fixture_project import FIXTURE_TESTS, FixtureProject, read_report
 from df_child_trace import NotTracing
 
-from orchestrator.verify_cache.units import client_setup, collector, decide, journal, open_pass
+from orchestrator.verify_cache.units import (
+    client_setup,
+    collector,
+    decide,
+    journal,
+    open_pass,
+    parts,
+)
 from orchestrator.verify_cache.units import documents as docs
 from orchestrator.verify_cache.units.content_identity import content_identity
 from orchestrator.verify_cache.units.documents import (
     ClassState,
     DecisionReason,
-    ObservationKind,
     TestUnitClass,
     TestUnitDecision,
 )
-from orchestrator.verify_cache.units.observations import Asked, Asker, CheckoutRoots
+from orchestrator.verify_cache.units.observations import (
+    REAL_READS,
+    Asked,
+    Asker,
+    CheckoutRoots,
+    Reads,
+    program_answer,
+)
+from orchestrator.verify_cache.units.parts import ObservationKind
 
 pytestmark = pytest.mark.medium
 
@@ -92,19 +106,38 @@ class _Scene:
         assert isinstance(asked, Asked)
         recorded = run(
             docs.rust_unit_id(_PROGRAM, 'tests::one'), code=(content_identity(self.program).digest,),
-            observations=(docs.Observation(ObservationKind.TRACKED, 'data/beam.json', asked.answer),),
+            observations=(parts.Observation(ObservationKind.TRACKED, 'data/beam.json', asked.answer),),
         )
         return docs.CitedRun(docs.Citation(1, 7), recorded)
 
-    def open(self) -> docs.BuildAnswer:
+    def build_programs(self, *overrides: dict[str, Any]) -> None:
+        """A pass of one program for each of *overrides* of _PROGRAM's entry, each at a path of its own
+        that holds a copy of _PROGRAM's file, unless something is there already."""
+        entries = []
+        for index, changes in enumerate(overrides):
+            path = f'target/debug/deps/built-{index}'
+            if not (self.root / path).exists():
+                shutil.copyfile(self.program, self.root / path)
+            entries += _programs_document(path=path, **changes)['programs']
+        self.programs.write_text(json.dumps({**_programs_document(), 'programs': entries}))
+
+    def open(self, reads: Reads = REAL_READS) -> docs.BuildAnswer:
         seams = open_pass.Seams(
             shim=self.root.parent / 'shim.so', probe=lambda _shim: _NO_TRACER, spawn_collector=lambda _dir: None,
             host='ws', clock=lambda: NOW, top_level=client_setup.git_top_level,
+            make_asker=lambda object_format: Asker(object_format=object_format, reads=reads),
         )
         return open_pass.open_pass(self.session_dir, self.programs, self.policy, seams)
 
-    def decided(self, test: str) -> decide.Decided:
-        return decide.read_decision(self.session_dir, docs.rust_unit_id(_PROGRAM, test))
+    def decided(self, test: str, program: str = _PROGRAM) -> decide.Decided:
+        recordings = docs.load_recordings(self.recordings_path.read_bytes())
+        return decide.read_decision(self.session_dir, docs.rust_unit_id(program, test), recordings.cited_run)
+
+    def saved(self) -> docs.SavedPass:
+        """The pass the last open saved."""
+        records, _ = journal.read_journal(self.session_dir)
+        opened = [record for record in records if isinstance(record, journal.Opened)]
+        return docs.load_pass((self.session_dir / journal.PASSES_DIR / opened[-1].pass_name).read_bytes())
 
 
 @pytest.fixture
@@ -202,6 +235,104 @@ class TestOpen:
         saved = docs.load_pass((scene.session_dir / journal.PASSES_DIR / opened.pass_name).read_bytes())
         assert saved.programs[0].build is None
         assert {scene.decided(test).reason for test in _TESTS} == {DecisionReason.RETRY}
+
+
+class TestAPassOfAClassTheSessionDoesNotList:
+    def test_makes_no_build_recording_and_runs_every_unit(self, scene: _Scene) -> None:
+        scene.start((scene.holding(),), classes={TestUnitClass.INFRA: ClassState.ON})
+
+        answer = scene.open()
+
+        assert answer == docs.BuildAnswer((_PROGRAM,), (), ())
+        assert scene.saved().programs[0].build is None
+        assert {(scene.decided(test).decision, scene.decided(test).reason) for test in _TESTS} == {
+            (TestUnitDecision.RUN, DecisionReason.CLASS_OFF),
+        }
+
+
+_OTHER = 'fixture::others@debug'
+
+
+def _reads_noting(opened: list[str], listed: list[str]) -> Reads:
+    """The real reads, each opened file noted in *opened* and each listed directory in *listed*."""
+    def open_bytes(path: str) -> BinaryIO:
+        opened.append(path)
+        return REAL_READS.open_bytes(path)
+
+    def list_entries(path: str) -> list[tuple[str, str]]:
+        listed.append(path)
+        return REAL_READS.list_entries(path)
+
+    return Reads(open_bytes, list_entries, REAL_READS.read_link)
+
+
+class TestAPassOfManyPrograms:
+    def test_a_directory_two_programs_were_built_from_is_listed_once(self, scene: _Scene) -> None:
+        scene.start()
+        scene.build_programs({}, {'program': _OTHER})
+        listed: list[str] = []
+
+        scene.open(_reads_noting([], listed))
+
+        assert listed == [str(scene.root / 'data')]
+        first, second = scene.saved().programs
+        assert first.build is not None and second.build is not None
+        assert first.build.inputs == second.build.inputs
+
+    @pytest.mark.parametrize('observes_itself', [False, True], ids=['build-alone', 'build-and-observation'])
+    def test_a_programs_content_is_opened_once_for_its_identity_and_what_observed_it(
+        self, scene: _Scene, observes_itself: bool,
+    ) -> None:
+        identity = content_identity(scene.program).digest
+        held = scene.holding()
+        if observes_itself:
+            itself = parts.Observation(ObservationKind.PROGRAM, _PROGRAM_PATH, program_answer(identity))
+            observations = parts.ObservationSet((*held.run.observations, itself))
+            held = replace(held, run=replace(held.run, observations=observations))
+        scene.start((held,))
+        opened: list[str] = []
+
+        scene.open(_reads_noting(opened, []))
+
+        assert opened.count(str(scene.program)) == 1
+        [program] = scene.saved().programs
+        assert program.identity == identity
+        assert scene.decided('tests::one').reason is DecisionReason.HELD
+
+    def test_a_program_that_is_no_elf_file_faults_its_own_units_alone(self, scene: _Scene) -> None:
+        _write(scene.root / 'target/debug/deps/built-0', 'no program')
+        scene.start((scene.holding(),))
+        scene.build_programs({'program': _OTHER}, {})
+
+        answer = scene.open()
+
+        assert answer.build == (_OTHER, _PROGRAM)
+        broken, built = scene.saved().programs
+        assert (broken.program, broken.identity, broken.build) == (_OTHER, None, None)
+        assert (built.program, built.identity) == (_PROGRAM, content_identity(scene.program).digest)
+        assert built.build is not None
+        assert {scene.decided(test, _OTHER).reason for test in _TESTS} == {DecisionReason.FAULT}
+        assert [scene.decided(test).reason for test in _TESTS] == [DecisionReason.HELD, DecisionReason.NO_RECORDING]
+
+    def test_every_unit_of_every_program_has_its_own_decision(self, scene: _Scene) -> None:
+        programs = tuple(f'fixture::units_{index}@debug' for index in range(4))
+        tests = tuple(f'tests::case_{index}' for index in range(40))
+        held = {(program, test) for program in programs for test in tests[::7]}
+        template = scene.holding()
+        scene.start(tuple(
+            docs.CitedRun(docs.Citation(index, 7), replace(template.run, test_unit=docs.rust_unit_id(program, test)))
+            for index, (program, test) in enumerate(sorted(held), start=1)
+        ))
+        scene.build_programs(*({'program': program, 'tests': list(tests)} for program in programs))
+
+        scene.open()
+
+        for program in programs:
+            for test in tests:
+                decided = scene.decided(test, program)
+                expected = DecisionReason.HELD if (program, test) in held else DecisionReason.NO_RECORDING
+                assert (decided.test_unit, decided.reason) == (docs.rust_unit_id(program, test), expected)
+                assert decided.held is None or decided.held.run.test_unit == decided.test_unit
 
 
 def _cli_seams() -> df_verify_units.Seams:

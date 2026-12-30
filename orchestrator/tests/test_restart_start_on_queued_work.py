@@ -12,11 +12,14 @@ revert leaves, carrying its metadata.  Edges compare as ``(task, kind, tip)``.
 
 from __future__ import annotations
 
+import contextlib
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
 
 import pytest
+from _git_runner_fakes import ScriptedGitRunner
 from _queued_work_launch_rig import AgentView, LaunchRig, build_launch_rig, pending
 from _scheduler_owner import Schedulers
 from _scheduler_owner import schedulers as schedulers
@@ -25,7 +28,6 @@ from _stacked_repo import (
     S_FILE,
     build_conflicting_replay,
     commit_files,
-    fail_git_calls_starting,
     ledger_of,
     rev_parse,
 )
@@ -51,6 +53,15 @@ pytestmark = [pytest.mark.usefixtures('code_default_config'), pytest.mark.asynci
 
 LOCK, DEPENDENCY = 'lock', 'dependency'
 _STORED_PLACE = '1700000000.0'
+
+
+@contextlib.contextmanager
+def _landings_unreadable() -> Iterator[None]:
+    """For the block, the ``git cherry`` read landing_evidence decides a landing by fails."""
+    runner = ScriptedGitRunner()
+    runner.fail('git', 'cherry')
+    with patch('orchestrator.merge_lane.landing_evidence.run_in_worktree_triple', runner.triple):
+        yield
 
 
 def _seen(view: AgentView | None) -> AgentView:
@@ -247,8 +258,7 @@ class TestRow36ADependencyThatWillNeverLand:
         assignment = await rig.claim(task)
         assert assignment is not None and assignment.task_id == 'D'
 
-        with pytest.MonkeyPatch.context() as faults:
-            fail_git_calls_starting(faults, tmp_path / 'shim', 'cherry')
+        with _landings_unreadable():
             run = await rig.run_slot(assignment)
 
         report = run.report
@@ -285,8 +295,7 @@ class TestUnknownsInARow:
         alert = rig.scheduler.config.early_start.requeue_streak_alert
 
         reports = []
-        with pytest.MonkeyPatch.context() as faults:
-            fail_git_calls_starting(faults, tmp_path / 'shim', 'cherry')
+        with _landings_unreadable():
             for _ in range(alert + 1):
                 assignment = await rig.claim(task)
                 assert assignment is not None and assignment.task_id == 'D'
@@ -312,8 +321,7 @@ class TestUnknownsInARow:
         task = _interrupted('D', 'd.py', on=('P',))
         alert = rig.scheduler.config.early_start.requeue_streak_alert
 
-        with pytest.MonkeyPatch.context() as faults:
-            fail_git_calls_starting(faults, tmp_path / 'shim', 'cherry')
+        with _landings_unreadable():
             for _ in range(alert + 2):
                 assignment = await rig.claim(task)
                 assert assignment is not None and assignment.task_id == 'D'
@@ -380,8 +388,7 @@ class TestUnknownsInARow:
         task = _interrupted('D', 'd.py', on=('P',))
         rig.scheduler.config.early_start.requeue_streak_alert = 1
 
-        with pytest.MonkeyPatch.context() as faults:
-            fail_git_calls_starting(faults, tmp_path / 'shim', 'cherry')
+        with _landings_unreadable():
             assignment = await rig.claim(task)
             assert assignment is not None and assignment.task_id == 'D'
             report = (await rig.run_slot(assignment)).report
@@ -431,8 +438,7 @@ class TestARulingStillToExecute:
         assignment = await rig.claim(task)
         assert assignment is not None and assignment.task_id == 'D'
 
-        with pytest.MonkeyPatch.context() as faults:
-            fail_git_calls_starting(faults, tmp_path / 'shim', 'cherry')
+        with _landings_unreadable():
             run = await rig.run_slot(assignment)
 
         assert run.report is None or run.report.outcome != WorkflowOutcome.REQUEUED

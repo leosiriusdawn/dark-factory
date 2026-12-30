@@ -40,7 +40,7 @@ subject-anchored citation discovery) and ``git_ops.commit_effect_present_in_main
 (FIX 1', merge second-parent/octopus-aware effect-still-present check —
 since task 3116 a threshold LINE-SURVIVAL test, not byte-identity) — an
 inline-per-site shape that let two of the five sites (the merge-marker path
-and the coalesce re-drive) ship WITHOUT the effect-present guard at all (the
+and the parked-member re-drive) ship WITHOUT the effect-present guard at all (the
 task-1175 clobber: a merge marker whose branch netted no change still read as
 a genuine landing) and let
 two more lean on a silent ``x or <fallback-sha>`` expression that fabricated
@@ -83,7 +83,7 @@ escalates, and never mutates git or task state. It returns a frozen
 :class:`LandingVerdict` describing whether the evidence is
 attributable and effect-present; each call site owns its own stamp-vs-
 escalate-vs-revert action, which differs per site (the dispatch gate returns
-a bool, the sweep reverts to pending, the coalesce re-drive calls
+a bool, the sweep reverts to pending, the parked-member re-drive calls
 ``redrive_member``).
 
 **THE ONE CARVE-OUT, and it is narrow on purpose** (task 4647): the G7 storm
@@ -160,7 +160,7 @@ no-ff merge commit is NOT a no-op — task 2675 made
 merge commit's non-first parents' content against current main HEAD,
 correctly catching a reverted no-ff merge, and an empty-net-diff one (the
 task-1175 shape) through its empty-touched-set fail-safe. Used by
-the coalesce re-drive and the workflow recovery guard. A citation miss
+the parked-member re-drive and the workflow recovery guard. A citation miss
 first tries one upgrade-only fallback
 (:func:`_content_equivalence_anchor`, task 4862); it is inert for an
 ancestor-of-main tip, so only a caller holding a non-ancestor tip can
@@ -2298,8 +2298,8 @@ async def validate_landing_evidence(
             unwired site's only live effect is the escalation text "this call
             site is unwired"). The call sites are owned by other tasks:
 
-              task 4497  merge_lane/member_redrive.py x1 (the coalesce
-                         re-drive)
+              task 4497  merge_lane/member_redrive.py x1 (the parked-
+                         member re-drive)
               task 4704  workflow.py x1
                          (``TaskWorkflow._discovered_landing_sha``) — WIRED
               task 4500  CAPSTONE — flips this parameter to REQUIRED and
@@ -2365,7 +2365,7 @@ async def validate_landing_evidence(
     # directions is NO LONGER rejected as 'lineage_mismatch': every DISCOVERY
     # caller has already established the branch's content is on main before
     # delegating here (the dispatch-gate ancestry path, the
-    # content-equivalence fallback, and the coalesce re-drive), and
+    # content-equivalence fallback, and the parked-member re-drive), and
     # find_task_citation_commit greps `git log main` so its citation is by
     # construction reachable from main — branch-ref ancestry is NOT the
     # landing authority. A stale/divergent/realigned branch tip that fails
@@ -2908,7 +2908,7 @@ _METHOD_EXPLANATIONS: dict[str, str] = {
 #: their callers leave it pending (or flip it there), so it is redispatched.
 _REDISPATCH_DISPOSITION = (
     'The task was NOT marked done. It is left pending (or flipped to '
-    'pending by the coalesce re-drive, from merge-deferred), which means '
+    'pending by the parked-member re-drive, from merge-deferred), which means '
     'it will be DISPATCHED TO AN AGENT on the next dispatch tick — a '
     'full plan/verify/review cycle, not a cheap idempotent re-check. If '
     'this landing is genuine, that dispatch is pure waste and will '
@@ -2963,7 +2963,7 @@ def format_unattributed_landing_detail(
 
     Shared (INV-5) across every escalating call site — the harness
     ``_file_unattributed_landing_escalation`` helper and the merge_queue
-    coalesce re-drive escalation — so the human-facing message is
+    parked-member re-drive escalation — so the human-facing message is
     single-sourced rather than five independently-drifting inline f-strings.
 
     Args:

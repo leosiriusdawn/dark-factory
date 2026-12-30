@@ -20,7 +20,7 @@ import pytest
 from shared.task_statuses import TERMINAL, TaskStatus
 
 from fused_memory.middleware.task_interceptor import TERMINAL_STATUSES
-from fused_memory.reconciliation.task_filter import (
+from fused_memory.recon_state.task_filter import (
     filter_task_tree,
     summarize_statuses,
 )

@@ -1,0 +1,42 @@
+{
+  "task_id": "11735",
+  "reason": "esc-11735-8: the check for a verify whose cancel failed before a retire moves to the one readmission chokepoint so it holds for every bench class, and an unadmitted host gets its own alarm text; new guard branches, no refactor",
+  "measures": [
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/host_quarantine.py",
+      "baseline": 162,
+      "current": 165
+    },
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/host_quarantine.py::HostQuarantine::_alarm_host",
+      "baseline": 2,
+      "current": 3
+    },
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/host_quarantine.py::HostQuarantine::_readmit_benched_host",
+      "baseline": 4,
+      "current": 6
+    },
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/host_quarantine.py::HostQuarantine::_readmit_if_battery_allows",
+      "baseline": 8,
+      "current": 10
+    },
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/liveness.py",
+      "baseline": 72,
+      "current": 74
+    },
+    {
+      "measure": "total:cognitive",
+      "key": "<cluster>",
+      "baseline": 7372,
+      "current": 7377
+    }
+  ]
+}

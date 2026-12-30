@@ -29,10 +29,13 @@ from __future__ import annotations
 
 import logging
 from pathlib import Path
-from unittest.mock import AsyncMock, Mock, patch
+from unittest.mock import Mock, patch
 
 import pytest
+from _git import run as _run
 from _git_fixtures import seed_repo
+from _git_runner_fakes import GitCall, ScriptedGitRunner
+from _git_runner_fakes import gitless_runner as gitless_runner
 from _seed_script_stubs import seed_default_warm_base
 from escalation.queue import EscalationQueue
 
@@ -42,7 +45,6 @@ from orchestrator.git_ops import (
     GitOps,
     WarmLaneUnavailable,
     WorktreeInfo,
-    _run,
 )
 from orchestrator.harness import Harness
 from orchestrator.warm_lane_pool import WarmLanePool
@@ -62,16 +64,18 @@ def git_config() -> GitConfig:
 
 
 @pytest.fixture
-def git_ops(git_config: GitConfig, tmp_path: Path) -> GitOps:
+def git_ops(
+    git_config: GitConfig, tmp_path: Path, gitless_runner: ScriptedGitRunner,
+) -> GitOps:
     """A GitOps whose worktree_base (tmp_path/project/.worktrees) is NOT
     pre-created — lets tests control base-exists/sentinel-exists independently.
 
-    project_root need not be a real git repo: these predicate/writer tests
-    are pure filesystem checks that never shell out to git.
+    project_root need not be a real git repo: the predicate/writer tests are
+    pure filesystem checks, and the runner answers every command without git.
     """
     project_root = tmp_path / 'project'
     project_root.mkdir()
-    return GitOps(git_config, project_root)
+    return GitOps(git_config, project_root, runner=gitless_runner)
 
 
 class TestPoolStoragePresentPredicate:
@@ -299,7 +303,9 @@ class TestPruneWorktreesGuard:
     unmounted mountpoint dir must never let git "clean up" every registered
     lane + _merge-verify admin entry."""
 
-    async def test_prune_skipped_when_storage_absent(self, git_ops: GitOps, caplog):
+    async def test_prune_skipped_when_storage_absent(
+        self, git_ops: GitOps, caplog, gitless_runner: ScriptedGitRunner,
+    ):
         # base exists (dir present) but the sentinel was never written —
         # simulates an unmounted mountpoint with a live, empty mount dir.
         git_ops.worktree_base.mkdir(parents=True, exist_ok=True)
@@ -313,34 +319,34 @@ class TestPruneWorktreesGuard:
 
         callback = Mock()
         git_ops._on_pool_storage_absent = callback
-        mock_run = AsyncMock(return_value=(0, '', ''))
 
         with (
             caplog.at_level(logging.WARNING, logger='orchestrator.git_ops'),
-            patch('orchestrator.git_ops._run', mock_run),
         ):
             await git_ops.prune_worktrees()
 
-        mock_run.assert_not_called()
+        assert gitless_runner.calls == []
         callback.assert_called_once()
         assert any('pool storage' in r.message.lower() for r in caplog.records), (
             f'Expected a loud WARNING naming pool storage; got '
             f'{[r.message for r in caplog.records]}'
         )
 
-    async def test_prune_runs_when_storage_present(self, git_ops: GitOps):
+    async def test_prune_runs_when_storage_present(
+        self, git_ops: GitOps, gitless_runner: ScriptedGitRunner,
+    ):
         git_ops.mark_pool_storage_present()
         assert git_ops.pool_storage_present()
-        mock_run = AsyncMock(return_value=(0, '', ''))
 
-        with patch('orchestrator.git_ops._run', mock_run):
-            await git_ops.prune_worktrees()
+        await git_ops.prune_worktrees()
 
-        mock_run.assert_awaited_once_with(
-            ['git', 'worktree', 'prune'], cwd=git_ops.project_root,
-        )
+        assert gitless_runner.calls == [
+            GitCall(('git', 'worktree', 'prune'), git_ops.project_root),
+        ]
 
-    async def test_prune_runs_when_no_pool_configured(self, git_ops: GitOps):
+    async def test_prune_runs_when_no_pool_configured(
+        self, git_ops: GitOps, gitless_runner: ScriptedGitRunner,
+    ):
         """Step-15 review-fix: on a pool-less host (both pools None — the
         default git_ops fixture) `.pool-root` is never written, so
         pool_storage_present() is permanently False by design. The guard
@@ -355,18 +361,16 @@ class TestPruneWorktreesGuard:
 
         callback = Mock()
         git_ops._on_pool_storage_absent = callback
-        mock_run = AsyncMock(return_value=(0, '', ''))
 
-        with patch('orchestrator.git_ops._run', mock_run):
-            await git_ops.prune_worktrees()
+        await git_ops.prune_worktrees()
 
-        mock_run.assert_awaited_once_with(
-            ['git', 'worktree', 'prune'], cwd=git_ops.project_root,
-        )
+        assert gitless_runner.calls == [
+            GitCall(('git', 'worktree', 'prune'), git_ops.project_root),
+        ]
         callback.assert_not_called()
 
     async def test_prune_runs_and_recreates_sentinel_when_bootstrap_ok(
-        self, git_ops: GitOps,
+        self, git_ops: GitOps, gitless_runner: ScriptedGitRunner,
     ):
         """Task 2315, BUG 2: a HEALTHY mount that merely lost its
         `.pool-root` sentinel (bootstrap-ok True) must RUN `git worktree
@@ -382,14 +386,12 @@ class TestPruneWorktreesGuard:
 
         callback = Mock()
         git_ops._on_pool_storage_absent = callback
-        mock_run = AsyncMock(return_value=(0, '', ''))
 
-        with patch('orchestrator.git_ops._run', mock_run):
-            await git_ops.prune_worktrees()
+        await git_ops.prune_worktrees()
 
-        mock_run.assert_awaited_once_with(
-            ['git', 'worktree', 'prune'], cwd=git_ops.project_root,
-        )
+        assert gitless_runner.calls == [
+            GitCall(('git', 'worktree', 'prune'), git_ops.project_root),
+        ]
         assert git_ops.pool_storage_present() is True, (
             'expected the sentinel to be recreated on the healthy-mount path'
         )
@@ -401,7 +403,7 @@ def _write_warm_lane_gc_stub(project_root: Path) -> Path:
 
     Mirrors test_warm_lane_disk_guard.py's ``_write_disk_guard_stubs`` gc
     stub — existence is all ``_run_warm_lane_gc_reclaim``'s ``script.exists()``
-    check cares about; ``_run`` itself is mocked in these tests so the stub
+    check cares about; the runner never spawns in these tests, so the stub
     body never actually runs.
     """
     scripts_dir = project_root / 'scripts'
@@ -419,7 +421,9 @@ class TestWarmLaneGcReclaimGuard:
     unmounted mountpoint must never let the GC script reclaim/reset lanes
     against it."""
 
-    async def test_reclaim_skipped_when_storage_absent(self, git_ops: GitOps, caplog):
+    async def test_reclaim_skipped_when_storage_absent(
+        self, git_ops: GitOps, caplog, gitless_runner: ScriptedGitRunner,
+    ):
         git_ops.worktree_base.mkdir(parents=True, exist_ok=True)
         _write_warm_lane_gc_stub(git_ops.project_root)
         # A pool must be configured for this guard to fire (step-15
@@ -430,38 +434,40 @@ class TestWarmLaneGcReclaimGuard:
 
         callback = Mock()
         git_ops._on_pool_storage_absent = callback
-        mock_run = AsyncMock(return_value=(0, '', ''))
 
         with (
             caplog.at_level(logging.WARNING, logger='orchestrator.git_ops'),
-            patch('orchestrator.git_ops._run', mock_run),
         ):
             rc = await git_ops._run_warm_lane_gc_reclaim()
 
         assert rc == 127, f'Expected fail-soft 127 sentinel, got {rc}'
-        mock_run.assert_not_called()
+        assert gitless_runner.calls == []
         callback.assert_called_once()
         assert any('pool storage' in r.message.lower() for r in caplog.records), (
             f'Expected a loud WARNING naming pool storage; got '
             f'{[r.message for r in caplog.records]}'
         )
 
-    async def test_reclaim_runs_when_storage_present(self, git_ops: GitOps):
+    async def test_reclaim_runs_when_storage_present(
+        self, git_ops: GitOps, gitless_runner: ScriptedGitRunner,
+    ):
         git_ops.mark_pool_storage_present()
         script = _write_warm_lane_gc_stub(git_ops.project_root)
         assert git_ops.pool_storage_present()
-        mock_run = AsyncMock(return_value=(0, '', ''))
 
-        with patch('orchestrator.git_ops._run', mock_run):
-            rc = await git_ops._run_warm_lane_gc_reclaim()
+        rc = await git_ops._run_warm_lane_gc_reclaim()
 
         assert rc == 0
-        mock_run.assert_awaited_once_with(
-            [str(script), 'reclaim', '--mount', str(git_ops.worktree_base)],
-            cwd=git_ops.project_root,
-        )
+        assert gitless_runner.calls == [
+            GitCall(
+                (str(script), 'reclaim', '--mount', str(git_ops.worktree_base)),
+                git_ops.project_root,
+            ),
+        ]
 
-    async def test_reclaim_runs_when_no_pool_configured(self, git_ops: GitOps):
+    async def test_reclaim_runs_when_no_pool_configured(
+        self, git_ops: GitOps, gitless_runner: ScriptedGitRunner,
+    ):
         """Step-15 review-fix: same rationale as
         test_prune_runs_when_no_pool_configured — no pool configured means
         pool_storage_present() is permanently False by design, not a real
@@ -476,20 +482,20 @@ class TestWarmLaneGcReclaimGuard:
 
         callback = Mock()
         git_ops._on_pool_storage_absent = callback
-        mock_run = AsyncMock(return_value=(0, '', ''))
 
-        with patch('orchestrator.git_ops._run', mock_run):
-            rc = await git_ops._run_warm_lane_gc_reclaim()
+        rc = await git_ops._run_warm_lane_gc_reclaim()
 
         assert rc == 0
-        mock_run.assert_awaited_once_with(
-            [str(script), 'reclaim', '--mount', str(git_ops.worktree_base)],
-            cwd=git_ops.project_root,
-        )
+        assert gitless_runner.calls == [
+            GitCall(
+                (str(script), 'reclaim', '--mount', str(git_ops.worktree_base)),
+                git_ops.project_root,
+            ),
+        ]
         callback.assert_not_called()
 
     async def test_reclaim_runs_and_recreates_sentinel_when_bootstrap_ok(
-        self, git_ops: GitOps,
+        self, git_ops: GitOps, gitless_runner: ScriptedGitRunner,
     ):
         """Task 2315, BUG 2: a HEALTHY mount that merely lost its
         `.pool-root` sentinel (bootstrap-ok True — a populated
@@ -507,16 +513,16 @@ class TestWarmLaneGcReclaimGuard:
 
         callback = Mock()
         git_ops._on_pool_storage_absent = callback
-        mock_run = AsyncMock(return_value=(0, '', ''))
 
-        with patch('orchestrator.git_ops._run', mock_run):
-            rc = await git_ops._run_warm_lane_gc_reclaim()
+        rc = await git_ops._run_warm_lane_gc_reclaim()
 
         assert rc == 0
-        mock_run.assert_awaited_once_with(
-            [str(script), 'reclaim', '--mount', str(git_ops.worktree_base)],
-            cwd=git_ops.project_root,
-        )
+        assert gitless_runner.calls == [
+            GitCall(
+                (str(script), 'reclaim', '--mount', str(git_ops.worktree_base)),
+                git_ops.project_root,
+            ),
+        ]
         assert git_ops.pool_storage_present() is True, (
             'expected the sentinel to be recreated on the healthy-mount path'
         )

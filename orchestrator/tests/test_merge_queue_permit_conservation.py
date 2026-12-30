@@ -117,6 +117,10 @@ class TestWorkerWiringAndAdditiveSnapshotKey:
         assert set(snap) >= _PRE_EXISTING_SNAPSHOT_KEYS
 
         spec = snap['speculation']
+        assert set(spec) == {
+            'depth', 'held_by_merger', 'spec_base', 'prefetched_task_id', 'pending_spec_base',
+            'pending_predecessor_task_id', 'slot_available', 'inflight_speculative',
+        }
         assert spec['depth'] == depth
         assert spec['held_by_merger'] == 0
         assert spec['slot_available'] == depth

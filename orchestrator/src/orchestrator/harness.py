@@ -256,6 +256,7 @@ from orchestrator.merge_lane.known_red_audit_hook import audit_book_owners
 from orchestrator.merge_lane.known_red_brief import compose_brief
 from orchestrator.merge_lane.known_red_leaks import KnownRedLeakTracker, bind_search, git_candidates
 from orchestrator.merge_lane.known_red_store import KnownRedStore
+from orchestrator.merge_lane.landed_disposition import LandedDisposition, format_landed_counts
 from orchestrator.merge_lane.landed_outbox import MergeProvenance
 from orchestrator.merge_lane.landing_evidence import (
     LandingEvidenceVerdict,
@@ -374,6 +375,7 @@ from orchestrator.reserve_work_class import (
 from orchestrator.resume_record import ResumeRecord
 from orchestrator.review_cadence import ReviewMode
 from orchestrator.review_checkpoint import ReviewCheckpoint, ReviewReport
+from orchestrator.review_phase1 import run_phase1
 from orchestrator.review_trigger import ReviewTrigger
 from orchestrator.reviewer_fingerprint import reviewer_config_fingerprint
 from orchestrator.run_reports import HarnessReport, TaskReport
@@ -481,6 +483,7 @@ from orchestrator.verify import IncarnationStart, redispatch_admission
 from orchestrator.verify_admission_gate import AdmissionPriorityWiring
 from orchestrator.verify_admission_watch import ADMISSION_WATCH_INTERVAL_SECS, AdmissionWatch
 from orchestrator.verify_cache.replay import CacheAccess
+from orchestrator.verify_host_roster import HostPlan, host_report_rows, plan_host_changes
 from orchestrator.verify_hosts import HostPool, remote_runner_factory, task_verify_hosts
 from orchestrator.verify_runner import RunnerUnavailable
 from orchestrator.watcher_rotation_exit import (
@@ -1248,19 +1251,19 @@ def build_train_callback_factory(
     """Build a per-train callback factory that captures the live scheduler.
 
     Returns a factory function ``factory(train_id) -> TrainCallbacks`` whose
-    closures mirror ``workflow._status_check`` / ``workflow._mark_member_done``
-    in ``workflow._maybe_enqueue_group_merge`` but are rooted at the harness
-    scheduler and hardened to tolerate non-task members (e.g. MCP-submitted
-    branches like 'cargo-run-prebuilt-fix') without raising.
+    closures are rooted at the harness scheduler and tolerate non-task members
+    (e.g. MCP-submitted branches like 'cargo-run-prebuilt-fix') without raising.
+    The one production consumer,
+    ``SpeculativeMergeWorker.redrive_abandoned_members``, uses only
+    ``status_check`` and ``redrive_member``.
+
+    ``mark_member_done`` HAS NO PRODUCTION CALLER. A landed train's members are
+    stamped by the ``_mark_member_done`` closure in
+    ``workflow.py::TaskWorkflow._maybe_enqueue_group_merge``: to change how a
+    landed member is stamped, edit that one.
 
     The factory is module-level (not a Harness method) so unit tests can drive
     it with a FakeScheduler without constructing a full Harness.
-
-    NOTE (task γ follow-up): once γ wires GroupMergeRequest construction through
-    this factory inside SpeculativeMergeWorker, the inline ``_status_check`` /
-    ``_mark_member_done`` closures in ``workflow._maybe_enqueue_group_merge``
-    should be retired so there is a single source of truth for train-callback
-    semantics (synthesis logic, no-op guard, merged-provenance shape).
 
     *config* (task 3057) arms the delivered-capability guard on the two
     closures that STAMP: ``mark_member_done`` (``kind='merged'``) and
@@ -1278,14 +1281,12 @@ def build_train_callback_factory(
       factory's existing ``git_ops is None`` lane-release degradation. A
       DEBUG line records it so the degradation is not silent.
 
-    A withheld flip RETURNS rather than RAISES. ``mark_member_done`` is
-    called from ``SpeculativeMergeWorker._do_train_merge``'s post-advance flip
-    loop, which collects raises into ``TRAIN_PARTIAL_FLIP``; a capability
-    withholding is NOT a partial-flip failure — the merge genuinely advanced
-    main, only this member's declared deliverable is unverifiable — and
-    raising would misclassify it and could bounce an otherwise-healthy train.
+    A withheld flip RETURNS rather than RAISES. ``MemberRedriver.redrive``
+    reports a raise from ``redrive_member`` as that member's ``ERRORED``
+    outcome, and a capability withholding is not an error: main really holds
+    the branch, only this member's declared deliverable is unverifiable.
     Returning matches the shape the existing "member has no scheduler task"
-    guard already uses, so the loop's contract is unchanged.
+    guard already uses.
 
     The withheld member is then REVERTED TO PENDING by
     ``_revert_withheld_member`` and recovered by the scheduler's normal
@@ -1317,8 +1318,8 @@ def build_train_callback_factory(
 
         Fail-safe in ALL directions: unknown metadata or an errored guard
         withholds rather than stamps, and this never propagates an exception
-        to the train-flip loop (see the factory docstring on
-        ``TRAIN_PARTIAL_FLIP``). Those fail-safe arms synthesise
+        to the caller (see the factory docstring on returning rather than
+        raising). Those fail-safe arms synthesise
         ``reason='errored'`` — accurate for all three (they ARE errors), and
         each already emits its own distinct WARNING naming the specific cause
         just above, so no diagnostic detail is lost by the collapse.
@@ -1400,14 +1401,10 @@ def build_train_callback_factory(
         ``'pending'`` would let the scheduler dispatch it a SECOND time
         concurrently. Unlike ``mark_done``, which is terminal, this write
         opens that window, so the guard belongs here rather than at one call
-        site. ``None`` (the default, used where no probe was taken) reverts
-        unconditionally, preserving the existing behaviour of the
-        post-advance flip loop, whose members the worker already gated on
-        ``'merge-deferred'`` before advancing.
+        site. ``None`` (the default: no probe was taken, or it errored) reverts
+        unconditionally.
 
-        NEVER raises: a failed recovery edge must not reach
-        ``_do_train_merge``'s post-advance flip loop as a false
-        ``TRAIN_PARTIAL_FLIP``. When the revert itself fails the member stays
+        NEVER raises. When the revert itself fails the member stays
         merge-deferred — no worse than before this edge existed — and that is
         logged rather than escalated.
         """
@@ -1525,19 +1522,12 @@ def build_train_callback_factory(
                 )
                 return statuses or {}
             # Synthesize _TRAIN_MEMBER_READY_STATUS for ids the scheduler does not
-            # know about (non-task members such as MCP-submitted branches).
-            # SpeculativeMergeWorker._do_train_merge status pre-check parks the train
-            # if any member status != 'merge-deferred'; synthesising it here lets a
-            # mixed task/non-task train pass the gate.  Synthesis only fires when
-            # Scheduler.get_statuses succeeded (err is None) to prevent advancing a
-            # train on a lie when the backend is down.
-            #
-            # TRADE-OFF: any id silently omitted by the scheduler — whether a genuine
-            # non-task MCP branch or a real scheduler task that was dropped/lost — is
-            # treated as a non-task member and synthesised ready.  A dropped real task
-            # would advance (and mark_member_done would no-op), leaving it un-flipped
-            # with a stale status.  A debug diagnostic is emitted for each synthesised
-            # id so this path does not advance trains completely silently.
+            # know about (non-task members such as MCP-submitted branches), so
+            # MemberRedriver.redrive reads them as parked and redrive_member then
+            # no-ops on them.  Synthesis only fires when Scheduler.get_statuses
+            # succeeded (err is None), so a backend outage is not read as "parked".
+            # A real task the scheduler dropped is synthesised too; the debug line
+            # below is the trace of it.
             synthesised = [mid for mid in ids if mid not in statuses]
             for mid in synthesised:
                 logger.debug(
@@ -1635,7 +1625,7 @@ def build_train_callback_factory(
                 # already takes, and the member's only one. NOT applied to
                 # that else branch, which stamps nothing.
                 block = await _delivered_checks_withhold(
-                    mid, site='coalesce-derail-found-on-main',
+                    mid, site='parked-member-found-on-main',
                 )
                 if block is not None:
                     # Forward the statuses probed above so the revert inherits
@@ -1646,7 +1636,7 @@ def build_train_callback_factory(
                     # mirroring that arm's fail-open policy.
                     await _revert_withheld_member(
                         mid, train_id=train_id,
-                        site='coalesce-derail-found-on-main',
+                        site='parked-member-found-on-main',
                         reason=block.reason,
                         current_statuses=statuses if err is None else None,
                     )
@@ -1679,7 +1669,7 @@ def build_train_callback_factory(
                 # Race-condition guard: re-check the current status from the
                 # probe we just issued.  If the member has advanced to a live
                 # status (e.g. 'in-progress') in the window between the
-                # _redrive_coalesce_members snapshot and this flip, the live
+                # re-drive's status snapshot and this flip, the live
                 # workflow already owns the transition — skip the clobber.
                 # When err is not None (transient backend error) we fall
                 # through conservatively and attempt the flip, mirroring the
@@ -1711,8 +1701,8 @@ def build_train_callback_factory(
 
 
 # Status synthesised for non-task train members (MCP-submitted branches with no
-# scheduler task).  Must match the value accepted by the status pre-check in
-# SpeculativeMergeWorker._do_train_merge exactly; see merge_queue.py.
+# scheduler task).  Must be the status merge_lane/member_redrive.py::MemberRedriver
+# reads as "parked", or it skips such a member before redrive_member sees it.
 _TRAIN_MEMBER_READY_STATUS: str = 'merge-deferred'
 
 
@@ -1909,6 +1899,10 @@ class Harness:
         # production passes, is the production verifier joined to the verify
         # cache; a test composition root hands its own port (task 5777).
         self._merge_verifier = merge_verifier
+        # Remote verify hosts DECLARED at start, enabled or not (task 11735):
+        # frozen, so the spec pool sized below and the worker's speculation
+        # depth agree, and a host a reload enables already has its slot.
+        self._declared_remote_hosts = len(config.verify_runners)
         set_backend(config.sandbox.backend)
         self.mcp = McpLifecycle(config)
         # Size the warm-lane pool from every run slot, the main-health-fix reserve
@@ -2255,7 +2249,11 @@ class Harness:
 
         # Review checkpoints
         self.review_checkpoint: ReviewCheckpoint | None = (
-            ReviewCheckpoint(config, self.mcp, self.usage_gate, agent_cgroups=self.agent_cgroups)
+            ReviewCheckpoint(
+                config, self.mcp, self.usage_gate,
+                phase1=functools.partial(run_phase1, config, self.git_ops),
+                agent_cgroups=self.agent_cgroups,
+            )
             if config.review.enabled else None
         )
         # Starts the review checkpoint a merge landing makes due, one at a time.
@@ -2545,7 +2543,9 @@ class Harness:
             quarantine=self._runner_quarantine,
             on_unavailable=self._bench_verify_host,
         )
-        self._verify_cache = CacheAccess.on_dispatcher(config.project_root, deployed=deployed_sha)
+        self._verify_cache = CacheAccess.on_dispatcher(
+            config.project_root, deployed=deployed_sha, persistent_lane=self.git_ops.is_persistent_merge_lane,
+        )
         self._task_selector = TaskSelectorSource(config.project_root)
         self._task_verify_lane_alarm = DegradedLaneAlarm(self._cold_fallbacks)
         self._task_verify_dispatcher = TaskVerifyDispatcher(
@@ -2726,13 +2726,14 @@ class Harness:
 
     @property
     def _verify_hosts(self) -> int:
-        """Verify hosts the merge lane's allocator manages, one lease slot each.
+        """Verify hosts the merge lane's allocator can manage, one lease slot each.
 
-        The local trust-anchor plus every enabled remote verify runner.  It
-        bounds concurrently leased verifies, so it is what the persistent
+        The local trust-anchor plus every remote verify runner declared at
+        start, enabled or not, so a host a config reload enables is counted.
+        It bounds concurrently leased verifies, so it is what the persistent
         merge worktree's serial-lane guard is fed in _start_merge_worker.
         """
-        return 1 + len(self.config.enabled_verify_runners)
+        return 1 + self._declared_remote_hosts
 
     @property
     def _speculation_k(self) -> int:
@@ -3816,8 +3817,9 @@ class Harness:
                     'already populated. Tagging tasks with source PRD: %s',
                     prd_path,
                 )
-                _pre_statuses, _ = await self.scheduler.get_statuses()
-                pre_ids = set(_pre_statuses.keys())
+                pre_ids = set(await self._advisory_statuses(
+                    'PRD tagging runs without a snapshot of the pre-existing task ids',
+                ))
                 # 2a. Tag any tasks that don't yet carry a PRD with this one.
                 await self._tag_prd_metadata(prd_path, pre_ids)
 
@@ -3863,8 +3865,7 @@ class Harness:
             journal.clear()
             startup_completed_at = self._stamp_startup_completed()
 
-            statuses, _ = await self.scheduler.get_statuses()
-            self.report.total_tasks = sum(1 for s in statuses.values() if s == TaskStatus.PENDING)
+            self.report.total_tasks = await self._pending_task_count()
             logger.info(f'Task tree populated: {self.report.total_tasks} pending tasks')
 
             if dry_run:
@@ -3992,10 +3993,7 @@ class Harness:
                             self.report = HarnessReport(
                                 started_at=datetime.now(UTC).isoformat()
                             )
-                            statuses, _ = await self.scheduler.get_statuses()
-                            self.report.total_tasks = sum(
-                                1 for s in statuses.values() if s == TaskStatus.PENDING
-                            )
+                            self.report.total_tasks = await self._pending_task_count()
                         elif now - self._last_idle_poll_log >= _IDLE_POLL_LOG_SECS:
                             logger.info(
                                 'Idle — polling for new tasks every %.0fs '
@@ -4185,6 +4183,19 @@ class Harness:
                 'Stragglers did not die within %.0fs: %s',
                 self._SHUTDOWN_STRAGGLER_DRAIN_SECS, sorted(t.get_name() for t in still),
             )
+
+    async def _advisory_statuses(self, consequence: str) -> dict[str, str]:
+        """Every task's status, or ``{}`` after a WARNING naming *consequence* when the read fails."""
+        statuses, err = await self.scheduler.get_statuses()
+        if err is not None:
+            logger.warning(
+                'Task status read failed, so %s: %s: %s', consequence, type(err).__name__, err,
+            )
+        return statuses
+
+    async def _pending_task_count(self) -> int:
+        statuses = await self._advisory_statuses('the run report counts 0 pending tasks')
+        return sum(1 for status in statuses.values() if status == TaskStatus.PENDING)
 
     async def _tag_prd_metadata(self, prd_path: Path, pre_parse_ids: set[str]) -> None:
         """Tag tasks with the PRD they were created from."""
@@ -13255,11 +13266,10 @@ class Harness:
                 label, review_report.review_id, review_report.outcome.value,
             )
             return
-        if review_report.parse_failed:
+        if review_report.reviewer_failure is not None:
             logger.warning(
-                '%s %s: reviewer output was unparseable — review inconclusive '
-                '(findings_count=%d is not a clean pass)',
-                label, review_report.review_id, review_report.findings_count,
+                '%s %s: review inconclusive, its landings go to the next review — %s',
+                label, review_report.review_id, review_report.reviewer_failure.describe(),
             )
         logger.info(
             '%s complete: %d findings, %d tasks created, cost=$%.2f',
@@ -13554,6 +13564,7 @@ class Harness:
             verify_hosts=[r.name for r in self.config.verify_runners],
             runner_quarantine=self._runner_quarantine,
             host_holder_reader=self._host_pool.holders,
+            host_task_slots_reader=lambda: self._host_pool.declared_task_slots(self.config),
             on_host_readmitted=self._note_verify_host_readmitted,
             task_priority=self._task_priority,
             screen=MergeScreen(
@@ -13700,6 +13711,25 @@ class Harness:
         if task is not None:
             self._live_tasks.add(task)
             task.add_done_callback(self._live_tasks.discard)
+
+    def _plan_verify_hosts(self, fresh: OrchestratorConfig) -> HostPlan:
+        """Which verify hosts a reload to *fresh* admits, undrains, retires, retunes or refuses."""
+        worker = self._merge_worker
+        return plan_host_changes(
+            self.config.verify_runners, fresh.verify_runners,
+            gate_available=self._deployed_sha is not None,
+            draining=frozenset() if worker is None else worker.draining_verify_hosts(),
+        )
+
+    def _apply_verify_host_plan(self, plan: HostPlan) -> None:
+        """Apply a reloaded *plan* to the task-side pool and the merge lane, in one turn."""
+        self._host_pool.apply_host_plan(plan)
+        if self._merge_worker is not None:
+            self._merge_worker.apply_verify_host_plan(plan, self.config)
+
+    def _speculation_headroom(self) -> int:
+        """Remote hosts declared at start less those enabled now; below 0 a host may idle."""
+        return self._declared_remote_hosts - len(self.config.enabled_verify_runners)
 
     def _redispatch_verify_admission(self) -> None:
         """Re-offer the free turns of every admission gate this process owns (a config reload)."""
@@ -15197,21 +15227,8 @@ class Harness:
         )
         now = time.time()
         logger.info(
-            '_reconcile_landed_outbox: pruned_not_landed=%d marked_done=%d '
-            'already_done_pruned=%d skipped=%d stale_conflict=%d '
-            'pruned_stale_evidence=%d delivered_checks_withheld=%d errors=%d '
-            'skipped_parked=%d parked_ages=%s',
-            report.counts.get('pruned_not_landed', 0),
-            report.counts.get('marked_done', 0),
-            report.counts.get('already_done_pruned', 0),
-            report.counts.get('skipped', 0),
-            report.counts.get('stale_conflict', 0),
-            # .get(..., 0) like its siblings: a report dict from an older or
-            # foreign reconciler must not abort startup over a telemetry field.
-            report.counts.get('pruned_stale_evidence', 0),
-            report.counts.get('delivered_checks_withheld', 0),
-            report.counts.get('errors', 0),
-            report.counts.get('skipped_parked', 0),
+            '_reconcile_landed_outbox: %s parked_ages=%s',
+            format_landed_counts(report.counts),
             parked_row_ages(report.parked, now=now),
         )
         sync_parked_rows_l1(
@@ -15254,12 +15271,10 @@ class Harness:
         ARMS the RC-2 delivered-capability guard (task 3057) from live
         config, exactly as :meth:`_reconcile_landed_outbox` does — the two
         callers must stay in lockstep or the guard would apply on the startup
-        sweep but not the hot dispatch consult. Note the asymmetry with
-        ``'stale_conflict'`` above: a ``'delivered_checks_withheld'``
-        disposition maps to ``False`` (DO dispatch). The done-write was
-        refused precisely because the declared capability is not on main, so
-        dispatching is the recovery — gating would wedge the task forever and
-        turn a would-be misattribution into a permanent strand.
+        sweep but not the hot dispatch consult. Whether a disposition such as
+        ``'delivered_checks_withheld'`` gates dispatch, and why, is stated on
+        its member of
+        :class:`~orchestrator.merge_lane.landed_disposition.LandedDisposition`.
         """
         if self._merge_worker is None or self._merge_worker._landed_outbox is None:
             return False
@@ -15271,7 +15286,7 @@ class Harness:
             **self._landed_reconcile_guards(),
         )
 
-    async def _reconcile_landing(self, task_id: str) -> str | None:
+    async def _reconcile_landing(self, task_id: str) -> LandedDisposition | None:
         """Drive *task_id*'s landed-outbox done-write; its row's disposition, None with no row.
 
         The disposition is
@@ -18569,10 +18584,10 @@ class Harness:
             return
 
         def _log_if_raised(f) -> None:
-            try:
-                exc = f.exception()
-            except Exception:
+            if f.cancelled():
+                logger.warning('%s: scheduled coro was cancelled before it finished', label)
                 return
+            exc = f.exception()
             if exc is not None:
                 logger.warning('%s: scheduled coro raised: %r', label, exc)
 
@@ -20710,9 +20725,16 @@ class Harness:
           synchronously with no interleaved await, so coroutine readers of
           ``self.config`` never observe a torn multi-field state. Its internal I5
           hybrid re-validation + rollback is relied upon as-is (not re-wrapped here).
-        * Admission re-offer — in that same turn, every verify admission gate this
-          process owns (the local gate and each remote-host gate) re-offers its
-          free turns, so a raised ``verify_admission_task_slots`` grants queued
+        * Verify-host reconcile (task 11735) — before ``apply_reload``, the host
+          changes are planned from the live and fresh runner lists
+          (verify_host_roster.py::plan_host_changes) and the plan's runners are
+          written into *fresh*, so a refused host keeps its live entry; a
+          reload that applied then admits, undrains, retires and retunes
+          hosts in the task-side pool and the merge lane, in the same turn.
+        * Admission re-offer — in that same turn, after the host plan, every
+          verify admission gate this process owns (the local gate and each
+          remote-host gate) re-offers its free turns, so a raised
+          ``verify_admission_task_slots`` or host ``task_slots`` grants queued
           legs at once instead of at the next arrival or departure.
         * config_path injection — ``apply_reload``'s return dict intentionally omits
           ``config_path``; this method supplies it from ``ORCH_CONFIG_PATH``.
@@ -20720,7 +20742,10 @@ class Harness:
           ``config_reload`` event carrying the full report.
 
         Returns ``{reloaded, config_path, applied, restart_required, unchanged,
-        error}`` verbatim from ``apply_reload`` plus the injected ``config_path``.
+        error}`` verbatim from ``apply_reload`` plus the injected ``config_path``,
+        the two config-key census lists, and ``verify_hosts``: one row per host
+        whose action is not ``unchanged`` (verify_host_roster.py::host_report_rows),
+        ``[]`` when the load failed.
         """
         config_path = os.environ.get('ORCH_CONFIG_PATH')
 
@@ -20738,6 +20763,7 @@ class Harness:
                 # has no fresh config to census.
                 'unknown_config_keys': [],
                 'ignored_config_keys': [],
+                'verify_hosts': [],
             }
             if self.event_store:
                 self.event_store.emit(EventType.config_reload, data=report)
@@ -20757,8 +20783,16 @@ class Harness:
         except Exception as exc:
             return _load_failure_report(str(exc))
 
+        plan = self._plan_verify_hosts(fresh)
+        fresh = fresh.model_copy(update={'verify_runners': list(plan.runners_to_write)})
         report = apply_reload(self.config, fresh)
+        if report['reloaded']:
+            self._apply_verify_host_plan(plan)
         self._redispatch_verify_admission()
+        report['verify_hosts'] = host_report_rows(
+            plan, reloaded=report['reloaded'], error=report['error'],
+            speculation_headroom=self._speculation_headroom(),
+        )
         report['config_path'] = config_path
         # Surface the freshly-loaded config's unknown-key census (task 2989) so
         # the reload MCP tool reports phantom keys pydantic silently dropped.

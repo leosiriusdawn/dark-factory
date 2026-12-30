@@ -15,11 +15,24 @@ from fused_memory.models.reconciliation import (
     StageReport,
     Watermark,
 )
+from fused_memory.recon_state.preservation_specimen_guard import (
+    CANDIDATE_TASK_IDS_STAT,
+    UNRESOLVED_TASK_IDS_STAT,
+    PreservationSuppressionResult,
+    filter_preservation_specimen_flags,
+    maybe_escalate_preservation_suppression_storm,
+    maybe_escalate_unresolved_corroboration,
+)
 from fused_memory.recon_state.recon_pool_map import (
     STAGE1_CYCLE_SUMMARY_RECON_POOL as _STAGE1_CYCLE_SUMMARY_RECON_POOL,
 )
 from fused_memory.recon_state.standing_decision_constants import (
     SUPPRESSION_STORM_THRESHOLD_PER_CYCLE,
+)
+from fused_memory.recon_state.task_filter import (
+    available_tree,
+    detect_census_inconsistency,
+    format_filtered_task_tree,
 )
 from fused_memory.reconciliation.cli_stage_runner import (
     STAGE1_DISALLOWED,
@@ -55,14 +68,6 @@ from fused_memory.reconciliation.orphaned_recon_escalation_sweep import (
     sweep_orphaned_recon_escalations,
 )
 from fused_memory.reconciliation.overreach_flags import render_overreach_flags_section
-from fused_memory.reconciliation.preservation_specimen_guard import (
-    CANDIDATE_TASK_IDS_STAT,
-    UNRESOLVED_TASK_IDS_STAT,
-    PreservationSuppressionResult,
-    filter_preservation_specimen_flags,
-    maybe_escalate_preservation_suppression_storm,
-    maybe_escalate_unresolved_corroboration,
-)
 from fused_memory.reconciliation.prompts import PROJECT_ID_GUIDELINE
 from fused_memory.reconciliation.prompts.stage1 import STAGE1_SYSTEM_PROMPT
 from fused_memory.reconciliation.run_context import PayloadResult, RunContext, Stage1Inputs
@@ -100,11 +105,6 @@ from fused_memory.reconciliation.standing_decision_storm_escape import (
 )
 from fused_memory.reconciliation.summary_pool import (
     write_cycle_summary,
-)
-from fused_memory.reconciliation.task_filter import (
-    available_tree,
-    detect_census_inconsistency,
-    format_filtered_task_tree,
 )
 from fused_memory.reconciliation.tree_read_instant import resolve_tree_read_instant
 from fused_memory.reconciliation.unlanded_path_check import (

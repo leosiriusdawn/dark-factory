@@ -8,7 +8,7 @@ from typing import Any
 
 import pytest
 
-from fused_memory.reconciliation.flag_identity import (
+from fused_memory.recon_state.flag_identity import (
     CONTENT_FP_FLAG_TYPE,
     CONTENT_FP_HEXLEN,
     CONTENT_FP_PREFIX,

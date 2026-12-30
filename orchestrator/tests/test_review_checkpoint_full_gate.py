@@ -17,13 +17,13 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 from _review_checkpoint_root import review_scratch_root
 from _review_landings import record_landing
+from _review_phase1 import phase1_runner
 from shared.cli_result import AgentResult
 
 from orchestrator.config import OrchestratorConfig, ReviewConfig
 from orchestrator.event_store import EventStore
 from orchestrator.review_cadence import ReviewMode
 from orchestrator.review_checkpoint import ReviewCheckpoint
-from orchestrator.verify import VerifyResult
 
 pytestmark = [pytest.mark.asyncio, pytest.mark.usefixtures('code_default_config'), pytest.mark.medium]
 
@@ -44,12 +44,6 @@ def checkpoint(store: EventStore, tmp_path: Path, monkeypatch: pytest.MonkeyPatc
             structured_output={'findings': [], 'summary': 'ok'},
         )),
     )
-    monkeypatch.setattr(
-        'orchestrator.review_checkpoint.run_full_verification',
-        AsyncMock(return_value=VerifyResult(
-            passed=True, summary='OK', test_output='', lint_output='', type_output='',
-        )),
-    )
     with review_scratch_root('df-review-full-gate-') as root:
         config = OrchestratorConfig(
             project_root=root,
@@ -63,7 +57,7 @@ def checkpoint(store: EventStore, tmp_path: Path, monkeypatch: pytest.MonkeyPatc
         )
         mcp = MagicMock()
         mcp.mcp_config_json.return_value = {'mcpServers': {}}
-        checkpoint = ReviewCheckpoint(config, mcp=mcp, usage_gate=None)
+        checkpoint = ReviewCheckpoint(config, mcp=mcp, usage_gate=None, phase1=phase1_runner())
         checkpoint.event_store = store
         yield checkpoint
 

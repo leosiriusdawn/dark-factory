@@ -34,11 +34,15 @@ at that HEAD:
 | `test_warm_lane_gc_sweep.sh` | 1230 | `973fde7955` | 2026-07-28 |
 | `test_warm_lane_gc.sh` | 1939 | `973fde7955` | 2026-07-28 |
 | `test_warm_lane_audit.sh` | 1999 | `973fde7955` | 2026-07-28 |
+| `test_warm_lane_audit_plan_sync.sh` | parts of reify's 4641-line `test_warm_lane_audit.sh` | `21a725f109` | 2026-12-26 |
+| `test_warm_lane_audit_stash.sh` | Block S of the same file | `21a725f109` | 2026-12-26 |
 
 Two rows are later **per-file re-syncs**, each explained below:
 `test_warm_lane_degenerate_ref.sh` and `test_warm_lane_sizing_lifecycle.sh`.
-The `8489b49bfaefddd4abbe875a970661220dacbd57` HEAD above governs every other
-row.
+The last two rows were ported by **task 15694** at reify main `c07482848414`
+(2026-12-30), from a later state of the file whose own row is the one above
+them; see Delta 12. The `8489b49bfaefddd4abbe875a970661220dacbd57` HEAD above
+governs every other row.
 
 **The `test_warm_lane_degenerate_ref.sh` row is a PARTIAL re-sync, not a new
 anchor.** That one file was re-synced by **task 5566** at reify
@@ -221,6 +225,9 @@ reify. The seed/refresh/warm-base test family is excluded for the same reason.
 The ninth file, `test_warm_lane_gc_native.sh`, is not a port: it holds
 `warm-lane-gc.sh`'s dark-factory-native coverage (Delta 10), and the driver
 lists it in `NATIVE_TESTS`, never in `PORTED_TESTS`.
+
+The tenth and eleventh, `test_warm_lane_audit_plan_sync.sh` and
+`test_warm_lane_audit_stash.sh`, are later ports of audit coverage (Delta 12).
 
 ## Documented deltas from the reify sources
 
@@ -564,6 +571,62 @@ exit 0. The block is NON-VACUOUS by construction: with the helper still
 running bare `python3`, R1 and R2 fail. Its asserts are counted in the floor's
 one home, `test_warm_lane_bash_suite.py::ASSERT_FLOORS`. The block needs only
 `python3`, which `REQUIRED_HOST_TOOLS` already lists.
+
+### Delta 12 — audit suites: shared harness in `lib_warm_lane_audit_harness.sh`; reify's `plan_sync` and stash blocks in two new suites (task 15694)
+
+Added by **task 15694**. It is the test half of
+[`orchestrator/scripts/warm-lane/README.md`](../../scripts/warm-lane/README.md)
+"Delta 22".
+
+**The split.** The ported cases are not in `test_warm_lane_audit.sh`. That file
+was already past the 2000-line alarm and is one of the slowest suites under the
+driver's 900s cap; reify's own copy, which keeps everything in one file, is 4641
+lines. Each new suite has one subject:
+
+- `test_warm_lane_audit_plan_sync.sh`: reify's Block R (R0-R33), Y3 and AA0-AA7.
+- `test_warm_lane_audit_stash.sh`: reify's Block S (S1-S10), plus S11, which has
+  no reify counterpart.
+
+`test_warm_lane_audit.sh` gains Block Z (reify's Z1 and Z4) and H8, a control
+character in a lane's name, which has no reify counterpart. Its G6 and I19 now
+match `budget_gib` at the end of the field instead of the end of the line, as
+reify's do.
+
+**The harness.** The helpers all three suites call moved, bodies unchanged, from
+`test_warm_lane_audit.sh` into the sourced `lib_warm_lane_audit_harness.sh`:
+`run_helper`, `make_lane`, `_add_ahead_commit`, `_report_field`,
+`_headroom_field`, `_sum_holds`, `_partition_holds` and `_py_json_check`. Its
+contract is Delta 10's: no EXIT trap, and each suite owns its `_TMPDIRS`,
+`cleanup` and `ERR_FILE`. It also unsets every inherited `REIFY_*` name, so a
+suite run by hand cannot reach a live status command or stash repo.
+
+**Labels.** They are reify's, so the copies stay comparable. A label like R3/R3b
+is one assert that decides both of reify's, usually because an exact column
+match already rules out the other value. R0-R2 in `test_warm_lane_audit.sh` are
+Delta 11's own Block R, unrelated to this one.
+
+**Fixtures.** Plans come from `orchestrator/tests/_golden_plan.py`, which
+substitutes values into this repo's golden plan and refuses a key the golden no
+longer has. It is the `plan` mode of reify's `warm_lane_golden_fixtures.py`. The
+lane-state modes were left out, because `test_helpers.sh::make_lane_state`
+covers them. AA uses the golden files byte for byte.
+
+**Asserts that differ from reify's on purpose:** Y3's lane-state record reads
+ASSIGNED without `python3`; R19b3 pins that the STRANDED warning names the
+conflict-resolved rebase and the unfinished one; R19d's label has no backticks,
+which inside double quotes ran a command.
+
+**Reify blocks left out:**
+
+- X, Y1, Y2 and AA8-AA10 (the record reader's contract and the layouts it
+  accepts): pinned at the merge gate instead, by
+  `orchestrator/tests/test_plan_sync_lib.py`.
+- Y4 (the reader missing beside the audit): the same `reader-unavailable` branch
+  as Y3. `test_warm_lane_scripts_shipped.py` pins that the reader ships.
+- Y5 (the lane-state reader): that reader was not ported.
+- Z2 and Z3 (table/JSON parity on more pools): R15c and S5 compare the counts
+  they add.
+- T, U, V and W: other reify features, outside this port.
 
 ### Not a delta — α's provision Deltas 1–2 needed no test-side change
 

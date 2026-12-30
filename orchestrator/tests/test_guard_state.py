@@ -115,15 +115,14 @@ class TestPersistentSetSemantics:
         assert sorted(s) == ['esc-1', 'esc-2']
 
     def test_update_inserts_every_element(self):
-        """``_mark_coalesce_derailed`` marks a whole train in one call."""
         s = PersistentSet(None, ttl=_TTL)
         s.update(['a', 'b'])
         assert 'a' in s
         assert 'b' in s
 
     def test_equals_plain_set_in_both_directions(self):
-        """``test_merge_queue_coalesce.py`` asserts ``== {'m1','m2'}`` against
-        the real attribute, so the facade must compare equal to a plain set.
+        """The facade must compare equal to a plain set, as the ``set`` it
+        stands in for does.
 
         Satisfied by inheriting ``collections.abc.Set.__eq__`` — no ``__eq__``
         is written on the facade.
@@ -479,9 +478,8 @@ class TestGuardStateBatchedWrites:
     parse/serialise work.  Measured in this worktree before the fix: N=373
     performed 374 writes in 3.17s and N=1500 performed 1501 in 19.22s.
 
-    ``|=`` is the set form that matters, not ``update``: the production set
-    batch call site uses it,
-    ``orchestrator/src/orchestrator/merge_lane/worker.py::SpeculativeMergeWorker._mark_coalesce_derailed``.
+    ``|=`` needs its own cases beside ``update``: ``MutableSet`` supplies one
+    that writes per element.
     """
 
     _N = 50
@@ -501,7 +499,7 @@ class TestGuardStateBatchedWrites:
         assert len(calls) == 1, f'expected one write for {self._N} keys, got {len(calls)}'
 
     def test_ior_performs_exactly_one_write(self, tmp_path: Path, monkeypatch):
-        """The production form.  ``MutableSet.__ior__`` loops calling ``add``,
+        """``MutableSet.__ior__`` loops calling ``add``,
         so the override has to keep delegating to the batched path."""
         guard = PersistentSet(tmp_path / 'derailed.json', ttl=_TTL)
 

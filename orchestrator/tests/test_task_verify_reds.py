@@ -116,10 +116,13 @@ class TestChangedFileSplit:
         }
 
 
-def _red(failing: FailingTests | None) -> TaskVerifyRed:
+_TEST_UNIT = {'deployed_sha': 'd' * 40, 'sessions': [{'module': 'alpha', 'leg': 'test'}], 'no_verdict': None}
+
+
+def _red(failing: FailingTests | None, *, test_unit: dict | None = None) -> TaskVerifyRed:
     return TaskVerifyRed(
         attempt=2, sha=_RED_SHA, base_sha=_BASE_SHA, runner='local', duration_ms=1500,
-        category='test_failure', run_key='k' * 32, failing=failing,
+        category='test_failure', run_key='k' * 32, failing=failing, test_unit=test_unit,
     )
 
 
@@ -127,7 +130,7 @@ class TestTaskVerifyRedEventData:
     def test_a_red_with_recorded_failures_carries_them_as_lists(self) -> None:
         failing = FailingTests.of(['tests/test_app.py::test_b', 'tests/test_app.py::test_a'])
 
-        assert _red(failing).event_data() == {
+        assert _red(failing, test_unit=_TEST_UNIT).event_data() == {
             'attempt': 2,
             'sha': _RED_SHA,
             'base_sha': _BASE_SHA,
@@ -138,7 +141,11 @@ class TestTaskVerifyRedEventData:
             'failing_test_count': 2,
             'failing_test_ids': ['tests/test_app.py::test_a', 'tests/test_app.py::test_b'],
             'failing_test_files': ['tests/test_app.py'],
+            'test_unit': _TEST_UNIT,
         }
+
+    def test_a_red_given_no_test_unit_carries_none(self) -> None:
+        assert _red(None).event_data()['test_unit'] is None
 
     def test_a_red_with_no_recorded_failures_carries_none(self) -> None:
         data = _red(None).event_data()
@@ -148,15 +155,24 @@ class TestTaskVerifyRedEventData:
         )
         assert data.keys() == _red(FailingTests.of([])).event_data().keys()
 
+    @pytest.mark.parametrize('test_unit', [None, _TEST_UNIT], ids=['no-test-unit', 'test-unit'])
     @pytest.mark.parametrize('failing', [
         pytest.param(None, id='no-recorded-failures'),
         pytest.param(FailingTests.of([]), id='no-failures'),
         pytest.param(FailingTests.of(['tests/test_app.py::test_b', 'tests/test_app.py::test_a']), id='failures'),
     ])
-    def test_event_data_reads_back_as_the_same_red(self, failing: FailingTests | None) -> None:
-        red = _red(failing)
+    def test_event_data_reads_back_as_the_same_red(
+        self, failing: FailingTests | None, test_unit: dict | None,
+    ) -> None:
+        red = _red(failing, test_unit=test_unit)
 
         assert TaskVerifyRed.from_event_data(red.event_data()) == red
+
+    def test_a_row_written_before_the_test_unit_field_reads_back_with_none(self) -> None:
+        data = _red(None, test_unit=_TEST_UNIT).event_data()
+        del data['test_unit']
+
+        assert TaskVerifyRed.from_event_data(data) == _red(None)
 
     def test_a_row_missing_a_field_is_refused_naming_it(self) -> None:
         data = _red(None).event_data()

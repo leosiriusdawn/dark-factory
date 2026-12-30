@@ -55,6 +55,7 @@ from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from _git import run as _run
 from _git_fixtures import RepoSeed, seed_repo
 from _merge_lane_fakes import (
     FakeVerifier,
@@ -80,7 +81,7 @@ from test_merge_speculation import _LateArrivalFakeEventStore
 
 from orchestrator.config import GitConfig, MergeDeepConfig, OrchestratorConfig
 from orchestrator.event_store import EventType
-from orchestrator.git_ops import GitOps, _run
+from orchestrator.git_ops import GitOps
 from orchestrator.merge_lane import MergeLane
 from orchestrator.merge_lane.types import LeaseActivity
 from orchestrator.merge_lane.worker import MergeOutcome, MergeRequest

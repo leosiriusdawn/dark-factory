@@ -11,8 +11,11 @@ from __future__ import annotations
 from pathlib import Path
 
 import pytest
+from _git import run as _run
+from _git_runner_fakes import ScriptedGitRunner
+from _git_runner_fakes import git_runner as git_runner
 from _stacked_holder_scene import base_on_holder, stacked_on_holder
-from _stacked_repo import commit_files, fail_git_calls_starting, ledger_of, rev_parse
+from _stacked_repo import commit_files, ledger_of, rev_parse
 
 from orchestrator.branch_stack import (
     StackBaseLedger,
@@ -20,7 +23,7 @@ from orchestrator.branch_stack import (
     StackRecordState,
     restack_own_delta,
 )
-from orchestrator.git_ops import GitOps, _run
+from orchestrator.git_ops import GitOps
 from orchestrator.review_own_delta import StackBaseReader, own_delta_review_key
 
 pytestmark = [pytest.mark.asyncio, pytest.mark.medium]
@@ -37,8 +40,14 @@ class _Scene:
     def ledger(self) -> StackBaseLedger:
         return ledger_of(self.git_ops)
 
-    async def key(self, *, ledger: StackBaseReader | None = None, branch: str = 'task/N') -> str | None:
-        return await own_delta_review_key(_run, self.worktree, ledger=ledger or self.ledger, branch=branch)
+    async def key(
+        self, *, ledger: StackBaseReader | None = None, branch: str = 'task/N',
+        runner: ScriptedGitRunner | None = None,
+    ) -> str | None:
+        return await own_delta_review_key(
+            runner.triple if runner else _run, self.worktree,
+            ledger=ledger or self.ledger, branch=branch,
+        )
 
 
 async def _stacked(tmp_path: Path) -> _Scene:
@@ -110,9 +119,9 @@ class TestOwnDeltaReviewKey:
 
     @pytest.mark.parametrize('failing', ['diff', 'patch-id'])
     async def test_a_failing_git_read_has_no_key_and_does_not_raise(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failing: str,
+        self, tmp_path: Path, git_runner: ScriptedGitRunner, failing: str,
     ) -> None:
         scene = await _stacked(tmp_path)
-        fail_git_calls_starting(monkeypatch, tmp_path / 'shim', failing)
+        git_runner.fail('git', failing)
 
-        assert await scene.key() is None
+        assert await scene.key(runner=git_runner) is None

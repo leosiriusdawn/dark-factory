@@ -32,9 +32,11 @@ from __future__ import annotations
 import ast
 import logging
 from pathlib import Path
-from unittest.mock import AsyncMock, Mock, patch
+from unittest.mock import Mock
 
 import pytest
+from _git_runner_fakes import GitCall, ScriptedGitRunner
+from _git_runner_fakes import gitless_runner as gitless_runner
 
 from orchestrator import git_ops as git_ops_module
 from orchestrator.config import GitConfig
@@ -54,10 +56,12 @@ def git_config() -> GitConfig:
 
 
 @pytest.fixture
-def git_ops(git_config: GitConfig, tmp_path: Path) -> GitOps:
+def git_ops(
+    git_config: GitConfig, tmp_path: Path, gitless_runner: ScriptedGitRunner,
+) -> GitOps:
     project_root = tmp_path / 'project'
     project_root.mkdir()
-    return GitOps(git_config, project_root)
+    return GitOps(git_config, project_root, runner=gitless_runner)
 
 
 def _configure_pool_storage_absent(git_ops: GitOps) -> None:
@@ -76,7 +80,7 @@ def _configure_pool_storage_absent(git_ops: GitOps) -> None:
 @pytest.mark.asyncio
 class TestPruneRegistrationsChokepoint:
     async def test_converted_site_refuses_when_storage_absent(
-        self, git_ops: GitOps, caplog,
+        self, git_ops: GitOps, caplog, gitless_runner: ScriptedGitRunner,
     ):
         """delete_solo_branch (a converted raw-prune site) refuses to run
         `git worktree prune` when pool storage is absent, tagged with its
@@ -86,20 +90,14 @@ class TestPruneRegistrationsChokepoint:
 
         callback = Mock()
         git_ops._on_pool_storage_absent = callback
-        mock_run = AsyncMock(return_value=(0, '', ''))
 
         with (
             caplog.at_level(logging.WARNING, logger='orchestrator.git_ops'),
-            patch('orchestrator.git_ops._run', mock_run),
         ):
             await git_ops.delete_solo_branch('_solo-b2')
 
         # The prune subprocess must never have been invoked ...
-        prune_calls = [
-            c for c in mock_run.await_args_list
-            if c.args and c.args[0] == ['git', 'worktree', 'prune']
-        ]
-        assert prune_calls == []
+        assert gitless_runner.matching('git', 'worktree', 'prune') == []
         callback.assert_called_once()
 
         refusal_records = [
@@ -116,29 +114,27 @@ class TestPruneRegistrationsChokepoint:
             f'{[r.message for r in refusal_records]}'
         )
 
-    async def test_converted_site_runs_when_storage_present(self, git_ops: GitOps):
+    async def test_converted_site_runs_when_storage_present(
+        self, git_ops: GitOps, gitless_runner: ScriptedGitRunner,
+    ):
         """With pool storage present, behaviour is byte-identical to today:
         the prune subprocess still runs with the same argv/cwd."""
         git_ops.mark_pool_storage_present()
         assert git_ops.pool_storage_present()
-        mock_run = AsyncMock(return_value=(0, '', ''))
 
-        with patch('orchestrator.git_ops._run', mock_run):
-            await git_ops.delete_solo_branch('_solo-b2')
+        await git_ops.delete_solo_branch('_solo-b2')
 
-        mock_run.assert_any_await(
-            ['git', 'worktree', 'prune'], cwd=git_ops.project_root,
-        )
+        assert GitCall(
+            ('git', 'worktree', 'prune'), git_ops.project_root,
+        ) in gitless_runner.calls
 
     async def test_context_tag_distinguishes_callers(self, git_ops: GitOps, caplog):
         """The same guard fires from two different call sites — the log
         context tag must reflect which one asked, not a hardcoded name."""
         _configure_pool_storage_absent(git_ops)
-        mock_run = AsyncMock(return_value=(0, '', ''))
 
         with (
             caplog.at_level(logging.WARNING, logger='orchestrator.git_ops'),
-            patch('orchestrator.git_ops._run', mock_run),
         ):
             await git_ops.delete_solo_branch('_solo-b2')
             await git_ops.prune_worktrees()
@@ -163,7 +159,7 @@ class TestPruneRegistrationsChokepoint:
         ), [r.message for r in caplog.records]
 
     async def test_prune_stale_merge_worktrees_refuses_when_storage_absent(
-        self, git_ops: GitOps, caplog,
+        self, git_ops: GitOps, caplog, gitless_runner: ScriptedGitRunner,
     ):
         """A second, sweep-style converted site distinct from
         delete_solo_branch: prune_stale_merge_worktrees only calls
@@ -183,11 +179,9 @@ class TestPruneRegistrationsChokepoint:
             yield merge_wt, merge_wt
 
         git_ops._iter_merge_worktrees = _fake_iter_merge_worktrees
-        mock_run = AsyncMock(return_value=(0, '', ''))
 
         with (
             caplog.at_level(logging.WARNING, logger='orchestrator.git_ops'),
-            patch('orchestrator.git_ops._run', mock_run),
         ):
             removed = await git_ops.prune_stale_merge_worktrees()
 
@@ -196,11 +190,7 @@ class TestPruneRegistrationsChokepoint:
             'pool-storage guard must only gate the trailing prune step'
         )
 
-        prune_calls = [
-            c for c in mock_run.await_args_list
-            if c.args and c.args[0] == ['git', 'worktree', 'prune']
-        ]
-        assert prune_calls == []
+        assert gitless_runner.matching('git', 'worktree', 'prune') == []
 
         refusal_records = [
             r for r in caplog.records

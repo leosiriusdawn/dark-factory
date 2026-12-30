@@ -12,12 +12,12 @@ from unittest.mock import MagicMock
 
 import pytest
 from _orch_helpers import pydantic_spec
+from _review_phase1 import phase1_result, phase1_runner
 from escalation.models import Escalation
 from escalation.queue import EscalationQueue
 
 from orchestrator.config import OrchestratorConfig
 from orchestrator.review_checkpoint import ReviewCheckpoint, review_escalation_task_id
-from orchestrator.verify import VerifyResult
 
 WHY = 'review checkpoint has no steward'
 
@@ -60,7 +60,7 @@ class TestReviewerEscalationPromotion:
     def checkpoint(self, tmp_path: Path) -> ReviewCheckpoint:
         config = MagicMock(spec_set=pydantic_spec(OrchestratorConfig))
         config.project_root = tmp_path
-        cp = ReviewCheckpoint(config, mcp=MagicMock(), usage_gate=None)
+        cp = ReviewCheckpoint(config, mcp=MagicMock(), usage_gate=None, phase1=phase1_runner())
         cp.escalation_queue = EscalationQueue(tmp_path / 'escalations')
         return cp
 
@@ -68,7 +68,7 @@ class TestReviewerEscalationPromotion:
     async def test_no_queue_is_noop(self, tmp_path: Path):
         config = MagicMock(spec_set=pydantic_spec(OrchestratorConfig))
         config.project_root = tmp_path
-        cp = ReviewCheckpoint(config, mcp=MagicMock(), usage_gate=None)
+        cp = ReviewCheckpoint(config, mcp=MagicMock(), usage_gate=None, phase1=phase1_runner())
         # escalation_queue defaults to None
         assert await cp._promote_reviewer_escalations('20260418T120000') == 0
 
@@ -139,9 +139,7 @@ class TestReviewerEscalationPromotion:
         review_id = '20260418T120000'
         tid = review_escalation_task_id(review_id)
         prompt = checkpoint._build_prompt(
-            phase1=VerifyResult(
-                passed=True, summary='OK', test_output='', lint_output='', type_output='',
-            ),
+            phase1=phase1_result(),
             scope=None,
             briefing_content='',
             review_id=review_id,

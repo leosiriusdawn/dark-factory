@@ -5,9 +5,9 @@ that answer depends on, and the durable ref ledger that keeps it.
 
 Every test runs against a REAL temp git repository built by the replay scenes
 of ``orchestrator/tests/_stacked_repo.py``.  The git runner is
-orchestrator.git_ops._run, a real runner over the same shared.git_async spawn
-that production's default, ``orchestrator/src/orchestrator/git_runner.py::spawn_git``,
-uses.
+``orchestrator/src/orchestrator/git_run.py::run_in_worktree_triple``, a real
+runner over the same shared.git_async spawn that production's default,
+``orchestrator/src/orchestrator/git_runner.py::spawn_git``, uses.
 """
 
 from __future__ import annotations
@@ -19,12 +19,14 @@ from collections.abc import Awaitable, Callable
 from pathlib import Path
 
 import pytest
+from _git import run as _run
+from _git_runner_fakes import ScriptedGitRunner
+from _git_runner_fakes import git_runner as git_runner
 from _stacked_repo import (
     D_FILE,
     F_FILE,
     G_FILE,
     P_FILE,
-    FailingGitRunner,
     ReplayScene,
     add_worktree,
     build_borrowed_conflict_replay,
@@ -33,7 +35,6 @@ from _stacked_repo import (
     build_conflicting_replay,
     build_merged_main_replay,
     commit_files,
-    fail_git_calls_starting,
     git,
     ledger_of,
     make_repo,
@@ -41,7 +42,6 @@ from _stacked_repo import (
 )
 
 from orchestrator.branch_stack import BASE_EDGES_REF_NAMESPACE, STACK_BASE_REF_NAMESPACE, EdgeKind
-from orchestrator.git_ops import _run
 from orchestrator.main_replay_conflict import (
     MAIN_REPLAY_CONFLICT_REF_NAMESPACE,
     InputsCheck,
@@ -215,16 +215,16 @@ class TestProbeMainReplay:
         assert f'do not merge: {P_FILE}' in probed.detail
 
     async def test_main_and_a_recorded_base_that_git_cannot_merge_is_unknown(
-        self, tmp_path: Path,
+        self, tmp_path: Path, git_runner: ScriptedGitRunner,
     ) -> None:
         scene = await build_built_base_replay(await make_repo(tmp_path / 'repo'))
-        run = FailingGitRunner('merge-tree')
+        git_runner.fail('git', 'merge-tree')
 
-        probed = await _probe(scene, run=run)
+        probed = await _probe(scene, run=git_runner.triple)
 
         assert isinstance(probed, ProbeUnknown), probed
         assert f'{scene.upstream} could not be merged: fatal: injected failure' in probed.detail
-        assert run.count('merge-tree') == 1
+        assert len(git_runner.matching('git', 'merge-tree')) == 1
 
     async def test_unreadable_edges_of_the_recorded_base_is_unknown(self, tmp_path: Path) -> None:
         scene = await build_built_base_replay(await make_repo(tmp_path / 'repo'))
@@ -263,14 +263,14 @@ class TestProbeMainReplay:
         assert isinstance(await _probe(scene, max_commits=2), ProbeUnknown)
 
     async def test_a_transient_git_failure_is_unknown(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+        self, tmp_path: Path, git_runner: ScriptedGitRunner,
     ) -> None:
         scene = await _scene(tmp_path, build_conflicting_replay)
-        matched = fail_git_calls_starting(monkeypatch, tmp_path / 'shim', 'merge-tree')
+        git_runner.fail('git', 'merge-tree')
 
-        probed = await _probe(scene)
+        probed = await _probe(scene, run=git_runner.triple)
 
-        assert matched.exists()
+        assert git_runner.matching('git', 'merge-tree')
         assert isinstance(probed, ProbeUnknown)
 
     async def test_a_tip_that_moves_while_probed_is_unknown_never_a_verdict(
@@ -350,11 +350,14 @@ class TestInputsMoved:
 
         assert await self._check(scene, verdict) is InputsCheck.MOVED
 
-    async def test_a_git_failure_is_unknown(self, tmp_path: Path) -> None:
+    async def test_a_git_failure_is_unknown(
+        self, tmp_path: Path, git_runner: ScriptedGitRunner,
+    ) -> None:
         scene = await _scene(tmp_path, build_conflicting_replay)
         verdict = await _verdict(scene)
 
-        check = await self._check(scene, verdict, run=FailingGitRunner('ls-tree'))
+        git_runner.fail('git', 'ls-tree')
+        check = await self._check(scene, verdict, run=git_runner.triple)
 
         assert check is InputsCheck.UNKNOWN
 
@@ -422,14 +425,15 @@ class TestMainReplayConflictLedger:
         assert await _ledger(scene).forget(await _verdict(scene)) is True
 
     async def test_a_failed_forget_logs_and_answers_false(
-        self, tmp_path: Path, caplog: pytest.LogCaptureFixture,
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture, git_runner: ScriptedGitRunner,
     ) -> None:
         scene = await _scene(tmp_path, build_conflicting_replay)
         verdict = await _verdict(scene)
         await _ledger(scene).record(verdict)
 
+        git_runner.fail('git', 'update-ref')
         with caplog.at_level(logging.WARNING, logger='orchestrator.main_replay_conflict'):
-            forgotten = await _ledger(scene, FailingGitRunner('update-ref')).forget(verdict)
+            forgotten = await _ledger(scene, git_runner.triple).forget(verdict)
 
         assert forgotten is False
         assert scene.branch in caplog.text
@@ -477,13 +481,14 @@ class TestMainReplayConflictLedger:
         assert dict((await ledger.read_all()).verdicts) == {scene.branch: second}
 
     async def test_a_failed_write_logs_and_answers_false(
-        self, tmp_path: Path, caplog: pytest.LogCaptureFixture,
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture, git_runner: ScriptedGitRunner,
     ) -> None:
         scene = await _scene(tmp_path, build_conflicting_replay)
         verdict = await _verdict(scene)
 
+        git_runner.fail('git', 'update-ref')
         with caplog.at_level(logging.WARNING, logger='orchestrator.main_replay_conflict'):
-            written = await _ledger(scene, FailingGitRunner('update-ref')).record(verdict)
+            written = await _ledger(scene, git_runner.triple).record(verdict)
 
         assert written is False
         assert scene.branch in caplog.text

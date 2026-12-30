@@ -1,4 +1,4 @@
-"""Regression-guard tests for _inject_verdict_tools_mcp() wiring in workflow.py.
+"""Regression-guard tests for _inject_verdict_tools_mcp() wiring in mcp_lifecycle.py.
 
 Mirrors test_workflow_plan_tools_injection.py::TestInjectPlanToolsMcp. Verifies
 the two genuinely new behaviors of _inject_verdict_tools_mcp():
@@ -25,10 +25,10 @@ from pathlib import Path
 
 from orchestrator.agents.roles import AgentRole
 from orchestrator.artifacts import TaskArtifacts, meta_root_for_worktree
-from orchestrator.mcp_lifecycle import verdict_tools_mcp_server
-from orchestrator.workflow import (
+from orchestrator.mcp_lifecycle import (
     _ORCH_PROJECT_DIR,
     _inject_verdict_tools_mcp,
+    verdict_tools_mcp_server,
 )
 
 _TASK_ROOT = Path('/.task-meta/task-3155')

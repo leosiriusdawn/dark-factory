@@ -31,11 +31,11 @@ from escalation.models import Escalation
 from escalation.queue import EscalationQueue
 from fused_memory.config.schema import ConsolidationAutoConfig
 from fused_memory.models.memory import AddMemoryResponse
-from fused_memory.reconciliation.consolidation_auto import build_auto_canonical
-from fused_memory.reconciliation.consolidation_gate import (
+from fused_memory.recon_state.consolidation_gate import (
     GATE_METADATA_KEY,
     build_consolidation_gate_task,
 )
+from fused_memory.reconciliation.consolidation_auto import build_auto_canonical
 from shared.project_layout import escalation_queue_dir
 
 pytestmark = [pytest.mark.whole_tree_guard]

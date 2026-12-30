@@ -813,7 +813,7 @@ def render_source_completion_section(*, can_file_tasks: bool) -> str:
         'cluster. Follow it rather than inventing a shape here; this section '
         'named no end state at all until task 3112, which is why filed gates '
         'each invented their own (see '
-        '`reconciliation.consolidation_gate::render_consolidation_gate_section`).'
+        '`recon_state.consolidation_gate::render_consolidation_gate_section`).'
     )
 
 

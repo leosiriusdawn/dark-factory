@@ -100,6 +100,7 @@ from typing import Any, Literal
 from unittest.mock import MagicMock, patch
 
 import pytest
+from _git import run as _run
 from _git_fixtures import seed_repo
 from _merge_lane_fakes import (
     FakeVerifier,
@@ -120,7 +121,7 @@ from test_merge_queue_concurrent_verify import (
 
 from orchestrator.config import GitConfig, MergeDeepConfig, OrchestratorConfig
 from orchestrator.event_store import EventStore
-from orchestrator.git_ops import AdvanceOutcome, GitOps, MergeResult, _run
+from orchestrator.git_ops import AdvanceOutcome, GitOps, MergeResult
 from orchestrator.merge_lane import MergeLane, WaiterRecord
 from orchestrator.merge_lane.intake import dedupe_merge_request
 from orchestrator.merge_lane.worker import (

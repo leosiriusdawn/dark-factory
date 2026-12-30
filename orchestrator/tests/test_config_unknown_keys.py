@@ -43,13 +43,21 @@ def _write_yaml(tmp_path: Path, data, name: str = 'orchestrator.yaml') -> Path:
     return p
 
 
-# --- retired sections (task 12326) -------------------------------------------
+# --- retired sections (tasks 12326, 9133) ------------------------------------
 
 
 def test_a_fairness_block_is_an_unknown_key(tmp_path):
     """The retired fairness section is reported, so an operator deletes it."""
     p = _write_yaml(tmp_path, {'fairness': {'skip_threshold': 3}})
     assert 'fairness' in [uk.path for uk in census_unknown_config_keys(p)]
+
+
+def test_a_speculation_probe_block_is_an_unknown_key(tmp_path):
+    """The retired probe section is reported; a leftover stanza gives no other notice."""
+    p = _write_yaml(
+        tmp_path, {'speculation_probe': {'probe_fraction': 0.0, 'suppress_flake_rate': 0.4}},
+    )
+    assert 'speculation_probe' in [uk.path for uk in census_unknown_config_keys(p)]
 
 
 def test_the_shipped_config_has_no_unknown_keys():
@@ -277,6 +285,27 @@ def test_a_stale_retired_role_knob_never_fails_a_reload(tmp_path, monkeypatch, r
 
     assert report['reloaded'] is True
     assert report['error'] is None
+
+
+class TestRetiredCoalesceKey:
+    """A project yaml may still set merge_train_coalesce_enabled: it loads, and the
+    census reports the key, which files the born-at-L2 to delete the stale line."""
+
+    _STALE = {'merge_train_coalesce_enabled': False}
+
+    def test_a_project_yaml_still_setting_it_loads(self, tmp_path, monkeypatch):
+        p = _write_stale_yaml(tmp_path, {**self._STALE, 'max_concurrent_tasks': 7})
+        monkeypatch.setenv('ORCH_CONFIG_PATH', str(p))
+
+        config = load_config(p)
+
+        assert config.max_concurrent_tasks == 7
+        assert not hasattr(config, 'merge_train_coalesce_enabled')
+
+    def test_a_project_yaml_still_setting_it_reports_it_as_unknown(self, tmp_path):
+        p = _write_stale_yaml(tmp_path, self._STALE)
+
+        assert [uk.path for uk in census_config_keys(p).unknown] == list(self._STALE)
 
 
 def _role_env_override_warnings(caplog, role_name: str) -> list[str]:

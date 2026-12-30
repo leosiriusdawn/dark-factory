@@ -56,6 +56,7 @@ from fused_memory.models.reconciliation import (
     StageReport,
     Watermark,
 )
+from fused_memory.recon_state.task_filter import FilteredTaskTree, TaskTreeUnavailableReason
 from fused_memory.reconciliation import live_workflow_section as section_module
 from fused_memory.reconciliation.curator_gate_resolution_sweep import (
     GATE_RESOLUTION_FLAG_TYPE,
@@ -75,7 +76,6 @@ from fused_memory.reconciliation.stale_priority_override_edge_sweep import (
     PRIORITY_OVERRIDE_ENUMERATION_COMPLETE_STAT_KEY,
     PRIORITY_OVERRIDE_ENUMERATION_INCOMPLETE_KIND_STAT_KEY,
 )
-from fused_memory.reconciliation.task_filter import FilteredTaskTree, TaskTreeUnavailableReason
 from fused_memory.services.landed_on_main import LandingVerdict
 from fused_memory.services.live_workflow_detector import WorkflowLiveness
 
@@ -3392,8 +3392,8 @@ class TestCrossProjectSuppressedFlagIsNotAcknowledged:
         cannot silently turn this seed into a MISS (which would make the whole
         test pass vacuously — the gate is HIT-only).
         """
+        from fused_memory.recon_state.flag_identity import compute_marker_signature
         from fused_memory.recon_state.recon_ledger import ReconLedgerRecord
-        from fused_memory.reconciliation.flag_identity import compute_marker_signature
 
         signature = compute_marker_signature(self._suppressed_flag(), project_id=self.PROJECT_ID)
         assert signature is not None, 'the suppressed flag must have a signature'
@@ -3506,7 +3506,7 @@ class TestCrossProjectSuppressedFlagIsNotAcknowledged:
 
     @pytest.mark.asyncio
     async def test_cross_project_drop_is_excluded_from_acknowledge(self, ledger_store):
-        from fused_memory.reconciliation.flag_identity import (
+        from fused_memory.recon_state.flag_identity import (
             compute_flag_signature,
             compute_marker_signature,
         )

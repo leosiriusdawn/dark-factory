@@ -39,12 +39,13 @@ from pathlib import Path
 from unittest.mock import MagicMock
 
 import pytest
+from _git import run as _run
 from _git_fixtures import seed_repo
 from _orch_helpers import VERIFY_CLI_PER_TEST_TIMEOUT
 from shared.proc_group import scan_process_groups_under_path as _real_scan
 
 from orchestrator.config import GitConfig
-from orchestrator.git_ops import GitOps, _run
+from orchestrator.git_ops import GitOps
 
 pytestmark = pytest.mark.medium
 

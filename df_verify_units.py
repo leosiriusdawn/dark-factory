@@ -43,6 +43,7 @@ from typing import Final, NoReturn
 from orchestrator.verify_cache.instants import utc_now
 from orchestrator.verify_cache.modes import VERIFY_ROLES, VerifyRole
 from orchestrator.verify_cache.units import (
+    admit,
     begin,
     client_setup,
     collector,
@@ -53,10 +54,12 @@ from orchestrator.verify_cache.units import (
 )
 from orchestrator.verify_cache.units import session as session_report
 from orchestrator.verify_cache.units.documents import (
+    CLIENT_VARIABLE,
+    ON_VARIABLE,
+    SESSION_VARIABLE,
     SESSION_VARIABLE_PREFIX,
     BuildAnswer,
     ClassState,
-    DivergenceKind,
     DocumentError,
     FlakeDebt,
     Session,
@@ -88,10 +91,6 @@ from df_child_trace import (
     probe_tracer,
 )
 
-#: The variables a session hands its command: the client, the session directory, the classes on.
-CLIENT_VARIABLE: Final = SESSION_VARIABLE_PREFIX
-SESSION_VARIABLE: Final = f'{SESSION_VARIABLE_PREFIX}_SESSION'
-ON_VARIABLE: Final = f'{SESSION_VARIABLE_PREFIX}_ON'
 #: Inside a private store: the sessions ``session --store`` prepares, the store and the built client.
 SESSIONS_DIR: Final = 'sessions'
 STORE_FILE: Final = 'verify_cache.db'
@@ -157,6 +156,7 @@ def client_defines(shim: Path) -> dict[str, str | int]:
         'DF_VU_TRACE_LOCK': journal.TRACE_LOCK, 'DF_VU_TRACER_CPU': journal.TRACER_CPU,
         'DF_VU_OUTPUTS_DIR': journal.OUTPUTS_DIR, 'DF_VU_UNTRACED_MARK': journal.UNTRACED_MARK,
         'DF_VU_UNIT_TEMP_PREFIX': journal.UNIT_TEMP_PREFIX,
+        'DF_VU_CLASS_OFF': reasons.CLASS_OFF.value,
         'DF_VU_LATER_ATTEMPT': reasons.LATER_ATTEMPT.value, 'DF_VU_RETRY': reasons.RETRY.value,
         'DF_VU_NEVER_TRACE': reasons.NEVER_TRACE.value, 'DF_VU_NO_TRACER': reasons.NO_TRACER.value,
         'DF_VU_CLASSES': ''.join(f'{member.value}\0' for member in TestUnitClass),
@@ -455,15 +455,11 @@ def _report(session_dir: Path, seams: Seams) -> SessionReport | None:
 
 
 async def _admit(store: TestUnitStore, report: SessionReport, run_id: str) -> None:
-    """Evicts the units *report*'s shared-path divergences name, marks the recordings it names of no
-    use to begin, then admits its recordings and builds."""
-    voided = [divergence.subject for divergence in report.divergences if divergence.kind is DivergenceKind.SHARED_PATH]
-    if voided:
-        await store.evict_test_units(voided, DivergenceKind.SHARED_PATH)
-    await store.mark_of_no_use_to_begin(report.citations_of_no_use_to_begin)
-    provenance = {'host': report.host, 'evidence_event_id': PRIVATE_STORE_EVENT_ID, 'run_id': run_id}
-    await store.record_runs(report.recordings, **provenance)
-    await store.record_builds(report.builds, **provenance)
+    """Admits *report*, every class of it, into the private store as the dispatcher admits a verify's
+    reports (admit.py), citing PRIVATE_STORE_EVENT_ID."""
+    await admit.admit_reports(
+        store, [report], evidence_event_id=PRIVATE_STORE_EVENT_ID, run_id=run_id, classes=frozenset(TestUnitClass),
+    )
 
 
 def _print_units(report: SessionReport, collected: Sequence[collector.CollectedUnit], *, show: bool) -> None:
@@ -484,7 +480,8 @@ def _print_units(report: SessionReport, collected: Sequence[collector.CollectedU
 
 
 def _unit_line(unit: TestUnitReport, first: collector.CollectedUnit | None, *, recorded: bool) -> str:
-    """*unit*'s decision and reason, its ending, its CPU and the tracer's, and for a unit that ran
+    """*unit*'s decision and reason, its ending, its CPU and the tracer's, the variables that differed
+    from its recording's, what of its recording no longer answered, and for a unit that ran
     whether it was recorded: the collector's reasons against it, or "at close" when only the
     report's checks refused it (report.json's not_recorded counts them)."""
     how = unit.ended.value
@@ -496,6 +493,8 @@ def _unit_line(unit: TestUnitReport, first: collector.CollectedUnit | None, *, r
             f'tracer cpu {_seconds(unit.tracer_cpu_seconds)}')
     if unit.differed:
         line += ', differed ' + ' '.join(unit.differed)
+    if unit.unheld is not None:
+        line += f', no longer answers: {unit.unheld.kind.value} {unit.unheld.path}'
     if unit.ended is TestUnitEnding.REPLAYED:
         return line
     if recorded:

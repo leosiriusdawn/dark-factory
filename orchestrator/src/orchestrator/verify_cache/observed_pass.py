@@ -6,7 +6,8 @@ or the second run, its wall seconds and CPU the baseline for what observing cost
 
 The lane runs it as a generic command and reads its output with verify.py::parse_pytest_failures,
 so every line is a '# ' comment naming no test, and it exits 0 unless the pass could not run or
-left no usable record. It never reports a red test to the lane: it only collects observations.
+left no usable record; a refusal at the retry bound exits the lane's no-verdict status when the lane reads it.
+It never reports a red test to the lane: it only collects observations.
 """
 
 from __future__ import annotations
@@ -23,6 +24,8 @@ from datetime import UTC, datetime, timedelta
 from enum import StrEnum
 from pathlib import Path
 from typing import Protocol
+
+from shared.lane_probe import NO_VERDICT_EXIT_STATUS
 
 from orchestrator.config import ModuleConfig, OrchestratorConfig
 from orchestrator.deployed_sha import checkout_head
@@ -115,6 +118,7 @@ class ObservedPassInputs:
     store: ObservationStore | StoreMissing
     every_hours: float
     plain_every: int = PLAIN_EVERY_DEFAULT
+    lane_reads_no_verdict: bool = False
 
     def __post_init__(self) -> None:
         checked_plain_every(self.plain_every)
@@ -382,7 +386,8 @@ async def observe_run(inputs: ObservedPassInputs, seams: ObservedPassSeams) -> i
     and write its record to the store.
 
     0 when no pass is due or the pass, of either kind, left a usable record; EXIT_COULD_NOT_RUN when
-    it could not run, or ran and left no usable record.
+    it could not run, or ran and left no usable record. A refusal at the retry bound is NO_VERDICT_EXIT_STATUS when
+    the lane reads it, else EXIT_COULD_NOT_RUN: each start that failed was already red on its own lane pass.
     """
     try:
         return await _observe(inputs, seams, seams.clock())
@@ -400,10 +405,11 @@ async def _observe(inputs: ObservedPassInputs, seams: ObservedPassSeams, started
         say(f'the pass is not due: the newest usable one is inside the interval; next due {_iso(decision.next_due)}')
         return 0
     if isinstance(decision, _BoundReached):
-        raise _CouldNotRun(
-            f'the retry bound is reached: {len(decision.starts)} passes started in the last {inputs.every_hours:g} hours '
-            f'without a usable one; the next may start {_iso(decision.next_start)}',
+        say(
+            f'the pass did not run: the retry bound is reached: {len(decision.starts)} passes started in the last '
+            f'{inputs.every_hours:g} hours without a usable one; the next may start {_iso(decision.next_start)}',
         )
+        return NO_VERDICT_EXIT_STATUS if inputs.lane_reads_no_verdict else EXIT_COULD_NOT_RUN
     modules = audit_modules(inputs.config)
     if not modules:
         raise _CouldNotRun(f'no module under {inputs.tree} declares a test command')

@@ -20,6 +20,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
+from _git import run as _run
 from _git_fixtures import seed_repo
 
 from orchestrator.artifacts import TaskArtifacts
@@ -30,7 +31,6 @@ from orchestrator.git_ops import (
     PROTECTED_PREFIXES,
     GitOps,
     ReapedInteractiveWorktree,
-    _run,
 )
 
 pytestmark = pytest.mark.medium

@@ -24,10 +24,10 @@ import fused_memory.services.live_workflow_detector as live_workflow_detector
 from fused_memory.models.reconciliation import (
     StageReport,
 )
+from fused_memory.recon_state.task_filter import FilteredTaskTree
 from fused_memory.reconciliation.harness import _INTEGRITY_FINDING_RECURRENCE_THRESHOLD
 from fused_memory.reconciliation.run_context import RunRequest, TierConfig, TreeSnapshot
 from fused_memory.reconciliation.stages.integrity_check import IntegrityCheck
-from fused_memory.reconciliation.task_filter import FilteredTaskTree
 from reconciliation.consolidator_fixtures import make_scope
 from reconciliation.harness_fixtures import (
     make_harness,

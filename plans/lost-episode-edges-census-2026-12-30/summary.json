@@ -1,0 +1,540 @@
+{
+  "snapshot": "redis://127.0.0.1:6391",
+  "older": "redis://127.0.0.1:6392",
+  "write_journal": "/home/leo/src/dark-factory/data/reconciliation/write_journal.db",
+  "graphs": {
+    "knowlive": {
+      "episodes": 0,
+      "stored_edges": 0,
+      "listed_uuids": 0,
+      "relocated": 0,
+      "deleted_on_request": 0,
+      "lost_to_dedup": 0,
+      "unattributed": 0,
+      "listed_twice_present": 0,
+      "lost_held_by_older": 0,
+      "minting_episodes": 0,
+      "minting_content_chars": 0
+    },
+    "dark_factory": {
+      "episodes": 22596,
+      "stored_edges": 189300,
+      "listed_uuids": 201853,
+      "relocated": 368,
+      "deleted_on_request": 331,
+      "lost_to_dedup": 10575,
+      "unattributed": 866,
+      "listed_twice_present": 129,
+      "lost_held_by_older": 518,
+      "minting_episodes": 6778,
+      "minting_content_chars": 6915394
+    },
+    "autopilot_video": {
+      "episodes": 594,
+      "stored_edges": 4909,
+      "listed_uuids": 5293,
+      "relocated": 85,
+      "deleted_on_request": 80,
+      "lost_to_dedup": 279,
+      "unattributed": 40,
+      "listed_twice_present": 0,
+      "lost_held_by_older": 0,
+      "minting_episodes": 180,
+      "minting_content_chars": 156862
+    },
+    "solar_challenge": {
+      "episodes": 10446,
+      "stored_edges": 47106,
+      "listed_uuids": 52923,
+      "relocated": 10,
+      "deleted_on_request": 264,
+      "lost_to_dedup": 4119,
+      "unattributed": 851,
+      "listed_twice_present": 0,
+      "lost_held_by_older": 15,
+      "minting_episodes": 2771,
+      "minting_content_chars": 4214974
+    },
+    "stream_touch": {
+      "episodes": 2680,
+      "stored_edges": 20990,
+      "listed_uuids": 22258,
+      "relocated": 0,
+      "deleted_on_request": 0,
+      "lost_to_dedup": 1102,
+      "unattributed": 48,
+      "listed_twice_present": 0,
+      "lost_held_by_older": 0,
+      "minting_episodes": 774,
+      "minting_content_chars": 744992
+    },
+    "reify": {
+      "episodes": 16735,
+      "stored_edges": 142758,
+      "listed_uuids": 154053,
+      "relocated": 522,
+      "deleted_on_request": 545,
+      "lost_to_dedup": 9673,
+      "unattributed": 703,
+      "listed_twice_present": 154,
+      "lost_held_by_older": 668,
+      "minting_episodes": 5488,
+      "minting_content_chars": 5343069
+    },
+    "market_predictor": {
+      "episodes": 3,
+      "stored_edges": 21,
+      "listed_uuids": 21,
+      "relocated": 0,
+      "deleted_on_request": 0,
+      "lost_to_dedup": 0,
+      "unattributed": 0,
+      "listed_twice_present": 0,
+      "lost_held_by_older": 0,
+      "minting_episodes": 0,
+      "minting_content_chars": 0
+    },
+    "workshop_rig": {
+      "episodes": 157,
+      "stored_edges": 2052,
+      "listed_uuids": 2152,
+      "relocated": 0,
+      "deleted_on_request": 0,
+      "lost_to_dedup": 96,
+      "unattributed": 2,
+      "listed_twice_present": 0,
+      "lost_held_by_older": 0,
+      "minting_episodes": 60,
+      "minting_content_chars": 54789
+    },
+    "evalmem_lme_ref_incumbent_a": {
+      "episodes": 200,
+      "stored_edges": 1087,
+      "listed_uuids": 1087,
+      "relocated": 0,
+      "deleted_on_request": 0,
+      "lost_to_dedup": 0,
+      "unattributed": 0,
+      "listed_twice_present": 11,
+      "lost_held_by_older": 0,
+      "minting_episodes": 0,
+      "minting_content_chars": 0
+    },
+    "know_live": {
+      "episodes": 668,
+      "stored_edges": 2457,
+      "listed_uuids": 2831,
+      "relocated": 164,
+      "deleted_on_request": 91,
+      "lost_to_dedup": 172,
+      "unattributed": 167,
+      "listed_twice_present": 0,
+      "lost_held_by_older": 0,
+      "minting_episodes": 119,
+      "minting_content_chars": 45184
+    },
+    "scoping_intake": {
+      "episodes": 4483,
+      "stored_edges": 28302,
+      "listed_uuids": 30345,
+      "relocated": 0,
+      "deleted_on_request": 0,
+      "lost_to_dedup": 1849,
+      "unattributed": 33,
+      "listed_twice_present": 0,
+      "lost_held_by_older": 0,
+      "minting_episodes": 1295,
+      "minting_content_chars": 1367858
+    },
+    "mission_control": {
+      "episodes": 0,
+      "stored_edges": 0,
+      "listed_uuids": 0,
+      "relocated": 0,
+      "deleted_on_request": 0,
+      "lost_to_dedup": 0,
+      "unattributed": 0,
+      "listed_twice_present": 0,
+      "lost_held_by_older": 0,
+      "minting_episodes": 0,
+      "minting_content_chars": 0
+    },
+    "solar_challenge_platform": {
+      "episodes": 7601,
+      "stored_edges": 56121,
+      "listed_uuids": 60023,
+      "relocated": 9,
+      "deleted_on_request": 16,
+      "lost_to_dedup": 3596,
+      "unattributed": 72,
+      "listed_twice_present": 0,
+      "lost_held_by_older": 0,
+      "minting_episodes": 2298,
+      "minting_content_chars": 2289567
+    },
+    "pump_web_ui": {
+      "episodes": 335,
+      "stored_edges": 2557,
+      "listed_uuids": 2696,
+      "relocated": 0,
+      "deleted_on_request": 0,
+      "lost_to_dedup": 130,
+      "unattributed": 5,
+      "listed_twice_present": 0,
+      "lost_held_by_older": 0,
+      "minting_episodes": 82,
+      "minting_content_chars": 78091
+    },
+    "_probe": {
+      "episodes": 0,
+      "stored_edges": 0,
+      "listed_uuids": 0,
+      "relocated": 0,
+      "deleted_on_request": 0,
+      "lost_to_dedup": 0,
+      "unattributed": 0,
+      "listed_twice_present": 0,
+      "lost_held_by_older": 0,
+      "minting_episodes": 0,
+      "minting_content_chars": 0
+    },
+    "simple_algo": {
+      "episodes": 25,
+      "stored_edges": 232,
+      "listed_uuids": 232,
+      "relocated": 0,
+      "deleted_on_request": 0,
+      "lost_to_dedup": 0,
+      "unattributed": 0,
+      "listed_twice_present": 7,
+      "lost_held_by_older": 0,
+      "minting_episodes": 0,
+      "minting_content_chars": 0
+    },
+    "autotrade": {
+      "episodes": 0,
+      "stored_edges": 0,
+      "listed_uuids": 0,
+      "relocated": 0,
+      "deleted_on_request": 0,
+      "lost_to_dedup": 0,
+      "unattributed": 0,
+      "listed_twice_present": 0,
+      "lost_held_by_older": 0,
+      "minting_episodes": 0,
+      "minting_content_chars": 0
+    },
+    "default_db": {
+      "episodes": 0,
+      "stored_edges": 0,
+      "listed_uuids": 0,
+      "relocated": 0,
+      "deleted_on_request": 0,
+      "lost_to_dedup": 0,
+      "unattributed": 0,
+      "listed_twice_present": 0,
+      "lost_held_by_older": 0,
+      "minting_episodes": 0,
+      "minting_content_chars": 0
+    }
+  },
+  "totals": {
+    "episodes": 66523,
+    "stored_edges": 497892,
+    "listed_uuids": 535767,
+    "relocated": 1158,
+    "deleted_on_request": 1327,
+    "lost_to_dedup": 31591,
+    "unattributed": 2787,
+    "listed_twice_present": 301,
+    "lost_held_by_older": 1201,
+    "minting_episodes": 19845,
+    "minting_content_chars": 21210780
+  },
+  "read_population": {
+    "knowlive": {
+      "edges": {
+        "rows_seen": 0,
+        "complete": true
+      },
+      "episodes": {
+        "rows_seen": 0,
+        "complete": true
+      }
+    },
+    "dark_factory": {
+      "edges": {
+        "rows_seen": 189300,
+        "complete": true
+      },
+      "episodes": {
+        "rows_seen": 22596,
+        "complete": true
+      }
+    },
+    "autopilot_video": {
+      "edges": {
+        "rows_seen": 4909,
+        "complete": true
+      },
+      "episodes": {
+        "rows_seen": 594,
+        "complete": true
+      }
+    },
+    "solar_challenge": {
+      "edges": {
+        "rows_seen": 47106,
+        "complete": true
+      },
+      "episodes": {
+        "rows_seen": 10446,
+        "complete": true
+      }
+    },
+    "stream_touch": {
+      "edges": {
+        "rows_seen": 20990,
+        "complete": true
+      },
+      "episodes": {
+        "rows_seen": 2680,
+        "complete": true
+      }
+    },
+    "reify": {
+      "edges": {
+        "rows_seen": 142758,
+        "complete": true
+      },
+      "episodes": {
+        "rows_seen": 16735,
+        "complete": true
+      }
+    },
+    "market_predictor": {
+      "edges": {
+        "rows_seen": 21,
+        "complete": true
+      },
+      "episodes": {
+        "rows_seen": 3,
+        "complete": true
+      }
+    },
+    "workshop_rig": {
+      "edges": {
+        "rows_seen": 2052,
+        "complete": true
+      },
+      "episodes": {
+        "rows_seen": 157,
+        "complete": true
+      }
+    },
+    "evalmem_lme_ref_incumbent_a": {
+      "edges": {
+        "rows_seen": 1087,
+        "complete": true
+      },
+      "episodes": {
+        "rows_seen": 200,
+        "complete": true
+      }
+    },
+    "know_live": {
+      "edges": {
+        "rows_seen": 2457,
+        "complete": true
+      },
+      "episodes": {
+        "rows_seen": 668,
+        "complete": true
+      }
+    },
+    "scoping_intake": {
+      "edges": {
+        "rows_seen": 28302,
+        "complete": true
+      },
+      "episodes": {
+        "rows_seen": 4483,
+        "complete": true
+      }
+    },
+    "mission_control": {
+      "edges": {
+        "rows_seen": 0,
+        "complete": true
+      },
+      "episodes": {
+        "rows_seen": 0,
+        "complete": true
+      }
+    },
+    "solar_challenge_platform": {
+      "edges": {
+        "rows_seen": 56121,
+        "complete": true
+      },
+      "episodes": {
+        "rows_seen": 7601,
+        "complete": true
+      }
+    },
+    "pump_web_ui": {
+      "edges": {
+        "rows_seen": 2557,
+        "complete": true
+      },
+      "episodes": {
+        "rows_seen": 335,
+        "complete": true
+      }
+    },
+    "_probe": {
+      "edges": {
+        "rows_seen": 0,
+        "complete": true
+      },
+      "episodes": {
+        "rows_seen": 0,
+        "complete": true
+      }
+    },
+    "simple_algo": {
+      "edges": {
+        "rows_seen": 232,
+        "complete": true
+      },
+      "episodes": {
+        "rows_seen": 25,
+        "complete": true
+      }
+    },
+    "autotrade": {
+      "edges": {
+        "rows_seen": 0,
+        "complete": true
+      },
+      "episodes": {
+        "rows_seen": 0,
+        "complete": true
+      }
+    },
+    "default_db": {
+      "edges": {
+        "rows_seen": 0,
+        "complete": true
+      },
+      "episodes": {
+        "rows_seen": 0,
+        "complete": true
+      }
+    }
+  },
+  "older_read_population": {
+    "knowlive": {
+      "edges": {
+        "rows_seen": 0,
+        "complete": true
+      }
+    },
+    "market_predictor": {
+      "edges": {
+        "rows_seen": 21,
+        "complete": true
+      }
+    },
+    "solar_challenge_platform": {
+      "edges": {
+        "rows_seen": 56121,
+        "complete": true
+      }
+    },
+    "mission_control": {
+      "edges": {
+        "rows_seen": 0,
+        "complete": true
+      }
+    },
+    "dark_factory": {
+      "edges": {
+        "rows_seen": 176699,
+        "complete": true
+      }
+    },
+    "evalmem_lme_ref_incumbent_a": {
+      "edges": {
+        "rows_seen": 1087,
+        "complete": true
+      }
+    },
+    "reify": {
+      "edges": {
+        "rows_seen": 127545,
+        "complete": true
+      }
+    },
+    "_probe": {
+      "edges": {
+        "rows_seen": 0,
+        "complete": true
+      }
+    },
+    "pump_web_ui": {
+      "edges": {
+        "rows_seen": 2557,
+        "complete": true
+      }
+    },
+    "solar_challenge": {
+      "edges": {
+        "rows_seen": 46854,
+        "complete": true
+      }
+    },
+    "default_db": {
+      "edges": {
+        "rows_seen": 0,
+        "complete": true
+      }
+    },
+    "scoping_intake": {
+      "edges": {
+        "rows_seen": 28289,
+        "complete": true
+      }
+    },
+    "autotrade": {
+      "edges": {
+        "rows_seen": 0,
+        "complete": true
+      }
+    },
+    "stream_touch": {
+      "edges": {
+        "rows_seen": 20990,
+        "complete": true
+      }
+    },
+    "workshop_rig": {
+      "edges": {
+        "rows_seen": 2052,
+        "complete": true
+      }
+    },
+    "know_live": {
+      "edges": {
+        "rows_seen": 2457,
+        "complete": true
+      }
+    },
+    "autopilot_video": {
+      "edges": {
+        "rows_seen": 4909,
+        "complete": true
+      }
+    }
+  }
+}

@@ -138,6 +138,7 @@ BLESSED_TASK_METADATA_KEYS = governed_exceptions(
         'pure_gate_from': Policy('inv12-task-metadata-blessed-keys'),
         'refiled_as': Policy('inv12-task-metadata-blessed-keys'),
         'review_suggestions_not_filed': Policy('inv12-task-metadata-blessed-keys'),
+        'rider_of': Policy('inv12-task-metadata-blessed-keys'),
         'superseded_by': Policy('inv12-task-metadata-blessed-keys'),
         'trigger_chain': Policy('inv12-task-metadata-blessed-keys'),
     },

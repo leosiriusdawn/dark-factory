@@ -1,11 +1,10 @@
 """Each verify call site hands verify its admission role and its event store (task 5628).
 
 A gated verify records its admission wait as a ``verify_admission_plan`` row only
-when its caller passes an event store, and the periodic review checkpoint queues
-behind task verifies only when it says it is a background verify
-(plans/verify-admission-fifo-prd.md, resolved design decisions 4 and 5). The
-implement-phase verify runs end to end, through the real verify and flock, onto
-a real event store (PRD scenario 11).
+when its caller passes an event store (plans/verify-admission-fifo-prd.md,
+resolved design decision 4). The review checkpoint's background verify is covered
+by test_review_phase1.py. The implement-phase verify runs end to end, through the
+real verify and flock, onto a real event store (PRD scenario 11).
 """
 from __future__ import annotations
 
@@ -19,52 +18,21 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 import yaml
-from _orch_helpers import (
-    pydantic_spec,
-    stamp_stock_routing_config,
-)
 from _recording_event_store import _RecordingEventStore
-from shared.cli_invoke import AllAccountsCappedException
 
 from orchestrator.artifacts import TaskArtifacts
 from orchestrator.config import GitConfig, OrchestratorConfig, load_config
 from orchestrator.event_store import EventStore, EventType
 from orchestrator.git_ops import GitOps
-from orchestrator.review_checkpoint import ReviewCheckpoint
 from orchestrator.scheduler import TaskAssignment
-from orchestrator.verify import VerifyResult
 from orchestrator.workflow import TaskWorkflow, WorkflowOutcome
 
 pytestmark = pytest.mark.medium
-
-_PASSED = VerifyResult(
-    passed=True, summary='OK', test_output='', lint_output='', type_output='',
-)
-
 
 def _awaited_kwargs(mock: AsyncMock) -> Mapping[str, Any]:
     mock.assert_awaited_once()
     assert mock.await_args is not None
     return mock.await_args.kwargs
-
-
-def _review_checkpoint(event_store: _RecordingEventStore) -> ReviewCheckpoint:
-    config = MagicMock(spec_set=pydantic_spec(OrchestratorConfig))
-    config.project_root = Path('/tmp')
-    config.models.deep_reviewer = 'opus'
-    config.max_turns.deep_reviewer = 50
-    config.budgets.deep_reviewer = 10.0
-    config.effort.deep_reviewer = 'max'
-    config.backends.deep_reviewer = 'claude'
-    config.fused_memory.project_id = 'test-project'
-    config.escalation.host = 'localhost'
-    config.escalation.port = 9999
-    stamp_stock_routing_config(config)
-    mcp = MagicMock()
-    mcp.mcp_config_json.return_value = {'mcpServers': {}}
-    checkpoint = ReviewCheckpoint(config, mcp=mcp, usage_gate=None)
-    checkpoint.event_store = cast(EventStore, event_store)
-    return checkpoint
 
 
 _LANE_GIT = {
@@ -146,25 +114,6 @@ def _workflow_on_real_lane(
 
 class _StopMergePhase(Exception):
     """Raised by the merge-phase re-verify spy to unwind before the merge submit."""
-
-
-@pytest.mark.asyncio
-async def test_review_checkpoint_verifies_as_background_on_its_event_store(monkeypatch):
-    store = _RecordingEventStore()
-    verify = AsyncMock(return_value=_PASSED)
-    monkeypatch.setattr('orchestrator.review_checkpoint.run_full_verification', verify)
-    monkeypatch.setattr(
-        'orchestrator.review_checkpoint.invoke_with_cap_retry',
-        AsyncMock(side_effect=AllAccountsCappedException(
-            retries=1, elapsed_secs=0.0, label='Review checkpoint [x]',
-        )),
-    )
-
-    await _review_checkpoint(store).run_focused()
-
-    kwargs = _awaited_kwargs(verify)
-    assert kwargs['role'] == 'background'
-    assert kwargs['event_store'] is store
 
 
 @pytest.mark.real_verify_admission

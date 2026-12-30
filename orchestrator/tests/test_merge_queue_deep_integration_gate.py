@@ -293,6 +293,7 @@ from typing import TYPE_CHECKING, Any, Literal, TypedDict, cast
 
 import pytest
 import pytest_asyncio
+from _git import run as _run
 from _git_fixtures import seed_repo
 from _merge_deep_scene import (
     DEEP_SCENE_SEED,
@@ -339,7 +340,7 @@ from _shared_scenes import SHARED_SCENES, frozen_record
 from shared.task_metadata import RetryLedger
 
 from orchestrator.event_store import EventType
-from orchestrator.git_ops import GitOps, _run
+from orchestrator.git_ops import GitOps
 from orchestrator.merge_evidence_config import MergeEvidenceConfig
 from orchestrator.merge_lane import worker as merge_queue
 from orchestrator.merge_lane.batch_rule import Caps, Kind, plan_batch
@@ -3558,8 +3559,6 @@ def _gate_round_transcript(scene: _GateScene, idx: int) -> dict:
       ``landed_via_chain``  — off the head's ``merge_finalized`` row.
       ``main_moved``        — did main's sha change across the round.
       ``outcome_status``    — the head request's rendered ``MergeOutcome``.
-      ``probe_base``        — normalised to ``'<sha>'``; the raw sha is
-                              repo-dependent.
       ``result_has_outcome``/``result_has_worktree``/``result_status`` — the
                               ``InflightVerifyResult`` triple.
       ``spec_lane_acquisitions`` — ``acquire_spec_lane`` calls in THIS round.
@@ -3588,7 +3587,6 @@ def _gate_round_transcript(scene: _GateScene, idx: int) -> dict:
         'landed_via_chain': finalized[0].get('landed_via_chain') if finalized else None,
         'main_moved': rec['main_after'] != rec['main_before'],
         'outcome_status': None if outcome is None else outcome.status,
-        'probe_base': None if rec.get('probe_base') is None else '<sha>',
         'result_has_outcome': rec['result'].outcome is not None,
         'result_has_worktree': rec['result'].merge_wt is not None,
         'result_status': None if rec['result'].status is None else rec['result'].status.value,
@@ -3693,7 +3691,6 @@ _ROW7_GOLDEN: list[dict] = [
         'landed_via_chain': None,        # landed by advance_main, not by a walk
         'main_moved': True,
         'outcome_status': 'done',
-        'probe_base': None,
         'result_has_outcome': False,     # a green verify renders no MergeOutcome
         'result_has_worktree': True,     # the floor path returns the item's own
         'result_status': None,           # no InflightStatus sentinel
@@ -3718,7 +3715,6 @@ _ROW7_GOLDEN: list[dict] = [
         'landed_via_chain': None,
         'main_moved': False,
         'outcome_status': 'blocked',     # a named culprit — the ordinary verdict
-        'probe_base': None,
         'result_has_outcome': True,
         'result_has_worktree': True,
         'result_status': None,
@@ -3740,7 +3736,6 @@ _ROW7_GOLDEN: list[dict] = [
         'landed_via_chain': None,
         'main_moved': True,
         'outcome_status': 'done',
-        'probe_base': None,
         'result_has_outcome': False,
         'result_has_worktree': True,
         'result_status': None,

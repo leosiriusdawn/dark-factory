@@ -13,7 +13,7 @@ def make_write_set(root: Path, **overrides: Path | tuple[Path, ...] | None) -> W
 
     Every path except the ``/tmp`` and ``/dev`` system grants lies under *root*
     (pass ``tmp_path``). ``ensure_sandbox_dirs`` creates some of these fields,
-    whether it is called directly, through ``TaskWorkflow._ensure_sandbox_dirs``
+    whether it is called directly, through ``agent_preparation.py::prepare_launch``
     or through ``_invoke``, and it can therefore only ever create directories
     under *root* without any test overriding a field. A field added to
     ``WriteSet`` later belongs under *root* too.

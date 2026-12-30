@@ -47,9 +47,11 @@ import {
 } from './wire_fixtures.mjs';
 import schedulerWire from '../../src/dashboard/static/redux/scheduler_wire.js';
 import tasksWire from '../../src/dashboard/static/redux/tasks_wire.js';
+import escalationsWire from '../../src/dashboard/static/redux/escalations_wire.js';
 
 const { expandSchedulerWire } = schedulerWire;
 const { expandTasksSnapshot } = tasksWire;
+const { expandEscalations } = escalationsWire;
 
 function isRecord(x) {
   return typeof x === 'object' && x !== null;
@@ -291,8 +293,8 @@ test('a SCHEDULER snapshot, a lock row and a module included, is built only with
   assertBuiltKeysServed(built, served, 'SCHEDULER');
 });
 
-test('an /escalations payload, a check-owner row included, is built only with keys /escalations serves', () => {
-  const served = payload('escalations_check_owner').ESCALATIONS;
+test('an /escalations payload, a check-owner row included, is built only with keys DF_DATA holds once /escalations is expanded', () => {
+  const served = expandEscalations(payload('escalations_check_owner').ESCALATIONS);
   const row = escalationRow({
     id: 'esc-3-1',
     taskId: '3',
@@ -337,7 +339,7 @@ test('an /escalations payload, a check-owner row included, is built only with ke
 });
 
 test("an /escalations payload's counts and views agree with the served ones for its one pending row", () => {
-  const served = payload('escalations_check_owner').ESCALATIONS;
+  const served = expandEscalations(payload('escalations_check_owner').ESCALATIONS);
   const servedQueue = served.subsections.find(subsection => subsection.kind === 'orchestrator');
   const servedRow = servedQueue.escalations[0];
   const row = escalationRow({

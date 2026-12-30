@@ -478,7 +478,7 @@ class EventStore:
     def merge_finalized_superseded_by(
         self, superseded_by: str, *, cross_run: bool = False, fire_safe: bool = True,
     ) -> list[dict]:
-        """Return the member rows a coalesce-* train id or a gen-(n+1) request id superseded.
+        """Return the member rows a coalesce-* train id superseded.
 
         Oldest first, in latest_merge_finalized's projection and run scope
         (plans/merge-status-durable-non-landed-prd.md D7).  Same read-failure

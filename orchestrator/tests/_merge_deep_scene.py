@@ -49,6 +49,7 @@ from pathlib import Path
 from typing import Any, Literal, TypedDict
 
 import pytest
+from _git import run as _run
 from _git_fixtures import RepoSeed, seed_repo
 from _lane_scene_reads import landed_task_files
 from _merge_lane_fakes import (
@@ -66,10 +67,11 @@ from _merge_queue_harness import finalize_through_gate
 from _orch_helpers import MERGE_RESULT_TIMEOUT
 from _poll_responsive import poll_responsive
 from shared.branch_names import QueuedBranch
+from shared.git_async import GitRunner, run_git
 
 from orchestrator.config import GitConfig, MergeDeepConfig, OrchestratorConfig
 from orchestrator.event_store import EventStore, EventType
-from orchestrator.git_ops import GitOps, _run
+from orchestrator.git_ops import GitOps
 from orchestrator.merge_lane import MergeLane
 from orchestrator.merge_lane import worker as _mq
 from orchestrator.merge_lane.intake import enqueue_merge_request
@@ -165,7 +167,9 @@ def _make_spec_git_config(*, on: bool = True, **extra) -> GitConfig:
     )
 
 
-def _make_git_ops(repo: Path, *, pool: bool = True, size: int = 1) -> GitOps:
+def _make_git_ops(
+    repo: Path, *, pool: bool = True, size: int = 1, runner: GitRunner = run_git,
+) -> GitOps:
     """Build a GitOps over *repo* with (or without) a ``_spec-`` warm lane pool.
 
     ``merge_spec_warm_lane_pool_size`` is a **GitOps constructor kwarg**, not a
@@ -174,6 +178,7 @@ def _make_git_ops(repo: Path, *, pool: bool = True, size: int = 1) -> GitOps:
     """
     return GitOps(
         _make_spec_git_config(on=pool), repo, merge_spec_warm_lane_pool_size=size,
+        runner=runner,
     )
 
 

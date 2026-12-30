@@ -32,6 +32,7 @@ from orchestrator.verify_cache.registry import (
     registry_db_path,
 )
 from orchestrator.verify_cache.remote_view import ShippedView
+from orchestrator.verify_cache.units.dispatch import TestUnitsAccess
 from orchestrator.verify_evidence import (
     GREEN_OUTCOMES,
     Leg,
@@ -69,6 +70,12 @@ def _deployed_code(deployed: deployed_sha.DeployedSha | None) -> str | Unavailab
     return deployed.sha
 
 
+def _every_worktree_warm(_worktree: Path) -> bool:
+    """A dispatcher that cannot tell its persistent merge lane treats every worktree as one, so its
+    test-unit sessions build every program."""
+    return True
+
+
 def _gate_checkout_code() -> str | Unavailable:
     """The sha the gate checkout holding a runner's code is pinned at, which
     ``cli.py::gate_identity`` reports to the dispatcher's handshake."""
@@ -85,16 +92,28 @@ def _gate_checkout_code() -> str | Unavailable:
 class CacheAccess:
     """How a verify reaches recorded greens, and the code identity its keys carry: the
     dispatcher reads its *registry*; a runner holds none and decides against the view
-    its dispatcher *shipped* (A5), or against nothing when none was shipped."""
+    its dispatcher *shipped* (A5), or against nothing when none was shipped. A dispatcher's
+    local verifies reach the test-unit cache through *units*, whatever A7's modes say (A8)."""
 
     registry: Registry | None
     orchestrator_code: str | Unavailable
     clock: Callable[[], datetime] = _utc_now
     shipped: RegistryView | None = None
+    units: TestUnitsAccess | None = None
 
     @classmethod
-    def on_dispatcher(cls, project_root: Path, *, deployed: deployed_sha.DeployedSha | None) -> CacheAccess:
-        return cls(registry=Registry(registry_db_path(project_root)), orchestrator_code=_deployed_code(deployed))
+    def on_dispatcher(
+        cls, project_root: Path, *, deployed: deployed_sha.DeployedSha | None,
+        persistent_lane: Callable[[Path], bool] = _every_worktree_warm,
+    ) -> CacheAccess:
+        """*persistent_lane* tells whether a worktree is the persistent merge lane (R9)."""
+        registry = Registry(registry_db_path(project_root))
+        return cls(
+            registry=registry, orchestrator_code=_deployed_code(deployed),
+            units=TestUnitsAccess.on_dispatcher(
+                project_root, registry=registry, deployed=deployed, persistent_lane=persistent_lane,
+            ),
+        )
 
     @classmethod
     async def on_runner(cls, view: ShippedView | None = None) -> CacheAccess:

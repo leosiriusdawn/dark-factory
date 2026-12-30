@@ -5,12 +5,14 @@ import contextlib
 import logging
 import os
 import shlex
+import threading
 from dataclasses import asdict, fields, replace
 from pathlib import Path
 from typing import Any, Literal
 from unittest.mock import AsyncMock, MagicMock, call, patch
 
 import pytest
+from _call_recorder import BlockingCall, ThreadRecordingCall
 from _npm_error_fixtures import (
     INCIDENT_STALL_E_LINE,
     NPM10_ERROR_REPORT,
@@ -8890,12 +8892,13 @@ class TestPruneArchiveThrottle:
     def _reset_prune_throttle(self, monkeypatch):
         monkeypatch.setattr(verify, '_LAST_PRUNE_AT', None)
 
-    def test_first_call_invokes_prune(self, tmp_path: Path):
+    @pytest.mark.asyncio
+    async def test_first_call_invokes_prune(self, tmp_path: Path):
         """First call to ``_maybe_prune_archive`` always fires ``_prune_archive``."""
         archive_root = tmp_path / 'data' / 'verify-logs'
 
         with patch.object(verify, '_prune_archive') as spy:
-            _maybe_prune_archive(archive_root)
+            await _maybe_prune_archive(archive_root)
 
         assert spy.call_count == 1, (
             f'First call should invoke _prune_archive once; got {spy.call_count}'
@@ -8904,19 +8907,21 @@ class TestPruneArchiveThrottle:
             f'First positional arg should be archive_root; got {spy.call_args[0][0]!r}'
         )
 
-    def test_second_call_within_window_skips_prune(self, tmp_path: Path):
+    @pytest.mark.asyncio
+    async def test_second_call_within_window_skips_prune(self, tmp_path: Path):
         """Second immediate call is throttled — ``_prune_archive`` called only once."""
         archive_root = tmp_path / 'data' / 'verify-logs'
 
         with patch.object(verify, '_prune_archive') as spy:
-            _maybe_prune_archive(archive_root)
-            _maybe_prune_archive(archive_root)
+            await _maybe_prune_archive(archive_root)
+            await _maybe_prune_archive(archive_root)
 
         assert spy.call_count == 1, (
             f'Second immediate call must be throttled; expected 1, got {spy.call_count}'
         )
 
-    def test_call_after_throttle_elapsed_fires_again(self, monkeypatch, tmp_path: Path):
+    @pytest.mark.asyncio
+    async def test_call_after_throttle_elapsed_fires_again(self, monkeypatch, tmp_path: Path):
         """After the throttle window elapses, the next call fires ``_prune_archive``."""
         archive_root = tmp_path / 'data' / 'verify-logs'
         base_time = 0.0
@@ -8925,18 +8930,19 @@ class TestPruneArchiveThrottle:
             # Patch via verify._monotonic (module-level reference capture) so the
             # test breaks visibly if verify.py ever drops the indirection.
             monkeypatch.setattr(verify, '_monotonic', lambda: base_time)
-            _maybe_prune_archive(archive_root)  # first call — fires
+            await _maybe_prune_archive(archive_root)  # first call — fires
 
             # Advance time past the throttle window
             elapsed = _PRUNE_THROTTLE_SECS + 1
             monkeypatch.setattr(verify, '_monotonic', lambda: base_time + elapsed)
-            _maybe_prune_archive(archive_root)  # second call — window elapsed, fires again
+            await _maybe_prune_archive(archive_root)  # second call — window elapsed, fires again
 
         assert spy.call_count == 2, (
             f'Call after throttle elapsed should fire again; expected 2, got {spy.call_count}'
         )
 
-    def test_third_call_within_new_window_skips(self, monkeypatch, tmp_path: Path):
+    @pytest.mark.asyncio
+    async def test_third_call_within_new_window_skips(self, monkeypatch, tmp_path: Path):
         """After second fire, the window slides — an immediate third call is throttled."""
         archive_root = tmp_path / 'data' / 'verify-logs'
         base_time = 0.0
@@ -8944,34 +8950,36 @@ class TestPruneArchiveThrottle:
 
         with patch.object(verify, '_prune_archive') as spy:
             monkeypatch.setattr(verify, '_monotonic', lambda: base_time)
-            _maybe_prune_archive(archive_root)  # first fire
+            await _maybe_prune_archive(archive_root)  # first fire
 
             monkeypatch.setattr(verify, '_monotonic', lambda: base_time + elapsed)
-            _maybe_prune_archive(archive_root)  # second fire (window elapsed)
+            await _maybe_prune_archive(archive_root)  # second fire (window elapsed)
 
             # Third call immediately after second — still at the same "elapsed" time
-            _maybe_prune_archive(archive_root)  # should be throttled
+            await _maybe_prune_archive(archive_root)  # should be throttled
 
         assert spy.call_count == 2, (
             f'Third call within new window must be throttled; expected 2, got {spy.call_count}'
         )
 
-    def test_archive_root_none_no_op_does_not_update_throttle(self, tmp_path: Path):
+    @pytest.mark.asyncio
+    async def test_archive_root_none_no_op_does_not_update_throttle(self, tmp_path: Path):
         """None call doesn't burn the throttle — subsequent real call still fires."""
         archive_root = tmp_path / 'data' / 'verify-logs'
 
         with patch.object(verify, '_prune_archive') as spy:
-            result_none = _maybe_prune_archive(None)
+            result_none = await _maybe_prune_archive(None)
             assert spy.call_count == 0, 'None call must not invoke _prune_archive'
             assert result_none is False
 
-            result_real = _maybe_prune_archive(archive_root)
+            result_real = await _maybe_prune_archive(archive_root)
             assert spy.call_count == 1, (
                 f'Real call after None must fire _prune_archive; got {spy.call_count}'
             )
             assert result_real is True
 
-    def test_prune_archive_oserror_swallowed_and_throttle_advances(self, monkeypatch, caplog, tmp_path: Path):
+    @pytest.mark.asyncio
+    async def test_prune_archive_oserror_swallowed_and_throttle_advances(self, monkeypatch, caplog, tmp_path: Path):
         """OSError from ``_prune_archive`` is swallowed and the throttle advances.
 
         Simulates a permission-broken FS where _prune_archive raises OSError
@@ -8980,8 +8988,6 @@ class TestPruneArchiveThrottle:
         is not None), and the second call must be throttled (_prune_archive called
         only once total).  The failure must also be logged at WARNING level so
         operators can observe FS problems without being flooded per-verification.
-
-        Must FAIL until step-4 wraps the _prune_archive call in try/except OSError.
         """
         archive_root = tmp_path / 'data' / 'verify-logs'
 
@@ -8995,7 +9001,7 @@ class TestPruneArchiveThrottle:
             caplog.at_level(logging.WARNING, logger='orchestrator.verify'),
             patch.object(verify, '_prune_archive', side_effect=OSError('permission denied')) as spy,
         ):
-            result = _maybe_prune_archive(archive_root)  # first call — fires but raises
+            result = await _maybe_prune_archive(archive_root)  # first call — fires but raises
 
         assert result is True, (
             f'First call should return True even when _prune_archive raises; got {result!r}'
@@ -9013,22 +9019,22 @@ class TestPruneArchiveThrottle:
 
         # Second call — throttle should still apply (window not elapsed)
         with patch.object(verify, '_prune_archive') as spy2:
-            _maybe_prune_archive(archive_root)
+            await _maybe_prune_archive(archive_root)
 
         assert spy2.call_count == 0, (
             f'Second call within window must be throttled; expected 0, got {spy2.call_count}'
         )
 
-    def test_prune_archive_non_oserror_propagates(self, tmp_path: Path):
+    @pytest.mark.asyncio
+    async def test_prune_archive_non_oserror_propagates(self, tmp_path: Path):
         """Non-OSError exceptions from ``_prune_archive`` still propagate.
 
         The OSError-only catch must not silence programming bugs (e.g. RuntimeError).
-        This test will also pass after step-4 because the guard is OSError-only.
         """
         archive_root = tmp_path / 'data' / 'verify-logs'
 
         with patch.object(verify, '_prune_archive', side_effect=RuntimeError('bug')), pytest.raises(RuntimeError, match='bug'):
-            _maybe_prune_archive(archive_root)
+            await _maybe_prune_archive(archive_root)
 
     @pytest.mark.asyncio
     async def test_run_scoped_verification_finally_uses_wrapper(self, monkeypatch, tmp_path: Path):
@@ -9050,9 +9056,9 @@ class TestPruneArchiveThrottle:
         wrapper_calls: list[object] = []
         original_maybe = verify._maybe_prune_archive
 
-        def counting_wrapper(ar):
+        async def counting_wrapper(ar):
             wrapper_calls.append(ar)
-            return original_maybe(ar)
+            return await original_maybe(ar)
 
         with patch('orchestrator.verify._run_cmd', side_effect=fake_run_cmd), \
                 patch.object(verify, '_maybe_prune_archive', side_effect=counting_wrapper), \
@@ -9076,6 +9082,98 @@ class TestPruneArchiveThrottle:
             f'_prune_archive should be called only once (throttled on second); '
             f'got {prune_spy.call_count}'
         )
+
+
+class TestPruneArchiveOffLoop:
+    """Where the archive walk runs, and what a concurrent or cancelled verify sees of it."""
+
+    @pytest.fixture(autouse=True)
+    def _reset_prune_throttle(self, monkeypatch):
+        monkeypatch.setattr(verify, '_LAST_PRUNE_AT', None)
+
+    def _config(self, project_root: Path) -> OrchestratorConfig:
+        return OrchestratorConfig(
+            project_root=project_root, test_command='echo ok', lint_command='echo ok', type_check_command='echo ok',
+        )
+
+    @pytest.mark.asyncio
+    async def test_a_verify_prunes_off_the_loop_thread(self, tmp_path: Path):
+        (tmp_path / '.task').mkdir()
+        walk = ThreadRecordingCall(None)
+
+        async def fake_run_cmd(cmd, cwd, timeout, env=None, log_path=None, **kwargs):
+            return 0, 'ok', False
+
+        with patch('orchestrator.verify._run_cmd', side_effect=fake_run_cmd), \
+                patch.object(verify, '_prune_archive', side_effect=lambda _root: walk()):
+            await run_scoped_verification(
+                tmp_path, self._config(tmp_path), [],
+                attempt_id=1, task_id='42', archive_root=tmp_path / 'data' / 'verify-logs',
+            )
+
+        assert walk.calls == 1
+        assert threading.get_ident() not in walk.threads
+
+    @pytest.mark.asyncio
+    async def test_a_second_verify_during_a_walk_does_not_prune_again(self, tmp_path: Path):
+        walk = BlockingCall(None)
+
+        with patch.object(verify, '_prune_archive', side_effect=lambda _root: walk()):
+            try:
+                first = asyncio.create_task(_maybe_prune_archive(tmp_path))
+                await walk.entered()
+
+                assert await _maybe_prune_archive(tmp_path) is False
+                assert walk.blocked
+            finally:
+                walk.release()
+            assert await first is True
+
+        assert walk.calls == 1
+
+    @pytest.mark.asyncio
+    async def test_a_cancelled_verify_prunes_and_ends_cancelled(self, tmp_path: Path):
+        (tmp_path / '.task').mkdir()
+        walk = ThreadRecordingCall(None)
+        started = asyncio.Event()
+
+        async def never_finishes(*_args: Any, **_kwargs: Any) -> VerifyResult:
+            started.set()
+            await asyncio.Event().wait()
+            raise AssertionError('unreachable')
+
+        with patch.object(verify, 'run_verification', side_effect=never_finishes), \
+                patch.object(verify, '_prune_archive', side_effect=lambda _root: walk()):
+            verification = asyncio.create_task(run_scoped_verification(
+                tmp_path, self._config(tmp_path), [],
+                attempt_id=1, task_id='42', archive_root=tmp_path / 'data' / 'verify-logs',
+            ))
+            await started.wait()
+            verification.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await verification
+
+        assert walk.calls == 1
+        assert threading.get_ident() not in walk.threads
+
+    @pytest.mark.asyncio
+    async def test_a_cancel_during_the_walk_ends_the_wait_and_keeps_the_throttle(self, tmp_path: Path):
+        walk = BlockingCall(None)
+
+        with patch.object(verify, '_prune_archive', side_effect=lambda _root: walk()):
+            try:
+                pruning = asyncio.create_task(_maybe_prune_archive(tmp_path))
+                await walk.entered()
+                pruning.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await pruning
+                assert walk.blocked
+
+                assert await _maybe_prune_archive(tmp_path) is False
+            finally:
+                walk.release()
+
+        assert walk.calls == 1
 
 
 class TestRunCmdStreaming:
@@ -10242,7 +10340,7 @@ class TestVerifyPipelineGuard:
     """Unit tests for _verify_pipeline_guard_requires_full_gate.
 
     Each test writes a real executable bash script into tmp_path so the
-    real git_ops._run subprocess executes it — no subprocess mock.
+    real ``git_run.py::run_in_worktree_triple`` executes it — no subprocess mock.
     """
 
     def _write_guard_script(

@@ -4,7 +4,7 @@ saved pass, with every observation asked through an injected ask."""
 from __future__ import annotations
 
 import json
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field, replace
 from datetime import timedelta
 from pathlib import Path
@@ -12,31 +12,31 @@ from pathlib import Path
 import pytest
 from _verify_cache_test_units import NOW, PROGRAM, build, run, rust_unit, session
 
-from orchestrator.verify_cache.units import collector, decide, journal
+from orchestrator.verify_cache.units import collector, decide, journal, parts
 from orchestrator.verify_cache.units import documents as docs
 from orchestrator.verify_cache.units import session as session_report
 from orchestrator.verify_cache.units.documents import SavedPass, SavedProgram
 from orchestrator.verify_cache.units.observations import Asked, NotAskable
 
 D, R, E, NR = docs.TestUnitDecision, docs.DecisionReason, docs.TestUnitEnding, docs.NotRecordedReason
-K = docs.ObservationKind
+K = parts.ObservationKind
 POLICY_KEY = 'ab' * 8
 UNITS_TEMP_BASE = '/scratch/units'
 IDENTITY = 'identity-2'
 PROGRAM_PATH = '/w/target/debug/deps/harness_modal-0123'
 TESTS = ('beam::cantilever', 'beam::plate', 'beam::shell', 'beam::truss', 'beam::frame', 'beam::arch')
-LAUNCH = docs.RecordedLaunch(
-    docs.ProcessStart(env={'PATH': '/bin'}, cpus=2, affinity=(0, 1), limits={}), files={}, facts={'nextest': '1'},
+LAUNCH = parts.RecordedLaunch(
+    parts.ProcessStart(env={'PATH': '/bin'}, cpus=2, affinity=(0, 1), limits={}), files={}, facts={'nextest': '1'},
 )
-START = docs.ProcessStart(env={'PATH': '/usr/bin'}, cpus=4, affinity=(0, 1, 2, 3), limits={'nofile': (1024, 4096)})
-SHARED = docs.Observation(K.FILE, 'target/debug/out.json', 'sha256:before')
-TRACKED = docs.Observation(K.TRACKED, 'crates/reify-eval/data/beam.json', 'blob:1f 100644')
+START = parts.ProcessStart(env={'PATH': '/usr/bin'}, cpus=4, affinity=(0, 1, 2, 3), limits={'nofile': (1024, 4096)})
+SHARED = parts.Observation(K.FILE, 'target/debug/out.json', 'sha256:before')
+TRACKED = parts.Observation(K.TRACKED, 'crates/reify-eval/data/beam.json', 'blob:1f 100644')
 CLASSES = {docs.TestUnitClass.RUST: docs.ClassState.ON, docs.TestUnitClass.INFRA: docs.ClassState.LOG}
 
 
-def _command(test_unit: str, env: Mapping[str, str] | None = None) -> docs.TestUnitCommand:
+def _command(test_unit: str, env: Mapping[str, str] | None = None) -> parts.TestUnitCommand:
     start = START if env is None else replace(START, env=env)
-    return docs.TestUnitCommand(('target/debug/deps/harness_modal-0123', '--exact', test_unit), '@DF_CHECKOUT@', start)
+    return parts.TestUnitCommand(('target/debug/deps/harness_modal-0123', '--exact', test_unit), '@DF_CHECKOUT@', start)
 
 
 @dataclass
@@ -45,9 +45,10 @@ class Scene:
 
     directory: Path
     answers: dict[str, Asked | NotAskable] = field(default_factory=dict)
+    held: list[docs.CitedRun] = field(default_factory=list)
     clock_ns: int = 1_000
 
-    def ask(self, kind: docs.ObservationKind, path: str) -> Asked | NotAskable:
+    def ask(self, kind: parts.ObservationKind, path: str) -> Asked | NotAskable:
         return self.answers.get(path) or Asked(_recorded_answer(path), 0)
 
     def seams(self) -> session_report.Seams:
@@ -74,7 +75,7 @@ class Scene:
     def ran(
         self, test_unit: str, unit_dir: str, *, exit_code: int = 0, unit_class: docs.TestUnitClass = docs.TestUnitClass.RUST,
         attempt: int = 1, command_matched: bool | None = None, env: Mapping[str, str] | None = None,
-        observations: tuple[docs.Observation, ...] = (TRACKED,),
+        observations: tuple[parts.Observation, ...] = (TRACKED,),
     ) -> collector.CollectedUnit:
         self.entered(test_unit, unit_dir, unit_class=unit_class, attempt=attempt, command_matched=command_matched)
         journal.append(self.directory, journal.Ended(unit_dir, exit_code, None, False, 0.25, 0.5))
@@ -86,8 +87,8 @@ class Scene:
             ended=E.PASSED if exit_code == 0 else E.FAILED, exit_code=exit_code, signal=None,
             started_at=NOW + timedelta(seconds=self.clock_ns), wall_seconds=0.5, cpu_seconds=0.25,
             tracer_cpu_seconds=0.125, command=_command(test_unit, env),
-            outputs=(docs.RecordedOutput(collector.output_placeholder(1), b'out\n'),), observations=observations,
-            writes=(), live=(), reasons=frozenset(reasons), fault=None,
+            outputs=(parts.RecordedOutput(collector.output_placeholder(1), b'out\n'),),
+            observations=parts.ObservationSet(observations), writes=(), live=(), reasons=frozenset(reasons), fault=None,
         )
         collector.dump_collected(self.directory, collected)
         return collected
@@ -99,20 +100,23 @@ class Scene:
         ))
 
     def decided(
-        self, test_unit: str, decision: docs.TestUnitDecision, *, observations: tuple[docs.Observation, ...] = (TRACKED,),
+        self, test_unit: str, decision: docs.TestUnitDecision, *, observations: tuple[parts.Observation, ...] = (TRACKED,),
         reason: docs.DecisionReason = R.HELD, unit_class: docs.TestUnitClass = docs.TestUnitClass.RUST,
-        launch: docs.RecordedLaunch | None = None,
+        launch: parts.RecordedLaunch | None = None, unheld: docs.Unheld | None = None,
     ) -> docs.CitedRun | None:
-        """Writes *test_unit*'s decision; a held recording is made under *launch*, or else under the
-        launch of the run() helper, which is not the pass's LAUNCH."""
+        """Writes *test_unit*'s decision; a held recording is one of the session's recordings, made under
+        *launch*, or else under the launch of the run() helper, which is not the pass's LAUNCH."""
         held = None
         if decision is not D.RUN:
             recorded = replace(run(test_unit, unit_class=unit_class, observations=observations, cpu_seconds=0.75),
                                command=_command(test_unit))
             if launch is not None:
                 recorded = replace(recorded, launch=launch)
-            held = docs.CitedRun(docs.Citation(3, 7), recorded)
-        decide.write_decision(self.directory, decide.Decided(test_unit, unit_class, decision, reason, held))
+            held = docs.CitedRun(docs.Citation(len(self.held) + 1, 7), recorded)
+            self.held.append(held)
+            recordings = docs.dump_recordings(docs.SessionRecordings(tuple(self.held), ()))
+            (self.directory / 'recordings').write_text(recordings)
+        decide.write_decision(self.directory, decide.Decided(test_unit, unit_class, decision, reason, held, unheld))
         return held
 
     def report(self) -> docs.SessionReport:
@@ -127,7 +131,8 @@ def _recorded_answer(path: str) -> str:
 def scene(tmp_path: Path) -> Scene:
     directory = tmp_path / 'session'
     directory.mkdir()
-    (directory / journal.SESSION_FILE).write_text(docs.dump_session(session(classes=CLASSES)))
+    given = session(classes=CLASSES, recordings=str(directory / 'recordings'))
+    (directory / journal.SESSION_FILE).write_text(docs.dump_session(given))
     journal.append(directory, journal.FirstUse(host='ws-7', pid=1, sid=1, cwd='/w', at=NOW))
     (directory / journal.PASSES_DIR).mkdir()
     saved = SavedPass(docs.TestUnitClass.RUST, LAUNCH, (
@@ -186,7 +191,7 @@ def test_a_would_be_replay_that_passed_is_checked_and_recorded_again_with_its_pa
 @pytest.mark.parametrize(('launch', 'of_no_use_to_begin'), [(LAUNCH, True), (None, False)],
                          ids=['held-under-the-pass-launch', 'held-under-another-launch'])
 def test_a_held_unit_whose_command_differed_ran_naming_the_variable(
-    scene: Scene, launch: docs.RecordedLaunch | None, of_no_use_to_begin: bool,
+    scene: Scene, launch: parts.RecordedLaunch | None, of_no_use_to_begin: bool,
 ) -> None:
     unit = rust_unit(TESTS[2])
     held = scene.decided(unit, D.REPLAY, launch=launch)
@@ -215,6 +220,17 @@ def test_a_would_be_replay_held_under_the_pass_launch_whose_command_matched_is_o
     assert report.citations_of_no_use_to_begin == ()
 
 
+def test_a_unit_whose_recording_no_longer_held_reports_what_no_longer_answered(scene: Scene) -> None:
+    unit = rust_unit(TESTS[3])
+    unheld = docs.Unheld(TRACKED.kind, TRACKED.path)
+    scene.decided(unit, D.RUN, reason=R.NOT_HELD, unheld=unheld)
+    scene.ran(unit, 'u-not-held')
+
+    reported = _unit(scene.report(), unit)
+
+    assert (reported.decision, reported.reason, reported.unheld) == (D.RUN, R.NOT_HELD, unheld)
+
+
 def test_a_unit_no_call_decided_ran_undecided_and_one_with_no_end_is_unended(scene: Scene) -> None:
     scene.ran('scripts/infra.sh', 'u-infra', unit_class=docs.TestUnitClass.INFRA)
     unended = rust_unit(TESTS[3])
@@ -227,7 +243,7 @@ def test_a_unit_no_call_decided_ran_undecided_and_one_with_no_end_is_unended(sce
     assert (infra.decision, infra.reason, infra.ended) == (D.RUN, R.UNDECIDED, E.PASSED)
     [recording] = _recordings(report, 'scripts/infra.sh')
     assert recording.code == ()
-    assert recording.launch == docs.RecordedLaunch(START, files={}, facts={})
+    assert recording.launch == parts.RecordedLaunch(START, files={}, facts={})
     stopped = _unit(report, unended)
     assert (stopped.reason, stopped.ended, stopped.cpu_seconds) == (R.NO_RECORDING, E.UNENDED, None)
     assert _recordings(report, unended) == []
@@ -326,10 +342,25 @@ def _mistype_decision(scene: Scene, test_unit: str) -> None:
     path.write_text(json.dumps({**json.loads(path.read_text()), 'held': 'not a recording'}))
 
 
-def test_an_entered_unit_whose_decision_cannot_be_typed_ran_undecided(scene: Scene) -> None:
+def _lose_the_recording(scene: Scene, _test_unit: str) -> None:
+    (scene.directory / 'recordings').write_text(docs.dump_recordings(docs.SessionRecordings((), ())))
+
+
+def _lose_the_recordings(scene: Scene, _test_unit: str) -> None:
+    (scene.directory / 'recordings').unlink()
+
+
+_UNREADABLE = pytest.mark.parametrize('damage', [_mistype_decision, _lose_the_recording, _lose_the_recordings],
+                                      ids=['mistyped', 'its-recording-gone', 'no-recordings-file'])
+
+
+@_UNREADABLE
+def test_an_entered_unit_whose_decision_cannot_be_typed_ran_undecided(
+    scene: Scene, damage: Callable[[Scene, str], None],
+) -> None:
     unit = rust_unit(TESTS[4])
     scene.decided(unit, D.WOULD_REPLAY)
-    _mistype_decision(scene, unit)
+    damage(scene, unit)
     scene.ran(unit, 'u-mistyped', command_matched=True)
 
     reported = _unit(scene.report(), unit)
@@ -337,10 +368,13 @@ def test_an_entered_unit_whose_decision_cannot_be_typed_ran_undecided(scene: Sce
     assert (reported.decision, reported.reason, reported.cites) == (D.RUN, R.UNDECIDED, None)
 
 
-def test_a_replayed_unit_whose_decision_cannot_be_typed_is_no_report(scene: Scene) -> None:
+@_UNREADABLE
+def test_a_replayed_unit_whose_decision_cannot_be_typed_is_no_report(
+    scene: Scene, damage: Callable[[Scene, str], None],
+) -> None:
     unit = rust_unit(TESTS[5])
     scene.decided(unit, D.REPLAY)
-    _mistype_decision(scene, unit)
+    damage(scene, unit)
     scene.replayed(unit)
 
     with pytest.raises(ValueError, match='replayed'):

@@ -16,6 +16,10 @@ read its route waits on has landed.
 Content is deterministic ASCII filler at the census lengths. Two runs serve
 byte-identical rows; only the instants the app stamps itself vary, and those
 have a fixed width.
+
+It works outside pytest too, for a probe script. Put ``dashboard/tests`` on
+``sys.path`` before importing it, because its helpers import as top-level
+siblings; :func:`open_fleet_client` sets up the rest.
 """
 
 from __future__ import annotations
@@ -36,7 +40,11 @@ from typing import Any
 import pytest
 import yaml
 from _canned_mcp import ByRoot, CannedMCP
-from _dashboard_helpers import HERMETIC_FUSED_MEMORY_URLS, build_dual_escalation_tree
+from _dashboard_helpers import (
+    HERMETIC_FUSED_MEMORY_URLS,
+    apply_isolated_env,
+    build_dual_escalation_tree,
+)
 from _payload_fleet_history import (
     BurndownShape,
     MemoryOpsShape,
@@ -84,6 +92,7 @@ from dashboard.data.orchestrator import find_running_orchestrators
 from dashboard.data.quality_snapshots import BASELINE_HOME, ComputedDiff, DiffState, RootScan
 from dashboard.data.quality_store import QualitySample, write_snapshot_scan
 from dashboard.data.scheduler import _scheduler_cache_clear
+from dashboard.data.ttl_cache import CacheRegistry, install_caches
 from dashboard.loops import QualityStore
 from dashboard.payload_budgets import EndpointBudget
 
@@ -189,19 +198,16 @@ class FleetCensus:
     hourly row of the odd roots sits one tick early, so each root's row is
     about 578 spans (live: 43 to 525).
 
-    The pending escalations were re-measured live on 2026-12-14 (task 13885),
-    superseding task 12324's 2026-12-01 census of 166 pending with a mean
-    detail of 2,335 characters: 194 pending in 12 of the 13 queues
-    (solar-challenge's is empty), 125 of them in the reconciliation queue
-    (the dual tree adds five to the 120 seeded here), with a mean detail of
-    2,420 characters. Since task 13886 each row ships only the fields the
-    Escalations tab renders plus its task card, so detail no longer reaches
-    the list: re-measured live on 2026-12-14 14:27Z, 189 pending in 13 queues
-    projected to 155,172 bytes (about 821 a card), and the fleet's 194 cards
-    serve 160,506 (about 827). The budget is sized to the peak-equivalent of
-    the 1,276,034-byte peak of 2026-12-13 21:39Z (esc-13423-2), whose card
-    count was not recorded, so the fleet is sized to the census above, not to
-    that peak.
+    The pending escalations were re-measured live on 2026-12-30 16:46Z (task
+    15663), superseding the 2026-12-14 census of 194: 303 pending in 15
+    queues, 168 of them in the reconciliation queue (the dual tree adds five
+    to the 163 seeded here), served as 248,754 bytes (about 821 a card).
+    workshop-rig's 10 and simple-algo's 9 are not seeded, because a new root
+    would grow every other request too, so the fleet holds 284 and serves
+    230,416 bytes (about 811 a card) as full rows and 150,440 (about 530) as
+    the route compacts them. Live's body compacts to 153,212 (about 506). The
+    mean detail of 2,420 characters is 2026-12-14's; no row in that list
+    ships it.
 
     The quality store was re-measured on 2026-12-18 14:00Z (task 12325),
     superseding task 12324's 2026-12-01 census of 4,512 landings and 420
@@ -296,7 +302,7 @@ CENSUS = FleetCensus(
             {TaskStatus.DONE: 5951, TaskStatus.CANCELLED: 601},
             files_per_row=5, modules=4704, deps_per_100_rows=63,
             parked=5, skipped=4, pinned=17, recovery_events=1,
-            pending_escalations=22, resolved_escalations=1968,
+            pending_escalations=46, resolved_escalations=1968,
             completed_hours=1555, claimed_terminal=40, merges=600, trains=50, prds=119,
         ),
         RootCensus(
@@ -304,7 +310,7 @@ CENSUS = FleetCensus(
             {TaskStatus.PENDING: 4197, TaskStatus.DEFERRED: 218, TaskStatus.IN_PROGRESS: 16},
             {TaskStatus.DONE: 6445, TaskStatus.CANCELLED: 786},
             files_per_row=5, modules=4181, deps_per_100_rows=201, parked=4, skipped=4,
-            pending_escalations=24, resolved_escalations=8658,
+            pending_escalations=4, resolved_escalations=8658,
             completed_hours=2123, claimed_terminal=37, merges=600, trains=4, prds=110,
         ),
         RootCensus(
@@ -312,7 +318,7 @@ CENSUS = FleetCensus(
             {TaskStatus.PENDING: 1141, TaskStatus.BLOCKED: 13},
             {TaskStatus.DONE: 1242, TaskStatus.CANCELLED: 106},
             files_per_row=8, modules=1327, deps_per_100_rows=233,
-            pending_escalations=6, resolved_escalations=1380,
+            pending_escalations=32, resolved_escalations=1380,
             completed_hours=529, merges=400, prds=37,
         ),
         RootCensus(
@@ -320,7 +326,7 @@ CENSUS = FleetCensus(
             {TaskStatus.PENDING: 244, TaskStatus.BLOCKED: 2},
             {TaskStatus.DONE: 1118, TaskStatus.CANCELLED: 146},
             files_per_row=8, modules=380, deps_per_100_rows=296, recovery_events=6,
-            resolved_escalations=633,
+            pending_escalations=9, resolved_escalations=633,
             completed_hours=397, merges=400, prds=23,
         ),
         RootCensus(
@@ -328,7 +334,7 @@ CENSUS = FleetCensus(
             {TaskStatus.PENDING: 135},
             {TaskStatus.DONE: 924, TaskStatus.CANCELLED: 15},
             files_per_row=5, modules=46, deps_per_100_rows=455,
-            pending_escalations=2, resolved_escalations=67,
+            pending_escalations=3, resolved_escalations=67,
             completed_hours=32, merges=300, prds=2,
         ),
         RootCensus(
@@ -336,7 +342,7 @@ CENSUS = FleetCensus(
             {TaskStatus.PENDING: 2, TaskStatus.DEFERRED: 10, TaskStatus.BLOCKED: 1},
             {TaskStatus.DONE: 599, TaskStatus.CANCELLED: 2},
             files_per_row=2, modules=14, deps_per_100_rows=273,
-            pending_escalations=3, resolved_escalations=13,
+            pending_escalations=4, resolved_escalations=13,
             completed_hours=113, merges=300,
         ),
         RootCensus(
@@ -344,7 +350,7 @@ CENSUS = FleetCensus(
             {TaskStatus.PENDING: 74, TaskStatus.BLOCKED: 3},
             {TaskStatus.DONE: 71, TaskStatus.CANCELLED: 2},
             files_per_row=3, modules=61, deps_per_100_rows=44,
-            pending_escalations=3,
+            pending_escalations=4,
             completed_hours=13, merges=70,
         ),
         RootCensus(
@@ -352,7 +358,7 @@ CENSUS = FleetCensus(
             {TaskStatus.PENDING: 92, TaskStatus.DEFERRED: 1},
             {TaskStatus.DONE: 616, TaskStatus.CANCELLED: 37},
             files_per_row=1, modules=2,
-            pending_escalations=3, resolved_escalations=7,
+            pending_escalations=1, resolved_escalations=7,
             completed_hours=58, merges=250,
         ),
         RootCensus('autotrade', {}, {}, orchestrator_running=False, pending_escalations=1),
@@ -362,7 +368,7 @@ CENSUS = FleetCensus(
             {TaskStatus.PENDING: 164, TaskStatus.BLOCKED: 3, TaskStatus.DEFERRED: 9},
             {TaskStatus.DONE: 481, TaskStatus.CANCELLED: 13},
             files_per_row=2, modules=28, deps_per_100_rows=206,
-            pending_escalations=3, resolved_escalations=247,
+            pending_escalations=10, resolved_escalations=247,
             completed_hours=238, merges=250,
         ),
         RootCensus(
@@ -384,7 +390,7 @@ CENSUS = FleetCensus(
     escalation=EscalationShape(
         detail_len=2420, summary_len=150, triage_note_len=250, option_len=110, history_days=30,
     ),
-    reconciliation_escalations=120,
+    reconciliation_escalations=163,
     merge_history_days=196,
     live_queue_depth=5,
     verify_hosts=('local', 'verify-trial', 'laptop'),
@@ -448,6 +454,16 @@ CENSUS = FleetCensus(
 
 TERMINAL_WINDOW_ROOT = 'dark-factory'
 """The root the budgeted ``?terminal=`` request names; it must be in the census."""
+
+SMALL_CENSUS = replace(
+    CENSUS,
+    roots=(RootCensus(TERMINAL_WINDOW_ROOT, {TaskStatus.PENDING: 1}, {TaskStatus.DONE: 1}),),
+    reconciliation_escalations=1,
+    burndown=replace(CENSUS.burndown, samples_per_root=1),
+    quality=QualityShape(landings=1, modules=1, snapshot_diff_chars=100),
+    memory_evals=(),
+)
+"""One root and one active task, for tests of the harness itself. No budget is measured over it."""
 
 SNAPSHOT_DIFF_POINT = 'payload-fleet-nightly'
 """The seeded snapshot point of TERMINAL_WINDOW_ROOT whose diff the budgeted ``/quality/snapshot-diff`` request names."""
@@ -654,12 +670,16 @@ class FleetMcp:
     Task reads go to one :class:`CannedMCP` per root through :class:`ByRoot`,
     so paging, status narrowing and lookups by id are the faithful ones. Every
     other tool is answered from the root's generated tree, or from
-    :class:`_ServerStatus` for fused-memory's reports of itself. A tool the
-    fleet does not answer, or a root it does not hold, RAISES rather than
-    answering ``{}``: an empty answer would let a handler serve a near-empty
-    payload that only the slack rule would ever notice. A fan-out that
-    swallows the raise as an offline server is still caught: every refused
-    tool is kept, and :func:`open_fleet_client` fails on any.
+    :class:`_ServerStatus` for fused-memory's reports of itself.
+
+    Three things RAISE rather than give an empty answer: a tool the fleet does
+    not answer, an address where it runs no server of that tool's kind (an
+    orchestrator's escalation server, or fused-memory), and a fused-memory
+    read naming a ``project_root`` it does not hold. :meth:`_answer` checks
+    all three before any handler runs. An empty answer would let a handler
+    serve a near-empty payload that only the slack rule would ever notice.
+    Every call that raises is recorded, whatever the reason, so one a fan-out
+    swallows as an offline server still fails :func:`open_fleet_client`.
     """
 
     def __init__(
@@ -677,15 +697,18 @@ class FleetMcp:
             label: CannedMCP(tree.rows, tree.status_map(), status_page_size=2000)
             for label, tree in self._trees.items()
         })
-        server = _ServerStatus(fleet, fused_memory_urls, now=now)
-        self._handlers = {
+        self._fused_memory_urls = frozenset(fused_memory_urls)
+        self._orchestrator_answers = {
             'get_task_runtime_state': self._runtime_state,
-            'get_scheduler_state': self._scheduler_state,
-            'get_scheduler_events': self._scheduler_events,
-            'get_external_statuses': self._external_statuses,
             'get_pending_escalations': self._pending_escalations,
             'get_merge_queue': self._merge_queue,
             'get_merge_halt_status': self._merge_halt_status,
+        }
+        server = _ServerStatus(fleet, now=now)
+        self._fused_memory_answers = {
+            'get_scheduler_state': self._scheduler_state,
+            'get_scheduler_events': self._scheduler_events,
+            'get_external_statuses': self._external_statuses,
             'list_tickets': self._pending_tickets,
             'get_status': server.status,
             'get_queue_stats': server.queue_stats,
@@ -699,19 +722,30 @@ class FleetMcp:
         self._refused: list[str] = []
 
     async def __call__(self, client, url, tool, args, **kwargs):
-        if tool in _TASK_TOOLS:
-            return await self._tasks(client, url, tool, args, **kwargs)
-        handler = self._handlers.get(tool)
-        if handler is None:
-            self._refused.append(tool)
+        try:
+            return await self._answer(client, url, tool, args, **kwargs)
+        except Exception as exc:
+            self._refused.append(f'{tool} at {url}: {exc!r}')
+            raise
+
+    async def _answer(self, client, url, tool, args, **kwargs):
+        if tool in self._orchestrator_answers:
+            return self._orchestrator_answers[tool](self._tree_at(url))
+        if tool not in _TASK_TOOLS and tool not in self._fused_memory_answers:
             raise AssertionError(
                 f'the payload fleet answers no {tool!r}; answer it from the census in '
                 'dashboard/tests/_payload_fleet.py::FleetMcp',
             )
-        return handler(url, args)
+        if url not in self._fused_memory_urls:
+            raise LookupError(f'the payload fleet runs no fused-memory server at {url!r}')
+        if 'project_root' in args:
+            self._root_tree(args)
+        if tool in _TASK_TOOLS:
+            return await self._tasks(client, url, tool, args, **kwargs)
+        return self._fused_memory_answers[tool](args)
 
     def refused(self) -> tuple[str, ...]:
-        """Every tool asked for that the fleet does not answer, in the order asked."""
+        """Every call the fleet could not answer, as ``tool at url: error``, in the order asked."""
         return tuple(self._refused)
 
     def tree(self, label: str) -> _Tree:
@@ -733,13 +767,13 @@ class FleetMcp:
             raise LookupError(f'the payload fleet has no orchestrator at {endpoint!r}')
         return self.tree(label)
 
-    def _runtime_state(self, base_url: str, _args: Mapping[str, Any]) -> Mapping[str, Any]:
-        return self._tree_at(base_url).runtime
+    def _runtime_state(self, tree: _Tree) -> Mapping[str, Any]:
+        return tree.runtime
 
-    def _scheduler_state(self, _url: str, args: Mapping[str, Any]) -> dict[str, Any]:
+    def _scheduler_state(self, args: Mapping[str, Any]) -> dict[str, Any]:
         return dict(self._root_tree(args).scheduler_state)
 
-    def _scheduler_events(self, _url: str, args: Mapping[str, Any]) -> list[dict[str, Any]]:
+    def _scheduler_events(self, args: Mapping[str, Any]) -> list[dict[str, Any]]:
         tree = self._root_tree(args)
         since = datetime.fromisoformat(args['since'])
         if 'task_skipped' in args['event_types']:
@@ -766,17 +800,16 @@ class FleetMcp:
             for n in range(tree.census.recovery_events)
         ]
 
-    def _external_statuses(self, _url: str, args: Mapping[str, Any]) -> dict[str, str]:
+    def _external_statuses(self, args: Mapping[str, Any]) -> dict[str, str]:
         return dict.fromkeys(args['deps'], 'done')
 
-    def _merge_queue(self, base_url: str, _args: Mapping[str, Any]) -> dict[str, Any]:
+    def _merge_queue(self, tree: _Tree) -> dict[str, Any]:
         """The orchestrator's live merge queue: its newest pending tasks, the head ones verifying.
 
         Each verify host verifies one waiting task, and the head verify owns a
         reserved chain holding the next waiting task, in the shape of df's live
         reply (shared/tests/fixtures/merge_queue_snapshot_chain.json).
         """
-        tree = self._tree_at(base_url)
         waiting = [str(tid) for tid in tree.ids(TaskStatus.PENDING)[-self._live_queue_depth:]]
         verifying = waiting[:len(self._verify_hosts)]
         links = waiting[len(verifying):len(verifying) + 1]
@@ -808,41 +841,31 @@ class FleetMcp:
             ] if verifying and links else [],
         }
 
-    def _merge_halt_status(self, base_url: str, _args: Mapping[str, Any]) -> dict[str, Any]:
-        self._tree_at(base_url)
+    def _merge_halt_status(self, _tree: _Tree) -> dict[str, Any]:
         return {'wired': True, 'halted': False, 'owner_esc_id': None}
 
-    def _pending_escalations(self, _url: str, _args: Mapping[str, Any]) -> list[dict[str, Any]]:
+    def _pending_escalations(self, _tree: _Tree) -> list[dict[str, Any]]:
         """No record carries a pins_recovery annotation: a read that succeeded and pins nothing."""
         return []
 
-    def _pending_tickets(self, _url: str, args: Mapping[str, Any]) -> dict[str, Any]:
+    def _pending_tickets(self, args: Mapping[str, Any]) -> dict[str, Any]:
         """The root's curator queue: empty, as every live root's was when the census was taken."""
         tree = self._root_tree(args)
         return {'count': 0, 'tickets': [], 'project_id': normalize_project_id(tree.census.label)}
 
 
 class _ServerStatus:
-    """What the fleet's one fused-memory server reports of itself: stores, write queue, WAL, curator gate, referent sources.
-
-    A read addressed anywhere but the fleet's fused-memory URLs raises.
-    """
+    """What the fleet's one fused-memory server reports of itself: stores, write queue, WAL, curator gate, referent sources."""
 
     _UPTIME = timedelta(seconds=12_269)
 
-    def __init__(self, fleet: FleetCensus, urls: Sequence[str], *, now: datetime) -> None:
+    def __init__(self, fleet: FleetCensus, *, now: datetime) -> None:
         self._memory = fleet.memory
-        self._urls = frozenset(urls)
         self._now = now
         self._project_ids = [normalize_project_id(root.label) for root in fleet.roots]
         self._account_count = len(fleet.costs.accounts)
 
-    def _check(self, url: str) -> None:
-        if url not in self._urls:
-            raise LookupError(f'the payload fleet runs no fused-memory server at {url!r}')
-
-    def status(self, url: str, _args: Mapping[str, Any]) -> dict[str, Any]:
-        self._check(url)
+    def status(self, _args: Mapping[str, Any]) -> dict[str, Any]:
         memory = self._memory
         return {
             'graphiti': {
@@ -855,13 +878,11 @@ class _ServerStatus:
             'started_at': (self._now - self._UPTIME).isoformat(),
         }
 
-    def queue_stats(self, url: str, _args: Mapping[str, Any]) -> dict[str, Any]:
-        self._check(url)
+    def queue_stats(self, _args: Mapping[str, Any]) -> dict[str, Any]:
         return {'counts': {'pending': 0, 'retry': 0, 'dead': 1}, 'oldest_pending_age_seconds': None}
 
-    def wal_status(self, url: str, _args: Mapping[str, Any]) -> dict[str, Any]:
+    def wal_status(self, _args: Mapping[str, Any]) -> dict[str, Any]:
         """One checkpoint row per store: the shared ones, then each project's overrides store."""
-        self._check(url)
         stores = [*self._memory.wal_stores, *(f'overrides:{pid}' for pid in self._project_ids)]
         checked = (self._now - timedelta(seconds=117)).isoformat()
         return {'stores': {
@@ -870,13 +891,11 @@ class _ServerStatus:
             for store in stores
         }}
 
-    def curator_state(self, url: str, _args: Mapping[str, Any]) -> dict[str, Any]:
-        self._check(url)
+    def curator_state(self, _args: Mapping[str, Any]) -> dict[str, Any]:
         return {'paused': False, 'paused_reason': None, 'soonest_open_at': None, 'account_count': self._account_count}
 
-    def referent_source_counts(self, url: str, args: Mapping[str, Any]) -> dict[str, Any]:
+    def referent_source_counts(self, args: Mapping[str, Any]) -> dict[str, Any]:
         """One project per root, each counting writes in every bucket, as the live week did on 2026-12-13."""
-        self._check(url)
         until = self._now
         writes = {'declared': 1786, 'metadata': 0, 'derived': 4, 'none': 4}
         recorded = sum(writes.values())
@@ -1198,9 +1217,27 @@ def _clear_caches() -> None:
     _scheduler_cache_clear()
 
 
+def _fake_seams(
+    mp: pytest.MonkeyPatch, substrate: FleetMcp, processes: Sequence[Mapping[str, Any]],
+) -> None:
+    """Answer every MCP read from *substrate*, and every orchestrator ``ps`` scan with *processes*."""
+    for module in _bindings_of(mcp_tool_call, 'mcp_tool_call', _KNOWN_MCP_IMPORTERS):
+        mp.setattr(module, 'mcp_tool_call', substrate)
+    for module in _bindings_of(
+        find_running_orchestrators, 'find_running_orchestrators', _KNOWN_PS_IMPORTERS,
+    ):
+        mp.setattr(module, 'find_running_orchestrators', lambda: [dict(p) for p in processes])
+
+
 @contextmanager
 def open_fleet_client(fleet: FleetCensus = CENSUS) -> Iterator[FleetClient]:
     """The real app, configured over the fleet's roots and answered from the fleet.
+
+    It isolates the environment and installs a cache registry itself, so a
+    caller needs no fixture. It runs no sampler: the sweep measures routes,
+    not loops. The isolation spans the seeding as well as the serving, because
+    ``DashboardConfig`` reads its reconciliation and queue dirs from the
+    environment at every use.
 
     The config is installed inside the ``TestClient`` context, as
     ``_boundary_payloads._canned_roots`` does, so escalation URLs and every
@@ -1209,7 +1246,11 @@ def open_fleet_client(fleet: FleetCensus = CENSUS) -> Iterator[FleetClient]:
     if TERMINAL_WINDOW_ROOT not in {root.label for root in fleet.roots}:
         raise ValueError(f'the fleet must hold the {TERMINAL_WINDOW_ROOT!r} root the budget table names')
     app = dashboard.app.app
-    with TemporaryDirectory(prefix='payload-fleet-') as workdir:
+    with (
+        TemporaryDirectory(prefix='payload-fleet-') as workdir,
+        pytest.MonkeyPatch.context() as mp,
+    ):
+        apply_isolated_env(mp, Path(workdir) / 'app-startup')
         roots = _write_roots(Path(workdir), fleet)
         config = DashboardConfig(
             project_root=roots[0],
@@ -1221,23 +1262,19 @@ def open_fleet_client(fleet: FleetCensus = CENSUS) -> Iterator[FleetClient]:
         _seed_escalations(config, fleet, substrate, now=now)
         _seed_ledgers_and_stores(config, fleet, substrate, now=now)
         _seed_histories(config, fleet, substrate, now=now)
-        processes = _running_orchestrators(fleet, roots)
-        with pytest.MonkeyPatch.context() as mp:
-            for module in _bindings_of(mcp_tool_call, 'mcp_tool_call', _KNOWN_MCP_IMPORTERS):
-                mp.setattr(module, 'mcp_tool_call', substrate)
-            for module in _bindings_of(
-                find_running_orchestrators, 'find_running_orchestrators', _KNOWN_PS_IMPORTERS,
-            ):
-                mp.setattr(module, 'find_running_orchestrators', lambda: [dict(p) for p in processes])
+        _fake_seams(mp, substrate, _running_orchestrators(fleet, roots))
+        install_caches(CacheRegistry.build())
+        _clear_caches()
+        try:
+            with TestClient(app) as client:
+                app.state.config = config
+                yield FleetClient(client, fleet)
+        finally:
             _clear_caches()
-            try:
-                with TestClient(app) as client:
-                    app.state.config = config
-                    yield FleetClient(client, fleet)
-            finally:
-                _clear_caches()
         assert not substrate.refused(), (
-            f'the app asked the payload fleet for {sorted(set(substrate.refused()))}, which it does '
-            'not answer; a fan-out swallowed the refusal as an offline server, so some payload '
-            'was measured empty. Answer each from the census in dashboard/tests/_payload_fleet.py::FleetMcp'
+            'the payload fleet could not answer these calls:\n'
+            + '\n'.join(f'  {call}' for call in dict.fromkeys(substrate.refused()))
+            + '\nA fan-out may have swallowed them as an offline server, so some payload was '
+            'measured partial. Answer each call in dashboard/tests/_payload_fleet.py::FleetMcp, '
+            'hold its root in the census, or correct the address the app derived for it.'
         )

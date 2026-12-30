@@ -175,13 +175,16 @@ tasks:
     binding: capability→producer - the PRD signal requires the outcome label distinguish
       pruned from skipped-parked. Measured 0 occurrences repo-wide today (not even
       in PRD prose), so this pattern cannot be satisfied by a neighbouring name. Control
-      already_done_pruned = 7.
+      already_done_pruned = 7. Task 6587 moved the value into LandedDisposition, so
+      worker.py spells it SKIPPED_PARKED in code and only its prose still carries the
+      value; the check also reads the value's home, merge_lane/landed_disposition.py.
     verdict: PASS
     delivered_check:
       kind: grep
       pattern: skipped_parked
       paths:
       - orchestrator/src/orchestrator/merge_lane/worker.py
+      - orchestrator/src/orchestrator/merge_lane/landed_disposition.py
       expect: present
   - name: tally-key-pre-registered-or-the-label-is-swallowed
     binding: rejection-mechanism (observed hazard) - reconcile_landed_outbox does
@@ -189,11 +192,13 @@ tasks:
       'errors' (merge_queue.py:6788-6797). An unregistered label raises KeyError and
       is silently absorbed as an error rather than surfaced, so the report dict at
       :6775-6783 must gain the key alongside its seven siblings, all initialised to
-      0.
+      0. Task 6587 derived the tally from LandedDisposition, so every member's key
+      is registered by zeroed_landed_counts(), and re-pointed this check to accept
+      that call as well as the old literal.
     verdict: PASS
     delivered_check:
       kind: grep
-      pattern: '''skipped_parked'':[[:space:]]*0'
+      pattern: '''skipped_parked'':[[:space:]]*0|zeroed_landed_counts\(\)'
       paths:
       - orchestrator/src/orchestrator/merge_lane/worker.py
       expect: present
@@ -212,11 +217,13 @@ tasks:
     binding: capability→producer - the disposition an operator reads is harness.py:11232-11244,
       a %d format string naming each label explicitly via report.get(key, 0). A label
       added only in merge_queue.py is counted and never displayed. This is why harness.py
-      joins the module set.
+      joins the module set. Task 6587 derived the summary from LandedDisposition, so
+      format_landed_counts(report.counts) names every member, and re-pointed this check
+      to accept that call as well as the old format string.
     verdict: PASS
     delivered_check:
       kind: grep
-      pattern: skipped_parked=%d
+      pattern: 'skipped_parked=%d|format_landed_counts\(report\.counts\)'
       paths:
       - orchestrator/src/orchestrator/harness.py
       expect: present
@@ -692,6 +699,7 @@ tasks:
       pattern: skipped_parked
       paths:
       - orchestrator/src/orchestrator/merge_lane/worker.py
+      - orchestrator/src/orchestrator/merge_lane/landed_disposition.py
       expect: present
   - name: live-claimancy-fold-usable-for-parked-statuses
     binding: 'producer-extent-short, resolved by an OUT-OF-BATCH dependency on task
@@ -1021,6 +1029,7 @@ tasks:
       pattern: skipped_parked
       paths:
       - orchestrator/src/orchestrator/merge_lane/worker.py
+      - orchestrator/src/orchestrator/merge_lane/landed_disposition.py
       expect: present
   - name: b4-b6-reason-vocabulary-is-assertable
     binding: 'capability→producer - producer:task-δ upstream (transitively through

@@ -58,10 +58,10 @@ from collections.abc import Iterable
 
 from shared.gate_declaration import gate_declaration
 
+from fused_memory.recon_state.flag_identity import parse_flag_subject
 from fused_memory.reconciliation.curator_gate_resolution_sweep import (
     GATE_RESOLUTION_FLAG_TYPE,
 )
-from fused_memory.reconciliation.flag_identity import parse_flag_subject
 from fused_memory.reconciliation.task_metadata_selection import select_task_ids_by_metadata
 
 #: Leading marker of :data:`CANONICAL_HUMAN_GATE_ACTION`, and the short
@@ -226,7 +226,7 @@ def _flag_cited_task_ids(flag, project_id=None):
 
     Reads the top-level ``task_id`` plus every ``cited_tasks[i]['task_id']``,
     each parsed with
-    ``fused_memory/reconciliation/flag_identity.py::parse_flag_subject`` into
+    ``fused_memory/recon_state/flag_identity.py::parse_flag_subject`` into
     its components, because ``FINDING_ITEM_SCHEMA`` documents a comma-joined
     multi-id shape; a composite citation therefore matches a gate id in
     either component.  ``cited_tasks`` is the AUTHORITATIVE

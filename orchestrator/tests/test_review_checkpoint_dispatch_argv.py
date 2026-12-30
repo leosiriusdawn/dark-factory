@@ -13,6 +13,7 @@ from _dispatch_argv import assert_uncalled_builtins_denied, invoke_agent_argv
 from _orch_helpers import pydantic_spec, stamp_stock_routing_config
 from _recording_event_store import _RecordingEventStore
 from _review_checkpoint_root import review_scratch_root
+from _review_phase1 import phase1_runner
 from escalation.models import IDENTITY_HEADER
 from shared.cli_result import AgentResult
 
@@ -20,7 +21,6 @@ from orchestrator.agents.codex_login import CodexAuth
 from orchestrator.config import OrchestratorConfig
 from orchestrator.mcp_lifecycle import ESCALATION_IDENTITY_ENV, McpLifecycle
 from orchestrator.review_checkpoint import ReviewCheckpoint
-from orchestrator.verify import VerifyResult
 
 pytestmark = pytest.mark.medium
 
@@ -49,7 +49,7 @@ def _make_checkpoint(
     mcp = MagicMock()
     mcp.mcp_config_json.return_value = {'mcpServers': {}}
 
-    checkpoint = ReviewCheckpoint(config, mcp=mcp, usage_gate=None)
+    checkpoint = ReviewCheckpoint(config, mcp=mcp, usage_gate=None, phase1=phase1_runner())
     checkpoint.event_store = _RecordingEventStore()
     return checkpoint
 
@@ -60,12 +60,6 @@ def _patch_dispatch(monkeypatch: pytest.MonkeyPatch) -> AsyncMock:
         structured_output={'findings': [], 'summary': 'all good'},
     ))
     monkeypatch.setattr('orchestrator.review_checkpoint.invoke_with_cap_retry', mock_invoke)
-    monkeypatch.setattr(
-        'orchestrator.review_checkpoint.run_full_verification',
-        AsyncMock(return_value=VerifyResult(
-            passed=True, summary='OK', test_output='', lint_output='', type_output='',
-        )),
-    )
     return mock_invoke
 
 

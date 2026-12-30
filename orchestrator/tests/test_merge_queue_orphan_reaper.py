@@ -783,7 +783,7 @@ class TestHeartbeatLoopReapWiring:
     async def test_heartbeat_loop_bounds_hanging_reap_with_timeout(
         self, git_ops: GitOps, monkeypatch: pytest.MonkeyPatch,
     ) -> None:
-        """A hung periodic reap (e.g. a wedged git subprocess — GitOps._run
+        """A hung periodic reap (e.g. a wedged git subprocess — GitOps._git
         has no internal timeout) must not block _heartbeat_loop forever: the
         call is bounded by _reap_sweep_timeout_s via asyncio.wait_for, so the
         loop keeps polling — and keeps touching owned worktrees — instead of

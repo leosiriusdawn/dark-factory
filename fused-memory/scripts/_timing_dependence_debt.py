@@ -70,6 +70,11 @@
 # sleep, out of orchestrator/tests/_trigger_chain_rig.py into
 # orchestrator/tests/_live_fused_memory.py; the entry moved with the site, so the
 # debt is unchanged.
+# Task 15595 moved the thread-CPU instrument's tests, and with them the one sleep in
+# fused-memory/tests/test_scheduler_state_tools.py, into
+# fused-memory/tests/test_fm_thread_cpu.py under a timing mark; that entry left.
+# Task 9258 moved test_git_ops.py's hung-child helpers to orchestrator/tests/test_git_run.py,
+# where they poll through poll_responsive, so test_git_ops.py dropped from 11 to 9.
 TIMING_DEPENDENCE_DEBT: dict[str, int] = {
     # orchestrator/tests
     'orchestrator/tests/test_merge_queue_request_liveness.py': 46,
@@ -85,12 +90,11 @@ TIMING_DEPENDENCE_DEBT: dict[str, int] = {
     'orchestrator/tests/test_merge_queue_supervisor.py': 17,
     'orchestrator/tests/test_workflow_escalated_steward_stall.py': 17,
     'orchestrator/tests/test_lane_lock_leak_guard.py': 16,
-    'orchestrator/tests/test_merge_queue_coalesce.py': 16,
     'orchestrator/tests/test_shutdown.py': 15,
     'orchestrator/tests/test_warm_lane_scripts_shipped.py': 15,
     'orchestrator/tests/test_merge_queue_concurrent_verify.py': 10,
     'orchestrator/tests/test_verify_admission_integration_gate.py': 13,
-    'orchestrator/tests/test_git_ops.py': 11,
+    'orchestrator/tests/test_git_ops.py': 9,
     'orchestrator/tests/test_merge_lane_package.py': 12,
     'orchestrator/tests/test_milestone_integration_gate.py': 12,
     'orchestrator/tests/test_verify_cancel.py': 12,
@@ -213,7 +217,6 @@ TIMING_DEPENDENCE_DEBT: dict[str, int] = {
     'orchestrator/tests/test_aiosqlite_leak_isolation.py': 1,
     'orchestrator/tests/test_chronic_flake_imports.py': 1,
     'orchestrator/tests/test_cli_dotenv.py': 1,
-    'orchestrator/tests/test_coalesce_integration_gate.py': 1,
     'orchestrator/tests/test_concurrent_verify_boundary.py': 1,
     'orchestrator/tests/test_curator_submit.py': 1,
     'orchestrator/tests/test_deterministic_runner_default_script_runner.py': 1,
@@ -365,7 +368,6 @@ TIMING_DEPENDENCE_DEBT: dict[str, int] = {
     'fused-memory/tests/test_project_scope.py': 1,
     'fused-memory/tests/test_resolve_ticket_vocabulary.py': 1,
     'fused-memory/tests/test_run_write_triage_population_arms.py': 1,
-    'fused-memory/tests/test_scheduler_state_tools.py': 1,
     'fused-memory/tests/test_score_write_triage_pairs.py': 1,
     'fused-memory/tests/test_score_write_triage_reader.py': 1,
     'fused-memory/tests/test_scripts_cli_boundary_wiring.py': 1,

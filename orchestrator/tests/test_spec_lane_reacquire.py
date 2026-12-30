@@ -14,6 +14,7 @@ import logging
 from pathlib import Path
 
 import pytest
+from _git import run as _run
 from _seed_script_stubs import (
     TARGET_MODE_SEED_SCRIPT,
     commit_seed_script,
@@ -21,7 +22,7 @@ from _seed_script_stubs import (
     warm_pool_git_config,
 )
 
-from orchestrator.git_ops import GitOps, _run
+from orchestrator.git_ops import GitOps
 from orchestrator.warm_lane_pool import LaneState
 
 pytestmark = pytest.mark.medium

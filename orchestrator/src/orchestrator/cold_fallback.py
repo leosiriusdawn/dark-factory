@@ -20,7 +20,7 @@ FALLBACK, reported:
   of ``merge_lane/liveness.py::acquire_chain_build_lane`` reach these arms.
 - ``git_ops.py::GitOps.ephemeral_worktree`` with ``warm_seed=True`` whose seed
   did not happen while ``GitOps.pool_in_use()``: site ``main_probe_seed`` for
-  the MAIN_PROBE, the only kind that may warm-seed.
+  the MAIN_PROBE, ``review_phase1_seed`` for the REVIEW_PHASE1.
 - ``merge_lane/screen.py::MergeScreen._enter_tree`` falling back from its
   ``_screen-merger`` lane: site ``merge_screen_lane``.
 - A remote task verify whose result carries a ``host_lane_note`` and kept
@@ -116,6 +116,7 @@ _RECENT_LIMIT = 10
 class ColdFallbackSite(StrEnum):
     SPEC_LANE = 'spec_lane'
     MAIN_PROBE_SEED = 'main_probe_seed'
+    REVIEW_PHASE1_SEED = 'review_phase1_seed'
     MERGE_SCREEN_LANE = 'merge_screen_lane'
     TASK_VERIFY_LANE = 'task_verify_lane'
 

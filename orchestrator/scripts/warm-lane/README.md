@@ -47,7 +47,9 @@ verbatim-render gate (`TestProtectGlobFallbackIsAVerbatimRender`) that fails it
 on any byte difference between that fallback and the render, which the gc
 suites' protect-glob pins depend on.
 `test_live_refs_lib.py` pins `lib_live_refs.sh`'s reference detection and its
-scan footprint, at the merge gate. The **behaviour** of
+scan footprint, at the merge gate. `test_plan_sync_lib.py` pins
+`lib_plan_sync.sh`'s verdicts and `read_plan_record.py`'s reading of a plan, at
+the merge gate too. The **behaviour** of
 every invocable script here is
 covered by the ported bash tests in `orchestrator/tests/warm-lane/` — see
 [that directory's README](../../tests/warm-lane/README.md) for provenance, the
@@ -73,6 +75,8 @@ Copied at reify HEAD `638d97d8aba4de09a603494bfb5f239426fa73ef`
 | `lib_portable.sh` | `473217c346` | 2026-06-10 |
 | `lib_task_citation.sh` | `d1fea3e2c0` | 2026-09-17 |
 | `lib_warm_lane_worktrees.sh` | `e1543a544f` / `dffe35b355` (reify branch `task/8635`) | 2026-12-16 |
+| `lib_plan_sync.sh` | port of part of `warm-lane-audit.sh` at `d2efe258c6` | 2026-12-25 |
+| `read_plan_record.py` | port of part of `warm_lane_records.py` at `35b2ada721` | 2026-12-25 |
 | `lib_lane_state.sh` | — **dark-factory-native** | 2026-07-30 |
 | `lib_lane_seed.sh` | — **dark-factory-native** | 2026-11-01 |
 
@@ -107,6 +111,13 @@ task ported the behaviour of that branch's `warm-lane-gc.sh` and
 `warm-lane-gc-sweep.sh` changes, a further behaviour-only partial re-sync of
 those two scripts; their rows above stay at their old anchors. See Delta 21.
 
+**`warm-lane-audit.sh` carries a behaviour-only partial re-sync too.** Its row
+stays at `77802c19fd`, and that anchor still governs the rest of the file.
+**Task 15694** ported reify's `plan_sync` and shared-stash features as they
+stood at reify main `c07482848414` (2026-12-30). The port's own two files,
+`lib_plan_sync.sh` and `read_plan_record.py`, are parts of reify files under new
+names, so do not diff them whole against reify. See Delta 22.
+
 The copy includes reify task 5572's per-lane live-consumer `/proc` check
 (merged as reify `a4bddeaa51`), which is why `lib_live_refs.sh` travels here.
 Since task 5307 `thin-warm-lane.sh` sources it too, for its own live-reference
@@ -137,7 +148,9 @@ coupling it carries runs the other way, to
 dark-factory-native: task 7859's skip-unchanged predicate, sourced by
 `warm-lane-gc.sh` — see Delta 14. A thirteenth, `lib_warm_lane_worktrees.sh`,
 is a reify relocation, added by task 14277; the token grep finds nothing in
-it — see Delta 21.)
+it — see Delta 21. A fourteenth and a fifteenth, `lib_plan_sync.sh` and the
+`read_plan_record.py` it runs, are task 15694's port of the audit's plan
+reader — see Delta 22.)
 
 Five of the eleven source a sibling lib, and none of those libs is among the
 seven scripts the task named — copying only seven would ship five scripts that
@@ -149,11 +162,11 @@ cannot execute:
   recur). Since task 14277 both also source
   `$SCRIPT_DIR/lib_warm_lane_worktrees.sh` behind the same `exit 2` guard,
   ordered after every earlier guard. See Delta 21.
-- `warm-lane-audit.sh` sources **two**: `$SCRIPT_DIR/lib_portable.sh`, and —
-  since task 3074 — `$SCRIPT_DIR/lib_lane_state.sh`. Both sit behind a guard
-  copied in shape from `warm-lane-gc.sh`'s; `lib_portable.sh`'s was added by
-  task 3370 and is ordered **first**, so a copy carrying neither sibling
-  reports it. See Delta 4 and Delta 8.
+- `warm-lane-audit.sh` sources **three**: `$SCRIPT_DIR/lib_portable.sh`; since
+  task 3074, `$SCRIPT_DIR/lib_lane_state.sh`; and since task 15694,
+  `$SCRIPT_DIR/lib_plan_sync.sh`. Each sits behind a guard copied in shape from
+  `warm-lane-gc.sh`'s, in that order, so a copy carrying none of them reports
+  `lib_portable.sh`. See Delta 4, Delta 8 and Delta 22.
 - `warm-lane-degenerate-ref-check.sh` `source`s
   `$SCRIPT_DIR/lib_task_citation.sh` — since task 5566 — behind the same
   `exit 2` guard shape. That lib is the single copy of the "cites task N"
@@ -1856,6 +1869,87 @@ explicitly, and `git_ops.py::GitOps._run_warm_lane_gc_reclaim` always passes
 **Pinned by:** `test_warm_lane_gc.sh` A5, A13, A14 and H7-H10;
 `test_warm_lane_gc_sweep.sh` A5 and Block E; and the `SOURCED_LIBS` and
 `FAIL_LOUD_FRAGMENTS` entries in `test_warm_lane_scripts_shipped.py`.
+
+### Delta 22 — `warm-lane-audit.sh` takes reify's `plan_sync` column and shared-stash rows
+
+Added by **task 15694**, before reify deletes its own audit. It ports two
+features from reify main `c07482848414`:
+
+- **`plan_sync` and `plan_task`** (reify tasks 5876 and 8647). Does the lane's
+  HEAD still hold the last commit its `.task/plan.json` records as done, and is
+  the lane on its plan's own task branch? With them come the per-lane warnings
+  and the HEADROOM counts `plan_stranded`, `plan_unknown`, `plan_rewritten` and
+  `plan_mismatch`.
+- **The shared stash stack** (reify tasks 5981 and 9181): `stash_entries` and
+  `stash_unknown` on HEADROOM, the `STASH` lines, and JSON's `stash_stack`.
+
+What each value means is in the script's `--help`.
+
+**Where the code went.** The plan half is `lib_plan_sync.sh`: it takes a lane dir
+and two ids, and imports nothing from the audit. It runs `read_plan_record.py`,
+the `plan` half of reify's `warm_lane_records.py`, because `plan.json` is nested
+and reify's own awk extractor misread it once (reify 8647). `python3` is a soft
+dependency: without it a lane that has a plan reads UNKNOWN with cause
+`reader-unavailable`, and the rest of the report is unaffected.
+`orchestrator/src/orchestrator/artifacts.py::TaskArtifacts` was not usable,
+because it repairs a malformed plan on disk and needs the workspace venv. The
+stash half stays in the audit as `_read_stash_stack`: it uses the audit's own
+`_json_escape` and `_is_git_worktree`, so a lib for it would import them back.
+
+**Order.** Columns and HEADROOM fields are appended, never interposed.
+`plan_sync` and `plan_task` follow Delta 16's `age_source`, so the column order
+differs from reify's; read fields by key. HEADROOM's fields have one ordered
+list, `HEADROOM_FIELDS`, that both formats render, as in reify 8647.
+
+**Differences from reify:**
+
+- Lane state stays on `lib_lane_state.sh` (Delta 4), so without `python3` a
+  record still reads ASSIGNED here, where reify reads UNKNOWN. An integer
+  `task_id` in a lane-state record still reads as absent.
+- The STRANDED warning and `--help` give all three readings: the work is off the
+  branch, or either false positive below. Reify's warning says the work "is not
+  on this branch", which is false for both of those.
+- Control characters in a stash subject become spaces, in its branch and its
+  message alike. `_json_escape` does the same to every string it is given, after
+  escaping newline and tab. Reify's covers only those two, so in its copy any
+  other control character would break the JSON.
+
+**STRANDED's known false positives.** A rebase whose conflict was resolved with a
+different diff changes the patch id, so work that did land reads STRANDED. On
+dark-factory's own pool on 2026-12-30, this audit read 236 residents as 91
+REWRITTEN, 32 OK, 107 `-`, 5 STRANDED and 1 UNKNOWN, and 4 of the 5 STRANDED
+lanes (4350, 6114, 6434, 9482) had a commit with the anchor's subject and a
+different patch id on the branch. The fifth (5041) was stopped partway through a
+rebase: the verdict is judged from HEAD, and only the lane's branch held the
+commit. The verdict is kept as reify has it. A
+fallback on the subject line was rejected: a clobbered ref can carry a commit
+with any subject. So STRANDED means investigate, never auto-repair.
+
+**What a non-empty stash stack means here.** Someone ran `git stash` in a shared
+checkout, which this repo's `CLAUDE.md` forbids. The merge worker is not the
+source: it parks work on
+`orchestrator/src/orchestrator/git_ops.py::MERGE_PARK_REF`, never on
+`refs/stash`.
+
+**Parity, measured 2026-12-30.** Scratch copies of the two new bash suites were
+run with `SCRIPT` pointed at this audit and then at reify's, extracted at
+`c07482848414`:
+
+| Suite | this audit | reify's audit |
+|---|---|---|
+| `test_warm_lane_audit_plan_sync.sh` | 95 passed, 0 failed | 91 passed, 4 failed |
+| `test_warm_lane_audit_stash.sh` | 33 passed, 0 failed | 30 passed, 3 failed |
+
+The seven failures are the differences above (Y3's `assigned=ASSIGNED`, R19b and
+R19b3 for the STRANDED wording, three S11 asserts for control characters), plus
+one R20a assert that names `read_plan_record.py`. No verdict, count, field or
+stash row differed.
+
+**Pinned by:** `orchestrator/tests/test_plan_sync_lib.py`; the two suites above;
+`test_warm_lane_audit.sh` Block Z; and the sibling-guard cases in
+`test_warm_lane_scripts_shipped.py`. The left-out reify cases are listed in
+[`orchestrator/tests/warm-lane/README.md`](../../tests/warm-lane/README.md)
+"Delta 12".
 
 ## Sibling-seed defaults, and who resolves them
 

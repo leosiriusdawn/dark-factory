@@ -61,7 +61,8 @@ non-``tools/call`` request or a hand-built envelope.
 ``shared.mcp_session``'s ``McpSession`` and ``SyncMcpSession`` (the
 session-handshake transports) consume :data:`MCP_POST_HEADERS`,
 :func:`mcp_endpoint_url` and :func:`decode_mcp_response_body`, so neither
-holds a copy.
+holds a copy. ``McpSession``'s default post and ``McpToolSession`` open their
+clients with :func:`open_mcp_client`, so its defaults govern their posts too.
 
 Public API::
 
@@ -75,6 +76,7 @@ Public API::
         mcp_tool_call_payload,
         open_mcp_client,
         post_mcp_tool_call,
+        process_tls_context,
     )
 
 Use :func:`call_mcp_tool` instead of :func:`post_mcp_tool_call` when the
@@ -85,7 +87,7 @@ The module is intentionally NOT re-exported from ``shared/__init__.py``.
 Consumers import via the fully-qualified path (see above), consistent with the
 ``mcp_envelope``/``proc_group``/``config_dir`` sub-module convention.
 
-``httpx`` is imported LAZILY, inside :func:`open_mcp_client`, so importing
+``httpx`` is imported LAZILY, inside the functions that need it, so importing
 this module does not pull httpx into every ``shared`` consumer — and so that
 ``patch('httpx.AsyncClient', ...)`` still intercepts client construction,
 which is the seam every transport test in this repo relies on.
@@ -94,11 +96,16 @@ which is the seam every transport test in this repo relies on.
 from __future__ import annotations
 
 import contextlib
+import functools
 import json
 import logging
-from typing import Any
+from collections.abc import Callable
+from typing import TYPE_CHECKING, Any
 
 from shared.mcp_envelope import parse_tool_result
+
+if TYPE_CHECKING:
+    import ssl
 
 __all__ = [
     'MCP_POST_HEADERS',
@@ -110,6 +117,7 @@ __all__ = [
     'mcp_tool_call_payload',
     'open_mcp_client',
     'post_mcp_tool_call',
+    'process_tls_context',
 ]
 
 logger = logging.getLogger(__name__)
@@ -149,7 +157,9 @@ def mcp_server_base(endpoint_url: str) -> str:
     return endpoint_url.rstrip('/').removesuffix('/mcp')
 
 
-def decode_mcp_response_body(resp: Any) -> Any:
+def decode_mcp_response_body(
+    resp: Any, *, object_hook: Callable[[dict[str, Any]], Any] | None = None,
+) -> Any:
     """Decode an MCP response body sent as JSON or as SSE (Streamable HTTP).
 
     FastMCP may answer with ``text/event-stream`` instead of
@@ -157,18 +167,20 @@ def decode_mcp_response_body(resp: Any) -> Any:
     unlabelled or mislabelled body falls back to the SSE spelling.  RAISES
     ``ValueError`` when the body is neither JSON nor carries a ``data:`` line —
     :func:`check_mcp_post_response` is the never-raises wrapper.
+    *object_hook* is ``json.loads``'s, applied whichever way the body is framed.
     """
     content_type = str(resp.headers.get('content-type', ''))
     if 'text/event-stream' in content_type:
-        return _parse_sse(resp.text)
+        return _parse_sse(resp.text, object_hook)
     try:
-        return resp.json()
+        # A duck-typed response's ``json()`` may take no argument.
+        return resp.json() if object_hook is None else resp.json(object_hook=object_hook)
     except Exception:
         # Unlabelled or mislabelled body — try the SSE spelling before giving up.
-        return _parse_sse(resp.text)
+        return _parse_sse(resp.text, object_hook)
 
 
-def _parse_sse(text: str) -> Any:
+def _parse_sse(text: str, object_hook: Callable[[dict[str, Any]], Any] | None) -> Any:
     """Extract the JSON-RPC payload from the last ``data:`` line of an SSE body."""
     last_data = None
     for line in str(text).split('\n'):
@@ -177,7 +189,7 @@ def _parse_sse(text: str) -> Any:
         elif line.startswith('data:'):
             last_data = line[5:]
     if last_data:
-        return json.loads(last_data)
+        return json.loads(last_data, object_hook=object_hook)
     raise ValueError(f'no data line in SSE body: {str(text)[:200]!r}')
 
 
@@ -273,6 +285,19 @@ def mcp_tool_call_payload(
     }
 
 
+@functools.cache
+def process_tls_context() -> ssl.SSLContext:
+    """httpx's default verifying TLS context, built once per process.
+
+    Building one loads the CA bundle, about 10 ms of CPU on the calling
+    thread, which httpx otherwise repeats for every client it constructs,
+    plain-http endpoints included.
+    """
+    import httpx
+
+    return httpx.create_ssl_context()
+
+
 def open_mcp_client(**kwargs: Any) -> Any:
     """Return an ``httpx.AsyncClient`` configured for raw MCP POSTs.
 
@@ -288,13 +313,14 @@ def open_mcp_client(**kwargs: Any) -> Any:
     repo constructs.  Binding it at import time here would silently blind every
     transport test.
 
-    Extra *kwargs* are forwarded to ``AsyncClient``; ``follow_redirects`` is a
-    default, so an explicit override is still possible (nothing needs one
-    today).
+    Extra *kwargs* are forwarded to ``AsyncClient``; ``follow_redirects`` and
+    ``verify``, the process-wide TLS context, are defaults, so an explicit
+    override is still possible (nothing needs one today).
     """
     import httpx
 
     kwargs.setdefault('follow_redirects', True)
+    kwargs.setdefault('verify', process_tls_context())
     return httpx.AsyncClient(**kwargs)
 
 

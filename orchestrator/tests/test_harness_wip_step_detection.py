@@ -20,13 +20,14 @@ from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from _git import run as _run
 from _git_fixtures import LIB_VARIABLE_SEED, seed_repo
 
 from orchestrator.agents.briefing import BriefingAssembler
 from orchestrator.agents.invoke import AgentResult
 from orchestrator.artifacts import TaskArtifacts
 from orchestrator.config import GitConfig, OrchestratorConfig
-from orchestrator.git_ops import WIP_SAFETY_COMMIT_PREFIXES, GitOps, _run, is_wip_safety_commit
+from orchestrator.git_ops import WIP_SAFETY_COMMIT_PREFIXES, GitOps, is_wip_safety_commit
 from orchestrator.scheduler import TaskAssignment
 from orchestrator.workflow import TaskWorkflow, WorkflowOutcome
 

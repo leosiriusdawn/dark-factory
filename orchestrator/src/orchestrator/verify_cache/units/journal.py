@@ -48,6 +48,8 @@ DECISION: Final = 'decision.json'
 HELD: Final = 'held'
 HELD_COMMAND: Final = 'command'
 REPORT: Final = 'report.json'
+#: What the collected units observed: one file per distinct set, named by its digest.
+OBSERVATION_SETS_DIR: Final = 'observations'
 #: The mark new_session leaves in a session whose store is the caller's own.
 PRIVATE_STORE: Final = 'private-store'
 
@@ -73,6 +75,7 @@ class JournalError(ValueError):
 class UntracedReason(StrEnum):
     """Why the client ran a unit without the tracer: no recording could be made of it."""
 
+    CLASS_OFF = 'class_off'
     LATER_ATTEMPT = 'later_attempt'
     RETRY = 'retry'
     NEVER_TRACE = 'never_trace'
@@ -365,6 +368,14 @@ def read_lines(session_dir: Path, offset: int = 0) -> tuple[tuple[JournalLine, .
         lines.append(JournalLine(at, _record(line, at, session_dir / JOURNAL)))
         at += len(line)
     return tuple(lines), offset + len(complete)
+
+
+def ends_partway(session_dir: Path, offset: int) -> bool:
+    """Whether the journal goes on past *offset*, where read_lines stopped: a partial last line."""
+    try:
+        return (session_dir / JOURNAL).stat().st_size > offset
+    except FileNotFoundError:
+        return False
 
 
 def read_journal(session_dir: Path, offset: int = 0) -> tuple[tuple[Record, ...], int]:

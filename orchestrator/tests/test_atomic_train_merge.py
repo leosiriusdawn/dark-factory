@@ -30,6 +30,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from _free_space_fakes import ScriptedFreeSpace
+from _git import run as _run
 from _git_fixtures import RepoSeed, seed_repo
 from _merge_lane_fakes import make_lane, merge_through_lane, running_lane, times_out
 from _orch_helpers import wire_scheduler_liveness_mock
@@ -37,12 +38,12 @@ from shared.branch_names import QueuedBranch
 from shared.task_statuses import TaskStatus
 
 from orchestrator.config import GitConfig, OrchestratorConfig
-from orchestrator.git_ops import AdvanceOutcome, GitOps, TrainMembership, _run
+from orchestrator.git_ops import AdvanceOutcome, GitOps, TrainMembership
 from orchestrator.merge_lane import MergeLane
+from orchestrator.merge_lane.gates import POST_MERGE_EQUIVALENCE_FAILED_REASON_PREFIX
 from orchestrator.merge_lane.verify_failure_outcome import TRANSIENT_INFRA_REASON_PREFIX
 from orchestrator.merge_lane.worker import (
     ABANDONED_REASON_PREFIX,
-    POST_MERGE_EQUIVALENCE_FAILED_REASON_PREFIX,
     PRODUCTION_VERIFIER,
     TRAIN_REBASE_CONFLICT_REASON_PREFIX,
     GroupMergeRequest,
@@ -427,7 +428,9 @@ class TestScenario2WorktreeBase:
 
     async def test_sibling_tip_worktree_base(self, tmp_path: Path) -> None:
         """β worktree base == α tip SHA; git log task/beta..task/alpha is empty."""
-        from orchestrator.git_ops import GitOps, _run
+        from _git import run as _run
+
+        from orchestrator.git_ops import GitOps
 
         # Seed a plain git repo (no cargo fixture needed for this scenario).
         repo = tmp_path / "repo"

@@ -20,6 +20,7 @@ from typing import Any, Literal
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from _git import run as _run
 from _git_fixtures import LIB_VARIABLE_SEED, seed_repo
 from _iteration_log_fixtures import disk_lines
 from _review_merge_repo import commit_on_main
@@ -31,7 +32,7 @@ from orchestrator.artifacts import InterIterationRebase, StaleBaseReverify, Task
 from orchestrator.base_staleness import BaseStaleness
 from orchestrator.config import GitConfig, ModuleConfig, OrchestratorConfig
 from orchestrator.event_store import EventStore
-from orchestrator.git_ops import GitOps, _run
+from orchestrator.git_ops import GitOps
 from orchestrator.scheduler import TaskAssignment
 from orchestrator.task_verify_dispatch import TaskVerifyPort
 from orchestrator.verify import VerifyResult
@@ -433,6 +434,7 @@ class _MainAdvancingVerify:
         force_workspace: bool = False,
         role: Literal['task'] = 'task',
         event_store: EventStore | None = None,
+        retry: bool = False,
     ) -> VerifyResult:
         if self.landed:
             rc, _, _ = await _run(

@@ -195,7 +195,7 @@ class TestFlagContentFingerprint:
     def test_content_key_returns_content_fingerprint(self):
         """(a) An item with a `content` key returns
         flag_identity.content_fingerprint(content)."""
-        from fused_memory.reconciliation.flag_identity import content_fingerprint
+        from fused_memory.recon_state.flag_identity import content_fingerprint
         from fused_memory.reconciliation.stages.task_knowledge_sync import (
             _flag_content_fingerprint,
         )
@@ -207,7 +207,7 @@ class TestFlagContentFingerprint:
     def test_description_only_key_returns_fingerprint_of_description(self):
         """(b) An item with only a `description` key (no `content`) returns
         the fingerprint of that description."""
-        from fused_memory.reconciliation.flag_identity import content_fingerprint
+        from fused_memory.recon_state.flag_identity import content_fingerprint
         from fused_memory.reconciliation.stages.task_knowledge_sync import (
             _flag_content_fingerprint,
         )
@@ -280,7 +280,7 @@ class TestFlagContentFingerprint:
         normalize_description's `.split()` call — it is coerced to
         `str` first, mirroring compute_content_fingerprint_signature's
         `str(ftype)` coercion pattern."""
-        from fused_memory.reconciliation.flag_identity import content_fingerprint
+        from fused_memory.recon_state.flag_identity import content_fingerprint
         from fused_memory.reconciliation.stages.task_knowledge_sync import (
             _flag_content_fingerprint,
         )

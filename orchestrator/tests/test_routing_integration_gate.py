@@ -101,6 +101,7 @@ import pytest
 import yaml
 from _orch_helpers import pydantic_spec, stamp_stock_routing_config
 from _recording_event_store import _RecordingEventStore
+from _review_phase1 import phase1_runner
 from _session_trigger_doubles import DIRECT_INVOKE_TRIGGER
 from _workflow_helpers import (
     AgentStub,
@@ -1705,18 +1706,13 @@ class TestOutOfBandParity:
         rec = _RecordingEventStore()
         mcp = MagicMock()
         mcp.mcp_config_json.return_value = {'mcpServers': {}}
-        cp = ReviewCheckpoint(self._deep_reviewer_config(), mcp, None)
+        cp = ReviewCheckpoint(self._deep_reviewer_config(), mcp, None, phase1=phase1_runner())
         cp.event_store = rec  # type: ignore[assignment]
 
         stub = _MinimalRouteRecorder()
         monkeypatch.setattr('orchestrator.review_checkpoint.invoke_agent', stub.invoke_agent)
-        # Verification is orthogonal to routing and is faked throughout this
-        # suite (mirrors _mock_verify_passes's use for workflow's
-        # run_scoped_verification); _save_report is stubbed because it writes
-        # against self.config.project_root, which this fixture never creates.
-        monkeypatch.setattr(
-            'orchestrator.review_checkpoint.run_full_verification', _mock_verify_passes(),
-        )
+        # _save_report is stubbed because it writes against
+        # self.config.project_root, which this fixture never creates.
         monkeypatch.setattr(cp, '_save_report', lambda *a, **k: None)
 
         await cp._run_review('full', [])

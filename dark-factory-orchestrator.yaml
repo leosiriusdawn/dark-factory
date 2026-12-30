@@ -1414,9 +1414,9 @@ leaf_owner_path:
 # excluded roles' retries to fable. Absolute model strings are used instead.
 #
 # A project-level `rules:` list REPLACES the fleet default list (config._deep_merge only
-# recurses into dicts), so the pre-experiment-1 rule table from
-# orchestrator/src/orchestrator/defaults.yaml is restated here (dark-factory is out of
-# experiment 1; see the comment above `large-plan-modules-4` there).
+# recurses into dicts), so the fleet default rules from
+# orchestrator/src/orchestrator/defaults.yaml are restated here, after this project's own
+# effort-experiment rows.
 # `usage_cap.scoped_cap_models` (restart-tier) is set below so Fable's cap hits stay
 # scoped once the daemon restarts. Green-tier fields hot-reload.
 routing:
@@ -1696,15 +1696,14 @@ recovery_emission:
 # (defaults.yaml); the key is declared here so this repo's whole-tree gate
 # does not depend on the shipped default.
 #
-# merge_train_former_enabled / merge_train_coalesce_enabled /
-# merge_train_max_members: turn on the train former + retroactive
-# queue-coalescing pass at N=3 (Resolved decision 6). The train
-# former/coalescer is DF code (tasks 1704-1708), production-proven in reify
-# since 2026-06-10 (GO-N3 precedent: s(3)=0.962, coupling-failure 0/104) —
-# amortizes the now-broader gate's cost across up to 3 members per train,
-# same per-tip correctness gate as a single merge.
+# merge_train_former_enabled / merge_train_max_members: the train former at
+# N=3 (Resolved decision 6; now off, see below). The train former is DF code
+# (tasks 1704-1708), production-proven in reify since 2026-06-10 (GO-N3
+# precedent: s(3)=0.962, coupling-failure 0/104) — amortizes the now-broader
+# gate's cost across up to 3 members per train, same per-tip correctness gate
+# as a single merge.
 #
-# ACTIVATION NOTE: like the U2 restart-on-merge flip above, these four knobs
+# ACTIVATION NOTE: like the U2 restart-on-merge flip above, these three knobs
 # are restart-only — NOT in the config hot-reload allowlist
 # (RELOADABLE_FIELDS, orchestrator/src/orchestrator/config.py) — so this edit
 # is inert in the running daemon until the next orchestrator restart. Unlike
@@ -1726,22 +1725,15 @@ merge_test_schedule:
 # marks, this leg's segments and the flag in step.
 merge_gate_history_pure: true
 merge_gate_history_test_command: "uv run --directory fused-memory pytest tests/ -m 'reads_git_history and not integration and not large and not host' --tb=short -q --timeout=300 && uv run --directory orchestrator pytest tests/ -m 'reads_git_history and not warm_lane_bash and not large and not host' --tb=short -q --timeout=300 && uv run --directory dashboard pytest tests/ -m 'reads_git_history and not large and not host' --tb=short -q --timeout=300"
-# Workflow-side train former OFF (Leo's ruling, 2026-10-29). It is the same
-# opportunistic batching as coalescing and formed no trains in 399k events
-# (task 5375); deep merge-ahead chains batch queued singles instead. Its
+# Workflow-side train former OFF (Leo's ruling, 2026-10-29). It formed no
+# trains in 399k events (task 5375); deep merge-ahead chains
+# (merge_deep.chain_cap below) batch queued singles from any submitter
+# instead, MCP included, and need no train membership contract. Its
 # get_changed_line_ranges screen is fixed separately, as hygiene, by
 # plans/merge-pre-verify-screen-prd.md (ε). Not in RELOADABLE_FIELDS: goes live
 # at the next fleet restart. Declared atomic trains (task-authored
 # metadata.train) never read this flag and are unaffected.
 merge_train_former_enabled: false
-# Retroactive coalescing OFF (Leo's ruling, 2026-10-29). Deep merge-ahead chains
-# (merge_deep.chain_cap below) already batch queued singles from any submitter,
-# MCP included, and need no train membership contract. Coalescing competed with
-# chains for the same buffered singles. Evidence and the canary-week
-# measurements are in plans/mcp-coalesce-trains-2026-10-26.md §0 and §4.4.
-# Not in RELOADABLE_FIELDS: goes live at the next fleet restart. Declared
-# atomic trains are unaffected.
-merge_train_coalesce_enabled: false
 merge_train_max_members: 3
 
 # Serialize the per-merge module fan-out to 1 (operator decision, 2026-07-19)
@@ -2099,30 +2091,6 @@ git:
       fix_task_priority: "low"
       names_tests: false
 
-# Variable-depth speculative verify placement (task 2359) — ACTIVATE the deep
-# probe (operator decision, 2026-07-19). probe_fraction=0.5: half of second-slot
-# dispatch rounds target a deeper already-built speculative stack (probe_depths
-# default [2,3,5,8]) instead of the adjacent depth-1 stack, producing genuine
-# depth≥2 merge_verify records (labelled by task 2340's depth field) so
-# scripts/analyze_speculation_depth.py can print the deep P(pass|depth) curve that
-# validates/refutes N*≈20. suppress_flake_rate=0.40 lifts the thrash guard above
-# the shared host's ~0.33 per-attempt verify fail rate so the probe actually fires
-# (the 0.30 default sat at/below the flake floor and self-suppressed).
-# NOTE: 0.5 is ~5x the 2359 design-suggested bound (≤0.1); a failed deep probe
-# skips the safe depth-1 item, so this trades throughput for curve data. Green-tier
-# hot-reloadable (RELOADABLE_FIELDS) — live via mcp__escalation__reload_config, no
-# restart; probe_fraction=0.0 reverts byte-identically.
-# DEACTIVATED 2026-07-23 (operator decision): the probe CANNOT produce genuine
-# depth≥2 records under K=2 — build-ahead is capped at speculation_depth, so
-# probe_depths 3/5/8 never pass select_probe_depth's availability guard, and a
-# firing d=2 probe is attribution-only (ProbePlacement Phase-1 limitation) with
-# an off-by-one label: it relabels an ordinary 2-item adjacent verify as depth=2,
-# corrupting analyze_speculation_depth.py's depth calibration. Deep P(pass|d) is
-# being measured instead by the offline replay study (reify-replay-study unit).
-speculation_probe:
-  probe_fraction: 0.0
-  suppress_flake_rate: 0.40
-
 # Attended-mode B3 (low-risk auto-unblock) ON — Leo, 2026-09-25, after the gate check in
 # plans/escalation-watcher-prompting-study-2026-09-23.md. SKILL-FACING: read by the
 # interactive L2 watcher session (skills/escalation-watcher/SKILL.md "Applicability"),
@@ -2160,8 +2128,7 @@ psi_admission:           # PRD plans/load-throttle-harmonisation-prd.md §6.2 (2
 # merge_evidence caps; the depth table it replaced is gone.
 # STOP RULE: chain_cap: 0 if gates per landed item exceed 1.0, or on any
 # chain-attributed red main or rebase-conflict cluster. Green tier: reload_config
-# applies a change without a restart. The coalesce test this flip once redded
-# pins chain_cap=0 since task 7279 (merge 58a69de6a5).
+# applies a change without a restart.
 merge_deep:
   chain_cap: 6
   # No warm spec pool here, so builds are git-only (8 builds, max 31 s).
@@ -2254,3 +2221,9 @@ landing_test_probe:
   enabled: true
   provision_command: "uv sync --all-packages --frozen --quiet"
   pytest_command: [uv, run, --no-sync, python, -m, pytest, -n, "0", --timeout=300]
+
+# Follow-up riders in observe mode (plans/followup-riders-prd.md, task 8438): offers are recorded only.
+# The shadow and offer flips are Leo's after the observation report of task 8441 (PRD leaf δ).
+riders:
+  enabled: true
+  mode: observe

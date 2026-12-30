@@ -23,7 +23,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-from fused_memory.reconciliation.consolidation_gate import GATE_METADATA_KEY
+from fused_memory.recon_state.consolidation_gate import GATE_METADATA_KEY
 from fused_memory.reconciliation.enumeration_guard import (
     ENUMERATION_UPDATE_NOT_OVERWRITING,
     LIVENESS_LOOKUP_SKIPPED,

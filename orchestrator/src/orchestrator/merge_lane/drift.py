@@ -78,6 +78,7 @@ from orchestrator.verify_runner import (
     DriftDetector,
     HostAllocator,
     HostLease,
+    HostRetired,
     LocalRunner,
     MergeVerifySpec,
     RunnerUnavailable,
@@ -221,10 +222,13 @@ def _starved_waits_on(
 def _unclaimable_because(allocator: HostAllocator, host: str) -> str | None:
     """Why remote *host*'s slot cannot be claimed; None when it can.
 
-    A busy or parked host can: its slot is handed over when it frees.
+    A busy or parked host can: its slot is handed over when it frees.  A
+    retiring host cannot: it leaves when its running lease is released.
     """
     if allocator.remote_runner(host) is None:
         return 'no longer a verify host'
+    if allocator.is_draining(host):
+        return 'retiring'
     if allocator.is_quarantined(host):
         return 'quarantined'
     return None
@@ -558,8 +562,9 @@ class DriftCheck:
         """*leg*'s host slot, the next one free.
 
         A halt before or at the hand-over holds the leg, as does a remote that
-        is quarantined or no longer a verify host when the leg claims it: a
-        quarantined slot is never handed over.
+        is quarantined, retiring or no longer a verify host when the leg claims
+        it, or that retires while the leg waits: a quarantined slot is never
+        handed over.
         """
         if self._ports.halted():
             raise _DriftLegHeld('the merge queue is halted')
@@ -596,7 +601,10 @@ class DriftCheck:
         because = _unclaimable_because(run.allocator, host)
         if because is not None:
             raise _DriftLegHeld(f'remote {host} is {because}')
-        return await run.allocator.acquire_remote_when_free(host)
+        try:
+            return await run.allocator.acquire_remote_when_free(host)
+        except HostRetired as retired:
+            raise _DriftLegHeld(f'remote {host} retired while the leg waited') from retired
 
     async def _run_remote(self, run: _SampleRun, lease: HostLease, sha: str) -> VerifyResult:
         """The remote leg on its held *lease*; an unavailable host is benched while the slot is still held."""

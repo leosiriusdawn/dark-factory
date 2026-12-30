@@ -17,6 +17,7 @@ from typing import TYPE_CHECKING, NamedTuple
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from _git import run as _run
 from _iteration_log_fixtures import disk_lines
 from _replanning_review_stub import ReplanningReviewStub
 from _session_trigger_doubles import DIRECT_INVOKE_TRIGGER
@@ -61,7 +62,7 @@ from orchestrator.config import (
     SandboxConfig,
 )
 from orchestrator.event_store import EventType
-from orchestrator.git_ops import AdvanceOutcome, GitOps, _run
+from orchestrator.git_ops import AdvanceOutcome, GitOps
 from orchestrator.scheduler import BlastRadiusResult, TaskAssignment
 from orchestrator.verify import VerifyResult
 from orchestrator.workflow import (
@@ -2382,7 +2383,7 @@ class TestGhostLoopGuard:
 
         # 2. Advance main so the worktree HEAD becomes a stale ancestor
         (config.project_root / 'other.py').write_text('x = 1\n')
-        from orchestrator.git_ops import _run
+        from _git import run as _run
         await _run(['git', 'add', '-A'], cwd=config.project_root)
         await _run(['git', 'commit', '-m', 'Advance main'], cwd=config.project_root)
 
@@ -2513,7 +2514,7 @@ class TestGhostLoopGuard:
         # main with an unrelated commit (worktree branch HEAD remains on the
         # base commit, which is now reachable from main).
         (config.project_root / 'other.py').write_text('x = 1\n')
-        from orchestrator.git_ops import _run
+        from _git import run as _run
         await _run(['git', 'add', '-A'], cwd=config.project_root)
         await _run(['git', 'commit', '-m', 'Advance main'], cwd=config.project_root)
 

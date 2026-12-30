@@ -872,7 +872,7 @@ class TestTaskTerminalStaleness:
         a regex name it would no longer be spelling.
         """
         m = _mod()
-        from fused_memory.reconciliation import recon_prose_grammar
+        from fused_memory.recon_state import recon_prose_grammar
 
         calls: list[str] = []
 

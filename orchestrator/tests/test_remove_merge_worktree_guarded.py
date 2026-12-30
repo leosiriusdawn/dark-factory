@@ -32,11 +32,14 @@ import shutil
 from pathlib import Path
 
 import pytest
+from _git import run as _run
 from _git_fixtures import seed_repo
+from _git_runner_fakes import ScriptedGitRunner
+from _git_runner_fakes import git_runner as git_runner
 from _worktree_registrations import lane_admin_dir, registered_worktree_paths
 
 from orchestrator.config import GitConfig
-from orchestrator.git_ops import GitOps, _run
+from orchestrator.git_ops import GitOps
 from orchestrator.verify_cancel import (
     acquire_merge_verify_flock,
     lane_lock_path,
@@ -65,7 +68,7 @@ def git_repo(tmp_path: Path) -> Path:
 
 
 @pytest.fixture
-def git_ops(git_repo: Path) -> GitOps:
+def git_ops(git_repo: Path, git_runner: ScriptedGitRunner) -> GitOps:
     git_config = GitConfig(
         main_branch='main',
         branch_prefix='task/',
@@ -73,7 +76,7 @@ def git_ops(git_repo: Path) -> GitOps:
         worktree_dir='.worktrees',
         push_after_advance=False,
     )
-    return GitOps(git_config, git_repo)
+    return GitOps(git_config, git_repo, runner=git_runner)
 
 
 async def _make_ephemeral_worktree(git_ops: GitOps) -> Path:
@@ -92,10 +95,10 @@ def _raise_enospc(*_a, **_k):
     raise OSError(errno.ENOSPC, 'No space left on device')
 
 
-def _raise_emfile_spawn(*_a, **_k):
+def _fail_git_worktree_spawn(git_runner: ScriptedGitRunner) -> None:
     """Simulate the SECOND OSError escape: the git removal that cannot spawn.
 
-    ``_run`` raises before the child ever executes in two ways --
+    The runner raises before the child ever executes in two ways --
     :class:`~orchestrator.git_run.WorktreeMissing` (a ``FileNotFoundError``,
     hence an ``OSError``) when its ``cwd`` has vanished, and a bare
     ``OSError`` out of ``asyncio.create_subprocess_exec`` under EMFILE/
@@ -104,7 +107,7 @@ def _raise_emfile_spawn(*_a, **_k):
     the former would leave cleanup_merge_worktree's "Never raises" contract
     false under exactly the condition that motivated the guard.
     """
-    raise OSError(errno.EMFILE, 'Too many open files')
+    git_runner.answer('git', 'worktree', reply=OSError(errno.EMFILE, 'Too many open files'))
 
 
 def _raise_runtime_error(*_a, **_k):
@@ -367,7 +370,7 @@ class TestRemoveMergeWorktreeGuarded:
         )
 
     async def test_git_removal_spawn_error_returns_failed_and_warns_once(
-        self, git_ops: GitOps, monkeypatch, caplog,
+        self, git_ops: GitOps, caplog, git_runner: ScriptedGitRunner,
     ):
         """The lane-lock open is not the only OSError escape: on the ACQUIRED-
         lease path the ``git worktree remove`` subprocess can fail to spawn at
@@ -382,7 +385,7 @@ class TestRemoveMergeWorktreeGuarded:
         not succeed and the tree survives"."""
         wt = await _make_ephemeral_worktree(git_ops)
         lock_path = lane_lock_path(wt)
-        monkeypatch.setattr('orchestrator.git_ops._run', _raise_emfile_spawn)
+        _fail_git_worktree_spawn(git_runner)
 
         with caplog.at_level(logging.WARNING, logger='orchestrator.git_ops'):
             outcome = await git_ops.remove_merge_worktree_guarded(wt, reason='sweep')
@@ -419,7 +422,7 @@ class TestRemoveMergeWorktreeGuarded:
             await git_ops.remove_merge_worktree_guarded(wt, reason='sweep')
 
     async def test_non_oserror_from_git_removal_propagates(
-        self, git_ops: GitOps, monkeypatch,
+        self, git_ops: GitOps, git_runner: ScriptedGitRunner,
     ):
         """Same narrow-catch pin for the second guard, the git-removal spawn.
 
@@ -427,7 +430,7 @@ class TestRemoveMergeWorktreeGuarded:
         worse than raising: 'failed' routes to cleanup's force-rmtree, so a
         widened catch would silently destroy trees on a code bug."""
         wt = await _make_ephemeral_worktree(git_ops)
-        monkeypatch.setattr('orchestrator.git_ops._run', _raise_runtime_error)
+        git_runner.answer('git', 'worktree', reply=RuntimeError('must stay loud'))
 
         with pytest.raises(RuntimeError, match='must stay loud'):
             await git_ops.remove_merge_worktree_guarded(wt, reason='sweep')
@@ -509,7 +512,7 @@ class TestCleanupMergeWorktreeRouting:
         assert wt.exists()
 
     async def test_cleanup_never_raises_when_the_git_removal_cannot_spawn(
-        self, git_ops: GitOps, monkeypatch,
+        self, git_ops: GitOps, git_runner: ScriptedGitRunner,
     ):
         """The OTHER half of the "Never raises" contract. Guarding only the
         lane-lock open would leave the contract false under fd exhaustion --
@@ -522,7 +525,7 @@ class TestCleanupMergeWorktreeRouting:
         on. ``_prune_registrations`` swallows its own spawn failure, so
         nothing escapes downstream of the fallback either."""
         wt = await _make_ephemeral_worktree(git_ops)
-        monkeypatch.setattr('orchestrator.git_ops._run', _raise_emfile_spawn)
+        _fail_git_worktree_spawn(git_runner)
 
         await git_ops.cleanup_merge_worktree(wt)
 

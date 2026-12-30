@@ -10,11 +10,9 @@ only its owner alone. Live merger and verifier loops over a real tmp repo
 """
 from __future__ import annotations
 
-import asyncio
 import dataclasses
 from pathlib import Path
 from typing import Any
-from unittest.mock import AsyncMock
 
 import pytest
 from _batch_state_scene import (
@@ -36,7 +34,6 @@ from _merge_lane_fakes import RestartScene, TreeKeyedVerifier, passes, times_out
 
 from orchestrator.event_store import EventType
 from orchestrator.merge_lane import MergeRequest
-from orchestrator.merge_lane.types import TrainCallbacks
 from orchestrator.verify import VerifyResult
 from orchestrator.verify_runner import make_flock_contention_result
 
@@ -245,61 +242,6 @@ class TestARaisedBatchVerify:
         assert row['request_ids'] == [reqs['S'].request_id]
         assert (row['reason'], row['red_set']) == ('verify_raised', None)
         assert _calls_of(verifier, 'S') == [[('S', ['B1'])], []]
-
-
-class _TrainHooks:
-    """Train callbacks: every member reports merge-deferred, as a workflow parked on 'superseded' does."""
-
-    def __init__(self) -> None:
-        self.marked_done: list[str] = []
-
-    def factory(self, train_id: str) -> TrainCallbacks:
-        return TrainCallbacks(
-            status_check=self._statuses, mark_member_done=self._mark_done, redrive_member=AsyncMock(),
-        )
-
-    async def _statuses(self, ids: list[str]) -> dict[str, str]:
-        return dict.fromkeys(ids, 'merge-deferred')
-
-    async def _mark_done(self, task_id: str, _sha: str) -> None:
-        self.marked_done.append(task_id)
-
-
-class TestCoalescing:
-
-    async def test_alone_requests_waiting_together_form_no_train(self, tmp_path: Path) -> None:
-        """B4 is red, so S and B1-B4 are alone. The coalescer is shut until the
-        red batch verify is under way, and every member is awaited by a
-        workflow, so after the red batch alone members wait in the lane
-        together while the merger ticks: no train forms from them, and each
-        verifies alone."""
-        names = ('S', 'B1', 'B2', 'B3', 'B4')
-        scene = deep_scene(tmp_path, chain_cap=5, merge_train_coalesce_enabled=True)
-        reqs = await _requests(scene, *names, awaited_by_workflow=True)
-        coalescing = asyncio.Event()
-        verifier = HoldingTreeVerifier(red_with('B4'), hold=lambda files: len(files) == len(names))
-        async with running(
-            scene, verifier, train_callback_factory=_TrainHooks().factory,
-            merge_ready_predicate=lambda request: None if coalescing.is_set() else 'not yet',
-        ) as run:
-            run.put(*reqs.values())
-            await run.run.reaches(verifier.entered, label='the batch verify under way')
-            coalescing.set()
-            verifier.release.set()
-            statuses = await _statuses(run, reqs)
-
-        assert statuses == {'S': 'done', 'B1': 'done', 'B2': 'done', 'B3': 'done', 'B4': 'blocked'}
-        assert _trains(scene) == []
-        assert chain_items(scene, 'S') == [5, 1]
-        for name in names[1:]:
-            assert chain_items(scene, name) == [1], name
-
-
-def _trains(scene: RestartScene) -> list[list[str]]:
-    return [
-        row['data']['member_task_ids']
-        for row in scene.events('reader').fetch_events_by_type_all_runs(EventType.train_coalesced)
-    ]
 
 
 def _landed(scene: RestartScene) -> dict[str, str]:

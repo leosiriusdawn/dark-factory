@@ -27,6 +27,7 @@ from typing import (
     Final,
     Literal,
     Protocol,
+    TypedDict,
     assert_never,
     get_args,
     runtime_checkable,
@@ -57,7 +58,7 @@ from orchestrator.verify_plan import (
     task_screen,
     with_demanded_modules,
 )
-from orchestrator.verify_runner import RunnerUnavailable
+from orchestrator.verify_runner import RemoteRunner, RunnerUnavailable
 
 if TYPE_CHECKING:
     from orchestrator.config import ModuleConfig, OrchestratorConfig
@@ -72,7 +73,8 @@ _SIDECAR_STAMP_FMT = '%Y%m%dT%H%M%S_%fZ'
 
 
 class TaskVerifyPort(Protocol):
-    """The workflow's task-verify call shape, which ``run_scoped_verification`` satisfies."""
+    """The workflow's task-verify call shape, which ``run_scoped_verification`` satisfies;
+    *retry* marks a re-run of a red attempt's tree (A8.8 row 10)."""
 
     async def __call__(
         self,
@@ -87,7 +89,14 @@ class TaskVerifyPort(Protocol):
         force_workspace: bool = False,
         role: Literal['task'] = 'task',
         event_store: EventStore | None = None,
+        retry: bool = False,
     ) -> VerifyResult: ...
+
+
+class RetryKeyword(TypedDict, total=False):
+    """A task-verify port's ``retry`` keyword, passed only to a re-run, so a port without it still works."""
+
+    retry: bool
 
 
 class LocalVerifyPort(TaskVerifyPort, Protocol):
@@ -112,6 +121,7 @@ class LocalVerifyPort(TaskVerifyPort, Protocol):
         verify_cache: CacheAccess | None = None,
         dispatch_reason: str | None = None,
         task_selector: TaskSelectorInput | None = None,
+        retry: bool = False,
     ) -> VerifyResult: ...
 
 
@@ -341,6 +351,7 @@ class _VerifyCall:
     event_store: EventStore | None
     verify_cache: CacheAccess | None
     task_selector: TaskSelectorInput | None
+    retry: bool = False
 
     async def run(
         self, port: LocalVerifyPort, *,
@@ -360,12 +371,15 @@ class _VerifyCall:
         self, port: LocalVerifyPort, admission_plan: AdmissionPlan, verify_cache: CacheAccess | None,
         dispatch_reason: DispatchReason | None,
     ) -> VerifyResult:
-        """Hand *port* *dispatch_reason* only when given (the ``local`` policy passes none), and likewise the selector input."""
+        """Hand *port* *dispatch_reason* only when given (the ``local`` policy passes none), and likewise the
+        selector input and a retry."""
         reason: dict[str, Any] = {}
         if dispatch_reason is not None:
             reason['dispatch_reason'] = dispatch_reason
         if self.task_selector is not None:
             reason['task_selector'] = self.task_selector
+        if self.retry:
+            reason['retry'] = True
         result = await port(
             self.worktree, self.config, self.module_configs,
             task_files=self.task_files,
@@ -632,11 +646,12 @@ class TaskVerifyDispatcher(DispatchRecords):
         force_workspace: bool = False,
         role: Literal['task'] = 'task',
         event_store: EventStore | None = None,
+        retry: bool = False,
     ) -> VerifyResult:
         call = _VerifyCall(
             worktree, config, module_configs, task_files, attempt_id, task_id,
             archive_root, force_workspace, role, event_store, self._verify_cache,
-            await selector_input_for(self._task_selector, config, task_files),
+            await selector_input_for(self._task_selector, config, task_files), retry,
         )
         policy = self._policy_of(config)
         if policy.host_policy == 'local':
@@ -736,26 +751,32 @@ class TaskVerifyDispatcher(DispatchRecords):
     ) -> _AttemptOutcome:
         """Wait for *host*'s turn; the first eligible grant claims the verify and runs it there.
 
-        The claim is checked at the grant with no await in between, and every
-        return leaves the hold and the turn before the parent sees its value.
+        A host a config reload has retired is left, before its gate is asked
+        for and again at the grant.  Membership, the claim and the turn's
+        runner are settled at the grant with no await in between, so a later
+        reload cannot change the runner a claimed turn uses.  Every return
+        leaves the hold and the turn before the parent sees its value.
         """
+        if not self._pool.is_member(host):
+            return _Left.LEFT
         request = race.plan.request(module=None, scope_kind=None)
         gate_policy = functools.partial(self._pool.policy, host, call.config)
         async with self._pool.gate(host).admit(request, gate_policy) as grant:
             report_pick(grant)
             policy = self._policy_of(call.config)
-            if not race.try_claim(host, policy):
+            if not self._pool.is_member(host) or not race.try_claim(host, policy):
                 return _Left.LEFT
+            runner = self._pool.runner_for_turn(host)
             race.remote_wait_secs = grant.granted - race.plan.arrival
             with self._pool.holding(host, call.task_id):
-                return await self._claimed_turn(race, host, policy, call, draft)
+                return await self._claimed_turn(race, host, runner, policy, call, draft)
 
     async def _claimed_turn(
-        self, race: _Race, host: str, policy: TaskVerifyPolicy, call: _VerifyCall,
-        draft: _DecisionDraft,
+        self, race: _Race, host: str, runner: RemoteRunner, policy: TaskVerifyPolicy,
+        call: _VerifyCall, draft: _DecisionDraft,
     ) -> _RemoteVerdict | FallbackReason:
-        """Withdraw the local call, re-derive the scope at the turn, then run on *host*
-        under *policy*, the one read at the claiming grant."""
+        """Withdraw the local call, re-derive the scope at the turn, then run on *runner*
+        under *policy*, both settled at the claiming grant."""
         reaping = race.withdraw_local()
         if reaping is not None:
             await asyncio.shield(reaping)
@@ -765,7 +786,7 @@ class TaskVerifyDispatcher(DispatchRecords):
         draft.tip_sha, draft.base_sha = scope.tip_sha, scope.base_sha
         if not self._eligible(call, policy, scope):
             return 'not_eligible'
-        outcome = await self._run_remote(call, scope, host, draft)
+        outcome = await self._run_remote(call, scope, host, runner, draft)
         if isinstance(outcome, VerifyResult):
             return _RemoteVerdict(outcome, policy, host)
         return outcome
@@ -804,12 +825,12 @@ class TaskVerifyDispatcher(DispatchRecords):
         )
 
     async def _run_remote(
-        self, call: _VerifyCall, scope: _TaskScope, host: str, draft: _DecisionDraft,
+        self, call: _VerifyCall, scope: _TaskScope, host: str, runner: RemoteRunner,
+        draft: _DecisionDraft,
     ) -> VerifyResult | FallbackReason:
-        """Run the verify on a fresh runner for *host*'s turn; a verify still in flight
-        (only on cancellation) is cancelled on its host while the turn is held."""
+        """Run the verify on *runner*, the fresh one built for *host*'s turn; a verify still
+        in flight (only on cancellation) is cancelled on its host while the turn is held."""
         started = time.monotonic()
-        runner = self._pool.runner_for_turn(host)
         remote: asyncio.Future[VerifyResult] | None = None
         try:
             if await self._git_ops.has_uncommitted_work(call.worktree):

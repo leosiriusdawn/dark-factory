@@ -29,7 +29,7 @@ from shared.testing_ceiling_anchors import (
 #: ``WHOLE_TREE_SCAN_TEST_TIMEOUT`` from ``shared.testing_ceiling_anchors``,
 #: and the three ``_orch_helpers`` constants imported above.  Two are LITERAL
 #: MIRRORS, because importing their home costs more than mirroring it:
-#: ``HEAVY_BARRIER_TEST_TIMEOUT = 540`` lives in the support module
+#: ``HEAVY_BARRIER_TEST_TIMEOUT = 1980`` lives in the support module
 #: orchestrator/tests/_merge_worker_drive.py, which imports the production
 #: merge lane at module scope, and ``PYTEST_TIMEOUT = 960`` is FILE-LOCAL to
 #: the test module test_warm_lane_bash_suite.py, which asserts at module scope
@@ -41,7 +41,7 @@ from shared.testing_ceiling_anchors import (
 #: too HIGH fails SILENTLY, which is the dangerous direction: lower
 #: ``HEAVY_BARRIER_TEST_TIMEOUT`` by hand to 225 and every
 #: ``timeout(HEAVY_BARRIER_TEST_TIMEOUT)`` site really pins 225s -- squarely
-#: inside the band -- while this map still answers 540 and the sweep stays
+#: inside the band -- while this map still answers 1980 and the sweep stays
 #: green.  Matching on the TRAILING name only widens that hole for EVERY
 #: entry, imported or mirrored: a new file-local ``PYTEST_TIMEOUT = 120``
 #: would be waved through at 960.
@@ -53,7 +53,7 @@ from shared.testing_ceiling_anchors import (
 #: of those definitions, never a claim about them.
 SANCTIONED_TIMEOUT_NAMES: Mapping[str, float] = MappingProxyType({
     WHOLE_TREE_SCAN_TIMEOUT_NAME: float(WHOLE_TREE_SCAN_TEST_TIMEOUT),
-    'HEAVY_BARRIER_TEST_TIMEOUT': 540.0,
+    'HEAVY_BARRIER_TEST_TIMEOUT': 1980.0,
     'PYTEST_TIMEOUT': 960.0,
     'VERIFY_CLI_PER_TEST_TIMEOUT': float(VERIFY_CLI_PER_TEST_TIMEOUT),
     'DEEP_GATE_SCENE_TEST_TIMEOUT': float(DEEP_GATE_SCENE_TEST_TIMEOUT),

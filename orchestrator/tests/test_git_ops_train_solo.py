@@ -17,9 +17,10 @@ from __future__ import annotations
 from pathlib import Path
 
 import pytest
+from _git import run as _run
 
 from orchestrator.config import GitConfig
-from orchestrator.git_ops import GitOps, WorktreeInfo, _run
+from orchestrator.git_ops import GitOps, WorktreeInfo
 
 pytestmark = pytest.mark.medium
 

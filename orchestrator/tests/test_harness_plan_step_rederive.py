@@ -23,6 +23,7 @@ from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from _git import run as _run
 from _git_fixtures import LIB_VARIABLE_SEED, seed_repo
 from _iteration_log_fixtures import disk_lines, seed_implementer_round, write_raw_lines
 from _unreadable_head import make_head_unreadable
@@ -33,7 +34,7 @@ from orchestrator.artifacts import (
     TaskArtifacts,
 )
 from orchestrator.config import GitConfig, OrchestratorConfig
-from orchestrator.git_ops import GitOps, _run
+from orchestrator.git_ops import GitOps
 from orchestrator.scheduler import TaskAssignment
 from orchestrator.workflow import TaskWorkflow
 

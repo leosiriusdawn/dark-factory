@@ -4242,6 +4242,29 @@ def _dry_run_warnings(caplog) -> list[str]:
     ]
 
 
+class TestShaCaptureFailureIsLoud:
+    @pytest.mark.asyncio
+    async def test_unspawnable_git_warns_per_sha_and_still_investigates(
+        self, tmp_path, caplog, monkeypatch,
+    ):
+        repo = _feature_repo(tmp_path)
+        scheduler = _fresh_scheduler()
+        monkeypatch.setenv('PATH', str(tmp_path / 'no-such-bin'))
+
+        with caplog.at_level(logging.WARNING, logger='orchestrator.dry_run_unblock'):
+            invoke = await _investigate(repo, scheduler, reason='verify exhausted')
+
+        assert invoke.await_count == 1
+        latest = (await _proposals(scheduler))[-1]
+        assert (latest['head_sha'], latest['main_sha']) == (None, None)
+        warnings = [w for w in _dry_run_warnings(caplog) if 'git rev-parse' in w]
+        assert len(warnings) == 2, warnings
+        for ref in ('HEAD', 'main'):
+            (warning,) = [w for w in warnings if f'git rev-parse {ref}' in w]
+            assert str(repo) in warning, warning
+            assert 'FileNotFoundError' in warning, warning
+
+
 class TestBranchPatchIdFailureIsLoud:
     @pytest.mark.asyncio
     async def test_missing_main_ref_warns_and_still_investigates(self, tmp_path, caplog):

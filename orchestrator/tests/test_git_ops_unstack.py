@@ -27,17 +27,18 @@ templates (``*_SCENE``), copied per test through the ``scene_repo`` fixture.
 
 from __future__ import annotations
 
-import os
-import shlex
 import shutil
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from pathlib import Path
 
 import pytest
-from _git_fault_shim import fail_git
+from _git import run as _run
 from _git_fixtures import GitScene, RepoSeed, build_repo, copy_scene, seed_repo
+from _git_runner_fakes import ScriptedGitRunner
+from _git_runner_fakes import git_runner as git_runner
 from _seed_script_stubs import seed_default_warm_base
+from shared.git_async import GitRunner, run_git
 
 from orchestrator.artifacts import TaskArtifacts
 from orchestrator.branch_stack import (
@@ -49,7 +50,7 @@ from orchestrator.branch_stack import (
     UnstackResult,
 )
 from orchestrator.config import GitConfig
-from orchestrator.git_ops import GitOps, WorktreeInfo, _run
+from orchestrator.git_ops import GitOps, WorktreeInfo
 
 pytestmark = pytest.mark.medium
 
@@ -84,7 +85,9 @@ async def _rev_parse(cwd: Path, ref: str) -> str:
     return (await _git(cwd, 'rev-parse', '--verify', ref)).strip()
 
 
-def _make_git_ops(repo: Path, *, warm_lane_pool: bool = False) -> GitOps:
+def _make_git_ops(
+    repo: Path, *, warm_lane_pool: bool = False, runner: GitRunner = run_git,
+) -> GitOps:
     cfg = GitConfig(
         main_branch='main',
         branch_prefix='task/',
@@ -94,8 +97,8 @@ def _make_git_ops(repo: Path, *, warm_lane_pool: bool = False) -> GitOps:
         warm_lane_pool=warm_lane_pool,
     )
     if warm_lane_pool:
-        return GitOps(cfg, repo, warm_lane_pool_size=1)
-    return GitOps(cfg, repo)
+        return GitOps(cfg, repo, warm_lane_pool_size=1, runner=runner)
+    return GitOps(cfg, repo, runner=runner)
 
 
 async def _add_member(
@@ -126,31 +129,6 @@ async def _git_path(wt: Path, name: str) -> Path:
 async def _assert_clean_and_not_rebasing(wt: Path) -> None:
     assert (await _git(wt, 'status', '--porcelain')).strip() == ''
     assert not (await _git_path(wt, 'rebase-merge')).exists()
-
-
-def _fail_git(
-    monkeypatch: pytest.MonkeyPatch, where: Path, prefix: str, *, after: int = 0,
-) -> None:
-    """Put a ``git`` first on PATH that exits 128 for each call whose arguments
-    start with *prefix*, once *after* such calls have run; every other call
-    reaches the real git.  ``run_git`` copies ``os.environ`` at each spawn, so
-    GitOps sees it (precedent: test_git_fixtures.py::_install_git_spawn_counter)."""
-    real_git = shutil.which('git')
-    assert real_git is not None
-    bin_dir = where / 'bin'
-    bin_dir.mkdir(parents=True)
-    seen = shlex.quote(str(where / 'matched'))
-    shim = bin_dir / 'git'
-    shim.write_text(
-        '#!/bin/sh\n'
-        f'case "$*" in {shlex.quote(prefix)}*)\n'
-        f'  printf x >> {seen}\n'
-        f'  [ $(wc -c < {seen}) -gt {after} ] && exit 128 ;;\n'
-        'esac\n'
-        f'exec {shlex.quote(real_git)} "$@"\n'
-    )
-    shim.chmod(0o755)
-    monkeypatch.setenv('PATH', f'{bin_dir}{os.pathsep}{os.environ["PATH"]}')
 
 
 @dataclass(frozen=True)
@@ -205,11 +183,13 @@ SceneRepo = Callable[[GitScene[UnstackFacts]], Repo]
 
 
 @pytest.fixture
-def scene_repo(repo_root: Path) -> SceneRepo:
+def scene_repo(repo_root: Path, git_runner: ScriptedGitRunner) -> SceneRepo:
     """Make the test's repo a private copy of a scene, with a fresh GitOps on it."""
     def copy(scene: GitScene[UnstackFacts]) -> Repo:
         copied = copy_scene(repo_root, scene)
-        git_ops = _make_git_ops(copied.root, warm_lane_pool=copied.facts.warm_lane_pool)
+        git_ops = _make_git_ops(
+            copied.root, warm_lane_pool=copied.facts.warm_lane_pool, runner=git_runner,
+        )
         return Repo(root=copied.root, git_ops=git_ops, facts=copied.facts)
 
     return copy
@@ -551,15 +531,14 @@ class TestOwnDeltaUpstream:
             await repo.git_ops.cleanup_merge_worktree(solo.path)
 
     async def test_a_failed_git_read_answers_none(
-        self, scene_repo: SceneRepo, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+        self, scene_repo: SceneRepo, git_runner: ScriptedGitRunner,
     ) -> None:
         repo = scene_repo(STACKED_SCENE)
         m_before = await repo.sha('task/M')
-        shim = tmp_path / 'shim'
-        _fail_git(monkeypatch, shim, 'cherry')
+        git_runner.fail('git', 'cherry')
 
         assert await repo.git_ops.own_delta_upstream('task/M') is None
-        assert (shim / 'matched').exists()
+        assert git_runner.matching('git', 'cherry')
         assert await repo.sha('task/M') == m_before
 
 
@@ -584,11 +563,11 @@ class TestStackReportsPreStackTips:
         )
 
     async def test_member_whose_tip_does_not_resolve_is_ejected_unmoved(
-        self, scene_repo: SceneRepo, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+        self, scene_repo: SceneRepo, git_runner: ScriptedGitRunner,
     ) -> None:
         repo = scene_repo(MEMBERS_SCENE)
         m_before = await repo.sha('task/M')
-        _fail_git(monkeypatch, tmp_path / 'shim', 'rev-parse --verify refs/heads/task/M')
+        git_runner.fail('git', 'rev-parse', '--verify', 'refs/heads/task/M*')
 
         result = await repo.git_ops.stack_train_branches(['P', 'M'])
 
@@ -596,12 +575,10 @@ class TestStackReportsPreStackTips:
         assert await repo.sha('task/M') == m_before
 
     async def test_member_whose_stacked_tip_does_not_resolve_is_ejected_with_its_base(
-        self, scene_repo: SceneRepo, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+        self, scene_repo: SceneRepo, git_runner: ScriptedGitRunner,
     ) -> None:
         repo = scene_repo(MEMBERS_SCENE)
-        _fail_git(
-            monkeypatch, tmp_path / 'shim', 'rev-parse --verify refs/heads/task/M', after=1,
-        )
+        git_runner.fail('git', 'rev-parse', '--verify', 'refs/heads/task/M*', after=1)
 
         result = await repo.git_ops.stack_train_branches(['P', 'M'])
 
@@ -734,12 +711,12 @@ class TestRestorePreStackTip:
         assert await repo.ledger.base_of('task/M') == await repo.sha('task/P')
 
     async def test_a_branch_moved_while_restoring_is_left_where_it_is(
-        self, scene_repo: SceneRepo, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+        self, scene_repo: SceneRepo, git_runner: ScriptedGitRunner,
     ) -> None:
         repo = scene_repo(STACKED_SCENE)
         tip = repo.pre_stack_tip()
         stacked = await repo.sha('task/M')
-        _fail_git(monkeypatch, tmp_path / 'shim', 'update-ref refs/heads/task/M ')
+        git_runner.fail('git', 'update-ref', 'refs/heads/task/M')
 
         restore = await repo.git_ops.restore_pre_stack_tip(tip)
 
@@ -762,12 +739,12 @@ class TestRestorePreStackTip:
         assert await repo.sha('task/M') == stacked
 
     async def test_a_failed_worktree_reset_puts_the_branch_back_on_its_stacked_tip(
-        self, scene_repo: SceneRepo, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+        self, scene_repo: SceneRepo, git_runner: ScriptedGitRunner,
     ) -> None:
         repo = scene_repo(STACKED_SCENE)
         tip = repo.pre_stack_tip()
         stacked = await repo.sha('task/M')
-        _fail_git(monkeypatch, tmp_path / 'shim', 'reset --hard')
+        git_runner.fail('git', 'reset', '--hard')
 
         restore = await repo.git_ops.restore_pre_stack_tip(tip)
 
@@ -933,19 +910,18 @@ class TestRequeueReuseUnstacks:
         assert await warm_repo.ledger.base_of('task/M') == p_tip
 
     async def test_failed_rebind_leaves_the_detached_lane_on_its_old_base(
-        self, scene_repo: SceneRepo, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+        self, scene_repo: SceneRepo, git_runner: ScriptedGitRunner,
     ) -> None:
         warm_repo = scene_repo(WARM_STACKED_SCENE)
         tip_before = await warm_repo.sha('task/M')
         p_tip = await warm_repo.sha('task/P')
         lane = await _release_into_lane(warm_repo, 'M')
         main_sha = await warm_repo.advance_main({'unrelated.txt': 'main moved\n'})
-        shim = tmp_path / 'shim'
-        _fail_git(monkeypatch, shim, 'checkout -B task/M')
+        git_runner.fail('git', 'checkout', '-B', 'task/M')
 
         info = await warm_repo.git_ops.acquire_warm_lane('M', main_sha)
 
-        assert (shim / 'matched').exists()
+        assert git_runner.matching('git', 'checkout', '-B', 'task/M')
         assert isinstance(info, WorktreeInfo)
         assert info.path == lane
         assert await warm_repo.sha('task/M') == tip_before
@@ -965,20 +941,17 @@ class TestRequeueReuseUnstacks:
         await _assert_resumed_on_own_delta(repo)
 
     async def test_registered_cold_worktree_with_an_unreadable_record_stays_on_its_old_base(
-        self, scene_repo: SceneRepo, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+        self, scene_repo: SceneRepo, git_runner: ScriptedGitRunner,
     ) -> None:
         repo = scene_repo(STACKED_SCENE)
         tip_before = await repo.sha('task/M')
         p_tip = await repo.sha('task/P')
         main_sha = await repo.advance_main({'unrelated.txt': 'main moved\n'})
-        fail_git(
-            monkeypatch, tmp_path / 'shim' / 'bin',
-            'for-each-ref*refs/dark-factory/stack-base/*',
-        )
+        git_runner.fail('git', 'for-each-ref', '*', 'refs/dark-factory/stack-base/*')
 
         info = await repo.git_ops.create_worktree('M')
 
-        monkeypatch.undo()
+        git_runner.disarm()
         assert info.path == repo.wt('M')
         assert await repo.sha('task/M') == tip_before
         assert not await repo.git_ops.is_ancestor(main_sha, 'task/M')

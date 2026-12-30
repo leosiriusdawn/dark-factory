@@ -207,11 +207,11 @@ class EventType(StrEnum):
     #                reader treat data['chain_items'] as unconditionally
     #                present and lets the deep-canary predicate count deep
     #                verifies as `chain_items >= 2`.
-    #                SUPERSEDES reliance on `depth` as a depth signal: a
-    #                firing speculation probe (task 2359) relabels `depth`
-    #                into an attribution fact about a stack that was never
-    #                verified (see ProbePlacement's known-limitation note), so
-    #                probe-era `depth` values are excluded from calibration.
+    #                SUPERSEDES reliance on `depth` as a depth signal: rows
+    #                written while the speculation probe ran (task 2359,
+    #                deleted by task 9133) carry a `depth` relabelled to a
+    #                stack that was never verified, so probe-era `depth`
+    #                values are excluded from calibration.
     #                `chain_items` is derived from the tree that actually ran
     #                and carries no such caveat.  PRD OQ#4 (task 3188 ε):
     #                `depth` keeps being emitted alongside `chain_items` for
@@ -331,6 +331,14 @@ class EventType(StrEnum):
     # ReverifyGateDecision.event_data. A fire's verdict is the merge_verify row
     # with the same task_id and merge_sha.
     merge_reverify_gate = 'merge_reverify_gate'
+    # One merge-gate probe that could not measure, written by
+    # orchestrator/src/orchestrator/merge_lane/gate_measurement.py::
+    # GateUnmeasuredReporter.settle. task_id is the task whose merge was gated,
+    # null when there is none; phase='merge'; data {gate: GateId, probe: ProbeId,
+    # reason, rc: int or null for an exception arm, stderr_tail, disposition:
+    # OnUnmeasured (what the gate did instead), window_count: this gate's
+    # unmeasured results in the trailing storm window, this one included}.
+    merge_gate_unmeasured = 'merge_gate_unmeasured'
     # The branch's OWN verify verdict at its tip, before any merge onto main —
     # distinct from merge_verify, the merge worker's verify of the branch
     # merged onto CURRENT main.  task_id-keyed; data is defined by
@@ -492,6 +500,31 @@ class EventType(StrEnum):
     # Payload: {host, kind, reason, sticky, code_sha, identity} where identity
     # is GateIdentityPair.to_wire() or null.
     verify_host_skew = 'verify_host_skew'
+    # Task 11735: the live verify-host roster.  Emitted by
+    # orchestrator/src/orchestrator/merge_lane/host_quarantine.py::HostQuarantine
+    # when a config reload's host plan is applied to the merge lane.  Every
+    # payload carries host.
+    # A host joined the pool (benched in class 'admission' when action is
+    # 'admit'), or a draining host was enabled again.  Payload: {host, action}
+    # with action 'admit' | 'undrain'.
+    verify_host_admitted = 'verify_host_admitted'
+    # A busy host was retired: it takes no new verify and leaves when its
+    # lease is released.  Payload: {host}.
+    verify_host_retiring = 'verify_host_retiring'
+    # A retired host left the merge lane.  Payload: {host, drained_secs,
+    # parked_at_retire, resolved_alarms}: seconds it drained (0 for a host
+    # dropped at once), whether a failed cancel would have parked it, and how
+    # many open bench alarms were resolved on evidence host_retired (null when
+    # the escalation queue could not be read).
+    verify_host_retired = 'verify_host_retired'
+    # A host's live fields changed with no change to its slot state.
+    # Payload: {host, changed_fields}.
+    verify_host_retuned = 'verify_host_retuned'
+    # A bench was requested for a host that is draining or that the lane's
+    # allocator does not manage, so nothing was recorded.  Payload: {host,
+    # membership, reason} with membership 'draining' | 'unmanaged' and the
+    # requested bench's reason.
+    verify_host_bench_ignored = 'verify_host_bench_ignored'
     # A verify wanted a warm lane and built cold (task 11488). Payload: cold_fallback.py::ColdFallback.event_data.
     cold_build_fallback = 'cold_build_fallback'
     # Emitted from enqueue_merge_request's terminal done-callback when a
@@ -535,9 +568,12 @@ class EventType(StrEnum):
     merge_suspended = 'merge_suspended'
     # One review checkpoint that RAN (task 5343); a skipped or capped review
     # emits nothing.  Payload: {review_id, mode, findings_count, tasks_filed,
-    # cost_usd, reviewed_through, landings_covered}, where reviewed_through is
-    # the events-table id of the newest 'done' merge_finalized row the review
-    # covered.  Serializer:
+    # tasks_amended, cost_usd, reviewed_through, landings_covered, conclusive},
+    # where reviewed_through is the events-table id of the newest 'done'
+    # merge_finalized row the review covered.  conclusive is false when the
+    # reviewer reported no findings (task 15585): the run used up its trigger,
+    # but its landings stay unreviewed.  Rows without the key count as
+    # conclusive.  Serializer:
     # orchestrator/src/orchestrator/review_cadence.py::ReviewRun.event_data;
     # reader: orchestrator/src/orchestrator/review_cadence.py::read_review_backlog.
     review_checkpoint_run = 'review_checkpoint_run'
@@ -1660,6 +1696,40 @@ class EventType(StrEnum):
     # {reason: 'resolved' | 'branch_gone' | 'window_elapsed', tip: sha,
     # main: sha}, the tip and main of the verdict lifted.
     early_start_main_conflict_lifted = 'early_start_main_conflict_lifted'
+
+    # Follow-up riders (plans/followup-riders-prd.md §4.5). Producer:
+    # orchestrator/src/orchestrator/workflow.py::TaskWorkflow._offer_riders and its pass,
+    # phase 'plan', at a pipeline host's plan boundary.
+    # rider_offered — one held task offered to the host and recorded on its
+    # rider_ledger.  Payload: {host: int, rider: int, rank: int (1-based),
+    # relation: 'sibling' | 'child' | 'none', mode: 'observe' | 'shadow' | 'offer'}.
+    rider_offered = 'rider_offered'
+    # rider_offers_skipped — the offer step failed for this host, which recorded
+    # no offers; reason names the failed step (pool read, selection, ledger
+    # write). A host that simply had no fitting rider, or that may not host,
+    # emits nothing, so these rows are not the count of hosts offered nothing.
+    # Payload: {host: int, reason, error: str}; reason is an
+    # orchestrator/src/orchestrator/riders.py::SkipReason value.
+    rider_offers_skipped = 'rider_offers_skipped'
+    # rider_pass — one architect pass answered a host's offers. mode is the mode
+    # the pass ran in, so a shadow host outside the sample emits none.  Payload:
+    # {mode: 'shadow' | 'offer', host: int, offers: int, accepted: int,
+    # declined: int, cost_usd: float, duration_ms: int, turns: int}; the counts
+    # are the final verdicts, and the last three are 0 when the run raised.
+    rider_pass = 'rider_pass'
+    # rider_pass_failed — the pass was discarded and the host's plan stands as
+    # it was; every offer of it is declined pass_invalid.  Payload:
+    # {host: int, reason}; reason is an
+    # orchestrator/src/orchestrator/plan_riders.py::RiderPassFault value.
+    rider_pass_failed = 'rider_pass_failed'
+    # rider_verdict — the one final answer to one offer of a pass.  Payload:
+    # {mode, host: int, rider: int, verdict: 'accept' | 'decline', reason: ''
+    # on an accept else a shared/src/shared/rider_ledger.py::RiderDecline value,
+    # authority: 'architect' | 'harness'}.
+    rider_verdict = 'rider_verdict'
+    # rider_carried — the store made the host carry an accepted rider (offer
+    # mode only).  Payload: {host: int, rider: int}.
+    rider_carried = 'rider_carried'
 
 
 IDEMPOTENT_EVENT_TYPES: frozenset[EventType] = frozenset({

@@ -44,7 +44,7 @@ import json
 import logging
 import re
 import sys
-from collections.abc import Awaitable, Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from datetime import UTC, datetime
 from enum import StrEnum
 from pathlib import Path
@@ -79,6 +79,7 @@ from orchestrator import (
     grant_edits,
     plan_decisions,
     plan_descope,
+    plan_riders,
     premise_correction,
     quarantine_provenance,
 )
@@ -259,6 +260,8 @@ _ADD_REUSE_ITEM_TARGETS: Mapping[str, str] = MappingProxyType(
 # re-point a recorded drop at a different file, turning an honest-drop record
 # into a false one.
 _DROP_PLAN_FILE_TARGETS: Mapping[str, str] = MappingProxyType({'reason': 'reason'})
+# ``rider_id`` is an id and ``reason`` a closed vocabulary, so only ``note`` is prose.
+_DECLINE_RIDER_TARGETS: Mapping[str, str] = MappingProxyType({'note': 'note'})
 
 #: The OTHER tools that write a given field, per row of the table below. Each
 #: entry is machine-checked to name a real plan-tools entry point that is
@@ -302,6 +305,7 @@ _DROP_PLAN_FILE_TARGETS: Mapping[str, str] = MappingProxyType({'reason': 'reason
 _DESCRIPTION_ALSO: tuple[str, ...] = ('replace_plan_step', 'mark_step_committed')
 _DESIGN_DECISION_ALSO: tuple[str, ...] = ('supersede_design_decision',)
 _UPDATE_METADATA_ALSO: tuple[str, ...] = ('update_plan_metadata',)
+_RIDER_NOTE_ALSO: tuple[str, ...] = ('accept_rider',)
 
 #: THE declared enumeration of the repairable surface. Adding a prose field to
 #: the plan schema means ADDING A ROW HERE — nothing infers the surface.
@@ -374,6 +378,9 @@ def _build_repairable_plan_fields() -> tuple[PlanField, ...]:
         _plan_field('reuse', 'where', _add_reuse_item, _ADD_REUSE_ITEM_TARGETS),
         _plan_field('reuse', 'how', _add_reuse_item, _ADD_REUSE_ITEM_TARGETS),
         _plan_field('dropped_files', 'reason', _drop_plan_file, _DROP_PLAN_FILE_TARGETS),
+        _plan_field(
+            plan_riders.RIDERS_KEY, 'note', _decline_rider, _DECLINE_RIDER_TARGETS, _RIDER_NOTE_ALSO,
+        ),
     )
 
 
@@ -517,7 +524,9 @@ def _create_plan(
     # back-pointer (`quarantine_provenance.QUARANTINED_FROM_KEY`), which the
     # orchestrator writes and which carries no agent prose, the growth
     # record (`branch_growth.BRANCH_GROWTH_KEY`), orchestrator-written
-    # integers with no agent prose, and the
+    # integers with no agent prose, the rider records
+    # (`plan_riders.RIDER_PLAN_KEYS`), whose one prose field passed the inbound
+    # guard on `decline_rider`, and the
     # `dropped_files` records the new files list does not re-declare (task
     # 13175), whose reasons already passed the inbound guard on
     # `drop_plan_file` / `close_grant_step_unchanged` and which the next
@@ -567,6 +576,7 @@ def _create_plan(
         # dropped; a wholesale overwrite must not erase it.
         if isinstance(existing, dict):
             carried.update(plan_descope.descope_record_of(existing))
+            carried.update(plan_riders.rider_record_of(existing))
             carried.update(quarantine_provenance.quarantined_from_of(existing))
             carried.update(branch_growth.branch_growth_of(existing))
             if drops := drops_not_redeclared(existing.get('dropped_files'), set(files)):
@@ -597,6 +607,19 @@ def _annotate_entry_paths(
     return host_config_paths.annotate(response, host_config_paths.step_findings(entries))
 
 
+def _rider_refusal(exc: plan_riders.RiderVerdictRefused) -> dict[str, Any]:
+    return {'status': 'error', 'code': exc.code.value, 'message': str(exc)}
+
+
+def _rider_tag(plan: Mapping[str, Any], rider_id: str) -> dict[str, int]:
+    """The key that marks a step as done for the rider *rider_id* names; none for the host's own step."""
+    if not rider_id:
+        return {}
+    rider = plan_riders.parse_rider_id(rider_id)
+    plan_riders.require_taggable(plan, rider)
+    return {plan_riders.STEP_RIDER_KEY: rider}
+
+
 @_plan_mutation
 def _add_plan_step(
     artifacts: TaskArtifacts,
@@ -604,6 +627,7 @@ def _add_plan_step(
     step_type: str,
     description: str,
     reproduces: list[str] | None = None,
+    rider_id: str = '',
     *,
     added_at_clock: Clock = utc_now,
 ) -> dict[str, Any]:
@@ -628,6 +652,11 @@ def _add_plan_step(
             markup_facts,
         )
 
+    try:
+        rider_tag = _rider_tag(plan, rider_id)
+    except plan_riders.RiderVerdictRefused as exc:
+        return _with_markup_repairs(_rider_refusal(exc), markup_facts)
+
     step = {
         'id': step_id,
         'type': step_type,
@@ -635,8 +664,9 @@ def _add_plan_step(
         'status': StepStatus.PENDING.value,
         'commit': None,
         **_defect_step_fields(reproduces, added_at_clock),
+        **rider_tag,
     }
-    plan.setdefault('steps', []).append(step)
+    plan['steps'] = plan_riders.with_step_placed(plan.get('steps') or [], step)
     artifacts.write_plan_model(_step_set_edit(plan), mutex_held=True)
     return _with_markup_repairs(
         _annotate_entry_paths(
@@ -891,6 +921,55 @@ def _drop_file_from(
     plan['files'] = [f for f in current if f != path]
     plan.setdefault('dropped_files', []).append({'path': path, 'reason': reason, **provenance})
     return None
+
+
+@_plan_mutation
+def _accept_rider(artifacts: TaskArtifacts, rider_id: str, step_ids: str) -> dict[str, Any]:
+    plan, markup_facts = _read_plan_repaired(artifacts)
+    if not plan:
+        return {'status': 'error', 'message': 'No plan exists.'}
+
+    try:
+        rider = plan_riders.parse_rider_id(rider_id)
+        accepted = plan_riders.accept_offer(
+            plan, rider, [step_id.strip() for step_id in step_ids.split(',') if step_id.strip()],
+        )
+    except plan_riders.RiderVerdictRefused as exc:
+        return _with_markup_repairs(_rider_refusal(exc), markup_facts)
+
+    _forget_redeclared_drops(accepted)
+    artifacts.write_plan_model(_body_edit(accepted), mutex_held=True)
+    verdict = plan_riders.rider_verdicts(accepted)[-1]
+    return _with_markup_repairs(
+        {'status': 'ok', 'rider_id': rider, 'verdict': 'accept', 'added_files': list(verdict.added_files)},
+        markup_facts,
+    )
+
+
+@_plan_mutation
+def _decline_rider(artifacts: TaskArtifacts, rider_id: str, reason: str, note: str) -> dict[str, Any]:
+    plan, markup_facts = _read_plan_repaired(artifacts)
+    if not plan:
+        return {'status': 'error', 'message': 'No plan exists.'}
+
+    try:
+        rider = plan_riders.parse_rider_id(rider_id)
+        declined = plan_riders.decline_offer(plan, rider, reason, note)
+    except plan_riders.RiderVerdictRefused as exc:
+        return _with_markup_repairs(_rider_refusal(exc), markup_facts)
+    except plan_riders.InvalidRiderRecord as exc:
+        return _with_markup_repairs(
+            {
+                'status': 'error', 'message': str(exc), 'field': exc.field,
+                'allowed_reasons': list(plan_riders.ARCHITECT_DECLINE_REASONS),
+            },
+            markup_facts,
+        )
+
+    artifacts.write_plan_model(_body_edit(declined), mutex_held=True)
+    return _with_markup_repairs(
+        {'status': 'ok', 'rider_id': rider, 'verdict': 'decline', 'reason': reason}, markup_facts,
+    )
 
 
 @_plan_mutation
@@ -1818,11 +1897,11 @@ def journal_then_stamp(
 _REASONS_PLACEHOLDER = '{reasons}'
 
 
-def _describing_reasons(reasons: type[StrEnum]) -> Callable[[Callable[_P, _R]], Callable[_P, _R]]:
-    """Render *reasons*' values into the tool docstring's ``{reasons}`` placeholder, so the description is the enum."""
+def _describing_reasons(reasons: Iterable[str]) -> Callable[[Callable[_P, _R]], Callable[_P, _R]]:
+    """Render *reasons*, a StrEnum or its values, into the tool docstring's ``{reasons}`` placeholder, so the description is the enum."""
 
     def render(fn: Callable[_P, _R]) -> Callable[_P, _R]:
-        listed = ', '.join(member.value for member in reasons)
+        listed = ', '.join(reasons)
         fn.__doc__ = (fn.__doc__ or '').replace(_REASONS_PLACEHOLDER, listed)
         return fn
 
@@ -1960,8 +2039,9 @@ def _server_with_every_tool(
         step_type: str,
         description: str,
         reproduces: list[str] | None = None,
+        rider_id: str = '',
     ) -> dict[str, Any]:
-        """Add a TDD step to the plan. Steps execute in the order added.
+        """Add a TDD step to the plan. Steps execute in the order added, rider steps last.
 
         The response may carry ``foreign_task_meta``, naming
         paths in the description that no lane of this task can write. It
@@ -1977,9 +2057,11 @@ def _server_with_every_tool(
                 suite-state forecasts such as exact counts, error types or
                 "must stay green".
             reproduces: The refs of declared defects this test step reproduces.
+            rider_id: The id of the offered rider this step is done for. Leave
+                it empty for the task's own steps.
         """
         return _add_plan_step(
-            artifacts, step_id, step_type, description, reproduces, added_at_clock=added_at_clock,
+            artifacts, step_id, step_type, description, reproduces, rider_id, added_at_clock=added_at_clock,
         )
 
     @tool
@@ -2254,6 +2336,39 @@ def _server_with_every_tool(
         # Flat str parameters DELIBERATELY, as drop_plan_file: only flat
         # strings get MarkupGuardMiddleware's inbound coverage.
         return _record_descoped_step(artifacts, step_id, commit, disposition, authority, note)
+
+    @tool
+    @accepts_markup_override
+    def accept_rider(rider_id: str, step_ids: str) -> dict[str, Any]:
+        """Accept an offered rider: this plan also does that follow-up task's work.
+
+        Add the rider's steps first, each with ``add_plan_step`` and its
+        ``rider_id``. The rider's files join the plan's ``files``. Answering
+        the same rider again replaces the earlier answer. A refusal changes
+        nothing and carries a ``code``: ``not_offered``, ``unknown_step``,
+        ``step_claimed``, ``outside_plan_keys`` or ``items_cap``.
+
+        Args:
+            rider_id: The offered task's id.
+            step_ids: The ids of the steps added for it, comma-separated.
+        """
+        # Flat str parameters DELIBERATELY, as record_descoped_step.
+        return _accept_rider(artifacts, rider_id, step_ids)
+
+    @tool
+    @accepts_markup_override
+    @_describing_reasons(plan_riders.ARCHITECT_DECLINE_REASONS)
+    def decline_rider(rider_id: str, reason: str, note: str) -> dict[str, Any]:
+        """Decline an offered rider: this plan does not do that follow-up task's work.
+
+        Answering the same rider again replaces the earlier answer.
+
+        Args:
+            rider_id: The offered task's id.
+            reason: One of {reasons}.
+            note: One line saying why.
+        """
+        return _decline_rider(artifacts, rider_id, reason, note)
 
     @tool
     @accepts_markup_override

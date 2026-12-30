@@ -242,7 +242,7 @@ the outcome for none.
 
 **The create path is closed.** `MemoryService.add_memory` and
 `MemoryService.add_system_record` both call
-`fused-memory/src/fused_memory/reconciliation/flag_record_contract.py::enforce_flag_record_write_contract`,
+`fused-memory/src/fused_memory/recon_state/flag_record_contract.py::enforce_flag_record_write_contract`,
 which refuses `source='stage1_flag_marker'` with any other non-`None` `kind`
 for every agent, not only `recon-stage-*`. The only residual writer is
 `update_memory`'s metadata patch, which that module's docstring places outside

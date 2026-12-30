@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import json
 import logging
 import time
@@ -32,32 +31,30 @@ from orchestrator.config import OrchestratorConfig
 from orchestrator.event_store import EventType
 from orchestrator.l0_promotion import promote_l0_to_l1
 from orchestrator.mcp_lifecycle import ESCALATION_IDENTITY_ENV
-from orchestrator.relocated_venv import retire_relocated_venvs
 from orchestrator.review_cadence import ReviewBacklog, ReviewMode, ReviewRun, read_review_backlog
 from orchestrator.review_merge_window import (
     MergeWindow,
     read_merge_window,
     render_review_scope,
 )
-from orchestrator.review_pre_test import (
-    PreTestCommandResult,
-    render_pre_test_section,
-    run_pre_test_commands,
+from orchestrator.review_phase1 import Phase1Result, Phase1Runner, render_phase1
+from orchestrator.review_phase1_escalation import (
+    REVIEW_CHECKPOINT_ROLE,
+    UnheardPhase1,
+    file_unheard_phase1,
 )
-from orchestrator.review_working_tree import (
-    Phase1WorkingTree,
-    attribute_phase1,
-    qualified_phase1_summary,
-    read_working_tree_state,
-    render_working_tree_section,
+from orchestrator.reviewer_failure import (
+    ReviewerFailure,
+    classify_reviewer_exception,
+    classify_reviewer_result,
 )
 from orchestrator.routing import RoleDefaults
 from orchestrator.routing_dispatch import resolve_and_record_route
-from orchestrator.verify import VerifyResult, run_full_verification
 from orchestrator.workflow_types import classify_failure
 
 if TYPE_CHECKING:
     from escalation.queue import EscalationQueue
+    from shared.cli_result import AgentResult
     from shared.cost_store import CostStore
     from shared.usage_gate import UsageGate
 
@@ -148,7 +145,7 @@ violations are always bugs. Pay special attention to `stability_concerns`.
 class ReviewReport:
     review_id: str
     mode: str  # a ReviewMode value; typed str while orchestrator/tests/_review_reports.py passes a plain string
-    phase1: VerifyResult
+    phase1: Phase1Result
     outcome: ReviewOutcome
     briefing_missing: bool
     findings_count: int = 0
@@ -157,14 +154,30 @@ class ReviewReport:
     escalated_findings: int = 0
     cost_usd: float = 0.0
     duration_ms: int = 0
-    parse_failed: bool = False
-    phase1_working_tree: Phase1WorkingTree | None = None
-    pre_test: tuple[PreTestCommandResult, ...] = ()
+    reviewer_failure: ReviewerFailure | None = None
+    """Why the reviewer reported no findings list; None when it reported one."""
+    reviewer_session_id: str = ''
     scope: MergeWindow | None = None
 
     @property
     def ran(self) -> bool:
         return self.outcome is ReviewOutcome.RAN
+
+    @property
+    def has_verdict(self) -> bool:
+        return self.ran and self.reviewer_failure is None
+
+    @property
+    def unheard_phase1(self) -> UnheardPhase1 | None:
+        """Phase 1's result when it is red and the reviewer reported nothing about it, else None."""
+        if self.phase1.verify.passed or self.reviewer_failure is None:
+            return None
+        return UnheardPhase1(
+            review_id=self.review_id,
+            phase1=self.phase1,
+            reviewer_failure=self.reviewer_failure,
+            reviewer_session_id=self.reviewer_session_id,
+        )
 
 
 @contextmanager
@@ -180,6 +193,32 @@ def _ran_anyway(review_id: str, step: str) -> Iterator[None]:
         logger.error('Review [%s]: %s failed; the review still counts as run', review_id, step, exc_info=True)
 
 
+def _reported_findings(result: AgentResult) -> list[dict] | None:
+    """The findings the reviewer reported, or None when its output holds no findings list."""
+    reported = result.structured_output or _last_verdict_object(result.output)
+    findings = reported.get('findings') if isinstance(reported, dict) else None
+    if isinstance(findings, list) and all(isinstance(finding, dict) for finding in findings):
+        return findings
+    return None
+
+
+def _last_verdict_object(text: str) -> dict | None:
+    """The last JSON object in *text* with a ``findings`` key of its own; objects nested in another are not candidates."""
+    decoder = json.JSONDecoder()
+    verdict = None
+    start = text.find('{')
+    while start != -1:
+        try:
+            candidate, end = decoder.raw_decode(text, start)
+        except json.JSONDecodeError:
+            end = start + 1
+        else:
+            if 'findings' in candidate:
+                verdict = candidate
+        start = text.find('{', end)
+    return verdict
+
+
 def _triaged_task_ids(findings: Sequence[dict], triage: Triage) -> list[str]:
     return [f['task_id'] for f in findings if f.get('triage') == triage and f.get('task_id')]
 
@@ -187,7 +226,9 @@ def _triaged_task_ids(findings: Sequence[dict], triage: Triage) -> list[str]:
 MAX_FILINGS_PER_REVIEW = 3
 """The deep reviewer's filing cap per review: a prompt instruction, measured after the fact by tasks_filed."""
 
-_NOTHING_LANDED = ReviewBacklog(unreviewed=(), landings_since_full=0, last_full_at=None, reviewed_through=0)
+_NOTHING_LANDED = ReviewBacklog(
+    unreviewed=(), landings_since_run=0, landings_since_full=0, last_full_at=None, reviewed_through=0,
+)
 
 
 class ReviewCheckpoint:
@@ -206,22 +247,24 @@ class ReviewCheckpoint:
         mcp: McpLifecycle,
         usage_gate: UsageGate | None,
         *,
+        phase1: Phase1Runner,
         clock: Callable[[], float] = time.monotonic,
         agent_cgroups: AgentCgroups | None = None,
     ):
         self.config = config
         self.mcp = mcp
         self.usage_gate = usage_gate
+        self._phase1 = phase1
         self._clock = clock
         # Places the deep reviewer's spawn in its own cgroup; an unprepared one places none.
         self.agent_cgroups = AgentCgroups(config) if agent_cgroups is None else agent_cgroups
         self.cost_store: CostStore | None = None
         self.escalation_queue: EscalationQueue | None = None
         self.run_id: str = ''
-        # Wired post-construction in the harness (like cost_store/run_id) so the
-        # (config, mcp, usage_gate) constructor stays unchanged (task η). The
+        # Wired post-construction in the harness (like cost_store/run_id). The
         # review cadence is read from it, each review that ran is recorded to
-        # it, and _run_review emits a routing_decision event to it.
+        # it, and _run_review emits a routing_decision event to it and hands it
+        # to Phase 1.
         self.event_store: EventStore | None = None
 
         self._review_in_flight = False
@@ -270,7 +313,27 @@ class ReviewCheckpoint:
             report = await self._run_review(mode, merges)
             if report.ran:
                 self._record_run(mode, backlog, report)
+            if report.unheard_phase1 is not None:
+                await self._escalate_unheard_phase1(report.unheard_phase1)
         return report
+
+    async def _escalate_unheard_phase1(self, unheard: UnheardPhase1) -> None:
+        """Escalate a red Phase 1 no verdict carries; a failure to file it is logged, never raised."""
+        try:
+            if self.escalation_queue is None:
+                raise RuntimeError('no escalation queue is wired')
+            outcome = await file_unheard_phase1(self.escalation_queue, unheard)
+        except Exception:
+            logger.error(
+                'Review [%s]: Phase 1 is red at %s, no verdict reports it and it could not be escalated; '
+                'its logs: %s',
+                unheard.review_id, unheard.phase1.commit, unheard.phase1.log_dir, exc_info=True,
+            )
+            return
+        logger.warning(
+            'Review [%s]: Phase 1 is red at %s and no verdict reports it: escalation %r',
+            unheard.review_id, unheard.phase1.commit, outcome,
+        )
 
     def _record_run(self, mode: ReviewMode, backlog: ReviewBacklog, report: ReviewReport) -> None:
         run = ReviewRun(
@@ -284,6 +347,7 @@ class ReviewCheckpoint:
             landings_covered=(
                 len(backlog.unreviewed) if mode is ReviewMode.FOCUSED else backlog.landings_since_full
             ),
+            conclusive=report.has_verdict,
             finished_at=datetime.now(UTC),
         )
         self._runs.append(run)
@@ -333,24 +397,38 @@ class ReviewCheckpoint:
             'all' if scope is None else f'{scope.base[:12]}..{scope.tip[:12]}',
         )
 
-        pre_test = await run_pre_test_commands(
-            self.config.review.pre_test_commands,
-            cwd=self.config.project_root,
-            timeout_secs=self.config.review.pre_test_timeout_secs,
-            env=self.config.verify_env,
+        logger.info('Review [%s]: Phase 1 — running full verification', review_id)
+        phase1 = await self._phase1(None if scope is None else scope.tip, self.event_store)
+        logger.info(
+            'Review [%s]: Phase 1 complete at %s — %s',
+            review_id, phase1.commit, phase1.verify.summary,
         )
+        try:
+            return await self._review_after_phase1(
+                review_id=review_id, mode=mode, scope=scope, phase1=phase1, start=start,
+            )
+        except Exception as e:
+            if not phase1.verify.passed:
+                await self._escalate_unheard_phase1(UnheardPhase1(
+                    review_id=review_id,
+                    phase1=phase1,
+                    reviewer_failure=classify_reviewer_exception(e),
+                    reviewer_session_id='',
+                ))
+            raise
 
-        phase1, working_tree = await self._run_phase1(review_id)
+    async def _review_after_phase1(
+        self, *, review_id: str, mode: str, scope: MergeWindow | None, phase1: Phase1Result, start: float,
+    ) -> ReviewReport:
+        """Run the deep reviewer on *phase1*'s result and report what it found.
 
+        ``start`` is the clock reading at the start of the whole review, which the report's duration counts from.
+        """
         briefing_content = self._load_briefing()
         briefing_missing = briefing_content is None
 
         # Phase 2+3: architectural coherence + triage (Opus agent)
-        prompt = self._build_prompt(
-            phase1, scope, briefing_content, review_id,
-            working_tree=working_tree,
-            pre_test=pre_test,
-        )
+        prompt = self._build_prompt(phase1, scope, briefing_content, review_id)
 
         # Build MCP config for fused-memory + escalation access
         escalation_url = None
@@ -437,8 +515,7 @@ class ReviewCheckpoint:
                 escalated_findings=0,
                 cost_usd=0.0,
                 duration_ms=int((self._clock() - start) * 1000),
-                phase1_working_tree=working_tree,
-                pre_test=pre_test,
+                reviewer_failure=classify_reviewer_exception(e),
                 scope=scope,
             )
         completed_at = datetime.now(UTC).isoformat()
@@ -482,29 +559,19 @@ class ReviewCheckpoint:
             except Exception:
                 logger.warning('Failed to save review invocation cost', exc_info=True)
 
-        # Parse agent output for task creation info
-        tasks_created: list[str] = []
-        tasks_amended: list[str] = []
-        findings_count = 0
-        escalated = 0
-        parse_failed = False
-
-        parsed = result.structured_output or self._try_parse_json(result.output)
-
-        if parsed:
-            findings = parsed.get('findings', [])
-            findings_count = len(findings)
-            tasks_created = _triaged_task_ids(findings, Triage.CREATE_TASK)
-            tasks_amended = _triaged_task_ids(findings, Triage.AMEND_TASK)
-            escalated = sum(
-                1 for f in findings if f.get('triage') == Triage.ESCALATE
-            )
-        else:
-            parse_failed = True
+        reported = _reported_findings(result)
+        reviewer_failure = None
+        if reported is None:
+            reviewer_failure = classify_reviewer_result(result)
             logger.warning(
-                'Review [%s]: reviewer produced unparseable output (success=%s): %s',
-                review_id, result.success, (result.output or '')[:200],
+                'Review [%s]: the reviewer reported no findings list — %s; output: %s',
+                review_id, reviewer_failure.describe(), result.output[:200],
             )
+        findings = reported or []
+        findings_count = len(findings)
+        tasks_created = _triaged_task_ids(findings, Triage.CREATE_TASK)
+        tasks_amended = _triaged_task_ids(findings, Triage.AMEND_TASK)
+        escalated = sum(1 for f in findings if f.get('triage') == Triage.ESCALATE)
 
         # Promote any L0 escalations the reviewer filed to L1.  The reviewer
         # runs outside a task workflow, so no steward reads what it files
@@ -524,9 +591,8 @@ class ReviewCheckpoint:
             escalated_findings=escalated,
             cost_usd=result.cost_usd,
             duration_ms=elapsed_ms,
-            parse_failed=parse_failed,
-            phase1_working_tree=working_tree,
-            pre_test=pre_test,
+            reviewer_failure=reviewer_failure,
+            reviewer_session_id=result.session_id,
             scope=scope,
         )
 
@@ -541,31 +607,6 @@ class ReviewCheckpoint:
         )
 
         return report
-
-    async def _run_phase1(
-        self, review_id: str,
-    ) -> tuple[VerifyResult, Phase1WorkingTree | None]:
-        """Mechanical verification, plus the working-tree state it measured."""
-        logger.info('Review [%s]: Phase 1 — running full verification', review_id)
-        await asyncio.to_thread(
-            retire_relocated_venvs,
-            self.config.project_root, tuple(self.config.module_configs_or_empty),
-        )
-        state = await read_working_tree_state(self.config.project_root)
-        # A periodic project-wide review of the main checkout, not a task's verify: it queues as background.
-        phase1 = await run_full_verification(
-            self.config.project_root, self.config, role='background', event_store=self.event_store,
-        )
-        working_tree = None if state is None else await asyncio.to_thread(
-            attribute_phase1, phase1, state,
-            root=self.config.project_root,
-            run_dirs=tuple(self.config.module_configs_or_empty),
-        )
-        logger.info(
-            'Review [%s]: Phase 1 complete — %s',
-            review_id, qualified_phase1_summary(phase1, working_tree),
-        )
-        return phase1, working_tree
 
     async def _promote_reviewer_escalations(self, review_id: str) -> int:
         """Promote pending L0 escalations from this review run to level 1.
@@ -589,11 +630,11 @@ class ReviewCheckpoint:
         for esc in pending:
             await promote_l0_to_l1(
                 self.escalation_queue, esc,
-                agent_role='review-checkpoint',
+                agent_role=REVIEW_CHECKPOINT_ROLE,
                 why='review checkpoint has no steward',
                 detail_suffix='',
                 filing_claimant_run_id=None,
-                resolved_by='review-checkpoint',
+                resolved_by=REVIEW_CHECKPOINT_ROLE,
                 worktree=esc.worktree,
             )
             promoted += 1
@@ -625,13 +666,10 @@ class ReviewCheckpoint:
 
     def _build_prompt(
         self,
-        phase1: VerifyResult,
+        phase1: Phase1Result,
         scope: MergeWindow | None,
         briefing_content: str | None,
         review_id: str,
-        *,
-        working_tree: Phase1WorkingTree | None = None,
-        pre_test: Sequence[PreTestCommandResult] = (),
     ) -> str:
         """Assemble the user prompt for the deep review agent."""
         project_root = str(self.config.project_root)
@@ -654,40 +692,7 @@ class ReviewCheckpoint:
         )
 
         scope_block = render_review_scope(scope)
-
-        phase1_block = f"""\
-## Phase 1 Results (Mechanical Verification)
-
-These tests/lint/typecheck results were run automatically. Use them as input —
-do NOT re-run these checks yourself.
-
-**Status:** {'PASSED' if phase1.passed else 'FAILED'}
-**Summary:** {qualified_phase1_summary(phase1, working_tree)}
-"""
-        phase1_block += render_working_tree_section(phase1, working_tree)
-        phase1_block += render_pre_test_section(pre_test)
-        if not phase1.passed:
-            if phase1.test_output:
-                phase1_block += f"""
-### Test Output (last 3000 chars)
-```
-{phase1.test_output[-3000:]}
-```
-"""
-            if phase1.lint_output:
-                phase1_block += f"""
-### Lint Output (last 2000 chars)
-```
-{phase1.lint_output[-2000:]}
-```
-"""
-            if phase1.type_output:
-                phase1_block += f"""
-### Type Check Output (last 2000 chars)
-```
-{phase1.type_output[-2000:]}
-```
-"""
+        phase1_block = render_phase1(phase1, checkout=self.config.project_root)
 
         return f"""\
 ## Agent Identity
@@ -758,12 +763,16 @@ do NOT re-run these checks yourself.
             'outcome': report.outcome.value,
             'briefing_missing': report.briefing_missing,
             'scope': report.scope.to_dict() if report.scope is not None else None,
-            'phase1_passed': report.phase1.passed,
-            'phase1_summary': qualified_phase1_summary(
-                report.phase1, report.phase1_working_tree,
-            ),
+            'phase1_commit': report.phase1.commit,
+            'phase1_provisioned': report.phase1.provisioned,
+            'phase1_passed': report.phase1.verify.passed,
+            'phase1_summary': report.phase1.verify.summary,
             'findings_count': report.findings_count,
-            'parse_failed': report.parse_failed,
+            'parse_failed': report.reviewer_failure is not None,
+            'reviewer_failure': (
+                None if report.reviewer_failure is None else report.reviewer_failure.to_record()
+            ),
+            'reviewer_session_id': report.reviewer_session_id,
             'tasks_created': report.tasks_created,
             'tasks_amended': report.tasks_amended,
             'escalated_findings': report.escalated_findings,
@@ -771,32 +780,15 @@ do NOT re-run these checks yourself.
             'duration_ms': report.duration_ms,
             'agent_output': agent_output[:10000],  # truncate for storage
         }
-        if report.phase1_working_tree is not None:
-            data['phase1_working_tree'] = report.phase1_working_tree.to_dict()
-        if report.pre_test:
-            data['pre_test_commands'] = [asdict(r) for r in report.pre_test]
+        if report.phase1.pre_test:
+            data['pre_test_commands'] = [asdict(r) for r in report.phase1.pre_test]
+        if report.phase1.killed_legs:
+            data['phase1_killed_legs'] = [leg.to_dict() for leg in report.phase1.killed_legs]
+        if report.phase1.log_dir is not None:
+            data['phase1_log_dir'] = str(report.phase1.log_dir)
+        if not report.phase1.verify.passed:
+            data['phase1_failure_report'] = report.phase1.verify.failure_report()
 
         path = reports_dir / f'review-{report.review_id}.json'
         path.write_text(json.dumps(data, indent=2))
         logger.info('Review report saved: %s', path)
-
-    @staticmethod
-    def _try_parse_json(text: str) -> dict | None:
-        """Try to extract a JSON object from agent output."""
-        # Look for the last JSON block in the output
-        last_brace = text.rfind('}')
-        if last_brace == -1:
-            return None
-        # Walk backwards to find the matching opening brace
-        depth = 0
-        for i in range(last_brace, -1, -1):
-            if text[i] == '}':
-                depth += 1
-            elif text[i] == '{':
-                depth -= 1
-                if depth == 0:
-                    try:
-                        return json.loads(text[i:last_brace + 1])
-                    except json.JSONDecodeError:
-                        return None
-        return None

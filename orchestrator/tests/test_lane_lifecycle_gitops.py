@@ -18,6 +18,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import pytest
+from _git import run as _run
 from _git_fixtures import seed_repo
 from _review_loop_harness import review_loop_workflow
 from _review_payloads import blocking_review
@@ -30,7 +31,6 @@ from orchestrator.git_ops import (
     PROTECTED_PREFIXES,
     GitOps,
     WorktreeInfo,
-    _run,
 )
 from orchestrator.lane_lifecycle import (
     LANE_STATE_DIRNAME,

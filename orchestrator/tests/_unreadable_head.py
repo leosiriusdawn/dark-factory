@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from orchestrator.git_ops import _run
+from _git import run as _run
 
 
 async def make_head_unreadable(worktree: Path) -> None:

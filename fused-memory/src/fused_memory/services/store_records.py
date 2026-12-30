@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import logging
-from collections.abc import Mapping, Sequence
+from collections.abc import Sequence
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 
@@ -17,18 +17,6 @@ if TYPE_CHECKING:
     from fused_memory.backends.mem0_client import Mem0Backend
 
 logger = logging.getLogger(__name__)
-
-
-def metadata_row_text(row: Mapping[str, Any]) -> str:
-    """The text of one ``get_memories_by_metadata`` row, or ``''``.
-
-    That row is ``{'id', 'created_at', 'metadata'}``
-    (``backends/mem0_client.py::Mem0Backend._normalise_point``) with no
-    top-level text key: the text lives only inside the ``metadata`` payload,
-    read by ``utils/mem0_content_keys.py::mem0_payload_text``.
-    """
-    payload = row.get('metadata')
-    return mem0_payload_text(payload) if isinstance(payload, dict) else ''
 
 
 def serialize_temporal(

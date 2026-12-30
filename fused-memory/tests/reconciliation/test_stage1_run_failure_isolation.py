@@ -19,11 +19,11 @@ import pytest
 from escalation.queue import EscalationQueue
 
 from fused_memory.models.reconciliation import StageId, StageReport
+from fused_memory.recon_state.task_filter import FilteredTaskTree
 from fused_memory.reconciliation.consolidation_auto_executor import (
     auto_consolidation_initial_stats,
 )
 from fused_memory.reconciliation.stages.memory_consolidator import MemoryConsolidator
-from fused_memory.reconciliation.task_filter import FilteredTaskTree
 from reconciliation.consolidator_fixtures import make_consolidator
 from reconciliation.stage_builders import finish_stage
 

@@ -78,11 +78,9 @@ tasks:
       4 scenario classes + widened internal wait_for bounds
     verdict: PASS
     delivered_check:
-      kind: grep
-      pattern: mark.timeout
-      paths:
-      - orchestrator/tests/test_coalesce_integration_gate.py
-      expect: present
+      kind: manual
+      reason: delivered, then retired; task 13389 removed coalescing and with it
+        the test file this check grepped
   - name: window-close-budgets-load-scaled
     binding: capability→substrate (wired) — reuses _load_scaled_grace for the fixed
       5/11/15s budgets

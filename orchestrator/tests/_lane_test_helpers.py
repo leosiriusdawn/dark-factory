@@ -11,11 +11,12 @@ from __future__ import annotations
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
+from _git import run as _run
 from _git_fixtures import seed_repo
 from _seed_script_stubs import seed_default_warm_base
 
 from orchestrator.config import GitConfig, OrchestratorConfig
-from orchestrator.git_ops import GitOps, WorktreeInfo, _run
+from orchestrator.git_ops import GitOps, WorktreeInfo
 from orchestrator.harness import Harness
 
 

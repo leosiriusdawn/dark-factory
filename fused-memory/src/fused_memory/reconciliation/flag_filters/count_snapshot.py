@@ -6,7 +6,7 @@ import logging
 import re
 from typing import Any
 
-from fused_memory.reconciliation.recon_prose_grammar import COUNT_SNAPSHOT_WORD_ALTERNATION
+from fused_memory.recon_state.recon_prose_grammar import COUNT_SNAPSHOT_WORD_ALTERNATION
 
 logger = logging.getLogger(__name__)
 
@@ -18,7 +18,7 @@ logger = logging.getLogger(__name__)
 #: Per-cycle task-count drift bound used by filter_stale_count_snapshot_corrections.
 #:
 #: Rationale: in normal operation the authoritative Active Task Tree header
-#: (fused-memory/src/fused_memory/reconciliation/task_filter.py::ACTIVE_TASK_TREE_HEADER) advances
+#: (fused-memory/src/fused_memory/recon_state/task_filter.py::ACTIVE_TASK_TREE_HEADER) advances
 #: by at most one task between consecutive snapshot writes (one task created or
 #: completed per recon cycle).  The incident (run 929b4135 finding 2ebc814c) showed
 #: a drift of exactly +1/+1, consistent with one task-creation event between the edge

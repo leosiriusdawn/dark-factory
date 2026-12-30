@@ -11,11 +11,9 @@ uniform-binding guard (B2) uses to learn which imports are member imports.
 from __future__ import annotations
 
 import ast
-import functools
 import itertools
 import json
 import os
-import posixpath
 import shutil
 import subprocess
 import sys
@@ -1036,19 +1034,13 @@ def test_the_d3_one_liner_binds_a_subdirectory_script_run_directly(
         assert "No module named '_checkout'" in proc.stderr, proc.stderr
 
 
-@functools.cache
-def _live_violations() -> tuple[BindingViolation, ...]:
-    return tuple(binding_violations(REPO_ROOT))
+def test_the_live_scripts_tree_binds_every_member_import_through_checkout() -> None:
+    scripts = REPO_ROOT / 'scripts'
+    assert {path.parent == scripts for path in _scanned(REPO_ROOT)} == {True, False}, (
+        'the scan must reach files both directly in scripts/ and in a subdirectory'
+    )
 
-
-_LIVE_DIRECTORIES = sorted(
-    {path.parent.relative_to(REPO_ROOT).as_posix() for path in _scanned(REPO_ROOT)}
-)
-
-
-@pytest.mark.parametrize('directory', _LIVE_DIRECTORIES)
-def test_the_live_scripts_tree_binds_every_member_import_through_checkout(directory: str) -> None:
-    found = [v for v in _live_violations() if posixpath.dirname(v.path) == directory]
+    found = binding_violations(REPO_ROOT)
 
     assert not found, (
         'bind with `import _checkout as _checkout` before the first member import; in a'

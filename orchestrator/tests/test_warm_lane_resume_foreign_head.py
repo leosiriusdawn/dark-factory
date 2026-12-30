@@ -14,6 +14,7 @@ from pathlib import Path
 
 import pytest
 import pytest_asyncio
+from _git import run as _run
 from _lane_test_helpers import (
     acquire_lane,
     add_warm_lane_scripts,
@@ -22,7 +23,7 @@ from _lane_test_helpers import (
 )
 
 from orchestrator.config import GitConfig
-from orchestrator.git_ops import GitOps, WarmLaneUnavailable, WorktreeInfo, _run
+from orchestrator.git_ops import GitOps, WarmLaneUnavailable, WorktreeInfo
 from orchestrator.lane_attach import REFUSED_CHANGES_FILENAME
 
 pytestmark = pytest.mark.medium

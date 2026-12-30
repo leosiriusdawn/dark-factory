@@ -12,15 +12,17 @@ from __future__ import annotations
 import logging
 from pathlib import Path
 from typing import Any
-from unittest.mock import patch
 
 import pytest
+from _git import run as _run
 from _git_fixtures import seed_repo
+from _git_runner_fakes import ScriptedGitRunner
+from _git_runner_fakes import git_runner as git_runner
 from _seed_script_stubs import seed_default_warm_base
 from pydantic import ValidationError
 
 from orchestrator.config import GitConfig
-from orchestrator.git_ops import GitOps, WarmLaneUnavailable, WorktreeInfo, _run
+from orchestrator.git_ops import GitOps, WarmLaneUnavailable, WorktreeInfo
 
 pytestmark = pytest.mark.medium
 
@@ -747,17 +749,20 @@ class TestRunWarmLaneAudit:
 
         assert result is None
 
-    async def test_unexpected_exception_returns_none(self, git_repo: Path):
+    async def test_unexpected_exception_returns_none(
+        self, git_repo: Path, git_runner: ScriptedGitRunner,
+    ):
         """Never raises: mirrors _run_warm_lane_disk_guard's except-Exception
-        fail-soft branch (test_git_ops.py's warm_lane_ref_is_degenerate
-        precedent uses the same patch('orchestrator.git_ops._run', ...) shape)."""
+        fail-soft branch."""
         await _add_audit_stub_script(git_repo)
         _set_audit_output(git_repo, 'HEADROOM resident=0\n')
         config = _make_soft_floor_config()
-        git_ops = GitOps(config, git_repo, warm_lane_pool_size=1)
+        git_ops = GitOps(config, git_repo, warm_lane_pool_size=1, runner=git_runner)
 
-        with patch('orchestrator.git_ops._run', side_effect=RuntimeError('boom')):
-            result = await git_ops._run_warm_lane_audit()
+        git_runner.answer(
+            str(git_repo / 'scripts' / 'warm-lane-audit.sh'), reply=RuntimeError('boom'),
+        )
+        result = await git_ops._run_warm_lane_audit()
 
         assert result is None
 

@@ -12,7 +12,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-from fused_memory.reconciliation.flag_record_contract import (
+from fused_memory.recon_state.flag_record_contract import (
     STAGE1_FLAG_MARKER_KIND,
     FlagRecordSchemaError,
     normalize_flag_record_metadata,

@@ -93,7 +93,9 @@ class LegResult:
     None``. ``reported_tests`` is how many tests the leg's report counted and
     ``selected_tests`` how many its runner selected: for a pytest leg its junit
     report's testcases and pytest's own tally, for an attesting leg its
-    attestation (verify_cache/attested_counts.py)."""
+    attestation (verify_cache/attested_counts.py). ``rests_on_test_unit_replays``
+    is whether the leg's test-unit sessions replayed a unit or left a program
+    out, so not every one of its tests ran (R7)."""
 
     leg: Leg
     rc: int
@@ -103,6 +105,7 @@ class LegResult:
     reported_tests: int | None
     selected_tests: int | None
     never_cache: bool
+    rests_on_test_unit_replays: bool = False
 
 
 @dataclass(frozen=True)

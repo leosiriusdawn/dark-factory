@@ -22,11 +22,12 @@ from pathlib import Path
 from unittest.mock import AsyncMock
 
 import pytest
+from _git import run as _run
 from _git_fixtures import seed_repo
 
 from orchestrator.artifacts import TaskArtifacts
 from orchestrator.config import GitConfig
-from orchestrator.git_ops import GitOps, ReapedInteractiveWorktree, _run
+from orchestrator.git_ops import GitOps, ReapedInteractiveWorktree
 
 pytestmark = pytest.mark.medium
 

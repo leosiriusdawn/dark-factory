@@ -23,6 +23,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from _git import run as _run
 from _lane_scene_reads import parked_behind_a_build
 from _merge_deep_scene import (
     _LANE_POLL_SECS,
@@ -57,11 +58,9 @@ from _merge_lane_fakes import (
     running_lane,
 )
 from _orch_helpers import MERGE_GATE_BARRIER_TIMEOUT, wait_responsive
-from test_merge_lane_coalesce_admission import _TrainHooks
 
 from orchestrator.config import MergeDeepConfig
 from orchestrator.event_store import EventStore, EventType
-from orchestrator.git_ops import _run
 from orchestrator.merge_lane import MergeLane, MergeOutcome, MergeRequest
 from orchestrator.merge_lane import worker as merge_queue
 
@@ -212,41 +211,7 @@ class TestAGreenTipLandsTheReservedPrefix:
             _assert_no_live_permit(lane)
 
 
-class TestACoalescingAbsorbsNoReservedLink:
-    """A2: the coalescer never builds a train out of a chain's reserved links."""
-
-    async def test_a_train_during_the_tip_verify_takes_only_unreserved_singles(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
-    ) -> None:
-        """Y0 is the merger's look-ahead pick once P lands; Y1 and Y2, still
-        buffered beside the reserved F1 and F2, are what the coalescer may take."""
-        scene = live_lane_scene(
-            tmp_path, monkeypatch, merge_deep=deep_config(), merge_train_coalesce_enabled=True,
-        )
-        hooks = _TrainHooks(parked={'Y1', 'Y2'})
-        release_s, s_entered = asyncio.Event(), asyncio.Event()
-        async with _deep_round(
-            scene, ('F1', 'F2'), extra=('Y0', 'Y1', 'Y2'), awaited=True,
-            s_script=hangs_until(release_s, entered=s_entered),
-            train_callback_factory=hooks.factory,
-        ) as rnd:
-            reqs = rnd.reqs
-            await wait_responsive(s_entered.wait(), label="S's tip verify under way")
-            rnd.put(reqs['Y0'], reqs['Y1'], reqs['Y2'])
-            await rnd.land_head_and_p()
-            await lane_until(
-                lambda: bool(scene.events.fetch_events_by_type(EventType.train_coalesced)),
-                label='a train coalesced while S verifies',
-            )
-            trains = [
-                event['data']['member_task_ids']
-                for event in scene.events.fetch_events_by_type(EventType.train_coalesced)
-            ]
-            assert trains == [['Y1', 'Y2']]
-
-            release_s.set()
-            outcomes = await _outcomes(rnd, ('S', 'F1', 'F2'))
-            assert [outcomes[n].landed_via_chain for n in ('S', 'F1', 'F2')] == [1, 1, 1]
+class TestLinksAreReservedWhileTheChainBuilds:
 
     async def test_the_links_are_reserved_while_the_chain_builds(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,

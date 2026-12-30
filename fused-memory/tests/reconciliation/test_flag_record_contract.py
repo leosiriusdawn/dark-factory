@@ -1,14 +1,13 @@
 """Unit tests for the Stage-1 flag-family write-boundary contract (task 4863, #3919).
 
-Drives only the public names of ``fused_memory.reconciliation.flag_record_contract``.
+Drives only the public names of ``fused_memory.recon_state.flag_record_contract``.
 """
 
 from __future__ import annotations
 
 import pytest
 
-from fused_memory.reconciliation.flag_dedup import build_suppression_payload
-from fused_memory.reconciliation.flag_record_contract import (
+from fused_memory.recon_state.flag_record_contract import (
     STAGE1_FLAG_KIND,
     STAGE1_FLAG_MARKER_KIND,
     STAGE1_FLAG_SUPPRESSION_KIND,
@@ -20,6 +19,7 @@ from fused_memory.reconciliation.flag_record_contract import (
     normalize_flag_record_metadata,
     recon_stage_flag_kind_refusal,
 )
+from fused_memory.reconciliation.flag_dedup import build_suppression_payload
 
 SINGULAR_FIELD_KINDS = [STAGE1_FLAG_MARKER_KIND, STAGE1_FLAG_KIND]
 

@@ -29,7 +29,8 @@ _T0 = datetime(2026, 12, 1, 12, 0, tzinfo=UTC)
 
 
 def _run(
-    mode: ReviewMode, reviewed_through: int, *, review_id: str = 'r', finished_at: datetime = _T0,
+    mode: ReviewMode, reviewed_through: int, *,
+    review_id: str = 'r', finished_at: datetime = _T0, conclusive: bool = True,
 ) -> ReviewRun:
     return ReviewRun(
         review_id=review_id,
@@ -40,14 +41,17 @@ def _run(
         cost_usd=0.0,
         reviewed_through=reviewed_through,
         landings_covered=0,
+        conclusive=conclusive,
         finished_at=finished_at,
     )
 
 
-def _record_run(store: EventStore, mode: ReviewMode, reviewed_through: int, review_id: str) -> int:
+def _record_run(
+    store: EventStore, mode: ReviewMode, reviewed_through: int, review_id: str, *, conclusive: bool = True,
+) -> int:
     row_id = store.emit(
         EventType.review_checkpoint_run,
-        data=_run(mode, reviewed_through, review_id=review_id).event_data(),
+        data=_run(mode, reviewed_through, review_id=review_id, conclusive=conclusive).event_data(),
     )
     assert row_id is not None
     return row_id
@@ -195,6 +199,69 @@ class TestReadReviewBacklog:
         assert backlog.last_full_at is None
         assert backlog.reviewed_through == 0
 
+    def test_an_inconclusive_focused_run_leaves_its_landings_unreviewed(self, store: EventStore) -> None:
+        reviewed = record_landing(store, '1', 'sha1')
+        _record_run(store, ReviewMode.FOCUSED, reviewed, 'reported')
+        carried = record_landing(store, '2', 'sha2')
+        _record_run(store, ReviewMode.FOCUSED, carried, 'cut-off', conclusive=False)
+        later = record_landing(store, '3', 'sha3')
+
+        backlog = read_review_backlog(store)
+
+        assert backlog.unreviewed == (Landing(carried, 'sha2'), Landing(later, 'sha3'))
+        assert backlog.merges == ('sha2', 'sha3')
+        assert backlog.landings_since_run == 1
+        assert backlog.reviewed_through == reviewed
+        assert backlog.covered_through == later
+
+    def test_with_only_an_inconclusive_run_nothing_is_reviewed(self, store: EventStore) -> None:
+        carried = record_landing(store, '1', 'sha1')
+        _record_run(store, ReviewMode.FOCUSED, carried, 'cut-off', conclusive=False)
+
+        backlog = read_review_backlog(store)
+
+        assert backlog.unreviewed == (Landing(carried, 'sha1'),)
+        assert backlog.landings_since_run == 0
+        assert backlog.reviewed_through == 0
+
+    def test_an_inconclusive_full_run_restarts_the_full_gates_but_not_the_scope(
+        self, store: EventStore,
+    ) -> None:
+        carried = record_landing(store, '1', 'sha1')
+        full_row = _record_run(store, ReviewMode.FULL, carried, 'cut-off', conclusive=False)
+        later = record_landing(store, '2', 'sha2')
+
+        backlog = read_review_backlog(store)
+
+        assert backlog.last_full_at == _row_time(store, full_row)
+        assert backlog.landings_since_full == 1
+        assert backlog.unreviewed == (Landing(carried, 'sha1'), Landing(later, 'sha2'))
+
+    @pytest.mark.parametrize('mode', list(ReviewMode))
+    def test_a_later_conclusive_run_clears_the_carried_landings(
+        self, store: EventStore, mode: ReviewMode,
+    ) -> None:
+        carried = record_landing(store, '1', 'sha1')
+        _record_run(store, ReviewMode.FOCUSED, carried, 'cut-off', conclusive=False)
+        covered = record_landing(store, '2', 'sha2')
+        _record_run(store, mode, covered, 'reported')
+
+        backlog = read_review_backlog(store)
+
+        assert backlog.unreviewed == ()
+        assert backlog.reviewed_through == covered
+
+    def test_a_row_written_before_conclusive_existed_counts_as_conclusive(self, store: EventStore) -> None:
+        covered = record_landing(store, '1', 'sha1')
+        data = _run(ReviewMode.FOCUSED, covered).event_data()
+        del data['conclusive']
+        store.emit(EventType.review_checkpoint_run, data=data)
+
+        backlog = read_review_backlog(store)
+
+        assert backlog.unreviewed == ()
+        assert backlog.reviewed_through == covered
+
     def test_an_unreadable_store_raises(self, store: EventStore) -> None:
         store.db_path.write_bytes(b'not a database' * 64)
         for sidecar in ('-wal', '-shm'):
@@ -205,10 +272,11 @@ class TestReadReviewBacklog:
 
 
 def _backlog(
-    *, unreviewed: int, since_full: int, last_full_at: datetime | None = None,
+    *, unreviewed: int, since_full: int, since_run: int | None = None, last_full_at: datetime | None = None,
 ) -> ReviewBacklog:
     return ReviewBacklog(
         unreviewed=tuple(Landing(n + 1, f'sha{n}') for n in range(unreviewed)),
+        landings_since_run=unreviewed if since_run is None else since_run,
         landings_since_full=since_full,
         last_full_at=last_full_at,
         reviewed_through=0,
@@ -230,6 +298,12 @@ class TestReviewBacklogDue:
 
         assert _backlog(unreviewed=4, since_full=4).due(review, _T0) is None
         assert _backlog(unreviewed=5, since_full=5).due(review, _T0) is ReviewMode.FOCUSED
+
+    def test_landings_carried_over_from_an_inconclusive_run_do_not_make_focused_due(self) -> None:
+        review = _review(full=False)
+
+        assert _backlog(unreviewed=9, since_run=4, since_full=9).due(review, _T0) is None
+        assert _backlog(unreviewed=10, since_run=5, since_full=10).due(review, _T0) is ReviewMode.FOCUSED
 
     def test_full_is_due_with_no_full_run_once_enough_landings(self) -> None:
         review = _review()

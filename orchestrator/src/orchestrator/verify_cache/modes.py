@@ -1,4 +1,7 @@
-"""The verify-result cache's vocabulary: the verify roles it acts for, and how far it may act."""
+"""The verify-result cache's vocabulary: the verify roles it acts for, and how far it may act.
+
+The test-unit cache's class family and per-class switch live here too, rather than in
+units/documents.py, so config.py can type its keys without importing the documents."""
 
 from __future__ import annotations
 
@@ -27,6 +30,25 @@ def most_conservative(*modes: CacheMode) -> CacheMode:
     if not modes:
         raise ValueError('most_conservative needs at least one mode')
     return min(modes, key=_CONSERVATIVE_ORDER.index)
+
+
+class TestUnitClass(StrEnum):
+    """A family of test units (A8.0)."""
+
+    __test__ = False
+
+    RUST = 'rust'
+    INFRA = 'infra'
+    GUI = 'gui'
+
+
+class TestUnitSwitch(StrEnum):
+    """Whether the operator allows one class's units (A8.6); the registry's class state decides how far an allowed one acts."""
+
+    __test__ = False
+
+    OFF = 'off'
+    AUTO = 'auto'
 
 
 def forced_off(environ: Mapping[str, str] = os.environ) -> bool:

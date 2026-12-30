@@ -26,7 +26,7 @@ and ``ephemeral_worktree`` itself.
 
 FAKED (boundary only — the ssh/build/agent edges, never the decision layer):
 ``run_scoped_verification``, ``run_full_verification``,
-``orchestrator.dry_run_unblock.invoke_agent``, and ``git_ops._run`` where a
+``orchestrator.dry_run_unblock.invoke_agent``, and GitOps's git runner where a
 subprocess argv-spy is needed (scenario 12 only — everywhere else git
 subprocesses run for real against the fixture repo).
 
@@ -79,6 +79,8 @@ import pytest
 # the plan-golden section turns that copy's silent-drift risk into a loud
 # test failure instead.
 from _git_fixtures import seed_repo
+from _git_runner_fakes import ScriptedGitRunner
+from _git_runner_fakes import gitless_runner as gitless_runner
 from _merge_lane_fakes import FakeVerifier, VerifyScript
 from shared.branch_names import QueuedBranch
 from test_dry_run_unblock import _make_agent_result, _RecordingScheduler
@@ -672,8 +674,8 @@ def _check_run(
     """Build a CheckRun with sane defaults, overriding only what a case cares about.
 
     Ported from test_verify_attempt.py's ``_run`` builder, renamed
-    ``_check_run`` here so it cannot be confused with
-    ``orchestrator.git_ops._run`` (the real subprocess runner).
+    ``_check_run`` here so it cannot be confused with ``_git.py::run``, which
+    test files import as ``_run`` (the real subprocess runner).
     """
     return CheckRun(
         label=label, cmd=cmd, rc=rc, output=output, timed_out=timed_out,
@@ -695,7 +697,7 @@ class TestCheckRunTimeoutConsistency:
     RED until step-14 imports CheckRun/VerifyAttempt from orchestrator.verify
     and ports a CheckRun-builder helper from test_verify_attempt.py (named
     ``_check_run`` here, NOT that module's bare ``_run``, which would be
-    confused with ``orchestrator.git_ops._run``).
+    confused with ``_git.py::run``, imported as ``_run`` elsewhere).
     """
 
     def test_timed_out_test_leg_drives_both_channels_into_agreement(self):
@@ -1036,34 +1038,6 @@ class TestB3GateProposalRouting:
 _MAIN_TIP_SHA = 'c' * 40
 
 
-def _make_fake_git_ops_run(add_rcs: list[int], calls: list[list[str]]):
-    """Fake ``orchestrator.git_ops._run`` recording every argv into *calls*.
-
-    Ported from test_ephemeral_worktree.py's ``_make_fake_run``. ``git
-    worktree add`` return codes are consumed in order from *add_rcs* (the
-    last entry repeats once exhausted). A successful add mkdirs the
-    ``--detach`` target, mirroring what real ``git worktree add`` does, so
-    the CM's unconditional ``shutil.rmtree`` has something real on disk to
-    remove. Every other command (e.g. ``git worktree remove``) always
-    succeeds.
-    """
-    state = {'add_calls': 0}
-
-    async def _fake_run(cmd, **kwargs):
-        calls.append(list(cmd))
-        if 'worktree' in cmd and 'add' in cmd:
-            idx = state['add_calls']
-            rc = add_rcs[idx] if idx < len(add_rcs) else add_rcs[-1]
-            state['add_calls'] += 1
-            if rc == 0:
-                detach_idx = cmd.index('--detach')
-                Path(cmd[detach_idx + 1]).mkdir(parents=True, exist_ok=True)
-            return (rc, '', '' if rc == 0 else 'lock contention')
-        return (0, '', '')
-
-    return _fake_run
-
-
 _MAIN_TIP_PASSING_RESULT = VerifyResult(
     passed=True, test_output='', lint_output='', type_output='',
     summary='all checks passed',
@@ -1081,8 +1055,8 @@ class TestEphemeralWorktreeNoPrune:
 
     REAL: GitOps over the module's real git_repo fixture; the CM's own
     add/remove/cleanup control flow.
-    FAKED (boundary only): orchestrator.git_ops._run (an argv-recording fake
-    standing in for the ssh/subprocess boundary) and the inner verifies
+    FAKED (boundary only): GitOps's runner (a ScriptedGitRunner that answers
+    without git, standing in for the ssh/subprocess boundary) and the inner verifies
     (run_scoped_verification / run_full_verification -> a passing
     VerifyResult; the preexisting-on-main probe's failing_result carries a
     category/cause_hint UNIQUE to this test so its key can never collide
@@ -1095,7 +1069,7 @@ class TestEphemeralWorktreeNoPrune:
     """
 
     def test_verify_failure_is_preexisting_on_main_routes_through_cm_no_prune(
-        self, tmp_path, config, git_ops,
+        self, tmp_path, config, gitless_runner: ScriptedGitRunner,
     ):
         # Clear the process-wide TTL probe cache first. verify_failure_is_
         # preexisting_on_main short-circuits ephemeral_worktree entirely on a
@@ -1107,6 +1081,7 @@ class TestEphemeralWorktreeNoPrune:
         # `spied_cm.call_count >= 1` spuriously without this reset.
         verify.clear_main_probe_caches()
 
+        git_ops = GitOps(config.git, config.project_root, runner=gitless_runner)
         git_ops.get_main_sha = AsyncMock(return_value=_MAIN_TIP_SHA)
         git_ops.worktree_base.mkdir(parents=True, exist_ok=True)
         worktree = tmp_path / 'task-wt'
@@ -1119,13 +1094,11 @@ class TestEphemeralWorktreeNoPrune:
             category='task_iota_scenario12_mainprobe',
         )
 
-        calls: list = []
         with (
             patch.object(
                 verify, 'run_scoped_verification',
                 new=AsyncMock(return_value=_MAIN_TIP_PASSING_RESULT),
             ),
-            patch('orchestrator.git_ops._run', side_effect=_make_fake_git_ops_run([0], calls)),
             patch.object(
                 git_ops, 'ephemeral_worktree', wraps=git_ops.ephemeral_worktree,
             ) as spied_cm,
@@ -1141,12 +1114,16 @@ class TestEphemeralWorktreeNoPrune:
             'expected verify_failure_is_preexisting_on_main to build its probe '
             'worktree via git_ops.ephemeral_worktree(); got 0 calls'
         )
-        assert not any(
-            'worktree' in c and 'prune' in c for c in calls
-        ), f'probe must NEVER issue a prune argv (DD5/E1); got calls={calls}'
+        assert not gitless_runner.matching('git', 'worktree', 'prune'), (
+            'probe must NEVER issue a prune argv (DD5/E1); '
+            f'got calls={gitless_runner.calls}'
+        )
         assert any(
-            'worktree' in c and 'remove' in c and '--force' in c for c in calls
-        ), f'expected a scoped "git worktree remove --force" argv; got calls={calls}'
+            '--force' in c.argv for c in gitless_runner.matching('git', 'worktree', 'remove')
+        ), (
+            'expected a scoped "git worktree remove --force" argv; '
+            f'got calls={gitless_runner.calls}'
+        )
 
     def test_the_main_probe_worktree_kind_prefix_is_e2_registered(self):
         assert WorktreeKind.MAIN_PROBE.value in PROTECTED_PREFIXES, (

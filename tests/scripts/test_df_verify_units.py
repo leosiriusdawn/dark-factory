@@ -19,7 +19,7 @@ from pathlib import Path
 from typing import NoReturn
 
 import pytest
-from orchestrator.verify_cache.units import client_setup, collector, decide, journal
+from orchestrator.verify_cache.units import client_setup, collector, decide, journal, parts
 from orchestrator.verify_cache.units import documents as docs
 from orchestrator.verify_cache.units import session as session_report
 from orchestrator.verify_cache.units.observations import (
@@ -46,7 +46,7 @@ ANSWERS_NOW: dict[str, str] = {}
 STORED_ANSWERS = {'data.txt': 'blob:abc', 'out/shared.txt': 'sha256:before'}
 
 
-def _ask_now(_kind: docs.ObservationKind, path: str) -> Asked | NotAskable:
+def _ask_now(_kind: parts.ObservationKind, path: str) -> Asked | NotAskable:
     return Asked(ANSWERS_NOW.get(path, STORED_ANSWERS.get(path, 'answer')), 0)
 
 
@@ -181,18 +181,21 @@ class TestSession:
         assert not (store / df_verify_units.SESSIONS_DIR).exists()
 
 
-START = docs.ProcessStart(env={'PATH': '/usr/bin'}, cpus=2, affinity=(0, 1), limits={})
+START = parts.ProcessStart(env={'PATH': '/usr/bin'}, cpus=2, affinity=(0, 1), limits={})
 
 
-def _command(test_unit: str) -> docs.TestUnitCommand:
-    return docs.TestUnitCommand(('sh', test_unit), '@DF_CHECKOUT@', START)
+def _command(test_unit: str) -> parts.TestUnitCommand:
+    return parts.TestUnitCommand(('sh', test_unit), '@DF_CHECKOUT@', START)
 
 
-def _recording(test_unit: str, *observations: docs.Observation) -> docs.RecordedRun:
+_DATA_READ = parts.Observation(parts.ObservationKind.TRACKED, 'data.txt', 'blob:abc')
+
+
+def _recording(test_unit: str, *observations: parts.Observation) -> docs.RecordedRun:
     return docs.RecordedRun(
         test_unit=test_unit, unit_class=docs.TestUnitClass.INFRA, code=(), command=_command(test_unit),
-        launch=docs.RecordedLaunch(START, files={}, facts={}),
-        observations=observations or (docs.Observation(docs.ObservationKind.TRACKED, 'data.txt', 'blob:abc'),),
+        launch=parts.RecordedLaunch(START, files={}, facts={}),
+        observations=parts.ObservationSet(observations or (_DATA_READ,)),
         outputs=(), cpu_seconds=0.75, wall_seconds=1.0, ran_at=NOW - timedelta(hours=1),
     )
 
@@ -202,7 +205,7 @@ def _collected(unit_dir: str, test_unit: str, **changes: object) -> collector.Co
         test_unit=test_unit, unit_class=docs.TestUnitClass.INFRA, unit_dir=unit_dir, attempt=1,
         ended=docs.TestUnitEnding.PASSED, exit_code=0, signal=None, started_at=NOW, wall_seconds=1.25,
         cpu_seconds=0.5, tracer_cpu_seconds=0.03, command=_command(test_unit), outputs=(),
-        observations=(docs.Observation(docs.ObservationKind.TRACKED, 'data.txt', 'blob:abc'),), writes=(), live=(),
+        observations=parts.ObservationSet((_DATA_READ,)), writes=(), live=(),
         reasons=frozenset(), fault=None,
     )
     return replace(unit, **changes)
@@ -212,7 +215,9 @@ RECORDED = _collected('u-000001', 'scripts/reads.sh')
 NOT_RECORDED = _collected(
     'u-000002', 'scripts/writes.sh', ended=docs.TestUnitEnding.FAILED, exit_code=1, cpu_seconds=0.25,
     tracer_cpu_seconds=None,
-    observations=(docs.Observation(docs.ObservationKind.ABSENT, 'missing.txt', '{"absent":true}'),),
+    observations=parts.ObservationSet((
+        parts.Observation(parts.ObservationKind.ABSENT, 'missing.txt', '{"absent":true}'),
+    )),
     writes=(UnitWrite('rename', 'out.txt'),), live=(Live(LiveCause.CONNECTION, '10.0.0.1:443'),),
     reasons=frozenset({R.FAILED, R.WROTE_OUTSIDE, R.LIVE}),
 )
@@ -234,9 +239,17 @@ def _with_collected(session_dir: Path, *units: collector.CollectedUnit, command_
         collector.dump_collected(session_dir, unit)
 
 
+def _hold(session_dir: Path, cited: docs.CitedRun) -> docs.CitedRun:
+    """*cited*, put among the session's recordings, where a decision that holds it finds it."""
+    path = Path(_load(session_dir).recordings)
+    others = [run for run in docs.load_recordings(path.read_bytes()).runs if run.cites != cited.cites]
+    decide.write_recordings(path, docs.SessionRecordings((*others, cited), ()))
+    return cited
+
+
 def _replayed(session_dir: Path, recording: docs.RecordedRun) -> None:
     """*recording*'s unit decided to replay from it, and replayed."""
-    cited = docs.CitedRun(docs.Citation(1, 1), recording)
+    cited = _hold(session_dir, docs.CitedRun(docs.Citation(1, 1), recording))
     decide.write_decision(session_dir, decide.Decided(
         recording.test_unit, recording.unit_class, docs.TestUnitDecision.REPLAY, docs.DecisionReason.HELD, cited,
     ))
@@ -278,7 +291,7 @@ class TestClose:
         _replayed(session_dir, _recording('scripts/replays.sh'))
         decide.write_decision(session_dir, decide.Decided(
             'scripts/reads.sh', docs.TestUnitClass.INFRA, docs.TestUnitDecision.WOULD_REPLAY, docs.DecisionReason.HELD,
-            docs.CitedRun(docs.Citation(2, 1), _recording('scripts/reads.sh')),
+            _hold(session_dir, docs.CitedRun(docs.Citation(2, 1), _recording('scripts/reads.sh'))),
         ))
         _with_collected(session_dir, RECORDED, command_matched=True)
 
@@ -290,12 +303,56 @@ class TestClose:
             'scripts/reads.sh would_replay held, passed, cpu 0.500s, tracer cpu 0.030s, recorded',
         ]
 
+    def test_close_names_what_no_longer_answered_for_a_unit_whose_recording_no_longer_held(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        session_dir = _session_dir(tmp_path, capsys)
+        decide.write_decision(session_dir, decide.Decided(
+            'scripts/reads.sh', docs.TestUnitClass.INFRA, docs.TestUnitDecision.RUN, docs.DecisionReason.NOT_HELD, None,
+            docs.Unheld(parts.ObservationKind.TRACKED, 'crates/reify-eval/data/beam.json'),
+        ))
+        decide.write_decision(session_dir, decide.Decided(
+            'scripts/writes.sh', docs.TestUnitClass.INFRA, docs.TestUnitDecision.RUN, docs.DecisionReason.NO_RECORDING,
+            None,
+        ))
+        _with_collected(session_dir, RECORDED, NOT_RECORDED)
+
+        assert df_verify_units.main(['close', '--session', str(session_dir)], seams=_seams()) == 0
+
+        not_held, no_recording = capsys.readouterr().out.splitlines()
+        assert not_held == (
+            'scripts/reads.sh run not_held, passed, cpu 0.500s, tracer cpu 0.030s, '
+            'no longer answers: tracked crates/reify-eval/data/beam.json, recorded'
+        )
+        assert no_recording.startswith('scripts/writes.sh run no_recording, ') and 'no longer' not in no_recording
+
+    def test_close_deletes_the_temporary_directory_of_a_unit_that_never_ended_and_reports_it_unended(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        session_dir = _session_dir(tmp_path, capsys)
+        unit_temp = tmp_path / f'{journal.UNIT_TEMP_PREFIX}killed'
+        (unit_temp / 'left').mkdir(parents=True)
+        journal.unit_directory(session_dir, 'u-killed').mkdir(parents=True)
+        journal.append(session_dir, journal.Entered(
+            test_unit='scripts/killed.sh', unit_class=docs.TestUnitClass.INFRA, attempt=1, limit_seconds=None,
+            unit_dir='u-killed', policy_key=POLICY_KEY, untraced_reason=None, started_ns=1_000, pid=1, cwd='/w',
+            unit_temp=str(unit_temp),
+        ))
+
+        assert df_verify_units.main(['close', '--session', str(session_dir)], seams=_seams()) == 0
+
+        assert not unit_temp.exists()
+        [line] = capsys.readouterr().out.splitlines()
+        assert line.startswith('scripts/killed.sh run undecided, unended, '), line
+
     def test_a_unit_only_the_reports_checks_refuse_is_printed_not_recorded_at_close(
         self, tmp_path: Path, capsys: pytest.CaptureFixture[str],
     ) -> None:
-        shared = docs.Observation(docs.ObservationKind.FILE, 'out/shared.txt', 'sha256:before')
+        shared = parts.Observation(parts.ObservationKind.FILE, 'out/shared.txt', 'sha256:before')
         session_dir = _session_dir(tmp_path, capsys)
-        _with_collected(session_dir, _collected('u-000003', 'scripts/shared.sh', observations=(shared,)))
+        _with_collected(session_dir, _collected(
+            'u-000003', 'scripts/shared.sh', observations=parts.ObservationSet((shared,)),
+        ))
         ANSWERS_NOW['out/shared.txt'] = 'sha256:after'
 
         assert df_verify_units.main(['close', '--session', str(session_dir)], seams=_seams()) == 0
@@ -349,7 +406,7 @@ class TestClose:
     def test_a_replay_voided_by_a_shared_path_is_evicted_from_the_private_store(
         self, tmp_path: Path, capsys: pytest.CaptureFixture[str],
     ) -> None:
-        shared = docs.Observation(docs.ObservationKind.FILE, 'out/shared.txt', 'sha256:before')
+        shared = parts.Observation(parts.ObservationKind.FILE, 'out/shared.txt', 'sha256:before')
         voided, kept = _recording('scripts/voided.sh', shared), _recording('scripts/kept.sh')
         session_dir = _session_dir(tmp_path, capsys)
         asyncio.run(_store(session_dir).record_runs([voided, kept], host='h1', evidence_event_id=1, run_id='s0'))
@@ -372,7 +429,7 @@ class TestClose:
     ) -> None:
         program, program_path = 'fixture::units@debug', '/w/target/debug/deps/units-0123'
         unit = docs.rust_unit_id(program, 'tests::one')
-        launch = docs.RecordedLaunch(START, files={}, facts={'nextest': '1'})
+        launch = parts.RecordedLaunch(START, files={}, facts={'nextest': '1'})
         held = replace(_recording(unit), unit_class=docs.TestUnitClass.RUST, code=('identity-1',), launch=launch)
         session_dir = _session_dir(tmp_path, capsys)
         [admitted] = asyncio.run(_store(session_dir).record_runs([held], host='h1', evidence_event_id=1, run_id='s0'))
@@ -384,7 +441,7 @@ class TestClose:
         journal.append(session_dir, journal.Opened(NOW, 'pass-1', (program_path,)))
         decide.write_decision(session_dir, decide.Decided(
             unit, docs.TestUnitClass.RUST, docs.TestUnitDecision.WOULD_REPLAY, docs.DecisionReason.HELD,
-            docs.CitedRun(admitted.citation, held),
+            _hold(session_dir, docs.CitedRun(admitted.citation, held)),
         ))
         differing = replace(_command(unit), start=replace(START, env={**START.env, 'DF_NEW': 'x'}))
         _with_collected(session_dir, RECORDED)

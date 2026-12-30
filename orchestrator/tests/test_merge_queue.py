@@ -10,7 +10,6 @@ import logging
 import os
 import re
 import sqlite3
-import subprocess
 import time
 from collections.abc import Collection, Mapping, Sequence
 from pathlib import Path
@@ -19,6 +18,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from _free_space_fakes import ScriptedFreeSpace
+from _git import run as _run
 from _git_fixtures import seed_repo
 from _merge_lane_fakes import (
     FakeClock,
@@ -41,12 +41,11 @@ from _merge_lane_fakes import (
 )
 from _merge_pool_fixtures import drain_picks
 from _merge_queue_harness import drive_verify_and_advance
-from _merge_worker_drive import HEAVY_BARRIER_TEST_TIMEOUT, stop_merge_worker
+from _merge_worker_drive import STACKED_MERGE_WAIT_TEST_TIMEOUT, stop_merge_worker
 from _orch_helpers import (
     MERGE_GATE_BARRIER_TIMEOUT,
     MERGE_RESULT_TIMEOUT,
     RESPONSIVE_WAIT_WALL_CAP,
-    VERIFY_CLI_PER_TEST_TIMEOUT,
     make_placeholder_future,
     pydantic_spec,
     wait_responsive,
@@ -69,11 +68,11 @@ from orchestrator.git_ops import (
     AdvanceResult,
     GitOps,
     MergeResult,
-    _run,
 )
 from orchestrator.git_run import WorktreeMissing
 from orchestrator.merge_lane.branch_resolution import resolve_queued_branch
 from orchestrator.merge_lane.gates import (
+    POST_MERGE_EQUIVALENCE_FAILED_REASON_PREFIX,
     DropGuardResult,
     _check_plan_files_touched_in_branch,
     _reverify_rebased_tree,
@@ -129,11 +128,6 @@ from orchestrator.warm_base_pin_alarm import WARM_BASE_PIN_FAILED_SENTINEL, Warm
 from orchestrator.warm_base_promote import PromoteDecision, PromoteReason
 
 pytestmark = pytest.mark.medium
-
-# Per-test ceiling for classes whose stacked wait_responsive merge waits outgrow
-# HEAVY_BARRIER_TEST_TIMEOUT; test_wait_budget_coverage_guard.py recomputes every
-# bill it must clear.
-STACKED_MERGE_WAIT_TEST_TIMEOUT = 2 * HEAVY_BARRIER_TEST_TIMEOUT
 
 # ---------------------------------------------------------------------------
 # Fixtures
@@ -4659,7 +4653,6 @@ class TestSpeculativeMergeWorker:
           (1) speculative_discard event with reason='main_advanced' in EventStore.
           (2) N+1's re-verify runs exactly once and sees the out-of-band file
               (proving it was re-merged against fresh M1, not stale M0).
-          (3) _generation_chain_counts not incremented for N+1 (I7).
         """
         db_path = tmp_path / 'events_rebase.db'
         event_store = EventStore(db_path=db_path, run_id='test-rebase')
@@ -4731,12 +4724,6 @@ class TestSpeculativeMergeWorker:
         assert 'oob_extra.py' in n1_verify_calls[0], (
             f'N+1 re-verify must see the out-of-band file (fresh M1 tree includes '
             f"the out-of-band commit); got files: {n1_verify_calls[0]}"
-        )
-
-        # (3) Pickup re-base must NOT increment the generation chain count (I7)
-        assert worker._generation_chain_counts.get('rb-n1', 0) == 0, (
-            f'Pickup re-base must not advance γ2 generation; '
-            f'_generation_chain_counts: {worker._generation_chain_counts}'
         )
 
         await worker.stop()
@@ -6134,13 +6121,7 @@ class TestMergeVerifyTimeoutLoopBreaker:
         async def counting_timeout_verify(*args, **kwargs):
             nonlocal verify_call_count
             verify_call_count += 1
-            result = AsyncMock()
-            result.test_output = ''
-            result.passed = False
-            result.summary = 'Verification timed out'
-            result.timed_out = True
-            result.failure_report = lambda: ''
-            return result
+            return times_out().result
 
         try:
             with patch(
@@ -13844,10 +13825,7 @@ class TestFinalizeAdvancedMerge:
 
     async def test_equivalence_failure_blocks_no_push(self) -> None:
         """(b) equivalence returns non-empty → blocked with equiv prefix; push NOT called."""
-        from orchestrator.merge_lane.worker import (
-            POST_MERGE_EQUIVALENCE_FAILED_REASON_PREFIX,
-            _finalize_advanced_merge,
-        )
+        from orchestrator.merge_lane.worker import _finalize_advanced_merge
 
         git_ops = self._make_git_ops()
         req = self._make_req()
@@ -13933,470 +13911,6 @@ class TestFinalizeAdvancedMerge:
         assert outcome.status == 'done'
         assert outcome.merge_sha == 'the-fallback-sha'
 
-    # γ2 step-11 RED: chain_ctx integration tests
-    async def test_back_compat_no_chain_ctx_still_blocks(self) -> None:
-        """(a) BACK-COMPAT: called without chain_ctx → equivalence failure returns blocked (unchanged)."""
-        from orchestrator.merge_lane.worker import (
-            POST_MERGE_EQUIVALENCE_FAILED_REASON_PREFIX,
-            _finalize_advanced_merge,
-        )
-
-        git_ops = self._make_git_ops()
-        req = self._make_req()
-        cas_retries, timeouts, enospc_retries = self._primed_dicts(req.task_id)
-
-        with (
-            patch('orchestrator.merge_lane.gates._check_post_merge_equivalence', AsyncMock(return_value=['f.py'])),
-            patch('orchestrator.merge_lane.gates._check_post_merge_pyright', AsyncMock()),
-        ):
-            # No chain_ctx — default behaviour
-            outcome = await _finalize_advanced_merge(
-                git_ops, req, None,
-                merge_commit_fallback='fallback-sha',
-                base_sha='base-sha',
-                started_monotonic=0.0,
-                cas_retries=cas_retries,
-                timeouts=timeouts,
-                enospc_retries=enospc_retries,
-            )
-
-        assert outcome.status == 'blocked'
-        assert outcome.reason.startswith(POST_MERGE_EQUIVALENCE_FAILED_REASON_PREFIX)
-
-    async def test_feature_gate_default_off_blocks_not_supersedes(
-        self, tmp_path: Path, config: OrchestratorConfig,
-    ) -> None:
-        """(b-gate) AUTO_CHAIN_GENERATIONS_ENABLED defaults to False; with kill-switch
-        OFF, _finalize_advanced_merge returns 'blocked' (not 'superseded') even when
-        chain_ctx is wired and tip is a SUPERSET advance, and the queue stays empty."""
-        from orchestrator.merge_lane import gates
-        from orchestrator.merge_lane.tip_relation import TipRelation
-        from orchestrator.merge_lane.worker import (
-            POST_MERGE_EQUIVALENCE_FAILED_REASON_PREFIX,
-            MergeRequest,
-            _finalize_advanced_merge,
-            _GenerationChainContext,
-            _maybe_auto_chain_generation,
-        )
-
-        # Verify the kill-switch is False by default.
-        assert gates.AUTO_CHAIN_GENERATIONS_ENABLED is False
-
-        git_ops = self._make_git_ops()
-        fut: asyncio.Future = asyncio.get_running_loop().create_future()
-        req = MergeRequest(
-            task_id='task-gate',
-            branch=QueuedBranch.parse('task/t-gate', config.git.branch_prefix),
-            worktree=tmp_path,
-            pre_rebased=False,
-            task_files=None,
-            module_configs=[],
-            config=config,
-            result=fut,
-            generation=1,
-        )
-        cas_retries, timeouts, enospc_retries = self._primed_dicts(req.task_id)
-        queue: asyncio.Queue[MergeRequest] = asyncio.Queue()
-        counts: dict[str, int] = {}
-        chain_ctx = _GenerationChainContext(
-            queue=queue, counts=counts, max_auto_generations=2,
-            maybe_auto_chain_generation=_maybe_auto_chain_generation,
-        )
-
-        # Kill-switch is OFF (default) — no patch needed.
-        with (
-            patch('orchestrator.merge_lane.gates._check_post_merge_equivalence', AsyncMock(return_value=['f.py'])),
-            patch('orchestrator.merge_lane.gates._check_post_merge_pyright', AsyncMock()),
-            patch('orchestrator.merge_lane.gates.run_in_worktree_triple', AsyncMock(return_value=(0, 'newhead\n', ''))),
-            patch('orchestrator.merge_lane.worker.classify_tip_relation', AsyncMock(return_value=TipRelation.SUPERSET)),
-        ):
-            outcome = await _finalize_advanced_merge(
-                git_ops, req, None,
-                merge_commit_fallback='fallback-sha',
-                base_sha='base-sha',
-                started_monotonic=0.0,
-                cas_retries=cas_retries,
-                timeouts=timeouts,
-                enospc_retries=enospc_retries,
-                chain_ctx=chain_ctx,
-                merged_branch_tip='oldtip',
-            )
-
-        assert outcome.status == 'blocked', (
-            f'kill-switch OFF should block, got {outcome.status!r}'
-        )
-        assert outcome.reason.startswith(POST_MERGE_EQUIVALENCE_FAILED_REASON_PREFIX)
-        assert queue.empty(), 'no gen-(n+1) request should be enqueued while kill-switch is OFF'
-
-    async def test_chain_ctx_superset_advance_returns_superseded_and_enqueues(
-        self, tmp_path: Path, config: OrchestratorConfig,
-    ) -> None:
-        """(b) chain_ctx + merged_branch_tip + SUPERSET advance → returns superseded,
-        enqueues gen-(n+1) request (tested with AUTO_CHAIN_GENERATIONS_ENABLED=True)."""
-        from orchestrator.merge_lane.tip_relation import TipRelation
-        from orchestrator.merge_lane.worker import (
-            MergeRequest,
-            _finalize_advanced_merge,
-            _GenerationChainContext,
-            _maybe_auto_chain_generation,
-        )
-
-        git_ops = self._make_git_ops()
-        # _maybe_auto_chain_generation calls dataclasses.replace(req, ...) so
-        # we need a real MergeRequest (not MagicMock) for the chaining path.
-        fut: asyncio.Future = asyncio.get_running_loop().create_future()
-        req = MergeRequest(
-            task_id='task-chain',
-            branch=QueuedBranch.parse('task/t-chain', config.git.branch_prefix),
-            worktree=tmp_path,
-            pre_rebased=False,
-            task_files=None,
-            module_configs=[],
-            config=config,
-            result=fut,
-            generation=1,
-        )
-        cas_retries, timeouts, enospc_retries = self._primed_dicts(req.task_id)
-        queue: asyncio.Queue[MergeRequest] = asyncio.Queue()
-        counts: dict[str, int] = {}
-        chain_ctx = _GenerationChainContext(
-            queue=queue, counts=counts, max_auto_generations=2,
-            maybe_auto_chain_generation=_maybe_auto_chain_generation,
-        )
-
-        with (
-            patch('orchestrator.merge_lane.gates.AUTO_CHAIN_GENERATIONS_ENABLED', True),
-            patch('orchestrator.merge_lane.gates._check_post_merge_equivalence', AsyncMock(return_value=['f.py'])),
-            patch('orchestrator.merge_lane.gates._check_post_merge_pyright', AsyncMock()),
-            patch('orchestrator.merge_lane.worker.run_in_worktree_triple', AsyncMock(return_value=(0, 'newhead\n', ''))),
-            patch('orchestrator.merge_lane.gates.run_in_worktree_triple', AsyncMock(return_value=(0, 'newhead\n', ''))),
-            patch('orchestrator.merge_lane.worker.classify_tip_relation', AsyncMock(return_value=TipRelation.SUPERSET)),
-        ):
-            outcome = await _finalize_advanced_merge(
-                git_ops, req, None,
-                merge_commit_fallback='fallback-sha',
-                base_sha='base-sha',
-                started_monotonic=0.0,
-                cas_retries=cas_retries,
-                timeouts=timeouts,
-                enospc_retries=enospc_retries,
-                chain_ctx=chain_ctx,
-                merged_branch_tip='oldtip',
-            )
-
-        assert outcome.status == 'superseded'
-        assert outcome.superseded_by is not None
-        assert queue.qsize() == 1
-
-    async def test_chain_ctx_superseded_emits_generation_chained_event(
-        self, tmp_path: Path, config: OrchestratorConfig,
-    ) -> None:
-        """When AUTO_CHAIN_GENERATIONS_ENABLED=True and _maybe_auto_chain_generation
-        returns a chained outcome, _finalize_advanced_merge emits a
-        'post_merge_generation_chained' merge_attempt event to the event_store.
-        This is the observable contract for reconciliation provenance."""
-        from orchestrator.event_store import EventType
-        from orchestrator.merge_lane.tip_relation import TipRelation
-        from orchestrator.merge_lane.worker import (
-            MergeRequest,
-            _finalize_advanced_merge,
-            _GenerationChainContext,
-            _maybe_auto_chain_generation,
-        )
-
-        event_store = MagicMock()
-        git_ops = self._make_git_ops()
-        fut: asyncio.Future = asyncio.get_running_loop().create_future()
-        req = MergeRequest(
-            task_id='task-event',
-            branch=QueuedBranch.parse('task/t-event', config.git.branch_prefix),
-            worktree=tmp_path,
-            pre_rebased=False,
-            task_files=None,
-            module_configs=[],
-            config=config,
-            result=fut,
-            generation=1,
-        )
-        cas_retries, timeouts, enospc_retries = self._primed_dicts(req.task_id)
-        queue: asyncio.Queue[MergeRequest] = asyncio.Queue()
-        counts: dict[str, int] = {}
-        chain_ctx = _GenerationChainContext(
-            queue=queue, counts=counts, max_auto_generations=2,
-            maybe_auto_chain_generation=_maybe_auto_chain_generation,
-        )
-
-        with (
-            patch('orchestrator.merge_lane.gates.AUTO_CHAIN_GENERATIONS_ENABLED', True),
-            patch('orchestrator.merge_lane.gates._check_post_merge_equivalence', AsyncMock(return_value=['f.py'])),
-            patch('orchestrator.merge_lane.gates._check_post_merge_pyright', AsyncMock()),
-            patch('orchestrator.merge_lane.worker.run_in_worktree_triple', AsyncMock(return_value=(0, 'newhead\n', ''))),
-            patch('orchestrator.merge_lane.gates.run_in_worktree_triple', AsyncMock(return_value=(0, 'newhead\n', ''))),
-            patch('orchestrator.merge_lane.worker.classify_tip_relation', AsyncMock(return_value=TipRelation.SUPERSET)),
-        ):
-            outcome = await _finalize_advanced_merge(
-                git_ops, req, event_store,
-                merge_commit_fallback='fallback-sha',
-                base_sha='base-sha',
-                started_monotonic=0.0,
-                cas_retries=cas_retries,
-                timeouts=timeouts,
-                enospc_retries=enospc_retries,
-                chain_ctx=chain_ctx,
-                merged_branch_tip='oldtip',
-            )
-
-        assert outcome.status == 'superseded', (
-            f'expected superseded, got {outcome.status!r}'
-        )
-        # Assert that the 'post_merge_generation_chained' merge_attempt event was emitted.
-        # Note: event_store.emit is also called for merge_queued events (from
-        # enqueue_merge_request → _emit_merge_queued_event) whose data dict has
-        # no 'outcome' key — guard with .get() to skip those.
-        emitted_outcomes = [
-            call.kwargs['data'].get('outcome')
-            for call in event_store.emit.call_args_list
-            if 'data' in call.kwargs
-        ]
-        assert 'post_merge_generation_chained' in emitted_outcomes, (
-            f'expected post_merge_generation_chained event; got: {emitted_outcomes!r}'
-        )
-        # The 'post_merge_equivalence_failed' event should also have been emitted first.
-        assert 'post_merge_equivalence_failed' in emitted_outcomes, (
-            f'expected post_merge_equivalence_failed event; got: {emitted_outcomes!r}'
-        )
-        # Event was emitted with the correct task_id.
-        chained_call = next(
-            c for c in event_store.emit.call_args_list
-            if 'data' in c.kwargs
-            and c.kwargs['data'].get('outcome') == 'post_merge_generation_chained'
-        )
-        assert chained_call.args[0] == EventType.merge_attempt
-        assert chained_call.kwargs['task_id'] == req.task_id
-
-    async def test_chain_ctx_done_pops_branch_counter(
-        self, tmp_path: Path, config: OrchestratorConfig,
-    ) -> None:
-        """(c) on 'done' path with chain_ctx, counts[branch] is popped."""
-        from orchestrator.merge_lane.worker import (
-            _finalize_advanced_merge,
-            _GenerationChainContext,
-            _maybe_auto_chain_generation,
-        )
-
-        git_ops = self._make_git_ops()
-        req = self._make_req()
-        req.branch = QueuedBranch.parse('task/t-done-pop', config.git.branch_prefix)
-        cas_retries, timeouts, enospc_retries = self._primed_dicts(req.task_id)
-        queue: asyncio.Queue[MergeRequest] = asyncio.Queue()
-        counts: dict[str, int] = {'t-done-pop': 1}
-        chain_ctx = _GenerationChainContext(
-            queue=queue, counts=counts, max_auto_generations=2,
-            maybe_auto_chain_generation=_maybe_auto_chain_generation,
-        )
-        pyright_clean = MagicMock(broken=False, failing_subprojects=[], detail='')
-
-        with (
-            patch('orchestrator.merge_lane.gates._check_post_merge_equivalence', AsyncMock(return_value=[])),
-            patch('orchestrator.merge_lane.gates._check_post_merge_pyright', AsyncMock(return_value=pyright_clean)),
-        ):
-            outcome = await _finalize_advanced_merge(
-                git_ops, req, None,
-                merge_commit_fallback='fallback-sha',
-                base_sha='base-sha',
-                started_monotonic=0.0,
-                cas_retries=cas_retries,
-                timeouts=timeouts,
-                enospc_retries=enospc_retries,
-                chain_ctx=chain_ctx,
-                merged_branch_tip='oldtip',
-            )
-
-        assert outcome.status == 'done'
-        assert 't-done-pop' not in counts  # popped on clean landing
-
-    async def _run_chaining_driver(
-        self, tmp_path: Path, config: OrchestratorConfig,
-        event_store: EventStore | None = None,
-    ) -> tuple[asyncio.Queue[MergeRequest], dict[str, int], MergeRequest]:
-        """Shared driver: run the SUPERSET chain path, return (queue, counts, gen_next).
-
-        Replicates the setup from test_chain_ctx_superset_advance_returns_superseded_and_enqueues.
-        After this returns:
-        - counts['t-chain'] == 1 (incremented by _maybe_auto_chain_generation)
-        - queue.qsize() == 1 (gen_next request enqueued)
-        - gen_next = queue.get_nowait() has its own result future
-
-        *event_store* is the store _finalize_advanced_merge runs with, so the chain's
-        enqueue_merge_request registers its _on_finalized callback against it (and
-        emits merge_finalized there) — enabling coexistence tests that verify both
-        callbacks fire on the same future.
-        """
-        from orchestrator.merge_lane.tip_relation import TipRelation
-        from orchestrator.merge_lane.worker import (
-            MergeRequest,
-            _finalize_advanced_merge,
-            _GenerationChainContext,
-            _maybe_auto_chain_generation,
-        )
-
-        git_ops = self._make_git_ops()
-        fut: asyncio.Future = asyncio.get_running_loop().create_future()
-        req = MergeRequest(
-            task_id='task-chain',
-            branch=QueuedBranch.parse('task/t-chain', config.git.branch_prefix),
-            worktree=tmp_path,
-            pre_rebased=False,
-            task_files=None,
-            module_configs=[],
-            config=config,
-            result=fut,
-            generation=1,
-        )
-        cas_retries, timeouts, enospc_retries = self._primed_dicts(req.task_id)
-        queue: asyncio.Queue[MergeRequest] = asyncio.Queue()
-        counts: dict[str, int] = {}
-        chain_ctx = _GenerationChainContext(
-            queue=queue, counts=counts, max_auto_generations=2,
-            maybe_auto_chain_generation=_maybe_auto_chain_generation,
-        )
-
-        with (
-            patch('orchestrator.merge_lane.gates.AUTO_CHAIN_GENERATIONS_ENABLED', True),
-            patch('orchestrator.merge_lane.gates._check_post_merge_equivalence', AsyncMock(return_value=['f.py'])),
-            patch('orchestrator.merge_lane.gates._check_post_merge_pyright', AsyncMock()),
-            patch('orchestrator.merge_lane.worker.run_in_worktree_triple', AsyncMock(return_value=(0, 'newhead\n', ''))),
-            patch('orchestrator.merge_lane.gates.run_in_worktree_triple', AsyncMock(return_value=(0, 'newhead\n', ''))),
-            patch('orchestrator.merge_lane.worker.classify_tip_relation', AsyncMock(return_value=TipRelation.SUPERSET)),
-        ):
-            outcome = await _finalize_advanced_merge(
-                git_ops, req, event_store,
-                merge_commit_fallback='fallback-sha',
-                base_sha='base-sha',
-                started_monotonic=0.0,
-                cas_retries=cas_retries,
-                timeouts=timeouts,
-                enospc_retries=enospc_retries,
-                chain_ctx=chain_ctx,
-                merged_branch_tip='oldtip',
-            )
-
-        assert outcome.status == 'superseded', f'driver: expected superseded; got {outcome.status!r}'
-        assert queue.qsize() == 1, f'driver: expected 1 item on queue; got {queue.qsize()}'
-        assert counts.get('t-chain') == 1, (
-            f'driver: expected counts[task/t-chain]==1; got {counts!r}'
-        )
-        gen_next = queue.get_nowait()
-        return queue, counts, gen_next
-
-    async def test_chained_request_blocked_terminal_pops_counter(
-        self, tmp_path: Path, config: OrchestratorConfig,
-    ) -> None:
-        """(d) gen_next resolves 'blocked' → counts[branch] must be popped (counter leaked today).
-
-        RED today: no cleanup callback on gen_next.result, so counts persists
-        on non-'done'/non-bound-exceeded terminals.
-        """
-        from orchestrator.merge_lane.worker import MergeOutcome
-
-        _queue, counts, gen_next = await self._run_chaining_driver(tmp_path, config)
-
-        # Resolve gen_next's own future with a non-'done', non-'superseded' terminal
-        gen_next.result.set_result(MergeOutcome('blocked', reason='equivalence drop'))
-        # Pump the event loop so any done-callbacks fire
-        for _ in range(5):
-            await asyncio.sleep(0)
-
-        assert 't-chain' not in counts, (
-            f'blocked terminal must pop the chain counter; counts={counts!r}'
-        )
-
-    async def test_chained_request_cancelled_terminal_pops_counter(
-        self, tmp_path: Path, config: OrchestratorConfig,
-    ) -> None:
-        """(e) gen_next.result cancelled → counts[branch] must be popped.
-
-        RED today: no cleanup callback on gen_next.result.
-        """
-        _queue, counts, gen_next = await self._run_chaining_driver(tmp_path, config)
-
-        gen_next.result.cancel()
-        for _ in range(5):
-            await asyncio.sleep(0)
-
-        assert 't-chain' not in counts, (
-            f'cancellation must pop the chain counter; counts={counts!r}'
-        )
-
-    async def test_chained_request_superseded_terminal_keeps_counter(
-        self, tmp_path: Path, config: OrchestratorConfig,
-    ) -> None:
-        """(f) NEGATIVE: gen_next resolves 'superseded' → counter must NOT be popped.
-
-        'superseded' hands the lineage to a gen-(n+2) successor that inherits the
-        counter; popping here would reset the MAX_AUTO_CHAINED_GENERATIONS bound to 0
-        every generation.  This test guards against an over-broad fix.
-
-        PASSES today (no cleanup callback) and must STILL PASS after the fix.
-        """
-        from orchestrator.merge_lane.worker import MergeOutcome
-
-        _queue, counts, gen_next = await self._run_chaining_driver(tmp_path, config)
-
-        gen_next.result.set_result(MergeOutcome('superseded', superseded_by='mr-next', merge_sha='s'))
-        for _ in range(5):
-            await asyncio.sleep(0)
-
-        assert counts.get('t-chain') == 1, (
-            f"superseded must NOT pop the chain counter (lineage continues); counts={counts!r}"
-        )
-
-    async def test_both_callbacks_coexist_on_gen_next_result(
-        self, tmp_path: Path, config: OrchestratorConfig,
-    ) -> None:
-        """(g) COEXISTENCE: _cleanup_chain_counter and _on_finalized both fire.
-
-        Both done-callbacks are registered on gen_next.result independently:
-        - _cleanup_chain_counter pops counts[branch] on non-'superseded' terminals
-        - _on_finalized (from enqueue_merge_request) emits the merge_finalized row
-
-        This test verifies they coexist on the same future — a regression that
-        accidentally *replaced* rather than *added* the callback would leave
-        no merge_finalized row (or the counter un-popped) and be caught here.
-
-        Strategy: give the driver a real EventStore so enqueue_merge_request wires
-        _on_finalized to it, then resolve gen_next 'blocked' and assert both
-        side-effects are observed.
-        """
-        from orchestrator.merge_lane.worker import MergeOutcome
-
-        event_store = EventStore(db_path=tmp_path / 'runs.db', run_id='chain-run')
-        _queue, counts, gen_next = await self._run_chaining_driver(
-            tmp_path, config, event_store=event_store,
-        )
-
-        # Resolve gen_next with a non-'superseded' terminal so _cleanup fires.
-        gen_next.result.set_result(MergeOutcome('blocked', reason='equivalence drop'))
-        for _ in range(5):
-            await asyncio.sleep(0)
-
-        # _cleanup_chain_counter must have fired: counter popped.
-        assert 't-chain' not in counts, (
-            f'coexistence: _cleanup_chain_counter did not fire; counts={counts!r}'
-        )
-        # _on_finalized must have fired: the merge_finalized row is durable.
-        row = event_store.latest_merge_finalized(request_id=gen_next.request_id)
-        assert row is not None, (
-            f'coexistence: _on_finalized did not fire; no merge_finalized row '
-            f'for request_id={gen_next.request_id!r}'
-        )
-        assert row['state'] == 'blocked', (
-            f'coexistence: merge_finalized carries wrong state; got {row["state"]!r}'
-        )
-        assert row['branch'] == 't-chain', (
-            f'coexistence: merge_finalized carries wrong branch; got {row["branch"]!r}'
-        )
-
     # step-9 RED — merged_tip forwarding and blocked-but-landed observability
     # -----------------------------------------------------------------------
     # These tests will be RED until step-10 adds _resolve_second_parent and
@@ -14470,10 +13984,7 @@ class TestFinalizeAdvancedMerge:
         RED until step-10: currently merge_sha is not set on the blocked outcome
         (MergeOutcome('blocked', ...) — defaults to None).
         """
-        from orchestrator.merge_lane.worker import (
-            POST_MERGE_EQUIVALENCE_FAILED_REASON_PREFIX,
-            _finalize_advanced_merge,
-        )
+        from orchestrator.merge_lane.worker import _finalize_advanced_merge
 
         ADVANCED = 'deadbeef1234'
 
@@ -17382,7 +16893,7 @@ class TestDecideAttachAction:
         assert decide_attach_action(TipRelation.SUPERSET, verifying=False) is AttachAction.RESNAPSHOT
 
     async def test_superset_verifying(self):
-        """SUPERSET + verifying → ATTACH_AND_CHAIN (gen-2 chaining, γ2)."""
+        """SUPERSET + verifying → ATTACH_AND_CHAIN (the new tip gets its own merge and verify)."""
         from orchestrator.merge_lane.tip_relation import (
             AttachAction,
             TipRelation,
@@ -17426,340 +16937,27 @@ class TestDecideAttachAction:
 
 
 # ---------------------------------------------------------------------------
-# TestMaybeAutoChainGeneration — γ2 step-07/08/09/10: _maybe_auto_chain_generation
+# TestMergedBranchTipReachesFinalize — the tip a merge was built from
 # ---------------------------------------------------------------------------
 
 
 @pytest.mark.asyncio
-class TestMaybeAutoChainGeneration:
-    """Unit tests for the _maybe_auto_chain_generation module-level helper (γ2)."""
+class TestMergedBranchTipReachesFinalize:
+    """The branch tip a merge was built from reaches _finalize_advanced_merge,
+    whose equivalence gate compares it when the landing records no second parent."""
 
-    def _make_req(
-        self,
-        tmp_path: Path,
-        config: OrchestratorConfig,
-        *,
-        branch: str = 'task/t1',
-        generation: int = 1,
-    ) -> MergeRequest:
-        # Called from @pytest.mark.asyncio tests — get_running_loop() is always valid here.
-        fut: asyncio.Future[MergeOutcome] = asyncio.get_running_loop().create_future()
-        return MergeRequest(
-            task_id='t1',
-            branch=QueuedBranch.parse(branch, config.git.branch_prefix),
-            worktree=tmp_path,
-            pre_rebased=False,
-            task_files=None,
-            module_configs=[],
-            config=config,
-            result=fut,
-            generation=generation,
-        )
-
-    async def test_merged_branch_tip_none_returns_none(
-        self, tmp_path: Path, config: OrchestratorConfig,
-    ) -> None:
-        """(1) merged_branch_tip=None → returns None, queue stays empty."""
-        from orchestrator.merge_lane.worker import _maybe_auto_chain_generation
-
-        queue: asyncio.Queue[MergeRequest] = asyncio.Queue()
-        req = self._make_req(tmp_path, config)
-        git_ops = MagicMock()
-        event_store = MagicMock()
-
-        result = await _maybe_auto_chain_generation(
-            req, 'sha-adv', git_ops, event_store,
-            merged_branch_tip=None,
-            counts={},
-            queue=queue,
-            max_auto_generations=2,
-        )
-
-        assert result is None
-        assert queue.empty()
-
-    async def test_head_equals_merged_tip_returns_none(
-        self, tmp_path: Path, config: OrchestratorConfig,
-    ) -> None:
-        """(2) current HEAD == merged_branch_tip → genuine drop, returns None."""
-        from orchestrator.merge_lane.worker import _maybe_auto_chain_generation
-
-        queue: asyncio.Queue[MergeRequest] = asyncio.Queue()
-        req = self._make_req(tmp_path, config)
-        git_ops = MagicMock()
-        git_ops.project_root = tmp_path
-        event_store = MagicMock()
-        tip = 'aaabbbccc'
-
-        with patch('orchestrator.merge_lane.worker.run_in_worktree_triple', AsyncMock(return_value=(0, tip + '\n', ''))):
-            result = await _maybe_auto_chain_generation(
-                req, 'sha-adv', git_ops, event_store,
-                merged_branch_tip=tip,
-                counts={},
-                queue=queue,
-                max_auto_generations=2,
-            )
-
-        assert result is None
-        assert queue.empty()
-
-    async def test_superset_within_bound_chains(
-        self, tmp_path: Path, config: OrchestratorConfig,
-    ) -> None:
-        """(3) SUPERSET advance within bound → returns MergeOutcome('superseded'),
-        enqueues gen-(n+1) request, increments counts[branch]."""
-        from orchestrator.merge_lane.tip_relation import TipRelation
-        from orchestrator.merge_lane.worker import _maybe_auto_chain_generation
-
-        queue: asyncio.Queue[MergeRequest] = asyncio.Queue()
-        req = self._make_req(tmp_path, config, branch='task/t1', generation=1)
-        git_ops = MagicMock()
-        git_ops.project_root = tmp_path
-        event_store = MagicMock()
-        current_head = 'newhead111'
-        merged_tip = 'oldtip000'
-        counts: dict[str, int] = {}
-
-        with (
-            patch('orchestrator.merge_lane.worker.run_in_worktree_triple', AsyncMock(return_value=(0, current_head + '\n', ''))),
-            patch('orchestrator.merge_lane.worker.classify_tip_relation', AsyncMock(return_value=TipRelation.SUPERSET)),
-        ):
-            result = await _maybe_auto_chain_generation(
-                req, 'sha-adv', git_ops, event_store,
-                merged_branch_tip=merged_tip,
-                counts=counts,
-                queue=queue,
-                max_auto_generations=2,
-            )
-
-        assert result is not None
-        assert result.status == 'superseded'
-        assert result.superseded_by is not None
-        assert result.superseded_by.startswith('mr-')
-        assert result.merge_sha == 'sha-adv'
-        # Queue has the gen-(n+1) request
-        assert queue.qsize() == 1
-        chained = queue.get_nowait()
-        assert chained.request_id != req.request_id
-        assert chained.generation == 2
-        assert chained.snapshot_tip == current_head
-        assert chained.pre_rebased is False
-        assert chained.branch == req.branch
-        assert chained.task_id == req.task_id
-        assert result.superseded_by == chained.request_id
-        # counts incremented
-        assert counts[req.branch.bare_id] == 1
-
-    async def test_the_chained_request_is_queued_at_its_tasks_tier(
-        self, tmp_path: Path, git_repo: Path, git_ops: GitOps, config: OrchestratorConfig,
-    ) -> None:
-        """The gen-(n+1) request's merge_queued row carries the task's tier
-        (task 10118), driven by real git: HEAD advanced past the merged tip."""
-        from orchestrator.merge_lane.worker import _maybe_auto_chain_generation
-
-        req = self._make_req(git_repo, config, branch='task/t1', generation=1)
-        merged_tip = subprocess.run(
-            ['git', 'rev-parse', 'HEAD'], cwd=git_repo, check=True,
-            capture_output=True, text=True,
-        ).stdout.strip()
-        subprocess.run(
-            ['git', 'commit', '--allow-empty', '-m', 'advance'], cwd=git_repo, check=True,
-            capture_output=True,
-        )
-        store = EventStore(tmp_path / 'events.db', 'run-10118')
-
-        outcome = await _maybe_auto_chain_generation(
-            req, 'sha-adv', git_ops, store,
-            merged_branch_tip=merged_tip,
-            counts={},
-            queue=asyncio.Queue(),
-            max_auto_generations=2,
-            task_priority=lambda task_id: TaskPriority(tier='high', pinned=False, base_tier='high'),
-        )
-
-        assert outcome is not None and outcome.status == 'superseded'
-        [row] = [
-            r.get('data') or {}
-            for r in store.fetch_events_by_type_all_runs(EventType.merge_queued)
-            if (r.get('data') or {}).get('request_id') == outcome.superseded_by
-        ]
-        assert (row.get('tier'), row.get('pinned')) == ('high', False)
-
-    async def test_divergent_resolves_to_superset_chains(
-        self, tmp_path: Path, config: OrchestratorConfig,
-    ) -> None:
-        """(4) DIVERGENT → resolve_divergent → SUPERSET → chains."""
-        from orchestrator.merge_lane.tip_relation import TipRelation
-        from orchestrator.merge_lane.worker import _maybe_auto_chain_generation
-
-        queue: asyncio.Queue[MergeRequest] = asyncio.Queue()
-        req = self._make_req(tmp_path, config, branch='task/t1', generation=1)
-        git_ops = MagicMock()
-        git_ops.project_root = tmp_path
-        event_store = MagicMock()
-        current_head = 'divhead222'
-        counts: dict[str, int] = {}
-
-        with (
-            patch('orchestrator.merge_lane.worker.run_in_worktree_triple', AsyncMock(return_value=(0, current_head + '\n', ''))),
-            patch('orchestrator.merge_lane.worker.classify_tip_relation', AsyncMock(return_value=TipRelation.DIVERGENT)),
-            patch('orchestrator.merge_lane.worker.resolve_divergent', AsyncMock(return_value=TipRelation.SUPERSET)),
-        ):
-            result = await _maybe_auto_chain_generation(
-                req, 'sha-adv', git_ops, event_store,
-                merged_branch_tip='oldtip000',
-                counts=counts,
-                queue=queue,
-                max_auto_generations=2,
-            )
-
-        assert result is not None
-        assert result.status == 'superseded'
-        assert queue.qsize() == 1
-
-    async def test_divergent_resolves_to_subset_returns_none(
-        self, tmp_path: Path, config: OrchestratorConfig,
-    ) -> None:
-        """(4b) DIVERGENT → resolve_divergent → SUBSET (patch-contained) → returns None."""
-        from orchestrator.merge_lane.tip_relation import TipRelation
-        from orchestrator.merge_lane.worker import _maybe_auto_chain_generation
-
-        queue: asyncio.Queue[MergeRequest] = asyncio.Queue()
-        req = self._make_req(tmp_path, config)
-        git_ops = MagicMock()
-        git_ops.project_root = tmp_path
-        event_store = MagicMock()
-
-        with (
-            patch('orchestrator.merge_lane.worker.run_in_worktree_triple', AsyncMock(return_value=(0, 'divhead333\n', ''))),
-            patch('orchestrator.merge_lane.worker.classify_tip_relation', AsyncMock(return_value=TipRelation.DIVERGENT)),
-            patch('orchestrator.merge_lane.worker.resolve_divergent', AsyncMock(return_value=TipRelation.SUBSET)),
-        ):
-            result = await _maybe_auto_chain_generation(
-                req, 'sha-adv', git_ops, event_store,
-                merged_branch_tip='oldtip000',
-                counts={},
-                queue=queue,
-                max_auto_generations=2,
-            )
-
-        assert result is None
-        assert queue.empty()
-
-    # γ2 step-09/10 — bound enforcement
-    async def test_bound_exceeded_returns_blocked_and_resets_counter(
-        self, tmp_path: Path, config: OrchestratorConfig,
-    ) -> None:
-        """counts already at MAX_AUTO_CHAINED_GENERATIONS → escalate, reset counter."""
-        from orchestrator.merge_lane.tip_relation import TipRelation
-        from orchestrator.merge_lane.worker import (
-            POST_MERGE_EQUIVALENCE_FAILED_REASON_PREFIX,
-            _maybe_auto_chain_generation,
-        )
-
-        queue: asyncio.Queue[MergeRequest] = asyncio.Queue()
-        req = self._make_req(tmp_path, config, branch='task/t-bound')
-        git_ops = MagicMock()
-        git_ops.project_root = tmp_path
-        event_store = MagicMock()
-        # Pre-populate counter at max
-        counts: dict[str, int] = {'t-bound': 2}
-
-        with (
-            patch('orchestrator.merge_lane.worker.run_in_worktree_triple', AsyncMock(return_value=(0, 'newhead777\n', ''))),
-            patch('orchestrator.merge_lane.worker.classify_tip_relation', AsyncMock(return_value=TipRelation.SUPERSET)),
-        ):
-            result = await _maybe_auto_chain_generation(
-                req, 'sha-adv', git_ops, event_store,
-                merged_branch_tip='oldtip000',
-                counts=counts,
-                queue=queue,
-                max_auto_generations=2,
-            )
-
-        assert result is not None
-        assert result.status == 'blocked'
-        assert result.reason.startswith(POST_MERGE_EQUIVALENCE_FAILED_REASON_PREFIX)
-        assert '2' in result.reason  # mentions the bound
-        assert queue.empty()  # NO new request enqueued
-        # Counter reset (popped)
-        assert 't-bound' not in counts
-
-    async def test_consecutive_sequence_first_two_chain_third_escalates(
-        self, tmp_path: Path, config: OrchestratorConfig,
-    ) -> None:
-        """Sequence: advance-1 → counts=1, advance-2 → counts=2, advance-3 → escalate + reset."""
-        from orchestrator.merge_lane.tip_relation import TipRelation
-        from orchestrator.merge_lane.worker import _maybe_auto_chain_generation
-
-        queue: asyncio.Queue[MergeRequest] = asyncio.Queue()
-        req = self._make_req(tmp_path, config, branch='task/t-seq')
-        git_ops = MagicMock()
-        git_ops.project_root = tmp_path
-        event_store = MagicMock()
-        counts: dict[str, int] = {}
-        heads = iter(['head1\n', 'head2\n', 'head3\n'])
-
-        with (
-            patch('orchestrator.merge_lane.worker.run_in_worktree_triple', AsyncMock(side_effect=lambda *a, **kw: (0, next(heads), ''))),
-            patch('orchestrator.merge_lane.worker.classify_tip_relation', AsyncMock(return_value=TipRelation.SUPERSET)),
-        ):
-            # First advance → chain
-            r1 = await _maybe_auto_chain_generation(
-                req, 'sha1', git_ops, event_store,
-                merged_branch_tip='old0', counts=counts, queue=queue, max_auto_generations=2,
-            )
-            assert r1 is not None and r1.status == 'superseded'
-            assert counts.get('t-seq') == 1
-            _ = queue.get_nowait()  # drain
-
-            # Second advance → chain
-            r2 = await _maybe_auto_chain_generation(
-                req, 'sha2', git_ops, event_store,
-                merged_branch_tip='head1', counts=counts, queue=queue, max_auto_generations=2,
-            )
-            assert r2 is not None and r2.status == 'superseded'
-            assert counts.get('t-seq') == 2
-            _ = queue.get_nowait()  # drain
-
-            # Third advance → escalate
-            r3 = await _maybe_auto_chain_generation(
-                req, 'sha3', git_ops, event_store,
-                merged_branch_tip='head2', counts=counts, queue=queue, max_auto_generations=2,
-            )
-            assert r3 is not None and r3.status == 'blocked'
-            assert queue.empty()
-            assert 't-seq' not in counts  # reset
-
-
-# ---------------------------------------------------------------------------
-# TestLaneGenerationChain — γ2 step-13/14: merge-lane wiring
-# ---------------------------------------------------------------------------
-
-
-@pytest.mark.asyncio
-class TestLaneGenerationChain:
-    """The lane's γ2 generation-chain wiring on a real single-branch landing."""
-
-    async def test_lane_passes_chain_ctx_and_merged_branch_tip(
+    async def test_lane_passes_the_merged_branch_tip(
         self, git_ops: GitOps, config: OrchestratorConfig,
     ) -> None:
         """A landed MergeRequest reaches _finalize_advanced_merge with
-        chain_ctx(queue=the lane's queue, counts=the lane's generation-chain
-        counts, max=MAX_AUTO_CHAINED_GENERATIONS) and merged_branch_tip == the
-        branch HEAD the merge was built from."""
-        from orchestrator.merge_lane.worker import (
-            MAX_AUTO_CHAINED_GENERATIONS,
-            _GenerationChainContext,
-        )
-
-        wt = await _make_branch_with_file(git_ops, 'chain-wt', 'chain.py', 'x = 1\n')
+        merged_branch_tip == the branch HEAD the merge was built from."""
+        wt = await _make_branch_with_file(git_ops, 'tip-wt', 'tip.py', 'x = 1\n')
         _, branch_head_out, _ = await _run(['git', 'rev-parse', 'HEAD'], cwd=wt)
         branch_head_sha = branch_head_out.strip()
 
         queue: asyncio.Queue[MergeRequest] = asyncio.Queue()
         lane = make_lane(git_ops, queue)
-        req = _make_request('wt-1', 'chain-wt', wt, config)
+        req = _make_request('wt-1', 'tip-wt', wt, config)
         finalize_mock = AsyncMock(return_value=MergeOutcome('done', merge_sha='adv-sha'))
 
         with patch('orchestrator.merge_lane.worker._finalize_advanced_merge', finalize_mock):
@@ -17767,26 +16965,10 @@ class TestLaneGenerationChain:
 
         assert outcome is not None and outcome.status == 'done'
         finalize_mock.assert_awaited_once()
-        _call_kwargs = finalize_mock.call_args.kwargs
-        assert 'chain_ctx' in _call_kwargs, 'chain_ctx not passed to _finalize_advanced_merge'
-        ctx: _GenerationChainContext = _call_kwargs['chain_ctx']
-        assert ctx.queue is queue
-        assert ctx.counts is lane._generation_chain_counts
-        assert ctx.max_auto_generations == MAX_AUTO_CHAINED_GENERATIONS
-        assert _call_kwargs.get('merged_branch_tip') == branch_head_sha
-
-
-# ---------------------------------------------------------------------------
-# TestSMWGenerationChain — γ2 step-15/16: SpeculativeMergeWorker wiring
-# ---------------------------------------------------------------------------
-
-
-@pytest.mark.asyncio
-class TestSMWGenerationChain:
-    """Unit tests for SpeculativeMergeWorker γ2 generation-chain wiring (step-15 RED / step-16 GREEN)."""
+        assert finalize_mock.call_args.kwargs.get('merged_branch_tip') == branch_head_sha
 
     async def test_speculative_item_has_merged_branch_tip(self) -> None:
-        """(a) RealMergeItem can carry merged_branch_tip (default None).
+        """RealMergeItem can carry merged_branch_tip (default None).
 
         merged_branch_tip is a RealMergeItem-only field (task ο); a DecidedItem
         has no such field at all, so this is exercised on the REAL variant.
@@ -17811,25 +16993,11 @@ class TestSMWGenerationChain:
         )
         assert item2.merged_branch_tip == 'T1'
 
-    async def test_smw_init_has_generation_chain_counts(self) -> None:
-        """(b) SpeculativeMergeWorker.__init__ initialises self._generation_chain_counts == {}."""
-        queue: asyncio.Queue = asyncio.Queue()
-        worker = SpeculativeMergeWorker(MagicMock(), queue)
-        assert hasattr(worker, '_generation_chain_counts')
-        assert worker._generation_chain_counts == {}
-
-    async def test_verify_and_advance_passes_chain_ctx_and_merged_branch_tip(
+    async def test_verify_and_advance_passes_the_merged_branch_tip(
         self, tmp_path: Path, config: OrchestratorConfig,
     ) -> None:
-        """(c) _verify_and_advance on an item with merged_branch_tip='T1' through a
-        successful advance awaits _finalize_advanced_merge with chain_ctx
-        (queue=self._queue, counts=self._generation_chain_counts,
-        max=MAX_AUTO_CHAINED_GENERATIONS) and merged_branch_tip=='T1'."""
-        from orchestrator.merge_lane.worker import (
-            MAX_AUTO_CHAINED_GENERATIONS,
-            _GenerationChainContext,
-        )
-
+        """An item with merged_branch_tip='T1' driven through a successful advance
+        awaits _finalize_advanced_merge with merged_branch_tip=='T1'."""
         queue: asyncio.Queue = asyncio.Queue()
         git_ops = MagicMock()
         # A REAL path, not the auto-specced child mock.  _finalize_advanced_merge
@@ -17887,43 +17055,23 @@ class TestSMWGenerationChain:
 
         assert advanced is True
         finalize_mock.assert_awaited_once()
-        _call_kwargs = finalize_mock.call_args.kwargs
-        assert 'chain_ctx' in _call_kwargs, 'chain_ctx not passed to _finalize_advanced_merge'
-        ctx: _GenerationChainContext = _call_kwargs['chain_ctx']
-        assert ctx.queue is queue
-        assert ctx.counts is worker._generation_chain_counts
-        assert ctx.max_auto_generations == MAX_AUTO_CHAINED_GENERATIONS
-        assert _call_kwargs.get('merged_branch_tip') == 'T1'
+        assert finalize_mock.call_args.kwargs.get('merged_branch_tip') == 'T1'
 
 
 # ---------------------------------------------------------------------------
-# TestTrainEquivalenceNeverAutoChains — γ2 step-17 RED / step-18 GREEN
+# TestTrainEquivalenceFailure — PRD D9 / boundary test 12
 # ---------------------------------------------------------------------------
 
 
 @pytest.mark.asyncio
-class TestTrainEquivalenceNeverAutoChains:
-    """PRD D9 / boundary test 12 regression guard.
+class TestTrainEquivalenceFailure:
+    """A train whose landing fails the equivalence gate ends there."""
 
-    _do_train_merge must NEVER auto-chain on equivalence failure.  Trains are
-    multi-waiter (all members share a single git branch tip), so only the
-    single-branch SpeculativeMergeWorker paths should grow with
-    new delta commits.  The ``chain_ctx=None`` default on
-    ``_finalize_advanced_merge`` guarantees this; these tests lock that
-    invariant in.
-    """
-
-    async def test_train_equiv_failure_returns_blocked_not_superseded(
+    async def test_a_train_equivalence_failure_blocks_and_enqueues_nothing(
         self, git_ops: GitOps, config: OrchestratorConfig,
     ) -> None:
-        """Equivalence failure on a GroupMergeRequest returns 'blocked' (not 'superseded')
-        and leaves the worker queue empty — no auto-chain, no delta re-queue.
-
-        PRD D9: trains are bit-identical single-waiter merges; the γ2 chain
-        mechanism applies ONLY to single-branch MergeRequest paths.
-        """
-        from orchestrator.merge_lane.worker import POST_MERGE_EQUIVALENCE_FAILED_REASON_PREFIX
-
+        """An equivalence failure on a GroupMergeRequest returns 'blocked' with the
+        equivalence reason and leaves the lane's queue empty."""
         req = await _make_stacked_train(git_ops, config)
         queue: asyncio.Queue[MergeRequest] = asyncio.Queue()
         # The patch below still reaches the train's equivalence gate under an
@@ -17937,46 +17085,14 @@ class TestTrainEquivalenceNeverAutoChains:
             outcome = await merge_through_lane(lane, queue, req)
 
         assert outcome is not None, 'expected a MergeOutcome, got None'
-        # (a) Outcome is 'blocked', not 'superseded' — trains never auto-chain
         assert outcome.status == 'blocked', (
             f'train equiv-failure must return blocked, got: {outcome!r}'
         )
-        # (b) Reason carries the equivalence prefix
         assert outcome.reason is not None
         assert outcome.reason.startswith(POST_MERGE_EQUIVALENCE_FAILED_REASON_PREFIX), (
             f'expected equiv prefix, got: {outcome.reason!r}'
         )
-        # (c) Queue is empty — no gen-(n+1) request was enqueued for the train
-        assert queue.empty(), (
-            'no gen-(n+1) request should be enqueued for train equiv-failure '
-            '(PRD D9: trains never auto-chain)'
-        )
-
-    async def test_do_train_merge_finalize_called_with_no_chain_ctx(
-        self, git_ops: GitOps, config: OrchestratorConfig,
-    ) -> None:
-        """_do_train_merge calls _finalize_advanced_merge WITHOUT chain_ctx (default None).
-
-        Asserts the chain_ctx=None invariant at the call site so any future
-        change that accidentally wires chain_ctx into the train path is caught
-        immediately.  Trains must stay bit-identical and single-waiter (PRD D9).
-        """
-        req = await _make_stacked_train(git_ops, config)
-        queue: asyncio.Queue[MergeRequest] = asyncio.Queue()
-        lane = make_lane(git_ops, queue)
-
-        finalize_mock = AsyncMock(return_value=MergeOutcome('done', merge_sha='adv-sha'))
-
-        with patch('orchestrator.merge_lane.worker._finalize_advanced_merge', finalize_mock):
-            await merge_through_lane(lane, queue, req)
-
-        finalize_mock.assert_awaited_once()
-        call_kwargs = finalize_mock.call_args.kwargs
-        # chain_ctx must be absent or explicitly None — trains never auto-chain (PRD D9)
-        assert call_kwargs.get('chain_ctx') is None, (
-            f'_do_train_merge must not pass chain_ctx to _finalize_advanced_merge; '
-            f'got chain_ctx={call_kwargs.get("chain_ctx")!r}'
-        )
+        assert queue.empty(), 'a train equivalence failure must enqueue no request'
 
 
 # ---------------------------------------------------------------------------
@@ -18017,11 +17133,11 @@ async def _setup_two_source_entry(
 
 @pytest.mark.asyncio
 class TestBoundaryTableWorkerEntry:
-    """PRD §8 boundary-test table: scenarios 9, 11, 12, 13 at the worker/entry seam.
+    """PRD §8 boundary-test table: scenarios 9, 12, 13 at the worker/entry seam.
 
     One method per §8 row.  Reuses git_repo / git_config / git_ops / config /
     _make_request / _mock_verify_pass / _make_branch_with_file fixtures and
-    the TestAttachFanOut / TestMaybeAutoChainGeneration patterns.
+    the TestAttachFanOut patterns.
     """
 
     @pytest.mark.timeout(60)
@@ -18112,152 +17228,23 @@ class TestBoundaryTableWorkerEntry:
         merge_lines = [ln for ln in merge_log.splitlines() if ln.strip()]
         assert len(merge_lines) >= 1, 'at least one merge commit must exist on main'
 
-    @pytest.mark.timeout(VERIFY_CLI_PER_TEST_TIMEOUT)
-    async def test_scenario_11_generation_chain_escalation(
-        self, tmp_path: Path, config: OrchestratorConfig,  # type: ignore[name-defined]
-        monkeypatch,
-    ) -> None:
-        """Row 11: generation chain + 3rd-advance escalation.
-
-        With AUTO_CHAIN_GENERATIONS_ENABLED=True: drive _finalize_advanced_merge
-        through two SUPERSET advances (gen-1→superseded, gen-2→superseded),
-        then assert a 3rd advance exceeds MAX_AUTO_CHAINED_GENERATIONS=2 and
-        returns 'blocked' (escalate_to_human).  Assert gen-1's outcome
-        carries superseded_by == gen-2 request_id.
-        Reuses TestMaybeAutoChainGeneration._make_req and the flag-flip pattern.
-        """
-        from orchestrator.merge_lane.tip_relation import TipRelation
-        from orchestrator.merge_lane.worker import (
-            MAX_AUTO_CHAINED_GENERATIONS,
-            POST_MERGE_EQUIVALENCE_FAILED_REASON_PREFIX,
-            MergeRequest,
-            _maybe_auto_chain_generation,
-        )
-
-        monkeypatch.setattr('orchestrator.merge_lane.gates.AUTO_CHAIN_GENERATIONS_ENABLED', True)
-
-        git_ops_mock = MagicMock()
-        event_store_mock = MagicMock()
-
-        def _make_mq_req(generation: int = 1) -> MergeRequest:
-            fut: asyncio.Future = asyncio.get_running_loop().create_future()
-            return MergeRequest(
-                task_id='t11',
-                branch=QueuedBranch.parse('task/t11', config.git.branch_prefix),
-                worktree=tmp_path,
-                pre_rebased=False,
-                task_files=None,
-                module_configs=[],
-                config=config,
-                result=fut,
-                generation=generation,
-            )
-
-        queue: asyncio.Queue[MergeRequest] = asyncio.Queue()
-        counts: dict[str, int] = {}
-
-        # ── First advance: gen-1 SUPERSET → superseded, enqueues gen-2 ────
-        req1 = _make_mq_req(generation=1)
-        with (
-            patch('orchestrator.merge_lane.worker.run_in_worktree_triple', AsyncMock(return_value=(0, 'newhead1\n', ''))),
-            patch('orchestrator.merge_lane.worker.classify_tip_relation', AsyncMock(return_value=TipRelation.SUPERSET)),
-        ):
-            result1 = await _maybe_auto_chain_generation(
-                req1, 'sha-adv1', git_ops_mock, event_store_mock,
-                merged_branch_tip='oldtip1',
-                counts=counts,
-                queue=queue,
-                max_auto_generations=MAX_AUTO_CHAINED_GENERATIONS,
-            )
-
-        assert result1 is not None, 'gen-1 must be superseded'
-        assert result1.status == 'superseded', f'Expected superseded, got: {result1.status}'
-        assert result1.superseded_by is not None and result1.superseded_by.startswith('mr-'), (
-            f'superseded_by must be a valid request_id: {result1.superseded_by!r}'
-        )
-        gen2_rid = result1.superseded_by
-        assert queue.qsize() == 1, f'gen-2 request must be enqueued, qsize={queue.qsize()}'
-        req2 = queue.get_nowait()
-        assert req2.generation == 2, f'gen-2 request must have generation=2, got: {req2.generation}'
-        assert req2.request_id == gen2_rid, f'request_id must match superseded_by: {req2.request_id!r}'
-        assert counts['t11'] == 1, f'counts must be 1 after first advance: {counts}'
-
-        # ── Second advance: gen-2 SUPERSET → superseded, enqueues gen-3 ──
-        with (
-            patch('orchestrator.merge_lane.worker.run_in_worktree_triple', AsyncMock(return_value=(0, 'newhead2\n', ''))),
-            patch('orchestrator.merge_lane.worker.classify_tip_relation', AsyncMock(return_value=TipRelation.SUPERSET)),
-        ):
-            result2 = await _maybe_auto_chain_generation(
-                req2, 'sha-adv2', git_ops_mock, event_store_mock,
-                merged_branch_tip='oldtip2',
-                counts=counts,
-                queue=queue,
-                max_auto_generations=MAX_AUTO_CHAINED_GENERATIONS,
-            )
-
-        assert result2 is not None and result2.status == 'superseded', (
-            f'gen-2 must be superseded, got: {result2}'
-        )
-        assert counts['t11'] == 2, f'counts must be 2 after second advance: {counts}'
-
-        # ── Third advance: counts at MAX → escalate, returns blocked ─────
-        req3 = queue.get_nowait()
-        with (
-            patch('orchestrator.merge_lane.worker.run_in_worktree_triple', AsyncMock(return_value=(0, 'newhead3\n', ''))),
-            patch('orchestrator.merge_lane.worker.classify_tip_relation', AsyncMock(return_value=TipRelation.SUPERSET)),
-        ):
-            result3 = await _maybe_auto_chain_generation(
-                req3, 'sha-adv3', git_ops_mock, event_store_mock,
-                merged_branch_tip='oldtip3',
-                counts=counts,
-                queue=queue,
-                max_auto_generations=MAX_AUTO_CHAINED_GENERATIONS,
-            )
-
-        assert result3 is not None, 'bound-exceeded must return a result (not None)'
-        assert result3.status == 'blocked', (
-            f'Expected blocked on 3rd advance (MAX_AUTO_CHAINED_GENERATIONS={MAX_AUTO_CHAINED_GENERATIONS}), '
-            f'got: {result3.status!r}'
-        )
-        assert result3.reason.startswith(POST_MERGE_EQUIVALENCE_FAILED_REASON_PREFIX), (
-            f'blocked reason must start with POST_MERGE_EQUIVALENCE_FAILED prefix: {result3.reason!r}'
-        )
-        # counts reset after bound exceeded
-        assert counts.get('t11', 0) == 0, (
-            f'counts must be reset after bound-exceeded, got: {counts}'
-        )
-
     @pytest.mark.timeout(60)
     async def test_scenario_12_train_non_regression(
         self, git_ops: GitOps, config: OrchestratorConfig,  # type: ignore[name-defined]
     ) -> None:
-        """Row 12: train path unchanged — merges green, no multi-waiter, no auto-chain.
+        """Row 12: train path unchanged — merges green, no multi-waiter.
 
         Build a 3-member train, drive the merge lane.  Assert the train still
-        merges green (bit-identical worker behaviour).  Assert chain_ctx=None
-        (no auto-chain for trains, PRD D9).  Assert NO multi-waiter registry
-        entry.
+        merges green (bit-identical worker behaviour).  Assert NO multi-waiter
+        registry entry.
         Reuses _make_stacked_train and the existing train test fixtures.
         """
         req = await _make_stacked_train(git_ops, config, train_id='bt12-train')
 
-        # Spy on _finalize_advanced_merge to assert chain_ctx=None — capture the
-        # real function BEFORE patching so the spy doesn't recurse into itself.
-        from orchestrator.merge_lane.worker import (
-            _finalize_advanced_merge as _real_finalize,  # type: ignore
-        )
-
-        finalize_calls: list[dict] = []
-
-        async def _spy_finalize(*args, **kwargs):
-            finalize_calls.append(kwargs)
-            return await _real_finalize(*args, **kwargs)
-
         queue: asyncio.Queue = asyncio.Queue()
         lane = make_lane(git_ops, queue)
 
-        with patch('orchestrator.merge_lane.worker._finalize_advanced_merge', _spy_finalize):
-            outcome = await merge_through_lane(lane, queue, req, timeout=30.0)
+        outcome = await merge_through_lane(lane, queue, req, timeout=30.0)
 
         assert outcome is not None, 'train must produce an outcome'
         assert outcome.status == 'done', f'train must merge green, got: {outcome.status!r}'
@@ -18270,13 +17257,6 @@ class TestBoundaryTableWorkerEntry:
         )
         for fname in ('trn-a.py', 'trn-b.py', 'trn-c.py'):
             assert fname in main_files, f'{fname} must be on main after train merge'
-
-        # chain_ctx must be None for the train path (PRD D9)
-        for call_kwargs in finalize_calls:
-            assert call_kwargs.get('chain_ctx') is None, (
-                f'train path must NOT pass chain_ctx to _finalize_advanced_merge; '
-                f'got chain_ctx={call_kwargs.get("chain_ctx")!r}'
-            )
 
         # No multi-waiter registry entry for the train branch — smoke-test importability
         assert isinstance(InFlightMergeRegistry(), object)

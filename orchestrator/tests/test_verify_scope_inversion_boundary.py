@@ -104,6 +104,7 @@ from typing import Literal, cast
 from unittest.mock import AsyncMock, patch
 
 import pytest
+from _git import run as _run
 from _git_fixtures import RepoSeed, seed_repo
 from _merge_lane_fakes import lane_scene_config, merge_through_lane
 from _verify_artifact_fixtures import (
@@ -132,7 +133,7 @@ from test_verify_scope_lambda import _two_module_registry
 
 from orchestrator import verify, verify_plan
 from orchestrator.config import GitConfig, ModuleConfig, OrchestratorConfig
-from orchestrator.git_ops import GitOps, _run
+from orchestrator.git_ops import GitOps
 from orchestrator.merge_lane import MergeLane
 from orchestrator.merge_lane.main_health_probe import MAIN_HEALTH_RED_REASON_PREFIX
 from orchestrator.merge_lane.post_merge_verify import run_post_merge_verify

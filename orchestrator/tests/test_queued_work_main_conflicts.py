@@ -17,20 +17,21 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 import pytest
+from _git import run as _run
+from _git_runner_fakes import GitCall, ScriptedGitRunner, run_for_real
 from _stacked_repo import (
     F_FILE,
-    FailingGitRunner,
     ReplayScene,
     build_clean_replay,
     build_conflicting_replay,
     commit_files,
-    fail_git_calls_starting,
     git,
     make_repo,
 )
+from shared.git_async import GitResult
 
 from orchestrator.event_store import EventType
-from orchestrator.git_ops import GitOps, _run
+from orchestrator.git_ops import GitOps
 from orchestrator.main_replay_conflict import (
     MAIN_REPLAY_CONFLICT_REF_NAMESPACE,
     MainReplayConflict,
@@ -45,22 +46,24 @@ RETRY = 3_600.0
 POLL = 300.0
 
 
-class _Runner(FailingGitRunner):
-    """The shared failing runner; besides, the first call of the ``pause_at``
-    subcommand sets ``entered`` and waits for ``release`` before it runs."""
+@dataclass
+class _HeldCall:
+    """One git call held back: it sets ``entered``, then runs once ``release`` is set."""
 
-    def __init__(self) -> None:
-        super().__init__()
-        self.pause_at: str | None = None
-        self.entered = asyncio.Event()
-        self.release = asyncio.Event()
+    entered: asyncio.Event = field(default_factory=asyncio.Event)
+    release: asyncio.Event = field(default_factory=asyncio.Event)
 
-    async def __call__(self, cmd: list[str], cwd: Path | None = None) -> tuple[int, str, str]:
-        if self.pause_at is not None and cmd[1] == self.pause_at:
-            self.pause_at = None
-            self.entered.set()
-            await self.release.wait()
-        return await super().__call__(cmd, cwd)
+
+def _hold_next(runner: ScriptedGitRunner, subcommand: str) -> _HeldCall:
+    held = _HeldCall()
+
+    async def wait_then_run(call: GitCall) -> GitResult:
+        held.entered.set()
+        await held.release.wait()
+        return await run_for_real(call)
+
+    runner.answer('git', subcommand, times=1, reply=wait_then_run)
+    return held
 
 
 @dataclass
@@ -81,7 +84,7 @@ class _Recorder:
 @dataclass
 class _Rig:
     scene: ReplayScene
-    runner: _Runner
+    runner: ScriptedGitRunner
     recorder: _Recorder
     conflicts: MainConflicts
 
@@ -112,9 +115,9 @@ class _Rig:
 
 
 def _rig_over(scene: ReplayScene) -> _Rig:
-    runner, recorder = _Runner(), _Recorder()
+    runner, recorder = ScriptedGitRunner(), _Recorder()
     conflicts = MainConflicts(
-        repo_root=scene.root, branch_prefix='task/', main_ref='main', run=runner,
+        repo_root=scene.root, branch_prefix='task/', main_ref='main', run=runner.triple,
         emit=recorder.emit, on_lift=recorder.on_lift,
     )
     return _Rig(scene, runner, recorder, conflicts)
@@ -165,7 +168,7 @@ class TestNoteReplayConflict:
         self, tmp_path: Path,
     ) -> None:
         rig = await _rig(tmp_path)
-        rig.runner.failing = ('update-ref',)
+        rig.runner.fail('git', 'update-ref')
 
         await rig.note()
 
@@ -187,14 +190,14 @@ class TestNoteReplayConflict:
         assert rig.recorder.events == []
 
     async def test_an_unknown_probe_changes_nothing(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+        self, tmp_path: Path,
     ) -> None:
         rig = await _rig(tmp_path)
-        matched = fail_git_calls_starting(monkeypatch, tmp_path / 'shim', 'merge-tree')
+        rig.runner.fail('git', 'merge-tree')
 
         await rig.note()
 
-        assert matched.exists()
+        assert rig.runner.matching('git', 'merge-tree')
         assert rig.suppressing() is None
         assert rig.recorder.events == []
         assert await rig.ledger_verdicts() == {}
@@ -254,8 +257,8 @@ class TestTheBoundedSchedule:
 
         await rig.refresh(now=1000.0 + POLL)
 
-        assert rig.runner.count('ls-tree') == 1
-        assert rig.runner.count('merge-tree') == 0
+        assert len(rig.runner.matching('git', 'ls-tree')) == 1
+        assert len(rig.runner.matching('git', 'merge-tree')) == 0
         assert rig.suppressing() == verdict
 
     async def test_main_reverting_the_conflict_lifts_it_as_resolved(self, tmp_path: Path) -> None:
@@ -315,15 +318,15 @@ class TestTheBoundedSchedule:
     ) -> None:
         rig = await _noted(tmp_path)
         await _main_writes(rig, 'a\n')
-        rig.runner.failing = ('ls-tree',)
+        rig.runner.fail('git', 'ls-tree')
         rig.runner.calls.clear()
 
         await rig.refresh(now=1000.0)
         await rig.refresh(now=1000.0 + POLL - 1)
 
         assert rig.suppressing() is not None
-        assert rig.runner.count('ls-tree') == 1
-        rig.runner.failing = ()
+        assert len(rig.runner.matching('git', 'ls-tree')) == 1
+        rig.runner.disarm()
         await rig.refresh(now=1000.0 + POLL)
         assert rig.suppressing() is None
 
@@ -332,13 +335,13 @@ class TestTheBoundedSchedule:
     ) -> None:
         rig = await _noted(tmp_path)
         await _main_writes(rig, 'a\n')
-        rig.runner.failing = ('merge-tree',)
+        rig.runner.fail('git', 'merge-tree')
 
         await rig.refresh(now=1000.0)
 
         assert rig.suppressing() is not None
         assert rig.recorder.of(EventType.early_start_main_conflict_lifted) == []
-        rig.runner.failing = ()
+        rig.runner.disarm()
         await rig.refresh(now=1000.0 + POLL)
         assert rig.suppressing() is None
 
@@ -382,7 +385,7 @@ class TestRestart:
     async def test_a_failed_load_suppresses_nothing_and_is_retried(self, tmp_path: Path) -> None:
         rig = await _noted(tmp_path)
         restarted = rig.fresh()
-        restarted.runner.failing = ('for-each-ref',)
+        restarted.runner.fail('git', 'for-each-ref')
 
         await restarted.refresh(now=0.0)
 
@@ -390,7 +393,7 @@ class TestRestart:
         load = restarted.conflicts.ledger_load
         assert load.state is LedgerLoadState.FAILED
         assert 'for-each-ref' in load.detail
-        restarted.runner.failing = ()
+        restarted.runner.disarm()
         await restarted.refresh(now=1.0)
         assert restarted.suppressing() is not None
         assert restarted.conflicts.ledger_load == LedgerLoad(LedgerLoadState.LOADED)
@@ -420,9 +423,9 @@ class TestRestart:
     ) -> None:
         root = tmp_path / 'plain'
         root.mkdir()
-        runner, recorder = _Runner(), _Recorder()
+        runner, recorder = ScriptedGitRunner(), _Recorder()
         conflicts = MainConflicts(
-            repo_root=root, branch_prefix='task/', main_ref='main', run=runner,
+            repo_root=root, branch_prefix='task/', main_ref='main', run=runner.triple,
             emit=recorder.emit, on_lift=recorder.on_lift,
         )
 
@@ -447,12 +450,12 @@ class TestConcurrentNote:
         rig = await _noted(tmp_path)
         await rig.refresh(now=0.0)
         await _main_writes(rig, 'main again\n')
-        rig.runner.pause_at = 'ls-tree'
+        held = _hold_next(rig.runner, 'ls-tree')
 
         refreshing = asyncio.create_task(rig.refresh(now=POLL, wall_now=WALL + 60))
-        await rig.runner.entered.wait()
+        await held.entered.wait()
         await rig.note(wall_now=WALL + 120)
-        rig.runner.release.set()
+        held.release.set()
         await refreshing
 
         kept = rig.suppressing(wall_now=WALL + 120)
@@ -465,12 +468,12 @@ class TestConcurrentNote:
     ) -> None:
         rig = await _noted(tmp_path)
         await rig.refresh(now=0.0)
-        rig.runner.pause_at = 'update-ref'
+        held = _hold_next(rig.runner, 'update-ref')
 
         lifting = asyncio.create_task(rig.refresh(now=1.0, wall_now=WALL + RETRY))
-        await rig.runner.entered.wait()
+        await held.entered.wait()
         await rig.note(wall_now=WALL + RETRY)
-        rig.runner.release.set()
+        held.release.set()
         await lifting
 
         kept = rig.suppressing(wall_now=WALL + RETRY)

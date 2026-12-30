@@ -129,6 +129,7 @@ class McpErrorType(enum.StrEnum):
     LEGACY_CANCEL_REASON_REFUSED = 'LegacyCancelReasonRefusedError'
     DECLARED_SCOPE_WRITE_AUTHORITY = 'DeclaredScopeWriteAuthorityError'
     PINNED_PRIORITY_REFUSED = 'PinnedPriorityRefusedError'
+    RIDER_WRITE_AUTHORITY = 'RiderWriteAuthorityError'
     FOLLOWUP_ITEMS_REFUSED = 'FollowupItemsRefusedError'
     DEPENDENCY_CYCLE = 'DependencyCycle'
     METADATA_NOT_AN_OBJECT = 'MetadataNotAnObjectError'

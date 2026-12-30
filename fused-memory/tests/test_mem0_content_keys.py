@@ -4,10 +4,13 @@ from __future__ import annotations
 
 import types
 
+import pytest
+
 from fused_memory.utils.mem0_content_keys import (
     MEM0_CONTENT_KEYS,
     MEM0_TEXT_KEY,
     mem0_payload_text,
+    metadata_row_text,
     payload_without_text,
 )
 
@@ -54,6 +57,41 @@ class TestMem0PayloadText:
         payload = types.MappingProxyType({'memory': 'hello from memory'})
 
         assert mem0_payload_text(payload) == 'hello from memory'
+
+
+class TestMetadataRowText:
+    """metadata_row_text: the text of one get_memories_by_metadata row.
+
+    Rows take the real scroll shape ``{'id', 'created_at', 'metadata'}`` of
+    backends/mem0_client.py::Mem0Backend._normalise_point, where ``metadata``
+    is the full payload.
+    """
+
+    def test_reads_the_text_from_the_payload_under_metadata(self):
+        row = {
+            'id': 'u',
+            'created_at': '2026-01-01T00:00:00+00:00',
+            'metadata': {'data': 'the text', 'topic': 't', 'created_at': '2026-01-01T00:00:00+00:00'},
+        }
+
+        assert metadata_row_text(row) == 'the text'
+
+    def test_a_top_level_content_key_is_not_the_rows_text(self):
+        row = {'id': 'u', 'content': 'stray', 'created_at': None, 'metadata': {'topic': 't'}}
+
+        assert metadata_row_text(row) == ''
+
+    @pytest.mark.parametrize(
+        'row',
+        [{'id': 'u'}, {'id': 'u', 'metadata': None}, {'id': 'u', 'metadata': 'not-a-dict'}],
+        ids=['no-metadata-key', 'metadata-none', 'metadata-not-a-dict'],
+    )
+    def test_a_row_without_a_payload_dict_reads_as_empty(self, row):
+        assert metadata_row_text(row) == ''
+
+    @pytest.mark.parametrize('key', MEM0_CONTENT_KEYS)
+    def test_every_content_key_is_read_from_the_payload(self, key):
+        assert metadata_row_text({'metadata': {key: 't'}}) == 't'
 
 
 class TestPayloadWithoutText:

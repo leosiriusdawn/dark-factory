@@ -101,7 +101,8 @@ def render_review_scope(window: MergeWindow | None) -> str:
     return f"""\
 ## Scope: Focused Review
 
-This review covers the task merges recorded since the last review that ran.
+This review covers the task merges recorded since the last review that
+reported its findings.
 Main moved from `{window.base}`, before the earliest of them, to `{window.tip}`:
 `git log --first-parent {window.base}..{window.tip}` lists every commit in that
 span, and `git diff {window.base} {window.tip}` shows its net change.

@@ -713,6 +713,7 @@ class _PostMergeVerify:
             event_store=self.event_store,
             task_id=self.task_id,
             verify_cache_registry=None if access is None else access.registry,
+            test_units=None if access is None else access.units,
         )
 
     def _local_merge_verify_runner(
@@ -812,7 +813,7 @@ class _PostMergeVerify:
         self, pool: VerifyRunnerPool, spec: MergeVerifySpec, attempt: int,
     ) -> VerifyResult:
         return await pool.dispatch(
-            self.merge_sha, spec, attempt=attempt, depth=self.depth,
+            self.merge_sha, dataclasses.replace(spec, retry=True), attempt=attempt, depth=self.depth,
             speculative=self.speculative, chain_items=self.chain_items,
             chain_build_ms=self.chain_build_ms,
             dispatch_facts=(self.dispatch_facts or MergeVerifyDispatchFacts()).as_retry(),

@@ -1,4 +1,4 @@
-"""Run a project's declared pre-test setup commands before a review checkpoint's Phase 1, and describe the outcome."""
+"""Run a project's declared pre-test setup commands in a review checkpoint's Phase 1 worktree, before its checks, and describe the outcome."""
 
 from __future__ import annotations
 
@@ -105,8 +105,8 @@ def render_pre_test_section(results: Sequence[PreTestCommandResult]) -> str:
     section = f"""
 ### Pre-test Setup
 
-These project-declared setup commands ran in the project root, in order,
-before Phase 1:
+These project-declared setup commands ran in Phase 1's worktree, in order,
+before its checks:
 
 {status_lines}
 """

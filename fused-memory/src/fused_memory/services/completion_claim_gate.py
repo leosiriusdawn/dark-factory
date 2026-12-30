@@ -18,7 +18,7 @@ Shape
 -----
 Detection is DETERMINISTIC lexical matching (word-boundary alternation over
 closed vocabularies), never fuzzy or LLM classification — same discipline as
-every sibling detector in :mod:`fused_memory.reconciliation.recon_prose_grammar`,
+every sibling detector in :mod:`fused_memory.recon_state.recon_prose_grammar`,
 whose regex vocabulary this module IMPORTS rather than re-derives. Re-deriving
 the negation/aspirational strippers would leave a second, drifting copy of the
 one thing that keeps "has not yet landed" and "will land" from false-firing.
@@ -71,7 +71,7 @@ from typing import Any, Literal
 from shared.project_id import fold_project_token
 
 from fused_memory.escalators.folded_escalation import file_folded_escalation
-from fused_memory.reconciliation.recon_prose_grammar import (
+from fused_memory.recon_state.recon_prose_grammar import (
     FUTURE_ASPIRATIONAL_RE,
     NEGATED_TERMINAL_RE,
     TASK_REF_RE,

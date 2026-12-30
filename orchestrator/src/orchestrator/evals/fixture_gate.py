@@ -45,11 +45,13 @@ async def fixture_task_gate(
     force_workspace: bool = False,
     role: Literal['task'] = 'task',
     event_store: EventStore | None = None,
+    retry: bool = False,
 ) -> VerifyResult:
     """``run_fixture_gate`` as the workflow's ``TaskVerifyPort``.
 
     It deliberately ignores the *module_configs*, *task_files* and
-    *force_workspace* the workflow resolved from today's registry.
+    *force_workspace* the workflow resolved from today's registry, and
+    *retry*: the fixture gate runs no test-unit cache.
     """
     return await run_fixture_gate(
         worktree, config,

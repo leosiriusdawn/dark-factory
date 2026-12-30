@@ -117,7 +117,7 @@ auto-recovers via `HostAllocator.reprobe_parked_slots` once the host probes
 clean); **leaked slot** (`slot_state == 'busy'` with no matching
 `occupancy.inflight_by_host` occupant — but not while a `merging` entry lands
 outside its inline verify: an idle-lane (inline) docs landing holds `local` from its merge
-through its settle, post-advance gates included, and a coalesce train holds its
+through its settle, post-advance gates included, and a declared train holds its
 slot through its CAS advance); and **free and never asked for**
 (`slot_state == 'free'`, `quarantined == false`). `unavailable_since`
 / `unavailable_secs` / `streak` / `reason` are populated whenever the host is
@@ -141,7 +141,7 @@ The `occupancy` block: `hosts_busy` is the count of **distinct busy hosts**, NOT
 the number of verifies in flight — read `inflight_total` for that.
 `inflight_by_host` is the authoritative lossless `{host: [task_id, ...]}` view
 (finalize head first, then `_inflight` order, then any verify the merger runs
-inline, such as a coalesce train or an idle-lane (inline) docs landing, as one `verifying` row on
+inline, such as a declared train or an idle-lane (inline) docs landing, as one `verifying` row on
 the host it runs on; task 5245). `verify_in_progress` falls back to that inline
 verify when no in-flight entry is verifying. `by_host` is the
 retained-for-compatibility lossy `{host: task_id}` map, which keeps only the last
@@ -193,7 +193,7 @@ can hang on an ssh connect) or after it returned (a cross-check or gate re-verif
 | `_run_no_landings_breaker_pass()` | harness.py | Harness pass that acts on `BreakerTrip`: calls `force_halt_scheduler` + files L2-INFO escalation |
 | `classify_and_merge()` | merge_lane/worker.py | Shared pre-merge guard + merge + drop-guard pipeline (branch-presence → already-merged → merge → conflict/non-conflict-failure → drop-guard), returning `MergedOk \| Decided`; `SpeculativeMergeWorker._merger_loop` and `SpeculativeMergeWorker._remerge` both delegate to it instead of each running its own duplicated inline copy (MQ-refactor task κ, task 1995) |
 | `patch_content_contained()` | merge_lane/landing_evidence.py | Patch-id containment check: True iff every commit in `head` is already present in `upstream` (moved out of the worker, task 5036) |
-| `MemberRedriver` | merge_lane/member_redrive.py | Per-member re-drive of parked train members: on-main fork, landing-evidence attribution, un-stack off an unlanded train base. Serves both the coalesce derail/unwind path and abandoned-member recovery (extracted from the worker, task 4737) |
+| `MemberRedriver` | merge_lane/member_redrive.py | Per-member re-drive of parked train members: on-main fork, landing-evidence attribution, un-stack off an unlanded train base. Serves abandoned-member recovery (extracted from the worker, task 4737) |
 | `MemberRedriveOutcome` | merge_lane/member_redrive.py | What the redriver decided for each member (`NOT_PARKED`, `NOT_ON_MAIN`, `ON_MAIN_ATTRIBUTED`, `ON_MAIN_UNATTRIBUTED`, `PROVENANCE_CONFLICT_MEMOIZED`, `STALE_EVIDENCE`, `ERRORED`, `HELD_BY_LIVE_TRAIN`); exported by the façade (task 4737) |
 | `train_member_ids_in_custody()` | merge_lane/worker.py | Members of every train the worker still holds, i.e. every live (non-retired) registry entry (task 4737) |
 | `InFlightMergeRegistry.task_ids_in_flight()` | merge_lane/types.py | The task id each live registered merge request was submitted under, from submit until its future resolves; the abandoned-member sweep reads it so a parked member with a live single request is owned (task 7022) |
@@ -229,7 +229,6 @@ exports the public subset.
 | `MergeBounceRegistry` | merge_lane/types.py | Monotonic per-branch bounce counter (η=1892 needs-rebase bounce cap) |
 | `MainHealthAutoHealRegistry` | merge_lane/types.py | Monotonic per-signature attempt counter for main-health auto-heal |
 | `TrainCallbacks` / `TrainCallbackFactory` | merge_lane/types.py | Scheduler-backed per-train callbacks and their factory type alias |
-| `MergeReadyPredicate` | merge_lane/types.py | Type alias for the injectable merge-ready confidence-gate predicate (δ/1720) |
 | `_HostUnavailability` | merge_lane/types.py | Per-host `RunnerUnavailable` streak tracker entry (task 1795) |
 | `_INFLIGHT_MERGE_ETA_ESTIMATE_SECS` | merge_lane/types.py | Coarse ETA estimate (seconds) used by `InFlightMergeRegistry.eta_seconds` |
 
@@ -240,9 +239,9 @@ functions, the `merge_attempt` event emitter they share with the worker, and the
 types and gate-owned reason-prefix constants live in
 `orchestrator/src/orchestrator/merge_lane/gates.py` (task β of
 `plans/merge-queue-modularization-invariants-prd.md`; moved from `merge_gates.py` by task 5036).
-Also here since task 5036 (formerly worker-resident): `AUTO_CHAIN_GENERATIONS_ENABLED`,
-`_run_unscoped_typechecks` + `_POST_MERGE_PYRIGHT_MAX_DETAIL`, `_emit_merge_attempt`,
-`_elapsed_ms` and `_MAX_EVENT_EVIDENCE_ITEMS`.
+Also here since task 5036 (formerly worker-resident): `_run_unscoped_typechecks` +
+`_POST_MERGE_PYRIGHT_MAX_DETAIL`, `_emit_merge_attempt`, `_elapsed_ms` and
+`_MAX_EVENT_EVIDENCE_ITEMS`.
 
 **Open Q1 (resolved NO):** verify *execution* stays out of this module, which owns gate *policy*
 only. Since task 5040 (§7.9) it lives in `merge_lane/post_merge_verify.py::run_post_merge_verify`,
@@ -250,7 +249,7 @@ only. Since task 5040 (§7.9) it lives in `merge_lane/post_merge_verify.py::run_
 `merge_lane/verify_failure_outcome.py::verify_hit_enospc`; `_ensure_verify_disk_space` is still
 `merge_lane/worker.py::_ensure_verify_disk_space`, handed to the verify as its disk guard. This
 module never imports the worker: where a gate needs a worker function the worker injects it — the re-verify through `_reverify_rebased_tree`'s `run_post_merge_verify`
-parameter, the γ2 auto-chain through `_GenerationChainContext`.
+parameter.
 
 | Symbol | Location | Description |
 |--------|----------|-------------|
@@ -261,7 +260,6 @@ parameter, the γ2 auto-chain through `_GenerationChainContext`.
 | `DropGuardResult` | merge_lane/gates.py | Structured return value from `_check_plan_targets_in_tree` |
 | `PlanFilesTouchedResult` | merge_lane/gates.py | Structured return value from `_check_plan_files_touched_in_branch`; `touched_set_error` set means the branch history was unreadable, so every declared entry is listed unmeasured (task 3918) |
 | `PostMergePyrightResult` | merge_lane/gates.py | Structured return value from `_check_post_merge_pyright` / `_run_unscoped_typechecks` |
-| `_GenerationChainContext` | merge_lane/gates.py | Bundle passed into `_finalize_advanced_merge` for γ2 auto-chaining (queue + counters + chain step) |
 | `_OVERLAP_GIT_ERROR_SENTINEL` | merge_lane/gates.py | Fail-CLOSED sentinel returned by `_rebase_delta_touched_overlap` on a git error |
 | `_check_plan_targets_in_tree()` | merge_lane/gates.py | Drop-guard: files on task HEAD but dropped from the merge commit |
 | `_normalize_plan_path()` | merge_lane/gates.py | Git-canonical form of a declared plan path (helper of the plan-files-touched gate) |
@@ -289,7 +287,6 @@ parameter, the γ2 auto-chain through `_GenerationChainContext`.
 | `_commit_is_linear()` | merge_lane/gates.py | True iff a commit has ≤1 parent (task-1928 worktree-HEAD-fallback fail-safe gate) |
 | `_finalize_advanced_merge()` | merge_lane/gates.py | Post-advance success block: runs the equivalence + pyright gates, returns `MergeOutcome` |
 | `_map_advance_failure()` | merge_lane/gates.py | `advance_main` failure-result → `MergeOutcome` mapping shared by both workers |
-| `AUTO_CHAIN_GENERATIONS_ENABLED` | merge_lane/gates.py | γ2 auto-chain kill switch (module-level bool, default `False`); moved out of the worker, task 5036 |
 | `_run_unscoped_typechecks()` | merge_lane/gates.py | Unscoped package-wide type-check runner behind `_check_post_merge_pyright`; moved out of the worker, task 5036 |
 | `_POST_MERGE_PYRIGHT_MAX_DETAIL` | merge_lane/gates.py | Character cap on `PostMergePyrightResult.detail` |
 | `_emit_merge_attempt()` | merge_lane/gates.py | `merge_attempt` event emitter shared by the gates and the worker; moved out of the worker, task 5036 |

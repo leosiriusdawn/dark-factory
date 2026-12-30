@@ -283,7 +283,7 @@ class TestNonTaskToleranceAndSyntheticStatus:
 
 class TestRedriveMember:
     """build_train_callback_factory returns a redrive_member callback that drives
-    absorbed coalesce members to pending (re-dispatch) or done (found_on_main)."""
+    parked train members to pending (re-dispatch) or done (found_on_main)."""
 
     @pytest.mark.asyncio
     async def test_redrive_not_on_main_flips_to_pending(self) -> None:
@@ -788,7 +788,7 @@ async def _tc_drive(cbs, closure: str, mid: str = '7001') -> None:
 _TC_CLOSURES = ['mark_member_done', 'redrive_member']
 _TC_SITES = {
     'mark_member_done': 'train-member-merged',
-    'redrive_member': 'coalesce-derail-found-on-main',
+    'redrive_member': 'parked-member-found-on-main',
 }
 
 

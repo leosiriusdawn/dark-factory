@@ -34,8 +34,15 @@ from shared.python_env import without_python_env_selection
 from shared.usage_gate import AccountState, UsageGate
 
 from orchestrator.agent_cgroups import AgentCgroups
+from orchestrator.agents.codex_login import CodexAuth
 from orchestrator.api_health_policy import ApiHealthPolicy
-from orchestrator.config import ModuleConfig, OrchestratorConfig, package_defaults_config
+from orchestrator.config import (
+    EffortConfig,
+    ModuleConfig,
+    OrchestratorConfig,
+    TurnsConfig,
+    package_defaults_config,
+)
 from orchestrator.dispatch_row import FreshRow
 from orchestrator.verify_hosts import HostPool
 
@@ -208,7 +215,7 @@ def wire_live_status_from_get_task(scheduler_mock: MagicMock) -> None:
 # test_whole_tree_scan_timeout_guard.py::TestTimeoutConstants reads the real
 # pyproject with `tomllib` at runtime and fails if the two disagree.  Do NOT
 # add a second copy -- import this one.
-PYPROJECT_DEFAULT_TIMEOUT = 420
+PYPROJECT_DEFAULT_TIMEOUT = 1980
 
 # task 5147: the per-test budget VERIFY passes -- the `--timeout` token in
 # orchestrator/orchestrator.yaml's `test_command`.  A slow test loosens safely
@@ -527,7 +534,11 @@ DEEP_GATE_SCENE_BUDGET = SpawnBudget(
 #
 # TIMEOUT = 180 + 190 x 4.71 = 1074.9s, rounded UP the 60s pyproject grid to
 # 1080 (the same rounding rule the offline lane's `@pytest.mark.timeout(120)`
-# comment works, and the same `required_timeout_secs` call Row 7 makes).
+# comment works, and the same `required_timeout_secs` call Row 7 makes).  The
+# spawn derivation still prices the scene at 1080, but since task 15546 first
+# raised PYPROJECT_DEFAULT_TIMEOUT past it the never-narrow floor below binds,
+# so the constant equals PYPROJECT_DEFAULT_TIMEOUT: the larger of the two, as
+# TestDeepLandingSceneBudget pins.
 #
 # DELIBERATELY NOT DERIVED FROM DEEP_GATE_SCENE_TEST_TIMEOUT despite both
 # being deep merge-queue scenes.  That constant is scoped to ONE class in a
@@ -541,9 +552,9 @@ DEEP_GATE_SCENE_BUDGET = SpawnBudget(
 #
 # THREE CEILINGS it sits under, not two, all pinned by
 # TestDeepLandingSceneBudget:
-#   * `>= VERIFY_CLI_PER_TEST_TIMEOUT` (300) -- 1080 is far above it, so the
+#   * `>= VERIFY_CLI_PER_TEST_TIMEOUT` (300) -- the constant is far above it, so the
 #     marker loosens under the budget verify's CLI passes and cannot invert;
-#   * `>= PYPROJECT_DEFAULT_TIMEOUT` (420) -- the never-narrow rule
+#   * `>= PYPROJECT_DEFAULT_TIMEOUT` -- the never-narrow rule
 #     shared/src/shared/testing_ceiling_anchors.py::WHOLE_TREE_SCAN_TEST_TIMEOUT
 #     states: a mark
 #     meant as a FLOOR must never fall below the ambient ini default, or it
@@ -553,10 +564,9 @@ DEEP_GATE_SCENE_BUDGET = SpawnBudget(
 #     300, so a value can now clear the verify edge while narrowing the
 #     ambient one.  That is not hypothetical -- the same commit recorded its
 #     own casualty, HEAVY_BARRIER_TEST_TIMEOUT, left at 300 below the default
-#     it used to equal until task 5572 re-derived it to 540.  1080 clears 420
-#     today, so this pin changes
-#     nothing now; it exists so a future re-derivation landing somewhere like
-#     360 cannot satisfy the verify edge and reproduce that gap in silence;
+#     it used to equal until task 5572 re-derived it to 540.  Since task 15546
+#     this is the floor that binds: the ini default (PYPROJECT_DEFAULT_TIMEOUT)
+#     exceeds the spawn derivation (1080);
 #   * `<= verify_command_timeout_secs` (7200, orchestrator/orchestrator.yaml)
 #     -- a per-test backstop larger than the whole verify run's own budget
 #     could never fire, so it would be no backstop at all.
@@ -579,7 +589,7 @@ DEEP_LANDING_PARK_WAIT_SECS = 60
 DEEP_LANDING_ADOPT_WAIT_SECS = 120
 DEEP_LANDING_SCENE_SPAWN_BUDGET = 190
 DEEP_LANDING_SCENE_BOUNDED_WAIT_SECS = DEEP_LANDING_PARK_WAIT_SECS + DEEP_LANDING_ADOPT_WAIT_SECS
-DEEP_LANDING_SCENE_TEST_TIMEOUT = 1080
+DEEP_LANDING_SCENE_TEST_TIMEOUT = 1980
 DEEP_LANDING_SCENE_BUDGET = SpawnBudget(
     DEEP_LANDING_SCENE_SPAWN_BUDGET,
     DEEP_LANDING_SCENE_TEST_TIMEOUT,
@@ -644,7 +654,7 @@ def spawn_budget_violation(count: int, nodeid: str, *, budget: SpawnBudget) -> s
 
 #: Every asyncio entry point a git spawn can arrive through.  BOTH of them,
 #: because the measurement behind every :class:`SpawnBudget` counted both:
-#: ``git_ops._run`` reaches ``create_subprocess_exec`` and carries the bulk,
+#: ``git_run.py::run_in_worktree`` reaches ``create_subprocess_exec`` and carries the bulk,
 #: but watching ``_exec`` alone budgets a scene against a different number
 #: than its paired timeout was priced from.
 GIT_SPAWN_SEAMS = ('create_subprocess_exec', 'create_subprocess_shell')
@@ -1364,6 +1374,11 @@ def _init_harness_state_for_test(h: Harness) -> None:
         (), runner_for=_no_remote_verify_runner, quarantine=set(),
         on_unavailable=lambda _host, _exc: None,
     )
+    # Task 11735: what reload_config's verify-host reconcile reads, as
+    # Harness.__init__ leaves them with no remote host and no merge worker.
+    h._deployed_sha = None
+    h._merge_worker = None
+    h._declared_remote_hosts = 0
 
 
 _LANE_TIMING_INPUTS = (
@@ -1390,6 +1405,18 @@ def give_lane_timing_inputs(config: MagicMock) -> None:
     for name in _LANE_TIMING_INPUTS:
         setattr(config, name, getattr(defaults, name))
     config.module_configs_or_empty = {}
+
+
+def give_real_launch_settings(config: MagicMock) -> None:
+    """Give a mocked ``OrchestratorConfig`` the settings every agent launch is typed by.
+
+    ``agent_execution.py::LaunchInputs`` is strict, so a session driven down to
+    ``orchestrator.workflow.invoke_agent`` cannot carry a MagicMock for these.
+    """
+    config.effort = EffortConfig()
+    config.max_turns = TurnsConfig()
+    config.strict_mcp_config = False
+    config.codex_auth = CodexAuth.ANY
 
 
 def pydantic_spec(model: type[BaseModel]) -> type:

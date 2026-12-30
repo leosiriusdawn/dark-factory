@@ -446,17 +446,18 @@ class TestFindViolationsInTree:
 
 def _prefix_tree_scan_reference(
     records: Sequence[ParsedFile],
+    repo_root: Path,
 ) -> tuple[list[Path], list[sfs.Violation], list[str]]:
     """Recompute the gate's inputs with the PRE-4520 loop's plumbing.
 
     Reproduces the old fixture statement for statement — the same
     ``iter_first_party_files`` enumeration and order, the same
-    ``str(filepath.relative_to(REPO_ROOT))`` filename spelling (NOT the
+    ``str(filepath.relative_to(repo_root))`` filename spelling (NOT the
     provider's posix ``relpath``, which is the thing being changed), the same
     ``f'{path}: {e}'`` parse-failure message, the same skip-a-broken-file
     structure — and then compares that against what the rewritten gate
     produces. So every piece of PLUMBING the rewrite touches is re-derived
-    independently, whole-tree.
+    independently, for every file under *repo_root*.
 
     ONE THING IS DELIBERATELY NOT RE-DERIVED: the ``ast.parse`` itself. The old
     loop reached the scanner through ``find_violations(source, rel)``, which
@@ -471,21 +472,21 @@ def _prefix_tree_scan_reference(
     than the 23.68s item it replaces once the provider's own setup lands on
     the same item. Re-parsing is therefore done only where it could actually
     differ: :meth:`TestSilentFallthroughGateUsesTheSharedTree.
-    test_recorded_violations_survive_a_real_reparse` pushes every file that
-    produces a violation back through the full ``find_violations`` entry point.
+    test_recorded_violations_survive_a_real_reparse` pushes a planted file per
+    violation signature back through the full ``find_violations`` entry point.
 
     The read is not re-derived either: the provider reads with STRICT utf-8,
     so a file the old ``errors='replace'`` loop would have papered over now
     RAISES rather than yielding different text (``test_undecodable_file_
     propagates``).
     """
-    files = list(iter_first_party_files(_REPO_ROOT))
+    files = list(iter_first_party_files(repo_root))
     by_path = {record.path: record for record in records}
     violations: list[sfs.Violation] = []
     parse_failures: list[str] = []
     for filepath in files:
         record = by_path[filepath]
-        rel = str(filepath.relative_to(_REPO_ROOT))
+        rel = str(filepath.relative_to(repo_root))
         if record.syntax_error is not None:
             parse_failures.append(f'{filepath}: {record.syntax_error}')
             continue
@@ -493,6 +494,38 @@ def _prefix_tree_scan_reference(
             sfs.find_violations_in_tree(_parsed_tree(record), rel, record.source)
         )
     return files, violations, parse_failures
+
+
+def _assert_scan_parity(
+    records: Sequence[ParsedFile], repo_root: Path
+) -> Counter[tuple[str, str, str]]:
+    """Require the gate's scan data to equal the reference; return its key counts."""
+    import test_silent_fallthrough_gate as gate
+
+    expected_files, expected_violations, expected_failures = (
+        _prefix_tree_scan_reference(records, repo_root)
+    )
+    data = gate._build_tree_scan_data(records)
+
+    assert data.files == expected_files
+    assert data.parse_failures == expected_failures
+    expected_counts = Counter(sfs.violation_key(v) for v in expected_violations)
+    assert sorted(data.violation_key_counts.items()) == sorted(
+        expected_counts.items()
+    ), (
+        'the consolidated scan sees a different violation multiset than the '
+        'pre-4520 read-then-parse-then-find_violations loop did'
+    )
+    return expected_counts
+
+
+@pytest.fixture
+def violating_repo(tmp_path, isolated_parse_cache) -> Path:
+    """A repo root holding one violation of each signature, under two scope roots."""
+    return _make_fake_repo(tmp_path, {
+        'orchestrator/src/orchestrator/runner.py': _SIG_A_SOURCE,
+        'shared/src/shared/loader.py': _SIG_B_SOURCE,
+    })
 
 
 class TestSilentFallthroughGateUsesTheSharedTree:
@@ -549,50 +582,45 @@ class TestSilentFallthroughGateUsesTheSharedTree:
         which ``violation_key`` keys on. See
         :func:`_prefix_tree_scan_reference` for exactly what is and is not
         re-derived, and why.
+
+        The real tree may hold no violation at all, so parity over a non-empty
+        multiset is pinned by :meth:`test_output_parity_on_a_violating_tree`.
         """
-        import test_silent_fallthrough_gate as gate
+        _assert_scan_parity(first_party_tree, _REPO_ROOT)
 
-        expected_files, expected_violations, expected_failures = (
-            _prefix_tree_scan_reference(first_party_tree)
+    def test_output_parity_on_a_violating_tree(self, violating_repo):
+        """The same parity where there is something to count: one of each signature."""
+        counts = _assert_scan_parity(
+            sfs.parse_first_party_tree(violating_repo), violating_repo
         )
-        data = gate._build_tree_scan_data(first_party_tree)
+        assert sorted(
+            (relpath, qualname, count)
+            for (relpath, qualname, _content_hash), count in counts.items()
+        ) == [
+            ('orchestrator/src/orchestrator/runner.py', 'Harness.run', 1),
+            ('shared/src/shared/loader.py', 'Loader.load', 1),
+        ]
 
-        assert data.files == expected_files
-        assert data.parse_failures == expected_failures
-        expected_counts = Counter(sfs.violation_key(v) for v in expected_violations)
-        assert sorted(data.violation_key_counts.items()) == sorted(
-            expected_counts.items()
-        ), (
-            'the consolidated scan sees a different violation multiset than the '
-            'pre-4520 read-then-parse-then-find_violations loop did'
-        )
-        assert sum(expected_counts.values()) > 0, (
-            'parity would be vacuous with no violations in the tree — the '
-            'allowlist records 14 today'
-        )
-
-    def test_recorded_violations_survive_a_real_reparse(self, first_party_tree):
+    def test_recorded_violations_survive_a_real_reparse(self, violating_repo):
         """The one place a second ast.parse could differ — so do it there, only there.
 
-        For every file that actually produces a violation, push the source back
+        For every planted file that produces a violation, push the source back
         through the full pre-4520 ``find_violations`` entry point (which parses
-        from scratch) and require the identical records. Fourteen files today,
-        microseconds; re-parsing the other 447 would only re-prove that
-        ``ast.parse`` is deterministic.
+        from scratch) and require the identical records. Re-parsing the real
+        tree would only re-prove that ``ast.parse`` is deterministic.
         """
         producing = [
-            record for record in first_party_tree
+            record for record in sfs.parse_first_party_tree(violating_repo)
             if record.tree is not None
             and sfs.find_violations_in_tree(record.tree, record.relpath, record.source)
         ]
         assert producing, (
-            'no first-party file produces a violation — this cross-check would '
-            'be vacuous; the allowlist records 14 today'
+            'no planted file produces a violation — this cross-check would be vacuous'
         )
         for record in producing:
-            rel = str(record.path.relative_to(_REPO_ROOT))
+            rel = str(record.path.relative_to(violating_repo))
             assert sfs.find_violations(record.source, rel) == (
-                sfs.find_violations_in_tree(record.tree, rel, record.source)
+                sfs.find_violations_in_tree(_parsed_tree(record), rel, record.source)
             ), f'a real re-parse of {rel} yields different violations'
 
 

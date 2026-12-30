@@ -61,7 +61,6 @@ def held_train_request(
         tip_task_id=tip,
         status_check=callbacks.status_check,
         mark_member_done=callbacks.mark_member_done,
-        redrive_member=callbacks.redrive_member,
     )
 
 

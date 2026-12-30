@@ -3094,8 +3094,8 @@ class GraphitiBackend:
         """
         if not uuids:
             return 0
-        logger.info('Deleting %d edge(s)', len(uuids))
-        logger.debug('Edge UUIDs to delete: %s', uuids)
+        # INFO: the delete is irreversible, and not every caller records the uuids.
+        logger.info('Deleting %d edge(s): %s', len(uuids), uuids)
         graph = self.graph_access.graph(group_id)
         # Pre-count: how many of the requested UUIDs actually exist as edges
         count_cypher = (

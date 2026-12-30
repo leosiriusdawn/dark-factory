@@ -20,12 +20,21 @@ from pathlib import Path
 import pytest
 from audit_delivered_checks import evaluate_row, load_manifest_checks, structural_findings
 from committed_git_repo import committed_repo
+from fixture_consumers import module_consumers_of
 from git_checkout_root import checkout_root_or_skip
 from shared.capability_manifest import load_capability_manifest
 from shared.delivered_check_polarity import CheckOutcome, evaluate_path_at_tree
 from shared.testing_ceiling_anchors import WHOLE_TREE_SCAN_TEST_TIMEOUT
+from shared.testing_xdist_groups import single_xdist_group
 
-pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT), pytest.mark.medium]
+# One loadgroup worker builds the `sidecar_rows` module fixture once.
+_SIDECAR_ROWS_GROUP_NAME = "repaired_delivered_check_sidecar_rows"
+pytestmark = [
+    pytest.mark.xdist_group(_SIDECAR_ROWS_GROUP_NAME),
+    pytest.mark.whole_tree_guard,
+    pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT),
+    pytest.mark.medium,
+]
 
 # Task 9538: task 8461's path gate, pinned below and behind the fixture-tree tests.
 _QUALITY_BOUNDARY = (
@@ -155,12 +164,13 @@ _WIDENED_TO_EVERY_RESTATEMENT = [_SUFFIX_GATE]
 
 # Task 11350: S26 rho's codec checks after task 4857 made
 # fused_memory/utils/mem0_content_keys.py the content keys' one home; the
-# task-record half is operational ticket tkt_0RXDHPEK0BDQ0NYMRPNJSBTQJQ.
+# task-record half is operational ticket tkt_0RXDHPEK0BDQ0NYMRPNJSBTQJQ. Task
+# 15664 then moved metadata_row_text there too, beside the content keys.
 _S26_SIDECAR = "plans/review-all-s26-memory-service-write-path-and-graph-client-prd.capability-manifest.yaml"
 _MEMORY_SERVICE = "fused-memory/src/fused_memory/services/memory_service.py"
-_STORE_RECORDS = "fused-memory/src/fused_memory/services/store_records.py"
+_CONTENT_KEYS = "fused-memory/src/fused_memory/utils/mem0_content_keys.py"
 _TOOLS = "fused-memory/src/fused_memory/server/tools.py"
-_SPECIMEN_GUARD = "fused-memory/src/fused_memory/reconciliation/preservation_specimen_guard.py"
+_SPECIMEN_GUARD = "fused-memory/src/fused_memory/recon_state/preservation_specimen_guard.py"
 _CODEC_READER_IMPORTS = {
     _TOOLS: "from fused_memory.services.memory_service import MemoryService, metadata_row_text",
     _SPECIMEN_GUARD: "from fused_memory.services.memory_service import metadata_row_text",
@@ -168,7 +178,7 @@ _CODEC_READER_IMPORTS = {
 _STORE_RECORDS_MODULE = (
     _S26_SIDECAR, 9243, "ρ", "store-records-module",
     {"kind": "grep", "pattern": r"^def metadata_row_text\(", "expect": "present",
-     "paths": [_STORE_RECORDS]},
+     "paths": [_CONTENT_KEYS]},
 )
 _CODEC_READERS_LEFT = (
     _S26_SIDECAR, 9243, "ρ", "codec-readers-left-the-service",
@@ -472,37 +482,35 @@ _METADATA_ROW_TEXT_DEF = "def metadata_row_text(row):\n    return ''\n"
     "files,expected",
     [
         pytest.param(
-            {_STORE_RECORDS: "MEM0_CONTENT_KEYS = ('data', 'memory', 'content')\n"},
-            CheckOutcome.FAIL, id="content-key-tuple-restated",
+            {_CONTENT_KEYS: "MEM0_CONTENT_KEYS = ('data', 'memory', 'content')\n"},
+            CheckOutcome.FAIL, id="content-keys-module-without-the-helper",
         ),
         pytest.param(
             {_MEMORY_SERVICE: _METADATA_ROW_TEXT_DEF},
             CheckOutcome.FAIL, id="helper-still-in-service",
         ),
         pytest.param(
-            {_STORE_RECORDS:
-                "from fused_memory.utils.mem0_content_keys import mem0_payload_text\n\n\n"
-                "def metadata_row_text(row):\n    return mem0_payload_text(row)\n"},
-            CheckOutcome.PASS, id="codec-moved",
+            {_CONTENT_KEYS: _METADATA_ROW_TEXT_DEF},
+            CheckOutcome.PASS, id="helper-in-content-keys-module",
         ),
     ],
 )
-def test_store_records_gate_follows_metadata_row_text_not_a_content_key_tuple(
+def test_row_text_gate_follows_the_helper_into_the_content_keys_module(
         tmp_path, sidecar_rows, files, expected):
-    """A restated content-key tuple must not deliver (task 4857 gave the keys one
-    home), and a store_records.py that defines metadata_row_text over the shared
-    keys must, so 9243 can finish without breaching SPOT."""
+    """The content-keys module delivers only once it defines metadata_row_text: the
+    key tuple it already held must not, and neither must the helper left behind in
+    memory_service.py."""
     row = _sidecar_row(sidecar_rows, _STORE_RECORDS_MODULE)
 
     outcome = evaluate_row(row, repo_root=committed_repo(tmp_path / "fm", files), ref="HEAD")
     assert outcome is expected, (
         f"task 9243's store-records-module check evaluates {outcome.value} on a tree "
-        f"holding only {sorted(files)}; it must follow metadata_row_text's move into "
-        f"{_STORE_RECORDS}, not a restated content-key tuple."
+        f"holding only {sorted(files)}; it must follow metadata_row_text into "
+        f"{_CONTENT_KEYS}, not the content-key tuple that module already holds."
     )
 
 
-_CODEC_READER_REPOINTED = "from fused_memory.services.store_records import metadata_row_text\n"
+_CODEC_READER_REPOINTED = "from fused_memory.utils.mem0_content_keys import metadata_row_text\n"
 
 
 @pytest.mark.parametrize(
@@ -516,7 +524,7 @@ _CODEC_READER_REPOINTED = "from fused_memory.services.store_records import metad
 def test_codec_readers_gate_holds_until_both_readers_left_the_service(
         tmp_path, sidecar_rows, survivor, expected):
     """Each metadata_row_text reader 9243 repoints is gated, so the gate cannot pass
-    early, and a tree where both import from store_records delivers."""
+    early, and a tree where both import from the content-keys module delivers."""
     row = _sidecar_row(sidecar_rows, _CODEC_READERS_LEFT)
     files = dict.fromkeys(_CODEC_READER_IMPORTS, _CODEC_READER_REPOINTED)
     if survivor is not None:
@@ -551,7 +559,7 @@ _WRAPPED_TOOLS_IMPORT = (
         ),
         pytest.param(
             {_MEMORY_SERVICE: "class MemoryService:\n    pass\n",
-             _STORE_RECORDS: _METADATA_ROW_TEXT_DEF,
+             _CONTENT_KEYS: _METADATA_ROW_TEXT_DEF,
              **dict.fromkeys(_CODEC_READER_IMPORTS, _CODEC_READER_REPOINTED)},
             {"codec-readers-left-the-service": CheckOutcome.PASS,
              "codec-left-the-service": CheckOutcome.PASS},
@@ -636,3 +644,11 @@ def test_probe_module_gate_follows_the_surviving_probe_entry_point(
         f"verify_failure_is_preexisting_on_main in verify_main_probe.py, not the "
         f"retired main-tip sweep and not an unmoved probe."
     )
+
+
+def test_every_sidecar_rows_consumer_shares_one_xdist_worker(request):
+    consumers = module_consumers_of(request, "sidecar_rows")
+    if not consumers:
+        pytest.skip("no sidecar_rows consumer is selected in this session")
+
+    assert single_xdist_group(consumers) == _SIDECAR_ROWS_GROUP_NAME

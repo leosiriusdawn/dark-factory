@@ -16,6 +16,7 @@ unknowns the scheduler holds is also checked against a real scheduler's tick
 from __future__ import annotations
 
 import pytest
+from _git import run as _run
 from _queued_work_rig import Rig, build_rig, offer, running, store_rows
 from _queued_work_settle_rig import (
     N,
@@ -28,7 +29,6 @@ from _scheduler_owner import schedulers as schedulers
 
 from orchestrator.attempt_register import AttemptState
 from orchestrator.branch_stack import BaseEdge, EdgeKind
-from orchestrator.git_ops import _run
 from orchestrator.landed_question import LandedAnswer
 from orchestrator.lock_table import EdgeKind as LockEdgeKind
 from orchestrator.queued_work_later_start import (

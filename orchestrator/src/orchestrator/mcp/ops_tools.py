@@ -278,15 +278,15 @@ def register_ops_tools(
 
         The operator clear for a host the merge worker benched (task 6565,
         design D6): an unreachable ('ru'), gate-skew ('skew', even STICKY) or
-        verdict-divergence bench.  It does not probe the host first; use it
-        once the cause is fixed.  A PARKED slot is still freed only after a
-        clean probe that no stale verify runs there.  The open unreachability
-        and skew L1s for the host are resolved.
+        verdict-divergence bench.  Use it once the cause is fixed: health is
+        not probed.  Refused while a verify whose cancel failed may still run
+        there; an 'admission' bench also needs ensure-gate to pass.  The host's
+        open bench L1s are resolved.
 
         Returns ``{host, cleared, quarantine_class, was_sticky, bench_reason,
         benched_since}`` (the bench the clear found, None if none) plus ``reason``
         when nothing was cleared (no merge worker, an unknown or un-benched
-        host, or a PARKED slot not yet clean).
+        host, a failing ensure-gate, or a cancelled verify that may still run).
         """
         return await ops.clear_verify_host_quarantine(host)
 
@@ -564,7 +564,11 @@ def register_ops_tools(
         flag (I6).
 
         Returns the harness's report verbatim: ``{reloaded, config_path,
-        applied, restart_required, unchanged, error}``.
+        applied, restart_required, unchanged, error, unknown_config_keys,
+        ignored_config_keys, verify_hosts}``.  ``verify_hosts`` has one row per
+        verify host the reload moved, with a ``disposition`` of its own to read
+        too: OPERATIONS.md §5 "Taking a verify host in or out of service by
+        reload".
         """
         return await ops.reload_config()
 

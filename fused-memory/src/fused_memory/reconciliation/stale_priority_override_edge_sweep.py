@@ -69,7 +69,7 @@ from shared.scheduler_overrides import OverrideStore
 
 from fused_memory.backends.graphiti_client import apply_incompleteness_policy
 from fused_memory.models.scope import resolve_main_checkout
-from fused_memory.reconciliation.recon_prose_grammar import TASK_REF_RE
+from fused_memory.recon_state.recon_prose_grammar import TASK_REF_RE
 
 logger = logging.getLogger(__name__)
 

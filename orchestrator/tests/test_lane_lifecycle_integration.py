@@ -46,6 +46,7 @@ from pathlib import Path
 from unittest.mock import AsyncMock
 
 import pytest
+from _git import run as _run
 from _git_fixtures import seed_repo
 from _lane_test_helpers import (
     acquire_lane,
@@ -60,7 +61,7 @@ from _seed_script_stubs import seed_default_warm_base
 
 from orchestrator.artifacts import ImplementerIteration, TaskArtifacts
 from orchestrator.event_store import EventType
-from orchestrator.git_ops import GitOps, WorktreeInfo, _run
+from orchestrator.git_ops import GitOps, WorktreeInfo
 from orchestrator.lane_lifecycle import (
     ESCALATION_SENTINEL_ROLE,
     IllegalLaneTransition,

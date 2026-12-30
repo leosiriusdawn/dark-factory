@@ -534,6 +534,22 @@ class TestFilerWriteCore:
                 continue
             assert getattr(record, name) == _as_record_value(_FULL_DRAFT[name]), name
 
+    @pytest.mark.defect('followup:15607:af26d3c40d7ef639')
+    def test_nested_values_under_an_evidence_entrys_extra_keys_reach_the_record(self, tmp_path):
+        queue = EscalationQueue(tmp_path)
+        cited = {'measured_at': '2026-12-30T00:00:00+00:00', 'ref': 'plan-deviation-census'}
+        evidence = (
+            {'observation': 'deviations by kind', **cited, 'kind_counts': {'descoped': 3}},
+            {'observation': 'busiest tasks', **cited, 'top_task_ids': [{'task_id': '7', 'count': 2}]},
+        )
+        outcome = EscalationFiler(queue).file_blocking(
+            _draft(**_REQUIRED_ONLY, evidence=evidence), FilingPolicy.none(0),
+        )
+        assert isinstance(outcome, Filed)
+        record = queue.get(outcome.id)
+        assert record is not None
+        assert record.evidence == list(evidence)
+
     def test_without_id_namespace_the_id_is_minted_from_the_task_id(self, tmp_path):
         queue = EscalationQueue(tmp_path)
         outcome = EscalationFiler(queue).file_blocking(

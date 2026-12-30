@@ -4,6 +4,10 @@ Documentation=file:///home/leo/src/dark-factory/plans/confusion-reduction-prd.md
 
 [Service]
 Type=oneshot
+# Bounds one night, landing waits included, inside the 24 h cadence; the health
+# unit waits for this run. Rationale: OPERATIONS.md §"Legibility trickle health
+# probe (04:30)".
+TimeoutStartSec=82800
 # All generic legibility CODE lives in the dark-factory checkout (PRD §5);
 # only the target project varies, via the %i instance name.
 WorkingDirectory=/home/leo/src/dark-factory

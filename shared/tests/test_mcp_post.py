@@ -17,7 +17,9 @@ from __future__ import annotations
 
 import json
 import logging
+import ssl
 from pathlib import Path
+from unittest.mock import ANY
 
 import httpx
 import pytest
@@ -594,17 +596,31 @@ def test_open_mcp_client_resolves_asyncclient_at_call_time(monkeypatch):
     monkeypatch.setattr(httpx, 'AsyncClient', _factory)
 
     assert open_mcp_client() == 'sentinel-client'
-    assert built == [{'follow_redirects': True}]
+    assert built == [{'follow_redirects': True, 'verify': ANY}]
 
 
 def test_open_mcp_client_forwards_extra_kwargs(monkeypatch):
-    """``follow_redirects`` is a DEFAULT, and other kwargs pass through."""
+    """``follow_redirects`` and ``verify`` are DEFAULTS, and other kwargs pass through."""
     built: list[dict] = []
     monkeypatch.setattr(httpx, 'AsyncClient', lambda **kw: built.append(kw))
 
-    open_mcp_client(timeout=5, follow_redirects=False)
+    own_context = ssl.create_default_context()
 
-    assert built == [{'timeout': 5, 'follow_redirects': False}]
+    open_mcp_client(timeout=5, follow_redirects=False, verify=own_context)
+
+    assert built == [{'timeout': 5, 'follow_redirects': False, 'verify': own_context}]
+
+
+def test_open_mcp_client_gives_every_client_the_same_tls_context(monkeypatch):
+    built: list[dict] = []
+    monkeypatch.setattr(httpx, 'AsyncClient', lambda **kw: built.append(kw))
+
+    open_mcp_client()
+    open_mcp_client()
+
+    first, second = (kwargs.get('verify') for kwargs in built)
+    assert isinstance(first, ssl.SSLContext)
+    assert second is first
 
 
 # ---------------------------------------------------------------------------
@@ -650,6 +666,27 @@ def test_decode_falls_back_to_sse_for_an_unlabelled_or_mislabelled_body(headers)
     resp = _response(200, text=_sse_body(_RESULT), headers=headers)
 
     assert decode_mcp_response_body(resp) == _RESULT
+
+
+@pytest.mark.parametrize(
+    'resp',
+    [
+        _response(200, json_body=_RESULT),
+        _response(200, text=_sse_body(_RESULT), headers=SSE_HEADERS),
+        _response(200, text=_sse_body(_RESULT)),
+    ],
+    ids=['json', 'sse', 'unlabelled-sse'],
+)
+def test_decode_runs_the_object_hook_on_every_json_object(resp):
+    """However the body is framed, nested objects included."""
+    seen: list[dict] = []
+
+    def hook(obj: dict) -> dict:
+        seen.append(obj)
+        return obj
+
+    assert decode_mcp_response_body(resp, object_hook=hook) == _RESULT
+    assert seen == [_RESULT['result'], _RESULT]
 
 
 @pytest.mark.parametrize(

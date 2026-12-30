@@ -128,6 +128,12 @@ computed under. The seat N scripts in `/tmp/exp0n/` are the worked prototype of 
 
 ### Experiment 1: rules (γ, δ)
 
+**Reverted 2026-12-30** by Leo's ruling on gate task 8378 (esc-8378-1); done by task 15670. The
+31-day readout had 21 affected tasks (10 vs 11) against the pre-registered 100 per arm, and they
+arrive at about 10 per arm per month, so it is no evidence either way. `defaults.yaml` is back to
+the single `large-plan-modules` rule at 3 modules. The text below describes the experiment as it
+ran.
+
 In `defaults.yaml` the rule table becomes, in order: `large-plan-steps` (unchanged, both arms);
 `large-plan-modules-4` (`plan_min_modules: 4`, `split: {salt: routing-exp-1, buckets: 2,
 bucket: 1}` → opus, 120 turns); `large-plan-modules` (`plan_min_modules: 3`, `split: {…,

@@ -16,6 +16,7 @@ import pytest_asyncio
 from _code_writer_links import assert_writes_c5
 
 from fused_memory.models.memory import AddMemoryResponse
+from fused_memory.recon_state.flag_identity import FamilyMatch
 from fused_memory.recon_state.recon_ledger import ReconLedgerRecord, ReconLedgerStore
 from fused_memory.recon_state.standing_decision_constants import (
     GROUNDS_STRUCTURAL_SIZE_CONFLATION,
@@ -24,7 +25,6 @@ from fused_memory.recon_state.standing_decision_constants import (
 )
 from fused_memory.reconciliation import flag_dedup
 from fused_memory.reconciliation.flag_dedup import build_suppression_payload
-from fused_memory.reconciliation.flag_identity import FamilyMatch
 
 
 @pytest.fixture(autouse=True)
@@ -2826,7 +2826,7 @@ class TestFilterFalsePhantomTaskCreationFlags:
             cited_tasks=[{'project_id': 'other', 'task_id': '42', 'title': 'Foreign task'}],
         )
 
-        with caplog.at_level(logging.INFO, logger='fused_memory.reconciliation.flag_identity'):
+        with caplog.at_level(logging.INFO, logger='fused_memory.recon_state.flag_identity'):
             result = await filter_false_phantom_task_creation_flags(
                 taskmaster, {'origin': '/origin', 'other': '/other'}, [outside, member],
             )
@@ -3510,8 +3510,8 @@ class TestDedupFlagsContentFingerprintPath:
         fp:+32-hex keys. The flag is returned unchanged (no persisted_from_run
         annotation on a fresh signature).
         """
+        from fused_memory.recon_state.flag_identity import compute_content_fingerprint_signature
         from fused_memory.reconciliation.flag_dedup import dedup_flags
-        from fused_memory.reconciliation.flag_identity import compute_content_fingerprint_signature
 
         flag = {
             'task_id': None,
@@ -3553,8 +3553,8 @@ class TestDedupFlagsContentFingerprintPath:
 
         Updated by task-1670 (Option A): the guard now accepts fp: keys.
         """
+        from fused_memory.recon_state.flag_identity import compute_content_fingerprint_signature
         from fused_memory.reconciliation.flag_dedup import dedup_flags
-        from fused_memory.reconciliation.flag_identity import compute_content_fingerprint_signature
 
         flag = {
             'task_id': None,
@@ -3612,11 +3612,11 @@ class TestDedupFlagsDedupedAgainstEnrichment:
         """Fresh signature: a content-fingerprint flag carrying
         deduped_against=['m1','m2'] -> the ledger row's payload.deduped_against
         == ['m1', 'm2'] and payload.task_id is a canonical fp:+32hex key."""
-        from fused_memory.reconciliation.flag_dedup import dedup_flags
-        from fused_memory.reconciliation.flag_identity import (
+        from fused_memory.recon_state.flag_identity import (
             compute_content_fingerprint_signature,
             is_content_fingerprint_task_id,
         )
+        from fused_memory.reconciliation.flag_dedup import dedup_flags
 
         flag = {
             'task_id': None,
@@ -3649,8 +3649,8 @@ class TestDedupFlagsDedupedAgainstEnrichment:
     async def test_recurring_fp_row_still_carries_deduped_against(self, ledger_memory_service):
         """Recurring signature: with a prior fp: row present, the re-upserted
         row ALSO carries payload.deduped_against == ['m1', 'm2']."""
+        from fused_memory.recon_state.flag_identity import compute_content_fingerprint_signature
         from fused_memory.reconciliation.flag_dedup import dedup_flags
-        from fused_memory.reconciliation.flag_identity import compute_content_fingerprint_signature
 
         flag = {
             'task_id': None,
@@ -3710,8 +3710,8 @@ class TestDedupFlagsDedupedAgainstEnrichment:
     async def test_fp_flag_with_no_uuid_fields_no_deduped_against(self, ledger_memory_service):
         """fp: flag with no UUID-bearing fields -> row written with no
         deduped_against key (extraction correctly returns empty -> field omitted)."""
+        from fused_memory.recon_state.flag_identity import compute_content_fingerprint_signature
         from fused_memory.reconciliation.flag_dedup import dedup_flags
-        from fused_memory.reconciliation.flag_identity import compute_content_fingerprint_signature
 
         flag = {
             'task_id': None,
@@ -3743,8 +3743,8 @@ class TestDedupFlagsDedupedAgainstEnrichment:
         notice so alias-sourced enrichment is observable (task-2047 amendment)."""
         import logging
 
+        from fused_memory.recon_state.flag_identity import compute_content_fingerprint_signature
         from fused_memory.reconciliation.flag_dedup import dedup_flags
-        from fused_memory.reconciliation.flag_identity import compute_content_fingerprint_signature
 
         flag = {
             'task_id': None,
@@ -3783,8 +3783,8 @@ class TestDedupFlagsDedupedAgainstEnrichment:
         flag alias-ONLY enrichment (task-2047 amendment)."""
         import logging
 
+        from fused_memory.recon_state.flag_identity import compute_content_fingerprint_signature
         from fused_memory.reconciliation.flag_dedup import dedup_flags
-        from fused_memory.reconciliation.flag_identity import compute_content_fingerprint_signature
 
         flag = {
             'task_id': None,
@@ -3876,11 +3876,11 @@ class TestMarkerPayloadKeyInvariant:
     ):
         """RED: a flag citing a FOREIGN task must not persist ``cited_tasks``
         — a ``compute_flag_signature`` input — in its marker payload."""
-        from fused_memory.reconciliation.flag_dedup import dedup_flags
-        from fused_memory.reconciliation.flag_identity import (
+        from fused_memory.recon_state.flag_identity import (
             compute_flag_signature,
             compute_marker_signature,
         )
+        from fused_memory.reconciliation.flag_dedup import dedup_flags
 
         flag = {
             'task_id': 598,
@@ -4016,8 +4016,8 @@ class TestMarkerPayloadKeyInvariant:
         only because they hand-seeded a payload row dedup_flags itself can
         never write.
         """
+        from fused_memory.recon_state.flag_identity import compute_marker_signature
         from fused_memory.reconciliation.flag_dedup import dedup_flags
-        from fused_memory.reconciliation.flag_identity import compute_marker_signature
 
         citing_flag = {
             'task_id': 598,
@@ -4212,7 +4212,7 @@ class TestDedupFlagsCrossProjectFixTaskSuppression:
 
     @staticmethod
     def _signature(flag):
-        from fused_memory.reconciliation.flag_identity import compute_marker_signature
+        from fused_memory.recon_state.flag_identity import compute_marker_signature
 
         sig = compute_marker_signature(
             flag, project_id=TestDedupFlagsCrossProjectFixTaskSuppression.PROJECT
@@ -4930,11 +4930,11 @@ class TestDedupFlagsCrossProjectDiscovery:
         pinned at once: the surviving row's task_id, the absence of the
         relocated row, and the flag dict itself.
         """
-        from fused_memory.reconciliation.flag_dedup import dedup_flags
-        from fused_memory.reconciliation.flag_identity import (
+        from fused_memory.recon_state.flag_identity import (
             compute_flag_signature,
             compute_marker_signature,
         )
+        from fused_memory.reconciliation.flag_dedup import dedup_flags
 
         flag = self._flag()
         assert compute_flag_signature(flag) == (
@@ -5024,8 +5024,8 @@ class TestDedupFlagsCrossProjectDiscovery:
         """(iv) When the flag's OWN citations already name a live foreign fix
         task, discovery must not run at all — it is the fallback for findings
         that cite nothing usable, not a second sweep on every cycle."""
+        from fused_memory.recon_state.flag_identity import compute_marker_signature
         from fused_memory.reconciliation.flag_dedup import dedup_flags
-        from fused_memory.reconciliation.flag_identity import compute_marker_signature
 
         cite = {
             'project_id': 'dark_factory',
@@ -5190,8 +5190,8 @@ class TestDedupFlagsCrossProjectDiscovery:
         task is read exactly once across both resolver passes: the gate cannot
         be looking at a different snapshot than the one discovery matched.
         """
+        from fused_memory.recon_state.flag_identity import compute_flag_signature
         from fused_memory.reconciliation.flag_dedup import dedup_flags
-        from fused_memory.reconciliation.flag_identity import compute_flag_signature
 
         own = {'project_id': self.PROJECT, 'task_id': '601', 'title': 'The subject'}
         flag = self._flag(cited_tasks=[own])
@@ -5247,8 +5247,8 @@ class TestDedupFlagsCrossProjectDiscovery:
         """(vii) Same branch via the other route: a FOREIGN citation the
         backend cannot confirm.  The near-miss must not short-circuit the
         fallback."""
+        from fused_memory.recon_state.flag_identity import compute_marker_signature
         from fused_memory.reconciliation.flag_dedup import dedup_flags
-        from fused_memory.reconciliation.flag_identity import compute_marker_signature
 
         stale = {'project_id': 'dark_factory', 'task_id': '404', 'title': 'Gone'}
         flag = self._flag(cited_tasks=[stale])
@@ -5662,8 +5662,8 @@ class TestCrossProjectFixTaskProducerToGateSeam:
     ):
         """THE ACCEPTANCE TEST. Cycle 1 records the marker and re-asserts the
         finding; cycle 2 suppresses it — on a citation this test never wrote."""
+        from fused_memory.recon_state.flag_identity import compute_flag_signature
         from fused_memory.reconciliation.flag_dedup import dedup_flags
-        from fused_memory.reconciliation.flag_identity import compute_flag_signature
 
         assert compute_flag_signature(self._flag()) == (self.TID, self.FLAG_TYPE), (
             'the finding must key to the CITATION-LESS identity — the whole '
@@ -5922,8 +5922,8 @@ class TestDedupFlagsWriteGuard:
         Uses compute_content_fingerprint_signature / content_fingerprint to derive the
         expected fp: value (no hardcoded hashes — anti-drift).
         """
+        from fused_memory.recon_state.flag_identity import compute_content_fingerprint_signature
         from fused_memory.reconciliation.flag_dedup import dedup_flags
-        from fused_memory.reconciliation.flag_identity import compute_content_fingerprint_signature
 
         flag = {
             'task_id': None,
@@ -6397,8 +6397,8 @@ class TestAcknowledgeResolvedFlags:
         no-signature flag skipped; total is the summed count.
         """
         import fused_memory.reconciliation.flag_dedup as flag_dedup_mod
+        from fused_memory.recon_state.flag_identity import compute_content_fingerprint_signature
         from fused_memory.reconciliation.flag_dedup import acknowledge_resolved_flags
-        from fused_memory.reconciliation.flag_identity import compute_content_fingerprint_signature
 
         calls: list[tuple[str, str, str]] = []
 
@@ -7705,7 +7705,7 @@ class TestCrossProjectGateAmendments:
 
     @classmethod
     def _sig(cls, flag):
-        from fused_memory.reconciliation.flag_identity import compute_marker_signature
+        from fused_memory.recon_state.flag_identity import compute_marker_signature
 
         sig = compute_marker_signature(flag, project_id=cls.PROJECT)
         assert sig is not None, f'the flag must have a signature; got {flag!r}'
@@ -8379,7 +8379,7 @@ class TestFilterEntityStandingDecisionsFallback:
         )
         respelled, drifted = self._respelled_and_drifted_flags()
 
-        with caplog.at_level(logging.INFO, logger='fused_memory.reconciliation.flag_identity'):
+        with caplog.at_level(logging.INFO, logger='fused_memory.recon_state.flag_identity'):
             result = await flag_dedup.filter_entity_standing_decisions(
                 ledger_memory_service, self._PID, [respelled, drifted]
             )
@@ -8398,7 +8398,7 @@ class TestFilterEntityStandingDecisionsFallback:
     async def test_no_drift_is_logged_without_an_active_decision(
         self, ledger_memory_service, caplog,
     ):
-        with caplog.at_level(logging.INFO, logger='fused_memory.reconciliation.flag_identity'):
+        with caplog.at_level(logging.INFO, logger='fused_memory.recon_state.flag_identity'):
             result = await flag_dedup.filter_entity_standing_decisions(
                 ledger_memory_service, self._PID, list(self._respelled_and_drifted_flags())
             )
@@ -8416,7 +8416,7 @@ class TestFilterEntityStandingDecisionsFallback:
             )
         _, drifted = self._respelled_and_drifted_flags()
 
-        with caplog.at_level(logging.INFO, logger='fused_memory.reconciliation.flag_identity'):
+        with caplog.at_level(logging.INFO, logger='fused_memory.recon_state.flag_identity'):
             await flag_dedup.filter_entity_standing_decisions(
                 ledger_memory_service, self._PID, [drifted]
             )
@@ -8444,7 +8444,7 @@ class TestFilterEntityStandingDecisionsFallback:
         )
         flag = {'flag_type': flag_type, 'description': f'about {_ESD_U1}'}
 
-        with caplog.at_level(logging.INFO, logger='fused_memory.reconciliation.flag_identity'):
+        with caplog.at_level(logging.INFO, logger='fused_memory.recon_state.flag_identity'):
             result = await flag_dedup.filter_entity_standing_decisions(
                 ledger_memory_service, self._PID, [flag]
             )

@@ -19,7 +19,7 @@ from typing import TYPE_CHECKING, Annotated, Any, Literal, NamedTuple
 
 from graphiti_core.errors import EdgeNotFoundError
 from mcp.server.fastmcp import Context, FastMCP
-from pydantic import Field, StrictBool
+from pydantic import Field, StrictBool, TypeAdapter
 from shared.agent_identity import AgentIdentity, parse_agent_identity
 from shared.declared_checks import DELIVERED_CHECKS_METADATA_KEY
 from shared.defects import DeclareEvent, MalformedDefectRef, OutcomeEvent
@@ -30,6 +30,7 @@ from shared.mcp_envelope import error_envelope, wire_error_type
 from shared.pin_vocab import PinActor
 from shared.project_layout import park_eviction_requests_db, scheduler_overrides_db
 from shared.pure_gate_provenance import PURE_GATE_FROM_KEY
+from shared.rider_ledger import OfferedRider, RiderMode
 from shared.scheduler_overrides import (
     OverrideStore,
     OverrideValidationError,
@@ -185,6 +186,15 @@ from fused_memory.models.enums import (
 )
 from fused_memory.models.scope import resolve_main_checkout, resolve_project_id
 from fused_memory.recon_state.event_buffer import EventBuffer
+from fused_memory.recon_state.flag_record_contract import (
+    recon_stage_flag_kind_refusal,
+)
+from fused_memory.recon_state.recon_prose_grammar import (
+    is_batch_plan_framing,
+    is_mixed_temporal_framing,
+    is_proposed_resolution_framing,
+)
+from fused_memory.recon_state.task_filter import ACTIVE_TASK_STATUSES
 from fused_memory.reconciliation.citation_verifier import (
     find_live_citation_occurrences,
     is_concrete_memory_id,
@@ -199,19 +209,10 @@ from fused_memory.reconciliation.enumeration_guard import (
     enumeration_gate_for_filing,
     enumeration_gate_for_update,
 )
-from fused_memory.reconciliation.flag_record_contract import (
-    recon_stage_flag_kind_refusal,
-)
 from fused_memory.reconciliation.mem0_tombstone import (
     record_mem0_deletion_tombstones,
     victim_from_record,
 )
-from fused_memory.reconciliation.recon_prose_grammar import (
-    is_batch_plan_framing,
-    is_mixed_temporal_framing,
-    is_proposed_resolution_framing,
-)
-from fused_memory.reconciliation.task_filter import ACTIVE_TASK_STATUSES
 from fused_memory.server.add_memory_replay import AddMemoryReplay, WriteAttempt, write_key
 from fused_memory.server.agent_tool_descriptions import (
     ADD_MEMORY_DESCRIPTION,
@@ -387,10 +388,9 @@ from fused_memory.services.referent_telemetry import (
     read_referent_source_window,
 )
 from fused_memory.services.rejected_writes import RejectingGate, SubmittedWrite
-from fused_memory.services.store_records import metadata_row_text
 from fused_memory.services.supersession_mark import mark_superseded
 from fused_memory.utils.clip_disclosure import truncation_fields
-from fused_memory.utils.mem0_content_keys import payload_without_text
+from fused_memory.utils.mem0_content_keys import metadata_row_text, payload_without_text
 from fused_memory.utils.stage_trace import mark_stage
 from fused_memory.utils.validation import (
     PathShapedProjectIdError,
@@ -1170,6 +1170,18 @@ def _maybe_kwargs(sentinel: object, **pairs: object) -> dict:
     return {k: v for k, v in pairs.items() if v is not sentinel}
 
 
+_RIDER_OFFERS: TypeAdapter[list[OfferedRider]] = TypeAdapter(list[OfferedRider])
+
+
+def _parse_rider_offers(offers: object) -> list[OfferedRider]:
+    """The ``apply_rider_verdicts`` offer list: a JSON list, or a str holding one.
+
+    Raises ``ValueError`` (pydantic's ``ValidationError`` or ``json.JSONDecodeError``) on any
+    other shape, which the tool's ``mcp_tool_errors`` turns into an ``{error, error_type}`` reply.
+    """
+    return _RIDER_OFFERS.validate_python(json.loads(offers) if isinstance(offers, str) else offers)
+
+
 # Cap on the un-paginated full-population get_statuses response (task 3064).
 #
 # NOT a guessed threshold — derived from the incident measurements.  get_statuses
@@ -1822,7 +1834,7 @@ def create_mcp_server(
     # come from shared.task_statuses (PRD task-status-authority C1/C2,
     # finding 6.4) — the single source of truth:
     #   ACTIVE_TASK_STATUSES  — shared.ACTIVE: non-terminal in-flight statuses
-    #                           (re-exported by fused_memory.reconciliation.task_filter)
+    #                           (re-exported by fused_memory.recon_state.task_filter)
     #   TERMINAL_STATUSES     — shared.TERMINAL: terminal statuses requiring
     #                           reopen_reason to exit (imported directly)
     # Do NOT hardcode this as a literal; use the union so a future status added
@@ -4455,7 +4467,7 @@ def create_mcp_server(
                 # which keeps the submitted text visible, carried in the
                 # canonical's grouped document while marking it as contesting.
                 # There is no gate, no escalation and no operator surface --
-                # reconciliation/consolidation_gate.py keys on a DIFFERENT
+                # recon_state/consolidation_gate.py keys on a DIFFERENT
                 # metadata key (x_recon_consolidation_gate) and never reads
                 # this one. The canonical it contradicts is left exactly as it
                 # was, and nothing is scheduled to settle the disagreement.
@@ -10455,6 +10467,48 @@ def create_mcp_server(
             tag=tag,
             **claimant_kwargs,
         )
+
+    @mcp.tool()
+    @mcp_tool_errors()
+    async def apply_rider_verdicts(
+        project_root: ProjectRoot,
+        host_id: int,
+        # `Any`, not `list[dict] | str`, on purpose: the get_tasks(statuses: Any) precedent. A
+        # narrower annotation lets pydantic refuse a malformed payload as a raw ToolError before
+        # this tool can answer it with an {error, error_type} reply.
+        offers: Any,
+        mode: str = RiderMode.OBSERVE.value,
+    ) -> dict[str, Any]:
+        """Record a host's rider offers and apply their verdicts (plans/followup-riders-prd.md §4.4).
+
+        The orchestrator harness is the one caller, at a host's plan boundary; recon stages are
+        denied it. Every offer counts on its rider's metadata.rider_ledger. In mode 'observe' and
+        'shadow' that is all. In mode 'offer' a decline counts too, and an accept the store still
+        allows is carried: rider_of and the host edge on the rider, its items and a Riders: block
+        on the host. metadata.files is never written.
+
+        Args:
+        - project_root: absolute path of the project root. host_id: the host task.
+        - offers: a list of {rider_id, rank, verdict?, reason?} (rank 1-based; verdict 'accept' or
+          'decline'; reason only on a decline), or a JSON string of one. Mode 'offer' needs every verdict.
+        - mode: 'observe' (default), 'shadow' or 'offer'.
+
+        Reply: {host_id, outcomes: [{rider_id, applied, reason, merged_keys?}], host?}, outcomes in
+        offer order. applied is 'offered', 'shadow', 'carried', 'declined', 'stale_offer' (an accept
+        the store refused, counted as a decline) or 'skipped' with reason 'not_found' or
+        'ledger_malformed'. merged_keys (what a carry added) and host (as written) are present only
+        on a carry. A malformed payload or mode is an {error, error_type} reply.
+        """
+        _normalized = await asyncio.to_thread(_normalize_project_root, project_root)
+        if isinstance(_normalized, dict):
+            return _normalized
+        result = await task_interceptor.apply_rider_verdicts(
+            _normalized,
+            host_id=host_id,
+            offers=_parse_rider_offers(offers),
+            mode=RiderMode(mode),
+        )
+        return result.model_dump(mode='json')
 
     @mcp.tool()
     @mcp_tool_errors()

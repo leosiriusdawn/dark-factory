@@ -11,7 +11,7 @@ cold re-attach, a warm-pool lane) re-stacks the branch's own delta onto the
 target instead of rebasing it onto main (PRD rows 42, 43 and 47).
 
 Real temp git repositories throughout (``_stacked_repo``); failures are forced
-only through a PATH git shim.
+only through a scripted runner.
 """
 
 from __future__ import annotations
@@ -21,14 +21,15 @@ from pathlib import Path
 
 import pytest
 import pytest_asyncio
-from _git_fault_shim import fail_git
+from _git import run as _run
+from _git_runner_fakes import ScriptedGitRunner
+from _git_runner_fakes import git_runner as git_runner
 from _stacked_repo import (
     D_FILE,
     RestackScene,
     add_worktree,
     build_restack_scene,
     commit_files,
-    fail_git_calls_starting,
     git,
     ledger_of,
     make_repo,
@@ -51,7 +52,6 @@ from orchestrator.git_ops import (
     GitOps,
     StackRecordUnconfirmed,
     TrainMembership,
-    _run,
 )
 
 pytestmark = pytest.mark.medium
@@ -83,13 +83,13 @@ async def _with_predecessor(git_ops: GitOps) -> Predecessor:
 
 
 @pytest_asyncio.fixture
-async def cold(tmp_path: Path) -> Predecessor:
-    return await _with_predecessor(await make_repo(tmp_path / 'repo'))
+async def cold(tmp_path: Path, git_runner: ScriptedGitRunner) -> Predecessor:
+    return await _with_predecessor(await make_repo(tmp_path / 'repo', runner=git_runner))
 
 
 @pytest_asyncio.fixture
-async def warm(tmp_path: Path) -> Predecessor:
-    return await _with_predecessor(await make_warm_repo(tmp_path / 'repo'))
+async def warm(tmp_path: Path, git_runner: ScriptedGitRunner) -> Predecessor:
+    return await _with_predecessor(await make_warm_repo(tmp_path / 'repo', runner=git_runner))
 
 
 async def _branch_exists(root: Path, full_branch: str) -> bool:
@@ -151,11 +151,9 @@ class TestCreateWorktreeStacksOnACommit:
         assert not await _branch_exists(cold.root, 'task/M')
 
     async def test_a_record_that_does_not_read_back_raises(
-        self, cold: Predecessor, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+        self, cold: Predecessor, git_runner: ScriptedGitRunner,
     ) -> None:
-        fail_git_calls_starting(
-            monkeypatch, tmp_path / 'shim', 'update-ref refs/dark-factory/stack-base/',
-        )
+        git_runner.fail('git', 'update-ref', 'refs/dark-factory/stack-base/*')
 
         with pytest.raises(StackRecordUnconfirmed) as raised:
             await cold.git_ops.create_worktree('D', stack_on=cold.target)
@@ -325,29 +323,26 @@ class TestARefusedRestackMovesNothing:
         await _assert_left_on_the_old_tip(scene, other)
 
     async def test_an_unreadable_record_is_refused(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+        self, tmp_path: Path, git_runner: ScriptedGitRunner,
     ) -> None:
-        scene = await build_restack_scene(await make_repo(tmp_path / 'repo'))
-        fail_git(
-            monkeypatch, tmp_path / 'shim' / 'bin',
-            'for-each-ref*refs/dark-factory/stack-base/*',
-        )
+        scene = await build_restack_scene(await make_repo(tmp_path / 'repo', runner=git_runner))
+        git_runner.fail('git', 'for-each-ref', '*', 'refs/dark-factory/stack-base/*')
 
         detail = await self._refused(scene)
 
-        monkeypatch.undo()
+        git_runner.disarm()
         assert 'unreadable' in detail
         await _assert_left_on_the_old_tip(scene, scene.d_worktree)
 
     async def test_own_commits_that_cannot_be_told_apart_are_refused(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+        self, tmp_path: Path, git_runner: ScriptedGitRunner,
     ) -> None:
-        scene = await build_restack_scene(await make_repo(tmp_path / 'repo'))
-        fail_git(monkeypatch, tmp_path / 'shim' / 'bin', 'cherry *')
+        scene = await build_restack_scene(await make_repo(tmp_path / 'repo', runner=git_runner))
+        git_runner.fail('git', 'cherry')
 
         detail = await self._refused(scene)
 
-        monkeypatch.undo()
+        git_runner.disarm()
         assert 'cannot be told apart' in detail
         await _assert_left_on_the_old_tip(scene, scene.d_worktree)
 

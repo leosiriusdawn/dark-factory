@@ -49,9 +49,9 @@ import pytest
 from _whole_tree_guard import (
     REPO_ROOT,
     Finding,
+    files_spelling,
     marked_lines,
     missing_required_trees,
-    src_files,
     src_trees,
 )
 
@@ -62,6 +62,8 @@ from shared.testing_own_time import run_on_own_time
 pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT), pytest.mark.medium]
 
 TARGET_MODULE = 'shared.task_metadata'
+#: Every import of the target spells this identifier, so a file without it holds no finding.
+_TARGET_NAME = TARGET_MODULE.rpartition('.')[2]
 TARGET_FILE = REPO_ROOT / 'shared' / 'src' / 'shared' / 'task_metadata.py'
 SEEDED_FIXTURE = REPO_ROOT / 'shared' / 'tests' / 'fixtures' / 'metadata_slice_side_effect_registration.py'
 #: The module name the fixture is scanned as when it is not standing in for the target.
@@ -402,7 +404,8 @@ def test_a_function_of_shared_task_metadata_mutating_its_own_mapping_is_flagged(
 
 
 def test_no_module_under_any_src_tree_mutates_a_shared_task_metadata_binding():
-    missing = missing_required_trees(src_trees())
+    trees = src_trees()
+    missing = missing_required_trees(trees)
     assert not missing, (
         f'the */src glob under {REPO_ROOT} missed {missing}; a scan that never reads them proves nothing'
     )
@@ -411,11 +414,11 @@ def test_no_module_under_any_src_tree_mutates_a_shared_task_metadata_binding():
     imported_by_others = 0
     target_result: ScanResult | None = None
     target_module_seen: str | None = None
-    for path, module in src_files():
-        result = scan_source(path.read_text(encoding='utf-8'), path=path, module=module)
+    for file in files_spelling((_TARGET_NAME,), trees):
+        result = scan_source(file.source, path=file.path, module=file.module)
         findings.extend(result.findings)
-        if path == TARGET_FILE:
-            target_result, target_module_seen = result, module
+        if file.path == TARGET_FILE:
+            target_result, target_module_seen = result, file.module
         else:
             imported_by_others += result.imported
 

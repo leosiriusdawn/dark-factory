@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import sqlite3
 from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
@@ -613,6 +614,31 @@ async def test_memory_24h_ago_reads_a_non_utc_now_as_the_same_instant(metrics_db
 
     assert from_utc
     assert from_plus_five == from_utc
+
+
+async def _memory_24h_ago_and_warnings(
+    db_path: Path, caplog: pytest.LogCaptureFixture
+) -> tuple[dict[str, dict], list[logging.LogRecord]]:
+    async with aiosqlite.connect(db_path) as db:
+        with caplog.at_level(logging.WARNING, logger='dashboard.data.metrics'):
+            result = await get_memory_24h_ago(db, now=FIXED_NOW)
+    return result, [r for r in caplog.records if r.name == 'dashboard.data.metrics']
+
+
+@pytest.mark.asyncio
+async def test_memory_24h_ago_logs_a_failed_query_as_a_warning(tmp_path: Path, caplog):
+    result, warnings = await _memory_24h_ago_and_warnings(tmp_path / 'no-tables.db', caplog)
+
+    assert result == {}
+    assert [r.levelno for r in warnings] == [logging.WARNING]
+    exc_info = warnings[0].exc_info
+    assert exc_info
+    assert 'no such table: memory_snapshots' in str(exc_info[1])
+
+
+@pytest.mark.asyncio
+async def test_memory_24h_ago_is_quiet_when_there_is_no_history(metrics_db_path: Path, caplog):
+    assert await _memory_24h_ago_and_warnings(metrics_db_path, caplog) == ({}, [])
 
 
 @pytest.mark.asyncio

@@ -10,16 +10,20 @@ from types import MappingProxyType
 from df_access_classes import TrackedTree
 
 from orchestrator.verify_cache.units import launch
-from orchestrator.verify_cache.units.collector import Checkout
 from orchestrator.verify_cache.units.documents import (
     FixedVariable,
     LaunchSpec,
-    ObservationKind,
     Policy,
-    ProcessStart,
     RemovedVariable,
 )
-from orchestrator.verify_cache.units.observations import Asked, Asker, CheckoutRoots
+from orchestrator.verify_cache.units.observations import (
+    Asked,
+    Asker,
+    Checkout,
+    CheckoutRoots,
+    Moment,
+)
+from orchestrator.verify_cache.units.parts import ObservationKind, ProcessStart
 
 _LIMIT_NAMES = (
     'as', 'core', 'cpu', 'data', 'fsize', 'locks', 'memlock', 'msgqueue', 'nice', 'nofile', 'nproc', 'rss',
@@ -80,7 +84,7 @@ class TestRecordedLaunch:
         roots = CheckoutRoots(PurePosixPath(tmp_path), ())
         spec = LaunchSpec(('.config/nextest.toml', 'local.env'), MappingProxyType({'nextest': '0.9.136'}))
 
-        recorded = launch.recorded_launch(spec, checkout, asker, _START)
+        recorded = launch.recorded_launch(spec, Moment(checkout, asker), _START)
 
         tracked = asker.ask(ObservationKind.TRACKED, str(tmp_path / '.config/nextest.toml'), roots)
         untracked = asker.ask(ObservationKind.FILE, str(tmp_path / 'local.env'), roots)
@@ -93,8 +97,8 @@ class TestRecordedLaunch:
         _write(tmp_path / 'local.env', 'X=1\n')
         checkout = _checkout(tmp_path)
         spec = LaunchSpec(('local.env',), MappingProxyType({}))
-        before = launch.recorded_launch(spec, checkout, Asker(object_format='sha1'), _START)
+        before = launch.recorded_launch(spec, Moment(checkout, Asker(object_format='sha1')), _START)
 
         _write(tmp_path / 'local.env', 'X=2\n')
 
-        assert launch.recorded_launch(spec, checkout, Asker(object_format='sha1'), _START) != before
+        assert launch.recorded_launch(spec, Moment(checkout, Asker(object_format='sha1')), _START) != before

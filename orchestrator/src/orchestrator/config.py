@@ -30,6 +30,7 @@ from pydantic import (
     field_validator,
     model_validator,
 )
+from pydantic_core import to_jsonable_python
 from pydantic_settings import (
     BaseSettings,
     PydanticBaseSettingsSource,
@@ -47,6 +48,7 @@ from shared.project_layout import (
     scheduler_eligibility_db,
     scheduler_overrides_db,
 )
+from shared.rider_ledger import RiderMode
 from shared.roles import DISPATCHABLE_ROLES, RoleName, UnknownRole, config_role
 from shared.secret_env import redact_secret_env_values
 from shared.task_claimant import (
@@ -99,7 +101,14 @@ from orchestrator.steward_session_mode import StewardSessionMode
 from orchestrator.task_selector_config import TaskTestSelectorConfig
 from orchestrator.verify_admission_gate import AdmissionOrder
 from orchestrator.verify_budget import derive_registry_lane_timing
-from orchestrator.verify_cache.modes import CacheMode, VerifyRole, forced_off, most_conservative
+from orchestrator.verify_cache.modes import (
+    CacheMode,
+    TestUnitClass,
+    TestUnitSwitch,
+    VerifyRole,
+    forced_off,
+    most_conservative,
+)
 from orchestrator.verify_cancel import check_watchdog_heartbeat_timeout
 from orchestrator.verify_host_battery_config import VerifyHostBatteryConfig
 from orchestrator.verify_host_roster_file import RosterFileError, load_roster, roster_file_path
@@ -732,8 +741,9 @@ class ReviewConfig(BaseModel):
     pre_test_commands: list[str] = Field(
         default_factory=list,
         description=(
-            'Shell commands run in order, in the main checkout (cwd = '
-            'project_root), before each review checkpoint\'s Phase 1 — e.g. '
+            'Shell commands run in order, in the throwaway worktree each '
+            'review checkpoint\'s Phase 1 verifies (cwd = its root, never the '
+            'main checkout), before its checks — e.g. '
             'rebuilding frontend bundles that e2e tests serve.  Fail-soft: a '
             'failing or timed-out command is logged and reported in the '
             'reviewer prompt and in the saved review report when one is '
@@ -1602,83 +1612,6 @@ class EarlyStartConfig(BaseModel):
     )
 
 
-class SpeculationProbeConfig(BaseModel):
-    """Variable-depth speculative verify placement (task 2359, sibling of
-    task 2340's depth telemetry).
-
-    Lets the EXISTING second verify slot occasionally target a DEEPER
-    already-built speculative stack (cumulative depth d, d in
-    ``probe_depths``) instead of the adjacent depth-1 stack. A passing
-    depth-d probe produces a genuine depth>=2 ``merge_verify`` record
-    (labelled via task 2340's ``depth`` field), so
-    ``scripts/analyze_speculation_depth.py`` can print a multi-point
-    P(pass|depth) curve.
-
-    ``probe_fraction=0.0`` (the default) disables the mechanism entirely:
-    :func:`orchestrator.merge_lane.worker.select_probe_depth` always returns
-    ``None`` at fraction<=0, so dispatch falls through to the unchanged
-    ``_verify_frontier_depth()`` path -- byte-identical to pre-task-2359
-    behaviour.
-
-    ``suppress_flake_rate`` is a per-verify rolling FAIL-rate threshold (see
-    ``SpeculativeMergeWorker._recent_verify_fail_rate``): probing is
-    suppressed whenever that rate is at or above this value, so a thrashing
-    pipeline is never handed MORE speculative load.
-
-    A depth-d stack only exists to probe when the operator has separately
-    raised ``speculation_depth`` (the existing merge-ahead knob) so the
-    merger builds >= d items ahead; under the default K=2, the built stack
-    stays shallow and every probe safely no-op-falls-back to the adjacent
-    depth-1 path (see ``SpeculativeMergeWorker._available_built_depth``).
-
-    All fields are green-tier hot-tunable via RELOADABLE_FIELDS — an
-    operator may adjust the probe rate/depths/suppression threshold via
-    ``mcp__escalation__reload_config`` without a process restart.
-    """
-
-    probe_fraction: float = Field(
-        default=0.0,
-        ge=0.0,
-        le=1.0,
-        description=(
-            'Fraction of second-slot dispatch rounds that probe a deeper '
-            'already-built speculative stack instead of the adjacent '
-            'depth-1 stack. 0.0 (default) disables probing entirely -- '
-            'byte-identical to pre-task-2359 behaviour.'
-        ),
-    )
-    probe_depths: list[int] = Field(
-        default_factory=lambda: [2, 3, 5, 8],
-        description=(
-            'Candidate cumulative stack depths cycled through on probe '
-            'rounds, in order. Must be non-empty; every entry must be a '
-            'positive integer.'
-        ),
-    )
-    suppress_flake_rate: float = Field(
-        default=0.30,
-        ge=0.0,
-        le=1.0,
-        description=(
-            'Per-verify rolling FAIL-rate threshold (see '
-            'SpeculativeMergeWorker._recent_verify_fail_rate) at or above '
-            'which probing is suppressed for the round, so a thrashing '
-            'pipeline is never given more speculative load.'
-        ),
-    )
-
-    @field_validator('probe_depths', mode='after')
-    @classmethod
-    def _validate_probe_depths(cls, v: list[int]) -> list[int]:
-        if not v:
-            raise ValueError('probe_depths must not be empty')
-        if any(d <= 0 for d in v):
-            raise ValueError(
-                f'probe_depths entries must all be positive integers; got {v!r}'
-            )
-        return v
-
-
 class _RoleModeFields(NamedTuple):
     """The VerifyCacheConfig fields holding one verify role's modes."""
 
@@ -1709,6 +1642,57 @@ class VerifyCacheConfig(BaseModel):
     remote_task_mode: CacheMode = CacheMode.OFF
     remote_merge_mode: CacheMode = CacheMode.OFF
     remote_candidates_per_unit: int = Field(default=16, ge=1)
+    units_rust: TestUnitSwitch = Field(
+        default=TestUnitSwitch.OFF,
+        description=(
+            'Whether Rust test units may use the test-unit cache (plans/verify-result-cache-prd-a8-recorded-runs.md '
+            'A8.6): auto lets the registry\'s class state decide, off forbids it. Read at each dispatch.'
+        ),
+    )
+    units_infra: TestUnitSwitch = Field(
+        default=TestUnitSwitch.OFF,
+        description='As units_rust, for infra script units. Read at each dispatch.',
+    )
+    units_gui: TestUnitSwitch = Field(
+        default=TestUnitSwitch.OFF,
+        description='As units_rust, for GUI test units. Read at each dispatch.',
+    )
+    units_spot_check_share: float = Field(
+        default=0.02,
+        ge=0,
+        le=1,
+        description=(
+            'The probability with which each Rust program, and each infra or GUI unit, is drawn in every verify '
+            'before anything is decided about it; what is drawn is built and run (A8.6 The spot check). '
+            'Read at each dispatch.'
+        ),
+    )
+    units_offline_recording: tuple[TestUnitClass, ...] = Field(
+        default=(),
+        description='The classes the offline lane records on the landed head (A8.5). Read at each dispatch.',
+    )
+
+    @field_validator(
+        'task_mode', 'merge_mode', 'remote_task_mode', 'remote_merge_mode', 'units_rust', 'units_infra', 'units_gui',
+        mode='before',
+    )
+    @classmethod
+    def _yaml_bare_words(cls, raw: object) -> object:
+        # YAML 1.1 reads a bare off/on as a boolean.
+        if raw is False:
+            return CacheMode.OFF.value
+        if raw is True:
+            return CacheMode.ON.value
+        return raw
+
+    def allowed_test_unit_classes(self) -> frozenset[TestUnitClass]:
+        """The classes whose switch is auto; a class not allowed is never traced, recorded or replayed."""
+        switches = {
+            TestUnitClass.RUST: self.units_rust,
+            TestUnitClass.INFRA: self.units_infra,
+            TestUnitClass.GUI: self.units_gui,
+        }
+        return frozenset(unit_class for unit_class, switch in switches.items() if switch is TestUnitSwitch.AUTO)
 
     def mode_for(self, role: VerifyRole) -> CacheMode:
         """*role*'s mode; the cache has no background role, so that is always OFF.
@@ -1746,8 +1730,7 @@ class MergeDeepConfig(BaseModel):
 
     ``chain_cap`` is the KILL SWITCH and nothing else (task 8528): 0 (the
     shipped default) means no chain code runs on any dispatch path, so
-    behaviour is byte-identical to pre-PRD merging — the ``probe_fraction=0.0``
-    precedent in :class:`SpeculationProbeConfig`. Any positive value turns
+    behaviour is byte-identical to pre-PRD merging. Any positive value turns
     chains on and bounds nothing. The batch rule of
     plans/merge-pool-batches-prd.md 6.5 sizes and fills each batch, within the
     caps in ``merge_evidence`` (task 11055); that PRD is the one canonical
@@ -4084,6 +4067,15 @@ class VerifyRunnerConfig(BaseModel):
             'disk_footprint_gib.'
         ),
     )
+    task_slots: int | None = Field(
+        default=None,
+        ge=0,
+        description=(
+            'Task-verify turns this dispatcher may run on this host at once, '
+            'from the roster project\'s task_slots.  None = the global '
+            'verify_admission_task_slots; 0 = merge verifies only, no task turns.'
+        ),
+    )
 
     @model_validator(mode='after')
     def _require_an_absolute_project_checkout(self) -> 'VerifyRunnerConfig':
@@ -4308,9 +4300,8 @@ def discover_module_configs(project_root: Path) -> dict[str, ModuleConfig]:
     ``{}``) in ``OrchestratorConfig._module_configs``.  ``run_full_verification`` reuses that
     cached dict whenever ``_module_configs is not None`` (the ``None`` sentinel means
     "discovery never ran") and *project_root* resolves to the same absolute path as
-    ``config.project_root``.  This means the typical case — including a monorepo with no
-    subproject yamls, which stores ``{}`` — truly avoids the redundant walk on every
-    ``run_full_verification`` call.  On large repositories with many non-excluded
+    ``config.project_root``.  The review checkpoint passes a worktree instead, so its module
+    configs are discovered from that tree on each run.  On large repositories with many non-excluded
     subdirectories the walk can be noticeable; adding project-specific directories to
     ``_DISCOVERY_EXCLUDED_DIRS`` or reducing the nesting depth of your module layout will
     help when the fallback walk path is exercised.
@@ -4726,6 +4717,33 @@ class ShadowEvalConfig(BaseModel):
                     f'shadow_eval.candidates; such an entry would never fire'
                 )
         return self
+
+
+class RidersConfig(BaseModel):
+    """Follow-up riders (plans/followup-riders-prd.md §4.1, §3 decision 14), under ``riders:``.
+
+    A medium-or-higher host is offered held follow-ups whose lock keys fit inside its own at its
+    plan boundary. In shadow and offer mode the architect then answers them in one extra pass
+    (``workflow.py::TaskWorkflow._run_rider_pass``).
+    """
+
+    enabled: bool = Field(default=False, description='Master switch; off reads no pool and records no offer.')
+    mode: RiderMode = Field(
+        default=RiderMode.OBSERVE,
+        description=(
+            'observe records offers only. shadow also runs the rider pass on a sampled share of hosts, '
+            'records its verdicts and cost, and applies nothing. offer runs it on every host with offers '
+            'and carries the accepted riders; do not switch it on before task 8440 lands, because until '
+            'then nothing closes or releases a carried rider.'
+        ),
+    )
+    shadow_sample: _SampleRate = Field(
+        default=0.2, description='The share of hosts whose rider pass runs in shadow mode.',
+    )
+    exclude_prd_hosts: bool = Field(
+        default=False, description='When true, a PRD host (metadata.prd_path) is offered no riders.',
+    )
+    max_offers: int = Field(default=5, ge=1, description='The most riders one host is offered.')
 
 
 _MODULE_VERIFY_TIMEOUTS = ('verify_command_timeout_secs', 'verify_cold_command_timeout_secs')
@@ -5477,10 +5495,6 @@ class OrchestratorConfig(BaseSettings):
     # and route members to merge-deferred with no stacking (γ) in place, which
     # would strand members indefinitely.  Projects opt in once γ,δ,ε land.
     merge_train_former_enabled: bool = Field(default=False)
-    # Retroactive coalescing pass (γ/1719).  OFF by default — human-flips after
-    # soak (fold-the-decision norm).  Requires merge_train_max_members >= 2.
-    # When False (default) the merger loop is byte-identical to pre-γ behaviour.
-    merge_train_coalesce_enabled: bool = Field(default=False)
     # Maximum members per train (inclusive of the anchor).  Defaults to 3 per
     # the s(N) go/no-go gate resolved GO at N=3 (reify esc-4455-16;
     # s(3)=0.962 ≫ 1/3, true coupling-failure rate 0/104 at N≥3).  ge=2
@@ -5763,6 +5777,7 @@ class OrchestratorConfig(BaseSettings):
         ),
     )
     shadow_eval: ShadowEvalConfig = Field(default_factory=ShadowEvalConfig)
+    riders: RidersConfig = Field(default_factory=RidersConfig)
 
     # Worktree identity guard (Fix C) — on crash-recovery / worktree reuse,
     # compare the worktree's stored title against the live DB task's title and
@@ -6873,11 +6888,6 @@ class OrchestratorConfig(BaseSettings):
     # _run_slot eligibility guard only when a recovered session is present.
     session_resume: SessionResumeConfig = Field(default_factory=SessionResumeConfig)
 
-    # Variable-depth speculative verify placement (task 2359, sibling of task
-    # 2340's depth telemetry). An absent stanza in orchestrator.yaml yields
-    # the disabled-by-default instance (probe_fraction=0.0, byte-identical).
-    speculation_probe: SpeculationProbeConfig = Field(default_factory=SpeculationProbeConfig)
-
     # Deep merge-ahead chains (task 3183, plans/deep-merge-ahead-prd.md α).
     # An absent stanza in orchestrator.yaml yields the kill-switch instance
     # (chain_cap=0, byte-identical current merge behaviour); the shipped
@@ -7063,9 +7073,9 @@ class OrchestratorConfig(BaseSettings):
     # Deliberately NOT in RELOADABLE_FIELDS (restart-only), by choice rather
     # than necessity: merge_lane/drift.py::DriftCheck reads it live when it
     # runs the env probes, at the tick that makes a check owed, so a reload
-    # WOULD apply, but the probe set describes
-    # the verify_runners pool (itself restart-only) and is kept changing in
-    # the same restart as the hosts it compares.
+    # WOULD apply.  It stayed restart-only when verify_runners became
+    # reloadable (task 11735): a host admitted by a reload is compared under
+    # the probe set the process started with.
     verify_env_probes: list[EnvProbeConfig] = Field(
         default_factory=list,
         description=(
@@ -8463,11 +8473,6 @@ RELOADABLE_FIELDS: frozenset[str] = frozenset().union(
     # particular is the narrow kill switch for the only part that writes to the
     # escalation queue, and a kill switch behind a restart is not one.
     _submodel_leaf_paths('recovery_emission', RecoveryEmissionConfig),
-    # Variable-depth speculative verify placement (task 2359) — a new
-    # dedicated submodel, same whole-submodel-group idiom: every probe knob
-    # (probe_fraction/probe_depths/suppress_flake_rate) is green-tier
-    # hot-reloadable with no separate RELOADABLE_FIELDS edit.
-    _submodel_leaf_paths('speculation_probe', SpeculationProbeConfig),
     # Deep merge-ahead chains (task 3183, PRD alpha, decision #7) — a new
     # dedicated submodel, same whole-submodel-group idiom: chain_cap (the kill
     # switch; the batch rule sizes batches) and any later knob are green-tier
@@ -8513,6 +8518,8 @@ RELOADABLE_FIELDS: frozenset[str] = frozenset().union(
     # Green tier: every reader reads each leaf at use (plans/start-on-queued-work-prd.md
     # section 7, "Configuration").
     _submodel_leaf_paths('early_start', EarlyStartConfig),
+    # Read at each dispatch's plan boundary (workflow.py::TaskWorkflow._offer_riders), so green tier.
+    _submodel_leaf_paths('riders', RidersConfig),
     # Dispatch-score sub-budgets (task 3819, PRD D8) — same whole-submodel
     # idiom.  Green-tier because a scoring retune used to cost a fleet restart,
     # which is why the old age_alpha / cpm_beta constants were never tuned.
@@ -8848,6 +8855,10 @@ RELOADABLE_FIELDS: frozenset[str] = frozenset().union(
         # (workflow.py::TaskWorkflow._check_blocker_severity), so a reload is a
         # live kill switch for the blocker severity check (task 12182).
         'review_blocker_severity_check',
+        # The verify-host runner list (task 11735). Its only writer is
+        # harness.py::Harness.reload_config's host reconcile, which substitutes
+        # verify_host_roster.py::HostPlan.runners_to_write before this diff.
+        'verify_runners',
     },
 )
 
@@ -8950,9 +8961,9 @@ def _set_leaf(model: 'OrchestratorConfig', path: str, value: Any) -> None:
 
 
 def _redacted_report_entries(entries: dict[str, dict[str, Any]]) -> dict[str, dict[str, Any]]:
-    """Copy reload-report {old, new} entries with secret-named env values masked."""
+    """Copy reload-report {old, new} entries as plain JSON with secret-named env values masked."""
     return {
-        path: {side: redact_secret_env_values(value) for side, value in old_new.items()}
+        path: {side: redact_secret_env_values(to_jsonable_python(value)) for side, value in old_new.items()}
         for path, old_new in entries.items()
     }
 
