@@ -47,7 +47,7 @@ def test_a_review_as_the_workflow_sends_it_gets_the_reviewer_profile() -> None:
     ({'required_mcp_servers': frozenset({'verdict-tools', 'fused-memory'})}, 'required_mcp_servers'),
     ({'session_id': None}, 'session_id'),
     ({'session_id': None, 'resume_session_id': 'an-earlier-session'}, 'resume_session_id'),
-], ids=lambda part: '-'.join(f'{k}={v}'[:40] for k, v in part.items()) if isinstance(part, dict) else None)
+], ids=lambda part: '-'.join(part) if isinstance(part, dict) else None)
 def test_one_wrong_field_is_enough_to_be_refused_by_name(overrides: dict[str, Any], named: str) -> None:
     reason = _refusal(**overrides)
 
