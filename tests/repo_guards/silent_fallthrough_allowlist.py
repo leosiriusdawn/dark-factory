@@ -92,13 +92,6 @@ ALLOWLIST_ENTRIES: list[tuple[str, str, str, str]] = [
     # scope.  Fixing them requires editing files in multiple packages — a
     # cross-package scope violation for this task (scope: shared/tests/ only).
     (
-        "dashboard/src/dashboard/data/metrics.py",
-        "get_memory_24h_ago",
-        "0dd11661f9ee",
-        "debug-logged fail-safe: 24h-ago DB query failure returns empty metrics "
-        "dict (dashboard display only, not on critical path)",
-    ),
-    (
         "orchestrator/src/orchestrator/b3_gate.py",
         "_read_latest_proposal",
         "92b98f5b67f9",
