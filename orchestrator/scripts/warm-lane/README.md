@@ -1911,12 +1911,14 @@ list, `HEADROOM_FIELDS`, that both formats render, as in reify 8647.
 - Control characters in a stash message become spaces. `_json_escape` covers only
   newline and tab, so in reify's copy one would break the JSON.
 
-**STRANDED's known false positive.** A rebase whose conflict was resolved with a
+**STRANDED's known false positives.** A rebase whose conflict was resolved with a
 different diff changes the patch id, so work that did land reads STRANDED. On
 dark-factory's own pool on 2026-12-30, this audit read 236 residents as 91
 REWRITTEN, 32 OK, 107 `-`, 5 STRANDED and 1 UNKNOWN, and 4 of the 5 STRANDED
 lanes (4350, 6114, 6434, 9482) had a commit with the anchor's subject and a
-different patch id on the branch. The verdict is kept as reify has it. A
+different patch id on the branch. The fifth (5041) was stopped partway through a
+rebase: the verdict is judged from HEAD, and only the lane's branch held the
+commit. The verdict is kept as reify has it. A
 fallback on the subject line was rejected: a clobbered ref can carry a commit
 with any subject. So STRANDED means investigate, never auto-repair.
 
