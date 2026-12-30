@@ -20,8 +20,10 @@ Usage::
     python scripts/census_lost_episode_edges.py --port 6391 [--older-port 6392] \\
         [--write-journal write_journal.db] [--graph NAME ...] --out-dir DIR
 
-Exit codes: 0 ran; 1 a source was unavailable or a read was incomplete, and
-nothing was written; 2 bad arguments, or a port that is production's.
+Exit codes: 0 ran; 1 nothing was written, because a source was unavailable, a
+read was incomplete, or --out-dir holds a .tsv this run would not replace; 2 bad
+arguments, or a port that is production's; 3 writing failed, so --out-dir may
+hold only part of the census.
 """
 
 from __future__ import annotations
@@ -211,7 +213,7 @@ def requested_deletions(journal_path: Path) -> frozenset[str]:
 
 
 class CensusAborted(RuntimeError):
-    """The census cannot be complete, so nothing may be written."""
+    """The census cannot be complete, or cannot stand alone in its directory, so nothing may be written."""
 
 
 class GraphReader(Protocol):
@@ -363,6 +365,11 @@ def render_outputs(out_dir: Path, summary: Mapping[str, Any], censuses: Mapping[
     return outputs
 
 
+def refuse_leftover_tsvs(out_dir: Path, outputs: Mapping[Path, str]) -> None:
+    if leftover := sorted(path.name for path in out_dir.glob('*.tsv') if path not in outputs):
+        raise CensusAborted(f'{out_dir} holds {leftover}, which this run would not replace; use an empty --out-dir')
+
+
 def _print_tally(tally: GraphTally) -> None:
     held = '' if tally.lost_held_by_older is None else f' ({tally.lost_held_by_older} held by the older copy)'
     print(
@@ -386,9 +393,9 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-async def _run_on_copies(
+async def _census_copies(
     args: argparse.Namespace, snapshot: FalkorEndpoint, older: FalkorEndpoint | None, open_server: ServerOpener,
-) -> None:
+) -> tuple[dict[str, Any], dict[str, GraphCensus]]:
     deleted_on_request = requested_deletions(args.write_journal) if args.write_journal else frozenset[str]()
     server = open_server(snapshot)
     edges = await ServerEdges.read(server)
@@ -407,9 +414,7 @@ async def _run_on_copies(
         snapshot=snapshot, older=older, write_journal=args.write_journal,
         edges=edges, older_edges=older_edges, censuses=censuses,
     )
-    write_files_atomically(render_outputs(args.out_dir, summary, censuses))
-    for census in censuses.values():
-        _print_tally(census.tally)
+    return summary, censuses
 
 
 async def run(args: argparse.Namespace, open_server: ServerOpener) -> int:
@@ -420,10 +425,19 @@ async def run(args: argparse.Namespace, open_server: ServerOpener) -> int:
         logger.error('refused: %s', exc)
         return 2
     try:
-        await _run_on_copies(args, snapshot, older, open_server)
+        summary, censuses = await _census_copies(args, snapshot, older, open_server)
+        outputs = render_outputs(args.out_dir, summary, censuses)
+        refuse_leftover_tsvs(args.out_dir, outputs)
     except (*GRAPH_UNAVAILABLE, sqlite3.Error, CensusAborted) as exc:
         logger.error('nothing written: %s', exc)
         return 1
+    try:
+        write_files_atomically(outputs)
+    except OSError as exc:
+        logger.error('writing failed, so %s may hold only part of this census: %s', args.out_dir, exc)
+        return 3
+    for census in censuses.values():
+        _print_tally(census.tally)
     return 0
 
 

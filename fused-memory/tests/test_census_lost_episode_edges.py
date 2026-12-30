@@ -7,16 +7,20 @@ pass delete by mistake (before the fix in task 15596)?
 
 from __future__ import annotations
 
+import contextlib
 import csv
 import json
 import sqlite3
 import uuid
-from collections.abc import Sequence
+from collections.abc import AsyncIterator, Sequence
 from pathlib import Path
 from typing import Any
 
 import pytest
+import pytest_asyncio
+from _fm_falkor_live import FALKOR_HOST, FALKOR_PORT, falkor_skipif, unique_graph_name
 from _fm_helpers import load_script_module
+from falkordb.asyncio import FalkorDB
 
 from fused_memory.backends.falkor_read_only import PagedQuery
 from fused_memory.backends.paged_read import INCOMPLETE_SHORT_READ, PagedRead
@@ -37,6 +41,7 @@ tally_graph = _mod.tally_graph
 
 EDGE_READ = _mod.EDGE_READ
 EPISODE_READ = _mod.EPISODE_READ
+FalkorGraphServer = _mod.FalkorGraphServer
 build_parser = _mod.build_parser
 run = _mod.run
 
@@ -422,9 +427,80 @@ class TestNothingIsWrittenFromAPartialCensus:
         assert list(tmp_path.iterdir()) == []
 
 
-class TestReads:
-    def test_the_reads_project_what_the_census_needs(self):
-        assert EDGE_READ.returns == ('r.uuid', 'r.superseded_edge_uuid')
-        assert 'RELATES_TO' in EDGE_READ.match
-        assert EPISODE_READ.returns == ('e.uuid', 'e.created_at', 'size(e.content)', 'e.entity_edges')
-        assert ':Episodic' in EPISODE_READ.match
+class TestTheOutputDirectoryHoldsOneCensus:
+    @pytest.mark.asyncio
+    async def test_a_tsv_this_run_would_not_replace_is_refused_by_name(self, tmp_path, caplog):
+        assert await _run(tmp_path, snapshot=_two_graphs()) == 0
+        before = {path.name: path.read_text() for path in tmp_path.iterdir()}
+        assert await _run(tmp_path, '--graph', 'beta', snapshot=_two_graphs()) == 1
+        assert {path.name: path.read_text() for path in tmp_path.iterdir()} == before
+        assert 'alpha.tsv' in caplog.text
+
+    @pytest.mark.asyncio
+    async def test_a_rerun_replaces_its_own_files(self, tmp_path):
+        assert await _run(tmp_path, snapshot=_two_graphs()) == 0
+        (tmp_path / 'alpha.tsv').write_text('older run')
+        assert await _run(tmp_path, snapshot=_two_graphs()) == 0
+        assert [row['edge_uuid'] for row in _tsv(tmp_path / 'alpha.tsv')] == ['e-gone', 'e-lost']
+
+    @pytest.mark.asyncio
+    async def test_a_failed_write_is_not_reported_as_nothing_written(self, tmp_path, caplog):
+        (tmp_path / 'alpha.tsv').mkdir()
+        assert await _run(tmp_path, snapshot=_two_graphs()) == 3
+        assert (tmp_path / 'summary.json').exists()
+        assert 'nothing written' not in caplog.text
+        assert str(tmp_path) in caplog.text
+
+
+class _OneScratchGraph(FalkorGraphServer):
+    """The scratch server narrowed to one graph, since concurrent tests create and drop the others."""
+
+    def __init__(self, graph: str) -> None:
+        super().__init__(FalkorEndpoint(FALKOR_HOST, FALKOR_PORT))
+        self._graph = graph
+
+    async def graph_names(self) -> list[str]:
+        return [name for name in await super().graph_names() if name == self._graph]
+
+
+@pytest_asyncio.fixture
+async def graph_with_losses() -> AsyncIterator[str]:
+    name = unique_graph_name('15661_lost_edges')
+    client = FalkorDB(host=FALKOR_HOST, port=FALKOR_PORT)
+    graph = client.select_graph(name)
+    try:
+        await graph.query(
+            'CREATE (a:Entity {uuid: "a"})-[:RELATES_TO {uuid: "e-kept"}]->(b:Entity {uuid: "b"}), '
+            '(b)-[:RELATES_TO {uuid: "e-new", superseded_edge_uuid: "e-stamped"}]->(a), '
+            '(:Episodic {uuid: "ep1", created_at: $day_1, content: "seven c", '
+            'entity_edges: ["e-lost", "e-stamped", "e-gone"]}), '
+            '(:Episodic {uuid: "ep2", created_at: $day_2, content: "later", '
+            'entity_edges: ["e-lost", "e-kept", "e-lost"]}), '
+            '(:Episodic {uuid: "ep3", created_at: $day_3})',
+            {'day_1': DAY_1, 'day_2': DAY_2, 'day_3': DAY_3},
+        )
+        yield name
+    finally:
+        with contextlib.suppress(Exception):
+            await graph.delete()
+        await client.aclose()
+
+
+@falkor_skipif()
+@pytest.mark.integration
+@pytest.mark.timeout(60)
+class TestLiveFalkorDB:
+    @pytest.mark.asyncio
+    async def test_the_census_reads_a_real_graph(self, tmp_path, graph_with_losses):
+        server = _OneScratchGraph(graph_with_losses)
+        assert await _run(tmp_path, '--graph', graph_with_losses, snapshot=server) == 0
+        assert _summary(tmp_path)['graphs'] == {
+            graph_with_losses: {
+                'episodes': 3, 'stored_edges': 2, 'listed_uuids': 4, 'relocated': 0, 'deleted_on_request': 0,
+                'lost_to_dedup': 1, 'unattributed': 1, 'listed_twice_present': 0, 'lost_held_by_older': None,
+                'minting_episodes': 1, 'minting_content_chars': 7,
+            },
+        }
+        assert [(row['edge_uuid'], row['deleting_episode']) for row in _tsv(tmp_path / f'{graph_with_losses}.tsv')] == [
+            ('e-gone', ''), ('e-lost', 'ep2'),
+        ]
