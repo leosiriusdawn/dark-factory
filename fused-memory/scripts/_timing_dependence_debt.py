@@ -70,6 +70,9 @@
 # sleep, out of orchestrator/tests/_trigger_chain_rig.py into
 # orchestrator/tests/_live_fused_memory.py; the entry moved with the site, so the
 # debt is unchanged.
+# Task 15595 moved the thread-CPU instrument's tests, and with them the one sleep in
+# fused-memory/tests/test_scheduler_state_tools.py, into
+# fused-memory/tests/test_fm_thread_cpu.py under a timing mark; that entry left.
 TIMING_DEPENDENCE_DEBT: dict[str, int] = {
     # orchestrator/tests
     'orchestrator/tests/test_merge_queue_request_liveness.py': 46,
@@ -363,7 +366,6 @@ TIMING_DEPENDENCE_DEBT: dict[str, int] = {
     'fused-memory/tests/test_project_scope.py': 1,
     'fused-memory/tests/test_resolve_ticket_vocabulary.py': 1,
     'fused-memory/tests/test_run_write_triage_population_arms.py': 1,
-    'fused-memory/tests/test_scheduler_state_tools.py': 1,
     'fused-memory/tests/test_score_write_triage_pairs.py': 1,
     'fused-memory/tests/test_score_write_triage_reader.py': 1,
     'fused-memory/tests/test_scripts_cli_boundary_wiring.py': 1,
