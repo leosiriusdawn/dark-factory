@@ -21,6 +21,7 @@ from _triage_observer_fixtures import (
     SettableClock,
     ShadowMem0,
     open_journal,
+    sequential_id,
     shadow_store,
 )
 
@@ -39,7 +40,7 @@ from fused_memory.services.write_journal import WriteJournal
 
 pytestmark = pytest.mark.medium
 
-EARLIER = 'mem-earlier'
+EARLIER = sequential_id(7)
 CHILD = {'kind': 'amendment', PARENT_ID_KEY: EARLIER}
 NOW = T0 + timedelta(hours=1)
 
@@ -166,8 +167,6 @@ class TestReadable:
     async def test_a_preview_is_readable_while_the_earlier_record_shows_it(self, rig: Rig):
         await rig.previewed('a', 5)
         hidden = await rig.previewed('b', 6)
-        # Both bind the same earlier record, whose text is now b's: restore a's before the read.
-        rig.mem0.put(EARLIER, rig.pair('a').parent_text)
         await rig.journal.related_note_index_store().erase_related_notes([hidden])
 
         await rig.checks.run(10)
