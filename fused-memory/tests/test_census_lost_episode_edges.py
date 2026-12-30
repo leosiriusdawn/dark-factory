@@ -19,7 +19,9 @@ EdgeFate = _mod.EdgeFate
 EpisodeListing = _mod.EpisodeListing
 GraphSnapshot = _mod.GraphSnapshot
 MissingEdge = _mod.MissingEdge
+GraphTally = _mod.GraphTally
 classify_missing_edges = _mod.classify_missing_edges
+tally_graph = _mod.tally_graph
 
 GRAPH = 'dark_factory'
 
@@ -109,3 +111,33 @@ class TestClassifyMissingEdges:
     def test_results_are_ordered_by_edge_uuid(self):
         missing = _classify(_snapshot(_episode('a', 1, 'e3', 'e1'), _episode('b', 2, 'e2')))
         assert [edge.uuid for edge in missing] == ['e1', 'e2', 'e3']
+
+
+class TestTallyGraph:
+    def test_it_counts_populations_fates_and_the_reingest_unit(self):
+        snapshot = _snapshot(
+            _episode('mint', 1, 'lost1', 'lost2', 'gone', chars=100),
+            _episode('drop', 2, 'lost1', 'lost1', 'lost2', 'lost2', 'kept', 'kept', chars=7),
+            _episode('solo', 3, 'lost3', 'lost3', 'moved', 'asked', chars=20),
+            stored=frozenset({'kept', 'unlisted'}),
+        )
+        missing = _classify(
+            snapshot, living_elsewhere=frozenset({'moved'}), deleted_on_request=frozenset({'asked'}),
+        )
+        assert tally_graph(snapshot, missing, held_by_older=frozenset({'lost1', 'gone', 'kept'})) == GraphTally(
+            graph=GRAPH, episodes=3, stored_edges=2, listed_uuids=7, relocated=1, deleted_on_request=1,
+            lost_to_dedup=3, unattributed=1, listed_twice_present=1, lost_held_by_older=1,
+            minting_episodes=2, minting_content_chars=120,
+        )
+
+    def test_a_graph_with_nothing_missing_tallies_no_loss(self):
+        snapshot = _snapshot(_episode('a', 1, 'e1'), stored=frozenset({'e1'}))
+        assert tally_graph(snapshot, (), held_by_older=frozenset({'e1'})) == GraphTally(
+            graph=GRAPH, episodes=1, stored_edges=1, listed_uuids=1, relocated=0, deleted_on_request=0,
+            lost_to_dedup=0, unattributed=0, listed_twice_present=0, lost_held_by_older=0,
+            minting_episodes=0, minting_content_chars=0,
+        )
+
+    def test_without_an_older_copy_what_it_holds_is_unknown(self):
+        snapshot = _snapshot(_episode('a', 1, 'e1', 'e1'))
+        assert tally_graph(snapshot, _classify(snapshot), held_by_older=None).lost_held_by_older is None
