@@ -6,6 +6,8 @@ from collections import Counter
 from collections.abc import Mapping, Sequence
 from typing import Any
 
+from dashboard.data.wire_defaults import omit_defaults, typed
+
 _NEVER_DEFAULTED = 'id'
 
 _MIN_ROWS_SHARING_A_DEFAULT = 2
@@ -43,30 +45,17 @@ def _split_card(row: Mapping[str, Any], table: _EnvelopeTable) -> dict[str, Any]
     return {**entry, 'card': row['task']['value'], 'envelope_ix': table.index_of(envelope)}
 
 
-def _typed(value: object) -> tuple[type, object]:
-    """*value* beside its type, so ``False`` and ``0``, which the client reads apart, never compare equal."""
-    return type(value), value
-
-
 def _row_defaults(rows: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
     """The scalar the most of *rows* hold under each key, where at least two hold it; *rows* share one key set."""
     defaults = {}
     for key in rows[0] if rows else ():
         if key == _NEVER_DEFAULTED:
             continue
-        held = Counter(_typed(row[key]) for row in rows if not isinstance(row[key], (dict, list)))
+        held = Counter(typed(row[key]) for row in rows if not isinstance(row[key], (dict, list)))
         for (_, value), count in held.most_common(1):
             if count >= _MIN_ROWS_SHARING_A_DEFAULT:
                 defaults[key] = value
     return defaults
-
-
-def _omit_defaults(row: Mapping[str, Any], defaults: Mapping[str, Any]) -> dict[str, Any]:
-    return {
-        key: value
-        for key, value in row.items()
-        if key not in defaults or _typed(value) != _typed(defaults[key])
-    }
 
 
 def _compact_subsection(sub: Mapping[str, Any]) -> dict[str, Any]:
@@ -76,7 +65,7 @@ def _compact_subsection(sub: Mapping[str, Any]) -> dict[str, Any]:
     defaults = _row_defaults(rows)
     return {
         **sub,
-        'escalations': [_omit_defaults(row, defaults) for row in rows],
+        'escalations': [omit_defaults(row, defaults) for row in rows],
         'row_defaults': defaults,
         'card_envelopes': table.envelopes(),
     }
