@@ -79,6 +79,7 @@ LEGS: Final = (
         'tests/test_triage_rollout_integration.py',
         'tests/test_triage_rollout_boundaries.py',
     )),
+    Leg('orchestrator', REPO_ROOT / 'orchestrator', ('tests/test_triage_prompt_contract.py',)),
 )
 
 RunLeg = Callable[[Leg, Path, float], int]
