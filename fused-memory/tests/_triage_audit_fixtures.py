@@ -58,10 +58,14 @@ from fused_memory.services.triage_evidence import (
     WorkPriority,
 )
 from fused_memory.services.triage_observation import (
+    NO_JUDGE_CALL,
     ObservedAction,
     ObservedCheck,
     ObservedKeepReason,
+    ObservedOutcome,
     ShadowVerdict,
+    TargetState,
+    TrialMeasures,
 )
 from fused_memory.services.triage_store import TriageStore
 
@@ -447,6 +451,31 @@ def shadow_verdict(action: ObservedAction, *, policy_digest: str = VERDICT_POLIC
         spend_is_bound=False,
         policy_digest=policy_digest,
     )
+
+
+def trial_measures(**overrides: Any) -> TrialMeasures:
+    """What an unsteered amendment of :data:`PARENT_TEXT`'s record measured at offer, with *overrides*."""
+    values: dict[str, Any] = {
+        'category': 'procedural_knowledge',
+        'caller_controls': frozenset(),
+        'outcome': ObservedOutcome.AMENDED,
+        'canonical_id': 'mem-parent-1',
+        'source_id': 'mem-parent-1',
+        'hoisted': False,
+        'similarity': 0.81,
+        't_high': 0.92,
+        't_low': 0.70,
+        'fail_open_stage': None,
+        'attach_refusals': frozenset(),
+        'judge': NO_JUDGE_CALL,
+        'target_state': TargetState.READ,
+        'child_sha256': sha(CHILD_TEXT),
+        'settings_digest': sha('write-triage settings'),
+        'judge_model': 'gpt-judge-test',
+        'agent_id': 'claude-test',
+        **overrides,
+    }
+    return TrialMeasures(**values)
 
 
 def trial_pair(parent_id: str, *, tag: str = '', child_text: str | None = None,
