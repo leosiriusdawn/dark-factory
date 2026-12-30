@@ -86,6 +86,7 @@ class EscalationCategory(StrEnum):
     MERGE_ERROR = 'merge_error'
     MERGE_FF_FAILED = 'merge_ff_failed'
     MERGE_FLAKE_SUPPRESSION_STORM = 'merge_flake_suppression_storm'
+    MERGE_GATE_UNMEASURED_STORM = 'merge_gate_unmeasured_storm'
     MERGE_LIFECYCLE_TRANSITION_REJECTED = 'merge_lifecycle_transition_rejected'
     MERGE_NEEDS_REBASE = 'merge_needs_rebase'
     MERGE_PHASE_STRANDED = 'merge_phase_stranded'

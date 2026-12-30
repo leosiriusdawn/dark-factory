@@ -12,8 +12,10 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from enum import StrEnum
 from types import MappingProxyType
-from typing import ClassVar, Generic, Literal, TypeAlias, TypeVar
+from typing import ClassVar, Generic, Literal, Protocol, TypeAlias, TypeVar
 
+from escalation.categories import EscalationCategory
+from escalation.models import Escalation, Sentinel
 from shared.run_events import EventType
 from shared.storm_counter import StormCounter
 
@@ -242,6 +244,57 @@ UNMEASURED_POLICY: Mapping[ProbeId, OnUnmeasured] = validated_policy({
 """THE one place an unmeasured arm gets its meaning."""
 
 
+class StormEscalationSink(Protocol):
+    """The part of ``escalation.queue.EscalationQueue`` a storm is filed through."""
+
+    def make_id(self, key: str) -> str: ...
+
+    def has_open_l1(self, task_id: str, *, category: str | None = None) -> bool: ...
+
+    def submit(self, escalation: Escalation) -> str: ...
+
+
+def _storm_escalation(
+    failed: Unmeasurable,
+    *,
+    escalation_id: str,
+    sentinel: str,
+    disposition: OnUnmeasured,
+    window_count: int,
+) -> Escalation:
+    gate = failed.probe.gate
+    window = f'{GATE_UNMEASURED_STORM_WINDOW_SECS:.0f}s'
+    return Escalation(
+        id=escalation_id,
+        task_id=sentinel,
+        agent_role='orchestrator-gate-measurement',
+        severity='blocking',
+        category=EscalationCategory.MERGE_GATE_UNMEASURED_STORM,
+        summary=(
+            f'Merge gate {gate} could not measure {window_count} times in the trailing {window} '
+            f'(threshold {GATE_UNMEASURED_STORM_THRESHOLD})'
+        ),
+        detail=(
+            f'Unmeasured results of gate {gate} in the trailing {window}: {window_count}; '
+            f'more than {GATE_UNMEASURED_STORM_THRESHOLD} files this record.\n'
+            f'Latest probe: {failed.probe}\n'
+            f'Reason: {failed.reason}\n'
+            f'Return code: {"none, the probe raised" if failed.rc is None else failed.rc}\n'
+            f'Stderr tail: {failed.stderr}\n'
+            f'Disposition taken: {disposition}\n'
+            '\n'
+            "This is a claim about the gate's measurement, not about any task. Every unmeasured "
+            f'result is a {EventType.merge_gate_unmeasured} row in runs.db. No further L1 is '
+            'filed for this gate while this one is open.'
+        ),
+        suggested_action=(
+            'Check git health in project_root and the task worktrees (unresolvable refs, index '
+            'locks, corrupt objects), then resolve this escalation.'
+        ),
+        level=1,
+    )
+
+
 class GateUnmeasuredReporter:
     """Turns each gate measurement into a value or a disposition, recording every one that failed."""
 
@@ -249,10 +302,12 @@ class GateUnmeasuredReporter:
         self,
         *,
         event_store: EventStore | None,
+        escalations: StormEscalationSink | None,
         policy: Mapping[ProbeId, OnUnmeasured] = UNMEASURED_POLICY,
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
         self._event_store = event_store
+        self._escalations = escalations
         self._policy = validated_policy(policy)
         self._storms = {gate: StormCounter(time_provider=clock) for gate in GateId}
 
@@ -269,6 +324,8 @@ class GateUnmeasuredReporter:
             window_seconds=GATE_UNMEASURED_STORM_WINDOW_SECS,
         )
         self._emit(m, task_id=task_id, disposition=disposition, window_count=window_count)
+        if window_count > GATE_UNMEASURED_STORM_THRESHOLD:
+            self._file_storm(m, disposition=disposition, window_count=window_count)
         return disposition
 
     def _emit(
@@ -300,3 +357,25 @@ class GateUnmeasuredReporter:
             logger.warning(
                 'merge gate: failed to record unmeasured probe %s', failed.probe, exc_info=True,
             )
+
+    def _file_storm(
+        self, failed: Unmeasurable, *, disposition: OnUnmeasured, window_count: int,
+    ) -> None:
+        """File one L1 for this gate's storm unless one is already open."""
+        if self._escalations is None:
+            return
+        sentinel = f'{Sentinel.MERGE_GATE_UNMEASURED_STORM}{failed.probe.gate}'
+        try:
+            if self._escalations.has_open_l1(
+                sentinel, category=EscalationCategory.MERGE_GATE_UNMEASURED_STORM,
+            ):
+                return
+            self._escalations.submit(_storm_escalation(
+                failed,
+                escalation_id=self._escalations.make_id(sentinel),
+                sentinel=sentinel,
+                disposition=disposition,
+                window_count=window_count,
+            ))
+        except Exception:
+            logger.warning('merge gate: failed to file storm %s', sentinel, exc_info=True)

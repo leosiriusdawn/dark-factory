@@ -1055,6 +1055,7 @@ class Sentinel(StrEnum):
     INFO_L0_STATUS_INFO = '__info_l0_status_info_'
     LANE_DETACH_REFUSED = '__lane_detach_refused__'
     MERGE_COALESCE_LIVE_ORIGINAL = '__merge_coalesce_live_original__'
+    MERGE_GATE_UNMEASURED_STORM = '__merge_gate_unmeasured_storm__:'
     MERGE_LIFECYCLE_TRANSITION_REJECTED = '__merge_lifecycle_transition_rejected__'
     MERGE_PHANTOM_FINALIZE_HEAD = '__merge_phantom_finalize_head__'
     MERGE_REQUEST_STUCK = '__merge_request_stuck__'
@@ -1154,6 +1155,7 @@ PREFIX_SENTINELS: frozenset[Sentinel] = frozenset({
     Sentinel.INFO_L0_STATUS_INFO,
     Sentinel.LANE_DETACH_REFUSED,
     Sentinel.MERGE_COALESCE_LIVE_ORIGINAL,
+    Sentinel.MERGE_GATE_UNMEASURED_STORM,
     Sentinel.MERGE_LIFECYCLE_TRANSITION_REJECTED,
     Sentinel.MERGE_PHANTOM_FINALIZE_HEAD,
     Sentinel.MERGE_REQUEST_STUCK,
