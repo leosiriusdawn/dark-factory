@@ -96,6 +96,7 @@ from fused_memory.services.triage_evidence import (
     GapReason,
     JournalAudit,
     Phase,
+    SeparationCheck,
     TransitionCause,
     TransitionRefusal,
     TransitionRequest,
@@ -442,8 +443,11 @@ class TestCollectedOps:
         trials = TrialBuilder(rig.store, canary)
         await trials.trial(kept[0], minute=1, action=KEEP)
         await trials.trial(kept[1], minute=1.5, action=KEEP)
-        await trials.trial(treated[0], minute=2, action=STANDALONE, treated=True)
-        await trials.trial(treated[1], minute=3, action=PREVIEW, treated=True)
+        for minute, name, action in ((2, treated[0], STANDALONE), (3, treated[1], PREVIEW)):
+            changed = await trials.trial(name, minute=minute, action=action, treated=True)
+            await rig.store.record_separation_check(
+                changed.key, SeparationCheck(duplicate=False, readable=True, checked_at=NOW),
+            )
         rig.link_heal.run([swept(name) for name in kept])
         await run_audit(rig.deps(), now=NOW, deadline=NOW + timedelta(hours=1))
 
@@ -453,7 +457,7 @@ class TestCollectedOps:
         for name in treated:
             op = ops[name]
             assert (op.arm, op.changed, op.parent_id, op.sweep) == (Arm.TREATED, True, 'mem-parent-1', None)
-            assert (op.matched, op.delivered) == (False, True)
+            assert (op.matched, op.delivered, op.duplicate) == (False, True, False)
             assert op.missing_readers == () and op.pending_flags == frozenset(), name
 
 
