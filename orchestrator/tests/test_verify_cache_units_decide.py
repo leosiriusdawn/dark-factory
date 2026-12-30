@@ -74,7 +74,19 @@ class TestDecide:
 
     @pytest.mark.parametrize('given', [{'pinned_units': frozenset({_UNIT})}, {'pinned_programs': frozenset({PROGRAM})}])
     def test_a_pinned_unit_or_a_unit_of_a_pinned_program_runs(self, given: Mapping[str, Any]) -> None:
-        assert _decide(**given).reason is DecisionReason.PINNED
+        decided = _decide(why_not=_holding(3), **given)
+
+        assert (decided.decision, decided.reason) == (TestUnitDecision.RUN, DecisionReason.PINNED)
+        assert decided.held is not None and decided.held.cites.recording_id == 3, 'it is compared all the same'
+
+    @pytest.mark.parametrize('candidates', [_CANDIDATES, ()], ids=['none-holding', 'no-recording'])
+    def test_a_pinned_unit_none_of_whose_recordings_holds_runs_pinned_holding_nothing(
+        self, candidates: tuple[docs.CitedRun, ...],
+    ) -> None:
+        decided = _decide(candidates, why_not=_holding(), pinned_units=frozenset({_UNIT}))
+
+        assert decided == decide.Decided(
+            _UNIT, TestUnitClass.RUST, TestUnitDecision.RUN, DecisionReason.PINNED, None, None)
 
     def test_unreadable_flake_debt_runs_every_unit(self) -> None:
         decided = _decide(flake_debt=docs.FlakeDebt(False, frozenset()))
@@ -107,6 +119,15 @@ class TestDecide:
     def test_a_decision_that_holds_or_runs_for_any_other_reason_names_nothing(self) -> None:
         for decided in (_decide(why_not=_holding(3)), _decide(why_not=_holding(), retry=True), _decide(())):
             assert decided.unheld is None, decided
+
+    @pytest.mark.parametrize('reason', sorted(set(DecisionReason) - {DecisionReason.HELD, *docs.RUN_AND_COMPARED}))
+    def test_a_recording_held_by_a_unit_that_runs_and_is_not_compared_is_refused(self, reason: DecisionReason) -> None:
+        with pytest.raises(ValueError, match=reason.value):
+            decide.Decided(_UNIT, TestUnitClass.RUST, TestUnitDecision.RUN, reason, _cited(1))
+
+    def test_a_replay_holding_no_recording_is_refused(self) -> None:
+        with pytest.raises(ValueError, match='replay'):
+            decide.Decided(_UNIT, TestUnitClass.RUST, TestUnitDecision.REPLAY, DecisionReason.HELD, None)
 
     @pytest.mark.parametrize('reason', [DecisionReason.NO_RECORDING, DecisionReason.RETRY])
     def test_what_did_not_hold_with_another_reason_is_refused(self, reason: DecisionReason) -> None:
@@ -256,6 +277,7 @@ def _read_back(session_dir: Path, test_unit: str = _UNIT, *cited: docs.CitedRun)
 
 
 _HELD_ARITY = {'unit': 1, 'decision': 1, 'output': 1}
+_PINNED = decide.Decided(_UNIT, TestUnitClass.RUST, TestUnitDecision.RUN, DecisionReason.PINNED, _cited(1))
 
 
 class TestDecisionDirectory:
@@ -318,6 +340,29 @@ class TestDecisionDirectory:
 
         assert _read_back(tmp_path) == second
         assert (directory / journal.HELD).is_file()
+
+    def test_a_pinned_unit_that_holds_has_its_command_and_a_descriptor_to_run_and_no_outputs(
+        self, tmp_path: Path,
+    ) -> None:
+        decide.write_decision(tmp_path, _PINNED)
+
+        directory = tmp_path / journal.DECIDED_DIR / decide.decision_key(_UNIT)
+        held = tagged_fields.decode((directory / journal.HELD).read_bytes(), decide.HELD_VERSION, _HELD_ARITY, 'held')
+        assert ('decision', (b'run',)) in held
+        assert (directory / journal.HELD_COMMAND).read_bytes() == collector.render_command(_cited(1).run.command)
+        assert not (directory / journal.OUTPUTS_DIR).exists()
+        assert _read_back(tmp_path) == _PINNED
+
+    @pytest.mark.parametrize(('decided', 'seconds'), [
+        (_PINNED, _cited(1).run.wall_seconds),
+        (_decided(TestUnitDecision.WOULD_REPLAY), _cited(1).run.wall_seconds), (_decided(TestUnitDecision.RUN), None),
+    ], ids=['pinned', 'would-replay', 'not-held'])
+    def test_the_recorded_seconds_are_read_from_the_decision_alone(
+        self, tmp_path: Path, decided: decide.Decided, seconds: float | None,
+    ) -> None:
+        decide.write_decision(tmp_path, decided)
+
+        assert decide.recorded_seconds(tmp_path, _UNIT) == seconds
 
     def test_a_replay_holds_its_descriptor_its_command_and_its_outputs(self, tmp_path: Path) -> None:
         cited = _cited(1)

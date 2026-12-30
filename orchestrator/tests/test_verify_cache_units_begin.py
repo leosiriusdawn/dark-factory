@@ -373,6 +373,11 @@ class TestTheUnits:
 
         assert _built(scene).unit_reason is DecisionReason.PINNED
 
+    def test_in_log_a_pinned_units_program_is_not_named_as_one_on_would_leave_out(self, scene: _Scene) -> None:
+        scene.holding(pinned_units=frozenset({docs.rust_unit_id(_PROGRAM, 'tests::two')}))
+
+        assert scene.begun().answer == docs.BuildAnswer((_PROGRAM, _OTHER), (), _left_out(_OTHER))
+
     def test_a_unit_that_read_a_file_a_verify_can_write_builds_its_program_though_it_holds(
         self, scene: _Scene,
     ) -> None:

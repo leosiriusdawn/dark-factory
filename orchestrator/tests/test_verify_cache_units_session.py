@@ -104,10 +104,11 @@ class Scene:
         reason: docs.DecisionReason = R.HELD, unit_class: docs.TestUnitClass = docs.TestUnitClass.RUST,
         launch: parts.RecordedLaunch | None = None, unheld: docs.Unheld | None = None,
     ) -> docs.CitedRun | None:
-        """Writes *test_unit*'s decision; a held recording is one of the session's recordings, made under
-        *launch*, or else under the launch of the run() helper, which is not the pass's LAUNCH."""
+        """Writes *test_unit*'s decision, which holds a recording unless it runs for a reason that is not
+        compared; the recording is one of the session's, made under *launch*, or else under the launch
+        of the run() helper, which is not the pass's LAUNCH."""
         held = None
-        if decision is not D.RUN:
+        if decision is not D.RUN or reason in docs.RUN_AND_COMPARED:
             recorded = replace(run(test_unit, unit_class=unit_class, observations=observations, cpu_seconds=0.75),
                                command=_command(test_unit))
             if launch is not None:
@@ -229,6 +230,32 @@ def test_a_unit_whose_recording_no_longer_held_reports_what_no_longer_answered(s
     reported = _unit(scene.report(), unit)
 
     assert (reported.decision, reported.reason, reported.unheld) == (D.RUN, R.NOT_HELD, unheld)
+
+
+def test_a_pinned_unit_run_with_the_recordings_command_cites_it_and_is_checked(scene: Scene) -> None:
+    unit = rust_unit(TESTS[2])
+    held = scene.decided(unit, D.RUN, reason=R.PINNED)
+    scene.ran(unit, 'u-pinned', command_matched=True)
+
+    report = scene.report()
+
+    assert held is not None
+    reported = _unit(report, unit)
+    assert (reported.decision, reported.reason, reported.cites) == (D.RUN, R.PINNED, held.cites)
+    assert (report.checked, report.held_units) == (1, {unit})
+    assert len(_recordings(report, unit)) == 1
+
+
+def test_a_pinned_unit_whose_command_differed_is_reported_pinned_and_cites_nothing(scene: Scene) -> None:
+    unit = rust_unit(TESTS[2])
+    scene.decided(unit, D.RUN, reason=R.PINNED)
+    scene.ran(unit, 'u-pinned', command_matched=False, env={**START.env, 'DF_NEW': 'x'})
+
+    report = scene.report()
+
+    reported = _unit(report, unit)
+    assert (reported.decision, reported.reason, reported.cites) == (D.RUN, R.PINNED, None)
+    assert report.checked == 0
 
 
 def test_a_unit_no_call_decided_ran_undecided_and_one_with_no_end_is_unended(scene: Scene) -> None:
