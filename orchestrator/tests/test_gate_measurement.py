@@ -6,12 +6,22 @@ an unmeasured arm means, and the reporter that records each one.
 
 from __future__ import annotations
 
-import pytest
+import logging
+from collections.abc import Mapping
+from pathlib import Path
+from typing import Any, NoReturn
 
+import pytest
+from _merge_lane_fakes import FakeClock
+from shared.run_events import EventType
+
+from orchestrator.event_store import EventStore
 from orchestrator.merge_lane.gate_measurement import (
+    GATE_UNMEASURED_STORM_WINDOW_SECS,
     STDERR_TAIL_CHARS,
     UNMEASURED_POLICY,
     GateId,
+    GateUnmeasuredReporter,
     Measured,
     OnUnmeasured,
     ProbeId,
@@ -107,3 +117,123 @@ def test_the_shipped_directions():
     assert _probes_answering(OnUnmeasured.flag) == flag
     assert _probes_answering(OnUnmeasured.recheck) == recheck
     assert _probes_answering(OnUnmeasured.pass_) == {p.value for p in ProbeId} - flag - recheck
+
+
+@pytest.fixture
+def store(tmp_path: Path) -> EventStore:
+    return EventStore(tmp_path / 'runs.db', 'run-1')
+
+
+@pytest.fixture
+def clock() -> FakeClock:
+    return FakeClock()
+
+
+def _reporter(
+    store: EventStore | None,
+    clock: FakeClock,
+    *,
+    policy: Mapping[ProbeId, OnUnmeasured] = UNMEASURED_POLICY,
+) -> GateUnmeasuredReporter:
+    return GateUnmeasuredReporter(event_store=store, policy=policy, clock=clock.monotonic)
+
+
+def _failed(probe: ProbeId = ProbeId.drop_guard_merge_base) -> Unmeasurable:
+    return Unmeasurable(probe, 'git merge-base failed', 1, 'fatal: bad object')
+
+
+def _rows(store: EventStore) -> list[dict[str, Any]]:
+    return store.fetch_events_by_type(EventType.merge_gate_unmeasured)
+
+
+class _UnwritableStore(EventStore):
+    """An event store whose every write raises."""
+
+    def emit(self, *_: Any, **__: Any) -> NoReturn:
+        raise OSError('events db unwritable')
+
+
+@pytest.mark.parametrize('value', [['dropped.py'], None])
+def test_a_measured_result_is_unwrapped_and_records_nothing(
+    store: EventStore, clock: FakeClock, value: list[str] | None,
+):
+    assert _reporter(store, clock).settle(Measured(value), task_id='42') is value
+    assert _rows(store) == []
+
+
+def test_an_unmeasured_result_returns_its_disposition_and_writes_one_row(
+    store: EventStore, clock: FakeClock,
+):
+    disposition = _reporter(store, clock).settle(_failed(), task_id='42')
+
+    assert disposition is OnUnmeasured.pass_
+    [row] = _rows(store)
+    assert row['task_id'] == '42'
+    assert row['phase'] == 'merge'
+    assert row['data'] == {
+        'gate': 'drop_guard',
+        'probe': 'drop_guard.merge_base',
+        'reason': 'git merge-base failed',
+        'rc': 1,
+        'stderr_tail': 'fatal: bad object',
+        'disposition': 'pass',
+        'window_count': 1,
+    }
+
+
+def test_the_window_count_is_per_gate_and_expires(store: EventStore, clock: FakeClock):
+    reporter = _reporter(store, clock)
+
+    reporter.settle(_failed(ProbeId.drop_guard_merge_base), task_id='1')
+    reporter.settle(_failed(ProbeId.drop_guard_branch_diff), task_id='2')
+    reporter.settle(_failed(ProbeId.equivalence_merge_base), task_id='3')
+    clock.mono += GATE_UNMEASURED_STORM_WINDOW_SECS
+    reporter.settle(_failed(ProbeId.drop_guard_merge_base), task_id='4')
+
+    assert [row['data']['window_count'] for row in _rows(store)] == [1, 2, 1, 1]
+
+
+def test_an_exception_arm_outside_any_task_is_recorded_with_nulls(
+    store: EventStore, clock: FakeClock,
+):
+    raised = Unmeasurable(ProbeId.already_landed_wrapper, 'the check raised', None, '')
+
+    _reporter(store, clock).settle(raised, task_id=None)
+
+    [row] = _rows(store)
+    assert row['task_id'] is None
+    assert row['data']['rc'] is None
+
+
+def test_an_injected_policy_decides_the_disposition(store: EventStore, clock: FakeClock):
+    policy = {**UNMEASURED_POLICY, ProbeId.plan_files_touched_set: OnUnmeasured.flag}
+    reporter = _reporter(store, clock, policy=policy)
+
+    assert reporter.settle(
+        _failed(ProbeId.plan_files_touched_set), task_id='42',
+    ) is OnUnmeasured.flag
+    [row] = _rows(store)
+    assert row['data']['disposition'] == 'flag'
+
+
+def test_a_reporter_refuses_an_incomplete_policy(store: EventStore, clock: FakeClock):
+    with pytest.raises(ValueError, match='has no row'):
+        _reporter(store, clock, policy={})
+
+
+def test_a_failed_write_is_logged_and_the_disposition_still_returned(
+    tmp_path: Path, clock: FakeClock, caplog: pytest.LogCaptureFixture,
+):
+    reporter = _reporter(_UnwritableStore(tmp_path / 'runs.db', 'run-1'), clock)
+
+    with caplog.at_level(logging.WARNING):
+        assert reporter.settle(_failed(), task_id='42') is OnUnmeasured.pass_
+
+    assert any(
+        record.levelno == logging.WARNING and 'drop_guard.merge_base' in record.getMessage()
+        for record in caplog.records
+    )
+
+
+def test_a_reporter_without_an_event_store_still_returns_the_disposition(clock: FakeClock):
+    assert _reporter(None, clock).settle(_failed(), task_id='42') is OnUnmeasured.pass_
