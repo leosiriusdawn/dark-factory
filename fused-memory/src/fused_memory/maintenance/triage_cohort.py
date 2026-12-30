@@ -568,14 +568,21 @@ class OperationalHealth:
     baseline_overdue_repair_max: int | None = None
     #: Some project's last sweep finished more than 48 h ago.
     sweep_overdue: bool | None = None
+    #: The p95 of the time decoration added to a served reply.
     decorated_read_extra_p95_ms: float | None = None
-    #: Add p95 over the pre-window's.
+    #: The replies it is taken over, and those of them that considered a related note.
+    decorated_reads: int | None = None
+    noted_reads: int | None = None
+    #: The shadow's add_memory p95, end to end, over the baseline's.
     add_p95_extra_ms: float | None = None
+    add_samples: int | None = None
+    baseline_add_samples: int | None = None
 
     def __post_init__(self) -> None:
         for name in (
             'eligible_pairs', 'executed_pairs', 'journal_writes', 'reconciled_writes',
             'overdue_repair', 'baseline_overdue_repair_max',
+            'decorated_reads', 'noted_reads', 'add_samples', 'baseline_add_samples',
         ):
             _require_count(name, getattr(self, name), optional=True)
 

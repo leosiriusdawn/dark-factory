@@ -8,13 +8,15 @@ the gates (``maintenance/triage_gates.py``) fail closed on.
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
-from datetime import datetime, timedelta
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from dataclasses import dataclass, field
+from datetime import UTC, date, datetime, time, timedelta
+from fractions import Fraction
 from typing import Final
 
 from fused_memory.maintenance.triage_audit import baseline_link
 from fused_memory.maintenance.triage_cohort import Arm, FailOpenCounts, OperationalHealth
+from fused_memory.maintenance.triage_statistics import nearest_rank
 from fused_memory.maintenance.triage_sweep_evidence import ProjectBacklog
 from fused_memory.services.triage_evidence import (
     PER_WRITE_GAPS,
@@ -31,6 +33,60 @@ from fused_memory.services.triage_evidence import (
 
 #: The gaps that are writes the journal or the store saw with no settled trial: each is an unreconciled write.
 RECONCILIATION_GAPS: Final = PER_WRITE_GAPS | {GapReason.RECEIPT_EXPIRED}
+#: The smallest sample whose nearest-rank p95 is not simply its maximum.
+MIN_P95_SAMPLES: Final = 20
+_P95: Final = Fraction(95, 100)
+
+
+@dataclass(frozen=True, slots=True)
+class Window:
+    """The instants from *start* up to, and not including, *end*."""
+
+    start: datetime
+    end: datetime
+
+
+def _to_date(start: datetime, now: datetime) -> Window:
+    return Window(start, now + timedelta.resolution)
+
+
+def _began(phase: Phase, history: Sequence[PhaseChange]) -> datetime | None:
+    return next((change.at for change in history if change.to_phase is phase), None)
+
+
+def baseline_window(history: Sequence[PhaseChange], now: datetime) -> Window | None:
+    """The epoch's BASELINE phase: what the later phases are compared against. ``None`` when it never had one."""
+    start = _began(Phase.BASELINE, history)
+    if start is None:
+        return None
+    ended = next((change.at for change in history if change.from_phase is Phase.BASELINE), None)
+    return _to_date(start, now) if ended is None else Window(start, ended)
+
+
+def decision_window(
+    phase: Phase, history: Sequence[PhaseChange], now: datetime, *, health_window: timedelta,
+) -> Window | None:
+    """What an evaluation of *phase* judges: the phase to date, or in FULL the trailing *health_window*."""
+    if phase is Phase.FULL:
+        return _to_date(now - health_window, now)
+    start = _began(phase, history)
+    return None if start is None else _to_date(start, now)
+
+
+@dataclass(frozen=True, slots=True)
+class LatencyValues:
+    """Durations in milliseconds, each ascending.
+
+    *baseline_adds* cover :func:`baseline_window`; the rest cover
+    :func:`decision_window`. A read's duration is what decoration added to the
+    reply, so each reply is its own control.
+    """
+
+    adds: Sequence[float] = ()
+    baseline_adds: Sequence[float] = ()
+    #: Replies with no related note to consider.
+    plain_reads: Sequence[float] = ()
+    noted_reads: Sequence[float] = ()
 
 
 @dataclass(frozen=True)
@@ -49,6 +105,9 @@ class HealthEvidence:
     arm_of: Callable[[TrialRecord], Arm]
     #: FULL judges the trailing window of this length, not the whole phase.
     health_window: timedelta
+    #: The largest overdue-repair count sampled on each UTC day of the baseline.
+    overdue_days: Mapping[date, int] = field(default_factory=dict)
+    latencies: LatencyValues = field(default_factory=LatencyValues)
 
 
 def overdue_repairs(backlog: Mapping[str, ProjectBacklog]) -> int:
@@ -73,6 +132,7 @@ def operational_health(evidence: HealthEvidence) -> OperationalHealth:
     executed = sum(1 for trial in eligible if trial.evidence.verdict is not None)
     journal = len(settled) + sum(evidence.gaps.get(reason, 0) for reason in RECONCILIATION_GAPS)
     fail_opens = _FailOpens(evidence)
+    latencies = evidence.latencies
     return OperationalHealth(
         fail_open=fail_opens.window(),
         baseline_fail_open=fail_opens.of_phase(Phase.BASELINE),
@@ -85,7 +145,56 @@ def operational_health(evidence: HealthEvidence) -> OperationalHealth:
         reconciled_writes=len(settled) if journal else None,
         overdue_repair=None if backlog is None else overdue_repairs(backlog),
         sweep_overdue=None if backlog is None else any(project.sweep_overdue for project in backlog.values()),
+        baseline_overdue_repair_max=_baseline_overdue_max(evidence),
+        decorated_read_extra_p95_ms=_decorated_read_p95(latencies),
+        decorated_reads=len(latencies.plain_reads) + len(latencies.noted_reads),
+        noted_reads=len(latencies.noted_reads),
+        add_p95_extra_ms=_add_p95_extra(latencies) if evidence.phase is Phase.SHADOW else None,
+        add_samples=len(latencies.adds),
+        baseline_add_samples=len(latencies.baseline_adds),
     )
+
+
+def _complete_days(window: Window) -> Iterator[date]:
+    """Each UTC day that lies wholly inside *window*."""
+    day = window.start.astimezone(UTC).date()
+    if datetime.combine(day, time(), UTC) < window.start:
+        day += timedelta(days=1)
+    while datetime.combine(day, time(), UTC) + timedelta(days=1) <= window.end:
+        yield day
+        day += timedelta(days=1)
+
+
+def _baseline_overdue_max(evidence: HealthEvidence) -> int | None:
+    """The baseline's worst sampled day; ``None`` when a complete day has no sample, whose maximum is then unknown."""
+    window = baseline_window(evidence.history, evidence.now)
+    if window is None:
+        return None
+    first, last = (at.astimezone(UTC).date() for at in (window.start, window.end))
+    sampled = {day: overdue for day, overdue in evidence.overdue_days.items() if first <= day <= last}
+    if not sampled or any(day not in sampled for day in _complete_days(window)):
+        return None
+    return max(sampled.values())
+
+
+def _p95(ascending: Sequence[float]) -> float | None:
+    return nearest_rank(ascending, _P95) if len(ascending) >= MIN_P95_SAMPLES else None
+
+
+def _add_p95_extra(latencies: LatencyValues) -> float | None:
+    window, baseline = _p95(latencies.adds), _p95(latencies.baseline_adds)
+    return None if window is None or baseline is None else window - baseline
+
+
+def _decorated_read_p95(latencies: LatencyValues) -> float | None:
+    """The larger of the p95 over every reply and over those that considered a note, once either has enough.
+
+    Most replies have no note to consider, so a p95 over all of them alone
+    would hide slow ones that did.
+    """
+    every = _p95(sorted((*latencies.plain_reads, *latencies.noted_reads)))
+    noted = _p95(latencies.noted_reads)
+    return every if every is None or noted is None else max(every, noted)
 
 
 def _comparable(trial: EvaluatedTrial) -> bool:
