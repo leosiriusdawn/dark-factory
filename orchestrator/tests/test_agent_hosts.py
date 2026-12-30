@@ -11,7 +11,13 @@ from typing import Any
 import pytest
 import yaml
 
-from orchestrator.agent_hosts import AgentHosts, AgentHostsError, agent_hosts_path, load_agent_hosts
+from orchestrator.agent_hosts import (
+    AgentHosts,
+    AgentHostsError,
+    agent_hosts_path,
+    load_agent_hosts,
+    reread_agent_hosts,
+)
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 _HOST_KEY = 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIBoxBoxBoxBoxBoxBoxBoxBoxBoxBoxBoxBoxBoxBox'
@@ -336,3 +342,55 @@ def test_the_tracked_example_grants_nothing(tmp_path: Path):
         for grant in host.projects.values():
             assert not grant.enabled
             assert not any(grant.trust.model_dump().values())
+
+
+# ---------------------------------------------------------------------------
+# reading the file again
+# ---------------------------------------------------------------------------
+
+
+def test_rereading_an_edited_file_yields_the_new_roster(operator: _Operator):
+    operator.write(box=_host())
+    active = operator.load()
+    operator.write(box=_host(projects={'dark_factory': _grant(slots=5)}))
+
+    reread = reread_agent_hosts(active, operator.env)
+
+    assert reread.refusal is None
+    assert reread.hosts.target('box', 'dark_factory').grant.slots == 5
+
+
+@pytest.mark.parametrize('text', [
+    'hosts: {}\nhosts: {}\n',
+    yaml.safe_dump({'hosts': {'box': _host(projects={'dark_factory': _grant(roles=['nobody'])})}}),
+    'hosts: [\n',
+])
+def test_rereading_an_invalid_file_keeps_the_active_roster(operator: _Operator, text: str):
+    operator.write(box=_host())
+    active = operator.load()
+    operator.agent_file.write_text(text)
+
+    reread = reread_agent_hosts(active, operator.env)
+
+    assert reread.hosts is active
+    assert reread.refusal is not None and str(operator.agent_file) in reread.refusal
+
+
+def test_rereading_a_named_file_that_has_gone_keeps_the_active_roster(operator: _Operator):
+    operator.write(box=_host())
+    active = operator.load()
+    operator.agent_file.unlink()
+
+    reread = reread_agent_hosts(active, operator.env)
+
+    assert reread.hosts is active
+    assert reread.refusal is not None and str(operator.agent_file) in reread.refusal
+
+
+def test_removing_the_default_file_withdraws_every_grant(operator: _Operator, tmp_path: Path):
+    operator.write(box=_host())
+
+    reread = reread_agent_hosts(operator.load(), {'HOME': str(tmp_path / 'home')})
+
+    assert dict(reread.hosts.hosts) == {}
+    assert reread.refusal is None
