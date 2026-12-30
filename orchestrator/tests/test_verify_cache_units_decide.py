@@ -154,7 +154,7 @@ def _why_not_held(
     """Why a recording of code identity-1 that observed the data file, then the library's absence,
     does not hold when its questions answer as stored but for *changes*."""
     recorded = replace(_cited(1).run, observations=(_OBSERVATION, _LIBRARY))
-    return decide.why_not_held(recorded, code, _ask({**_STORED, **changes}))
+    return decide.why_not_held(recorded, code, decide.Changes(_ask({**_STORED, **changes})).first)
 
 
 class TestWhyNotHeld:
@@ -178,8 +178,25 @@ class TestWhyNotHeld:
         recorded = _cited(1).run
         recorded = replace(recorded, command=replace(recorded.command, argv=(argv0, '--exact')))
 
-        assert decide.why_not_held(recorded, ('identity-2',), _ask(_STORED)) == decide.NotHeld(
+        assert decide.why_not_held(recorded, ('identity-2',), decide.Changes(_ask(_STORED)).first) == decide.NotHeld(
             docs.Unheld(ObservationKind.PROGRAM, 'target/debug/deps/units-0123'))
+
+
+class TestChanges:
+    def test_equal_sets_are_judged_once_and_another_set_again(self) -> None:
+        asked: list[str] = []
+
+        def ask(kind: ObservationKind, path: str) -> Asked | NotAskable:
+            asked.append(path)
+            return _STORED[(kind, path)]
+
+        changes = decide.Changes(ask)
+        both = (_OBSERVATION, _LIBRARY)
+
+        assert changes.first(both) is None and changes.first(parts.ObservationSet.of(both)) is None
+        assert asked == [_OBSERVATION.path, _LIBRARY.path]
+        assert changes.first((replace(_LIBRARY, answer='present'), _OBSERVATION)) == replace(_LIBRARY, answer='present')
+        assert asked == [_OBSERVATION.path, _LIBRARY.path, _LIBRARY.path]
 
 
 def _decided(decision: TestUnitDecision, cited: docs.CitedRun | None = None) -> decide.Decided:

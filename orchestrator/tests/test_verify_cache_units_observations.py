@@ -866,6 +866,43 @@ class TestProgram:
         assert answer != observations.program_answer('another-identity')
 
 
+class TestProgramIdentity:
+    def test_it_is_the_content_identity_read_once_until_the_program_changes(self, tmp_path: Path) -> None:
+        program = tmp_path / 'app'
+        shutil.copyfile(_a_real_program(), program)
+        opened: list[str] = []
+
+        def open_bytes(path: str) -> BinaryIO:
+            opened.append(path)
+            return observations.REAL_READS.open_bytes(path)
+
+        asker = _asker_reading(open_bytes=open_bytes)
+        first = asker.program_identity(str(program))
+        answered = _asked(K.PROGRAM, program, _roots(tmp_path), asker).answer
+        read_once = list(opened)
+        shutil.copyfile(os.path.realpath(shutil.which('sh') or '/bin/sh'), program)
+        changed = asker.program_identity(str(program))
+
+        assert first == content_identity.content_identity(_a_real_program()).digest
+        assert answered == observations.program_answer(first)
+        assert read_once == [str(program)] and opened == [str(program)] * 2
+        assert changed == content_identity.content_identity(program).digest != first
+
+    @pytest.mark.parametrize('what', ['script', 'directory', 'missing'])
+    def test_what_is_no_program_raises_as_its_content_identity_does(self, tmp_path: Path, what: str) -> None:
+        path = tmp_path / what
+        if what == 'script':
+            _file(path, b'#!/bin/sh\n', 0o755)
+        elif what == 'directory':
+            path.mkdir()
+        refusals = (OSError, content_identity.ElfError)
+
+        with pytest.raises(refusals):
+            content_identity.content_identity(path)
+        with pytest.raises(refusals):
+            observations.Asker(object_format='sha1').program_identity(str(path))
+
+
 class TestAnswersAsStored:
     def test_an_observation_answers_as_stored_until_what_it_read_changes(self, tmp_path: Path) -> None:
         data = _file(tmp_path / 'data.json', b'{"span": 3}\n')
