@@ -534,7 +534,7 @@ class TestClose:
         [pin] = asyncio.run(_store(session_dir).pins())
         assert (pin.subject, pin.divergence, pin.task) == (FAILED.test_unit, docs.DivergenceKind.MISSED_INPUT, None)
         following = df_verify_units.new_session(
-            session_dir.parents[1], '/opt/c', on=frozenset(), role='task', seams=_seams())
+            session_dir.parent.parent, '/opt/c', on=frozenset(), role='task', seams=_seams())
         assert _load(following.directory).pinned_units == {FAILED.test_unit}
 
     def test_close_marks_in_the_private_store_a_recording_whose_command_differed_under_its_launch(
