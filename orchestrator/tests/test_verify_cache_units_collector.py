@@ -6,6 +6,7 @@ them out, over a checkout that is a plain directory with its TrackedTree written
 """
 from __future__ import annotations
 
+import json
 import os
 import shutil
 import sys
@@ -23,8 +24,9 @@ import pytest
 from _verify_cache_unit_dirs import COMMAND, UnitSpec, ended_trace, held, write_unit
 from df_access_classes import TrackedTree
 
-from orchestrator.verify_cache.units import collector, journal, observations, tagged_fields
+from orchestrator.verify_cache.units import collector, journal, observations, parts, tagged_fields
 from orchestrator.verify_cache.units import documents as docs
+from orchestrator.verify_cache.units import session as session_report
 
 R = docs.NotRecordedReason
 NOW = datetime(2026, 12, 25, 19, 0, tzinfo=UTC)
@@ -47,7 +49,7 @@ class _Scene:
     session_dir: Path
     root: Path
     unit_temp: Path
-    checkout: collector.Checkout
+    checkout: observations.Checkout
     started_ns: int
 
 
@@ -58,7 +60,7 @@ def scene(tmp_path: Path) -> _Scene:
     (root / 'data.txt').write_bytes(b'hello\n')
     session_dir = tmp_path / 'sessions' / 's1'
     (session_dir / journal.UNITS_DIR).mkdir(parents=True)
-    checkout = collector.Checkout(
+    checkout = observations.Checkout(
         root=PurePosixPath(root), git_common_dir=PurePosixPath(tmp_path / 'main.git'),
         tree=TrackedTree(frozenset({PurePosixPath('data.txt')}), frozenset()), object_format='sha1', ignore=(),
         second_roots=(),
@@ -77,8 +79,8 @@ def _collect(scene: _Scene, spec: UnitSpec, *, retry: bool = False) -> collector
     )
     assert ended is not None
     return collector.collect_unit(
-        scene.session_dir, entered, ended, _session(retry=retry), scene.checkout,
-        observations.Asker(object_format='sha1'),
+        scene.session_dir, entered, ended, _session(retry=retry),
+        observations.Moment(scene.checkout, observations.Asker(object_format='sha1')),
     )
 
 
@@ -91,7 +93,7 @@ class TestARecordableUnit:
 
         assert collected.reasons == frozenset()
         assert collected.ended is docs.TestUnitEnding.PASSED
-        assert [(item.kind, item.path) for item in collected.observations] == [(docs.ObservationKind.TRACKED, 'data.txt')]
+        assert [(item.kind, item.path) for item in collected.observations] == [(parts.ObservationKind.TRACKED, 'data.txt')]
         assert collected.writes == () and collected.live == ()
         assert collected.cpu_seconds == 0.5
         assert collected.tracer_cpu_seconds == pytest.approx(0.03)
@@ -99,7 +101,7 @@ class TestARecordableUnit:
         assert abs(collected.started_at.timestamp() - scene.started_ns / 1e9) < 1e-5
         assert collected.command == COMMAND
         assert COMMAND.start.env['TMPDIR'] == collector.UNIT_TEMP_PLACEHOLDER
-        assert collected.outputs == (docs.RecordedOutput(collector.output_placeholder(1), b'counts: 3\n'),)
+        assert collected.outputs == (parts.RecordedOutput(collector.output_placeholder(1), b'counts: 3\n'),)
 
     def test_an_output_the_unit_never_wrote_is_not_recorded_as_one(self, scene: _Scene) -> None:
         collected = _collect(scene, UnitSpec(trace=_read_data(scene), outputs={str(scene.root.parent / 'n'): None}))
@@ -154,8 +156,8 @@ class TestNotRecorded:
 
         with pytest.raises(KeyError):
             collector.collect_unit(
-                scene.session_dir, entered, ended, _session(), scene.checkout,
-                observations.Asker(object_format='sha1', reads=reads),
+                scene.session_dir, entered, ended, _session(),
+                observations.Moment(scene.checkout, observations.Asker(object_format='sha1', reads=reads)),
             )
 
     def test_observes_own_reasons_pass_through(self, scene: _Scene) -> None:
@@ -167,30 +169,64 @@ class TestNotRecorded:
         assert collected.writes == (observations.UnitWrite('openat', 'made.txt'),)
 
 
+def _kept(scene: _Scene, *units: collector.CollectedUnit) -> tuple[collector.CollectedUnit, ...]:
+    """*units* dumped, then what load_collected gives of the session."""
+    for unit in units:
+        collector.dump_collected(scene.session_dir, unit)
+    return collector.load_collected(scene.session_dir)
+
+
 class TestTheCollectedDocument:
-    def test_a_collected_unit_round_trips_through_the_wire(self, scene: _Scene) -> None:
+    def test_a_collected_unit_is_loaded_as_it_was_dumped(self, scene: _Scene) -> None:
         collected = _collect(scene, UnitSpec(trace=_read_data(scene), outputs={str(scene.root.parent / 'c'): b'3'}))
 
-        assert collector.CollectedUnit.from_wire(collected.to_wire()) == collected
+        assert _kept(scene, collected) == (collected,)
 
-    def test_a_fault_round_trips_through_the_wire(self, scene: _Scene) -> None:
+    def test_a_fault_is_loaded_as_it_was_dumped(self, scene: _Scene) -> None:
         collected = _collect(scene, UnitSpec(command=b'not a command'))
 
-        assert collector.CollectedUnit.from_wire(collected.to_wire()) == collected
+        assert _kept(scene, collected) == (collected,)
 
     def test_load_collected_returns_every_collected_unit_of_the_session(self, scene: _Scene) -> None:
         first = _collect(scene, UnitSpec(trace=_read_data(scene)))
         second = _collect(scene, UnitSpec(unit_dir='u-000002', test_unit='scripts/two.sh', exit_code=3))
-        for collected in (first, second):
-            collector.dump_collected(scene.session_dir, collected)
 
-        assert collector.load_collected(scene.session_dir) == (first, second)
+        assert _kept(scene, first, second) == (first, second)
 
-    def test_a_wire_document_with_an_unknown_key_is_refused(self, scene: _Scene) -> None:
-        wire: dict[str, Any] = {**_collect(scene, UnitSpec()).to_wire(), 'colour': 'blue'}
+    def test_units_with_equal_observations_keep_one_set_of_them_and_load_sharing_it(self, scene: _Scene) -> None:
+        first = _collect(scene, UnitSpec(trace=_read_data(scene)))
+        second = _collect(scene, UnitSpec(unit_dir='u-000002', test_unit='scripts/two.sh', trace=_read_data(scene)))
+        [observation] = first.observations
 
-        with pytest.raises((TypeError, ValueError), match='colour'):
-            collector.CollectedUnit.from_wire(wire)
+        loaded = _kept(scene, first, second)
+
+        assert loaded == (first, second)
+        assert loaded[0].observations is loaded[1].observations
+        [kept] = (scene.session_dir / journal.OBSERVATION_SETS_DIR).iterdir()
+        assert kept.read_text().count(observation.path) == 1
+        for unit in (first, second):
+            document = journal.unit_directory(scene.session_dir, unit.unit_dir) / journal.COLLECTED
+            assert observation.path not in document.read_text()
+
+    @pytest.mark.parametrize('damage', [Path.unlink, lambda path: path.write_text('{"not": "a set"}')],
+                             ids=['missing', 'no-set'])
+    def test_a_unit_whose_set_cannot_be_read_is_refused_naming_the_set(
+        self, scene: _Scene, damage: Callable[[Path], object],
+    ) -> None:
+        _kept(scene, _collect(scene, UnitSpec(trace=_read_data(scene))))
+        [kept] = (scene.session_dir / journal.OBSERVATION_SETS_DIR).iterdir()
+        damage(kept)
+
+        with pytest.raises(docs.DocumentError, match=kept.name):
+            collector.load_collected(scene.session_dir)
+
+    def test_a_document_with_an_unknown_key_is_refused(self, scene: _Scene) -> None:
+        _kept(scene, _collect(scene, UnitSpec()))
+        document = journal.unit_directory(scene.session_dir, 'u-000001') / journal.COLLECTED
+        document.write_text(json.dumps({**json.loads(document.read_text()), 'colour': 'blue'}))
+
+        with pytest.raises(docs.DocumentError, match='colour'):
+            collector.load_collected(scene.session_dir)
 
 
 class TestTheCommandFile:
@@ -251,7 +287,7 @@ def _seams(scene: _Scene, ticking: _Clock | None = None, **changes: Any) -> coll
 
 def _ended_unit(scene: _Scene, unit_dir: str = 'u-000001', **spec: Any) -> journal.Entered:
     entered, _ = write_unit(
-        scene.session_dir, UnitSpec(unit_dir=unit_dir, trace=_read_data(scene), **spec),
+        scene.session_dir, UnitSpec(**{'unit_dir': unit_dir, 'trace': _read_data(scene), **spec}),
         started_ns=scene.started_ns, cwd=scene.root, unit_temp=scene.unit_temp.with_name(f'{journal.UNIT_TEMP_PREFIX}{unit_dir}'),
     )
     return entered
@@ -392,12 +428,84 @@ class TestSweep:
         assert swept == collector.Swept(collected=2, pending=0)
         assert _collected_dirs(scene) == ['u-000001', 'u-000002']
 
+    @pytest.mark.parametrize(('sweeps', 'listings'), [((2,), 1), ((1, 1), 2)], ids=['one-sweep', 'two-sweeps'])
+    def test_a_directory_two_units_listed_is_listed_once_a_sweep(
+        self, scene: _Scene, sweeps: tuple[int, ...], listings: int,
+    ) -> None:
+        listed: list[str] = []
+
+        def list_entries(path: str) -> list[tuple[str, str]]:
+            listed.append(path)
+            return observations.REAL_READS.list_entries(path)
+
+        def make_asker(object_format: str) -> observations.Asker:
+            reads = replace(observations.REAL_READS, list_entries=list_entries)
+            return observations.Asker(object_format=object_format, reads=reads)
+
+        sweeping = collector.Collector(scene.session_dir, _seams(scene, make_asker=make_asker))
+        unit_dirs = iter(('u-000001', 'u-000002'))
+
+        for ending in sweeps:
+            for _ in range(ending):
+                _ended_unit(scene, next(unit_dirs), trace=ended_trace(f'getdents64(3<{scene.root}>, [], 32768) = 0'))
+            assert sweeping.sweep() == collector.Swept(collected=ending, pending=0)
+
+        assert listed == [str(scene.root)] * listings
+        first, second = collector.load_collected(scene.session_dir)
+        assert [(item.kind, item.path) for item in first.observations] == [(parts.ObservationKind.DIRECTORY, '.')]
+        assert first.observations == second.observations
+
+    def test_a_unit_whose_tracer_lets_go_during_a_sweep_is_left_to_the_next_one(self, scene: _Scene) -> None:
+        _ended_unit(scene, 'u-000001', policy_key='policy-1')
+        later = _ended_unit(scene, 'u-000002', policy_key='policy-2')
+
+        with ExitStack() as tracer:
+            tracer.enter_context(held(journal.unit_directory(scene.session_dir, later.unit_dir) / journal.TRACE_LOCK))
+
+            def checkout_of(session_dir: Path, policy_key: str) -> observations.Checkout:
+                tracer.close()
+                return scene.checkout
+
+            sweeping = collector.Collector(scene.session_dir, _seams(scene, checkout_of=checkout_of))
+            first = sweeping.sweep()
+            after_first = _collected_dirs(scene)
+            second = sweeping.sweep()
+
+        assert (first, after_first) == (collector.Swept(collected=1, pending=1), ['u-000001'])
+        assert second == collector.Swept(collected=1, pending=0)
+
     def test_an_entered_unit_with_no_end_is_left_as_it_is(self, scene: _Scene) -> None:
         write_unit(scene.session_dir, UnitSpec(), started_ns=scene.started_ns, cwd=scene.root,
                    unit_temp=scene.unit_temp, ended=False)
 
         assert collector.Collector(scene.session_dir, _seams(scene)).sweep() == collector.Swept(0, 0)
         assert _collected_dirs(scene) == []
+
+
+@dataclass(frozen=True)
+class _Temps:
+    """The temporary directories of units that never ended: *own*, named as the client names one, and
+    *others*, which a journal names but no client made: a relative one, and one of another name."""
+
+    own: Path
+    others: tuple[Path, ...]
+
+    def deleted_but_the_others(self) -> bool:
+        return not self.own.exists() and all(other.is_dir() for other in self.others)
+
+    def untouched(self) -> bool:
+        return self.own.is_dir() and all(other.is_dir() for other in self.others)
+
+
+@pytest.fixture
+def unended(scene: _Scene, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> _Temps:
+    monkeypatch.chdir(tmp_path)
+    own = tmp_path / f'{journal.UNIT_TEMP_PREFIX}unended'
+    relative, unprefixed = Path(f'{journal.UNIT_TEMP_PREFIX}relative'), tmp_path / 'somebodys-files'
+    for index, temp in enumerate((own, relative, unprefixed)):
+        write_unit(scene.session_dir, UnitSpec(unit_dir=f'u-unended-{index}', test_unit=f'scripts/unended-{index}.sh'),
+                   started_ns=scene.started_ns, cwd=scene.root, unit_temp=temp, ended=False)
+    return _Temps(own, (tmp_path / relative, unprefixed))
 
 
 class TestServe:
@@ -465,6 +573,102 @@ class TestServe:
         served = collector.Collector(scene.session_dir, _seams(scene, now=lambda: NOW + timedelta(hours=25))).serve()
 
         assert served is collector.Served.ABANDONED
+
+    @pytest.mark.defect('followup:12929:65dd1f52e0496e2c')
+    def test_told_to_stop_in_the_middle_of_a_sweep_it_lets_go_and_stop_collects_every_unit_left(
+        self, scene: _Scene,
+    ) -> None:
+        units = ('u-000001', 'u-000002', 'u-000003')
+        for index, unit_dir in enumerate(units):
+            _ended_unit(scene, unit_dir, test_unit=f'scripts/{unit_dir}.sh', policy_key=f'policy-{index}')
+
+        def checkout_of(session_dir: Path, policy_key: str) -> observations.Checkout:
+            (session_dir / journal.COLLECTOR_STOP).touch()
+            return scene.checkout
+
+        seams = _seams(scene, checkout_of=checkout_of)
+
+        served = collector.Collector(scene.session_dir, seams).serve()
+
+        assert served is collector.Served.STOPPED
+        assert _collected_dirs(scene) == [units[0]]
+        assert not journal.collector_running(scene.session_dir)
+
+        stopped = collector.stop(scene.session_dir, seams.clock(), seams)
+
+        assert stopped == collector.Drained()
+        report = session_report.build_report(scene.session_dir, _report_seams(scene))
+        assert report.complete
+        assert sorted(run.test_unit for run in report.recordings) == [f'scripts/{unit_dir}.sh' for unit_dir in units]
+
+
+    @pytest.mark.parametrize('ending', [
+        {'alive': lambda sid: False}, {'now': lambda: NOW + timedelta(hours=25)},
+    ], ids=['its-process-tree-gone', 'its-stop-at-passed'])
+    def test_ending_by_itself_it_deletes_the_temps_of_the_units_it_never_collected(
+        self, scene: _Scene, unended: _Temps, ending: dict[str, Any],
+    ) -> None:
+        _first_use(scene)
+        traced = _ended_unit(scene)
+
+        with held(journal.unit_directory(scene.session_dir, traced.unit_dir) / journal.TRACE_LOCK):
+            served = collector.Collector(scene.session_dir, _seams(scene, **ending)).serve()
+
+        assert served is collector.Served.ABANDONED
+        assert collector.read_ending(scene.session_dir) is docs.SessionEnding.ABANDONED
+        assert not Path(traced.unit_temp).exists() and unended.deleted_but_the_others()
+        assert _collected_dirs(scene) == []
+
+    def test_a_session_directory_removed_between_two_sweeps_ends_it(self, scene: _Scene, unended: _Temps) -> None:
+        def at_pause(clock: _Clock) -> None:
+            assert clock.pauses == 1, 'it serves on after its session directory is gone'
+            shutil.rmtree(scene.session_dir)
+
+        _first_use(scene)
+
+        served = collector.Collector(scene.session_dir, _seams(scene, _Clock(at_pause))).serve()
+
+        assert served is collector.Served.ABANDONED
+        assert not scene.session_dir.exists() and unended.deleted_but_the_others()
+
+    def test_a_session_directory_removed_with_a_unit_in_hand_ends_it(self, scene: _Scene, unended: _Temps) -> None:
+        in_hand = _ended_unit(scene)
+
+        def checkout_of(session_dir: Path, policy_key: str) -> observations.Checkout:
+            shutil.rmtree(session_dir)
+            return scene.checkout
+
+        served = collector.Collector(scene.session_dir, _seams(scene, checkout_of=checkout_of)).serve()
+
+        assert served is collector.Served.ABANDONED
+        assert not scene.session_dir.exists()
+        assert not Path(in_hand.unit_temp).exists() and unended.deleted_but_the_others()
+
+    def test_an_error_while_the_session_is_still_there_is_raised_and_deletes_no_temp(
+        self, scene: _Scene, unended: _Temps,
+    ) -> None:
+        in_hand = _ended_unit(scene)
+        (scene.session_dir / journal.OBSERVATION_SETS_DIR).write_text('a file where a directory belongs')
+
+        with pytest.raises(OSError):
+            collector.Collector(scene.session_dir, _seams(scene)).serve()
+
+        assert Path(in_hand.unit_temp).is_dir() and unended.untouched()
+
+    def test_told_to_stop_it_deletes_no_temp_of_a_unit_that_may_still_run(
+        self, scene: _Scene, unended: _Temps,
+    ) -> None:
+        def at_pause(clock: _Clock) -> None:
+            (scene.session_dir / journal.COLLECTOR_STOP).touch()
+
+        served = collector.Collector(scene.session_dir, _seams(scene, _Clock(at_pause))).serve()
+
+        assert served is collector.Served.STOPPED and unended.untouched()
+
+
+def _report_seams(scene: _Scene) -> session_report.Seams:
+    moment = observations.Moment(scene.checkout, observations.Asker(object_format='sha1'))
+    return session_report.Seams(ask=lambda session_dir, policy_key: moment.ask_stored)
 
 
 class TestDrain:
@@ -582,6 +786,27 @@ class TestStop:
         assert (served, uncollected, stopped) == (collector.Served.STOPPED, [], collector.Drained())
         assert _collected_dirs(scene) == ['u-000001']
 
+    def test_stop_deletes_the_temp_of_a_unit_that_never_ended(self, scene: _Scene, unended: _Temps) -> None:
+        collected = _ended_unit(scene)
+        seams = _seams(scene)
+
+        stopped = collector.stop(scene.session_dir, seams.clock() + 5, seams)
+
+        assert stopped == collector.Drained() and _collected_dirs(scene) == [collected.unit_dir]
+        assert unended.deleted_but_the_others()
+
+    def test_a_late_stop_deletes_the_temps_of_every_unit_left(self, scene: _Scene, unended: _Temps) -> None:
+        uncollected = _ended_unit(scene)
+        seams = _seams(scene)
+
+        with held(scene.session_dir / journal.COLLECTOR_LOCK):
+            stopped = collector.stop(scene.session_dir, seams.clock() + 1, seams)
+
+        assert isinstance(stopped, collector.Late) and _collected_dirs(scene) == []
+        assert not Path(uncollected.unit_temp).exists() and unended.deleted_but_the_others()
+        unit = journal.unit_directory(scene.session_dir, uncollected.unit_dir)
+        assert (unit / journal.TRACE).exists(), 'the trace of a unit nobody read is evidence, and stays'
+
     def test_stop_while_a_collector_never_lets_go_is_late(self, scene: _Scene) -> None:
         seams = _seams(scene)
 
@@ -668,7 +893,7 @@ class TestThePassesPrograms:
 
         [unit] = collector.load_collected(scene.session_dir)
         assert [(item.kind, item.path) for item in unit.observations] == [
-            (docs.ObservationKind.PROGRAM, 'target/debug/app'),
+            (parts.ObservationKind.PROGRAM, 'target/debug/app'),
         ]
 
 

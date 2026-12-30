@@ -209,10 +209,14 @@ ENTRY_TREE = TrackedTree(
         pytest.param('pkg/a.py', TreeEntry.FILE, id='a-nested-file'),
         pytest.param('graphiti', TreeEntry.SUBMODULE, id='the-gitlink-itself'),
         pytest.param('graphiti/x/y.py', TreeEntry.SUBMODULE, id='beneath-a-gitlink'),
+        pytest.param('graphiti-notes', TreeEntry.UNTRACKED, id='beside-a-gitlink-sharing-its-name-prefix'),
+        pytest.param('graphiti-notes/x', TreeEntry.UNTRACKED, id='beneath-a-sibling-of-a-gitlink-sharing-its-name-prefix'),
         pytest.param('vendor/mem0/z', TreeEntry.SUBMODULE, id='beneath-a-nested-gitlink'),
         pytest.param('data', TreeEntry.UNTRACKED, id='an-untracked-directory'),
         pytest.param('data/x.json', TreeEntry.UNTRACKED, id='beneath-an-untracked-directory'),
         pytest.param('pkg/c.py', TreeEntry.UNTRACKED, id='an-untracked-file-in-a-tracked-directory'),
+        pytest.param('pkg/a.py/x', TreeEntry.UNTRACKED, id='beneath-a-file'),
+        pytest.param('pkg2/a.py', TreeEntry.UNTRACKED, id='beside-a-tracked-directory-sharing-its-name-prefix'),
     ],
 )
 def test_a_tracked_tree_names_the_entry_at_a_repo_path(repo_path: str, expected: TreeEntry) -> None:
@@ -245,6 +249,13 @@ def _probe(path: str, *, found: bool = True) -> PathAccess:
 CHECKOUT_CASES: list[tuple[str, Access, Row, AccessClass]] = [
     ('listing-of-a-tracked-directory', _listing(f'{REPO}/pkg'), Row.TRACKED_DIRECTORY_LISTING, AccessClass.KEYABLE_BY_NAMES),
     ('listing-of-the-top-directory', _listing(REPO), Row.TRACKED_DIRECTORY_LISTING, AccessClass.KEYABLE_BY_NAMES),
+    ('probe-of-the-top-directory', _probe(REPO), Row.TRACKED_DIRECTORY, AccessClass.KEYABLE_BY_PRESENCE),
+    (
+        'read-beside-a-submodule-sharing-its-name-prefix',
+        _read(f'{REPO}/graphiti-notes/x'),
+        Row.UNTRACKED_STATE,
+        AccessClass.DEFECT,
+    ),
     ('listing-of-a-submodule', _listing(f'{REPO}/graphiti'), Row.SUBMODULE, AccessClass.KEYABLE_BY_GITLINK),
     ('read-of-a-submodule', _read(f'{REPO}/graphiti'), Row.SUBMODULE, AccessClass.KEYABLE_BY_GITLINK),
     ('probe-of-a-submodule', _probe(f'{REPO}/graphiti'), Row.SUBMODULE, AccessClass.KEYABLE_BY_GITLINK),
@@ -279,6 +290,8 @@ CHECKOUT_CASES: list[tuple[str, Access, Row, AccessClass]] = [
     ('read-of-a-git-ref', _read(f'{REPO}/.git/refs/heads/main'), Row.GIT_STORE, AccessClass.DEFECT),
     ('read-of-a-git-object', _read(f'{REPO}/.git/objects/ab/cd'), Row.GIT_STORE, AccessClass.DEFECT),
     ('listing-of-the-git-entry', _listing(f'{REPO}/.git'), Row.GIT_STORE, AccessClass.DEFECT),
+    ('read-of-gitignore-beside-the-git-entry', _read(f'{REPO}/.gitignore'), Row.UNTRACKED_STATE, AccessClass.DEFECT),
+    ('read-beneath-dot-github-beside-the-git-entry', _read(f'{REPO}/.github/x'), Row.UNTRACKED_STATE, AccessClass.DEFECT),
     ('read-of-untracked-state', _read(f'{REPO}/data/x.json'), Row.UNTRACKED_STATE, AccessClass.DEFECT),
     ('listing-of-an-untracked-directory', _listing(f'{REPO}/data'), Row.UNTRACKED_STATE, AccessClass.DEFECT),
     (
@@ -333,6 +346,10 @@ OUTSIDE_CASES: list[tuple[str, Access, Row, AccessClass]] = [
     ('probe-of-oldpwd', _probe('/home/u/src/main'), Row.OLDPWD_PROBE, AccessClass.IGNORED),
     ('listing-of-oldpwd', _listing('/home/u/src/main'), Row.UNLISTED_OUTSIDE_PATH, AccessClass.DEFECT),
     ('probe-of-the-filesystem-root', _probe('/'), Row.PASSED_THROUGH, AccessClass.IGNORED),
+    ('listing-of-the-filesystem-root', _listing('/'), Row.UNLISTED_OUTSIDE_PATH, AccessClass.DEFECT),
+    ('probe-of-two-slashes-which-is-not-the-root', _probe('//'), Row.UNLISTED_OUTSIDE_PATH, AccessClass.DEFECT),
+    ('read-under-two-leading-slashes-is-in-no-temp', _read('//tmp/other/f'), Row.UNLISTED_OUTSIDE_PATH, AccessClass.DEFECT),
+    ('read-under-two-leading-slashes-is-in-no-checkout', _read(f'/{REPO}/pkg/a.py'), Row.UNLISTED_OUTSIDE_PATH, AccessClass.DEFECT),
     ('probe-of-home', _probe('/home'), Row.PASSED_THROUGH, AccessClass.IGNORED),
     ('probe-of-an-ancestor-of-the-checkout', _probe('/home/u/src'), Row.PASSED_THROUGH, AccessClass.IGNORED),
     ('probe-of-an-ancestor-of-a-toolchain-root', _probe('/home/u/.local/share'), Row.PASSED_THROUGH, AccessClass.IGNORED),
@@ -353,6 +370,12 @@ OUTSIDE_CASES: list[tuple[str, Access, Row, AccessClass]] = [
     (
         'read-beside-a-platform-entry-sharing-its-name-prefix',
         _read('/usr/libexec/x'),
+        Row.UNLISTED_OUTSIDE_PATH,
+        AccessClass.DEFECT,
+    ),
+    (
+        'read-beside-a-toolchain-root-sharing-its-name-prefix',
+        _read('/home/u/.local/share/uv/python-old/os.py'),
         Row.UNLISTED_OUTSIDE_PATH,
         AccessClass.DEFECT,
     ),

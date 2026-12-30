@@ -24,13 +24,12 @@ from _verify_cache_units_fixture_project import FIXTURE_TESTS, FixtureProject, b
 from df_access_classes import tracked_tree_from_ls_files
 from df_child_trace import NotTracing
 
-from orchestrator.verify_cache.units import begin, client_setup, collector, journal
+from orchestrator.verify_cache.units import begin, client_setup, collector, journal, parts
 from orchestrator.verify_cache.units import documents as docs
 from orchestrator.verify_cache.units.content_identity import content_identity
 from orchestrator.verify_cache.units.documents import (
     ClassState,
     DecisionReason,
-    ObservationKind,
     ProgramTests,
     TestUnitClass,
     TestUnitDecision,
@@ -40,10 +39,13 @@ from orchestrator.verify_cache.units.observations import (
     ABSENCE,
     Asked,
     Asker,
+    Checkout,
+    Moment,
     input_file,
     input_tree,
     program_answer,
 )
+from orchestrator.verify_cache.units.parts import ObservationKind
 
 pytestmark = pytest.mark.medium
 
@@ -108,47 +110,47 @@ class _Scene:
         self._asker = Asker(object_format='sha1')
 
     @property
-    def checkout(self) -> collector.Checkout:
-        return collector.Checkout(
+    def checkout(self) -> Checkout:
+        return Checkout(
             root=PurePosixPath(self.root), git_common_dir=PurePosixPath(self.root / '.git'),
             tree=tracked_tree_from_ls_files(_git(self.root, 'ls-files', '-s', '-z')), object_format='sha1',
             ignore=(), second_roots=(),
         )
 
-    def observed(self, kind: ObservationKind, path: str) -> docs.Observation:
+    def observed(self, kind: ObservationKind, path: str) -> parts.Observation:
         """*path*, relative to the checkout, observed as *kind* now."""
         asked = self._asker.ask(kind, str(self.root / path), self.checkout.roots)
         assert isinstance(asked, Asked), asked
-        return docs.Observation(kind, path, asked.answer)
+        return parts.Observation(kind, path, asked.answer)
 
-    def launch(self, environ: Mapping[str, str] | None = None) -> docs.RecordedLaunch:
+    def launch(self, environ: Mapping[str, str] | None = None) -> parts.RecordedLaunch:
         policy = docs.load_policy(self.policy.read_text())
         start = process_start_now(policy, self.environ if environ is None else environ)
-        return recorded_launch(_LAUNCH, self.checkout, self._asker, start)
+        return recorded_launch(_LAUNCH, Moment(self.checkout, self._asker), start)
 
     def build(self, program: str = _PROGRAM, **overrides: Any) -> docs.RecordedBuild:
         tests, files = _PROGRAMS[program]
-        checkout = self.checkout
+        moment = Moment(self.checkout, self._asker)
         built = docs.RecordedBuild(
             program=program, unit_class=TestUnitClass.RUST, selection='sel-1', identity=_IDENTITY, tests=tests,
-            inputs=(
-                *(input_file(path, checkout.roots, checkout.tree, self._asker) for path in files),
-                input_tree('data', checkout.roots, self._asker),
-            ),
+            inputs=parts.ObservationSet((
+                *(input_file(path, moment) for path in files),
+                input_tree('data', moment),
+            )),
             input_env={'RUSTFLAGS': None}, facts=dict(_FACTS), built_at=NOW,
         )
         return replace(built, **overrides)
 
     def unit(
-        self, test: str, program: str = _PROGRAM, *, extra: tuple[docs.Observation, ...] = (),
-        code: tuple[str, ...] = (_IDENTITY,), launch: docs.RecordedLaunch | None = None,
+        self, test: str, program: str = _PROGRAM, *, extra: tuple[parts.Observation, ...] = (),
+        code: tuple[str, ...] = (_IDENTITY,), launch: parts.RecordedLaunch | None = None,
     ) -> docs.RecordedRun:
         """A recording of *program*'s unit *test*: it read data/beam.json, ran its own program, found
         a library in target/ absent, and observed *extra*."""
         observations = (
             self.observed(ObservationKind.TRACKED, 'data/beam.json'),
-            docs.Observation(ObservationKind.PROGRAM, _OWN_PROGRAM, program_answer(_IDENTITY)),
-            docs.Observation(ObservationKind.ABSENT, 'target/debug/deps/libfoo.so', ABSENCE),
+            parts.Observation(ObservationKind.PROGRAM, _OWN_PROGRAM, program_answer(_IDENTITY)),
+            parts.Observation(ObservationKind.ABSENT, 'target/debug/deps/libfoo.so', ABSENCE),
             *extra,
         )
         recorded = run(docs.rust_unit_id(program, test), code=code, observations=observations)
@@ -389,7 +391,7 @@ class TestTheUnits:
         other = scene.root / 'target/debug/deps/other-4567'
         other.parent.mkdir(parents=True)
         shutil.copyfile(os.path.realpath(sys.executable), other)
-        ran = docs.Observation(ObservationKind.PROGRAM, 'target/debug/deps/other-4567',
+        ran = parts.Observation(ObservationKind.PROGRAM, 'target/debug/deps/other-4567',
                                program_answer(content_identity(other).digest))
         scene.start([scene.unit('tests::one'), scene.unit('tests::two', extra=(ran,))], [scene.build()],
                     classes=_RUST_ON)

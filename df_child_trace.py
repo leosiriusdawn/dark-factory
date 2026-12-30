@@ -33,8 +33,9 @@ import sys
 import tempfile
 import threading
 import time
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
+from functools import lru_cache
 from pathlib import Path, PurePosixPath
 from types import FrameType, MappingProxyType
 from typing import Any
@@ -113,14 +114,22 @@ _MODIFYING_FLAGS = frozenset({'O_WRONLY', 'O_RDWR', 'O_TRUNC', 'O_CREAT'})
 #: The errors that say nothing is at the path; any other failure found something there.
 _MISSING_ERRORS = frozenset({'ENOENT', 'ENOTDIR'})
 
+#: How many distinct calls stay read: many times those of one test, at about 1 KB each.
+_KEPT_CALLS = 16384
 _LINE = re.compile(r'(\d+) (.*)')
+_RESUMED_START = '<... '
 _RESUMED = re.compile(r'<\.\.\. ([a-z0-9_]+) resumed>(.*)')
+_PID_CHANGED_END = ' ...>'
 _PID_CHANGED = re.compile(r'(.*) <pid changed to (\d+) \.\.\.>')
+#: What splits a call's arguments, or hides what would: a whole string, a whole -y decoration, a
+#: bracket or a comma; a lone quote or angle bracket is one nothing ends.
+_ARGUMENT_MARK = re.compile(r'"[^"\\]*(?:\\.[^"\\]*)*"|<[^>]*>|[()\[\]{},"<]', re.DOTALL)
 _SUPERSEDED = re.compile(r'\+\+\+ superseded by execve in pid (\d+) \+\+\+')
 _UNFINISHED = ' <unfinished ...>'
 _RESULT = re.compile(r'\s*= (-?\d+|\?|0x[0-9a-f]+)(?:<([^>]*)>)?(?:\s+([A-Z][A-Z0-9_]*)(?: \(.*\))?)?\s*')
 _ESCAPE = re.compile(r'\\(x[0-9a-fA-F]{2}|[0-7]{1,3}|[\\"ntrvf])')
 _SIMPLE_ESCAPES = MappingProxyType({'\\': 0x5C, '"': 0x22, 'n': 0x0A, 't': 0x09, 'r': 0x0D, 'v': 0x0B, 'f': 0x0C})
+_AT_FDCWD = 'AT_FDCWD'
 _DESCRIPTOR = re.compile(r'(AT_FDCWD|-?\d+)(?:<(.*)>)?')
 _FAMILY = re.compile(r'sa_family=(AF_[A-Z0-9]+)')
 _CPU_LINE = re.compile(rb'\d+ (\d+\.\d+) (\d+\.\d+)')
@@ -148,18 +157,15 @@ class _Unreadable(ValueError):
 
 
 @dataclass(frozen=True)
-class Call:
-    """One complete system call of one pid: its arguments split at top-level commas, its result,
-    the -y decoration of its result (still escaped), its error name, and the line it came from
-    (joined, for a resumed call)."""
+class CallText:
+    """One complete system call as its text says it: its arguments split at top-level commas, its
+    result, the -y decoration of its result (still escaped) and its error name."""
 
-    pid: int
     name: str
     args: tuple[str, ...]
     result: str
     decoration: str | None
     error: str | None
-    line: str
 
     @property
     def succeeded(self) -> bool:
@@ -179,6 +185,14 @@ class Call:
         except _Unreadable:
             return None
         return path if path.startswith('/') else None
+
+
+@dataclass(frozen=True)
+class Call(CallText):
+    """A system call, the pid that made it, and the line it came from (joined, for a resumed call)."""
+
+    pid: int
+    line: str
 
 
 @dataclass(frozen=True)
@@ -320,21 +334,25 @@ def _read_all(
     unparsed: list[str] = []
     joined = list(_joined(data.decode('utf-8', 'backslashreplace').splitlines(), pids, ended, unparsed))
     parsed_calls = _READ_CALLS | also
-    calls: list[Call] = []
+    root = joined[0][0] if joined else None
+    reading = _Reading(root, str(root_cwd), _parents(joined), {}, {}, [], set(), unparsed)
     for pid, text, line in joined:
         if _name_of(text) not in parsed_calls:
             continue
+        process = reading.process(pid)
         try:
-            calls.append(_call(pid, text, line))
-        except _Unreadable:
-            unparsed.append(line)
-    root = joined[0][0] if joined else None
-    reading = _Reading(root, str(root_cwd), _parents(calls), {}, {}, [], set(), unparsed)
-    for call in calls:
-        try:
-            _read(reading, call)
+            said = _said(text, process.cwd, process.program)
         except (ValueError, IndexError):
-            unparsed.append(call.line)
+            unparsed.append(line)
+            continue
+        if said.item is not None:
+            reading.add(said.item)
+        if said.bound_port is not None:
+            reading.bound_ports.add(said.bound_port)
+        if said.handed_back is not None:
+            call = Call(**vars(said.handed_back), pid=pid, line=line)
+            reading.other_calls.append(TracedCall(call, process.cwd, process.program))
+        process.cwd, process.program = said.cwd, said.program
     return reading, frozenset(pids), frozenset(ended)
 
 
@@ -371,7 +389,7 @@ def _joined(lines: list[str], pids: set[int], ended: set[int], unparsed: list[st
             continue
         if rest.startswith('--- '):
             continue
-        changed = _PID_CHANGED.fullmatch(rest)
+        changed = _PID_CHANGED.fullmatch(rest) if rest.endswith(_PID_CHANGED_END) else None
         if changed is not None:
             leader, call = int(changed.group(2)), changed.group(1)
             superseding.add((leader, _name_of(call)))
@@ -380,7 +398,7 @@ def _joined(lines: list[str], pids: set[int], ended: set[int], unparsed: list[st
         if rest.endswith(_UNFINISHED):
             pending[(pid, _name_of(rest))] = rest[:-len(_UNFINISHED)]
             continue
-        resumed = _RESUMED.fullmatch(rest)
+        resumed = _RESUMED.fullmatch(rest) if rest.startswith(_RESUMED_START) else None
         if resumed is not None:
             if (pid, resumed.group(1)) in superseding:
                 superseding.discard((pid, resumed.group(1)))
@@ -407,107 +425,105 @@ def _name_of(text: str) -> str:
     return text.partition('(')[0]
 
 
-def _call(pid: int, text: str, line: str) -> Call:
+def _call_text(text: str) -> CallText:
     name, _, rest = text.partition('(')
     args, tail = _split_arguments(rest)
     result = _RESULT.fullmatch(tail)
     if result is None:
         raise _Unreadable(f'no result in {tail!r}')
-    return Call(pid, name, args, result.group(1), result.group(2), result.group(3), line)
+    return CallText(name, args, result.group(1), result.group(2), result.group(3))
 
 
 def _split_arguments(rest: str) -> tuple[tuple[str, ...], str]:
     """The top-level arguments of a call whose opening parenthesis has been read, and what
     follows its closing one. Quoted strings, brackets and -y's <...> decorations nest."""
     args: list[str] = []
-    depth, start, index = 0, 0, 0
-    while index < len(rest):
-        char = rest[index]
-        if char == '"':
-            index = _string_end(rest, index)
-        elif char == '<':
-            index = _decoration_end(rest, index)
-        elif char in '([{':
-            depth += 1
-        elif char in ')]}':
+    depth, start = 0, 0
+    for found in _ARGUMENT_MARK.finditer(rest):
+        mark = found.group()
+        if len(mark) > 1:
+            continue
+        if mark == ',':
             if depth == 0:
-                args.append(rest[start:index].strip())
-                return (() if args == [''] else tuple(args)), rest[index + 1:]
+                args.append(rest[start:found.start()].strip())
+                start = found.end()
+        elif mark in '([{':
+            depth += 1
+        elif mark in ')]}':
+            if depth == 0:
+                args.append(rest[start:found.start()].strip())
+                return (() if args == [''] else tuple(args)), rest[found.end():]
             depth -= 1
-        elif char == ',' and depth == 0:
-            args.append(rest[start:index].strip())
-            start = index + 1
-        index += 1
+        else:
+            raise _Unreadable('an unterminated string' if mark == '"' else 'an unterminated decoration')
     raise _Unreadable('no closing parenthesis')
 
 
-def _string_end(text: str, start: int) -> int:
-    index = start + 1
-    while index < len(text):
-        if text[index] == '\\':
-            index += 2
-            continue
-        if text[index] == '"':
-            return index
-        index += 1
-    raise _Unreadable('an unterminated string')
-
-
-def _decoration_end(text: str, start: int) -> int:
-    end = text.find('>', start)
-    if end < 0:
-        raise _Unreadable('an unterminated decoration')
-    return end
-
-
-def _parents(calls: list[Call]) -> Mapping[int, int]:
+def _parents(joined: Iterable[tuple[int, str, str]]) -> Mapping[int, int]:
     """Each cloned pid's parent, from every successful clone in the trace: a clone's child often
     makes calls before its parent's clone returns."""
-    return {
-        int(call.result): call.pid
-        for call in calls
-        if call.name in _CLONE_CALLS and call.result.isdigit() and int(call.result) > 0
-    }
+    parents: dict[int, int] = {}
+    for pid, text, _ in joined:
+        if _name_of(text) not in _CLONE_CALLS:
+            continue
+        try:
+            result = _call_text(text).result
+        except _Unreadable:
+            continue
+        if result.isdigit() and int(result) > 0:
+            parents[int(result)] = pid
+    return parents
 
 
-def _read(reading: _Reading, call: Call) -> None:
-    process = reading.process(call.pid)
+@dataclass(frozen=True)
+class _Said:
+    """What one call says of the process that made it: the access or connection it is, if any; the
+    process's working directory and program after it; the inet port it bound, if any; and the call
+    itself, when it is handed back whole."""
+
+    item: GivenAccess | GivenConnection | None
+    cwd: str | None
+    program: str | None
+    bound_port: int | None = None
+    handed_back: CallText | None = None
+
+
+@lru_cache(maxsize=_KEPT_CALLS)
+def _said(text: str, cwd: str | None, program: str | None) -> _Said:
+    """What the call *text* says when a process in *cwd* running *program* makes it: everything its
+    reading rests on, so a call many tests make alike is read once. A ValueError or IndexError when
+    it cannot be read whole."""
+    call = _call_text(text)
     if call.name in _OPEN_CALLS:
-        _read_open(reading, process, call)
-    elif call.name in _PROBE_CALLS:
-        _read_probe(reading, process, call)
-    elif call.name in _EXEC_CALLS:
-        _read_exec(reading, process, call)
-    elif call.name in _LISTING_CALLS:
+        return _said_by_open(call, cwd, program)
+    if call.name in _PROBE_CALLS:
+        return _said_by_probe(call, cwd, program)
+    if call.name in _EXEC_CALLS:
+        return _said_by_exec(call, cwd, program)
+    if call.name in _LISTING_CALLS:
         listed = _descriptor_path(call.args[0])
-        reading.add(GivenAccess(listed, PathAccessKind.LISTING, True, listed, None, process.program))
-    elif call.name == 'fchdir':
-        if call.succeeded:
-            process.cwd = _descriptor_path(call.args[0])
-    elif call.name == 'connect':
-        reading.add(GivenConnection(_connected(call.args[1], process), call.succeeded, call.error, process.program))
-    elif call.name == 'bind':
-        reading.bound_ports.update(_bound_port(call.args[1]))
-        if _unix_path(call.args[1], process) is not None:
-            reading.other_calls.append(TracedCall(call, process.cwd, process.program))
-    elif call.name not in _CLONE_CALLS:
-        reading.other_calls.append(TracedCall(call, process.cwd, process.program))
+        return _Said(GivenAccess(listed, PathAccessKind.LISTING, True, listed, None, program), cwd, program)
+    if call.name == 'fchdir':
+        return _Said(None, _descriptor_path(call.args[0]) if call.succeeded else cwd, program)
+    if call.name == 'connect':
+        connected = GivenConnection(_connected(call.args[1], cwd), call.succeeded, call.error, program)
+        return _Said(connected, cwd, program)
+    if call.name == 'bind':
+        names_a_path = _unix_path(call.args[1], cwd) is not None
+        return _Said(None, cwd, program, _bound_port(call.args[1]), call if names_a_path else None)
+    return _Said(None, cwd, program, handed_back=None if call.name in _CLONE_CALLS else call)
 
 
-def _read_open(reading: _Reading, process: _Process, call: Call) -> None:
+def _said_by_open(call: CallText, cwd: str | None, program: str | None) -> _Said:
     descriptor = _OPEN_CALLS[call.name]
     path_index = 0 if descriptor is None else descriptor + 1
     flags = _open_flags(call.name, call.args[path_index + 1])
-    handed_back = TracedCall(call, process.cwd, process.program)
     if flags & _WRITING_FLAGS:
-        reading.other_calls.append(handed_back)
-        return
+        return _Said(None, cwd, program, handed_back=call)
     kind = PathAccessKind.PROBE if flags & _PROBING_FLAGS else PathAccessKind.READ
-    path = _path_argument(call, process, descriptor)
-    if path is not None:
-        reading.add(GivenAccess(path, kind, call.found, call.result_path(), call.error, process.program))
-    if flags & _MODIFYING_FLAGS:
-        reading.other_calls.append(handed_back)
+    path, cwd = _given_argument(call, cwd, descriptor, path_index)
+    opened = None if path is None else GivenAccess(path, kind, call.found, call.result_path(), call.error, program)
+    return _Said(opened, cwd, program, handed_back=call if flags & _MODIFYING_FLAGS else None)
 
 
 def _open_flags(name: str, argument: str) -> frozenset[str]:
@@ -519,37 +535,35 @@ def _open_flags(name: str, argument: str) -> frozenset[str]:
     return frozenset(argument.split('|'))
 
 
-def _read_probe(reading: _Reading, process: _Process, call: Call) -> None:
-    path = _path_argument(call, process, _PROBE_CALLS[call.name])
+def _said_by_probe(call: CallText, cwd: str | None, program: str | None) -> _Said:
+    path, cwd = _path_argument(call, cwd, _PROBE_CALLS[call.name])
     if path is None:
-        return
-    reading.add(GivenAccess(path, PathAccessKind.PROBE, call.found, None, call.error, process.program))
-    if call.name == 'chdir' and call.succeeded:
-        process.cwd = path
+        return _Said(None, cwd, program)
+    probed = GivenAccess(path, PathAccessKind.PROBE, call.found, None, call.error, program)
+    return _Said(probed, path if call.name == 'chdir' and call.succeeded else cwd, program)
 
 
-def _read_exec(reading: _Reading, process: _Process, call: Call) -> None:
-    path = _path_argument(call, process, _EXEC_CALLS[call.name])
+def _said_by_exec(call: CallText, cwd: str | None, program: str | None) -> _Said:
+    path, cwd = _path_argument(call, cwd, _EXEC_CALLS[call.name])
     if path is None:
-        return
+        return _Said(None, cwd, program)
     kind = PathAccessKind.READ if call.succeeded else PathAccessKind.PROBE
-    reading.add(GivenAccess(path, kind, call.found, None, call.error, process.program))
-    if call.succeeded:
-        process.program = posixpath.normpath(path)
+    executed = GivenAccess(path, kind, call.found, None, call.error, program)
+    return _Said(executed, cwd, posixpath.normpath(path) if call.succeeded else program)
 
 
 def path_argument(traced: TracedCall, descriptor: int | None, path: int) -> str | None:
     """The absolute path, as given, that argument *path* of a handed-back call names, anchored at
     its directory-descriptor argument *descriptor*, or with None at its pid's working directory;
     None for an empty path. Raises ValueError for an argument this reader will not guess at."""
-    return _given_argument(traced.call, _Process(traced.cwd, traced.program), descriptor, path)
+    return _given_argument(traced.call, traced.cwd, descriptor, path)[0]
 
 
 def socket_path_argument(traced: TracedCall, index: int) -> str | None:
     """The absolute path, as given, that the socket address argument *index* of a handed-back
     call names, anchored at its pid's working directory; None for an address of another family,
     or an abstract or unnamed unix socket."""
-    return _unix_path(traced.call.args[index], _Process(traced.cwd, traced.program))
+    return _unix_path(traced.call.args[index], traced.cwd)
 
 
 def descriptor_argument(traced: TracedCall, index: int) -> str:
@@ -558,34 +572,34 @@ def descriptor_argument(traced: TracedCall, index: int) -> str:
     return _descriptor_path(traced.call.args[index])
 
 
-def _path_argument(call: Call, process: _Process, descriptor: int | None) -> str | None:
-    return _given_argument(call, process, descriptor, 0 if descriptor is None else descriptor + 1)
+def _path_argument(call: CallText, cwd: str | None, descriptor: int | None) -> tuple[str | None, str | None]:
+    return _given_argument(call, cwd, descriptor, 0 if descriptor is None else descriptor + 1)
 
 
-def _given_argument(call: Call, process: _Process, descriptor: int | None, index: int) -> str | None:
+def _given_argument(
+    call: CallText, cwd: str | None, descriptor: int | None, index: int,
+) -> tuple[str | None, str | None]:
     """The absolute path a call's argument *index* names, as given, anchored at its directory
-    descriptor or the pid's working directory; None for an empty path (a call on the descriptor
-    itself). An AT_FDCWD decoration also tells the pid's working directory."""
+    descriptor or the pid's working directory *cwd*, None for an empty path (a call on the descriptor
+    itself); and the pid's working directory, which an AT_FDCWD decoration also tells."""
     path = _decoded_string(call.args[index])
-    base = process.cwd
+    base = cwd
     if descriptor is not None:
-        base = _descriptor_base(call.args[descriptor], process)
-    if not path:
-        return None
-    return _joined_path(path, base)
+        base = _descriptor_base(call.args[descriptor], cwd)
+        if call.args[descriptor].startswith(_AT_FDCWD):
+            cwd = base
+    return _joined_path(path, base) if path else None, cwd
 
 
-def _descriptor_base(argument: str, process: _Process) -> str | None:
+def _descriptor_base(argument: str, cwd: str | None) -> str | None:
+    """The directory a descriptor argument names; for an undecorated AT_FDCWD, *cwd*."""
     matched = _DESCRIPTOR.fullmatch(argument)
     if matched is None:
         raise _Unreadable(f'not a directory descriptor: {argument!r}')
     decoration = matched.group(2)
     if decoration is None:
-        return process.cwd if matched.group(1) == 'AT_FDCWD' else None
-    base = _unescaped(decoration)
-    if matched.group(1) == 'AT_FDCWD':
-        process.cwd = base
-    return base
+        return cwd if matched.group(1) == _AT_FDCWD else None
+    return _unescaped(decoration)
 
 
 def _descriptor_path(argument: str) -> str:
@@ -615,6 +629,8 @@ def _decoded_string(token: str) -> str:
 
 
 def _unescaped(text: str) -> str:
+    if '\\' not in text:
+        return text
     raw = bytearray()
     position = 0
     for escape in _ESCAPE.finditer(text):
@@ -639,13 +655,13 @@ def _escaped_byte(escape: str) -> int:
     return _SIMPLE_ESCAPES[escape]
 
 
-def _connected(address: str, process: _Process) -> Connection | GivenSocket:
+def _connected(address: str, cwd: str | None) -> Connection | GivenSocket:
     family = _FAMILY.search(address)
     match None if family is None else family.group(1):
         case 'AF_INET' | 'AF_INET6':
             return Connection(_inet_host(address), _inet_port(address))
         case 'AF_UNIX':
-            return _unix_socket(address, process)
+            return _unix_socket(address, cwd)
         case other:
             raise _Unreadable(f'address family {other} is neither internet nor unix')
 
@@ -668,28 +684,27 @@ def _inet_port(address: str) -> int:
     return int(port.group(1))
 
 
-def _unix_socket(address: str, process: _Process) -> GivenSocket:
+def _unix_socket(address: str, cwd: str | None) -> GivenSocket:
     path = _UNIX_PATH.search(address)
     if path is None or path.group(1) == '@':
         return GivenSocket(None)
     name = _decoded_string(path.group(2))
-    return GivenSocket(_joined_path(name, process.cwd) if name else None)
+    return GivenSocket(_joined_path(name, cwd) if name else None)
 
 
-def _unix_path(address: str, process: _Process) -> str | None:
+def _unix_path(address: str, cwd: str | None) -> str | None:
     family = _FAMILY.search(address)
     if family is None or family.group(1) != 'AF_UNIX':
         return None
-    return _unix_socket(address, process).given
+    return _unix_socket(address, cwd).given
 
 
-def _bound_port(address: str) -> frozenset[int]:
-    """The inet port a bind names; port 0 asks the kernel for one strace does not show."""
+def _bound_port(address: str) -> int | None:
+    """The inet port a bind names, if any; port 0 asks the kernel for one strace does not show."""
     family = _FAMILY.search(address)
     if family is None or family.group(1) not in ('AF_INET', 'AF_INET6'):
-        return frozenset()
-    port = _inet_port(address)
-    return frozenset({port}) if port else frozenset()
+        return None
+    return _inet_port(address) or None
 
 
 @dataclass(frozen=True)

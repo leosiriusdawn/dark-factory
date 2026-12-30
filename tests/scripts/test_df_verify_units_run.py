@@ -29,7 +29,7 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 import pytest
-from orchestrator.verify_cache.units import client_setup, collector, decide, journal
+from orchestrator.verify_cache.units import client_setup, collector, decide, journal, parts
 from orchestrator.verify_cache.units import documents as docs
 from orchestrator.verify_cache.units import store as store_module
 
@@ -393,8 +393,8 @@ def test_outputs_are_captured_as_placeholders_and_writing_them_is_not_writing_ou
 
     assert ran.returncode == 0, ran.stderr
     unit = _collected(session)['scripts/outputs.sh']
-    assert unit.outputs == (docs.RecordedOutput(collector.output_placeholder(1), b'one\n'),
-                            docs.RecordedOutput(collector.output_placeholder(2), b'two\n'))
+    assert unit.outputs == (parts.RecordedOutput(collector.output_placeholder(1), b'one\n'),
+                            parts.RecordedOutput(collector.output_placeholder(2), b'two\n'))
     assert unit.command is not None
     assert unit.command.argv[-2:] == (collector.output_placeholder(1), collector.output_placeholder(2))
     assert unit.writes == () and R.WROTE_OUTSIDE not in unit.reasons, unit
@@ -451,7 +451,7 @@ def test_row_23_bytecode_read_is_observed_and_bytecode_written_is_a_write(scene:
 
     assert (plain.returncode, isolated.returncode) == (0, 0), (plain.stderr, isolated.stderr)
     units = _collected(session)
-    assert any(item.kind is docs.ObservationKind.BYTECODE and item.path.startswith('__pycache__/mod.')
+    assert any(item.kind is parts.ObservationKind.BYTECODE and item.path.startswith('__pycache__/mod.')
                for item in units['scripts/plain.py'].observations), units['scripts/plain.py'].observations
     assert not [write for write in units['scripts/plain.py'].writes if write.path.startswith('__pycache__')]
     assert any(write.path.startswith('__pycache__/mod.') for write in units['scripts/isolated.py'].writes), (
@@ -463,7 +463,7 @@ def test_row_23_bytecode_read_is_observed_and_bytecode_written_is_a_write(scene:
 CHECKOUT = collector.CHECKOUT_PLACEHOLDER
 
 
-def _command(session: Mapping[str, str], unit: str) -> docs.TestUnitCommand:
+def _command(session: Mapping[str, str], unit: str) -> parts.TestUnitCommand:
     command = _collected(session)[unit].command
     assert command is not None, unit
     return command
@@ -560,7 +560,7 @@ def _recording(unit: collector.CollectedUnit) -> docs.RecordedRun:
     assert unit.command is not None, unit
     return docs.RecordedRun(
         test_unit=unit.test_unit, unit_class=unit.unit_class, code=(), command=unit.command,
-        launch=docs.RecordedLaunch(unit.command.start, files={}, facts={}), observations=unit.observations,
+        launch=parts.RecordedLaunch(unit.command.start, files={}, facts={}), observations=unit.observations,
         outputs=unit.outputs, cpu_seconds=unit.cpu_seconds, wall_seconds=unit.wall_seconds, ran_at=unit.started_at,
     )
 
@@ -586,6 +586,12 @@ def _decided(replayable: Replayable, decision: docs.TestUnitDecision) -> decide.
 
 def _session_dir(session: Mapping[str, str]) -> Path:
     return Path(session[df_verify_units.SESSION_VARIABLE])
+
+
+def _decision(session: Mapping[str, str], unit: str) -> decide.Decided:
+    directory = _session_dir(session)
+    recordings = docs.load_session((directory / journal.SESSION_FILE).read_bytes()).recordings
+    return decide.read_decision(directory, unit, docs.load_recordings(Path(recordings).read_bytes()).cited_run)
 
 
 def _replayed(session: Mapping[str, str], unit: str) -> list[journal.Replayed]:
@@ -700,7 +706,7 @@ class TestADecisionAtRun:
         replayed = scene.call(replayable.arguments(), session)
 
         assert replayed.returncode == 0, replayed.stderr
-        assert decide.read_decision(_session_dir(session), replayable.unit).decision is docs.TestUnitDecision.REPLAY
+        assert _decision(session, replayable.unit).decision is docs.TestUnitDecision.REPLAY
         assert not _started(replayable)
         assert replayable.output.read_bytes() == b'recorded\n'
         assert len(_replayed(session, replayable.unit)) == 1
@@ -714,7 +720,7 @@ class TestADecisionAtRun:
 
         assert ran.returncode == 0, ran.stderr
         assert _started(replayable)
-        decided = decide.read_decision(_session_dir(session), replayable.unit)
+        decided = _decision(session, replayable.unit)
         assert decided.decision is docs.TestUnitDecision.WOULD_REPLAY
         [entered] = _entries(session, replayable.unit)
         assert entered.command_matched is True
@@ -730,7 +736,7 @@ class TestADecisionAtRun:
 
         assert ran.returncode == 0, ran.stderr
         assert _started(replayable)
-        decided = decide.read_decision(_session_dir(session), replayable.unit)
+        decided = _decision(session, replayable.unit)
         assert (decided.decision, decided.reason) == (docs.TestUnitDecision.RUN, docs.DecisionReason.FAULT)
 
     def test_a_decide_call_that_fails_journals_a_fault_and_the_unit_still_runs(
@@ -864,7 +870,7 @@ def test_an_infra_unit_in_a_retry_session_is_reported_run_for_retry(scene: Scene
 
     assert _entered(session, READS).untraced_reason is journal.UntracedReason.RETRY
     with pytest.raises(OSError):
-        decide.read_decision(_session_dir(session), READS)
+        _decision(session, READS)
     unit = _unit_report(session, READS)
     assert (unit.decision, unit.reason) == (docs.TestUnitDecision.RUN, docs.DecisionReason.RETRY), unit
     line = _unit_block(closed.stdout, READS)[0]

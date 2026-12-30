@@ -11,6 +11,7 @@ asked, and writes its answer as canonical JSON, so two answers are compared by e
 answer is ever parsed back. Leaf C2 re-asks a recorded observation through this same
 :meth:`Asker.ask` before it replays, with the :class:`CheckoutRoots` of the checkout it replays in:
 no answer names the checkout's own location, so the same content answers alike in every checkout.
+Everyone asks through a :class:`Moment`, which asks each question once and shares its answer.
 Each answer comes with the newest change time of every inode it was read from: the final one and
 each symlink met on the way, so a caller can tell whether anything changed after a unit started.
 Every read is made between two lstats of what it reads, and an answer whose stats disagree has no
@@ -24,13 +25,12 @@ from __future__ import annotations
 import errno
 import hashlib
 import importlib.util
-import json
 import os
 import posixpath
 import stat
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
-from enum import StrEnum
+from enum import Enum, StrEnum, auto
 from pathlib import Path, PurePosixPath
 from typing import Any, BinaryIO, Final, Generic, Protocol, TypeAlias, TypeVar
 
@@ -43,18 +43,16 @@ from df_access_classes import (
     Row,
     TrackedTree,
     TreeEntry,
-    UnixSocket,
     classify,
+    enclosing_names,
 )
 from df_child_trace import GivenAccess, GivenConnection
 from df_child_trace_writes import UnitTrace, Write
 
 from orchestrator.verify_cache.units.content_identity import ElfError, content_identity
-from orchestrator.verify_cache.units.documents import (
-    NotRecordedReason,
-    Observation,
-    ObservationKind,
-)
+from orchestrator.verify_cache.units.documents import NotRecordedReason
+from orchestrator.verify_cache.units.fields import canonical_json
+from orchestrator.verify_cache.units.parts import Observation, ObservationKind, ObservationSet
 from orchestrator.verify_cache.wire import typed_field, wire_fields
 
 #: The answer of an ABSENT observation whose path is still absent.
@@ -113,6 +111,23 @@ class CheckoutRoots:
         return str(self.root) if stored == '.' else str(self.root / stored)
 
 
+@dataclass(frozen=True)
+class Checkout:
+    """The checkout a policy names, as observe sees it: its root, the git store it shares, what it
+    tracks and in which object format, the policy's ignore rows and the checkout's second roots."""
+
+    root: PurePosixPath
+    git_common_dir: PurePosixPath
+    tree: TrackedTree
+    object_format: str
+    ignore: tuple[str, ...]
+    second_roots: tuple[PurePosixPath, ...]
+
+    @property
+    def roots(self) -> CheckoutRoots:
+        return CheckoutRoots(self.root, self.second_roots)
+
+
 def _beneath(path: str, top: str) -> str | None:
     """*path* relative to *top* by text, '.' for *top* itself; None when it does not start there."""
     if path == top:
@@ -151,7 +166,7 @@ def answers_as_stored(observation: Observation, ask: Ask) -> bool:
 def program_answer(identity: str | None, file_type: str = _REGULAR) -> str:
     """What a PROGRAM observation stores: the content identity of what it read, and its type; a
     test program, a regular file, answers program_answer(its identity)."""
-    return _canonical({'identity': identity, 'type': file_type})
+    return canonical_json({'identity': identity, 'type': file_type})
 
 
 @dataclass(frozen=True)
@@ -236,8 +251,9 @@ class _Content:
 
 class Asker:
     """Asks the question of every stored kind, each read between two lstats of what it reads.
-    Content digests and program identities are kept for this instance's life, by the inode, change time and size a
-    settled read began at: a changed file changes its change time, so a kept digest is never stale."""
+    Content digests and program identities are kept for this instance's life, by the inode, change
+    time and size a settled read began at: a changed file changes its change time, so a kept digest
+    is never stale."""
 
     def __init__(self, *, object_format: str, reads: Reads = REAL_READS) -> None:
         self._object_format = object_format
@@ -266,6 +282,14 @@ class Asker:
             case ObservationKind.TREE:
                 return self._tree(path)
 
+    def program_identity(self, path: str) -> str:
+        """The content identity of the program at *path*, kept with what a PROGRAM question reads.
+        ElfError when it is no ELF64 program, OSError when it cannot be read."""
+        read = self._content(path, _IDENTITY, _identity_digest)
+        if read.digest is None:
+            raise ElfError(f'{path}: a {_type(read.found)}, not a regular file')
+        return read.digest
+
     def _tracked(self, path: str) -> Asked:
         """What git would store for the file: its blob id, and its mode as git records it."""
         try:
@@ -273,7 +297,7 @@ class Asker:
         except OSError as exc:
             return _error_answer(exc)
         fields = {'content': read.digest, 'type': _type(read.found), 'mode': _git_mode(read.found)}
-        return Asked(_canonical(fields), read.changed_at_ns)
+        return Asked(canonical_json(fields), read.changed_at_ns)
 
     def _file(self, path: str, roots: CheckoutRoots) -> Asked:
         """The file's content digest, type, permission bits and real path, relative to the checkout
@@ -286,7 +310,7 @@ class Asker:
             'content': read.digest, 'type': _type(read.found), 'mode': stat.S_IMODE(read.found.st_mode),
             'real': roots.stored(read.real),
         }
-        return Asked(_canonical(fields), read.changed_at_ns)
+        return Asked(canonical_json(fields), read.changed_at_ns)
 
     def _content(self, path: str, what: str, digest: _Digest) -> _Content:
         """*path* followed to its real path, and its *what* digest read there; only a regular file's
@@ -315,7 +339,7 @@ class Asker:
         except OSError as exc:
             return _error_answer(exc)
         except ElfError:
-            return Asked(_canonical({'error': _NOT_A_PROGRAM}), None)
+            return Asked(canonical_json({'error': _NOT_A_PROGRAM}), None)
         return Asked(program_answer(read.digest, _type(read.found)), read.changed_at_ns)
 
     def _tree(self, path: str) -> Asked:
@@ -338,7 +362,7 @@ class Asker:
                         pending.append(entry)
         except OSError as exc:
             return _error_answer(exc)
-        return Asked(_canonical({'tree': sorted(entries)}), _newest(ctimes, settled=settled))
+        return Asked(canonical_json({'tree': sorted(entries)}), _newest(ctimes, settled=settled))
 
     def _listed(self, directory: str) -> _Read[list[tuple[str, str]]]:
         return _bracketed(directory, lambda _found: self._reads.list_entries(directory))
@@ -359,7 +383,7 @@ class Asker:
             return NotAskable(NotRecordedReason.NO_BYTECODE_SOURCE, f'the source {source} of {path} is absent')
         cached = self._file(path, roots)
         compiled_from = self._file(source, roots)
-        answer = _canonical({'bytecode': cached.answer, 'source': compiled_from.answer})
+        answer = canonical_json({'bytecode': cached.answer, 'source': compiled_from.answer})
         if cached.changed_at_ns is None or compiled_from.changed_at_ns is None:
             return Asked(answer, None)
         return Asked(answer, max(cached.changed_at_ns, compiled_from.changed_at_ns))
@@ -384,7 +408,7 @@ class Asker:
                 fields['followed'] = {'type': _type(followed), 'mode': stat.S_IMODE(followed.st_mode)}
                 ctimes.extend((*walked.link_ctimes, followed.st_ctime_ns))
                 settled = settled and walked.settled
-        return Asked(_canonical(fields), _newest(ctimes, settled=settled))
+        return Asked(canonical_json(fields), _newest(ctimes, settled=settled))
 
     def _directory(self, path: str) -> Asked:
         try:
@@ -392,11 +416,11 @@ class Asker:
             listed = _bracketed(walked.real, lambda _found: self._reads.list_entries(walked.real))
         except OSError as exc:
             return _error_answer(exc)
-        entries_digest = hashlib.sha256(_canonical(listed.value).encode()).hexdigest()
+        entries_digest = hashlib.sha256(canonical_json(listed.value).encode()).hexdigest()
         changed_at_ns = _newest(
             (*walked.link_ctimes, listed.found.st_ctime_ns), settled=walked.settled and listed.settled,
         )
-        return Asked(_canonical({'entries': entries_digest}), changed_at_ns)
+        return Asked(canonical_json({'entries': entries_digest}), changed_at_ns)
 
     def _device(self, path: str) -> Asked:
         try:
@@ -405,7 +429,7 @@ class Asker:
         except OSError as exc:
             return _error_answer(exc)
         changed_at_ns = _newest((*walked.link_ctimes, found.st_ctime_ns), settled=walked.settled)
-        return Asked(_canonical({'type': _type(found)}), changed_at_ns)
+        return Asked(canonical_json({'type': _type(found)}), changed_at_ns)
 
     def _walk(self, path: str) -> _Walked:
         """*path* resolved as the kernel resolves it: each component lstat'ed, each symlink replaced
@@ -444,30 +468,21 @@ class Asker:
         return _bracketed(path, lambda _found: self._reads.read_link(path))
 
 
-def input_file(path: str, roots: CheckoutRoots, tree: TrackedTree, asker: Asker) -> Observation:
+def new_asker(object_format: str) -> Asker:
+    """The asker of a checkout of *object_format*, reading the real files."""
+    return Asker(object_format=object_format)
+
+
+def input_file(path: str, moment: Moment) -> Observation:
     """A file a session names rather than one a trace saw (a launch file, a build input): TRACKED
     when the checkout tracks it, FILE otherwise. *path* is absolute or relative to the root, and is
     stored as observe stores paths."""
-    stored = roots.stored(_resolved(path, roots))
-    tracked = not stored.startswith('/') and tree.entry(PurePosixPath(stored)) is TreeEntry.FILE
-    return _named_input(ObservationKind.TRACKED if tracked else ObservationKind.FILE, path, roots, asker)
+    return moment.named_input(path, directory=False)
 
 
-def input_tree(path: str, roots: CheckoutRoots, asker: Asker) -> Observation:
+def input_tree(path: str, moment: Moment) -> Observation:
     """A directory a session names as a build input, as TREE: every entry beneath it."""
-    return _named_input(ObservationKind.TREE, path, roots, asker)
-
-
-def _resolved(path: str, roots: CheckoutRoots) -> str:
-    return posixpath.normpath(roots.asked(path))
-
-
-def _named_input(kind: ObservationKind, path: str, roots: CheckoutRoots, asker: Asker) -> Observation:
-    absolute = _resolved(path, roots)
-    asked = asker.ask(kind, roots.onto_root(absolute), roots)
-    if isinstance(asked, NotAskable):
-        raise ValueError(f'{kind} of {path!r} has no answer to store: {asked.detail}')
-    return Observation(kind, roots.stored(absolute), asked.answer)
+    return moment.named_input(path, directory=True)
 
 
 def _digest_key(found: os.stat_result, what: str) -> tuple[int, int, int, int, str]:
@@ -518,15 +533,11 @@ def _git_mode(found: os.stat_result) -> str | None:
 
 
 def _error_answer(exc: OSError) -> Asked:
-    return Asked(_canonical({'error': _error_name(exc)}), None)
+    return Asked(canonical_json({'error': _error_name(exc)}), None)
 
 
 def _error_name(exc: OSError) -> str:
     return errno.errorcode.get(exc.errno or 0, f'errno {exc.errno}')
-
-
-def _canonical(value: object) -> str:
-    return json.dumps(value, sort_keys=True, separators=(',', ':'), ensure_ascii=False)
 
 
 # --- the observation table -------------------------------------------------------------------------
@@ -536,6 +547,9 @@ def _canonical(value: object) -> str:
 DEFAULT_IGNORED: Final = tuple(
     PurePosixPath(entry) for entry in ('/proc/self', '/proc/thread-self', '/sys/fs/cgroup', '/dev/null')
 )
+#: The temps a Moment's layout names, already ignored: a unit's own is asked about before the layout.
+_NO_TEMP: Final = PurePosixPath('/dev/null')
+_NO_PROCESS_TREE: Final = ProcessTree(frozenset(), None)
 _PROC = 'proc'
 _UNNAMED_SOCKET = 'an abstract or unnamed unix socket'
 _NO_SOCKET_ERRORS = frozenset({'ENOENT', 'ENOTDIR'})
@@ -586,50 +600,16 @@ class UnitWrite:
 
 @dataclass(frozen=True)
 class UnitContext:
-    """Where one unit ran: the checkout and the git store it shares, what the checkout tracks, the
-    unit's own temporary directory, the instant it started (CLOCK_REALTIME_COARSE, ns), the paths
-    its --output options name, the policy's ignore rows (a relative row is anchored at the root),
-    the checkout's second roots, and the programs the session's passes built (absolute)."""
+    """What is one unit's own: its temporary directory, the instant it started
+    (CLOCK_REALTIME_COARSE, ns), and the paths its --output options name."""
 
-    root: PurePosixPath
-    git_common_dir: PurePosixPath
-    tree: TrackedTree
     unit_temp: PurePosixPath
     started_ns: int
     outputs: frozenset[PurePosixPath]
-    ignore: tuple[str, ...]
-    second_roots: tuple[PurePosixPath, ...]
-    programs: frozenset[PurePosixPath] = frozenset()
 
-    @property
-    def roots(self) -> CheckoutRoots:
-        return CheckoutRoots(self.root, self.second_roots)
-
-
-@dataclass(frozen=True)
-class ObservedUnit:
-    """What one unit's trace comes to: each observation once, in a stable order; its writes outside
-    its temporary directory; what made it live; and every reason it cannot be recorded."""
-
-    observations: tuple[Observation, ...]
-    writes: tuple[UnitWrite, ...]
-    live: tuple[Live, ...]
-    reasons: frozenset[NotRecordedReason]
-
-
-def observe(trace: UnitTrace, context: UnitContext, asker: Asker) -> ObservedUnit:
-    """The observation table of one finished unit. Each access is classified by
-    df_access_classes.classify, the one table of path kinds, on its path resolved for certain, and
-    stored under the path the program gave, relative to the checkout when it lies there. Every
-    answer is asked now, and counts only if nothing it was read from changed since the unit started."""
-    observing = _Observing(trace, context, asker)
-    for access in trace.accesses:
-        observing.access(access)
-    for connection in trace.connections:
-        observing.connection(connection)
-    for write in trace.writes:
-        observing.write(write)
-    return observing.observed(unreadable=bool(trace.unparsed))
+    def owns(self, plain: PurePosixPath) -> bool:
+        """Whether *plain* is the unit's temporary directory or lies beneath it."""
+        return _beneath(str(plain), str(self.unit_temp)) is not None
 
 
 @dataclass(frozen=True)
@@ -642,44 +622,220 @@ class _Placed:
     plain: PurePosixPath
 
 
+class _Unstored(Enum):
+    """What an access comes to when nothing of it is stored."""
+
+    NOTHING = auto()
+    UNRESOLVED = auto()
+    """Where it went is not certain, which leaves its unit unresolved."""
+
+
+@dataclass(frozen=True)
+class _InGitStore:
+    stored: str
+
+
+@dataclass(frozen=True)
+class _ProcEntry:
+    """The /proc entry of *pid*: nothing to store for a unit whose tree holds it, live for any other."""
+
+    pid: int
+    stored: str
+
+
+@dataclass(frozen=True)
+class _Wanted:
+    """A question to ask, and the path its answer is stored under."""
+
+    kind: ObservationKind
+    stored: str
+    asked: str
+
+
+_Sorted: TypeAlias = _Unstored | _InGitStore | _ProcEntry | _Wanted
+
+
+class Moment:
+    """One checkout at one moment. Every question asked at it is asked once, and its answer serves
+    everyone who asks: an answer asked after a unit has ended is an answer for that unit, so a Moment
+    serves only units that were final before it began. What is a unit's own stays out of it: its
+    start, against which it compares each answer's change time, its pids, and its temporary directory.
+    *programs*, those the session's passes built (absolute), are observed as test programs."""
+
+    def __init__(self, checkout: Checkout, asker: Asker, programs: frozenset[PurePosixPath] = frozenset()) -> None:
+        self.checkout = checkout
+        self._roots = checkout.roots
+        self._asker = asker
+        self._programs = frozenset(PurePosixPath(self._roots.onto_root(str(path))) for path in programs)
+        self._layout = Layout(checkout.root, checkout.git_common_dir, checkout.tree, (), _NO_TEMP, _NO_TEMP)
+        self._ignored = frozenset(str(checkout.root / row) for row in (*DEFAULT_IGNORED, *checkout.ignore))
+        self._answers: dict[tuple[ObservationKind, str], Asked | NotAskable] = {}
+        self._inputs: dict[tuple[str, bool], Observation] = {}
+        self._modes: dict[str, int | None] = {}
+        self._sorted: dict[GivenAccess, tuple[PurePosixPath, _Sorted]] = {}
+
+    def ask(self, kind: ObservationKind, path: str) -> Asked | NotAskable:
+        """The answer *kind*'s question about the absolute *path* got at this moment."""
+        question = (kind, path)
+        answer = self._answers.get(question)
+        if answer is None:
+            answer = self._answers[question] = self._asker.ask(kind, path, self._roots)
+        return answer
+
+    def ask_stored(self, kind: ObservationKind, stored: str) -> Asked | NotAskable:
+        """As ask, for a path as an observation stores it: an Ask."""
+        return self.ask(kind, self._roots.asked(stored))
+
+    def named_input(self, path: str, *, directory: bool) -> Observation:
+        """What input_file and input_tree observe at *path*; ValueError when its question has no answer."""
+        named = (path, directory)
+        known = self._inputs.get(named)
+        if known is None:
+            known = self._inputs[named] = self._named_input(path, directory=directory)
+        return known
+
+    def _named_input(self, path: str, *, directory: bool) -> Observation:
+        absolute = posixpath.normpath(self._roots.asked(path))
+        stored = self._roots.stored(absolute)
+        kind = ObservationKind.TREE if directory else self._file_kind(stored)
+        asked = self.ask(kind, self._roots.onto_root(absolute))
+        if isinstance(asked, NotAskable):
+            raise ValueError(f'{kind} of {path!r} has no answer to store: {asked.detail}')
+        return Observation(kind, stored, asked.answer)
+
+    def _file_kind(self, stored: str) -> ObservationKind:
+        tracked = not stored.startswith('/') and self.checkout.tree.entry(PurePosixPath(stored)) is TreeEntry.FILE
+        return ObservationKind.TRACKED if tracked else ObservationKind.FILE
+
+    def sort(self, access: GivenAccess, unit: UnitContext) -> _Sorted:
+        """What *access*, made by *unit*, comes to, worked out once for every unit that made it. Two
+        results are the unit's own and never kept: a path in its temporary directory, and one whose
+        resolution rests on when it started."""
+        known = self._sorted.get(access)
+        if known is not None:
+            plain, result = known
+            return _Unstored.NOTHING if unit.owns(plain) else result
+        placed = self.place(access.given, access.resolved, unit)
+        if placed is None:
+            return _Unstored.UNRESOLVED
+        if unit.owns(placed.plain):
+            return _Unstored.NOTHING
+        result = self._sort(access, placed)
+        if access.resolved is not None or '..' not in access.given.split('/'):
+            self._sorted[access] = placed.plain, result
+        return result
+
+    def _sort(self, access: GivenAccess, placed: _Placed) -> _Sorted:
+        aside = self.set_aside(placed)
+        if aside is not None:
+            return aside
+        row = classify(PathAccess(placed.plain, access.kind, access.found), self._layout, _NO_PROCESS_TREE)
+        if row is Row.GIT_STORE:
+            return _InGitStore(placed.stored)
+        if access.found and access.kind is PathAccessKind.READ and placed.plain in self._programs:
+            return _Wanted(ObservationKind.PROGRAM, placed.stored, placed.asked)
+        return _Wanted(self._access_kind(access, row, placed.asked), placed.stored, placed.asked)
+
+    def place(self, given: str, resolved: str | None, unit: UnitContext) -> _Placed | None:
+        """*given* placed, resolved by the kernel's own path for it, or else over directories that
+        were real when *unit* started; None when neither is certain."""
+        certain = resolved if resolved is not None else _certain_path(given, unit.started_ns)
+        if certain is None:
+            return None
+        return _Placed(
+            self._roots.stored(given), self._roots.onto_root(given), PurePosixPath(self._roots.onto_root(certain)),
+        )
+
+    def set_aside(self, placed: _Placed) -> _Unstored | _ProcEntry | None:
+        """NOTHING for an ignored path, and a process's /proc entry; None for any other path."""
+        if not self._ignored.isdisjoint(enclosing_names(str(placed.plain))):
+            return _Unstored.NOTHING
+        pid = _proc_pid(placed.plain)
+        return None if pid is None else _ProcEntry(pid, placed.stored)
+
+    def is_own_port(self, peer: Connection, bound_ports: frozenset[int]) -> bool:
+        """Whether *peer* is a loopback port of a process tree that bound *bound_ports*."""
+        return classify(peer, self._layout, ProcessTree(bound_ports, None)) is Row.OWN_LOOPBACK_PORT
+
+    def is_special(self, path: str) -> bool:
+        """Whether *path* is a device, pipe, socket or terminal; a path that is not there is not."""
+        mode = self._mode(path)
+        return mode is not None and not (stat.S_ISREG(mode) or stat.S_ISDIR(mode))
+
+    def _access_kind(self, access: GivenAccess, row: Row, path: str) -> ObservationKind:
+        """The stored kind of one access that is neither set aside nor live."""
+        if not access.found:
+            return ObservationKind.ABSENT
+        if access.kind is PathAccessKind.LISTING:
+            return ObservationKind.DIRECTORY
+        if access.kind is PathAccessKind.PROBE or access.error is not None:
+            return ObservationKind.ASKED
+        if path.endswith(_BYTECODE_SUFFIX):
+            return ObservationKind.BYTECODE
+        if self.is_special(path):
+            return ObservationKind.DEVICE
+        mode = self._mode(path)
+        if mode is not None and stat.S_ISDIR(mode):
+            return ObservationKind.ASKED
+        return ObservationKind.TRACKED if row is Row.TRACKED_FILE else ObservationKind.FILE
+
+    def _mode(self, path: str) -> int | None:
+        """What *path* leads to, as st_mode; None when it leads nowhere."""
+        if path not in self._modes:
+            try:
+                self._modes[path] = os.stat(path).st_mode
+            except OSError:
+                self._modes[path] = None
+        return self._modes[path]
+
+
+@dataclass(frozen=True)
+class ObservedUnit:
+    """What one unit's trace comes to: each observation once, in a stable order; its writes outside
+    its temporary directory; what made it live; and every reason it cannot be recorded."""
+
+    observations: ObservationSet
+    writes: tuple[UnitWrite, ...]
+    live: tuple[Live, ...]
+    reasons: frozenset[NotRecordedReason]
+
+
+def observe(trace: UnitTrace, unit: UnitContext, moment: Moment) -> ObservedUnit:
+    """The observation table of one finished unit. Each access is classified by
+    df_access_classes.classify, the one table of path kinds, on its path resolved for certain, and
+    stored under the path the program gave, relative to the checkout when it lies there. Every
+    answer is the one *moment* has, and counts only if nothing it was read from changed since the
+    unit started."""
+    observing = _Observing(trace, unit, moment)
+    for access in trace.accesses:
+        observing.access(access)
+    for connection in trace.connections:
+        observing.connection(connection)
+    for write in trace.writes:
+        observing.write(write)
+    return observing.observed(unreadable=bool(trace.unparsed))
+
+
 class _Observing:
     """observe()'s running state over one trace."""
 
-    def __init__(self, trace: UnitTrace, context: UnitContext, asker: Asker) -> None:
-        self._context = context
-        self._roots = context.roots
-        self._asker = asker
+    def __init__(self, trace: UnitTrace, unit: UnitContext, moment: Moment) -> None:
+        self._unit = unit
+        self._moment = moment
         self._pids = trace.pids
-        self._layout = Layout(
-            context.root, context.git_common_dir, context.tree, (), context.unit_temp, context.unit_temp,
-        )
-        self._process_tree = ProcessTree(trace.bound_ports, None)
-        self._ignored = (*DEFAULT_IGNORED, *(context.root / row for row in context.ignore))
-        self._programs = frozenset(PurePosixPath(self._roots.onto_root(str(path))) for path in context.programs)
-        self._wanted: dict[tuple[ObservationKind, str, str], None] = {}
+        self._bound_ports = trace.bound_ports
+        self._wanted: dict[_Wanted, None] = {}
         self._writes: set[UnitWrite] = set()
         self._live: set[Live] = set()
         self._reasons: set[NotRecordedReason] = set()
 
     def access(self, access: GivenAccess) -> None:
-        placed = self._placed(access.given, access.resolved)
-        if placed is None or self._set_aside(placed):
-            return
-        row = classify(PathAccess(placed.plain, access.kind, access.found), self._layout, self._process_tree)
-        if row is Row.SCRATCH:
-            return
-        if row is Row.GIT_STORE:
-            self._live.add(Live(LiveCause.GIT_STORE, placed.stored))
-            return
-        if access.found and access.kind is PathAccessKind.READ and placed.plain in self._programs:
-            self._want(ObservationKind.PROGRAM, placed)
-            return
-        self._want(_access_kind(access, row, placed.asked), placed)
+        self._apply(self._moment.sort(access, self._unit))
 
     def connection(self, connection: GivenConnection) -> None:
         peer = connection.peer
         if isinstance(peer, Connection):
-            if classify(peer, self._layout, self._process_tree) is not Row.OWN_LOOPBACK_PORT:
+            if not self._moment.is_own_port(peer, self._bound_ports):
                 self._live.add(Live(LiveCause.CONNECTION, f'{peer.host} port {peer.port}'))
             return
         if peer.given is None:
@@ -689,71 +845,70 @@ class _Observing:
             self.access(GivenAccess(peer.given, PathAccessKind.PROBE, False, None, connection.error, connection.program))
             return
         placed = self._placed(peer.given, None)
-        if placed is None or self._set_aside(placed):
-            return
-        if classify(UnixSocket(placed.plain), self._layout, self._process_tree) is not Row.OWN_UNIX_SOCKET:
+        if placed is not None:
             self._live.add(Live(LiveCause.CONNECTION, placed.stored))
 
     def write(self, write: Write) -> None:
         """A write inside the unit's temporary directory or to an --output is allowed; opening a
         device, pipe or terminal for writing observes its type; any other write is outside."""
         placed = self._placed(write.path, write.resolved)
-        if placed is None or self._set_aside(placed):
+        if placed is None or placed.plain in self._unit.outputs:
             return
-        if placed.plain.is_relative_to(self._context.unit_temp) or placed.plain in self._context.outputs:
-            return
-        if write.opened and _is_special(placed.asked):
-            self._want(ObservationKind.DEVICE, placed)
+        if write.opened and self._moment.is_special(placed.asked):
+            self._apply(_Wanted(ObservationKind.DEVICE, placed.stored, placed.asked))
             return
         self._writes.add(UnitWrite(write.call, placed.stored))
         self._reasons.add(NotRecordedReason.WROTE_OUTSIDE)
 
     def observed(self, *, unreadable: bool) -> ObservedUnit:
         stored: set[Observation] = set()
-        for kind, path, asked_at in self._wanted:
-            asked = self._asker.ask(kind, asked_at, self._roots)
+        for wanted in self._wanted:
+            asked = self._moment.ask(wanted.kind, wanted.asked)
             if isinstance(asked, NotAskable):
                 self._reasons.add(asked.reason)
                 continue
-            if not _unchanged(kind, asked, self._context.started_ns):
+            if not _unchanged(wanted.kind, asked, self._unit.started_ns):
                 self._reasons.add(NotRecordedReason.CHANGED_SINCE_START)
-            stored.add(Observation(kind, path, asked.answer))
+            stored.add(Observation(wanted.kind, wanted.stored, asked.answer))
         if self._live:
             self._reasons.add(NotRecordedReason.LIVE)
         if unreadable:
             self._reasons.add(NotRecordedReason.UNREADABLE_TRACE)
         return ObservedUnit(
-            tuple(sorted(stored, key=lambda item: (item.path, item.kind.value, item.answer))),
+            ObservationSet(sorted(stored, key=lambda item: (item.path, item.kind.value, item.answer))),
             tuple(sorted(self._writes, key=lambda item: (item.path, item.call))),
             tuple(sorted(self._live, key=lambda item: (item.cause.value, item.target))),
             frozenset(self._reasons),
         )
 
-    def _want(self, kind: ObservationKind, placed: _Placed) -> None:
-        self._wanted.setdefault((kind, placed.stored, placed.asked), None)
-
     def _placed(self, given: str, resolved: str | None) -> _Placed | None:
-        """*given* placed, resolved by the kernel's own path for it, or else over real directories;
-        None, with the unit unresolved, when neither is certain."""
-        certain = resolved if resolved is not None else _certain_path(given, self._context.started_ns)
-        if certain is None:
-            self._reasons.add(NotRecordedReason.UNRESOLVED_PATH)
+        """Where *given*, a socket's or a write's path, lies; None, with what that means for the
+        unit noted, when it is not certain, set aside, or in the unit's own temporary directory."""
+        placed = self._moment.place(given, resolved, self._unit)
+        if placed is None:
+            self._apply(_Unstored.UNRESOLVED)
             return None
-        return _Placed(
-            self._roots.stored(given), self._roots.onto_root(given), PurePosixPath(self._roots.onto_root(certain)),
-        )
+        if self._unit.owns(placed.plain):
+            return None
+        aside = self._moment.set_aside(placed)
+        if aside is not None:
+            self._apply(aside)
+            return None
+        return placed
 
-    def _set_aside(self, placed: _Placed) -> bool:
-        """Whether nothing is stored for a path: it is ignored, or it is another process's /proc
-        entry, which makes the unit live."""
-        if any(placed.plain.is_relative_to(ignored) for ignored in self._ignored):
-            return True
-        pid = _proc_pid(placed.plain)
-        if pid is None:
-            return False
-        if pid not in self._pids:
-            self._live.add(Live(LiveCause.OTHER_PROCESS, placed.stored))
-        return True
+    def _apply(self, result: _Sorted) -> None:
+        match result:
+            case _Wanted():
+                self._wanted[result] = None
+            case _InGitStore(stored):
+                self._live.add(Live(LiveCause.GIT_STORE, stored))
+            case _ProcEntry(pid, stored):
+                if pid not in self._pids:
+                    self._live.add(Live(LiveCause.OTHER_PROCESS, stored))
+            case _Unstored.UNRESOLVED:
+                self._reasons.add(NotRecordedReason.UNRESOLVED_PATH)
+            case _Unstored.NOTHING:
+                pass
 
 
 def _certain_path(given: str, started_ns: int) -> str | None:
@@ -787,36 +942,6 @@ def _proc_pid(path: PurePosixPath) -> int | None:
     if len(parts) < 3 or parts[1] != _PROC or not (parts[2].isascii() and parts[2].isdigit()):
         return None
     return int(parts[2])
-
-
-def _access_kind(access: GivenAccess, row: Row, path: str) -> ObservationKind:
-    """The stored kind of one access that is neither set aside nor live."""
-    if not access.found:
-        return ObservationKind.ABSENT
-    if access.kind is PathAccessKind.LISTING:
-        return ObservationKind.DIRECTORY
-    if access.kind is PathAccessKind.PROBE or access.error is not None:
-        return ObservationKind.ASKED
-    if path.endswith(_BYTECODE_SUFFIX):
-        return ObservationKind.BYTECODE
-    try:
-        mode = os.stat(path).st_mode
-    except OSError:
-        mode = stat.S_IFREG
-    if stat.S_ISDIR(mode):
-        return ObservationKind.ASKED
-    if not stat.S_ISREG(mode):
-        return ObservationKind.DEVICE
-    return ObservationKind.TRACKED if row is Row.TRACKED_FILE else ObservationKind.FILE
-
-
-def _is_special(path: str) -> bool:
-    """Whether *path* is a device, pipe, socket or terminal now; a path that is not there is not."""
-    try:
-        mode = os.stat(path).st_mode
-    except OSError:
-        return False
-    return not (stat.S_ISREG(mode) or stat.S_ISDIR(mode))
 
 
 def _unchanged(kind: ObservationKind, asked: Asked, started_ns: int) -> bool:

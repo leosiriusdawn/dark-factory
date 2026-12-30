@@ -484,7 +484,8 @@ def _print_units(report: SessionReport, collected: Sequence[collector.CollectedU
 
 
 def _unit_line(unit: TestUnitReport, first: collector.CollectedUnit | None, *, recorded: bool) -> str:
-    """*unit*'s decision and reason, its ending, its CPU and the tracer's, and for a unit that ran
+    """*unit*'s decision and reason, its ending, its CPU and the tracer's, the variables that differed
+    from its recording's, what of its recording no longer answered, and for a unit that ran
     whether it was recorded: the collector's reasons against it, or "at close" when only the
     report's checks refused it (report.json's not_recorded counts them)."""
     how = unit.ended.value
@@ -496,6 +497,8 @@ def _unit_line(unit: TestUnitReport, first: collector.CollectedUnit | None, *, r
             f'tracer cpu {_seconds(unit.tracer_cpu_seconds)}')
     if unit.differed:
         line += ', differed ' + ' '.join(unit.differed)
+    if unit.unheld is not None:
+        line += f', no longer answers: {unit.unheld.kind.value} {unit.unheld.path}'
     if unit.ended is TestUnitEnding.REPLAYED:
         return line
     if recorded:

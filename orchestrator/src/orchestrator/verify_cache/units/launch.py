@@ -13,15 +13,9 @@ from collections.abc import Mapping
 from types import MappingProxyType
 from typing import Final
 
-from orchestrator.verify_cache.units.collector import Checkout
-from orchestrator.verify_cache.units.documents import (
-    SESSION_VARIABLE_PREFIX,
-    LaunchSpec,
-    Policy,
-    ProcessStart,
-    RecordedLaunch,
-)
-from orchestrator.verify_cache.units.observations import Asker, input_file
+from orchestrator.verify_cache.units.documents import SESSION_VARIABLE_PREFIX, LaunchSpec, Policy
+from orchestrator.verify_cache.units.observations import Moment, input_file
+from orchestrator.verify_cache.units.parts import ProcessStart, RecordedLaunch
 
 #: Linux's RLIMIT_LOCKS, which Python's resource module does not name.
 _RLIMIT_LOCKS: Final = 10
@@ -50,9 +44,9 @@ def process_start_now(policy: Policy, environ: Mapping[str, str]) -> ProcessStar
     )
 
 
-def recorded_launch(spec: LaunchSpec, checkout: Checkout, asker: Asker, start: ProcessStart) -> RecordedLaunch:
-    """The launch a recording keeps: *start*, each of *spec*'s files by its answer now, and its facts."""
-    files = (input_file(path, checkout.roots, checkout.tree, asker) for path in spec.files)
+def recorded_launch(spec: LaunchSpec, moment: Moment, start: ProcessStart) -> RecordedLaunch:
+    """The launch a recording keeps: *start*, each of *spec*'s files by its answer at *moment*, and its facts."""
+    files = (input_file(path, moment) for path in spec.files)
     return RecordedLaunch(
         start, MappingProxyType({file.path: file.answer for file in files}), MappingProxyType(dict(spec.facts)),
     )

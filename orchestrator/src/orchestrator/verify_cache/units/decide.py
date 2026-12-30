@@ -3,17 +3,26 @@
 
 decide gives a unit its decision from the session and the unit's recordings: the most recent
 RECORDINGS_PER_UNIT are tried, and the first that holds is the one held. A recording holds when its
-code is the code now and every observation, asked again, answers as it did.
+code is the code now and every observation, asked again, answers as it did; when none holds, the
+decision names what first kept the most recent one from holding.
 
-A unit's decision lives in <session>/decided/<decision_key(unit)>/, renamed into place whole, so a
-reader sees a whole decision or none:
+A unit's decision lives in <session>/decided/<decision_key(unit)>/, whose files are written in this
+order:
 
-- decision.json, the Decided, which read_decision reads;
+- decision.json, the Decided, which read_decision reads; it cites the recording it holds, which the
+  session's recordings keep;
+- for a replay or a would-be replay, ``command``: collector.render_command of the held recording's
+  command, the bytes the client compares with the command it renders;
+- for a replay, outputs/<n>: each recorded output's content;
 - for a replay or a would-be replay, ``held``: the descriptor in tagged_fields framing under
-  HELD_VERSION, naming the unit, the decision and the index of each recorded output, and
-  ``command``: collector.render_command of the held recording's command, the bytes the client
-  compares with the command it renders;
-- for a replay, outputs/<n>: each recorded output's content.
+  HELD_VERSION, naming the unit, the decision and the index of each recorded output.
+
+A pass has tens of thousands of these, so each file is created in place, with no staging directory
+and no rename. A write cut short is still safe for both that may read it. Nothing replays without
+the descriptor, which is written last and ends with the framing's end tag, and the client runs a
+unit whose descriptor is missing or lacks it. A later write of the unit, as a second open makes,
+takes a decision.json that is missing or cannot be typed for no decision, and writes every file
+again.
 
 df_verify_units_client.c is the held descriptor's one reader in C. open decides every unit of
 DECIDED_AT_OPEN; the client asks decide_at_run, through ``df_verify_units.py decide``, for a unit of
@@ -29,18 +38,20 @@ from __future__ import annotations
 import json
 import os
 import shutil
-import tempfile
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Final
-
-from shared.safe_io import atomic_write_text
+from typing import Any, Final, TypeAlias
 
 from orchestrator.verify_cache.units import journal, tagged_fields
 from orchestrator.verify_cache.units.client_setup import fnv1a_hex
-from orchestrator.verify_cache.units.collector import Checkout, output_index, render_command
+from orchestrator.verify_cache.units.collector import (
+    CHECKOUT_PLACEHOLDER,
+    output_index,
+    render_command,
+)
 from orchestrator.verify_cache.units.documents import (
+    Citation,
     CitedRun,
     ClassState,
     DecisionReason,
@@ -50,6 +61,7 @@ from orchestrator.verify_cache.units.documents import (
     SessionRecordings,
     TestUnitClass,
     TestUnitDecision,
+    Unheld,
     dump_recordings,
     load_recordings,
     load_session,
@@ -57,7 +69,14 @@ from orchestrator.verify_cache.units.documents import (
     require_test_unit,
     rust_unit_program,
 )
-from orchestrator.verify_cache.units.observations import Ask, Asker, answers_as_stored
+from orchestrator.verify_cache.units.observations import (
+    Ask,
+    Asker,
+    Checkout,
+    Moment,
+    answers_as_stored,
+)
+from orchestrator.verify_cache.units.parts import Observation, ObservationKind, ObservationSet
 from orchestrator.verify_cache.units.store import RECORDINGS_PER_UNIT
 from orchestrator.verify_cache.wire import typed_field, wire_fields
 
@@ -66,20 +85,31 @@ HELD_VERSION: Final = b'df-verify-units-held/1\n'
 DECIDED_AT_OPEN: Final = TestUnitClass.RUST
 _UNIT, _DECISION, _OUTPUT = 'unit', 'decision', 'output'
 _HOLDING: Final = frozenset({TestUnitDecision.REPLAY, TestUnitDecision.WOULD_REPLAY})
-_DECIDED_KEYS: Final = frozenset({'test_unit', 'class', 'decision', 'reason', 'held'})
+_DECIDED_KEYS: Final = frozenset({'test_unit', 'class', 'decision', 'reason', 'held', 'unheld'})
+#: Finds a run of the session's recordings by the id of its recording (SessionRecordings.cited_run).
+FindRun: TypeAlias = Callable[[int], CitedRun | None]
 #: Beside a recordings file, the directory of its slices, one per decision key.
 SLICES_SUFFIX: Final = '.units'
 
 
 @dataclass(frozen=True)
+class NotHeld:
+    """A recording does not hold, for *first*; None when no observation shows what kept it from it."""
+
+    first: Unheld | None
+
+
+@dataclass(frozen=True)
 class Decided:
-    """What was decided for one unit and why, and the recording held for a replay or would-be replay."""
+    """What was decided for one unit and why, the recording held for a replay or would-be replay,
+    and, when none held, what first kept the most recent one from holding, as far as it shows."""
 
     test_unit: str
     unit_class: TestUnitClass
     decision: TestUnitDecision
     reason: DecisionReason
     held: CitedRun | None
+    unheld: Unheld | None = None
 
     def __post_init__(self) -> None:
         require_test_unit(self.unit_class, self.test_unit, 'decided.test_unit')
@@ -89,45 +119,62 @@ class Decided:
                 f'unit {self.test_unit!r}: decision {self.decision} with reason {self.reason}; a replay or '
                 'would-be replay alone is held, and holds a recording',
             )
+        if self.unheld is not None and self.reason is not DecisionReason.NOT_HELD:
+            raise ValueError(f'unit {self.test_unit!r}: reason {self.reason} with {self.unheld}; only a unit none '
+                             'of whose recordings held names what kept one from holding')
 
     def to_wire(self) -> dict[str, Any]:
         return {
             'test_unit': self.test_unit, 'class': self.unit_class.value, 'decision': self.decision.value,
-            'reason': self.reason.value, 'held': None if self.held is None else self.held.to_wire(),
+            'reason': self.reason.value, 'held': None if self.held is None else self.held.cites.to_wire(),
+            'unheld': None if self.unheld is None else self.unheld.to_wire(),
         }
 
     @classmethod
-    def from_wire(cls, raw: object, where: str = 'decided') -> Decided:
+    def from_wire(cls, raw: object, cited_run: FindRun, where: str = 'decided') -> Decided:
         fields = wire_fields(raw, _DECIDED_KEYS, where)
-        held = fields['held']
+        held, unheld = fields['held'], fields['unheld']
         return cls(
             test_unit=typed_field(fields, 'test_unit', str, where),
             unit_class=TestUnitClass(typed_field(fields, 'class', str, where)),
             decision=TestUnitDecision(typed_field(fields, 'decision', str, where)),
             reason=DecisionReason(typed_field(fields, 'reason', str, where)),
-            held=None if held is None else CitedRun.from_wire(held, f'{where}.held'),
+            held=None if held is None else _held_run(Citation.from_wire(held, f'{where}.held'), cited_run, where),
+            unheld=None if unheld is None else Unheld.from_wire(unheld, f'{where}.unheld'),
         )
+
+
+def _held_run(cites: Citation, cited_run: FindRun, where: str) -> CitedRun:
+    found = cited_run(cites.recording_id)
+    if found is None or found.cites != cites:
+        raise ValueError(f"{where} cites the recording {cites.recording_id}, which is not among the session's")
+    return found
 
 
 def decide(
     unit_class: TestUnitClass, test_unit: str, session: Session, candidates: Sequence[CitedRun],
-    holds: Callable[[CitedRun], bool],
+    why_not: Callable[[CitedRun], NotHeld | None],
 ) -> Decided:
     """*test_unit*'s decision. It runs, in this order, in a retry session, when it or its program
     is pinned, when the flake debt is unreadable, when it is in debt, with no recording, and when no
-    recording tried holds; otherwise it replays when its class is on, and would replay in log."""
+    recording tried holds; otherwise it replays when its class is on, and would replay in log.
+    *why_not* says why a recording does not hold, None when it does."""
     reason = _ran_because(unit_class, test_unit, session)
     if reason is None and not candidates:
         reason = DecisionReason.NO_RECORDING
     if reason is not None:
         return Decided(test_unit, unit_class, TestUnitDecision.RUN, reason, None)
     tried = sorted(candidates, key=lambda candidate: candidate.run.ran_at, reverse=True)[:RECORDINGS_PER_UNIT]
-    held = next((candidate for candidate in tried if holds(candidate)), None)
-    if held is None:
-        return Decided(test_unit, unit_class, TestUnitDecision.RUN, DecisionReason.NOT_HELD, None)
-    on = session.classes.get(unit_class) is ClassState.ON
-    decision = TestUnitDecision.REPLAY if on else TestUnitDecision.WOULD_REPLAY
-    return Decided(test_unit, unit_class, decision, DecisionReason.HELD, held)
+    unheld: Unheld | None = None
+    for candidate in tried:
+        kept_from_holding = why_not(candidate)
+        if kept_from_holding is None:
+            on = session.classes.get(unit_class) is ClassState.ON
+            decision = TestUnitDecision.REPLAY if on else TestUnitDecision.WOULD_REPLAY
+            return Decided(test_unit, unit_class, decision, DecisionReason.HELD, candidate)
+        if candidate is tried[0]:
+            unheld = kept_from_holding.first
+    return Decided(test_unit, unit_class, TestUnitDecision.RUN, DecisionReason.NOT_HELD, None, unheld)
 
 
 def faulted(unit_class: TestUnitClass, test_unit: str, session: Session) -> Decided:
@@ -159,16 +206,32 @@ def _ran_because(unit_class: TestUnitClass, test_unit: str, session: Session) ->
     return None
 
 
-def holds(run: RecordedRun, code: Sequence[str], ask: Ask) -> bool:
-    """Whether *run* holds: its code is *code* (a Rust unit's program identity now, () for a class
-    decided at run) and every observation asked again answers as it did."""
-    return run.code == tuple(code) and all(answers_as_stored(observation, ask) for observation in run.observations)
+class Changes:
+    """What no longer answers *ask* as it was stored, each distinct set of observations judged once,
+    since the units of one binary mostly share theirs."""
+
+    def __init__(self, ask: Ask) -> None:
+        self._ask = ask
+        self._first: dict[ObservationSet, Observation | None] = {}
+
+    def first(self, observations: ObservationSet) -> Observation | None:
+        """The first of *observations*, in their order, that no longer answers; None when each does."""
+        if observations not in self._first:
+            self._first[observations] = next(
+                (item for item in observations if not answers_as_stored(item, self._ask)), None)
+        return self._first[observations]
 
 
-def real_ask(checkout: Checkout, asker: Asker) -> Ask:
-    """Asks a stored observation again in *checkout*, at the path it is stored under."""
-    roots = checkout.roots
-    return lambda kind, stored: asker.ask(kind, roots.asked(stored), roots)
+def why_not_held(
+    run: RecordedRun, code: Sequence[str], first_change: Callable[[ObservationSet], Observation | None],
+) -> NotHeld | None:
+    """None when *run* holds: its code is *code* (a Rust unit's program identity now, () for a class
+    decided at run) and *first_change* finds none among its observations. Otherwise what did not: for
+    other code the program the run's command names, else that observation."""
+    if run.code != tuple(code):
+        return NotHeld(Unheld(ObservationKind.PROGRAM, run.command.argv[0].removeprefix(f'{CHECKOUT_PLACEHOLDER}/')))
+    changed = first_change(run.observations)
+    return None if changed is None else NotHeld(Unheld(changed.kind, changed.path))
 
 
 def decision_key(test_unit: str) -> str:
@@ -177,31 +240,41 @@ def decision_key(test_unit: str) -> str:
 
 
 def write_decision(session_dir: Path, decided: Decided) -> None:
-    """Writes *decided*'s directory whole. A unit already decided keeps its first decision; another
-    unit already holding the key is refused with ValueError naming both."""
-    decided_dir = session_dir / journal.DECIDED_DIR
-    decided_dir.mkdir(parents=True, exist_ok=True)
-    target = decided_dir / decision_key(decided.test_unit)
-    if target.exists():
-        _require_own(target, decided)
-        return
-    staging = Path(tempfile.mkdtemp(prefix=f'.{target.name}.', dir=decided_dir))
+    """Writes *decided*'s directory. A unit already decided keeps its first decision, and one whose
+    write was cut short is written again; another unit already holding the key is refused with
+    ValueError naming both."""
+    target = session_dir / journal.DECIDED_DIR / decision_key(decided.test_unit)
     try:
-        _write_files(staging, decided)
-        os.rename(staging, target)
-    except OSError:
-        shutil.rmtree(staging, ignore_errors=True)
-        if not target.exists():
-            raise
-        _require_own(target, decided)
+        target.mkdir(parents=True)
+    except FileExistsError:
+        holder = _unit_decided_in(target)
+        if holder == decided.test_unit:
+            return
+        if holder is not None:
+            raise ValueError(
+                f'the decision key {target.name} of {decided.test_unit!r} is already that of {holder!r}') from None
+    _write_files(target, decided)
 
 
-def read_decision(session_dir: Path, test_unit: str) -> Decided:
-    """*test_unit*'s decision as write_decision wrote it."""
-    decided = _read(session_dir / journal.DECIDED_DIR / decision_key(test_unit))
+def read_decision(session_dir: Path, test_unit: str, cited_run: FindRun) -> Decided:
+    """*test_unit*'s decision as write_decision wrote it, its held run found through *cited_run*,
+    which gives a run of the session's recordings by its recording's id. DocumentError for a decision
+    that cannot be typed, one that cites a recording the session does not have included."""
+    directory = session_dir / journal.DECIDED_DIR / decision_key(test_unit)
+    text = (directory / journal.DECISION).read_text()
+    decided = loaded(
+        f'decision {directory}', lambda: Decided.from_wire(json.loads(text), cited_run, str(directory)))
     if decided.test_unit != test_unit:
         raise ValueError(f'the decision under the key of {test_unit!r} is that of {decided.test_unit!r}')
     return decided
+
+
+def session_recordings(session: Session) -> SessionRecordings | None:
+    """The recordings *session* may replay from; None when their file cannot be read."""
+    try:
+        return load_recordings(Path(session.recordings).read_bytes())
+    except (OSError, DocumentError):
+        return None
 
 
 def write_recordings(path: Path, recordings: SessionRecordings) -> None:
@@ -232,8 +305,10 @@ def decide_at_run(session_dir: Path, unit_class: TestUnitClass, test_unit: str, 
     except (OSError, DocumentError):
         decided = faulted(unit_class, test_unit, session)
     else:
-        ask = real_ask(checkout, Asker(object_format=checkout.object_format))
-        decided = decide(unit_class, test_unit, session, candidates, lambda cited: holds(cited.run, (), ask))
+        changes = Changes(Moment(checkout, Asker(object_format=checkout.object_format)).ask_stored)
+        decided = decide(
+            unit_class, test_unit, session, candidates, lambda cited: why_not_held(cited.run, (), changes.first),
+        )
     write_decision(session_dir, decided)
     return decided
 
@@ -256,18 +331,17 @@ def _slice_runs(recordings: Path, test_unit: str) -> tuple[CitedRun, ...]:
 
 
 def _write_files(directory: Path, decided: Decided) -> None:
-    atomic_write_text(directory / journal.DECISION, _dumped(decided.to_wire()))
+    (directory / journal.DECISION).write_text(json.dumps(decided.to_wire(), sort_keys=True))
     if decided.held is None:
         return
     held = decided.held.run
-    (directory / journal.HELD).write_bytes(_held_descriptor(decided.test_unit, decided.decision, held))
     (directory / journal.HELD_COMMAND).write_bytes(render_command(held.command))
-    if decided.decision is not TestUnitDecision.REPLAY:
-        return
-    outputs = directory / journal.OUTPUTS_DIR
-    outputs.mkdir()
-    for output in held.outputs:
-        (outputs / str(output_index(output.placeholder))).write_bytes(output.content)
+    if decided.decision is TestUnitDecision.REPLAY:
+        outputs = directory / journal.OUTPUTS_DIR
+        outputs.mkdir()
+        for output in held.outputs:
+            (outputs / str(output_index(output.placeholder))).write_bytes(output.content)
+    (directory / journal.HELD).write_bytes(_held_descriptor(decided.test_unit, decided.decision, held))
 
 
 def _held_descriptor(test_unit: str, decision: TestUnitDecision, held: RecordedRun) -> bytes:
@@ -278,19 +352,12 @@ def _held_descriptor(test_unit: str, decision: TestUnitDecision, held: RecordedR
     ))
 
 
-def _require_own(target: Path, decided: Decided) -> None:
-    taken = _read(target)
-    if taken.test_unit != decided.test_unit:
-        raise ValueError(
-            f'the decision key {target.name} of {decided.test_unit!r} is already that of {taken.test_unit!r}',
-        )
-
-
-def _read(directory: Path) -> Decided:
-    """The decision in *directory*; one that cannot be typed raises DocumentError."""
-    text = (directory / journal.DECISION).read_text()
-    return loaded(f'decision {directory}', lambda: Decided.from_wire(json.loads(text), str(directory)))
-
-
-def _dumped(wire: Mapping[str, Any]) -> str:
-    return json.dumps(wire, sort_keys=True)
+def _unit_decided_in(target: Path) -> str | None:
+    """The unit whose decision *target* holds; None when the write of it was cut short."""
+    where = f'decision {target}'
+    try:
+        text = (target / journal.DECISION).read_text()
+        return loaded(where, lambda: typed_field(
+            wire_fields(json.loads(text), _DECIDED_KEYS, where), 'test_unit', str, where))
+    except (FileNotFoundError, DocumentError):
+        return None

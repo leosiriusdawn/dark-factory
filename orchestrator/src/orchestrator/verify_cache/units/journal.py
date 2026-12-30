@@ -48,6 +48,8 @@ DECISION: Final = 'decision.json'
 HELD: Final = 'held'
 HELD_COMMAND: Final = 'command'
 REPORT: Final = 'report.json'
+#: What the collected units observed: one file per distinct set, named by its digest.
+OBSERVATION_SETS_DIR: Final = 'observations'
 #: The mark new_session leaves in a session whose store is the caller's own.
 PRIVATE_STORE: Final = 'private-store'
 
