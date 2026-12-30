@@ -692,8 +692,7 @@ async def test_writes_no_observer_saw_become_gaps_and_stop_the_baseline(
         for _ in range(3):
             await world.standalone()
         await world.evaluate()
-        gaps = (await world.status())['gaps']
-        assert {reason: count for reason, count in gaps.items() if count} == {'missing_offer': 3}
+        assert await world.gaps() == {'missing_offer': 3}
         world.at(days=7.5)
         decision = await world.evaluate()
         assert decision is not None and decision['action'] == 'stopped'
