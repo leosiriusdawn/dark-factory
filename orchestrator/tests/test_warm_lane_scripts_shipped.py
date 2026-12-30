@@ -110,6 +110,9 @@ SOURCED_LIBS = (
     # A reify relocation (task 8635's worktrees-dir input contract), sourced by
     # warm-lane-gc.sh and warm-lane-gc-sweep.sh (task 14277, README "Delta 21").
     'lib_warm_lane_worktrees.sh',
+    # dark-factory-native: warm-lane-audit.sh's plan_sync and plan_task columns
+    # (README "Delta 22").
+    'lib_plan_sync.sh',
 )
 
 ALL_SHIPPED = RELOCATED_SCRIPTS + SOURCED_LIBS
@@ -149,6 +152,11 @@ class TestRelocatedScriptsAreShipped:
         assert proc.returncode == 0, (
             f'bash -n rejected {name}: {proc.stderr.strip()!r}'
         )
+
+
+def test_the_plan_record_reader_ships_beside_its_lib() -> None:
+    """``lib_plan_sync.sh`` runs it by path; without it every plan reads UNKNOWN."""
+    assert (WARM_LANE_SCRIPT_DIR / 'read_plan_record.py').is_file()
 
 
 class TestSiblingLibsTravelledWithTheScripts:
