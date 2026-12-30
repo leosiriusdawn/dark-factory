@@ -37,7 +37,7 @@ from orchestrator.merge_lane.dispatch_ports import (
     SpeculationPermits,
     VerifyFrontier,
 )
-from orchestrator.merge_lane.git_read import is_ancestor_or_raise
+from orchestrator.merge_lane.git_read import base_landed_or_none
 from orchestrator.merge_lane.halt import HaltState
 from orchestrator.merge_lane.inflight_verify import (
     InflightVerifyCall,
@@ -724,7 +724,9 @@ class VerifyDispatcher:
         chain (task 7824).
         """
         guard_main = await self._read_guard_main()
-        landed = await self._base_landed(item, guard_main)
+        landed = await base_landed_or_none(
+            self._git_ops(), item.base_sha, guard_main, reader=f'Task {item.request.task_id}',
+        )
         divergence = self._observe_verify_base(item, guard_main, landed)
         stacked_on, rebased_heads = self._frontier.frontier_base_commits()
         facts = MergeVerifyDispatchFacts(
@@ -752,30 +754,6 @@ class VerifyDispatcher:
             guard_main = await self._git_ops().get_main_sha()
             self._main_tip.note_main_sha(guard_main)
         return guard_main
-
-    async def _base_landed(self, item: RealMergeItem, guard_main: str | None) -> bool | None:
-        """Whether main contains *item*'s base: ``None`` when undecided (no
-        base, no main, or the ancestry read failed, which is logged).
-
-        Read before the chain plan: an await after it would separate the
-        plan's reservation from the verify task (see :meth:`_place`).
-        """
-        base_sha = item.base_sha
-        if not base_sha or not guard_main:
-            return None
-        if base_sha == guard_main:
-            return True
-        try:
-            return await is_ancestor_or_raise(
-                self._git_ops(), ancestor=base_sha, descendant=guard_main,
-            )
-        except Exception:
-            logger.warning(
-                'Task %s: main containment of base %s unknown; tree root '
-                'unresolved, landedness undecided',
-                item.request.task_id, base_sha, exc_info=True,
-            )
-            return None
 
     def _observe_verify_base(
         self, item: RealMergeItem, guard_main: str | None, landed: bool | None,

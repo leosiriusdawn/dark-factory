@@ -157,7 +157,7 @@ from orchestrator.merge_lane.gates import (
     _reverify_rebased_tree,
     _run_unscoped_typechecks,
 )
-from orchestrator.merge_lane.git_read import second_parents
+from orchestrator.merge_lane.git_read import base_landed_or_none, second_parents
 from orchestrator.merge_lane.halt import AdmissionHalt, HaltKind, HaltState, OperatorHalt
 from orchestrator.merge_lane.host_quarantine import HostQuarantine
 from orchestrator.merge_lane.intake import (
@@ -1522,17 +1522,20 @@ async def _conflict_base(
     rather than re-read against a main that may have moved since.
 
     Recording the base never costs the conflict its outcome: with no *sha*
-    there is no base, and a main that cannot be read leaves the relation
-    unknown.
+    there is no base, and a main that cannot be read, or whose containment of
+    the base cannot, leaves the relation unknown.
     """
     if not sha:
         return None
     if frontier is None:
         return ConflictBase(sha, BaseRelation.MAIN, 0)
     stacked_on, rebased_heads = frontier._frontier_base_commits()
+    reader = 'conflict base relation'
+    main_sha = await frontier._main_sha_or_empty(reader)
     relation = classify_base_relation(
         sha,
-        main_sha=(await frontier._main_sha_or_empty('conflict base relation')) or None,
+        main_sha=main_sha or None,
+        base_landed=await base_landed_or_none(frontier._git_ops, sha, main_sha, reader=reader),
         stacked_on=stacked_on,
         rebased_heads=rebased_heads,
     )

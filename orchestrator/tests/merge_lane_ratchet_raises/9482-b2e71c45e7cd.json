@@ -1,0 +1,12 @@
+{
+  "task_id": "9482",
+  "reason": "verify fix: the dispatcher's tri-state landedness read moves to git_read.py::base_landed_or_none so the conflict-base recorder shares it instead of copying it; verify_dispatch.py falls by what git_read.py gains and the cluster total does not rise",
+  "measures": [
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/git_read.py",
+      "baseline": 6,
+      "current": 10
+    }
+  ]
+}
