@@ -92,13 +92,6 @@ ALLOWLIST_ENTRIES: list[tuple[str, str, str, str]] = [
     # scope.  Fixing them requires editing files in multiple packages — a
     # cross-package scope violation for this task (scope: shared/tests/ only).
     (
-        "orchestrator/src/orchestrator/b3_gate.py",
-        "_read_latest_proposal",
-        "92b98f5b67f9",
-        "pre-existing optional DB accessor: any exception returns None; "
-        "callers handle None as 'no proposal'; narrow fix deferred to follow-up",
-    ),
-    (
         "orchestrator/src/orchestrator/dry_run_unblock.py",
         "_capture_worktree_shas._rev_parse",
         "92b98f5b67f9",
