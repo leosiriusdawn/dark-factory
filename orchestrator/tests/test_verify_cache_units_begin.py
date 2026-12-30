@@ -39,6 +39,8 @@ from orchestrator.verify_cache.units.observations import (
     ABSENCE,
     Asked,
     Asker,
+    Checkout,
+    Moment,
     input_file,
     input_tree,
     program_answer,
@@ -108,8 +110,8 @@ class _Scene:
         self._asker = Asker(object_format='sha1')
 
     @property
-    def checkout(self) -> collector.Checkout:
-        return collector.Checkout(
+    def checkout(self) -> Checkout:
+        return Checkout(
             root=PurePosixPath(self.root), git_common_dir=PurePosixPath(self.root / '.git'),
             tree=tracked_tree_from_ls_files(_git(self.root, 'ls-files', '-s', '-z')), object_format='sha1',
             ignore=(), second_roots=(),
@@ -124,16 +126,16 @@ class _Scene:
     def launch(self, environ: Mapping[str, str] | None = None) -> parts.RecordedLaunch:
         policy = docs.load_policy(self.policy.read_text())
         start = process_start_now(policy, self.environ if environ is None else environ)
-        return recorded_launch(_LAUNCH, self.checkout, self._asker, start)
+        return recorded_launch(_LAUNCH, Moment(self.checkout, self._asker), start)
 
     def build(self, program: str = _PROGRAM, **overrides: Any) -> docs.RecordedBuild:
         tests, files = _PROGRAMS[program]
-        checkout = self.checkout
+        moment = Moment(self.checkout, self._asker)
         built = docs.RecordedBuild(
             program=program, unit_class=TestUnitClass.RUST, selection='sel-1', identity=_IDENTITY, tests=tests,
             inputs=(
-                *(input_file(path, checkout.roots, checkout.tree, self._asker) for path in files),
-                input_tree('data', checkout.roots, self._asker),
+                *(input_file(path, moment) for path in files),
+                input_tree('data', moment),
             ),
             input_env={'RUSTFLAGS': None}, facts=dict(_FACTS), built_at=NOW,
         )

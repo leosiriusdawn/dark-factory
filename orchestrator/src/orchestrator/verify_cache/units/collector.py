@@ -39,7 +39,7 @@ from pathlib import Path, PurePosixPath
 from types import MappingProxyType
 from typing import Any, Final
 
-from df_access_classes import TrackedTree, tracked_tree_from_ls_files
+from df_access_classes import tracked_tree_from_ls_files
 from df_child_trace import FINAL_WAIT_SECONDS as DEFAULT_FINAL_WAIT_SECONDS
 from df_child_trace import lock_released, read_given, read_tracer_cpu
 from df_child_trace_writes import read_unit_trace
@@ -59,8 +59,9 @@ from orchestrator.verify_cache.units.documents import (
 )
 from orchestrator.verify_cache.units.observations import (
     Asker,
-    CheckoutRoots,
+    Checkout,
     Live,
+    Moment,
     UnitContext,
     UnitWrite,
     observe,
@@ -106,23 +107,6 @@ def output_index(placeholder: str) -> int:
     if not (digits.isascii() and digits.isdigit()) or output_placeholder(int(digits)) != placeholder:
         raise ValueError(f'{placeholder!r} is no output placeholder')
     return int(digits)
-
-
-@dataclass(frozen=True)
-class Checkout:
-    """The checkout a policy names, as observe sees it: its root, the git store it shares, what it
-    tracks and in which object format, the policy's ignore rows and the checkout's second roots."""
-
-    root: PurePosixPath
-    git_common_dir: PurePosixPath
-    tree: TrackedTree
-    object_format: str
-    ignore: tuple[str, ...]
-    second_roots: tuple[PurePosixPath, ...]
-
-    @property
-    def roots(self) -> CheckoutRoots:
-        return CheckoutRoots(self.root, self.second_roots)
 
 
 @dataclass(frozen=True)
@@ -206,12 +190,10 @@ _COLLECTED_KEYS: Final = frozenset({
 
 
 def collect_unit(
-    session_dir: Path, entered: journal.Entered, ended: journal.Ended, session: Session, checkout: Checkout,
-    asker: Asker, programs: frozenset[PurePosixPath] = frozenset(),
+    session_dir: Path, entered: journal.Entered, ended: journal.Ended, session: Session, moment: Moment,
 ) -> CollectedUnit:
-    """The unit *entered* and *ended* journal, read from its directory now. Its trace counts only
-    when final: its lock released and every pid in it ended. A read or execution of one of
-    *programs*, those the session's passes built, is observed as a test program. Any fault reading
+    """The unit *entered* and *ended* journal, read from its directory now and observed at *moment*.
+    Its trace counts only when final: its lock released and every pid in it ended. Any fault reading
     the unit's own files gives FAULT, and nothing else is read; what observing the files read
     raises is not a fault of the unit's, and is raised."""
     directory = journal.unit_directory(session_dir, entered.unit_dir)
@@ -220,7 +202,7 @@ def collect_unit(
         files = _read_unit_files(directory, entered)
     except _UNIT_FAULTS as exc:
         return _faulted(entered, ended, session, f'{type(exc).__name__}: {exc}')
-    traced = _traced(files.trace, entered, checkout, asker, programs)
+    traced = _traced(files.trace, entered, moment)
     return _collected(entered, ended, files.command, files.outputs, replace(traced, reasons=traced.reasons | run), None)
 
 
@@ -340,21 +322,16 @@ def _read_trace(directory: Path, entered: journal.Entered) -> _Untraced | _Final
     return _FinalTrace(tracer_cpu, (directory / journal.TRACE).read_bytes())
 
 
-def _traced(
-    read: _Untraced | _FinalTrace, entered: journal.Entered, checkout: Checkout, asker: Asker,
-    programs: frozenset[PurePosixPath],
-) -> _Traced:
+def _traced(read: _Untraced | _FinalTrace, entered: journal.Entered, moment: Moment) -> _Traced:
     if isinstance(read, _Untraced):
         return _Traced(read.tracer_cpu_seconds, (), (), (), frozenset({read.reason}))
     tracer_cpu = read.tracer_cpu_seconds
     trace = read_unit_trace(read.data, PurePosixPath(entered.cwd))
-    context = UnitContext(
-        root=checkout.root, git_common_dir=checkout.git_common_dir, tree=checkout.tree,
+    unit = UnitContext(
         unit_temp=PurePosixPath(entered.unit_temp), started_ns=entered.started_ns,
-        outputs=frozenset(PurePosixPath(output) for output in entered.outputs), ignore=checkout.ignore,
-        second_roots=checkout.second_roots, programs=programs,
+        outputs=frozenset(PurePosixPath(output) for output in entered.outputs),
     )
-    observed = observe(trace, context, asker)
+    observed = observe(trace, unit, moment)
     final = bool(trace.pids) and trace.pids <= trace.ended
     reasons = observed.reasons if final else observed.reasons | {NotRecordedReason.INCOMPLETE}
     return _Traced(tracer_cpu, observed.observations, observed.writes, observed.live, reasons)
@@ -724,7 +701,7 @@ class Collector:
         if isinstance(checkout, str):
             return _faulted(entered, ended, self._session, checkout)
         asker = self._askers.setdefault(checkout.object_format, Asker(object_format=checkout.object_format))
-        return collect_unit(self._session_dir, entered, ended, self._session, checkout, asker, self._programs)
+        return collect_unit(self._session_dir, entered, ended, self._session, Moment(checkout, asker, self._programs))
 
     def _lock(self, descriptor: int) -> bool:
         """Takes the lock, retrying briefly, since a drain or prepare may probe it for a moment."""

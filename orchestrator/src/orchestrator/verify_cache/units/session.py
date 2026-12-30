@@ -55,13 +55,13 @@ from orchestrator.verify_cache.units.documents import (
     load_session,
     rust_unit_program,
 )
-from orchestrator.verify_cache.units.observations import Ask, Asker
+from orchestrator.verify_cache.units.observations import Ask, Asker, Moment
 from orchestrator.verify_cache.units.parts import RecordedLaunch, TestUnitCommand
 
 
 def _real_ask(session_dir: Path, policy_key: str) -> Ask:
     checkout = collector.checkout_from_conf(session_dir, policy_key)
-    return decide.real_ask(checkout, Asker(object_format=checkout.object_format))
+    return Moment(checkout, Asker(object_format=checkout.object_format)).ask_stored
 
 
 @dataclass(frozen=True)

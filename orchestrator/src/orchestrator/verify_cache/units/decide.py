@@ -39,7 +39,7 @@ from shared.safe_io import atomic_write_text
 
 from orchestrator.verify_cache.units import journal, tagged_fields
 from orchestrator.verify_cache.units.client_setup import fnv1a_hex
-from orchestrator.verify_cache.units.collector import Checkout, output_index, render_command
+from orchestrator.verify_cache.units.collector import output_index, render_command
 from orchestrator.verify_cache.units.documents import (
     CitedRun,
     ClassState,
@@ -57,7 +57,13 @@ from orchestrator.verify_cache.units.documents import (
     require_test_unit,
     rust_unit_program,
 )
-from orchestrator.verify_cache.units.observations import Ask, Asker, answers_as_stored
+from orchestrator.verify_cache.units.observations import (
+    Ask,
+    Asker,
+    Checkout,
+    Moment,
+    answers_as_stored,
+)
 from orchestrator.verify_cache.units.store import RECORDINGS_PER_UNIT
 from orchestrator.verify_cache.wire import typed_field, wire_fields
 
@@ -165,12 +171,6 @@ def holds(run: RecordedRun, code: Sequence[str], ask: Ask) -> bool:
     return run.code == tuple(code) and all(answers_as_stored(observation, ask) for observation in run.observations)
 
 
-def real_ask(checkout: Checkout, asker: Asker) -> Ask:
-    """Asks a stored observation again in *checkout*, at the path it is stored under."""
-    roots = checkout.roots
-    return lambda kind, stored: asker.ask(kind, roots.asked(stored), roots)
-
-
 def decision_key(test_unit: str) -> str:
     """The name of *test_unit*'s decision directory: the hash of its id the client computes."""
     return fnv1a_hex(os.fsencode(test_unit))
@@ -232,8 +232,10 @@ def decide_at_run(session_dir: Path, unit_class: TestUnitClass, test_unit: str, 
     except (OSError, DocumentError):
         decided = faulted(unit_class, test_unit, session)
     else:
-        ask = real_ask(checkout, Asker(object_format=checkout.object_format))
-        decided = decide(unit_class, test_unit, session, candidates, lambda cited: holds(cited.run, (), ask))
+        moment = Moment(checkout, Asker(object_format=checkout.object_format))
+        decided = decide(
+            unit_class, test_unit, session, candidates, lambda cited: holds(cited.run, (), moment.ask_stored),
+        )
     write_decision(session_dir, decided)
     return decided
 

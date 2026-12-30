@@ -29,7 +29,7 @@ from orchestrator.verify_cache.units.documents import (
     TestUnitClass,
     TestUnitDecision,
 )
-from orchestrator.verify_cache.units.observations import Asked, Asker, NotAskable
+from orchestrator.verify_cache.units.observations import Asked, Asker, Checkout, NotAskable
 from orchestrator.verify_cache.units.parts import ObservationKind
 
 _UNIT = rust_unit('beam::cantilever')
@@ -231,8 +231,8 @@ def _session_dir(tmp_path: Path, recordings: docs.SessionRecordings | None) -> P
     return session_dir
 
 
-def _checkout(root: Path) -> collector.Checkout:
-    return collector.Checkout(
+def _checkout(root: Path) -> Checkout:
+    return Checkout(
         root=PurePosixPath(root), git_common_dir=PurePosixPath(root / '.git'),
         tree=TrackedTree(frozenset({PurePosixPath('data/beam.json')}), frozenset()),
         object_format='sha1', ignore=(), second_roots=(),

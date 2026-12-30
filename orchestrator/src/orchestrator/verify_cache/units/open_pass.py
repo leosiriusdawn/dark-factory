@@ -46,7 +46,7 @@ from orchestrator.verify_cache.units.documents import (
     rust_unit_id,
 )
 from orchestrator.verify_cache.units.launch import process_start_now, recorded_launch
-from orchestrator.verify_cache.units.observations import Asker
+from orchestrator.verify_cache.units.observations import Asker, Moment
 
 CALL_DEADLINE_SECONDS: Final = 120
 
@@ -75,17 +75,17 @@ def open_pass(session_dir: Path, programs_path: Path, policy_path: Path, seams: 
     session = load_session((session_dir / journal.SESSION_FILE).read_bytes())
     policy = load_policy(Path(os.path.join(os.getcwd(), policy_path)).read_text())
     checkout = collector.checkout_from_conf(session_dir, conf.name)
-    asker = Asker(object_format=checkout.object_format)
+    moment = Moment(checkout, Asker(object_format=checkout.object_format))
     now = seams.clock()
     saved = SavedPass(
         programs.unit_class,
-        recorded_launch(programs.launch, checkout, asker, process_start_now(policy, os.environ)),
-        tuple(_saved(entry, programs.unit_class, checkout, asker, session, policy, now) for entry in programs.programs),
+        recorded_launch(programs.launch, moment, process_start_now(policy, os.environ)),
+        tuple(_saved(entry, programs.unit_class, moment, session, policy, now) for entry in programs.programs),
     )
     recordings = _recordings(session)
     for program in saved.programs:
         for test in program.tests:
-            decide.write_decision(session_dir, _decided(saved.unit_class, program, test, session, recordings, checkout, asker))
+            decide.write_decision(session_dir, _decided(saved.unit_class, program, test, session, recordings, moment))
     pass_name = f'{secrets.token_hex(8)}.json'
     passes = session_dir / journal.PASSES_DIR
     passes.mkdir(exist_ok=True)
@@ -95,15 +95,14 @@ def open_pass(session_dir: Path, programs_path: Path, policy_path: Path, seams: 
 
 
 def _saved(
-    entry: ProgramEntry, unit_class: TestUnitClass, checkout: collector.Checkout, asker: Asker, session: Session,
-    policy: Policy, now: datetime,
+    entry: ProgramEntry, unit_class: TestUnitClass, moment: Moment, session: Session, policy: Policy, now: datetime,
 ) -> SavedProgram:
     built = entry.built
     if built is None:
         raise DocumentError(f'programs: {entry.program!r} names no built program')
-    path = posixpath.normpath(checkout.roots.asked(built.path))
+    path = posixpath.normpath(moment.checkout.roots.asked(built.path))
     try:
-        build = record_build(entry, checkout, asker, session, policy, now, unit_class=unit_class)
+        build = record_build(entry, moment, session, policy, now, unit_class=unit_class)
         identity = build.identity if build is not None else content_identity(Path(path)).digest
     except (OSError, ElfError):
         build, identity = None, None
@@ -119,13 +118,13 @@ def _recordings(session: Session) -> SessionRecordings | None:
 
 def _decided(
     unit_class: TestUnitClass, program: SavedProgram, test: str, session: Session,
-    recordings: SessionRecordings | None, checkout: collector.Checkout, asker: Asker,
+    recordings: SessionRecordings | None, moment: Moment,
 ) -> decide.Decided:
     test_unit = rust_unit_id(program.program, test)
     if recordings is None or program.identity is None:
         return decide.faulted(unit_class, test_unit, session)
-    ask = decide.real_ask(checkout, asker)
     code = (program.identity,)
     return decide.decide(
-        unit_class, test_unit, session, recordings.runs_of(test_unit), lambda cited: decide.holds(cited.run, code, ask),
+        unit_class, test_unit, session, recordings.runs_of(test_unit),
+        lambda cited: decide.holds(cited.run, code, moment.ask_stored),
     )

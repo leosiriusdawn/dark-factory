@@ -59,6 +59,7 @@ from orchestrator.verify_cache.units.launch import process_start_now, recorded_l
 from orchestrator.verify_cache.units.observations import (
     Ask,
     Asker,
+    Moment,
     answers_as_stored,
     program_answer,
 )
@@ -172,10 +173,10 @@ def begin_pass(
     session = load_session((session_dir / journal.SESSION_FILE).read_bytes())
     policy = load_policy(Path(os.path.join(os.getcwd(), policy_path)).read_text())
     checkout = collector.checkout_from_conf(session_dir, conf.name)
-    asker = Asker(object_format=checkout.object_format)
+    moment = Moment(checkout, Asker(object_format=checkout.object_format))
     now = _Now(
-        launch=recorded_launch(programs.launch, checkout, asker, process_start_now(policy, environ)),
-        ask=decide.real_ask(checkout, asker), environ=environ, places=_places(environ),
+        launch=recorded_launch(programs.launch, moment, process_start_now(policy, environ)),
+        ask=moment.ask_stored, environ=environ, places=_places(environ),
     )
     verdicts = _judge(programs, session, _recordings(session), now)
     return Begun(_answer(programs.unit_class, session, verdicts), verdicts)

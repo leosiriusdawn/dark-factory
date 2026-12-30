@@ -48,7 +48,7 @@ class _Scene:
     session_dir: Path
     root: Path
     unit_temp: Path
-    checkout: collector.Checkout
+    checkout: observations.Checkout
     started_ns: int
 
 
@@ -59,7 +59,7 @@ def scene(tmp_path: Path) -> _Scene:
     (root / 'data.txt').write_bytes(b'hello\n')
     session_dir = tmp_path / 'sessions' / 's1'
     (session_dir / journal.UNITS_DIR).mkdir(parents=True)
-    checkout = collector.Checkout(
+    checkout = observations.Checkout(
         root=PurePosixPath(root), git_common_dir=PurePosixPath(tmp_path / 'main.git'),
         tree=TrackedTree(frozenset({PurePosixPath('data.txt')}), frozenset()), object_format='sha1', ignore=(),
         second_roots=(),
@@ -78,8 +78,8 @@ def _collect(scene: _Scene, spec: UnitSpec, *, retry: bool = False) -> collector
     )
     assert ended is not None
     return collector.collect_unit(
-        scene.session_dir, entered, ended, _session(retry=retry), scene.checkout,
-        observations.Asker(object_format='sha1'),
+        scene.session_dir, entered, ended, _session(retry=retry),
+        observations.Moment(scene.checkout, observations.Asker(object_format='sha1')),
     )
 
 
@@ -155,8 +155,8 @@ class TestNotRecorded:
 
         with pytest.raises(KeyError):
             collector.collect_unit(
-                scene.session_dir, entered, ended, _session(), scene.checkout,
-                observations.Asker(object_format='sha1', reads=reads),
+                scene.session_dir, entered, ended, _session(),
+                observations.Moment(scene.checkout, observations.Asker(object_format='sha1', reads=reads)),
             )
 
     def test_observes_own_reasons_pass_through(self, scene: _Scene) -> None:
@@ -475,7 +475,7 @@ class TestServe:
         for index, unit_dir in enumerate(units):
             _ended_unit(scene, unit_dir, test_unit=f'scripts/{unit_dir}.sh', policy_key=f'policy-{index}')
 
-        def checkout_of(session_dir: Path, policy_key: str) -> collector.Checkout:
+        def checkout_of(session_dir: Path, policy_key: str) -> observations.Checkout:
             (session_dir / journal.COLLECTOR_STOP).touch()
             return scene.checkout
 
@@ -496,10 +496,8 @@ class TestServe:
 
 
 def _report_seams(scene: _Scene) -> session_report.Seams:
-    asker = observations.Asker(object_format='sha1')
-    roots = scene.checkout.roots
-    return session_report.Seams(ask=lambda session_dir, policy_key: lambda kind, stored: asker.ask(
-        kind, roots.asked(stored), roots))
+    moment = observations.Moment(scene.checkout, observations.Asker(object_format='sha1'))
+    return session_report.Seams(ask=lambda session_dir, policy_key: moment.ask_stored)
 
 
 class TestDrain:
