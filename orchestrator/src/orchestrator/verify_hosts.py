@@ -165,9 +165,10 @@ class HostPool:
     """One admission gate per remote host, the same class the local verify queue uses.
 
     Invariants: the pool holds no HostAllocator and reads no merge state; a hold
-    record exists iff a remote attempt holds that gate's turn; a gate exists for
-    every member and, until its last hold leaves, for a retired host, which it
-    offers no slots; the pool never writes the quarantine set, which it reads by
+    record exists iff a remote attempt holds that gate's turn; the pool, for its
+    whole life, keeps one gate per host name it has admitted; a retired host's gate
+    is offered no slots, and is given out only while an attempt holds or waits
+    on it; the pool never writes the quarantine set, which it reads by
     reference.  Each member is the runner entry captured when it was admitted.
     """
 
@@ -203,7 +204,7 @@ class HostPool:
         return host in self._members
 
     def gate(self, host: str) -> AdmissionGate:
-        """*host*'s gate: a member's, or a retired host's while a hold remains."""
+        """*host*'s gate: a member's, or a retired host's while an attempt holds or waits on it."""
         self._known(host)
         return self._gates[host]
 
@@ -248,8 +249,8 @@ class HostPool:
         """Apply a config reload's host *plan*: admit, undrain, retire, retune.
 
         The task-side half of plans/verify-host-roster-and-rented-trial-prd.md
-        §6.3.  A host admitted again before its last hold left gets its kept
-        gate back.  A retune replaces only a member's entry.  Refused and
+        §6.3.  A host admitted again gets its gate back, with the attempts still
+        queued on it.  A retune replaces only a member's entry.  Refused and
         unchanged names are not touched.
         """
         for change in plan.changes:
@@ -266,11 +267,6 @@ class HostPool:
                 self._members[change.name] = change.entry
             case 'retire':
                 self._members.pop(change.name, None)
-                self._forget_gate_if_retired(change.name)
-
-    def _forget_gate_if_retired(self, host: str) -> None:
-        if host not in self._members and host not in self._holds:
-            self._gates.pop(host, None)
 
     def mark_unavailable(self, host: str, exc: RunnerUnavailable) -> None:
         self._on_unavailable(host, exc)
@@ -287,7 +283,6 @@ class HostPool:
             holds.remove(task_id)
             if not holds:
                 del self._holds[host]
-                self._forget_gate_if_retired(host)
 
     def holders(self) -> dict[str, str]:
         """A fresh ``{host: 'task:<id>[,task:<id>]'}`` map of the holds now recorded, a retired host's included."""
@@ -330,8 +325,17 @@ class HostPool:
             return 1
 
     def _known(self, host: str) -> None:
-        if host not in self._gates:
+        if host not in self._members and not self._in_use(host):
             raise ValueError(f'unknown verify host {host!r}; known hosts: {list(self._members)!r}')
+
+    def _in_use(self, host: str) -> bool:
+        if host in self._holds:
+            return True
+        gate = self._gates.get(host)
+        if gate is None:
+            return False
+        attempts = gate.snapshot()
+        return bool(attempts.waiters or attempts.holders)
 
 
 def _declared_slots(entry: VerifyRunnerConfig, policy: AdmissionPolicy) -> int:
