@@ -61,7 +61,8 @@ non-``tools/call`` request or a hand-built envelope.
 ``shared.mcp_session``'s ``McpSession`` and ``SyncMcpSession`` (the
 session-handshake transports) consume :data:`MCP_POST_HEADERS`,
 :func:`mcp_endpoint_url` and :func:`decode_mcp_response_body`, so neither
-holds a copy.
+holds a copy. ``McpSession``'s default post and ``McpToolSession`` open their
+clients with :func:`open_mcp_client`, so its defaults govern their posts too.
 
 Public API::
 
@@ -75,6 +76,7 @@ Public API::
         mcp_tool_call_payload,
         open_mcp_client,
         post_mcp_tool_call,
+        process_tls_context,
     )
 
 Use :func:`call_mcp_tool` instead of :func:`post_mcp_tool_call` when the
@@ -85,7 +87,7 @@ The module is intentionally NOT re-exported from ``shared/__init__.py``.
 Consumers import via the fully-qualified path (see above), consistent with the
 ``mcp_envelope``/``proc_group``/``config_dir`` sub-module convention.
 
-``httpx`` is imported LAZILY, inside :func:`open_mcp_client`, so importing
+``httpx`` is imported LAZILY, inside the functions that need it, so importing
 this module does not pull httpx into every ``shared`` consumer — and so that
 ``patch('httpx.AsyncClient', ...)`` still intercepts client construction,
 which is the seam every transport test in this repo relies on.
@@ -115,6 +117,7 @@ __all__ = [
     'mcp_tool_call_payload',
     'open_mcp_client',
     'post_mcp_tool_call',
+    'process_tls_context',
 ]
 
 logger = logging.getLogger(__name__)
@@ -283,8 +286,8 @@ def mcp_tool_call_payload(
 
 
 @functools.cache
-def _tls_context() -> ssl.SSLContext:
-    """The one TLS context of this process's MCP clients.
+def process_tls_context() -> ssl.SSLContext:
+    """httpx's default verifying TLS context, built once per process.
 
     Building one loads the CA bundle, about 10 ms of CPU on the calling
     thread, which httpx otherwise repeats for every client it constructs,
@@ -317,7 +320,7 @@ def open_mcp_client(**kwargs: Any) -> Any:
     import httpx
 
     kwargs.setdefault('follow_redirects', True)
-    kwargs.setdefault('verify', _tls_context())
+    kwargs.setdefault('verify', process_tls_context())
     return httpx.AsyncClient(**kwargs)
 
 

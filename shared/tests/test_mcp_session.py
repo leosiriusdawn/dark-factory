@@ -652,6 +652,23 @@ def _large_response(content: bytes) -> _DecodeProbe:
     )
 
 
+class _HeldDecode(httpx.Response):
+    """A large reply from session *session_id* whose ``json()`` waits for ``release``."""
+
+    def __init__(self, session_id: str) -> None:
+        super().__init__(
+            200,
+            content=json.dumps(tool_reply_body(_MANY_OBJECTS)).encode(),
+            headers={'content-type': 'application/json', 'mcp-session-id': session_id},
+            request=httpx.Request('POST', f'{BASE_URL}/mcp'),
+        )
+        self.release = threading.Event()
+
+    def json(self, **kwargs: Any) -> Any:
+        self.release.wait()
+        return super().json(**kwargs)
+
+
 async def _call_sampling_decode(resp: _DecodeProbe) -> tuple[dict, list[float]]:
     """The reply, and the decoding thread's CPU clock as each loop turn during the decode read it."""
     session = McpSession(BASE_URL, client_name='x', post=_Recorder([*_handshake(), resp]))
@@ -700,6 +717,30 @@ class TestLargeReply:
             await McpSession(BASE_URL, client_name='x', post=recorder).call_tool('get_tasks', {})
 
         assert excinfo.value.kind is McpFailureKind.UNDECODABLE
+
+    async def test_a_reply_decoded_after_its_session_was_replaced_keeps_the_new_session(self):
+        held = _HeldDecode('old')
+        recorder = _Recorder([
+            *_handshake('old'), held,
+            httpx.ConnectError('server restarting'),
+            *_handshake('new'), _response(), _response(),
+        ])
+        session = McpSession(BASE_URL, client_name='x', post=recorder)
+        slow_call = asyncio.create_task(session.call_tool('get_tasks', {}))
+        try:
+            while len(recorder.posts) < 3:
+                await asyncio.sleep(0)
+            with pytest.raises(McpCallError):
+                await session.call_tool('get_status', {})
+            await session.call_tool('get_status', {})
+            assert not slow_call.done()
+        finally:
+            held.release.set()
+        await slow_call
+
+        assert session.session_id == 'new'
+        await session.call_tool('get_status', {})
+        assert recorder.posts[-1].headers['Mcp-Session-Id'] == 'new'
 
 
 @pytest.mark.timing(reason="the per-post timeout a cold session's handshake hands its post is the behaviour under test")

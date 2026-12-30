@@ -395,12 +395,17 @@ class McpSession:
         logger.info('MCP session initialized (session_id=%s)', self._session_id)
 
     async def _exchange(self, message: dict[str, Any], timeout: float) -> Any:
-        """POST *message* once and decode the answer, capturing a minted session id."""
+        """POST *message* once and decode the answer, capturing a minted session id.
+
+        The id is captured only while the session is the one *message* was
+        sent on: a concurrent call may have replaced it during either await.
+        """
         method = message['method']
+        sent_session_id = self._session_id
         resp = await self._post(method, message, timeout, transient_statuses=_RETRYABLE_STATUS)
         result = await _decoded_without_holding_loop(method, resp)
         session_id = resp.headers.get('mcp-session-id')
-        if session_id:
+        if session_id and self._session_id == sent_session_id:
             self._session_id = session_id
         return result
 
