@@ -249,13 +249,13 @@ class TestWorkflowCancelRecentHelper:
 
     def test_fresh_stamp_returns_true(self, harness: Harness):
         """Stamp = now → within grace window → True."""
-        harness._workflow_cancel_at['fresh-task'] = freeze_scheduler_clock(harness.scheduler)  # type: ignore[arg-type]
+        harness._workflow_cancel_at['fresh-task'] = freeze_scheduler_clock(harness.scheduler)
         assert harness._workflow_cancel_recent('fresh-task') is True  # type: ignore[attr-defined]
 
     def test_stale_stamp_returns_false(self, harness: Harness):
         """Stamp > _RECONCILE_CANCEL_GRACE_S old → outside grace window → False."""
         grace = harness.scheduler._RECONCILE_CANCEL_GRACE_S
-        now = freeze_scheduler_clock(harness.scheduler)  # type: ignore[arg-type]
+        now = freeze_scheduler_clock(harness.scheduler)
         harness._workflow_cancel_at['stale-task'] = now - grace - 1.0
         assert harness._workflow_cancel_recent('stale-task') is False  # type: ignore[attr-defined]
 
@@ -280,7 +280,7 @@ class TestAgeGateSweepIntegration:
 
         # Stale stamp: older than _RECONCILE_CANCEL_GRACE_S
         grace = harness.scheduler._RECONCILE_CANCEL_GRACE_S
-        now = freeze_scheduler_clock(harness.scheduler)  # type: ignore[arg-type]
+        now = freeze_scheduler_clock(harness.scheduler)
         harness._workflow_cancel_at[task_id] = now - grace - 5.0
 
         harness.scheduler.get_statuses = AsyncMock(
@@ -311,7 +311,7 @@ class TestAgeGateSweepIntegration:
 
         # Recent stamp: just now. The in-memory cancel grace alone is what
         # leaves the task.
-        harness._workflow_cancel_at[task_id] = freeze_scheduler_clock(harness.scheduler)  # type: ignore[arg-type]
+        harness._workflow_cancel_at[task_id] = freeze_scheduler_clock(harness.scheduler)
 
         harness.scheduler.get_statuses = AsyncMock(
             return_value=({task_id: 'blocked'}, None)

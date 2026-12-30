@@ -51,6 +51,7 @@ if TYPE_CHECKING:
     from shared.prompt_artifact import PromptArtifactStore
 
     from orchestrator.harness import Harness
+    from orchestrator.scheduler import Scheduler
     from orchestrator.workflow import TaskWorkflow
 
 _log = logging.getLogger(__name__)
@@ -175,7 +176,7 @@ def wire_scheduler_liveness_mock(scheduler_mock: MagicMock) -> None:
     ) - scheduler_mock._unconfirmed_claims
 
 
-def freeze_scheduler_clock(scheduler_mock: MagicMock) -> float:
+def freeze_scheduler_clock(scheduler_mock: MagicMock | Scheduler) -> float:
     """Freeze a :func:`wire_scheduler_liveness_mock` double's clock; return its reading.
 
     A cancel stamped with the returned value stays inside the grace however long

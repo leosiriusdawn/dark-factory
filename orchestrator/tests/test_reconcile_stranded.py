@@ -3043,7 +3043,7 @@ async def test_mid_run_cancel_window_grace(harness: Harness, tmp_path: Path):
     )
 
     # Stamp cancel-time NOW — within grace window → skip.
-    now = freeze_scheduler_clock(harness.scheduler)  # type: ignore[arg-type]
+    now = freeze_scheduler_clock(harness.scheduler)
     harness._workflow_cancel_at['500'] = now
 
     changed = await harness._reconcile_stranded_in_progress(mid_run=True)
@@ -3426,7 +3426,7 @@ async def test_stranded_blocked_skips_when_recently_cancelled(
     harness.config.stranded_blocked_escalate_enabled = True
     harness.scheduler.get_statuses.return_value = ({'601': 'blocked'}, None)  # type: ignore[attr-defined]
     # The in-memory hold alone is what leaves the task.
-    harness._workflow_cancel_at['601'] = freeze_scheduler_clock(harness.scheduler)  # type: ignore[arg-type]
+    harness._workflow_cancel_at['601'] = freeze_scheduler_clock(harness.scheduler)
 
     await harness._reconcile_one_stranded('601', 'blocked', mid_run=False)
 
