@@ -27,7 +27,8 @@ ship five scripts that cannot execute:
   skip-unchanged predicate, dark-factory-native), behind the same guard.
   Both gc scripts now also source ``$SCRIPT_DIR/lib_warm_lane_worktrees.sh``
   (reify task 8635's worktrees-dir env contract) behind the same exit-2 guard
-  (task 14277).
+  (task 14277).  Task 14403 added ``$SCRIPT_DIR/lib_lane_lock.sh``, the lane
+  mutex, behind the same guard.
 * ``warm-lane-audit.sh`` sources THREE: ``$SCRIPT_DIR/lib_portable.sh``;
   since dark-factory task 3074 (leaf β), ``$SCRIPT_DIR/lib_lane_state.sh``; and
   since task 15694, ``$SCRIPT_DIR/lib_plan_sync.sh``, its ``plan_sync`` column.
@@ -117,6 +118,9 @@ SOURCED_LIBS = (
     # A port of part of reify's warm-lane-audit.sh under a new name: the
     # plan_sync and plan_task columns (task 15694, README "Delta 22").
     'lib_plan_sync.sh',
+    # Part of a reify relocation: warm-lane-gc.sh's lane mutex (task 14403,
+    # README "Delta 23").
+    'lib_lane_lock.sh',
 )
 
 ALL_SHIPPED = RELOCATED_SCRIPTS + SOURCED_LIBS
@@ -207,6 +211,8 @@ class TestSiblingLibsTravelledWithTheScripts:
         'lib_warm_lane_worktrees.sh not found next to',
         # warm-lane-audit.sh's third sibling (task 15694), same template.
         'lib_plan_sync.sh not found next to',
+        # warm-lane-gc.sh's fifth sibling (task 14403), same template.
+        'lib_lane_lock.sh not found next to',
     )
 
     @pytest.mark.parametrize(
