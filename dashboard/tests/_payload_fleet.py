@@ -16,6 +16,10 @@ read its route waits on has landed.
 Content is deterministic ASCII filler at the census lengths. Two runs serve
 byte-identical rows; only the instants the app stamps itself vary, and those
 have a fixed width.
+
+It works outside pytest too, for a probe script. Put ``dashboard/tests`` on
+``sys.path`` before importing it, because its helpers import as top-level
+siblings; :func:`open_fleet_client` sets up the rest.
 """
 
 from __future__ import annotations
@@ -36,7 +40,11 @@ from typing import Any
 import pytest
 import yaml
 from _canned_mcp import ByRoot, CannedMCP
-from _dashboard_helpers import HERMETIC_FUSED_MEMORY_URLS, build_dual_escalation_tree
+from _dashboard_helpers import (
+    HERMETIC_FUSED_MEMORY_URLS,
+    apply_isolated_env,
+    build_dual_escalation_tree,
+)
 from _payload_fleet_history import (
     BurndownShape,
     MemoryOpsShape,
@@ -84,6 +92,7 @@ from dashboard.data.orchestrator import find_running_orchestrators
 from dashboard.data.quality_snapshots import BASELINE_HOME, ComputedDiff, DiffState, RootScan
 from dashboard.data.quality_store import QualitySample, write_snapshot_scan
 from dashboard.data.scheduler import _scheduler_cache_clear
+from dashboard.data.ttl_cache import CacheRegistry, install_caches
 from dashboard.loops import QualityStore
 from dashboard.payload_budgets import EndpointBudget
 
@@ -1208,9 +1217,27 @@ def _clear_caches() -> None:
     _scheduler_cache_clear()
 
 
+def _fake_seams(
+    mp: pytest.MonkeyPatch, substrate: FleetMcp, processes: Sequence[Mapping[str, Any]],
+) -> None:
+    """Answer every MCP read from *substrate*, and every orchestrator ``ps`` scan with *processes*."""
+    for module in _bindings_of(mcp_tool_call, 'mcp_tool_call', _KNOWN_MCP_IMPORTERS):
+        mp.setattr(module, 'mcp_tool_call', substrate)
+    for module in _bindings_of(
+        find_running_orchestrators, 'find_running_orchestrators', _KNOWN_PS_IMPORTERS,
+    ):
+        mp.setattr(module, 'find_running_orchestrators', lambda: [dict(p) for p in processes])
+
+
 @contextmanager
 def open_fleet_client(fleet: FleetCensus = CENSUS) -> Iterator[FleetClient]:
     """The real app, configured over the fleet's roots and answered from the fleet.
+
+    It isolates the environment and installs a cache registry itself, so a
+    caller needs no fixture. It runs no sampler: the sweep measures routes,
+    not loops. The isolation spans the seeding as well as the serving, because
+    ``DashboardConfig`` reads its reconciliation and queue dirs from the
+    environment at every use.
 
     The config is installed inside the ``TestClient`` context, as
     ``_boundary_payloads._canned_roots`` does, so escalation URLs and every
@@ -1219,7 +1246,11 @@ def open_fleet_client(fleet: FleetCensus = CENSUS) -> Iterator[FleetClient]:
     if TERMINAL_WINDOW_ROOT not in {root.label for root in fleet.roots}:
         raise ValueError(f'the fleet must hold the {TERMINAL_WINDOW_ROOT!r} root the budget table names')
     app = dashboard.app.app
-    with TemporaryDirectory(prefix='payload-fleet-') as workdir:
+    with (
+        TemporaryDirectory(prefix='payload-fleet-') as workdir,
+        pytest.MonkeyPatch.context() as mp,
+    ):
+        apply_isolated_env(mp, Path(workdir) / 'app-startup')
         roots = _write_roots(Path(workdir), fleet)
         config = DashboardConfig(
             project_root=roots[0],
@@ -1231,21 +1262,15 @@ def open_fleet_client(fleet: FleetCensus = CENSUS) -> Iterator[FleetClient]:
         _seed_escalations(config, fleet, substrate, now=now)
         _seed_ledgers_and_stores(config, fleet, substrate, now=now)
         _seed_histories(config, fleet, substrate, now=now)
-        processes = _running_orchestrators(fleet, roots)
-        with pytest.MonkeyPatch.context() as mp:
-            for module in _bindings_of(mcp_tool_call, 'mcp_tool_call', _KNOWN_MCP_IMPORTERS):
-                mp.setattr(module, 'mcp_tool_call', substrate)
-            for module in _bindings_of(
-                find_running_orchestrators, 'find_running_orchestrators', _KNOWN_PS_IMPORTERS,
-            ):
-                mp.setattr(module, 'find_running_orchestrators', lambda: [dict(p) for p in processes])
+        _fake_seams(mp, substrate, _running_orchestrators(fleet, roots))
+        install_caches(CacheRegistry.build())
+        _clear_caches()
+        try:
+            with TestClient(app) as client:
+                app.state.config = config
+                yield FleetClient(client, fleet)
+        finally:
             _clear_caches()
-            try:
-                with TestClient(app) as client:
-                    app.state.config = config
-                    yield FleetClient(client, fleet)
-            finally:
-                _clear_caches()
         assert not substrate.refused(), (
             f'the app asked the payload fleet for {sorted(set(substrate.refused()))}, which it does '
             'not answer; a fan-out swallowed the refusal as an offline server, so some payload '
