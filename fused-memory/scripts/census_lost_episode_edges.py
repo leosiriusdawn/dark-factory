@@ -26,10 +26,14 @@ nothing was written; 2 bad arguments, or a port that is production's.
 
 from __future__ import annotations
 
+import json
+import sqlite3
 from collections import Counter, defaultdict
 from collections.abc import Sequence
+from contextlib import closing
 from dataclasses import dataclass
 from enum import StrEnum
+from pathlib import Path
 from typing import Any
 
 
@@ -157,3 +161,20 @@ def tally_graph(
             episode.content_chars for episode in snapshot.episodes if episode.uuid in minting
         ),
     )
+
+
+def requested_deletions(journal_path: Path) -> frozenset[str]:
+    """The edges a caller deleted by uuid, from fused_memory/services/write_journal.py's ``write_ops``."""
+    with closing(sqlite3.connect(f'{journal_path.resolve().as_uri()}?mode=ro', uri=True)) as journal:
+        rows = journal.execute(
+            'SELECT operation, params FROM write_ops INDEXED BY idx_wo_operation '
+            "WHERE operation IN ('delete_memory', 'remove_edges') AND success = 1"
+        ).fetchall()
+    deleted: set[str] = set()
+    for operation, raw_params in rows:
+        params = json.loads(raw_params)
+        if operation == 'remove_edges':
+            deleted.update(params['uuids'])
+        elif params['store'] == 'graphiti':
+            deleted.add(params['memory_id'])
+    return frozenset(deleted)
