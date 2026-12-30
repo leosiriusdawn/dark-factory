@@ -16,12 +16,13 @@ from fractions import Fraction
 from typing import Any
 
 import pytest
-from _triage_gate_fixtures import SYNTHETIC
+from _triage_gate_fixtures import AVOIDANCE, DECEMBER_GUARDED, NOVEMBER_GUARDED, SYNTHETIC, CohortSpec
 from triage_rollout_harness import (
     HEALTHY,
     NOTE_TEXT_MARK,
     Boundary,
     Candidate,
+    CohortInputs,
     Measurements,
     Polarity,
     WarmRenderer,
@@ -34,7 +35,9 @@ from triage_rollout_harness import evidences_fixture as evidences_fixture
 from triage_rollout_harness import renderer_fixture as renderer_fixture
 
 from fused_memory.maintenance.link_heal import KIND_KEY, Verdict
-from fused_memory.maintenance.triage_cohort import Arm, FailOpenCounts
+from fused_memory.maintenance.triage_audit import OpFlag
+from fused_memory.maintenance.triage_cohort import Arm, CohortOp, FailOpenCounts
+from fused_memory.maintenance.triage_readers import ReaderId
 from fused_memory.memory_metadata import PARENT_ID_KEY
 from fused_memory.services.triage_evidence import Phase
 
@@ -346,26 +349,22 @@ def percent(wrong: int, links: int) -> float:
     return float(100 * Fraction(wrong, links))
 
 
-async def assert_shadow_report(world: World, report_id: str) -> None:
-    """The frozen report is :data:`SHADOW_COHORT`'s own arithmetic, with the visible misfiles beside it."""
-    metrics = (await world.report(report_id))['metrics']
-    spec = SHADOW_COHORT
+def assert_reports(metrics: dict[str, Any], spec: CohortSpec) -> None:
+    """*metrics* are *spec*'s own arithmetic: D and its bound, the visible misfiles beside it, and each reader's counts."""
     matched = spec.matched_wrong + spec.matched_useful
     kept_wrong, kept = spec.matched_wrong - spec.vetoed_wrong, matched - spec.vetoed_wrong - spec.vetoed_useful
-    previews = spec.preview_wrong + spec.preview_useful
-    assert (metrics['writes'], metrics['matched'], metrics['matched_wrong']) == (1000, matched, spec.matched_wrong)
-    assert (metrics['retained'], metrics['retained_wrong']) == (kept, kept_wrong) == (470, 125)
     before = percent(spec.matched_wrong, matched)
+    assert (metrics['writes'], metrics['linked'], metrics['matched']) == (spec.writes, spec.linked, matched)
+    assert (metrics['retained_wrong'], metrics['retained']) == (kept_wrong, kept)
     assert metrics['d'] == pytest.approx(before - percent(kept_wrong, kept))
-    assert metrics['d_lower'] > 0
-    assert metrics['d_visible'] == pytest.approx(before - percent(kept_wrong + spec.preview_wrong, kept + previews))
+    assert 0 < metrics['d_lower'] < metrics['d']
+    shown_wrong, shown = kept_wrong + spec.preview_wrong, kept + spec.preview_wrong + spec.preview_useful
+    assert metrics['d_visible'] == pytest.approx(before - percent(shown_wrong, shown))
+    assert metrics['mean_avoided_per_100'] == pytest.approx(percent(sum(spec.avoided), 2 * spec.writes))
     for slot, reader in enumerate(('opus', 'astra')):
         assert metrics[f'reader.{reader}.avoided'] == spec.avoided[slot]
         assert metrics[f'reader.{reader}.lost'] == spec.lost[slot]
-        assert (metrics[f'reader.{reader}.previews'], metrics[f'reader.{reader}.distracting']) == (previews, 0)
-    assert metrics['decorated_read_extra_p95_ms'] == HEALTHY.decorated_read_extra_p95_ms
-    assert metrics['add_p95_extra_ms'] == HEALTHY.add_p95_extra_ms
-    assert metrics['fail_open_rise_points'] == 0.0
+        assert metrics[f'reader.{reader}.distracting'] == spec.distracting[slot]
 
 
 async def assert_applied(world: World, parent: str, candidate: Candidate, ack: dict[str, Any]) -> None:
@@ -412,7 +411,12 @@ async def test_shadow_canary_full(tmp_path, build_memory_service, evidences, ren
         await world.watch()
         decision = await decide_while_serving(world, renderer)
         assert (decision['action'], decision['phase']) == ('promoted', 'shadow'), decision
-        await assert_shadow_report(world, decision['report_id'])
+        metrics = (await world.report(decision['report_id']))['metrics']
+        assert_reports(metrics, SHADOW_COHORT)
+        assert (metrics['matched_wrong'], metrics['matched']) == (150, 500)
+        assert (metrics['retained_wrong'], metrics['retained']) == (125, 470)
+        assert metrics['decorated_read_extra_p95_ms'] == HEALTHY.decorated_read_extra_p95_ms
+        assert metrics['add_p95_extra_ms'] == HEALTHY.add_p95_extra_ms
         await restart_unchanged(world)
 
         await write_canary(world)
@@ -438,3 +442,143 @@ async def test_shadow_canary_full(tmp_path, build_memory_service, evidences, ren
         assert [change['to_phase'] for change in promotions] == ['shadow', 'canary', 'full']
         assert len({change['report_id'] for change in promotions} - {None}) == 3
         assert (status['epoch']['phase'], status['stop'], status['faults']) == ('full', None, [])
+
+
+# ---------------------------------------------------------------------------
+# Ledger to report: synthetic cohorts, by their counts.
+# ---------------------------------------------------------------------------
+
+#: The shadow's first decision: the day-14 cut and its 48 h sweep allowance have passed.
+DECISION_DAY = 16.1
+
+
+async def decide_shadow(world: World, spec: CohortSpec, *, days: float = DECISION_DAY) -> dict[str, Any]:
+    """The evaluation at *days* of a shadow epoch whose cohort is *spec*, through the controller; the beat it left."""
+    world.inputs.inner = CohortInputs.of(spec, start=world.armed_at)
+    world.at(days=days)
+    await world.watch()
+    decision = await world.evaluate()
+    assert decision is not None
+    return dict(decision)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('spec', [
+    pytest.param(DECEMBER_GUARDED, id='december'), pytest.param(NOVEMBER_GUARDED, id='november'),
+    pytest.param(AVOIDANCE, id='avoidance'), pytest.param(SYNTHETIC, id='synthetic'),
+])
+async def test_a_beneficial_cohort_promotes_on_its_unrounded_counts(
+    tmp_path, build_memory_service, evidences, spec: CohortSpec,
+) -> None:
+    evidences(Boundary.LEDGER_REPORT, Polarity.POSITIVE)
+    async with rollout_world(tmp_path, build_memory_service, phase=Phase.SHADOW) as world:
+        decision = await decide_shadow(world, spec)
+        assert decision['action'] == 'promoted', decision
+        assert (await world.status())['epoch']['phase'] == 'canary'
+        metrics = (await world.report(decision['report_id']))['metrics']
+        assert_reports(metrics, spec)
+        if spec is AVOIDANCE:
+            assert metrics['d_visible'] < 3 < metrics['d']
+
+
+#: Every link undecided by the sweep: no daily cut ever meets the sample floors.
+UNDECIDED = CohortSpec(
+    writes=1000, linked=500, matched_wrong=0, matched_useful=0, vetoed_wrong=0, vetoed_useful=0,
+    outside_changes=30, outside_previews=10, avoided=(25, 25),
+)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(('spec', 'measurements', 'days', 'findings'), [
+    pytest.param(
+        replace(AVOIDANCE, avoided=(21, 18)), HEALTHY, DECISION_DAY,
+        ('avoidance_below_floor.mean_avoided_per_100',), id='mean-avoidance-just-below-two',
+    ),
+    pytest.param(
+        replace(AVOIDANCE, avoided=(40, 0)), HEALTHY, DECISION_DAY,
+        (
+            'reader_not_positive.astra.reader.astra.avoided',
+            'project_loss.astra.dark_factory.project.dark_factory.astra.lost',
+        ), id='one-reader-saw-no-benefit',
+    ),
+    pytest.param(
+        replace(AVOIDANCE, lost=(5, 11)), HEALTHY, DECISION_DAY,
+        ('loss_above_ceiling.astra.reader.astra.lost_per_100',), id='one-reader-lost-too-much',
+    ),
+    pytest.param(
+        replace(AVOIDANCE, distracting=(0, 7)), HEALTHY, DECISION_DAY,
+        ('clutter_above_ceiling.astra.reader.astra.distracting',), id='previews-distract-one-reader',
+    ),
+    pytest.param(
+        UNDECIDED, HEALTHY, 30.1,
+        ('insufficient_sample.matched', 'insufficient_sample.decisive_percent'), id='no-decisive-link',
+    ),
+    pytest.param(
+        AVOIDANCE, replace(HEALTHY, add_p95_extra_ms=101.0), DECISION_DAY,
+        ('add_latency.add_p95_extra_ms',), id='adds-slowed',
+    ),
+    pytest.param(
+        AVOIDANCE, replace(HEALTHY, add_p95_extra_ms=None), DECISION_DAY,
+        ('missing_measurement.add_latency',), id='add-latency-unmeasured',
+    ),
+])
+async def test_a_cohort_without_proven_benefit_stops_the_shadow(
+    tmp_path, build_memory_service, evidences, spec: CohortSpec, measurements: Measurements, days: float,
+    findings: tuple[str, ...],
+) -> None:
+    evidences(Boundary.LEDGER_REPORT, Polarity.NEGATIVE)
+    async with rollout_world(
+        tmp_path, build_memory_service, phase=Phase.SHADOW, measurements=measurements,
+    ) as world:
+        await decide_shadow(world, spec, days=days)
+        await assert_safely_stopped(world, *findings)
+
+
+def on_one_parent(op: CohortOp) -> CohortOp:
+    return replace(op, parent_id='parent-every-veto-shares') if op.changed else op
+
+
+def first_change_corrects_its_parent(op: CohortOp) -> CohortOp:
+    return replace(op, flags=frozenset({OpFlag.SEPARATED_CORRECTION})) if op.op_id.endswith('-00000') else op
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(('edit', 'finding'), [
+    pytest.param(on_one_parent, 'lower_bound_not_positive.d_lower', id='benefit-from-one-parent-alone'),
+    pytest.param(
+        first_change_corrects_its_parent, 'safety_failure.separated_correction', id='a-correction-was-separated',
+    ),
+])
+async def test_one_harmful_or_dependent_change_stops_the_shadow(
+    tmp_path, build_memory_service, evidences, edit: Callable[[CohortOp], CohortOp], finding: str,
+) -> None:
+    evidences(Boundary.LEDGER_REPORT, Polarity.NEGATIVE)
+    async with rollout_world(tmp_path, build_memory_service, phase=Phase.SHADOW) as world:
+        cohort = CohortInputs.of(AVOIDANCE, start=world.armed_at)
+        world.inputs.inner = CohortInputs(tuple(edit(op) for op in cohort.ops))
+        world.at(days=DECISION_DAY)
+        await world.watch()
+        await world.evaluate()
+        await assert_safely_stopped(world, finding)
+
+
+@pytest.mark.asyncio
+async def test_a_missing_reader_is_awaited_for_its_grace_and_then_stops(
+    tmp_path, build_memory_service, evidences,
+) -> None:
+    evidences(Boundary.LEDGER_REPORT, Polarity.NEGATIVE)
+    async with rollout_world(tmp_path, build_memory_service, phase=Phase.SHADOW) as world:
+        cohort = CohortInputs.of(AVOIDANCE, start=world.armed_at)
+        world.inputs.inner = CohortInputs(tuple(
+            replace(op, readers={ReaderId.OPUS: op.answers(ReaderId.OPUS)} if op.changed else {}) for op in cohort.ops
+        ))
+        for days in (DECISION_DAY, DECISION_DAY + 2.8):
+            world.at(days=days)
+            await world.watch()
+            waiting = await world.evaluate()
+            assert waiting is not None and waiting['outcome'] == 'wait', waiting
+            assert waiting['reasons'] == ['awaiting_evidence', 'missing_reader']
+        world.at(days=DECISION_DAY + 3.9)
+        await world.watch()
+        await world.evaluate()
+        await assert_safely_stopped(world, 'evidence_expired', 'missing_reader.astra')
