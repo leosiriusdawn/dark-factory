@@ -446,6 +446,8 @@ class PublicationPlanned(AttemptEvent):
     def _facts(self, record: AttemptRecord, at: datetime) -> dict[str, object]:
         if record.stored is None:
             raise record.refusal(Refusal.UNSETTLED, 'no result is stored to publish')
+        if record.never_launched:
+            raise record.refusal(Refusal.MISMATCH, 'nothing was launched, so it is released, not published')
         _require_no_open_effects(record)
         return {'publication': self, 'published': ()}
 
