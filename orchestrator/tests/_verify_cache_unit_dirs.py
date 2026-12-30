@@ -100,6 +100,30 @@ def write_unit(
     return entered, end
 
 
+#: The first line of the trace of a program that started, and the trace of one strace could not start.
+STARTED_LINE = b'200 execve("/usr/bin/sh", ["sh", "-c", "exit 3"], 0x7ffd2427ab60 /* 100 vars */) = 0\n'
+NOT_STARTED_TRACE = (
+    b'200 execve("./bad", ["./bad"], 0x7ffc7bb76720 /* 100 vars */) = -1 ENOEXEC (Exec format error)\n'
+    b'200 +++ exited with 1 +++\n'
+)
+
+
+def write_later_run(
+    session_dir: Path, unit_dir: str, number: int, *, exit_code: int | None = 0, signal: int | None = None,
+    stopped: bool = False, started: bool = True, ended: bool = True, limit_seconds: float = 20.0,
+    wall_seconds: float = 2.0, unit_temp: str = '/nonexistent/df-unit-later',
+) -> None:
+    """One later run of the unit in *unit_dir* as its grant and the client leave it: its journal records
+    and its trace."""
+    journal.append(session_dir, journal.LaterRunGranted(unit_dir, number, limit_seconds, unit_temp))
+    directory = journal.later_run_directory(session_dir, unit_dir, number)
+    directory.mkdir(parents=True)
+    (directory / journal.TRACE).write_bytes(STARTED_LINE if started else NOT_STARTED_TRACE)
+    if ended:
+        journal.append(session_dir, journal.LaterRunEnded(
+            unit_dir, number, None if signal is not None else exit_code, signal, stopped, wall_seconds))
+
+
 @contextmanager
 def held(lock: Path) -> Iterator[None]:
     """Holds *lock* as a running tracer or collector does."""
