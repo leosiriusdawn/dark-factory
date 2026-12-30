@@ -41,6 +41,7 @@ from fused_memory.services.triage_evidence import (
     PurgeReport,
     Receipt,
     ReceiptState,
+    SeparationCheck,
     SettleOutcome,
     SettleResult,
     Tally,
@@ -54,6 +55,7 @@ from fused_memory.services.triage_evidence import (
     TrialPair,
     TrialRecord,
     TrialState,
+    UncheckedSeparation,
     WatermarkSource,
     WorkPriority,
     WorkState,
@@ -2044,6 +2046,105 @@ class TestEvaluatedTrials:
             await store.evaluated_trials(epoch.epoch_id, limit=MAX_PAGE + 1)
         with pytest.raises(ValueError):
             await store.evaluated_trials(epoch.epoch_id, limit=0)
+
+
+def _separated(action: ObservedAction = ObservedAction.STANDALONE) -> ShadowVerdict:
+    return _verdict(action=action, keep_reason=None, keep_check=None)
+
+
+class TestSeparationChecks:
+    """A separation's two facts about the live stores are looked up once, after it settled, and kept."""
+
+    async def _unchecked_keys(self, store: TriageStore, limit: int = 10) -> list[str]:
+        return [found.trial.key.write_key for found in await store.unchecked_separations(limit)]
+
+    @pytest.mark.asyncio
+    async def test_settled_separations_await_a_check_oldest_settled_first(self, roomy_store: TriageStore):
+        epoch = await _shadow(roomy_store)
+        later = await _settled_with(
+            roomy_store, epoch, 'wk-later', 5, verdict=_separated(ObservedAction.STANDALONE_WITH_PREVIEW),
+        )
+        earlier = await _settled_with(roomy_store, epoch, 'wk-earlier', 1, verdict=_separated())
+
+        found = await roomy_store.unchecked_separations(10)
+
+        assert found == (
+            UncheckedSeparation(
+                trial=dataclasses.replace(earlier, work=WorkState.DONE),
+                action=ObservedAction.STANDALONE, child_text=NOTE_CHILD + ' [wk-earlier]',
+            ),
+            UncheckedSeparation(
+                trial=dataclasses.replace(later, work=WorkState.DONE),
+                action=ObservedAction.STANDALONE_WITH_PREVIEW, child_text=NOTE_CHILD + ' [wk-later]',
+            ),
+        )
+        assert await self._unchecked_keys(roomy_store, 1) == ['wk-earlier']
+        assert NOTE_CHILD not in repr(found)
+
+    @pytest.mark.asyncio
+    async def test_a_trial_with_nothing_to_check_is_left_out(self, roomy_store: TriageStore):
+        epoch = await _shadow(roomy_store)
+        await _settled_with(roomy_store, epoch, 'wk-kept', 0, verdict=_verdict())
+        await _settled_with(roomy_store, epoch, 'wk-pending', 1)
+        offered = await _enrolled(roomy_store, _measured_offer(epoch, 'wk-offered', _minutes(2), pair=_pair()))
+        await roomy_store.finish_work(offered.key, verdict=_separated())
+        await _settled_with(roomy_store, epoch, 'wk-erased', 3, verdict=_separated())
+        await roomy_store.erase_memory('m-wk-erased', at=_minutes(4))
+
+        assert await self._unchecked_keys(roomy_store) == []
+
+        await _settled_with(roomy_store, epoch, 'wk-purged', 5, verdict=_separated())
+        assert await self._unchecked_keys(roomy_store) == ['wk-purged']
+        await roomy_store.purge_expired(_minutes(5) + timedelta(days=36), limit=10)
+        assert await self._unchecked_keys(roomy_store) == []
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('readable', [None, True, False])
+    async def test_the_first_check_of_a_trial_stands(self, roomy_store: TriageStore, readable: bool | None):
+        epoch = await _shadow(roomy_store)
+        trial = await _settled_with(roomy_store, epoch, 'wk-c', 0, verdict=_separated())
+        await _settled_with(roomy_store, epoch, 'wk-d', 1, verdict=_separated())
+        check = SeparationCheck(duplicate=True, readable=readable, checked_at=_minutes(2))
+
+        await roomy_store.record_separation_check(trial.key, check)
+        await roomy_store.record_separation_check(
+            trial.key, SeparationCheck(duplicate=False, readable=None, checked_at=_minutes(3)),
+        )
+
+        assert await self._unchecked_keys(roomy_store) == ['wk-d']
+        async with _restarted(roomy_store) as second:
+            rows = await second.evaluated_trials(epoch.epoch_id, limit=10)
+            evidence = await second.trial_evidence('op-wk-c')
+        assert [row.evidence.check for row in rows] == [check, None]
+        assert evidence is not None
+        assert evidence.check == check
+
+
+class TestEndedTrialStates:
+    """The paged read answers any final state on request, and settled trials only by default."""
+
+    @pytest.mark.asyncio
+    async def test_failed_and_ambiguous_trials_page_with_their_measures(self, roomy_store: TriageStore):
+        epoch = await _shadow(roomy_store)
+        await _settled_with(roomy_store, epoch, 'wk-s', 0)
+        for minute, (write_key, state) in enumerate(
+            {'wk-f': ReceiptState.FAILED, 'wk-a': ReceiptState.DURABLE}.items(), start=1,
+        ):
+            await _enrolled(roomy_store, _measured_offer(epoch, write_key, _minutes(minute), pair=_pair()))
+            await roomy_store.settle(_receipt(f'op-{write_key}', _minutes(minute), state=state, ids=()))
+        ended = frozenset({TrialState.FAILED, TrialState.AMBIGUOUS})
+
+        first = await roomy_store.evaluated_trials(epoch.epoch_id, limit=1, states=ended)
+        rest = await roomy_store.evaluated_trials(
+            epoch.epoch_id, after=first[-1].cursor, limit=10, states=ended,
+        )
+
+        assert [(row.evidence.record.key.write_key, row.evidence.record.state) for row in (*first, *rest)] == [
+            ('wk-f', TrialState.FAILED), ('wk-a', TrialState.AMBIGUOUS),
+        ]
+        assert all(row.evidence.measures == _measures() for row in (*first, *rest))
+        default = await roomy_store.evaluated_trials(epoch.epoch_id, limit=10)
+        assert [row.evidence.record.key.write_key for row in default] == ['wk-s']
 
 
 class TestRelatedNoteReference:
