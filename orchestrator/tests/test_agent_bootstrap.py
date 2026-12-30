@@ -19,7 +19,12 @@ from _agent_host_scene import (
 )
 
 from orchestrator.agent_bootstrap import AgentHostRefused
-from orchestrator.agent_host_readiness import MAX_OBSERVED_CHARS, AgentHostReport, Finding, Requirement
+from orchestrator.agent_host_readiness import (
+    MAX_OBSERVED_CHARS,
+    AgentHostReport,
+    Finding,
+    Requirement,
+)
 from orchestrator.agent_protocol import protocol_identity
 
 pytestmark = pytest.mark.medium
