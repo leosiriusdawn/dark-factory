@@ -19,6 +19,7 @@ from typing import Any, NamedTuple
 
 import pytest
 from _golden_plan import GOLDEN_PLAN, SHAPES, GoldenPlanError, golden_plan
+from shared.testing_git_checkout import git, git_main_repo
 from test_warm_lane_scripts_shipped import _BASH, WARM_LANE_SCRIPT_DIR, _sanitized_env
 
 pytestmark = pytest.mark.medium
@@ -229,6 +230,146 @@ class TestUnreadableRecordIsUnknown:
         )
         assert (proc.returncode, proc.stdout) == (4, '')
         assert proc.stderr == f'read_plan_record.py: {missing}: No such file or directory\n'
+
+
+def _commit(lane: Path, name: str, content: str | None = None) -> str:
+    """Commit *name* on the lane's current branch; the new full sha."""
+    (lane / name).write_text(f'{name if content is None else content}\n')
+    git(lane, 'add', name)
+    git(lane, 'commit', '-q', '-m', f'commit {name}')
+    return _head(lane)
+
+
+def _head(lane: Path) -> str:
+    return git(lane, 'rev-parse', 'HEAD').strip()
+
+
+def _commit_off_branch(lane: Path, name: str, content: str | None = None) -> str:
+    """Commit *name* where no ref reaches it: present in the object DB, dangling."""
+    branch = git(lane, 'branch', '--show-current').strip()
+    git(lane, 'checkout', '-q', '--detach')
+    sha = _commit(lane, name, content)
+    git(lane, 'checkout', '-q', branch)
+    return sha
+
+
+def _is_ancestor_of_head(lane: Path, sha: str) -> bool:
+    proc = subprocess.run(
+        ['git', '-C', str(lane), 'merge-base', '--is-ancestor', sha, 'HEAD'],
+        capture_output=True, timeout=60,
+    )
+    assert proc.returncode in (0, 1), proc.stderr
+    return proc.returncode == 0
+
+
+def _record_done(lane: Path, *commits: str) -> Path:
+    """Write a plan whose steps are done at *commits*, in order, then one pending."""
+    done = [f'step:step-{n}:done:{commit}' for n, commit in enumerate(commits, start=1)]
+    return _write_plan(lane, golden_plan('77', [*done, 'step:step-9:pending:']))
+
+
+@pytest.fixture
+def lane(tmp_path: Path) -> Path:
+    """A git repo on ``task/77`` with one commit of its own."""
+    repo = git_main_repo(tmp_path / 'lane')
+    git(repo, 'checkout', '-q', '-b', 'task/77')
+    _commit(repo, 'base-work')
+    return repo
+
+
+class TestVerdict:
+    """Where the anchor's work is, judged from the lane's own HEAD."""
+
+    @pytest.mark.parametrize('width', [40, 10])
+    def test_ok_when_the_branch_descends_from_the_anchor(self, lane: Path, width: int) -> None:
+        anchor = _commit(lane, 'anchor-work')
+        _commit(lane, 'later-work')
+        _record_done(lane, anchor[:width])
+        assert _plan_sync(lane) == PlanSync('OK', '', '', 'step-1', anchor[:width], '77')
+
+    def test_rewritten_when_a_rebase_gave_the_patch_a_new_sha(self, lane: Path) -> None:
+        anchor = _commit_off_branch(lane, 'anchor-work')
+        _commit(lane, 'base-moves-on')
+        git(lane, 'cherry-pick', anchor)
+        assert not _is_ancestor_of_head(lane, anchor)
+        _record_done(lane, anchor)
+        assert _plan_sync(lane)[:3] == ('REWRITTEN', '', '')
+
+    def test_stranded_when_the_branch_holds_other_work(self, lane: Path) -> None:
+        anchor = _commit_off_branch(lane, 'anchor-work')
+        _commit(lane, 'foreign-tip')
+        assert git(lane, 'cat-file', '-t', anchor) == 'commit\n'
+        assert not _is_ancestor_of_head(lane, anchor)
+        _record_done(lane, anchor[:10])
+        assert _plan_sync(lane) == PlanSync('STRANDED', '', '', 'step-1', anchor[:10], '77')
+
+    def test_stranded_is_a_false_alarm_after_a_conflicted_rebase(self, lane: Path) -> None:
+        """The documented limit: resolving a conflict changes the patch.
+
+        README.md "Delta 22" in orchestrator/scripts/warm-lane/ measures how
+        often this happens and why no subject-line fallback replaces it.
+        """
+        anchor = _commit_off_branch(lane, 'base-work', 'anchor edit')
+        _commit(lane, 'base-work', 'upstream edit')
+        _commit(lane, 'base-work', 'upstream edit, anchor edit')
+        _record_done(lane, anchor)
+        assert _plan_sync(lane).state == 'STRANDED'
+
+    def test_unknown_when_the_repo_does_not_hold_the_anchor(self, lane: Path) -> None:
+        absent = '0123456789' * 4
+        _record_done(lane, absent)
+        assert _plan_sync(lane)[:3] == ('UNKNOWN', f'anchor-object-absent:{absent}', '')
+
+    def test_unknown_when_the_anchor_is_a_root_commit(self, lane: Path) -> None:
+        root = git(lane, 'rev-parse', 'main').strip()
+        git(lane, 'checkout', '-q', '--orphan', 'unrelated')
+        _commit(lane, 'unrelated-root')
+        assert not _is_ancestor_of_head(lane, root)
+        _record_done(lane, root)
+        assert _plan_sync(lane)[:3] == ('UNKNOWN', f'equivalence-undecidable:{root}', '')
+
+    def test_unknown_when_the_anchor_is_a_merge(self, lane: Path) -> None:
+        base = _head(lane)
+        side = _commit_off_branch(lane, 'side-work')
+        git(lane, 'merge', '-q', '--no-ff', '-m', 'merge side work', side)
+        merge = _head(lane)
+        git(lane, 'reset', '-q', '--hard', base)
+        assert git(lane, 'cherry', 'HEAD', merge, f'{merge}^') == f'+ {side}\n', (
+            'git no longer reports a merge as its side commit, so this case pins nothing'
+        )
+        _record_done(lane, merge)
+        assert _plan_sync(lane)[:3] == ('UNKNOWN', f'equivalence-undecidable:{merge}', '')
+
+    def test_only_the_last_done_entry_is_judged(self, lane: Path) -> None:
+        dangling = _commit_off_branch(lane, 'abandoned-work')
+        reachable = _commit(lane, 'anchor-work')
+        assert not _is_ancestor_of_head(lane, dangling)
+        _record_done(lane, dangling, reachable)
+        assert _plan_sync(lane)[:4] == ('OK', '', '', 'step-2')
+
+    def test_a_stranded_read_changes_no_ref_and_no_plan(self, lane: Path) -> None:
+        record = _record_done(lane, _commit_off_branch(lane, 'anchor-work'))
+        _commit(lane, 'foreign-tip')
+        before = git(lane, 'show-ref', '--head'), record.read_bytes(), record.stat().st_mtime_ns
+        assert _plan_sync(lane).state == 'STRANDED'
+        after = git(lane, 'show-ref', '--head'), record.read_bytes(), record.stat().st_mtime_ns
+        assert after == before
+
+
+@pytest.mark.parametrize(
+    ('plan_task_id', 'backing_id', 'binding'),
+    [
+        ('5876', '5876', 'MATCH'),
+        ('5866', '5632', 'MISMATCH'),
+        ('05876', '5876', 'MISMATCH'),
+        ('', '5876', '-'),
+        ('5876', '', '-'),
+        ('', '', '-'),
+    ],
+)
+def test_plan_task_binding(plan_task_id: str, backing_id: str, binding: str) -> None:
+    call = f'plan_task_binding {shlex.quote(plan_task_id)} {shlex.quote(backing_id)}'
+    assert _run_lib(call) == binding
 
 
 class TestGoldenPlanBuilder:
