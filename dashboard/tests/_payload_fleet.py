@@ -449,6 +449,16 @@ CENSUS = FleetCensus(
 TERMINAL_WINDOW_ROOT = 'dark-factory'
 """The root the budgeted ``?terminal=`` request names; it must be in the census."""
 
+SMALL_CENSUS = replace(
+    CENSUS,
+    roots=(RootCensus(TERMINAL_WINDOW_ROOT, {TaskStatus.PENDING: 1}, {TaskStatus.DONE: 1}),),
+    reconciliation_escalations=1,
+    burndown=replace(CENSUS.burndown, samples_per_root=1),
+    quality=QualityShape(landings=1, modules=1, snapshot_diff_chars=100),
+    memory_evals=(),
+)
+"""One root and one active task, for tests of the harness itself. No budget is measured over it."""
+
 SNAPSHOT_DIFF_POINT = 'payload-fleet-nightly'
 """The seeded snapshot point of TERMINAL_WINDOW_ROOT whose diff the budgeted ``/quality/snapshot-diff`` request names."""
 
