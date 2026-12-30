@@ -99,12 +99,11 @@ async def test_every_call_the_fleet_cannot_answer_raises_and_is_recorded(
 ) -> None:
     mcp = FleetMcp(SMALL_CENSUS, {}, [_FUSED_MEMORY_URL], now=datetime.now(UTC))
 
-    with pytest.raises((LookupError, AssertionError)):
+    with pytest.raises((LookupError, AssertionError), match=not_held):
         await mcp(None, url, tool, args)
 
     (refusal,) = mcp.refused()
     assert tool in refusal
-    assert not_held in refusal
 
 
 @pytest.mark.medium
