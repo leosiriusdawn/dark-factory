@@ -19,7 +19,14 @@ from pathlib import Path
 from typing import NoReturn
 
 import pytest
-from orchestrator.verify_cache.units import client_setup, collector, decide, journal, parts
+from orchestrator.verify_cache.units import (
+    client_setup,
+    collector,
+    decide,
+    journal,
+    later_runs,
+    parts,
+)
 from orchestrator.verify_cache.units import documents as docs
 from orchestrator.verify_cache.units import session as session_report
 from orchestrator.verify_cache.units.observations import (
@@ -248,6 +255,91 @@ def _hold(session_dir: Path, cited: docs.CitedRun) -> docs.CitedRun:
     return cited
 
 
+FAILED = _collected('u-000009', 'scripts/size.sh', ended=docs.TestUnitEnding.FAILED, exit_code=7, reasons=frozenset({R.FAILED}))
+
+
+def _failed_though_held(session_dir: Path) -> None:
+    """FAILED entered, ended and collected, having held a recording whose run took a second and whose
+    command was its own."""
+    cited = _hold(session_dir, docs.CitedRun(docs.Citation(1, 1), _recording(FAILED.test_unit)))
+    decide.write_decision(session_dir, decide.Decided(
+        FAILED.test_unit, FAILED.unit_class, docs.TestUnitDecision.WOULD_REPLAY, docs.DecisionReason.HELD, cited,
+    ))
+    _with_collected(session_dir, FAILED, command_matched=True)
+
+
+def _later_run_ended(session_dir: Path, number: int, exit_code: int) -> None:
+    """What the grant and the client leave of FAILED's later run *number*, its test having started."""
+    journal.append(session_dir, journal.LaterRunGranted(FAILED.unit_dir, number, 20.0, '/scratch/units/df-unit-later'))
+    directory = journal.later_run_directory(session_dir, FAILED.unit_dir, number)
+    directory.mkdir()
+    (directory / journal.TRACE).write_text('200 execve("/usr/bin/sh", ["sh"], 0x7ffd2427ab60 /* 9 vars */) = 0\n')
+    journal.append(session_dir, journal.LaterRunEnded(FAILED.unit_dir, number, exit_code, None, False, 1.0))
+
+
+def _limit_file(session_dir: Path, number: int) -> Path:
+    return journal.later_run_directory(session_dir, FAILED.unit_dir, number) / journal.LATER_LIMIT
+
+
+class TestLaterRun:
+    def _asked(self, session_dir: Path, number: int, *more: str) -> int:
+        return df_verify_units.main([
+            'later-run', '--session', str(session_dir), '--unit', FAILED.test_unit, '--unit-dir', FAILED.unit_dir,
+            '--unit-temp', '/scratch/units/df-unit-later', '--number', str(number), '--first-seconds', '1.25',
+            '--elapsed', '1.5', *more,
+        ], seams=_seams())
+
+    def test_a_granted_run_leaves_its_limit_for_the_client(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        session_dir = _session_dir(tmp_path, capsys)
+        _failed_though_held(session_dir)
+
+        assert self._asked(session_dir, 1) == 0
+
+        assert float(_limit_file(session_dir, 1).read_text()) == pytest.approx(later_runs.cap(1.25))
+        assert capsys.readouterr() == ('', '')
+
+    def test_with_too_little_time_it_exits_0_leaves_no_limit_and_says_why(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        session_dir = _session_dir(tmp_path, capsys)
+        _failed_though_held(session_dir)
+
+        assert self._asked(session_dir, 1, '--limit', '3') == 0
+
+        assert not _limit_file(session_dir, 1).exists()
+        said = capsys.readouterr().err
+        assert FAILED.test_unit in said and '1.5s are left of --limit' in said, said
+
+    def test_once_two_agree_it_exits_0_and_says_nothing(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        session_dir = _session_dir(tmp_path, capsys)
+        _failed_though_held(session_dir)
+        for number in (1, 2):
+            _later_run_ended(session_dir, number, 7)
+
+        assert self._asked(session_dir, 3) == 0
+
+        assert not _limit_file(session_dir, 3).exists()
+        assert capsys.readouterr() == ('', '')
+
+    @pytest.mark.parametrize('damaged', ['decision', 'session'])
+    def test_a_decision_or_a_session_that_cannot_be_read_exits_1_naming_the_unit(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str], damaged: str,
+    ) -> None:
+        session_dir = _session_dir(tmp_path, capsys)
+        _failed_though_held(session_dir)
+        decided = session_dir / journal.DECIDED_DIR / decide.decision_key(FAILED.test_unit) / journal.DECISION
+        (decided if damaged == 'decision' else session_dir / journal.SESSION_FILE).write_text('{}')
+
+        assert self._asked(session_dir, 1) == 1
+
+        assert FAILED.test_unit in capsys.readouterr().err
+        assert not _limit_file(session_dir, 1).exists()
+
+
 def _replayed(session_dir: Path, recording: docs.RecordedRun) -> None:
     """*recording*'s unit decided to replay from it, and replayed."""
     cited = _hold(session_dir, docs.CitedRun(docs.Citation(1, 1), recording))
@@ -424,6 +516,26 @@ class TestClose:
         assert set(asyncio.run(_store(session_dir).recordings(['scripts/voided.sh', 'scripts/kept.sh']))) == {
             'scripts/kept.sh',
         }
+
+    def test_close_prints_each_divergence_evicts_and_pins_its_unit_and_the_next_session_pins_it(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        session_dir = _session_dir(tmp_path, capsys)
+        asyncio.run(_store(session_dir).record_runs([_recording(FAILED.test_unit)], host='h1', evidence_event_id=1, run_id='s0'))
+        _failed_though_held(session_dir)
+        for number, exit_code in enumerate((7, 0, 7), start=1):
+            _later_run_ended(session_dir, number, exit_code)
+
+        assert df_verify_units.main(['close', '--session', str(session_dir)], seams=_seams()) == 0
+
+        assert capsys.readouterr().out.splitlines()[-1] == (
+            f'divergence missed_input {FAILED.test_unit}, later runs: failed passed failed')
+        assert asyncio.run(_store(session_dir).recordings([FAILED.test_unit])) == {}
+        [pin] = asyncio.run(_store(session_dir).pins())
+        assert (pin.subject, pin.divergence, pin.task) == (FAILED.test_unit, docs.DivergenceKind.MISSED_INPUT, None)
+        following = df_verify_units.new_session(
+            session_dir.parents[1], '/opt/c', on=frozenset(), role='task', seams=_seams())
+        assert _load(following.directory).pinned_units == {FAILED.test_unit}
 
     def test_close_marks_in_the_private_store_a_recording_whose_command_differed_under_its_launch(
         self, tmp_path: Path, capsys: pytest.CaptureFixture[str],
