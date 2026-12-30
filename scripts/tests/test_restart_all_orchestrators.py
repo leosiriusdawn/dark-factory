@@ -435,7 +435,9 @@ def _install_fixed_epoch(bin_dir, epoch):
 
 
 def _install_spawn_latency(bin_dir, secs, *, until_first_poll_in=None):
-    """Shadow `python3` with a shim that sleeps *secs*, then execs the real one.
+    """Shadow `python3` with a shim that sleeps *secs*, logs the start, then
+    execs the real one. With *secs* 0 it only logs: the count
+    `_own_time_charging_each_start` charges for.
 
     bin_dir is first on the script's PATH, so this delays every interpreter
     start the sweep makes: the fake systemctl (`#!/usr/bin/env python3`) and
@@ -445,16 +447,16 @@ def _install_spawn_latency(bin_dir, secs, *, until_first_poll_in=None):
     cannot find itself, nor a virtual-clock `sleep` installed beside it.
 
     Given *until_first_poll_in*, a gate's poll ledger, only the starts made
-    while that ledger is still empty are delayed: those before the first poll.
+    while that ledger is still empty are delayed and logged: those before the
+    first poll.
 
     The fleet_coordination lease CLI (`python3 -m shared.fleet_coordination`)
-    is never delayed. The sweep makes five such starts before its first
-    systemctl call, and none of them is progress the stall probe can see, so
-    starving them would report a correct sweep as stalled before it began.
+    is never delayed nor logged. The sweep makes five such starts before its
+    first systemctl call, and none of them is progress the stall probe can see,
+    so starving them would report a correct sweep as stalled before it began.
 
-    Each delayed start appends one line to `_delayed_starts_ledger(bin_dir)`:
-    concurrent gates overlap their starts, so wall time alone cannot show that
-    every start was delayed.
+    Each logged start appends one line to `_start_log(bin_dir)`: concurrent
+    gates overlap their starts, so wall time alone cannot count them.
     """
     real = shutil.which("python3")
     if real is None:
@@ -462,8 +464,8 @@ def _install_spawn_latency(bin_dir, secs, *, until_first_poll_in=None):
     real_sleep = shutil.which("sleep")
     if real_sleep is None:
         pytest.fail("no sleep on PATH for the spawn-latency shim to delay with")
-    ledger = shlex.quote(str(_delayed_starts_ledger(bin_dir)))
-    delay = f"{shlex.quote(real_sleep)} {secs} && echo >> {ledger}"
+    start_log = shlex.quote(str(_start_log(bin_dir)))
+    delay = f"{shlex.quote(real_sleep)} {secs} && echo >> {start_log}"
     if until_first_poll_in is not None:
         # Grouped: `[ -s t ] || sleep && echo` would still log an undelayed start.
         delay = f"[ -s {shlex.quote(str(until_first_poll_in))} ] || {{ {delay}; }}"
@@ -476,18 +478,31 @@ def _install_spawn_latency(bin_dir, secs, *, until_first_poll_in=None):
     shim.chmod(0o755)
 
 
-def _delayed_starts_ledger(bin_dir):
-    return bin_dir.parent / "spawn-latency-delayed-starts"
+def _start_log(bin_dir):
+    return bin_dir.parent / "python3-starts"
 
 
-def _delayed_starts(bin_dir) -> int:
-    ledger = _delayed_starts_ledger(bin_dir)
-    return len(ledger.read_text().splitlines()) if ledger.exists() else 0
+def _logged_starts(bin_dir) -> int:
+    start_log = _start_log(bin_dir)
+    return len(start_log.read_text().splitlines()) if start_log.exists() else 0
+
+
+def _own_time_charging_each_start(
+    starts: Callable[[], int], latency_secs: float,
+) -> Callable[[int], Callable[[], float]]:
+    """A stall_clock on which every interpreter start *starts* counts costs
+    *latency_secs* more than the process tree's own time, as if it had slept."""
+
+    def clock_for(pid: int) -> Callable[[], float]:
+        own_time = ProcessTreeOwnTimeClock(pid)
+        return lambda: own_time() + latency_secs * starts()
+
+    return clock_for
 
 
 def test_the_first_poll_spawn_latency_shim_logs_only_the_starts_it_delays(tmp_path):
     """Under until_first_poll_in, a start made once the poll ledger is
-    non-empty is neither delayed nor logged, so `_delayed_starts` counts
+    non-empty is neither delayed nor logged, so `_logged_starts` counts
     exactly the delayed starts."""
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
@@ -496,24 +511,39 @@ def test_the_first_poll_spawn_latency_shim_logs_only_the_starts_it_delays(tmp_pa
     shim = [str(bin_dir / "python3"), "-c", "pass"]
 
     subprocess.run(shim, check=True, timeout=30)
-    assert _delayed_starts(bin_dir) == 1
+    assert _logged_starts(bin_dir) == 1
     trace.write_text(f"idle\t{UNIT_R}\n")
     subprocess.run(shim, check=True, timeout=30)
-    assert _delayed_starts(bin_dir) == 1, "an undelayed start was logged as delayed"
+    assert _logged_starts(bin_dir) == 1, "an undelayed start was logged as delayed"
 
 
 def _run_four_interpreter_starts(tmp_path, *, progress, then=""):
     """Run a child that starts python3 four times through the start log, then
     *then*. Each start is charged far more than the child can really spend, so
-    only the charges can spend the stall bound."""
+    only the charges can spend the stall bound. The child waits for the second
+    progress read: the first one arms the bound, and a start made before it
+    would be charged to nothing."""
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
     _install_spawn_latency(bin_dir, 0)
+    armed = tmp_path / "armed"
+    reads = itertools.count(1)
+
+    def releasing_progress():
+        if next(reads) == 2:
+            armed.touch()
+        return progress(bin_dir)
+
     return run_in_new_session_while_progressing(
-        ["sh", "-c", f"for start in 1 2 3 4; do python3 -c pass; done; {then}"],
-        progress=lambda: progress(bin_dir),
+        [
+            "sh", "-c",
+            'until [ -e "$1" ]; do sleep 0.01; done; '
+            f"for start in 1 2 3 4; do python3 -c pass; done; {then}",
+            "sh", str(armed),
+        ],
+        progress=releasing_progress,
         stall_timeout=10_000,
-        stall_clock=_own_time_charging_each_start(lambda: _delayed_starts(bin_dir), 3_000),
+        stall_clock=_own_time_charging_each_start(lambda: _logged_starts(bin_dir), 3_000),
         env={**os.environ, "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}"},
     )
 
@@ -526,10 +556,10 @@ def test_interpreter_starts_alone_spend_the_charged_stall_bound(tmp_path):
 
 
 def test_charged_interpreter_starts_never_stall_a_child_that_keeps_progressing(tmp_path):
-    result = _run_four_interpreter_starts(tmp_path, progress=_delayed_starts)
+    result = _run_four_interpreter_starts(tmp_path, progress=_logged_starts)
 
     assert result.returncode == 0, result.stderr
-    assert _delayed_starts(tmp_path / "bin") == 4, "fewer charged starts would not outlast the bound"
+    assert _logged_starts(tmp_path / "bin") == 4, "fewer charged starts would not outlast the bound"
 
 
 def _assert_genuinely_starved(*, sweep_secs, starts, latency_secs, latency_name, whole_run_bound_secs):
@@ -669,6 +699,37 @@ def _run_sweep_while_progressing(
         exc.add_note(f"stdout={_decode(exc.stdout)!r}")
         exc.add_note(f"stderr={_decode(exc.stderr)!r}")
         raise
+
+
+def _run_starved_sweep(
+    bin_dir, state_path, fleet_dir, trace_path, *extra_args, env, start_latency_secs,
+    stall_timeout=_SWEEP_STALL_TIMEOUT_SECS,
+):
+    """`_run_sweep_while_progressing` as if every python3 start took
+    *start_latency_secs* longer: a sweep that keeps making progress must
+    complete however slow its interpreter starts are. The latency is charged to
+    the stall clock rather than slept, so it costs the test nothing."""
+    _install_spawn_latency(bin_dir, 0)
+    result = _run_sweep_while_progressing(
+        bin_dir, state_path, fleet_dir, trace_path, *extra_args, env=env,
+        stall_timeout=stall_timeout,
+        stall_clock=_own_time_charging_each_start(
+            lambda: _logged_starts(bin_dir), start_latency_secs,
+        ),
+    )
+    logged = _logged_starts(bin_dir)
+    recorded = len(_load_state(state_path)["calls"]) + len(read_drain_poll_trace(trace_path))
+    assert logged >= recorded, (
+        f"the sweep recorded {recorded} python3 starts (fake systemctl calls plus "
+        f"drain_check.py polls) but only {logged} went through the shim, so some were never "
+        f"charged. stdout={result.stdout!r} stderr={result.stderr!r}"
+    )
+    assert logged * start_latency_secs > stall_timeout, (
+        f"{logged} starts charged {start_latency_secs}s each come to "
+        f"{logged * start_latency_secs}s, inside the {stall_timeout}s stall bound: a bound of "
+        "that size on the whole run would not have killed this sweep, so it was not starved"
+    )
+    return result
 
 
 # Well above a loaded host's pre-poll interpreter starts, well below the module's pytest timeout.
@@ -3729,7 +3790,7 @@ def _assert_each_units_cap_counts_from_its_own_request(
     assert "sweep-wide drain verify-wait ceiling spent" not in result.stdout, (
         f"the per-unit cap, not the sweep-wide ceiling, must restart the units. {context}"
     )
-    return sweep_secs, len(_load_state(state_path)["calls"]) + len(polls), _delayed_starts(bin_dir)
+    return sweep_secs, len(_load_state(state_path)["calls"]) + len(polls), _logged_starts(bin_dir)
 
 
 def test_each_units_verify_wait_cap_counts_from_its_own_request(tmp_path):
@@ -4136,7 +4197,7 @@ def _assert_a_ceiling_spent_between_units_is_announced_at_the_next_units_entry(
     assert f"awaiting in-flight merge verify on {UNIT_SELF}" not in out, context
     state = _load_state(state_path)
     assert _held_own_request_at_each_restart(state), context
-    return sweep_secs, len(state["calls"]) + len(polls), _delayed_starts(bin_dir)
+    return sweep_secs, len(state["calls"]) + len(polls), _logged_starts(bin_dir)
 
 
 def test_a_ceiling_spent_between_units_is_announced_at_the_next_units_entry(tmp_path):
