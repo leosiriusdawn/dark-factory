@@ -261,7 +261,7 @@ def _units_verdict(
     for test in held.build.tests:
         test_unit = rust_unit_id(program, test)
         runs = recordings.runs_of(test_unit)
-        decided = decide.decide(unit_class, test_unit, session, runs, lambda cited: _run_holds(cited, identity, now))
+        decided = decide.decide(unit_class, test_unit, session, runs, lambda cited: _why_not_held(cited, identity, now))
         if decided.held is None:
             differed = _differed(runs[0].run.launch, now.launch) if runs else ()
             return Built(program, BuildReason.UNIT_RUNS, test_unit, decided.reason, differed)
@@ -278,14 +278,14 @@ def _build_holds(cited: CitedBuild, now: _Now) -> bool:
     )
 
 
-def _run_holds(cited: CitedRun, identity: str, now: _Now) -> bool:
-    """Whether *cited* holds before the build: not of no use to begin, made under this launch, with
+def _why_not_held(cited: CitedRun, identity: str, now: _Now) -> decide.NotHeld | None:
+    """None when *cited* holds before the build: not of no use to begin, made under this launch, with
     *identity* as its code, and every observation but those of its own program answering again."""
     run = cited.run
     if cited.of_no_use_to_begin or run.launch != now.launch:
-        return False
+        return decide.NotHeld(None)
     others = tuple(observation for observation in run.observations if not _is_own_program(observation, identity))
-    return decide.holds(replace(run, observations=others), (identity,), now.ask)
+    return decide.why_not_held(replace(run, observations=others), (identity,), now.ask)
 
 
 def _is_own_program(observation: Observation, identity: str) -> bool:

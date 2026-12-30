@@ -128,5 +128,5 @@ def _decided(
     code = (program.identity,)
     return decide.decide(
         unit_class, test_unit, session, recordings.runs_of(test_unit),
-        lambda cited: decide.holds(cited.run, code, moment.ask_stored),
+        lambda cited: decide.why_not_held(cited.run, code, moment.ask_stored),
     )

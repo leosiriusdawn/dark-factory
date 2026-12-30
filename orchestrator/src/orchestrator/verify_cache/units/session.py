@@ -222,7 +222,7 @@ def _ran_unit(
     return TestUnitReport(
         entered.test_unit, entered.unit_class, reported.decision, reported.reason, ending, cpu, tracer,
         None if held is None else held.cites, None if held is None else held.run.cpu_seconds, reported.differing,
-        reported.differed, reported.of_no_use_to_begin,
+        reported.differed, reported.of_no_use_to_begin, decided.unheld,
     )
 
 

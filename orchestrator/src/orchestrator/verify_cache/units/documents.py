@@ -36,6 +36,7 @@ from orchestrator.verify_cache.units.fields import (
 )
 from orchestrator.verify_cache.units.parts import (
     Observation,
+    ObservationKind,
     PartsReader,
     PartsWriter,
     RecordedLaunch,
@@ -724,6 +725,23 @@ class Citation:
         return cls(fields.integer('recording_id'), fields.integer('evidence_event_id'))
 
 
+@dataclass(frozen=True)
+class Unheld:
+    """The first thing in a unit's most recent recording that did not answer as it was stored: an
+    observation, or, when the unit's code is no longer the recorded one, the program it ran."""
+
+    kind: ObservationKind
+    path: str
+
+    def to_wire(self) -> dict[str, Any]:
+        return {'kind': self.kind.value, 'path': self.path}
+
+    @classmethod
+    def from_wire(cls, raw: object, where: str = 'unheld') -> Unheld:
+        fields = Fields(raw, where, ('kind', 'path'))
+        return cls(fields.choice('kind', ObservationKind), fields.text('path'))
+
+
 _HOLDING: Final = frozenset({TestUnitDecision.REPLAY, TestUnitDecision.WOULD_REPLAY})
 #: The endings of a unit whose run gave its recording a verdict.
 _CHECKING_ENDINGS: Final = frozenset({TestUnitEnding.PASSED, TestUnitEnding.FAILED})
@@ -734,8 +752,9 @@ class TestUnitReport:
     """One unit of a session: what was decided and why, how it ended, its CPU and the tracer's,
     the recording that held (required for a replay or would-be replay; a unit that ran anyway,
     such as a drawn one, may cite it too) and the CPU of that recording's run, the parts of the
-    command that differed from the recording's, the variables among them, and whether the cited
-    recording is of no use to begin: it was made under this unit's launch, and the command differed."""
+    command that differed from the recording's, the variables among them, whether the cited
+    recording is of no use to begin: it was made under this unit's launch, and the command differed;
+    and for a unit whose recording no longer held, what first kept it from holding."""
 
     __test__ = False
 
@@ -751,6 +770,7 @@ class TestUnitReport:
     differing: tuple[CommandPart, ...]
     differed: tuple[str, ...]
     of_no_use_to_begin: bool = False
+    unheld: Unheld | None = None
 
     def __post_init__(self) -> None:
         where = f'unit {self.test_unit!r}'
@@ -774,6 +794,9 @@ class TestUnitReport:
         if self.of_no_use_to_begin and self.reason is not DecisionReason.COMMAND_DIFFERS:
             raise ValueError(f'{where}: of_no_use_to_begin with reason {self.reason}; only a unit whose command '
                              f'differed, {DecisionReason.COMMAND_DIFFERS}, marks its recording')
+        if (self.unheld is not None) != (self.reason is DecisionReason.NOT_HELD):
+            raise ValueError(f'{where}: reason {self.reason} with unheld {self.unheld}; what kept a recording from '
+                             f'holding is given exactly for {DecisionReason.NOT_HELD}')
         if self.differed and CommandPart.ENV not in self.differing:
             raise ValueError(f'{where}: differed names variables, yet differing does not name {CommandPart.ENV}')
         require_seconds(f'{where} cpu_seconds', self.cpu_seconds)
@@ -795,15 +818,17 @@ class TestUnitReport:
             'cites': None if self.cites is None else self.cites.to_wire(),
             'cited_cpu_seconds': self.cited_cpu_seconds, 'differing': [part.value for part in self.differing],
             'differed': list(self.differed), 'of_no_use_to_begin': self.of_no_use_to_begin,
+            'unheld': None if self.unheld is None else self.unheld.to_wire(),
         }
 
     @classmethod
     def from_wire(cls, raw: object, where: str = 'unit') -> TestUnitReport:
         fields = Fields(raw, where, (
             'test_unit', 'class', 'decision', 'reason', 'ended', 'cpu_seconds', 'tracer_cpu_seconds',
-            'cites', 'cited_cpu_seconds', 'differing', 'differed', 'of_no_use_to_begin',
+            'cites', 'cited_cpu_seconds', 'differing', 'differed', 'of_no_use_to_begin', 'unheld',
         ))
         cites = None if fields.is_null('cites') else fields.mapping('cites')
+        unheld = None if fields.is_null('unheld') else fields.mapping('unheld')
         return cls(
             test_unit=fields.text('test_unit'),
             unit_class=fields.choice('class', TestUnitClass),
@@ -817,6 +842,7 @@ class TestUnitReport:
             differing=tuple(member(CommandPart, part, fields.at('differing')) for part in fields.texts('differing')),
             differed=fields.texts('differed'),
             of_no_use_to_begin=fields.flag('of_no_use_to_begin'),
+            unheld=None if unheld is None else Unheld.from_wire(unheld, fields.at('unheld')),
         )
 
 

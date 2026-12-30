@@ -3,7 +3,8 @@
 
 decide gives a unit its decision from the session and the unit's recordings: the most recent
 RECORDINGS_PER_UNIT are tried, and the first that holds is the one held. A recording holds when its
-code is the code now and every observation, asked again, answers as it did.
+code is the code now and every observation, asked again, answers as it did; when none holds, the
+decision names what first kept the most recent one from holding.
 
 A unit's decision lives in <session>/decided/<decision_key(unit)>/, renamed into place whole, so a
 reader sees a whole decision or none:
@@ -39,7 +40,11 @@ from shared.safe_io import atomic_write_text
 
 from orchestrator.verify_cache.units import journal, tagged_fields
 from orchestrator.verify_cache.units.client_setup import fnv1a_hex
-from orchestrator.verify_cache.units.collector import output_index, render_command
+from orchestrator.verify_cache.units.collector import (
+    CHECKOUT_PLACEHOLDER,
+    output_index,
+    render_command,
+)
 from orchestrator.verify_cache.units.documents import (
     CitedRun,
     ClassState,
@@ -50,6 +55,7 @@ from orchestrator.verify_cache.units.documents import (
     SessionRecordings,
     TestUnitClass,
     TestUnitDecision,
+    Unheld,
     dump_recordings,
     load_recordings,
     load_session,
@@ -64,6 +70,7 @@ from orchestrator.verify_cache.units.observations import (
     Moment,
     answers_as_stored,
 )
+from orchestrator.verify_cache.units.parts import ObservationKind
 from orchestrator.verify_cache.units.store import RECORDINGS_PER_UNIT
 from orchestrator.verify_cache.wire import typed_field, wire_fields
 
@@ -72,20 +79,29 @@ HELD_VERSION: Final = b'df-verify-units-held/1\n'
 DECIDED_AT_OPEN: Final = TestUnitClass.RUST
 _UNIT, _DECISION, _OUTPUT = 'unit', 'decision', 'output'
 _HOLDING: Final = frozenset({TestUnitDecision.REPLAY, TestUnitDecision.WOULD_REPLAY})
-_DECIDED_KEYS: Final = frozenset({'test_unit', 'class', 'decision', 'reason', 'held'})
+_DECIDED_KEYS: Final = frozenset({'test_unit', 'class', 'decision', 'reason', 'held', 'unheld'})
 #: Beside a recordings file, the directory of its slices, one per decision key.
 SLICES_SUFFIX: Final = '.units'
 
 
 @dataclass(frozen=True)
+class NotHeld:
+    """A recording does not hold, for *first*; None when no observation shows what kept it from it."""
+
+    first: Unheld | None
+
+
+@dataclass(frozen=True)
 class Decided:
-    """What was decided for one unit and why, and the recording held for a replay or would-be replay."""
+    """What was decided for one unit and why, the recording held for a replay or would-be replay,
+    and, when none held, what first kept the most recent one from holding, as far as it shows."""
 
     test_unit: str
     unit_class: TestUnitClass
     decision: TestUnitDecision
     reason: DecisionReason
     held: CitedRun | None
+    unheld: Unheld | None = None
 
     def __post_init__(self) -> None:
         require_test_unit(self.unit_class, self.test_unit, 'decided.test_unit')
@@ -95,46 +111,56 @@ class Decided:
                 f'unit {self.test_unit!r}: decision {self.decision} with reason {self.reason}; a replay or '
                 'would-be replay alone is held, and holds a recording',
             )
+        if self.unheld is not None and self.reason is not DecisionReason.NOT_HELD:
+            raise ValueError(f'unit {self.test_unit!r}: reason {self.reason} with {self.unheld}; only a unit none '
+                             'of whose recordings held names what kept one from holding')
 
     def to_wire(self) -> dict[str, Any]:
         return {
             'test_unit': self.test_unit, 'class': self.unit_class.value, 'decision': self.decision.value,
             'reason': self.reason.value,
             'held': None if self.held is None else SessionRecordings((self.held,), ()).to_wire(),
+            'unheld': None if self.unheld is None else self.unheld.to_wire(),
         }
 
     @classmethod
     def from_wire(cls, raw: object, where: str = 'decided') -> Decided:
         fields = wire_fields(raw, _DECIDED_KEYS, where)
-        held = fields['held']
+        held, unheld = fields['held'], fields['unheld']
         return cls(
             test_unit=typed_field(fields, 'test_unit', str, where),
             unit_class=TestUnitClass(typed_field(fields, 'class', str, where)),
             decision=TestUnitDecision(typed_field(fields, 'decision', str, where)),
             reason=DecisionReason(typed_field(fields, 'reason', str, where)),
             held=None if held is None else SessionRecordings.from_wire(held, f'{where}.held').runs[0],
+            unheld=None if unheld is None else Unheld.from_wire(unheld, f'{where}.unheld'),
         )
 
 
 def decide(
     unit_class: TestUnitClass, test_unit: str, session: Session, candidates: Sequence[CitedRun],
-    holds: Callable[[CitedRun], bool],
+    why_not: Callable[[CitedRun], NotHeld | None],
 ) -> Decided:
     """*test_unit*'s decision. It runs, in this order, in a retry session, when it or its program
     is pinned, when the flake debt is unreadable, when it is in debt, with no recording, and when no
-    recording tried holds; otherwise it replays when its class is on, and would replay in log."""
+    recording tried holds; otherwise it replays when its class is on, and would replay in log.
+    *why_not* says why a recording does not hold, None when it does."""
     reason = _ran_because(unit_class, test_unit, session)
     if reason is None and not candidates:
         reason = DecisionReason.NO_RECORDING
     if reason is not None:
         return Decided(test_unit, unit_class, TestUnitDecision.RUN, reason, None)
     tried = sorted(candidates, key=lambda candidate: candidate.run.ran_at, reverse=True)[:RECORDINGS_PER_UNIT]
-    held = next((candidate for candidate in tried if holds(candidate)), None)
-    if held is None:
-        return Decided(test_unit, unit_class, TestUnitDecision.RUN, DecisionReason.NOT_HELD, None)
-    on = session.classes.get(unit_class) is ClassState.ON
-    decision = TestUnitDecision.REPLAY if on else TestUnitDecision.WOULD_REPLAY
-    return Decided(test_unit, unit_class, decision, DecisionReason.HELD, held)
+    unheld: Unheld | None = None
+    for candidate in tried:
+        kept_from_holding = why_not(candidate)
+        if kept_from_holding is None:
+            on = session.classes.get(unit_class) is ClassState.ON
+            decision = TestUnitDecision.REPLAY if on else TestUnitDecision.WOULD_REPLAY
+            return Decided(test_unit, unit_class, decision, DecisionReason.HELD, candidate)
+        if candidate is tried[0]:
+            unheld = kept_from_holding.first
+    return Decided(test_unit, unit_class, TestUnitDecision.RUN, DecisionReason.NOT_HELD, None, unheld)
 
 
 def faulted(unit_class: TestUnitClass, test_unit: str, session: Session) -> Decided:
@@ -166,10 +192,14 @@ def _ran_because(unit_class: TestUnitClass, test_unit: str, session: Session) ->
     return None
 
 
-def holds(run: RecordedRun, code: Sequence[str], ask: Ask) -> bool:
-    """Whether *run* holds: its code is *code* (a Rust unit's program identity now, () for a class
-    decided at run) and every observation asked again answers as it did."""
-    return run.code == tuple(code) and all(answers_as_stored(observation, ask) for observation in run.observations)
+def why_not_held(run: RecordedRun, code: Sequence[str], ask: Ask) -> NotHeld | None:
+    """None when *run* holds: its code is *code* (a Rust unit's program identity now, () for a class
+    decided at run) and every observation asked again answers as it did. Otherwise what did not: for
+    other code the program the run's command names, else the first such observation as stored."""
+    if run.code != tuple(code):
+        return NotHeld(Unheld(ObservationKind.PROGRAM, run.command.argv[0].removeprefix(f'{CHECKOUT_PLACEHOLDER}/')))
+    changed = next((observation for observation in run.observations if not answers_as_stored(observation, ask)), None)
+    return None if changed is None else NotHeld(Unheld(changed.kind, changed.path))
 
 
 def decision_key(test_unit: str) -> str:
@@ -235,7 +265,7 @@ def decide_at_run(session_dir: Path, unit_class: TestUnitClass, test_unit: str, 
     else:
         moment = Moment(checkout, Asker(object_format=checkout.object_format))
         decided = decide(
-            unit_class, test_unit, session, candidates, lambda cited: holds(cited.run, (), moment.ask_stored),
+            unit_class, test_unit, session, candidates, lambda cited: why_not_held(cited.run, (), moment.ask_stored),
         )
     write_decision(session_dir, decided)
     return decided
