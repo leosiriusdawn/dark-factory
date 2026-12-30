@@ -753,11 +753,9 @@ def durable_archive_path(
         # Each of those is a real breakage an operator should see, so silence or
         # DEBUG here would be exactly the silent degradation design-invariants
         # INV-2/INV-4 forbid — and tests/repo_guards/test_silent_fallthrough_gate.py
-        # enforces that for new code (its baseline allowlist is a burn-down
-        # ratchet for pre-existing sites like transcript_path, not a
-        # hatch new code may add to). Structured extra=, matching the shape
-        # _record_failure already emits, so both archive-side failure signals
-        # are greppable the same way.
+        # enforces that. Structured extra=, matching the shape _record_failure
+        # already emits, so both archive-side failure signals are greppable the
+        # same way.
         logger.warning(
             'durable_archive_path: lookup failed for session %s (task %s) under %s: %s',
             session_id,

@@ -119,13 +119,6 @@ ALLOWLIST_ENTRIES: list[tuple[str, str, str, str]] = [
         "pre-existing optional probe helper: exception during health check "
         "returns None (no proposal); callers handle None gracefully",
     ),
-    (
-        "shared/src/shared/transcript.py",
-        "transcript_path",
-        "a8d1e062d1a7",
-        "debug-logged fail-safe: glob error returns None; caller treats None "
-        "as missing transcript (non-fatal optional lookup)",
-    ),
 ]
 
 # ---------------------------------------------------------------------------
