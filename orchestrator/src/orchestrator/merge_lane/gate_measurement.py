@@ -6,8 +6,10 @@ reads as a clean pass. One table decides what each such arm means.
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass
 from enum import StrEnum
+from types import MappingProxyType
 from typing import ClassVar, Generic, Literal, TypeAlias, TypeVar
 
 T = TypeVar('T')
@@ -114,3 +116,116 @@ class OnUnmeasured(StrEnum):
     pass_ = 'pass'  # no finding
     flag = 'flag'  # a finding, as if the probe had confirmed one
     recheck = 'recheck'  # the gate's own re-measure path
+
+
+_PASS = frozenset({OnUnmeasured.pass_})
+_FLAG = frozenset({OnUnmeasured.flag})
+_RECHECK = frozenset({OnUnmeasured.recheck})
+_PASS_OR_FLAG = _PASS | _FLAG
+
+SUPPORTED: Mapping[ProbeId, frozenset[OnUnmeasured]] = MappingProxyType({
+    ProbeId.drop_guard_second_parent: _PASS,
+    ProbeId.drop_guard_merge_base: _PASS,
+    ProbeId.drop_guard_branch_diff: _PASS,
+    ProbeId.drop_guard_deletion_diff: _PASS,
+    ProbeId.drop_guard_rename_pairs: _PASS,
+    ProbeId.drop_guard_delta_survival: _FLAG,
+
+    ProbeId.equivalence_rev_parse_head: _PASS,
+    ProbeId.equivalence_merge_base: _PASS,
+    ProbeId.equivalence_branch_diff: _PASS,
+    ProbeId.equivalence_main_diff: _PASS,
+    ProbeId.equivalence_rename_pairs: _PASS,
+    ProbeId.equivalence_delta_survival: _FLAG,
+    ProbeId.equivalence_scoped_diff: _PASS,
+
+    ProbeId.finalize_second_parent: _PASS,
+    ProbeId.finalize_linearity: _FLAG,
+
+    ProbeId.pyright_infra: _PASS,
+    ProbeId.pyright_timeout: _PASS_OR_FLAG,
+
+    ProbeId.overlap_rebased_from_missing: _RECHECK,
+    ProbeId.overlap_rev_parse_head: _RECHECK,
+    ProbeId.overlap_merge_base: _RECHECK,
+    ProbeId.overlap_branch_diff: _RECHECK,
+    ProbeId.overlap_onto_diff: _RECHECK,
+
+    ProbeId.already_landed_count: _PASS,
+    ProbeId.already_landed_count_parse: _PASS,
+    ProbeId.already_landed_subject: _PASS,
+    ProbeId.already_landed_touched_set: _PASS,
+    ProbeId.already_landed_wrapper: _PASS,
+
+    ProbeId.plan_files_rev_parse_head: _PASS,
+    ProbeId.plan_files_touched_set: _PASS_OR_FLAG,
+    ProbeId.plan_files_ls_tree: _FLAG,
+    ProbeId.plan_files_tree_listing: _FLAG,
+    ProbeId.plan_files_rename_pair: _FLAG,
+    ProbeId.plan_files_history: _FLAG,
+    ProbeId.plan_files_recheck_rev_parse_head: _FLAG,
+})
+"""The dispositions each probe's call site implements; widen a row only in the change that teaches the site."""
+
+
+def validated_policy(
+    policy: Mapping[ProbeId, OnUnmeasured],
+) -> Mapping[ProbeId, OnUnmeasured]:
+    """A read-only copy of *policy*, or ``ValueError`` naming every missing or unsupported row."""
+    faults = [f'{probe} has no row' for probe in ProbeId if probe not in policy]
+    for probe, disposition in policy.items():
+        supported = SUPPORTED.get(probe, frozenset())
+        if disposition not in supported:
+            faults.append(
+                f'{probe} cannot be {str(disposition)!r}: '
+                f'its call site supports {sorted(map(str, supported))}'
+            )
+    if faults:
+        raise ValueError(f'unmeasured-gate policy: {"; ".join(faults)}')
+    return MappingProxyType(dict(policy))
+
+
+UNMEASURED_POLICY: Mapping[ProbeId, OnUnmeasured] = validated_policy({
+    ProbeId.drop_guard_second_parent: OnUnmeasured.pass_,
+    ProbeId.drop_guard_merge_base: OnUnmeasured.pass_,
+    ProbeId.drop_guard_branch_diff: OnUnmeasured.pass_,
+    ProbeId.drop_guard_deletion_diff: OnUnmeasured.pass_,
+    ProbeId.drop_guard_rename_pairs: OnUnmeasured.pass_,
+    ProbeId.drop_guard_delta_survival: OnUnmeasured.flag,
+
+    ProbeId.equivalence_rev_parse_head: OnUnmeasured.pass_,
+    ProbeId.equivalence_merge_base: OnUnmeasured.pass_,
+    ProbeId.equivalence_branch_diff: OnUnmeasured.pass_,
+    ProbeId.equivalence_main_diff: OnUnmeasured.pass_,
+    ProbeId.equivalence_rename_pairs: OnUnmeasured.pass_,
+    ProbeId.equivalence_delta_survival: OnUnmeasured.flag,
+    ProbeId.equivalence_scoped_diff: OnUnmeasured.pass_,
+
+    ProbeId.finalize_second_parent: OnUnmeasured.pass_,
+    ProbeId.finalize_linearity: OnUnmeasured.flag,
+
+    ProbeId.pyright_infra: OnUnmeasured.pass_,
+    ProbeId.pyright_timeout: OnUnmeasured.pass_,
+
+    ProbeId.overlap_rebased_from_missing: OnUnmeasured.recheck,
+    ProbeId.overlap_rev_parse_head: OnUnmeasured.recheck,
+    ProbeId.overlap_merge_base: OnUnmeasured.recheck,
+    ProbeId.overlap_branch_diff: OnUnmeasured.recheck,
+    ProbeId.overlap_onto_diff: OnUnmeasured.recheck,
+
+    ProbeId.already_landed_count: OnUnmeasured.pass_,
+    ProbeId.already_landed_count_parse: OnUnmeasured.pass_,
+    ProbeId.already_landed_subject: OnUnmeasured.pass_,
+    ProbeId.already_landed_touched_set: OnUnmeasured.pass_,
+    ProbeId.already_landed_wrapper: OnUnmeasured.pass_,
+
+    ProbeId.plan_files_rev_parse_head: OnUnmeasured.pass_,
+    # Ruling S7-2, plans/review-all-s7-merge-lane-gates-placement-mechanisms-and-target-adapters-prd.md.
+    ProbeId.plan_files_touched_set: OnUnmeasured.pass_,
+    ProbeId.plan_files_ls_tree: OnUnmeasured.flag,
+    ProbeId.plan_files_tree_listing: OnUnmeasured.flag,
+    ProbeId.plan_files_rename_pair: OnUnmeasured.flag,
+    ProbeId.plan_files_history: OnUnmeasured.flag,
+    ProbeId.plan_files_recheck_rev_parse_head: OnUnmeasured.flag,
+})
+"""THE one place an unmeasured arm gets its meaning."""
