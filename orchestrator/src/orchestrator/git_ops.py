@@ -2977,27 +2977,6 @@ def _utc_stamp() -> str:
     return datetime.now(UTC).strftime('%Y%m%dT%H%M%SZ')
 
 
-async def _run(
-    cmd: list[str], cwd: Path | None = None, *, input_text: str | None = None,
-) -> tuple[int, str, str]:
-    """:func:`orchestrator.git_run.run_in_worktree_triple` with ``git_ops.run_git`` as the runner.
-
-    ``run_git`` is resolved from this module's globals at call time, so
-    ``patch('orchestrator.git_ops.run_git')`` intercepts every GitOps spawn.
-    """
-    return await run_in_worktree_triple(cmd, cwd, input_text=input_text, runner=run_git)
-
-
-async def _git_query(
-    cmd: list[str], cwd: Path, *, input_text: str | None = None,
-) -> str:
-    """*cmd*'s stdout; raises :class:`GitQueryError` when it exits non-zero."""
-    rc, out, err = await _run(cmd, cwd=cwd, input_text=input_text)
-    if rc != 0:
-        raise GitQueryError(f"{' '.join(cmd)} exited {rc}: {err.strip()[:200]}")
-    return out
-
-
 _FULL_OID = re.compile(r'[0-9a-f]{40}|[0-9a-f]{64}')
 
 
@@ -3428,14 +3407,7 @@ class GitOps:
     ) -> tuple[int, str, str]:
         """:func:`orchestrator.git_run.run_in_worktree_triple` over this instance's runner: a
         :data:`~orchestrator.git_run.TripleRunner`, so collaborators are handed it as is."""
-        # Bridge, removed in step-13 (task 9258): fakes not yet on the port patch module-level _run.
-        if self._runner is run_git:
-            if input_text is None:
-                return await _run(cmd, cwd=cwd)
-            return await _run(cmd, cwd=cwd, input_text=input_text)
-        return await run_in_worktree_triple(
-            cmd, cwd, input_text=input_text, runner=self._runner,
-        )
+        return await run_in_worktree_triple(cmd, cwd, input_text=input_text, runner=self._runner)
 
     async def _query(
         self, cmd: list[str], cwd: Path, *, input_text: str | None = None,
@@ -3564,7 +3536,7 @@ class GitOps:
         driver that raised would force one of them to catch-and-retranslate,
         losing the rc and streams it needs to build its own message.
 
-        :class:`WorktreeMissing` and any bare ``OSError`` from ``_run``
+        :class:`WorktreeMissing` and any bare ``OSError`` from ``_git``
         propagate UNRETRIED: the child never ran, so neither is an add
         failure, and both are typed signals already handled upstream.
 
@@ -11287,7 +11259,7 @@ class GitOps:
             #                     in some versions; may still appear — stop at
             #                     the first empty field regardless)
             #
-            # NUL is not Python whitespace, so _run's .strip() preserves it;
+            # NUL is not Python whitespace, so the runner's .strip() preserves it;
             # splitting on '\0' handles filenames that contain newlines.
             fields = out.split('\0')
             oid_field = fields[0] if fields else ''
@@ -12465,11 +12437,12 @@ class GitOps:
         for the false-accept that cost.
 
         Lines are returned STRIPPED, and blank ones dropped.  Two reasons,
-        both load-bearing.  (1) :func:`_run` applies ``.strip()`` to the whole
-        captured stdout, so exact-text matching would silently mangle the
-        leading whitespace of a file's first line and the trailing whitespace
-        of its last — comparing stripped text sidesteps that artifact instead
-        of quietly mis-measuring at file edges.  (2) Survival should be
+        both load-bearing.  (1) The runner (``git_run.py::run_in_worktree``)
+        applies ``.strip()`` to the whole captured stdout, so exact-text
+        matching would silently mangle the leading whitespace of a file's first
+        line and the trailing whitespace of its last — comparing stripped text
+        sidesteps that artifact instead of quietly mis-measuring at file
+        edges.  (2) Survival should be
         insensitive to pure RE-INDENTATION: wrapping a block in an ``if`` or a
         ``try`` preserves the deliverable completely, and a rule that called
         that a revert would re-introduce the false-positive class this task
@@ -12492,7 +12465,7 @@ class GitOps:
         except UnicodeDecodeError:
             # A file with no NUL bytes but non-UTF-8 content (a latin-1 text
             # fixture, say) is TEXT to git, so `git diff` emits its raw bytes
-            # and :func:`_run`'s strict ``.decode()`` raises.  Fail-safe like
+            # and the runner's strict ``.decode()`` raises.  Fail-safe like
             # every other git failure here — None routes to `diff_failed` and
             # present=False.  Without this the exception escapes through
             # commit_effect_present_in_main and validate_landing_evidence
@@ -12734,7 +12707,7 @@ class GitOps:
 
         None means the blob could not be read as text — the path is absent at
         main, or its content is not decodable (a binary blob would raise
-        ``UnicodeDecodeError`` inside :func:`_run`'s ``.decode()``).  Callers
+        ``UnicodeDecodeError`` in ``git_run.py::run_in_worktree``).  Callers
         treat None as "nothing survives here", which is the fail-safe
         direction: never claim an effect is present on doubt.
 
@@ -13905,7 +13878,7 @@ class GitOps:
            nothing, silently losing the conflicted-path list that
            ``truncated_reason='conflict'`` diagnostics depend on.
         3. **``merge_commit`` is ``.strip()``ed.**  ``merge_to_main`` returns
-           the raw ``_run`` stdout (with trailing newline) and several callers
+           ``_git``'s stdout as it came and several callers
            strip defensively (e.g. ``_newest_frozen_commit``).  Stripping at
            the source keeps ``ChainResult.links`` shas clean.
         4. **No absent-ref fallback** (closes the *self-HEAD* route
@@ -13949,7 +13922,7 @@ class GitOps:
            not pre-empt.
         6. **Both ``git rev-parse HEAD`` reads are rc-checked.**
            ``merge_to_main`` discards the return code of its single read;
-           :func:`_run` reports a non-zero exit as a VALUE rather than
+           :meth:`_git` reports a non-zero exit as a VALUE rather than
            raising, so a failed read there yields an empty ``merge_commit``.
            That is harmless for ``merge_to_main`` (its result does not feed a
            CAS-advance chain) but not here: ``''`` is not equal to
@@ -13996,7 +13969,7 @@ class GitOps:
         # classifies as truncated_reason='merge_error'.
         merge_source: str = resolved or full_branch
 
-        # Both rev-parse reads are rc-CHECKED (divergence 6).  `_run` reports a
+        # Both rev-parse reads are rc-CHECKED (divergence 6).  `_git` reports a
         # non-zero exit as a VALUE rather than raising, so an unchecked read
         # yields '' — and '' would sail through both the sha-equality
         # already-up-to-date check below and build_chain's
@@ -14037,7 +14010,7 @@ class GitOps:
             # `git merge` can still leave MERGE_HEAD set (e.g. a merge stopped
             # by a hook), and the chain builder must hand back a worktree that
             # is clean at the last good tip.  Unconditional is safe because
-            # abort_merge discards _run's return value and _run reports a
+            # abort_merge discards _git's return value and _git reports a
             # non-zero exit as a value rather than raising — so the
             # "fatal: There is no merge to abort" case is a silent no-op and
             # needs no MERGE_HEAD pre-check.
@@ -14246,7 +14219,7 @@ class GitOps:
         reaper — exactly as for ``'skipped_lease_held'`` — and must never
         reach cleanup's force-rmtree fallback.
 
-        **Unrunnable git removal**: :func:`_run` likewise raises before the
+        **Unrunnable git removal**: :meth:`_git` likewise raises before the
         child ever executes — :class:`WorktreeMissing` (a
         ``FileNotFoundError``, hence an ``OSError``) when ``project_root``
         has vanished, or a bare ``OSError`` from
@@ -14361,7 +14334,7 @@ class GitOps:
                 )
             except OSError as exc:
                 # The SECOND escape from cleanup_merge_worktree's never-raises
-                # contract: _run can raise before the child ever executes --
+                # contract: _git can raise before the child ever executes --
                 # WorktreeMissing (a FileNotFoundError, so an OSError) when
                 # project_root has vanished, or a bare OSError out of
                 # asyncio.create_subprocess_exec under EMFILE/ENOMEM. EMFILE is
@@ -16107,7 +16080,7 @@ class GitOps:
                 # to prevent stash-pop conflicts that destroy WIP.
                 #
                 # Use git diff to get tracked dirty filenames reliably.
-                # Porcelain parsing is fragile because _run strips stdout,
+                # Porcelain parsing is fragile because the runner strips stdout,
                 # which eats the leading space from " M filename" status.
                 # Exclude the worktree dir (managed by git); any leftover
                 # .task/ is covered by this repo's root .gitignore .task/
@@ -16505,7 +16478,7 @@ class GitOps:
         try:
             if self.config.main_gate_bypass_command:
                 # Set engaged BEFORE the await (see the try/finally note above):
-                # a partially-applied bypass whose _run then raises is still
+                # a partially-applied bypass whose _git then raises is still
                 # cleared by the finally.
                 bypass_engaged = True
                 bypass_rc, _, bypass_err = await self._git(
