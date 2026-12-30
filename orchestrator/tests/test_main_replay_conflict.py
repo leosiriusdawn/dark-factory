@@ -5,9 +5,9 @@ that answer depends on, and the durable ref ledger that keeps it.
 
 Every test runs against a REAL temp git repository built by the replay scenes
 of ``orchestrator/tests/_stacked_repo.py``.  The git runner is
-orchestrator.git_ops._run, a real runner over the same shared.git_async spawn
-that production's default, ``orchestrator/src/orchestrator/git_runner.py::spawn_git``,
-uses.
+``orchestrator/src/orchestrator/git_run.py::run_in_worktree_triple``, a real
+runner over the same shared.git_async spawn that production's default,
+``orchestrator/src/orchestrator/git_runner.py::spawn_git``, uses.
 """
 
 from __future__ import annotations

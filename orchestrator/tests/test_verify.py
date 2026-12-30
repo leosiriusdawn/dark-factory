@@ -10340,7 +10340,7 @@ class TestVerifyPipelineGuard:
     """Unit tests for _verify_pipeline_guard_requires_full_gate.
 
     Each test writes a real executable bash script into tmp_path so the
-    real git_ops._run subprocess executes it — no subprocess mock.
+    real ``git_run.py::run_in_worktree_triple`` executes it — no subprocess mock.
     """
 
     def _write_guard_script(

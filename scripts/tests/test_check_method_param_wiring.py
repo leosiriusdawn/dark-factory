@@ -407,8 +407,9 @@ class TestMainExitCodeContract:
     def test_undecodable_file_is_distinguishable(self, tmp_path, capsys):
         """Decoding is pinned to UTF-8, not to the ambient locale.
 
-        `_run_script_check` execs this via `git_ops._run`, which forces
-        LC_ALL=C/LANG=C in the child. A decode failure must still be a
+        `_run_script_check` execs this via
+        `orchestrator/src/orchestrator/git_run.py::run_in_worktree_triple`,
+        which forces LC_ALL=C/LANG=C in the child. A decode failure must still be a
         self-describing diagnostic, never a bare traceback.
         """
         target = tmp_path / 'latin1.py'

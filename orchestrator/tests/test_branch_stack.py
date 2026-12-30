@@ -6,7 +6,8 @@ branch was stacked onto (StackBaseLedger) and computes which commits of the
 branch are therefore not its own (foreign_commit_cut).
 
 Every test runs against a REAL temp git repository; the git runner is
-orchestrator.git_ops._run, injected exactly as production injects it.
+``orchestrator/src/orchestrator/git_run.py::run_in_worktree_triple``, injected
+exactly as production injects it.
 
 Fixture shape (``stacked`` fixture):
   main: base.txt

@@ -674,8 +674,8 @@ def _check_run(
     """Build a CheckRun with sane defaults, overriding only what a case cares about.
 
     Ported from test_verify_attempt.py's ``_run`` builder, renamed
-    ``_check_run`` here so it cannot be confused with
-    ``orchestrator.git_ops._run`` (the real subprocess runner).
+    ``_check_run`` here so it cannot be confused with ``_git.py::run``, which
+    test files import as ``_run`` (the real subprocess runner).
     """
     return CheckRun(
         label=label, cmd=cmd, rc=rc, output=output, timed_out=timed_out,
@@ -697,7 +697,7 @@ class TestCheckRunTimeoutConsistency:
     RED until step-14 imports CheckRun/VerifyAttempt from orchestrator.verify
     and ports a CheckRun-builder helper from test_verify_attempt.py (named
     ``_check_run`` here, NOT that module's bare ``_run``, which would be
-    confused with ``orchestrator.git_ops._run``).
+    confused with ``_git.py::run``, imported as ``_run`` elsewhere).
     """
 
     def test_timed_out_test_leg_drives_both_channels_into_agreement(self):

@@ -258,7 +258,8 @@ def main(argv: list[str] | None = None) -> int:
 
     path = Path(args.file)
     try:
-        # Explicit encoding: `_run_script_check` execs this via `git_ops._run`,
+        # Explicit encoding: `_run_script_check` execs this via
+        # `orchestrator/src/orchestrator/git_run.py::run_in_worktree_triple`,
         # which forces LC_ALL=C/LANG=C in the child env. Locale-default decoding
         # would then rest on PEP 540's UTF-8-mode-under-C default rather than on
         # a choice made here, and mem0_client.py holds non-ASCII bytes.
