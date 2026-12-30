@@ -251,8 +251,9 @@ class _Content:
 
 class Asker:
     """Asks the question of every stored kind, each read between two lstats of what it reads.
-    Content digests and program identities are kept for this instance's life, by the inode, change time and size a
-    settled read began at: a changed file changes its change time, so a kept digest is never stale."""
+    Content digests and program identities are kept for this instance's life, by the inode, change
+    time and size a settled read began at: a changed file changes its change time, so a kept digest
+    is never stale."""
 
     def __init__(self, *, object_format: str, reads: Reads = REAL_READS) -> None:
         self._object_format = object_format

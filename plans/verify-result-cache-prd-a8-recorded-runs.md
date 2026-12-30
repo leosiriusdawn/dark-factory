@@ -98,7 +98,10 @@ before they take effect, and how each unit that ran ended, a stop by the runner 
 
 The *report* (`df.verify-report/1`) holds the host, how the session ended, the programs built and left out with
 their tests, and per unit what was decided, the reason, how it ended, its CPU and the tracer's; the new
-recordings; the divergences with their traces; the draw; and the canary's result. It is complete when its last field
+recordings; the divergences with their traces; the draw; and the canary's result. For a unit whose recording did
+not hold it also names the first observation of the most recent one that no longer answered. The report, the
+recordings and what `open` keeps of a pass write each observation, observation set, launch and variable once and
+name it by number, because the units of a session repeat most of them. The report is complete when its last field
 says so. The dispatcher joins the reports of a verify's commands: it counts the verify once, and applies R1, R2 and
 R7 to all of them together.
 
@@ -205,7 +208,9 @@ libraries, A8 hashes them.
 
 **What the unit saw, and not what came later.** The collector reads these answers after the unit has ended, so it
 must know that nothing changed in between. An observed file outside the unit's temporary directory counts only if
-its change time is older than the unit's start. Otherwise the unit is not recorded.
+its change time is older than the unit's start. Otherwise the unit is not recorded. The units that are final when
+the collector looks are read together: each question is asked once, after all of them have ended, and each unit
+compares the answer's change time with its own start.
 
 **Tests that write for each other.** This concerns paths in a directory a verify can write: `target/`, anything
 untracked in the checkout, `/tmp`. An answer about one counts for a recording only if the path has not changed
@@ -228,7 +233,8 @@ command it was really given with the recorded one. If they differ, the unit runs
 as of no use to `begin`. An infra or GUI unit is long enough that its `run` may start Python once to decide. The
 first call of a session starts the collector and `close` ends it; it also ends by itself when the command's
 process tree is gone. `begin` and `close` return only after it has read every unit that ended before them, so
-that the next pass's build does not change files it has yet to read.
+that the next pass's build does not change files it has yet to read. The end of a session, by `close` or without
+it, deletes the temporary directories of units nobody read; their traces stay in the session directory.
 
 Units not recorded are counted by reason in the report. No task is filed for them in this version: by text
 search 72 of 315 reify infra scripts touch git's store and 74 of 439 files of infra tests name a fixed `/tmp`
@@ -312,6 +318,8 @@ with one batched read (I7).
 | Observations of a Rust test | median 0 repository files, about 126 host files, about 60 absent paths; 5 distinct host sets in 55 tests |
 | Starting Python once per test | about 110 ms of CPU with the tracer's module imported, three times the tracing itself |
 | The first verify, a new toolchain, or a changed host library | every recording misses: a full traced run |
+| The collector | 12 to 16 ms of CPU per test of 973 observations, in sweeps of 300 real `reify_eval` tests (2026-12-30, workstation with 32 threads, load 50 to 185). That is about the rate at which reify's pass ends tests, so on a loaded host `close` finishes a backlog |
+| `open` for reify's full debug pass, 837 programs and 36,789 tests | 21 to 83 s of wall time with no recordings, and 64 to 65 s when every test has one that holds, which writes three files a test instead of one (same day and host, load 50 to 130, the programs' contents in the page cache) |
 | Log mode | the tracing cost on every verify, with no saving, until the class turns on |
 | The spot check | about 2% of what is saved |
 | The canary | a few short runs in one session a day per host; not part of the time in which `begin` counts as late |
@@ -551,7 +559,8 @@ must run. Leaving out binaries that tests start. Dark-factory's own suite.
 3. Whether git commands that only read the index can be stored as the tracked file list instead of being
    live. Decide from the counts of the first log-mode week.
 4. The time limit after which a call counts as late (R1). Suggested: 120 s for `begin` and `open`, measured
-   on a loaded host. Decide in C2.
+   on a loaded host. Decide in C2. Decided, and it stands for `open` at reify's size: 21 to 83 s at a load of
+   50 to 130 (A8.5).
 5. Function-level records. Not built. Look again if, once Rust has been on for a month, more than half of the
    Rust test time still run belongs to programs whose content changed; measure then on consecutive merges.
    `entered_functions.c` in the evidence folder is a working recorder.
