@@ -10,16 +10,17 @@ exits 1 as an unreadable document does. ``open`` decides every unit of a built p
 build answer (units/open_pass.py); a document it cannot read exits 1, and the caller then builds and
 runs everything. ``decide`` decides one unit of a class decided at run and writes its
 decision (units/decide.py::decide_at_run); the client calls it once before such a unit's first
-attempt, and runs the unit when it fails. ``session --store`` prepares a session on a
+attempt, and runs the unit when it fails. ``later-run`` says whether a unit that failed although its
+recording held is run again, and for how long (units/later_runs.py::grant); the client calls it
+before each such run and makes none when no limit file is left or the call fails. ``session --store`` prepares a session on a
 private store, for use by hand or by a fixture; new_session is that call for a caller in Python.
 ``close`` stops the collector, builds the session's report and writes it as report.json
 (units/session.py), and prints one line per unit from it, with ``--show`` everything each of its
-collected attempts observed and wrote. It names on stderr each journal Fault, and each journal line
+collected attempts observed and wrote, and one line per divergence. It names on stderr each journal Fault, and each journal line
 that is no record, for which it exits 1, as it does for a late collector or a report it cannot build.
 A session ``session --store`` prepared carries the PRIVATE_STORE mark naming its store, and its
-recordings file is that store's snapshot; close of such a session admits the report's recordings
-and builds into the store, evicts the units its shared-path divergences name, and marks the
-recordings it names of no use to begin. ``run`` given to this file execs the client, so both answer
+recordings file is that store's snapshot; close of such a session admits the report into the store
+as the dispatcher admits a verify's (units/admit.py). ``run`` given to this file execs the client, so both answer
 the same calls.
 """
 from __future__ import annotations
@@ -49,6 +50,7 @@ from orchestrator.verify_cache.units import (
     collector,
     decide,
     journal,
+    later_runs,
     open_pass,
     tagged_fields,
 )
@@ -60,6 +62,7 @@ from orchestrator.verify_cache.units.documents import (
     SESSION_VARIABLE_PREFIX,
     BuildAnswer,
     ClassState,
+    Divergence,
     DocumentError,
     FlakeDebt,
     Session,
@@ -157,6 +160,8 @@ def client_defines(shim: Path) -> dict[str, str | int]:
         'DF_VU_TRACE_LOCK': journal.TRACE_LOCK, 'DF_VU_TRACER_CPU': journal.TRACER_CPU,
         'DF_VU_OUTPUTS_DIR': journal.OUTPUTS_DIR, 'DF_VU_UNTRACED_MARK': journal.UNTRACED_MARK,
         'DF_VU_UNIT_TEMP_PREFIX': journal.UNIT_TEMP_PREFIX,
+        'DF_VU_LATER_RUN_PREFIX': journal.LATER_RUN_PREFIX, 'DF_VU_LATER_LIMIT': journal.LATER_LIMIT,
+        'DF_VU_LATER_OUTPUT': journal.LATER_OUTPUT, 'DF_VU_LATER_RUNS': later_runs.MAX_LATER_RUNS,
         'DF_VU_CLASS_OFF': reasons.CLASS_OFF.value,
         'DF_VU_LATER_ATTEMPT': reasons.LATER_ATTEMPT.value, 'DF_VU_RETRY': reasons.RETRY.value,
         'DF_VU_NEVER_TRACE': reasons.NEVER_TRACE.value, 'DF_VU_NO_TRACER': reasons.NO_TRACER.value,
@@ -188,7 +193,7 @@ def main(argv: Sequence[str], *, seams: Seams = REAL_SEAMS) -> int:
         return _build(arguments.build)
     calls: dict[str, Callable[[argparse.Namespace, Seams], int]] = {
         'session': _session, 'prepare': _prepare, 'collect': _collect, 'begin': _begin, 'open': _open,
-        'decide': _decide, 'close': _close,
+        'decide': _decide, 'later-run': _later_run, 'close': _close,
     }
     return calls[arguments.call](arguments, seams)
 
@@ -219,6 +224,15 @@ def _parser() -> argparse.ArgumentParser:
                          choices=[member.value for member in TestUnitClass if member is not decide.DECIDED_AT_OPEN])
     decided.add_argument('--unit', required=True)
     decided.add_argument('--policy', required=True, metavar='FILE', help='the absolute path the client was given')
+    later = calls.add_parser('later-run', help='say whether a failed unit is run again (the client calls this)')
+    later.add_argument('--session', type=Path, required=True, metavar='DIR')
+    later.add_argument('--unit', required=True)
+    later.add_argument('--unit-dir', required=True, metavar='NAME', help="the first attempt's directory under units/")
+    later.add_argument('--unit-temp', required=True, metavar='DIR', help="the run's own temporary directory")
+    later.add_argument('--number', type=int, required=True, help='which later run, from 1')
+    later.add_argument('--first-seconds', type=float, required=True, help='how long the first attempt took')
+    later.add_argument('--elapsed', type=float, required=True, help='how long ago run was called for the unit')
+    later.add_argument('--limit', type=float, help='the seconds the runner gives the unit (default: unlimited)')
     close = calls.add_parser('close', help='stop the collector and print each collected unit')
     close.add_argument('--session', type=Path, metavar='DIR', help=f'default: ${SESSION_VARIABLE}')
     close.add_argument('--show', action='store_true', help='also print every observation, write and live item')
@@ -410,6 +424,21 @@ def _decide(arguments: argparse.Namespace, seams: Seams) -> int:
     return 0
 
 
+def _later_run(arguments: argparse.Namespace, seams: Seams) -> int:
+    attempt = later_runs.FirstAttempt(
+        test_unit=arguments.unit, unit_dir=arguments.unit_dir, seconds=arguments.first_seconds,
+        limit_seconds=arguments.limit, elapsed_seconds=arguments.elapsed, unit_temp=arguments.unit_temp,
+    )
+    try:
+        answer = later_runs.grant(arguments.session, attempt, arguments.number, seams.clock())
+    except (ValueError, OSError) as exc:
+        print(f'later-run {arguments.unit}: {exc}', file=sys.stderr)
+        return 1
+    if isinstance(answer, later_runs.Refused):
+        print(f'later-run {arguments.unit}: run {arguments.number} is not made: {answer.reason}', file=sys.stderr)
+    return 0
+
+
 def _shim_beside_client() -> Path | None:
     """The shim build made beside $DF_VERIFY_UNITS, compiled again only if it is missing."""
     client = os.environ.get(CLIENT_VARIABLE)
@@ -429,6 +458,8 @@ def _close(arguments: argparse.Namespace, seams: Seams) -> int:
     reported = _report(session_dir, seams)
     if reported is not None:
         _print_units(reported, collector.load_collected(session_dir), show=arguments.show)
+        for divergence in reported.divergences:
+            print(_divergence_line(divergence))
     records = [line.record for line in journal.read_lines(session_dir)[0]]
     for fault in (record for record in records if isinstance(record, journal.Fault)):
         print(f'close: fault for {fault.test_unit or "the session"}: {fault.reason}', file=sys.stderr)
@@ -505,6 +536,13 @@ def _unit_line(unit: TestUnitReport, first: collector.CollectedUnit | None, *, r
     if not first.reasons:
         return f'{line}, not recorded at close'
     return f'{line}, not recorded: ' + ', '.join(sorted(reason.value for reason in first.reasons))
+
+
+def _divergence_line(divergence: Divergence) -> str:
+    line = f'divergence {divergence.kind.value} {divergence.subject}'
+    if not divergence.later_runs:
+        return line
+    return f'{line}, later runs: ' + ' '.join(outcome.value for outcome in divergence.later_runs)
 
 
 def _seconds(seconds: float | None) -> str:
