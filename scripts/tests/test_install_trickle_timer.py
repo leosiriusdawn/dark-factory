@@ -40,8 +40,9 @@ PRODUCTION_ENV_FILE = "-/home/leo/src/dark-factory/.env"
 # Everything a night does before its first landing starts waiting: about 8
 # minutes measured in the unit's journal, so an hour is ample.
 _PRE_LANDING_BUDGET_SECS = 3600
-# land_files can return this far past its own ceiling
-# (scripts/_merge_queue_landing.py::land_files).
+# land_files can return up to ~190 s plus its git teardown past its ceiling
+# (scripts/_merge_queue_landing.py::land_files); OPERATIONS.md §5's
+# deploy-landing paragraph budgets 300.
 _LANDING_OVERRUN_SECS = 300
 _SECONDS_PER_DAY = 86400
 
