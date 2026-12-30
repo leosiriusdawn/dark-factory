@@ -15,6 +15,7 @@ Pure stdlib plus ``shared.pytest_mark_grammar``, which owns the reading of
 from __future__ import annotations
 
 import ast
+import hashlib
 
 from shared.pytest_mark_grammar import marker_name, pytestmark_elements
 
@@ -26,6 +27,10 @@ __all__ = [
 
 #: The module-level marker that enrols a test module in the family.
 WHOLE_TREE_GUARD_MARKER = 'whole_tree_guard'
+
+_MAX_REMEMBERED_VERDICTS = 4096
+#: Verdict by content digest. Unlocked: each dict operation is atomic, and threads that miss together agree.
+_VERDICT_BY_DIGEST: dict[bytes, bool] = {}
 
 
 def _parse(source: str | None) -> ast.Module | None:
@@ -60,8 +65,18 @@ def is_whole_tree_guard_ast(tree: ast.Module) -> bool:
 
 
 def is_whole_tree_guard_module(source: str | None) -> bool:
-    """:func:`is_whole_tree_guard_ast` over module *source*; unparseable or absent source is no member."""
+    """:func:`is_whole_tree_guard_ast` over module *source*; unparseable or absent source is no member.
+
+    The verdict is remembered by content, so a process parses an unchanged module once.
+    """
     if not source or WHOLE_TREE_GUARD_MARKER not in source:
         return False
-    tree = _parse(source)
-    return tree is not None and is_whole_tree_guard_ast(tree)
+    digest = hashlib.sha256(source.encode('utf-8', 'surrogatepass')).digest()
+    verdict = _VERDICT_BY_DIGEST.get(digest)
+    if verdict is None:
+        tree = _parse(source)
+        verdict = tree is not None and is_whole_tree_guard_ast(tree)
+        if len(_VERDICT_BY_DIGEST) >= _MAX_REMEMBERED_VERDICTS:
+            _VERDICT_BY_DIGEST.clear()
+        _VERDICT_BY_DIGEST[digest] = verdict
+    return verdict

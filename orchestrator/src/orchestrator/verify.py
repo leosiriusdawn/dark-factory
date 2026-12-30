@@ -4509,9 +4509,9 @@ _DEFAULT_ARCHIVE_MAX_AGE_DAYS = 30
 _DEFAULT_ARCHIVE_MAX_BYTES = 500 * 1024 * 1024
 # Process-local throttle: at most one rglob walk per process per 30 min.
 # Cross-process redundancy is accepted as a cost-only trade-off; see task 1102.
-# Thread-safety: _maybe_prune_archive has no awaits, so concurrent async coroutines
-# cannot interleave the check + update. This is NOT safe for multi-threaded callers
-# (e.g. asyncio.to_thread) without a threading.Lock — add one if that ever changes.
+# Thread-safety: _claim_prune_slot checks and updates the throttle in one synchronous
+# step on the loop thread, before the walk is awaited, so concurrent coroutines cannot
+# both claim a window. It is NOT safe to call from a worker thread.
 _PRUNE_THROTTLE_SECS: float = 1800  # 30 minutes
 _LAST_PRUNE_AT: float | None = None
 # Module-level reference capture for test injection: patch `verify._monotonic`
@@ -4585,25 +4585,9 @@ def _prune_archive(
                 logger.warning('_prune_archive: could not delete %s: %s', path, exc)
 
 
-def _maybe_prune_archive(archive_root: Path | None) -> bool:
-    """Thin wrapper around ``_prune_archive`` with None-guard and time throttle.
-
-    Returns True if ``_prune_archive`` was invoked, False otherwise.
-
-    - ``archive_root=None`` short-circuits immediately without updating the
-      throttle timestamp (preserves semantics: None means no archival/pruning).
-    - First call in a process always fires (``_LAST_PRUNE_AT is None``).
-    - Subsequent calls within ``_PRUNE_THROTTLE_SECS`` are skipped.
-    - After the window elapses, the next call fires and slides the window forward.
-    - If ``_prune_archive`` raises OSError (e.g. ``archive_root.exists()`` or
-      ``rglob`` fails on a permission-broken FS), the error is logged at warning
-      level and ``_LAST_PRUNE_AT`` still advances — preventing the same exception
-      from being raised on every subsequent verification call within the throttle
-      window.  Non-OSError exceptions still propagate.
-    """
+def _claim_prune_slot() -> bool:
+    """Whether the throttle window is open, claiming it for the caller when it is."""
     global _LAST_PRUNE_AT
-    if archive_root is None:
-        return False
     now = _monotonic()
     if _LAST_PRUNE_AT is not None and now - _LAST_PRUNE_AT < _PRUNE_THROTTLE_SECS:
         logger.debug(
@@ -4612,18 +4596,40 @@ def _maybe_prune_archive(archive_root: Path | None) -> bool:
             _PRUNE_THROTTLE_SECS,
         )
         return False
+    _LAST_PRUNE_AT = now
+    return True
+
+
+async def _maybe_prune_archive(archive_root: Path | None) -> bool:
+    """Run ``_prune_archive`` on a worker thread, with None-guard and time throttle.
+
+    Returns True if ``_prune_archive`` was invoked, False otherwise.
+
+    - ``archive_root=None`` short-circuits immediately without updating the
+      throttle timestamp (preserves semantics: None means no archival/pruning).
+    - First call in a process always fires (``_LAST_PRUNE_AT is None``).
+    - Subsequent calls within ``_PRUNE_THROTTLE_SECS`` are skipped.
+    - After the window elapses, the next call fires and slides the window forward.
+    - The window is claimed before the walk, so a walk that fails for any reason,
+      or whose caller is cancelled, still counts.  A cancelled caller stops
+      waiting while the thread finishes its walk.
+    - An OSError from ``_prune_archive`` (e.g. ``archive_root.exists()`` or
+      ``rglob`` fails on a permission-broken FS) is logged at warning level;
+      any other exception propagates.
+    """
+    if archive_root is None or not _claim_prune_slot():
+        return False
     try:
-        _prune_archive(archive_root)
+        await asyncio.to_thread(_prune_archive, archive_root)
     except OSError as exc:
         # Deliberate OSError-only scope: _prune_archive uses path.unlink() (not
         # shutil.rmtree), so shutil.Error cannot arise.  PermissionError /
         # FileNotFoundError are OSError subclasses on Python ≥ 3.3.  Programming
         # bugs (RuntimeError, AttributeError, etc.) still propagate uncaught.
         logger.warning(
-            '_maybe_prune_archive: prune raised %s; advancing throttle to suppress retry storm',
+            '_maybe_prune_archive: prune raised %s; the throttle window stays claimed to suppress a retry storm',
             exc,
         )
-    _LAST_PRUNE_AT = now
     return True
 
 
@@ -11710,7 +11716,8 @@ async def _run_scoped_verification_body(
                 # executes; a module whose only run is "no files under
                 # prefix" is dropped entirely (mirrors scope_module_config's
                 # `return None` "caller must skip this subproject" contract).
-                plan = verify_plan.derive_verify_plan(
+                plan = await asyncio.to_thread(
+                    verify_plan.derive_verify_plan,
                     existing_files, module_configs, config,
                     _worktree_reader(worktree, cache=_content_cache), role=role,
                     list_py_under=worktree_py_lister(worktree),
@@ -12174,7 +12181,7 @@ async def _run_scoped_verification_body(
         logger.info(_global_mode_line(task_files))
         return await _execute(None, [None], _verify_alone)
     finally:
-        _maybe_prune_archive(archive_root)
+        await _maybe_prune_archive(archive_root)
 
 
 #: Receives the task-mu fork's ``passes_in_isolation`` observation and the main
