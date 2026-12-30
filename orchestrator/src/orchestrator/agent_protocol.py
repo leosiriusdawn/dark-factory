@@ -21,6 +21,7 @@ import dataclasses
 import functools
 import hashlib
 import json
+import re
 import struct
 import uuid
 from collections.abc import Iterator, Mapping
@@ -42,6 +43,7 @@ from pydantic import (
     field_serializer,
     model_validator,
 )
+from pydantic_core import PydanticSerializationError
 from shared.cli_result import AgentResult, CliSubtype
 
 from orchestrator.agent_execution import (
@@ -219,16 +221,50 @@ class ExitProof(ContractRecord):
     boot_id: NonBlank
 
 
-def _with_parsed_subtype(result: AgentResult) -> AgentResult:
-    """JSON cannot tell a ``CliSubtype`` from its spelling; ``CliSubtype.parse`` restores the member."""
-    return dataclasses.replace(result, subtype=CliSubtype.parse(result.subtype))
+class _Answer(ContractRecord):
+    """``AgentResult`` types this field as Any; here it is held to what JSON carries."""
+
+    structured_output: JsonValue
+
+
+_SURROGATE: Final = re.compile('[\ud800-\udfff]')
+
+
+def _as_its_peer_reads_it(result: AgentResult) -> AgentResult:
+    """A copy of *result* that survives the wire unchanged, so both machines compute one digest for it.
+
+    A structured output JSON cannot carry is refused. A text cut inside a
+    character is not, because a finished attempt must stay sealable: the cut is
+    marked with U+FFFD. JSON cannot tell a ``CliSubtype`` from its spelling, so
+    ``CliSubtype.parse`` restores the member.
+    """
+    return _with_cuts_marked(dataclasses.replace(
+        result, subtype=CliSubtype.parse(result.subtype),
+        structured_output=_Answer(structured_output=result.structured_output).structured_output,
+    ))
+
+
+def _with_cuts_marked(value: Any) -> Any:
+    """*value* with U+FFFD for every surrogate in its texts: half a character, for which UTF-8 has no bytes."""
+    match value:
+        case str() if _SURROGATE.search(value):
+            return _SURROGATE.sub('\N{REPLACEMENT CHARACTER}', value)
+        case dict():
+            return {_with_cuts_marked(key): _with_cuts_marked(item) for key, item in value.items()}
+        case list() | tuple() | frozenset():
+            return type(value)(_with_cuts_marked(item) for item in value)
+        case _ if dataclasses.is_dataclass(value) and not isinstance(value, type):
+            return dataclasses.replace(
+                value, **{f.name: _with_cuts_marked(getattr(value, f.name)) for f in dataclasses.fields(value)})
+        case _:
+            return value
 
 
 class Completed(ContractRecord):
     """The provider process returned a result, successful or not."""
 
     kind: Literal['completed'] = 'completed'
-    result: Annotated[AgentResult, AfterValidator(_with_parsed_subtype)] = Field(repr=False)
+    result: Annotated[AgentResult, AfterValidator(_as_its_peer_reads_it)] = Field(repr=False)
 
 
 class NotLaunched(ContractRecord):
@@ -391,11 +427,14 @@ class Status(FrameBase):
     The worker keeps it after the reap, because a repeated reap must still be matched.
     """
     phase: Phase
+    """How far the attempt has got. Never ``CLOSED``: that ends one connection, and the attempt outlives it."""
     process: ProcessState
     observed_at: AwareDatetime
 
     @model_validator(mode='after')
     def _names_what_its_phase_holds(self) -> Self:
+        if self.phase is Phase.CLOSED:
+            raise ValueError(f'phase {self.phase} is about a connection, not about the attempt')
         if (self.spec_digest is None) != (self.phase is Phase.NEW):
             raise ValueError(f'phase {self.phase} with spec_digest={self.spec_digest}')
         if (self.manifest_digest is not None) != (self.phase in _ONCE_SEALED):
@@ -514,7 +553,11 @@ def encode_frame(frame: Frame, policy: TransportPolicy, payload: bytes = b'') ->
     """*frame* as its peer reads it; *payload* is a ``Chunk``'s bytes. The result can hold a credential."""
     _require_length('payload', len(payload), policy.max_chunk_bytes)
     _require_sendable(frame, payload, policy)
-    control = frame.model_dump_json(context=_ON_THE_WIRE).encode()
+    try:
+        control = frame.model_dump_json(context=_ON_THE_WIRE).encode()
+    except PydanticSerializationError:
+        raise ProtocolViolation(
+            FaultCode.INVALID_FIELD, f'a {frame.kind} frame holds text that UTF-8 cannot carry') from None
     _require_length('control record', len(control), policy.max_control_bytes)
     own = protocol_identity()
     return b''.join((

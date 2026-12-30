@@ -268,13 +268,53 @@ class TestAResultMeansTheSameOnBothMachines:
         assert classify_invocation(returned, strict_confirm=True) == classify_invocation(result, strict_confirm=True)
 
     def test_a_sealed_result_no_longer_follows_the_callers_object(self) -> None:
-        result = AgentResult(success=True, output='done')
+        verdict = {'issues': ['one']}
+        result = AgentResult(success=True, output='done', structured_output=verdict)
         outcome = Completed(result=result)
+        manifest = _manifest(outcome=outcome)
+        sealed = manifest.content_digest()
 
         result.success = False
+        verdict['issues'].append('another')
 
         assert outcome.result.success is True
+        assert outcome.result.structured_output == {'issues': ['one']}
+        assert manifest.content_digest() == sealed
 
+    @pytest.mark.parametrize('answer', [
+        {'score': float('nan')}, [float('inf')], {'files': {'a.py'}}, {1: 'a'},
+    ], ids=['nan', 'infinity', 'a-set', 'a-numbered-key'])
+    def test_an_answer_that_json_cannot_carry_is_refused_before_it_is_sealed(self, answer: Any) -> None:
+        with pytest.raises(ValidationError, match='structured_output') as refused:
+            Completed(result=AgentResult(success=True, output='done', structured_output=answer))
+
+        assert 'nan' not in str(refused.value) and 'a.py' not in str(refused.value)
+
+    def test_an_answer_that_overflows_a_float_is_refused_on_arrival(self) -> None:
+        arriving = _rewritten(_frame(Seal, manifest=_manifest()), lambda r: r['manifest']['outcome']['result'].update(
+            structured_output='OVERFLOW'))
+        control = arriving[_PREFIX.size:].replace(b'"OVERFLOW"', b'1e999')
+
+        refused = _refusal(lambda: _decode(_wire(control)))
+
+        assert refused.code is FaultCode.INVALID_FIELD
+        assert 'structured_output' in refused.detail
+
+    def test_a_text_cut_inside_an_emoji_is_sealed_and_returned_with_the_cut_marked(self) -> None:
+        cut = json.loads(r'"cut \ud83d"')
+        manifest = _manifest(outcome=Completed(result=AgentResult(
+            success=True, output=cut, stderr=f'{cut}!', subtype=cut, structured_output={cut: [cut, 1]},
+            failed_mcp_servers=(FailedMcpServer('verdict-tools', cut),), permission_denied_tools=(cut,),
+            unregistered_mcp_servers=frozenset({cut}),
+        )))
+
+        [received] = _decode(encode_frame(_frame(Seal, manifest=manifest), _POLICY))
+
+        assert received.manifest == manifest
+        assert received.manifest.content_digest() == manifest.content_digest()
+        returned = received.manifest.outcome.result
+        assert returned.output == 'cut \N{REPLACEMENT CHARACTER}'
+        assert returned.structured_output == {returned.output: [returned.output, 1]}
 
     def test_what_is_not_a_result_is_refused_before_it_is_sealed(self) -> None:
         mistyped: dict[str, Any] = {'turns': '3'}
@@ -385,6 +425,18 @@ class TestAFrameIsStrict:
     ], ids=['duplicate', 'nested-duplicate', 'nan', 'cut-json', 'not-utf8', 'empty', 'deep', 'not-an-object'])
     def test_a_control_record_that_is_not_one_json_object_is_refused(self, control: bytes, code: FaultCode) -> None:
         assert _refusal(lambda: _decode(_wire(control))).code is code
+
+    @pytest.mark.parametrize(('kind', 'fields'), [
+        (ToolReply, {'call_id': 'c1', 'result': {'text': 'found \ud83d'}, 'is_error': False}),
+        (Prepare, {'spec': _spec(prompt='found \ud83d')}),
+    ], ids=lambda part: part.__name__ if isinstance(part, type) else '')
+    def test_a_frame_whose_text_has_no_bytes_is_refused_not_sent(
+        self, kind: type[FrameBase], fields: dict[str, Any],
+    ) -> None:
+        refused = _refusal(lambda: encode_frame(_frame(kind, **fields), _POLICY))
+
+        assert refused.code is FaultCode.INVALID_FIELD
+        assert 'found' not in refused.detail
 
 
 class TestLengthsAreBounded:
@@ -535,6 +587,12 @@ class TestASealedManifestAccountsForItsAttempt:
 
         with pytest.raises(ValidationError, match=f'{named}='):
             _frame(kind, **{**fields, named: digest})
+
+    def test_a_status_is_about_the_attempt_not_about_a_connection_that_closed(self) -> None:
+        _, kind, fields = _status(Phase.CLOSED)
+
+        with pytest.raises(ValidationError, match='phase closed'):
+            _frame(kind, **fields)
 
     def test_a_time_without_a_zone_is_refused(self) -> None:
         with pytest.raises(ValidationError):
