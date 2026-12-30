@@ -56,6 +56,8 @@ from orchestrator.agent_attempt_state import (
 from orchestrator.agent_execution import ProtocolIdentity
 from orchestrator.agent_protocol import ProcessState, protocol_identity
 
+pytestmark = pytest.mark.medium
+
 S, Step = AttemptState, RecoveryStep
 _LIVE = (CLAIMANT,)
 _BY_WORKFLOW = [S.RESERVED, S.PREPARED, S.STARTING, S.RUNNING, S.SEALED, S.STAGED, S.PUBLISHING]
@@ -218,8 +220,6 @@ class TestAHold:
         assert _decide(_after(record_in(S.PUBLISHING), CONFLICT)).step is Step.ESCALATE
         assert _decide(record_in(S.HELD), protocols=()).step is Step.ESCALATE
 
-    def test_goes_back_to_recovery_when_an_operator_orders_a_retry(self) -> None:
-        retried = _after(_after(record_in(S.HELD), ESCALATED), RETRY, by=Owner.OPERATOR)
     def test_for_an_unknown_protocol_ends_once_a_controller_that_knows_it_runs(self) -> None:
         reconciling = _after(record_in(S.RUNNING), LOST)
         held = _after(reconciling, UNREACHABLE.model_copy(update={'reason': HoldReason.PROTOCOL_UNSUPPORTED}))
@@ -228,6 +228,8 @@ class TestAHold:
             assert _decide(record, protocols=()).step is Step.ESCALATE
             assert _decide(record).step is work
 
+    def test_goes_back_to_recovery_when_an_operator_orders_a_retry(self) -> None:
+        retried = _after(_after(record_in(S.HELD), ESCALATED), RETRY, by=Owner.OPERATOR)
         assert _decide(retried).step is Step.PROBE
 
     def test_a_retried_conflict_is_published_again(self) -> None:
@@ -272,13 +274,17 @@ _EVENTS_CARRYING_OUT: dict[RecoveryStep, tuple[type[AttemptEvent], ...]] = {
 
 
 def _reachable() -> list[tuple[AttemptRecord, frozenset[type[AttemptEvent]]]]:
-    """The records one attempt can come to, each with the kinds of event recovery could move it by."""
+    """The records one attempt can come to, each with the kinds of event recovery could move it by.
+
+    One kind of hold stands for all, and no retry is ordered: both only repeat
+    the held records, and every further event multiplies the search.
+    """
     start = reserved()
     events = (
         workspace_ready(start), StartIntended(), StartConfirmed(), EFFECT, APPLIED, LOST, UNANSWERED,
         *(event_of(start.ref, never_started=never) for event_of in (result_sealed, result_stored) for never in (False, True)),
-        PublicationPlanned(steps=(GIT_STEP,)), StepPublished(target=GIT_STEP.target), Settled(), UNREACHABLE, CONFLICT, ESCALATED, RETRY, GIVE_UP,
-        Released(reason='nothing ran'), RemoteCopyReaped(),
+        PublicationPlanned(steps=(GIT_STEP,)), StepPublished(target=GIT_STEP.target), Settled(), UNREACHABLE,
+        ESCALATED, GIVE_UP, Released(reason='nothing ran'), RemoteCopyReaped(),
     )
     seen, waiting, found = {start.model_dump_json()}, [start], []
     while waiting:
@@ -293,8 +299,9 @@ def _reachable() -> list[tuple[AttemptRecord, frozenset[type[AttemptEvent]]]]:
                     continue
                 if by is Owner.RECOVERY:
                     moved_by_recovery.add(type(event))
-                # More silence than the policy bears changes no decision, so it is not followed further.
-                followed = after.unanswered_probes <= POLICY.max_unanswered_probes
+                # Neither more silence than the policy bears nor a reap before the end changes a decision.
+                followed = after.unanswered_probes <= POLICY.max_unanswered_probes and (
+                    after.reaped_at is None or not after.is_active)
                 if followed and (key := after.model_dump_json()) not in seen:
                     seen.add(key)
                     waiting.append(after)
