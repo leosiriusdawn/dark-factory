@@ -458,6 +458,11 @@ class Asker:
         return _bracketed(path, lambda _found: self._reads.read_link(path))
 
 
+def new_asker(object_format: str) -> Asker:
+    """The asker of a checkout of *object_format*, reading the real files."""
+    return Asker(object_format=object_format)
+
+
 def input_file(path: str, moment: Moment) -> Observation:
     """A file a session names rather than one a trace saw (a launch file, a build input): TRACKED
     when the checkout tracks it, FILE otherwise. *path* is absolute or relative to the root, and is

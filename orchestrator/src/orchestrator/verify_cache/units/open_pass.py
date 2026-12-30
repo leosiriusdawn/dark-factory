@@ -46,7 +46,7 @@ from orchestrator.verify_cache.units.documents import (
     rust_unit_id,
 )
 from orchestrator.verify_cache.units.launch import process_start_now, recorded_launch
-from orchestrator.verify_cache.units.observations import Asker, Moment
+from orchestrator.verify_cache.units.observations import Asker, Moment, new_asker
 
 CALL_DEADLINE_SECONDS: Final = 120
 
@@ -54,7 +54,8 @@ CALL_DEADLINE_SECONDS: Final = 120
 @dataclass(frozen=True)
 class Seams:
     """What open asks of the world, as prepare does: the shim and the tracer probe, the collector's
-    spawn, the host's name, the wall clock and a directory's git top level."""
+    spawn, the host's name, the wall clock and a directory's git top level; and the asker of an
+    object format."""
 
     shim: Path
     probe: Callable[[Path], Tracer | NotTracing]
@@ -62,6 +63,7 @@ class Seams:
     host: str
     clock: Callable[[], datetime]
     top_level: Callable[[Path], Path]
+    make_asker: Callable[[str], Asker] = new_asker
 
 
 def open_pass(session_dir: Path, programs_path: Path, policy_path: Path, seams: Seams) -> BuildAnswer:
@@ -75,7 +77,7 @@ def open_pass(session_dir: Path, programs_path: Path, policy_path: Path, seams: 
     session = load_session((session_dir / journal.SESSION_FILE).read_bytes())
     policy = load_policy(Path(os.path.join(os.getcwd(), policy_path)).read_text())
     checkout = collector.checkout_from_conf(session_dir, conf.name)
-    moment = Moment(checkout, Asker(object_format=checkout.object_format))
+    moment = Moment(checkout, seams.make_asker(checkout.object_format))
     now = seams.clock()
     saved = SavedPass(
         programs.unit_class,

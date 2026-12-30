@@ -64,6 +64,7 @@ from orchestrator.verify_cache.units.observations import (
     Moment,
     UnitContext,
     UnitWrite,
+    new_asker,
     observe,
 )
 from orchestrator.verify_cache.units.parts import (
@@ -501,8 +502,8 @@ def _git(root: Path, *arguments: str) -> str:
 @dataclass(frozen=True)
 class Seams:
     """What a collector asks of the world: a monotonic clock and a pause on it, whether a session
-    id is alive, whether a pid is still running, the wall clock, and the checkout a session's
-    policy names."""
+    id is alive, whether a pid is still running, the wall clock, the checkout a session's policy
+    names, and the asker of an object format."""
 
     clock: Callable[[], float] = time.monotonic
     pause: Callable[[float], None] = _pause
@@ -510,6 +511,7 @@ class Seams:
     running: Callable[[int], bool] = process_running
     now: Callable[[], datetime] = utc_now
     checkout_of: Callable[[Path, str], Checkout] = checkout_from_conf
+    make_asker: Callable[[str], Asker] = new_asker
 
 
 REAL_SEAMS: Final = Seams()
@@ -545,7 +547,8 @@ class _Unended:
 
 class Collector:
     """One session's collector: it reads the journal as it grows and collects each ended unit once
-    its trace is final, keeping each policy's checkout and each object format's asker for its life."""
+    its trace is final, keeping each policy's checkout and each object format's asker for its life, so a
+    content digest is worked out once."""
 
     def __init__(self, session_dir: Path, seams: Seams = REAL_SEAMS) -> None:
         self._session_dir = session_dir
@@ -570,26 +573,39 @@ class Collector:
         """Collects every ended unit whose trace is final, or whose tracer kept its lock
         FINAL_WAIT_SECONDS past the end while its trace names a process still running, then deletes
         its trace and its temporary directory. A tracer with nothing left to trace is waited for
-        until it lets go. *stopping* is asked before each unit, and ends the sweep there."""
+        until it lets go. The units are chosen first and share one Moment per policy, so no answer
+        is older than the unit it is used for; one that becomes final meanwhile is left to the next
+        sweep. *stopping* is asked before each unit, and ends the sweep there."""
         self._read()
-        collected = pending = 0
+        ready, pending = self._ready()
+        moments: dict[str, Moment | str] = {}
+        collected = 0
+        for entered, ended in ready:
+            if stopping():
+                break
+            if entered.policy_key not in moments:
+                moments[entered.policy_key] = self._moment(entered.policy_key)
+            dump_collected(self._session_dir, self._collect(entered, ended, moments[entered.policy_key]))
+            _clear(journal.unit_directory(self._session_dir, entered.unit_dir), entered)
+            self._forget(entered.unit_dir)
+            collected += 1
+        return Swept(collected, pending)
+
+    def _ready(self) -> tuple[list[tuple[journal.Entered, journal.Ended]], int]:
+        """The ended units to collect now, in journal order, and how many are still waited for."""
+        ready: list[tuple[journal.Entered, journal.Ended]] = []
+        pending = 0
         for unit_dir, unit in tuple(self._uncollected.items()):
             if unit.end is None:
                 continue
             directory = journal.unit_directory(self._session_dir, unit_dir)
             if (directory / journal.COLLECTED).exists():
                 self._forget(unit_dir)
-                continue
-            if self._waiting(unit.entered, directory):
+            elif self._waiting(unit.entered, directory):
                 pending += 1
-                continue
-            if stopping():
-                break
-            dump_collected(self._session_dir, self._collect(unit.entered, unit.end.record))
-            _clear(directory, unit.entered)
-            self._forget(unit_dir)
-            collected += 1
-        return Swept(collected, pending)
+            else:
+                ready.append((unit.entered, unit.end.record))
+        return ready, pending
 
     def _forget(self, unit_dir: str) -> None:
         """Drops what this collector keeps of a unit that is collected."""
@@ -690,18 +706,29 @@ class Collector:
             known = self._unended[unit_dir] = _Unended(len(data), read_given(data, cwd).unended)
         return known.pids
 
-    def _collect(self, entered: journal.Entered, ended: journal.Ended) -> CollectedUnit:
-        checkout = self._checkouts.get(entered.policy_key)
-        if checkout is None:
-            try:
-                checkout = self._seams.checkout_of(self._session_dir, entered.policy_key)
-            except _CHECKOUT_FAULTS as exc:
-                checkout = f'the checkout of policy {entered.policy_key}: {type(exc).__name__}: {exc}'
-            self._checkouts[entered.policy_key] = checkout
+    def _collect(self, entered: journal.Entered, ended: journal.Ended, moment: Moment | str) -> CollectedUnit:
+        """The unit at *moment*, or faulted with why there is none."""
+        if isinstance(moment, str):
+            return _faulted(entered, ended, self._session, moment)
+        return collect_unit(self._session_dir, entered, ended, self._session, moment)
+
+    def _moment(self, policy_key: str) -> Moment | str:
+        """*policy_key*'s checkout from now on, or why it cannot be read."""
+        checkout = self._checkout(policy_key)
         if isinstance(checkout, str):
-            return _faulted(entered, ended, self._session, checkout)
-        asker = self._askers.setdefault(checkout.object_format, Asker(object_format=checkout.object_format))
-        return collect_unit(self._session_dir, entered, ended, self._session, Moment(checkout, asker, self._programs))
+            return checkout
+        if checkout.object_format not in self._askers:
+            self._askers[checkout.object_format] = self._seams.make_asker(checkout.object_format)
+        return Moment(checkout, self._askers[checkout.object_format], self._programs)
+
+    def _checkout(self, policy_key: str) -> Checkout | str:
+        """The checkout *policy_key* names, read once, or why it cannot be read."""
+        if policy_key not in self._checkouts:
+            try:
+                self._checkouts[policy_key] = self._seams.checkout_of(self._session_dir, policy_key)
+            except _CHECKOUT_FAULTS as exc:
+                self._checkouts[policy_key] = f'the checkout of policy {policy_key}: {type(exc).__name__}: {exc}'
+        return self._checkouts[policy_key]
 
     def _lock(self, descriptor: int) -> bool:
         """Takes the lock, retrying briefly, since a drain or prepare may probe it for a moment."""
