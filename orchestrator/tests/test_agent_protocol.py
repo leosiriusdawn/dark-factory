@@ -152,31 +152,33 @@ def _frame(kind: type[FrameBase], sequence: int = 1, **fields: Any) -> Any:
     return kind(request=fields.pop('request', _REQUEST), sequence=sequence, **fields)
 
 
-def _every_frame() -> list[Frame]:
+def _every_frame() -> list[tuple[type[FrameBase], dict[str, Any]]]:
     spec, manifest = _spec(), _manifest()
     digest = manifest.content_digest()
+    status = {'worker': _WORKER, 'spec_digest': spec.content_digest(), 'observed_at': _NOW}
     return [
-        _frame(Prepare, spec=spec),
-        _frame(Ready, worker=_WORKER, spec_digest=spec.content_digest(), input_digest=_INPUTS),
-        _frame(Start, spec_digest=spec.content_digest(), credential=_CREDENTIAL),
-        _frame(Started, started_at=_NOW),
-        _frame(Progress, process=ProcessState.RUNNING, transcript_turns=2, transcript_at=_NOW),
-        _frame(Progress, process=ProcessState.RUNNING, transcript_turns=None, transcript_at=None),
-        _frame(ToolCall, call_id='c1', server='fused-memory', method=ToolMethod.CALL, tool='search',
-               arguments={'query': 'q', 'limit': 3}),
-        _frame(ToolCall, call_id='c2', server='fused-memory', method=ToolMethod.LIST, tool=None, arguments={}),
-        _frame(ToolReply, call_id='c1', result={'results': []}, is_error=False),
-        _frame(Heartbeat),
-        _frame(Cancel, reason='the operator revoked the grant'),
-        _frame(Inspect),
-        _frame(Status, worker=_WORKER, spec_digest=spec.content_digest(), phase=Phase.RUNNING,
-               process=ProcessState.RUNNING, observed_at=_NOW),
-        _frame(Seal, manifest=manifest),
-        _frame(Seal, manifest=_manifest(outcome=Interrupted(reason='cancelled'))),
-        _frame(Collect),
-        _frame(Acknowledge, manifest_digest=digest, stored_at=_NOW),
-        _frame(Reap, manifest_digest=digest),
-        _frame(Fault, code=FaultCode.BAD_ORDER, detail='start before ready'),
+        (Prepare, {'spec': spec}),
+        (Ready, {'worker': _WORKER, 'spec_digest': spec.content_digest(), 'input_digest': _INPUTS}),
+        (Start, {'spec_digest': spec.content_digest(), 'credential': _CREDENTIAL}),
+        (Started, {'started_at': _NOW}),
+        (Progress, {'process': ProcessState.RUNNING, 'transcript_turns': 2, 'transcript_at': _NOW}),
+        (Progress, {'process': ProcessState.RUNNING, 'transcript_turns': None, 'transcript_at': None}),
+        (ToolCall, {'call_id': 'c1', 'server': 'fused-memory', 'method': ToolMethod.CALL, 'tool': 'search',
+                    'arguments': {'query': 'q', 'limit': 3}}),
+        (ToolCall, {'call_id': 'c2', 'server': 'fused-memory', 'method': ToolMethod.LIST, 'tool': None,
+                    'arguments': {}}),
+        (ToolReply, {'call_id': 'c1', 'result': {'results': []}, 'is_error': False}),
+        (Heartbeat, {}),
+        (Cancel, {'reason': 'the operator revoked the grant'}),
+        (Inspect, {}),
+        (Status, {**status, 'phase': Phase.RUNNING, 'process': ProcessState.RUNNING, 'manifest_digest': None}),
+        (Status, {**status, 'phase': Phase.SEALED, 'process': ProcessState.EXITED, 'manifest_digest': digest}),
+        (Seal, {'manifest': manifest}),
+        (Seal, {'manifest': _manifest(outcome=Interrupted(reason='cancelled'))}),
+        (Collect, {}),
+        (Acknowledge, {'manifest_digest': digest, 'stored_at': _NOW}),
+        (Reap, {'manifest_digest': digest}),
+        (Fault, {'code': FaultCode.BAD_ORDER, 'detail': 'start before ready'}),
     ]
 
 
@@ -212,12 +214,15 @@ def _rewritten(frame: Frame, change: Callable[[dict[str, Any]], object]) -> byte
 
 
 class TestFramesSurviveTheWire:
-    @pytest.mark.parametrize('frame', _every_frame(), ids=lambda f: type(f).__name__)
-    def test_a_frame_reads_back_as_it_was_written(self, frame: Frame) -> None:
+    @pytest.mark.parametrize(
+        ('kind', 'fields'), _every_frame(), ids=[kind.__name__ for kind, _ in _every_frame()])
+    def test_a_frame_reads_back_as_it_was_written(self, kind: type[FrameBase], fields: dict[str, Any]) -> None:
+        frame = _frame(kind, **fields)
+
         assert _decode(encode_frame(frame, _POLICY)) == [frame]
 
     def test_frames_are_found_however_the_stream_is_cut(self) -> None:
-        frames = _every_frame()
+        frames = [_frame(kind, **fields) for kind, fields in _every_frame()]
         stream = b''.join(encode_frame(frame, _POLICY) for frame in frames)
         decoder, read = FrameDecoder(_POLICY), []
 
@@ -515,11 +520,21 @@ class TestASealedManifestAccountsForItsAttempt:
         assert received.manifest == manifest
         assert received.manifest.content_digest() == manifest.content_digest()
 
-    @pytest.mark.parametrize(('phase', 'digest'), [(Phase.NEW, 'e' * 64), (Phase.READY, None)])
-    def test_a_status_names_the_spec_it_holds_exactly_when_it_holds_one(self, phase: Phase, digest: str | None) -> None:
-        with pytest.raises(ValidationError):
-            _frame(Status, worker=_WORKER, spec_digest=digest, phase=phase, process=ProcessState.NOT_STARTED,
-                   observed_at=_NOW)
+    @pytest.mark.parametrize(('phase', 'named', 'digest'), [
+        (Phase.NEW, 'spec_digest', 'e' * 64),
+        (Phase.READY, 'spec_digest', None),
+        (Phase.RUNNING, 'manifest_digest', 'e' * 64),
+        (Phase.SEALED, 'manifest_digest', None),
+        (Phase.ACKNOWLEDGED, 'manifest_digest', None),
+        (Phase.REAPED, 'manifest_digest', None),
+    ])
+    def test_a_status_names_each_digest_exactly_when_the_worker_holds_one(
+        self, phase: Phase, named: str, digest: str | None,
+    ) -> None:
+        _, kind, fields = _status(phase)
+
+        with pytest.raises(ValidationError, match=f'{named}='):
+            _frame(kind, **{**fields, named: digest})
 
     def test_a_time_without_a_zone_is_refused(self) -> None:
         with pytest.raises(ValidationError):
@@ -538,22 +553,24 @@ def _played(*steps: tuple[Side, type[FrameBase], dict[str, Any]], start: Exchang
     return exchange
 
 
-_DIGEST = _spec().content_digest()
+_DIGEST, _SEALED_DIGEST = _spec().content_digest(), _manifest().content_digest()
 _PREPARE = (_C, Prepare, {'spec': _spec()})
 _READY = (_W, Ready, {'worker': _WORKER, 'spec_digest': _DIGEST, 'input_digest': _INPUTS})
 _START = (_C, Start, {'spec_digest': _DIGEST, 'credential': _CREDENTIAL})
 _STARTED = (_W, Started, {'started_at': _NOW})
 _SEAL = (_W, Seal, {'manifest': _manifest()})
-_ACK = (_C, Acknowledge, {'manifest_digest': _manifest().content_digest(), 'stored_at': _NOW})
-_REAP = (_C, Reap, {'manifest_digest': _manifest().content_digest()})
+_ACK = (_C, Acknowledge, {'manifest_digest': _SEALED_DIGEST, 'stored_at': _NOW})
+_REAP = (_C, Reap, {'manifest_digest': _SEALED_DIGEST})
 _BEAT_C, _BEAT_W = (_C, Heartbeat, {}), (_W, Heartbeat, {})
 _CANCEL = (_C, Cancel, {'reason': 'revoked'})
 _INSPECT, _COLLECT = (_C, Inspect, {}), (_C, Collect, {})
 
 
 def _status(phase: Phase, **fields: Any) -> tuple[Side, type[FrameBase], dict[str, Any]]:
+    has_sealed = phase in (Phase.SEALED, Phase.ACKNOWLEDGED, Phase.REAPED)
     return _W, Status, {
-        'worker': _WORKER, 'spec_digest': None if phase is Phase.NEW else _DIGEST, 'phase': phase,
+        'worker': _WORKER, 'spec_digest': None if phase is Phase.NEW else _DIGEST,
+        'manifest_digest': _SEALED_DIGEST if has_sealed else None, 'phase': phase,
         'process': ProcessState.EXITED, 'observed_at': _NOW, **fields,
     }
 
@@ -578,6 +595,14 @@ class TestAnExchangeKeepsItsOrder:
         )
 
         assert exchange.phase is Phase.REAPED
+
+    @pytest.mark.parametrize('steps', [
+        (_status(Phase.SEALED), _ACK, _REAP),
+        (_status(Phase.ACKNOWLEDGED), _REAP),
+        (_status(Phase.REAPED), _REAP),
+    ], ids=['receipt', 'reap', 'repeated-reap'])
+    def test_what_a_lost_connection_swallowed_is_sent_again_without_collecting(self, steps: tuple[Any, ...]) -> None:
+        assert _played(_INSPECT, *steps, start=Exchange.of(_spec())).phase is Phase.REAPED
 
     def test_a_worker_that_never_heard_of_the_attempt_can_still_be_sent_it(self) -> None:
         assert _played(_INSPECT, _status(Phase.NEW), _PREPARE, _READY).phase is Phase.READY
@@ -634,6 +659,12 @@ class TestAnExchangeKeepsItsOrder:
         assert refused.code is FaultCode.BAD_ORDER
 
 
+_OTHER_FACTORY = _WORKER.model_copy(update={'factory_sha': 'f' * 40})
+_OTHER_SEAL = (_W, Seal, {'manifest': _manifest(head_sha=_BASE)})
+_OTHER_ACK = (_C, Acknowledge, {**_ACK[2], 'manifest_digest': 'f' * 64})
+_OTHER_REAP = (_C, Reap, {'manifest_digest': 'f' * 64})
+
+
 class TestAnExchangeIsAboutOneAttempt:
     @pytest.mark.parametrize('answer', [
         _status(Phase.READY, spec_digest='f' * 64),
@@ -646,6 +677,44 @@ class TestAnExchangeIsAboutOneAttempt:
         sender, kind, fields = answer
 
         refused = _refusal(lambda: reconnected.after(_frame(kind, 1, **fields), sender=sender))
+
+        assert refused.code is FaultCode.MISMATCHED_IDENTITY
+
+    @pytest.mark.defect('review:15636:37bf2e944e95')
+    @pytest.mark.parametrize(('start', 'before', 'step'), [
+        (Exchange.of(_spec()), (_status(Phase.SEALED),), _OTHER_ACK),
+        (Exchange.of(_spec()), (_status(Phase.SEALED),), _OTHER_SEAL),
+        (Exchange.of(_spec()), (_status(Phase.SEALED), _ACK), _OTHER_REAP),
+        (Exchange.of(_spec()), (_status(Phase.SEALED), _ACK), _OTHER_SEAL),
+        (Exchange.of(_spec()), (_status(Phase.ACKNOWLEDGED),), _OTHER_REAP),
+        (Exchange.of(_spec()), (_status(Phase.REAPED),), _OTHER_REAP),
+        (Exchange.of(_spec()), (_status(Phase.SEALED),), _status(Phase.SEALED, manifest_digest='f' * 64)),
+        (Exchange(), (_status(Phase.READY),), (_C, Start, {**_START[2], 'spec_digest': 'f' * 64})),
+        (Exchange(), (_status(Phase.PREPARING),), (_W, Ready, {**_READY[2], 'spec_digest': 'f' * 64})),
+        (Exchange(), (_status(Phase.PREPARING),), (_W, Ready, {**_READY[2], 'worker': _OTHER_FACTORY})),
+        (Exchange(), (_status(Phase.PREPARING), _READY), (_W, Seal, {'manifest': _manifest(input_digest='f' * 64)})),
+    ], ids=['receipt', 'seal', 'reap', 'seal-after-receipt', 'reap-once-acknowledged', 'repeated-reap',
+            'another-status', 'start-spec', 'ready-spec', 'ready-factory', 'seal-inputs'])
+    def test_a_new_connection_holds_later_frames_to_what_it_was_told(
+        self, start: Exchange, before: tuple[Any, ...], step: tuple[Side, type[FrameBase], dict[str, Any]],
+    ) -> None:
+        reconnected = _played(_INSPECT, *before, start=start)
+        sender, kind, fields = step
+        frame = _frame(kind, reconnected.frames[sender] + 1, **fields)
+
+        refused = _refusal(lambda: reconnected.after(frame, sender=sender))
+
+        assert refused.code is FaultCode.MISMATCHED_IDENTITY
+
+    @pytest.mark.parametrize(('phase', 'step'), [
+        (Phase.READY, _START), (Phase.SEALED, _ACK), (Phase.ACKNOWLEDGED, _REAP),
+    ], ids=['start', 'receipt', 'reap'])
+    def test_a_frame_that_acts_on_a_digest_nobody_established_is_refused(
+        self, phase: Phase, step: tuple[Side, type[FrameBase], dict[str, Any]],
+    ) -> None:
+        sender, kind, fields = step
+
+        refused = _refusal(lambda: Exchange(phase=phase).after(_frame(kind, **fields), sender=sender))
 
         assert refused.code is FaultCode.MISMATCHED_IDENTITY
 
