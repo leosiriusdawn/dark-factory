@@ -13264,11 +13264,10 @@ class Harness:
                 label, review_report.review_id, review_report.outcome.value,
             )
             return
-        if review_report.parse_failed:
+        if review_report.reviewer_failure is not None:
             logger.warning(
-                '%s %s: reviewer output was unparseable — review inconclusive '
-                '(findings_count=%d is not a clean pass)',
-                label, review_report.review_id, review_report.findings_count,
+                '%s %s: review inconclusive, its landings go to the next review — %s',
+                label, review_report.review_id, review_report.reviewer_failure.describe(),
             )
         logger.info(
             '%s complete: %d findings, %d tasks created, cost=$%.2f',

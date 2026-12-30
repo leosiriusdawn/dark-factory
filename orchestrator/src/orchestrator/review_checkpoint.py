@@ -38,12 +38,18 @@ from orchestrator.review_merge_window import (
     render_review_scope,
 )
 from orchestrator.review_phase1 import Phase1Result, Phase1Runner, render_phase1
+from orchestrator.reviewer_failure import (
+    ReviewerFailure,
+    classify_reviewer_exception,
+    classify_reviewer_result,
+)
 from orchestrator.routing import RoleDefaults
 from orchestrator.routing_dispatch import resolve_and_record_route
 from orchestrator.workflow_types import classify_failure
 
 if TYPE_CHECKING:
     from escalation.queue import EscalationQueue
+    from shared.cli_result import AgentResult
     from shared.cost_store import CostStore
     from shared.usage_gate import UsageGate
 
@@ -143,12 +149,18 @@ class ReviewReport:
     escalated_findings: int = 0
     cost_usd: float = 0.0
     duration_ms: int = 0
-    parse_failed: bool = False
+    reviewer_failure: ReviewerFailure | None = None
+    """Why the reviewer reported no findings list; None when it reported one."""
+    reviewer_session_id: str = ''
     scope: MergeWindow | None = None
 
     @property
     def ran(self) -> bool:
         return self.outcome is ReviewOutcome.RAN
+
+    @property
+    def has_verdict(self) -> bool:
+        return self.ran and self.reviewer_failure is None
 
 
 @contextmanager
@@ -162,6 +174,31 @@ def _ran_anyway(review_id: str, step: str) -> Iterator[None]:
         yield
     except Exception:
         logger.error('Review [%s]: %s failed; the review still counts as run', review_id, step, exc_info=True)
+
+
+def _reported_findings(result: AgentResult) -> list[dict] | None:
+    """The findings the reviewer reported, or None when its output holds no findings list."""
+    reported = result.structured_output or _last_json_object(result.output)
+    findings = reported.get('findings') if isinstance(reported, dict) else None
+    if isinstance(findings, list) and all(isinstance(finding, dict) for finding in findings):
+        return findings
+    return None
+
+
+def _last_json_object(text: str) -> dict | None:
+    last_brace = text.rfind('}')
+    depth = 0
+    for i in range(last_brace, -1, -1):
+        if text[i] == '}':
+            depth += 1
+        elif text[i] == '{':
+            depth -= 1
+            if depth == 0:
+                try:
+                    return json.loads(text[i:last_brace + 1])
+                except json.JSONDecodeError:
+                    return None
+    return None
 
 
 def _triaged_task_ids(findings: Sequence[dict], triage: Triage) -> list[str]:
@@ -272,7 +309,7 @@ class ReviewCheckpoint:
             landings_covered=(
                 len(backlog.unreviewed) if mode is ReviewMode.FOCUSED else backlog.landings_since_full
             ),
-            conclusive=not report.parse_failed,
+            conclusive=report.has_verdict,
             finished_at=datetime.now(UTC),
         )
         self._runs.append(run)
@@ -420,6 +457,7 @@ class ReviewCheckpoint:
                 escalated_findings=0,
                 cost_usd=0.0,
                 duration_ms=int((self._clock() - start) * 1000),
+                reviewer_failure=classify_reviewer_exception(e),
                 scope=scope,
             )
         completed_at = datetime.now(UTC).isoformat()
@@ -463,29 +501,19 @@ class ReviewCheckpoint:
             except Exception:
                 logger.warning('Failed to save review invocation cost', exc_info=True)
 
-        # Parse agent output for task creation info
-        tasks_created: list[str] = []
-        tasks_amended: list[str] = []
-        findings_count = 0
-        escalated = 0
-        parse_failed = False
-
-        parsed = result.structured_output or self._try_parse_json(result.output)
-
-        if parsed:
-            findings = parsed.get('findings', [])
-            findings_count = len(findings)
-            tasks_created = _triaged_task_ids(findings, Triage.CREATE_TASK)
-            tasks_amended = _triaged_task_ids(findings, Triage.AMEND_TASK)
-            escalated = sum(
-                1 for f in findings if f.get('triage') == Triage.ESCALATE
-            )
-        else:
-            parse_failed = True
+        reported = _reported_findings(result)
+        reviewer_failure = None
+        if reported is None:
+            reviewer_failure = classify_reviewer_result(result)
             logger.warning(
-                'Review [%s]: reviewer produced unparseable output (success=%s): %s',
-                review_id, result.success, (result.output or '')[:200],
+                'Review [%s]: the reviewer reported no findings list — %s; output: %s',
+                review_id, reviewer_failure.describe(), result.output[:200],
             )
+        findings = reported or []
+        findings_count = len(findings)
+        tasks_created = _triaged_task_ids(findings, Triage.CREATE_TASK)
+        tasks_amended = _triaged_task_ids(findings, Triage.AMEND_TASK)
+        escalated = sum(1 for f in findings if f.get('triage') == Triage.ESCALATE)
 
         # Promote any L0 escalations the reviewer filed to L1.  The reviewer
         # runs outside a task workflow, so no steward reads what it files
@@ -505,7 +533,8 @@ class ReviewCheckpoint:
             escalated_findings=escalated,
             cost_usd=result.cost_usd,
             duration_ms=elapsed_ms,
-            parse_failed=parse_failed,
+            reviewer_failure=reviewer_failure,
+            reviewer_session_id=result.session_id,
             scope=scope,
         )
 
@@ -681,7 +710,11 @@ class ReviewCheckpoint:
             'phase1_passed': report.phase1.verify.passed,
             'phase1_summary': report.phase1.verify.summary,
             'findings_count': report.findings_count,
-            'parse_failed': report.parse_failed,
+            'parse_failed': report.reviewer_failure is not None,
+            'reviewer_failure': (
+                None if report.reviewer_failure is None else report.reviewer_failure.to_record()
+            ),
+            'reviewer_session_id': report.reviewer_session_id,
             'tasks_created': report.tasks_created,
             'tasks_amended': report.tasks_amended,
             'escalated_findings': report.escalated_findings,
@@ -693,28 +726,11 @@ class ReviewCheckpoint:
             data['pre_test_commands'] = [asdict(r) for r in report.phase1.pre_test]
         if report.phase1.killed_legs:
             data['phase1_killed_legs'] = [leg.to_dict() for leg in report.phase1.killed_legs]
+        if report.phase1.log_dir is not None:
+            data['phase1_log_dir'] = str(report.phase1.log_dir)
+        if not report.phase1.verify.passed:
+            data['phase1_failure_report'] = report.phase1.verify.failure_report()
 
         path = reports_dir / f'review-{report.review_id}.json'
         path.write_text(json.dumps(data, indent=2))
         logger.info('Review report saved: %s', path)
-
-    @staticmethod
-    def _try_parse_json(text: str) -> dict | None:
-        """Try to extract a JSON object from agent output."""
-        # Look for the last JSON block in the output
-        last_brace = text.rfind('}')
-        if last_brace == -1:
-            return None
-        # Walk backwards to find the matching opening brace
-        depth = 0
-        for i in range(last_brace, -1, -1):
-            if text[i] == '}':
-                depth += 1
-            elif text[i] == '{':
-                depth -= 1
-                if depth == 0:
-                    try:
-                        return json.loads(text[i:last_brace + 1])
-                    except json.JSONDecodeError:
-                        return None
-        return None
