@@ -38,6 +38,11 @@ from orchestrator.review_merge_window import (
     render_review_scope,
 )
 from orchestrator.review_phase1 import Phase1Result, Phase1Runner, render_phase1
+from orchestrator.review_phase1_escalation import (
+    REVIEW_CHECKPOINT_ROLE,
+    UnheardPhase1,
+    file_unheard_phase1,
+)
 from orchestrator.reviewer_failure import (
     ReviewerFailure,
     classify_reviewer_exception,
@@ -161,6 +166,18 @@ class ReviewReport:
     @property
     def has_verdict(self) -> bool:
         return self.ran and self.reviewer_failure is None
+
+    @property
+    def unheard_phase1(self) -> UnheardPhase1 | None:
+        """Phase 1's result when it is red and the reviewer reported nothing about it, else None."""
+        if self.phase1.verify.passed or self.reviewer_failure is None:
+            return None
+        return UnheardPhase1(
+            review_id=self.review_id,
+            phase1=self.phase1,
+            reviewer_failure=self.reviewer_failure,
+            reviewer_session_id=self.reviewer_session_id,
+        )
 
 
 @contextmanager
@@ -295,7 +312,29 @@ class ReviewCheckpoint:
             report = await self._run_review(mode, merges)
             if report.ran:
                 self._record_run(mode, backlog, report)
+            await self._escalate_unheard_phase1(report)
         return report
+
+    async def _escalate_unheard_phase1(self, report: ReviewReport) -> None:
+        """Escalate a red Phase 1 no verdict carries; a failure to file it is logged, never raised."""
+        unheard = report.unheard_phase1
+        if unheard is None:
+            return
+        try:
+            if self.escalation_queue is None:
+                raise RuntimeError('no escalation queue is wired')
+            outcome = await file_unheard_phase1(self.escalation_queue, unheard)
+        except Exception:
+            logger.error(
+                'Review [%s]: Phase 1 is red at %s, no verdict reports it and it could not be escalated; '
+                'its logs: %s',
+                report.review_id, unheard.phase1.commit, unheard.phase1.log_dir, exc_info=True,
+            )
+            return
+        logger.warning(
+            'Review [%s]: Phase 1 is red at %s and no verdict reports it: escalation %r',
+            report.review_id, unheard.phase1.commit, outcome,
+        )
 
     def _record_run(self, mode: ReviewMode, backlog: ReviewBacklog, report: ReviewReport) -> None:
         run = ReviewRun(
@@ -572,11 +611,11 @@ class ReviewCheckpoint:
         for esc in pending:
             await promote_l0_to_l1(
                 self.escalation_queue, esc,
-                agent_role='review-checkpoint',
+                agent_role=REVIEW_CHECKPOINT_ROLE,
                 why='review checkpoint has no steward',
                 detail_suffix='',
                 filing_claimant_run_id=None,
-                resolved_by='review-checkpoint',
+                resolved_by=REVIEW_CHECKPOINT_ROLE,
                 worktree=esc.worktree,
             )
             promoted += 1
