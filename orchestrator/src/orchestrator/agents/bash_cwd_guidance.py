@@ -105,9 +105,11 @@ process removing the directory your shell stands in strands it the same way.
   `-C`: from a subdirectory, a bare `git archive` silently copies only that
   subdirectory. Neither copy has your `.venv` or other untracked files, and a
   virtualenv borrowed from your checkout can import your checkout's source
-  instead of the copy's: `uv run --directory "$D"`, or the workspace member's
-  directory under it, builds the copy its own. Remove either copy with
-  `rm -rf "$D"`.
+  instead of the copy's: `uv run --directory "$D"` builds the copy its own. In
+  a uv workspace, name the member's directory instead,
+  `uv run --directory "$D/<member>"`: the root's environment leaves out every
+  member the root does not depend on, so an import or `pytest` can fail there
+  although the copy is sound. Remove either copy with `rm -rf "$D"`.
 """
 
 BASH_CWD_ANCHOR_GUIDANCE = LINGERING_CD_GUIDANCE + DELETED_CWD_GUIDANCE
