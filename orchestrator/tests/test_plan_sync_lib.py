@@ -184,7 +184,7 @@ class TestUnreadableRecordIsUnknown:
     @pytest.mark.parametrize(
         ('plan', 'message'),
         [
-            pytest.param(golden_plan('77')[:-20], 'Expecting', id='truncated'),
+            pytest.param(golden_plan('77')[:-20], '(char ', id='truncated'),
             pytest.param(b'\xff\xfe\x00not json', "can't decode", id='not-json'),
             pytest.param('[]', 'not a JSON object', id='top-level-list'),
             pytest.param(_edited_plan(steps={}), "'steps' is not a list", id='steps-not-a-list'),
