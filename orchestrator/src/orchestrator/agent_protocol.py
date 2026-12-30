@@ -161,6 +161,10 @@ class Phase(StrEnum):
     """One side refused the other; what became of the attempt is for a new connection to ask."""
 
 
+_ONCE_SEALED: Final = frozenset({Phase.SEALED, Phase.ACKNOWLEDGED, Phase.REAPED})
+"""The phases in which the worker holds the digest of the manifest it sealed."""
+
+
 class ProcessState(StrEnum):
     NOT_STARTED = 'not_started'
     RUNNING = 'running'
@@ -381,14 +385,21 @@ class Status(FrameBase):
     worker: WorkerIdentity
     spec_digest: Sha256Hex | None
     """The spec the worker holds for this attempt; None exactly while ``phase`` is ``NEW``."""
+    manifest_digest: Sha256Hex | None
+    """The manifest the worker sealed, set exactly while ``phase`` is ``SEALED``, ``ACKNOWLEDGED`` or ``REAPED``.
+
+    The worker keeps it after the reap, because a repeated reap must still be matched.
+    """
     phase: Phase
     process: ProcessState
     observed_at: AwareDatetime
 
     @model_validator(mode='after')
-    def _holds_a_spec_once_prepared(self) -> Self:
+    def _names_what_its_phase_holds(self) -> Self:
         if (self.spec_digest is None) != (self.phase is Phase.NEW):
             raise ValueError(f'phase {self.phase} with spec_digest={self.spec_digest}')
+        if (self.manifest_digest is not None) != (self.phase in _ONCE_SEALED):
+            raise ValueError(f'phase {self.phase} with manifest_digest={self.manifest_digest}')
         return self
 
 
@@ -657,28 +668,74 @@ _MOVES: Final[Mapping[tuple[type[FrameBase], Side], Mapping[Phase, Phase]]] = Ma
 })
 
 
+def _facts_of(spec: AgentAttemptSpec) -> dict[str, Any]:
+    """What *spec* settles about its attempt, by the ``Exchange`` field that holds it."""
+    pins = _pins_of(spec)
+    return {
+        'request': RequestRef.of(spec), 'spec_digest': spec.content_digest(), 'factory_sha': pins.factory_sha,
+        'base_sha': pins.base_sha, 'input_digest': pins.input_digest,
+    }
+
+
+def _facts_in(frame: Frame) -> dict[str, Any]:
+    """What the body of *frame* says about its attempt, by the ``Exchange`` field that holds it."""
+    match frame:
+        case Prepare(spec=spec):
+            return _facts_of(spec)
+        case Ready(worker=worker):
+            return {
+                'spec_digest': frame.spec_digest, 'factory_sha': worker.factory_sha,
+                'input_digest': frame.input_digest,
+            }
+        case Status(worker=worker):
+            kept = {'spec_digest': frame.spec_digest, 'manifest_digest': frame.manifest_digest}
+            return {
+                'factory_sha': worker.factory_sha,
+                **{name: digest for name, digest in kept.items() if digest is not None},
+            }
+        case Seal(manifest=manifest):
+            return {
+                'request': manifest.request, 'base_sha': manifest.base_sha, 'input_digest': manifest.input_digest,
+                'manifest_digest': manifest.content_digest(),
+            }
+        case Start():
+            return {'spec_digest': frame.spec_digest}
+        case Acknowledge() | Reap():
+            return {'manifest_digest': frame.manifest_digest}
+        case _:
+            return {}
+
+
+_ACTS_ON_WHAT_IS_HELD: Final = (Start, Acknowledge, Reap)
+"""The frames that cite a digest an earlier frame established, and never establish one."""
+
+
 @dataclass(frozen=True)
 class Exchange:
     """One connection's conversation about one attempt, the same at both ends.
 
     Each peer passes it every frame it sends or receives. A new connection
-    starts a new exchange; its first ``Status`` moves it to the phase the
-    worker has kept, so a sealed attempt can be collected again without
-    another ``Prepare``.
+    starts a new exchange; its first ``Status`` supplies the phase and the
+    digests the worker has kept, so a sealed attempt can be collected or
+    acknowledged again without another ``Prepare``.
+
+    What identifies the attempt is None until a frame names it. From then on
+    every frame that names it must name the same.
     """
 
     phase: Phase = Phase.NEW
     request: RequestRef | None = None
-    """None until the first frame names it."""
     spec_digest: str | None = None
-    pins: RemotePins | None = None
+    factory_sha: str | None = None
+    base_sha: str | None = None
+    input_digest: str | None = None
     manifest_digest: str | None = None
     frames: Mapping[Side, int] = field(default_factory=lambda: MappingProxyType(dict.fromkeys(Side, 0)))
 
     @classmethod
     def of(cls, spec: AgentAttemptSpec) -> Self:
         """The exchange of a peer that already knows which attempt it is about."""
-        return cls(request=RequestRef.of(spec), spec_digest=spec.content_digest(), pins=_pins_of(spec))
+        return cls(**_facts_of(spec))
 
     def after(self, frame: Frame, *, sender: Side) -> Exchange:
         """The exchange once *sender* has sent *frame*, or a ``ProtocolViolation`` that leaves this one as it is.
@@ -686,7 +743,7 @@ class Exchange:
         A ``Start`` after the first, or a repeated receipt or reap, is legal
         and keeps the phase: the receiver answers it without acting again.
         """
-        _require_same('request', frame.request, self.request)
+        known = self._holding({'request': frame.request}, may_establish=True)
         expected = self.frames[sender] + 1
         if frame.sequence != expected:
             raise ProtocolViolation(
@@ -696,48 +753,19 @@ class Exchange:
             raise ProtocolViolation(FaultCode.BAD_ORDER, f'the {sender} may not send a {frame.kind} frame')
         if self.phase not in moves:
             raise ProtocolViolation(FaultCode.BAD_ORDER, f'a {frame.kind} frame while {self.phase}')
-        self._require_the_same_attempt(frame)
-        phase = moves[self.phase]
-        learned: dict[str, Any] = {}
-        if isinstance(frame, Prepare):
-            learned = {'spec_digest': frame.spec.content_digest(), 'pins': frame.spec.pins}
-        elif isinstance(frame, Seal):
-            learned = {'manifest_digest': frame.manifest.content_digest()}
-        elif isinstance(frame, Status) and self.phase is Phase.NEW:
-            phase = frame.phase
+        known = known._holding(_facts_in(frame), may_establish=not isinstance(frame, _ACTS_ON_WHAT_IS_HELD))
+        phase = frame.phase if isinstance(frame, Status) and self.phase is Phase.NEW else moves[self.phase]
         return dataclasses.replace(
-            self, phase=phase, request=frame.request,
-            frames=MappingProxyType({**self.frames, sender: frame.sequence}), **learned,
+            known, phase=phase, frames=MappingProxyType({**self.frames, sender: frame.sequence}),
         )
 
-    def _require_the_same_attempt(self, frame: Frame) -> None:
-        """Every digest and commit *frame* names is the one this exchange already holds."""
-        pins = self.pins
-        match frame:
-            case Prepare(spec=spec):
-                _require_same('spec', RequestRef.of(spec), frame.request)
-                _require_same('spec', spec.content_digest(), self.spec_digest)
-            case Ready(worker=worker):
-                _require_same('spec_digest', frame.spec_digest, self.spec_digest)
-                _require_same('input_digest', frame.input_digest, pins and pins.input_digest)
-                _require_same('worker.factory_sha', worker.factory_sha, pins and pins.factory_sha)
-            case Start():
-                _require_same('spec_digest', frame.spec_digest, self.spec_digest)
-            case Status(worker=worker):
-                _require_same('spec_digest', frame.spec_digest or self.spec_digest, self.spec_digest)
-                _require_same('worker.factory_sha', worker.factory_sha, pins and pins.factory_sha)
-            case Seal(manifest=manifest):
-                _require_same('manifest.request', manifest.request, frame.request)
-                _require_same('manifest.input_digest', manifest.input_digest, pins and pins.input_digest)
-                _require_same('manifest.base_sha', manifest.base_sha, pins and pins.base_sha)
-                _require_same('manifest', manifest.content_digest(), self.manifest_digest)
-            case Acknowledge() | Reap():
-                _require_same('manifest_digest', frame.manifest_digest, self.manifest_digest)
-            case _:
-                pass
-
-
-def _require_same(name: str, named: object, held: object | None) -> None:
-    """Refuse *named* unless it is what this side holds; None means this side does not know yet."""
-    if held is not None and named != held:
-        raise ProtocolViolation(FaultCode.MISMATCHED_IDENTITY, f'{name} is {named}, expected {held}')
+    def _holding(self, facts: Mapping[str, Any], *, may_establish: bool) -> Exchange:
+        """This exchange with *facts* in it; each must be the one it holds, or one it may still learn."""
+        for name, named in facts.items():
+            held = getattr(self, name)
+            if held is None and may_establish:
+                continue
+            if named != held:
+                expected = 'but none is held' if held is None else f'expected {held}'
+                raise ProtocolViolation(FaultCode.MISMATCHED_IDENTITY, f'{name} is {named}, {expected}')
+        return dataclasses.replace(self, **facts)
