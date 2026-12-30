@@ -23,6 +23,8 @@ import pollScope from '../../src/dashboard/static/redux/poll_scope.js';
 import schedulerWire from '../../src/dashboard/static/redux/scheduler_wire.js';
 // The decoder data.js destructures at load for /tasks's TASKS_SNAPSHOT.
 import tasksWire from '../../src/dashboard/static/redux/tasks_wire.js';
+// The decoder data.js destructures at load for /escalations's ESCALATIONS.
+import escalationsWire from '../../src/dashboard/static/redux/escalations_wire.js';
 
 const MODULE_SPECIFIER = '../../src/dashboard/static/redux/data.js';
 const DATUM_MODULE_SPECIFIER = '../../src/dashboard/static/redux/datum.js';
@@ -60,15 +62,16 @@ export function loadDataJs({ fetchStub } = {}) {
   // endpoint_staleness.js -> datum.js -> data.js — and test_index_html.py pins
   // both edges. DF_POLL_SCOPE is installed for data.js too, which destructures
   // poll_scope.js's surface -> endpoint maps at module scope for pollSetFor,
-  // and so are DF_SCHEDULER_WIRE and DF_TASKS_WIRE, whose expandSchedulerWire
-  // and expandTasksSnapshot it destructures for the /scheduler and /tasks
-  // registry rows.
+  // and so are DF_SCHEDULER_WIRE, DF_TASKS_WIRE and DF_ESCALATIONS_WIRE, whose
+  // expandSchedulerWire, expandTasksSnapshot and expandEscalations it
+  // destructures for the /scheduler, /tasks and /escalations registry rows.
   const win = {
     dispatchEvent: ev => events.push(ev),
     DF_ENDPOINT_STALENESS: staleness,
     DF_POLL_SCOPE: pollScope,
     DF_SCHEDULER_WIRE: schedulerWire,
     DF_TASKS_WIRE: tasksWire,
+    DF_ESCALATIONS_WIRE: escalationsWire,
   };
   globalThis.window = win;
   globalThis.fetch = (url, init) => {
