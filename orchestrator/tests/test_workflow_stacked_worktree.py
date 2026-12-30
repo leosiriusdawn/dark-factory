@@ -18,12 +18,13 @@ from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from _git_runner_fakes import ScriptedGitRunner
+from _git_runner_fakes import git_runner as git_runner
 from _stacked_repo import (
     RestackScene,
     add_worktree,
     build_restack_scene,
     commit_files,
-    fail_git_calls_starting,
     git,
     ledger_of,
     make_repo,
@@ -46,9 +47,6 @@ from orchestrator.workflow import TaskWorkflow, WorkflowOutcome
 from orchestrator.workflow_types import TerminalReport
 
 pytestmark = pytest.mark.medium
-
-_GUARDED_REBASE_ABORT = '-c rerere.enabled=false rebase --abort'
-
 
 class _StopAfterSetup(RuntimeError):
     """Raised by the first agent the workflow invokes, once setup is done."""
@@ -147,9 +145,12 @@ class TestStackedDispatch:
 
     async def test_a_failed_abort_blocks_with_the_recovery_command(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+        git_runner: ScriptedGitRunner,
     ) -> None:
-        scene = await build_restack_scene(await make_repo(tmp_path / 'repo'), conflicting=True)
-        fail_git_calls_starting(monkeypatch, tmp_path / 'shim', _GUARDED_REBASE_ABORT)
+        scene = await build_restack_scene(
+            await make_repo(tmp_path / 'repo', runner=git_runner), conflicting=True,
+        )
+        git_runner.fail('git', 'rebase', '--abort')
         queue = EscalationQueue(tmp_path / 'escalation_queue')
         workflow, _ = _workflow(
             scene.git_ops, StackTarget('task/P', scene.p_new), tmp_path, escalation_queue=queue,

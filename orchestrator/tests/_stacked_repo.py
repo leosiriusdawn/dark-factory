@@ -76,6 +76,7 @@ from _git import run as _run
 from _git_fault_shim import fail_git
 from _git_fixtures import GitScene, copy_scene
 from _seed_script_stubs import seed_default_warm_base
+from shared.git_async import GitRunner, run_git
 
 from orchestrator.artifacts import TaskArtifacts
 from orchestrator.branch_stack import BaseEdge, EdgeKind, StackBaseLedger, StackTarget
@@ -136,13 +137,13 @@ async def _init_main(root: Path) -> None:
     await commit_files(root, {'base.txt': 'base\n'}, 'M0: initial')
 
 
-async def make_repo(root: Path) -> GitOps:
+async def make_repo(root: Path, *, runner: GitRunner = run_git) -> GitOps:
     """A repo at *root* whose main carries base.txt, and a cold GitOps on it."""
     await _init_main(root)
-    return GitOps(_git_config(warm_lane_pool=False), root)
+    return GitOps(_git_config(warm_lane_pool=False), root, runner=runner)
 
 
-async def make_warm_repo(root: Path) -> GitOps:
+async def make_warm_repo(root: Path, *, runner: GitRunner = run_git) -> GitOps:
     """As :func:`make_repo`, with a one-lane warm pool: the seed-warm-lane.sh
     stub and a .gitignore that keeps the seeded target/ out of every commit."""
     await _init_main(root)
@@ -156,7 +157,7 @@ async def make_warm_repo(root: Path) -> GitOps:
     await git(root, 'add', '--', 'scripts/seed-warm-lane.sh', '.gitignore')
     await git(root, 'commit', '-m', 'add warm-lane seed stub')
     seed_default_warm_base(root)
-    return GitOps(_git_config(warm_lane_pool=True), root, warm_lane_pool_size=1)
+    return GitOps(_git_config(warm_lane_pool=True), root, warm_lane_pool_size=1, runner=runner)
 
 
 def ledger_of(git_ops: GitOps) -> StackBaseLedger:
@@ -295,11 +296,13 @@ CONFLICTING_RESTACK_SCENE = GitScene(
 )
 
 
-def copy_restack_scene(dest: Path, scene: GitScene[RestackFacts]) -> RestackScene:
+def copy_restack_scene(
+    dest: Path, scene: GitScene[RestackFacts], *, runner: GitRunner = run_git,
+) -> RestackScene:
     """A private copy of a restack scene at *dest*, with a cold GitOps on it."""
     copy = copy_scene(dest, scene)
     return RestackScene(
-        git_ops=GitOps(_git_config(warm_lane_pool=False), copy.root),
+        git_ops=GitOps(_git_config(warm_lane_pool=False), copy.root, runner=runner),
         p_old=copy.facts.p_old, p_new=copy.facts.p_new,
         main_tip=copy.facts.main_tip, d_tip=copy.facts.d_tip,
     )
