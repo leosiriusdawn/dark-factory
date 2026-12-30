@@ -114,6 +114,20 @@ class CheckoutRoots:
             return stored
         return str(self.root) if stored == '.' else str(self.root / stored)
 
+    def stays_on_its_side(self, stored: str) -> bool:
+        """Whether the *stored* path never crosses the checkout's edge by a '..'. Each one in a relative
+        path leads to a place in the checkout, with the symlinks before it followed. An absolute path
+        goes by its text, symlinks not followed: it must not normalise to one beneath a root. One that
+        a symlink takes there passes: a command names it as given, whichever root the unit runs at."""
+        if stored.startswith('/'):
+            return self._is_outside(posixpath.normpath(stored))
+        names = stored.split('/')
+        climbed = ('/'.join(names[:depth]) for depth, name in enumerate(names, start=1) if name == '..')
+        return not any(self._is_outside(os.path.realpath(self.asked(place))) for place in climbed)
+
+    def _is_outside(self, path: str) -> bool:
+        return self.stored(path).startswith('/')
+
 
 @dataclass(frozen=True)
 class Checkout:
@@ -133,10 +147,17 @@ class Checkout:
 
 
 def _beneath(path: str, top: str) -> str | None:
-    """*path* relative to *top* by text, '.' for *top* itself; None when it does not start there."""
-    if path == top:
-        return '.'
-    return path[len(top) + 1:] if path.startswith(f'{top}/') else None
+    """*path* relative to *top*, '.' for *top* itself; None when its names do not start with *top*'s.
+    Both are absolute."""
+    names, top_names = _names(path), _names(top)
+    if names[:len(top_names)] != top_names:
+        return None
+    return '/'.join(names[len(top_names):]) or '.'
+
+
+def _names(path: str) -> list[str]:
+    """What *path* steps through, '..' among them; a repeated '/' and a '.' name nothing."""
+    return [name for name in path.split('/') if name not in ('', '.')]
 
 
 @dataclass(frozen=True)
@@ -641,11 +662,19 @@ class UnitContext:
 @dataclass(frozen=True)
 class _Placed:
     """One given path: as stored (relative to the checkout when given there or at a second root),
-    as asked (absolute, a second root mapped onto the root), and resolved for certain, to classify."""
+    as asked (the absolute path a replay in this checkout asks the stored one at), and resolved for
+    certain, to classify.
+    *askable* is whether the path as given asks the same question at every root and in every
+    checkout; when it does not, *stored* and *asked* are where it resolved to."""
 
     stored: str
     asked: str
     plain: PurePosixPath
+    askable: bool
+
+    def wanted(self, kind: ObservationKind) -> _Wanted | _Unstored:
+        """*kind*'s question about this path, UNRESOLVED when it is not askable."""
+        return _Wanted(kind, self.stored, self.asked) if self.askable else _Unstored.UNRESOLVED
 
 
 class _Unstored(Enum):
@@ -653,7 +682,8 @@ class _Unstored(Enum):
 
     NOTHING = auto()
     UNRESOLVED = auto()
-    """Where it went is not certain, which leaves its unit unresolved."""
+    """Where it went is not certain, or its path would name another file at another root or in
+    another checkout: either leaves its unit unresolved."""
 
 
 @dataclass(frozen=True)
@@ -759,19 +789,21 @@ class Moment:
         if row is Row.GIT_STORE:
             return _InGitStore(placed.stored)
         if access.found and access.kind is PathAccessKind.READ and placed.plain in self._programs:
-            return _Wanted(ObservationKind.PROGRAM, placed.stored, placed.asked)
-        return _Wanted(self._access_kind(access, row, placed.asked), placed.stored, placed.asked)
+            return placed.wanted(ObservationKind.PROGRAM)
+        return placed.wanted(self._access_kind(access, row, placed.asked))
 
     def place(self, given: str, resolved: str | None, unit: UnitContext, *, found: bool) -> _Placed | None:
         """*given*, which *unit* found or did not, placed: resolved by the kernel's own path for it, or
         else over directories that were real when *unit* started, up to one it found missing; None
         when neither is certain. Only the resolved path stops there: *given* is what is stored and
-        asked again."""
+        asked again, unless a '..' takes it across the checkout's edge, which leaves it not askable."""
         certain = resolved if resolved is not None else _certain_path(given, unit.started_ns, found=found)
         if certain is None:
             return None
+        askable = self._roots.stays_on_its_side(self._roots.stored(given))
+        stored = self._roots.stored(given if askable else certain)
         return _Placed(
-            self._roots.stored(given), self._roots.onto_root(given), PurePosixPath(self._roots.onto_root(certain)),
+            stored, self._roots.asked(stored), PurePosixPath(self._roots.onto_root(certain)), askable,
         )
 
     def set_aside(self, placed: _Placed) -> _Unstored | _ProcEntry | None:
@@ -883,7 +915,7 @@ class _Observing:
         if placed is None or placed.plain in self._unit.outputs:
             return
         if write.opened and self._moment.is_special(placed.asked):
-            self._apply(_Wanted(ObservationKind.DEVICE, placed.stored, placed.asked))
+            self._apply(placed.wanted(ObservationKind.DEVICE))
             return
         self._writes.add(UnitWrite(write.call, placed.stored))
         self._reasons.add(NotRecordedReason.WROTE_OUTSIDE)
@@ -947,7 +979,7 @@ def _certain_path(given: str, started_ns: int, *, found: bool) -> str | None:
     unit asked for that directory's own '..', which every directory has, and did not find it: the
     kernel's walk ended there. Missing now does not say so by itself: the kernel's directories come and
     go, and one mounted for the unit alone was never here. None otherwise."""
-    names = [name for name in given.split('/') if name not in ('', '.')]
+    names = _names(given)
     if '..' not in names:
         return '/' + '/'.join(names)
     beyond_last_up = len(names) - names[::-1].index('..')

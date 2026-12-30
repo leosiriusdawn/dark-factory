@@ -795,6 +795,216 @@ class TestPaths:
         _recordable(observed)
         assert observed.observations == through_root.observations
 
+    @pytest.mark.defect('followup:15603:5290500775e2e0fe')
+    @pytest.mark.parametrize(('access', 'given'), [
+        pytest.param(_absent, '{canon}/../flag', id='absent-beside-a-second-root'),
+        pytest.param(_absent, '{canon}/../ws/flag', id='absent-out-and-back-by-the-second-roots-own-name'),
+        pytest.param(_absent, '{root}/../flag', id='absent-beside-the-root'),
+        pytest.param(_absent, '{root}/sub/../../flag', id='absent-beside-the-root-through-a-directory-of-it'),
+        pytest.param(_probe, '{canon}/../../tool', id='found'),
+    ])
+    def test_a_dotdot_path_that_climbs_out_of_the_checkout_is_unresolved(
+        self, scene: _Scene, access: Callable[[str], GivenAccess], given: str,
+    ) -> None:
+        canon = _a_second_root_seen_empty(scene)
+        path = given.format(canon=canon, root=scene.root)
+
+        observed = _observe(scene, _trace(access(path)), started_ns=time.time_ns(), second_roots=(canon,))
+
+        assert observed.reasons == {R.UNRESOLVED_PATH}
+        assert observed.observations == ()
+
+    @pytest.mark.defect('review:15614:1fbc0c951f7c')
+    @pytest.mark.parametrize('given', [
+        pytest.param('{canon}//../flag', id='second-root-slash-after'),
+        pytest.param('{root}//../flag', id='root-slash-after'),
+        pytest.param('/{canon}/../flag', id='second-root-slash-before'),
+        pytest.param('/{root}/../flag', id='root-slash-before'),
+        pytest.param('{canon_parent}/./ws/../flag', id='second-root-dot-within'),
+    ])
+    def test_a_dotdot_path_that_climbs_out_is_unresolved_however_the_root_is_spelled(
+        self, scene: _Scene, given: str,
+    ) -> None:
+        canon = _a_second_root_seen_empty(scene)
+        path = given.format(canon=canon, root=scene.root, canon_parent=canon.parent)
+
+        observed = _observe(scene, _trace(_absent(path)), started_ns=time.time_ns(), second_roots=(canon,))
+
+        assert observed.reasons == {R.UNRESOLVED_PATH}
+        assert observed.observations == ()
+
+    @pytest.mark.defect('review:15614:1fbc0c951f7c')
+    @pytest.mark.parametrize('given', [
+        pytest.param('{root}//flag', id='root-slash-after'),
+        pytest.param('{canon}//flag', id='second-root-slash-after'),
+        pytest.param('/{root}/flag', id='root-slash-before'),
+        pytest.param('/{canon}/flag', id='second-root-slash-before'),
+        pytest.param('{root}/./flag', id='root-dot-after'),
+        pytest.param('{canon_parent}/./ws/flag', id='second-root-dot-within'),
+    ])
+    def test_a_path_in_the_checkout_is_stored_by_its_names_however_the_root_is_spelled(
+        self, scene: _Scene, given: str,
+    ) -> None:
+        canon = _a_second_root_seen_empty(scene)
+        path = given.format(canon=canon, root=scene.root, canon_parent=canon.parent)
+
+        observed = _observe(scene, _trace(_absent(path)), started_ns=time.time_ns(), second_roots=(canon,))
+
+        _recordable(observed)
+        assert _stored(observed) == [(K.ABSENT, 'flag')]
+
+    @pytest.mark.parametrize('given', [
+        pytest.param('{root}/', id='root'), pytest.param('{canon}//', id='second-root'),
+    ])
+    def test_a_root_itself_with_a_trailing_slash_is_stored_as_the_root(self, scene: _Scene, given: str) -> None:
+        canon = _a_second_root_seen_empty(scene)
+        path = given.format(canon=canon, root=scene.root)
+
+        observed = _observe(scene, _trace(_probe(path)), started_ns=time.time_ns(), second_roots=(canon,))
+
+        _recordable(observed)
+        assert _stored(observed) == [(K.ASKED, '.')]
+
+    def test_a_link_probed_with_and_without_a_trailing_slash_has_the_one_answer_a_replay_gets(
+        self, scene: _Scene,
+    ) -> None:
+        (scene.root / 'link').symlink_to('sub')
+        accesses = _probe(f'{scene.root}/link'), _probe(f'{scene.root}/link/')
+
+        observed = _observe(scene, _trace(*accesses), started_ns=time.time_ns())
+
+        _recordable(observed)
+        assert _stored(observed) == [(K.ASKED, 'link')]
+        assert all(
+            observations.answers_as_stored(observation, _moment(scene).ask_stored)
+            for observation in observed.observations
+        )
+
+    @pytest.mark.defect('followup:15603:5290500775e2e0fe')
+    def test_a_dotdot_path_that_climbs_out_is_unresolved_even_with_the_kernels_own_path_for_it(
+        self, scene: _Scene,
+    ) -> None:
+        canon = _a_second_root_seen_empty(scene)
+        read = _read(f'{canon}/../../tool', resolved=scene.host / 'tool')
+
+        observed = _observe(scene, _trace(read), started_ns=time.time_ns(), second_roots=(canon,))
+
+        assert observed.reasons == {R.UNRESOLVED_PATH}
+        assert observed.observations == ()
+
+    @pytest.mark.defect('followup:15603:5290500775e2e0fe')
+    @pytest.mark.parametrize(('beneath_the_second_root', 'read_beside_it'), [
+        pytest.param('deep/er/pkg/../../package.json', 'package.json', id='above-the-root'),
+        pytest.param('deep/er/pkg/../../ws/data.txt', 'ws/data.txt', id='out-and-back-by-the-second-roots-own-name'),
+    ])
+    def test_a_dotdot_path_that_climbs_out_behind_a_link_to_a_shallower_directory_is_unresolved(
+        self, scene: _Scene, beneath_the_second_root: str, read_beside_it: str,
+    ) -> None:
+        canon = _a_second_root_seen_empty(scene)
+        (scene.root / 'deep' / 'er').mkdir(parents=True)
+        (scene.root / 'deep' / 'er' / 'pkg').symlink_to('../../sub')
+        (scene.root.parent / 'package.json').write_text('beside the root')
+        read = _read(f'{canon}/{beneath_the_second_root}', resolved=canon.parent / read_beside_it)
+
+        observed = _observe(scene, _trace(read), started_ns=time.time_ns(), second_roots=(canon,))
+
+        assert observed.reasons == {R.UNRESOLVED_PATH}
+        assert observed.observations == ()
+
+    def test_a_dotdot_path_behind_a_link_that_stays_in_the_checkout_is_stored_as_given(self, scene: _Scene) -> None:
+        (scene.root / 'deep' / 'er').mkdir(parents=True)
+        (scene.root / 'deep' / 'er' / 'up').symlink_to('../../sub')
+        (scene.root / 'down').symlink_to('deep/er')
+        accesses = (
+            _read(f'{scene.root}/deep/er/up/../data.txt', resolved=scene.root / 'data.txt'),
+            _read(f'{scene.root}/down/../../data.txt', resolved=scene.root / 'data.txt'),
+        )
+
+        observed = _observe(scene, _trace(*accesses), started_ns=time.time_ns())
+
+        _recordable(observed)
+        assert [path for _, path in _stored(observed)] == ['deep/er/up/../data.txt', 'down/../../data.txt']
+
+    @pytest.mark.defect('followup:15603:5290500775e2e0fe')
+    def test_a_write_through_a_dotdot_path_that_climbs_out_names_the_file_it_touched(self, scene: _Scene) -> None:
+        canon = _a_second_root_seen_empty(scene)
+        unlink = Write('unlink', f'{canon}/../flag', None, _TRACED_PID)
+
+        observed = _observe(scene, _trace(writes=(unlink,)), started_ns=time.time_ns(), second_roots=(canon,))
+
+        assert observed.reasons == {R.WROTE_OUTSIDE}
+        assert observed.writes == (observations.UnitWrite('unlink', str(canon.parent / 'flag')),)
+
+    @pytest.mark.defect('followup:15603:5290500775e2e0fe')
+    def test_a_write_open_of_a_fifo_through_a_dotdot_path_that_climbs_out_is_unresolved(self, scene: _Scene) -> None:
+        fifo = scene.host / 'pipe'
+        os.mkfifo(fifo)
+        started = max(scene.started_ns, os.stat(fifo).st_ctime_ns + 1)
+        opened = Write('openat', f'{scene.root}/../host/pipe', str(fifo), _TRACED_PID)
+
+        observed = _observe(scene, _trace(writes=(opened,)), started_ns=started)
+
+        assert observed.reasons == {R.UNRESOLVED_PATH}
+        assert observed.observations == ()
+        assert observed.writes == ()
+
+    @pytest.mark.parametrize('given', [
+        pytest.param('{canon_parent}/../canon/ws/flag', id='into-a-second-root'),
+        pytest.param('{host}/../w/flag', id='into-the-root'),
+    ])
+    def test_a_dotdot_path_that_climbs_into_the_checkout_is_unresolved(self, scene: _Scene, given: str) -> None:
+        canon = _a_second_root_seen_empty(scene)
+        path = given.format(canon_parent=canon.parent, host=scene.host)
+
+        observed = _observe(scene, _trace(_absent(path)), started_ns=time.time_ns(), second_roots=(canon,))
+
+        assert observed.reasons == {R.UNRESOLVED_PATH}
+        assert observed.observations == ()
+
+    def test_a_dotdot_path_that_stays_outside_the_checkout_is_stored_as_given(self, scene: _Scene) -> None:
+        given = f'{scene.host}/../host/tool'
+
+        observed = _observe(scene, _trace(_read(given)))
+
+        _recordable(observed)
+        assert _stored(observed) == [(K.FILE, given)]
+
+    def test_a_path_through_a_symlink_that_leads_out_of_the_checkout_is_stored_as_given(self, scene: _Scene) -> None:
+        (scene.root / 'link').symlink_to(scene.host)
+        (scene.root / 'out').symlink_to(scene.host / 'tool')
+        accesses = (
+            _absent(f'{scene.root}/link/flag'), _read(f'{scene.root}/sub/../out', resolved=scene.host / 'tool'),
+        )
+
+        observed = _observe(scene, _trace(*accesses), started_ns=time.time_ns())
+
+        _recordable(observed)
+        assert _stored(observed) == [(K.ABSENT, 'link/flag'), (K.FILE, 'sub/../out')]
+
+    def test_a_dotdot_path_that_climbs_out_to_where_nothing_is_stored_leaves_the_unit_recordable(
+        self, scene: _Scene,
+    ) -> None:
+        accesses = _read(f'{scene.root}/../unit-tmp/scratch'), _read(f'{scene.root}/../host/tool')
+
+        observed = _observe(scene, _trace(*accesses), ignore=(str(scene.host),))
+
+        _recordable(observed)
+        assert observed.observations == ()
+
+    def test_a_dotdot_path_that_climbs_out_into_the_git_store_is_live(self, scene: _Scene) -> None:
+        observed = _observe(scene, _trace(_read(f'{scene.root}/../main.git/HEAD')))
+
+        assert observed.reasons == {R.LIVE}
+        assert [item.cause for item in observed.live] == [observations.LiveCause.GIT_STORE]
+
+    def test_a_write_to_an_output_through_a_dotdot_path_that_climbs_out_is_allowed(self, scene: _Scene) -> None:
+        count = scene.host / 'count'
+        write = Write('openat', f'{scene.root}/../host/count', str(count), _TRACED_PID)
+
+        observed = _observe(scene, _trace(writes=(write,)), outputs=frozenset({PurePosixPath(count)}))
+
+        _recordable(observed)
+
 
 def _counting_listings(listed: list[str]) -> observations.Asker:
     """An asker that notes each directory it lists in *listed*."""
