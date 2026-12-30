@@ -19,6 +19,7 @@ import sys
 from pathlib import Path
 
 import pytest
+from legibility.queue_landing import LANDING_TIMEOUT_SECS
 
 pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]
 
@@ -35,6 +36,14 @@ PRODUCTION_CLAUDE_DIR = "/home/leo/.local/bin"
 # The account tokens the unit reads come from THE production checkout's .env,
 # never a worktree's. The leading "-" makes it optional to systemd.
 PRODUCTION_ENV_FILE = "-/home/leo/src/dark-factory/.env"
+
+# Everything a night does before its first landing starts waiting: about 8
+# minutes measured in the unit's journal, so an hour is ample.
+_PRE_LANDING_BUDGET_SECS = 3600
+# land_files can return this far past its own ceiling
+# (scripts/_merge_queue_landing.py::land_files).
+_LANDING_OVERRUN_SECS = 300
+_SECONDS_PER_DAY = 86400
 
 
 # ---------------------------------------------------------------------------
@@ -250,6 +259,22 @@ def test_service_template_carries_the_account_pool_and_pins_no_account(unit_valu
         "failure this task removes (the 2026-09-14 max-h drop-in), and does "
         "it invisibly: every other assertion in this file stays green."
     )
+
+
+def test_a_night_is_bounded_so_the_next_elapse_finds_the_unit_inactive(unit_values):
+    """A Type=oneshot has no start timeout by default, and the health unit
+    waits for this one, so an unbounded night would silence the health probe
+    as well as swallow the next night. The bound must still hold one landing
+    waited out to its ceiling."""
+    (start_timeout,) = unit_values(
+        TEMPLATES_DIR / "legibility-trickle@.service", "Service", "TimeoutStartSec")
+    assert start_timeout.isdigit(), start_timeout
+    (delay,) = unit_values(
+        TEMPLATES_DIR / "legibility-trickle@.timer", "Timer", "RandomizedDelaySec")
+
+    assert (_PRE_LANDING_BUDGET_SECS + LANDING_TIMEOUT_SECS + _LANDING_OVERRUN_SECS
+            <= int(start_timeout))
+    assert int(start_timeout) + int(delay) < _SECONDS_PER_DAY
 
 
 def test_install_is_idempotent(fake_timer_systemctl, tmp_path):
