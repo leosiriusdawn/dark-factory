@@ -58,6 +58,7 @@ from fused_memory.services.triage_evidence import (
     PurgeReport,
     Receipt,
     ReceiptState,
+    SeparationCheck,
     SettleOutcome,
     SettleResult,
     Tally,
@@ -71,6 +72,7 @@ from fused_memory.services.triage_evidence import (
     TrialPair,
     TrialRecord,
     TrialState,
+    UncheckedSeparation,
     WatermarkSource,
     WorkPriority,
     WorkState,
@@ -110,6 +112,14 @@ _INSERT_TRIAL = (
     f'INSERT INTO trials ({_TRIAL_COLUMNS}) VALUES ({", ".join("?" for _ in _TRIAL_COLUMN_NAMES)})'
 )
 _TRIAL_JOIN_COLUMNS = ', '.join(f't.{name}' for name in _TRIAL_COLUMN_NAMES)
+_EVIDENCE_COLUMNS = (
+    f'{_TRIAL_JOIN_COLUMNS}, m.measures_json, v.verdict_json, c.duplicate, c.readable, c.checked_at'
+)
+_EVIDENCE_JOINS = (
+    ' LEFT JOIN trial_measures m ON m.write_key = t.write_key AND m.lifetime = t.lifetime'
+    ' LEFT JOIN trial_verdicts v ON v.write_key = t.write_key AND v.lifetime = t.lifetime'
+    ' LEFT JOIN separation_checks c ON c.write_key = t.write_key AND c.lifetime = t.lifetime'
+)
 #: Live work first, then the oldest. Persisted enum values are taken from their enums, never spelled.
 _WORK_ORDER = f"(t.priority = '{WorkPriority.LIVE.value}') DESC, t.offered_at, t.rowid"
 _PENDING_COUNT = 'SELECT COUNT(*) AS n FROM trials WHERE work = ?'
@@ -246,16 +256,25 @@ def _pending_trial(row: aiosqlite.Row) -> PendingTrial:
     )
 
 
-def _evaluated_trial(row: aiosqlite.Row) -> EvaluatedTrial:
-    """A trial row left-joined to its measures, verdict and pair."""
-    measures, verdict = row['measures_json'], row['verdict_json']
-    evidence = TrialEvidence(
+def _trial_evidence(row: aiosqlite.Row) -> TrialEvidence:
+    """A trial row read with :data:`_EVIDENCE_COLUMNS` over :data:`_EVIDENCE_JOINS`."""
+    measures, verdict, checked_at = row['measures_json'], row['verdict_json'], row['checked_at']
+    return TrialEvidence(
         record=_trial_record(row),
         measures=None if measures is None else TrialMeasures.from_json(measures),
         verdict=None if verdict is None else ShadowVerdict.from_json(verdict),
+        check=None if checked_at is None else SeparationCheck(
+            duplicate=bool(row['duplicate']),
+            readable=None if row['readable'] is None else bool(row['readable']),
+            checked_at=_instant(checked_at),
+        ),
     )
+
+
+def _evaluated_trial(row: aiosqlite.Row) -> EvaluatedTrial:
+    """An evidence row also left-joined to its pair and its erasure mark."""
     return EvaluatedTrial(
-        evidence=evidence,
+        evidence=_trial_evidence(row),
         pair=_pending_trial(row).pair if row['has_pair'] else None,
         pair_erased=bool(row['pair_erased']),
     )
@@ -1098,49 +1117,83 @@ class TriageStore:
         """The trial bound to *write_op_id* with its measures and verdict, or None when there is none."""
         async with self._read('trial_evidence') as access:
             row = await access.read_one(
-                f'SELECT {_TRIAL_JOIN_COLUMNS}, m.measures_json, v.verdict_json FROM trials t'
-                ' LEFT JOIN trial_measures m ON m.write_key = t.write_key AND m.lifetime = t.lifetime'
-                ' LEFT JOIN trial_verdicts v ON v.write_key = t.write_key AND v.lifetime = t.lifetime'
-                ' WHERE t.write_op_id = ?',
+                f'SELECT {_EVIDENCE_COLUMNS} FROM trials t{_EVIDENCE_JOINS} WHERE t.write_op_id = ?',
                 (write_op_id,),
             )
-        if row is None:
-            return None
-        measures, verdict = row['measures_json'], row['verdict_json']
-        return TrialEvidence(
-            record=_trial_record(row),
-            measures=None if measures is None else TrialMeasures.from_json(measures),
-            verdict=None if verdict is None else ShadowVerdict.from_json(verdict),
-        )
+        return None if row is None else _trial_evidence(row)
 
-    async def evaluated_trials(
-        self, epoch_id: str, *, after: EvaluatedCursor | None = None, limit: int,
-    ) -> tuple[EvaluatedTrial, ...]:
-        """*epoch_id*'s SETTLED trials after *after*, in (settled_at, write_key, lifetime) order.
+    async def unchecked_separations(self, limit: int) -> tuple[UncheckedSeparation, ...]:
+        """Settled separations with no :class:`SeparationCheck` yet, oldest settled first.
 
-        Each comes with its measures, its verdict (``None`` while its evaluation
-        is pending) and its frozen pair (``None`` once purged or erased, with
-        ``pair_erased`` set for an erasure), so an audit sees every member and
-        never drops one silently. Pass the last
-        row's :attr:`EvaluatedTrial.cursor` as *after* to read the next page.
+        One whose pair text is gone is left out: there is nothing left to compare.
         """
         page = require_page(limit)
+        actions = sorted(action.value for action in SEPARATIONS)
+        async with self._read('unchecked_separations') as access:
+            rows = await access.read_all(
+                f'SELECT {_TRIAL_JOIN_COLUMNS}, v.verdict_json, p.child_text FROM trials t'
+                ' JOIN trial_verdicts v ON v.write_key = t.write_key AND v.lifetime = t.lifetime'
+                ' JOIN trial_pairs p ON p.write_key = t.write_key AND p.lifetime = t.lifetime'
+                ' WHERE t.state = ?'
+                f" AND json_extract(v.verdict_json, '$.action') IN ({', '.join('?' for _ in actions)})"
+                ' AND NOT EXISTS (SELECT 1 FROM separation_checks c'
+                ' WHERE c.write_key = t.write_key AND c.lifetime = t.lifetime)'
+                ' ORDER BY t.settled_at, t.write_key, t.lifetime LIMIT ?',
+                (TrialState.SETTLED.value, *actions, page),
+            )
+        return tuple(
+            UncheckedSeparation(
+                trial=_trial_record(row),
+                action=ShadowVerdict.from_json(row['verdict_json']).action,
+                child_text=row['child_text'],
+            )
+            for row in rows
+        )
+
+    async def record_separation_check(self, key: TrialKey, check: SeparationCheck) -> None:
+        """Keep *check* for *key*'s trial; a later check of the same trial changes nothing."""
+        async with self._write('record_separation_check') as unit:
+            await unit.execute(
+                'INSERT OR IGNORE INTO separation_checks'
+                ' (write_key, lifetime, duplicate, readable, checked_at) VALUES (?, ?, ?, ?, ?)',
+                (*_key_values(key), check.duplicate, check.readable, utc_stamp(check.checked_at)),
+            )
+
+    async def evaluated_trials(
+        self,
+        epoch_id: str,
+        *,
+        after: EvaluatedCursor | None = None,
+        limit: int,
+        states: frozenset[TrialState] = frozenset({TrialState.SETTLED}),
+    ) -> tuple[EvaluatedTrial, ...]:
+        """*epoch_id*'s trials whose receipt left them in one of *states*, after *after*.
+
+        In (settled_at, write_key, lifetime) order. Each comes with its
+        measures, its verdict (``None`` while its evaluation is pending), its
+        check and its frozen pair (``None`` once purged or erased, with
+        ``pair_erased`` set for an erasure), so an audit sees every member and
+        never drops one silently. A FAILED or AMBIGUOUS trial names no stored
+        record. Pass the last row's :attr:`EvaluatedTrial.cursor` as *after*
+        to read the next page.
+        """
+        page = require_page(limit)
+        ended = sorted(state.value for state in states)
         resume, resume_params = '', ()
         if after is not None:
             resume = ' AND (t.settled_at, t.write_key, t.lifetime) > (?, ?, ?)'
             resume_params = (utc_stamp(after.settled_at), after.write_key, after.lifetime)
         async with self._read('evaluated_trials') as access:
             rows = await access.read_all(
-                f'SELECT {_TRIAL_JOIN_COLUMNS}, m.measures_json, v.verdict_json,'
+                f'SELECT {_EVIDENCE_COLUMNS},'
                 ' p.parent_text, p.child_text, p.write_key IS NOT NULL AS has_pair,'
                 ' e.write_key IS NOT NULL AS pair_erased FROM trials t'
-                ' LEFT JOIN trial_measures m ON m.write_key = t.write_key AND m.lifetime = t.lifetime'
-                ' LEFT JOIN trial_verdicts v ON v.write_key = t.write_key AND v.lifetime = t.lifetime'
+                f'{_EVIDENCE_JOINS}'
                 ' LEFT JOIN trial_pairs p ON p.write_key = t.write_key AND p.lifetime = t.lifetime'
                 ' LEFT JOIN erased_pairs e ON e.write_key = t.write_key AND e.lifetime = t.lifetime'
-                f' WHERE t.epoch_id = ? AND t.state = ?{resume}'
+                f' WHERE t.epoch_id = ? AND t.state IN ({", ".join("?" for _ in ended)}){resume}'
                 ' ORDER BY t.settled_at, t.write_key, t.lifetime LIMIT ?',
-                (epoch_id, TrialState.SETTLED.value, *resume_params, page),
+                (epoch_id, *ended, *resume_params, page),
             )
         return tuple(_evaluated_trial(row) for row in rows)
 

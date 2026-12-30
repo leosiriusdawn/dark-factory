@@ -439,12 +439,33 @@ class Receipt:
 
 
 @dataclass(frozen=True, slots=True)
+class SeparationCheck:
+    """What the live stores showed about one settled separation, looked up once."""
+
+    #: A standalone with the same text was already there before the write.
+    duplicate: bool
+    #: Whether a read shows the change; ``None`` when no standalone was stored.
+    readable: bool | None
+    checked_at: datetime
+
+
+@dataclass(frozen=True, slots=True)
+class UncheckedSeparation:
+    """A settled separation whose :class:`SeparationCheck` is still due."""
+
+    trial: TrialRecord
+    action: ObservedAction
+    child_text: str = field(repr=False)
+
+
+@dataclass(frozen=True, slots=True)
 class TrialEvidence:
-    """One trial with what the shadow measured at offer and decided at finish, for joins."""
+    """One trial with what was measured at offer, decided at finish and checked after it settled, for joins."""
 
     record: TrialRecord
     measures: TrialMeasures | None
     verdict: ShadowVerdict | None
+    check: SeparationCheck | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -458,7 +479,7 @@ class EvaluatedCursor:
 
 @dataclass(frozen=True, slots=True)
 class EvaluatedTrial:
-    """One settled trial of an epoch for the audit: its evidence, and its frozen pair while the text is kept.
+    """One receipted trial of an epoch for the audit: its evidence, and its frozen pair while the text is kept.
 
     ``evidence.verdict`` is ``None`` while the evaluation is pending; ``pair``
     is ``None`` once retention purged, or an erasure dropped, the pair text,
@@ -480,7 +501,7 @@ class EvaluatedTrial:
     def cursor(self) -> EvaluatedCursor:
         record = self.evidence.record
         if record.settled_at is None:
-            raise ValueError('an evaluated trial is always settled')
+            raise ValueError('an evaluated trial always has a receipt')
         return EvaluatedCursor(record.settled_at, record.key.write_key, record.key.lifetime)
 
 
