@@ -206,11 +206,14 @@ class TestOnlyTheOwnerActs:
         assert not _after(fenced, APPLIED, by=by).open_effects
 
 
+_ANOTHER_CALL = EffectBegun(**{**dict(EFFECT), 'call_id': 'call-2'})
+
+
 def _events(record: AttemptRecord) -> dict[str, AttemptEvent]:
     """One event of every kind, each in order for *record*'s own attempt."""
     events = (
-        workspace_ready(record), StartIntended(), StartConfirmed(), LeaseRenewed(), RUNNING_PROGRESS, EFFECT, APPLIED,
-        LOST, UNANSWERED, result_sealed(record.ref), result_stored(record.ref), PLAN,
+        workspace_ready(record), StartIntended(), StartConfirmed(), LeaseRenewed(), RUNNING_PROGRESS,
+        _ANOTHER_CALL, EffectReported(call_id='call-2', outcome=EffectOutcome.APPLIED), LOST, UNANSWERED, result_sealed(record.ref), result_stored(record.ref), PLAN,
         StepPublished(target=GIT_STEP.target), Settled(), UNREACHABLE, ESCALATED, RETRY, Released(reason='r'), GIVE_UP,
         RemoteCopyReaped(),
     )
@@ -250,7 +253,7 @@ class TestTheOrderOfEvents:
     @pytest.mark.parametrize('state', [S.SETTLED, S.RELEASED, S.ABANDONED])
     def test_an_obsolete_generation_cannot_change_anything(self, state: AttemptState) -> None:
         ended = record_in(state)
-        for event in (LeaseRenewed(), EFFECT, LOST, PLAN, UNREACHABLE, result_sealed(ended.ref, head_sha='9' * 40)):
+        for event in (LeaseRenewed(), _ANOTHER_CALL, LOST, PLAN, UNREACHABLE, result_sealed(ended.ref, head_sha='9' * 40)):
             for by in Owner:
                 assert _refusal(ended, event, by=by) is Refusal.WRONG_STATE
 
@@ -321,10 +324,9 @@ class TestEffects:
     def test_an_unknown_outcome_stops_new_effects_until_it_is_settled(self) -> None:
         unknown = _after(
             _after(record_in(S.RUNNING), EFFECT), EffectReported(call_id='call-1', outcome=EffectOutcome.UNKNOWN))
-        another = EffectBegun(**{**dict(EFFECT), 'call_id': 'call-2'})
-        assert _refusal(unknown, another) is Refusal.UNSETTLED
+        assert _refusal(unknown, _ANOTHER_CALL) is Refusal.UNSETTLED
         settled = _after(unknown, EffectReported(call_id='call-1', outcome=EffectOutcome.NOT_APPLIED))
-        assert [effect.call.call_id for effect in _after(settled, another).effects] == ['call-1', 'call-2']
+        assert [effect.call.call_id for effect in _after(settled, _ANOTHER_CALL).effects] == ['call-1', 'call-2']
 
     def test_a_settled_effect_keeps_its_outcome(self) -> None:
         settled = _after(_after(record_in(S.RUNNING), EFFECT), APPLIED)
