@@ -29,11 +29,8 @@ git_ops.py:
   step-7: ENOSPC fast-fails, and the final error carries rc + both streams
           + the attempt count
 
-The harness is adopted verbatim in shape from
-``orchestrator/tests/test_ephemeral_worktree.py`` (``GitOps(GitConfig(),
-tmp_path)`` + a patched ``orchestrator.git_ops._run`` recording argvs +
-a patched ``orchestrator.git_ops.asyncio.sleep``) so retry/backoff
-assertions read identically across both retrying paths and no real backoff
+Every test hands ``GitOps`` a scripted runner (``_git_runner_fakes.py``), and
+``orchestrator.git_ops.asyncio.sleep`` is patched so no real backoff
 wall-clock enters the suite.
 """
 from __future__ import annotations
@@ -46,7 +43,17 @@ from unittest.mock import AsyncMock, call, patch
 
 import pytest
 from _git_fixtures import seed_repo
-from _worktree_add_fakes import make_fake_run
+from _git_runner_fakes import (
+    GitCall,
+    Reply,
+    ScriptedGitRunner,
+    failed_add_leaving_its_target,
+    run_for_real,
+    succeed_without_git,
+)
+from _git_runner_fakes import git_runner as git_runner
+from _git_runner_fakes import gitless_runner as gitless_runner
+from shared.git_async import GitResult
 
 import orchestrator.git_ops as git_ops_mod
 import orchestrator.merge_lane.verify_failure_outcome as verify_failure_outcome_mod
@@ -141,7 +148,7 @@ class TestWorktreeAddRetryPredicate:
         assert git_ops_mod._worktree_add_failure_is_retryable(1, '', '') is True
 
     def test_lock_contention_is_retryable(self) -> None:
-        """The shape ``test_ephemeral_worktree._make_fake_run`` emits — this
+        """The shape test_ephemeral_worktree.py scripts for a failed add — this
         is what keeps ``TestEphemeralWorktreeRetry`` green byte-for-byte."""
         assert git_ops_mod._worktree_add_failure_is_retryable(
             1, '', 'lock contention',
@@ -168,8 +175,8 @@ class TestWorktreeAddRetryPredicate:
 MERGE_SHA = 'a' * 40
 
 
-def _add_argvs(calls: list[list[str]]) -> list[list[str]]:
-    return [c for c in calls if 'worktree' in c and 'add' in c]
+def _add_argvs(runner: ScriptedGitRunner) -> list[tuple[str, ...]]:
+    return [call.argv for call in runner.matching('git', 'worktree', 'add')]
 
 
 class TestWorktreeAddWithRetry:
@@ -185,10 +192,9 @@ class TestWorktreeAddWithRetry:
     """
 
     def test_transient_then_success_retries_with_linear_backoff(
-        self, tmp_path: Path,
+        self, tmp_path: Path, gitless_runner: ScriptedGitRunner,
     ) -> None:
-        git_ops = GitOps(GitConfig(), tmp_path)
-        calls: list[list[str]] = []
+        git_ops = GitOps(GitConfig(), tmp_path, runner=gitless_runner)
         target = tmp_path / 'wt' / '_merge-deadbeef'
 
         async def _body():
@@ -196,21 +202,18 @@ class TestWorktreeAddWithRetry:
                 target, MERGE_SHA, label='test',
             )
 
-        with (
-            patch(
-                'orchestrator.git_ops._run',
-                side_effect=make_fake_run(
-                    [(1, '', TRANSIENT_4215_STDERR), (1, '', 'lock contention'), (0, '', '')],
-                    calls,
-                ),
-            ),
-            patch('orchestrator.git_ops.asyncio.sleep', new_callable=AsyncMock) as mock_sleep,
-        ):
+        gitless_runner.fail(
+            'git', 'worktree', 'add', returncode=1, stderr=TRANSIENT_4215_STDERR, times=1,
+        )
+        gitless_runner.fail(
+            'git', 'worktree', 'add', returncode=1, stderr='lock contention', times=1,
+        )
+        with patch('orchestrator.git_ops.asyncio.sleep', new_callable=AsyncMock) as mock_sleep:
             rc, out, err, attempts = asyncio.run(_body())
 
         assert rc == 0, f'expected the third attempt to succeed; got rc={rc} err={err!r}'
         assert attempts == 3, f'expected attempts==3; got {attempts}'
-        adds = _add_argvs(calls)
+        adds = _add_argvs(gitless_runner)
         assert len(adds) == 3, f'expected exactly 3 add attempts; got {len(adds)}'
         # Retry reuses the minted path — it does not re-mint per attempt.
         detach_targets = {c[c.index('--detach') + 1] for c in adds}
@@ -221,12 +224,13 @@ class TestWorktreeAddWithRetry:
             f'expected backoff sleeps of 0.5s then 1.0s; got {mock_sleep.await_args_list}'
         )
 
-    def test_exhaustion_returns_rather_than_raises(self, tmp_path: Path) -> None:
+    def test_exhaustion_returns_rather_than_raises(
+        self, tmp_path: Path, gitless_runner: ScriptedGitRunner,
+    ) -> None:
         """The driver is a pure mechanism: it hands the caller the raw
         quadruple so the caller can build its own message with the streams
         intact, instead of forcing a catch-and-retranslate."""
-        git_ops = GitOps(GitConfig(), tmp_path)
-        calls: list[list[str]] = []
+        git_ops = GitOps(GitConfig(), tmp_path, runner=gitless_runner)
         target = tmp_path / 'wt' / '_merge-deadbeef'
 
         async def _body():
@@ -234,28 +238,26 @@ class TestWorktreeAddWithRetry:
                 target, MERGE_SHA, label='test',
             )
 
-        with (
-            patch(
-                'orchestrator.git_ops._run',
-                side_effect=make_fake_run([(1, 'OUTMARK', 'ERRMARK')], calls),
-            ),
-            patch('orchestrator.git_ops.asyncio.sleep', new_callable=AsyncMock) as mock_sleep,
-        ):
+        gitless_runner.fail(
+            'git', 'worktree', 'add', returncode=1, stdout='OUTMARK', stderr='ERRMARK',
+        )
+        with patch('orchestrator.git_ops.asyncio.sleep', new_callable=AsyncMock) as mock_sleep:
             rc, out, err, attempts = asyncio.run(_body())
 
         assert (rc, out, err, attempts) == (1, 'OUTMARK', 'ERRMARK', 3)
-        assert len(_add_argvs(calls)) == 3
+        assert len(_add_argvs(gitless_runner)) == 3
         # Only BETWEEN attempts — never after the final exhausted one.
         assert mock_sleep.await_args_list == [call(0.5), call(1.0)], (
             f'expected exactly 2 backoff sleeps for 3 attempts; '
             f'got {mock_sleep.await_args_list}'
         )
 
-    def test_enospc_fails_fast_without_retrying(self, tmp_path: Path) -> None:
+    def test_enospc_fails_fast_without_retrying(
+        self, tmp_path: Path, gitless_runner: ScriptedGitRunner,
+    ) -> None:
         """WORK item (2): a full disk is not blanket-retried. One attempt,
         no backoff — 1.5s of sleeping cannot free a byte."""
-        git_ops = GitOps(GitConfig(), tmp_path)
-        calls: list[list[str]] = []
+        git_ops = GitOps(GitConfig(), tmp_path, runner=gitless_runner)
         target = tmp_path / 'wt' / '_merge-deadbeef'
 
         async def _body():
@@ -263,20 +265,15 @@ class TestWorktreeAddWithRetry:
                 target, MERGE_SHA, label='test',
             )
 
-        with (
-            patch(
-                'orchestrator.git_ops._run',
-                side_effect=make_fake_run([(1, '', ENOSPC_3692_STDERR)], calls),
-            ),
-            patch('orchestrator.git_ops.asyncio.sleep', new_callable=AsyncMock) as mock_sleep,
-        ):
+        gitless_runner.fail('git', 'worktree', 'add', returncode=1, stderr=ENOSPC_3692_STDERR)
+        with patch('orchestrator.git_ops.asyncio.sleep', new_callable=AsyncMock) as mock_sleep:
             rc, out, err, attempts = asyncio.run(_body())
 
         assert rc == 1
         assert attempts == 1, f'expected ENOSPC to fail on the first attempt; got {attempts}'
         assert err == ENOSPC_3692_STDERR, 'expected the ENOSPC stderr to survive to the caller'
-        assert len(_add_argvs(calls)) == 1, (
-            f'expected exactly ONE add attempt on ENOSPC; got {_add_argvs(calls)}'
+        assert len(_add_argvs(gitless_runner)) == 1, (
+            f'expected exactly ONE add attempt on ENOSPC; got {_add_argvs(gitless_runner)}'
         )
         assert mock_sleep.await_args_list == [], (
             f'expected NO backoff sleep on a non-retryable failure; '
@@ -284,10 +281,9 @@ class TestWorktreeAddWithRetry:
         )
 
     def test_success_on_first_try_costs_one_attempt_and_no_sleep(
-        self, tmp_path: Path,
+        self, tmp_path: Path, gitless_runner: ScriptedGitRunner,
     ) -> None:
-        git_ops = GitOps(GitConfig(), tmp_path)
-        calls: list[list[str]] = []
+        git_ops = GitOps(GitConfig(), tmp_path, runner=gitless_runner)
         target = tmp_path / 'wt' / '_merge-deadbeef'
 
         async def _body():
@@ -295,21 +291,15 @@ class TestWorktreeAddWithRetry:
                 target, MERGE_SHA, label='test',
             )
 
-        with (
-            patch(
-                'orchestrator.git_ops._run',
-                side_effect=make_fake_run([(0, '', '')], calls),
-            ),
-            patch('orchestrator.git_ops.asyncio.sleep', new_callable=AsyncMock) as mock_sleep,
-        ):
+        with patch('orchestrator.git_ops.asyncio.sleep', new_callable=AsyncMock) as mock_sleep:
             rc, out, err, attempts = asyncio.run(_body())
 
         assert (rc, attempts) == (0, 1)
-        assert len(_add_argvs(calls)) == 1
+        assert len(_add_argvs(gitless_runner)) == 1
         assert mock_sleep.await_args_list == []
 
     def test_partial_directory_residue_is_cleared_between_attempts(
-        self, tmp_path: Path,
+        self, tmp_path: Path, gitless_runner: ScriptedGitRunner,
     ) -> None:
         """Real ``git worktree add`` creates its target directory early,
         before it can fail. Without clearing that residue, attempt N+1
@@ -318,9 +308,7 @@ class TestWorktreeAddWithRetry:
         second failure whose operator-visible error names a self-inflicted
         cause instead of the real one.
         """
-        git_ops = GitOps(GitConfig(), tmp_path)
-        calls: list[list[str]] = []
-        exists_at_entry: list[bool] = []
+        git_ops = GitOps(GitConfig(), tmp_path, runner=gitless_runner)
         target = tmp_path / 'wt' / '_merge-deadbeef'
 
         async def _body():
@@ -328,29 +316,31 @@ class TestWorktreeAddWithRetry:
                 target, MERGE_SHA, label='test',
             )
 
-        with (
-            patch(
-                'orchestrator.git_ops._run',
-                side_effect=make_fake_run(
-                    [(1, '', 'lock contention'), (1, '', 'lock contention'), (0, '', '')],
-                    calls,
-                    mkdir_on_failure=True,
-                    exists_at_entry=exists_at_entry,
-                ),
-            ),
-            patch('orchestrator.git_ops.asyncio.sleep', new_callable=AsyncMock),
-        ):
+        existed_at_entry: list[bool] = []
+        fail_leaving_residue = failed_add_leaving_its_target(GitResult(1, '', 'lock contention'))
+
+        async def fail_noting_the_target(call: GitCall) -> GitResult:
+            existed_at_entry.append(Path(call.argv[-2]).exists())
+            return await fail_leaving_residue(call)
+
+        async def succeed_noting_the_target(call: GitCall) -> GitResult:
+            existed_at_entry.append(Path(call.argv[-2]).exists())
+            return await succeed_without_git(call)
+
+        gitless_runner.answer('git', 'worktree', 'add', reply=fail_noting_the_target, times=2)
+        gitless_runner.answer('git', 'worktree', 'add', reply=succeed_noting_the_target)
+        with patch('orchestrator.git_ops.asyncio.sleep', new_callable=AsyncMock):
             rc, out, err, attempts = asyncio.run(_body())
 
         assert rc == 0 and attempts == 3
-        assert exists_at_entry == [False, False, False], (
+        assert existed_at_entry == [False, False, False], (
             'expected the partial directory left by each failed add to be '
             'cleared before the next attempt; observed target.exists() at '
-            f'each attempt entry = {exists_at_entry}'
+            f'each attempt entry = {existed_at_entry}'
         )
 
     def test_a_directory_that_predates_the_first_attempt_is_never_removed(
-        self, tmp_path: Path,
+        self, tmp_path: Path, gitless_runner: ScriptedGitRunner,
     ) -> None:
         """The residue clearing is for what a failed attempt CREATED, not for
         whatever sat at *path* before the call. ``create_worktree`` can reach
@@ -358,8 +348,7 @@ class TestWorktreeAddWithRetry:
         protected-band directory in place rather than delete it — and the
         driver must not do the deletion that call site refused to do.
         """
-        git_ops = GitOps(GitConfig(), tmp_path)
-        calls: list[list[str]] = []
+        git_ops = GitOps(GitConfig(), tmp_path, runner=gitless_runner)
         target = tmp_path / 'wt' / 'occupied'
         target.mkdir(parents=True)
         sentinel = target / 'foreign-content'
@@ -370,13 +359,8 @@ class TestWorktreeAddWithRetry:
                 target, MERGE_SHA, label='test',
             )
 
-        with (
-            patch(
-                'orchestrator.git_ops._run',
-                side_effect=make_fake_run([(1, '', 'lock contention')], calls),
-            ),
-            patch('orchestrator.git_ops.asyncio.sleep', new_callable=AsyncMock),
-        ):
+        gitless_runner.fail('git', 'worktree', 'add', returncode=1, stderr='lock contention')
+        with patch('orchestrator.git_ops.asyncio.sleep', new_callable=AsyncMock):
             rc, _out, _err, attempts = asyncio.run(_body())
 
         assert (rc, attempts) == (1, 3)
@@ -385,13 +369,12 @@ class TestWorktreeAddWithRetry:
         )
 
     def test_absorbed_retry_emits_a_greppable_warning(
-        self, tmp_path: Path, caplog: pytest.LogCaptureFixture,
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture, gitless_runner: ScriptedGitRunner,
     ) -> None:
         """An absorbed flake must leave a trace an operator can grep, not
         vanish silently — otherwise the retry hides exactly the recurring
         failure rate this task exists to measure."""
-        git_ops = GitOps(GitConfig(), tmp_path)
-        calls: list[list[str]] = []
+        git_ops = GitOps(GitConfig(), tmp_path, runner=gitless_runner)
         target = tmp_path / 'wt' / '_merge-deadbeef'
 
         async def _body():
@@ -399,14 +382,11 @@ class TestWorktreeAddWithRetry:
                 target, MERGE_SHA, label='LABEL-MARKER',
             )
 
+        gitless_runner.fail(
+            'git', 'worktree', 'add', returncode=1, stderr=TRANSIENT_4545_STDERR, times=1,
+        )
         with (
             caplog.at_level(logging.WARNING, logger='orchestrator.git_ops'),
-            patch(
-                'orchestrator.git_ops._run',
-                side_effect=make_fake_run(
-                    [(1, '', TRANSIENT_4545_STDERR), (0, '', '')], calls,
-                ),
-            ),
             patch('orchestrator.git_ops.asyncio.sleep', new_callable=AsyncMock),
         ):
             rc, out, err, attempts = asyncio.run(_body())
@@ -428,35 +408,33 @@ class TestWorktreeAddWithRetry:
             f'expected the attempt number in the warning; got {msg!r}'
         )
 
-    def test_worktree_missing_propagates_unretried(self, tmp_path: Path) -> None:
+    def test_worktree_missing_propagates_unretried(
+        self, tmp_path: Path, gitless_runner: ScriptedGitRunner,
+    ) -> None:
         """A vanished ``project_root`` is not a transient ADD failure — the
         child never ran — so retrying it would burn 1.5s of backoff on a
         condition that cannot heal. ``WorktreeMissing`` is already handled
         as its own typed signal upstream."""
         from orchestrator.git_run import WorktreeMissing
 
-        git_ops = GitOps(GitConfig(), tmp_path)
-        calls: list[list[str]] = []
+        git_ops = GitOps(GitConfig(), tmp_path, runner=gitless_runner)
         target = tmp_path / 'wt' / '_merge-deadbeef'
-
-        async def _fake_run(cmd, **kwargs):
-            calls.append(list(cmd))
-            raise WorktreeMissing(str(tmp_path))
 
         async def _body():
             return await git_ops._worktree_add_with_retry(
                 target, MERGE_SHA, label='test',
             )
 
+        gitless_runner.answer('git', 'worktree', 'add', reply=WorktreeMissing(tmp_path))
         with (
-            patch('orchestrator.git_ops._run', side_effect=_fake_run),
             patch('orchestrator.git_ops.asyncio.sleep', new_callable=AsyncMock) as mock_sleep,
             pytest.raises(WorktreeMissing),
         ):
             asyncio.run(_body())
 
-        assert len(_add_argvs(calls)) == 1, (
-            f'expected WorktreeMissing to escape after ONE attempt; got {_add_argvs(calls)}'
+        assert len(_add_argvs(gitless_runner)) == 1, (
+            f'expected WorktreeMissing to escape after ONE attempt; '
+            f'got {_add_argvs(gitless_runner)}'
         )
         assert mock_sleep.await_args_list == []
 
@@ -467,22 +445,6 @@ class TestWorktreeAddWithRetry:
 
 BASE_SHA = 'b' * 40
 MAIN_HEAD_SHA = 'e' * 40
-
-
-def _make_fake_merge_run(
-    add_results: list[tuple[int, str, str]],
-    calls: list[list[str]],
-    *,
-    rev_parse_sha: str = MAIN_HEAD_SHA,
-    mkdir_on_failure: bool = False,
-):
-    """``make_fake_run`` with the ``git rev-parse`` answer the
-    ``base_sha is None`` branch of ``_create_merge_worktree`` needs."""
-    return make_fake_run(
-        add_results, calls,
-        mkdir_on_failure=mkdir_on_failure,
-        rev_parse_sha=rev_parse_sha,
-    )
 
 
 class TestCreateMergeWorktreeRetry:
@@ -498,23 +460,17 @@ class TestCreateMergeWorktreeRetry:
     """
 
     def test_transient_4215_shape_is_absorbed_and_the_worktree_is_returned(
-        self, tmp_path: Path,
+        self, tmp_path: Path, gitless_runner: ScriptedGitRunner,
     ) -> None:
-        git_ops = GitOps(GitConfig(), tmp_path)
-        calls: list[list[str]] = []
+        git_ops = GitOps(GitConfig(), tmp_path, runner=gitless_runner)
 
         async def _body():
             return await git_ops._create_merge_worktree(base_sha=BASE_SHA)
 
-        with (
-            patch(
-                'orchestrator.git_ops._run',
-                side_effect=_make_fake_merge_run(
-                    [(1, '', TRANSIENT_4215_STDERR), (0, '', '')], calls,
-                ),
-            ),
-            patch('orchestrator.git_ops.asyncio.sleep', new_callable=AsyncMock) as mock_sleep,
-        ):
+        gitless_runner.fail(
+            'git', 'worktree', 'add', returncode=1, stderr=TRANSIENT_4215_STDERR, times=1,
+        )
+        with patch('orchestrator.git_ops.asyncio.sleep', new_callable=AsyncMock) as mock_sleep:
             path, sha = asyncio.run(_body())
 
         assert sha == BASE_SHA
@@ -524,64 +480,57 @@ class TestCreateMergeWorktreeRetry:
         assert path.name.startswith('_merge-'), (
             f'expected a _merge-<hex> directory name; got {path.name!r}'
         )
-        adds = _add_argvs(calls)
+        adds = _add_argvs(gitless_runner)
         assert len(adds) == 2, f'expected the flake to be retried once; got {len(adds)} adds'
         assert mock_sleep.await_args_list == [call(0.5)], (
             f'expected exactly one 0.5s backoff; got {mock_sleep.await_args_list}'
         )
 
-    def test_retry_reuses_the_same_minted_path(self, tmp_path: Path) -> None:
+    def test_retry_reuses_the_same_minted_path(
+        self, tmp_path: Path, gitless_runner: ScriptedGitRunner,
+    ) -> None:
         """One uuid is minted per CALL, not per attempt — so nothing else can
         own the path and the between-attempts rmtree is safe."""
-        git_ops = GitOps(GitConfig(), tmp_path)
-        calls: list[list[str]] = []
+        git_ops = GitOps(GitConfig(), tmp_path, runner=gitless_runner)
 
         async def _body():
             return await git_ops._create_merge_worktree(base_sha=BASE_SHA)
 
-        with (
-            patch(
-                'orchestrator.git_ops._run',
-                side_effect=_make_fake_merge_run(
-                    [(1, '', TRANSIENT_4545_STDERR), (0, '', '')], calls,
-                ),
-            ),
-            patch('orchestrator.git_ops.asyncio.sleep', new_callable=AsyncMock),
-        ):
+        gitless_runner.fail(
+            'git', 'worktree', 'add', returncode=1, stderr=TRANSIENT_4545_STDERR, times=1,
+        )
+        with patch('orchestrator.git_ops.asyncio.sleep', new_callable=AsyncMock):
             path, _sha = asyncio.run(_body())
 
-        adds = _add_argvs(calls)
+        adds = _add_argvs(gitless_runner)
         detach_targets = {c[c.index('--detach') + 1] for c in adds}
         assert detach_targets == {str(path)}, (
             f'expected both attempts to target the single minted path {path}; '
             f'got {detach_targets}'
         )
 
-    def test_base_sha_none_branch_also_retries(self, tmp_path: Path) -> None:
+    def test_base_sha_none_branch_also_retries(
+        self, tmp_path: Path, gitless_runner: ScriptedGitRunner,
+    ) -> None:
         """The main-HEAD branch (the normal merge path) inherits the retry
-        too, and still returns main's rev-parsed SHA, stripped."""
-        git_ops = GitOps(GitConfig(), tmp_path)
-        calls: list[list[str]] = []
+        too, and still returns main's rev-parsed SHA."""
+        git_ops = GitOps(GitConfig(), tmp_path, runner=gitless_runner)
 
         async def _body():
             return await git_ops._create_merge_worktree()
 
-        with (
-            patch(
-                'orchestrator.git_ops._run',
-                side_effect=_make_fake_merge_run(
-                    [(1, '', TRANSIENT_4215_STDERR), (0, '', '')], calls,
-                ),
-            ),
-            patch('orchestrator.git_ops.asyncio.sleep', new_callable=AsyncMock),
-        ):
+        gitless_runner.answer('git', 'rev-parse', reply=GitResult(0, MAIN_HEAD_SHA, ''))
+        gitless_runner.fail(
+            'git', 'worktree', 'add', returncode=1, stderr=TRANSIENT_4215_STDERR, times=1,
+        )
+        with patch('orchestrator.git_ops.asyncio.sleep', new_callable=AsyncMock):
             path, sha = asyncio.run(_body())
 
         assert sha == MAIN_HEAD_SHA, (
-            f"expected main's rev-parsed SHA stripped of its newline; got {sha!r}"
+            f"expected main's rev-parsed SHA; got {sha!r}"
         )
         assert path.name.startswith('_merge-')
-        adds = _add_argvs(calls)
+        adds = _add_argvs(gitless_runner)
         assert len(adds) == 2, f'expected 2 adds on the base_sha=None branch; got {len(adds)}'
         # The add must target main_branch, not a raw sha, on this branch.
         assert adds[0][-1] == git_ops.config.main_branch, (
@@ -610,18 +559,16 @@ class TestCreateMergeWorktreeFinalFailure:
     has no rc, no stdout and no attempt count.
     """
 
-    def test_enospc_fails_fast_and_loud(self, tmp_path: Path) -> None:
-        git_ops = GitOps(GitConfig(), tmp_path)
-        calls: list[list[str]] = []
+    def test_enospc_fails_fast_and_loud(
+        self, tmp_path: Path, gitless_runner: ScriptedGitRunner,
+    ) -> None:
+        git_ops = GitOps(GitConfig(), tmp_path, runner=gitless_runner)
 
         async def _body():
             return await git_ops._create_merge_worktree(base_sha=BASE_SHA)
 
+        gitless_runner.fail('git', 'worktree', 'add', returncode=1, stderr=ENOSPC_3692_STDERR)
         with (
-            patch(
-                'orchestrator.git_ops._run',
-                side_effect=_make_fake_merge_run([(1, '', ENOSPC_3692_STDERR)], calls),
-            ),
             patch('orchestrator.git_ops.asyncio.sleep', new_callable=AsyncMock) as mock_sleep,
             pytest.raises(RuntimeError) as exc_info,
         ):
@@ -636,8 +583,8 @@ class TestCreateMergeWorktreeFinalFailure:
         assert 'after 1 attempt(s)' in msg, (
             f'expected the fast-fail to REPORT its single attempt; got {msg!r}'
         )
-        assert len(_add_argvs(calls)) == 1, (
-            f'expected exactly ONE add attempt on a full disk; got {_add_argvs(calls)}'
+        assert len(_add_argvs(gitless_runner)) == 1, (
+            f'expected exactly ONE add attempt on a full disk; got {_add_argvs(gitless_runner)}'
         )
         assert mock_sleep.await_args_list == [], (
             f'expected NO backoff on ENOSPC — 1.5s of sleeping cannot free a '
@@ -645,21 +592,17 @@ class TestCreateMergeWorktreeFinalFailure:
         )
 
     def test_error_carries_both_streams_the_rc_and_the_attempt_count(
-        self, tmp_path: Path,
+        self, tmp_path: Path, gitless_runner: ScriptedGitRunner,
     ) -> None:
-        git_ops = GitOps(GitConfig(), tmp_path)
-        calls: list[list[str]] = []
+        git_ops = GitOps(GitConfig(), tmp_path, runner=gitless_runner)
 
         async def _body():
             return await git_ops._create_merge_worktree(base_sha=BASE_SHA)
 
+        gitless_runner.fail(
+            'git', 'worktree', 'add', returncode=1, stdout='STDOUT-MARKER', stderr='STDERR-MARKER',
+        )
         with (
-            patch(
-                'orchestrator.git_ops._run',
-                side_effect=_make_fake_merge_run(
-                    [(1, 'STDOUT-MARKER', 'STDERR-MARKER')], calls,
-                ),
-            ),
             patch('orchestrator.git_ops.asyncio.sleep', new_callable=AsyncMock),
             pytest.raises(RuntimeError) as exc_info,
         ):
@@ -681,9 +624,11 @@ class TestCreateMergeWorktreeFinalFailure:
         assert 'after 3 attempt(s)' in msg, (
             f'expected the attempt count in the message; got {msg!r}'
         )
-        assert len(_add_argvs(calls)) == 3
+        assert len(_add_argvs(gitless_runner)) == 3
 
-    def test_the_4545_truncated_shape_is_now_diagnosable(self, tmp_path: Path) -> None:
+    def test_the_4545_truncated_shape_is_now_diagnosable(
+        self, tmp_path: Path, gitless_runner: ScriptedGitRunner,
+    ) -> None:
         """The archived 4545 line read only ``Failed to create merge
         worktree: Preparing worktree (detached HEAD ae6e7e9)`` — git's
         progress line with no cause, and neither rc nor stdout captured. An
@@ -692,17 +637,15 @@ class TestCreateMergeWorktreeFinalFailure:
         NEGATIVE rc). A future occurrence of that same shape must now answer
         both questions.
         """
-        git_ops = GitOps(GitConfig(), tmp_path)
-        calls: list[list[str]] = []
+        git_ops = GitOps(GitConfig(), tmp_path, runner=gitless_runner)
 
         async def _body():
             return await git_ops._create_merge_worktree(base_sha=BASE_SHA)
 
+        gitless_runner.fail(
+            'git', 'worktree', 'add', returncode=1, stderr=TRANSIENT_4545_STDERR,
+        )
         with (
-            patch(
-                'orchestrator.git_ops._run',
-                side_effect=_make_fake_merge_run([(1, '', TRANSIENT_4545_STDERR)], calls),
-            ),
             patch('orchestrator.git_ops.asyncio.sleep', new_callable=AsyncMock),
             pytest.raises(RuntimeError) as exc_info,
         ):
@@ -729,6 +672,7 @@ class TestCreateMergeWorktreeFinalFailure:
     )
     def test_no_merge_directory_is_left_behind_when_the_add_never_succeeds(
         self, tmp_path: Path, add_result: tuple[int, str, str], expected_adds: int,
+        gitless_runner: ScriptedGitRunner,
     ) -> None:
         """Real ``git worktree add`` creates its target directory before it
         can fail. ``_merge-`` is a ``PROTECTED_PREFIXES`` band the reaper
@@ -736,25 +680,21 @@ class TestCreateMergeWorktreeFinalFailure:
         returned — so residue here would be permanent, and would feed the
         very disk pressure the ENOSPC case reports.
         """
-        git_ops = GitOps(GitConfig(), tmp_path)
-        calls: list[list[str]] = []
+        git_ops = GitOps(GitConfig(), tmp_path, runner=gitless_runner)
 
         async def _body():
             return await git_ops._create_merge_worktree(base_sha=BASE_SHA)
 
+        gitless_runner.answer(
+            'git', 'worktree', 'add', reply=failed_add_leaving_its_target(GitResult(*add_result)),
+        )
         with (
-            patch(
-                'orchestrator.git_ops._run',
-                side_effect=_make_fake_merge_run(
-                    [add_result], calls, mkdir_on_failure=True,
-                ),
-            ),
             patch('orchestrator.git_ops.asyncio.sleep', new_callable=AsyncMock),
             pytest.raises(RuntimeError),
         ):
             asyncio.run(_body())
 
-        assert len(_add_argvs(calls)) == expected_adds
+        assert len(_add_argvs(gitless_runner)) == expected_adds
         leaked = sorted(p.name for p in git_ops.worktree_base.glob('_merge-*'))
         assert leaked == [], (
             f'expected no _merge-* residue under {git_ops.worktree_base}; got {leaked}'
@@ -776,31 +716,19 @@ TRANSIENT_4777_STDERR = (
 )
 
 
-def _real_run_failing_first_adds(
-    failures: list[tuple[int, str, str]], add_calls: list[list[str]],
-):
-    """The REAL ``_run``, except that the first ``len(failures)`` ``git
-    worktree add`` calls return *failures* in order.
-
-    A failing ``-b`` add creates its branch first, exactly as git 2.43 does:
-    it runs ``git branch`` before the worktree enumeration that died in 4777.
-    So a verbatim ``-b`` retry meets its own leftover branch here just as it
-    would in production.
+def _failed_add(stderr: str, *, stdout: str = '') -> Reply:
+    """A failed ``git worktree add`` in a real repository.  With ``-b`` it has
+    created its branch first, exactly as git 2.43 does: it runs ``git branch``
+    before the worktree enumeration that died in 4777.  So a verbatim ``-b``
+    retry meets its own leftover branch here just as it would in production.
     """
-    real_run = git_ops_mod._run
+    async def reply(call: GitCall) -> GitResult:
+        if '-b' in call.argv:
+            branch = call.argv[call.argv.index('-b') + 1]
+            await run_for_real(GitCall(('git', 'branch', branch, call.argv[-1]), call.cwd))
+        return GitResult(128, stdout, stderr)
 
-    async def _run(cmd, **kwargs):
-        if list(cmd[:3]) != ['git', 'worktree', 'add']:
-            return await real_run(cmd, **kwargs)
-        add_calls.append(list(cmd))
-        if len(add_calls) > len(failures):
-            return await real_run(cmd, **kwargs)
-        if '-b' in cmd:
-            branch = cmd[cmd.index('-b') + 1]
-            await real_run(['git', 'branch', branch, cmd[-1]], **kwargs)
-        return failures[len(add_calls) - 1]
-
-    return _run
+    return reply
 
 
 class TestCreateWorktreeRetry:
@@ -812,21 +740,15 @@ class TestCreateWorktreeRetry:
     """
 
     def test_the_4777_sibling_admin_dir_race_is_absorbed(
-        self, tmp_path: Path,
+        self, tmp_path: Path, git_runner: ScriptedGitRunner,
     ) -> None:
         repo = seed_repo(tmp_path / 'repo')
-        git_ops = GitOps(GitConfig(), repo)
-        add_calls: list[list[str]] = []
+        git_ops = GitOps(GitConfig(), repo, runner=git_runner)
 
-        with (
-            patch(
-                'orchestrator.git_ops._run',
-                side_effect=_real_run_failing_first_adds(
-                    [(128, '', TRANSIENT_4777_STDERR)], add_calls,
-                ),
-            ),
-            patch('orchestrator.git_ops.asyncio.sleep', new_callable=AsyncMock) as mock_sleep,
-        ):
+        git_runner.answer(
+            'git', 'worktree', 'add', times=1, reply=_failed_add(TRANSIENT_4777_STDERR),
+        )
+        with patch('orchestrator.git_ops.asyncio.sleep', new_callable=AsyncMock) as mock_sleep:
             info = asyncio.run(git_ops.create_worktree('rrcas-c'))
 
         head_branch = subprocess.run(
@@ -836,21 +758,18 @@ class TestCreateWorktreeRetry:
         assert head_branch == 'task/rrcas-c', (
             f'expected the worktree on its new task branch; got {head_branch!r}'
         )
-        assert len(add_calls) == 2, f'expected one absorbed retry; got {add_calls}'
+        adds = _add_argvs(git_runner)
+        assert len(adds) == 2, f'expected one absorbed retry; got {adds}'
         assert mock_sleep.await_args_list == [call(0.5)]
 
-    def test_enospc_fails_fast_with_a_diagnosable_error(self, tmp_path: Path) -> None:
+    def test_enospc_fails_fast_with_a_diagnosable_error(
+        self, tmp_path: Path, git_runner: ScriptedGitRunner,
+    ) -> None:
         repo = seed_repo(tmp_path / 'repo')
-        git_ops = GitOps(GitConfig(), repo)
-        add_calls: list[list[str]] = []
+        git_ops = GitOps(GitConfig(), repo, runner=git_runner)
 
+        git_runner.answer('git', 'worktree', 'add', reply=_failed_add(ENOSPC_3692_STDERR))
         with (
-            patch(
-                'orchestrator.git_ops._run',
-                side_effect=_real_run_failing_first_adds(
-                    [(128, '', ENOSPC_3692_STDERR)], add_calls,
-                ),
-            ),
             patch('orchestrator.git_ops.asyncio.sleep', new_callable=AsyncMock) as mock_sleep,
             pytest.raises(RuntimeError) as exc_info,
         ):
@@ -860,26 +779,23 @@ class TestCreateWorktreeRetry:
         assert msg.startswith('Failed to create worktree: '), msg
         assert ENOSPC_3692_STDERR in msg, msg
         assert 'rc=128' in msg and 'after 1 attempt(s)' in msg, msg
-        assert len(add_calls) == 1
+        assert len(_add_argvs(git_runner)) == 1
         assert mock_sleep.await_args_list == []
 
     def test_an_exhausted_retry_reports_everything_and_the_task_can_redispatch(
-        self, tmp_path: Path,
+        self, tmp_path: Path, git_runner: ScriptedGitRunner,
     ) -> None:
         """The branch minted before the failed adds is left at main with no
         commits — the shape the next dispatch already cleans up — so one
         exhausted retry costs a requeue, never a wedged task id."""
         repo = seed_repo(tmp_path / 'repo')
-        git_ops = GitOps(GitConfig(), repo)
-        add_calls: list[list[str]] = []
+        git_ops = GitOps(GitConfig(), repo, runner=git_runner)
 
+        git_runner.answer(
+            'git', 'worktree', 'add', times=3,
+            reply=_failed_add('STDERR-MARKER', stdout='STDOUT-MARKER'),
+        )
         with (
-            patch(
-                'orchestrator.git_ops._run',
-                side_effect=_real_run_failing_first_adds(
-                    [(128, 'STDOUT-MARKER', 'STDERR-MARKER')] * 3, add_calls,
-                ),
-            ),
             patch('orchestrator.git_ops.asyncio.sleep', new_callable=AsyncMock),
             pytest.raises(RuntimeError) as exc_info,
         ):

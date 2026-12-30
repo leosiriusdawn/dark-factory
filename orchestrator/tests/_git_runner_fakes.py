@@ -29,8 +29,9 @@ class GitCall:
     input_text: str | None = None
 
 
+Responder = Callable[[GitCall], Awaitable[GitResult]]
 #: What a scripted call does: return a result, raise, or decide from the call.
-Reply = GitResult | BaseException | Callable[[GitCall], Awaitable[GitResult]]
+Reply = GitResult | BaseException | Responder
 
 
 def _without_config_options(argv: tuple[str, ...]) -> tuple[str, ...]:
@@ -172,7 +173,24 @@ async def succeed_without_git(call: GitCall) -> GitResult:
     return GitResult(0, '', '')
 
 
+def failed_add_leaving_its_target(result: GitResult) -> Responder:
+    """The reply of a ``git worktree add`` that fails with *result* after it
+    has created its target directory, which is when real git fails."""
+    async def reply(call: GitCall) -> GitResult:
+        Path(call.argv[-2]).mkdir(parents=True, exist_ok=True)
+        return result
+
+    return reply
+
+
 @pytest.fixture
 def git_runner() -> ScriptedGitRunner:
     """A transparent runner for the test to arm; import it as ``git_runner as git_runner``."""
     return ScriptedGitRunner()
+
+
+@pytest.fixture
+def gitless_runner() -> ScriptedGitRunner:
+    """A runner that never spawns: every command the test does not script
+    succeeds silently.  For a GitOps over a directory that is no repository."""
+    return ScriptedGitRunner(unscripted=succeed_without_git)

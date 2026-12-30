@@ -6,8 +6,14 @@ from pathlib import Path
 
 import pytest
 from _git_fixtures import seed_repo
-from _git_runner_fakes import GitCall, ScriptedGitRunner, run_for_real, succeed_without_git
+from _git_runner_fakes import (
+    GitCall,
+    ScriptedGitRunner,
+    failed_add_leaving_its_target,
+    run_for_real,
+)
 from _git_runner_fakes import git_runner as git_runner
+from _git_runner_fakes import gitless_runner as gitless_runner
 from shared.git_async import GitResult
 
 from orchestrator.git_run import WorktreeMissing, run_in_worktree_triple
@@ -242,30 +248,44 @@ class TestTriple:
 
 
 @pytest.mark.asyncio
-class TestSucceedWithoutGit:
-    async def test_an_unscripted_command_succeeds_silently(self, tmp_path: Path) -> None:
-        runner = ScriptedGitRunner(unscripted=succeed_without_git)
-
-        assert await runner(['no-such-binary', 'arg'], tmp_path) == GitResult(0, '', '')
+class TestGitlessRunner:
+    async def test_an_unscripted_command_succeeds_silently(
+        self, tmp_path: Path, gitless_runner: ScriptedGitRunner,
+    ) -> None:
+        assert await gitless_runner(['no-such-binary', 'arg'], tmp_path) == GitResult(0, '', '')
 
     @pytest.mark.parametrize('options', [(), ('--detach',)])
     async def test_a_worktree_add_creates_its_target(
-        self, tmp_path: Path, options: tuple[str, ...],
+        self, tmp_path: Path, gitless_runner: ScriptedGitRunner, options: tuple[str, ...],
     ) -> None:
-        runner = ScriptedGitRunner(unscripted=succeed_without_git)
         target = tmp_path / 'worktrees' / 'x'
 
-        result = await runner(['git', 'worktree', 'add', *options, str(target), 'main'], tmp_path)
+        result = await gitless_runner(
+            ['git', 'worktree', 'add', *options, str(target), 'main'], tmp_path)
 
         assert result.ok
         assert target.is_dir()
 
-    async def test_a_scripted_failure_still_wins(self, tmp_path: Path) -> None:
-        runner = ScriptedGitRunner(unscripted=succeed_without_git)
-        runner.fail('git', 'worktree', 'add', times=1)
+    async def test_a_scripted_failure_still_wins(
+        self, tmp_path: Path, gitless_runner: ScriptedGitRunner,
+    ) -> None:
+        gitless_runner.fail('git', 'worktree', 'add', times=1)
         target = tmp_path / 'x'
 
-        failed = await runner(['git', 'worktree', 'add', str(target), 'main'], tmp_path)
+        failed = await gitless_runner(['git', 'worktree', 'add', str(target), 'main'], tmp_path)
 
         assert not failed.ok
         assert not target.exists()
+
+    async def test_a_failed_add_can_leave_its_target_behind(
+        self, tmp_path: Path, gitless_runner: ScriptedGitRunner,
+    ) -> None:
+        failure = GitResult(128, '', 'fatal: lock contention')
+        gitless_runner.answer(
+            'git', 'worktree', 'add', reply=failed_add_leaving_its_target(failure))
+        target = tmp_path / 'worktrees' / 'x'
+
+        result = await gitless_runner(['git', 'worktree', 'add', str(target), 'main'], tmp_path)
+
+        assert result == failure
+        assert target.is_dir()
