@@ -9,8 +9,11 @@ from __future__ import annotations
 
 import contextlib
 import dataclasses
+import http.client
 import json
+import queue
 import socket
+import struct
 import threading
 from http.server import ThreadingHTTPServer
 
@@ -509,3 +512,47 @@ class TestLoadedServer:
             assert accepted.wait(_WAIT_CAP_SECONDS)
             for _ in range(_CONNECT_BURST):
                 connect()
+
+
+def _close(connection: http.client.HTTPConnection) -> None:
+    """Hang up so that the stub's reply write raises BrokenPipeError."""
+    connection.close()
+
+
+def _reset(connection: http.client.HTTPConnection) -> None:
+    """Hang up so that the stub's reply write raises ConnectionResetError."""
+    linger_on_for_zero_seconds = struct.pack("ii", 1, 0)
+    connection.sock.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, linger_on_for_zero_seconds)
+    connection.close()
+
+
+class TestClientHangUp:
+    @pytest.mark.parametrize("hang_up", [_close, _reset], ids=["closed", "reset"])
+    def test_a_client_gone_before_its_reply_leaves_nothing_on_stderr(self, hang_up, capsys):
+        serving: queue.SimpleQueue[threading.Thread] = queue.SimpleQueue()
+        release = threading.Event()
+
+        def handler(name, arguments):
+            serving.put(threading.current_thread())
+            release.wait(_WAIT_CAP_SECONDS)
+            return PAYLOAD
+
+        with StubMcpServer(stateful=False, tools=handler) as server:
+            connection = http.client.HTTPConnection(*_address(server), timeout=_WAIT_CAP_SECONDS)
+            try:
+                connection.request("POST", "/mcp", body=json.dumps(TOOLS_CALL), headers=MCP_POST_HEADERS)
+                handler_thread = serving.get(timeout=_WAIT_CAP_SECONDS)
+                hang_up(connection)
+            finally:
+                release.set()
+            handler_thread.join(_WAIT_CAP_SECONDS)
+            assert not handler_thread.is_alive()
+
+        assert capsys.readouterr().err == ""
+
+    def test_a_fault_of_the_stub_itself_is_still_reported(self, capsys):
+        params_the_stub_cannot_read = {**TOOLS_CALL, "params": ["not", "an object"]}
+        with StubMcpServer(stateful=False) as server, pytest.raises(httpx.RemoteProtocolError):
+            _post(server, params_the_stub_cannot_read)
+
+        assert "AttributeError" in capsys.readouterr().err
