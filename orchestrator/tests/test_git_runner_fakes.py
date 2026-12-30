@@ -21,6 +21,7 @@ def repo(tmp_path: Path) -> Path:
 
 
 @pytest.mark.asyncio
+@pytest.mark.medium
 class TestUnscriptedCalls:
     async def test_reaches_real_git_and_is_recorded(
         self, repo: Path, git_runner: ScriptedGitRunner,
@@ -44,6 +45,7 @@ class TestUnscriptedCalls:
 
 
 @pytest.mark.asyncio
+@pytest.mark.medium
 class TestFail:
     async def test_defaults_to_a_fatal_exit_and_leaves_other_subcommands_real(
         self, repo: Path, git_runner: ScriptedGitRunner,
@@ -67,6 +69,7 @@ class TestFail:
 
 
 @pytest.mark.asyncio
+@pytest.mark.medium
 class TestMatching:
     async def test_a_pattern_is_one_glob_per_leading_argv_token(
         self, repo: Path, git_runner: ScriptedGitRunner,
@@ -127,6 +130,7 @@ class TestMatching:
 
 
 @pytest.mark.asyncio
+@pytest.mark.medium
 class TestWhenARuleApplies:
     async def test_after_and_times_bound_the_scripted_calls(
         self, repo: Path, git_runner: ScriptedGitRunner,
@@ -172,6 +176,7 @@ class TestWhenARuleApplies:
 
 
 @pytest.mark.asyncio
+@pytest.mark.medium
 class TestReplies:
     async def test_a_result_is_returned(self, repo: Path, git_runner: ScriptedGitRunner) -> None:
         answer = GitResult(0, 'abc', '')
@@ -207,6 +212,7 @@ class TestReplies:
 
 
 @pytest.mark.asyncio
+@pytest.mark.medium
 class TestTriple:
     async def test_unpacks_real_and_scripted_results(
         self, repo: Path, git_runner: ScriptedGitRunner,
