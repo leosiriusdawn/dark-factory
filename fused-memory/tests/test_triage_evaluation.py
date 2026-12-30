@@ -724,8 +724,8 @@ class TestMeasuredHealth:
         assert inputs.health.baseline_overdue_repair_max is None
         assert GateReason.REPAIR_BACKLOG in owed(inputs)
         sampled = await baseline_rig.store.measurements.overdue_repair_days(baseline_rig.epoch.epoch_id)
-        assert (T0 + timedelta(days=4)).date() not in sampled
-        assert len(sampled) == STEADY_DAYS
+        # The survey reads the backlog of the projects it has trials for, and day 0 has none yet.
+        assert set(sampled) == {(T0 + timedelta(days=day)).date() for day in (1, 2, 3, 5, 6, 7, 8)}
 
     @pytest.mark.asyncio
     async def test_the_shadow_is_timed_against_the_baseline_and_samples_no_backlog(self, baseline_rig):

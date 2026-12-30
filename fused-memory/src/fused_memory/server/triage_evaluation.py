@@ -12,7 +12,9 @@ This module adds only what ζ leaves to its caller:
   trials and history, ζ's ``cohort_ops`` (run off the loop) with the carry the
   control store persisted (prior ops, refusal first-seen, the phase's frozen
   cut), the beats, and the evidence ``maintenance/triage_health.py`` measures
-  the operational health from.
+  the operational health from: the trials that ended without one stored
+  record, the latency samples (``services/triage_measurements.py``) and, in
+  BASELINE, each day's overdue repairs, which collection itself samples.
 * :func:`apply_decision`, the transition authority. It persists a cut once,
   promotes only by β's CAS transition with the decision's frozen report, and
   holds a PROMOTE while the renderer witness is not CURRENT or a stop stands.
@@ -64,7 +66,15 @@ from fused_memory.maintenance.triage_gates import (
     RolloutDecision,
     evaluate_rollout_off_loop,
 )
-from fused_memory.maintenance.triage_health import HealthEvidence, operational_health
+from fused_memory.maintenance.triage_health import (
+    HealthEvidence,
+    LatencyValues,
+    Window,
+    baseline_window,
+    decision_window,
+    operational_health,
+    overdue_repairs,
+)
 from fused_memory.maintenance.triage_readers import ReaderId
 from fused_memory.maintenance.triage_rollout_status import (
     PRODUCER_ATTEMPTS,
@@ -84,6 +94,7 @@ from fused_memory.services.triage_evidence import (
     EvaluatedTrial,
     FrozenReport,
     Phase,
+    PhaseChange,
     TransitionCause,
     TransitionRefusal,
     TransitionRequest,
@@ -91,6 +102,7 @@ from fused_memory.services.triage_evidence import (
     TrialState,
     WatermarkSource,
 )
+from fused_memory.services.triage_measurements import LatencyKind, TriageMeasurements
 from fused_memory.services.triage_store import MAX_PAGE, TriageStore
 
 logger = logging.getLogger(__name__)
@@ -169,6 +181,25 @@ async def _trials(
     return trials
 
 
+async def _latencies(
+    measurements: TriageMeasurements, phase: Phase, history: Sequence[PhaseChange], now: datetime,
+) -> LatencyValues:
+    """The recorded durations over the windows ``maintenance/triage_health.py`` names."""
+
+    async def within(kind: LatencyKind, window: Window | None) -> tuple[float, ...]:
+        if window is None:
+            return ()
+        return await measurements.latencies(kind, since=window.start, before=window.end)
+
+    judged = decision_window(phase, history, now, health_window=GATE_POLICY.health_window)
+    return LatencyValues(
+        adds=await within(LatencyKind.ADD, judged),
+        baseline_adds=await within(LatencyKind.ADD, baseline_window(history, now)),
+        plain_reads=await within(LatencyKind.READ, judged),
+        noted_reads=await within(LatencyKind.READ_NOTED, judged),
+    )
+
+
 def _prior_ops(records: Iterable[Mapping[str, Any]]) -> dict[str, CohortOp]:
     """The carried ops by id; an unreadable record is dropped, so its op owes from settling again (fails closed)."""
     prior: dict[str, CohortOp] = {}
@@ -218,6 +249,7 @@ def _liveness(
     journal_position: int,
     readers: bool,
     snapshot: AuditSnapshot,
+    backlog: Mapping[str, ProjectBacklog] | None,
     trials: Sequence[EvaluatedTrial],
     now: datetime,
     expiry_seconds: float,
@@ -237,7 +269,6 @@ def _liveness(
         live.add(Component.JOURNAL)
     if readers:
         live.add(Component.READERS)
-    backlog = _backlog(snapshot)
     if (
         backlog is not None and not any(project.sweep_overdue for project in backlog.values())
         and any(match.rating is not SweepRating.MISSING for match in snapshot.sweep_matches)
@@ -267,6 +298,10 @@ class StoreInputs:
     async def collect(self, epoch: EpochState, now: datetime) -> RolloutInputs:
         """*epoch*'s inputs at *now*, persisting the ops and refusal first-seen as the next evaluation's carry.
 
+        In BASELINE it also samples the sweep's overdue repairs into the store:
+        the ledger shows only today's, and the later phases are judged against
+        the baseline's worst day.
+
         :class:`~fused_memory.services.triage_store.TriageStoreUnavailable` and
         :class:`~fused_memory.services.triage_control_store.TriageControlUnavailable`
         propagate: an evaluation that cannot read its stores decides nothing.
@@ -288,6 +323,9 @@ class StoreInputs:
         beats = await control.beats()
         marks = await store.watermarks(epoch.epoch_id)
         gaps = await store.gap_counts(epoch.epoch_id)
+        backlog = _backlog(snapshot)
+        if epoch.phase is Phase.BASELINE and backlog is not None:
+            await store.measurements.record_overdue_repair(epoch.epoch_id, overdue_repairs(backlog), at=now)
         async with asyncio.timeout(self.audit.read_timeout):
             readers = await asyncio.to_thread(_readers_live, self.audit, epoch.epoch_id, now)
         inputs = RolloutInputs(
@@ -298,11 +336,13 @@ class StoreInputs:
             ops=ops,
             health=operational_health(HealthEvidence(
                 phase=epoch.phase, now=now, history=history, settled=trials, unlanded=unlanded, gaps=gaps,
-                backlog=_backlog(snapshot), arm_of=arms, health_window=GATE_POLICY.health_window,
+                backlog=backlog, arm_of=arms, health_window=GATE_POLICY.health_window,
+                overdue_days=await store.measurements.overdue_repair_days(epoch.epoch_id),
+                latencies=await _latencies(store.measurements, epoch.phase, history, now),
             )),
             liveness=_liveness(
                 producer=beats.get(Pulse.PRODUCER), journal_position=marks.get(WatermarkSource.JOURNAL, 0),
-                readers=readers, snapshot=snapshot, trials=trials, now=now,
+                readers=readers, snapshot=snapshot, backlog=backlog, trials=trials, now=now,
                 expiry_seconds=self.config.heartbeat_expiry_seconds,
             ),
             audit_refusals=refusals,
