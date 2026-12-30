@@ -1,0 +1,218 @@
+"""The one decision behind admission, recovery and cleanup (plans/remote-agent-workers-prd.md §4, task γ)."""
+
+from __future__ import annotations
+
+from datetime import datetime, timedelta
+from typing import Any
+
+import pytest
+from _agent_attempt_fakes import (
+    APPLIED,
+    CLAIMANT,
+    CONFLICT,
+    EFFECT,
+    ESCALATED,
+    GIVE_UP,
+    LOST,
+    NOW,
+    POLICY,
+    RETRY,
+    STILL_RUNNING,
+    UNANSWERED,
+    UNREACHABLE,
+    WORKER,
+    attempt_spec,
+    record_in,
+    reserved,
+    result_sealed,
+    result_stored,
+)
+
+from orchestrator.agent_attempt_decision import Decision, RecoveryStep, decide
+from orchestrator.agent_attempt_state import (
+    AttemptEvent,
+    AttemptRecord,
+    AttemptState,
+    HoldReason,
+    Owner,
+    Released,
+    RemoteCopyReaped,
+)
+from orchestrator.agent_execution import ProtocolIdentity
+from orchestrator.agent_protocol import ProcessState, protocol_identity
+
+S, Step = AttemptState, RecoveryStep
+_LIVE = (CLAIMANT,)
+_BY_WORKFLOW = [S.RESERVED, S.PREPARED, S.STARTING, S.RUNNING, S.SEALED, S.STAGED, S.PUBLISHING]
+
+
+def _decide(record: AttemptRecord | None, *, secs: float = 1.0, **overrides: Any) -> Decision:
+    """The decision about *record*, *secs* after its last change, once its workflow is gone."""
+    now: datetime = (NOW if record is None else record.updated_at) + timedelta(seconds=secs)
+    return decide(record, **{
+        'now': now, 'live_claimants': (), 'protocols': (protocol_identity(),), 'policy': POLICY, **overrides,
+    })
+
+
+def _after(record: AttemptRecord, *events: AttemptEvent, by: Owner | None = None) -> AttemptRecord:
+    for event in events:
+        record = record.after(
+            event, by=by or record.owner, at=record.updated_at + timedelta(seconds=1), policy=POLICY)
+    return record
+
+
+def _to_the_deadline(record: AttemptRecord) -> float:
+    assert record.deadline is not None
+    return (record.deadline - record.updated_at).total_seconds()
+
+
+class TestATaskIsFencedExactlyWhileAnAttemptIsActive:
+    @pytest.mark.parametrize('state', AttemptState)
+    @pytest.mark.parametrize('live', [_LIVE, ()], ids=['driven', 'orphaned'])
+    def test_whoever_drives_it(self, state: AttemptState, live: tuple[str, ...]) -> None:
+        record = record_in(state)
+        for secs in (1, 10_000_000):
+            decision = _decide(record, live_claimants=live, secs=secs)
+            assert decision.fenced == record.is_active
+            assert decision.attempt == record
+
+    def test_a_task_that_never_had_one_is_free(self) -> None:
+        decision = _decide(None)
+        assert (decision.step, decision.fenced, decision.attempt) == (Step.NOTHING, False, None)
+
+    def test_an_unreadable_journal_fences(self) -> None:
+        decision = Decision.unreadable('database disk image is malformed')
+        assert (decision.step, decision.fenced) == (Step.REPAIR_JOURNAL, True)
+        assert 'malformed' in decision.detail
+
+
+class TestAWorkflowsAttempt:
+    @pytest.mark.parametrize('state', _BY_WORKFLOW)
+    def test_is_left_alone_while_its_claimant_lives_and_its_time_lasts(self, state: AttemptState) -> None:
+        record = record_in(state)
+        decision = _decide(record, live_claimants=_LIVE, secs=_to_the_deadline(record) - 0.1)
+        assert (decision.step, decision.due_at) == (Step.WAIT, record.deadline)
+
+    @pytest.mark.parametrize('state', _BY_WORKFLOW)
+    @pytest.mark.parametrize('why', ['orphaned', 'overdue'])
+    def test_is_taken_over_otherwise(self, state: AttemptState, why: str) -> None:
+        record = record_in(state)
+        decision = (
+            _decide(record) if why == 'orphaned'
+            else _decide(record, live_claimants=_LIVE, secs=_to_the_deadline(record))
+        )
+        assert decision.step is (Step.RELEASE if state in (S.RESERVED, S.PREPARED) else Step.FENCE)
+        assert ('gone' if why == 'orphaned' else 'overdue') in decision.detail
+
+
+class TestRecoverysNextWork:
+    def test_follows_the_first_fact_that_is_missing(self) -> None:
+        reconciling = _after(record_in(S.RUNNING), EFFECT, LOST)
+        sealed = _after(reconciling, result_sealed(reconciling.ref))
+        staged = _after(sealed, result_stored(sealed.ref))
+        settled = _after(staged, APPLIED)
+        steps = [_decide(record).step for record in (reconciling, sealed, staged, settled)]
+        assert steps == [Step.PROBE, Step.COLLECT, Step.SETTLE_EFFECTS, Step.PUBLISH]
+
+    def test_is_the_same_while_the_attempt_is_held(self) -> None:
+        held = record_in(S.HELD)
+        sealed = _after(held, result_sealed(held.ref), UNREACHABLE)
+        staged = _after(sealed, result_stored(sealed.ref), UNREACHABLE)
+        assert [_decide(record).step for record in (held, sealed, staged)] == [Step.PROBE, Step.COLLECT, Step.PUBLISH]
+
+    def test_a_publication_that_was_interrupted_is_continued(self) -> None:
+        assert _decide(_after(record_in(S.PUBLISHING), LOST)).step is Step.PUBLISH
+
+    @pytest.mark.parametrize('held', [False, True])
+    def test_an_attempt_that_never_launched_frees_the_task(self, held: bool) -> None:
+        starting = _after(record_in(S.STARTING), LOST)
+        sealed = _after(starting, result_sealed(starting.ref, never_started=True), *([UNREACHABLE] if held else []))
+        decision = _decide(sealed, secs=1_000_000)
+        assert decision.step is Step.RELEASE
+        assert not _decide(_after(sealed, Released(reason='never launched'))).fenced
+
+
+class TestRecoveryGivesUp:
+    def test_after_two_probes_in_a_row_that_nobody_answered(self) -> None:
+        once = _after(record_in(S.RECONCILING), UNANSWERED)
+        assert _decide(once).step is Step.PROBE
+        twice = _decide(_after(once, UNANSWERED))
+        assert (twice.step, twice.hold_reason) == (Step.HOLD, HoldReason.WORKER_UNREACHABLE)
+        assert _decide(_after(once, STILL_RUNNING, UNANSWERED)).step is Step.PROBE
+
+    def test_at_the_deadline_naming_what_is_missing(self) -> None:
+        reconciling = _after(record_in(S.RUNNING), EFFECT, LOST)
+        exited = STILL_RUNNING.model_copy(update={'process': ProcessState.EXITED})
+        rebooted = STILL_RUNNING.model_copy(update={'worker': WORKER.model_copy(update={'boot_id': 'boot-2'})})
+        sealed = _after(reconciling, result_sealed(reconciling.ref))
+        staged = _after(sealed, result_stored(sealed.ref))
+        for record, reason in (
+            (reconciling, HoldReason.WORKER_UNREACHABLE),
+            (_after(reconciling, STILL_RUNNING), HoldReason.TERMINATION_UNPROVEN),
+            (_after(reconciling, exited), HoldReason.RESULT_UNAVAILABLE),
+            (_after(reconciling, rebooted), HoldReason.RESULT_UNAVAILABLE),
+            (sealed, HoldReason.RESULT_UNAVAILABLE),
+            (staged, HoldReason.EFFECT_UNKNOWN),
+            (_after(staged, APPLIED), HoldReason.PUBLICATION_STALLED),
+        ):
+            assert _decide(record, secs=_to_the_deadline(record) - 0.1).step is not Step.HOLD
+            decision = _decide(record, secs=_to_the_deadline(record))
+            assert (decision.step, decision.hold_reason) == (Step.HOLD, reason)
+
+    def test_at_once_when_it_cannot_speak_the_attempts_protocol(self) -> None:
+        old = ProtocolIdentity(version=1, fingerprint='7' * 64)
+        reconciling = _after(record_in(S.RUNNING), LOST)
+        sealed = _after(reconciling, result_sealed(reconciling.ref))
+        for record in (reconciling, sealed):
+            decision = _decide(record, protocols=(old,))
+            assert (decision.step, decision.hold_reason) == (Step.HOLD, HoldReason.PROTOCOL_UNSUPPORTED)
+            assert protocol_identity().fingerprint[:12] in decision.detail
+        stored = _after(sealed, result_stored(sealed.ref))
+        assert _decide(stored, protocols=(old,)).step is Step.PUBLISH
+
+
+class TestAHold:
+    def test_is_escalated_once_recoverys_time_is_up(self) -> None:
+        held = record_in(S.HELD)
+        assert _decide(held, secs=_to_the_deadline(held) - 0.1).step is Step.PROBE
+        overdue = _decide(held, secs=_to_the_deadline(held))
+        assert overdue.step is Step.ESCALATE
+        assert UNREACHABLE.next_action in overdue.detail
+        escalated = _decide(_after(held, ESCALATED), secs=1_000_000)
+        assert (escalated.step, escalated.due_at) == (Step.AWAIT_OPERATOR, None)
+        assert 'esc-15638-1' in escalated.detail
+
+    def test_is_escalated_at_once_when_trying_again_cannot_help(self) -> None:
+        assert _decide(_after(record_in(S.PUBLISHING), CONFLICT)).step is Step.ESCALATE
+        assert _decide(record_in(S.HELD), protocols=()).step is Step.ESCALATE
+
+    def test_goes_back_to_recovery_when_an_operator_orders_a_retry(self) -> None:
+        retried = _after(_after(record_in(S.HELD), ESCALATED), RETRY, by=Owner.OPERATOR)
+        assert _decide(retried).step is Step.PROBE
+
+    def test_a_retried_conflict_is_published_again(self) -> None:
+        conflicted = _after(record_in(S.PUBLISHING), CONFLICT, ESCALATED)
+        assert _decide(_after(conflicted, RETRY, by=Owner.OPERATOR)).step is Step.PUBLISH
+
+
+class TestCleaningUpTheWorker:
+    @pytest.mark.parametrize('state', [S.SETTLED, S.RELEASED])
+    def test_what_is_no_longer_needed_there_is_reaped(self, state: AttemptState) -> None:
+        ended = record_in(state)
+        assert _decide(ended).step is Step.REAP
+        assert _decide(_after(ended, RemoteCopyReaped())).step is Step.NOTHING
+
+    def test_what_was_never_stored_is_kept(self) -> None:
+        decision = _decide(record_in(S.ABANDONED))
+        assert decision.step is Step.NOTHING
+        assert 'only copy' in decision.detail
+
+    def test_an_abandoned_attempt_whose_result_is_stored_can_be_reaped(self) -> None:
+        conflicted = _after(record_in(S.PUBLISHING), CONFLICT, ESCALATED)
+        abandoned = _after(conflicted, GIVE_UP, by=Owner.OPERATOR)
+        assert _decide(abandoned).step is Step.REAP
+
+
+def test_a_reservation_of_an_earlier_run_is_an_orphan_here() -> None:
+    record = reserved(attempt_spec(claimant='run-0/15638-ffff0000/pid=3'))
+    assert _decide(record, live_claimants=_LIVE).step is Step.RELEASE
