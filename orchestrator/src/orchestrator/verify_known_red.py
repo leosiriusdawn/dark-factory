@@ -12,6 +12,7 @@ from enum import StrEnum
 from typing import Any
 
 from orchestrator import verify
+from orchestrator.junit_ids import junit_spelling
 from orchestrator.known_red_wire import CoveredCheck, WireCover, covered_checks_field
 from orchestrator.verify_evidence import (
     GLOBAL_MODULE,
@@ -91,7 +92,7 @@ def subtraction_refusal(result: verify.VerifyResult) -> SubtractionRefusal | Non
 
 def spellings(check: CoveredCheck) -> frozenset[str]:
     """Every id a result may name *check* by: its printed ids, and their junit spellings, module- and repo-rooted."""
-    return check.node_ids | {verify.junit_spelling(node_id) for node_id in check.node_ids}
+    return check.node_ids | {junit_spelling(node_id) for node_id in check.node_ids}
 
 
 def _matches(check: CoveredCheck, module_prefix: str, test_id: str) -> bool:

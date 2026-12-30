@@ -27,6 +27,7 @@ from _verify_artifact_fixtures import registry_config
 
 from orchestrator import verify, verify_fallback_floor
 from orchestrator.config import ModuleConfig, OrchestratorConfig
+from orchestrator.junit_ids import junit_spelling
 from orchestrator.known_red_wire import CoveredCheck, WireCover
 from orchestrator.main_probe_answer import MainProbeAnswer, MainProbeVerdict
 from orchestrator.main_probe_record import (
@@ -808,7 +809,7 @@ class TestARedThatPassedOverKnownReds:
 
     def test_the_baseline_shadow_ignores_a_passed_over_id(self, config, harness):
         harness.scoped_result = PASSED
-        verify.seed_main_baseline(MAIN_SHA, {verify.junit_spelling(V_ID)})
+        verify.seed_main_baseline(MAIN_SHA, {junit_spelling(V_ID)})
 
         record = _probed(config, harness, _passed_over_t())
 
