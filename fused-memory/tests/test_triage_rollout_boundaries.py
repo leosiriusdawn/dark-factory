@@ -307,7 +307,7 @@ STUDY_ENDS = (324, 665, 924)
 
 
 def caveat(number: int) -> str:
-    return f'"caveat {number}: never rotate the signing key twice"'
+    return f'"warning {number}: never rotate the signing key twice"'
 
 
 def caveated_note(ends: Sequence[int] = STUDY_ENDS) -> str:

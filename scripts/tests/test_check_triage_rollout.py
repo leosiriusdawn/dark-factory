@@ -14,6 +14,8 @@ from xml.etree import ElementTree
 
 import pytest
 
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]
+
 SCRIPT = Path(__file__).resolve().parents[1] / 'check-triage-rollout.py'
 
 
@@ -92,6 +94,17 @@ def judged(capsys: pytest.CaptureFixture[str]) -> Callable[..., tuple[int, dict[
         return code, json.loads(capsys.readouterr().out.splitlines()[-1])
 
     return run
+
+
+def test_every_matrix_file_is_run_by_a_leg() -> None:
+    """A suite that records matrix rows but is in no leg would leave its rows unproven by the gate."""
+    found = subprocess.run(
+        ['git', 'grep', '--untracked', '-l', '-e', SCRIPT.name, '-e', 'evidences_fixture', '--',
+         'fused-memory/tests/*test_*.py', 'orchestrator/tests/*test_*.py'],
+        cwd=gate.REPO_ROOT, capture_output=True, text=True, check=True,
+    ).stdout.split()
+    in_a_leg = {str((leg.directory / path).relative_to(gate.REPO_ROOT)) for leg in gate.LEGS for path in leg.paths}
+    assert in_a_leg == set(found)
 
 
 def replaced(name: str, **changes: Any) -> tuple[FakeCase, ...]:
