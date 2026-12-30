@@ -433,48 +433,64 @@ def _install_fixed_epoch(bin_dir, epoch):
     shim.chmod(0o755)
 
 
-def _install_spawn_latency(bin_dir, secs, *, until_first_poll_in=None):
-    """Shadow `python3` with a shim that sleeps *secs*, logs the start, then
-    execs the real one. With *secs* 0 it only logs: the count
-    `_own_time_charging_each_start` charges for.
+def _shadow_python3(bin_dir, before_start):
+    """Shadow `python3` with a shim that runs the shell command *before_start*,
+    then execs the real interpreter.
 
-    bin_dir is first on the script's PATH, so this delays every interpreter
+    bin_dir is first on the script's PATH, so this reaches every interpreter
     start the sweep makes: the fake systemctl (`#!/usr/bin/env python3`) and
     `python3 drain_check.py` alike. It delegates rather than replaces, so
-    drain_check.py still runs for real. The real interpreter and the real
-    `sleep` are resolved here, before bin_dir is ever on PATH, so the shim
-    cannot find itself, nor a virtual-clock `sleep` installed beside it.
+    drain_check.py still runs for real. The real interpreter is resolved here,
+    before bin_dir is ever on PATH, so the shim cannot find itself.
+
+    The fleet_coordination lease CLI (`python3 -m shared.fleet_coordination`)
+    skips *before_start*. The sweep makes five such starts before its first
+    systemctl call, and none of them is progress the stall probe can see, so
+    slowing or charging them would report a correct sweep as stalled before it
+    began.
+    """
+    real = shutil.which("python3")
+    if real is None:
+        pytest.fail("no python3 on PATH for the python3 shim to delegate to")
+    shim = bin_dir / "python3"
+    shim.write_text(
+        '#!/bin/sh\n'
+        f'[ "$1 $2" = "-m shared.fleet_coordination" ] || {{ {before_start}; }}\n'
+        f'exec {shlex.quote(real)} "$@"\n'
+    )
+    shim.chmod(0o755)
+
+
+def _install_start_log(bin_dir):
+    """Log every python3 start the sweep makes, for `_logged_starts` to count.
+    Concurrent gates overlap their starts, so wall time alone cannot count
+    them."""
+    _shadow_python3(bin_dir, _log_one_start(bin_dir))
+
+
+def _install_spawn_latency(bin_dir, secs, *, until_first_poll_in=None):
+    """Make every python3 start the sweep makes really take *secs* longer, and
+    log each start so delayed.
 
     Given *until_first_poll_in*, a gate's poll ledger, only the starts made
     while that ledger is still empty are delayed and logged: those before the
     first poll.
 
-    The fleet_coordination lease CLI (`python3 -m shared.fleet_coordination`)
-    is never delayed nor logged. The sweep makes five such starts before its
-    first systemctl call, and none of them is progress the stall probe can see,
-    so starving them would report a correct sweep as stalled before it began.
-
-    Each logged start appends one line to `_start_log(bin_dir)`: concurrent
-    gates overlap their starts, so wall time alone cannot count them.
+    The real `sleep` is resolved here, before bin_dir is ever on PATH, so the
+    delay never goes to a virtual-clock `sleep` installed beside the shim.
     """
-    real = shutil.which("python3")
-    if real is None:
-        pytest.fail("no python3 on PATH to delegate the spawn-latency shim to")
     real_sleep = shutil.which("sleep")
     if real_sleep is None:
         pytest.fail("no sleep on PATH for the spawn-latency shim to delay with")
-    start_log = shlex.quote(str(_start_log(bin_dir)))
-    delay = f"{shlex.quote(real_sleep)} {secs} && echo >> {start_log}"
+    delay = f"{shlex.quote(real_sleep)} {secs} && {_log_one_start(bin_dir)}"
     if until_first_poll_in is not None:
         # Grouped: `[ -s t ] || sleep && echo` would still log an undelayed start.
         delay = f"[ -s {shlex.quote(str(until_first_poll_in))} ] || {{ {delay}; }}"
-    shim = bin_dir / "python3"
-    shim.write_text(
-        '#!/bin/sh\n'
-        f'[ "$1 $2" = "-m shared.fleet_coordination" ] || {{ {delay}; }}\n'
-        f'exec {shlex.quote(real)} "$@"\n'
-    )
-    shim.chmod(0o755)
+    _shadow_python3(bin_dir, delay)
+
+
+def _log_one_start(bin_dir):
+    return f"echo >> {shlex.quote(str(_start_log(bin_dir)))}"
 
 
 def _start_log(bin_dir):
@@ -524,7 +540,7 @@ def _run_four_interpreter_starts(tmp_path, *, progress, then=""):
     would be charged to nothing."""
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
-    _install_spawn_latency(bin_dir, 0)
+    _install_start_log(bin_dir)
     armed = tmp_path / "armed"
     reads = itertools.count(1)
 
@@ -697,7 +713,7 @@ def _run_starved_sweep(
     *start_latency_secs* longer: a sweep that keeps making progress must
     complete however slow its interpreter starts are. The latency is charged to
     the stall clock rather than slept, so it costs the test nothing."""
-    _install_spawn_latency(bin_dir, 0)
+    _install_start_log(bin_dir)
     result = _run_sweep_while_progressing(
         bin_dir, state_path, fleet_dir, trace_path, *extra_args, env=env,
         stall_timeout=stall_timeout,
@@ -1466,7 +1482,7 @@ _DRAIN_CHECK_STUB_MARKER = "drain_check.py stubbed by the test's python3 shim"
 def _install_drain_check_stub(bin_dir, *, stdout, exit_code):
     """Shadow `python3` so `drain_check.py` prints *stdout* and exits *exit_code*.
 
-    Modelled on `_install_spawn_latency`: the real interpreter is resolved
+    Modelled on `_shadow_python3`: the real interpreter is resolved
     here, before bin_dir is ever on PATH, and every start that is not
     drain_check.py is exec'd into it unchanged, so the fake systemctl's
     `#!/usr/bin/env python3` shebang and `python3 -m shared.fleet_coordination`
