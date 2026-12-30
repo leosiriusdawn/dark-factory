@@ -51,9 +51,13 @@ from orchestrator.agents.write_set import compute_write_set
 from orchestrator.artifacts import TaskArtifacts
 from orchestrator.config import GitConfig, OrchestratorConfig
 from orchestrator.git_ops import GitOps
-from orchestrator.mcp_lifecycle import ESCALATION_IDENTITY_ENV, McpLifecycle
+from orchestrator.mcp_lifecycle import (
+    ESCALATION_IDENTITY_ENV,
+    McpLifecycle,
+    compose_invocation_mcp_config,
+)
 from orchestrator.scheduler import TaskAssignment
-from orchestrator.workflow import TaskWorkflow, compose_invocation_mcp_config
+from orchestrator.workflow import TaskWorkflow
 
 pytestmark = pytest.mark.medium
 

@@ -37,7 +37,7 @@ from orchestrator.agents.write_set import (
 from orchestrator.artifacts import TaskArtifacts, meta_root_for_worktree
 from orchestrator.config import OrchestratorConfig
 from orchestrator.mcp.plan_tools import deliver_markup_outbox
-from orchestrator.workflow import _inject_plan_tools_mcp
+from orchestrator.mcp_lifecycle import _inject_plan_tools_mcp
 
 from .cell_sandbox import CellSandbox, bind_cell_sandbox_backend
 from .configs import EvalConfig

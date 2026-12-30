@@ -26,7 +26,7 @@ from orchestrator.agents.roles import (
 from orchestrator.artifacts import TaskArtifacts
 from orchestrator.mcp import plan_tools
 from orchestrator.mcp.markup_sink import MarkupChannels
-from orchestrator.workflow import compose_invocation_mcp_config
+from orchestrator.mcp_lifecycle import compose_invocation_mcp_config
 
 _RIDER_TOOLS = frozenset({'accept_rider', 'decline_rider'})
 _DECLARATION_TOOLS = frozenset({'declare_not_reproducible', 'declare_withdrawn', 'retire_defect_test'})

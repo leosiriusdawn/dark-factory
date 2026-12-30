@@ -30,12 +30,12 @@ from orchestrator.evals.snapshots import eval_worktree_root
 from orchestrator.evals.steward_shadow import steward_shadow_isolation
 from orchestrator.fm_retry import is_fm_null_sentinel
 from orchestrator.mcp.escalation_recorder import is_recorder_entry
-from orchestrator.session_mcp_registration import PER_INVOCATION_MCP_SERVERS
-from orchestrator.workflow import (
+from orchestrator.mcp_lifecycle import (
     McpConfigSource,
     compose_invocation_mcp_config,
     escalation_mcp_url,
 )
+from orchestrator.session_mcp_registration import PER_INVOCATION_MCP_SERVERS
 
 logger = logging.getLogger(__name__)
 
