@@ -26,8 +26,14 @@ from shared.delivered_check_polarity import CheckOutcome, evaluate_path_at_tree
 from shared.testing_ceiling_anchors import WHOLE_TREE_SCAN_TEST_TIMEOUT
 from shared.testing_xdist_groups import single_xdist_group
 
+# One loadgroup worker builds the `sidecar_rows` module fixture once.
 _SIDECAR_ROWS_GROUP_NAME = "repaired_delivered_check_sidecar_rows"
-pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT), pytest.mark.medium]
+pytestmark = [
+    pytest.mark.xdist_group(_SIDECAR_ROWS_GROUP_NAME),
+    pytest.mark.whole_tree_guard,
+    pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT),
+    pytest.mark.medium,
+]
 
 # Task 9538: task 8461's path gate, pinned below and behind the fixture-tree tests.
 _QUALITY_BOUNDARY = (

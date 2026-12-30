@@ -20,8 +20,9 @@ from legibility import coder, disposition, verdict
 from legibility_task_store_fake import FakeTaskStore
 from shared.testing_xdist_groups import single_xdist_group
 
+# One loadgroup worker builds the `_loaded_live_codebook` module fixture once.
 _LIVE_CODEBOOK_GROUP_NAME = "live_codebook"
-pytestmark = [pytest.mark.whole_tree_guard]
+pytestmark = [pytest.mark.xdist_group(_LIVE_CODEBOOK_GROUP_NAME), pytest.mark.whole_tree_guard]
 
 # scripts/tests/test_live_codebook.py -> scripts/tests/ -> scripts/ -> repo root
 _REPO_ROOT = Path(__file__).resolve().parent.parent.parent

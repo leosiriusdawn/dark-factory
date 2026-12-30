@@ -18,8 +18,14 @@ from shared.capability_manifest import load_capability_manifest
 from shared.testing_ceiling_anchors import WHOLE_TREE_SCAN_TEST_TIMEOUT
 from shared.testing_xdist_groups import single_xdist_group
 
+# One loadgroup worker builds the `live_manifest_rows` module fixture once.
 _LIVE_MANIFEST_ROWS_GROUP_NAME = "foreign_producer_live_manifest_rows"
-pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT), pytest.mark.medium]
+pytestmark = [
+    pytest.mark.xdist_group(_LIVE_MANIFEST_ROWS_GROUP_NAME),
+    pytest.mark.whole_tree_guard,
+    pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT),
+    pytest.mark.medium,
+]
 
 # ---------------------------------------------------------------------------
 # The tracked manifest blocks whose PRODUCER lives in another project's
