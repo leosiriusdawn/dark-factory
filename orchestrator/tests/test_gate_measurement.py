@@ -150,7 +150,7 @@ def _reporter(
 
 
 def _failed(probe: ProbeId = ProbeId.drop_guard_merge_base) -> Unmeasurable:
-    return Unmeasurable(probe, 'git merge-base failed', 1, 'fatal: bad object')
+    return Unmeasurable(probe, 'merge-base failed', 1, 'fatal: bad object')
 
 
 def _rows(store: EventStore) -> list[dict[str, Any]]:
@@ -184,7 +184,7 @@ def test_an_unmeasured_result_returns_its_disposition_and_writes_one_row(
     assert row['data'] == {
         'gate': 'drop_guard',
         'probe': 'drop_guard.merge_base',
-        'reason': 'git merge-base failed',
+        'reason': 'merge-base failed',
         'rc': 1,
         'stderr_tail': 'fatal: bad object',
         'disposition': 'pass',
