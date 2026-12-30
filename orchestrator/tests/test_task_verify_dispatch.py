@@ -2255,6 +2255,30 @@ class TestStaleDecisionAfterRollback:
 
 
 # ---------------------------------------------------------------------------
+# Task 15449: a retry verify reaches the local port as one (A8.8 row 10)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+class TestARetryVerifyReachesTheLocalPort:
+    async def test_retry_is_forwarded_and_a_call_without_it_hands_no_retry_keyword(self, tmp_path: Path) -> None:
+        h = _harness(tmp_path, TaskVerifyPolicy())
+
+        await h.call(retry=True)
+        await h.call()
+
+        assert h.local.calls == [h.expected_call(retry=True), h.expected_call()]
+
+    async def test_a_local_run_the_dispatcher_falls_back_to_is_a_retry_too(self, tmp_path: Path) -> None:
+        h = _harness(tmp_path, TaskVerifyPolicy(host_policy='remote_all'), remotes=())
+
+        await h.call(retry=True)
+
+        assert h.local.calls == [h.expected_call(retry=True)]
+        assert h.local.reasons == ['no_host']
+
+
+# ---------------------------------------------------------------------------
 # Task 8261: a granted remote turn reports what its priority pick read
 # ---------------------------------------------------------------------------
 

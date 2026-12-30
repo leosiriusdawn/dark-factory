@@ -155,7 +155,8 @@ def decide(
     unit_class: TestUnitClass, test_unit: str, session: Session, candidates: Sequence[CitedRun],
     why_not: Callable[[CitedRun], NotHeld | None],
 ) -> Decided:
-    """*test_unit*'s decision. It runs, in this order, in a retry session, when it or its program
+    """*test_unit*'s decision. It runs, in this order, when the session does not list its class, in a
+    retry session, when it or its program
     is pinned, when the flake debt is unreadable, when it is in debt, with no recording, and when no
     recording tried holds; otherwise it replays when its class is on, and would replay in log.
     *why_not* says why a recording does not hold, None when it does."""
@@ -194,6 +195,8 @@ def undecided(unit_class: TestUnitClass, test_unit: str, session: Session) -> De
 
 def _ran_because(unit_class: TestUnitClass, test_unit: str, session: Session) -> DecisionReason | None:
     """Why the session runs *test_unit* whatever its recordings, if it does."""
+    if unit_class not in session.classes:
+        return DecisionReason.CLASS_OFF
     if session.retry:
         return DecisionReason.RETRY
     pinned_program = unit_class is TestUnitClass.RUST and rust_unit_program(test_unit) in session.pinned_programs

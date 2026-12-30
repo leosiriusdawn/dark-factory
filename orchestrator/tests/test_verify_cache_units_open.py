@@ -237,6 +237,19 @@ class TestOpen:
         assert {scene.decided(test).reason for test in _TESTS} == {DecisionReason.RETRY}
 
 
+class TestAPassOfAClassTheSessionDoesNotList:
+    def test_makes_no_build_recording_and_runs_every_unit(self, scene: _Scene) -> None:
+        scene.start((scene.holding(),), classes={TestUnitClass.INFRA: ClassState.ON})
+
+        answer = scene.open()
+
+        assert answer == docs.BuildAnswer((_PROGRAM,), (), ())
+        assert scene.saved().programs[0].build is None
+        assert {(scene.decided(test).decision, scene.decided(test).reason) for test in _TESTS} == {
+            (TestUnitDecision.RUN, DecisionReason.CLASS_OFF),
+        }
+
+
 _OTHER = 'fixture::others@debug'
 
 

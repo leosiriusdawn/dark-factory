@@ -3,9 +3,10 @@ pass is built, and before any of its units runs, decide every unit of it.
 
 open_pass prepares the session's conf for the policy, so open may be a session's first call. It
 reads every program's content identity, several at a time since their content is most of what a call
-reads, records each built program (build_recording.py) and the session's launch (launch.py), decides
-each unit <program>$<test> (decide.py) with its program's identity as its code, saves the pass
-document under PASSES_DIR, journals Opened naming it and the programs' absolute paths, and
+reads, records each built program (build_recording.py), unless the session does not list the pass's
+class, and the session's launch (launch.py), decides each unit <program>$<test> (decide.py) with its
+program's identity as its code, saves the pass document under PASSES_DIR, journals Opened naming it
+and the programs' absolute paths, and
 answers that every program is built: a program built although begin left it out counts as built.
 
 The project treats a begin or open that has not answered within CALL_DEADLINE_SECONDS as late, and
@@ -90,7 +91,9 @@ def open_pass(session_dir: Path, programs_path: Path, policy_path: Path, seams: 
         identities = tuple(pool.map(lambda path: _identity(asker, path), paths))
         saved = SavedPass(
             programs.unit_class,
-            recorded_launch(programs.launch, moment, process_start_now(policy, os.environ)),
+            recorded_launch(programs.launch, moment, process_start_now(
+                policy, os.environ, dispatcher_variables=session.dispatcher_variables,
+            )),
             tuple(_saved(entry, path, identity, programs.unit_class, moment, session, policy, now)
                   for entry, path, identity in zip(programs.programs, paths, identities, strict=True)),
         )
@@ -128,9 +131,10 @@ def _saved(
     entry: ProgramEntry, path: str, identity: str | None, unit_class: TestUnitClass, moment: Moment,
     session: Session, policy: Policy, now: datetime,
 ) -> SavedProgram:
-    """*entry*'s program with its build recording; one with no identity gets none."""
+    """*entry*'s program with its build recording; one with no identity, or of a class *session* does
+    not list, gets none."""
     build = None
-    if identity is not None:
+    if identity is not None and unit_class in session.classes:
         build = record_build(entry, identity, moment, session, policy, now, unit_class=unit_class)
     return SavedProgram(entry.program, path, identity, _built(entry).tests, build)
 

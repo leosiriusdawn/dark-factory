@@ -469,6 +469,15 @@ class TestUnitStore:
     async def host_records(self) -> tuple[HostRecord, ...]:
         return await self._call(_host_records)
 
+    async def backed(self, citations: Iterable[Citation]) -> frozenset[Citation]:
+        """Those of *citations* that name a live recording by both its id and its verify event (R2),
+        in one read; reads only, so a missing file or table backs none and no citation opens no store."""
+        cited = tuple(dict.fromkeys(citations))
+        if not cited:
+            return frozenset()
+        cutoff = self._clock() - RECORDING_MAX_AGE
+        return await asyncio.to_thread(self._backed, cited, cutoff)
+
     async def snapshot(self) -> SessionRecordings:
         """Every live recording and build recording, with what a decision on it cites, in one read;
         reads only, and a missing file or table has none."""
@@ -487,6 +496,11 @@ class TestUnitStore:
         if not self._db_path.exists():
             return SessionRecordings((), ())
         return read_only(self._db_path, self._busy_timeout_ms, lambda conn: _snapshot(conn, cutoff))
+
+    def _backed(self, citations: tuple[Citation, ...], cutoff: datetime) -> frozenset[Citation]:
+        if not self._db_path.exists():
+            return frozenset()
+        return read_only(self._db_path, self._busy_timeout_ms, lambda conn: _backed(conn, citations, cutoff))
 
     def _summary(self, cutoff: datetime) -> TestUnitSummary:
         if not self._db_path.exists():
@@ -645,6 +659,22 @@ def _recordings(
             recording = _test_unit_recording(row, contents)
             found.setdefault(recording.run.test_unit, []).append(recording)
     return MappingProxyType({unit: tuple(found[unit]) for unit in test_units if unit in found})
+
+
+def _backed(conn: sqlite3.Connection, citations: tuple[Citation, ...], cutoff: datetime) -> frozenset[Citation]:
+    tables = {name for (name,) in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
+    if 'test_unit_recordings' not in tables:
+        return frozenset()
+    live: set[Citation] = set()
+    for chunk in _chunks(tuple(dict.fromkeys(citation.recording_id for citation in citations))):
+        live.update(
+            Citation(recording_id, evidence_event_id) for recording_id, evidence_event_id in conn.execute(
+                f'SELECT recording_id, evidence_event_id FROM test_unit_recordings WHERE recording_id IN '
+                f'({_placeholders(chunk)}) AND julianday(ran_at) >= julianday(?)',
+                (*chunk, cutoff.isoformat()),
+            )
+        )
+    return frozenset(citation for citation in citations if citation in live)
 
 
 def _test_unit_recording(row: tuple[Any, ...], contents: _ContentsReader) -> TestUnitRecording:

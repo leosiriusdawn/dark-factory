@@ -663,3 +663,54 @@ class TestOfNoUseToBegin:
         assert _marks(db_path) == 1
         assert (await _store(db_path).recordings([unit]))[unit][0].of_no_use_to_begin
         assert [cited.of_no_use_to_begin for cited in (await _store(db_path).snapshot()).runs_of(unit)] == [True]
+
+
+class TestBacked:
+    @pytest.mark.asyncio
+    async def test_only_a_citation_of_a_live_recording_with_its_own_event_is_backed(self, store):
+        first, second = await _record(store, run(rust_unit('beam::a')), run(rust_unit('beam::b')))
+        other_event = docs.Citation(first.recording_id, first.evidence_event_id + 1)
+        no_recording = docs.Citation(second.recording_id + 100, second.evidence_event_id)
+
+        backed = await store.backed([first.citation, second.citation, other_event, no_recording])
+
+        assert backed == frozenset({first.citation, second.citation})
+
+    @pytest.mark.asyncio
+    async def test_an_evicted_recording_backs_nothing(self, store):
+        [recorded] = await _record(store, run())
+        await store.evict_test_units([recorded.run.test_unit], reason=MISSED_INPUT)
+
+        assert await store.backed([recorded.citation]) == frozenset()
+
+    @pytest.mark.asyncio
+    async def test_an_expired_recording_backs_nothing(self, db_path):
+        [recorded] = await _record(_store(db_path), run())
+
+        later = _store(db_path, NOW + RECORDING_MAX_AGE + timedelta(seconds=1))
+
+        assert await later.backed([recorded.citation]) == frozenset()
+        assert await _store(db_path, NOW + RECORDING_MAX_AGE).backed([recorded.citation]) == {recorded.citation}
+
+    @pytest.mark.asyncio
+    async def test_a_missing_file_backs_nothing_and_is_not_created(self, store, db_path):
+        assert await store.backed([docs.Citation(1, 7)]) == frozenset()
+        assert not db_path.exists()
+
+    @pytest.mark.asyncio
+    async def test_a_registry_without_the_tables_backs_nothing(self, db_path):
+        await registry.Registry(db_path).policy_state()
+
+        assert await _store(db_path).backed([docs.Citation(1, 7)]) == frozenset()
+
+    @pytest.mark.asyncio
+    async def test_no_citation_is_answered_without_opening_the_store(self, store, db_path):
+        assert await store.backed([]) == frozenset()
+        assert not db_path.exists()
+
+    @pytest.mark.asyncio
+    async def test_citations_past_one_querys_names_are_answered_in_one_call(self, store):
+        recorded = await _record(store, *(run(rust_unit(f'case_{index}')) for index in range(_PAST_ONE_QUERYS_NAMES)))
+        citations = [recording.citation for recording in recorded]
+
+        assert await store.backed([*citations, docs.Citation(10_000, 7)]) == frozenset(citations)

@@ -110,6 +110,7 @@ class TestWorkflowVerifyProducerEmit:
             'cache_mode': None,
             'units': None,
             'run_key': None,
+            'test_unit': None,
         }
 
     def test_verify_checkpoint_hit_suppresses_workflow_verify_emit(self, tmp_path: Path):

@@ -3,11 +3,13 @@
 
 The client conf, <session>/client/<policy_key>, holds everything df_verify_units_client.c needs to
 run a unit without starting Python: a copy of the policy file's bytes (the client runs ``prepare``
-again when the file differs), the variables to fix and remove, the units never to trace, whether
-the session is a retry, and the strace command line rendered by df_child_trace.strace_template, or
-why there is no tracer. It also carries the checkout's root and second roots, for the collector.
-That client is the conf's one reader in C; write_client_conf is its one writer, and
-read_client_conf its reader for the collector and the tests.
+again when the file differs), the variables to fix and remove (the policy's, and the session's
+dispatcher variables), the units never to trace, the classes the session does not list (their units
+run untraced, and ask no decision), whether the session is a retry, and the strace command line
+rendered by df_child_trace.strace_template, or why there is no tracer. It also carries the
+checkout's root and second roots, for the collector. That client is the conf's one reader in C;
+write_client_conf is its one writer, and read_client_conf its reader for the collector and the
+tests.
 
 The format is tagged_fields.py's framing, so the client needs no JSON or TOML parser.
 """
@@ -28,7 +30,12 @@ from df_child_trace import NotTracing, StraceTemplate, Tracer, strace_template
 from df_child_trace_writes import UNIT_TRACE_CALLS
 
 from orchestrator.verify_cache.units import journal, tagged_fields
-from orchestrator.verify_cache.units.documents import DocumentError, load_policy, load_session
+from orchestrator.verify_cache.units.documents import (
+    DocumentError,
+    TestUnitClass,
+    load_policy,
+    load_session,
+)
 
 CONF_VERSION: Final = b'df-verify-units-conf/1\n'
 
@@ -38,9 +45,10 @@ FNV_PRIME: Final = 0x100000001B3
 _FNV_MASK: Final = (1 << 64) - 1
 #: Each tag of the conf and how many values follow it.
 _ROOT, _RETRY, _POLICY, _FIX, _REMOVE, _NEVER_TRACE = 'root', 'retry', 'policy', 'fix', 'remove', 'never_trace'
+_OFF_CLASS = 'off_class'
 _SECOND_ROOT, _STRACE_ARG, _STRACE_ENV, _NOT_TRACING = 'second_root', 'strace_arg', 'strace_env', 'not_tracing'
 _ARITY: Final = {
-    _ROOT: 1, _RETRY: 1, _POLICY: 1, _FIX: 2, _REMOVE: 1, _NEVER_TRACE: 1, _SECOND_ROOT: 1,
+    _ROOT: 1, _RETRY: 1, _POLICY: 1, _FIX: 2, _REMOVE: 1, _NEVER_TRACE: 1, _OFF_CLASS: 1, _SECOND_ROOT: 1,
     _STRACE_ARG: 1, _STRACE_ENV: 2, _NOT_TRACING: 1,
 }
 _ONCE: Final = frozenset({_ROOT, _RETRY, _POLICY})
@@ -54,13 +62,15 @@ class PolicyRefused(ValueError):
 @dataclass(frozen=True)
 class ClientConf:
     """One session's conf for one policy file: the file's bytes, the variables (name, value) to fix
-    and the names to remove, the units never to trace, whether the session is a retry, the
-    checkout's root and second roots, and strace's command line, or why there is no tracer."""
+    and the names to remove, the units never to trace, the classes the session does not list,
+    whether the session is a retry, the checkout's root and second roots, and strace's command
+    line, or why there is no tracer."""
 
     policy: bytes
     fixed: tuple[tuple[str, str], ...]
     removed: tuple[str, ...]
     never_trace: tuple[str, ...]
+    off_classes: tuple[TestUnitClass, ...]
     retry: bool
     root: str
     second_roots: tuple[str, ...]
@@ -105,8 +115,9 @@ def prepare(
         conf = ClientConf(
             policy=policy_bytes,
             fixed=tuple((row.name, row.value) for row in loaded.fix),
-            removed=tuple(row.name for row in loaded.remove),
+            removed=tuple(dict.fromkeys((*sorted(session.dispatcher_variables), *(row.name for row in loaded.remove)))),
             never_trace=tuple(row.unit for row in loaded.never_trace),
+            off_classes=tuple(member for member in TestUnitClass if member not in session.classes),
             retry=session.retry,
             root=str(top_level(Path(policy).parent)),
             second_roots=loaded.second_roots,
@@ -151,6 +162,7 @@ def write_client_conf(target: Path, conf: ClientConf) -> None:
         *((_FIX, [name.encode(), value.encode()]) for name, value in conf.fixed),
         *((_REMOVE, [name.encode()]) for name in conf.removed),
         *((_NEVER_TRACE, [unit.encode()]) for unit in conf.never_trace),
+        *((_OFF_CLASS, [member.value.encode()]) for member in conf.off_classes),
         *((_SECOND_ROOT, [os.fsencode(root)]) for root in conf.second_roots),
     ]
     if isinstance(conf.tracer, NotTracing):
@@ -167,7 +179,7 @@ def read_client_conf(path: Path) -> ClientConf:
     """The conf at *path*; tagged_fields.FieldsError when it is not one whole conf."""
     once: dict[str, bytes] = {}
     fixed: list[tuple[str, str]] = []
-    lists: dict[str, list[bytes]] = {_REMOVE: [], _NEVER_TRACE: [], _SECOND_ROOT: [], _STRACE_ARG: []}
+    lists: dict[str, list[bytes]] = {_REMOVE: [], _NEVER_TRACE: [], _OFF_CLASS: [], _SECOND_ROOT: [], _STRACE_ARG: []}
     strace_env: list[tuple[str, str]] = []
     not_tracing: str | None = None
     for tag, values in tagged_fields.decode(path.read_bytes(), CONF_VERSION, _ARITY, str(path)):
@@ -195,11 +207,19 @@ def read_client_conf(path: Path) -> ClientConf:
         fixed=tuple(fixed),
         removed=tuple(name.decode() for name in lists[_REMOVE]),
         never_trace=tuple(unit.decode() for unit in lists[_NEVER_TRACE]),
+        off_classes=tuple(_off_class(name, path) for name in lists[_OFF_CLASS]),
         retry=_FLAGS[once[_RETRY]],
         root=os.fsdecode(once[_ROOT]),
         second_roots=tuple(os.fsdecode(root) for root in lists[_SECOND_ROOT]),
         tracer=NotTracing(not_tracing) if not_tracing is not None else StraceTemplate(strace_argv, tuple(strace_env)),
     )
+
+
+def _off_class(name: bytes, path: Path) -> TestUnitClass:
+    try:
+        return TestUnitClass(name.decode())
+    except ValueError as exc:
+        raise tagged_fields.FieldsError(f'{path} names {name!r} off, which is no class') from exc
 
 
 @contextmanager

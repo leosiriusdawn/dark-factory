@@ -821,6 +821,20 @@ kept ones, under the same cap. All three are null when no leg of the verdict
 reached the store: an infrastructure red, a non-pytest leg, or a verdict with
 no `run_key`.
 
+The row also carries `test_unit`, the field `workflow_verify` carries: how the
+verify's test-unit sessions ended and what they counted
+(`verify_cache/units/verify_record.py::TestUnitsRecord.event_fields`). Each
+session names its `ending`, a `reason` when it is `off` or `unreported`, and in
+`faults` what went wrong with the cache in it. An `unused` session with faults
+is one the cache failed for, such as by a policy file it refuses; one without
+is a project that never called the cache. A session is `superseded` when the
+verdict rests on another attempt of its leg, as after a timeout retry; a gap in
+such a session does not make a pass run again. The field is
+null for a verdict with no session record, a remote one included, and absent
+from rows written before the field. The verdict's complete test-unit reports
+are admitted to the store citing this row, since an implement-phase red writes
+no `workflow_verify` row.
+
 `task_verify_green_after_red` (`GreenAfterRed.event_data`) carries
 `green_event_id` (the green `workflow_verify` row), `red_event_id`, `red_sha`,
 `green_sha` and `changed_files`. It names the task's newest `task_verify_red`
@@ -8511,6 +8525,15 @@ per verify role. Each is its own green-tier reload leaf, so
 | `verify_cache.merge_mode` | `off` \| `log` \| `on` | `off` |
 | `verify_cache.remote_task_mode`, `verify_cache.remote_merge_mode` | `off` \| `log` \| `on` | `off` (arrive with task 9123, γ2) |
 | `verify_cache.remote_candidates_per_unit` | int cap on shipped candidates per unit | arrives with task 9123 |
+| `verify_cache.units_rust`, `verify_cache.units_infra`, `verify_cache.units_gui` | `off` \| `auto` | `off` |
+| `verify_cache.units_spot_check_share` | share from 0 to 1 | `0.02` |
+| `verify_cache.units_offline_recording` | list of `rust`, `infra`, `gui` | `[]` |
+
+The `units_*` keys belong to the test-unit cache
+([`plans/verify-result-cache-prd-a8-recorded-runs.md`](plans/verify-result-cache-prd-a8-recorded-runs.md)),
+one switch per class of test unit: `auto` lets the registry's class state decide
+how far that class acts, whatever the role modes say, and `off` forbids it. The
+last two keys do nothing until later A8 leaves act on them. The role modes mean:
 
 - `off`: no decision, no recording.
 - `log`: every unit still runs and its green is recorded; a unit whose key
@@ -8561,7 +8584,9 @@ and `units` are all null on a verify with no verdict
 (`orchestrator/src/orchestrator/verify_evidence.py::verify_event_fields`);
 `plan_hash` is also null when no plan ran, and `units` when the result recorded
 none (an older remote's). The pre-merge re-verify emits its own
-`workflow_verify` row, distinguished by its site.
+`workflow_verify` row, distinguished by its site. Both events also carry
+`test_unit`, what the test-unit cache did in the verify; its fields are under
+"Red task verifies and the green that follows".
 
 | Unit outcome | Meaning |
 |---|---|

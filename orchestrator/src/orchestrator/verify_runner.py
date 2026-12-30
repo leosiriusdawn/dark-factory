@@ -156,6 +156,7 @@ from orchestrator.verify_cache.remote_view import (
 )
 from orchestrator.verify_cache.replay import CacheAccess
 from orchestrator.verify_cache.runner_report import with_cache_report
+from orchestrator.verify_cache.units.dispatch import TestUnitsAccess
 from orchestrator.verify_cancel import (
     HEARTBEAT_INTERVAL_SECS,
     SSH_SERVER_ALIVE_COUNT_MAX,
@@ -461,6 +462,10 @@ class MergeVerifySpec:
     known_red           : the known-red cover a runner passes a red over (task 12439;
                           known_red_wire.py, PRD §6.7); set only by
                           merge_lane/post_merge_verify.py. None leaves the key out.
+    retry               : this verify re-runs the tree of a red attempt (task 15449,
+                          A8.8 row 10), so no test unit of it is replayed or
+                          recorded; set only by post_merge_verify.py::_redispatch.
+                          False leaves the key out.
 
     Note
     ----
@@ -501,11 +506,13 @@ class MergeVerifySpec:
     test_selection: WireSelection | None = None
     narrow_gate: NarrowGateWire | None = None
     known_red: WireCover | None = None
+    retry: bool = False
 
     def to_dict(self) -> dict:
         selection = {} if self.test_selection is None else {'test_selection': self.test_selection.to_dict()}
         narrow = {} if self.narrow_gate is None else {'narrow_gate': self.narrow_gate.to_dict()}
         cover = {} if self.known_red is None else {'known_red': self.known_red.to_dict()}
+        retry = {'retry': True} if self.retry else {}
         return {
             "verify_commands": [vc.to_dict() for vc in self.verify_commands],
             "unscoped_typecheck": self.unscoped_typecheck.to_dict(),
@@ -531,6 +538,7 @@ class MergeVerifySpec:
             **selection,
             **narrow,
             **cover,
+            **retry,
         }
 
     @classmethod
@@ -566,6 +574,7 @@ class MergeVerifySpec:
             test_selection=WireSelection.from_dict(_selection) if _selection is not None else None,
             narrow_gate=NarrowGateWire.from_dict(_narrow) if _narrow is not None else None,
             known_red=WireCover.from_dict(_cover) if _cover is not None else None,
+            retry=d.get('retry', False),
         )
 
 
@@ -1165,9 +1174,10 @@ class LocalRunner:
         ``typecheck_gate_passed_tree`` (task 10998). The scoped result is stamped
         with this machine (``ran_on_host``, task 10240) before the flake hook reads it.
 
-        NOTE: ``spec`` is accepted for VerifyRunner protocol conformance.
-        LocalRunner drives execution from its injected callables + live config,
-        not from the spec (by design).  RemoteRunner (defined below in this
+        NOTE: LocalRunner drives execution from its injected callables + live
+        config, not from the spec (by design). The one per-dispatch fact it reads
+        off the spec is ``retry``, handed to ``run_scoped`` only when set, since a
+        pool calls a runner with nothing else per dispatch.  RemoteRunner (defined below in this
         module) is now the spec consumer for off-host dispatch — it serialises
         the spec via ``spec_to_json(spec)`` and ships it as the ``--spec``
         argument to ``orchestrator verify-merge`` over ssh.
@@ -1179,6 +1189,8 @@ class LocalRunner:
             options_when_set['dispatch_reason'] = self._dispatch_reason
         if self._archive_subdir is not None:
             options_when_set['archive_subdir'] = self._archive_subdir
+        if spec.retry:
+            options_when_set['retry'] = True
         scoped = await self._run_scoped(
             self._merge_wt,
             self._config,
@@ -1203,6 +1215,15 @@ class LocalRunner:
         # Task 10240: `_run_scoped` ran in this process, so this machine ran it.  The
         # merge gate's discriminator refuses a re-run on any other host.
         scoped = verify.on_this_host(scoped)
+        if not scoped.passed and scoped.test_units is not None:
+            # Task 15449: neither conversion below may make a pass R1 would have refused.
+            no_verdict = scoped.test_units.refuses_later_pass()
+            if no_verdict is not None:
+                logger.warning(
+                    'verify_cache.units.red_stands task=%s reason=%s: a pass could not rest on its test-unit sessions',
+                    self._task_id, no_verdict.value,
+                )
+                return scoped
         if not scoped.passed:
             # Task 12439: a red only on known reds passes over them, so it skips the flake gate.
             scoped = verify_known_red.subtract_known_red(scoped, self._known_red)
@@ -1272,6 +1293,7 @@ class LocalRunner:
                 plan=scoped.plan,
                 units=scoped.units,
                 cache_record=scoped.cache_record,
+                test_units=scoped.test_units,
                 cache_mode=scoped.cache_mode,
                 junit_reports=scoped.junit_reports,
                 run_key=scoped.run_key,
@@ -3401,6 +3423,10 @@ class VerifyRunnerPool:
     local verdict, inside RemoteRunner for a remote one, which ships a view of
     the registry under *verify_cache_modes* (A5).  A None registry keeps the
     pool outside the cache; None modes keep a remote outside it.
+
+    *test_units* admits the complete reports of a verdict's test-unit sessions
+    citing its ``merge_verify`` row, whatever the A7 registry (A8 D1); None, or a
+    verdict carrying no session record, admits nothing.
     """
 
     def __init__(
@@ -3413,6 +3439,7 @@ class VerifyRunnerPool:
         on_unavailable: RunnerUnavailableSink | None = None,
         verify_cache_registry: Registry | None = None,
         verify_cache_modes: VerifyCacheConfig | None = None,
+        test_units: TestUnitsAccess | None = None,
     ) -> None:
         if not runners:
             raise ValueError('VerifyRunnerPool requires at least one runner')
@@ -3434,6 +3461,7 @@ class VerifyRunnerPool:
         self._remote_cache = (
             None if verify_cache_modes is None else RemoteCache.of(verify_cache_registry, verify_cache_modes)
         )
+        self._test_units = test_units
 
     def report_unavailable(self, name: str, exc: RunnerUnavailable) -> None:
         """Hand runner *name*'s RunnerUnavailable to this pool's *on_unavailable* sink."""
@@ -3671,21 +3699,30 @@ class VerifyRunnerPool:
     ) -> VerifyResult:
         """Emit *result*'s row through *emit*: for a verdict in the cache, after its
         replays are consumed (I6), and before recording its greens citing that row (I8).
-        A remote verdict's replays were consumed before RemoteRunner returned it."""
+        A remote verdict's replays were consumed before RemoteRunner returned it.
+        Its test-unit reports are admitted citing that row, in or out of the cache."""
         registry = self._verify_cache_registry
         record = getattr(result, 'cache_record', None)
         if registry is None or not isinstance(record, CacheRecord):
-            emit(result)
+            await self._admit_test_units(result, emit(result))
             return result
         if runner.is_local:
             result = await _consumed_locally(registry, record, result, merge_sha)
         event_id = emit(result)
+        await self._admit_test_units(result, event_id)
         if isinstance(event_id, int):
             await record_greens(
                 registry, record, flake_suppressed=result.flake_suppression is not None,
                 evidence=VerifyEvidenceRef(event_id, self._event_store.run_id, merge_sha, result.passed),
             )
         return result
+
+    async def _admit_test_units(self, result: VerifyResult, event_id: int | None) -> None:
+        """Admit *result*'s test-unit reports citing its emitted row *event_id*; nothing without a row."""
+        units = self._test_units
+        if units is None or not isinstance(event_id, int) or result.test_units is None:
+            return
+        await units.admit(result.test_units, evidence_event_id=event_id, run_id=self._event_store.run_id)
 
 
 async def _consumed_locally(

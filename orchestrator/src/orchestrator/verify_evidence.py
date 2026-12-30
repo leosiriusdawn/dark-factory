@@ -330,6 +330,13 @@ def _execution_spec(run: Mapping[str, Any]) -> dict[str, Any]:
     return {key: value for key, value in run.items() if key not in _PROVENANCE_RUN_KEYS}
 
 
+class TestUnitsEvidence(Protocol):
+    """What a verify's test-unit sessions add up to, as its event's ``test_unit`` field
+    (the record in verify_cache/units/verify_record.py)."""
+
+    def event_fields(self) -> dict[str, Any]: ...
+
+
 class VerifyEvidence(Protocol):
     @property
     def plan(self) -> Mapping[str, Any] | None: ...
@@ -339,17 +346,25 @@ class VerifyEvidence(Protocol):
     def units(self) -> tuple[VerifyUnit, ...] | None: ...
     @property
     def run_key(self) -> str | None: ...
+    @property
+    def test_units(self) -> TestUnitsEvidence | None: ...
+
+
+def test_unit_field(record: TestUnitsEvidence | None) -> dict[str, Any] | None:
+    """A verify event's ``test_unit`` field; None for a verdict whose sessions were not recorded (a remote one)."""
+    return None if record is None else record.event_fields()
 
 
 def verify_event_fields(result: VerifyEvidence | None) -> dict[str, Any]:
     """The always-present slice of a verify event that *result* attests; all None without a verdict."""
     if result is None:
-        return {'plan_hash': None, 'cache_mode': None, 'units': None, 'run_key': None}
+        return {'plan_hash': None, 'cache_mode': None, 'units': None, 'run_key': None, 'test_unit': None}
     return {
         'plan_hash': plan_hash(result.plan),
         'cache_mode': str(result.cache_mode),
         'units': None if result.units is None else [unit.to_dict() for unit in result.units],
         'run_key': result.run_key,
+        'test_unit': test_unit_field(result.test_units),
     }
 
 

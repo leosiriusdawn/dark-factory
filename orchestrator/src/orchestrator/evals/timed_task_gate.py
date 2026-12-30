@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING, Literal
 from shared.wait_ledger import SpanKind, TimeLedger
 
 from orchestrator.config import ModuleConfig, OrchestratorConfig
-from orchestrator.task_verify_dispatch import TaskVerifyPort
+from orchestrator.task_verify_dispatch import RetryKeyword, TaskVerifyPort
 from orchestrator.verify import VerifyResult
 
 if TYPE_CHECKING:
@@ -38,10 +38,12 @@ class TimedTaskGate:
         force_workspace: bool = False,
         role: Literal['task'] = 'task',
         event_store: EventStore | None = None,
+        retry: bool = False,
     ) -> VerifyResult:
+        retried: RetryKeyword = {'retry': True} if retry else {}
         with self.ledger.span(SpanKind.VERIFY):
             return await self.gate(
                 worktree, config, module_configs, task_files,
                 attempt_id=attempt_id, task_id=task_id, archive_root=archive_root,
-                force_workspace=force_workspace, role=role, event_store=event_store,
+                force_workspace=force_workspace, role=role, event_store=event_store, **retried,
             )

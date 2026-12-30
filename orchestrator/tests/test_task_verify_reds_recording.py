@@ -62,6 +62,7 @@ class Verdict:
     category: str = 'test_failure'
     duration_secs: float = 1.5
     run_key: str | None = None
+    test_units: None = None
 
 
 class _UnreadableVerifyHistory(EventStore):

@@ -26,7 +26,7 @@ from types import MappingProxyType
 from typing import Any, Final, TypeVar, cast
 
 from orchestrator.verify_cache.instants import require_aware
-from orchestrator.verify_cache.modes import VERIFY_ROLES, VerifyRole
+from orchestrator.verify_cache.modes import VERIFY_ROLES, TestUnitClass, VerifyRole
 from orchestrator.verify_cache.units.fields import (
     Fields,
     distinct,
@@ -54,22 +54,16 @@ PASS_SCHEMA: Final = 'df.verify-pass/1'
 
 #: The variables that hand a command its session (A8.4); never compared, so no policy row names them.
 SESSION_VARIABLE_PREFIX: Final = 'DF_VERIFY_UNITS'
+#: Those variables: the client, the session directory, the classes on.
+CLIENT_VARIABLE: Final = SESSION_VARIABLE_PREFIX
+SESSION_VARIABLE: Final = f'{SESSION_VARIABLE_PREFIX}_SESSION'
+ON_VARIABLE: Final = f'{SESSION_VARIABLE_PREFIX}_ON'
 
 _T = TypeVar('_T')
 
 
 class DocumentError(ValueError):
     """A document its loader refuses; the message names the document and the field."""
-
-
-class TestUnitClass(StrEnum):
-    """A family of test units (A8.0)."""
-
-    __test__ = False
-
-    RUST = 'rust'
-    INFRA = 'infra'
-    GUI = 'gui'
 
 
 class ClassState(StrEnum):
@@ -104,6 +98,8 @@ class DecisionReason(StrEnum):
     """Why a unit replayed (``held``) or ran."""
 
     HELD = 'held'
+    CLASS_OFF = 'class_off'
+    """Its class's switch is off, so the session does not list it: it runs, untraced and unrecorded."""
     NO_RECORDING = 'no_recording'
     NOT_HELD = 'not_held'
     COMMAND_DIFFERS = 'command_differs'
@@ -148,6 +144,8 @@ class NotRecordedReason(StrEnum):
     """Why a unit that ran made no recording (R3 and A8.4's observation table)."""
 
     FAILED = 'failed'
+    CLASS_OFF = 'class_off'
+    """Its class's switch is off: the session does not list the class."""
     LATER_ATTEMPT = 'later_attempt'
     RETRY = 'retry'
     INCOMPLETE = 'incomplete'
@@ -370,7 +368,9 @@ class SpotCheck:
 
 @dataclass(frozen=True)
 class Session:
-    """What only the dispatcher knows about one command's session (A8.4 The session)."""
+    """What only the dispatcher knows about one command's session (A8.4 The session). Its
+    dispatcher_variables are those the dispatcher sets for this command alone: run removes them from
+    every unit's start, as it removes the session's own, so no command or launch compares them."""
 
     role: VerifyRole
     retry: bool
@@ -383,6 +383,7 @@ class Session:
     canary_due: bool
     stop_at: datetime
     recordings: str
+    dispatcher_variables: frozenset[str] = frozenset()
 
     def __post_init__(self) -> None:
         if self.role not in VERIFY_ROLES:
@@ -390,9 +391,11 @@ class Session:
         require_aware('session.stop_at', self.stop_at)
         for program in self.pinned_programs:
             require_program_name(program, 'session.pinned_programs')
+        for name in self.dispatcher_variables:
+            require_variable_name('session.dispatcher_variables', name)
 
     def to_wire(self) -> dict[str, Any]:
-        return {
+        wire: dict[str, Any] = {
             'schema': SESSION_SCHEMA, 'role': self.role, 'retry': self.retry, 'warm_base': self.warm_base,
             'classes': {unit_class.value: state.value for unit_class, state in self.classes.items()},
             'pinned_units': sorted(self.pinned_units), 'pinned_programs': sorted(self.pinned_programs),
@@ -400,13 +403,16 @@ class Session:
             'spot_check': {'share': self.spot_check.share, 'seed': self.spot_check.seed},
             'canary_due': self.canary_due, 'stop_at': self.stop_at.isoformat(), 'recordings': self.recordings,
         }
+        if self.dispatcher_variables:
+            wire['dispatcher_variables'] = sorted(self.dispatcher_variables)
+        return wire
 
     @classmethod
     def from_wire(cls, raw: object, where: str = 'session') -> Session:
         fields = Fields(raw, where, (
             'schema', 'role', 'retry', 'warm_base', 'classes', 'pinned_units', 'pinned_programs',
             'flake_debt', 'spot_check', 'canary_due', 'stop_at', 'recordings',
-        ))
+        ), ('dispatcher_variables',))
         _require_schema(fields, SESSION_SCHEMA)
         role = fields.text('role')
         if role not in VERIFY_ROLES:
@@ -429,6 +435,9 @@ class Session:
             canary_due=fields.flag('canary_due'),
             stop_at=fields.instant('stop_at'),
             recordings=fields.text('recordings'),
+            dispatcher_variables=frozenset(
+                fields.texts('dispatcher_variables') if fields.has('dispatcher_variables') else (),
+            ),
         )
 
 

@@ -774,6 +774,7 @@ class TestImplementSiteWorkflowVerify:
             'cache_mode': 'off',
             'units': [unit.to_dict() for unit in passing.units or ()],
             'run_key': 'k-implement',
+            'test_unit': None,
         }]
 
 
@@ -817,6 +818,7 @@ class TestPreMergeSiteWorkflowVerify:
             'cache_mode': 'off',
             'units': [unit.to_dict() for unit in verdict.units or ()],
             'run_key': None,
+            'test_unit': None,
         }]
         wastes = [row['data'] for row in store.fetch_events_by_type(EventType.waste_detected)]
         expect_waste = not passed and not timed_out
