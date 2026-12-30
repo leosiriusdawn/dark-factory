@@ -34,8 +34,6 @@ from _scripts_loader import load_script
 from orchestrator.agents import recorded_recall
 from orchestrator.agents.briefing import BriefingAssembler
 
-pytestmark = [pytest.mark.whole_tree_guard]
-
 gate = load_script('check-triage-rollout.py', 'check_triage_rollout')
 
 OBSERVATIONS = (
