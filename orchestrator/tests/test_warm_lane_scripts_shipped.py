@@ -201,6 +201,8 @@ class TestSiblingLibsTravelledWithTheScripts:
         'lib_lane_seed.sh not found next to',
         # Both gc scripts' worktrees-dir contract lib (task 14277), same template.
         'lib_warm_lane_worktrees.sh not found next to',
+        # warm-lane-audit.sh's third sibling (task 15694), same template.
+        'lib_plan_sync.sh not found next to',
     )
 
     @pytest.mark.parametrize(
@@ -247,7 +249,7 @@ class TestSiblingLibsTravelledWithTheScripts:
 
 
 class TestAuditFailsLoudOnAMissingLibPortable:
-    """``warm-lane-audit.sh``'s two sibling guards, and the order they fire in.
+    """``warm-lane-audit.sh``'s sibling guards, and the order they fire in.
 
     A sibling lib that did not travel is a WIRING failure — exit 2, not the 1
     bash's own bare ``source`` produces under ``set -e``.  ``lib_portable.sh``
@@ -255,7 +257,7 @@ class TestAuditFailsLoudOnAMissingLibPortable:
     the single home for that rationale and for the base measurement that
     prompted it.  This class is the executable half.
 
-    The two cases below are the two DIRECTIONS of one ordering contract, kept
+    The first two cases are the two DIRECTIONS of one ordering contract, kept
     in one place so neither half can be broken without the other's reader
     noticing:
 
@@ -379,6 +381,26 @@ class TestAuditFailsLoudOnAMissingLibPortable:
             'the lib_portable.sh guard fired even though the lib is present — '
             f'its `[ ! -f ]` test is inverted or mis-pathed.\nstderr:\n{proc.stderr}'
         )
+
+    def test_a_copy_missing_only_lib_plan_sync_exits_2_naming_it(
+        self, tmp_path: Path,
+    ) -> None:
+        for name in ('warm-lane-audit.sh', 'lib_portable.sh', 'lib_lane_state.sh'):
+            shutil.copy(WARM_LANE_SCRIPT_DIR / name, tmp_path)
+
+        proc = subprocess.run(
+            [_BASH, str(tmp_path / 'warm-lane-audit.sh'), '--help'],
+            capture_output=True,
+            text=True,
+            timeout=60,
+            env=_sanitized_env(),
+        )
+
+        assert proc.returncode == TestSiblingLibsTravelledWithTheScripts.WIRING_EXIT, proc.stderr
+        assert proc.stderr.strip().splitlines() == [
+            'warm-lane-audit.sh: ERROR — scripts/lib_plan_sync.sh not found '
+            'next to warm-lane-audit.sh',
+        ]
 
 
 class TestDegenerateRefCheckFailsLoudOnAMissingLibTaskCitation:
