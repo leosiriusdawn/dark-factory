@@ -7,8 +7,12 @@ import contextlib
 import socket
 import uuid
 from collections.abc import AsyncIterator
+from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
+from _git_fixtures import RepoSeed, seed_repo
+from _scene_git import git
 from shared.backends import Backend
 from shared.billing_mode import BillingMode
 
@@ -19,7 +23,7 @@ from orchestrator.agents.codex_login import CodexAuth
 from orchestrator.agents.roles import REVIEWER_COMPREHENSIVE
 from orchestrator.session_mcp_registration import required_session_servers
 
-__all__ = ['NO_INPUTS', 'connected_streams', 'review_spec']
+__all__ = ['NO_INPUTS', 'Checkouts', 'connected_streams', 'review_spec']
 
 NO_INPUTS = InputManifest(entries=())
 
@@ -80,3 +84,26 @@ async def connected_streams(policy: TransportPolicy | None = None) -> AsyncItera
     finally:
         await controller.close()
         await worker.close()
+
+
+@dataclass(frozen=True)
+class Checkouts:
+    """The controller's repository and the clone a worker owns, with the two commits a review is about."""
+
+    controller: Path
+    worker: Path
+    base: str
+    tip: str
+
+    @classmethod
+    def seed(cls, root: Path) -> Checkouts:
+        controller = seed_repo(root / 'controller', RepoSeed(files=(('lib.py', 'x = 1\n'),), message='base'))
+        base = git(controller, 'rev-parse', 'HEAD')
+        (controller / 'lib.py').write_text('x = 2\n')
+        git(controller, 'commit', '-qam', 'the change under review')
+        worker = root / 'worker-repository'
+        git(controller, 'clone', '-q', str(controller), str(worker))
+        return cls(controller, worker, base=base, tip=git(controller, 'rev-parse', 'HEAD'))
+
+    def spec(self, **overrides: Any) -> AgentAttemptSpec:
+        return review_spec(**{'base_sha': self.base, 'tip_sha': self.tip, **overrides})
