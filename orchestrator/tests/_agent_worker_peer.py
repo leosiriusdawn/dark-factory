@@ -1,4 +1,4 @@
-"""The controller's half of a conversation with an agent worker, for the worker's tests."""
+"""What an agent worker's tests put around it: the controller's half of the conversation, and the worker's machine."""
 
 from __future__ import annotations
 
@@ -11,21 +11,35 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+import pytest
 from _git_fixtures import RepoSeed, seed_repo
 from _scene_git import git
 from shared.backends import Backend
 from shared.billing_mode import BillingMode
+from shared.testing_sandbox import fake_sandbox_probes
 
 from orchestrator.agent_execution import AgentAttemptSpec, AttemptIdentity, LaunchInputs, RemotePins
 from orchestrator.agent_frame_stream import FrameStream
-from orchestrator.agent_protocol import InputManifest, Side, TransportPolicy, protocol_identity
+from orchestrator.agent_protocol import (
+    InputKind,
+    InputManifest,
+    Side,
+    TransportPolicy,
+    protocol_identity,
+)
+from orchestrator.agent_worker_profiles import profile_for
+from orchestrator.agent_workspace import AgentWorkspace
+from orchestrator.agents import sandbox_dispatch
 from orchestrator.agents.codex_login import CodexAuth
 from orchestrator.agents.roles import REVIEWER_COMPREHENSIVE
 from orchestrator.session_mcp_registration import required_session_servers
 
-__all__ = ['NO_INPUTS', 'Checkouts', 'connected_streams', 'review_spec']
+__all__ = [
+    'NO_INPUTS', 'PLAN_TEXT', 'Checkouts', 'WorkerHost', 'connected_streams', 'review_spec', 'worker_host',
+]
 
 NO_INPUTS = InputManifest(entries=())
+PLAN_TEXT = '{"steps": []}'
 
 
 def review_spec(
@@ -107,3 +121,48 @@ class Checkouts:
 
     def spec(self, **overrides: Any) -> AgentAttemptSpec:
         return review_spec(**{'base_sha': self.base, 'tip_sha': self.tip, **overrides})
+
+
+@dataclass(frozen=True)
+class WorkerHost:
+    """A worker's machine: its repository, a spool directory per attempt, and a sandbox that is always there."""
+
+    root: Path
+    checkouts: Checkouts
+
+    def workspace(self, spec: AgentAttemptSpec, *, repository: Path | None = None) -> AgentWorkspace:
+        directory = self.root / 'attempts' / str(spec.identity.request_id)
+        directory.mkdir(parents=True, exist_ok=True)
+        return AgentWorkspace(directory, repository or self.checkouts.worker, spec, profile_for(spec))
+
+    async def created(self, **overrides: Any) -> AgentWorkspace:
+        workspace = self.workspace(self.checkouts.spec(**overrides))
+        await workspace.create(self.inputs())
+        return workspace
+
+    def inputs(self) -> dict[InputKind, Path]:
+        plan, iterations = self.root / 'plan-object', self.root / 'iterations-object'
+        plan.write_text(PLAN_TEXT)
+        iterations.write_text('')
+        return {InputKind.PLAN: plan, InputKind.ITERATIONS: iterations}
+
+    def worktrees(self) -> list[str]:
+        listed = git(self.checkouts.worker, 'worktree', 'list', '--porcelain')
+        return [line.removeprefix('worktree ') for line in listed.splitlines() if line.startswith('worktree ')]
+
+    def task_branches(self) -> list[str]:
+        return git(
+            self.checkouts.worker, 'for-each-ref', '--format=%(refname:short)', 'refs/heads/task').split()
+
+    def in_lane(self, workspace: AgentWorkspace, *args: str) -> str:
+        return git(self.checkouts.worker, '-C', str(workspace.worktree), *args)
+
+
+@pytest.fixture
+def worker_host(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> WorkerHost:
+    home = tmp_path / 'home'
+    home.mkdir()
+    monkeypatch.setenv('HOME', str(home))
+    sandbox_dispatch.set_backend('auto')
+    fake_sandbox_probes(monkeypatch, landlock_ok=True, bwrap_ok=False)
+    return WorkerHost(tmp_path, Checkouts.seed(tmp_path))

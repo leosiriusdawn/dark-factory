@@ -3,76 +3,32 @@
 from __future__ import annotations
 
 import json
+import os
 from collections.abc import Callable
-from dataclasses import dataclass
+from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
 
 import pytest
-from _agent_worker_peer import Checkouts
+from _agent_worker_peer import PLAN_TEXT, WorkerHost, worker_host
 from _git_fixtures import seed_repo
 from _scene_git import git
 from shared.testing_sandbox import fake_sandbox_probes
 
-from orchestrator.agent_execution import AgentAttemptSpec, AttemptContext
-from orchestrator.agent_protocol import InputKind, pins_of
-from orchestrator.agent_worker_profiles import profile_for
+from orchestrator.agent_execution import AttemptContext
+from orchestrator.agent_protocol import pins_of
 from orchestrator.agent_workspace import AgentWorkspace, WorkspaceRefused
 from orchestrator.agents import sandbox_dispatch
 
 pytestmark = [pytest.mark.medium, pytest.mark.asyncio]
 
 _CREDENTIAL = 'sk-ant-oat01-the-selected-credential'
-_PLAN = '{"steps": []}'
 
 
-@dataclass(frozen=True)
-class _Host:
-    """A worker's machine: its repository, a spool directory per attempt, and a sandbox that is always there."""
-
-    root: Path
-    checkouts: Checkouts
-
-    def workspace(self, spec: AgentAttemptSpec, *, repository: Path | None = None) -> AgentWorkspace:
-        directory = self.root / 'attempts' / str(spec.identity.request_id)
-        directory.mkdir(parents=True, exist_ok=True)
-        return AgentWorkspace(directory, repository or self.checkouts.worker, spec, profile_for(spec))
-
-    async def created(self, **overrides: Any) -> AgentWorkspace:
-        workspace = self.workspace(self.checkouts.spec(**overrides))
-        await workspace.create(self.inputs())
-        return workspace
-
-    def inputs(self) -> dict[InputKind, Path]:
-        plan, iterations = self.root / 'plan-object', self.root / 'iterations-object'
-        plan.write_text(_PLAN)
-        iterations.write_text('')
-        return {InputKind.PLAN: plan, InputKind.ITERATIONS: iterations}
-
-    def worktrees(self) -> list[str]:
-        listed = git(self.checkouts.worker, 'worktree', 'list', '--porcelain')
-        return [line.removeprefix('worktree ') for line in listed.splitlines() if line.startswith('worktree ')]
-
-    def task_branches(self) -> list[str]:
-        return git(
-            self.checkouts.worker, 'for-each-ref', '--format=%(refname:short)', 'refs/heads/task').split()
-
-    def in_lane(self, workspace: AgentWorkspace, *args: str) -> str:
-        return git(self.checkouts.worker, '-C', str(workspace.worktree), *args)
-
-
-@pytest.fixture
-def host(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> _Host:
-    home = tmp_path / 'home'
-    home.mkdir()
-    monkeypatch.setenv('HOME', str(home))
-    sandbox_dispatch.set_backend('auto')
-    fake_sandbox_probes(monkeypatch, landlock_ok=True, bwrap_ok=False)
-    return _Host(tmp_path, Checkouts.seed(tmp_path))
+host = worker_host
 
 
 class TestACheckoutOfItsOwn:
-    async def test_it_holds_the_dispatched_commit_and_the_tasks_files(self, host: _Host) -> None:
+    async def test_it_holds_the_dispatched_commit_and_the_tasks_files(self, host: WorkerHost) -> None:
         checkouts = host.checkouts
         before = git(checkouts.controller, 'for-each-ref'), sorted(checkouts.controller.rglob('*'))
         spec = checkouts.spec(task_id='42')
@@ -86,7 +42,7 @@ class TestACheckoutOfItsOwn:
         [branch] = host.task_branches()
         assert host.in_lane(workspace, 'symbolic-ref', '--short', 'HEAD') == branch
         lane = workspace.worktree / '.task'
-        for name, text in (('plan.json', _PLAN), ('iterations.jsonl', '')):
+        for name, text in (('plan.json', PLAN_TEXT), ('iterations.jsonl', '')):
             assert (lane / name).is_symlink()
             assert (lane / name).resolve() == workspace.artifacts.artifact_path(name).resolve()
             assert (lane / name).read_text() == text
@@ -94,7 +50,7 @@ class TestACheckoutOfItsOwn:
         assert (metadata['task_id'], metadata['base_commit']) == ('42', checkouts.base)
         assert (git(checkouts.controller, 'for-each-ref'), sorted(checkouts.controller.rglob('*'))) == before
 
-    async def test_two_attempts_of_one_task_share_nothing(self, host: _Host) -> None:
+    async def test_two_attempts_of_one_task_share_nothing(self, host: WorkerHost) -> None:
         one, other = await host.created(), await host.created()
 
         assert one.worktree != other.worktree
@@ -107,7 +63,7 @@ class TestACheckoutOfItsOwn:
         ({'tip_sha': 'c' * 40}, 'c' * 40), ({'base_sha': 'b' * 40}, 'b' * 40),
     ], ids=['tip', 'base'])
     async def test_a_commit_this_checkout_lacks_is_refused_by_name(
-        self, host: _Host, changed: dict[str, str], named: str,
+        self, host: WorkerHost, changed: dict[str, str], named: str,
     ) -> None:
         with pytest.raises(WorkspaceRefused, match=named):
             await host.created(**changed)
@@ -115,7 +71,7 @@ class TestACheckoutOfItsOwn:
         assert host.worktrees() == [str(host.checkouts.worker)]
         assert host.task_branches() == []
 
-    async def test_a_base_the_tip_does_not_descend_from_is_refused(self, host: _Host) -> None:
+    async def test_a_base_the_tip_does_not_descend_from_is_refused(self, host: WorkerHost) -> None:
         checkouts = host.checkouts
 
         with pytest.raises(WorkspaceRefused, match=f'{checkouts.tip}.*ancestor'):
@@ -123,7 +79,7 @@ class TestACheckoutOfItsOwn:
 
         assert host.worktrees() == [str(checkouts.worker)]
 
-    async def test_a_path_that_is_no_repository_is_refused_by_name(self, host: _Host) -> None:
+    async def test_a_path_that_is_no_repository_is_refused_by_name(self, host: WorkerHost) -> None:
         nowhere = host.root / 'not-a-repository'
         nowhere.mkdir()
 
@@ -131,13 +87,13 @@ class TestACheckoutOfItsOwn:
             await host.workspace(host.checkouts.spec(), repository=nowhere).create(host.inputs())
 
     @pytest.mark.parametrize('task_id', ['..', '.', '.task-meta', '../42', 'a/b', 'a b'])
-    async def test_a_task_id_that_is_not_one_plain_name_has_no_workspace(self, host: _Host, task_id: str) -> None:
+    async def test_a_task_id_that_is_not_one_plain_name_has_no_workspace(self, host: WorkerHost, task_id: str) -> None:
         with pytest.raises(WorkspaceRefused, match='task id'):
             host.workspace(host.checkouts.spec(task_id=task_id))
 
 
 class TestWhatALaunchIsGiven:
-    async def test_everything_it_may_write_or_call_is_its_own(self, host: _Host) -> None:
+    async def test_everything_it_may_write_or_call_is_its_own(self, host: WorkerHost) -> None:
         workspace = await host.created()
 
         context = await workspace.prepare_launch(_CREDENTIAL)
@@ -145,8 +101,8 @@ class TestWhatALaunchIsGiven:
         assert isinstance(context, AttemptContext)
         assert context.cwd == workspace.worktree
         assert context.oauth_token == _CREDENTIAL
-        assert context.config_dir == workspace.config_dir and workspace.config_dir.is_dir()
-        assert context.config_dir.is_relative_to(workspace.worktree)
+        assert context.config_dir == workspace.config_dir
+        assert workspace.config_dir.is_dir() and workspace.config_dir.is_relative_to(workspace.worktree)
         assert context.pytest_record_dir is not None and context.pytest_record_dir.is_dir()
         assert context.pytest_record_dir.is_relative_to(workspace.worktree)
         assert context.sandbox_modules == []
@@ -161,7 +117,7 @@ class TestWhatALaunchIsGiven:
         assert server['args'][server['args'].index('--worktree') + 1] == str(workspace.worktree)
         assert '--markup-outbox' in server['args']
 
-    async def test_a_later_process_finds_the_workspace_an_earlier_one_made(self, host: _Host) -> None:
+    async def test_a_later_process_finds_the_workspace_an_earlier_one_made(self, host: WorkerHost) -> None:
         spec = host.checkouts.spec()
         await host.workspace(spec).create(host.inputs())
 
@@ -178,8 +134,8 @@ class TestWhatALaunchIsGiven:
         (lambda host, ws, patch: host.in_lane(ws, 'rm', '-q', '--cached', 'lib.py'), 'lib.py'),
     ], ids=['no-sandbox', 'sandbox-switched-off', 'head-moved', 'file-changed', 'file-unstaged'])
     async def test_a_launch_that_would_not_be_the_dispatched_one_is_refused(
-        self, host: _Host, monkeypatch: pytest.MonkeyPatch,
-        disturb: Callable[[_Host, AgentWorkspace, pytest.MonkeyPatch], object], named: str,
+        self, host: WorkerHost, monkeypatch: pytest.MonkeyPatch,
+        disturb: Callable[[WorkerHost, AgentWorkspace, pytest.MonkeyPatch], object], named: str,
     ) -> None:
         workspace = await host.created()
         disturb(host, workspace, monkeypatch)
@@ -189,7 +145,7 @@ class TestWhatALaunchIsGiven:
 
         assert _CREDENTIAL not in str(refused.value)
 
-    async def test_a_file_nobody_tracks_does_not_stop_a_launch(self, host: _Host) -> None:
+    async def test_a_file_nobody_tracks_does_not_stop_a_launch(self, host: WorkerHost) -> None:
         workspace = await host.created()
         (workspace.worktree / 'build.log').write_text('left over')
 
@@ -197,8 +153,22 @@ class TestWhatALaunchIsGiven:
         await workspace.prepare_launch(_CREDENTIAL)
 
 
+class TestHowFarTheAgentGot:
+    async def test_nothing_is_known_before_a_transcript_exists(self, host: WorkerHost) -> None:
+        assert (await host.created()).transcript_progress() == (None, None)
+
+    async def test_it_counts_the_turns_and_dates_the_last_write(self, host: WorkerHost) -> None:
+        workspace = await host.created()
+        transcript = workspace.config_dir / 'projects' / '-the-lane' / f'{workspace.spec.launch.session_id}.jsonl'
+        transcript.parent.mkdir(parents=True)
+        transcript.write_text('{"type": "system"}\n{"type": "assistant"}\n{"type": "assistant"}\n')
+        os.utime(transcript, (1_800_000_000, 1_800_000_000))
+
+        assert workspace.transcript_progress() == (2, datetime.fromtimestamp(1_800_000_000, UTC))
+
+
 class TestAWorkspaceIsRemovedWhole:
-    async def test_nothing_of_it_is_left_in_the_repository_or_on_disk(self, host: _Host) -> None:
+    async def test_nothing_of_it_is_left_in_the_repository_or_on_disk(self, host: WorkerHost) -> None:
         doomed, kept = await host.created(), await host.created()
         await doomed.prepare_launch(_CREDENTIAL)
         (doomed.worktree / 'lib.py').write_text('dirty\n')
@@ -211,7 +181,7 @@ class TestAWorkspaceIsRemovedWhole:
         assert len(host.task_branches()) == 1
         assert host.in_lane(kept, 'rev-parse', 'HEAD') == host.checkouts.tip
 
-    async def test_it_can_be_made_again_after_a_worker_died_making_it(self, host: _Host) -> None:
+    async def test_it_can_be_made_again_after_a_worker_died_making_it(self, host: WorkerHost) -> None:
         workspace = await host.created()
         (workspace.worktree / '.git').unlink()
 
@@ -220,14 +190,14 @@ class TestAWorkspaceIsRemovedWhole:
 
         assert host.in_lane(workspace, 'rev-parse', 'HEAD') == host.checkouts.tip
 
-    async def test_a_repository_that_is_gone_is_reported_not_ignored(self, host: _Host) -> None:
+    async def test_a_repository_that_is_gone_is_reported_not_ignored(self, host: WorkerHost) -> None:
         workspace = host.workspace(host.checkouts.spec(), repository=host.root / 'gone')
 
         with pytest.raises(WorkspaceRefused, match='gone'):
             await workspace.remove()
 
 
-async def test_a_seeded_repository_is_enough_to_review_its_first_commit(host: _Host) -> None:
+async def test_a_seeded_repository_is_enough_to_review_its_first_commit(host: WorkerHost) -> None:
     """The base may be the tip: a review of a repository with one commit."""
     alone = seed_repo(host.root / 'alone')
     only = git(alone, 'rev-parse', 'HEAD')
