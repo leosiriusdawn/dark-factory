@@ -8738,6 +8738,15 @@ When restarts keep interrupting passes, no task is filed. What you see is
 directories in the store with a `started.json` and no `pass.json`, and an old
 start time in the report's `from the observed pass started …` line.
 
+A real failure can wait too. The lane files at two counted passes, and a
+no-verdict pass neither counts nor renews a held red. So when one start fails
+and a restart cuts the next one short, the failure stays at one counted pass
+while the bound holds and expires unfiled `red_unlanded_hours` after it, about
+when the next pass may start. A task is then filed only once two later starts
+fail. (When the cut start came first, one later failure is enough.) Before
+reading `status=NO_VERDICT` lines as restarts alone, look above them for a
+`status=FAIL` line for `verify-cache-observe`.
+
 Of the store's own problems, only a failure to prune old pass directories lets
 the pass go on: it is noted in `store.log` of the new pass's directory
 (`orchestrator/src/orchestrator/verify_cache/observed_pass.py::_start_pass`). A
