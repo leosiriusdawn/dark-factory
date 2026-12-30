@@ -127,7 +127,9 @@ class AgentLedger:
     Constructing one does no IO, and reading a journal nobody has written
     finds nothing and creates nothing. Every call runs off the event loop and
     raises ``LedgerUnavailable`` when the journal cannot answer, except
-    ``decide``, which answers that the task is fenced.
+    ``decide``, which answers that the task is fenced. A change can still land
+    after the call that asked for it is cancelled, so its caller has to read
+    the attempt again.
     """
 
     def __init__(
