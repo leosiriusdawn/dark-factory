@@ -502,6 +502,36 @@ def test_the_first_poll_spawn_latency_shim_logs_only_the_starts_it_delays(tmp_pa
     assert _delayed_starts(bin_dir) == 1, "an undelayed start was logged as delayed"
 
 
+def _run_four_interpreter_starts(tmp_path, *, progress, then=""):
+    """Run a child that starts python3 four times through the start log, then
+    *then*. Each start is charged far more than the child can really spend, so
+    only the charges can spend the stall bound."""
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    _install_spawn_latency(bin_dir, 0)
+    return run_in_new_session_while_progressing(
+        ["sh", "-c", f"for start in 1 2 3 4; do python3 -c pass; done; {then}"],
+        progress=lambda: progress(bin_dir),
+        stall_timeout=10_000,
+        stall_clock=_own_time_charging_each_start(lambda: _delayed_starts(bin_dir), 3_000),
+        env={**os.environ, "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}"},
+    )
+
+
+def test_interpreter_starts_alone_spend_the_charged_stall_bound(tmp_path):
+    """A child that never progresses is stopped by its starts' charges; were
+    they not charged, it would sleep on and exit instead."""
+    with pytest.raises(subprocess.TimeoutExpired):
+        _run_four_interpreter_starts(tmp_path, progress=lambda _: None, then="sleep 30")
+
+
+def test_charged_interpreter_starts_never_stall_a_child_that_keeps_progressing(tmp_path):
+    result = _run_four_interpreter_starts(tmp_path, progress=_delayed_starts)
+
+    assert result.returncode == 0, result.stderr
+    assert _delayed_starts(tmp_path / "bin") == 4, "fewer charged starts would not outlast the bound"
+
+
 def _assert_genuinely_starved(*, sweep_secs, starts, latency_secs, latency_name, whole_run_bound_secs):
     """Fail unless a starved sweep proves something: `_install_spawn_latency`
     really delayed each of its *starts* interpreter starts, and their sleeps
