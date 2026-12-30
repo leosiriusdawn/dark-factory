@@ -1,21 +1,24 @@
 """The kit of the S10 whole-tree AST guards: tree discovery, findings, seeded-fixture markers.
 
-A whole-tree guard parses every Python file under each top-level ``*/src`` tree
-and reports each offending AST shape as a ``Finding``.  It proves itself
+A whole-tree guard reads every Python file under its trees, parses those that
+spell a name it looks for (``files_spelling``), and reports each offending AST
+shape as a ``Finding``.  It proves itself
 against a seeded fixture whose lines end in a marker naming the shape the
 guard must report there; ``marked_lines`` reads those markers back, so the
 guard pins lines without pinning line numbers.  This kit holds only those
 mechanics; each guard keeps its own scanner, fixture and shapes.
 
-Used by ``shared/tests/test_metadata_slices_one_table.py``.
+Used by ``test_metadata_slices_one_table.py``, ``test_retired_files_key_unread.py``
+and ``test_task_status_literals.py``, all in ``shared/tests``.
 """
 
 from __future__ import annotations
 
 import re
-from collections.abc import Iterator
+from collections.abc import Collection, Iterable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
+from typing import NamedTuple
 
 #: The checkout this kit, and every guard importing it, scans.
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -57,11 +60,25 @@ def module_name(path: Path, tree: Path) -> str:
     return '.'.join(parts)
 
 
-def src_files() -> Iterator[tuple[Path, str]]:
-    """Each Python file under every ``*/src`` tree, with the dotted name it imports as."""
-    for tree in src_trees():
+class SourceFile(NamedTuple):
+    """A Python file under a scanned tree: where it is, the dotted name it imports as, its text."""
+
+    path: Path
+    module: str
+    source: str
+
+
+def files_spelling(tokens: Collection[str], trees: Iterable[Path]) -> Iterator[SourceFile]:
+    """Each Python file under *trees* whose text contains any of *tokens*.
+
+    A guard parses only what this yields, so its *tokens* must be such that
+    every file that can hold a finding spells at least one of them.
+    """
+    for tree in trees:
         for path in sorted(tree.rglob('*.py')):
-            yield path, module_name(path, tree)
+            source = path.read_text(encoding='utf-8')
+            if any(token in source for token in tokens):
+                yield SourceFile(path, module_name(path, tree), source)
 
 
 def marked_lines(fixture: Path, marker: re.Pattern[str]) -> list[Finding]:
