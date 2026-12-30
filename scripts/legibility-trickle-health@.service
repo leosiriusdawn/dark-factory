@@ -1,6 +1,10 @@
 [Unit]
 Description=Legibility trickle health probe for %i (task 4514)
 Documentation=file:///home/leo/src/dark-factory/plans/confusion-reduction-prd.md
+# Waits for this project's night to end, whatever its result. Ordering only,
+# never a Wants=/Requires=. Rationale: OPERATIONS.md §"Legibility trickle
+# health probe (04:30)".
+After=legibility-trickle@%i.service
 
 [Service]
 Type=oneshot
