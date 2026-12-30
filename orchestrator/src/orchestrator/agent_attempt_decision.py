@@ -181,7 +181,7 @@ def _obstacle(
         known = [f'{protocol.version}/{protocol.fingerprint[:12]}' for protocol in protocols]
         return HoldReason.PROTOCOL_UNSUPPORTED, (
             f'it speaks protocol {pinned.version}/{pinned.fingerprint[:12]}, this controller only {known}')
-    if held is None and record.unanswered_probes >= policy.max_unanswered_probes:
+    if record.state is AttemptState.RECONCILING and record.unanswered_probes >= policy.max_unanswered_probes:
         return HoldReason.WORKER_UNREACHABLE, f'{record.unanswered_probes} probes in a row were not answered'
     if record.is_overdue(now):
         _, reason = _next_work(record)

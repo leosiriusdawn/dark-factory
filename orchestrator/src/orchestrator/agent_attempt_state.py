@@ -411,7 +411,7 @@ class ResultSealed(AttemptEvent):
         if self.never_launched and record.started_at is not None:
             raise record.refusal(
                 Refusal.MISMATCH, f'sealed as never started, but it started at {record.started_at.isoformat()}')
-        return {'sealed': Dated[ResultSealed](at=at, event=self)}
+        return {'sealed': Dated[ResultSealed](at=at, event=self), 'unanswered_probes': 0}
 
 
 class ResultStored(AttemptEvent):

@@ -152,7 +152,7 @@ class TestRecoveryGivesUp:
 
     @pytest.mark.defect('review:15638:293e8fe0d452')
     def test_nor_when_a_sealed_worker_falls_silent_before_its_result_is_stored(self) -> None:
-        reconciling = record_in(S.RECONCILING)
+        reconciling = _after(record_in(S.RUNNING), LOST)
         held = _after(reconciling, result_sealed(reconciling.ref), UNREACHABLE, UNANSWERED, UNANSWERED)
         assert _decide(_after(held, result_stored(held.ref))).step is Step.PUBLISH
 
