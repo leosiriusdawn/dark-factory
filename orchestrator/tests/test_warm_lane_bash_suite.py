@@ -69,6 +69,7 @@ PORTED_TESTS: tuple[str, ...] = (
     'test_warm_lane_gc_sweep.sh',
     'test_warm_lane_audit.sh',
     'test_warm_lane_audit_plan_sync.sh',
+    'test_warm_lane_audit_stash.sh',
     'test_warm_lane_sizing_lifecycle.sh',
     'test_provision_warm_lane_fs.sh',
 )
@@ -95,8 +96,9 @@ SCRIPT_COVERAGE = {
     'thin-warm-lane.sh': 'test_thin_warm_lane.sh',
     # also test_warm_lane_sizing_lifecycle.sh and test_warm_lane_gc_sweep.sh V1-V3
     'warm-lane-disk-guard.sh': 'test_warm_lane_disk_guard.sh',
-    # also test_warm_lane_sizing_lifecycle.sh, and test_warm_lane_audit_plan_sync.sh
-    # for the plan_sync and plan_task columns
+    # also test_warm_lane_sizing_lifecycle.sh, test_warm_lane_audit_plan_sync.sh
+    # for the plan_sync and plan_task columns, and test_warm_lane_audit_stash.sh
+    # for the shared stash stack
     'warm-lane-audit.sh': 'test_warm_lane_audit.sh',
     'warm-lane-degenerate-ref-check.sh': 'test_warm_lane_degenerate_ref.sh',
     'provision-warm-lane-fs.sh': 'test_provision_warm_lane_fs.sh',
@@ -235,6 +237,7 @@ ASSERT_FLOORS = {
     'test_warm_lane_audit.sh': 244,  # 247 measured − 3 (L9, root-guarded); incl. Block R's 3 (task 10896)
                                      # and Block Z's 12 (task 15694)
     'test_warm_lane_audit_plan_sync.sh': 95,
+    'test_warm_lane_audit_stash.sh': 32,
     'test_warm_lane_sizing_lifecycle.sh': 65,
     'test_provision_warm_lane_fs.sh': 110,  # 115 measured − 5 (Block I, xfsprogs)
 }
