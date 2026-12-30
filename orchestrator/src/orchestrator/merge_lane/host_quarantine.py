@@ -48,6 +48,7 @@ from orchestrator.merge_lane.ports import ClockPort
 from orchestrator.merge_lane.types import (
     UNTRACKED_HOST_WIRE,
     BenchKind,
+    QuarantineClass,
     RecoveryEvidence,
     _HostUnavailability,
     quarantine_class,
@@ -509,12 +510,11 @@ class HostQuarantine:
         increments ``streak`` on each subsequent call.  ``first_unavailable_at``
         is fixed to the first-call timestamp so duration can be computed later.
 
-        A 'skew'-class *kind* (:func:`quarantine_class`) that opens a skew bench
-        counts toward the host's sticky bound (:meth:`_open_skew_bench`).  The
-        entry's kind, reason and identity are then set iff :func:`replaces_bench`
-        says *kind* replaces the entry's kind (design D6's no-downgrade rule);
-        a 'disk' *kind* that so opens a disk bench may make it sticky
-        (:meth:`_open_disk_bench`).
+        The entry's kind, reason and identity are set iff :func:`replaces_bench`
+        says *kind* replaces the entry's kind (design D6's no-downgrade rule).
+        A *kind* that so opens a bench of another :func:`quarantine_class` may
+        make it sticky: a 'skew' one counts toward the host's sticky bound
+        (:meth:`_open_skew_bench`), and see :meth:`_open_disk_bench`.
 
         Returns whether the caller should alarm (:meth:`_alarm_due`): the entry's
         :meth:`_HostUnavailability.alarm_due` against this lane's streak and
@@ -526,13 +526,19 @@ class HostQuarantine:
             host, _HostUnavailability(streak=0, first_unavailable_at=now, reason=reason),
         )
         entry.streak += 1
-        if quarantine_class(kind) == 'skew' and quarantine_class(entry.kind) != 'skew':
-            self._open_skew_bench(host, entry)
         if replaces_bench(kind, entry.kind):
-            if quarantine_class(kind) == 'disk' and quarantine_class(entry.kind) != 'disk':
-                self._open_disk_bench(host, entry)
+            if quarantine_class(kind) != quarantine_class(entry.kind):
+                self._open_bench_class(host, entry, quarantine_class(kind))
             entry.kind, entry.reason, entry.identity = kind, reason, identity
         return self._alarm_due(entry, now)
+
+    def _open_bench_class(
+        self, host: str, entry: _HostUnavailability, bench_class: QuarantineClass,
+    ) -> None:
+        if bench_class == 'skew':
+            self._open_skew_bench(host, entry)
+        elif bench_class == 'disk':
+            self._open_disk_bench(host, entry)
 
     def _alarm_due(self, entry: _HostUnavailability, now: float) -> bool:
         """Whether *entry*'s bench warrants an open L1 now, on this lane's thresholds.
@@ -607,7 +613,7 @@ class HostQuarantine:
         The ONE chokepoint every RunnerUnavailable bench goes through, so the
         design-D6 policy (:func:`quarantine_class`, :func:`escalation_policy`,
         no downgrade, the sticky bound) is applied in one place; a skew-class
-        bench also emits ``verify_host_skew``.  A host already benched for
+        bench that takes effect also emits ``verify_host_skew``.  A host already benched for
         verdict divergence opens no episode, since only an operator clear may
         bring it back; it is still (re)added to the shared set, so it is out of
         the pool whatever another writer of that set did meanwhile.
@@ -672,7 +678,7 @@ class HostQuarantine:
             host, reason, now, kind=kind, identity=identity,
         )
         entry = self._runner_unavailable[host]
-        if quarantine_class(kind) == 'skew':
+        if quarantine_class(kind) == quarantine_class(entry.kind) == 'skew':
             self._emit_skew_bench(host, entry)
         if _should_escalate:
             self._alarm_host(host, entry, now - entry.first_unavailable_at)

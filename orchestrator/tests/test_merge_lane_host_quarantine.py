@@ -91,6 +91,10 @@ class _RemoteWithoutProbeClean:
         if self.gate_error is not None:
             raise self.gate_error
 
+    async def disk_reading(self) -> HostDiskReading:
+        self.probes.append('disk')
+        return _AMPLE_DISK
+
     async def cancel_verify(self) -> int:
         self.cancelled_request_id = 'cancelled-1'
         return 1
@@ -1327,6 +1331,7 @@ async def test_a_host_whose_cancel_failed_is_readmitted_only_once_that_verify_ha
 
 @pytest.mark.asyncio
 @pytest.mark.defect('review:11735:e9d4dfd10aa5')
+@pytest.mark.defect('review:11735:78574205ce6d')
 @pytest.mark.parametrize('kind', ['no_verdict', 'gate', 'host_disk_pressure', 'transport'])
 async def test_a_later_bench_of_another_class_does_not_hide_the_verify_whose_cancel_failed(
     scene: _Scene, monkeypatch: pytest.MonkeyPatch, kind: RunnerUnavailableKind,
@@ -1335,6 +1340,32 @@ async def test_a_later_bench_of_another_class_does_not_hide_the_verify_whose_can
     await _retire_with_a_failed_cancel(scene, host, monkeypatch)
     scene.reload([_runner_entry(_HOST)])
     scene.bench(kind)
+
+    refused = await scene.quarantine.clear(_HOST)
+    assert (refused['cleared'], 'may still be running there' in refused['reason']) == (False, True)
+    await scene.sweep()
+
+    assert scene.handed_out() is None
+    assert scene.row()['quarantine_class'] == 'admission'
+
+    host.stale_runs = False
+    await scene.sweep()
+
+    assert scene.handed_out() == _HOST
+
+
+@pytest.mark.asyncio
+@pytest.mark.defect('review:11735:78574205ce6d')
+async def test_a_power_bench_does_not_hide_the_verify_whose_cancel_failed(
+    scene: _Scene, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    host = _HostWhoseCancelFails()
+    await _retire_with_a_failed_cancel(scene, host, monkeypatch)
+    scene.reload([_runner_entry(_HOST)])
+    scene.quarantine.quarantine_unreachable(
+        _HOST, 'BAT0 Discharging 30%', scene.clock.now(), kind='power',
+    )
+    assert scene.row()['quarantine_class'] == 'power'
 
     refused = await scene.quarantine.clear(_HOST)
     assert (refused['cleared'], 'may still be running there' in refused['reason']) == (False, True)
@@ -1405,6 +1436,32 @@ async def test_the_operator_clear_of_an_admission_bench_needs_ensure_gate(bare: 
 
     bare.remotes[_BOX].gate_error = None
     assert (await bare.quarantine.clear(_BOX))['cleared'] is True
+    assert bare.handed_out() == _BOX
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('kind', ['no_verdict', 'gate', 'host_disk_pressure', 'transport'])
+async def test_a_later_bench_of_another_class_does_not_readmit_a_host_whose_gate_never_passed(
+    bare: _Scene, kind: RunnerUnavailableKind,
+) -> None:
+    bare.reload([_runner_entry(_BOX)])
+    bare.remotes[_BOX].gate_error = RunnerUnavailable('gate build failed', kind='gate')
+    for _ in range(2):
+        bare.bench(kind, host=_BOX)
+
+    refused = await bare.quarantine.clear(_BOX)
+    await bare.sweep()
+
+    assert refused['cleared'] is False
+    assert bare.handed_out() is None
+    assert bare.remotes[_BOX].probes == ['ensure', 'ensure']
+    row = bare.row(_BOX)
+    assert (row['quarantine_class'], row['sticky']) == ('admission', False)
+    assert bare.events.of(EventType.verify_host_skew) == []
+
+    bare.remotes[_BOX].gate_error = None
+    await bare.sweep()
+
     assert bare.handed_out() == _BOX
 
 

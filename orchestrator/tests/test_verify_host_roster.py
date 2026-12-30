@@ -153,6 +153,7 @@ class TestAHostThatMayHoldALeaseKeepsItsIdentity:
         assert while_draining.runners_to_write == (live_laptop,)
         assert after_it_left.runners_to_write == (edited,)
 
+    @pytest.mark.defect('review:11735:c40bf81c6c57')
     def test_a_host_removed_while_draining_cannot_come_back_as_a_disabled_entry_with_a_new_identity(self):
         draining = frozenset({'laptop'})
         moved = _runner('laptop', enabled=False, ssh_host='elsewhere')

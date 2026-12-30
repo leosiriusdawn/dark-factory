@@ -4198,8 +4198,8 @@ you.
   joins benched in class `admission` and takes no verify until a reprobe sweep
   (at most `verify_host_reprobe_interval_s`, default 120 s, later) finds
   `ensure-gate` passing and, when a cancel failed on the host before it was
-  retired, that cancelled verify no longer running there. The second check
-  holds the host whatever class benches it in the meantime.
+  retired, that cancelled verify no longer running there. A bench for another
+  reason in the meantime skips neither check.
   `clear_verify_host_quarantine(host)` runs the same two checks at once. While
   it is not admitted, the row's bench reason names the last refusal, and it
   alarms on the unreachable ladder (`verify_host_unreachable`). Enabling a draining

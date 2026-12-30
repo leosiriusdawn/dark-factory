@@ -249,6 +249,7 @@ class TestRetire:
         [retired] = rig.event_data(EventType.verify_host_retired)
         assert retired['host'] == _LAPTOP
 
+    @pytest.mark.defect('review:11735:c40bf81c6c57')
     async def test_a_draining_host_removed_and_put_back_moved_never_splits_the_lane_from_the_pool(
         self, rig: _Rig,
     ) -> None:

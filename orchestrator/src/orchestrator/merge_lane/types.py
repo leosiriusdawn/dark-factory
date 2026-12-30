@@ -2598,10 +2598,14 @@ def replaces_bench(kind: BenchKind, current: BenchKind) -> bool:
 
     A 'transport' bench replaces only an 'ru'-class entry (it refreshes the
     reason).  A 'host_disk_pressure' bench replaces anything but a 'skew'-class
-    entry: a skew host cannot run the gate the disk probe needs.  Every other
+    entry: a skew host cannot run the gate the disk probe needs.  An 'admission'
+    entry yields only to 'power', applied once its ensure-gate has passed: any
+    other class would readmit a new host whose gate never did.  Every other
     kind replaces, which is how a power refusal turns a skew entry whose probe
     passed into 'power'.
     """
+    if quarantine_class(current) == 'admission':
+        return kind in ('power', 'admission')
     if kind == 'transport':
         return quarantine_class(current) == 'ru'
     if kind == 'host_disk_pressure':

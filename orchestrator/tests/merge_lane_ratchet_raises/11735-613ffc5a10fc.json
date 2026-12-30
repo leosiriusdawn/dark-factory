@@ -1,0 +1,18 @@
+{
+  "task_id": "11735",
+  "reason": "amendment pass: replaces_bench gains one guard so an 'admission' bench keeps its class until ensure-gate has passed; new behaviour, no refactor",
+  "measures": [
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/types.py",
+      "baseline": 123,
+      "current": 124
+    },
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/types.py::replaces_bench",
+      "baseline": 2,
+      "current": 3
+    }
+  ]
+}
