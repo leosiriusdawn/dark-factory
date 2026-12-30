@@ -66,7 +66,7 @@ class ConflictBase:
     """The commit a conflicted merge was attempted on.
 
     ``relation`` is how that commit stood to main and the in-flight frontier
-    when the conflict was detected, ``None`` when main could not be read.
+    when the conflict was detected, ``None`` when that could not be decided.
     ``depth`` is the verify-frontier depth the merge was attempted at: 0 for a
     merge on main.
     """

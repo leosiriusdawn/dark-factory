@@ -9,11 +9,14 @@ merge content relation must hand git's stderr to its caller (PRD
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Sequence
 from pathlib import Path
 
 from orchestrator.git_ops import GitOps
 from orchestrator.git_run import GitQueryError, run_in_worktree_triple
+
+logger = logging.getLogger(__name__)
 
 
 class GitReadFailed(GitQueryError):
@@ -78,6 +81,28 @@ async def is_ancestor_or_raise(
     raise GitReadFailed(command, err)
 
 
+async def base_landed_or_none(
+    git_ops: GitOps, base_sha: str | None, main_sha: str | None, *, reader: str,
+) -> bool | None:
+    """Whether *main_sha* contains *base_sha*: ``None`` when undecided.
+
+    Undecided means no base, no main, or a failed ancestry read, which fails
+    open and is logged against *reader*.
+    """
+    if not base_sha or not main_sha:
+        return None
+    if base_sha == main_sha:
+        return True
+    try:
+        return await is_ancestor_or_raise(git_ops, ancestor=base_sha, descendant=main_sha)
+    except Exception:
+        logger.warning(
+            '%s: main containment of base %s unknown; landedness undecided',
+            reader, base_sha, exc_info=True,
+        )
+        return None
+
+
 async def second_parents(git_ops: GitOps, commits: Sequence[str]) -> tuple[str, ...]:
     """Each merge commit's second parent, in order, read by one ``git rev-parse``.
 
@@ -96,6 +121,7 @@ async def second_parents(git_ops: GitOps, commits: Sequence[str]) -> tuple[str, 
 
 __all__ = [
     'GitReadFailed',
+    'base_landed_or_none',
     'git_read',
     'git_read_in',
     'is_ancestor_or_raise',

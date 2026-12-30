@@ -2894,6 +2894,17 @@ def test_an_unstacked_later_verify_lands_under_its_anchor_reason():
     assert overlap['unstacked_hours_by_anchor_reason'] == {'no_permit': pytest.approx(0.5)}
 
 
+@pytest.mark.parametrize('relation', ['older_main', 'unlanded'])
+def test_a_later_verify_off_mains_tip_and_off_the_frontier_is_unstacked(relation):
+    """The two relations task 9482 split 'stale' into both count."""
+    overlap = mlt.compute_unstacked_overlap([
+        _ov('A', 'laptop', 0, 60, base_relation='stacked', anchor_reason='live_tip'),
+        _ov('B', 'local', 30, 60, base_relation=relation, anchor_reason='no_permit'),
+    ], [])
+    assert overlap['unstacked_hours'] == pytest.approx(0.5)
+    assert overlap['unstacked_hours_by_anchor_reason'] == {'no_permit': pytest.approx(0.5)}
+
+
 def test_a_stale_later_verify_is_unstacked_and_a_missing_reason_is_unknown():
     overlap = mlt.compute_unstacked_overlap([
         _ov('A', 'laptop', 0, 60, base_relation='stacked'),
@@ -2964,7 +2975,11 @@ def test_the_unstacked_share_leaves_unknown_overlap_out_of_its_denominator():
 
 
 def test_policy_carries_the_unstacked_overlap_of_its_rows():
-    verify, cancelled, _, _ = _policy_fixture()
-    assert _policy_result()['unstacked_overlap'] == mlt.compute_unstacked_overlap(
-        verify, cancelled,
-    )
+    verify, cancelled, voided, finalized = _policy_fixture()
+    verify += [
+        _ov('A', 'laptop', 0, 60, base_relation='stacked', anchor_reason='live_tip'),
+        _ov('B', 'local', 30, 60, base_relation='older_main', anchor_reason='no_permit'),
+    ]
+    overlap = mlt.compute_policy_signals(verify, cancelled, voided, finalized)['unstacked_overlap']
+    assert overlap == mlt.compute_unstacked_overlap(verify, cancelled)
+    assert overlap['unstacked_hours_by_anchor_reason']['no_permit'] == pytest.approx(0.5)

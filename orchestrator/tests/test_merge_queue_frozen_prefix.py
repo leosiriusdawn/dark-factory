@@ -9,7 +9,8 @@ Covers:
   step-09 RED  — HEADLINE property: in-flight immutable under suffix reorder;
                  recompute excludes frozen rids (exclusion filter)
   step-11 RED  — the dispatch-time verify-base guard (task 5302: now
-                 _verify_base_divergence_at_dispatch, the §5.3 detector)
+                 _verify_base_divergence_at_dispatch, the §5.3 detector;
+                 what it escalates is test_merge_queue_verify_base_escalation.py)
   3206 step-1  — the PRD §5.3 RE-MERGE CARVE-OUT at the dispatch guard: a
                  recovery re-merge that fell to main is exempt (task 8524,
                  plans/merge-lane-policy-prd.md D1); the carve-out is narrow
@@ -49,30 +50,32 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import dataclasses
-from collections.abc import Awaitable, Callable
 from pathlib import Path
-from typing import Any, Literal
 
 import pytest
-from _git_fixtures import seed_repo
-from _merge_lane_fakes import (
-    FakeClock,
-    FakeVerifier,
-    RecordingEscalations,
-    VerifyTasks,
-    inflight_entry,
-    lane_scene_config,
-    make_lane,
+from _frozen_prefix_scene import (
+    _dispatch,
+    _guard_warn,
+    _make_fake_item,
+    _make_req,
+    _make_worker,
+    _no_permit_lane,
+    _seed_finalizing_head,
+    _seed_frozen,
+    _seed_suffix,
 )
+from _frozen_prefix_scene import config as config
+from _frozen_prefix_scene import git_config as git_config
+from _frozen_prefix_scene import git_ops as git_ops
+from _frozen_prefix_scene import git_repo as git_repo
+from _merge_lane_fakes import VerifyTasks, inflight_entry
 from _merge_lane_fakes import verifies as verifies
-from shared.branch_names import QueuedBranch
 
-from orchestrator.config import GitConfig, OrchestratorConfig
-from orchestrator.git_ops import GitOps, MergeResult
+from orchestrator.config import OrchestratorConfig
+from orchestrator.git_ops import GitOps
 from orchestrator.merge_lane.remerge_base import RemergeClaim
 from orchestrator.merge_lane.types import (
     InflightStatus,
-    ParkedDispatch,
     RemergeBase,
     RemergeReason,
     SpecPermit,
@@ -82,8 +85,6 @@ from orchestrator.merge_lane.worker import (
     DecidedItem,
     InflightEntry,
     ItemLifecycleState,
-    MergeOutcome,
-    MergeRequest,
     RealMergeItem,
     SpeculativeItem,
     SpeculativeMergeWorker,
@@ -91,194 +92,8 @@ from orchestrator.merge_lane.worker import (
 
 pytestmark = pytest.mark.medium
 
-# ── Fixtures (mirrored from test_merge_queue_conflict_graph.py) ───────────────
-
-
-@pytest.fixture
-def git_repo(tmp_path: Path) -> Path:
-    return seed_repo(tmp_path / 'repo')
-
-
-@pytest.fixture
-def git_config() -> GitConfig:
-    return GitConfig(
-        main_branch='main',
-        branch_prefix='task/',
-        remote='origin',
-        worktree_dir='.worktrees',
-        push_after_advance=False,
-    )
-
-
-@pytest.fixture
-def git_ops(git_config: GitConfig, git_repo: Path) -> GitOps:
-    return GitOps(git_config, git_repo)
-
-
-@pytest.fixture
-def config(git_repo: Path, git_config: GitConfig) -> OrchestratorConfig:
-    return lane_scene_config(git_repo, git_config)
-
 
 # ── Module-level helpers ──────────────────────────────────────────────────────
-
-
-def _make_req(
-    task_id: str,
-    branch: str,
-    config: OrchestratorConfig,
-    git_repo: Path,
-    lane: Literal['normal', 'high'] = 'normal',
-) -> MergeRequest:
-    """Build a minimal MergeRequest with a fresh event-loop future.
-
-    Must be called from within an async context (asyncio.get_running_loop()).
-    """
-    return MergeRequest(
-        task_id=task_id,
-        branch=QueuedBranch.parse(branch, config.git.branch_prefix),
-        worktree=git_repo,
-        pre_rebased=False,
-        task_files=None,
-        module_configs=[],
-        config=config,
-        result=asyncio.get_running_loop().create_future(),
-        lane=lane,
-    )
-
-
-def _make_worker(git_ops: GitOps) -> SpeculativeMergeWorker:
-    """Build a lane on the fakes for unit tests (no harness wiring).
-
-    The verifier and clock are injected rather than left to the production
-    adapters, so no row here shells out or reads the wall clock -- which is
-    also what keeps a snapshot's derived ``age_secs`` stable across the
-    before/after comparisons below.
-    """
-    return make_lane(git_ops, verifier=FakeVerifier(), clock=FakeClock())
-
-
-def _no_permit_lane(git_ops: GitOps, escalation_queue: Any = None) -> SpeculativeMergeWorker:
-    """:func:`_make_worker` with no speculation slot.
-
-    A divergent item dispatched beside an in-flight verify then launches as
-    built, which is where the detector still sees it: with a free slot, task
-    11002's dispatch rule first restacks it onto the live tip.
-    """
-    return make_lane(
-        git_ops, verifier=FakeVerifier(), clock=FakeClock(),
-        escalation_queue=escalation_queue, speculation_depth=0,
-    )
-
-
-def _make_fake_item(
-    task_id: str,
-    *,
-    base_sha: str = 'aaaa0000',
-    merge_commit: str | None = 'bbbb1111',
-    config: OrchestratorConfig,
-    git_repo: Path,
-) -> tuple[MergeRequest, SpeculativeItem]:
-    """Build a (MergeRequest, SpeculativeItem) pair from fake SHAs.
-
-    Does NOT create real git branches — suitable for pure-unit tests that
-    only exercise the accessor methods (frozen_prefix, frozen_prefix_tip,
-    check_frozen_prefix_invariant) without needing actual git operations.
-    Must be called from an async context (for MergeRequest.result future).
-    """
-    req = _make_req(task_id, f'task/{task_id}', config, git_repo)
-    item: SpeculativeItem
-    if merge_commit is not None:
-        item = RealMergeItem(
-            request=req,
-            merge_result=MergeResult(success=True, merge_commit=merge_commit),
-            merge_wt=Path('/fake/merge-wt'),
-            base_sha=base_sha,
-            speculative=False,
-        )
-    else:
-        item = DecidedItem(
-            request=req,
-            immediate_outcome=MergeOutcome('conflict'),
-            base_sha=base_sha,
-            speculative=False,
-        )
-    return req, item
-
-
-# ── The lane-state seam, and the public observations that replace it ─────────
-#
-# §5.3's accessors are pure functions of the lane's in-flight region and its
-# lane buffers, and the rows below need regions the live pipeline cannot
-# produce: a broken base chain, one rid in BOTH regions, a passthrough entry
-# carrying no merge commit, a finalize head parked mid-phase.  The lane
-# exposes no public seam for admitting such a region, so the five helpers
-# below are the ONLY places in this file that name a lane internal -- one per
-# internal, so the whole file moves the day a seam lands (task 5032 filed an
-# escalate_info naming them, for PRD task δ).  Everything a row OBSERVES goes
-# through the public accessors and snapshot() instead.
-
-
-def _seed_frozen(worker: SpeculativeMergeWorker, *entries: InflightEntry) -> None:
-    """Admit *entries* to the lane's in-flight region, oldest first."""
-    worker._inflight.extend(entries)
-
-
-def _seed_suffix(
-    worker: SpeculativeMergeWorker,
-    *reqs: MergeRequest,
-    lane: Literal['normal', 'high'] = 'normal',
-    replace: bool = False,
-) -> None:
-    """Admit *reqs* to *lane*'s buffer; *replace* reorders the lane wholesale."""
-    intake = worker._intake
-    kept = () if replace else intake.buffered(lane)
-    intake.replace_lane(lane, (*kept, *reqs))
-
-
-def _seed_finalizing_head(
-    worker: SpeculativeMergeWorker,
-    entry: InflightEntry,
-    *,
-    phase: ItemLifecycleState = ItemLifecycleState.VERIFYING,
-    then: ItemLifecycleState | None = None,
-) -> None:
-    """Park *entry* as the finalize head at *phase*, then move it to *then*.
-
-    The head is derived from the lifecycle registry, so registering the entry
-    is what puts it at the submission-order head of the frozen prefix.
-    """
-    worker._register_item(entry, initial=phase)
-    if then is not None:
-        worker._note_transition(entry.item.request.request_id, phase, then)
-
-
-def _guard_warn(
-    worker: SpeculativeMergeWorker, item: SpeculativeItem, main_sha: str,
-) -> VerifyBaseDivergence | None:
-    """Call the §5.3 dispatch-time verify-base detector directly."""
-    return worker._verify_base_divergence_at_dispatch(item, main_sha)
-
-
-async def _dispatch(
-    worker: SpeculativeMergeWorker,
-    git_ops: GitOps,
-    item: SpeculativeItem,
-    get_main_sha: Callable[..., Awaitable[str]],
-) -> InflightEntry | ParkedDispatch:
-    """Drive *item* through the lane's dispatch step while git's main read is
-    *get_main_sha*.  The verify the dispatch launches is a no-op, so a row
-    observes only what dispatch itself decided."""
-    import unittest.mock as mock
-
-    async def _noop_verify(_item, _lease, **_kwargs):
-        return None
-
-    with (
-        mock.patch.object(git_ops, 'get_main_sha', side_effect=get_main_sha),
-        mock.patch.object(worker.verify_dispatch, 'run_inflight_verify', _noop_verify),
-    ):
-        return await worker.verify_dispatch.dispatch(item)
 
 
 def _assert_divergence(
@@ -801,7 +616,7 @@ class TestWarnIfVerifyBaseNotFrozenTip:
         )
 
         with caplog.at_level(logging.WARNING, logger='orchestrator.merge_lane'):
-            result = _guard_warn(worker, item_e, 'main0')
+            result = _guard_warn(worker, item_e, 'main0', base_landed=False)
 
         _assert_divergence(result, item_e, 'sha-Dc', 1)
 
@@ -847,7 +662,7 @@ class TestWarnIfVerifyBaseNotFrozenTip:
         )
 
         with caplog.at_level(logging.WARNING, logger='orchestrator.merge_lane'):
-            result = _guard_warn(worker, item_e, 'main0')
+            result = _guard_warn(worker, item_e, 'main0', base_landed=False)
 
         assert result is None
         warnings = [r for r in caplog.records if r.levelno >= logging.WARNING]
@@ -874,7 +689,7 @@ class TestWarnIfVerifyBaseNotFrozenTip:
         )
 
         with caplog.at_level(logging.WARNING, logger='orchestrator.merge_lane'):
-            result = _guard_warn(worker, item_d, 'main0')
+            result = _guard_warn(worker, item_d, 'main0', base_landed=False)
 
         assert result is None
         warnings = [r for r in caplog.records if r.levelno >= logging.WARNING]
@@ -907,7 +722,7 @@ class TestWarnIfVerifyBaseNotFrozenTip:
         pre_region = _inflight_region(worker)
         pre_tip = worker.frozen_prefix_tip('main0')
 
-        _guard_warn(worker, item_e, 'main0')
+        _guard_warn(worker, item_e, 'main0', base_landed=False)
 
         # State must be entirely unchanged
         assert worker.frozen_prefix() == pre_frozen
@@ -958,7 +773,7 @@ class TestRemergeCarveOutAtDispatchGuard:
         item_r = _mark_recovery(item_r)
 
         with caplog.at_level(logging.WARNING, logger='orchestrator.merge_lane'):
-            result = _guard_warn(worker, item_r, 'main0')
+            result = _guard_warn(worker, item_r, 'main0', base_landed=False)
 
         assert result is None
         warnings = [r for r in caplog.records if r.levelno >= logging.WARNING]
@@ -967,18 +782,53 @@ class TestRemergeCarveOutAtDispatchGuard:
             f'got: {[r.getMessage() for r in warnings]}'
         )
 
-    async def test_non_recovery_item_still_warns(
+    async def test_non_recovery_item_off_main_still_warns(
         self,
         git_ops: GitOps,
         config: OrchestratorConfig,
         git_repo: Path,
         caplog: pytest.LogCaptureFixture, verifies: VerifyTasks,
     ) -> None:
-        """CONTROL: the carve-out is narrow — an ordinary item still warns once.
+        """CONTROL: the carve-out is narrow — an ordinary unlanded item still warns once.
 
-        Same base/tip mismatch as the carve-out test above, minus the marker.
-        Guards against the carve-out swallowing genuine class-(d) violations.
+        Same base/tip mismatch as the carve-out test above, minus the marker,
+        and judged unlanded.  Guards against the carve-out swallowing genuine
+        class-(d) violations.
         """
+        import logging
+
+        worker = _make_worker(git_ops)
+
+        _, item_d = _make_fake_item(
+            't-d', base_sha='main0', merge_commit='sha-Dc',
+            config=config, git_repo=git_repo,
+        )
+        _seed_frozen(worker, inflight_entry(item_d, verify_task=verifies.pending()))
+
+        _, item_e = _make_fake_item(
+            't-e', base_sha='off-main', merge_commit='sha-Ec',
+            config=config, git_repo=git_repo,
+        )
+
+        with caplog.at_level(logging.WARNING, logger='orchestrator.merge_lane'):
+            result = _guard_warn(worker, item_e, 'main0', base_landed=False)
+
+        _assert_divergence(result, item_e, 'sha-Dc', 1)
+        warnings = [r for r in caplog.records if r.levelno >= logging.WARNING]
+        assert len(warnings) == 1, (
+            f'expected exactly 1 WARNING for a non-recovery mismatch, got '
+            f'{len(warnings)}: {[r.getMessage() for r in warnings]}'
+        )
+
+    async def test_non_recovery_item_on_main_no_longer_warns(
+        self,
+        git_ops: GitOps,
+        config: OrchestratorConfig,
+        git_repo: Path,
+        caplog: pytest.LogCaptureFixture, verifies: VerifyTasks,
+    ) -> None:
+        """Task 9482: an ordinary item built on main is a throughput fact,
+        never an alarm, even with a frozen predecessor ahead of it."""
         import logging
 
         worker = _make_worker(git_ops)
@@ -995,14 +845,11 @@ class TestRemergeCarveOutAtDispatchGuard:
         )
 
         with caplog.at_level(logging.WARNING, logger='orchestrator.merge_lane'):
-            result = _guard_warn(worker, item_e, 'main0')
+            result = _guard_warn(worker, item_e, 'main0', base_landed=True)
 
-        _assert_divergence(result, item_e, 'sha-Dc', 1)
+        assert result is None
         warnings = [r for r in caplog.records if r.levelno >= logging.WARNING]
-        assert len(warnings) == 1, (
-            f'expected exactly 1 WARNING for a non-recovery mismatch, got '
-            f'{len(warnings)}: {[r.getMessage() for r in warnings]}'
-        )
+        assert warnings == [], [r.getMessage() for r in warnings]
 
     async def test_healthy_base_never_warns_regardless_of_marker(
         self,
@@ -1032,7 +879,7 @@ class TestRemergeCarveOutAtDispatchGuard:
                 item_e = _mark_recovery(item_e)
 
             with caplog.at_level(logging.WARNING, logger='orchestrator.merge_lane'):
-                assert _guard_warn(worker, item_e, 'main0') is None
+                assert _guard_warn(worker, item_e, 'main0', base_landed=False) is None
 
             warnings = [r for r in caplog.records if r.levelno >= logging.WARNING]
             assert len(warnings) == 0, (
@@ -1116,7 +963,7 @@ class TestGuardWarningCarriesCallTimeContext:
         expected_tip = worker.frozen_prefix_tip('main0')
 
         with caplog.at_level(logging.WARNING, logger='orchestrator.merge_lane'):
-            _guard_warn(worker, item_e, 'main0')
+            _guard_warn(worker, item_e, 'main0', base_landed=False)
 
         warnings = [r for r in caplog.records if r.levelno >= logging.WARNING]
         assert len(warnings) == 1
@@ -1331,7 +1178,7 @@ class TestFinalizingHeadInFrozenPrefix:
                                     config=config, git_repo=git_repo)
 
         with caplog.at_level(logging.WARNING, logger='orchestrator.merge_lane'):
-            _guard_warn(worker, item_c, 'main0')
+            _guard_warn(worker, item_c, 'main0', base_landed=False)
 
         warnings = [r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING]
         assert warnings == []
@@ -1475,6 +1322,10 @@ class TestDispatchItemGuardWiring:
 
         # Dispatch must still succeed — the guard is purely observational.
         assert isinstance(result, InflightEntry), 'dispatch must succeed even when guard warns'
+        # git cannot resolve the fake base, so landedness is undecided and
+        # judged unlanded (task 9482); the record says so.
+        assert result.verify_base_divergence is not None
+        assert result.verify_base_divergence.base_landed is None
         assert result.verify_task is not None, (
             'guard is observational: it must not withhold the verify task'
         )
@@ -1484,160 +1335,6 @@ class TestDispatchItemGuardWiring:
             result.verify_task.cancel()
             with contextlib.suppress(asyncio.CancelledError, Exception):
                 await result.verify_task
-
-
-# ── task 5302: the dispatch-time verify-base detector key ────────────────────
-
-
-_DIVERGENCE_CATEGORY = 'merge_verify_base_divergence'
-
-
-async def _dispatch_on_main(
-    worker: SpeculativeMergeWorker,
-    git_ops: GitOps,
-    item: SpeculativeItem,
-    main_sha: str,
-) -> InflightEntry:
-    """Dispatch *item* for real-verify while main reads *main_sha*, then admit
-    the entry to the in-flight region as the verifier loop does.
-
-    The verify itself is a no-op (:func:`_dispatch`).
-    """
-    async def _return_main(*_args, **_kwargs) -> str:
-        return main_sha
-
-    entry = await _dispatch(worker, git_ops, item, _return_main)
-    assert isinstance(entry, InflightEntry) and entry.verify_task is not None, 'dispatch was refused'
-    _seed_frozen(worker, entry)
-    return entry
-
-
-class _FailingEscalations(RecordingEscalations):
-    """An escalation queue whose every filing raises."""
-
-    def submit(self, escalation: Any) -> None:
-        raise RuntimeError('simulated escalation-queue outage')
-
-
-async def _settle(*entries: InflightEntry) -> None:
-    """Await each entry's no-op verify task so the loop closes clean."""
-    for entry in entries:
-        if entry.verify_task is not None:
-            entry.verify_task.cancel()
-            with contextlib.suppress(asyncio.CancelledError, Exception):
-                await entry.verify_task
-
-
-@pytest.mark.asyncio
-class TestVerifyBaseDetectorKey:
-    """A divergent dispatch is published and escalated, never refused (task 5302).
-
-    The record computed at dispatch is the one ``snapshot()`` reports under
-    ``verify_base_divergences``, and its first hit files one L1.  Items are
-    speculative, as in :class:`TestDispatchItemGuardWiring`, so Mechanism 2
-    reads no main of its own.  The lane has no speculation slot, so a
-    divergent item is not restacked before the detector sees it.
-    """
-
-    def _lane(
-        self, git_ops: GitOps, config: OrchestratorConfig, git_repo: Path,
-        verifies: VerifyTasks, escalations: RecordingEscalations | None = None,
-    ) -> tuple[SpeculativeMergeWorker, RecordingEscalations]:
-        """A lane whose frozen prefix is one verifying head with merge commit 'sha-Dc'."""
-        escalations = RecordingEscalations() if escalations is None else escalations
-        worker = _no_permit_lane(git_ops, escalations)
-        _, item_d = _make_fake_item('t-d-frozen', base_sha='fake-main', merge_commit='sha-Dc',
-                                    config=config, git_repo=git_repo)
-        _seed_frozen(worker, inflight_entry(item_d, verify_task=verifies.pending()))
-        return worker, escalations
-
-    def _candidate(
-        self, task_id: str, base_sha: str, config: OrchestratorConfig, git_repo: Path,
-    ) -> SpeculativeItem:
-        _, item = _make_fake_item(task_id, base_sha=base_sha, merge_commit=f'sha-{task_id}',
-                                  config=config, git_repo=git_repo)
-        return dataclasses.replace(item, speculative=True, merge_wt=git_repo)
-
-    async def test_divergent_dispatch_is_published_and_escalated(
-        self, git_ops: GitOps, config: OrchestratorConfig, git_repo: Path, verifies: VerifyTasks,
-    ) -> None:
-        worker, escalations = self._lane(git_ops, config, git_repo, verifies)
-        item_e = self._candidate('t-e', 'wrong-base', config, git_repo)
-
-        entry = await _dispatch_on_main(worker, git_ops, item_e, 'fake-main')
-
-        published = worker.snapshot()['verify_base_divergences']
-        assert [d['request_id'] for d in published] == [item_e.request.request_id]
-        assert published[0]['expected_tip'] == 'sha-Dc'
-        filed = [e for e in escalations.filed if e.category == _DIVERGENCE_CATEGORY]
-        assert len(filed) == 1 and filed[0].level == 1
-        await _settle(entry)
-
-    async def test_a_failed_filing_neither_blocks_dispatch_nor_goes_silent(
-        self,
-        git_ops: GitOps,
-        config: OrchestratorConfig,
-        git_repo: Path,
-        caplog: pytest.LogCaptureFixture, verifies: VerifyTasks,
-    ) -> None:
-        import logging
-
-        worker, _ = self._lane(git_ops, config, git_repo, verifies, _FailingEscalations())
-        item_e = self._candidate('t-e', 'wrong-base', config, git_repo)
-
-        with caplog.at_level(logging.WARNING, logger='orchestrator.merge_lane'):
-            entry = await _dispatch_on_main(worker, git_ops, item_e, 'fake-main')
-
-        published = worker.snapshot()['verify_base_divergences']
-        assert [d['request_id'] for d in published] == [item_e.request.request_id]
-        failed = [r for r in caplog.records if 'failed to file' in r.getMessage()]
-        assert len(failed) == 1 and failed[0].levelno == logging.WARNING, failed
-        assert failed[0].exc_info is not None, 'the filing failure lost its traceback'
-        await _settle(entry)
-
-    async def test_divergent_successor_reads_as_a_chain_link_break_not_a_verify_base_string(
-        self, git_ops: GitOps, config: OrchestratorConfig, git_repo: Path, verifies: VerifyTasks,
-    ) -> None:
-        worker, _ = self._lane(git_ops, config, git_repo, verifies)
-        item_e = self._candidate('t-e', 'wrong-base', config, git_repo)
-
-        entry = await _dispatch_on_main(worker, git_ops, item_e, 'fake-main')
-
-        assert worker.snapshot()['two_layer_invariants'] == [
-            f'frozen-prefix base-chain broken at {item_e.request.request_id}: '
-            f"expected base 'sha-Dc' but item has 'wrong-base'"
-        ]
-        await _settle(entry)
-
-    async def test_open_l1_dedups_a_second_divergence(
-        self, git_ops: GitOps, config: OrchestratorConfig, git_repo: Path, verifies: VerifyTasks,
-    ) -> None:
-        """The second detection goes through the guard directly: the lane's one
-        local host is still leased to the first verify, so a second full
-        dispatch would be parked before reaching the guard."""
-        worker, escalations = self._lane(git_ops, config, git_repo, verifies)
-        first = await _dispatch_on_main(
-            worker, git_ops, self._candidate('t-e', 'wrong-base', config, git_repo), 'fake-main',
-        )
-        escalations.open_it()
-
-        item_f = self._candidate('t-f', 'wrong-base-2', config, git_repo)
-        _assert_divergence(_guard_warn(worker, item_f, 'fake-main'), item_f, 'sha-t-e', 2)
-
-        assert len([e for e in escalations.filed if e.category == _DIVERGENCE_CATEGORY]) == 1
-        await _settle(first)
-
-    async def test_dispatch_on_the_tip_records_nothing(
-        self, git_ops: GitOps, config: OrchestratorConfig, git_repo: Path, verifies: VerifyTasks,
-    ) -> None:
-        worker, escalations = self._lane(git_ops, config, git_repo, verifies)
-        item_e = self._candidate('t-e', 'sha-Dc', config, git_repo)
-
-        entry = await _dispatch_on_main(worker, git_ops, item_e, 'fake-main')
-
-        assert worker.snapshot()['verify_base_divergences'] == []
-        assert escalations.filed == []
-        await _settle(entry)
 
 
 # ── task 3206 step-7(d): FIVE-SITE PARITY for the _remerge recovery marker ───

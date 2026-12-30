@@ -32,6 +32,7 @@ from typing import NamedTuple
 
 import pytest
 from shared.fleet_coordination import Tier
+from shared.proc_group import read_stat_fields
 from shared.testing_fleet_lease import hold_sweep_lock, write_lease_body
 from shared.testing_own_time import ProcessTreeOwnTimeClock
 from shared.testing_script_virtual_clock import VirtualClock, install_virtual_clock
@@ -2356,14 +2357,9 @@ def _sweep_lock_is_free(lease_path):
 
 def _has_child_named(pid, name):
     """Whether *pid* has a direct child whose comm is *name*, read from /proc."""
-    for stat in Path("/proc").glob("[0-9]*/stat"):
-        try:
-            text = stat.read_text()
-        except OSError:
-            continue
-        comm = text[text.index("(") + 1:text.rindex(")")]
-        ppid = int(text[text.rindex(")") + 2:].split()[1])
-        if ppid == pid and comm == name:
+    for entry in Path("/proc").glob("[0-9]*"):
+        fields = read_stat_fields(entry, skip_malformed=True)
+        if fields and fields.ppid == pid and fields.comm == name:
             return True
     return False
 
@@ -4395,14 +4391,10 @@ def test_sigterm_mid_sweep_removes_its_own_requests_and_leaves_another_sweeps(tm
 def _live_group_members(pgid):
     """Pids of every non-zombie process whose process group is *pgid*, from /proc."""
     members = []
-    for stat in Path("/proc").glob("[0-9]*/stat"):
-        try:
-            text = stat.read_text()
-        except OSError:
-            continue
-        state, _ppid, pgrp = text[text.rindex(")") + 2:].split()[:3]
-        if int(pgrp) == pgid and state != "Z":
-            members.append(int(stat.parent.name))
+    for entry in Path("/proc").glob("[0-9]*"):
+        fields = read_stat_fields(entry, skip_malformed=True)
+        if fields and fields.pgrp == pgid and not fields.terminated:
+            members.append(int(entry.name))
     return members
 
 

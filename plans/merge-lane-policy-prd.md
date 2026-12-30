@@ -35,7 +35,8 @@ What an operator sees when this PRD lands:
 2. `verdict_voided` rows per landing fall from 0.78 (82/109 dequeues) to below 0.1; a `verdict_voided` row
    names the item's own commit and the killer's commit.
 3. Every `merge_verify` row carries `runner_reason` (why that host) and `base_relation`
-   (`main | stacked | rebased_head`); a cancelled verify leaves a `merge_verify_cancelled` row.
+   (`main | stacked | rebased_head`, and since task 9482 `older_main | unlanded`); a cancelled verify leaves
+   a `merge_verify_cancelled` row.
 4. `merge_heartbeat.occupancy.leases[].activity == 'finished'` on the laptop covers under 10% of heartbeat
    hours (from 33%).
 5. Median last-`merge_queued`-to-`merge_finalized done` falls from 5.4 h to under 1 h; local merge-verify
@@ -159,7 +160,8 @@ flight is built on the live in-flight tip, not on main.
 3. *The §5.3 verify-base detector* (`verify_base_detector.py::detect_verify_base_divergence`) accepts the
    newest live tip as well as the frozen-prefix tip. A deliberate walk-back past a verify-dead newer entry is
    therefore not a divergence. The frozen-prefix tip is still the recorded expected tip, so an item already
-   stacked on a red but unfinalized newer entry is not alarmed on either.
+   stacked on a red but unfinalized newer entry is not alarmed on either. Since task 9482 a base on main is
+   never a divergence (`plans/two-layer-merge-queue-prd.md` §5.3, amendment of 2026-12-16).
 4. *The cascade and gate successors.*
    - The head-failure cascade parks its dead-chained followers with their permits. They re-anchor at their
      own dispatch, in order, so the second follower stacks on the first follower's replacement
@@ -365,6 +367,10 @@ hosts in the window, summed rather than unioned because it measures cost, divide
 (`merge_finalized` done ∪ `train_merged` members). Leo chose the limit as a no-regression bar. Weekly values
 by this rule: 10-22 0.99, 10-29 1.24, 11-05 0.83, 11-12 0.90; task 8532's window reads about 0.74.
 The instrument is `scripts/merge_lane_canary.py::D12_ROWS`; it still evaluates ten rows. Task 11875.
+
+*Amended 2026-12-16 (task 9482).* The detector kind for a re-anchored item off both tips is now
+`reanchored_off_tip`. The `verify_base_frozen_tip_violations` predicate is unchanged: it is measured from void
+and discard rows (`scripts/merge_lane_canary.py::frozen_tip_violations`), not from the detector.
 
 **D13. 5056 closes with the report as its measurement; 5098 closes when this PRD commits.** 5059/7860 (the
 chain assessment and the trains human gate) stay; 7860 reads leaf ι's readout.

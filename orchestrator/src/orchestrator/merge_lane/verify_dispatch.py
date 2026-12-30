@@ -37,7 +37,7 @@ from orchestrator.merge_lane.dispatch_ports import (
     SpeculationPermits,
     VerifyFrontier,
 )
-from orchestrator.merge_lane.git_read import is_ancestor_or_raise
+from orchestrator.merge_lane.git_read import base_landed_or_none
 from orchestrator.merge_lane.halt import HaltState
 from orchestrator.merge_lane.inflight_verify import (
     InflightVerifyCall,
@@ -723,13 +723,16 @@ class VerifyDispatcher:
         no await separates the reservation from the verify task that builds the
         chain (task 7824).
         """
-        divergence, guard_main = await self._observe_verify_base(item)
-        base_on_main = await self._base_on_main(item, guard_main)
+        guard_main = await self._read_guard_main()
+        landed = await base_landed_or_none(
+            self._git_ops(), item.base_sha, guard_main, reader=f'Task {item.request.task_id}',
+        )
+        divergence = self._observe_verify_base(item, guard_main, landed)
         stacked_on, rebased_heads = self._frontier.frontier_base_commits()
         facts = MergeVerifyDispatchFacts(
             runner_reason=lease.reason,
             base_relation=classify_base_relation(
-                item.base_sha, main_sha=guard_main,
+                item.base_sha, main_sha=guard_main, base_landed=landed,
                 stacked_on=stacked_on, rebased_heads=rebased_heads,
             ),
         )
@@ -741,47 +744,31 @@ class VerifyDispatcher:
             plan=deep.plan,
             rule_plan=deep.rule_plan,
             divergence=divergence,
-            base_on_main=base_on_main,
+            base_on_main=landed is True,
         )
 
-    async def _base_on_main(self, item: RealMergeItem, guard_main: str | None) -> bool:
-        """Whether main contains *item*'s base; a failed read is logged and reads as not on main.
+    async def _read_guard_main(self) -> str | None:
+        """This dispatch's fresh main, or None on any git error (fail-open)."""
+        guard_main: str | None = None
+        with contextlib.suppress(Exception):
+            guard_main = await self._git_ops().get_main_sha()
+            self._main_tip.note_main_sha(guard_main)
+        return guard_main
 
-        Read before the chain plan: an await after it would separate the
-        plan's reservation from the verify task (see :meth:`_place`).
-        """
-        base_sha = item.base_sha
-        if not base_sha or not guard_main:
-            return False
-        if base_sha == guard_main:
-            return True
-        try:
-            return await is_ancestor_or_raise(
-                self._git_ops(), ancestor=base_sha, descendant=guard_main,
-            )
-        except Exception:
-            logger.warning(
-                'Task %s: main containment of base %s unknown; tree root unresolved',
-                item.request.task_id, base_sha, exc_info=True,
-            )
-            return False
-
-    async def _observe_verify_base(
-        self, item: RealMergeItem,
-    ) -> tuple[VerifyBaseDivergence | None, str | None]:
-        """The PRD §5.3 frozen-tip detector, fail-open on any git error.
+    def _observe_verify_base(
+        self, item: RealMergeItem, guard_main: str | None, landed: bool | None,
+    ) -> VerifyBaseDivergence | None:
+        """The PRD §5.3 verify-base detector, skipped when main was unreadable.
 
         A detector, never a refusal (esc-3206-3): INV-3 enforces soundness at
         adoption. Making the detector raise would be swallowed here, and a
         refusal returning from this window would leak the lease.
         """
-        divergence: VerifyBaseDivergence | None = None
-        guard_main: str | None = None
+        if guard_main is None:
+            return None
         with contextlib.suppress(Exception):
-            guard_main = await self._git_ops().get_main_sha()
-            self._main_tip.note_main_sha(guard_main)
-            divergence = self._frontier.verify_base_divergence(item, guard_main)
-        return divergence, guard_main
+            return self._frontier.verify_base_divergence(item, guard_main, landed)
+        return None
 
     def _start_verify(
         self, item: RealMergeItem, lease: HostLease, placement: _Placement,

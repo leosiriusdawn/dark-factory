@@ -23,6 +23,7 @@ from unittest import mock
 import pytest
 import pytest_asyncio
 from _git_fixtures import seed_repo
+from _merge_deep_scene import _external_main_bump
 from _merge_lane_fakes import (
     FakeClock,
     FakeRemoteRunner,
@@ -37,6 +38,7 @@ from _merge_lane_fakes import (
 )
 from _narrow_remote_host import DOCS_CHANGE, seeded_decision
 from _orch_helpers import wait_responsive
+from _unlanded_commit import unlanded_commit
 from shared.branch_names import QueuedBranch
 from shared.merge_evidence import Evidence, MergeEvidenceViolation
 
@@ -99,7 +101,7 @@ from orchestrator.merge_lane.types import (
 from orchestrator.merge_lane.verify_dispatch import VerifyDispatcher
 from orchestrator.merge_lane.verify_failure_outcome import DryRunInvestigationHandles
 from orchestrator.merge_lane.vouching_verdict import VouchingVerdict
-from orchestrator.merge_verify_facts import MergeVerifyDispatchFacts, RunnerReason
+from orchestrator.merge_verify_facts import BaseRelation, MergeVerifyDispatchFacts, RunnerReason
 from orchestrator.verify_cache import tree_objects
 from orchestrator.verify_runner import HostLease, RunnerUnavailable
 
@@ -164,6 +166,7 @@ class _Ports:
         self.build_gate: asyncio.Event | None = None
         self.live_trees: tuple[tested_tree.TestedTree, ...] = ()
         self.live_trees_error: BaseException | None = None
+        self.detector_calls: list[tuple[str, str, bool | None]] = []
         self._streak = 0
         self._cap_outs = 0
 
@@ -256,6 +259,12 @@ class _Ports:
         assert slot.entry is not None
         self.record('decide_successor_base', slot.entry.chain, slot.entry.tree)
 
+    def _verify_base_divergence(
+        self, item: SpeculativeItem, main: str, landed: bool | None,
+    ) -> None:
+        """Record what the §5.3 detector was handed; never a hit."""
+        self.detector_calls.append((item.request.task_id, main, landed))
+
     def _live_trees(self) -> tuple[tested_tree.TestedTree, ...]:
         if self.live_trees_error is not None:
             raise self.live_trees_error
@@ -290,7 +299,7 @@ class _Ports:
             has_inflight_verify=lambda: self.in_verify,
             frontier_depth=lambda: 0,
             frontier_base_commits=lambda: (set(), set()),
-            verify_base_divergence=lambda item, main: None,
+            verify_base_divergence=self._verify_base_divergence,
             live_trees=self._live_trees,
         )
 
@@ -1658,20 +1667,31 @@ class TestADispatchBesideAnUndecidedChainIsParked:
 
 
 @contextlib.contextmanager
-def _anchor_reasons(dispatcher: VerifyDispatcher) -> Iterator[list[object]]:
-    """The anchor reason each launched verify's dispatch facts carry, read at
-    the in-flight verify call."""
-    reasons: list[object] = []
+def _dispatch_facts(
+    dispatcher: VerifyDispatcher,
+) -> Iterator[list[MergeVerifyDispatchFacts | None]]:
+    """The dispatch facts each launched verify carries, read at the in-flight
+    verify call: what verify_runner writes onto the merge_verify row."""
+    recorded: list[MergeVerifyDispatchFacts | None] = []
     real = dispatcher.run_inflight_verify
 
     async def recording(
         *args: Any, dispatch_facts: MergeVerifyDispatchFacts | None = None, **kwargs: Any,
     ) -> InflightVerifyResult:
-        reasons.append(getattr(dispatch_facts, 'anchor_reason', None))
+        recorded.append(dispatch_facts)
         return await real(*args, dispatch_facts=dispatch_facts, **kwargs)
 
     with mock.patch.object(dispatcher, 'run_inflight_verify', recording):
+        yield recorded
+
+
+@contextlib.contextmanager
+def _anchor_reasons(dispatcher: VerifyDispatcher) -> Iterator[list[object]]:
+    """The anchor reason each launched verify's dispatch facts carry."""
+    reasons: list[object] = []
+    with _dispatch_facts(dispatcher) as recorded:
         yield reasons
+    reasons.extend(getattr(facts, 'anchor_reason', None) for facts in recorded)
 
 
 @pytest.mark.asyncio
@@ -1792,10 +1812,8 @@ class TestTheTestedTree:
     ) -> None:
         dispatcher = scene.dispatcher(FakeVerifier(passes()))
         item = await self._with_branch_tip(await scene.merged_item())
-        repo = scene.config.project_root
         old_main = item.base_sha
-        advanced = await _git(repo, 'commit-tree', f'{old_main}^{{tree}}', '-p', old_main, '-m', 'advance')
-        await _git(repo, 'update-ref', 'refs/heads/main', advanced, old_main)
+        advanced = await _external_main_bump(scene.config.project_root)
         assert await scene.git_ops.get_main_sha() == advanced
         scene.ports.in_verify = True
 
@@ -1903,6 +1921,80 @@ class TestTheTestedTree:
         assert isinstance(record.exc_info[1], GitReadFailed)
         assert record.exc_info[1].stderr
 
+
+@pytest.mark.asyncio
+class TestTheBaseRelationOnTheVerify:
+    """The merge_verify row's base_relation reads the dispatch's own
+    landedness: a landed older main and an unlanded off-frontier commit are
+    told apart (task 9482)."""
+
+    async def _relation_of(self, dispatcher: VerifyDispatcher, item: RealMergeItem) -> object:
+        with _dispatch_facts(dispatcher) as recorded:
+            await _launched(await dispatcher.dispatch(item))
+        [facts] = recorded
+        assert facts is not None
+        return facts.base_relation
+
+    async def test_a_base_on_mains_tip_is_main(self, scene: _Scene) -> None:
+        dispatcher = scene.dispatcher(FakeVerifier(passes()))
+        item = await scene.merged_item()
+        scene.ports.main = item.base_sha
+
+        assert await self._relation_of(dispatcher, item) is BaseRelation.MAIN
+
+    async def test_a_landed_base_behind_mains_tip_is_older_main(self, scene: _Scene) -> None:
+        dispatcher = scene.dispatcher(FakeVerifier(passes()))
+        item = await scene.merged_item()
+        await _external_main_bump(scene.config.project_root)
+        scene.ports.in_verify = True
+
+        assert await self._relation_of(dispatcher, item) is BaseRelation.OLDER_MAIN
+
+    async def test_an_unlanded_base_off_the_frontier_is_unlanded(self, scene: _Scene) -> None:
+        dispatcher = scene.dispatcher(FakeVerifier(passes()))
+        merged = await scene.merged_item()
+        unlanded = await unlanded_commit(scene.config.project_root, merged.base_sha)
+        item = dataclasses.replace(merged, base_sha=unlanded, speculative=True)
+
+        assert await self._relation_of(dispatcher, item) is BaseRelation.UNLANDED
+
+
+@pytest.mark.asyncio
+class TestTheDetectorReadsTheDispatchsLandedness:
+    """The §5.3 detector is handed the dispatch's own landedness, read
+    against the main it read (task 9482)."""
+
+    async def test_an_older_main_base_is_handed_as_landed(self, scene: _Scene) -> None:
+        dispatcher = scene.dispatcher(FakeVerifier(passes()))
+        item = await scene.merged_item()
+        advanced = await _external_main_bump(scene.config.project_root)
+        scene.ports.in_verify = True
+
+        await _launched(await dispatcher.dispatch(item))
+
+        assert scene.ports.detector_calls == [('vd-1', advanced, True)]
+
+    async def test_an_unlanded_commit_is_handed_as_not_landed(self, scene: _Scene) -> None:
+        dispatcher = scene.dispatcher(FakeVerifier(passes()))
+        merged = await scene.merged_item()
+        unlanded = await unlanded_commit(scene.config.project_root, merged.base_sha)
+        item = dataclasses.replace(merged, base_sha=unlanded, speculative=True)
+
+        await _launched(await dispatcher.dispatch(item))
+
+        assert scene.ports.detector_calls == [('vd-1', merged.base_sha, False)]
+
+    async def test_a_failed_main_read_skips_the_detector(self, scene: _Scene) -> None:
+        dispatcher = scene.dispatcher(FakeVerifier(passes()))
+        item = dataclasses.replace(await scene.merged_item(), speculative=True)
+
+        with mock.patch.object(
+            scene.git_ops, 'get_main_sha', side_effect=RuntimeError('main unreadable'),
+        ):
+            entry = await _launched(await dispatcher.dispatch(item))
+
+        assert scene.ports.detector_calls == []
+        assert entry.verify_task is not None
 
 
 def _plan_for(item: RealMergeItem) -> ChainPlan:

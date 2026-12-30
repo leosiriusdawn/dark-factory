@@ -64,6 +64,10 @@ class EventType(StrEnum):
     # Escalations
     escalation_created = 'escalation_created'
     escalation_resolved = 'escalation_resolved'
+    # One row per §5.3 verify-base detector hit, always; its L1 is filed at most
+    # once per open sentinel (task 9482).  task_id is the sentinel; data is
+    # defined by orchestrator/src/orchestrator/merge_lane/verify_base_detector.py::alarm_verify_base_divergence.
+    merge_verify_base_divergence = 'merge_verify_base_divergence'
     # Stale-L0 strand swept at startup (task 3172, origin records esc-5189-7
     # pending 20h58m with a workflow parked on it vs esc-5685-1 pending ~90s).
     # Emitted by Harness._dismiss_stale_escalations, once per level-0 whose

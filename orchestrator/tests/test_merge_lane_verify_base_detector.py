@@ -3,7 +3,7 @@
 A verify should start on the frozen-prefix tip.  ``detect_verify_base_divergence``
 decides, at dispatch, whether a real-verify item broke that rule and returns
 the record of it; ``alarm_verify_base_divergence`` files the record once as an
-L1.  Neither ever changes what the lane does (esc-3206-3, PRD §5.3).
+L1 and writes one event row per hit.  Neither ever changes what the lane does (esc-3206-3, PRD §5.3).
 """
 
 from __future__ import annotations
@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from _failing_escalations import FailingEscalations
 from _merge_lane_fakes import RecordingEscalations, lane_scene_config
 from _reviewer_trial_mining_fixtures import build_synthetic_runs_db
 from escalation.categories import EscalationCategory
@@ -41,7 +42,8 @@ from orchestrator.merge_lane.verify_base_detector import (
 )
 
 _WIRE_KEYS = {
-    'request_id', 'task_id', 'base_sha', 'expected_tip', 'verify_depth', 'observed_at', 'kind',
+    'request_id', 'task_id', 'base_sha', 'expected_tip', 'verify_depth', 'observed_at',
+    'base_landed', 'kind',
 }
 
 
@@ -79,9 +81,11 @@ def _real_item(
 
 def _detect(
     item: RealMergeItem | DecidedItem, expected_tip: str, *, live_tip: str | None = None,
+    base_landed: bool | None = False,
 ) -> VerifyBaseDivergence | None:
     return detect_verify_base_divergence(
-        item, expected_tip, live_tip=live_tip, verify_depth=2, observed_at=123.5,
+        item, expected_tip, live_tip=live_tip, base_landed=base_landed,
+        verify_depth=2, observed_at=123.5,
     )
 
 
@@ -99,6 +103,16 @@ class _RecordingEvents:
 
     def emit(self, event_type: EventType, **fields: Any) -> None:
         self.emitted.append((event_type, fields))
+
+
+def _hit_row(
+    divergence: VerifyBaseDivergence, *, l1: str, escalation_id: str | None,
+) -> tuple[EventType, dict[str, Any]]:
+    """The event row one detector hit writes, as ``_RecordingEvents`` keeps it."""
+    return EventType.merge_verify_base_divergence, {
+        'task_id': VERIFY_BASE_DIVERGENCE_SENTINEL,
+        'data': {**divergence.to_wire(), 'l1': l1, 'escalation_id': escalation_id},
+    }
 
 
 @pytest.mark.asyncio
@@ -141,18 +155,18 @@ class TestDetectVerifyBaseDivergence:
         assert divergence is not None
         assert divergence.kind is VerifyBaseDivergenceKind.OFF_FROZEN_TIP
 
-    async def test_a_live_tip_reanchor_off_the_tip_is_reanchor_onto_dead_tip(
+    async def test_a_live_tip_reanchor_off_the_tip_is_reanchored_off_tip(
         self, config: OrchestratorConfig,
     ) -> None:
-        """Its tip died or was vacated between re-merge and dispatch
-        (plans/merge-lane-policy-prd.md D12)."""
+        """Its tip died, was vacated or was superseded between re-merge and
+        dispatch (plans/merge-lane-policy-prd.md D12)."""
         item = _real_item(
             config, base_sha='sha-old-tip',
             remerge_base=RemergeBase('sha-old-tip', RemergeReason.LIVE_TIP),
         )
         divergence = _detect(item, 'sha-tip')
         assert divergence is not None
-        assert divergence.kind is VerifyBaseDivergenceKind.REANCHOR_ONTO_DEAD_TIP
+        assert divergence.kind is VerifyBaseDivergenceKind.REANCHORED_OFF_TIP
 
     async def test_base_on_the_tip_is_no_divergence(self, config: OrchestratorConfig) -> None:
         assert _detect(_real_item(config, base_sha=' sha-tip\n'), 'sha-tip') is None
@@ -172,7 +186,7 @@ class TestDetectVerifyBaseDivergence:
         (None, VerifyBaseDivergenceKind.OFF_FROZEN_TIP),
         (
             RemergeBase('sha-live', RemergeReason.LIVE_TIP),
-            VerifyBaseDivergenceKind.REANCHOR_ONTO_DEAD_TIP,
+            VerifyBaseDivergenceKind.REANCHORED_OFF_TIP,
         ),
     ], ids=['stacked', 'live-tip-reanchor'])
     @pytest.mark.parametrize('live_tip', [None, 'sha-other'], ids=['no-live-tip', 'neither'])
@@ -200,7 +214,56 @@ class TestDetectVerifyBaseDivergence:
             expected_tip='sha-tip',
             verify_depth=2,
             observed_at=123.5,
+            base_landed=False,
         )
+
+    @pytest.mark.parametrize('anchor', [
+        None, RemergeBase('sha-live', RemergeReason.LIVE_TIP),
+    ], ids=['ordinary', 'live-tip-reanchor'])
+    @pytest.mark.parametrize(('base_sha', 'expected_tip'), [
+        ('sha-main', 'sha-tip'),
+        ('sha-older-main', 'sha-tip'),
+        ('sha-main', 'sha-own'),
+    ], ids=['mains-tip', 'older-main', 'expected-is-own-merge-commit'])
+    async def test_a_landed_base_is_never_a_divergence(
+        self, config: OrchestratorConfig,
+        anchor: RemergeBase | None, base_sha: str, expected_tip: str,
+    ) -> None:
+        """Task 9482: a base main contains, tip or older, is a throughput
+        fact recorded on the merge_verify row, never an alarm.  The third row
+        is the reify -31/-32 shape: expected_tip is the dispatched request's
+        own merge commit ('sha-own')."""
+        item = _real_item(config, base_sha=base_sha, remerge_base=anchor)
+        assert _detect(item, expected_tip, live_tip='sha-other', base_landed=True) is None
+
+    async def test_an_undecided_base_off_both_tips_is_judged_unlanded(
+        self, config: OrchestratorConfig,
+    ) -> None:
+        divergence = _detect(_real_item(config, base_sha='sha-spec'), 'sha-tip', base_landed=None)
+        assert divergence is not None
+        assert divergence.base_landed is None
+
+    async def test_an_unlanded_base_off_both_tips_records_false(
+        self, config: OrchestratorConfig,
+    ) -> None:
+        divergence = _detect(_real_item(config, base_sha='sha-spec'), 'sha-tip', base_landed=False)
+        assert divergence is not None
+        assert divergence.base_landed is False
+
+    async def test_the_2026_12_02_specimen_is_reanchored_off_tip(
+        self, config: OrchestratorConfig,
+    ) -> None:
+        """A live-tip re-anchor whose tip is still live but superseded by a
+        newer frozen tip: neither tip at dispatch, and the kind names no death
+        (plans/merge-lane-base-choice-early-trigger-2026-12-02.md)."""
+        item = _real_item(
+            config, base_sha='sha-superseded',
+            remerge_base=RemergeBase('sha-superseded', RemergeReason.LIVE_TIP),
+        )
+        divergence = _detect(item, 'sha-newer-tip', live_tip='sha-newer-tip')
+        assert divergence is not None
+        assert divergence.kind is VerifyBaseDivergenceKind.REANCHORED_OFF_TIP
+        assert divergence.kind.value == 'reanchored_off_tip'
 
     async def test_divergence_is_immutable(self, config: OrchestratorConfig) -> None:
         divergence = _divergence(config)
@@ -222,10 +285,31 @@ class TestDetectVerifyBaseDivergence:
 
 @pytest.mark.asyncio
 class TestAlarmVerifyBaseDivergence:
-    """A divergence is filed once as a dedup'd L1; nothing else happens."""
+    """A divergence is filed once as a dedup'd L1, and every hit writes one
+    ``merge_verify_base_divergence`` row naming what became of its L1 (task
+    9482); nothing else happens."""
 
-    async def test_no_queue_is_a_no_op(self, config: OrchestratorConfig) -> None:
+    async def test_no_queue_and_no_store_is_a_no_op(self, config: OrchestratorConfig) -> None:
         alarm_verify_base_divergence(None, _divergence(config))
+
+    async def test_a_hit_with_no_queue_is_still_recorded(self, config: OrchestratorConfig) -> None:
+        events = _RecordingEvents()
+        divergence = _divergence(config)
+
+        alarm_verify_base_divergence(None, divergence, event_store=events)
+
+        assert events.emitted == [_hit_row(divergence, l1='not_filed', escalation_id=None)]
+
+    async def test_a_hit_whose_filing_raises_is_recorded_and_the_error_propagates(
+        self, config: OrchestratorConfig,
+    ) -> None:
+        events = _RecordingEvents()
+        divergence = _divergence(config)
+
+        with pytest.raises(RuntimeError, match='simulated escalation-queue outage'):
+            alarm_verify_base_divergence(FailingEscalations(), divergence, event_store=events)
+
+        assert events.emitted == [_hit_row(divergence, l1='not_filed', escalation_id=None)]
 
     async def test_files_one_l1_naming_the_request_and_both_shas(
         self, config: OrchestratorConfig,
@@ -257,12 +341,13 @@ class TestAlarmVerifyBaseDivergence:
         alarm_verify_base_divergence(escalations, divergence)
 
         [filed] = escalations.filed
-        assert 'reanchor_onto_dead_tip' in filed.summary
+        assert 'reanchored_off_tip' in filed.summary
 
-    async def test_filing_emits_one_self_describing_event(
+    async def test_filing_emits_one_self_describing_event_then_the_hit_row(
         self, config: OrchestratorConfig,
     ) -> None:
-        """The event carries the record plus what an escalation reader keys on."""
+        """The escalation event carries the record plus what an escalation
+        reader keys on; the hit row names the L1 it filed."""
         escalations = RecordingEscalations()
         events = _RecordingEvents()
         divergence = _divergence(config)
@@ -282,7 +367,7 @@ class TestAlarmVerifyBaseDivergence:
                     'summary': filed.summary,
                 },
             },
-        )]
+        ), _hit_row(divergence, l1='filed', escalation_id=filed.id)]
 
     async def test_a_hit_is_not_charged_to_the_dispatched_task_as_a_reviewer_miss(
         self, config: OrchestratorConfig, tmp_path: Path,
@@ -298,22 +383,28 @@ class TestAlarmVerifyBaseDivergence:
 
         alarm_verify_base_divergence(RecordingEscalations(), divergence, event_store=events)
 
-        assert [
-            (row['task_id'], row['data']['task_id'])
-            for row in events.fetch_events_by_type(EventType.escalation_created)
-        ] == [(VERIFY_BASE_DIVERGENCE_SENTINEL, divergence.task_id)]
+        for event_type in (
+            EventType.escalation_created, EventType.merge_verify_base_divergence,
+        ):
+            assert [
+                (row['task_id'], row['data']['task_id'])
+                for row in events.fetch_events_by_type(event_type)
+            ] == [(VERIFY_BASE_DIVERGENCE_SENTINEL, divergence.task_id)], event_type
         assert mine_fn_candidates(db) == []
 
-    async def test_open_l1_suppresses_a_second_filing(
+    async def test_open_l1_suppresses_a_second_filing_but_not_its_record(
         self, config: OrchestratorConfig,
     ) -> None:
         escalations = RecordingEscalations(open_l1=True)
         events = _RecordingEvents()
+        divergence = _divergence(config)
 
-        alarm_verify_base_divergence(escalations, _divergence(config), event_store=events)
+        alarm_verify_base_divergence(escalations, divergence, event_store=events)
 
         assert escalations.filed == []
-        assert events.emitted == []
+        assert events.emitted == [
+            _hit_row(divergence, l1='covered_by_open_l1', escalation_id=None),
+        ]
 
 
 def test_category_is_registered() -> None:

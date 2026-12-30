@@ -87,8 +87,11 @@ class VerifyFrontier:
     frontier_depth: Callable[[], int]
     frontier_base_commits: Callable[[], tuple[set[str], set[str]]]
     """``(stacked_on, rebased_heads)`` of the frozen verify frontier."""
-    verify_base_divergence: Callable[[SpeculativeItem, str], VerifyBaseDivergence | None]
-    """The frozen-tip detector: it observes, logs and escalates, never refuses."""
+    verify_base_divergence: Callable[
+        [SpeculativeItem, str, bool | None], VerifyBaseDivergence | None
+    ]
+    """The verify-base detector of ``(item, main_sha, base_landed)``: it
+    observes, logs and escalates, never refuses."""
     live_trees: Callable[[], tuple[TestedTree, ...]]
     """The tested trees of the frozen in-flight entries, those already published."""
 

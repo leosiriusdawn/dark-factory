@@ -1202,16 +1202,16 @@ class TestDropGuardJudgesTheMergedBranch:
                 cwd=git_ops.project_root,
             )
 
-    async def test_a_speculative_conflict_on_a_dead_base_is_recorded_stale(
+    async def test_a_speculative_conflict_on_a_dead_base_is_recorded_unlanded(
         self, git_ops: GitOps, config: OrchestratorConfig, tmp_path: Path,
     ):
         """A conflict against a speculative base that never landed and is on
-        no in-flight frontier names that base, and relates it as stale (task 10719)."""
+        no in-flight frontier names that base, and relates it as unlanded (tasks 10719, 9482)."""
         spec_base, outcome = await _conflict_on_a_dead_base(git_ops, config, tmp_path)
 
         base = outcome.conflict_base
         assert base is not None
-        assert (base.sha, base.relation, base.depth) == (spec_base, BaseRelation.STALE, 0)
+        assert (base.sha, base.relation, base.depth) == (spec_base, BaseRelation.UNLANDED, 0)
 
     async def test_a_conflict_whose_main_cannot_be_read_stays_a_conflict(
         self, git_config: GitConfig, git_repo: Path, config: OrchestratorConfig, tmp_path: Path,

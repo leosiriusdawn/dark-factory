@@ -595,7 +595,7 @@ class TestRow2:
             status = (await run.run.outcome(request)).status
 
         assert status == 'done'
-        assert BaseRelation(verifies(scene, 'X')[0]['base_relation']) is BaseRelation.STALE
+        assert BaseRelation(verifies(scene, 'X')[0]['base_relation']) is BaseRelation.OLDER_MAIN
         tree = observations(scene, 'X')[0]['tree']
         assert moving.moved_to is not None
         assert tree['root_commit'] == tree['base_commit'] == moving.moved_from

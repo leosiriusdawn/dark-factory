@@ -36,48 +36,89 @@ from orchestrator.merge_verify_facts import (
 class TestClassifyBaseRelation:
     def test_base_equal_to_main_is_main(self) -> None:
         assert classify_base_relation(
-            'm1', main_sha='m1', stacked_on=set(), rebased_heads=set(),
+            'm1', main_sha='m1', base_landed=True,
+            stacked_on=set(), rebased_heads=set(),
+        ) is BaseRelation.MAIN
+
+    @pytest.mark.parametrize('base_landed', [True, False, None])
+    def test_base_equal_to_main_is_main_whatever_landedness_says(
+        self, base_landed: bool | None,
+    ) -> None:
+        assert classify_base_relation(
+            'm1', main_sha='m1', base_landed=base_landed,
+            stacked_on=set(), rebased_heads=set(),
         ) is BaseRelation.MAIN
 
     def test_base_on_a_rebased_head_is_rebased_head(self) -> None:
         assert classify_base_relation(
-            'r1', main_sha='m1', stacked_on=set(), rebased_heads={'r1'},
+            'r1', main_sha='m1', base_landed=False,
+            stacked_on=set(), rebased_heads={'r1'},
         ) is BaseRelation.REBASED_HEAD
 
     def test_rebased_head_is_checked_before_stacked(self) -> None:
         assert classify_base_relation(
-            'x1', main_sha='m1', stacked_on={'x1'}, rebased_heads={'x1'},
+            'x1', main_sha='m1', base_landed=False,
+            stacked_on={'x1'}, rebased_heads={'x1'},
         ) is BaseRelation.REBASED_HEAD
 
     def test_base_on_an_inflight_merge_commit_is_stacked(self) -> None:
         assert classify_base_relation(
-            's1', main_sha='m1', stacked_on={'s1'}, rebased_heads=set(),
+            's1', main_sha='m1', base_landed=False,
+            stacked_on={'s1'}, rebased_heads=set(),
         ) is BaseRelation.STACKED
 
-    def test_base_off_main_and_off_the_frontier_is_stale(self) -> None:
+    def test_frontier_relations_win_over_a_landed_base(self) -> None:
         assert classify_base_relation(
-            'old', main_sha='m1', stacked_on={'s1'}, rebased_heads={'r1'},
-        ) is BaseRelation.STALE
+            's1', main_sha='m1', base_landed=True,
+            stacked_on={'s1'}, rebased_heads=set(),
+        ) is BaseRelation.STACKED
+        assert classify_base_relation(
+            'r1', main_sha='m1', base_landed=True,
+            stacked_on=set(), rebased_heads={'r1'},
+        ) is BaseRelation.REBASED_HEAD
+
+    def test_a_landed_base_behind_mains_tip_is_older_main(self) -> None:
+        assert classify_base_relation(
+            'old', main_sha='m1', base_landed=True,
+            stacked_on={'s1'}, rebased_heads={'r1'},
+        ) is BaseRelation.OLDER_MAIN
+
+    def test_an_unlanded_base_off_the_frontier_is_unlanded(self) -> None:
+        assert classify_base_relation(
+            'old', main_sha='m1', base_landed=False,
+            stacked_on={'s1'}, rebased_heads={'r1'},
+        ) is BaseRelation.UNLANDED
+
+    def test_undecided_landedness_is_unknown_not_stale(self) -> None:
+        assert classify_base_relation(
+            'old', main_sha='m1', base_landed=None,
+            stacked_on={'s1'}, rebased_heads={'r1'},
+        ) is None
 
     def test_unreadable_main_and_unknown_base_is_unknown(self) -> None:
         assert classify_base_relation(
-            'old', main_sha=None, stacked_on={'s1'}, rebased_heads={'r1'},
+            'old', main_sha=None, base_landed=None,
+            stacked_on={'s1'}, rebased_heads={'r1'},
         ) is None
 
     def test_unreadable_main_still_classifies_a_stacked_base(self) -> None:
         assert classify_base_relation(
-            's1', main_sha=None, stacked_on={'s1'}, rebased_heads=set(),
+            's1', main_sha=None, base_landed=None,
+            stacked_on={'s1'}, rebased_heads=set(),
         ) is BaseRelation.STACKED
 
     def test_whitespace_around_shas_is_stripped(self) -> None:
         assert classify_base_relation(
-            ' m1\n', main_sha='m1\n', stacked_on=set(), rebased_heads=set(),
+            ' m1\n', main_sha='m1\n', base_landed=True,
+            stacked_on=set(), rebased_heads=set(),
         ) is BaseRelation.MAIN
         assert classify_base_relation(
-            's1\n', main_sha='m1', stacked_on={' s1 '}, rebased_heads=set(),
+            's1\n', main_sha='m1', base_landed=False,
+            stacked_on={' s1 '}, rebased_heads=set(),
         ) is BaseRelation.STACKED
         assert classify_base_relation(
-            'r1 ', main_sha='m1', stacked_on=set(), rebased_heads={'\nr1'},
+            'r1 ', main_sha='m1', base_landed=False,
+            stacked_on=set(), rebased_heads={'\nr1'},
         ) is BaseRelation.REBASED_HEAD
 
 
@@ -286,7 +327,8 @@ class TestClosedVocabulary:
 
     def test_base_relation_values(self) -> None:
         assert {b.value for b in BaseRelation} == {
-            'main', 'stacked', 'rebased_head', 'stale',
+            'main', 'stacked', 'rebased_head', 'stale', 'older_main',
+            'unlanded',
         }
 
     def test_chain_depth_basis_values(self) -> None:
