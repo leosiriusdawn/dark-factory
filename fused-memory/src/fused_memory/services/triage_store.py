@@ -21,7 +21,7 @@ import secrets
 import sqlite3
 import uuid
 from collections.abc import AsyncIterator, Mapping, Sequence
-from datetime import UTC, datetime, timedelta
+from datetime import datetime, timedelta
 from enum import StrEnum
 from pathlib import Path
 from types import MappingProxyType
@@ -78,8 +78,13 @@ from fused_memory.services.triage_evidence import (
     require_cause,
     require_gap_in,
 )
+from fused_memory.services.triage_measurements import TriageMeasurements
 from fused_memory.services.triage_observation import ShadowVerdict, TrialMeasures
-from fused_memory.services.triage_store_schema import SchemaMismatch, ensure_schema
+from fused_memory.services.triage_store_schema import (
+    SchemaMismatch,
+    ensure_schema,
+    utc_stamp,
+)
 from fused_memory.utils.private_file import (
     PrivateFileFault,
     PrivateFileRefused,
@@ -160,13 +165,6 @@ class TriageStoreUnavailable(RuntimeError):
         super().__init__(f'triage store {operation}: {reason.value}{detail}')
 
 
-def _stamp(at: datetime) -> str:
-    """A fixed-width UTC instant, so stored instants compare and sort as text."""
-    if at.tzinfo is None:
-        raise ValueError('the triage store keeps aware instants only')
-    return at.astimezone(UTC).isoformat(timespec='microseconds')
-
-
 def _instant(stamp: str) -> datetime:
     return datetime.fromisoformat(stamp)
 
@@ -227,8 +225,8 @@ def _trial_values(trial: TrialRecord) -> tuple:
     return (
         trial.key.write_key, trial.key.lifetime, trial.epoch_id, trial.phase_version,
         trial.write_op_id, trial.project_id, trial.bucket, trial.priority.value, trial.state.value,
-        trial.work.value, _stamp(trial.offered_at),
-        None if trial.settled_at is None else _stamp(trial.settled_at),
+        trial.work.value, utc_stamp(trial.offered_at),
+        None if trial.settled_at is None else utc_stamp(trial.settled_at),
         trial.stored_id, trial.parent_id, trial.parent_sha256, trial.child_sha256,
         trial.linked_parent_id, trial.related_earlier_id,
     )
@@ -587,7 +585,7 @@ async def _apply_transition(
         raise _Refused(TransitionRefusal.STALE_VERSION, current)
     if not may_transition(current.phase, target):
         raise _Refused(TransitionRefusal.ILLEGAL_EDGE, current)
-    stamp = _stamp(at)
+    stamp = utc_stamp(at)
     async with unit.execute(
         'UPDATE epochs SET phase = ?, version = version + 1, phase_started_at = ?, live = ?'
         ' WHERE epoch_id = ? AND version = ?',
@@ -661,11 +659,17 @@ class TriageStore:
         self._busy_timeout_ms = busy_timeout_ms
         self._access: AtomicConnection | None = None
         self._lifecycle = asyncio.Lock()
+        self._measurements = TriageMeasurements(write=self._write, read=self._read)
 
     @classmethod
     def in_data_dir(cls, data_dir: Path, **kwargs) -> TriageStore:
         """The store at ``<data_dir>/write_triage.db``; *data_dir* is the resolved data directory."""
         return cls(data_dir / STORE_FILENAME, **kwargs)
+
+    @property
+    def measurements(self) -> TriageMeasurements:
+        """The latency samples and overdue-repair days this file holds, over this store's own units."""
+        return self._measurements
 
     @contextlib.asynccontextmanager
     async def _bounded(self, operation: str) -> AsyncIterator[None]:
@@ -778,7 +782,7 @@ class TriageStore:
         an epoch is still live, or the latest epoch is not
         *request.expected_prior_epoch*. A fresh epoch draws a fresh routing salt.
         """
-        stamp = _stamp(request.at)
+        stamp = utc_stamp(request.at)
         state = EpochState(
             epoch_id=uuid.uuid4().hex,
             phase=Phase.BASELINE,
@@ -911,7 +915,7 @@ class TriageStore:
         self, epoch_id: str, source: WatermarkSource, position: int, at: datetime,
     ) -> int:
         """Persist an equal or higher *position*; a lower one raises ValueError and changes nothing."""
-        stamp = _stamp(at)
+        stamp = utc_stamp(at)
         async with self._write('advance_watermark') as unit:
             known = list(await unit.execute_fetchall(
                 'SELECT 1 FROM epochs WHERE epoch_id = ?', (epoch_id,),
@@ -927,8 +931,8 @@ class TriageStore:
         :class:`Receipt` settles it. A pair whose parent was erased keeps its
         ids and digests on the trial but stores no text.
         """
-        stamp = _stamp(offer.at)
-        window_start = _stamp(offer.at - self._replay_window)
+        stamp = utc_stamp(offer.at)
+        window_start = utc_stamp(offer.at - self._replay_window)
         async with self._write('offer') as unit:
             epoch = await _latest_epoch(unit)
             if epoch is None or epoch.epoch_id != offer.epoch_id or epoch.phase not in TRIAL_PHASES:
@@ -1027,7 +1031,7 @@ class TriageStore:
                 return SettleResult(SettleOutcome.STILL_PENDING, trial)
             ending = _receipt_ending(receipt)
             work, erased = await _settle_pair(unit, trial, ending, receipt)
-            settled_stamp = _stamp(receipt.at)
+            settled_stamp = utc_stamp(receipt.at)
             stored = ending.state is TrialState.SETTLED
             settled = dataclasses.replace(
                 trial,
@@ -1124,7 +1128,7 @@ class TriageStore:
         resume, resume_params = '', ()
         if after is not None:
             resume = ' AND (t.settled_at, t.write_key, t.lifetime) > (?, ?, ?)'
-            resume_params = (_stamp(after.settled_at), after.write_key, after.lifetime)
+            resume_params = (utc_stamp(after.settled_at), after.write_key, after.lifetime)
         async with self._read('evaluated_trials') as access:
             rows = await access.read_all(
                 f'SELECT {_TRIAL_JOIN_COLUMNS}, m.measures_json, v.verdict_json,'
@@ -1176,7 +1180,7 @@ class TriageStore:
         total = sum(len(ids) for ids in audit.gaps.values())
         if total:
             require_page(total)
-        stamp = _stamp(audit.at)
+        stamp = utc_stamp(audit.at)
         async with self._write('record_journal_audit') as unit:
             if await _first(unit, 'SELECT 1 FROM epochs WHERE epoch_id = ?', (audit.epoch_id,)) is None:
                 raise ValueError(f'no epoch {audit.epoch_id!r} to hold a journal audit')
@@ -1205,7 +1209,7 @@ class TriageStore:
         if not unique:
             return 0
         require_page(len(unique))
-        stamp = _stamp(at)
+        stamp = utc_stamp(at)
         async with self._write('record_unenrolled') as unit:
             if await _first(unit, 'SELECT 1 FROM epochs WHERE epoch_id = ?', (epoch_id,)) is None:
                 raise ValueError(f'no epoch {epoch_id!r} to hold an unenrolled offer')
@@ -1285,8 +1289,8 @@ class TriageStore:
         truncates again.
         """
         page = require_page(limit)
-        pair_cutoff = _stamp(now - self._limits.pair_text_retention)
-        hold_cutoff = _stamp(now - self._limits.receipt_hold)
+        pair_cutoff = utc_stamp(now - self._limits.pair_text_retention)
+        hold_cutoff = utc_stamp(now - self._limits.receipt_hold)
         async with self._write('purge_expired') as unit:
             deleted = await _drop_pairs(
                 unit,
@@ -1313,7 +1317,7 @@ class TriageStore:
         already committed. A retry is safe: it finds nothing more to delete,
         keeps the later erasure time, and truncates again.
         """
-        stamp = _stamp(at)
+        stamp = utc_stamp(at)
         bound = 'SELECT write_key, lifetime FROM trial_pairs WHERE parent_id = ? OR child_id = ?'
         async with self._write('erase_memory') as unit:
             await unit.execute(

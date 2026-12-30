@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import Iterable
+from datetime import UTC, datetime
 
 import aiosqlite
 
@@ -191,6 +192,13 @@ def _created_tables(statements: Iterable[str]) -> frozenset[str]:
 
 
 REQUIRED_TABLES: frozenset[str] = _created_tables(_DDL)
+
+
+def utc_stamp(at: datetime) -> str:
+    """How an instant is stored: fixed-width UTC, so stored instants compare and sort as text."""
+    if at.tzinfo is None:
+        raise ValueError('the triage store keeps aware instants only')
+    return at.astimezone(UTC).isoformat(timespec='microseconds')
 
 
 class SchemaMismatch(Exception):
