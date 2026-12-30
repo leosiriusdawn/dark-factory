@@ -137,52 +137,44 @@ def _file_l1(
         level=1,
         category=EscalationCategory.MERGE_VERIFY_BASE_DIVERGENCE,
         summary=(
-            f'Merge verify dispatched off the frozen-prefix tip ({divergence.kind.value}): '
+            f'Merge verify dispatched on an unlanded base off both the frozen-prefix '
+            f'and live tips ({divergence.kind.value}): '
             f'{divergence.request_id} (task {divergence.task_id}) verifies on '
             f'{divergence.base_sha!r}, expected {divergence.expected_tip!r}'
         ),
         detail=(
-            'A real verify started on a base that was neither the frozen-prefix '
-            'tip nor the newest live tip at dispatch (PRD §5.3).  The record, '
+            'A real verify started on an unlanded base that was neither the '
+            'frozen-prefix tip nor the newest live tip at dispatch (PRD §5.3).  '
+            'base_landed is False when main did not contain the base, and None '
+            'when git could not decide, which is judged unlanded.  The record, '
             "also in the lane's "
             "snapshot()['verify_base_divergences']:\n\n"
             + '\n'.join(f'- {key}: {value!r}' for key, value in wire.items())
-            + '\n\nThe verify was not refused and the lane changed nothing '
+            + '\n\nEvery hit, including those this L1 covers while it is open, has '
+            'a runs.db merge_verify_base_divergence row with task_id '
+            f"{sentinel}: read the rows since this L1's created_at.  A base on "
+            'main is recorded on the merge_verify row (base_relation main or '
+            'older_main) and never escalated.\n\n'
+            'The verify was not refused and the lane changed nothing '
             '(esc-3206-3).  If the verdict is built on a dead base, INV-3 '
             'voids it at adoption.'
         ),
         suggested_action=(
-            'Triage which of four sources produced the hit.  (1) expected_tip '
-            'is the merge commit of a head that was already requeued or '
-            'dropped: the frozen-prefix liveness rule has regressed (PRD §5.3 '
-            'class (a), task 5302).  (2) expected_tip is the merge commit of a '
-            'head that was never vacated and is stuck in finalizing or '
-            'gate_reverify, including a head whose own merge commit was '
-            'recorded dead on a rebased landing (merge_lane/worker.py::'
-            'SpeculativeMergeWorker::_land_rebased_or_park_gate, ticket '
-            'tkt_0RWKN8Q02REA5YEFNQX4WDJRJT): a phantom tip the liveness rule '
-            'cannot see, and the item itself is fine.  (3) Neither, and '
-            'base_sha is not main at dispatch: the item was stacked on a '
-            'speculative-only base, a genuine class-(d) violation: find the '
-            'path that built it.  (4) Neither, and base_sha is main at '
-            'dispatch while the frozen prefix was non-empty: the merger '
-            'dequeued a fresh request without the live frozen tip.  Task 10851 '
-            'closes three paths: a speculative request that built nothing '
-            'consumed the stack tip, a vacated newest frontier entry hid an '
-            "older live tip, and a fresh dequeue stacked beside the merger's "
-            'own build still waiting for a host (merge_lane/'
-            'speculation_controller.py::SpeculationController.on_dequeue, '
-            'merge_lane/worker.py::SpeculativeMergeWorker::_newest_live_tip, '
-            'merge_lane/speculation_controller.py::fresh_dequeue_offer).  '
-            'A new hit names a path that still loses it, a dequeue that found '
-            'no free speculation permit, or a dequeue just after the '
-            "merger's newest build died: merge_lane/speculation_controller.py::"
-            'fresh_dequeue_offer offers no tip then, so it falls to main by '
-            'design.  A recovery re-merge '
-            'that fell to main is exempt and the cached main is never read, '
-            'so neither explains a hit; a reanchored_off_tip hit means a '
-            're-anchored tip died or was vacated between re-merge and '
-            'dispatch (expected 0; plans/merge-lane-policy-prd.md D12).'
+            'Triage which of four sources produced the hit.\n'
+            '(1) base_landed is None: git could not decide.  Run `git merge-base '
+            '--is-ancestor <base_sha> main`; if main contains the base, the hit '
+            'is benign.\n'
+            '(2) base_sha is a commit the INV-3 dead-base ledger holds: the '
+            'dispatch-time dead-base re-merge missed it (the class of task '
+            '8933).\n'
+            '(3) base_sha is the commit of a frontier entry below the live tip, '
+            'or of no frontier entry: the item was built on a non-live '
+            "speculative base.  Read its merge_verify row's anchor_reason "
+            '(no_permit means it verified as built for want of a permit) and '
+            'find the path that built it.\n'
+            '(4) kind is reanchored_off_tip: a recovery re-merge whose '
+            're-anchored tip died, was vacated or was superseded between '
+            're-merge and dispatch (plans/merge-lane-policy-prd.md D12).'
         ),
     )
     escalation_queue.submit(esc)
