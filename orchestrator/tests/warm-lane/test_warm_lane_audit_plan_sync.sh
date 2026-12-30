@@ -111,6 +111,13 @@ _row_has() { grep -qE " $2( |\$)" <<<"$(_row "$1")"; }
 # _row_value LANE KEY — KEY's value on LANE's table row in $OUT.
 _row_value() { _row "$1" | tr ' ' '\n' | sed -n "s/^$2=//p"; }
 
+_occupancy_partition_holds() {
+    _partition_holds \
+        "$(_headroom_field "$OUT" resident)" "$(_headroom_field "$OUT" live)" \
+        "$(_headroom_field "$OUT" pinned)" "$(_headroom_field "$OUT" quarantined)" \
+        "$(_headroom_field "$OUT" free)"
+}
+
 _all_equal() {
     local value
     for value in "${@:2}"; do
@@ -190,10 +197,7 @@ assert "R5c: a not-JSON plan record reports plan_sync=UNKNOWN" \
 assert "R5d: HEADROOM still reports every resident despite the corrupt records" \
     test "$(_headroom_field "$OUT" resident)" = 5
 assert "R5e: the partition identity still holds with corrupt records present" \
-    _partition_holds \
-    "$(_headroom_field "$OUT" resident)" "$(_headroom_field "$OUT" live)" \
-    "$(_headroom_field "$OUT" pinned)" "$(_headroom_field "$OUT" quarantined)" \
-    "$(_headroom_field "$OUT" free)"
+    _occupancy_partition_holds
 assert "R6b/R6c: an ABSENT anchor object reports plan_sync=UNKNOWN, never STRANDED" \
     _row_has _lane-absent plan_sync=UNKNOWN
 assert "R7a/R7b: an all-pending plan reports plan_sync=- (nothing recorded yet), not UNKNOWN" \
@@ -303,10 +307,10 @@ assert "R33/R33b: a MERGE-COMMIT anchor reports plan_sync=UNKNOWN, never STRANDE
     _row_has _lane-mergeanchor plan_sync=UNKNOWN
 
 # ──────────────────────────────────────────────────────────────────────────────
-# Block R14-R15 — one lane per verdict, in both formats
+# Block R11-R15 — the HEADROOM counters, over one lane per verdict, in both formats
 # ──────────────────────────────────────────────────────────────────────────────
 echo ""
-echo "--- Block R14-R15: --format json agrees with the table ---"
+echo "--- Block R11-R15: plan_* counters, and --format json agrees with the table ---"
 
 R11_MOUNT="$_POOLS/r11"
 mkdir -p "$R11_MOUNT"
@@ -320,24 +324,62 @@ make_plan "$R11_MOUNT/_lane-c-stranded" 9022 "step:step-1:done:${R11_STR:0:10}"
 make_lane "$R11_MOUNT/_lane-c-unknown" "task/9023"
 _r_commit "$R11_MOUNT/_lane-c-unknown" unknown-work
 make_plan_raw "$R11_MOUNT/_lane-c-unknown" 'not json at all'
+# R12b's control: what the classifier reads is the same as for the stranded lane.
 make_lane "$R11_MOUNT/_lane-c-none" "task/9024"
 _r_commit "$R11_MOUNT/_lane-c-none" none-work
 
-_LANE_VERDICTS_PY='
-import json, sys
-lanes = {lane["lane"]: lane["plan_sync"] for lane in json.load(sys.stdin)["lanes"]}
-assert lanes == dict(arg.split("=") for arg in sys.argv[1:]), lanes
-'
+_PLAN_COUNTERS=(plan_stranded plan_unknown plan_rewritten plan_mismatch)
+
+# _counts_its_rows KEY FIELD — HEADROOM KEY is the number of rows carrying FIELD,
+# and there is at least one.
+_counts_its_rows() {
+    local rows
+    rows="$(grep -cE "^lane=.* $2( |\$)" <<<"$OUT")" || return 1
+    [ "$(_headroom_field "$OUT" "$1")" = "$rows" ]
+}
+_plan_counters_in_table() {
+    local key
+    for key in "${_PLAN_COUNTERS[@]}"; do
+        printf '%s=%s ' "$key" "$(_headroom_field "$OUT" "$key")"
+    done
+}
 
 run_helper --mount "$R11_MOUNT"
+
+assert "R11-0: exit 0" test "$RC" -eq 0
+assert "R11a/R11d: HEADROOM plan_stranded equals the number of STRANDED rows" \
+    _counts_its_rows plan_stranded plan_sync=STRANDED
+assert "R11b: HEADROOM plan_unknown equals the number of UNKNOWN rows" \
+    _counts_its_rows plan_unknown plan_sync=UNKNOWN
+assert "R11c/R11e: HEADROOM plan_rewritten equals the number of REWRITTEN rows" \
+    _counts_its_rows plan_rewritten plan_sync=REWRITTEN
+assert "R12a: the normative partition identity still holds with the new cross-cuts present" \
+    _occupancy_partition_holds
+assert "R12b/R12c: a STRANDED lane's classification is IDENTICAL to its otherwise-identical unflagged twin's (ref integrity is orthogonal to occupancy)" \
+    _all_equal PRESERVED-OK \
+    "$(_row_value _lane-c-stranded classification)" "$(_row_value _lane-c-none classification)"
+assert "R13a/R13b/R13c: the new counters come AFTER budget_gib on a HEADROOM line that still BEGINS resident= (appended, never interposed)" \
+    grep -qE '^HEADROOM resident=.* budget_gib=[0-9]+ plan_stranded=' <<<"$OUT"
+
+R11_COUNTERS_IN_TABLE="$(_plan_counters_in_table)"
 R11_STRANDED_IN_TABLE="$(_row_value _lane-c-stranded plan_sync)"
 R11_REWRITTEN_IN_TABLE="$(_row_value _lane-c-rewritten plan_sync)"
 
 run_helper --mount "$R11_MOUNT" --format json
 assert "R14-0: exit 0 (json format)" test "$RC" -eq 0
-assert "R14: each lane object carries plan_sync" \
-    _py_json_check "$OUT" -c "$_LANE_VERDICTS_PY" _lane-c-ok=OK _lane-c-rewritten=REWRITTEN \
-    _lane-c-stranded=STRANDED _lane-c-unknown=UNKNOWN _lane-c-none=-
+assert "R14: each lane object carries plan_sync and the headroom object carries the plan_* counters, agreeing with the rows" \
+    _py_json_check "$OUT" -c '
+import json, sys
+report = json.load(sys.stdin)
+headroom = report["headroom"]
+verdicts = {lane["lane"]: lane["plan_sync"] for lane in report["lanes"]}
+assert verdicts == dict(arg.split("=") for arg in sys.argv[1:]), verdicts
+for verdict in ("STRANDED", "UNKNOWN", "REWRITTEN"):
+    counted = headroom["plan_" + verdict.lower()]
+    assert counted == list(verdicts.values()).count(verdict) == 1, (verdict, headroom)
+occupied = sum(headroom[key] for key in ("live", "pinned", "quarantined", "free"))
+assert headroom["resident"] == occupied, headroom
+' _lane-c-ok=OK _lane-c-rewritten=REWRITTEN _lane-c-stranded=STRANDED _lane-c-unknown=UNKNOWN _lane-c-none=-
 _json_plan_sync() {
     _py_json_check "$OUT" -c '
 import json, sys
@@ -347,6 +389,13 @@ assert "R15a: the STRANDED lane's verdict is identical in the table and in JSON"
     _all_equal STRANDED "$R11_STRANDED_IN_TABLE" "$(_json_plan_sync _lane-c-stranded)"
 assert "R15b: the REWRITTEN lane's verdict is identical in the table and in JSON" \
     _all_equal REWRITTEN "$R11_REWRITTEN_IN_TABLE" "$(_json_plan_sync _lane-c-rewritten)"
+assert "R15c: the plan_* counters are identical in the table and in JSON" \
+    _py_json_check "$OUT" -c '
+import json, sys
+headroom = json.load(sys.stdin)["headroom"]
+in_json = " ".join("%s=%d" % (key, headroom[key]) for key in sys.argv[2:])
+assert in_json == sys.argv[1].strip(), (in_json, sys.argv[1])
+' "$R11_COUNTERS_IN_TABLE" "${_PLAN_COUNTERS[@]}"
 
 # ──────────────────────────────────────────────────────────────────────────────
 # Block R16-R18 — the plan_task column
@@ -383,5 +432,9 @@ assert "R18b/R18d: a lane with no plan reports plan_task=-" \
     _row_has _lane-bind-noplan plan_task=-
 assert "R18c/R18d: a lane on a non-task/ branch reports plan_task=-" \
     _row_has _lane-bind-mainbranch plan_task=-
+assert "R18e/R18f: HEADROOM plan_mismatch equals the number of MISMATCH rows" \
+    _counts_its_rows plan_mismatch plan_task=MISMATCH
+assert "R18g: plan_mismatch is a cross-cut too — the occupancy partition is untouched" \
+    _occupancy_partition_holds
 
 test_summary

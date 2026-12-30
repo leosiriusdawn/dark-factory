@@ -489,7 +489,7 @@ assert "G4: HEADROOM divergent_gib is a non-negative integer" \
 assert "G5: HEADROOM free_gib == floor(stub_avail_bytes / 2^30)" \
     bash -c 'printf "%s\n" "$1" | grep "^HEADROOM" | grep -q "free_gib=$2 budget_gib="' _ "$OUT" "$G_EXPECTED_FREE_GIB"
 assert "G6: HEADROOM budget_gib == floor(free_gib / safety)" \
-    bash -c 'printf "%s\n" "$1" | grep "^HEADROOM" | grep -qE "budget_gib=$2\$"' _ "$OUT" "$G_EXPECTED_BUDGET_GIB"
+    bash -c 'printf "%s\n" "$1" | grep "^HEADROOM" | grep -qE "budget_gib=$2( |\$)"' _ "$OUT" "$G_EXPECTED_BUDGET_GIB"
 
 # ──────────────────────────────────────────────────────────────────────────────
 # Block H — --format json
@@ -668,7 +668,7 @@ assert "I17: exit 0 (df failure degrades, never aborts)" test "$RC" -eq 0
 assert "I18: HEADROOM line still emitted under df failure" \
     bash -c 'printf "%s\n" "$1" | grep -q "^HEADROOM"' _ "$OUT"
 assert "I19: HEADROOM free_gib=0 budget_gib=0 under df failure" \
-    bash -c 'printf "%s\n" "$1" | grep "^HEADROOM" | grep -qE "free_gib=0 budget_gib=0$"' _ "$OUT"
+    bash -c 'printf "%s\n" "$1" | grep "^HEADROOM" | grep -qE "free_gib=0 budget_gib=0( |$)"' _ "$OUT"
 
 # Release the live-flock lock.
 kill "$I_LOCK_PID" 2>/dev/null || true
@@ -1910,5 +1910,58 @@ assert "R1: a checker script run by _py_json_check imports the stdlib json, not 
     _py_json_check '{"r": 1}' "$R_DIR/check.py"
 assert "R2: a -c checker run by _py_json_check from the poisoned cwd imports the stdlib json" \
     _r_from_dir "$R_DIR" '{"r": 1}' -c 'import json, sys; assert json.load(sys.stdin) == {"r": 1}'
+
+# ──────────────────────────────────────────────────────────────────────────────
+# Block Z — HEADROOM: table and JSON emit one ordered field list (reify 8647)
+# ──────────────────────────────────────────────────────────────────────────────
+# Consumers read HEADROOM's fields in this order, so a new one is APPENDED. The
+# complete list is pinned by test_warm_lane_audit_stash.sh's S6.
+echo ""
+echo "--- Block Z: HEADROOM table and JSON emit one ordered field list ---"
+
+Z_PY='
+import json, sys
+table = [(key, int(value)) for key, value in (field.split("=") for field in sys.argv[2].split()[1:])]
+headroom = dict(json.load(sys.stdin, object_pairs_hook=list))["headroom"]
+assert table == headroom, (table, headroom)
+first = sys.argv[1].split()
+assert [key for key, _ in table][:len(first)] == first, table
+'
+Z_FIRST_FIELDS="resident live pinned quarantined free assigned state_unknown \
+    reclaimable leaked leak_unknown divergent_gib free_gib budget_gib \
+    plan_stranded plan_unknown plan_rewritten plan_mismatch"
+
+REIFY_WARM_LANE_AUDIT_DF="$G_DF_STUB_DIR/df-fake.sh" run_helper --mount "$L_MOUNT"
+Z_TABLE_LINE="$(grep '^HEADROOM ' <<<"$OUT")"
+assert "Z1: L_MOUNT carries non-zero assigned" test "$(_headroom_field "$OUT" assigned)" -gt 0
+assert "Z1: L_MOUNT carries non-zero state_unknown" test "$(_headroom_field "$OUT" state_unknown)" -gt 0
+REIFY_WARM_LANE_AUDIT_DF="$G_DF_STUB_DIR/df-fake.sh" run_helper --mount "$L_MOUNT" --format json
+assert "Z1: L_MOUNT table and JSON HEADROOM agree on keys, order and values, after the 17 names" \
+    _py_json_check "$OUT" -c "$Z_PY" "$Z_FIRST_FIELDS" "$Z_TABLE_LINE"
+
+# Z4 — a HEADROOM_FIELDS element naming an unset variable, the typo an append
+# invites, aborts the audit. A HEADROOM without its fields and exit 0 would pass
+# for a report.
+Z4_SCRIPTS="$(mktemp -d /tmp/test-warm-lane-audit-z4-XXXXXX)"
+_TMPDIRS+=("$Z4_SCRIPTS")
+cp "$SCRIPT" "$WARM_LANE_SCRIPTS_DIR"/lib_*.sh "$WARM_LANE_SCRIPTS_DIR/read_plan_record.py" "$Z4_SCRIPTS/"
+
+SCRIPT="$Z4_SCRIPTS/warm-lane-audit.sh" run_helper --mount "$G_MOUNT"
+assert "Z4: control — the private copy runs before it is broken" test "$RC" -eq 0
+assert "Z4: control — ...and prints a HEADROOM line carrying resident=" \
+    test "$(_headroom_field "$OUT" resident)" = 1
+
+sed -i '/^HEADROOM_FIELDS=(/,/^)/ s/^)/    z4_typo:Z4_NO_SUCH_HEADROOM_VAR\n)/' "$Z4_SCRIPTS/warm-lane-audit.sh"
+assert "Z4: fixture control — the private copy appends exactly one element naming an unset variable" \
+    test "$(grep -c '^    z4_typo:Z4_NO_SUCH_HEADROOM_VAR$' "$Z4_SCRIPTS/warm-lane-audit.sh")" = 1
+
+for z4_format in table json; do
+    SCRIPT="$Z4_SCRIPTS/warm-lane-audit.sh" run_helper --mount "$G_MOUNT" --format "$z4_format"
+    assert "Z4: $z4_format — the audit exits non-zero" test "$RC" -ne 0
+    assert "Z4: $z4_format — stderr names the element" \
+        grep -qF "z4_typo:Z4_NO_SUCH_HEADROOM_VAR" <<<"$ERR_OUT"
+    assert "Z4: $z4_format — stdout carries no HEADROOM" \
+        test -z "$(grep -i headroom <<<"$OUT" || true)"
+done
 
 test_summary
