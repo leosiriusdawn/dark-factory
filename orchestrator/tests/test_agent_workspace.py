@@ -146,9 +146,9 @@ class TestWhatALaunchIsGiven:
         assert context.cwd == workspace.worktree
         assert context.oauth_token == _CREDENTIAL
         assert context.config_dir == workspace.config_dir and workspace.config_dir.is_dir()
+        assert context.config_dir.is_relative_to(workspace.worktree)
         assert context.pytest_record_dir is not None and context.pytest_record_dir.is_dir()
-        for inside in (context.config_dir, context.pytest_record_dir):
-            assert inside.is_relative_to(workspace.worktree)
+        assert context.pytest_record_dir.is_relative_to(workspace.worktree)
         assert context.sandbox_modules == []
         granted = [Path(path) for path in context.sandbox_extras or ()]
         assert workspace.artifacts.task_root.resolve() in granted
