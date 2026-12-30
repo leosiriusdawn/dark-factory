@@ -11,7 +11,7 @@ from typing import Any
 
 import pytest
 from _dashboard_helpers import HERMETIC_FUSED_MEMORY_URLS, enable_samplers
-from _payload_fleet import SMALL_CENSUS, FleetMcp, open_fleet_client
+from _payload_fleet import SMALL_CENSUS, TERMINAL_WINDOW_ROOT, FleetMcp, open_fleet_client
 from df_pytest_child_env import workspace_child_env
 from shared.testing_own_time import run_on_own_time
 
@@ -70,6 +70,7 @@ def test_the_served_app_starts_no_sampler_whatever_the_environment_says(
 _FUSED_MEMORY_URL = 'http://fused-memory.invalid'
 _STRANGER_URL = 'http://stranger.invalid'
 _STRANGER_ROOT = {'project_root': '/roots/stranger'}
+_HELD_ROOT = {'project_root': f'/roots/{TERMINAL_WINDOW_ROOT}'}
 
 
 @pytest.mark.parametrize(
@@ -79,6 +80,17 @@ _STRANGER_ROOT = {'project_root': '/roots/stranger'}
         pytest.param(_FUSED_MEMORY_URL, 'list_tickets', _STRANGER_ROOT, 'stranger', id='root-of-any-other-read'),
         pytest.param(_STRANGER_URL, 'get_merge_queue', {}, 'stranger', id='orchestrator'),
         pytest.param(_STRANGER_URL, 'get_status', {}, 'stranger', id='fused-memory-server'),
+        pytest.param(
+            _STRANGER_URL, 'get_pending_escalations', {}, 'stranger',
+            id='orchestrator-of-an-empty-answer',
+        ),
+        pytest.param(
+            _STRANGER_URL, 'get_tasks', _HELD_ROOT, 'stranger', id='fused-memory-server-of-a-task-read',
+        ),
+        pytest.param(
+            _STRANGER_URL, 'get_scheduler_state', _HELD_ROOT, 'stranger',
+            id='fused-memory-server-of-a-root-read',
+        ),
         pytest.param(_FUSED_MEMORY_URL, 'unanswered_tool', {}, 'unanswered_tool', id='tool'),
     ],
 )
