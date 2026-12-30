@@ -34,6 +34,8 @@ pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]
 POOL_A = 'sk-ant-oat01-' + 'Lv' * 17 + 'A'
 OPENAI = 'sk-proj-' + 'Ok' * 20
 NON_LIVE = 'sk-ant-oat01-' + 'Nl' * 17 + 'N'
+PROXY_OWN = 'cpa-' + 'Hk' * 24
+PROXY_LAPTOP = 'cpa-' + 'Lp' * 24
 ENVIRON = {'CLAUDE_OAUTH_TOKEN_A': POOL_A, 'OPENAI_API_KEY': OPENAI, 'PATH': '/usr/bin'}
 
 NOW = datetime.datetime(2026, 10, 21, 2, 30, tzinfo=datetime.UTC)
@@ -278,7 +280,7 @@ def _assert_log_redacted(path: Path, var: str, before: os.stat_result, before_co
 
 
 def _no_value_in(text: str) -> None:
-    for value in (POOL_A, OPENAI):
+    for value in (POOL_A, OPENAI, PROXY_OWN, PROXY_LAPTOP):
         assert value not in text
 
 
@@ -529,6 +531,85 @@ def test_one_sweep_redacts_every_live_value_and_files_one_escalation(tree):
     assert set(evidence) == {'observation', 'measured_at', 'ref'}
     _no_value_in(json.dumps(arguments))
     _no_value_in(json.dumps(result.record()))
+
+
+def _proxy_config_text(*keys: str) -> str:
+    items = ''.join(f'    - "{key}"\n' for key in keys)
+    return f'server:\n  port: 8317\naccess:\n  api-keys:\n{items}'
+
+
+class TestStoredSecrets:
+    """Live values a file on the host stores, which the sweep's environment does not hold."""
+
+    def _config(self, claude_projects: Path) -> sweep.SweepConfig:
+        return sweep.SweepConfig(trees=sweep.swept_trees([], claude_projects), now=NOW)
+
+    def test_every_client_key_in_a_printed_proxy_config_is_redacted(self, tmp_path):
+        lines = [_line_with('hi'), _line_with(_proxy_config_text(PROXY_OWN, OPENAI, PROXY_LAPTOP))]
+        printed = _write(tmp_path / '-home-x' / 'sid.jsonl', lines)
+        before = printed.stat()
+        poster = Recorder()
+
+        result = sweep.run(
+            self._config(tmp_path),
+            environ=ENVIRON,
+            stored_secrets={'CLI_PROXY_CLIENT_KEY': PROXY_OWN, 'CLI_PROXY_ACCESS_KEY_3': PROXY_LAPTOP},
+            post_escalation=poster,
+        )
+
+        content = printed.read_text()
+        _no_value_in(content)
+        assert [json.loads(line)['type'] for line in content.splitlines()] == ['user', 'user']
+        assert printed.stat().st_size == before.st_size
+        counts = {'CLI_PROXY_CLIENT_KEY': 1, 'OPENAI_API_KEY': 1, 'CLI_PROXY_ACCESS_KEY_3': 1}
+        assert {hit.path: dict(hit.counts) for hit in result.redacted} == {printed: counts}
+        (arguments,) = poster.findings
+        for label in counts:
+            assert label in arguments['detail']
+        _no_value_in(json.dumps(arguments))
+        _no_value_in(json.dumps(result.record()))
+
+    def test_a_value_the_environment_also_holds_is_counted_once_under_the_environments_name(self, tmp_path):
+        printed = _write(tmp_path / '-home-x' / 'sid.jsonl', [_line_with(f'key {OPENAI}')])
+
+        result = sweep.run(
+            self._config(tmp_path),
+            environ=ENVIRON,
+            stored_secrets={'CLI_PROXY_ACCESS_KEY_2': OPENAI},
+            post_escalation=Recorder(),
+        )
+
+        assert {hit.path: dict(hit.counts) for hit in result.redacted} == {printed: {'OPENAI_API_KEY': 1}}
+
+    def test_a_label_the_environment_also_uses_hides_neither_value(self, tmp_path):
+        printed = _write(tmp_path / '-home-x' / 'sid.jsonl', [_line_with(f'{OPENAI} and {PROXY_OWN}')])
+
+        result = sweep.run(
+            self._config(tmp_path),
+            environ=ENVIRON,
+            stored_secrets={'OPENAI_API_KEY': PROXY_OWN},
+            post_escalation=Recorder(),
+        )
+
+        _no_value_in(printed.read_text())
+        assert {hit.path: dict(hit.counts) for hit in result.redacted} == {printed: {'OPENAI_API_KEY': 2}}
+
+    def test_stored_secrets_do_not_hide_an_environment_that_lost_its_own(self, tmp_path):
+        printed = _write(tmp_path / '-home-x' / 'sid.jsonl', [_line_with(f'key {PROXY_OWN}')])
+        before = printed.read_bytes()
+        poster = Recorder()
+
+        result = sweep.run(
+            self._config(tmp_path),
+            environ={'PATH': '/usr/bin'},
+            stored_secrets={'CLI_PROXY_CLIENT_KEY': PROXY_OWN},
+            post_escalation=poster,
+        )
+
+        assert result.ok is False
+        assert result.cause == sweep.NO_SECRETS_CAUSE
+        assert printed.read_bytes() == before
+        assert [arguments['category'] for arguments in poster.calls] == ['infra_issue']
 
 
 def test_a_second_sweep_changes_nothing_and_posts_nothing(tree):
