@@ -191,7 +191,7 @@ class TestTheSpecIsPortable:
 
         schema['required'].append('smuggled')
         with pytest.raises(ValidationError):
-            spec.launch.model = 'haiku'  # type: ignore[misc]
+            spec.launch.__setattr__('model', 'haiku')
 
         assert spec.launch.output_schema == {'type': 'object', 'required': ['verdict']}
         assert spec.launch.model == 'opus'

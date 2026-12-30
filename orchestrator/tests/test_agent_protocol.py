@@ -272,8 +272,10 @@ class TestAResultMeansTheSameOnBothMachines:
 
 
     def test_what_is_not_a_result_is_refused_before_it_is_sealed(self) -> None:
+        mistyped: dict[str, Any] = {'turns': '3'}
+
         with pytest.raises(ValidationError, match='turns'):
-            Completed(result=AgentResult(success=True, output='done', turns='3'))  # type: ignore[arg-type]
+            Completed(result=AgentResult(success=True, output='done', **mistyped))
 
     def test_a_digest_does_not_depend_on_the_order_a_set_happens_to_have(self) -> None:
         one, other = _one_set_in_two_orders()
