@@ -49,6 +49,8 @@ SWAPFILE_SIZE_GIB=8
 DF_MAIN_BRANCH=main
 CURRENT_STEP=setup
 
+source "$HERE/remote_steps.sh"
+
 die() { echo "[provision_verify_host] ERROR: $*" >&2; exit 1; }
 
 usage() {
@@ -58,41 +60,13 @@ usage() {
     exit 2
 }
 
-# Functions every remote step's script can call; sent ahead of it on stdin.
-read -r -d '' REMOTE_HELPERS <<'HELPERS' || true
-say() { echo "[$STEP@$(hostname)] $*"; }
-fail() { echo "[$STEP@$(hostname)] ERROR: $*" >&2; exit 1; }
-sudo_n() {
-    sudo -n "$@" && return 0
-    local by_hand; printf -v by_hand '%q ' "$@"
-    fail "sudo -n refused; run by hand on the host: sudo $by_hand"
-}
-apt_install() {
-    local wanted=() package
-    for package in "$@"; do
-        [ "$(dpkg-query -W -f '${Status}' "$package" 2>/dev/null)" = 'install ok installed' ] || wanted+=("$package")
-    done
-    [ ${#wanted[@]} -eq 0 ] && return 0
-    sudo_n env DEBIAN_FRONTEND=noninteractive apt-get update -q
-    sudo_n env DEBIAN_FRONTEND=noninteractive apt-get install -y -q "${wanted[@]}"
-}
-HELPERS
-
-remote() {
-    {
-        printf 'set -euo pipefail\nexport %s\nSTEP=%q\n' "$TOOL_PATH_PRELUDE" "$CURRENT_STEP"
-        printf '%s\n' "$REMOTE_HELPERS"
-        cat
-    } | "$SSH_BIN" "${SSH_OPTS[@]}" "$SSH_HOST" bash -s -- "${@@Q}"
-}
-
 step_network() {
     "$SSH_BIN" "${SSH_OPTS[@]}" "$SSH_HOST" true \
         || die "ssh $SSH_HOST failed with the dispatcher's ssh options: add the ssh alias and pin the host key, then re-run"
 }
 
 step_os_and_user() {
-    remote "$HOST_NAME" "$REQUIRED_OS_ID" "$REQUIRED_OS_VERSION_ID" <<'REMOTE'
+    remote "$SSH_HOST" "$HOST_NAME" "$REQUIRED_OS_ID" "$REQUIRED_OS_VERSION_ID" <<'REMOTE'
 host_name="$1"; os_id="$2"; os_version_id="$3"
 [ "$(id -u)" != 0 ] || fail "refusing to provision as root; ssh in as the verify user"
 . /etc/os-release
@@ -106,7 +80,7 @@ REMOTE
 
 step_time_zone_and_locale() {
     [ -n "$REF_TIME_ZONE" ] || die "this workstation's time zone is unreadable (timedatectl), so there is nothing to match"
-    remote "$REF_TIME_ZONE" "$REF_LOCALE" <<'REMOTE'
+    remote "$SSH_HOST" "$REF_TIME_ZONE" "$REF_LOCALE" <<'REMOTE'
 time_zone="$1"; locale="$2"
 apt_install tzdata-legacy locales
 [ "$(timedatectl show -p Timezone --value)" = "$time_zone" ] || sudo_n timedatectl set-timezone "$time_zone"
@@ -126,51 +100,15 @@ REMOTE
 step_toolchain() {
     [ -n "$REF_UV_VERSION" ] && [ -n "$REF_NODE_VERSION" ] \
         || die "this workstation's uv or node version is unreadable, so there is nothing to match"
-    remote "$REF_UV_VERSION" "$REF_NODE_VERSION" <<'REMOTE'
-uv_version="$1"; node_version="$2"
-apt_install libatomic1 sqlite3
-mkdir -p "$HOME/.local/bin"
-if [ "$(uv --version 2>/dev/null | cut -d' ' -f2)" != "$uv_version" ]; then
-    curl -LsSf "https://astral.sh/uv/$uv_version/install.sh" | env UV_NO_MODIFY_PATH=1 sh
-fi
-uv python install 3.13
-if [ "$("$HOME/.local/node/bin/node" --version 2>/dev/null)" != "$node_version" ]; then
-    case "$(uname -m)" in
-        x86_64) node_arch=x64 ;;
-        aarch64) node_arch=arm64 ;;
-        *) fail "nodejs.org ships no linux build this step installs for architecture $(uname -m) (x86_64 and aarch64 only)" ;;
-    esac
-    base="https://nodejs.org/dist/$node_version"
-    tarball="node-$node_version-linux-$node_arch.tar.xz"
-    scratch="$(mktemp -d)"
-    trap 'rm -rf "$scratch"' EXIT
-    curl -fsSL "$base/$tarball" -o "$scratch/$tarball"
-    sums="$(curl -fsSL "$base/SHASUMS256.txt")"
-    grep -- " $tarball\$" <<<"$sums" | (cd "$scratch" && sha256sum -c --quiet -)
-    rm -rf "$HOME/.local/node"
-    mkdir -p "$HOME/.local/node"
-    tar -xJf "$scratch/$tarball" -C "$HOME/.local/node" --strip-components=1
-fi
-for tool in node npm npx; do
-    ln -sfn "$HOME/.local/node/bin/$tool" "$HOME/.local/bin/$tool"
-done
-node --version >/dev/null || fail "node $node_version is installed but does not run"
-say "uv $(uv --version | cut -d' ' -f2); node $(node --version); uv-managed CPython 3.13 at $(uv python find --managed-python 3.13)"
-REMOTE
+    converge_uv_and_node "$SSH_HOST" "$REF_UV_VERSION" "$REF_NODE_VERSION" libatomic1 sqlite3
 }
 
 step_systemd() {
-    remote <<'REMOTE'
-user="$(id -un)"
-if [ "$(loginctl show-user "$user" -p Linger --value 2>/dev/null)" != yes ]; then
-    loginctl enable-linger "$user" 2>/dev/null || sudo_n loginctl enable-linger "$user"
-fi
-say "linger on for $user"
-REMOTE
+    converge_linger "$SSH_HOST"
 }
 
 step_kernel() {
-    remote "$MIN_KERNEL" <<'REMOTE'
+    remote "$SSH_HOST" "$MIN_KERNEL" <<'REMOTE'
 min_kernel="$1"
 [ -w /var/tmp ] || sudo_n chmod 1777 /var/tmp
 . /etc/os-release
@@ -183,7 +121,7 @@ REMOTE
 }
 
 step_memory() {
-    remote "$SWAPFILE" "$SWAPFILE_SIZE_GIB" <<'REMOTE'
+    remote "$SSH_HOST" "$SWAPFILE" "$SWAPFILE_SIZE_GIB" <<'REMOTE'
 swapfile="$1"; size_gib="$2"
 swap_kib="$(awk '$1 == "SwapTotal:" { print $2 }' /proc/meminfo)"
 if [ "${swap_kib:-0}" = 0 ]; then
@@ -205,7 +143,7 @@ step_checkouts() {
     for i in "${!PROJECT_ROOTS[@]}"; do
         checkout_branch_pairs+=("${PROJECT_ROOTS[$i]}" "${PROJECT_MAIN_BRANCHES[$i]}")
     done
-    remote "${checkout_branch_pairs[@]}" <<'REMOTE'
+    remote "$SSH_HOST" "${checkout_branch_pairs[@]}" <<'REMOTE'
 checkouts=0
 while [ $# -gt 0 ]; do
     checkout="$1"; branch="$2"; shift 2
@@ -219,7 +157,7 @@ REMOTE
     GIT_SSH_COMMAND="$SSH_BIN ${SSH_OPTS[*]}" \
         git -C "$CHECKOUT" push --quiet "$SSH_HOST:$DF_CHECKOUT_PATH" "$DF_MAIN_BRANCH:refs/heads/$DF_MAIN_BRANCH" \
         || die "pushing this workstation's $DF_MAIN_BRANCH to $SSH_HOST:$DF_CHECKOUT_PATH failed"
-    remote "$DF_CHECKOUT_PATH" <<'REMOTE'
+    remote "$SSH_HOST" "$DF_CHECKOUT_PATH" <<'REMOTE'
 cd "$1"
 uv sync --all-packages
 npm ci
@@ -228,7 +166,7 @@ REMOTE
 }
 
 step_bwrap() {
-    remote "$SETUP_BWRAP_PATH" "${BWRAP_PROBE[@]}" <<'REMOTE'
+    remote "$SSH_HOST" "$SETUP_BWRAP_PATH" "${BWRAP_PROBE[@]}" <<'REMOTE'
 setup="$1"; shift
 apt_install bubblewrap
 if ! "$@" 2>/dev/null; then
@@ -241,7 +179,7 @@ REMOTE
 }
 
 step_wrapper() {
-    remote "$WRAPPER_PATH" "$(base64 -w0 <"$WORK/wrapper.sh")" <<'REMOTE'
+    remote "$SSH_HOST" "$WRAPPER_PATH" "$(base64 -w0 <"$WORK/wrapper.sh")" <<'REMOTE'
 target="$1"
 staged="$(mktemp)"
 trap 'rm -f "$staged"' EXIT
@@ -268,7 +206,7 @@ step_per_host_yaml() {
     for i in "${!PROJECT_IDS[@]}"; do
         files+=("${CONFIG_PATHS[$i]}" "$(base64 -w0 <"$WORK/${PROJECT_IDS[$i]}.yaml")")
     done
-    remote "${files[@]}" <<'REMOTE'
+    remote "$SSH_HOST" "${files[@]}" <<'REMOTE'
 while [ $# -gt 0 ]; do
     target="$1"; content="$2"; shift 2
     mkdir -p "$(dirname "$target")"
@@ -287,19 +225,6 @@ REMOTE
 
 step_no_credentials() {
     echo "[no_credentials] nothing to converge (a credential file is never deleted); the closing check reports one"
-}
-
-self_check() {
-    local defined expected orphans missing
-    defined="$(declare -F | awk '$3 ~ /^step_/ { print substr($3, 6) }' | sort)"
-    expected="$(printf '%s\n' "${STEPS[@]}" | sort)"
-    orphans="$(comm -23 <(printf '%s\n' "$defined") <(printf '%s\n' "$expected") | xargs)"
-    missing="$(comm -13 <(printf '%s\n' "$defined") <(printf '%s\n' "$expected") | xargs)"
-    if [ -n "$orphans" ] || [ -n "$missing" ]; then
-        echo "[provision_verify_host] ERROR: the steps differ from the contract table:" \
-            "step functions with no requirement: [${orphans}]; requirements with no step: [${missing}]" >&2
-        exit 2
-    fi
 }
 
 dry_run() {
@@ -336,7 +261,7 @@ main() {
     local steps_text
     steps_text="$("$PY" "$CONTRACT" requirements)" || die "could not read the contract's requirement ids"
     mapfile -t STEPS <<<"$steps_text"
-    self_check
+    refuse_step_mismatch provision_verify_host
     if [ "$mode" = list-steps ]; then
         printf '%s\n' "${STEPS[@]}"
         return 0
