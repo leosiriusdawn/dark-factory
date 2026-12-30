@@ -32,8 +32,11 @@ from shared.proc_group import pid_running
 from orchestrator.agent_execution import AgentAttemptSpec
 from orchestrator.agent_frame_stream import open_pipes
 from orchestrator.agent_protocol import (
+    Cancel,
     Completed,
     ExitEvidence,
+    Heartbeat,
+    Interrupted,
     NotLaunched,
     OutputKind,
     Phase,
@@ -41,6 +44,7 @@ from orchestrator.agent_protocol import (
     Ready,
     RequestRef,
     Seal,
+    SealedManifest,
     Side,
     Started,
     TransportPolicy,
@@ -147,11 +151,12 @@ class _Machine:
     async def started(self, spec: AgentAttemptSpec, **timing: Any) -> AsyncIterator[_Connection]:
         """A connection whose attempt has started and whose CLI has set itself up."""
         async with self.connection(spec, **timing) as controller:
-            await controller.prepare(_MANIFEST, _OBJECTS)
-            await controller.until(Ready)
-            await controller.start(_CREDENTIAL)
-            await controller.until(Started)
-            await self.running_cli(spec)
+            async with _alive(controller):
+                await controller.prepare(_MANIFEST, _OBJECTS)
+                await controller.until(Ready)
+                await controller.start(_CREDENTIAL)
+                await controller.until(Started)
+                await self.running_cli(spec)
             yield controller
 
     def stop_everything(self) -> None:
@@ -164,6 +169,22 @@ class _Machine:
                 for pid in filter(None, (run['pid'], run['descendant'])):
                     if pid_running(pid):
                         os.kill(pid, signal.SIGKILL)
+
+
+@contextlib.asynccontextmanager
+async def _alive(controller: Controller) -> AsyncIterator[None]:
+    """Keep the worker's lease on *controller* renewed for as long as this lasts."""
+    async def beat() -> None:
+        while True:
+            await controller.send(Heartbeat)
+            await asyncio.sleep(0.2)
+
+    beating = asyncio.create_task(beat())
+    try:
+        yield
+    finally:
+        beating.cancel()
+        await asyncio.gather(beating, return_exceptions=True)
 
 
 async def _eventually(look: Callable[[], Any]) -> Any:
@@ -264,3 +285,121 @@ class TestAReviewFromStartToCollection:
         assert machine.cli_runs(spec) == []
         assert machine.attempt(spec).record().phase is Phase.SEALED
         assert git(machine.checkouts.worker, 'rev-parse', 'HEAD') == machine.checkouts.tip
+
+
+_STUBBORN = {'hangs': True, 'ignores_sigterm': True, 'leaves_descendant': True}
+
+
+@pytest.fixture
+def bystander() -> Iterator[subprocess.Popen[bytes]]:
+    """A process of this host that no worker started."""
+    with subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(3600)']) as process:
+        yield process
+        process.kill()
+
+
+async def _is_stopped(
+    machine: _Machine, spec: AgentAttemptSpec, bystander: subprocess.Popen[bytes], *, reason: str,
+) -> None:
+    """*spec*'s stubborn CLI and what it left are gone, and nothing else is; its transcript was kept."""
+    async with machine.connection(spec) as later:
+        manifest, files = await _collected(later)
+    [run] = machine.cli_runs(spec)
+    assert not pid_running(run['pid']) and not pid_running(run['descendant'])
+    assert bystander.poll() is None
+    assert isinstance(manifest.outcome, Interrupted)
+    assert reason in manifest.outcome.reason
+    assert manifest.exit_proof.evidence is ExitEvidence.DESCENDANTS_GONE
+    assert f'transcript/{spec.launch.session_id}.jsonl' in files
+    assert {omission.kind for omission in manifest.omissions} == {OutputKind.VERDICT}
+
+
+async def _collected(controller: Controller) -> tuple[SealedManifest, dict[str, bytes]]:
+    """What a new connection finds, once it has asked where the attempt stands."""
+    assert (await controller.ask()).phase is Phase.SEALED
+    return await controller.collect()
+
+
+class TestARunningAttemptIsStopped:
+    async def test_by_a_cancel_on_its_own_connection(self, machine: _Machine, bystander: Any) -> None:
+        machine.install_cli(**_STUBBORN)
+        spec = machine.spec()
+
+        async with machine.started(spec) as controller:
+            await controller.send(Cancel, reason='the operator revoked the grant')
+            sealed = await controller.until(Seal)
+        assert await controller.exit_status() == 0, controller.stderr
+
+        assert sealed.manifest.outcome == Interrupted(reason='the operator revoked the grant')
+        await _is_stopped(machine, spec, bystander, reason='the operator revoked the grant')
+
+    async def test_by_a_cancel_on_another_connection(self, machine: _Machine, bystander: Any) -> None:
+        machine.install_cli(**_STUBBORN)
+        spec = machine.spec()
+
+        async with machine.started(spec) as controller, machine.connection(spec) as other:
+            status = await other.ask()
+            await other.send(Cancel, reason='a drain')
+            sealed, seen = await controller.until(Seal), await other.until(Seal)
+
+        assert status.phase is Phase.RUNNING
+        assert other.process.pid != controller.process.pid
+        assert sealed.manifest == seen.manifest
+        await _is_stopped(machine, spec, bystander, reason='a drain')
+
+    @pytest.mark.timing(reason='the lease running out is the behaviour under test')
+    @pytest.mark.parametrize('hung_up', [False, True], ids=['silent', 'closed'])
+    async def test_by_a_controller_that_is_gone_for_a_whole_lease(
+        self, machine: _Machine, bystander: Any, hung_up: bool,
+    ) -> None:
+        machine.install_cli(**_STUBBORN)
+        spec = machine.spec()
+
+        async with machine.started(spec, lease_secs=3.0) as controller:
+            if hung_up:
+                await controller.stream.close()
+            assert await controller.exit_status() == 0, controller.stderr
+
+        await _is_stopped(machine, spec, bystander, reason='lease')
+
+    async def test_by_a_sigterm_to_its_worker(self, machine: _Machine, bystander: Any) -> None:
+        machine.install_cli(**_STUBBORN)
+        spec = machine.spec()
+
+        async with machine.started(spec) as controller:
+            controller.process.send_signal(signal.SIGHUP)
+            controller.process.send_signal(signal.SIGTERM)
+            await controller.until(Seal)
+            assert await controller.exit_status() == 0, controller.stderr
+
+        await _is_stopped(machine, spec, bystander, reason='SIGTERM')
+
+
+class TestAnAttemptThatEndsByItself:
+    async def test_what_its_cli_left_running_is_ended_and_its_verdict_counts(self, machine: _Machine) -> None:
+        machine.install_cli(leaves_descendant=True)
+        spec = machine.spec()
+
+        async with machine.started(spec) as controller:
+            sealed = await controller.until(Seal)
+
+        [run] = machine.cli_runs(spec)
+        assert isinstance(sealed.manifest.outcome, Completed)
+        assert OutputKind.VERDICT in sealed.manifest.covered
+        assert not pid_running(run['descendant'])
+
+    @pytest.mark.timing(reason="the watchdog's startup grace is the behaviour under test")
+    async def test_one_that_makes_no_progress_is_ended_by_the_watchdog(self, machine: _Machine) -> None:
+        machine.install_cli(hangs=True, writes_no_turn=True)
+        spec = machine.spec(startup_grace_secs=5.0, server_error_startup_grace_secs=None)
+
+        async with machine.started(spec) as controller:
+            while (progress := await controller.until(Progress)).transcript_turns is None:
+                pass
+            await controller.until(Heartbeat)
+            sealed = await controller.until(Seal)
+
+        assert progress.transcript_turns == 0
+        outcome = sealed.manifest.outcome
+        assert isinstance(outcome, Completed)
+        assert (outcome.result.timed_out, outcome.result.transcript_turns) == (True, 0)
