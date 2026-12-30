@@ -865,6 +865,21 @@ class TestPaths:
         _recordable(observed)
         assert _stored(observed) == [(K.ASKED, '.')]
 
+    def test_a_link_probed_with_and_without_a_trailing_slash_has_the_one_answer_a_replay_gets(
+        self, scene: _Scene,
+    ) -> None:
+        (scene.root / 'link').symlink_to('sub')
+        accesses = _probe(f'{scene.root}/link'), _probe(f'{scene.root}/link/')
+
+        observed = _observe(scene, _trace(*accesses), started_ns=time.time_ns())
+
+        _recordable(observed)
+        assert _stored(observed) == [(K.ASKED, 'link')]
+        assert all(
+            observations.answers_as_stored(observation, _moment(scene).ask_stored)
+            for observation in observed.observations
+        )
+
     @pytest.mark.defect('followup:15603:5290500775e2e0fe')
     def test_a_dotdot_path_that_climbs_out_is_unresolved_even_with_the_kernels_own_path_for_it(
         self, scene: _Scene,
