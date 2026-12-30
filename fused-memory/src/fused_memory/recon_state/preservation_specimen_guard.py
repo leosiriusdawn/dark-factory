@@ -51,7 +51,7 @@ corroboration and the counters key on a corroborated COMPONENT, not on the
 raw string.  Decomposition is what lets the guard SEE a specimen inside a
 composite at all; a guard that looked the raw string up would stay blind to
 the specimen inside every composite that names it.  This guard,
-``reconciliation/flag_dedup.py::_flag_candidate_task_ids`` and
+``reconciliation/flag_filters/task_text_accounting.py::_flag_candidate_task_ids`` and
 ``reconciliation/flag_dedup.py::filter_suppressed`` (which drops a flag when
 any component is suppressed, task 9733) all decompose a flag's own task_id
 through the one shared parser, ``flag_identity.parse_flag_subject``.
