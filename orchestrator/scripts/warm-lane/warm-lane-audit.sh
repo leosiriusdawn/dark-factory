@@ -281,8 +281,10 @@ Usage: $(basename "$0") [--mount DIR] [--format table|json] [--status-cmd CMD]
               rebase gave that patch a new sha; benign, and most of a healthy
               pool. STRANDED: no equivalent patch is in HEAD's history. Either
               the work is off the branch, or a rebase resolved a conflict in
-              it; investigate, never auto-repair the ref. UNKNOWN: it could not
-              be judged. \`-\`: the plan records no commit yet.
+              it and changed its diff, or a rebase is still in progress and
+              HEAD is detached from the branch; investigate, never auto-repair
+              the ref. UNKNOWN: it could not be judged. \`-\`: the plan records
+              no commit yet.
     plan_task MATCH|MISMATCH|\`-\` — is the lane on its plan's own task branch?
               \`-\` when there is nothing to compare.
 
@@ -879,15 +881,16 @@ _is_leak_unknown_suspect() {
 
 # ── minimal JSON string escaping (backslash, double-quote, control chars) ────
 # _json_escape <string>
-# Only lane/branch are free-form (every other column is a fixed enum or
-# integer); this covers the characters that would otherwise break the emitted
-# JSON.
+# Takes any text, so a caller need not know what JSON forbids. Lane names, the
+# oracle's pin status and stash subjects all come from outside this script. A
+# control character other than newline and tab becomes a space.
 _json_escape() {
     local s="$1"
     s="${s//\\/\\\\}"
     s="${s//\"/\\\"}"
     s="${s//$'\n'/\\n}"
     s="${s//$'\t'/\\t}"
+    s="${s//[[:cntrl:]]/ }"
     printf '%s' "$s"
 }
 
@@ -927,6 +930,8 @@ _read_stash_stack() {
 
     while IFS=$'\x1f' read -r ref subject; do
         [ -n "$ref" ] || continue
+        # Before the split, so that neither half can break its table line.
+        subject="${subject//[[:cntrl:]]/ }"
         # git writes "On <branch>: <message>" for `stash push -m` and
         # "WIP on <branch>: <sha> <subject>" for a bare push.
         branch='-'
@@ -937,7 +942,6 @@ _read_stash_stack() {
             branch="${rest%%: *}"
             message="${rest#*: }"
         fi
-        message="${message//[[:cntrl:]]/ }"
         STASH_ENTRIES=$((STASH_ENTRIES + 1))
         STASH_LINES+=("STASH entry ref=$ref branch=$branch message=$message")
         STASH_JSON_OBJS+=("{\"ref\":\"$(_json_escape "$ref")\",\"branch\":\"$(_json_escape "$branch")\",\"message\":\"$(_json_escape "$message")\"}")
@@ -1119,7 +1123,7 @@ for entry in "$MOUNT"/*/; do
     case "$PLAN_SYNC_STATE" in
         STRANDED)
             PLAN_STRANDED_COUNT=$((PLAN_STRANDED_COUNT + 1))
-            warn "lane=$name: plan_sync=STRANDED -- HEAD does not descend from the last done plan entry's commit ($PLAN_ANCHOR_ID @ $PLAN_ANCHOR_COMMIT), and no equivalent patch is in HEAD's history. Either that work is off this branch, or a rebase resolved a conflict in it and changed its diff. Do not auto-repair the ref: a wrong repoint destroys the evidence of which commits belong here. Investigate and escalate. See HEADROOM plan_stranded." ;;
+            warn "lane=$name: plan_sync=STRANDED -- HEAD does not descend from the last done plan entry's commit ($PLAN_ANCHOR_ID @ $PLAN_ANCHOR_COMMIT), and no equivalent patch is in HEAD's history. Either that work is off this branch, or a rebase resolved a conflict in it and changed its diff, or a rebase is still in progress and HEAD is detached from the branch. Do not auto-repair the ref: a wrong repoint destroys the evidence of which commits belong here. Investigate and escalate. See HEADROOM plan_stranded." ;;
         UNKNOWN)
             PLAN_UNKNOWN_COUNT=$((PLAN_UNKNOWN_COUNT + 1))
             warn "lane=$name: plan_sync=UNKNOWN ($PLAN_SYNC_CAUSE) -- the plan could not be judged, so nothing is known about this lane's ref.${PLAN_SYNC_DETAIL:+ Reader stderr: \"$PLAN_SYNC_DETAIL\".} See HEADROOM plan_unknown." ;;

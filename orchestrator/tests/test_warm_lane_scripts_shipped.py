@@ -114,8 +114,8 @@ SOURCED_LIBS = (
     # A reify relocation (task 8635's worktrees-dir input contract), sourced by
     # warm-lane-gc.sh and warm-lane-gc-sweep.sh (task 14277, README "Delta 21").
     'lib_warm_lane_worktrees.sh',
-    # dark-factory-native: warm-lane-audit.sh's plan_sync and plan_task columns
-    # (README "Delta 22").
+    # A port of part of reify's warm-lane-audit.sh under a new name: the
+    # plan_sync and plan_task columns (task 15694, README "Delta 22").
     'lib_plan_sync.sh',
 )
 

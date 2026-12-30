@@ -224,10 +224,11 @@ SCRIPT_COVERAGE = {
 #: each suite reported exactly 1 failure, the probe name assert.
 #:
 #: Dark-factory task 15694 then ported reify's ``plan_sync`` and shared-stash
-#: coverage of ``warm-lane-audit.sh``: two new suites at 95 and 32, and Block Z,
-#: which moved the audit floor 232 → 244.  Each is the measured count, less L9's
-#: 3 for the audit suite; the new asserts carry no skip guard.  NON-VACUOUS by
-#: construction: each block was committed red before the script change it pins.
+#: coverage of ``warm-lane-audit.sh``: two new suites at 95 and 33, and Block Z
+#: and H8, which moved the audit floor 232 → 245.  Each is the measured count,
+#: less L9's 3 for the audit suite; the new asserts carry no skip guard.
+#: NON-VACUOUS by construction: each was committed red before the script change
+#: it pins.
 ASSERT_FLOORS = {
     'test_warm_lane_disk_guard.sh': 89,  # 79 + 10 (A10, task 5940)
     'test_warm_lane_degenerate_ref.sh': 95,  # 70 + 11 (K1-K6: the conventional-commit citation arm)
@@ -240,10 +241,10 @@ ASSERT_FLOORS = {
     'test_warm_lane_gc_native.sh': 217,  # 215 moved from test_warm_lane_gc.sh + 2 (its own TRASH pair)
     'test_warm_lane_gc_sweep.sh': 151,  # 99 + 3 (G6g, task 5940) + 28 (Z, task 7859)
                                         # + 18 (Block E) + 3 (A5) (task 14277)
-    'test_warm_lane_audit.sh': 244,  # 247 measured − 3 (L9, root-guarded); incl. Block R's 3 (task 10896)
-                                     # and Block Z's 12 (task 15694)
+    'test_warm_lane_audit.sh': 245,  # 248 measured − 3 (L9, root-guarded); incl. Block R's 3 (task 10896)
+                                     # and Block Z's 12 and H8 (task 15694)
     'test_warm_lane_audit_plan_sync.sh': 95,
-    'test_warm_lane_audit_stash.sh': 32,
+    'test_warm_lane_audit_stash.sh': 33,
     'test_warm_lane_sizing_lifecycle.sh': 65,
     'test_provision_warm_lane_fs.sh': 110,  # 115 measured − 5 (Block I, xfsprogs)
 }

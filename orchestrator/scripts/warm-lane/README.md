@@ -1906,10 +1906,13 @@ list, `HEADROOM_FIELDS`, that both formats render, as in reify 8647.
 - Lane state stays on `lib_lane_state.sh` (Delta 4), so without `python3` a
   record still reads ASSIGNED here, where reify reads UNKNOWN. An integer
   `task_id` in a lane-state record still reads as absent.
-- The STRANDED warning gives both readings below. Reify's says the work "is not
-  on this branch", which is false for the second.
-- Control characters in a stash message become spaces. `_json_escape` covers only
-  newline and tab, so in reify's copy one would break the JSON.
+- The STRANDED warning and `--help` give all three readings: the work is off the
+  branch, or either false positive below. Reify's warning says the work "is not
+  on this branch", which is false for both of those.
+- Control characters in a stash subject become spaces, in its branch and its
+  message alike. `_json_escape` does the same to every string it is given, after
+  escaping newline and tab. Reify's covers only those two, so in its copy any
+  other control character would break the JSON.
 
 **STRANDED's known false positives.** A rebase whose conflict was resolved with a
 different diff changes the patch id, so work that did land reads STRANDED. On
@@ -1935,10 +1938,10 @@ run with `SCRIPT` pointed at this audit and then at reify's, extracted at
 | Suite | this audit | reify's audit |
 |---|---|---|
 | `test_warm_lane_audit_plan_sync.sh` | 95 passed, 0 failed | 91 passed, 4 failed |
-| `test_warm_lane_audit_stash.sh` | 32 passed, 0 failed | 30 passed, 2 failed |
+| `test_warm_lane_audit_stash.sh` | 33 passed, 0 failed | 30 passed, 3 failed |
 
-The six failures are the differences above (Y3's `assigned=ASSIGNED`, R19b and
-R19b3 for the STRANDED wording, two S11 asserts for the control character), plus
+The seven failures are the differences above (Y3's `assigned=ASSIGNED`, R19b and
+R19b3 for the STRANDED wording, three S11 asserts for control characters), plus
 one R20a assert that names `read_plan_record.py`. No verdict, count, field or
 stash row differed.
 

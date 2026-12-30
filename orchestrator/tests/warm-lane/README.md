@@ -587,9 +587,10 @@ lines. Each new suite has one subject:
 - `test_warm_lane_audit_stash.sh`: reify's Block S (S1-S10), plus S11, which has
   no reify counterpart.
 
-`test_warm_lane_audit.sh` gains Block Z (reify's Z1 and Z4), and its G6 and I19
-now match `budget_gib` at the end of the field instead of the end of the line,
-as reify's do.
+`test_warm_lane_audit.sh` gains Block Z (reify's Z1 and Z4) and H8, a control
+character in a lane's name, which has no reify counterpart. Its G6 and I19 now
+match `budget_gib` at the end of the field instead of the end of the line, as
+reify's do.
 
 **The harness.** The helpers all three suites call moved, bodies unchanged, from
 `test_warm_lane_audit.sh` into the sourced `lib_warm_lane_audit_harness.sh`:
@@ -612,8 +613,8 @@ covers them. AA uses the golden files byte for byte.
 
 **Asserts that differ from reify's on purpose:** Y3's lane-state record reads
 ASSIGNED without `python3`; R19b3 pins that the STRANDED warning names the
-conflict-resolved rebase; R19d's label has no backticks, which inside double
-quotes ran a command.
+conflict-resolved rebase and the unfinished one; R19d's label has no backticks,
+which inside double quotes ran a command.
 
 **Reify blocks left out:**
 
