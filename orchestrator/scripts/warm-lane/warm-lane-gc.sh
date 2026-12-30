@@ -320,9 +320,12 @@
 #     and the ~18ms _is_reclaimable git pair are unaffected.
 #   - α reuse: the base symlink is resolved to its concrete gen PER LANE, and
 #     flock -s is held on that gen during that lane's α call (D8 reader-refcount
-#     seam; same contract as the acquire path). If no gen can be pinned the seed
-#     is not invoked and the lane is left cold (reset_cold). Rationale for the
-#     per-lane pin and the re-check once locked: test_warm_lane_gc.sh Block T.
+#     seam; same contract as the acquire path). The project's
+#     refresh-warm-base.sh creates <gen>.lock with the gen and removes it last
+#     when it reaps the gen, so gc opens it without creating it and a missing one
+#     means the gen cannot be pinned. If no gen can be pinned the seed is not
+#     invoked and the lane is left cold (reset_cold). Rationale for the per-lane
+#     pin and the re-check once locked: test_warm_lane_gc.sh Block T.
 #   - Safety-ranked order: reset lanes first (cheap), then remove orphans (destructive).
 #   - Stdout: machine-readable summary line only —
 #     `reclaim: reset=N removed=N preserved=N preserved_live_ref=N
@@ -973,21 +976,22 @@ _seed_script_invocable() { [ -f "$SEED_SCRIPT" ] && [ -x "$SEED_SCRIPT" ]; }
 _resolve_base_gen() { readlink -f "$BASE_TARGET" 2>/dev/null; }
 
 # _reseed_lane_pinned <lane>: reseed <lane> from the gen BASE_TARGET resolves to
-# now, under that gen's D8 reader lock (FD 9, scoped to this ( ) body). The gen is
-# re-checked once locked; why, and why per lane: test_warm_lane_gc.sh Block T.
+# now, under that gen's D8 reader lock (FD 9, scoped to this ( ) body), opened
+# read-only so a missing lock is never created. The gen is re-checked once locked;
+# why, and why per lane: test_warm_lane_gc.sh Block T.
 _reseed_lane_pinned() (
     local lane="$1" gen="" attempt
     for (( attempt = 1; attempt <= _BASE_GEN_PIN_ATTEMPTS; attempt++ )); do
         gen="$(_resolve_base_gen)" || break
         [ -d "$gen" ] || continue
-        if exec 9>>"${gen}.lock" && flock -s 9 && [ -d "$gen" ]; then
+        if { exec 9<"${gen}.lock"; } 2>/dev/null && flock -s 9 && [ -d "$gen" ]; then
             info "pinned base gen $gen for ${lane##*/}"
             "$SEED_SCRIPT" "$gen" "$lane" --fresh-checkout --assume-lane-lock-held
             return
         fi
         exec 9>&-
     done
-    err "cannot pin a base generation for ${lane##*/}: $BASE_TARGET resolves to ${gen:-<unresolvable>}, which is missing or could not be locked"
+    err "cannot pin a base generation for ${lane##*/}: $BASE_TARGET resolves to ${gen:-<unresolvable>}, which is missing, has no reader lock (${gen:-<unresolvable>}.lock), or could not be locked"
     return 1
 )
 
