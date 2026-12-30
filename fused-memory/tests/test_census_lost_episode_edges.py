@@ -7,14 +7,20 @@ pass delete by mistake (before the fix in task 15596)?
 
 from __future__ import annotations
 
+import csv
+import json
 import sqlite3
 import uuid
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
 import pytest
 from _fm_helpers import load_script_module
 
+from fused_memory.backends.falkor_read_only import PagedQuery
+from fused_memory.backends.paged_read import INCOMPLETE_SHORT_READ, PagedRead
+from fused_memory.config.falkordb_endpoints import FalkorEndpoint
 from fused_memory.services.write_journal import WriteJournal
 
 SCRIPT_PATH = Path(__file__).parent.parent / 'scripts' / 'census_lost_episode_edges.py'
@@ -28,6 +34,11 @@ GraphTally = _mod.GraphTally
 classify_missing_edges = _mod.classify_missing_edges
 requested_deletions = _mod.requested_deletions
 tally_graph = _mod.tally_graph
+
+EDGE_READ = _mod.EDGE_READ
+EPISODE_READ = _mod.EPISODE_READ
+build_parser = _mod.build_parser
+run = _mod.run
 
 GRAPH = 'dark_factory'
 
@@ -185,3 +196,235 @@ class TestRequestedDeletions:
         with pytest.raises(sqlite3.OperationalError):
             requested_deletions(path)
         assert not path.exists()
+
+
+DAY_1, DAY_2, DAY_3 = (f'2026-05-0{day}T00:00:00+00:00' for day in (1, 2, 3))
+
+
+class _FakeReader:
+    """Stands in for ReadOnlyGraphReader: edges are (uuid, superseded_edge_uuid) rows."""
+
+    def __init__(
+        self, *, edges: Sequence[list] = (), episodes: Sequence[list] = (),
+        incomplete: PagedQuery | None = None, unavailable: PagedQuery | None = None,
+    ) -> None:
+        self.rows = {EDGE_READ: list(edges), EPISODE_READ: list(episodes)}
+        self.incomplete = incomplete
+        self.unavailable = unavailable
+        self.opened = 0
+        self.closed = 0
+
+    async def read_paged(self, query: PagedQuery) -> PagedRead:
+        if query == self.unavailable:
+            raise OSError('connection refused')
+        rows = self.rows[query]
+        if query == self.incomplete:
+            return PagedRead(
+                rows=rows, complete=False, rows_seen=len(rows), expected_rows=len(rows) + 1,
+                reason='test double: short read', incomplete_kind=INCOMPLETE_SHORT_READ,
+            )
+        return PagedRead(rows=rows, complete=True, rows_seen=len(rows), expected_rows=len(rows), reason=None)
+
+    async def aclose(self) -> None:
+        self.closed += 1
+
+
+class _FakeServer:
+    def __init__(self, **readers: _FakeReader) -> None:
+        self.readers = readers
+
+    async def graph_names(self) -> list[str]:
+        return list(self.readers)
+
+    def reader(self, graph: str) -> _FakeReader:
+        reader = self.readers[graph]
+        reader.opened += 1
+        return reader
+
+
+class _UnavailableServer(_FakeServer):
+    async def graph_names(self) -> list[str]:
+        raise OSError('connection refused')
+
+
+SNAPSHOT_PORT, OLDER_PORT = 6391, 6392
+
+
+async def _run(out_dir: Path, *argv: str, snapshot: _FakeServer, older: _FakeServer | None = None) -> int:
+    servers = {
+        FalkorEndpoint('127.0.0.1', SNAPSHOT_PORT): snapshot, FalkorEndpoint('127.0.0.1', OLDER_PORT): older,
+    }
+    args = build_parser().parse_args(['--port', str(SNAPSHOT_PORT), '--out-dir', str(out_dir), *argv])
+    return await run(args, servers.__getitem__)
+
+
+def _summary(out_dir: Path) -> dict[str, Any]:
+    return json.loads((out_dir / 'summary.json').read_text())
+
+
+def _tsv(path: Path) -> list[dict[str, str]]:
+    with path.open(newline='') as handle:
+        return list(csv.DictReader(handle, dialect='excel-tab'))
+
+
+def _two_graphs() -> _FakeServer:
+    """alpha lost e-lost to dedup and e-gone to an unknown cause; e-moved now lives in beta."""
+    return _FakeServer(
+        alpha=_FakeReader(
+            edges=[['e-kept', None], ['e-new', 'e-stamped']],
+            episodes=[
+                ['ep2', DAY_2, 5, ['e-lost', 'e-kept', 'e-lost']],
+                ['ep1', DAY_1, 7, ['e-lost', 'e-stamped', 'e-moved', 'e-gone']],
+                ['ep3', DAY_3, 9, None],
+            ],
+        ),
+        beta=_FakeReader(edges=[['e-moved', None]], episodes=[['ep9', DAY_1, 3, ['e-moved']]]),
+    )
+
+
+class TestCopyOnly:
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('ports', [('6379', '6392'), ('6391', '6379')])
+    async def test_the_production_port_is_refused_before_anything_is_opened(self, tmp_path, ports):
+        port, older_port = ports
+        args = build_parser().parse_args(['--port', port, '--older-port', older_port, '--out-dir', str(tmp_path)])
+
+        def _never(endpoint: FalkorEndpoint):
+            raise AssertionError(f'opened {endpoint}')
+
+        assert await run(args, _never) == 2
+        assert list(tmp_path.iterdir()) == []
+
+    def test_the_port_is_required_and_no_environment_supplies_it(self, tmp_path, monkeypatch, capsys):
+        monkeypatch.setenv('FALKORDB_URI', 'redis://127.0.0.1:6391')
+        with pytest.raises(SystemExit) as raised:
+            build_parser().parse_args(['--out-dir', str(tmp_path)])
+        assert raised.value.code == 2
+        assert '--port' in capsys.readouterr().err
+
+    @pytest.mark.asyncio
+    async def test_the_named_port_is_read_whatever_the_environment_says(self, tmp_path, monkeypatch):
+        monkeypatch.setenv('FALKORDB_URI', 'redis://127.0.0.1:6379')
+        assert await _run(tmp_path, snapshot=_two_graphs()) == 0
+        assert _summary(tmp_path)['snapshot'] == 'redis://127.0.0.1:6391'
+
+
+class TestRun:
+    @pytest.mark.asyncio
+    async def test_a_run_reads_every_graph_and_writes_the_summary(self, tmp_path):
+        assert await _run(tmp_path, snapshot=_two_graphs()) == 0
+        summary = _summary(tmp_path)
+        alpha = {
+            'episodes': 3, 'stored_edges': 2, 'listed_uuids': 5, 'relocated': 1, 'deleted_on_request': 0,
+            'lost_to_dedup': 1, 'unattributed': 1, 'listed_twice_present': 0, 'lost_held_by_older': None,
+            'minting_episodes': 1, 'minting_content_chars': 7,
+        }
+        beta = {
+            'episodes': 1, 'stored_edges': 1, 'listed_uuids': 1, 'relocated': 0, 'deleted_on_request': 0,
+            'lost_to_dedup': 0, 'unattributed': 0, 'listed_twice_present': 0, 'lost_held_by_older': None,
+            'minting_episodes': 0, 'minting_content_chars': 0,
+        }
+        totals = {key: None if alpha[key] is None else alpha[key] + beta[key] for key in alpha}
+        assert summary == {
+            'snapshot': 'redis://127.0.0.1:6391',
+            'older': None,
+            'write_journal': None,
+            'graphs': {'alpha': alpha, 'beta': beta},
+            'totals': totals,
+            'read_population': {
+                'alpha': {
+                    'edges': {'rows_seen': 2, 'complete': True}, 'episodes': {'rows_seen': 3, 'complete': True},
+                },
+                'beta': {
+                    'edges': {'rows_seen': 1, 'complete': True}, 'episodes': {'rows_seen': 1, 'complete': True},
+                },
+            },
+            'older_read_population': None,
+        }
+
+    @pytest.mark.asyncio
+    async def test_each_graph_with_an_unexplained_loss_gets_a_tsv(self, tmp_path):
+        await _run(tmp_path, snapshot=_two_graphs())
+        assert sorted(path.name for path in tmp_path.iterdir()) == ['alpha.tsv', 'summary.json']
+        assert _tsv(tmp_path / 'alpha.tsv') == [
+            {
+                'edge_uuid': 'e-gone', 'fate': 'unattributed', 'minting_episode': 'ep1',
+                'deleting_episode': '', 'carriers': 'ep1',
+            },
+            {
+                'edge_uuid': 'e-lost', 'fate': 'lost_to_dedup', 'minting_episode': 'ep1',
+                'deleting_episode': 'ep2', 'carriers': 'ep1 ep2',
+            },
+        ]
+
+    @pytest.mark.asyncio
+    async def test_graph_restricts_the_census_but_not_where_a_relocated_edge_may_live(self, tmp_path):
+        server = _two_graphs()
+        server.readers['gamma'] = _FakeReader(edges=[['e-gone', None]])
+        assert await _run(tmp_path, '--graph', 'alpha', '--graph', 'gamma', snapshot=server) == 0
+        summary = _summary(tmp_path)
+        assert list(summary['graphs']) == ['alpha', 'gamma']
+        assert summary['graphs']['alpha']['relocated'] == 2
+
+    @pytest.mark.asyncio
+    async def test_a_graph_the_server_does_not_hold_returns_1(self, tmp_path):
+        assert await _run(tmp_path, '--graph', 'typo', snapshot=_two_graphs()) == 1
+        assert list(tmp_path.iterdir()) == []
+
+    @pytest.mark.asyncio
+    async def test_the_older_copy_fills_what_it_still_holds(self, tmp_path):
+        older = _FakeServer(alpha=_FakeReader(edges=[['e-lost', None], ['e-gone', None]]))
+        assert await _run(tmp_path, '--older-port', str(OLDER_PORT), snapshot=_two_graphs(), older=older) == 0
+        summary = _summary(tmp_path)
+        assert summary['older'] == 'redis://127.0.0.1:6392'
+        assert summary['older_read_population'] == {'alpha': {'edges': {'rows_seen': 2, 'complete': True}}}
+        assert summary['graphs']['alpha']['lost_held_by_older'] == 1
+        assert summary['totals']['lost_held_by_older'] == 1
+
+    @pytest.mark.asyncio
+    async def test_the_write_journal_explains_requested_deletions(self, tmp_path):
+        journal = await _write_journal(tmp_path / 'journal', _delete_memory('e-gone', store='graphiti'))
+        out_dir = tmp_path / 'out'
+        assert await _run(out_dir, '--write-journal', str(journal), snapshot=_two_graphs()) == 0
+        summary = _summary(out_dir)
+        assert summary['write_journal'] == str(journal)
+        assert summary['graphs']['alpha']['deleted_on_request'] == 1
+        assert [row['edge_uuid'] for row in _tsv(out_dir / 'alpha.tsv')] == ['e-lost']
+
+
+class TestNothingIsWrittenFromAPartialCensus:
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('query', [EDGE_READ, EPISODE_READ])
+    @pytest.mark.parametrize('failure', ['incomplete', 'unavailable'])
+    async def test_a_failed_read_returns_1_and_closes_every_reader(self, tmp_path, failure, query):
+        server = _two_graphs()
+        setattr(server.readers['beta'], failure, query)
+        assert await _run(tmp_path, snapshot=server) == 1
+        assert list(tmp_path.iterdir()) == []
+        assert all(reader.closed == reader.opened > 0 for reader in server.readers.values())
+
+    @pytest.mark.asyncio
+    async def test_an_incomplete_read_of_the_older_copy_returns_1(self, tmp_path):
+        older = _FakeServer(alpha=_FakeReader(incomplete=EDGE_READ))
+        assert await _run(tmp_path, '--older-port', str(OLDER_PORT), snapshot=_two_graphs(), older=older) == 1
+        assert list(tmp_path.iterdir()) == []
+
+    @pytest.mark.asyncio
+    async def test_an_unavailable_server_returns_1(self, tmp_path):
+        assert await _run(tmp_path, snapshot=_UnavailableServer()) == 1
+        assert list(tmp_path.iterdir()) == []
+
+    @pytest.mark.asyncio
+    async def test_a_missing_journal_returns_1(self, tmp_path):
+        out_dir = tmp_path / 'out'
+        code = await _run(out_dir, '--write-journal', str(tmp_path / 'absent.db'), snapshot=_two_graphs())
+        assert code == 1
+        assert list(tmp_path.iterdir()) == []
+
+
+class TestReads:
+    def test_the_reads_project_what_the_census_needs(self):
+        assert EDGE_READ.returns == ('r.uuid', 'r.superseded_edge_uuid')
+        assert 'RELATES_TO' in EDGE_READ.match
+        assert EPISODE_READ.returns == ('e.uuid', 'e.created_at', 'size(e.content)', 'e.entity_edges')
+        assert ':Episodic' in EPISODE_READ.match
