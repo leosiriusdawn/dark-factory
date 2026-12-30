@@ -97,6 +97,7 @@ import contextlib
 import functools
 import json
 import logging
+from collections.abc import Callable
 from typing import TYPE_CHECKING, Any
 
 from shared.mcp_envelope import parse_tool_result
@@ -153,7 +154,9 @@ def mcp_server_base(endpoint_url: str) -> str:
     return endpoint_url.rstrip('/').removesuffix('/mcp')
 
 
-def decode_mcp_response_body(resp: Any) -> Any:
+def decode_mcp_response_body(
+    resp: Any, *, object_hook: Callable[[dict[str, Any]], Any] | None = None,
+) -> Any:
     """Decode an MCP response body sent as JSON or as SSE (Streamable HTTP).
 
     FastMCP may answer with ``text/event-stream`` instead of
@@ -161,18 +164,20 @@ def decode_mcp_response_body(resp: Any) -> Any:
     unlabelled or mislabelled body falls back to the SSE spelling.  RAISES
     ``ValueError`` when the body is neither JSON nor carries a ``data:`` line —
     :func:`check_mcp_post_response` is the never-raises wrapper.
+    *object_hook* is ``json.loads``'s, applied whichever way the body is framed.
     """
     content_type = str(resp.headers.get('content-type', ''))
     if 'text/event-stream' in content_type:
-        return _parse_sse(resp.text)
+        return _parse_sse(resp.text, object_hook)
     try:
-        return resp.json()
+        # A duck-typed response's ``json()`` may take no argument.
+        return resp.json() if object_hook is None else resp.json(object_hook=object_hook)
     except Exception:
         # Unlabelled or mislabelled body — try the SSE spelling before giving up.
-        return _parse_sse(resp.text)
+        return _parse_sse(resp.text, object_hook)
 
 
-def _parse_sse(text: str) -> Any:
+def _parse_sse(text: str, object_hook: Callable[[dict[str, Any]], Any] | None) -> Any:
     """Extract the JSON-RPC payload from the last ``data:`` line of an SSE body."""
     last_data = None
     for line in str(text).split('\n'):
@@ -181,7 +186,7 @@ def _parse_sse(text: str) -> Any:
         elif line.startswith('data:'):
             last_data = line[5:]
     if last_data:
-        return json.loads(last_data)
+        return json.loads(last_data, object_hook=object_hook)
     raise ValueError(f'no data line in SSE body: {str(text)[:200]!r}')
 
 
