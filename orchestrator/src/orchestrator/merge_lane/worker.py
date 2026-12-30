@@ -140,6 +140,10 @@ from orchestrator.merge_lane.finalize_head_liveness import (
     alarm_phantom_finalize_head,
     assess_finalize_head,
 )
+from orchestrator.merge_lane.gate_measurement import (
+    UNMEASURED_POLICY,
+    GateUnmeasuredReporter,
+)
 from orchestrator.merge_lane.gates import (
     DROPPED_PLAN_TARGETS_REASON_PREFIX,
     _check_plan_targets_in_tree,
@@ -4974,6 +4978,12 @@ class SpeculativeMergeWorker:
         self._clock: ClockPort = clock
         self._escalation: EscalationPort = escalation_port(escalation_queue)
         self._warm_base_pin_alarm = WarmBasePinAlarm(escalation_queue)
+        self._gate_reporter = GateUnmeasuredReporter(
+            event_store=event_store,
+            escalations=escalation_queue,
+            policy=UNMEASURED_POLICY,
+            clock=clock.monotonic,
+        )
         self._phantom_heads = PhantomHeadMonitor()
         self._finalize_running: set[str] = set()
         # Alone, cleared, released and in scan, per request (task 11051,
@@ -6364,6 +6374,11 @@ class SpeculativeMergeWorker:
     def verify_dispatch(self) -> VerifyDispatcher:
         """The lane's verify dispatcher: its verifies, their tuning and counts."""
         return self._verify_dispatch
+
+    @property
+    def gate_reporter(self) -> GateUnmeasuredReporter:
+        """The lane's one reporter of unmeasured merge gates, so a lane has one storm window."""
+        return self._gate_reporter
 
     def _compose_verify_dispatch(self) -> VerifyDispatcher:
         """Build the dispatcher over ports that re-read this worker on every call."""

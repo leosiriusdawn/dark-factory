@@ -1,0 +1,12 @@
+{
+  "task_id": "9136",
+  "reason": "Net-additive: the new merge_lane/gate_measurement.py module (gate measurement types, the unmeasured-policy table and its validation, the event and storm reporter). No gate is converted yet, so nothing is removed in exchange.",
+  "measures": [
+    {
+      "measure": "total:cognitive",
+      "key": "<cluster>",
+      "baseline": 7190,
+      "current": 7204
+    }
+  ]
+}
