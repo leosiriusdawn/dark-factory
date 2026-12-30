@@ -751,14 +751,13 @@ class AttemptRecord(ContractRecord):
 
     @property
     def termination_observed(self) -> bool:
-        """Whether its worker has shown that no process of it is left."""
+        """Whether its worker has shown that no process of it is left, or can still start.
+
+        A changed boot id does not show it: the start may have been accepted in the new boot.
+        """
         if self.sealed is not None:
             return True
-        if self.last_answer is None or self.worker is None:
-            return False
-        answer = self.last_answer.event
-        rebooted = answer.worker is not None and answer.worker.boot_id != self.worker.boot_id
-        return rebooted or answer.process is not ProcessState.RUNNING
+        return self.last_answer is not None and self.last_answer.event.process is ProcessState.EXITED
 
     @property
     def remote_copy(self) -> RemoteCopy:

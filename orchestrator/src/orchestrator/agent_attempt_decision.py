@@ -27,7 +27,6 @@ from orchestrator.agent_attempt_state import (
     RemoteCopy,
 )
 from orchestrator.agent_execution import ProtocolIdentity
-from orchestrator.agent_protocol import ProcessState
 
 
 class RecoveryStep(StrEnum):
@@ -165,8 +164,7 @@ def _next_work(record: AttemptRecord) -> tuple[RecoveryStep, HoldReason]:
 def _why_unsealed(record: AttemptRecord) -> HoldReason:
     if record.termination_observed:
         return HoldReason.RESULT_UNAVAILABLE
-    answered = record.last_answer is not None and record.last_answer.event.process is ProcessState.RUNNING
-    return HoldReason.TERMINATION_UNPROVEN if answered else HoldReason.WORKER_UNREACHABLE
+    return HoldReason.WORKER_UNREACHABLE if record.last_answer is None else HoldReason.TERMINATION_UNPROVEN
 
 
 def _obstacle(
