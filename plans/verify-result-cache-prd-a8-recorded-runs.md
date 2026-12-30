@@ -269,14 +269,16 @@ A checkout can be seen at two roots (reify's scripts run at the real path, its c
 `/opt/reify-canon/ws`); the policy names the second, and both map to one relative path. The path a program was
 built at is a fact of the build, so a host that builds elsewhere does not match.
 A path that a `..` takes across the checkout's edge, out of a root or into one, makes the unit unrecordable,
-unless it leads somewhere nothing is stored for. The roots have different neighbours, and the stored command does
-not say at which root the unit ran, so neither a relative nor an absolute path would name the same file at the
-next run. Beneath a root, a `..` is followed from where the symlinks before it lead, as the kernel follows it. A
-path that stays inside, such as `sub/../data.txt`, and one through a symlink that leads out of the checkout with
-no `..` after it are stored as given. A path is found to lie beneath a root by its names, so a repeated `/`, a
-trailing one and a `.` count for nothing there and are left out of the stored relative path. A unit that found a
-path missing only because of a trailing `/` (`test -d data.txt/` on a regular file) is therefore not recorded,
-and is counted as changed since it started.
+unless it leads somewhere nothing is stored for. The roots have different neighbours, and the stored command
+does not say at which root the unit ran, so neither a relative nor an absolute path would name the same file at
+the next run. Beneath a root, a `..` is followed from where the symlinks before it lead, as the kernel follows
+it. Outside, a path goes by its text: one that enters the checkout through a symlink is stored as given, because
+the stored command names it that way too, whichever root the unit ran at. A path that stays inside, such as
+`sub/../data.txt`, and one through a symlink that leads out of the checkout with no `..` after it are stored as
+given. A path is found to lie beneath a root by its names, so a repeated `/`, a trailing one and a `.` count for
+nothing there and are left out of the stored relative path. A unit that found a path missing only because of a
+trailing `/` (`test -d data.txt/` on a regular file) is therefore not recorded, and is counted as changed since
+it started.
 
 ### Invariants
 

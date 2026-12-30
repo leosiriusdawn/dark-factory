@@ -115,9 +115,10 @@ class CheckoutRoots:
         return str(self.root) if stored == '.' else str(self.root / stored)
 
     def stays_on_its_side(self, stored: str) -> bool:
-        """Whether the *stored* path never crosses the checkout's edge by a '..': each one in a relative
-        path leads to a place in the checkout, with the symlinks before it followed, and an absolute
-        path does not end beneath the root or a second root."""
+        """Whether the *stored* path never crosses the checkout's edge by a '..'. Each one in a relative
+        path leads to a place in the checkout, with the symlinks before it followed. An absolute path
+        goes by its text, symlinks not followed: it must not normalise to one beneath a root. One that
+        a symlink takes there passes: a command names it as given, whichever root the unit runs at."""
         if stored.startswith('/'):
             return self._is_outside(posixpath.normpath(stored))
         names = stored.split('/')
