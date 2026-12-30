@@ -420,6 +420,9 @@ class AgentWorker:
             self._watch = asyncio.create_task(self._or_hang_up(self._await_seal(attempt)))
 
     async def _send_seal(self, attempt: StoredAttempt) -> SealedManifest:
+        """Send the seal; a connection hears where the attempt stands before it hears its seal."""
+        if self._stream.exchange.phase is Phase.NEW:
+            await self._report_status()
         manifest = await asyncio.to_thread(attempt.manifest)
         await self._tell(self._stream.send, Seal, manifest=manifest)
         return manifest

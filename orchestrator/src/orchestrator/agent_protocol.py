@@ -479,7 +479,8 @@ class Inspect(FrameBase):
 
 
 class Status(FrameBase):
-    """The answer to an ``Inspect``, or to a ``Start`` the worker had already acted on."""
+    """Where the attempt stands: the answer to an ``Inspect`` or to a ``Start`` the worker had already acted on,
+    and what a connection hears before the seal of an attempt it did not prepare."""
 
     kind: Literal['status'] = 'status'
     worker: WorkerIdentity
