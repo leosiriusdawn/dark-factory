@@ -43,7 +43,7 @@ from unittest.mock import AsyncMock
 import pytest
 from _code_writer_links import assert_writes_c5, subject_task
 
-from fused_memory.reconciliation.flag_identity import FamilyMatch
+from fused_memory.recon_state.flag_identity import FamilyMatch
 
 _FOREIGN_CITE = {'project_id': 'dark_factory', 'task_id': '2405', 'title': 'x'}
 
@@ -217,7 +217,7 @@ class TestPrecheckLogsCrossProjectDrift:
         }
         findings: list[Any] = [outside, 'not-a-finding']
 
-        with caplog.at_level(logging.INFO, logger='fused_memory.reconciliation.flag_identity'):
+        with caplog.at_level(logging.INFO, logger='fused_memory.recon_state.flag_identity'):
             result = await precheck_scope_correction_freshness(
                 memory_service=memory_service,
                 taskmaster=AsyncMock(),
@@ -350,7 +350,7 @@ class TestBuildScopeSnapshotMetadata:
         return build_scope_snapshot_metadata(**kwargs)
 
     def test_returns_canonical_payload(self):
-        from fused_memory.reconciliation.flag_identity import content_fingerprint
+        from fused_memory.recon_state.flag_identity import content_fingerprint
         from fused_memory.reconciliation.scope_freshness import (
             CONSOLIDATED_SCOPE_KIND,
             SCOPE_FRESHNESS_SOURCE,

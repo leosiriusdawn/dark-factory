@@ -10,7 +10,7 @@ from typing import Any
 
 import pytest
 
-from fused_memory.reconciliation.flag_identity import description_digest
+from fused_memory.recon_state.flag_identity import description_digest
 from fused_memory.server.recon_finding_index import (
     FindingKeys,
     PersistedSlice,

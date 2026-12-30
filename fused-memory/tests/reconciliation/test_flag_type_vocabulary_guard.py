@@ -1,12 +1,12 @@
-"""No reconciliation module matches ``flag_type`` against an ad-hoc vocabulary.
+"""No reconciliation or recon_state module matches ``flag_type`` against an ad-hoc vocabulary.
 
 ``flag_type`` is LLM-authored, so every vocabulary a recon filter acts on is a
 ``FlagTypeFamily``: its matching rule is declared data, and its misses are
-logged as drift.  This guard (PRD S13 C2, task 9734) scans the
-reconciliation package's syntax for the forms that bypass that.  It flags any
-of these as a vocabulary operand: a str constant, a set/tuple/list literal of
-str constants (bare or wrapped in ``frozenset``/``set``/``tuple``/``list``),
-or a module-level name bound to one.  The forms are:
+logged as drift.  This guard (PRD S13 C2, task 9734) scans both packages'
+syntax for the forms that bypass that.  It flags any of these as a vocabulary
+operand: a str constant, a set/tuple/list literal of str constants (bare or
+wrapped in ``frozenset``/``set``/``tuple``/``list``), or a module-level name
+bound to one.  The forms are:
 
 - ``compare``: ``==``, ``!=``, ``in`` or ``not in`` between a vocabulary
   operand and a flag_type expression, either side;
@@ -42,8 +42,9 @@ from typing import Literal
 import pytest
 from shared.testing_ceiling_anchors import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
+import fused_memory.recon_state
 import fused_memory.reconciliation
-from fused_memory.reconciliation.flag_identity import FlagTypeFamily
+from fused_memory.recon_state.flag_identity import FlagTypeFamily
 
 pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT), pytest.mark.medium]
 
@@ -491,9 +492,14 @@ def test_only_the_file_at_the_mechanism_path_is_skipped(tmp_path):
     assert [v.path.name for v in violations] == ['other.py']
 
 
-def test_the_reconciliation_package_matches_flag_type_only_through_families():
-    package = Path(fused_memory.reconciliation.__file__).parent
+@pytest.mark.parametrize(
+    'package',
+    [fused_memory.reconciliation, fused_memory.recon_state],
+    ids=['reconciliation', 'recon_state'],
+)
+def test_a_recon_package_matches_flag_type_only_through_families(package):
+    root = Path(package.__file__).parent
 
-    violations = scan_package(package, mechanism_module=_mechanism_module())
+    violations = scan_package(root, mechanism_module=_mechanism_module())
 
     assert violations == [], _report(violations)

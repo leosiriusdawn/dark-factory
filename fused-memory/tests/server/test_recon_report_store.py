@@ -404,7 +404,7 @@ class TestPreZetaEntryJsonHydrates:
     def _legacy_row_json(self):
         import json
 
-        from fused_memory.reconciliation.flag_identity import description_digest
+        from fused_memory.recon_state.flag_identity import description_digest
 
         def finding(finding_id, task_id, flag_type, description, cited_tasks=()):
             return {

@@ -31,6 +31,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
+from fused_memory.recon_state.flag_identity import compute_flag_signature
 from fused_memory.recon_state.task_filter import FilteredTaskTree
 from fused_memory.reconciliation.cli_stage_runner import FINDING_ITEM_SCHEMA
 from fused_memory.reconciliation.curator_gate_resolution_sweep import (
@@ -40,7 +41,6 @@ from fused_memory.reconciliation.curator_gate_resolution_sweep import (
     extract_open_gate_task_ids,
     sweep_resolved_curator_gates,
 )
-from fused_memory.reconciliation.flag_identity import compute_flag_signature
 
 
 class TestCuratorGateSource:
