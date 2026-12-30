@@ -9,17 +9,20 @@ the deep reviewer replaced by fakes.
 from __future__ import annotations
 
 import json
+import logging
 import tempfile
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, NoReturn
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from _orch_helpers import pydantic_spec, stamp_stock_routing_config
 from _review_landings import record_landing
 from _review_phase1 import RED_TEST, RED_VERIFY, phase1_result, phase1_runner
+from escalation.models import Escalation
+from escalation.queue import EscalationQueue
 from shared.cli_invoke import AllAccountsCappedException
 from shared.cli_result import AgentResult
 
@@ -294,6 +297,85 @@ class TestTheSavedReportKeepsARedPhase1:
         report = await checkpoint.run_focused()
 
         assert 'phase1_failure_report' not in _saved_report(tmp_path, report.review_id)
+
+
+class _QueueThatCannotFile(EscalationQueue):
+    """A real queue whose lookup and write both raise, so every filing into it fails."""
+
+    def find_open(self, *_args: Any, **_kwargs: Any) -> NoReturn:
+        raise RuntimeError('queue unavailable')
+
+    def submit(self, *_args: Any, **_kwargs: Any) -> NoReturn:
+        raise RuntimeError('queue unavailable')
+
+
+def _finish_without_json(reviewer: AsyncMock) -> None:
+    reviewer.return_value = AgentResult(success=True, output='not json', subtype='success')
+
+
+def _hit_the_turn_cap(reviewer: AsyncMock) -> None:
+    reviewer.return_value = _turn_capped()
+
+
+@pytest.mark.asyncio
+class TestARedPhase1WithoutAVerdictIsEscalated:
+    @pytest.fixture
+    def red_checkpoint(self, review_root: Path, tmp_path: Path) -> ReviewCheckpoint:
+        checkpoint = _make_checkpoint(review_root, tmp_path, phase1=phase1_runner(phase1_result(RED_VERIFY)))
+        checkpoint.escalation_queue = EscalationQueue(tmp_path / 'esc')
+        return checkpoint
+
+    @staticmethod
+    def _filed(checkpoint: ReviewCheckpoint) -> list[Escalation]:
+        assert checkpoint.escalation_queue is not None
+        return checkpoint.escalation_queue.get_pending()
+
+    @pytest.mark.parametrize('go_silent', [_hit_the_turn_cap, _finish_without_json, _cap])
+    async def test_a_red_phase1_no_verdict_carries_files_one_record(
+        self, red_checkpoint: ReviewCheckpoint, reviewer: AsyncMock, go_silent: Callable[[AsyncMock], None],
+    ) -> None:
+        go_silent(reviewer)
+
+        report = await red_checkpoint.run_focused()
+
+        [filed] = self._filed(red_checkpoint)
+        assert filed.task_id == 'review-phase1'
+        assert report.review_id in filed.detail
+        assert RED_TEST in filed.detail
+
+    async def test_a_red_phase1_the_reviewer_reported_on_files_nothing(
+        self, red_checkpoint: ReviewCheckpoint, reviewer: AsyncMock,
+    ) -> None:
+        await red_checkpoint.run_focused()
+
+        assert self._filed(red_checkpoint) == []
+
+    async def test_a_green_phase1_without_a_verdict_files_nothing(
+        self, checkpoint: ReviewCheckpoint, reviewer: AsyncMock, tmp_path: Path,
+    ) -> None:
+        checkpoint.escalation_queue = EscalationQueue(tmp_path / 'esc')
+        reviewer.return_value = _turn_capped()
+
+        await checkpoint.run_focused()
+
+        assert self._filed(checkpoint) == []
+
+    @pytest.mark.parametrize('queue_type', [_QueueThatCannotFile, None])
+    async def test_a_red_phase1_that_cannot_be_filed_is_logged_and_the_run_still_recorded(
+        self, red_checkpoint: ReviewCheckpoint, reviewer: AsyncMock, tmp_path: Path,
+        caplog: pytest.LogCaptureFixture, queue_type: type[EscalationQueue] | None,
+    ) -> None:
+        red_checkpoint.escalation_queue = None if queue_type is None else queue_type(tmp_path / 'broken')
+        reviewer.return_value = _turn_capped()
+        caplog.set_level(logging.ERROR, logger='orchestrator.review_checkpoint')
+
+        report = await red_checkpoint.run_focused()
+
+        assert [row['review_id'] for row in _run_rows(red_checkpoint)] == [report.review_id]
+        assert any(
+            record.levelno == logging.ERROR and report.review_id in record.getMessage()
+            for record in caplog.records
+        )
 
 
 @pytest.mark.asyncio
