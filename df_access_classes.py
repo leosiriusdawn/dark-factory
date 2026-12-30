@@ -58,6 +58,22 @@ def _require_port(field: str, port: int) -> None:
         _refuse(field, 'lie in 0..65535', port)
 
 
+def enclosing_names(path: str) -> set[str]:
+    """The names of *path*, a plain path's text, and of every directory above it: *path* lies at or
+    beneath each of them, and beneath no other place."""
+    top = '//' if path.startswith('//') else '/' if path.startswith('/') else '.'
+    names = {top, path}
+    slash = path.find('/', len(top))
+    while slash != -1:
+        names.add(path[:slash])
+        slash = path.find('/', slash + 1)
+    return names
+
+
+def _names(places: Iterable[PurePosixPath]) -> frozenset[str]:
+    return frozenset(str(place) for place in places)
+
+
 @dataclass(frozen=True)
 class PathAccess:
     path: PurePosixPath
@@ -115,18 +131,29 @@ class TrackedTree:
             _refuse('gitlinks', 'not also be files', [str(path) for path in both])
 
     @cached_property
-    def _directories(self) -> frozenset[PurePosixPath]:
-        tracked = self.files | self.gitlinks
-        return frozenset({PurePosixPath('.')}.union(*(path.parents for path in tracked)))
+    def _file_names(self) -> frozenset[str]:
+        return _names(self.files)
+
+    @cached_property
+    def _gitlink_names(self) -> frozenset[str]:
+        return _names(self.gitlinks)
+
+    @cached_property
+    def _directory_names(self) -> frozenset[str]:
+        return frozenset({'.'}.union(*(_names(path.parents) for path in self.files | self.gitlinks)))
 
     def entry(self, repo_path: PurePosixPath) -> TreeEntry:
         """A directory is tracked when something tracked lies beneath it; the top directory always is."""
         _require_plain_path('repo_path', repo_path, absolute=False)
-        if not self.gitlinks.isdisjoint((repo_path, *repo_path.parents)):
+        return self._entry(str(repo_path), enclosing_names(str(repo_path)))
+
+    def _entry(self, repo_path: str, enclosing: set[str]) -> TreeEntry:
+        """entry for a plain path's text, *enclosing* being its enclosing_names."""
+        if not enclosing.isdisjoint(self._gitlink_names):
             return TreeEntry.SUBMODULE
-        if repo_path in self.files:
+        if repo_path in self._file_names:
             return TreeEntry.FILE
-        if repo_path in self._directories:
+        if repo_path in self._directory_names:
             return TreeEntry.DIRECTORY
         return TreeEntry.UNTRACKED
 
@@ -190,6 +217,7 @@ PLATFORM_PATHS = tuple(
 OFF_PLATFORM_PATHS = tuple(PurePosixPath(entry) for entry in ('/etc/gitattributes', '/etc/gitconfig', '/usr/local'))
 """Ruled off the platform list: tools installed by hand, and git's system configuration, which is masked rather
 than ignored. One that exists is on no list."""
+_PLATFORM_NAMES = _names(PLATFORM_PATHS)
 
 
 @dataclass(frozen=True)
@@ -222,6 +250,14 @@ class Layout:
         if self.test_temp.is_relative_to(self.root):
             _refuse('test_temp', f'lie outside the checkout root {str(self.root)!r}', str(self.test_temp))
         _require_plain_path('system_temp', self.system_temp)
+
+    @cached_property
+    def _toolchain_names(self) -> frozenset[str]:
+        return _names(self.toolchain_roots)
+
+    @cached_property
+    def _temp_names(self) -> frozenset[str]:
+        return _names((self.test_temp, self.system_temp))
 
     @cached_property
     def passed_through(self) -> frozenset[PurePosixPath]:
@@ -287,7 +323,7 @@ class Row(enum.Enum):
     OTHER_CONNECTION = (AccessClass.DEFECT, 'any other connection')
 
 
-_GIT_ENTRY = PurePosixPath('.git')
+_GIT_ENTRY = '.git'
 
 
 def classify(access: Access, layout: Layout, process_tree: ProcessTree) -> Row:
@@ -303,26 +339,23 @@ def classify(access: Access, layout: Layout, process_tree: ProcessTree) -> Row:
 
 
 def _classify_path(access: PathAccess, layout: Layout, process_tree: ProcessTree) -> Row:
-    enclosing = _enclosing(access.path)
-    if not enclosing.isdisjoint(layout.toolchain_roots):
+    path, root = str(access.path), str(layout.root)
+    enclosing = enclosing_names(path)
+    if not enclosing.isdisjoint(layout._toolchain_names):
         return Row.TOOLCHAIN
-    if layout.root in enclosing:
-        return _classify_in_checkout(access, access.path.relative_to(layout.root), layout.tree)
+    if root in enclosing:
+        return _classify_in_checkout(access, path.removeprefix(root).lstrip('/') or '.', layout.tree)
     return _classify_outside(access, enclosing, layout, process_tree)
 
 
-def _enclosing(path: PurePosixPath) -> frozenset[PurePosixPath]:
-    """*path* and every directory above it: *path* is at or below each member and no other place."""
-    return frozenset((path, *path.parents))
-
-
-def _classify_in_checkout(access: PathAccess, repo_path: PurePosixPath, tree: TrackedTree) -> Row:
-    if repo_path.is_relative_to(_GIT_ENTRY):
+def _classify_in_checkout(access: PathAccess, repo_path: str, tree: TrackedTree) -> Row:
+    enclosing = enclosing_names(repo_path)
+    if _GIT_ENTRY in enclosing:
         is_entry_probe = repo_path == _GIT_ENTRY and access.kind is PathAccessKind.PROBE
         return Row.GIT_ENTRY_PROBE if is_entry_probe else Row.GIT_STORE
-    if not TOOL_CACHE_NAMES.isdisjoint(repo_path.parts):
+    if not TOOL_CACHE_NAMES.isdisjoint(repo_path.split('/')):
         return Row.TOOL_CACHE
-    match tree.entry(repo_path):
+    match tree._entry(repo_path, enclosing):
         case TreeEntry.SUBMODULE:
             return Row.SUBMODULE
         case TreeEntry.FILE:
@@ -334,21 +367,20 @@ def _classify_in_checkout(access: PathAccess, repo_path: PurePosixPath, tree: Tr
 
 
 def _classify_outside(
-    access: PathAccess, enclosing: frozenset[PurePosixPath], layout: Layout, process_tree: ProcessTree,
+    access: PathAccess, enclosing: set[str], layout: Layout, process_tree: ProcessTree,
 ) -> Row:
-    path = access.path
-    if layout.git_common_dir in enclosing:
+    if str(layout.git_common_dir) in enclosing:
         return Row.GIT_STORE
-    if layout.test_temp in enclosing or layout.system_temp in enclosing:
+    if not enclosing.isdisjoint(layout._temp_names):
         return Row.SCRATCH
-    if path in NAME_SERVICE_CACHE_SOCKETS:
+    if access.path in NAME_SERVICE_CACHE_SOCKETS:
         return Row.NAME_SERVICE_CACHE
-    if not enclosing.isdisjoint(PLATFORM_PATHS):
+    if not enclosing.isdisjoint(_PLATFORM_NAMES):
         return Row.PLATFORM
     if not access.found:
         return Row.NOTHING_FOUND_OUTSIDE
     if access.kind is PathAccessKind.PROBE:
-        return _classify_found_probe_outside(path, layout, process_tree)
+        return _classify_found_probe_outside(access.path, layout, process_tree)
     return Row.UNLISTED_OUTSIDE_PATH
 
 

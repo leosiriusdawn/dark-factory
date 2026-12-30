@@ -45,6 +45,7 @@ from df_access_classes import (
     TrackedTree,
     TreeEntry,
     classify,
+    enclosing_names,
 )
 from df_child_trace import GivenAccess, GivenConnection
 from df_child_trace_writes import UnitTrace, Write
@@ -662,7 +663,7 @@ class Moment:
         self._asker = asker
         self._programs = frozenset(PurePosixPath(self._roots.onto_root(str(path))) for path in programs)
         self._layout = Layout(checkout.root, checkout.git_common_dir, checkout.tree, (), _NO_TEMP, _NO_TEMP)
-        self._ignored = (*DEFAULT_IGNORED, *(checkout.root / row for row in checkout.ignore))
+        self._ignored = frozenset(str(checkout.root / row) for row in (*DEFAULT_IGNORED, *checkout.ignore))
         self._answers: dict[tuple[ObservationKind, str], Asked | NotAskable] = {}
         self._inputs: dict[tuple[str, bool], Observation] = {}
         self._modes: dict[str, int | None] = {}
@@ -742,7 +743,7 @@ class Moment:
 
     def set_aside(self, placed: _Placed) -> _Unstored | _ProcEntry | None:
         """NOTHING for an ignored path, and a process's /proc entry; None for any other path."""
-        if any(placed.plain.is_relative_to(ignored) for ignored in self._ignored):
+        if not self._ignored.isdisjoint(enclosing_names(str(placed.plain))):
             return _Unstored.NOTHING
         pid = _proc_pid(placed.plain)
         return None if pid is None else _ProcEntry(pid, placed.stored)
