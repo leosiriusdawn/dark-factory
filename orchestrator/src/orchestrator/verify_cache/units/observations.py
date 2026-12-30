@@ -13,7 +13,8 @@ answer is ever parsed back. Leaf C2 re-asks a recorded observation through this 
 no answer names the checkout's own location, so the same content answers alike in every checkout.
 Everyone asks through a :class:`Moment`, which asks each question once and shares its answer.
 Each answer comes with the newest change time of every inode it was read from: the final one and
-each symlink met on the way, so a caller can tell whether anything changed after a unit started.
+each symlink met on the way, so a caller can tell whether anything changed after a unit started. The
+kernel's own files (kernel_files.py) are left out of it, since their change time does not say so.
 Every read is made between two lstats of what it reads, and an answer whose stats disagree has no
 change time, so a change made while it was read is caught whatever the clock's granularity.
 A test program, one a pass the unit ran under built, is observed as PROGRAM and answers by its
@@ -52,6 +53,7 @@ from df_child_trace_writes import UnitTrace, Write
 from orchestrator.verify_cache.units.content_identity import ElfError, content_identity
 from orchestrator.verify_cache.units.documents import NotRecordedReason
 from orchestrator.verify_cache.units.fields import canonical_json
+from orchestrator.verify_cache.units.kernel_files import is_kernel_file, what_lasts
 from orchestrator.verify_cache.units.parts import Observation, ObservationKind, ObservationSet
 from orchestrator.verify_cache.wire import typed_field, wire_fields
 
@@ -77,7 +79,8 @@ class _Hash(Protocol):
     def hexdigest(self) -> str: ...
 
 
-_Digest = Callable[[BinaryIO, os.stat_result], str]
+#: Digests a file from its real path, a handle on it and its lstat.
+_Digest = Callable[[str, BinaryIO, os.stat_result], str]
 _T = TypeVar('_T')
 
 
@@ -137,8 +140,8 @@ def _beneath(path: str, top: str) -> str | None:
 
 @dataclass(frozen=True)
 class Asked:
-    """One answer, and the newest st_ctime_ns of every inode it was read from. None means that no
-    inode was read, or that one changed while it was read."""
+    """One answer, and the newest change time of every inode it was read from, 0 when all are the
+    kernel's own. None means that no inode was read, or that one changed while it was read."""
 
     answer: str
     changed_at_ns: int | None
@@ -223,6 +226,12 @@ def _bracketed(path: str, read: Callable[[os.stat_result], _T]) -> _Read[_T]:
     return _Read(value, before, _identity(before) == _identity(os.lstat(path)))
 
 
+def _change_time(path: str, found: os.stat_result) -> int:
+    """When the inode *found*, which lies at *path* with every symlink and '..' resolved, last changed;
+    a file of the kernel's own counts as never changed."""
+    return 0 if is_kernel_file(path) else found.st_ctime_ns
+
+
 def _identity(found: os.stat_result) -> tuple[int, int, int, int, int]:
     return found.st_dev, found.st_ino, found.st_mode, found.st_ctime_ns, found.st_size
 
@@ -253,7 +262,7 @@ class Asker:
     """Asks the question of every stored kind, each read between two lstats of what it reads.
     Content digests and program identities are kept for this instance's life, by the inode, change
     time and size a settled read began at: a changed file changes its change time, so a kept digest
-    is never stale."""
+    is never stale. The kernel's own files do not, and are read anew each time."""
 
     def __init__(self, *, object_format: str, reads: Reads = REAL_READS) -> None:
         self._object_format = object_format
@@ -314,12 +323,15 @@ class Asker:
 
     def _content(self, path: str, what: str, digest: _Digest) -> _Content:
         """*path* followed to its real path, and its *what* digest read there; only a regular file's
-        content is read, so a pipe is never opened. A digest is kept only from a settled read."""
+        content is read, so a pipe is never opened. A digest is kept only from a settled read, and
+        never of a kernel file."""
         walked = self._walk(path)
         read = _bracketed(walked.real, lambda found: self._digest(walked.real, found, what, digest))
-        if read.settled and read.value is not None:
+        if read.settled and read.value is not None and not is_kernel_file(walked.real):
             self._digests[_digest_key(read.found, what)] = read.value
-        changed_at_ns = _newest((*walked.link_ctimes, read.found.st_ctime_ns), settled=walked.settled and read.settled)
+        changed_at_ns = _newest(
+            (*walked.link_ctimes, _change_time(walked.real, read.found)), settled=walked.settled and read.settled,
+        )
         return _Content(walked.real, read.found, read.value, changed_at_ns)
 
     def _digest(self, real: str, found: os.stat_result, what: str, digest: _Digest) -> str | None:
@@ -330,7 +342,7 @@ class Asker:
         if kept is not None:
             return kept
         with self._reads.open_bytes(real) as handle:
-            return digest(handle, found)
+            return digest(real, handle, found)
 
     def _program(self, path: str) -> Asked:
         """The program's content identity, and its type, so a file that is no regular file is never opened."""
@@ -352,8 +364,9 @@ class Asker:
             pending = ['']
             while pending:
                 relative = pending.pop()
-                listed = self._listed(posixpath.join(walked.real, relative) if relative else walked.real)
-                ctimes.append(listed.found.st_ctime_ns)
+                directory = posixpath.join(walked.real, relative) if relative else walked.real
+                listed = self._listed(directory)
+                ctimes.append(_change_time(directory, listed.found))
                 settled = settled and listed.settled
                 for name, kind in listed.value:
                     entry = posixpath.join(relative, name) if relative else name
@@ -367,7 +380,7 @@ class Asker:
     def _listed(self, directory: str) -> _Read[list[tuple[str, str]]]:
         return _bracketed(directory, lambda _found: self._reads.list_entries(directory))
 
-    def _blob_id(self, handle: BinaryIO, found: os.stat_result) -> str:
+    def _blob_id(self, _real: str, handle: BinaryIO, found: os.stat_result) -> str:
         """The id git gives the file's bytes as a blob, in this repository's object format; the
         header's size is the first stat's, so bytes of another size leave the read unsettled."""
         hashed = hashlib.new(self._object_format)
@@ -393,10 +406,10 @@ class Asker:
         following it finds, its error included."""
         try:
             own = _bracketed(path, lambda found: self._reads.read_link(path) if stat.S_ISLNK(found.st_mode) else None)
+            ctimes = [_change_time(self._lies_at(path), own.found)]
         except OSError as exc:
             return _error_answer(exc)
         fields: dict[str, Any] = {'type': _type(own.found), 'mode': stat.S_IMODE(own.found.st_mode), 'link': own.value}
-        ctimes = [own.found.st_ctime_ns]
         settled = own.settled
         if own.value is not None:
             try:
@@ -406,7 +419,7 @@ class Asker:
                 fields['followed'] = {'error': _error_name(exc)}
             else:
                 fields['followed'] = {'type': _type(followed), 'mode': stat.S_IMODE(followed.st_mode)}
-                ctimes.extend((*walked.link_ctimes, followed.st_ctime_ns))
+                ctimes.extend((*walked.link_ctimes, _change_time(walked.real, followed)))
                 settled = settled and walked.settled
         return Asked(canonical_json(fields), _newest(ctimes, settled=settled))
 
@@ -418,7 +431,7 @@ class Asker:
             return _error_answer(exc)
         entries_digest = hashlib.sha256(canonical_json(listed.value).encode()).hexdigest()
         changed_at_ns = _newest(
-            (*walked.link_ctimes, listed.found.st_ctime_ns), settled=walked.settled and listed.settled,
+            (*walked.link_ctimes, _change_time(walked.real, listed.found)), settled=walked.settled and listed.settled,
         )
         return Asked(canonical_json({'entries': entries_digest}), changed_at_ns)
 
@@ -428,8 +441,15 @@ class Asker:
             found = os.stat(walked.real)
         except OSError as exc:
             return _error_answer(exc)
-        changed_at_ns = _newest((*walked.link_ctimes, found.st_ctime_ns), settled=walked.settled)
+        changed_at_ns = _newest((*walked.link_ctimes, _change_time(walked.real, found)), settled=walked.settled)
         return Asked(canonical_json({'type': _type(found)}), changed_at_ns)
+
+    def _lies_at(self, path: str) -> str:
+        """Where the inode an lstat of *path* finds lies: its directory resolved, its last name not followed."""
+        directory, name = posixpath.split(path)
+        if name in ('', '.', '..'):
+            return self._walk(path).real
+        return posixpath.join(self._walk(directory).real, name)
 
     def _walk(self, path: str) -> _Walked:
         """*path* resolved as the kernel resolves it: each component lstat'ed, each symlink replaced
@@ -457,7 +477,7 @@ class Asker:
             if len(link_ctimes) >= _SYMLINK_LIMIT:
                 raise OSError(errno.ELOOP, os.strerror(errno.ELOOP), path)
             link = self._read_link(candidate)
-            link_ctimes.append(link.found.st_ctime_ns)
+            link_ctimes.append(_change_time(candidate, link.found))
             settled = settled and link.settled
             if link.value.startswith('/'):
                 resolved = '/'
@@ -493,11 +513,14 @@ _IDENTITY: Final = 'content-identity'
 _NOT_A_PROGRAM: Final = 'not_an_elf64_program'
 
 
-def _identity_digest(handle: BinaryIO, _found: os.stat_result) -> str:
-    return content_identity(Path(handle.name)).digest
+def _identity_digest(real: str, _handle: BinaryIO, _found: os.stat_result) -> str:
+    return content_identity(Path(real)).digest
 
 
-def _sha256(handle: BinaryIO, _found: os.stat_result) -> str:
+def _sha256(real: str, handle: BinaryIO, _found: os.stat_result) -> str:
+    """The digest of the file's bytes, or of a kernel file's lasting part."""
+    if is_kernel_file(real):
+        return hashlib.sha256(what_lasts(real, handle.read())).hexdigest()
     return _hashed(hashlib.sha256(), handle)
 
 
@@ -805,7 +828,7 @@ def observe(trace: UnitTrace, unit: UnitContext, moment: Moment) -> ObservedUnit
     df_access_classes.classify, the one table of path kinds, on its path resolved for certain, and
     stored under the path the program gave, relative to the checkout when it lies there. Every
     answer is the one *moment* has, and counts only if nothing it was read from changed since the
-    unit started."""
+    unit started, as far as change times tell: the kernel's own files count as unchanged."""
     observing = _Observing(trace, unit, moment)
     for access in trace.accesses:
         observing.access(access)
@@ -934,7 +957,7 @@ def _unchanged_directory(path: str, started_ns: int) -> bool:
         found = os.lstat(path)
     except OSError:
         return False
-    return stat.S_ISDIR(found.st_mode) and found.st_ctime_ns < started_ns
+    return stat.S_ISDIR(found.st_mode) and _change_time(path, found) < started_ns
 
 
 def _proc_pid(path: PurePosixPath) -> int | None:
