@@ -410,17 +410,32 @@ def _trace(*accesses: GivenAccess, connections: tuple[GivenConnection, ...] = ()
     return UnitTrace(accesses, connections, writes, bound_ports, pids, pids, unparsed)
 
 
-def _observe(scene: _Scene, trace: UnitTrace, *, asker: observations.Asker | None = None,
-             **context: Any) -> observations.ObservedUnit:
-    fields: dict[str, Any] = {
-        'root': PurePosixPath(scene.root), 'git_common_dir': PurePosixPath(scene.git_store), 'tree': scene.tree,
-        'unit_temp': PurePosixPath(scene.unit_temp), 'started_ns': scene.started_ns, 'outputs': frozenset(),
-        'ignore': (), 'second_roots': (),
-    }
-    fields.update(context)
-    return observations.observe(
-        trace, observations.UnitContext(**fields), asker or observations.Asker(object_format='sha1'),
+def _moment(
+    scene: _Scene, *, asker: observations.Asker | None = None, ignore: tuple[str, ...] = (),
+    second_roots: tuple[PurePosixPath, ...] = (), programs: frozenset[PurePosixPath] = frozenset(),
+) -> observations.Moment:
+    checkout = observations.Checkout(
+        root=PurePosixPath(scene.root), git_common_dir=PurePosixPath(scene.git_store), tree=scene.tree,
+        object_format='sha1', ignore=ignore, second_roots=second_roots,
     )
+    return observations.Moment(checkout, asker or observations.Asker(object_format='sha1'), programs)
+
+
+def _unit(scene: _Scene, **changes: Any) -> observations.UnitContext:
+    fields: dict[str, Any] = {
+        'unit_temp': PurePosixPath(scene.unit_temp), 'started_ns': scene.started_ns, 'outputs': frozenset(),
+    }
+    fields.update(changes)
+    return observations.UnitContext(**fields)
+
+
+def _observe(
+    scene: _Scene, trace: UnitTrace, *, started_ns: int | None = None,
+    outputs: frozenset[PurePosixPath] = frozenset(), **moment: Any,
+) -> observations.ObservedUnit:
+    """*trace* observed as the one unit of a moment of its own."""
+    started = scene.started_ns if started_ns is None else started_ns
+    return observations.observe(trace, _unit(scene, started_ns=started, outputs=outputs), _moment(scene, **moment))
 
 
 def _stored(observed: observations.ObservedUnit) -> list[tuple[ObservationKind, str]]:
@@ -633,6 +648,99 @@ class TestPaths:
 
         _recordable(observed)
         assert observed.observations == through_root.observations
+
+
+def _counting_listings(listed: list[str]) -> observations.Asker:
+    """An asker that notes each directory it lists in *listed*."""
+    def list_entries(path: str) -> list[tuple[str, str]]:
+        listed.append(path)
+        return observations.REAL_READS.list_entries(path)
+    return _asker_reading(list_entries=list_entries)
+
+
+_IN_ORDER = pytest.mark.parametrize('order', [(0, 1), (1, 0)], ids=['first-then-second', 'second-then-first'])
+
+
+def _observe_each(
+    moment: observations.Moment, units: tuple[tuple[UnitTrace, observations.UnitContext], ...], order: tuple[int, int],
+) -> list[observations.ObservedUnit]:
+    """Each of *units* observed at *moment*, in *order*; the results in the units' own order."""
+    observed = {index: observations.observe(*units[index], moment) for index in order}
+    return [observed[index] for index in range(len(units))]
+
+
+class TestMoment:
+    """The units observed at one Moment share each answer, and each keeps what is its own."""
+
+    def test_a_directory_two_units_listed_is_listed_once_and_once_more_at_a_later_moment(self, scene: _Scene) -> None:
+        listed: list[str] = []
+        asker = _counting_listings(listed)
+        trace = _trace(_access(PathAccessKind.LISTING, scene.root / 'listed'))
+        moment = _moment(scene, asker=asker)
+
+        first = observations.observe(trace, _unit(scene), moment)
+        second = observations.observe(trace, _unit(scene, unit_temp=PurePosixPath('/tmp/df-unit-2')), moment)
+        at_one_moment = list(listed)
+        later = observations.observe(trace, _unit(scene), _moment(scene, asker=asker))
+
+        _recordable(first)
+        assert first == second == later and _stored(first) == [(K.DIRECTORY, 'listed')]
+        assert at_one_moment == [str(scene.root / 'listed')]
+        assert listed == at_one_moment * 2
+
+    @_IN_ORDER
+    def test_each_unit_is_judged_by_its_own_start(self, scene: _Scene, order: tuple[int, int]) -> None:
+        changed_at = os.stat(scene.host / 'tool').st_ctime_ns
+        trace = _trace(_read(scene.host / 'tool'))
+        units = ((trace, _unit(scene, started_ns=changed_at)), (trace, _unit(scene, started_ns=changed_at + 1)))
+
+        before, after = _observe_each(_moment(scene), units, order)
+
+        assert before.reasons == {R.CHANGED_SINCE_START}
+        _recordable(after)
+
+    @_IN_ORDER
+    def test_a_units_own_temporary_directory_stores_nothing_for_it_and_is_stored_for_another(
+        self, scene: _Scene, order: tuple[int, int],
+    ) -> None:
+        scratch = scene.unit_temp / 'scratch'
+        trace = _trace(_read(scratch))
+        units = ((trace, _unit(scene)), (trace, _unit(scene, unit_temp=PurePosixPath('/tmp/df-unit-2'))))
+
+        own, another = _observe_each(_moment(scene), units, order)
+
+        assert _stored(own) == []
+        assert _stored(another) == [(K.FILE, str(scratch))]
+        _recordable(own)
+        _recordable(another)
+
+    @_IN_ORDER
+    def test_a_proc_entry_is_ignored_for_the_unit_whose_tree_holds_the_pid_and_live_for_another(
+        self, scene: _Scene, order: tuple[int, int],
+    ) -> None:
+        holding = _trace(_read(f'/proc/{_TRACED_PID}/status'))
+        other_pids = frozenset({_TRACED_PID + 1})
+        units = ((holding, _unit(scene)), (replace(holding, pids=other_pids, ended=other_pids), _unit(scene)))
+
+        own, another = _observe_each(_moment(scene), units, order)
+
+        _recordable(own)
+        assert another.reasons == {R.LIVE}
+        assert [item.cause for item in another.live] == [observations.LiveCause.OTHER_PROCESS]
+
+    @_IN_ORDER
+    def test_a_dotdot_path_is_certain_only_for_the_unit_started_after_its_directories_changed(
+        self, scene: _Scene, order: tuple[int, int],
+    ) -> None:
+        trace = _trace(_read(f'{scene.root}/sub/../data.txt'))
+        changed_at = os.stat(scene.root / 'sub').st_ctime_ns
+        units = ((trace, _unit(scene)), (trace, _unit(scene, started_ns=changed_at)))
+
+        after, before = _observe_each(_moment(scene), units, order)
+
+        _recordable(after)
+        assert _stored(after) == [(K.TRACKED, 'sub/../data.txt')]
+        assert R.UNRESOLVED_PATH in before.reasons and before.observations == ()
 
 
 class TestTwoCheckouts:

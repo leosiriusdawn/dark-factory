@@ -6,6 +6,7 @@ import os
 import shutil
 import subprocess
 import sys
+from dataclasses import replace
 from pathlib import Path, PurePosixPath
 from types import MappingProxyType
 
@@ -14,7 +15,6 @@ from _verify_cache_test_units import NOW, session
 from df_access_classes import tracked_tree_from_ls_files
 
 from orchestrator.verify_cache.units import build_recording
-from orchestrator.verify_cache.units.collector import Checkout
 from orchestrator.verify_cache.units.content_identity import content_identity
 from orchestrator.verify_cache.units.documents import (
     BuildInputs,
@@ -26,7 +26,14 @@ from orchestrator.verify_cache.units.documents import (
     RecordedBuild,
     TestUnitClass,
 )
-from orchestrator.verify_cache.units.observations import Asked, Asker, CheckoutRoots
+from orchestrator.verify_cache.units.observations import (
+    REAL_READS,
+    Asked,
+    Asker,
+    Checkout,
+    CheckoutRoots,
+    Moment,
+)
 from orchestrator.verify_cache.units.parts import Observation, ObservationKind
 
 pytestmark = pytest.mark.medium
@@ -77,9 +84,10 @@ def _entry(inputs: BuildInputs | None = None, program: str = _PROGRAM) -> Progra
 
 def _record(
     root: Path, entry: ProgramEntry | None = None, *, retry: bool = False, policy: Policy | None = None,
+    moment: Moment | None = None,
 ) -> RecordedBuild | None:
     return build_recording.record_build(
-        entry if entry is not None else _entry(), _checkout(root), Asker(object_format='sha1'),
+        entry if entry is not None else _entry(), moment or Moment(_checkout(root), Asker(object_format='sha1')),
         session(retry=retry), policy if policy is not None else Policy(), NOW, unit_class=TestUnitClass.RUST,
     )
 
@@ -144,3 +152,20 @@ class TestRecordBuild:
 
     def test_any_program_of_a_retry_session_gets_none(self, root: Path) -> None:
         assert _record(root, retry=True) is None
+
+    def test_two_programs_naming_one_input_directory_at_one_moment_list_it_once(self, root: Path) -> None:
+        listed: list[str] = []
+
+        def list_entries(path: str) -> list[tuple[str, str]]:
+            listed.append(path)
+            return REAL_READS.list_entries(path)
+
+        asker = Asker(object_format='sha1', reads=replace(REAL_READS, list_entries=list_entries))
+        moment = Moment(_checkout(root), asker)
+
+        first = _record(root, moment=moment)
+        second = _record(root, _entry(program='fixture::others@debug'), moment=moment)
+
+        assert first is not None and second is not None
+        assert first.inputs == second.inputs
+        assert sorted(listed) == [str(root / 'assets'), str(root / 'assets/a')]
