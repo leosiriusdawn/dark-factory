@@ -165,11 +165,12 @@ class HostPool:
     """One admission gate per remote host, the same class the local verify queue uses.
 
     Invariants: the pool holds no HostAllocator and reads no merge state; a hold
-    record exists iff a remote attempt holds that gate's turn; the pool, for its
-    whole life, keeps one gate per host name it has admitted; a retired host's gate
-    is offered no slots, and is given out only while an attempt holds or waits
-    on it; the pool never writes the quarantine set, which it reads by
-    reference.  Each member is the runner entry captured when it was admitted.
+    record exists only while a remote attempt holds that gate's turn, and an
+    attempt just granted its turn has none yet; the pool, for its whole life,
+    keeps one gate per host name it has admitted; a retired host's gate is
+    offered no slots, and is given out only while an attempt holds or waits on
+    it; the pool never writes the quarantine set, which it reads by reference.
+    Each member is the runner entry captured when it was admitted.
     """
 
     local_name: ClassVar[str] = 'local'
