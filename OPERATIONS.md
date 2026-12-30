@@ -12011,7 +12011,10 @@ no readable report, or outlived `--timeout-secs`), so run it again. It works
 over temporary stores only and arms nothing. It proves the sequence with
 injected health inputs and an injected baseline reader liveness, so a pass does
 not show that the production producers of those values work (tasks 15666 and
-15672).
+15672). The ledger/report rows and the add-latency stop go further: they run on
+synthetic cohorts with every component marked live. Every other evaluation past
+baseline, the full sequence and the safe stops included, takes reader liveness
+from the real audit path.
 
 ### A controller that fails to open
 
