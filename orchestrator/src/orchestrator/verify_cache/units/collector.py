@@ -8,8 +8,9 @@ the unit's temporary directory, each --output path and the checkout as placehold
 argv element, the start directory, an environment value) that is the checkout's root or a second
 root, or lies beneath one, is written as CHECKOUT_PLACEHOLDER plus the rest, so one command compares
 equal in every checkout. The tracer CPU line is the shim's,
-read by df_child_trace.read_tracer_cpu. A collected unit is kept as <unit_dir>/collected.json; leaf
-C2 builds the session report from those documents.
+read by df_child_trace.read_tracer_cpu. A collected unit is kept as <unit_dir>/collected.json, which names
+what it observed by digest, since most units of one binary observe the same; leaf C2 builds the
+session report from those documents.
 
 The collector's life: ``df_verify_units.py collect`` serves one session, detached, holding an flock
 on collector.lock for its life (a dead collector releases it). drain answers C1's begin through
@@ -49,6 +50,7 @@ from orchestrator.verify_cache.instants import utc_now
 from orchestrator.verify_cache.units import journal, tagged_fields
 from orchestrator.verify_cache.units.client_setup import read_client_conf
 from orchestrator.verify_cache.units.documents import (
+    DocumentError,
     NotRecordedReason,
     Session,
     SessionEnding,
@@ -56,6 +58,7 @@ from orchestrator.verify_cache.units.documents import (
     TestUnitEnding,
     load_policy,
     load_session,
+    loaded,
 )
 from orchestrator.verify_cache.units.observations import (
     Asker,
@@ -69,6 +72,7 @@ from orchestrator.verify_cache.units.observations import (
 )
 from orchestrator.verify_cache.units.parts import (
     Observation,
+    ObservationSet,
     ProcessStart,
     RecordedOutput,
     TestUnitCommand,
@@ -147,14 +151,14 @@ class CollectedUnit:
             'cpu_seconds': self.cpu_seconds, 'tracer_cpu_seconds': self.tracer_cpu_seconds,
             'command': None if self.command is None else self.command.to_wire(),
             'outputs': [output.to_wire() for output in self.outputs],
-            'observations': [observation.to_wire() for observation in self.observations],
+            'observations': ObservationSet.of(self.observations).digest,
             'writes': [write.to_wire() for write in self.writes],
             'live': [item.to_wire() for item in self.live],
             'reasons': sorted(reason.value for reason in self.reasons), 'fault': self.fault,
         }
 
     @classmethod
-    def from_wire(cls, raw: object, where: str = 'collected') -> CollectedUnit:
+    def from_wire(cls, raw: object, set_of: Callable[[str], ObservationSet], where: str = 'collected') -> CollectedUnit:
         fields = wire_fields(raw, _COLLECTED_KEYS, where)
 
         def items(name: str) -> list[object]:
@@ -176,7 +180,7 @@ class CollectedUnit:
             tracer_cpu_seconds=None if tracer_cpu is None else _seconds(tracer_cpu, f'{where}.tracer_cpu_seconds'),
             command=None if command is None else TestUnitCommand.from_wire(command, f'{where}.command'),
             outputs=tuple(RecordedOutput.from_wire(item, f'{where}.outputs') for item in items('outputs')),
-            observations=tuple(Observation.from_wire(item, f'{where}.observations') for item in items('observations')),
+            observations=set_of(typed_field(fields, 'observations', str, where)),
             writes=tuple(UnitWrite.from_wire(item, f'{where}.writes') for item in items('writes')),
             live=tuple(Live.from_wire(item, f'{where}.live') for item in items('live')),
             reasons=frozenset(NotRecordedReason(_text(item, f'{where}.reasons')) for item in items('reasons')),
@@ -209,21 +213,52 @@ def collect_unit(
 
 def _faulted(entered: journal.Entered, ended: journal.Ended, session: Session, fault: str) -> CollectedUnit:
     reasons = _run_reasons(entered, ended, session) | {NotRecordedReason.FAULT}
-    return _collected(entered, ended, None, (), _Traced(None, (), (), (), reasons), fault)
+    return _collected(entered, ended, None, (), _Traced(None, ObservationSet(), (), (), reasons), fault)
 
 
 def dump_collected(session_dir: Path, collected: CollectedUnit) -> None:
-    """Keeps *collected* in its unit's directory, renamed into place whole."""
+    """Keeps *collected* in its unit's directory, and what it observed, unless an equal set is there
+    already, among the session's observation sets; each renamed into place whole."""
+    observations = ObservationSet.of(collected.observations)
+    kept = session_dir / journal.OBSERVATION_SETS_DIR / observations.digest
+    if not kept.exists():
+        kept.parent.mkdir(exist_ok=True)
+        atomic_write_text(kept, observations.dump())
     target = journal.unit_directory(session_dir, collected.unit_dir) / journal.COLLECTED
     atomic_write_text(target, json.dumps(collected.to_wire(), sort_keys=True))
 
 
 def load_collected(session_dir: Path) -> tuple[CollectedUnit, ...]:
-    """Every unit of the session collected so far, by start and directory name."""
+    """Every unit of the session collected so far, by start and directory name; those that observed
+    equal sets share one. DocumentError for a document, or an observation set, that cannot be read."""
     units = session_dir / journal.UNITS_DIR
     documents = sorted(units.glob(f'*/{journal.COLLECTED}')) if units.is_dir() else []
-    collected = (CollectedUnit.from_wire(json.loads(path.read_text()), str(path)) for path in documents)
+    sets = _KeptSets(session_dir / journal.OBSERVATION_SETS_DIR)
+    collected = (_load_unit(path, sets) for path in documents)
     return tuple(sorted(collected, key=lambda unit: (unit.started_at, unit.unit_dir)))
+
+
+class _KeptSets:
+    """A session's observation sets by digest, each read once."""
+
+    def __init__(self, directory: Path) -> None:
+        self._directory = directory
+        self._read: dict[str, ObservationSet] = {}
+
+    def of(self, digest: str) -> ObservationSet:
+        if digest not in self._read:
+            where = f'observation set {digest}'
+            try:
+                text = (self._directory / digest).read_text()
+            except OSError as exc:
+                raise DocumentError(f'{where}: {exc}') from exc
+            self._read[digest] = loaded(where, lambda: ObservationSet.load(text, where))
+        return self._read[digest]
+
+
+def _load_unit(path: Path, sets: _KeptSets) -> CollectedUnit:
+    text = path.read_text()
+    return loaded(f'collected {path}', lambda: CollectedUnit.from_wire(json.loads(text), sets.of))
 
 
 def render_command(command: TestUnitCommand) -> bytes:
@@ -276,7 +311,7 @@ class _Traced:
     """What the unit's trace, or its absence, gives a collected unit."""
 
     tracer_cpu_seconds: float | None
-    observations: tuple[Observation, ...]
+    observations: ObservationSet
     writes: tuple[UnitWrite, ...]
     live: tuple[Live, ...]
     reasons: frozenset[NotRecordedReason]
@@ -325,7 +360,7 @@ def _read_trace(directory: Path, entered: journal.Entered) -> _Untraced | _Final
 
 def _traced(read: _Untraced | _FinalTrace, entered: journal.Entered, moment: Moment) -> _Traced:
     if isinstance(read, _Untraced):
-        return _Traced(read.tracer_cpu_seconds, (), (), (), frozenset({read.reason}))
+        return _Traced(read.tracer_cpu_seconds, ObservationSet(), (), (), frozenset({read.reason}))
     tracer_cpu = read.tracer_cpu_seconds
     trace = read_unit_trace(read.data, PurePosixPath(entered.cwd))
     unit = UnitContext(
@@ -563,6 +598,7 @@ class Collector:
         self._unended: dict[str, _Unended] = {}
         self._checkouts: dict[str, Checkout | str] = {}
         self._askers: dict[str, Asker] = {}
+        self._sets: dict[ObservationSet, ObservationSet] = {}
 
     @property
     def offset(self) -> int:
@@ -710,7 +746,12 @@ class Collector:
         """The unit at *moment*, or faulted with why there is none."""
         if isinstance(moment, str):
             return _faulted(entered, ended, self._session, moment)
-        return collect_unit(self._session_dir, entered, ended, self._session, moment)
+        collected = collect_unit(self._session_dir, entered, ended, self._session, moment)
+        return replace(collected, observations=self._shared(ObservationSet.of(collected.observations)))
+
+    def _shared(self, observations: ObservationSet) -> ObservationSet:
+        """The set equal to *observations* this collector saw first, so its digest is worked out once."""
+        return self._sets.setdefault(observations, observations)
 
     def _moment(self, policy_key: str) -> Moment | str:
         """*policy_key*'s checkout from now on, or why it cannot be read."""

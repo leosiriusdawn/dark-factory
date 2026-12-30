@@ -42,8 +42,10 @@ from orchestrator.verify_cache.units.documents import (
     require_program_name,
     require_test_unit,
 )
+from orchestrator.verify_cache.units.fields import canonical_json
 from orchestrator.verify_cache.units.parts import (
     Observation,
+    ObservationSet,
     RecordedLaunch,
     RecordedOutput,
     TestUnitCommand,
@@ -496,16 +498,58 @@ class TestUnitStore:
 # --- content-named parts -------------------------------------------------------------------------
 
 
-def _canonical(value: object) -> str:
-    return json.dumps(value, sort_keys=True, separators=(',', ':'), ensure_ascii=False)
+class _ContentsWriter:
+    """Stores each content of one write under the sha256 of its canonical JSON, and gives the
+    digest; a set or a launch many of its recordings share is written out once."""
+
+    def __init__(self, conn: sqlite3.Connection) -> None:
+        self._conn = conn
+        self._digests: dict[ObservationSet | RecordedLaunch, str] = {}
+
+    def command(self, command: TestUnitCommand) -> str:
+        return self._keep(canonical_json(command.to_wire()))
+
+    def launch(self, launch: RecordedLaunch) -> str:
+        if launch not in self._digests:
+            self._digests[launch] = self._keep(canonical_json(launch.to_wire()))
+        return self._digests[launch]
+
+    def observations(self, observations: Iterable[Observation]) -> str:
+        held = ObservationSet.of(observations)
+        if held not in self._digests:
+            self._digests[held] = self._keep(held.dump())
+        return self._digests[held]
+
+    def _keep(self, body: str) -> str:
+        digest = hashlib.sha256(body.encode()).hexdigest()
+        self._conn.execute('INSERT OR IGNORE INTO test_unit_contents (digest, body) VALUES (?, ?)', (digest, body))
+        return digest
 
 
-def _content(conn: sqlite3.Connection, value: object) -> str:
-    """Store *value* once under the sha256 of its canonical JSON; the digest."""
-    body = _canonical(value)
-    digest = hashlib.sha256(body.encode()).hexdigest()
-    conn.execute('INSERT OR IGNORE INTO test_unit_contents (digest, body) VALUES (?, ?)', (digest, body))
-    return digest
+class _ContentsReader:
+    """The observation sets and launches one read's rows refer to by digest, each decoded once and
+    shared by every row that refers to it."""
+
+    def __init__(self, conn: sqlite3.Connection) -> None:
+        self._conn = conn
+        self._sets: dict[str, ObservationSet] = {}
+        self._launches: dict[str, RecordedLaunch] = {}
+
+    def observations(self, digest: str, where: str) -> ObservationSet:
+        if digest not in self._sets:
+            self._sets[digest] = ObservationSet.load(self._body(digest, where), where)
+        return self._sets[digest]
+
+    def launch(self, digest: str, where: str) -> RecordedLaunch:
+        if digest not in self._launches:
+            self._launches[digest] = RecordedLaunch.from_wire(json.loads(self._body(digest, where)), where)
+        return self._launches[digest]
+
+    def _body(self, digest: str, where: str) -> str:
+        row = self._conn.execute('SELECT body FROM test_unit_contents WHERE digest = ?', (digest,)).fetchone()
+        if row is None:
+            raise ValueError(f'{where} refers to a content that is not in test_unit_contents')
+        return row[0]
 
 
 def _drop_unreferenced(conn: sqlite3.Connection) -> None:
@@ -519,16 +563,6 @@ def _drop_unreferenced(conn: sqlite3.Connection) -> None:
         'DELETE FROM test_unit_of_no_use_to_begin WHERE recording_id NOT IN ('
         'SELECT recording_id FROM test_unit_recordings)',
     )
-
-
-def _observations_wire(observations: Iterable[Observation]) -> list[dict[str, Any]]:
-    return [observation.to_wire() for observation in observations]
-
-
-def _observations(raw: object, where: str) -> tuple[Observation, ...]:
-    if not isinstance(raw, list):
-        raise TypeError(f'{where} must be a list of observations, got {type(raw).__name__}')
-    return tuple(Observation.from_wire(item, f'{where}[{index}]') for index, item in enumerate(raw))
 
 
 def _chunks(values: Sequence[_T]) -> Iterator[Sequence[_T]]:
@@ -554,6 +588,7 @@ def _record_runs(
     now: datetime,
 ) -> tuple[TestUnitRecording, ...]:
     _prune(conn, now - RECORDING_MAX_AGE)
+    contents = _ContentsWriter(conn)
     recorded = []
     for run in runs:
         cursor = conn.execute(
@@ -562,8 +597,7 @@ def _record_runs(
             'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
             (
                 run.test_unit, run.unit_class.value, json.dumps(list(run.code)),
-                _content(conn, run.command.to_wire()), _content(conn, run.launch.to_wire()),
-                _content(conn, _observations_wire(run.observations)),
+                contents.command(run.command), contents.launch(run.launch), contents.observations(run.observations),
                 json.dumps([output.to_wire() for output in run.outputs]), run.cpu_seconds, run.wall_seconds,
                 run.ran_at.isoformat(), host, evidence_event_id, run_id, now.isoformat(),
             ),
@@ -589,13 +623,11 @@ def _mark_of_no_use_to_begin(conn: sqlite3.Connection, citations: tuple[Citation
 
 
 _RECORDING_SELECT = (
-    'SELECT r.recording_id, r.test_unit, r.unit_class, r.code, command.body, launch.body, observations.body, '
+    'SELECT r.recording_id, r.test_unit, r.unit_class, r.code, command.body, r.launch, r.observations, '
     'r.outputs, r.cpu_seconds, r.wall_seconds, r.ran_at, r.host, r.evidence_event_id, r.run_id, r.recorded_at, '
     'mark.recording_id IS NOT NULL '
     'FROM test_unit_recordings AS r '
     'LEFT JOIN test_unit_contents AS command ON command.digest = r.command '
-    'LEFT JOIN test_unit_contents AS launch ON launch.digest = r.launch '
-    'LEFT JOIN test_unit_contents AS observations ON observations.digest = r.observations '
     'LEFT JOIN test_unit_of_no_use_to_begin AS mark ON mark.recording_id = r.recording_id '
 )
 
@@ -603,6 +635,7 @@ _RECORDING_SELECT = (
 def _recordings(
     conn: sqlite3.Connection, test_units: tuple[str, ...], cutoff: datetime,
 ) -> Mapping[str, tuple[TestUnitRecording, ...]]:
+    contents = _ContentsReader(conn)
     found: dict[str, list[TestUnitRecording]] = {}
     for chunk in _chunks(test_units):
         rows = conn.execute(
@@ -611,26 +644,26 @@ def _recordings(
             (*chunk, cutoff.isoformat()),
         )
         for row in rows:
-            recording = _test_unit_recording(row)
+            recording = _test_unit_recording(row, contents)
             found.setdefault(recording.run.test_unit, []).append(recording)
     return MappingProxyType({unit: tuple(found[unit]) for unit in test_units if unit in found})
 
 
-def _test_unit_recording(row: tuple[Any, ...]) -> TestUnitRecording:
+def _test_unit_recording(row: tuple[Any, ...], contents: _ContentsReader) -> TestUnitRecording:
     (
         recording_id, test_unit, unit_class, code, command, launch, observations, outputs,
         cpu_seconds, wall_seconds, ran_at, host, evidence_event_id, run_id, recorded_at, of_no_use_to_begin,
     ) = row
     where = f'recording {recording_id} ({test_unit!r})'
-    if None in (command, launch, observations):
+    if command is None:
         raise ValueError(f'{where} refers to a content that is not in test_unit_contents')
     run = RecordedRun(
         test_unit=test_unit,
         unit_class=TestUnitClass(unit_class),
         code=tuple(str(identity) for identity in json.loads(code)),
         command=TestUnitCommand.from_wire(json.loads(command), f'{where}.command'),
-        launch=RecordedLaunch.from_wire(json.loads(launch), f'{where}.launch'),
-        observations=_observations(json.loads(observations), f'{where}.observations'),
+        launch=contents.launch(launch, f'{where}.launch'),
+        observations=contents.observations(observations, f'{where}.observations'),
         outputs=tuple(RecordedOutput.from_wire(output, f'{where}.outputs') for output in json.loads(outputs)),
         cpu_seconds=float(cpu_seconds),
         wall_seconds=float(wall_seconds),
@@ -649,6 +682,7 @@ def _record_builds(
     now: datetime,
 ) -> tuple[BuildRecording, ...]:
     _prune(conn, now - RECORDING_MAX_AGE)
+    contents = _ContentsWriter(conn)
     recorded = []
     for build in builds:
         cursor = conn.execute(
@@ -657,7 +691,7 @@ def _record_builds(
             'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
             (
                 build.program, build.unit_class.value, build.selection, build.identity,
-                json.dumps(list(build.tests)), _content(conn, _observations_wire(build.inputs)),
+                json.dumps(list(build.tests)), contents.observations(build.inputs),
                 json.dumps(dict(build.input_env)), json.dumps(dict(build.facts)), build.built_at.isoformat(),
                 host, evidence_event_id, run_id, now.isoformat(),
             ),
@@ -667,15 +701,16 @@ def _record_builds(
 
 
 _BUILD_SELECT = (
-    'SELECT b.build_id, b.program, b.unit_class, b.selection, b.identity, b.tests, inputs.body, '
+    'SELECT b.build_id, b.program, b.unit_class, b.selection, b.identity, b.tests, b.inputs, '
     'b.input_env, b.facts, b.built_at, b.host, b.evidence_event_id, b.run_id, b.recorded_at '
-    'FROM test_unit_builds AS b LEFT JOIN test_unit_contents AS inputs ON inputs.digest = b.inputs '
+    'FROM test_unit_builds AS b '
 )
 
 
 def _build_recordings(
     conn: sqlite3.Connection, programs: tuple[str, ...], cutoff: datetime,
 ) -> Mapping[str, tuple[BuildRecording, ...]]:
+    contents = _ContentsReader(conn)
     found: dict[str, list[BuildRecording]] = {}
     for chunk in _chunks(programs):
         rows = conn.execute(
@@ -684,7 +719,7 @@ def _build_recordings(
             (*chunk, cutoff.isoformat()),
         )
         for row in rows:
-            recording = _build_recording(row)
+            recording = _build_recording(row, contents)
             found.setdefault(recording.build.program, []).append(recording)
     return MappingProxyType({program: tuple(found[program]) for program in programs if program in found})
 
@@ -694,13 +729,14 @@ def _snapshot(conn: sqlite3.Connection, cutoff: datetime) -> SessionRecordings:
     if not {'test_unit_recordings', 'test_unit_builds', 'test_unit_contents', 'test_unit_of_no_use_to_begin'} <= tables:
         return SessionRecordings((), ())
     since = cutoff.isoformat()
+    contents = _ContentsReader(conn)
     runs = (
-        _test_unit_recording(row) for row in conn.execute(
+        _test_unit_recording(row, contents) for row in conn.execute(
             f'{_RECORDING_SELECT} WHERE julianday(r.ran_at) >= julianday(?) ORDER BY r.recording_id', (since,),
         )
     )
     builds = (
-        _build_recording(row) for row in conn.execute(
+        _build_recording(row, contents) for row in conn.execute(
             f'{_BUILD_SELECT} WHERE julianday(b.built_at) >= julianday(?) ORDER BY b.build_id', (since,),
         )
     )
@@ -710,21 +746,19 @@ def _snapshot(conn: sqlite3.Connection, cutoff: datetime) -> SessionRecordings:
     )
 
 
-def _build_recording(row: tuple[Any, ...]) -> BuildRecording:
+def _build_recording(row: tuple[Any, ...], contents: _ContentsReader) -> BuildRecording:
     (
         build_id, program, unit_class, selection, identity, tests, inputs, input_env, facts, built_at,
         host, evidence_event_id, run_id, recorded_at,
     ) = row
     where = f'build recording {build_id} ({program!r})'
-    if inputs is None:
-        raise ValueError(f'{where} refers to inputs that are not in test_unit_contents')
     build = RecordedBuild(
         program=program,
         unit_class=TestUnitClass(unit_class),
         selection=selection,
         identity=identity,
         tests=tuple(str(test) for test in json.loads(tests)),
-        inputs=_observations(json.loads(inputs), f'{where}.inputs'),
+        inputs=contents.observations(inputs, f'{where}.inputs'),
         input_env=MappingProxyType(dict(json.loads(input_env))),
         facts=MappingProxyType(dict(json.loads(facts))),
         built_at=datetime.fromisoformat(built_at),

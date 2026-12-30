@@ -52,7 +52,7 @@ from df_child_trace_writes import UnitTrace, Write
 from orchestrator.verify_cache.units.content_identity import ElfError, content_identity
 from orchestrator.verify_cache.units.documents import NotRecordedReason
 from orchestrator.verify_cache.units.fields import canonical_json
-from orchestrator.verify_cache.units.parts import Observation, ObservationKind
+from orchestrator.verify_cache.units.parts import Observation, ObservationKind, ObservationSet
 from orchestrator.verify_cache.wire import typed_field, wire_fields
 
 #: The answer of an ABSENT observation whose path is still absent.
@@ -785,7 +785,7 @@ class ObservedUnit:
     """What one unit's trace comes to: each observation once, in a stable order; its writes outside
     its temporary directory; what made it live; and every reason it cannot be recorded."""
 
-    observations: tuple[Observation, ...]
+    observations: ObservationSet
     writes: tuple[UnitWrite, ...]
     live: tuple[Live, ...]
     reasons: frozenset[NotRecordedReason]
@@ -866,7 +866,7 @@ class _Observing:
         if unreadable:
             self._reasons.add(NotRecordedReason.UNREADABLE_TRACE)
         return ObservedUnit(
-            tuple(sorted(stored, key=lambda item: (item.path, item.kind.value, item.answer))),
+            ObservationSet(sorted(stored, key=lambda item: (item.path, item.kind.value, item.answer))),
             tuple(sorted(self._writes, key=lambda item: (item.path, item.call))),
             tuple(sorted(self._live, key=lambda item: (item.cause.value, item.target))),
             frozenset(self._reasons),
