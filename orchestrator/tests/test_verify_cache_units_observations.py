@@ -970,6 +970,31 @@ class TestKernelFiles:
         _recordable(observed)
         assert _stored(observed) == [(kind, path)]
 
+    @pytest.mark.parametrize(('access', 'path', 'kind'), [
+        (PathAccessKind.PROBE, '/sys/class/net/lo', K.ASKED),
+        (PathAccessKind.LISTING, '/sys/class/net/lo', K.DIRECTORY),
+        (PathAccessKind.READ, '/sys/class/net/lo/mtu', K.FILE),
+    ])
+    def test_a_link_and_its_target_both_made_since_the_start_are_stored_all_the_same(
+        self, scene: _Scene, access: PathAccessKind, path: str, kind: ObservationKind,
+    ) -> None:
+        link = '/sys/class/net/lo'
+        assert os.path.islink(link)
+        older_of_the_two = min(os.lstat(link).st_ctime_ns, os.stat(link).st_ctime_ns)
+
+        observed = _observe(scene, _trace(_access(access, path)), started_ns=older_of_the_two)
+
+        _recordable(observed)
+        assert _stored(observed) == [(kind, path)]
+
+    def test_the_question_asked_of_a_device_leaves_out_when_the_kernel_made_it(self, tmp_path: Path) -> None:
+        path = Path('/proc/version')
+        made_ns = os.stat(path).st_ctime_ns
+
+        asked = _asked(K.DEVICE, path, _roots(tmp_path))
+
+        assert asked.changed_at_ns is not None and asked.changed_at_ns < made_ns
+
     def test_a_dotdot_path_over_a_directory_made_since_the_start_is_certain(self, scene: _Scene) -> None:
         given = '/proc/sys/kernel/../kernel/ostype'
 
