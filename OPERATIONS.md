@@ -12147,7 +12147,7 @@ the configured `release_id` shows `release_mismatch`. So after a rearm, set
 ### Emergency controls
 
 - **`triage_rollout.suspend_overrides: true`** through
-  `mcp__escalation__reload_config` (green tier). It forces baseline on every
+  `mcp__fused-memory__reload_config` (green tier). It forces baseline on every
   write and holds every PROMOTE (`hold: suspended`), without a restart. It
   only withholds authority, so a reload can never skip a phase. Set it back
   to false to restore.
