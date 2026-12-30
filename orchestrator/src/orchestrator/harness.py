@@ -483,6 +483,7 @@ from orchestrator.verify import IncarnationStart, redispatch_admission
 from orchestrator.verify_admission_gate import AdmissionPriorityWiring
 from orchestrator.verify_admission_watch import ADMISSION_WATCH_INTERVAL_SECS, AdmissionWatch
 from orchestrator.verify_cache.replay import CacheAccess
+from orchestrator.verify_host_roster import HostPlan, host_report_rows, plan_host_changes
 from orchestrator.verify_hosts import HostPool, remote_runner_factory, task_verify_hosts
 from orchestrator.verify_runner import RunnerUnavailable
 from orchestrator.watcher_rotation_exit import (
@@ -1898,6 +1899,10 @@ class Harness:
         # production passes, is the production verifier joined to the verify
         # cache; a test composition root hands its own port (task 5777).
         self._merge_verifier = merge_verifier
+        # Remote verify hosts DECLARED at start, enabled or not (task 11735):
+        # frozen, so the spec pool sized below and the worker's speculation
+        # depth agree, and a host a reload enables already has its slot.
+        self._declared_remote_hosts = len(config.verify_runners)
         set_backend(config.sandbox.backend)
         self.mcp = McpLifecycle(config)
         # Size the warm-lane pool from every run slot, the main-health-fix reserve
@@ -2719,13 +2724,14 @@ class Harness:
 
     @property
     def _verify_hosts(self) -> int:
-        """Verify hosts the merge lane's allocator manages, one lease slot each.
+        """Verify hosts the merge lane's allocator can manage, one lease slot each.
 
-        The local trust-anchor plus every enabled remote verify runner.  It
-        bounds concurrently leased verifies, so it is what the persistent
+        The local trust-anchor plus every remote verify runner declared at
+        start, enabled or not, so a host a config reload enables is counted.
+        It bounds concurrently leased verifies, so it is what the persistent
         merge worktree's serial-lane guard is fed in _start_merge_worker.
         """
-        return 1 + len(self.config.enabled_verify_runners)
+        return 1 + self._declared_remote_hosts
 
     @property
     def _speculation_k(self) -> int:
@@ -13557,6 +13563,7 @@ class Harness:
             verify_hosts=[r.name for r in self.config.verify_runners],
             runner_quarantine=self._runner_quarantine,
             host_holder_reader=self._host_pool.holders,
+            host_task_slots_reader=lambda: self._host_pool.declared_task_slots(self.config),
             on_host_readmitted=self._note_verify_host_readmitted,
             task_priority=self._task_priority,
             screen=MergeScreen(
@@ -13703,6 +13710,25 @@ class Harness:
         if task is not None:
             self._live_tasks.add(task)
             task.add_done_callback(self._live_tasks.discard)
+
+    def _plan_verify_hosts(self, fresh: OrchestratorConfig) -> HostPlan:
+        """Which verify hosts a reload to *fresh* admits, undrains, retires, retunes or refuses."""
+        worker = self._merge_worker
+        return plan_host_changes(
+            self.config.verify_runners, fresh.verify_runners,
+            gate_available=self._deployed_sha is not None,
+            draining=frozenset() if worker is None else worker.draining_verify_hosts(),
+        )
+
+    def _apply_verify_host_plan(self, plan: HostPlan) -> None:
+        """Apply a reloaded *plan* to the task-side pool and the merge lane, in one turn."""
+        self._host_pool.apply_host_plan(plan)
+        if self._merge_worker is not None:
+            self._merge_worker.apply_verify_host_plan(plan, self.config)
+
+    def _speculation_headroom(self) -> int:
+        """Remote hosts declared at start less those enabled now; below 0 a host may idle."""
+        return self._declared_remote_hosts - len(self.config.enabled_verify_runners)
 
     def _redispatch_verify_admission(self) -> None:
         """Re-offer the free turns of every admission gate this process owns (a config reload)."""
@@ -20698,9 +20724,16 @@ class Harness:
           synchronously with no interleaved await, so coroutine readers of
           ``self.config`` never observe a torn multi-field state. Its internal I5
           hybrid re-validation + rollback is relied upon as-is (not re-wrapped here).
-        * Admission re-offer — in that same turn, every verify admission gate this
-          process owns (the local gate and each remote-host gate) re-offers its
-          free turns, so a raised ``verify_admission_task_slots`` grants queued
+        * Verify-host reconcile (task 11735) — before ``apply_reload``, the host
+          changes are planned from the live and fresh runner lists
+          (verify_host_roster.py::plan_host_changes) and the plan's runners are
+          written into *fresh*, so a refused host keeps its live entry; a
+          reload that applied then admits, undrains, retires and retunes
+          hosts in the task-side pool and the merge lane, in the same turn.
+        * Admission re-offer — in that same turn, after the host plan, every
+          verify admission gate this process owns (the local gate and each
+          remote-host gate) re-offers its free turns, so a raised
+          ``verify_admission_task_slots`` or host ``task_slots`` grants queued
           legs at once instead of at the next arrival or departure.
         * config_path injection — ``apply_reload``'s return dict intentionally omits
           ``config_path``; this method supplies it from ``ORCH_CONFIG_PATH``.
@@ -20708,7 +20741,10 @@ class Harness:
           ``config_reload`` event carrying the full report.
 
         Returns ``{reloaded, config_path, applied, restart_required, unchanged,
-        error}`` verbatim from ``apply_reload`` plus the injected ``config_path``.
+        error}`` verbatim from ``apply_reload`` plus the injected ``config_path``,
+        the two config-key census lists, and ``verify_hosts``: one row per host
+        whose action is not ``unchanged`` (verify_host_roster.py::host_report_rows),
+        ``[]`` when the load failed.
         """
         config_path = os.environ.get('ORCH_CONFIG_PATH')
 
@@ -20726,6 +20762,7 @@ class Harness:
                 # has no fresh config to census.
                 'unknown_config_keys': [],
                 'ignored_config_keys': [],
+                'verify_hosts': [],
             }
             if self.event_store:
                 self.event_store.emit(EventType.config_reload, data=report)
@@ -20745,8 +20782,16 @@ class Harness:
         except Exception as exc:
             return _load_failure_report(str(exc))
 
+        plan = self._plan_verify_hosts(fresh)
+        fresh = fresh.model_copy(update={'verify_runners': list(plan.runners_to_write)})
         report = apply_reload(self.config, fresh)
+        if report['reloaded']:
+            self._apply_verify_host_plan(plan)
         self._redispatch_verify_admission()
+        report['verify_hosts'] = host_report_rows(
+            plan, reloaded=report['reloaded'], error=report['error'],
+            speculation_headroom=self._speculation_headroom(),
+        )
         report['config_path'] = config_path
         # Surface the freshly-loaded config's unknown-key census (task 2989) so
         # the reload MCP tool reports phantom keys pydantic silently dropped.

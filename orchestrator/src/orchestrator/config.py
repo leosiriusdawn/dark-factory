@@ -30,6 +30,7 @@ from pydantic import (
     field_validator,
     model_validator,
 )
+from pydantic_core import to_jsonable_python
 from pydantic_settings import (
     BaseSettings,
     PydanticBaseSettingsSource,
@@ -4086,6 +4087,15 @@ class VerifyRunnerConfig(BaseModel):
             'disk_footprint_gib.'
         ),
     )
+    task_slots: int | None = Field(
+        default=None,
+        ge=0,
+        description=(
+            'Task-verify turns this dispatcher may run on this host at once, '
+            'from the roster project\'s task_slots.  None = the global '
+            'verify_admission_task_slots; 0 = merge verifies only, no task turns.'
+        ),
+    )
 
     @model_validator(mode='after')
     def _require_an_absolute_project_checkout(self) -> 'VerifyRunnerConfig':
@@ -7075,9 +7085,9 @@ class OrchestratorConfig(BaseSettings):
     # Deliberately NOT in RELOADABLE_FIELDS (restart-only), by choice rather
     # than necessity: merge_lane/drift.py::DriftCheck reads it live when it
     # runs the env probes, at the tick that makes a check owed, so a reload
-    # WOULD apply, but the probe set describes
-    # the verify_runners pool (itself restart-only) and is kept changing in
-    # the same restart as the hosts it compares.
+    # WOULD apply.  It stayed restart-only when verify_runners became
+    # reloadable (task 11735): a host admitted by a reload is compared under
+    # the probe set the process started with.
     verify_env_probes: list[EnvProbeConfig] = Field(
         default_factory=list,
         description=(
@@ -8859,6 +8869,10 @@ RELOADABLE_FIELDS: frozenset[str] = frozenset().union(
         # (workflow.py::TaskWorkflow._check_blocker_severity), so a reload is a
         # live kill switch for the blocker severity check (task 12182).
         'review_blocker_severity_check',
+        # The verify-host runner list (task 11735). Its only writer is
+        # harness.py::Harness.reload_config's host reconcile, which substitutes
+        # verify_host_roster.py::HostPlan.runners_to_write before this diff.
+        'verify_runners',
     },
 )
 
@@ -8961,9 +8975,9 @@ def _set_leaf(model: 'OrchestratorConfig', path: str, value: Any) -> None:
 
 
 def _redacted_report_entries(entries: dict[str, dict[str, Any]]) -> dict[str, dict[str, Any]]:
-    """Copy reload-report {old, new} entries with secret-named env values masked."""
+    """Copy reload-report {old, new} entries as plain JSON with secret-named env values masked."""
     return {
-        path: {side: redact_secret_env_values(value) for side, value in old_new.items()}
+        path: {side: redact_secret_env_values(to_jsonable_python(value)) for side, value in old_new.items()}
         for path, old_new in entries.items()
     }
 

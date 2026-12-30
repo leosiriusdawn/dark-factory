@@ -54,6 +54,7 @@ from orchestrator.config import (
     ModuleConfig,
     OrchestratorConfig,
     VerifyCacheConfig,
+    VerifyRunnerConfig,
     apply_reload,
 )
 from orchestrator.event_store import EventType
@@ -569,6 +570,13 @@ class _Harness:
         return sidecars[0]
 
 
+def _host_entry(name: str) -> VerifyRunnerConfig:
+    return VerifyRunnerConfig(
+        name=name, ssh_host=f'{name}.local', git_remote=f'{name}-remote',
+        df_checkout_path=f'/home/{name}/dark-factory',
+    )
+
+
 class _SelectorSource:
     """A TaskSelectorSource stand-in answering *answer*; each ``input_for`` call is kept in *asked*."""
 
@@ -603,7 +611,8 @@ def _harness(
     transport = transport if transport is not None else _Transport()
     built: list[RemoteRunner] = []
 
-    def runner_for(name: str) -> RemoteRunner:
+    def runner_for(entry: VerifyRunnerConfig) -> RemoteRunner:
+        name = entry.name
         runner = gated_remote_runner(
             name, f'{name}.local', f'{name}-remote', repo,
             run=transport.run, ssh_run=transport.ssh_run, id_factory=lambda: 'req1',
@@ -615,7 +624,7 @@ def _harness(
     quarantine: set[str] = set()
     hooks = _Hooks(quarantine)
     pool = HostPool(
-        remotes, runner_for=runner_for, quarantine=quarantine,
+        [_host_entry(name) for name in remotes], runner_for=runner_for, quarantine=quarantine,
         on_unavailable=hooks.on_unavailable, probe_sleep=_no_sleep,
     )
     tiers = {'7': TaskPriority(tier='high', pinned=False, base_tier='high')}

@@ -107,6 +107,7 @@ CHAINS = Dropped('a restart ends every chain and frees its reservations; recover
 LOOKAHEAD = Dropped('a restart forgets every look-ahead hold; the next pick decides afresh over the recovered requests', BY_DESIGN)
 TRAIN_LANDING = Dropped("a restart ends the train mid-landing; the landed outbox reconciles a train whose CAS already landed", BY_DESIGN)
 HOSTS = Dropped('a restart builds every verify host free and unbenched, and re-probes each before use', BY_DESIGN)
+RETIRING = Dropped('a restart ends the lease a retiring host was waiting out, and builds only the hosts the config still enables', BY_DESIGN)
 LOOPS = Dropped('a restart starts fresh merger, verifier and heartbeat loops with no restart history', BY_DESIGN)
 ADMISSION = Dropped("the admission halt exists only to drain this process for its restart; the next process admits", BY_DESIGN)
 PROBE_TURNS = Dropped('a restart ends every main probe waiting for or holding a turn; the next process grants turns afresh', BY_DESIGN)
@@ -130,6 +131,9 @@ JOURNAL_STORE = Restored(JOURNAL_FILE, RestartTest(
 LANE_STATE_ROWS = RestartTest(DURABLE, 'TestBudgetCounters::test_a_restart_reads_every_kinds_counts')
 PROBE_WINDOW = Restored('lane_state.json', RestartTest(BUDGETS, 'TestRecentVerifyWindowSurvivesARestart::test_the_window_comes_back_unless_it_is_stale'))
 OPERATOR_HALT = Restored('operator_halt.json', RestartTest(BUDGETS, 'TestOperatorHaltSurvivesARestart::test_the_halt_holds_until_it_is_lifted'))
+HOST_MEMBERSHIP = Rebuilt('the declared verify hosts (the roster file, or an inline verify_runners block)', RestartTest(
+    TESTS + 'test_harness_verify_host_reload.py',
+    'TestRestart::test_a_restart_rebuilds_membership_and_drops_draining_and_the_admission_bench'))
 LANE_HALT = ByKind(parts=(
     ('operator halt', OPERATOR_HALT),
     ('WIP halt', Rebuilt('the open escalations a halt preserved (merge_halt_rehydration.py::rehydrate_merge_halt)', RestartTest(
@@ -197,11 +201,12 @@ ENTRIES: Entries = (
     *_held('history_leg.py', 'HistoryLegRunner', ('_archive_root', '_command', '_config', '_merge_wt', '_task_id'), CALL),
     *_held('host_quarantine.py', 'HostQuarantine', (
         '_allocator', '_clock', '_deployed_sha', '_escalation_queue', '_event_store', '_host_holder_reader',
-        '_low_disk_escalate_after_secs', '_on_host_readmitted', '_power_gate', '_unreachable_escalate_after_n',
+        '_host_task_slots_reader', '_low_disk_escalate_after_secs', '_on_host_readmitted', '_power_gate', '_unreachable_escalate_after_n',
         '_unreachable_escalate_after_secs', '_verify_hosts'), WIRED),
     *_held('host_quarantine.py', 'HostQuarantine', (
         '_disk_probes_without_a_floor', '_divergence_benched', '_reprobe_last_info', '_runner_quarantine',
-        '_runner_unavailable', '_skew_benches'), HOSTS),
+        '_runner_unavailable', '_skew_benches', '_unresolved_cancels'), HOSTS),
+    *_held('host_quarantine.py', 'HostQuarantine', ('_draining_since',), OBSERVED),
     *_held('host_quarantine.py', 'HostQuarantine', ('_last_gate_reap_at',), PROCESS),
     *_held('host_quarantine.py', 'HostQuarantine', ('_gate_reaper_watch',), COMPONENT),
     *_held('inflight_verify.py', 'InflightVerifyCounters', ('_dead_verify_aborts', '_verify_attempts'), VERIFY_COUNTS),
@@ -391,8 +396,8 @@ ENTRIES: Entries = (
     *(
         (StateName('orchestrator/src/orchestrator/verify_runner.py', 'HostAllocator', name), disposition)
         for name, disposition in (
-            ('_local_name', WIRED), ('_remote_runners', WIRED), ('_slots', HOSTS), ('_claimants', HOSTS),
-            ('_handed_over', HOSTS), ('_quarantine', HOSTS), ('_park_epoch', HOSTS),
+            ('_local_name', WIRED), ('_on_dropped', WIRED), ('_remote_runners', HOST_MEMBERSHIP), ('_draining', RETIRING),
+            ('_slots', HOSTS), ('_claimants', HOSTS), ('_handed_over', HOSTS), ('_quarantine', HOSTS), ('_park_epoch', HOSTS),
         )
     ),
 )

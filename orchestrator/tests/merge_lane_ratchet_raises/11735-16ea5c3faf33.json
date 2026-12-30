@@ -1,0 +1,30 @@
+{
+  "task_id": "11735",
+  "reason": "Live verify-host roster (step-10): host_states reads the optional host_task_slots_reader for the rows' task_slots, and SpeculativeMergeWorker.apply_verify_host_plan applies nothing before its allocator is built. Net-additive delegation, not a refactor.",
+  "measures": [
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/host_quarantine.py",
+      "baseline": 150,
+      "current": 151
+    },
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/host_quarantine.py::HostQuarantine::host_states",
+      "baseline": 5,
+      "current": 6
+    },
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/worker.py",
+      "baseline": 1543,
+      "current": 1544
+    },
+    {
+      "measure": "total:cognitive",
+      "key": "<cluster>",
+      "baseline": 7312,
+      "current": 7314
+    }
+  ]
+}

@@ -185,6 +185,25 @@ class TestMinFreeDiskGib:
             )
 
 
+class TestTaskSlots:
+    def test_an_unset_task_slot_count_defers_to_the_global(self):
+        assert _runner('box').task_slots is None
+
+    @pytest.mark.parametrize('slots', [0, 2])
+    def test_a_non_negative_task_slot_count_is_accepted(self, slots):
+        runner = VerifyRunnerConfig(
+            name='box', ssh_host='s', git_remote='r', df_checkout_path='/df', task_slots=slots,
+        )
+
+        assert runner.task_slots == slots
+
+    def test_a_negative_task_slot_count_is_refused(self):
+        with pytest.raises(ValidationError, match='task_slots'):
+            VerifyRunnerConfig(
+                name='box', ssh_host='s', git_remote='r', df_checkout_path='/df', task_slots=-1,
+            )
+
+
 @pytest.fixture(autouse=True)
 def _project_root_named_after_the_roster_project(tmp_path: Path, monkeypatch) -> None:
     project_root = tmp_path / PROJECT
@@ -288,6 +307,16 @@ class TestRosterFileIsRead:
         (runner,) = load_config(_write_yaml(tmp_path, 'roster-only.yaml')).verify_runners
 
         assert runner.min_free_disk_gib == 66
+
+    def test_a_roster_projects_task_slots_reach_its_runner(self, tmp_path, monkeypatch):
+        monkeypatch.setenv('ORCH_VERIFY_RUNNERS', '[]')
+        _write_roster(tmp_path, monkeypatch, _roster_with_one_host(
+            'box-t', project_keys={'task_slots': 2},
+        ))
+
+        (runner,) = load_config(_write_yaml(tmp_path, 'roster-only.yaml')).verify_runners
+
+        assert runner.task_slots == 2
 
     def test_a_roster_projects_host_project_root_is_its_runners_checkout(self, tmp_path, monkeypatch):
         monkeypatch.setenv('ORCH_VERIFY_RUNNERS', '[]')
