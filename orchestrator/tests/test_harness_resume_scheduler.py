@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 from datetime import UTC, datetime
 from pathlib import Path
 from unittest.mock import MagicMock
@@ -23,6 +24,7 @@ from unittest.mock import MagicMock
 import pytest
 from _escalation_events import deliver
 from _harness_mock_rig import query_events
+from _poll_responsive import poll_responsive
 from escalation.models import Escalation
 from shared.project_layout import runs_db
 from shared.scheduler_state import read_scheduler_state_checked
@@ -381,3 +383,47 @@ class TestAutoResumeOnEscalationResolve:
         assert harness.scheduler.is_paused is False, (
             'Off-loop resolve must still resume via run_coroutine_threadsafe'
         )
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ('error', 'verdict'),
+        [
+            (RuntimeError('boom'), "raised: RuntimeError('boom')"),
+            (asyncio.CancelledError(), 'cancelled'),
+        ],
+        ids=['raised', 'cancelled'],
+    )
+    async def test_off_loop_resume_that_does_not_finish_is_logged(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        caplog: pytest.LogCaptureFixture,
+        error: BaseException,
+        verdict: str,
+    ) -> None:
+        harness, _ = _make_harness(tmp_path)
+        harness._loop = asyncio.get_running_loop()
+        await harness.pause_scheduler('cost_ceiling_orch_exceeded: off-loop burst', PauseClass.COST_CEILING)
+
+        async def resume_that_fails(pause_class: PauseClass) -> bool:
+            raise error
+
+        monkeypatch.setattr(harness, 'resume_scheduler', resume_that_fails)
+        escalation = _sentinel_esc()
+        label = f'auto-resume-scheduler (via {escalation.id})'
+
+        def warnings_about_the_resume() -> list[str]:
+            return [
+                r.getMessage() for r in caplog.records
+                if r.name == 'orchestrator.harness'
+                and r.levelno == logging.WARNING
+                and label in r.getMessage()
+            ]
+
+        with caplog.at_level(logging.WARNING, logger='orchestrator.harness'):
+            await asyncio.to_thread(deliver, harness, escalation)
+            (warning,) = await poll_responsive(
+                warnings_about_the_resume, timeout=10.0, label='the failed resume is logged',
+            )
+
+        assert verdict in warning
