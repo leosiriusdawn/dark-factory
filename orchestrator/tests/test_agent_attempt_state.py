@@ -402,10 +402,19 @@ class TestAnEndNeedsProof:
         assert _refusal(held, unproven, by=_OPERATOR) is Refusal.UNPROVEN
         assert _refusal(_after(held, STILL_RUNNING), unproven, by=_OPERATOR) is Refusal.UNPROVEN
         exited = _after(held, STILL_RUNNING.model_copy(update={'process': ProcessState.EXITED}))
-        rebooted = _after(held, STILL_RUNNING.model_copy(update={'worker': WORKER.model_copy(update={'boot_id': 'boot-2'})}))
         sealed = _after(record_in(S.SEALED), UNREACHABLE)
-        for gone in (exited, rebooted, sealed):
+        for gone in (exited, sealed):
             assert _after(gone, unproven, by=_OPERATOR).state is S.ABANDONED
+
+    @pytest.mark.defect('review:15638:369ce0e8c071')
+    @pytest.mark.parametrize(('process', 'boot_id'), [
+        (ProcessState.NOT_STARTED, 'boot-1'), (ProcessState.NOT_STARTED, 'boot-2'), (ProcessState.RUNNING, 'boot-2'),
+    ])
+    def test_a_worker_that_can_still_start_or_run_is_not_gone(self, process: ProcessState, boot_id: str) -> None:
+        answer = Probed(worker=WORKER.model_copy(update={'boot_id': boot_id}), process=process, detail='cancel requested')
+        held = _after(_after(_after(record_in(S.STARTING), LOST), answer), UNREACHABLE)
+        assert _refusal(held, GIVE_UP.model_copy(update={'termination': None}), by=_OPERATOR) is Refusal.UNPROVEN
+        assert _after(held, GIVE_UP, by=_OPERATOR).state is S.ABANDONED
 
     def test_the_only_copy_of_the_work_is_never_reaped_unasked(self) -> None:
         abandoned = record_in(S.ABANDONED)

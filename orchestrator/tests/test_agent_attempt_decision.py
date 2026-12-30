@@ -160,13 +160,15 @@ class TestRecoveryGivesUp:
         reconciling = _after(record_in(S.RUNNING), EFFECT, LOST)
         exited = STILL_RUNNING.model_copy(update={'process': ProcessState.EXITED})
         rebooted = STILL_RUNNING.model_copy(update={'worker': WORKER.model_copy(update={'boot_id': 'boot-2'})})
+        not_started = STILL_RUNNING.model_copy(update={'process': ProcessState.NOT_STARTED})
         sealed = _after(reconciling, result_sealed(reconciling.ref))
         staged = _after(sealed, result_stored(sealed.ref))
         for record, reason in (
             (reconciling, HoldReason.WORKER_UNREACHABLE),
             (_after(reconciling, STILL_RUNNING), HoldReason.TERMINATION_UNPROVEN),
             (_after(reconciling, exited), HoldReason.RESULT_UNAVAILABLE),
-            (_after(reconciling, rebooted), HoldReason.RESULT_UNAVAILABLE),
+            (_after(reconciling, rebooted), HoldReason.TERMINATION_UNPROVEN),
+            (_after(record_in(S.STARTING), LOST, not_started), HoldReason.TERMINATION_UNPROVEN),
             (sealed, HoldReason.RESULT_UNAVAILABLE),
             (staged, HoldReason.EFFECT_UNKNOWN),
             (_after(staged, APPLIED), HoldReason.PUBLICATION_STALLED),
