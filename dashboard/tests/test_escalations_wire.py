@@ -10,7 +10,7 @@ import json
 from typing import Any
 
 import pytest
-from _escalations_wire_read import held_escalations
+from _escalations_wire_read import expand_escalations, held_escalations
 
 from dashboard.data.escalations_wire import compact_escalations
 
@@ -278,3 +278,9 @@ class TestRoundTrip:
         block = _mixed_block()
 
         assert _as_json(held_escalations(compact_escalations(block))) == _as_json(block)
+
+    @pytest.mark.large
+    def test_the_expanded_block_is_the_source_block(self):
+        block = _mixed_block()
+
+        assert _as_json(expand_escalations(compact_escalations(block))) == _as_json(block)
