@@ -13,6 +13,11 @@ _LOWER_UNITS = [
         SRC / 'fused_memory' / 'middleware' / 'preserved_specimen_gate_guard.py',
         id='preserved_specimen_gate_guard',
     ),
+    pytest.param(
+        'fused_memory.services.memory_service',
+        SRC / 'fused_memory' / 'services' / 'memory_service.py',
+        id='memory_service',
+    ),
 ]
 
 
