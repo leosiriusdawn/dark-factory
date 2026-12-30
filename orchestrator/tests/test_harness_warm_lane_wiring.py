@@ -19,6 +19,8 @@ from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from _git_runner_fakes import ScriptedGitRunner
+from _git_runner_fakes import git_runner as git_runner
 from _lane_test_helpers import (
     acquire_lane,
     add_warm_lane_scripts,
@@ -2170,7 +2172,7 @@ class TestLaneBranchCheckouts:
 
         assert await git_ops.lane_branch_checkouts() is None
 
-    async def test_returns_none_on_git_error(self, tmp_path: Path):
+    async def test_returns_none_on_git_error(self, tmp_path: Path, git_runner: ScriptedGitRunner):
         """`git worktree list` failing (non-zero rc) -> None (fail-safe, never mass-mutate)."""
         from orchestrator.git_ops import GitOps
 
@@ -2183,16 +2185,11 @@ class TestLaneBranchCheckouts:
             max_concurrent_tasks=2,
             git=GitConfig(warm_lane_pool=True),
         )
-        git_ops = GitOps(config.git, repo, warm_lane_pool_size=2)
+        git_ops = GitOps(config.git, repo, warm_lane_pool_size=2, runner=git_runner)
         assert git_ops.warm_lane_pool is not None
 
-        async def fake_run(cmd, cwd=None):
-            if 'worktree' in cmd and 'list' in cmd:
-                return (128, '', 'fatal: boom')
-            return (0, '', '')
-
-        with patch('orchestrator.git_ops._run', side_effect=fake_run):
-            result = await git_ops.lane_branch_checkouts()
+        git_runner.fail('git', 'worktree', 'list', stderr='fatal: boom')
+        result = await git_ops.lane_branch_checkouts()
 
         assert result is None
 
@@ -2259,7 +2256,7 @@ class TestDetachLaneCheckout:
         assert str(lane0) in out, 'lane worktree registration must survive detach'
 
     async def test_detach_failure_logs_error_and_returns_false(
-        self, tmp_path: Path, caplog,
+        self, tmp_path: Path, caplog, git_runner: ScriptedGitRunner,
     ):
         """`git checkout --detach` failing -> returns False and logs at ERROR."""
         from _git import run as orig_run
@@ -2275,7 +2272,7 @@ class TestDetachLaneCheckout:
             max_concurrent_tasks=1,
             git=GitConfig(warm_lane_pool=True),
         )
-        git_ops = GitOps(config.git, repo, warm_lane_pool_size=1)
+        git_ops = GitOps(config.git, repo, warm_lane_pool_size=1, runner=git_runner)
         assert git_ops.warm_lane_pool is not None
 
         lane0 = git_ops.worktree_base / '_lane-0'
@@ -2285,14 +2282,9 @@ class TestDetachLaneCheckout:
         )
         assert rc == 0, err
 
-        async def fake_run(cmd, cwd=None):
-            if 'checkout' in cmd and '--detach' in cmd:
-                return (128, '', 'fatal: boom')
-            return await orig_run(cmd, cwd=cwd)
-
+        git_runner.fail('git', 'checkout', '--detach', stderr='fatal: boom')
         with (
             caplog.at_level(logging.ERROR, logger='orchestrator.git_ops'),
-            patch('orchestrator.git_ops._run', side_effect=fake_run),
         ):
             result = await git_ops.detach_lane_checkout(lane0, '777')
 

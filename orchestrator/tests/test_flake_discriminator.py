@@ -35,6 +35,7 @@ from typing import Literal
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from _orch_helpers import count_git_spawns
 from _sibling_leg_fixtures import sibling_without_verdict_session
 from _uv_lock_fixture import minimal_uv_lock
 from _xdist_crash_fixtures import (
@@ -2573,7 +2574,9 @@ class TestConfirmIsolatedRerunVerdictIsPure:
             record.assert_not_called()
             debt.assert_not_called()
 
-    def test_same_tree_never_mints_a_worktree(self, tmp_path: Path) -> None:
+    def test_same_tree_never_mints_a_worktree(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
         """INV-3: the discriminator judges the tree it was HANDED. No `git
         worktree add`/`remove`, and every re-run targets that same path."""
         from orchestrator import verify as verify_module
@@ -2587,14 +2590,15 @@ class TestConfirmIsolatedRerunVerdictIsPure:
             raise AssertionError(f'no git call expected, got {cmd!r}')
 
         rv = AsyncMock(return_value=_result(True))
+        git_spawns = count_git_spawns(monkeypatch)
         with (
             patch.object(verify_module, 'run_verification', rv),
-            patch('orchestrator.git_ops._run', side_effect=_record_git),
             patch('orchestrator.verify.run_in_worktree_triple', side_effect=_record_git),
         ):
             self._drive_both_sites(verify_module, config, tmp_path, _result(True))
 
         assert git_calls == [], git_calls
+        assert git_spawns() == 0, git_spawns()
         for call in rv.await_args_list:
             assert call.args[0] is tmp_path, (
                 f'every isolated re-run must target the GIVEN worktree, got '
