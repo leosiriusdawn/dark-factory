@@ -374,7 +374,11 @@ class Probed(AttemptEvent):
         if self.worker is None:
             return {'unanswered_probes': record.unanswered_probes + 1}
         _require_same_worker(record, self.worker)
-        return {'unanswered_probes': 0, 'last_answer': Dated[Probed](at=at, event=self)}
+        facts: dict[str, object] = {'unanswered_probes': 0, 'last_answer': Dated[Probed](at=at, event=self)}
+        if record.started_at is None and self.process is not ProcessState.NOT_STARTED:
+            # Kept beside the last answer, because a worker that crashed can later deny the start.
+            facts['started_at'] = at
+        return facts
 
 
 class ResultSealed(AttemptEvent):
@@ -410,7 +414,8 @@ class ResultSealed(AttemptEvent):
                 record, 'manifest_digest', self.manifest_digest, record.sealed.event.manifest_digest)
         if self.never_launched and record.started_at is not None:
             raise record.refusal(
-                Refusal.MISMATCH, f'sealed as never started, but it started at {record.started_at.isoformat()}')
+                Refusal.MISMATCH,
+                f'sealed as never started, but known to have started since {record.started_at.isoformat()}')
         return {'sealed': Dated[ResultSealed](at=at, event=self), 'unanswered_probes': 0}
 
 
@@ -688,6 +693,7 @@ class AttemptRecord(ContractRecord):
 
     worker: WorkerIdentity | None = None
     started_at: AwareDatetime | None = None
+    """When the journal learned, from the start reply or from a probe, that the provider had started."""
     progress: Dated[ProgressObserved] | None = None
     effects: tuple[Effect, ...] = ()
     fence: Dated[Fenced] | None = None

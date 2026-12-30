@@ -301,6 +301,16 @@ class TestIdentity:
         record = record_in(S.RUNNING)
         assert _refusal(record, result_sealed(record.ref, never_started=True)) is Refusal.MISMATCH
 
+    @pytest.mark.parametrize('seen', [ProcessState.RUNNING, ProcessState.EXITED])
+    def test_nor_can_one_whose_start_only_a_probe_reported(self, seen: ProcessState) -> None:
+        unseen = STILL_RUNNING.model_copy(update={'process': ProcessState.NOT_STARTED})
+        lost = _after(_after(record_in(S.STARTING), LOST), unseen)
+        assert _after(lost, result_sealed(lost.ref, never_started=True)).never_launched
+        reported = _after(lost, STILL_RUNNING.model_copy(update={'process': seen}))
+        forgotten = _after(reported, unseen)
+        for record in (reported, forgotten):
+            assert _refusal(record, result_sealed(record.ref, never_started=True)) is Refusal.MISMATCH
+
     def test_a_worker_cannot_replace_the_manifest_it_sealed(self) -> None:
         held = _after(record_in(S.SEALED), UNREACHABLE)
         assert _refusal(held, result_sealed(held.ref, head_sha='9' * 40)) is Refusal.MISMATCH
