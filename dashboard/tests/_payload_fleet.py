@@ -204,8 +204,10 @@ class FleetCensus:
     to the 163 seeded here), served as 248,754 bytes (about 821 a card).
     workshop-rig's 10 and simple-algo's 9 are not seeded, because a new root
     would grow every other request too, so the fleet holds 284 and serves
-    230,416 bytes (about 811 a card) before the rows are compacted. The mean
-    detail of 2,420 characters is 2026-12-14's; no row in that list ships it.
+    230,416 bytes (about 811 a card) as full rows and 150,440 (about 530) as
+    the route compacts them. Live's body compacts to 153,212 (about 506). The
+    mean detail of 2,420 characters is 2026-12-14's; no row in that list
+    ships it.
 
     The quality store was re-measured on 2026-12-18 14:00Z (task 12325),
     superseding task 12324's 2026-12-01 census of 4,512 landings and 420
