@@ -893,6 +893,39 @@ class TestPaths:
         assert observed.observations == ()
 
     @pytest.mark.defect('followup:15603:5290500775e2e0fe')
+    @pytest.mark.parametrize(('beneath_the_second_root', 'read_beside_it'), [
+        pytest.param('deep/er/pkg/../../package.json', 'package.json', id='above-the-root'),
+        pytest.param('deep/er/pkg/../../ws/data.txt', 'ws/data.txt', id='out-and-back-by-the-second-roots-own-name'),
+    ])
+    def test_a_dotdot_path_that_climbs_out_behind_a_link_to_a_shallower_directory_is_unresolved(
+        self, scene: _Scene, beneath_the_second_root: str, read_beside_it: str,
+    ) -> None:
+        canon = _a_second_root_seen_empty(scene)
+        (scene.root / 'deep' / 'er').mkdir(parents=True)
+        (scene.root / 'deep' / 'er' / 'pkg').symlink_to('../../sub')
+        (scene.root.parent / 'package.json').write_text('beside the root')
+        read = _read(f'{canon}/{beneath_the_second_root}', resolved=canon.parent / read_beside_it)
+
+        observed = _observe(scene, _trace(read), started_ns=time.time_ns(), second_roots=(canon,))
+
+        assert observed.reasons == {R.UNRESOLVED_PATH}
+        assert observed.observations == ()
+
+    def test_a_dotdot_path_behind_a_link_that_stays_in_the_checkout_is_stored_as_given(self, scene: _Scene) -> None:
+        (scene.root / 'deep' / 'er').mkdir(parents=True)
+        (scene.root / 'deep' / 'er' / 'up').symlink_to('../../sub')
+        (scene.root / 'down').symlink_to('deep/er')
+        accesses = (
+            _read(f'{scene.root}/deep/er/up/../data.txt', resolved=scene.root / 'data.txt'),
+            _read(f'{scene.root}/down/../../data.txt', resolved=scene.root / 'data.txt'),
+        )
+
+        observed = _observe(scene, _trace(*accesses), started_ns=time.time_ns())
+
+        _recordable(observed)
+        assert [path for _, path in _stored(observed)] == ['deep/er/up/../data.txt', 'down/../../data.txt']
+
+    @pytest.mark.defect('followup:15603:5290500775e2e0fe')
     def test_a_write_through_a_dotdot_path_that_climbs_out_names_the_file_it_touched(self, scene: _Scene) -> None:
         canon = _a_second_root_seen_empty(scene)
         unlink = Write('unlink', f'{canon}/../flag', None, _TRACED_PID)

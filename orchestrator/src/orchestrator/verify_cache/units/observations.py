@@ -115,13 +115,17 @@ class CheckoutRoots:
         return str(self.root) if stored == '.' else str(self.root / stored)
 
     def stays_on_its_side(self, stored: str) -> bool:
-        """Whether the *stored* path never crosses the checkout's edge by a '..': a relative one never
-        climbs above the root, not even to come back, and an absolute one does not end beneath the
-        root or a second root."""
-        plain = posixpath.normpath(stored)
+        """Whether the *stored* path never crosses the checkout's edge by a '..': each one in a relative
+        path leads to a place in the checkout, with the symlinks before it followed, and an absolute
+        path does not end beneath the root or a second root."""
         if stored.startswith('/'):
-            return self.stored(plain).startswith('/')
-        return plain.split('/')[0] != '..'
+            return self._is_outside(posixpath.normpath(stored))
+        names = stored.split('/')
+        climbed = ('/'.join(names[:depth]) for depth, name in enumerate(names, start=1) if name == '..')
+        return not any(self._is_outside(os.path.realpath(self.asked(place))) for place in climbed)
+
+    def _is_outside(self, path: str) -> bool:
+        return self.stored(path).startswith('/')
 
 
 @dataclass(frozen=True)

@@ -271,9 +271,12 @@ built at is a fact of the build, so a host that builds elsewhere does not match.
 A path that a `..` takes across the checkout's edge, out of a root or into one, makes the unit unrecordable,
 unless it leads somewhere nothing is stored for. The roots have different neighbours, and the stored command does
 not say at which root the unit ran, so neither a relative nor an absolute path would name the same file at the
-next run. A path that stays inside, such as `sub/../data.txt`, and one through a symlink that leads out of the
-checkout are stored as given. A path is found to lie beneath a root by its names, so a repeated `/` and a `.`
-count for nothing there and are left out of the stored relative path.
+next run. Beneath a root, a `..` is followed from where the symlinks before it lead, as the kernel follows it. A
+path that stays inside, such as `sub/../data.txt`, and one through a symlink that leads out of the checkout with
+no `..` after it are stored as given. A path is found to lie beneath a root by its names, so a repeated `/`, a
+trailing one and a `.` count for nothing there and are left out of the stored relative path. A unit that found a
+path missing only because of a trailing `/` (`test -d data.txt/` on a regular file) is therefore not recorded,
+and is counted as changed since it started.
 
 ### Invariants
 
