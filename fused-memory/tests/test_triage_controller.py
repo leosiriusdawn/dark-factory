@@ -62,6 +62,7 @@ from _triage_observer_fixtures import (
     sequential_id,
     store_at,
 )
+from _triage_writer_fixtures import writer_rig
 from shared.project_layout import escalation_queue_dir
 
 from fused_memory.config.checkout_anchor import resolve_data_dir
@@ -113,10 +114,12 @@ from fused_memory.services.triage_evidence import (
     EpochState,
     GapReason,
     Phase,
+    SeparationCheck,
     TransitionCause,
     TransitionRequest,
     TrialState,
 )
+from fused_memory.services.triage_observation import ObservedAction
 from fused_memory.services.triage_store import STORE_FILENAME, TriageStore, TriageStoreUnavailable
 from fused_memory.services.write_journal import Mem0IntentStatus, WriteJournal
 
@@ -1050,6 +1053,25 @@ class TestServingWiring:
 
         with pytest.raises(TriageStoreUnavailable):
             await controller.store.current_epoch()
+
+
+class TestSeparationsAreChecked:
+    @pytest.mark.asyncio
+    async def test_a_write_the_candidate_separates_is_checked_by_the_tick_that_scores_it(
+        self, tmp_path, mock_config, build_memory_service,
+    ):
+        async with writer_rig(tmp_path, mock_config, build_memory_service, phase=Phase.SHADOW) as served:
+            await served.add()
+            served.controller_clock.advance(timedelta(hours=1))
+
+            await served.controller.run_tick()
+
+            [trial] = await served.controller.store.evaluated_trials(served.epoch.epoch_id, limit=10)
+            assert trial.evidence.verdict is not None
+            assert trial.evidence.verdict.action is ObservedAction.STANDALONE
+            assert trial.evidence.check == SeparationCheck(
+                duplicate=False, readable=None, checked_at=served.controller_clock.now,
+            )
 
 
 # ---------------------------------------------------------------------------

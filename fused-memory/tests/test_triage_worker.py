@@ -43,6 +43,8 @@ from fused_memory.maintenance.triage_rollout_status import (
 )
 from fused_memory.server.triage_candidate import CandidateDecision
 from fused_memory.server.triage_candidate_lane import CandidateLane
+from fused_memory.server.triage_duplicates import DuplicateProbe
+from fused_memory.server.triage_separation_checks import SeparationChecks
 from fused_memory.server.triage_worker import StoreLossWatch, TickReport, WorkerPasses
 from fused_memory.services.triage_controls import ControlFault, require_text_free
 from fused_memory.services.triage_evidence import (
@@ -51,6 +53,7 @@ from fused_memory.services.triage_evidence import (
     Phase,
     TransitionCause,
     TriageLimits,
+    UncheckedSeparation,
     WatermarkSource,
     WorkState,
 )
@@ -70,8 +73,22 @@ def _lane(rig: WorkerRig, transport: Any, config: TriageRolloutConfig = CONFIG) 
     return CandidateLane(transport, config=config, clock=rig.clock)
 
 
+async def _no_duplicate(*_args: Any, **_kwargs: Any) -> bool:
+    return False
+
+
+async def _reads_back(_found: UncheckedSeparation) -> bool:
+    return True
+
+
+def _checks(rig: WorkerRig, duplicate_probe: DuplicateProbe = _no_duplicate) -> SeparationChecks:
+    """The real check pass over the rig's store; the lookups behind it are the doubles."""
+    return SeparationChecks(rig.store, duplicate_probe=duplicate_probe, reader=_reads_back, clock=rig.clock)
+
+
 def _passes(rig: WorkerRig, transport: Any, *, lane: CandidateLane | None = None, **kwargs: Any) -> WorkerPasses:
     kwargs.setdefault('config', CONFIG)
+    kwargs.setdefault('checks', _checks(rig))
     shared = _lane(rig, transport, kwargs['config']) if lane is None else lane
     return WorkerPasses(rig.store, rig.observer, shared, **kwargs)
 
@@ -131,6 +148,94 @@ class TestOneTick:
 
             assert again.beat_detail['scanned'] == 0
             assert again.beat_detail[PRODUCER_JOURNAL_ADDS] == 2
+
+
+async def _checked(store: TriageStore, write_op_id: str) -> bool:
+    evidence = await store.trial_evidence(write_op_id)
+    assert evidence is not None
+    return evidence.check is not None
+
+
+class TestSeparationChecks:
+    @pytest.mark.asyncio
+    async def test_a_tick_checks_the_separations_it_scored(self, tmp_path: Path):
+        async with worker_rig(tmp_path) as rig:
+            ops = await rig.linked('c-1', 'c-2')
+
+            async def finds_one(_project_id: str, content: str, **_kwargs: Any) -> bool:
+                return 'trial-c-2' in content
+
+            report = await _passes(rig, CandidateTransport(), checks=_checks(rig, finds_one)).run_tick(rig.clock())
+
+            assert report.beat_detail['separations'] == {
+                'checked': 2, 'duplicates': 1, 'unreadable': 0, 'failed': 0,
+            }
+            assert report.faults == frozenset()
+            _text_free(report)
+            found = {name: await rig.store.trial_evidence(op) for name, op in ops.items()}
+            assert {name: e and e.check and e.check.duplicate for name, e in found.items()} == {
+                'c-1': False, 'c-2': True,
+            }
+
+    @pytest.mark.asyncio
+    async def test_a_tick_checks_at_most_eight_and_later_ticks_the_rest(self, tmp_path: Path):
+        async with worker_rig(tmp_path) as rig:
+            names = [f'm-{n}' for n in range(10)]
+            ops = await rig.linked(*names)
+            passes = _passes(rig, CandidateTransport())
+
+            first = await passes.run_tick(rig.clock())
+            unchecked = [found.trial for found in await rig.store.unchecked_separations(20)]
+            second = await passes.run_tick(rig.clock())
+
+            assert first.beat_detail['separations']['checked'] == 8
+            settled = {op: await rig.store.trial_evidence(op) for op in ops.values()}
+            order = sorted(
+                (e.record for e in settled.values() if e is not None),
+                key=lambda record: (record.settled_at, record.key.write_key),
+            )
+            assert unchecked == order[8:]
+            assert second.beat_detail['separations']['checked'] == 2
+            assert all([await _checked(rig.store, op) for op in ops.values()])
+
+    @pytest.mark.asyncio
+    async def test_a_check_pass_the_store_ends_is_store_lost_and_ends_no_other_pass(self, tmp_path: Path):
+        async with worker_rig(tmp_path) as rig:
+            ops = await rig.linked('s-1')
+            with contextlib.closing(sqlite3.connect(rig.store.db_path, isolation_level=None)) as raw:
+                raw.execute(
+                    'CREATE TRIGGER refuse_check BEFORE INSERT ON separation_checks'
+                    " BEGIN SELECT RAISE(ABORT, 'refused'); END"
+                )
+
+            report = await _passes(rig, CandidateTransport()).run_tick(rig.clock())
+
+            assert report.beat_detail['pass_errors'] == {'separations': UnavailableReason.STORAGE.value}
+            assert ControlFault.STORE_LOST in report.faults
+            assert report.beat_detail['separations'] == {}
+            assert await _verdict(rig.store, ops['s-1']) is not None
+            assert report.beat_detail['purged'] and report.beat_detail['pending_count'] == 0
+
+    @pytest.mark.asyncio
+    async def test_reconcile_runs_no_check(self, tmp_path: Path):
+        async with worker_rig(tmp_path) as rig:
+            ops = await rig.linked('r-1')
+            await rig.observer.settle_offered(10)
+            evidence = await rig.store.trial_evidence(ops['r-1'])
+            assert evidence is not None
+            separated = ShadowVerdict(
+                action=ObservedAction.STANDALONE, keep_reason=None, keep_check=None, critical_path_seconds=1.0,
+                spend_usd=0.001, spend_is_bound=False, policy_digest=POLICY,
+            )
+            await rig.store.finish_work(evidence.record.key, separated)
+            passes = _passes(rig, CandidateTransport())
+
+            report = await passes.reconcile()
+
+            assert 'separations' not in report.beat_detail
+            assert not await _checked(rig.store, ops['r-1'])
+            await passes.run_tick(rig.clock())
+            assert await _checked(rig.store, ops['r-1'])
 
 
 class TestCandidateBackoff:
