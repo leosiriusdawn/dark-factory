@@ -17,6 +17,7 @@ import pytest
 from _build_cache_fakes import SHARED_OK, observation_rows
 from _drift_probes import ReplayProbe, UncalledProbe
 from _gate_fixtures import (
+    GIT_PUSH_SSH_CONFIG,
     TEST_CODE_CHECKOUT,
     TEST_DEPLOYED_SHA,
     TEST_DF_REMOTE,
@@ -74,7 +75,6 @@ from orchestrator.verify_evidence import (
 from orchestrator.verify_plan import PlannedRun, ScopeKind, VerifyPlan
 from orchestrator.verify_runner import (
     CANCEL_PROBE_INTERVAL_SECS,
-    GIT_PUSH_SSH_CONFIG,
     HEARTBEAT_STOP_JOIN_SECS,
     UNSCOPED_TYPECHECK_FAILED_CATEGORY,
     LocalRunner,
@@ -4090,10 +4090,10 @@ class TestRemoteRunnerConstruction:
         )
         result = await runner.health()
         assert result is True
-        # health issues `ssh <_SSH_BASE_OPTS> <host> true` (task 2362: keepalive flags included)
-        from orchestrator.verify_runner import _SSH_BASE_OPTS
+        # health issues `ssh <SSH_BASE_OPTS> <host> true` (task 2362: keepalive flags included)
+        from orchestrator.gate_deployment import SSH_BASE_OPTS
         assert fake_run.calls == [
-            ['ssh', *_SSH_BASE_OPTS, 'laptop.local', 'true']
+            ['ssh', *SSH_BASE_OPTS, 'laptop.local', 'true']
         ]
 
     async def test_health_false_when_ssh_rc_nonzero(self):
@@ -7449,7 +7449,7 @@ class TestDriftDetectorCheckEnvNonProbeDimension:
 class TestEnvProbeSshTimeout:
     """A remote probe that hangs after connecting must read as UNREACHABLE.
 
-    ssh's ConnectTimeout=10 (_SSH_BASE_OPTS) bounds only the HANDSHAKE.  A
+    ssh's ConnectTimeout=10 (SSH_BASE_OPTS) bounds only the HANDSHAKE.  A
     connection that establishes and then wedges — a loaded laptop, a stalled
     npx fetching from the npm registry — is bounded by nothing else, and would
     hold the merge-verify lease and both verify host slots for as long as it
@@ -7821,7 +7821,7 @@ _ENV_PROBE_OPEN = 'printf %s "$HOME"'
 
 
 def _make_ssh_seam(rc_by_probe=None, *, default=None):
-    """Return a `self._run` stand-in shaped EXACTLY like _default_subprocess_run.
+    """Return a `self._run` stand-in shaped EXACTLY like run_captured.
 
     That is the point of this helper: the production local seam RETURNS
     ``(rc, stdout, stderr)`` for every outcome including transport failure and
@@ -7829,7 +7829,7 @@ def _make_ssh_seam(rc_by_probe=None, *, default=None):
     down host actually takes.  Keys of *rc_by_probe* are matched against the
     probe command the ssh argv carries after REMOTE_TOOL_PATH_PRELUDE.
     """
-    from orchestrator.verify_runner import REMOTE_TOOL_PATH_PRELUDE
+    from orchestrator.gate_deployment import REMOTE_TOOL_PATH_PRELUDE
     if default is None:
         default = (
             _SSH_UNREACHABLE_RC,
@@ -7961,7 +7961,7 @@ class TestDriftDetectorCheckEnvUnreachableRemote:
     ``TestDriftDetectorCheckEnvInconclusive`` covers a probe seam that RAISES
     RunnerUnavailable — a condition the production path cannot produce.
     ``RemoteRunner.env_probe_run`` dispatches through ``self._run``, which
-    defaults to ``_default_subprocess_run``; that RETURNS ``(rc, out, err)``
+    defaults to ``run_captured``; that RETURNS ``(rc, out, err)``
     and never raises, and ssh reports an unreachable host as rc=255.  Left
     unhandled, every probe renders ``'<unavailable rc=255>'`` on the remote
     side and a real version locally, i.e. a sleeping laptop reads as total
@@ -8154,7 +8154,7 @@ class TestEnvProbeLocalSeamMatchesVerifySeam:
 
     Reviewer finding (blocking): ``check_env`` passed ``local_run=None``
     straight through to ``capture_env_fingerprint``, whose fallback
-    ``_default_subprocess_run`` is a bare ``create_subprocess_exec`` with NO
+    ``run_captured`` is a bare ``create_subprocess_exec`` with NO
     ``env=`` — so the local half inherited the orchestrator daemon's own
     environ verbatim.  That daemon is started by systemd as ``uv run --frozen
     --project orchestrator ...``
@@ -8224,7 +8224,7 @@ class TestEnvProbeLocalSeamMatchesVerifySeam:
         assert call['kwargs'].get('cwd') == os.path.expanduser('~') == str(tmp_path)
 
     async def test_explicit_cwd_overrides_the_home_default(self, monkeypatch, tmp_path):
-        """The seam keeps _default_subprocess_run's cwd= contract."""
+        """The seam keeps run_captured's cwd= contract."""
         elsewhere = tmp_path / 'elsewhere'
         elsewhere.mkdir()
         call, _ = await self._spawn_once(monkeypatch, tmp_path, cwd=str(elsewhere))
@@ -8251,7 +8251,7 @@ class TestEnvProbeLocalSeamMatchesVerifySeam:
         scrubbed = _make_probe_run(_MATCHING_PROBE_OUTPUT)
         unscrubbed = _make_probe_run(_MATCHING_PROBE_OUTPUT)
         monkeypatch.setattr(vr, 'env_probe_local_run', scrubbed)
-        monkeypatch.setattr(vr, '_default_subprocess_run', unscrubbed)
+        monkeypatch.setattr(vr, 'run_captured', unscrubbed)
 
         pool, _, _ = _make_env_drift_pool()
         detector = DriftDetector(
@@ -8265,7 +8265,7 @@ class TestEnvProbeLocalSeamMatchesVerifySeam:
             f'{scrubbed.issued!r}'
         )
         assert unscrubbed.issued == [], (
-            f'check_env fell back to _default_subprocess_run — the unscoped '
+            f'check_env fell back to run_captured — the unscoped '
             f"seam that inherits the daemon's venv — for {unscrubbed.issued!r}"
         )
 
@@ -9012,9 +9012,9 @@ class TestRemoteRunnerEnvProbeRun:
 
     @staticmethod
     def _probe_opts():
-        from orchestrator.verify_runner import _SSH_BASE_OPTS
+        from orchestrator.gate_deployment import SSH_BASE_OPTS
         return [
-            *_SSH_BASE_OPTS,
+            *SSH_BASE_OPTS,
             '-o', 'ControlMaster=auto',
             '-o', 'ControlPersist=30',
             '-o', 'ControlPath=~/.df-env-probe-%C',
@@ -9023,7 +9023,7 @@ class TestRemoteRunnerEnvProbeRun:
     @pytest.mark.asyncio
     async def test_opens_the_probe_master_then_probes_over_it(self):
         """The probe-only option set is spelled literally; the open asks for $HOME."""
-        from orchestrator import verify_runner as vr
+        from orchestrator.gate_deployment import REMOTE_TOOL_PATH_PRELUDE
 
         opts = self._probe_opts()
         runner, calls = self._make_runner()
@@ -9032,7 +9032,7 @@ class TestRemoteRunnerEnvProbeRun:
 
         assert calls == [
             ['ssh', *opts, 'laptop.local', _ENV_PROBE_OPEN],
-            ['ssh', *opts, 'laptop.local', f'{vr.REMOTE_TOOL_PATH_PRELUDE} uv --version'],
+            ['ssh', *opts, 'laptop.local', f'{REMOTE_TOOL_PATH_PRELUDE} uv --version'],
         ]
 
     @pytest.mark.asyncio
@@ -9103,7 +9103,7 @@ class TestRemoteRunnerEnvProbeRun:
         divergence that, deduped, would suppress the real skew alarm. The
         prelude goes first and unquoted ($HOME must expand remotely); the
         probe argv follows, still shlex-quoted."""
-        from orchestrator.verify_runner import REMOTE_TOOL_PATH_PRELUDE
+        from orchestrator.gate_deployment import REMOTE_TOOL_PATH_PRELUDE
 
         runner, calls = self._make_runner()
         adapter = (await runner.env_probe_run()).run
@@ -9124,7 +9124,7 @@ class TestRemoteRunnerEnvProbeRun:
     @pytest.mark.asyncio
     async def test_argv_elements_are_shlex_quoted(self):
         """An argv element needing quoting is quoted into the remote command string."""
-        from orchestrator.verify_runner import REMOTE_TOOL_PATH_PRELUDE
+        from orchestrator.gate_deployment import REMOTE_TOOL_PATH_PRELUDE
 
         runner, calls = self._make_runner()
         adapter = (await runner.env_probe_run()).run
@@ -9135,7 +9135,8 @@ class TestRemoteRunnerEnvProbeRun:
     @pytest.mark.asyncio
     async def test_capture_env_fingerprint_drives_probes_over_ssh(self):
         """End-to-end: capture_env_fingerprint(seam) populates extra_probes."""
-        from orchestrator.verify_runner import REMOTE_TOOL_PATH_PRELUDE, capture_env_fingerprint
+        from orchestrator.gate_deployment import REMOTE_TOOL_PATH_PRELUDE
+        from orchestrator.verify_runner import capture_env_fingerprint
 
         runner, calls = self._make_runner(responses=[
             (127, '', 'rustc: command not found'),   # rustc
@@ -9191,7 +9192,7 @@ class TestRemoteRunnerEnvProbeRun:
         """A whole argv element naming the local root reaches the remote checkout;
         script text that merely mentions the root is sent untouched."""
         from orchestrator.env_probe_seam import ProjectRoots
-        from orchestrator.verify_runner import REMOTE_TOOL_PATH_PRELUDE
+        from orchestrator.gate_deployment import REMOTE_TOOL_PATH_PRELUDE
 
         script = 'cd /home/leo/src/scp && uv python find --directory "$1"'
         runner, calls = self._make_runner(
@@ -9205,7 +9206,7 @@ class TestRemoteRunnerEnvProbeRun:
 
     @pytest.mark.asyncio
     async def test_without_project_roots_the_argv_is_sent_verbatim(self):
-        from orchestrator.verify_runner import REMOTE_TOOL_PATH_PRELUDE
+        from orchestrator.gate_deployment import REMOTE_TOOL_PATH_PRELUDE
 
         runner, calls = self._make_runner()
         seam = await runner.env_probe_run()
@@ -9235,7 +9236,8 @@ class TestRemoteRunnerEnvProbeRun:
     async def test_check_env_opens_one_master_then_one_ssh_per_declared_probe(self):
         """Through DriftDetector.check_env and a REAL RemoteRunner: the remote
         side costs one handshake, not one per probe."""
-        from orchestrator.verify_runner import REMOTE_TOOL_PATH_PRELUDE, DriftDetector, DriftVerdict
+        from orchestrator.gate_deployment import REMOTE_TOOL_PATH_PRELUDE
+        from orchestrator.verify_runner import DriftDetector, DriftVerdict
 
         ssh_run = _make_ssh_seam({
             _ENV_PROBE_OPEN: (0, '', ''),
@@ -9327,7 +9329,7 @@ class TestRemoteRunnerSshKeepalive:
     async def test_all_four_sites_carry_identical_keepalive_flags(self):
         """Every ssh site carries the keepalive flags with their exact
         configured values, and the option block is byte-identical across
-        sites (shared `_SSH_BASE_OPTS` const — regression guard against the
+        sites (shared `SSH_BASE_OPTS` const — regression guard against the
         four sites drifting apart from each other).
 
         This test only asserts the argv surface. The consequence side of the
@@ -9336,12 +9338,9 @@ class TestRemoteRunnerSshKeepalive:
         `TestRemoteRunnerTransportVsTimeout.test_raises_runner_unavailable_on_ssh_nonzero`
         and is deliberately not duplicated here (incident 5111).
         """
-        from orchestrator.verify_runner import (
-            _SSH_BASE_OPTS,
-            SSH_SERVER_ALIVE_COUNT_MAX,
-            SSH_SERVER_ALIVE_INTERVAL,
-            VerifyCancelledByDispatcher,
-        )
+        from orchestrator.gate_deployment import SSH_BASE_OPTS
+        from orchestrator.verify_cancel import SSH_SERVER_ALIVE_COUNT_MAX, SSH_SERVER_ALIVE_INTERVAL
+        from orchestrator.verify_runner import VerifyCancelledByDispatcher
 
         expected = VerifyResult(passed=True, test_output='', lint_output='', type_output='', summary='ok')
         verify_entered, verify_release = asyncio.Event(), asyncio.Event()
@@ -9367,7 +9366,7 @@ class TestRemoteRunnerSshKeepalive:
 
         alive_interval_opt = f'ServerAliveInterval={SSH_SERVER_ALIVE_INTERVAL}'
         alive_count_opt = f'ServerAliveCountMax={SSH_SERVER_ALIVE_COUNT_MAX}'
-        expected_prefix = ['ssh', *_SSH_BASE_OPTS]
+        expected_prefix = ['ssh', *SSH_BASE_OPTS]
         for argv in ssh_calls:
             # Per-flag checks: the keepalive options carry their exact
             # configured values, alongside the still-needed ConnectTimeout
@@ -9389,14 +9388,10 @@ class TestRemoteRunnerSshKeepalive:
         The verify-merge dispatch's ssh child owns the heartbeat connection-death
         protocol (``_default_ssh_heartbeat_run``); a shared ControlMaster would put
         that child's liveness behind another process's socket.  The block is spelled
-        literally, because comparing against ``_SSH_BASE_OPTS`` would be tautological.
+        literally, because comparing against ``SSH_BASE_OPTS`` would be tautological.
         """
-        from orchestrator.verify_runner import (
-            GIT_PUSH_SSH_CONFIG,
-            SSH_SERVER_ALIVE_COUNT_MAX,
-            SSH_SERVER_ALIVE_INTERVAL,
-            VerifyCancelledByDispatcher,
-        )
+        from orchestrator.verify_cancel import SSH_SERVER_ALIVE_COUNT_MAX, SSH_SERVER_ALIVE_INTERVAL
+        from orchestrator.verify_runner import VerifyCancelledByDispatcher
 
         block = [
             '-o', 'BatchMode=yes',
@@ -11173,7 +11168,7 @@ class TestRemoteRunnerPushTransport:
         self, monkeypatch, hung_arg,
     ):
         """A hung main-mirror push (FF and force alike) or ref cleanup is cut off and swallowed."""
-        monkeypatch.setattr('orchestrator.verify_runner.ENSURE_CLIENT_TIMEOUT_SECS', 0.05)
+        monkeypatch.setattr('orchestrator.gate_deployment.ENSURE_CLIENT_TIMEOUT_SECS', 0.05)
 
         async def inner(argv, *, cwd=None):
             if argv[:2] == ['git', 'rev-parse']:

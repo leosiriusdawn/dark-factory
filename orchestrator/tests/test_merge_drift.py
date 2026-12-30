@@ -190,19 +190,19 @@ def _make_env_probe_seam(outputs):
 
 
 async def _unscoped_seam_tripwire(argv, *, cwd=None):
-    """Stand-in for ``_default_subprocess_run`` that must never be called.
+    """Stand-in for ``run_captured`` that must never be called.
 
     ``check_env`` routes its LOCAL capture through
     ``verify_runner.env_probe_local_run`` (the ``_target_subprocess_env``
     scrub), NOT through ``capture_env_fingerprint``'s own
-    ``_default_subprocess_run`` default, which passes no ``env=`` and so
+    ``run_captured`` default, which passes no ``env=`` and so
     inherits the orchestrator daemon's ``uv run`` venv activation.  Patching
     the fallback with this keeps the wiring tests off the real machine either
     way, and turns a routing regression into a legible failure instead of a
     surprise `npx pyright --version` against the npm registry.
     """
     raise AssertionError(
-        'the local env probe was issued through _default_subprocess_run — the '
+        'the local env probe was issued through run_captured — the '
         "unscoped seam that inherits the daemon's venv activation, under which "
         f'`python3` resolves .venv/bin/python3 — for argv={argv!r}'
     )
@@ -2115,7 +2115,7 @@ class _patched_env_seams:
     def __init__(self, local_seam: Any) -> None:
         self._patches = (
             patch('orchestrator.verify_runner.env_probe_local_run', local_seam),
-            patch('orchestrator.verify_runner._default_subprocess_run', _unscoped_seam_tripwire),
+            patch('orchestrator.verify_runner.run_captured', _unscoped_seam_tripwire),
         )
 
     def __enter__(self) -> None:

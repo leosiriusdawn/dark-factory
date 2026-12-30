@@ -39,10 +39,6 @@ RemoteChannel = Literal['ssh', 'git_push']
 # link).  ensure-gate.sh never exits with it, so it always means transport.
 SSH_TRANSPORT_FAILURE_RC = 255
 
-# Client-side bound on one ensure round trip: the script's 300 s build-lock
-# wait plus a cold ``uv sync``.  Hitting it classes as 'gate' (design D5).
-ENSURE_CLIENT_TIMEOUT_SECS = 600
-
 # The marker ensure-gate.sh writes in every gate root; a reaper deletes only
 # under a root that carries it.
 GATE_ROOT_MARKER = '.dark-factory-gate-root'

@@ -636,7 +636,7 @@ project's hosts, keyed on `fused_memory.project_id`, as its runner list
   `orchestrator` would not otherwise resolve on PATH. It is rendered from the
   tracked template `scripts/deploy/verify-host-wrapper.template.sh`, never
   hand-written: it exports the dispatcher's own tool PATH
-  (`verify_runner.py::REMOTE_TOOL_PATH_PRELUDE`) and the host's
+  (`gate_deployment.py::REMOTE_TOOL_PATH_PRELUDE`) and the host's
   `wrapper_env` defaults, logs a START and an EXIT line (to
   `~/.local/state/orchestrator/wrapper.log`, rolled to `wrapper.log.1` once it
   passes 4 MiB, so it stays bounded), and runs the
