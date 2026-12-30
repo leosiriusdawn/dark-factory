@@ -4,7 +4,7 @@ schema_version: 1
 signal_leaves: ["μ"]
 tasks:
   - label: "α"
-    task_id: null
+    task_id: 15636
     title: "Define the invocation contract and run it locally"
     capabilities:
       - name: "alpha-existing-boundary"
@@ -33,7 +33,7 @@ tasks:
           kind: manual
           reason: "Local equivalence needs the public workflow and process fixture."
   - label: "β"
-    task_id: null
+    task_id: 15637
     title: "Provision and qualify explicitly trusted agent hosts"
     capabilities:
       - name: "beta-existing-boundary"
@@ -72,7 +72,7 @@ tasks:
           kind: manual
           reason: "A command against independent checkouts must demonstrate host admission and refusal."
   - label: "γ"
-    task_id: null
+    task_id: 15638
     title: "Persist exclusive attempt ownership and recovery decisions"
     capabilities:
       - name: "gamma-existing-boundary"
@@ -104,7 +104,7 @@ tasks:
           kind: manual
           reason: "Concurrent admission, stale effects and restart equivalence require behavioural tests."
   - label: "δ"
-    task_id: null
+    task_id: 15639
     title: "Run a supervised agent in an isolated worker checkout"
     capabilities:
       - name: "delta-existing-boundary"
@@ -144,7 +144,7 @@ tasks:
           kind: manual
           reason: "Real subprocess cancellation and durable result recovery need a process and filesystem fixture."
   - label: "ε"
-    task_id: null
+    task_id: 15640
     title: "Transport and collect remote attempts over SSH"
     capabilities:
       - name: "epsilon-existing-boundary"
@@ -189,7 +189,7 @@ tasks:
           kind: manual
           reason: "Disconnected replay and transcript visibility require exercising the transport."
   - label: "ζ"
-    task_id: null
+    task_id: 15641
     title: "Reconcile lost workers before restart, retry or cleanup"
     capabilities:
       - name: "zeta-existing-boundary"
@@ -229,7 +229,7 @@ tasks:
           kind: manual
           reason: "Safety across recovery, local redispatch and cleanup is a multi-process property."
   - label: "η"
-    task_id: null
+    task_id: 15642
     title: "Dispatch comprehensive reviews and consume their verdicts"
     capabilities:
       - name: "eta-existing-boundary"
@@ -277,7 +277,7 @@ tasks:
           kind: manual
           reason: "Verdict salvage, cap retry and cost parity must be established through the workflow."
   - label: "θ"
-    task_id: null
+    task_id: 15643
     title: "Relay authorised task tools over the active worker channel"
     capabilities:
       - name: "theta-existing-boundary"
@@ -317,7 +317,7 @@ tasks:
           kind: manual
           reason: "Only an observed upstream call count can establish that refusal and replay were enforced."
   - label: "ι"
-    task_id: null
+    task_id: 15644
     title: "Return writer commits and recover work without duplicate edits"
     capabilities:
       - name: "iota-existing-boundary"
@@ -357,7 +357,7 @@ tasks:
           kind: manual
           reason: "Use real Git and interrupted publication, including retries and a fresh process."
   - label: "κ"
-    task_id: null
+    task_id: 15645
     title: "Place additional eligible task roles and drain hosts safely"
     capabilities:
       - name: "kappa-existing-boundary"
@@ -397,7 +397,7 @@ tasks:
           kind: manual
           reason: "Role parity and placement after draining need actual invocations and restart."
   - label: "λ"
-    task_id: null
+    task_id: 15646
     title: "Show live worker placement and recovery on the dashboard"
     capabilities:
       - name: "lambda-existing-boundary"
@@ -437,7 +437,7 @@ tasks:
           kind: manual
           reason: "Rendered meaning depends on the real dispatch producer and typed runtime path."
   - label: "μ"
-    task_id: null
+    task_id: 15647
     title: "Exercise both ends and publish the rollout and recovery runbook"
     capabilities:
       - name: "mu-existing-boundary"
