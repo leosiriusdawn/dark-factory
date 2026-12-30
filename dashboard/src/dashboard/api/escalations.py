@@ -60,6 +60,7 @@ from dashboard.data.escalations import (
     card_task_refs,
     fetch_pins_recovery,
 )
+from dashboard.data.escalations_wire import compact_escalations
 from dashboard.data.task_lookup import lookup_tasks
 from dashboard.data.task_snapshot import acquire_snapshot
 from dashboard.data.ttl_cache import TTLCache, caches
@@ -93,7 +94,11 @@ async def _active_rows(
 
 @router.get('/api/v2/dashboard/escalations')
 async def api_escalations(request: Request) -> JSONResponse:
-    """ESCALATIONS — the live queues, their views over the corpus, and each row's task card."""
+    """ESCALATIONS — the live queues, their views over the corpus, and each row's task card.
+
+    The block crosses compact (``dashboard.data.escalations_wire``);
+    ``static/redux/escalations_wire.js::expandEscalations`` is its inverse.
+    """
     config: DashboardConfig = request.app.state.config
     http_client: httpx.AsyncClient = request.app.state.http_client
     clock = app_clock(request.app)
@@ -108,9 +113,8 @@ async def api_escalations(request: Request) -> JSONResponse:
     # Resolved AFTER the fan-out, as api/merge_queue.py::api_merge_queue does:
     # every as_of above was stamped at or before this instant, never after it.
     served_at = clock()
-    return JSONResponse(
-        redux_api.shape_escalations(built, card_datums(built, lookup), served_at=served_at)
-    )
+    shaped = redux_api.shape_escalations(built, card_datums(built, lookup), served_at=served_at)
+    return JSONResponse({**shaped, 'ESCALATIONS': compact_escalations(shaped['ESCALATIONS'])})
 
 
 @router.get('/api/v2/dashboard/escalation/{escalation_id}/{queue_id:path}')

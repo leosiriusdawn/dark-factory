@@ -194,7 +194,8 @@ export function escalationAnalytics(projects, {
   return views === undefined ? body : { ...body, views };
 }
 
-// One ESCALATIONS row, as data/redux_api.py::shape_escalations serves it:
+// One ESCALATIONS row, as data/redux_api.py::shape_escalations builds it and
+// DF_DATA holds it (the served bytes are compact; escalations_wire.js expands them):
 // the rendered record fields (_ESCALATION_ROW_FIELDS) plus its task card
 // `task`; never `detail`, which the sidebar reads on demand, nor
 // `project_root`. `deliveredCheckOwner` is emitted only when given, so leaving
@@ -249,7 +250,8 @@ function escalationViews(rows) {
   return { queue_pending: wireDatum(pending), open_in_history: wireDatum(pending) };
 }
 
-// The ESCALATIONS payload, as data/redux_api.py::shape_escalations serves it:
+// The ESCALATIONS payload, as data/redux_api.py::shape_escalations builds it
+// and DF_DATA holds it once the compact wire is expanded:
 // one orchestrator subsection per `{project, rows, skipped?, views?}`, and
 // every count and view computed from the rows unless `views` overrides them.
 // `skipped` lists the queue's unreadable files ({path, error}), counted by
