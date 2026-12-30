@@ -18,9 +18,13 @@ the drain request and done files, or collects in-process while the lock is free;
 returns once every unit whose end the journal held at the call is collected, whatever ended
 since. stop, for close, tells the serving collector to stop, which then gives up its lock after the
 unit in hand, and sweeps until the same holds. A journal line that is no record is skipped; close
-prints it. A serving collector ends by itself, recording
-SessionEnding.ABANDONED, when no live process carries the session id journalled at first use
-(asked every ALIVE_CHECK_SECONDS) or the session's stop_at has passed.
+prints it. A serving collector ends by itself, recording SessionEnding.ABANDONED, when no live
+process carries the session id journalled at first use (asked every ALIVE_CHECK_SECONDS), the
+session's stop_at has passed, or its directory is gone.
+
+A session's end, by stop or by a collector that ends by itself, deletes the temporary directories
+of the units nobody collected, since nothing observes them and only the units ran in them. Their
+traces stay with the session directory, as evidence of why they were not read.
 """
 from __future__ import annotations
 
@@ -32,7 +36,7 @@ import subprocess
 import threading
 import time
 from collections.abc import Callable, Iterable, Iterator, Sequence
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from enum import StrEnum
@@ -670,19 +674,25 @@ class Collector:
 
     def serve(self) -> Served:
         """Holds collector.lock and sweeps until told to stop, which it looks for before each unit
-        it collects, or until the session's process tree is gone or its stop_at has passed, which it
-        records as ABANDONED; returns HELD at once while another collector holds the lock."""
+        it collects, or until the session ended without it: its process tree or its directory is
+        gone, or its stop_at has passed. Then it deletes the temporary directory of every unit it has
+        not collected and records ABANDONED. Returns HELD at once while another collector holds the
+        lock. An error while the session is still there is raised, and deletes nothing, as a stop
+        does: a unit may still be running in its directory."""
         descriptor = os.open(self._session_dir / journal.COLLECTOR_LOCK, os.O_RDWR | os.O_CREAT | os.O_CLOEXEC, 0o644)
         try:
             if not self._lock(descriptor):
                 return Served.HELD
             stop = self._session_dir / journal.COLLECTOR_STOP
             while not stop.exists():
-                self.sweep(stop.exists)
-                self._answer_drain()
+                try:
+                    self.sweep(lambda: stop.exists() or self._gone())
+                    self._answer_drain()
+                except OSError:
+                    if not self._gone():
+                        raise
                 if self._abandoned():
-                    atomic_write_text(self._session_dir / journal.COLLECTOR_STATE,
-                                      json.dumps({_ENDING_KEY: SessionEnding.ABANDONED.value}))
+                    self._end_abandoned()
                     return Served.ABANDONED
                 self._seams.pause(POLL_SECONDS)
             return Served.STOPPED
@@ -782,8 +792,21 @@ class Collector:
                 return True
         return False
 
+    def _gone(self) -> bool:
+        """Whether the session's directory was removed under this collector."""
+        return not self._session_dir.exists()
+
+    def _end_abandoned(self) -> None:
+        """Deletes what the uncollected units left, by the entries kept here since the journal may be
+        gone, and records the ending where a session directory is left to hold it."""
+        for unit in self._uncollected.values():
+            _delete_unit_temp(unit.entered)
+        with suppress(FileNotFoundError):
+            atomic_write_text(self._session_dir / journal.COLLECTOR_STATE,
+                              json.dumps({_ENDING_KEY: SessionEnding.ABANDONED.value}))
+
     def _abandoned(self) -> bool:
-        if self._seams.now() >= self._session.stop_at:
+        if self._gone() or self._seams.now() >= self._session.stop_at:
             return True
         if self._first_use is None:
             return False
@@ -815,8 +838,17 @@ def drain(session_dir: Path, deadline: float, seams: Seams = REAL_SEAMS) -> Drai
 
 
 def stop(session_dir: Path, deadline: float, seams: Seams = REAL_SEAMS) -> Drained | Late:
-    """Tells the serving collector to stop, waits for its lock, then sweeps in-process until every
-    unit that ended before the call is collected."""
+    """Ends the session: tells the serving collector to stop, waits for its lock, then sweeps
+    in-process until every unit that ended before the call is collected. Whether or not that was in
+    time, it then deletes the temporary directory of every unit the session entered."""
+    stopped = _stopped(session_dir, deadline, seams)
+    for line in journal.read_lines(session_dir)[0]:
+        if isinstance(line.record, journal.Entered):
+            _delete_unit_temp(line.record)
+    return stopped
+
+
+def _stopped(session_dir: Path, deadline: float, seams: Seams) -> Drained | Late:
     _, offset = journal.read_lines(session_dir)
     (session_dir / journal.COLLECTOR_STOP).touch()
     while True:
@@ -860,9 +892,15 @@ def _drained_to(session_dir: Path) -> int:
 
 
 def _clear(directory: Path, entered: journal.Entered) -> None:
-    """Deletes a collected unit's trace and its own temporary directory, which the client named
-    with UNIT_TEMP_PREFIX; the collected document and the output copies stay."""
+    """Deletes a collected unit's trace and its own temporary directory; the collected document and
+    the output copies stay."""
     (directory / journal.TRACE).unlink(missing_ok=True)
+    _delete_unit_temp(entered)
+
+
+def _delete_unit_temp(entered: journal.Entered) -> None:
+    """Deletes a unit's own temporary directory, when the journalled path is one the client makes:
+    absolute, and named with UNIT_TEMP_PREFIX."""
     temporary = Path(entered.unit_temp)
     if temporary.is_absolute() and temporary.name.startswith(journal.UNIT_TEMP_PREFIX):
         shutil.rmtree(temporary, ignore_errors=True)
