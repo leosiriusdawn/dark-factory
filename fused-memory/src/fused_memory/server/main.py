@@ -70,7 +70,7 @@ from fused_memory.models.scope import (  # noqa: E402  # debt: task 10130
 from fused_memory.recon_state.audit_trail_rotation import (  # noqa: E402  # debt: task 10130
     memory_service_archive,
 )
-from fused_memory.recon_state.consolidation_gate import (  # noqa: E402
+from fused_memory.recon_state.consolidation_gate import (  # noqa: E402  # debt: task 10130
     closure_exists_probe,
 )
 from fused_memory.recon_state.event_buffer import EventBuffer  # noqa: E402  # debt: task 10130
