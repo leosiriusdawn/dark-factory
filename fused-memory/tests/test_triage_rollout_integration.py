@@ -44,7 +44,7 @@ async def assert_safely_stopped(world: World, *findings: str) -> None:
     assert (status['epoch']['phase'], stop['cause'], stop['reason']) == ('stopped', 'policy_stop', 'gates')
     reasons = sorted({finding.partition('.')[0] for finding in findings})
     assert status['beats']['evaluation']['detail']['reasons'] == reasons
-    (alert,) = await world.controller.control.alerts()
+    (alert,) = await world.controller.control.alerts(limit=8)
     assert alert.report_id == stop['report_id']
     assert set(alert.facts['observed']) == set(alert.facts['required']) == set(findings)
 
