@@ -50,7 +50,11 @@ from orchestrator.file_mutex import exclusive
 from orchestrator.time_sources import resolve_wall_time_source
 
 SCHEMA_VERSION: Final = 1
-"""Raise it, and migrate, when a stored record changes in a way this code could not read back."""
+"""Raise it, and migrate, when a stored record changes in a way this code could not read back.
+
+A record embeds parts of ``agent_protocol.py`` and ``agent_execution.py``, so a change there can be one.
+``orchestrator/tests/fixtures/agent_attempts_journal/`` keeps a journal of every version, to notice it.
+"""
 
 _SCHEMA: Final = (
     """CREATE TABLE attempts (

@@ -35,6 +35,7 @@ from orchestrator.agent_attempt_decision import RecoveryStep
 from orchestrator.agent_attempt_state import (
     AttemptRecord,
     AttemptState,
+    EffectOutcome,
     LeaseRefused,
     LeaseRenewed,
     Owner,
@@ -46,13 +47,15 @@ from orchestrator.agent_attempt_state import (
 )
 from orchestrator.agent_execution import AgentAttemptSpec
 from orchestrator.agent_host_health import BenchEscalated, HostFailed, HostRechecked
-from orchestrator.agent_ledger import AgentLedger, LedgerSnapshot, LedgerUnavailable
+from orchestrator.agent_ledger import SCHEMA_VERSION, AgentLedger, LedgerSnapshot, LedgerUnavailable
 from orchestrator.agent_protocol import RequestRef
 
 pytestmark = [pytest.mark.asyncio, pytest.mark.medium]
 
 S = AttemptState
 _FAILED = HostFailed(reason='ssh: connect timed out')
+_WRITTEN_BEFORE = Path(__file__).parent / 'fixtures' / 'agent_attempts_journal'
+"""A journal as each schema version wrote it, every one of them with the same four attempts and one benched host."""
 
 
 @dataclass
@@ -188,6 +191,26 @@ class TestARestart:
         assert (await ledger.decide(PROJECT, TASK, live_claimants=())).step is RecoveryStep.RELEASE
         await ledger.apply(prepared.ref, StartIntended(), by=Owner.WORKFLOW)
         assert (await journal.open().decide(PROJECT, TASK, live_claimants=())).step is RecoveryStep.FENCE
+
+
+class TestADeployment:
+    @pytest.mark.parametrize('version', range(1, SCHEMA_VERSION + 1))
+    async def test_reads_and_continues_a_journal_written_before_it(self, journal: _Journal, version: int) -> None:
+        """When this fails, the change makes journals on disk unreadable: raise ``SCHEMA_VERSION`` and migrate."""
+        journal.path.parent.mkdir(parents=True)
+        with journal.raw() as conn:
+            conn.executescript((_WRITTEN_BEFORE / f'v{version}.sql').read_text())
+        ledger = journal.open()
+        snapshot = await ledger.snapshot()
+        assert snapshot.unreadable == ()
+        assert [(record.identity.task_id, record.state) for record in snapshot.attempts] == [
+            ('running', S.RUNNING), ('held', S.HELD), ('abandoned', S.ABANDONED), ('released', S.RELEASED)]
+        running, held, *_ = snapshot.attempts
+        assert [effect.call.call_id for effect in running.open_effects] == ['call-1']
+        assert [effect.outcome for effect in held.effects] == [EffectOutcome.APPLIED, EffectOutcome.NOT_APPLIED]
+        assert [(host.host, host.is_benched, host.escalation_id) for host in snapshot.hosts] == [('laptop', True, 'esc-1')]
+        assert (await ledger.apply(held.ref, PLAN, by=Owner.RECOVERY)).record.state is S.PUBLISHING
+        assert (await ledger.acquire(attempt_spec(), binding('tower'), slots=1)).state is S.RESERVED
 
 
 class TestAnObsoleteGeneration:
