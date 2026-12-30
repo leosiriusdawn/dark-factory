@@ -505,7 +505,7 @@ class RetryOrdered(AttemptEvent):
     reason: NonBlank
 
     def _facts(self, record: AttemptRecord, at: datetime) -> dict[str, object]:
-        return {'hold': Hold(cause=record.require_hold().cause, since=at), 'unanswered_probes': 0}
+        return {'hold': Hold(cause=record.require_hold().cause, since=at, retry=self), 'unanswered_probes': 0}
 
 
 class Released(AttemptEvent):
@@ -646,6 +646,8 @@ class Hold(ContractRecord):
     since: AwareDatetime
     """When recovery's time for it began."""
     escalation_id: NonBlank | None = None
+    retry: RetryOrdered | None = None
+    """The operator's order that gave recovery this time."""
 
 
 _RESTS_ON: Final[Mapping[AttemptState, tuple[str, ...]]] = MappingProxyType({
