@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import copy
 import json
+from dataclasses import replace
 from datetime import UTC, datetime
 from typing import Any
 
 import pytest
+from _verify_cache_test_units import build, run, rust_unit
 
 from orchestrator.verify_cache.units import documents as docs
 from orchestrator.verify_cache.units import parts
@@ -69,12 +71,27 @@ def _build_answer() -> dict[str, Any]:
     }
 
 
-def _start() -> dict[str, Any]:
+def _start(env: object = (0, 1)) -> dict[str, Any]:
+    """A process start; in a document its environment names variables of the document's parts."""
     return {
-        'env': {'PATH': '/usr/bin', 'DF_VERIFY_ROLE': 'task'},
+        'env': list(env) if isinstance(env, tuple) else env,
         'cpus': 8,
         'affinity': [0, 1, 2, 3],
         'limits': {'nofile': [1024, 4096], 'stack': [None, None]},
+    }
+
+
+def _parts() -> dict[str, Any]:
+    """The parts _recorded_run and _recorded_build name by number."""
+    return {
+        'observations': [
+            {'kind': 'tracked', 'path': 'crates/reify-eval/data/beam.json', 'answer': 'blob:1f 100644'},
+            {'kind': 'absent', 'path': 'target/debug/libfoo.so', 'answer': 'absent'},
+            {'kind': 'tracked', 'path': 'crates/reify-eval/src/lib.rs', 'answer': 'blob:2e 100644'},
+        ],
+        'observation_sets': [[0, 1], [2]],
+        'variables': [['PATH', '/usr/bin'], ['DF_VERIFY_ROLE', 'task']],
+        'launches': [{'start': _start(), 'files': {'.config/nextest.toml': 'sha256:aa'}, 'facts': {'nextest': '0.9.136'}}],
     }
 
 
@@ -85,11 +102,8 @@ def _recorded_run() -> dict[str, Any]:
         'code': ['identity-1'],
         'command': {'argv': ['target/debug/deps/harness_modal-0123', '--exact', 'free_vibration::cantilever'],
                     'cwd': '@DF_CHECKOUT@/crates/reify-eval', 'start': _start()},
-        'launch': {'start': _start(), 'files': {'.config/nextest.toml': 'sha256:aa'}, 'facts': {'nextest': '0.9.136'}},
-        'observations': [
-            {'kind': 'tracked', 'path': 'crates/reify-eval/data/beam.json', 'answer': 'blob:1f 100644'},
-            {'kind': 'absent', 'path': 'target/debug/libfoo.so', 'answer': 'absent'},
-        ],
+        'launch': 0,
+        'observations': 0,
         'outputs': [{'placeholder': '{output:0}', 'content': 'Y291bnRzOiAzCg=='}],
         'cpu_seconds': 0.75,
         'wall_seconds': 1.5,
@@ -104,7 +118,7 @@ def _recorded_build() -> dict[str, Any]:
         'selection': 'sel-1',
         'identity': 'identity-1',
         'tests': ['free_vibration::cantilever', 'free_vibration::plate'],
-        'inputs': [{'kind': 'tracked', 'path': 'crates/reify-eval/src/lib.rs', 'answer': 'blob:2e 100644'}],
+        'inputs': 1,
         'input_env': {'RUSTFLAGS': None},
         'facts': {'rustc': '1.92.0', 'packages': 'workspace'},
         'built_at': '2026-12-25T16:59:00+00:00',
@@ -143,6 +157,7 @@ def _report(**changes: Any) -> dict[str, Any]:
                          ended='passed', cpu_seconds=2.0, tracer_cpu_seconds=0.5, cites=None, cited_cpu_seconds=None,
                          differing=['env'], differed=['HOME']),
         ],
+        'parts': _parts(),
         'recordings': [_recorded_run()],
         'builds': [_recorded_build()],
         'not_recorded': {'live': 2},
@@ -504,9 +519,9 @@ class TestReport:
         _refused(docs.load_report, _report(recordings=[run]), 'cwd')
 
     def test_a_recording_with_an_unknown_observation_kind_is_refused(self):
-        run = _recorded_run()
-        run['observations'][0]['kind'] = 'smell'
-        _refused(docs.load_report, _report(recordings=[run]), 'kind', 'smell')
+        held = _parts()
+        held['observations'][0]['kind'] = 'smell'
+        _refused(docs.load_report, _report(parts=held), 'kind', 'smell')
 
 
 def _units_report(*units: dict[str, Any]) -> docs.SessionReport:
@@ -567,6 +582,7 @@ def _cited_run(recording_id: int, ran_at: str, test: str = 'free_vibration::cant
 def _recordings(**changes: Any) -> dict[str, Any]:
     raw: dict[str, Any] = {
         'schema': docs.RECORDINGS_SCHEMA,
+        'parts': _parts(),
         'runs': [_cited_run(1, '2026-12-25T15:00:00+00:00'), _cited_run(2, '2026-12-25T17:00:00+00:00'),
                  _cited_run(3, '2026-12-25T16:00:00+00:00', 'free_vibration::plate')],
         'builds': [{'build_id': 9, 'evidence_event_id': 71, 'build': _recorded_build()}],
@@ -637,7 +653,7 @@ def _pass(**changes: Any) -> dict[str, Any]:
     program = {'program': _PROGRAM, 'path': '/w/target/debug/deps/harness_modal-0123', 'identity': 'identity-1',
                'tests': ['free_vibration::cantilever'], 'build': _recorded_build()}
     raw: dict[str, Any] = {
-        'schema': docs.PASS_SCHEMA, 'class': 'rust', 'launch': _recorded_run()['launch'],
+        'schema': docs.PASS_SCHEMA, 'class': 'rust', 'parts': _parts(), 'launch': 0,
         'programs': [program, {**program, 'program': 'reify-core::lib@debug', 'identity': None, 'build': None}],
     }
     raw.update(changes)
@@ -661,6 +677,102 @@ class TestThePass:
         _refused(docs.load_pass, _pass(schema='df.verify-pass/0'), 'schema')
 
 
+def _two_recordings() -> docs.SessionRecordings:
+    return docs.SessionRecordings(
+        (docs.CitedRun(docs.Citation(1, 7), run(rust_unit('one'))), docs.CitedRun(docs.Citation(2, 7), run(rust_unit('two')))),
+        (docs.CitedBuild(1, 7, build()), docs.CitedBuild(2, 7, build('reify-core::lib@debug'))),
+    )
+
+
+def _a_report() -> docs.SessionReport:
+    recordings = _two_recordings()
+    return replace(
+        docs.load_report(_text(_report())), recordings=tuple(cited.run for cited in recordings.runs),
+        builds=tuple(cited.build for cited in recordings.builds),
+    )
+
+
+def _a_pass() -> docs.SavedPass:
+    built = (build(), build('reify-core::lib@debug'))
+    return docs.SavedPass(docs.TestUnitClass.RUST, run().launch, tuple(
+        docs.SavedProgram(made.program, f'/w/{index}', made.identity, made.tests, made)
+        for index, made in enumerate(built)
+    ))
+
+
+def _shared(first: object, second: object) -> None:
+    assert first == second and first is second
+
+
+class TestEachRepeatedPartIsWrittenOnce:
+    """Every recording of a session repeats most of what it is made of; a document writes it once."""
+
+    def test_two_recordings_share_their_observations_launch_and_variables(self) -> None:
+        recordings = _two_recordings()
+
+        text = docs.dump_recordings(recordings)
+        loaded = docs.load_recordings(text)
+
+        assert loaded == recordings
+        self._written_once(text, 'blob:1f 100644', 'sha256:aa', '0.9.136', '/usr/bin', 'blob:2e 100644')
+        first, second = (cited.run for cited in loaded.runs)
+        _shared(first.observations, second.observations)
+        _shared(first.launch, second.launch)
+        _shared(*(cited.build.inputs for cited in loaded.builds))
+
+    def test_a_report_shares_them_among_its_recordings_and_builds(self) -> None:
+        report = _a_report()
+
+        text = docs.dump_report(report)
+        loaded = docs.load_report(text)
+
+        assert loaded == report
+        self._written_once(text, 'blob:1f 100644', 'sha256:aa', '0.9.136', '/usr/bin', 'blob:2e 100644')
+        first, second = loaded.recordings
+        _shared(first.observations, second.observations)
+        _shared(first.launch, second.launch)
+        _shared(*(made.inputs for made in loaded.builds))
+
+    def test_a_pass_shares_the_inputs_of_its_programs(self) -> None:
+        saved = _a_pass()
+
+        text = docs.dump_pass(saved)
+        loaded = docs.load_pass(text)
+
+        assert loaded == saved
+        self._written_once(text, 'blob:2e 100644', 'sha256:aa', '0.9.136', '/usr/bin')
+        first, second = (program.build for program in loaded.programs)
+        assert first is not None and second is not None
+        _shared(first.inputs, second.inputs)
+
+    @staticmethod
+    def _written_once(text: str, *values: str) -> None:
+        assert {value: text.count(value) for value in values} == dict.fromkeys(values, 1)
+
+    @pytest.mark.parametrize(('changes', 'named'), [
+        ({'observations': 2}, 'recordings[0].observations'),
+        ({'launch': 1}, 'recordings[0].launch'),
+        ({'launch': '0'}, 'recordings[0].launch'),
+        ({'command': {**_recorded_run()['command'], 'start': _start(env=(0, 9))}}, 'recordings[0].command.start.env'),
+    ], ids=['observations', 'launch', 'launch-no-number', 'variable'])
+    def test_a_number_no_table_holds_is_refused_naming_the_field(self, changes: dict[str, Any], named: str) -> None:
+        _refused(docs.load_report, _report(recordings=[{**_recorded_run(), **changes}]), named)
+
+    def test_a_number_of_a_build_or_a_pass_no_table_holds_is_refused_naming_the_field(self) -> None:
+        built = {**_recorded_build(), 'inputs': 2}
+
+        _refused(docs.load_recordings, _recordings(builds=[{'build_id': 9, 'evidence_event_id': 71, 'build': built}]),
+                 'builds[0].build.inputs')
+        _refused(docs.load_pass, _pass(launch=5), 'pass.launch')
+
+    def test_a_table_entry_of_the_wrong_shape_is_refused_naming_it(self) -> None:
+        held = {**_parts(), 'variables': [['PATH']]}
+
+        _refused(docs.load_report, _report(parts=held), 'report.parts.variables[0]')
+        _refused(docs.load_recordings, _recordings(parts=held), 'recordings.parts.variables[0]')
+        _refused(docs.load_pass, _pass(parts=held), 'pass.parts.variables[0]')
+
+
 class TestTheTreeObservation:
     def test_a_tree_observation_round_trips(self):
         tree = parts.Observation(parts.ObservationKind.TREE, 'crates/app/src', 'tree:ab12')
@@ -670,7 +782,8 @@ class TestTheTreeObservation:
 
 class TestTheCommand:
     def test_a_command_with_its_start_directory_round_trips(self):
-        command = parts.TestUnitCommand.from_wire(_recorded_run()['command'])
+        start = _start(env={'PATH': '/usr/bin', 'DF_VERIFY_ROLE': 'task'})
+        command = parts.TestUnitCommand.from_wire({**_recorded_run()['command'], 'start': start})
 
         assert command.cwd == '@DF_CHECKOUT@/crates/reify-eval'
         assert parts.TestUnitCommand.from_wire(command.to_wire()) == command
