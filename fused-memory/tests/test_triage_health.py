@@ -8,7 +8,7 @@ and the latency deltas are taken over.
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from itertools import count
 from typing import Any
 
@@ -17,7 +17,12 @@ from _triage_audit_fixtures import sha, shadow_verdict, trial_measures
 
 from fused_memory.maintenance.triage_cohort import Arm, FailOpenCounts, OperationalHealth
 from fused_memory.maintenance.triage_health import (
+    MIN_P95_SAMPLES,
     HealthEvidence,
+    LatencyValues,
+    Window,
+    baseline_window,
+    decision_window,
     operational_health,
     overdue_repairs,
 )
@@ -272,3 +277,121 @@ class TestSharesAndBacklog:
         measured = health(Phase.SHADOW, backlog=None)
 
         assert (measured.overdue_repair, measured.sweep_overdue) == (None, None)
+
+
+def sampled(*days: int, overdue: int = 1) -> dict[date, int]:
+    """*overdue* on each day, counted from the arm's own (0), except that day 2 saw one more."""
+    return {(ARMED + n * DAY).date(): overdue + (n == 2) for n in days}
+
+
+class TestBaselineBacklogMaximum:
+    #: Days 1 to 6 are complete by the seventh midnight after the arm.
+    NOW = ARMED + 6 * DAY + timedelta(hours=16)
+
+    def test_it_is_the_largest_day_of_the_baseline(self):
+        assert health(Phase.BASELINE, now=self.NOW, overdue_days=sampled(*range(8))).baseline_overdue_repair_max == 2
+
+    def test_the_partial_days_count_but_are_not_required(self):
+        first, last = sampled(0, overdue=9), sampled(7, overdue=9)
+
+        for partial in (first, last):
+            measured = health(Phase.BASELINE, now=self.NOW, overdue_days={**sampled(*range(1, 7)), **partial})
+            assert measured.baseline_overdue_repair_max == 9
+        assert health(Phase.BASELINE, now=self.NOW, overdue_days=sampled(*range(1, 7))).baseline_overdue_repair_max == 2
+
+    @pytest.mark.parametrize('missed', [1, 3, 6])
+    def test_a_complete_day_nobody_sampled_leaves_it_unknown(self, missed: int):
+        days = sampled(*(n for n in range(8) if n != missed))
+
+        assert health(Phase.BASELINE, now=self.NOW, overdue_days=days).baseline_overdue_repair_max is None
+
+    def test_nothing_sampled_is_unknown_even_before_a_day_is_complete(self):
+        assert health(Phase.BASELINE, now=ARMED + timedelta(hours=1)).baseline_overdue_repair_max is None
+
+    def test_after_the_promotion_it_stays_the_baselines(self):
+        baseline = sampled(*range(9))
+
+        assert health(Phase.SHADOW, overdue_days=baseline).baseline_overdue_repair_max == 2
+        assert health(Phase.SHADOW, overdue_days={**baseline, **sampled(9, overdue=50)}).baseline_overdue_repair_max == 2
+
+
+def ascending(first: int, n: int = MIN_P95_SAMPLES) -> tuple[float, ...]:
+    return tuple(float(first + i) for i in range(n))
+
+
+class TestAddLatency:
+    def test_it_is_the_shadows_p95_over_the_baselines(self):
+        measured = health(Phase.SHADOW, latencies=LatencyValues(adds=ascending(101), baseline_adds=ascending(1)))
+
+        assert measured.add_p95_extra_ms == 100.0
+        assert (measured.add_samples, measured.baseline_add_samples) == (20, 20)
+
+    def test_a_faster_shadow_is_a_negative_extra(self):
+        measured = health(Phase.SHADOW, latencies=LatencyValues(adds=ascending(1), baseline_adds=ascending(11)))
+
+        assert measured.add_p95_extra_ms == -10.0
+
+    @pytest.mark.parametrize('phase', [Phase.BASELINE, Phase.CANARY, Phase.FULL])
+    def test_only_the_shadow_has_one(self, phase: Phase):
+        measured = health(phase, latencies=LatencyValues(adds=ascending(101), baseline_adds=ascending(1)))
+
+        assert measured.add_p95_extra_ms is None
+
+    @pytest.mark.parametrize('short', ['adds', 'baseline_adds'])
+    def test_a_window_with_too_few_samples_has_no_p95(self, short: str):
+        values = {'adds': ascending(101), 'baseline_adds': ascending(1), short: ascending(1, MIN_P95_SAMPLES - 1)}
+
+        assert health(Phase.SHADOW, latencies=LatencyValues(**values)).add_p95_extra_ms is None
+
+
+class TestDecoratedReadLatency:
+    def test_it_is_the_p95_over_every_reply(self):
+        latencies = LatencyValues(plain_reads=ascending(2, 19), noted_reads=(1.0,))
+
+        measured = health(Phase.CANARY, latencies=latencies)
+
+        assert measured.decorated_read_extra_p95_ms == 19.0
+        assert (measured.decorated_reads, measured.noted_reads) == (20, 1)
+
+    def test_many_plain_lookups_cannot_hide_slow_noted_ones(self):
+        fast, slow = (1.0,) * 5000, ascending(200)
+
+        assert health(
+            Phase.CANARY, latencies=LatencyValues(plain_reads=fast, noted_reads=slow),
+        ).decorated_read_extra_p95_ms == 218.0
+        assert health(
+            Phase.CANARY, latencies=LatencyValues(plain_reads=fast, noted_reads=slow[1:]),
+        ).decorated_read_extra_p95_ms == 1.0
+
+    def test_too_few_replies_measure_nothing(self):
+        measured = health(Phase.CANARY, latencies=LatencyValues(plain_reads=ascending(1, 19)))
+
+        assert measured.decorated_read_extra_p95_ms is None
+        assert measured.as_record()['decorated_reads'] == 19
+
+
+class TestWindows:
+    def test_the_baseline_window_ends_where_the_shadow_begins(self):
+        now = BEGAN[Phase.CANARY] + DAY
+
+        assert baseline_window(history(Phase.CANARY), now) == Window(ARMED, BEGAN[Phase.SHADOW])
+
+    def test_an_unfinished_baseline_runs_to_now_included(self):
+        now = ARMED + DAY
+
+        assert baseline_window(history(Phase.BASELINE), now) == Window(ARMED, now + timedelta.resolution)
+
+    @pytest.mark.parametrize('phase', [Phase.BASELINE, Phase.SHADOW, Phase.CANARY])
+    def test_a_phase_is_judged_from_its_start(self, phase: Phase):
+        now = BEGAN[phase] + 3 * DAY
+
+        found = decision_window(phase, history(phase), now, health_window=DAY)
+
+        assert found == Window(BEGAN[phase], now + timedelta.resolution)
+
+    def test_full_is_judged_on_its_trailing_window(self):
+        now = BEGAN[Phase.FULL] + 3 * DAY
+
+        found = decision_window(Phase.FULL, history(Phase.FULL), now, health_window=DAY)
+
+        assert found == Window(now - DAY, now + timedelta.resolution)
