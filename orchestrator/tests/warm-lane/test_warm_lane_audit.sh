@@ -548,6 +548,17 @@ assert "H6: json carries 2 lane objects with the full expected key set" \
 assert "H7: json headroom object has resident=2" \
     _py_json_check "$OUT" "$H_PY_HEADROOM"
 
+# H8 has no reify counterpart. The lane's name is one of several values the JSON
+# takes from outside the script, and all of them go through one escaper.
+H8_MOUNT="$(mktemp -d /tmp/test-warm-lane-audit-h8-XXXXXX)"
+_TMPDIRS+=("$H8_MOUNT")
+make_lane "$H8_MOUNT/"$'_lane-\x01h8'
+run_helper --mount "$H8_MOUNT" --format json
+assert "H8: a control character in a lane's name leaves the JSON parseable" \
+    _py_json_check "$OUT" -c '
+import json, sys
+assert [lane["lane"] for lane in json.load(sys.stdin)["lanes"]] == ["_lane- h8"]'
+
 # ──────────────────────────────────────────────────────────────────────────────
 # Block I — B1 headline boundary (4-lane pool) + A3 exit-0 degradation
 # ──────────────────────────────────────────────────────────────────────────────

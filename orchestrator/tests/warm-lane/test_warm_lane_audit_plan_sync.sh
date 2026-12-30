@@ -384,8 +384,8 @@ assert "R19b: the STRANDED warning tells the operator NOT to auto-repair the ref
     _warns _lane-c-stranded "Do not auto-repair the ref"
 assert "R19b2: the STRANDED warning points at the HEADROOM counter (A3/A5 shape)" \
     _warns _lane-c-stranded "See HEADROOM plan_stranded."
-assert "R19b3: the STRANDED warning does not claim the work is lost: a conflict-resolved rebase reads the same" \
-    _warns _lane-c-stranded "a rebase resolved a conflict"
+assert "R19b3: the STRANDED warning does not claim the work is lost: a conflict-resolved rebase and an unfinished one read the same" \
+    _warns _lane-c-stranded "or a rebase resolved a conflict in it and changed its diff, or a rebase is still in progress and HEAD is detached from the branch."
 assert "R19c: a REWRITTEN lane emits NO per-lane warning (counter-only — it is the expected steady state)" \
     _warns_nothing_about _lane-c-rewritten
 assert "R19d: an OK lane and a lane with no plan emit no plan warning either" \

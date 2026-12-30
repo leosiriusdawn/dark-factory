@@ -45,6 +45,13 @@ s_push() {
     git -C "$1" stash push -q ${2:+-m "$2"}
 }
 
+# s_store REPO SUBJECT — stores a new stash of REPO under exactly SUBJECT. It
+# dirties README first: git drops a store of the commit already on top.
+s_store() {
+    printf 'wip\n' >> "$1/README.md"
+    git -C "$1" stash store -m "$2" "$(git -C "$1" stash create)"
+}
+
 # _stash_total N — the STASH summary line reads a MEASURED total of N, and
 # HEADROOM agrees.
 _stash_total() { _stash_reads "$1" 0; }
@@ -174,23 +181,26 @@ assert "S10: a stderr note names stash_unknown, the cause and the queried repo" 
 assert "S10: the audit did not repair or rewrite refs/stash (A1 read-only)" \
     test "$(cat "$S_BROKEN/.git/refs/stash")" = "$S_BROKEN_REF_BEFORE"
 
-# S11 — the two subjects `stash push -m` never writes: a bare push's, and one
-# `stash store` was given, which here also holds a control character JSON forbids.
+# S11 — the subjects `stash push -m` never writes: a bare push's, and two that
+# `stash store` was given. Each of those holds a control character JSON forbids,
+# one in the message and one in the branch, where no ref name could hold it.
 S_SHAPES="$_POOLS/shapes"
 make_lane "$S_SHAPES" task/9200
 S_SHAPES_BASE="$(git -C "$S_SHAPES" rev-parse --short HEAD)"
-printf 'wip\n' >> "$S_SHAPES/README.md"
-git -C "$S_SHAPES" stash store -m $'stored\x01by hand' "$(git -C "$S_SHAPES" stash create)"
+s_store "$S_SHAPES" $'stored\x01by hand'
+s_store "$S_SHAPES" $'On a\x01b: hello'
 s_push "$S_SHAPES"
 REIFY_WARM_LANE_AUDIT_STASH_REPO="$S_SHAPES" run_helper --mount "$S_MOUNT"
 assert "S11: a bare push's WIP subject yields its branch" \
     _stash_entry "ref=stash@{0} branch=task/9200 message=$S_SHAPES_BASE initial"
 assert "S11: a subject naming no branch reports branch=- and the whole subject" \
-    _stash_entry "ref=stash@{1} branch=- message=stored by hand"
+    _stash_entry "ref=stash@{2} branch=- message=stored by hand"
+assert "S11: a control character in the branch half is flattened too" \
+    _stash_entry "ref=stash@{1} branch=a b message=hello"
 REIFY_WARM_LANE_AUDIT_STASH_REPO="$S_SHAPES" run_helper --mount "$S_MOUNT" --format json
-assert "S11: a control character in a message leaves the JSON parseable" \
+assert "S11: a control character in either half leaves the JSON parseable" \
     _py_json_check "$OUT" -c '
 import json, sys
-assert len(json.load(sys.stdin)["stash_stack"]) == 2'
+assert len(json.load(sys.stdin)["stash_stack"]) == 3'
 
 test_summary
