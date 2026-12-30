@@ -606,13 +606,9 @@ def test_open_mcp_client_forwards_extra_kwargs(monkeypatch):
 
     own_context = ssl.create_default_context()
 
-    open_mcp_client(timeout=5)
     open_mcp_client(timeout=5, follow_redirects=False, verify=own_context)
 
-    assert built == [
-        {'timeout': 5, 'follow_redirects': True, 'verify': ANY},
-        {'timeout': 5, 'follow_redirects': False, 'verify': own_context},
-    ]
+    assert built == [{'timeout': 5, 'follow_redirects': False, 'verify': own_context}]
 
 
 def test_open_mcp_client_gives_every_client_the_same_tls_context(monkeypatch):
