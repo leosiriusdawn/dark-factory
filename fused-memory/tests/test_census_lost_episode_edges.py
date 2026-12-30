@@ -7,10 +7,15 @@ pass delete by mistake (before the fix in task 15596)?
 
 from __future__ import annotations
 
+import sqlite3
+import uuid
 from pathlib import Path
+from typing import Any
 
 import pytest
 from _fm_helpers import load_script_module
+
+from fused_memory.services.write_journal import WriteJournal
 
 SCRIPT_PATH = Path(__file__).parent.parent / 'scripts' / 'census_lost_episode_edges.py'
 
@@ -21,6 +26,7 @@ GraphSnapshot = _mod.GraphSnapshot
 MissingEdge = _mod.MissingEdge
 GraphTally = _mod.GraphTally
 classify_missing_edges = _mod.classify_missing_edges
+requested_deletions = _mod.requested_deletions
 tally_graph = _mod.tally_graph
 
 GRAPH = 'dark_factory'
@@ -141,3 +147,41 @@ class TestTallyGraph:
     def test_without_an_older_copy_what_it_holds_is_unknown(self):
         snapshot = _snapshot(_episode('a', 1, 'e1', 'e1'))
         assert tally_graph(snapshot, _classify(snapshot), held_by_older=None).lost_held_by_older is None
+
+
+async def _write_journal(data_dir: Path, *ops: dict[str, Any]) -> Path:
+    """A real journal file holding *ops*, each the arguments of one ``log_write_op``."""
+    journal = WriteJournal(data_dir)
+    await journal.initialize()
+    try:
+        for op in ops:
+            await journal.log_write_op(write_op_id=str(uuid.uuid4()), **op)
+    finally:
+        await journal.close()
+    (path,) = data_dir.glob('*.db')
+    return path
+
+
+def _delete_memory(memory_id: str, *, store: str, success: bool = True) -> dict[str, Any]:
+    return {'operation': 'delete_memory', 'params': {'memory_id': memory_id, 'store': store}, 'success': success}
+
+
+class TestRequestedDeletions:
+    @pytest.mark.asyncio
+    async def test_it_returns_the_edges_callers_deleted(self, tmp_path):
+        path = await _write_journal(
+            tmp_path / 'journal',
+            _delete_memory('edge-1', store='graphiti'),
+            _delete_memory('vector-1', store='mem0'),
+            _delete_memory('edge-failed', store='graphiti', success=False),
+            {'operation': 'remove_edges', 'params': {'uuids': ['edge-2', 'edge-3'], 'reason': 'stale'}},
+            {'operation': 'remove_edges', 'params': {'uuids': ['edge-kept'], 'reason': 'stale'}, 'success': False},
+            {'operation': 'add_memory', 'params': {'memory_id': 'edge-added', 'store': 'graphiti'}},
+        )
+        assert requested_deletions(path) == frozenset({'edge-1', 'edge-2', 'edge-3'})
+
+    def test_a_missing_journal_raises_and_is_not_created(self, tmp_path):
+        path = tmp_path / 'write_journal.db'
+        with pytest.raises(sqlite3.OperationalError):
+            requested_deletions(path)
+        assert not path.exists()
