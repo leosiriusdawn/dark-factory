@@ -449,7 +449,12 @@ max_turns:
   reviewer: 90
   merger: 50
   steward: 100
-  deep_reviewer: 100
+  # 100 -> 180 (2026-12-29, task 15585). Since 2026-11-01 the cap ended 6 of reify's 15 runs and
+  # 13 of dark-factory's 38, at $5.87-$9.11 of the $15 budget. Of the 19 sessions with a transcript
+  # (2026-12-17 to 12-29), 12 were cut at 100 and the 7 that finished used 50-100 turns, three of
+  # them exactly 100. At its late per-turn cost an Opus 5.5 run reaches $15 at about turn 165-231, so
+  # 180 puts both ceilings at a similar height. Demand above 100 is censored by the old cap.
+  deep_reviewer: 180
   judge: 15
   # task λ (2797) / PRD adaptive-model-routing Open-Q 4: 30→50. simple_task's
   # 28.6% turn-cap saturation was the worst of any role; δ/2534's per-role
