@@ -4038,12 +4038,17 @@ def test_an_unset_sweep_ceiling_is_derived_from_the_unit_count_and_the_lease(
     at sweep start from the units this sweep restarts, how many it restarts at
     once and the orchestrator-fleet lease max-age, and printed once, so a fleet
     that grows a unit gets a lower ceiling instead of a sweep that outlasts its
-    lease."""
+    lease.
+
+    The clock is unreadable on purpose: the sweep prints the ceiling, then ends
+    at its first clock read, so the case costs no restarts."""
+    clock_path = tmp_path / "no-monotonic-clock"
     fleet = [synthetic_unit(f"fleet-{i}") for i in range(running)]
     bin_dir, state_path, fleet_dir, trace_path, env = _idle_fleet_sweep(
         tmp_path, fleet,
         {
             "ORCH_FLEET_LEASE_MAX_AGE_SECS": str(lease_max_age),
+            "ORCH_RESTART_MONOTONIC_CLOCK": str(clock_path),
             **({"ORCH_RESTART_CONCURRENCY": str(cap)} if cap else {}),
         },
     )
@@ -4054,7 +4059,9 @@ def test_an_unset_sweep_ceiling_is_derived_from_the_unit_count_and_the_lease(
     )
 
     context = f"stdout={result.stdout!r} stderr={result.stderr!r}"
-    assert result.returncode == 0, context
+    assert result.returncode != 0, context
+    _assert_the_script_named_the_clock(result.stderr, clock_path, context)
+    assert _restart_calls(state_path) == [], context
     assert _derived_ceilings(result.stdout) == [
         {
             "ceiling": str(ceiling), "units": str(units), "cap": str(cap or 2),
