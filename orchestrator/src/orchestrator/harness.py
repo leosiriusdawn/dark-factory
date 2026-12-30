@@ -3809,8 +3809,9 @@ class Harness:
                     'already populated. Tagging tasks with source PRD: %s',
                     prd_path,
                 )
-                _pre_statuses, _ = await self.scheduler.get_statuses()
-                pre_ids = set(_pre_statuses.keys())
+                pre_ids = set(await self._advisory_statuses(
+                    'PRD tagging runs without a snapshot of the pre-existing task ids',
+                ))
                 # 2a. Tag any tasks that don't yet carry a PRD with this one.
                 await self._tag_prd_metadata(prd_path, pre_ids)
 
@@ -3856,8 +3857,7 @@ class Harness:
             journal.clear()
             startup_completed_at = self._stamp_startup_completed()
 
-            statuses, _ = await self.scheduler.get_statuses()
-            self.report.total_tasks = sum(1 for s in statuses.values() if s == TaskStatus.PENDING)
+            self.report.total_tasks = await self._pending_task_count()
             logger.info(f'Task tree populated: {self.report.total_tasks} pending tasks')
 
             if dry_run:
@@ -3985,10 +3985,7 @@ class Harness:
                             self.report = HarnessReport(
                                 started_at=datetime.now(UTC).isoformat()
                             )
-                            statuses, _ = await self.scheduler.get_statuses()
-                            self.report.total_tasks = sum(
-                                1 for s in statuses.values() if s == TaskStatus.PENDING
-                            )
+                            self.report.total_tasks = await self._pending_task_count()
                         elif now - self._last_idle_poll_log >= _IDLE_POLL_LOG_SECS:
                             logger.info(
                                 'Idle — polling for new tasks every %.0fs '
@@ -4178,6 +4175,19 @@ class Harness:
                 'Stragglers did not die within %.0fs: %s',
                 self._SHUTDOWN_STRAGGLER_DRAIN_SECS, sorted(t.get_name() for t in still),
             )
+
+    async def _advisory_statuses(self, consequence: str) -> dict[str, str]:
+        """Every task's status, or ``{}`` after a WARNING naming *consequence* when the read fails."""
+        statuses, err = await self.scheduler.get_statuses()
+        if err is not None:
+            logger.warning(
+                'Task status read failed, so %s: %s: %s', consequence, type(err).__name__, err,
+            )
+        return statuses
+
+    async def _pending_task_count(self) -> int:
+        statuses = await self._advisory_statuses('the run report counts 0 pending tasks')
+        return sum(1 for status in statuses.values() if status == TaskStatus.PENDING)
 
     async def _tag_prd_metadata(self, prd_path: Path, pre_parse_ids: set[str]) -> None:
         """Tag tasks with the PRD they were created from."""
@@ -18547,10 +18557,10 @@ class Harness:
             return
 
         def _log_if_raised(f) -> None:
-            try:
-                exc = f.exception()
-            except Exception:
+            if f.cancelled():
+                logger.warning('%s: scheduled coro was cancelled before it finished', label)
                 return
+            exc = f.exception()
             if exc is not None:
                 logger.warning('%s: scheduled coro raised: %r', label, exc)
 

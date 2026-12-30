@@ -1,8 +1,14 @@
 """Baseline allowlist for the silent-fallthrough-on-error lint gate.
 
-Each entry in ALLOWLIST_ENTRIES documents a pre-existing violation that the
-gate tolerates.  The gate FAILS on any violation NOT in this list (ratchet
-semantics): adding new violations is not allowed; only removing them is.
+The list is empty: every site the gate found has been fixed.  The gate FAILS on
+any violation NOT in this list, so a new site is fixed (log the error at
+WARNING or above, or re-raise it), not listed here.
+
+An entry that must be added anyway tolerates one violation, and it also needs an
+INV-12 declaration in tests/repo_guards/test_repo_guards_governed_lists.py.
+This list's declaration was removed with its last entry.  Until a new one takes
+its place, test_the_undeclared_silent_fallthrough_allowlist_is_empty there fails
+on any entry.
 
 Ratchet contract
 ----------------
@@ -27,20 +33,10 @@ causes a mismatch — forcing the entry to be re-blessed with the new hash.
 Multiset ratchet
 ----------------
 The gate uses ``collections.Counter`` subtraction, not set membership.
-Duplicate keys (two byte-identical sites in the same function — e.g. the two
-``statuses, _ = await self.scheduler.get_statuses()`` calls in Harness.run)
-are legitimate: each copy in the tree must be matched by a copy here.
+Duplicate keys (two byte-identical sites in the same function) are legitimate:
+each copy in the tree must be matched by a copy here.
 A full-tuple duplicate ``(relpath, qualname, content_hash, reason)`` is still
 a copy-paste bug and is caught by the integrity test.
-
-Follow-up recommendation
-------------------------
-Task σ (this gate) seeds the baseline with the ~15 residuals present on the
-migrated tree.  A follow-up task should:
-1. Widen signature (b) to the *full* spec (add False/0/'' exclusion removal;
-   add narrow typed-handler coverage) and burn the baseline down to zero.
-2. After each violation is fixed, delete the corresponding ALLOWLIST_ENTRIES
-   row so the integrity test confirms the shrinkage.
 
 Entry schema
 ------------
@@ -60,80 +56,7 @@ from __future__ import annotations
 # ---------------------------------------------------------------------------
 # Format: (relpath, qualname, content_hash, reason)
 
-ALLOWLIST_ENTRIES: list[tuple[str, str, str, str]] = [
-    # --- Signature (a): discarded get_statuses error slot ---
-    # These three sites in Harness.run use get_statuses() for advisory
-    # reporting/counting only; the next or surrounding call binds err properly.
-    # Fixing them is PRD-out-of-scope (48-site migration is complete).
-    (
-        "orchestrator/src/orchestrator/harness.py",
-        "Harness.run",
-        "fd62af5dda0b",
-        "pre-existing best-effort get_statuses: PRD-tag pre-scan only; "
-        "next get_statuses at :990 binds err; out of 48-site scope",
-    ),
-    (
-        "orchestrator/src/orchestrator/harness.py",
-        "Harness.run",
-        "03a74c7dc80d",
-        "pre-existing best-effort get_statuses: advisory report.total_tasks "
-        "counter only; non-fatal on error; out of 48-site scope",
-    ),
-    (
-        "orchestrator/src/orchestrator/harness.py",
-        "Harness.run",
-        "03a74c7dc80d",
-        "pre-existing best-effort get_statuses: advisory cycle-reset "
-        "total_tasks counter; non-fatal on error; out of 48-site scope",
-    ),
-
-    # --- Signature (b): silent broad-except returning empty literal ---
-    # Each is a pre-existing benign handler outside the 48-site remediation
-    # scope.  Fixing them requires editing files in multiple packages — a
-    # cross-package scope violation for this task (scope: shared/tests/ only).
-    (
-        "dashboard/src/dashboard/data/metrics.py",
-        "get_memory_24h_ago",
-        "0dd11661f9ee",
-        "debug-logged fail-safe: 24h-ago DB query failure returns empty metrics "
-        "dict (dashboard display only, not on critical path)",
-    ),
-    (
-        "orchestrator/src/orchestrator/b3_gate.py",
-        "_read_latest_proposal",
-        "92b98f5b67f9",
-        "pre-existing optional DB accessor: any exception returns None; "
-        "callers handle None as 'no proposal'; narrow fix deferred to follow-up",
-    ),
-    (
-        "orchestrator/src/orchestrator/dry_run_unblock.py",
-        "_capture_worktree_shas._rev_parse",
-        "92b98f5b67f9",
-        "pre-existing git subprocess inner helper: subprocess error returns "
-        "None; callers treat None as missing SHA (non-fatal)",
-    ),
-    (
-        "orchestrator/src/orchestrator/harness.py",
-        "Harness._schedule_coro_threadsafe._log_if_raised",
-        "87f35df5cdcf",
-        "deliberate: future.exception() may itself raise CancelledError; "
-        "bare return avoids infinite escalation loop inside done-callback",
-    ),
-    (
-        "orchestrator/src/orchestrator/merge_lane/main_health_probe.py",
-        "classify_main_health_red",
-        "92b98f5b67f9",
-        "pre-existing optional probe helper: exception during health check "
-        "returns None (no proposal); callers handle None gracefully",
-    ),
-    (
-        "shared/src/shared/transcript.py",
-        "transcript_path",
-        "a8d1e062d1a7",
-        "debug-logged fail-safe: glob error returns None; caller treats None "
-        "as missing transcript (non-fatal optional lookup)",
-    ),
-]
+ALLOWLIST_ENTRIES: list[tuple[str, str, str, str]] = []
 
 # ---------------------------------------------------------------------------
 # Derived lookup list (used by the gate test for multiset matching)
@@ -141,9 +64,9 @@ ALLOWLIST_ENTRIES: list[tuple[str, str, str, str]] = [
 
 #: List of ``(relpath, qualname, content_hash)`` triples present in the baseline.
 #: Used by test_silent_fallthrough_gate.py via reconcile_against_allowlist().
-#: Duplicates are intentional — two same-key entries (e.g. the two identical
-#: get_statuses() call sites in Harness.run) each need a separate copy here
-#: so the Counter-based ratchet counts them correctly.
+#: Duplicates are intentional — two byte-identical sites in one function share a
+#: key, and each needs its own copy here so the Counter-based ratchet counts
+#: them correctly.
 ALLOWLIST_KEYS: list[tuple[str, str, str]] = [
     (relpath, qualname, content_hash)
     for relpath, qualname, content_hash, _reason in ALLOWLIST_ENTRIES

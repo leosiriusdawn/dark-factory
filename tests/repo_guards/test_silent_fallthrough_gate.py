@@ -883,7 +883,9 @@ class TestWholeTreeGate:
             raise AssertionError(
                 "Silent-fallthrough violations found outside the baseline allowlist.\n"
                 "Fix the violation (preferred) or add a documented entry to\n"
-                "tests/repo_guards/silent_fallthrough_allowlist.py (non-silent, with reason).\n"
+                "tests/repo_guards/silent_fallthrough_allowlist.py (non-silent, with reason),\n"
+                "and declare that list under INV-12 in\n"
+                "tests/repo_guards/test_repo_guards_governed_lists.py.\n"
                 f"\nOffending sites ({len(unblessed)}):\n{offender_list}"
             )
 
@@ -992,8 +994,8 @@ class TestAllowlistIntegrity:
     def test_no_duplicate_entries(self):
         """No two allowlist entries should be identical full 4-tuples.
 
-        Same-key entries (same relpath+qualname+content_hash) are legitimate —
-        the harness.py pair has two identical-key sites with distinct reasons.
+        Same-key entries (same relpath+qualname+content_hash) are legitimate:
+        two byte-identical sites in one function, each with its own reason.
         A full-tuple duplicate (all four fields identical) is a copy-paste bug.
         """
         seen: set[tuple[str, str, str, str]] = set()

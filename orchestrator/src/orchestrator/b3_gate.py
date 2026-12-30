@@ -579,16 +579,10 @@ def check_proposal(
 # sqlite_task_backend._warned_malformed_task_ids / safe_io._warned_corrupt_paths.
 # A restart re-enables the warning.
 #
-# Scope note (task 2509 review amendment): the sibling _read_latest_proposal
-# has the identical "except Exception: return None" fail-open shape, but is
-# deliberately NOT covered by this dedup set / WARNING — see the comment in
-# its except clause. Only _read_task_description (this file's newly-added
-# reader, with no pre-existing allowlist entry) is instrumented here.
-#
-# NOTE: the WARNING call itself is kept INLINE in _read_task_description's
+# NOTE: each reader's WARNING call is kept INLINE in its own
 # ``except Exception`` block below (not wrapped in a shared logging helper)
 # so it stays visible to the repo's silent-fallthrough AST-scan gate
-# (shared/tests/test_silent_fallthrough_gate.py, PRD
+# (tests/repo_guards/test_silent_fallthrough_gate.py, PRD
 # plans/silent-fallthrough-dedup-prd.md) — that gate only recognizes a
 # directly-called ``logger.warning(...)`` (or sibling WARN+ method) inside
 # the handler's own scope, not one reached indirectly through a helper
@@ -632,11 +626,8 @@ def _read_latest_proposal(
     Returns None on any error (missing db, missing row, empty proposals list).
     Opens through _open_tasks_db
     (shared/src/shared/tasks_db_readonly.py::connect_ro) — no fused_memory
-    dependency. Unlike the sibling
-    _read_task_description below, a genuine read failure here (as opposed to
-    the benign "no data yet" branches) does NOT emit a WARNING — see the
-    comment in the except clause for why (task 2509 review amendment, scope
-    discipline).
+    dependency. A genuine read failure (as opposed to the benign "no data
+    yet" branches) emits a WARNING.
 
     *conn*: reuse an already-open read-only connection instead of opening a
     fresh one (task 2509 review amendment) — lets ``run_check`` share a
@@ -667,17 +658,13 @@ def _read_latest_proposal(
         if not proposals:
             return None
         return proposals[-1]
-    except Exception:
-        # NOT instrumented with the _read_task_description WARNING below —
-        # deliberately, not an oversight (task 2509 review amendment, scope
-        # discipline). This exact site is already covered by a pre-existing,
-        # reasoned entry in shared/tests/silent_fallthrough_allowlist.py
-        # ("pre-existing optional DB accessor ... narrow fix deferred to
-        # follow-up"). Adding a WARNING here would change this handler's AST
-        # shape and make that allowlist entry stale, requiring an edit to
-        # shared/tests/silent_fallthrough_allowlist.py — a file outside this
-        # task's locked module scope. Left as a follow-up (see the escalation
-        # filed alongside this amendment).
+    except Exception as exc:
+        logger.warning(
+            'b3_gate._read_latest_proposal: read failed for task_id=%s '
+            'tag=%s project_root=%s — fail-open to None (caller treats as '
+            'no proposal): %s: %s',
+            task_id, tag, project_root, type(exc).__name__, exc,
+        )
         return None
 
 
