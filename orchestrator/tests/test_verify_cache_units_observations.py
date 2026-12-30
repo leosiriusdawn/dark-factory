@@ -682,6 +682,13 @@ class TestPaths:
         assert observed.reasons == {R.UNRESOLVED_PATH}
         assert observed.observations == ()
 
+    def test_a_directory_missing_from_a_root_directory_changed_since_the_start_is_no_exception(
+        self, scene: _Scene,
+    ) -> None:
+        observed = _observe(scene, _trace(_absent('/df-missing/../x')), started_ns=os.stat('/').st_ctime_ns)
+
+        assert observed.reasons == {R.UNRESOLVED_PATH}
+
     def test_a_second_root_maps_to_the_same_relative_path_as_the_root(self, scene: _Scene, tmp_path: Path) -> None:
         canon = tmp_path / 'canon'
         canon.symlink_to(scene.root)

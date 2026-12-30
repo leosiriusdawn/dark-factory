@@ -32,6 +32,7 @@ import stat
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from enum import Enum, StrEnum, auto
+from itertools import accumulate
 from pathlib import Path, PurePosixPath
 from typing import Any, BinaryIO, Final, Generic, Protocol, TypeAlias, TypeVar
 
@@ -761,7 +762,8 @@ class Moment:
 
     def place(self, given: str, resolved: str | None, unit: UnitContext) -> _Placed | None:
         """*given* placed, resolved by the kernel's own path for it, or else over directories that
-        were real when *unit* started; None when neither is certain."""
+        were real when *unit* started, as far as the first that was not there; None when neither is
+        certain. Only the resolved path stops there: *given* is what is stored and asked again."""
         certain = resolved if resolved is not None else _certain_path(given, unit.started_ns)
         if certain is None:
             return None
@@ -935,29 +937,30 @@ class _Observing:
 
 
 def _certain_path(given: str, started_ns: int) -> str | None:
-    """*given* without '.' and '..', when that is certain: before each '..', every directory on
-    the way is a real directory, not a symlink, unchanged since the unit started. None otherwise."""
-    kept: list[str] = []
-    for name in given.split('/'):
-        if name in ('', '.'):
-            continue
-        if name != '..':
-            kept.append(name)
-            continue
-        on_the_way = ('/' + '/'.join(kept[:depth]) for depth in range(1, len(kept) + 1))
-        if not all(_unchanged_directory(directory, started_ns) for directory in on_the_way):
+    """*given* without '.' and '..', when that is certain: every directory the kernel passed up to the
+    last '..', '/' among them, is a real directory, not a symlink, unchanged since the unit started.
+    The first of them that is not there was not there then either, so the kernel's walk ended at it,
+    and its path is the answer. None otherwise."""
+    names = [name for name in given.split('/') if name not in ('', '.')]
+    if '..' not in names:
+        return '/' + '/'.join(names)
+    beyond_last_up = len(names) - names[::-1].index('..')
+    passed = tuple(accumulate(names[:beyond_last_up], _stepped, initial='/'))
+    for directory in passed:
+        try:
+            found = os.lstat(directory)
+        except FileNotFoundError:
+            return directory
+        except OSError:
             return None
-        if kept:
-            kept.pop()
-    return '/' + '/'.join(kept)
+        if not stat.S_ISDIR(found.st_mode) or _change_time(directory, found) >= started_ns:
+            return None
+    return posixpath.join(passed[-1], *names[beyond_last_up:])
 
 
-def _unchanged_directory(path: str, started_ns: int) -> bool:
-    try:
-        found = os.lstat(path)
-    except OSError:
-        return False
-    return stat.S_ISDIR(found.st_mode) and _change_time(path, found) < started_ns
+def _stepped(directory: str, name: str) -> str:
+    """The path one *name* on from the real *directory*."""
+    return posixpath.dirname(directory) if name == '..' else posixpath.join(directory, name)
 
 
 def _proc_pid(path: PurePosixPath) -> int | None:
