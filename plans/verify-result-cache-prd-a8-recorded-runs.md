@@ -190,9 +190,10 @@ wrong behind a symbolic link, and it misses changes made through an open descrip
 `fchmod` and `ftruncate`, and a `utimensat` that names no path is not parsed. Leaf B adds a start outside pytest,
 the parsing of writes, those three, and the path as the program gave it; a path it cannot resolve for certain
 makes the unit unrecordable. A `..` behind a directory that does not exist is certain, as the absence it is, when
-nothing above that directory changed since the unit started. `df_access_classes.py::classify` stays the one table
-of what kind of path an access touched. The table below says what is stored for each kind, and is where A8 differs
-from A7: A7 ignores host libraries, A8 hashes them.
+nothing above that directory changed since the unit started. In `/proc` and `/sys` change times say nothing (below),
+so there it is certain only when the test asked for that directory's own `..` and got no such file.
+`df_access_classes.py::classify` stays the one table of what kind of path an access touched. The table below says
+what is stored for each kind, and is where A8 differs from A7: A7 ignores host libraries, A8 hashes them.
 
 | Observed | Stored as |
 |---|---|

@@ -739,7 +739,7 @@ class Moment:
         if known is not None:
             plain, result = known
             return _Unstored.NOTHING if unit.owns(plain) else result
-        placed = self.place(access.given, access.resolved, unit)
+        placed = self.place(access.given, access.resolved, unit, found=access.found)
         if placed is None:
             return _Unstored.UNRESOLVED
         if unit.owns(placed.plain):
@@ -760,11 +760,12 @@ class Moment:
             return _Wanted(ObservationKind.PROGRAM, placed.stored, placed.asked)
         return _Wanted(self._access_kind(access, row, placed.asked), placed.stored, placed.asked)
 
-    def place(self, given: str, resolved: str | None, unit: UnitContext) -> _Placed | None:
-        """*given* placed, resolved by the kernel's own path for it, or else over directories that
-        were real when *unit* started, as far as the first that was not there; None when neither is
-        certain. Only the resolved path stops there: *given* is what is stored and asked again."""
-        certain = resolved if resolved is not None else _certain_path(given, unit.started_ns)
+    def place(self, given: str, resolved: str | None, unit: UnitContext, *, found: bool) -> _Placed | None:
+        """*given*, which *unit* found or did not, placed: resolved by the kernel's own path for it, or
+        else over directories that were real when *unit* started, as far as the first that was not
+        there then; None when neither is certain. Only the resolved path stops there: *given* is what
+        is stored and asked again."""
+        certain = resolved if resolved is not None else _certain_path(given, unit.started_ns, found=found)
         if certain is None:
             return None
         return _Placed(
@@ -907,9 +908,10 @@ class _Observing:
         )
 
     def _placed(self, given: str, resolved: str | None) -> _Placed | None:
-        """Where *given*, a socket's or a write's path, lies; None, with what that means for the
-        unit noted, when it is not certain, set aside, or in the unit's own temporary directory."""
-        placed = self._moment.place(given, resolved, self._unit)
+        """Where *given*, the path of a socket the unit found or of a write it made, lies; None, with
+        what that means for the unit noted, when it is not certain, set aside, or in the unit's own
+        temporary directory."""
+        placed = self._moment.place(given, resolved, self._unit, found=True)
         if placed is None:
             self._apply(_Unstored.UNRESOLVED)
             return None
@@ -936,26 +938,34 @@ class _Observing:
                 pass
 
 
-def _certain_path(given: str, started_ns: int) -> str | None:
-    """*given* without '.' and '..', when that is certain: every directory the kernel passed up to the
-    last '..', '/' among them, is a real directory, not a symlink, unchanged since the unit started.
-    The first of them that is not there was not there then either, so the kernel's walk ended at it,
-    and its path is the answer. None otherwise."""
+def _certain_path(given: str, started_ns: int, *, found: bool) -> str | None:
+    """*given*, which the unit found or did not, without '.' and '..', when that is certain: every
+    directory the kernel passed up to the last '..', '/' among them, is a real directory, not a
+    symlink, unchanged since the unit started. Where the first of them that is not there was not
+    there then either, the kernel's walk ended at it, and its path is the answer. None otherwise."""
     names = [name for name in given.split('/') if name not in ('', '.')]
     if '..' not in names:
         return '/' + '/'.join(names)
     beyond_last_up = len(names) - names[::-1].index('..')
     passed = tuple(accumulate(names[:beyond_last_up], _stepped, initial='/'))
-    for directory in passed:
+    for depth, directory in enumerate(passed):
         try:
-            found = os.lstat(directory)
+            inode = os.lstat(directory)
         except FileNotFoundError:
-            return directory
+            return directory if _was_missing(directory, names[depth:], found=found) else None
         except OSError:
             return None
-        if not stat.S_ISDIR(found.st_mode) or _change_time(directory, found) >= started_ns:
+        if not stat.S_ISDIR(inode.st_mode) or _change_time(directory, inode) >= started_ns:
             return None
     return posixpath.join(passed[-1], *names[beyond_last_up:])
+
+
+def _was_missing(directory: str, beyond: list[str], *, found: bool) -> bool:
+    """Whether *directory*, missing now, was missing when the unit asked for the names *beyond* it. An
+    ordinary one was, since the directory above it is unchanged. The kernel's come and go, a process's
+    own with it, and no change time shows it. There only the unit's own answer does: it asked for the
+    directory's '..', which every directory has, and did not find it."""
+    return not is_kernel_file(directory) or (beyond == ['..'] and not found)
 
 
 def _stepped(directory: str, name: str) -> str:
