@@ -10,6 +10,7 @@ from collections.abc import Callable
 from pathlib import Path
 
 import pytest
+import pytest_asyncio
 from _agent_worker_peer import WorkerHost, worker_host
 
 from orchestrator.agent_outputs import CapturedOutputs, capture_outputs
@@ -54,7 +55,7 @@ class _Session:
         return capture_outputs(self.workspace, self.into, policy=policy or TransportPolicy(), secrets=secrets)
 
 
-@pytest.fixture
+@pytest_asyncio.fixture
 async def session(host: WorkerHost) -> _Session:
     workspace = await host.created()
     context = await workspace.prepare_launch()
@@ -183,7 +184,8 @@ class TestOnlyPlainFilesOfTheAttemptAreTaken:
         (_link_a_directory_out, 'bad'),
         (lambda s: os.mkfifo(s.outbox_entry.parent / 'bad.json'), 'bad.json'),
         (lambda s: (s.outbox_entry.parent / 'bad.json').write_bytes(b'x' * 5000), 'bad.json'),
-    ], ids=['symlink', 'symlinked-directory', 'fifo', 'too-large'])
+        (lambda s: (s.outbox_entry.parent / os.fsdecode(b'bad\xff.json')).write_text('{}'), 'bad?.json'),
+    ], ids=['symlink', 'symlinked-directory', 'fifo', 'too-large', 'name-without-text'])
     async def test_a_bad_file_costs_its_kind_and_not_its_neighbours(
         self, session: _Session, plant: Callable[[_Session], object], named: str,
     ) -> None:

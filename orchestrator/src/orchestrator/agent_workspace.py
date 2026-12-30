@@ -12,16 +12,18 @@ import asyncio
 import shutil
 import subprocess
 from collections.abc import Mapping
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Final
 
 from shared.config_dir import CONFIG_DIR_PREFIX, TaskConfigDir
 from shared.contained_git_env import contained_git_env
+from shared.transcript import count_transcript_turns, transcript_path
 
 from orchestrator import agent_preparation
 from orchestrator.agent_execution import AgentAttemptSpec, AttemptContext
 from orchestrator.agent_protocol import InputKind, RequestRef, pins_of
-from orchestrator.agent_pytest_runs import open_record_dir
+from orchestrator.agent_pytest_runs import open_record_dir, record_dirs
 from orchestrator.agent_worker_profiles import WorkerProfile
 from orchestrator.agents.invocation_scope import InvocationScope
 from orchestrator.agents.sandbox_dispatch import SandboxUnavailable
@@ -155,6 +157,23 @@ class AgentWorkspace:
         return tuple(name for name in listed.split('\0') if name)
 
 
+    def record_dirs(self) -> list[Path]:
+        """The pytest record dirs its launches were given."""
+        return record_dirs(self.worktree)
+
+    def transcript_progress(self) -> tuple[int | None, datetime | None]:
+        """How many turns the agent has taken and when its transcript last grew; None for what cannot be read yet."""
+        session_id = str(self.spec.launch.session_id)
+        transcript = transcript_path(self.config_dir, session_id)
+        if transcript is None:
+            return None, None
+        try:
+            written_at = datetime.fromtimestamp(transcript.stat().st_mtime, UTC)
+        except OSError:
+            written_at = None
+        return count_transcript_turns(self.config_dir, session_id), written_at
+
+
 def _git(where: Path, *args: str) -> str:
     """The output of one git command about the repository at *where*; ``WorkspaceRefused`` if it fails."""
     done = _completed(where, *args)
@@ -169,7 +188,7 @@ def _completed(where: Path, *args: str) -> subprocess.CompletedProcess[str]:
         return subprocess.run(
             ['git', '-C', str(where), *args],
             # The worker's own stdin is the controller's frame stream.
-            stdin=subprocess.DEVNULL, capture_output=True, text=True, errors='surrogateescape', check=False,
+            stdin=subprocess.DEVNULL, capture_output=True, text=True, errors='replace', check=False,
             timeout=_GIT_TIMEOUT_SECS, env=contained_git_env(where),
         )
     except (OSError, subprocess.TimeoutExpired) as failure:
