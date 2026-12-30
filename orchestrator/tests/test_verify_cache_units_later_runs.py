@@ -7,6 +7,7 @@ import threading
 from dataclasses import replace
 from datetime import timedelta
 from pathlib import Path
+from typing import Any
 
 import pytest
 from _verify_cache_test_units import NOW, run, rust_unit, session
@@ -59,7 +60,7 @@ class TestOutcomes:
         ({'exit_code': 0, 'stopped': True}, O.STOPPED), ({'signal': 9, 'stopped': True}, O.STOPPED),
         ({'exit_code': 1, 'started': False}, O.NOT_STARTED),
     ])
-    def test_a_run_ended_as_its_record_and_its_trace_say(self, tmp_path: Path, ending: dict[str, int], outcome: O):
+    def test_a_run_ended_as_its_record_and_its_trace_say(self, tmp_path: Path, ending: dict[str, Any], outcome: O):
         write_later_run(tmp_path, _DIR, 1, **ending)
 
         assert self._outcomes(tmp_path) == (outcome,)
