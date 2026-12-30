@@ -1113,6 +1113,7 @@ class SessionRecordings:
     runs: tuple[CitedRun, ...]
     builds: tuple[CitedBuild, ...]
     _by_unit: Mapping[str, tuple[CitedRun, ...]] = field(init=False, repr=False, compare=False)
+    _by_id: Mapping[int, CitedRun] = field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         distinct((str(run.cites.recording_id) for run in self.runs), 'recordings.runs recording_id')
@@ -1123,10 +1124,15 @@ class SessionRecordings:
         object.__setattr__(self, '_by_unit', MappingProxyType({
             unit: tuple(sorted(runs, key=lambda run: run.run.ran_at, reverse=True)) for unit, runs in by_unit.items()
         }))
+        object.__setattr__(self, '_by_id', MappingProxyType({run.cites.recording_id: run for run in self.runs}))
 
     def runs_of(self, test_unit: str) -> tuple[CitedRun, ...]:
         """*test_unit*'s recordings, the most recent first, indexed once when the recordings are made."""
         return self._by_unit.get(test_unit, ())
+
+    def cited_run(self, recording_id: int) -> CitedRun | None:
+        """The run of the recording *recording_id*, if this session has it."""
+        return self._by_id.get(recording_id)
 
     def to_wire(self) -> dict[str, Any]:
         parts = PartsWriter()

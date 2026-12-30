@@ -40,7 +40,6 @@ from orchestrator.verify_cache.units.documents import (
     CitedRun,
     ClassState,
     DecisionReason,
-    DocumentError,
     ProgramEntry,
     Programs,
     ProgramsCall,
@@ -51,7 +50,6 @@ from orchestrator.verify_cache.units.documents import (
     TestUnitClass,
     load_policy,
     load_programs,
-    load_recordings,
     load_session,
     rust_unit_id,
 )
@@ -178,7 +176,7 @@ def begin_pass(
         launch=recorded_launch(programs.launch, moment, process_start_now(policy, environ)),
         ask=moment.ask_stored, environ=environ, places=_places(environ),
     )
-    verdicts = _judge(programs, session, _recordings(session), now)
+    verdicts = _judge(programs, session, decide.session_recordings(session), now)
     return Begun(_answer(programs.unit_class, session, verdicts), verdicts)
 
 
@@ -312,10 +310,3 @@ def _places(environ: Mapping[str, str]) -> shared_paths.SharedPlaces:
     makes them, and under /tmp otherwise."""
     base = environ.get('TMPDIR', '')
     return shared_paths.SharedPlaces(os.path.realpath(base if base.startswith('/') else shared_paths.TMP))
-
-
-def _recordings(session: Session) -> SessionRecordings | None:
-    try:
-        return load_recordings(Path(session.recordings).read_bytes())
-    except (OSError, DocumentError):
-        return None

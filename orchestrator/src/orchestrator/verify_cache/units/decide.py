@@ -6,15 +6,21 @@ RECORDINGS_PER_UNIT are tried, and the first that holds is the one held. A recor
 code is the code now and every observation, asked again, answers as it did; when none holds, the
 decision names what first kept the most recent one from holding.
 
-A unit's decision lives in <session>/decided/<decision_key(unit)>/, renamed into place whole, so a
-reader sees a whole decision or none:
+A unit's decision lives in <session>/decided/<decision_key(unit)>/, whose files are written in this
+order:
 
-- decision.json, the Decided, which read_decision reads;
+- decision.json, the Decided, which read_decision reads; it cites the recording it holds, which the
+  session's recordings keep;
+- for a replay or a would-be replay, ``command``: collector.render_command of the held recording's
+  command, the bytes the client compares with the command it renders;
+- for a replay, outputs/<n>: each recorded output's content;
 - for a replay or a would-be replay, ``held``: the descriptor in tagged_fields framing under
-  HELD_VERSION, naming the unit, the decision and the index of each recorded output, and
-  ``command``: collector.render_command of the held recording's command, the bytes the client
-  compares with the command it renders;
-- for a replay, outputs/<n>: each recorded output's content.
+  HELD_VERSION, naming the unit, the decision and the index of each recorded output.
+
+A pass has tens of thousands of these, so each file is created in place, with no staging directory
+and no rename. That is whole enough: nothing replays without the descriptor, which is written last
+and ends with the framing's end tag, and the client runs a unit whose descriptor is missing or
+lacks it.
 
 df_verify_units_client.c is the held descriptor's one reader in C. open decides every unit of
 DECIDED_AT_OPEN; the client asks decide_at_run, through ``df_verify_units.py decide``, for a unit of
@@ -30,13 +36,10 @@ from __future__ import annotations
 import json
 import os
 import shutil
-import tempfile
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Final
-
-from shared.safe_io import atomic_write_text
+from typing import Any, Final, TypeAlias
 
 from orchestrator.verify_cache.units import journal, tagged_fields
 from orchestrator.verify_cache.units.client_setup import fnv1a_hex
@@ -46,6 +49,7 @@ from orchestrator.verify_cache.units.collector import (
     render_command,
 )
 from orchestrator.verify_cache.units.documents import (
+    Citation,
     CitedRun,
     ClassState,
     DecisionReason,
@@ -80,6 +84,8 @@ DECIDED_AT_OPEN: Final = TestUnitClass.RUST
 _UNIT, _DECISION, _OUTPUT = 'unit', 'decision', 'output'
 _HOLDING: Final = frozenset({TestUnitDecision.REPLAY, TestUnitDecision.WOULD_REPLAY})
 _DECIDED_KEYS: Final = frozenset({'test_unit', 'class', 'decision', 'reason', 'held', 'unheld'})
+#: Finds a run of the session's recordings by the id of its recording (SessionRecordings.cited_run).
+FindRun: TypeAlias = Callable[[int], CitedRun | None]
 #: Beside a recordings file, the directory of its slices, one per decision key.
 SLICES_SUFFIX: Final = '.units'
 
@@ -118,13 +124,12 @@ class Decided:
     def to_wire(self) -> dict[str, Any]:
         return {
             'test_unit': self.test_unit, 'class': self.unit_class.value, 'decision': self.decision.value,
-            'reason': self.reason.value,
-            'held': None if self.held is None else SessionRecordings((self.held,), ()).to_wire(),
+            'reason': self.reason.value, 'held': None if self.held is None else self.held.cites.to_wire(),
             'unheld': None if self.unheld is None else self.unheld.to_wire(),
         }
 
     @classmethod
-    def from_wire(cls, raw: object, where: str = 'decided') -> Decided:
+    def from_wire(cls, raw: object, cited_run: FindRun, where: str = 'decided') -> Decided:
         fields = wire_fields(raw, _DECIDED_KEYS, where)
         held, unheld = fields['held'], fields['unheld']
         return cls(
@@ -132,9 +137,16 @@ class Decided:
             unit_class=TestUnitClass(typed_field(fields, 'class', str, where)),
             decision=TestUnitDecision(typed_field(fields, 'decision', str, where)),
             reason=DecisionReason(typed_field(fields, 'reason', str, where)),
-            held=None if held is None else SessionRecordings.from_wire(held, f'{where}.held').runs[0],
+            held=None if held is None else _held_run(Citation.from_wire(held, f'{where}.held'), cited_run, where),
             unheld=None if unheld is None else Unheld.from_wire(unheld, f'{where}.unheld'),
         )
+
+
+def _held_run(cites: Citation, cited_run: FindRun, where: str) -> CitedRun:
+    found = cited_run(cites.recording_id)
+    if found is None or found.cites != cites:
+        raise ValueError(f"{where} cites the recording {cites.recording_id}, which is not among the session's")
+    return found
 
 
 def decide(
@@ -208,31 +220,36 @@ def decision_key(test_unit: str) -> str:
 
 
 def write_decision(session_dir: Path, decided: Decided) -> None:
-    """Writes *decided*'s directory whole. A unit already decided keeps its first decision; another
-    unit already holding the key is refused with ValueError naming both."""
-    decided_dir = session_dir / journal.DECIDED_DIR
-    decided_dir.mkdir(parents=True, exist_ok=True)
-    target = decided_dir / decision_key(decided.test_unit)
-    if target.exists():
-        _require_own(target, decided)
-        return
-    staging = Path(tempfile.mkdtemp(prefix=f'.{target.name}.', dir=decided_dir))
+    """Writes *decided*'s directory. A unit already decided keeps its first decision; another unit
+    already holding the key is refused with ValueError naming both."""
+    target = session_dir / journal.DECIDED_DIR / decision_key(decided.test_unit)
     try:
-        _write_files(staging, decided)
-        os.rename(staging, target)
-    except OSError:
-        shutil.rmtree(staging, ignore_errors=True)
-        if not target.exists():
-            raise
+        target.mkdir(parents=True)
+    except FileExistsError:
         _require_own(target, decided)
+    else:
+        _write_files(target, decided)
 
 
-def read_decision(session_dir: Path, test_unit: str) -> Decided:
-    """*test_unit*'s decision as write_decision wrote it."""
-    decided = _read(session_dir / journal.DECIDED_DIR / decision_key(test_unit))
+def read_decision(session_dir: Path, test_unit: str, cited_run: FindRun) -> Decided:
+    """*test_unit*'s decision as write_decision wrote it, its held run found through *cited_run*,
+    which gives a run of the session's recordings by its recording's id. DocumentError for a decision
+    that cannot be typed, one that cites a recording the session does not have included."""
+    directory = session_dir / journal.DECIDED_DIR / decision_key(test_unit)
+    text = (directory / journal.DECISION).read_text()
+    decided = loaded(
+        f'decision {directory}', lambda: Decided.from_wire(json.loads(text), cited_run, str(directory)))
     if decided.test_unit != test_unit:
         raise ValueError(f'the decision under the key of {test_unit!r} is that of {decided.test_unit!r}')
     return decided
+
+
+def session_recordings(session: Session) -> SessionRecordings | None:
+    """The recordings *session* may replay from; None when their file cannot be read."""
+    try:
+        return load_recordings(Path(session.recordings).read_bytes())
+    except (OSError, DocumentError):
+        return None
 
 
 def write_recordings(path: Path, recordings: SessionRecordings) -> None:
@@ -289,18 +306,17 @@ def _slice_runs(recordings: Path, test_unit: str) -> tuple[CitedRun, ...]:
 
 
 def _write_files(directory: Path, decided: Decided) -> None:
-    atomic_write_text(directory / journal.DECISION, _dumped(decided.to_wire()))
+    (directory / journal.DECISION).write_text(json.dumps(decided.to_wire(), sort_keys=True))
     if decided.held is None:
         return
     held = decided.held.run
-    (directory / journal.HELD).write_bytes(_held_descriptor(decided.test_unit, decided.decision, held))
     (directory / journal.HELD_COMMAND).write_bytes(render_command(held.command))
-    if decided.decision is not TestUnitDecision.REPLAY:
-        return
-    outputs = directory / journal.OUTPUTS_DIR
-    outputs.mkdir()
-    for output in held.outputs:
-        (outputs / str(output_index(output.placeholder))).write_bytes(output.content)
+    if decided.decision is TestUnitDecision.REPLAY:
+        outputs = directory / journal.OUTPUTS_DIR
+        outputs.mkdir()
+        for output in held.outputs:
+            (outputs / str(output_index(output.placeholder))).write_bytes(output.content)
+    (directory / journal.HELD).write_bytes(_held_descriptor(decided.test_unit, decided.decision, held))
 
 
 def _held_descriptor(test_unit: str, decision: TestUnitDecision, held: RecordedRun) -> bytes:
@@ -312,18 +328,9 @@ def _held_descriptor(test_unit: str, decision: TestUnitDecision, held: RecordedR
 
 
 def _require_own(target: Path, decided: Decided) -> None:
-    taken = _read(target)
-    if taken.test_unit != decided.test_unit:
-        raise ValueError(
-            f'the decision key {target.name} of {decided.test_unit!r} is already that of {taken.test_unit!r}',
-        )
-
-
-def _read(directory: Path) -> Decided:
-    """The decision in *directory*; one that cannot be typed raises DocumentError."""
-    text = (directory / journal.DECISION).read_text()
-    return loaded(f'decision {directory}', lambda: Decided.from_wire(json.loads(text), str(directory)))
-
-
-def _dumped(wire: Mapping[str, Any]) -> str:
-    return json.dumps(wire, sort_keys=True)
+    text = (target / journal.DECISION).read_text()
+    where = f'decision {target}'
+    taken_by = loaded(where, lambda: typed_field(
+        wire_fields(json.loads(text), _DECIDED_KEYS, where), 'test_unit', str, where))
+    if taken_by != decided.test_unit:
+        raise ValueError(f'the decision key {target.name} of {decided.test_unit!r} is already that of {taken_by!r}')

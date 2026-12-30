@@ -41,7 +41,6 @@ from orchestrator.verify_cache.units.documents import (
     dump_pass,
     load_policy,
     load_programs,
-    load_recordings,
     load_session,
     rust_unit_id,
 )
@@ -84,7 +83,7 @@ def open_pass(session_dir: Path, programs_path: Path, policy_path: Path, seams: 
         recorded_launch(programs.launch, moment, process_start_now(policy, os.environ)),
         tuple(_saved(entry, programs.unit_class, moment, session, policy, now) for entry in programs.programs),
     )
-    recordings = _recordings(session)
+    recordings = decide.session_recordings(session)
     for program in saved.programs:
         for test in program.tests:
             decide.write_decision(session_dir, _decided(saved.unit_class, program, test, session, recordings, moment))
@@ -109,13 +108,6 @@ def _saved(
     except (OSError, ElfError):
         build, identity = None, None
     return SavedProgram(entry.program, path, identity, built.tests, build)
-
-
-def _recordings(session: Session) -> SessionRecordings | None:
-    try:
-        return load_recordings(Path(session.recordings).read_bytes())
-    except (OSError, DocumentError):
-        return None
 
 
 def _decided(
