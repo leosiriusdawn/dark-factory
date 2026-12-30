@@ -698,16 +698,85 @@ def _alarm_verify_host_unreachable(
         ),
     )
     escalation_queue.submit(esc)
+    _emit_verify_host_unreachable(
+        event_store, host, reason, streak=streak, duration_s=duration_s, probe=probe,
+    )
 
-    if event_store is not None:
-        event_store.emit(
-            EventType.verify_host_unreachable,
-            data={
-                'host': host, 'ssh_target': probe.ssh_target if probe is not None else None,
-                'reason': reason,
-                'streak': streak, 'duration_s': duration_s,
-            },
-        )
+
+def _emit_verify_host_unreachable(
+    event_store: Any, host: str, reason: str, *,
+    streak: int, duration_s: float, probe: SshHealthProbe | None,
+) -> None:
+    if event_store is None:
+        return
+    event_store.emit(
+        EventType.verify_host_unreachable,
+        data={
+            'host': host, 'ssh_target': probe.ssh_target if probe is not None else None,
+            'reason': reason,
+            'streak': streak, 'duration_s': duration_s,
+        },
+    )
+
+
+def _alarm_verify_host_not_admitted(
+    escalation_queue: Any,
+    host: str,
+    entry: _HostUnavailability,
+    *,
+    duration_s: float,
+    probe: SshHealthProbe | None,
+    event_store: Any,
+) -> None:
+    """Submit the unreachable ladder's L1 for a host a config reload enabled that never passed admission.
+
+    Same category, sentinel and dedup as :func:`_alarm_verify_host_unreachable`,
+    since the bench alarms on that ladder (task 11735), but its own text: ssh
+    may work there, and only ensure-gate and the end of a cancelled verify
+    admit the host.
+    """
+    if escalation_queue is None:
+        return
+    sentinel = _verify_host_unreachable_sentinel(host)
+    if escalation_queue.has_open_l1(sentinel):
+        return
+    escalation_queue.submit(Escalation(
+        id=escalation_queue.make_id(sentinel),
+        task_id=sentinel,
+        agent_role='orchestrator-verify-host-monitor',
+        severity='blocking',
+        level=1,
+        category='verify_host_unreachable',
+        summary=(
+            f'Verify host {host!r}, enabled by a config reload, not admitted after '
+            f'{_duration_text(duration_s)}: {_first_line(entry.reason)}'
+        ),
+        detail=(
+            f'Host: {host}\n'
+            f'{_health_probe_lines(host, probe)}'
+            f'Reason: {entry.reason}\n'
+            f'Benched for: {_duration_text(duration_s)}\n'
+            '\n'
+            f'A config reload enabled {host!r}, and it takes no verify until it is admitted.  '
+            'Verifies run on the other hosts; correctness is preserved.\n'
+            '\n'
+            'Auto-reprobe is active: every reprobe sweep re-runs ensure-gate there (publish '
+            'the sha, build or reuse the gate checkout, handshake) and checks that no verify '
+            'whose cancel failed before the host was retired still runs.  When both pass the '
+            'host is admitted and this alarm resolves; an ssh answer alone does not admit it.  '
+            'Until then every sweep re-asserts this alarm.'
+        ),
+        suggested_action=(
+            f'Fix what the Reason names on {host!r}: a failing ensure-gate (ssh, uv, disk, the '
+            'gate root, the remote config), or a cancelled verify still running there.  The next '
+            f'sweep then admits it; clear_verify_host_quarantine(host={host!r}) runs the same '
+            'checks at once and is refused until they pass.  To give the host up, set '
+            '`enabled: false` on it and reload the config.'
+        ),
+    ))
+    _emit_verify_host_unreachable(
+        event_store, host, entry.reason, streak=entry.streak, duration_s=duration_s, probe=probe,
+    )
 
 
 def _duration_text(seconds: float) -> str:

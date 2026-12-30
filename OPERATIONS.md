@@ -4198,12 +4198,14 @@ you.
   joins benched in class `admission` and takes no verify until a reprobe sweep
   (at most `verify_host_reprobe_interval_s`, default 120 s, later) finds
   `ensure-gate` passing and, when a cancel failed on the host before it was
-  retired, that cancelled verify no longer running there.
-  `clear_verify_host_quarantine(host)` runs the same two checks at once. While it stays unreachable it alarms
-  on the unreachable ladder (`verify_host_unreachable`). Enabling a draining
+  retired, that cancelled verify no longer running there. The second check
+  holds the host whatever class benches it in the meantime.
+  `clear_verify_host_quarantine(host)` runs the same two checks at once. While
+  it is not admitted, the row's bench reason names the last refusal, and it
+  alarms on the unreachable ladder (`verify_host_unreachable`). Enabling a draining
   host again (`undrain`) keeps its running lease, but only when it was
   disabled with `enabled: false`: a host removed from the roster while it
-  drains is refused until it has left.
+  drains is refused until it has left, even when it is put back disabled.
 - **Live fields** are `enabled` and `task_slots`. A host's `task_slots` is how
   many task-verify turns it takes: unset means `verify_admission_task_slots`,
   `0` means merge verifies only. A changed value applies at the next grant,

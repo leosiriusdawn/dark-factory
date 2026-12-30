@@ -125,6 +125,8 @@ def _classify(
         return _staying(name, live, fresh)
     if _enabled(live):
         return _leaving(name, live, fresh)
+    if draining and live is None:
+        return HostChange(name, 'refused', None, _REMOVED_WHILE_DRAINING)
     entry = _keep_identity(live, fresh) if draining else fresh
     return HostChange(name, 'unchanged', entry, 'not enabled before or after the reload')
 

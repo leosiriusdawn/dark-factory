@@ -13,6 +13,7 @@ zero-argument resolver the way the worker hands over its live allocator.
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import shlex
 from collections.abc import Awaitable, Callable
@@ -29,6 +30,7 @@ from escalation.queue import EscalationQueue
 from orchestrator.config import OrchestratorConfig, VerifyRunnerConfig
 from orchestrator.env_probe_seam import EnvProbeSeam
 from orchestrator.event_store import EventStore, EventType
+from orchestrator.host_disk import HostDiskReading
 from orchestrator.merge_lane.host_quarantine import HostQuarantine
 from orchestrator.merge_lane.types import RecoveryEvidence
 from orchestrator.merge_verify_facts import RunnerReason
@@ -1246,6 +1248,9 @@ async def test_an_admitted_host_joins_once_ensure_gate_passes_and_it_probes_clea
     assert bare.handed_out() == _BOX
 
 
+_AMPLE_DISK = HostDiskReading(path='/w', free_bytes=2, floor_bytes=1)
+
+
 class _HostWhoseCancelFails:
     """The ssh of one verify host whose cancel RPC fails; ``stale_runs`` says whether the verify outlived it."""
 
@@ -1260,6 +1265,8 @@ class _HostWhoseCancelFails:
             return (0 if self.stale_runs else 1), '', ''
         if 'cancel-verify' in command:
             return 1, '', 'connection lost'
+        if 'host-disk' in command:
+            return 0, json.dumps(_AMPLE_DISK.to_wire()), ''
         if 'verify-merge' in command:
             self.verify_started.set()
             await self.verify_ends.wait()
@@ -1319,13 +1326,81 @@ async def test_a_host_whose_cancel_failed_is_readmitted_only_once_that_verify_ha
 
 
 @pytest.mark.asyncio
+@pytest.mark.defect('review:11735:e9d4dfd10aa5')
+@pytest.mark.parametrize('kind', ['no_verdict', 'gate', 'host_disk_pressure', 'transport'])
+async def test_a_later_bench_of_another_class_does_not_hide_the_verify_whose_cancel_failed(
+    scene: _Scene, monkeypatch: pytest.MonkeyPatch, kind: RunnerUnavailableKind,
+) -> None:
+    host = _HostWhoseCancelFails()
+    await _retire_with_a_failed_cancel(scene, host, monkeypatch)
+    scene.reload([_runner_entry(_HOST)])
+    scene.bench(kind)
+
+    refused = await scene.quarantine.clear(_HOST)
+    assert (refused['cleared'], 'may still be running there' in refused['reason']) == (False, True)
+    await scene.sweep()
+
+    assert scene.handed_out() is None
+    assert scene.row()['quarantine_class'] == 'admission'
+
+    host.stale_runs = False
+    await scene.sweep()
+
+    assert scene.handed_out() == _HOST
+
+
+@pytest.mark.asyncio
+async def test_the_operator_clear_of_a_divergence_bench_is_refused_while_a_cancelled_verify_may_run(
+    scene: _Scene, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    host = _HostWhoseCancelFails()
+    await _retire_with_a_failed_cancel(scene, host, monkeypatch)
+    scene.reload([_runner_entry(_HOST)])
+    scene.quarantine.quarantine_divergent(_HOST, _DIVERGENCE)
+
+    assert (await scene.quarantine.clear(_HOST))['cleared'] is False
+    assert scene.handed_out() is None
+
+    host.stale_runs = False
+    assert (await scene.quarantine.clear(_HOST))['cleared'] is True
+    assert scene.handed_out() == _HOST
+
+
+@pytest.mark.asyncio
+async def test_a_retire_while_the_cancelled_verify_is_probed_leaves_no_record(
+    scene: _Scene, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    host = _HostWhoseCancelFails()
+    await _retire_with_a_failed_cancel(scene, host, monkeypatch)
+    scene.adopt(after_n=1, after_secs=1.0)
+    scene.reload([_runner_entry(_HOST)])
+    scene.bench('no_verdict')
+    assert scene.allocator is not None
+
+    async def retire_then_answer(request_id: str) -> bool:
+        scene.reload([_disabled()])
+        return False
+
+    monkeypatch.setattr(
+        scene.allocator.remote_runner(_HOST), 'request_has_ended', retire_then_answer,
+    )
+    await scene.sweep()
+
+    assert _names(scene) == ['local']
+    assert scene.quarantine.unavailability(_HOST) is None
+    assert scene.open_l1s() == []
+
+
+@pytest.mark.asyncio
 async def test_the_operator_clear_of_an_admission_bench_needs_ensure_gate(bare: _Scene) -> None:
     bare.reload([_runner_entry(_BOX)])
     bare.remotes[_BOX].gate_error = RunnerUnavailable('gate build failed', kind='gate')
 
     refused = await bare.quarantine.clear(_BOX)
 
-    assert (refused['cleared'], refused['reason']) == (False, 'ensure-gate does not pass there')
+    assert (refused['cleared'], refused['reason']) == (
+        False, 'ensure-gate does not pass there (gate): gate build failed',
+    )
     assert bare.handed_out() is None
 
     bare.remotes[_BOX].gate_error = None
@@ -1363,7 +1438,12 @@ async def test_an_admission_whose_gate_fails_alarms_once_and_recovers_on_ensure_
 
     [l1] = bare.open_l1s()
     assert l1.category == 'verify_host_unreachable'
-    assert bare.row(_BOX)['quarantine_class'] == 'admission'
+    assert 'not admitted' in l1.summary and 'gate build failed' in l1.summary
+    assert 'ensure-gate' in l1.suggested_action
+    assert 'SSH connectivity' not in l1.suggested_action
+    row = bare.row(_BOX)
+    assert row['quarantine_class'] == 'admission'
+    assert 'gate build failed' in row['reason']
     assert bare.handed_out() is None
 
     bare.remotes[_BOX].gate_error = None

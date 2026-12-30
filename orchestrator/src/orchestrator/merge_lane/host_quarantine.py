@@ -26,6 +26,7 @@ import logging
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from enum import StrEnum
 from pathlib import Path
 from typing import Any, Literal, TypeVar
 
@@ -35,6 +36,7 @@ from orchestrator.event_store import EventStore, EventType
 from orchestrator.host_disk import HostDiskReading
 from orchestrator.merge_lane.gate_reaper_watch import GateReaperWatch, gate_reaper_stale_sentinel
 from orchestrator.merge_lane.liveness import (
+    _alarm_verify_host_not_admitted,
     _alarm_verify_host_skew,
     _alarm_verify_host_unreachable,
     _clear_bench_alarms_of_an_earlier_process,
@@ -71,6 +73,17 @@ from orchestrator.verify_runner import (
 logger = logging.getLogger('orchestrator.merge_lane')
 
 _Allocator = TypeVar('_Allocator', bound=HostAllocator)
+
+
+class _ReadmitRefusal(StrEnum):
+    """Why a benched host was not re-admitted, worded as the operator clear's ``reason``."""
+
+    PARKED = 'its slot is PARKED and a stale verify may still be running there'
+    CANCEL_UNRESOLVED = (
+        'a verify whose cancel failed before the host was retired may still be running there'
+    )
+    BENCH_CHANGED = 'its bench changed while it was being probed'
+    SLOT_CHANGED = 'its slot was PARKED again, or it left the pool, while it was being probed'
 
 
 @dataclass(frozen=True)
@@ -716,6 +729,12 @@ class HostQuarantine:
     def _alarm_host(self, host: str, entry: _HostUnavailability, duration_s: float) -> None:
         """File the dedup'd L1 for *host*'s bench, in its quarantine class's category."""
         bench_class = quarantine_class(entry.kind)
+        if bench_class == 'admission':
+            _alarm_verify_host_not_admitted(
+                self._escalation_queue(), host, entry,
+                probe=self._health_probe(host), duration_s=duration_s, event_store=self._event_store(),
+            )
+            return
         if bench_class == 'skew':
             _alarm_verify_host_skew(
                 self._escalation_queue(), host, entry,
@@ -1164,13 +1183,25 @@ class HostQuarantine:
         if self._runner_unavailable.get(name) is not entry:
             return
         if refusal is None:
-            await self._readmit_benched_host(allocator, name, runner, now, evidence=evidence)
+            held = await self._readmit_benched_host(allocator, name, entry, runner, now, evidence=evidence)
+            if held is _ReadmitRefusal.CANCEL_UNRESOLVED:
+                self._hold_for_unresolved_cancel(name, entry, now)
             return
         if quarantine_class(entry.kind) == 'power':
             entry.reason, entry.unreached_since = refusal, None
         else:
             self.quarantine_unreachable(name, refusal, now, kind='power')
         self._note_host_still_out(name, self._runner_unavailable[name], now)
+
+    def _hold_for_unresolved_cancel(self, name: str, entry: _HostUnavailability, now: float) -> None:
+        """Keep *name* out in class 'admission', whatever benched it, until its cancelled verify has ended."""
+        refusal = _ReadmitRefusal.CANCEL_UNRESOLVED.value
+        logger.info('reprobe: host %r stays benched: %s', name, refusal)
+        if quarantine_class(entry.kind) == 'admission':
+            entry.reason = refusal
+        else:
+            self.quarantine_unreachable(name, refusal, now, kind='admission')
+        self._note_host_still_out(name, entry, now)
 
     async def probe_host(self, name: str, runner: Any) -> RecoveryEvidence | None:
         """The evidence that tracked host *name* has recovered, or None (design D6, task 5290).
@@ -1184,8 +1215,8 @@ class HostQuarantine:
         'disk' bench answers ``runner.disk_reading()`` (``orchestrator
         host-disk`` through the gate), giving ``HOST_DISK_PROBE`` once the host
         reads at least its floor free (task 7038).  An 'admission' bench
-        answers ensure-gate, and then that no verify whose cancel failed before
-        the host was retired still runs there, giving ``ENSURE_GATE`` (task 11735).  A sticky bench is never probed: it
+        answers ensure-gate like a 'skew' one, and its reason then names the
+        last failure (task 11735).  A sticky bench is never probed: it
         waits for an operator clear or a restart.
         """
         entry = self._runner_unavailable[name]
@@ -1198,32 +1229,21 @@ class HostQuarantine:
             return await self._ssh_health_evidence(runner)
         if bench_class == 'disk':
             return await self._disk_evidence(name, runner)
-        if bench_class == 'admission':
-            return await self._admission_evidence(name, runner)
-        return RecoveryEvidence.ENSURE_GATE if await self._gate_passes(name, runner, bench_class) else None
+        gate_failure = await self._gate_failure(name, runner, bench_class)
+        if gate_failure is None:
+            return RecoveryEvidence.ENSURE_GATE
+        if quarantine_class(entry.kind) == 'admission':
+            entry.reason = gate_failure
+        return None
 
-    async def _gate_passes(self, name: str, runner: Any, bench_class: str) -> bool:
+    async def _gate_failure(self, name: str, runner: Any, bench_class: str) -> str | None:
+        """Why ensure-gate does not pass on *name*, or None when it passes."""
         try:
             await runner.ensure_gate(event_store=self._event_store())
         except RunnerUnavailable as exc:
             logger.info('reprobe: ensure-gate for %s-benched host %r failed (%s): %s',
                         bench_class, name, exc.kind, exc)
-            return False
-        return True
-
-    async def _admission_evidence(self, name: str, runner: Any) -> RecoveryEvidence | None:
-        refusal = await self._admission_refusal(name, runner)
-        if refusal is None:
-            return RecoveryEvidence.ENSURE_GATE
-        logger.info('reprobe: admitted host %r stays benched: %s', name, refusal)
-        return None
-
-    async def _admission_refusal(self, name: str, runner: Any) -> str | None:
-        """Why admitted host *name* may take no verify yet; None once its gate passes and it is clean."""
-        if not await self._gate_passes(name, runner, 'admission'):
-            return 'ensure-gate does not pass there'
-        if not await self._unresolved_cancel_has_ended(name, runner):
-            return 'a verify whose cancel failed before the host was retired may still be running there'
+            return f'ensure-gate does not pass there ({exc.kind}): {exc}'
         return None
 
     async def _unresolved_cancel_has_ended(self, name: str, runner: Any) -> bool:
@@ -1286,24 +1306,30 @@ class HostQuarantine:
             entry.unreached_since = None
 
     async def _readmit_benched_host(
-        self, allocator: HostAllocator, name: str, runner: Any, now: float, *,
-        evidence: RecoveryEvidence,
-    ) -> bool:
-        """Re-admit *name* on *evidence* unless its PARKED slot is not yet clean.
+        self, allocator: HostAllocator, name: str, entry: _HostUnavailability | None, runner: Any,
+        now: float, *, evidence: RecoveryEvidence,
+    ) -> _ReadmitRefusal | None:
+        """Re-admit *name* on *evidence* unless a verify whose cancel failed may still run there.
 
-        PARK means "the cancel RPC failed, so a stale verify may still be
-        running there", so a PARKED slot is freed only on a clean
-        ``probe_clean()``; a dirty host stays tracked and parked for the next
-        sweep.  Returns whether the host was re-admitted.
+        The one readmission of the sweep and of the operator clear, for every
+        bench class.  Such a verify is either this slot's (it is PARKED, and
+        freed only on a clean ``probe_clean()``) or one from before the host
+        was retired.  *entry* is the bench the caller judged, None for a
+        divergence bench: a bench that changed since is left alone.
+        Returns why the host was not re-admitted, or None when it was.
         """
         _was_parked = allocator.is_parked(name)
         _probed_epoch = allocator.park_epoch(name)
-        entry = self._runner_unavailable.get(name)
         downtime_s = now - entry.first_unavailable_at if entry is not None else 0.0
         if _was_parked and not await self._parked_slot_is_clean(name, runner, downtime_s):
-            return False
+            return _ReadmitRefusal.PARKED
+        cancel_has_ended = await self._unresolved_cancel_has_ended(name, runner)
+        if self._runner_unavailable.get(name) is not entry:
+            return _ReadmitRefusal.BENCH_CHANGED
+        if not cancel_has_ended:
+            return _ReadmitRefusal.CANCEL_UNRESOLVED
         if not self.readmit_host(name, now=now, evidence=evidence, expect_epoch=_probed_epoch):
-            return False
+            return _ReadmitRefusal.SLOT_CHANGED
         logger.info(
             'reprobe: host %r recovered after %.0fs down — re-admitted to '
             'the verify pool (slot un-PARKed: %s)',
@@ -1311,7 +1337,7 @@ class HostQuarantine:
             downtime_s,
             _was_parked,
         )
-        return True
+        return None
 
     async def _parked_slot_is_clean(self, name: str, runner: Any, downtime_s: float) -> bool:
         if await runner.probe_clean():
@@ -1427,10 +1453,10 @@ class HostQuarantine:
         'power' or 'disk' bench, sticky or not, or a verdict-divergence
         quarantine — without probing its health, disk or battery (so a host still
         draining below the floor is benched again by the next sweep's battery
-        watch); a PARKED slot is still freed only once ``probe_clean()``
-        finds no stale verify there.  An 'admission' bench is cleared only once
-        :meth:`_admission_refusal` finds nothing against it, so retiring and
-        re-enabling a host is no way round that probe.  Like a restart, a clear resets the
+        watch).  Whatever the class, it is refused while a verify whose cancel
+        failed may still run there (:meth:`_readmit_benched_host`), so retiring
+        and re-enabling a host is no way round that probe.  An 'admission' bench
+        also needs ensure-gate to pass.  Like a restart, a clear resets the
         host's skew count, so its next skew bench is a first one again
         (design D6: sticky lasts until a restart or an operator clear).
 
@@ -1459,18 +1485,14 @@ class HostQuarantine:
         if not benched:
             return {**result, 'reason': f'{name!r} is not benched'}
         if result['quarantine_class'] == 'admission' and (
-            refusal := await self._admission_refusal(name, runner)
+            gate_failure := await self._gate_failure(name, runner, 'admission')
         ) is not None:
-            return {**result, 'reason': refusal}
-        if self._runner_unavailable.get(name) is not entry:
-            return {**result, 'reason': f'the bench of {name!r} changed while the clear probed it'}
-        if not await self._readmit_benched_host(
-            allocator, name, runner, self._clock.now(), evidence=RecoveryEvidence.OPERATOR_CLEAR,
-        ):
-            return {
-                **result,
-                'reason': 'its slot is PARKED and a stale verify may still be running there',
-            }
+            return {**result, 'reason': gate_failure}
+        refusal = await self._readmit_benched_host(
+            allocator, name, entry, runner, self._clock.now(), evidence=RecoveryEvidence.OPERATOR_CLEAR,
+        )
+        if refusal is not None:
+            return {**result, 'reason': refusal.value}
         self._skew_benches.pop((name, self._deployed_code_sha()), None)
         self._disk_probes_without_a_floor.discard((name, self._deployed_code_sha()))
         return {**result, 'cleared': True}

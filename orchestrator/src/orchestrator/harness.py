@@ -13724,9 +13724,9 @@ class Harness:
         if self._merge_worker is not None:
             self._merge_worker.apply_verify_host_plan(plan, self.config)
 
-    def _speculation_headroom(self, plan: HostPlan) -> int:
-        """Remote hosts declared at start less those enabled after *plan*; below 0 a host may idle."""
-        return self._declared_remote_hosts - sum(1 for runner in plan.runners_to_write if runner.enabled)
+    def _speculation_headroom(self) -> int:
+        """Remote hosts declared at start less those enabled now; below 0 a host may idle."""
+        return self._declared_remote_hosts - len(self.config.enabled_verify_runners)
 
     def _redispatch_verify_admission(self) -> None:
         """Re-offer the free turns of every admission gate this process owns (a config reload)."""
@@ -20788,7 +20788,7 @@ class Harness:
         self._redispatch_verify_admission()
         report['verify_hosts'] = host_report_rows(
             plan, reloaded=report['reloaded'], error=report['error'],
-            speculation_headroom=self._speculation_headroom(plan),
+            speculation_headroom=self._speculation_headroom(),
         )
         report['config_path'] = config_path
         # Surface the freshly-loaded config's unknown-key census (task 2989) so

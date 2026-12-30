@@ -249,6 +249,27 @@ class TestRetire:
         [retired] = rig.event_data(EventType.verify_host_retired)
         assert retired['host'] == _LAPTOP
 
+    async def test_a_draining_host_removed_and_put_back_moved_never_splits_the_lane_from_the_pool(
+        self, rig: _Rig,
+    ) -> None:
+        moved = {'ssh_host': 'moved.invalid'}
+        lease = _lease(rig, _LAPTOP)
+        await rig.reload([])
+
+        for runner in (_laptop(enabled=False, **moved), _laptop(**moved)):
+            row = _one_row(await rig.reload([runner]))
+            assert (row['action'], row['disposition']) == ('refused', 'restart_required')
+            assert rig.harness.config.verify_runners == []
+            assert rig.pool.hosts == ()
+
+        await rig.allocator().release(lease)
+        report = await rig.reload([_laptop(**moved)])
+
+        assert _one_row(report)['action'] == 'admit'
+        probe = rig.allocator().health_probe(_LAPTOP)
+        assert probe is not None and probe.ssh_target == 'moved.invalid'
+        assert rig.pool.runner_for_turn(_LAPTOP).health_probe.ssh_target == 'moved.invalid'
+
 
 @pytest.mark.asyncio
 class TestIdentityAndLiveFields:
@@ -351,15 +372,16 @@ class TestReloadThatAppliesNothing:
         }
 
         with patch('orchestrator.harness.apply_reload', return_value=rollback):
-            report = await rig.reload([_laptop(enabled=False), _box()])
+            report = await rig.reload([_laptop(enabled=False), _box(), _box(name='box-2')])
 
         assert {row['name']: row['disposition'] for row in report['verify_hosts']} == {
-            _LAPTOP: 'refused', _BOX: 'refused',
+            _LAPTOP: 'refused', _BOX: 'refused', 'box-2': 'refused',
         }
         assert all('hybrid-invariant: boom' in row['reason'] for row in report['verify_hosts'])
         assert rig.pool.hosts == (_LAPTOP,)
         assert set(rig.rows()) == {'local', _LAPTOP}
         assert rig.rows()[_LAPTOP]['membership'] == 'active'
+        assert {row['speculation_headroom'] for row in report['verify_hosts']} == {0}
 
 
 @pytest.mark.asyncio

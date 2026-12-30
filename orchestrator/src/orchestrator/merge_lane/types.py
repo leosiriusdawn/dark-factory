@@ -2652,7 +2652,8 @@ _RECOVERY_EVIDENCE_DETAIL: Mapping[RecoveryEvidence, str] = MappingProxyType({
         "ensure-gate passed: this dispatcher's gate was published, built or reused, "
         'and handshaken',
     RecoveryEvidence.OPERATOR_CLEAR:
-        'an operator called clear_verify_host_quarantine; health was not probed',
+        'an operator called clear_verify_host_quarantine; health was not probed '
+        "(an 'admission' bench also passed ensure-gate)",
     RecoveryEvidence.BATTERY_RECOVERED:
         'the host was reached and its battery read at the readmit level, '
         'or charging at the floor or above, or could not be read (fail-open)',

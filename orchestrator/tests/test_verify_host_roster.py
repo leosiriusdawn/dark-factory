@@ -153,6 +153,22 @@ class TestAHostThatMayHoldALeaseKeepsItsIdentity:
         assert while_draining.runners_to_write == (live_laptop,)
         assert after_it_left.runners_to_write == (edited,)
 
+    def test_a_host_removed_while_draining_cannot_come_back_as_a_disabled_entry_with_a_new_identity(self):
+        draining = frozenset({'laptop'})
+        moved = _runner('laptop', enabled=False, ssh_host='elsewhere')
+
+        put_back = _plan([], [moved], draining=draining)
+        enabled = _plan(
+            list(put_back.runners_to_write), [_runner('laptop', ssh_host='elsewhere')], draining=draining,
+        )
+        after_it_left = _plan([], [moved])
+
+        for plan in (put_back, enabled):
+            assert _change(plan, 'laptop').action == 'refused'
+            assert 'its removal dropped the entry it runs under' in _change(plan, 'laptop').reason
+            assert plan.runners_to_write == ()
+        assert after_it_left.runners_to_write == (moved,)
+
 
 class TestEnabledInBoth:
     @pytest.mark.parametrize(
