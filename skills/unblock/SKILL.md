@@ -456,9 +456,9 @@ The merge procedure is iterative — don't assume one pass will be enough:
 
      Go directly to step 8.
 
-   - `status: "superseded"` → **this submission was absorbed into a coalesced train, or replaced
-     by a generation-advance resubmission, before the bounded wait returned.** Absorption
-     resolves the waiting future directly (`MergeOutcome('superseded', superseded_by=train_id)`,
+   - `status: "superseded"` → **this submission was absorbed into a coalesced train before the
+     bounded wait returned.** Absorption resolves the waiting future directly
+     (`MergeOutcome('superseded', superseded_by=train_id)`,
      `orchestrator/src/orchestrator/merge_lane/worker.py::SpeculativeMergeWorker._maybe_coalesce_waiting_singles`) and `merge_request` returns that status
      verbatim (`escalation/server.py:1733`), so with `wait_secs=100` this is the *ordinary*
      absorption outcome, not an exotic one. It is always submission-scoped here — it is your own
@@ -489,12 +489,11 @@ The merge procedure is iterative — don't assume one pass will be enough:
      # epistemic states stop the request_id and task_id arms' loop so *Polled epistemic
      # answers* below can switch on reason; on the branch arm they are the live state, so its
      # set excludes them — all but landing_unattributable, which the loop exits on first.
-     # superseded means this request was superseded by another one — either absorbed into a
-     # coalesced train, or replaced by a generation-advance resubmission (see *Polled terminal
-     # failures* below; the two need different remediation). It stays terminal on every arm
-     # (dropping it here would resurrect the spin-forever bug this tuple exists to fix), but it
-     # is submission-scoped ONLY on the request_id arm — on branch/task_id it is subject to the
-     # same UNSCOPED-HANDLE STALENESS GUARD as every other non-done terminal below.
+     # superseded means this request was absorbed into a coalesced train (see *Polled terminal
+     # failures* below). It stays terminal on every arm (dropping it here would resurrect the
+     # spin-forever bug this tuple exists to fix), but it is submission-scoped ONLY on the
+     # request_id arm — on branch/task_id it is subject to the same UNSCOPED-HANDLE STALENESS
+     # GUARD as every other non-done terminal below.
      # merge-state-vocab:begin partition=TERMINAL_STATES
      #   Mirrors shared/src/shared/merge_state.py::TERMINAL_STATES. Pinned by
      #   scripts/tests/test_merge_state_vocabulary_consistency.py — extend the enum
@@ -663,74 +662,29 @@ The merge procedure is iterative — don't assume one pass will be enough:
 
   **Never fall back to direct merge in response to an epistemic answer.** The `poll_by == "branch"` arm stops here only on `landing_unattributable`; its other epistemic answers are its live state (its terminal set excludes them), and its exit is `timed_out` above.
 
-- `poll["state"] == "superseded"` → this request was superseded by another one. Two distinct
-  mechanisms produce that state, and they need different remediation — check `superseded_by`'s
-  shape below to tell them apart. **On the `request_id` arm** (always submission-scoped) follow
-  the successor directly. **On the unscoped arms (`poll_by` `"branch"` or `"task_id"`)** this is
-  UNCONFIRMED per the staleness guard above — but for a **coalesce-train absorption, that arm's
-  `superseded` is permanent by construction, not merely stale: it will never itself turn
-  `done`.** Nothing overwrites it — the absorbed member's own `merge_finalized` record is
-  written under its own branch/task keys at absorption time
+- `poll["state"] == "superseded"` → this request was absorbed into a coalesced train. **On the
+  `request_id` arm** (always submission-scoped) follow the successor directly. **On the unscoped
+  arms (`poll_by` `"branch"` or `"task_id"`)** this is UNCONFIRMED per the staleness guard above —
+  but **that arm's `superseded` is permanent by construction, not merely stale: it will never
+  itself turn `done`.** Nothing overwrites it — the absorbed member's own `merge_finalized` record
+  is written under its own branch/task keys at absorption time
   (`orchestrator/src/orchestrator/merge_lane/intake.py::enqueue_merge_request`, its `_on_finalized` callback), the train instead lands
   under a brand-new `GroupMergeRequest` that bypasses `enqueue_merge_request` via direct queue
   surgery (`orchestrator/src/orchestrator/merge_lane/worker.py::SpeculativeMergeWorker._maybe_coalesce_waiting_singles`), and
   `orchestrator/src/orchestrator/harness.py::mark_member_done` flips scheduler status without
   writing a merge record. Because the durable tiers keep serving that stale hit, Tier 3.5's git-authority
   probe — gated behind a durable-tier *miss* (`escalation/server.py:2407-2420`) — never runs to
-  correct it. So for a coalesce absorption, treat the canonical ancestry check plus the two
-  landing signals below as the **primary** confirmation, not a post-timeout fallback; reserve
-  resuming branch-handle polling for the derail/re-drive case below, where the orchestrator
-  itself re-lands or re-dispatches the member. (A generation-advance `mr-*` successor is
-  simpler: it is enqueued the normal way,
-  `orchestrator/src/orchestrator/merge_lane/worker.py::_maybe_auto_chain_generation`, so branch/task_id polling does eventually
-  reflect its outcome there — see its dispatch below.) Once you are following a successor,
-  **never resubmit and never direct-merge, on any arm**, while it is still unresolved — it may
-  already be in flight and either would race it. `superseded_by` names one of two shapes:
+  correct it. So treat the canonical ancestry check plus the two landing signals below as the
+  **primary** confirmation, not a post-timeout fallback; reserve resuming branch-handle polling
+  for the derail/re-drive case below, where the orchestrator itself re-lands or re-dispatches the
+  member. Once you are following a successor, **never resubmit and never direct-merge, on any
+  arm**, while it is still unresolved — it may already be in flight and either would race it.
 
-  - **`mr-*` id** (generation-advance path — a plain resubmission of *this same task* at a newer
-    generation; not a train, nothing absorbed, nothing to re-drive). A real request id. Poll it:
-    ```
-    mcp__escalation__merge_status(request_id="<superseded_by value>")
-    ```
-    with the same 15 s→60 s backoff. This successor is not your own submission, so bound the
-    poll with its own 20-minute wall-clock ceiling rather than waiting unbounded. While it is
-    still unresolved the never-resubmit rule above holds — do not act on a non-terminal poll.
-    Once it reaches a terminal state, dispatch on that outcome:
-    - `done` → landed. This successor merges the same single branch (no tip/train distinction),
-      so the standard polled-done procedure above applies directly, including its
-      event-store `merge_sha` rule: this is a `request_id`-arm poll of a solo request, which
-      can itself land rebased.
-    - `conflict` or `blocked` → the successor has now failed on its own terms, and nothing
-      auto-retries it — `_redrive_coalesce_members` is gated on
-      `isinstance(req, GroupMergeRequest)` and the train id starting with `coalesce-`
-      (`orchestrator/src/orchestrator/merge_lane/worker.py::SpeculativeMergeWorker._merger_loop`), neither of which holds for
-      a generation-advance successor. Fix in the worktree, rebase on main, and resubmit — the
-      standard *Polled terminal failures* remediation, loop back to step 7. (Both states are
-      reachable here: this successor is an ordinary solo merge through `classify_and_merge`,
-      which returns `conflict` (`merge_lane/worker.py::classify_and_merge`) and which
-      `escalation/src/escalation/merge_status_answer.py::map_terminal_state` passes through
-      unchanged. The conflict→`blocked` collapse
-      (`merge_lane/worker.py::_do_train_merge`) is inside `_do_train_merge` — train path only.)
-    - `abandoned` → stop and report to the human. Do not resubmit; the resubmission may have
-      been cancelled deliberately.
-    - `superseded` → the successor was itself superseded (a further generation advance, or
-      absorption into a train). Re-read its `superseded_by` and re-enter this bullet from the
-      top against that value; the 20-minute ceiling is shared across the whole chain.
-    - an epistemic state → a wait-state reason per
-      [the shared reason switch](../_shared/merge-status-reasons.md#the-switch) keeps polling
-      this successor within its ceiling; any other reason goes straight to the branch-handle
-      fallback below. Do **not** apply *Polled epistemic answers*' resubmit disposition: the
-      successor may still be in flight, which is the double-merge race this bullet exists to
-      forbid.
-  - **`coalesce-*` id** (coalesce-train path) — this names the *train*, not a request. Polling
-    it by `request_id` answers `stale_record` with reason `coalesce_train_id` — a member's
-    absorption record, never your outcome. Do not poll it by `request_id`; take the
-    branch-handle fallback below.
-
-  For the `coalesce-*` case, or an `mr-*` poll whose epistemic answer is not a wait state or
-  that is still unresolved at its 20-minute ceiling: **do not fall through to *Polled epistemic
-  answers*' resubmit disposition** — it resubmits, which is exactly the race this bullet exists
-  to forbid. Instead stop polling by `request_id` and fall back to the `branch` handle plus the
+  `superseded_by` is a `coalesce-*` id, and it names the *train*, not a request. Polling it by
+  `request_id` answers `stale_record` with reason `coalesce_train_id` — a member's absorption
+  record, never your outcome. Do not poll it by `request_id`, and **do not fall through to
+  *Polled epistemic answers*' resubmit disposition** — it resubmits, which is exactly the race
+  this bullet exists to forbid. Instead fall back to the `branch` handle plus the
   [canonical ancestry check](#branch-on-main) — including
   [`skills/_shared/deriving-landed-sha.md`](../_shared/deriving-landed-sha.md#step-1)'s
   exact-subject merge-marker search on the rc=128 arm:
@@ -742,7 +696,7 @@ The merge procedure is iterative — don't assume one pass will be enough:
 
   <a id="resumed-poll"></a>**Resumed-poll terminal set.** Wherever this section sends you to
   branch-handle polling with a `superseded` hit already in hand — after an rc=1 ancestry read
-  (the case below), or because its `superseded_by` was unpollable or never resolved — drop
+  (the case below), or because its `superseded_by` cannot be polled — drop
   `superseded` from the terminal set for that resumed loop. The branch handle will otherwise
   re-serve the identical record on tick 1, `accept_terminal` accepts it unconditionally, and you
   bounce straight back into the bullet you came from — a ping-pong that burns the entire
@@ -803,12 +757,12 @@ The merge procedure is iterative — don't assume one pass will be enough:
     (do not try to poll or follow it), resume branch-handle polling **under the
     [resumed-poll terminal set](#resumed-poll)**, and on every tick consult the two landing signals
     below, which are consultable under rc=1 on this arm exactly as they are under
-    rc=128-with-empty-marker. (**Outside** the `coalesce-*` arm — an `mr-*` successor, or no train
-    absorption anywhere in this task's history — rc=1 keeps its ordinary reading of "not landed
+    rc=128-with-empty-marker. (**Outside** the `coalesce-*` arm — no train absorption anywhere
+    in this task's history — rc=1 keeps its ordinary reading of "not landed
     **yet**", the signals below do not apply, and stop-and-report only once rc=1 still holds at that
     loop's 20-minute ceiling; the exception is the ladder's
     [rebased-solo-landing arm](../_shared/deriving-landed-sha.md#rebased-solo-landing), since a solo
-    `mr-*` successor can itself land rebased. Signal (a) is not even derivable there: there is no
+    request can itself land rebased. Signal (a) is not even derivable there: there is no
     `coalesce-<TIP_ID>-<hex>` id to parse a TIP_ID from.)
   - There are exactly **two** affirmative landing signals, and only these two:
     **(a)** the **tip's** merge marker on main — [step 1](../_shared/deriving-landed-sha.md#step-1)'s

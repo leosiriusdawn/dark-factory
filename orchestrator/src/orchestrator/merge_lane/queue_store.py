@@ -98,12 +98,11 @@ def survives_restart(result: asyncio.Future[MergeOutcome]) -> bool:
     (pinned by orchestrator/tests/test_merge_future_survives_hard_cancel.py).
 
     Nor does a ``done``, ``superseded`` or other ``blocked`` outcome
-    (drop-guard, ENOSPC, merge conflict, merger error, verification error,
-    chain-generation bound), or an exception. Those failures are deterministic,
-    so keeping them would retry them on every restart and grow
-    ``merge_queue.json`` without bound. A Future still pending has settled
-    nothing and does not count. A true process crash never asks: the journal
-    entry recorded at admission simply stays.
+    (drop-guard, ENOSPC, merge conflict, merger error, verification error), or
+    an exception. Those failures are deterministic, so keeping them would retry
+    them on every restart and grow ``merge_queue.json`` without bound. A Future
+    still pending has settled nothing and does not count. A true process crash
+    never asks: the journal entry recorded at admission simply stays.
 
     intake.py::enqueue_merge_request writes merge_suspended rather than
     merge_finalized on the same predicate, so a kept request finalizes once;

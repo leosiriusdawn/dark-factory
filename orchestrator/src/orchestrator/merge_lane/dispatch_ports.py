@@ -17,7 +17,7 @@ from __future__ import annotations
 from collections.abc import Awaitable, Callable, Collection, MutableMapping
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Protocol
+from typing import Any
 
 from orchestrator.event_store import EventStore
 from orchestrator.merge_lane.batch_state import EntryVerdict
@@ -98,7 +98,6 @@ class ChainPlanning:
     """Where a dispatch verifies and the deep-chain policy state its verdict
     feeds (λ, ``ChainPlanner``)."""
 
-    probe_placement: Callable[[RealMergeItem], ProbeAttribution | None]
     deep_chain_placement: Callable[[RealMergeItem, int, bool], DeepPlacement]
     """``(item, frontier_depth, verify_is_local)``: decide the chain and
     reserve its links; never awaits."""
@@ -115,16 +114,6 @@ class ChainPlanning:
     """A raised batch verify's owner verifies alone until it leaves the lane."""
     end_chain_reservation: Callable[[str], None]
     """End the owner's chain reservation as not all landed."""
-
-
-class ProbeAttribution(Protocol):
-    """A firing probe's facts: the depth label and base it attributes a dispatch to."""
-
-    @property
-    def depth(self) -> int: ...
-
-    @property
-    def base(self) -> str: ...
 
 
 @dataclass(frozen=True)

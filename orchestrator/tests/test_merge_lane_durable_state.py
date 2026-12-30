@@ -17,7 +17,6 @@ import pytest
 
 from orchestrator.merge_lane.durable_state import (
     MERGE_QUEUE_RESIDENCY_BOUND,
-    RECENT_VERIFY_MAX_AGE,
     BudgetKind,
     LaneDurableState,
 )
@@ -79,16 +78,43 @@ class TestBudgetCounters:
             assert dict(restarted.counters(kind)) == {'subject-a': count}
 
     def test_a_removal_is_durable_across_a_restart(self, tmp_path: Path) -> None:
-        first = LaneDurableState(tmp_path, now=_at(_T0)).counters(BudgetKind.CHAIN_GENERATION)
+        first = LaneDurableState(tmp_path, now=_at(_T0)).counters(BudgetKind.CONFLICT_BOUNCE)
         first['task/591'] = 2
         first['task/592'] = 1
         first.pop('task/591')
-        second = LaneDurableState(tmp_path, now=_at(_T0)).counters(BudgetKind.CHAIN_GENERATION)
+        second = LaneDurableState(tmp_path, now=_at(_T0)).counters(BudgetKind.CONFLICT_BOUNCE)
         del second['task/592']
 
-        third = LaneDurableState(tmp_path, now=_at(_T0)).counters(BudgetKind.CHAIN_GENERATION)
+        third = LaneDurableState(tmp_path, now=_at(_T0)).counters(BudgetKind.CONFLICT_BOUNCE)
 
         assert dict(third) == {}
+
+    def test_rows_of_retired_kinds_are_read_by_no_budget(self, tmp_path: Path) -> None:
+        """A sidecar an older lane wrote keeps its live counts; the retired rows are inert."""
+        LaneDurableState(tmp_path, now=_at(_T0)).counters(BudgetKind.CONFLICT_BOUNCE)['task/591'] = 1
+        sidecar = tmp_path / 'lane_state.json'
+        stored = json.loads(sidecar.read_text(encoding='utf-8'))
+        [live_row] = stored.values()
+        written_at = live_row['updated_at']
+        stored[json.dumps(['chain_generation', 'task/591'])] = {
+            'value': {'kind': 'chain_generation', 'subject': 'task/591', 'count': 2},
+            'updated_at': written_at,
+        }
+        stored['probe_history'] = {
+            'value': {'outcomes': [{'passed': True, 'at': written_at}], 'round': 0},
+            'updated_at': written_at,
+        }
+        sidecar.write_text(json.dumps(stored), encoding='utf-8')
+
+        restarted = LaneDurableState(tmp_path, now=_at(_T0))
+
+        assert {kind: dict(restarted.counters(kind)) for kind in BudgetKind} == {
+            kind: {'task/591': 1} if kind is BudgetKind.CONFLICT_BOUNCE else {}
+            for kind in BudgetKind
+        }
+        restarted.counters(BudgetKind.VERIFY_TIMEOUT)['591'] = 3
+        reloaded = LaneDurableState(tmp_path, now=_at(_T0))
+        assert dict(reloaded.counters(BudgetKind.VERIFY_TIMEOUT)) == {'591': 3}
 
     def test_a_row_untouched_past_the_residency_bound_reads_as_absent(
         self, tmp_path: Path,
@@ -138,95 +164,10 @@ class TestBudgetCounters:
         monkeypatch.chdir(tmp_path)
         state = LaneDurableState(None, now=_at(_T0))
         state.counters(BudgetKind.VERIFY_FULL_DISK)['591'] = 1
-        state.probe_history(window=3).record(True)
         state.operator_halt.save(OperatorHalt('maint', None, 1.0))
 
         assert state.counters(BudgetKind.VERIFY_FULL_DISK)['591'] == 1
         assert list(tmp_path.iterdir()) == []
-
-
-class TestProbeHistory:
-    def test_the_fail_rate_is_none_until_an_outcome_is_recorded(self, tmp_path: Path) -> None:
-        history = LaneDurableState(tmp_path, now=_at(_T0)).probe_history(window=20)
-        assert history.fail_rate() is None
-        for passed in [True, True, False, True, False]:
-            history.record(passed)
-        assert history.fail_rate() == pytest.approx(2 / 5)
-
-    def test_the_window_keeps_the_newest_outcomes(self, tmp_path: Path) -> None:
-        history = LaneDurableState(tmp_path, now=_at(_T0)).probe_history(window=3)
-        assert history.window == 3
-        for _ in range(3):
-            history.record(False)
-        assert history.fail_rate() == 1.0
-        for _ in range(3):
-            history.record(True)
-        assert history.fail_rate() == 0.0
-        history.record(False)
-        assert history.to_wire()['outcomes'] == [True, True, False]
-
-    def test_the_probe_round_and_the_outcomes_survive_a_restart(self, tmp_path: Path) -> None:
-        history = LaneDurableState(tmp_path, now=_at(_T0)).probe_history(window=20)
-        assert [history.take_round() for _ in range(3)] == [0, 1, 2]
-        history.record(False)
-        history.record(True)
-
-        restarted = LaneDurableState(
-            tmp_path, now=_at(_T0 + timedelta(hours=1)),
-        ).probe_history(window=20)
-
-        assert restarted.probe_round == 3
-        assert restarted.take_round() == 3
-        assert restarted.to_wire()['outcomes'] == [False, True]
-
-    def test_outcomes_older_than_the_max_age_are_not_loaded(self, tmp_path: Path) -> None:
-        clock = _Clock()
-        history = LaneDurableState(tmp_path, now=clock.now).probe_history(window=20)
-        history.record(False)
-        clock.at(_T0 + timedelta(hours=2))
-        history.record(True)
-        clock.at(_T0 + timedelta(hours=4))
-        history.record(False)
-
-        restart_at = _T0 + RECENT_VERIFY_MAX_AGE + timedelta(minutes=1)
-        restarted = LaneDurableState(tmp_path, now=_at(restart_at)).probe_history(window=20)
-
-        assert restarted.to_wire()['outcomes'] == [True, False]
-
-    def test_a_restart_loads_only_the_newest_window_of_outcomes(self, tmp_path: Path) -> None:
-        history = LaneDurableState(tmp_path, now=_at(_T0)).probe_history(window=20)
-        for passed in [False, False, True]:
-            history.record(passed)
-
-        restarted = LaneDurableState(tmp_path, now=_at(_T0)).probe_history(window=2)
-
-        assert restarted.to_wire()['outcomes'] == [False, True]
-
-    @pytest.mark.parametrize('outcomes', [5, True], ids=['an-int', 'a-bool'])
-    def test_stored_outcomes_that_are_not_a_list_load_as_an_empty_window(
-        self, tmp_path: Path, outcomes: object,
-    ) -> None:
-        history = LaneDurableState(tmp_path, now=_at(_T0)).probe_history(window=20)
-        history.record(False)
-        history.take_round()
-        sidecar = tmp_path / 'lane_state.json'
-        stored = json.loads(sidecar.read_text(encoding='utf-8'))
-        stored['probe_history']['value']['outcomes'] = outcomes
-        sidecar.write_text(json.dumps(stored), encoding='utf-8')
-
-        restarted = LaneDurableState(tmp_path, now=_at(_T0)).probe_history(window=20)
-
-        assert restarted.to_wire() == {'outcomes': [], 'fail_rate': None, 'probe_round': 1}
-
-    def test_its_wire_shape(self, tmp_path: Path) -> None:
-        history = LaneDurableState(tmp_path, now=_at(_T0)).probe_history(window=20)
-        assert history.to_wire() == {'outcomes': [], 'fail_rate': None, 'probe_round': 0}
-        history.record(True)
-        history.record(False)
-        history.take_round()
-        assert history.to_wire() == {
-            'outcomes': [True, False], 'fail_rate': 0.5, 'probe_round': 1,
-        }
 
 
 class TestPersistedOperatorHalt:

@@ -129,7 +129,6 @@ JOURNAL = Restored(JOURNAL_FILE, RestartTest(SCENES, 'test_a_recovered_request_c
 JOURNAL_STORE = Restored(JOURNAL_FILE, RestartTest(
     TESTS + 'test_merge_queue_journal_admission.py', 'test_a_request_accepted_but_never_buffered_comes_back_after_a_restart'))
 LANE_STATE_ROWS = RestartTest(DURABLE, 'TestBudgetCounters::test_a_restart_reads_every_kinds_counts')
-PROBE_WINDOW = Restored('lane_state.json', RestartTest(BUDGETS, 'TestRecentVerifyWindowSurvivesARestart::test_the_window_comes_back_unless_it_is_stale'))
 OPERATOR_HALT = Restored('operator_halt.json', RestartTest(BUDGETS, 'TestOperatorHaltSurvivesARestart::test_the_halt_holds_until_it_is_lifted'))
 HOST_MEMBERSHIP = Rebuilt('the declared verify hosts (the roster file, or an inline verify_runners block)', RestartTest(
     TESTS + 'test_harness_verify_host_reload.py',
@@ -178,14 +177,11 @@ ENTRIES: Entries = (
     *_held('drift_state.py', 'DriftStateStore', ('_in_memory',), NotSchedulingState("the store's stand-in when it has no path; with a path the state lives in its file")),
     *_held('durable_state.py', 'BudgetCounters', ('_kind',), WIRED),
     *_held('durable_state.py', 'BudgetCounters', ('_rows',), _lane_budget('every budget kind', LANE_STATE_ROWS)),
-    *_held('durable_state.py', 'LaneDurableState', ('_now',), WIRED),
     *_held('durable_state.py', 'LaneDurableState', ('_rows',), _lane_budget('every row', LANE_STATE_ROWS)),
     *_held('durable_state.py', 'LaneDurableState', ('operator_halt',), OPERATOR_HALT),
     *_held('durable_state.py', 'PersistedOperatorHalt', ('_path',), WIRED),
     *_held('durable_state.py', 'PersistedOperatorHalt', ('_rows',), Restored('operator_halt.json', RestartTest(
         DURABLE, 'TestPersistedOperatorHalt::test_a_saved_halt_loads_after_a_restart'))),
-    *_held('durable_state.py', 'ProbeHistory', ('_now', '_window'), WIRED),
-    *_held('durable_state.py', 'ProbeHistory', ('_outcomes', '_round', '_rows'), PROBE_WINDOW),
     *_held('finalize_head_liveness.py', 'PhantomHeadMonitor', ('_episodes',), OBSERVED),
     *_held('gate_reaper_watch.py', 'GateReaperWatch', ('_escalation_queue',), WIRED),
     *_held('gate_reaper_watch.py', 'GateReaperWatch', ('_tracks',), OBSERVED),
@@ -353,7 +349,7 @@ ENTRIES: Entries = (
         '_verifier', '_clock', '_escalation', '_merge_evidence', '_task_metadata', '_provenance_conflict_sink',
         '_train_callback_factory', '_shadow_state_path', '_reprobe_interval_s',
         '_remote_runners', '_shutdown_timeout', '_heartbeat_interval_s', '_reap_interval_s', '_reap_sweep_timeout_s',
-        '_task_priority', '_max_loop_restarts', '_loop_restart_window_s', '_restart_clock', 'main_fix_filer'), WIRED),
+        '_max_loop_restarts', '_loop_restart_window_s', '_restart_clock', 'main_fix_filer'), WIRED),
     *_held('worker.py', 'SpeculativeMergeWorker', (
         '_batch_state', '_rate_window', '_scan_queue', '_drift', '_landed_outbox', '_lifecycle', '_host_quarantine',
         '_host_allocator', '_dead_base_commits', '_lineage_shadow', '_verify_durations', '_cancelled_dispatches',
@@ -375,10 +371,8 @@ ENTRIES: Entries = (
         BUDGETS, 'TestRetryBudgetsSurviveARestart::test_a_landing_keeps_the_cas_retries_it_spent_before_a_kill'))),
     *_held('worker.py', 'SpeculativeMergeWorker', ('_post_merge_verify_timeouts',), _lane_budget('verify timeouts', RestartTest(
         BUDGETS, 'TestRetryBudgetsSurviveARestart::test_a_tasks_verify_timeouts_carry_into_the_next_process'))),
-    *_held('worker.py', 'SpeculativeMergeWorker', (
-        '_post_merge_verify_enospc_retries', '_generation_chain_counts'),
+    *_held('worker.py', 'SpeculativeMergeWorker', ('_post_merge_verify_enospc_retries',),
         _lane_budget('its budget kind', LANE_STATE_ROWS)),
-    *_held('worker.py', 'SpeculativeMergeWorker', ('_probe_history',), PROBE_WINDOW),
     *_held('worker.py', 'SpeculativeMergeWorker', (
         '_contended_lease_requeues', '_contended_lease_first_defer_at', '_contended_lease_last_defer_at'), CONTENDED),
     *_held('worker.py', 'SpeculativeMergeWorker', (

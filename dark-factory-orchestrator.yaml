@@ -2091,30 +2091,6 @@ git:
       fix_task_priority: "low"
       names_tests: false
 
-# Variable-depth speculative verify placement (task 2359) — ACTIVATE the deep
-# probe (operator decision, 2026-07-19). probe_fraction=0.5: half of second-slot
-# dispatch rounds target a deeper already-built speculative stack (probe_depths
-# default [2,3,5,8]) instead of the adjacent depth-1 stack, producing genuine
-# depth≥2 merge_verify records (labelled by task 2340's depth field) so
-# scripts/analyze_speculation_depth.py can print the deep P(pass|depth) curve that
-# validates/refutes N*≈20. suppress_flake_rate=0.40 lifts the thrash guard above
-# the shared host's ~0.33 per-attempt verify fail rate so the probe actually fires
-# (the 0.30 default sat at/below the flake floor and self-suppressed).
-# NOTE: 0.5 is ~5x the 2359 design-suggested bound (≤0.1); a failed deep probe
-# skips the safe depth-1 item, so this trades throughput for curve data. Green-tier
-# hot-reloadable (RELOADABLE_FIELDS) — live via mcp__escalation__reload_config, no
-# restart; probe_fraction=0.0 reverts byte-identically.
-# DEACTIVATED 2026-07-23 (operator decision): the probe CANNOT produce genuine
-# depth≥2 records under K=2 — build-ahead is capped at speculation_depth, so
-# probe_depths 3/5/8 never pass select_probe_depth's availability guard, and a
-# firing d=2 probe is attribution-only (ProbePlacement Phase-1 limitation) with
-# an off-by-one label: it relabels an ordinary 2-item adjacent verify as depth=2,
-# corrupting analyze_speculation_depth.py's depth calibration. Deep P(pass|d) is
-# being measured instead by the offline replay study (reify-replay-study unit).
-speculation_probe:
-  probe_fraction: 0.0
-  suppress_flake_rate: 0.40
-
 # Attended-mode B3 (low-risk auto-unblock) ON — Leo, 2026-09-25, after the gate check in
 # plans/escalation-watcher-prompting-study-2026-09-23.md. SKILL-FACING: read by the
 # interactive L2 watcher session (skills/escalation-watcher/SKILL.md "Applicability"),

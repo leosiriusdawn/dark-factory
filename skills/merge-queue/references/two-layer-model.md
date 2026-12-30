@@ -239,9 +239,9 @@ functions, the `merge_attempt` event emitter they share with the worker, and the
 types and gate-owned reason-prefix constants live in
 `orchestrator/src/orchestrator/merge_lane/gates.py` (task β of
 `plans/merge-queue-modularization-invariants-prd.md`; moved from `merge_gates.py` by task 5036).
-Also here since task 5036 (formerly worker-resident): `AUTO_CHAIN_GENERATIONS_ENABLED`,
-`_run_unscoped_typechecks` + `_POST_MERGE_PYRIGHT_MAX_DETAIL`, `_emit_merge_attempt`,
-`_elapsed_ms` and `_MAX_EVENT_EVIDENCE_ITEMS`.
+Also here since task 5036 (formerly worker-resident): `_run_unscoped_typechecks` +
+`_POST_MERGE_PYRIGHT_MAX_DETAIL`, `_emit_merge_attempt`, `_elapsed_ms` and
+`_MAX_EVENT_EVIDENCE_ITEMS`.
 
 **Open Q1 (resolved NO):** verify *execution* stays out of this module, which owns gate *policy*
 only. Since task 5040 (§7.9) it lives in `merge_lane/post_merge_verify.py::run_post_merge_verify`,
@@ -249,7 +249,7 @@ only. Since task 5040 (§7.9) it lives in `merge_lane/post_merge_verify.py::run_
 `merge_lane/verify_failure_outcome.py::verify_hit_enospc`; `_ensure_verify_disk_space` is still
 `merge_lane/worker.py::_ensure_verify_disk_space`, handed to the verify as its disk guard. This
 module never imports the worker: where a gate needs a worker function the worker injects it — the re-verify through `_reverify_rebased_tree`'s `run_post_merge_verify`
-parameter, the γ2 auto-chain through `_GenerationChainContext`.
+parameter.
 
 | Symbol | Location | Description |
 |--------|----------|-------------|
@@ -260,7 +260,6 @@ parameter, the γ2 auto-chain through `_GenerationChainContext`.
 | `DropGuardResult` | merge_lane/gates.py | Structured return value from `_check_plan_targets_in_tree` |
 | `PlanFilesTouchedResult` | merge_lane/gates.py | Structured return value from `_check_plan_files_touched_in_branch`; `touched_set_error` set means the branch history was unreadable, so every declared entry is listed unmeasured (task 3918) |
 | `PostMergePyrightResult` | merge_lane/gates.py | Structured return value from `_check_post_merge_pyright` / `_run_unscoped_typechecks` |
-| `_GenerationChainContext` | merge_lane/gates.py | Bundle passed into `_finalize_advanced_merge` for γ2 auto-chaining (queue + counters + chain step) |
 | `_OVERLAP_GIT_ERROR_SENTINEL` | merge_lane/gates.py | Fail-CLOSED sentinel returned by `_rebase_delta_touched_overlap` on a git error |
 | `_check_plan_targets_in_tree()` | merge_lane/gates.py | Drop-guard: files on task HEAD but dropped from the merge commit |
 | `_normalize_plan_path()` | merge_lane/gates.py | Git-canonical form of a declared plan path (helper of the plan-files-touched gate) |
@@ -288,7 +287,6 @@ parameter, the γ2 auto-chain through `_GenerationChainContext`.
 | `_commit_is_linear()` | merge_lane/gates.py | True iff a commit has ≤1 parent (task-1928 worktree-HEAD-fallback fail-safe gate) |
 | `_finalize_advanced_merge()` | merge_lane/gates.py | Post-advance success block: runs the equivalence + pyright gates, returns `MergeOutcome` |
 | `_map_advance_failure()` | merge_lane/gates.py | `advance_main` failure-result → `MergeOutcome` mapping shared by both workers |
-| `AUTO_CHAIN_GENERATIONS_ENABLED` | merge_lane/gates.py | γ2 auto-chain kill switch (module-level bool, default `False`); moved out of the worker, task 5036 |
 | `_run_unscoped_typechecks()` | merge_lane/gates.py | Unscoped package-wide type-check runner behind `_check_post_merge_pyright`; moved out of the worker, task 5036 |
 | `_POST_MERGE_PYRIGHT_MAX_DETAIL` | merge_lane/gates.py | Character cap on `PostMergePyrightResult.detail` |
 | `_emit_merge_attempt()` | merge_lane/gates.py | `merge_attempt` event emitter shared by the gates and the worker; moved out of the worker, task 5036 |

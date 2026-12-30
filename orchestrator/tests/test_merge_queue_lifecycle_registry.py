@@ -2338,9 +2338,9 @@ class TestSentinelExitLeavesNoLiveItemsResidue:
 # ---------------------------------------------------------------------------
 # step-11 RED / step-12 GREEN: wiring-completeness proof (BEFORE repoint) —
 # every dequeued request_id must reach TERMINAL with no leaks across the
-# stop() drains, the two abandon/detach-drop sites, and
-# the auto-chain parent-superseded path; the registry's non-terminal set must
-# agree with snapshot()['entries'] at several sampling points.
+# stop() drains and the two abandon/detach-drop sites; the registry's
+# non-terminal set must agree with snapshot()['entries'] at several sampling
+# points.
 # ---------------------------------------------------------------------------
 
 

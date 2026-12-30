@@ -143,7 +143,6 @@ class _Placement:
 
     facts: MergeVerifyDispatchFacts
     depth: int
-    probe_base: str | None
     plan: ChainPlan | None
     rule_plan: RulePlan | None
     divergence: VerifyBaseDivergence | None
@@ -337,7 +336,6 @@ class VerifyDispatcher:
         item: RealMergeItem,
         lease: Any,  # HostLease
         depth: int | None = None,
-        probe_base: str | None = None,
         *,
         chain_items: int = 1,
         chain: ChainResult | None = None,
@@ -348,14 +346,14 @@ class VerifyDispatcher:
     ) -> InflightVerifyResult:
         """Verify *item* on *lease*; see :class:`InflightVerifyCall` for the arguments.
 
-        The positional arity stays four so the ``(item, lease, depth=None,
-        probe_base=None, **_kw)`` stand-ins across the suite stay compatible.
+        The positional arity stays three so the ``(item, lease, depth=None,
+        **_kw)`` stand-ins across the suite stay compatible.
         A local lease swaps onto the warm lane and counts the attempt; a
         remote one dispatches on ``lease.runner``. A RunnerUnavailable benches
         the host and returns RUNNER_UNAVAILABLE for the caller to re-dispatch.
         """
         call = InflightVerifyCall(
-            item=item, lease=lease, depth=depth, probe_base=probe_base,
+            item=item, lease=lease, depth=depth,
             chain_items=chain_items, chain=chain, verify_wt=verify_wt,
             entry_slot=entry_slot, dispatch_facts=dispatch_facts, planned_build=planned_build,
         )
@@ -720,10 +718,10 @@ class VerifyDispatcher:
     ) -> _Placement:
         """Decide this held-lease dispatch's facts, depth label and deep chain plan.
 
-        A firing probe relabels only the depth and attributed base, never the
-        tree verified (``worker.py::ProbePlacement``). The plan reserves its
-        links, so it is the last call, after every await: no await separates
-        the reservation from the verify task that builds the chain (task 7824).
+        The depth label is the height of the verify frontier ahead of *item*.
+        The plan reserves its links, so it is the last call, after every await:
+        no await separates the reservation from the verify task that builds the
+        chain (task 7824).
         """
         divergence, guard_main = await self._observe_verify_base(item)
         base_on_main = await self._base_on_main(item, guard_main)
@@ -735,13 +733,11 @@ class VerifyDispatcher:
                 stacked_on=stacked_on, rebased_heads=rebased_heads,
             ),
         )
-        probe = self._chain_planning.probe_placement(item)
-        depth = probe.depth if probe is not None else self._frontier.frontier_depth()
+        depth = self._frontier.frontier_depth()
         deep = self._chain_planning.deep_chain_placement(item, depth, lease.is_local)
         return _Placement(
             facts=facts.with_chain_depth_reason(deep.depth_reason).with_anchor_reason(anchor_reason),
             depth=depth,
-            probe_base=probe.base if probe is not None else None,
             plan=deep.plan,
             rule_plan=deep.rule_plan,
             divergence=divergence,
@@ -814,7 +810,7 @@ class VerifyDispatcher:
             self._custody.release_at_verdict(
                 functools.partial(
                     self.run_inflight_verify,
-                    item, lease, depth=placement.depth, probe_base=placement.probe_base,
+                    item, lease, depth=placement.depth,
                     chain_items=1, verify_wt=verify_wt, entry_slot=entry_slot,
                     dispatch_facts=placement.facts, planned_build=planned_build,
                 ),

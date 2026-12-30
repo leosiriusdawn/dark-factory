@@ -1,4 +1,4 @@
-"""The merge lane's budgets, recent-verify window and operator halt survive a restart (task 11061).
+"""The merge lane's budgets and operator halt survive a restart (task 11061).
 
 PRD ``plans/merge-pool-batches-prd.md`` ruling L12, row κ of section 8: what
 the lane has spent or been told must not be refunded or forgotten because the
@@ -11,7 +11,6 @@ from __future__ import annotations
 
 import asyncio
 import enum
-from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -24,7 +23,6 @@ from _merge_lane_fakes import (
     ProcessEnd,
     RestartScene,
     branch_merge_request,
-    fails,
     hangs_until,
     killed,
     lane_entry,
@@ -359,48 +357,6 @@ class TestDocsLandingRetriesSurviveARestart:
         assert control.lane == 'docs'
         assert landed.status == 'done'
         assert git_ops.calls == 3
-
-
-T0 = datetime(2026, 12, 26, 9, 0, tzinfo=UTC)
-
-
-def _durable_at(scene: RestartScene, instant: datetime) -> LaneDurableState:
-    return LaneDurableState.for_project(scene.git_ops.project_root, now=lambda: instant)
-
-
-def _recent_verify(lane: MergeLane) -> dict[str, Any]:
-    return lane.snapshot()['speculation']['recent_verify']
-
-
-class TestRecentVerifyWindowSurvivesARestart:
-    async def test_the_window_comes_back_unless_it_is_stale(self, tmp_path: Path) -> None:
-        scene = _scene(tmp_path)
-        green = await branch_merge_request(scene.git_ops, scene.config, 'green', filename='green.txt')
-        red = await branch_merge_request(scene.git_ops, scene.config, 'red', filename='red.txt')
-        verifier = FakeVerifier(scripts={'red': fails(category='test_failure', summary='red is red')})
-        queue: asyncio.Queue[Any] = asyncio.Queue()
-        first = scene.lane(
-            queue, run_id='first', verifier=verifier, durable_state=_durable_at(scene, T0),
-        )
-        async with running_lane(first) as run:
-            queue.put_nowait(green)
-            assert (await run.outcome(green)).status == 'done'
-            queue.put_nowait(red)
-            assert (await run.outcome(red)).status == 'blocked'
-            before = _recent_verify(first)
-
-        second, _, _ = await scene.restarted(
-            run_id='second', durable_state=_durable_at(scene, T0 + timedelta(hours=1)),
-        )
-        third, _, _ = await scene.restarted(
-            run_id='third', durable_state=_durable_at(scene, T0 + timedelta(hours=9)),
-        )
-
-        assert (before['outcomes'], before['fail_rate']) == ([True, False], 0.5)
-        assert (_recent_verify(second)['outcomes'], _recent_verify(second)['fail_rate']) == (
-            [True, False], 0.5,
-        )
-        assert (_recent_verify(third)['outcomes'], _recent_verify(third)['fail_rate']) == ([], None)
 
 
 def _waits_in_its_buffer(lane: MergeLane, queue: asyncio.Queue[Any], request: MergeRequest) -> bool:
