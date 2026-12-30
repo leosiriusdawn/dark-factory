@@ -17,6 +17,7 @@ import signal
 import subprocess
 import sys
 from collections.abc import AsyncIterator, Callable, Iterator
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -32,22 +33,33 @@ from shared.proc_group import pid_running
 from orchestrator.agent_execution import AgentAttemptSpec
 from orchestrator.agent_frame_stream import open_pipes
 from orchestrator.agent_protocol import (
+    Acknowledge,
     Cancel,
     Completed,
     ExitEvidence,
+    Fault,
+    FaultCode,
+    Frame,
+    FrameBase,
+    FrameDecoder,
     Heartbeat,
+    Inspect,
     Interrupted,
     NotLaunched,
     OutputKind,
     Phase,
     Progress,
     Ready,
+    Reap,
     RequestRef,
     Seal,
     SealedManifest,
     Side,
+    Start,
     Started,
+    Status,
     TransportPolicy,
+    encode_frame,
 )
 from orchestrator.agent_worker import worker_identity
 from orchestrator.agent_worker_store import StoredAttempt, WorkerStore
@@ -131,11 +143,8 @@ class _Machine:
         log = self._logs / f'worker-{len(self._processes)}.stderr'
         with log.open('wb') as stderr:
             process = subprocess.Popen(
-                [sys.executable, '-m', 'orchestrator.agent_worker', '--root', str(self.root),
-                 '--repository', str(self.checkouts.worker), '--heartbeat-secs', str(heartbeat_secs),
-                 '--lease-secs', str(lease_secs)],
-                stdin=to_worker[0], stdout=from_worker[1], stderr=stderr,
-                env={**os.environ, 'HOME': str(self.home), 'CLAUDE_BINARY': str(self._claude)},
+                [*self._command(), '--heartbeat-secs', str(heartbeat_secs), '--lease-secs', str(lease_secs)],
+                stdin=to_worker[0], stdout=from_worker[1], stderr=stderr, env=self._environment(),
             )
         self._processes.append(process)
         os.close(to_worker[0])
@@ -143,9 +152,30 @@ class _Machine:
         stream = await open_pipes(
             from_worker[0], to_worker[1], side=Side.CONTROLLER, policy=TransportPolicy(lease_secs=_LONG_LEASE_SECS))
         try:
-            yield _Connection(stream, spec, process=process, stderr=log)
+            async with asyncio.timeout(_WAIT_SECS):
+                yield _Connection(stream, spec, process=process, stderr=log)
         finally:
             await stream.close()
+
+    def _command(self) -> list[str]:
+        return [
+            sys.executable, '-m', 'orchestrator.agent_worker', '--root', str(self.root),
+            '--repository', str(self.checkouts.worker),
+        ]
+
+    def _environment(self) -> dict[str, str]:
+        return {**os.environ, 'HOME': str(self.home), 'CLAUDE_BINARY': str(self._claude)}
+
+    async def answers_to(self, *sent: bytes) -> tuple[int, list[Frame]]:
+        """The exit status and the frames of a worker that is sent exactly these bytes and then nothing more.
+
+        A ``FrameStream`` would refuse to send what a broken controller sends here.
+        """
+        done = await asyncio.to_thread(
+            subprocess.run, self._command(), input=b''.join(sent), capture_output=True, env=self._environment(),
+            timeout=_WAIT_SECS, check=False)
+        frames = [received.frame for received in FrameDecoder(TransportPolicy()).feed(done.stdout)]
+        return done.returncode, [frame for frame in frames if not isinstance(frame, Heartbeat)]
 
     @contextlib.asynccontextmanager
     async def started(self, spec: AgentAttemptSpec, **timing: Any) -> AsyncIterator[_Connection]:
@@ -403,3 +433,172 @@ class TestAnAttemptThatEndsByItself:
         outcome = sealed.manifest.outcome
         assert isinstance(outcome, Completed)
         assert (outcome.result.timed_out, outcome.result.transcript_turns) == (True, 0)
+
+
+def _frame(kind: type[FrameBase], spec: AgentAttemptSpec, sequence: int, **fields: Any) -> bytes:
+    frame: Any = kind(request=RequestRef.of(spec), sequence=sequence, **fields)
+    return encode_frame(frame, TransportPolicy())
+
+
+class TestALostConnectionLosesNothing:
+    async def test_a_review_that_ends_after_the_controller_left_is_collected_later(self, machine: _Machine) -> None:
+        """The observable outcome of the task: one launch, and its result is there whoever comes back for it."""
+        machine.install_cli(waits_for=_RELEASE)
+        spec = machine.spec()
+
+        async with machine.started(spec) as controller:
+            await controller.stream.close()
+            machine.release(spec)
+            assert await controller.exit_status() == 0, controller.stderr
+        async with machine.connection(spec) as second:
+            status = await second.ask()
+            manifest, files = await second.collect()
+        async with machine.connection(spec) as third:
+            again = await _collected(third)
+
+        assert (status.phase, status.manifest_digest) == (Phase.SEALED, manifest.content_digest())
+        assert isinstance(manifest.outcome, Completed) and manifest.outcome.result.success
+        assert json.loads(files[f'verdict/{_ROLE}.json'])['verdict']['summary'] == _fake_review_cli.SUMMARY
+        assert f'transcript/{spec.launch.session_id}.jsonl' in files
+        assert again == (manifest, files)
+        assert len(machine.cli_runs(spec)) == 1
+
+    async def test_a_start_that_comes_again_starts_nothing(self, machine: _Machine) -> None:
+        machine.install_cli(waits_for=_RELEASE)
+        spec = machine.spec()
+
+        async with machine.started(spec) as controller:
+            await controller.start(_CREDENTIAL)
+            running = await controller.until(Status)
+            async with machine.connection(spec) as other:
+                await other.ask()
+                await other.start(_CREDENTIAL)
+                elsewhere = await other.until(Status)
+            machine.release(spec)
+            await controller.until(Seal)
+            await controller.start(_CREDENTIAL)
+            sealed = await controller.until(Status)
+        status, answers = await machine.answers_to(
+            _frame(Inspect, spec, 1), _frame(Start, spec, 2, spec_digest='f' * 64, credential=_CREDENTIAL))
+
+        assert (running.phase, elsewhere.phase, sealed.phase) == (Phase.RUNNING, Phase.RUNNING, Phase.SEALED)
+        assert [frame.kind for frame in answers] == ['status', 'fault']
+        assert isinstance(answers[1], Fault) and answers[1].code is FaultCode.MISMATCHED_IDENTITY
+        assert status == 1
+        assert len(machine.cli_runs(spec)) == 1
+
+    @pytest.mark.parametrize(('damage', 'code'), [
+        (lambda start: start.replace(b'"start"', b'"stare"'), FaultCode.INVALID_FIELD),
+        (lambda start: start[:-9], FaultCode.TRUNCATED),
+    ], ids=['corrupted', 'cut-short'])
+    async def test_a_start_that_did_not_arrive_whole_can_be_sent_again(
+        self, machine: _Machine, damage: Callable[[bytes], bytes], code: FaultCode,
+    ) -> None:
+        spec = machine.spec()
+        async with machine.connection(spec) as controller:
+            await controller.prepare(_MANIFEST, _OBJECTS)
+            await controller.until(Ready)
+
+        start = _frame(Start, spec, 2, spec_digest=spec.content_digest(), credential=_CREDENTIAL)
+        _, answers = await machine.answers_to(_frame(Inspect, spec, 1), damage(start))
+        assert isinstance(answers[-1], Fault) and answers[-1].code is code
+        assert machine.attempt(spec).record().phase is Phase.READY
+        assert machine.cli_runs(spec) == []
+
+        async with machine.connection(spec) as controller:
+            assert (await controller.ask()).phase is Phase.READY
+            await controller.start(_CREDENTIAL)
+            sealed = await controller.until(Seal)
+
+        assert isinstance(sealed.manifest.outcome, Completed)
+        assert len(machine.cli_runs(spec)) == 1
+
+    async def test_what_a_killed_worker_left_running_is_ended_before_anything_is_said(
+        self, machine: _Machine, bystander: Any,
+    ) -> None:
+        machine.install_cli(**_STUBBORN)
+        spec = machine.spec()
+
+        async with machine.started(spec) as controller:
+            controller.process.kill()
+            await controller.exit_status()
+        [run] = machine.cli_runs(spec)
+        assert pid_running(run['pid']) and pid_running(run['descendant'])
+        async with machine.connection(spec) as later:
+            manifest, files = await _collected(later)
+
+        assert not pid_running(run['pid']) and not pid_running(run['descendant'])
+        assert bystander.poll() is None
+        assert isinstance(manifest.outcome, Interrupted)
+        assert manifest.exit_proof.evidence is ExitEvidence.PROCESS_GROUP_EMPTY
+        assert f'transcript/{spec.launch.session_id}.jsonl' in files
+        assert len(machine.cli_runs(spec)) == 1
+
+    async def test_a_cancel_of_an_older_generation_leaves_the_newer_one_running(self, machine: _Machine) -> None:
+        machine.install_cli(waits_for=_RELEASE)
+        older = machine.spec()
+        newer = machine.spec(request_id=older.identity.request_id, generation=2)
+        async with machine.connection(older) as controller:
+            await controller.prepare(_MANIFEST, _OBJECTS)
+            await controller.until(Ready)
+
+        async with machine.started(newer) as controller:
+            async with machine.connection(older) as fenced:
+                await fenced.ask()
+                await fenced.send(Cancel, reason='fenced out')
+                cancelled = await fenced.until(Seal)
+            assert (await controller.ask()).phase is Phase.RUNNING
+            machine.release(newer)
+            sealed = await controller.until(Seal)
+
+        assert cancelled.manifest.outcome == NotLaunched(reason='fenced out')
+        assert isinstance(sealed.manifest.outcome, Completed)
+
+
+class TestAReceiptReleasesTheAttempt:
+    async def test_nothing_is_removed_before_it_and_only_this_attempt_after_it(self, machine: _Machine) -> None:
+        spec, neighbour = machine.spec(), machine.spec()
+        async with machine.connection(neighbour) as controller:
+            await controller.prepare(_MANIFEST, _OBJECTS)
+            await controller.until(Ready)
+        async with machine.started(spec) as controller:
+            digest = (await controller.until(Seal)).manifest.content_digest()
+        attempt = machine.attempt(spec)
+        directory, beside = attempt.workspace_dir.parent, machine.attempt(neighbour).workspace_dir.parent
+        kept, untouched = _listing(directory), _listing(beside)
+
+        for code, *sent in (
+            (FaultCode.BAD_ORDER, _frame(Reap, spec, 2, manifest_digest=digest)),
+            (FaultCode.MISMATCHED_IDENTITY,
+             _frame(Acknowledge, spec, 2, manifest_digest='f' * 64, stored_at=datetime.now(UTC))),
+            (FaultCode.MISMATCHED_IDENTITY,
+             _frame(Acknowledge, spec, 2, manifest_digest=digest, stored_at=datetime.now(UTC)),
+             _frame(Reap, spec, 3, manifest_digest='f' * 64)),
+        ):
+            _, answers = await machine.answers_to(_frame(Inspect, spec, 1), *sent)
+            assert isinstance(answers[-1], Fault) and answers[-1].code is code
+            assert _listing(directory) == kept
+
+        async with machine.connection(spec) as controller:
+            acknowledged = await controller.ask()
+            await controller.collect()
+            await controller.send(Reap, manifest_digest=digest)
+            reaped = await controller.until(Status)
+        async with machine.connection(spec) as controller:
+            await controller.ask()
+            await controller.send(Reap, manifest_digest=digest)
+            again = await controller.until(Status)
+
+        assert acknowledged.phase is Phase.ACKNOWLEDGED
+        assert (reaped.phase, reaped.manifest_digest) == (Phase.REAPED, digest)
+        assert (again.phase, again.manifest_digest) == (Phase.REAPED, digest)
+        assert _listing(directory) == ['attempt.json']
+        assert _listing(beside) == untouched
+        worktrees = git(machine.checkouts.worker, 'worktree', 'list', '--porcelain')
+        assert str(machine.lane(neighbour)) in worktrees and str(machine.lane(spec)) not in worktrees
+        branches = git(machine.checkouts.worker, 'for-each-ref', '--format=%(refname)', 'refs/heads/task')
+        assert str(neighbour.identity.request_id) in branches and str(spec.identity.request_id) not in branches
+
+
+def _listing(directory: Path) -> list[str]:
+    return sorted(str(path.relative_to(directory)) for path in directory.rglob('*'))
