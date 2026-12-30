@@ -109,3 +109,51 @@ def classify_missing_edges(
         )
 
     return tuple(missing(uuid) for uuid in sorted(carriers))
+
+
+@dataclass(frozen=True)
+class GraphTally:
+    """``listed_twice_present`` counts stored edges carrying the loss signature, its false-positive control.
+
+    ``minting_*`` is the re-ingest unit of the LOST_TO_DEDUP edges: their
+    oldest carriers, each counted once. ``lost_held_by_older`` is None when no
+    older copy was read.
+    """
+
+    graph: str
+    episodes: int
+    stored_edges: int
+    listed_uuids: int
+    relocated: int
+    deleted_on_request: int
+    lost_to_dedup: int
+    unattributed: int
+    listed_twice_present: int
+    lost_held_by_older: int | None
+    minting_episodes: int
+    minting_content_chars: int
+
+
+def tally_graph(
+    snapshot: GraphSnapshot, missing: Sequence[MissingEdge], *, held_by_older: frozenset[str] | None,
+) -> GraphTally:
+    fates = Counter(edge.fate for edge in missing)
+    lost = [edge for edge in missing if edge.fate is EdgeFate.LOST_TO_DEDUP]
+    minting = {edge.minting_episode for edge in lost}
+    listed_twice = frozenset[str]().union(*(episode.listed_twice() for episode in snapshot.episodes))
+    return GraphTally(
+        graph=snapshot.graph,
+        episodes=len(snapshot.episodes),
+        stored_edges=len(snapshot.edge_uuids),
+        listed_uuids=len(frozenset[str]().union(*(episode.edge_uuids for episode in snapshot.episodes))),
+        relocated=fates[EdgeFate.RELOCATED],
+        deleted_on_request=fates[EdgeFate.DELETED_ON_REQUEST],
+        lost_to_dedup=len(lost),
+        unattributed=fates[EdgeFate.UNATTRIBUTED],
+        listed_twice_present=len(listed_twice & snapshot.edge_uuids),
+        lost_held_by_older=None if held_by_older is None else sum(edge.uuid in held_by_older for edge in lost),
+        minting_episodes=len(minting),
+        minting_content_chars=sum(
+            episode.content_chars for episode in snapshot.episodes if episode.uuid in minting
+        ),
+    )
