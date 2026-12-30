@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from _failing_escalations import FailingEscalations
 from _merge_lane_fakes import RecordingEscalations, lane_scene_config
 from _reviewer_trial_mining_fixtures import build_synthetic_runs_db
 from escalation.categories import EscalationCategory
@@ -102,13 +103,6 @@ class _RecordingEvents:
 
     def emit(self, event_type: EventType, **fields: Any) -> None:
         self.emitted.append((event_type, fields))
-
-
-class _FailingEscalations(RecordingEscalations):
-    """An escalation queue whose every filing raises."""
-
-    def submit(self, escalation: Any) -> None:
-        raise RuntimeError('simulated escalation-queue outage')
 
 
 def _hit_row(
@@ -313,7 +307,7 @@ class TestAlarmVerifyBaseDivergence:
         divergence = _divergence(config)
 
         with pytest.raises(RuntimeError, match='simulated escalation-queue outage'):
-            alarm_verify_base_divergence(_FailingEscalations(), divergence, event_store=events)
+            alarm_verify_base_divergence(FailingEscalations(), divergence, event_store=events)
 
         assert events.emitted == [_hit_row(divergence, l1='not_filed', escalation_id=None)]
 

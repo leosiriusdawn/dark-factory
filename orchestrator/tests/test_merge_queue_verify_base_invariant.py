@@ -6,7 +6,8 @@ DISPATCH-time property against POST-dispatch main, so any move of main under
 an in-flight head read as a violation (the 2026-08-12 and 2026-08-28
 recurrences, PRD §5.3).  The rule is now a detector, evaluated once at
 dispatch and published in snapshot()['verify_base_divergences'] (covered in
-test_merge_queue_frozen_prefix.py and test_merge_lane_verify_base_detector.py);
+test_merge_queue_verify_base_escalation.py and
+test_merge_lane_verify_base_detector.py);
 two_layer_invariants reports INV-3 chain-intact instead.
 
 Covers:
@@ -74,7 +75,7 @@ from orchestrator.merge_lane.worker import (
 
 pytestmark = pytest.mark.medium
 
-# ── Fixtures (mirrored from test_merge_queue_frozen_prefix.py) ───────────────
+# ── Fixtures (mirrored from _frozen_prefix_scene.py) ─────────────────────────
 
 
 @pytest.fixture
@@ -103,7 +104,7 @@ def config(git_repo: Path, git_config: GitConfig) -> OrchestratorConfig:
     return lane_scene_config(git_repo, git_config)
 
 
-# ── Module-level helpers (mirrored from test_merge_queue_frozen_prefix.py) ───
+# ── Module-level helpers (mirrored from _frozen_prefix_scene.py) ─────────────
 
 
 def _make_req(
@@ -154,7 +155,7 @@ def _make_fake_item(
 
     Does NOT create real git branches — suitable for pure-unit tests that only
     exercise the accessor/invariant methods, mirroring
-    test_merge_queue_frozen_prefix.py's helper of the same name.
+    _frozen_prefix_scene.py's helper of the same name.
     """
     req = _make_req(task_id, f'task/{task_id}', config, git_repo)
     item: SpeculativeItem

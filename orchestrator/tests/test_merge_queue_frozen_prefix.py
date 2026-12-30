@@ -9,7 +9,8 @@ Covers:
   step-09 RED  — HEADLINE property: in-flight immutable under suffix reorder;
                  recompute excludes frozen rids (exclusion filter)
   step-11 RED  — the dispatch-time verify-base guard (task 5302: now
-                 _verify_base_divergence_at_dispatch, the §5.3 detector)
+                 _verify_base_divergence_at_dispatch, the §5.3 detector;
+                 what it escalates is test_merge_queue_verify_base_escalation.py)
   3206 step-1  — the PRD §5.3 RE-MERGE CARVE-OUT at the dispatch guard: a
                  recovery re-merge that fell to main is exempt (task 8524,
                  plans/merge-lane-policy-prd.md D1); the carve-out is narrow
@@ -49,46 +50,41 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import dataclasses
-import subprocess
-from collections.abc import Awaitable, Callable
 from pathlib import Path
-from typing import Any, Literal
 
 import pytest
-from _git_fixtures import seed_repo
-from _merge_lane_fakes import (
-    FakeClock,
-    FakeRemoteRunner,
-    FakeVerifier,
-    RecordingEscalations,
-    VerifyTasks,
-    inflight_entry,
-    lane_scene_config,
-    make_lane,
+from _frozen_prefix_scene import (
+    _dispatch,
+    _guard_warn,
+    _make_fake_item,
+    _make_req,
+    _make_worker,
+    _no_permit_lane,
+    _seed_finalizing_head,
+    _seed_frozen,
+    _seed_suffix,
 )
+from _frozen_prefix_scene import config as config
+from _frozen_prefix_scene import git_config as git_config
+from _frozen_prefix_scene import git_ops as git_ops
+from _frozen_prefix_scene import git_repo as git_repo
+from _merge_lane_fakes import VerifyTasks, inflight_entry
 from _merge_lane_fakes import verifies as verifies
-from shared.branch_names import QueuedBranch
 
-from orchestrator.config import GitConfig, OrchestratorConfig
-from orchestrator.event_store import EventStore, EventType
-from orchestrator.git_ops import GitOps, MergeResult
+from orchestrator.config import OrchestratorConfig
+from orchestrator.git_ops import GitOps
 from orchestrator.merge_lane.remerge_base import RemergeClaim
 from orchestrator.merge_lane.types import (
     InflightStatus,
-    InflightVerifyResult,
-    ParkedDispatch,
     RemergeBase,
     RemergeReason,
     SpecPermit,
     VerifyBaseDivergence,
-    VerifyBaseDivergenceKind,
 )
 from orchestrator.merge_lane.worker import (
     DecidedItem,
     InflightEntry,
     ItemLifecycleState,
-    MergeOutcome,
-    MergeRequest,
     RealMergeItem,
     SpeculativeItem,
     SpeculativeMergeWorker,
@@ -96,209 +92,8 @@ from orchestrator.merge_lane.worker import (
 
 pytestmark = pytest.mark.medium
 
-# ── Fixtures (mirrored from test_merge_queue_conflict_graph.py) ───────────────
-
-
-@pytest.fixture
-def git_repo(tmp_path: Path) -> Path:
-    return seed_repo(tmp_path / 'repo')
-
-
-@pytest.fixture
-def git_config() -> GitConfig:
-    return GitConfig(
-        main_branch='main',
-        branch_prefix='task/',
-        remote='origin',
-        worktree_dir='.worktrees',
-        push_after_advance=False,
-    )
-
-
-@pytest.fixture
-def git_ops(git_config: GitConfig, git_repo: Path) -> GitOps:
-    return GitOps(git_config, git_repo)
-
-
-@pytest.fixture
-def config(git_repo: Path, git_config: GitConfig) -> OrchestratorConfig:
-    return lane_scene_config(git_repo, git_config)
-
 
 # ── Module-level helpers ──────────────────────────────────────────────────────
-
-
-def _make_req(
-    task_id: str,
-    branch: str,
-    config: OrchestratorConfig,
-    git_repo: Path,
-    lane: Literal['normal', 'high'] = 'normal',
-) -> MergeRequest:
-    """Build a minimal MergeRequest with a fresh event-loop future.
-
-    Must be called from within an async context (asyncio.get_running_loop()).
-    """
-    return MergeRequest(
-        task_id=task_id,
-        branch=QueuedBranch.parse(branch, config.git.branch_prefix),
-        worktree=git_repo,
-        pre_rebased=False,
-        task_files=None,
-        module_configs=[],
-        config=config,
-        result=asyncio.get_running_loop().create_future(),
-        lane=lane,
-    )
-
-
-def _make_worker(git_ops: GitOps) -> SpeculativeMergeWorker:
-    """Build a lane on the fakes for unit tests (no harness wiring).
-
-    The verifier and clock are injected rather than left to the production
-    adapters, so no row here shells out or reads the wall clock -- which is
-    also what keeps a snapshot's derived ``age_secs`` stable across the
-    before/after comparisons below.
-    """
-    return make_lane(git_ops, verifier=FakeVerifier(), clock=FakeClock())
-
-
-def _no_permit_lane(
-    git_ops: GitOps, escalation_queue: Any = None, **lane_kwargs: Any,
-) -> SpeculativeMergeWorker:
-    """:func:`_make_worker` with no speculation slot.
-
-    A divergent item dispatched beside an in-flight verify then launches as
-    built, which is where the detector still sees it: with a free slot, task
-    11002's dispatch rule first restacks it onto the live tip.
-    *lane_kwargs* are ``make_lane``'s.
-    """
-    return make_lane(
-        git_ops, verifier=FakeVerifier(), clock=FakeClock(),
-        escalation_queue=escalation_queue, speculation_depth=0, **lane_kwargs,
-    )
-
-
-def _make_fake_item(
-    task_id: str,
-    *,
-    base_sha: str = 'aaaa0000',
-    merge_commit: str | None = 'bbbb1111',
-    config: OrchestratorConfig,
-    git_repo: Path,
-) -> tuple[MergeRequest, SpeculativeItem]:
-    """Build a (MergeRequest, SpeculativeItem) pair from fake SHAs.
-
-    Does NOT create real git branches — suitable for pure-unit tests that
-    only exercise the accessor methods (frozen_prefix, frozen_prefix_tip,
-    check_frozen_prefix_invariant) without needing actual git operations.
-    Must be called from an async context (for MergeRequest.result future).
-    """
-    req = _make_req(task_id, f'task/{task_id}', config, git_repo)
-    item: SpeculativeItem
-    if merge_commit is not None:
-        item = RealMergeItem(
-            request=req,
-            merge_result=MergeResult(success=True, merge_commit=merge_commit),
-            merge_wt=Path('/fake/merge-wt'),
-            base_sha=base_sha,
-            speculative=False,
-        )
-    else:
-        item = DecidedItem(
-            request=req,
-            immediate_outcome=MergeOutcome('conflict'),
-            base_sha=base_sha,
-            speculative=False,
-        )
-    return req, item
-
-
-# ── The lane-state seam, and the public observations that replace it ─────────
-#
-# §5.3's accessors are pure functions of the lane's in-flight region and its
-# lane buffers, and the rows below need regions the live pipeline cannot
-# produce: a broken base chain, one rid in BOTH regions, a passthrough entry
-# carrying no merge commit, a finalize head parked mid-phase.  The lane
-# exposes no public seam for admitting such a region, so the five helpers
-# below are the ONLY places in this file that name a lane internal -- one per
-# internal, so the whole file moves the day a seam lands (task 5032 filed an
-# escalate_info naming them, for PRD task δ).  Everything a row OBSERVES goes
-# through the public accessors and snapshot() instead.
-
-
-def _seed_frozen(worker: SpeculativeMergeWorker, *entries: InflightEntry) -> None:
-    """Admit *entries* to the lane's in-flight region, oldest first."""
-    worker._inflight.extend(entries)
-
-
-def _seed_suffix(
-    worker: SpeculativeMergeWorker,
-    *reqs: MergeRequest,
-    lane: Literal['normal', 'high'] = 'normal',
-    replace: bool = False,
-) -> None:
-    """Admit *reqs* to *lane*'s buffer; *replace* reorders the lane wholesale."""
-    intake = worker._intake
-    kept = () if replace else intake.buffered(lane)
-    intake.replace_lane(lane, (*kept, *reqs))
-
-
-def _seed_finalizing_head(
-    worker: SpeculativeMergeWorker,
-    entry: InflightEntry,
-    *,
-    phase: ItemLifecycleState = ItemLifecycleState.VERIFYING,
-    then: ItemLifecycleState | None = None,
-) -> None:
-    """Park *entry* as the finalize head at *phase*, then move it to *then*.
-
-    The head is derived from the lifecycle registry, so registering the entry
-    is what puts it at the submission-order head of the frozen prefix.
-    """
-    worker._register_item(entry, initial=phase)
-    if then is not None:
-        worker._note_transition(entry.item.request.request_id, phase, then)
-
-
-def _guard_warn(
-    worker: SpeculativeMergeWorker, item: SpeculativeItem, main_sha: str, *,
-    base_landed: bool | None,
-) -> VerifyBaseDivergence | None:
-    """Call the §5.3 dispatch-time verify-base detector directly.
-
-    *base_landed* is the dispatch's own landedness (task 9482).  A row that
-    pins the tip comparison, the vacated-head liveness rule or the
-    fell-to-main carve-out passes False, so the landed exemption cannot be
-    what silences it.
-    """
-    return worker._verify_base_divergence_at_dispatch(item, main_sha, base_landed)
-
-
-async def _dispatch(
-    worker: SpeculativeMergeWorker,
-    git_ops: GitOps,
-    item: SpeculativeItem,
-    get_main_sha: Callable[..., Awaitable[str]],
-    calls: list[dict[str, Any]] | None = None,
-) -> InflightEntry | ParkedDispatch:
-    """Drive *item* through the lane's dispatch step while git's main read is
-    *get_main_sha*.  The verify the dispatch launches is a no-op, so a row
-    observes only what dispatch itself decided; *calls*, when given, collects
-    the keyword arguments each launched verify was handed (its
-    ``dispatch_facts`` are what the merge_verify row carries)."""
-    import unittest.mock as mock
-
-    async def _noop_verify(_item, _lease, **kwargs):
-        if calls is not None:
-            calls.append(kwargs)
-        return None
-
-    with (
-        mock.patch.object(git_ops, 'get_main_sha', side_effect=get_main_sha),
-        mock.patch.object(worker.verify_dispatch, 'run_inflight_verify', _noop_verify),
-    ):
-        return await worker.verify_dispatch.dispatch(item)
 
 
 def _assert_divergence(
@@ -1540,376 +1335,6 @@ class TestDispatchItemGuardWiring:
             result.verify_task.cancel()
             with contextlib.suppress(asyncio.CancelledError, Exception):
                 await result.verify_task
-
-
-# ── task 5302: the dispatch-time verify-base detector key ────────────────────
-
-
-_DIVERGENCE_CATEGORY = 'merge_verify_base_divergence'
-
-
-async def _dispatch_on_main(
-    worker: SpeculativeMergeWorker,
-    git_ops: GitOps,
-    item: SpeculativeItem,
-    main_sha: str,
-    calls: list[dict[str, Any]] | None = None,
-) -> InflightEntry:
-    """Dispatch *item* for real-verify while main reads *main_sha*, then admit
-    the entry to the in-flight region as the verifier loop does.
-
-    The verify itself is a no-op (:func:`_dispatch`).
-    """
-    async def _return_main(*_args, **_kwargs) -> str:
-        return main_sha
-
-    entry = await _dispatch(worker, git_ops, item, _return_main, calls)
-    assert isinstance(entry, InflightEntry) and entry.verify_task is not None, 'dispatch was refused'
-    _seed_frozen(worker, entry)
-    return entry
-
-
-class _FailingEscalations(RecordingEscalations):
-    """An escalation queue whose every filing raises."""
-
-    def submit(self, escalation: Any) -> None:
-        raise RuntimeError('simulated escalation-queue outage')
-
-
-async def _settle(*entries: InflightEntry) -> None:
-    """Await each entry's no-op verify task so the loop closes clean."""
-    for entry in entries:
-        if entry.verify_task is not None:
-            entry.verify_task.cancel()
-            with contextlib.suppress(asyncio.CancelledError, Exception):
-                await entry.verify_task
-
-
-def _git(repo: Path, *args: str) -> str:
-    return subprocess.run(
-        ['git', *args], cwd=repo, check=True, capture_output=True, text=True,
-    ).stdout.strip()
-
-
-def _commit_on(repo: Path, parent: str, message: str) -> str:
-    """A real commit on *parent* that no ref points at.  *message* keeps two
-    commits made on one parent within a second distinct."""
-    return _git(repo, 'commit-tree', f'{parent}^{{tree}}', '-p', parent, '-m', message)
-
-
-def _advance_main(repo: Path, old_main: str) -> str:
-    """Move main one real commit past *old_main*; the new tip."""
-    new_main = _commit_on(repo, old_main, 'advance main')
-    _git(repo, 'update-ref', 'refs/heads/main', new_main, old_main)
-    return new_main
-
-
-def _red_verify() -> InflightVerifyResult:
-    return InflightVerifyResult(outcome=MergeOutcome(status='blocked'), merge_wt=None)
-
-
-@dataclasses.dataclass
-class _DetectorScene:
-    """A no-permit lane over the fixture's real repo.  Its frontier is head H
-    (built on main M0, merge commit C_H, unlanded, verify pending) and, when
-    stacked, G on H (merge commit C_G, speculative, verify pending)."""
-
-    worker: SpeculativeMergeWorker
-    escalations: RecordingEscalations
-    m0: str
-    c_h: str
-    c_g: str | None
-    main: str
-    calls: list[dict[str, Any]] = dataclasses.field(default_factory=list)
-
-    async def facts(self, entry: InflightEntry) -> dict[str, Any]:
-        """The merge_verify dispatch fields handed to *entry*'s verify, the
-        only one launched; its task runs first, so the call is recorded."""
-        assert entry.verify_task is not None
-        await asyncio.wait({entry.verify_task})
-        [call] = self.calls
-        return call['dispatch_facts'].event_fields()
-
-    def filed(self) -> list[Any]:
-        return [e for e in self.escalations.filed if e.category == _DIVERGENCE_CATEGORY]
-
-
-@pytest.mark.asyncio
-class TestVerifyBaseDetectorKey:
-    """A divergent dispatch is published and escalated, never refused (task 5302).
-
-    The record computed at dispatch is the one ``snapshot()`` reports under
-    ``verify_base_divergences``, and its first hit files one L1.  Since task
-    9482 only an UNLANDED base off both tips is a hit: a base on main, tip or
-    older, is recorded on the merge_verify row and never escalated.  Every
-    scene drives ``worker.verify_dispatch.dispatch`` over real commits.  The
-    lane has no speculation slot, so a divergent item is not restacked
-    before the detector sees it, and a speculative item reads no main of its
-    own in Mechanism 2.
-    """
-
-    def _lane(
-        self, git_ops: GitOps, config: OrchestratorConfig, git_repo: Path,
-        verifies: VerifyTasks, escalations: RecordingEscalations | None = None, *,
-        stacked: bool = False, advance: bool = False, **lane_kwargs: Any,
-    ) -> _DetectorScene:
-        escalations = RecordingEscalations() if escalations is None else escalations
-        worker = _no_permit_lane(git_ops, escalations, **lane_kwargs)
-        m0 = _git(git_repo, 'rev-parse', 'main')
-        c_h = _commit_on(git_repo, m0, 'C_H')
-        _, item_h = _make_fake_item('t-h', base_sha=m0, merge_commit=c_h,
-                                    config=config, git_repo=git_repo)
-        _seed_frozen(worker, inflight_entry(item_h, verify_task=verifies.pending()))
-        c_g = None
-        if stacked:
-            c_g = _commit_on(git_repo, c_h, 'C_G')
-            _, item_g = _make_fake_item('t-g', base_sha=c_h, merge_commit=c_g,
-                                        config=config, git_repo=git_repo)
-            item_g = dataclasses.replace(item_g, speculative=True)
-            _seed_frozen(worker, inflight_entry(item_g, verify_task=verifies.pending()))
-        main = _advance_main(git_repo, m0) if advance else m0
-        return _DetectorScene(worker, escalations, m0, c_h, c_g, main)
-
-    def _candidate(
-        self, task_id: str, base_sha: str, config: OrchestratorConfig, git_repo: Path,
-        *, speculative: bool = True,
-    ) -> SpeculativeItem:
-        _, item = _make_fake_item(task_id, base_sha=base_sha, merge_commit=f'sha-{task_id}',
-                                  config=config, git_repo=git_repo)
-        return dataclasses.replace(item, speculative=speculative, merge_wt=git_repo)
-
-    async def _dispatch(self, scene: _DetectorScene, git_ops: GitOps, item: SpeculativeItem) -> InflightEntry:
-        return await _dispatch_on_main(scene.worker, git_ops, item, scene.main, scene.calls)
-
-    async def test_divergent_dispatch_is_published_and_escalated(
-        self, git_ops: GitOps, config: OrchestratorConfig, git_repo: Path, verifies: VerifyTasks,
-    ) -> None:
-        scene = self._lane(git_ops, config, git_repo, verifies)
-        unlanded = _commit_on(git_repo, scene.m0, 'U')
-        item_e = self._candidate('t-e', unlanded, config, git_repo)
-
-        entry = await self._dispatch(scene, git_ops, item_e)
-
-        published = scene.worker.snapshot()['verify_base_divergences']
-        assert [d['request_id'] for d in published] == [item_e.request.request_id]
-        assert published[0]['expected_tip'] == scene.c_h
-        assert published[0]['base_landed'] is False
-        filed = scene.filed()
-        assert len(filed) == 1 and filed[0].level == 1
-        assert (await scene.facts(entry))['base_relation'] == 'unlanded'
-        await _settle(entry)
-
-    async def test_a_failed_filing_neither_blocks_dispatch_nor_goes_silent(
-        self,
-        git_ops: GitOps,
-        config: OrchestratorConfig,
-        git_repo: Path,
-        caplog: pytest.LogCaptureFixture, verifies: VerifyTasks,
-    ) -> None:
-        import logging
-
-        scene = self._lane(git_ops, config, git_repo, verifies, _FailingEscalations())
-        item_e = self._candidate('t-e', _commit_on(git_repo, scene.m0, 'U'), config, git_repo)
-
-        with caplog.at_level(logging.WARNING, logger='orchestrator.merge_lane'):
-            entry = await self._dispatch(scene, git_ops, item_e)
-
-        published = scene.worker.snapshot()['verify_base_divergences']
-        assert [d['request_id'] for d in published] == [item_e.request.request_id]
-        failed = [r for r in caplog.records if 'failed to file' in r.getMessage()]
-        assert len(failed) == 1 and failed[0].levelno == logging.WARNING, failed
-        assert failed[0].exc_info is not None, 'the filing failure lost its traceback'
-        await _settle(entry)
-
-    async def test_divergent_successor_reads_as_a_chain_link_break_not_a_verify_base_string(
-        self, git_ops: GitOps, config: OrchestratorConfig, git_repo: Path, verifies: VerifyTasks,
-    ) -> None:
-        scene = self._lane(git_ops, config, git_repo, verifies)
-        unlanded = _commit_on(git_repo, scene.m0, 'U')
-        item_e = self._candidate('t-e', unlanded, config, git_repo)
-
-        entry = await self._dispatch(scene, git_ops, item_e)
-
-        assert scene.worker.snapshot()['two_layer_invariants'] == [
-            f'frozen-prefix base-chain broken at {item_e.request.request_id}: '
-            f"expected base '{scene.c_h}' but item has '{unlanded}'"
-        ]
-        await _settle(entry)
-
-    async def test_a_hit_under_an_open_l1_files_nothing_but_is_recorded(
-        self, git_ops: GitOps, config: OrchestratorConfig, git_repo: Path, tmp_path: Path,
-        verifies: VerifyTasks,
-    ) -> None:
-        """(e) A second verify host lets both hits go through dispatch: the
-        first files the L1, the second finds it open, and each leaves its own
-        event row."""
-        events = EventStore(tmp_path / 'events.db', run_id='run-test')
-        scene = self._lane(
-            git_ops, config, git_repo, verifies, stacked=True, advance=True,
-            event_store=events, remote_runners=[FakeRemoteRunner()],
-        )
-        first = self._candidate('t-e', scene.c_h, config, git_repo)
-        second = self._candidate('t-f', _commit_on(git_repo, scene.m0, 'U'), config, git_repo)
-
-        first_entry = await self._dispatch(scene, git_ops, first)
-        scene.escalations.open_it()
-        second_entry = await self._dispatch(scene, git_ops, second)
-
-        assert len(scene.filed()) == 1
-        rows = [
-            row['data'] for row in events.fetch_events_by_type(EventType.merge_verify_base_divergence)
-        ]
-        assert [(row['request_id'], row['l1']) for row in rows] == [
-            (first.request.request_id, 'filed'),
-            (second.request.request_id, 'covered_by_open_l1'),
-        ]
-        await _settle(first_entry, second_entry)
-
-    async def test_dispatch_on_the_tip_records_nothing(
-        self, git_ops: GitOps, config: OrchestratorConfig, git_repo: Path, verifies: VerifyTasks,
-    ) -> None:
-        scene = self._lane(git_ops, config, git_repo, verifies)
-        item_e = self._candidate('t-e', scene.c_h, config, git_repo)
-
-        entry = await self._dispatch(scene, git_ops, item_e)
-
-        assert scene.worker.snapshot()['verify_base_divergences'] == []
-        assert scene.escalations.filed == []
-        await _settle(entry)
-
-    async def test_a_follower_on_main_behind_a_head_parked_in_its_gate_is_silent(
-        self, git_ops: GitOps, config: OrchestratorConfig, git_repo: Path, verifies: VerifyTasks,
-    ) -> None:
-        """(a) The dark-factory -94/-96 shape: H sits in its gate while main
-        moves on, and a fresh follower is built on the new main."""
-        escalations = RecordingEscalations()
-        worker = _no_permit_lane(git_ops, escalations)
-        m0 = _git(git_repo, 'rev-parse', 'main')
-        c_h = _commit_on(git_repo, m0, 'C_H')
-        _, item_h = _make_fake_item('t-h', base_sha=m0, merge_commit=c_h,
-                                    config=config, git_repo=git_repo)
-        _seed_finalizing_head(
-            worker, inflight_entry(item_h, verify_task=verifies.pending()),
-            then=ItemLifecycleState.GATE_REVERIFY,
-        )
-        m1 = _advance_main(git_repo, m0)
-        assert worker.frozen_prefix_tip(m1) == c_h
-        scene = _DetectorScene(worker, escalations, m0, c_h, None, m1)
-
-        entry = await self._dispatch(
-            scene, git_ops, self._candidate('t-f', m1, config, git_repo, speculative=False),
-        )
-
-        assert scene.filed() == []
-        assert worker.snapshot()['verify_base_divergences'] == []
-        assert (await scene.facts(entry))['base_relation'] == 'main'
-        await _settle(entry)
-
-    async def test_a_fresh_build_on_main_behind_a_red_frozen_entry_is_silent(
-        self, git_ops: GitOps, config: OrchestratorConfig, git_repo: Path, verifies: VerifyTasks,
-    ) -> None:
-        """(a2) The reify -29/-30 shape: the frozen entry's verify already
-        returned red, so there is no live tip, and the follower is built on
-        main's tip."""
-        escalations = RecordingEscalations()
-        worker = _no_permit_lane(git_ops, escalations)
-        m0 = _git(git_repo, 'rev-parse', 'main')
-        c_r = _commit_on(git_repo, m0, 'C_R')
-        _, item_r = _make_fake_item('t-r', base_sha=m0, merge_commit=c_r,
-                                    config=config, git_repo=git_repo)
-        _seed_frozen(worker, inflight_entry(item_r, verify_task=await verifies.finished(_red_verify())))
-        assert worker.frozen_prefix_tip(m0) == c_r
-        scene = _DetectorScene(worker, escalations, m0, c_r, None, m0)
-
-        entry = await self._dispatch(
-            scene, git_ops, self._candidate('t-f', m0, config, git_repo, speculative=False),
-        )
-
-        assert scene.filed() == []
-        assert worker.snapshot()['verify_base_divergences'] == []
-        await _settle(entry)
-
-    async def test_a_rebuild_of_the_frozen_request_itself_on_main_is_silent(
-        self, git_ops: GitOps, config: OrchestratorConfig, git_repo: Path, verifies: VerifyTasks,
-    ) -> None:
-        """(a3) The reify -31/-32 shape: the frozen prefix holds request R's
-        own entry, and a new item for the SAME request is built on main, so
-        the expected tip is R's own merge commit."""
-        escalations = RecordingEscalations()
-        worker = _no_permit_lane(git_ops, escalations)
-        m0 = _git(git_repo, 'rev-parse', 'main')
-        c_r = _commit_on(git_repo, m0, 'C_R')
-        _, item_r = _make_fake_item('t-r', base_sha=m0, merge_commit=c_r,
-                                    config=config, git_repo=git_repo)
-        _seed_frozen(worker, inflight_entry(item_r, verify_task=verifies.pending()))
-        assert isinstance(item_r, RealMergeItem)
-        rebuilt = dataclasses.replace(
-            item_r, merge_result=MergeResult(success=True, merge_commit='sha-r-rebuilt'),
-            merge_wt=git_repo, speculative=False,
-        )
-        scene = _DetectorScene(worker, escalations, m0, c_r, None, m0)
-
-        entry = await self._dispatch(scene, git_ops, rebuilt)
-
-        assert entry.verify_base_divergence is None
-        assert scene.filed() == []
-        await _settle(entry)
-
-    async def test_an_item_built_on_an_older_main_for_want_of_a_permit_is_silent(
-        self, git_ops: GitOps, config: OrchestratorConfig, git_repo: Path, verifies: VerifyTasks,
-    ) -> None:
-        """(b) The frontier is H and G on H, main moved on, and a fresh item
-        built on the old main verifies as built for want of a permit: a
-        throughput fact on its merge_verify row, never an alarm."""
-        scene = self._lane(git_ops, config, git_repo, verifies, stacked=True, advance=True)
-
-        entry = await self._dispatch(
-            scene, git_ops, self._candidate('t-f', scene.m0, config, git_repo, speculative=False),
-        )
-
-        assert scene.filed() == []
-        assert scene.worker.snapshot()['verify_base_divergences'] == []
-        facts = await scene.facts(entry)
-        assert (facts['base_relation'], facts['anchor_reason']) == ('older_main', 'no_permit')
-        await _settle(entry)
-
-    @pytest.mark.parametrize('shape', ['below-the-live-tip', 'on-no-frontier-entry'])
-    async def test_an_unlanded_base_off_both_tips_is_escalated(
-        self, git_ops: GitOps, config: OrchestratorConfig, git_repo: Path, verifies: VerifyTasks,
-        shape: str,
-    ) -> None:
-        """(c) The safety class: a speculative item built on an unlanded
-        commit that is not the live tip (C_H under C_G, the -6 shape), or on
-        a real unlanded commit no frontier entry owns."""
-        scene = self._lane(git_ops, config, git_repo, verifies, stacked=True, advance=True)
-        base, relation = (
-            (scene.c_h, 'stacked') if shape == 'below-the-live-tip'
-            else (_commit_on(git_repo, scene.m0, 'U'), 'unlanded')
-        )
-
-        entry = await self._dispatch(scene, git_ops, self._candidate('t-f', base, config, git_repo))
-
-        assert len(scene.filed()) == 1
-        record = entry.verify_base_divergence
-        assert record is not None
-        assert record.kind is VerifyBaseDivergenceKind.OFF_FROZEN_TIP
-        assert record.base_landed is False
-        assert record.expected_tip == scene.c_g
-        assert (await scene.facts(entry))['base_relation'] == relation
-        await _settle(entry)
-
-    async def test_an_item_on_the_live_tip_records_nothing(
-        self, git_ops: GitOps, config: OrchestratorConfig, git_repo: Path, verifies: VerifyTasks,
-    ) -> None:
-        """(d) A speculative item built on C_G, the live tip."""
-        scene = self._lane(git_ops, config, git_repo, verifies, stacked=True, advance=True)
-        assert scene.c_g is not None
-
-        entry = await self._dispatch(scene, git_ops, self._candidate('t-f', scene.c_g, config, git_repo))
-
-        assert scene.filed() == []
-        assert scene.worker.snapshot()['verify_base_divergences'] == []
-        await _settle(entry)
 
 
 # ── task 3206 step-7(d): FIVE-SITE PARITY for the _remerge recovery marker ───

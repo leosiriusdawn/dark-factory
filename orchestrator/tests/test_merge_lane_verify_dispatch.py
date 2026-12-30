@@ -23,6 +23,7 @@ from unittest import mock
 import pytest
 import pytest_asyncio
 from _git_fixtures import seed_repo
+from _merge_deep_scene import _external_main_bump
 from _merge_lane_fakes import (
     FakeClock,
     FakeRemoteRunner,
@@ -37,6 +38,7 @@ from _merge_lane_fakes import (
 )
 from _narrow_remote_host import DOCS_CHANGE, seeded_decision
 from _orch_helpers import wait_responsive
+from _unlanded_commit import unlanded_commit
 from shared.branch_names import QueuedBranch
 from shared.merge_evidence import Evidence, MergeEvidenceViolation
 
@@ -1810,10 +1812,8 @@ class TestTheTestedTree:
     ) -> None:
         dispatcher = scene.dispatcher(FakeVerifier(passes()))
         item = await self._with_branch_tip(await scene.merged_item())
-        repo = scene.config.project_root
         old_main = item.base_sha
-        advanced = await _git(repo, 'commit-tree', f'{old_main}^{{tree}}', '-p', old_main, '-m', 'advance')
-        await _git(repo, 'update-ref', 'refs/heads/main', advanced, old_main)
+        advanced = await _external_main_bump(scene.config.project_root)
         assert await scene.git_ops.get_main_sha() == advanced
         scene.ports.in_verify = True
 
@@ -1922,19 +1922,6 @@ class TestTheTestedTree:
         assert record.exc_info[1].stderr
 
 
-
-async def _advance_main(repo: Path, old_main: str) -> str:
-    """Move main one real commit past *old_main*; the new tip."""
-    advanced = await _git(repo, 'commit-tree', f'{old_main}^{{tree}}', '-p', old_main, '-m', 'advance')
-    await _git(repo, 'update-ref', 'refs/heads/main', advanced, old_main)
-    return advanced
-
-
-async def _unlanded_commit(repo: Path, parent: str) -> str:
-    """A real commit on *parent* that no ref, main included, points at."""
-    return await _git(repo, 'commit-tree', f'{parent}^{{tree}}', '-p', parent, '-m', 'unlanded')
-
-
 @pytest.mark.asyncio
 class TestTheBaseRelationOnTheVerify:
     """The merge_verify row's base_relation reads the dispatch's own
@@ -1958,7 +1945,7 @@ class TestTheBaseRelationOnTheVerify:
     async def test_a_landed_base_behind_mains_tip_is_older_main(self, scene: _Scene) -> None:
         dispatcher = scene.dispatcher(FakeVerifier(passes()))
         item = await scene.merged_item()
-        await _advance_main(scene.config.project_root, item.base_sha)
+        await _external_main_bump(scene.config.project_root)
         scene.ports.in_verify = True
 
         assert await self._relation_of(dispatcher, item) is BaseRelation.OLDER_MAIN
@@ -1966,7 +1953,7 @@ class TestTheBaseRelationOnTheVerify:
     async def test_an_unlanded_base_off_the_frontier_is_unlanded(self, scene: _Scene) -> None:
         dispatcher = scene.dispatcher(FakeVerifier(passes()))
         merged = await scene.merged_item()
-        unlanded = await _unlanded_commit(scene.config.project_root, merged.base_sha)
+        unlanded = await unlanded_commit(scene.config.project_root, merged.base_sha)
         item = dataclasses.replace(merged, base_sha=unlanded, speculative=True)
 
         assert await self._relation_of(dispatcher, item) is BaseRelation.UNLANDED
@@ -1980,7 +1967,7 @@ class TestTheDetectorReadsTheDispatchsLandedness:
     async def test_an_older_main_base_is_handed_as_landed(self, scene: _Scene) -> None:
         dispatcher = scene.dispatcher(FakeVerifier(passes()))
         item = await scene.merged_item()
-        advanced = await _advance_main(scene.config.project_root, item.base_sha)
+        advanced = await _external_main_bump(scene.config.project_root)
         scene.ports.in_verify = True
 
         await _launched(await dispatcher.dispatch(item))
@@ -1990,7 +1977,7 @@ class TestTheDetectorReadsTheDispatchsLandedness:
     async def test_an_unlanded_commit_is_handed_as_not_landed(self, scene: _Scene) -> None:
         dispatcher = scene.dispatcher(FakeVerifier(passes()))
         merged = await scene.merged_item()
-        unlanded = await _unlanded_commit(scene.config.project_root, merged.base_sha)
+        unlanded = await unlanded_commit(scene.config.project_root, merged.base_sha)
         item = dataclasses.replace(merged, base_sha=unlanded, speculative=True)
 
         await _launched(await dispatcher.dispatch(item))
