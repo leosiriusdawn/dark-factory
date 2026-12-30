@@ -73,11 +73,11 @@ tasks:
           paths: ["fused-memory/src/"]
           expect: absent
       - name: "middleware-imports-no-reconciliation"
-        binding: "anti-inversion (β2, the last of α β1 γ β2 to land) — middleware imports reconciliation in 16 statements at 1f240e6da2"
+        binding: "anti-inversion (β2, the last of α β1 γ β2 to land) — middleware imports reconciliation in 16 statements at 1f240e6da2. Narrowed 2026-12-30 (Leo ruled A on esc-9770-5) to the six modules β2 moves; the edges task 5456 added after measurement (middleware/preserved_specimen_gate_guard.py → flag_identity, preservation_specimen_guard) and services/memory_reads.py → summary_pool are cut by task 15664, which ε (9773) depends on"
         verdict: PASS
         delivered_check:
           kind: grep
-          pattern: "^[[:space:]]*(from|import) fused_memory\\.reconciliation"
+          pattern: "^[[:space:]]*(from|import) fused_memory\\.reconciliation\\.(task_filter|consolidation_gate|flag_record_contract|stale_gate_citation_guard|standing_decision_writer|recon_prose_grammar)\\b"
           paths: ["fused-memory/src/fused_memory/middleware/"]
           expect: absent
       - name: "program-edits-carried"

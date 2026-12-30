@@ -28,7 +28,8 @@ before the leaf lands.
   `recon_state/recon_ledger.py` (declared by β1);
 - β2 `contract-dotted-paths-gone`: `middleware/dependency_direction_check.py`, which γ moves to
   `recon_state/` (declared by β2);
-- β2 `middleware-imports-no-reconciliation`: α, β1 and γ remove the other matches first;
+- β2 `middleware-imports-no-reconciliation`: α, β1 and γ remove the other matches first (narrowed
+  2026-12-30 to β2's six moved modules, esc-9770-5 ruling A; task 15664 cuts the rest);
 - θ2 `archive-layout-mirror-gone`: `session_registry.py::ESCALATION_ARCHIVE_SUBDIR`, which 6179 and θ1
   bring into `shared/src/shared/session/decisions.py` (declared by θ2, and on the check's paths).
 
