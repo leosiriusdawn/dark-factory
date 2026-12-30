@@ -5,12 +5,13 @@
 # The reify-ported blocks live in test_warm_lane_gc.sh.
 #
 # Blocks:
-#   A — CLI guard, the native cases: A10, A12, A11a-n/l. A MISSING sibling
+#   A — CLI guard, the native cases: A10, A12, A15, A11a-n/l. A MISSING sibling
 #       scripts/lib_lane_state.sh fails LOUD with exit 2, with
 #       lib_live_refs.sh PRESENT so the guard test_warm_lane_gc.sh's A9 pins
 #       cannot account for it (A10, task 3075), and so does
 #       scripts/lib_lane_seed.sh with both earlier siblings present (A12, task
-#       7859); --max-record-age-days is validated and a misconfiguration is
+#       7859) and scripts/lib_lane_entry.sh with every other sibling present
+#       (A15, task 14403); --max-record-age-days is validated and a misconfiguration is
 #       FATAL, because EVERY wrong bound is invisible in the summary line:
 #       missing value, non-integer and negative all exit 2 (A11a-A11d), and so
 #       do the two doors the `^[0-9]+$` first cut ACCEPTED — a LEADING ZERO read
@@ -174,6 +175,21 @@ assert "A12a: missing sibling lib_lane_seed.sh exits 2 (wiring error, not runtim
     test "$A12_RC" -eq 2
 assert "A12b: stderr names the missing library with the registered fragment" \
     bash -c 'printf "%s\n" "$1" | grep -qF "lib_lane_seed.sh not found next to warm-lane-gc.sh"' _ "$A12_ERR"
+
+# A15: the same contract for scripts/lib_lane_entry.sh (task 14403), the last
+# guard in the order, so the copy carries every OTHER shipped lib.
+A15_DIR="$(mktemp -d /tmp/test-gc-a15-XXXXXX)"
+_TMPDIRS+=("$A15_DIR")
+cp "$SCRIPT" "$WARM_LANE_SCRIPTS_DIR"/lib_*.sh "$A15_DIR/"
+rm -f "$A15_DIR/lib_lane_entry.sh"
+assert "A15: fixture — the copy has lib_lane_lock.sh, the guard before it, and has NO lib_lane_entry.sh" \
+    bash -c '[ -f "$1/lib_lane_lock.sh" ] && [ ! -e "$1/lib_lane_entry.sh" ]' _ "$A15_DIR"
+A15_RC=0
+A15_ERR="$(bash "$A15_DIR/warm-lane-gc.sh" --help 2>&1 >/dev/null)" || A15_RC=$?
+assert "A15a: missing sibling lib_lane_entry.sh exits 2 (wiring error, not runtime 1)" \
+    test "$A15_RC" -eq 2
+assert "A15b: stderr names the missing library with the registered fragment" \
+    bash -c 'printf "%s\n" "$1" | grep -qF "lib_lane_entry.sh not found next to warm-lane-gc.sh"' _ "$A15_ERR"
 
 # A11: --max-record-age-days is validated, and a misconfiguration is FATAL
 # (task 5504). A bound is a safety valve, and both silent failure directions
@@ -1528,9 +1544,7 @@ assert "X-band7: summary shows removed=1 (the stale stock band)" \
 # whereas this relocates the copy so lib_lane_state.sh's environment-free root
 # arithmetic (`<lib dir>/../../..`) lands on `/`, whose missing
 # orchestrator/src/orchestrator/git_ops.py witness makes the bridge return
-# non-zero. gc.sh does NOT source lib_portable.sh (that is
-# warm-lane-audit.sh's), so the siblings copied here are exactly the ones it
-# needs.
+# non-zero. Every shipped lib is copied, so no sourcing guard can fire.
 #
 # The mount is deliberately MINIMAL — one protected entry, one control orphan,
 # no pool lanes and no .lane-state records — so that the bridge is the only
@@ -1542,15 +1556,10 @@ assert "X-band7: summary shows removed=1 (the stale stock band)" \
 # relocated copy, with its own rc/stderr capture.
 XD_DIR="$(mktemp -d /tmp/test-gc-x-XXXXXX)"
 _TMPDIRS+=("$XD_DIR")
-cp "$SCRIPT" "$XD_DIR/warm-lane-gc.sh"
-cp "$WARM_LANE_SCRIPTS_DIR/lib_live_refs.sh" "$XD_DIR/lib_live_refs.sh"
-cp "$WARM_LANE_SCRIPTS_DIR/lib_lane_state.sh" "$XD_DIR/lib_lane_state.sh"
-cp "$WARM_LANE_SCRIPTS_DIR/lib_lane_seed.sh" "$XD_DIR/lib_lane_seed.sh"
-cp "$WARM_LANE_SCRIPTS_DIR/lib_warm_lane_worktrees.sh" "$XD_DIR/lib_warm_lane_worktrees.sh"
-cp "$WARM_LANE_SCRIPTS_DIR/lib_lane_lock.sh" "$XD_DIR/lib_lane_lock.sh"
+cp "$SCRIPT" "$WARM_LANE_SCRIPTS_DIR"/lib_*.sh "$XD_DIR/"
 
-assert "X-degrade: fixture — all five siblings gc.sh sources are present (so no sourcing guard fires)" \
-    bash -c '[ -f "$1/lib_live_refs.sh" ] && [ -f "$1/lib_lane_state.sh" ] && [ -f "$1/lib_lane_seed.sh" ] && [ -f "$1/lib_warm_lane_worktrees.sh" ] && [ -f "$1/lib_lane_lock.sh" ]' _ "$XD_DIR"
+assert "X-degrade: fixture — the relocated copy fires no sourcing guard (--help exits 0)" \
+    bash "$XD_DIR/warm-lane-gc.sh" --help
 assert "X-degrade: fixture — no dark-factory checkout at the relocated copy's resolved root (the bridge MUST degrade)" \
     bash -c '[ ! -f "$(cd "$1/../../.." && pwd)/orchestrator/src/orchestrator/git_ops.py" ]' _ "$XD_DIR"
 

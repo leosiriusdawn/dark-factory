@@ -59,8 +59,8 @@ source "$WARM_LANE_SCRIPTS_DIR/lib_lane_state.sh"
 #
 # >>> A BLOCK THAT ASSERTS WHAT THE **DEFAULT** PROTECTS MUST CALL
 # >>> run_helper_live_default, OR IT SILENTLY TESTS THE PIN INSTEAD OF THE
-# >>> DEFAULT. Current users: test_warm_lane_gc.sh's M, N-default and O (both
-# >>> sub-cases); test_warm_lane_gc_native.sh's X-band.
+# >>> DEFAULT. Current users: test_warm_lane_gc.sh's M, N-default, O (both
+# >>> sub-cases) and U; test_warm_lane_gc_native.sh's X-band.
 _run_gc() {
     local mode="$1"; shift
     local rc=0
