@@ -420,7 +420,7 @@ print(render_protect_glob(default_protected_prefixes(band), owned=sys.argv[1:]))
 # FAILS LOUD, AND NEVER ANSWERS EMPTY. On a missing/broken python3, a non-zero
 # exit, or an empty render, this prints NOTHING on stdout, emits exactly ONE
 # `[warn]` line naming the failing stage, and returns non-zero. The stance is
-# _live_refs_env_probe's — a visible warning plus a degradation the caller
+# live_refs_env_probe's — a visible warning plus a degradation the caller
 # chooses — and the empty-stdout rule is the load-bearing half: an empty glob
 # returned with a ZERO exit would read downstream as "nothing is protected",
 # which is precisely the silent widening of a reclaim sweep this lib exists to

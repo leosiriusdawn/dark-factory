@@ -69,7 +69,9 @@
 #       test_warm_lane_gc.sh's Block W (task 14403): a pool of records ending in
 #       every outcome a downgraded lane can reach (WR1), both --disk-pressure
 #       endings of a fresh assigned lane (WR2), each by the exact summary line;
-#       and a degraded /proc warned about once per run, not once per lane (WR3)
+#       a degraded /proc warned about once per run, not once per lane (WR3); and
+#       a lane whose record gate breaks, which is left alone and fails the run
+#       instead of being miscounted (WR4)
 #   L — the lane lock is RELEASED, not just closed: a process the seed left
 #       behind still holds a dup of FD 8, and the lane must be free all the same
 #       (task 14403)
@@ -1522,6 +1524,31 @@ assert_out_is "WR3 (both lanes went through the live-reference check)" \
     "reclaim: reset=2 removed=0 preserved=0 preserved_live_ref=0 preserved_assigned=0 downgraded_assigned=0 reset_cold=0 skipped_unchanged=0"
 assert "WR3: 'live-ref scan DEGRADED' is on stderr exactly once" \
     bash -c '[ "$(grep -cF "live-ref scan DEGRADED" <<< "$1")" = 1 ]' _ "$ERR_OUT"
+
+# ── WR4: a lane that ends in no outcome fails the run and is left alone ───────
+# A record gate that broke must not read as "not assigned", which would reset the
+# lane, nor be dropped from the counts. The copy's lane_state_class is overridden to
+# fail, as a fork failure would make it.
+WR4="$W_TMP/wr4"
+make_gc_fixture "$WR4"
+add_divergent_lane "$WR4" _lane-1
+WR4_DIR="$WR4/deploy"
+mkdir -p "$WR4_DIR"
+cp "$SCRIPT" "$WARM_LANE_SCRIPTS_DIR"/lib_*.sh "$WR4_DIR/"
+printf '%s\n' 'lane_state_class() { return 1; }' >> "$WR4_DIR/lib_lane_state.sh"
+
+export SEED_LOG="$WR4/seed_calls.log"
+SCRIPT="$WR4_DIR/warm-lane-gc.sh" run_helper reclaim \
+    --worktrees-dir "$WR4/worktrees" \
+    --base-target "$WR4/base/target" \
+    --seed-script "$W_SEED_STUB"
+
+assert "WR4: exit 1, a runtime error" test "$RC" -eq 1
+assert_out_is "WR4 (no summary at all)" ""
+assert "WR4: _lane-1 was not reset (divergent marker intact, seed not invoked)" \
+    bash -c '[ -f "$1" ] && [ ! -e "$2" ]' _ \
+    "$WR4/worktrees/_lane-1/target/DIVERGENT_MARKER" "$SEED_LOG"
+assert_err_has "WR4" "outcome-token invariant: got ''"
 
 # ──────────────────────────────────────────────────────────────────────────────
 # Block L — a process the seed left behind does not keep the lane locked

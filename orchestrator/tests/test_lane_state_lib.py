@@ -1328,7 +1328,7 @@ class TestLaneProtectGlobBridge:
         exists to close.  So a broken bridge prints nothing, returns non-zero
         (which aborts the ``set -euo pipefail`` callers rather than letting them
         proceed unprotected) and leaves exactly ONE attributable ``[warn]``
-        line, the same warn-loud/fail-open stance ``_live_refs_env_probe``
+        line, the same warn-loud/fail-open stance ``live_refs_env_probe``
         already established in this directory.
 
         Run against a venv-less synthetic root, because a stubbed ``PATH`` alone

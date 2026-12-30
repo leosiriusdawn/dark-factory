@@ -204,21 +204,24 @@
 #     FAIL-OPEN, and the direction is not negotiable: an unknown/unreadable/
 #     corrupt record reclaims. Preserving on unknown would freeze reclaim the
 #     moment .lane-state/ is absent or unreadable, re-creating the 2026-07-10
-#     ENOSPC accretion outage. A corrupt record additionally warns (see the
-#     record gate in Pass 1), because it means an assigned lane has silently
+#     ENOSPC accretion outage. A corrupt record additionally warns
+#     (_preserve_if_assigned), because it means an assigned lane has silently
 #     degraded back to the pre-3075 regime; a merely ABSENT record does not,
 #     because that is the ordinary reading for every _iact-* and manual operator
 #     worktree and a per-entry warn would drown the signal.
 #   - inv.preserve shared predicate (_is_reclaimable): skip on dirty tracked changes
 #     (git status --porcelain), unlanded ahead-of-main (merge-base --is-ancestor),
 #     or live consumer (<dir>.lock cannot be taken: lib_lane_lock.sh).
-#     A fourth preserve reason sits OUTSIDE that predicate, in BOTH pass loops:
-#     a live PROCESS REFERENCE at or under the entry (cwd / open fd / mmap;
-#     live_ref_present, task 5572). It is checked per entry immediately before
-#     the reset (Pass 1) or the remove (Pass 2), under the flock the loop
-#     already holds, and AFTER _is_reclaimable in Pass 2 (cheapest decisive
-#     predicate first — see the live-reference gate note below). Its share of
-#     the preserved count is reported separately as preserved_live_ref=.
+#     A fourth preserve reason sits OUTSIDE that predicate, in the per-entry gate
+#     both passes share: a live PROCESS REFERENCE at or under the entry (cwd /
+#     open fd / mmap; live_ref_present, task 5572). Its share of the preserved
+#     count is reported separately as preserved_live_ref=.
+#   - Per-entry gate (task 14403, a port of reify task 8668): every lane (Pass 1)
+#     and orphan (Pass 2) goes through _with_entry_gate — lane lock → precheck →
+#     live-reference check → act — and yields exactly one outcome token;
+#     _print_reclaim_summary is the single tally that turns the tokens into the
+#     summary line. Pass 1's (precheck, act) pair is chosen once per run from
+#     --disk-pressure.
 #   - Always-reclaim (Pass 1 only, task 5326): a FREE pool lane whose
 #     live-consumer flock is free is reclaimed REGARDLESS of dirty tracked
 #     changes, ahead-of-main tip, or backing-task status. acquire_lane ALWAYS
@@ -230,16 +233,14 @@
 #     is genuinely FREE; what task 3075 changed is that FREE is now DETERMINED
 #     from dark-factory's record rather than APPROXIMATED from the flock.
 #     Pass 1 has FOUR gates, checked in this order: (1) the
-#     live-consumer flock (inv.2); (2) the durable LANE RECORD (task 3075);
-#     (3) SKIP-UNCHANGED, a lane nothing has written to since its last seed on
-#     the current gen (task 7859, off under --disk-pressure; README.md
-#     "Delta 14"); (4) a live PROCESS REFERENCE at or under the lane dir
-#     (cwd / open fd / mmap — task 5572). The record sits BEFORE the /proc
-#     walk because it is both the cheaper and the more decisive predicate —
-#     see the record gate's own note in Pass 1. This subsumes the former Tier-3 terminal-task reclaim
-#     (task 5167): the rebase-orphan ahead-of-main lane it targeted is now
-#     reclaimed by the general rule. Pass 2 keeps the clean+landed
-#     _is_reclaimable rule.
+#     live-consumer flock (inv.2); (2) the durable LANE RECORD (task 3075,
+#     _preserve_if_assigned); (3) SKIP-UNCHANGED, a lane nothing has written to
+#     since its last seed on the current gen (task 7859, off under
+#     --disk-pressure; README.md "Delta 14"); (4) a live PROCESS REFERENCE at or
+#     under the lane dir (cwd / open fd / mmap — task 5572). This subsumes the
+#     former Tier-3 terminal-task reclaim (task 5167): the rebase-orphan
+#     ahead-of-main lane it targeted is now reclaimed by the general rule. Pass 2
+#     keeps the clean+landed _is_reclaimable rule.
 #   - PASS 2 IS DELIBERATELY UNCHANGED — it does NOT read the lane record, and
 #     the scoping is substantive rather than an oversight. Pass 2's candidates
 #     are exactly the entries matching NEITHER --lane-glob NOR --protect-glob,
@@ -257,11 +258,7 @@
 #     warm-lane-gc-sweep.sh (the δ systemd backstop) did; dark-factory's ε path
 #     (git_ops.py _run_warm_lane_gc_reclaim) invokes `warm-lane-gc.sh reclaim
 #     --mount <base>` and never has. Every caller now inherits the guard with no
-#     dark-factory change. It runs PER LANE, immediately before that lane's
-#     reset and under the flock this loop already holds — not as an up-front
-#     snapshot, which would leave a lane that goes live mid-traversal
-#     unprotected across a 25-40 minute pass. Over-preserving is safe and
-#     TEMPORARY: a lingering reference costs one extra sweep.
+#     dark-factory change. Where it runs, and why there: _with_entry_gate.
 #     Since task 3075 it is Pass 1's LAST gate and the RECORDLESS FALLBACK
 #     (PRD warm-lane-infra-repatriation §D7): SUPERSEDED as the primary liveness
 #     oracle by the durable record, RETAINED because `_iact-*` and manual
@@ -838,7 +835,7 @@ fi
 # Block S-toctou forbids. What that test forbids is hoisting the per-lane
 # RECORD READ — one verdict computed once and then consumed across a 25-40
 # minute traversal, which is how a lane assigned mid-pass got reset out from
-# under a live agent. The record read stays firmly inside the loop; a THRESHOLD
+# under a live agent. The record read stays per lane; a THRESHOLD
 # is not a per-lane verdict.
 #
 # The resulting drift is the pass duration against a days-scale bound, so it
@@ -887,7 +884,7 @@ _is_reclaimable() {
 # stderr.
 #
 # The reasons are ORTHOGONAL dimensions of "the record is not decisive", OR'd
-# here at one site rather than nested into the loop body:
+# here at one site rather than nested into the gate:
 #   ACUTE   — an emergency is in progress. About the whole pass, not one record.
 #   CHRONIC — this one record is too old to be believed. About one record, not
 #             the pass. (Added in task 5504's staleness step.)
@@ -995,75 +992,371 @@ _reseed_lane_pinned() (
     return 1
 )
 
+# ── per-entry gate ─────────────────────────────────────────────────────────────
+# _with_entry_gate <entry> <precheck_fn> <act_fn> — the ONE sequence every entry
+# goes through, a Pass-1 lane or a Pass-2 orphan alike:
+#   1. lane_lock_acquire <entry> 0. 75 is contention (a live consumer). Any other
+#      failure (the lock cannot be opened, flock is broken) proves nothing about
+#      the entry's consumer, so it too preserves this entry, and only this one.
+#      The lib's own stderr line says why.
+#   2. <precheck_fn> <entry>: returns 0 to go on, else has printed the stop token.
+#   3. live_ref_present <entry>: the live-reference gate, below.
+#   4. <act_fn> <entry>.
+# The lock is held across 2-4, so nothing can take the entry between a verdict and
+# the act. Mirror: refresh-warm-base.sh §GC (flock held across the rm). A lane's
+# lock FILE is never removed: it persists as the per-lane mutex.
+#
+# stdout is the entry's result and nothing else: exactly one _OUTCOME_TOKENS token,
+# which a _DOWNGRADED_MARK line may precede. Every diagnostic goes to stderr. Run it
+# only inside a per-entry `$(...)`, which scopes FD 8 and lane_lock_release's
+# $BASHPID record to that entry. Bash clears errexit there, hence the `set -e`: an
+# unexpected failure still stops gc with no summary. A precheck runs in an `if`
+# condition, where errexit never applies, so it must fail by printing no token.
+#
+# The live-reference gate (task 5572) asks /proc whether any live process
+# references the entry or anything under it. Its placement is load-bearing:
+#   - AFTER the lock, so a flock-held entry keeps its own diagnostic and the two
+#     preserve reasons stay distinguishable in dark-factory's logs.
+#   - AFTER the precheck, the cheaper decisive check (header, COST REVERSAL).
+#   - PER ENTRY, immediately before the act. Hoisted above the loops it would be an
+#     up-front snapshot consumed across a 25-40 minute traversal, leaving an entry
+#     that goes live mid-pass unprotected (test_warm_lane_gc.sh P-toctou).
+#   - BEFORE EVERY act, Pass 1's two and Pass 2's `git worktree remove --force`, so
+#     none can bypass it (test_warm_lane_gc.sh K5 and Block Q).
+# It is biased toward OVER-preserving: a FREE entry has no referencing process, and
+# a lingering reference costs one extra sweep. Under-preserving corrupts a live
+# build.
+_with_entry_gate() {
+    set -e
+    local entry="$1" precheck="$2" act="$3" name="${1##*/}" rc=0
+
+    lane_lock_acquire "$entry" 0 || rc=$?
+    if [ "$rc" -eq 75 ]; then
+        warn "preserving $name: live consumer (flock held)"
+        echo preserved
+        return 0
+    elif [ "$rc" -ne 0 ]; then
+        warn "preserving $name: lane lock unavailable (lane_lock_acquire rc $rc)"
+        echo preserved
+        return 0
+    fi
+
+    if "$precheck" "$entry"; then
+        if live_ref_present "$entry"; then
+            warn "preserving $name: live consumer (process reference)"
+            echo preserved_live_ref
+        else
+            "$act" "$entry"
+        fi
+    fi
+    lane_lock_release
+    return 0
+}
+
+# ── per-entry prechecks: return 0 to go on, else print the stop token ──────────
+# _preserve_if_assigned <lane> — the RECORD GATE (task 3075, reify esc-5334-6). It
+# reads dark-factory's own durable record at <worktrees-dir>/.lane-state/<lane>.json,
+# the path lane_state_read derives from the lane itself. An assigned/in_use record
+# stops the lane, unless _record_gate_downgrade_reason says it is not decisive: then
+# the lane goes on under a _DOWNGRADED_MARK line. A downgrade is not a reclaim. The
+# lane still meets the live-reference gate, so the emergency trades an AUTHORITATIVE
+# preserve for a PROBED one, never for none.
+#
+# It runs under --disk-pressure too: there the READ is not bypassed, only its
+# verdict is advisory. Conflating the two is what let a stranded record hold the
+# ENOSPC valve shut (task 5504).
+#
+# Placement, load-bearing for the live-reference gate's reasons:
+#   - PER LANE, under the lane lock, immediately before the act. Hoisting the read,
+#     precomputing a state map, or accepting an `--assigned-lanes CSV` is the
+#     up-front-snapshot TOCTOU again, and not a theoretical one: warm-lane-gc-sweep.sh
+#     computed its protect CSV once and consumed it across a sweep that ran
+#     06:32-06:59 BST while _lane-5 dropped OUT of the protect set at 06:32; and that
+#     same sweep reset _lane-5 at 20:55Z while a task-5334 agent session started
+#     20:36Z was live (PRD §2). Pinned by test_warm_lane_gc_native.sh S-toctou.
+#   - AFTER the flock, so a flock-held lane keeps its own diagnostic.
+#   - FIRST of the prechecks and BEFORE the /proc walk: it is both the cheaper and
+#     the more decisive predicate, because dark-factory wrote the record.
+#
+# FAIL-OPEN is load-bearing (header): UNKNOWN and QUARANTINED go on to reclaim.
+_preserve_if_assigned() {
+    local lane="$1" name="${1##*/}" lane_class assigned_desc downgrade_reason
+    lane_state_read "$lane" >/dev/null
+    lane_class="$(lane_state_class "$LANE_STATE_RAW")" || return 1  # no token: the tally refuses it
+    if [ "$lane_class" != "ASSIGNED" ]; then
+        # Deliberately ASYMMETRIC. `no-readable-record` is the ORDINARY reading for
+        # every recordless `_iact-*` and manual operator worktree, so a warn per
+        # entry would train operators to ignore the channel. `unparseable-record`
+        # means something wrote the record wrong and an assigned lane has silently
+        # degraded to `FREE ≈ flock-free`: visible and attributable (INV-2), but
+        # still not a preserve, or one bad write would freeze a lane out of reclaim
+        # forever. An unrecognized state has no branch here because lib_lane_state.sh
+        # sets no such cause.
+        if [ "${LANE_STATE_CAUSE:-}" = "unparseable-record" ]; then
+            warn "$name: lane-state record is present but unparseable-record — falling back to the /proc live-consumer scan for this lane"
+        fi
+        return 0
+    fi
+
+    # Resolved once for both wordings: `assigned to task ` with an empty id would be
+    # a dangling fact.
+    if [ -n "$LANE_STATE_TASK_ID" ]; then
+        assigned_desc="assigned to task $LANE_STATE_TASK_ID"
+    else
+        assigned_desc="assigned, no task id in record"
+    fi
+    downgrade_reason="$(_record_gate_downgrade_reason "$name")"
+    if [ -n "$downgrade_reason" ]; then
+        warn "downgrading record gate for $name: $downgrade_reason (state=$LANE_STATE_RAW, $assigned_desc); falling through to the live-reference gate"
+        echo "$_DOWNGRADED_MARK"
+        return 0
+    fi
+    # The `(state=<raw>)` suffix keeps the PRD-pinned prefix `preserving _lane-5:
+    # assigned to task 5334` matching as a substring while telling `in_use` from
+    # `assigned`.
+    warn "preserving $name: $assigned_desc (state=$LANE_STATE_RAW)"
+    echo preserved_assigned
+    return 1
+}
+
+# _skip_if_seed_unchanged <lane> — the skip-unchanged gate (task 7859): nothing
+# written to this lane's cache since its last seed on the current gen means nothing
+# to reclaim. A skip is non-destructive, so it needs no liveness proof. Never used
+# under --disk-pressure, where the emergency rm must not wait on a heuristic.
+# Rationale: README.md "Delta 14".
+_skip_if_seed_unchanged() {
+    local lane="$1" name="${1##*/}"
+    if lane_seed_unchanged "$lane" "$(_resolve_base_gen)"; then
+        info "  skipping unchanged lane: $name ($LANE_SEED_REASON)"
+        echo skipped_unchanged
+        return 1
+    elif [ -n "$LANE_SEED_REASON" ]; then
+        info "  $name: not skipped — $LANE_SEED_REASON"
+    fi
+    return 0
+}
+
+# The record gate runs first, so an assigned lane keeps its own attribution.
+_preserve_if_assigned_or_unchanged() {
+    _preserve_if_assigned "$1" && _skip_if_seed_unchanged "$1"
+}
+
+# _preserve_if_unreclaimable <orphan> — Pass 2's precheck, the clean+landed
+# _is_reclaimable rule, which warns why it preserves. A dirty or ahead-of-main
+# orphan is the COMMON Pass-2 preserve, and this git pair is two orders of
+# magnitude cheaper than the /proc walk that would only confirm it.
+_preserve_if_unreclaimable() {
+    if _is_reclaimable "$1"; then
+        return 0
+    fi
+    echo preserved
+    return 1
+}
+
+# ── per-entry acts: print exactly one token ────────────────────────────────────
+# _rm_lane_target <lane> — Pass 1's act under --disk-pressure (task 5167): delete
+# target/ outright. Prints reset, or preserved when the rm fails.
+#
+# No α reflink-reseed clone, so no transient 2×-space requirement: the clone briefly
+# needs old and new to coexist, and a straight rm never does. Valid because
+# acquire_lane ALWAYS re-seeds from base (D10 §9.5), so an empty or missing target/
+# is a legal lane state. No gen lock, because this path never reads the base tree.
+#
+# Reachable for a lane whose record says assigned/in_use, via the record gate's
+# downgrade, which is task 5504's point. warm-lane-gc-sweep.sh appends
+# --disk-pressure below its critical floor, so the systemd path has the valve; the ε
+# path (git_ops.py::_run_warm_lane_gc_reclaim) never passes the flag. The CHRONIC
+# bound (--max-record-age-days) is on by default and does reach ε, into _reseed_lane
+# and never into this rm.
+_rm_lane_target() {
+    local lane="$1" name="${1##*/}" rm_err
+    info "  resetting lane (disk-pressure): $name"
+    if rm_err="$(rm -rf "$lane/target" 2>&1)"; then
+        ok "  reset lane (disk-pressure): $name"
+        echo reset
+    else
+        warn "  disk-pressure reset failed for $name: ${rm_err:-<rm produced no output>}; continuing"
+        echo preserved
+    fi
+}
+
+# _reseed_lane <lane> — Pass 1's act outside --disk-pressure: re-seed target/ from
+# the base gen (α). Prints reset, reset_cold or preserved.
+#
+# α runs under the gate's lane lock (FD 8, inherited) and a shared gen lock (FD 9),
+# both held by gc, and _reseed_lane_pinned passes --assume-lane-lock-held for the
+# first: seed-warm-lane.sh acquires the lane lock BY DEFAULT under --fresh-checkout
+# (esc-5214/task 5354 fail-safe), and its own acquire would re-open FD 8 and
+# self-refuse against gc's hold. Seed VERIFIES that hold, so a missing one reaches gc
+# as an ordinary non-zero seed exit.
+_reseed_lane() {
+    local lane="$1" name="${1##*/}" line
+    info "  resetting lane: $name"
+    if ! _seed_script_invocable; then
+        # No seed can run, so none can certify or refuse, and a discard would destroy
+        # target/ for a certification nobody was asked to make. The warn keeps the
+        # pre-guard prefix, which git_ops.py::GitOps._run_warm_lane_gc_reclaim's
+        # WARNING quotes for exactly this case. README.md "Delta 13".
+        warn "  reset failed for $name (seed-script error); continuing — $SEED_SCRIPT is not an executable file, so it was not invoked and nothing was discarded"
+        echo preserved
+    elif _reseed_lane_pinned "$lane" 2>&1 | while IFS= read -r line; do warn "  [seed] $line"; done; then
+        ok "  reset lane: $name"
+        echo reset
+    else
+        # Also reached when no gen could be pinned, so no seed ran.
+        #
+        # Keyed on the EXIT STATUS, not on the seed's stdout, and that is the same
+        # predicate: seed-warm-lane.sh runs under `set -euo pipefail` and writes
+        # stdout exactly once, at its terminal echo, so `err …; return 1` yields
+        # non-zero exit and empty stdout together. That stdout is not observable here
+        # anyway: the [seed] loop above takes α's whole output, to keep this
+        # function's stdout to its token.
+        warn "  reset did not certify $name; discarding any target/ it left behind"
+        _discard_uncertified_target "$lane"
+    fi
+}
+
+# _discard_uncertified_target <lane> — what gc owes a lane whose seed did not certify
+# it. Prints reset_cold, or preserved when the discard itself fails.
+#
+# The seed's three fail-closed post-conditions all fire AFTER target/ has been
+# replaced with the CoW clone, so the abort lands ONTO the hazardous state it just
+# refused to certify, and the seed deliberately leaves that clone in place (it
+# refuses, it does not repair). reify's docs/prds/warm-lane-pool-cow-seeding.md §9.5
+# inv.13, "Caller obligation on the fail-closed path", is the single normative home
+# for the ruling.
+_discard_uncertified_target() {
+    local lane="$1" name="${1##*/}" had_target=0 rm_err
+    # Probe BEFORE the rm, which exits 0 on a missing path and so cannot tell a
+    # discard from nothing to discard. A seed can refuse with the lane already empty:
+    # it moves the old target/ into its reseed trash BEFORE staging the clone. The
+    # converse is NOT knowable: a target/ that IS present may be the clone or the
+    # lane's own (a refusal before that move), hence "uncertified target/".
+    [ -e "$lane/target" ] && had_target=1
+    if rm_err="$(rm -rf "$lane/target" 2>&1)"; then
+        if [ "$had_target" = "1" ]; then
+            warn "  discarded uncertified target/: $lane/target (§9.5 inv.13 caller obligation; lane left cold-but-safe)"
+        else
+            warn "  nothing to discard at $lane/target — the seed refused leaving none (§9.5 inv.13 caller obligation; lane left cold-but-safe)"
+        fi
+        # reset_cold on both wordings: a REFUSING seed left the lane COLD either way.
+        # A refusal that staged nothing is if anything MORE likely to be inv.12's
+        # pool-wide degradation, the signal the sub-count exists for.
+        echo reset_cold
+    else
+        # The clone survives, so calling the lane reset would be a lie.
+        warn "  discard failed for $name: ${rm_err:-<rm produced no output>}; continuing"
+        warn "  $lane/target RETAINS an uncertified clone — the next consumer must not build in it"
+        echo preserved
+    fi
+}
+
+# _remove_orphan <orphan> — Pass 2's act. Prints removed or preserved.
+_remove_orphan() {
+    local orphan="$1" name="${1##*/}" primary
+    # awk, not grep|head|cut: head -n1 closes the pipe early, which can deliver
+    # SIGPIPE (141) to git and propagate a spurious failure via pipefail.
+    primary="$(git -C "$orphan" worktree list --porcelain 2>/dev/null \
+        | awk '/^worktree /{print substr($0,10); exit}')" || {
+        warn "  cannot determine primary worktree for $name; skipping"
+        echo preserved
+        return 0
+    }
+
+    info "  removing orphan worktree: $name (primary=$primary)"
+    if git -C "$primary" worktree remove --force "$orphan" >&2; then
+        ok "  removed orphan: $name"
+        echo removed
+        # Unlike a lane's, an orphan's lock file has no future coordination role once
+        # its worktree slot no longer exists.
+        rm -f "$(lane_lock_path "$orphan")" 2>/dev/null || true
+    else
+        warn "  remove failed for $name; continuing"
+        echo preserved
+    fi
+}
+
+# ── the one tally ──────────────────────────────────────────────────────────────
+# The outcome vocabulary: every entry ends in exactly one of these. A new token is
+# this edit plus its arm in _print_reclaim_summary.
+readonly -a _OUTCOME_TOKENS=(reset reset_cold removed preserved preserved_live_ref preserved_assigned skipped skipped_unchanged)
+
+# Not an outcome: the line that says a lane's assigned/in_use record was read,
+# believed, and deliberately made non-decisive. Such a lane may still end in any
+# outcome, so the mark precedes its token rather than replacing it.
+readonly _DOWNGRADED_MARK=downgraded_assigned
+
+# _print_reclaim_summary [result...] — turns every entry's result into the stdout
+# summary line and the stderr `reclaim complete` echo. Each counter is DISJOINT and
+# incremented at one site; reset= and preserved= are sums of them. A result that is
+# not one token under at most one mark is a code defect: it is named on stderr and no
+# summary is printed, so gc exits 1 as on any other unexpected abort.
+_print_reclaim_summary() {
+    local reset_count=0 removed_count=0 preserved_count=0 skipped_unchanged_count=0
+    # The live-reference gate's share of preserved=, in BOTH passes. Apart because it
+    # alone can shield an entry INDEFINITELY: one abandoned shell whose cwd sits in a
+    # lane keeps it out of reclaim on every pass, --disk-pressure included, where
+    # reclaim is the ENOSPC response. The per-entry warn names WHICH entry.
+    local preserved_live_ref_count=0
+    # The record gate's share of preserved= (task 3075). Apart from the live-reference
+    # share because the two mean opposite things about pool health: a rising
+    # preserved_assigned is usually a BUSY pool. "Usually", because the record
+    # self-clears only when the release's DURABLE WRITE succeeds, and
+    # WarmLanePool._note_released_durable swallows OSError by design (fail-open
+    # release, invariant I3). README.md "Delta 10".
+    local preserved_assigned_count=0
+    # Marks, not outcomes. Disjoint from preserved_assigned_count: the two partition
+    # the assigned lanes that REACHED the record gate, which excludes any the protect
+    # glob or the flock held first. A rising count means the pool's authoritative
+    # records are being overridden.
+    local downgraded_assigned_count=0
+    # The share of reset= left COLD: lanes whose seed REFUSED, or for which no base
+    # generation could be pinned. Apart because a bare reset=N cannot tell a lane
+    # reset WARM, the valuable outcome, from one reset to nothing, and a fail-closed
+    # abort is rarely per-lane: inv.12 predicts that a bad base generation makes EVERY
+    # acquire against it abort identically. The per-lane warns carry the seed's own
+    # [error] lines.
+    local reset_cold_count=0
+    local result token
+    for result in "$@"; do
+        token="${result#"$_DOWNGRADED_MARK"$'\n'}"
+        if [ "$token" != "$result" ]; then
+            downgraded_assigned_count=$((downgraded_assigned_count + 1))
+        fi
+        case "$token" in
+            reset)              reset_count=$((reset_count + 1)) ;;
+            reset_cold)         reset_cold_count=$((reset_cold_count + 1)) ;;
+            removed)            removed_count=$((removed_count + 1)) ;;
+            preserved)          preserved_count=$((preserved_count + 1)) ;;
+            preserved_live_ref) preserved_live_ref_count=$((preserved_live_ref_count + 1)) ;;
+            preserved_assigned) preserved_assigned_count=$((preserved_assigned_count + 1)) ;;
+            # In neither reset nor preserved: an unchanged lane has nothing to
+            # reclaim (README.md "Delta 14").
+            skipped_unchanged)  skipped_unchanged_count=$((skipped_unchanged_count + 1)) ;;
+            skipped)            ;;  # not a git worktree: counted nowhere
+            *)
+                err "outcome-token invariant: got '$result'; each entry must yield exactly one of: ${_OUTCOME_TOKENS[*]} (after at most one $_DOWNGRADED_MARK line)"
+                return 1 ;;
+        esac
+    done
+
+    # preserved_live_ref and every field after it are APPENDED, never interposed:
+    # consumers match the reset=/removed=/preserved= prefix (and the `preserved=N
+    # preserved_live_ref=M preserved_assigned=A` adjacency). reify's copy puts
+    # reset_cold straight after preserved_live_ref, because it has neither record-gate
+    # field (README.md "Delta 13").
+    local fields
+    printf -v fields 'reset=%d removed=%d preserved=%d preserved_live_ref=%d preserved_assigned=%d downgraded_assigned=%d reset_cold=%d skipped_unchanged=%d' \
+        "$((reset_count + reset_cold_count))" "$removed_count" \
+        "$((preserved_count + preserved_live_ref_count + preserved_assigned_count))" \
+        "$preserved_live_ref_count" "$preserved_assigned_count" \
+        "$downgraded_assigned_count" "$reset_cold_count" "$skipped_unchanged_count"
+    printf 'reclaim: %s\n' "$fields"
+    ok "reclaim complete: $fields"
+}
+
 # ── reclaim subcommand ─────────────────────────────────────────────────────────
 _do_reclaim() {
-    local reset_count=0
-    local removed_count=0
-    local preserved_count=0
-    # Sub-count of preserved_count attributable to the live-reference gate
-    # (BOTH passes). Reported separately because preserved_count lumps together
-    # protect-glob skips, flock holds, dirty/unlanded orphans and live
-    # references, and only the live-reference share can shield an entry
-    # INDEFINITELY: a single abandoned shell whose cwd sits in a lane keeps that
-    # lane out of reclaim on every subsequent pass, including under
-    # --disk-pressure where reclaim is the ENOSPC response. Surfacing the count
-    # makes a permanently-shielded pool visible in dark-factory's logs; the
-    # per-entry `preserving <name>: live consumer (process reference)` warn on
-    # stderr names WHICH entries, so an operator can find and clear the holder.
-    local preserved_live_ref_count=0
-    # Sub-count of preserved_count attributable to the Pass-1 lane-record gate
-    # (task 3075). Reported SEPARATELY from preserved_live_ref_count, not folded
-    # into it, because the two shares mean opposite things about pool health: a
-    # rising preserved_assigned is usually a BUSY pool, whereas a rising
-    # preserved_live_ref can shield a lane INDEFINITELY. One combined number
-    # would hide a permanently shielded pool behind ordinary business.
-    #
-    # "Usually", because the record self-clears only when the release's DURABLE
-    # WRITE succeeds — WarmLanePool._note_released_durable swallows OSError by
-    # design (fail-open release, invariant I3), so an ENOSPC at release strands
-    # `assigned` on disk — and because a lane whose backing task is still
-    # non-terminal is skipped BY DESIGN by harness.py's terminal-status reclaim.
-    # Either way nothing rewrites the record, and an unbounded preserve made
-    # that permanent (task 5504). --disk-pressure (acute) and
-    # --max-record-age-days (chronic) are the two bounds; both land in
-    # downgraded_assigned_count below. Full account: README.md "Delta 10".
-    local preserved_assigned_count=0
-    # Count of lanes whose assigned/in_use record was read, believed, and then
-    # deliberately made NON-DECISIVE. Disjoint from preserved_assigned_count by
-    # construction — a lane that REACHES this gate takes one branch or the other
-    # — so the two partition the assigned lanes that reached it. That is not the
-    # pass's whole assigned population: a lane the protect glob skipped in the
-    # enumeration loop, or the flock gate preserved first, reaches neither
-    # branch and is counted in neither.
-    #
-    # Counted separately rather than folded into reset_count because a downgrade
-    # is not an outcome: a downgraded lane falls through to the live-reference
-    # gate and may still be preserved there. D rising is the signal that the
-    # pool's authoritative records are being overridden, which is exactly the
-    # thing an operator wants to see explicitly rather than infer from a
-    # preserved_assigned that quietly stopped rising.
-    local downgraded_assigned_count=0
-    # Sub-count of reset_count left COLD rather than warm: lanes a REFUSING α
-    # seed left with no usable target/ — whether it aborted fail-closed onto the
-    # uncertified clone this script then discarded (§9.5 inv.13 caller
-    # obligation) or refused before staging one at all, leaving nothing to
-    # discard — and lanes for which no base generation could be pinned, so no
-    # seed ran at all. These are not distinguishable from here (see the discard
-    # branch) and need not be: what the count names is the lane's OUTCOME — reset to
-    # nothing — not which guard produced it. Reported separately because a bare
-    # reset=N cannot distinguish a lane reset WARM — the normal, valuable
-    # outcome — from one reset to nothing, and a fail-closed seed abort is
-    # rarely per-lane: inv.12 predicts that a bad base generation makes EVERY
-    # acquire against it abort identically, degrading the whole pool to cold
-    # fallback. A rising reset_cold is that degradation becoming visible; the
-    # per-lane warns on stderr name WHICH lanes and carry the seed's own [error]
-    # lines, which name the offending paths. A seed that could not be invoked at
-    # all is NOT counted here: its lane is preserved (see _seed_script_invocable).
-    local reset_cold_count=0
-    # Lanes the skip-unchanged gate left alone: in NEITHER reset nor preserved,
-    # because an unchanged lane has nothing to reclaim (README.md "Delta 14").
-    local skipped_unchanged_count=0
-
     info "warm-lane-gc.sh reclaim: worktrees_dir=$WORKTREES_DIR  base_target=$BASE_TARGET  main_ref=$MAIN_REF"
 
     # Argument check only. readlink -f fails when a directory on the path is
@@ -1074,17 +1367,13 @@ _do_reclaim() {
         return 1  # runtime error; exit 2 is reserved for usage/wiring errors
     fi
 
-    # Enumerate all immediate subdirs in the worktrees-dir.
-    # We collect entries first so we can do safety-ranked two-pass order:
+    # Entries are collected first, for the safety-ranked two-pass order:
     #   pass 1: reset reclaimable lanes (cheap, source-tree-preserving)
     #   pass 2: remove reclaimable orphans (destructive)
-
-    local -a lane_candidates=()
-    local -a orphan_candidates=()
-
-    local entry name
+    # Every entry adds exactly one result to `outcomes`.
+    local -a lane_candidates=() orphan_candidates=() outcomes=()
+    local entry name outcome
     for entry in "$WORKTREES_DIR"/*/; do
-        # Strip trailing slash
         entry="${entry%/}"
         [ -d "$entry" ] || continue
         # Leaf by parameter expansion (README.md "Delta 7"): an EMPTY $name here
@@ -1092,17 +1381,16 @@ _do_reclaim() {
         # fall through to orphan_candidates.
         name="${entry##*/}"
 
-        # Skip protected entries entirely — count them as preserved in the summary
-        # (they are not reclaimed, which is the user-visible meaning of "preserved").
+        # Not reclaimed, which is the user-visible meaning of "preserved".
         if lane_entry_matches_glob "$name" "$PROTECT_GLOB"; then
             info "  skipping protected: $name"
-            preserved_count=$((preserved_count + 1))
+            outcomes+=(preserved)
             continue
         fi
 
-        # Only process git worktrees
         if ! lane_entry_is_git_worktree "$entry"; then
             info "  skipping non-git-worktree: $name"
+            outcomes+=(skipped)
             continue
         fi
 
@@ -1113,437 +1401,29 @@ _do_reclaim() {
         fi
     done
 
-    # ── Pass 1: reset reclaimable lanes ───────────────────────────────────────
-    local lane
-    for lane in "${lane_candidates[@]+${lane_candidates[@]}}"; do
-        name="${lane##*/}"
+    # Here, in the parent, so every per-entry subshell inherits "already probed" and
+    # a degraded /proc is warned about once per run.
+    live_refs_env_probe
 
-        # Acquire the lane lock NON-BLOCKING in the PARENT shell so the same
-        # file description (and advisory lock) spans the reclaimability check
-        # AND the seed-script call — no check→act race window.
-        # Mirror: refresh-warm-base.sh §GC (flock held across the rm).
-        #
-        # A lock that could not even be tried (it cannot be opened, flock is
-        # broken) proves nothing about the lane's consumer, so it preserves this
-        # lane too, and the sweep goes on. The lib's own stderr line says why.
-        local lock_rc=0
-        lane_lock_acquire "$lane" 0 || lock_rc=$?
-        if [ "$lock_rc" -eq 75 ]; then
-            warn "preserving $name: live consumer (flock held)"
-            preserved_count=$((preserved_count + 1))
-            continue
-        elif [ "$lock_rc" -ne 0 ]; then
-            warn "preserving $name: lane lock unavailable (lane_lock_acquire rc $lock_rc)"
-            preserved_count=$((preserved_count + 1))
-            continue
-        fi
+    # --disk-pressure is decided once, by the choice of (precheck, act).
+    local lane_precheck=_preserve_if_assigned_or_unchanged lane_act=_reseed_lane
+    if [ -n "$DISK_PRESSURE" ]; then
+        lane_precheck=_preserve_if_assigned
+        lane_act=_rm_lane_target
+    fi
 
-        # ── Pass-1 record gate (task 3075, reify esc-5334-6) ─────────────────
-        # Pass 1 has FOUR gates, checked in this order:
-        #   (1) the live-consumer flock (inv.2) — acquired above;
-        #   (2) THIS gate: dark-factory's own durable lane record at
-        #       <worktrees-dir>/.lane-state/<lane>.json;
-        #   (3) skip-unchanged (task 7859) — below, off under --disk-pressure;
-        #   (4) a live PROCESS REFERENCE at or under the lane dir (task 5572).
-        #
-        # The record is read BEFORE the /proc walk because it is BOTH the
-        # cheaper and the more decisive predicate — cheapest-decisive-first, the
-        # same rationale already documented for Pass 2's ordering. One file read
-        # + a couple of seds is ~1ms against the walk's measured ~1.9s, and its
-        # verdict is AUTHORITATIVE (dark-factory wrote it) rather than a probe.
-        # So an assigned lane short-circuits before the walk and a BUSY pool
-        # gets cheaper, not more expensive.
-        #
-        # Single-argument form deliberately: lane_state_read derives
-        # `<dirname of lane-dir>/.lane-state`, which for a lane at
-        # $WORKTREES_DIR/<name> is exactly $WORKTREES_DIR/.lane-state — the same
-        # path warm-lane-audit.sh computes as $MOUNT/.lane-state. No flag, no
-        # precomputed map, nothing marshalled in from a caller.
-        #
-        # PLACEMENT is load-bearing on four axes — the same shape as the
-        # live-reference gate note below:
-        #   - INSIDE the loop, immediately before the reset, resolved from THIS
-        #     lane's own path. Hoisting it above the loop — or precomputing a
-        #     state map, or accepting an `--assigned-lanes CSV` — reintroduces
-        #     exactly the up-front-snapshot TOCTOU this gate removes: one verdict
-        #     computed once, then consumed across a 25-40 minute lane-by-lane
-        #     traversal. That is not theoretical. warm-lane-gc-sweep.sh computed
-        #     its protect CSV once and consumed it across a sweep that ran
-        #     06:32-06:59 BST while _lane-5 dropped OUT of the protect set at
-        #     06:32; and that same sweep reset _lane-5 at 20:55Z while a task-5334
-        #     agent session started 20:36Z was live (PRD §2).
-        #     test_warm_lane_gc_native.sh Block S-toctou goes RED against any
-        #     such hoist.
-        #   - UNDER the flock this loop already holds, so the read and the reset
-        #     share one critical section and nothing can reassign the lane
-        #     between verdict and action.
-        #   - BEFORE both reset branches below (the --disk-pressure rm and the α
-        #     reseed), so neither path can bypass the READ — the same "before
-        #     BOTH branches" property test_warm_lane_gc.sh Block K5 pins for
-        #     the live-reference gate.
-        #     Its VERDICT, however, is advisory under --disk-pressure: see the
-        #     downgrade below. Evaluated-before is not the same as
-        #     decisive-always, and conflating the two is what let a stranded
-        #     record hold the ENOSPC valve shut (task 5504). The live-reference
-        #     gate below IS decisive on both paths, which is why a downgrade
-        #     falls through to it rather than reclaiming.
-        #   - AFTER the flock acquire, so a flock-held lane keeps its own
-        #     distinct diagnostic and all three preserve reasons stay
-        #     distinguishable in dark-factory's logs.
-        #
-        # This is a COST REVERSAL of the direction the header's existing COST
-        # REVERSAL note describes, and is stated rather than left to be inferred:
-        # an ASSIGNED lane now short-circuits BEFORE the ~1.9s walk, so the
-        # busier the pool the cheaper the pass — the opposite of what task 5572
-        # had to accept.
-        #
-        # FAIL-OPEN is load-bearing. lane_state_read reports `unknown` for a
-        # missing/unreadable/corrupt record, and UNKNOWN and QUARANTINED both
-        # fall through to the gates below and then to reclaim. Preserving on
-        # UNKNOWN would freeze reclaim the moment .lane-state/ is absent — the
-        # 2026-07-10 ENOSPC accretion outage, re-created.
-        lane_state_read "$lane" >/dev/null
-        local lane_class
-        lane_class="$(lane_state_class "$LANE_STATE_RAW")"
-        if [ "$lane_class" = "ASSIGNED" ]; then
-            # The `assigned to task N` / `assigned, no task id` split is shared
-            # by the preserve and downgrade wordings, so it is resolved once:
-            # `assigned to task ` with an empty id would be a dangling fact.
-            local assigned_desc
-            if [ -n "$LANE_STATE_TASK_ID" ]; then
-                assigned_desc="assigned to task $LANE_STATE_TASK_ID"
-            else
-                assigned_desc="assigned, no task id in record"
-            fi
-            local downgrade_reason
-            downgrade_reason="$(_record_gate_downgrade_reason "$name")"
-            if [ -n "$downgrade_reason" ]; then
-                # DOWNGRADE, not reclaim. FD 8 stays OPEN and there is no
-                # `continue`: the lane falls through to the live-reference gate
-                # below, still inside this critical section. So the emergency
-                # trades an AUTHORITATIVE preserve for a PROBED one, never for
-                # none — a live build keeps its /proc backstop, and Pass 2's
-                # conservative _is_reclaimable rule is untouched.
-                warn "downgrading record gate for $name: $downgrade_reason (state=$LANE_STATE_RAW, $assigned_desc); falling through to the live-reference gate"
-                downgraded_assigned_count=$((downgraded_assigned_count + 1))
-            else
-                lane_lock_release
-                # The `(state=<raw>)` suffix keeps the PRD-pinned prefix
-                # `preserving _lane-5: assigned to task 5334` matching as a
-                # substring while surfacing `in_use` vs `assigned` — the
-                # distinction leaf δ will begin writing and leaf ε depends on.
-                warn "preserving $name: $assigned_desc (state=$LANE_STATE_RAW)"
-                preserved_count=$((preserved_count + 1))
-                preserved_assigned_count=$((preserved_assigned_count + 1))
-                continue
-            fi
-        fi
-
-        # Deliberately ASYMMETRIC, and the asymmetry is the point.
-        # `no-readable-record` is the ORDINARY reading for every recordless
-        # `_iact-*` and manual operator worktree, so warning on it would emit a
-        # line per such entry per pass and train operators to ignore the
-        # channel. `unparseable-record` means the record IS there and something
-        # wrote it wrong — an assigned lane has silently degraded back to the
-        # pre-γ `FREE ≈ flock-free` regime, which is precisely the defect this
-        # gate removes. That must be visible and attributable (INV-2,
-        # structured-facts-at-failure) — and it must still NOT preserve: failing
-        # closed on a corrupt record would let one bad write freeze a lane out
-        # of reclaim forever.
-        #
-        # There is deliberately NO third branch for an unrecognized state:
-        # lib_lane_state.sh does not set that cause, deriving it instead from
-        # lane_state_class returning UNKNOWN for a non-empty raw, so there is no
-        # second copy of the recognized-state table here to drift.
-        if [ "${LANE_STATE_CAUSE:-}" = "unparseable-record" ]; then
-            warn "$name: lane-state record is present but unparseable-record — falling back to the /proc live-consumer scan for this lane"
-        fi
-
-        # Skip-unchanged gate (task 7859): nothing written to this lane's cache
-        # since its last seed on the current gen means nothing to reclaim. After
-        # the record gate, so an assigned lane keeps its attribution; before the
-        # /proc walk, cheapest-decisive-first; a skip is non-destructive, so it
-        # needs no liveness proof. Off under --disk-pressure: the emergency rm
-        # never waits on a heuristic. Rationale: README.md "Delta 14".
-        if [ -z "$DISK_PRESSURE" ]; then
-            if lane_seed_unchanged "$lane" "$(_resolve_base_gen)"; then
-                lane_lock_release
-                info "  skipping unchanged lane: $name ($LANE_SEED_REASON)"
-                skipped_unchanged_count=$((skipped_unchanged_count + 1))
-                continue
-            elif [ -n "$LANE_SEED_REASON" ]; then
-                info "  $name: not skipped — $LANE_SEED_REASON"
-            fi
-        fi
-
-        # Live-reference gate (task 5572). The flock above proves no consumer is
-        # mid-ACQUIRE; it does NOT prove no consumer is mid-BUILD, because the
-        # inv.2 flock is released once the acquire reseed completes while the
-        # verify build runs on for minutes (esc-5375-1). So before resetting,
-        # ask /proc directly: does any live process reference this lane dir or
-        # anything under it (cwd / open fd / mmap)?
-        #
-        # Placement is load-bearing on three axes:
-        #   - AFTER the flock acquire, so a flock-held lane keeps its own
-        #     distinct diagnostic — the two preserve reasons must stay
-        #     distinguishable in dark-factory's logs. This also spares
-        #     flock-held lanes the ~1.9s O(processes × fds) walk, but do NOT
-        #     read that as the cost being small: in a pool at rest nearly every
-        #     lane is flock-free, so the pass pays lanes × ~1.9s. See the COST
-        #     REVERSAL note in the header for the measured budget.
-        #   - INSIDE the loop, immediately before the reset. Hoisting it above
-        #     the loop would reintroduce the up-front-snapshot TOCTOU this gate
-        #     removes: one verdict computed once, then consumed across a 25-40
-        #     minute lane-by-lane traversal, leaving any lane that goes live
-        #     mid-pass unprotected.
-        #   - Before BOTH reset branches below (--disk-pressure rm and the α
-        #     reseed), so neither path can bypass it.
-        #
-        # Bias toward OVER-preserving: a genuinely FREE lane has no referencing
-        # process, and a lingering reference is reclaimed on the next pass once
-        # it clears. Under-preserving corrupts a live build.
-        if live_ref_present "$lane"; then
-            lane_lock_release
-            warn "preserving $name: live consumer (process reference)"
-            preserved_count=$((preserved_count + 1))
-            preserved_live_ref_count=$((preserved_live_ref_count + 1))
-            continue
-        fi
-
-        # Always-reclaim (task 5326): once the live-consumer flock is held
-        # (acquired above ⇒ no live consumer) and no live process references the
-        # lane, a FREE pool lane is reclaimed UNCONDITIONALLY — dirty tracked
-        # changes, an ahead-of-main tip, and backing-task status are NOT
-        # consulted. acquire_lane ALWAYS re-seeds a
-        # lane from base (cow-seeding §9.5), so a FREE lane's divergent target/
-        # is never reused; committed work lives on the durable
-        # refs/heads/task/NNNN branch ref, and reset touches only target/, never
-        # the source tree or branch (sizing-lifecycle Invariant T1). Preserving
-        # a flock-free lane's target/ therefore yields zero warm-cache value and
-        # only accretes disk. The flock (inv.2) and the live process reference
-        # above are the two Pass-1 preserve gates; Pass 2 (destructive orphan
-        # removal) keeps the conservative clean+landed _is_reclaimable rule.
-        if [ -n "$DISK_PRESSURE" ]; then
-            # Disk-pressure fast-path (task 5167): delete target/ outright
-            # instead of invoking the α reflink-reseed clone — no transient
-            # 2×-space requirement (the clone briefly needs old+new to
-            # coexist; a straight rm never does). Valid because acquire_lane
-            # ALWAYS re-seeds from base (D10 §9.5), so an empty/missing
-            # target/ is a legal lane state. No gen-lock needed here: unlike
-            # α, this path never reads the base/gen tree. Still under the
-            # lane flock acquired above, mirroring the manual 2026-07-10
-            # remediation.
-            #
-            # This branch is reachable for a lane whose record says
-            # assigned/in_use, via the record-gate downgrade above — that is
-            # task 5504's whole point. warm-lane-gc-sweep.sh needs NO wiring
-            # change to get it: the sweep measures `df -B1 --output=avail` once
-            # per run and APPENDS --disk-pressure below its critical floor, so
-            # the unattended systemd path inherits the valve for free. The ε
-            # path (git_ops.py::_run_warm_lane_gc_reclaim) never passes the
-            # flag, so this ACUTE valve stays sweep-and-operator-only. Do NOT
-            # read that as "task 5504 cannot reach ε": the CHRONIC bound is on
-            # by DEFAULT (--max-record-age-days 14, no wiring needed), so ε
-            # does downgrade an assigned record older than a fortnight — into
-            # the α reseed branch below, never into this rm.
-            info "  resetting lane (disk-pressure): $name"
-            local rm_err
-            if rm_err="$(rm -rf "$lane/target" 2>&1)"; then
-                ok "  reset lane (disk-pressure): $name"
-                reset_count=$((reset_count + 1))
-            else
-                warn "  disk-pressure reset failed for $name: ${rm_err:-<rm produced no output>}; continuing"
-                preserved_count=$((preserved_count + 1))
-            fi
-        else
-            # Invoke α while the lane lock is held in the parent shell (FD 8;
-            # the helper's subshell inherits it, the parent still owns the lock)
-            # AND a shared gen lock is held on FD 9 (flock -s; D8 reader-refcount
-            # seam) — both via _reseed_lane_pinned, which passes
-            # --assume-lane-lock-held: seed-warm-lane.sh acquires the
-            # lane lock BY DEFAULT under --fresh-checkout (esc-5214/task 5354
-            # fail-safe), and its own acquire would re-open FD 8 and self-refuse
-            # against gc's held lane lock. The opt-out makes seed take none of its
-            # own; gc's held locks already provide the inv.2 one-consumer
-            # exclusivity + the gen reader-refcount. Seed VERIFIES the hold: a
-            # missing one reaches gc as an ordinary non-zero seed exit, below.
-            info "  resetting lane: $name"
-            if ! _seed_script_invocable; then
-                # No seed can run, so none can certify or refuse: the discard
-                # below would destroy target/ for a certification nobody was
-                # asked to make. The warn keeps the pre-guard prefix, which
-                # git_ops.py::GitOps._run_warm_lane_gc_reclaim's WARNING quotes
-                # for exactly this case. README.md "Delta 13".
-                warn "  reset failed for $name (seed-script error); continuing — $SEED_SCRIPT is not an executable file, so it was not invoked and nothing was discarded"
-                preserved_count=$((preserved_count + 1))
-            elif _reseed_lane_pinned "$lane" 2>&1 | while IFS= read -r line; do warn "  [seed] $line"; done; then
-                ok "  reset lane: $name"
-                reset_count=$((reset_count + 1))
-            else
-                # Also reached when no gen could be pinned, so no seed ran.
-                #
-                # A non-zero α exit means the seed did NOT certify this lane, and
-                # its three fail-closed post-conditions all fire AFTER target/ has
-                # been replaced with the CoW clone — so the abort lands ONTO the
-                # hazardous state it just refused to certify. The seed
-                # deliberately leaves that clone in place (it refuses, it does not
-                # repair), which makes discarding it the caller's obligation:
-                # reify's docs/prds/warm-lane-pool-cow-seeding.md §9.5 inv.13,
-                # "Caller obligation on the fail-closed path", is the single
-                # normative home for the ruling.
-                #
-                # Keyed on the EXIT STATUS, not on the seed's stdout, and that is
-                # the same predicate: seed-warm-lane.sh runs under
-                # `set -euo pipefail` and writes stdout exactly once, at its
-                # terminal echo, so `err …; return 1` yields non-zero exit and
-                # empty stdout together. Observing that stdout is not open to us
-                # anyway — the α call's whole output is piped through the [seed]
-                # warn loop above, to protect this script's own single-line
-                # stdout contract.
-                warn "  reset did not certify $name; discarding any target/ it left behind"
-                # Probe BEFORE the rm: `rm -rf` exits 0 on a missing path, so its
-                # own status cannot tell "removed the uncertified target/" from
-                # "there was nothing there". A seed can refuse with the lane
-                # already empty — it moves the old target/ into its reseed trash
-                # BEFORE staging the clone, so any guard firing in that window
-                # (base absent, a build-flag mismatch, a usage error) leaves
-                # nothing behind. Reporting a discard that never happened would be
-                # a plain falsehood in the operator's log; the probe picks the
-                # wording. Note the converse is NOT knowable here: a target/ that
-                # IS present may be the fail-closed CoW clone or the lane's own
-                # pre-existing target/ (a refusal before the trash-move), hence
-                # "uncertified target/" rather than "clone" — either way the seed
-                # did not certify it and gc's job on this branch is to reset.
-                local had_target=0
-                [ -e "$lane/target" ] && had_target=1
-                local rm_err
-                if rm_err="$(rm -rf "$lane/target" 2>&1)"; then
-                    if [ "$had_target" = "1" ]; then
-                        warn "  discarded uncertified target/: $lane/target (§9.5 inv.13 caller obligation; lane left cold-but-safe)"
-                    else
-                        warn "  nothing to discard at $lane/target — the seed refused leaving none (§9.5 inv.13 caller obligation; lane left cold-but-safe)"
-                    fi
-                    # Counted identically on both wordings: the lane is left COLD
-                    # by a REFUSING seed either way, which is what reset_cold
-                    # names (see its declaration). A refusal that staged nothing
-                    # is if anything MORE likely to be inv.12's pool-wide
-                    # degradation than a per-lane one, so excluding it would hide
-                    # the signal the sub-count exists for.
-                    reset_count=$((reset_count + 1))
-                    reset_cold_count=$((reset_cold_count + 1))
-                else
-                    # The discard we just took on as an obligation did not happen,
-                    # so the clone survives. Count `preserved` and continue the
-                    # sweep — the same accounting the disk-pressure rm-failure
-                    # branch above uses, for the same reason: the lane was left
-                    # untouched, so calling it reset would be a lie. Deliberately
-                    # NOT reset_count/reset_cold_count, and deliberately not an
-                    # abort (per-candidate failures warn + continue).
-                    warn "  discard failed for $name: ${rm_err:-<rm produced no output>}; continuing"
-                    warn "  $lane/target RETAINS an uncertified clone — the next consumer must not build in it"
-                    preserved_count=$((preserved_count + 1))
-                fi
-            fi
-        fi
-        lane_lock_release  # the lock FILE persists as the per-lane mutex
+    # `outcome=` stays a separate statement from any `local`, so a gate that aborts
+    # still fails the assignment and stops gc with no summary.
+    for entry in "${lane_candidates[@]+"${lane_candidates[@]}"}"; do
+        outcome="$(_with_entry_gate "$entry" "$lane_precheck" "$lane_act")"
+        outcomes+=("$outcome")
+    done
+    for entry in "${orphan_candidates[@]+"${orphan_candidates[@]}"}"; do
+        outcome="$(_with_entry_gate "$entry" _preserve_if_unreclaimable _remove_orphan)"
+        outcomes+=("$outcome")
     done
 
-    # ── Pass 2: remove reclaimable orphans ────────────────────────────────────
-    local orphan
-    for orphan in "${orphan_candidates[@]+${orphan_candidates[@]}}"; do
-        name="${orphan##*/}"
-
-        # Same single-acquisition pattern as Pass 1: non-blocking exclusive
-        # acquire in the parent shell held across reclaimability check + remove.
-        local lock_rc=0
-        lane_lock_acquire "$orphan" 0 || lock_rc=$?
-        if [ "$lock_rc" -eq 75 ]; then
-            warn "preserving $name: live consumer (flock held)"
-            preserved_count=$((preserved_count + 1))
-            continue
-        elif [ "$lock_rc" -ne 0 ]; then
-            warn "preserving $name: lane lock unavailable (lane_lock_acquire rc $lock_rc)"
-            preserved_count=$((preserved_count + 1))
-            continue
-        fi
-
-        # Reclaimability check (under the lock). Ordered BEFORE the live-reference
-        # gate, cheapest-decisive-predicate first: measured on this host,
-        # `git status --porcelain --untracked-files=no` is ~16ms and
-        # `merge-base --is-ancestor` ~2ms, against ~1.9s for one live_ref_present
-        # /proc walk — two orders of magnitude apart. A dirty or ahead-of-main
-        # orphan is the COMMON Pass-2 preserve case, and it is already preserved
-        # by this check, so paying the walk first would burn ~1.9s per orphan to
-        # reach the identical decision. (An earlier revision ordered liveness
-        # first for diagnostic attribution; the attribution is preserved anyway —
-        # a live orphan that is ALSO clean+landed still reaches the gate below and
-        # is still reported as a live-consumer preserve. The only thing given up
-        # is naming liveness on an orphan that git would have preserved regardless,
-        # which changes no outcome.)
-        if ! _is_reclaimable "$orphan"; then
-            lane_lock_release
-            preserved_count=$((preserved_count + 1))
-            continue
-        fi
-
-        # Live-reference gate (task 5572) — the SAME check Pass 1 runs, on the
-        # destructive path, and the LAST gate before `git worktree remove
-        # --force`. Kept AFTER the flock acquire for the same reasons as Pass 1
-        # (see that comment), and immediately before the remove so no snapshot
-        # can go stale between verdict and action.
-        if live_ref_present "$orphan"; then
-            lane_lock_release
-            warn "preserving $name: live consumer (process reference)"
-            preserved_count=$((preserved_count + 1))
-            preserved_live_ref_count=$((preserved_live_ref_count + 1))
-            continue
-        fi
-
-        # Determine the primary worktree to run git worktree remove from.
-        # Use awk (not grep|head|cut) to avoid SIGPIPE under set -o pipefail:
-        # head -n1 closes the pipe early, which can deliver SIGPIPE (141) to
-        # git/grep and propagate a spurious non-zero status via pipefail.
-        local primary
-        primary="$(git -C "$orphan" worktree list --porcelain 2>/dev/null \
-            | awk '/^worktree /{print substr($0,10); exit}')" || {
-            lane_lock_release
-            warn "  cannot determine primary worktree for $name; skipping"
-            preserved_count=$((preserved_count + 1))
-            continue
-        }
-
-        info "  removing orphan worktree: $name (primary=$primary)"
-        if (
-            git -C "$primary" worktree remove --force "$orphan"
-        ); then
-            ok "  removed orphan: $name"
-            removed_count=$((removed_count + 1))
-            # Orphan lock file is cleaned up on success: once the worktree slot
-            # no longer exists, the lock file has no future coordination role.
-            # Lane lock files (Pass 1) intentionally persist across sweeps as
-            # permanent per-lane mutexes for consumer coordination (see inv.2).
-            rm -f "$(lane_lock_path "$orphan")" 2>/dev/null || true
-        else
-            warn "  remove failed for $name; continuing"
-            preserved_count=$((preserved_count + 1))
-        fi
-        lane_lock_release
-    done
-
-    # ── Summary ───────────────────────────────────────────────────────────────
-    # preserved_live_ref, preserved_assigned, downgraded_assigned and
-    # reset_cold are APPENDED, never interposed: existing consumers match the
-    # reset=/removed=/preserved= prefix (and the
-    # `preserved=N preserved_live_ref=M preserved_assigned=A` adjacency), so a
-    # trailing field extends the line without breaking them. reify's copy puts
-    # reset_cold straight after preserved_live_ref, because it has neither
-    # record-gate field; here those two predate it (README.md "Delta 13").
-    # skipped_unchanged is appended after reset_cold (README.md "Delta 14").
-    printf 'reclaim: reset=%d removed=%d preserved=%d preserved_live_ref=%d preserved_assigned=%d downgraded_assigned=%d reset_cold=%d skipped_unchanged=%d\n' \
-        "$reset_count" "$removed_count" "$preserved_count" "$preserved_live_ref_count" \
-        "$preserved_assigned_count" "$downgraded_assigned_count" "$reset_cold_count" \
-        "$skipped_unchanged_count"
-    ok "reclaim complete: reset=$reset_count removed=$removed_count preserved=$preserved_count preserved_live_ref=$preserved_live_ref_count preserved_assigned=$preserved_assigned_count downgraded_assigned=$downgraded_assigned_count reset_cold=$reset_cold_count skipped_unchanged=$skipped_unchanged_count"
+    _print_reclaim_summary "${outcomes[@]+"${outcomes[@]}"}"
 }
 
 # ── dispatch ───────────────────────────────────────────────────────────────────

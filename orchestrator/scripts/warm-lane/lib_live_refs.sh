@@ -27,6 +27,10 @@
 #       Single-candidate predicate: return 0 iff DIR (or a descendant) is
 #       referenced by a live process; 1 otherwise. Short-circuits: the cheaper
 #       verdict wins, see below.
+#   live_refs_env_probe
+#       Warn once per process when /proc looks degraded; always returns 0. Both
+#       predicates call it first. A caller that runs them in subshells calls it
+#       once itself beforehand, so that every subshell inherits "already probed".
 #
 # Three halves: cwd/fd and mmap read /proc as the host sees it; the namespace
 # half (task 10784, README Delta 20) translates references made through a
@@ -61,7 +65,7 @@
 # (see the per-function note below). Callers get the fail-OPEN behaviour the
 # sweep has always shipped: a failed scan reads as "no reference". That property
 # is heavier now that the same verdict gates `rm -rf <lane>/target` and
-# `git worktree remove --force`, so _live_refs_env_probe warns ONCE per process
+# `git worktree remove --force`, so live_refs_env_probe warns ONCE per process
 # when the scan environment looks degraded — see its own note for what it does
 # and does not catch, and for why it warns rather than failing CLOSED.
 
@@ -71,7 +75,7 @@ if [ "${_REIFY_LIB_LIVE_REFS_SH_SOURCED:-}" = "1" ]; then
 fi
 _REIFY_LIB_LIVE_REFS_SH_SOURCED=1
 
-# _live_refs_env_probe — one-time, O(1) sanity check that the scan environment
+# live_refs_env_probe — one-time, O(1) sanity check that the scan environment
 # can actually SEE other processes; warns once on stderr when it cannot.
 #
 # Why it exists: both scan passes are `|| true`-guarded and the verdict is read
@@ -95,7 +99,7 @@ _REIFY_LIB_LIVE_REFS_SH_SOURCED=1
 # What it does NOT catch: a partially-unreadable /proc (some entries denied),
 # which still degrades the verdict silently.
 _REIFY_LIVE_REFS_ENV_PROBED=0
-_live_refs_env_probe() {
+live_refs_env_probe() {
     [ "${_REIFY_LIVE_REFS_ENV_PROBED:-0}" = "1" ] && return 0
     _REIFY_LIVE_REFS_ENV_PROBED=1
 
@@ -365,7 +369,7 @@ _live_refs_scan_namespaces() {
 # so it never aborts under set -e.
 live_referenced_paths() {
     [ $# -gt 0 ] || return 0
-    _live_refs_env_probe || true
+    live_refs_env_probe || true
 
     # Every half, unconditionally: a BATCH caller needs the full matched subset,
     # so there is nothing to short-circuit on (unlike live_ref_present, which
@@ -405,7 +409,7 @@ live_ref_present() {
     # Probed BEFORE the realpath resolution below: a /proc that cannot be read
     # also breaks `readlink -f`, and that early `return 1` is itself a fail-open
     # verdict, so the warning has to precede it or the worst case stays silent.
-    _live_refs_env_probe || true
+    live_refs_env_probe || true
 
     local rp
     rp="$(readlink -f "$dir" 2>/dev/null)" || rp=""
