@@ -6,20 +6,23 @@ an unmeasured arm means, and the reporter that records each one.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any, NoReturn
 
 import pytest
-from _merge_lane_fakes import FakeClock
+from _merge_lane_fakes import FakeClock, make_lane
 from escalation.categories import EscalationCategory
 from escalation.filing import SentinelSubject, subject_for
 from escalation.models import Sentinel
 from escalation.queue import EscalationQueue
 from shared.run_events import EventType
 
+from orchestrator.config import GitConfig
 from orchestrator.event_store import EventStore
+from orchestrator.git_ops import GitOps
 from orchestrator.merge_lane.gate_measurement import (
     GATE_UNMEASURED_STORM_THRESHOLD,
     GATE_UNMEASURED_STORM_WINDOW_SECS,
@@ -374,3 +377,30 @@ def test_a_storm_with_nowhere_to_file_still_returns_the_disposition(
     _settle_times(reporter, GATE_UNMEASURED_STORM_THRESHOLD)
 
     assert reporter.settle(_failed(), task_id='42') is OnUnmeasured.pass_
+
+
+def test_a_lane_settles_through_one_reporter_on_its_own_store_queue_and_clock(
+    tmp_path: Path, store: EventStore, clock: FakeClock, queue: EscalationQueue,
+):
+    lane = make_lane(
+        GitOps(GitConfig(), tmp_path / 'repo'), asyncio.Queue(),
+        event_store=store, escalation_queue=queue, clock=clock,
+    )
+    reporter = lane.gate_reporter
+    assert lane.gate_reporter is reporter
+
+    _settle_times(reporter, GATE_UNMEASURED_STORM_THRESHOLD)
+    assert reporter.settle(_failed(), task_id='42') is OnUnmeasured.pass_
+
+    assert len(_rows(store)) == _OVER_THRESHOLD
+    assert _pending_ids(queue) == [_DROP_GUARD_STORM]
+
+    clock.mono += GATE_UNMEASURED_STORM_WINDOW_SECS
+    _settle_times(reporter, 1)
+    assert _rows(store)[-1]['data']['window_count'] == 1
+
+
+def test_a_lane_without_a_store_or_a_queue_still_settles(tmp_path: Path):
+    lane = make_lane(GitOps(GitConfig(), tmp_path / 'repo'), asyncio.Queue())
+
+    assert lane.gate_reporter.settle(_failed(), task_id='42') is OnUnmeasured.pass_
