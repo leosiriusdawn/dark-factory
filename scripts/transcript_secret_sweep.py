@@ -16,15 +16,16 @@ Gzipped junit is redacted by decompressing, replacing and
 recompressing it, and XML gets an entity-escaped placeholder so a report still
 parses; a ``.gz`` that does not decompress is reported unreadable and left as
 found. It matches the values its OWN environment holds (the wrapper sources
-the repo ``.env``), and replaces them with ``shared.secret_redaction``'s
-same-length placeholders. It reads only regular files, and skips those
-modified within ``min_age_secs``, which a live session or test run may still
-be appending to. A sweep that redacted or refused anything files one
+the repo ``.env``) and the client keys the host's CLI proxy files store
+(``shared.cli_proxy.proxy_client_keys``), and replaces them with
+``shared.secret_redaction``'s same-length placeholders. It reads only regular
+files, and skips those modified within ``min_age_secs``, which a live session or
+test run may still be appending to. A sweep that redacted or refused anything files one
 ``risk_identified`` info escalation, whose detail lists refused lines first and
 one by one, then summarises redacted files by directory; a sweep that could
-not run, found a required root absent, could not read an orchestrator unit or
-found no unit naming a project root files one ``infra_issue`` info escalation
-naming each shortfall. A dry run (``--dry-run``) rewrites and files nothing and lists what
+not run, found a required root absent, could not read an orchestrator unit or a
+CLI proxy file, or found no unit naming a project root files one ``infra_issue``
+info escalation naming each shortfall. A dry run (``--dry-run``) rewrites and files nothing and lists what
 a real run would redact under ``matched``. On a host with no orchestrator
 units (the laptop), ``--host-configs-dir`` takes project roots from its verify
 configs, whose transcript archive is not required (a verify host archives no
