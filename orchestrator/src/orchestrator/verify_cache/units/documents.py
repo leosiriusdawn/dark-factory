@@ -20,7 +20,7 @@ import tomllib
 from collections import Counter
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timedelta
 from enum import StrEnum
 from types import MappingProxyType
 from typing import Any, Final, TypeVar, cast
@@ -58,6 +58,9 @@ SESSION_VARIABLE_PREFIX: Final = 'DF_VERIFY_UNITS'
 CLIENT_VARIABLE: Final = SESSION_VARIABLE_PREFIX
 SESSION_VARIABLE: Final = f'{SESSION_VARIABLE_PREFIX}_SESSION'
 ON_VARIABLE: Final = f'{SESSION_VARIABLE_PREFIX}_ON'
+#: How long after its command's own limit a session's stop_at comes, for writing the session and for
+#: killing the command.
+STOP_MARGIN_SECONDS: Final = 60.0
 
 _T = TypeVar('_T')
 
@@ -82,6 +85,16 @@ class DivergenceKind(StrEnum):
     WRONG_BUILD = 'wrong_build'
     SHARED_PATH = 'shared_path'
     UNCLASSIFIED = 'unclassified'
+
+
+class LaterRunOutcome(StrEnum):
+    """How one of the runs of a unit that failed although its recording held ended (A8.6 The later
+    runs). One stopped at its limit, or whose test never started, counts for neither side."""
+
+    PASSED = 'passed'
+    FAILED = 'failed'
+    STOPPED = 'stopped'
+    NOT_STARTED = 'not_started'
 
 
 class TestUnitDecision(StrEnum):
@@ -114,6 +127,11 @@ class DecisionReason(StrEnum):
     UNDECIDED = 'undecided'
     """No call decided it, and nothing in the session runs it anyway (decide.undecided): open was not
     called for its pass, or the decide call failed."""
+
+
+#: The reasons for which a unit runs although its recording may hold, and that recording is compared
+#: with the run all the same (A8.6).
+RUN_AND_COMPARED: Final = frozenset({DecisionReason.PINNED})
 
 
 class CommandPart(StrEnum):
@@ -393,6 +411,11 @@ class Session:
             require_program_name(program, 'session.pinned_programs')
         for name in self.dispatcher_variables:
             require_variable_name('session.dispatcher_variables', name)
+
+    @property
+    def command_ends_at(self) -> datetime:
+        """When its command reaches its own limit."""
+        return self.stop_at - timedelta(seconds=STOP_MARGIN_SECONDS)
 
     def to_wire(self) -> dict[str, Any]:
         wire: dict[str, Any] = {
@@ -819,6 +842,14 @@ class TestUnitReport:
         """Whether a test process was started for it, rather than replayed."""
         return self.ended is not TestUnitEnding.REPLAYED
 
+    @property
+    def checked(self) -> bool:
+        """Whether a real run gave its held recording a verdict: a would-be replay's, or that of a unit
+        that ran for a reason that is compared all the same and whose command was the recording's."""
+        compared = self.decision is TestUnitDecision.WOULD_REPLAY or (
+            self.reason in RUN_AND_COMPARED and self.cites is not None)
+        return compared and self.ended in _CHECKING_ENDINGS
+
     def to_wire(self) -> dict[str, Any]:
         return {
             'test_unit': self.test_unit, 'class': self.unit_class.value, 'decision': self.decision.value,
@@ -857,14 +888,17 @@ class TestUnitReport:
 
 @dataclass(frozen=True)
 class Divergence:
-    """One divergence (A8.6) and its traces, as names in the session directory, None where a trace does not exist.
-    A wrong build's subject is the program; every other kind's is the unit."""
+    """One divergence (A8.6): its kind, a working label, beside the evidence it was read from, which
+    no kind is refused for. That is what the held recording observed and what the run did, each None
+    where there is no recording or no run, and how each later run ended. A wrong build's subject is
+    the program; every other kind's is the unit."""
 
     kind: DivergenceKind
     subject: str
     unit_class: TestUnitClass
-    recording_trace: str | None
-    failing_trace: str | None
+    recorded_observations: ObservationSet | None
+    run_observations: ObservationSet | None
+    later_runs: tuple[LaterRunOutcome, ...] = ()
 
     def __post_init__(self) -> None:
         if self.kind is DivergenceKind.WRONG_BUILD:
@@ -872,19 +906,38 @@ class Divergence:
         else:
             require_test_unit(self.unit_class, self.subject, f'a {self.kind} divergence\'s subject')
 
-    def to_wire(self) -> dict[str, Any]:
+    def to_wire(self, parts: PartsWriter) -> dict[str, Any]:
         return {
             'kind': self.kind.value, 'subject': self.subject, 'class': self.unit_class.value,
-            'recording_trace': self.recording_trace, 'failing_trace': self.failing_trace,
+            'recorded_observations': _numbered_set(self.recorded_observations, parts),
+            'run_observations': _numbered_set(self.run_observations, parts),
+            'later_runs': [outcome.value for outcome in self.later_runs],
         }
 
     @classmethod
-    def from_wire(cls, raw: object, where: str = 'divergence') -> Divergence:
-        fields = Fields(raw, where, ('kind', 'subject', 'class', 'recording_trace', 'failing_trace'))
+    def from_wire(cls, raw: object, parts: PartsReader, where: str = 'divergence') -> Divergence:
+        fields = Fields(raw, where, (
+            'kind', 'subject', 'class', 'recorded_observations', 'run_observations', 'later_runs',
+        ))
         return cls(
             fields.choice('kind', DivergenceKind), fields.text('subject'), fields.choice('class', TestUnitClass),
-            fields.optional_text('recording_trace'), fields.optional_text('failing_trace'),
+            _named_set(fields, 'recorded_observations', parts), _named_set(fields, 'run_observations', parts),
+            fields.objects('later_runs', _later_run_outcome),
         )
+
+
+def _numbered_set(observations: ObservationSet | None, parts: PartsWriter) -> int | None:
+    return None if observations is None else parts.observations(observations)
+
+
+def _named_set(fields: Fields, name: str, parts: PartsReader) -> ObservationSet | None:
+    return None if fields.is_null(name) else parts.observations(fields.integer(name), fields.at(name))
+
+
+def _later_run_outcome(raw: object, where: str) -> LaterRunOutcome:
+    if not isinstance(raw, str):
+        raise TypeError(f'{where} must be a string, got {raw!r}')
+    return member(LaterRunOutcome, raw, where)
 
 
 @dataclass(frozen=True)
@@ -931,8 +984,14 @@ class SessionReport:
     @property
     def checked(self) -> int:
         """How many units' recordings held and had their first attempt checked by a real run."""
-        return sum(1 for unit in self.units
-                   if unit.decision is TestUnitDecision.WOULD_REPLAY and unit.ended in _CHECKING_ENDINGS)
+        return sum(1 for unit in self.units if unit.checked)
+
+    @property
+    def held_units(self) -> frozenset[str]:
+        """The checked units whose recordings the run bore out: they passed, and no divergence names them."""
+        diverged = {divergence.subject for divergence in self.divergences}
+        return frozenset(unit.test_unit for unit in self.units
+                         if unit.checked and unit.ended is TestUnitEnding.PASSED and unit.test_unit not in diverged)
 
     @property
     def decided(self) -> Mapping[DecisionReason, int]:
@@ -964,6 +1023,7 @@ class SessionReport:
         parts = PartsWriter()
         recordings = [recording.to_wire(parts) for recording in self.recordings]
         builds = [build.to_wire(parts) for build in self.builds]
+        divergences = [divergence.to_wire(parts) for divergence in self.divergences]
         return {
             'schema': REPORT_SCHEMA, 'host': self.host, 'ending': self.ending.value,
             'built': [entry.to_wire() for entry in self.built],
@@ -971,7 +1031,7 @@ class SessionReport:
             'units': [unit.to_wire() for unit in self.units],
             'parts': parts.to_wire(), 'recordings': recordings, 'builds': builds,
             'not_recorded': {reason.value: count for reason, count in self.not_recorded.items()},
-            'divergences': [divergence.to_wire() for divergence in self.divergences],
+            'divergences': divergences,
             'drawn': list(self.drawn), 'canary': self.canary.value,
             'complete': self.complete,
         }
@@ -1001,7 +1061,7 @@ class SessionReport:
             recordings=fields.objects('recordings', lambda run, at: RecordedRun.from_wire(run, parts, at)),
             builds=fields.objects('builds', lambda build, at: RecordedBuild.from_wire(build, parts, at)),
             not_recorded=MappingProxyType(not_recorded),
-            divergences=fields.objects('divergences', Divergence.from_wire),
+            divergences=fields.objects('divergences', lambda entry, at: Divergence.from_wire(entry, parts, at)),
             drawn=fields.texts('drawn'),
             canary=fields.choice('canary', CanaryResult),
             complete=fields.flag('complete'),

@@ -236,7 +236,7 @@ class TestEachLegCommandOfAnAllowedVerify:
         session = await _session(units_access(tmp_path), role='merge')
 
         assert session.role == 'merge'
-        assert session.stop_at == NOW + timedelta(seconds=_TIMEOUT + dispatch.STOP_MARGIN_SECONDS)
+        assert session.stop_at == NOW + timedelta(seconds=_TIMEOUT + docs.STOP_MARGIN_SECONDS)
         assert session.canary_due is False
 
     @pytest.mark.asyncio

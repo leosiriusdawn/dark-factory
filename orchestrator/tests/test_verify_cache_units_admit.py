@@ -6,7 +6,7 @@ from pathlib import Path
 
 import pytest
 from _verify_cache_test_units import NOW, PROGRAM, build, run, rust_unit
-from _verify_cache_units_sessions import report, shared_path, unit_report
+from _verify_cache_units_sessions import divergence, report, shared_path, unit_report
 
 from orchestrator.verify_cache.units import admit
 from orchestrator.verify_cache.units import documents as docs
@@ -53,7 +53,7 @@ async def test_runs_and_builds_are_recorded_citing_the_event_and_run_with_each_r
 @pytest.mark.asyncio
 async def test_a_shared_path_divergence_evicts_its_unit_and_no_other(store):
     await _earlier(store, run(_UNIT), run(_OTHER))
-    missed = docs.Divergence(docs.DivergenceKind.MISSED_INPUT, _OTHER, RUST, None, None)
+    missed = divergence(docs.DivergenceKind.MISSED_INPUT, _OTHER)
 
     await _admit(store, report(divergences=(shared_path(_UNIT), missed)))
 
