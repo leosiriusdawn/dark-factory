@@ -482,6 +482,32 @@ class TestSweep:
         assert _collected_dirs(scene) == []
 
 
+@dataclass(frozen=True)
+class _Temps:
+    """The temporary directories of units that never ended: *own*, named as the client names one, and
+    *others*, which a journal names but no client made: a relative one, and one of another name."""
+
+    own: Path
+    others: tuple[Path, ...]
+
+    def deleted_but_the_others(self) -> bool:
+        return not self.own.exists() and all(other.is_dir() for other in self.others)
+
+    def untouched(self) -> bool:
+        return self.own.is_dir() and all(other.is_dir() for other in self.others)
+
+
+@pytest.fixture
+def unended(scene: _Scene, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> _Temps:
+    monkeypatch.chdir(tmp_path)
+    own = tmp_path / f'{journal.UNIT_TEMP_PREFIX}unended'
+    relative, unprefixed = Path(f'{journal.UNIT_TEMP_PREFIX}relative'), tmp_path / 'somebodys-files'
+    for index, temp in enumerate((own, relative, unprefixed)):
+        write_unit(scene.session_dir, UnitSpec(unit_dir=f'u-unended-{index}', test_unit=f'scripts/unended-{index}.sh'),
+                   started_ns=scene.started_ns, cwd=scene.root, unit_temp=temp, ended=False)
+    return _Temps(own, (tmp_path / relative, unprefixed))
+
+
 class TestServe:
     def test_it_holds_the_lock_while_serving_and_returns_once_told_to_stop(self, scene: _Scene) -> None:
         running: list[bool] = []
@@ -574,6 +600,70 @@ class TestServe:
         report = session_report.build_report(scene.session_dir, _report_seams(scene))
         assert report.complete
         assert sorted(run.test_unit for run in report.recordings) == [f'scripts/{unit_dir}.sh' for unit_dir in units]
+
+
+    @pytest.mark.parametrize('ending', [
+        {'alive': lambda sid: False}, {'now': lambda: NOW + timedelta(hours=25)},
+    ], ids=['its-process-tree-gone', 'its-stop-at-passed'])
+    def test_ending_by_itself_it_deletes_the_temps_of_the_units_it_never_collected(
+        self, scene: _Scene, unended: _Temps, ending: dict[str, Any],
+    ) -> None:
+        _first_use(scene)
+        traced = _ended_unit(scene)
+
+        with held(journal.unit_directory(scene.session_dir, traced.unit_dir) / journal.TRACE_LOCK):
+            served = collector.Collector(scene.session_dir, _seams(scene, **ending)).serve()
+
+        assert served is collector.Served.ABANDONED
+        assert collector.read_ending(scene.session_dir) is docs.SessionEnding.ABANDONED
+        assert not Path(traced.unit_temp).exists() and unended.deleted_but_the_others()
+        assert _collected_dirs(scene) == []
+
+    def test_a_session_directory_removed_between_two_sweeps_ends_it(self, scene: _Scene, unended: _Temps) -> None:
+        def at_pause(clock: _Clock) -> None:
+            assert clock.pauses == 1, 'it serves on after its session directory is gone'
+            shutil.rmtree(scene.session_dir)
+
+        _first_use(scene)
+
+        served = collector.Collector(scene.session_dir, _seams(scene, _Clock(at_pause))).serve()
+
+        assert served is collector.Served.ABANDONED
+        assert not scene.session_dir.exists() and unended.deleted_but_the_others()
+
+    def test_a_session_directory_removed_with_a_unit_in_hand_ends_it(self, scene: _Scene, unended: _Temps) -> None:
+        in_hand = _ended_unit(scene)
+
+        def checkout_of(session_dir: Path, policy_key: str) -> observations.Checkout:
+            shutil.rmtree(session_dir)
+            return scene.checkout
+
+        served = collector.Collector(scene.session_dir, _seams(scene, checkout_of=checkout_of)).serve()
+
+        assert served is collector.Served.ABANDONED
+        assert not scene.session_dir.exists()
+        assert not Path(in_hand.unit_temp).exists() and unended.deleted_but_the_others()
+
+    def test_an_error_while_the_session_is_still_there_is_raised_and_deletes_no_temp(
+        self, scene: _Scene, unended: _Temps,
+    ) -> None:
+        in_hand = _ended_unit(scene)
+        (scene.session_dir / journal.OBSERVATION_SETS_DIR).write_text('a file where a directory belongs')
+
+        with pytest.raises(OSError):
+            collector.Collector(scene.session_dir, _seams(scene)).serve()
+
+        assert Path(in_hand.unit_temp).is_dir() and unended.untouched()
+
+    def test_told_to_stop_it_deletes_no_temp_of_a_unit_that_may_still_run(
+        self, scene: _Scene, unended: _Temps,
+    ) -> None:
+        def at_pause(clock: _Clock) -> None:
+            (scene.session_dir / journal.COLLECTOR_STOP).touch()
+
+        served = collector.Collector(scene.session_dir, _seams(scene, _Clock(at_pause))).serve()
+
+        assert served is collector.Served.STOPPED and unended.untouched()
 
 
 def _report_seams(scene: _Scene) -> session_report.Seams:
@@ -695,6 +785,27 @@ class TestStop:
 
         assert (served, uncollected, stopped) == (collector.Served.STOPPED, [], collector.Drained())
         assert _collected_dirs(scene) == ['u-000001']
+
+    def test_stop_deletes_the_temp_of_a_unit_that_never_ended(self, scene: _Scene, unended: _Temps) -> None:
+        collected = _ended_unit(scene)
+        seams = _seams(scene)
+
+        stopped = collector.stop(scene.session_dir, seams.clock() + 5, seams)
+
+        assert stopped == collector.Drained() and _collected_dirs(scene) == [collected.unit_dir]
+        assert unended.deleted_but_the_others()
+
+    def test_a_late_stop_deletes_the_temps_of_every_unit_left(self, scene: _Scene, unended: _Temps) -> None:
+        uncollected = _ended_unit(scene)
+        seams = _seams(scene)
+
+        with held(scene.session_dir / journal.COLLECTOR_LOCK):
+            stopped = collector.stop(scene.session_dir, seams.clock() + 1, seams)
+
+        assert isinstance(stopped, collector.Late) and _collected_dirs(scene) == []
+        assert not Path(uncollected.unit_temp).exists() and unended.deleted_but_the_others()
+        unit = journal.unit_directory(scene.session_dir, uncollected.unit_dir)
+        assert (unit / journal.TRACE).exists(), 'the trace of a unit nobody read is evidence, and stays'
 
     def test_stop_while_a_collector_never_lets_go_is_late(self, scene: _Scene) -> None:
         seams = _seams(scene)

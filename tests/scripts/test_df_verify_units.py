@@ -321,6 +321,25 @@ class TestClose:
         )
         assert no_recording.startswith('scripts/writes.sh run no_recording, ') and 'no longer' not in no_recording
 
+    def test_close_deletes_the_temporary_directory_of_a_unit_that_never_ended_and_reports_it_unended(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        session_dir = _session_dir(tmp_path, capsys)
+        unit_temp = tmp_path / f'{journal.UNIT_TEMP_PREFIX}killed'
+        (unit_temp / 'left').mkdir(parents=True)
+        journal.unit_directory(session_dir, 'u-killed').mkdir(parents=True)
+        journal.append(session_dir, journal.Entered(
+            test_unit='scripts/killed.sh', unit_class=docs.TestUnitClass.INFRA, attempt=1, limit_seconds=None,
+            unit_dir='u-killed', policy_key=POLICY_KEY, untraced_reason=None, started_ns=1_000, pid=1, cwd='/w',
+            unit_temp=str(unit_temp),
+        ))
+
+        assert df_verify_units.main(['close', '--session', str(session_dir)], seams=_seams()) == 0
+
+        assert not unit_temp.exists()
+        [line] = capsys.readouterr().out.splitlines()
+        assert line.startswith('scripts/killed.sh run undecided, unended, '), line
+
     def test_a_unit_only_the_reports_checks_refuse_is_printed_not_recorded_at_close(
         self, tmp_path: Path, capsys: pytest.CaptureFixture[str],
     ) -> None:
