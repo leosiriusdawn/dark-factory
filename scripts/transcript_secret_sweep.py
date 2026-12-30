@@ -50,6 +50,7 @@ import tempfile
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
+from types import MappingProxyType
 from typing import Protocol
 
 try:
@@ -280,8 +281,10 @@ def run(
     *,
     environ: Mapping[str, str],
     post_escalation: PostEscalation | None,
+    stored_secrets: Mapping[str, str] = MappingProxyType({}),
 ) -> SweepResult:
-    result = _sweep(config, environ)
+    """Sweep for the live values *environ* holds and for *stored_secrets*, those the host stores elsewhere."""
+    result = _sweep(config, secret_env_values(environ), stored_secrets)
     if config.dry_run or post_escalation is None:
         return result
     errors: list[str] = []
@@ -291,15 +294,27 @@ def run(
     return dataclasses.replace(result, escalation_error='; '.join(errors) or None)
 
 
-def _sweep(config: SweepConfig, environ: Mapping[str, str]) -> SweepResult:
-    secrets = secret_env_values(environ)
-    needles = {markup: redaction_needles(secrets, markup=markup) for markup in Markup}
-    if needles[Markup.JSON]:
-        result = _scan(config, needles)
+def _sweep(
+    config: SweepConfig, environ_secrets: Mapping[str, str], stored_secrets: Mapping[str, str]
+) -> SweepResult:
+    if redaction_needles(environ_secrets):
+        result = _scan(config, _needles_by_markup(environ_secrets, stored_secrets))
     else:
         result = SweepResult(ok=False, cause=NO_SECRETS_CAUSE, dry_run=config.dry_run)
     missing = tuple(tree.root for tree in config.trees if tree.required and not tree.root.is_dir())
     return dataclasses.replace(result, missing=missing, unswept=config.unswept)
+
+
+def _needles_by_markup(
+    environ_secrets: Mapping[str, str], stored_secrets: Mapping[str, str]
+) -> NeedlesByMarkup:
+    """One needle set per source, so a name both sources use keeps both values."""
+    known = frozenset(environ_secrets.values())
+    stored_only = {label: value for label, value in stored_secrets.items() if value not in known}
+    return {
+        markup: (*redaction_needles(environ_secrets, markup=markup), *redaction_needles(stored_only, markup=markup))
+        for markup in Markup
+    }
 
 
 def _escalations(result: SweepResult, now: datetime.datetime) -> list[dict[str, object]]:
