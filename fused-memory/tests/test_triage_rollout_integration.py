@@ -41,12 +41,11 @@ from fused_memory.services.triage_evidence import Phase
 pytestmark = pytest.mark.medium
 
 
-async def write_swept_link(world: World, *, days: float) -> dict[str, Any]:
-    """At *days* after arming: one amendment through add_memory, and a sweep that rates its link useful; its ack."""
+async def write_swept_link(world: World, *, days: float) -> None:
+    """At *days* after arming: one amendment through add_memory, and a sweep that rates its link useful."""
     world.at(days=days)
-    ack = await world.amend(verdict=Verdict.SAME)
+    await world.amend(verdict=Verdict.SAME)
     world.sweep()
-    return ack
 
 
 async def assert_safely_stopped(world: World, *findings: str) -> str:
@@ -100,32 +99,29 @@ async def test_a_healthy_baseline_promotes_itself_to_shadow(tmp_path, build_memo
         assert report['metrics']['reconciliation_percent'] == 100.0
 
 
-async def decide_baseline(world: World) -> dict[str, Any]:
-    """The first evaluation a baseline epoch may be promoted by; its ack is the day's amendment."""
+async def decide_baseline(world: World) -> None:
+    """The first evaluation that may promote a baseline epoch, after a wait."""
     for days in (3, 7.5):
-        ack = await write_swept_link(world, days=days)
+        await write_swept_link(world, days=days)
         await world.evaluate()
-    return ack
 
 
-async def decide_canary(world: World) -> dict[str, Any]:
-    """An evaluation of twenty treated writes, one of them a change, with every component live; the change's ack."""
-    change = await world.prove_live(treated_writes=20)
+async def decide_canary(world: World) -> None:
+    """An evaluation of twenty treated writes, one of them a change, with every component live."""
+    await world.prove_live(treated_writes=20)
     world.at(days=25 / 24)
     await world.evaluate()
-    return change
 
 
-async def decide_full(world: World) -> dict[str, Any]:
-    """An evaluation of one treated change older than the 72 h evidence grace, with a fresh write; the change's ack."""
-    change = await world.prove_live(treated_writes=1)
+async def decide_full(world: World) -> None:
+    """An evaluation of one treated change older than the 72 h evidence grace, beside a fresh write."""
+    await world.prove_live(treated_writes=1)
     world.at(days=74 / 24)
     await world.tick()
     await world.amend()
     world.sweep()
     world.at(days=77 / 24)
     await world.evaluate()
-    return change
 
 
 @dataclass(frozen=True)
@@ -140,7 +136,7 @@ class SafeStop:
     about_the_change: bool = False
 
 
-_DECIDE: dict[Phase, Callable[[World], Awaitable[dict[str, Any]]]] = {
+_DECIDE: dict[Phase, Callable[[World], Awaitable[None]]] = {
     Phase.BASELINE: decide_baseline, Phase.CANARY: decide_canary, Phase.FULL: decide_full,
 }
 #: FULL ages its change past 72 h before its one evaluation, so its cadence outlasts that.
@@ -204,12 +200,13 @@ async def test_rollout_safe_stop(
     ) as world:
         if case.overdue_heal:
             world.leave_heal_overdue()
-        change = await _DECIDE[case.phase](world)
+        await _DECIDE[case.phase](world)
         report_id = await assert_safely_stopped(world, case.finding)
         if case.about_the_change:
-            affected = await world.remediation(report_id)
-            assert affected == [change['write_op_id']]
-            assert affected[0] not in str(world.filed_escalations())
+            assert world.inputs.real is not None
+            (changed,) = [op.op_id for op in world.inputs.real.ops if op.changed]
+            assert await world.remediation(report_id) == [changed]
+            assert changed not in str(world.filed_escalations())
 
 
 @pytest.mark.asyncio
@@ -254,6 +251,7 @@ async def test_a_stale_renderer_holds_the_promotion(tmp_path, build_memory_servi
     evidences(Boundary.REPORT_AUTHORITY, Polarity.NEGATIVE)
     async with rollout_world(tmp_path, build_memory_service) as world:
         await write_swept_link(world, days=3)
+        await world.evaluate()
         await write_swept_link(world, days=7.5)
         await world.watch(world.config.triage_audit.renderer_version - 1)
         held = await world.evaluate()

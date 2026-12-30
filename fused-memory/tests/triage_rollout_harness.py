@@ -88,7 +88,13 @@ from fused_memory.server.triage_writer import build_triage_writer
 from fused_memory.server.write_triage_judge import CANDIDATE_ID_KEY, VERDICT_KEY
 from fused_memory.services.triage_control_store import TriageControlStore
 from fused_memory.services.triage_controls import Pulse
-from fused_memory.services.triage_evidence import ArmRequest, EpochState, Phase
+from fused_memory.services.triage_evidence import (
+    ArmRequest,
+    EpochState,
+    Phase,
+    TransitionCause,
+    TransitionRequest,
+)
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 _FM_SCRIPTS = _REPO_ROOT / 'fused-memory' / 'scripts'
@@ -430,6 +436,8 @@ def renderer_fixture() -> Iterator[WarmRenderer]:
 # ---------------------------------------------------------------------------
 
 ConfigSections = Mapping[str, Mapping[str, Any]]
+#: The promotions an epoch climbs, in order.
+_LADDER = (Phase.BASELINE, Phase.SHADOW, Phase.CANARY, Phase.FULL)
 
 
 def _config_document(root: Path, overrides: ConfigSections) -> dict[str, Any]:
@@ -505,16 +513,32 @@ class World:
 
     # -- the service's life ------------------------------------------------------
 
-    async def arm(self) -> None:
-        """Arm one BASELINE epoch under this config's freeze, as the operator does before the service starts."""
+    async def arm(self, phase: Phase = Phase.BASELINE) -> None:
+        """Arm one epoch under this config's freeze before the service starts, and walk it to *phase*.
+
+        The walk uses the store's own transitions, and leaves the EVALUATION
+        beat a promotion leaves: without one the first tick would evaluate at
+        once, before anything could be proven live.
+        """
         service = self._build(self.config, mem0=self.mem0)
         async with self._stores() as (store, control):
             armed = await store.arm_epoch(ArmRequest(
                 release_id=RELEASE, policy_digest=CANDIDATE_POLICY_DIGEST, expected_prior_epoch=None, at=self.armed_at,
             ))
             assert armed.applied and armed.state is not None, armed.refusal
+            state = armed.state
             freeze = current_freeze(self.config, service, project_scope=epoch_scope(self.config))
-            assert await control.write_freeze(armed.state.epoch_id, freeze, at=self.armed_at) is None
+            assert await control.write_freeze(state.epoch_id, freeze, at=self.armed_at) is None
+            for target in _LADDER[1:_LADDER.index(phase) + 1]:
+                moved = await store.transition(TransitionRequest(
+                    epoch_id=state.epoch_id, expected_version=state.version, target=target,
+                    cause=TransitionCause.PROMOTED, at=self.armed_at,
+                ))
+                assert moved.applied and moved.state is not None, moved.refusal
+                state = moved.state
+                await control.beat(Pulse.EVALUATION, at=self.armed_at, detail={
+                    'epoch_id': state.epoch_id, 'action': 'promoted', 'outcome': 'promote', 'reasons': [],
+                })
 
     @contextlib.asynccontextmanager
     async def _stores(self) -> AsyncIterator[tuple[Any, TriageControlStore]]:
@@ -670,6 +694,32 @@ class World:
         """One finished sweep, now, over exactly *links*."""
         self._healer.backdate_run_finish(self._healer.run(links), self.clock.now)
 
+    def leave_heal_overdue(self) -> None:
+        """Stage one heal of a link no trial made, already older than the 48 h a repair may take."""
+        parent = self.earlier_record()
+        stray = self._link(sequential_id(9_000_000), parent, f'A stray {NOTE_TEXT_MARK} note.', Verdict.UNRELATED)
+        self._healer.run([stray], stage=True)
+        self._healer.backdate_pending(timedelta(hours=49), now=self.clock.now)
+
+    async def prove_live(self, *, treated_writes: int) -> None:
+        """An hour after arming, the least evidence that proves every component live.
+
+        One previewed change among *treated_writes* treated writes, one kept
+        and swept link, a tick past the settle grace, and an audit run. The
+        first evaluation is then the next one due.
+        """
+        self.at(days=1 / 24)
+        await self.tick()
+        await self.amend(candidate=Candidate.PREVIEW, verdict=Verdict.UNRELATED, canary_arm=Arm.TREATED)
+        for _ in range(treated_writes - 1):
+            await self.standalone(canary_arm=Arm.TREATED)
+        await self.amend(canary_arm=Arm.CONTROL)
+        self.sweep()
+        self.clock.advance(timedelta(minutes=11))
+        await self.tick()
+        audit = await self.audit('run')
+        assert (audit.code, audit.output['outcome'], audit.output['refusals']) == (0, 'completed', []), audit.output
+
     # -- the worker, the evaluation and the operator's commands --------------------
 
     async def tick(self) -> None:
@@ -710,6 +760,10 @@ class World:
     async def report(self, report_id: str) -> dict[str, Any]:
         return await self._answer('report', report_id)
 
+    async def remediation(self, report_id: str) -> list[str]:
+        """The op ids the operator is given behind a stop's report."""
+        return (await self._answer('remediation', report_id))['op_ids']
+
     async def watch(self, version: int | None = None) -> dict[str, Any]:
         """The watchdog's pass, carrying the consumer's renderer *version* (the required one when None)."""
         required = self.config.triage_audit.renderer_version
@@ -746,13 +800,13 @@ class World:
 
 @contextlib.asynccontextmanager
 async def rollout_world(
-    tmp_path: Path, build_memory_service: Callable[..., Any], *, measurements: Measurements = HEALTHY,
-    config: ConfigSections | None = None, renderer: WarmRenderer | None = None,
+    tmp_path: Path, build_memory_service: Callable[..., Any], *, phase: Phase = Phase.BASELINE,
+    measurements: Measurements = HEALTHY, config: ConfigSections | None = None, renderer: WarmRenderer | None = None,
 ) -> AsyncIterator[World]:
-    """A :class:`World` with an armed epoch and its service open; closed on exit."""
+    """A :class:`World` with an epoch armed into *phase* and its service open; closed on exit."""
     world = World(tmp_path, build_memory_service, measurements=measurements, config=config, renderer=renderer)
     with patch('openai.AsyncOpenAI', return_value=world.judge.client()):
-        await world.arm()
+        await world.arm(phase)
         await world.open()
         try:
             yield world
