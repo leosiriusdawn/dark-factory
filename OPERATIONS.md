@@ -9539,7 +9539,10 @@ everything already on disk.
   `.env` also holds keeps its `.env` name. The proxy's keys are matched because
   a line-based `sed` over `config.yaml` hides none of them: they are list items
   on the lines below `api-keys:` (task 15604). It never matches a token-shaped
-  pattern. A value is matched in the form the file holds it: JSON-escaped in
+  pattern, nor a value shorter than
+  `shared/src/shared/secret_redaction.py::MIN_REDACTABLE_LEN` characters. A
+  proxy key that short is reported as a shortfall; a short environment value is
+  not. A value is matched in the form the file holds it: JSON-escaped in
   `*.jsonl` and `*.json`, raw or JSON-escaped in a `*.log`, a `*.bin` or an
   `env-dump`, and entity-escaped in junit text and attribute values. A value a
   log cut short is matched too: at least
@@ -9579,8 +9582,9 @@ everything already on disk.
   (no secret-bearing values in its environment, e.g. `.env` moved or its
   variables renamed), cannot find a required root, cannot read an
   orchestrator unit, finds no unit naming a project root (a renamed or
-  moved unit), or finds a CLI proxy file that does not parse or lists no
-  client key, it files one `infra_issue` info escalation (task_id
+  moved unit), finds a CLI proxy file that does not parse or lists no
+  client key (the other file's keys are still swept), or finds a proxy key too
+  short to match, it files one `infra_issue` info escalation (task_id
   `transcript-secret-sweep-shortfall`) naming each shortfall, and exits 2.
   The wrapper still exits 0, as every §12 job does, so the escalation is the
   signal. A failing night re-files: one escalation per night until it is

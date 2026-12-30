@@ -612,6 +612,25 @@ class TestStoredSecrets:
         assert printed.read_bytes() == before
         assert [arguments['category'] for arguments in poster.calls] == ['infra_issue']
 
+    def test_a_stored_value_too_short_to_redact_is_a_shortfall_naming_its_label_alone(self, tmp_path):
+        short = 'cpa-short'
+        printed = _write(tmp_path / '-home-x' / 'sid.jsonl', [_line_with(f'{short} and {PROXY_OWN}')])
+        poster = Recorder()
+
+        result = sweep.run(
+            self._config(tmp_path),
+            environ=ENVIRON,
+            stored_secrets={'CLI_PROXY_CLIENT_KEY': PROXY_OWN, 'CLI_PROXY_ACCESS_KEY_2': short},
+            post_escalation=poster,
+        )
+
+        assert {hit.path: dict(hit.counts) for hit in result.redacted} == {printed: {'CLI_PROXY_CLIENT_KEY': 1}}
+        (problem,) = result.unswept
+        assert 'CLI_PROXY_ACCESS_KEY_2' in problem
+        (shortfall,) = [arguments for arguments in poster.calls if arguments['category'] == 'infra_issue']
+        assert problem in shortfall['detail']
+        assert short not in json.dumps(poster.calls) + json.dumps(result.record())
+
 
 def test_a_second_sweep_changes_nothing_and_posts_nothing(tree):
     sweep.run(tree.config(), environ=ENVIRON, post_escalation=Recorder())
@@ -1238,12 +1257,13 @@ class TestMain:
         _no_value_in(printed.read_text())
         _no_value_in(out + err + json.dumps(_served_tool_calls(server)))
 
-    def test_a_proxy_config_that_does_not_parse_is_a_shortfall_and_the_rest_is_swept(
+    def test_a_proxy_config_that_does_not_parse_is_a_shortfall_and_every_other_live_value_is_swept(
         self, secretless_environ, monkeypatch, tmp_path, capsys
     ):
         monkeypatch.setenv('CLAUDE_OAUTH_TOKEN_A', POOL_A)
         tree = Tree(tmp_path)
         proxy_dir = self._proxy_dir(tmp_path, f'access: {{api-keys: ["{PROXY_LAPTOP}"\n')
+        printed = _write(tree.claude_projects / '-home-x-proj' / 'sid-proxy.jsonl', [_line_with(f'key {PROXY_OWN}')])
 
         with StubMcpServer(stateful=True, payload={'id': 'esc-1', 'status': 'pending'}) as server:
             argv = self._argv(tree, tmp_path, escalation_url=f'{server.url}/mcp')
@@ -1251,8 +1271,12 @@ class TestMain:
 
         out, err = capsys.readouterr()
         (line,) = out.splitlines()
-        (problem,) = json.loads(line)['unswept']
+        record = json.loads(line)
+        (problem,) = record['unswept']
         assert str(proxy_dir / 'config.yaml') in problem
+        counts = {hit['path']: hit['counts'] for hit in record['redacted']}
+        assert counts[str(printed)] == {'CLI_PROXY_CLIENT_KEY': 1}
+        _no_value_in(printed.read_text())
         calls = _served_tool_calls(server)
         (shortfall,) = [arguments for _, arguments in calls if arguments['category'] == 'infra_issue']
         assert problem in shortfall['detail']

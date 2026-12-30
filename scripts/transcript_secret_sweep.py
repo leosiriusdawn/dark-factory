@@ -24,9 +24,10 @@ test run may still be appending to. A sweep that redacted or refused anything fi
 ``risk_identified`` info escalation, whose detail lists refused lines first and
 one by one, then summarises redacted files by directory; a sweep that could
 not run, found a required root absent, could not read an orchestrator unit or a
-CLI proxy file, or found no unit naming a project root files one ``infra_issue``
-info escalation naming each shortfall. A dry run (``--dry-run``) rewrites and files nothing and lists what
-a real run would redact under ``matched``. On a host with no orchestrator
+CLI proxy file, held a stored key too short to match, or found no unit naming a
+project root files one ``infra_issue`` info escalation naming each shortfall. A
+dry run (``--dry-run``) rewrites and files nothing and lists what a real run
+would redact under ``matched``. On a host with no orchestrator
 units (the laptop), ``--host-configs-dir`` takes project roots from its verify
 configs, whose transcript archive is not required (a verify host archives no
 agent transcripts), and ``--no-escalation`` leaves the record line as the only
@@ -49,7 +50,7 @@ import stat
 import sys
 import tempfile
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import Path
 from types import MappingProxyType
 from typing import Protocol
@@ -59,12 +60,7 @@ try:
     import orchestrator_projects
     import yaml
     from dashboard.config import DashboardConfig
-    from shared.cli_proxy import (
-        PROXY_DIR,
-        ProxyClientFileInvalid,
-        ProxyServerConfigInvalid,
-        proxy_client_keys,
-    )
+    from shared.cli_proxy import PROXY_DIR, proxy_client_keys
     from shared.mcp_post import mcp_server_base
     from shared.mcp_session import SyncMcpSession
     from shared.project_layout import (
@@ -75,6 +71,7 @@ try:
     )
     from shared.secret_env import secret_env_values
     from shared.secret_redaction import (
+        MIN_REDACTABLE_LEN,
         Codec,
         CorruptCompressedFile,
         FileChangedDuringRedaction,
@@ -252,21 +249,6 @@ def _project_root_of(config: Path) -> Path:
     return Path(root).resolve()
 
 
-@dataclass(frozen=True)
-class StoredKeyScan:
-    """The live values a host file stores, by label, and why any could not be read."""
-
-    keys: Mapping[str, str] = field(default_factory=dict, repr=False)
-    problems: tuple[str, ...] = ()
-
-
-def scan_cli_proxy_keys(proxy_dir: Path) -> StoredKeyScan:
-    try:
-        return StoredKeyScan(keys=proxy_client_keys(proxy_dir))
-    except (ProxyClientFileInvalid, ProxyServerConfigInvalid, OSError) as exc:
-        return StoredKeyScan(problems=(f"{proxy_dir}: the CLI proxy's client keys were not read: {exc}",))
-
-
 def swept_trees(
     project_roots: Iterable[Path],
     claude_projects_dir: Path,
@@ -324,7 +306,15 @@ def _sweep(
     else:
         result = SweepResult(ok=False, cause=NO_SECRETS_CAUSE, dry_run=config.dry_run)
     missing = tuple(tree.root for tree in config.trees if tree.required and not tree.root.is_dir())
-    return dataclasses.replace(result, missing=missing, unswept=config.unswept)
+    return dataclasses.replace(result, missing=missing, unswept=(*config.unswept, *_unmatchable(stored_secrets)))
+
+
+def _unmatchable(stored_secrets: Mapping[str, str]) -> tuple[str, ...]:
+    return tuple(
+        f'{label}: its stored value has fewer than {MIN_REDACTABLE_LEN} characters, so it is never matched'
+        for label, value in stored_secrets.items()
+        if not redaction_needles({label: value})
+    )
 
 
 def _needles_by_markup(
@@ -536,7 +526,7 @@ def _shortfall_arguments(result: SweepResult, now: datetime.datetime) -> dict[st
             'transcript archive when it starts, so a missing one means its project archives somewhere '
             'other than the default root (a transcript_archive.root override), or its orchestrator has '
             'not started since it was onboarded or last deployed; restart it. A CLI proxy file named here '
-            'must parse and list its client keys.'
+            'must parse and list its client keys; a client key too short to match needs a longer replacement.'
         ),
         'evidence': [{'observation': summary, 'measured_at': now.isoformat(), 'ref': SHORTFALL_TASK_ID}],
     }
@@ -630,7 +620,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     host_scan = scan_host_configs(args.host_configs_dir) if args.host_configs_dir else HostConfigScan()
     for problem in host_scan.problems:
         print(f'transcript_secret_sweep.py: {problem.path}: {problem.reason}', file=sys.stderr)
-    proxy_scan = scan_cli_proxy_keys(args.cli_proxy_dir or PROXY_DIR)
+    proxy = proxy_client_keys(args.cli_proxy_dir or PROXY_DIR)
     unit_roots = [target.root for target in targets]
     claude_projects = args.claude_projects_dir or Path.home() / '.claude' / 'projects'
     config = SweepConfig(
@@ -644,14 +634,14 @@ def main(argv: Sequence[str] | None = None) -> int:
         min_age_secs=args.min_age_secs,
         unswept=(
             *_unit_shortfall([*unit_roots, *host_scan.roots], unit_scan, args.units_dir),
-            *proxy_scan.problems,
+            *(f"a CLI proxy file's client keys were not read: {problem}" for problem in proxy.problems),
         ),
         dry_run=args.dry_run,
     )
     result = run(
         config,
         environ=os.environ,
-        stored_secrets=proxy_scan.keys,
+        stored_secrets=proxy.keys,
         post_escalation=None if args.no_escalation else functools.partial(_post_escalate_info, args.escalation_url),
     )
     print(json.dumps(result.record(), sort_keys=True))

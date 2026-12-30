@@ -1,12 +1,12 @@
 """``shared.cli_proxy.proxy_endpoint`` reads the proxy's client file the way ``claude-proxy`` sources it.
 
-``shared.cli_proxy.proxy_client_keys`` lists every client key the proxy's own files hold, naming none in an error.
+``shared.cli_proxy.proxy_client_keys`` lists every client key the proxy's own files hold, and names no key when it
+reports a file it could not use.
 ``shared.claude_endpoint.ClaudeEndpoint`` refuses an endpoint that would silently fall back to a login.
 """
 
 from __future__ import annotations
 
-import traceback
 from pathlib import Path
 
 import pytest
@@ -14,7 +14,7 @@ import pytest
 from shared.claude_endpoint import ClaudeEndpoint
 from shared.cli_proxy import (
     ProxyClientFileInvalid,
-    ProxyServerConfigInvalid,
+    StoredClientKeys,
     proxy_client_keys,
     proxy_endpoint,
 )
@@ -94,28 +94,36 @@ def test_the_hosts_own_key_and_every_other_accepted_key_are_listed_once(tmp_path
     _own_key_file(tmp_path)
     _server_config(tmp_path, _listing(KEY, PLAN_KEY, LAPTOP_KEY))
 
-    assert proxy_client_keys(tmp_path) == {
+    assert proxy_client_keys(tmp_path) == StoredClientKeys({
         'CLI_PROXY_CLIENT_KEY': KEY,
         'CLI_PROXY_ACCESS_KEY_2': PLAN_KEY,
         'CLI_PROXY_ACCESS_KEY_3': LAPTOP_KEY,
-    }
+    })
 
 
 def test_a_host_with_only_the_client_file_has_its_own_key(tmp_path):
     _own_key_file(tmp_path)
 
-    assert proxy_client_keys(tmp_path) == {'CLI_PROXY_CLIENT_KEY': KEY}
+    assert proxy_client_keys(tmp_path) == StoredClientKeys({'CLI_PROXY_CLIENT_KEY': KEY})
 
 
 def test_a_host_with_only_the_server_config_has_every_accepted_key(tmp_path):
     _server_config(tmp_path, _listing(KEY, PLAN_KEY))
 
-    assert proxy_client_keys(tmp_path) == {'CLI_PROXY_ACCESS_KEY_1': KEY, 'CLI_PROXY_ACCESS_KEY_2': PLAN_KEY}
+    assert proxy_client_keys(tmp_path) == StoredClientKeys(
+        {'CLI_PROXY_ACCESS_KEY_1': KEY, 'CLI_PROXY_ACCESS_KEY_2': PLAN_KEY}
+    )
 
 
 @pytest.mark.parametrize('name', ['.', 'absent'])
 def test_a_host_without_the_proxys_files_has_no_client_keys(tmp_path, name):
-    assert proxy_client_keys(tmp_path / name) == {}
+    assert proxy_client_keys(tmp_path / name) == StoredClientKeys({})
+
+
+def test_the_listed_keys_stay_out_of_the_repr(tmp_path):
+    _own_key_file(tmp_path)
+
+    assert KEY not in repr(proxy_client_keys(tmp_path))
 
 
 @pytest.mark.parametrize(
@@ -130,43 +138,68 @@ def test_a_host_without_the_proxys_files_has_no_client_keys(tmp_path, name):
         pytest.param(_listing(PLAN_KEY, ''), id='empty-item'),
     ],
 )
-def test_a_server_config_that_lists_no_usable_keys_is_refused_without_naming_one(tmp_path, text):
+def test_a_server_config_that_lists_no_usable_keys_is_a_problem_naming_none(tmp_path, text):
     path = _server_config(tmp_path, text)
 
-    with pytest.raises(ProxyServerConfigInvalid) as caught:
-        proxy_client_keys(tmp_path)
+    stored = proxy_client_keys(tmp_path)
 
-    assert str(path) in str(caught.value)
-    assert 'access.api-keys' in str(caught.value)
-    assert PLAN_KEY not in str(caught.value)
-
-
-def test_a_server_config_that_does_not_parse_is_refused_without_quoting_the_line(tmp_path):
-    path = _server_config(tmp_path, f'access: {{api-keys: ["{LAPTOP_KEY}"\n')
-
-    with pytest.raises(ProxyServerConfigInvalid) as caught:
-        proxy_client_keys(tmp_path)
-
-    assert str(path) in str(caught.value)
-    assert LAPTOP_KEY not in ''.join(traceback.format_exception(caught.value))
+    (problem,) = stored.problems
+    assert stored.keys == {}
+    assert str(path) in problem
+    assert 'access.api-keys' in problem
+    assert PLAN_KEY not in problem
 
 
 @pytest.mark.parametrize(
-    ('name', 'refusal'),
-    [('client.env', ProxyClientFileInvalid), ('config.yaml', ProxyServerConfigInvalid)],
+    'text',
+    [
+        pytest.param(f'access: {{api-keys: ["{LAPTOP_KEY}"\n', id='unclosed-list'),
+        pytest.param('expires: 2026-13-45\n' + _listing(LAPTOP_KEY), id='impossible-date'),
+    ],
 )
-def test_a_proxy_file_that_is_not_text_is_refused_by_path(tmp_path, name, refusal):
-    path = tmp_path / name
-    path.write_bytes(b'\xff\xfe\x00')
+def test_a_server_config_that_does_not_parse_costs_only_its_own_keys_and_quotes_none(tmp_path, text):
+    _own_key_file(tmp_path)
+    path = _server_config(tmp_path, text)
 
-    with pytest.raises(refusal) as caught:
-        proxy_client_keys(tmp_path)
+    stored = proxy_client_keys(tmp_path)
 
-    assert str(path) in str(caught.value)
+    (problem,) = stored.problems
+    assert stored.keys == {'CLI_PROXY_CLIENT_KEY': KEY}
+    assert str(path) in problem
+    assert LAPTOP_KEY not in problem
 
 
-def test_a_client_file_without_a_key_is_refused_by_variable_name(tmp_path):
+def test_a_client_file_without_a_key_is_a_problem_and_the_accepted_keys_are_still_listed(tmp_path):
     _client_file(tmp_path, 'export ANTHROPIC_BASE_URL=http://127.0.0.1:8317\n')
+    _server_config(tmp_path, _listing(KEY, PLAN_KEY))
 
-    with pytest.raises(ProxyClientFileInvalid, match='ANTHROPIC_AUTH_TOKEN'):
-        proxy_client_keys(tmp_path)
+    stored = proxy_client_keys(tmp_path)
+
+    (problem,) = stored.problems
+    assert stored.keys == {'CLI_PROXY_ACCESS_KEY_1': KEY, 'CLI_PROXY_ACCESS_KEY_2': PLAN_KEY}
+    assert 'ANTHROPIC_AUTH_TOKEN' in problem
+
+
+def test_every_unusable_file_is_its_own_problem_naming_its_path(tmp_path):
+    paths = [tmp_path / 'client.env', tmp_path / 'config.yaml']
+    for path in paths:
+        path.write_bytes(b'\xff\xfe\x00')
+
+    stored = proxy_client_keys(tmp_path)
+
+    assert stored.keys == {}
+    assert len(stored.problems) == 2
+    for path, problem in zip(paths, stored.problems, strict=True):
+        assert str(path) in problem
+
+
+def test_a_server_config_the_host_cannot_open_is_a_problem_naming_its_path(tmp_path):
+    _own_key_file(tmp_path)
+    path = tmp_path / 'config.yaml'
+    path.mkdir()
+
+    stored = proxy_client_keys(tmp_path)
+
+    (problem,) = stored.problems
+    assert stored.keys == {'CLI_PROXY_CLIENT_KEY': KEY}
+    assert str(path) in problem

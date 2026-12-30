@@ -7,7 +7,8 @@ A host without those files has no proxy; one that only calls a proxy has the cli
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, field
 from pathlib import Path
 
 import yaml
@@ -20,7 +21,7 @@ __all__ = [
     'CLIENT_ENV_PATH',
     'PROXY_DIR',
     'ProxyClientFileInvalid',
-    'ProxyServerConfigInvalid',
+    'StoredClientKeys',
     'proxy_client_keys',
     'proxy_endpoint',
 ]
@@ -33,8 +34,19 @@ class ProxyClientFileInvalid(ValueError):
     """The proxy's client file exists but does not set every variable its reader needs."""
 
 
-class ProxyServerConfigInvalid(ValueError):
+class _ServerConfigInvalid(ValueError):
     """The proxy's server config exists but lists no usable client keys. The message never quotes the file."""
+
+
+@dataclass(frozen=True)
+class StoredClientKeys:
+    """The live client keys the proxy's files store, by label, and one line for each file that could not be used.
+
+    A problem names its file and never a key.
+    """
+
+    keys: Mapping[str, str] = field(repr=False)
+    problems: tuple[str, ...] = ()
 
 
 def proxy_endpoint(client_env: Path = CLIENT_ENV_PATH) -> ClaudeEndpoint | None:
@@ -45,18 +57,28 @@ def proxy_endpoint(client_env: Path = CLIENT_ENV_PATH) -> ClaudeEndpoint | None:
     return ClaudeEndpoint(base_url=values[ENDPOINT_BASE_URL_VAR], auth_token=values[ENDPOINT_AUTH_TOKEN_VAR])
 
 
-def proxy_client_keys(proxy_dir: Path = PROXY_DIR) -> dict[str, str]:
-    """Every live client key *proxy_dir* stores, by a label that names no value.
+def proxy_client_keys(proxy_dir: Path = PROXY_DIR) -> StoredClientKeys:
+    """Every live client key *proxy_dir* stores; a file that cannot be used costs only its own keys.
 
     ``CLI_PROXY_CLIENT_KEY`` is this host's own key; ``CLI_PROXY_ACCESS_KEY_<n>`` is each other key the
     proxy accepts, where n is its 1-based position in the server config's ``access.api-keys``.
     """
-    own = _own_key(proxy_dir / 'client.env')
-    accepted = _accepted_keys(proxy_dir / 'config.yaml')
-    return {
+    own: str | None = None
+    accepted: list[str] = []
+    problems: list[str] = []
+    try:
+        own = _own_key(proxy_dir / 'client.env')
+    except (ProxyClientFileInvalid, OSError) as exc:
+        problems.append(str(exc))
+    try:
+        accepted = _accepted_keys(proxy_dir / 'config.yaml')
+    except (_ServerConfigInvalid, OSError) as exc:
+        problems.append(str(exc))
+    keys = {
         **({} if own is None else {'CLI_PROXY_CLIENT_KEY': own}),
         **{f'CLI_PROXY_ACCESS_KEY_{n}': key for n, key in enumerate(accepted, start=1) if key != own},
     }
+    return StoredClientKeys(keys, tuple(problems))
 
 
 def _client_values(client_env: Path, required: Sequence[str]) -> dict[str, str] | None:
@@ -82,11 +104,12 @@ def _accepted_keys(server_config: Path) -> list[str]:
         loaded = yaml.safe_load(server_config.read_text(encoding='utf-8'))
     except FileNotFoundError:
         return []
-    except (UnicodeDecodeError, yaml.YAMLError) as exc:
-        # A YAMLError's text quotes the offending line, which can hold a key.
-        raise ProxyServerConfigInvalid(f'{server_config} is unreadable ({type(exc).__name__})') from None
+    except (ValueError, yaml.YAMLError) as exc:
+        # safe_load raises a bare ValueError for an impossible date; a YAMLError's text quotes the
+        # offending line, which can hold a key.
+        raise _ServerConfigInvalid(f'{server_config} is unreadable ({type(exc).__name__})') from None
     access = loaded.get('access') if isinstance(loaded, dict) else None
     keys = access.get('api-keys') if isinstance(access, dict) else None
     if not isinstance(keys, list) or not keys or not all(isinstance(key, str) and key for key in keys):
-        raise ProxyServerConfigInvalid(f'{server_config} lists no client keys under access.api-keys')
+        raise _ServerConfigInvalid(f'{server_config} lists no client keys under access.api-keys')
     return keys
