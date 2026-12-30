@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import pytest
 from _verify_cache_test_units import run, rust_unit
-from _verify_cache_units_sessions import DEPLOYED, report, shared_path, unit_report
+from _verify_cache_units_sessions import DEPLOYED, divergence, report, shared_path, unit_report
 
 from orchestrator.deployed_sha import DeployedSha
 from orchestrator.verify_cache.units import documents as docs
@@ -203,6 +203,8 @@ class TestEventFields:
             units=(unit_report('tests/infra/check.sh', unit_class=docs.TestUnitClass.INFRA,
                                reason=docs.DecisionReason.PINNED),),
             not_recorded={docs.NotRecordedReason.FAILED: 2, docs.NotRecordedReason.LIVE: 1},
+            divergences=(divergence(docs.DivergenceKind.MISSED_INPUT, _BEAM), divergence(docs.DivergenceKind.WRONG_BUILD,
+                                                                                        'fixture-core@debug')),
         )
         record = _record(
             _session(report_=test), _session(leg=Leg.LINT, report_=lint),
@@ -225,7 +227,7 @@ class TestEventFields:
             'ran_because': {'no_recording': 1, 'pinned': 1},
             'not_recorded': {'failed': 3, 'live': 1},
             'recordings': 1, 'builds': 0, 'programs_built': 1, 'programs_left_out': 1,
-            'checked': 1, 'saved_cpu_seconds': 3.5,
+            'checked': 1, 'divergences': {'missed_input': 1, 'wrong_build': 1}, 'saved_cpu_seconds': 3.5,
             'tracer_cpu_seconds': pytest.approx(test.tracer_cpu_seconds + lint.tracer_cpu_seconds),
             'no_verdict': None, 'second_run': False,
         }
@@ -236,7 +238,7 @@ class TestEventFields:
 
         fields = settled.event_fields()
 
-        assert (fields['no_verdict'], fields['second_run']) == ('void', True)
+        assert (fields['no_verdict'], fields['second_run'], fields['divergences']) == ('void', True, {'shared_path': 1})
         assert fields['sessions'] == [
             {'module': 'alpha', 'leg': 'test', 'ending': 'void', 'reason': None, 'faults': [], 'superseded': False},
         ]
