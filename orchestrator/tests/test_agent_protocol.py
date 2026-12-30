@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import contextlib
+import dataclasses
 import itertools
 import json
 import logging
 import struct
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any
 
@@ -619,6 +622,15 @@ _STARTED = (_W, Started, {'started_at': _NOW})
 _SEAL = (_W, Seal, {'manifest': _manifest()})
 _ACK = (_C, Acknowledge, {'manifest_digest': _SEALED_DIGEST, 'stored_at': _NOW})
 _REAP = (_C, Reap, {'manifest_digest': _SEALED_DIGEST})
+_NOT_LAUNCHED = _manifest(
+    outcome=NotLaunched(reason='no space for the inputs'), outputs=(),
+    exit_proof=ExitProof(evidence=ExitEvidence.NEVER_STARTED, observed_at=_NOW, boot_id='boot-1'),
+)
+_CHUNK = {'object_sha256': 'e' * 64, 'offset': 0}
+_INPUT, _OUTPUT = (_C, Chunk, _CHUNK), (_W, Chunk, _CHUNK)
+_CALL = (_W, ToolCall, {'call_id': 'c1', 'server': 's', 'method': ToolMethod.CALL, 'tool': 't', 'arguments': {}})
+_REPLY = (_C, ToolReply, {'call_id': 'c1', 'result': None, 'is_error': False})
+_PROGRESS = (_W, Progress, {'process': ProcessState.RUNNING, 'transcript_turns': 1, 'transcript_at': _NOW})
 _BEAT_C, _BEAT_W = (_C, Heartbeat, {}), (_W, Heartbeat, {})
 _CANCEL = (_C, Cancel, {'reason': 'revoked'})
 _INSPECT, _COLLECT = (_C, Inspect, {}), (_C, Collect, {})
@@ -633,15 +645,46 @@ def _status(phase: Phase, **fields: Any) -> tuple[Side, type[FrameBase], dict[st
     }
 
 
+_SENDABLE = (
+    _PREPARE, _INPUT, _READY, _START, _STARTED, _PROGRESS, _CALL, _REPLY, _CANCEL, _SEAL, _COLLECT, _OUTPUT, _ACK, _REAP,
+)
+
+
+@dataclass(frozen=True)
+class _Peer:
+    """One end of a connection: its own exchange, and the frames it sent that have not arrived."""
+
+    side: Side
+    exchange: Exchange
+    under_way: tuple[Frame, ...] = ()
+
+    @property
+    def standing(self) -> tuple[Side, Phase, tuple[str, ...]]:
+        return self.side, self.exchange.phase, tuple(frame.kind for frame in self.under_way)
+
+    def sendings(self) -> Iterator[_Peer]:
+        """This peer after each frame its own exchange lets it send."""
+        if len(self.under_way) == 2:
+            return
+        for sender, kind, fields in _SENDABLE:
+            if sender is self.side:
+                frame = _frame(kind, self.exchange.frames[sender] + 1, **fields)
+                with contextlib.suppress(ProtocolViolation):
+                    yield _Peer(sender, self.exchange.after(frame, sender=sender), (*self.under_way, frame))
+
+    def delivering_to(self, other: _Peer) -> tuple[_Peer, _Peer]:
+        arriving, *rest = self.under_way
+        return (
+            dataclasses.replace(self, under_way=tuple(rest)),
+            dataclasses.replace(other, exchange=other.exchange.after(arriving, sender=self.side)),
+        )
+
+
 class TestAnExchangeKeepsItsOrder:
     def test_an_attempt_runs_from_prepare_to_reap(self) -> None:
-        call = {'call_id': 'c1', 'server': 's', 'method': ToolMethod.CALL, 'tool': 't', 'arguments': {}}
-        progress = {'process': ProcessState.RUNNING, 'transcript_turns': 1, 'transcript_at': _NOW}
-
         exchange = _played(
-            _PREPARE, _BEAT_C, _READY, _START, _STARTED, _BEAT_W, (_W, Progress, progress), (_W, ToolCall, call),
-            (_C, ToolReply, {'call_id': 'c1', 'result': None, 'is_error': False}), _CANCEL, _SEAL,
-            (_W, Chunk, {'object_sha256': 'e' * 64, 'offset': 0}), _ACK, _REAP,
+            _PREPARE, _BEAT_C, _INPUT, _READY, _START, _STARTED, _BEAT_W, _PROGRESS, _CALL, _REPLY, _CANCEL, _SEAL,
+            _OUTPUT, _ACK, _REAP,
         )
 
         assert exchange.phase is Phase.REAPED
@@ -673,6 +716,40 @@ class TestAnExchangeKeepsItsOrder:
 
     def test_a_cancel_may_cross_the_seal_it_did_not_see(self) -> None:
         assert _played(_PREPARE, _READY, _START, _STARTED, _SEAL, _CANCEL).phase is Phase.SEALED
+
+    def test_inputs_may_cross_the_seal_of_an_attempt_that_never_launched(self) -> None:
+        digest = _NOT_LAUNCHED.content_digest()
+
+        exchange = _played(
+            _PREPARE, _INPUT, (_W, Seal, {'manifest': _NOT_LAUNCHED}), _INPUT,
+            (_C, Acknowledge, {'manifest_digest': digest, 'stored_at': _NOW}), (_C, Reap, {'manifest_digest': digest}),
+        )
+
+        assert exchange.phase is Phase.REAPED
+
+    @pytest.mark.parametrize('phase', [phase for phase in Phase if phase is not Phase.CLOSED])
+    def test_a_cancel_may_cross_the_answer_that_says_how_far_the_attempt_got(self, phase: Phase) -> None:
+        assert _played(_INSPECT, _status(phase), _CANCEL, start=Exchange.of(_spec())).phase is phase
+
+    @pytest.mark.parametrize('known', [
+        Exchange.of(_spec()),
+        *(_played(_INSPECT, _status(phase)) for phase in (
+            Phase.PREPARING, Phase.READY, Phase.STARTING, Phase.RUNNING, Phase.SEALED, Phase.ACKNOWLEDGED)),
+    ], ids=lambda known: known.phase.value)
+    def test_what_one_side_may_send_the_other_accepts_however_their_frames_cross(self, known: Exchange) -> None:
+        """Every order in which two peers can send and receive, with up to two frames under way each way."""
+        reached, unexplored = set(), [(_Peer(_C, known), _Peer(_W, known))]
+        while unexplored:
+            peers = unexplored.pop()
+            if (standing := frozenset(peer.standing for peer in peers)) in reached:
+                continue
+            reached.add(standing)
+            for sender, receiver in (peers, peers[::-1]):
+                unexplored += [(sent, receiver) for sent in sender.sendings()]
+                if sender.under_way:
+                    unexplored.append(sender.delivering_to(receiver))
+
+        assert frozenset((side, Phase.REAPED, ()) for side in Side) in reached
 
     @pytest.mark.parametrize('steps', [
         (_START,),

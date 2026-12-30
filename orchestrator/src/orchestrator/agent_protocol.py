@@ -685,25 +685,26 @@ _OPEN: Final = tuple(phase for phase in Phase if phase is not Phase.CLOSED)
 _LAUNCHING: Final = (Phase.PREPARING, Phase.READY, Phase.STARTING, Phase.RUNNING)
 
 #: Who may send which frame in which phase, and the phase it leads to. Both
-#: directions flow at once, so a frame stays legal in the phases its sender may
-#: not yet know have passed, such as a cancel that crosses the seal.
+#: directions flow at once, so a frame stays legal in every phase its sender may
+#: not yet know has come, such as an input chunk that crosses the seal of an
+#: attempt that could not be prepared. A frame that late changes nothing, and its
+#: receiver drops what it brings. Only a ``Prepare`` has no such grace: after an
+#: ``Inspect`` it waits for the answer that the worker does not have the attempt.
 _MOVES: Final[Mapping[tuple[type[FrameBase], Side], Mapping[Phase, Phase]]] = MappingProxyType({
     (Prepare, Side.CONTROLLER): {Phase.NEW: Phase.PREPARING},
-    (Chunk, Side.CONTROLLER): _stay(Phase.PREPARING),
+    (Chunk, Side.CONTROLLER): _stay(Phase.PREPARING, Phase.READY, Phase.SEALED),
     (Ready, Side.WORKER): {Phase.PREPARING: Phase.READY},
     (Start, Side.CONTROLLER): {Phase.READY: Phase.STARTING, **_stay(Phase.STARTING, Phase.RUNNING, Phase.SEALED)},
     (Started, Side.WORKER): {Phase.STARTING: Phase.RUNNING},
     (Progress, Side.WORKER): _stay(Phase.RUNNING),
     (ToolCall, Side.WORKER): _stay(Phase.RUNNING),
     (ToolReply, Side.CONTROLLER): _stay(Phase.RUNNING, Phase.SEALED),
-    (Cancel, Side.CONTROLLER): _stay(Phase.NEW, *_LAUNCHING, Phase.SEALED),
+    (Cancel, Side.CONTROLLER): _stay(*_OPEN),
     (Inspect, Side.CONTROLLER): _stay(*_OPEN),
     (Status, Side.WORKER): _stay(*_OPEN),
-    (Seal, Side.WORKER): {
-        **dict.fromkeys(_LAUNCHING, Phase.SEALED), **_stay(Phase.SEALED, Phase.ACKNOWLEDGED),
-    },
+    (Seal, Side.WORKER): {**dict.fromkeys(_LAUNCHING, Phase.SEALED), **_stay(*_ONCE_SEALED)},
     (Collect, Side.CONTROLLER): _stay(Phase.SEALED, Phase.ACKNOWLEDGED),
-    (Chunk, Side.WORKER): _stay(Phase.SEALED, Phase.ACKNOWLEDGED),
+    (Chunk, Side.WORKER): _stay(*_ONCE_SEALED),
     (Acknowledge, Side.CONTROLLER): {Phase.SEALED: Phase.ACKNOWLEDGED, **_stay(Phase.ACKNOWLEDGED)},
     (Reap, Side.CONTROLLER): {Phase.ACKNOWLEDGED: Phase.REAPED, **_stay(Phase.REAPED)},
     **{(Heartbeat, side): _stay(*_OPEN) for side in Side},
