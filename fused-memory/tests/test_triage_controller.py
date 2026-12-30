@@ -27,7 +27,7 @@ import math
 import os
 import sqlite3
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, closing
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -120,6 +120,7 @@ from fused_memory.services.triage_evidence import (
     TransitionRequest,
     TrialState,
 )
+from fused_memory.services.triage_measurements import LatencyKind
 from fused_memory.services.triage_observation import ObservedAction
 from fused_memory.services.triage_store import STORE_FILENAME, TriageStore, TriageStoreUnavailable
 from fused_memory.services.write_journal import Mem0IntentStatus, WriteJournal
@@ -926,6 +927,39 @@ class TestClose:
         async with rig.second_stores() as (store, _control):
             assert (await store.gap_counts(epoch.epoch_id))[GapReason.OBSERVER_CLOSED] == 1
             assert len(await store.transitions(epoch.epoch_id)) == 2
+
+    @pytest.mark.asyncio
+    async def test_aclose_writes_the_samples_no_tick_has_written(self, rig):
+        await rig.arm(Phase.SHADOW)
+        controller = await rig.open()
+        controller.latency.note_add(controller.latency.now())
+
+        await controller.aclose()
+
+        async with rig.second_stores() as (store, _control):
+            samples = await store.measurements.latencies(
+                LatencyKind.ADD, since=rig.clock.now - timedelta(hours=1), before=rig.clock.now + timedelta(hours=1),
+            )
+        assert len(samples) == 1
+
+    @pytest.mark.asyncio
+    async def test_a_failed_flush_still_closes_every_store(self, rig, caplog):
+        await rig.arm(Phase.SHADOW)
+        controller = await rig.open()
+        controller.latency.note_add(controller.latency.now())
+        with closing(sqlite3.connect(rig.data_dir / STORE_FILENAME)) as raw:
+            raw.execute('DROP TABLE latency_samples')
+            raw.commit()
+
+        await controller.aclose()
+
+        with pytest.raises(TriageStoreUnavailable):
+            await controller.store.current_epoch()
+        with pytest.raises(TriageControlUnavailable):
+            await controller.control.stop_flag()
+        with pytest.raises(AuditLedgerUnavailable):
+            controller.audit_ledger.checkpoint()
+        assert 'TriageStoreUnavailable' in caplog.text
 
 
 # ---------------------------------------------------------------------------

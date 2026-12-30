@@ -44,6 +44,7 @@ from fused_memory.maintenance.triage_rollout_status import (
 from fused_memory.server.triage_candidate import CandidateDecision
 from fused_memory.server.triage_candidate_lane import CandidateLane
 from fused_memory.server.triage_duplicates import DuplicateProbe
+from fused_memory.server.triage_latency import LatencyLog
 from fused_memory.server.triage_separation_checks import SeparationChecks
 from fused_memory.server.triage_worker import StoreLossWatch, TickReport, WorkerPasses
 from fused_memory.services.triage_controls import ControlFault, require_text_free
@@ -57,6 +58,7 @@ from fused_memory.services.triage_evidence import (
     WatermarkSource,
     WorkState,
 )
+from fused_memory.services.triage_measurements import LatencyKind
 from fused_memory.services.triage_observation import (
     ObservedAction,
     ObservedKeepReason,
@@ -86,9 +88,14 @@ def _checks(rig: WorkerRig, duplicate_probe: DuplicateProbe = _no_duplicate) -> 
     return SeparationChecks(rig.store, duplicate_probe=duplicate_probe, reader=_reads_back, clock=rig.clock)
 
 
+def _latency(rig: WorkerRig, **kwargs: Any) -> LatencyLog:
+    return LatencyLog(rig.store.measurements, clock=rig.clock, **kwargs)
+
+
 def _passes(rig: WorkerRig, transport: Any, *, lane: CandidateLane | None = None, **kwargs: Any) -> WorkerPasses:
     kwargs.setdefault('config', CONFIG)
     kwargs.setdefault('checks', _checks(rig))
+    kwargs.setdefault('latency', _latency(rig))
     shared = _lane(rig, transport, kwargs['config']) if lane is None else lane
     return WorkerPasses(rig.store, rig.observer, shared, **kwargs)
 
@@ -236,6 +243,52 @@ class TestSeparationChecks:
             assert not await _checked(rig.store, ops['r-1'])
             await passes.run_tick(rig.clock())
             assert await _checked(rig.store, ops['r-1'])
+
+
+class TestLatencyFlush:
+    @staticmethod
+    async def _reads(rig: WorkerRig) -> int:
+        day = timedelta(days=1)
+        return len(await rig.store.measurements.latencies(
+            LatencyKind.READ, since=rig.clock() - day, before=rig.clock() + day,
+        ))
+
+    @pytest.mark.asyncio
+    async def test_a_tick_writes_the_buffered_samples(self, tmp_path: Path):
+        async with worker_rig(tmp_path) as rig:
+            latency = _latency(rig, capacity=2)
+            for _ in range(3):
+                latency.note_read(latency.now(), noted=False)
+
+            report = await _passes(rig, CandidateTransport(), latency=latency).run_tick(rig.clock())
+
+            assert report.beat_detail['latency'] == {'written': 2, 'dropped': 1}
+            assert await self._reads(rig) == 2
+            _text_free(report)
+
+    @pytest.mark.asyncio
+    async def test_a_failed_flush_is_store_lost_ends_no_other_pass_and_is_retried(self, tmp_path: Path):
+        async with worker_rig(tmp_path) as rig:
+            latency = _latency(rig)
+            passes = _passes(rig, CandidateTransport(), latency=latency)
+            with contextlib.closing(sqlite3.connect(rig.store.db_path, isolation_level=None)) as raw:
+                raw.execute('ALTER TABLE latency_samples RENAME TO latency_aside')
+                empty = await passes.run_tick(rig.clock())
+                latency.note_read(latency.now(), noted=False)
+
+                failed = await passes.run_tick(rig.clock())
+
+                raw.execute('ALTER TABLE latency_aside RENAME TO latency_samples')
+            again = await passes.run_tick(rig.clock())
+
+            # With nothing buffered the pass never asks the store.
+            assert (empty.beat_detail['pass_errors'], empty.faults) == ({}, frozenset())
+            assert failed.beat_detail['pass_errors'] == {'latency': UnavailableReason.STORAGE.value}
+            assert ControlFault.STORE_LOST in failed.faults
+            assert failed.beat_detail['latency'] == {'written': 0, 'dropped': 0}
+            assert failed.beat_detail['purged'] and failed.beat_detail['pending_count'] == 0
+            assert again.beat_detail['latency'] == {'written': 1, 'dropped': 0}
+            assert await self._reads(rig) == 1
 
 
 class TestCandidateBackoff:
