@@ -195,7 +195,8 @@ class TestAReviewFromStartToCollection:
         before = _files_of(machine.checkouts.controller)
 
         async with machine.started(spec) as controller:
-            progress = await controller.until(Progress)
+            while (progress := await controller.until(Progress)).transcript_turns is None:
+                pass
             machine.release(spec)
             sealed = await controller.until(Seal)
             manifest, files = await controller.collect()

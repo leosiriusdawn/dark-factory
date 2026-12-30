@@ -11,24 +11,33 @@ which tells the controller it may run it elsewhere.
 
 from __future__ import annotations
 
+import argparse
 import asyncio
+import contextlib
 import logging
 import os
 import pwd
-from collections.abc import Mapping
+import sys
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
 from types import MappingProxyType
-from typing import Final
+from typing import Any, Final
 
+from shared.cgroup_placement import CgroupPlacement
+from shared.proc_group import unified_cgroup_path
 from shared.process_identity import capture
 
-from orchestrator.agent_execution import AgentAttemptSpec
-from orchestrator.agent_frame_stream import FrameStream
+from orchestrator.agent_cgroups import worker_placement
+from orchestrator.agent_execution import AgentAttemptSpec, AttemptUnresolved
+from orchestrator.agent_frame_stream import FrameStream, open_pipes
 from orchestrator.agent_protocol import (
     ONCE_SEALED,
+    Acknowledge,
     Cancel,
     Chunk,
+    Collect,
+    Fault,
     FaultCode,
     Heartbeat,
     InputManifest,
@@ -36,22 +45,27 @@ from orchestrator.agent_protocol import (
     Phase,
     Prepare,
     ProcessState,
+    Progress,
     ProtocolViolation,
     Ready,
     Received,
     Seal,
+    SealedManifest,
+    Side,
     Start,
+    Started,
     Status,
+    TransportPolicy,
     WorkerIdentity,
     pins_of,
 )
-from orchestrator.agent_supervision import seal_unlaunched
+from orchestrator.agent_supervision import AttemptSupervisor, seal_unlaunched
 from orchestrator.agent_worker_profiles import ProfileRefused, profile_for
 from orchestrator.agent_worker_store import StoredAttempt, SupervisedElsewhere, WorkerStore
 from orchestrator.agent_workspace import AgentWorkspace, WorkspaceRefused
 from orchestrator.deployed_sha import checkout_head, resolve_code_checkout
 
-__all__ = ['AgentWorker', 'worker_identity']
+__all__ = ['AgentWorker', 'main', 'worker_identity']
 
 logger = logging.getLogger(__name__)
 
@@ -74,16 +88,36 @@ class AgentWorker:
         self._repository = repository
         self._identity = identity
         self._attempt: StoredAttempt | None = None
+        self._run: asyncio.Task[None] | None = None
+        self._heard = True
+        """Whether anybody still takes what this side says."""
 
     async def serve(self) -> bool:
-        """Answer the peer until it is gone. False if one side had to refuse the other."""
+        """Answer the peer until it is gone, then see an attempt started here to its seal.
+
+        False if this side refused the peer, or cannot say what became of the attempt.
+        """
         heartbeat = asyncio.create_task(self._keep_alive())
         try:
-            return await self._converse()
+            try:
+                accepted = await self._converse()
+            finally:
+                self._heard = False
+                settled = await self._settled()
+            return accepted and settled
         finally:
             heartbeat.cancel()
             await asyncio.gather(heartbeat, return_exceptions=True)
             await self._stream.close()
+
+    async def _settled(self) -> bool:
+        if self._run is not None:
+            try:
+                await self._run
+            except AttemptUnresolved as unresolved:
+                logger.error('%s', unresolved)
+                return False
+        return True
 
     async def _converse(self) -> bool:
         try:
@@ -91,6 +125,7 @@ class AgentWorker:
                 await self._act_on(received)
         except ProtocolViolation as violation:
             logger.warning('the conversation is over: %s', violation)
+            self._heard = False
             await self._stream.refuse(violation)
             return False
         except ConnectionError as lost:
@@ -101,7 +136,19 @@ class AgentWorker:
         while True:
             await asyncio.sleep(self._stream.policy.heartbeat_secs)
             if self._stream.exchange.request is not None:
-                await self._stream.send(Heartbeat)
+                await self._tell(self._stream.send, Heartbeat)
+            if self._stream.exchange.phase is Phase.RUNNING:
+                await self._report_progress()
+
+    async def _tell(self, send: Callable[..., Awaitable[None]], *args: Any, **fields: Any) -> None:
+        """Say something, if anybody still listens: a peer that is gone is not this attempt's problem."""
+        if not self._heard:
+            return
+        try:
+            await send(*args, **fields)
+        except ConnectionError as lost:
+            logger.warning('the controller no longer listens: %s', lost)
+            self._heard = False
 
     async def _act_on(self, received: Received) -> None:
         match received.frame:
@@ -109,14 +156,20 @@ class AgentWorker:
                 await self._prepare(spec)
             case Chunk() as chunk:
                 await self._take_input(chunk, received.payload)
-            case Start():
-                await self._report_status()
+            case Start(credential=credential):
+                await self._start(credential.get_secret_value())
             case Cancel(reason=reason):
                 await self._cancel(reason)
             case Inspect():
                 await self._report_status()
+            case Collect():
+                await self._hand_over()
+            case Acknowledge(manifest_digest=digest, stored_at=stored_at):
+                await self._acknowledge(digest, stored_at)
+            case Fault():
+                self._heard = False
             case _:
-                pass  # A heartbeat, a fault, or a reply to a tool call this worker never makes.
+                pass  # A heartbeat, or a reply to a tool call this worker never makes.
 
     # --- Before a start ---
 
@@ -172,12 +225,62 @@ class AgentWorker:
             await asyncio.to_thread(attempt.advance, Phase.READY)
         if (reason := (await asyncio.to_thread(attempt.record)).cancel_reason) is not None:
             return await self._cancel(reason)
-        await self._stream.send(
-            Ready, worker=self._identity, spec_digest=spec.content_digest(), input_digest=manifest.content_digest())
+        await self._tell(
+            self._stream.send, Ready, worker=self._identity, spec_digest=spec.content_digest(), input_digest=manifest.content_digest())
 
     async def _refuse_launch(self, attempt: StoredAttempt, reason: str) -> None:
         await asyncio.to_thread(seal_unlaunched, attempt, reason, boot_id=self._identity.boot_id)
         await self._send_seal(attempt)
+
+    # --- The run ---
+
+    async def _start(self, credential: str) -> None:
+        """Run the attempt beside this conversation, unless it was started before."""
+        attempt = await self._held()
+        if attempt is None or self._run is not None:
+            return await self._report_status()
+        if (await asyncio.to_thread(attempt.record)).phase is not Phase.READY:
+            return await self._report_status()
+        self._run = asyncio.create_task(self._supervise(attempt, credential))
+
+    async def _supervise(self, attempt: StoredAttempt, credential: str) -> None:
+        spec = await asyncio.to_thread(attempt.spec)
+        supervisor = AttemptSupervisor(
+            attempt=attempt, workspace=self._workspace_of(attempt, spec), policy=self._stream.policy,
+            placement=await asyncio.to_thread(_own_placement, spec), boot_id=self._identity.boot_id,
+        )
+        await supervisor.run(credential, on_started=self._report_start)
+        await self._send_seal(attempt)
+
+    async def _report_start(self) -> None:
+        await self._tell(self._stream.send, Started, started_at=datetime.now(UTC))
+
+    async def _report_progress(self) -> None:
+        attempt = await self._held()
+        if attempt is None:
+            return
+        workspace = self._workspace_of(attempt, await asyncio.to_thread(attempt.spec))
+        turns, written_at = await asyncio.to_thread(workspace.transcript_progress)
+        with contextlib.suppress(ProtocolViolation):  # It was sealed while its transcript was read.
+            await self._tell(
+                self._stream.send, Progress, process=ProcessState.RUNNING, transcript_turns=turns,
+                transcript_at=written_at)
+
+    # --- After the seal ---
+
+    async def _hand_over(self) -> None:
+        """Send the sealed manifest and each file it names, once per distinct content."""
+        attempt = await self._held()
+        if attempt is None:
+            return await self._report_status()
+        manifest = await self._send_seal(attempt)
+        for sha256, path in {entry.sha256: entry.path for entry in manifest.outputs}.items():
+            await self._tell(self._stream.send_object, sha256, attempt.outputs_dir / path)
+
+    async def _acknowledge(self, digest: str, stored_at: datetime) -> None:
+        if (attempt := await self._held()) is not None:
+            await asyncio.to_thread(attempt.acknowledge, digest, stored_at)
+        await self._report_status()
 
     # --- At any time ---
 
@@ -207,14 +310,22 @@ class AgentWorker:
         attempt = await self._held()
         held = None if attempt is None else await asyncio.to_thread(attempt.record)
         phase = Phase.NEW if held is None else held.phase
-        await self._stream.send(
-            Status, worker=self._identity, phase=phase, process=_PROCESS_IN[phase], observed_at=datetime.now(UTC),
+        await self._tell(
+            self._stream.send, Status, worker=self._identity, phase=phase, process=_PROCESS_IN[phase], observed_at=datetime.now(UTC),
             spec_digest=None if held is None else held.spec_digest,
             manifest_digest=None if held is None else held.manifest_digest,
         )
 
-    async def _send_seal(self, attempt: StoredAttempt) -> None:
-        await self._stream.send(Seal, manifest=await asyncio.to_thread(attempt.manifest))
+    async def _send_seal(self, attempt: StoredAttempt) -> SealedManifest:
+        manifest = await asyncio.to_thread(attempt.manifest)
+        await self._tell(self._stream.send, Seal, manifest=manifest)
+        return manifest
+
+
+def _own_placement(spec: AgentAttemptSpec) -> CgroupPlacement:
+    """Where this process may measure *spec*'s attempt; the placement itself says so if that is nowhere."""
+    own = unified_cgroup_path(Path('/proc/self/cgroup').read_text(encoding='utf-8'))
+    return worker_placement(own or '', task_id=spec.identity.task_id, role=spec.identity.role)
 
 
 def worker_identity() -> WorkerIdentity:
@@ -229,3 +340,40 @@ def worker_identity() -> WorkerIdentity:
         boot_id=own.boot_id,
         factory_sha=checkout_head(checkout),
     )
+
+
+async def _serve_stdio(args: argparse.Namespace, policy: TransportPolicy, read_fd: int, write_fd: int) -> bool:
+    stream = await open_pipes(read_fd, write_fd, side=Side.WORKER, policy=policy)
+    worker = AgentWorker(
+        stream, WorkerStore(args.root), repository=args.repository,
+        identity=await asyncio.to_thread(worker_identity),
+    )
+    return await worker.serve()
+
+
+def _claim_stdio() -> tuple[int, int]:
+    """Keep the frame stream to this process: no child, and no stray print, can read or write it."""
+    read_fd, write_fd = os.dup(0), os.dup(1)
+    nothing = os.open(os.devnull, os.O_RDONLY)
+    os.dup2(nothing, 0)
+    os.close(nothing)
+    os.dup2(2, 1)
+    return read_fd, write_fd
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    """Serve one controller on stdin and stdout: 0 if all it asked for was settled, 1 if not."""
+    parser = argparse.ArgumentParser(prog='orchestrator.agent_worker', description=main.__doc__)
+    parser.add_argument('--root', type=Path, required=True, help='the private spool of this worker')
+    parser.add_argument('--repository', type=Path, required=True, help="this worker's own clone of the project")
+    parser.add_argument('--heartbeat-secs', type=float, default=TransportPolicy.heartbeat_secs)
+    parser.add_argument('--lease-secs', type=float, default=TransportPolicy.lease_secs)
+    args = parser.parse_args(argv)
+    policy = TransportPolicy(heartbeat_secs=args.heartbeat_secs, lease_secs=args.lease_secs)
+    # At INFO, claude_runner.py logs whole CLI outputs.
+    logging.basicConfig(level=logging.WARNING, stream=sys.stderr)
+    return 0 if asyncio.run(_serve_stdio(args, policy, *_claim_stdio())) else 1
+
+
+if __name__ == '__main__':
+    sys.exit(main())
