@@ -23,6 +23,7 @@ import yaml
 from _git_checkouts import main_checkout_with_lane
 from _shipped_config import REPO_ROOT, shipped_config
 from click.testing import CliRunner
+from shared.lane_probe import NO_VERDICT_EXIT_STATUS
 
 from orchestrator.cli import main, verify_cache_observe_run_cmd
 from orchestrator.config import LaneCommand, ModuleConfig, OrchestratorConfig, load_config
@@ -220,6 +221,7 @@ class _Harness:
     def __init__(self, tmp_path: Path, config: OrchestratorConfig | None = None, *, plain_every: int | None = None) -> None:
         self.tree = tmp_path
         self.plain_every = plain_every
+        self.lane_reads_no_verdict = False
         self.config = config if config is not None else _config(self.tree)
         self.store: ObservationStore | StoreMissing = ObservationStore(tmp_path / 'store')
         self.clock = _Clock(_START)
@@ -234,11 +236,11 @@ class _Harness:
         return self.store.root
 
     def run(self) -> int:
-        inputs = (
-            ObservedPassInputs(self.tree, self.config, self.store, _EVERY_HOURS)
-            if self.plain_every is None
-            else ObservedPassInputs(self.tree, self.config, self.store, _EVERY_HOURS, plain_every=self.plain_every)
+        inputs = ObservedPassInputs(
+            self.tree, self.config, self.store, _EVERY_HOURS, lane_reads_no_verdict=self.lane_reads_no_verdict,
         )
+        if self.plain_every is not None:
+            inputs = replace(inputs, plain_every=self.plain_every)
         seams = ObservedPassSeams(
             clock=self.clock, head=lambda: _HEAD, provision=self.provision, build_shim=self.shim,
             run_leg=self.legs, rerun=self.rerun,
@@ -343,6 +345,19 @@ class TestDue:
         assert len(harness.records()) == 2
 
 
+def _store_missing(harness: _Harness) -> None:
+    harness.store = StoreMissing('no main checkout for /lane')
+
+
+def _provision_fails(harness: _Harness) -> None:
+    harness.provision.result = False
+
+
+def _most_modules_time_out(harness: _Harness) -> None:
+    timed_out = _Leg(rc=-9, ended=EndedBy.TIMEOUT, observe=False)
+    harness.legs.script = {'alpha': timed_out, 'beta': timed_out}
+
+
 class TestRetryBound:
     def test_a_killed_pass_leaves_a_marker_and_the_next_call_runs(self, harness: _Harness) -> None:
         assert isinstance(harness.store, ObservationStore)
@@ -369,6 +384,37 @@ class TestRetryBound:
         harness.clock.now = older + timedelta(hours=_EVERY_HOURS, seconds=1)
         assert harness.run() == 0
         assert harness.first_modules == list(_MODULES)
+
+    def test_two_killed_passes_give_a_lane_that_reads_it_no_verdict(
+        self, harness: _Harness, capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        assert isinstance(harness.store, ObservationStore)
+        harness.lane_reads_no_verdict = True
+        older = _START - timedelta(hours=5)
+        harness.store.start_pass(older, Observed.YES)
+        harness.store.start_pass(_START - timedelta(hours=1), Observed.YES)
+        killed = harness.pass_dirs()
+
+        assert harness.run() == NO_VERDICT_EXIT_STATUS
+
+        out = _out(capsys)
+        assert 'bound' in out
+        assert (older + timedelta(hours=_EVERY_HOURS)).isoformat() in out
+        assert harness.provision.calls == 0
+        assert harness.legs.calls == []
+        assert harness.pass_dirs() == killed
+
+        harness.clock.now = older + timedelta(hours=_EVERY_HOURS, seconds=1)
+        assert harness.run() == 0
+        assert harness.first_modules == list(_MODULES)
+
+    @pytest.mark.parametrize('failure', [_store_missing, _provision_fails, _most_modules_time_out])
+    def test_a_pass_that_really_failed_is_still_red_to_that_lane(
+        self, harness: _Harness, failure: Callable[[_Harness], None],
+    ) -> None:
+        harness.lane_reads_no_verdict = True
+        failure(harness)
+        assert harness.run() == EXIT_COULD_NOT_RUN
 
 
 def _no_leg_ran(harness: _Harness) -> None:
