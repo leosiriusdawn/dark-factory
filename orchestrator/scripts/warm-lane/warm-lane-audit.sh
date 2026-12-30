@@ -208,6 +208,14 @@ fi
 # shellcheck source=scripts/lib_lane_state.sh
 source "$SCRIPT_DIR/lib_lane_state.sh"
 
+# The plan_sync and plan_task columns' reader. Exit 2 for the reason given above.
+if [ ! -f "$SCRIPT_DIR/lib_plan_sync.sh" ]; then
+    echo "warm-lane-audit.sh: ERROR — scripts/lib_plan_sync.sh not found next to warm-lane-audit.sh" >&2
+    exit 2
+fi
+# shellcheck source=scripts/lib_plan_sync.sh
+source "$SCRIPT_DIR/lib_plan_sync.sh"
+
 # ── log helpers (all write to stderr) ─────────────────────────────────────────
 info()  { printf '\033[1;34m[info]\033[0m  %s\n' "$*" >&2; }
 ok()    { printf '\033[1;32m[ok]\033[0m    %s\n' "$*" >&2; }
@@ -993,6 +1001,11 @@ for entry in "$MOUNT"/*/; do
 
     recoverable="$(_recoverable "$entry" "$raw_branch")"
     dirty="$(_dirty_state "$entry")"
+
+    # Not in $(...): plan_sync_read answers in globals, from one read of the plan.
+    plan_sync_read "$entry"
+    plan_task="$(plan_task_binding "$PLAN_TASK_ID" "$backing_id")"
+
     divergent_bytes="$(_divergent_bytes "$entry")"
     divergent_gib=$(( divergent_bytes / 1073741824 ))
     _resolve_lane_age "$entry" "$LANE_RECORD_UPDATED_AT" "$NOW_EPOCH"
@@ -1023,9 +1036,9 @@ for entry in "$MOUNT"/*/; do
         warn "lane=$name: backing-task status unknown -- cannot confirm LEAKED (would classify LEAKED if status resolved non-terminal); reported PRESERVED-OK. See HEADROOM leak_unknown."
     fi
 
-    TABLE_OUT="${TABLE_OUT}lane=${name} role=${role} live=${live} assigned=${assigned_state} pin=${pin} branch=${branch} status=${status} recoverable=${recoverable} dirty=${dirty} divergent_gib=${divergent_gib} age_min=${LANE_AGE_MIN} classification=${classification} age_source=${LANE_AGE_SOURCE}
+    TABLE_OUT="${TABLE_OUT}lane=${name} role=${role} live=${live} assigned=${assigned_state} pin=${pin} branch=${branch} status=${status} recoverable=${recoverable} dirty=${dirty} divergent_gib=${divergent_gib} age_min=${LANE_AGE_MIN} classification=${classification} age_source=${LANE_AGE_SOURCE} plan_sync=${PLAN_SYNC_STATE} plan_task=${plan_task}
 "
-    JSON_LANE_OBJS+=("{\"lane\":\"$(_json_escape "$name")\",\"role\":\"${role}\",\"live\":\"${live}\",\"assigned\":\"${assigned_state}\",\"pin\":\"$(_json_escape "$pin")\",\"branch\":\"$(_json_escape "$branch")\",\"status\":\"${status}\",\"recoverable\":\"${recoverable}\",\"dirty\":\"${dirty}\",\"divergent_gib\":${divergent_gib},\"age_min\":${LANE_AGE_MIN},\"classification\":\"${classification}\",\"age_source\":\"${LANE_AGE_SOURCE}\"}")
+    JSON_LANE_OBJS+=("{\"lane\":\"$(_json_escape "$name")\",\"role\":\"${role}\",\"live\":\"${live}\",\"assigned\":\"${assigned_state}\",\"pin\":\"$(_json_escape "$pin")\",\"branch\":\"$(_json_escape "$branch")\",\"status\":\"${status}\",\"recoverable\":\"${recoverable}\",\"dirty\":\"${dirty}\",\"divergent_gib\":${divergent_gib},\"age_min\":${LANE_AGE_MIN},\"classification\":\"${classification}\",\"age_source\":\"${LANE_AGE_SOURCE}\",\"plan_sync\":\"${PLAN_SYNC_STATE}\",\"plan_task\":\"${plan_task}\"}")
 done
 
 # A real mount with nothing resident is almost always the wrong level: the mount
