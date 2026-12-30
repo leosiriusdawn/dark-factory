@@ -672,9 +672,14 @@ class _Decided:
 _TD = TypeVar('_TD', bound=Mapping[str, object])
 
 
-def _thaw(value: _TD | None, kind: Callable[..., _TD]) -> _TD | None:
+def _rebuilt(value: _TD, kind: Callable[..., _TD]) -> _TD:
     """A draft's read-only mapping as a fresh mutable *kind* for the record."""
-    return None if value is None else kind(**_thawed_mapping(value))
+    return kind(**_thawed_mapping(value))
+
+
+def _thaw(value: _TD | None, kind: Callable[..., _TD]) -> _TD | None:
+    """:func:`_rebuilt` for a fact the draft may leave out."""
+    return None if value is None else _rebuilt(value, kind)
 
 
 def _record_from_draft(
@@ -702,7 +707,7 @@ def _record_from_draft(
         members=list(draft.members),
         root_cause=draft.root_cause,
         options=list(draft.options),
-        evidence=[EvidenceEntry(**entry) for entry in draft.evidence],  # flat str fields: nothing to thaw
+        evidence=[_rebuilt(entry, EvidenceEntry) for entry in draft.evidence],
         train_state=_thaw(draft.train_state, TrainState),
         index_health=_thaw(draft.index_health, IndexHealthState),
         delivered_check_owner=_thaw(draft.delivered_check_owner, DeliveredCheckOwner),
