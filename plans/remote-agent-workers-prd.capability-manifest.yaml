@@ -1,0 +1,480 @@
+# Machine-readable twin of remote-agent-workers-prd.capability-manifest.md
+prd: plans/remote-agent-workers-prd.md
+schema_version: 1
+signal_leaves: ["μ"]
+tasks:
+  - label: "α"
+    task_id: null
+    title: "Define the invocation contract and run it locally"
+    capabilities:
+      - name: "alpha-existing-boundary"
+        binding: "`grep:orchestrator/src/orchestrator/workflow.py::TaskWorkflow._invoke_session` builds the role invocation and gives invoke_agent to the retry loop"
+        verdict: PASS
+      - name: "attempt-codec"
+        binding: "built here"
+        verdict: PASS
+        delivered_check:
+          kind: grep
+          pattern: "class AgentAttemptSpec"
+          paths: ["orchestrator/src/orchestrator/agent_execution.py"]
+          expect: present
+      - name: "local-entry"
+        binding: "built here"
+        verdict: PASS
+        delivered_check:
+          kind: grep
+          pattern: "agent_execution"
+          paths: ["orchestrator/src/orchestrator/workflow.py"]
+          expect: present
+      - name: "alpha-behaviour"
+        binding: "built here"
+        verdict: PASS
+        delivered_check:
+          kind: manual
+          reason: "Local equivalence needs the public workflow and process fixture."
+  - label: "β"
+    task_id: null
+    title: "Provision and qualify explicitly trusted agent hosts"
+    capabilities:
+      - name: "beta-existing-boundary"
+        binding: "`grep:orchestrator/src/orchestrator/verify_runner.py::RemoteRunner._dispatch` ensures the deployed gate before pushing the project revision"
+        verdict: PASS
+      - name: "alpha-available"
+        binding: "producer:task-α upstream"
+        verdict: PASS
+      - name: "agent-host-check"
+        binding: "built here"
+        verdict: PASS
+        delivered_check:
+          kind: grep
+          pattern: "agent_host_cli"
+          paths: ["orchestrator/src/orchestrator/cli.py"]
+          expect: present
+      - name: "agent-host-bootstrap"
+        binding: "built here"
+        verdict: PASS
+        delivered_check:
+          kind: grep
+          pattern: "def ensure_agent_host"
+          paths: ["orchestrator/src/orchestrator/agent_bootstrap.py"]
+          expect: present
+      - name: "agent-provisioner"
+        binding: "built here"
+        verdict: PASS
+        delivered_check:
+          kind: path
+          paths: ["scripts/deploy/provision_agent_host.sh","config/agent-hosts.example.yaml"]
+          expect: present
+      - name: "beta-behaviour"
+        binding: "built here"
+        verdict: PASS
+        delivered_check:
+          kind: manual
+          reason: "A command against independent checkouts must demonstrate host admission and refusal."
+  - label: "γ"
+    task_id: null
+    title: "Persist exclusive attempt ownership and recovery decisions"
+    capabilities:
+      - name: "gamma-existing-boundary"
+        binding: "`grep:orchestrator/src/orchestrator/invocation_sidecar.py::InvocationSidecar.record_start` records the running provider session separately from the proposed remote lease"
+        verdict: PASS
+      - name: "alpha-available"
+        binding: "producer:task-α upstream"
+        verdict: PASS
+      - name: "durable-attempts"
+        binding: "built here"
+        verdict: PASS
+        delivered_check:
+          kind: grep
+          pattern: "class AgentLedger"
+          paths: ["orchestrator/src/orchestrator/agent_ledger.py"]
+          expect: present
+      - name: "lease-transitions"
+        binding: "built here"
+        verdict: PASS
+        delivered_check:
+          kind: grep
+          pattern: "class AttemptState"
+          paths: ["orchestrator/src/orchestrator/agent_attempt_state.py"]
+          expect: present
+      - name: "gamma-behaviour"
+        binding: "built here"
+        verdict: PASS
+        delivered_check:
+          kind: manual
+          reason: "Concurrent admission, stale effects and restart equivalence require behavioural tests."
+  - label: "δ"
+    task_id: null
+    title: "Run a supervised agent in an isolated worker checkout"
+    capabilities:
+      - name: "delta-existing-boundary"
+        binding: "`grep:orchestrator/src/orchestrator/agents/invoke.py::_invoke_claude_with_sandbox` prepares the CLI environment, invocation files and sandbox wrapper for a local spawn"
+        verdict: PASS
+      - name: "alpha-available"
+        binding: "producer:task-α upstream"
+        verdict: PASS
+      - name: "worker-process"
+        binding: "built here"
+        verdict: PASS
+        delivered_check:
+          kind: grep
+          pattern: "def main\\("
+          paths: ["orchestrator/src/orchestrator/agent_worker.py"]
+          expect: present
+      - name: "worker-workspace"
+        binding: "built here"
+        verdict: PASS
+        delivered_check:
+          kind: grep
+          pattern: "class AgentWorkspace"
+          paths: ["orchestrator/src/orchestrator/agent_workspace.py"]
+          expect: present
+      - name: "worker-receipts"
+        binding: "built here"
+        verdict: PASS
+        delivered_check:
+          kind: grep
+          pattern: "class WorkerStore"
+          paths: ["orchestrator/src/orchestrator/agent_worker_store.py"]
+          expect: present
+      - name: "delta-behaviour"
+        binding: "built here"
+        verdict: PASS
+        delivered_check:
+          kind: manual
+          reason: "Real subprocess cancellation and durable result recovery need a process and filesystem fixture."
+  - label: "ε"
+    task_id: null
+    title: "Transport and collect remote attempts over SSH"
+    capabilities:
+      - name: "epsilon-existing-boundary"
+        binding: "`grep:orchestrator/src/orchestrator/verify_runner.py::RemoteRunner._run_gate_verify` runs the pinned verify process over SSH, the transport precedent for the new process"
+        verdict: PASS
+      - name: "beta-available"
+        binding: "producer:task-β upstream"
+        verdict: PASS
+      - name: "gamma-available"
+        binding: "producer:task-γ upstream"
+        verdict: PASS
+      - name: "delta-available"
+        binding: "producer:task-δ upstream"
+        verdict: PASS
+      - name: "agent-transport"
+        binding: "built here"
+        verdict: PASS
+        delivered_check:
+          kind: grep
+          pattern: "class AgentTransport"
+          paths: ["orchestrator/src/orchestrator/agent_transport.py"]
+          expect: present
+      - name: "agent-collection"
+        binding: "built here"
+        verdict: PASS
+        delivered_check:
+          kind: grep
+          pattern: "class CollectedAttempt"
+          paths: ["orchestrator/src/orchestrator/agent_collection.py"]
+          expect: present
+      - name: "agent-channel"
+        binding: "built here"
+        verdict: PASS
+        delivered_check:
+          kind: path
+          paths: ["orchestrator/src/orchestrator/agent_channel.py","orchestrator/src/orchestrator/agent_transcripts.py"]
+          expect: present
+      - name: "epsilon-behaviour"
+        binding: "built here"
+        verdict: PASS
+        delivered_check:
+          kind: manual
+          reason: "Disconnected replay and transcript visibility require exercising the transport."
+  - label: "ζ"
+    task_id: null
+    title: "Reconcile lost workers before restart, retry or cleanup"
+    capabilities:
+      - name: "zeta-existing-boundary"
+        binding: "`grep:orchestrator/src/orchestrator/harness.py::Harness._recover_crashed_tasks` owns the existing boot recovery scan which must see the remote fence first"
+        verdict: PASS
+      - name: "epsilon-available"
+        binding: "producer:task-ε upstream"
+        verdict: PASS
+      - name: "attempt-reconciler"
+        binding: "built here"
+        verdict: PASS
+        delivered_check:
+          kind: grep
+          pattern: "class AgentRecovery"
+          paths: ["orchestrator/src/orchestrator/agent_recovery.py"]
+          expect: present
+      - name: "recovery-wired"
+        binding: "built here"
+        verdict: PASS
+        delivered_check:
+          kind: grep
+          pattern: "agent_recovery"
+          paths: ["orchestrator/src/orchestrator/harness.py"]
+          expect: present
+      - name: "agent-host-status"
+        binding: "built here"
+        verdict: PASS
+        delivered_check:
+          kind: grep
+          pattern: "agent_host_status"
+          paths: ["orchestrator/src/orchestrator/agent_host_cli.py"]
+          expect: present
+      - name: "zeta-behaviour"
+        binding: "built here"
+        verdict: PASS
+        delivered_check:
+          kind: manual
+          reason: "Safety across recovery, local redispatch and cleanup is a multi-process property."
+  - label: "η"
+    task_id: null
+    title: "Dispatch comprehensive reviews and consume their verdicts"
+    capabilities:
+      - name: "eta-existing-boundary"
+        binding: "`grep:orchestrator/src/orchestrator/workflow.py::TaskWorkflow._run_reviewer` consumes the structured verdict from the task artifact store"
+        verdict: PASS
+      - name: "zeta-available"
+        binding: "producer:task-ζ upstream"
+        verdict: PASS
+      - name: "review-delivery"
+        binding: "built here"
+        verdict: PASS
+        delivered_check:
+          kind: grep
+          pattern: "class ReviewPublisher"
+          paths: ["orchestrator/src/orchestrator/agent_review.py"]
+          expect: present
+      - name: "dispatch-wired"
+        binding: "built here"
+        verdict: PASS
+        delivered_check:
+          kind: grep
+          pattern: "agent_dispatch"
+          paths: ["orchestrator/src/orchestrator/workflow.py"]
+          expect: present
+      - name: "review-trial"
+        binding: "built here"
+        verdict: PASS
+        delivered_check:
+          kind: grep
+          pattern: "def run_review_trial"
+          paths: ["orchestrator/src/orchestrator/agent_host_cli.py"]
+          expect: present
+      - name: "attempt-cost-receipt"
+        binding: "built here"
+        verdict: PASS
+        delivered_check:
+          kind: grep
+          pattern: "attempt_request_id"
+          paths: ["shared/src/shared/cost_store.py"]
+          expect: present
+      - name: "eta-behaviour"
+        binding: "built here"
+        verdict: PASS
+        delivered_check:
+          kind: manual
+          reason: "Verdict salvage, cap retry and cost parity must be established through the workflow."
+  - label: "θ"
+    task_id: null
+    title: "Relay authorised task tools over the active worker channel"
+    capabilities:
+      - name: "theta-existing-boundary"
+        binding: "`grep:orchestrator/src/orchestrator/workflow.py::compose_invocation_mcp_config` selects central and workspace-local servers by role family"
+        verdict: PASS
+      - name: "eta-available"
+        binding: "producer:task-η upstream"
+        verdict: PASS
+      - name: "tool-broker"
+        binding: "built here"
+        verdict: PASS
+        delivered_check:
+          kind: grep
+          pattern: "class AgentToolBroker"
+          paths: ["orchestrator/src/orchestrator/agent_broker.py"]
+          expect: present
+      - name: "tool-relay"
+        binding: "built here"
+        verdict: PASS
+        delivered_check:
+          kind: grep
+          pattern: "def main\\("
+          paths: ["orchestrator/src/orchestrator/agent_tool_relay.py"]
+          expect: present
+      - name: "broker-wiring"
+        binding: "built here"
+        verdict: PASS
+        delivered_check:
+          kind: grep
+          pattern: "agent_broker"
+          paths: ["orchestrator/src/orchestrator/agent_dispatch.py"]
+          expect: present
+      - name: "theta-behaviour"
+        binding: "built here"
+        verdict: PASS
+        delivered_check:
+          kind: manual
+          reason: "Only an observed upstream call count can establish that refusal and replay were enforced."
+  - label: "ι"
+    task_id: null
+    title: "Return writer commits and recover work without duplicate edits"
+    capabilities:
+      - name: "iota-existing-boundary"
+        binding: "`grep:orchestrator/src/orchestrator/workflow.py::TaskWorkflow._apply_scope_requests` reads plan-tool scope requests at the writer boundary and reconciles the held scope"
+        verdict: PASS
+      - name: "theta-available"
+        binding: "producer:task-θ upstream"
+        verdict: PASS
+      - name: "changes-export"
+        binding: "built here"
+        verdict: PASS
+        delivered_check:
+          kind: grep
+          pattern: "class AgentChanges"
+          paths: ["orchestrator/src/orchestrator/agent_changes.py"]
+          expect: present
+      - name: "publish-journal"
+        binding: "built here"
+        verdict: PASS
+        delivered_check:
+          kind: grep
+          pattern: "class WriterPublisher"
+          paths: ["orchestrator/src/orchestrator/agent_publish.py"]
+          expect: present
+      - name: "writer-boundary"
+        binding: "built here"
+        verdict: PASS
+        delivered_check:
+          kind: grep
+          pattern: "agent_publish"
+          paths: ["orchestrator/src/orchestrator/agent_dispatch.py"]
+          expect: present
+      - name: "iota-behaviour"
+        binding: "built here"
+        verdict: PASS
+        delivered_check:
+          kind: manual
+          reason: "Use real Git and interrupted publication, including retries and a fresh process."
+  - label: "κ"
+    task_id: null
+    title: "Place additional eligible task roles and drain hosts safely"
+    capabilities:
+      - name: "kappa-existing-boundary"
+        binding: "`grep:orchestrator/src/orchestrator/harness.py::Harness.reload_config` applies runtime changes and reports their dispositions for the project"
+        verdict: PASS
+      - name: "iota-available"
+        binding: "producer:task-ι upstream"
+        verdict: PASS
+      - name: "profile-registry"
+        binding: "built here"
+        verdict: PASS
+        delivered_check:
+          kind: grep
+          pattern: "class AgentProfile"
+          paths: ["orchestrator/src/orchestrator/agent_profiles.py"]
+          expect: present
+      - name: "placement-policy"
+        binding: "built here"
+        verdict: PASS
+        delivered_check:
+          kind: grep
+          pattern: "def choose_agent_host"
+          paths: ["orchestrator/src/orchestrator/agent_pool.py"]
+          expect: present
+      - name: "reload-wiring"
+        binding: "built here"
+        verdict: PASS
+        delivered_check:
+          kind: grep
+          pattern: "reload_agent_hosts"
+          paths: ["orchestrator/src/orchestrator/harness.py"]
+          expect: present
+      - name: "kappa-behaviour"
+        binding: "built here"
+        verdict: PASS
+        delivered_check:
+          kind: manual
+          reason: "Role parity and placement after draining need actual invocations and restart."
+  - label: "λ"
+    task_id: null
+    title: "Show live worker placement and recovery on the dashboard"
+    capabilities:
+      - name: "lambda-existing-boundary"
+        binding: "`grep:orchestrator/src/orchestrator/mcp/ops_tools.py::_project_task_runtime_entry` projects the live snapshot into TaskRuntimeEntry for the dashboard"
+        verdict: PASS
+      - name: "eta-available"
+        binding: "producer:task-η upstream"
+        verdict: PASS
+      - name: "runtime-projection"
+        binding: "built here"
+        verdict: PASS
+        delivered_check:
+          kind: grep
+          pattern: "agent_placement"
+          paths: ["orchestrator/src/orchestrator/mcp/ops_tools.py"]
+          expect: present
+      - name: "dashboard-api"
+        binding: "built here"
+        verdict: PASS
+        delivered_check:
+          kind: grep
+          pattern: "agent_placement"
+          paths: ["dashboard/src/dashboard/data/active_tasks.py"]
+          expect: present
+      - name: "task-pane"
+        binding: "built here"
+        verdict: PASS
+        delivered_check:
+          kind: grep
+          pattern: "agent_placement"
+          paths: ["dashboard/src/dashboard/static/redux/tab_tasks.jsx"]
+          expect: present
+      - name: "lambda-behaviour"
+        binding: "built here"
+        verdict: PASS
+        delivered_check:
+          kind: manual
+          reason: "Rendered meaning depends on the real dispatch producer and typed runtime path."
+  - label: "μ"
+    task_id: null
+    title: "Exercise both ends and publish the rollout and recovery runbook"
+    capabilities:
+      - name: "mu-existing-boundary"
+        binding: "`grep:orchestrator/src/orchestrator/cli.py::run` starts the production project harness used by the isolated exercise"
+        verdict: PASS
+      - name: "kappa-available"
+        binding: "producer:task-κ upstream"
+        verdict: PASS
+      - name: "lambda-available"
+        binding: "producer:task-λ upstream"
+        verdict: PASS
+      - name: "operator-exercise"
+        binding: "built here"
+        verdict: PASS
+        delivered_check:
+          kind: grep
+          pattern: "def exercise_agent_host"
+          paths: ["orchestrator/src/orchestrator/agent_host_cli.py"]
+          expect: present
+      - name: "acceptance-runner"
+        binding: "built here"
+        verdict: PASS
+        delivered_check:
+          kind: grep
+          pattern: "def run_acceptance"
+          paths: ["orchestrator/src/orchestrator/agent_acceptance.py"]
+          expect: present
+      - name: "boundary-suite"
+        binding: "built here"
+        verdict: PASS
+        delivered_check:
+          kind: path
+          paths: ["orchestrator/tests/test_agent_acceptance.py","orchestrator/tests/test_remote_agent_boundaries.py"]
+          expect: present
+      - name: "mu-behaviour"
+        binding: "built here"
+        verdict: PASS
+        delivered_check:
+          kind: manual
+          reason: "Only the integrated exercise can prove the result, failure exits and observable recovery."
