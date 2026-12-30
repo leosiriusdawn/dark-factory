@@ -3810,7 +3810,7 @@ class Harness:
                     prd_path,
                 )
                 pre_ids = set(await self._advisory_statuses(
-                    'PRD tagging treats every untagged active task as new',
+                    'PRD tagging runs without a snapshot of the pre-existing task ids',
                 ))
                 # 2a. Tag any tasks that don't yet carry a PRD with this one.
                 await self._tag_prd_metadata(prd_path, pre_ids)
