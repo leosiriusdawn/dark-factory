@@ -11,7 +11,9 @@ an operand spelled ``X.get('status')``, ``X['status']``, or a Name that is
 ``status`` or ends in ``_status``.  Attribute operands such as ``esc.status``
 are never flagged.  There is no exemption list: a flagged operand holding
 another vocabulary compares against that vocabulary's own members, or its
-local is renamed to say which.
+local is renamed to say which.  Only a file whose text spells a quoted task
+status is parsed, so the scan does not see a status word spelled with an escape
+or split across adjacent string literals.
 
 The seeded fixture ``shared/tests/fixtures/task_status_literal_seeded.py`` pins
 both halves: each seeded comparison is found, at its line, and no negative
@@ -27,7 +29,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import pytest
-from _whole_tree_guard import REPO_ROOT
+from _whole_tree_guard import REPO_ROOT, files_spelling
 
 from shared.task_statuses import TaskStatus
 from shared.testing_ceiling_anchors import WHOLE_TREE_SCAN_TEST_TIMEOUT
@@ -37,6 +39,8 @@ pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.timeout(WHOLE_TREE_SCAN_
 SCAN_ROOTS = ('orchestrator/src',)
 SEEDED_FIXTURE = REPO_ROOT / 'shared' / 'tests' / 'fixtures' / 'task_status_literal_seeded.py'
 _TASK_STATUS_VALUES = frozenset(TaskStatus)
+#: Each task status as a string literal spells it; a file with none of these holds no finding.
+SCAN_TOKENS = tuple(f'{quote}{status.value}{quote}' for status in TaskStatus for quote in ("'", '"'))
 #: A seeded line ends in this marker, naming the operand shape and then the literal the guard must report there.
 _SEEDED_MARKER = re.compile(r'# seeded: (\w+) ([\w-]+)$')
 #: Every operand shape the scanner reports; the seeded fixture must seed each one.
@@ -100,9 +104,9 @@ def _comparisons(tree: ast.AST) -> Iterator[tuple[int, str, str]]:
                     yield literal_side.lineno, literal, shape
 
 
-def scan_file(path: Path) -> list[Finding]:
-    """Every task-status literal comparison in the Python file at *path*, named repo-relative."""
-    tree = ast.parse(path.read_text(encoding='utf-8'), filename=str(path))
+def scan_source(source: str, *, path: Path) -> list[Finding]:
+    """Every task-status literal comparison in *source*, the Python file at *path*, named repo-relative."""
+    tree = ast.parse(source, filename=str(path))
     relative = path.relative_to(REPO_ROOT).as_posix()
     return sorted(Finding(relative, line, literal, shape) for line, literal, shape in _comparisons(tree))
 
@@ -124,12 +128,29 @@ def test_the_scanner_flags_each_seeded_comparison_and_no_control():
         f'it seeds {sorted({finding.shape for finding in expected})}'
     )
 
-    found = scan_file(SEEDED_FIXTURE)
+    found = scan_source(SEEDED_FIXTURE.read_text(encoding='utf-8'), path=SEEDED_FIXTURE)
 
     assert found == expected, (
         'scanning the seeded fixture must yield exactly its seeded comparisons, at their lines:\n'
         f'  expected: {[str(f) for f in expected]}\n'
         f'  found:    {[str(f) for f in found]}'
+    )
+
+
+@pytest.mark.parametrize('quote', [pytest.param("'", id='single-quoted'), pytest.param('"', id='double-quoted')])
+def test_the_scans_text_gate_admits_each_seeded_comparison(quote):
+    lines = SEEDED_FIXTURE.read_text(encoding='utf-8').splitlines()
+    seeded_code = [
+        re.sub('[\'"]', quote, line[:marker.start()].strip())
+        for line in lines
+        if (marker := _SEEDED_MARKER.search(line))
+    ]
+    hidden = [code for code in seeded_code if not any(token in code for token in SCAN_TOKENS)]
+
+    assert seeded_code, f'{SEEDED_FIXTURE} seeds no comparison'
+    assert not hidden, (
+        'the scan parses only files that spell a SCAN_TOKENS entry, so it could not see:\n'
+        + '\n'.join(f'  {code}' for code in hidden)
     )
 
 
@@ -140,8 +161,11 @@ def test_no_task_status_literal_comparison_under_the_scan_roots():
         f'scan roots {missing} are not directories under {REPO_ROOT}; a scan that reads nothing proves nothing'
     )
 
-    sources = [path for root in roots for path in sorted(root.rglob('*.py'))]
-    findings = [finding for path in sources for finding in scan_file(path)]
+    findings = [
+        finding
+        for file in files_spelling(SCAN_TOKENS, roots)
+        for finding in scan_source(file.source, path=file.path)
+    ]
 
     assert not findings, (
         f'{len(findings)} task-status literal comparison(s) under {list(SCAN_ROOTS)}. '

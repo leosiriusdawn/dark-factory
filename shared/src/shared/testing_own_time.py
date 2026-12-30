@@ -444,10 +444,12 @@ def run_on_own_time(
     wall_limit: float | None = None,
     cwd: str | os.PathLike[str] | None = None,
     env: Mapping[str, str] | None = None,
+    host: WaitHost = LINUX_HOST,
 ) -> subprocess.CompletedProcess[str]:
     """Run the command *args*, in *cwd* and with *env* as ``subprocess.run``
     would, until it exits, waiting on it as :func:`wait_on_own_time` does with
-    *budget* and *wall_limit*.
+    *budget* and *wall_limit*, reading and spending the wait's time through
+    *host*.
 
     Returns what ``subprocess.run`` returns with ``capture_output=True,
     text=True, errors="backslashreplace"``: the command, its exit status, and
@@ -475,6 +477,7 @@ def run_on_own_time(
                 lambda: exited_unreaped(child.pid),
                 budget=budget,
                 wall_limit=wall_limit,
+                host=host,
             )
         except (OwnTimeExceeded, WallLimitExceeded) as exceeded:
             child.kill()
