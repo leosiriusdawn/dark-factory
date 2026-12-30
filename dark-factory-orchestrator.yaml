@@ -1414,9 +1414,9 @@ leaf_owner_path:
 # excluded roles' retries to fable. Absolute model strings are used instead.
 #
 # A project-level `rules:` list REPLACES the fleet default list (config._deep_merge only
-# recurses into dicts), so the pre-experiment-1 rule table from
-# orchestrator/src/orchestrator/defaults.yaml is restated here (dark-factory is out of
-# experiment 1; see the comment above `large-plan-modules-4` there).
+# recurses into dicts), so the fleet default rules from
+# orchestrator/src/orchestrator/defaults.yaml are restated here, after this project's own
+# effort-experiment rows.
 # `usage_cap.scoped_cap_models` (restart-tier) is set below so Fable's cap hits stay
 # scoped once the daemon restarts. Green-tier fields hot-reload.
 routing:

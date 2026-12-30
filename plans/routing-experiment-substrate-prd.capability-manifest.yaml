@@ -66,10 +66,8 @@ tasks:
         binding: "capability→producer (γ) — defaults.yaml rule ids large-plan-modules-4 and large-plan-modules with split conditions"
         verdict: PASS
         delivered_check:
-          kind: grep
-          pattern: "large-plan-modules-4"
-          paths: ["orchestrator/src/orchestrator/defaults.yaml", "dark-factory-orchestrator.yaml"]
-          expect: present
+          kind: manual
+          reason: "delivered, then reverted; task 15670 removed the split rules under Leo's ruling esc-8378-1 (2026-12-30)"
   - label: "δ"
     task_id: 8390
     title: "Arm experiment 1: A/A check then reload every unit"

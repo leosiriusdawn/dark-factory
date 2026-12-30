@@ -14,7 +14,7 @@ only kinds used are grep, path and manual.
 | α | malformed split rejected at load | rejection mechanism: `RuleMatch` is `extra='forbid'` and `SplitMatch` validates `buckets >= 2`, `0 <= bucket < buckets`; α's boundary test observes the structured error | PASS |
 | β | readout computes per-task, per-arm metrics across every ledger | producer: β creates `scripts/routing_experiment_readout.py` importing `shared.routing_split.split_bucket` | PASS |
 | β | A/A mode exits non-zero on skew | producer: β; the test fixture forces a skew and asserts the exit code | PASS |
-| γ | the two split rules sit in the stated order in `defaults.yaml` | producer: γ edits `orchestrator/src/orchestrator/defaults.yaml` and `dark-factory-orchestrator.yaml` | PASS |
+| γ | the two split rules sit in the stated order in `defaults.yaml` | producer: γ edits `orchestrator/src/orchestrator/defaults.yaml` and `dark-factory-orchestrator.yaml` | PASS (manual; reverted 2026-12-30, task 15670) |
 | δ | every running unit reloaded with the split rules after a passing A/A check | producer: δ's `before_done` is `scripts/routing_experiment_arm.sh` (committed with this manifest); the reload reports are read from each unit's `reload_config` dispositions, which no grep can see | PASS (manual) |
 | ε | curator returns `complexity_hint` and the interceptor applies it on the treated arm only | producer: ε edits `task_curator.py`, `curator_types.py`, `task_interceptor.py` | PASS |
 | ε | a filer's own `complexity` always wins | rejection mechanism: ε's test files a candidate with `complexity` set and a `simple` hint on the treated arm and asserts the filer's value survives | PASS (manual) |
