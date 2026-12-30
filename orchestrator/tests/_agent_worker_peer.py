@@ -24,6 +24,7 @@ from orchestrator.agent_execution import AgentAttemptSpec, AttemptIdentity, Laun
 from orchestrator.agent_frame_stream import FrameStream
 from orchestrator.agent_protocol import (
     Chunk,
+    Collect,
     FrameBase,
     Heartbeat,
     InputEntry,
@@ -33,7 +34,10 @@ from orchestrator.agent_protocol import (
     Prepare,
     Received,
     RequestRef,
+    Seal,
+    SealedManifest,
     Side,
+    Start,
     Status,
     TransportPolicy,
     protocol_identity,
@@ -157,6 +161,23 @@ class Controller:
     async def ask(self) -> Status:
         await self.send(Inspect)
         return await self.until(Status)
+
+    async def start(self, credential: str) -> None:
+        await self.send(Start, spec_digest=self.spec.content_digest(), credential=credential)
+
+    async def collect(self) -> tuple[SealedManifest, dict[str, bytes]]:
+        """The sealed manifest and the bytes of every file it names, each checked against its digest."""
+        await self.send(Collect)
+        manifest = (await self.until(Seal)).manifest
+        sizes = {entry.sha256: entry.size for entry in manifest.outputs}
+        objects = {sha256: bytearray() for sha256 in sizes}
+        while any(len(objects[sha256]) < size for sha256, size in sizes.items()):
+            chunk = await self.until(Chunk)
+            assert chunk.offset == len(objects[chunk.object_sha256])
+            objects[chunk.object_sha256] += self.received[-1].payload
+        for sha256, data in objects.items():
+            assert hashlib.sha256(data).hexdigest() == sha256
+        return manifest, {entry.path: bytes(objects[entry.sha256]) for entry in manifest.outputs}
 
     def kinds(self) -> list[str]:
         """What the worker said, in order, without its heartbeats."""

@@ -29,6 +29,7 @@ from shared.secret_redaction import (
     file_stamp,
     preview_redaction,
     redact_in_place,
+    redact_json,
     redaction_needles,
 )
 
@@ -251,6 +252,33 @@ class TestRefusedLine:
         path = _write(tmp_path / 's.jsonl', _transcript_lines(VALUE))
 
         redact_in_place(path, redaction_needles({VAR: VALUE})).raise_if_refused(path)
+
+
+class TestRedactJson:
+    """A document in memory gets what a file holding it would get, without being written anywhere."""
+
+    def test_it_is_what_a_file_with_that_line_would_become(self, tmp_path):
+        document = json.dumps({'whole': f'a {VALUE} b', 'cut': [f'{VALUE[:20]}...'], 'n': 1}).encode()
+        path = tmp_path / 'one.jsonl'
+        path.write_bytes(document)
+        needles = redaction_needles({VAR: VALUE})
+
+        redacted = redact_json(document, needles)
+
+        redact_in_place(path, needles)
+        assert redacted == path.read_bytes()
+        assert VALUE[:20].encode() not in redacted and len(redacted) == len(document)
+
+    def test_a_document_without_a_secret_is_returned_as_it_is(self):
+        assert redact_json(b'{"a": 1}', redaction_needles({VAR: VALUE})) == b'{"a": 1}'
+
+    def test_one_it_would_corrupt_is_refused_without_the_value(self):
+        document = json.dumps({'text': 'caf\u00e9' + 'X' * 40}).encode()
+
+        with pytest.raises(RedactionWouldCorruptJson) as refused:
+            redact_json(document, _refused_needles())
+
+        assert REFUSED_VALUE not in str(refused.value)
 
 
 def test_a_file_changed_since_the_stamp_is_left_untouched(tmp_path):

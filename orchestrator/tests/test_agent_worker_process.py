@@ -1,0 +1,265 @@
+"""A real worker process running a review in a real sandbox (plans/remote-agent-workers-prd.md proof B2-B5).
+
+Only two things are stand-ins: the claude CLI (``_fake_review_cli.py``) and the
+transport, which is a pair of pipes instead of an ssh connection. The worker,
+its spool, its checkout, the landlock sandbox, the watchdog and the
+verdict-tools server are the production ones.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import hashlib
+import json
+import os
+import signal
+import subprocess
+import sys
+from collections.abc import AsyncIterator, Callable, Iterator
+from pathlib import Path
+from typing import Any
+
+import _fake_review_cli
+import pytest
+from _agent_worker_peer import Checkouts, Controller, input_objects
+from _fake_review_cli import FakeReview
+from _landlock_required import LANDLOCK_SKIP_REASON, skip_without_landlock
+from _scene_git import git
+from shared.cgroup_placement import CgroupCapture
+from shared.proc_group import pid_running
+
+from orchestrator.agent_execution import AgentAttemptSpec
+from orchestrator.agent_frame_stream import open_pipes
+from orchestrator.agent_protocol import (
+    Completed,
+    ExitEvidence,
+    NotLaunched,
+    OutputKind,
+    Phase,
+    Progress,
+    Ready,
+    RequestRef,
+    Seal,
+    Side,
+    Started,
+    TransportPolicy,
+)
+from orchestrator.agent_worker import worker_identity
+from orchestrator.agent_worker_store import StoredAttempt, WorkerStore
+
+pytestmark = [
+    pytest.mark.medium,
+    pytest.mark.asyncio,
+    pytest.mark.skipif(skip_without_landlock(), reason=LANDLOCK_SKIP_REASON),
+]
+
+_CREDENTIAL = 'sk-ant-oat01-the-selected-credential'
+_ROLE = 'reviewer_comprehensive'
+_MANIFEST, _OBJECTS = input_objects()
+_FAKE_STATE = Path('.task/fake-cli')
+_RELEASE = Path('.task/release')
+#: No test but those about the lease may depend on how fast this host is.
+_LONG_LEASE_SECS = 3600.0
+_WAIT_SECS = 300.0
+
+
+class _Connection(Controller):
+    """The controller's end of one worker process."""
+
+    def __init__(self, *args: Any, process: subprocess.Popen[bytes], stderr: Path) -> None:
+        super().__init__(*args)
+        self.process = process
+        self._stderr = stderr
+
+    @property
+    def stderr(self) -> str:
+        return self._stderr.read_text()
+
+    async def exit_status(self) -> int:
+        return await asyncio.to_thread(self.process.wait, _WAIT_SECS)
+
+
+class _Machine:
+    """A worker's machine, reached by one worker process after another."""
+
+    def __init__(self, root: Path) -> None:
+        self.root = root / 'worker'
+        self.checkouts = Checkouts.seed(root)
+        self.home = root / 'home'
+        self.home.mkdir()
+        self._claude = root / 'bin' / 'claude'
+        self._logs = root
+        self._factory_sha = worker_identity().factory_sha
+        self._processes: list[subprocess.Popen[bytes]] = []
+        self.install_cli()
+
+    def install_cli(self, **behaviour: Any) -> None:
+        _fake_review_cli.install(self._claude, FakeReview(state=_FAKE_STATE, **behaviour))
+
+    def spec(self, **overrides: Any) -> AgentAttemptSpec:
+        return self.checkouts.spec(**{'factory_sha': self._factory_sha, 'inputs': _MANIFEST, **overrides})
+
+    def attempt(self, spec: AgentAttemptSpec) -> StoredAttempt:
+        attempt = WorkerStore(self.root).find(RequestRef.of(spec))
+        assert attempt is not None
+        return attempt
+
+    def lane(self, spec: AgentAttemptSpec) -> Path:
+        return self.attempt(spec).workspace_dir / spec.identity.task_id
+
+    def cli_runs(self, spec: AgentAttemptSpec) -> list[dict[str, Any]]:
+        return _fake_review_cli.cli_runs(self.lane(spec) / _FAKE_STATE)
+
+    def release(self, spec: AgentAttemptSpec) -> None:
+        (self.lane(spec) / _RELEASE).touch()
+
+    async def running_cli(self, spec: AgentAttemptSpec) -> dict[str, Any]:
+        """The one run of the CLI, once it has set itself up."""
+        [run] = await _eventually(lambda: self.cli_runs(spec))
+        return run
+
+    @contextlib.asynccontextmanager
+    async def connection(
+        self, spec: AgentAttemptSpec, *, heartbeat_secs: float = 0.2, lease_secs: float = _LONG_LEASE_SECS,
+    ) -> AsyncIterator[_Connection]:
+        to_worker, from_worker = os.pipe(), os.pipe()
+        log = self._logs / f'worker-{len(self._processes)}.stderr'
+        with log.open('wb') as stderr:
+            process = subprocess.Popen(
+                [sys.executable, '-m', 'orchestrator.agent_worker', '--root', str(self.root),
+                 '--repository', str(self.checkouts.worker), '--heartbeat-secs', str(heartbeat_secs),
+                 '--lease-secs', str(lease_secs)],
+                stdin=to_worker[0], stdout=from_worker[1], stderr=stderr,
+                env={**os.environ, 'HOME': str(self.home), 'CLAUDE_BINARY': str(self._claude)},
+            )
+        self._processes.append(process)
+        os.close(to_worker[0])
+        os.close(from_worker[1])
+        stream = await open_pipes(
+            from_worker[0], to_worker[1], side=Side.CONTROLLER, policy=TransportPolicy(lease_secs=_LONG_LEASE_SECS))
+        try:
+            yield _Connection(stream, spec, process=process, stderr=log)
+        finally:
+            await stream.close()
+
+    @contextlib.asynccontextmanager
+    async def started(self, spec: AgentAttemptSpec, **timing: Any) -> AsyncIterator[_Connection]:
+        """A connection whose attempt has started and whose CLI has set itself up."""
+        async with self.connection(spec, **timing) as controller:
+            await controller.prepare(_MANIFEST, _OBJECTS)
+            await controller.until(Ready)
+            await controller.start(_CREDENTIAL)
+            await controller.until(Started)
+            await self.running_cli(spec)
+            yield controller
+
+    def stop_everything(self) -> None:
+        for process in self._processes:
+            if process.poll() is None:
+                process.kill()
+                process.wait()
+        for log in self.root.rglob('runs.jsonl'):
+            for run in _fake_review_cli.cli_runs(log.parent):
+                for pid in filter(None, (run['pid'], run['descendant'])):
+                    if pid_running(pid):
+                        os.kill(pid, signal.SIGKILL)
+
+
+async def _eventually(look: Callable[[], Any]) -> Any:
+    """What *look* returns once it is truthy."""
+    async with asyncio.timeout(_WAIT_SECS):
+        while not (seen := look()):
+            await asyncio.sleep(0.05)
+        return seen
+
+
+@pytest.fixture
+def machine(tmp_path: Path) -> Iterator[_Machine]:
+    machine = _Machine(tmp_path)
+    yield machine
+    machine.stop_everything()
+
+
+def _files_of(root: Path) -> dict[str, bytes]:
+    return {
+        str(path.relative_to(root)): path.read_bytes()
+        for path in root.rglob('*') if path.is_file() and not path.is_symlink()
+    }
+
+
+class TestAReviewFromStartToCollection:
+    async def test_the_controller_gets_the_verdict_the_transcript_and_the_proof(self, machine: _Machine) -> None:
+        machine.install_cli(waits_for=_RELEASE, leaks_markup=True)
+        spec = machine.spec()
+        before = _files_of(machine.checkouts.controller)
+
+        async with machine.started(spec) as controller:
+            progress = await controller.until(Progress)
+            machine.release(spec)
+            sealed = await controller.until(Seal)
+            manifest, files = await controller.collect()
+        assert await controller.exit_status() == 0, controller.stderr
+
+        kinds = [kind for kind in controller.kinds() if kind not in ('progress', 'chunk')]
+        assert kinds == ['ready', 'started', 'seal', 'seal']
+        assert progress.transcript_turns == 1 and progress.transcript_at is not None
+        assert manifest == sealed.manifest
+        outcome = manifest.outcome
+        assert isinstance(outcome, Completed)
+        assert (outcome.result.success, outcome.result.cost_usd) == (True, 0.25)
+        assert outcome.result.session_id == spec.launch.session_id
+        resources = outcome.result.cgroup_resources
+        assert resources is not None
+        assert resources.cgroup_capture is not CgroupCapture.UNAVAILABLE or resources.cgroup_capture_reason
+        assert manifest.head_sha == machine.checkouts.tip
+        assert manifest.exit_proof.evidence is ExitEvidence.DESCENDANTS_GONE
+        assert manifest.exit_proof.boot_id == worker_identity().boot_id
+        assert (set(manifest.covered), manifest.omissions) == (set(OutputKind), ())
+        envelope = json.loads(files[f'verdict/{_ROLE}.json'])
+        assert (envelope['role'], envelope['verdict']['verdict']) == (_ROLE, 'PASS')
+        assert envelope['verdict']['summary'] == _fake_review_cli.SUMMARY
+        assert b'"assistant"' in files[f'transcript/{spec.launch.session_id}.jsonl']
+        [leaked] = [json.loads(data) for path, data in files.items() if path.startswith('markup_outbox/')]
+        assert leaked['subject_task_id'] == '42'
+        assert _files_of(machine.checkouts.controller) == before
+
+    async def test_the_credential_reaches_the_cli_and_nothing_that_is_kept(self, machine: _Machine) -> None:
+        machine.install_cli(
+            waits_for=_RELEASE, prints_credential=True,
+            expected_credential_sha256=hashlib.sha256(_CREDENTIAL.encode()).hexdigest())
+        spec = machine.spec()
+
+        async with machine.started(spec) as controller:
+            command_line = Path(f'/proc/{controller.process.pid}/cmdline').read_bytes()
+            [run] = machine.cli_runs(spec)
+            machine.release(spec)
+            sealed = await controller.until(Seal)
+        assert await controller.exit_status() == 0, controller.stderr
+
+        assert run['credential_matches'] is True
+        assert _CREDENTIAL not in json.dumps(run)
+        assert _CREDENTIAL.encode() not in command_line
+        assert _CREDENTIAL not in controller.stderr
+        assert isinstance(sealed.manifest.outcome, Completed)
+        assert 'redacted:CLAUDE_CODE_OAUTH_TOKEN' in sealed.manifest.outcome.result.output
+        assert _CREDENTIAL not in sealed.manifest.model_dump_json()
+        for root in (machine.root, machine.checkouts.worker, machine.home):
+            assert not [name for name, data in _files_of(root).items() if _CREDENTIAL.encode() in data]
+
+    async def test_a_launch_that_fails_before_the_cli_is_never_launched(self, machine: _Machine) -> None:
+        spec = machine.spec(prompt='  ')
+
+        async with machine.connection(spec) as controller:
+            await controller.prepare(_MANIFEST, _OBJECTS)
+            await controller.until(Ready)
+            await controller.start(_CREDENTIAL)
+            sealed = await controller.until(Seal)
+        assert await controller.exit_status() == 0, controller.stderr
+
+        assert isinstance(sealed.manifest.outcome, NotLaunched)
+        assert 'prompt' in sealed.manifest.outcome.reason
+        assert sealed.manifest.exit_proof.evidence is ExitEvidence.NEVER_STARTED
+        assert machine.cli_runs(spec) == []
+        assert machine.attempt(spec).record().phase is Phase.SEALED
+        assert git(machine.checkouts.worker, 'rev-parse', 'HEAD') == machine.checkouts.tip
