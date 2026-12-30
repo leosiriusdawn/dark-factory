@@ -264,6 +264,31 @@ class TestACancelBeforeTheStart:
         assert seal.manifest.outcome == NotLaunched(reason='the operator revoked the grant')
         assert status.phase is Phase.SEALED
 
+    @pytest.mark.defect('review:15639:f47ca79578d8')
+    @pytest.mark.parametrize('held', [Phase.PREPARING, Phase.READY])
+    async def test_one_that_is_all_a_new_connection_says_is_answered_with_the_seal(
+        self, worker: _Worker, held: Phase,
+    ) -> None:
+        spec = worker.host.checkouts.spec(inputs=_MANIFEST)
+        async with worker.connection(spec) as controller:
+            if held is Phase.READY:
+                await controller.prepare(_MANIFEST, _OBJECTS)
+                await controller.until(Ready)
+            else:
+                await controller.send(Prepare, spec=spec)
+                await controller.ask()
+        assert worker.held(spec) is held
+
+        async with worker.connection(spec) as controller:
+            await controller.send(Cancel, reason='the link was lost')
+            seal = await controller.until(Seal)
+            heard = controller.kinds()
+            collected = await controller.collect()
+
+        assert seal.manifest.outcome == NotLaunched(reason='the link was lost')
+        assert heard == ['status', 'seal']
+        assert collected == (seal.manifest, {})
+
     async def test_one_that_comes_while_the_checkout_is_made_counts(self, worker: _Worker) -> None:
         spec = worker.host.checkouts.spec(inputs=_MANIFEST)
         async with worker.connection(spec) as controller:
