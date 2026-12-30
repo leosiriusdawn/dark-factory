@@ -238,6 +238,16 @@ def _third_party_after_import(target: str) -> list[str]:
     return run_python_child(_CHILD_SRC, target)
 
 
+@pytest.mark.parametrize(('leaves', 'vouched_for'), [
+    pytest.param(['locking', 'psi'], ['locking', 'psi'], id='all-pure'),
+    pytest.param(['locking', 'config_models', 'psi'], ['locking'], id='stops-at-a-leak'),
+    pytest.param(['locking', 'no_such_leaf', 'psi'], ['locking'], id='stops-at-a-failed-import'),
+])
+def test_one_interpreter_vouches_for_the_leaves_before_the_first_impure_one(leaves, vouched_for):
+    """``config_models`` imports pydantic, which stays loaded, so nothing after it is vouched for."""
+    assert leading_pure_leaves(leaves) == vouched_for
+
+
 @pytest.mark.parametrize('leaf', PURE_STDLIB_LEAVES)
 def test_leaf_imports_without_third_party(leaf):
     """`import shared.<leaf>` must load zero third-party packages."""
