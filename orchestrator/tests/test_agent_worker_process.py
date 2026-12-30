@@ -26,6 +26,7 @@ import pytest
 from _agent_worker_peer import Checkouts, Controller, input_objects
 from _fake_review_cli import FakeReview
 from _landlock_required import LANDLOCK_SKIP_REASON, skip_without_landlock
+from _poll_responsive import poll_responsive
 from _scene_git import git
 from df_pytest_child_env import workspace_child_env
 from shared.cgroup_placement import CgroupCapture
@@ -133,7 +134,7 @@ class _Machine:
 
     async def running_cli(self, spec: AgentAttemptSpec) -> dict[str, Any]:
         """The one run of the CLI, once it has set itself up."""
-        [run] = await _eventually(lambda: self.cli_runs(spec))
+        [run] = await poll_responsive(lambda: self.cli_runs(spec), label='the CLI to log its run')
         return run
 
     @contextlib.asynccontextmanager
@@ -202,6 +203,7 @@ class _Machine:
                         os.kill(pid, signal.SIGKILL)
 
 
+@pytest.mark.timing(reason="a worker's lease runs out in real time, so its controller renews it in real time")
 @contextlib.asynccontextmanager
 async def _alive(controller: Controller) -> AsyncIterator[None]:
     """Keep the worker's lease on *controller* renewed for as long as this lasts."""
@@ -216,14 +218,6 @@ async def _alive(controller: Controller) -> AsyncIterator[None]:
     finally:
         beating.cancel()
         await asyncio.gather(beating, return_exceptions=True)
-
-
-async def _eventually(look: Callable[[], Any]) -> Any:
-    """What *look* returns once it is truthy."""
-    async with asyncio.timeout(_WAIT_SECS):
-        while not (seen := look()):
-            await asyncio.sleep(0.05)
-        return seen
 
 
 @pytest.fixture

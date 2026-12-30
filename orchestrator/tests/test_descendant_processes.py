@@ -18,8 +18,12 @@ from typing import Any
 import pytest
 from df_pytest_child_env import workspace_child_env
 from shared.proc_group import pid_running
+from shared.testing_own_time import run_on_own_time
 
 pytestmark = pytest.mark.medium
+
+#: Longer than a script here can take to stop what it started, so a survivor is named by the script's own answer.
+_SCRIPT_OWN_TIME_BUDGET_SECS = 120.0
 
 _PRELUDE = '''
 import json, os, signal, subprocess, sys, time
@@ -28,7 +32,6 @@ from orchestrator.descendant_processes import adopt_orphans, live_descendants, s
 SLEEP = 'import time; time.sleep(600)'
 
 def python(code, **options):
-    # stderr too: a survivor holding the pytest process's pipe open would keep it waiting.
     quiet = dict(stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     return subprocess.Popen([sys.executable, '-c', code], **{**quiet, **options})
 
@@ -58,9 +61,8 @@ def run() -> Iterator[Any]:
     strays: list[int] = []
 
     def run(script: str) -> dict[str, Any]:
-        done = subprocess.run(
-            [sys.executable, '-c', _PRELUDE + script], env=workspace_child_env(), capture_output=True, text=True,
-            timeout=300, check=False)
+        done = run_on_own_time(
+            [sys.executable, '-c', _PRELUDE + script], budget=_SCRIPT_OWN_TIME_BUDGET_SECS, env=workspace_child_env())
         assert done.returncode == 0, done.stderr
         answer = json.loads(done.stdout.splitlines()[-1])
         strays.extend(answer.get('strays', []))
