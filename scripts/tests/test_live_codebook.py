@@ -15,11 +15,15 @@ from typing import Any
 
 import pytest
 from codebook_merge_report import clean_merge_report, merge_one, merge_report
+from fixture_consumers import module_consumers_of
 from legibility import codebook as mod
 from legibility import coder, disposition, verdict
 from legibility_task_store_fake import FakeTaskStore
+from shared.testing_xdist_groups import single_xdist_group
 
-pytestmark = [pytest.mark.whole_tree_guard]
+# One loadgroup worker builds the `_loaded_live_codebook` module fixture once.
+_LIVE_CODEBOOK_GROUP_NAME = "live_codebook"
+pytestmark = [pytest.mark.xdist_group(_LIVE_CODEBOOK_GROUP_NAME), pytest.mark.whole_tree_guard]
 
 # scripts/tests/test_live_codebook.py -> scripts/tests/ -> scripts/ -> repo root
 _REPO_ROOT = Path(__file__).resolve().parent.parent.parent
@@ -819,3 +823,11 @@ def test_live_codebook_records_task_5687_as_a_correction_and_never_projects_it_f
     after = _live_entry(projected, _T5687_ENTRY_ID)
     assert (after["status"], after.get("fixed_at_sha")) == ("open", None)
     assert _T5687_ENTRY_ID not in {change.entry_id for change in changes}
+
+
+def test_every_loaded_live_codebook_consumer_shares_one_xdist_worker(request):
+    consumers = module_consumers_of(request, "_loaded_live_codebook")
+    if not consumers:
+        pytest.skip("no _loaded_live_codebook consumer is selected in this session")
+
+    assert single_xdist_group(consumers) == _LIVE_CODEBOOK_GROUP_NAME

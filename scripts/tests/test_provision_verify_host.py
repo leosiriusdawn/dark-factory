@@ -95,8 +95,9 @@ def test_the_scripts_steps_are_the_checkers_requirements(scene: Scene) -> None:
 def test_a_dry_run_names_each_step_and_touches_nothing(scene: Scene) -> None:
     proc = scene.run('box', '--roster', str(scene.roster), '--dry-run')
     assert proc.returncode == 0, proc.stderr
-    step_lines = [line for line in proc.stdout.splitlines() if line.split(':')[0] in _table_ids()]
-    assert [line.split(':')[0] for line in step_lines] == _table_ids()
+    table_ids = _table_ids()
+    step_lines = [line for line in proc.stdout.splitlines() if line.split(':')[0] in table_ids]
+    assert [line.split(':')[0] for line in step_lines] == table_ids
     assert 'box-alias' in proc.stdout
     assert f'{scene.remote}/df' in proc.stdout
     assert f'checkout {scene.remote}/p on main ' in proc.stdout

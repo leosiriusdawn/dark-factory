@@ -20,12 +20,21 @@ from pathlib import Path
 import pytest
 from audit_delivered_checks import evaluate_row, load_manifest_checks, structural_findings
 from committed_git_repo import committed_repo
+from fixture_consumers import module_consumers_of
 from git_checkout_root import checkout_root_or_skip
 from shared.capability_manifest import load_capability_manifest
 from shared.delivered_check_polarity import CheckOutcome, evaluate_path_at_tree
 from shared.testing_ceiling_anchors import WHOLE_TREE_SCAN_TEST_TIMEOUT
+from shared.testing_xdist_groups import single_xdist_group
 
-pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT), pytest.mark.medium]
+# One loadgroup worker builds the `sidecar_rows` module fixture once.
+_SIDECAR_ROWS_GROUP_NAME = "repaired_delivered_check_sidecar_rows"
+pytestmark = [
+    pytest.mark.xdist_group(_SIDECAR_ROWS_GROUP_NAME),
+    pytest.mark.whole_tree_guard,
+    pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT),
+    pytest.mark.medium,
+]
 
 # Task 9538: task 8461's path gate, pinned below and behind the fixture-tree tests.
 _QUALITY_BOUNDARY = (
@@ -636,3 +645,11 @@ def test_probe_module_gate_follows_the_surviving_probe_entry_point(
         f"verify_failure_is_preexisting_on_main in verify_main_probe.py, not the "
         f"retired main-tip sweep and not an unmoved probe."
     )
+
+
+def test_every_sidecar_rows_consumer_shares_one_xdist_worker(request):
+    consumers = module_consumers_of(request, "sidecar_rows")
+    if not consumers:
+        pytest.skip("no sidecar_rows consumer is selected in this session")
+
+    assert single_xdist_group(consumers) == _SIDECAR_ROWS_GROUP_NAME
