@@ -21,8 +21,9 @@ from cli_subprocess_timeout import cli_timeout_from_env
 from fake_verify_host_ssh import write_fake_ssh
 from orchestrator.agent_host_ssh import agent_ssh_options
 from orchestrator.agent_hosts import load_agent_hosts
+from shared.testing_ceiling_anchors import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
-pytestmark = pytest.mark.medium
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT), pytest.mark.medium]
 
 DEPLOY = Path(__file__).resolve().parents[1] / 'deploy'
 PROVISION = DEPLOY / 'provision_agent_host.sh'

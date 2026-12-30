@@ -134,8 +134,15 @@ def test_a_host_serving_two_projects_gives_each_its_own_grant(operator: _Operato
     assert (target.grant.slots, target.grant.enabled) == (2, True)
     assert target.grant.required_tools == ('git', 'uv')
     assert hosts.target('box', 'reify').grant.slots == 1
+
+
+@pytest.mark.parametrize('field_name', ['name', 'project_id', 'host', 'grant'])
+def test_a_target_is_frozen(operator: _Operator, field_name: str):
+    operator.write(box=_host())
+    target = operator.load().target('box', 'dark_factory')
+
     with pytest.raises(AttributeError):
-        target.name = 'other'  # type: ignore[misc]
+        setattr(target, field_name, None)
 
 
 def test_an_omitted_permission_is_withheld(operator: _Operator):

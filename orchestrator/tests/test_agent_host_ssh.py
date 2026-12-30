@@ -7,9 +7,9 @@ configuration it would use and contacts nothing.
 from __future__ import annotations
 
 import shlex
-import subprocess
 
 import pytest
+from shared.testing_own_time import run_on_own_time
 
 from orchestrator.agent_host_ssh import agent_host_link
 from orchestrator.agent_hosts import AgentHost
@@ -18,6 +18,14 @@ from orchestrator.gate_deployment import SSH_BASE_OPTS, SshLink, git_ssh_config
 pytestmark = pytest.mark.medium
 
 _HOST_KEY = 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIBoxBoxBoxBoxBoxBoxBoxBoxBoxBoxBoxBoxBoxBox'
+
+_CHILD_OWN_TIME_BUDGET_SECS = 60.0
+
+
+def _printed_by(argv: list[str]) -> str:
+    child = run_on_own_time(argv, budget=_CHILD_OWN_TIME_BUDGET_SECS)
+    assert child.returncode == 0, child.stderr
+    return child.stdout
 
 
 async def _unused_run(argv: list[str], *, cwd: object = None) -> tuple[int, str, str]:
@@ -38,10 +46,7 @@ def link() -> SshLink:
 @pytest.fixture
 def effective(link: SshLink) -> dict[str, str]:
     """What the ssh client makes of the link's options."""
-    printed = subprocess.run(
-        ['ssh', '-G', '-F', '/dev/null', *link.options, link.ssh_host],
-        capture_output=True, text=True, check=True, timeout=60,
-    ).stdout
+    printed = _printed_by(['ssh', '-G', '-F', '/dev/null', *link.options, link.ssh_host])
     return dict(line.split(' ', 1) for line in printed.splitlines() if ' ' in line)
 
 
@@ -54,10 +59,7 @@ def test_only_the_rosters_key_identifies_the_host(effective: dict[str, str]):
     assert effective['globalknownhostsfile'] == '/dev/null'
     assert effective['updatehostkeys'] in ('no', 'false')
 
-    known_hosts = subprocess.run(
-        shlex.split(effective['knownhostscommand']), capture_output=True, text=True, check=True, timeout=60,
-    ).stdout
-    assert known_hosts == f'{alias} {_HOST_KEY}\n'
+    assert _printed_by(shlex.split(effective['knownhostscommand'])) == f'{alias} {_HOST_KEY}\n'
 
 
 @pytest.mark.security_invariant

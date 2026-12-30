@@ -259,7 +259,7 @@ async def test_the_event_loop_runs_on_while_the_workstations_cli_is_slow(scene: 
     checking = asyncio.create_task(scene.check())
     while not asked.exists():
         assert not checking.done(), 'the check never asked the CLI'
-        await asyncio.sleep(0.01)
+        await asyncio.sleep(0)
 
     for _ in range(20):
         await asyncio.sleep(0)

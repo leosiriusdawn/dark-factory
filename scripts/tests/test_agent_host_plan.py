@@ -13,8 +13,9 @@ from orchestrator.agent_host_readiness import Requirement
 from orchestrator.agent_host_ssh import agent_ssh_options
 from orchestrator.agent_hosts import load_agent_hosts
 from orchestrator.gate_deployment import REMOTE_TOOL_PATH_PRELUDE
+from shared.testing_ceiling_anchors import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
-pytestmark = pytest.mark.medium
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT), pytest.mark.medium]
 
 PLAN = Path(__file__).resolve().parents[1] / 'deploy' / 'agent_host_plan.py'
 CLI_TIMEOUT = cli_timeout_from_env('AGENT_HOST_PLAN_TEST_TIMEOUT')

@@ -13,7 +13,7 @@ import pytest
 from cli_subprocess_timeout import cli_timeout_from_env
 from fake_verify_host_ssh import write_fake_ssh
 
-pytestmark = pytest.mark.medium
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]
 
 LIBRARY = Path(__file__).resolve().parents[1] / 'deploy' / 'remote_steps.sh'
 CLI_TIMEOUT = cli_timeout_from_env('REMOTE_STEPS_TEST_TIMEOUT')

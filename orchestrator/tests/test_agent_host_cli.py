@@ -3,15 +3,13 @@
 from __future__ import annotations
 
 import json
-import subprocess
-import sys
 from pathlib import Path
 
 import pytest
 import yaml
 from _agent_host_scene import HOST_NAME, PROJECT_ID, AgentHostScene, build_agent_host_scene
+from _import_probe import orchestrator_modules_loaded_by
 from click.testing import CliRunner, Result
-from df_pytest_child_env import workspace_child_env
 
 from orchestrator.agent_host_readiness import Requirement
 from orchestrator.cli import main
@@ -148,9 +146,7 @@ def test_the_group_lists_check():
     assert 'check' in result.stdout
 
 
-def test_the_cli_does_not_load_the_bootstrap_until_it_is_asked():
-    loaded = subprocess.run(
-        [sys.executable, '-c', 'import sys, orchestrator.cli; print("orchestrator.agent_bootstrap" in sys.modules)'],
-        env=workspace_child_env(), capture_output=True, text=True, check=True, timeout=120,
-    ).stdout
-    assert loaded.strip() == 'False'
+def test_the_cli_does_not_load_the_bootstrap_until_it_is_asked(tmp_path: Path):
+    loaded = orchestrator_modules_loaded_by('orchestrator.cli', tmp_path)
+    assert 'orchestrator.cli' in loaded
+    assert 'orchestrator.agent_bootstrap' not in loaded
