@@ -200,11 +200,11 @@ def git_repo(tmp_path: Path) -> Path:
 
 
 @pytest.fixture
-def real_git_ops(git_repo: Path, git_runner: ScriptedGitRunner) -> GitOps:
+def real_git_ops(git_repo: Path) -> GitOps:
     """A real-git-backed GitOps for tests exercising reset_persistent_merge_worktree
     end to end (unlike the pure-FS ``_git_ops`` helper above, which never shells
     out to git)."""
-    return GitOps(_git_config(), git_repo, runner=git_runner)
+    return GitOps(_git_config(), git_repo)
 
 
 @pytest.mark.asyncio
@@ -219,30 +219,31 @@ class TestResetPersistentMergeWorktreeLeaseGuard:
     """
 
     async def test_foreign_live_holder_refuses_reset(
-        self, real_git_ops: GitOps, monkeypatch: pytest.MonkeyPatch, git_runner: ScriptedGitRunner,
+        self, git_repo: Path, monkeypatch: pytest.MonkeyPatch, git_runner: ScriptedGitRunner,
     ):
         from orchestrator.git_ops import MergeVerifyLeaseHeld
 
-        merge_commit_a = await _get_merge_commit(real_git_ops, 'lease-a1', 'a1.py')
-        await real_git_ops.reset_persistent_merge_worktree(merge_commit_a)
-        merge_commit_b = await _get_merge_commit(real_git_ops, 'lease-a2', 'a2.py')
+        git_ops = GitOps(_git_config(), git_repo, runner=git_runner)
+        merge_commit_a = await _get_merge_commit(git_ops, 'lease-a1', 'a1.py')
+        await git_ops.reset_persistent_merge_worktree(merge_commit_a)
+        merge_commit_b = await _get_merge_commit(git_ops, 'lease-a2', 'a2.py')
 
         # A genuinely LIVE pgid (our own test process's real pgid) recorded as
         # the holder, so the lease reads as held by a live process. To make
         # it read as FOREIGN (not self), make GitOps see a different "self"
         # pgid at compare time.
         foreign_holder = os.getpgrp()
-        write_lock_holder_pgid(real_git_ops.worktree_base, foreign_holder)
+        write_lock_holder_pgid(git_ops.worktree_base, foreign_holder)
         monkeypatch.setattr(os, 'getpgrp', lambda: foreign_holder + 1)
 
         git_runner.calls.clear()
         with pytest.raises(MergeVerifyLeaseHeld):
-            await real_git_ops.reset_persistent_merge_worktree(merge_commit_b)
+            await git_ops.reset_persistent_merge_worktree(merge_commit_b)
         assert git_runner.calls == []
 
         # Worktree must be untouched: HEAD still at merge_commit_a.
         _, head_sha, _ = await _run(
-            ['git', 'rev-parse', 'HEAD'], cwd=real_git_ops.persistent_merge_worktree_path,
+            ['git', 'rev-parse', 'HEAD'], cwd=git_ops.persistent_merge_worktree_path,
         )
         assert head_sha.strip() == merge_commit_a.strip(), (
             'a foreign live lease holder must block the reset entirely'
