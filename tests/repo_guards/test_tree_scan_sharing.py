@@ -620,7 +620,7 @@ class TestSilentFallthroughGateUsesTheSharedTree:
         for record in producing:
             rel = str(record.path.relative_to(violating_repo))
             assert sfs.find_violations(record.source, rel) == (
-                sfs.find_violations_in_tree(record.tree, rel, record.source)
+                sfs.find_violations_in_tree(_parsed_tree(record), rel, record.source)
             ), f'a real re-parse of {rel} yields different violations'
 
 
