@@ -9,7 +9,8 @@ handlers from ``create_mcp_server``, ``MemoryService``, the write journal and
 replay, the rollout controller with its evidence, control and audit stores, the
 live writer, related notes, ``link_heal.db`` written through its ledger, the
 evaluation inputs of ``StoreInputs``, the gates at the shipped ``GATE_POLICY``,
-and the operator and audit commands through their public ``main``.
+and the operator and audit commands through their public ``main``. The
+report rows alone replace ``StoreInputs`` with :class:`CohortInputs`.
 
 Substituted: Mem0 at the backend seam, the judge's provider client, the
 candidate and reader transports, the clock, and the renderer's process start:
@@ -50,7 +51,7 @@ from _fm_helpers import load_script_module
 from _fm_polling import poll_until
 from _sdk_client_stubs import sdk_client_double
 from _triage_audit_fixtures import LinkHealBuilder, SweptLink, fill, question_of
-from _triage_gate_fixtures import CohortSpec
+from _triage_gate_fixtures import CohortSpec, build_ops, with_live_evidence
 from _triage_observer_fixtures import (
     PROJECT,
     REPLAY_WINDOW,
@@ -74,6 +75,7 @@ from fused_memory.maintenance.triage_cohort import (
     CohortOp,
     Component,
     FailOpenCounts,
+    OperationalHealth,
     RolloutInputs,
 )
 from fused_memory.maintenance.triage_readers import ReaderId, ReaderReply, ReaderRoute
@@ -208,6 +210,38 @@ class InjectedInputs:
             return real.liveness
         readers = {Component.READERS}
         return real.liveness | readers if self.measurements.baseline_readers_live else real.liveness - readers
+
+
+@dataclass(frozen=True)
+class CohortInputs:
+    """An :class:`InputsSource` answering synthetic *ops* as the live epoch's own, with every component live.
+
+    For the PRD's report and ledger rows, which are stated as counts. It fills
+    only the health ``StoreInputs`` measures; the rest is
+    :class:`InjectedInputs`' to set, as over any other source. The sequence
+    test proves that ``StoreInputs`` builds such counts from real writes.
+    """
+
+    ops: tuple[CohortOp, ...]
+
+    @classmethod
+    def of(cls, spec: CohortSpec, *, start: datetime) -> CohortInputs:
+        """*spec* laid out over the fourteen days from *start*, its duplicates and deliveries unmeasured."""
+        ops = with_live_evidence(build_ops(spec, start=start))
+        return cls(tuple(replace(op, duplicate=None, near_duplicate=None, delivered=None) for op in ops))
+
+    async def collect(self, epoch: EpochState, now: datetime) -> RolloutInputs:
+        linked = sum(1 for op in self.ops if op.linked)
+        return RolloutInputs(
+            epoch_id=epoch.epoch_id, phase=epoch.phase, phase_started_at=epoch.phase_started_at, now=now,
+            ops=self.ops,
+            health=OperationalHealth(
+                eligible_pairs=linked, executed_pairs=linked,
+                journal_writes=len(self.ops), reconciled_writes=len(self.ops),
+                overdue_repair=0, sweep_overdue=False,
+            ),
+            liveness=frozenset(Component),
+        )
 
 
 # ---------------------------------------------------------------------------

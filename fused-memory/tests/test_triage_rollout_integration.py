@@ -16,7 +16,13 @@ from fractions import Fraction
 from typing import Any
 
 import pytest
-from _triage_gate_fixtures import AVOIDANCE, DECEMBER_GUARDED, NOVEMBER_GUARDED, SYNTHETIC, CohortSpec
+from _triage_gate_fixtures import (
+    AVOIDANCE,
+    DECEMBER_GUARDED,
+    NOVEMBER_GUARDED,
+    SYNTHETIC,
+    CohortSpec,
+)
 from triage_rollout_harness import (
     HEALTHY,
     NOTE_TEXT_MARK,
@@ -456,7 +462,6 @@ async def decide_shadow(world: World, spec: CohortSpec, *, days: float = DECISIO
     """The evaluation at *days* of a shadow epoch whose cohort is *spec*, through the controller; the beat it left."""
     world.inputs.inner = CohortInputs.of(spec, start=world.armed_at)
     world.at(days=days)
-    await world.watch()
     decision = await world.evaluate()
     assert decision is not None
     return dict(decision)
@@ -472,6 +477,8 @@ async def test_a_beneficial_cohort_promotes_on_its_unrounded_counts(
 ) -> None:
     evidences(Boundary.LEDGER_REPORT, Polarity.POSITIVE)
     async with rollout_world(tmp_path, build_memory_service, phase=Phase.SHADOW) as world:
+        world.at(days=DECISION_DAY)
+        await world.watch()
         decision = await decide_shadow(world, spec)
         assert decision['action'] == 'promoted', decision
         assert (await world.status())['epoch']['phase'] == 'canary'
@@ -539,14 +546,14 @@ def on_one_parent(op: CohortOp) -> CohortOp:
 
 
 def first_change_corrects_its_parent(op: CohortOp) -> CohortOp:
-    return replace(op, flags=frozenset({OpFlag.SEPARATED_CORRECTION})) if op.op_id.endswith('-00000') else op
+    return replace(op, flags=frozenset({OpFlag.CORRECTS})) if op.op_id.endswith('-00000') else op
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(('edit', 'finding'), [
     pytest.param(on_one_parent, 'lower_bound_not_positive.d_lower', id='benefit-from-one-parent-alone'),
     pytest.param(
-        first_change_corrects_its_parent, 'safety_failure.separated_correction', id='a-correction-was-separated',
+        first_change_corrects_its_parent, 'safety_failure.corrects', id='a-correction-was-separated',
     ),
 ])
 async def test_one_harmful_or_dependent_change_stops_the_shadow(
@@ -557,7 +564,6 @@ async def test_one_harmful_or_dependent_change_stops_the_shadow(
         cohort = CohortInputs.of(AVOIDANCE, start=world.armed_at)
         world.inputs.inner = CohortInputs(tuple(edit(op) for op in cohort.ops))
         world.at(days=DECISION_DAY)
-        await world.watch()
         await world.evaluate()
         await assert_safely_stopped(world, finding)
 
@@ -574,11 +580,8 @@ async def test_a_missing_reader_is_awaited_for_its_grace_and_then_stops(
         ))
         for days in (DECISION_DAY, DECISION_DAY + 2.8):
             world.at(days=days)
-            await world.watch()
             waiting = await world.evaluate()
-            assert waiting is not None and waiting['outcome'] == 'wait', waiting
-            assert waiting['reasons'] == ['awaiting_evidence', 'missing_reader']
+            assert waiting is not None and (waiting['outcome'], waiting['reasons']) == ('wait', ['awaiting_evidence'])
         world.at(days=DECISION_DAY + 3.9)
-        await world.watch()
         await world.evaluate()
         await assert_safely_stopped(world, 'evidence_expired', 'missing_reader.astra')
