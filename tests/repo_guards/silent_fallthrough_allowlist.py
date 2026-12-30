@@ -60,38 +60,7 @@ from __future__ import annotations
 # ---------------------------------------------------------------------------
 # Format: (relpath, qualname, content_hash, reason)
 
-ALLOWLIST_ENTRIES: list[tuple[str, str, str, str]] = [
-    # --- Signature (a): discarded get_statuses error slot ---
-    # These three sites in Harness.run use get_statuses() for advisory
-    # reporting/counting only; the next or surrounding call binds err properly.
-    # Fixing them is PRD-out-of-scope (48-site migration is complete).
-    (
-        "orchestrator/src/orchestrator/harness.py",
-        "Harness.run",
-        "fd62af5dda0b",
-        "pre-existing best-effort get_statuses: PRD-tag pre-scan only; "
-        "next get_statuses at :990 binds err; out of 48-site scope",
-    ),
-    (
-        "orchestrator/src/orchestrator/harness.py",
-        "Harness.run",
-        "03a74c7dc80d",
-        "pre-existing best-effort get_statuses: advisory report.total_tasks "
-        "counter only; non-fatal on error; out of 48-site scope",
-    ),
-    (
-        "orchestrator/src/orchestrator/harness.py",
-        "Harness.run",
-        "03a74c7dc80d",
-        "pre-existing best-effort get_statuses: advisory cycle-reset "
-        "total_tasks counter; non-fatal on error; out of 48-site scope",
-    ),
-
-    # --- Signature (b): silent broad-except returning empty literal ---
-    # Each is a pre-existing benign handler outside the 48-site remediation
-    # scope.  Fixing them requires editing files in multiple packages — a
-    # cross-package scope violation for this task (scope: shared/tests/ only).
-]
+ALLOWLIST_ENTRIES: list[tuple[str, str, str, str]] = []
 
 # ---------------------------------------------------------------------------
 # Derived lookup list (used by the gate test for multiset matching)

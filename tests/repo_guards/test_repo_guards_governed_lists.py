@@ -12,7 +12,6 @@ import governed_list_agreement
 import loop_blocking_allowlist
 import pytest
 import shared_leaf_spellings_allowlist
-import silent_fallthrough_allowlist
 import test_design_invariants_consistency as design_invariants_consistency
 from occurrence_keys import occurrence_keys
 from shared.governed_exceptions import (
@@ -39,15 +38,6 @@ DESIGN_INVARIANT_PINNED_SITES_LIST = governed_exceptions(
     },
 )
 
-
-SILENT_FALLTHROUGH_ALLOWLIST = governed_exceptions(
-    'tests.repo_guards.silent_fallthrough_allowlist.ALLOWLIST_ENTRIES',
-    'A pre-existing site that swallows an error into an empty value or a discarded '
-    'error slot, tolerated by the silent-fallthrough gate until it is fixed.',
-    occurrence_keys(entry[:3] for entry in silent_fallthrough_allowlist.ALLOWLIST_ENTRIES),
-    default=Debt(TaskRef(7139)),
-    default_covers=3,
-)
 
 _UNARCHIVED_CONFIG_DIR_SITES = tuple(
     site
