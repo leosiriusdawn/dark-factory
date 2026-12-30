@@ -23,7 +23,7 @@ class TestObservationSet:
         observations = ObservationSet.of(OBSERVATIONS)
 
         assert observations == OBSERVATIONS and hash(observations) == hash(OBSERVATIONS)
-        assert {OBSERVATIONS: 'found'}[observations] == 'found'
+        assert len({OBSERVATIONS, observations}) == 1
         assert ObservationSet.of(observations) is observations
 
     def test_equal_sets_have_one_digest_and_sets_differing_in_one_answer_two(self) -> None:

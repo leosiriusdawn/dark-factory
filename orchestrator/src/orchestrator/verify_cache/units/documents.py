@@ -8,7 +8,8 @@ report (``df.verify-report/1``), the recordings a session may replay from
 key it does not know, or a value it cannot type, with a DocumentError naming the document and the
 field; loaded is that refusal, for a document whose type lives with its producer. The documents
 dark-factory writes (session, build answer, report, recordings, pass) also have a dumper, so writer
-and reader share one definition. What a recording is made of is parts.py's.
+and reader share one definition. What a recording is made of is parts.py's: a document of
+recordings holds one ``parts`` object, and its recordings name what they share there by number.
 """
 
 from __future__ import annotations
@@ -35,6 +36,8 @@ from orchestrator.verify_cache.units.fields import (
 )
 from orchestrator.verify_cache.units.parts import (
     Observation,
+    PartsReader,
+    PartsWriter,
     RecordedLaunch,
     RecordedOutput,
     TestUnitCommand,
@@ -240,17 +243,17 @@ class RecordedRun:
         require_aware('recording.ran_at', self.ran_at)
         distinct((output.placeholder for output in self.outputs), f'recording {self.test_unit!r} outputs')
 
-    def to_wire(self) -> dict[str, Any]:
+    def to_wire(self, parts: PartsWriter) -> dict[str, Any]:
         return {
             'test_unit': self.test_unit, 'class': self.unit_class.value, 'code': list(self.code),
-            'command': self.command.to_wire(), 'launch': self.launch.to_wire(),
-            'observations': [observation.to_wire() for observation in self.observations],
+            'command': parts.command(self.command), 'launch': parts.launch(self.launch),
+            'observations': parts.observations(self.observations),
             'outputs': [output.to_wire() for output in self.outputs],
             'cpu_seconds': self.cpu_seconds, 'wall_seconds': self.wall_seconds, 'ran_at': self.ran_at.isoformat(),
         }
 
     @classmethod
-    def from_wire(cls, raw: object, where: str = 'recording') -> RecordedRun:
+    def from_wire(cls, raw: object, parts: PartsReader, where: str = 'recording') -> RecordedRun:
         fields = Fields(raw, where, (
             'test_unit', 'class', 'code', 'command', 'launch', 'observations', 'outputs',
             'cpu_seconds', 'wall_seconds', 'ran_at',
@@ -259,9 +262,9 @@ class RecordedRun:
             test_unit=fields.text('test_unit'),
             unit_class=fields.choice('class', TestUnitClass),
             code=fields.texts('code'),
-            command=TestUnitCommand.from_wire(fields.mapping('command'), fields.at('command')),
-            launch=RecordedLaunch.from_wire(fields.mapping('launch'), fields.at('launch')),
-            observations=fields.objects('observations', Observation.from_wire),
+            command=parts.command(fields.mapping('command'), fields.at('command')),
+            launch=parts.launch(fields.integer('launch'), fields.at('launch')),
+            observations=parts.observations(fields.integer('observations'), fields.at('observations')),
             outputs=fields.objects('outputs', RecordedOutput.from_wire),
             cpu_seconds=fields.number('cpu_seconds'),
             wall_seconds=fields.number('wall_seconds'),
@@ -291,16 +294,16 @@ class RecordedBuild:
         _require_packages_fact(self.facts, f'build {self.program!r} facts')
         require_aware('build.built_at', self.built_at)
 
-    def to_wire(self) -> dict[str, Any]:
+    def to_wire(self, parts: PartsWriter) -> dict[str, Any]:
         return {
             'program': self.program, 'class': self.unit_class.value, 'selection': self.selection,
             'identity': self.identity,
-            'tests': list(self.tests), 'inputs': [observation.to_wire() for observation in self.inputs],
+            'tests': list(self.tests), 'inputs': parts.observations(self.inputs),
             'input_env': dict(self.input_env), 'facts': dict(self.facts), 'built_at': self.built_at.isoformat(),
         }
 
     @classmethod
-    def from_wire(cls, raw: object, where: str = 'build') -> RecordedBuild:
+    def from_wire(cls, raw: object, parts: PartsReader, where: str = 'build') -> RecordedBuild:
         fields = Fields(raw, where, (
             'program', 'class', 'selection', 'identity', 'tests', 'inputs', 'input_env', 'facts', 'built_at',
         ))
@@ -310,7 +313,7 @@ class RecordedBuild:
             selection=fields.text('selection'),
             identity=fields.text('identity'),
             tests=fields.texts('tests'),
-            inputs=fields.objects('inputs', Observation.from_wire),
+            inputs=parts.observations(fields.integer('inputs'), fields.at('inputs')),
             input_env=_input_env(fields, 'input_env'),
             facts=fields.text_map('facts'),
             built_at=fields.instant('built_at'),
@@ -923,13 +926,15 @@ class SessionReport:
                          if unit.decision in _HOLDING and unit.cited_cpu_seconds is not None)
 
     def to_wire(self) -> dict[str, Any]:
+        parts = PartsWriter()
+        recordings = [recording.to_wire(parts) for recording in self.recordings]
+        builds = [build.to_wire(parts) for build in self.builds]
         return {
             'schema': REPORT_SCHEMA, 'host': self.host, 'ending': self.ending.value,
             'built': [entry.to_wire() for entry in self.built],
             'left_out': [entry.to_wire() for entry in self.left_out],
             'units': [unit.to_wire() for unit in self.units],
-            'recordings': [recording.to_wire() for recording in self.recordings],
-            'builds': [build.to_wire() for build in self.builds],
+            'parts': parts.to_wire(), 'recordings': recordings, 'builds': builds,
             'not_recorded': {reason.value: count for reason, count in self.not_recorded.items()},
             'divergences': [divergence.to_wire() for divergence in self.divergences],
             'drawn': list(self.drawn), 'canary': self.canary.value,
@@ -941,10 +946,11 @@ class SessionReport:
         if isinstance(raw, dict) and raw and list(raw)[-1] != 'complete':
             raise ValueError(f"{where}'s last key must be 'complete', got {list(raw)[-1]!r}")
         fields = Fields(raw, where, (
-            'schema', 'host', 'ending', 'built', 'left_out', 'units', 'recordings', 'builds', 'not_recorded',
+            'schema', 'host', 'ending', 'built', 'left_out', 'units', 'parts', 'recordings', 'builds', 'not_recorded',
             'divergences', 'drawn', 'canary', 'complete',
         ))
         _require_schema(fields, REPORT_SCHEMA)
+        parts = PartsReader(fields.mapping('parts'), fields.at('parts'))
         not_recorded = {}
         for reason, count in fields.mapping('not_recorded').items():
             at = f'{fields.at("not_recorded")}[{reason!r}]'
@@ -957,8 +963,8 @@ class SessionReport:
             built=fields.objects('built', ProgramTests.from_wire),
             left_out=fields.objects('left_out', ProgramTests.from_wire),
             units=fields.objects('units', TestUnitReport.from_wire),
-            recordings=fields.objects('recordings', RecordedRun.from_wire),
-            builds=fields.objects('builds', RecordedBuild.from_wire),
+            recordings=fields.objects('recordings', lambda run, at: RecordedRun.from_wire(run, parts, at)),
+            builds=fields.objects('builds', lambda build, at: RecordedBuild.from_wire(build, parts, at)),
             not_recorded=MappingProxyType(not_recorded),
             divergences=fields.objects('divergences', Divergence.from_wire),
             drawn=fields.texts('drawn'),
@@ -981,19 +987,20 @@ class SavedProgram:
     tests: tuple[str, ...]
     build: RecordedBuild | None
 
-    def to_wire(self) -> dict[str, Any]:
+    def to_wire(self, parts: PartsWriter) -> dict[str, Any]:
         return {
             'program': self.program, 'path': self.path, 'identity': self.identity, 'tests': list(self.tests),
-            'build': None if self.build is None else self.build.to_wire(),
+            'build': None if self.build is None else self.build.to_wire(parts),
         }
 
     @classmethod
-    def from_wire(cls, raw: object, where: str = 'program') -> SavedProgram:
+    def from_wire(cls, raw: object, parts: PartsReader, where: str = 'program') -> SavedProgram:
         fields = Fields(raw, where, ('program', 'path', 'identity', 'tests', 'build'))
+        build = None if fields.is_null('build') else fields.mapping('build')
         return cls(
             program=fields.text('program'), path=fields.text('path'), identity=fields.optional_text('identity'),
             tests=fields.texts('tests'),
-            build=None if fields.is_null('build') else RecordedBuild.from_wire(fields.mapping('build'), fields.at('build')),
+            build=None if build is None else RecordedBuild.from_wire(build, parts, fields.at('build')),
         )
 
 
@@ -1006,19 +1013,22 @@ class SavedPass:
     programs: tuple[SavedProgram, ...]
 
     def to_wire(self) -> dict[str, Any]:
+        parts = PartsWriter()
+        launch, programs = parts.launch(self.launch), [program.to_wire(parts) for program in self.programs]
         return {
-            'schema': PASS_SCHEMA, 'class': self.unit_class.value, 'launch': self.launch.to_wire(),
-            'programs': [program.to_wire() for program in self.programs],
+            'schema': PASS_SCHEMA, 'class': self.unit_class.value, 'parts': parts.to_wire(), 'launch': launch,
+            'programs': programs,
         }
 
     @classmethod
     def from_wire(cls, raw: object, where: str = 'pass') -> SavedPass:
-        fields = Fields(raw, where, ('schema', 'class', 'launch', 'programs'))
+        fields = Fields(raw, where, ('schema', 'class', 'parts', 'launch', 'programs'))
         _require_schema(fields, PASS_SCHEMA)
+        parts = PartsReader(fields.mapping('parts'), fields.at('parts'))
         return cls(
             unit_class=fields.choice('class', TestUnitClass),
-            launch=RecordedLaunch.from_wire(fields.mapping('launch'), fields.at('launch')),
-            programs=fields.objects('programs', SavedProgram.from_wire),
+            launch=parts.launch(fields.integer('launch'), fields.at('launch')),
+            programs=fields.objects('programs', lambda program, at: SavedProgram.from_wire(program, parts, at)),
         )
 
 
@@ -1035,14 +1045,15 @@ class CitedRun:
     run: RecordedRun
     of_no_use_to_begin: bool = False
 
-    def to_wire(self) -> dict[str, Any]:
-        return {'cites': self.cites.to_wire(), 'run': self.run.to_wire(), 'of_no_use_to_begin': self.of_no_use_to_begin}
+    def to_wire(self, parts: PartsWriter) -> dict[str, Any]:
+        return {'cites': self.cites.to_wire(), 'run': self.run.to_wire(parts),
+                'of_no_use_to_begin': self.of_no_use_to_begin}
 
     @classmethod
-    def from_wire(cls, raw: object, where: str = 'run') -> CitedRun:
+    def from_wire(cls, raw: object, parts: PartsReader, where: str = 'run') -> CitedRun:
         fields = Fields(raw, where, ('cites', 'run', 'of_no_use_to_begin'))
         return cls(Citation.from_wire(fields.mapping('cites'), fields.at('cites')),
-                   RecordedRun.from_wire(fields.mapping('run'), fields.at('run')),
+                   RecordedRun.from_wire(fields.mapping('run'), parts, fields.at('run')),
                    fields.flag('of_no_use_to_begin'))
 
 
@@ -1058,14 +1069,15 @@ class CitedBuild:
         if self.build_id < 1 or self.evidence_event_id < 1:
             raise ValueError(f'a cited build names ids >= 1, got {self.build_id} and {self.evidence_event_id}')
 
-    def to_wire(self) -> dict[str, Any]:
-        return {'build_id': self.build_id, 'evidence_event_id': self.evidence_event_id, 'build': self.build.to_wire()}
+    def to_wire(self, parts: PartsWriter) -> dict[str, Any]:
+        return {'build_id': self.build_id, 'evidence_event_id': self.evidence_event_id,
+                'build': self.build.to_wire(parts)}
 
     @classmethod
-    def from_wire(cls, raw: object, where: str = 'build') -> CitedBuild:
+    def from_wire(cls, raw: object, parts: PartsReader, where: str = 'build') -> CitedBuild:
         fields = Fields(raw, where, ('build_id', 'evidence_event_id', 'build'))
         return cls(fields.integer('build_id'), fields.integer('evidence_event_id'),
-                   RecordedBuild.from_wire(fields.mapping('build'), fields.at('build')))
+                   RecordedBuild.from_wire(fields.mapping('build'), parts, fields.at('build')))
 
 
 @dataclass(frozen=True)
@@ -1091,14 +1103,18 @@ class SessionRecordings:
         return self._by_unit.get(test_unit, ())
 
     def to_wire(self) -> dict[str, Any]:
-        return {'schema': RECORDINGS_SCHEMA, 'runs': [run.to_wire() for run in self.runs],
-                'builds': [build.to_wire() for build in self.builds]}
+        parts = PartsWriter()
+        runs = [run.to_wire(parts) for run in self.runs]
+        builds = [build.to_wire(parts) for build in self.builds]
+        return {'schema': RECORDINGS_SCHEMA, 'parts': parts.to_wire(), 'runs': runs, 'builds': builds}
 
     @classmethod
     def from_wire(cls, raw: object, where: str = 'recordings') -> SessionRecordings:
-        fields = Fields(raw, where, ('schema', 'runs', 'builds'))
+        fields = Fields(raw, where, ('schema', 'parts', 'runs', 'builds'))
         _require_schema(fields, RECORDINGS_SCHEMA)
-        return cls(fields.objects('runs', CitedRun.from_wire), fields.objects('builds', CitedBuild.from_wire))
+        parts = PartsReader(fields.mapping('parts'), fields.at('parts'))
+        return cls(fields.objects('runs', lambda run, at: CitedRun.from_wire(run, parts, at)),
+                   fields.objects('builds', lambda build, at: CitedBuild.from_wire(build, parts, at)))
 
 
 # --- loading and dumping -------------------------------------------------------------------------

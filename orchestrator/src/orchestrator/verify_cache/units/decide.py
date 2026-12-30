@@ -99,7 +99,8 @@ class Decided:
     def to_wire(self) -> dict[str, Any]:
         return {
             'test_unit': self.test_unit, 'class': self.unit_class.value, 'decision': self.decision.value,
-            'reason': self.reason.value, 'held': None if self.held is None else self.held.to_wire(),
+            'reason': self.reason.value,
+            'held': None if self.held is None else SessionRecordings((self.held,), ()).to_wire(),
         }
 
     @classmethod
@@ -111,7 +112,7 @@ class Decided:
             unit_class=TestUnitClass(typed_field(fields, 'class', str, where)),
             decision=TestUnitDecision(typed_field(fields, 'decision', str, where)),
             reason=DecisionReason(typed_field(fields, 'reason', str, where)),
-            held=None if held is None else CitedRun.from_wire(held, f'{where}.held'),
+            held=None if held is None else SessionRecordings.from_wire(held, f'{where}.held').runs[0],
         )
 
 

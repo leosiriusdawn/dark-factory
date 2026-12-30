@@ -25,7 +25,6 @@ from __future__ import annotations
 import errno
 import hashlib
 import importlib.util
-import json
 import os
 import posixpath
 import stat
@@ -52,6 +51,7 @@ from df_child_trace_writes import UnitTrace, Write
 
 from orchestrator.verify_cache.units.content_identity import ElfError, content_identity
 from orchestrator.verify_cache.units.documents import NotRecordedReason
+from orchestrator.verify_cache.units.fields import canonical_json
 from orchestrator.verify_cache.units.parts import Observation, ObservationKind
 from orchestrator.verify_cache.wire import typed_field, wire_fields
 
@@ -166,7 +166,7 @@ def answers_as_stored(observation: Observation, ask: Ask) -> bool:
 def program_answer(identity: str | None, file_type: str = _REGULAR) -> str:
     """What a PROGRAM observation stores: the content identity of what it read, and its type; a
     test program, a regular file, answers program_answer(its identity)."""
-    return _canonical({'identity': identity, 'type': file_type})
+    return canonical_json({'identity': identity, 'type': file_type})
 
 
 @dataclass(frozen=True)
@@ -288,7 +288,7 @@ class Asker:
         except OSError as exc:
             return _error_answer(exc)
         fields = {'content': read.digest, 'type': _type(read.found), 'mode': _git_mode(read.found)}
-        return Asked(_canonical(fields), read.changed_at_ns)
+        return Asked(canonical_json(fields), read.changed_at_ns)
 
     def _file(self, path: str, roots: CheckoutRoots) -> Asked:
         """The file's content digest, type, permission bits and real path, relative to the checkout
@@ -301,7 +301,7 @@ class Asker:
             'content': read.digest, 'type': _type(read.found), 'mode': stat.S_IMODE(read.found.st_mode),
             'real': roots.stored(read.real),
         }
-        return Asked(_canonical(fields), read.changed_at_ns)
+        return Asked(canonical_json(fields), read.changed_at_ns)
 
     def _content(self, path: str, what: str, digest: _Digest) -> _Content:
         """*path* followed to its real path, and its *what* digest read there; only a regular file's
@@ -330,7 +330,7 @@ class Asker:
         except OSError as exc:
             return _error_answer(exc)
         except ElfError:
-            return Asked(_canonical({'error': _NOT_A_PROGRAM}), None)
+            return Asked(canonical_json({'error': _NOT_A_PROGRAM}), None)
         return Asked(program_answer(read.digest, _type(read.found)), read.changed_at_ns)
 
     def _tree(self, path: str) -> Asked:
@@ -353,7 +353,7 @@ class Asker:
                         pending.append(entry)
         except OSError as exc:
             return _error_answer(exc)
-        return Asked(_canonical({'tree': sorted(entries)}), _newest(ctimes, settled=settled))
+        return Asked(canonical_json({'tree': sorted(entries)}), _newest(ctimes, settled=settled))
 
     def _listed(self, directory: str) -> _Read[list[tuple[str, str]]]:
         return _bracketed(directory, lambda _found: self._reads.list_entries(directory))
@@ -374,7 +374,7 @@ class Asker:
             return NotAskable(NotRecordedReason.NO_BYTECODE_SOURCE, f'the source {source} of {path} is absent')
         cached = self._file(path, roots)
         compiled_from = self._file(source, roots)
-        answer = _canonical({'bytecode': cached.answer, 'source': compiled_from.answer})
+        answer = canonical_json({'bytecode': cached.answer, 'source': compiled_from.answer})
         if cached.changed_at_ns is None or compiled_from.changed_at_ns is None:
             return Asked(answer, None)
         return Asked(answer, max(cached.changed_at_ns, compiled_from.changed_at_ns))
@@ -399,7 +399,7 @@ class Asker:
                 fields['followed'] = {'type': _type(followed), 'mode': stat.S_IMODE(followed.st_mode)}
                 ctimes.extend((*walked.link_ctimes, followed.st_ctime_ns))
                 settled = settled and walked.settled
-        return Asked(_canonical(fields), _newest(ctimes, settled=settled))
+        return Asked(canonical_json(fields), _newest(ctimes, settled=settled))
 
     def _directory(self, path: str) -> Asked:
         try:
@@ -407,11 +407,11 @@ class Asker:
             listed = _bracketed(walked.real, lambda _found: self._reads.list_entries(walked.real))
         except OSError as exc:
             return _error_answer(exc)
-        entries_digest = hashlib.sha256(_canonical(listed.value).encode()).hexdigest()
+        entries_digest = hashlib.sha256(canonical_json(listed.value).encode()).hexdigest()
         changed_at_ns = _newest(
             (*walked.link_ctimes, listed.found.st_ctime_ns), settled=walked.settled and listed.settled,
         )
-        return Asked(_canonical({'entries': entries_digest}), changed_at_ns)
+        return Asked(canonical_json({'entries': entries_digest}), changed_at_ns)
 
     def _device(self, path: str) -> Asked:
         try:
@@ -420,7 +420,7 @@ class Asker:
         except OSError as exc:
             return _error_answer(exc)
         changed_at_ns = _newest((*walked.link_ctimes, found.st_ctime_ns), settled=walked.settled)
-        return Asked(_canonical({'type': _type(found)}), changed_at_ns)
+        return Asked(canonical_json({'type': _type(found)}), changed_at_ns)
 
     def _walk(self, path: str) -> _Walked:
         """*path* resolved as the kernel resolves it: each component lstat'ed, each symlink replaced
@@ -524,15 +524,11 @@ def _git_mode(found: os.stat_result) -> str | None:
 
 
 def _error_answer(exc: OSError) -> Asked:
-    return Asked(_canonical({'error': _error_name(exc)}), None)
+    return Asked(canonical_json({'error': _error_name(exc)}), None)
 
 
 def _error_name(exc: OSError) -> str:
     return errno.errorcode.get(exc.errno or 0, f'errno {exc.errno}')
-
-
-def _canonical(value: object) -> str:
-    return json.dumps(value, sort_keys=True, separators=(',', ':'), ensure_ascii=False)
 
 
 # --- the observation table -------------------------------------------------------------------------

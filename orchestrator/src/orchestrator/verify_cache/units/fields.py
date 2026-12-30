@@ -5,6 +5,7 @@ naming the field, and so is each value a document's own invariants refuse.
 
 from __future__ import annotations
 
+import json
 import math
 from collections.abc import Callable, Collection, Iterable, Mapping
 from datetime import datetime
@@ -99,6 +100,11 @@ class Fields:
 
     def object(self, name: str, required: Collection[str], optional: Collection[str] = ()) -> Fields:
         return Fields(self._fields[name], self.at(name), required, optional)
+
+
+def canonical_json(value: object) -> str:
+    """The one text of a JSON *value*: what is compared for equality and named by its digest."""
+    return json.dumps(value, sort_keys=True, separators=(',', ':'), ensure_ascii=False)
 
 
 def member(kind: type[_E], value: str, where: str) -> _E:
