@@ -9,7 +9,8 @@ for every row.
 
 from __future__ import annotations
 
-from dataclasses import replace
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass, replace
 from datetime import timedelta
 from fractions import Fraction
 from typing import Any
@@ -33,21 +34,26 @@ from triage_rollout_harness import evidences_fixture as evidences_fixture
 from triage_rollout_harness import renderer_fixture as renderer_fixture
 
 from fused_memory.maintenance.link_heal import KIND_KEY, Verdict
-from fused_memory.maintenance.triage_cohort import Arm
+from fused_memory.maintenance.triage_cohort import Arm, FailOpenCounts
 from fused_memory.memory_metadata import PARENT_ID_KEY
+from fused_memory.services.triage_evidence import Phase
 
 pytestmark = pytest.mark.medium
 
 
-async def write_swept_link(world: World, *, days: float) -> None:
-    """At *days* after arming: one amendment through add_memory, and a sweep that rates its link useful."""
+async def write_swept_link(world: World, *, days: float) -> dict[str, Any]:
+    """At *days* after arming: one amendment through add_memory, and a sweep that rates its link useful; its ack."""
     world.at(days=days)
-    await world.amend(verdict=Verdict.SAME)
+    ack = await world.amend(verdict=Verdict.SAME)
     world.sweep()
+    return ack
 
 
-async def assert_safely_stopped(world: World, *findings: str) -> None:
-    """The epoch is stopped by the gates on exactly *findings*, alerted once, and serves baseline from now on."""
+async def assert_safely_stopped(world: World, *findings: str) -> str:
+    """The epoch is stopped by the gates on exactly *findings*, alerted once, and serves baseline from now on.
+
+    Returns the stop's report id.
+    """
     status = await world.status()
     stop = status['stop']
     assert (status['epoch']['phase'], stop['cause'], stop['reason']) == ('stopped', 'policy_stop', 'gates')
@@ -57,7 +63,7 @@ async def assert_safely_stopped(world: World, *findings: str) -> None:
     assert alert.report_id == stop['report_id']
     assert set(alert.facts['observed']) == set(alert.facts['required']) == set(findings)
 
-    world.clock.advance(timedelta(days=2))
+    world.clock.advance(timedelta(seconds=world.config.triage_rollout.evaluation_interval_seconds))
     settled = await world.evaluate()
     assert settled is not None and settled['outcome'] == 'inert'
     later = await world.status()
@@ -68,6 +74,7 @@ async def assert_safely_stopped(world: World, *findings: str) -> None:
 
     ack = await world.amend(candidate=Candidate.VETO)
     assert ack['routed'] == 'amended'
+    return stop['report_id']
 
 
 @pytest.mark.asyncio
@@ -93,29 +100,174 @@ async def test_a_healthy_baseline_promotes_itself_to_shadow(tmp_path, build_memo
         assert report['metrics']['reconciliation_percent'] == 100.0
 
 
+async def decide_baseline(world: World) -> dict[str, Any]:
+    """The first evaluation a baseline epoch may be promoted by; its ack is the day's amendment."""
+    for days in (3, 7.5):
+        ack = await write_swept_link(world, days=days)
+        await world.evaluate()
+    return ack
+
+
+async def decide_canary(world: World) -> dict[str, Any]:
+    """An evaluation of twenty treated writes, one of them a change, with every component live; the change's ack."""
+    change = await world.prove_live(treated_writes=20)
+    world.at(days=25 / 24)
+    await world.evaluate()
+    return change
+
+
+async def decide_full(world: World) -> dict[str, Any]:
+    """An evaluation of one treated change older than the 72 h evidence grace, with a fresh write; the change's ack."""
+    change = await world.prove_live(treated_writes=1)
+    world.at(days=74 / 24)
+    await world.tick()
+    await world.amend()
+    world.sweep()
+    world.at(days=77 / 24)
+    await world.evaluate()
+    return change
+
+
+@dataclass(frozen=True)
+class SafeStop:
+    """One failure injected into an otherwise healthy epoch, and the finding that must stop it."""
+
+    phase: Phase
+    finding: str
+    measurements: Measurements = HEALTHY
+    overdue_heal: bool = False
+    #: The finding is about the one treated change, so its op id must reach the operator and nobody else.
+    about_the_change: bool = False
+
+
+_DECIDE: dict[Phase, Callable[[World], Awaitable[dict[str, Any]]]] = {
+    Phase.BASELINE: decide_baseline, Phase.CANARY: decide_canary, Phase.FULL: decide_full,
+}
+#: FULL ages its change past 72 h before its one evaluation, so its cadence outlasts that.
+_CADENCE = {Phase.BASELINE: timedelta(days=1), Phase.CANARY: timedelta(days=1), Phase.FULL: timedelta(hours=76)}
+_RISEN = FailOpenCounts(attempts=1000, fail_opens=16)
+
+
 @pytest.mark.asyncio
-@pytest.mark.parametrize(('measurements', 'finding'), [
-    pytest.param(
-        replace(HEALTHY, fail_open=None), 'missing_measurement.fail_open_rise', id='baseline-fail-open-unmeasured',
-    ),
-    pytest.param(
-        replace(HEALTHY, baseline_overdue_repair_max=None), 'missing_measurement.repair_backlog',
-        id='baseline-repair-maximum-unmeasured',
-    ),
-    pytest.param(
-        replace(HEALTHY, baseline_readers_live=False), 'missing_instrumentation.readers',
-        id='baseline-readers-unproven',
-    ),
+@pytest.mark.parametrize('case', [
+    pytest.param(SafeStop(
+        Phase.BASELINE, 'missing_measurement.fail_open_rise', replace(HEALTHY, fail_open=None),
+    ), id='baseline-fail-open-unmeasured'),
+    pytest.param(SafeStop(
+        Phase.BASELINE, 'missing_measurement.repair_backlog', replace(HEALTHY, baseline_overdue_repair_max=None),
+    ), id='baseline-repair-maximum-unmeasured'),
+    pytest.param(SafeStop(
+        Phase.BASELINE, 'missing_instrumentation.readers', replace(HEALTHY, baseline_readers_live=False),
+    ), id='baseline-readers-unproven'),
+    pytest.param(SafeStop(
+        Phase.CANARY, 'fail_open_rise.fail_open_rise_points',
+        replace(HEALTHY, fail_open=_RISEN, control_fail_open=_RISEN),
+    ), id='canary-fail-open-above-baseline'),
+    pytest.param(SafeStop(
+        Phase.CANARY, 'fail_open_rise.fail_open_rise_vs_control',
+        replace(HEALTHY, fail_open=_RISEN, baseline_fail_open=_RISEN),
+    ), id='canary-fail-open-above-controls'),
+    pytest.param(SafeStop(
+        Phase.CANARY, 'repair_backlog.overdue_repair', overdue_heal=True,
+    ), id='canary-repair-overdue'),
+    pytest.param(SafeStop(
+        Phase.CANARY, 'read_latency.decorated_read_extra_p95_ms', replace(HEALTHY, decorated_read_extra_p95_ms=50.1),
+    ), id='canary-decorated-read-slow'),
+    pytest.param(SafeStop(
+        Phase.CANARY, 'duplicate_standalone', replace(HEALTHY, duplicate=True), about_the_change=True,
+    ), id='canary-duplicate-standalone'),
+    pytest.param(SafeStop(
+        Phase.CANARY, 'undelivered_change', replace(HEALTHY, delivered=False), about_the_change=True,
+    ), id='canary-undelivered-change'),
+    pytest.param(SafeStop(
+        Phase.CANARY, 'missing_measurement.fail_open_rise', replace(HEALTHY, baseline_fail_open=None),
+    ), id='canary-baseline-fail-open-unmeasured'),
+    pytest.param(SafeStop(
+        Phase.CANARY, 'missing_measurement.read_latency', replace(HEALTHY, decorated_read_extra_p95_ms=None),
+    ), id='canary-decorated-read-unmeasured'),
+    pytest.param(SafeStop(
+        Phase.FULL, 'missing_measurement.duplicate_standalone', replace(HEALTHY, duplicate=None),
+        about_the_change=True,
+    ), id='full-duplicate-unmeasured'),
+    pytest.param(SafeStop(
+        Phase.FULL, 'missing_measurement.undelivered_change', replace(HEALTHY, delivered=None),
+        about_the_change=True,
+    ), id='full-delivery-unmeasured'),
 ])
 async def test_rollout_safe_stop(
-    tmp_path, build_memory_service, evidences, measurements: Measurements, finding: str,
+    tmp_path, build_memory_service, evidences, renderer: WarmRenderer, case: SafeStop,
 ) -> None:
     evidences(Boundary.REPORT_AUTHORITY, Polarity.NEGATIVE)
-    async with rollout_world(tmp_path, build_memory_service, measurements=measurements) as world:
-        for days in (3, 7.5):
-            await write_swept_link(world, days=days)
-            await world.evaluate()
-        await assert_safely_stopped(world, finding)
+    async with rollout_world(
+        tmp_path, build_memory_service, phase=case.phase, measurements=case.measurements, renderer=renderer,
+        config={'triage_rollout': {'evaluation_interval_seconds': _CADENCE[case.phase].total_seconds()}},
+    ) as world:
+        if case.overdue_heal:
+            world.leave_heal_overdue()
+        change = await _DECIDE[case.phase](world)
+        report_id = await assert_safely_stopped(world, case.finding)
+        if case.about_the_change:
+            affected = await world.remediation(report_id)
+            assert affected == [change['write_op_id']]
+            assert affected[0] not in str(world.filed_escalations())
+
+
+@pytest.mark.asyncio
+async def test_treated_health_is_enforced_from_the_twentieth_write(
+    tmp_path, build_memory_service, evidences, renderer: WarmRenderer,
+) -> None:
+    evidences(Boundary.REPORT_AUTHORITY, Polarity.NEGATIVE)
+    risen = replace(HEALTHY, fail_open=_RISEN, control_fail_open=_RISEN)
+    async with rollout_world(
+        tmp_path, build_memory_service, phase=Phase.CANARY, measurements=risen, renderer=renderer,
+    ) as world:
+        await world.prove_live(treated_writes=19)
+        world.at(days=25 / 24)
+        waiting = await world.evaluate()
+        assert waiting is not None and (waiting['outcome'], waiting['reasons']) == ('wait', ['awaiting_cut'])
+
+        await world.standalone(canary_arm=Arm.TREATED)
+        await world.amend(canary_arm=Arm.CONTROL)
+        world.sweep()
+        world.at(days=49 / 24)
+        await world.evaluate()
+        await assert_safely_stopped(world, 'fail_open_rise.fail_open_rise_points')
+
+
+@pytest.mark.asyncio
+async def test_an_absent_control_measurement_is_never_missing(
+    tmp_path, build_memory_service, evidences, renderer: WarmRenderer,
+) -> None:
+    evidences(Boundary.REPORT_AUTHORITY, Polarity.POSITIVE)
+    async with rollout_world(
+        tmp_path, build_memory_service, phase=Phase.CANARY, measurements=replace(HEALTHY, control_fail_open=None),
+        renderer=renderer,
+    ) as world:
+        await decide_canary(world)
+        status = await world.status()
+        assert status['beats']['evaluation']['detail']['reasons'] == ['awaiting_cut']
+        assert (status['epoch']['phase'], status['stop']) == ('canary', None)
+
+
+@pytest.mark.asyncio
+async def test_a_stale_renderer_holds_the_promotion(tmp_path, build_memory_service, evidences) -> None:
+    evidences(Boundary.REPORT_AUTHORITY, Polarity.NEGATIVE)
+    async with rollout_world(tmp_path, build_memory_service) as world:
+        await write_swept_link(world, days=3)
+        await write_swept_link(world, days=7.5)
+        await world.watch(world.config.triage_audit.renderer_version - 1)
+        held = await world.evaluate()
+        assert held is not None
+        assert (held['outcome'], held['action'], held['hold']) == ('promote', 'held', 'renderer_unwitnessed')
+        status = await world.status()
+        assert (status['epoch']['phase'], status['stop']) == ('baseline', None)
+        assert 'renderer_blocked' in {finding['finding'] for finding in status['findings']}
+
+        await write_swept_link(world, days=8.6)
+        await world.watch()
+        promoted = await world.evaluate()
+        assert promoted is not None and promoted['action'] == 'promoted'
+        assert (await world.status())['epoch']['phase'] == 'shadow'
 
 
 #: The PRD's synthetic pass, each preview judged useful: 150 of 500 matched links wrong, 125 of the 470 kept.
