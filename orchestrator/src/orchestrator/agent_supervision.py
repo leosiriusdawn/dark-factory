@@ -1,19 +1,25 @@
 """Run one attempt on this machine to its seal, with proof that nothing of it is left running.
 
 ``AttemptSupervisor`` launches the attempt through the same local executor and
-watchdog the workstation uses. It decides three things the executor does not:
-whether the provider process was ever started, that every process the attempt
-started is gone, and what is kept of it.
+watchdog the workstation uses. It decides what the executor does not: when the
+attempt must be stopped, whether the provider process was ever started, that
+every process the attempt started is gone, and what is kept of it.
+
+An attempt lives on the lease of the connection that started it. If that
+connection is lost, no other one takes the attempt over: it ends by itself or
+when the lease does, and is then collected.
 """
 
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import functools
 import logging
 import os
+import time
 from collections.abc import Awaitable, Callable, Mapping
-from dataclasses import dataclass, replace
+from dataclasses import replace
 from datetime import UTC, datetime
 from typing import Any, Final
 
@@ -37,7 +43,7 @@ from orchestrator.agent_protocol import (
     TransportPolicy,
     pins_of,
 )
-from orchestrator.agent_worker_store import StoredAttempt
+from orchestrator.agent_worker_store import SpoolUnreadable, StoredAttempt
 from orchestrator.agent_workspace import AgentWorkspace, WorkspaceRefused
 from orchestrator.agents.invoke import invoke_agent
 from orchestrator.descendant_processes import adopt_orphans, stop_descendants
@@ -49,19 +55,36 @@ logger = logging.getLogger(__name__)
 #: How long what a finished attempt left behind has to end itself, and to be gone.
 _STOP_GRACE_SECS: Final = 5.0
 _STOP_DEADLINE_SECS: Final = 60.0
+#: How soon a cancel that another process wrote into the spool is seen here.
+_CANCEL_POLL_SECS: Final = 1.0
 
 _OUTCOMES: Final[TypeAdapter[AttemptOutcome]] = TypeAdapter(AttemptOutcome)
 
 
-@dataclass(frozen=True, kw_only=True)
 class AttemptSupervisor:
-    """The one process that runs *attempt*, in *workspace*, from its start intent to its seal."""
+    """Runs one attempt from its start intent to its seal, for as long as somebody still wants it."""
 
-    attempt: StoredAttempt
-    workspace: AgentWorkspace
-    policy: TransportPolicy
-    placement: CgroupPlacement
-    boot_id: str
+    def __init__(
+        self, attempt: StoredAttempt, workspace: AgentWorkspace, *, policy: TransportPolicy,
+        placement: CgroupPlacement, boot_id: str,
+    ) -> None:
+        self._attempt = attempt
+        self._workspace = workspace
+        self._policy = policy
+        self._placement = placement
+        self._boot_id = boot_id
+        self._renewed_at = time.monotonic()
+        self._stop_reason: str | None = None
+        self._told_to_stop = asyncio.Event()
+
+    def stop(self, reason: str) -> None:
+        """End the attempt, whatever it is doing. The first reason stands."""
+        self._stop_reason = self._stop_reason or reason
+        self._told_to_stop.set()
+
+    def renew_lease(self) -> None:
+        """The controller was heard from: the attempt may live another ``lease_secs``."""
+        self._renewed_at = time.monotonic()
 
     async def run(self, credential: str, *, on_started: Callable[[], Awaitable[None]]) -> None:
         """Launch the ready attempt with *credential* and seal what becomes of it.
@@ -71,52 +94,86 @@ class AttemptSupervisor:
         nothing, if a process of the attempt could not be ended.
         """
         adopt_orphans()
-        with self.attempt.supervision():
-            if (reason := (await asyncio.to_thread(self.attempt.record)).cancel_reason) is not None:
+        with self._attempt.supervision():
+            if (reason := (await asyncio.to_thread(self._attempt.record)).cancel_reason) is not None:
                 return await self._seal_unlaunched(reason)
             try:
-                context = await self.workspace.prepare_launch(credential)
+                context = await self._workspace.prepare_launch(credential)
             except WorkspaceRefused as refused:
                 return await self._seal_unlaunched(str(refused))
-            await asyncio.to_thread(self.attempt.advance, Phase.STARTING)
-            outcome = await self._launch(replace(context, placement=self.placement), on_started)
+            await asyncio.to_thread(self._attempt.advance, Phase.STARTING)
+            outcome = await self._launch(replace(context, placement=self._placement), on_started)
             await self._stop_what_is_left()
             if isinstance(outcome, NotLaunched):
                 return await self._seal_unlaunched(outcome.reason)
             secrets = {**secret_env_values(os.environ), AGENT_CREDENTIAL_VAR: credential}
             await asyncio.to_thread(
-                _seal_finished, self.attempt, self.workspace, outcome, ExitEvidence.DESCENDANTS_GONE,
-                policy=self.policy, secrets=secrets, boot_id=self.boot_id,
+                _seal_finished, self._attempt, self._workspace, outcome, ExitEvidence.DESCENDANTS_GONE,
+                policy=self._policy, secrets=secrets, boot_id=self._boot_id,
             )
 
     async def _launch(self, context: AttemptContext, on_started: Callable[[], Awaitable[None]]) -> AttemptOutcome:
-        """What came of the launch. Only a failure before the runner is reached proves that nothing was started."""
+        """What came of the launch, stopped as soon as it must be.
+
+        A result is a result, even one that came while it was being stopped.
+        Only a launch that never reached the runner proves that nothing was started.
+        """
         launched = False
 
         async def run_recorded(*args: Any, **kwargs: Any) -> Any:
             nonlocal launched
-            await asyncio.to_thread(self.attempt.advance, Phase.RUNNING)
+            await asyncio.to_thread(self._attempt.advance, Phase.RUNNING)
             launched = True
             await on_started()
             return await run_cli_subprocess(*args, **kwargs)
 
         executor = LocalExecutor(functools.partial(invoke_agent, runner=run_recorded))
+        executing = asyncio.create_task(executor.execute(self._workspace.spec, context))
+        stopping = asyncio.create_task(self._reason_to_stop())
         try:
-            return Completed(result=await executor.execute(self.workspace.spec, context))
-        except Exception as failure:
+            await asyncio.wait({executing, stopping}, return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            # The cancelled executor ends the provider's process group before it gives up.
+            executing.cancel()
+            await asyncio.wait({executing})
+            stopping.cancel()
+            await asyncio.wait({stopping})
+        if executing.cancelled():
+            reason = 'the launch was cancelled' if stopping.cancelled() else stopping.result()
+        elif (failure := executing.exception()) is not None:
             reason = f'{type(failure).__name__}: {failure}'
-            logger.warning('attempt %s ended without a result: %s', self.attempt.request.request_id, reason)
-            return Interrupted(reason=reason) if launched else NotLaunched(reason=reason)
+        else:
+            return Completed(result=executing.result())
+        logger.warning('attempt %s ended without a result: %s', self._attempt.request.request_id, reason)
+        return Interrupted(reason=reason) if launched else NotLaunched(reason=reason)
+
+    async def _reason_to_stop(self) -> str:
+        """Return once the attempt must end, with why: it was told to, it was cancelled, or its lease ran out."""
+        lease_secs = self._policy.lease_secs
+        while True:
+            if self._stop_reason is not None:
+                return self._stop_reason
+            try:
+                record = await asyncio.to_thread(self._attempt.record)
+            except SpoolUnreadable as unreadable:
+                return str(unreadable)
+            if record.cancel_reason is not None:
+                return record.cancel_reason
+            left = self._renewed_at + lease_secs - time.monotonic()
+            if left <= 0:
+                return f'nothing was heard from the controller for a whole lease of {lease_secs} seconds'
+            with contextlib.suppress(TimeoutError):
+                await asyncio.wait_for(self._told_to_stop.wait(), min(left, _CANCEL_POLL_SECS))
 
     async def _stop_what_is_left(self) -> None:
         survivors = await asyncio.to_thread(
             stop_descendants, grace_secs=_STOP_GRACE_SECS, deadline_secs=_STOP_DEADLINE_SECS)
         if survivors:
             raise AttemptUnresolved(
-                self.attempt.request.request_id, f'processes {sorted(survivors)} did not end')
+                self._attempt.request.request_id, f'processes {sorted(survivors)} did not end')
 
     async def _seal_unlaunched(self, reason: str) -> None:
-        await asyncio.to_thread(seal_unlaunched, self.attempt, reason, boot_id=self.boot_id)
+        await asyncio.to_thread(seal_unlaunched, self._attempt, reason, boot_id=self._boot_id)
 
 
 def seal_unlaunched(attempt: StoredAttempt, reason: str, *, boot_id: str) -> None:

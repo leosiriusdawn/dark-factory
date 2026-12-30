@@ -17,6 +17,7 @@ import contextlib
 import logging
 import os
 import pwd
+import signal
 import sys
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from datetime import UTC, datetime
@@ -75,6 +76,8 @@ _PROCESS_IN: Final[Mapping[Phase, ProcessState]] = MappingProxyType({
     **dict.fromkeys(ONCE_SEALED, ProcessState.EXITED),
 })
 """What a phase says about the provider process. The sealed manifest says whether there ever was one."""
+_UNDER_WAY: Final = (Phase.STARTING, Phase.RUNNING)
+_SEAL_POLL_SECS: Final = 1.0
 
 
 class AgentWorker:
@@ -88,9 +91,14 @@ class AgentWorker:
         self._repository = repository
         self._identity = identity
         self._attempt: StoredAttempt | None = None
+        self._supervisor: AttemptSupervisor | None = None
         self._run: asyncio.Task[None] | None = None
+        """The attempt this process runs, if the start came over this connection."""
+        self._watch: asyncio.Task[None] | None = None
+        """The look-out for the seal of an attempt that another process runs."""
         self._heard = True
         """Whether anybody still takes what this side says."""
+        self._ended = asyncio.Event()
 
     async def serve(self) -> bool:
         """Answer the peer until it is gone, then see an attempt started here to its seal.
@@ -106,9 +114,18 @@ class AgentWorker:
                 settled = await self._settled()
             return accepted and settled
         finally:
-            heartbeat.cancel()
-            await asyncio.gather(heartbeat, return_exceptions=True)
+            beside = [task for task in (heartbeat, self._watch) if task is not None]
+            for task in beside:
+                task.cancel()
+            await asyncio.gather(*beside, return_exceptions=True)
             await self._stream.close()
+
+    async def terminate(self, reason: str) -> None:
+        """Stop what runs here, and end the conversation once its seal was sent."""
+        if self._supervisor is not None and self._run is not None:
+            self._supervisor.stop(reason)
+            await asyncio.wait({self._run})
+        self._ended.set()
 
     async def _settled(self) -> bool:
         if self._run is not None:
@@ -121,7 +138,9 @@ class AgentWorker:
 
     async def _converse(self) -> bool:
         try:
-            while (received := await self._stream.receive()) is not None:
+            while (received := await self._next()) is not None:
+                if self._supervisor is not None:
+                    self._supervisor.renew_lease()
                 await self._act_on(received)
         except ProtocolViolation as violation:
             logger.warning('the conversation is over: %s', violation)
@@ -131,6 +150,18 @@ class AgentWorker:
         except ConnectionError as lost:
             logger.warning('the controller is gone: %s', lost)
         return True
+
+    async def _next(self) -> Received | None:
+        """The peer's next frame, or None once either side has ended the conversation."""
+        receiving = asyncio.create_task(self._stream.receive())
+        ending = asyncio.create_task(self._ended.wait())
+        try:
+            await asyncio.wait({receiving, ending}, return_when=asyncio.FIRST_COMPLETED)
+            return receiving.result() if receiving.done() else None
+        finally:
+            receiving.cancel()
+            ending.cancel()
+            await asyncio.gather(receiving, ending, return_exceptions=True)
 
     async def _keep_alive(self) -> None:
         while True:
@@ -241,15 +272,24 @@ class AgentWorker:
             return await self._report_status()
         if (await asyncio.to_thread(attempt.record)).phase is not Phase.READY:
             return await self._report_status()
-        self._run = asyncio.create_task(self._supervise(attempt, credential))
-
-    async def _supervise(self, attempt: StoredAttempt, credential: str) -> None:
         spec = await asyncio.to_thread(attempt.spec)
-        supervisor = AttemptSupervisor(
-            attempt=attempt, workspace=self._workspace_of(attempt, spec), policy=self._stream.policy,
-            placement=await asyncio.to_thread(_own_placement, spec), boot_id=self._identity.boot_id,
+        placement = await asyncio.to_thread(_own_placement, spec)
+        if self._ended.is_set():
+            return
+        self._supervisor = AttemptSupervisor(
+            attempt, self._workspace_of(attempt, spec), policy=self._stream.policy,
+            placement=placement, boot_id=self._identity.boot_id,
         )
+        self._run = asyncio.create_task(self._supervise(self._supervisor, attempt, credential))
+
+    async def _supervise(self, supervisor: AttemptSupervisor, attempt: StoredAttempt, credential: str) -> None:
         await supervisor.run(credential, on_started=self._report_start)
+        await self._send_seal(attempt)
+
+    async def _await_seal(self, attempt: StoredAttempt) -> None:
+        """Send the seal of an attempt that another process runs, when it appears in the spool."""
+        while (await asyncio.to_thread(attempt.record)).phase not in ONCE_SEALED:
+            await asyncio.sleep(_SEAL_POLL_SECS)
         await self._send_seal(attempt)
 
     async def _report_start(self) -> None:
@@ -289,6 +329,8 @@ class AgentWorker:
         if attempt is None:
             return await self._report_status()
         await asyncio.to_thread(attempt.request_cancel, reason)
+        if self._supervisor is not None:
+            self._supervisor.stop(reason)
         try:
             with attempt.supervision():
                 held = await asyncio.to_thread(attempt.record)
@@ -315,6 +357,8 @@ class AgentWorker:
             spec_digest=None if held is None else held.spec_digest,
             manifest_digest=None if held is None else held.manifest_digest,
         )
+        if attempt is not None and phase in _UNDER_WAY and self._run is None and self._watch is None:
+            self._watch = asyncio.create_task(self._await_seal(attempt))
 
     async def _send_seal(self, attempt: StoredAttempt) -> SealedManifest:
         manifest = await asyncio.to_thread(attempt.manifest)
@@ -348,6 +392,12 @@ async def _serve_stdio(args: argparse.Namespace, policy: TransportPolicy, read_f
         stream, WorkerStore(args.root), repository=args.repository,
         identity=await asyncio.to_thread(worker_identity),
     )
+    terminating: set[asyncio.Task[None]] = set()
+    loop = asyncio.get_running_loop()
+    # Handlers, not SIG_IGN, which every child would inherit.
+    loop.add_signal_handler(signal.SIGTERM, lambda: terminating.add(
+        loop.create_task(worker.terminate('the worker was ended with SIGTERM'))))
+    loop.add_signal_handler(signal.SIGHUP, lambda: None)
     return await worker.serve()
 
 
