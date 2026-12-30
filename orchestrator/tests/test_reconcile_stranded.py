@@ -6,7 +6,6 @@ import logging
 import os
 import re
 import shutil
-import time as _time
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
@@ -20,6 +19,7 @@ from _fake_verify_scope_reaper import no_leftover_verify_scopes as no_leftover_v
 from _harness_store_paths import point_harness_stores_at
 from _landing_evidence_helpers import landing_reject_rows, stub_landing_commit_check
 from _orch_helpers import (
+    freeze_scheduler_clock,
     mock_lock_table,
     pydantic_spec,
     wire_clear_claim_then_set_status,
@@ -3043,8 +3043,8 @@ async def test_mid_run_cancel_window_grace(harness: Harness, tmp_path: Path):
     )
 
     # Stamp cancel-time NOW — within grace window → skip.
-    import time as _time
-    harness._workflow_cancel_at['500'] = _time.monotonic()
+    now = freeze_scheduler_clock(harness.scheduler)
+    harness._workflow_cancel_at['500'] = now
 
     changed = await harness._reconcile_stranded_in_progress(mid_run=True)
     assert changed == 0
@@ -3052,7 +3052,7 @@ async def test_mid_run_cancel_window_grace(harness: Harness, tmp_path: Path):
 
     # Stamp cancel-time well in the past → proceed.
     harness._workflow_cancel_at['500'] = (
-        _time.monotonic() - harness.scheduler._RECONCILE_CANCEL_GRACE_S - 1
+        now - harness.scheduler._RECONCILE_CANCEL_GRACE_S - 1
     )
     changed = await harness._reconcile_stranded_in_progress(mid_run=True)
     # Task has no worktree → orphan revert.
@@ -3426,7 +3426,7 @@ async def test_stranded_blocked_skips_when_recently_cancelled(
     harness.config.stranded_blocked_escalate_enabled = True
     harness.scheduler.get_statuses.return_value = ({'601': 'blocked'}, None)  # type: ignore[attr-defined]
     # The in-memory hold alone is what leaves the task.
-    harness._workflow_cancel_at['601'] = _time.monotonic()
+    harness._workflow_cancel_at['601'] = freeze_scheduler_clock(harness.scheduler)
 
     await harness._reconcile_one_stranded('601', 'blocked', mid_run=False)
 
