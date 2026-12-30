@@ -151,3 +151,16 @@ class TestMovedNameScanner:
             '"""shared.cli_invoke.AgentResult moved to shared.cli_result."""\n'
         )
         assert self._uses(source) == []
+
+    @pytest.mark.parametrize('source', [
+        pytest.param('AgentResult = (', id='no-old-module'),
+        pytest.param('cli_invoke.AgentResult = (', id='old-module-unreachable'),
+        pytest.param('from shared.cli_invoke import (', id='no-moved-name'),
+    ])
+    def test_a_source_that_cannot_hold_a_use_is_not_parsed(self, source: str) -> None:
+        """Each source is a syntax error, so an empty answer means it was never parsed."""
+        assert self._uses(source) == []
+
+    def test_a_broken_source_that_could_hold_a_use_still_raises(self) -> None:
+        with pytest.raises(SyntaxError):
+            self._uses('from shared.cli_invoke import (AgentResult')
