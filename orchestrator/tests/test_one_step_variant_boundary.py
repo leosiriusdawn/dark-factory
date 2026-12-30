@@ -55,6 +55,7 @@ pytestmark = [pytest.mark.usefixtures(
 
 TASK_ID = 'df_nu'
 TASK_MAX_EXECUTE_ITERATIONS = 4
+STEP_LOG = 'steps.txt'
 ONE_STEP_ACTION = IMPLEMENTER_ACTIONS[ImplementerBriefVariant.ONE_STEP]
 WHOLE_PLAN_ACTION = IMPLEMENTER_ACTIONS[ImplementerBriefVariant.WHOLE_PLAN]
 
@@ -63,18 +64,20 @@ def _item(item_id: str) -> dict:
     return {
         'id': item_id,
         'type': 'impl',
-        'description': f'write {item_id}.txt',
+        'description': f'append {item_id} to {STEP_LOG}',
         'status': 'pending',
         'commit': None,
     }
 
 
 def _plan(*, prerequisites: int = 0, steps: int = 3) -> dict:
+    """A plan too small for the shipped large-plan routing rules, so the
+    implementer runs at the configured turn bound the tests compare against."""
     return {
         'task_id': TASK_ID,
-        'title': 'Write one file per step',
-        'files': [f'step-{n}.txt' for n in range(1, steps + 1)],
-        'analysis': 'Each step writes and commits one file.',
+        'title': 'Append one line per step',
+        'files': [STEP_LOG],
+        'analysis': 'Each step appends one line and commits it.',
         'prerequisites': [_item(f'pre-{n}') for n in range(1, prerequisites + 1)],
         'steps': [_item(f'step-{n}') for n in range(1, steps + 1)],
         'design_decisions': [],
@@ -120,7 +123,8 @@ class _ObedientImplementer(AgentStub):
         artifacts = agent_side_artifacts(cwd)
         pending = artifacts.get_pending_steps()
         for item in pending[:1] if one_step else pending:
-            (cwd / f'{item["id"]}.txt').write_text(f'{item["id"]}\n')
+            with (cwd / STEP_LOG).open('a') as step_log:
+                step_log.write(f'{item["id"]}\n')
             await _run(['git', 'add', '-A'], cwd=cwd)
             await _run(['git', 'commit', '-m', f'Complete {item["id"]}'], cwd=cwd)
             _, sha, _ = await _run(['git', 'rev-parse', 'HEAD'], cwd=cwd)
