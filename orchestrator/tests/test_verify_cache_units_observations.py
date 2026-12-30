@@ -524,6 +524,18 @@ class TestNothingStored:
         _recordable(observed)
         assert observed.observations == ()
 
+    @pytest.mark.parametrize('place', ['/dev/null', '/proc/self', 'policy ignore row'])
+    def test_an_ignored_place_covers_itself_and_what_is_beneath_it_and_no_sibling_sharing_its_name_prefix(
+        self, scene: _Scene, place: str,
+    ) -> None:
+        ignored = str(scene.host) if place == 'policy ignore row' else place
+        sibling = f'{ignored}-not'
+
+        observed = _observe(scene, _trace(_absent(ignored), _absent(f'{ignored}/x/y'), _absent(sibling)),
+                            ignore=(str(scene.host),))
+
+        assert _stored(observed) == [(K.ABSENT, sibling)]
+
     def test_a_connection_to_an_own_loopback_port_stores_nothing(self, scene: _Scene) -> None:
         own = GivenConnection(Connection('127.0.0.1', 4000), True, None, None)
 
