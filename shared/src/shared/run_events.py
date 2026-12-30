@@ -331,6 +331,14 @@ class EventType(StrEnum):
     # ReverifyGateDecision.event_data. A fire's verdict is the merge_verify row
     # with the same task_id and merge_sha.
     merge_reverify_gate = 'merge_reverify_gate'
+    # One merge-gate probe that could not measure, written by
+    # orchestrator/src/orchestrator/merge_lane/gate_measurement.py::
+    # GateUnmeasuredReporter.settle. task_id is the task whose merge was gated,
+    # null when there is none; phase='merge'; data {gate: GateId, probe: ProbeId,
+    # reason, rc: int or null for an exception arm, stderr_tail, disposition:
+    # OnUnmeasured (what the gate did instead), window_count: this gate's
+    # unmeasured results in the trailing storm window, this one included}.
+    merge_gate_unmeasured = 'merge_gate_unmeasured'
     # The branch's OWN verify verdict at its tip, before any merge onto main —
     # distinct from merge_verify, the merge worker's verify of the branch
     # merged onto CURRENT main.  task_id-keyed; data is defined by

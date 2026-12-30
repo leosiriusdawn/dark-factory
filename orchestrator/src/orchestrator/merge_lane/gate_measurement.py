@@ -6,15 +6,26 @@ reads as a clean pass. One table decides what each such arm means.
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+import logging
+import time
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from enum import StrEnum
 from types import MappingProxyType
 from typing import ClassVar, Generic, Literal, TypeAlias, TypeVar
 
+from shared.run_events import EventType
+from shared.storm_counter import StormCounter
+
+from orchestrator.event_store import EventStore
+
+logger = logging.getLogger('orchestrator.merge_lane')
+
 T = TypeVar('T')
 
 STDERR_TAIL_CHARS = 400
+GATE_UNMEASURED_STORM_THRESHOLD = 5
+GATE_UNMEASURED_STORM_WINDOW_SECS = 3600.0
 
 
 class GateId(StrEnum):
@@ -229,3 +240,63 @@ UNMEASURED_POLICY: Mapping[ProbeId, OnUnmeasured] = validated_policy({
     ProbeId.plan_files_recheck_rev_parse_head: OnUnmeasured.flag,
 })
 """THE one place an unmeasured arm gets its meaning."""
+
+
+class GateUnmeasuredReporter:
+    """Turns each gate measurement into a value or a disposition, recording every one that failed."""
+
+    def __init__(
+        self,
+        *,
+        event_store: EventStore | None,
+        policy: Mapping[ProbeId, OnUnmeasured] = UNMEASURED_POLICY,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
+        self._event_store = event_store
+        self._policy = validated_policy(policy)
+        self._storms = {gate: StormCounter(time_provider=clock) for gate in GateId}
+
+    def settle(self, m: GateMeasurement[T], *, task_id: str | None) -> T | OnUnmeasured:
+        """The measured value, or what the gate must do without one.  Never raises.
+
+        Synchronous, so nothing on the event loop runs between counting a
+        failure and acting on the count.
+        """
+        if isinstance(m, Measured):
+            return m.value
+        disposition = self._policy[m.probe]
+        window_count = self._storms[m.probe.gate].observe(
+            window_seconds=GATE_UNMEASURED_STORM_WINDOW_SECS,
+        )
+        self._emit(m, task_id=task_id, disposition=disposition, window_count=window_count)
+        return disposition
+
+    def _emit(
+        self,
+        failed: Unmeasurable,
+        *,
+        task_id: str | None,
+        disposition: OnUnmeasured,
+        window_count: int,
+    ) -> None:
+        if self._event_store is None:
+            return
+        try:
+            self._event_store.emit(
+                EventType.merge_gate_unmeasured,
+                task_id=task_id,
+                phase='merge',
+                data={
+                    'gate': failed.probe.gate,
+                    'probe': failed.probe,
+                    'reason': failed.reason,
+                    'rc': failed.rc,
+                    'stderr_tail': failed.stderr,
+                    'disposition': disposition,
+                    'window_count': window_count,
+                },
+            )
+        except Exception:
+            logger.warning(
+                'merge gate: failed to record unmeasured probe %s', failed.probe, exc_info=True,
+            )
