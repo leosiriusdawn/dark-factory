@@ -71,9 +71,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from pathlib import Path
 
-import pytest
 from _git import run as _run
-from _git_fault_shim import fail_git
 from _git_fixtures import GitScene, copy_scene
 from _seed_script_stubs import seed_default_warm_base
 from shared.git_async import GitRunner, run_git
@@ -189,34 +187,6 @@ async def release_into_lane(git_ops: GitOps, name: str) -> Path:
     TaskArtifacts.for_task(lane, name).init(name, name, '')
     await git_ops.release_warm_lane(lane, name)
     return lane
-
-
-def fail_git_calls_starting(monkeypatch: pytest.MonkeyPatch, where: Path, prefix: str) -> Path:
-    """Put a ``git`` first on PATH that exits 128 for every call whose
-    arguments start with *prefix*.  Returns the file the shim appends to on
-    each matched call, so a test can tell the shim was reached."""
-    fail_git(monkeypatch, where / 'bin', f'{prefix}*')
-    return where / 'bin' / 'matched'
-
-
-class FailingGitRunner:
-    """The real git runner, in process: every call is appended to
-    :attr:`calls`, and while :attr:`failing` is non-empty a call whose
-    arguments start with it answers rc 128 without running."""
-
-    def __init__(self, *failing: str) -> None:
-        self.failing: tuple[str, ...] = failing
-        self.calls: list[list[str]] = []
-
-    async def __call__(self, cmd: list[str], cwd: Path | None = None) -> tuple[int, str, str]:
-        self.calls.append(list(cmd))
-        if self.failing and tuple(cmd[1:1 + len(self.failing)]) == self.failing:
-            return 128, '', 'fatal: injected failure'
-        return await _run(cmd, cwd=cwd)
-
-    def count(self, subcommand: str) -> int:
-        """How many calls ran git *subcommand*."""
-        return sum(1 for cmd in self.calls if cmd[1] == subcommand)
 
 
 @dataclass(frozen=True)

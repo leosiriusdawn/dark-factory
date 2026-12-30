@@ -11,7 +11,7 @@ cold re-attach, a warm-pool lane) re-stacks the branch's own delta onto the
 target instead of rebasing it onto main (PRD rows 42, 43 and 47).
 
 Real temp git repositories throughout (``_stacked_repo``); failures are forced
-only through a PATH git shim.
+only through a scripted runner.
 """
 
 from __future__ import annotations

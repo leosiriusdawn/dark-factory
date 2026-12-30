@@ -11,10 +11,12 @@ from __future__ import annotations
 import asyncio
 import shutil
 from pathlib import Path
+from typing import Any
 
 import pytest
 from _dispatch_base_scene import is_ancestor
-from _git_fault_shim import answer_git, fail_git
+from _git_runner_fakes import ScriptedGitRunner
+from _git_runner_fakes import git_runner as git_runner
 from _queued_work_launch_rig import AgentView, LaunchRig, SlotRun, build_launch_rig, pending
 from _scheduler_owner import Schedulers
 from _scheduler_owner import schedulers as schedulers
@@ -28,12 +30,13 @@ from _stacked_repo import (
     build_conflicting_replay,
     commit_files,
     create_stacked_worktree,
-    fail_git_calls_starting,
     git,
     ledger_of,
+    make_repo,
     rev_parse,
 )
 from shared.early_start_mark import early_start_mark
+from shared.git_async import GitResult
 
 from orchestrator.branch_stack import BaseEdge, EdgeKind, RestackTrialOutcome, StackTarget
 from orchestrator.event_store import EventType
@@ -45,6 +48,18 @@ from orchestrator.workflow import WorkflowOutcome
 pytestmark = [pytest.mark.usefixtures('code_default_config'), pytest.mark.asyncio, pytest.mark.medium]
 
 LOCK, DEPENDENCY = 'lock', 'dependency'
+
+
+async def _scripted_launch_rig(
+    schedulers: Schedulers, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    git_runner: ScriptedGitRunner, **options: Any,
+) -> LaunchRig:
+    """A launch rig that runs all of its git on *git_runner*: its GitOps's, and
+    that of the launch and the probe of main, which default to
+    ``orchestrator/src/orchestrator/git_runner.py::spawn_git``."""
+    monkeypatch.setattr('orchestrator.git_runner.run_git', git_runner)
+    git_ops = await make_repo(tmp_path / 'repo', runner=git_runner)
+    return await build_launch_rig(schedulers, tmp_path, monkeypatch, git_ops=git_ops, **options)
 
 
 def _dependent(task_id: str, *files: str, on: tuple[str, ...]) -> dict:
@@ -409,12 +424,17 @@ class TestRow41OwnCommitsWithNoRecord:
 
 
 class TestATipThatDoesNotResolve:
-    async def test_the_start_is_abandoned_as_a_fault(self, schedulers: Schedulers, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-        rig = await build_launch_rig(schedulers, tmp_path, monkeypatch, refusal_streak_pause=1)
+    async def test_the_start_is_abandoned_as_a_fault(
+        self, schedulers: Schedulers, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+        git_runner: ScriptedGitRunner,
+    ) -> None:
+        rig = await _scripted_launch_rig(
+            schedulers, tmp_path, monkeypatch, git_runner, refusal_streak_pause=1,
+        )
         await rig.queue('S', ('f.py',), {'f.py': 's\n'})
         assignment = await rig.claim(pending('N', 'f.py'))
         assert assignment is not None and assignment.task_id == 'N'
-        fail_git(monkeypatch, tmp_path / 'shim' / 'bin', 'rev-parse --verify refs/heads/task/S')
+        git_runner.fail('git', 'rev-parse', '--verify', 'refs/heads/task/S')
 
         refused = _assert_abandoned(rig, await rig.run_slot(assignment), 'N', 'tip_unreadable')
 
@@ -443,13 +463,14 @@ class TestAnAbandonAfterTheWorktreeIsMade:
     @pytest.mark.defect(UNCONFIRMED_RECORD_KEEPS_THE_BASE)
     async def test_a_branch_record_that_does_not_confirm_puts_the_branch_back(
         self, schedulers: Schedulers, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+        git_runner: ScriptedGitRunner,
     ) -> None:
-        rig = await build_launch_rig(schedulers, tmp_path, monkeypatch)
+        rig = await _scripted_launch_rig(schedulers, tmp_path, monkeypatch, git_runner)
         await rig.queue('S', ('f.py',), {'f.py': 's\n'})
         s_tip = await rig.tip('S')
-        with pytest.MonkeyPatch.context() as faults:
-            fail_git_calls_starting(faults, tmp_path / 'shim', 'update-ref refs/dark-factory/stack-base/')
-            refused = _assert_abandoned(rig, await rig.launch(pending('N', 'f.py')), 'N', 'ledger_failed')
+        git_runner.fail('git', 'update-ref', 'refs/dark-factory/stack-base/*')
+        refused = _assert_abandoned(rig, await rig.launch(pending('N', 'f.py')), 'N', 'ledger_failed')
+        git_runner.disarm()
 
         assert _tip_rows(refused) == {('S', LOCK, s_tip)}
         assert await rig.tip('N') == await rig.main()
@@ -457,13 +478,16 @@ class TestAnAbandonAfterTheWorktreeIsMade:
 
     async def test_a_read_back_that_does_not_name_the_claims_edges_abandons(
         self, schedulers: Schedulers, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+        git_runner: ScriptedGitRunner,
     ) -> None:
-        rig = await build_launch_rig(schedulers, tmp_path, monkeypatch)
+        rig = await _scripted_launch_rig(schedulers, tmp_path, monkeypatch, git_runner)
         await rig.queue('S', ('f.py',), {'f.py': 's\n'})
         s_tip = await rig.tip('S')
-        with pytest.MonkeyPatch.context() as faults:
-            fail_git(faults, tmp_path / 'shim' / 'bin', 'for-each-ref*refs/dark-factory/stack-base-edges/*', after=1, times=1)
-            refused = _assert_abandoned(rig, await rig.launch(pending('N', 'f.py')), 'N', 'ledger_failed')
+        git_runner.fail(
+            'git', 'for-each-ref', '*', 'refs/dark-factory/stack-base-edges/*', after=1, times=1,
+        )
+        refused = _assert_abandoned(rig, await rig.launch(pending('N', 'f.py')), 'N', 'ledger_failed')
+        git_runner.disarm()
 
         assert _tip_rows(refused) == {('S', LOCK, s_tip)}
         assert 'read unreadable' in refused['detail']
@@ -497,9 +521,12 @@ class TestRow44FaultsInARowPauseTheFeature:
 
     async def test_two_ledger_faults_pause_with_one_escalation_and_ordinary_starts_go_on(
         self, schedulers: Schedulers, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+        git_runner: ScriptedGitRunner,
     ) -> None:
-        rig = await build_launch_rig(schedulers, tmp_path, monkeypatch, refusal_streak_pause=2)
-        fail_git_calls_starting(monkeypatch, tmp_path / 'shim', 'update-ref refs/dark-factory/stack-base-edges/')
+        rig = await _scripted_launch_rig(
+            schedulers, tmp_path, monkeypatch, git_runner, refusal_streak_pause=2,
+        )
+        git_runner.fail('git', 'update-ref', 'refs/dark-factory/stack-base-edges/*')
 
         await self._ledger_fault(rig, 'S1', 'f.py', 'N1')
         await self._ledger_fault(rig, 'S2', 'g.py', 'N2')
@@ -511,11 +538,14 @@ class TestRow44FaultsInARowPauseTheFeature:
 
     async def test_an_expected_refusal_between_two_faults_does_not_stop_the_pause(
         self, schedulers: Schedulers, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+        git_runner: ScriptedGitRunner,
     ) -> None:
-        rig = await build_launch_rig(schedulers, tmp_path, monkeypatch, refusal_streak_pause=2)
+        rig = await _scripted_launch_rig(
+            schedulers, tmp_path, monkeypatch, git_runner, refusal_streak_pause=2,
+        )
         await rig.queue('C1', ('c1.py',), {'c1.py': 'c1\n', 'c.txt': 'one\n'})
         await rig.queue('C2', ('c2.py',), {'c2.py': 'c2\n', 'c.txt': 'two\n'})
-        fail_git_calls_starting(monkeypatch, tmp_path / 'shim', 'update-ref refs/dark-factory/stack-base-edges/')
+        git_runner.fail('git', 'update-ref', 'refs/dark-factory/stack-base-edges/*')
 
         await self._ledger_fault(rig, 'S1', 'f.py', 'N1')
         _assert_abandoned(rig, await rig.launch(pending('NC', 'c1.py', 'c2.py')), 'NC', 'tips_do_not_merge')
@@ -573,12 +603,15 @@ class TestAHolderWorktreeThatIsGone:
     @pytest.mark.defect(GONE_HOLDER_WORKTREE)
     async def test_a_holder_worktree_that_vanishes_after_the_listing_abandons_as_git_failed(
         self, schedulers: Schedulers, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+        git_runner: ScriptedGitRunner,
     ) -> None:
-        rig = await build_launch_rig(schedulers, tmp_path, monkeypatch)
+        rig = await _scripted_launch_rig(schedulers, tmp_path, monkeypatch, git_runner)
         await rig.queue('S', ('f.py',), {'f.py': 's\n'})
         porcelain = await git(rig.repo, 'worktree', 'list', '--porcelain')
         self._remove_unpruned(rig, 'S')
-        answer_git(monkeypatch, tmp_path / 'shim' / 'bin', 'worktree list --porcelain*', porcelain)
+        git_runner.answer(
+            'git', 'worktree', 'list', '--porcelain', reply=GitResult(0, porcelain, ''),
+        )
 
         _assert_abandoned(rig, await rig.launch(pending('N', 'f.py')), 'N', 'git_failed')
 
@@ -764,18 +797,18 @@ class TestReplayConflictsOnMain:
 
     async def test_a_probe_that_git_fails_abandons_as_today_and_suppresses_nothing(
         self, schedulers: Schedulers, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+        git_runner: ScriptedGitRunner,
     ) -> None:
-        rig = await build_launch_rig(schedulers, tmp_path, monkeypatch)
+        rig = await _scripted_launch_rig(schedulers, tmp_path, monkeypatch, git_runner)
         await self._conflicting_on_main(rig)
         n = pending('N', 'f.py')
 
-        with pytest.MonkeyPatch.context() as faults:
-            reached = fail_git_calls_starting(
-                faults, tmp_path / 'probe-shim', 'rev-list --reverse --topo-order --no-merges',
-            )
-            _assert_abandoned(rig, await rig.launch(n), 'N', 'replay_conflicts')
+        replay_listing = ('rev-list', '--reverse', '--topo-order', '--no-merges')
+        git_runner.fail('git', *replay_listing)
+        _assert_abandoned(rig, await rig.launch(n), 'N', 'replay_conflicts')
+        git_runner.disarm()
 
-        assert reached.exists(), 'the probe never ran its replay'
+        assert git_runner.matching('git', *replay_listing), 'the probe never ran its replay'
         assert _main_conflicts(rig, 'N') == []
         assert rig.scheduler.queued_work_main_conflict('N') is None
         rig.past_the_requeue_cooldown()
