@@ -12,10 +12,12 @@ import contextlib
 import os
 import signal
 import subprocess
+import tempfile
 import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
+from typing import IO
 
 from shared.testing_own_time import LINUX_HOST
 
@@ -30,6 +32,10 @@ class WatchdogStillRunning(Exception):
 
 class ClaudeNeverStarted(Exception):
     """The launcher was still running when the budget for starting claude ran out."""
+
+    def __init__(self, *, launcher_pid: int, budget_secs: float) -> None:
+        super().__init__(f'launcher {launcher_pid} started no claude within {budget_secs}s')
+        self.launcher_pid = launcher_pid
 
 
 @dataclass(frozen=True)
@@ -91,23 +97,38 @@ def run_launcher_holding(
 
     A launcher that exits before claude starts is not an error here: its result
     is returned for the caller to judge. If this raises, claude has been
-    released and the launcher's process group killed.
+    released, the launcher's process group killed, and what the launcher wrote
+    noted on the exception.
     """
-    with subprocess.Popen(
-        list(argv), env=dict(env), stdout=subprocess.PIPE, stderr=subprocess.PIPE, process_group=0,
-    ) as launcher:
+    with (
+        tempfile.TemporaryFile() as stdout,
+        tempfile.TemporaryFile() as stderr,
+        subprocess.Popen(
+            list(argv), env=dict(env), stdout=stdout, stderr=stderr, process_group=0,
+        ) as launcher,
+    ):
         try:
             if not _poll(lambda: claude.started.exists() or launcher.poll() is not None, start_budget_secs):
-                raise ClaudeNeverStarted(f'{argv[0]} started no claude within {start_budget_secs}s')
+                raise ClaudeNeverStarted(launcher_pid=launcher.pid, budget_secs=start_budget_secs)
             await_watchdog_return(launcher.pid, budget_secs=watchdog_budget_secs)
             claude.release.touch()
-            stdout, stderr = launcher.communicate(timeout=exit_budget_secs)
-        except BaseException:
+            returncode = launcher.wait(timeout=exit_budget_secs)
+        except BaseException as failure:
             claude.release.touch()
             with contextlib.suppress(ProcessLookupError):
                 os.killpg(launcher.pid, signal.SIGKILL)
+            launcher.wait()
+            failure.add_note(
+                f"the launcher's stdout:\n{_written_to(stdout).decode(errors='backslashreplace')}\n"
+                f"the launcher's stderr:\n{_written_to(stderr).decode(errors='backslashreplace')}"
+            )
             raise
-    return subprocess.CompletedProcess(list(argv), launcher.returncode, stdout, stderr)
+        return subprocess.CompletedProcess(list(argv), returncode, _written_to(stdout), _written_to(stderr))
+
+
+def _written_to(file: IO[bytes]) -> bytes:
+    """Everything written to *file* so far, leaving alone the offset it shares with any process still writing."""
+    return os.pread(file.fileno(), os.fstat(file.fileno()).st_size, 0)
 
 
 def _cmdline(pid: int) -> bytes | None:

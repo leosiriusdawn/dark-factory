@@ -394,14 +394,12 @@ def _wait_for_path(
 # _NOT_FLAGGED_GRACE_BASE_SECS), whereas a readiness-wait cap IS paid in full
 # on the failure path, so it stays tight rather than inheriting that raise.
 #
-# Headroom against the real per-test ceiling: `pytest --collect-only` reports
-# configfile: pyproject.toml (the repo root, which sets no `timeout`); the
-# value that actually governs this file is the --timeout=300 passed by
-# scripts/orchestrator.yaml:17. Worst case in the busiest rewired test
+# Headroom against the per-test ceiling (this module's own pytestmark; see
+# _SPAWN_RUN_CAP_SECS): worst case in the busiest rewired test
 # (test_window_close_129_robust_to_delayed_trap_install, whose readyfile
 # gate overrides cap_secs to 60 -- see _wait_for_path_scaled) is
 # 30 (pidfile) + 60 + 1.0 DELAY (readyfile) + 30 (proc.wait) = 121s,
-# comfortably inside 300s.
+# comfortably inside it.
 _READINESS_WAIT_CAP_SECS = 30
 
 
@@ -598,19 +596,23 @@ def _sentinel_test_env(
     return env
 
 
-# _SPAWN_RUN_CAP_SECS: derived, not tuned. Worst-case single-test
-# composition on this channel is one _run_spawn/proc.wait budget plus at
-# most one _wait_for_path_scaled readiness gate (verified across every
+# _SPAWN_RUN_CAP_SECS: derived, not tuned. The governing ceiling is this
+# module's own pytestmark timeout, WHOLE_TREE_SCAN_TEST_TIMEOUT (2520s),
+# which overrides the --timeout=300 in scripts/orchestrator.yaml's
+# test_command key. The worst-case single-test composition on this channel
+# is _run_spawn_holding, which spends the capped budget twice, to start
+# claude and to exit, around the watchdog's: 120 + (_set_started_grace's
+# 60s cap + _WATCHDOG_RETURN_MARGIN_SECS (30)) + 120 = 330s.
+#
+# Elsewhere on this channel a test spends one _run_spawn/proc.wait budget
+# plus at most one _wait_for_path_scaled readiness gate (verified across every
 # _run_spawn call site that is followed by a _wait_for_path_scaled call:
 # _run_sibling_capture_spawn, test_sibling_mode_is_fire_and_forget, and
 # test_sibling_mode_foreground_emulator_is_fire_and_forget -- named by
 # function rather than line number, since line numbers rot as the file
-# shifts), so 120 + _READINESS_WAIT_CAP_SECS (30) = 150s, 2x headroom
-# inside the governing --timeout=300 (scripts/orchestrator.yaml's
-# test_command key -- the repo-root pyproject.toml sets no timeout and
-# shared/pyproject.toml's timeout=60 does not govern this file). Measured
-# happy path for the flaking test: 1.36-2.19s per param (n=6) at
-# load-per-core 2.2, so 120 is ~55x.
+# shifts), so 120 + _READINESS_WAIT_CAP_SECS (30) = 150s, which would fit
+# twice even inside that 300. Measured happy path for the flaking test:
+# 1.36-2.19s per param (n=6) at load-per-core 2.2, so 120 is ~55x.
 #
 # Deliberately LARGER than _READINESS_WAIT_CAP_SECS (30): a readiness-wait
 # cap is paid in full on the failure path, whereas a subprocess wall-clock
@@ -1000,12 +1002,9 @@ def test_window_close_yields_129_not_hang(
     # budget (base 15s, capped at _READINESS_WAIT_CAP_SECS -- named
     # explicitly rather than relying on _load_scaled_grace's own matching
     # default) cleanly separates pass from hang while staying well under the
-    # governing 300s pytest-timeout: this file's rootdir/configfile is the
-    # repo-root pyproject.toml (verified via `pytest --collect-only`), whose
-    # [tool.pytest.ini_options] sets no `timeout` of its own -- so
-    # shared/pyproject.toml's timeout=60 does NOT govern this file, and the
-    # real ceiling is the --timeout=300 scripts/orchestrator.yaml:17 passes.
-    # This descriptive pytest.fail still fires well before that blunt kill.
+    # governing pytest-timeout, this module's own pytestmark (see
+    # _SPAWN_RUN_CAP_SECS), so this descriptive pytest.fail fires well before
+    # that blunt kill.
     #
     # Deliberately NOT routed through _spawn_run_budget/_SPAWN_RUN_CAP_SECS
     # (task 3599): this readiness-adjacent policy (cap 30) is a separate
@@ -2058,11 +2057,11 @@ def test_wait_for_path_scaled_forwards_require_nonempty(
 
 
 def test_spawn_run_cap_leaves_headroom_inside_governing_timeout() -> None:
-    """_SPAWN_RUN_CAP_SECS must leave headroom inside the governing
-    --timeout=300 (scripts/orchestrator.yaml's test_command key) even
-    stacked with one _wait_for_path_scaled readiness gate -- the worst-case
-    single-test composition _run_sibling_capture_spawn,
-    test_sibling_mode_is_fire_and_forget, and
+    """_SPAWN_RUN_CAP_SECS must leave headroom inside test_command's
+    --timeout=300 (scripts/orchestrator.yaml), stricter than the module mark
+    that governs here, even stacked with one _wait_for_path_scaled readiness
+    gate -- the worst case outside _run_spawn_holding, which
+    _run_sibling_capture_spawn, test_sibling_mode_is_fire_and_forget, and
     test_sibling_mode_foreground_emulator_is_fire_and_forget each exercise
     (a _run_spawn call followed by a _wait_for_path_scaled call).
 

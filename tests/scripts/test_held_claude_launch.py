@@ -9,19 +9,20 @@ from __future__ import annotations
 import os
 import signal
 import subprocess
-import time
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
 
 import pytest
 from held_claude_launch import (
+    ClaudeNeverStarted,
     HeldClaude,
     WatchdogStillRunning,
     await_watchdog_return,
     run_launcher_holding,
     write_held_claude,
 )
+from shared.testing_own_time import wait_on_own_time
 
 from df_pytest_isolation import wait_pid_gone
 
@@ -43,10 +44,7 @@ def _running(launcher: Path) -> Iterator[int]:
     """Start *launcher* and yield its pid once it has created its ``ready`` file."""
     proc = subprocess.Popen([str(launcher)], process_group=0)
     try:
-        ready, deadline = launcher.parent / 'ready', time.monotonic() + GENEROUS_SECS
-        while not ready.exists():
-            assert time.monotonic() < deadline, f'{launcher} never became ready'
-            time.sleep(0.05)
+        wait_on_own_time(proc.pid, (launcher.parent / 'ready').exists, budget=GENEROUS_SECS)
         yield proc.pid
     finally:
         os.killpg(proc.pid, signal.SIGKILL)
@@ -120,6 +118,39 @@ def test_a_launcher_that_exits_before_claude_starts_returns_its_own_result(tmp_p
 
     assert result.returncode == 126, result
     assert result.stderr == b'no terminal\n', result
+
+
+def test_a_launcher_that_never_starts_claude_is_killed_and_releases_claude(tmp_path: Path) -> None:
+    claude, argv, env = _held_launch(tmp_path, 'while :; do sleep 0.1; done\n')
+
+    with pytest.raises(ClaudeNeverStarted) as raised:
+        run_launcher_holding(
+            claude, argv, env=env,
+            start_budget_secs=SHORT_SECS, watchdog_budget_secs=GENEROUS_SECS, exit_budget_secs=GENEROUS_SECS,
+        )
+
+    assert wait_pid_gone(raised.value.launcher_pid, timeout=GENEROUS_SECS)
+    assert claude.release.exists()
+
+
+def test_a_failed_launch_reports_what_the_launcher_wrote(tmp_path: Path) -> None:
+    claude, argv, env = _held_launch(tmp_path, (
+        'echo "opening a window"\n'
+        'echo "why it failed" >&2\n'
+        '( while :; do sleep 0.1; done ) &\n'
+        'claude\n'
+        'wait\n'
+    ))
+
+    with pytest.raises(WatchdogStillRunning) as raised:
+        run_launcher_holding(
+            claude, argv, env=env,
+            start_budget_secs=GENEROUS_SECS, watchdog_budget_secs=SHORT_SECS, exit_budget_secs=GENEROUS_SECS,
+        )
+
+    assert raised.value.__notes__ == [
+        "the launcher's stdout:\nopening a window\n\nthe launcher's stderr:\nwhy it failed\n"
+    ]
 
 
 def test_a_watchdog_that_never_returns_leaves_no_launcher_and_releases_claude(tmp_path: Path) -> None:
