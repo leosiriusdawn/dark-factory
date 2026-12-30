@@ -115,6 +115,12 @@
 #       against the caller's CWD (a port of reify task 9661): from a CWD holding
 #       matching names, the default protect list still protects and a pool lane
 #       is still reset, not removed
+#   W — every per-entry outcome in one pool, by the exact summary line (a port of
+#       reify task 8668's W1-W3): normal mode (W1), --disk-pressure (W2), and a
+#       dirty orphan that is also live, which must be preserved as dirty without
+#       paying the /proc walk (W3). The record gate's outcomes are
+#       test_warm_lane_gc_native.sh's Block W. reify's W4 counts increment sites
+#       in the script's source and is not ported (README.md "Delta 13")
 #
 # The former Tier-3 blocks I/J/L (terminal-task reclaim + Pass-2 boundary,
 # task 5167) were deleted when task 5326 collapsed the Pass-1 gate to the
@@ -3010,6 +3016,181 @@ assert "U3: ...and not removed as an orphan" \
     test -d "$U_WORKTREES/_lane-1"
 assert "U4: summary shows preserved=1 reset=1 removed=0 (nothing else protected or skipped)" \
     bash -c 'printf "%s\n" "$1" | grep -qE "reset=1 removed=0 preserved=1 "' _ "$OUT"
+
+# ──────────────────────────────────────────────────────────────────────────────
+# Block W — every per-entry outcome through one gate, one tally (a port of reify
+# task 8668)
+# Every entry goes through the same sequence: lane lock → precheck → live-reference
+# check → act, and ends in exactly one outcome; one tally turns the outcomes into
+# the summary line. W1 and W2 drive every outcome in one pool each and pin the
+# WHOLE stdout by string equality, so every counter and the one-line contract are
+# checked at once. W3 pins Pass 2's cost order.
+# The failure paths use selective PATH stubs rather than chmod tricks, so they
+# behave the same under uid 0: `rm` fails only for the two named target/ dirs
+# (_rm_fail_stub_body), `git` fails only `worktree remove …/task-rmfail`.
+# ──────────────────────────────────────────────────────────────────────────────
+echo ""
+echo "--- Block W: every per-entry outcome through one gate, one tally (reify task 8668) ---"
+
+W_TMP="$(mktemp -d /tmp/test-gc-w-XXXXXX)"
+_TMPDIRS+=("$W_TMP")
+W_SEED_STUB="$W_TMP/seed_stub.sh"
+_every_outcome_seed_stub_body > "$W_SEED_STUB"
+chmod +x "$W_SEED_STUB"
+W_STUB_DIR="$W_TMP/stubs"
+mkdir -p "$W_STUB_DIR"
+_rm_fail_stub_body > "$W_STUB_DIR/rm"
+{
+    printf '#!/usr/bin/env bash\nREAL_GIT=%q\n' "$(command -v git)"
+    cat << 'STUB_EOF'
+case " $* " in
+    *" worktree remove "*"/task-rmfail "*)
+        echo "fatal: simulated 'git worktree remove' failure for task-rmfail (test stub)" >&2
+        exit 128 ;;
+esac
+exec "$REAL_GIT" "$@"
+STUB_EOF
+} > "$W_STUB_DIR/git"
+chmod +x "$W_STUB_DIR/rm" "$W_STUB_DIR/git"
+
+# ── W1: normal mode, every outcome in one pool ─────────────────────────────────
+#   _merge-verify        protect-glob                     preserved
+#   notes/               not a git worktree               counted nowhere
+#   _lane-held           flock held                       preserved
+#   _lane-lockdir        <lane>.lock is a dir (F-lockdir) preserved (lock unavailable)
+#   _lane-live           cwd holder in its target/        preserved + preserved_live_ref
+#   _lane-ok             seed certifies                   reset
+#   _lane-refuse-target  seed refuses after staging       reset + reset_cold
+#   _lane-refuse-empty   seed refuses, nothing to discard reset + reset_cold
+#   _lane-discard-fail   seed refuses, discard rm fails   preserved
+#   _lane-unchanged      unwritten since its seed         skipped_unchanged
+#   task-dirty           tracked README edit              preserved (dirty WIP)
+#   task-free            clean, landed orphan             removed
+#   task-rmfail          clean, landed; remove fails      preserved
+W1="$W_TMP/w1"
+make_gc_fixture "$W1"
+W1_WT="$W1/worktrees"
+git -C "$W1/repo" worktree add -q "$W1_WT/_merge-verify"
+mkdir -p "$W1_WT/notes"
+for _w_name in _lane-held _lane-lockdir _lane-live _lane-ok _lane-refuse-target \
+        _lane-refuse-empty _lane-discard-fail _lane-unchanged; do
+    add_divergent_lane "$W1" "$_w_name"
+done
+mkdir "$W1_WT/_lane-lockdir.lock"
+make_lane_unchanged "$W1" _lane-unchanged
+for _w_name in task-dirty task-free task-rmfail; do
+    git -C "$W1/repo" worktree add -q "$W1_WT/$_w_name"
+done
+echo "dirty" >> "$W1_WT/task-dirty/README.md"
+
+# Holders, each behind a causal READY marker. `exec sleep` makes the recorded
+# PID the holder itself, so the kill below really ends it.
+W1_HELD_READY="$W1/held.ready"
+( flock -x 9 && touch "$W1_HELD_READY" && exec sleep 300 ) 9>"$W1_WT/_lane-held.lock" &
+W1_HELD_PID=$!
+_BGPIDS+=("$W1_HELD_PID")
+W1_LIVE_READY="$W1/live.ready"
+( cd "$W1_WT/_lane-live/target" && touch "$W1_LIVE_READY" && exec sleep 300 ) &
+W1_LIVE_PID=$!
+_BGPIDS+=("$W1_LIVE_PID")
+assert "W1 fixture: _lane-held's flock is provably held before the sweep (causal barrier)" \
+    _wait_for_reader_lock "$W1_HELD_READY" 150
+assert "W1 fixture: _lane-live's cwd holder is provably running before the sweep (causal barrier)" \
+    _wait_for_reader_lock "$W1_LIVE_READY" 150
+
+export SEED_LOG="$W1/seed_calls.log"
+PATH="$W_STUB_DIR:$PATH" run_helper reclaim \
+    --worktrees-dir "$W1_WT" \
+    --base-target "$W1/base/target" \
+    --seed-script "$W_SEED_STUB"
+
+assert "W1: exit 0" test "$RC" -eq 0
+assert_out_is "W1" \
+    "reclaim: reset=3 removed=1 preserved=7 preserved_live_ref=1 preserved_assigned=0 downgraded_assigned=0 reset_cold=2 skipped_unchanged=1"
+for _w_frag in \
+        "preserving _lane-held: live consumer (flock held)" \
+        "preserving _lane-lockdir: lane lock unavailable (lane_lock_acquire rc 1)" \
+        "preserving _lane-live: live consumer (process reference)" \
+        "skipping unchanged lane: _lane-unchanged" \
+        "discard failed for _lane-discard-fail" \
+        "preserving task-dirty: dirty WIP" \
+        "remove failed for task-rmfail; continuing"; do
+    assert_err_has "W1" "$_w_frag"
+done
+assert "W1: the seed ran (its log names _lane-ok), so the next check is not vacuous" \
+    bash -c 'grep -qF "/_lane-ok " "$1"' _ "$SEED_LOG"
+assert "W1: the seed log has no _lane-unchanged or _lane-live line" \
+    bash -c '! grep -qE "/_lane-(unchanged|live) " "$1"' _ "$SEED_LOG"
+assert "W1: orphan task-free was removed" bash -c '[ ! -e "$1" ]' _ "$W1_WT/task-free"
+assert "W1: dirty orphan task-dirty is still present" test -d "$W1_WT/task-dirty"
+
+kill "$W1_HELD_PID" "$W1_LIVE_PID" 2>/dev/null || true
+wait "$W1_HELD_PID" "$W1_LIVE_PID" 2>/dev/null || true
+_BGPIDS=()  # clear so EXIT cleanup does not re-kill a possibly-reused PID
+
+# ── W2: --disk-pressure — the rm branch, and the unchanged-lane gate is off ────
+#   _lane-dp-ok          rm succeeds                      reset
+#   _lane-rmfail         the rm stub fails its target rm  preserved
+#   _lane-dp-unchanged   a valid unchanged stamp          reset (precheck off)
+W2="$W_TMP/w2"
+make_gc_fixture "$W2"
+for _w_name in _lane-dp-ok _lane-rmfail _lane-dp-unchanged; do
+    add_divergent_lane "$W2" "$_w_name"
+done
+make_lane_unchanged "$W2" _lane-dp-unchanged
+
+export SEED_LOG="$W2/seed_calls.log"
+PATH="$W_STUB_DIR:$PATH" run_helper reclaim \
+    --worktrees-dir "$W2/worktrees" \
+    --base-target "$W2/base/target" \
+    --seed-script "$W_SEED_STUB" \
+    --disk-pressure
+
+assert "W2: exit 0" test "$RC" -eq 0
+assert_out_is "W2" \
+    "reclaim: reset=2 removed=0 preserved=1 preserved_live_ref=0 preserved_assigned=0 downgraded_assigned=0 reset_cold=0 skipped_unchanged=0"
+assert "W2: _lane-dp-unchanged's target/ is gone (the precheck is off under --disk-pressure)" \
+    bash -c '[ ! -e "$1" ]' _ "$W2/worktrees/_lane-dp-unchanged/target"
+assert "W2: _lane-rmfail's target/ survives (the rm stub fired)" \
+    test -f "$W2/worktrees/_lane-rmfail/target/DIVERGENT_MARKER"
+assert "W2: the seed was never invoked (log absent or empty)" \
+    bash -c '[ ! -s "$1" ]' _ "$SEED_LOG"
+assert_err_has "W2" "disk-pressure reset failed for _lane-rmfail"
+
+# ── W3: a dirty orphan that is ALSO live — _is_reclaimable runs first ─────────
+# Pass 2 runs the cheap git pair before the /proc walk, so a dirty orphan is
+# preserved as dirty and never reaches the live-reference check.
+W3="$W_TMP/w3"
+make_gc_fixture "$W3"
+W3_ORPHAN="$W3/worktrees/task-dirty-live"
+git -C "$W3/repo" worktree add -q "$W3_ORPHAN"
+echo "dirty" >> "$W3_ORPHAN/README.md"
+W3_READY="$W3/live.ready"
+( cd "$W3_ORPHAN" && touch "$W3_READY" && exec sleep 300 ) &
+W3_LIVE_PID=$!
+_BGPIDS+=("$W3_LIVE_PID")
+assert "W3 fixture: the cwd holder is provably running before the sweep (causal barrier)" \
+    _wait_for_reader_lock "$W3_READY" 150
+# Control: the holder IS a live reference, so the absence check below can fail.
+assert "W3 control: live_ref_present sees the holder in task-dirty-live" \
+    bash -c 'source "$1" && live_ref_present "$2"' _ "$WARM_LANE_SCRIPTS_DIR/lib_live_refs.sh" "$W3_ORPHAN"
+
+export SEED_LOG="$W3/seed_calls.log"
+run_helper reclaim \
+    --worktrees-dir "$W3/worktrees" \
+    --base-target "$W3/base/target" \
+    --seed-script "$W_SEED_STUB"
+
+assert "W3: exit 0" test "$RC" -eq 0
+assert_out_is "W3" \
+    "reclaim: reset=0 removed=0 preserved=1 preserved_live_ref=0 preserved_assigned=0 downgraded_assigned=0 reset_cold=0 skipped_unchanged=0"
+assert_err_has "W3" "preserving task-dirty-live: dirty WIP"
+assert "W3: no live-reference preserve line for task-dirty-live (_is_reclaimable ran first)" \
+    bash -c '! grep -qF "task-dirty-live: live consumer (process reference)" <<< "$1"' _ "$ERR_OUT"
+
+kill "$W3_LIVE_PID" 2>/dev/null || true
+wait "$W3_LIVE_PID" 2>/dev/null || true
+_BGPIDS=()  # clear so EXIT cleanup does not re-kill a possibly-reused PID
 
 # ─────────────────────────────────────────────────────────────────────────────
 # Block TRASH: shared-trash litter guard (task 5612). Two asserts, deliberately

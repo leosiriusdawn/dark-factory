@@ -65,6 +65,11 @@
 #       since the seed, a moved generation, a missing or untrustworthy stamp,
 #       no target/, no python3 — resets as before; --disk-pressure and an assigned record
 #       both take precedence over the skip (README.md "Delta 14")
+#   W — the record gate through the same one-token-per-entry tally as
+#       test_warm_lane_gc.sh's Block W (task 14403): a pool of records ending in
+#       every outcome a downgraded lane can reach (WR1), both --disk-pressure
+#       endings of a fresh assigned lane (WR2), each by the exact summary line;
+#       and a degraded /proc warned about once per run, not once per lane (WR3)
 #   L — the lane lock is RELEASED, not just closed: a process the seed left
 #       behind still holds a dup of FD 8, and the lane must be free all the same
 #       (task 14403)
@@ -1154,40 +1159,19 @@ V_SEED_STUB="$V_ROOT/seed_stub.sh"
 _seed_stub_body > "$V_SEED_STUB"
 chmod +x "$V_SEED_STUB"
 
-# make_seed_stamp LANE BASE_GEN EXITED_AT — write LANE's stamp where reify's
-# seed_stamp_path puts it, in write_seed_stamp's one-line json.dumps shape plus
-# base_gen. A BASE_GEN of `-` omits the key. EXITED_AT is interpolated as a RAW
-# JSON value, so a case can pass `true` or a quoted string.
-make_seed_stamp() {
-    local lane="$1" base_gen="$2" exited_at="$3" real gen_field=''
-    real="$(readlink -f -- "$lane")"
-    if [ "$base_gen" != "-" ]; then
-        gen_field=", \"base_gen\": \"$base_gen\""
-    fi
-    printf '{"schema": "reify.lane-seed/1", "seed_id": "0123456789abcdef", "lane_dir": "%s", "mode": "fresh-checkout", "started_at": %s, "exited_at": %s%s}\n' \
-        "$real" "$((V_EXITED - 10))" "$exited_at" "$gen_field" > "$real.seed-stamp.json"
-}
-
 # make_seed_stamp_raw LANE TEXT — write arbitrary bytes as LANE's stamp.
 make_seed_stamp_raw() {
     printf '%s' "$2" > "$(readlink -f -- "$1").seed-stamp.json"
 }
 
 # _make_v_lane ROOT — make_gc_fixture plus _lane-1, whose target/ carries the
-# probed cargo layout and a DIVERGENT_MARKER (the "target/ was left alone"
-# witness), with every directory under target/ aged to V_AGED.
+# probed cargo layout, aged to V_AGED, and a DIVERGENT_MARKER (the "target/ was
+# left alone" witness).
 _make_v_lane() {
-    local root="$1" lane="$1/worktrees/_lane-1"
-    make_gc_fixture "$root"
-    git -C "$root/repo" worktree add -q "$lane"
-    mkdir -p "$lane/target/debug/deps" "$lane/target/debug/.fingerprint" \
-        "$lane/target/debug/build" "$lane/target/debug/incremental" "$lane/target/tmp"
-    touch "$lane/target/DIVERGENT_MARKER"
-    find "$lane/target" -type d -exec touch -d "@$V_AGED" {} +
+    make_gc_fixture "$1"
+    add_divergent_lane "$1" _lane-1
+    age_cargo_target "$1/worktrees/_lane-1/target" "$V_AGED"
 }
-
-# _current_gen ROOT — the exact string gc compares base_gen against.
-_current_gen() { readlink -f "$1/base/target"; }
 
 # _run_v ROOT [EXTRA-ARGS...] — reclaim ROOT's mount with the logging seed stub,
 # which logs to ROOT/seed_calls.log.
@@ -1402,6 +1386,142 @@ assert "V9: target/ is untouched (divergent marker still present)" \
     test -f "$V9_ROOT/worktrees/_lane-1/target/DIVERGENT_MARKER"
 assert "V9: summary carries skipped_unchanged=1" \
     bash -c 'printf "%s\n" "$1" | grep -qE " skipped_unchanged=1( |$)"' _ "$OUT"
+
+# ──────────────────────────────────────────────────────────────────────────────
+# Block W — the record gate through the one tally (task 14403)
+#
+# test_warm_lane_gc.sh's Block W drives every outcome reify's gc has. This is the
+# half reify's gc lacks: the record gate can stop a lane, or DOWNGRADE its record
+# and let the lane go on to any other outcome. So downgraded_assigned= is counted
+# beside a lane's outcome, never instead of it, and the exact line pins both.
+# ──────────────────────────────────────────────────────────────────────────────
+echo ""
+echo "--- Block W: the record gate through the one tally (task 14403) ---"
+
+W_TMP="$(mktemp -d /tmp/test-gc-wr-XXXXXX)"
+_TMPDIRS+=("$W_TMP")
+W_SEED_STUB="$W_TMP/seed_stub.sh"
+_every_outcome_seed_stub_body > "$W_SEED_STUB"
+chmod +x "$W_SEED_STUB"
+W_STUB_DIR="$W_TMP/stubs"
+mkdir -p "$W_STUB_DIR"
+_rm_fail_stub_body > "$W_STUB_DIR/rm"
+chmod +x "$W_STUB_DIR/rm"
+
+# ── WR1: normal mode, every ending of a recorded lane in one pool ─────────────
+#   _lane-fresh          assigned now                       preserved_assigned
+#   _lane-ok             assigned, stale; seed certifies    downgraded, reset
+#   _lane-refuse-target  assigned, stale; seed refuses      downgraded, reset_cold
+#   _lane-live           assigned, stale; cwd holder        downgraded, preserved_live_ref
+#   _lane-unchanged      assigned, stale; unchanged         downgraded, skipped_unchanged
+#   _lane-released       released                           reset
+#   _lane-corrupt        an unparseable record              reset, with its warn
+WR1="$W_TMP/wr1"
+make_gc_fixture "$WR1"
+for _w_name in _lane-fresh _lane-ok _lane-refuse-target _lane-live _lane-unchanged \
+        _lane-released _lane-corrupt; do
+    add_divergent_lane "$WR1" "$_w_name"
+done
+make_lane_unchanged "$WR1" _lane-unchanged
+make_lane_state "$WR1/worktrees" _lane-fresh assigned 14403
+for _w_name in _lane-ok _lane-refuse-target _lane-live _lane-unchanged; do
+    make_lane_state "$WR1/worktrees" "$_w_name" assigned 14404 '' "$SA_STALE_TS"
+done
+make_lane_state "$WR1/worktrees" _lane-released released
+make_lane_state_raw "$WR1/worktrees" _lane-corrupt '{"lane": "_lane-corrupt", "note": "truncated write'
+
+# `exec sleep` makes the recorded pid the holder itself, so the kill ends it.
+WR1_READY="$WR1/live.ready"
+( cd "$WR1/worktrees/_lane-live/target" && touch "$WR1_READY" && exec sleep 300 ) &
+WR1_LIVE_PID=$!
+_BGPIDS+=("$WR1_LIVE_PID")
+assert "WR1 fixture: _lane-live's cwd holder is running before the sweep (causal barrier)" \
+    _wait_for_reader_lock "$WR1_READY" 150
+
+export SEED_LOG="$WR1/seed_calls.log"
+run_helper reclaim \
+    --worktrees-dir "$WR1/worktrees" \
+    --base-target "$WR1/base/target" \
+    --seed-script "$W_SEED_STUB"
+
+assert "WR1: exit 0" test "$RC" -eq 0
+assert_out_is "WR1" \
+    "reclaim: reset=4 removed=0 preserved=2 preserved_live_ref=1 preserved_assigned=1 downgraded_assigned=4 reset_cold=1 skipped_unchanged=1"
+for _w_frag in \
+        "preserving _lane-fresh: assigned to task 14403 (state=assigned)" \
+        "downgrading record gate for _lane-ok: " \
+        "downgrading record gate for _lane-refuse-target: " \
+        "downgrading record gate for _lane-live: " \
+        "downgrading record gate for _lane-unchanged: " \
+        "preserving _lane-live: live consumer (process reference)" \
+        "skipping unchanged lane: _lane-unchanged" \
+        "discarded uncertified target/: $WR1/worktrees/_lane-refuse-target/target" \
+        "_lane-corrupt: lane-state record is present but unparseable-record"; do
+    assert_err_has "WR1" "$_w_frag"
+done
+assert "WR1: the seed was invoked for exactly the four lanes that were reset" \
+    bash -c '[ "$(sed -E "s:.*/worktrees/([^ ]+) .*:\1:" "$1" | LC_ALL=C sort | tr "\n" " ")" = "$2" ]' _ \
+    "$SEED_LOG" "_lane-corrupt _lane-ok _lane-refuse-target _lane-released "
+
+kill "$WR1_LIVE_PID" 2>/dev/null || true
+wait "$WR1_LIVE_PID" 2>/dev/null || true
+_BGPIDS=()  # clear so EXIT cleanup does not re-kill a possibly-reused PID
+
+# ── WR2: --disk-pressure, both endings of a FRESH assigned lane ───────────────
+#   _lane-dp-ok   rm succeeds                 downgraded, reset
+#   _lane-rmfail  the rm stub fails its rm    downgraded, preserved
+WR2="$W_TMP/wr2"
+make_gc_fixture "$WR2"
+for _w_name in _lane-dp-ok _lane-rmfail; do
+    add_divergent_lane "$WR2" "$_w_name"
+    make_lane_state "$WR2/worktrees" "$_w_name" assigned 14403
+done
+
+export SEED_LOG="$WR2/seed_calls.log"
+PATH="$W_STUB_DIR:$PATH" run_helper reclaim \
+    --worktrees-dir "$WR2/worktrees" \
+    --base-target "$WR2/base/target" \
+    --seed-script "$W_SEED_STUB" \
+    --disk-pressure
+
+assert "WR2: exit 0" test "$RC" -eq 0
+assert_out_is "WR2" \
+    "reclaim: reset=1 removed=0 preserved=1 preserved_live_ref=0 preserved_assigned=0 downgraded_assigned=2 reset_cold=0 skipped_unchanged=0"
+for _w_frag in \
+        "downgrading record gate for _lane-dp-ok: --disk-pressure emergency override" \
+        "downgrading record gate for _lane-rmfail: --disk-pressure emergency override" \
+        "disk-pressure reset failed for _lane-rmfail"; do
+    assert_err_has "WR2" "$_w_frag"
+done
+
+# ── WR3: a degraded /proc is reported once per run, not once per lane ─────────
+# lib_live_refs.sh warns once per process, through a shell variable, so a gc that
+# handles each lane in a subshell has to have probed before the first one.
+WR3="$W_TMP/wr3"
+make_gc_fixture "$WR3"
+add_divergent_lane "$WR3" _lane-1
+add_divergent_lane "$WR3" _lane-2
+WR3_STUB_DIR="$WR3/stubs"
+mkdir -p "$WR3_STUB_DIR"
+{
+    printf '#!/usr/bin/env bash\nREAL_READLINK=%q\n' "$(command -v readlink)"
+    cat << 'STUB_EOF'
+[ "$*" = /proc/self/cwd ] && exit 1
+exec "$REAL_READLINK" "$@"
+STUB_EOF
+} > "$WR3_STUB_DIR/readlink"
+chmod +x "$WR3_STUB_DIR/readlink"
+
+export SEED_LOG="$WR3/seed_calls.log"
+PATH="$WR3_STUB_DIR:$PATH" run_helper reclaim \
+    --worktrees-dir "$WR3/worktrees" \
+    --base-target "$WR3/base/target" \
+    --seed-script "$W_SEED_STUB"
+
+assert_out_is "WR3 (both lanes went through the live-reference check)" \
+    "reclaim: reset=2 removed=0 preserved=0 preserved_live_ref=0 preserved_assigned=0 downgraded_assigned=0 reset_cold=0 skipped_unchanged=0"
+assert "WR3: 'live-ref scan DEGRADED' is on stderr exactly once" \
+    bash -c '[ "$(grep -cF "live-ref scan DEGRADED" <<< "$1")" = 1 ]' _ "$ERR_OUT"
 
 # ──────────────────────────────────────────────────────────────────────────────
 # Block L — a process the seed left behind does not keep the lane locked
