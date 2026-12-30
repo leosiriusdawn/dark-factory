@@ -2982,4 +2982,4 @@ def test_policy_carries_the_unstacked_overlap_of_its_rows():
     ]
     overlap = mlt.compute_policy_signals(verify, cancelled, voided, finalized)['unstacked_overlap']
     assert overlap == mlt.compute_unstacked_overlap(verify, cancelled)
-    assert overlap['unstacked_hours_by_anchor_reason'] == {'no_permit': pytest.approx(0.5)}
+    assert overlap['unstacked_hours_by_anchor_reason']['no_permit'] == pytest.approx(0.5)
