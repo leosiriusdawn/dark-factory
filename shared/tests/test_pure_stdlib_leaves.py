@@ -34,13 +34,17 @@ DESIGN.
     needed. A pydantic-injected ``cython_runtime`` is correctly flagged.
   - One child, ``leading_pure_leaves``, vouches for every leaf before the first
     impure one. It drops each loaded ``shared`` module between leaves, so each
-    leaf is imported first, as in its own interpreter, and one that cannot be,
-    because of an import cycle, is still caught. It stops at the first leaf that
-    leaks or fails to import: what that leaf loaded stays loaded, and would hide
-    the same leak in a later one.
+    leaf is imported with no other ``shared`` module loaded, and one that cannot
+    be, because of an import cycle, is still caught. Stdlib modules stay loaded,
+    so a leaf that uses a stdlib submodule it never imports is NOT caught once
+    an earlier leaf has imported that submodule. The child stops at the first
+    leaf that leaks or fails to import: what that leaf loaded stays loaded, and
+    would hide the same leak in a later one.
   - Parametrized per leaf, so a regression names the offending module rather
     than failing the package as a whole. A leaf that child did not vouch for is
-    measured in a child of its own.
+    measured in a child of its own. A leaf that breaks the shared child itself,
+    by printing, exiting or hanging at import, leaves every leaf unvouched for,
+    so its own case still names it.
 
 References:
   - shared/tests/test_verify_admission.py:188 (``python -c`` child pattern)
@@ -272,8 +276,14 @@ def _third_party_after_import(target: str) -> list[str]:
 
 
 def leading_pure_leaves(leaves: Sequence[str]) -> list[str]:
-    """The *leaves*, in order, that one fresh interpreter proves pure, up to the first that is not."""
-    pure = run_python_child(_LEADING_PURE_CHILD_SRC, *(f'shared.{leaf}' for leaf in leaves))
+    """The *leaves*, in order, that one fresh interpreter proves pure, up to the first that is not.
+
+    None of them when that interpreter dies, hangs or garbles its report.
+    """
+    try:
+        pure = run_python_child(_LEADING_PURE_CHILD_SRC, *(f'shared.{leaf}' for leaf in leaves))
+    except (AssertionError, subprocess.TimeoutExpired, json.JSONDecodeError):
+        return []
     return [target.removeprefix('shared.') for target in pure]
 
 
@@ -290,6 +300,23 @@ def leaves_vouched_for() -> frozenset[str]:
 def test_one_interpreter_vouches_for_the_leaves_before_the_first_impure_one(leaves, vouched_for):
     """``config_models`` imports pydantic, which stays loaded, so nothing after it is vouched for."""
     assert leading_pure_leaves(leaves) == vouched_for
+
+
+@pytest.mark.parametrize('import_time_code', [
+    pytest.param('print("hello")', id='prints'),
+    pytest.param('import os; os._exit(0)', id='exits-clean'),
+    pytest.param('import os; os._exit(3)', id='exits-nonzero'),
+])
+def test_no_leaf_is_vouched_for_when_one_breaks_the_shared_interpreter(import_time_code, tmp_path, monkeypatch):
+    """Raising here would fail every leaf's case at setup and name none of them."""
+    package = tmp_path / 'shared'
+    package.mkdir()
+    for name, source in {'__init__': '', 'quiet': '', 'breaks_the_child': import_time_code}.items():
+        (package / f'{name}.py').write_text(source, encoding='utf-8')
+    monkeypatch.setattr(sys.modules[__name__], '_SRC', tmp_path)
+
+    assert leading_pure_leaves(['quiet']) == ['quiet']
+    assert leading_pure_leaves(['quiet', 'breaks_the_child']) == []
 
 
 @pytest.mark.parametrize('leaf', PURE_STDLIB_LEAVES)
