@@ -220,6 +220,14 @@ class TestAHold:
 
     def test_goes_back_to_recovery_when_an_operator_orders_a_retry(self) -> None:
         retried = _after(_after(record_in(S.HELD), ESCALATED), RETRY, by=Owner.OPERATOR)
+    def test_for_an_unknown_protocol_ends_once_a_controller_that_knows_it_runs(self) -> None:
+        reconciling = _after(record_in(S.RUNNING), LOST)
+        held = _after(reconciling, UNREACHABLE.model_copy(update={'reason': HoldReason.PROTOCOL_UNSUPPORTED}))
+        sealed = _after(held, result_sealed(held.ref), UNREACHABLE)
+        for record, work in ((held, Step.PROBE), (sealed, Step.COLLECT)):
+            assert _decide(record, protocols=()).step is Step.ESCALATE
+            assert _decide(record).step is work
+
         assert _decide(retried).step is Step.PROBE
 
     def test_a_retried_conflict_is_published_again(self) -> None:

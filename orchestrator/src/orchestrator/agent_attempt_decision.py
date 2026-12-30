@@ -52,8 +52,6 @@ class RecoveryStep(StrEnum):
 
 
 _UNFENCED: Final = frozenset({RecoveryStep.NOTHING, RecoveryStep.REAP})
-_WAITS_FOR_A_HUMAN: Final = frozenset({HoldReason.PUBLICATION_CONFLICT, HoldReason.PROTOCOL_UNSUPPORTED})
-"""The holds that trying again cannot end."""
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -172,7 +170,7 @@ def _obstacle(
 ) -> tuple[HoldReason, str] | None:
     """Why recovery cannot go on by itself, or None while it can."""
     held = record.require_hold() if record.state is AttemptState.HELD else None
-    if held is not None and held.retry is None and held.cause.reason in _WAITS_FOR_A_HUMAN:
+    if held is not None and held.retry is None and held.cause.reason is HoldReason.PUBLICATION_CONFLICT:
         return held.cause.reason, 'trying again cannot help'
     pinned = record.pins.protocol
     if record.stored is None and pinned not in protocols:
