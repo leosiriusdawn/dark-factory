@@ -124,7 +124,9 @@ if TYPE_CHECKING:
     from fused_memory.reconciliation.harness import ReconciliationHarness
     from fused_memory.reconciliation.sqlite_watchdog import SqliteWatchdog
     from fused_memory.server.embedded_uvicorn import EmbeddedUvicornServer
+    from fused_memory.server.related_notes import RelatedNotes
     from fused_memory.server.triage_controller import TriageController
+    from fused_memory.server.triage_latency import LatencyLog
 
 # Logging
 LOG_FORMAT = '%(asctime)s - %(name)s - %(levelname)s - %(message)s'
@@ -1036,6 +1038,7 @@ async def run_server():
     markup_residue_spool = MarkupResidueSpool(resolve_data_dir(config) / 'markup_residue')
 
     # Create MCP server with both memory and task tools
+    triage_latency = triage_controller.latency if triage_controller else None
     mcp = create_mcp_server(
         memory_service, task_interceptor, write_journal,
         reconciliation_harness=reconciliation_harness,
@@ -1056,6 +1059,8 @@ async def run_server():
         triage_writer=build_triage_writer(
             triage_controller, memory_service,
         ) if triage_controller else None,
+        related_notes=build_related_notes(config, memory_service, write_journal, triage_latency),
+        triage_latency=triage_latency,
     )
 
     # The ToolManager.call_tool wrappers, in the ONE order that works. The
@@ -1426,6 +1431,25 @@ async def start_triage_controller(
     return await open_or_baseline(
         config, data_dir=resolve_data_dir(config), memory_service=memory_service, journal=journal,
         operator_root=operator_root,
+    )
+
+
+def build_related_notes(
+    config: FusedMemoryConfig, memory_service: MemoryService, journal: WriteJournal, latency: LatencyLog | None,
+) -> RelatedNotes | None:
+    """The related-note decoration of every read, timed into *latency*; None unless ``triage_rollout.enabled``.
+
+    It asks for no controller: a rollout that failed to open files no new note
+    apart, but the warnings already filed must stay visible. The emergency
+    switch ``triage_rollout.suspend_related_notes`` is read live per reply.
+    """
+    if not config.triage_rollout.enabled:
+        return None
+    from fused_memory.server.related_notes import RelatedNotes
+
+    return RelatedNotes(
+        journal.related_note_index_store(), memory_service,
+        reads_suppressed=lambda: config.triage_rollout.suspend_related_notes, timer=latency,
     )
 
 

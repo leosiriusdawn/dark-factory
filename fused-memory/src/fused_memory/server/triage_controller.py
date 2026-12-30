@@ -98,6 +98,7 @@ from fused_memory.server.triage_evaluation import (
     evaluate_once,
 )
 from fused_memory.server.triage_freeze import current_freeze, drifted_fields
+from fused_memory.server.triage_latency import LatencyLog
 from fused_memory.server.triage_observer import ParentReader, TriageObserver
 from fused_memory.server.triage_separation_checks import SeparationChecks, related_note_reader
 from fused_memory.server.triage_worker import TickReport, WorkerPasses
@@ -280,6 +281,7 @@ class TriageController:
         audit_ledger: AuditLedger,
         observer: TriageObserver,
         candidates: CandidateLane,
+        latency: LatencyLog,
         passes: WorkerPasses,
         inputs: InputsSource,
         operator_root: str | None,
@@ -295,6 +297,8 @@ class TriageController:
         self.observer = observer
         #: The one candidate budget and back-off, shared by the worker and the live writer.
         self.candidates = candidates
+        #: Where the server notes how long adds and decorated reads take.
+        self.latency = latency
         self._passes = passes
         self._inputs = inputs
         self._operator_root = operator_root
@@ -349,7 +353,7 @@ class TriageController:
                 )
             controller = cls(
                 config=config, memory_service=memory_service, store=store, control=control, audit_ledger=ledger,
-                observer=observer, candidates=candidates,
+                observer=observer, candidates=candidates, latency=LatencyLog(store.measurements, clock=clock),
                 passes=WorkerPasses(
                     store, observer, candidates, config=config.triage_rollout,
                     checks=SeparationChecks(

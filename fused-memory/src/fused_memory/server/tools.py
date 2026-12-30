@@ -4433,7 +4433,7 @@ def create_mcp_server(
                 decision=triage_decision,
                 caller_controls=caller_controls,
                 dual_write=dual_write,
-                previews_readable=related_notes is not None,
+                previews_readable=related_notes is not None and related_notes.showing(),
             ))
         write_meta = cleaned_meta
         if attached_to is not None:

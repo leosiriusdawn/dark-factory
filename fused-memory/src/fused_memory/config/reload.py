@@ -368,6 +368,10 @@ RELOADABLE_FIELDS: frozenset[str] = frozenset({
     # phase; every other triage_rollout leaf is restart-only. A restart-only kill
     # switch is no kill switch.
     'triage_rollout.suspend_overrides',
+    # The emergency read switch, read live per reply by the RelatedNotes that
+    # server/main.py::build_related_notes makes. Existing related notes stay
+    # readable after the rollout stops, so hiding one needs its own switch.
+    'triage_rollout.suspend_related_notes',
 })
 
 # The nested submodels (``section.submodel``) whose own leaves are reloaded one by
