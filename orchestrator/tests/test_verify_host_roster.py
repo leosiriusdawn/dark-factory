@@ -97,16 +97,23 @@ class TestEnabledInFreshOnly:
         assert _change(plan, 'box').action == 'undrain'
         assert plan.runners_to_write == (fresh_box,)
 
-    @pytest.mark.parametrize(
-        'live', [pytest.param([_runner('box', enabled=False)], id='disabled'), pytest.param([], id='removed')],
-    )
-    def test_a_draining_host_enabled_again_under_another_identity_is_refused(self, live):
+    def test_a_draining_host_enabled_again_under_another_identity_is_refused(self):
+        live = [_runner('box', enabled=False)]
+
         plan = _plan(live, [_runner('box', ssh_host='elsewhere')], draining=frozenset({'box'}))
 
         change = _change(plan, 'box')
         assert change.action == 'refused'
         assert 'still draining under its old identity' in change.reason
         assert plan.runners_to_write == tuple(live)
+
+    def test_a_host_removed_while_draining_and_put_back_is_refused_for_its_removal(self):
+        plan = _plan([], [_runner('box')], draining=frozenset({'box'}))
+
+        change = _change(plan, 'box')
+        assert change.action == 'refused'
+        assert 'its removal dropped the entry it runs under' in change.reason
+        assert plan.runners_to_write == ()
 
 
 class TestEnabledInLiveOnly:

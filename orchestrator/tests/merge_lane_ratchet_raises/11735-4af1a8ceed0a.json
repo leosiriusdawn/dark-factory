@@ -1,0 +1,30 @@
+{
+  "task_id": "11735",
+  "reason": "Review defect review:11735:e9d4dfd10aa5: a request whose cancel failed must survive its host's retirement, so HostQuarantine keeps it and gates the admission bench and its operator clear on that request having ended; the battery watch also re-checks membership after its read. New guards, no refactor.",
+  "measures": [
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/host_quarantine.py",
+      "baseline": 153,
+      "current": 162
+    },
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/host_quarantine.py::HostQuarantine::_forget_dropped_host",
+      "baseline": 5,
+      "current": 7
+    },
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/host_quarantine.py::HostQuarantine::clear",
+      "baseline": 7,
+      "current": 10
+    },
+    {
+      "measure": "total:cognitive",
+      "key": "<cluster>",
+      "baseline": 7363,
+      "current": 7372
+    }
+  ]
+}

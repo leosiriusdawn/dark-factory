@@ -45,6 +45,10 @@ _STILL_DRAINING = (
     'still draining under its old identity; reload again once its running verify has '
     'finished and it has left, or add it under a new name'
 )
+_REMOVED_WHILE_DRAINING = (
+    'still draining, and its removal dropped the entry it runs under, so it cannot be undrained; '
+    'reload again once its running verify has finished and it has left, or add it under a new name'
+)
 
 
 @dataclass(frozen=True)
@@ -140,8 +144,10 @@ def _entering(
             name, 'admit', fresh,
             'enabled: benched in class admission until ensure-gate passes and a probe is clean',
         )
-    changed = _changed_fields(IDENTITY_FIELDS, live, fresh) if live is not None else ()
-    if live is None or changed:
+    if live is None:
+        return HostChange(name, 'refused', live, _REMOVED_WHILE_DRAINING)
+    changed = _changed_fields(IDENTITY_FIELDS, live, fresh)
+    if changed:
         return HostChange(name, 'refused', live, _STILL_DRAINING, changed)
     return HostChange(name, 'undrain', fresh, 'enabled again while draining: it keeps its running lease')
 

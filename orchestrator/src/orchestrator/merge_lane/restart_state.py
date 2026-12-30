@@ -206,7 +206,7 @@ ENTRIES: Entries = (
         '_unreachable_escalate_after_secs', '_verify_hosts'), WIRED),
     *_held('host_quarantine.py', 'HostQuarantine', (
         '_disk_probes_without_a_floor', '_divergence_benched', '_reprobe_last_info', '_runner_quarantine',
-        '_runner_unavailable', '_skew_benches'), HOSTS),
+        '_runner_unavailable', '_skew_benches', '_unresolved_cancels'), HOSTS),
     *_held('host_quarantine.py', 'HostQuarantine', ('_draining_since',), OBSERVED),
     *_held('host_quarantine.py', 'HostQuarantine', ('_last_gate_reap_at',), PROCESS),
     *_held('host_quarantine.py', 'HostQuarantine', ('_gate_reaper_watch',), COMPONENT),

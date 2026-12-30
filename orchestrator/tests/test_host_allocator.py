@@ -2886,13 +2886,13 @@ async def _no_sleep(_secs: float) -> None:
 
 
 class _DropLog:
-    """Records the allocator's on_dropped(name, parked_at_retire) calls."""
+    """Records the allocator's on_dropped(runner, parked_at_retire) calls, by host name."""
 
     def __init__(self) -> None:
         self.calls: list[tuple[str, bool]] = []
 
-    def __call__(self, name: str, parked_at_retire: bool) -> None:
-        self.calls.append((name, parked_at_retire))
+    def __call__(self, runner, parked_at_retire: bool) -> None:
+        self.calls.append((runner.name, parked_at_retire))
 
 
 def _membership_allocator(*remotes, quarantine=None):
@@ -3046,6 +3046,23 @@ class TestHostAllocatorMembership:
         assert again is not None
         await alloc.release(again)
         assert not alloc.is_busy('laptop')
+
+    async def test_a_claimant_cancelled_after_its_handover_on_a_retired_host_lets_the_host_leave(self):
+        import asyncio
+
+        alloc, dropped = _membership_allocator(_FakeRemoteRunner('laptop'))
+        holder = alloc.acquire_remote(name='laptop')
+        assert holder is not None
+        claimant = await _parked_on_remote(alloc, 'laptop')
+        await alloc.release(holder)
+        assert alloc.retire('laptop') == 'draining'
+
+        claimant.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await claimant
+
+        assert dropped.calls == [('laptop', False)]
+        assert 'laptop' not in alloc.host_names
 
     async def test_a_claim_on_a_draining_host_is_refused_at_once(self):
         from orchestrator.verify_runner import HostRetired

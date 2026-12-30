@@ -4044,14 +4044,15 @@ orchestrator restart, or via the operator clear. A transport failure never
 makes a bench sticky and never downgrades a skew bench.
 
 The operator clear is the escalation MCP tool
-`clear_verify_host_quarantine(host)`. It frees the host without probing it
+`clear_verify_host_quarantine(host)`. It frees the host without probing its health
 (use it once the cause is fixed), resolves the open unreachability, skew and
 low-disk L1s, and returns `{host, cleared, quarantine_class, was_sticky, bench_reason,
 benched_since}`, plus `reason` only when nothing was cleared. `bench_reason`
 and `benched_since` describe the bench the clear found, even when it did not
 clear it (None when the host was not benched), and a clear drops a divergence bench's stored reason. A PARKED
 slot is still freed only after a clean probe shows no stale verify running
-there. Like a restart, a clear resets the host's per-commit sticky count, so
+there, and an `admission` bench only once `ensure-gate` passes on the host and
+no verify whose cancel failed before the host was retired still runs there. Like a restart, a clear resets the host's per-commit sticky count, so
 its next skew bench is a first one again.
 
 **When a drift check runs** (task 11001). Every
@@ -4196,10 +4197,13 @@ you.
 - **Into service:** set `enabled: true` (or add the host) and reload. The host
   joins benched in class `admission` and takes no verify until a reprobe sweep
   (at most `verify_host_reprobe_interval_s`, default 120 s, later) finds
-  `ensure-gate` passing and the host probing clean, or until
-  `clear_verify_host_quarantine(host)`. While it stays unreachable it alarms
+  `ensure-gate` passing and, when a cancel failed on the host before it was
+  retired, that cancelled verify no longer running there.
+  `clear_verify_host_quarantine(host)` runs the same two checks at once. While it stays unreachable it alarms
   on the unreachable ladder (`verify_host_unreachable`). Enabling a draining
-  host again (`undrain`) keeps its running lease.
+  host again (`undrain`) keeps its running lease, but only when it was
+  disabled with `enabled: false`: a host removed from the roster while it
+  drains is refused until it has left.
 - **Live fields** are `enabled` and `task_slots`. A host's `task_slots` is how
   many task-verify turns it takes: unset means `verify_admission_task_slots`,
   `0` means merge verifies only. A changed value applies at the next grant,
@@ -4219,8 +4223,8 @@ reload moved, `{name, action, disposition, reason, speculation_headroom}`;
 - `applied`: the change took effect.
 - `restart_required`: the action is `refused`, and `reason` says why: this
   orchestrator has no deployed sha (no gate to push to the host), an identity
-  field changed, or the host is still draining under its old identity (reload
-  again once it has left). The running entry is kept.
+  field changed, or the host is still draining, under its old identity or
+  after its removal (reload again once it has left). The running entry is kept.
 - `refused`: the whole reload rolled back (`reloaded: false`), so no host
   change was applied; `reason` carries the reload's error.
 

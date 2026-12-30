@@ -5133,7 +5133,7 @@ class TestStopDrainSurvivesARaisingRemoteAbort:
         class _AlsoManagesRemoteB(HostAllocator):
             def __init__(
                 self, remote_runners: list, *, quarantine: set[str] | None = None,
-                on_dropped: Callable[[str, bool], None] | None = None,
+                on_dropped: Callable[[Any, bool], None] | None = None,
             ) -> None:
                 super().__init__(
                     [*remote_runners, remote_b], quarantine=quarantine, on_dropped=on_dropped,

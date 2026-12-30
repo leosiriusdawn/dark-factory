@@ -3160,18 +3160,24 @@ class RemoteRunner:
         except OSError:
             return 1  # non-zero → caller treats as cancel failure
 
+    @property
+    def cancelled_request_id(self) -> str | None:
+        """The request :meth:`cancel_verify` last signalled; None when this runner cancelled nothing."""
+        return self._cancelled_request_id
+
     async def probe_clean(self) -> bool:
-        """Probe whether the request this runner last cancelled still runs on its host.
+        """Whether the request this runner last cancelled has ended on its host; True, with no ssh, when it cancelled none."""
+        request_id = self._cancelled_request_id
+        return request_id is None or await self.request_has_ended(request_id)
+
+    async def request_has_ended(self, request_id: str) -> bool:
+        """Whether *request_id*, whichever runner sent it, no longer runs on this host.
 
         Only that request is probed (``remote_verify_process_pattern``), so a
         PARKED merge slot clears while a sibling task verify or another
-        project's verify runs there; with nothing cancelled there is nothing to
-        probe and no ssh is issued. Clean only when pgrep finds no match (rc 1):
-        any other rc, or an ssh failure, keeps the slot PARKED.
+        project's verify runs there. True only when pgrep finds no match (rc 1):
+        any other rc, or an ssh failure, says it may still run.
         """
-        request_id = self._cancelled_request_id
-        if request_id is None:
-            return True
         pattern = remote_verify_process_pattern(request_id)
         try:
             rc, _, _ = await self._run(
@@ -3179,7 +3185,7 @@ class RemoteRunner:
             )
             return rc == 1
         except Exception:
-            return False  # fail-safe: stay PARKED on any transport error
+            return False
 
     async def env_probe_run(self) -> EnvProbeSeam:
         """Open (or reuse) the probe ssh master, then return a probe seam for it.
@@ -5273,7 +5279,7 @@ class HostAllocator:
         *,
         quarantine: set[str] | None = None,
         local_name: str = LOCAL_VERIFY_HOST_NAME,
-        on_dropped: Callable[[str, bool], None] | None = None,
+        on_dropped: Callable[[Any, bool], None] | None = None,
     ) -> None:
         self._local_name = local_name
         self._on_dropped = on_dropped
@@ -5408,7 +5414,7 @@ class HostAllocator:
         elif claim.lease.done() and not claim.lease.cancelled() and claim.lease.exception() is None:
             lease = claim.lease.result()
             if self._admits(lease):
-                self._free(lease.name)
+                self._vacate(lease.name)
 
     def _offer(self, name: str) -> None:
         """Hand slot *name*, while acquirable, to the longest-waiting live claimant for that host."""
@@ -5455,6 +5461,13 @@ class HostAllocator:
         )
         return False
 
+    def _vacate(self, name: str) -> None:
+        """End the hold on slot *name*: a draining host leaves, any other goes back to FREE."""
+        if name in self._draining:
+            self._drop(name, parked_at_retire=False)
+        else:
+            self._free(name)
+
     def _free(self, name: str) -> None:
         """Set slot *name* FREE, unless a waiting claimant takes it first."""
         self._slots[name] = _SLOT_FREE
@@ -5472,10 +5485,8 @@ class HostAllocator:
         """Release a held slot: to a waiting claimant, else back to FREE; a draining host leaves.  Idempotent."""
         if not self._admits(lease):
             return
-        if lease.name in self._draining:
-            self._drop(lease.name, parked_at_retire=False)
-        elif self._slots.get(lease.name) == _SLOT_BUSY:
-            self._free(lease.name)
+        if self._slots.get(lease.name) == _SLOT_BUSY:
+            self._vacate(lease.name)
         else:
             self._unpark(lease.name, expect_epoch=None, source='release')
 
@@ -5650,7 +5661,7 @@ class HostAllocator:
         matches an episode of a host later re-admitted under the same name.
         """
         self._slots.pop(name, None)
-        self._remote_runners.pop(name, None)
+        runner = self._remote_runners.pop(name)
         self._handed_over.pop(name, None)
         self._draining.discard(name)
         for claim in [waiting for waiting in self._claimants if waiting.host == name]:
@@ -5659,7 +5670,7 @@ class HostAllocator:
                 claim.lease.set_exception(HostRetired(f'verify host {name!r} was retired while this claim waited'))
         logger.info('HostAllocator: host %r dropped (parked_at_retire=%s)', name, parked_at_retire)
         if self._on_dropped is not None:
-            self._on_dropped(name, parked_at_retire)
+            self._on_dropped(runner, parked_at_retire)
 
     @property
     def local_name(self) -> str:

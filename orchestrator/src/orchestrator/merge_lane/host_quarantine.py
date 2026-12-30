@@ -228,6 +228,9 @@ class HostQuarantine:
         # Task 11735: when each draining host was retired, popped when it
         # leaves (:meth:`_forget_dropped_host`) or is enabled again.
         self._draining_since: dict[str, float] = {}
+        # The request whose cancel failed on a host that then left the lane, kept
+        # under the host's name until a runner of that name finds it has ended.
+        self._unresolved_cancels: dict[str, str] = {}
 
     # ── the pool this lane hands out ─────────────────────────────────────
 
@@ -364,14 +367,19 @@ class HostQuarantine:
             self._emit_host_event(EventType.verify_host_retiring, name)
             logger.info('verify host %r retiring: it leaves when its running verify releases it', name)
 
-    def _forget_dropped_host(self, name: str, parked_at_retire: bool) -> None:
-        """The allocator's ``on_dropped`` hook: forget every lane record of *name* and close its alarms.
+    def _forget_dropped_host(self, runner: Any, parked_at_retire: bool) -> None:
+        """The allocator's ``on_dropped`` hook: forget every lane record of *runner*'s host and close its alarms.
 
         A dropped host is no longer managed, so its tracker entry, divergence
         bench, skew count, floor-0 disk probe, still-down throttle and gate-reaper
         track would describe nothing; it leaves the shared quarantine set too.
         Its open bench and gate-reaper alarms are resolved on evidence ``host_retired``.
+        One fact outlives it: a request whose cancel failed may still run there,
+        so the host, enabled again, takes no verify until that request has ended.
         """
+        name = runner.name
+        if parked_at_retire and runner.cancelled_request_id is not None:
+            self._unresolved_cancels[name] = runner.cancelled_request_id
         since = self._draining_since.pop(name, None)
         self._runner_unavailable.pop(name, None)
         self._reprobe_last_info.pop(name, None)
@@ -940,7 +948,8 @@ class HostQuarantine:
         transport failure as before.  An in-flight verify is never cancelled.
         The admitted hosts are read concurrently, so one slow host does not
         delay the others, and each is re-checked after its read: a host a
-        dispatch benched meanwhile keeps that bench.  Returns the hosts benched.
+        dispatch benched meanwhile keeps that bench, and one retired meanwhile is
+        left alone.  Returns the hosts benched.
         """
         gate = self._power_gate
         allocator = self._host_allocator()
@@ -949,24 +958,25 @@ class HostQuarantine:
         admitted = [
             (name, runner) for name in allocator.host_names
             if (runner := allocator.remote_runner(name)) is not None
-            and self._is_admitted(allocator, name)
+            and self._is_admitted(allocator, name, runner)
         ]
         refusals = await asyncio.gather(
             *(_admission_refusal_if_reached(gate, name, runner) for name, runner in admitted),
         )
         benched: set[str] = set()
-        for (name, _), reason in zip(admitted, refusals, strict=True):
-            if reason is not None and self._is_admitted(allocator, name):
+        for (name, runner), reason in zip(admitted, refusals, strict=True):
+            if reason is not None and self._is_admitted(allocator, name, runner):
                 self.quarantine_unreachable(name, reason, now, kind='power')
                 logger.info('power watch: verify host %r benched, it takes no new verify: %s',
                             name, reason)
                 benched.add(name)
         return frozenset(benched)
 
-    def _is_admitted(self, allocator: HostAllocator, name: str) -> bool:
-        """Whether *name* is in the pool: neither tracked unavailable, quarantined nor draining."""
+    def _is_admitted(self, allocator: HostAllocator, name: str, runner: Any) -> bool:
+        """Whether *name* is in the pool under *runner*: neither tracked unavailable, quarantined nor draining."""
         return (
-            name not in self._runner_unavailable and not allocator.is_quarantined(name)
+            allocator.remote_runner(name) is runner
+            and name not in self._runner_unavailable and not allocator.is_quarantined(name)
             and not allocator.is_draining(name)
         )
 
@@ -1174,8 +1184,8 @@ class HostQuarantine:
         'disk' bench answers ``runner.disk_reading()`` (``orchestrator
         host-disk`` through the gate), giving ``HOST_DISK_PROBE`` once the host
         reads at least its floor free (task 7038).  An 'admission' bench
-        answers ensure-gate and then ``runner.probe_clean()``, giving
-        ``ENSURE_GATE`` (task 11735).  A sticky bench is never probed: it
+        answers ensure-gate, and then that no verify whose cancel failed before
+        the host was retired still runs there, giving ``ENSURE_GATE`` (task 11735).  A sticky bench is never probed: it
         waits for an operator clear or a restart.
         """
         entry = self._runner_unavailable[name]
@@ -1202,19 +1212,29 @@ class HostQuarantine:
         return True
 
     async def _admission_evidence(self, name: str, runner: Any) -> RecoveryEvidence | None:
-        """``ENSURE_GATE`` once admitted host *name* runs this dispatcher's gate and probes clean, else None.
-
-        A host new to this orchestrator may still be running a verify an
-        earlier process started there, so it must probe clean as a PARKED
-        slot must before it takes one.
-        """
-        if not await self._gate_passes(name, runner, 'admission'):
-            return None
-        if await runner.probe_clean():
+        refusal = await self._admission_refusal(name, runner)
+        if refusal is None:
             return RecoveryEvidence.ENSURE_GATE
-        logger.info('reprobe: admitted host %r passed ensure-gate but a verify still runs there; '
-                    'it stays benched', name)
+        logger.info('reprobe: admitted host %r stays benched: %s', name, refusal)
         return None
+
+    async def _admission_refusal(self, name: str, runner: Any) -> str | None:
+        """Why admitted host *name* may take no verify yet; None once its gate passes and it is clean."""
+        if not await self._gate_passes(name, runner, 'admission'):
+            return 'ensure-gate does not pass there'
+        if not await self._unresolved_cancel_has_ended(name, runner):
+            return 'a verify whose cancel failed before the host was retired may still be running there'
+        return None
+
+    async def _unresolved_cancel_has_ended(self, name: str, runner: Any) -> bool:
+        request_id = self._unresolved_cancels.get(name)
+        if request_id is None:
+            return True
+        if not await runner.request_has_ended(request_id):
+            return False
+        if self._unresolved_cancels.get(name) == request_id:
+            del self._unresolved_cancels[name]
+        return True
 
     @staticmethod
     async def _ssh_health_evidence(runner: Any) -> RecoveryEvidence | None:
@@ -1408,7 +1428,9 @@ class HostQuarantine:
         quarantine — without probing its health, disk or battery (so a host still
         draining below the floor is benched again by the next sweep's battery
         watch); a PARKED slot is still freed only once ``probe_clean()``
-        finds no stale verify there.  Like a restart, a clear resets the
+        finds no stale verify there.  An 'admission' bench is cleared only once
+        :meth:`_admission_refusal` finds nothing against it, so retiring and
+        re-enabling a host is no way round that probe.  Like a restart, a clear resets the
         host's skew count, so its next skew bench is a first one again
         (design D6: sticky lasts until a restart or an operator clear).
 
@@ -1436,6 +1458,12 @@ class HostQuarantine:
             return {**result, 'reason': f'{name!r} is not a remote verify host of this worker'}
         if not benched:
             return {**result, 'reason': f'{name!r} is not benched'}
+        if result['quarantine_class'] == 'admission' and (
+            refusal := await self._admission_refusal(name, runner)
+        ) is not None:
+            return {**result, 'reason': refusal}
+        if self._runner_unavailable.get(name) is not entry:
+            return {**result, 'reason': f'the bench of {name!r} changed while the clear probed it'}
         if not await self._readmit_benched_host(
             allocator, name, runner, self._clock.now(), evidence=RecoveryEvidence.OPERATOR_CLEAR,
         ):
@@ -1491,7 +1519,7 @@ class HostQuarantine:
         self._last_gate_reap_at = now
         for name in allocator.host_names:
             runner = allocator.remote_runner(name)
-            if runner is not None and self._is_admitted(allocator, name):
+            if runner is not None and self._is_admitted(allocator, name, runner):
                 await self._reap_host(allocator, name, runner, now)
 
     async def _reap_host(self, allocator: HostAllocator, name: str, runner: Any, now: float) -> None:

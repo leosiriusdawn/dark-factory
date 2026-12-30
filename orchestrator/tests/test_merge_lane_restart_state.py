@@ -66,7 +66,7 @@ DROPPED_LANE_STATE = governed_exceptions(
     'ticket that will make it survive, or is dropped by design under a ratification row.',
     sorted(restart_state.dropped()),
     default=Policy('inv12-merge-lane-restart-drops-by-design'),
-    default_covers=63,
+    default_covers=62,
     dispositions={
         'orchestrator/src/orchestrator/merge_lane/gates.py::_QUEUE_VERIFIED_MAIN_TIPS': Debt(TaskRef(15541)),
         'orchestrator/src/orchestrator/merge_lane/halt.py::HaltState._lane_halt (main-health hold)': Debt(TaskRef(9176)),
@@ -87,6 +87,8 @@ DROPPED_LANE_STATE = governed_exceptions(
         'orchestrator/src/orchestrator/merge_lane/worker.py::SpeculativeMergeWorker._contended_lease_last_defer_at': Debt(TaskRef(15541)),
         'orchestrator/src/orchestrator/merge_lane/worker.py::SpeculativeMergeWorker._contended_lease_requeues': Debt(TaskRef(15541)),
         'orchestrator/src/orchestrator/merge_lane/worker.py::SpeculativeMergeWorker.auto_heal_registry': Debt(TaskRef(9176)),
+        'orchestrator/src/orchestrator/merge_lane/host_quarantine.py::HostQuarantine._unresolved_cancels': Policy('inv12-merge-lane-restart-drops-by-design'),
+        'orchestrator/src/orchestrator/verify_runner.py::HostAllocator._draining': Policy('inv12-merge-lane-restart-drops-by-design'),
     },
 )
 
