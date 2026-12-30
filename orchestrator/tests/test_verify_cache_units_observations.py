@@ -16,6 +16,7 @@ import shutil
 import stat
 import sys
 import time
+from collections.abc import Callable
 from dataclasses import dataclass, replace
 from pathlib import Path, PurePosixPath
 from typing import Any, BinaryIO
@@ -351,6 +352,8 @@ class TestAChangeWhileReading:
 
 R = NotRecordedReason
 _TRACED_PID = 100
+#: One above the kernel's limit for pid_max: no process has it, as none has a unit's own pid once the unit ended.
+_ENDED_PID = 4194305
 
 
 @dataclass(frozen=True)
@@ -405,10 +408,20 @@ def _absent(path: Path | str) -> GivenAccess:
     return _probe(path, found=False, error='ENOENT')
 
 
+def _listing(path: Path | str) -> GivenAccess:
+    return _access(PathAccessKind.LISTING, path)
+
+
 def _trace(*accesses: GivenAccess, connections: tuple[GivenConnection, ...] = (), writes: tuple[Write, ...] = (),
            bound_ports: frozenset[int] = frozenset(), unparsed: tuple[str, ...] = ()) -> UnitTrace:
     pids = frozenset({_TRACED_PID})
     return UnitTrace(accesses, connections, writes, bound_ports, pids, pids, unparsed)
+
+
+def _of_an_ended_process(trace: UnitTrace) -> UnitTrace:
+    """*trace* as made by the one process _ENDED_PID, whose /proc entry is gone when it is observed."""
+    pids = frozenset({_ENDED_PID})
+    return replace(trace, pids=pids, ended=pids)
 
 
 def _moment(
@@ -483,7 +496,7 @@ class TestObservedKinds:
         assert {observation.answer for observation in observed.observations} == {observations.ABSENCE}
 
     def test_a_listing_is_a_directory(self, scene: _Scene) -> None:
-        observed = _observe(scene, _trace(_access(PathAccessKind.LISTING, scene.root / 'listed')))
+        observed = _observe(scene, _trace(_listing(scene.root / 'listed')))
 
         _recordable(observed)
         assert _stored(observed) == [(K.DIRECTORY, 'listed')]
@@ -689,6 +702,41 @@ class TestPaths:
 
         assert observed.reasons == {R.UNRESOLVED_PATH}
 
+    @pytest.mark.defect('review:15603:ce3aef007e30')
+    @pytest.mark.parametrize(('access', 'given', 'ignore'), [
+        pytest.param(_absent, f'/proc/{_ENDED_PID}/cwd/../flag', (), id='own-process-absent'),
+        pytest.param(_probe, f'/proc/{_ENDED_PID}/cwd/../flag', (), id='own-process-found'),
+        pytest.param(_absent, f'/proc/{_ENDED_PID}/cwd/gone/..', (), id='own-process-another-directorys-dotdot'),
+        pytest.param(_listing, f'/proc/{_ENDED_PID}/..', (), id='own-process-its-dotdot-found'),
+        pytest.param(_absent, '/sys/fs/cgroup/df-missing/../../../..{root}/flag', (), id='cgroup'),
+        pytest.param(_absent, '/proc/sys/df-missing/../../..{root}/flag', ('/proc/sys',), id='policy-ignore-row'),
+        pytest.param(_absent, '/proc/sys/df-missing/../../..{root}/flag', (), id='no-ignore-row'),
+    ])
+    def test_a_directory_of_the_kernels_missing_now_does_not_say_where_a_dotdot_path_led(
+        self, scene: _Scene, access: Callable[[str], GivenAccess], given: str, ignore: tuple[str, ...],
+    ) -> None:
+        observed = _observe(scene, _of_an_ended_process(_trace(access(given.format(root=scene.root)))), ignore=ignore)
+
+        assert observed.reasons == {R.UNRESOLVED_PATH}
+        assert observed.observations == ()
+
+    @pytest.mark.defect('review:15603:ce3aef007e30')
+    def test_a_write_through_the_entry_of_an_ended_process_is_unresolved(self, scene: _Scene) -> None:
+        unlink = Write('unlink', f'/proc/{_ENDED_PID}/cwd/../flag', None, _ENDED_PID)
+
+        observed = _observe(scene, _of_an_ended_process(_trace(writes=(unlink,))))
+
+        assert observed.reasons == {R.UNRESOLVED_PATH}
+        assert observed.writes == ()
+
+    def test_a_dotdot_path_over_a_directory_of_the_kernels_that_is_there_is_certain(self, scene: _Scene) -> None:
+        given = '/proc/sys/kernel/../df-missing'
+
+        observed = _observe(scene, _trace(_absent(given)), started_ns=os.stat('/proc/sys/kernel').st_ctime_ns)
+
+        _recordable(observed)
+        assert observed.observations == (Observation(K.ABSENT, given, observations.ABSENCE),)
+
     def test_a_second_root_maps_to_the_same_relative_path_as_the_root(self, scene: _Scene, tmp_path: Path) -> None:
         canon = tmp_path / 'canon'
         canon.symlink_to(scene.root)
@@ -725,7 +773,7 @@ class TestMoment:
     def test_a_directory_two_units_listed_is_listed_once_and_once_more_at_a_later_moment(self, scene: _Scene) -> None:
         listed: list[str] = []
         asker = _counting_listings(listed)
-        trace = _trace(_access(PathAccessKind.LISTING, scene.root / 'listed'))
+        trace = _trace(_listing(scene.root / 'listed'))
         moment = _moment(scene, asker=asker)
 
         first = observations.observe(trace, _unit(scene), moment)
