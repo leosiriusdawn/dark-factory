@@ -344,19 +344,6 @@ _ORCH_PROJECT_DIR = Path(__file__).resolve().parents[2]
 PLAN_TOOLS_MCP_SERVER = 'plan-tools'
 VERDICT_TOOLS_MCP_SERVER = 'verdict-tools'
 
-# Role gates for per-invocation MCP/sandbox wiring in _invoke() are read
-# directly off the AgentRole object (role.mcp_families / role.sandboxed) —
-# see orchestrator/agents/roles.py's AgentRole.__post_init__ and per-role
-# mcp_families/sandboxed declarations (W9-η, reify esc-4943-54: simple_task's
-# allowed_tools referenced fused-memory/escalation/plan-tools tools, but the
-# name-string gate tuples formerly here forgot to list it, so its sessions
-# were told to call tools that did not exist and the Lever-C fast-path
-# silently always fell through to the architect). The former
-# _MCP_CONFIG_ROLES / _PLAN_TOOLS_ROLES name-string tuples are retired in
-# favor of this role-object read — a role whose allowed_tools reference a
-# tool family now MUST declare the matching mcp_families entry or
-# AgentRole's import-time assertion raises, so the two can no longer drift.
-
 
 def _inject_plan_tools_mcp(
     mcp_config: dict | None, cwd: Path, role: AgentRole, *, task_root: Path,
@@ -421,18 +408,17 @@ def _inject_verdict_tools_mcp(
     ``None`` — the same None-skeleton path ``_inject_plan_tools_mcp`` uses.
     This is what lets the reviewer (which declares NO ``'orchestrator'``
     family, so its ``mcp_config`` would otherwise stay ``None``) still
-    acquire the verdict-tools server: the family check that gates this
-    injector (PRD task β's spawn-site gate) is independent of the
-    ``'orchestrator'`` gate, so a role with only ``'verdict_tools'`` in
+    acquire the verdict-tools server: ``compose_invocation_mcp_config`` checks
+    each family independently, so a role with only ``'verdict_tools'`` in
     ``mcp_families`` gets a config built from scratch here.
 
     ``role.name`` is passed as ``--verdict-role`` — the authoritative
     selector for both the single tool the verdict-tools server registers
-    (judge/merger/reviewer-name, see ``verdict_tools.create_server``) and the
-    ``verdicts/<role>.json`` filename it writes (α's I-AUTHORITATIVE-PATH
-    invariant: never an agent-supplied field). This mirrors the existing
-    review-key convention (``write_review(role.name)`` elsewhere in this
-    file), so ``verdicts/reviewer_comprehensive.json`` mirrors
+    (``orchestrator/src/orchestrator/mcp/verdict_tools.py::create_server``)
+    and the ``verdicts/<role>.json`` filename it writes, which is never an
+    agent-supplied field. A review is keyed the same way
+    (``orchestrator/src/orchestrator/workflow.py::TaskWorkflow._review``), so
+    ``verdicts/reviewer_comprehensive.json`` mirrors
     ``reviews/reviewer_comprehensive.json``.
 
     Modeled on ``_inject_plan_tools_mcp``: same direct-interpreter no-uv hot
@@ -441,11 +427,8 @@ def _inject_verdict_tools_mcp(
     writes ``verdicts/`` to the task root the orchestrator's own
     ``TaskArtifacts`` reads it from.
 
-    Deliberately passes no ``--session-id`` to ``verdict_tools_mcp_server``,
-    even though the active session id is available here at the ``_invoke``
-    spawn site — see that function's docstring (task 2482 design_decisions
-    #4) for why this is an intentional v1 scope boundary rather than an
-    oversight.
+    Deliberately passes no ``--session-id``; ``verdict_tools_mcp_server`` says
+    why.
 
     *markup_outbox* is required, as it is for ``_inject_plan_tools_mcp``: it
     launches the server with ``--markup-outbox``, which a sandboxed reviewer
@@ -486,9 +469,11 @@ def compose_invocation_mcp_config(
 ) -> dict | None:
     """The ``mcp_config`` one *role* invocation in *cwd* is dispatched with.
 
-    Each server is gated on ``role.mcp_families`` (W9-η). The ``orchestrator``
-    family takes the harness lifecycle's servers, the escalation one sent as
-    *escalation_identity*. ``plan_tools`` and
+    Each server is gated on ``role.mcp_families`` (W9-η); a role that grants a
+    tool of a family it does not declare fails at import
+    (``orchestrator/src/orchestrator/agents/roles.py::AgentRole.__post_init__``).
+    The ``orchestrator`` family takes the harness lifecycle's servers, the
+    escalation one sent as *escalation_identity*. ``plan_tools`` and
     ``verdict_tools`` each add a stdio server bound to *cwd*. The injectors
     build a skeleton when the config is None, so the reviewer, which has no
     ``orchestrator`` family, still gets verdict-tools.
@@ -500,8 +485,9 @@ def compose_invocation_mcp_config(
 
     A *sandboxed* invocation's plan-tools and verdict-tools cannot write the
     main checkout's escalation queue, so each spools its markup escalation
-    records to the task-root outbox, which ``TaskWorkflow._invoke`` delivers
-    (tasks 7927, 3262).
+    records to the task-root outbox, which
+    ``orchestrator/src/orchestrator/workflow.py::TaskWorkflow._invoke_session``
+    delivers (tasks 7927, 3262).
     """
     mcp_config = None
     if 'orchestrator' in role.mcp_families and mcp is not None:
