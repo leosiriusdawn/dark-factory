@@ -18,9 +18,11 @@ order:
   HELD_VERSION, naming the unit, the decision and the index of each recorded output.
 
 A pass has tens of thousands of these, so each file is created in place, with no staging directory
-and no rename. That is whole enough: nothing replays without the descriptor, which is written last
-and ends with the framing's end tag, and the client runs a unit whose descriptor is missing or
-lacks it.
+and no rename. A write cut short is still safe for both that may read it. Nothing replays without
+the descriptor, which is written last and ends with the framing's end tag, and the client runs a
+unit whose descriptor is missing or lacks it. A later write of the unit, as a second open makes,
+takes a decision.json that is missing or cannot be typed for no decision, and writes every file
+again.
 
 df_verify_units_client.c is the held descriptor's one reader in C. open decides every unit of
 DECIDED_AT_OPEN; the client asks decide_at_run, through ``df_verify_units.py decide``, for a unit of
@@ -238,15 +240,20 @@ def decision_key(test_unit: str) -> str:
 
 
 def write_decision(session_dir: Path, decided: Decided) -> None:
-    """Writes *decided*'s directory. A unit already decided keeps its first decision; another unit
-    already holding the key is refused with ValueError naming both."""
+    """Writes *decided*'s directory. A unit already decided keeps its first decision, and one whose
+    write was cut short is written again; another unit already holding the key is refused with
+    ValueError naming both."""
     target = session_dir / journal.DECIDED_DIR / decision_key(decided.test_unit)
     try:
         target.mkdir(parents=True)
     except FileExistsError:
-        _require_own(target, decided)
-    else:
-        _write_files(target, decided)
+        holder = _unit_decided_in(target)
+        if holder == decided.test_unit:
+            return
+        if holder is not None:
+            raise ValueError(
+                f'the decision key {target.name} of {decided.test_unit!r} is already that of {holder!r}') from None
+    _write_files(target, decided)
 
 
 def read_decision(session_dir: Path, test_unit: str, cited_run: FindRun) -> Decided:
@@ -345,10 +352,12 @@ def _held_descriptor(test_unit: str, decision: TestUnitDecision, held: RecordedR
     ))
 
 
-def _require_own(target: Path, decided: Decided) -> None:
-    text = (target / journal.DECISION).read_text()
+def _unit_decided_in(target: Path) -> str | None:
+    """The unit whose decision *target* holds; None when the write of it was cut short."""
     where = f'decision {target}'
-    taken_by = loaded(where, lambda: typed_field(
-        wire_fields(json.loads(text), _DECIDED_KEYS, where), 'test_unit', str, where))
-    if taken_by != decided.test_unit:
-        raise ValueError(f'the decision key {target.name} of {decided.test_unit!r} is already that of {taken_by!r}')
+    try:
+        text = (target / journal.DECISION).read_text()
+        return loaded(where, lambda: typed_field(
+            wire_fields(json.loads(text), _DECIDED_KEYS, where), 'test_unit', str, where))
+    except (FileNotFoundError, DocumentError):
+        return None

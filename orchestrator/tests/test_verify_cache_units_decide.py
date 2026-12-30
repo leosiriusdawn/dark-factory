@@ -265,6 +265,20 @@ class TestDecisionDirectory:
 
         assert _read_back(tmp_path) == first
 
+    @pytest.mark.parametrize('left', [None, 0, 20], ids=['no-decision', 'empty-decision', 'truncated-decision'])
+    def test_a_unit_whose_write_was_cut_short_is_decided_again(self, tmp_path: Path, left: int | None) -> None:
+        directory = tmp_path / journal.DECIDED_DIR / decide.decision_key(_UNIT)
+        directory.mkdir(parents=True)
+        if left is not None:
+            whole = json.dumps(_decided(TestUnitDecision.RUN).to_wire(), sort_keys=True)
+            (directory / journal.DECISION).write_text(whole[:left])
+        second = _decided(TestUnitDecision.REPLAY)
+
+        decide.write_decision(tmp_path, second)
+
+        assert _read_back(tmp_path) == second
+        assert (directory / journal.HELD).is_file()
+
     def test_a_replay_holds_its_descriptor_its_command_and_its_outputs(self, tmp_path: Path) -> None:
         cited = _cited(1)
 
