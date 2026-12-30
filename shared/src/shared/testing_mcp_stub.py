@@ -173,13 +173,13 @@ class StubMcpServer:
         self._tool_calls: list[tuple[str, str]] = []
         self._minted: list[str] = []
         self._open: set[str] = set()
-        self._httpd: ThreadingHTTPServer | None = None
+        self._httpd: _StubHttpServer | None = None
         self._thread: threading.Thread | None = None
         self._url = ''
 
     def __enter__(self) -> StubMcpServer:
         handler = functools.partial(_Handler, respond=self._respond)
-        self._httpd = ThreadingHTTPServer(('127.0.0.1', 0), handler)
+        self._httpd = _StubHttpServer(('127.0.0.1', 0), handler)
         self._url = f'http://127.0.0.1:{self._httpd.server_address[1]}'
         self._thread = threading.Thread(
             target=self._httpd.serve_forever, kwargs={'poll_interval': _SHUTDOWN_POLL_SECS}, daemon=True,
@@ -445,3 +445,9 @@ class _Handler(BaseHTTPRequestHandler):
         self.send_header('content-length', str(len(reply.body)))
         self.end_headers()
         self.wfile.write(reply.body)
+
+
+class _StubHttpServer(ThreadingHTTPServer):
+    """Queues a burst of connects that a slow accept loop has not reached."""
+
+    request_queue_size = 128
