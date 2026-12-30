@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import hashlib
 import socket
 import uuid
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Mapping
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from types import MappingProxyType
+from typing import Any, TypeVar
 
 import pytest
 from _git_fixtures import RepoSeed, seed_repo
@@ -21,9 +23,18 @@ from shared.testing_sandbox import fake_sandbox_probes
 from orchestrator.agent_execution import AgentAttemptSpec, AttemptIdentity, LaunchInputs, RemotePins
 from orchestrator.agent_frame_stream import FrameStream
 from orchestrator.agent_protocol import (
+    Chunk,
+    FrameBase,
+    Heartbeat,
+    InputEntry,
     InputKind,
     InputManifest,
+    Inspect,
+    Prepare,
+    Received,
+    RequestRef,
     Side,
+    Status,
     TransportPolicy,
     protocol_identity,
 )
@@ -35,11 +46,15 @@ from orchestrator.agents.roles import REVIEWER_COMPREHENSIVE
 from orchestrator.session_mcp_registration import required_session_servers
 
 __all__ = [
-    'NO_INPUTS', 'PLAN_TEXT', 'Checkouts', 'WorkerHost', 'connected_streams', 'review_spec', 'worker_host',
+    'NO_INPUTS', 'PLAN_TEXT', 'Checkouts', 'Controller', 'WorkerHost', 'connected_streams', 'input_objects',
+    'review_spec', 'worker_host',
 ]
 
 NO_INPUTS = InputManifest(entries=())
+NO_OBJECTS: Mapping[str, bytes] = MappingProxyType({})
 PLAN_TEXT = '{"steps": []}'
+
+_F = TypeVar('_F', bound=FrameBase)
 
 
 def review_spec(
@@ -98,6 +113,54 @@ async def connected_streams(policy: TransportPolicy | None = None) -> AsyncItera
     finally:
         await controller.close()
         await worker.close()
+
+
+def input_objects(plan: str = PLAN_TEXT, iterations: str = '') -> tuple[InputManifest, dict[str, bytes]]:
+    """The manifest of a task's two files, and their bytes by digest."""
+    texts = {InputKind.PLAN: plan.encode(), InputKind.ITERATIONS: iterations.encode()}
+    entries = tuple(
+        InputEntry(kind=kind, size=len(data), sha256=hashlib.sha256(data).hexdigest()) for kind, data in texts.items())
+    return InputManifest(entries=entries), {hashlib.sha256(data).hexdigest(): data for data in texts.values()}
+
+
+class Controller:
+    """The controller's moves about *spec* on one connection, and every frame the worker answered with."""
+
+    def __init__(self, stream: FrameStream, spec: AgentAttemptSpec) -> None:
+        self.stream = stream
+        self.spec = spec
+        self.request = RequestRef.of(spec)
+        self.received: list[Received] = []
+
+    async def send(self, kind: type[FrameBase], *, payload: bytes = b'', **fields: Any) -> None:
+        await self.stream.send(kind, request=self.request, payload=payload, **fields)
+
+    async def prepare(self, manifest: InputManifest = NO_INPUTS, objects: Mapping[str, bytes] = NO_OBJECTS) -> None:
+        await self.send(Prepare, spec=self.spec)
+        await self.send_inputs(manifest, objects)
+
+    async def send_inputs(self, manifest: InputManifest, objects: Mapping[str, bytes]) -> None:
+        await self.send(
+            Chunk, object_sha256=manifest.content_digest(), offset=0, payload=manifest.canonical_json())
+        for sha256, data in objects.items():
+            if data:
+                await self.send(Chunk, object_sha256=sha256, offset=0, payload=data)
+
+    async def until(self, kind: type[_F]) -> _F:
+        """The worker's next *kind* frame; the frames before it are kept in ``received``."""
+        while (received := await self.stream.receive()) is not None:
+            self.received.append(received)
+            if isinstance(received.frame, kind):
+                return received.frame
+        raise AssertionError(f'the worker hung up after {self.kinds()} without a {kind.__name__}')
+
+    async def ask(self) -> Status:
+        await self.send(Inspect)
+        return await self.until(Status)
+
+    def kinds(self) -> list[str]:
+        """What the worker said, in order, without its heartbeats."""
+        return [r.frame.kind for r in self.received if not isinstance(r.frame, Heartbeat)]
 
 
 @dataclass(frozen=True)
