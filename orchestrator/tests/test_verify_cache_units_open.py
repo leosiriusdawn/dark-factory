@@ -19,17 +19,24 @@ from _verify_cache_test_units import NOW, run, session
 from _verify_cache_units_fixture_project import FIXTURE_TESTS, FixtureProject, read_report
 from df_child_trace import NotTracing
 
-from orchestrator.verify_cache.units import client_setup, collector, decide, journal, open_pass
+from orchestrator.verify_cache.units import (
+    client_setup,
+    collector,
+    decide,
+    journal,
+    open_pass,
+    parts,
+)
 from orchestrator.verify_cache.units import documents as docs
 from orchestrator.verify_cache.units.content_identity import content_identity
 from orchestrator.verify_cache.units.documents import (
     ClassState,
     DecisionReason,
-    ObservationKind,
     TestUnitClass,
     TestUnitDecision,
 )
 from orchestrator.verify_cache.units.observations import Asked, Asker, CheckoutRoots
+from orchestrator.verify_cache.units.parts import ObservationKind
 
 pytestmark = pytest.mark.medium
 
@@ -92,7 +99,7 @@ class _Scene:
         assert isinstance(asked, Asked)
         recorded = run(
             docs.rust_unit_id(_PROGRAM, 'tests::one'), code=(content_identity(self.program).digest,),
-            observations=(docs.Observation(ObservationKind.TRACKED, 'data/beam.json', asked.answer),),
+            observations=(parts.Observation(ObservationKind.TRACKED, 'data/beam.json', asked.answer),),
         )
         return docs.CitedRun(docs.Citation(1, 7), recorded)
 

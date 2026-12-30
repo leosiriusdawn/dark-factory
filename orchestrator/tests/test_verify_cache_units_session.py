@@ -12,31 +12,31 @@ from pathlib import Path
 import pytest
 from _verify_cache_test_units import NOW, PROGRAM, build, run, rust_unit, session
 
-from orchestrator.verify_cache.units import collector, decide, journal
+from orchestrator.verify_cache.units import collector, decide, journal, parts
 from orchestrator.verify_cache.units import documents as docs
 from orchestrator.verify_cache.units import session as session_report
 from orchestrator.verify_cache.units.documents import SavedPass, SavedProgram
 from orchestrator.verify_cache.units.observations import Asked, NotAskable
 
 D, R, E, NR = docs.TestUnitDecision, docs.DecisionReason, docs.TestUnitEnding, docs.NotRecordedReason
-K = docs.ObservationKind
+K = parts.ObservationKind
 POLICY_KEY = 'ab' * 8
 UNITS_TEMP_BASE = '/scratch/units'
 IDENTITY = 'identity-2'
 PROGRAM_PATH = '/w/target/debug/deps/harness_modal-0123'
 TESTS = ('beam::cantilever', 'beam::plate', 'beam::shell', 'beam::truss', 'beam::frame', 'beam::arch')
-LAUNCH = docs.RecordedLaunch(
-    docs.ProcessStart(env={'PATH': '/bin'}, cpus=2, affinity=(0, 1), limits={}), files={}, facts={'nextest': '1'},
+LAUNCH = parts.RecordedLaunch(
+    parts.ProcessStart(env={'PATH': '/bin'}, cpus=2, affinity=(0, 1), limits={}), files={}, facts={'nextest': '1'},
 )
-START = docs.ProcessStart(env={'PATH': '/usr/bin'}, cpus=4, affinity=(0, 1, 2, 3), limits={'nofile': (1024, 4096)})
-SHARED = docs.Observation(K.FILE, 'target/debug/out.json', 'sha256:before')
-TRACKED = docs.Observation(K.TRACKED, 'crates/reify-eval/data/beam.json', 'blob:1f 100644')
+START = parts.ProcessStart(env={'PATH': '/usr/bin'}, cpus=4, affinity=(0, 1, 2, 3), limits={'nofile': (1024, 4096)})
+SHARED = parts.Observation(K.FILE, 'target/debug/out.json', 'sha256:before')
+TRACKED = parts.Observation(K.TRACKED, 'crates/reify-eval/data/beam.json', 'blob:1f 100644')
 CLASSES = {docs.TestUnitClass.RUST: docs.ClassState.ON, docs.TestUnitClass.INFRA: docs.ClassState.LOG}
 
 
-def _command(test_unit: str, env: Mapping[str, str] | None = None) -> docs.TestUnitCommand:
+def _command(test_unit: str, env: Mapping[str, str] | None = None) -> parts.TestUnitCommand:
     start = START if env is None else replace(START, env=env)
-    return docs.TestUnitCommand(('target/debug/deps/harness_modal-0123', '--exact', test_unit), '@DF_CHECKOUT@', start)
+    return parts.TestUnitCommand(('target/debug/deps/harness_modal-0123', '--exact', test_unit), '@DF_CHECKOUT@', start)
 
 
 @dataclass
@@ -47,7 +47,7 @@ class Scene:
     answers: dict[str, Asked | NotAskable] = field(default_factory=dict)
     clock_ns: int = 1_000
 
-    def ask(self, kind: docs.ObservationKind, path: str) -> Asked | NotAskable:
+    def ask(self, kind: parts.ObservationKind, path: str) -> Asked | NotAskable:
         return self.answers.get(path) or Asked(_recorded_answer(path), 0)
 
     def seams(self) -> session_report.Seams:
@@ -74,7 +74,7 @@ class Scene:
     def ran(
         self, test_unit: str, unit_dir: str, *, exit_code: int = 0, unit_class: docs.TestUnitClass = docs.TestUnitClass.RUST,
         attempt: int = 1, command_matched: bool | None = None, env: Mapping[str, str] | None = None,
-        observations: tuple[docs.Observation, ...] = (TRACKED,),
+        observations: tuple[parts.Observation, ...] = (TRACKED,),
     ) -> collector.CollectedUnit:
         self.entered(test_unit, unit_dir, unit_class=unit_class, attempt=attempt, command_matched=command_matched)
         journal.append(self.directory, journal.Ended(unit_dir, exit_code, None, False, 0.25, 0.5))
@@ -86,7 +86,7 @@ class Scene:
             ended=E.PASSED if exit_code == 0 else E.FAILED, exit_code=exit_code, signal=None,
             started_at=NOW + timedelta(seconds=self.clock_ns), wall_seconds=0.5, cpu_seconds=0.25,
             tracer_cpu_seconds=0.125, command=_command(test_unit, env),
-            outputs=(docs.RecordedOutput(collector.output_placeholder(1), b'out\n'),), observations=observations,
+            outputs=(parts.RecordedOutput(collector.output_placeholder(1), b'out\n'),), observations=observations,
             writes=(), live=(), reasons=frozenset(reasons), fault=None,
         )
         collector.dump_collected(self.directory, collected)
@@ -99,9 +99,9 @@ class Scene:
         ))
 
     def decided(
-        self, test_unit: str, decision: docs.TestUnitDecision, *, observations: tuple[docs.Observation, ...] = (TRACKED,),
+        self, test_unit: str, decision: docs.TestUnitDecision, *, observations: tuple[parts.Observation, ...] = (TRACKED,),
         reason: docs.DecisionReason = R.HELD, unit_class: docs.TestUnitClass = docs.TestUnitClass.RUST,
-        launch: docs.RecordedLaunch | None = None,
+        launch: parts.RecordedLaunch | None = None,
     ) -> docs.CitedRun | None:
         """Writes *test_unit*'s decision; a held recording is made under *launch*, or else under the
         launch of the run() helper, which is not the pass's LAUNCH."""
@@ -186,7 +186,7 @@ def test_a_would_be_replay_that_passed_is_checked_and_recorded_again_with_its_pa
 @pytest.mark.parametrize(('launch', 'of_no_use_to_begin'), [(LAUNCH, True), (None, False)],
                          ids=['held-under-the-pass-launch', 'held-under-another-launch'])
 def test_a_held_unit_whose_command_differed_ran_naming_the_variable(
-    scene: Scene, launch: docs.RecordedLaunch | None, of_no_use_to_begin: bool,
+    scene: Scene, launch: parts.RecordedLaunch | None, of_no_use_to_begin: bool,
 ) -> None:
     unit = rust_unit(TESTS[2])
     held = scene.decided(unit, D.REPLAY, launch=launch)
@@ -227,7 +227,7 @@ def test_a_unit_no_call_decided_ran_undecided_and_one_with_no_end_is_unended(sce
     assert (infra.decision, infra.reason, infra.ended) == (D.RUN, R.UNDECIDED, E.PASSED)
     [recording] = _recordings(report, 'scripts/infra.sh')
     assert recording.code == ()
-    assert recording.launch == docs.RecordedLaunch(START, files={}, facts={})
+    assert recording.launch == parts.RecordedLaunch(START, files={}, facts={})
     stopped = _unit(report, unended)
     assert (stopped.reason, stopped.ended, stopped.cpu_seconds) == (R.NO_RECORDING, E.UNENDED, None)
     assert _recordings(report, unended) == []

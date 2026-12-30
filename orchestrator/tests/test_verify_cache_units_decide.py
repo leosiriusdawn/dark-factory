@@ -14,20 +14,27 @@ import pytest
 from _verify_cache_test_units import NOW, PROGRAM, run, rust_unit, session
 from df_access_classes import TrackedTree
 
-from orchestrator.verify_cache.units import client_setup, collector, decide, journal, tagged_fields
+from orchestrator.verify_cache.units import (
+    client_setup,
+    collector,
+    decide,
+    journal,
+    parts,
+    tagged_fields,
+)
 from orchestrator.verify_cache.units import documents as docs
 from orchestrator.verify_cache.units.documents import (
     ClassState,
     DecisionReason,
-    ObservationKind,
     TestUnitClass,
     TestUnitDecision,
 )
 from orchestrator.verify_cache.units.observations import Asked, Asker, NotAskable
+from orchestrator.verify_cache.units.parts import ObservationKind
 
 _UNIT = rust_unit('beam::cantilever')
 _INFRA = 'scripts/probe.sh'
-_OBSERVATION = docs.Observation(ObservationKind.TRACKED, 'data/beam.json', 'answer-1')
+_OBSERVATION = parts.Observation(ObservationKind.TRACKED, 'data/beam.json', 'answer-1')
 
 
 def _cited(recording_id: int, *, hours_ago: int = 0, test_unit: str = _UNIT,

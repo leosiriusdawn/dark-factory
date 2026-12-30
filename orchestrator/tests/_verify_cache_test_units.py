@@ -6,16 +6,17 @@ from collections.abc import Mapping
 from datetime import UTC, datetime, timedelta
 
 from orchestrator.verify_cache.units import documents as docs
+from orchestrator.verify_cache.units import parts
 from orchestrator.verify_cache.units.collector import output_placeholder
 
 NOW = datetime(2026, 12, 25, 12, 0, tzinfo=UTC)
 PROGRAM = 'reify-eval::harness_modal@debug'
 
-_START = docs.ProcessStart(env={'PATH': '/usr/bin'}, cpus=4, affinity=(0, 1, 2, 3), limits={'nofile': (1024, 4096)})
-_LAUNCH = docs.RecordedLaunch(_START, files={'.config/nextest.toml': 'sha256:aa'}, facts={'nextest': '0.9.136'})
+_START = parts.ProcessStart(env={'PATH': '/usr/bin'}, cpus=4, affinity=(0, 1, 2, 3), limits={'nofile': (1024, 4096)})
+_LAUNCH = parts.RecordedLaunch(_START, files={'.config/nextest.toml': 'sha256:aa'}, facts={'nextest': '0.9.136'})
 OBSERVATIONS = (
-    docs.Observation(docs.ObservationKind.TRACKED, 'crates/reify-eval/data/beam.json', 'blob:1f 100644'),
-    docs.Observation(docs.ObservationKind.ABSENT, 'target/debug/libfoo.so', 'absent'),
+    parts.Observation(parts.ObservationKind.TRACKED, 'crates/reify-eval/data/beam.json', 'blob:1f 100644'),
+    parts.Observation(parts.ObservationKind.ABSENT, 'target/debug/libfoo.so', 'absent'),
 )
 
 
@@ -25,7 +26,7 @@ def rust_unit(test: str, program: str = PROGRAM) -> str:
 
 def run(
     test_unit: str = rust_unit('beam::cantilever'), *, unit_class: docs.TestUnitClass = docs.TestUnitClass.RUST,
-    ran_at: datetime = NOW, observations: tuple[docs.Observation, ...] = OBSERVATIONS, cpu_seconds: float = 0.5,
+    ran_at: datetime = NOW, observations: tuple[parts.Observation, ...] = OBSERVATIONS, cpu_seconds: float = 0.5,
     code: tuple[str, ...] = ('identity-1',),
 ) -> docs.RecordedRun:
     """A recording of *test_unit* that ran at *ran_at*."""
@@ -33,12 +34,12 @@ def run(
         test_unit=test_unit,
         unit_class=unit_class,
         code=code,
-        command=docs.TestUnitCommand(
+        command=parts.TestUnitCommand(
             ('target/debug/deps/harness_modal-0123', '--exact', test_unit), '@DF_CHECKOUT@', _START,
         ),
         launch=_LAUNCH,
         observations=observations,
-        outputs=(docs.RecordedOutput(output_placeholder(1), b'counts: 1\n'),),
+        outputs=(parts.RecordedOutput(output_placeholder(1), b'counts: 1\n'),),
         cpu_seconds=cpu_seconds,
         wall_seconds=cpu_seconds * 2,
         ran_at=ran_at,
@@ -53,7 +54,7 @@ def build(program: str = PROGRAM, *, selection: str = 'sel-1', built_at: datetim
         selection=selection,
         identity='identity-1',
         tests=('beam::cantilever', 'beam::plate'),
-        inputs=(docs.Observation(docs.ObservationKind.TRACKED, 'crates/reify-eval/src/lib.rs', 'blob:2e 100644'),),
+        inputs=(parts.Observation(parts.ObservationKind.TRACKED, 'crates/reify-eval/src/lib.rs', 'blob:2e 100644'),),
         input_env={'RUSTFLAGS': None},
         facts={'rustc': '1.92.0', 'packages': 'workspace'},
         built_at=built_at,

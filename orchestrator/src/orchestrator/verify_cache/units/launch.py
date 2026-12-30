@@ -14,14 +14,9 @@ from types import MappingProxyType
 from typing import Final
 
 from orchestrator.verify_cache.units.collector import Checkout
-from orchestrator.verify_cache.units.documents import (
-    SESSION_VARIABLE_PREFIX,
-    LaunchSpec,
-    Policy,
-    ProcessStart,
-    RecordedLaunch,
-)
+from orchestrator.verify_cache.units.documents import SESSION_VARIABLE_PREFIX, LaunchSpec, Policy
 from orchestrator.verify_cache.units.observations import Asker, input_file
+from orchestrator.verify_cache.units.parts import ProcessStart, RecordedLaunch
 
 #: Linux's RLIMIT_LOCKS, which Python's resource module does not name.
 _RLIMIT_LOCKS: Final = 10

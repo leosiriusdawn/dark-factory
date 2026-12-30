@@ -14,12 +14,11 @@ from orchestrator.verify_cache.units.collector import Checkout
 from orchestrator.verify_cache.units.documents import (
     FixedVariable,
     LaunchSpec,
-    ObservationKind,
     Policy,
-    ProcessStart,
     RemovedVariable,
 )
 from orchestrator.verify_cache.units.observations import Asked, Asker, CheckoutRoots
+from orchestrator.verify_cache.units.parts import ObservationKind, ProcessStart
 
 _LIMIT_NAMES = (
     'as', 'core', 'cpu', 'data', 'fsize', 'locks', 'memlock', 'msgqueue', 'nice', 'nofile', 'nproc', 'rss',

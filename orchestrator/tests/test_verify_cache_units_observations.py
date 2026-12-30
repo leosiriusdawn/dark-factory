@@ -25,11 +25,8 @@ from df_child_trace import GivenAccess, GivenConnection, GivenSocket
 from df_child_trace_writes import UnitTrace, Write
 
 from orchestrator.verify_cache.units import content_identity, observations
-from orchestrator.verify_cache.units.documents import (
-    NotRecordedReason,
-    Observation,
-    ObservationKind,
-)
+from orchestrator.verify_cache.units.documents import NotRecordedReason
+from orchestrator.verify_cache.units.parts import Observation, ObservationKind
 
 K = ObservationKind
 

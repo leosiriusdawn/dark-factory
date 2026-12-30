@@ -49,13 +49,9 @@ from orchestrator.verify_cache.units import journal, tagged_fields
 from orchestrator.verify_cache.units.client_setup import read_client_conf
 from orchestrator.verify_cache.units.documents import (
     NotRecordedReason,
-    Observation,
-    ProcessStart,
-    RecordedOutput,
     Session,
     SessionEnding,
     TestUnitClass,
-    TestUnitCommand,
     TestUnitEnding,
     load_policy,
     load_session,
@@ -67,6 +63,12 @@ from orchestrator.verify_cache.units.observations import (
     UnitContext,
     UnitWrite,
     observe,
+)
+from orchestrator.verify_cache.units.parts import (
+    Observation,
+    ProcessStart,
+    RecordedOutput,
+    TestUnitCommand,
 )
 from orchestrator.verify_cache.wire import optional_field, typed_field, wire_fields
 

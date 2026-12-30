@@ -8,18 +8,16 @@ report (``df.verify-report/1``), the recordings a session may replay from
 key it does not know, or a value it cannot type, with a DocumentError naming the document and the
 field; loaded is that refusal, for a document whose type lives with its producer. The documents
 dark-factory writes (session, build answer, report, recordings, pass) also have a dumper, so writer
-and reader share one definition.
+and reader share one definition. What a recording is made of is parts.py's.
 """
 
 from __future__ import annotations
 
-import base64
-import binascii
 import json
 import math
 import tomllib
 from collections import Counter
-from collections.abc import Callable, Collection, Iterable, Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from datetime import datetime
 from enum import StrEnum
@@ -28,7 +26,19 @@ from typing import Any, Final, TypeVar, cast
 
 from orchestrator.verify_cache.instants import require_aware
 from orchestrator.verify_cache.modes import VERIFY_ROLES, VerifyRole
-from orchestrator.verify_cache.wire import typed_field, wire_fields
+from orchestrator.verify_cache.units.fields import (
+    Fields,
+    distinct,
+    member,
+    require_seconds,
+    require_variable_name,
+)
+from orchestrator.verify_cache.units.parts import (
+    Observation,
+    RecordedLaunch,
+    RecordedOutput,
+    TestUnitCommand,
+)
 
 SESSION_SCHEMA: Final = 'df.verify-session/1'
 PROGRAMS_SCHEMA: Final = 'df.verify-programs/1'
@@ -41,7 +51,6 @@ PASS_SCHEMA: Final = 'df.verify-pass/1'
 #: The variables that hand a command its session (A8.4); never compared, so no policy row names them.
 SESSION_VARIABLE_PREFIX: Final = 'DF_VERIFY_UNITS'
 
-_E = TypeVar('_E', bound=StrEnum)
 _T = TypeVar('_T')
 
 
@@ -64,21 +73,6 @@ class ClassState(StrEnum):
 
     LOG = 'log'
     ON = 'on'
-
-
-class ObservationKind(StrEnum):
-    """The kinds of A8.4's observation table that a recording stores."""
-
-    TRACKED = 'tracked'
-    FILE = 'file'
-    PROGRAM = 'program'
-    ASKED = 'asked'
-    ABSENT = 'absent'
-    DIRECTORY = 'directory'
-    BYTECODE = 'bytecode'
-    DEVICE = 'device'
-    TREE = 'tree'
-    """The names and types of every entry beneath a directory: a build input directory."""
 
 
 class DivergenceKind(StrEnum):
@@ -222,266 +216,6 @@ def require_test_unit(unit_class: TestUnitClass, test_unit: str, where: str) -> 
     require_program_name(program, where)
 
 
-class _Fields:
-    """One wire object whose keys are exactly *required* and those of *optional* it has; typed reads name the field."""
-
-    def __init__(
-        self, raw: object, where: str, required: Collection[str], optional: Collection[str] = (),
-    ) -> None:
-        present = frozenset(optional) & raw.keys() if isinstance(raw, dict) else frozenset()
-        self._fields = wire_fields(raw, frozenset(required) | present, where)
-        self.where = where
-
-    def has(self, name: str) -> bool:
-        return name in self._fields
-
-    def is_null(self, name: str) -> bool:
-        return self._fields[name] is None
-
-    def at(self, name: str) -> str:
-        return f'{self.where}.{name}'
-
-    def typed(self, name: str, kind: type[_T]) -> _T:
-        return typed_field(self._fields, name, kind, self.where)
-
-    def text(self, name: str) -> str:
-        value = self.typed(name, str)
-        if not value:
-            raise ValueError(f'{self.at(name)} is empty')
-        return value
-
-    def optional_text(self, name: str) -> str | None:
-        return None if self.is_null(name) else self.text(name)
-
-    def flag(self, name: str) -> bool:
-        return self.typed(name, bool)
-
-    def integer(self, name: str) -> int:
-        return self.typed(name, int)
-
-    def number(self, name: str) -> float:
-        value = self._fields[name]
-        if isinstance(value, bool) or not isinstance(value, (int, float)):
-            raise TypeError(f'{self.at(name)} must be a number, got {type(value).__name__} {value!r}')
-        return float(value)
-
-    def optional_number(self, name: str) -> float | None:
-        return None if self.is_null(name) else self.number(name)
-
-    def instant(self, name: str) -> datetime:
-        value = datetime.fromisoformat(self.text(name))
-        require_aware(self.at(name), value)
-        return value
-
-    def choice(self, name: str, kind: type[_E]) -> _E:
-        return _member(kind, self.typed(name, str), self.at(name))
-
-    def items(self, name: str) -> list[object]:
-        return self.typed(name, list)
-
-    def objects(self, name: str, decode: Callable[[object, str], _T]) -> tuple[_T, ...]:
-        return tuple(decode(raw, f'{self.at(name)}[{index}]') for index, raw in enumerate(self.items(name)))
-
-    def texts(self, name: str) -> tuple[str, ...]:
-        """A list of distinct non-empty strings, in its order."""
-        values = self.items(name)
-        for index, value in enumerate(values):
-            if not isinstance(value, str) or not value:
-                raise TypeError(f'{self.at(name)}[{index}] must be a non-empty string, got {value!r}')
-        return _distinct(cast(list[str], values), self.at(name))
-
-    def mapping(self, name: str) -> dict[str, object]:
-        return self.typed(name, dict)
-
-    def text_map(self, name: str) -> Mapping[str, str]:
-        mapping = self.mapping(name)
-        for key, value in mapping.items():
-            if not key or not isinstance(value, str):
-                raise TypeError(f'{self.at(name)}[{key!r}] must be a string, got {value!r}')
-        return MappingProxyType(cast(dict[str, str], mapping))
-
-    def object(self, name: str, required: Collection[str], optional: Collection[str] = ()) -> _Fields:
-        return _Fields(self._fields[name], self.at(name), required, optional)
-
-
-def _member(kind: type[_E], value: str, where: str) -> _E:
-    try:
-        return kind(value)
-    except ValueError:
-        raise ValueError(f'{where} must be one of {[member.value for member in kind]}, got {value!r}') from None
-
-
-def _distinct(values: Iterable[str], where: str) -> tuple[str, ...]:
-    ordered = tuple(values)
-    seen: set[str] = set()
-    for value in ordered:
-        if value in seen:
-            raise ValueError(f'{where} names {value!r} twice')
-        seen.add(value)
-    return ordered
-
-
-def _require_seconds(where: str, value: float | None) -> None:
-    if value is not None and (not math.isfinite(value) or value < 0):
-        raise ValueError(f'{where} must be a finite number of seconds >= 0, got {value!r}')
-
-
-def _require_variable_name(where: str, name: str) -> None:
-    if not name or '=' in name or '\0' in name:
-        raise ValueError(f'{where} {name!r} is not a variable name')
-
-
-# --- the parts a recording is made of ------------------------------------------------------------
-
-
-@dataclass(frozen=True)
-class Observation:
-    """One thing a run asked the system, and the answer it got. *answer* is compared only for
-    equality; how each kind's answer is written is the observer's (leaf B's observations.py)."""
-
-    kind: ObservationKind
-    path: str
-    answer: str
-
-    def __post_init__(self) -> None:
-        if not self.path:
-            raise ValueError(f'observation of kind {self.kind} has an empty path')
-
-    def to_wire(self) -> dict[str, Any]:
-        return {'kind': self.kind.value, 'path': self.path, 'answer': self.answer}
-
-    @classmethod
-    def from_wire(cls, raw: object, where: str = 'observation') -> Observation:
-        fields = _Fields(raw, where, ('kind', 'path', 'answer'))
-        return cls(fields.choice('kind', ObservationKind), fields.text('path'), fields.typed('answer', str))
-
-
-@dataclass(frozen=True)
-class ProcessStart:
-    """What a process starts with apart from its arguments: its environment, the processor count,
-    its affinity (increasing CPU indices) and its resource limits as (soft, hard), None unlimited."""
-
-    env: Mapping[str, str]
-    cpus: int
-    affinity: tuple[int, ...]
-    limits: Mapping[str, tuple[int | None, int | None]]
-
-    def __post_init__(self) -> None:
-        for name in self.env:
-            _require_variable_name('process_start.env', name)
-        if self.cpus < 1:
-            raise ValueError(f'process_start.cpus must be >= 1, got {self.cpus}')
-        if any(cpu < 0 for cpu in self.affinity) or list(self.affinity) != sorted(set(self.affinity)):
-            raise ValueError(f'process_start.affinity must be increasing CPU indices, got {list(self.affinity)}')
-        for name, pair in self.limits.items():
-            if not name or any(bound is not None and bound < 0 for bound in pair):
-                raise ValueError(f'process_start.limits[{name!r}] must be (soft, hard) >= 0 or None, got {pair}')
-
-    def to_wire(self) -> dict[str, Any]:
-        return {
-            'env': dict(self.env), 'cpus': self.cpus, 'affinity': list(self.affinity),
-            'limits': {name: list(pair) for name, pair in self.limits.items()},
-        }
-
-    @classmethod
-    def from_wire(cls, raw: object, where: str = 'process_start') -> ProcessStart:
-        fields = _Fields(raw, where, ('env', 'cpus', 'affinity', 'limits'))
-        affinity = fields.items('affinity')
-        if not all(isinstance(cpu, int) and not isinstance(cpu, bool) for cpu in affinity):
-            raise TypeError(f'{fields.at("affinity")} must be a list of CPU indices, got {affinity!r}')
-        return cls(
-            env=fields.text_map('env'),
-            cpus=fields.integer('cpus'),
-            affinity=tuple(cast(list[int], affinity)),
-            limits=MappingProxyType({
-                name: _limit_pair(pair, f'{fields.at("limits")}[{name!r}]')
-                for name, pair in fields.mapping('limits').items()
-            }),
-        )
-
-
-def _limit_pair(raw: object, where: str) -> tuple[int | None, int | None]:
-    if (
-        not isinstance(raw, list) or len(raw) != 2
-        or not all(bound is None or (isinstance(bound, int) and not isinstance(bound, bool)) for bound in raw)
-    ):
-        raise TypeError(f'{where} must be [soft, hard], each an integer or null, got {raw!r}')
-    return raw[0], raw[1]
-
-
-@dataclass(frozen=True)
-class TestUnitCommand:
-    """The command ``run`` started a unit with, and the directory it started in, outputs and the
-    checkout as placeholders (A8.4 Environment, Outputs)."""
-
-    __test__ = False
-
-    argv: tuple[str, ...]
-    cwd: str
-    start: ProcessStart
-
-    def __post_init__(self) -> None:
-        if not self.argv:
-            raise ValueError('command.argv is empty')
-        if not self.cwd:
-            raise ValueError('command.cwd is empty')
-
-    def to_wire(self) -> dict[str, Any]:
-        return {'argv': list(self.argv), 'cwd': self.cwd, 'start': self.start.to_wire()}
-
-    @classmethod
-    def from_wire(cls, raw: object, where: str = 'command') -> TestUnitCommand:
-        fields = _Fields(raw, where, ('argv', 'cwd', 'start'))
-        argv = fields.items('argv')
-        if not all(isinstance(arg, str) for arg in argv):
-            raise TypeError(f'{fields.at("argv")} must be a list of strings, got {argv!r}')
-        return cls(
-            tuple(cast(list[str], argv)), fields.text('cwd'),
-            ProcessStart.from_wire(fields.mapping('start'), fields.at('start')),
-        )
-
-
-@dataclass(frozen=True)
-class RecordedLaunch:
-    """How the session that made a recording started its tests: the start ``begin`` was given,
-    each launch file's content hash, and the launch facts (A8.4 How a test is started)."""
-
-    start: ProcessStart
-    files: Mapping[str, str]
-    facts: Mapping[str, str]
-
-    def to_wire(self) -> dict[str, Any]:
-        return {'start': self.start.to_wire(), 'files': dict(self.files), 'facts': dict(self.facts)}
-
-    @classmethod
-    def from_wire(cls, raw: object, where: str = 'launch') -> RecordedLaunch:
-        fields = _Fields(raw, where, ('start', 'files', 'facts'))
-        return cls(
-            ProcessStart.from_wire(fields.mapping('start'), fields.at('start')),
-            fields.text_map('files'), fields.text_map('facts'),
-        )
-
-
-@dataclass(frozen=True)
-class RecordedOutput:
-    """The content of one ``--output`` file, written again at a replay; *placeholder* stands for its path in the command."""
-
-    placeholder: str
-    content: bytes
-
-    def to_wire(self) -> dict[str, Any]:
-        return {'placeholder': self.placeholder, 'content': base64.b64encode(self.content).decode('ascii')}
-
-    @classmethod
-    def from_wire(cls, raw: object, where: str = 'output') -> RecordedOutput:
-        fields = _Fields(raw, where, ('placeholder', 'content'))
-        try:
-            content = base64.b64decode(fields.typed('content', str), validate=True)
-        except binascii.Error as exc:
-            raise ValueError(f'{fields.at("content")} is not base64: {exc}') from None
-        return cls(fields.text('placeholder'), content)
-
-
 @dataclass(frozen=True)
 class RecordedRun:
     """A recording as a session reports it (A8.0): one unit passed, with the code it ran (a list,
@@ -501,10 +235,10 @@ class RecordedRun:
 
     def __post_init__(self) -> None:
         require_test_unit(self.unit_class, self.test_unit, 'recording.test_unit')
-        _require_seconds('recording.cpu_seconds', self.cpu_seconds)
-        _require_seconds('recording.wall_seconds', self.wall_seconds)
+        require_seconds('recording.cpu_seconds', self.cpu_seconds)
+        require_seconds('recording.wall_seconds', self.wall_seconds)
         require_aware('recording.ran_at', self.ran_at)
-        _distinct((output.placeholder for output in self.outputs), f'recording {self.test_unit!r} outputs')
+        distinct((output.placeholder for output in self.outputs), f'recording {self.test_unit!r} outputs')
 
     def to_wire(self) -> dict[str, Any]:
         return {
@@ -517,7 +251,7 @@ class RecordedRun:
 
     @classmethod
     def from_wire(cls, raw: object, where: str = 'recording') -> RecordedRun:
-        fields = _Fields(raw, where, (
+        fields = Fields(raw, where, (
             'test_unit', 'class', 'code', 'command', 'launch', 'observations', 'outputs',
             'cpu_seconds', 'wall_seconds', 'ran_at',
         ))
@@ -552,7 +286,7 @@ class RecordedBuild:
 
     def __post_init__(self) -> None:
         require_program_name(self.program, 'build.program')
-        _distinct(self.tests, f'build {self.program!r} tests')
+        distinct(self.tests, f'build {self.program!r} tests')
         _require_input_env(self.input_env, f'build {self.program!r} input_env')
         _require_packages_fact(self.facts, f'build {self.program!r} facts')
         require_aware('build.built_at', self.built_at)
@@ -567,7 +301,7 @@ class RecordedBuild:
 
     @classmethod
     def from_wire(cls, raw: object, where: str = 'build') -> RecordedBuild:
-        fields = _Fields(raw, where, (
+        fields = Fields(raw, where, (
             'program', 'class', 'selection', 'identity', 'tests', 'inputs', 'input_env', 'facts', 'built_at',
         ))
         return cls(
@@ -583,7 +317,7 @@ class RecordedBuild:
         )
 
 
-def _input_env(fields: _Fields, name: str) -> Mapping[str, str | None]:
+def _input_env(fields: Fields, name: str) -> Mapping[str, str | None]:
     mapping = fields.mapping(name)
     _require_input_env(mapping, fields.at(name))
     return MappingProxyType(cast(dict[str, str | None], mapping))
@@ -592,7 +326,7 @@ def _input_env(fields: _Fields, name: str) -> Mapping[str, str | None]:
 def _require_input_env(env: Mapping[str, object], where: str) -> None:
     """A map of variable names to a value, or None for a variable that is unset."""
     for key, value in env.items():
-        _require_variable_name(where, key)
+        require_variable_name(where, key)
         if value is not None and not isinstance(value, str):
             raise TypeError(f'{where}[{key!r}] must be a string or null, got {value!r}')
 
@@ -665,7 +399,7 @@ class Session:
 
     @classmethod
     def from_wire(cls, raw: object, where: str = 'session') -> Session:
-        fields = _Fields(raw, where, (
+        fields = Fields(raw, where, (
             'schema', 'role', 'retry', 'warm_base', 'classes', 'pinned_units', 'pinned_programs',
             'flake_debt', 'spot_check', 'canary_due', 'stop_at', 'recordings',
         ))
@@ -680,8 +414,8 @@ class Session:
             retry=fields.flag('retry'),
             warm_base=fields.flag('warm_base'),
             classes=MappingProxyType({
-                _member(TestUnitClass, name, fields.at('classes')):
-                    _member(ClassState, state, f'{fields.at("classes")}[{name!r}]')
+                member(TestUnitClass, name, fields.at('classes')):
+                    member(ClassState, state, f'{fields.at("classes")}[{name!r}]')
                 for name, state in fields.text_map('classes').items()
             }),
             pinned_units=frozenset(fields.texts('pinned_units')),
@@ -694,7 +428,7 @@ class Session:
         )
 
 
-def _require_schema(fields: _Fields, schema: str) -> None:
+def _require_schema(fields: Fields, schema: str) -> None:
     found = fields.text('schema')
     if found != schema:
         raise ValueError(f'{fields.at("schema")} is {found!r}, expected {schema!r}')
@@ -751,7 +485,7 @@ class Programs:
     programs: tuple[ProgramEntry, ...]
 
     def __post_init__(self) -> None:
-        _distinct((entry.program for entry in self.programs), 'programs')
+        distinct((entry.program for entry in self.programs), 'programs')
 
 
 _PROGRAM_KEYS: Final = ('program', 'selection', 'facts')
@@ -764,7 +498,7 @@ def _program_entry(raw: object, where: str, call: ProgramsCall) -> ProgramEntry:
     if call is ProgramsCall.OPEN:
         has_inputs = isinstance(raw, dict) and any(key in raw for key in _INPUT_KEYS)
         required = (*required, *_BUILT_KEYS, *(_INPUT_KEYS if has_inputs else ()))
-    fields = _Fields(raw, where, required)
+    fields = Fields(raw, where, required)
     built = None
     if call is ProgramsCall.OPEN:
         inputs = None
@@ -775,7 +509,7 @@ def _program_entry(raw: object, where: str, call: ProgramsCall) -> ProgramEntry:
 
 
 def _programs(raw: object, call: ProgramsCall) -> Programs:
-    fields = _Fields(raw, 'programs', ('schema', 'class', 'launch', 'programs'))
+    fields = Fields(raw, 'programs', ('schema', 'class', 'launch', 'programs'))
     _require_schema(fields, PROGRAMS_SCHEMA)
     launch = fields.object('launch', ('files', 'facts'))
     return Programs(
@@ -797,14 +531,14 @@ class ProgramTests:
 
     def __post_init__(self) -> None:
         require_program_name(self.program, 'program')
-        _distinct(self.tests, f'program {self.program!r} tests')
+        distinct(self.tests, f'program {self.program!r} tests')
 
     def to_wire(self) -> dict[str, Any]:
         return {'program': self.program, 'tests': list(self.tests)}
 
     @classmethod
     def from_wire(cls, raw: object, where: str = 'program') -> ProgramTests:
-        fields = _Fields(raw, where, ('program', 'tests'))
+        fields = Fields(raw, where, ('program', 'tests'))
         return cls(fields.text('program'), fields.texts('tests'))
 
 
@@ -818,13 +552,13 @@ class BuildAnswer:
     would_leave_out: tuple[ProgramTests, ...]
 
     def __post_init__(self) -> None:
-        build = frozenset(_distinct(self.build, 'build_answer.build'))
+        build = frozenset(distinct(self.build, 'build_answer.build'))
         for name in build:
             require_program_name(name, 'build_answer.build')
         for entry in self.left_out:
             if entry.program in build:
                 raise ValueError(f'build_answer.left_out names {entry.program!r}, which is also built')
-        _distinct((entry.program for entry in self.left_out), 'build_answer.left_out')
+        distinct((entry.program for entry in self.left_out), 'build_answer.left_out')
         for entry in self.would_leave_out:
             if entry.program not in build:
                 raise ValueError(f'build_answer.would_leave_out names {entry.program!r}, which is not built')
@@ -838,7 +572,7 @@ class BuildAnswer:
 
     @classmethod
     def from_wire(cls, raw: object, where: str = 'build_answer') -> BuildAnswer:
-        fields = _Fields(raw, where, ('schema', 'build', 'left_out', 'would_leave_out'))
+        fields = Fields(raw, where, ('schema', 'build', 'left_out', 'would_leave_out'))
         _require_schema(fields, BUILD_SCHEMA)
         return cls(
             fields.texts('build'),
@@ -912,17 +646,17 @@ class Policy:
     second_roots: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
-        fixed = _distinct((row.name for row in self.fix), 'policy.fix')
-        removed = _distinct((row.name for row in self.remove), 'policy.remove')
+        fixed = distinct((row.name for row in self.fix), 'policy.fix')
+        removed = distinct((row.name for row in self.remove), 'policy.remove')
         for name in (*fixed, *removed):
-            _require_variable_name('policy variable', name)
+            require_variable_name('policy variable', name)
             if name.startswith(SESSION_VARIABLE_PREFIX):
                 raise ValueError(f'policy names {name!r}, a session variable that run removes and never compares')
         if both := sorted(set(fixed) & set(removed)):
             raise ValueError(f'policy both fixes and removes {both}')
-        _distinct((row.path for row in self.ignore), 'policy.ignore')
-        _distinct((row.unit for row in self.never_trace), 'policy.never_trace')
-        for program in _distinct((row.program for row in self.never_record_build), 'policy.never_record_build'):
+        distinct((row.path for row in self.ignore), 'policy.ignore')
+        distinct((row.unit for row in self.never_trace), 'policy.never_trace')
+        for program in distinct((row.program for row in self.never_record_build), 'policy.never_record_build'):
             require_program_name(program, 'policy.never_record_build')
         for root in self.second_roots:
             if not root.startswith('/'):
@@ -932,7 +666,7 @@ class Policy:
 _POLICY_ROWS: Final = ('fix', 'remove', 'ignore', 'never_trace', 'never_record_build')
 
 
-def _owner(fields: _Fields) -> Owner:
+def _owner(fields: Fields) -> Owner:
     owner = fields.object('owner', (), ('task', 'ratification'))
     return Owner(
         task=owner.integer('task') if owner.has('task') else None,
@@ -940,14 +674,14 @@ def _owner(fields: _Fields) -> Owner:
     )
 
 
-def _policy_rows(fields: _Fields, name: str, decode: Callable[[_Fields], _T], keys: tuple[str, ...]) -> tuple[_T, ...]:
+def _policy_rows(fields: Fields, name: str, decode: Callable[[Fields], _T], keys: tuple[str, ...]) -> tuple[_T, ...]:
     if not fields.has(name):
         return ()
-    return fields.objects(name, lambda raw, where: decode(_Fields(raw, where, keys)))
+    return fields.objects(name, lambda raw, where: decode(Fields(raw, where, keys)))
 
 
 def _policy(raw: object) -> Policy:
-    fields = _Fields(raw, 'policy', ('schema',), (*_POLICY_ROWS, 'second_roots'))
+    fields = Fields(raw, 'policy', ('schema',), (*_POLICY_ROWS, 'second_roots'))
     _require_schema(fields, POLICY_SCHEMA)
     return Policy(
         fix=_policy_rows(fields, 'fix', lambda row: FixedVariable(
@@ -983,7 +717,7 @@ class Citation:
 
     @classmethod
     def from_wire(cls, raw: object, where: str = 'cites') -> Citation:
-        fields = _Fields(raw, where, ('recording_id', 'evidence_event_id'))
+        fields = Fields(raw, where, ('recording_id', 'evidence_event_id'))
         return cls(fields.integer('recording_id'), fields.integer('evidence_event_id'))
 
 
@@ -1039,11 +773,11 @@ class TestUnitReport:
                              f'differed, {DecisionReason.COMMAND_DIFFERS}, marks its recording')
         if self.differed and CommandPart.ENV not in self.differing:
             raise ValueError(f'{where}: differed names variables, yet differing does not name {CommandPart.ENV}')
-        _require_seconds(f'{where} cpu_seconds', self.cpu_seconds)
-        _require_seconds(f'{where} tracer_cpu_seconds', self.tracer_cpu_seconds)
-        _require_seconds(f'{where} cited_cpu_seconds', self.cited_cpu_seconds)
-        _distinct((part.value for part in self.differing), f'{where} differing')
-        _distinct(self.differed, f'{where} differed')
+        require_seconds(f'{where} cpu_seconds', self.cpu_seconds)
+        require_seconds(f'{where} tracer_cpu_seconds', self.tracer_cpu_seconds)
+        require_seconds(f'{where} cited_cpu_seconds', self.cited_cpu_seconds)
+        distinct((part.value for part in self.differing), f'{where} differing')
+        distinct(self.differed, f'{where} differed')
 
     @property
     def ran(self) -> bool:
@@ -1062,7 +796,7 @@ class TestUnitReport:
 
     @classmethod
     def from_wire(cls, raw: object, where: str = 'unit') -> TestUnitReport:
-        fields = _Fields(raw, where, (
+        fields = Fields(raw, where, (
             'test_unit', 'class', 'decision', 'reason', 'ended', 'cpu_seconds', 'tracer_cpu_seconds',
             'cites', 'cited_cpu_seconds', 'differing', 'differed', 'of_no_use_to_begin',
         ))
@@ -1077,7 +811,7 @@ class TestUnitReport:
             tracer_cpu_seconds=fields.optional_number('tracer_cpu_seconds'),
             cites=None if cites is None else Citation.from_wire(cites, fields.at('cites')),
             cited_cpu_seconds=fields.optional_number('cited_cpu_seconds'),
-            differing=tuple(_member(CommandPart, part, fields.at('differing')) for part in fields.texts('differing')),
+            differing=tuple(member(CommandPart, part, fields.at('differing')) for part in fields.texts('differing')),
             differed=fields.texts('differed'),
             of_no_use_to_begin=fields.flag('of_no_use_to_begin'),
         )
@@ -1108,7 +842,7 @@ class Divergence:
 
     @classmethod
     def from_wire(cls, raw: object, where: str = 'divergence') -> Divergence:
-        fields = _Fields(raw, where, ('kind', 'subject', 'class', 'recording_trace', 'failing_trace'))
+        fields = Fields(raw, where, ('kind', 'subject', 'class', 'recording_trace', 'failing_trace'))
         return cls(
             fields.choice('kind', DivergenceKind), fields.text('subject'), fields.choice('class', TestUnitClass),
             fields.optional_text('recording_trace'), fields.optional_text('failing_trace'),
@@ -1136,11 +870,11 @@ class SessionReport:
         if not self.host:
             raise ValueError('report.host is empty')
         built = {entry.program for entry in self.built}
-        _distinct((entry.program for entry in self.built), 'report.built')
-        for program in _distinct((entry.program for entry in self.left_out), 'report.left_out'):
+        distinct((entry.program for entry in self.built), 'report.built')
+        for program in distinct((entry.program for entry in self.left_out), 'report.left_out'):
             if program in built:
                 raise ValueError(f'report.left_out names {program!r}, which report.built names too')
-        _distinct((unit.test_unit for unit in self.units), 'report.units')
+        distinct((unit.test_unit for unit in self.units), 'report.units')
         for reason, count in self.not_recorded.items():
             if count < 0:
                 raise ValueError(f'report.not_recorded[{reason}] is {count}, below zero')
@@ -1206,7 +940,7 @@ class SessionReport:
     def from_wire(cls, raw: object, where: str = 'report') -> SessionReport:
         if isinstance(raw, dict) and raw and list(raw)[-1] != 'complete':
             raise ValueError(f"{where}'s last key must be 'complete', got {list(raw)[-1]!r}")
-        fields = _Fields(raw, where, (
+        fields = Fields(raw, where, (
             'schema', 'host', 'ending', 'built', 'left_out', 'units', 'recordings', 'builds', 'not_recorded',
             'divergences', 'drawn', 'canary', 'complete',
         ))
@@ -1216,7 +950,7 @@ class SessionReport:
             at = f'{fields.at("not_recorded")}[{reason!r}]'
             if isinstance(count, bool) or not isinstance(count, int):
                 raise TypeError(f'{at} must be a count, got {count!r}')
-            not_recorded[_member(NotRecordedReason, reason, at)] = count
+            not_recorded[member(NotRecordedReason, reason, at)] = count
         return cls(
             host=fields.text('host'),
             ending=fields.choice('ending', SessionEnding),
@@ -1255,7 +989,7 @@ class SavedProgram:
 
     @classmethod
     def from_wire(cls, raw: object, where: str = 'program') -> SavedProgram:
-        fields = _Fields(raw, where, ('program', 'path', 'identity', 'tests', 'build'))
+        fields = Fields(raw, where, ('program', 'path', 'identity', 'tests', 'build'))
         return cls(
             program=fields.text('program'), path=fields.text('path'), identity=fields.optional_text('identity'),
             tests=fields.texts('tests'),
@@ -1279,7 +1013,7 @@ class SavedPass:
 
     @classmethod
     def from_wire(cls, raw: object, where: str = 'pass') -> SavedPass:
-        fields = _Fields(raw, where, ('schema', 'class', 'launch', 'programs'))
+        fields = Fields(raw, where, ('schema', 'class', 'launch', 'programs'))
         _require_schema(fields, PASS_SCHEMA)
         return cls(
             unit_class=fields.choice('class', TestUnitClass),
@@ -1306,7 +1040,7 @@ class CitedRun:
 
     @classmethod
     def from_wire(cls, raw: object, where: str = 'run') -> CitedRun:
-        fields = _Fields(raw, where, ('cites', 'run', 'of_no_use_to_begin'))
+        fields = Fields(raw, where, ('cites', 'run', 'of_no_use_to_begin'))
         return cls(Citation.from_wire(fields.mapping('cites'), fields.at('cites')),
                    RecordedRun.from_wire(fields.mapping('run'), fields.at('run')),
                    fields.flag('of_no_use_to_begin'))
@@ -1329,7 +1063,7 @@ class CitedBuild:
 
     @classmethod
     def from_wire(cls, raw: object, where: str = 'build') -> CitedBuild:
-        fields = _Fields(raw, where, ('build_id', 'evidence_event_id', 'build'))
+        fields = Fields(raw, where, ('build_id', 'evidence_event_id', 'build'))
         return cls(fields.integer('build_id'), fields.integer('evidence_event_id'),
                    RecordedBuild.from_wire(fields.mapping('build'), fields.at('build')))
 
@@ -1343,8 +1077,8 @@ class SessionRecordings:
     _by_unit: Mapping[str, tuple[CitedRun, ...]] = field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
-        _distinct((str(run.cites.recording_id) for run in self.runs), 'recordings.runs recording_id')
-        _distinct((str(build.build_id) for build in self.builds), 'recordings.builds build_id')
+        distinct((str(run.cites.recording_id) for run in self.runs), 'recordings.runs recording_id')
+        distinct((str(build.build_id) for build in self.builds), 'recordings.builds build_id')
         by_unit: dict[str, list[CitedRun]] = {}
         for run in self.runs:
             by_unit.setdefault(run.run.test_unit, []).append(run)
@@ -1362,7 +1096,7 @@ class SessionRecordings:
 
     @classmethod
     def from_wire(cls, raw: object, where: str = 'recordings') -> SessionRecordings:
-        fields = _Fields(raw, where, ('schema', 'runs', 'builds'))
+        fields = Fields(raw, where, ('schema', 'runs', 'builds'))
         _require_schema(fields, RECORDINGS_SCHEMA)
         return cls(fields.objects('runs', CitedRun.from_wire), fields.objects('builds', CitedBuild.from_wire))
 

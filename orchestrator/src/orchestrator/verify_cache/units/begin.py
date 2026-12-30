@@ -41,13 +41,10 @@ from orchestrator.verify_cache.units.documents import (
     ClassState,
     DecisionReason,
     DocumentError,
-    Observation,
-    ObservationKind,
     ProgramEntry,
     Programs,
     ProgramsCall,
     ProgramTests,
-    RecordedLaunch,
     RecordedRun,
     Session,
     SessionRecordings,
@@ -65,6 +62,7 @@ from orchestrator.verify_cache.units.observations import (
     answers_as_stored,
     program_answer,
 )
+from orchestrator.verify_cache.units.parts import Observation, ObservationKind, RecordedLaunch
 
 #: How long begin waits for the collector: half of the time a caller gives begin to answer.
 DRAIN_SECONDS: Final = open_pass.CALL_DEADLINE_SECONDS // 2

@@ -8,13 +8,9 @@ from datetime import UTC, datetime
 import pytest
 
 from orchestrator.verify_cache.units import journal
-from orchestrator.verify_cache.units.documents import (
-    NotRecordedReason,
-    Observation,
-    ObservationKind,
-    TestUnitClass,
-)
+from orchestrator.verify_cache.units.documents import NotRecordedReason, TestUnitClass
 from orchestrator.verify_cache.units.observations import Asked, NotAskable
+from orchestrator.verify_cache.units.parts import Observation, ObservationKind
 from orchestrator.verify_cache.units.shared_paths import (
     SharedPlaces,
     is_shared,

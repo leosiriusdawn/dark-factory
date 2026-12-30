@@ -29,7 +29,7 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 import pytest
-from orchestrator.verify_cache.units import client_setup, collector, decide, journal
+from orchestrator.verify_cache.units import client_setup, collector, decide, journal, parts
 from orchestrator.verify_cache.units import documents as docs
 from orchestrator.verify_cache.units import store as store_module
 
@@ -393,8 +393,8 @@ def test_outputs_are_captured_as_placeholders_and_writing_them_is_not_writing_ou
 
     assert ran.returncode == 0, ran.stderr
     unit = _collected(session)['scripts/outputs.sh']
-    assert unit.outputs == (docs.RecordedOutput(collector.output_placeholder(1), b'one\n'),
-                            docs.RecordedOutput(collector.output_placeholder(2), b'two\n'))
+    assert unit.outputs == (parts.RecordedOutput(collector.output_placeholder(1), b'one\n'),
+                            parts.RecordedOutput(collector.output_placeholder(2), b'two\n'))
     assert unit.command is not None
     assert unit.command.argv[-2:] == (collector.output_placeholder(1), collector.output_placeholder(2))
     assert unit.writes == () and R.WROTE_OUTSIDE not in unit.reasons, unit
@@ -451,7 +451,7 @@ def test_row_23_bytecode_read_is_observed_and_bytecode_written_is_a_write(scene:
 
     assert (plain.returncode, isolated.returncode) == (0, 0), (plain.stderr, isolated.stderr)
     units = _collected(session)
-    assert any(item.kind is docs.ObservationKind.BYTECODE and item.path.startswith('__pycache__/mod.')
+    assert any(item.kind is parts.ObservationKind.BYTECODE and item.path.startswith('__pycache__/mod.')
                for item in units['scripts/plain.py'].observations), units['scripts/plain.py'].observations
     assert not [write for write in units['scripts/plain.py'].writes if write.path.startswith('__pycache__')]
     assert any(write.path.startswith('__pycache__/mod.') for write in units['scripts/isolated.py'].writes), (
@@ -463,7 +463,7 @@ def test_row_23_bytecode_read_is_observed_and_bytecode_written_is_a_write(scene:
 CHECKOUT = collector.CHECKOUT_PLACEHOLDER
 
 
-def _command(session: Mapping[str, str], unit: str) -> docs.TestUnitCommand:
+def _command(session: Mapping[str, str], unit: str) -> parts.TestUnitCommand:
     command = _collected(session)[unit].command
     assert command is not None, unit
     return command
@@ -560,7 +560,7 @@ def _recording(unit: collector.CollectedUnit) -> docs.RecordedRun:
     assert unit.command is not None, unit
     return docs.RecordedRun(
         test_unit=unit.test_unit, unit_class=unit.unit_class, code=(), command=unit.command,
-        launch=docs.RecordedLaunch(unit.command.start, files={}, facts={}), observations=unit.observations,
+        launch=parts.RecordedLaunch(unit.command.start, files={}, facts={}), observations=unit.observations,
         outputs=unit.outputs, cpu_seconds=unit.cpu_seconds, wall_seconds=unit.wall_seconds, ran_at=unit.started_at,
     )
 

@@ -35,16 +35,18 @@ from orchestrator.verify_cache.units.documents import (
     CitedRun,
     ClassState,
     DivergenceKind,
-    Observation,
     RecordedBuild,
-    RecordedLaunch,
-    RecordedOutput,
     RecordedRun,
     SessionRecordings,
     TestUnitClass,
-    TestUnitCommand,
     require_program_name,
     require_test_unit,
+)
+from orchestrator.verify_cache.units.parts import (
+    Observation,
+    RecordedLaunch,
+    RecordedOutput,
+    TestUnitCommand,
 )
 
 logger = logging.getLogger(__name__)

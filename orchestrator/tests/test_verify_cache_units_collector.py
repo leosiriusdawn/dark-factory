@@ -23,7 +23,7 @@ import pytest
 from _verify_cache_unit_dirs import COMMAND, UnitSpec, ended_trace, held, write_unit
 from df_access_classes import TrackedTree
 
-from orchestrator.verify_cache.units import collector, journal, observations, tagged_fields
+from orchestrator.verify_cache.units import collector, journal, observations, parts, tagged_fields
 from orchestrator.verify_cache.units import documents as docs
 
 R = docs.NotRecordedReason
@@ -91,7 +91,7 @@ class TestARecordableUnit:
 
         assert collected.reasons == frozenset()
         assert collected.ended is docs.TestUnitEnding.PASSED
-        assert [(item.kind, item.path) for item in collected.observations] == [(docs.ObservationKind.TRACKED, 'data.txt')]
+        assert [(item.kind, item.path) for item in collected.observations] == [(parts.ObservationKind.TRACKED, 'data.txt')]
         assert collected.writes == () and collected.live == ()
         assert collected.cpu_seconds == 0.5
         assert collected.tracer_cpu_seconds == pytest.approx(0.03)
@@ -99,7 +99,7 @@ class TestARecordableUnit:
         assert abs(collected.started_at.timestamp() - scene.started_ns / 1e9) < 1e-5
         assert collected.command == COMMAND
         assert COMMAND.start.env['TMPDIR'] == collector.UNIT_TEMP_PLACEHOLDER
-        assert collected.outputs == (docs.RecordedOutput(collector.output_placeholder(1), b'counts: 3\n'),)
+        assert collected.outputs == (parts.RecordedOutput(collector.output_placeholder(1), b'counts: 3\n'),)
 
     def test_an_output_the_unit_never_wrote_is_not_recorded_as_one(self, scene: _Scene) -> None:
         collected = _collect(scene, UnitSpec(trace=_read_data(scene), outputs={str(scene.root.parent / 'n'): None}))
@@ -668,7 +668,7 @@ class TestThePassesPrograms:
 
         [unit] = collector.load_collected(scene.session_dir)
         assert [(item.kind, item.path) for item in unit.observations] == [
-            (docs.ObservationKind.PROGRAM, 'target/debug/app'),
+            (parts.ObservationKind.PROGRAM, 'target/debug/app'),
         ]
 
 

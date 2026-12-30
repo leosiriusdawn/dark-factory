@@ -50,11 +50,8 @@ from df_child_trace import GivenAccess, GivenConnection
 from df_child_trace_writes import UnitTrace, Write
 
 from orchestrator.verify_cache.units.content_identity import ElfError, content_identity
-from orchestrator.verify_cache.units.documents import (
-    NotRecordedReason,
-    Observation,
-    ObservationKind,
-)
+from orchestrator.verify_cache.units.documents import NotRecordedReason
+from orchestrator.verify_cache.units.parts import Observation, ObservationKind
 from orchestrator.verify_cache.wire import typed_field, wire_fields
 
 #: The answer of an ABSENT observation whose path is still absent.

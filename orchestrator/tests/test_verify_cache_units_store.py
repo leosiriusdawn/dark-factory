@@ -14,6 +14,7 @@ from _verify_cache_test_units import NOW, OBSERVATIONS, PROGRAM, build, run, rus
 from orchestrator.verify_cache import keys, registry
 from orchestrator.verify_cache.recording import RECORDING_MAX_AGE
 from orchestrator.verify_cache.units import documents as docs
+from orchestrator.verify_cache.units import parts
 from orchestrator.verify_cache.units import store as units
 from orchestrator.verify_evidence import UnitTier
 
@@ -489,8 +490,8 @@ class TestSummary:
         assert caught.value.path == db_path
 
 
-def _observed(answer: str) -> tuple[docs.Observation, ...]:
-    return (docs.Observation(docs.ObservationKind.TRACKED, 'crates/reify-eval/data/beam.json', answer),)
+def _observed(answer: str) -> tuple[parts.Observation, ...]:
+    return (parts.Observation(parts.ObservationKind.TRACKED, 'crates/reify-eval/data/beam.json', answer),)
 
 
 class TestRecordingsPerUnit:

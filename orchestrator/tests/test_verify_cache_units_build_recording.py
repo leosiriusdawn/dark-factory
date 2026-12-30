@@ -20,8 +20,6 @@ from orchestrator.verify_cache.units.documents import (
     BuildInputs,
     BuiltProgram,
     NeverBuildRecorded,
-    Observation,
-    ObservationKind,
     Owner,
     Policy,
     ProgramEntry,
@@ -29,6 +27,7 @@ from orchestrator.verify_cache.units.documents import (
     TestUnitClass,
 )
 from orchestrator.verify_cache.units.observations import Asked, Asker, CheckoutRoots
+from orchestrator.verify_cache.units.parts import Observation, ObservationKind
 
 pytestmark = pytest.mark.medium
 

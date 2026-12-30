@@ -10,6 +10,7 @@ from typing import Any
 import pytest
 
 from orchestrator.verify_cache.units import documents as docs
+from orchestrator.verify_cache.units import parts
 
 _STOP_AT = '2026-12-25T18:00:00+00:00'
 _PROGRAM = 'reify-eval::harness_modal@debug'
@@ -662,17 +663,17 @@ class TestThePass:
 
 class TestTheTreeObservation:
     def test_a_tree_observation_round_trips(self):
-        tree = docs.Observation(docs.ObservationKind.TREE, 'crates/app/src', 'tree:ab12')
+        tree = parts.Observation(parts.ObservationKind.TREE, 'crates/app/src', 'tree:ab12')
 
-        assert docs.Observation.from_wire(tree.to_wire()) == tree
+        assert parts.Observation.from_wire(tree.to_wire()) == tree
 
 
 class TestTheCommand:
     def test_a_command_with_its_start_directory_round_trips(self):
-        command = docs.TestUnitCommand.from_wire(_recorded_run()['command'])
+        command = parts.TestUnitCommand.from_wire(_recorded_run()['command'])
 
         assert command.cwd == '@DF_CHECKOUT@/crates/reify-eval'
-        assert docs.TestUnitCommand.from_wire(command.to_wire()) == command
+        assert parts.TestUnitCommand.from_wire(command.to_wire()) == command
 
 
 class TestNames:
