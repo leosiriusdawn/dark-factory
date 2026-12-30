@@ -260,3 +260,19 @@ def _verify_logins(env: Mapping[str, str]) -> dict[str, str]:
     except RosterFileError as exc:
         raise AgentHostsError(f'cannot tell agent hosts from verify hosts: {exc}') from exc
     return {name: host.ssh_host for name, host in roster.hosts.items()}
+
+
+@dataclass(frozen=True)
+class Reread:
+    """What a reload leaves in force, and why the file was refused when it was."""
+
+    hosts: AgentHosts
+    refusal: str | None
+
+
+def reread_agent_hosts(active: AgentHosts, env: Mapping[str, str]) -> Reread:
+    """The roster *env* now locates, or *active* unchanged when that cannot be used."""
+    try:
+        return Reread(hosts=load_agent_hosts(env), refusal=None)
+    except AgentHostsError as exc:
+        return Reread(hosts=active, refusal=str(exc))
