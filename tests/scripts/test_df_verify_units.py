@@ -29,7 +29,8 @@ from orchestrator.verify_cache.units.observations import (
     NotAskable,
     UnitWrite,
 )
-from orchestrator.verify_cache.units.store import Pin, PinSubject, TestUnitStore
+from orchestrator.verify_cache.units.pins import Pin, PinSubject
+from orchestrator.verify_cache.units.store import TestUnitStore
 
 import df_verify_units
 from df_child_trace import Tracer

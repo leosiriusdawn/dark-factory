@@ -73,7 +73,8 @@ from orchestrator.verify_cache.units.documents import (
     load_report,
 )
 from orchestrator.verify_cache.units.flake_debt import units_in_debt
-from orchestrator.verify_cache.units.store import PinSubject, TestUnitStore
+from orchestrator.verify_cache.units.pins import PinSubject
+from orchestrator.verify_cache.units.store import TestUnitStore
 from orchestrator.verify_cache.units.verify_record import (
     LegSession,
     NoVerdict,

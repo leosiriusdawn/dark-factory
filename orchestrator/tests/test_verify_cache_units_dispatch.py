@@ -35,7 +35,7 @@ from orchestrator.config import VerifyCacheConfig
 from orchestrator.flake_ledger import DebtRow
 from orchestrator.verify_cache.modes import TestUnitSwitch, VerifyRole
 from orchestrator.verify_cache.registry import PolicyState, Registry
-from orchestrator.verify_cache.units import collector, dispatch, journal
+from orchestrator.verify_cache.units import collector, dispatch, journal, pins
 from orchestrator.verify_cache.units import documents as docs
 from orchestrator.verify_cache.units import store as units
 from orchestrator.verify_cache.units.verify_record import (
@@ -321,11 +321,11 @@ class TestEachLegCommandOfAnAllowedVerify:
     @pytest.mark.asyncio
     async def test_the_stores_pins_are_pinned(self, tmp_path):
         access = units_access(tmp_path)
-        await access.store.write_pin(units.Pin(
-            units.PinSubject.TEST_UNIT, _UNIT, RUST, docs.DivergenceKind.MISSED_INPUT, None, NOW,
+        await access.store.write_pin(pins.Pin(
+            pins.PinSubject.TEST_UNIT, _UNIT, RUST, docs.DivergenceKind.MISSED_INPUT, None, NOW,
         ))
-        await access.store.write_pin(units.Pin(
-            units.PinSubject.PROGRAM, PROGRAM, RUST, docs.DivergenceKind.WRONG_BUILD, None, NOW,
+        await access.store.write_pin(pins.Pin(
+            pins.PinSubject.PROGRAM, PROGRAM, RUST, docs.DivergenceKind.WRONG_BUILD, None, NOW,
         ))
 
         session = await _session(access)

@@ -14,7 +14,7 @@ from _verify_cache_test_units import NOW, OBSERVATIONS, PROGRAM, build, run, rus
 from orchestrator.verify_cache import keys, registry
 from orchestrator.verify_cache.recording import RECORDING_MAX_AGE
 from orchestrator.verify_cache.units import documents as docs
-from orchestrator.verify_cache.units import parts
+from orchestrator.verify_cache.units import parts, pins
 from orchestrator.verify_cache.units import store as units
 from orchestrator.verify_evidence import UnitTier
 
@@ -63,13 +63,13 @@ def _contents(db_path: Path) -> int:
     return count
 
 
-_PIN = units.Pin(
-    subject_kind=units.PinSubject.TEST_UNIT, subject=rust_unit('beam::cantilever'), unit_class=RUST,
-    divergence=docs.DivergenceKind.MISSED_INPUT, task=units.TaskRef('dark_factory', 15451), pinned_at=NOW,
+_PIN = pins.Pin(
+    subject_kind=pins.PinSubject.TEST_UNIT, subject=rust_unit('beam::cantilever'), unit_class=RUST,
+    divergence=docs.DivergenceKind.MISSED_INPUT, task=pins.TaskRef('dark_factory', 15451), pinned_at=NOW,
 )
 
 
-def _pin(**changes: object) -> units.Pin:
+def _pin(**changes: object) -> pins.Pin:
     """The pin of one missed input, with *changes* applied in one construction."""
     return dataclasses.replace(_PIN, **changes)
 
@@ -355,19 +355,19 @@ class TestPins:
     @pytest.mark.asyncio
     async def test_writing_a_pin_of_the_same_subject_replaces_it(self, store):
         await store.write_pin(_pin(task=None))
-        await store.write_pin(_pin(task=units.TaskRef('reify', 12999)))
+        await store.write_pin(_pin(task=pins.TaskRef('reify', 12999)))
 
-        assert await store.pins() == (_pin(task=units.TaskRef('reify', 12999)),)
+        assert await store.pins() == (_pin(task=pins.TaskRef('reify', 12999)),)
 
     @pytest.mark.asyncio
     async def test_a_removed_pin_is_gone_and_others_stay(self, store):
-        other = _pin(subject=OTHER_PROGRAM, subject_kind=units.PinSubject.PROGRAM,
+        other = _pin(subject=OTHER_PROGRAM, subject_kind=pins.PinSubject.PROGRAM,
                      divergence=docs.DivergenceKind.WRONG_BUILD)
         await store.write_pin(_pin())
         await store.write_pin(other)
 
-        assert await store.remove_pin(units.PinSubject.TEST_UNIT, rust_unit('beam::cantilever'))
-        assert not await store.remove_pin(units.PinSubject.TEST_UNIT, rust_unit('beam::cantilever'))
+        assert await store.remove_pin(pins.PinSubject.TEST_UNIT, rust_unit('beam::cantilever'))
+        assert not await store.remove_pin(pins.PinSubject.TEST_UNIT, rust_unit('beam::cantilever'))
         assert await store.pins() == (other,)
 
     def test_a_pin_knows_its_age(self):
@@ -375,7 +375,7 @@ class TestPins:
 
     @pytest.mark.parametrize(('changes', 'named'), [
         ({'divergence': docs.DivergenceKind.WRONG_BUILD}, 'wrong_build'),
-        ({'subject_kind': units.PinSubject.PROGRAM}, 'program'),
+        ({'subject_kind': pins.PinSubject.PROGRAM}, 'program'),
         ({'pinned_at': datetime(2026, 12, 25)}, 'pinned_at'),
     ])
     def test_a_pin_breaking_its_rules_is_refused(self, changes, named):

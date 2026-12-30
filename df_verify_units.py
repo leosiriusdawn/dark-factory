@@ -72,7 +72,8 @@ from orchestrator.verify_cache.units.documents import (
     dump_build_answer,
     dump_session,
 )
-from orchestrator.verify_cache.units.store import PinSubject, TestUnitStore
+from orchestrator.verify_cache.units.pins import PinSubject
+from orchestrator.verify_cache.units.store import TestUnitStore
 
 from df_child_trace import (
     COMMAND_TOKEN,

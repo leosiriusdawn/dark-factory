@@ -20,7 +20,7 @@ import logging
 import sqlite3
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
-from datetime import date, datetime, timedelta
+from datetime import date, datetime
 from enum import StrEnum
 from pathlib import Path
 from types import MappingProxyType
@@ -39,8 +39,6 @@ from orchestrator.verify_cache.units.documents import (
     RecordedRun,
     SessionRecordings,
     TestUnitClass,
-    require_program_name,
-    require_test_unit,
 )
 from orchestrator.verify_cache.units.fields import canonical_json
 from orchestrator.verify_cache.units.parts import (
@@ -49,6 +47,7 @@ from orchestrator.verify_cache.units.parts import (
     RecordedOutput,
     TestUnitCommand,
 )
+from orchestrator.verify_cache.units.pins import Pin, PinSubject, TaskRef
 
 logger = logging.getLogger(__name__)
 
@@ -192,53 +191,6 @@ def _require_admitted(
     if row_id < 1:
         raise ValueError(f'{where} has a row id below 1')
     _require_provenance(where, host, evidence_event_id, run_id, recorded_at)
-
-
-class PinSubject(StrEnum):
-    """What a pin holds back: a unit, or for a wrong build the program (A8.6 step 2)."""
-
-    TEST_UNIT = 'test_unit'
-    PROGRAM = 'program'
-
-
-@dataclass(frozen=True)
-class TaskRef:
-    """A task in the store of the project named by *project* (a project id)."""
-
-    project: str
-    task_id: int
-
-    def __post_init__(self) -> None:
-        if not self.project or self.task_id < 1:
-            raise ValueError(f'a task ref names a project and a task id >= 1, got {self}')
-
-
-@dataclass(frozen=True)
-class Pin:
-    """A subject that always builds and runs and never replays, with its task (None until its filing
-    succeeds) and its date, never the task's status (A8.6)."""
-
-    subject_kind: PinSubject
-    subject: str
-    unit_class: TestUnitClass
-    divergence: DivergenceKind
-    task: TaskRef | None
-    pinned_at: datetime
-
-    def __post_init__(self) -> None:
-        wrong_build = self.divergence is DivergenceKind.WRONG_BUILD
-        if wrong_build != (self.subject_kind is PinSubject.PROGRAM):
-            wanted = PinSubject.PROGRAM if wrong_build else PinSubject.TEST_UNIT
-            raise ValueError(f'pin {self.subject!r}: a {self.divergence} divergence pins a {wanted}, '
-                             f'not a {self.subject_kind}')
-        if wrong_build:
-            require_program_name(self.subject, 'pin.subject')
-        else:
-            require_test_unit(self.unit_class, self.subject, 'pin.subject')
-        require_aware('pin.pinned_at', self.pinned_at)
-
-    def age(self, now: datetime) -> timedelta:
-        return now - self.pinned_at
 
 
 class InhibitionReason(StrEnum):
