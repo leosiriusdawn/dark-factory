@@ -5,7 +5,8 @@ passes (``server/triage_observer.py::TriageObserver``): settle OFFERED trials
 from the journal, audit one journal page, score pending linked trials (never
 a treated trial, by the phases of its own epoch, which the live writer
 decides), check up to :data:`SEPARATIONS_PER_TICK` settled separations against
-the live stores (``server/triage_separation_checks.py``), and purge what
+the live stores (``server/triage_separation_checks.py``), write the latency
+samples requests buffered (``server/triage_latency.py``), and purge what
 retention has expired. Each pass runs under its own
 deadline, and a tick never raises: any other failure is named, by exception class only,
 in the beat detail. :class:`StoreLossWatch` decides when a store that cannot
@@ -60,6 +61,7 @@ from fused_memory.server.triage_candidate_lane import (
     ScoreResult,
 )
 from fused_memory.server.triage_evaluation import trial_arms
+from fused_memory.server.triage_latency import LatencyLog
 from fused_memory.server.triage_observer import (
     ObserverStatus,
     ScoreSummary,
@@ -204,6 +206,7 @@ class WorkerPasses:
         lane: CandidateLane,
         *,
         checks: SeparationChecks,
+        latency: LatencyLog,
         config: TriageRolloutConfig,
         limits: TriageLimits | None = None,
         score_deadline_seconds: float | None = None,
@@ -214,6 +217,7 @@ class WorkerPasses:
         self._observer = observer
         self._lane = lane
         self._checks = checks
+        self._latency = latency
         self._page = config.pass_page
         self._store_deadline = config.store_deadline_seconds
         self._capacity = (TriageLimits() if limits is None else limits).pending_capacity
@@ -280,7 +284,7 @@ class WorkerPasses:
         tick.detail['audit_gaps'] = {} if audit is None else _counts(audit.gaps)
 
     async def run_tick(self, now: datetime) -> TickReport:
-        """Settle, audit, score, check separations and purge once at *now*, each pass bounded; never raises."""
+        """Settle, audit, score, check separations, write latency samples and purge once at *now*, each pass bounded; never raises."""
         tick = _Tick()
         page, deadline = self._page, self._store_deadline
         await self._settle_and_audit(tick)
@@ -290,6 +294,8 @@ class WorkerPasses:
             lambda: self._checks.run(SEPARATIONS_PER_TICK),
         )
         tick.detail['separations'] = {} if checked is None else dataclasses.asdict(checked)
+        written = await self._bounded(tick, 'latency', deadline, self._latency.flush)
+        tick.detail['latency'] = {'written': written or 0, 'dropped': self._latency.status().dropped}
         purged = await self._bounded(
             tick, 'purge', deadline, lambda: self._store.purge_expired(now, limit=page),
         )

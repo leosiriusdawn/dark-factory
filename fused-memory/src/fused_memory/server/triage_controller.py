@@ -17,7 +17,8 @@ the lifecycle and the authority:
   escalated once (``server/triage_alerts.py::emit_triage_startup_fault_escalation``)
   and answered with None, so the server serves baseline rather than exiting.
 * :meth:`TriageController.run_tick`: the WORKER beat, the worker passes (the
-  check of each settled separation against the live stores among them) and
+  check of each settled separation against the live stores and the write of
+  the buffered latency samples among them) and
   their PRODUCER beat, stamped when it is written rather than at the tick's
   start, the latch of any fault (which stops the epoch), the due
   evaluation, and alert delivery (``server/triage_alerts.py``). A tick never
@@ -351,15 +352,17 @@ class TriageController:
                     config, data_dir=data_dir, store=store, control=control, ledger=ledger,
                     memory_service=memory_service, clock=clock,
                 )
+            latency = LatencyLog(store.measurements, clock=clock)
             controller = cls(
                 config=config, memory_service=memory_service, store=store, control=control, audit_ledger=ledger,
-                observer=observer, candidates=candidates, latency=LatencyLog(store.measurements, clock=clock),
+                observer=observer, candidates=candidates, latency=latency,
                 passes=WorkerPasses(
                     store, observer, candidates, config=config.triage_rollout,
                     checks=SeparationChecks(
                         store, duplicate_probe=mem0_duplicate_probe(memory_service),
                         reader=related_note_reader(journal.related_note_index_store(), memory_service), clock=clock,
                     ),
+                    latency=latency,
                 ),
                 inputs=inputs, operator_root=None if operator_root is None else str(operator_root), clock=clock,
             )
@@ -640,7 +643,7 @@ class TriageController:
         """Cancel and join the worker and any evaluation, close the observer, then the stores; a second close is a no-op.
 
         The observer closes before the stores, so the writes it still owns are
-        recorded. The whole close is bounded by :data:`ACLOSE_BUDGET_SECONDS`;
+        recorded, and the latency samples no tick has written go in between. The whole close is bounded by :data:`ACLOSE_BUDGET_SECONDS`;
         a close that overruns it is logged and abandoned, as the process is
         exiting.
         """
@@ -662,6 +665,10 @@ class TriageController:
             with contextlib.suppress(asyncio.CancelledError, Exception):
                 await task
         await self.observer.aclose()
+        try:
+            await self.latency.flush()
+        except Exception as exc:  # the stores below must still close
+            logger.warning('triage controller: the last latency samples were lost (%s)', type(exc).__name__)
         await self.control.close()
         await self.store.close()
         await asyncio.to_thread(self.audit_ledger.close)
