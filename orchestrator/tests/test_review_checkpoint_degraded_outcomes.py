@@ -13,6 +13,7 @@ import tempfile
 from collections.abc import Iterator
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -23,7 +24,7 @@ from shared.cli_invoke import AllAccountsCappedException
 from shared.cli_result import AgentResult
 
 from orchestrator.config import OrchestratorConfig, ReviewConfig
-from orchestrator.event_store import EventStore
+from orchestrator.event_store import EventStore, EventType
 from orchestrator.review_cadence import ReviewMode
 from orchestrator.review_checkpoint import (
     NO_BRIEFING_NOTICE,
@@ -112,6 +113,20 @@ def _land_two(checkpoint: ReviewCheckpoint) -> None:
     record_landing(checkpoint.event_store, '2', None)
 
 
+def _turn_capped(**overrides: Any) -> AgentResult:
+    return AgentResult(**{
+        'success': False, 'output': '', 'subtype': 'error_max_turns', 'turns': 50, **overrides,
+    })
+
+
+def _run_rows(checkpoint: ReviewCheckpoint) -> list[dict]:
+    assert checkpoint.event_store is not None
+    rows = checkpoint.event_store.fetch_events_by_type_all_runs(
+        EventType.review_checkpoint_run, fire_safe=False,
+    )
+    return [row['data'] for row in rows]
+
+
 def _due(checkpoint: ReviewCheckpoint) -> ReviewMode | None:
     return checkpoint.due_review(datetime.now(UTC))
 
@@ -170,6 +185,32 @@ class TestCapSkippedCheckpointIsDeferred:
         report = await checkpoint.run_focused()
 
         assert _saved_report(tmp_path, report.review_id)['outcome'] == 'ran'
+
+
+@pytest.mark.asyncio
+async def test_a_review_without_a_verdict_uses_up_its_trigger_but_not_its_landings(
+    review_root: Path, tmp_path: Path, reviewer: AsyncMock,
+) -> None:
+    checkpoint = _make_checkpoint(review_root, tmp_path, full_review_on_complete=False)
+    reported = reviewer.return_value
+    _land_two(checkpoint)
+    reviewer.return_value = _turn_capped()
+
+    cut_off = await checkpoint.run_focused()
+
+    assert cut_off.outcome is ReviewOutcome.RAN
+    assert _due(checkpoint) is None
+
+    _land_two(checkpoint)
+    assert _due(checkpoint) is ReviewMode.FOCUSED
+    reviewer.return_value = reported
+
+    await checkpoint.run_focused()
+
+    assert [(row['conclusive'], row['landings_covered']) for row in _run_rows(checkpoint)] == [
+        (False, 2), (True, 4),
+    ]
+    assert _due(checkpoint) is None
 
 
 @pytest.mark.asyncio
