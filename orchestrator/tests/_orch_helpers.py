@@ -34,8 +34,15 @@ from shared.python_env import without_python_env_selection
 from shared.usage_gate import AccountState, UsageGate
 
 from orchestrator.agent_cgroups import AgentCgroups
+from orchestrator.agents.codex_login import CodexAuth
 from orchestrator.api_health_policy import ApiHealthPolicy
-from orchestrator.config import ModuleConfig, OrchestratorConfig, package_defaults_config
+from orchestrator.config import (
+    EffortConfig,
+    ModuleConfig,
+    OrchestratorConfig,
+    TurnsConfig,
+    package_defaults_config,
+)
 from orchestrator.dispatch_row import FreshRow
 from orchestrator.verify_hosts import HostPool
 
@@ -1398,6 +1405,18 @@ def give_lane_timing_inputs(config: MagicMock) -> None:
     for name in _LANE_TIMING_INPUTS:
         setattr(config, name, getattr(defaults, name))
     config.module_configs_or_empty = {}
+
+
+def give_real_launch_settings(config: MagicMock) -> None:
+    """Give a mocked ``OrchestratorConfig`` the settings every agent launch is typed by.
+
+    ``agent_execution.py::LaunchInputs`` is strict, so a session driven down to
+    ``orchestrator.workflow.invoke_agent`` cannot carry a MagicMock for these.
+    """
+    config.effort = EffortConfig()
+    config.max_turns = TurnsConfig()
+    config.strict_mcp_config = False
+    config.codex_auth = CodexAuth.ANY
 
 
 def pydantic_spec(model: type[BaseModel]) -> type:

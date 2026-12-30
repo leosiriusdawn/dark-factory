@@ -39,7 +39,7 @@ from orchestrator.agents.invoke import AgentResult
 from orchestrator.agents.roles import REVIEWER_COMPREHENSIVE, SIMPLE_TASK
 from orchestrator.artifacts import MARKUP_OUTBOX, TaskArtifacts
 from orchestrator.mcp import markup_outbox, markup_sink, plan_tools, verdict_tools
-from orchestrator.workflow import compose_invocation_mcp_config
+from orchestrator.mcp_lifecycle import compose_invocation_mcp_config
 
 pytestmark = pytest.mark.medium
 

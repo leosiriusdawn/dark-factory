@@ -1,4 +1,4 @@
-"""Regression-guard tests for _inject_plan_tools_mcp() wiring in workflow.py.
+"""Regression-guard tests for _inject_plan_tools_mcp() wiring in mcp_lifecycle.py.
 
 Verifies the two genuinely new behaviors of _inject_plan_tools_mcp():
 1. _inject_plan_tools_mcp(None, worktree, role, task_root=...) creates an mcpServers dict
@@ -24,11 +24,11 @@ from pathlib import Path
 
 from orchestrator.agents.roles import IMPLEMENTER
 from orchestrator.artifacts import TaskArtifacts, meta_root_for_worktree
-from orchestrator.mcp_lifecycle import plan_tools_mcp_server
-from orchestrator.workflow import (
+from orchestrator.mcp_lifecycle import (
     _ORCH_PROJECT_DIR,
     _inject_plan_tools_mcp,
     compose_invocation_mcp_config,
+    plan_tools_mcp_server,
 )
 
 _TASK_ROOT = Path('/.task-meta/task-3155')

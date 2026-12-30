@@ -11,7 +11,6 @@ import logging
 import os
 import re
 import string
-import sys
 import time
 import uuid
 from collections.abc import Awaitable, Callable, Collection, Mapping, Sequence
@@ -42,7 +41,6 @@ from escalation.filing import FilingFailed
 from escalation.models import Escalation
 from escalation.pins import is_queue_handoff, needs_human
 from pydantic import ValidationError
-from shared.backends import parse_backend
 from shared.billing_mode import BillingMode, invocation_billing_mode
 from shared.branch_names import QueuedBranch, canonical_queued_branch_name
 from shared.cli_invoke import (
@@ -56,7 +54,6 @@ from shared.cli_invoke import (
     is_server_error_status,
     is_timed_out_with_progress,
     is_zero_output_timeout,
-    no_mcp_servers_config,
     read_transcript_records,
     transcript_exists,
 )
@@ -80,6 +77,7 @@ from shared.prompt_artifact import PromptArtifactStore, default_artifacts_root
 from shared.quality_series.rows import CharterClass
 from shared.rider_ledger import CarriedHost, RiderApplyResult, RiderMode
 from shared.route_rejection import RouteRejection
+from shared.sandbox.backends import ResolvedBackend
 from shared.session.records import build_session_slug
 from shared.session_trigger import (
     CARRIED_KINDS,
@@ -110,6 +108,8 @@ from shared.wait_ledger import TimeLedger
 
 from orchestrator import premise_correction
 from orchestrator.agent_cgroups import AgentCgroups, placement_kwargs
+from orchestrator.agent_execution import AttemptLauncher, LocalExecutor
+from orchestrator.agent_preparation import prepare_launch
 from orchestrator.agent_pytest_runs import (
     discard_record_dir,
     ingest_record_dir,
@@ -137,12 +137,7 @@ from orchestrator.agents.roles import (
 )
 from orchestrator.agents.sandbox_dispatch import SandboxUnavailable, resolve_backend_or_refuse
 from orchestrator.agents.token_pricing import TokenUsage
-from orchestrator.agents.write_set import (
-    WriteSet,
-    compute_write_set,
-    ensure_sandbox_dirs,
-    sandbox_tool_env,
-)
+from orchestrator.agents.write_set import WriteSet
 from orchestrator.architect_phase_verdict import (
     ExitReport,
     clear_exit_reports,
@@ -203,7 +198,6 @@ from orchestrator.build_canon import with_canon_path
 from orchestrator.completion_record import completion_record_metadata
 from orchestrator.config import (
     ENV_OVERRIDE_ROLES,
-    EscalationConfig,
     ModuleConfig,
     OrchestratorConfig,
     resolve_module_configs,
@@ -310,8 +304,7 @@ from orchestrator.mcp.verdict_tools import (
 )
 from orchestrator.mcp_lifecycle import (
     ESCALATION_IDENTITY_ENV,
-    plan_tools_mcp_server,
-    verdict_tools_mcp_server,
+    escalation_mcp_url,
 )
 from orchestrator.merge_halt_escalation import (
     MERGE_HALT_CATEGORIES,
@@ -535,8 +528,6 @@ from orchestrator.scope_drift import (
 from orchestrator.server_error_failure import is_server_error_failure
 from orchestrator.session_mcp_registration import (
     MCP_RECOVERY_MAX_ATTEMPTS,
-    PLAN_TOOLS_MCP_SERVER,
-    VERDICT_TOOLS_MCP_SERVER,
     SessionMcpLoss,
     escalations_about_lost_servers,
     mcp_reconnect_resume_prompt,
@@ -611,187 +602,6 @@ from orchestrator.workflow_types import (  # noqa: F401  re-export shim
     classify_failure,
 )
 from orchestrator.zero_work_failure import is_zero_work_failure
-
-# Orchestrator package directory — used to resolve ``uv run --project`` for
-# the plan-tools stdio MCP server.
-_ORCH_PROJECT_DIR = Path(__file__).resolve().parents[2]
-
-# Role gates for per-invocation MCP/sandbox wiring in _invoke() are read
-# directly off the AgentRole object (role.mcp_families / role.sandboxed) —
-# see orchestrator/agents/roles.py's AgentRole.__post_init__ and per-role
-# mcp_families/sandboxed declarations (W9-η, reify esc-4943-54: simple_task's
-# allowed_tools referenced fused-memory/escalation/plan-tools tools, but the
-# name-string gate tuples formerly here forgot to list it, so its sessions
-# were told to call tools that did not exist and the Lever-C fast-path
-# silently always fell through to the architect). The former
-# _MCP_CONFIG_ROLES / _PLAN_TOOLS_ROLES name-string tuples are retired in
-# favor of this role-object read — a role whose allowed_tools reference a
-# tool family now MUST declare the matching mcp_families entry or
-# AgentRole's import-time assertion raises, so the two can no longer drift.
-
-
-def _inject_plan_tools_mcp(
-    mcp_config: dict | None, cwd: Path, role: AgentRole, *, task_root: Path,
-    markup_outbox: bool,
-) -> dict:
-    """Inject the plan-tools stdio MCP server entry into *mcp_config*.
-
-    Creates a minimal ``{'mcpServers': {}}`` skeleton when *mcp_config* is
-    ``None``; otherwise preserves all pre-existing server entries and adds
-    (or replaces) the ``plan-tools`` key.
-
-    The server exposes only ``role.plan_tools_grants``: dispatches run under
-    ``bypassPermissions``, where ``allowed_tools`` neither hides nor denies a
-    tool, so the grant is enforced by the server registering only these names.
-    ``role.name`` is passed as ``--caller-role``, so the server's markup
-    records name the role they came from (task 5055).
-
-    The plan-tools server is launched via the direct-interpreter no-uv hot path
-    (task 1776): ``sys.executable -m orchestrator.mcp.plan_tools --worktree <wt>``.
-    This eliminates ``uv``-internal lock contention that caused 0-turn
-    ``error_empty_output`` failures when many agents launch concurrently under
-    load (reify esc-4415-240, esc-4437-123).  The orchestrator process runs
-    inside the already-synced orchestrator venv, so ``sys.executable`` is a
-    guaranteed-present interpreter with the ``orchestrator`` package importable.
-
-    Defense-in-depth composition:
-    - Task 1771: ``apply_mcp_startup_env`` injects the default ``MCP_TIMEOUT``
-      (``orchestrator/src/orchestrator/mcp_connect_limit.py::DEFAULT_MCP_CONNECT_LIMIT_MS``)
-      so any residual slow start is bounded rather than hanging to the wall.
-    - Task 1775: the ``uv --no-sync --frozen`` fallback is retained in
-      ``plan_tools_mcp_server`` for callers that cannot supply an interpreter.
-    - Task 1776 (this): ``python_executable=sys.executable`` eliminates ``uv``
-      from the hot path entirely, collapsing the proc tree to ``claude → python3``.
-    - Task 2258 (W11-ε1) and task 3155: the lane root
-      (``artifacts.meta_root_for_worktree(cwd)``) and *task_root* pass through as
-      ``--meta-root`` / ``--task-root``, so the agent-side plan-tools server
-      writes each artifact to the root the orchestrator's own
-      ``TaskArtifacts`` reads it from. *task_root* is required so a call site
-      cannot silently fall back to a single root.
-
-    *markup_outbox* is required for the same reason: it launches the server
-    with ``--markup-outbox``, which a sandboxed invocation needs (task 7927).
-    """
-    if not mcp_config:
-        mcp_config = {'mcpServers': {}}
-    mcp_config.setdefault('mcpServers', {})[PLAN_TOOLS_MCP_SERVER] = plan_tools_mcp_server(
-        _ORCH_PROJECT_DIR, cwd, python_executable=sys.executable,
-        meta_root=meta_root_for_worktree(cwd), task_root=task_root,
-        granted_tools=role.plan_tools_grants, caller_role=role.name,
-        markup_outbox=markup_outbox,
-    )
-    return mcp_config
-
-
-def _inject_verdict_tools_mcp(
-    mcp_config: dict | None, cwd: Path, role: AgentRole, *, task_root: Path,
-    markup_outbox: bool,
-) -> dict:
-    """Inject the verdict-tools stdio MCP server entry into *mcp_config*.
-
-    Creates a minimal ``{'mcpServers': {}}`` skeleton when *mcp_config* is
-    ``None`` — the same None-skeleton path ``_inject_plan_tools_mcp`` uses.
-    This is what lets the reviewer (which declares NO ``'orchestrator'``
-    family, so its ``mcp_config`` would otherwise stay ``None``) still
-    acquire the verdict-tools server: the family check that gates this
-    injector (PRD task β's spawn-site gate) is independent of the
-    ``'orchestrator'`` gate, so a role with only ``'verdict_tools'`` in
-    ``mcp_families`` gets a config built from scratch here.
-
-    ``role.name`` is passed as ``--verdict-role`` — the authoritative
-    selector for both the single tool the verdict-tools server registers
-    (judge/merger/reviewer-name, see ``verdict_tools.create_server``) and the
-    ``verdicts/<role>.json`` filename it writes (α's I-AUTHORITATIVE-PATH
-    invariant: never an agent-supplied field). This mirrors the existing
-    review-key convention (``write_review(role.name)`` elsewhere in this
-    file), so ``verdicts/reviewer_comprehensive.json`` mirrors
-    ``reviews/reviewer_comprehensive.json``.
-
-    Modeled on ``_inject_plan_tools_mcp``: same direct-interpreter no-uv hot
-    path (``python_executable=sys.executable``) and the same lane-root and
-    required *task_root* passthrough, so the agent-side verdict-tools server
-    writes ``verdicts/`` to the task root the orchestrator's own
-    ``TaskArtifacts`` reads it from.
-
-    Deliberately passes no ``--session-id`` to ``verdict_tools_mcp_server``,
-    even though the active session id is available here at the ``_invoke``
-    spawn site — see that function's docstring (task 2482 design_decisions
-    #4) for why this is an intentional v1 scope boundary rather than an
-    oversight.
-
-    *markup_outbox* is required, as it is for ``_inject_plan_tools_mcp``: it
-    launches the server with ``--markup-outbox``, which a sandboxed reviewer
-    or judge needs (task 3262).
-    """
-    if not mcp_config:
-        mcp_config = {'mcpServers': {}}
-    mcp_config.setdefault('mcpServers', {})[VERDICT_TOOLS_MCP_SERVER] = verdict_tools_mcp_server(
-        _ORCH_PROJECT_DIR, cwd, role.name, python_executable=sys.executable,
-        meta_root=meta_root_for_worktree(cwd), task_root=task_root,
-        markup_outbox=markup_outbox,
-    )
-    return mcp_config
-
-
-class McpConfigSource(Protocol):
-    """The harness MCP lifecycle's half of an invocation's ``--mcp-config``."""
-
-    def mcp_config_json(
-        self, escalation_url: str | None = None, *, escalation_identity: str | None = None,
-    ) -> dict: ...
-
-
-def escalation_mcp_url(escalation: EscalationConfig) -> str:
-    return f'http://{escalation.host}:{escalation.port}/mcp'
-
-
-def compose_invocation_mcp_config(
-    role: AgentRole,
-    *,
-    mcp: McpConfigSource | None,
-    escalation_url: str | None,
-    escalation_identity: str | None,
-    cwd: Path,
-    task_root: Path,
-    strict_mcp_config: bool,
-    sandboxed: bool,
-) -> dict | None:
-    """The ``mcp_config`` one *role* invocation in *cwd* is dispatched with.
-
-    Each server is gated on ``role.mcp_families`` (W9-η). The ``orchestrator``
-    family takes the harness lifecycle's servers, the escalation one sent as
-    *escalation_identity*. ``plan_tools`` and
-    ``verdict_tools`` each add a stdio server bound to *cwd*. The injectors
-    build a skeleton when the config is None, so the reviewer, which has no
-    ``orchestrator`` family, still gets verdict-tools.
-
-    ``--strict-mcp-config`` stops the CLI from merging in the ambient
-    project and user ``.mcp.json``. Strict scoping does nothing without a
-    truthy ``--mcp-config``, so a strict role whose families composed no
-    servers gets the zero-server config, not the worktree's ambient one.
-
-    A *sandboxed* invocation's plan-tools and verdict-tools cannot write the
-    main checkout's escalation queue, so each spools its markup escalation
-    records to the task-root outbox, which ``TaskWorkflow._invoke`` delivers
-    (tasks 7927, 3262).
-    """
-    mcp_config = None
-    if 'orchestrator' in role.mcp_families and mcp is not None:
-        mcp_config = mcp.mcp_config_json(
-            escalation_url=escalation_url, escalation_identity=escalation_identity,
-        )
-    if 'plan_tools' in role.mcp_families and cwd:
-        mcp_config = _inject_plan_tools_mcp(
-            mcp_config, cwd, role, task_root=task_root, markup_outbox=sandboxed,
-        )
-    if 'verdict_tools' in role.mcp_families and cwd:
-        mcp_config = _inject_verdict_tools_mcp(
-            mcp_config, cwd, role, task_root=task_root, markup_outbox=sandboxed,
-        )
-    if strict_mcp_config and not mcp_config:
-        mcp_config = no_mcp_servers_config()
-    return mcp_config
-
 
 # Roles whose allowed_tools include at least one 'mcp__escalation__escalate*' tool.
 # 'steward' and 'deep_reviewer' are excluded: they run in their own dispatchers
@@ -17974,75 +17784,36 @@ class TaskWorkflow:
 
         scope = invocation_scope(self.config, role)
 
-        # The full contract write set (worktree root + carve-outs) rides on
-        # sandbox_extras via compute_write_set — the INV-5 single source —
-        # alongside scope's sandbox-on gate, so a broken half-state (extras
-        # without the gate) never arises. compute_write_set is allowed to raise
-        # on a malformed worktree (fail-loud; the fail-closed
-        # backend-unavailable posture is a separate concern, not folded in here).
-        # A docs-only declared scope also grants the main checkout's .git and
-        # those paths: write_set.py::compute_write_set owns that gate. Only a
-        # role that edits files is handed the scope; the read-only roles never
-        # commit to main (task 3262).
-        sandbox_modules = scope.sandbox_modules
-        sandbox_extras = None
-        tool_env: dict[str, str] = {}
-        if sandbox_modules is not None:
-            write_set = compute_write_set(
-                cwd, task_id=self.task_id, task_root=self._artifact_roots(cwd)[1],
-                declared_files=(
-                    (self._task_files or list(declared_files(task_metadata))) if role.edits_files
-                    else None
-                ),
-                backend=parse_backend(backend_val),
-            )
-            tool_env = sandbox_tool_env(write_set)
-            if write_set.docs_main_paths:
-                logger.info(
-                    'Task %s: %s granted the main checkout for its docs-only scope: %s',
-                    self.task_id, role.name, [str(p) for p in write_set.docs_main_paths],
-                )
-            # Pre-create the carve-outs ensure_sandbox_dirs owns OUTSIDE the
-            # sandbox at this single INV-5/D11 write-set consumption point, so
-            # they exist before sandbox_extras (below) is built — see
-            # ensure_sandbox_dirs for which ones and the backend rationale.
-            self._ensure_sandbox_dirs(write_set)
-            sandbox_extras = [str(p) for p in write_set.writable_paths()]
-            # Fail-CLOSED (task 2908, PRD D4 / INV-4): refuse to dispatch this
-            # sandboxed role when no OS backend resolves rather than silently
-            # running unconfined. backend=none is the explicit operator escape
-            # hatch (runs UNSANDBOXED with a WARN, no refusal); a
-            # required-yet-unavailable backend raises SandboxUnavailable, which
-            # propagates out of _invoke to refuse the invocation. On the
-            # non-refusing path _guard_sandbox returns the resolved backend,
-            # which we record here via the per-invocation sandbox_applied event
-            # (task 2909 β2, PRD §Goal 3 / INV-2): real backend AND the
-            # none-escape hatch both emit sandbox_applied, while a refusal
-            # instead emits sandbox_unavailable inside the guard — so every
-            # sandboxed invocation emits exactly one of the two.
-            resolved_backend = self._guard_sandbox(role.name)
-            self._emit_sandbox_applied(role.name, resolved_backend, write_set)
-            # Never start a sandboxed agent on residue; see stale_pick_markers.py.
-            await asyncio.to_thread(clear_stale_pick_markers, cwd)
-
-        # Warn once per workflow instance when an escalation-capable role is
-        # dispatched without an escalation queue wired up.
-        self._maybe_warn_missing_escalation(role.name)
-
-        strict_mcp = scope.strict_mcp_config
-        agent_id = caller_agent_id(self.task_id, role.name)
-        mcp_config = compose_invocation_mcp_config(
+        # Every sandboxed invocation emits exactly one event: sandbox_applied
+        # here (a real backend or the backend=none escape hatch), or
+        # sandbox_unavailable from _guard_sandbox, which refuses the
+        # invocation (PRD os-sandbox D4 / INV-2).
+        launch = await prepare_launch(
             role,
+            scope,
+            worktree=cwd,
+            task_id=str(self.task_id),
+            task_root=self._artifact_roots(cwd)[1],
+            cli_backend=backend_val,
+            declared_files=self._task_files or list(declared_files(task_metadata)),
             mcp=self.mcp,
             escalation_url=(
                 escalation_mcp_url(self.config.escalation) if self.escalation_queue else None
             ),
-            escalation_identity=agent_id,
-            cwd=cwd,
-            task_root=self._artifact_roots(cwd)[1],
-            strict_mcp_config=strict_mcp,
-            sandboxed=scope.sandboxed,
+            resolve_backend=partial(self._guard_sandbox, role.name),
         )
+        if launch.sandbox is not None:
+            self._emit_sandbox_applied(role.name, launch.sandbox.backend, launch.sandbox.write_set)
+            if launch.sandbox.write_set.docs_main_paths:
+                logger.info(
+                    'Task %s: %s granted the main checkout for its docs-only scope: %s',
+                    self.task_id, role.name,
+                    [str(p) for p in launch.sandbox.write_set.docs_main_paths],
+                )
+
+        # Warn once per workflow instance when an escalation-capable role is
+        # dispatched without an escalation queue wired up.
+        self._maybe_warn_missing_escalation(role.name)
 
         # Session-resume lifecycle: if the harness recovered a sidecar that
         # matches the role we're about to invoke, resume the prior session
@@ -18327,7 +18098,7 @@ class TaskWorkflow:
         if role.name == 'architect':
             self._architect_spawn_session_id = session_id_val
 
-        agent_env = self._build_agent_env(role, tool_env)
+        agent_env = self._build_agent_env(role, launch.tool_env)
         billing = invocation_billing_mode(
             self.config.billing_mode, backend=backend_val, child_env=agent_env, role=role.name,
         )
@@ -18359,7 +18130,14 @@ class TaskWorkflow:
                     api_health=self._api_health,
                     task_id=str(self.task_id),
                     role=role.name,
-                    invoke_fn=invoke_agent,
+                    invoke_fn=AttemptLauncher(
+                        executor=LocalExecutor(invoke_agent),
+                        project_id=self.config.fused_memory.project_id,
+                        task_id=str(self.task_id),
+                        claimant=self.claimant_run_id,
+                        role=role.name,
+                        billing=billing,
+                    ),
                     build_prompt=build_prompt,
                     system_prompt=system_prompt,
                     cwd=cwd,
@@ -18368,13 +18146,13 @@ class TaskWorkflow:
                     max_budget_usd=budget,
                     allowed_tools=role.allowed_tools or None,
                     disallowed_tools=role.disallowed_tools or None,
-                    mcp_config=mcp_config,
-                    strict_mcp_config=strict_mcp,
+                    mcp_config=launch.mcp_config,
+                    strict_mcp_config=scope.strict_mcp_config,
                     claude_md_in_system_prompt=scope.claude_md_in_system_prompt,
                     codex_auth=scope.codex_auth,
                     output_schema=output_schema,
-                    sandbox_modules=sandbox_modules,
-                    sandbox_extras=sandbox_extras,
+                    sandbox_modules=scope.sandbox_modules,
+                    sandbox_extras=launch.sandbox_extras,
                     canon_root=self.config.build_canon.root,
                     effort=effort_val,
                     backend=backend_val,
@@ -18418,7 +18196,10 @@ class TaskWorkflow:
                     # by UsageGate account failover (wired in runner.py for eval mode).
                     # Every role names itself to the ambient .mcp.json's escalation
                     # entry (task 9817).
-                    env_overrides={**(agent_env or {}), ESCALATION_IDENTITY_ENV: agent_id},
+                    env_overrides={
+                        **(agent_env or {}),
+                        ESCALATION_IDENTITY_ENV: caller_agent_id(self.task_id, role.name),
+                    },
                     # Spawn-identity env for the SessionStart hook (task 2512) —
                     # independent of env_overrides (None by default for
                     # merger/judge/reviewer); spawn_env is built for every role.
@@ -18524,7 +18305,7 @@ class TaskWorkflow:
                 else:
                     discard_record_dir(pytest_record_dir)
         completed_at = datetime.now(UTC).isoformat()
-        if sandbox_modules is not None:
+        if launch.sandbox is not None:
             # The marker its sandboxed git could not delete; see stale_pick_markers.py.
             await asyncio.to_thread(clear_stale_pick_markers, cwd)
 
@@ -20393,38 +20174,11 @@ class TaskWorkflow:
                     self.task_id, server, exc_info=True,
                 )
 
-    def _ensure_sandbox_dirs(self, write_set: WriteSet) -> None:
-        """Pre-create the carve-outs ``orchestrator.agents.write_set.ensure_sandbox_dirs``
-        owns OUTSIDE the sandbox before dispatch — see that helper for which
-        ones and why neither the pure ``compute_write_set`` nor either backend
-        can materialize them from inside the sandbox.
-
-        This wrapper owns the operator-facing failure posture: best-effort, so
-        for each path that could not be created it WARNs with the task_id and
-        THAT path, then CONTINUES. The backends' own notice of the dropped grant
-        names no task; this is the orchestrator-log signal an operator can
-        triage. A missing carve-out degrades the one capability that writes
-        beneath it, not the agent's task, so aborting the whole dispatch would
-        be a disproportionate fail-closed.
-
-        The codex rows are the exception: fail-loud, so their OSError propagates out of
-        _invoke (``orchestrator/src/orchestrator/agents/write_set.py::ensure_codex_home``).
-        """
-        for failed_path in ensure_sandbox_dirs(write_set):
-            logger.warning(
-                'task %s: could not pre-create %s outside the sandbox — both '
-                'backends skip a nonexistent writable path, so this carve-out '
-                'will be dropped from the sandbox and in-sandbox writes beneath '
-                'it will fail with EACCES',
-                self.task_id,
-                failed_path,
-            )
-
-    def _guard_sandbox(self, role_name: str) -> str:
+    def _guard_sandbox(self, role_name: str) -> ResolvedBackend:
         """Fail-CLOSED sandbox check for the sandboxed-dispatch call-site (task 2908).
 
-        Called from :meth:`_invoke` inside the ``config.sandbox.enabled +
-        role.sandboxed`` block. Delegates backend resolution to
+        The backend resolution ``agent_preparation.py::prepare_launch`` runs for
+        a sandboxed role. Delegates backend resolution to
         ``sandbox_dispatch.resolve_backend_or_refuse`` and RETURNS the resolved
         backend string (``'none'``/``'landlock'``/``'bwrap'``) on the
         non-refusing path — the single authoritative value :meth:`_invoke`

@@ -11,11 +11,12 @@ import time
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any, Protocol
 
 import anyio
 import httpx
 from escalation.models import IDENTITY_HEADER, parse_caller_identity
+from shared.claude_argv import no_mcp_servers_config
 from shared.mcp_envelope import (  # noqa: F401 — re-exported for agents/memory_recall.py  # debt: task 7688
     tool_error_text,
     tool_text_blocks,
@@ -23,8 +24,13 @@ from shared.mcp_envelope import (  # noqa: F401 — re-exported for agents/memor
 from shared.mcp_session import McpSession
 from shared.proc_group import terminate_process_group
 
-from orchestrator.config import OrchestratorConfig
+from orchestrator.artifacts import meta_root_for_worktree
+from orchestrator.config import EscalationConfig, OrchestratorConfig
 from orchestrator.fm_retry import fm_retry_backoffs, is_fm_null_sentinel
+
+if TYPE_CHECKING:
+    # Type-only: agents.roles reaches this module through agents.briefing.
+    from orchestrator.agents.roles import AgentRole
 
 logger = logging.getLogger(__name__)
 
@@ -283,7 +289,7 @@ def verdict_tools_mcp_server(
     environment, so both coexist.
 
     No ``--session-id`` is threaded through here (nor by
-    ``_inject_verdict_tools_mcp`` in workflow.py): α made ``--session-id``
+    ``_inject_verdict_tools_mcp`` below): α made ``--session-id``
     optional (default ``''``), and task 2482's plan (design_decisions #4)
     deliberately defers passing it — PRD open-question 3 accepts an empty
     ``session_id`` provenance field on written verdicts for v1 (eval-revival
@@ -325,6 +331,180 @@ def verdict_tools_mcp_server(
             *(('--markup-outbox',) if markup_outbox else ()),
         ),
     )
+
+
+# ---------------------------------------------------------------------------
+# One invocation's --mcp-config: which servers a role gets
+# ---------------------------------------------------------------------------
+
+# Orchestrator package directory — used to resolve ``uv run --project`` for
+# the plan-tools stdio MCP server.
+_ORCH_PROJECT_DIR = Path(__file__).resolve().parents[2]
+
+PLAN_TOOLS_MCP_SERVER = 'plan-tools'
+VERDICT_TOOLS_MCP_SERVER = 'verdict-tools'
+
+
+def _inject_plan_tools_mcp(
+    mcp_config: dict | None, cwd: Path, role: AgentRole, *, task_root: Path,
+    markup_outbox: bool,
+) -> dict:
+    """Inject the plan-tools stdio MCP server entry into *mcp_config*.
+
+    Creates a minimal ``{'mcpServers': {}}`` skeleton when *mcp_config* is
+    ``None``; otherwise preserves all pre-existing server entries and adds
+    (or replaces) the ``plan-tools`` key.
+
+    The server exposes only ``role.plan_tools_grants``: dispatches run under
+    ``bypassPermissions``, where ``allowed_tools`` neither hides nor denies a
+    tool, so the grant is enforced by the server registering only these names.
+    ``role.name`` is passed as ``--caller-role``, so the server's markup
+    records name the role they came from (task 5055).
+
+    The plan-tools server is launched via the direct-interpreter no-uv hot path
+    (task 1776): ``sys.executable -m orchestrator.mcp.plan_tools --worktree <wt>``.
+    This eliminates ``uv``-internal lock contention that caused 0-turn
+    ``error_empty_output`` failures when many agents launch concurrently under
+    load (reify esc-4415-240, esc-4437-123).  The orchestrator process runs
+    inside the already-synced orchestrator venv, so ``sys.executable`` is a
+    guaranteed-present interpreter with the ``orchestrator`` package importable.
+
+    Defense-in-depth composition:
+    - Task 1771: ``apply_mcp_startup_env`` injects the default ``MCP_TIMEOUT``
+      (``orchestrator/src/orchestrator/mcp_connect_limit.py::DEFAULT_MCP_CONNECT_LIMIT_MS``)
+      so any residual slow start is bounded rather than hanging to the wall.
+    - Task 1775: the ``uv --no-sync --frozen`` fallback is retained in
+      ``plan_tools_mcp_server`` for callers that cannot supply an interpreter.
+    - Task 1776 (this): ``python_executable=sys.executable`` eliminates ``uv``
+      from the hot path entirely, collapsing the proc tree to ``claude → python3``.
+    - Task 2258 (W11-ε1) and task 3155: the lane root
+      (``artifacts.meta_root_for_worktree(cwd)``) and *task_root* pass through as
+      ``--meta-root`` / ``--task-root``, so the agent-side plan-tools server
+      writes each artifact to the root the orchestrator's own
+      ``TaskArtifacts`` reads it from. *task_root* is required so a call site
+      cannot silently fall back to a single root.
+
+    *markup_outbox* is required for the same reason: it launches the server
+    with ``--markup-outbox``, which a sandboxed invocation needs (task 7927).
+    """
+    if not mcp_config:
+        mcp_config = {'mcpServers': {}}
+    mcp_config.setdefault('mcpServers', {})[PLAN_TOOLS_MCP_SERVER] = plan_tools_mcp_server(
+        _ORCH_PROJECT_DIR, cwd, python_executable=sys.executable,
+        meta_root=meta_root_for_worktree(cwd), task_root=task_root,
+        granted_tools=role.plan_tools_grants, caller_role=role.name,
+        markup_outbox=markup_outbox,
+    )
+    return mcp_config
+
+
+def _inject_verdict_tools_mcp(
+    mcp_config: dict | None, cwd: Path, role: AgentRole, *, task_root: Path,
+    markup_outbox: bool,
+) -> dict:
+    """Inject the verdict-tools stdio MCP server entry into *mcp_config*.
+
+    Creates a minimal ``{'mcpServers': {}}`` skeleton when *mcp_config* is
+    ``None`` — the same None-skeleton path ``_inject_plan_tools_mcp`` uses.
+    This is what lets the reviewer (which declares NO ``'orchestrator'``
+    family, so its ``mcp_config`` would otherwise stay ``None``) still
+    acquire the verdict-tools server: ``compose_invocation_mcp_config`` checks
+    each family independently, so a role with only ``'verdict_tools'`` in
+    ``mcp_families`` gets a config built from scratch here.
+
+    ``role.name`` is passed as ``--verdict-role`` — the authoritative
+    selector for both the single tool the verdict-tools server registers
+    (``orchestrator/src/orchestrator/mcp/verdict_tools.py::create_server``)
+    and the ``verdicts/<role>.json`` filename it writes, which is never an
+    agent-supplied field. A review is keyed the same way
+    (``orchestrator/src/orchestrator/workflow.py::TaskWorkflow._review``), so
+    ``verdicts/reviewer_comprehensive.json`` mirrors
+    ``reviews/reviewer_comprehensive.json``.
+
+    Modeled on ``_inject_plan_tools_mcp``: same direct-interpreter no-uv hot
+    path (``python_executable=sys.executable``) and the same lane-root and
+    required *task_root* passthrough, so the agent-side verdict-tools server
+    writes ``verdicts/`` to the task root the orchestrator's own
+    ``TaskArtifacts`` reads it from.
+
+    Deliberately passes no ``--session-id``; ``verdict_tools_mcp_server`` says
+    why.
+
+    *markup_outbox* is required, as it is for ``_inject_plan_tools_mcp``: it
+    launches the server with ``--markup-outbox``, which a sandboxed reviewer
+    or judge needs (task 3262).
+    """
+    if not mcp_config:
+        mcp_config = {'mcpServers': {}}
+    mcp_config.setdefault('mcpServers', {})[VERDICT_TOOLS_MCP_SERVER] = verdict_tools_mcp_server(
+        _ORCH_PROJECT_DIR, cwd, role.name, python_executable=sys.executable,
+        meta_root=meta_root_for_worktree(cwd), task_root=task_root,
+        markup_outbox=markup_outbox,
+    )
+    return mcp_config
+
+
+class McpConfigSource(Protocol):
+    """The harness MCP lifecycle's half of an invocation's ``--mcp-config``."""
+
+    def mcp_config_json(
+        self, escalation_url: str | None = None, *, escalation_identity: str | None = None,
+    ) -> dict: ...
+
+
+def escalation_mcp_url(escalation: EscalationConfig) -> str:
+    return f'http://{escalation.host}:{escalation.port}/mcp'
+
+
+def compose_invocation_mcp_config(
+    role: AgentRole,
+    *,
+    mcp: McpConfigSource | None,
+    escalation_url: str | None,
+    escalation_identity: str | None,
+    cwd: Path,
+    task_root: Path,
+    strict_mcp_config: bool,
+    sandboxed: bool,
+) -> dict | None:
+    """The ``mcp_config`` one *role* invocation in *cwd* is dispatched with.
+
+    Each server is gated on ``role.mcp_families`` (W9-η); a role that grants a
+    tool of a family it does not declare fails at import
+    (``orchestrator/src/orchestrator/agents/roles.py::AgentRole.__post_init__``).
+    The ``orchestrator`` family takes the harness lifecycle's servers, the
+    escalation one sent as *escalation_identity*. ``plan_tools`` and
+    ``verdict_tools`` each add a stdio server bound to *cwd*. The injectors
+    build a skeleton when the config is None, so the reviewer, which has no
+    ``orchestrator`` family, still gets verdict-tools.
+
+    ``--strict-mcp-config`` stops the CLI from merging in the ambient
+    project and user ``.mcp.json``. Strict scoping does nothing without a
+    truthy ``--mcp-config``, so a strict role whose families composed no
+    servers gets the zero-server config, not the worktree's ambient one.
+
+    A *sandboxed* invocation's plan-tools and verdict-tools cannot write the
+    main checkout's escalation queue, so each spools its markup escalation
+    records to the task-root outbox, which
+    ``orchestrator/src/orchestrator/workflow.py::TaskWorkflow._invoke_session``
+    delivers (tasks 7927, 3262).
+    """
+    mcp_config = None
+    if 'orchestrator' in role.mcp_families and mcp is not None:
+        mcp_config = mcp.mcp_config_json(
+            escalation_url=escalation_url, escalation_identity=escalation_identity,
+        )
+    if 'plan_tools' in role.mcp_families and cwd:
+        mcp_config = _inject_plan_tools_mcp(
+            mcp_config, cwd, role, task_root=task_root, markup_outbox=sandboxed,
+        )
+    if 'verdict_tools' in role.mcp_families and cwd:
+        mcp_config = _inject_verdict_tools_mcp(
+            mcp_config, cwd, role, task_root=task_root, markup_outbox=sandboxed,
+        )
+    if strict_mcp_config and not mcp_config:
+        mcp_config = no_mcp_servers_config()
+    return mcp_config
 
 
 # ---------------------------------------------------------------------------

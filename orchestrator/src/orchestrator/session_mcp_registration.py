@@ -22,9 +22,8 @@ from shared.cli_result import AgentResult
 from shared.mcp_connect_status import delta_attachment, latest_failed_servers
 
 from orchestrator.agents.roles import AgentRole
+from orchestrator.mcp_lifecycle import PLAN_TOOLS_MCP_SERVER, VERDICT_TOOLS_MCP_SERVER
 
-PLAN_TOOLS_MCP_SERVER = 'plan-tools'
-VERDICT_TOOLS_MCP_SERVER = 'verdict-tools'
 _FAMILY_SERVERS = {'plan_tools': PLAN_TOOLS_MCP_SERVER, 'verdict_tools': VERDICT_TOOLS_MCP_SERVER}
 #: The servers spawned for one invocation and bound to its worktree; neither reaches a shared service.
 PER_INVOCATION_MCP_SERVERS = frozenset(_FAMILY_SERVERS.values())
