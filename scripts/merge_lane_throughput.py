@@ -1135,7 +1135,7 @@ class _VerifySpan:
     anchor_reason: str | None
 
 
-_UNSTACKED_RELATIONS = frozenset({'main', 'stale'})
+_UNSTACKED_RELATIONS = frozenset({'main', 'older_main', 'unlanded', 'stale'})
 
 
 def _verify_span(event: dict[str, Any], host_key: str, elapsed_key: str) -> _VerifySpan | None:
@@ -1169,12 +1169,13 @@ def compute_unstacked_overlap(
     cancelled_events: Sequence[dict[str, Any]],
 ) -> dict[str, Any]:
     """Of the time two verifies ran at once on different hosts, how much the
-    later-started one spent built on main or a stale base (task 11002).
+    later-started one spent built on main or off the frontier (task 11002).
 
     A ``merge_verify`` row spans ``duration_ms`` back from its timestamp and
     a ``merge_verify_cancelled`` row ``elapsed_ms`` back from its own. For
     each overlapping pair the LATER-started verify is unstacked when its
-    recorded ``base_relation`` is main or stale, and unknown when it has
+    recorded ``base_relation`` is main, an older main or an unlanded base
+    ('stale' on rows written before task 9482), and unknown when it has
     none, as a cancelled row never does.  Two verifies are related by that
     recorded base_relation, the dispatcher's own reading of the verified base
     against main and the in-flight frontier, not by git ancestry, so the
