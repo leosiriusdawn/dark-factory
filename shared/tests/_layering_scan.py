@@ -132,6 +132,20 @@ def _call_name(func: ast.expr) -> str | None:
     return None
 
 
+def _can_hold_a_use(source: str, *, old_module: str, moved: Iterable[str]) -> bool:
+    """Whether the text of *source* reaches *old_module* and spells a *moved* name.
+
+    It may admit a source that holds no use.  The one use it turns away is a
+    patch target whose dotted path is escaped or split across string literals
+    inside *old_module* or the moved name.
+    """
+    package, _, leaf = old_module.rpartition('.')
+    reaches_old_module = old_module in source or (
+        leaf in source and re.search(rf'from[\s\\]+{re.escape(package)}[\s\\]+import\b', source) is not None
+    )
+    return reaches_old_module and any(name in source for name in moved)
+
+
 def moved_name_uses(
     path: str, source: str, *, old_module: str, moved: Mapping[str, str],
 ) -> list[MovedNameUse]:
@@ -143,7 +157,11 @@ def moved_name_uses(
     b [as m]``, or the bare dotted path); and a patch target, either a string
     constant naming ``<old_module>.<name>[.attr]`` or a
     setattr/delattr/patch.object call on an alias with *name* as a string.
+
+    A source whose text cannot hold a use is not parsed.
     """
+    if not _can_hold_a_use(source, old_module=old_module, moved=moved):
+        return []
     nodes = list(ast.walk(ast.parse(source)))
     package, _, leaf = old_module.rpartition('.')
     aliases: set[str] = set()
