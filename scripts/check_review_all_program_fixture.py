@@ -3,8 +3,8 @@
 
 Each scenario is one row of ``plans/review-all-program-tooling-prd.md`` §4
 "Boundary-test sketch". The walk prints one ``B<n> ok|FAIL <title>: <detail>``
-line per row and exits 0 only when every row holds, 1 when one fails, and 2
-when it cannot run at all.
+line per row and exits 0 only when every row it ran holds, 1 when one fails,
+and 2 when it cannot run at all. It runs every row unless ``--only`` names some.
 """
 from __future__ import annotations
 
@@ -1266,7 +1266,7 @@ def _holds(walk: Walk, scenario: Scenario) -> bool:
     return True
 
 
-def _walk_scenarios(scratch: Path, run_id: str) -> int:
+def _walk_scenarios(scenarios: Sequence[Scenario], scratch: Path, run_id: str) -> int:
     journal = Journal()
     with contextlib.ExitStack() as stack:
         try:
@@ -1275,10 +1275,10 @@ def _walk_scenarios(scratch: Path, run_id: str) -> int:
             raise CannotRun(f'the shared fake store did not start: {broken}\n{broken.diagnostics}') from None
         walk = Walk(journal, scratch, store_url, run_id)
         started = time.monotonic()
-        held = sum(_holds(walk, scenario) for scenario in SCENARIOS)
+        held = sum(_holds(walk, scenario) for scenario in scenarios)
         elapsed = time.monotonic() - started
-    print(f'fixture walk: {held}/{len(SCENARIOS)} scenarios hold in {elapsed:.1f}s', flush=True)
-    return 0 if held == len(SCENARIOS) else 1
+    print(f'fixture walk: {held}/{len(scenarios)} scenarios hold in {elapsed:.1f}s', flush=True)
+    return 0 if held == len(scenarios) else 1
 
 
 def _exit_on_sigterm(signum: int, _frame: object) -> None:
@@ -1297,20 +1297,32 @@ def _fixture_run_id() -> str:
     return run_id
 
 
-def _walk_in_scratch() -> int:
+def _walk_in_scratch(scenarios: Sequence[Scenario]) -> int:
     run_id = _fixture_run_id()
     with tempfile.TemporaryDirectory(prefix=SCRATCH_PREFIX) as scratch_text:
         scratch = Path(scratch_text).resolve()
         if inside_checkout(scratch):
             raise CannotRun(f'the scratch root {scratch} is inside the checkout {REPO_ROOT}; point TMPDIR outside it')
-        return _walk_scenarios(scratch, run_id)
+        return _walk_scenarios(scenarios, scratch, run_id)
+
+
+def _selected_scenarios(argv: Sequence[str] | None) -> tuple[Scenario, ...]:
+    ids = [scenario.id for scenario in SCENARIOS]
+    parser = argparse.ArgumentParser(description=(__doc__ or 'review-all fixture walk').splitlines()[0])
+    parser.add_argument(
+        '--only', nargs='+', choices=ids, default=ids, metavar='ID',
+        help='run only these rows, in walk order. B14 judges the whole walk, so it also fails on any entry '
+             'point no selected row ran.',
+    )
+    only = parser.parse_args(argv).only
+    return tuple(scenario for scenario in SCENARIOS if scenario.id in only)
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    argparse.ArgumentParser(description=(__doc__ or 'review-all fixture walk').splitlines()[0]).parse_args(argv)
+    scenarios = _selected_scenarios(argv)
     signal.signal(signal.SIGTERM, _exit_on_sigterm)
     try:
-        return _walk_in_scratch()
+        return _walk_in_scratch(scenarios)
     except CannotRun as reason:
         print(f'cannot run: {reason}', file=sys.stderr)
         return 2

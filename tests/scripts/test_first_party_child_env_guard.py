@@ -545,7 +545,6 @@ def _scanned_test_dirs() -> list[Path]:
     return [*member_dirs, REPO_ROOT / 'tests', REPO_ROOT / 'scripts' / 'tests']
 
 
-@cache
 def _live_children() -> tuple[FirstPartyChild, ...]:
     packages = workspace_package_names()
     children: list[FirstPartyChild] = []
@@ -560,7 +559,7 @@ def _live_children() -> tuple[FirstPartyChild, ...]:
     return tuple(children)
 
 
-def test_the_live_scan_finds_the_first_party_children() -> None:
+def test_every_first_party_child_passes_an_explicit_env() -> None:
     found = _live_children()
 
     assert len(found) >= MIN_FIRST_PARTY_CHILDREN, (
@@ -570,9 +569,7 @@ def test_the_live_scan_finds_the_first_party_children() -> None:
         'or the directory walk has most likely stopped seeing them.'
     )
 
-
-def test_every_first_party_child_passes_an_explicit_env() -> None:
-    offenders = [child for child in _live_children() if not child.passes_env]
+    offenders = [child for child in found if not child.passes_env]
 
     assert not offenders, (
         f'{len(offenders)} test child interpreter(s) run a workspace package, or code this '

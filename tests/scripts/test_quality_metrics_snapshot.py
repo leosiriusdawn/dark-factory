@@ -50,7 +50,7 @@ from shared.testing_ceiling_anchors import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
 from df_pytest_child_env import workspace_child_env
 
-# Sweeps the merge-lane cluster through merge_lane_cluster.build_report; carries the sweep ceiling by need (task 9396).
+# Sweeps the merge-lane cluster through merge_lane_cluster.measure_cluster; carries the sweep ceiling by need (task 9396).
 pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT), pytest.mark.medium]
 
 REPO_ROOT = Path(__file__).parents[2]
@@ -1481,8 +1481,9 @@ def test_the_cluster_numbers_agree_with_the_ratchet() -> None:
     # ratchet; the snapshot never does (see the layering test above).
     import merge_lane_cluster
 
-    report: dict[str, Any] = merge_lane_cluster.build_report(REPO_ROOT)
-    cluster = set(report['files'])
+    ratchet = merge_lane_cluster.measure_cluster(REPO_ROOT, merge_lane_cluster.resolve_cluster_paths(REPO_ROOT)).files
+    cluster = set(ratchet)
+    assert cluster
     domain = tuple(
         dataclasses.replace(member, files=tuple(f for f in member.files if f.path in cluster))
         for member in source_measures.measurement_domain(REPO_ROOT)
@@ -1492,7 +1493,7 @@ def test_the_cluster_numbers_agree_with_the_ratchet() -> None:
     assert set(measured.files) == cluster
     for path in sorted(cluster):
         ours = measured.files[path]
-        theirs = report['files'][path]
+        theirs = ratchet[path]
         assert (ours['lines'], ours['prose_lines'], ours['cognitive_total']) == (
             theirs['lines'], theirs['prose_lines'], theirs['cognitive'],
         ), path

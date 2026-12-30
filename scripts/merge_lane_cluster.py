@@ -203,6 +203,40 @@ def resolve_cluster_paths(root: Path) -> Enumeration:
 
 
 # ---------------------------------------------------------------------------
+# The cluster's own measures.
+
+
+@dataclasses.dataclass(frozen=True)
+class ClusterMeasures:
+    """Every cluster file's measures by path, and every function's cognitive
+    complexity by ``<path>::<qualname>``, each in key order."""
+
+    files: dict[str, dict[str, int]]
+    functions: dict[str, int]
+
+
+def measure_cluster(root: Path, enumeration: Enumeration) -> ClusterMeasures:
+    """Measure the cluster files *enumeration* resolved under *root*."""
+    files: dict[str, dict[str, int]] = {}
+    functions: dict[str, int] = {}
+    for relpath in enumeration.resolved:
+        source = source_measures.read_source(root, relpath)
+        tree = source_measures.parse_source(source, path=relpath)
+        size = source_measures.file_size_measures_in_tree(source, tree, path=relpath)
+        cognitive = source_measures.file_cognitive_measures(root / relpath)
+        files[relpath] = {
+            'lines': size.lines,
+            'prose_lines': size.prose_lines,
+            'cognitive': cognitive.total,
+            'function_local_imports': source_measures.function_local_imports_in_tree(tree),
+            'reexport_names': len(source_measures.reexport_names_in_tree(tree)),
+        }
+        for qualname, score in cognitive.per_function.items():
+            functions[f'{relpath}::{qualname}'] = score
+    return ClusterMeasures(files=dict(sorted(files.items())), functions=dict(sorted(functions.items())))
+
+
+# ---------------------------------------------------------------------------
 # Test-suite patch targets into lane internals.
 #
 # The measure is ``source_measures.patch_targets_in_tree`` over the package
@@ -373,24 +407,7 @@ def build_report(root: Path) -> dict[str, object]:
     version = source_measures.require_complexipy()
     enumeration = resolve_cluster_paths(root)
     sweep = sweep_repo(root)
-
-    files: dict[str, object] = {}
-    functions: dict[str, int] = {}
-    for relpath in enumeration.resolved:
-        source = source_measures.read_source(root, relpath)
-        tree = source_measures.parse_source(source, path=relpath)
-        size = source_measures.file_size_measures_in_tree(source, tree, path=relpath)
-        target = root / relpath
-        cognitive = source_measures.file_cognitive_measures(target)
-        files[relpath] = {
-            'lines': size.lines,
-            'prose_lines': size.prose_lines,
-            'cognitive': cognitive.total,
-            'function_local_imports': source_measures.function_local_imports_in_tree(tree),
-            'reexport_names': len(source_measures.reexport_names_in_tree(tree)),
-        }
-        for qualname, score in cognitive.per_function.items():
-            functions[f'{relpath}::{qualname}'] = score
+    cluster = measure_cluster(root, enumeration)
 
     return {
         'schema_version': SCHEMA_VERSION,
@@ -403,8 +420,8 @@ def build_report(root: Path) -> dict[str, object]:
         'enumeration': _report_enumeration(
             enumeration, sweep.unreadable, sweep.test_tree
         ),
-        'files': dict(sorted(files.items())),
-        'functions': dict(sorted(functions.items())),
+        'files': cluster.files,
+        'functions': cluster.functions,
         'tests': dict(sorted(sweep.tests.items())),
     }
 
