@@ -114,6 +114,10 @@ class CheckoutRoots:
             return stored
         return str(self.root) if stored == '.' else str(self.root / stored)
 
+    def stays_on_its_side(self, stored: str) -> bool:
+        """Whether the *stored* path, if relative, never climbs above the root, not even to come back."""
+        return stored.startswith('/') or posixpath.normpath(stored).split('/')[0] != '..'
+
 
 @dataclass(frozen=True)
 class Checkout:
@@ -641,11 +645,18 @@ class UnitContext:
 @dataclass(frozen=True)
 class _Placed:
     """One given path: as stored (relative to the checkout when given there or at a second root),
-    as asked (absolute, a second root mapped onto the root), and resolved for certain, to classify."""
+    as asked (absolute, a second root mapped onto the root), and resolved for certain, to classify.
+    *askable* is whether the path as given asks the same question at every root and in every
+    checkout; when it does not, *stored* and *asked* are where it resolved to."""
 
     stored: str
     asked: str
     plain: PurePosixPath
+    askable: bool
+
+    def wanted(self, kind: ObservationKind) -> _Wanted | _Unstored:
+        """*kind*'s question about this path, UNRESOLVED when it is not askable."""
+        return _Wanted(kind, self.stored, self.asked) if self.askable else _Unstored.UNRESOLVED
 
 
 class _Unstored(Enum):
@@ -653,7 +664,8 @@ class _Unstored(Enum):
 
     NOTHING = auto()
     UNRESOLVED = auto()
-    """Where it went is not certain, which leaves its unit unresolved."""
+    """Where it went is not certain, or its path would name another file at another root or in
+    another checkout: either leaves its unit unresolved."""
 
 
 @dataclass(frozen=True)
@@ -759,19 +771,22 @@ class Moment:
         if row is Row.GIT_STORE:
             return _InGitStore(placed.stored)
         if access.found and access.kind is PathAccessKind.READ and placed.plain in self._programs:
-            return _Wanted(ObservationKind.PROGRAM, placed.stored, placed.asked)
-        return _Wanted(self._access_kind(access, row, placed.asked), placed.stored, placed.asked)
+            return placed.wanted(ObservationKind.PROGRAM)
+        return placed.wanted(self._access_kind(access, row, placed.asked))
 
     def place(self, given: str, resolved: str | None, unit: UnitContext, *, found: bool) -> _Placed | None:
         """*given*, which *unit* found or did not, placed: resolved by the kernel's own path for it, or
         else over directories that were real when *unit* started, up to one it found missing; None
         when neither is certain. Only the resolved path stops there: *given* is what is stored and
-        asked again."""
+        asked again, unless a '..' takes it across the checkout's edge, which leaves it not askable."""
         certain = resolved if resolved is not None else _certain_path(given, unit.started_ns, found=found)
         if certain is None:
             return None
+        askable = self._roots.stays_on_its_side(self._roots.stored(given))
+        named = given if askable else certain
         return _Placed(
-            self._roots.stored(given), self._roots.onto_root(given), PurePosixPath(self._roots.onto_root(certain)),
+            self._roots.stored(named), self._roots.onto_root(named), PurePosixPath(self._roots.onto_root(certain)),
+            askable,
         )
 
     def set_aside(self, placed: _Placed) -> _Unstored | _ProcEntry | None:
