@@ -8,6 +8,7 @@ written in the test, so no git is needed.
 from __future__ import annotations
 
 import importlib.util
+import io
 import json
 import os
 import py_compile
@@ -801,6 +802,75 @@ class TestChangeTime:
         observed = _observe(scene, trace)
 
         assert observed.reasons == {R.CHANGED_SINCE_START}
+
+
+def _asker_giving(*contents: bytes) -> observations.Asker:
+    """An asker that reads the next of *contents* at each file it opens."""
+    given = iter(contents)
+    return _asker_reading(open_bytes=lambda path: io.BytesIO(next(given)))
+
+
+class TestKernelFiles:
+    """Files of /proc and /sys: the kernel's own, whose change time is when it made the inode, so it is
+    not looked at, and of whose content only what describes the machine is stored."""
+
+    @pytest.mark.parametrize(('access', 'path', 'kind'), [
+        (PathAccessKind.READ, '/proc/version', K.FILE),
+        (PathAccessKind.LISTING, '/proc/sys/kernel', K.DIRECTORY),
+        (PathAccessKind.PROBE, '/sys/devices/system/cpu', K.ASKED),
+    ])
+    def test_an_inode_made_since_the_start_is_stored_all_the_same(
+        self, scene: _Scene, access: PathAccessKind, path: str, kind: ObservationKind,
+    ) -> None:
+        observed = _observe(scene, _trace(_access(access, path)), started_ns=os.stat(path).st_ctime_ns)
+
+        _recordable(observed)
+        assert _stored(observed) == [(kind, path)]
+
+    def test_a_dotdot_path_over_a_directory_made_since_the_start_is_certain(self, scene: _Scene) -> None:
+        given = '/proc/sys/kernel/../kernel/ostype'
+
+        observed = _observe(scene, _trace(_read(given)), started_ns=os.stat('/proc/sys/kernel').st_ctime_ns)
+
+        _recordable(observed)
+        assert _stored(observed) == [(K.FILE, given)]
+
+    def test_an_ordinary_link_to_one_still_counts_by_its_own_change_time(self, scene: _Scene) -> None:
+        link = scene.host / 'version'
+        link.symlink_to('/proc/version')
+
+        observed = _observe(scene, _trace(_read(link)), started_ns=os.lstat(link).st_ctime_ns)
+
+        assert observed.reasons == {R.CHANGED_SINCE_START}
+
+    @pytest.mark.parametrize('access', [PathAccessKind.PROBE, PathAccessKind.READ])
+    def test_an_ordinary_file_named_through_sys_still_counts_by_its_change_time(
+        self, scene: _Scene, access: PathAccessKind,
+    ) -> None:
+        tool = scene.host / 'tool'
+
+        observed = _observe(scene, _trace(_access(access, f'/sys/..{tool}')), started_ns=os.stat(tool).st_ctime_ns)
+
+        assert observed.reasons == {R.CHANGED_SINCE_START}
+
+    @pytest.mark.parametrize(('later', 'same'), [
+        (b'model name\t: A\ncpu MHz\t\t: 2200.000\n', True), (b'model name\t: B\ncpu MHz\t\t: 3945.788\n', False),
+    ], ids=['another-speed', 'another-processor'])
+    def test_cpuinfo_answers_by_what_the_processor_is_not_by_its_speed_now(
+        self, scene: _Scene, later: bytes, same: bool,
+    ) -> None:
+        asker = _asker_giving(b'model name\t: A\ncpu MHz\t\t: 3945.788\n', later)
+
+        first, second = (_asked(K.FILE, Path('/proc/cpuinfo'), _roots(scene.root), asker).answer for _ in range(2))
+
+        assert (first == second) is same
+
+    def test_one_asker_reads_the_content_anew_each_time(self, scene: _Scene) -> None:
+        asker = _asker_giving(b'one', b'two')
+
+        first, second = (_asked(K.FILE, Path('/proc/version'), _roots(scene.root), asker).answer for _ in range(2))
+
+        assert first != second
 
 
 class TestTheTrace:
