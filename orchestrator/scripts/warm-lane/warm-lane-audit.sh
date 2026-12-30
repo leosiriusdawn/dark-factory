@@ -21,7 +21,10 @@
 # age_min (whole minutes since the lane-state record's updated_at, else since
 # the lane dir's mtime) · classification (LIVE|PINNED|QUARANTINED|RECLAIMABLE|
 # LEAKED|PRESERVED-OK, ranked in that order) · age_source (record|dir-mtime:
-# which clock age_min was read off).
+# which clock age_min was read off) · plan_sync (OK|REWRITTEN|STRANDED|UNKNOWN,
+# `-` when the lane's plan records no commit yet) · plan_task (MATCH|MISMATCH,
+# `-` when there is nothing to compare). A new column is appended, never
+# interposed.
 #
 # `live`, `assigned` and `pin` answer THREE independent questions, and are
 # three columns for that reason: is a consumer PROCESS holding this lane's
@@ -29,21 +32,37 @@
 # <state-dir>/<lane>.json, never inferred from the lock); and, when it is
 # reserved with nothing running, WHO holds it.
 #
-# Two summary lines follow the per-lane rows:
+# `plan_sync` and `plan_task` ask about the lane's branch, not its occupancy.
+# plan_sync: does HEAD still hold the last commit the lane's .task/plan.json
+# records as done? REWRITTEN (a rebase gave the same patch a new sha) is the
+# steady state of a healthy pool. STRANDED (no such patch in HEAD's history) is
+# a reason to investigate, never to repair the ref unattended. plan_task: is the
+# lane on the branch of the task its plan belongs to?
+#
+# Three summary blocks follow the per-lane rows:
 #
 #     HEADROOM resident=… live=… pinned=… quarantined=… free=… assigned=…
 #              state_unknown=… reclaimable=… leaked=… leak_unknown=…
-#              divergent_gib=… free_gib=… budget_gib=…
+#              divergent_gib=… free_gib=… budget_gib=… plan_stranded=…
+#              plan_unknown=… plan_rewritten=… plan_mismatch=…
+#              stash_entries=… stash_unknown=…
 #     PINNED   total=… pending=… infra-hold=… blocked=… terminal=… other=…
 #              unknown=…
+#     STASH    total=… unknown=…
+#     STASH    entry ref=… branch=… message=…        (one line per entry)
 #
 # HEADROOM's occupancy figures are an ORDERED, mutually exclusive PARTITION --
 # `resident = live + pinned + quarantined + free`, with `free` the residue --
-# while `assigned` and `state_unknown` are CROSS-CUTS never added into it (see
-# the counter block at the resident walk, which is where that identity is
-# enforced). PINNED breaks `pinned` down by WHY each pin is held: a fixed,
-# closed bucket vocabulary in a fixed order, always emitted, zeros included
-# (JSON: a sibling "pinned_by_status" object whose total is headroom.pinned).
+# while `assigned`, `state_unknown`, the `plan_*` counts and the `stash_*`
+# figures are CROSS-CUTS never added into it (see the counter block at the
+# resident walk, which is where that identity is enforced). PINNED breaks
+# `pinned` down by WHY each pin is held: a fixed, closed bucket vocabulary in a
+# fixed order, always emitted, zeros included (JSON: a sibling
+# "pinned_by_status" object whose total is headroom.pinned).
+# STASH is the repo's shared `git stash` stack, one per pool rather than per lane
+# (JSON: a sibling "stash_stack" array whose length is headroom.stash_entries).
+# stash_unknown=1 means the stack could not be read, so its stash_entries=0 is
+# not an all-clear.
 #
 # Why the columns are split this way, the two pool misreads that motivated it,
 # and how to read a PINNED-heavy pool: docs/notes/warm-lane-audit-runbook.md.
@@ -89,16 +108,21 @@
 #                                         missing dir is not an error (every
 #                                         lane simply reports
 #                                         assigned=UNKNOWN -- see A5).
+#   REIFY_WARM_LANE_AUDIT_STASH_REPO     Repo whose stash stack is reported
+#                                         (default: the first resident lane;
+#                                         they all share one stack).
 #
 # Exit codes:
 #   0  — Always, on every valid invocation (advisory/observability — this
 #        script must never gate anything; PRD §9.5 inv.12). A status-lookup
-#        failure or a df/du measurement failure degrades gracefully rather
-#        than aborting.
+#        failure, a df/du measurement failure, a plan that cannot be judged or
+#        a stash stack that cannot be read degrades gracefully rather than
+#        aborting.
 #   2  — Usage/WIRING error: unknown flag, missing flag value, invalid
 #        --format/--stale-age-min/--safety, an unset/empty or non-directory
 #        mount, or a missing sibling library
-#        (scripts/lib_portable.sh, scripts/lib_lane_state.sh). The library
+#        (scripts/lib_portable.sh, scripts/lib_lane_state.sh,
+#        scripts/lib_plan_sync.sh). The library
 #        case is a wiring error, not a runtime one: nothing about the
 #        invocation could have avoided it and no retry will fix it — the
 #        deployment is incomplete. Same class as an unknown flag, hence 2.
@@ -148,6 +172,11 @@
 #        unresolvable backing-task status. A state dir that is absent ENTIRELY
 #        warns ONCE for the directory instead of once per lane, so the per-lane
 #        naming keeps meaning "this lane, unlike its neighbours".
+#   A6 — the plan read is fail-safe and read-only: it never aborts the run and
+#        never creates, repairs or moves a plan or a ref. A plan that cannot be
+#        parsed, and an anchor commit this repo does not hold or git cannot
+#        compare, read plan_sync=UNKNOWN with a warning naming the cause, never
+#        STRANDED. A STRANDED lane warns too; REWRITTEN is only counted.
 
 set -euo pipefail
 
@@ -208,6 +237,14 @@ fi
 # shellcheck source=scripts/lib_lane_state.sh
 source "$SCRIPT_DIR/lib_lane_state.sh"
 
+# The plan_sync and plan_task columns' reader. Exit 2 for the reason given above.
+if [ ! -f "$SCRIPT_DIR/lib_plan_sync.sh" ]; then
+    echo "warm-lane-audit.sh: ERROR — scripts/lib_plan_sync.sh not found next to warm-lane-audit.sh" >&2
+    exit 2
+fi
+# shellcheck source=scripts/lib_plan_sync.sh
+source "$SCRIPT_DIR/lib_plan_sync.sh"
+
 # ── log helpers (all write to stderr) ─────────────────────────────────────────
 info()  { printf '\033[1;34m[info]\033[0m  %s\n' "$*" >&2; }
 ok()    { printf '\033[1;32m[ok]\033[0m    %s\n' "$*" >&2; }
@@ -239,6 +276,17 @@ Usage: $(basename "$0") [--mount DIR] [--format table|json] [--status-cmd CMD]
               stamp) the lane dir's mtime.
     age_source
               record|dir-mtime — which of those two clocks age_min used.
+    plan_sync OK|REWRITTEN|STRANDED|UNKNOWN|\`-\` — does HEAD still hold the
+              last commit <lane>/.task/plan.json records as done? REWRITTEN: a
+              rebase gave that patch a new sha; benign, and most of a healthy
+              pool. STRANDED: no equivalent patch is in HEAD's history. Either
+              the work is off the branch, or a rebase resolved a conflict in
+              it and changed its diff, or a rebase is still in progress and
+              HEAD is detached from the branch; investigate, never auto-repair
+              the ref. UNKNOWN: it could not be judged. \`-\`: the plan records
+              no commit yet.
+    plan_task MATCH|MISMATCH|\`-\` — is the lane on its plan's own task branch?
+              \`-\` when there is nothing to compare.
 
   Classification, ranked: LIVE > PINNED > QUARANTINED >
   RECLAIMABLE|LEAKED|PRESERVED-OK -- the HEADROOM partition's order exactly.
@@ -248,11 +296,17 @@ Usage: $(basename "$0") [--mount DIR] [--format table|json] [--status-cmd CMD]
     HEADROOM  occupancy is an ordered, exclusive PARTITION --
               resident = live + pinned + quarantined + free -- so \`free\` is
               the residue and never absorbs a reserved-but-idle lane.
-              \`assigned\` and \`state_unknown\` are cross-cuts, not partition
-              members.
+              \`assigned\`, \`state_unknown\`, the \`plan_*\` counts of the two
+              columns above and the \`stash_*\` figures are cross-cuts, not
+              partition members.
     PINNED    why the pins are held: total + the fixed buckets pending,
               infra-hold, blocked, terminal, other, unknown. Always emitted,
               zeros included.
+    STASH     the repo's shared \`git stash\` stack: its depth, then one line per
+              entry. unknown=1 (and HEADROOM stash_unknown=1) means it could not
+              be read, so total=0 is not an all-clear.
+              \$REIFY_WARM_LANE_AUDIT_STASH_REPO picks the repo (default: the
+              first resident lane; they all share one stack).
 
   Options:
     --mount DIR           Warm-lane worktrees dir holding the lanes (default:
@@ -271,7 +325,8 @@ Usage: $(basename "$0") [--mount DIR] [--format table|json] [--status-cmd CMD]
   Exit codes:
     0  — Always, on every valid invocation (advisory-only; never gates).
     2  — Usage/wiring error (incl. an unset/empty or non-directory mount, and
-         a missing sibling scripts/lib_portable.sh or scripts/lib_lane_state.sh).
+         a missing sibling scripts/lib_portable.sh, scripts/lib_lane_state.sh
+         or scripts/lib_plan_sync.sh).
 EOF
 }
 
@@ -284,6 +339,9 @@ MAIN_REF="${REIFY_WARM_LANE_AUDIT_MAIN_REF:-main}"
 SAFETY="${REIFY_WARM_LANE_AUDIT_SAFETY:-1.5}"
 DF="${REIFY_WARM_LANE_AUDIT_DF:-df}"
 RESIDUE_GLOB="${REIFY_WARM_LANE_AUDIT_RESIDUE_GLOB:-data/queue/*.db*}"
+# Empty means the first resident lane. Never this script's own repo: the report
+# would then describe a stack nobody asked about.
+STASH_REPO="${REIFY_WARM_LANE_AUDIT_STASH_REPO:-}"
 # Resolved after arg parsing (the default is derived from the final --mount).
 STATE_DIR="${REIFY_WARM_LANE_AUDIT_STATE_DIR:-}"
 
@@ -823,16 +881,71 @@ _is_leak_unknown_suspect() {
 
 # ── minimal JSON string escaping (backslash, double-quote, control chars) ────
 # _json_escape <string>
-# Only lane/branch are free-form (every other column is a fixed enum or
-# integer); this covers the characters that would otherwise break the emitted
-# JSON.
+# Takes any text, so a caller need not know what JSON forbids. Lane names, the
+# oracle's pin status and stash subjects all come from outside this script. A
+# control character other than newline and tab becomes a space.
 _json_escape() {
     local s="$1"
     s="${s//\\/\\\\}"
     s="${s//\"/\\\"}"
     s="${s//$'\n'/\\n}"
     s="${s//$'\t'/\\t}"
+    s="${s//[[:cntrl:]]/ }"
     printf '%s' "$s"
+}
+
+# _comma_joined [<item>...] — the items as the body of a JSON array.
+_comma_joined() {
+    local IFS=,
+    printf '%s' "$*"
+}
+
+# ── the shared stash stack ────────────────────────────────────────────────────
+# _read_stash_stack <repo>
+# refs/stash is one ref in the git dir all worktrees share, so one query answers
+# for the whole pool. Publishes, so call it WITHOUT $(...):
+#   STASH_ENTRIES        the stack's depth; 0 when it could not be read
+#   STASH_LINES          one table line per entry
+#   STASH_JSON_OBJS      one JSON object per entry
+#   STASH_UNKNOWN_CAUSE  why the stack could not be read; empty when it was
+STASH_ENTRIES=0
+STASH_LINES=()
+STASH_JSON_OBJS=()
+STASH_UNKNOWN_CAUSE=''
+_read_stash_stack() {
+    local repo="$1" listing rc=0 ref subject rest branch message
+    if [ -z "$repo" ]; then
+        STASH_UNKNOWN_CAUSE='no-repo-resolved'
+        return 0
+    fi
+    if ! _is_git_worktree "$repo"; then
+        STASH_UNKNOWN_CAUSE='not-a-git-worktree'
+        return 0
+    fi
+    listing="$(git -C "$repo" stash list --format='%gd%x1f%gs' 2>/dev/null)" || rc=$?
+    if [ "$rc" -ne 0 ]; then
+        STASH_UNKNOWN_CAUSE="stash-list-failed:exit=$rc"
+        return 0
+    fi
+
+    while IFS=$'\x1f' read -r ref subject; do
+        [ -n "$ref" ] || continue
+        # Before the split, so that neither half can break its table line.
+        subject="${subject//[[:cntrl:]]/ }"
+        # git writes "On <branch>: <message>" for `stash push -m` and
+        # "WIP on <branch>: <sha> <subject>" for a bare push.
+        branch='-'
+        message="$subject"
+        rest="${subject#WIP on }"
+        rest="${rest#On }"
+        if [[ "$rest" != "$subject" && "$rest" == *': '* ]]; then
+            branch="${rest%%: *}"
+            message="${rest#*: }"
+        fi
+        STASH_ENTRIES=$((STASH_ENTRIES + 1))
+        STASH_LINES+=("STASH entry ref=$ref branch=$branch message=$message")
+        STASH_JSON_OBJS+=("{\"ref\":\"$(_json_escape "$ref")\",\"branch\":\"$(_json_escape "$branch")\",\"message\":\"$(_json_escape "$message")\"}")
+    done <<< "$listing"
 }
 
 # ── resident walk ──────────────────────────────────────────────────────────────
@@ -848,7 +961,9 @@ _json_escape() {
 # ASSIGNED_COUNT and STATE_UNKNOWN_COUNT are CROSS-CUTS, not partition members:
 # they may overlap any bucket (an ASSIGNED lane is live or pinned; an idle
 # UNKNOWN-state lane falls to free, a live one is counted live) and must never
-# be added into the identity.
+# be added into the identity. So are the PLAN_* counts: whether a lane's ref still
+# holds its plan's work says nothing about whether the lane is occupied. The stash
+# figures count no lane at all.
 RESIDENT=0
 LIVE_COUNT=0
 PINNED_COUNT=0
@@ -856,6 +971,10 @@ QUARANTINED_COUNT=0
 FREE_COUNT=0
 ASSIGNED_COUNT=0
 STATE_UNKNOWN_COUNT=0
+PLAN_STRANDED_COUNT=0
+PLAN_UNKNOWN_COUNT=0
+PLAN_REWRITTEN_COUNT=0
+PLAN_MISMATCH_COUNT=0
 # The PINNED breakdown's six buckets (see _pin_bucket). They partition
 # PINNED_COUNT exactly -- every pinned lane increments exactly one -- and are
 # emitted unconditionally, zeros included, so "no pins" is a readable value
@@ -872,6 +991,7 @@ LEAK_UNKNOWN_COUNT=0
 DIVERGENT_TOTAL_BYTES=0
 TABLE_OUT=""
 JSON_LANE_OBJS=()
+FIRST_GIT_LANE=""
 
 # ── A5 observability, at DIRECTORY scope ──────────────────────────────────────
 # Resolved ONCE, before the walk: does the state dir exist at all? When it does
@@ -901,6 +1021,7 @@ for entry in "$MOUNT"/*/; do
     [ -d "$entry" ] || continue
     name="${entry##*/}"
     _is_git_worktree "$entry" || continue
+    [ -n "$FIRST_GIT_LANE" ] || FIRST_GIT_LANE="$entry"
 
     RESIDENT=$((RESIDENT + 1))
     role="$(_lane_role "$name")"
@@ -993,6 +1114,26 @@ for entry in "$MOUNT"/*/; do
 
     recoverable="$(_recoverable "$entry" "$raw_branch")"
     dirty="$(_dirty_state "$entry")"
+
+    # Not in $(...): plan_sync_read answers in globals, from one read of the plan.
+    plan_sync_read "$entry"
+    plan_task="$(plan_task_binding "$PLAN_TASK_ID" "$backing_id")"
+    # REWRITTEN is counted but never warned about: routine rebases make it the
+    # steady state of a healthy pool, and it would bury the other two.
+    case "$PLAN_SYNC_STATE" in
+        STRANDED)
+            PLAN_STRANDED_COUNT=$((PLAN_STRANDED_COUNT + 1))
+            warn "lane=$name: plan_sync=STRANDED -- HEAD does not descend from the last done plan entry's commit ($PLAN_ANCHOR_ID @ $PLAN_ANCHOR_COMMIT), and no equivalent patch is in HEAD's history. Either that work is off this branch, or a rebase resolved a conflict in it and changed its diff, or a rebase is still in progress and HEAD is detached from the branch. Do not auto-repair the ref: a wrong repoint destroys the evidence of which commits belong here. Investigate and escalate. See HEADROOM plan_stranded." ;;
+        UNKNOWN)
+            PLAN_UNKNOWN_COUNT=$((PLAN_UNKNOWN_COUNT + 1))
+            warn "lane=$name: plan_sync=UNKNOWN ($PLAN_SYNC_CAUSE) -- the plan could not be judged, so nothing is known about this lane's ref.${PLAN_SYNC_DETAIL:+ Reader stderr: \"$PLAN_SYNC_DETAIL\".} See HEADROOM plan_unknown." ;;
+        REWRITTEN)
+            PLAN_REWRITTEN_COUNT=$((PLAN_REWRITTEN_COUNT + 1)) ;;
+    esac
+    if [ "$plan_task" = "MISMATCH" ]; then
+        PLAN_MISMATCH_COUNT=$((PLAN_MISMATCH_COUNT + 1))
+    fi
+
     divergent_bytes="$(_divergent_bytes "$entry")"
     divergent_gib=$(( divergent_bytes / 1073741824 ))
     _resolve_lane_age "$entry" "$LANE_RECORD_UPDATED_AT" "$NOW_EPOCH"
@@ -1023,9 +1164,9 @@ for entry in "$MOUNT"/*/; do
         warn "lane=$name: backing-task status unknown -- cannot confirm LEAKED (would classify LEAKED if status resolved non-terminal); reported PRESERVED-OK. See HEADROOM leak_unknown."
     fi
 
-    TABLE_OUT="${TABLE_OUT}lane=${name} role=${role} live=${live} assigned=${assigned_state} pin=${pin} branch=${branch} status=${status} recoverable=${recoverable} dirty=${dirty} divergent_gib=${divergent_gib} age_min=${LANE_AGE_MIN} classification=${classification} age_source=${LANE_AGE_SOURCE}
+    TABLE_OUT="${TABLE_OUT}lane=${name} role=${role} live=${live} assigned=${assigned_state} pin=${pin} branch=${branch} status=${status} recoverable=${recoverable} dirty=${dirty} divergent_gib=${divergent_gib} age_min=${LANE_AGE_MIN} classification=${classification} age_source=${LANE_AGE_SOURCE} plan_sync=${PLAN_SYNC_STATE} plan_task=${plan_task}
 "
-    JSON_LANE_OBJS+=("{\"lane\":\"$(_json_escape "$name")\",\"role\":\"${role}\",\"live\":\"${live}\",\"assigned\":\"${assigned_state}\",\"pin\":\"$(_json_escape "$pin")\",\"branch\":\"$(_json_escape "$branch")\",\"status\":\"${status}\",\"recoverable\":\"${recoverable}\",\"dirty\":\"${dirty}\",\"divergent_gib\":${divergent_gib},\"age_min\":${LANE_AGE_MIN},\"classification\":\"${classification}\",\"age_source\":\"${LANE_AGE_SOURCE}\"}")
+    JSON_LANE_OBJS+=("{\"lane\":\"$(_json_escape "$name")\",\"role\":\"${role}\",\"live\":\"${live}\",\"assigned\":\"${assigned_state}\",\"pin\":\"$(_json_escape "$pin")\",\"branch\":\"$(_json_escape "$branch")\",\"status\":\"${status}\",\"recoverable\":\"${recoverable}\",\"dirty\":\"${dirty}\",\"divergent_gib\":${divergent_gib},\"age_min\":${LANE_AGE_MIN},\"classification\":\"${classification}\",\"age_source\":\"${LANE_AGE_SOURCE}\",\"plan_sync\":\"${PLAN_SYNC_STATE}\",\"plan_task\":\"${plan_task}\"}")
 done
 
 # A real mount with nothing resident is almost always the wrong level: the mount
@@ -1053,30 +1194,84 @@ else
     warn "df ($DF) failed or returned unparseable avail bytes for mount '$MOUNT'; free_gib/budget_gib degraded to 0."
 fi
 
+_stash_repo="${STASH_REPO:-$FIRST_GIT_LANE}"
+_read_stash_stack "$_stash_repo"
+STASH_UNKNOWN=0
+if [ -n "$STASH_UNKNOWN_CAUSE" ]; then
+    STASH_UNKNOWN=1
+    warn "shared stash stack could not be read ($STASH_UNKNOWN_CAUSE) at repo '${_stash_repo:-<none>}': stash_entries=0 here means not measured, not empty. REIFY_WARM_LANE_AUDIT_STASH_REPO selects the repo. See HEADROOM stash_unknown."
+fi
+
 # ── emit: table (default) or json ─────────────────────────────────────────────
 # The machine report goes to stdout; all diagnostics above went to stderr
 # (unchanged stdout-contract convention, mirroring warm-lane-disk-guard.sh).
+
+# HEADROOM's fields as name:VARIABLE, in the order both formats print them.
+# Consumers rely on that order: append a new field, never interpose it.
+HEADROOM_FIELDS=(
+    resident:RESIDENT
+    live:LIVE_COUNT
+    pinned:PINNED_COUNT
+    quarantined:QUARANTINED_COUNT
+    free:FREE_COUNT
+    assigned:ASSIGNED_COUNT
+    state_unknown:STATE_UNKNOWN_COUNT
+    reclaimable:RECLAIMABLE_COUNT
+    leaked:LEAKED_COUNT
+    leak_unknown:LEAK_UNKNOWN_COUNT
+    divergent_gib:DIVERGENT_TOTAL_GIB
+    free_gib:FREE_GIB
+    budget_gib:BUDGET_GIB
+    plan_stranded:PLAN_STRANDED_COUNT
+    plan_unknown:PLAN_UNKNOWN_COUNT
+    plan_rewritten:PLAN_REWRITTEN_COUNT
+    plan_mismatch:PLAN_MISMATCH_COUNT
+    stash_entries:STASH_ENTRIES
+    stash_unknown:STASH_UNKNOWN
+)
+
+# _headroom_join <out-var> <printf template> <separator>
+# Sets <out-var> to every field put through `printf <template> name value`. It
+# assigns rather than prints, and runs before the report starts, so an element
+# naming no variable ends the audit with nothing on stdout; inside $(...) that
+# exit would end only the subshell and print a HEADROOM with no fields.
+_headroom_join() {
+    local -n _joined="$1"
+    local field variable rendered
+    _joined=''
+    for field in "${HEADROOM_FIELDS[@]}"; do
+        variable="${field#*:}"
+        if [[ "$field" != *:* || ! -v "$variable" ]]; then
+            err "HEADROOM_FIELDS: element '$field' does not name a set variable"
+            exit 1
+        fi
+        printf -v rendered "$2" "${field%%:*}" "${!variable}"
+        _joined+="${_joined:+$3}$rendered"
+    done
+}
+
 if [ "$FORMAT" = "json" ]; then
-    lanes_json=""
-    if [ "${#JSON_LANE_OBJS[@]}" -gt 0 ]; then
-        IFS=,
-        lanes_json="${JSON_LANE_OBJS[*]}"
-        unset IFS
-    fi
+    _headroom_join headroom_json '"%s":%d' ','
     # pinned_by_status sits ALONGSIDE headroom rather than inside it, and
     # carries only the six buckets: their total is headroom.pinned, so
     # repeating it here would be a second copy of a number that must agree.
-    printf '{"lanes":[%s],"headroom":{"resident":%d,"live":%d,"pinned":%d,"quarantined":%d,"free":%d,"assigned":%d,"state_unknown":%d,"reclaimable":%d,"leaked":%d,"leak_unknown":%d,"divergent_gib":%d,"free_gib":%d,"budget_gib":%d},"pinned_by_status":{"pending":%d,"infra-hold":%d,"blocked":%d,"terminal":%d,"other":%d,"unknown":%d}}\n' \
-        "$lanes_json" "$RESIDENT" "$LIVE_COUNT" "$PINNED_COUNT" "$QUARANTINED_COUNT" "$FREE_COUNT" "$ASSIGNED_COUNT" "$STATE_UNKNOWN_COUNT" "$RECLAIMABLE_COUNT" "$LEAKED_COUNT" "$LEAK_UNKNOWN_COUNT" "$DIVERGENT_TOTAL_GIB" "$FREE_GIB" "$BUDGET_GIB" \
-        "$PIN_PENDING_COUNT" "$PIN_INFRA_HOLD_COUNT" "$PIN_BLOCKED_COUNT" "$PIN_TERMINAL_COUNT" "$PIN_OTHER_COUNT" "$PIN_UNKNOWN_COUNT"
+    # stash_stack likewise leaves its count to headroom.stash_entries.
+    printf '{"lanes":[%s],"headroom":{%s},"pinned_by_status":{"pending":%d,"infra-hold":%d,"blocked":%d,"terminal":%d,"other":%d,"unknown":%d},"stash_stack":[%s]}\n' \
+        "$(_comma_joined "${JSON_LANE_OBJS[@]}")" "$headroom_json" \
+        "$PIN_PENDING_COUNT" "$PIN_INFRA_HOLD_COUNT" "$PIN_BLOCKED_COUNT" "$PIN_TERMINAL_COUNT" "$PIN_OTHER_COUNT" "$PIN_UNKNOWN_COUNT" \
+        "$(_comma_joined "${STASH_JSON_OBJS[@]}")"
 else
+    _headroom_join headroom_text '%s=%d' ' '
     printf '%s' "$TABLE_OUT"
-    printf 'HEADROOM resident=%d live=%d pinned=%d quarantined=%d free=%d assigned=%d state_unknown=%d reclaimable=%d leaked=%d leak_unknown=%d divergent_gib=%d free_gib=%d budget_gib=%d\n' \
-        "$RESIDENT" "$LIVE_COUNT" "$PINNED_COUNT" "$QUARANTINED_COUNT" "$FREE_COUNT" "$ASSIGNED_COUNT" "$STATE_UNKNOWN_COUNT" "$RECLAIMABLE_COUNT" "$LEAKED_COUNT" "$LEAK_UNKNOWN_COUNT" "$DIVERGENT_TOTAL_GIB" "$FREE_GIB" "$BUDGET_GIB"
+    printf 'HEADROOM %s\n' "$headroom_text"
     # Always emitted, zeros included: a stable grep shape means "no pins" reads
     # as a value an operator can see, never as an absent line.
     printf 'PINNED total=%d pending=%d infra-hold=%d blocked=%d terminal=%d other=%d unknown=%d\n' \
         "$PINNED_COUNT" "$PIN_PENDING_COUNT" "$PIN_INFRA_HOLD_COUNT" "$PIN_BLOCKED_COUNT" "$PIN_TERMINAL_COUNT" "$PIN_OTHER_COUNT" "$PIN_UNKNOWN_COUNT"
+    printf 'STASH total=%d unknown=%d\n' "$STASH_ENTRIES" "$STASH_UNKNOWN"
+    for stash_line in "${STASH_LINES[@]}"; do
+        printf '%s\n' "$stash_line"
+    done
 fi
 
 exit 0

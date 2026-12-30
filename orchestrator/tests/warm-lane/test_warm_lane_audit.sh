@@ -7,10 +7,7 @@
 # (REIFY_LANE_LEAK_STATUS_CMD) and the <lane_dir>.lock flock convention from
 # scripts/warm-lane-gc.sh / tests/infra/test_warm_lane_gc.sh.
 #
-# run_helper captures STDOUT, STDERR, and RC separately:
-#   OUT     — captured stdout from the script
-#   ERR_OUT — captured stderr from the script
-#   RC      — exit code
+# run_helper and the fixture builders come from lib_warm_lane_audit_harness.sh.
 #
 # Blocks:
 #   A — CLI guard: --help, unknown flag
@@ -27,8 +24,8 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-# shellcheck source=orchestrator/tests/warm-lane/lib_warm_lane_paths.sh
-source "$SCRIPT_DIR/lib_warm_lane_paths.sh"
+# shellcheck source=orchestrator/tests/warm-lane/lib_warm_lane_audit_harness.sh
+source "$SCRIPT_DIR/lib_warm_lane_audit_harness.sh"
 SCRIPT="$WARM_LANE_SCRIPTS_DIR/warm-lane-audit.sh"
 
 [ -f "$SCRIPT_DIR/test_helpers.sh" ] || {
@@ -55,16 +52,6 @@ trap cleanup EXIT
 
 ERR_FILE="$(mktemp /tmp/test-warm-lane-audit-err-XXXXXX)"
 _TMPDIRS+=("$ERR_FILE")
-
-# ── run_helper ─────────────────────────────────────────────────────────────────
-# Invokes warm-lane-audit.sh, capturing OUT (stdout), ERR_OUT (stderr), RC.
-run_helper() {
-    local rc=0
-    > "$ERR_FILE"
-    OUT="$(bash "$SCRIPT" "$@" 2>"$ERR_FILE")" || rc=$?
-    ERR_OUT="$(cat "$ERR_FILE")"
-    RC=$rc
-}
 
 # ──────────────────────────────────────────────────────────────────────────────
 # Block A — CLI guard
@@ -95,34 +82,8 @@ assert "A4: multi-line --safety names its validator" \
     bash -c 'grep -qF -- "--safety" <<<"$1"' _ "$ERR_OUT"
 
 # ──────────────────────────────────────────────────────────────────────────────
-# Shared fixture scaffolding: make_lane + _wait_for_reader_lock
+# Shared fixture scaffolding: lock holders
 # ──────────────────────────────────────────────────────────────────────────────
-
-# make_lane DIR [BRANCH]
-# Creates a minimal standalone git repo at DIR (one initial commit on main).
-# BRANCH: task/NNNN -> checkout a new branch; DETACH -> detach HEAD;
-# main/"" -> stay on main. Mirrors tests/infra/test_warm_lane_preflight.sh's
-# identically-named helper (Block D) — each lane is its OWN independent repo
-# (not a linked worktree of a shared primary), which is sufficient for
-# warm-lane-audit.sh's per-lane git predicates (merge-base/status/symbolic-ref
-# all operate within a single lane's own repo).
-make_lane() {
-    local dir="$1" branch="${2:-}"
-    git init -q -b main "$dir"
-    git -C "$dir" config user.email "test@test.local"
-    git -C "$dir" config user.name "Test"
-    touch "$dir/README.md"
-    git -C "$dir" add README.md
-    git -C "$dir" commit -q -m "initial"
-    case "$branch" in
-        task/*)
-            git -C "$dir" checkout -q -b "$branch" ;;
-        DETACH)
-            git -C "$dir" checkout -q --detach ;;
-        main|"")
-            : ;;
-    esac
-}
 
 # _wait_for_reader_lock <ready-marker> <deadline-seconds>
 # Causal ordering (technique R, docs/prds/infra-test-wallclock-deflake.md,
@@ -205,46 +166,8 @@ _hold_lane_lock_shared() {
     _wait_for_reader_lock "$ready" 30
 }
 
-# ── summary-line readers (shared: first used in Block L, again in N/O/P) ──────
-# _report_field <audit-stdout> <line-prefix> <key>
-# Prints the integer value of <key> on the <line-prefix> summary line, or
-# NOTHING when the field is absent. Deliberately does not default to 0: a
-# missing field must read as missing, so an assertion can never pass against a
-# field the script does not actually emit.
-_report_field() {
-    local out="$1" prefix="$2" key="$3"
-    printf '%s\n' "$out" | grep "^${prefix} " | tr ' ' '\n' \
-        | sed -n -E "s/^${key}=([0-9]+)$/\1/p" || true
-    return 0
-}
-
-# _headroom_field <audit-stdout> <key> — the HEADROOM line's <key>.
-_headroom_field() { _report_field "$1" HEADROOM "$2"; }
-
 # _pinned_field <audit-stdout> <key> — the PINNED breakdown line's <key>.
 _pinned_field() { _report_field "$1" PINNED "$2"; }
-
-# _sum_holds <total> <part>...
-# True iff every argument is a non-empty integer AND <total> equals the sum of
-# the parts. An ABSENT field fails (empty is NOT 0): a summing identity must be
-# proven against fields that actually exist, or it passes vacuously against a
-# report that never emitted them.
-_sum_holds() {
-    local total="$1"; shift
-    local v sum=0
-    for v in "$total" "$@"; do
-        case "$v" in
-            ''|*[!0-9]*) return 1 ;;
-        esac
-    done
-    for v in "$@"; do
-        sum=$(( sum + v ))
-    done
-    [ "$total" -eq "$sum" ]
-}
-
-# _partition_holds <resident> <live> <pinned> <quarantined> <free>
-_partition_holds() { _sum_holds "$@"; }
 
 # _strict_max <candidate> <other>...
 # True iff every argument is a non-empty integer AND <candidate> is STRICTLY
@@ -261,13 +184,6 @@ _strict_max() {
         [ "$cand" -gt "$v" ] || return 1
     done
     return 0
-}
-
-# _py_json_check <json> <python3-arg>...
-# Feeds <json> to python3 on stdin; why it is shaped this way:
-# orchestrator/tests/warm-lane/README.md "Delta 11".
-_py_json_check() {
-    printf '%s' "$1" | python3 -I "${@:2}"
 }
 
 # ──────────────────────────────────────────────────────────────────────────────
@@ -311,16 +227,8 @@ kill "$B_LOCK_PID" 2>/dev/null || true
 _BGPIDS=()  # clear so cleanup doesn't double-kill
 
 # ──────────────────────────────────────────────────────────────────────────────
-# Shared scaffolding: status-oracle stub + ahead-of-main commit helper
+# Shared scaffolding: status-oracle stubs
 # ──────────────────────────────────────────────────────────────────────────────
-
-# _add_ahead_commit DIR — add a committed change NOT reachable from main.
-_add_ahead_commit() {
-    local dir="$1"
-    echo "ahead" >> "$dir/README.md"
-    git -C "$dir" add README.md
-    git -C "$dir" commit -q -m "ahead-of-main commit"
-}
 
 # leak-oracle.sh: given task-id $1, looks up status in ORACLE_MAP file (one
 # "id status" pair per line). Exits 0 with empty output for unknown ids.
@@ -581,7 +489,7 @@ assert "G4: HEADROOM divergent_gib is a non-negative integer" \
 assert "G5: HEADROOM free_gib == floor(stub_avail_bytes / 2^30)" \
     bash -c 'printf "%s\n" "$1" | grep "^HEADROOM" | grep -q "free_gib=$2 budget_gib="' _ "$OUT" "$G_EXPECTED_FREE_GIB"
 assert "G6: HEADROOM budget_gib == floor(free_gib / safety)" \
-    bash -c 'printf "%s\n" "$1" | grep "^HEADROOM" | grep -qE "budget_gib=$2\$"' _ "$OUT" "$G_EXPECTED_BUDGET_GIB"
+    bash -c 'printf "%s\n" "$1" | grep "^HEADROOM" | grep -qE "budget_gib=$2( |\$)"' _ "$OUT" "$G_EXPECTED_BUDGET_GIB"
 
 # ──────────────────────────────────────────────────────────────────────────────
 # Block H — --format json
@@ -639,6 +547,17 @@ assert "H6: json carries 2 lane objects with the full expected key set" \
     _py_json_check "$OUT" "$H_PY_KEYS"
 assert "H7: json headroom object has resident=2" \
     _py_json_check "$OUT" "$H_PY_HEADROOM"
+
+# H8 has no reify counterpart. The lane's name is one of several values the JSON
+# takes from outside the script, and all of them go through one escaper.
+H8_MOUNT="$(mktemp -d /tmp/test-warm-lane-audit-h8-XXXXXX)"
+_TMPDIRS+=("$H8_MOUNT")
+make_lane "$H8_MOUNT/"$'_lane-\x01h8'
+run_helper --mount "$H8_MOUNT" --format json
+assert "H8: a control character in a lane's name leaves the JSON parseable" \
+    _py_json_check "$OUT" -c '
+import json, sys
+assert [lane["lane"] for lane in json.load(sys.stdin)["lanes"]] == ["_lane- h8"]'
 
 # ──────────────────────────────────────────────────────────────────────────────
 # Block I — B1 headline boundary (4-lane pool) + A3 exit-0 degradation
@@ -760,7 +679,7 @@ assert "I17: exit 0 (df failure degrades, never aborts)" test "$RC" -eq 0
 assert "I18: HEADROOM line still emitted under df failure" \
     bash -c 'printf "%s\n" "$1" | grep -q "^HEADROOM"' _ "$OUT"
 assert "I19: HEADROOM free_gib=0 budget_gib=0 under df failure" \
-    bash -c 'printf "%s\n" "$1" | grep "^HEADROOM" | grep -qE "free_gib=0 budget_gib=0$"' _ "$OUT"
+    bash -c 'printf "%s\n" "$1" | grep "^HEADROOM" | grep -qE "free_gib=0 budget_gib=0( |$)"' _ "$OUT"
 
 # Release the live-flock lock.
 kill "$I_LOCK_PID" 2>/dev/null || true
@@ -2002,5 +1921,58 @@ assert "R1: a checker script run by _py_json_check imports the stdlib json, not 
     _py_json_check '{"r": 1}' "$R_DIR/check.py"
 assert "R2: a -c checker run by _py_json_check from the poisoned cwd imports the stdlib json" \
     _r_from_dir "$R_DIR" '{"r": 1}' -c 'import json, sys; assert json.load(sys.stdin) == {"r": 1}'
+
+# ──────────────────────────────────────────────────────────────────────────────
+# Block Z — HEADROOM: table and JSON emit one ordered field list (reify 8647)
+# ──────────────────────────────────────────────────────────────────────────────
+# Consumers read HEADROOM's fields in this order, so a new one is APPENDED. The
+# complete list is pinned by test_warm_lane_audit_stash.sh's S6.
+echo ""
+echo "--- Block Z: HEADROOM table and JSON emit one ordered field list ---"
+
+Z_PY='
+import json, sys
+table = [(key, int(value)) for key, value in (field.split("=") for field in sys.argv[2].split()[1:])]
+headroom = dict(json.load(sys.stdin, object_pairs_hook=list))["headroom"]
+assert table == headroom, (table, headroom)
+first = sys.argv[1].split()
+assert [key for key, _ in table][:len(first)] == first, table
+'
+Z_FIRST_FIELDS="resident live pinned quarantined free assigned state_unknown \
+    reclaimable leaked leak_unknown divergent_gib free_gib budget_gib \
+    plan_stranded plan_unknown plan_rewritten plan_mismatch"
+
+REIFY_WARM_LANE_AUDIT_DF="$G_DF_STUB_DIR/df-fake.sh" run_helper --mount "$L_MOUNT"
+Z_TABLE_LINE="$(grep '^HEADROOM ' <<<"$OUT")"
+assert "Z1: L_MOUNT carries non-zero assigned" test "$(_headroom_field "$OUT" assigned)" -gt 0
+assert "Z1: L_MOUNT carries non-zero state_unknown" test "$(_headroom_field "$OUT" state_unknown)" -gt 0
+REIFY_WARM_LANE_AUDIT_DF="$G_DF_STUB_DIR/df-fake.sh" run_helper --mount "$L_MOUNT" --format json
+assert "Z1: L_MOUNT table and JSON HEADROOM agree on keys, order and values, after the 17 names" \
+    _py_json_check "$OUT" -c "$Z_PY" "$Z_FIRST_FIELDS" "$Z_TABLE_LINE"
+
+# Z4 — a HEADROOM_FIELDS element naming an unset variable, the typo an append
+# invites, aborts the audit. A HEADROOM without its fields and exit 0 would pass
+# for a report.
+Z4_SCRIPTS="$(mktemp -d /tmp/test-warm-lane-audit-z4-XXXXXX)"
+_TMPDIRS+=("$Z4_SCRIPTS")
+cp "$SCRIPT" "$WARM_LANE_SCRIPTS_DIR"/lib_*.sh "$WARM_LANE_SCRIPTS_DIR/read_plan_record.py" "$Z4_SCRIPTS/"
+
+SCRIPT="$Z4_SCRIPTS/warm-lane-audit.sh" run_helper --mount "$G_MOUNT"
+assert "Z4: control — the private copy runs before it is broken" test "$RC" -eq 0
+assert "Z4: control — ...and prints a HEADROOM line carrying resident=" \
+    test "$(_headroom_field "$OUT" resident)" = 1
+
+sed -i '/^HEADROOM_FIELDS=(/,/^)/ s/^)/    z4_typo:Z4_NO_SUCH_HEADROOM_VAR\n)/' "$Z4_SCRIPTS/warm-lane-audit.sh"
+assert "Z4: fixture control — the private copy appends exactly one element naming an unset variable" \
+    test "$(grep -c '^    z4_typo:Z4_NO_SUCH_HEADROOM_VAR$' "$Z4_SCRIPTS/warm-lane-audit.sh")" = 1
+
+for z4_format in table json; do
+    SCRIPT="$Z4_SCRIPTS/warm-lane-audit.sh" run_helper --mount "$G_MOUNT" --format "$z4_format"
+    assert "Z4: $z4_format — the audit exits non-zero" test "$RC" -ne 0
+    assert "Z4: $z4_format — stderr names the element" \
+        grep -qF "z4_typo:Z4_NO_SUCH_HEADROOM_VAR" <<<"$ERR_OUT"
+    assert "Z4: $z4_format — stdout carries no HEADROOM" \
+        test -z "$(grep -i headroom <<<"$OUT" || true)"
+done
 
 test_summary

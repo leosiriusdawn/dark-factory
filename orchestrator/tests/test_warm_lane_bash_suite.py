@@ -68,6 +68,8 @@ PORTED_TESTS: tuple[str, ...] = (
     'test_warm_lane_gc.sh',
     'test_warm_lane_gc_sweep.sh',
     'test_warm_lane_audit.sh',
+    'test_warm_lane_audit_plan_sync.sh',
+    'test_warm_lane_audit_stash.sh',
     'test_warm_lane_sizing_lifecycle.sh',
     'test_provision_warm_lane_fs.sh',
 )
@@ -94,7 +96,9 @@ SCRIPT_COVERAGE = {
     'thin-warm-lane.sh': 'test_thin_warm_lane.sh',
     # also test_warm_lane_sizing_lifecycle.sh and test_warm_lane_gc_sweep.sh V1-V3
     'warm-lane-disk-guard.sh': 'test_warm_lane_disk_guard.sh',
-    # also test_warm_lane_sizing_lifecycle.sh
+    # also test_warm_lane_sizing_lifecycle.sh, test_warm_lane_audit_plan_sync.sh
+    # for the plan_sync and plan_task columns, and test_warm_lane_audit_stash.sh
+    # for the shared stash stack
     'warm-lane-audit.sh': 'test_warm_lane_audit.sh',
     'warm-lane-degenerate-ref-check.sh': 'test_warm_lane_degenerate_ref.sh',
     'provision-warm-lane-fs.sh': 'test_provision_warm_lane_fs.sh',
@@ -218,6 +222,13 @@ SCRIPT_COVERAGE = {
 #: 263 → 266 and 148 → 151, re-measured as ``Results: 274 passed`` (less the
 #: same 8) and ``Results: 151 passed``.  Against the hand-typed ``--help`` lists
 #: each suite reported exactly 1 failure, the probe name assert.
+#:
+#: Dark-factory task 15694 then ported reify's ``plan_sync`` and shared-stash
+#: coverage of ``warm-lane-audit.sh``: two new suites at 95 and 33, and Block Z
+#: and H8, which moved the audit floor 232 → 245.  Each is the measured count,
+#: less L9's 3 for the audit suite; the new asserts carry no skip guard.
+#: NON-VACUOUS by construction: each was committed red before the script change
+#: it pins.
 ASSERT_FLOORS = {
     'test_warm_lane_disk_guard.sh': 89,  # 79 + 10 (A10, task 5940)
     'test_warm_lane_degenerate_ref.sh': 95,  # 70 + 11 (K1-K6: the conventional-commit citation arm)
@@ -230,7 +241,10 @@ ASSERT_FLOORS = {
     'test_warm_lane_gc_native.sh': 217,  # 215 moved from test_warm_lane_gc.sh + 2 (its own TRASH pair)
     'test_warm_lane_gc_sweep.sh': 151,  # 99 + 3 (G6g, task 5940) + 28 (Z, task 7859)
                                         # + 18 (Block E) + 3 (A5) (task 14277)
-    'test_warm_lane_audit.sh': 232,  # 235 measured − 3 (L9, root-guarded); incl. Block R's 3 (task 10896)
+    'test_warm_lane_audit.sh': 245,  # 248 measured − 3 (L9, root-guarded); incl. Block R's 3 (task 10896)
+                                     # and Block Z's 12 and H8 (task 15694)
+    'test_warm_lane_audit_plan_sync.sh': 95,
+    'test_warm_lane_audit_stash.sh': 33,
     'test_warm_lane_sizing_lifecycle.sh': 65,
     'test_provision_warm_lane_fs.sh': 110,  # 115 measured − 5 (Block I, xfsprogs)
 }
@@ -417,6 +431,9 @@ def test_every_invocable_script_has_ported_coverage() -> None:
       invocation;
     * ``lib_lane_state.sh`` by the same audit suite's Block L and by
       ``test_lane_state_lib.py``, which pins it directly;
+    * ``lib_plan_sync.sh``, and the ``read_plan_record.py`` it runs, by
+      ``test_warm_lane_audit_plan_sync.sh`` and by ``test_plan_sync_lib.py``,
+      which pins them directly (task 15694);
     * ``lib_lane_seed.sh`` by ``test_warm_lane_gc_native.sh`` Block V, which
       drives its one predicate through gc.sh's Pass 1, and A12, its
       missing-sibling guard (task 7859);

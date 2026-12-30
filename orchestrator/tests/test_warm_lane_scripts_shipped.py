@@ -28,9 +28,10 @@ ship five scripts that cannot execute:
   Both gc scripts now also source ``$SCRIPT_DIR/lib_warm_lane_worktrees.sh``
   (reify task 8635's worktrees-dir env contract) behind the same exit-2 guard
   (task 14277).
-* ``warm-lane-audit.sh`` sources TWO: ``$SCRIPT_DIR/lib_portable.sh``, and —
-  since dark-factory task 3074 (leaf β) — ``$SCRIPT_DIR/lib_lane_state.sh``.
-  Both now sit behind the same ``exit 2`` guard shape copied from
+* ``warm-lane-audit.sh`` sources THREE: ``$SCRIPT_DIR/lib_portable.sh``;
+  since dark-factory task 3074 (leaf β), ``$SCRIPT_DIR/lib_lane_state.sh``; and
+  since task 15694, ``$SCRIPT_DIR/lib_plan_sync.sh``, its ``plan_sync`` column.
+  All sit behind the same ``exit 2`` guard shape copied from
   ``warm-lane-gc.sh``'s; ``lib_portable.sh``'s was added by task 3370 (README
   "Delta 8") and is ordered FIRST, so a copy carrying neither sibling reports
   it rather than the lane-state one.  Unlike the other two libs
@@ -62,6 +63,7 @@ import subprocess
 from pathlib import Path
 
 import pytest
+from shared.testing_own_time import run_on_own_time
 
 pytestmark = pytest.mark.medium
 
@@ -75,6 +77,8 @@ WARM_LANE_SCRIPT_DIR = Path(__file__).resolve().parents[1] / 'scripts' / 'warm-l
 #: without also hiding the interpreter this harness needs to launch it.  Same
 #: discipline as ``test_lane_state_lib.py``'s module-scope ``_BASH``.
 _BASH = shutil.which('bash') or '/bin/bash'
+
+_CHILD_OWN_TIME_BUDGET_SECS = 60.0
 
 #: The seven project-agnostic scripts relocated by this leaf.  ``seed-warm-lane.sh``
 #: and ``refresh-warm-base.sh`` are deliberately NOT here — PRD §5 keeps those
@@ -110,6 +114,9 @@ SOURCED_LIBS = (
     # A reify relocation (task 8635's worktrees-dir input contract), sourced by
     # warm-lane-gc.sh and warm-lane-gc-sweep.sh (task 14277, README "Delta 21").
     'lib_warm_lane_worktrees.sh',
+    # A port of part of reify's warm-lane-audit.sh under a new name: the
+    # plan_sync and plan_task columns (task 15694, README "Delta 22").
+    'lib_plan_sync.sh',
 )
 
 ALL_SHIPPED = RELOCATED_SCRIPTS + SOURCED_LIBS
@@ -149,6 +156,11 @@ class TestRelocatedScriptsAreShipped:
         assert proc.returncode == 0, (
             f'bash -n rejected {name}: {proc.stderr.strip()!r}'
         )
+
+
+def test_the_plan_record_reader_ships_beside_its_lib() -> None:
+    """``lib_plan_sync.sh`` runs it by path; without it every plan reads UNKNOWN."""
+    assert (WARM_LANE_SCRIPT_DIR / 'read_plan_record.py').is_file()
 
 
 class TestSiblingLibsTravelledWithTheScripts:
@@ -193,6 +205,8 @@ class TestSiblingLibsTravelledWithTheScripts:
         'lib_lane_seed.sh not found next to',
         # Both gc scripts' worktrees-dir contract lib (task 14277), same template.
         'lib_warm_lane_worktrees.sh not found next to',
+        # warm-lane-audit.sh's third sibling (task 15694), same template.
+        'lib_plan_sync.sh not found next to',
     )
 
     @pytest.mark.parametrize(
@@ -239,7 +253,7 @@ class TestSiblingLibsTravelledWithTheScripts:
 
 
 class TestAuditFailsLoudOnAMissingLibPortable:
-    """``warm-lane-audit.sh``'s two sibling guards, and the order they fire in.
+    """``warm-lane-audit.sh``'s sibling guards, and the order they fire in.
 
     A sibling lib that did not travel is a WIRING failure — exit 2, not the 1
     bash's own bare ``source`` produces under ``set -e``.  ``lib_portable.sh``
@@ -247,7 +261,7 @@ class TestAuditFailsLoudOnAMissingLibPortable:
     the single home for that rationale and for the base measurement that
     prompted it.  This class is the executable half.
 
-    The two cases below are the two DIRECTIONS of one ordering contract, kept
+    The first two cases are the two DIRECTIONS of one ordering contract, kept
     in one place so neither half can be broken without the other's reader
     noticing:
 
@@ -371,6 +385,24 @@ class TestAuditFailsLoudOnAMissingLibPortable:
             'the lib_portable.sh guard fired even though the lib is present — '
             f'its `[ ! -f ]` test is inverted or mis-pathed.\nstderr:\n{proc.stderr}'
         )
+
+    def test_a_copy_missing_only_lib_plan_sync_exits_2_naming_it(
+        self, tmp_path: Path,
+    ) -> None:
+        for name in ('warm-lane-audit.sh', 'lib_portable.sh', 'lib_lane_state.sh'):
+            shutil.copy(WARM_LANE_SCRIPT_DIR / name, tmp_path)
+
+        proc = run_on_own_time(
+            [_BASH, str(tmp_path / 'warm-lane-audit.sh'), '--help'],
+            budget=_CHILD_OWN_TIME_BUDGET_SECS,
+            env=_sanitized_env(),
+        )
+
+        assert proc.returncode == TestSiblingLibsTravelledWithTheScripts.WIRING_EXIT, proc.stderr
+        assert proc.stderr.strip().splitlines() == [
+            'warm-lane-audit.sh: ERROR — scripts/lib_plan_sync.sh not found '
+            'next to warm-lane-audit.sh',
+        ]
 
 
 class TestDegenerateRefCheckFailsLoudOnAMissingLibTaskCitation:
