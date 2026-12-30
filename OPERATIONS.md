@@ -11996,6 +11996,26 @@ The watchdog's `watch` opens the same three files through the operator
 command, so on a host whose watchdog runs they exist even while the config
 is inert. They stay empty until an epoch is armed.
 
+Before κ arms a release, run the integration gate from the checkout:
+
+```bash
+uv run --no-sync --project fused-memory python scripts/check-triage-rollout.py
+```
+
+It runs one epoch from baseline to full at the shipped thresholds, each safe
+stop, and the PRD's six boundary rows in both polarities, then requires a
+passing test for every row. Exit 0 means every row passed. Exit 1 means a row
+has no passing test, or a test did not pass: its last line, a JSON verdict,
+names which, and κ must not arm. Exit 2 means it could not check (a suite left
+no readable report, or outlived `--timeout-secs`), so run it again. It works
+over temporary stores only and arms nothing. It proves the sequence with
+injected health inputs and an injected baseline reader liveness, so a pass does
+not show that the production producers of those values work (tasks 15666 and
+15672). The ledger/report rows and the add-latency stop go further: they run on
+synthetic cohorts with every component marked live. Every other evaluation past
+baseline, the full sequence and the safe stops included, takes reader liveness
+from the real audit path.
+
 ### A controller that fails to open
 
 With `triage_rollout.enabled` set, any failure while the controller opens,
