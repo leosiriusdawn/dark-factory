@@ -44,6 +44,7 @@ from orchestrator.config import (
     package_defaults_config,
 )
 from orchestrator.dispatch_row import FreshRow
+from orchestrator.time_sources import resolve_monotonic_time_source
 from orchestrator.verify_hosts import HostPool
 
 if TYPE_CHECKING:
@@ -129,6 +130,11 @@ def wire_scheduler_liveness_mock(scheduler_mock: MagicMock) -> None:
     ``scheduler_mock._unconfirmed_claims`` counts for ``is_actively_held`` but
     not for ``held_task_ids``.
 
+    The cancel grace is read from ``scheduler_mock._time_source``, the seam the
+    real Scheduler injects its monotonic clock through (default:
+    ``time.monotonic``). A test whose verdict depends on the grace freezes it
+    with :func:`freeze_scheduler_clock`.
+
     It also pins ``is_paused=False`` / ``pause_reason=None`` (task 5311): a
     bare MagicMock attribute is truthy, so every re-pend would otherwise read
     as landing in a paused scheduler.
@@ -140,9 +146,10 @@ def wire_scheduler_liveness_mock(scheduler_mock: MagicMock) -> None:
     scheduler_mock._workflow_cancel_at = {}
     scheduler_mock._unconfirmed_claims = set()
     scheduler_mock._RECONCILE_CANCEL_GRACE_S = 30.0
+    scheduler_mock._time_source = resolve_monotonic_time_source(None)
     scheduler_mock.is_dispatched = lambda tid: tid in scheduler_mock._dispatched
     scheduler_mock.note_workflow_cancelled = lambda tid: (
-        scheduler_mock._workflow_cancel_at.__setitem__(tid, time.monotonic())
+        scheduler_mock._workflow_cancel_at.__setitem__(tid, scheduler_mock._time_source())
     )
     scheduler_mock.clear_workflow_cancel = lambda tid: scheduler_mock._workflow_cancel_at.pop(
         tid, None
@@ -152,7 +159,7 @@ def wire_scheduler_liveness_mock(scheduler_mock: MagicMock) -> None:
         stamp = scheduler_mock._workflow_cancel_at.get(tid)
         return (
             stamp is not None
-            and time.monotonic() - stamp < scheduler_mock._RECONCILE_CANCEL_GRACE_S
+            and scheduler_mock._time_source() - stamp < scheduler_mock._RECONCILE_CANCEL_GRACE_S
         )
 
     scheduler_mock.workflow_cancel_recent = _workflow_cancel_recent
@@ -166,6 +173,17 @@ def wire_scheduler_liveness_mock(scheduler_mock: MagicMock) -> None:
         for tid in {*scheduler_mock._dispatched, *scheduler_mock.lock_table._held, *scheduler_mock._workflow_cancel_at}
         if scheduler_mock.is_actively_held(tid)
     ) - scheduler_mock._unconfirmed_claims
+
+
+def freeze_scheduler_clock(scheduler_mock: MagicMock) -> float:
+    """Freeze a :func:`wire_scheduler_liveness_mock` double's clock; return its reading.
+
+    A cancel stamped with the returned value stays inside the grace however long
+    the code under test takes; one older than the grace stays outside it.
+    """
+    now = 1000.0
+    scheduler_mock._time_source = lambda: now
+    return now
 
 
 def wire_clear_claim_then_set_status(scheduler_mock: MagicMock) -> None:
