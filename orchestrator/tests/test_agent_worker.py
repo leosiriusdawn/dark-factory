@@ -303,6 +303,28 @@ class TestTheConnectionItself:
         ours.close()
         assert not (worker.root / 'attempts').exists()
 
+    async def test_a_worker_whose_own_part_fails_hangs_up(
+        self, worker: _Worker, caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        """An attempt under way elsewhere, and a spool that stops answering while this connection watches it."""
+        spec = worker.host.checkouts.spec()
+        async with worker.connection(spec) as controller:
+            await controller.prepare()
+            await controller.until(Ready)
+        attempt = WorkerStore(worker.root).find(RequestRef.of(spec))
+        assert attempt is not None
+        attempt.advance(Phase.STARTING)
+        attempt.advance(Phase.RUNNING)
+
+        with attempt.supervision():
+            async with worker.connection(spec) as controller:
+                assert (await controller.ask()).phase is Phase.RUNNING
+                (attempt.workspace_dir.parent / 'attempt.json').write_text('damaged')
+                with pytest.raises(AssertionError, match='hung up'):
+                    await controller.until(Seal)
+
+        assert 'attempt.json' in caplog.text
+
     @pytest.mark.timing(reason='the heartbeat interval and the lease are the behaviour under test')
     async def test_it_shows_that_it_lives_and_gives_up_a_peer_that_does_not(self, worker: _Worker) -> None:
         spec = worker.host.checkouts.spec()

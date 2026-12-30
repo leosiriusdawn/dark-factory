@@ -20,7 +20,7 @@ import os
 import pwd
 import signal
 import sys
-from collections.abc import Awaitable, Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Coroutine, Mapping, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
 from types import MappingProxyType
@@ -39,7 +39,6 @@ from orchestrator.agent_protocol import (
     Cancel,
     Chunk,
     Collect,
-    Fault,
     FaultCode,
     Heartbeat,
     InputManifest,
@@ -106,22 +105,23 @@ class AgentWorker:
         self._heard = True
         """Whether anybody still takes what this side says."""
         self._ended = asyncio.Event()
-        self._unresolved = False
-        """Whether something of an attempt may still run that this worker could not end."""
+        self._failed = False
+        """Whether this worker could not do its part, or cannot say what became of the attempt."""
 
     async def serve(self) -> bool:
         """Answer the peer until it is gone, then see an attempt started here to its seal.
 
         False if this side refused the peer, or cannot say what became of the attempt.
         """
-        heartbeat = asyncio.create_task(self._keep_alive())
+        heartbeat = asyncio.create_task(self._or_hang_up(self._keep_alive()))
         try:
             try:
                 accepted = await self._converse()
             finally:
                 self._heard = False
-                settled = await self._settled()
-            return accepted and settled
+                if self._run is not None:
+                    await self._run
+            return accepted and not self._failed
         finally:
             beside = [task for task in (heartbeat, self._watch) if task is not None]
             for task in beside:
@@ -137,14 +137,14 @@ class AgentWorker:
             await asyncio.wait({self._run})
         self._ended.set()
 
-    async def _settled(self) -> bool:
-        if self._run is not None:
-            try:
-                await self._run
-            except AttemptUnresolved as unresolved:
-                logger.error('%s', unresolved)
-                return False
-        return not self._unresolved
+    async def _or_hang_up(self, work: Coroutine[Any, Any, None]) -> None:
+        """Do *work* beside the conversation. If it fails, hang up: whoever asks again gets a new worker."""
+        try:
+            await work
+        except Exception:
+            logger.exception('this worker cannot go on')
+            self._failed = True
+            self._ended.set()
 
     async def _converse(self) -> bool:
         try:
@@ -183,7 +183,7 @@ class AgentWorker:
 
     async def _tell(self, send: Callable[..., Awaitable[None]], *args: Any, **fields: Any) -> None:
         """Say something, if anybody still listens: a peer that is gone is not this attempt's problem."""
-        if not self._heard:
+        if not self._heard or self._stream.exchange.phase is Phase.CLOSED:
             return
         try:
             await send(*args, **fields)
@@ -209,10 +209,8 @@ class AgentWorker:
                 await self._acknowledge(digest, stored_at)
             case Reap(manifest_digest=digest):
                 await self._reap(digest)
-            case Fault():
-                self._heard = False
             case _:
-                pass  # A heartbeat, or a reply to a tool call this worker never makes.
+                pass  # A heartbeat, a fault, or a reply to a tool call this worker never makes.
 
     # --- Before a start ---
 
@@ -269,7 +267,8 @@ class AgentWorker:
         if (reason := (await asyncio.to_thread(attempt.record)).cancel_reason) is not None:
             return await self._cancel(reason)
         await self._tell(
-            self._stream.send, Ready, worker=self._identity, spec_digest=spec.content_digest(), input_digest=manifest.content_digest())
+            self._stream.send, Ready, worker=self._identity, spec_digest=spec.content_digest(),
+            input_digest=manifest.content_digest())
 
     async def _refuse_launch(self, attempt: StoredAttempt, reason: str) -> None:
         await asyncio.to_thread(seal_unlaunched, attempt, reason, boot_id=self._identity.boot_id)
@@ -292,7 +291,7 @@ class AgentWorker:
             attempt, self._workspace_of(attempt, spec), policy=self._stream.policy,
             placement=placement, boot_id=self._identity.boot_id,
         )
-        self._run = asyncio.create_task(self._supervise(self._supervisor, attempt, credential))
+        self._run = asyncio.create_task(self._or_hang_up(self._supervise(self._supervisor, attempt, credential)))
 
     async def _supervise(self, supervisor: AttemptSupervisor, attempt: StoredAttempt, credential: str) -> None:
         try:
@@ -301,10 +300,6 @@ class AgentWorker:
             # A start on another connection came first.
             self._supervisor = None
             await self._report_status()
-        except Exception:
-            # Hang up: whoever asks again gets a new worker, and that one settles the attempt.
-            self._ended.set()
-            raise
         else:
             await self._send_seal(attempt)
 
@@ -332,7 +327,7 @@ class AgentWorker:
             pass  # Another connection asked at the same moment, and settles it.
         except AttemptUnresolved as unresolved:
             logger.error('%s', unresolved)
-            self._unresolved = True
+            self._failed = True
 
     async def _report_start(self) -> None:
         await self._tell(self._stream.send, Started, started_at=datetime.now(UTC))
@@ -416,12 +411,13 @@ class AgentWorker:
         held = None if attempt is None else await asyncio.to_thread(attempt.record)
         phase = Phase.NEW if held is None else held.phase
         await self._tell(
-            self._stream.send, Status, worker=self._identity, phase=phase, process=_PROCESS_IN[phase], observed_at=datetime.now(UTC),
+            self._stream.send, Status, worker=self._identity, phase=phase, process=_PROCESS_IN[phase],
+            observed_at=datetime.now(UTC),
             spec_digest=None if held is None else held.spec_digest,
             manifest_digest=None if held is None else held.manifest_digest,
         )
         if attempt is not None and phase in _UNDER_WAY and self._supervisor is None and self._watch is None:
-            self._watch = asyncio.create_task(self._await_seal(attempt))
+            self._watch = asyncio.create_task(self._or_hang_up(self._await_seal(attempt)))
 
     async def _send_seal(self, attempt: StoredAttempt) -> SealedManifest:
         manifest = await asyncio.to_thread(attempt.manifest)

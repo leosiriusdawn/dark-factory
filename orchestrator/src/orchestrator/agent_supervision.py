@@ -105,9 +105,10 @@ class AttemptSupervisor:
             await asyncio.to_thread(self._attempt.advance, Phase.STARTING)
             outcome = await self._launch(replace(context, placement=self._placement), on_started)
             await self._stop_what_is_left()
+            secrets = {**secret_env_values(os.environ), AGENT_CREDENTIAL_VAR: credential}
+            outcome = _without_secrets(outcome, secrets)
             if isinstance(outcome, NotLaunched):
                 return await self._seal_unlaunched(outcome.reason)
-            secrets = {**secret_env_values(os.environ), AGENT_CREDENTIAL_VAR: credential}
             await asyncio.to_thread(
                 _seal_finished, self._attempt, self._workspace, outcome, ExitEvidence.DESCENDANTS_GONE,
                 policy=self._policy, secrets=secrets, boot_id=self._boot_id,
@@ -139,12 +140,12 @@ class AttemptSupervisor:
             await asyncio.wait({executing})
             stopping.cancel()
             await asyncio.wait({stopping})
-        if executing.cancelled():
-            reason = 'the launch was cancelled' if stopping.cancelled() else stopping.result()
-        elif (failure := executing.exception()) is not None:
-            reason = f'{type(failure).__name__}: {failure}'
-        else:
+        try:
             return Completed(result=executing.result())
+        except asyncio.CancelledError:
+            reason = 'the launch was cancelled' if stopping.cancelled() else stopping.result()
+        except Exception as failure:
+            reason = f'{type(failure).__name__}: {failure}'
         logger.warning('attempt %s ended without a result: %s', self._attempt.request.request_id, reason)
         return Interrupted(reason=reason) if launched else NotLaunched(reason=reason)
 
@@ -228,13 +229,13 @@ def _seal_finished(
     secrets: Mapping[str, str],
     boot_id: str,
 ) -> None:
-    """Take what *attempt* left and seal it with *outcome*, holding none of *secrets*. Its processes must be gone."""
+    """Seal *attempt* with *outcome* and what it left, whose copies hold none of *secrets*. Its processes must be gone."""
     proof = _proof(evidence, boot_id)
     pins = pins_of(workspace.spec)
     captured = capture_outputs(workspace, attempt.outputs_dir, policy=policy, secrets=secrets)
     attempt.seal(SealedManifest(
         request=attempt.request, input_digest=pins.input_digest, base_sha=pins.base_sha,
-        head_sha=captured.head_sha, outcome=_without_secrets(outcome, secrets), outputs=captured.entries,
+        head_sha=captured.head_sha, outcome=outcome, outputs=captured.entries,
         covered=captured.covered, omissions=captured.omissions, exit_proof=proof,
     ))
 
