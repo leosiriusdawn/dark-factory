@@ -193,8 +193,7 @@ class AgentHosts:
     hosts: Mapping[str, AgentHost]
     verify_hosts: frozenset[str] = frozenset()
 
-    def target(self, host_name: str, project_id: str) -> AgentHostTarget:
-        """*project_id*'s grant on *host_name*, enabled or not; raises AgentHostsError when there is none."""
+    def host(self, host_name: str) -> AgentHost:
         host = self.hosts.get(host_name)
         if host is None:
             if host_name in self.verify_hosts:
@@ -202,6 +201,11 @@ class AgentHosts:
             raise AgentHostsError(
                 f'{self.source}: no agent host {host_name!r} in the roster (hosts: {sorted(self.hosts)})'
             )
+        return host
+
+    def target(self, host_name: str, project_id: str) -> AgentHostTarget:
+        """*project_id*'s grant on *host_name*, enabled or not; raises AgentHostsError when there is none."""
+        host = self.host(host_name)
         grant = host.projects.get(project_id)
         if grant is None:
             raise AgentHostsError(
