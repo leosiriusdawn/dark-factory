@@ -898,7 +898,7 @@ class _Observing:
         if placed is None or placed.plain in self._unit.outputs:
             return
         if write.opened and self._moment.is_special(placed.asked):
-            self._apply(_Wanted(ObservationKind.DEVICE, placed.stored, placed.asked))
+            self._apply(placed.wanted(ObservationKind.DEVICE))
             return
         self._writes.add(UnitWrite(write.call, placed.stored))
         self._reasons.add(NotRecordedReason.WROTE_OUTSIDE)
