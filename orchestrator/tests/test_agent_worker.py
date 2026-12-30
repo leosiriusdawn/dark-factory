@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import dataclasses
+import os
 import socket
 import subprocess
 import sys
@@ -35,6 +36,7 @@ from orchestrator.agent_protocol import (
     Fault,
     FaultCode,
     Heartbeat,
+    Interrupted,
     NotLaunched,
     Phase,
     Prepare,
@@ -325,6 +327,30 @@ class TestTheConnectionItself:
                     await controller.until(Seal)
 
         assert 'attempt.json' in caplog.text
+
+    @pytest.mark.parametrize('seen', [frozenset(), frozenset({os.getpgrp(), 2**22 + 1})], ids=['blind', 'survivor'])
+    async def test_an_abandoned_attempt_is_not_sealed_without_proof_that_it_is_over(
+        self, worker: _Worker, monkeypatch: pytest.MonkeyPatch, seen: frozenset[int],
+    ) -> None:
+        """A scan that does not even see the worker itself has not shown that nothing is left."""
+        spec = worker.host.checkouts.spec()
+        async with worker.connection(spec) as controller:
+            await controller.prepare()
+            await controller.until(Ready)
+        attempt = WorkerStore(worker.root).find(RequestRef.of(spec))
+        assert attempt is not None
+        attempt.advance(Phase.STARTING)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(
+                'orchestrator.agent_supervision.scan_process_groups_under_path', lambda *_, **__: set(seen))
+            async with worker.connection(spec) as controller:
+                unsettled = await controller.ask()
+        async with worker.connection(spec) as controller:
+            settled = await controller.ask()
+
+        assert (unsettled.phase, settled.phase) == (Phase.STARTING, Phase.SEALED)
+        assert isinstance(attempt.manifest().outcome, Interrupted)
 
     @pytest.mark.timing(reason='the heartbeat interval and the lease are the behaviour under test')
     async def test_it_shows_that_it_lives_and_gives_up_a_peer_that_does_not(self, worker: _Worker) -> None:

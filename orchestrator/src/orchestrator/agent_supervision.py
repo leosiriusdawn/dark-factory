@@ -200,13 +200,28 @@ async def settle_abandoned(
 
 
 def _end_whatever_uses(attempt: StoredAttempt) -> None:
-    def groups() -> set[int]:
-        return scan_process_groups_under_path(attempt.workspace_dir, exclude_pgids={os.getpgrp()})
-
-    reap_process_groups(groups(), grace_secs=_STOP_GRACE_SECS)
-    if survivors := groups():
+    reap_process_groups(_groups_using(attempt), grace_secs=_STOP_GRACE_SECS)
+    if survivors := _groups_using(attempt):
         raise AttemptUnresolved(
             attempt.request.request_id, f'process groups {sorted(survivors)} still use {attempt.workspace_dir}')
+
+
+def _groups_using(attempt: StoredAttempt) -> set[int]:
+    """Every process group but this one that uses *attempt*'s workspace.
+
+    The scan answers "none" when it fails, so this process uses the workspace
+    while it looks: an answer that misses it is no answer.
+    """
+    own = os.getpgrp()
+    held = os.open(attempt.workspace_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+    try:
+        found = scan_process_groups_under_path(attempt.workspace_dir)
+    finally:
+        os.close(held)
+    if own not in found:
+        raise AttemptUnresolved(
+            attempt.request.request_id, f'cannot see which processes use {attempt.workspace_dir}')
+    return found - {own}
 
 
 def seal_unlaunched(attempt: StoredAttempt, reason: str, *, boot_id: str) -> None:
