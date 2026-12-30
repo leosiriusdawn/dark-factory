@@ -52,8 +52,9 @@ CENSUS_PROGRESS_SCRIPT = (
 DEFAULT_MAX_AGE_HOURS = 72
 """Freshness window handed to the progress probe, matching PRD task kappa's.
 
-It also absorbs a boot catch-up that starts before the nightly's own:
-OPERATIONS.md §"Legibility trickle health probe (04:30)"."""
+It keeps that probe quiet when a boot catch-up starts before the nightly's
+own; the liveness probe still fails then: OPERATIONS.md §"Legibility trickle
+health probe (04:30)"."""
 
 EXIT_HEALTHY = 0
 """Every probe ran and passed."""
@@ -484,7 +485,8 @@ def _decide_post(
     that ran and failed, already owned by the nightly's own escalation and
     the liveness gate, while a unit that never ran, stopped firing or keeps
     failing fails the progress probe instead (missing, stale, a failed
-    streak) and posts.
+    streak) and posts. The liveness-only failures nothing else owns are in
+    OPERATIONS.md §"Legibility trickle health probe (04:30)".
 
     A failing one posts unless the RECORD says the nightly already did: a
     fresh record whose ``barren_escalated`` is True. Freshness scopes that
