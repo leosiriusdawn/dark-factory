@@ -175,6 +175,7 @@ def test_a_third_party_import_fails_the_walk_at_b14(tmp_path: Path) -> None:
     assert 'seam_scan.py --help exits 1' in b14 and 'httpx' in b14, _output(proc)
 
 
+@pytest.mark.timeout(WALK_WALL_BACKSTOP_SECS)
 def test_only_runs_the_named_rows_in_walk_order_and_counts_them(tmp_path: Path) -> None:
     proc = _walk(WALK, tmp_path, rows=('B3', 'B1'))
 
@@ -183,6 +184,7 @@ def test_only_runs_the_named_rows_in_walk_order_and_counts_them(tmp_path: Path) 
     assert f'{SUMMARY_PREFIX}2/2 scenarios hold' in proc.stdout, _output(proc)
 
 
+@pytest.mark.timeout(WALK_WALL_BACKSTOP_SECS)
 def test_only_refuses_a_row_the_walk_does_not_have(tmp_path: Path) -> None:
     proc = _walk(WALK, tmp_path, rows=('B1', 'B99'))
 
