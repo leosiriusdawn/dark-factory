@@ -836,6 +836,19 @@ class TestPaths:
         assert observed.reasons == {R.WROTE_OUTSIDE}
         assert observed.writes == (observations.UnitWrite('unlink', str(canon.parent / 'flag')),)
 
+    @pytest.mark.defect('followup:15603:5290500775e2e0fe')
+    def test_a_write_open_of_a_fifo_through_a_dotdot_path_that_climbs_out_is_unresolved(self, scene: _Scene) -> None:
+        fifo = scene.host / 'pipe'
+        os.mkfifo(fifo)
+        started = max(scene.started_ns, os.stat(fifo).st_ctime_ns + 1)
+        opened = Write('openat', f'{scene.root}/../host/pipe', str(fifo), _TRACED_PID)
+
+        observed = _observe(scene, _trace(writes=(opened,)), started_ns=started)
+
+        assert observed.reasons == {R.UNRESOLVED_PATH}
+        assert observed.observations == ()
+        assert observed.writes == ()
+
     def test_a_path_through_a_symlink_that_leads_out_of_the_checkout_is_stored_as_given(self, scene: _Scene) -> None:
         (scene.root / 'link').symlink_to(scene.host)
         (scene.root / 'out').symlink_to(scene.host / 'tool')
