@@ -102,16 +102,35 @@ _PRINTS_ITS_CWD_AND_WHO_THEN_OVERFILLS_A_PIPE_ON_EACH_STREAM = (
 _A_CHARACTER_CUT_SHORT = "\N{EURO SIGN}".encode()[:-1]
 _A_CHARACTER_CUT_SHORT_ESCAPED = r"\xe2\x82"
 
-_PRINTS_ITS_PID_AND_A_CHARACTER_CUT_SHORT_THEN_WAITS_ON_ITS_OWN_BEFORE_MAKING_ITS_ARGUMENT = (
+_PRINTS_ITS_PID_AND_A_CHARACTER_CUT_SHORT_THEN_WAITS_ON_ITS_OWN_BETWEEN_MAKING_ITS_ARGUMENTS = (
     "import os, pathlib, sys, threading\n"
     "print(f'pid {os.getpid()}', flush=True)\n"
     "print(f'pid {os.getpid()} on stderr', file=sys.stderr, flush=True)\n"
     "for stream in (sys.stdout, sys.stderr):\n"
     f"    stream.buffer.write({_A_CHARACTER_CUT_SHORT!r})\n"
     "    stream.buffer.flush()\n"
-    f"threading.Event().wait({_WAITS_ON_ITS_OWN_FOR_S})\n"
     "pathlib.Path(sys.argv[1]).touch()\n"
+    f"threading.Event().wait({_WAITS_ON_ITS_OWN_FOR_S})\n"
+    "pathlib.Path(sys.argv[2]).touch()\n"
 )
+
+
+@dataclass(frozen=True)
+class _SkipsAheadOnceMade:
+    """LINUX_HOST, with a wall clock *skip* seconds ahead once *made* exists."""
+
+    made: Path
+    skip: float
+
+    def wall(self) -> float:
+        return LINUX_HOST.wall() + (self.skip if self.made.exists() else 0.0)
+
+    def child(self, pid: int) -> ChildSnapshot:
+        return LINUX_HOST.child(pid)
+
+    def sleep(self, seconds: float) -> None:
+        LINUX_HOST.sleep(seconds)
+
 
 _SLEEPS_FOR_AN_HOUR = "import time\ntime.sleep(3600)\n"
 _WALL_LIMIT_S = 1.0
@@ -857,21 +876,26 @@ def test_a_run_whose_child_outspends_its_budget_is_killed_and_reports_what_it_wr
     """The child prints its pid to each stream, ends each with a character cut
     short, as a child killed mid-write may leave it, and then waits on its own,
     which counts against its budget. Its start-up counts too, so the budget is a
-    short script's, and the child prints long before that budget is spent. Had
-    it waited out _WAITS_ON_ITS_OWN_FOR_S, it would then have made the file its
-    argument names, so that file's absence shows the child was killed, and its
-    pid naming no process that it was reaped."""
+    short script's, and the child prints long before that budget is spent. Once
+    it has printed, it makes a file, and the run's clock skips ahead past the
+    budget, so the test does not wait the budget out. Had the child waited out
+    _WAITS_ON_ITS_OWN_FOR_S, it would then have made a second file, so that
+    file's absence shows the child was killed, and its pid naming no process
+    that it was reaped."""
+    has_written = tmp_path / "has-written"
     outlived_its_wait = tmp_path / "outlived-its-wait"
+    clock_skips_the_wait = _SkipsAheadOnceMade(has_written, skip=2 * _SHORT_SCRIPT_BUDGET_S)
     args = [
         sys.executable,
         "-I",
         "-c",
-        _PRINTS_ITS_PID_AND_A_CHARACTER_CUT_SHORT_THEN_WAITS_ON_ITS_OWN_BEFORE_MAKING_ITS_ARGUMENT,
+        _PRINTS_ITS_PID_AND_A_CHARACTER_CUT_SHORT_THEN_WAITS_ON_ITS_OWN_BETWEEN_MAKING_ITS_ARGUMENTS,
+        str(has_written),
         str(outlived_its_wait),
     ]
 
     with pytest.raises(OwnTimeExceeded) as raised:
-        run_on_own_time(args, budget=_SHORT_SCRIPT_BUDGET_S)
+        run_on_own_time(args, budget=_SHORT_SCRIPT_BUDGET_S, host=clock_skips_the_wait)
 
     assert raised.value.budget == _SHORT_SCRIPT_BUDGET_S
     notes = "\n".join(raised.value.__notes__)
