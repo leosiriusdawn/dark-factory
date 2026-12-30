@@ -631,6 +631,12 @@ class TestRecordings:
         assert [run.cites.recording_id for run in recordings.runs_of(_UNIT)] == [2, 1]
         assert recordings.runs_of(f'{_PROGRAM}$no_such_test') == ()
 
+    def test_a_run_is_found_by_the_id_of_its_recording(self):
+        recordings = docs.load_recordings(_text(_recordings()))
+
+        assert [recordings.cited_run(recording_id) for recording_id in (1, 2, 3)] == list(recordings.runs)
+        assert recordings.cited_run(4) is None
+
     def test_runs_of_reads_the_index_made_once_and_never_walks_the_runs_again(self):
         loaded = docs.load_recordings(_text(_recordings()))
         walked = _WalkCounted(loaded.runs)
@@ -638,6 +644,7 @@ class TestRecordings:
         walks = walked.walks
 
         lookups = [recordings.runs_of(_UNIT) for _ in range(50)]
+        assert all(recordings.cited_run(2) == loaded.runs[1] for _ in range(50))
 
         assert walked.walks == walks
         assert all(found == loaded.runs_of(_UNIT) for found in lookups)

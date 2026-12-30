@@ -588,6 +588,12 @@ def _session_dir(session: Mapping[str, str]) -> Path:
     return Path(session[df_verify_units.SESSION_VARIABLE])
 
 
+def _decision(session: Mapping[str, str], unit: str) -> decide.Decided:
+    directory = _session_dir(session)
+    recordings = docs.load_session((directory / journal.SESSION_FILE).read_bytes()).recordings
+    return decide.read_decision(directory, unit, docs.load_recordings(Path(recordings).read_bytes()).cited_run)
+
+
 def _replayed(session: Mapping[str, str], unit: str) -> list[journal.Replayed]:
     return [record for record in _records(session) if isinstance(record, journal.Replayed) and record.test_unit == unit]
 
@@ -700,7 +706,7 @@ class TestADecisionAtRun:
         replayed = scene.call(replayable.arguments(), session)
 
         assert replayed.returncode == 0, replayed.stderr
-        assert decide.read_decision(_session_dir(session), replayable.unit).decision is docs.TestUnitDecision.REPLAY
+        assert _decision(session, replayable.unit).decision is docs.TestUnitDecision.REPLAY
         assert not _started(replayable)
         assert replayable.output.read_bytes() == b'recorded\n'
         assert len(_replayed(session, replayable.unit)) == 1
@@ -714,7 +720,7 @@ class TestADecisionAtRun:
 
         assert ran.returncode == 0, ran.stderr
         assert _started(replayable)
-        decided = decide.read_decision(_session_dir(session), replayable.unit)
+        decided = _decision(session, replayable.unit)
         assert decided.decision is docs.TestUnitDecision.WOULD_REPLAY
         [entered] = _entries(session, replayable.unit)
         assert entered.command_matched is True
@@ -730,7 +736,7 @@ class TestADecisionAtRun:
 
         assert ran.returncode == 0, ran.stderr
         assert _started(replayable)
-        decided = decide.read_decision(_session_dir(session), replayable.unit)
+        decided = _decision(session, replayable.unit)
         assert (decided.decision, decided.reason) == (docs.TestUnitDecision.RUN, docs.DecisionReason.FAULT)
 
     def test_a_decide_call_that_fails_journals_a_fault_and_the_unit_still_runs(
@@ -864,7 +870,7 @@ def test_an_infra_unit_in_a_retry_session_is_reported_run_for_retry(scene: Scene
 
     assert _entered(session, READS).untraced_reason is journal.UntracedReason.RETRY
     with pytest.raises(OSError):
-        decide.read_decision(_session_dir(session), READS)
+        _decision(session, READS)
     unit = _unit_report(session, READS)
     assert (unit.decision, unit.reason) == (docs.TestUnitDecision.RUN, docs.DecisionReason.RETRY), unit
     line = _unit_block(closed.stdout, READS)[0]

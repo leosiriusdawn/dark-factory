@@ -4,7 +4,7 @@ saved pass, with every observation asked through an injected ask."""
 from __future__ import annotations
 
 import json
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field, replace
 from datetime import timedelta
 from pathlib import Path
@@ -45,6 +45,7 @@ class Scene:
 
     directory: Path
     answers: dict[str, Asked | NotAskable] = field(default_factory=dict)
+    held: list[docs.CitedRun] = field(default_factory=list)
     clock_ns: int = 1_000
 
     def ask(self, kind: parts.ObservationKind, path: str) -> Asked | NotAskable:
@@ -103,15 +104,18 @@ class Scene:
         reason: docs.DecisionReason = R.HELD, unit_class: docs.TestUnitClass = docs.TestUnitClass.RUST,
         launch: parts.RecordedLaunch | None = None, unheld: docs.Unheld | None = None,
     ) -> docs.CitedRun | None:
-        """Writes *test_unit*'s decision; a held recording is made under *launch*, or else under the
-        launch of the run() helper, which is not the pass's LAUNCH."""
+        """Writes *test_unit*'s decision; a held recording is one of the session's recordings, made under
+        *launch*, or else under the launch of the run() helper, which is not the pass's LAUNCH."""
         held = None
         if decision is not D.RUN:
             recorded = replace(run(test_unit, unit_class=unit_class, observations=observations, cpu_seconds=0.75),
                                command=_command(test_unit))
             if launch is not None:
                 recorded = replace(recorded, launch=launch)
-            held = docs.CitedRun(docs.Citation(3, 7), recorded)
+            held = docs.CitedRun(docs.Citation(len(self.held) + 1, 7), recorded)
+            self.held.append(held)
+            recordings = docs.dump_recordings(docs.SessionRecordings(tuple(self.held), ()))
+            (self.directory / 'recordings').write_text(recordings)
         decide.write_decision(self.directory, decide.Decided(test_unit, unit_class, decision, reason, held, unheld))
         return held
 
@@ -127,7 +131,8 @@ def _recorded_answer(path: str) -> str:
 def scene(tmp_path: Path) -> Scene:
     directory = tmp_path / 'session'
     directory.mkdir()
-    (directory / journal.SESSION_FILE).write_text(docs.dump_session(session(classes=CLASSES)))
+    given = session(classes=CLASSES, recordings=str(directory / 'recordings'))
+    (directory / journal.SESSION_FILE).write_text(docs.dump_session(given))
     journal.append(directory, journal.FirstUse(host='ws-7', pid=1, sid=1, cwd='/w', at=NOW))
     (directory / journal.PASSES_DIR).mkdir()
     saved = SavedPass(docs.TestUnitClass.RUST, LAUNCH, (
@@ -337,10 +342,25 @@ def _mistype_decision(scene: Scene, test_unit: str) -> None:
     path.write_text(json.dumps({**json.loads(path.read_text()), 'held': 'not a recording'}))
 
 
-def test_an_entered_unit_whose_decision_cannot_be_typed_ran_undecided(scene: Scene) -> None:
+def _lose_the_recording(scene: Scene, _test_unit: str) -> None:
+    (scene.directory / 'recordings').write_text(docs.dump_recordings(docs.SessionRecordings((), ())))
+
+
+def _lose_the_recordings(scene: Scene, _test_unit: str) -> None:
+    (scene.directory / 'recordings').unlink()
+
+
+_UNREADABLE = pytest.mark.parametrize('damage', [_mistype_decision, _lose_the_recording, _lose_the_recordings],
+                                      ids=['mistyped', 'its-recording-gone', 'no-recordings-file'])
+
+
+@_UNREADABLE
+def test_an_entered_unit_whose_decision_cannot_be_typed_ran_undecided(
+    scene: Scene, damage: Callable[[Scene, str], None],
+) -> None:
     unit = rust_unit(TESTS[4])
     scene.decided(unit, D.WOULD_REPLAY)
-    _mistype_decision(scene, unit)
+    damage(scene, unit)
     scene.ran(unit, 'u-mistyped', command_matched=True)
 
     reported = _unit(scene.report(), unit)
@@ -348,10 +368,13 @@ def test_an_entered_unit_whose_decision_cannot_be_typed_ran_undecided(scene: Sce
     assert (reported.decision, reported.reason, reported.cites) == (D.RUN, R.UNDECIDED, None)
 
 
-def test_a_replayed_unit_whose_decision_cannot_be_typed_is_no_report(scene: Scene) -> None:
+@_UNREADABLE
+def test_a_replayed_unit_whose_decision_cannot_be_typed_is_no_report(
+    scene: Scene, damage: Callable[[Scene, str], None],
+) -> None:
     unit = rust_unit(TESTS[5])
     scene.decided(unit, D.REPLAY)
-    _mistype_decision(scene, unit)
+    damage(scene, unit)
     scene.replayed(unit)
 
     with pytest.raises(ValueError, match='replayed'):

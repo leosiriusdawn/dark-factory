@@ -111,7 +111,8 @@ class _Scene:
         return open_pass.open_pass(self.session_dir, self.programs, self.policy, seams)
 
     def decided(self, test: str) -> decide.Decided:
-        return decide.read_decision(self.session_dir, docs.rust_unit_id(_PROGRAM, test))
+        recordings = docs.load_recordings(self.recordings_path.read_bytes())
+        return decide.read_decision(self.session_dir, docs.rust_unit_id(_PROGRAM, test), recordings.cited_run)
 
 
 @pytest.fixture

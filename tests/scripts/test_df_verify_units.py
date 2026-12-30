@@ -234,9 +234,17 @@ def _with_collected(session_dir: Path, *units: collector.CollectedUnit, command_
         collector.dump_collected(session_dir, unit)
 
 
+def _hold(session_dir: Path, cited: docs.CitedRun) -> docs.CitedRun:
+    """*cited*, put among the session's recordings, where a decision that holds it finds it."""
+    path = Path(_load(session_dir).recordings)
+    others = [run for run in docs.load_recordings(path.read_bytes()).runs if run.cites != cited.cites]
+    decide.write_recordings(path, docs.SessionRecordings((*others, cited), ()))
+    return cited
+
+
 def _replayed(session_dir: Path, recording: docs.RecordedRun) -> None:
     """*recording*'s unit decided to replay from it, and replayed."""
-    cited = docs.CitedRun(docs.Citation(1, 1), recording)
+    cited = _hold(session_dir, docs.CitedRun(docs.Citation(1, 1), recording))
     decide.write_decision(session_dir, decide.Decided(
         recording.test_unit, recording.unit_class, docs.TestUnitDecision.REPLAY, docs.DecisionReason.HELD, cited,
     ))
@@ -278,7 +286,7 @@ class TestClose:
         _replayed(session_dir, _recording('scripts/replays.sh'))
         decide.write_decision(session_dir, decide.Decided(
             'scripts/reads.sh', docs.TestUnitClass.INFRA, docs.TestUnitDecision.WOULD_REPLAY, docs.DecisionReason.HELD,
-            docs.CitedRun(docs.Citation(2, 1), _recording('scripts/reads.sh')),
+            _hold(session_dir, docs.CitedRun(docs.Citation(2, 1), _recording('scripts/reads.sh'))),
         ))
         _with_collected(session_dir, RECORDED, command_matched=True)
 
@@ -407,7 +415,7 @@ class TestClose:
         journal.append(session_dir, journal.Opened(NOW, 'pass-1', (program_path,)))
         decide.write_decision(session_dir, decide.Decided(
             unit, docs.TestUnitClass.RUST, docs.TestUnitDecision.WOULD_REPLAY, docs.DecisionReason.HELD,
-            docs.CitedRun(admitted.citation, held),
+            _hold(session_dir, docs.CitedRun(admitted.citation, held)),
         ))
         differing = replace(_command(unit), start=replace(START, env={**START.env, 'DF_NEW': 'x'}))
         _with_collected(session_dir, RECORDED)
