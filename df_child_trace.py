@@ -817,6 +817,24 @@ def _strace_tokens(tracer: Tracer, *, also_trace: Sequence[str], cpu_report: boo
     return StraceTemplate(argv, env)
 
 
+def program_started(trace: Path) -> bool:
+    """Whether the program strace was given started: the first line of *trace* is an exec that succeeded.
+    One strace could not start leaves a failed exec or no line at all, and strace then exits 1, as a
+    program that ran and failed may, so the exit status does not tell them apart."""
+    try:
+        with open(trace, 'rb') as handle:
+            line = handle.readline().decode('utf-8', 'backslashreplace')
+    except FileNotFoundError:
+        return False
+    matched = _LINE.fullmatch(line.removesuffix('\n'))
+    if not line.endswith('\n') or matched is None or _name_of(matched.group(2)) not in _EXEC_CALLS:
+        return False
+    try:
+        return _call_text(matched.group(2)).succeeded
+    except _Unreadable:
+        return False
+
+
 def read_tracer_cpu(report: Path) -> float | None:
     """The user plus system seconds the shim reported for the tracer's processes, one line each;
     None when the report is absent, empty or not whole, as when a tracer was killed."""
