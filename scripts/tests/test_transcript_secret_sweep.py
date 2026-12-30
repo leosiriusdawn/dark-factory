@@ -2,8 +2,9 @@
 
 Driven through the public ``run``: the environment, the clock, the escalation
 poster and every root are passed explicitly, so no real HOME, unit dir or HTTP
-is touched; ``main`` is driven with explicit roots, an empty unit dir and an
-escalation URL nothing listens on. The values are fakes; the placeholder shape
+is touched; ``main`` is driven with explicit roots, a CLI proxy dir of the
+test's own (absent by default), an empty unit dir and an escalation URL nothing
+listens on. The values are fakes; the placeholder shape
 is the 2026-10-11 one.
 """
 
@@ -1070,6 +1071,7 @@ class TestMain:
             '--escalation-url', escalation_url,
             '--min-age-secs', '0',
             '--pytest-tmp-dir', str(tmp_path / 'no-pytest'),
+            '--cli-proxy-dir', str(tmp_path / 'no-cli-proxy'),
         ]
 
     def _record(self, capsys) -> dict:
@@ -1209,6 +1211,62 @@ class TestMain:
         assert POOL_A.encode() not in dumps.env_dump.read_bytes()
         assert POOL_A[:16] not in out + err
 
+    def _proxy_dir(self, tmp_path: Path, server_config: str) -> Path:
+        proxy_dir = tmp_path / 'cliproxyapi'
+        proxy_dir.mkdir()
+        (proxy_dir / 'client.env').write_text(
+            f'export ANTHROPIC_BASE_URL=http://127.0.0.1:8317\nexport ANTHROPIC_AUTH_TOKEN={PROXY_OWN}\n'
+        )
+        (proxy_dir / 'config.yaml').write_text(server_config)
+        return proxy_dir
+
+    def test_the_host_proxys_client_keys_are_swept(self, secretless_environ, monkeypatch, tmp_path, capsys):
+        monkeypatch.setenv('CLAUDE_OAUTH_TOKEN_A', POOL_A)
+        tree = Tree(tmp_path)
+        server_config = _proxy_config_text(PROXY_OWN, PROXY_LAPTOP)
+        proxy_dir = self._proxy_dir(tmp_path, server_config)
+        printed = _write(tree.claude_projects / '-home-x-proj' / 'sid-proxy.jsonl', [_line_with(server_config)])
+
+        with StubMcpServer(stateful=True, payload={'id': 'esc-1', 'status': 'pending'}) as server:
+            argv = self._argv(tree, tmp_path, escalation_url=f'{server.url}/mcp')
+            assert sweep.main([*argv, '--cli-proxy-dir', str(proxy_dir)]) == 0
+
+        out, err = capsys.readouterr()
+        (line,) = out.splitlines()
+        counts = {hit['path']: hit['counts'] for hit in json.loads(line)['redacted']}
+        assert counts[str(printed)] == {'CLI_PROXY_CLIENT_KEY': 1, 'CLI_PROXY_ACCESS_KEY_2': 1}
+        _no_value_in(printed.read_text())
+        _no_value_in(out + err + json.dumps(_served_tool_calls(server)))
+
+    def test_a_proxy_config_that_does_not_parse_is_a_shortfall_and_the_rest_is_swept(
+        self, secretless_environ, monkeypatch, tmp_path, capsys
+    ):
+        monkeypatch.setenv('CLAUDE_OAUTH_TOKEN_A', POOL_A)
+        tree = Tree(tmp_path)
+        proxy_dir = self._proxy_dir(tmp_path, f'access: {{api-keys: ["{PROXY_LAPTOP}"\n')
+
+        with StubMcpServer(stateful=True, payload={'id': 'esc-1', 'status': 'pending'}) as server:
+            argv = self._argv(tree, tmp_path, escalation_url=f'{server.url}/mcp')
+            assert sweep.main([*argv, '--cli-proxy-dir', str(proxy_dir)]) == 2
+
+        out, err = capsys.readouterr()
+        (line,) = out.splitlines()
+        (problem,) = json.loads(line)['unswept']
+        assert str(proxy_dir / 'config.yaml') in problem
+        calls = _served_tool_calls(server)
+        (shortfall,) = [arguments for _, arguments in calls if arguments['category'] == 'infra_issue']
+        assert problem in shortfall['detail']
+        assert POOL_A.encode() not in tree.pool_main.read_bytes()
+        _no_value_in(out + err + json.dumps(calls))
+
+    def test_a_host_without_a_proxy_dir_has_no_shortfall(self, secretless_environ, monkeypatch, tmp_path, capsys):
+        monkeypatch.setenv('CLAUDE_OAUTH_TOKEN_A', 'sk-ant-oat01-' + 'Un' * 17 + 'U')
+        tree = Tree(tmp_path)
+
+        assert sweep.main([*self._argv(tree, tmp_path), '--cli-proxy-dir', str(tmp_path / 'absent-proxy')]) == 0
+
+        assert self._record(capsys)['unswept'] == []
+
     def test_a_dry_run_exits_0_lists_matches_and_posts_and_changes_nothing(
         self, secretless_environ, monkeypatch, tmp_path, capsys
     ):
@@ -1259,6 +1317,7 @@ class TestHostConfigsDir:
             '--units-dir', str(empty_units),
             '--claude-projects-dir', str(claude_projects),
             '--pytest-tmp-dir', str(tmp_path / 'no-pytest'),
+            '--cli-proxy-dir', str(tmp_path / 'no-cli-proxy'),
             '--host-configs-dir', str(configs),
             '--min-age-secs', '0',
             '--no-escalation',
