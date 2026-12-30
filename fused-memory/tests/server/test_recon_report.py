@@ -16,7 +16,7 @@ Covers:
 
 import pytest
 
-from fused_memory.reconciliation.flag_identity import description_digest
+from fused_memory.recon_state.flag_identity import description_digest
 
 # ---------------------------------------------------------------------------
 # step-1: Config schema — RED until step-2 adds the fields

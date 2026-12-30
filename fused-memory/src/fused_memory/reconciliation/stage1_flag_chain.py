@@ -36,6 +36,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 from fused_memory.models.reconciliation import ReconciliationEvent
+from fused_memory.recon_state.flag_identity import compute_marker_signature
 from fused_memory.reconciliation.flag_dedup import (
     EntityStandingSuppressionResult,
     acknowledge_resolved_flags,
@@ -60,7 +61,6 @@ from fused_memory.reconciliation.flag_filters.task_text_accounting import (
     filter_accounted_cluster_growth_flags,
     filter_already_recorded_caveat_flags,
 )
-from fused_memory.reconciliation.flag_identity import compute_marker_signature
 from fused_memory.reconciliation.gate_owned_finding_phrasing import (
     extract_human_gated_task_ids,
     normalize_gate_owned_suggested_actions,

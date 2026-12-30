@@ -3,11 +3,11 @@
 Some tasks are left ``in-progress`` with a null claimant and a null heartbeat
 *deliberately*, because that state is the evidence something else is waiting
 on.  Stage 1's stranded-task heuristic cannot see intent: it reads the absence
-of a live-workflow signal, and ``prompts/stage1.py`` tells it that absence
-means "the genuinely stranded case that legitimately needs operator
-attention".  So it re-emits a moderate/actionable stranded finding for such a
-task on roughly every cycle, and downstream that finding becomes a request to
-destroy the very thing it is looking at.
+of a live-workflow signal, and ``reconciliation/prompts/stage1.py`` tells it
+that absence means "the genuinely stranded case that legitimately needs
+operator attention".  So it re-emits a moderate/actionable stranded finding for
+such a task on roughly every cycle, and downstream that finding becomes a
+request to destroy the very thing it is looking at.
 
 THE MEASURED DAMAGE.  Task 3105 is held ``in-progress`` as a preserved live
 validation specimen for a gate task's soak/flip checklist.  Its re-flag twice
@@ -27,11 +27,12 @@ for task 3105 already existed, and was later WIDENED to blanket by removing its
 ``flag_types`` key.  Recurrence continued anyway, for two independent reasons
 this module is shaped around:
 
-1. ``stages/memory_consolidator.py``'s remediation early-return sits ABOVE the
-   whole filter chain, so nothing wired beside ``filter_entity_standing_decisions``
-   runs on a remediation pass — and the recurrences that continued after the
-   widening were remediation runs.  This guard is therefore wired ABOVE that
-   early-return, and so are both of its disclosures.
+1. ``reconciliation/stages/memory_consolidator.py``'s remediation early-return
+   sits ABOVE the whole filter chain, so nothing wired beside
+   ``filter_entity_standing_decisions`` runs on a remediation pass — and the
+   recurrences that continued after the widening were remediation runs.  This
+   guard is therefore wired ABOVE that early-return, and so are both of its
+   disclosures.
 2. ``flag_type`` is free-form LLM output.  This ONE false positive has already
    worn at least three distinct namings — ``task_stranded_no_claimant``,
    ``task_stranded_no_claimant_heartbeat``, ``stranded_merge_phase_liveness``.
@@ -50,10 +51,10 @@ corroboration and the counters key on a corroborated COMPONENT, not on the
 raw string.  Decomposition is what lets the guard SEE a specimen inside a
 composite at all; a guard that looked the raw string up would stay blind to
 the specimen inside every composite that names it.  This guard,
-``flag_dedup._flag_candidate_task_ids`` and ``flag_dedup.filter_suppressed``
-(which drops a flag when any component is suppressed, task 9733) all
-decompose a flag's own task_id through the one shared parser,
-``flag_identity.parse_flag_subject``.
+``reconciliation/flag_filters/task_text_accounting.py::_flag_candidate_task_ids`` and
+``reconciliation/flag_dedup.py::filter_suppressed`` (which drops a flag when
+any component is suppressed, task 9733) all decompose a flag's own task_id
+through the one shared parser, ``flag_identity.parse_flag_subject``.
 
 Seeing a specimen is not licence to drop the finding.  A composite is dropped
 only when EVERY component corroborates: ``'3105,4223'`` claims something about
@@ -66,14 +67,14 @@ LEAF CONTRACT.  This module imports only from
 ``standing_decision_constants`` (for the one genuinely shared fact, the
 ``investigation_outcome`` mem0 kind), ``flag_identity`` (the shared
 task-id parser and ``FlagTypeFamily``), ``flag_shape`` (the leaf
-``contains_any_casefolded`` matcher), ``services.store_records`` (for the canonical raw-payload content
-extractor), ``shared.task_statuses`` (the closed status vocabulary),
-type-only ``models.reconciliation`` (the journal run shape) and,
-optionally, ``escalation.dedupe.file_or_fold_l1``.  It reaches
-nothing in ``stages/``, ``middleware/`` or ``prompts/``; the consolidator
-(passing the journal its persistence check reads) and the ``submit_task``
-layer call in.  It performs detection only — it drops flags, never writes tasks or
-memories.
+``contains_any_casefolded`` matcher), ``utils.mem0_content_keys`` (for the
+canonical raw-payload content extractor), ``shared.task_statuses`` (the
+closed status vocabulary), ``models.reconciliation`` (``StageId``, and
+type-only the journal run shape) and, optionally,
+``escalation.dedupe.file_or_fold_l1``.  It reaches nothing in ``services/``,
+``middleware/`` or ``reconciliation/``; the consolidator (passing the journal
+its persistence check reads) and the ``submit_task`` layer call in.  It
+performs detection only — it drops flags, never writes tasks or memories.
 
 WHAT "DISTINCTIVE" MEANS HERE, AND WHY IT IS CHECKED.  Both vocabularies are
 matched as casefolded SUBSTRINGS: the stranded flag_type vocabulary is a
@@ -102,26 +103,21 @@ from typing import TYPE_CHECKING, Any, Protocol, TypeGuard
 from shared.task_statuses import TaskStatus
 
 from fused_memory.models.reconciliation import StageId
-from fused_memory.recon_state.standing_decision_constants import (
-    MEM0_KIND_INVESTIGATION_OUTCOME,
-)
-from fused_memory.reconciliation.flag_identity import (
+from fused_memory.recon_state.flag_identity import (
     FamilyMatch,
     FlagTypeFamily,
     parse_flag_subject,
 )
-from fused_memory.reconciliation.flag_shape import contains_any_casefolded
-
-# The scroll-row text reader, IMPORTED rather than re-spelled: it reads the
-# canonical raw-payload key fallback through
-# ``utils/mem0_content_keys.py::mem0_payload_text``, and a second copy would be
-# one more place for the two to drift (INV-5).
-from fused_memory.services.store_records import metadata_row_text
+from fused_memory.recon_state.flag_shape import contains_any_casefolded
+from fused_memory.recon_state.standing_decision_constants import (
+    MEM0_KIND_INVESTIGATION_OUTCOME,
+)
+from fused_memory.utils.mem0_content_keys import metadata_row_text
 
 if TYPE_CHECKING:
     from fused_memory.models.reconciliation import ReconciliationRun, StageReport
 
-# Optional escalation dependency: the reconciliation package must import
+# Optional escalation dependency: the recon_state package must import
 # cleanly where the escalation package is not installed, and
 # both ``maybe_escalate_*`` disclosures no-op when the name is None.
 try:
@@ -453,7 +449,7 @@ def _flag_task_ids(flag: dict[str, Any]) -> tuple[str, ...]:
     """The usable component ids of *flag*'s OWN task_id, in order, deduped; ``()`` when none.
 
     Decomposed by
-    :func:`~fused_memory.reconciliation.flag_identity.parse_flag_subject` and
+    :func:`~fused_memory.recon_state.flag_identity.parse_flag_subject` and
     screened per component by :func:`_is_usable_task_id`.  Why decomposition is
     required at all is the module docstring's COMPOSITE TASK IDS paragraph.
 

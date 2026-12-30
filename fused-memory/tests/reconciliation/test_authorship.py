@@ -553,7 +553,7 @@ class TestFilterStyleOnlyAuthorshipFlags:
             {'flag_type': 'stale_metadata'},
         ]
 
-        with caplog.at_level(logging.INFO, logger='fused_memory.reconciliation.flag_identity'):
+        with caplog.at_level(logging.INFO, logger='fused_memory.recon_state.flag_identity'):
             await filter_style_only_authorship_flags(AsyncMock(), 'dark_factory', flags)
 
         drift = [

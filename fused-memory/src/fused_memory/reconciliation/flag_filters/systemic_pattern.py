@@ -7,7 +7,7 @@ import logging
 from collections.abc import Mapping
 from typing import Any
 
-from fused_memory.reconciliation.flag_identity import FlagTypeFamily
+from fused_memory.recon_state.flag_identity import FlagTypeFamily
 from fused_memory.reconciliation.tracked_task_terms import (
     NON_CANCELLED_TASK_STATUSES,
     CoverageMatch,

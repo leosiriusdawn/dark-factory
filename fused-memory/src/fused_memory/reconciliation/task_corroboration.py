@@ -18,7 +18,7 @@ from typing import Any
 
 from shared.mcp_envelope import error_envelope
 
-from fused_memory.reconciliation.flag_identity import normalize_description
+from fused_memory.recon_state.flag_identity import normalize_description
 
 logger = logging.getLogger(__name__)
 

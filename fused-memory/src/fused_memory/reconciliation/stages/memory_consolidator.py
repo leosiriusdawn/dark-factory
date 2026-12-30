@@ -15,6 +15,14 @@ from fused_memory.models.reconciliation import (
     StageReport,
     Watermark,
 )
+from fused_memory.recon_state.preservation_specimen_guard import (
+    CANDIDATE_TASK_IDS_STAT,
+    UNRESOLVED_TASK_IDS_STAT,
+    PreservationSuppressionResult,
+    filter_preservation_specimen_flags,
+    maybe_escalate_preservation_suppression_storm,
+    maybe_escalate_unresolved_corroboration,
+)
 from fused_memory.recon_state.recon_pool_map import (
     STAGE1_CYCLE_SUMMARY_RECON_POOL as _STAGE1_CYCLE_SUMMARY_RECON_POOL,
 )
@@ -60,14 +68,6 @@ from fused_memory.reconciliation.orphaned_recon_escalation_sweep import (
     sweep_orphaned_recon_escalations,
 )
 from fused_memory.reconciliation.overreach_flags import render_overreach_flags_section
-from fused_memory.reconciliation.preservation_specimen_guard import (
-    CANDIDATE_TASK_IDS_STAT,
-    UNRESOLVED_TASK_IDS_STAT,
-    PreservationSuppressionResult,
-    filter_preservation_specimen_flags,
-    maybe_escalate_preservation_suppression_storm,
-    maybe_escalate_unresolved_corroboration,
-)
 from fused_memory.reconciliation.prompts import PROJECT_ID_GUIDELINE
 from fused_memory.reconciliation.prompts.stage1 import STAGE1_SYSTEM_PROMPT
 from fused_memory.reconciliation.run_context import PayloadResult, RunContext, Stage1Inputs

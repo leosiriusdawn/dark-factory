@@ -6,7 +6,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-from fused_memory.reconciliation.flag_identity import FamilyMatch
+from fused_memory.recon_state.flag_identity import FamilyMatch
 
 
 # ---------------------------------------------------------------------------
@@ -640,7 +640,7 @@ class TestSystemicPatternFamily:
         taskmaster = self._covering_taskmaster()
         flag = self._flag(flag_type='systemic_pattern_recurrence')
 
-        with caplog.at_level(logging.INFO, logger='fused_memory.reconciliation.flag_identity'):
+        with caplog.at_level(logging.INFO, logger='fused_memory.recon_state.flag_identity'):
             result = await filter_already_tracked_systemic_patterns(
                 taskmaster, {'dark_factory': '/df'}, [flag],
             )

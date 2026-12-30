@@ -356,7 +356,7 @@ class TestPreservedSpecimenRefused:
     async def test_mem0_citation_is_named_and_read_is_scoped(self, agent_id):
         # Either recon-stage spelling is a recon caller (PRD S14 I5).
         from fused_memory.models.scope import resolve_project_id
-        from fused_memory.reconciliation.preservation_specimen_guard import (
+        from fused_memory.recon_state.preservation_specimen_guard import (
             preservation_mem0_filters,
         )
 

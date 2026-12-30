@@ -1,7 +1,7 @@
 """Every function recon uses to decide whether two findings are the same flag.
 
 A LEAF: it imports the stdlib, ``fused_memory.utils.validation`` and
-``fused_memory.reconciliation.flag_shape`` only, so flag dedup, the recon
+``fused_memory.recon_state.flag_shape`` only, so flag dedup, the recon
 report server, scope freshness and the sweep guards all import it downward.
 
 Persisted formats
@@ -42,7 +42,7 @@ from enum import StrEnum
 from functools import cached_property
 from typing import Any, Final
 
-from fused_memory.reconciliation.flag_shape import collect_str_values
+from fused_memory.recon_state.flag_shape import collect_str_values
 from fused_memory.utils.validation import validate_project_id
 
 logger = logging.getLogger(__name__)
@@ -278,7 +278,7 @@ def compute_flag_signature(flag: dict[str, Any]) -> tuple[str, str] | None:
     ``('3839,598', ft)`` while the citation-less ``compute_flag_signature({
     'task_id': 598, 'flag_type': ft})`` returns ``('598', ft)`` — two
     different rows for one logical flag.  This is why
-    ``flag_dedup.py::dedup_flags`` no longer persists ``cited_tasks`` in the
+    ``reconciliation/flag_dedup.py::dedup_flags`` no longer persists ``cited_tasks`` in the
     marker payload; see that module docstring's invariant for the general rule
     this instance falls out of.
 
@@ -400,7 +400,7 @@ def canonical_flag_type_family(flag_type: str) -> str:
 
     Collapses four normalization axes onto one deterministic key so a
     reworded/reordered flag_type for the SAME underlying finding is
-    recognized as a match by ``flag_dedup.py::filter_suppressed`` and
+    recognized as a match by ``reconciliation/flag_dedup.py::filter_suppressed`` and
     ``write_suppression_record``'s pre-write coverage check: case
     (``'Missing_Deliverable'``), separator (``'-'``/``'_'``/``' '``),
     whitespace, and word-order (``'deliverable_missing'`` ==
