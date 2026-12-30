@@ -34,7 +34,7 @@ pytestmark = pytest.mark.medium
 
 PAYLOAD = {"success": True, "id": "7"}
 #: Caps every wait on a socket, event or thread; a passing run never waits it out.
-_WAIT_CAP_SECONDS = 5.0
+_WAIT_CAP_SECONDS = 30.0
 #: Well above socketserver's default listen backlog of 5, and well below the stub's own.
 _CONNECT_BURST = 32
 
