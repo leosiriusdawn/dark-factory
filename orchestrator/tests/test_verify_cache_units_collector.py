@@ -252,7 +252,7 @@ def _seams(scene: _Scene, ticking: _Clock | None = None, **changes: Any) -> coll
 
 def _ended_unit(scene: _Scene, unit_dir: str = 'u-000001', **spec: Any) -> journal.Entered:
     entered, _ = write_unit(
-        scene.session_dir, UnitSpec(unit_dir=unit_dir, trace=_read_data(scene), **spec),
+        scene.session_dir, UnitSpec(**{'unit_dir': unit_dir, 'trace': _read_data(scene), **spec}),
         started_ns=scene.started_ns, cwd=scene.root, unit_temp=scene.unit_temp.with_name(f'{journal.UNIT_TEMP_PREFIX}{unit_dir}'),
     )
     return entered
@@ -392,6 +392,52 @@ class TestSweep:
 
         assert swept == collector.Swept(collected=2, pending=0)
         assert _collected_dirs(scene) == ['u-000001', 'u-000002']
+
+    @pytest.mark.parametrize(('sweeps', 'listings'), [((2,), 1), ((1, 1), 2)], ids=['one-sweep', 'two-sweeps'])
+    def test_a_directory_two_units_listed_is_listed_once_a_sweep(
+        self, scene: _Scene, sweeps: tuple[int, ...], listings: int,
+    ) -> None:
+        listed: list[str] = []
+
+        def list_entries(path: str) -> list[tuple[str, str]]:
+            listed.append(path)
+            return observations.REAL_READS.list_entries(path)
+
+        def make_asker(object_format: str) -> observations.Asker:
+            reads = replace(observations.REAL_READS, list_entries=list_entries)
+            return observations.Asker(object_format=object_format, reads=reads)
+
+        sweeping = collector.Collector(scene.session_dir, _seams(scene, make_asker=make_asker))
+        unit_dirs = iter(('u-000001', 'u-000002'))
+
+        for ending in sweeps:
+            for _ in range(ending):
+                _ended_unit(scene, next(unit_dirs), trace=ended_trace(f'getdents64(3<{scene.root}>, [], 32768) = 0'))
+            assert sweeping.sweep() == collector.Swept(collected=ending, pending=0)
+
+        assert listed == [str(scene.root)] * listings
+        first, second = collector.load_collected(scene.session_dir)
+        assert [(item.kind, item.path) for item in first.observations] == [(parts.ObservationKind.DIRECTORY, '.')]
+        assert first.observations == second.observations
+
+    def test_a_unit_whose_tracer_lets_go_during_a_sweep_is_left_to_the_next_one(self, scene: _Scene) -> None:
+        _ended_unit(scene, 'u-000001', policy_key='policy-1')
+        later = _ended_unit(scene, 'u-000002', policy_key='policy-2')
+
+        with ExitStack() as tracer:
+            tracer.enter_context(held(journal.unit_directory(scene.session_dir, later.unit_dir) / journal.TRACE_LOCK))
+
+            def checkout_of(session_dir: Path, policy_key: str) -> observations.Checkout:
+                tracer.close()
+                return scene.checkout
+
+            sweeping = collector.Collector(scene.session_dir, _seams(scene, checkout_of=checkout_of))
+            first = sweeping.sweep()
+            after_first = _collected_dirs(scene)
+            second = sweeping.sweep()
+
+        assert (first, after_first) == (collector.Swept(collected=1, pending=1), ['u-000001'])
+        assert second == collector.Swept(collected=1, pending=0)
 
     def test_an_entered_unit_with_no_end_is_left_as_it_is(self, scene: _Scene) -> None:
         write_unit(scene.session_dir, UnitSpec(), started_ns=scene.started_ns, cwd=scene.root,
