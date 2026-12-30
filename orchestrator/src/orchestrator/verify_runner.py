@@ -5251,7 +5251,7 @@ class HostAllocator:
     marks a BUSY one *draining*: never acquirable, its lease runs to its
     verdict, and any release path drops it, including a failed cancel that
     would otherwise PARK it.  :meth:`undrain` makes it active again under the
-    same lease.  A drop calls ``on_dropped(name, parked_at_retire)``.
+    same lease.  A drop calls ``on_dropped(runner, parked_at_retire)``.
 
     PARKED is distinct from the shared quarantine set.  The inline probe in
     :meth:`cancel_and_release` frees the slot once ``probe_clean()`` reports
