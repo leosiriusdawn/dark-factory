@@ -28,6 +28,7 @@ from __future__ import annotations
 import enum
 import functools
 import json
+import sys
 import threading
 import uuid
 from collections.abc import Callable, Mapping, Sequence
@@ -448,6 +449,14 @@ class _Handler(BaseHTTPRequestHandler):
 
 
 class _StubHttpServer(ThreadingHTTPServer):
-    """Queues a burst of connects that a slow accept loop has not reached."""
+    """Queues a burst of connects that a slow accept loop has not reached.
+
+    Silent about a client that hung up; any other handler fault is still reported.
+    """
 
     request_queue_size = 128
+
+    def handle_error(self, request: Any, client_address: Any) -> None:
+        if isinstance(sys.exception(), (BrokenPipeError, ConnectionResetError)):
+            return
+        super().handle_error(request, client_address)
