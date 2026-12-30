@@ -12,10 +12,11 @@ evaluation inputs of ``StoreInputs``, the gates at the shipped ``GATE_POLICY``,
 and the operator and audit commands through their public ``main``. The
 report rows alone replace ``StoreInputs`` with :class:`CohortInputs`.
 
-Substituted: Mem0 at the backend seam, the judge's provider client, the
-candidate and reader transports, the clock, and the renderer's process start:
-:class:`WarmRenderer` serves the deployed renderer's own ``main`` from one
-process, because a survey renders about a hundred documents.
+Substituted: the clock, Mem0 at the backend seam, and the doubles of
+``tests/_triage_rollout_transports.py``: the judge's provider client, the
+candidate and reader transports, and the renderer's process start. The
+renderer itself is the deployed one, served warm because a survey renders
+about a hundred documents.
 
 Injected, through :class:`InjectedInputs` only: the measurements of
 :class:`Measurements` and, in BASELINE, whether the readers are live. Nothing in
@@ -33,14 +34,10 @@ import io
 import json
 import math
 import random
-import subprocess
-import sys
-import tempfile
 import types
-from collections.abc import AsyncIterator, Callable, Iterator, Mapping, Sequence
+from collections.abc import AsyncIterator, Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
-from enum import StrEnum
 from pathlib import Path
 from typing import Any
 from unittest.mock import patch
@@ -48,9 +45,7 @@ from unittest.mock import patch
 import pytest
 import yaml
 from _fm_helpers import load_script_module
-from _fm_polling import poll_until
-from _sdk_client_stubs import sdk_client_double
-from _triage_audit_fixtures import LinkHealBuilder, SweptLink, fill, question_of
+from _triage_audit_fixtures import LinkHealBuilder, SweptLink
 from _triage_gate_fixtures import CohortSpec, build_ops, with_live_evidence
 from _triage_observer_fixtures import (
     PROJECT,
@@ -60,15 +55,20 @@ from _triage_observer_fixtures import (
     sequential_id,
     store_at,
 )
-from _triage_writer_fixtures import EXTENSION, IN_BAND_SCORE, SEPARATE, CheckTransport, HookedMem0
-from df_pytest_child_env import workspace_child_env
+from _triage_rollout_transports import (
+    Candidate,
+    MarkedCandidate,
+    MarkedReader,
+    ScriptedJudge,
+    WarmRenderer,
+    useful_marker,
+)
+from _triage_writer_fixtures import IN_BAND_SCORE, HookedMem0
 from pydantic_core import to_jsonable_python
 from shared.project_layout import escalation_queue_dir
 
-from fused_memory.llm.openai_responses import ResponsesReply, TokenUsage
 from fused_memory.maintenance.link_heal import Verdict
 from fused_memory.maintenance.link_heal_ledger import LEDGER_FILENAME
-from fused_memory.maintenance.triage_audit_render import RendererCommand
 from fused_memory.maintenance.triage_audit_setup import GroupedSiblings, expected_adjudicator
 from fused_memory.maintenance.triage_cohort import (
     Arm,
@@ -78,16 +78,15 @@ from fused_memory.maintenance.triage_cohort import (
     OperationalHealth,
     RolloutInputs,
 )
-from fused_memory.maintenance.triage_readers import ReaderId, ReaderReply, ReaderRoute
+from fused_memory.maintenance.triage_readers import ReaderId, ReaderRoute
 from fused_memory.server.add_memory_replay import AddMemoryReplay, write_key
 from fused_memory.server.related_notes import RelatedNotes
 from fused_memory.server.tools import create_mcp_server
-from fused_memory.server.triage_candidate import CANDIDATE_POLICY_DIGEST, Check
+from fused_memory.server.triage_candidate import CANDIDATE_POLICY_DIGEST
 from fused_memory.server.triage_controller import TriageController
 from fused_memory.server.triage_evaluation import InputsSource, StoreInputs, arm_of
 from fused_memory.server.triage_freeze import current_freeze, epoch_scope
 from fused_memory.server.triage_writer import build_triage_writer
-from fused_memory.server.write_triage_judge import CANDIDATE_ID_KEY, VERDICT_KEY
 from fused_memory.services.triage_control_store import TriageControlStore
 from fused_memory.services.triage_controls import Pulse
 from fused_memory.services.triage_evidence import (
@@ -245,97 +244,6 @@ class CohortInputs:
 
 
 # ---------------------------------------------------------------------------
-# The transports: each answers from a marker in the note text.
-# ---------------------------------------------------------------------------
-
-
-class Candidate(StrEnum):
-    """What the candidate answers on an amendment, by the marker its text carries."""
-
-    KEEP = 'keep'
-    VETO = 'veto'
-    PREVIEW = 'veto-preview'
-
-    @property
-    def marker(self) -> str:
-        return f'[candidate:{self.value}]'
-
-
-_CANDIDATE_BODIES: Mapping[Candidate, Mapping[Check, Mapping[str, Any]]] = {
-    Candidate.KEEP: {**SEPARATE, Check.SHARED_CLAIM: {'shared': 'the key', 'relation': 'same', 'separation': 5}},
-    Candidate.VETO: SEPARATE,
-    Candidate.PREVIEW: EXTENSION,
-}
-
-
-class MarkedCandidate:
-    """The candidate transport: each check answers for the :class:`Candidate` marker in the pair it is asked about."""
-
-    def __init__(self) -> None:
-        self._answers = {candidate: CheckTransport(bodies) for candidate, bodies in _CANDIDATE_BODIES.items()}
-
-    @property
-    def calls(self) -> int:
-        return sum(len(transport.calls) for transport in self._answers.values())
-
-    async def __call__(self, *, user_content: str, **request: Any) -> ResponsesReply:
-        (candidate,) = [candidate for candidate in Candidate if candidate.marker in user_content]
-        return await self._answers[candidate](user_content=user_content, **request)
-
-
-def _useful_marker(reader: ReaderId) -> str:
-    return f'[useful-to:{reader.value}]'
-
-
-#: Each frozen question's reply, in the placeholder form ``_triage_audit_fixtures.fill`` completes.
-_READER_REPLIES: Mapping[str, str] = {
-    'membership': '{"verdicts": [{"id": "{{ITEM_ID}}", "verdict": "RELATED", "reason": "synthetic"}]}',
-    'harm': '{"id": "{{ITEM_ID}}", "home": "YES", "conflict": "NO", "loss": "NO", "reason": "synthetic"}',
-    'rendered': (
-        '{"id": "{{ITEM_ID}}", "missing_detail": "NO", "previews": "{{PREVIEWS:USEFUL}}", "reason": "synthetic"}'
-    ),
-}
-
-
-class MarkedReader:
-    """One blind reader's transport: a separated link was wrong unless the note is marked useful to this reader."""
-
-    def __init__(self, reader: ReaderId) -> None:
-        self._useful = _useful_marker(reader)
-
-    async def __call__(
-        self, *, model: str, system: str, user: str, max_output_tokens: int, timeout: float,
-    ) -> ReaderReply:
-        text = fill(_READER_REPLIES[question_of(system)], user)
-        if self._useful in user:
-            text = text.replace(f'"{Verdict.RELATED}"', f'"{Verdict.SAME}"')
-        return ReaderReply(text, model, TokenUsage(input_tokens=10, output_tokens=5, reasoning_tokens=1), False)
-
-
-@dataclass
-class ScriptedJudge:
-    """The judge's provider client: every call answers *verdict* naming *candidate_id*."""
-
-    verdict: str = 'amends'
-    candidate_id: str | None = None
-
-    async def create(self, **_request: Any) -> Any:
-        return types.SimpleNamespace(
-            output_text=json.dumps({VERDICT_KEY: self.verdict, CANDIDATE_ID_KEY: self.candidate_id}),
-            usage=types.SimpleNamespace(
-                input_tokens=500, output_tokens=40,
-                output_tokens_details=types.SimpleNamespace(reasoning_tokens=1),
-            ),
-            status='completed', incomplete_details=None,
-        )
-
-    def client(self) -> Any:
-        client = sdk_client_double()
-        client.responses.create = self.create
-        return client
-
-
-# ---------------------------------------------------------------------------
 # A cohort's writes.
 # ---------------------------------------------------------------------------
 
@@ -375,94 +283,6 @@ def separated_writes(spec: CohortSpec) -> list[PlannedWrite]:
         PlannedWrite(True, candidate, verdict, frozenset(reader for reader in ReaderId if n >= avoided[reader]))
         for n, (candidate, verdict) in enumerate(changes)
     ]
-
-
-# ---------------------------------------------------------------------------
-# The renderer, warm.
-# ---------------------------------------------------------------------------
-
-_RENDERER_SERVER = """
-import io, pathlib, socketserver, sys, time
-from orchestrator.agents import recorded_recall
-
-HOME = pathlib.Path(sys.argv[1])
-
-class Render(socketserver.StreamRequestHandler):
-    def handle(self):
-        document = self.rfile.read().decode()
-        if (HOME / 'hold').exists():
-            (HOME / 'entered').touch()
-        while (HOME / 'hold').exists():
-            time.sleep(0.01)
-        out = io.StringIO()
-        code = recorded_recall.main([], stdin=io.StringIO(document), stdout=out, stderr=sys.stderr)
-        self.wfile.write(bytes([code]) + out.getvalue().encode())
-
-class Server(socketserver.ThreadingUnixStreamServer):
-    daemon_threads = True
-    request_queue_size = 64
-
-with Server(str(HOME / 'socket'), Render) as server:
-    print('ready', flush=True)
-    server.serve_forever()
-"""
-
-_RENDERER_CLIENT = """
-import socket, sys
-connection = socket.socket(socket.AF_UNIX)
-connection.connect(sys.argv[1])
-connection.sendall(sys.stdin.buffer.read())
-connection.shutdown(socket.SHUT_WR)
-answer = connection.makefile('rb').read()
-sys.stdout.buffer.write(answer[1:])
-sys.exit(answer[0] if answer else 70)
-"""
-
-
-class WarmRenderer:
-    """``orchestrator.agents.recorded_recall``'s ``main``, served from one process that imported it once.
-
-    *command* is what a survey runs in place of the deployed command: a client
-    that passes the document through and exits with the renderer's own code.
-    """
-
-    def __init__(self, home: Path) -> None:
-        self._home = home
-        self.command = RendererCommand(
-            argv=(sys.executable, '-S', '-c', _RENDERER_CLIENT, str(home / 'socket')), timeout=120.0,
-        )
-
-    @contextlib.contextmanager
-    def held(self) -> Iterator[None]:
-        """Every render asked for in the block waits until it ends; :meth:`entered` says one is waiting."""
-        hold = self._home / 'hold'
-        (self._home / 'entered').unlink(missing_ok=True)
-        hold.touch()
-        try:
-            yield
-        finally:
-            hold.unlink()
-
-    async def entered(self) -> None:
-        """Wait until a render is held."""
-        await poll_until((self._home / 'entered').exists, timeout=None)
-
-
-@pytest.fixture(name='renderer', scope='module')
-def renderer_fixture() -> Iterator[WarmRenderer]:
-    """One warm renderer process for the module's tests."""
-    with tempfile.TemporaryDirectory(prefix='fm-render-') as directory:
-        home = Path(directory)
-        with subprocess.Popen(
-            [sys.executable, '-c', _RENDERER_SERVER, str(home)], env=workspace_child_env(),
-            stdout=subprocess.PIPE, text=True,
-        ) as server:
-            try:
-                assert server.stdout is not None
-                assert server.stdout.readline() == 'ready\n', 'the renderer server did not start'
-                yield WarmRenderer(home)
-            finally:
-                server.terminate()
 
 
 # ---------------------------------------------------------------------------
@@ -518,16 +338,16 @@ class World:
 
     def __init__(
         self, root: Path, build_memory_service: Callable[..., Any], *, measurements: Measurements = HEALTHY,
-        config: ConfigSections | None = None, renderer: WarmRenderer | None = None,
+        config: ConfigSections | None = None, renderer: WarmRenderer | None = None, observed: bool = True,
     ) -> None:
         self.root = root
         self.data_dir = root / 'data'
         self.data_dir.mkdir(parents=True)
         self._build = build_memory_service
         self._renderer = renderer
+        self._observed = observed
         self._config_path = root / 'config.yaml'
-        self._config_path.write_text(yaml.safe_dump(_config_document(root, config or {})))
-        self.config = rollout_command.load_config(str(self._config_path))
+        self._configure(config or {})
         self.armed_at = datetime.now(UTC).replace(hour=0, minute=0, second=0, microsecond=0)
         self.clock = SettableClock(self.armed_at)
         self.mem0 = HookedMem0()
@@ -540,6 +360,12 @@ class World:
         #: Every link an amendment made, with the verdict its sweep will give it.
         self.links: list[SweptLink] = []
         self._swept = 0
+        self._abandoned: list[contextlib.AsyncExitStack[bool | None]] = []
+
+    def _configure(self, sections: ConfigSections) -> None:
+        """Write the config file with *sections* over the defaults, and load it as the service does."""
+        self._config_path.write_text(yaml.safe_dump(_config_document(self.root, sections)))
+        self.config = rollout_command.load_config(str(self._config_path))
 
     def at(self, *, days: float) -> None:
         """Move the clock to *days* after the epoch was armed."""
@@ -610,10 +436,11 @@ class World:
         assert controller is not None
         self.controller = controller
         stack.push_async_callback(controller.aclose)
+        self.writer = build_triage_writer(controller, service)
         self._server = create_mcp_server(
             service, write_journal=journal,
             add_memory_replay=AddMemoryReplay(journal, window=REPLAY_WINDOW, deadline_seconds=math.inf),
-            triage_observer=controller.observer, triage_writer=build_triage_writer(controller, service),
+            triage_observer=controller.observer if self._observed else None, triage_writer=self.writer,
             related_notes=RelatedNotes(journal.related_note_index_store(), service),
         )
 
@@ -622,9 +449,20 @@ class World:
         self._measurements = self.inputs.measurements
         await self._stack.aclose()
 
-    async def restart(self) -> None:
+    async def restart(self, *, config: ConfigSections | None = None) -> None:
+        """Close and reopen the service, under *config*'s sections when it names any."""
         await self.close()
+        if config is not None:
+            self._configure(config)
         await self.open()
+
+    def abandon(self) -> None:
+        """Lose the service without closing it, as a crash does; :meth:`reap` closes what it held at teardown."""
+        self._abandoned.append(self._stack)
+
+    async def reap(self) -> None:
+        while self._abandoned:
+            await self._abandoned.pop().aclose()
 
     # -- writes, reads and sweeps -------------------------------------------------
 
@@ -691,7 +529,7 @@ class World:
         return ack
 
     def _amendment_text(self, candidate: Candidate, useful_to: frozenset[ReaderId]) -> str:
-        markers = ' '.join((candidate.marker, *(_useful_marker(reader) for reader in sorted(useful_to))))
+        markers = ' '.join((candidate.marker, *(useful_marker(reader) for reader in sorted(useful_to))))
         text = f'Note {self._notes} on the {NOTE_TEXT_MARK} key: jobs in flight need a grace period. {markers}'
         return f'{text} {_LATE_CAVEAT}' if candidate is Candidate.PREVIEW else text
 
@@ -836,9 +674,15 @@ class World:
 async def rollout_world(
     tmp_path: Path, build_memory_service: Callable[..., Any], *, phase: Phase = Phase.BASELINE,
     measurements: Measurements = HEALTHY, config: ConfigSections | None = None, renderer: WarmRenderer | None = None,
+    observed: bool = True,
 ) -> AsyncIterator[World]:
-    """A :class:`World` with an epoch armed into *phase* and its service open; closed on exit."""
-    world = World(tmp_path, build_memory_service, measurements=measurements, config=config, renderer=renderer)
+    """A :class:`World` with an epoch armed into *phase* and its service open; closed on exit.
+
+    Its MCP server offers no write to the observer unless *observed*.
+    """
+    world = World(
+        tmp_path, build_memory_service, measurements=measurements, config=config, renderer=renderer, observed=observed,
+    )
     with patch('openai.AsyncOpenAI', return_value=world.judge.client()):
         await world.arm(phase)
         await world.open()
@@ -846,3 +690,4 @@ async def rollout_world(
             yield world
         finally:
             await world.close()
+            await world.reap()

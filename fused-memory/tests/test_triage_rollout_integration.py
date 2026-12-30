@@ -26,23 +26,22 @@ from _triage_gate_fixtures import (
     CohortSpec,
 )
 from _triage_observer_fixtures import throttled
+from _triage_rollout_transports import Candidate, WarmRenderer
+from _triage_rollout_transports import renderer_fixture as renderer_fixture
 from _triage_writer_fixtures import once
 from triage_rollout_harness import (
     HEALTHY,
     NOTE_TEXT_MARK,
     Boundary,
-    Candidate,
     CohortInputs,
     Measurements,
     Polarity,
-    WarmRenderer,
     World,
     kept_writes,
     rollout_world,
     separated_writes,
 )
 from triage_rollout_harness import evidences_fixture as evidences_fixture
-from triage_rollout_harness import renderer_fixture as renderer_fixture
 
 from fused_memory.maintenance.link_heal import KIND_KEY, Verdict
 from fused_memory.maintenance.triage_audit import OpFlag
@@ -693,7 +692,8 @@ async def test_writes_no_observer_saw_become_gaps_and_stop_the_baseline(
         for _ in range(3):
             await world.standalone()
         await world.evaluate()
-        assert (await world.status())['gaps'] == {'missing_offer': 3}
+        gaps = (await world.status())['gaps']
+        assert {reason: count for reason, count in gaps.items() if count} == {'missing_offer': 3}
         world.at(days=7.5)
         decision = await world.evaluate()
         assert decision is not None and decision['action'] == 'stopped'
@@ -711,6 +711,7 @@ async def test_a_dead_audit_lane_is_awaited_for_its_grace_and_then_stops(
         await world.prove_live(treated_writes=100)
         for _ in range(4):
             await world.amend(candidate=Candidate.PREVIEW, canary_arm=Arm.TREATED)
+        await world.tick()
         for days in (7.1, 9.9):
             world.at(days=days)
             await world.amend(canary_arm=Arm.CONTROL)
@@ -751,10 +752,7 @@ async def test_a_busy_store_changes_nothing_and_the_next_tick_recovers(
 @pytest.mark.asyncio
 async def test_a_store_busy_for_five_ticks_is_lost_and_stops(tmp_path, build_memory_service, evidences) -> None:
     evidences(Boundary.RUNTIME_OPERATIONS, Polarity.NEGATIVE)
-    async with rollout_world(
-        tmp_path, build_memory_service, phase=Phase.CANARY,
-        config={'triage_rollout': {'store_deadline_seconds': 0.2}},
-    ) as world:
+    async with rollout_world(tmp_path, build_memory_service, phase=Phase.CANARY) as world:
         world.at(days=1 / 24)
         with held_write_lock(world.controller.store.db_path):
             for _ in range(world.config.triage_rollout.failure_latch):
@@ -779,6 +777,7 @@ async def test_a_close_mid_evaluation_changes_nothing_and_the_reopened_service_e
         await assert_no_transition(world, before)
         assert (await world.status())['beats']['evaluation'] == before['beats']['evaluation']
 
+        await world.amend(canary_arm=Arm.CONTROL)
         decision = await world.evaluate()
         assert decision is not None and decision['outcome'] == 'wait'
         assert await world.evaluate() is None
@@ -910,16 +909,18 @@ async def test_one_throttled_call_sheds_the_worker_until_a_single_probe_reopens_
 
         world.clock.advance(timedelta(seconds=2))
         await world.tick()
-        assert world.candidate.calls == calls + len(Check)
+        assert world.candidate.calls == calls + 1
         assert (await world.amend(candidate=Candidate.VETO, canary_arm=Arm.TREATED))['routed'] == 'stored'
 
 
 @pytest.mark.asyncio
 async def test_five_failed_probes_stop_the_epoch(tmp_path, build_memory_service, evidences) -> None:
+    """Every failed pass spends the trials it asked about: two in the first, which is no probe, then one each."""
     evidences(Boundary.RUNTIME_OPERATIONS, Polarity.NEGATIVE)
     async with rollout_world(tmp_path, build_memory_service, phase=Phase.CANARY) as world:
         await world.tick()
-        await world.amend(canary_arm=Arm.CONTROL)
+        for _ in range(world.config.triage_rollout.failure_latch + 1):
+            await world.amend(canary_arm=Arm.CONTROL)
         world.candidate.fault = throttled()
         for failed in range(1, world.config.triage_rollout.failure_latch + 1):
             await world.tick()
