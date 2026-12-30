@@ -59,6 +59,13 @@ from fused_memory.models.reconciliation import (
     Watermark,
 )
 from fused_memory.models.scope import ProjectId, ProjectRoot, ProjectScope
+from fused_memory.recon_state.preservation_specimen_guard import (
+    CANDIDATE_TASK_IDS_STAT,
+    PRESERVATION_SUPPRESSION_STORM_THRESHOLD_PER_CYCLE,
+    UNRESOLVED_CORROBORATION_STREAK_THRESHOLD,
+    UNRESOLVED_CORROBORATION_SUBJECT,
+    UNRESOLVED_TASK_IDS_STAT,
+)
 from fused_memory.recon_state.standing_decision_constants import (
     CATEGORY_STANDING_DECISION_STORM,
     GROUNDS_STRUCTURAL_SIZE_CONFLATION,
@@ -105,13 +112,6 @@ from fused_memory.reconciliation.policies.briefing_refresh import (
     queue_briefing_refresh_tasks,
     run_briefing_known_gaps_script,
     run_briefing_refresh,
-)
-from fused_memory.reconciliation.preservation_specimen_guard import (
-    CANDIDATE_TASK_IDS_STAT,
-    PRESERVATION_SUPPRESSION_STORM_THRESHOLD_PER_CYCLE,
-    UNRESOLVED_CORROBORATION_STREAK_THRESHOLD,
-    UNRESOLVED_CORROBORATION_SUBJECT,
-    UNRESOLVED_TASK_IDS_STAT,
 )
 from fused_memory.reconciliation.prompts import (
     ESCALATION_BOUNDARY_NOTE,
@@ -18701,7 +18701,7 @@ class TestMemoryConsolidatorPreservationSpecimenGuard:
         """The INV-4 escape is wired, and only where an escalation queue exists."""
         from escalation.queue import EscalationQueue
 
-        from fused_memory.reconciliation.preservation_specimen_guard import (
+        from fused_memory.recon_state.preservation_specimen_guard import (
             PRESERVATION_SUPPRESSION_STORM_THRESHOLD_PER_CYCLE,
         )
 

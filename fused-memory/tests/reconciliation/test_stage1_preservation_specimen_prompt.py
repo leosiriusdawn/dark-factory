@@ -18,11 +18,11 @@ import json
 
 from _recon_prompt_write_scope import tool_listing
 
-from fused_memory.reconciliation.cli_stage_runner import STAGE1_DISALLOWED
-from fused_memory.reconciliation.preservation_specimen_guard import (
+from fused_memory.recon_state.preservation_specimen_guard import (
     PRESERVED_SPECIMEN_COMPONENTS_KEY,
     preservation_mem0_filters,
 )
+from fused_memory.reconciliation.cli_stage_runner import STAGE1_DISALLOWED
 from fused_memory.reconciliation.prompts.stage1 import (
     PRESERVED_SPECIMEN_CORROBORATION_HEADING,
     STAGE1_SYSTEM_PROMPT,

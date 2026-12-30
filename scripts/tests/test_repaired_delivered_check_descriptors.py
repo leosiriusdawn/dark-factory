@@ -170,7 +170,7 @@ _S26_SIDECAR = "plans/review-all-s26-memory-service-write-path-and-graph-client-
 _MEMORY_SERVICE = "fused-memory/src/fused_memory/services/memory_service.py"
 _CONTENT_KEYS = "fused-memory/src/fused_memory/utils/mem0_content_keys.py"
 _TOOLS = "fused-memory/src/fused_memory/server/tools.py"
-_SPECIMEN_GUARD = "fused-memory/src/fused_memory/reconciliation/preservation_specimen_guard.py"
+_SPECIMEN_GUARD = "fused-memory/src/fused_memory/recon_state/preservation_specimen_guard.py"
 _CODEC_READER_IMPORTS = {
     _TOOLS: "from fused_memory.services.memory_service import MemoryService, metadata_row_text",
     _SPECIMEN_GUARD: "from fused_memory.services.memory_service import metadata_row_text",

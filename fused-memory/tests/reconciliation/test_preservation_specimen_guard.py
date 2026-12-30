@@ -40,10 +40,10 @@ from fused_memory.models.reconciliation import (
     StageId,
     StageReport,
 )
+from fused_memory.recon_state import preservation_specimen_guard
 from fused_memory.recon_state.flag_identity import FamilyMatch
 from fused_memory.recon_state.journal import ReconciliationJournal
-from fused_memory.reconciliation import preservation_specimen_guard
-from fused_memory.reconciliation.preservation_specimen_guard import (
+from fused_memory.recon_state.preservation_specimen_guard import (
     CANDIDATE_TASK_IDS_STAT,
     CATEGORY_PRESERVATION_SPECIMEN_STORM,
     MEM0_KIND_INVESTIGATION_OUTCOME,
@@ -471,7 +471,7 @@ LIVE_DEGRADED_ENTITY_RESULT = {
 
 PROJECT = 'dark_factory'
 
-GUARD_LOGGER = 'fused_memory.reconciliation.preservation_specimen_guard'
+GUARD_LOGGER = 'fused_memory.recon_state.preservation_specimen_guard'
 
 
 @contextlib.contextmanager
