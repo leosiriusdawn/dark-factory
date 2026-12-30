@@ -18,7 +18,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from _iteration_log_fixtures import disk_lines
-from _orch_helpers import pydantic_spec
+from _orch_helpers import give_real_launch_settings, pydantic_spec
 from _session_trigger_doubles import DIRECT_REVIEW_CAUSE
 from _workflow_helpers import FakeScheduler
 from shared.cap_markers import REAL_CLI_CAP_HIT_MESSAGES
@@ -61,6 +61,7 @@ def _make_workflow(tmp_path: Path) -> _Rig:
     assignment.modules = [_DECLARED]
 
     cfg = MagicMock(spec_set=pydantic_spec(OrchestratorConfig))
+    give_real_launch_settings(cfg)
     cfg.plan_growth_revalidation_commits = 0  # the growth trigger (task 5732) stays off
     cfg.fused_memory.project_id = 'dark_factory'
     cfg.fused_memory.url = 'http://localhost:8002'
@@ -228,10 +229,11 @@ def _scope_drift_kwargs(builder: AsyncMock) -> list[ScopeDriftReport | None]:
 
 
 def _files_written(scheduler: FakeScheduler) -> list[list[str]]:
+    """The file scope of every task write that set one; a dispatch also writes its routing record."""
     return [
-        list(metadata.get('files') or [])
+        list(metadata['files'] or [])
         for (_task_id, metadata) in scheduler.update_task_calls
-        if isinstance(metadata, dict)
+        if isinstance(metadata, dict) and 'files' in metadata
     ]
 
 

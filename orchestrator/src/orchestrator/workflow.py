@@ -108,6 +108,7 @@ from shared.wait_ledger import TimeLedger
 
 from orchestrator import premise_correction
 from orchestrator.agent_cgroups import AgentCgroups, placement_kwargs
+from orchestrator.agent_execution import AttemptLauncher, LocalExecutor
 from orchestrator.agent_preparation import prepare_launch
 from orchestrator.agent_pytest_runs import (
     discard_record_dir,
@@ -18110,7 +18111,14 @@ class TaskWorkflow:
                     api_health=self._api_health,
                     task_id=str(self.task_id),
                     role=role.name,
-                    invoke_fn=invoke_agent,
+                    invoke_fn=AttemptLauncher(
+                        executor=LocalExecutor(invoke_agent),
+                        project_id=self.config.fused_memory.project_id,
+                        task_id=str(self.task_id),
+                        claimant=self.claimant_run_id,
+                        role=role.name,
+                        billing=billing,
+                    ),
                     build_prompt=build_prompt,
                     system_prompt=system_prompt,
                     cwd=cwd,
