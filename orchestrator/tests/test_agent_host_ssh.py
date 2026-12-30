@@ -1,0 +1,85 @@
+"""How the workstation connects to an agent host (orchestrator/agent_host_ssh.py).
+
+The options are resolved by the real ssh client with ``-G``, which prints the
+configuration it would use and contacts nothing.
+"""
+
+from __future__ import annotations
+
+import shlex
+import subprocess
+
+import pytest
+
+from orchestrator.agent_host_ssh import agent_host_link
+from orchestrator.agent_hosts import AgentHost
+from orchestrator.gate_deployment import SSH_BASE_OPTS, SshLink, git_ssh_config
+
+pytestmark = pytest.mark.medium
+
+_HOST_KEY = 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIBoxBoxBoxBoxBoxBoxBoxBoxBoxBoxBoxBoxBoxBox'
+
+
+async def _unused_run(argv: list[str], *, cwd: object = None) -> tuple[int, str, str]:
+    raise AssertionError('a link contacts nothing until it is used')
+
+
+@pytest.fixture
+def link() -> SshLink:
+    host = AgentHost.model_validate({
+        'ssh_host': 'box-alias', 'host_key': _HOST_KEY, 'machine_id': 'a' * 32, 'principal': 'agent',
+        'worker_root': '/srv/work', 'gate_root': '/srv/gate', 'min_free_disk_gib': 1,
+        'approved_files': '/srv/approved',
+        'projects': {'p': {'git_target': '/srv/p.git', 'roles': ['reviewer_comprehensive'], 'slots': 1}},
+    })
+    return agent_host_link('box', host, _unused_run)
+
+
+@pytest.fixture
+def effective(link: SshLink) -> dict[str, str]:
+    """What the ssh client makes of the link's options."""
+    printed = subprocess.run(
+        ['ssh', '-G', '-F', '/dev/null', *link.options, link.ssh_host],
+        capture_output=True, text=True, check=True, timeout=60,
+    ).stdout
+    return dict(line.split(' ', 1) for line in printed.splitlines() if ' ' in line)
+
+
+@pytest.mark.security_invariant
+def test_only_the_rosters_key_identifies_the_host(effective: dict[str, str]):
+    alias = effective['hostkeyalias']
+    assert 'box' in alias
+    assert effective['stricthostkeychecking'] in ('yes', 'true')
+    assert effective['userknownhostsfile'] == '/dev/null'
+    assert effective['globalknownhostsfile'] == '/dev/null'
+    assert effective['updatehostkeys'] in ('no', 'false')
+
+    known_hosts = subprocess.run(
+        shlex.split(effective['knownhostscommand']), capture_output=True, text=True, check=True, timeout=60,
+    ).stdout
+    assert known_hosts == f'{alias} {_HOST_KEY}\n'
+
+
+@pytest.mark.security_invariant
+def test_no_shared_master_can_answer_in_the_hosts_place(effective: dict[str, str]):
+    assert effective['controlmaster'] in ('no', 'false')
+    assert effective.get('controlpath', 'none') == 'none'
+
+
+@pytest.mark.security_invariant
+def test_nothing_is_forwarded_and_nobody_is_prompted(effective: dict[str, str]):
+    assert effective['batchmode'] == 'yes'
+    assert effective['forwardagent'] == 'no'
+    assert effective['forwardx11'] == 'no'
+    assert effective['clearallforwardings'] == 'yes'
+    assert effective['requesttty'] in ('no', 'false')
+
+
+def test_the_link_keeps_the_bounds_every_remote_ssh_has(link: SshLink):
+    assert link.ssh_host == 'box-alias'
+    assert link.options[:len(SSH_BASE_OPTS)] == SSH_BASE_OPTS
+
+
+def test_gits_shell_reads_the_options_back_unchanged(link: SshLink):
+    _, config = git_ssh_config(link.options)
+    assert shlex.split(config.removeprefix('core.sshCommand=')) == ['ssh', *link.options]
