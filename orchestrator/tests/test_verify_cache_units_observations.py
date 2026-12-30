@@ -8,6 +8,7 @@ written in the test, so no git is needed.
 from __future__ import annotations
 
 import importlib.util
+import io
 import json
 import os
 import py_compile
@@ -15,6 +16,7 @@ import shutil
 import stat
 import sys
 import time
+from collections.abc import Callable
 from dataclasses import dataclass, replace
 from pathlib import Path, PurePosixPath
 from typing import Any, BinaryIO
@@ -350,6 +352,8 @@ class TestAChangeWhileReading:
 
 R = NotRecordedReason
 _TRACED_PID = 100
+#: One above the kernel's limit for pid_max: no process has it, as none has a unit's own pid once the unit ended.
+_ENDED_PID = 4194305
 
 
 @dataclass(frozen=True)
@@ -404,10 +408,20 @@ def _absent(path: Path | str) -> GivenAccess:
     return _probe(path, found=False, error='ENOENT')
 
 
+def _listing(path: Path | str) -> GivenAccess:
+    return _access(PathAccessKind.LISTING, path)
+
+
 def _trace(*accesses: GivenAccess, connections: tuple[GivenConnection, ...] = (), writes: tuple[Write, ...] = (),
            bound_ports: frozenset[int] = frozenset(), unparsed: tuple[str, ...] = ()) -> UnitTrace:
     pids = frozenset({_TRACED_PID})
     return UnitTrace(accesses, connections, writes, bound_ports, pids, pids, unparsed)
+
+
+def _of_an_ended_process(trace: UnitTrace) -> UnitTrace:
+    """*trace* as made by the one process _ENDED_PID, whose /proc entry is gone when it is observed."""
+    pids = frozenset({_ENDED_PID})
+    return replace(trace, pids=pids, ended=pids)
 
 
 def _moment(
@@ -436,6 +450,13 @@ def _observe(
     """*trace* observed as the one unit of a moment of its own."""
     started = scene.started_ns if started_ns is None else started_ns
     return observations.observe(trace, _unit(scene, started_ns=started, outputs=outputs), _moment(scene, **moment))
+
+
+def _a_second_root_seen_empty(scene: _Scene) -> PurePosixPath:
+    """A second root bound to the checkout in the unit's mount namespace alone: outside it, an empty directory."""
+    canon = scene.host / 'canon' / 'ws'
+    canon.mkdir(parents=True)
+    return PurePosixPath(canon)
 
 
 def _stored(observed: observations.ObservedUnit) -> list[tuple[ObservationKind, str]]:
@@ -482,7 +503,7 @@ class TestObservedKinds:
         assert {observation.answer for observation in observed.observations} == {observations.ABSENCE}
 
     def test_a_listing_is_a_directory(self, scene: _Scene) -> None:
-        observed = _observe(scene, _trace(_access(PathAccessKind.LISTING, scene.root / 'listed')))
+        observed = _observe(scene, _trace(_listing(scene.root / 'listed')))
 
         _recordable(observed)
         assert _stored(observed) == [(K.DIRECTORY, 'listed')]
@@ -651,6 +672,119 @@ class TestPaths:
 
         assert R.UNRESOLVED_PATH in observed.reasons
 
+    @pytest.mark.parametrize(('given', 'stored'), [
+        pytest.param('{root}/gone/..', 'gone/..', id='in-the-checkout'),
+        pytest.param('/proc/sys/df-missing/..', '/proc/sys/df-missing/..', id='of-the-kernels'),
+    ])
+    def test_a_missing_directory_asked_for_its_own_dotdot_is_the_absence_it_was(
+        self, scene: _Scene, given: str, stored: str,
+    ) -> None:
+        observed = _observe(scene, _trace(_absent(given.format(root=scene.root))))
+
+        _recordable(observed)
+        assert observed.observations == (Observation(K.ABSENT, stored, observations.ABSENCE),)
+
+    def test_a_missing_directory_asked_for_its_own_dotdot_is_classified_where_the_walk_stopped(
+        self, scene: _Scene,
+    ) -> None:
+        observed = _observe(scene, _trace(_absent(f'{scene.git_store}/gone/..')))
+
+        assert observed.reasons == {R.LIVE}
+        assert [item.cause for item in observed.live] == [observations.LiveCause.GIT_STORE]
+
+    def test_a_directory_missing_from_one_changed_since_the_start_leaves_a_dotdot_path_unresolved(
+        self, scene: _Scene,
+    ) -> None:
+        started = os.stat(scene.root).st_ctime_ns
+
+        observed = _observe(scene, _trace(_absent(f'{scene.root}/gone/..')), started_ns=started)
+
+        assert observed.reasons == {R.UNRESOLVED_PATH}
+        assert observed.observations == ()
+
+    def test_a_directory_missing_from_a_root_directory_changed_since_the_start_is_no_exception(
+        self, scene: _Scene,
+    ) -> None:
+        observed = _observe(scene, _trace(_absent('/df-missing/..')), started_ns=os.stat('/').st_ctime_ns)
+
+        assert observed.reasons == {R.UNRESOLVED_PATH}
+
+    @pytest.mark.defect('review:15603:ce3aef007e30')
+    @pytest.mark.parametrize(('access', 'given', 'ignore'), [
+        pytest.param(_absent, f'/proc/{_ENDED_PID}/cwd/../flag', (), id='own-process-absent'),
+        pytest.param(_probe, f'/proc/{_ENDED_PID}/cwd/../flag', (), id='own-process-found'),
+        pytest.param(_absent, f'/proc/{_ENDED_PID}/cwd/gone/..', (), id='own-process-another-directorys-dotdot'),
+        pytest.param(_listing, f'/proc/{_ENDED_PID}/..', (), id='own-process-its-dotdot-found'),
+        pytest.param(_absent, '/sys/fs/cgroup/df-missing/../../../..{root}/flag', (), id='cgroup'),
+        pytest.param(_absent, '/proc/sys/df-missing/../../..{root}/flag', ('/proc/sys',), id='policy-ignore-row'),
+        pytest.param(_absent, '/proc/sys/df-missing/../../..{root}/flag', (), id='no-ignore-row'),
+    ])
+    def test_a_directory_of_the_kernels_missing_now_does_not_say_where_a_dotdot_path_led(
+        self, scene: _Scene, access: Callable[[str], GivenAccess], given: str, ignore: tuple[str, ...],
+    ) -> None:
+        observed = _observe(scene, _of_an_ended_process(_trace(access(given.format(root=scene.root)))), ignore=ignore)
+
+        assert observed.reasons == {R.UNRESOLVED_PATH}
+        assert observed.observations == ()
+
+    @pytest.mark.defect('review:15603:ce3aef007e30')
+    def test_a_write_through_the_entry_of_an_ended_process_is_unresolved(self, scene: _Scene) -> None:
+        unlink = Write('unlink', f'/proc/{_ENDED_PID}/cwd/../flag', None, _ENDED_PID)
+
+        observed = _observe(scene, _of_an_ended_process(_trace(writes=(unlink,))))
+
+        assert observed.reasons == {R.UNRESOLVED_PATH}
+        assert observed.writes == ()
+
+    @pytest.mark.defect('review:15603:696feeeaf54d')
+    @pytest.mark.parametrize(('access', 'given', 'ignore'), [
+        pytest.param(_absent, 'crates/x/../../../../sys/flag', (), id='absent-outside-the-checkout'),
+        pytest.param(_absent, 'crates/x/../../data.txt', (), id='absent-inside-the-checkout'),
+        pytest.param(_absent, 'cache/../flag', ('cache',), id='absent-through-an-ignored-directory'),
+        pytest.param(_probe, 'cache/../flag', ('cache',), id='found-through-an-ignored-directory'),
+        pytest.param(_listing, 'cache/..', ('cache',), id='an-ignored-directorys-dotdot-found'),
+    ])
+    def test_a_directory_missing_at_a_second_root_only_the_unit_saw_does_not_say_where_a_dotdot_path_led(
+        self, scene: _Scene, access: Callable[[str], GivenAccess], given: str, ignore: tuple[str, ...],
+    ) -> None:
+        canon = _a_second_root_seen_empty(scene)
+
+        observed = _observe(
+            scene, _trace(access(f'{canon}/{given}')), started_ns=time.time_ns(), ignore=ignore, second_roots=(canon,),
+        )
+
+        assert observed.reasons == {R.UNRESOLVED_PATH}
+        assert observed.observations == ()
+
+    @pytest.mark.defect('review:15603:696feeeaf54d')
+    def test_a_write_through_a_directory_missing_at_a_second_root_only_the_unit_saw_is_unresolved(
+        self, scene: _Scene,
+    ) -> None:
+        canon = _a_second_root_seen_empty(scene)
+        unlink = Write('unlink', f'{canon}/cache/../flag', None, _TRACED_PID)
+
+        observed = _observe(
+            scene, _trace(writes=(unlink,)), started_ns=time.time_ns(), ignore=('cache',), second_roots=(canon,),
+        )
+
+        assert observed.reasons == {R.UNRESOLVED_PATH}
+        assert observed.writes == ()
+
+    @pytest.mark.defect('review:15603:696feeeaf54d')
+    def test_an_ordinary_directory_missing_now_does_not_say_where_a_dotdot_path_led(self, scene: _Scene) -> None:
+        observed = _observe(scene, _trace(_absent(f'{scene.root}/gone/../x')))
+
+        assert observed.reasons == {R.UNRESOLVED_PATH}
+        assert observed.observations == ()
+
+    def test_a_dotdot_path_over_a_directory_of_the_kernels_that_is_there_is_certain(self, scene: _Scene) -> None:
+        given = '/proc/sys/kernel/../df-missing'
+
+        observed = _observe(scene, _trace(_absent(given)), started_ns=os.stat('/proc/sys/kernel').st_ctime_ns)
+
+        _recordable(observed)
+        assert observed.observations == (Observation(K.ABSENT, given, observations.ABSENCE),)
+
     def test_a_second_root_maps_to_the_same_relative_path_as_the_root(self, scene: _Scene, tmp_path: Path) -> None:
         canon = tmp_path / 'canon'
         canon.symlink_to(scene.root)
@@ -687,7 +821,7 @@ class TestMoment:
     def test_a_directory_two_units_listed_is_listed_once_and_once_more_at_a_later_moment(self, scene: _Scene) -> None:
         listed: list[str] = []
         asker = _counting_listings(listed)
-        trace = _trace(_access(PathAccessKind.LISTING, scene.root / 'listed'))
+        trace = _trace(_listing(scene.root / 'listed'))
         moment = _moment(scene, asker=asker)
 
         first = observations.observe(trace, _unit(scene), moment)
@@ -794,6 +928,16 @@ class TestChangeTime:
 
         assert observed.reasons == {R.CHANGED_SINCE_START}
 
+    def test_a_probe_through_a_directory_link_changed_since_the_start_is_changed_since_start(
+        self, scene: _Scene,
+    ) -> None:
+        link = scene.root / 'link'
+        link.symlink_to(scene.root / 'sub')
+
+        observed = _observe(scene, _trace(_probe(link / 'f2')), started_ns=os.lstat(link).st_ctime_ns)
+
+        assert observed.reasons == {R.CHANGED_SINCE_START}
+
     def test_an_absent_path_that_exists_now_is_changed_since_start(self, scene: _Scene) -> None:
         trace = _trace(_absent(scene.host / 'later'))
         _file(scene.host / 'later', b'')
@@ -801,6 +945,100 @@ class TestChangeTime:
         observed = _observe(scene, trace)
 
         assert observed.reasons == {R.CHANGED_SINCE_START}
+
+
+def _asker_giving(*contents: bytes) -> observations.Asker:
+    """An asker that reads the next of *contents* at each file it opens."""
+    given = iter(contents)
+    return _asker_reading(open_bytes=lambda path: io.BytesIO(next(given)))
+
+
+class TestKernelFiles:
+    """Files of /proc and /sys: the kernel's own, whose change time is when it made the inode, so it is
+    not looked at, and of whose content only what describes the machine is stored."""
+
+    @pytest.mark.parametrize(('access', 'path', 'kind'), [
+        (PathAccessKind.READ, '/proc/version', K.FILE),
+        (PathAccessKind.LISTING, '/proc/sys/kernel', K.DIRECTORY),
+        (PathAccessKind.PROBE, '/sys/devices/system/cpu', K.ASKED),
+    ])
+    def test_an_inode_made_since_the_start_is_stored_all_the_same(
+        self, scene: _Scene, access: PathAccessKind, path: str, kind: ObservationKind,
+    ) -> None:
+        observed = _observe(scene, _trace(_access(access, path)), started_ns=os.stat(path).st_ctime_ns)
+
+        _recordable(observed)
+        assert _stored(observed) == [(kind, path)]
+
+    @pytest.mark.parametrize(('access', 'path', 'kind'), [
+        (PathAccessKind.PROBE, '/sys/class/net/lo', K.ASKED),
+        (PathAccessKind.LISTING, '/sys/class/net/lo', K.DIRECTORY),
+        (PathAccessKind.READ, '/sys/class/net/lo/mtu', K.FILE),
+    ])
+    def test_a_link_and_its_target_both_made_since_the_start_are_stored_all_the_same(
+        self, scene: _Scene, access: PathAccessKind, path: str, kind: ObservationKind,
+    ) -> None:
+        link = '/sys/class/net/lo'
+        assert os.path.islink(link)
+        older_of_the_two = min(os.lstat(link).st_ctime_ns, os.stat(link).st_ctime_ns)
+
+        observed = _observe(scene, _trace(_access(access, path)), started_ns=older_of_the_two)
+
+        _recordable(observed)
+        assert _stored(observed) == [(kind, path)]
+
+    def test_the_question_asked_of_a_device_leaves_out_when_the_kernel_made_it(self, tmp_path: Path) -> None:
+        path = Path('/proc/version')
+        made_ns = os.stat(path).st_ctime_ns
+
+        asked = _asked(K.DEVICE, path, _roots(tmp_path))
+
+        assert asked.changed_at_ns is not None and asked.changed_at_ns < made_ns
+
+    def test_a_dotdot_path_over_a_directory_made_since_the_start_is_certain(self, scene: _Scene) -> None:
+        given = '/proc/sys/kernel/../kernel/ostype'
+
+        observed = _observe(scene, _trace(_read(given)), started_ns=os.stat('/proc/sys/kernel').st_ctime_ns)
+
+        _recordable(observed)
+        assert _stored(observed) == [(K.FILE, given)]
+
+    def test_an_ordinary_link_to_one_still_counts_by_its_own_change_time(self, scene: _Scene) -> None:
+        link = scene.host / 'version'
+        link.symlink_to('/proc/version')
+
+        observed = _observe(scene, _trace(_read(link)), started_ns=os.lstat(link).st_ctime_ns)
+
+        assert observed.reasons == {R.CHANGED_SINCE_START}
+
+    @pytest.mark.parametrize('access', [PathAccessKind.PROBE, PathAccessKind.READ])
+    def test_an_ordinary_file_named_through_sys_still_counts_by_its_change_time(
+        self, scene: _Scene, access: PathAccessKind,
+    ) -> None:
+        tool = scene.host / 'tool'
+
+        observed = _observe(scene, _trace(_access(access, f'/sys/..{tool}')), started_ns=os.stat(tool).st_ctime_ns)
+
+        assert observed.reasons == {R.CHANGED_SINCE_START}
+
+    @pytest.mark.parametrize(('later', 'same'), [
+        (b'model name\t: A\ncpu MHz\t\t: 2200.000\n', True), (b'model name\t: B\ncpu MHz\t\t: 3945.788\n', False),
+    ], ids=['another-speed', 'another-processor'])
+    def test_cpuinfo_answers_by_what_the_processor_is_not_by_its_speed_now(
+        self, scene: _Scene, later: bytes, same: bool,
+    ) -> None:
+        asker = _asker_giving(b'model name\t: A\ncpu MHz\t\t: 3945.788\n', later)
+
+        first, second = (_asked(K.FILE, Path('/proc/cpuinfo'), _roots(scene.root), asker).answer for _ in range(2))
+
+        assert (first == second) is same
+
+    def test_one_asker_reads_the_content_anew_each_time(self, scene: _Scene) -> None:
+        asker = _asker_giving(b'one', b'two')
+
+        first, second = (_asked(K.FILE, Path('/proc/version'), _roots(scene.root), asker).answer for _ in range(2))
+
+        assert first != second
 
 
 class TestTheTrace:
