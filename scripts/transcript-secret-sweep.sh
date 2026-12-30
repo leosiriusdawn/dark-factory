@@ -6,8 +6,9 @@
 # Runs scripts/transcript_secret_sweep.py over the trees
 # scripts/transcript_secret_sweep.py::swept_trees names. The sweep matches the
 # secret values ITS OWN environment holds, so this wrapper sources $REPO/.env
-# (the same file the orchestrators load) before running it. Nothing here
-# echoes an environment value.
+# (the same file the orchestrators load) before running it. It also matches the
+# host CLI proxy's client keys, which it reads itself. Nothing here echoes an
+# environment value.
 #
 # Arguments are forwarded to the sweep: leo-laptop's drop-in
 # (scripts/transcript-secret-sweep.laptop.conf) adds --host-configs-dir and

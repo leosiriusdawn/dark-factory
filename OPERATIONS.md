@@ -9528,9 +9528,21 @@ everything already on disk.
   has no verify logs before its first verify, and a host that has not run
   pytest has no base temp. The full tree list, with each root's required
   flag, is `scripts/transcript_secret_sweep.py::swept_trees`.
-- **What it matches.** Only the live values the sweep's own environment holds.
-  The wrapper sources the repo `.env` for them. It never matches a token-shaped
-  pattern. A value is matched in the form the file holds it: JSON-escaped in
+- **What it matches.** Only live values, from two sources. The first is the
+  sweep's own environment, for which the wrapper sources the repo `.env`. The
+  second is the host CLI proxy's client keys, which
+  `shared/src/shared/cli_proxy.py::proxy_client_keys` reads from `client.env`
+  and `config.yaml` in `~/.config/cliproxyapi` (`--cli-proxy-dir`). A report
+  names this host's own key `CLI_PROXY_CLIENT_KEY`, and names each other key
+  `CLI_PROXY_ACCESS_KEY_<n>`: entry n, counted from 1, of `access.api-keys` in
+  `config.yaml` when the sweep ran. That entry is the key to rotate. A key
+  `.env` also holds keeps its `.env` name. The proxy's keys are matched because
+  a line-based `sed` over `config.yaml` hides none of them: they are list items
+  on the lines below `api-keys:` (task 15604). It never matches a token-shaped
+  pattern, nor a value shorter than
+  `shared/src/shared/secret_redaction.py::MIN_REDACTABLE_LEN` characters. A
+  proxy key that short is reported as a shortfall; a short environment value is
+  not. A value is matched in the form the file holds it: JSON-escaped in
   `*.jsonl` and `*.json`, raw or JSON-escaped in a `*.log`, a `*.bin` or an
   `env-dump`, and entity-escaped in junit text and attribute values. A value a
   log cut short is matched too: at least
@@ -9548,8 +9560,9 @@ everything already on disk.
   redacted, and the escalation names the path, the line and the variable.
 - **What it cannot see.** A secret defined only in another factory project's
   own `.env` (simple-algo's `KRAKEN_API_KEY`, say). The wrapper sources
-  dark-factory's `.env` alone, so such a value is never matched. Task 6820
-  filed this gap as a follow-up.
+  dark-factory's `.env` alone, and the only other files the sweep takes values
+  from are the CLI proxy's, so such a value is never matched. Task 7542 tracks
+  this gap.
 - **What it files.** One `risk_identified` info escalation per sweep that
   redacted or refused anything. Its detail lists each refused line first
   (path, line number, variable), then one line per directory group: the first
@@ -9568,8 +9581,10 @@ everything already on disk.
 - **What it files when it cannot cover its roots.** When the sweep cannot run
   (no secret-bearing values in its environment, e.g. `.env` moved or its
   variables renamed), cannot find a required root, cannot read an
-  orchestrator unit, or finds no unit naming a project root (a renamed or
-  moved unit), it files one `infra_issue` info escalation (task_id
+  orchestrator unit, finds no unit naming a project root (a renamed or
+  moved unit), finds a CLI proxy file that does not parse or lists no
+  client key (the other file's keys are still swept), or finds a proxy key too
+  short to match, it files one `infra_issue` info escalation (task_id
   `transcript-secret-sweep-shortfall`) naming each shortfall, and exits 2.
   The wrapper still exits 0, as every §12 job does, so the escalation is the
   signal. A failing night re-files: one escalation per night until it is
@@ -9582,7 +9597,8 @@ everything already on disk.
   (`--host-configs-dir`, the laptop) has no archive requirement: a verify host
   archives no agent transcripts, and none of the laptop's four roots had an
   archive when measured on 2026-11-19. Under `--dry-run` or `--no-escalation`
-  a shortfall is printed and exits 2 but is not filed. The wrapper resolves
+  a shortfall is printed and exits 2 but is not filed. A host with no CLI proxy
+  files has no proxy, which is not a shortfall. The wrapper resolves
   `uv` via `scripts/lib/resolve_uv.sh`, so a boot catch-up run without the
   login PATH still finds it.
 - **What it skips.** Files modified in the last 15 minutes, which a live

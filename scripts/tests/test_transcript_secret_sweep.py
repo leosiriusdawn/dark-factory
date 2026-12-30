@@ -2,8 +2,9 @@
 
 Driven through the public ``run``: the environment, the clock, the escalation
 poster and every root are passed explicitly, so no real HOME, unit dir or HTTP
-is touched; ``main`` is driven with explicit roots, an empty unit dir and an
-escalation URL nothing listens on. The values are fakes; the placeholder shape
+is touched; ``main`` is driven with explicit roots, a CLI proxy dir of the
+test's own (absent by default), an empty unit dir and an escalation URL nothing
+listens on. The values are fakes; the placeholder shape
 is the 2026-10-11 one.
 """
 
@@ -34,6 +35,8 @@ pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]
 POOL_A = 'sk-ant-oat01-' + 'Lv' * 17 + 'A'
 OPENAI = 'sk-proj-' + 'Ok' * 20
 NON_LIVE = 'sk-ant-oat01-' + 'Nl' * 17 + 'N'
+PROXY_OWN = 'cpa-' + 'Hk' * 24
+PROXY_LAPTOP = 'cpa-' + 'Lp' * 24
 ENVIRON = {'CLAUDE_OAUTH_TOKEN_A': POOL_A, 'OPENAI_API_KEY': OPENAI, 'PATH': '/usr/bin'}
 
 NOW = datetime.datetime(2026, 10, 21, 2, 30, tzinfo=datetime.UTC)
@@ -278,7 +281,7 @@ def _assert_log_redacted(path: Path, var: str, before: os.stat_result, before_co
 
 
 def _no_value_in(text: str) -> None:
-    for value in (POOL_A, OPENAI):
+    for value in (POOL_A, OPENAI, PROXY_OWN, PROXY_LAPTOP):
         assert value not in text
 
 
@@ -529,6 +532,104 @@ def test_one_sweep_redacts_every_live_value_and_files_one_escalation(tree):
     assert set(evidence) == {'observation', 'measured_at', 'ref'}
     _no_value_in(json.dumps(arguments))
     _no_value_in(json.dumps(result.record()))
+
+
+def _proxy_config_text(*keys: str) -> str:
+    items = ''.join(f'    - "{key}"\n' for key in keys)
+    return f'server:\n  port: 8317\naccess:\n  api-keys:\n{items}'
+
+
+class TestStoredSecrets:
+    """Live values a file on the host stores, which the sweep's environment does not hold."""
+
+    def _config(self, claude_projects: Path) -> sweep.SweepConfig:
+        return sweep.SweepConfig(trees=sweep.swept_trees([], claude_projects), now=NOW)
+
+    def test_every_client_key_in_a_printed_proxy_config_is_redacted(self, tmp_path):
+        lines = [_line_with('hi'), _line_with(_proxy_config_text(PROXY_OWN, OPENAI, PROXY_LAPTOP))]
+        printed = _write(tmp_path / '-home-x' / 'sid.jsonl', lines)
+        before = printed.stat()
+        poster = Recorder()
+
+        result = sweep.run(
+            self._config(tmp_path),
+            environ=ENVIRON,
+            stored_secrets={'CLI_PROXY_CLIENT_KEY': PROXY_OWN, 'CLI_PROXY_ACCESS_KEY_3': PROXY_LAPTOP},
+            post_escalation=poster,
+        )
+
+        content = printed.read_text()
+        _no_value_in(content)
+        assert [json.loads(line)['type'] for line in content.splitlines()] == ['user', 'user']
+        assert printed.stat().st_size == before.st_size
+        counts = {'CLI_PROXY_CLIENT_KEY': 1, 'OPENAI_API_KEY': 1, 'CLI_PROXY_ACCESS_KEY_3': 1}
+        assert {hit.path: dict(hit.counts) for hit in result.redacted} == {printed: counts}
+        (arguments,) = poster.findings
+        for label in counts:
+            assert label in arguments['detail']
+        _no_value_in(json.dumps(arguments))
+        _no_value_in(json.dumps(result.record()))
+
+    def test_a_value_the_environment_also_holds_is_counted_once_under_the_environments_name(self, tmp_path):
+        printed = _write(tmp_path / '-home-x' / 'sid.jsonl', [_line_with(f'key {OPENAI}')])
+
+        result = sweep.run(
+            self._config(tmp_path),
+            environ=ENVIRON,
+            stored_secrets={'CLI_PROXY_ACCESS_KEY_2': OPENAI},
+            post_escalation=Recorder(),
+        )
+
+        assert {hit.path: dict(hit.counts) for hit in result.redacted} == {printed: {'OPENAI_API_KEY': 1}}
+
+    def test_a_label_the_environment_also_uses_hides_neither_value(self, tmp_path):
+        printed = _write(tmp_path / '-home-x' / 'sid.jsonl', [_line_with(f'{OPENAI} and {PROXY_OWN}')])
+
+        result = sweep.run(
+            self._config(tmp_path),
+            environ=ENVIRON,
+            stored_secrets={'OPENAI_API_KEY': PROXY_OWN},
+            post_escalation=Recorder(),
+        )
+
+        _no_value_in(printed.read_text())
+        assert {hit.path: dict(hit.counts) for hit in result.redacted} == {printed: {'OPENAI_API_KEY': 2}}
+
+    def test_stored_secrets_do_not_hide_an_environment_that_lost_its_own(self, tmp_path):
+        printed = _write(tmp_path / '-home-x' / 'sid.jsonl', [_line_with(f'key {PROXY_OWN}')])
+        before = printed.read_bytes()
+        poster = Recorder()
+
+        result = sweep.run(
+            self._config(tmp_path),
+            environ={'PATH': '/usr/bin'},
+            stored_secrets={'CLI_PROXY_CLIENT_KEY': PROXY_OWN},
+            post_escalation=poster,
+        )
+
+        assert result.ok is False
+        assert result.cause == sweep.NO_SECRETS_CAUSE
+        assert printed.read_bytes() == before
+        assert [arguments['category'] for arguments in poster.calls] == ['infra_issue']
+
+    def test_a_stored_value_too_short_to_redact_is_a_shortfall_naming_its_label_alone(self, tmp_path):
+        short = 'cpa-short'
+        printed = _write(tmp_path / '-home-x' / 'sid.jsonl', [_line_with(f'{short} and {PROXY_OWN}')])
+        poster = Recorder()
+
+        result = sweep.run(
+            self._config(tmp_path),
+            environ=ENVIRON,
+            stored_secrets={'CLI_PROXY_CLIENT_KEY': PROXY_OWN, 'CLI_PROXY_ACCESS_KEY_2': short},
+            post_escalation=poster,
+        )
+
+        assert {hit.path: dict(hit.counts) for hit in result.redacted} == {printed: {'CLI_PROXY_CLIENT_KEY': 1}}
+        (problem,) = result.unswept
+        assert 'CLI_PROXY_ACCESS_KEY_2' in problem
+        (shortfall,) = [arguments for arguments in poster.calls if arguments['category'] == 'infra_issue']
+        assert problem in shortfall['detail']
+        assert short not in json.dumps(poster.calls) + json.dumps(result.record())
 
 
 def test_a_second_sweep_changes_nothing_and_posts_nothing(tree):
@@ -989,6 +1090,7 @@ class TestMain:
             '--escalation-url', escalation_url,
             '--min-age-secs', '0',
             '--pytest-tmp-dir', str(tmp_path / 'no-pytest'),
+            '--cli-proxy-dir', str(tmp_path / 'no-cli-proxy'),
         ]
 
     def _record(self, capsys) -> dict:
@@ -1128,6 +1230,67 @@ class TestMain:
         assert POOL_A.encode() not in dumps.env_dump.read_bytes()
         assert POOL_A[:16] not in out + err
 
+    def _proxy_dir(self, tmp_path: Path, server_config: str) -> Path:
+        proxy_dir = tmp_path / 'cliproxyapi'
+        proxy_dir.mkdir()
+        (proxy_dir / 'client.env').write_text(
+            f'export ANTHROPIC_BASE_URL=http://127.0.0.1:8317\nexport ANTHROPIC_AUTH_TOKEN={PROXY_OWN}\n'
+        )
+        (proxy_dir / 'config.yaml').write_text(server_config)
+        return proxy_dir
+
+    def test_the_host_proxys_client_keys_are_swept(self, secretless_environ, monkeypatch, tmp_path, capsys):
+        monkeypatch.setenv('CLAUDE_OAUTH_TOKEN_A', POOL_A)
+        tree = Tree(tmp_path)
+        server_config = _proxy_config_text(PROXY_OWN, PROXY_LAPTOP)
+        proxy_dir = self._proxy_dir(tmp_path, server_config)
+        printed = _write(tree.claude_projects / '-home-x-proj' / 'sid-proxy.jsonl', [_line_with(server_config)])
+
+        with StubMcpServer(stateful=True, payload={'id': 'esc-1', 'status': 'pending'}) as server:
+            argv = self._argv(tree, tmp_path, escalation_url=f'{server.url}/mcp')
+            assert sweep.main([*argv, '--cli-proxy-dir', str(proxy_dir)]) == 0
+
+        out, err = capsys.readouterr()
+        (line,) = out.splitlines()
+        counts = {hit['path']: hit['counts'] for hit in json.loads(line)['redacted']}
+        assert counts[str(printed)] == {'CLI_PROXY_CLIENT_KEY': 1, 'CLI_PROXY_ACCESS_KEY_2': 1}
+        _no_value_in(printed.read_text())
+        _no_value_in(out + err + json.dumps(_served_tool_calls(server)))
+
+    def test_a_proxy_config_that_does_not_parse_is_a_shortfall_and_every_other_live_value_is_swept(
+        self, secretless_environ, monkeypatch, tmp_path, capsys
+    ):
+        monkeypatch.setenv('CLAUDE_OAUTH_TOKEN_A', POOL_A)
+        tree = Tree(tmp_path)
+        proxy_dir = self._proxy_dir(tmp_path, f'access: {{api-keys: ["{PROXY_LAPTOP}"\n')
+        printed = _write(tree.claude_projects / '-home-x-proj' / 'sid-proxy.jsonl', [_line_with(f'key {PROXY_OWN}')])
+
+        with StubMcpServer(stateful=True, payload={'id': 'esc-1', 'status': 'pending'}) as server:
+            argv = self._argv(tree, tmp_path, escalation_url=f'{server.url}/mcp')
+            assert sweep.main([*argv, '--cli-proxy-dir', str(proxy_dir)]) == 2
+
+        out, err = capsys.readouterr()
+        (line,) = out.splitlines()
+        record = json.loads(line)
+        (problem,) = record['unswept']
+        assert str(proxy_dir / 'config.yaml') in problem
+        counts = {hit['path']: hit['counts'] for hit in record['redacted']}
+        assert counts[str(printed)] == {'CLI_PROXY_CLIENT_KEY': 1}
+        _no_value_in(printed.read_text())
+        calls = _served_tool_calls(server)
+        (shortfall,) = [arguments for _, arguments in calls if arguments['category'] == 'infra_issue']
+        assert problem in shortfall['detail']
+        assert POOL_A.encode() not in tree.pool_main.read_bytes()
+        _no_value_in(out + err + json.dumps(calls))
+
+    def test_a_host_without_a_proxy_dir_has_no_shortfall(self, secretless_environ, monkeypatch, tmp_path, capsys):
+        monkeypatch.setenv('CLAUDE_OAUTH_TOKEN_A', 'sk-ant-oat01-' + 'Un' * 17 + 'U')
+        tree = Tree(tmp_path)
+
+        assert sweep.main([*self._argv(tree, tmp_path), '--cli-proxy-dir', str(tmp_path / 'absent-proxy')]) == 0
+
+        assert self._record(capsys)['unswept'] == []
+
     def test_a_dry_run_exits_0_lists_matches_and_posts_and_changes_nothing(
         self, secretless_environ, monkeypatch, tmp_path, capsys
     ):
@@ -1178,6 +1341,7 @@ class TestHostConfigsDir:
             '--units-dir', str(empty_units),
             '--claude-projects-dir', str(claude_projects),
             '--pytest-tmp-dir', str(tmp_path / 'no-pytest'),
+            '--cli-proxy-dir', str(tmp_path / 'no-cli-proxy'),
             '--host-configs-dir', str(configs),
             '--min-age-secs', '0',
             '--no-escalation',
