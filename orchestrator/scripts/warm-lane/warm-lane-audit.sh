@@ -1010,10 +1010,17 @@ for entry in "$MOUNT"/*/; do
     # Not in $(...): plan_sync_read answers in globals, from one read of the plan.
     plan_sync_read "$entry"
     plan_task="$(plan_task_binding "$PLAN_TASK_ID" "$backing_id")"
+    # REWRITTEN is counted but never warned about: routine rebases make it the
+    # steady state of a healthy pool, and it would bury the other two.
     case "$PLAN_SYNC_STATE" in
-        STRANDED)  PLAN_STRANDED_COUNT=$((PLAN_STRANDED_COUNT + 1)) ;;
-        UNKNOWN)   PLAN_UNKNOWN_COUNT=$((PLAN_UNKNOWN_COUNT + 1)) ;;
-        REWRITTEN) PLAN_REWRITTEN_COUNT=$((PLAN_REWRITTEN_COUNT + 1)) ;;
+        STRANDED)
+            PLAN_STRANDED_COUNT=$((PLAN_STRANDED_COUNT + 1))
+            warn "lane=$name: plan_sync=STRANDED -- HEAD does not descend from the last done plan entry's commit ($PLAN_ANCHOR_ID @ $PLAN_ANCHOR_COMMIT), and no equivalent patch is in HEAD's history. Either that work is off this branch, or a rebase resolved a conflict in it and changed its diff. Do not auto-repair the ref: a wrong repoint destroys the evidence of which commits belong here. Investigate and escalate. See HEADROOM plan_stranded." ;;
+        UNKNOWN)
+            PLAN_UNKNOWN_COUNT=$((PLAN_UNKNOWN_COUNT + 1))
+            warn "lane=$name: plan_sync=UNKNOWN ($PLAN_SYNC_CAUSE) -- the plan could not be judged, so nothing is known about this lane's ref.${PLAN_SYNC_DETAIL:+ Reader stderr: \"$PLAN_SYNC_DETAIL\".} See HEADROOM plan_unknown." ;;
+        REWRITTEN)
+            PLAN_REWRITTEN_COUNT=$((PLAN_REWRITTEN_COUNT + 1)) ;;
     esac
     if [ "$plan_task" = "MISMATCH" ]; then
         PLAN_MISMATCH_COUNT=$((PLAN_MISMATCH_COUNT + 1))
