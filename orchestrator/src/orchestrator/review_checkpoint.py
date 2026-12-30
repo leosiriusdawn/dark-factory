@@ -171,7 +171,9 @@ def _triaged_task_ids(findings: Sequence[dict], triage: Triage) -> list[str]:
 MAX_FILINGS_PER_REVIEW = 3
 """The deep reviewer's filing cap per review: a prompt instruction, measured after the fact by tasks_filed."""
 
-_NOTHING_LANDED = ReviewBacklog(unreviewed=(), landings_since_full=0, last_full_at=None, reviewed_through=0)
+_NOTHING_LANDED = ReviewBacklog(
+    unreviewed=(), landings_since_run=0, landings_since_full=0, last_full_at=None, reviewed_through=0,
+)
 
 
 class ReviewCheckpoint:
@@ -270,6 +272,7 @@ class ReviewCheckpoint:
             landings_covered=(
                 len(backlog.unreviewed) if mode is ReviewMode.FOCUSED else backlog.landings_since_full
             ),
+            conclusive=not report.parse_failed,
             finished_at=datetime.now(UTC),
         )
         self._runs.append(run)

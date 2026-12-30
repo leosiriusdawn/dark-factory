@@ -1,9 +1,10 @@
 """When the review checkpoint is due, derived from run events.
 
 The backlog is the merge landings, the merge_finalized rows whose request
-advanced main, after the watermark the newest review_checkpoint_run row
-records.  Both live in runs.db, so the count survives a restart and adds up
-across every orchestrator run that wrote to it.
+advanced main, after the watermarks the review_checkpoint_run rows record.
+Every run uses up its trigger, but only a conclusive one marks its landings
+reviewed.  Both kinds of row live in runs.db, so the count survives a restart
+and adds up across every orchestrator run that wrote to it.
 """
 
 from __future__ import annotations
@@ -53,6 +54,8 @@ class ReviewRun:
     reviewed_through: int
     """The events-table id of the newest landing the review covered."""
     landings_covered: int
+    conclusive: bool
+    """Whether the reviewer reported its findings; an inconclusive run's landings stay unreviewed."""
     finished_at: datetime
 
     def event_data(self) -> dict[str, Any]:
@@ -66,10 +69,12 @@ class ReviewRun:
             'cost_usd': self.cost_usd,
             'reviewed_through': self.reviewed_through,
             'landings_covered': self.landings_covered,
+            'conclusive': self.conclusive,
         }
 
     @classmethod
     def from_event(cls, row: dict) -> ReviewRun:
+        """Decode a review_checkpoint_run row; one written before `conclusive` existed counts as conclusive."""
         data = row['data']
         return cls(
             review_id=data['review_id'],
@@ -80,6 +85,7 @@ class ReviewRun:
             cost_usd=data['cost_usd'],
             reviewed_through=data['reviewed_through'],
             landings_covered=data['landings_covered'],
+            conclusive=data.get('conclusive', True),
             finished_at=datetime.fromisoformat(row['timestamp']),
         )
 
@@ -92,13 +98,16 @@ class Landing:
 
 @dataclass(frozen=True)
 class ReviewBacklog:
-    """The landings no review has covered yet, and how long since the last full review."""
+    """The landings no conclusive review has covered yet, and what has landed since reviews last ran."""
 
     unreviewed: tuple[Landing, ...]
+    landings_since_run: int
+    """The landings after the newest run of either mode, conclusive or not."""
     landings_since_full: int
+    """The landings after the newest full run, conclusive or not."""
     last_full_at: datetime | None
     reviewed_through: int
-    """The newest review's watermark, 0 when no review has run."""
+    """The newest conclusive run's watermark, 0 when there is none."""
 
     @property
     def merges(self) -> tuple[str, ...]:
@@ -113,7 +122,7 @@ class ReviewBacklog:
     def due(self, review: ReviewConfig, now: datetime) -> ReviewMode | None:
         if self._full_due(review, now):
             return ReviewMode.FULL
-        if len(self.unreviewed) >= review.interval:
+        if self.landings_since_run >= review.interval:
             return ReviewMode.FOCUSED
         return None
 
@@ -134,12 +143,12 @@ def read_review_backlog(store: EventStore, *, also_ran: Iterable[ReviewRun] = ()
     reviewed" or "nothing landed".
     """
     runs = _runs(store, also_ran)
-    newest = _newest(runs)
     newest_full = _newest(run for run in runs if run.mode is ReviewMode.FULL)
-    full_through = newest_full.reviewed_through if newest_full else 0
-    reviewed_through = newest.reviewed_through if newest else 0
+    run_through = _watermark(_newest(runs))
+    full_through = _watermark(newest_full)
+    reviewed_through = _watermark(_newest(run for run in runs if run.conclusive))
     rows = store.fetch_events_by_type_all_runs(
-        EventType.merge_finalized, after_id=full_through, fire_safe=False,
+        EventType.merge_finalized, after_id=min(full_through, reviewed_through), fire_safe=False,
     )
     landings = [
         Landing(row['id'], row['data'].get('merge_sha'))
@@ -147,8 +156,9 @@ def read_review_backlog(store: EventStore, *, also_ran: Iterable[ReviewRun] = ()
         if row['data'].get('state') in _LANDING_STATES
     ]
     return ReviewBacklog(
-        unreviewed=tuple(landing for landing in landings if landing.event_id > reviewed_through),
-        landings_since_full=len(landings),
+        unreviewed=_after(landings, reviewed_through),
+        landings_since_run=len(_after(landings, run_through)),
+        landings_since_full=len(_after(landings, full_through)),
         last_full_at=newest_full.finished_at if newest_full else None,
         reviewed_through=reviewed_through,
     )
@@ -168,3 +178,11 @@ def _identity(run: ReviewRun) -> tuple[str, ReviewMode, int]:
 
 def _newest(runs: Iterable[ReviewRun]) -> ReviewRun | None:
     return max(runs, key=lambda run: (run.reviewed_through, run.finished_at), default=None)
+
+
+def _watermark(run: ReviewRun | None) -> int:
+    return run.reviewed_through if run else 0
+
+
+def _after(landings: Iterable[Landing], watermark: int) -> tuple[Landing, ...]:
+    return tuple(landing for landing in landings if landing.event_id > watermark)
