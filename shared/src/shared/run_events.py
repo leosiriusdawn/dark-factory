@@ -560,9 +560,12 @@ class EventType(StrEnum):
     merge_suspended = 'merge_suspended'
     # One review checkpoint that RAN (task 5343); a skipped or capped review
     # emits nothing.  Payload: {review_id, mode, findings_count, tasks_filed,
-    # cost_usd, reviewed_through, landings_covered}, where reviewed_through is
-    # the events-table id of the newest 'done' merge_finalized row the review
-    # covered.  Serializer:
+    # tasks_amended, cost_usd, reviewed_through, landings_covered, conclusive},
+    # where reviewed_through is the events-table id of the newest 'done'
+    # merge_finalized row the review covered.  conclusive is false when the
+    # reviewer reported no findings (task 15585): the run used up its trigger,
+    # but its landings stay unreviewed.  Rows without the key count as
+    # conclusive.  Serializer:
     # orchestrator/src/orchestrator/review_cadence.py::ReviewRun.event_data;
     # reader: orchestrator/src/orchestrator/review_cadence.py::read_review_backlog.
     review_checkpoint_run = 'review_checkpoint_run'

@@ -307,6 +307,20 @@ class TestALegsCommandTimeout:
         assert _logged(project.repo, 'suite-ran')() is not None
         assert list(project.git_ops().worktree_base.glob(f'{_BAND}*')) == []
 
+    @pytest.mark.parametrize(('test_command', 'passes'), [('echo suite-ran', True), ('echo suite-ran; exit 1', False)])
+    async def test_the_result_names_the_directory_its_legs_logged_to(
+        self, project: Project, test_command: str, passes: bool,
+    ) -> None:
+        result = await project.run(test_command=test_command)
+
+        assert result.verify.passed is passes
+        assert result.log_dir is not None
+        assert result.log_dir.is_dir()
+        assert result.log_dir.parent == verify_logs_dir(project.repo) / 'review-phase1'
+        logged = _logged(project.repo, 'suite-ran')()
+        assert logged is not None
+        assert logged.is_relative_to(result.log_dir)
+
     @_reaches_its_timeout
     @pytest.mark.parametrize(('configured_retries', 'runs'), [(2, 2), (1, 2), (0, 1)])
     async def test_a_timed_out_run_is_retried_at_most_once(
@@ -422,7 +436,9 @@ _PASSED = Phase1Result(
     ),
     provisioned=True,
 )
-_FAILED = replace(_PASSED, verify=replace(_PASSED.verify, passed=False, summary='two-red-summary'))
+_FAILED = replace(_PASSED, verify=replace(
+    _PASSED.verify, passed=False, summary='two-red-summary', test_leg_failed=True,
+))
 
 
 def _render(result: Phase1Result) -> str:
@@ -454,6 +470,20 @@ class TestRendering:
             _COMMIT, str(_CHECKOUT), 'FAILED', 'two-red-summary', 'test-tail', 'lint-tail', 'type-tail',
         ]) == []
         assert 'HEAD-OF-TESTS' not in text
+
+    def test_a_failure_is_shown_even_when_a_long_passing_module_reported_after_it(self) -> None:
+        passing_module = 'tests/b.py::test_c PASSED\n' * 400
+        red = replace(_FAILED, verify=replace(
+            _FAILED.verify, test_output=f'FAILED tests/a.py::test_b - boom\n{passing_module}',
+        ))
+
+        assert 'tests/a.py::test_b' in _render(red)
+
+    def test_a_result_with_leg_logs_says_where_they_are(self) -> None:
+        log_dir = Path('/srv/logs/review-phase1/stamp-dddddddddddd')
+
+        assert str(log_dir) in _render(replace(_FAILED, log_dir=log_dir))
+        assert 'whole output' not in _render(_FAILED)
 
     def test_a_failed_pre_test_commands_output_appears(self) -> None:
         setup = PreTestCommandResult(

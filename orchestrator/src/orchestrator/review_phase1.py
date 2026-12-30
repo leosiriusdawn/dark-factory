@@ -29,9 +29,6 @@ from orchestrator.verify import VerifyResult, provision_background_tree, run_ful
 
 logger = logging.getLogger(__name__)
 
-_TEST_TAIL_CHARS = 3000
-_LINT_TAIL_CHARS = 2000
-_TYPE_TAIL_CHARS = 2000
 _KILLED_TAIL_CHARS = 3000
 _MAX_TIMEOUT_RETRIES = 1  # docs/module-verify-budgets.md, rule (h)
 
@@ -61,13 +58,18 @@ class KilledLeg:
 
 @dataclass(frozen=True)
 class Phase1Result:
-    """What Phase 1 found at *commit*; ``provisioned`` is False when the tree's provisioning command failed."""
+    """What Phase 1 found at *commit*.
+
+    ``provisioned`` is False when the tree's provisioning command failed;
+    ``log_dir`` is where each leg's whole output was streamed.
+    """
 
     commit: str
     verify: VerifyResult
     provisioned: bool
     pre_test: tuple[PreTestCommandResult, ...] = ()
     killed_legs: tuple[KilledLeg, ...] = ()
+    log_dir: Path | None = None
 
 
 Phase1Runner = Callable[[str | None, EventStore | None], Awaitable[Phase1Result]]
@@ -106,6 +108,7 @@ async def run_phase1(
     killed_legs = await asyncio.to_thread(_killed_legs, verify)
     return Phase1Result(
         commit=sha, verify=verify, provisioned=provisioned, pre_test=pre_test, killed_legs=killed_legs,
+        log_dir=leg_logs.root,
     )
 
 
@@ -146,7 +149,7 @@ async def _main_tip(config: OrchestratorConfig, git_ops: GitOps) -> str:
 def render_phase1(result: Phase1Result, *, checkout: Path) -> str:
     """The reviewer prompt's Phase 1 section; *checkout* is the live tree the reviewer reads."""
     verify = result.verify
-    section = f"""\
+    return f"""\
 ## Phase 1 Results (Mechanical Verification)
 
 These tests/lint/typecheck results were run automatically. Use them as input —
@@ -158,6 +161,15 @@ names with `git show {result.commit}:<path>`.
 
 **Status:** {'PASSED' if verify.passed else 'FAILED'}
 **Summary:** {verify.summary}
+{render_phase1_evidence(result)}"""
+
+
+def render_phase1_evidence(result: Phase1Result) -> str:
+    """What Phase 1 recorded beyond its verdict: where its logs are, setup failures, killed legs and the failing output."""
+    section = ''
+    if result.log_dir is not None:
+        section += f"""
+Each check's whole output is under `{result.log_dir}`.
 """
     if not result.provisioned:
         section += """
@@ -166,10 +178,8 @@ tree's environment and not from the code under review.
 """
     section += render_pre_test_section(result.pre_test)
     section += ''.join(_killed_leg_section(leg) for leg in result.killed_legs)
-    if not verify.passed:
-        section += _output_tail('Test Output', verify.test_output, _TEST_TAIL_CHARS)
-        section += _output_tail('Lint Output', verify.lint_output, _LINT_TAIL_CHARS)
-        section += _output_tail('Type Check Output', verify.type_output, _TYPE_TAIL_CHARS)
+    if not result.verify.passed:
+        section += f'\n{result.verify.failure_report()}\n'
     return section
 
 
@@ -186,15 +196,15 @@ def _killed_leg_section(leg: KilledLeg) -> str:
 
 It was killed before it reported a result, so its output stops where it died.
 {superseded}
-{full_log}""" + (_output_tail(f'Output of `{leg.unit}`', leg.output_tail, _KILLED_TAIL_CHARS) or 'No output was kept.\n')
+{full_log}""" + (_killed_output_tail(leg) or 'No output was kept.\n')
 
 
-def _output_tail(title: str, output: str, limit: int) -> str:
-    if not output:
+def _killed_output_tail(leg: KilledLeg) -> str:
+    if not leg.output_tail:
         return ''
     return f"""
-### {title} (last {limit} chars)
+### Output of `{leg.unit}` (last {_KILLED_TAIL_CHARS} chars)
 ```
-{output[-limit:]}
+{leg.output_tail}
 ```
 """

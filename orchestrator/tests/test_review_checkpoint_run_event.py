@@ -138,6 +138,7 @@ async def test_a_focused_review_that_ran_writes_one_row_describing_it(
         'cost_usd': 3.5,
         'reviewed_through': newest_at_start,
         'landings_covered': 2,
+        'conclusive': True,
     }]
 
 

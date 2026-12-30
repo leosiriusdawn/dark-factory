@@ -1163,6 +1163,7 @@ class TestLayeredConfig:
         assert config.models.architect == 'opus'
         assert config.effort.architect == 'xhigh'
         assert config.max_turns.architect == 180
+        assert config.max_turns.deep_reviewer == 180
 
     @pytest.mark.parametrize('role', ['implementer', 'debugger', 'merger', 'deep_reviewer'])
     def test_packaged_effort_default_is_xhigh(self, tmp_path, role):

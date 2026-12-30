@@ -533,6 +533,11 @@ For a normal task, `TaskWorkflow._drive()`
    count is read from run events
    (`orchestrator/src/orchestrator/review_cadence.py::read_review_backlog`),
    so restarts do not reset it.
+   A review whose reviewer reports no findings list (it hit its turn or budget
+   cap, or its output does not parse) is inconclusive: its run row says
+   `conclusive: false`. It uses up its trigger, so the next review waits for new
+   landings, but its own landings stay in the next focused review's scope until a
+   conclusive review of either mode covers them.
    The checkpoint's Phase 1 runs the project's full verification on one
    commit of main (a focused review's window tip, else main's tip) in a
    throwaway `_reviewphase1-<hex>` worktree, so a landing during the run
@@ -545,6 +550,10 @@ For a normal task, `TaskWorkflow._drive()`
    (`orchestrator/src/orchestrator/review_pre_test.py`). Each leg run killed
    at its command timeout, one that a retry replaced included, reaches the
    reviewer and the saved report with its last output and the path of its log.
+   A red Phase 1 that no reviewer verdict carries, that of a review skipped for
+   capped accounts or ended by an error included, is filed as one level-1
+   escalation under `review-phase1`
+   (`orchestrator/src/orchestrator/review_phase1_escalation.py::file_unheard_phase1`).
    If the worktree cannot be made, the review does not run, and the next landing
    checks again.
 7. **MERGE.** `_submit_to_merge_queue()` hands the branch to the merge lane
@@ -887,7 +896,7 @@ most for reasoning about safety:
 | `judge` | Post-EXECUTE-iteration, evals only (never in production) | Read-only completion verdict on the diff vs. the plan; sandboxed | sonnet / medium / $0.50 / 15 |
 | `merger` | Merge-conflict resolution | Conservative conflict resolution with a drop-aware protocol | opus / xhigh / $5 / 50 |
 | `steward` | ESCALATED (persistent, per task) | L0 escalation handling; the only role that may set task status | opus / high / $5 / 100 |
-| `deep_reviewer` | ReviewCheckpoint (every ~40 merges) | Cross-task integration review; can file its own tasks/escalations | opus / xhigh / $15 / 100 |
+| `deep_reviewer` | ReviewCheckpoint (every ~40 merges) | Cross-task integration review; can file its own tasks/escalations | opus / xhigh / $15 / 180 |
 | `simple_task` | Fast path (`complexity='simple'`) | Single-agent explore → plan → implement → commit; sandboxed | sonnet / high / $2.50 / 50 |
 | `leaf_owner` | Leaf-owner path (`execution_path='leaf_owner'`) | One session plans, implements and self-checks a band leaf; sandboxed | opus / max / $25 / 200 (4 h absolute cap, `invocation_timeout_by_role`) |
 | `module_tagger` (retired) | None: deleted by task 4523 (`plans/module-tagger-retirement-prd.md`) | Formerly predicted `metadata.files` for module-lock prediction; the name survives only in historical `runs.db` invocation rows and old `model_overrides` pins | — |
