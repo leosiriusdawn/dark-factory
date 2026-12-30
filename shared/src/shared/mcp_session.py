@@ -6,9 +6,10 @@ caller injects, and one ``client_op_id`` per logical call to a mutating task
 tool. Each post goes through an injectable :data:`McpPost`, so a process that
 owns its egress brings it: the dashboard passes its pooled, cancel-shielded
 client (``dashboard/src/dashboard/data/memory.py::mcp_tool_call``), and the
-default opens a fresh client per post. :class:`SyncMcpSession` serves
-scripts: one handshake per ``with`` block, no retries; its ``call_tool``
-answers the tool's reply dict and its ``call_tool_payload`` any JSON value. :class:`McpToolSession`
+default opens a fresh client per post on the process-wide TLS context.
+:class:`SyncMcpSession` serves scripts: one handshake per ``with`` block, no
+retries; its ``call_tool`` answers the tool's reply dict and its
+``call_tool_payload`` any JSON value. :class:`McpToolSession`
 is its async counterpart, an ``async with`` over :class:`McpSession` whose
 ``call_tool`` answers the tool's reply dict. All three send the one
 handshake :func:`_initialize_params` spells, with an injected
@@ -35,7 +36,12 @@ import httpx
 
 from shared.mcp_envelope import EnvelopeShape, tool_payload
 from shared.mcp_idempotency import maybe_inject_client_op_id
-from shared.mcp_post import MCP_POST_HEADERS, decode_mcp_response_body, mcp_endpoint_url
+from shared.mcp_post import (
+    MCP_POST_HEADERS,
+    decode_mcp_response_body,
+    mcp_endpoint_url,
+    open_mcp_client,
+)
 
 __all__ = [
     'MCP_PROTOCOL_VERSION',
@@ -68,6 +74,9 @@ retry schedule itself.
 # A handshake post's ceiling; a call with a shorter budget bounds it instead.
 _INITIALIZE_TIMEOUT_SECONDS = 30.0
 _NOTIFY_TIMEOUT_SECONDS = 10.0
+
+# Decoding costs about 8 ms per MB, so an inline decode stays near 2 ms.
+_OFF_LOOP_DECODE_BYTES = 256 * 1024
 
 
 class McpFailureKind(enum.StrEnum):
@@ -197,7 +206,12 @@ def _detached(params: Mapping[str, Any] | None) -> dict[str, Any] | None:
     return copied
 
 
-def _decoded(method: str, resp: httpx.Response) -> Any:
+def _decoded(
+    method: str,
+    resp: httpx.Response,
+    *,
+    object_hook: Callable[[dict[str, Any]], Any] | None = None,
+) -> Any:
     try:
         resp.raise_for_status()
     except httpx.HTTPStatusError as exc:
@@ -207,18 +221,39 @@ def _decoded(method: str, resp: httpx.Response) -> Any:
             status=resp.status_code,
         ) from exc
     try:
-        return decode_mcp_response_body(resp)
+        return decode_mcp_response_body(resp, object_hook=object_hook)
     except ValueError as exc:
         raise McpCallError(
             McpFailureKind.UNDECODABLE, f'MCP {method} answer could not be decoded: {exc}',
         ) from exc
 
 
+def _release_gil(obj: dict[str, Any]) -> dict[str, Any]:
+    """An identity ``object_hook`` that lets other threads run between JSON objects.
+
+    json's C scanner holds the GIL for a whole parse; only a Python-level call
+    per object lets the loop thread in. Never drop it from a worker-thread
+    decode or replace it with a C callable: the loop would stall as if it
+    decoded inline.
+    """
+    return obj
+
+
+async def _decoded_without_holding_loop(method: str, resp: httpx.Response) -> Any:
+    if len(resp.content) < _OFF_LOOP_DECODE_BYTES:
+        return _decoded(method, resp)
+    return await asyncio.to_thread(_decoded, method, resp, object_hook=_release_gil)
+
+
 async def _fresh_client_post(
     endpoint: str, message: dict[str, Any], headers: dict[str, str], timeout: float,
 ) -> httpx.Response:
-    """The default :data:`McpPost`: a fresh ``httpx.AsyncClient`` per post."""
-    async with httpx.AsyncClient(follow_redirects=True) as client:
+    """The default :data:`McpPost`: a fresh client per post on the process-wide TLS context.
+
+    Not pooled, because a native asyncio cancel strands a pooled connection
+    for the life of the process (``dashboard/src/dashboard/http_pool.py``).
+    """
+    async with open_mcp_client() as client:
         return await client.post(endpoint, json=message, headers=headers, timeout=timeout)
 
 
@@ -256,13 +291,16 @@ class McpSession:
     single-attempt session polling a stopped server does not warn per poll.
 
     *post* carries every exchange (see :data:`McpPost`); the default opens a
-    fresh ``httpx.AsyncClient`` per post. Each post is bounded by the call's
+    fresh ``httpx.AsyncClient`` per post on the process-wide TLS context
+    (:func:`shared.mcp_post.open_mcp_client`). Each post is bounded by the call's
     *timeout*, the handshake's too: ``initialize`` at ``min(timeout, 30)`` and
     its notification at ``min(timeout, 10)``.
 
     ``call_tool`` returns the JSON-RPC body as the server sent it, a JSON-RPC
     error or ``result.isError`` reply included: reading the tool's verdict is
     :func:`read_tool_payload`'s job, or ``shared.mcp_envelope.parse_tool_result``'s.
+    A large reply is decoded off the event loop (INV-8,
+    ``docs/legibility/design-invariants.md``).
     """
 
     def __init__(
@@ -357,12 +395,17 @@ class McpSession:
         logger.info('MCP session initialized (session_id=%s)', self._session_id)
 
     async def _exchange(self, message: dict[str, Any], timeout: float) -> Any:
-        """POST *message* once and decode the answer, capturing a minted session id."""
+        """POST *message* once and decode the answer, capturing a minted session id.
+
+        The id is captured only while the session is the one *message* was
+        sent on: a concurrent call may have replaced it during either await.
+        """
         method = message['method']
+        sent_session_id = self._session_id
         resp = await self._post(method, message, timeout, transient_statuses=_RETRYABLE_STATUS)
-        result = _decoded(method, resp)
+        result = await _decoded_without_holding_loop(method, resp)
         session_id = resp.headers.get('mcp-session-id')
-        if session_id:
+        if session_id and self._session_id == sent_session_id:
             self._session_id = session_id
         return result
 
@@ -515,7 +558,7 @@ class McpToolSession:
         self._session: McpSession | None = None
 
     async def __aenter__(self) -> McpToolSession:
-        self._client = httpx.AsyncClient(follow_redirects=True, timeout=self._timeout)
+        self._client = open_mcp_client(timeout=self._timeout)
         self._session = McpSession(self._base_url, client_name=self._client_name, post=self._pooled_post)
         try:
             await self._session.initialize()

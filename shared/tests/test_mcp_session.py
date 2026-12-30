@@ -10,9 +10,13 @@ script, so no ``httpx.AsyncClient`` is involved at all.
 """
 from __future__ import annotations
 
+import asyncio
 import copy
 import json
 import logging
+import ssl
+import threading
+import time
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -34,7 +38,12 @@ from shared.mcp_session import (
     read_tool_payload,
     tool_records,
 )
-from shared.testing_mcp_stub import StubAnswer, StubMcpServer, wrapped_tool_reply_body
+from shared.testing_mcp_stub import (
+    StubAnswer,
+    StubMcpServer,
+    tool_reply_body,
+    wrapped_tool_reply_body,
+)
 
 pytestmark = pytest.mark.medium
 
@@ -514,6 +523,26 @@ class TestAgainstStubServer:
 
         assert excinfo.value.kind is McpFailureKind.UNDECODABLE
 
+    async def test_gathered_calls_build_at_most_one_tls_context(self, monkeypatch):
+        """At most one, not exactly one: an earlier test in this process may have built it."""
+        built: list[ssl.SSLContext] = []
+        create_default_context = ssl.create_default_context
+
+        def recording(*args: Any, **kwargs: Any) -> ssl.SSLContext:
+            built.append(create_default_context(*args, **kwargs))
+            return built[-1]
+
+        monkeypatch.setattr(ssl, 'create_default_context', recording)
+        ids = [str(i) for i in range(5)]
+        with StubMcpServer(stateful=False) as server:
+            session = McpSession(server.url, client_name='c')
+            await session.initialize()
+            await asyncio.gather(*(session.call_tool('get_task', {'id': i}) for i in ids))
+            arrived = server.tool_call_arguments('get_task')
+
+        assert sorted(arguments['id'] for arguments in arrived) == ids
+        assert len(built) <= 1
+
 
 # ---------------------------------------------------------------------------
 # An injected post carries every exchange (task 6722)
@@ -583,6 +612,135 @@ class TestInjectedPost:
 
         assert excinfo.value.kind is McpFailureKind.TRANSPORT
         assert excinfo.value.__cause__ is refused
+
+
+# ---------------------------------------------------------------------------
+# Large replies
+# ---------------------------------------------------------------------------
+
+_MANY_OBJECTS = {'tasks': [{'id': i, 'm': {'a': 1}} for i in range(40_000)]}
+
+
+class _DecodeProbe(httpx.Response):
+    """A response whose ``json()`` publishes its decoding thread's CPU clock and span."""
+
+    decoding_clock: int | None = None
+    cpu_started = 0.0
+    cpu_ended = 0.0
+
+    def json(self, **kwargs: Any) -> Any:
+        clock = time.pthread_getcpuclockid(threading.get_ident())
+        self.cpu_started = time.clock_gettime(clock)
+        self.decoding_clock = clock
+        try:
+            return super().json(**kwargs)
+        finally:
+            self.decoding_clock = None
+            self.cpu_ended = time.clock_gettime(clock)
+
+    def is_mid_decode(self, cpu_reading: float) -> bool:
+        quarter = (self.cpu_ended - self.cpu_started) / 4
+        return self.cpu_started + quarter < cpu_reading < self.cpu_ended - quarter
+
+
+def _large_response(content: bytes) -> _DecodeProbe:
+    return _DecodeProbe(
+        200,
+        content=content,
+        headers={'content-type': 'application/json'},
+        request=httpx.Request('POST', f'{BASE_URL}/mcp'),
+    )
+
+
+class _HeldDecode(httpx.Response):
+    """A large reply from session *session_id* whose ``json()`` waits for ``release``."""
+
+    def __init__(self, session_id: str) -> None:
+        super().__init__(
+            200,
+            content=json.dumps(tool_reply_body(_MANY_OBJECTS)).encode(),
+            headers={'content-type': 'application/json', 'mcp-session-id': session_id},
+            request=httpx.Request('POST', f'{BASE_URL}/mcp'),
+        )
+        self.release = threading.Event()
+
+    def json(self, **kwargs: Any) -> Any:
+        self.release.wait()
+        return super().json(**kwargs)
+
+
+async def _call_sampling_decode(resp: _DecodeProbe) -> tuple[dict, list[float]]:
+    """The reply, and the decoding thread's CPU clock as each loop turn during the decode read it."""
+    session = McpSession(BASE_URL, client_name='x', post=_Recorder([*_handshake(), resp]))
+    call = asyncio.create_task(session.call_tool('get_tasks', {}))
+    readings: list[float] = []
+    while not call.done():
+        await asyncio.sleep(0)
+        clock = resp.decoding_clock
+        if clock is not None:
+            readings.append(time.clock_gettime(clock))
+    return await call, readings
+
+
+class TestLargeReply:
+    async def test_the_loop_turns_in_the_middle_of_a_large_decode(self):
+        """Structural, not timed: a loop turn must land mid-way through the decode's own CPU progress.
+
+        One ``json.loads`` that holds the GIL throughout lets no turn land
+        there, whichever thread runs it, so decoding on the loop and a plain
+        ``asyncio.to_thread`` both fail. The few attempts are for a host so
+        loaded that the loop thread is not scheduled during one decode.
+        """
+        expected = tool_reply_body(_MANY_OBJECTS)
+        content = json.dumps(expected).encode()
+        turned_mid_decode = False
+        for _ in range(5):
+            resp = _large_response(content)
+            body, readings = await _call_sampling_decode(resp)
+            assert body == expected
+            turned_mid_decode = any(resp.is_mid_decode(reading) for reading in readings)
+            if turned_mid_decode:
+                break
+
+        assert turned_mid_decode
+
+    async def test_a_large_sse_reply_decodes_to_the_json_rpc_body(self):
+        with StubMcpServer(stateful=True, payload=_MANY_OBJECTS) as server:
+            body = await McpSession(server.url, client_name='c').call_tool('get_tasks', {})
+
+        assert body['jsonrpc'] == '2.0'
+        assert body['result']['structuredContent'] == _MANY_OBJECTS
+
+    async def test_a_large_undecodable_body_is_a_typed_failure(self):
+        recorder = _Recorder([*_handshake(), _large_response(b'x' * 2_000_000)])
+        with pytest.raises(McpCallError) as excinfo:
+            await McpSession(BASE_URL, client_name='x', post=recorder).call_tool('get_tasks', {})
+
+        assert excinfo.value.kind is McpFailureKind.UNDECODABLE
+
+    async def test_a_reply_decoded_after_its_session_was_replaced_keeps_the_new_session(self):
+        held = _HeldDecode('old')
+        recorder = _Recorder([
+            *_handshake('old'), held,
+            httpx.ConnectError('server restarting'),
+            *_handshake('new'), _response(), _response(),
+        ])
+        session = McpSession(BASE_URL, client_name='x', post=recorder)
+        slow_call = asyncio.create_task(session.call_tool('get_tasks', {}))
+        try:
+            while len(recorder.posts) < 3:
+                await asyncio.sleep(0)
+            with pytest.raises(McpCallError):
+                await session.call_tool('get_status', {})
+            await session.call_tool('get_status', {})
+            assert not slow_call.done()
+        finally:
+            held.release.set()
+        await slow_call
+
+        assert session.session_id == 'new'
+        await session.call_tool('get_status', {})
+        assert recorder.posts[-1].headers['Mcp-Session-Id'] == 'new'
 
 
 @pytest.mark.timing(reason="the per-post timeout a cold session's handshake hands its post is the behaviour under test")
