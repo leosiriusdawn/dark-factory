@@ -142,10 +142,17 @@ class Checkout:
 
 
 def _beneath(path: str, top: str) -> str | None:
-    """*path* relative to *top* by text, '.' for *top* itself; None when it does not start there."""
-    if path == top:
-        return '.'
-    return path[len(top) + 1:] if path.startswith(f'{top}/') else None
+    """*path* relative to *top*, '.' for *top* itself; None when its names do not start with *top*'s.
+    Both are absolute."""
+    names, top_names = _names(path), _names(top)
+    if names[:len(top_names)] != top_names:
+        return None
+    return '/'.join(names[len(top_names):]) or '.'
+
+
+def _names(path: str) -> list[str]:
+    """What *path* steps through, '..' among them; a repeated '/' and a '.' name nothing."""
+    return [name for name in path.split('/') if name not in ('', '.')]
 
 
 @dataclass(frozen=True)
@@ -967,7 +974,7 @@ def _certain_path(given: str, started_ns: int, *, found: bool) -> str | None:
     unit asked for that directory's own '..', which every directory has, and did not find it: the
     kernel's walk ended there. Missing now does not say so by itself: the kernel's directories come and
     go, and one mounted for the unit alone was never here. None otherwise."""
-    names = [name for name in given.split('/') if name not in ('', '.')]
+    names = _names(given)
     if '..' not in names:
         return '/' + '/'.join(names)
     beyond_last_up = len(names) - names[::-1].index('..')
