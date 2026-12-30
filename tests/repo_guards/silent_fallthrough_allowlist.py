@@ -6,8 +6,9 @@ WARNING or above, or re-raise it), not listed here.
 
 An entry that must be added anyway tolerates one violation, and it also needs an
 INV-12 declaration in tests/repo_guards/test_repo_guards_governed_lists.py.
-This list's declaration was removed with its last entry, and no test catches an
-entry added without one.
+This list's declaration was removed with its last entry.  Until a new one takes
+its place, test_the_undeclared_silent_fallthrough_allowlist_is_empty there fails
+on any entry.
 
 Ratchet contract
 ----------------

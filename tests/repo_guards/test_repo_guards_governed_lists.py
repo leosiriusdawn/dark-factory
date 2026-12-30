@@ -12,6 +12,7 @@ import governed_list_agreement
 import loop_blocking_allowlist
 import pytest
 import shared_leaf_spellings_allowlist
+import silent_fallthrough_allowlist
 import test_design_invariants_consistency as design_invariants_consistency
 from occurrence_keys import occurrence_keys
 from shared.governed_exceptions import (
@@ -201,6 +202,17 @@ def test_config_dir_overrides_follow_the_allowlist_vocabulary() -> None:
         'which borrows the Policy default, and a Debt for UNARCHIVED_GAP. Correct the override '
         'in this module, or the row in config_dir_archival_allowlist.py:\n  '
         + '\n  '.join(mismatches)
+    )
+
+
+def test_the_undeclared_silent_fallthrough_allowlist_is_empty() -> None:
+    entries = silent_fallthrough_allowlist.ALLOWLIST_ENTRIES
+    assert not entries, (
+        'silent_fallthrough_allowlist.ALLOWLIST_ENTRIES has entries but no INV-12 declaration. '
+        'Fix each site instead: log its error at WARNING or above, or re-raise it. If a site '
+        'has to stay tolerated, replace this test with a governed_exceptions(...) declaration '
+        'of that list, which gives every entry an owner or a ratified policy:\n  '
+        + '\n  '.join(occurrence_keys(entry[:3] for entry in entries))
     )
 
 
