@@ -92,13 +92,6 @@ ALLOWLIST_ENTRIES: list[tuple[str, str, str, str]] = [
     # scope.  Fixing them requires editing files in multiple packages — a
     # cross-package scope violation for this task (scope: shared/tests/ only).
     (
-        "orchestrator/src/orchestrator/dry_run_unblock.py",
-        "_capture_worktree_shas._rev_parse",
-        "92b98f5b67f9",
-        "pre-existing git subprocess inner helper: subprocess error returns "
-        "None; callers treat None as missing SHA (non-fatal)",
-    ),
-    (
         "orchestrator/src/orchestrator/harness.py",
         "Harness._schedule_coro_threadsafe._log_if_raised",
         "87f35df5cdcf",

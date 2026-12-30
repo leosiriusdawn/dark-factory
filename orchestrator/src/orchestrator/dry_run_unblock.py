@@ -412,7 +412,8 @@ async def _capture_worktree_shas(
     """Capture the HEAD and *main_branch* SHAs from the worktree via git.
 
     Fully defensive: any non-zero exit code, subprocess exception, or
-    non-repo worktree yields None for that sha — never raises.
+    non-repo worktree yields None for that sha — never raises. A subprocess
+    exception is logged at WARNING.
     Both shas are always returned (keys always present in the stamped entry)
     so the entry shape stays consistent across repo and non-repo worktrees.
     """
@@ -427,7 +428,12 @@ async def _capture_worktree_shas(
             if proc.returncode != 0:
                 return None
             return stdout.decode().strip() or None
-        except Exception:
+        except Exception as exc:
+            logger.warning(
+                'dry_run_unblock: git rev-parse %s failed in worktree %s; '
+                'the proposal is stamped without that sha: %s: %s',
+                ref, worktree, type(exc).__name__, exc,
+            )
             return None
 
     head_sha, main_sha = await asyncio.gather(_rev_parse('HEAD'), _rev_parse(main_branch))
