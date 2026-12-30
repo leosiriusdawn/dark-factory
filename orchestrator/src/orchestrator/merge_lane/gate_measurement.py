@@ -41,7 +41,11 @@ class GateId(StrEnum):
 
 
 class ProbeId(StrEnum):
-    """One member per return-code or exception arm of a gate; ``gate`` is the gate it belongs to."""
+    """One member per failed-measurement arm that decides a gate's answer; ``gate`` is that gate.
+
+    A failure that only sends the gate on to another probe decides nothing, so it
+    has no member: ``gates.py::_same_tree`` falls through to the overlap probes.
+    """
 
     gate: GateId
 
@@ -82,6 +86,7 @@ class ProbeId(StrEnum):
     already_landed_count_parse = 'already_landed.count_parse', GateId.already_landed
     already_landed_subject = 'already_landed.subject', GateId.already_landed
     already_landed_touched_set = 'already_landed.touched_set', GateId.already_landed
+    already_landed_effect = 'already_landed.effect', GateId.already_landed
     already_landed_wrapper = 'already_landed.wrapper', GateId.already_landed
 
     plan_files_rev_parse_head = 'plan_files.rev_parse_head', GateId.plan_files_touched
@@ -156,7 +161,7 @@ SUPPORTED: Mapping[ProbeId, frozenset[OnUnmeasured]] = MappingProxyType({
     ProbeId.finalize_linearity: _FLAG,
 
     ProbeId.pyright_infra: _PASS,
-    ProbeId.pyright_timeout: _PASS_OR_FLAG,
+    ProbeId.pyright_timeout: _PASS,
 
     ProbeId.overlap_rebased_from_missing: _RECHECK,
     ProbeId.overlap_rev_parse_head: _RECHECK,
@@ -168,6 +173,7 @@ SUPPORTED: Mapping[ProbeId, frozenset[OnUnmeasured]] = MappingProxyType({
     ProbeId.already_landed_count_parse: _PASS,
     ProbeId.already_landed_subject: _PASS,
     ProbeId.already_landed_touched_set: _PASS,
+    ProbeId.already_landed_effect: _PASS,
     ProbeId.already_landed_wrapper: _PASS,
 
     ProbeId.plan_files_rev_parse_head: _PASS,
@@ -230,6 +236,7 @@ UNMEASURED_POLICY: Mapping[ProbeId, OnUnmeasured] = validated_policy({
     ProbeId.already_landed_count_parse: OnUnmeasured.pass_,
     ProbeId.already_landed_subject: OnUnmeasured.pass_,
     ProbeId.already_landed_touched_set: OnUnmeasured.pass_,
+    ProbeId.already_landed_effect: OnUnmeasured.pass_,
     ProbeId.already_landed_wrapper: OnUnmeasured.pass_,
 
     ProbeId.plan_files_rev_parse_head: OnUnmeasured.pass_,

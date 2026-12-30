@@ -45,6 +45,7 @@ from orchestrator.merge_lane.gate_measurement import (
     ('pyright.timeout', GateId.post_merge_pyright),
     ('overlap.onto_diff', GateId.rebase_delta_overlap),
     ('already_landed.count', GateId.already_landed),
+    ('already_landed.effect', GateId.already_landed),
     ('plan_files.touched_set', GateId.plan_files_touched),
 ])
 def test_a_probe_names_its_gate(wire_value: str, gate: GateId):
@@ -83,16 +84,22 @@ def test_a_policy_missing_a_probe_is_refused_by_name():
         validated_policy(policy)
 
 
-def test_a_disposition_the_call_site_cannot_execute_is_refused():
-    policy = {**UNMEASURED_POLICY, ProbeId.overlap_merge_base: OnUnmeasured.pass_}
+@pytest.mark.parametrize(('probe', 'refused_row', 'supported'), [
+    (ProbeId.overlap_merge_base, OnUnmeasured.pass_, 'recheck'),
+    (ProbeId.pyright_timeout, OnUnmeasured.flag, 'pass'),
+])
+def test_a_disposition_the_call_site_cannot_execute_is_refused(
+    probe: ProbeId, refused_row: OnUnmeasured, supported: str,
+):
+    policy = {**UNMEASURED_POLICY, probe: refused_row}
 
     with pytest.raises(ValueError) as refused:
         validated_policy(policy)
 
     message = str(refused.value)
-    assert 'overlap.merge_base' in message
-    assert "'pass'" in message
-    assert 'recheck' in message
+    assert probe.value in message
+    assert repr(refused_row.value) in message
+    assert repr(supported) in message
 
 
 def test_a_valid_policy_is_returned_as_a_copy():
