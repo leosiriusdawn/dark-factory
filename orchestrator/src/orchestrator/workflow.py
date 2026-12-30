@@ -3633,10 +3633,11 @@ class TaskWorkflow:
         return self._check_plan_text_drift(Plan.from_json(plan), site=PlanTextDriftSite.RECOVERED_PLAN) is not None
 
     async def _leave_drifted_plan_for_revalidation(self) -> None:
-        """Keep the text-drifted ``initial_plan`` on disk for ``_plan()`` to revalidate, still demoting a confirmed recovered one that rulings postdate (task 7708)."""
+        """Keep the text-drifted ``initial_plan`` on disk for ``_plan()`` to revalidate, dropping the pending resume of a session that worked from it, and still demoting a confirmed recovered one that rulings postdate (task 7708)."""
         assert self.artifacts is not None and self.initial_plan is not None
         self.artifacts.write_plan(self.initial_plan)
         self.initial_plan = None
+        self._clear_pending_resume()
         plan = self.artifacts.read_plan_model()
         if self.initial_plan_origin == 'recovered' and is_confirmed(plan):
             await self._recovered_plan_awaits_rulings(plan)

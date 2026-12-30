@@ -184,6 +184,19 @@ class TestARecoveredPlanAndTheRulingsSinceItsConfirmation:
         assert run.demoted() == [[ruling_id]]
         assert run.stale_resume_attempts() == []
 
+    @pytest.mark.defect('7119-S1')
+    async def test_a_text_drifted_recovered_plan_drops_its_resume_without_any_ruling(
+        self, tmp_path, monkeypatch,
+    ):
+        run = _RecoveredRun(
+            tmp_path, monkeypatch, confirmed_at=_CONFIRMED_AFTER_THE_RULING, stamped=False,
+        )
+
+        await run.run()
+
+        assert run.demoted() == []
+        assert run.stale_resume_attempts() == []
+
     async def test_a_plan_confirmed_after_the_ruling_is_used_as_is(self, tmp_path, monkeypatch):
         run = _RecoveredRun(tmp_path, monkeypatch, confirmed_at=_CONFIRMED_AFTER_THE_RULING)
         run.resolve_a_ruling(replan=True)
