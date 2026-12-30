@@ -795,6 +795,83 @@ class TestPaths:
         _recordable(observed)
         assert observed.observations == through_root.observations
 
+    @pytest.mark.defect('followup:15603:5290500775e2e0fe')
+    @pytest.mark.parametrize(('access', 'given'), [
+        pytest.param(_absent, '{canon}/../flag', id='absent-beside-a-second-root'),
+        pytest.param(_absent, '{canon}/../ws/flag', id='absent-out-and-back-by-the-second-roots-own-name'),
+        pytest.param(_absent, '{root}/../flag', id='absent-beside-the-root'),
+        pytest.param(_absent, '{root}/sub/../../flag', id='absent-beside-the-root-through-a-directory-of-it'),
+        pytest.param(_probe, '{canon}/../../tool', id='found'),
+    ])
+    def test_a_dotdot_path_that_climbs_out_of_the_checkout_is_unresolved(
+        self, scene: _Scene, access: Callable[[str], GivenAccess], given: str,
+    ) -> None:
+        canon = _a_second_root_seen_empty(scene)
+        path = given.format(canon=canon, root=scene.root)
+
+        observed = _observe(scene, _trace(access(path)), started_ns=time.time_ns(), second_roots=(canon,))
+
+        assert observed.reasons == {R.UNRESOLVED_PATH}
+        assert observed.observations == ()
+
+    @pytest.mark.defect('followup:15603:5290500775e2e0fe')
+    def test_a_dotdot_path_that_climbs_out_is_unresolved_even_with_the_kernels_own_path_for_it(
+        self, scene: _Scene,
+    ) -> None:
+        canon = _a_second_root_seen_empty(scene)
+        read = _read(f'{canon}/../../tool', resolved=scene.host / 'tool')
+
+        observed = _observe(scene, _trace(read), started_ns=time.time_ns(), second_roots=(canon,))
+
+        assert observed.reasons == {R.UNRESOLVED_PATH}
+        assert observed.observations == ()
+
+    @pytest.mark.defect('followup:15603:5290500775e2e0fe')
+    def test_a_write_through_a_dotdot_path_that_climbs_out_names_the_file_it_touched(self, scene: _Scene) -> None:
+        canon = _a_second_root_seen_empty(scene)
+        unlink = Write('unlink', f'{canon}/../flag', None, _TRACED_PID)
+
+        observed = _observe(scene, _trace(writes=(unlink,)), started_ns=time.time_ns(), second_roots=(canon,))
+
+        assert observed.reasons == {R.WROTE_OUTSIDE}
+        assert observed.writes == (observations.UnitWrite('unlink', str(canon.parent / 'flag')),)
+
+    def test_a_path_through_a_symlink_that_leads_out_of_the_checkout_is_stored_as_given(self, scene: _Scene) -> None:
+        (scene.root / 'link').symlink_to(scene.host)
+        (scene.root / 'out').symlink_to(scene.host / 'tool')
+        accesses = (
+            _absent(f'{scene.root}/link/flag'), _read(f'{scene.root}/sub/../out', resolved=scene.host / 'tool'),
+        )
+
+        observed = _observe(scene, _trace(*accesses), started_ns=time.time_ns())
+
+        _recordable(observed)
+        assert _stored(observed) == [(K.ABSENT, 'link/flag'), (K.FILE, 'sub/../out')]
+
+    def test_a_dotdot_path_that_climbs_out_to_where_nothing_is_stored_leaves_the_unit_recordable(
+        self, scene: _Scene,
+    ) -> None:
+        accesses = _read(f'{scene.root}/../unit-tmp/scratch'), _read(f'{scene.root}/../host/tool')
+
+        observed = _observe(scene, _trace(*accesses), ignore=(str(scene.host),))
+
+        _recordable(observed)
+        assert observed.observations == ()
+
+    def test_a_dotdot_path_that_climbs_out_into_the_git_store_is_live(self, scene: _Scene) -> None:
+        observed = _observe(scene, _trace(_read(f'{scene.root}/../main.git/HEAD')))
+
+        assert observed.reasons == {R.LIVE}
+        assert [item.cause for item in observed.live] == [observations.LiveCause.GIT_STORE]
+
+    def test_a_write_to_an_output_through_a_dotdot_path_that_climbs_out_is_allowed(self, scene: _Scene) -> None:
+        count = scene.host / 'count'
+        write = Write('openat', f'{scene.root}/../host/count', str(count), _TRACED_PID)
+
+        observed = _observe(scene, _trace(writes=(write,)), outputs=frozenset({PurePosixPath(count)}))
+
+        _recordable(observed)
+
 
 def _counting_listings(listed: list[str]) -> observations.Asker:
     """An asker that notes each directory it lists in *listed*."""
