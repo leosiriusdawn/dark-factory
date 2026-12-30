@@ -28,6 +28,7 @@ from _xdist_crash_fixtures import (
     PYTEST_TRACEBACK_QUOTES_NESTED_CRASH_OUTPUT,
 )
 from click.testing import CliRunner
+from shared.lane_probe import NO_VERDICT_READ, NO_VERDICT_VARIABLE
 from shared.proc_group import pid_running
 
 from orchestrator import verify_evidence
@@ -1181,6 +1182,14 @@ class TestAuditRunCli:
         assert result.exit_code == 0, result.output
         assert 'PROJECT_ROOT' not in lane_tree.env_of('alpha')
         assert lane_tree.env_of('beta')['PROJECT_ROOT'] == '/from/verify_env'
+
+    def test_the_lanes_no_verdict_handshake_never_reaches_a_child(self, lane_tree, monkeypatch):
+        monkeypatch.setenv(NO_VERDICT_VARIABLE, NO_VERDICT_READ)
+
+        result = self._invoke(lane_tree)
+
+        assert result.exit_code == 0, result.output
+        assert NO_VERDICT_VARIABLE not in lane_tree.env_of('alpha')
 
 
 def _committed_config(monkeypatch: pytest.MonkeyPatch) -> OrchestratorConfig:

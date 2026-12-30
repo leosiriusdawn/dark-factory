@@ -23,7 +23,7 @@ import yaml
 from _git_checkouts import main_checkout_with_lane
 from _shipped_config import REPO_ROOT, shipped_config
 from click.testing import CliRunner
-from shared.lane_probe import NO_VERDICT_EXIT_STATUS
+from shared.lane_probe import NO_VERDICT_EXIT_STATUS, NO_VERDICT_READ, NO_VERDICT_VARIABLE
 
 from orchestrator.cli import main, verify_cache_observe_run_cmd
 from orchestrator.config import LaneCommand, ModuleConfig, OrchestratorConfig, load_config
@@ -1377,6 +1377,36 @@ class TestCli:
         assert result.exit_code == 0, result.output
         [line] = [line for line in result.output.splitlines() if line.startswith('# ')]
         assert 'not due' in line
+        assert sorted(store.root.iterdir()) == before
+
+    @pytest.mark.parametrize(
+        ('handshake', 'exit_status'), [(NO_VERDICT_READ, NO_VERDICT_EXIT_STATUS), (None, EXIT_COULD_NOT_RUN)],
+    )
+    def test_observe_run_at_the_retry_bound_exits_as_the_lane_reads_it(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, handshake: str | None, exit_status: int,
+    ) -> None:
+        if handshake is None:
+            monkeypatch.delenv(NO_VERDICT_VARIABLE, raising=False)
+        else:
+            monkeypatch.setenv(NO_VERDICT_VARIABLE, handshake)
+        _, lane = main_checkout_with_lane(tmp_path)
+        monkeypatch.setenv('ORCH_PROJECT_ROOT', str(lane))
+        config_path = lane / 'dark-factory-orchestrator.yaml'
+        config_path.write_text(yaml.safe_dump({'project_root': str(lane)}))
+        store = store_of(lane)
+        assert isinstance(store, ObservationStore)
+        now = datetime.now(UTC)
+        for age in (timedelta(hours=5), timedelta(hours=1)):
+            store.start_pass(now - age, Observed.YES)
+        before = sorted(store.root.iterdir())
+
+        result = CliRunner().invoke(
+            main, ['verify-cache', 'observe-run', '--every-hours', '24', '--config', str(config_path)],
+        )
+
+        assert result.exit_code == exit_status, result.output
+        [line] = [line for line in result.output.splitlines() if line.startswith('# ')]
+        assert 'bound' in line
         assert sorted(store.root.iterdir()) == before
 
 
