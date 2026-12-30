@@ -189,9 +189,10 @@ parser drops the rename and removal calls strace prints. It also resolves `..` i
 wrong behind a symbolic link, and it misses changes made through an open descriptor: strace is not asked for
 `fchmod` and `ftruncate`, and a `utimensat` that names no path is not parsed. Leaf B adds a start outside pytest,
 the parsing of writes, those three, and the path as the program gave it; a path it cannot resolve for certain
-makes the unit unrecordable. A `..` behind a directory that does not exist is certain, as the absence it is, when
-nothing above that directory changed since the unit started. In `/proc` and `/sys` change times say nothing (below),
-so there it is certain only when the test asked for that directory's own `..` and got no such file.
+makes the unit unrecordable. A `..` behind a directory that is missing when the collector looks is certain, as the
+absence it is, only when the test asked for that directory's own `..` and got no such file. That the directory is
+missing now proves nothing by itself: those of `/proc` and `/sys` come and go, and a second root may be mounted in
+the test's own namespace, where the collector does not see what the test saw.
 `df_access_classes.py::classify` stays the one table of what kind of path an access touched. The table below says
 what is stored for each kind, and is where A8 differs from A7: A7 ignores host libraries, A8 hashes them.
 

@@ -30,7 +30,7 @@ import os
 import posixpath
 import stat
 from collections.abc import Callable, Iterable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import Enum, StrEnum, auto
 from itertools import accumulate
 from pathlib import Path, PurePosixPath
@@ -407,11 +407,12 @@ class Asker:
         following it finds, its error included."""
         try:
             own = _bracketed(path, lambda found: self._reads.read_link(path) if stat.S_ISLNK(found.st_mode) else None)
-            ctimes = [_change_time(self._lies_at(path), own.found)]
+            lies_at = self._lies_at(path)
         except OSError as exc:
             return _error_answer(exc)
         fields: dict[str, Any] = {'type': _type(own.found), 'mode': stat.S_IMODE(own.found.st_mode), 'link': own.value}
-        settled = own.settled
+        ctimes = [*lies_at.link_ctimes, _change_time(lies_at.real, own.found)]
+        settled = own.settled and lies_at.settled
         if own.value is not None:
             try:
                 walked = self._walk(path)
@@ -445,12 +446,13 @@ class Asker:
         changed_at_ns = _newest((*walked.link_ctimes, _change_time(walked.real, found)), settled=walked.settled)
         return Asked(canonical_json({'type': _type(found)}), changed_at_ns)
 
-    def _lies_at(self, path: str) -> str:
+    def _lies_at(self, path: str) -> _Walked:
         """Where the inode an lstat of *path* finds lies: its directory resolved, its last name not followed."""
         directory, name = posixpath.split(path)
         if name in ('', '.', '..'):
-            return self._walk(path).real
-        return posixpath.join(self._walk(directory).real, name)
+            return self._walk(path)
+        walked = self._walk(directory)
+        return replace(walked, real=posixpath.join(walked.real, name))
 
     def _walk(self, path: str) -> _Walked:
         """*path* resolved as the kernel resolves it: each component lstat'ed, each symlink replaced
@@ -762,9 +764,9 @@ class Moment:
 
     def place(self, given: str, resolved: str | None, unit: UnitContext, *, found: bool) -> _Placed | None:
         """*given*, which *unit* found or did not, placed: resolved by the kernel's own path for it, or
-        else over directories that were real when *unit* started, as far as the first that was not
-        there then; None when neither is certain. Only the resolved path stops there: *given* is what
-        is stored and asked again."""
+        else over directories that were real when *unit* started, up to one it found missing; None
+        when neither is certain. Only the resolved path stops there: *given* is what is stored and
+        asked again."""
         certain = resolved if resolved is not None else _certain_path(given, unit.started_ns, found=found)
         if certain is None:
             return None
@@ -941,8 +943,10 @@ class _Observing:
 def _certain_path(given: str, started_ns: int, *, found: bool) -> str | None:
     """*given*, which the unit found or did not, without '.' and '..', when that is certain: every
     directory the kernel passed up to the last '..', '/' among them, is a real directory, not a
-    symlink, unchanged since the unit started. Where the first of them that is not there was not
-    there then either, the kernel's walk ended at it, and its path is the answer. None otherwise."""
+    symlink, unchanged since the unit started. One that is missing now is the answer itself where the
+    unit asked for that directory's own '..', which every directory has, and did not find it: the
+    kernel's walk ended there. Missing now does not say so by itself: the kernel's directories come and
+    go, and one mounted for the unit alone was never here. None otherwise."""
     names = [name for name in given.split('/') if name not in ('', '.')]
     if '..' not in names:
         return '/' + '/'.join(names)
@@ -952,20 +956,12 @@ def _certain_path(given: str, started_ns: int, *, found: bool) -> str | None:
         try:
             inode = os.lstat(directory)
         except FileNotFoundError:
-            return directory if _was_missing(directory, names[depth:], found=found) else None
+            return directory if names[depth:] == ['..'] and not found else None
         except OSError:
             return None
         if not stat.S_ISDIR(inode.st_mode) or _change_time(directory, inode) >= started_ns:
             return None
     return posixpath.join(passed[-1], *names[beyond_last_up:])
-
-
-def _was_missing(directory: str, beyond: list[str], *, found: bool) -> bool:
-    """Whether *directory*, missing now, was missing when the unit asked for the names *beyond* it. An
-    ordinary one was, since the directory above it is unchanged. The kernel's come and go, a process's
-    own with it, and no change time shows it. There only the unit's own answer does: it asked for the
-    directory's '..', which every directory has, and did not find it."""
-    return not is_kernel_file(directory) or (beyond == ['..'] and not found)
 
 
 def _stepped(directory: str, name: str) -> str:
