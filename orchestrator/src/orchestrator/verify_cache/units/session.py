@@ -12,7 +12,9 @@ SHARED_PATH. A replayed unit whose recording's shared observation no longer answ
 SHARED_PATH divergence, which voids the session (R1). A Rust unit's recording carries its program's
 identity and launch from the pass; a unit of a class decided at run carries no code and a launch of
 its own start. A held unit whose command differed under its recording's launch marks that recording
-as of no use to begin (A8.4 Which process does this).
+as of no use to begin (A8.4 Which process does this). A unit that runs for one of
+documents.RUN_AND_COMPARED is reported so whatever its recording, which it cites only when the
+command matched: what cites a recording and ran was compared with it.
 
 An entered unit with no collected document is reported unended; when the journal says it did end,
 the collector was late, and the report is not complete.
@@ -34,6 +36,7 @@ from orchestrator.verify_cache.units import collector, decide, journal, shared_p
 from orchestrator.verify_cache.units.collector import CollectedUnit
 from orchestrator.verify_cache.units.decide import Decided
 from orchestrator.verify_cache.units.documents import (
+    RUN_AND_COMPARED,
     CanaryResult,
     CitedRun,
     CommandPart,
@@ -237,7 +240,7 @@ def _ran_unit(
     cpu = None if unit is None else unit.cpu_seconds
     tracer = None if unit is None else unit.tracer_cpu_seconds
     reported = _ran_decision(entered, decided, unit, launch)
-    held = decided.held
+    held = decided.held if entered.command_matched or decided.reason not in RUN_AND_COMPARED else None
     return TestUnitReport(
         entered.test_unit, entered.unit_class, reported.decision, reported.reason, ending, cpu, tracer,
         None if held is None else held.cites, None if held is None else held.run.cpu_seconds, reported.differing,
@@ -259,11 +262,11 @@ def _ran_decision(
     entered: journal.Entered, decided: Decided, unit: CollectedUnit | None, launch: RecordedLaunch | None,
 ) -> _RanDecision:
     """What a unit that was started, under *launch* when it came from a pass, reports as decided: a
-    held recording it did not replay ran it as a would-be replay when the command matched, for a
-    differing command when it did not, and as a fault when the client could not compare or could
-    not replay. A differing command under the held recording's own launch makes that recording of no
+    reason of RUN_AND_COMPARED as it is; for any other a held recording it did not replay ran it as a
+    would-be replay when the command matched, for a differing command when it did not, and as a fault
+    when the client could not compare or could not replay. A differing command under the held recording's own launch makes that recording of no
     use to begin."""
-    if decided.held is None:
+    if decided.held is None or decided.reason in RUN_AND_COMPARED:
         return _RanDecision(TestUnitDecision.RUN, decided.reason)
     if entered.command_matched and decided.decision is TestUnitDecision.WOULD_REPLAY:
         return _RanDecision(TestUnitDecision.WOULD_REPLAY, DecisionReason.HELD)
