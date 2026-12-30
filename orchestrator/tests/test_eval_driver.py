@@ -254,9 +254,9 @@ class TestBuildEvalOrchConfigAdmitsCandidateModel:
 
 # ---------------------------------------------------------------------------
 # task 8499 — the cell's routing pins every role's model against the policy
-# rules it inherits from the base (large-plan-steps, the large-plan-modules
-# split pair, retry-tier-up), while the same rule still matches and still
-# supplies its non-model set fields.
+# rules it inherits from the base (large-plan-steps, large-plan-modules,
+# retry-tier-up), while the same rule still matches and still supplies its
+# non-model set fields.
 # ---------------------------------------------------------------------------
 
 _LARGE_BY_STEPS = PlanShape(20, ('pkg/a.py',))

@@ -81,7 +81,7 @@ class TestSplitMatchValidation:
     raises a ValidationError whose loc names the offending field."""
 
     def test_valid_split_parses_and_rides_on_rule_match(self):
-        split = SplitMatch(salt='routing-exp-1', buckets=2, bucket=1)
+        split = SplitMatch(salt='salt-a', buckets=2, bucket=1)
         assert RuleMatch(split=split).split == split
         assert RuleMatch().split is None
 
@@ -139,7 +139,7 @@ class TestOrchestratorConfigRoundTripsWithNewFields:
     def test_default_orchestrator_config_constructs_ok(self):
         """The shipped rule table constructs and validates. Its ids and order
         are pinned once, in
-        test_routing_byte_equivalence.py::TestExperimentOneRuleTable."""
+        test_routing_byte_equivalence.py::TestShippedRuleTable."""
         cfg = OrchestratorConfig()
         assert cfg.routing.ladder == list(DEFAULT_LADDER)
         assert cfg.routing.per_model_daily_ceiling_usd == {}

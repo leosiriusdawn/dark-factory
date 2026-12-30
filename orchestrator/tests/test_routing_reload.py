@@ -102,7 +102,7 @@ class TestSplitRuleReloadApplies:
 
     def test_split_rule_applies_in_place(self):
         live = OrchestratorConfig()
-        split = SplitMatch(salt='routing-exp-1', buckets=2, bucket=0)
+        split = SplitMatch(salt='salt-a', buckets=2, bucket=0)
         fresh = OrchestratorConfig(
             routing=RoutingConfig(
                 rules=[

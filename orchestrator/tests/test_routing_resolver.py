@@ -488,7 +488,7 @@ class TestSplitCondition:
 
         assert decision.rule_id is None
 
-    def _experiment_one_cfg(self) -> OrchestratorConfig:
+    def _split_threshold_cfg(self) -> OrchestratorConfig:
         large = RuleSet(model='opus', max_turns=120)
         return _cfg_with_rules(
             RoutingRule(
@@ -497,20 +497,20 @@ class TestSplitCondition:
                 set=large,
             ),
             RoutingRule(
-                id='large-plan-modules-4',
+                id='modules-4-arm-1',
                 match=RuleMatch(
                     role=self._EXPERIMENT_ROLES,
                     plan_min_modules=4,
-                    split=SplitMatch(salt='routing-exp-1', buckets=2, bucket=1),
+                    split=SplitMatch(salt='t', buckets=2, bucket=1),
                 ),
                 set=large,
             ),
             RoutingRule(
-                id='large-plan-modules',
+                id='modules-3-arm-0',
                 match=RuleMatch(
                     role=self._EXPERIMENT_ROLES,
                     plan_min_modules=3,
-                    split=SplitMatch(salt='routing-exp-1', buckets=2, bucket=0),
+                    split=SplitMatch(salt='t', buckets=2, bucket=0),
                 ),
                 set=large,
             ),
@@ -526,31 +526,31 @@ class TestSplitCondition:
             ),
         )
 
-    def test_experiment_one_three_module_plan_splits_by_arm(self):
-        cfg = self._experiment_one_cfg()
+    def test_three_module_plan_splits_by_arm(self):
+        cfg = self._split_threshold_cfg()
         plan = PlanShape(step_count=5, module_paths=('a', 'b', 'c'))
 
         control = resolve_route(
-            _inputs(task_id=self._id_in_bucket('routing-exp-1', 0), plan_shape=plan), cfg,
+            _inputs(task_id=self._id_in_bucket('t', 0), plan_shape=plan), cfg,
         )
         treatment = resolve_route(
-            _inputs(task_id=self._id_in_bucket('routing-exp-1', 1), plan_shape=plan), cfg,
+            _inputs(task_id=self._id_in_bucket('t', 1), plan_shape=plan), cfg,
         )
 
-        assert (control.rule_id, control.model) == ('large-plan-modules', 'opus')
+        assert (control.rule_id, control.model) == ('modules-3-arm-0', 'opus')
         assert treatment.rule_id is None
         assert treatment.source_layer == 'config'
         assert treatment.model == cfg.models.implementer
 
-    def test_experiment_one_four_module_plan_in_arm_one_takes_the_four_module_rule(self):
-        cfg = self._experiment_one_cfg()
+    def test_four_module_plan_in_arm_one_takes_the_four_module_rule(self):
+        cfg = self._split_threshold_cfg()
         plan = PlanShape(step_count=5, module_paths=('a', 'b', 'c', 'd'))
 
         decision = resolve_route(
-            _inputs(task_id=self._id_in_bucket('routing-exp-1', 1), plan_shape=plan), cfg,
+            _inputs(task_id=self._id_in_bucket('t', 1), plan_shape=plan), cfg,
         )
 
-        assert decision.rule_id == 'large-plan-modules-4'
+        assert decision.rule_id == 'modules-4-arm-1'
 
 
 class TestConditionsAreAnded:
