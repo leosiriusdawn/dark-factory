@@ -74,7 +74,7 @@ def _manifest(spec: AgentAttemptSpec, **overrides: Any) -> SealedManifest:
         'outcome': Completed(result=AgentResult(
             success=True, output='done', cost_usd=0.25, subtype=CliSubtype.SUCCESS,
             unregistered_mcp_servers=frozenset({'b', 'a'}), structured_output={'z': 1, 'a': [None, 2.5]},
-            cgroup_resources=AttemptResources(cgroup_capture=CgroupCapture.EXIT, cgroup_capture_reason='read'),
+            cgroup_resources=AttemptResources(cgroup_capture=CgroupCapture.EXIT, cgroup_capture_reason='read', cpu_usec=9),
         )),
         'outputs': (), 'covered': (OutputKind.MARKUP_OUTBOX,), 'omissions': (),
         'exit_proof': ExitProof(evidence=ExitEvidence.DESCENDANTS_GONE, observed_at=_NOW, boot_id='boot-1'),
@@ -296,6 +296,7 @@ def _supervised_by_another_process(root: Path, spec: AgentAttemptSpec) -> Iterat
             child.kill()
 
 
+@pytest.mark.medium
 class TestOneProcessSupervises:
     def test_a_second_supervisor_is_refused_until_the_first_is_dead(self, tmp_path: Path) -> None:
         spec = _spec()
@@ -353,6 +354,7 @@ class _Release:
             raise self._failures.pop(0)
 
 
+@pytest.mark.medium
 @pytest.mark.asyncio
 class TestAReap:
     @staticmethod

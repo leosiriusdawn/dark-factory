@@ -138,10 +138,11 @@ class RequestRef(ContractRecord):
 
     @classmethod
     def of(cls, spec: AgentAttemptSpec) -> Self:
-        return cls(request_id=spec.identity.request_id, generation=_pins_of(spec).generation)
+        return cls(request_id=spec.identity.request_id, generation=pins_of(spec).generation)
 
 
-def _pins_of(spec: AgentAttemptSpec) -> RemotePins:
+def pins_of(spec: AgentAttemptSpec) -> RemotePins:
+    """What *spec* pins another machine to; a ``ValueError`` for one that never leaves this machine."""
     if spec.pins is None:
         raise ValueError(f'attempt {spec.identity.request_id} is not pinned, so it can only run where it was prepared')
     return spec.pins
@@ -176,7 +177,7 @@ class Phase(StrEnum):
     """One side refused the other; what became of the attempt is for a new connection to ask."""
 
 
-_ONCE_SEALED: Final = frozenset({Phase.SEALED, Phase.ACKNOWLEDGED, Phase.REAPED})
+ONCE_SEALED: Final = frozenset({Phase.SEALED, Phase.ACKNOWLEDGED, Phase.REAPED})
 """The phases in which the worker holds the digest of the manifest it sealed."""
 
 
@@ -393,7 +394,7 @@ class Prepare(FrameBase):
 
     @model_validator(mode='after')
     def _is_pinned(self) -> Self:
-        _pins_of(self.spec)
+        pins_of(self.spec)
         return self
 
 
@@ -500,7 +501,7 @@ class Status(FrameBase):
             raise ValueError(f'phase {self.phase} is about a connection, not about the attempt')
         if (self.spec_digest is None) != (self.phase is Phase.NEW):
             raise ValueError(f'phase {self.phase} with spec_digest={self.spec_digest}')
-        if (self.manifest_digest is not None) != (self.phase in _ONCE_SEALED):
+        if (self.manifest_digest is not None) != (self.phase in ONCE_SEALED):
             raise ValueError(f'phase {self.phase} with manifest_digest={self.manifest_digest}')
         return self
 
@@ -608,7 +609,7 @@ def _require_sendable(frame: Frame, payload: bytes, policy: TransportPolicy) -> 
     if isinstance(frame, Chunk) != bool(payload):
         raise ProtocolViolation(FaultCode.MALFORMED, f'a {frame.kind} frame with {len(payload)} payload bytes')
     if isinstance(frame, Prepare):
-        pinned = _pins_of(frame.spec).protocol
+        pinned = pins_of(frame.spec).protocol
         _require_same_protocol(pinned.version, pinned.fingerprint)
     if isinstance(frame, Seal):
         for entry in frame.manifest.outputs:
@@ -774,9 +775,9 @@ _MOVES: Final[Mapping[tuple[type[FrameBase], Side], Mapping[Phase, Phase]]] = Ma
     (Cancel, Side.CONTROLLER): _stay(*_OPEN),
     (Inspect, Side.CONTROLLER): _stay(*_OPEN),
     (Status, Side.WORKER): _stay(*_OPEN),
-    (Seal, Side.WORKER): {**dict.fromkeys(_LAUNCHING, Phase.SEALED), **_stay(*_ONCE_SEALED)},
+    (Seal, Side.WORKER): {**dict.fromkeys(_LAUNCHING, Phase.SEALED), **_stay(*ONCE_SEALED)},
     (Collect, Side.CONTROLLER): _stay(Phase.SEALED, Phase.ACKNOWLEDGED),
-    (Chunk, Side.WORKER): _stay(*_ONCE_SEALED),
+    (Chunk, Side.WORKER): _stay(*ONCE_SEALED),
     (Acknowledge, Side.CONTROLLER): {Phase.SEALED: Phase.ACKNOWLEDGED, **_stay(Phase.ACKNOWLEDGED)},
     (Reap, Side.CONTROLLER): {Phase.ACKNOWLEDGED: Phase.REAPED, **_stay(Phase.REAPED)},
     **{(Heartbeat, side): _stay(*_OPEN) for side in Side},
@@ -786,7 +787,7 @@ _MOVES: Final[Mapping[tuple[type[FrameBase], Side], Mapping[Phase, Phase]]] = Ma
 
 def _facts_of(spec: AgentAttemptSpec) -> dict[str, Any]:
     """What *spec* settles about its attempt, by the ``Exchange`` field that holds it."""
-    pins = _pins_of(spec)
+    pins = pins_of(spec)
     return {
         'request': RequestRef.of(spec), 'spec_digest': spec.content_digest(), 'factory_sha': pins.factory_sha,
         'base_sha': pins.base_sha, 'input_digest': pins.input_digest,
