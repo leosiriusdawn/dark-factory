@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from pathlib import Path
 from unittest.mock import AsyncMock
 
 from orchestrator.review_phase1 import Phase1Result
@@ -19,8 +20,11 @@ def phase1_result(
     commit: str = 'c' * 40,
     provisioned: bool = True,
     pre_test: tuple[PreTestCommandResult, ...] = (),
+    log_dir: Path | None = None,
 ) -> Phase1Result:
-    return Phase1Result(commit=commit, verify=verify, provisioned=provisioned, pre_test=pre_test)
+    return Phase1Result(
+        commit=commit, verify=verify, provisioned=provisioned, pre_test=pre_test, log_dir=log_dir,
+    )
 
 
 def phase1_runner(result: Phase1Result | None = None) -> AsyncMock:
