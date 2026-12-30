@@ -1057,10 +1057,9 @@ Four operator-facing facts:
   `enabled=True`. In the roster `enabled` sits on the host's entry, so it
   takes that host out of every project's pool on this workstation; to drop
   it for one project only, remove that project's entry under the host.
-- **`verify_runners` is restart-only, not hot-reloadable.** A config
-  reload accepts the edit into the file but reports it under
-  `restart_required` — see `OPERATIONS.md`'s config-reload tiers. Don't
-  expect a live pool change from a reload alone.
+- **A config reload applies `enabled` and `task_slots` live; any other field
+  of a runner already in the pool needs a restart.** See OPERATIONS.md §5
+  "Taking a verify host in or out of service by reload".
 - **`df_checkout_path` is required for an enabled runner, and an absolute
   path.** A runner that cannot be gated is a configuration error at load,
   not a dispatch through a shared tree. A process that has an enabled runner
