@@ -133,10 +133,10 @@ class _Scene:
         moment = Moment(self.checkout, self._asker)
         built = docs.RecordedBuild(
             program=program, unit_class=TestUnitClass.RUST, selection='sel-1', identity=_IDENTITY, tests=tests,
-            inputs=(
+            inputs=parts.ObservationSet((
                 *(input_file(path, moment) for path in files),
                 input_tree('data', moment),
-            ),
+            )),
             input_env={'RUSTFLAGS': None}, facts=dict(_FACTS), built_at=NOW,
         )
         return replace(built, **overrides)

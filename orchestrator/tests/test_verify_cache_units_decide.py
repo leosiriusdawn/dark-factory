@@ -153,7 +153,7 @@ def _why_not_held(
 ) -> decide.NotHeld | None:
     """Why a recording of code identity-1 that observed the data file, then the library's absence,
     does not hold when its questions answer as stored but for *changes*."""
-    recorded = replace(_cited(1).run, observations=(_OBSERVATION, _LIBRARY))
+    recorded = replace(_cited(1).run, observations=parts.ObservationSet((_OBSERVATION, _LIBRARY)))
     return decide.why_not_held(recorded, code, decide.Changes(_ask({**_STORED, **changes})).first)
 
 
@@ -192,10 +192,11 @@ class TestChanges:
 
         changes = decide.Changes(ask)
         both = (_OBSERVATION, _LIBRARY)
+        present = replace(_LIBRARY, answer='present')
 
-        assert changes.first(both) is None and changes.first(parts.ObservationSet.of(both)) is None
+        assert [changes.first(parts.ObservationSet(both)) for _ in range(2)] == [None, None]
         assert asked == [_OBSERVATION.path, _LIBRARY.path]
-        assert changes.first((replace(_LIBRARY, answer='present'), _OBSERVATION)) == replace(_LIBRARY, answer='present')
+        assert changes.first(parts.ObservationSet((present, _OBSERVATION))) == present
         assert asked == [_OBSERVATION.path, _LIBRARY.path, _LIBRARY.path]
 
 
@@ -363,7 +364,7 @@ class TestDecideAtRun:
                                                  _checkout(root).roots)
         assert isinstance(answer, Asked)
         cited = _cited(1, test_unit=_INFRA, unit_class=TestUnitClass.INFRA, code=())
-        observed = replace(cited.run, observations=(replace(_OBSERVATION, answer=answer.answer),))
+        observed = replace(cited.run, observations=parts.ObservationSet((replace(_OBSERVATION, answer=answer.answer),)))
         return docs.SessionRecordings((replace(cited, run=observed),), ())
 
     @pytest.fixture

@@ -20,26 +20,25 @@ def _read(writer: PartsWriter) -> PartsReader:
 
 class TestObservationSet:
     def test_a_set_equals_and_hashes_as_the_tuple_of_its_observations(self) -> None:
-        observations = ObservationSet.of(OBSERVATIONS)
+        observations = ObservationSet(OBSERVATIONS)
 
         assert observations == OBSERVATIONS and hash(observations) == hash(OBSERVATIONS)
         assert len({OBSERVATIONS, observations}) == 1
-        assert ObservationSet.of(observations) is observations
 
     def test_equal_sets_have_one_digest_and_sets_differing_in_one_answer_two(self) -> None:
         first, *rest = OBSERVATIONS
         changed = (replace(first, answer='blob:2f 100644'), *rest)
 
-        digest = ObservationSet.of(OBSERVATIONS).digest
+        digest = ObservationSet(OBSERVATIONS).digest
 
-        assert digest == ObservationSet.of(list(OBSERVATIONS)).digest
-        assert digest != ObservationSet.of(changed).digest
+        assert digest == ObservationSet(list(OBSERVATIONS)).digest
+        assert digest != ObservationSet(changed).digest
 
     def test_a_digest_is_the_one_a_store_already_keeps_the_set_under(self) -> None:
-        assert ObservationSet.of(OBSERVATIONS).digest == _STORED_DIGEST
+        assert ObservationSet(OBSERVATIONS).digest == _STORED_DIGEST
 
     def test_a_dumped_set_loads_back_equal(self) -> None:
-        observations = ObservationSet.of(OBSERVATIONS)
+        observations = ObservationSet(OBSERVATIONS)
 
         assert ObservationSet.load(observations.dump(), 'a set') == observations
 
@@ -56,7 +55,7 @@ class TestTheTables:
         first, second = run(), run()
 
         assert writer.observations(first.observations) == writer.observations(second.observations) == 0
-        assert writer.observations(OBSERVATIONS[:1]) == 1
+        assert writer.observations(ObservationSet(OBSERVATIONS[:1])) == 1
         assert writer.launch(first.launch) == writer.launch(second.launch) == 0
         assert writer.command(first.command) == writer.command(second.command)
 
@@ -81,7 +80,7 @@ class TestTheTables:
     @pytest.mark.parametrize('number', [1, -1, True, '0', None])
     def test_a_number_the_tables_do_not_hold_is_refused_naming_the_field(self, number: object) -> None:
         writer = PartsWriter()
-        writer.observations(OBSERVATIONS)
+        writer.observations(ObservationSet(OBSERVATIONS))
         writer.launch(run().launch)
         reader = _read(writer)
 

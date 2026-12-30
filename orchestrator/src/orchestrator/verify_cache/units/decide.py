@@ -38,7 +38,7 @@ from __future__ import annotations
 import json
 import os
 import shutil
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Final, TypeAlias
@@ -214,16 +214,16 @@ class Changes:
         self._ask = ask
         self._first: dict[ObservationSet, Observation | None] = {}
 
-    def first(self, observations: Iterable[Observation]) -> Observation | None:
+    def first(self, observations: ObservationSet) -> Observation | None:
         """The first of *observations*, in their order, that no longer answers; None when each does."""
-        held = ObservationSet.of(observations)
-        if held not in self._first:
-            self._first[held] = next((item for item in held if not answers_as_stored(item, self._ask)), None)
-        return self._first[held]
+        if observations not in self._first:
+            self._first[observations] = next(
+                (item for item in observations if not answers_as_stored(item, self._ask)), None)
+        return self._first[observations]
 
 
 def why_not_held(
-    run: RecordedRun, code: Sequence[str], first_change: Callable[[Iterable[Observation]], Observation | None],
+    run: RecordedRun, code: Sequence[str], first_change: Callable[[ObservationSet], Observation | None],
 ) -> NotHeld | None:
     """None when *run* holds: its code is *code* (a Rust unit's program identity now, () for a class
     decided at run) and *first_change* finds none among its observations. Otherwise what did not: for

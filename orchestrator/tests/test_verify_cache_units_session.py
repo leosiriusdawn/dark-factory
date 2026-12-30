@@ -87,8 +87,8 @@ class Scene:
             ended=E.PASSED if exit_code == 0 else E.FAILED, exit_code=exit_code, signal=None,
             started_at=NOW + timedelta(seconds=self.clock_ns), wall_seconds=0.5, cpu_seconds=0.25,
             tracer_cpu_seconds=0.125, command=_command(test_unit, env),
-            outputs=(parts.RecordedOutput(collector.output_placeholder(1), b'out\n'),), observations=observations,
-            writes=(), live=(), reasons=frozenset(reasons), fault=None,
+            outputs=(parts.RecordedOutput(collector.output_placeholder(1), b'out\n'),),
+            observations=parts.ObservationSet(observations), writes=(), live=(), reasons=frozenset(reasons), fault=None,
         )
         collector.dump_collected(self.directory, collected)
         return collected

@@ -26,7 +26,7 @@ begin left out may still be built, and open then decides its units.
 from __future__ import annotations
 
 import os
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
@@ -159,13 +159,13 @@ class _Judged:
         self._others: dict[tuple[ObservationSet, str], ObservationSet] = {}
         self._writable: dict[tuple[ObservationSet, str], bool] = {}
 
-    def first_change(self, observations: Iterable[Observation], identity: str) -> Observation | None:
+    def first_change(self, observations: ObservationSet, identity: str) -> Observation | None:
         """The first of *observations*, but for the program *identity* itself, that no longer answers."""
-        return self._changes.first(self._others_of(ObservationSet.of(observations), identity))
+        return self._changes.first(self._others_of(observations, identity))
 
-    def reads_writable_content(self, observations: Iterable[Observation], identity: str) -> bool:
+    def reads_writable_content(self, observations: ObservationSet, identity: str) -> bool:
         """Whether *observations* read another test program than *identity*, or content a verify can write."""
-        held = ObservationSet.of(observations), identity
+        held = observations, identity
         if held not in self._writable:
             self._writable[held] = any(
                 observation.kind is ObservationKind.PROGRAM

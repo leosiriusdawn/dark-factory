@@ -14,7 +14,7 @@ import base64
 import binascii
 import hashlib
 import json
-from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from enum import StrEnum
 from functools import cached_property
@@ -70,11 +70,6 @@ class Observation:
 class ObservationSet(tuple[Observation, ...]):
     """What one unit observed, or one program was built from: a tuple of observations that works
     out its hash and its digest once, since many recordings share it."""
-
-    @classmethod
-    def of(cls, observations: Iterable[Observation]) -> ObservationSet:
-        """*observations* as a set: itself when it is one already."""
-        return observations if isinstance(observations, cls) else cls(observations)
 
     @cached_property
     def _hash(self) -> int:
@@ -259,8 +254,8 @@ class PartsWriter:
         self._variables: _Numbered[tuple[str, str]] = _Numbered()
         self._launches: _Numbered[RecordedLaunch] = _Numbered()
 
-    def observations(self, observations: Iterable[Observation]) -> int:
-        return self._sets.number(ObservationSet.of(observations))
+    def observations(self, observations: ObservationSet) -> int:
+        return self._sets.number(observations)
 
     def launch(self, launch: RecordedLaunch) -> int:
         return self._launches.number(launch)

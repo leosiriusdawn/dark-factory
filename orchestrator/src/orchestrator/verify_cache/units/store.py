@@ -44,7 +44,6 @@ from orchestrator.verify_cache.units.documents import (
 )
 from orchestrator.verify_cache.units.fields import canonical_json
 from orchestrator.verify_cache.units.parts import (
-    Observation,
     ObservationSet,
     RecordedLaunch,
     RecordedOutput,
@@ -514,11 +513,10 @@ class _ContentsWriter:
             self._digests[launch] = self._keep(canonical_json(launch.to_wire()))
         return self._digests[launch]
 
-    def observations(self, observations: Iterable[Observation]) -> str:
-        held = ObservationSet.of(observations)
-        if held not in self._digests:
-            self._digests[held] = self._keep(held.dump())
-        return self._digests[held]
+    def observations(self, observations: ObservationSet) -> str:
+        if observations not in self._digests:
+            self._digests[observations] = self._keep(observations.dump())
+        return self._digests[observations]
 
     def _keep(self, body: str) -> str:
         digest = hashlib.sha256(body.encode()).hexdigest()

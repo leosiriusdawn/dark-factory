@@ -274,7 +274,8 @@ class TestAPassOfManyPrograms:
         held = scene.holding()
         if observes_itself:
             itself = parts.Observation(ObservationKind.PROGRAM, _PROGRAM_PATH, program_answer(identity))
-            held = replace(held, run=replace(held.run, observations=(*held.run.observations, itself)))
+            observations = parts.ObservationSet((*held.run.observations, itself))
+            held = replace(held, run=replace(held.run, observations=observations))
         scene.start((held,))
         opened: list[str] = []
 

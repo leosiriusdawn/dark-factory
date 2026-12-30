@@ -35,8 +35,8 @@ from orchestrator.verify_cache.units.fields import (
     require_variable_name,
 )
 from orchestrator.verify_cache.units.parts import (
-    Observation,
     ObservationKind,
+    ObservationSet,
     PartsReader,
     PartsWriter,
     RecordedLaunch,
@@ -231,7 +231,7 @@ class RecordedRun:
     code: tuple[str, ...]
     command: TestUnitCommand
     launch: RecordedLaunch
-    observations: tuple[Observation, ...]
+    observations: ObservationSet
     outputs: tuple[RecordedOutput, ...]
     cpu_seconds: float
     wall_seconds: float
@@ -283,7 +283,7 @@ class RecordedBuild:
     selection: str
     identity: str
     tests: tuple[str, ...]
-    inputs: tuple[Observation, ...]
+    inputs: ObservationSet
     input_env: Mapping[str, str | None]
     facts: Mapping[str, str]
     built_at: datetime

@@ -75,7 +75,6 @@ from orchestrator.verify_cache.units.observations import (
     observe,
 )
 from orchestrator.verify_cache.units.parts import (
-    Observation,
     ObservationSet,
     ProcessStart,
     RecordedOutput,
@@ -137,7 +136,7 @@ class CollectedUnit:
     tracer_cpu_seconds: float | None
     command: TestUnitCommand | None
     outputs: tuple[RecordedOutput, ...]
-    observations: tuple[Observation, ...]
+    observations: ObservationSet
     writes: tuple[UnitWrite, ...]
     live: tuple[Live, ...]
     reasons: frozenset[NotRecordedReason]
@@ -155,7 +154,7 @@ class CollectedUnit:
             'cpu_seconds': self.cpu_seconds, 'tracer_cpu_seconds': self.tracer_cpu_seconds,
             'command': None if self.command is None else self.command.to_wire(),
             'outputs': [output.to_wire() for output in self.outputs],
-            'observations': ObservationSet.of(self.observations).digest,
+            'observations': self.observations.digest,
             'writes': [write.to_wire() for write in self.writes],
             'live': [item.to_wire() for item in self.live],
             'reasons': sorted(reason.value for reason in self.reasons), 'fault': self.fault,
@@ -223,11 +222,10 @@ def _faulted(entered: journal.Entered, ended: journal.Ended, session: Session, f
 def dump_collected(session_dir: Path, collected: CollectedUnit) -> None:
     """Keeps *collected* in its unit's directory, and what it observed, unless an equal set is there
     already, among the session's observation sets; each renamed into place whole."""
-    observations = ObservationSet.of(collected.observations)
-    kept = session_dir / journal.OBSERVATION_SETS_DIR / observations.digest
+    kept = session_dir / journal.OBSERVATION_SETS_DIR / collected.observations.digest
     if not kept.exists():
         kept.parent.mkdir(exist_ok=True)
-        atomic_write_text(kept, observations.dump())
+        atomic_write_text(kept, collected.observations.dump())
     target = journal.unit_directory(session_dir, collected.unit_dir) / journal.COLLECTED
     atomic_write_text(target, json.dumps(collected.to_wire(), sort_keys=True))
 
@@ -757,7 +755,7 @@ class Collector:
         if isinstance(moment, str):
             return _faulted(entered, ended, self._session, moment)
         collected = collect_unit(self._session_dir, entered, ended, self._session, moment)
-        return replace(collected, observations=self._shared(ObservationSet.of(collected.observations)))
+        return replace(collected, observations=self._shared(collected.observations))
 
     def _shared(self, observations: ObservationSet) -> ObservationSet:
         """The set equal to *observations* this collector saw first, so its digest is worked out once."""

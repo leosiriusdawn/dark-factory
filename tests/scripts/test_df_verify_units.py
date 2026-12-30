@@ -188,11 +188,14 @@ def _command(test_unit: str) -> parts.TestUnitCommand:
     return parts.TestUnitCommand(('sh', test_unit), '@DF_CHECKOUT@', START)
 
 
+_DATA_READ = parts.Observation(parts.ObservationKind.TRACKED, 'data.txt', 'blob:abc')
+
+
 def _recording(test_unit: str, *observations: parts.Observation) -> docs.RecordedRun:
     return docs.RecordedRun(
         test_unit=test_unit, unit_class=docs.TestUnitClass.INFRA, code=(), command=_command(test_unit),
         launch=parts.RecordedLaunch(START, files={}, facts={}),
-        observations=observations or (parts.Observation(parts.ObservationKind.TRACKED, 'data.txt', 'blob:abc'),),
+        observations=parts.ObservationSet(observations or (_DATA_READ,)),
         outputs=(), cpu_seconds=0.75, wall_seconds=1.0, ran_at=NOW - timedelta(hours=1),
     )
 
@@ -202,7 +205,7 @@ def _collected(unit_dir: str, test_unit: str, **changes: object) -> collector.Co
         test_unit=test_unit, unit_class=docs.TestUnitClass.INFRA, unit_dir=unit_dir, attempt=1,
         ended=docs.TestUnitEnding.PASSED, exit_code=0, signal=None, started_at=NOW, wall_seconds=1.25,
         cpu_seconds=0.5, tracer_cpu_seconds=0.03, command=_command(test_unit), outputs=(),
-        observations=(parts.Observation(parts.ObservationKind.TRACKED, 'data.txt', 'blob:abc'),), writes=(), live=(),
+        observations=parts.ObservationSet((_DATA_READ,)), writes=(), live=(),
         reasons=frozenset(), fault=None,
     )
     return replace(unit, **changes)
@@ -212,7 +215,9 @@ RECORDED = _collected('u-000001', 'scripts/reads.sh')
 NOT_RECORDED = _collected(
     'u-000002', 'scripts/writes.sh', ended=docs.TestUnitEnding.FAILED, exit_code=1, cpu_seconds=0.25,
     tracer_cpu_seconds=None,
-    observations=(parts.Observation(parts.ObservationKind.ABSENT, 'missing.txt', '{"absent":true}'),),
+    observations=parts.ObservationSet((
+        parts.Observation(parts.ObservationKind.ABSENT, 'missing.txt', '{"absent":true}'),
+    )),
     writes=(UnitWrite('rename', 'out.txt'),), live=(Live(LiveCause.CONNECTION, '10.0.0.1:443'),),
     reasons=frozenset({R.FAILED, R.WROTE_OUTSIDE, R.LIVE}),
 )
@@ -345,7 +350,9 @@ class TestClose:
     ) -> None:
         shared = parts.Observation(parts.ObservationKind.FILE, 'out/shared.txt', 'sha256:before')
         session_dir = _session_dir(tmp_path, capsys)
-        _with_collected(session_dir, _collected('u-000003', 'scripts/shared.sh', observations=(shared,)))
+        _with_collected(session_dir, _collected(
+            'u-000003', 'scripts/shared.sh', observations=parts.ObservationSet((shared,)),
+        ))
         ANSWERS_NOW['out/shared.txt'] = 'sha256:after'
 
         assert df_verify_units.main(['close', '--session', str(session_dir)], seams=_seams()) == 0
