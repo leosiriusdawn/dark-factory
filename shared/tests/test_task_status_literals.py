@@ -137,9 +137,14 @@ def test_the_scanner_flags_each_seeded_comparison_and_no_control():
     )
 
 
-def test_the_scans_text_gate_admits_each_seeded_comparison():
+@pytest.mark.parametrize('quote', [pytest.param("'", id='single-quoted'), pytest.param('"', id='double-quoted')])
+def test_the_scans_text_gate_admits_each_seeded_comparison(quote):
     lines = SEEDED_FIXTURE.read_text(encoding='utf-8').splitlines()
-    seeded_code = [line[:marker.start()].strip() for line in lines if (marker := _SEEDED_MARKER.search(line))]
+    seeded_code = [
+        re.sub('[\'"]', quote, line[:marker.start()].strip())
+        for line in lines
+        if (marker := _SEEDED_MARKER.search(line))
+    ]
     hidden = [code for code in seeded_code if not any(token in code for token in SCAN_TOKENS)]
 
     assert seeded_code, f'{SEEDED_FIXTURE} seeds no comparison'
