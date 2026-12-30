@@ -21,7 +21,9 @@
 #       missing sibling scripts/lib_warm_lane_worktrees.sh (A13, a port of reify
 #       task 8635's A11, renamed because test_warm_lane_gc_native.sh owns
 #       A10-A12; task 14277); --help renders the retired worktrees env names
-#       from the lib's WARM_LANE_WORKTREES_RETIRED array (A14, task 14277)
+#       from the lib's WARM_LANE_WORKTREES_RETIRED array (A14, task 14277); a
+#       missing sibling scripts/lib_lane_lock.sh is the same wiring error (A9b,
+#       a port of reify task 8624)
 #   B — reset a divergent FREE lane (seed-script invoked with resolved gen path)
 #   C — remove an orphaned-landed clean worktree
 #   D — always-reclaim (task 5326): a DIRTY POOL LANE is now RECLAIMED (reset),
@@ -33,7 +35,9 @@
 #       gates, holding even for a lane that is ALSO dirty+ahead (5326). It was
 #       the SOLE gate when 5326 collapsed the Tier-3 machinery; 5572 added the
 #       /proc live-reference gate and 3075 the durable-record gate (Block S,
-#       in test_warm_lane_gc_native.sh)
+#       in test_warm_lane_gc_native.sh). F-lockdir (a port of reify task 8624):
+#       a lock that cannot be OPENED preserves that entry, in both passes, and
+#       never aborts the sweep
 #   G — combined PRD δ signal: pool lanes (clean + dirty) reset, orphan removed,
 #       ahead orphan + live-consumer lane + protect-glob preserved + summary line
 #   H — --mount derivation (the DF consumer contract), plus the worktrees-dir
@@ -457,6 +461,25 @@ assert "A9: missing sibling lib_live_refs.sh exits 2 (wiring error, not runtime 
 assert "A9: stderr names the missing library (fail LOUD, not silent)" \
     bash -c 'printf "%s\n" "$1" | grep -qF "lib_live_refs.sh not found"' _ "$A9_ERR"
 
+# A9b (reify task 8624): gc takes the lane lock through scripts/lib_lane_lock.sh,
+# and a copy without it is the same wiring error. Its guard sits after the four
+# older ones, so this copy stages all four: otherwise an earlier guard's exit 2
+# would pass this case for the wrong reason.
+A9B_DIR="$(mktemp -d /tmp/test-gc-a9b-XXXXXX)"
+_TMPDIRS+=("$A9B_DIR")
+cp "$SCRIPT" "$A9B_DIR/warm-lane-gc.sh"
+cp "$WARM_LANE_SCRIPTS_DIR/lib_live_refs.sh" "$WARM_LANE_SCRIPTS_DIR/lib_lane_state.sh" \
+    "$WARM_LANE_SCRIPTS_DIR/lib_lane_seed.sh" "$WARM_LANE_SCRIPTS_DIR/lib_warm_lane_worktrees.sh" \
+    "$A9B_DIR/"
+assert "A9b: fixture — the copy has the four older sibling libs but no lib_lane_lock.sh" \
+    bash -c '[ -f "$1/lib_live_refs.sh" ] && [ -f "$1/lib_lane_state.sh" ] && [ -f "$1/lib_lane_seed.sh" ] && [ -f "$1/lib_warm_lane_worktrees.sh" ] && [ ! -e "$1/lib_lane_lock.sh" ]' _ "$A9B_DIR"
+A9B_RC=0
+A9B_ERR="$(bash "$A9B_DIR/warm-lane-gc.sh" --help 2>&1 >/dev/null)" || A9B_RC=$?
+assert "A9b: missing sibling lib_lane_lock.sh exits 2 (wiring error, even for --help)" \
+    test "$A9B_RC" -eq 2
+assert "A9b: stderr names the missing lane-lock library" \
+    bash -c 'printf "%s\n" "$1" | grep -qF "lib_lane_lock.sh not found"' _ "$A9B_ERR"
+
 # A13 (task 8635; reify's A11, renamed because test_warm_lane_gc_native.sh owns
 # A10-A12): gc reads its worktrees-dir input contract through
 # scripts/lib_warm_lane_worktrees.sh, and a copy carrying the three OTHER
@@ -480,7 +503,7 @@ assert "A13: stderr names the missing worktrees-contract library" \
 # A14 (task 14277 review, dark-factory-native): --help's exit-2 entry renders
 # the retired worktrees env names from WARM_LANE_WORKTREES_RETIRED in
 # scripts/lib_warm_lane_worktrees.sh, the list's one home, rather than typing
-# them out again. The copy stages all four libs and appends a made-up fifth name
+# them out again. The copy stages every sibling lib and appends a made-up fifth name
 # to the copied lib's array: --help must name it, so retiring a name is a
 # one-place edit that --help cannot under-report.
 A14_DIR="$(mktemp -d /tmp/test-gc-a14-XXXXXX)"
@@ -488,7 +511,7 @@ _TMPDIRS+=("$A14_DIR")
 cp "$SCRIPT" "$A14_DIR/warm-lane-gc.sh"
 cp "$WARM_LANE_SCRIPTS_DIR/lib_live_refs.sh" "$WARM_LANE_SCRIPTS_DIR/lib_lane_state.sh" \
     "$WARM_LANE_SCRIPTS_DIR/lib_lane_seed.sh" "$WARM_LANE_SCRIPTS_DIR/lib_warm_lane_worktrees.sh" \
-    "$A14_DIR/"
+    "$WARM_LANE_SCRIPTS_DIR/lib_lane_lock.sh" "$A14_DIR/"
 printf '%s\n' 'WARM_LANE_WORKTREES_RETIRED+=(DF_TEST_A14_RETIRED_PROBE)' \
     >> "$A14_DIR/lib_warm_lane_worktrees.sh"
 A14_RC=0
@@ -864,6 +887,57 @@ assert "F6: dirty+ahead live-consumer lane _lane-5 divergent marker intact" \
 # Release the locks
 kill "$F4_LOCK_PID" "$F5_LOCK_PID" 2>/dev/null || true
 _BGPIDS=()  # clear so cleanup doesn't double-kill
+
+# ── F-lockdir: a lane lock that cannot be OPENED preserves only its own entry ──
+# A port of reify task 8624. A lock that cannot be opened for writing (here
+# <lane>.lock is a DIRECTORY, so the open fails with EISDIR) proves nothing about
+# the entry's consumer, so gc keeps its hands off that entry and still sweeps the
+# rest. Before the lib, a bare `exec 8>` on it aborted the WHOLE pass under
+# set -e. _lane-1 has such a lock; _lane-2 is an ordinary divergent FREE lane;
+# task-9998 is a clean landed orphan Pass 2 would remove, but for its lock.
+FL_ROOT="$F_ROOT/lockdir"
+make_gc_fixture "$FL_ROOT"
+FL_REPO="$FL_ROOT/repo"
+FL_WORKTREES="$FL_ROOT/worktrees"
+FL_BASE="$FL_ROOT/base"
+
+git -C "$FL_REPO" worktree add -q "$FL_WORKTREES/_lane-1"
+mkdir -p "$FL_WORKTREES/_lane-1/target"
+touch "$FL_WORKTREES/_lane-1/target/DIVERGENT_MARKER"
+mkdir "$FL_WORKTREES/_lane-1.lock"
+
+git -C "$FL_REPO" worktree add -q "$FL_WORKTREES/_lane-2"
+mkdir -p "$FL_WORKTREES/_lane-2/target"
+touch "$FL_WORKTREES/_lane-2/target/DIVERGENT_MARKER"
+
+git -C "$FL_REPO" worktree add -q "$FL_WORKTREES/task-9998"
+mkdir "$FL_WORKTREES/task-9998.lock"
+
+FL_SEED_LOG="$FL_ROOT/seed_calls.log"
+FL_SEED_STUB="$FL_ROOT/seed_stub.sh"
+_seed_stub_body > "$FL_SEED_STUB"
+chmod +x "$FL_SEED_STUB"
+export SEED_LOG="$FL_SEED_LOG"
+
+run_helper reclaim \
+    --worktrees-dir "$FL_WORKTREES" \
+    --base-target "$FL_BASE/target" \
+    --seed-script "$FL_SEED_STUB"
+
+assert "F7: an unopenable lane lock does not abort the sweep (exit 0)" \
+    test "$RC" -eq 0
+assert "F8: summary counts _lane-1 and the orphan preserved, _lane-2 reset (reset=1 removed=0 preserved=2)" \
+    bash -c 'printf "%s\n" "$1" | grep -qE "reset=1 removed=0 preserved=2 "' _ "$OUT"
+assert "F9: _lane-2 (ordinary lock) was still reset — its seed stub ran" \
+    bash -c 'test -f "$1" && grep -q "_lane-2" "$1"' _ "$FL_SEED_LOG"
+assert "F10: _lane-1 (lock unopenable) was NOT reset — no seed call, divergent marker intact" \
+    bash -c '{ [ ! -f "$1" ] || ! grep -q "_lane-1" "$1"; } && [ -f "$2" ]' \
+    _ "$FL_SEED_LOG" "$FL_WORKTREES/_lane-1/target/DIVERGENT_MARKER"
+assert "F11: stderr names _lane-1 with a lock-unavailable preserve warn" \
+    bash -c 'printf "%s\n" "$1" | grep -qF "preserving _lane-1: lane lock unavailable"' _ "$ERR_OUT"
+assert "F12: Pass 2 — the orphan task-9998 with an unopenable lock is PRESERVED, not removed" \
+    bash -c '[ -d "$1" ] && printf "%s\n" "$2" | grep -qF "preserving task-9998: lane lock unavailable"' \
+    _ "$FL_WORKTREES/task-9998" "$ERR_OUT"
 
 # ──────────────────────────────────────────────────────────────────────────────
 # Block G — combined PRD δ signal under always-reclaim (task 5326)

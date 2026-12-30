@@ -64,6 +64,9 @@
 #       since the seed, a moved generation, a missing or untrustworthy stamp,
 #       no target/, no python3 — resets as before; --disk-pressure and an assigned record
 #       both take precedence over the skip (README.md "Delta 14")
+#   L — the lane lock is RELEASED, not just closed: a process the seed left
+#       behind still holds a dup of FD 8, and the lane must be free all the same
+#       (task 14403)
 #   X — the DEFAULT protect-glob is RENDERED from dark-factory's
 #       PROTECTED_PREFIXES via lib_lane_state.sh's lane_protect_glob, not
 #       hand-mirrored as a literal (task 3292). X-band pins the observable
@@ -1385,6 +1388,52 @@ assert "V9: summary carries skipped_unchanged=1" \
     bash -c 'printf "%s\n" "$1" | grep -qE " skipped_unchanged=1( |$)"' _ "$OUT"
 
 # ──────────────────────────────────────────────────────────────────────────────
+# Block L — a process the seed left behind does not keep the lane locked
+# (task 14403)
+#
+# A flock belongs to the open file description, so closing gc's own FD 8 leaves
+# the lane locked for as long as any child still holds a dup of it. reify's seed
+# forks detached background jobs that do, briefly; the next acquirer probes
+# without waiting and is refused. test_lane_lock_lib.py R2 pins the lib; this
+# pins that gc releases through it.
+# ──────────────────────────────────────────────────────────────────────────────
+echo ""
+echo "--- Block L: a process left behind by the seed does not keep the lane locked (task 14403) ---"
+
+L_ROOT="$(mktemp -d /tmp/test-gc-l-XXXXXX)"
+_TMPDIRS+=("$L_ROOT")
+make_gc_fixture "$L_ROOT"
+L_LOCK="$L_ROOT/worktrees/_lane-1.lock"
+git -C "$L_ROOT/repo" worktree add -q "$L_ROOT/worktrees/_lane-1"
+mkdir -p "$L_ROOT/worktrees/_lane-1/target"
+
+# The sleeper gives up stdin, stdout and stderr, so gc's [seed] pipe can close
+# while FD 8 stays inherited. Its cwd is the suite's, outside the pool.
+L_SEED_STUB="$L_ROOT/seed_stub.sh"
+cat > "$L_SEED_STUB" << 'STUB_EOF'
+#!/usr/bin/env bash
+sleep 300 < /dev/null > /dev/null 2>&1 &
+echo "$!" > "$SLEEPER_PID_FILE"
+exit 0
+STUB_EOF
+chmod +x "$L_SEED_STUB"
+
+SLEEPER_PID_FILE="$L_ROOT/sleeper.pid" run_helper reclaim \
+    --worktrees-dir "$L_ROOT/worktrees" \
+    --base-target "$L_ROOT/base/target" \
+    --seed-script "$L_SEED_STUB"
+L_SLEEPER="$(cat "$L_ROOT/sleeper.pid")"
+_BGPIDS+=("$L_SLEEPER")
+
+assert "L1: exit 0 and the lane was reset (reset=1)" \
+    bash -c '[ "$1" -eq 0 ] && printf "%s\n" "$2" | grep -qF "reclaim: reset=1 "' _ "$RC" "$OUT"
+assert "L2: NON-VACUITY — the seed's child is alive and still holds the lane lock file on FD 8" \
+    bash -c 'kill -0 "$1" && [ "$(readlink "/proc/$1/fd/8")" = "$2" ]' _ "$L_SLEEPER" "$L_LOCK"
+assert "L3: the lane lock is free the moment gc returns" \
+    flock -n "$L_LOCK" true
+kill "$L_SLEEPER" 2>/dev/null || true
+
+# ──────────────────────────────────────────────────────────────────────────────
 # Block X — the PROTECT_GLOB default is RENDERED from dark-factory's registry
 # (task 3292)
 #
@@ -1480,8 +1529,8 @@ assert "X-band7: summary shows removed=1 (the stale stock band)" \
 # arithmetic (`<lib dir>/../../..`) lands on `/`, whose missing
 # orchestrator/src/orchestrator/git_ops.py witness makes the bridge return
 # non-zero. gc.sh does NOT source lib_portable.sh (that is
-# warm-lane-audit.sh's), so the four siblings copied here are exactly the four
-# it needs (lib_warm_lane_worktrees.sh joined them in task 14277).
+# warm-lane-audit.sh's), so the siblings copied here are exactly the ones it
+# needs.
 #
 # The mount is deliberately MINIMAL — one protected entry, one control orphan,
 # no pool lanes and no .lane-state records — so that the bridge is the only
@@ -1498,9 +1547,10 @@ cp "$WARM_LANE_SCRIPTS_DIR/lib_live_refs.sh" "$XD_DIR/lib_live_refs.sh"
 cp "$WARM_LANE_SCRIPTS_DIR/lib_lane_state.sh" "$XD_DIR/lib_lane_state.sh"
 cp "$WARM_LANE_SCRIPTS_DIR/lib_lane_seed.sh" "$XD_DIR/lib_lane_seed.sh"
 cp "$WARM_LANE_SCRIPTS_DIR/lib_warm_lane_worktrees.sh" "$XD_DIR/lib_warm_lane_worktrees.sh"
+cp "$WARM_LANE_SCRIPTS_DIR/lib_lane_lock.sh" "$XD_DIR/lib_lane_lock.sh"
 
-assert "X-degrade: fixture — all four siblings gc.sh sources are present (so no sourcing guard fires)" \
-    bash -c '[ -f "$1/lib_live_refs.sh" ] && [ -f "$1/lib_lane_state.sh" ] && [ -f "$1/lib_lane_seed.sh" ] && [ -f "$1/lib_warm_lane_worktrees.sh" ]' _ "$XD_DIR"
+assert "X-degrade: fixture — all five siblings gc.sh sources are present (so no sourcing guard fires)" \
+    bash -c '[ -f "$1/lib_live_refs.sh" ] && [ -f "$1/lib_lane_state.sh" ] && [ -f "$1/lib_lane_seed.sh" ] && [ -f "$1/lib_warm_lane_worktrees.sh" ] && [ -f "$1/lib_lane_lock.sh" ]' _ "$XD_DIR"
 assert "X-degrade: fixture — no dark-factory checkout at the relocated copy's resolved root (the bridge MUST degrade)" \
     bash -c '[ ! -f "$(cd "$1/../../.." && pwd)/orchestrator/src/orchestrator/git_ops.py" ]' _ "$XD_DIR"
 
