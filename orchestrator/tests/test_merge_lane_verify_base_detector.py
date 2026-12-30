@@ -3,7 +3,7 @@
 A verify should start on the frozen-prefix tip.  ``detect_verify_base_divergence``
 decides, at dispatch, whether a real-verify item broke that rule and returns
 the record of it; ``alarm_verify_base_divergence`` files the record once as an
-L1.  Neither ever changes what the lane does (esc-3206-3, PRD §5.3).
+L1 and writes one event row per hit.  Neither ever changes what the lane does (esc-3206-3, PRD §5.3).
 """
 
 from __future__ import annotations
@@ -102,6 +102,23 @@ class _RecordingEvents:
 
     def emit(self, event_type: EventType, **fields: Any) -> None:
         self.emitted.append((event_type, fields))
+
+
+class _FailingEscalations(RecordingEscalations):
+    """An escalation queue whose every filing raises."""
+
+    def submit(self, escalation: Any) -> None:
+        raise RuntimeError('simulated escalation-queue outage')
+
+
+def _hit_row(
+    divergence: VerifyBaseDivergence, *, l1: str, escalation_id: str | None,
+) -> tuple[EventType, dict[str, Any]]:
+    """The event row one detector hit writes, as ``_RecordingEvents`` keeps it."""
+    return EventType.merge_verify_base_divergence, {
+        'task_id': VERIFY_BASE_DIVERGENCE_SENTINEL,
+        'data': {**divergence.to_wire(), 'l1': l1, 'escalation_id': escalation_id},
+    }
 
 
 @pytest.mark.asyncio
@@ -274,10 +291,31 @@ class TestDetectVerifyBaseDivergence:
 
 @pytest.mark.asyncio
 class TestAlarmVerifyBaseDivergence:
-    """A divergence is filed once as a dedup'd L1; nothing else happens."""
+    """A divergence is filed once as a dedup'd L1, and every hit writes one
+    ``merge_verify_base_divergence`` row naming what became of its L1 (task
+    9482); nothing else happens."""
 
-    async def test_no_queue_is_a_no_op(self, config: OrchestratorConfig) -> None:
+    async def test_no_queue_and_no_store_is_a_no_op(self, config: OrchestratorConfig) -> None:
         alarm_verify_base_divergence(None, _divergence(config))
+
+    async def test_a_hit_with_no_queue_is_still_recorded(self, config: OrchestratorConfig) -> None:
+        events = _RecordingEvents()
+        divergence = _divergence(config)
+
+        alarm_verify_base_divergence(None, divergence, event_store=events)
+
+        assert events.emitted == [_hit_row(divergence, l1='not_filed', escalation_id=None)]
+
+    async def test_a_hit_whose_filing_raises_is_recorded_and_the_error_propagates(
+        self, config: OrchestratorConfig,
+    ) -> None:
+        events = _RecordingEvents()
+        divergence = _divergence(config)
+
+        with pytest.raises(RuntimeError, match='simulated escalation-queue outage'):
+            alarm_verify_base_divergence(_FailingEscalations(), divergence, event_store=events)
+
+        assert events.emitted == [_hit_row(divergence, l1='not_filed', escalation_id=None)]
 
     async def test_files_one_l1_naming_the_request_and_both_shas(
         self, config: OrchestratorConfig,
@@ -311,10 +349,11 @@ class TestAlarmVerifyBaseDivergence:
         [filed] = escalations.filed
         assert 'reanchored_off_tip' in filed.summary
 
-    async def test_filing_emits_one_self_describing_event(
+    async def test_filing_emits_one_self_describing_event_then_the_hit_row(
         self, config: OrchestratorConfig,
     ) -> None:
-        """The event carries the record plus what an escalation reader keys on."""
+        """The escalation event carries the record plus what an escalation
+        reader keys on; the hit row names the L1 it filed."""
         escalations = RecordingEscalations()
         events = _RecordingEvents()
         divergence = _divergence(config)
@@ -334,7 +373,7 @@ class TestAlarmVerifyBaseDivergence:
                     'summary': filed.summary,
                 },
             },
-        )]
+        ), _hit_row(divergence, l1='filed', escalation_id=filed.id)]
 
     async def test_a_hit_is_not_charged_to_the_dispatched_task_as_a_reviewer_miss(
         self, config: OrchestratorConfig, tmp_path: Path,
@@ -350,22 +389,28 @@ class TestAlarmVerifyBaseDivergence:
 
         alarm_verify_base_divergence(RecordingEscalations(), divergence, event_store=events)
 
-        assert [
-            (row['task_id'], row['data']['task_id'])
-            for row in events.fetch_events_by_type(EventType.escalation_created)
-        ] == [(VERIFY_BASE_DIVERGENCE_SENTINEL, divergence.task_id)]
+        for event_type in (
+            EventType.escalation_created, EventType.merge_verify_base_divergence,
+        ):
+            assert [
+                (row['task_id'], row['data']['task_id'])
+                for row in events.fetch_events_by_type(event_type)
+            ] == [(VERIFY_BASE_DIVERGENCE_SENTINEL, divergence.task_id)], event_type
         assert mine_fn_candidates(db) == []
 
-    async def test_open_l1_suppresses_a_second_filing(
+    async def test_open_l1_suppresses_a_second_filing_but_not_its_record(
         self, config: OrchestratorConfig,
     ) -> None:
         escalations = RecordingEscalations(open_l1=True)
         events = _RecordingEvents()
+        divergence = _divergence(config)
 
-        alarm_verify_base_divergence(escalations, _divergence(config), event_store=events)
+        alarm_verify_base_divergence(escalations, divergence, event_store=events)
 
         assert escalations.filed == []
-        assert events.emitted == []
+        assert events.emitted == [
+            _hit_row(divergence, l1='covered_by_open_l1', escalation_id=None),
+        ]
 
 
 def test_category_is_registered() -> None:

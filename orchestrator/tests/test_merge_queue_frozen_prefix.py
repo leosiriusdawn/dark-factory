@@ -58,6 +58,7 @@ import pytest
 from _git_fixtures import seed_repo
 from _merge_lane_fakes import (
     FakeClock,
+    FakeRemoteRunner,
     FakeVerifier,
     RecordingEscalations,
     VerifyTasks,
@@ -69,6 +70,7 @@ from _merge_lane_fakes import verifies as verifies
 from shared.branch_names import QueuedBranch
 
 from orchestrator.config import GitConfig, OrchestratorConfig
+from orchestrator.event_store import EventStore, EventType
 from orchestrator.git_ops import GitOps, MergeResult
 from orchestrator.merge_lane.remerge_base import RemergeClaim
 from orchestrator.merge_lane.types import (
@@ -161,16 +163,19 @@ def _make_worker(git_ops: GitOps) -> SpeculativeMergeWorker:
     return make_lane(git_ops, verifier=FakeVerifier(), clock=FakeClock())
 
 
-def _no_permit_lane(git_ops: GitOps, escalation_queue: Any = None) -> SpeculativeMergeWorker:
+def _no_permit_lane(
+    git_ops: GitOps, escalation_queue: Any = None, **lane_kwargs: Any,
+) -> SpeculativeMergeWorker:
     """:func:`_make_worker` with no speculation slot.
 
     A divergent item dispatched beside an in-flight verify then launches as
     built, which is where the detector still sees it: with a free slot, task
     11002's dispatch rule first restacks it onto the live tip.
+    *lane_kwargs* are ``make_lane``'s.
     """
     return make_lane(
         git_ops, verifier=FakeVerifier(), clock=FakeClock(),
-        escalation_queue=escalation_queue, speculation_depth=0,
+        escalation_queue=escalation_queue, speculation_depth=0, **lane_kwargs,
     )
 
 
@@ -1646,10 +1651,10 @@ class TestVerifyBaseDetectorKey:
     def _lane(
         self, git_ops: GitOps, config: OrchestratorConfig, git_repo: Path,
         verifies: VerifyTasks, escalations: RecordingEscalations | None = None, *,
-        stacked: bool = False, advance: bool = False,
+        stacked: bool = False, advance: bool = False, **lane_kwargs: Any,
     ) -> _DetectorScene:
         escalations = RecordingEscalations() if escalations is None else escalations
-        worker = _no_permit_lane(git_ops, escalations)
+        worker = _no_permit_lane(git_ops, escalations, **lane_kwargs)
         m0 = _git(git_repo, 'rev-parse', 'main')
         c_h = _commit_on(git_repo, m0, 'C_H')
         _, item_h = _make_fake_item('t-h', base_sha=m0, merge_commit=c_h,
@@ -1731,27 +1736,34 @@ class TestVerifyBaseDetectorKey:
         ]
         await _settle(entry)
 
-    async def test_open_l1_dedups_a_second_divergence(
-        self, git_ops: GitOps, config: OrchestratorConfig, git_repo: Path, verifies: VerifyTasks,
+    async def test_a_hit_under_an_open_l1_files_nothing_but_is_recorded(
+        self, git_ops: GitOps, config: OrchestratorConfig, git_repo: Path, tmp_path: Path,
+        verifies: VerifyTasks,
     ) -> None:
-        """The second detection goes through the guard directly: the lane's one
-        local host is still leased to the first verify, so a second full
-        dispatch would be parked before reaching the guard."""
-        scene = self._lane(git_ops, config, git_repo, verifies)
-        first = await self._dispatch(
-            scene, git_ops,
-            self._candidate('t-e', _commit_on(git_repo, scene.m0, 'U1'), config, git_repo),
+        """(e) A second verify host lets both hits go through dispatch: the
+        first files the L1, the second finds it open, and each leaves its own
+        event row."""
+        events = EventStore(tmp_path / 'events.db', run_id='run-test')
+        scene = self._lane(
+            git_ops, config, git_repo, verifies, stacked=True, advance=True,
+            event_store=events, remote_runners=[FakeRemoteRunner()],
         )
-        scene.escalations.open_it()
+        first = self._candidate('t-e', scene.c_h, config, git_repo)
+        second = self._candidate('t-f', _commit_on(git_repo, scene.m0, 'U'), config, git_repo)
 
-        worker = scene.worker
-        item_f = self._candidate('t-f', _commit_on(git_repo, scene.m0, 'U2'), config, git_repo)
-        _assert_divergence(
-            _guard_warn(worker, item_f, scene.main, base_landed=False), item_f, 'sha-t-e', 2,
-        )
+        first_entry = await self._dispatch(scene, git_ops, first)
+        scene.escalations.open_it()
+        second_entry = await self._dispatch(scene, git_ops, second)
 
         assert len(scene.filed()) == 1
-        await _settle(first)
+        rows = [
+            row['data'] for row in events.fetch_events_by_type(EventType.merge_verify_base_divergence)
+        ]
+        assert [(row['request_id'], row['l1']) for row in rows] == [
+            (first.request.request_id, 'filed'),
+            (second.request.request_id, 'covered_by_open_l1'),
+        ]
+        await _settle(first_entry, second_entry)
 
     async def test_dispatch_on_the_tip_records_nothing(
         self, git_ops: GitOps, config: OrchestratorConfig, git_repo: Path, verifies: VerifyTasks,
