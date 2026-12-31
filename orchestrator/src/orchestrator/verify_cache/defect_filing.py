@@ -96,7 +96,8 @@ class Instrument(StrEnum):
     def caller_follows_tasks(self) -> bool:
         """Whether the caller keeps each row's task, reads its status, and offers the row again when that task's
         fix did not hold. So it is told what task a ticket became though that has closed since, and the ticket
-        then leaves the run record. Any other instrument's row is measured anew, and is filed again at once."""
+        then leaves the run record. A row of any other instrument is taken for a new measurement, and is
+        filed again at once."""
         return _INSTRUMENT_FACTS[self].caller_follows_tasks
 
     @property
