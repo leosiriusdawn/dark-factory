@@ -1974,7 +1974,8 @@ def _carrier_parked_rejections(row: TaskRow) -> list[Rejection]:
     hold = row.metadata.get(key)
     return [_contradiction(
         'carrier', f'task {row.task_id} is {row.status} with {key} {hold!r}; a carrier '
-        f'must be parked {statuses.MERGE_DEFERRED} under {key} until its PRD family lands')]
+        f'must be parked {statuses.MERGE_DEFERRED} under a {key} record '
+        f'{merge_carrier_hold.CARRIER_HOLD_RECORD_SHAPE} until its PRD family lands')]
 
 
 def _carrier_family_rejections(prd_path: str | None, row: TaskRow) -> list[Rejection]:

@@ -143,9 +143,10 @@ def _vocabulary_lines(carried: frozenset[str]) -> list[str]:
         ops = ', '.join(f'`{op}` (target: {state.LEAD_ACTION_TARGETS[op]})' for op in state.LeadActionOp)
         lines.append(f'`lead_actions[].op`: {ops}')
     if 'carrier' in carried:
-        lines.append("`carrier`: the id of your stream's carrier task, parked `merge-deferred` under "
-                     f'`{merge_carrier_hold.MERGE_CARRIER_HOLD_KEY}`, which every root task of your batch '
-                     'depends on')
+        lines.append("`carrier`: the id of your stream's carrier task, parked `merge-deferred` under a "
+                     f'`{merge_carrier_hold.MERGE_CARRIER_HOLD_KEY}` record '
+                     f'`{merge_carrier_hold.CARRIER_HOLD_RECORD_SHAPE}`, which every root task of your '
+                     'batch depends on')
     if 'filed' in carried:
         lines.append(f'`filed[].priority`: {_spans(state.Priority)}')
     if 'notes' in carried:

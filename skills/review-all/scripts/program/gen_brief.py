@@ -396,8 +396,9 @@ def _decompose_section(seat: _Seat, landing: Path) -> tuple[Section, list[str]]:
         f'- Stamp every task you file but the carrier with `x_finding_key` and `x_finding_run` = '
         f'`{program.run_id}`; the carrier is no program task.',
         '- File the carrier in the same planning batch, in the shape of '
-        'skills/prd/references/decompose-mode.md Step 3. Park it `merge-deferred` under '
-        f'`{merge_carrier_hold.MERGE_CARRIER_HOLD_KEY}` by OPERATIONS.md §"Abandoned merge-deferred members (task 4737)" → '
+        'skills/prd/references/decompose-mode.md Step 3. Park it `merge-deferred` under a '
+        f'`{merge_carrier_hold.MERGE_CARRIER_HOLD_KEY}` record '
+        f'`{merge_carrier_hold.CARRIER_HOLD_RECORD_SHAPE}` by OPERATIONS.md §"Abandoned merge-deferred members (task 4737)" → '
         '"Parking a carrier before you submit it", before any root task depends on it; then wire '
         'every root task of your batch onto it.',
         f'- Run `commit_planning` on every batch id but the carrier and the held leaves, with '
