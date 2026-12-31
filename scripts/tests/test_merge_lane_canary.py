@@ -681,6 +681,142 @@ def test_whole_tree_gate_passes_leave_out_every_verdict_that_does_not_show_the_w
     assert canary.whole_tree_gate_passes(verify) == (full('a'),)
 
 
+LANDED_AT = {full(letter): at(minutes) for letter, minutes in [('a', 10), ('b', 20), ('c', 30), ('d', 40)]}
+
+
+def probed(
+    *answers: dict[str, Any], gate_passes: str = '', since: float = 0,
+) -> canary.RedEpisodes | None:
+    """The episodes of *answers* on the a-b-c-d main, each letter of *gate_passes* a SHA a gate passed."""
+    return canary.probe_red_episodes(
+        canary.main_probes(answers), [full(letter) for letter in gate_passes], LANDED_AT, since=at(since),
+    )
+
+
+def episodes_of(result: canary.RedEpisodes | None) -> tuple[canary.RedEpisode, ...]:
+    assert result is not None
+    return result.episodes
+
+
+@pytest.mark.parametrize(('answers', 'since'), [
+    pytest.param([], 0, id='no-answer'),
+    pytest.param([probe_row(50, 'a', probe_rows.FAILSAFE)], 0, id='only-failsafe'),
+    pytest.param([probe_row(50, 'a', probe_rows.passed('orchestrator'))], 60, id='only-before-the-window'),
+])
+def test_a_window_with_no_answer_about_main_is_unmeasured(answers, since):
+    assert probed(*answers, gate_passes='abcd', since=since) is None
+
+
+@pytest.mark.parametrize('decision', [probe_rows.passed('orchestrator'), probe_rows.ID_DIFF_ATTRIBUTABLE])
+def test_answers_that_clear_main_measure_zero_episodes(decision):
+    assert probed(probe_row(50, 'a', decision)) == canary.RedEpisodes(episodes=(), unconfirmed=0)
+
+
+def test_a_probe_episode_spans_the_landings_of_its_red_and_the_next_probed_green():
+    (ep,) = episodes_of(probed(
+        probe_row(50, 'a', probe_rows.passed('orchestrator')),
+        probe_row(60, 'b', probe_rows.INHERITED),
+        probe_row(70, 'd', probe_rows.passed('orchestrator')),
+    ))
+
+    assert ep == canary.RedEpisode(
+        first_red_sha12=full('b')[:12], opening_sha12=full('b')[:12], green_sha12=full('d')[:12],
+        candidate_after=at(10), start=at(20), end=at(40), red_verdicts=1, module='orchestrator',
+    )
+
+
+def test_probe_evidence_is_ordered_by_mains_landings_not_by_when_the_probe_answered():
+    (ep,) = episodes_of(probed(probe_row(100, 'b', probe_rows.INHERITED), gate_passes='c'))
+    assert (ep.start, ep.end, ep.green_sha12) == (at(20), at(30), full('c')[:12])
+
+
+def test_a_chain_that_broke_main_is_not_cleared_by_the_gate_it_passed():
+    chain_tip = full('c')
+    episodes = episodes_of(probed(
+        probe_row(50, 'a', probe_rows.passed('orchestrator')),
+        probe_row(60, 'd', probe_rows.INHERITED),
+        gate_passes='c',
+    ))
+
+    assert [ep.candidate_after for ep in episodes] == [at(10)]
+    ledger = canary.CommitLedger(classes={}, landed_at=LANDED_AT)
+    assert canary.chain_attributed_episodes(episodes, ledger, [chain_tip]) == 1
+
+
+def test_a_probe_pass_of_another_module_says_nothing_about_the_red_one():
+    (ep,) = episodes_of(probed(
+        probe_row(50, 'a', probe_rows.passed('scripts')),
+        probe_row(60, 'b', probe_rows.INHERITED),
+        probe_row(70, 'd', probe_rows.passed('scripts')),
+    ))
+    assert (ep.candidate_after, ep.end) == (None, None)
+
+
+def test_a_pass_at_the_red_sha_itself_neither_ends_nor_bounds_the_episode():
+    (ep,) = episodes_of(probed(
+        probe_row(50, 'b', probe_rows.passed('orchestrator')),
+        probe_row(60, 'b', probe_rows.INHERITED),
+        probe_row(70, 'c', probe_rows.INHERITED),
+        gate_passes='b',
+    ))
+    assert (ep.candidate_after, ep.start, ep.end, ep.red_verdicts) == (None, at(20), None, 2)
+
+
+def test_an_inherited_answer_naming_no_module_is_ended_only_by_a_whole_tree_gate_pass():
+    unnamed = ev(60, '7', **probe_rows.probe_data(full('b'), probe_rows.INHERITED, failing_modules=()))
+    probe_pass = probe_row(70, 'c', probe_rows.passed('orchestrator'))
+
+    (open_episode,) = episodes_of(probed(unnamed, probe_pass))
+    (closed,) = episodes_of(probed(unnamed, probe_pass, gate_passes='d'))
+
+    assert (open_episode.module, open_episode.end) == (canary.UNNAMED_MODULE, None)
+    assert closed.end == at(40)
+
+
+def test_one_answer_failing_in_two_modules_is_one_episode_per_module():
+    episodes = episodes_of(probed(
+        probe_row(60, 'b', probe_rows.INHERITED, 'orchestrator', 'shared'),
+        probe_row(70, 'c', probe_rows.passed('shared')),
+    ))
+    assert {ep.module: ep.end for ep in episodes} == {'orchestrator': None, 'shared': at(30)}
+
+
+def test_a_probe_pass_at_a_sha_main_never_landed_neither_bounds_nor_ends_an_episode():
+    (ep,) = episodes_of(probed(
+        probe_row(5, 'e', probe_rows.passed('orchestrator')),
+        probe_row(60, 'b', probe_rows.INHERITED),
+        probe_row(70, 'f', probe_rows.passed('orchestrator')),
+    ))
+    assert (ep.candidate_after, ep.end) == (None, None)
+
+
+def test_an_episode_over_before_the_window_is_left_out_and_one_still_open_is_kept():
+    in_window = probe_row(65, 'd', probe_rows.passed('scripts'))
+    red = probe_row(25, 'b', probe_rows.INHERITED)
+
+    assert episodes_of(probed(red, in_window, gate_passes='c', since=60)) == ()
+    (kept,) = episodes_of(probed(red, in_window, since=60))
+    assert (kept.start, kept.end) == (at(20), None)
+
+
+def test_main_failing_another_way_in_the_window_is_unconfirmed_and_opens_no_episode():
+    result = probed(
+        probe_row(50, 'a', probe_rows.MISMATCHED), probe_row(70, 'b', probe_rows.MISMATCHED), since=60,
+    )
+    assert result == canary.RedEpisodes(episodes=(), unconfirmed=1)
+
+
+def test_pooled_episodes_join_every_measured_source_in_start_order():
+    early, late = episode(20, 50), episode(90, None)
+    swept = canary.RedEpisodes(episodes=(late,), unconfirmed=0)
+    probed_red = canary.RedEpisodes(episodes=(early,), unconfirmed=2)
+
+    assert canary.pooled_episodes(None, None) is None
+    assert canary.pooled_episodes(swept, None) == (late,)
+    assert canary.pooled_episodes(None, probed_red) == (early,)
+    assert canary.pooled_episodes(swept, probed_red) == (early, late)
+
+
 def episode(start: float, end: float | None, after: float | None = None) -> canary.RedEpisode:
     return canary.RedEpisode(
         first_red_sha12='r', opening_sha12='r', green_sha12=None if end is None else 'g',
