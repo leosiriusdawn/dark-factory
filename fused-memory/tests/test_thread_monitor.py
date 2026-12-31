@@ -1,7 +1,7 @@
 """Tests for the thread monitor in ``server/background_loops.py``.
 
 Covers:
-  * ``_snapshot_threads()`` — categorises live threads by name prefix
+  * ``_snapshot_threads()`` — categorises live threads by name
   * ``_thread_monitor_iteration(prev, threshold) -> int`` — decides log level
     and calls _snapshot_threads when above threshold
   * ``thread_monitor_loop(threshold, interval)`` — feeds each iteration's
