@@ -13,7 +13,7 @@ import pytest
 from _agent_worker_peer import WorkerHost, worker_host
 
 from orchestrator.agent_cgroups import worker_placement
-from orchestrator.agent_protocol import Phase, TransportPolicy
+from orchestrator.agent_protocol import Interrupted, Phase, TransportPolicy
 from orchestrator.agent_supervision import AttemptSupervisor, HostProcesses
 from orchestrator.agent_worker_profiles import profile_for
 from orchestrator.agent_worker_store import StoredAttempt, WorkerStore, WrongPhase
@@ -70,3 +70,20 @@ async def test_an_attempt_whose_supervisor_died_is_not_called_never_launched(
         await _supervisor(attempt, workspace).run(_CREDENTIAL, on_started=_nothing_starts)
 
     assert attempt.record().phase is Phase.RUNNING
+
+
+async def test_what_it_logs_of_a_failed_launch_holds_no_credential(
+    host: WorkerHost, caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Over ssh, a worker's log is read by its controller."""
+    async def fails() -> None:
+        raise RuntimeError(f'no launch with {_CREDENTIAL}')
+
+    attempt, workspace = await _ready(host)
+    await _supervisor(attempt, workspace).run(_CREDENTIAL, on_started=fails)
+
+    outcome = attempt.manifest().outcome
+    assert isinstance(outcome, Interrupted)
+    assert 'redacted:CLAUDE_CODE_OAUTH_TOKEN' in outcome.reason
+    assert outcome.reason in caplog.text
+    assert _CREDENTIAL not in caplog.text

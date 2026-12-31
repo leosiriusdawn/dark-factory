@@ -127,6 +127,9 @@ class AttemptSupervisor:
             await self._stop_what_is_left()
             secrets = {**secret_env_values(os.environ), AGENT_CREDENTIAL_VAR: credential}
             outcome = _without_secrets(outcome, secrets)
+            if not isinstance(outcome, Completed):
+                logger.warning(
+                    'attempt %s ended without a result: %s', self._attempt.request.request_id, outcome.reason)
             if isinstance(outcome, NotLaunched):
                 return await self._seal_unlaunched(outcome.reason)
             await asyncio.to_thread(
@@ -135,7 +138,7 @@ class AttemptSupervisor:
             )
 
     async def _launch(self, context: AttemptContext, on_started: Callable[[], Awaitable[None]]) -> AttemptOutcome:
-        """What came of the launch, stopped as soon as it must be.
+        """What came of the launch, stopped as soon as it must be. Its reason may still hold a secret.
 
         A result is a result, even one that came while it was being stopped.
         Only a launch that never reached the runner proves that nothing was started.
@@ -166,7 +169,6 @@ class AttemptSupervisor:
             reason = 'the launch was cancelled' if stopping.cancelled() else stopping.result()
         except Exception as failure:
             reason = f'{type(failure).__name__}: {failure}'
-        logger.warning('attempt %s ended without a result: %s', self._attempt.request.request_id, reason)
         return Interrupted(reason=reason) if launched else NotLaunched(reason=reason)
 
     async def _reason_to_stop(self) -> str:
