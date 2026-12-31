@@ -26,7 +26,7 @@ from enum import StrEnum
 from typing import Any
 
 from escalation.models import Escalation
-from shared.merge_evidence import Check, CheckKind, VerdictFacts
+from shared.merge_evidence import Check, VerdictFacts
 
 from orchestrator.dry_run_unblock import investigation_in_flight, investigation_task_name
 from orchestrator.event_store import EventStore
@@ -801,9 +801,7 @@ async def _task_fault_outcome(verify: VerifyResult, ctx: RedVerifyContext, *, kn
 
 
 def _check_label(check: Check) -> str:
-    if check.kind is CheckKind.TEST:
-        return check.test_id or ''
-    return f'{check.module} {check.kind.value}'
+    return check.test_id or f'{check.module} {check.kind.value}'
 
 
 def conviction_outcome(evidence: FailureEvidence, checks: Sequence[Check]) -> MergeOutcome:
