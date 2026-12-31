@@ -282,13 +282,23 @@ class TestDispatch:
         assert lane.rows() == []
 
     async def test_a_launch_on_a_not_judged_base_is_one_not_judged_row(self, scene: LineageScene) -> None:
-        docs = docs_entry(scene, 'd', base=MAIN, commit='sha-d')
-        lane = Lane(entries=[docs, scene.entry('a', base=MAIN, commit='sha-a')])
-        item = scene.item('x', base='sha-d', commit='sha-x')
+        train = train_entry(scene, 't', base=MAIN, commit='sha-t')
+        lane = Lane(entries=[train, scene.entry('a', base=MAIN, commit='sha-a')])
+        item = scene.item('x', base='sha-t', commit='sha-x')
         lane.shadow().on_dispatch(item, MAIN, expected_tip='sha-a')
         assert lane.rows() == [ShadowRow(
             ShadowSite.LAUNCH, ShadowFinding.NOT_JUDGED, 1000.0, NotJudgedFinding(
-                reason=NotJudgedReason.DOCS_LANE, request_id=item.request.request_id, commit='sha-d',
+                reason=NotJudgedReason.TRAIN, request_id=item.request.request_id, commit='sha-t',
+            ),
+        )]
+
+    async def test_a_live_docs_rider_is_judged_as_the_tip(self, scene: LineageScene) -> None:
+        lane = Lane(entries=[docs_entry(scene, 'd', base=MAIN, commit='sha-d')])
+        item = scene.item('x', base='sha-d', commit='sha-x')
+        lane.shadow().on_dispatch(item, MAIN, expected_tip=MAIN)
+        assert lane.rows() == [ShadowRow(
+            ShadowSite.DETECTOR, ShadowFinding.DIFFERENCE, 1000.0, DetectorDifference(
+                request_id=item.request.request_id, task_id='x', expected_tip=MAIN, lineage_tip='sha-d',
             ),
         )]
 

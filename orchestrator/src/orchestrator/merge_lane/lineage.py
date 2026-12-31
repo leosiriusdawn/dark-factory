@@ -66,6 +66,7 @@ class NotJudgedReason(StrEnum):
     """Why the lineage judge leaves a commit unjudged; gate 11058 owns these."""
 
     TRAIN = 'train'
+    #: No longer produced (task 15766); kept so recorded rows still decode.
     DOCS_LANE = 'docs_lane'
     GATE_PARKED = 'gate_parked'
 
@@ -163,8 +164,6 @@ def _decision(future: asyncio.Future[MergeOutcome]) -> str | None:
 def _not_judged(request: MergeRequest, gate: PendingGate | None) -> NotJudgedReason | None:
     if isinstance(request, GroupMergeRequest):
         return NotJudgedReason.TRAIN
-    if request.lane == 'docs':
-        return NotJudgedReason.DOCS_LANE
     return NotJudgedReason.GATE_PARKED if gate is not None else None
 
 
