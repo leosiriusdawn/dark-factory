@@ -613,7 +613,7 @@ class _PostMergeVerify:
         started = time.monotonic()
         attempts = await self._dispatch_attempts(self._pool(task_files), spec)
         duration_ms = int((time.monotonic() - started) * 1000)
-        verify = attempts[-1]
+        verify, host = attempts[-1], self._dispatch_host
         await self._record_observations(attempts)
         # Called with the FINAL VerifyResult (after any retry) so the warm
         # per-test results are always the last-observed verify for this commit.
@@ -622,9 +622,10 @@ class _PostMergeVerify:
             self.on_result(verify)
         remote = self._cross_check_remote(verify)
         if remote is not None:
-            verify = await cross_check_remote_green(
+            standing = await cross_check_remote_green(
                 verify, self._cross_check(spec, task_files, remote),
             )
+            verify, host = standing.result, standing.host
         if self.cover is not None:
             verify = dataclasses.replace(verify, known_red_cover=self._wire_cover)
         if self.schedule is not None:
@@ -633,14 +634,19 @@ class _PostMergeVerify:
                 self.schedule, verify, self.effective_module_configs, tip_commit=self.merge_sha,
                 infrastructure_red=infra_red(verify) is not None, now=datetime.now(UTC),
             )
-        self._record_gate_resolution(verify, duration_ms=duration_ms, dispatched=attempts[-1])
-        facts = self._verdict_facts(verify, dispatched=attempts[-1], started=started)
-        await self._record_harness_would_take(verify, duration_ms=duration_ms, dispatched=attempts[-1])
+        self._record_gate_resolution(verify, duration_ms=duration_ms, host=host)
+        facts = self._verdict_facts(verify, host=host, started=started)
+        await self._record_harness_would_take(verify, duration_ms=duration_ms, host=host)
         self._deliver_verdict(verify, facts)
         if not verify.passed:
             await self.git_ops.cleanup_merge_worktree(self.merge_wt)
             return await red_verify_outcome(verify, self._red_verify_context(verify, facts))
         return await self._pass_outcome(verify)
+
+    @property
+    def _dispatch_host(self) -> str:
+        """The host every dispatch attempt of this verify runs on: the handed remote, else local."""
+        return LocalRunner.name if self.runner is None else self.runner.name
 
     def _remote_spec(self, spec: MergeVerifySpec) -> MergeVerifySpec:
         """*spec* with what only a remote reads off it: the schedule's selection, the narrow plan and the known-red cover.
@@ -934,9 +940,9 @@ class _PostMergeVerify:
             record_observation=self._record_observation,
         )
 
-    def _record_gate_resolution(self, verify: VerifyResult, *, duration_ms: int, dispatched: VerifyResult) -> None:
+    def _record_gate_resolution(self, verify: VerifyResult, *, duration_ms: int, host: str) -> None:
         """Record the gate this verify decided, the gate its final verdict ran, a narrow verdict's commands,
-        the host whose verdict it is, and the *duration_ms* wall time of its dispatch attempts.
+        the *host* whose verdict it is, and the *duration_ms* wall time of its dispatch attempts.
 
         ``base_sha`` is where the classified delta starts: ``narrow_gate_base`` for a gate this verify
         decided, the handed base for a ``decided_gate``; ``decided_by`` says which.
@@ -961,11 +967,11 @@ class _PostMergeVerify:
             'decided_by': 'merge_verify' if self.decided_gate is None else self.decided_gate.decided_by,
             'merge_sha': self.merge_sha,
             'duration_ms': duration_ms,
-            'runner': self._verdict_host(verify, dispatched),
+            'runner': host,
         })
 
     async def _record_harness_would_take(
-        self, verify: VerifyResult, *, duration_ms: int, dispatched: VerifyResult,
+        self, verify: VerifyResult, *, duration_ms: int, host: str,
     ) -> None:
         """Record the log-mode harness-gate evidence (task 5417); it never alters the verdict."""
         base_sha = self._own_gate_base
@@ -974,17 +980,12 @@ class _PostMergeVerify:
         await record_would_take(
             self.event_store, task_id=self.task_id, merge_wt=self.merge_wt,
             base_sha=base_sha, merge_sha=self.merge_sha, verdict=verify,
-            runner=self._verdict_host(verify, dispatched), duration_ms=duration_ms,
+            runner=host, duration_ms=duration_ms,
         )
 
-    def _verdict_host(self, verify: VerifyResult, dispatched: VerifyResult) -> str:
-        """The host whose verdict *verify* is: the handed remote for its own dispatched verdict, else local."""
-        return self.runner.name if self.runner is not None and verify is dispatched else LocalRunner.name
-
-    def _verdict_facts(self, verify: VerifyResult, *, dispatched: VerifyResult, started: float) -> VerdictFacts | None:
+    def _verdict_facts(self, verify: VerifyResult, *, host: str, started: float) -> VerdictFacts | None:
         """*verify*'s facts, computed once for the verdict sink and the red path; None when they cannot be."""
         try:
-            host = self._verdict_host(verify, dispatched)
             return verdict_facts(verify, duration_secs=time.monotonic() - started, host=host)
         except Exception:
             logger.exception('Task %s: the facts of merge %s could not be read', self.task_id, self.merge_sha)

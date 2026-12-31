@@ -81,14 +81,23 @@ class CrossCheck:
             self.event_store.emit(event, task_id=self.req.task_id, data=data)
 
 
-async def cross_check_remote_green(remote_green: VerifyResult, check: CrossCheck) -> VerifyResult:
+@dataclasses.dataclass(frozen=True)
+class StandingVerdict:
+    """The verdict a merge is decided on, with the name of the runner that produced it."""
+
+    result: VerifyResult
+    host: str
+
+
+async def cross_check_remote_green(remote_green: VerifyResult, check: CrossCheck) -> StandingVerdict:
     """The verdict to land on: *remote_green*, or the local trust anchor's FAIL on a divergence."""
+    remote_stands = StandingVerdict(remote_green, check.remote.name)
     local_verify = await _trust_anchor_verdict(check)
     if local_verify is None:
-        return remote_green
+        return remote_stands
     if _produced_no_verdict(local_verify):
         _trust_verdictless_anchor(check, local_verify)
-        return remote_green
+        return remote_stands
     if local_verify.passed == remote_green.passed:
         check.emit(EventType.verdict_parity_ok, {
             'merge_sha': check.merge_sha,
@@ -97,9 +106,9 @@ async def cross_check_remote_green(remote_green: VerifyResult, check: CrossCheck
             'passed': remote_green.passed,
             **_arm_categories(local_verify=local_verify, remote_green=remote_green),
         })
-        return remote_green
+        return remote_stands
     _withhold_divergent_land(check, remote_green=remote_green, local_verify=local_verify)
-    return local_verify
+    return StandingVerdict(local_verify, check.trust_anchor.name)
 
 
 async def _trust_anchor_verdict(check: CrossCheck) -> VerifyResult | None:
