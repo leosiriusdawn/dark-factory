@@ -31,8 +31,6 @@ from orchestrator.gate_deployment import REMOTE_TOOL_PATH_PRELUDE, gate_python
 
 __all__ = ['WorkerLost', 'ssh_worker', 'worker_command']
 
-_EXIT_GRACE_SECS: Final = 5.0
-"""How long ssh has to end by itself once this side has closed the connection."""
 _STDERR_TAIL_BYTES: Final = 1500
 _READ_BYTES: Final = 2**16
 
@@ -64,7 +62,7 @@ async def ssh_worker(host: HostBinding, factory_sha: str, policy: TransportPolic
     except OSError as failure:
         raise WorkerLost(f'ssh to {host.ssh_alias} could not be started: {failure}') from failure
     lost: ConnectionError | None = None
-    with _StderrTail(stderr_fd) as stderr, open_leader_pidfd(process) as leader:
+    with _StderrTail(stderr_fd, policy.exit_grace_secs) as stderr, open_leader_pidfd(process) as leader:
         try:
             stream = await open_pipes(read_fd, write_fd, side=Side.CONTROLLER, policy=policy)
             try:
@@ -74,7 +72,7 @@ async def ssh_worker(host: HostBinding, factory_sha: str, policy: TransportPolic
         except ConnectionError as failure:
             lost = failure
         finally:
-            ended = await _end(process, leader)
+            ended = await _end(process, leader, policy.exit_grace_secs)
         if lost is not None:
             raise WorkerLost(f'{lost}; ssh to {host.ssh_alias} {ended}: {await stderr.settled()}') from lost
 
@@ -108,11 +106,11 @@ async def _kill_group(process: asyncio.subprocess.Process) -> None:
     await process.wait()
 
 
-async def _end(process: asyncio.subprocess.Process, leader: LeaderPidfd | None) -> str:
-    """See ssh's whole group gone, even if this is cancelled meanwhile, and say how ssh ended."""
+async def _end(process: asyncio.subprocess.Process, leader: LeaderPidfd | None, grace_secs: float) -> str:
+    """See ssh's whole group gone, even if this is cancelled meanwhile, and say how ssh ended within *grace_secs*."""
     try:
         with contextlib.suppress(TimeoutError):
-            async with asyncio.timeout(_EXIT_GRACE_SECS):
+            async with asyncio.timeout(grace_secs):
                 await process.wait()
         ended = 'still ran' if process.returncode is None else f'exited {process.returncode}'
     finally:
@@ -124,8 +122,9 @@ async def _end(process: asyncio.subprocess.Process, leader: LeaderPidfd | None) 
 class _StderrTail:
     """Takes what ssh writes to stderr as it comes, and keeps the end of it."""
 
-    def __init__(self, fd: int) -> None:
+    def __init__(self, fd: int, grace_secs: float) -> None:
         self._fd = fd
+        self._grace_secs = grace_secs
         self._kept = b''
         self._ended = asyncio.Event()
 
@@ -151,6 +150,6 @@ class _StderrTail:
     async def settled(self) -> str:
         """The end of it, once ssh is gone and wrote its last."""
         with contextlib.suppress(TimeoutError):
-            async with asyncio.timeout(_EXIT_GRACE_SECS):
+            async with asyncio.timeout(self._grace_secs):
                 await self._ended.wait()
         return self._kept.decode(errors='replace').strip()

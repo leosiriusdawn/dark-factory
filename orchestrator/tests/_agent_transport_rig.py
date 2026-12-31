@@ -198,7 +198,6 @@ class ScriptedWorker:
 class TransportRig:
     host: WorkerHost
     ssh: FakeSsh
-    monkeypatch: pytest.MonkeyPatch
     repository: Path
     """The bare repository of the project on the host."""
     ledger: AgentLedger
@@ -213,6 +212,8 @@ class TransportRig:
     seen: list[tuple[str, AttemptState]] = field(default_factory=list)
     """What left this workstation, in order, with the state the journal had when it did; no heartbeats."""
     connections: int = 0
+    arrived: list[dict[Path, int]] = field(default_factory=list)
+    """What ``objects`` held when each connection was opened."""
     spec: AgentAttemptSpec = field(init=False)
 
     def __post_init__(self) -> None:
@@ -225,6 +226,12 @@ class TransportRig:
     @property
     def results(self) -> Path:
         return self.host.root / 'results'
+
+    def objects(self) -> dict[Path, int]:
+        """The files of the results on this workstation, without the manifests, each with its inode."""
+        return {
+            path: path.stat().st_ino for path in self.results.rglob('*')
+            if path.is_file() and path.name != 'manifest.json'}
 
     @property
     def ref(self) -> RequestRef:
@@ -332,6 +339,7 @@ class TransportRig:
     ) -> AsyncIterator[FrameStream]:
         assert (host, factory_sha) == (host_binding(self.target), _IDENTITY.factory_sha)
         number, self.connections = self.connections, self.connections + 1
+        self.arrived.append(self.objects())
         if self.unreachable is not None:
             raise WorkerLost(self.unreachable)
         near, near_relay = socket.socketpair()
@@ -364,7 +372,7 @@ async def rig(worker_host: WorkerHost, monkeypatch: pytest.MonkeyPatch) -> Async
     repository = root / 'host-project.git'
     subprocess.run(['git', 'init', '-q', '--bare', str(repository)], check=True)
     built = TransportRig(
-        host=worker_host, ssh=install_fake_ssh(root / 'ssh', monkeypatch), monkeypatch=monkeypatch,
+        host=worker_host, ssh=install_fake_ssh(root / 'ssh', monkeypatch),
         repository=repository,
         ledger=AgentLedger(root / 'agent_attempts.db'))
     yield built

@@ -24,7 +24,7 @@ from pydantic import JsonValue, ValidationError
 
 from orchestrator.agent_attempt_state import AttemptRecord
 from orchestrator.agent_execution import AgentAttemptSpec
-from orchestrator.agent_frame_stream import FrameStream
+from orchestrator.agent_frame_stream import FrameStream, PeerSilent
 from orchestrator.agent_inputs import AttemptInputs
 from orchestrator.agent_object_staging import ObjectStaging
 from orchestrator.agent_protocol import (
@@ -48,6 +48,7 @@ from orchestrator.agent_protocol import (
     Received,
     Seal,
     SealedManifest,
+    Side,
     Start,
     Started,
     Status,
@@ -151,9 +152,18 @@ class AgentChannel:
         """How far the worker got with the attempt; ``LeaseRefused`` if another worker than the leased one says so."""
         async with self._within(self._policy.probe_secs, 'say where the attempt stands'):
             await self._send(Inspect)
-            status = await self._until(Status)
+            status = await self._first_status()
         self._record.require_worker(status.worker)
         return status
+
+    async def _first_status(self) -> Status:
+        """The worker's next ``Status``; the silence of one that was not heard from yet is no end, for it may be starting."""
+        while True:
+            try:
+                return await self._until(Status)
+            except PeerSilent:
+                if self._stream.exchange.frames[Side.WORKER]:
+                    raise
 
     async def prepare(self, spec: AgentAttemptSpec, inputs: AttemptInputs) -> Ready | SealedManifest:
         """Have the worker build the attempt's workspace; the manifest it sealed if it cannot run it."""

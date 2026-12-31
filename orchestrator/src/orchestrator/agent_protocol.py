@@ -103,11 +103,16 @@ class TransportPolicy:
     heartbeat_secs: float = 10.0
     """How often a peer with nothing else to say says so with a ``Heartbeat``."""
     lease_secs: float = 30.0
-    """How long a peer may be silent before the other gives its connection up."""
+    """How long a peer may be silent before the other gives its connection up; a worker's first answer has ``probe_secs``."""
     probe_secs: float = 45.0
-    """How long a worker has to say where an attempt stands, and again to end one it was told to cancel."""
+    """How long a worker has to say where an attempt stands, and again to end one it was told to cancel.
+
+    The first answer on a connection includes the time ssh takes to connect and the worker to start.
+    """
     work_secs: float = 600.0
     """How long a worker has for anything else it is asked."""
+    exit_grace_secs: float = 5.0
+    """How long the ssh client of a closed connection has to end by itself, and then to be done with its stderr."""
     max_tool_calls: int = 8
     """How many of an agent's tool calls may wait for their answer at once."""
 
@@ -115,7 +120,7 @@ class TransportPolicy:
         for name in ('max_control_bytes', 'max_chunk_bytes', 'max_file_bytes', 'max_artifact_bytes', 'max_tool_calls'):
             if getattr(self, name) < 1:
                 raise ValueError(f'{name} must be at least 1, got {getattr(self, name)}')
-        for name in ('heartbeat_secs', 'lease_secs', 'probe_secs', 'work_secs'):
+        for name in ('heartbeat_secs', 'lease_secs', 'probe_secs', 'work_secs', 'exit_grace_secs'):
             if not (math.isfinite(getattr(self, name)) and getattr(self, name) > 0):
                 raise ValueError(f'{name} must be a positive number of seconds, got {getattr(self, name)}')
         if self.lease_secs < 2 * self.heartbeat_secs:

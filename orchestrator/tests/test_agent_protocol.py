@@ -518,7 +518,7 @@ class TestLengthsAreBounded:
         {'heartbeat_secs': 0.0}, {'heartbeat_secs': -1.0}, {'heartbeat_secs': float('nan')},
         {'lease_secs': 0.0}, {'lease_secs': float('inf')}, {'lease_secs': 19.0, 'heartbeat_secs': 10.0},
         {'probe_secs': 0.0}, {'probe_secs': float('inf')}, {'work_secs': -1.0}, {'work_secs': float('nan')},
-        {'max_tool_calls': 0},
+        {'exit_grace_secs': 0.0}, {'exit_grace_secs': float('inf')}, {'max_tool_calls': 0},
     ], ids=lambda limits: '-'.join(f'{name}={value}' for name, value in limits.items()))
     def test_a_policy_that_bounds_nothing_or_contradicts_itself_is_refused(self, limits: dict[str, Any]) -> None:
         with pytest.raises(ValueError, match=next(iter(limits))):

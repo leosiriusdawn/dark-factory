@@ -331,6 +331,27 @@ class TestAConnectionThatIsLost:
             with pytest.raises(PeerSilent, match='no byte'):
                 await channel.next()
 
+    @pytest.mark.timing(reason='a start that outlasts a lease is the behaviour under test')
+    async def test_a_worker_may_take_longer_than_a_lease_to_start_but_not_to_speak_again(self) -> None:
+        policy = TransportPolicy(heartbeat_secs=0.05, lease_secs=0.2, probe_secs=60.0)
+        async with _played(_SPEC, policy) as (channel, peer):
+            async def answer_late() -> None:
+                await asyncio.sleep(0.7)
+                await _reply(peer, Inspect, Status, **_standing(_SPEC, Phase.NEW))
+
+            status = await _while_answered(channel.where_it_stands(), answer_late())
+            with pytest.raises(PeerSilent, match='no byte'):
+                await channel.where_it_stands()
+
+        assert status.phase is Phase.NEW
+
+    @pytest.mark.timing(reason='the time a worker has to answer is the behaviour under test')
+    async def test_a_worker_that_never_says_a_word_is_waited_for_no_longer_than_that(self) -> None:
+        policy = TransportPolicy(heartbeat_secs=0.05, lease_secs=0.1, probe_secs=0.5)
+        async with _played(_SPEC, policy) as (channel, _):
+            with pytest.raises(NoAnswer, match=r'within 0\.5 seconds'):
+                await channel.where_it_stands()
+
     @pytest.mark.timing(reason='the time a worker has to answer is the behaviour under test')
     @pytest.mark.parametrize(('ask', 'policy'), [
         (AgentChannel.where_it_stands, TransportPolicy(probe_secs=0.2)),

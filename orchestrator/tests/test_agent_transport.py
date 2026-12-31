@@ -8,7 +8,7 @@ import logging
 import os
 import shutil
 import traceback
-from collections.abc import Callable, Mapping
+from collections.abc import Callable
 from typing import NoReturn
 
 import pytest
@@ -33,7 +33,6 @@ from orchestrator.agent_execution import AgentAttemptSpec, AttemptRefused, Attem
 from orchestrator.agent_hosts import AgentHostTarget
 from orchestrator.agent_inputs import AttemptInputs
 from orchestrator.agent_ledger import AgentLedger
-from orchestrator.agent_object_staging import ObjectStaging
 from orchestrator.agent_protocol import (
     Heartbeat,
     OutputKind,
@@ -321,19 +320,13 @@ class TestALostConnection:
 
     async def test_once_sealed_it_is_asked_once_more_for_what_is_missing(self, rig: TransportRig) -> None:
         rig.faults[0] = _cut('chunk', Fate.CUT_WITHIN, nth=2)
-        arrived: list[frozenset[str]] = []
 
-        class _Watched(ObjectStaging):
-            def expect(self, sizes: Mapping[str, int]) -> None:
-                super().expect(sizes)
-                arrived.append(self.missing())
-
-        rig.monkeypatch.setattr('orchestrator.agent_collection.ObjectStaging', _Watched)
         result = await rig.transport().run(await rig.leased(), CREDENTIAL)
 
         assert _verdict_of(result) == VERDICT
-        assert rig.connections == 2
-        assert [len(missing) for missing in arrived] == [3, 2]
+        assert [len(objects) for objects in rig.arrived] == [0, 1]
+        assert len(rig.objects()) == 3
+        assert rig.arrived[1].items() <= rig.objects().items(), 'what had arrived was replaced'
         assert (await rig.record()).owner is Owner.WORKFLOW
 
     async def test_another_machine_behind_the_second_connection_is_fenced_as_that(self, rig: TransportRig) -> None:
@@ -363,7 +356,7 @@ class TestALostConnection:
         rig.faults[0] = _cut('chunk', Fate.CUT_WITHIN, nth=2)
         rig.faults[1] = _cut('status', Fate.CUT_BEFORE)
         await _unresolved(rig)
-        [arrived] = [path for path in rig.results.rglob('*') if path.is_file() and path.name != 'manifest.json']
+        [arrived] = rig.objects()
         arrived.write_bytes(arrived.read_bytes()[:-1] + b'!')
 
         with pytest.raises(AttemptUnresolved, match=arrived.name):
@@ -429,16 +422,18 @@ class TestRetrieving:
             await _retrieve(rig)
         assert rig.connections == 2
 
+    @pytest.mark.timing(reason='the time a worker has to end an attempt is the behaviour under test')
     async def test_one_that_does_not_stop_in_time_is_collected_later(self, rig: TransportRig) -> None:
-        rig.policy = TransportPolicy(probe_secs=0.5)
         rig.faults[0] = _cut('start', Fate.CUT_AFTER, sender=Side.CONTROLLER)
         rig.worker.finishes.clear()
         rig.worker.heeds_cancel = False
         await _unresolved(rig)
         await poll_responsive(lambda: rig.phase() is Phase.RUNNING, label='the agent to run')
 
+        patient, rig.policy = rig.policy, TransportPolicy(probe_secs=1.0)
         with pytest.raises(AttemptUnresolved, match='still runs'):
             await _retrieve(rig)
+        rig.policy = patient
         record, attempt = await rig.record(), rig.spooled()
         await rig.worker.end()
 

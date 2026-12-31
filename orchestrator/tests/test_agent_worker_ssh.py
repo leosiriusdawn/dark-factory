@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import itertools
 import os
 import shlex
 import sys
@@ -173,14 +174,23 @@ exec sleep 1000
 """
 
 
+_HASTY = TransportPolicy(exit_grace_secs=0.2)
+
+
+def _started_in(scene: Path) -> list[int]:
+    """The processes that inherited the PATH of the test whose directory *scene* is."""
+    pids = []
+    for environ in Path('/proc').glob('[0-9]*/environ'):
+        with contextlib.suppress(OSError):
+            if os.fsencode(scene / 'bin') in environ.read_bytes():
+                pids.append(int(environ.parent.name))
+    return pids
+
+
 @pytest.mark.asyncio
 @pytest.mark.timing(reason='the grace ssh gets to end by itself is waited out')
 class TestLeaving:
     """Whichever way the caller leaves, no process of ssh's group is left behind."""
-
-    @pytest.fixture(autouse=True)
-    def _short_grace(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        monkeypatch.setattr('orchestrator.agent_worker_ssh._EXIT_GRACE_SECS', 0.2)
 
     @staticmethod
     async def _processes(tmp_path: Path) -> list[int]:
@@ -191,7 +201,7 @@ class TestLeaving:
 
     async def test_normally(self, ssh: Callable[[str], None], tmp_path: Path) -> None:
         ssh(_DEAF)
-        async with ssh_worker(_HOST, FACTORY, TransportPolicy()):
+        async with ssh_worker(_HOST, FACTORY, _HASTY):
             pids = await self._processes(tmp_path)
 
         await poll_responsive(lambda: not any(map(pid_running, pids)), label='the group to be gone')
@@ -200,29 +210,31 @@ class TestLeaving:
         ssh(_DEAF)
         pids: list[int] = []
         with pytest.raises(LookupError):
-            async with ssh_worker(_HOST, FACTORY, TransportPolicy()):
+            async with ssh_worker(_HOST, FACTORY, _HASTY):
                 pids += await self._processes(tmp_path)
                 raise LookupError('of the caller')
 
         await poll_responsive(lambda: not any(map(pid_running, pids)), label='the group to be gone')
 
-    async def test_by_a_cancellation_before_it_is_connected(
-        self, ssh: Callable[[str], None], tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
-    ) -> None:
-        async def never(*_: object, **__: object) -> None:
-            await asyncio.Event().wait()
-
-        monkeypatch.setattr('orchestrator.agent_worker_ssh.open_pipes', never)
+    async def test_by_a_cancellation_at_any_step_of_connecting(self, ssh: Callable[[str], None], tmp_path: Path) -> None:
         ssh(_DEAF)
-        connecting = asyncio.create_task(contextlib.AsyncExitStack().enter_async_context(
-            ssh_worker(_HOST, FACTORY, TransportPolicy())))
-        pids = await self._processes(tmp_path)
+        cancelled_with_ssh_running = 0
+        for steps in itertools.count():
+            async with contextlib.AsyncExitStack() as connection:
+                connecting = asyncio.create_task(
+                    connection.enter_async_context(ssh_worker(_HOST, FACTORY, _HASTY)))
+                for _ in range(steps):
+                    await asyncio.sleep(0)
+                if connecting.done():
+                    await connecting
+                    break
+                cancelled_with_ssh_running += bool(_started_in(tmp_path))
+                connecting.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await connecting
 
-        connecting.cancel()
-        with pytest.raises(asyncio.CancelledError):
-            await connecting
-
-        await poll_responsive(lambda: not any(map(pid_running, pids)), label='the group to be gone')
+        assert cancelled_with_ssh_running > 1
+        await poll_responsive(lambda: not _started_in(tmp_path), label='every group to be gone')
 
     @pytest.mark.parametrize('cancellations', [1, 2])
     async def test_by_a_cancellation(
@@ -231,7 +243,7 @@ class TestLeaving:
         ssh(_DEAF)
 
         async def talk() -> None:
-            async with ssh_worker(_HOST, FACTORY, TransportPolicy()) as stream:
+            async with ssh_worker(_HOST, FACTORY, _HASTY) as stream:
                 await stream.receive()
 
         talking = asyncio.create_task(talk())
