@@ -67,7 +67,6 @@ from fused_memory.server.write_triage import (
     resolve_attach_guard,
 )
 from fused_memory.server.write_triage_judge import (
-    JUDGE_EXEMPLARS,
     JUDGE_REPLY_SHAPE,
     JudgeExemplar,
     JudgeOutputError,
@@ -162,12 +161,9 @@ def mark_refused_contest(parent_row: Mapping[str, Any]) -> bool:
     )
 
 
-_SHIPPED_PROMPT = _wording.system_prompt(_wording.WORDING_SHIPPED)
-
-
-def _shipped_arm(name: str, effort: str, description: str) -> Arm:
-    return Arm(name, ArmKind.JUDGE, _SHIPPED_PROMPT, SHIPPED_MODEL, effort, None, ArmScope.ALL,
-               description)
+def _f3p_arm(name: str, effort: str, description: str) -> Arm:
+    return Arm(name, ArmKind.JUDGE, _wording.F3P_JUDGE_SYSTEM_PROMPT, SHIPPED_MODEL, effort, None,
+               ArmScope.ALL, description)
 
 
 # --- lever prompts ----------------------------------------------------------
@@ -176,11 +172,11 @@ def _shipped_arm(name: str, effort: str, description: str) -> Arm:
 # (calibration/write_triage_m3_hidden_conflicts.jsonl's dispute kinds) and the
 # CONFLICT question of calibration/write_triage_rater_brief_v2.md, never from
 # a case's text; ``refuse_corpus_text`` refuses any prompt that shares an
-# 8-token shingle with one. Every exemplar is synthetic, on the shipped
-# greenhouse candidate. Each prompt keeps the shipped vocabulary and reply
+# 8-token shingle with one. Every exemplar is synthetic, on the greenhouse
+# candidate the F3' prompt was shipped with. Each prompt keeps the shipped vocabulary and reply
 # shape, so the shipped parser reads its answers.
 
-_GREENHOUSE = JUDGE_EXEMPLARS[0].candidate
+_GREENHOUSE = _wording.EXEMPLARS_THROUGH_F3P[0].candidate
 
 _MIXED_DISPUTE = JudgeExemplar(
     entry=(
@@ -203,9 +199,9 @@ _PASSING_DISPUTE = JudgeExemplar(
 """An entry about something else that shows, in passing, that the candidate is outdated."""
 
 LEVER_EXEMPLARS: Mapping[str, tuple[JudgeExemplar, ...]] = MappingProxyType({
-    'a1-partial-dispute': (*JUDGE_EXEMPLARS, _MIXED_DISPUTE),
-    'c1-dispute-marker': (JUDGE_EXEMPLARS[1], _MIXED_DISPUTE),
-    'd1-stale-detail-check': (*JUDGE_EXEMPLARS, _PASSING_DISPUTE),
+    'a1-partial-dispute': (*_wording.EXEMPLARS_THROUGH_F3P, _MIXED_DISPUTE),
+    'c1-dispute-marker': (_wording.EXEMPLARS_THROUGH_F3P[1], _MIXED_DISPUTE),
+    'd1-stale-detail-check': (*_wording.EXEMPLARS_THROUGH_F3P, _PASSING_DISPUTE),
 })
 """Each lever prompt's worked examples, as rendered by ``render_judge_exemplars``."""
 
@@ -250,7 +246,7 @@ Reply with a bare JSON object and nothing else:
 
 {JUDGE_REPLY_SHAPE}\
 """
-"""Lever a1: the shipped prompt with the amends/contests boundary moved.
+"""Lever a1: the F3' prompt with the amends/contests boundary moved.
 
 A dispute of any part of the candidate, central or secondary, contests even
 when the entry also adds. 13 of the 14 amended-stratum M3 hits dispute a
@@ -342,7 +338,7 @@ Reply with a bare JSON object and nothing else:
 
 {JUDGE_REPLY_SHAPE}\
 """
-"""Lever d1: the shipped prompt plus a check of the candidate's time-sensitive details.
+"""Lever d1: the F3' prompt plus a check of the candidate's time-sensitive details.
 
 Named from the step-11 classification. 12 of the 14 amended-stratum M3 hits
 dispute such a detail: a status, a location, a measured figure or an
@@ -354,8 +350,9 @@ ARMS: tuple[Arm, ...] = (
     Arm('psi-repro', ArmKind.JUDGE, _wording.PSI_JUDGE_SYSTEM_PROMPT, SHIPPED_MODEL, 'low', None,
         ArmScope.SOAK_JUDGE_BAND,
         'the soak-era psi prompt and model; its agreement with the soak outcomes is the harness error'),
-    _shipped_arm('f3p', 'low', "the shipped F3' prompt as deployed: the baseline every lever is read against"),
-    _shipped_arm('f3p-repeat', 'low', "f3p again: the judge's run-to-run noise floor"),
+    _f3p_arm('f3p', 'low', "the F3' prompt (shipped from task 7155 until task 15751): the baseline every"
+                           ' lever is read against'),
+    _f3p_arm('f3p-repeat', 'low', "f3p again: the judge's run-to-run noise floor"),
     Arm('a1-partial-dispute', ArmKind.JUDGE, A1_PARTIAL_DISPUTE_PROMPT, SHIPPED_MODEL, 'low', None,
         ArmScope.ALL, 'the amends/contests boundary moved: a dispute of any part of a candidate contests'),
     Arm('c1-dispute-marker', ArmKind.SECOND_PASS, C1_DISPUTE_MARKER_PROMPT, SHIPPED_MODEL, 'low',
@@ -363,7 +360,7 @@ ARMS: tuple[Arm, ...] = (
         "a second pass over f3p's attached amendments and restatements; a dispute marks the write"),
     Arm('d1-stale-detail-check', ArmKind.JUDGE, D1_STALE_DETAIL_CHECK_PROMPT, SHIPPED_MODEL, 'low',
         None, ArmScope.ALL,
-        "the shipped prompt plus a check of each candidate's time-sensitive details"),
+        "the F3' prompt plus a check of each candidate's time-sensitive details"),
     Arm('e1-mark-refused-contests', ArmKind.TRANSFORM, None, None, None, 'f3p', ArmScope.ALL,
         "f3p's contests the attach guard stored, marking the record each disputes",
         mark_refused_contest),
@@ -371,8 +368,10 @@ ARMS: tuple[Arm, ...] = (
         'the recommended sequence: d1, then e1 over its verdicts', mark_refused_contest),
     Arm('a1-e1-combined', ArmKind.TRANSFORM, None, None, None, 'a1-partial-dispute', ArmScope.ALL,
         'the low-false-contest alternative: a1, then e1 over its verdicts', mark_refused_contest),
-    _shipped_arm('b1-sol-medium', 'medium', 'the shipped prompt at medium reasoning effort'),
-    _shipped_arm('b2-sol-high', 'high', 'the shipped prompt at high reasoning effort'),
+    _f3p_arm('b1-sol-medium', 'medium',
+             "the F3' prompt (shipped from task 7155 until task 15751) at medium reasoning effort"),
+    _f3p_arm('b2-sol-high', 'high',
+             "the F3' prompt (shipped from task 7155 until task 15751) at high reasoning effort"),
 )
 
 
