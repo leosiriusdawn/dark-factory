@@ -7,7 +7,6 @@ cost-class cadence.
 
 from __future__ import annotations
 
-import asyncio
 import fcntl
 import json
 from collections.abc import Iterator, Mapping, Sequence
@@ -19,23 +18,23 @@ from pathlib import Path
 from typing import Any, BinaryIO, NamedTuple, Protocol, TypeVar
 
 from shared.finding_key import finding_key, normalise_anchor
-from shared.mcp_envelope import write_failure_reason
-from shared.mcp_post import call_mcp_tool, open_mcp_client
 from shared.safe_io import atomic_write_text, load_json_or_warn
 from shared.task_statuses import TaskStatus
 
 from orchestrator.curator_submit import submit_task_batch
+from orchestrator.verify_cache.task_server import (
+    CALL_TIMEOUT_SECS,
+    NO_REPLY,
+    Answer,
+    TaskServer,
+    open_task_server,
+)
 
 HIGH_FROM_SECONDS = 300.0
 MEDIUM_FROM_SECONDS = 30.0
 
-#: Bound on one attempt's whole conversation with the task server.
-SERVER_DEADLINE_SECS = 120.0
 #: How long one resolve_ticket waits on the server for an open ticket.
 RESOLVE_WAIT_SECS = 5.0
-#: Lookups and resolves in flight at once, so an attempt's time grows slower than its rows.
-CONCURRENT_CALLS = 8
-_CALL_TIMEOUT_SECS = 10.0
 FORMAT = 2
 #: Format 1 did not count the unticketed submissions; it is still read, with the count unknown.
 _READ_FORMATS = (1, FORMAT)
@@ -45,7 +44,6 @@ RETRYABLE_FAILURES = frozenset({'server_restart', 'unknown_ticket'})
 MAX_SUBMITS = 2
 _NO_TASK_TERMINAL = frozenset({'refused', 'cancelled'})
 _LISTED_TESTS = 20
-_NO_REPLY = 'no tool reply; see the shared.mcp_post / shared.mcp_envelope warning'
 
 _T = TypeVar('_T')
 
@@ -622,8 +620,9 @@ async def file_rows(
         record = read_run_record(run.project_root, run.instrument)
         window = _Window(record.last_filing_at, run.at, since_last_filing_hours, cap, run.instrument.drops_lapse)
         record = _without_lapsed_drops(record, window)
-        async with open_mcp_client() as client:
-            server = _TaskServer.for_run(client, base_url, run)
+        async with open_task_server(
+            base_url, run.project_root, f'{run.instrument} defect filing, run {run.run_id}',
+        ) as server:
             lookup = await _look_up(server, [*keyed, *(key for key in record.tickets if key not in keyed)])
             if lookup.failure is None:
                 filed, record = await _file(server, keyed, record, lookup.found, window, run)
@@ -667,7 +666,7 @@ def _opened_lock(lock_path: Path) -> BinaryIO:
 
 
 async def _file(
-    server: _TaskServer,
+    server: TaskServer,
     keyed: Mapping[str, DefectRow],
     record: RunRecord,
     found: Mapping[str, tuple[_Carrier, ...]],
@@ -751,61 +750,6 @@ def _check_limits(cap: int, since_last_filing_hours: float) -> None:
         raise ValueError(f'the filing interval must be a positive number of hours: {since_last_filing_hours!r}')
 
 
-class _Answer(NamedTuple):
-    reply: dict | None
-    failure: str | None
-    delivered: bool
-
-
-@dataclass(frozen=True)
-class _TaskServer:
-    client: Any
-    base_url: str
-    project_root: str
-    context: str
-    deadline: float
-
-    @classmethod
-    def for_run(cls, client: Any, base_url: str, run: FilingRun) -> _TaskServer:
-        return cls(
-            client, base_url, str(run.project_root), f'{run.instrument} defect filing, run {run.run_id}',
-            asyncio.get_running_loop().time() + SERVER_DEADLINE_SECS,
-        )
-
-    async def call(self, tool: str, arguments: Mapping[str, Any], *, timeout: float = _CALL_TIMEOUT_SECS) -> _Answer:
-        """The tool's reply, or why there is none; never raises."""
-        bound = asyncio.timeout_at(self.deadline)
-        try:
-            async with bound:
-                reply = await call_mcp_tool(
-                    self.client, self.base_url, tool, {'project_root': self.project_root, **arguments},
-                    context=self.context, timeout=timeout,
-                )
-        except Exception as exc:
-            if bound.expired():
-                return _Answer(None, f'no reply within the {SERVER_DEADLINE_SECS:g}s attempt deadline', False)
-            return _Answer(None, f'{type(exc).__name__}: {exc}', False)
-        if reply is None:
-            return _Answer(None, _NO_REPLY, True)
-        failure = write_failure_reason(reply)
-        return _Answer(None if failure else reply, failure, True)
-
-    async def call_each(
-        self, tool: str, arguments: Sequence[Mapping[str, Any]], *, timeout: float = _CALL_TIMEOUT_SECS,
-    ) -> list[_Answer]:
-        """Each call's answer, in the order of *arguments*, CONCURRENT_CALLS at most in flight; never raises."""
-        gate = asyncio.Semaphore(CONCURRENT_CALLS)
-
-        async def gated(one: Mapping[str, Any]) -> _Answer:
-            async with gate:
-                return await self.call(tool, one, timeout=timeout)
-
-        return list(await asyncio.gather(*(gated(one) for one in arguments)))
-
-    def seconds_left(self) -> float:
-        return max(0.0, self.deadline - asyncio.get_running_loop().time())
-
-
 class _Carrier(NamedTuple):
     """A task carrying a finding key, as the lookup returned it; status None when it named none the store knows."""
 
@@ -820,7 +764,7 @@ class _Lookup:
     failure: str | None
 
 
-async def _look_up(server: _TaskServer, keys: Sequence[str]) -> _Lookup:
+async def _look_up(server: TaskServer, keys: Sequence[str]) -> _Lookup:
     """The tasks carrying each key, from every page of its find_tasks_by_metadata (one unpaged probe when none)."""
     if not keys:
         answer = await server.call('find_tasks_by_metadata', {'key': KEY_FIELD, 'limit': 1})
@@ -849,7 +793,7 @@ class _KeyPages(NamedTuple):
     def next_query(self) -> dict[str, Any]:
         return {'key': KEY_FIELD, 'value': self.key, 'offset': len(self.carriers)}
 
-    def after(self, answer: _Answer) -> _KeyPages:
+    def after(self, answer: Answer) -> _KeyPages:
         carriers, failure = _found_carriers(answer)
         if failure is not None:
             return self._replace(more=False, failure=failure)
@@ -862,7 +806,7 @@ class _KeyPages(NamedTuple):
         return self._replace(carriers=self.carriers + carriers, more=more)
 
 
-async def _read_every_page(server: _TaskServer, keys: Sequence[str]) -> tuple[tuple[_KeyPages, ...], int]:
+async def _read_every_page(server: TaskServer, keys: Sequence[str]) -> tuple[tuple[_KeyPages, ...], int]:
     """Each key's lookup read to its last page, in the order of *keys*, and how many answers were delivered."""
     reads = {key: _KeyPages(key) for key in keys}
     calls = 0
@@ -882,9 +826,9 @@ def _has_more(reply: dict | None) -> bool:
     return isinstance(pagination, dict) and pagination.get('has_more') is True
 
 
-def _found_carriers(answer: _Answer) -> tuple[tuple[_Carrier, ...], str | None]:
+def _found_carriers(answer: Answer) -> tuple[tuple[_Carrier, ...], str | None]:
     if answer.reply is None:
-        return (), answer.failure or _NO_REPLY
+        return (), answer.failure or NO_REPLY
     results = answer.reply.get('results')
     if not isinstance(results, list) or not all(isinstance(r, dict) and 'task_id' in r for r in results):
         return (), f'find_tasks_by_metadata answered without a results list: {str(answer.reply)[:200]}'
@@ -1063,7 +1007,7 @@ class _Submitted:
     failures: Mapping[str, str]
 
 
-async def _submit(server: _TaskServer, submissions: Mapping[str, dict[str, Any]], ledger: _Ledger) -> _Submitted:
+async def _submit(server: TaskServer, submissions: Mapping[str, dict[str, Any]], ledger: _Ledger) -> _Submitted:
     """Submit each key's task in one batch; *submissions* maps a finding key to its submit_task arguments."""
     if not submissions:
         return _Submitted({}, {})
@@ -1075,7 +1019,7 @@ async def _submit(server: _TaskServer, submissions: Mapping[str, dict[str, Any]]
     failures: dict[str, str] = {}
     for key, outcome in zip(submissions, batch.outcomes, strict=True):
         if outcome.ticket is None:
-            failures[key] = outcome.failure or _NO_REPLY
+            failures[key] = outcome.failure or NO_REPLY
             continue
         tickets[key] = outcome.ticket
         prior = ledger.tickets.get(key)
@@ -1083,19 +1027,19 @@ async def _submit(server: _TaskServer, submissions: Mapping[str, dict[str, Any]]
     return _Submitted(tickets, failures)
 
 
-async def _resolve(server: _TaskServer, tickets: Mapping[str, str], ledger: _Ledger, run: FilingRun) -> None:
+async def _resolve(server: TaskServer, tickets: Mapping[str, str], ledger: _Ledger, run: FilingRun) -> None:
     """Resolve every ticket once, together; then settle the keys one by one, so no two combines race on a task."""
     answers = await server.call_each(
         'resolve_ticket',
         [{'ticket': ticket, 'timeout_seconds': RESOLVE_WAIT_SECS} for ticket in tickets.values()],
-        timeout=RESOLVE_WAIT_SECS + _CALL_TIMEOUT_SECS,
+        timeout=RESOLVE_WAIT_SECS + CALL_TIMEOUT_SECS,
     )
     for (key, ticket), answer in zip(tickets.items(), answers, strict=True):
         ledger.apply(key, await _settle(server, key, ticket, answer, ledger.tickets[key], run.at))
 
 
 async def _settle(
-    server: _TaskServer, key: str, ticket: str, answer: _Answer, entry: TicketEntry, at: datetime,
+    server: TaskServer, key: str, ticket: str, answer: Answer, entry: TicketEntry, at: datetime,
 ) -> _Settlement:
     """Map one resolve *answer* for *ticket* to the next state of its key's *entry*."""
     if answer.reply is None:
@@ -1123,7 +1067,7 @@ def _decided(
     return _Settlement.awaiting(ticket, entry, f'{status}: {reason}')
 
 
-async def _combine(server: _TaskServer, key: str, ticket: str, entry: TicketEntry, task_id: str) -> _Settlement:
+async def _combine(server: TaskServer, key: str, ticket: str, entry: TicketEntry, task_id: str) -> _Settlement:
     """Add *key* to the finding keys of the task the curator folded the row into."""
     read = await server.call('get_task', {'id': task_id})
     if read.reply is None:
