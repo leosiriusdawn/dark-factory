@@ -81,18 +81,18 @@ import uuid
 from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
-from datetime import datetime, timedelta
+from datetime import datetime
 from enum import StrEnum
 from pathlib import Path
 from typing import Any, Final, Protocol
 
 from fused_memory.config.triage_audit import TriageAuditConfig
 from fused_memory.maintenance.link_heal import Verdict
+from fused_memory.maintenance.triage_audit_calls import CallsEnded, ReaderCalls
 from fused_memory.maintenance.triage_audit_ledger import (
     AuditKey,
     AuditLedger,
     AuditLedgerUnavailable,
-    RouteState,
     RunOutcome,
     StoredReading,
 )
@@ -109,16 +109,13 @@ from fused_memory.maintenance.triage_audit_render import (
     worst_rendering,
 )
 from fused_memory.maintenance.triage_readers import (
-    ROUTE_FAULTS,
     ModelFamily,
     Question,
     QuoteField,
     ReaderCall,
-    ReaderFault,
     ReaderId,
     ReaderItem,
     ReaderRoute,
-    ask_reader,
     normalized,
     questions_digest,
 )
@@ -1213,7 +1210,8 @@ async def _run(
 
     readings = await asyncio.to_thread(deps.audit_ledger.readings, epoch.epoch_id)
     work = _work(askable, readings, renders, held=enrolled.askable)
-    outcome = await _drain(deps, epoch, work, counts, deadline=deadline) if work else RunOutcome.IDLE
+    calls = ReaderCalls(deps.audit_ledger, deps.routes, deps.calls, deps.clock, deadline, counts)
+    outcome = await _drain(deps, epoch, work, calls) if work else RunOutcome.IDLE
     # Taken again for the drain's readings; membership and renderings stay the survey's (see survey_epoch).
     after = await audit_snapshot(
         deps.link_heal_path, deps.audit_ledger, epoch=epoch, membership=membership,
@@ -1292,61 +1290,25 @@ def _work(
 
 
 async def _drain(
-    deps: AuditDeps, epoch: EpochState, work: Sequence[_Work], counts: Counter[str], *, deadline: datetime,
+    deps: AuditDeps, epoch: EpochState, work: Sequence[_Work], calls: ReaderCalls,
 ) -> RunOutcome:
-    """Ask *work* one request at a time until it is done, the next call could outrun the deadline or the day's cap is spent."""
-    ledger = deps.audit_ledger
-    shed: set[ReaderId] = set()
+    """Ask *work* one request at a time, recording each reading, until it is done or *calls* ends the run."""
     for entry in work:
-        reader = entry.reader
-        route = deps.routes.get(reader)
-        if route is None:
-            counts['unrouted'] += 1
-            continue
-        if reader in shed:
-            counts['skipped'] += 1
-            continue
-        at = deps.clock()
-        # A call whose timeout could carry it past the deadline would only be cut by the run's bound.
-        if at + timedelta(seconds=route.call_timeout_seconds) > deadline:
-            return RunOutcome.DEADLINE
-        health = await asyncio.to_thread(ledger.route_health, reader, at=at)
-        if health.state is not RouteState.OPEN:
-            shed.add(reader)
-            counts['skipped'] += 1
-            continue
-        if not await asyncio.to_thread(ledger.charge_call, reader, at=at):
-            return RunOutcome.BUDGET_EXHAUSTED
-        counts['calls'] += 1
-        outcome = await ask_reader(route, entry.item.question, _reader_item(entry), call=deps.calls[reader])
-        done = deps.clock()
-        if outcome.fault is ReaderFault.PLAN_CAPPED:
-            # A plan's cap is deferred, never a failure (Leo's rule, shared/src/shared/cli_invoke.py):
-            # no reading is recorded, so the item stays due, and the back-off never counts toward the latch.
-            assert outcome.retry_after is not None
-            await asyncio.to_thread(ledger.record_plan_cap, reader, retry_after=outcome.retry_after, at=done)
-            shed.add(reader)
-            counts['plan_capped'] += 1
+        try:
+            outcome = await calls.ask(entry.reader, entry.item.question, _reader_item(entry))
+        except CallsEnded as ended:
+            return ended.outcome
+        if outcome is None:
             continue
         await asyncio.to_thread(
-            ledger.record_reading,
+            deps.audit_ledger.record_reading,
             epoch.epoch_id,
-            AuditKey(entry.item.item_id, reader, entry.item.question),
+            AuditKey(entry.item.item_id, entry.reader, entry.item.question),
             rendering_digest=None if entry.rendering is None else entry.rendering.digest,
             outcome=outcome,
-            at=done,
+            at=deps.clock(),
         )
-        counts['readings' if outcome.fault is None else 'faults'] += 1
-        # A route fault is recorded on the route and sheds the reader.
-        if outcome.fault in ROUTE_FAULTS:
-            assert outcome.fault is not None
-            await asyncio.to_thread(
-                ledger.record_fault, reader, outcome.fault, retry_after=outcome.retry_after, at=done,
-            )
-            # No inline retry: the rest of this reader's work waits for a later run's probe.
-            shed.add(reader)
-        else:
-            await asyncio.to_thread(ledger.record_success, reader, at=done)
+        calls.counts['readings' if outcome.fault is None else 'faults'] += 1
     return RunOutcome.COMPLETED
 
 
