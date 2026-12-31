@@ -2232,12 +2232,7 @@ class TestSpeculativeMergeWorker:
 
         async def spy_verify(*args, **kwargs):
             captured_kwargs.append(kwargs)
-            result = AsyncMock()
-            result.known_red_cover = None
-            result.test_output = ''
-            result.passed = True
-            result.summary = ''
-            return result
+            return fake_verify_result(passed=True)
 
         with patch(
             'orchestrator.merge_lane.worker.run_scoped_verification',
@@ -2274,12 +2269,7 @@ class TestSpeculativeMergeWorker:
 
         async def spy_verify(*args, **kwargs):
             captured_kwargs.append(kwargs)
-            result = AsyncMock()
-            result.known_red_cover = None
-            result.test_output = ''
-            result.passed = True
-            result.summary = ''
-            return result
+            return fake_verify_result(passed=True)
 
         with patch(
             'orchestrator.merge_lane.worker.run_scoped_verification',
@@ -6004,13 +5994,7 @@ class TestMergeVerifyColdTimeout:
 
         async def spy_verify(*args, **kwargs):
             captured_kwargs.append(kwargs)
-            result = AsyncMock()
-            result.known_red_cover = None
-            result.test_output = ''
-            result.passed = True
-            result.summary = ''
-            result.timed_out = False
-            return result
+            return fake_verify_result(passed=True)
 
         with patch(
             'orchestrator.merge_lane.worker.run_scoped_verification',
@@ -10270,11 +10254,7 @@ class TestGroupMergeRequestTrainVerifyRole:
 
         async def spy_verify(*args, **kwargs):
             captured_kwargs.append(kwargs)
-            result = AsyncMock()
-            result.test_output = ''
-            result.passed = True
-            result.summary = ''
-            return result
+            return real_verify_result(True)
 
         with patch(
             'orchestrator.merge_lane.worker.run_scoped_verification',
