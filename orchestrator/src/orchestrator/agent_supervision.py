@@ -45,7 +45,7 @@ from orchestrator.agent_protocol import (
     TransportPolicy,
     pins_of,
 )
-from orchestrator.agent_worker_store import SpoolUnreadable, StoredAttempt
+from orchestrator.agent_worker_store import SpoolUnreadable, StoredAttempt, WrongPhase
 from orchestrator.agent_workspace import AgentWorkspace, WorkspaceRefused
 from orchestrator.agents.invoke import invoke_agent
 from orchestrator.descendant_processes import adopt_orphans, stop_descendants
@@ -107,12 +107,17 @@ class AttemptSupervisor:
 
         *on_started* is awaited just before the provider process is spawned,
         once that is on record. Raises ``AttemptUnresolved``, and seals
-        nothing, if a process of the attempt could not be ended.
+        nothing, if a process of the attempt could not be ended, and
+        ``WrongPhase`` or ``SupervisedElsewhere`` if another start came first.
         """
         self._processes.adopt()
         with self._attempt.supervision():
-            if (reason := (await asyncio.to_thread(self._attempt.record)).cancel_reason) is not None:
-                return await self._seal_unlaunched(reason)
+            record = await asyncio.to_thread(self._attempt.record)
+            # An earlier start counts even if its worker is dead by now: only a ready attempt was never launched.
+            if record.phase is not Phase.READY:
+                raise WrongPhase(record.phase, Phase.STARTING)
+            if record.cancel_reason is not None:
+                return await self._seal_unlaunched(record.cancel_reason)
             try:
                 context = await self._workspace.prepare_launch(credential)
             except WorkspaceRefused as refused:

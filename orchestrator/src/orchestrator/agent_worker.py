@@ -248,8 +248,11 @@ class AgentWorker:
             manifest = await asyncio.to_thread(self._keep_input, attempt, spec, chunk, data)
             if manifest is not None:
                 await self._make_ready(attempt, spec, manifest)
-        except (ProfileRefused, WorkspaceRefused) as refused:
+        except ProfileRefused as refused:
             await self._refuse_launch(attempt, str(refused))
+        except WrongPhase:
+            # The same inputs on another connection came first.
+            await self._report_status()
 
     def _keep_input(
         self, attempt: StoredAttempt, spec: AgentAttemptSpec, chunk: Chunk, data: bytes,
@@ -264,21 +267,33 @@ class AgentWorker:
         return None if attempt.inputs.missing() else attempt.input_manifest()
 
     async def _make_ready(self, attempt: StoredAttempt, spec: AgentAttemptSpec, manifest: InputManifest) -> None:
-        """Build the workspace and prove a launch could start in it, leaving out of it what an earlier try left."""
-        workspace = self._workspace_of(attempt, spec)
+        """Build the workspace and prove a launch could start in it, or seal the attempt as never launched.
+
+        ``WrongPhase`` if it no longer waits for that, and then its workspace is not touched.
+        """
         with attempt.supervision():
-            await workspace.remove()
-            await workspace.create({
-                entry.kind: await asyncio.to_thread(attempt.inputs.path_of, entry.sha256)
-                for entry in manifest.entries
-            })
-            await workspace.prepare_launch()
+            if (phase := (await asyncio.to_thread(attempt.record)).phase) is not Phase.PREPARING:
+                raise WrongPhase(phase, Phase.READY)
+            try:
+                await self._build_workspace(attempt, spec, manifest)
+            except (ProfileRefused, WorkspaceRefused) as refused:
+                return await self._refuse_launch(attempt, str(refused))
             await asyncio.to_thread(attempt.advance, Phase.READY)
         if (reason := (await asyncio.to_thread(attempt.record)).cancel_reason) is not None:
             return await self._cancel(reason)
         await self._tell(
             self._stream.send, Ready, worker=self._identity, spec_digest=spec.content_digest(),
             input_digest=manifest.content_digest())
+
+    async def _build_workspace(self, attempt: StoredAttempt, spec: AgentAttemptSpec, manifest: InputManifest) -> None:
+        """Make the workspace anew and try its launch, leaving out of it what an earlier try left."""
+        workspace = self._workspace_of(attempt, spec)
+        await workspace.remove()
+        await workspace.create({
+            entry.kind: await asyncio.to_thread(attempt.inputs.path_of, entry.sha256)
+            for entry in manifest.entries
+        })
+        await workspace.prepare_launch()
 
     async def _refuse_launch(self, attempt: StoredAttempt, reason: str) -> None:
         await asyncio.to_thread(seal_unlaunched, attempt, reason, boot_id=self._identity.boot_id)

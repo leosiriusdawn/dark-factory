@@ -9,6 +9,7 @@ import os
 import socket
 import subprocess
 import sys
+import threading
 from collections.abc import AsyncIterator, Callable
 from pathlib import Path
 from typing import Any
@@ -162,6 +163,44 @@ class TestAnAttemptBecomesReady:
             await controller.until(Ready)
 
         assert not (half_made / 'left-over').exists() and (half_made / 'lib.py').exists()
+
+    async def test_the_slower_of_two_connections_leaves_a_started_attempt_alone(self, worker: _Worker) -> None:
+        """Both send the inputs. While one looks up the profile, the other is served, and its worker dies at work."""
+        spec = worker.host.checkouts.spec()
+        async with worker.connection(spec) as controller:
+            await controller.send(Prepare, spec=spec)
+            await controller.ask()
+        attempt = WorkerStore(worker.root).find(RequestRef.of(spec))
+        assert attempt is not None
+        left_by_the_agent = attempt.workspace_dir / spec.identity.task_id / 'left-by-the-agent'
+        looking, overtaken = threading.Event(), threading.Event()
+
+        def look_up_slowly(spec: AgentAttemptSpec) -> WorkerProfile:
+            looking.set()
+            overtaken.wait()
+            return profile_for(spec)
+
+        worker.find_profile = look_up_slowly
+        async with worker.connection(spec) as slower:
+            await slower.ask()
+            await slower.send_inputs(NO_INPUTS, {})
+            await asyncio.to_thread(looking.wait)
+            worker.find_profile = profile_for
+            try:
+                async with worker.connection(spec) as faster:
+                    await faster.ask()
+                    await faster.send_inputs(NO_INPUTS, {})
+                    await faster.until(Ready)
+                attempt.advance(Phase.STARTING)
+                attempt.advance(Phase.RUNNING)
+                left_by_the_agent.write_text('')
+            finally:
+                overtaken.set()
+            status = await slower.until(Status)
+
+        assert status.phase is Phase.SEALED
+        assert isinstance(attempt.manifest().outcome, Interrupted)
+        assert left_by_the_agent.exists()
 
 
 def _no_sandbox(worker: _Worker, patch: pytest.MonkeyPatch) -> None:
