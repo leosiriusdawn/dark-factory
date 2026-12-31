@@ -25,6 +25,7 @@ from _gate_fixtures import (
     gate_argv,
     gated_remote_runner,
     gated_run,
+    ssh_run_through,
 )
 from _git_fixtures import RepoSeed, seed_repo
 from _orch_helpers import pydantic_spec, wait_responsive
@@ -10836,8 +10837,7 @@ class TestDefaultSshHeartbeatRun:
 @pytest.mark.asyncio
 class TestRemoteRunnerSshRunSeam:
     """The ssh dispatch in run_merge_verify is routed through self._ssh_run, a
-    seam parallel to self._run (git ops).  self._ssh_run resolves: injected
-    ssh_run -> injected run (without the stdin) -> heartbeat default (production)."""
+    seam parallel to self._run (git ops)."""
 
     async def test_ssh_routed_through_ssh_run_happy_path_unchanged(self):
         """run=fake_git only ever sees git argv; ssh_run=fake_ssh receives the
@@ -10897,6 +10897,15 @@ class TestRemoteRunnerSshRunSeam:
             cwd='/repo',
         )
         assert runner._ssh_run is not runner._run
+
+    @pytest.mark.parametrize('stdin_head', [b'', b'{}', b'[]\n', b'{}\n{}\n'])
+    async def test_a_run_only_test_runner_fails_on_a_lost_or_malformed_spec_line(self, stdin_head):
+        """Tests that inject only `run` cannot see the spec, so their adapter checks it."""
+        async def run(argv, *, cwd=None):
+            return (0, '', '')
+
+        with pytest.raises(AssertionError):
+            await ssh_run_through(run)(['ssh', 'laptop.local', 'verify'], stdin_head=stdin_head)
 
 
 # ---------------------------------------------------------------------------
@@ -11101,6 +11110,7 @@ def _raw_recording_runner(inner):
         'laptop', 'laptop.local', 'origin', '/repo',
         main_branch='main',
         run=recording_run,
+        ssh_run=ssh_run_through(recording_run),
         id_factory=lambda: 'fixed-id',
         df_remote_checkout=TEST_DF_REMOTE,
         gate_checkouts_path=TEST_GATE_ROOT,

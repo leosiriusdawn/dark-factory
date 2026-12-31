@@ -15,13 +15,12 @@ from __future__ import annotations
 
 import json
 import shlex
-from collections.abc import Awaitable, Callable
 from typing import Any
 
 from orchestrator.deployed_sha import DeployedSha
-from orchestrator.gate_deployment import SSH_BASE_OPTS, git_ssh_config
+from orchestrator.gate_deployment import SSH_BASE_OPTS, Run, git_ssh_config
 from orchestrator.remote_gate import GateIdentity, local_gate_identity
-from orchestrator.verify_runner import RemoteRunner
+from orchestrator.verify_runner import RemoteRunner, SshVerifyRun
 
 # The transport options every RemoteRunner push carries.
 GIT_PUSH_SSH_CONFIG = git_ssh_config(SSH_BASE_OPTS)
@@ -31,8 +30,6 @@ TEST_DF_REMOTE = '/remote/dark-factory'
 TEST_GATE_ROOT = '/remote/dark-factory-gate'
 TEST_CODE_CHECKOUT = '/local/dark-factory'
 TEST_GATE_BIN = f'{TEST_GATE_ROOT}/{TEST_DEPLOYED_SHA.sha}/.venv/bin/orchestrator'
-
-Run = Callable[..., Awaitable[tuple[int, str, str]]]
 
 
 def without_push_ssh_config(argv: list[str]) -> list[str]:
@@ -112,24 +109,43 @@ def gated_run(inner: Run, *, built: bool = False) -> Run:
     return run
 
 
+def ssh_run_through(run: Run) -> SshVerifyRun:
+    """A verify ssh answered by *run*, which sees the argv alone.
+
+    The spec is checked here, since *run* cannot: a stdin head that is not one
+    line of JSON fails the test.
+    """
+    async def ssh_run(argv: list[str], /, *, stdin_head: bytes) -> tuple[int, str, str]:
+        spec_json, newline, rest = stdin_head.partition(b'\n')
+        assert newline and not rest, f'the verify ssh was sent no single spec line: {stdin_head!r}'
+        assert isinstance(json.loads(spec_json), dict), f'the spec line is no JSON object: {spec_json!r}'
+        return await run(argv)
+
+    return ssh_run
+
+
 def gated_remote_runner(
-    name: str, ssh_host: str, git_remote: str, cwd: Any, *, gate_built: bool = False,
+    name: str, ssh_host: str, git_remote: str, cwd: Any, *,
+    run: Run | None = None, ssh_run: SshVerifyRun | None = None, gate_built: bool = False,
     **kwargs: Any,
 ) -> RemoteRunner:
     """A RemoteRunner on the test gate layout whose ``run`` answers the gate calls.
 
+    A *run* given without an *ssh_run* serves the verify ssh too (:func:`ssh_run_through`).
+
     *gate_built* makes ensure-gate report that it built the gate for the call;
     it needs an injected ``run``, which is what answers ensure-gate.
     """
-    if gate_built and kwargs.get('run') is None:
+    if gate_built and run is None:
         raise ValueError('gate_built needs an injected run to answer ensure-gate')
-    if kwargs.get('run') is not None:
-        kwargs['run'] = gated_run(kwargs['run'], built=gate_built)
+    if run is not None:
+        run = gated_run(run, built=gate_built)
+        ssh_run = ssh_run or ssh_run_through(run)
     kwargs.setdefault('df_remote_checkout', TEST_DF_REMOTE)
     kwargs.setdefault('gate_checkouts_path', TEST_GATE_ROOT)
     kwargs.setdefault('deployed_sha', TEST_DEPLOYED_SHA)
     kwargs.setdefault('code_checkout', TEST_CODE_CHECKOUT)
-    return RemoteRunner(name, ssh_host, git_remote, cwd, **kwargs)
+    return RemoteRunner(name, ssh_host, git_remote, cwd, run=run, ssh_run=ssh_run, **kwargs)
 
 
 def gate_argv(remote_cmd: str) -> list[str]:

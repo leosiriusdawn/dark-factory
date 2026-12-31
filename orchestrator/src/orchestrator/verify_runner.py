@@ -1534,6 +1534,14 @@ async def env_probe_local_run(
 HEARTBEAT_STOP_JOIN_SECS: float = 5.0
 
 
+class SshVerifyRun(Protocol):
+    """Runs the verify ssh, whose spec is *stdin_head*; returns (returncode, stdout, stderr)."""
+
+    def __call__(
+        self, argv: list[str], /, *, stdin_head: bytes,
+    ) -> Awaitable[tuple[int, str, str]]: ...
+
+
 async def _default_ssh_heartbeat_run(
     argv: list[str],
     *,
@@ -1864,8 +1872,8 @@ class RemoteRunner:
         code_checkout: str | Path | None = None,
         config_path: str | None = None,
         main_branch: str | None = None,
-        run: Callable[..., Awaitable[tuple[int, str, str]]] | None = None,
-        ssh_run: Callable[..., Awaitable[tuple[int, str, str]]] | None = None,
+        run: Run | None = None,
+        ssh_run: SshVerifyRun | None = None,
         heartbeat_interval: float | None = None,
         id_factory: Callable[[], str] | None = None,
         watchdog_heartbeat_timeout_secs: float | None = None,
@@ -1925,9 +1933,10 @@ class RemoteRunner:
         # it is routed through a PARALLEL self._ssh_run seam rather than overloading
         # self._run (shared by git push/rev-parse/delete, which return only after
         # completion with no stdin hook). Resolution order: injected ssh_run ->
-        # injected run (tests that inject only `run` expect it to serve ssh too,
-        # without the stdin) -> heartbeat default (production).
+        # injected run -> heartbeat default (production).  The middle arm drops
+        # the spec; only tests/test_remote_gate.py still relies on it.
         self._heartbeat_interval = heartbeat_interval or HEARTBEAT_INTERVAL_SECS
+        self._ssh_run: SshVerifyRun
         if ssh_run is not None:
             self._ssh_run = ssh_run
         elif run is not None:
