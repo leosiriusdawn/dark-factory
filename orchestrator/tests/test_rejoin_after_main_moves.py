@@ -164,6 +164,18 @@ async def test_a_conflict_or_needed_rebase_rejoin_enters_the_merge_phase_without
     assert outcome == WorkflowOutcome.DONE
 
 
+async def test_a_merge_worker_that_dies_ends_the_run_with_its_own_error(scene: MovedMainScene) -> None:
+    scene.move_main('moved_disjoint')
+    rig = scene.rig()
+    scene.stamped()
+    rig.project_root = scene.tmp_path / 'no-such-repo'
+
+    with pytest.raises(FileNotFoundError, match='no-such-repo'):
+        await rig.run()
+
+    assert len(rig.requests) == 1
+
+
 async def test_a_branch_reset_to_main_falls_through_as_work_missing(scene: MovedMainScene) -> None:
     scene.move_main('moved_disjoint')
     scene.reset_branch_to_main()

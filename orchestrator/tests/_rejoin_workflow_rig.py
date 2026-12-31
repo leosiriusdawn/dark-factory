@@ -22,7 +22,6 @@ from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
-from _orch_helpers import wait_responsive
 from _workflow_helpers import _Fixture, _make
 from escalation.queue import EscalationQueue
 from shared.merge_rejoin_record import MERGE_REJOIN_METADATA_KEY
@@ -140,22 +139,33 @@ class RejoinWorkflowRig:
         return descendant == self.head and ancestor == self.head
 
     async def run(self) -> WorkflowOutcome:
-        async def _merge_worker() -> None:
-            while True:
-                req = await self.merge_queue.get()
-                if not self.requests:
-                    self.writes_before_submit = list(self.f.update_task.call_args_list)
-                self.requests.append(req)
-                req.result.set_result(self.answers.pop(0) if self.answers else MergeOutcome(
-                    status='done', merge_sha=self._landed(req),
-                ))
+        """The workflow run's outcome, awaited with no deadline: a starved host stretches its child git work without bound.
 
-        worker = asyncio.create_task(_merge_worker())
+        A merge worker that dies first raises its own error, since its request would never be answered.
+        A real hang is left to the per-test timeout.
+        """
+        worker = asyncio.create_task(self._answer_merge_requests())
+        run = asyncio.create_task(self.wf.run())
         try:
-            self.report = await wait_responsive(self.wf.run(), label='the stamped workflow run')
+            await asyncio.wait({run, worker}, return_when=asyncio.FIRST_COMPLETED)
+            if not run.done():
+                worker.result()
+            self.report = run.result()
             return self.report.outcome
         finally:
+            run.cancel()
             worker.cancel()
+            await asyncio.gather(run, worker, return_exceptions=True)
+
+    async def _answer_merge_requests(self) -> None:
+        while True:
+            req = await self.merge_queue.get()
+            if not self.requests:
+                self.writes_before_submit = list(self.f.update_task.call_args_list)
+            self.requests.append(req)
+            req.result.set_result(self.answers.pop(0) if self.answers else MergeOutcome(
+                status='done', merge_sha=self._landed(req),
+            ))
 
     def _landed(self, req: Any) -> str:
         """The merge sha a ``done`` answer names: a real merge of the branch's tree onto main in real-git mode."""
