@@ -104,8 +104,9 @@ class Pin:
 
 def pinned_by(divergence: Divergence, earlier: Pin | None, now: datetime) -> Pin:
     """The pin *divergence* leaves at *now* on its subject, whose pin until now is *earlier*. A
-    divergence of the pin's own kind belongs to the task already filed, so it keeps the task and the
-    date; one of another kind replaces them. Either starts the history again."""
+    divergence of the pin's own kind keeps the task and the date, also when that task has closed: whether
+    it needs a new filing is for the caller that reads the closing time to say, from last_divergence. One
+    of another kind replaces them. Either starts the history again."""
     history = PinHistory(diverged_at=now)
     if earlier is not None and earlier.divergence is divergence.kind:
         return replace(earlier, history=history)

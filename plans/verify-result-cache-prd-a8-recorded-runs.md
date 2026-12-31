@@ -392,12 +392,12 @@ refiled by the agent that finds out.
 **The later runs** are up to three, and stop when two agree. `run` does them itself, at once, before it returns
 the failure: a unit whose recording held has failed at its first attempt, and its command, environment and files
 are all still there, on a remote host as on a local one. They run observed, and are neither recorded nor counted
-as attempts. The first attempt's outputs are set aside before them and put back after them, so the caller finds
-what the failure left. A run that could not start the test counts for neither side. `run` begins them only if
-three runs as long as the longer of the first attempt and the recorded run fit into what is left of ten minutes
-for the session, of the command's own limit, and of `--limit`, the time the project's runner gives this unit; so
-no lane budget changes (INV-16), and a failure does not become a timeout. Each may take its share: at least as
-long as the longer of the first attempt and the recorded run, at most its part of what is left. `run` stops one
+as attempts. The first attempt's outputs are kept in the session, where no later run finds them, and put back after
+them, so the caller finds what the failure left. A run that could not start the test counts for neither side. `run`
+begins them only if three runs as long as the longer of the first attempt and the recorded run fit into what is left
+of ten minutes for the session, of the command's own limit, and of `--limit`, the time the project's runner gives this
+unit; so no lane budget changes (INV-16), and a failure does not become a timeout. Each may take its share: at least
+as long as the longer of the first attempt and the recorded run, at most its part of what is left. `run` stops one
 that outlives its share, and it counts for neither side. However a later run ended, every process it started has
 ended before the next one begins and before the outputs are put back. The first attempt's end is in the journal
 before they begin. Without enough time the divergence is unclassified. They never change a verdict: `run`
@@ -408,8 +408,11 @@ returns the first failure, and the project's own rules, its retries included, de
    of the program. A verify in flight that cites one gets no verdict (R2).
 2. The unit is pinned; for a wrong build, the program. What is pinned always builds and runs, and is recorded and
    compared as in log mode, but never replays. A pin stores its task's id and its date, never the task's status.
-   A second divergence of the same kind keeps both, since it belongs to the task already filed; one of another
-   kind replaces the pin. Either way the pin's days of holding, and its week without a recording, start again.
+   A second divergence of the same kind keeps both; one of another kind replaces the pin. Either way the pin's
+   days of holding, and its week without a recording, start again. While its task is open, a second divergence of
+   the same kind belongs to that task. One later than the task's closing needs a new filing, because the fix did
+   not hold. The pin alone cannot tell the two apart: leaf E2 does, by comparing the pin's last divergence with
+   the closing time it reads.
 3. A task is filed for an agent to debug and fix at the root, carrying the kind, the recording's trace and the
    failing run's, or which of them does not exist. One open task per kind and program or script.
 
