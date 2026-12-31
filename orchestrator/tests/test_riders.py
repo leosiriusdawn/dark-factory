@@ -13,7 +13,7 @@ from collections.abc import Callable, Mapping, Sequence
 from typing import Any
 
 import pytest
-from _orch_helpers import mcp_tool_envelope
+from _orch_helpers import mcp_tool_envelope, metadata_page
 from shared.declared_files import declared_files
 from shared.followup_items import MAX_FOLLOWUP_ITEMS, FollowupItem, task_items
 from shared.rider_ledger import (
@@ -591,18 +591,17 @@ class TestCarryReplies:
             release_result(mcp_tool_envelope({'host_id': HOST}))
 
 
-def _lookup_page(*rows: dict[str, Any], total: int | None = None) -> dict[str, Any]:
-    return mcp_tool_envelope({
-        'results': list(rows), 'total': len(rows) if total is None else total,
-        'tasks_with_key': len(rows), 'malformed_metadata_ids': [],
-    })
+def _lookup_reply(**changes: object) -> dict[str, Any]:
+    """An empty lookup page with *changes* to the server's reply; a None drops the key."""
+    reply = metadata_page()['result']['structuredContent'] | changes
+    return mcp_tool_envelope({key: value for key, value in reply.items() if value is not None})
 
 
 class TestCarriedRiders:
     """``find_tasks_by_metadata`` on ``rider_of``, with rows: rider id to declared files."""
 
     def test_each_rider_comes_with_its_declared_files(self) -> None:
-        body = _lookup_page(
+        body = metadata_page(
             {'task_id': 7, 'title': 'a', 'status': 'pending', 'metadata': {'files': [A, B], 'rider_of': HOST}},
             {'task_id': 8, 'title': 'b', 'status': 'pending', 'metadata': {'rider_of': HOST}},
         )
@@ -610,18 +609,28 @@ class TestCarriedRiders:
         assert carried_riders(body) == {7: (A, B), 8: ()}
 
     def test_an_empty_page_is_no_riders(self) -> None:
-        assert carried_riders(_lookup_page()) == {}
+        assert carried_riders(metadata_page()) == {}
 
     def test_a_page_that_left_rows_out_is_unreadable(self) -> None:
-        body = _lookup_page({'task_id': 7, 'metadata': {'files': [A]}}, total=2)
+        body = metadata_page({'task_id': 7, 'metadata': {'files': [A]}}, has_more=True)
 
         with pytest.raises(CarriedRidersUnreadable, match='1 of 2'):
             carried_riders(body)
 
+    def test_a_row_the_server_elided_is_unreadable_and_named(self) -> None:
+        """Read as a rider that declares no file, it would be released for a dropped file."""
+        body = metadata_page({'task_id': 7, 'metadata': {'_elided': True, 'bytes': 50_000}, 'truncated_row': True})
+
+        with pytest.raises(CarriedRidersUnreadable, match='7'):
+            carried_riders(body)
+
     @pytest.mark.parametrize('body', [
         *_NOT_A_REPLY,
-        pytest.param(mcp_tool_envelope({'results': 'all of them', 'total': 1}), id='results-not-a-list'),
-        pytest.param(mcp_tool_envelope({'results': [{'title': 'a'}], 'total': 1}), id='row-without-id'),
+        pytest.param(_lookup_reply(pagination=None), id='no-pagination'),
+        pytest.param(_lookup_reply(pagination={'total': 0}), id='no-has-more'),
+        pytest.param(_lookup_reply(pagination={'total': 0, 'has_more': 'no'}), id='has-more-not-a-bool'),
+        pytest.param(_lookup_reply(results='all of them'), id='results-not-a-list'),
+        pytest.param(metadata_page({'title': 'a'}), id='row-without-id'),
     ])
     def test_an_unreadable_reply_is_never_no_riders(self, body: object) -> None:
         with pytest.raises(CarriedRidersUnreadable):
