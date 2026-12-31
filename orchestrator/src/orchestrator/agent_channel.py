@@ -184,13 +184,15 @@ class AgentChannel:
 
     async def cancel(self, reason: str) -> bool:
         """Have the worker end the attempt; False if it is not sealed within ``probe_secs``, and may still run."""
+        if self._stream.exchange.phase in ONCE_SEALED:
+            return True
         try:
             async with self._within(self._policy.probe_secs, 'end the attempt'):
                 await self.tell_to_stop(reason)
-                while True:
-                    answer = await self._until(Status, Seal)
-                    if isinstance(answer, Seal) or answer.phase in ONCE_SEALED:
-                        return True
+                # A Status can be ahead of the seal that lets this connection collect.
+                while self._stream.exchange.phase not in ONCE_SEALED:
+                    await self._until(Status, Seal)
+                return True
         except NoAnswer:
             return False
 

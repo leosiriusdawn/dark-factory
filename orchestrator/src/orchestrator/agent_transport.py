@@ -41,6 +41,8 @@ from orchestrator.agent_attempt_state import (
     ProgressObserved,
     Refusal,
     Released,
+    RemoteCopy,
+    RemoteCopyReaped,
     ResultSealed,
     ResultStored,
     StartConfirmed,
@@ -80,7 +82,7 @@ from orchestrator.agent_request_refs import RequestRefs
 from orchestrator.agent_worker_ssh import ssh_worker
 from orchestrator.gate_deployment import GateUnavailable, Run, run_captured
 
-__all__ = ['AgentTransport', 'RemoteWork']
+__all__ = ['AgentTransport', 'RemoteCopyKept', 'RemoteWork']
 
 logger = logging.getLogger(__name__)
 
@@ -95,6 +97,10 @@ class RemoteWork:
     spec: AgentAttemptSpec
     inputs: AttemptInputs = field(repr=False)
     target: AgentHostTarget
+
+
+class RemoteCopyKept(Exception):
+    """The host still holds something of the attempt; the message says why, and the reap can be repeated."""
 
 
 class _CannotGoOn(Exception):
@@ -173,6 +179,27 @@ class AgentTransport:
             if isinstance(failure, asyncio.CancelledError):
                 raise
             raise given_up from None
+
+    async def reap(self, ref: RequestRef, *, discarded_by: str | None = None) -> None:
+        """Have the host delete what it holds of *ref*'s attempt, its private refs included.
+
+        ``LeaseRefused``, before the host is asked, while that may be the only
+        copy of the work, unless the attempt was abandoned and the operator
+        *discarded_by* gives the copy up. ``RemoteCopyKept`` if the host could
+        not do all of it.
+        """
+        record = await self._ledger.attempt(ref)
+        if record.remote_copy is RemoteCopy.REAPED:
+            return
+        record.require_releasable(discarded_by)
+        try:
+            async with self._talking_about(record) as channel:
+                await _have_deleted(channel, record)
+            await self._refs_of(record).delete()
+        except (_CannotGoOn, ConnectionError, ProtocolViolation, LeaseRefused, GateUnavailable) as failure:
+            raise RemoteCopyKept(f'attempt {ref.request_id}: {_told(failure, {})}') from failure
+        by = Owner.RECOVERY if discarded_by is None else Owner.OPERATOR
+        await self._ledger.apply(ref, RemoteCopyReaped(discarded_by=discarded_by), by=by)
 
     # --- The steps of a run ---
 
@@ -336,6 +363,24 @@ class AgentTransport:
 
     def _refs_of(self, record: AttemptRecord) -> RequestRefs:
         return RequestRefs(bound_host_link(record.host, self._run_command), record.host.git_target, record.ref)
+
+
+async def _have_deleted(channel: AgentChannel, record: AttemptRecord) -> None:
+    """Have the worker delete its copy of an attempt that nobody needs from it any more."""
+    status = await channel.where_it_stands()
+    if status.phase is Phase.NEW:
+        return
+    if status.phase not in ONCE_SEALED:
+        if not await channel.cancel('its result is no longer needed'):
+            raise _CannotGoOn('it was told to stop, but it still runs')
+        status = await channel.where_it_stands()
+    record.require_same_seal(status.manifest_digest)
+    digest = str(status.manifest_digest)
+    if status.phase is Phase.SEALED:
+        await channel.acknowledge(digest, record.updated_at)
+    status = await channel.reap(digest)
+    if status.phase is not Phase.REAPED:
+        raise _CannotGoOn(f'the worker could not delete its copy, which is still {status.phase}')
 
 
 def _require_leased(record: AttemptRecord, work: RemoteWork) -> None:

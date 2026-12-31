@@ -555,9 +555,7 @@ class RemoteCopyReaped(AttemptEvent):
         return record.remote_copy is RemoteCopy.REAPED
 
     def _facts(self, record: AttemptRecord, at: datetime) -> dict[str, object]:
-        discarded = record.state is AttemptState.ABANDONED and self.discarded_by is not None
-        if record.remote_copy is RemoteCopy.UNSTORED and not discarded:
-            raise record.refusal(Refusal.UNPROVEN, 'the worker may hold the only copy of its work')
+        record.require_releasable(self.discarded_by)
         return {'reaped_at': at}
 
 
@@ -805,6 +803,14 @@ class AttemptRecord(ContractRecord):
         """Refuse, once the attempt is sealed, any other result than the one it was sealed as."""
         if self.sealed is not None:
             _require_equal(self, 'manifest_digest', manifest_digest, self.sealed.event.manifest_digest)
+
+    def require_releasable(self, discarded_by: str | None) -> None:
+        """Refuse while the worker's copy may still be needed; *discarded_by* is the operator who gives up a lost one."""
+        if self.state not in _MOVES[RemoteCopyReaped]:
+            raise self.refusal(Refusal.WRONG_STATE, "the worker's copy cannot be released now")
+        discarded = self.state is AttemptState.ABANDONED and discarded_by is not None
+        if self.remote_copy is RemoteCopy.UNSTORED and not discarded:
+            raise self.refusal(Refusal.UNPROVEN, 'the worker may hold the only copy of its work')
 
     def refusal(self, code: Refusal, detail: str) -> LeaseRefused:
         """A refusal that names this attempt and what the journal says about it."""

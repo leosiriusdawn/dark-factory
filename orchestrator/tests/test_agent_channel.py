@@ -384,6 +384,23 @@ class TestEnding:
 
             assert (ended, await channel.result()) == (True, sealed)
 
+    async def test_one_that_is_sealed_just_now_can_be_collected_at_once(self) -> None:
+        """The worker's answer already says sealed, and the seal itself is still on its way."""
+        sealed = review_manifest(_SPEC, {})
+        async with _played(_SPEC) as (channel, peer):
+            await _while_answered(channel.where_it_stands(), _reply(
+                peer, Inspect, Status, **_standing(_SPEC, Phase.RUNNING, process=ProcessState.RUNNING)))
+
+            async def seal_meanwhile() -> None:
+                await _reply(peer, Cancel, Status, **_standing(
+                    _SPEC, Phase.SEALED, process=ProcessState.EXITED, manifest_digest=sealed.content_digest()))
+                await peer.send(Seal, manifest=sealed)
+
+            assert await _while_answered(channel.cancel('the link was lost'), seal_meanwhile()) is True
+            result = await _while_answered(channel.result(), _reply(peer, Collect, Seal, manifest=sealed))
+
+        assert result == sealed
+
     async def test_one_that_stops_in_time_is_ended(self, worker: InProcessWorker) -> None:
         spec = worker.host.checkouts.spec()
         with _under_way(worker, spec) as attempt:

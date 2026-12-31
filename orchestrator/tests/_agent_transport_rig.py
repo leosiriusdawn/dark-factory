@@ -182,7 +182,7 @@ class ScriptedWorker:
                 await self._stream.send_object(sha256, attempt.outputs_dir / path)
 
     async def _report(self, request: RequestRef) -> None:
-        attempt = self.attempt or self._store.find(request)
+        attempt = self._store.find(request)
         held = None if attempt is None else attempt.record()
         phase = Phase.NEW if held is None else held.phase
         await self.say(
