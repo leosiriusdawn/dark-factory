@@ -2,7 +2,7 @@
 
 ``maintenance/triage_audit_ledger.py::AuditLedger`` over a real
 ``write_triage_audit.db`` in a tmp data dir: receipts, readings, the daily
-call budget, reader route health and run heartbeats. Pair text lives only in
+call budget, reader route health, run heartbeats and reader proofs. Pair text lives only in
 the trial store; the needle scan below proves none reaches this file.
 """
 
@@ -11,6 +11,7 @@ from __future__ import annotations
 import json
 import os
 import sqlite3
+from contextlib import closing
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -94,7 +95,7 @@ class TestOwnerOnlyFile:
         assert ledger_path(data_dir) == path
         assert path.stat().st_mode & 0o777 == 0o600
         with sqlite3.connect(path) as raw:
-            assert raw.execute('PRAGMA user_version').fetchone()[0] == SCHEMA_VERSION == 1
+            assert raw.execute('PRAGMA user_version').fetchone()[0] == SCHEMA_VERSION == 2
 
     def test_a_group_readable_file_is_refused(self, data_dir: Path):
         data_dir.mkdir()
@@ -114,16 +115,16 @@ class TestOwnerOnlyFile:
             AuditLedger(ledger_path(data_dir), config=CONFIG)
         assert refused.value.reason is AuditLedgerFault.PERMISSIONS
 
-    def test_another_schema_version_is_refused_not_migrated(self, data_dir: Path, ledger: AuditLedger):
+    def test_a_newer_schema_version_is_refused_and_left_alone(self, data_dir: Path, ledger: AuditLedger):
         ledger.close()
         path = ledger_path(data_dir)
         with sqlite3.connect(path) as raw:
-            raw.execute('PRAGMA user_version = 2')
+            raw.execute(f'PRAGMA user_version = {SCHEMA_VERSION + 1}')
         with pytest.raises(AuditLedgerUnavailable) as refused:
             AuditLedger(path, config=CONFIG)
         assert refused.value.reason is AuditLedgerFault.SCHEMA_MISMATCH
         with sqlite3.connect(path) as raw:
-            assert raw.execute('PRAGMA user_version').fetchone()[0] == 2
+            assert raw.execute('PRAGMA user_version').fetchone()[0] == SCHEMA_VERSION + 1
 
     def test_a_foreign_unversioned_database_is_refused(self, data_dir: Path):
         data_dir.mkdir()
@@ -555,6 +556,108 @@ class TestRunHeartbeats:
         assert {o.value for o in RunOutcome} == {
             'completed', 'idle', 'disabled', 'deadline', 'budget_exhausted', 'refused', 'failed',
         }
+
+
+class TestReaderProofs:
+    """What a baseline's audit run proves of a reader: that it answered, in that epoch, at that time."""
+
+    def test_a_proof_is_read_back_and_a_later_one_replaces_its_time(self, ledger: AuditLedger):
+        later = T0 + timedelta(hours=6)
+        ledger.record_reader_proof(EPOCH, ReaderId.OPUS, at=T0)
+        ledger.record_reader_proof(EPOCH, ReaderId.ASTRA, at=T0)
+        assert ledger.reader_proofs(EPOCH) == {ReaderId.OPUS: T0, ReaderId.ASTRA: T0}
+
+        ledger.record_reader_proof(EPOCH, ReaderId.OPUS, at=later)
+
+        assert ledger.reader_proofs(EPOCH) == {ReaderId.OPUS: later, ReaderId.ASTRA: T0}
+
+    def test_epochs_are_kept_apart(self, ledger: AuditLedger):
+        ledger.record_reader_proof(EPOCH, ReaderId.OPUS, at=T0)
+        ledger.record_reader_proof('epoch-2', ReaderId.ASTRA, at=T0)
+
+        assert ledger.reader_proofs(EPOCH) == {ReaderId.OPUS: T0}
+        assert ledger.reader_proofs('epoch-none') == {}
+
+    def test_a_proof_is_no_receipt_and_no_reading(self, ledger: AuditLedger):
+        ledger.record_reader_proof(EPOCH, ReaderId.OPUS, at=T0)
+
+        assert ledger.readings(EPOCH) == ()
+        assert ledger.queue_summary(EPOCH, at=T0) == QueueSummary.empty()
+
+    def test_a_proof_survives_close_and_reopen(self, data_dir: Path, ledger: AuditLedger):
+        ledger.record_reader_proof(EPOCH, ReaderId.OPUS, at=T0)
+        ledger.close()
+
+        reopened = AuditLedger(ledger_path(data_dir), config=CONFIG)
+        try:
+            assert reopened.reader_proofs(EPOCH) == {ReaderId.OPUS: T0}
+        finally:
+            reopened.close()
+
+    def test_a_naive_time_is_refused(self, ledger: AuditLedger):
+        with pytest.raises(ValueError):
+            ledger.record_reader_proof(EPOCH, ReaderId.OPUS, at=datetime(2026, 12, 20, 9, 0))
+
+
+def _downgrade_to_v1(path: Path) -> None:
+    """Take a current file back to version 1: drop what version 2 added."""
+    with closing(sqlite3.connect(path)) as raw:
+        raw.execute('DROP TABLE reader_proofs')
+        raw.execute('PRAGMA user_version = 1')
+        raw.commit()
+
+
+def _file_shape(path: Path) -> set[tuple[str, str, str | None]]:
+    """The version and every table and index of the file, as sqlite stores their definitions."""
+    with closing(sqlite3.connect(path)) as raw:
+        objects = raw.execute('SELECT type, name, sql FROM sqlite_master').fetchall()
+        version = raw.execute('PRAGMA user_version').fetchone()[0]
+    return {('version', str(version), None), *objects}
+
+
+class TestSchemaUpgrade:
+    """A version-1 file, which the live host already has, gains the proofs in place when it opens."""
+
+    @pytest.mark.asyncio
+    async def test_a_version_1_file_opens_with_its_records_unchanged(self, data_dir: Path, ledger: AuditLedger):
+        ledger.enroll(EPOCH, [key('i1'), key('i2')], at=T0)
+        ledger.record_reading(EPOCH, key('i1'), rendering_digest=DIGEST_A, outcome=await harm_outcome('i1'), at=T0)
+        ledger.begin_run('run-1', at=T0)
+        ledger.finish_run('run-1', RunOutcome.COMPLETED, {'calls': 1}, at=T0)
+        for _ in range(CONFIG.latch_after_failures):
+            ledger.record_fault(ReaderId.ASTRA, ReaderFault.LATE, retry_after=None, at=T0)
+
+        def held(opened: AuditLedger) -> tuple:
+            return (
+                opened.due(EPOCH, at=T0), opened.readings(EPOCH), opened.last_runs(limit=5),
+                opened.route_health(ReaderId.ASTRA, at=T0),
+            )
+
+        before = held(ledger)
+        ledger.close()
+        path = ledger_path(data_dir)
+        _downgrade_to_v1(path)
+
+        upgraded = AuditLedger(path, config=CONFIG)
+        try:
+            assert held(upgraded) == before
+            assert upgraded.route_health(ReaderId.ASTRA, at=T0).state is RouteState.LATCHED
+            assert upgraded.reader_proofs(EPOCH) == {}
+        finally:
+            upgraded.close()
+        assert ('version', '2', None) in _file_shape(path)
+
+    def test_an_upgraded_file_has_the_shape_of_a_fresh_one_and_opens_again(self, tmp_path: Path):
+        fresh, aged = ledger_path(tmp_path / 'fresh'), ledger_path(tmp_path / 'aged')
+        for path in (fresh, aged):
+            AuditLedger(path, config=CONFIG).close()
+        _downgrade_to_v1(aged)
+        assert _file_shape(aged) != _file_shape(fresh)
+
+        AuditLedger(aged, config=CONFIG).close()
+        assert _file_shape(aged) == _file_shape(fresh)
+        AuditLedger(aged, config=CONFIG).close()
+        assert _file_shape(aged) == _file_shape(fresh)
 
 
 class TestDurability:
