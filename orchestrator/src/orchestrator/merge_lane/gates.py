@@ -956,13 +956,14 @@ class _PostAdvanceContext:
 
 async def _run_equivalence_gate(ctx: _PostAdvanceContext) -> GateVerdict:
     """Decision-2 post-merge content-equivalence gate."""
-    equiv_failed = await _check_post_merge_equivalence(
+    equiv_failed = ctx.settler.settle(await _check_post_merge_equivalence(
         ctx.req.worktree, ctx.advanced_sha, ctx.git_ops, ctx.base_sha,
+        settler=ctx.settler,
         task_id=ctx.req.task_id,
         merged_tip=ctx.resolved_merged_tip,
         allow_worktree_head_fallback=ctx.allow_worktree_head_fallback,
-    )
-    if not equiv_failed:
+    ))
+    if isinstance(equiv_failed, OnUnmeasured) or not equiv_failed:
         return GateVerdict.ok()
 
     logger.warning(
@@ -3377,8 +3378,9 @@ async def _rename_aware_compare_set(
     advanced_sha: str,
     git_ops: GitOps,
     *,
+    settler: GateSettler,
     task_id: str | None = None,
-) -> list[str] | None:
+) -> GateMeasurement[list[str]]:
     """Subtract main-side change from *branch_touched*, following renames.
 
     The string-only rule — "keep a branch-touched path main did not touch"
@@ -3394,37 +3396,22 @@ async def _rename_aware_compare_set(
     covers that case, since the branch's old path is already absent from
     ``task_head`` and so never reaches the drop-guard's ``D`` set.
     Exclusion therefore requires :func:`_branch_delta_survives` to
-    re-apply the branch's delta against the merged blob.
+    re-apply the branch's delta against the merged blob.  A pair that cannot
+    be confirmed or refuted decides one path only, so it is settled here
+    through *settler*.
 
     The branch's OLD path deliberately stays in the compare set when main
     did not touch it: a resolution that RESURRECTS a path the branch
     deleted is caught precisely because that path is still compared.
 
-    Returns ``None`` when the rename map is unreadable, so the caller can
-    fail open rather than silently running the buggy string-only rule.
+    An unreadable rename map leaves the whole gate unmeasured rather than
+    silently running the buggy string-only rule.
     """
-    def log_unmeasured(failed: Unmeasurable, direction: str) -> None:
-        logger.warning(
-            'post-merge-equiv: %s (rc=%s, stderr=%s); %s. task_id=%s',
-            failed.reason, failed.rc, failed.stderr, direction, task_id or '<unknown>',
-        )
-
-    async def survives(old: str, p: str) -> bool:
-        survival = await _branch_delta_survives(
-            (base_sha, old), (branch_head, p), (advanced_sha, p),
-            git_ops, probe=ProbeId.equivalence_delta_survival, task_id=task_id,
-        )
-        if isinstance(survival, Unmeasurable):
-            log_unmeasured(survival, 'not suppressing')
-            return False
-        return survival.value
-
     pairs = await _rename_pairs(
         base_sha, branch_head, git_ops, probe=ProbeId.equivalence_rename_pairs,
     )
     if isinstance(pairs, Unmeasurable):
-        log_unmeasured(pairs, 'failing open')
-        return None
+        return pairs
 
     sources = {new: old for old, new in pairs.value}
     compare_set: list[str] = []
@@ -3437,7 +3424,12 @@ async def _rename_aware_compare_set(
         # branch_head:new), unlike the drop-guard's case where the branch
         # edited in place and the MERGE relocated.  The blob-to-blob diff
         # form absorbs both without special-casing.
-        if old is not None and old in main_touched and await survives(old, p):
+        if old is not None and old in main_touched and settler.settle(
+            await _branch_delta_survives(
+                (base_sha, old), (branch_head, p), (advanced_sha, p),
+                git_ops, probe=ProbeId.equivalence_delta_survival, task_id=task_id,
+            ),
+        ) is True:
             suppressed.append((p, old))
         else:
             compare_set.append(p)
@@ -3448,7 +3440,7 @@ async def _rename_aware_compare_set(
             'comparing %r (target, source). task_id=%s',
             suppressed, task_id or '<unknown>',
         )
-    return compare_set
+    return Measured(compare_set)
 
 
 async def _check_post_merge_equivalence(
@@ -3457,11 +3449,12 @@ async def _check_post_merge_equivalence(
     git_ops: GitOps,
     main_sha: str,
     *,
+    settler: GateSettler,
     task_id: str | None = None,
     merged_tip: str | None = None,
     allow_worktree_head_fallback: bool = True,
-) -> list[str]:
-    """Return branch-touched paths whose ``advanced_sha`` blob differs from ``branch_HEAD``.
+) -> GateMeasurement[list[str]]:
+    """Branch-touched paths whose ``advanced_sha`` blob differs from ``branch_HEAD``.
 
     Decision-2 post-merge gate: every file the branch touched must appear
     in the advanced main commit with identical content.  Files the branch
@@ -3508,9 +3501,10 @@ async def _check_post_merge_equivalence(
     Empty list = clean preservation (ff-merge, --no-ff with no conflicts,
     clean rebase).  Non-empty = caller treats as a hard failure.
 
-    Fail-open on git error: returns an empty list and logs a WARNING.
-    The call is a defense-in-depth check; a transient git error must
-    not block a successful merge from being recorded.
+    A read git cannot make leaves the gate unmeasured, which passes: this is
+    a defense-in-depth check, and a transient git error must not block a
+    successful merge from being recorded.  Only a single relocation that
+    cannot be confirmed is settled here, through *settler*.
 
     *merged_tip* — when provided, it is used directly as the branch tip to
     compare against ``advanced_sha``, bypassing the ``git rev-parse HEAD``
@@ -3521,8 +3515,7 @@ async def _check_post_merge_equivalence(
     worktree-HEAD behaviour is preserved for back-compat.
 
     *allow_worktree_head_fallback* — when ``False`` and ``merged_tip`` is
-    ``None``, return ``[]`` immediately WITHOUT reading the live worktree
-    HEAD.  This is set to ``False`` by :func:`_finalize_advanced_merge`
+    ``None``, nothing diverges and the live worktree HEAD is NOT read.  This is set to ``False`` by :func:`_finalize_advanced_merge`
     when no trusted branch tip is recoverable AND ``advanced_sha`` is
     positively linear (confirmed single-parent commit).  A linear
     ``advanced_sha`` means the landed tree is a fast-forward or
@@ -3537,64 +3530,46 @@ async def _check_post_merge_equivalence(
     elif not allow_worktree_head_fallback:
         # No trusted tip and caller explicitly suppressed the worktree-HEAD
         # fallback (advanced_sha is a positively-linear commit — the landed
-        # tree is equivalent to the branch tip by construction).  Return []
-        # rather than reading a potentially drifted live HEAD.
+        # tree is equivalent to the branch tip by construction), so a
+        # potentially drifted live HEAD is not read.
         logger.debug(
             'post-merge-equiv: allow_worktree_head_fallback=False with '
             'merged_tip=None — skipping gate (no HEAD read). '
             'task_id=%s advanced_sha=%s',
             task_id or '<unknown>', advanced_sha,
         )
-        return []
+        return Measured([])
     else:
-        rc, head_out, head_err = await run_in_worktree_triple(
-            ['git', 'rev-parse', 'HEAD'], cwd=task_worktree,
+        worktree_head = await _read_git(
+            ['git', 'rev-parse', 'HEAD'], task_worktree,
+            probe=ProbeId.equivalence_rev_parse_head, doing=f'rev-parse HEAD in {task_worktree}',
         )
-        if rc != 0:
-            logger.warning(
-                'post-merge-equiv: git rev-parse HEAD failed in %s '
-                '(rc=%d, stderr=%s); failing open. task_id=%s advanced_sha=%s',
-                task_worktree, rc, head_err.strip(),
-                task_id or '<unknown>', advanced_sha,
-            )
-            return []
-        branch_head = head_out.strip()
+        if isinstance(worktree_head, Unmeasurable):
+            return worktree_head
+        branch_head = worktree_head.value.strip()
+    cwd = git_ops.project_root
 
     # Determine the branch's touched set against the merge-base with the
     # PRE-merge main tip (main_sha).  Using main_sha rather than advanced_sha
     # lets us subtract main-side change below and stays rebase-robust.
-    rc, mb_out, mb_err = await run_in_worktree_triple(
+    merge_base = await _read_git(
         ['git', 'merge-base', branch_head, main_sha],
-        cwd=git_ops.project_root,
+        cwd, probe=ProbeId.equivalence_merge_base, doing=f'merge-base {branch_head} {main_sha}',
     )
-    if rc != 0:
-        logger.warning(
-            'post-merge-equiv: merge-base failed for %s..%s '
-            '(rc=%d, stderr=%s); failing open. task_id=%s',
-            branch_head, main_sha, rc, mb_err.strip(),
-            task_id or '<unknown>',
-        )
-        return []
-    base_sha = mb_out.strip()
+    if isinstance(merge_base, Unmeasurable):
+        return merge_base
+    base_sha = merge_base.value.strip()
 
-    rc, touched_out, touched_err = await run_in_worktree_triple(
-        [
-            'git', 'diff', '--name-only', '--no-renames',
-            base_sha, branch_head,
-        ],
-        cwd=git_ops.project_root,
+    touched = await _read_git(
+        ['git', 'diff', '--name-only', '--no-renames', base_sha, branch_head],
+        cwd, probe=ProbeId.equivalence_branch_diff,
+        doing=f'branch-touched diff {base_sha}..{branch_head}',
     )
-    if rc != 0:
-        logger.warning(
-            'post-merge-equiv: branch-touched diff failed for %s..%s '
-            '(rc=%d, stderr=%s); failing open. task_id=%s',
-            base_sha, branch_head, rc, touched_err.strip(),
-            task_id or '<unknown>',
-        )
-        return []
-    branch_touched = [ln.strip() for ln in touched_out.splitlines() if ln.strip()]
+    if isinstance(touched, Unmeasurable):
+        return touched
+    branch_touched = _listed_paths(touched.value)
     if not branch_touched:
-        return []
+        return Measured([])
 
     # Paths main independently changed since the shared baseline.  A clean
     # merge combining the branch's and a sibling's edits to such a path makes
@@ -3607,52 +3582,37 @@ async def _check_post_merge_equivalence(
     # advanced main past main_sha, main_touched may be a subset of what main
     # really changed, making the gate slightly more conservative (a rare
     # re-introduced FP) but never masking a drop — the safe direction.
-    rc, main_touched_out, main_touched_err = await run_in_worktree_triple(
-        [
-            'git', 'diff', '--name-only', '--no-renames',
-            base_sha, main_sha,
-        ],
-        cwd=git_ops.project_root,
+    main_changed = await _read_git(
+        ['git', 'diff', '--name-only', '--no-renames', base_sha, main_sha],
+        cwd, probe=ProbeId.equivalence_main_diff,
+        doing=f'main-touched diff {base_sha}..{main_sha}',
     )
-    if rc != 0:
-        logger.warning(
-            'post-merge-equiv: main-touched diff failed for %s..%s '
-            '(rc=%d, stderr=%s); failing open. task_id=%s',
-            base_sha, main_sha, rc, main_touched_err.strip(),
-            task_id or '<unknown>',
-        )
-        return []
-    main_touched = {ln.strip() for ln in main_touched_out.splitlines() if ln.strip()}
+    if isinstance(main_changed, Unmeasurable):
+        return main_changed
 
     compare_set = await _rename_aware_compare_set(
-        branch_touched, main_touched, base_sha, branch_head, advanced_sha,
-        git_ops, task_id=task_id,
+        branch_touched, set(_listed_paths(main_changed.value)),
+        base_sha, branch_head, advanced_sha, git_ops, settler=settler, task_id=task_id,
     )
-    if compare_set is None:
-        return []
-    if not compare_set:
+    if isinstance(compare_set, Unmeasurable):
+        return compare_set
+    if not compare_set.value:
         # Empty pathspec on ``git diff -- `` means *all files*, not none, so
         # short-circuit rather than running an unscoped diff.
-        return []
+        return Measured([])
 
     # Compare branch_head vs advanced_sha restricted to the surviving paths.
-    rc, out, err = await run_in_worktree_triple(
+    diverged = await _read_git(
         [
             'git', 'diff', '--name-only', '--no-renames',
-            branch_head, advanced_sha, '--', *compare_set,
+            branch_head, advanced_sha, '--', *compare_set.value,
         ],
-        cwd=git_ops.project_root,
+        cwd, probe=ProbeId.equivalence_scoped_diff,
+        doing=f'scoped diff {branch_head}..{advanced_sha}',
     )
-    if rc != 0:
-        logger.warning(
-            'post-merge-equiv: scoped diff %s..%s failed (rc=%d, stderr=%s); '
-            'failing open. task_id=%s',
-            branch_head, advanced_sha, rc, err.strip(),
-            task_id or '<unknown>',
-        )
-        return []
-
-    return [ln.strip() for ln in out.splitlines() if ln.strip()]
+    if isinstance(diverged, Unmeasurable):
+        return diverged
+    return Measured(_listed_paths(diverged.value))
 
 
 # Sentinel returned by _rebase_delta_touched_overlap when a git error makes
