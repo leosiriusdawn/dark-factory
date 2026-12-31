@@ -218,6 +218,34 @@ class TestNewFailuresAreRunAloneOnMain:
     ) -> None:
         assert_blamed(*rig.probe(red(NEIGHBOURLY, beside)))
 
+    @pytest.mark.defect('review:4585:4159836c9b69')
+    def test_a_failure_in_mains_baseline_beside_an_order_dependent_test_is_still_the_branchs(self, rig: Rig) -> None:
+        """Main's one recorded run failed SOUND, which passes there: that record does not vouch for it."""
+        verify.clear_main_probe_caches()
+        verify.seed_main_baseline(rig.main_sha, frozenset({junit_id(SOUND)}))
+
+        verdict, decision = rig.probe(red(NEIGHBOURLY, SOUND))
+
+        assert_blamed(verdict, decision)
+        assert decision.flake_gate_secs is None
+
+    def test_a_failing_file_main_does_not_hold_is_blamed_without_a_run_on_main(self, rig: Rig) -> None:
+        verdict, decision = rig.probe(red(NEIGHBOURLY, file='tests/test_new.py'))
+
+        assert_blamed(verdict, decision)
+        assert decision.flake_gate_secs is None
+        assert decision.probe_host is None
+
+    def test_a_standing_blame_logs_the_run_on_main_behind_it(
+        self, rig: Rig, caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        with caplog.at_level('INFO', logger=verify.__name__):
+            assert_blamed(*rig.probe(red(SKIPPED, SOUND)))
+
+        [said] = [message for message in caplog.messages if 'still blaming the branch' in message]
+        assert node_id('pkg', SKIPPED) in said
+        assert "'skipped'" in said
+
     def test_one_relative_id_red_in_two_modules_is_run_in_both(self, rig: Rig) -> None:
         verdict, _ = rig.probe(red(NEIGHBOURLY, modules=('lib', 'pkg')))
 
