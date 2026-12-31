@@ -1,10 +1,11 @@
 """Branch-stack provenance: which off-main base a branch was stacked onto, and
 which of its commits are therefore not its own (task 5618).
 
-The train stacker rebases a member onto its predecessor's tip.  If that
-predecessor later leaves without landing, the member still carries the
-predecessor's commits below its own, and every later consumer would treat
-``main..branch`` as the member's own work.  This module keeps the one fact
+A declared train's successor, and a task started on queued work, are created
+on another branch's unlanded tip, through ``GitOps.create_worktree``.  If that
+branch later leaves without landing, the one stacked on it still carries its
+commits below its own, and every later consumer would treat ``main..branch``
+as the stacked branch's own work.  This module keeps the one fact
 that makes those commits separable again — the base the branch was stacked
 onto, recorded at the moment of stacking — and computes the cut between the
 foreign prefix and the branch's own delta.  It also names the tip each
