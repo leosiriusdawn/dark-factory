@@ -12141,29 +12141,24 @@ class SpeculativeMergeWorker:
                         item = self._verifier_queue.get_nowait()
                         is_from_verifier_queue = True
                     except asyncio.QueueEmpty:
-                        # Multi-host fill-ahead: when real verify tasks are
-                        # STILL RUNNING (not done) AND a host slot is free, race the
-                        # next queue item against the running verifies so dispatch-
-                        # fill launches N+1 to the free slot while N verifies — but a
-                        # verify *completing*, or a parked head's gate re-verify
-                        # completing (task 6155), must ALSO wake us so FINALIZE-HEAD
-                        # runs.
+                        # Multi-host fill-ahead: while the HEAD is undecided AND a
+                        # host slot is free, race the next queue item against the
+                        # running verifies so dispatch-fill launches N+1 to the free
+                        # slot while N verifies — but a verify *completing*, or a
+                        # parked head's gate re-verify completing (task 6155), must
+                        # ALSO wake us so FINALIZE-HEAD runs.
                         # Otherwise the last item of a merge burst would hang: its
                         # verify finishes in the background but FINALIZE-HEAD is never
                         # reached, so _finalize_inflight() never runs and the merge()
                         # caller's result Future is never resolved.
+                        # A decided head never waits here: its task is done, so it is
+                        # not in the wait set below and could not end the wait. It is
+                        # finalized now, whatever still runs behind it (task 9341).
                         # Single-host: free_host_count()==0 when the local slot is
                         # held → else branch, break immediately → byte-identical to
                         # prior serial behaviour.
-                        # Guard: only block while in-flight tasks are running; once
-                        # they are done the head needs to be finalized, not more
-                        # items fetched.
-                        _has_running_inflight = any(
-                            e.pending_task is not None and not e.pending_task.done()
-                            for e in self._inflight
-                        )
                         if (
-                            _has_running_inflight
+                            self._running_head_task() is not None
                             and self._host_allocator is not None
                             and self._host_allocator.free_host_count() > 0
                         ):
@@ -12323,13 +12318,13 @@ class SpeculativeMergeWorker:
                 #   2. get_nowait() dispatches immediately when
                 #      _verifier_queue is non-empty;
                 #   3. the QueueEmpty branch, which only blocks when
-                #      _has_running_inflight and a host is free -- and then
+                #      the head is undecided and a host is free -- and then
                 #      races a persistent getter against the running verify
                 #      and parked-gate tasks via asyncio.wait(...,
                 #      FIRST_COMPLETED), so a verify or gate completing
                 #      first always ends the wait and falls
                 #      through to FINALIZE-HEAD (the esc-1735-5 anti-block
-                #      property); otherwise (no running inflight, or no free
+                #      property); otherwise (no undecided head, or no free
                 #      host) the else there breaks straight to FINALIZE-HEAD.
                 # So the "would deadlock when the queue is empty after a
                 # cascade" hazard the original comment named cannot occur --
@@ -12631,6 +12626,14 @@ class SpeculativeMergeWorker:
                 await self._admit_to_inflight(entry)
                 continue  # restart outer loop
 
+    def _running_head_task(self) -> asyncio.Task[object] | None:
+        """The verify, or parked gate re-verify, the deque head still waits on.
+
+        None when nothing is in flight or the head is decided: finalize it now.
+        """
+        task = self._inflight[0].pending_task if self._inflight else None
+        return None if task is None or task.done() else task
+
     async def _await_head_verify_or_refill(self) -> bool:
         """Wait on the deque head's running verify, or the gate re-verify parked
         on it (task 6155), in VERIFY_ABANDON_POLL_SECS slices.
@@ -12651,7 +12654,7 @@ class SpeculativeMergeWorker:
         one re-dispatch attempt per slice while a decision is undone.
         """
         head = self._inflight[0]
-        while (task := head.pending_task) is not None and not task.done():
+        while (task := self._running_head_task()) is not None:
             await asyncio.wait(
                 {task, *self._undecided_builds()},
                 timeout=self._verify_dispatch.VERIFY_ABANDON_POLL_SECS,

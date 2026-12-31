@@ -211,6 +211,31 @@ class TestAGreenTipLandsTheReservedPrefix:
             _assert_no_live_permit(lane)
 
 
+class TestAPassedEntryAheadOfTheTipLandsWhileTheTipVerifies:
+
+    async def test_p_lands_on_its_pass_and_the_links_stay_reserved(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """P passes while H is the front; H lands on that pass (task 10995) and
+        P right behind it, not when S's tip verify ends (task 9341)."""
+        scene = live_lane_scene(tmp_path, monkeypatch, merge_deep=deep_config())
+        release_s, s_entered = asyncio.Event(), asyncio.Event()
+        async with _deep_round(
+            scene, ('F1', 'F2'), s_script=hangs_until(release_s, entered=s_entered),
+        ) as rnd:
+            await wait_responsive(s_entered.wait(), label="S's tip verify under way")
+            rnd.release_p.set()
+            ahead = await _outcomes(rnd, ('H', 'P'))
+            assert {n: o.status for n, o in ahead.items()} == {'H': 'done', 'P': 'done'}
+            assert not rnd.reqs['S'].result.done()
+            assert [r['link_task_ids'] for r in _reservations(rnd.lane)] == [['F1', 'F2']]
+
+            release_s.set()
+            chained = await _outcomes(rnd, ('S', 'F1', 'F2'))
+            assert [chained[n].landed_via_chain for n in ('S', 'F1', 'F2')] == [1, 1, 1]
+            assert await _landed_task_files(scene) == ['H', 'P', 'S', 'F1', 'F2']
+
+
 class TestLinksAreReservedWhileTheChainBuilds:
 
     async def test_the_links_are_reserved_while_the_chain_builds(
