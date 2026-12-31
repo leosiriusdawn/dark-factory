@@ -68,6 +68,7 @@ from dataclasses import dataclass
 from types import MappingProxyType
 from typing import Any
 
+from shared.memory_dispute import DISPUTED_BY_METADATA_KEY
 from shared.memory_supersession import SUPERSEDED_BY_METADATA_KEY
 from shared.task_statuses import TaskStatus
 
@@ -116,6 +117,8 @@ __all__ = [
     'MEM0_MANAGED_METADATA_KEYS',
     'CanonicalUniquenessViolation',
     'DECLARED_LINK_KEYS',
+    'DISPUTED_BY_METADATA_KEY',
+    'DISPUTES_METADATA_KEY',
     'FILE_LINKS_KEY',
     'EXPERIMENTAL_KEY_PREFIX',
     'MemoryMetadataValidationError',
@@ -145,6 +148,7 @@ __all__ = [
     'child_parent_id',
     'classify_unknown_keys',
     'declaration',
+    'disputed_record_id',
     'is_canonical',
     'is_completion_record',
     'is_orchestrator_completion_record',
@@ -174,6 +178,20 @@ EXPERIMENTAL_KEY_PREFIX = 'x_'
 #: discards any value a caller supplies. Read by
 #: ``plans/write-triage-link-healing-prd.md`` H1 row 2.
 TRIAGE_CONTESTED_METADATA_KEY = f'{EXPERIMENTAL_KEY_PREFIX}contested_by_triage'
+
+#: On a standalone record: the id of the one record it disputes. Only
+#: ``server/tools.py::add_memory`` stamps it, when write triage's attach guard
+#: refused to file a judged contest, and that tool discards any value a caller
+#: supplies. Never a parent link (:func:`child_parent_id`).
+DISPUTES_METADATA_KEY = f'{EXPERIMENTAL_KEY_PREFIX}disputes'
+
+
+def disputed_record_id(meta: Any) -> str | None:
+    """The id *meta*'s record disputes, or ``None``; a malformed value names nobody."""
+    if not isinstance(meta, Mapping):
+        return None
+    disputed_id = meta.get(DISPUTES_METADATA_KEY)
+    return disputed_id if isinstance(disputed_id, str) and disputed_id else None
 
 
 def normalize_supersedes(value: Any) -> list[Any]:
