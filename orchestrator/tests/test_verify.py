@@ -1169,11 +1169,16 @@ class TestRunScopedVerificationSkipsUntouched:
         ]
 
         state = {'current': 0, 'peak': 0}
+        saturated = asyncio.Event()
 
         async def fake_run_cmd(cmd, cwd, timeout, env=None, log_path=None, **kwargs):
             state['current'] += 1
             state['peak'] = max(state['peak'], state['current'])
-            await asyncio.sleep(0.02)  # hold the slot so overlap is observable
+            if state['current'] == 2:
+                saturated.set()
+            with contextlib.suppress(TimeoutError):
+                await asyncio.wait_for(saturated.wait(), timeout=10.0)
+            await asyncio.sleep(0.02)  # hold the slot so a call beyond the bound is observable
             state['current'] -= 1
             return 0, '', False
 
