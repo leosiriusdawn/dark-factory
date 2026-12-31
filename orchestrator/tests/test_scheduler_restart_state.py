@@ -82,6 +82,7 @@ SCHEDULER_SCOPE = StateScope(
         'queued_work_main_conflicts.py',
         'queued_work_settle.py',
         'recovered_merge_holds.py',
+        'requeue_ledger.py',
         'restored_hold.py',
         'resume_record.py',
         'resume_row_faults.py',
