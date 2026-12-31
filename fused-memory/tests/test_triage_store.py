@@ -1690,6 +1690,7 @@ class TestObservationEvidence:
         GapReason.LIFETIME_TAKEN,
         GapReason.INTERRUPTED,
         GapReason.UNDECODABLE_JOURNAL_ROW,
+        GapReason.OUT_OF_SCOPE,
     ])
     async def test_record_gaps_refuses_a_gap_counted_per_write(self, store: TriageStore, reason: GapReason):
         """A gap counted once per write_op_id never enters as a bare count, so one write cannot count twice."""
@@ -1837,7 +1838,9 @@ class TestUnenrolledOffers:
                 )
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize('reason', [GapReason.OBSERVER_CLOSED, GapReason.LIFETIME_TAKEN])
+    @pytest.mark.parametrize('reason', [
+        GapReason.OBSERVER_CLOSED, GapReason.LIFETIME_TAKEN, GapReason.OUT_OF_SCOPE,
+    ])
     async def test_every_unenrolled_reason_is_counted_under_itself(
         self, store: TriageStore, reason: GapReason,
     ):

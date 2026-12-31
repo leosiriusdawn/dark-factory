@@ -229,7 +229,7 @@ async def journal_intent(
     memory_ids: tuple[str, ...] | None = None,
     parent_id: str | None = None,
     category: str = 'procedural_knowledge',
-    project_id: str = PROJECT,
+    project_id: str | None = PROJECT,
 ) -> str:
     """One Mem0 add intent under *write_op_id*, moved to *status*; returns its id."""
     intent_id = str(uuid.uuid4())
