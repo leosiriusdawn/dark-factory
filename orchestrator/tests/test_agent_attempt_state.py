@@ -457,6 +457,25 @@ class TestARepeatedReceipt:
         record = record_in(state)
         assert _after(record, event(record.ref), secs=9999) is record
 
+    @pytest.mark.parametrize('discarded_by', [None, 'leo'])
+    @pytest.mark.parametrize('state', list(S))
+    def test_a_copy_may_be_deleted_exactly_when_its_deletion_could_be_journaled(
+        self, state: S, discarded_by: str | None,
+    ) -> None:
+        record, reaped = record_in(state), RemoteCopyReaped(discarded_by=discarded_by)
+        codes: list[Refusal | None] = []
+        for ask in (
+            lambda: record.require_releasable(discarded_by),
+            lambda: record.after(reaped, by=_OPERATOR, at=NOW, policy=POLICY),
+        ):
+            try:
+                ask()
+                codes.append(None)
+            except LeaseRefused as refused:
+                codes.append(refused.code)
+
+        assert codes[0] is codes[1]
+
     def test_nor_does_a_repeated_step_or_reap(self) -> None:
         half = _after(record_in(S.PUBLISHING), StepPublished(target=GIT_STEP.target))
         assert _after(half, StepPublished(target=GIT_STEP.target)) is half

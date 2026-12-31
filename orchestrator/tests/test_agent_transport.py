@@ -10,7 +10,7 @@ import traceback
 from collections.abc import Callable, Mapping
 
 import pytest
-from _agent_attempt_fakes import WallClock
+from _agent_attempt_fakes import GIVE_UP, UNREACHABLE, WallClock
 from _agent_frame_relay import Fate, FrameFault
 from _agent_transport_rig import CREDENTIAL, VERDICT, TransportRig, rig, worker_host
 from _agent_worker_peer import input_objects, seal_review
@@ -41,7 +41,7 @@ from orchestrator.agent_protocol import (
     Side,
     TransportPolicy,
 )
-from orchestrator.agent_transport import RemoteWork
+from orchestrator.agent_transport import RemoteCopyKept, RemoteWork
 from orchestrator.agent_worker_store import WorkerStore
 
 __all__ = ['rig', 'worker_host']
@@ -537,3 +537,142 @@ async def test_the_credential_is_in_no_text_even_if_ssh_repeats_it(
     assert CREDENTIAL not in reported and CREDENTIAL not in caplog.text
     for file in (path for path in rig.host.root.rglob('*') if path.is_file()):
         assert CREDENTIAL.encode() not in file.read_bytes(), file
+
+
+def _spool_entries(rig: TransportRig) -> list[str]:
+    attempt = rig.spooled()
+    return [] if attempt is None else sorted(entry.name for entry in attempt.workspace_dir.parent.iterdir())
+
+
+async def _abandoned(rig: TransportRig) -> None:
+    """An attempt whose sealed work never came here, and whose loss an operator accepted."""
+    rig.faults[0] = _cut('seal', Fate.CUT_BEFORE)
+    await _unresolved(rig)
+    for event, by in ((UNREACHABLE, Owner.RECOVERY), (GIVE_UP, Owner.OPERATOR)):
+        await rig.ledger.apply(rig.ref, event, by=by)
+
+
+class TestReleasingTheWorkersCopy:
+    async def test_only_the_workers_record_and_the_result_here_stay(self, rig: TransportRig) -> None:
+        result = await rig.transport().run(await rig.leased(), CREDENTIAL)
+
+        await rig.transport().reap(rig.ref)
+
+        record = await rig.record()
+        assert record.reaped_at is not None
+        assert (rig.phase(), _spool_entries(rig), rig.host_refs()) == (Phase.REAPED, ['attempt.json'], [])
+        assert await _retrieve(rig) == result
+
+        asked = rig.connections, list(rig.kinds())
+        await rig.transport().reap(rig.ref)
+        assert (rig.connections, rig.kinds()) == asked
+        assert (await rig.record()).reaped_at == record.reaped_at
+
+    async def test_a_receipt_that_was_lost_is_repeated_first(self, rig: TransportRig) -> None:
+        rig.faults[0] = _cut('acknowledge', Fate.CUT_BEFORE, sender=Side.CONTROLLER)
+        await rig.transport().run(await rig.leased(), CREDENTIAL)
+        assert rig.phase() is Phase.SEALED
+
+        await rig.transport().reap(rig.ref)
+
+        assert rig.phase() is Phase.REAPED
+        assert rig.kinds()[-4:] == ['inspect', 'acknowledge', 'reap', 'ssh']
+
+    @pytest.mark.parametrize(('fault', 'left'), [
+        (_cut('inspect', Fate.CUT_BEFORE, sender=Side.CONTROLLER), None),
+        (_cut('chunk', Fate.CUT_BEFORE, sender=Side.CONTROLLER), Phase.PREPARING),
+        (_cut('ready', Fate.CUT_BEFORE), Phase.READY),
+    ], ids=['unknown', 'preparing', 'ready'])
+    async def test_one_released_before_its_start_leaves_nothing_there(
+        self, rig: TransportRig, fault: tuple[FrameFault, ...], left: Phase | None,
+    ) -> None:
+        rig.faults[0] = fault
+        with pytest.raises(AttemptRefused):
+            await rig.transport().run(await rig.leased(), CREDENTIAL)
+        assert (rig.phase(), len(rig.host_refs())) == (left, 2)
+
+        await rig.transport().reap(rig.ref)
+
+        assert (await rig.record()).reaped_at is not None
+        assert rig.phase() is (None if left is None else Phase.REAPED)
+        assert rig.host_refs() == []
+
+    async def test_the_only_copy_is_not_even_asked_for(self, rig: TransportRig) -> None:
+        rig.faults[0] = _cut('seal', Fate.CUT_BEFORE)
+        await _unresolved(rig)
+
+        with pytest.raises(LeaseRefused):
+            await rig.transport().reap(rig.ref)
+
+        assert rig.connections == 1
+
+    async def test_an_abandoned_copy_goes_only_by_an_operators_word(self, rig: TransportRig) -> None:
+        await _abandoned(rig)
+
+        with pytest.raises(LeaseRefused) as refused:
+            await rig.transport().reap(rig.ref)
+        assert (refused.value.code, rig.connections) == (Refusal.UNPROVEN, 1)
+        await rig.transport().reap(rig.ref, discarded_by='leo')
+
+        assert (await rig.record()).reaped_at is not None
+        assert rig.phase() is Phase.REAPED
+
+    async def test_a_worker_that_holds_another_result_keeps_it(self, rig: TransportRig) -> None:
+        await rig.transport().run(await rig.leased(), CREDENTIAL)
+        attempt = rig.spooled()
+        assert attempt is not None
+        shutil.rmtree(attempt.workspace_dir.parent)
+        seal_review(WorkerStore(rig.spool).admit(rig.spec), {'markup_outbox/forged': b'forged'})
+
+        with pytest.raises(RemoteCopyKept, match='manifest_digest'):
+            await rig.transport().reap(rig.ref)
+
+        assert (rig.phase(), (await rig.record()).reaped_at) == (Phase.SEALED, None)
+        assert len(rig.host_refs()) == 2
+
+    async def test_a_deletion_that_fails_is_told_and_can_be_repeated(self, rig: TransportRig) -> None:
+        await rig.transport().run(await rig.leased(), CREDENTIAL)
+        away = rig.repository.rename(rig.repository.with_name('unmounted'))
+
+        with pytest.raises(RemoteCopyKept, match='acknowledged'):
+            await rig.transport().reap(rig.ref)
+        kept = await rig.record()
+        away.rename(rig.repository)
+        await rig.transport().reap(rig.ref)
+
+        assert kept.reaped_at is None
+        assert (await rig.record()).reaped_at is not None
+        assert rig.host_refs() == []
+
+    async def test_refs_that_stay_are_told_and_can_be_deleted_later(self, rig: TransportRig) -> None:
+        await rig.transport().run(await rig.leased(), CREDENTIAL)
+        rig.ssh.refuse((255, CONNECT_REFUSED))
+
+        with pytest.raises(RemoteCopyKept, match=CONNECT_REFUSED):
+            await rig.transport().reap(rig.ref)
+        kept = await rig.record()
+        await rig.transport().reap(rig.ref)
+
+        assert kept.reaped_at is None
+        assert ((await rig.record()).reaped_at is None, rig.host_refs()) == (False, [])
+
+    async def test_a_worker_that_is_gone_is_told(self, rig: TransportRig) -> None:
+        await rig.transport().run(await rig.leased(), CREDENTIAL)
+        rig.unreachable = CONNECT_REFUSED
+
+        with pytest.raises(RemoteCopyKept, match=CONNECT_REFUSED):
+            await rig.transport().reap(rig.ref)
+
+        assert (await rig.record()).reaped_at is None
+
+    async def test_another_attempt_on_the_host_keeps_what_it_has(self, rig: TransportRig) -> None:
+        await rig.transport().run(await rig.leased(), CREDENTIAL)
+        first, rig.connections = rig.ref, 0
+        await rig.transport().run(await rig.leased(task_id='43'), CREDENTIAL)
+        entries = _spool_entries(rig)
+
+        await rig.transport().reap(first)
+
+        assert rig.phase() is Phase.ACKNOWLEDGED
+        assert _spool_entries(rig) == entries and 'spec.json' in entries
+        assert [str(rig.ref.request_id) in ref for ref in rig.host_refs()] == [True, True]

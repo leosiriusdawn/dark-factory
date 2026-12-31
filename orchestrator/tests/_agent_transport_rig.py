@@ -305,7 +305,7 @@ class TransportRig:
     async def _connect(
         self, host: HostBinding, factory_sha: str, policy: TransportPolicy,
     ) -> AsyncIterator[FrameStream]:
-        assert (host, factory_sha) == (host_binding(self.target), pins_of(self.spec).factory_sha)
+        assert (host, factory_sha) == (host_binding(self.target), _IDENTITY.factory_sha)
         number, self.connections = self.connections, self.connections + 1
         if self.unreachable is not None:
             raise WorkerLost(self.unreachable)
