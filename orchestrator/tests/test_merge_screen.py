@@ -191,6 +191,13 @@ class RecordingEscalationQueue:
         return None
 
 
+_LANE_LOGGER = 'orchestrator.merge_lane'
+
+
+def _lane_warnings(caplog: pytest.LogCaptureFixture) -> list[logging.LogRecord]:
+    return [r for r in caplog.records if r.name == _LANE_LOGGER and r.levelno == logging.WARNING]
+
+
 def _screen(
     git_ops: Any, *, run_ids: Any = None, escalations: Any = None, **seams: Any,
 ) -> tuple[MergeScreen, RecordingEvents]:
@@ -591,7 +598,9 @@ async def test_a_free_lane_reports_nothing(
 
 
 @pytest.mark.asyncio
-async def test_no_lane_and_no_fallback_fails_open(repo: Path, history: History) -> None:
+async def test_no_lane_and_no_fallback_fails_open(
+    repo: Path, history: History, caplog: pytest.LogCaptureFixture,
+) -> None:
     trees = _UnenterableTrees(
         lane_error=ScreenLaneUnavailable(ScreenLane.MERGER, repo / 'x.lock', 0.1),
         fallback_error=EphemeralWorktreeError('worktree add failed'),
@@ -599,13 +608,15 @@ async def test_no_lane_and_no_fallback_fails_open(repo: Path, history: History) 
     runner = ScriptedRunner(_defect_fails)
     screen, events = _screen(trees, run_ids=runner)
 
-    decision = await _screen_item(screen, _config(repo), history.item, history.base)
+    with caplog.at_level(logging.WARNING, logger=_LANE_LOGGER):
+        decision = await _screen_item(screen, _config(repo), history.item, history.base)
 
     assert isinstance(decision, Proceed)
     assert runner.calls == []
     [event] = events.screens()
     assert (event['status'], event['lane']) == ('error', 'fallback')
     assert any('worktree add failed' in text for text in event['errors'])
+    assert any('worktree add failed' in warning.getMessage() for warning in _lane_warnings(caplog))
 
 
 # ---------------------------------------------------------------------------
@@ -721,16 +732,20 @@ async def test_the_default_chain_bound_fits_a_full_manifest_screen(tmp_path: Pat
 @pytest.mark.asyncio
 @pytest.mark.timing(reason='the chain screen timeout is the behaviour under test')
 async def test_each_chain_screen_is_bounded_by_the_chain_timeout(
-    repo: Path, linked: LinkedHistory, git_ops: GitOps,
+    repo: Path, linked: LinkedHistory, git_ops: GitOps, caplog: pytest.LogCaptureFixture,
 ) -> None:
     screen, events = _screen(git_ops, run_ids=ScriptedRunner(_defect_fails, hangs=True))
     config = _config(repo, chain_timeout_secs=1.0, timeout_secs=600.0)
 
-    assert await _screen_chain(screen, config, linked) == KEEP_CHAIN
+    with caplog.at_level(logging.WARNING, logger=_LANE_LOGGER):
+        assert await _screen_chain(screen, config, linked) == KEEP_CHAIN
 
     [event] = events.screens()
     assert event['status'] == 'error'
     assert any('timed out after 1.0s' in text for text in event['errors']), event['errors']
+    [warning] = _lane_warnings(caplog)
+    assert ScreenLane.CHAIN.value in warning.getMessage()
+    assert 'timed out after 1.0s' in warning.getMessage()
 
 
 @pytest.mark.asyncio
@@ -784,25 +799,95 @@ async def test_a_held_chain_lane_falls_back_and_still_cuts(
     assert record.dedupe_count == 0, 'one chain screen reports one fallback'
 
 
+def _breaks_in(lane: ScreenLane) -> Any:
+    def verdict(tree: Path, node_id: str) -> NodeIdResult:
+        if tree.name == lane.value:
+            return NodeIdResult('error', f'{lane.value} broke')
+        return NodeIdResult('pass')
+    return verdict
+
+
+def _all_pass(tree: Path, node_id: str) -> NodeIdResult:
+    return NodeIdResult('pass')
+
+
+def _streaks(events: RecordingEvents) -> list[tuple[str, int]]:
+    return [(event['site'], event['error_streak']) for event in events.screens()]
+
+
+@pytest.mark.defect('review:7922:b1e907a90a1b')
 @pytest.mark.asyncio
-async def test_chain_and_item_screens_share_one_error_streak(
+async def test_clean_item_screens_do_not_hide_a_chain_lane_fault(
+    repo: Path, linked: LinkedHistory, git_ops: GitOps,
+) -> None:
+    runner = ScriptedRunner(_breaks_in(ScreenLane.CHAIN))
+    escalations = RecordingEscalationQueue()
+    screen, events = _screen(git_ops, run_ids=runner, escalations=escalations)
+    config = _config(repo, error_streak_alarm=3)
+
+    for _ in range(3):
+        await _screen_item(screen, config, linked.sha('l1'), linked.base)
+        await _screen_chain(screen, config, linked)
+
+    assert _streaks(events) == [
+        ('merger', 0), ('chain', 1), ('merger', 0), ('chain', 2), ('merger', 0), ('chain', 3),
+    ]
+    [alarm] = escalations.filed
+    assert alarm.task_id == MERGE_SCREEN_ALARM_TASK_ID
+    assert ScreenLane.CHAIN.value in alarm.summary and '3' in alarm.summary
+
+    await _screen_item(screen, config, linked.sha('l1'), linked.base)
+    assert escalations.resolved == []
+
+    runner.verdict = _all_pass
+    await _screen_chain(screen, config, linked)
+    assert escalations.resolved == [alarm.id]
+
+
+@pytest.mark.defect('review:7922:b1e907a90a1b')
+@pytest.mark.asyncio
+async def test_a_clean_chain_screen_does_not_close_an_item_lane_alarm(
+    repo: Path, linked: LinkedHistory, git_ops: GitOps,
+) -> None:
+    runner = ScriptedRunner(_breaks_in(ScreenLane.MERGER))
+    escalations = RecordingEscalationQueue()
+    screen, events = _screen(git_ops, run_ids=runner, escalations=escalations)
+    config = _config(repo, error_streak_alarm=2)
+
+    for _ in range(2):
+        await _screen_item(screen, config, linked.sha('l1'), linked.base)
+    [alarm] = escalations.filed
+    assert ScreenLane.MERGER.value in alarm.summary
+
+    await _screen_chain(screen, config, linked)
+    assert escalations.resolved == []
+    await _screen_item(screen, config, linked.sha('l1'), linked.base)
+    assert _streaks(events) == [('merger', 1), ('merger', 2), ('chain', 0), ('merger', 3)]
+
+    runner.verdict = _all_pass
+    await _screen_item(screen, config, linked.sha('l1'), linked.base)
+    assert escalations.resolved == [alarm.id]
+
+
+@pytest.mark.asyncio
+async def test_switching_the_screen_off_covers_the_chain_lane(
     repo: Path, linked: LinkedHistory, git_ops: GitOps,
 ) -> None:
     escalations = RecordingEscalationQueue()
     screen, events = _screen(
-        git_ops, run_ids=ScriptedRunner(verdict=_status_for_clean('error')), escalations=escalations,
+        git_ops, run_ids=ScriptedRunner(_breaks_in(ScreenLane.CHAIN)), escalations=escalations,
     )
-    config = _config(repo, error_streak_alarm=2)
+    switched_on = _config(repo, error_streak_alarm=1)
+    switched_off = _config(repo, manifest=None)
+    await _screen_item(screen, switched_off, linked.sha('l1'), linked.base)
 
-    await _screen_chain(screen, config, linked)
-    assert escalations.filed == []
-    await _screen_item(screen, config, linked.sha('l1'), linked.base)
-
+    await _screen_chain(screen, switched_on, linked)
     [alarm] = escalations.filed
-    assert alarm.task_id == MERGE_SCREEN_ALARM_TASK_ID
-    assert [(event['site'], event['error_streak']) for event in events.screens()] == [
-        ('chain', 1), ('merger', 2),
-    ]
+    await _screen_item(screen, switched_off, linked.sha('l1'), linked.base)
+    assert escalations.resolved == [alarm.id]
+
+    await _screen_chain(screen, switched_on, linked)
+    assert _streaks(events) == [('chain', 1), ('chain', 1)]
 
 
 # ---------------------------------------------------------------------------
@@ -895,12 +980,6 @@ async def test_run_screen_only_restricts_to_the_named_checks(mapping_tree: Path,
 
 # ---------------------------------------------------------------------------
 # fail-open robustness: absent and raising collaborators, the port-boundary guard
-
-_LANE_LOGGER = 'orchestrator.merge_lane'
-
-
-def _lane_warnings(caplog: pytest.LogCaptureFixture) -> list[logging.LogRecord]:
-    return [r for r in caplog.records if r.name == _LANE_LOGGER and r.levelno == logging.WARNING]
 
 
 @pytest.mark.large
