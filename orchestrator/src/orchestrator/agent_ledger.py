@@ -142,7 +142,8 @@ class AgentLedger:
         wall_time_source: Callable[[], datetime] | None = None, busy_timeout_ms: int = 5000,
     ) -> None:
         self.db_path = db_path
-        self._policy = policy or LeasePolicy()
+        self.policy = policy or LeasePolicy()
+        """Whoever drives this journal's attempts talks to their workers by its ``transport``."""
         self._bench_after = bench_after
         self._protocols = (protocol_identity(),) if protocols is None else tuple(protocols)
         self._now = resolve_wall_time_source(wall_time_source)
@@ -176,7 +177,7 @@ class AgentLedger:
             return Decision.unreadable(str(unavailable))
         return decide(
             lease.latest, now=self._now(), live_claimants=live_claimants,
-            protocols=self._protocols, policy=self._policy)
+            protocols=self._protocols, policy=self.policy)
 
     async def snapshot(self) -> LedgerSnapshot:
         return await asyncio.to_thread(self._snapshot)
@@ -190,7 +191,7 @@ class AgentLedger:
         if slots < 1:
             raise ValueError(f'slots must be at least 1, got {slots}')
         with self._writing() as journal:
-            record = AttemptRecord.reserved(spec, host, at=self._now(), policy=self._policy)
+            record = AttemptRecord.reserved(spec, host, at=self._now(), policy=self.policy)
             self._require_leasable(journal, record, slots)
             journal.execute(
                 'INSERT INTO attempts (request_id, project_id, task_id, generation, host, active, holds_slot, '
@@ -231,7 +232,7 @@ class AgentLedger:
     def _apply(self, ref: RequestRef, event: AttemptEvent, by: Owner) -> Applied:
         with self._writing() as journal:
             record = _read_attempt(journal, ref)
-            after = record.after(event, by=by, at=self._now(), policy=self._policy)
+            after = record.after(event, by=by, at=self._now(), policy=self.policy)
             if after is not record:
                 journal.execute(
                     'UPDATE attempts SET active = ?, holds_slot = ?, outstanding = ?, record = ? WHERE request_id = ?',
