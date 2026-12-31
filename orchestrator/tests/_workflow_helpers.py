@@ -27,7 +27,7 @@ from _defect_records_fake import FakeDefectRecords
 from _git import run as _run
 from _git_fixtures import RepoSeed, seed_repo
 from _merge_lane_fakes import FakeVerifier
-from _orch_helpers import pydantic_spec, wire_scheduler_liveness_mock
+from _orch_helpers import metadata_page, pydantic_spec, wire_scheduler_liveness_mock
 from _write_authority_floor import write_authority_refusal
 from escalation.models import Escalation
 from escalation.queue import EscalationQueue
@@ -142,12 +142,15 @@ class FakeScheduler:
         # as scheduler.py::Scheduler.lock_keys_for does on a cache miss. Every
         # dispatch_tool call is recorded, and dispatch_tool_replies answers a
         # tool by name after the defect-record delegation: a dict as is, a
-        # callable with the call's arguments.
+        # callable with the call's arguments. The carried-riders lookup of task
+        # 8440, made at every plan boundary and review top, finds none.
         self.read_tasks_error: TaskStoreUnreadable | None = None
         self.read_tasks_calls: list[list[str]] = []
         self.lock_depth = 12
         self.dispatch_tool_calls: list[tuple[str, dict]] = []
-        self.dispatch_tool_replies: dict[str, dict | Callable[[dict], dict]] = {}
+        self.dispatch_tool_replies: dict[str, dict | Callable[[dict], dict]] = {
+            'find_tasks_by_metadata': metadata_page(),
+        }
 
     async def set_task_status(
         self,

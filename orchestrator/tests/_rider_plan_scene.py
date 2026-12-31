@@ -8,6 +8,8 @@ scene asks for :data:`PACKAGE_DEPTH`, where every scene file shares one key.
 A rider pass is a second dispatch at the same seam, told apart by its spawn site: a scene scripts
 it with *rider_pass*, a callable over the plan's ``TaskArtifacts`` that answers through the real
 plan-tools functions. The store's reply comes from :func:`reply_for_mode` unless a scene gives one.
+
+The carries the store already holds are the scene's :class:`HostCarries`, empty until a test adds one.
 """
 
 from __future__ import annotations
@@ -15,18 +17,25 @@ from __future__ import annotations
 import copy
 import json
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
-from _orch_helpers import mcp_tool_envelope
+from _orch_helpers import mcp_tool_envelope, metadata_page
 from _workflow_helpers import FakeScheduler
 from shared.cli_result import AgentResult
 from shared.followup_items import FollowupItem
-from shared.rider_ledger import CarriedHost, RiderApplied, RiderApplyResult, RiderOutcome
+from shared.rider_ledger import (
+    CarriedHost,
+    RiderApplied,
+    RiderApplyResult,
+    RiderOutcome,
+    RiderRelease,
+    RiderStamp,
+)
 from shared.session_trigger import SessionTrigger, SpawnSite
 from shared.task_text_fingerprint import task_text_fingerprint
 
@@ -158,6 +167,51 @@ def host_reply(host_id: int, outcomes: list[RiderOutcome], *, host_details: str 
     ).model_dump(mode='json')
 
 
+CARRY_TOOLS = frozenset({'find_tasks_by_metadata', 'release_rider', 'stamp_rider_deliverability'})
+
+
+@dataclass
+class HostCarries:
+    """The store's half of the scene host's carries: each carried rider's declared files.
+
+    It answers the lookup, the release and the stamp as the real verbs do, over a host whose details
+    and items are its carried riders and nothing else.
+    """
+
+    files: dict[int, tuple[str, ...]] = field(default_factory=dict)
+
+    @property
+    def details(self) -> str:
+        return f'Riders: {sorted(self.files)}' if self.files else ''
+
+    @property
+    def text_fp(self) -> str:
+        return task_text_fingerprint('d', self.details)
+
+    def lookup(self, _arguments: dict[str, Any]) -> dict[str, Any]:
+        return metadata_page(*(
+            {'task_id': rider, 'title': f'Follow-up {rider}', 'metadata': {'files': list(files), 'rider_of': HOST}}
+            for rider, files in self.files.items()
+        ))
+
+    def release(self, arguments: dict[str, Any]) -> dict[str, Any]:
+        before = self.text_fp
+        released = self.files.pop(arguments['rider_id'], None) is not None
+        host = CarriedHost(
+            text_fp_before=before, text_fp_after=self.text_fp, details=self.details,
+            followup_items=tuple(item_of(rider) for rider in self.files),
+        )
+        return mcp_tool_envelope(RiderRelease(
+            host_id=arguments['host_id'], rider_id=arguments['rider_id'], released=released, host=host,
+        ).model_dump(mode='json'))
+
+    def stamp(self, arguments: dict[str, Any]) -> dict[str, Any]:
+        return mcp_tool_envelope(RiderStamp(
+            host_id=arguments['host_id'], rider_id=arguments['rider_id'],
+            stamped=arguments['rider_id'] in self.files,
+        ).model_dump(mode='json'))
+
+
 def no_rider_pass(_artifacts: TaskArtifacts) -> AgentResult:
     raise AssertionError('this scene scripted no rider pass')
 
@@ -171,6 +225,7 @@ class RiderPlanScene:
     invoke: AsyncMock
     config: OrchestratorConfig
     briefing: MagicMock
+    carries: HostCarries
 
     def rows(self, event_type: EventType) -> list[dict[str, Any]]:
         return self.events.fetch_events_by_type(event_type)
@@ -189,6 +244,13 @@ class RiderPlanScene:
 
     def apply_calls(self) -> list[dict[str, Any]]:
         return [arguments for name, arguments in self.scheduler.dispatch_tool_calls if name == 'apply_rider_verdicts']
+
+    def carry_calls(self, *tools: str) -> list[tuple[str, dict[str, Any]]]:
+        """The store calls about this host's carries, in order and without their project root; only *tools* when given."""
+        return [
+            (name, {key: value for key, value in arguments.items() if key != 'project_root'})
+            for name, arguments in self.scheduler.dispatch_tool_calls if name in (tools or CARRY_TOOLS)
+        ]
 
     def stage_stamped_plan(self, **changes: Any) -> None:
         """A prior session's confirmed, stamped plan whose files exist: the Lever-B skip applies. *changes* replace top-level keys."""
@@ -238,7 +300,13 @@ def make_scene(
     scheduler = FakeScheduler()
     scheduler.lock_depth = lock_depth
     scheduler.task_data.update(copy.deepcopy(pool))
-    scheduler.dispatch_tool_replies['apply_rider_verdicts'] = over_the_wire(reply)
+    carries = HostCarries()
+    scheduler.dispatch_tool_replies.update({
+        'apply_rider_verdicts': over_the_wire(reply),
+        'find_tasks_by_metadata': carries.lookup,
+        'release_rider': carries.release,
+        'stamp_rider_deliverability': carries.stamp,
+    })
 
     git_ops = MagicMock()
     git_ops.get_main_sha = AsyncMock(return_value='currentmain')
@@ -286,6 +354,7 @@ def make_scene(
     monkeypatch.setattr(wf, '_write_decisions_to_memory', AsyncMock())
     return RiderPlanScene(
         wf=wf, artifacts=artifacts, scheduler=scheduler, events=events, invoke=invoke, config=config, briefing=briefing,
+        carries=carries,
     )
 
 
