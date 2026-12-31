@@ -294,22 +294,23 @@ def _time_out_marker_stable(proc: subprocess.Popen, tmp_path: Path) -> None:
     )
 
 
-_DISCOVERY_WAIT_TIMEOUTS = pytest.mark.parametrize(
+_LEADER_WAIT_TIMEOUTS = pytest.mark.parametrize(
     'time_out',
     [_time_out_subtree_live, _time_out_build_pgid_file, _time_out_marker, _time_out_marker_stable],
     ids=['wait_subtree_live', 'wait_for_pgid_file', 'wait_for_marker', 'wait_for_marker_stable'],
 )
 
 
-@_DISCOVERY_WAIT_TIMEOUTS
-def test_discovery_wait_timeout_reports_leader_returncode_and_stderr_tail(time_out, tmp_path):
+@_LEADER_WAIT_TIMEOUTS
+def test_wait_timeout_reports_leader_returncode_and_stderr_tail(time_out, tmp_path):
     """The timeout diagnostic names the LEADER's real rc and stderr tail (291a75a919).
 
     291a75a919 ("De-flake alpha: make wait_subtree_live's timeout path
     self-diagnosing") added the ``proc``/``proc_label`` reporting now owned
-    by :func:`describe_proc_exit`, which both discovery waiters append on
-    timeout, so a watchdog self-kill (rc == 1, no ``Error:`` line), an
-    exception exit (rc == 1 WITH an ``Error:`` line), and a merely slow
+    by :func:`describe_proc_exit`, which every wait given a ``proc``,
+    discovery or marker, appends on timeout, so a watchdog self-kill
+    (rc == 1, no ``Error:`` line), an exception exit (rc == 1 WITH an
+    ``Error:`` line), and a merely slow
     leader (rc is None) are distinguishable from the failure message alone
     -- exactly the signal an incident needs. It shipped with no test (task
     4312).
@@ -351,14 +352,14 @@ def test_discovery_wait_timeout_reports_leader_returncode_and_stderr_tail(time_o
                 proc.stderr.close()
 
 
-@_DISCOVERY_WAIT_TIMEOUTS
-def test_discovery_wait_timeout_reports_rc_none_and_omits_stderr_for_a_live_leader(
+@_LEADER_WAIT_TIMEOUTS
+def test_wait_timeout_reports_rc_none_and_omits_stderr_for_a_live_leader(
     time_out, tmp_path,
 ):
     """The rc=None ("merely slow leader") taxonomy branch and its anti-hang guard (291a75a919).
 
     Sibling of
-    :func:`test_discovery_wait_timeout_reports_leader_returncode_and_stderr_tail`
+    :func:`test_wait_timeout_reports_leader_returncode_and_stderr_tail`
     above, covering the two properties that rc=3 case cannot reach (task 4312
     review):
 

@@ -523,9 +523,9 @@ class HeartbeatWriter:
 def describe_proc_exit(proc: subprocess.Popen, label: str) -> str:
     """Name *proc*'s exit status -- and, once it has exited, its stderr tail.
 
-    The diagnostic a discovery wait appends on timeout: ``<label>
-    rc=<n|None>``.  *label* names *proc* in the message; pass e.g.
-    ``"dispatcher"`` when *proc* is a stand-in process rather than the leader
+    The diagnostic every wait given a *proc*, discovery or marker, appends on
+    timeout: ``<label> rc=<n|None>``.  *label* names *proc* in the message;
+    pass e.g. ``"dispatcher"`` when *proc* is a stand-in process rather than the leader
     itself, so a reader doesn't apply the rc taxonomy below to the wrong
     process.  For the LEADER specifically, that rc distinguishes a watchdog
     self-kill (rc == 1, no ``Error:`` line), an exception exit (rc == 1 WITH
@@ -805,7 +805,7 @@ def wait_for_marker_stable(
     wait_for_marker(
         path, proc=proc, proc_label=proc_label, timeout=timeout, interval=interval,
     )
-    read =_read_mtime_ns or (lambda p: p.stat().st_mtime_ns)
+    read = _read_mtime_ns or (lambda p: p.stat().st_mtime_ns)
     deadline = time.monotonic() + timeout
     last = read(path)
     count = 1

@@ -91,8 +91,9 @@ ROW_TREE_KILL_CEILING_SECS: float = ROW_WATCHDOG_WINDOW_SECS + 15.0  # 30.0
 #: must not have to cover the leader's start-up, which can outlast it on a
 #: loaded host: a caller first waits, on the discovery ceiling, for proof that
 #: the build is running (the lane-lock test waits for the build's pgid file).
-#: Row 5 gates only on wait_subtree_live, which an earlier git child can
-#: satisfy, so its marker wait may still cover part of that start-up.
+#: Row 5 waits out the leader's imports on its pgid file, but then gates only
+#: on wait_subtree_live, which an early git child can satisfy, so its marker
+#: wait may still cover the worktree set-up.
 ROW_MARKER_CEILING_SECS: float = 20.0
 
 #: Base ceiling for the two DISCOVERY waits every row runs BEFORE the
