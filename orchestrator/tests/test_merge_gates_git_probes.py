@@ -6,20 +6,24 @@ each outcome.  Nothing here patches the equivalence or pyright gates out.
 """
 from __future__ import annotations
 
-import asyncio
 import logging
-import subprocess
 import time
+from dataclasses import replace
 from pathlib import Path
-from typing import NamedTuple
 
 import pytest
 from _git_fixtures import seed_repo
-from _merge_gate_drives import gate_reporter
+from _merge_gate_drives import (
+    TASK_ID,
+    Landing,
+    commit,
+    finalize_landing,
+    land_task,
+    land_task_linearly,
+    landing_request,
+)
 from _merge_lane_fakes import lane_scene_config
-from _orch_helpers import git_env_with_ceiling
-from df_pytest_isolation import git_redirect_env
-from shared.branch_names import QueuedBranch
+from _reverify_gate_fixtures import git
 
 from orchestrator.config import GitConfig, OrchestratorConfig
 from orchestrator.event_store import EventStore, EventType
@@ -29,26 +33,14 @@ from orchestrator.merge_lane.gates import (
     POST_MERGE_EQUIVALENCE_FAILED_REASON_PREFIX,
     Gate,
     GateVerdict,
-    _finalize_advanced_merge,
     is_cross_repo_task,
     resolve_already_landed_branch,
 )
-from orchestrator.merge_lane.types import MergeOutcome, MergeRequest, OutcomeKind
+from orchestrator.merge_lane.types import OutcomeKind
 
 pytestmark = pytest.mark.medium
 
-TASK_ID = '6411'
-TASK_BRANCH = f'task/{TASK_ID}'
 GATES_LOGGER = 'orchestrator.merge_lane'
-
-
-class Scene(NamedTuple):
-    """A landing on main next to the task worktree it came from."""
-
-    worktree: Path
-    base: str
-    landed: str
-    branch_tip: str
 
 
 @pytest.fixture
@@ -74,93 +66,17 @@ def lane_config(repo: Path, git_config: GitConfig) -> OrchestratorConfig:
     return lane_scene_config(repo, git_config)
 
 
-def _git(cwd: Path, *args: str) -> str:
-    env = git_env_with_ceiling(cwd)
-    for key in git_redirect_env(env):
-        del env[key]
-    completed = subprocess.run(
-        ['git', *args], cwd=cwd, env=env, check=True, capture_output=True, text=True,
-    )
-    return completed.stdout.strip()
-
-
-def _commit(cwd: Path, files: dict[str, str], message: str) -> str:
-    for relpath, text in files.items():
-        target = cwd / relpath
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text(text)
-    _git(cwd, 'add', '-A')
-    _git(cwd, 'commit', '-m', message)
-    return _git(cwd, 'rev-parse', 'HEAD')
-
-
-def _task_worktree(repo: Path, tmp_path: Path) -> Path:
-    worktree = tmp_path / 'wt'
-    _git(repo, 'worktree', 'add', '-b', TASK_BRANCH, str(worktree), 'main')
-    return worktree
-
-
-def _linear_landing_with_drifted_worktree(repo: Path, tmp_path: Path) -> Scene:
+def _linear_landing_with_drifted_worktree(repo: Path, tmp_path: Path) -> Landing:
     """Main lands ``feature.txt`` as a single-parent commit; the worktree drifts.
 
     After the landing's snapshot the task worktree committed different content
     to the same file, so its live HEAD disagrees with what main holds.
     """
-    base = _git(repo, 'rev-parse', 'HEAD')
-    worktree = _task_worktree(repo, tmp_path)
-    drifted = _commit(worktree, {'feature.txt': 'drifted after snapshot\n'}, 'drift after snapshot')
-    landed = _commit(repo, {'feature.txt': 'landed\n'}, f'impl({TASK_ID}): land linearly')
-    return Scene(worktree=worktree, base=base, landed=landed, branch_tip=drifted)
-
-
-def _merge_landing(repo: Path, tmp_path: Path) -> Scene:
-    """Main lands the task branch as a ``--no-ff`` merge whose second parent is the branch tip."""
-    base = _git(repo, 'rev-parse', 'HEAD')
-    worktree = _task_worktree(repo, tmp_path)
-    branch_tip = _commit(worktree, {'feature.txt': 'branch work\n'}, f'impl({TASK_ID}): branch work')
-    _git(repo, 'merge', '--no-ff', '-m', f'Merge {TASK_BRANCH} into main', TASK_BRANCH)
-    landed = _git(repo, 'rev-parse', 'HEAD')
-    return Scene(worktree=worktree, base=base, landed=landed, branch_tip=branch_tip)
-
-
-def _request(
-    config: OrchestratorConfig, worktree: Path, *, snapshot_tip: str | None = None,
-) -> MergeRequest:
-    return MergeRequest(
-        task_id=TASK_ID,
-        branch=QueuedBranch.parse(TASK_BRANCH, config.git.branch_prefix),
-        worktree=worktree,
-        pre_rebased=False,
-        task_files=None,
-        module_configs=[],
-        config=config,
-        result=asyncio.get_running_loop().create_future(),
-        snapshot_tip=snapshot_tip,
+    landing = land_task_linearly(repo, tmp_path)
+    drifted = commit(
+        landing.worktree, {'feature.txt': 'drifted after snapshot\n'}, 'drift after snapshot',
     )
-
-
-async def _finalize(
-    git_ops: GitOps,
-    req: MergeRequest,
-    *,
-    advanced_sha: str,
-    base_sha: str,
-    event_store: EventStore | None = None,
-    started_monotonic: float | None = None,
-    **kwargs,
-) -> MergeOutcome:
-    return await _finalize_advanced_merge(
-        git_ops, req, event_store,
-        reporter=gate_reporter(event_store),
-        gates_unmeasured=(),
-        merge_commit_fallback=advanced_sha,
-        base_sha=base_sha,
-        started_monotonic=started_monotonic,
-        cas_retries={},
-        timeouts={},
-        enospc_retries={},
-        **kwargs,
-    )
+    return replace(landing, branch_tip=drifted)
 
 
 @pytest.mark.asyncio
@@ -176,10 +92,7 @@ async def test_linear_landing_without_a_recoverable_tip_does_not_consult_the_dri
     """
     scene = _linear_landing_with_drifted_worktree(repo, tmp_path)
 
-    outcome = await _finalize(
-        git_ops, _request(lane_config, scene.worktree),
-        advanced_sha=scene.landed, base_sha=scene.base,
-    )
+    outcome = await finalize_landing(git_ops, landing_request(lane_config, scene), scene)
 
     assert (outcome.status, outcome.merge_sha, outcome.push_status) == (
         'done', scene.landed, 'noop',
@@ -197,9 +110,8 @@ async def test_snapshot_tip_is_the_last_tip_tier(
     """
     scene = _linear_landing_with_drifted_worktree(repo, tmp_path)
 
-    outcome = await _finalize(
-        git_ops, _request(lane_config, scene.worktree, snapshot_tip=scene.branch_tip),
-        advanced_sha=scene.landed, base_sha=scene.base,
+    outcome = await finalize_landing(
+        git_ops, landing_request(lane_config, scene, snapshot_tip=scene.branch_tip), scene,
     )
 
     assert outcome.status == 'blocked'
@@ -243,11 +155,10 @@ async def test_done_landing_records_one_merge_attempt_row(
     event_store: EventStore,
 ) -> None:
     """A clean landing persists exactly one train-tagged ``done`` row, timed from the caller's start."""
-    scene = _merge_landing(repo, tmp_path)
+    scene = land_task(repo, tmp_path)
 
-    outcome = await _finalize(
-        git_ops, _request(lane_config, scene.worktree),
-        advanced_sha=scene.landed, base_sha=scene.base,
+    outcome = await finalize_landing(
+        git_ops, landing_request(lane_config, scene), scene,
         event_store=event_store,
         started_monotonic=time.monotonic() - PRETEND_ELAPSED_S,
         **TRAIN_TAGS,
@@ -268,9 +179,8 @@ async def test_blocked_landing_records_the_gate_outcome_row(
     """
     scene = _linear_landing_with_drifted_worktree(repo, tmp_path)
 
-    outcome = await _finalize(
-        git_ops, _request(lane_config, scene.worktree, snapshot_tip=scene.branch_tip),
-        advanced_sha=scene.landed, base_sha=scene.base,
+    outcome = await finalize_landing(
+        git_ops, landing_request(lane_config, scene, snapshot_tip=scene.branch_tip), scene,
         event_store=event_store,
         started_monotonic=time.monotonic() - PRETEND_ELAPSED_S,
         **TRAIN_TAGS,
@@ -286,13 +196,10 @@ async def test_unlabelled_finalize_names_the_bare_task_in_its_gate_run_line(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     """Without a log label the gate-run line names the task alone, then lists every gate run."""
-    scene = _merge_landing(repo, tmp_path)
+    scene = land_task(repo, tmp_path)
 
     with caplog.at_level(logging.INFO, logger=GATES_LOGGER):
-        await _finalize(
-            git_ops, _request(lane_config, scene.worktree),
-            advanced_sha=scene.landed, base_sha=scene.base,
-        )
+        await finalize_landing(git_ops, landing_request(lane_config, scene), scene)
 
     gate_run_lines = [
         record for record in caplog.records
@@ -310,9 +217,8 @@ async def test_log_label_reaches_the_equivalence_failure_warning(
     scene = _linear_landing_with_drifted_worktree(repo, tmp_path)
 
     with caplog.at_level(logging.INFO, logger=GATES_LOGGER):
-        await _finalize(
-            git_ops, _request(lane_config, scene.worktree, snapshot_tip=scene.branch_tip),
-            advanced_sha=scene.landed, base_sha=scene.base,
+        await finalize_landing(
+            git_ops, landing_request(lane_config, scene, snapshot_tip=scene.branch_tip), scene,
             log_label=' (speculative)',
         )
 
@@ -350,13 +256,10 @@ async def test_a_gate_returning_a_hand_built_blocked_verdict_is_refused_loudly(
         return GateVerdict(passed=False, reason=reason, emit_subtype=emit_subtype)
 
     monkeypatch.setattr(gates, 'POST_ADVANCE_GATES', [Gate('misbuilt', run)])
-    scene = _merge_landing(repo, tmp_path)
+    scene = land_task(repo, tmp_path)
 
     with pytest.raises(AssertionError, match=r"gate 'misbuilt' returned a blocked GateVerdict"):
-        await _finalize(
-            git_ops, _request(lane_config, scene.worktree),
-            advanced_sha=scene.landed, base_sha=scene.base,
-        )
+        await finalize_landing(git_ops, landing_request(lane_config, scene), scene)
 
 
 LANDED_TASK_ID = '9101'
@@ -371,16 +274,16 @@ def landed_and_reparked(repo: Path) -> str:
     to the task, and the landing touched ``pkg/a.py``, ``pkg/b.py`` and
     ``docs/INDEX/a.md``.  Returns the merge commit.
     """
-    _git(repo, 'checkout', '-b', LANDED_BRANCH)
-    _commit(
+    git(repo, 'checkout', '-b', LANDED_BRANCH)
+    commit(
         repo,
         {'pkg/a.py': 'A = 1\n', 'pkg/b.py': 'B = 2\n', 'docs/INDEX/a.md': '# a\n'},
         f'impl({LANDED_TASK_ID}): deliver',
     )
-    _git(repo, 'checkout', 'main')
-    _git(repo, 'merge', '--no-ff', '-m', f'Merge {LANDED_BRANCH} into main', LANDED_BRANCH)
-    merge = _git(repo, 'rev-parse', 'HEAD')
-    _git(repo, 'branch', '-f', LANDED_BRANCH, merge)
+    git(repo, 'checkout', 'main')
+    git(repo, 'merge', '--no-ff', '-m', f'Merge {LANDED_BRANCH} into main', LANDED_BRANCH)
+    merge = git(repo, 'rev-parse', 'HEAD')
+    git(repo, 'branch', '-f', LANDED_BRANCH, merge)
     return merge
 
 

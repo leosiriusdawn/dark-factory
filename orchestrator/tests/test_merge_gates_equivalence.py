@@ -8,46 +8,39 @@ through a ``git`` shim placed first on PATH.
 """
 from __future__ import annotations
 
-import asyncio
 import logging
-import subprocess
 import time
-from collections.abc import Callable, Mapping
 from pathlib import Path
-from typing import NamedTuple
 
 import pytest
 from _git_faults import fail_git_argv
 from _git_fixtures import seed_repo
-from _merge_gate_drives import gate_reporter, unmeasured_rows
+from _merge_gate_drives import (
+    BASE_MODULE,
+    MAIN_MODULE,
+    TASK_ID,
+    commit,
+    finalize_landing,
+    land_relocation,
+    land_task_dropping_its_work,
+    land_task_linearly,
+    landing_request,
+    unmeasured_rows,
+)
 from _merge_lane_fakes import lane_scene_config
-from _orch_helpers import git_env_with_ceiling
-from df_pytest_isolation import git_redirect_env
-from shared.branch_names import QueuedBranch
+from _reverify_gate_fixtures import git
 
 from orchestrator.config import GitConfig, OrchestratorConfig
 from orchestrator.event_store import EventStore, EventType
 from orchestrator.git_ops import GitOps
 from orchestrator.merge_lane.gates import (
     POST_MERGE_EQUIVALENCE_FAILED_REASON_PREFIX,
-    _finalize_advanced_merge,
 )
-from orchestrator.merge_lane.types import MergeOutcome, MergeRequest, OutcomeKind
+from orchestrator.merge_lane.types import MergeOutcome, OutcomeKind
 
 pytestmark = pytest.mark.medium
 
-TASK_ID = '6413'
-TASK_BRANCH = f'task/{TASK_ID}'
 GATES_LOGGER = 'orchestrator.merge_lane'
-
-
-class Scene(NamedTuple):
-    """A landing on main next to the task worktree it came from."""
-
-    worktree: Path
-    base: str
-    landed: str
-    branch_tip: str
 
 
 @pytest.fixture
@@ -78,91 +71,10 @@ def event_store(tmp_path: Path) -> EventStore:
     return EventStore(tmp_path / 'runs.db', run_id=f'run-{TASK_ID}')
 
 
-def _git(cwd: Path, *args: str) -> str:
-    env = git_env_with_ceiling(cwd)
-    for key in git_redirect_env(env):
-        del env[key]
-    completed = subprocess.run(
-        ['git', *args], cwd=cwd, env=env, check=True, capture_output=True, text=True,
-    )
-    return completed.stdout.strip()
-
-
-def _commit(cwd: Path, files: Mapping[str, str | bytes], message: str) -> str:
-    for relpath, content in files.items():
-        target = cwd / relpath
-        target.parent.mkdir(parents=True, exist_ok=True)
-        if isinstance(content, bytes):
-            target.write_bytes(content)
-        else:
-            target.write_text(content)
-    _git(cwd, 'add', '-A')
-    _git(cwd, 'commit', '-m', message)
-    return _git(cwd, 'rev-parse', 'HEAD')
-
-
-def _task_worktree(repo: Path, tmp_path: Path) -> Path:
-    worktree = tmp_path / 'wt'
-    _git(repo, 'worktree', 'add', '-b', TASK_BRANCH, str(worktree), 'main')
-    return worktree
-
-
-def _request(config: OrchestratorConfig, worktree: Path) -> MergeRequest:
-    return MergeRequest(
-        task_id=TASK_ID,
-        branch=QueuedBranch.parse(TASK_BRANCH, config.git.branch_prefix),
-        worktree=worktree,
-        pre_rebased=False,
-        task_files=None,
-        module_configs=[],
-        config=config,
-        result=asyncio.get_running_loop().create_future(),
-    )
-
-
-async def _finalize(
-    git_ops: GitOps,
-    req: MergeRequest,
-    *,
-    landed: str,
-    base: str,
-    event_store: EventStore | None = None,
-    started_monotonic: float | None = None,
-    **kwargs,
-) -> MergeOutcome:
-    return await _finalize_advanced_merge(
-        git_ops, req, event_store,
-        reporter=gate_reporter(event_store),
-        gates_unmeasured=(),
-        merge_commit_fallback=landed,
-        advanced_sha=landed,
-        base_sha=base,
-        started_monotonic=started_monotonic,
-        cas_retries={},
-        timeouts={},
-        enospc_retries={},
-        **kwargs,
-    )
-
-
 def _blocked_reason(outcome: MergeOutcome) -> str:
     assert outcome.status == 'blocked', outcome
     assert outcome.reason is not None
     return outcome.reason
-
-
-def _landing_that_drops_the_branch(repo: Path, tmp_path: Path, files: dict[str, str]) -> Scene:
-    """Main records a ``--no-ff`` merge of the branch but keeps only its own tree.
-
-    The merge's second parent is the branch tip, yet ``-s ours`` discards every
-    branch file, so each of them diverges between the branch and main.
-    """
-    base = _git(repo, 'rev-parse', 'HEAD')
-    worktree = _task_worktree(repo, tmp_path)
-    branch_tip = _commit(worktree, files, f'impl({TASK_ID}): branch work')
-    _git(repo, 'merge', '--no-ff', '-s', 'ours', '-m', f'Merge {TASK_BRANCH} into main', TASK_BRANCH)
-    landed = _git(repo, 'rev-parse', 'HEAD')
-    return Scene(worktree=worktree, base=base, landed=landed, branch_tip=branch_tip)
 
 
 @pytest.mark.asyncio
@@ -175,12 +87,10 @@ async def test_a_failed_second_parent_probe_compares_the_task_worktree_head(
     No tip is recoverable and the landing cannot be shown to be linear, so the
     gate compares the worktree's live HEAD and still sees the dropped file.
     """
-    scene = _landing_that_drops_the_branch(repo, tmp_path, {'feature.txt': 'branch work\n'})
+    scene = land_task_dropping_its_work(repo, tmp_path, {'feature.txt': 'branch work\n'})
     fail_git_argv(monkeypatch, tmp_path / 'bin', f'rev-list --parents -n 1 {scene.landed}')
 
-    outcome = await _finalize(
-        git_ops, _request(lane_config, scene.worktree), landed=scene.landed, base=scene.base,
-    )
+    outcome = await finalize_landing(git_ops, landing_request(lane_config, scene), scene)
 
     reason = _blocked_reason(outcome)
     assert reason.startswith(POST_MERGE_EQUIVALENCE_FAILED_REASON_PREFIX)
@@ -193,19 +103,14 @@ async def test_a_linear_landing_with_no_tip_on_record_ignores_a_drifted_worktree
     repo: Path, tmp_path: Path, git_ops: GitOps, lane_config: OrchestratorConfig,
 ) -> None:
     """A single-parent landing with no recorded tip skips the worktree-HEAD comparison, so a worktree that moved on after landing cannot block it."""
-    base = _git(repo, 'rev-parse', 'HEAD')
-    worktree = _task_worktree(repo, tmp_path)
-    _commit(worktree, {'feature.txt': 'branch work\n'}, f'impl({TASK_ID}): branch work')
-    _git(repo, 'merge', '--squash', TASK_BRANCH)
-    _git(repo, 'commit', '-m', f'Squash-land {TASK_BRANCH}')
-    landed = _git(repo, 'rev-parse', 'HEAD')
-    assert len(_git(repo, 'show', '-s', '--format=%P', landed).split()) == 1
-    _commit(worktree, {'feature.txt': 'drifted after landing\n'}, 'drift')
+    scene = land_task_linearly(repo, tmp_path)
+    assert len(git(repo, 'show', '-s', '--format=%P', scene.landed).split()) == 1
+    commit(scene.worktree, {'feature.txt': 'drifted after landing\n'}, 'drift')
 
-    outcome = await _finalize(git_ops, _request(lane_config, worktree), landed=landed, base=base)
+    outcome = await finalize_landing(git_ops, landing_request(lane_config, scene), scene)
 
     assert outcome.status == 'done', outcome
-    assert outcome.merge_sha == landed
+    assert outcome.merge_sha == scene.landed
 
 
 @pytest.mark.asyncio
@@ -214,12 +119,10 @@ async def test_the_triage_hint_names_a_placeholder_when_no_tip_is_on_record(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Without a recorded tip the triage command names ``<branch-tip>`` for the human to fill in."""
-    scene = _landing_that_drops_the_branch(repo, tmp_path, {'feature.txt': 'branch work\n'})
+    scene = land_task_dropping_its_work(repo, tmp_path, {'feature.txt': 'branch work\n'})
     fail_git_argv(monkeypatch, tmp_path / 'bin', f'rev-list --parents -n 1 {scene.landed}')
 
-    outcome = await _finalize(
-        git_ops, _request(lane_config, scene.worktree), landed=scene.landed, base=scene.base,
-    )
+    outcome = await finalize_landing(git_ops, landing_request(lane_config, scene), scene)
 
     assert f'Triage with `git diff <branch-tip> {scene.landed[:12]} -- <path>`' in _blocked_reason(outcome)
 
@@ -229,13 +132,11 @@ async def test_every_diverging_path_is_listed_comma_separated(
     repo: Path, tmp_path: Path, git_ops: GitOps, lane_config: OrchestratorConfig,
 ) -> None:
     """The reason lists each diverging path in git's order, separated by a comma and a space."""
-    scene = _landing_that_drops_the_branch(
+    scene = land_task_dropping_its_work(
         repo, tmp_path, {'feature.txt': 'branch work\n', 'notes.txt': 'branch notes\n'},
     )
 
-    outcome = await _finalize(
-        git_ops, _request(lane_config, scene.worktree), landed=scene.landed, base=scene.base,
-    )
+    outcome = await finalize_landing(git_ops, landing_request(lane_config, scene), scene)
 
     assert 'branch and main diverge in feature.txt, notes.txt. ' in _blocked_reason(outcome)
 
@@ -245,94 +146,13 @@ async def test_the_triage_hint_names_the_merged_tip_and_the_landing(
     repo: Path, tmp_path: Path, git_ops: GitOps, lane_config: OrchestratorConfig,
 ) -> None:
     """The triage command diffs the merged branch tip against the landing, both at 12 characters."""
-    scene = _landing_that_drops_the_branch(repo, tmp_path, {'feature.txt': 'branch work\n'})
+    scene = land_task_dropping_its_work(repo, tmp_path, {'feature.txt': 'branch work\n'})
 
-    outcome = await _finalize(
-        git_ops, _request(lane_config, scene.worktree), landed=scene.landed, base=scene.base,
-    )
+    outcome = await finalize_landing(git_ops, landing_request(lane_config, scene), scene)
 
     assert (
         f'Triage with `git diff {scene.branch_tip[:12]} {scene.landed[:12]} -- <path>`'
         in _blocked_reason(outcome)
-    )
-
-
-BASE = ''.join(f'line{i}\n' for i in range(1, 41))
-BRANCH_EDITED = BASE.replace('line2\n', 'line2\nBRANCH_EDIT\n')
-
-
-class Relocation(NamedTuple):
-    """A top-level ``a.py`` the branch moved to ``b.py``, landed on main.
-
-    *fork* is where the branch left main, *main_tip* is main just before the
-    landing (finalize's base), and *landed* is the landing itself.
-    """
-
-    worktree: Path
-    fork: str
-    main_tip: str
-    branch_tip: str
-    landed: str
-
-
-def _relocate_on_branch(repo: Path, tmp_path: Path, *, edit: bool) -> tuple[Path, str, str]:
-    """Main adds ``a.py``; the branch moves it to ``b.py``, optionally editing it near the top.
-
-    The paths are top level on purpose: with no directory part, the relocated
-    file's parent is the scratch directory the proof stages it in.
-    """
-    base = _commit(repo, {'a.py': BASE}, 'add a.py')
-    worktree = _task_worktree(repo, tmp_path)
-    _git(worktree, 'mv', 'a.py', 'b.py')
-    branch_tip = _commit(
-        worktree, {'b.py': BRANCH_EDITED} if edit else {}, f'impl({TASK_ID}): relocate a.py',
-    )
-    return worktree, base, branch_tip
-
-
-def _main_edits_the_source(repo: Path, main_edit: bytes) -> str:
-    """Main edits ``a.py`` near the bottom, far from the branch's hunk."""
-    edited = BASE.encode().replace(b'line37\n', b'line37\n' + main_edit + b'\n')
-    return _commit(repo, {'a.py': edited}, 'main edits a.py')
-
-
-def _land(repo: Path) -> str:
-    """A clean ``--no-ff`` landing: ``b.py`` carries both the branch's and main's edits."""
-    _git(repo, 'merge', '--no-ff', '-m', f'Merge {TASK_BRANCH} into main', TASK_BRANCH)
-    return _git(repo, 'rev-parse', 'HEAD')
-
-
-def _land_dropping_the_relocation(repo: Path) -> str:
-    """A ``--no-ff`` landing whose resolution deletes the relocated ``b.py`` outright."""
-    _git(repo, 'merge', '--no-ff', '--no-commit', TASK_BRANCH)
-    _git(repo, 'rm', '-q', '-f', 'b.py')
-    _git(repo, 'commit', '-m', f'Merge {TASK_BRANCH} into main (resolution dropped b.py)')
-    return _git(repo, 'rev-parse', 'HEAD')
-
-
-def _relocation(
-    repo: Path,
-    tmp_path: Path,
-    *,
-    edit: bool = True,
-    main_edit: bytes = b'MAIN_EDIT',
-    land: Callable[[Path], str] = _land,
-) -> Relocation:
-    worktree, fork, branch_tip = _relocate_on_branch(repo, tmp_path, edit=edit)
-    main_tip = _main_edits_the_source(repo, main_edit)
-    landed = land(repo)
-    return Relocation(
-        worktree=worktree, fork=fork, main_tip=main_tip, branch_tip=branch_tip, landed=landed,
-    )
-
-
-async def _finalize_relocation(
-    git_ops: GitOps, config: OrchestratorConfig, scene: Relocation,
-    event_store: EventStore | None = None,
-) -> MergeOutcome:
-    return await _finalize(
-        git_ops, _request(config, scene.worktree), landed=scene.landed, base=scene.main_tip,
-        event_store=event_store,
     )
 
 
@@ -358,9 +178,9 @@ async def test_a_faithful_top_level_relocation_lands(
     reverse-apply the branch's patch; at the top level that staging happens
     directly in the scratch directory.
     """
-    scene = _relocation(repo, tmp_path)
+    scene = land_relocation(repo, tmp_path)
 
-    outcome = await _finalize_relocation(git_ops, lane_config, scene)
+    outcome = await finalize_landing(git_ops, landing_request(lane_config, scene), scene)
 
     assert (outcome.status, outcome.merge_sha) == ('done', scene.landed)
 
@@ -371,10 +191,10 @@ async def test_the_verified_relocation_is_logged_against_the_task(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     """The rename suppression is logged once, naming the task it belongs to."""
-    scene = _relocation(repo, tmp_path)
+    scene = land_relocation(repo, tmp_path)
 
     with caplog.at_level(logging.INFO, logger=GATES_LOGGER):
-        await _finalize_relocation(git_ops, lane_config, scene)
+        await finalize_landing(git_ops, landing_request(lane_config, scene), scene)
 
     verified = [
         message for message in _infos(caplog)
@@ -390,21 +210,27 @@ async def test_an_unreadable_branch_delta_keeps_the_relocation_flagged(
     event_store: EventStore, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """When the branch's own delta cannot be read, the relocated path is compared and flagged."""
-    scene = _relocation(repo, tmp_path)
+    scene = land_relocation(repo, tmp_path)
     fail_git_argv(
         monkeypatch, tmp_path / 'bin', f'diff {scene.fork}:a.py {scene.branch_tip}:b.py',
     )
 
-    outcome = await _finalize_relocation(git_ops, lane_config, scene, event_store)
+    outcome = await finalize_landing(
+        git_ops, landing_request(lane_config, scene), scene, event_store=event_store,
+    )
 
-    assert 'b.py' in _blocked_reason(outcome)
+    reason = _blocked_reason(outcome)
+    assert reason.startswith(POST_MERGE_EQUIVALENCE_FAILED_REASON_PREFIX)
+    assert 'b.py' in reason
     [row] = unmeasured_rows(event_store)
-    assert (row['probe'], row['rc'], row['disposition']) == (
-        'equivalence.delta_survival', 128, 'flag',
+    assert (row['gate'], row['probe'], row['rc'], row['disposition']) == (
+        'post_merge_equivalence', 'equivalence.delta_survival', 128, 'flag',
     )
     assert row['reason'] == (
         f'branch-delta diff {scene.fork}:a.py..{scene.branch_tip}:b.py failed'
     )
+    [closing] = event_store.fetch_events_by_type(EventType.merge_attempt)
+    assert closing['data']['gates_unmeasured'] == ['post_merge_equivalence']
 
 
 @pytest.mark.asyncio
@@ -417,9 +243,13 @@ async def test_an_undecodable_merged_blob_keeps_the_relocation_flagged(
     Main's latin-1 edit sits far from the branch's hunk, so the branch's patch
     itself stays ASCII and only the merged blob is undecodable.
     """
-    scene = _relocation(repo, tmp_path, main_edit=b'MAIN_\xe9DIT')
+    scene = land_relocation(
+        repo, tmp_path, main_module=MAIN_MODULE.encode().replace(b'MAIN_EDIT', b'MAIN_\xe9DIT'),
+    )
 
-    outcome = await _finalize_relocation(git_ops, lane_config, scene, event_store)
+    outcome = await finalize_landing(
+        git_ops, landing_request(lane_config, scene), scene, event_store=event_store,
+    )
 
     assert 'b.py' in _blocked_reason(outcome)
     [row] = unmeasured_rows(event_store)
@@ -435,10 +265,12 @@ async def test_an_unreadable_merged_blob_keeps_the_relocation_flagged(
     event_store: EventStore, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """When the merged blob cannot be read, the relocated path is compared and flagged."""
-    scene = _relocation(repo, tmp_path)
+    scene = land_relocation(repo, tmp_path)
     fail_git_argv(monkeypatch, tmp_path / 'bin', f'show {scene.landed}:b.py')
 
-    outcome = await _finalize_relocation(git_ops, lane_config, scene, event_store)
+    outcome = await finalize_landing(
+        git_ops, landing_request(lane_config, scene), scene, event_store=event_store,
+    )
 
     assert 'b.py' in _blocked_reason(outcome)
     [row] = unmeasured_rows(event_store)
@@ -459,11 +291,11 @@ async def test_a_working_tree_file_cannot_stand_in_for_a_dropped_relocation(
     "relocated" from "dropped".  An untracked file literally named
     ``<landing>:b.py`` in the main checkout must not pass for that blob.
     """
-    scene = _relocation(repo, tmp_path, edit=False, land=_land_dropping_the_relocation)
+    scene = land_relocation(repo, tmp_path, branch_module=BASE_MODULE, drop=True)
     (repo / f'{scene.landed}:b.py').write_text('not a blob\n')
 
     with caplog.at_level(logging.INFO, logger=GATES_LOGGER):
-        outcome = await _finalize_relocation(git_ops, lane_config, scene)
+        outcome = await finalize_landing(git_ops, landing_request(lane_config, scene), scene)
 
     assert 'b.py' in _blocked_reason(outcome)
     assert any(
@@ -489,10 +321,10 @@ async def test_a_blocked_landing_records_one_timed_train_tagged_row(
     event_store: EventStore,
 ) -> None:
     """A landing the gate blocks records the gate's failure and nothing after it."""
-    scene = _landing_that_drops_the_branch(repo, tmp_path, {'feature.txt': 'branch work\n'})
+    scene = land_task_dropping_its_work(repo, tmp_path, {'feature.txt': 'branch work\n'})
 
-    outcome = await _finalize(
-        git_ops, _request(lane_config, scene.worktree), landed=scene.landed, base=scene.base,
+    outcome = await finalize_landing(
+        git_ops, landing_request(lane_config, scene), scene,
         event_store=event_store, merged_branch_tip=scene.branch_tip,
         started_monotonic=time.monotonic() - PRETEND_ELAPSED_S,
         train_id=f'train-{TASK_ID}', member_task_ids=[TASK_ID, '6414'],

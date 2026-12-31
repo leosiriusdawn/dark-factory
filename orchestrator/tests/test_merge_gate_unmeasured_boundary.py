@@ -10,17 +10,30 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import subprocess
-from collections.abc import Mapping, Sequence
+from collections.abc import Mapping
 from dataclasses import replace
 from pathlib import Path
-from types import MappingProxyType
-from typing import Any, NamedTuple
+from typing import Any
 
 import pytest
 from _git_faults import fail_git_argv
 from _git_fixtures import RepoSeed, seed_repo
-from _merge_gate_drives import dropped_files, gate_reporter, unmeasured_rows
+from _merge_gate_drives import (
+    BASE_MODULE,
+    BRANCH_MODULE,
+    MAIN_MODULE,
+    TASK_BRANCH,
+    TASK_ID,
+    commit,
+    dropped_files,
+    finalize_landing,
+    land_relocation,
+    land_task,
+    land_task_dropping_its_work,
+    land_task_linearly,
+    landing_request,
+    unmeasured_rows,
+)
 from _merge_lane_fakes import (
     FakeVerifier,
     branch_merge_request,
@@ -33,9 +46,7 @@ from _merge_lane_fakes import (
 )
 from _merge_worker_drive import make_merge_request
 from _narrow_gate_fixtures import REGISTERED_MODULE, scene_config_with_registry
-from _orch_helpers import git_env_with_ceiling
-from df_pytest_isolation import git_redirect_env
-from shared.branch_names import QueuedBranch
+from _reverify_gate_fixtures import git
 
 from orchestrator.config import GitConfig, ModuleConfig, OrchestratorConfig
 from orchestrator.event_store import EventStore, EventType
@@ -45,29 +56,14 @@ from orchestrator.merge_lane.gates import (
     DROPPED_PLAN_TARGETS_REASON_PREFIX,
     POST_MERGE_EQUIVALENCE_FAILED_REASON_PREFIX,
     POST_MERGE_PYRIGHT_BROKEN_REASON_PREFIX,
-    _finalize_advanced_merge,
 )
 from orchestrator.merge_lane.intake import enqueue_merge_request
 from orchestrator.merge_lane.screen import Bounce
-from orchestrator.merge_lane.types import MergeOutcome, MergeRequest, OutcomeKind, RealMergeItem
+from orchestrator.merge_lane.types import MergeOutcome, OutcomeKind, RealMergeItem
 from orchestrator.narrow_gate_config import NarrowMergeGateConfig
 from orchestrator.verify import VerifyResult
 
 pytestmark = [pytest.mark.medium, pytest.mark.asyncio]
-
-TASK_ID = '9139'
-TASK_BRANCH = f'task/{TASK_ID}'
-
-
-class Landing(NamedTuple):
-    """A landing on main, whose main had moved since the branch forked."""
-
-    worktree: Path
-    fork: str
-    main_tip: str
-    branch_tip: str
-    landed: str
-
 
 @pytest.fixture
 def repo(tmp_path: Path) -> Path:
@@ -97,102 +93,6 @@ def store(tmp_path: Path) -> EventStore:
     return EventStore(tmp_path / 'runs.db', run_id=f'run-{TASK_ID}')
 
 
-def _git(cwd: Path, *args: str) -> str:
-    env = git_env_with_ceiling(cwd)
-    for key in git_redirect_env(env):
-        del env[key]
-    completed = subprocess.run(
-        ['git', *args], cwd=cwd, env=env, check=True, capture_output=True, text=True,
-    )
-    return completed.stdout.strip()
-
-
-def _commit(cwd: Path, files: Mapping[str, str], message: str) -> str:
-    for relpath, text in files.items():
-        target = cwd / relpath
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text(text)
-    _git(cwd, 'add', '-A')
-    _git(cwd, 'commit', '-q', '--allow-empty', '-m', message)
-    return _git(cwd, 'rev-parse', 'HEAD')
-
-
-def _landing(
-    repo: Path,
-    tmp_path: Path,
-    *,
-    branch_files: Mapping[str, str] = MappingProxyType({'feature.txt': 'branch work\n'}),
-    main_files: Mapping[str, str] = MappingProxyType({'main.txt': 'main work\n'}),
-    merge_args: Sequence[str] = ('--no-ff',),
-) -> Landing:
-    """The branch commits *branch_files*, main *main_files*, and main then merges the branch."""
-    fork = _git(repo, 'rev-parse', 'HEAD')
-    worktree = tmp_path / 'wt'
-    _git(repo, 'worktree', 'add', '-q', '-b', TASK_BRANCH, str(worktree), 'main')
-    branch_tip = _commit(worktree, branch_files, f'impl({TASK_ID}): work')
-    main_tip = _commit(repo, main_files, 'main moves on')
-    _git(repo, 'merge', '-q', *merge_args, '-m', f'Merge {TASK_BRANCH} into main', TASK_BRANCH)
-    return Landing(worktree, fork, main_tip, branch_tip, _git(repo, 'rev-parse', 'HEAD'))
-
-
-def _landing_that_drops_the_branch(repo: Path, tmp_path: Path) -> Landing:
-    return _landing(repo, tmp_path, merge_args=('--no-ff', '-s', 'ours'))
-
-
-def _linear_landing(repo: Path, tmp_path: Path) -> Landing:
-    """The branch's work on main as a one-parent commit, as a rebase or squash leaves it."""
-    fork = _git(repo, 'rev-parse', 'HEAD')
-    worktree = tmp_path / 'wt'
-    _git(repo, 'worktree', 'add', '-q', '-b', TASK_BRANCH, str(worktree), 'main')
-    branch_tip = _commit(worktree, {'feature.txt': 'branch work\n'}, f'impl({TASK_ID}): work')
-    main_tip = _commit(repo, {'main.txt': 'main work\n'}, 'main moves on')
-    _git(repo, 'merge', '-q', '--squash', TASK_BRANCH)
-    landed = _commit(repo, {}, f'Squash-land {TASK_BRANCH}')
-    return Landing(worktree, fork, main_tip, branch_tip, landed)
-
-
-def _request(
-    config: OrchestratorConfig,
-    worktree: Path,
-    *,
-    snapshot_tip: str | None = None,
-    module_configs: Sequence[ModuleConfig] = (),
-) -> MergeRequest:
-    return MergeRequest(
-        task_id=TASK_ID,
-        branch=QueuedBranch.parse(TASK_BRANCH, config.git.branch_prefix),
-        worktree=worktree,
-        pre_rebased=False,
-        task_files=None,
-        module_configs=list(module_configs),
-        config=config,
-        result=asyncio.get_running_loop().create_future(),
-        snapshot_tip=snapshot_tip,
-    )
-
-
-async def _finalize(
-    git_ops: GitOps,
-    req: MergeRequest,
-    store: EventStore,
-    landing: Landing,
-    *,
-    gates_unmeasured: Sequence[GateId] = (),
-) -> MergeOutcome:
-    return await _finalize_advanced_merge(
-        git_ops, req, store,
-        reporter=gate_reporter(store),
-        gates_unmeasured=gates_unmeasured,
-        merge_commit_fallback=landing.landed,
-        advanced_sha=landing.landed,
-        base_sha=landing.main_tip,
-        started_monotonic=None,
-        cas_retries={},
-        timeouts={},
-        enospc_retries={},
-    )
-
-
 def _closing_row(store: EventStore) -> dict[str, Any]:
     [row] = store.fetch_events_by_type(EventType.merge_attempt)
     return row['data']
@@ -206,9 +106,11 @@ async def test_a_linear_landing_measures_as_having_no_second_parent(
     repo: Path, tmp_path: Path, git_ops: GitOps, lane_config: OrchestratorConfig,
     store: EventStore,
 ) -> None:
-    landing = _linear_landing(repo, tmp_path)
+    landing = land_task_linearly(repo, tmp_path)
 
-    outcome = await _finalize(git_ops, _request(lane_config, landing.worktree), store, landing)
+    outcome = await finalize_landing(
+        git_ops, landing_request(lane_config, landing), landing, event_store=store,
+    )
 
     assert outcome.status == 'done', outcome
     assert unmeasured_rows(store) == []
@@ -219,11 +121,11 @@ async def test_an_unreadable_second_parent_falls_back_to_the_recorded_tip(
     repo: Path, tmp_path: Path, git_ops: GitOps, lane_config: OrchestratorConfig,
     store: EventStore, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    landing = _landing(repo, tmp_path)
-    req = _request(lane_config, landing.worktree, snapshot_tip=landing.branch_tip)
+    landing = land_task(repo, tmp_path)
+    req = landing_request(lane_config, landing, snapshot_tip=landing.branch_tip)
     fail_git_argv(monkeypatch, tmp_path / 'bin', 'rev-list --parents*')
 
-    outcome = await _finalize(git_ops, req, store, landing)
+    outcome = await finalize_landing(git_ops, req, landing, event_store=store)
 
     assert outcome.status == 'done', outcome
     [row] = unmeasured_rows(store)
@@ -237,10 +139,12 @@ async def test_an_unreadable_landing_with_no_recorded_tip_still_compares_the_wor
     repo: Path, tmp_path: Path, git_ops: GitOps, lane_config: OrchestratorConfig,
     store: EventStore, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    landing = _landing_that_drops_the_branch(repo, tmp_path)
+    landing = land_task_dropping_its_work(repo, tmp_path)
     fail_git_argv(monkeypatch, tmp_path / 'bin', 'rev-list --parents*')
 
-    outcome = await _finalize(git_ops, _request(lane_config, landing.worktree), store, landing)
+    outcome = await finalize_landing(
+        git_ops, landing_request(lane_config, landing), landing, event_store=store,
+    )
 
     assert outcome.status == 'blocked', outcome
     assert outcome.reason.startswith(POST_MERGE_EQUIVALENCE_FAILED_REASON_PREFIX)
@@ -258,11 +162,13 @@ async def test_gates_the_lane_could_not_measure_come_first_on_the_closing_row(
     repo: Path, tmp_path: Path, git_ops: GitOps, lane_config: OrchestratorConfig,
     store: EventStore, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    landing = _landing(repo, tmp_path)
-    req = _request(lane_config, landing.worktree, snapshot_tip=landing.branch_tip)
+    landing = land_task(repo, tmp_path)
+    req = landing_request(lane_config, landing, snapshot_tip=landing.branch_tip)
     fail_git_argv(monkeypatch, tmp_path / 'bin', 'rev-list --parents*')
 
-    await _finalize(git_ops, req, store, landing, gates_unmeasured=(GateId.drop_guard,))
+    await finalize_landing(
+        git_ops, req, landing, event_store=store, gates_unmeasured=(GateId.drop_guard,),
+    )
 
     assert _closing_row(store)['gates_unmeasured'] == ['drop_guard', 'finalize']
 
@@ -271,9 +177,9 @@ async def test_the_drop_guard_passes_a_merge_whose_history_is_cut_off(
     repo: Path, tmp_path: Path, git_config: GitConfig, store: EventStore,
 ) -> None:
     """A clone that holds the merge and its two parents but not what they forked from."""
-    landing = _landing_that_drops_the_branch(repo, tmp_path)
+    landing = land_task_dropping_its_work(repo, tmp_path)
     shallow = tmp_path / 'shallow'
-    _git(tmp_path, 'clone', '-q', '--depth', '2', f'file://{repo}', str(shallow))
+    git(tmp_path, 'clone', '-q', '--depth', '2', f'file://{repo}', str(shallow))
 
     dropped = await dropped_files(
         landing.landed, GitOps(git_config, shallow), landing.main_tip, event_store=store,
@@ -289,7 +195,7 @@ async def test_the_drop_guard_passes_a_merge_whose_history_is_cut_off(
 async def test_the_drop_guard_passes_a_commit_that_merged_nothing(
     repo: Path, tmp_path: Path, git_ops: GitOps, store: EventStore,
 ) -> None:
-    landing = _linear_landing(repo, tmp_path)
+    landing = land_task_linearly(repo, tmp_path)
 
     assert await dropped_files(landing.landed, git_ops, landing.main_tip, event_store=store) == []
 
@@ -308,7 +214,7 @@ async def test_each_drop_guard_read_that_fails_passes_and_names_its_probe(
     repo: Path, tmp_path: Path, git_ops: GitOps, store: EventStore,
     monkeypatch: pytest.MonkeyPatch, argv_glob: str, probe: str,
 ) -> None:
-    landing = _landing_that_drops_the_branch(repo, tmp_path)
+    landing = land_task_dropping_its_work(repo, tmp_path)
     assert await dropped_files(landing.landed, git_ops, landing.main_tip) == ['feature.txt']
     fail_git_argv(monkeypatch, tmp_path / 'bin', argv_glob)
 
@@ -318,15 +224,10 @@ async def test_each_drop_guard_read_that_fails_passes_and_names_its_probe(
     assert _measured_facts(row) == ('drop_guard', probe, 128, 'pass')
 
 
-BASE_MODULE = ''.join(f'line{number}\n' for number in range(1, 41))
-BRANCH_MODULE = BASE_MODULE.replace('line2\n', 'line2\nBRANCH_EDIT\n')
-MAIN_MODULE = BASE_MODULE.replace('line37\n', 'line37\nMAIN_EDIT\n')
-
-
 def _main_moves_the_module(repo: Path) -> str:
     """Main moves ``pkg/a.py`` to ``pkg/b.py`` and edits it, far from where the branch does."""
-    _git(repo, 'mv', 'pkg/a.py', 'pkg/b.py')
-    return _commit(repo, {'pkg/b.py': MAIN_MODULE}, 'main moves pkg/a.py')
+    git(repo, 'mv', 'pkg/a.py', 'pkg/b.py')
+    return commit(repo, {'pkg/b.py': MAIN_MODULE}, 'main moves pkg/a.py')
 
 
 @pytest.mark.parametrize('argv_glob', [
@@ -339,13 +240,13 @@ async def test_an_edit_that_cannot_be_traced_to_its_new_path_stays_flagged(
     repo: Path, tmp_path: Path, git_ops: GitOps, store: EventStore,
     monkeypatch: pytest.MonkeyPatch, argv_glob: str,
 ) -> None:
-    _commit(repo, {'pkg/a.py': BASE_MODULE}, 'add pkg/a.py')
+    commit(repo, {'pkg/a.py': BASE_MODULE}, 'add pkg/a.py')
     worktree = tmp_path / 'wt'
-    _git(repo, 'worktree', 'add', '-q', '-b', TASK_BRANCH, str(worktree), 'main')
-    _commit(worktree, {'pkg/a.py': BRANCH_MODULE}, f'impl({TASK_ID}): edit pkg/a.py')
+    git(repo, 'worktree', 'add', '-q', '-b', TASK_BRANCH, str(worktree), 'main')
+    commit(worktree, {'pkg/a.py': BRANCH_MODULE}, f'impl({TASK_ID}): edit pkg/a.py')
     main_tip = _main_moves_the_module(repo)
-    _git(repo, 'merge', '-q', '--no-ff', '-m', f'Merge {TASK_BRANCH}', TASK_BRANCH)
-    landed = _git(repo, 'rev-parse', 'HEAD')
+    git(repo, 'merge', '-q', '--no-ff', '-m', f'Merge {TASK_BRANCH}', TASK_BRANCH)
+    landed = git(repo, 'rev-parse', 'HEAD')
     assert await dropped_files(landed, git_ops, main_tip) == []
     fail_git_argv(monkeypatch, tmp_path / 'bin', argv_glob)
 
@@ -359,9 +260,9 @@ async def test_the_lane_blocks_an_edit_it_cannot_trace_and_names_the_guard(
     repo: Path, tmp_path: Path, git_ops: GitOps, lane_config: OrchestratorConfig,
     store: EventStore, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    _commit(repo, {'pkg/a.py': BASE_MODULE}, 'add pkg/a.py')
+    commit(repo, {'pkg/a.py': BASE_MODULE}, 'add pkg/a.py')
     worktree = (await git_ops.create_worktree(TASK_ID)).path
-    _commit(worktree, {'pkg/a.py': BRANCH_MODULE}, f'impl({TASK_ID}): edit pkg/a.py')
+    commit(worktree, {'pkg/a.py': BRANCH_MODULE}, f'impl({TASK_ID}): edit pkg/a.py')
     main_tip = _main_moves_the_module(repo)
     fail_git_argv(monkeypatch, tmp_path / 'bin', 'diff *:pkg/a.py *:pkg/a.py')
     queue: asyncio.Queue[Any] = asyncio.Queue()
@@ -373,7 +274,7 @@ async def test_the_lane_blocks_an_edit_it_cannot_trace_and_names_the_guard(
 
     assert outcome.status == 'blocked', outcome
     assert outcome.reason.startswith(DROPPED_PLAN_TARGETS_REASON_PREFIX)
-    assert _git(repo, 'rev-parse', 'main') == main_tip
+    assert git(repo, 'rev-parse', 'main') == main_tip
     [row] = unmeasured_rows(store)
     assert _measured_facts(row) == ('drop_guard', 'drop_guard.delta_survival', 128, 'flag')
     closing = _closing_row(store)
@@ -393,10 +294,12 @@ async def test_each_equivalence_read_that_fails_lands_and_names_its_probe(
     store: EventStore, monkeypatch: pytest.MonkeyPatch, argv_glob: str, probe: str,
 ) -> None:
     """The landing dropped the branch's file, so only a gate that could not measure lets it land."""
-    landing = _landing_that_drops_the_branch(repo, tmp_path)
+    landing = land_task_dropping_its_work(repo, tmp_path)
     fail_git_argv(monkeypatch, tmp_path / 'bin', argv_glob.format(landing))
 
-    outcome = await _finalize(git_ops, _request(lane_config, landing.worktree), store, landing)
+    outcome = await finalize_landing(
+        git_ops, landing_request(lane_config, landing), landing, event_store=store,
+    )
 
     assert outcome.status == 'done', outcome
     [row] = unmeasured_rows(store)
@@ -408,11 +311,13 @@ async def test_a_landing_with_no_readable_branch_tip_at_all_lands(
     repo: Path, tmp_path: Path, git_ops: GitOps, lane_config: OrchestratorConfig,
     store: EventStore, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    landing = _landing_that_drops_the_branch(repo, tmp_path)
-    _git(landing.worktree, 'symbolic-ref', 'HEAD', 'refs/heads/unborn')
+    landing = land_task_dropping_its_work(repo, tmp_path)
+    git(landing.worktree, 'symbolic-ref', 'HEAD', 'refs/heads/unborn')
     fail_git_argv(monkeypatch, tmp_path / 'bin', 'rev-list --parents*')
 
-    outcome = await _finalize(git_ops, _request(lane_config, landing.worktree), store, landing)
+    outcome = await finalize_landing(
+        git_ops, landing_request(lane_config, landing), landing, event_store=store,
+    )
 
     assert outcome.status == 'done', outcome
     assert _measured_facts(unmeasured_rows(store)[-1]) == (
@@ -425,9 +330,11 @@ async def test_a_measured_divergence_blocks_and_records_no_failed_probe(
     repo: Path, tmp_path: Path, git_ops: GitOps, lane_config: OrchestratorConfig,
     store: EventStore,
 ) -> None:
-    landing = _landing_that_drops_the_branch(repo, tmp_path)
+    landing = land_task_dropping_its_work(repo, tmp_path)
 
-    outcome = await _finalize(git_ops, _request(lane_config, landing.worktree), store, landing)
+    outcome = await finalize_landing(
+        git_ops, landing_request(lane_config, landing), landing, event_store=store,
+    )
 
     assert outcome.reason.startswith(POST_MERGE_EQUIVALENCE_FAILED_REASON_PREFIX), outcome
     assert unmeasured_rows(store) == []
@@ -442,59 +349,25 @@ async def test_nothing_to_compare_is_an_answer(
     repo: Path, tmp_path: Path, git_ops: GitOps, lane_config: OrchestratorConfig,
     store: EventStore, branch_files: dict[str, str], main_files: dict[str, str],
 ) -> None:
-    landing = _landing(repo, tmp_path, branch_files=branch_files, main_files=main_files)
+    landing = land_task(repo, tmp_path, branch_files=branch_files, main_files=main_files)
 
-    outcome = await _finalize(git_ops, _request(lane_config, landing.worktree), store, landing)
+    outcome = await finalize_landing(
+        git_ops, landing_request(lane_config, landing), landing, event_store=store,
+    )
 
     assert outcome.status == 'done', outcome
     assert unmeasured_rows(store) == []
-
-
-def _landed_relocation(repo: Path, tmp_path: Path, *, branch_text: str, drop: bool) -> Landing:
-    """The branch moves ``a.py`` to ``b.py`` as *branch_text* while main edits ``a.py``.
-
-    With *drop* the merge's resolution deletes ``b.py``.
-    """
-    fork = _commit(repo, {'a.py': BASE_MODULE}, 'add a.py')
-    worktree = tmp_path / 'wt'
-    _git(repo, 'worktree', 'add', '-q', '-b', TASK_BRANCH, str(worktree), 'main')
-    _git(worktree, 'mv', 'a.py', 'b.py')
-    branch_tip = _commit(worktree, {'b.py': branch_text}, f'impl({TASK_ID}): move a.py')
-    main_tip = _commit(repo, {'a.py': MAIN_MODULE}, 'main edits a.py')
-    _git(repo, 'merge', '-q', '--no-ff', '--no-commit', TASK_BRANCH)
-    if drop:
-        _git(repo, 'rm', '-q', '-f', 'b.py')
-    landed = _commit(repo, {}, f'Merge {TASK_BRANCH} into main')
-    return Landing(worktree, fork, main_tip, branch_tip, landed)
-
-
-async def test_a_relocation_that_cannot_be_traced_stays_compared_and_blocks(
-    repo: Path, tmp_path: Path, git_ops: GitOps, lane_config: OrchestratorConfig,
-    store: EventStore, monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    landing = _landed_relocation(repo, tmp_path, branch_text=BRANCH_MODULE, drop=False)
-    fail_git_argv(
-        monkeypatch, tmp_path / 'bin', f'diff {landing.fork}:a.py {landing.branch_tip}:b.py',
-    )
-
-    outcome = await _finalize(git_ops, _request(lane_config, landing.worktree), store, landing)
-
-    assert outcome.reason.startswith(POST_MERGE_EQUIVALENCE_FAILED_REASON_PREFIX), outcome
-    assert 'b.py' in outcome.reason
-    [row] = unmeasured_rows(store)
-    assert _measured_facts(row) == (
-        'post_merge_equivalence', 'equivalence.delta_survival', 128, 'flag',
-    )
-    assert _closing_row(store)['gates_unmeasured'] == ['post_merge_equivalence']
 
 
 async def test_a_relocated_path_the_merge_deleted_is_a_measured_absence(
     repo: Path, tmp_path: Path, git_ops: GitOps, lane_config: OrchestratorConfig,
     store: EventStore,
 ) -> None:
-    landing = _landed_relocation(repo, tmp_path, branch_text=BASE_MODULE, drop=True)
+    landing = land_relocation(repo, tmp_path, branch_module=BASE_MODULE, drop=True)
 
-    outcome = await _finalize(git_ops, _request(lane_config, landing.worktree), store, landing)
+    outcome = await finalize_landing(
+        git_ops, landing_request(lane_config, landing), landing, event_store=store,
+    )
 
     assert outcome.reason.startswith(POST_MERGE_EQUIVALENCE_FAILED_REASON_PREFIX), outcome
     assert 'b.py' in outcome.reason
@@ -521,11 +394,11 @@ async def test_a_landing_that_cannot_be_checked_out_for_type_checks_lands(
     repo: Path, tmp_path: Path, git_ops: GitOps, lane_config: OrchestratorConfig,
     store: EventStore, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    landing = _landing(repo, tmp_path)
-    req = _request(lane_config, landing.worktree, module_configs=[_type_checked('pkg', 'false')])
+    landing = land_task(repo, tmp_path)
+    req = landing_request(lane_config, landing, module_configs=[_type_checked('pkg', 'false')])
     fail_git_argv(monkeypatch, tmp_path / 'bin', '*worktree add *')
 
-    outcome = await _finalize(git_ops, req, store, landing)
+    outcome = await finalize_landing(git_ops, req, landing, event_store=store)
 
     assert outcome.status == 'done', outcome
     [row] = unmeasured_rows(store)
@@ -539,12 +412,12 @@ async def test_a_type_check_that_outruns_its_budget_lands_and_names_the_module(
     repo: Path, tmp_path: Path, git_ops: GitOps, module_budget_config: OrchestratorConfig,
     store: EventStore,
 ) -> None:
-    landing = _landing(repo, tmp_path)
-    req = _request(
-        module_budget_config, landing.worktree, module_configs=[_hanging_type_check('slowpkg')],
+    landing = land_task(repo, tmp_path)
+    req = landing_request(
+        module_budget_config, landing, module_configs=[_hanging_type_check('slowpkg')],
     )
 
-    outcome = await _finalize(git_ops, req, store, landing)
+    outcome = await finalize_landing(git_ops, req, landing, event_store=store)
 
     assert outcome.status == 'done', outcome
     [row] = unmeasured_rows(store)
@@ -557,10 +430,10 @@ async def test_a_failing_type_check_blocks_and_records_no_failed_probe(
     repo: Path, tmp_path: Path, git_ops: GitOps, lane_config: OrchestratorConfig,
     store: EventStore,
 ) -> None:
-    landing = _landing(repo, tmp_path)
-    req = _request(lane_config, landing.worktree, module_configs=[_type_checked('pkg', 'false')])
+    landing = land_task(repo, tmp_path)
+    req = landing_request(lane_config, landing, module_configs=[_type_checked('pkg', 'false')])
 
-    outcome = await _finalize(git_ops, req, store, landing)
+    outcome = await finalize_landing(git_ops, req, landing, event_store=store)
 
     assert outcome.reason.startswith(POST_MERGE_PYRIGHT_BROKEN_REASON_PREFIX), outcome
     assert unmeasured_rows(store) == []
@@ -574,14 +447,14 @@ async def test_a_timeout_beside_a_real_failure_decides_nothing_but_is_named(
     repo: Path, tmp_path: Path, git_ops: GitOps, module_budget_config: OrchestratorConfig,
     store: EventStore, caplog: pytest.LogCaptureFixture,
 ) -> None:
-    landing = _landing(repo, tmp_path)
-    req = _request(
-        module_budget_config, landing.worktree,
+    landing = land_task(repo, tmp_path)
+    req = landing_request(
+        module_budget_config, landing,
         module_configs=[_type_checked('badpkg', 'false'), _hanging_type_check('slowpkg')],
     )
 
     with caplog.at_level(logging.WARNING, logger='orchestrator.merge_lane'):
-        outcome = await _finalize(git_ops, req, store, landing)
+        outcome = await finalize_landing(git_ops, req, landing, event_store=store)
 
     assert outcome.reason.startswith(POST_MERGE_PYRIGHT_BROKEN_REASON_PREFIX), outcome
     assert unmeasured_rows(store) == []
@@ -601,7 +474,7 @@ class _HistoryCutOffAtTheMerge(GitOps):
     async def merge_to_main(self, *args: Any, **options: Any) -> MergeResult:
         merged = await super().merge_to_main(*args, **options)
         assert merged.merge_commit is not None, merged
-        parents = _git(self.project_root, 'show', '-s', '--format=%P', merged.merge_commit).split()
+        parents = git(self.project_root, 'show', '-s', '--format=%P', merged.merge_commit).split()
         self._shallow_file().write_text(''.join(f'{parent}\n' for parent in parents))
         return merged
 
@@ -658,9 +531,9 @@ async def test_a_merge_a_later_landing_carried_onto_main_names_the_drop_guard(
     async def passes_as_a_successor_lands(
         worktree: Path, *_args: Any, **_options: Any,
     ) -> VerifyResult:
-        verified.append(_git(worktree, 'rev-parse', 'HEAD'))
-        _git(repo, 'merge', '-q', '--ff-only', verified[0])
-        _commit(repo, {'successor.txt': 'later landing\n'}, 'a later landing')
+        verified.append(git(worktree, 'rev-parse', 'HEAD'))
+        git(repo, 'merge', '-q', '--ff-only', verified[0])
+        commit(repo, {'successor.txt': 'later landing\n'}, 'a later landing')
         return VerifyResult(
             passed=True, test_output='ok', lint_output='', type_output='', summary='ok',
         )
@@ -674,7 +547,7 @@ async def test_a_merge_a_later_landing_carried_onto_main_names_the_drop_guard(
 
     assert outcome.status == 'done', outcome
     assert [outcome.merge_sha] == verified
-    assert _git(repo, 'rev-parse', 'main') != outcome.merge_sha
+    assert git(repo, 'rev-parse', 'main') != outcome.merge_sha
     closing = _closing_row(store)
     assert closing['outcome'] == OutcomeKind.done
     assert closing['gates_unmeasured'] == ['drop_guard']
@@ -724,7 +597,7 @@ async def test_a_docs_lane_landing_names_the_drop_guard(
     )
     git_ops = GitOps(git_config, repo)
     worktree = (await git_ops.create_worktree(TASK_ID)).path
-    _commit(worktree, {'docs/a.md': 'reworded\n'}, 'reword a.md')
+    commit(worktree, {'docs/a.md': 'reworded\n'}, 'reword a.md')
     req = make_merge_request(TASK_ID, TASK_BRANCH, worktree, config)
     queue: asyncio.Queue[Any] = asyncio.Queue()
     lane = make_lane(git_ops, queue, event_store=store)
