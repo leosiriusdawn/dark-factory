@@ -1,4 +1,4 @@
-"""``server/background_loops.py`` runs the service's Mem0 retry pass on its own policy, and marks supersedes whenever a re-issue lands.
+"""``server/background_loops.py`` runs the service's Mem0 retry pass on its own policy, and marks the records a write supersedes or disputes whenever a re-issue lands.
 
 As in ``tests/test_audit_trail_archive_wiring.py``, the wiring is proved by
 driving what it built against a recording stub, not by a call-args assertion
@@ -15,7 +15,11 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-from fused_memory.memory_metadata import SUPERSEDED_BY_METADATA_KEY
+from fused_memory.memory_metadata import (
+    DISPUTED_BY_METADATA_KEY,
+    DISPUTES_METADATA_KEY,
+    SUPERSEDED_BY_METADATA_KEY,
+)
 from fused_memory.server.background_loops import (
     recover_mem0_intents_at_startup,
     start_mem0_retry_loop,
@@ -29,7 +33,7 @@ _OLD = 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee'
 
 
 class _RecordingService:
-    """A structural stand-in for the members the retry loop, startup recovery and their supersession landing hook read."""
+    """A structural stand-in for the members the retry loop, startup recovery and their landing hook read."""
 
     def __init__(
         self, *, backlog_alarm_age_seconds: float = 3600, pass_error: Exception | None = None
@@ -49,6 +53,7 @@ class _RecordingService:
         self.backlog_checked = asyncio.Event()
         self._pass_error = pass_error
         self.update_memory = AsyncMock(return_value={'status': 'updated', 'store': 'mem0'})
+        self.get_memory_by_id = AsyncMock(return_value={'id': _OLD, 'content': '', 'metadata': {}})
 
     async def retry_due_mem0_intents(self, **kwargs: Any) -> None:
         self.pass_kwargs.append(kwargs)
@@ -101,18 +106,28 @@ async def _first_pass(service: _RecordingService) -> dict[str, Any]:
     return service.pass_kwargs[0]
 
 
-async def _assert_the_hook_marks_supersedes(service: _RecordingService, on_landed: Any) -> None:
+async def _patches_when_landed(
+    service: _RecordingService, on_landed: Any, metadata: dict[str, Any],
+) -> list[tuple[str, dict[str, Any]]]:
     await on_landed(
-        _intent({'supersedes': [_OLD]}),
-        Mem0AddOutcome(memory_ids=('new-id',), empty_result_error=None),
+        _intent(metadata), Mem0AddOutcome(memory_ids=('new-id',), empty_result_error=None),
     )
+    return [
+        (call.kwargs['memory_id'], call.kwargs['metadata_patch'])
+        for call in service.update_memory.await_args_list
+    ]
 
-    service.update_memory.assert_awaited_once()
-    await_args = service.update_memory.await_args
-    assert await_args is not None
-    kwargs = await_args.kwargs
-    assert kwargs['memory_id'] == _OLD
-    assert kwargs['metadata_patch'] == {SUPERSEDED_BY_METADATA_KEY: 'new-id'}
+
+#: What a landed write's journaled metadata names, and the patches its landing makes.
+_MARKS_ON_LANDING = pytest.mark.parametrize(
+    ('metadata', 'patches'),
+    [
+        ({'supersedes': [_OLD]}, [(_OLD, {SUPERSEDED_BY_METADATA_KEY: 'new-id'})]),
+        ({DISPUTES_METADATA_KEY: _OLD}, [(_OLD, {DISPUTED_BY_METADATA_KEY: ['new-id']})]),
+        ({'topic': 't'}, []),
+    ],
+    ids=['supersedes', 'disputes', 'neither'],
+)
 
 
 class TestTheRetryLoopWiring:
@@ -125,12 +140,13 @@ class TestTheRetryLoopWiring:
         assert service.pass_kwargs
 
     @pytest.mark.asyncio
-    async def test_the_pass_marks_a_landed_writes_supersedes(self):
+    @_MARKS_ON_LANDING
+    async def test_the_pass_marks_the_records_a_landed_write_names(self, metadata, patches):
         service = _RecordingService()
 
         on_landed = (await _first_pass(service))['on_landed']
 
-        await _assert_the_hook_marks_supersedes(service, on_landed)
+        assert await _patches_when_landed(service, on_landed, metadata) == patches
 
 
 class TestTheBacklogCheckWiring:
@@ -156,10 +172,14 @@ class TestTheBacklogCheckWiring:
 
 class TestTheStartupRecoveryWiring:
     @pytest.mark.asyncio
-    async def test_a_recovered_writes_supersedes_are_marked_when_it_lands(self):
+    @_MARKS_ON_LANDING
+    async def test_the_records_a_recovered_write_names_are_marked_when_it_lands(
+        self, metadata, patches,
+    ):
         service = _RecordingService()
 
         await recover_mem0_intents_at_startup(service)
 
         (recover_kwargs,) = service.recover_kwargs
-        await _assert_the_hook_marks_supersedes(service, recover_kwargs['on_landed'])
+        landed = await _patches_when_landed(service, recover_kwargs['on_landed'], metadata)
+        assert landed == patches
