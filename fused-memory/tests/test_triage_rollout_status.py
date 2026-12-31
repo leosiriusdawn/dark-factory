@@ -19,8 +19,11 @@ from _triage_audit_fixtures import TrialBuilder
 from fused_memory.config.triage_audit import TriageAuditConfig
 from fused_memory.config.triage_rollout import TriageRolloutConfig
 from fused_memory.maintenance.triage_audit_ledger import AuditLedger, RunOutcome, ledger_path
+from fused_memory.maintenance.triage_reader_proof import READER_PROOF_RECENCY
+from fused_memory.maintenance.triage_readers import ReaderId
 from fused_memory.maintenance.triage_rollout_status import (
     STATUS_VERSION,
+    STORE_AUDIT,
     STORE_CONTROL,
     STORE_EVIDENCE,
     UNVERSIONED_WITNESSES,
@@ -291,6 +294,59 @@ class TestAuditScheduling:
         rig.ledger.begin_run('run-2', at=old)
         rig.ledger.finish_run('run-2', RunOutcome.FAILED, {}, at=old)
         assert WatchFinding.AUDIT_STALE in _findings(await rig.status(old + timedelta(minutes=1)))
+
+
+def _unproven(status) -> list[str | None]:
+    return [f.subject for f in watch_findings(status) if f.finding is WatchFinding.READERS_UNPROVEN]
+
+
+class TestBaselineReaderProofs:
+    """A baseline's audit lane can run on time and still prove nothing; the readers' own finding says so."""
+
+    @pytest.mark.asyncio
+    async def test_a_lane_that_runs_and_proves_nothing_alerts_once_two_runs_were_due(self, rig: Rig):
+        await rig.arm()
+        rig.finished_run('run-1', T0 + timedelta(minutes=5))
+        rig.finished_run('run-2', T0 + INTERVAL + timedelta(minutes=5), RunOutcome.REFUSED)
+        assert _unproven(await rig.status(T0 + 2 * INTERVAL)) == []
+
+        status = await rig.status(T0 + 2 * INTERVAL + timedelta(minutes=1))
+
+        assert _unproven(status) == [reader.value for reader in ReaderId]
+        assert {f.severity for f in watch_findings(status) if f.finding is WatchFinding.READERS_UNPROVEN} == {
+            Severity.ALERT,
+        }
+        assert WatchFinding.AUDIT_STALE not in _findings(status)
+
+    @pytest.mark.asyncio
+    async def test_each_reader_stands_on_its_own_proof_until_it_lapses(self, rig: Rig):
+        state = await rig.arm()
+        proven = T0 + timedelta(days=3)
+        rig.ledger.record_reader_proof(state.epoch_id, ReaderId.OPUS, at=proven)
+        assert _unproven(await rig.status(proven)) == [ReaderId.ASTRA.value]
+
+        rig.ledger.record_reader_proof(state.epoch_id, ReaderId.ASTRA, at=proven + timedelta(hours=1))
+
+        assert _unproven(await rig.status(proven + READER_PROOF_RECENCY)) == []
+        assert _unproven(await rig.status(proven + READER_PROOF_RECENCY + timedelta(minutes=1))) == [
+            ReaderId.OPUS.value,
+        ]
+
+    @pytest.mark.asyncio
+    async def test_a_phase_whose_separations_are_audited_needs_no_proof(self, rig: Rig):
+        await rig.arm(to=Phase.SHADOW)
+
+        assert _unproven(await rig.status(T0 + timedelta(days=3))) == []
+
+    @pytest.mark.asyncio
+    async def test_an_unreadable_audit_ledger_says_nothing_of_the_readers(self, rig: Rig):
+        await rig.arm()
+        rig.ledger.close()
+
+        status = await rig.status(T0 + timedelta(days=3))
+
+        assert STORE_AUDIT in status.unavailable
+        assert _unproven(status) == []
 
 
 class TestCommissioning:

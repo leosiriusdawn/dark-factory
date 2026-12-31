@@ -80,6 +80,7 @@ from fused_memory.maintenance.triage_health import (
     operational_health,
     overdue_repairs,
 )
+from fused_memory.maintenance.triage_reader_proof import recently_proven
 from fused_memory.maintenance.triage_readers import ReaderId
 from fused_memory.maintenance.triage_rollout_status import (
     PRODUCER_RUNNING,
@@ -112,7 +113,6 @@ logger = logging.getLogger(__name__)
 
 __all__ = [
     'CANARY_BUCKETS',
-    'READER_PROOF_RECENCY',
     'TRIAL_RECENCY',
     'Applied',
     'AppliedAction',
@@ -129,9 +129,6 @@ __all__ = [
 CANARY_BUCKETS: Final = ROUTING_BUCKETS // 10
 #: A trial settled this recently proves the producer live, and its verdict the candidate model.
 TRIAL_RECENCY: Final = timedelta(hours=24)
-#: A baseline's reader proof this recent still proves the reader live. The gate reads it once, on day
-#: seven, and an unproven reader ends the epoch, so it spans several scheduled audit runs.
-READER_PROOF_RECENCY: Final = timedelta(hours=24)
 
 #: The states of a triaged write that no one stored record settled.
 _UNLANDED: Final = frozenset({TrialState.FAILED, TrialState.AMBIGUOUS})
@@ -226,8 +223,7 @@ def _prior_ops(records: Iterable[Mapping[str, Any]]) -> dict[str, CohortOp]:
 def _answered(ledger: AuditLedger, epoch: EpochState, now: datetime) -> frozenset[ReaderId]:
     """The readers *epoch*'s audit has had answers from; in BASELINE, those with a proof still recent at *now*."""
     if epoch.phase is Phase.BASELINE:
-        proofs = ledger.reader_proofs(epoch.epoch_id)
-        return frozenset(reader for reader, at in proofs.items() if now - at <= READER_PROOF_RECENCY)
+        return recently_proven(ledger.reader_proofs(epoch.epoch_id), now)
     return frozenset(reading.key.reader for reading in ledger.readings(epoch.epoch_id))
 
 
@@ -275,7 +271,8 @@ def _liveness(
       The beat's own counters restart with the process, so they prove nothing.
     * JOURNAL: a journal audit applied in this epoch (its watermark moved).
     * READERS: every reader routed, not latched, and answering in this epoch's audit; in BASELINE, which
-      audits no separation, each reader's proof on the synthetic pair within :data:`READER_PROOF_RECENCY`.
+      audits no separation, each reader's proof on the synthetic pair, still counted by
+      ``maintenance/triage_reader_proof.py::recently_proven``.
     * SWEEP: ``link_heal.db`` readable, no project's sweep overdue, and an exact examination of a trial link.
     * MODEL: a verdict on a trial settled within :data:`TRIAL_RECENCY`.
     """

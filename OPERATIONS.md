@@ -12252,20 +12252,25 @@ by a decommissioned unit holds promotion until the file is removed.
 A run is due in every live phase: as soon as an epoch is armed, then
 `audit_interval_seconds` (6 h) after the last finished run. `audit_stale` alerts
 when none has finished for twice that, or the last one failed. In SHADOW and
-later a run audits the separations. A BASELINE has none, so its run proves the
-two blind readers live instead. It asks each reader three questions about one
-fixed synthetic pair (6 calls, charged to the daily cap), and records a proof
-for each reader that answers all three. No synthetic answer enters a cohort or a
-count.
+later a run audits the separations. A baseline's separations are not audited,
+and a quiet one may have none, so its run proves the two blind readers live
+instead. It asks each reader three questions about one fixed synthetic pair
+(6 calls, charged to the daily cap), and records a proof for each reader that
+answers all three. No synthetic answer enters a cohort or a count. A baseline's
+run does not open Graphiti or Mem0, so an outage there does not cost it a proof.
 
 The day-7 evaluation needs both proofs under 24 h old
-(`server/triage_evaluation.py::READER_PROOF_RECENCY`), both readers configured
-and neither route latched. Otherwise it stops the epoch on
-`missing_instrumentation` (readers), so check before then. One failed run does
-not matter: the earlier proof stands until it is 24 h old. An
-`audit_interval_seconds` above 24 h would let a proof expire between runs. With
-`triage_audit.enabled` false a run finishes and proves nothing, and
-`audit_stale` stays quiet.
+(`maintenance/triage_reader_proof.py::READER_PROOF_RECENCY`), both readers
+configured and neither route latched. Otherwise it stops the epoch on
+`missing_instrumentation` (readers). One failed run does not matter: the earlier
+proof stands until it is 24 h old. An `audit_interval_seconds` above 24 h would
+let a proof expire between runs.
+
+`readers_unproven` alerts before that, once per reader: from twice
+`audit_interval_seconds` into a baseline, any reader without a proof under 24 h
+old. It covers a run that finishes on time and proves nothing (refused, a
+faulting reader, or `triage_audit.enabled` false), where `audit_stale` stays
+quiet.
 
 To see how the readers stand, with `CONFIG_PATH` set as under "Normal controls":
 
@@ -12303,7 +12308,7 @@ reconciliation; every other gap counted per write does. `findings` is
 
 | Alert | Notice |
 |---|---|
-| `store_unavailable`, `worker_stale`, `producer_absent`, `expired_holds`, `audit_stale`, `commissioning_overdue`, `release_mismatch`, `policy_mismatch`, `faulted` | `inert`, `zero_writes`, `queue_pressure`, `awaiting_deployment`, `stopped`, `renderer_blocked` |
+| `store_unavailable`, `worker_stale`, `producer_absent`, `expired_holds`, `audit_stale`, `readers_unproven`, `commissioning_overdue`, `release_mismatch`, `policy_mismatch`, `faulted` | `inert`, `zero_writes`, `queue_pressure`, `awaiting_deployment`, `stopped`, `renderer_blocked` |
 
 The PRODUCER beat is stamped when it is written, not when its tick began.
 While a tick runs long (a scoring page can take minutes), the worker's
