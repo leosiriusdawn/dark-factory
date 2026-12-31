@@ -947,13 +947,14 @@ async def run_adjudicator_plan(
     asks them all); the rest are unexamined, counted ``adjudication_capped``, and
     leave the run partial. The report's ``undecided`` names the links the run could
     not read and the projects with a link it left unjudged. Every read and every
-    question is made before the run row exists. The run rests on the adjudications it makes and on those it
-    reuses. A failed verdict is counted, never ledgered. Only heals in
-    *enabled_actions* are staged (``None`` stages every one). A share over its
-    ceiling is recorded as ``would_escape``, never filed; so is a failure storm, unless *filer* is given, which files it and
-    discloses it as ``escaped``. A run given a *filer* is about to be applied, so
-    for a source in :data:`CALIBRATION_GATED_SOURCES` it first withholds the
-    pending heals whose adjudicator has no passing calibration (see
+    question is made before the run row exists. The run rests on the adjudications
+    it makes and on those it reuses. A failed verdict is counted, never ledgered.
+    Only heals in *enabled_actions* are staged (``None`` stages every one). A share
+    over its ceiling is recorded as ``would_escape``, never filed; so is a failure
+    storm, unless *filer* is given, which files it and discloses it as ``escaped``. A
+    run given a *filer* is about to be applied, so for a source in
+    :data:`CALIBRATION_GATED_SOURCES` it first withholds the pending heals whose
+    adjudicator has no passing calibration (see
     :func:`_publish_plan`). The run row names the invocations-ledger run its
     adjudicator's calls were written under.
 
