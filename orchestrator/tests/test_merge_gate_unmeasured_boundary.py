@@ -12,6 +12,7 @@ import asyncio
 import logging
 import subprocess
 from collections.abc import Mapping, Sequence
+from dataclasses import replace
 from pathlib import Path
 from types import MappingProxyType
 from typing import Any, NamedTuple
@@ -506,12 +507,14 @@ def _type_checked(prefix: str, command: str) -> ModuleConfig:
     )
 
 
-def _with_verify_budget(config: OrchestratorConfig, secs: float) -> OrchestratorConfig:
-    return config.model_copy(update={
-        'verify_command_timeout_secs': secs,
-        'verify_cold_command_timeout_secs': secs,
-        'merge_verify_cold_command_timeout_secs': secs,
-    })
+def _hanging_type_check(prefix: str) -> ModuleConfig:
+    return replace(_type_checked(prefix, 'sleep 60'), verify_cold_command_timeout_secs=1.0)
+
+
+@pytest.fixture
+def module_budget_config(lane_config: OrchestratorConfig) -> OrchestratorConfig:
+    """A config that gives each module's type-check its own budget, not one for the whole merge."""
+    return lane_config.model_copy(update={'merge_verify_cold_command_timeout_secs': None})
 
 
 async def test_a_landing_that_cannot_be_checked_out_for_type_checks_lands(
@@ -531,14 +534,14 @@ async def test_a_landing_that_cannot_be_checked_out_for_type_checks_lands(
     assert _closing_row(store)['gates_unmeasured'] == ['post_merge_pyright']
 
 
+@pytest.mark.timing(reason='the type-check budget expiring is the behaviour under test')
 async def test_a_type_check_that_outruns_its_budget_lands_and_names_the_module(
-    repo: Path, tmp_path: Path, git_ops: GitOps, lane_config: OrchestratorConfig,
+    repo: Path, tmp_path: Path, git_ops: GitOps, module_budget_config: OrchestratorConfig,
     store: EventStore,
 ) -> None:
     landing = _landing(repo, tmp_path)
     req = _request(
-        _with_verify_budget(lane_config, 1.0), landing.worktree,
-        module_configs=[_type_checked('slowpkg', 'sleep 60')],
+        module_budget_config, landing.worktree, module_configs=[_hanging_type_check('slowpkg')],
     )
 
     outcome = await _finalize(git_ops, req, store, landing)
@@ -566,14 +569,15 @@ async def test_a_failing_type_check_blocks_and_records_no_failed_probe(
     assert 'gates_unmeasured' not in closing
 
 
+@pytest.mark.timing(reason='the type-check budget expiring is the behaviour under test')
 async def test_a_timeout_beside_a_real_failure_decides_nothing_but_is_named(
-    repo: Path, tmp_path: Path, git_ops: GitOps, lane_config: OrchestratorConfig,
+    repo: Path, tmp_path: Path, git_ops: GitOps, module_budget_config: OrchestratorConfig,
     store: EventStore, caplog: pytest.LogCaptureFixture,
 ) -> None:
     landing = _landing(repo, tmp_path)
     req = _request(
-        _with_verify_budget(lane_config, 5.0), landing.worktree,
-        module_configs=[_type_checked('badpkg', 'false'), _type_checked('slowpkg', 'sleep 60')],
+        module_budget_config, landing.worktree,
+        module_configs=[_type_checked('badpkg', 'false'), _hanging_type_check('slowpkg')],
     )
 
     with caplog.at_level(logging.WARNING, logger='orchestrator.merge_lane'):
