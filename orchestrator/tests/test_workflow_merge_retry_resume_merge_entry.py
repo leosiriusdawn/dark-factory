@@ -63,7 +63,6 @@ async def test_clean_merge_resume_reaches_the_queue_without_a_scope_escalation(
     wf.config.unblock_auto.enabled = False
     wf.config.max_merge_retries = 1
     wf.config.max_pre_merge_retries = 1
-    wf.config.merge_train_former_enabled = False
     wf.config.timeouts.steward = 0.1
     wf.config.steward_completion_timeout = 0.1
 

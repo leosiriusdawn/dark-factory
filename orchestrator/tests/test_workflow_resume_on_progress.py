@@ -72,8 +72,6 @@ def _make_workflow(
     config.lock_depth = 2
     config.steward_completion_timeout = 300.0
     config.project_root = tmp_path / 'proj'
-    config.merge_train_former_enabled = False
-    config.merge_train_max_members = 3
     config.max_execute_iterations = max_execute_iterations
     config.max_consecutive_zero_output_timeouts = max_consecutive_zero_output_timeouts
     config.max_progress_resume_iterations = max_progress_resume_iterations

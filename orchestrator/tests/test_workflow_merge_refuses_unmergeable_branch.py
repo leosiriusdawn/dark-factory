@@ -82,7 +82,6 @@ class _Scene:
         wf.config.unblock_auto.enabled = False
         wf.config.max_merge_retries = 2
         wf.config.max_pre_merge_retries = 1
-        wf.config.merge_train_former_enabled = False
         wf.scheduler.get_task = AsyncMock(return_value={'id': TASK_ID, 'metadata': {}})
         wf._ensure_steward_started = AsyncMock()
         wf._await_steward_completion = AsyncMock()

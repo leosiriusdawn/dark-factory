@@ -1569,8 +1569,6 @@ def _make_workflow(
     config.lock_depth = 2
     config.steward_completion_timeout = 300.0
     config.project_root = tmp_path / 'proj'
-    config.merge_train_former_enabled = False
-    config.merge_train_max_members = 3
     # _spawn_dry_run_unblock runs unconditionally from the top of
     # _mark_blocked — keep it inert so rows 8-9 exercise only the
     # steward-outcome dispatch, not the dry-run-unblock hook.

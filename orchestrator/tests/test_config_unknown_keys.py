@@ -287,25 +287,30 @@ def test_a_stale_retired_role_knob_never_fails_a_reload(tmp_path, monkeypatch, r
     assert report['error'] is None
 
 
-class TestRetiredCoalesceKey:
-    """A project yaml may still set merge_train_coalesce_enabled: it loads, and the
-    census reports the key, which files the born-at-L2 to delete the stale line."""
+class TestRetiredTrainFormationKeys:
+    """A project yaml may still set the keys of automatic train formation: it
+    loads, and the census reports each key, which files the born-at-L2 to delete
+    the stale lines."""
 
-    _STALE = {'merge_train_coalesce_enabled': False}
+    _STALE = {
+        'merge_train_coalesce_enabled': False,
+        'merge_train_former_enabled': True,
+        'merge_train_max_members': 3,
+    }
 
-    def test_a_project_yaml_still_setting_it_loads(self, tmp_path, monkeypatch):
+    def test_a_project_yaml_still_setting_them_loads(self, tmp_path, monkeypatch):
         p = _write_stale_yaml(tmp_path, {**self._STALE, 'max_concurrent_tasks': 7})
         monkeypatch.setenv('ORCH_CONFIG_PATH', str(p))
 
         config = load_config(p)
 
         assert config.max_concurrent_tasks == 7
-        assert not hasattr(config, 'merge_train_coalesce_enabled')
+        assert [key for key in self._STALE if hasattr(config, key)] == []
 
-    def test_a_project_yaml_still_setting_it_reports_it_as_unknown(self, tmp_path):
+    def test_a_project_yaml_still_setting_them_reports_each_as_unknown(self, tmp_path):
         p = _write_stale_yaml(tmp_path, self._STALE)
 
-        assert [uk.path for uk in census_config_keys(p).unknown] == list(self._STALE)
+        assert {uk.path for uk in census_config_keys(p).unknown} == set(self._STALE)
 
 
 def _role_env_override_warnings(caplog, role_name: str) -> list[str]:
