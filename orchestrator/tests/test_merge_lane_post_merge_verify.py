@@ -38,7 +38,7 @@ from _orch_helpers import git_env_with_ceiling
 from _outsized_specs import MAX_ARG_STRLEN
 from _verify_cache_fixtures import put_pytest_on_path
 from shared.branch_names import QueuedBranch
-from shared.merge_evidence import Evidence, NoEvidence, ScanBlocker, VerdictFacts
+from shared.merge_evidence import Check, CheckKind, Evidence, NoEvidence, ScanBlocker, VerdictFacts
 
 from orchestrator.config import GitConfig, OrchestratorConfig, load_config
 from orchestrator.event_store import EventType
@@ -510,6 +510,27 @@ class TestVerdictSink:
             'Post-merge verification failed: 2 failed [category: test_failure]',
         ), outcome.reason
         assert outcome.failure_category == 'test_failure'
+
+    @pytest.mark.parametrize(('command', 'blocker'), [
+        ('ONLY={member} bash suite/run_all.sh', None),
+        (None, ScanBlocker.NO_MEMBER_COMMAND),
+    ], ids=['member_command', 'no_member_command'])
+    async def test_a_red_member_is_scannable_when_the_project_can_run_one(
+        self, scene: _Scene, command: str | None, blocker: ScanBlocker | None,
+    ) -> None:
+        verdicts = _Verdicts()
+        scene.req.config.merge_evidence.scan_member_command = command
+        red = replace(
+            fails(category='test_failure', summary='1 failed').result,
+            test_leg_failed=True, run_all_failed_members=['test_a.sh'],
+        )
+
+        await scene.verify(FakeVerifier(VerifyScript(result=red)), verdict_sink=verdicts)
+
+        failing = verdicts.only()[0].failing
+        assert failing is not None
+        assert failing.checks == (Check(CheckKind.RUN_ALL_MEMBER, None, 'test_a.sh'),)
+        assert failing.blocker is blocker
 
     async def test_one_verdict_per_verify_retries_included(self, scene: _Scene) -> None:
         verdicts = _Verdicts()
