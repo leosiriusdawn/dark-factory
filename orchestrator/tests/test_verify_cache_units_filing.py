@@ -1,0 +1,375 @@
+"""One task per divergence, in the project its kind belongs to (units/filing.py;
+plans/verify-result-cache-prd-a8-recorded-runs.md A8.6 On every divergence, step 3, and Storms): passes
+over a real registry and a fake task server that keeps one store per project."""
+from __future__ import annotations
+
+import logging
+from collections.abc import Iterator
+from datetime import timedelta
+from pathlib import Path
+from typing import Any
+
+import pytest
+from _fake_task_server import FakeTaskServer
+from _verify_cache_test_units import NOW, OBSERVATIONS, PROGRAM, rust_unit
+from _verify_cache_units_sessions import INFRA, RUST, divergence
+from shared.project_layout import CheckoutRootError
+from shared.testing_sockets import refused_port
+
+from orchestrator.verify_cache.units import documents as docs
+from orchestrator.verify_cache.units import parts, pins
+from orchestrator.verify_cache.units.evidence import EvidenceFiles
+from orchestrator.verify_cache.units.filing import DivergenceFiling
+from orchestrator.verify_cache.units.store import TestUnitStore
+
+pytestmark = [pytest.mark.medium, pytest.mark.asyncio]
+
+K = docs.DivergenceKind
+_UNIT = rust_unit('beam::cantilever')
+_SIBLING = rust_unit('beam::plate')
+_ELSEWHERE = rust_unit('tests::adds', 'reify-core@debug')
+_SCRIPT = 'scripts/check.sh'
+_FAILED = docs.LaterRunOutcome.FAILED
+HOUR, DAY = timedelta(hours=1), timedelta(days=1)
+
+
+class _Dispatcher:
+    """Reify's dispatcher, as the filing sees it: its registry, its evidence, and an instant, *now*."""
+
+    def __init__(self, base: Path, url: str) -> None:
+        self.now = NOW
+        self.project_root = base / 'reify'
+        self.dark_factory: Path | None = base / 'dark-factory'
+        self.store = TestUnitStore(self.project_root / 'verify_cache.db', clock=lambda: self.now)
+        self.evidence = EvidenceFiles.of(self.project_root)
+        self.filing = self.filing_to(url)
+
+    def filing_to(self, url: str) -> DivergenceFiling:
+        return DivergenceFiling(
+            project_root=self.project_root, store=self.store, evidence=self.evidence, task_server_url=url,
+            dark_factory_root=self._dark_factory_root, clock=lambda: self.now,
+        )
+
+    def _dark_factory_root(self) -> Path:
+        if self.dark_factory is None:
+            raise CheckoutRootError('no checkout of project dark_factory')
+        return self.dark_factory
+
+    async def diverge(self, *divergences: docs.Divergence) -> None:
+        """What admission does with a report's *divergences*."""
+        await self.filing.keep_evidence(divergences)
+        await self.store.record_divergences(divergences)
+
+    async def verify(self, *divergences: docs.Divergence, run_id: str = 'verify-run-1') -> None:
+        """A verify whose report has *divergences*, and the pass it asks for."""
+        await self.diverge(*divergences)
+        await self.filing.run_pass(run_id)
+
+    async def tasks(self) -> dict[str, pins.TaskRef | None]:
+        """The task of each pin, by its subject."""
+        return {pin.subject: pin.task for pin in await self.store.pins()}
+
+
+@pytest.fixture
+def tasks() -> FakeTaskServer:
+    return FakeTaskServer()
+
+
+@pytest.fixture
+def dispatcher(tmp_path: Path, tasks: FakeTaskServer) -> Iterator[_Dispatcher]:
+    with tasks.serve() as server:
+        yield _Dispatcher(tmp_path, server.url)
+
+
+def _missed(unit: str = _UNIT) -> docs.Divergence:
+    return divergence(K.MISSED_INPUT, unit)
+
+
+def _ref(task: dict[str, Any], project: str = 'dark_factory') -> pins.TaskRef:
+    return pins.TaskRef(project, int(task['id']))
+
+
+class TestWhereATaskGoes:
+    @pytest.mark.parametrize(('kind', 'project'), [
+        (K.MISSED_INPUT, 'dark-factory'), (K.UNSTABLE_OBSERVATIONS, 'dark-factory'), (K.UNCLASSIFIED, 'dark-factory'),
+        (K.UNSTABLE_RESULT, 'reify'), (K.WRONG_BUILD, 'reify'), (K.SHARED_PATH, 'reify'),
+    ])
+    async def test_each_kind_files_one_task_into_the_project_its_row_names(
+        self, tmp_path: Path, dispatcher: _Dispatcher, tasks: FakeTaskServer, kind: docs.DivergenceKind, project: str,
+    ):
+        subject = PROGRAM if kind is K.WRONG_BUILD else _UNIT
+
+        await dispatcher.verify(divergence(kind, subject))
+
+        [task] = tasks.created_tasks()
+        assert tasks.created_tasks(str(tmp_path / project)) == (task,)
+        assert await dispatcher.tasks() == {subject: _ref(task, project.replace('-', '_'))}
+
+    async def test_dark_factorys_own_dispatcher_files_both_sides_into_its_one_store(
+        self, tmp_path: Path, tasks: FakeTaskServer,
+    ):
+        with tasks.serve() as server:
+            dispatcher = _Dispatcher(tmp_path, server.url)
+            dispatcher.project_root = tmp_path / 'dark-factory'
+            dispatcher.filing = dispatcher.filing_to(server.url)
+            await dispatcher.verify(_missed(), divergence(K.UNSTABLE_RESULT, _ELSEWHERE))
+
+        created = tasks.created_tasks(str(tmp_path / 'dark-factory'))
+        assert len(created) == len(tasks.created_tasks()) == 2
+        assert all('filed_from_project' not in task['metadata'] for task in created)
+
+
+class TestWhatATaskCarries:
+    async def test_the_kind_the_unit_both_traces_and_the_later_runs(
+        self, dispatcher: _Dispatcher, tasks: FakeTaskServer,
+    ):
+        ran = parts.ObservationSet((*OBSERVATIONS, parts.Observation(parts.ObservationKind.FILE, '/etc/hosts', 'sha256:aa')))
+        await dispatcher.verify(docs.Divergence(
+            K.MISSED_INPUT, _UNIT, RUST, parts.ObservationSet(OBSERVATIONS), ran, (_FAILED, _FAILED)))
+
+        [task] = tasks.created_tasks()
+        assert 'missed input' in task['title'] and PROGRAM in task['title']
+        for told in (_UNIT, 'failed, failed', '/etc/hosts', 'recording observed 2', 'run observed 3'):
+            assert told in task['description']
+        [kept] = dispatcher.evidence.directory.iterdir()
+        assert str(kept) in task['description']
+        assert task['metadata']['filed_from_project'] == 'reify'
+        assert task['metadata']['x_finding_run'] == 'verify-run-1'
+        assert 'files' not in task['metadata']
+
+    async def test_a_shared_paths_task_says_that_no_run_exists(self, dispatcher: _Dispatcher, tasks: FakeTaskServer):
+        await dispatcher.verify(docs.Divergence(
+            K.SHARED_PATH, _UNIT, RUST, parts.ObservationSet(OBSERVATIONS), None))
+
+        [task] = tasks.created_tasks()
+        assert 'no run' in task['description']
+
+    async def test_evidence_that_cannot_be_written_keeps_nothing_from_being_filed(
+        self, dispatcher: _Dispatcher, tasks: FakeTaskServer, caplog: pytest.LogCaptureFixture,
+    ):
+        dispatcher.evidence.directory.parent.mkdir(parents=True)
+        dispatcher.evidence.directory.write_text('a file where the directory goes')
+
+        with caplog.at_level(logging.WARNING):
+            await dispatcher.verify(_missed())
+
+        [task] = tasks.created_tasks()
+        assert 'is not kept' in task['description']
+        assert any('evidence' in message for message in caplog.messages)
+
+
+class TestOneTaskPerSite:
+    async def test_units_of_one_program_share_a_task_that_names_them(
+        self, dispatcher: _Dispatcher, tasks: FakeTaskServer,
+    ):
+        await dispatcher.verify(_missed(_UNIT), _missed(_SIBLING))
+
+        [task] = tasks.created_tasks()
+        assert await dispatcher.tasks() == {_UNIT: _ref(task), _SIBLING: _ref(task)}
+        assert _UNIT in task['description'] and _SIBLING in task['description']
+
+    async def test_a_later_unit_of_the_program_joins_its_open_task(
+        self, dispatcher: _Dispatcher, tasks: FakeTaskServer,
+    ):
+        await dispatcher.verify(_missed(_UNIT))
+        await dispatcher.verify(_missed(_SIBLING))
+
+        [task] = tasks.created_tasks()
+        assert (await dispatcher.tasks())[_SIBLING] == _ref(task)
+
+    async def test_another_program_another_kind_and_another_class_have_their_own(
+        self, dispatcher: _Dispatcher, tasks: FakeTaskServer,
+    ):
+        await dispatcher.verify(
+            _missed(_UNIT), _missed(_ELSEWHERE), divergence(K.UNSTABLE_OBSERVATIONS, _SIBLING),
+            divergence(K.MISSED_INPUT, _SCRIPT, INFRA),
+        )
+
+        assert len(tasks.created_tasks()) == 4
+        assert len(set((await dispatcher.tasks()).values())) == 4
+
+    async def test_the_same_divergence_again_while_the_task_is_open_files_nothing(
+        self, dispatcher: _Dispatcher, tasks: FakeTaskServer,
+    ):
+        await dispatcher.verify(_missed())
+        dispatcher.now += HOUR
+        await dispatcher.verify(_missed())
+
+        [task] = tasks.created_tasks()
+        assert await dispatcher.tasks() == {_UNIT: _ref(task)}
+
+    async def test_with_no_pins_the_server_is_not_called(self, dispatcher: _Dispatcher, tasks: FakeTaskServer):
+        await dispatcher.verify()
+
+        assert tasks.calls() == ()
+
+
+class TestAFilingThatFails:
+    async def test_a_server_that_cannot_be_reached_keeps_the_pin_and_the_next_pass_files_it_whole(
+        self, dispatcher: _Dispatcher, tasks: FakeTaskServer,
+    ):
+        reachable = dispatcher.filing
+        with refused_port() as port:
+            dispatcher.filing = dispatcher.filing_to(f'http://127.0.0.1:{port}')
+            await dispatcher.verify(docs.Divergence(
+                K.MISSED_INPUT, _UNIT, RUST, parts.ObservationSet(OBSERVATIONS), parts.ObservationSet(OBSERVATIONS),
+                (_FAILED, _FAILED)))
+        assert await dispatcher.tasks() == {_UNIT: None}
+
+        dispatcher.filing = reachable
+        await dispatcher.verify()
+
+        [task] = tasks.created_tasks()
+        assert await dispatcher.tasks() == {_UNIT: _ref(task)}
+        assert 'failed, failed' in task['description']
+
+    async def test_a_submission_without_a_ticket_is_made_again(self, dispatcher: _Dispatcher, tasks: FakeTaskServer):
+        tasks.refuse_next('submit_task')
+        await dispatcher.verify(_missed())
+        assert await dispatcher.tasks() == {_UNIT: None}
+
+        await dispatcher.verify()
+
+        [task] = tasks.created_tasks()
+        assert await dispatcher.tasks() == {_UNIT: _ref(task)}
+
+    async def test_a_ticket_not_decided_yet_is_followed_and_not_submitted_again(
+        self, dispatcher: _Dispatcher, tasks: FakeTaskServer,
+    ):
+        target = tasks.seed('pending', {})
+        await dispatcher.diverge(_missed())
+        [kept] = dispatcher.evidence.directory.iterdir()
+        tasks.script_next_ticket(
+            kept.stem, {'status': 'pending', 'reason': 'wait_timeout'}, {'status': 'combined', 'task_id': target})
+        await dispatcher.verify()
+        assert await dispatcher.tasks() == {_UNIT: None}
+
+        await dispatcher.verify()
+
+        assert await dispatcher.tasks() == {_UNIT: pins.TaskRef('dark_factory', int(target))}
+        assert len(tasks.calls('submit_task')) == 1
+
+    async def test_an_unknown_dark_factory_root_is_named_and_holds_back_its_side_alone(
+        self, dispatcher: _Dispatcher, tasks: FakeTaskServer, caplog: pytest.LogCaptureFixture,
+    ):
+        root, dispatcher.dark_factory = dispatcher.dark_factory, None
+        with caplog.at_level(logging.WARNING):
+            await dispatcher.verify(_missed(), divergence(K.UNSTABLE_RESULT, _ELSEWHERE))
+        [task] = tasks.created_tasks()
+        assert await dispatcher.tasks() == {_UNIT: None, _ELSEWHERE: _ref(task, 'reify')}
+        assert any('no checkout of project dark_factory' in message for message in caplog.messages)
+
+        dispatcher.dark_factory = root
+        await dispatcher.verify()
+
+        assert (await dispatcher.tasks())[_UNIT] is not None
+
+
+class TestAfterTheTaskClosed:
+    @pytest.mark.parametrize('closed', ['done', 'cancelled'])
+    async def test_a_divergence_after_the_closing_files_a_new_task(
+        self, dispatcher: _Dispatcher, tasks: FakeTaskServer, closed: str,
+    ):
+        await dispatcher.verify(_missed())
+        [first] = tasks.created_tasks()
+        tasks.set_status(first['id'], closed, NOW + HOUR)
+
+        dispatcher.now = NOW + 2 * HOUR
+        await dispatcher.verify(_missed())
+
+        [_, second] = tasks.created_tasks()
+        assert await dispatcher.tasks() == {_UNIT: _ref(second)}
+        assert second['metadata']['x_supersedes_task'] == first['id']
+
+    async def test_it_is_filed_though_the_closed_task_was_written_again_before_the_retry(
+        self, dispatcher: _Dispatcher, tasks: FakeTaskServer,
+    ):
+        """updatedAt is the only closing time there is, and any later write moves it."""
+        await dispatcher.verify(_missed())
+        [first] = tasks.created_tasks()
+        tasks.set_status(first['id'], 'done', NOW + HOUR)
+        dispatcher.now = NOW + 2 * HOUR
+        tasks.refuse_next('submit_task')
+        await dispatcher.verify(_missed())
+        tasks.set_status(first['id'], 'done', NOW + 3 * HOUR)
+
+        dispatcher.now = NOW + 4 * HOUR
+        await dispatcher.verify()
+
+        [_, second] = tasks.created_tasks()
+        assert await dispatcher.tasks() == {_UNIT: _ref(second)}
+
+    async def test_one_from_before_the_closing_belongs_to_the_closed_task(
+        self, dispatcher: _Dispatcher, tasks: FakeTaskServer,
+    ):
+        await dispatcher.verify(_missed())
+        [task] = tasks.created_tasks()
+        tasks.set_status(task['id'], 'done', NOW + HOUR)
+
+        dispatcher.now = NOW + 2 * HOUR
+        await dispatcher.verify()
+
+        assert await dispatcher.tasks() == {_UNIT: _ref(task)}
+        assert len(tasks.created_tasks()) == 1
+
+    @pytest.mark.parametrize('closed', ['done', 'cancelled'])
+    async def test_a_day_of_holding_later_the_pin_lifts_and_its_evidence_goes(
+        self, dispatcher: _Dispatcher, tasks: FakeTaskServer, closed: str,
+    ):
+        await dispatcher.verify(_missed(_UNIT), _missed(_ELSEWHERE))
+        for task in tasks.created_tasks():
+            tasks.set_status(task['id'], closed, NOW + HOUR)
+        for dispatcher.now in (NOW + 2 * HOUR, NOW + 2 * HOUR + DAY):
+            await dispatcher.store.note_held(pins.PinSubject.TEST_UNIT, [_UNIT])
+
+        await dispatcher.verify()
+
+        assert list(await dispatcher.tasks()) == [_ELSEWHERE]
+        [kept] = dispatcher.evidence.directory.iterdir()
+        assert _ELSEWHERE in kept.read_text()
+
+    async def test_evidence_stays_while_another_unit_of_the_site_is_pinned(
+        self, dispatcher: _Dispatcher, tasks: FakeTaskServer,
+    ):
+        await dispatcher.verify(_missed(_UNIT), _missed(_SIBLING))
+        [task] = tasks.created_tasks()
+        tasks.set_status(task['id'], 'done', NOW + HOUR)
+        for dispatcher.now in (NOW + 2 * HOUR, NOW + 2 * HOUR + DAY):
+            await dispatcher.store.note_held(pins.PinSubject.TEST_UNIT, [_UNIT])
+
+        await dispatcher.verify()
+
+        assert list(await dispatcher.tasks()) == [_SIBLING]
+        assert len(list(dispatcher.evidence.directory.iterdir())) == 1
+
+    async def test_an_open_task_holds_its_pin_however_long_it_held(
+        self, dispatcher: _Dispatcher, tasks: FakeTaskServer,
+    ):
+        await dispatcher.verify(_missed())
+        [task] = tasks.created_tasks()
+        tasks.set_status(task['id'], 'blocked', NOW)
+        for dispatcher.now in (NOW + HOUR, NOW + 30 * DAY):
+            await dispatcher.store.note_held(pins.PinSubject.TEST_UNIT, [_UNIT])
+
+        await dispatcher.verify()
+
+        assert await dispatcher.tasks() == {_UNIT: _ref(task)}
+
+    async def test_a_status_that_cannot_be_read_changes_no_pin_and_one_the_store_lacks_is_named(
+        self, dispatcher: _Dispatcher, tasks: FakeTaskServer, caplog: pytest.LogCaptureFixture,
+    ):
+        await dispatcher.verify(_missed())
+        [task] = tasks.created_tasks()
+        tasks.set_status(task['id'], 'done', NOW + HOUR)
+        dispatcher.now = NOW + 30 * DAY
+        tasks.refuse_next('get_tasks')
+
+        with caplog.at_level(logging.WARNING):
+            await dispatcher.verify()
+            assert await dispatcher.tasks() == {_UNIT: _ref(task)}
+            assert any('scripted refusal of get_tasks' in message for message in caplog.messages)
+            tasks.remove(task['id'])
+            await dispatcher.verify()
+
+        assert await dispatcher.tasks() == {_UNIT: _ref(task)}
+        assert any(f'dark_factory#{task["id"]}' in message for message in caplog.messages)
