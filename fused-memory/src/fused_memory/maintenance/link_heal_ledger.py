@@ -15,7 +15,10 @@ examined for each project it covered; a project's next sweep starts where its
 unbroken run of complete windows ends, a dry run's windows left out. A
 sweep heal that ended withheld, stale or failed is revisited until the project's
 next complete sweep without ``--dry-run`` has re-read its link
-(:meth:`LinkHealLedger.sweep_revisits`). Nothing here is ever pruned.
+(:meth:`LinkHealLedger.sweep_revisits`). A link a sweep could not read does not
+hold its project's window: it is recorded beside that window, with how many sweeps
+have failed to read it, and carried under the same rule
+(:meth:`LinkHealLedger.unread_links`). Nothing here is ever pruned.
 
 :class:`RunLock` keeps runs one at a time: an exclusive ``flock`` plus a JSON
 record of its holder. The kernel drops a crashed holder's ``flock``, which is
@@ -116,6 +119,8 @@ PENDING_STATES = frozenset({ActionState.PLANNED, ActionState.SKIPPED_CAP})
 REVISIT_STATES = frozenset({
     ActionState.WITHHELD_UNCALIBRATED, ActionState.SKIPPED_STALE, ActionState.FAILED,
 })
+#: A link whose read failed in this many sweeps running is given up on.
+MAX_UNREAD_SWEEPS = 7
 #: The states of a heal that applied: an undo marks a heal undone only after it applied,
 #: and keeps the run that applied it and the after-state that run read.
 APPLIED_STATES = frozenset({ActionState.APPLIED, ActionState.UNDONE})
@@ -244,6 +249,15 @@ CREATE TABLE IF NOT EXISTS sweep_windows (
     at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS sweep_windows_by_project ON sweep_windows (project_id, id);
+CREATE TABLE IF NOT EXISTS unread_links (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    run_id TEXT NOT NULL,
+    project_id TEXT NOT NULL,
+    child_id TEXT NOT NULL,
+    failures INTEGER NOT NULL,
+    at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS unread_links_by_project ON unread_links (project_id, id);
 """
 
 #: Columns added after their table first shipped: an older ledger gains them in place.
@@ -278,6 +292,18 @@ _ACTION_COLUMNS = (
 )
 _HEALS_ONLY = f"basis_source != '{BasisSource.UNDO}'"
 _RUN_PREFIX = re.compile(r'[0-9a-f]{8,32}')
+
+
+def _latest_settling_sweep_sql(project_column: str) -> str:
+    """The ledger id of the latest complete sweep without ``--dry-run`` of the project
+    in *project_column*, or 0 before any. That sweep re-read every link carried to it,
+    so it settles whatever an older run left."""
+    return (
+        'COALESCE((SELECT MAX(swept.id) FROM sweep_windows AS w '
+        'JOIN runs AS swept ON swept.run_id = w.run_id '
+        f'WHERE w.project_id = {project_column} AND w.complete = 1 '
+        'AND swept.dry_run = 0), 0)'
+    )
 
 
 def new_run_id() -> str:
@@ -600,6 +626,21 @@ class SweptWindow:
     complete: bool
 
 
+@dataclass(frozen=True)
+class UnreadLink:
+    """A link whose read failed in a sweep. ``failures`` counts the sweeps without
+    ``--dry-run`` whose read of it failed since a complete one last settled it."""
+
+    project_id: str
+    child_id: str
+    failures: int
+
+    @property
+    def given_up(self) -> bool:
+        """Whether it has failed too often for another sweep to be made to read it."""
+        return self.failures >= MAX_UNREAD_SWEEPS
+
+
 class LinkHealLedger:
     """``link_heal.db``: runs, adjudications and actions.
 
@@ -877,7 +918,8 @@ class LinkHealLedger:
         ``--dry-run`` of its project has re-read it: a heal is kept while the run
         that left it in that state is no older than the project's latest such sweep
         (every one is kept before there is any). A dry run or an incomplete run
-        settles nothing. Runs are ordered by their ledger id, never by clock. The
+        settles nothing. A complete one also settles a heal whose link it could not
+        read, because :meth:`unread_links` then carries that link. Runs are ordered by their ledger id, never by clock. The
         set is read before a sweep's plan run exists, so outcomes that run makes
         itself carry a later id and are revisited by the next sweep.
         """
@@ -890,11 +932,7 @@ class LinkHealLedger:
             'JOIN runs AS executed_by ON executed_by.run_id = actions.executed_run_id '
             f"WHERE staged_by.source = ? AND state IN ({', '.join('?' for _ in REVISIT_STATES)}) "
             f"AND {_HEALS_ONLY} AND project_id IN ({', '.join('?' for _ in wanted)}) "
-            'AND executed_by.id >= COALESCE(('
-            'SELECT MAX(swept.id) FROM sweep_windows AS w '
-            'JOIN runs AS swept ON swept.run_id = w.run_id '
-            'WHERE w.project_id = actions.project_id AND w.complete = 1 '
-            'AND swept.dry_run = 0), 0) '
+            f"AND executed_by.id >= {_latest_settling_sweep_sql('actions.project_id')} "
             'ORDER BY actions.id',
             (RunSource.SWEEP.value, *_REVISIT_VALUES, *wanted),
         )
@@ -1178,10 +1216,29 @@ class LinkHealLedger:
             )
         return self.adjudicator_calibration(row['model'], row['prompt_sha256'])
 
-    def record_sweep_window(self, run_id: str, swept: SweptWindow) -> None:
-        """Record the window sweep run *run_id* examined for one project; only a
-        complete one can move the project's watermark."""
+    def record_sweep_window(
+        self, run_id: str, swept: SweptWindow, unread: Collection[str] = (),
+    ) -> tuple[UnreadLink, ...]:
+        """Record the window sweep run *run_id* examined for one project, with the
+        children *unread* it could not read there, and return those as unread links.
+
+        Only a complete window can move the project's watermark, and it moves whether
+        or not a link in it was unread: :meth:`unread_links` carries that link instead,
+        so both are written in one transaction. A dry run's window moves no watermark,
+        so its unread links are returned with the failures they already had and none is
+        recorded.
+        """
         with self._conn:
+            # Read before the window row exists: a complete one settles the earlier failures.
+            failures = {
+                link.child_id: link.failures for link in self.unread_links((swept.project_id,))
+            }
+            counted = 0 if self.resolve_run(run_id).dry_run else 1
+            links = tuple(
+                UnreadLink(swept.project_id, child_id, failures.get(child_id, 0) + counted)
+                for child_id in dict.fromkeys(unread)
+            )
+            at = _now()
             self._conn.execute(
                 'INSERT INTO sweep_windows (run_id, project_id, since, until, complete, at) '
                 'VALUES (?, ?, ?, ?, ?, ?)',
@@ -1189,9 +1246,39 @@ class LinkHealLedger:
                     run_id, swept.project_id,
                     swept.window.since.astimezone(UTC).isoformat(),
                     swept.window.until.astimezone(UTC).isoformat(),
-                    int(swept.complete), _now(),
+                    int(swept.complete), at,
                 ),
             )
+            if counted:
+                self._conn.executemany(
+                    'INSERT INTO unread_links (run_id, project_id, child_id, failures, at) '
+                    'VALUES (?, ?, ?, ?, ?)',
+                    [(run_id, link.project_id, link.child_id, link.failures, at) for link in links],
+                )
+        return links
+
+    def unread_links(self, projects: Collection[str]) -> list[UnreadLink]:
+        """The links of *projects* whose last read by a sweep failed and that no complete
+        sweep without ``--dry-run`` has read since, in the order they last failed.
+
+        They are carried under :meth:`sweep_revisits`' rule: only a complete such sweep
+        of the project settles one. A sweep that reads the link and then leaves the
+        project incomplete does not, because its held window starts after the link was
+        created and would not bring it back.
+        """
+        wanted = tuple(projects)
+        if not wanted:
+            return []
+        rows = self._conn.execute(
+            'SELECT project_id, child_id, failures FROM unread_links WHERE id IN ('
+            'SELECT MAX(unread.id) FROM unread_links AS unread '
+            'JOIN runs AS failed_in ON failed_in.run_id = unread.run_id '
+            f"WHERE unread.project_id IN ({', '.join('?' for _ in wanted)}) "
+            f"AND failed_in.id >= {_latest_settling_sweep_sql('unread.project_id')} "
+            'GROUP BY unread.project_id, unread.child_id) ORDER BY id',
+            wanted,
+        )
+        return [UnreadLink(*row) for row in rows]
 
     def sweep_watermark(self, project_id: str) -> datetime | None:
         """Where *project_id*'s next sweep starts: the end of the unbroken run of
