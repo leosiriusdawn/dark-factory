@@ -189,8 +189,8 @@ class TestRecordRequeueNonCounting:
 
     def test_non_counting_overrides_transient_classification(self, scheduler: Scheduler):
         # Even a 5xx reason (normally routed to the transient bucket) is
-        # history-only when counts_against_cap=False — the flag is the third
-        # route, decided BEFORE transient_api_error_status.
+        # history-only when counts_against_cap=False: the flag takes precedence
+        # over the 5xx status transient_api_error_status resolves.
         _529 = 'Planning failed: agent API error: HTTP 529'
         count = scheduler.record_requeue(
             't1', phase='plan', reason=_529, detail=_529, run_id='r',

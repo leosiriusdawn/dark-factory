@@ -211,9 +211,9 @@ from orchestrator.recovery_emission import (
 from orchestrator.recovery_pins import records_pin_blocked_recovery
 from orchestrator.requeue_cause import RequeueCause
 from orchestrator.requeue_ledger import (
-    ProviderOutage,
     RequeueLane,
     RequeueRecord,
+    ServerErrorRequeues,
     render_retry_cap_report,
     transient_api_error_status,
     transient_requeue_cooldown,
@@ -10946,7 +10946,7 @@ class Scheduler:
         n_transient = sum(1 for r in history if r.lane is RequeueLane.TRANSIENT)
         n_genuine = sum(1 for r in history if r.lane is RequeueLane.GENUINE)
         n_non_counting = n_attempts - n_transient - n_genuine
-        outage = ProviderOutage.from_history(history)
+        outage = ServerErrorRequeues.from_history(history)
 
         if reports_dir is None:
             reports_dir = (

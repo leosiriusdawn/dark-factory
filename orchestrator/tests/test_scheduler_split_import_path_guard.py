@@ -29,9 +29,9 @@ _TESTS_DIR = _ORCH_ROOT / 'tests'
 _OLD_HOME = 'orchestrator.scheduler'
 _HOME_OF = {
     'ModuleLockTable': 'orchestrator.lock_table',
-    'ProviderOutage': 'orchestrator.requeue_ledger',
     'RequeueLane': 'orchestrator.requeue_ledger',
     'RequeueRecord': 'orchestrator.requeue_ledger',
+    'ServerErrorRequeues': 'orchestrator.requeue_ledger',
     'id_tie_break': 'orchestrator.id_tie_break',
     'render_retry_cap_report': 'orchestrator.requeue_ledger',
     'resolve_monotonic_time_source': 'orchestrator.time_sources',

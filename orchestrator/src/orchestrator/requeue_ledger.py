@@ -214,14 +214,14 @@ class RequeueRecord:
 
 
 @dataclass(frozen=True)
-class ProviderOutage:
+class ServerErrorRequeues:
     """The provider 5xx requeues in a cap-exhausted history (PRD task θ)."""
 
     status_counts: tuple[tuple[int, int], ...]
     last_error_detail: str
 
     @classmethod
-    def from_history(cls, history: Sequence[RequeueRecord]) -> ProviderOutage | None:
+    def from_history(cls, history: Sequence[RequeueRecord]) -> ServerErrorRequeues | None:
         transient = [r for r in history if r.lane is RequeueLane.TRANSIENT]
         if not transient:
             return None
@@ -250,7 +250,7 @@ def render_retry_cap_report(
     cap: int,
     history: list[RequeueRecord],
     cost_usd: float,
-    outage: ProviderOutage | None,
+    outage: ServerErrorRequeues | None,
 ) -> str:
     """Render the markdown report artifact for a retry-cap exhaustion event.
 

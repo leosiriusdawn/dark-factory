@@ -9,9 +9,9 @@ from shared.cli_result import AgentResult
 from orchestrator import requeue_ledger
 from orchestrator.requeue_cause import RequeueCause
 from orchestrator.requeue_ledger import (
-    ProviderOutage,
     RequeueLane,
     RequeueRecord,
+    ServerErrorRequeues,
     render_retry_cap_report,
     transient_api_error_status,
     transient_requeue_cooldown,
@@ -136,7 +136,7 @@ class TestTransientRequeueCooldownFormula:
         )
         assert envelope == expected
 
-    @pytest.mark.parametrize('n', [7, 8, 20])
+    @pytest.mark.parametrize('n', [7, 8, 20, 5000])
     def test_envelope_stays_pinned_at_cap_beyond_the_clamp(self, n):
         """Past the clamp the schedule is monotone and capped — never unbounded."""
         _armed, envelope = transient_requeue_cooldown(
@@ -239,13 +239,13 @@ class TestRequeueRecord:
             _record(lane, server_error_status)
 
 
-class TestProviderOutage:
+class TestServerErrorRequeues:
     def test_none_without_a_transient_record(self):
         history = [_record(RequeueLane.GENUINE), _record(RequeueLane.NON_COUNTING, 529)]
-        assert ProviderOutage.from_history(history) is None
+        assert ServerErrorRequeues.from_history(history) is None
 
     def test_summarises_the_transient_records(self):
-        outage = ProviderOutage.from_history([
+        outage = ServerErrorRequeues.from_history([
             _record(RequeueLane.TRANSIENT, 529),
             _record(RequeueLane.TRANSIENT, 503),
             _record(RequeueLane.TRANSIENT, 529, detail='API Error:\n  529\noverloaded'),
@@ -261,7 +261,7 @@ class TestRenderRetryCapReport:
     def _report(self, history: list[RequeueRecord]) -> list[str]:
         return render_retry_cap_report(
             task_id='t1', run_id='run-1', cap=3, history=history, cost_usd=0.0,
-            outage=ProviderOutage.from_history(history),
+            outage=ServerErrorRequeues.from_history(history),
         ).splitlines()
 
     def test_empty_history(self):
