@@ -312,6 +312,10 @@ class ChildReadSite:
         return f'{_CHILD_PREFIX}{self.program}:{self.path}'
 
 
+#: A site in code: what the lane commands' measurements anchor a defect at.
+DefectSite = CodeSite | ChildReadSite
+
+
 @dataclass(frozen=True)
 class TestUnitSite:
     """A test program, a test script or a GUI command of *project*, by its name in the test-unit cache."""
@@ -351,15 +355,12 @@ class TestUnitDaySite:
         return f'{_SLUG_PREFIX}test-units-{self.project}-{self.unit_class}-{self.day.isoformat()}'
 
 
-DefectSite = CodeSite | ChildReadSite | TestUnitSite | TestUnitDaySite
-
-
 @dataclass(frozen=True)
 class DefectRow:
     """One site in one table: the tests it reaches, their summed time (0 in a table that measures
     none), and what is wrong."""
 
-    site: DefectSite
+    site: DefectSite | TestUnitSite | TestUnitDaySite
     table: DefectTable
     tests: tuple[str, ...]
     seconds: float
@@ -415,8 +416,12 @@ class FilingRun:
 
 
 def row_key(row: DefectRow, area_rule: AreaRule) -> str:
-    anchor = row.site.anchor
-    return finding_key(area_rule.area_of(anchor), anchor, row.table.value)
+    return site_key(row.site, row.table, area_rule)
+
+
+def site_key(site: DefectSite | TestUnitSite | TestUnitDaySite, table: DefectTable, area_rule: AreaRule) -> str:
+    """The finding key every row of *site* in *table* has."""
+    return finding_key(area_rule.area_of(site.anchor), site.anchor, table.value)
 
 
 def severity_of(row: DefectRow) -> Severity:

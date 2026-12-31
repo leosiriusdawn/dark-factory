@@ -107,6 +107,10 @@ class EvidenceFiles:
     def path(self, name: str) -> Path:
         return self.directory / f'{name}.json'
 
+    def names(self) -> frozenset[str]:
+        """The sites something is kept of."""
+        return frozenset(path.stem for path in self.directory.glob('*.json'))
+
     def keep(self, name: str, evidence: Evidence) -> None:
         """Write *evidence* as site *name*'s, in place of any earlier one's."""
         atomic_write_text(self.path(name), evidence.dump(), mkdir=True)
