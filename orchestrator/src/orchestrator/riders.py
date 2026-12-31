@@ -315,17 +315,22 @@ def carried_riders(body: object) -> dict[int, tuple[str, ...]]:
     """The riders a ``find_tasks_by_metadata`` page of one host's ``rider_of`` holds, each with its declared files.
 
     The lookup must ask for rows. Raises :class:`CarriedRidersUnreadable` for a reply that is not a
-    whole answer, so a host whose riders cannot be read is never taken for one without any.
+    whole answer, so a host whose riders cannot be read is never taken for one without any. A whole
+    answer is one page, and none of its rows elided: a host carries far fewer riders than a page holds.
     """
     try:
         reply = _successful_reply(body, 'find_tasks_by_metadata')
-        rows, total = reply['results'], reply['total']
-        found = {int(row['task_id']): tuple(declared_files(row.get('metadata'))) for row in rows}
-    except (RiderLedgerWriteFailed, KeyError, TypeError, ValueError) as exc:
+        rows, pagination = reply['results'], reply['pagination']
+        if pagination['has_more'] is not False:
+            raise CarriedRidersUnreadable(f'the lookup returned {len(rows)} of {pagination["total"]} riders')
+        elided = [row['task_id'] for row in rows if row.get('truncated_row')]
+        if elided:
+            raise CarriedRidersUnreadable(f'the lookup elided the metadata of riders {elided}')
+        return {int(row['task_id']): tuple(declared_files(row.get('metadata'))) for row in rows}
+    except CarriedRidersUnreadable:
+        raise
+    except (RiderLedgerWriteFailed, AttributeError, KeyError, TypeError, ValueError) as exc:
         raise CarriedRidersUnreadable(f'the riders of a host could not be read: {exc!r}') from exc
-    if len(rows) != total:
-        raise CarriedRidersUnreadable(f'the lookup returned {len(rows)} of {total} riders')
-    return found
 
 
 def _validated_reply(body: object, tool: str, model: type[_R]) -> _R:
