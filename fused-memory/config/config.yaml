@@ -779,6 +779,9 @@ overtaken_claims:
   projects: [dark_factory, reify, solar_challenge, solar_challenge_platform, scoping_intake]
   # Shadow: gate θ / leaf λ turn a kind on; a writing kind also needs a calibration record.
   writes: {task_link: false, file_marker: false}
+  # Raised from 200 until the backlog drains (esc-overtaken-claims-backlog-3, 2026-12-31);
+  # a predicate gate over the report releases the task that sets it back to 200.
+  max_adjudications_per_run: 500
 #   # Claude CLI model alias the judge asks; half of the adjudicator's identity.
 #   adjudicator_model: opus
 #   # Claims per judge CLI call.
