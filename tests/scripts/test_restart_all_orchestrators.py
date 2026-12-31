@@ -264,6 +264,7 @@ def test_the_script_bound_counts_its_own_time_not_the_wall_clock(tmp_path: Path)
     assert clocked_pids == [sweep_pid]
 
 
+@pytest.mark.timing(reason='must-not-hang containment: the own-time budget expiring is the behaviour under test')
 def test_a_script_that_never_exits_is_stopped_with_its_whole_group(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
