@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import shutil
 from collections.abc import Awaitable, Callable, Sequence
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -31,6 +32,24 @@ LAPTOP = 'laptop'
 
 def _flag(words: Sequence[str], flag: str) -> str:
     return words[words.index(flag) + 1]
+
+
+@dataclass(frozen=True)
+class SentVerify:
+    """One verify ssh: the remote command it ran, and the head of the stdin it was given."""
+
+    command: str
+    stdin_head: bytes
+
+    @property
+    def subcommand(self) -> str:
+        return gate_argv(self.command)[0]
+
+    @property
+    def view(self) -> ShippedView | None:
+        """The view the spec on its stdin carries."""
+        parse = task_spec_from_json if self.subcommand == 'verify-task' else spec_from_json
+        return parse(self.stdin_head.decode()).verify_cache
 
 
 def shipped_view(command: str) -> ShippedView | None:

@@ -43,7 +43,7 @@ from _verify_cache_fixtures import (
     use_real_legs,
     workspace_git,
 )
-from _verify_cache_remote_host import LAPTOP, RemoteHost, shipped_view
+from _verify_cache_remote_host import LAPTOP, RemoteHost, SentVerify, shipped_view
 from _verify_cache_units import (
     clean_leg,
     ran_unit,
@@ -97,6 +97,7 @@ from orchestrator.verify_evidence import (
 )
 from orchestrator.verify_runner import (
     MergeVerifySpec,
+    RemoteRunner,
     RunnerUnavailable,
     UnscopedTypecheckSpec,
     build_merge_verify_spec,
@@ -140,10 +141,6 @@ async def _record(registry: Registry, unit_id: str, count: int) -> list[Candidat
         await record_entry(registry, unit_key(unit_id, token=f'{unit_id}-{n}'), evidence=n) for n in range(count)
     ]
     return [entry.candidate for entry in reversed(recorded)]
-
-
-def _wire_size(view: ShippedView) -> int:
-    return len(json.dumps(view.to_wire()))
 
 
 class TestShippedViewWire:
@@ -198,7 +195,7 @@ class TestShipView:
         await store.write_policy_state(PolicyState(disabled_until=until, reason='two leaks', streak=2, leaks=('l1', 'l2')))
         modes = _BOTH_ON.model_copy(update={'remote_merge_mode': CacheMode.LOG, 'remote_candidates_per_unit': 3})
 
-        view = await ship_view(store, modes, 'merge', [_ALPHA, _BETA], fits=lambda v: True)
+        view = await ship_view(store, modes, 'merge', [_ALPHA, _BETA])
 
         assert view is not None
         assert view.mode is modes.remote_mode_for('merge') is CacheMode.LOG
@@ -213,7 +210,7 @@ class TestShipView:
         beta = await _record(store, _BETA, 1)
         modes = _BOTH_ON.model_copy(update={'remote_candidates_per_unit': 2})
 
-        view = await ship_view(store, modes, 'merge', [_ALPHA, _BETA], fits=lambda v: True)
+        view = await ship_view(store, modes, 'merge', [_ALPHA, _BETA])
 
         assert view is not None
         assert view.candidates == (*alpha[:2], *beta)
@@ -225,37 +222,9 @@ class TestShipView:
         db_path.write_bytes(b'not a sqlite database, just bytes' * 64)
         modes = _BOTH_ON.model_copy(update={'remote_merge_mode': CacheMode.OFF})
 
-        view = await ship_view(Registry(db_path), modes, 'merge', [_ALPHA], fits=lambda v: True)
+        view = await ship_view(Registry(db_path), modes, 'merge', [_ALPHA])
 
         assert view == ShippedView(CacheMode.OFF, None, None, (), False)
-
-    @pytest.mark.asyncio
-    async def test_a_size_bound_keeps_the_most_recent_greens_of_every_unit(self, tmp_path):
-        store = _ticking_registry(tmp_path / 'verify_cache.db')
-        alpha = await _record(store, _ALPHA, 6)
-        beta = await _record(store, _BETA, 6)
-        unbounded = await ship_view(store, _BOTH_ON, 'merge', [_ALPHA, _BETA], fits=lambda v: True)
-        assert unbounded is not None
-        bound = _wire_size(unbounded) // 2
-
-        view = await ship_view(store, _BOTH_ON, 'merge', [_ALPHA, _BETA], fits=lambda v: _wire_size(v) <= bound)
-
-        assert view is not None
-        assert _wire_size(view) <= bound
-        depth = len([c for c in view.candidates if c.unit_id == _ALPHA])
-        assert 0 < depth < 6
-        assert view.candidates == (*alpha[:depth], *beta[:depth])
-        assert view.truncated is True
-
-    @pytest.mark.asyncio
-    async def test_a_bound_nothing_meets_ships_no_candidates_and_never_raises(self, tmp_path):
-        store = _ticking_registry(tmp_path / 'verify_cache.db')
-        await _record(store, _ALPHA, 2)
-
-        view = await ship_view(store, _BOTH_ON, 'merge', [_ALPHA], fits=lambda v: False)
-
-        assert view is not None
-        assert (view.candidates, view.truncated) == ((), True)
 
     @pytest.mark.asyncio
     async def test_an_unreadable_registry_ships_no_view_and_says_why(self, tmp_path, caplog):
@@ -263,7 +232,7 @@ class TestShipView:
         db_path.write_bytes(b'not a sqlite database, just bytes' * 64)
 
         with caplog.at_level(logging.WARNING, logger='orchestrator.verify_cache.remote_view'):
-            view = await ship_view(Registry(db_path), _BOTH_ON, 'merge', [_ALPHA], fits=lambda v: True)
+            view = await ship_view(Registry(db_path), _BOTH_ON, 'merge', [_ALPHA])
 
         assert view is None
         assert any(str(db_path) in record.getMessage() for record in caplog.records)
@@ -413,7 +382,7 @@ async def _recorded_then_beta_edited(repo, modules, registry, store) -> dict[str
 
 async def _merge_spec_shipping(repo, modules, registry, modes: VerifyCacheConfig) -> MergeVerifySpec:
     spec = build_merge_verify_spec(cache_config(repo, _BOTH_ON), modules, None)
-    view = await ship_view(registry, modes, 'merge', planned_unit_ids(spec.verify_commands), fits=lambda v: True)
+    view = await ship_view(registry, modes, 'merge', planned_unit_ids(spec.verify_commands))
     return dataclasses.replace(spec, verify_cache=view)
 
 
@@ -501,7 +470,7 @@ class TestTheRunnerDecidesAgainstTheShippedView:
         spec = build_task_verify_spec(
             config, modules, _TASK_FILES, force_workspace=False, attempt_id=1, task_id='5653', tip_sha=tip,
         )
-        view = await ship_view(registry, _BOTH_ON, 'task', planned_unit_ids(spec.verify_commands), fits=lambda v: True)
+        view = await ship_view(registry, _BOTH_ON, 'task', planned_unit_ids(spec.verify_commands))
         git_ops = GitOps(config.git, repo)
         worktree = await git_ops.create_ephemeral_verify_worktree(tip)
         clear_markers(markers)
@@ -824,10 +793,6 @@ class TestTheDispatcherSettlesWhatTheRunnerReports:
         assert RemoteCache.of(registry, _BOTH_ON) == RemoteCache(registry, _BOTH_ON)
 
 
-#: Linux MAX_ARG_STRLEN: the remote shell is handed the whole command as one ``-c`` argument.
-_MAX_ARG_STRLEN = 131_072
-
-
 @pytest.fixture
 def laptop_checkout(repo: Path, tmp_path: Path) -> Path:
     checkout = tmp_path / 'laptop'
@@ -893,7 +858,7 @@ class _HeldGreens(Registry):
 
 
 class _Answers:
-    """A remote that keeps every verify command it is sent and answers each with *answer*
+    """A remote that keeps every verify it is sent and answers each with *answer*
     (green by default), once *before_answer* has run, when given."""
 
     def __init__(
@@ -901,12 +866,19 @@ class _Answers:
     ) -> None:
         self.answer = verify_result() if answer is None else answer
         self.before_answer = before_answer
-        self.commands: list[str] = []
+        self.sent: list[SentVerify] = []
 
-    async def run(self, argv: list[str], *, cwd: Any = None) -> tuple[int, str, str]:
-        if argv[0] != 'ssh':
-            return (0, '', '')
-        self.commands.append(argv[-1])
+    def runner(self, dispatcher_repo: Path | str) -> RemoteRunner:
+        return gated_remote_runner(
+            LAPTOP, 'laptop.local', 'origin', str(dispatcher_repo), run=self._run, ssh_run=self._ssh_run,
+        )
+
+    async def _run(self, argv: list[str], *, cwd: Any = None) -> tuple[int, str, str]:
+        assert argv[0] == 'git', argv
+        return (0, '', '')
+
+    async def _ssh_run(self, argv: list[str], *, stdin_head: bytes) -> tuple[int, str, str]:
+        self.sent.append(SentVerify(argv[-1], stdin_head))
         if self.before_answer is not None:
             await self.before_answer()
         return (0, result_to_json(self.answer), '')
@@ -924,42 +896,36 @@ _THIRTY_UNITS_SPEC = MergeVerifySpec(
 )
 
 
-class TestTheShippedCommandFitsOneArgument:
-    async def _shipped(self, tmp_path: Path, greens: int, modes: VerifyCacheConfig) -> tuple[str, ShippedView]:
+class TestAViewOfAnySizeIsShipped:
+    async def _shipped(self, tmp_path: Path, greens: int, modes: VerifyCacheConfig) -> ShippedView:
         units = [unit_id for unit_id in planned_unit_ids(_THIRTY_UNITS_SPEC.verify_commands) if unit_id != keys.TREE_UNIT_ID]
         assert len(units) == 30
         remote = _Answers()
-        runner = gated_remote_runner(LAPTOP, 'laptop.local', 'origin', '/repo', run=remote.run)
 
-        result = await runner.run_merge_verify(
+        result = await remote.runner('/repo').run_merge_verify(
             'a' * 40, _THIRTY_UNITS_SPEC, verify_cache=RemoteCache(_HeldGreens(tmp_path / 'held.db', units, greens), modes),
         )
 
         assert result.passed, result.summary
-        (command,) = remote.commands
-        view = shipped_view(command)
-        assert view is not None
-        return command, view
+        (sent,) = remote.sent
+        assert sent.view is not None
+        return sent.view
 
     @pytest.mark.asyncio
     async def test_thirty_units_of_twenty_greens_ship_their_cap_of_sixteen(self, tmp_path):
-        command, view = await self._shipped(tmp_path, 20, _BOTH_ON)
+        view = await self._shipped(tmp_path, 20, _BOTH_ON)
 
-        assert len(command.encode()) <= _MAX_ARG_STRLEN
         assert view.truncated is True
         depths = Counter(candidate.unit_id for candidate in view.candidates)
         assert len(depths) == 30
         assert set(depths.values()) == {16}
 
     @pytest.mark.asyncio
-    async def test_a_cap_the_command_cannot_hold_is_trimmed_to_fit_and_says_truncated(self, tmp_path):
-        command, view = await self._shipped(
-            tmp_path, 2000, _BOTH_ON.model_copy(update={'remote_candidates_per_unit': 2000}),
-        )
+    async def test_an_operators_deeper_cap_is_shipped_whole(self, tmp_path):
+        view = await self._shipped(tmp_path, 2000, _BOTH_ON.model_copy(update={'remote_candidates_per_unit': 2000}))
 
-        assert len(command.encode()) <= _MAX_ARG_STRLEN
-        assert view.truncated is True
-        assert 0 < len(view.candidates) < 30 * 2000
+        assert len(view.candidates) == 30 * 2000
+        assert view.truncated is False
 
 
 _ALPHA_BETA_SPEC = MergeVerifySpec(
@@ -979,8 +945,7 @@ class TestTheRemoteRunnerMapsReplaysItCannotBack:
         self, registry: Registry, answer: VerifyResult, before_answer: Callable[[], Awaitable[None]],
     ) -> VerifyResult:
         remote = _Answers(answer, before_answer)
-        runner = gated_remote_runner(LAPTOP, 'laptop.local', 'origin', '/repo', run=remote.run)
-        return await runner.run_merge_verify('a' * 40, _ALPHA_BETA_SPEC, verify_cache=RemoteCache(registry, _BOTH_ON))
+        return await remote.runner('/repo').run_merge_verify('a' * 40, _ALPHA_BETA_SPEC, verify_cache=RemoteCache(registry, _BOTH_ON))
 
     @pytest.mark.asyncio
     async def test_a_registry_error_at_settle_turns_a_green_into_the_unconsumed_no_verdict(self, registry, tmp_path):
@@ -1029,14 +994,13 @@ class TestThePostMergeVerifyRemoteArmJoinsTheCache:
             MagicMock(spec=GitOps), make_merge_request('9123', f'{config.git.branch_prefix}9123', tmp_path, config),
             tmp_path / 'merge-wt', timeouts={}, enospc_retries={}, max_timeouts=1, max_enospc=1,
             verifier=FakeVerifier(verify_cache=CacheAccess(registry, 'gate-code')), merge_sha='a' * 40,
-            runner=gated_remote_runner(LAPTOP, 'laptop.local', 'origin', str(tmp_path), run=remote.run),
+            runner=remote.runner(tmp_path),
         )
 
         assert outcome is None
-        (command,) = remote.commands
-        view = shipped_view(command)
-        assert view is not None
-        assert view.mode is CacheMode.ON
+        (sent,) = remote.sent
+        assert sent.view is not None
+        assert sent.view.mode is CacheMode.ON
 
 
 async def _task_green_recorded_then_beta_edited(

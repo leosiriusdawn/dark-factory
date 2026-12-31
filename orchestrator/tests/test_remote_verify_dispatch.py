@@ -40,7 +40,11 @@ from _gate_fixtures import (
     tag_refspec,
 )
 from _narrow_remote_host import evidenced_verdict
+from _orch_helpers import VERIFY_CLI_PER_TEST_TIMEOUT
+from _outsized_specs import MAX_ARG_STRLEN, outsized_narrow_spec, outsized_task_spec
 from _remote_verify_sleepers import sleeper, stop, stopped_on_exit, verify_sleeper
+from _task_verify_fixtures import seed_verify_repo
+from _verify_boundary_harness import apply_dispatcher_env, git_push_succeeds, loopback_ssh_run
 from _xdist_crash_fixtures import XDIST_IN_FLIGHT_NODEID, XDIST_SESSION_ABORTED_OUTPUT
 from shared.junit_cases import CaseOutcome, CaseTimingTable, JunitCase
 from shared.testing_own_time import run_on_own_time
@@ -81,8 +85,10 @@ from orchestrator.verify_runner import (
     remote_verify_process_pattern,
     result_from_json,
     result_to_json,
+    spec_to_json,
 )
 from orchestrator.verify_spec_shared import VerifyCommand
+from orchestrator.verify_spec_stdin import SPEC_ON_STDIN, spec_line
 
 pytestmark = pytest.mark.medium
 
@@ -150,7 +156,8 @@ class _FakeTransport:
     Git pushes answer *push_rc* (or raise *push_error*); ref deletes always
     succeed; the ssh dispatch answers (*ssh_rc*, *ssh_stdout*, *ssh_stderr*)
     or raises *ssh_error*.  When *hold_ssh* is set, every ssh first signals
-    ``ssh_entered`` and then waits for ``ssh_release``.
+    ``ssh_entered`` and then waits for ``ssh_release``.  Every verify ssh's
+    stdin head is kept in ``stdin_heads``.
     """
 
     def __init__(
@@ -166,6 +173,7 @@ class _FakeTransport:
         hold_ssh: bool = False,
     ) -> None:
         self.calls: list[tuple[list[str], object]] = []
+        self.stdin_heads: list[bytes] = []
         self.ssh_stdout = ssh_stdout
         self.ssh_rc = ssh_rc
         self.ssh_stderr = ssh_stderr
@@ -191,6 +199,10 @@ class _FakeTransport:
             self.ssh_entered.set()
             await self.ssh_release.wait()
         return self.ssh_rc, self.ssh_stdout, self.ssh_stderr
+
+    async def ssh_run(self, argv: list[str], *, stdin_head: bytes) -> tuple[int, str, str]:
+        self.stdin_heads.append(stdin_head)
+        return await self.run(argv)
 
     def pushed_refspecs(self) -> list[str]:
         return [
@@ -226,6 +238,7 @@ def _remote_runner(
         config_path=config_path,
         main_branch=main_branch,
         run=transport.run,
+        ssh_run=transport.ssh_run,
         id_factory=id_factory or (lambda: 'fixed-id'),
         watchdog_heartbeat_timeout_secs=watchdog_heartbeat_timeout_secs,
     )
@@ -443,10 +456,11 @@ class TestRunTaskVerifyTransport:
         assert parsed == [
             'verify-task', '--sha', _TIP,
             '--request-id', 'fixed-id',
-            '--spec', task_spec_to_json(spec),
+            '--spec', SPEC_ON_STDIN,
             '--config', '/etc/orch.yaml',
         ]
-        assert task_spec_from_json(parsed[6]) == spec
+        [stdin_head] = transport.stdin_heads
+        assert task_spec_from_json(stdin_head.decode()) == spec
         assert transport.deleted_refs() == ['refs/merge-verify/fixed-id']
 
     @pytest.mark.asyncio
@@ -543,6 +557,62 @@ class TestRunTaskVerifyTransport:
         assert 'other' in str(excinfo.value)
         assert '6667' in str(excinfo.value)
         assert transport.calls == []
+
+
+class TestASpecOfAnySizeIsDispatched:
+    """Task 15705: the spec crosses ssh on stdin, so no spec makes the command too large to spawn."""
+
+    @pytest.mark.asyncio
+    @pytest.mark.timeout(VERIFY_CLI_PER_TEST_TIMEOUT)
+    async def test_a_spec_no_argv_word_can_hold_reaches_a_real_verify_task(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ):
+        repo, head_sha = seed_verify_repo(tmp_path)
+        cfg_file = tmp_path / 'config.yaml'
+        cfg_file.write_text(f"project_root: {repo}\nverify_cold_preprovision_command: ''\n")
+        apply_dispatcher_env(monkeypatch)
+        spec = outsized_task_spec(head_sha, 'true')
+        assert len(task_spec_to_json(spec).encode()) > MAX_ARG_STRLEN
+        runner = gated_remote_runner(
+            'laptop', 'laptop.local', 'origin', str(repo), config_path=str(cfg_file),
+            run=git_push_succeeds, ssh_run=loopback_ssh_run(heartbeat_interval=0.2),
+        )
+
+        result = await runner.run_task_verify(spec, task_id=spec.task_id, archive_root=None)
+
+        assert result.passed, result.summary
+
+    @staticmethod
+    async def _sent(spec: MergeVerifySpec | TaskVerifySpec) -> tuple[str, bytes]:
+        """The remote command and the stdin head a dispatch of *spec* gives its ssh."""
+        if isinstance(spec, TaskVerifySpec):
+            transport = _FakeTransport(ssh_stdout=result_to_json(_green()))
+            await _remote_runner(transport).run_task_verify(spec, task_id=spec.task_id, archive_root=None)
+        else:
+            verdict = _green() if spec.narrow_gate is None else evidenced_verdict(spec.narrow_gate)
+            transport = _FakeTransport(ssh_stdout=result_to_json(verdict))
+            await _remote_runner(transport).run_merge_verify(_TIP, spec)
+        [ssh_argv], [stdin_head] = transport.ssh_calls(), transport.stdin_heads
+        return ssh_argv[-1], stdin_head
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(('small', 'outsized', 'to_json'), [
+        pytest.param(_merge_spec, outsized_narrow_spec, spec_to_json, id='verify-merge'),
+        pytest.param(
+            _task_spec, lambda: outsized_task_spec(_TIP, 'pytest'), task_spec_to_json, id='verify-task',
+        ),
+    ])
+    async def test_the_command_is_the_same_whatever_the_specs_size(self, small, outsized, to_json):
+        large = outsized()
+        assert len(to_json(large).encode()) > MAX_ARG_STRLEN
+
+        small_command, _ = await self._sent(small())
+        large_command, large_head = await self._sent(large)
+
+        assert large_command == small_command
+        words = gate_argv(large_command)
+        assert words[words.index('--spec') + 1] == SPEC_ON_STDIN
+        assert large_head == spec_line(to_json(large))
 
 
 _LOW_DISK = HostDiskReading('/w', 5 * 2**30, 66 * 2**30)
@@ -1906,9 +1976,9 @@ class _SettleRecordingCache(RemoteCache):
     shipped: list[tuple[str, ...]] = dataclasses.field(default_factory=list)
     never_cache: list[frozenset[str]] = dataclasses.field(default_factory=list)
 
-    async def ship(self, role, unit_ids, *, fits):
+    async def ship(self, role, unit_ids):
         self.shipped.append(tuple(unit_ids))
-        return await super().ship(role, unit_ids, fits=fits)
+        return await super().ship(role, unit_ids)
 
     async def settle(self, *args, landing_sha: str | None, never_cache: frozenset[str], **kwargs) -> RemoteSettlement:
         self.settled.append(landing_sha)
