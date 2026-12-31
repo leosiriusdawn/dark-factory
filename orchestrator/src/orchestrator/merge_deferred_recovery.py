@@ -3,11 +3,12 @@
 A member parks merge-deferred to wait for a train.  It stays owned while a
 train the merge lane holds lists it, a live single merge request was submitted
 under its id (task 7022), a live workflow holds it, a live claimant or a
-pinning escalation holds it, it carries a carrier hold
-(``metadata.merge_carrier_hold: true``, task 13019), or a peer of its declared
-train is still active.  A member with none of these owners is abandoned.  The operator's view
-of the sweep, including how to hold a member by hand, is OPERATIONS.md
-§ "Abandoned merge-deferred members (task 4737)".
+pinning escalation holds it, it carries a carrier hold (the
+``metadata.merge_carrier_hold`` record of who holds it, since when and why,
+task 13019), or a peer of its declared train is still active.  A member with
+none of these owners is abandoned.  The operator's view of the sweep, including
+how to hold a member by hand, is OPERATIONS.md § "Abandoned merge-deferred
+members (task 4737)".
 """
 
 from __future__ import annotations
@@ -23,7 +24,7 @@ from typing import TYPE_CHECKING, Any, Final, Literal, Protocol
 
 from escalation.categories import EscalationCategory
 from escalation.filing import EscalationDraft, EscalationFiler, FilingPolicy, TaskSubject
-from shared.merge_carrier_hold import carrier_held
+from shared.merge_carrier_hold import CarrierHold, MalformedCarrierHold, parse_carrier_hold
 from shared.task_claimant import is_stranded_any_status
 from shared.task_statuses import ACTIVE
 
@@ -87,12 +88,22 @@ class DeclaredTrainRef:
         return cls(str(train['id']), train_order_key(task))
 
 
+def _carrier_hold(task_id: str, metadata: Mapping[str, Any] | None) -> CarrierHold | None:
+    try:
+        return parse_carrier_hold(metadata)
+    except MalformedCarrierHold as malformed:
+        logger.warning(
+            'Abandoned merge-deferred sweep: task %s is not held: %s', task_id, malformed,
+        )
+        return None
+
+
 @dataclass(frozen=True)
 class ParkedMember:
     task_id: str
     declared_train: DeclaredTrainRef | None
     claimant_live: bool
-    carrier_held: bool = False
+    carrier_hold: CarrierHold | None = None
 
     @classmethod
     def from_task(
@@ -101,12 +112,11 @@ class ParkedMember:
         task_id = _task_id(task)
         if task_id is None:
             return None
-        metadata = task.get('metadata')
         return cls(
             task_id=task_id,
             declared_train=DeclaredTrainRef.from_task(task),
             claimant_live=not is_stranded_any_status(task, now, claimant_ttl),
-            carrier_held=carrier_held(metadata if isinstance(metadata, Mapping) else None),
+            carrier_hold=_carrier_hold(task_id, task.get('metadata')),
         )
 
 
@@ -361,7 +371,7 @@ def _ownership_view(
         externally_held=frozenset(
             m.task_id for m in snapshot.members if _externally_held(m, escalations)
         ),
-        carrier_held=frozenset(m.task_id for m in snapshot.members if m.carrier_held),
+        carrier_held=frozenset(m.task_id for m in snapshot.members if m.carrier_hold is not None),
         declared_trains={train_id: tuple(peers) for train_id, peers in trains.items()},
     )
 
