@@ -6762,10 +6762,13 @@ class GitOps:
     async def _run_warm_lane_gc_reclaim(self) -> int:
         """Invoke ``warm-lane-gc.sh reclaim``.
 
-        Only when a pool is in use (:meth:`pool_in_use`).  A pool-less project
-        has no base target, so the script would exit 1 before examining any
-        worktree; nothing is resolved or started, and the skip is logged at
-        INFO because it is not a fault.
+        Only when a pool is in use (:meth:`pool_in_use`); otherwise nothing is
+        resolved or started, and the skip is logged at INFO because it is not
+        a fault.  A project that never had a pool has no base target, so the
+        script would exit 1 before examining any worktree.  :meth:`pool_in_use`
+        reads the configuration, not the disk: ``_lane-*``/``_spec-*`` trees
+        left behind after a pool is switched off are not reclaimed by this
+        pass and need removing by hand.
 
         Located via :meth:`_resolve_warm_lane_script` in
         :meth:`_warm_lane_script_candidates` order (PRD D3); see
@@ -6864,7 +6867,7 @@ class GitOps:
         if not self.pool_in_use():
             logger.info(
                 '_run_warm_lane_gc_reclaim: no warm-lane pool in use — '
-                'nothing to reclaim',
+                'skipping reclaim',
             )
             return 127
         if self._merge_verify_lease_active():
