@@ -468,3 +468,19 @@
     entries are listed in
     orchestrator/src/orchestrator/merge_lane/restart_state.py (Leo, 2026-11-20,
     PRD L13).
+
+- id: inv12-scheduler-restart-drops-by-design
+  date: 2026-12-31
+  source: esc-11063-1
+  covers: >-
+    Scheduler in-memory state that an orchestrator restart drops by design: the
+    park age (the borrow window reopens once per restart); each main-conflict
+    verdict's last-checked time; what starts on queued work remember (refused
+    starts, the storm escape, the self-pause, the last refusal, the unknowns
+    row, delivered checks read at a sealed tip, a settle waiting at merge
+    entry); the top-skip and passed-over counts; the requeue cooldown and the
+    dispatch cooldown; the requeue history behind the cap report; the
+    grace-then-block streaks; and the bookkeeping of dispatches and workflows
+    that end with the process; the entries are listed in
+    orchestrator/src/orchestrator/scheduler_restart_state.py (Leo, 2026-12-31,
+    gate task 11063 Q2-Q5).
