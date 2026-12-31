@@ -10006,7 +10006,7 @@ class TestExternalDepGateHeld_ReportCadence:
         self.events = _RecordingEventStore()
         self.scheduler = Scheduler(
             OrchestratorConfig(max_per_module=1),
-            event_store=self.events,  # type: ignore[arg-type]
+            event_store=self.events,
             time_source=lambda: self.now,
         )
         self.scheduler.finish_startup()
