@@ -3,8 +3,9 @@ clock stamp (task 2396, fleet-redeploy β).
 
 Drives the script via subprocess against a fake `systemctl` shell script
 shimmed onto PATH — the fake-binary-on-PATH harness pattern from
-test_spawn_claude.py (tmp bin dir, chmod 0o755, PATH-prepended env,
-subprocess.run([script], env=..., capture_output=True)).
+test_spawn_claude.py (tmp bin dir, chmod 0o755, PATH-prepended env), run
+through df_pytest_isolation.run_in_new_session_while_progressing, which bounds
+the script by its own time rather than by the wall clock.
 
 Only the clock-stamp contract is covered here: a verified-fresh restart
 (script exit 0) stamps ORCH_FLEET_DEPLOY_CLOCK; a failed verify (script
@@ -23,20 +24,28 @@ FAKE_SYSTEMCTL_FRESH_AFTER_CALLS `show` calls after `restart`, then fresh.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import re
+import signal
 import subprocess
 import textwrap
+from collections.abc import Callable
 from pathlib import Path
 
 import pytest
+from shared.testing_own_time import ProcessTreeOwnTimeClock
 
 from df_pytest_isolation import (
     CLOCK_PROVENANCE_SESSION_KEY,
     CLOCK_PROVENANCE_SOURCE_KEY,
+    PIPE_CLOSING_LEAKER_SRC,
     PYTEST_SESSION_TOKEN_ENV,
     assert_synthetic_units,
+    read_leaked_pid,
+    run_in_new_session_while_progressing,
+    wait_pid_gone,
 )
 
 REPO_ROOT = Path(__file__).parents[2]
@@ -152,6 +161,10 @@ def _make_fake_systemctl(bin_dir: Path) -> None:
     fake.chmod(0o755)
 
 
+# Above the longest wait any caller asks of the script (verify 1 s plus grace 60 s), below the 300 s per-test --timeout.
+_OWN_TIME_BUDGET_SECS = 120
+
+
 def _run_script(
     tmp_path: Path,
     *,
@@ -164,7 +177,9 @@ def _run_script(
     lease_swap: dict | None = None,
     no_units: bool = False,
     extra_args: tuple[str, ...] = (),
-    subprocess_timeout: float = 30,
+    script: Path = SCRIPT,
+    own_time_budget: float = _OWN_TIME_BUDGET_SECS,
+    stall_clock: Callable[[int], Callable[[], float]] = ProcessTreeOwnTimeClock,
 ) -> subprocess.CompletedProcess[bytes]:
     bin_dir = tmp_path / "bin"
     _make_fake_systemctl(bin_dir)
@@ -203,12 +218,85 @@ def _run_script(
     if no_units:
         env["FAKE_SYSTEMCTL_NO_UNITS"] = "1"
 
-    return subprocess.run(
-        [str(SCRIPT), *extra_args],
-        env=env,
-        capture_output=True,
-        timeout=subprocess_timeout,
+    try:
+        return run_in_new_session_while_progressing(
+            [str(script), *extra_args],
+            progress=lambda: None,
+            stall_timeout=own_time_budget,
+            stall_clock=stall_clock,
+            env=env,
+            text=False,
+        )
+    except subprocess.TimeoutExpired as exc:
+        exc.add_note(f"stdout={exc.stdout!r}")
+        exc.add_note(f"stderr={exc.stderr!r}")
+        raise
+
+
+def test_the_script_bound_counts_its_own_time_not_the_wall_clock(tmp_path: Path) -> None:
+    """The injected clock never moves, so a run that outlasts its budget many
+    times over on the wall clock, as one queued for a CPU does, still finishes."""
+    clocked_pids: list[int] = []
+    reads = 0
+
+    def stall_clock(pid: int) -> Callable[[], float]:
+        clocked_pids.append(pid)
+
+        def still_clock() -> float:
+            nonlocal reads
+            reads += 1
+            return 0.0
+
+        return still_clock
+
+    result = _run_script(
+        tmp_path,
+        scenario="fresh",
+        clock_file=tmp_path / "last_redeploy_orchestrator.json",
+        own_time_budget=0.01,
+        stall_clock=stall_clock,
     )
+
+    assert result.returncode == 0, f"stdout={result.stdout!r} stderr={result.stderr!r}"
+    # The first two reads only arm the bound; the third is held against the budget.
+    assert reads >= 3, f"the run was never held against its budget; clock reads={reads}"
+    sweep_pid = _assert_held_mid_sweep(tmp_path, result)[0][1]["pid"]
+    assert clocked_pids == [sweep_pid]
+
+
+@pytest.mark.timing(reason='must-not-hang containment: the own-time budget expiring is the behaviour under test')
+def test_a_script_that_never_exits_is_stopped_with_its_whole_group(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pidfile = tmp_path / "leaked.pid"
+    stand_in = tmp_path / "never_exits.sh"
+    stand_in.write_text("#!/bin/sh\n" + PIPE_CLOSING_LEAKER_SRC)
+    stand_in.chmod(0o755)
+    monkeypatch.setenv("LEAK_PIDFILE", str(pidfile))
+
+    leaked_pid = None
+    try:
+        with pytest.raises(subprocess.TimeoutExpired) as raised:
+            _run_script(
+                tmp_path,
+                scenario="fresh",
+                clock_file=tmp_path / "last_redeploy_orchestrator.json",
+                script=stand_in,
+                own_time_budget=2,
+            )
+
+        leaked_pid = read_leaked_pid(pidfile)
+        assert raised.value.timeout == 2
+        assert any("MAIN_UP" in note for note in raised.value.__notes__), raised.value.__notes__
+        assert wait_pid_gone(leaked_pid), (
+            f"pid {leaked_pid}, backgrounded by the stand-in script, is still "
+            "alive after _run_script timed out: the stop reached only the "
+            "direct child."
+        )
+    finally:
+        if leaked_pid is not None:
+            with contextlib.suppress(OSError):
+                os.kill(leaked_pid, signal.SIGKILL)
 
 
 def test_verified_fresh_restart_stamps_the_fleet_deploy_clock(tmp_path: Path) -> None:
@@ -276,7 +364,6 @@ def test_unit_fresh_only_during_grace_still_verifies_and_stamps(tmp_path: Path) 
         verify_timeout="1",
         verify_grace="60",
         fresh_after_calls="2",
-        subprocess_timeout=120,
     )
 
     stdout = result.stdout.decode(errors="replace")
