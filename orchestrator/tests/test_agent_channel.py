@@ -33,7 +33,14 @@ from _agent_worker_peer import (
 from _poll_responsive import poll_responsive
 
 from orchestrator.agent_attempt_state import AttemptRecord, LeasePolicy, LeaseRefused, Refusal
-from orchestrator.agent_channel import AgentChannel, NoAnswer, WorkerHungUp, conversation
+from orchestrator.agent_channel import (
+    AgentChannel,
+    NoAnswer,
+    ToolAnswer,
+    ToolService,
+    WorkerHungUp,
+    conversation,
+)
 from orchestrator.agent_execution import AgentAttemptSpec
 from orchestrator.agent_frame_stream import FrameStream, PeerSilent
 from orchestrator.agent_inputs import AttemptInputs
@@ -63,6 +70,9 @@ from orchestrator.agent_protocol import (
     Start,
     Started,
     Status,
+    ToolCall,
+    ToolMethod,
+    ToolReply,
     TransportPolicy,
     encode_frame,
 )
@@ -98,10 +108,12 @@ async def _talking(
 
 @contextlib.asynccontextmanager
 async def _played(
-    spec: AgentAttemptSpec, policy: TransportPolicy | None = None,
+    spec: AgentAttemptSpec, policy: TransportPolicy | None = None, *, tools: ToolService | None = None,
 ) -> AsyncIterator[tuple[AgentChannel, Peer]]:
     """A conversation, and the worker's end of it, which the test plays."""
-    async with connected_streams(policy) as (ours, theirs), conversation(ours, _leased(spec)) as channel:
+    async with (
+        connected_streams(policy) as (ours, theirs), conversation(ours, _leased(spec), tools=tools) as channel,
+    ):
         yield channel, Peer(theirs, spec)
 
 
@@ -533,3 +545,113 @@ class TestReleasing:
 
         attempt = worker.attempt(spec)
         assert attempt is not None and attempt.record().acknowledged_at == NOW
+
+
+class _Tools:
+    """A tool service whose answers a test releases, one call at a time."""
+
+    def __init__(self, *failing: str) -> None:
+        self.asked: list[ToolCall] = []
+        self.cancelled: list[str] = []
+        self._failing = failing
+        self._released: dict[str, asyncio.Event] = {}
+
+    def release(self, call_id: str) -> None:
+        self._released.setdefault(call_id, asyncio.Event()).set()
+
+    async def answer(self, call: ToolCall) -> ToolAnswer:
+        self.asked.append(call)
+        try:
+            await self._released.setdefault(call.call_id, asyncio.Event()).wait()
+        except asyncio.CancelledError:
+            self.cancelled.append(call.call_id)
+            raise
+        if call.call_id in self._failing:
+            raise ConnectionRefusedError(f'no route for {call.arguments}')
+        return ToolAnswer({'answers': call.call_id}, is_error=False)
+
+
+async def _call(peer: Peer, call_id: str) -> None:
+    await peer.send(
+        ToolCall, call_id=call_id, server='fused-memory', method=ToolMethod.CALL, tool='search',
+        arguments={'query': 'a-private-query'})
+
+
+@contextlib.asynccontextmanager
+async def _running(
+    tools: ToolService | None, policy: TransportPolicy | None = None,
+) -> AsyncIterator[tuple[AgentChannel, Peer]]:
+    async with _played(_SPEC, policy, tools=tools) as (channel, peer):
+        await _start(channel, peer)
+        await peer.send(Started, started_at=NOW)
+        await channel.next()
+        yield channel, peer
+
+
+class TestTheAgentsToolCalls:
+    async def test_each_is_answered_under_its_own_id_while_the_run_goes_on(self) -> None:
+        tools = _Tools()
+        async with _running(tools) as (channel, peer):
+            await _call(peer, 'slow')
+            await _call(peer, 'quick')
+            await peer.send(Heartbeat)
+            await peer.send(Progress, process=ProcessState.RUNNING, transcript_turns=1, transcript_at=NOW)
+            heard = [type(await channel.next()) for _ in range(2)]
+            replies = []
+            for call_id in ('quick', 'slow'):
+                tools.release(call_id)
+                replies.append(await peer.until(ToolReply))
+
+        assert heard == [Heartbeat, Progress]
+        assert [(call.call_id, call.tool, call.arguments) for call in tools.asked] == [
+            ('slow', 'search', {'query': 'a-private-query'}), ('quick', 'search', {'query': 'a-private-query'})]
+        assert [(reply.call_id, reply.result, reply.is_error) for reply in replies] == [
+            ('quick', {'answers': 'quick'}, False), ('slow', {'answers': 'slow'}, False)]
+
+    async def test_a_service_that_fails_is_an_error_to_the_agent_and_logs_no_argument(
+        self, caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        tools = _Tools('c-1')
+        tools.release('c-1')
+        async with _running(tools) as (channel, peer):
+            await _call(peer, 'c-1')
+            await peer.send(Heartbeat)
+            await channel.next()
+            reply = await peer.until(ToolReply)
+
+        assert (reply.call_id, reply.is_error) == ('c-1', True)
+        assert 'c-1' in caplog.text and 'ConnectionRefusedError' in caplog.text
+        assert 'a-private-query' not in caplog.text and 'a-private-query' not in str(reply.result)
+
+    async def test_an_answer_that_cannot_be_sent_is_an_error_to_the_agent(self) -> None:
+        class _TooMuch:
+            async def answer(self, call: ToolCall) -> ToolAnswer:
+                return ToolAnswer('x' * 10_000, is_error=False)
+
+        async with _running(_TooMuch(), TransportPolicy(max_control_bytes=9_000)) as (channel, peer):
+            await _call(peer, 'c-1')
+            await peer.send(Heartbeat)
+            await channel.next()
+            reply = await peer.until(ToolReply)
+
+        assert (reply.call_id, reply.is_error) == ('c-1', True)
+
+    @pytest.mark.parametrize(('tools', 'most'), [(_Tools(), 2), (None, 0)], ids=['too-many', 'no-service'])
+    async def test_a_call_nobody_may_make_ends_the_conversation(self, tools: _Tools | None, most: int) -> None:
+        with pytest.raises(ProtocolViolation, match='tool call'):
+            async with _running(tools, TransportPolicy(max_tool_calls=max(most, 1))) as (channel, peer):
+                for number in range(most + 1):
+                    await _call(peer, f'c-{number}')
+                await channel.next()
+
+        assert tools is None or sorted(tools.cancelled) == ['c-0', 'c-1']
+
+    async def test_leaving_the_conversation_cancels_the_open_calls(self) -> None:
+        tools = _Tools()
+        async with _running(tools) as (channel, peer):
+            await _call(peer, 'c-1')
+            await peer.send(Heartbeat)
+            await channel.next()
+            await poll_responsive(lambda: tools.asked, label='the call reaches the service')
+
+        assert tools.cancelled == ['c-1']
