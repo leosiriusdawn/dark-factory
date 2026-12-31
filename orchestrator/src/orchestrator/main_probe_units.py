@@ -1,4 +1,4 @@
-"""Which red lint and type units of a failing verify its test ids cannot explain, and whether bare main reproduces each."""
+"""Which red units of a failing verify its test ids can and cannot explain, and whether bare main reproduces the rest."""
 
 from __future__ import annotations
 
@@ -45,6 +45,19 @@ def lint_type_reds(units: Iterable[VerifyUnit] | None, modules: Iterable[str]) -
             return None
         reds[unit.unit] = unit.failure
     return reds or None
+
+
+def red_test_modules_only(units: Iterable[VerifyUnit] | None) -> frozenset[str] | None:
+    """The modules whose test leg ran red, when no other leg and no tree unit did; None otherwise.
+
+    :func:`lint_type_reds` cannot answer this: its None also covers a lint or
+    type red it cannot re-run. A red test-tier unit belongs to its module's leg.
+    """
+    reds = [unit for unit in units or () if unit.outcome is UnitOutcome.RAN_RED and unit.tier is not UnitTier.TEST]
+    test_modules = [
+        module for _, module, leg in _red_module_legs(reds) if leg not in ID_BLIND_LEGS and module != GLOBAL_MODULE
+    ]
+    return frozenset(test_modules) if test_modules and len(test_modules) == len(reds) else None
 
 
 class IdCoverage(Enum):
