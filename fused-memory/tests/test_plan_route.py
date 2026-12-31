@@ -46,8 +46,8 @@ def _load_plan_route_yaml(leaf: str, monkeypatch: pytest.MonkeyPatch, tmp_path: 
 
 
 class TestThePlanRoutesConfiguration:
-    """Each test sets or deletes OPENAI_PLAN_PROXY_URL itself: server/main.py's
-    import-time load_dotenv() can inject the main checkout's .env into this process.
+    """Each test sets or deletes OPENAI_PLAN_PROXY_URL itself: graphiti_core's import-time
+    load_dotenv() can inject the main checkout's .env into this process (task 10728).
     """
 
     def test_defaults(self, monkeypatch: pytest.MonkeyPatch) -> None:

@@ -45,10 +45,10 @@ Environment=PROJECT_ROOT=/home/leo/src/dark-factory
 Environment=TASKMASTER_DIR=/home/leo/src/dark-factory/taskmaster-ai
 # Defense-in-depth: pin mem0 Posthog telemetry OFF at the systemd/process layer.
 # mem0 telemetry historically spawned ~8000 threads/day and 1400% CPU (worst incident
-# class). The in-process load_dotenv() suppression in server/main.py works today but
-# is contingent on import ordering — a future refactor could silently re-enable it.
+# class). In-process, fused_memory/server/__main__.py loads .env before mem0 is
+# imported, but that turns telemetry off only if the .env sets MEM0_TELEMETRY.
 # This Environment= directive removes that dependency: systemd injects the var before
-# execve(), independent of Python startup order. Both mechanisms remain active
+# execve(), whatever the .env holds. Both mechanisms remain active
 # (belt-and-suspenders). NOTE: the live/deployed unit must carry this identical line.
 Environment=MEM0_TELEMETRY=false
 

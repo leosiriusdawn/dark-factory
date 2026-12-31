@@ -2,7 +2,7 @@
 
 Guards the operational guarantee that MEM0_TELEMETRY=false is pinned at the
 systemd/process layer — defense-in-depth so the telemetry-off guarantee does not
-depend solely on Python import ordering in server/main.py.
+depend solely on the .env that server/__main__.py loads.
 
 Also guards WatchdogSec=120 in both committed unit files (task 1731 palliative):
 ensures that even if the dedicated-thread heartbeat is delayed, systemd gives
@@ -77,9 +77,10 @@ class TestSystemdUnitMem0Telemetry:
         on a misplaced or commented-out line — so we parse section-by-section.
 
         Background: mem0's Posthog telemetry historically spawned ~8000 threads/day
-        and pegged CPU at 1400%. The in-process dotenv suppression in server/main.py
-        is contingent on import ordering. Pinning the var at the systemd layer removes
-        that fragile dependency (belt-and-suspenders; both mechanisms are kept active).
+        and pegged CPU at 1400%. The in-process suppression, the .env load in
+        server/__main__.py, is contingent on that .env setting the var. Pinning it at the
+        systemd layer removes that dependency (belt-and-suspenders; both mechanisms are
+        kept active).
         The live/deployed unit must carry this identical line.
 
         Scope note: this test pins the *checked-in example* file
