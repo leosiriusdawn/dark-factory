@@ -42,7 +42,7 @@ check changes. α's resolver keyword is `merge_cold`, no default.
 | Producers already know the kind | `orchestrator/src/orchestrator/merge_lane/gates.py::GateVerdict.block(emit_subtype: OutcomeKind)`; `merge_lane/types.py::OutcomeKind` (23 members, 4 non-terminal) | PASS (substrate; manual) |
 | The reason strings are a frozen contract | `plans/merge-lane-quality-prd.md` §Contract "Frozen public surface" | PASS (substrate) |
 | A producer-stated fact already rides `MergeOutcome` in this shape | `merge_lane/outcome_facts.py::MergeBlockCategory` carried as `MergeOutcome.block_category` (task 7302) | PASS (substrate) |
-| `TrainKind` exists and the formers set it | produced by β1; `class TrainKind` in types.py | PASS (β1 delivers) |
+| `TrainKind` exists and the formers set it | not built: only declared trains remain (esc-7860-1, task 13389), so it would have one value and no reader; check dropped under Leo's ruling on esc-9144-4 (2026-12-31) | DROPPED (manual) |
 | Workflow does not route on a reason prefix | produced by β1; `result\.reason\.startswith` absent from workflow.py | PASS (β1 delivers) |
 | No code routes on the coalesce id prefix | produced by β1; `startswith\(_COALESCE_TRAIN_ID_PREFIX\)` absent from worker.py | PASS (β1 delivers) |
 | Rejection: an unmapped prefix fails the equivalence table test | produced by β1; the table lives in `orchestrator/tests/test_outcome_kind.py` (boundary row 3) | PASS (β1 delivers) |
