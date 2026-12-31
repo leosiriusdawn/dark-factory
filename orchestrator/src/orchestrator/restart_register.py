@@ -3,7 +3,8 @@
 A register values every name its component holds restored, rebuilt, dropped or
 not scheduling state: INV-15 ``scheduling-state-survives-restart`` in
 ``docs/legibility/design-invariants.md``.  The registers are
-``merge_lane/restart_state.py`` and ``scheduler_restart_state.py``.
+``merge_lane/restart_state.py``, ``scheduler_restart_state.py`` and
+``harness_restart_state.py``.
 """
 from __future__ import annotations
 

@@ -595,13 +595,14 @@ name the code holds with no entry.
 - The scheduler and its collaborators:
   `orchestrator/src/orchestrator/scheduler_restart_state.py`, guarded by
   `orchestrator/tests/test_scheduler_restart_state.py`.
+- The state in the harness and `shared/` that answers the scheduler's
+  dispatch questions, such as the provider-health gate and the usage gate's
+  reserve refusal: `orchestrator/src/orchestrator/harness_restart_state.py`,
+  guarded by `orchestrator/tests/test_harness_restart_state.py`.
 
-The dispatch-gating state the scheduler reads through
-`orchestrator/src/orchestrator/scheduler.py::SchedulerCallbacks` (the
-provider-health gate and the usage gate's reserve refusal) is the harness's,
-and task 15763 inventories it. A `/review` finding on state a register
-declares is answered by its entry, not filed again. State a change ADDS is
-that change's own, and its entry lands in the same commit.
+A `/review` finding on state a register declares is answered by its entry,
+not filed again. State a change ADDS is that change's own, and its entry
+lands in the same commit.
 
 **House pattern**: (a) `orchestrator/src/orchestrator/guard_state.py::PersistentSet`
 for the write-on-every-mutation substrate. Its load fails open, which suits

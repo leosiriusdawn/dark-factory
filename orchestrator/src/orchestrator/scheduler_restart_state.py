@@ -7,10 +7,9 @@ restored, rebuilt, dropped or not scheduling state: INV-15
 ``orchestrator/tests/test_scheduler_restart_state.py`` reads the code for the
 names this register must cover.
 
-Two states the scheduler reads through ``scheduler.py::SchedulerCallbacks``
-are the harness's and have no entry here: the provider-health gate
-(``shared/src/shared/api_health.py::ApiHealthGate``) and the usage gate's
-reserve refusal.  Task 15763 inventories them.
+What the scheduler asks the harness, through ``scheduler.py::SchedulerCallbacks``
+and the gates the harness installs on it, is declared in
+``harness_restart_state.py``.
 """
 from __future__ import annotations
 
