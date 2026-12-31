@@ -206,6 +206,24 @@ class TestLeaving:
 
         await poll_responsive(lambda: not any(map(pid_running, pids)), label='the group to be gone')
 
+    async def test_by_a_cancellation_before_it_is_connected(
+        self, ssh: Callable[[str], None], tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        async def never(*_: object, **__: object) -> None:
+            await asyncio.Event().wait()
+
+        monkeypatch.setattr('orchestrator.agent_worker_ssh.open_pipes', never)
+        ssh(_DEAF)
+        connecting = asyncio.create_task(contextlib.AsyncExitStack().enter_async_context(
+            ssh_worker(_HOST, FACTORY, TransportPolicy())))
+        pids = await self._processes(tmp_path)
+
+        connecting.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await connecting
+
+        await poll_responsive(lambda: not any(map(pid_running, pids)), label='the group to be gone')
+
     @pytest.mark.parametrize('cancellations', [1, 2])
     async def test_by_a_cancellation(
         self, ssh: Callable[[str], None], tmp_path: Path, cancellations: int,
