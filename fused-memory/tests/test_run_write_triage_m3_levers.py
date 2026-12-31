@@ -439,6 +439,10 @@ class TestTheLeverArms:
             assert (arm.model, arm.effort) == ('gpt-6.1-sol', 'low')
             assert arm.prompt != _wording().F3P_JUDGE_SYSTEM_PROMPT
 
+    def test_the_shipped_judge_runs_lever_a1_as_the_study_measured_it(self) -> None:
+        assert _arm('a1-partial-dispute').prompt == write_triage_judge.JUDGE_SYSTEM_PROMPT
+        assert _mod().LEVER_EXEMPLARS['a1-partial-dispute'] == write_triage_judge.JUDGE_EXEMPLARS
+
     @pytest.mark.parametrize('name', _LEVERS)
     def test_each_lever_prompt_keeps_the_shipped_reply_contract(self, name: str) -> None:
         prompt = _arm(name).prompt
