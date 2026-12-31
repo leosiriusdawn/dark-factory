@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""List the escalation records an unidentified connection resolved, parked or promoted inside a window.
+"""List the authority-bearing escalation acts an unidentified connection made inside a window.
 
 Usage::
 
@@ -7,57 +7,51 @@ Usage::
         [--queue-dir DIR ...]
 
 ξ's read-only predicate for
-``plans/review-all-s2-typed-escalation-record-facts-prd.md`` ε / ξ. Since S2 ε,
-the escalation server stamps ``resolved_via`` on every record that a resolve, a
-park or a promote writes, and ``filed_via`` on the level-2 record a promote
-mints. ``unidentified`` means a header-less HTTP connection did it, and that
-connection was warned rather than refused. Before ο turns that warning into a
-refusal, this check names every such record, so that each connection can be
-given an ``X-Escalation-Identity`` header first.
+``plans/review-all-s2-typed-escalation-record-facts-prd.md`` ε / ξ. A header-less
+HTTP connection's authority-bearing call
+(``escalation/src/escalation/authority.py::AUTHORITY_BEARING``) succeeds with a
+warning until ο refuses it. Before ο lands, this check names every such act, so
+that each connection can be given an ``X-Escalation-Identity`` header first.
 
-A record is a finding when its ``resolved_via`` is ``unidentified``, or when it
-is a promote's mint (level ``escalation.models.PROMOTED_LEVEL`` with members)
-whose ``filed_via`` is ``unidentified``. Each finding line names which stamps
-matched. Any other ``filed_via`` is not a finding: a filing is never refused.
+It counts ``Escalation.unidentified_acts`` (task 15754): one entry per successful
+call, no-op repeats included, appended by
+``escalation/src/escalation/policy_gate.py::note_unidentified_act`` and never
+rewritten. Each entry is one finding line: its time, tool, action, the record's
+level when the call was made, and the record's id.
 
-What a green run does NOT cover, for ξ's and ο's authors to weigh:
+An act is in the window by its own ``at``, whatever was written to its record
+since. A record file untouched since the window opened is skipped unread: an
+in-window act would have rewritten it.
 
-- The annotation tools. ``stamp_triage``, ``amend_escalation``, ``declare_pin``
-  and ``claim_policy_class`` are authority-bearing
-  (``escalation/src/escalation/authority.py::AUTHORITY_BEARING``) but write no
-  channel stamp. Their only evidence is the WARNING line
-  ``escalation/src/escalation/policy_gate.py::with_identity_warning`` logs for
-  each warned call.
-- Restamped records. ``resolved_via`` is last-writer: an applied close of any
-  channel (an in-process close clears it, an identified one replaces it) and
-  an identified promote fold each overwrite an ``unidentified`` stamp. So an
-  unidentified park, or an unidentified promote that FOLDED into an existing
-  L2, leaves no record stamp once such a write follows it. Only a mint
-  survives this, through ``filed_via``, which nothing later rewrites. The same
-  WARNING line is the remaining evidence.
+What a green run presumes:
+
+- Every server writing these queues ran code that records acts for the whole
+  window. An older server leaves none, so restart the fleet before the window
+  opens.
+- A refused call leaves no act, and a header-less ``claim_policy_class`` or
+  ``release_policy_class`` is always refused.
+- An act the server applied but could not record is not here. That call's answer
+  carries ``identity_act_unrecorded``, and the server logged one ERROR line.
 
 It scans the queue of every root in ``shared.project_layout.KNOWN_PROJECT_ROOTS_ENV``
 (``shared.project_layout.escalation_queue_dir``), then each ``--queue-dir`` (a
 reconciliation queue, say). A known root without a queue is reported ``absent``
 and is not an error, but a run that scanned no queue at all exits 2 rather than
-vouch for nothing. A record is in the window when its FILE's mtime falls
-inside it. ``park`` writes none of the record's timestamps, so a field-based
-window would miss an unidentified park on an older record. Every resolve, park
-and promote is a file write, and a later rewrite (triage, a late capture) can
-only over-include. An in-window record that cannot be read or parsed
-(``escalation.scan.read_escalation_for_scan``'s ``unreadable`` and
-``unparsable``, an unknown ``CallerChannel`` value among them) is listed under
-its queue, because the check cannot say what it records.
+vouch for nothing. A record file changed inside the window that cannot be read or
+parsed (``escalation.scan.read_escalation_for_scan``'s ``unreadable`` and
+``unparsable``, a malformed act among them) is listed under its queue, because
+the check cannot say what it records.
 
 Exit codes:
 
-- 0: every queue scanned, every in-window record read, and none is a finding;
+- 0: every queue scanned, every record changed in the window read, and no act
+  is a finding;
 - 1: one or more findings, each listed under its queue (any unread record is
   listed too);
 - 2: usage error (``--window-secs`` not positive, a ``--queue-dir`` that is not
   a directory), or no queue was scanned;
-- 3: no finding, but one or more in-window records could not be read, so the
-  scan is incomplete.
+- 3: no finding, but one or more records changed in the window could not be
+  read, so the scan is incomplete.
 
 Read-only: it writes nothing anywhere.
 """
@@ -69,10 +63,11 @@ import os
 import time
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
 
 import _checkout as _checkout
-from escalation.models import PROMOTED_LEVEL, CallerChannel, Escalation
+from escalation.models import UnidentifiedAct
 from escalation.scan import iter_all_escalation_paths, read_escalation_for_scan
 from shared.project_layout import (
     KNOWN_PROJECT_ROOTS_ENV,
@@ -90,30 +85,21 @@ EXIT_INCOMPLETE = 3
 
 @dataclass(frozen=True)
 class Finding:
-    """One record an unidentified connection resolved, parked or promoted.
-
-    *stamps* names the channel fields that read ``unidentified``: ``resolved_via``,
-    ``filed_via`` (a promote's mint) or both.
-    """
+    """One authority-bearing act an unidentified connection made on one record."""
 
     record_id: str
-    level: int
-    status: str
-    resolution_action: str | None
-    resolved_by: str | None
-    stamps: tuple[str, ...]
+    act: UnidentifiedAct
 
     def line(self) -> str:
         return (
-            f'  {self.record_id} level={self.level} status={self.status} '
-            f'resolution_action={self.resolution_action} resolved_by={self.resolved_by} '
-            f'stamps={",".join(self.stamps)}'
+            f'  {self.act["at"]} {self.act["tool"]} action={self.act["action"]} '
+            f'level={self.act["level"]} record={self.record_id}'
         )
 
 
 @dataclass(frozen=True)
 class Unread:
-    """One in-window record file the check could not read or parse."""
+    """One record file changed in the window that the check could not read or parse."""
 
     path: Path
     reason: str
@@ -124,36 +110,22 @@ class Unread:
 
 @dataclass(frozen=True)
 class QueueScan:
-    """What one queue's in-window records say: the findings, and the records not read."""
+    """What one queue's records changed in the window say: the findings, and the records not read."""
 
     findings: tuple[Finding, ...]
     unread: tuple[Unread, ...]
 
 
-def unidentified_stamps(esc: Escalation) -> tuple[str, ...]:
-    """The channel stamps on *esc* that make it a finding; empty when it is none."""
-    stamps: list[str] = []
-    if (
-        esc.filed_via is CallerChannel.UNIDENTIFIED
-        and esc.level == PROMOTED_LEVEL and esc.members
-    ):
-        stamps.append('filed_via')
-    if esc.resolved_via is CallerChannel.UNIDENTIFIED:
-        stamps.append('resolved_via')
-    return tuple(stamps)
-
-
 def parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description=(
-            'List the escalation records an unidentified connection resolved, '
-            'parked or promoted inside the window (S2 ε / ξ). The annotation tools '
-            'leave no record stamp and are not covered. Read-only.'
+            'List the unidentified authority-bearing act(s) recorded on the escalation '
+            'records of each queue, windowed by each act\'s own time (S2 ε / ξ). Read-only.'
         ),
     )
     parser.add_argument(
         '--window-secs', type=int, required=True,
-        help='how far back to look, in seconds, by each record file\'s mtime',
+        help='how far back to look, in seconds, by each act\'s own time',
     )
     parser.add_argument(
         '--queue-dir', action='append', default=[], type=Path,
@@ -186,7 +158,11 @@ def discover_queues(
 
 
 def scan_queue(queue_dir: Path, *, since: float) -> QueueScan:
-    """The findings and unread records among *queue_dir*'s files changed at or after *since*."""
+    """The acts at or after *since* in *queue_dir*, and the records changed since then but not read.
+
+    The file mtime is only a prefilter: an act at or after *since* was written
+    then, so a file older than that cannot hold one.
+    """
     findings: list[Finding] = []
     unread: list[Unread] = []
     for path in iter_all_escalation_paths(queue_dir):
@@ -202,17 +178,10 @@ def scan_queue(queue_dir: Path, *, since: float) -> QueueScan:
             if reason != 'vanished':
                 unread.append(Unread(path=path, reason=reason))
             continue
-        stamps = unidentified_stamps(esc)
-        if not stamps:
-            continue
-        findings.append(Finding(
-            record_id=esc.id,
-            level=esc.level,
-            status=str(esc.status),
-            resolution_action=esc.resolution_action,
-            resolved_by=esc.resolved_by,
-            stamps=stamps,
-        ))
+        findings.extend(
+            Finding(record_id=esc.id, act=act) for act in esc.unidentified_acts
+            if datetime.fromisoformat(act['at']).timestamp() >= since
+        )
     return QueueScan(findings=tuple(findings), unread=tuple(unread))
 
 
@@ -230,7 +199,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         scan = scan_queue(queue_dir, since=since)
         total += len(scan.findings)
         unread += len(scan.unread)
-        header = f'{queue_dir}: {len(scan.findings)} unidentified resolve, park or promote record(s)'
+        header = f'{queue_dir}: {len(scan.findings)} unidentified authority-bearing act(s)'
         if scan.unread:
             header += f', {len(scan.unread)} record(s) not read'
         print(header)
@@ -248,17 +217,17 @@ def main(argv: Sequence[str] | None = None) -> int:
     not_read = f'; {unread} record(s) could not be read' if unread else ''
     if total:
         print(
-            f'{total} unidentified resolve, park or promote record(s) {window} '
+            f'{total} unidentified authority-bearing act(s) {window} '
             f'across {scanned} queues{not_read}',
         )
         return EXIT_FINDINGS
     if unread:
         print(
-            f'no unidentified resolve, park or promote found {window}, but the scan of '
+            f'no unidentified authority-bearing act found {window}, but the scan of '
             f'{scanned} queues is incomplete: {unread} record(s) could not be read',
         )
         return EXIT_INCOMPLETE
-    print(f'no unidentified resolve, park or promote found in {scanned} queues {window}')
+    print(f'no unidentified authority-bearing act found in {scanned} queues {window}')
     return EXIT_CLEAN
 
 

@@ -9,15 +9,17 @@ the residue verdict of :func:`~escalation.authority.residue_close_blockers` (tas
 12940) and the merge-halt verdict of :func:`~escalation.authority.halt_close_blockers`
 (task 14655) included, each a :class:`SeatClosePolicy` row walked by
 :func:`automated_seat_close_refusal`.
-:func:`perform_claim` and :func:`perform_release` are the two functions here
-that write: one stamps the claim through ``EscalationQueue.claim_policy_class``,
-the other clears it through ``EscalationQueue.release_policy_class`` (task 8477).
+Three functions here write: :func:`perform_claim` stamps the claim through
+``EscalationQueue.claim_policy_class``, :func:`perform_release` clears it through
+``EscalationQueue.release_policy_class`` (task 8477), and
+:func:`note_unidentified_act` records an act through
+``EscalationQueue.record_unidentified_act`` (task 15754).
 The rest read the state file at most.
 
-This module also shapes the identity warning (S2 PRD ε, row 18a):
-:func:`with_identity_warning` adds ``identity_warning`` to a successful
-authority-bearing answer given to an UNIDENTIFIED connection and logs one
-WARNING line, until ο turns the same text into a refusal.
+:func:`note_unidentified_act` also shapes the identity warning (S2 PRD ε, row
+18a): it adds ``identity_warning`` to a successful authority-bearing answer given
+to an UNIDENTIFIED connection and logs one WARNING line, until ο turns the same
+text into a refusal.
 """
 
 from __future__ import annotations
@@ -69,7 +71,19 @@ def _level_forbidden(detail: str) -> dict[str, Any]:
     return {'error': detail, 'code': 'level_forbidden'}
 
 
-def with_identity_warning(
+def _record_act(
+    queue: EscalationQueue, escalation_id: str, *, tool: str, action: str | None, level: int | None,
+) -> str | None:
+    """Record the act on *escalation_id*; None once it is on disk, else why it is not."""
+    try:
+        result = queue.record_unidentified_act(escalation_id, tool=tool, action=action, level=level)
+    except OSError as exc:
+        return f'{type(exc).__name__}: {exc}'
+    return None if result.outcome == 'mutated' else result.outcome
+
+
+def note_unidentified_act(
+    queue: EscalationQueue,
     payload: dict[str, Any],
     caller: CallerIdentity,
     *,
@@ -77,12 +91,19 @@ def with_identity_warning(
     action: str | None,
     level: int | None,
 ) -> dict[str, Any]:
-    """*payload*, plus ``identity_warning`` when it answers an UNIDENTIFIED authority-bearing success.
+    """*payload*, warned and recorded when it answers an UNIDENTIFIED authority-bearing success.
 
     A refusal (``'error'`` or ``'code'`` in *payload*) carries its own message and
     is returned unchanged, as is any answer
-    :func:`~escalation.authority.identity_required_refusal` does not cover. A
-    warned answer logs one WARNING line naming *tool*, *action* and *level*.
+    :func:`~escalation.authority.identity_required_refusal` does not cover. For the
+    rest, the act is appended to the ``unidentified_acts`` of the record
+    ``payload['id']`` names, one WARNING line names *tool*, *action* and *level*,
+    and the answer gains ``identity_warning``.
+
+    It never raises for a record it could not write: the act is already applied,
+    so failing the call would report a refusal that did not happen. The answer
+    then also carries ``identity_act_unrecorded``, the reason, and one ERROR line
+    names the record.
     """
     if 'error' in payload or 'code' in payload:
         return payload
@@ -94,7 +115,17 @@ def with_identity_warning(
         'identity denial lands',
         tool, action, level,
     )
-    return {**payload, 'identity_warning': refusal.message()}
+    answer = {**payload, 'identity_warning': refusal.message()}
+    escalation_id = payload['id']
+    unrecorded = _record_act(queue, escalation_id, tool=tool, action=action, level=level)
+    if unrecorded is None:
+        return answer
+    logger.error(
+        'the act %s(action=%r, level=%r) on %s was applied but not recorded in its '
+        'unidentified_acts: %s',
+        tool, action, level, escalation_id, unrecorded,
+    )
+    return {**answer, 'identity_act_unrecorded': unrecorded}
 
 
 def read_class_states(queue_dir: Path) -> Mapping[str, ClassSwitch] | PolicyStateUnreadable:

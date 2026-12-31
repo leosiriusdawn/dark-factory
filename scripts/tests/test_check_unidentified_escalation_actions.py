@@ -1,15 +1,15 @@
 """Tests for scripts/check_unidentified_escalation_actions.py, ξ's read-only predicate (S2 ε).
 
 PRD ``plans/review-all-s2-typed-escalation-record-facts-prd.md`` ε / ξ: before ο
-turns an unidentified resolve, park or promote into a refusal, this check lists
-every escalation record whose file changed inside the window and whose
-``resolved_via`` is ``unidentified``, or which a header-less promote minted
-(``filed_via`` ``unidentified`` on a level-2 record with members), per queue.
-It refuses to vouch for a scan that read nothing, or that could not read a
-record in the window. It writes nothing.
+turns an unidentified authority-bearing act into a refusal, this check lists, per
+queue, every act in a record's ``unidentified_acts`` whose own ``at`` is inside
+the window (task 15754), whatever was written to the record since. It refuses to
+vouch for a scan that read nothing, or that could not read a record in the
+window. It writes nothing.
 
-The records are written through a real ``EscalationQueue``: resolve, park and
-a legacy close stamp ``resolved_via`` exactly as the escalation server does.
+The records and acts are written through a real ``EscalationQueue``. That the
+escalation server records an act for every such call, and that this script lists
+it, is tested over HTTP in ``escalation/tests/test_caller_identity_http.py``.
 """
 
 from __future__ import annotations
@@ -20,6 +20,7 @@ import subprocess
 import sys
 import time
 from collections.abc import Iterator
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import check_unidentified_escalation_actions as check
@@ -61,6 +62,15 @@ def _submit(queue: EscalationQueue, task_id: str, *, level: int = 0) -> Escalati
 def _path_of(queue_dir: Path, escalation_id: str) -> Path:
     (path,) = [p for p in iter_all_escalation_paths(queue_dir) if p.stem == escalation_id]
     return path
+
+
+def _backdate_act(path: Path, secs: int, *, index: int = 0) -> None:
+    """Move one recorded act *secs* into the past; the file's own mtime stays now."""
+    record = json.loads(path.read_text())
+    record['unidentified_acts'][index]['at'] = (
+        datetime.now(UTC) - timedelta(seconds=secs)
+    ).isoformat()
+    path.write_text(json.dumps(record))
 
 
 def _snapshot(*roots: Path) -> dict[Path, tuple[bytes, int]]:
@@ -112,18 +122,21 @@ def queues(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> _Queues:
 
 @pytest.fixture
 def seeded(queues: _Queues) -> dict[str, Escalation]:
-    """Unidentified hits in both queues, and every kind of record the check must not list."""
+    """An in-window act in both queues, and every kind of record the check must not list."""
     records: dict[str, Escalation] = {}
 
-    records['resolved'] = _submit(queues.project, 'task-unidentified-resolve')
+    records['closed'] = _submit(queues.project, 'task-unidentified-close')
     queues.project.resolve(
-        records['resolved'].id, 'closed', dismiss=True, resolution_action='close_only',
+        records['closed'].id, 'closed', dismiss=True, resolution_action='close_only',
         resolved_by='steward', resolved_via=CallerChannel.UNIDENTIFIED,
     )
-    records['parked'] = _submit(queues.recon, 'task-unidentified-park', level=1)
-    queues.recon.park(
-        records['parked'].id, 'parked for a human',
-        resolved_by='escalation-watcher', resolved_via=CallerChannel.UNIDENTIFIED,
+    queues.project.record_unidentified_act(
+        records['closed'].id, tool='resolve_issue', action='close_only', level=0,
+    )
+    records['triaged'] = _submit(queues.recon, 'task-unidentified-triage', level=1)
+    queues.recon.stamp_triage(records['triaged'].id, triaged_by='probe')
+    queues.recon.record_unidentified_act(
+        records['triaged'].id, tool='stamp_triage', action=None, level=1,
     )
 
     records['identified'] = _submit(queues.project, 'task-identified-resolve')
@@ -140,41 +153,59 @@ def seeded(queues: _Queues) -> dict[str, Escalation]:
     queues.project.resolve(records['legacy'].id, 'closed', resolved_by='steward')
 
     records['old'] = _submit(queues.recon, 'task-unidentified-old')
-    queues.recon.resolve(
-        records['old'].id, 'closed', resolved_by='steward',
-        resolved_via=CallerChannel.UNIDENTIFIED,
+    queues.recon.record_unidentified_act(
+        records['old'].id, tool='amend_escalation', action=None, level=0,
     )
     old_path = _path_of(queues.recon_dir, records['old'].id)
+    _backdate_act(old_path, _TWO_DAYS)
     then = time.time() - _TWO_DAYS
     os.utime(old_path, (then, then))
     return records
 
 
-def test_in_window_unidentified_actions_are_listed_per_queue(
+def test_in_window_unidentified_acts_are_listed_per_queue(
     queues: _Queues, seeded: dict[str, Escalation], capsys: pytest.CaptureFixture[str],
 ) -> None:
     rc = check.main(['--window-secs', _WINDOW, '--queue-dir', str(queues.recon_dir)])
 
     out = capsys.readouterr().out
     assert rc == 1, out
-    expected = {
-        queues.project_dir: [(seeded['resolved'], queues.project)],
-        queues.recon_dir: [(seeded['parked'], queues.recon)],
-    }
-    for queue_dir, hits in expected.items():
-        _header, lines = _block_for(out, queue_dir)
-        assert len(lines) == len(hits), (queue_dir, lines)
-        for (record, queue), line in zip(hits, lines, strict=True):
-            stored = queue.get(record.id)
-            assert stored is not None
-            assert record.id in line
-            for fact in (
-                str(stored.level), str(stored.status), str(stored.resolution_action),
-                str(stored.resolved_by),
-            ):
-                assert fact in line, (fact, line)
+    for queue, queue_dir, name in (
+        (queues.project, queues.project_dir, 'closed'),
+        (queues.recon, queues.recon_dir, 'triaged'),
+    ):
+        stored = queue.get(seeded[name].id)
+        assert stored is not None
+        (act,) = stored.unidentified_acts
+        header, lines = _block_for(out, queue_dir)
+        assert '1 unidentified authority-bearing act(s)' in header, header
+        assert [line.split() for line in lines] == [[
+            act['at'], act['tool'], f'action={act["action"]}', f'level={act["level"]}',
+            f'record={stored.id}',
+        ]]
+    assert '2 unidentified authority-bearing act(s)' in out.strip().splitlines()[-1], out
     for name in ('identified', 'in_process', 'legacy', 'old'):
         assert seeded[name].id not in out, (name, out)
+
+
+def test_each_in_window_act_on_a_record_is_its_own_line(
+    queues: _Queues, capsys: pytest.CaptureFixture[str],
+) -> None:
+    esc = _submit(queues.project, 'task-two-acts', level=1)
+    for tool in ('stamp_triage', 'declare_pin'):
+        queues.project.record_unidentified_act(esc.id, tool=tool, action=None, level=1)
+
+    assert check.main(['--window-secs', _WINDOW]) == 1
+    _header, lines = _block_for(capsys.readouterr().out, queues.project_dir)
+    assert len(lines) == 2, lines
+    assert 'stamp_triage' in lines[0] and 'declare_pin' in lines[1], lines
+
+    _backdate_act(_path_of(queues.project_dir, esc.id), _TWO_DAYS, index=0)
+
+    assert check.main(['--window-secs', _WINDOW]) == 1
+    _header, lines = _block_for(capsys.readouterr().out, queues.project_dir)
+    (line,) = lines
+    assert 'declare_pin' in line, line
 
 
 def test_no_unidentified_action_exits_zero_with_a_summary_line(
@@ -190,8 +221,7 @@ def test_no_unidentified_action_exits_zero_with_a_summary_line(
     out = capsys.readouterr().out
     assert rc == 0, out
     last = out.strip().splitlines()[-1]
-    assert 'no unidentified resolve, park or promote' in last, last
-    assert 'authority-bearing' not in out, out
+    assert 'no unidentified authority-bearing act' in last, last
     assert '2 queues' in last, last
 
 
@@ -267,6 +297,12 @@ def _unknown_channel(path: Path) -> None:
     path.write_text(json.dumps(record))
 
 
+def _malformed_act(path: Path) -> None:
+    record = json.loads(path.read_text())
+    record['unidentified_acts'] = [{'tool': 'stamp_triage'}]
+    path.write_text(json.dumps(record))
+
+
 def _not_json(path: Path) -> None:
     path.write_text('{not json')
 
@@ -277,6 +313,7 @@ def _unreadable(path: Path) -> None:
 
 _UNREAD = {
     'unknown-channel': (_unknown_channel, 'unparsable'),
+    'malformed-act': (_malformed_act, 'unparsable'),
     'not-json': (_not_json, 'unparsable'),
     'unreadable': (_unreadable, 'unreadable'),
 }
@@ -316,9 +353,7 @@ def test_an_unread_record_beside_a_finding_still_exits_1_and_is_listed(
 ) -> None:
     path, reason = unread_record
     hit = _submit(queues.recon, 'task-unidentified-beside-unread')
-    queues.recon.resolve(
-        hit.id, 'closed', resolved_by='steward', resolved_via=CallerChannel.UNIDENTIFIED,
-    )
+    queues.recon.record_unidentified_act(hit.id, tool='stamp_triage', action=None, level=0)
 
     rc = check.main(['--window-secs', _WINDOW, '--queue-dir', str(queues.recon_dir)])
 
@@ -345,10 +380,8 @@ def test_an_out_of_window_unread_record_is_not_read(
     assert str(path) not in out, out
 
 
-def _mint_l2(
-    queue: EscalationQueue, task_id: str, *, filed_via: CallerChannel, members: list[str],
-) -> Escalation:
-    """A level-2 record as a promote's create step writes it: members, filed_via and resolved_via."""
+def _mint_l2(queue: EscalationQueue, task_id: str, *, members: list[str]) -> Escalation:
+    """A level-2 record as a header-less promote leaves it: members, both channel stamps and the act."""
     esc = Escalation(
         id=queue.make_id(task_id),
         task_id=task_id,
@@ -359,28 +392,28 @@ def _mint_l2(
         category='design_concern',
         members=members,
         root_cause=f'root cause of {task_id}',
-        filed_via=filed_via,
-        resolved_via=filed_via,
+        filed_via=CallerChannel.UNIDENTIFIED,
+        resolved_via=CallerChannel.UNIDENTIFIED,
     )
     queue.submit(esc)
+    queue.record_unidentified_act(esc.id, tool='promote_to_l2', action=None, level=PROMOTED_LEVEL)
     return esc
 
 
+def _identified_fold(queue: EscalationQueue, l2_id: str) -> None:
+    member = _submit(queue, 'task-member-second', level=1)
+    queue.add_members_to_l2(l2_id, [member.id], resolved_via=CallerChannel.IDENTIFIED)
+
+
 @pytest.mark.parametrize('later', ['identified-fold', 'identified-close', 'in-process-close'])
-def test_a_header_less_promote_mint_is_listed_after_a_later_write_restamps_it(
+def test_a_header_less_promote_is_listed_after_a_later_write_restamps_the_l2(
     queues: _Queues, capsys: pytest.CaptureFixture[str], later: str,
 ) -> None:
-    """resolved_via is last-writer; the mint's filed_via is never rewritten, so the mint stays visible."""
+    """resolved_via is last-writer; the act is not, so the promote stays visible."""
     first = _submit(queues.project, 'task-member-first', level=1)
-    l2 = _mint_l2(
-        queues.project, 'task-header-less-mint', filed_via=CallerChannel.UNIDENTIFIED,
-        members=[first.id],
-    )
+    l2 = _mint_l2(queues.project, 'task-header-less-mint', members=[first.id])
     if later == 'identified-fold':
-        second = _submit(queues.project, 'task-member-second', level=1)
-        queues.project.add_members_to_l2(
-            l2.id, [second.id], resolved_via=CallerChannel.IDENTIFIED,
-        )
+        _identified_fold(queues.project, l2.id)
     elif later == 'identified-close':
         queues.project.resolve(
             l2.id, 'decided', resolved_by='interactive', resolution_class='benign',
@@ -391,7 +424,6 @@ def test_a_header_less_promote_mint_is_listed_after_a_later_write_restamps_it(
     stored = queues.project.get(l2.id)
     assert stored is not None
     assert stored.resolved_via is not CallerChannel.UNIDENTIFIED
-    assert stored.filed_via is CallerChannel.UNIDENTIFIED
 
     rc = check.main(['--window-secs', _WINDOW])
 
@@ -399,34 +431,67 @@ def test_a_header_less_promote_mint_is_listed_after_a_later_write_restamps_it(
     assert rc == 1, out
     _header, lines = _block_for(out, queues.project_dir)
     (line,) = lines
-    assert l2.id in line and 'filed_via' in line, line
+    assert l2.id in line and 'promote_to_l2' in line, line
 
 
-@pytest.mark.parametrize(
-    ('level', 'members', 'filed_via'),
-    [
-        (PROMOTED_LEVEL, [], CallerChannel.UNIDENTIFIED),
-        (PROMOTED_LEVEL, ['esc-member-1'], CallerChannel.IDENTIFIED),
-        (PROMOTED_LEVEL, ['esc-member-1'], CallerChannel.IN_PROCESS),
-        (1, ['esc-member-1'], CallerChannel.UNIDENTIFIED),
-    ],
-    ids=['level-2-without-members', 'identified-mint', 'in-process-mint', 'level-1'],
-)
-def test_a_filing_that_is_not_a_header_less_promote_mint_is_not_listed(
+def test_a_header_less_park_is_listed_after_an_identified_close(
     queues: _Queues, capsys: pytest.CaptureFixture[str],
-    level: int, members: list[str], filed_via: CallerChannel,
 ) -> None:
-    """A header-less filing is never refused, so only a promote's mint counts by filed_via."""
+    esc = _submit(queues.project, 'task-parked-then-closed', level=1)
+    queues.project.park(esc.id, 'for a human', resolved_via=CallerChannel.UNIDENTIFIED)
+    queues.project.record_unidentified_act(esc.id, tool='resolve_issue', action='park', level=1)
+    queues.project.resolve(
+        esc.id, 'decided', resolved_by='interactive', resolution_class='benign',
+        resolved_via=CallerChannel.IDENTIFIED,
+    )
+
+    rc = check.main(['--window-secs', _WINDOW])
+
+    out = capsys.readouterr().out
+    assert rc == 1, out
+    _header, lines = _block_for(out, queues.project_dir)
+    (line,) = lines
+    assert esc.id in line and 'action=park' in line, line
+
+
+@pytest.mark.parametrize('act', ['stamp_triage', 'promote_to_l2'])
+def test_an_old_act_on_a_record_touched_in_window_is_not_listed(
+    queues: _Queues, capsys: pytest.CaptureFixture[str], act: str,
+) -> None:
+    """The window is the act's own time: a later identified write does not bring an old act back."""
+    if act == 'promote_to_l2':
+        first = _submit(queues.project, 'task-member-first', level=1)
+        esc = _mint_l2(queues.project, 'task-old-mint', members=[first.id])
+    else:
+        esc = _submit(queues.project, 'task-old-triage', level=1)
+        queues.project.record_unidentified_act(esc.id, tool='stamp_triage', action=None, level=1)
+    path = _path_of(queues.project_dir, esc.id)
+    _backdate_act(path, _TWO_DAYS)
+    if act == 'promote_to_l2':
+        _identified_fold(queues.project, esc.id)
+    else:
+        queues.project.stamp_triage(esc.id, triaged_by='interactive')
+    assert path.stat().st_mtime > time.time() - int(_WINDOW), 'precondition: touched in window'
+
+    rc = check.main(['--window-secs', _WINDOW])
+
+    out = capsys.readouterr().out
+    assert rc == 0, out
+    assert esc.id not in out, out
+
+
+def test_a_header_less_filing_is_not_listed(
+    queues: _Queues, capsys: pytest.CaptureFixture[str],
+) -> None:
+    """A filing is never refused for want of an identity, so its channel stamp is no act."""
     esc = Escalation(
         id=queues.project.make_id('task-filing'),
         task_id='task-filing',
-        agent_role='harness-sentinel',
-        level=level,
-        summary='a filing, not a promote',
+        agent_role='implementer',
+        summary='a header-less filing',
         severity='blocking',
         category='design_concern',
-        members=members,
-        filed_via=filed_via,
+        filed_via=CallerChannel.UNIDENTIFIED,
     )
     queues.project.submit(esc)
 

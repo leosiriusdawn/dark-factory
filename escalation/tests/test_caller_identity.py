@@ -8,7 +8,9 @@ S3 κ's raw header reader). The parse answers a frozen ``CallerIdentity``:
 the asserted identity, the levels restriction and the ``CallerChannel`` the
 call arrived on. ``caller_channel`` is the never-raising half that filings use.
 The record side is here too: ``Escalation.filed_via`` / ``resolved_via`` /
-``resolver_detail``.
+``resolver_detail``, and ``Escalation.unidentified_acts``, the append-only list
+``EscalationQueue.record_unidentified_act`` alone writes, on behalf of
+``escalation/src/escalation/policy_gate.py::note_unidentified_act``.
 
 This module also holds the ONE independent restatement of the external wire
 values. Deployed MCP configs and archived ``resolved_by`` values spell them, so
@@ -21,12 +23,15 @@ names as literals; every other test builds its keys from
 from __future__ import annotations
 
 import dataclasses
+import logging
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
 import pytest
 from _escalation_seed import seed_escalation
 
+from escalation.authority import IdentityRequired
 from escalation.filing import EscalationDraft, EscalationFiler, Filed, FilingPolicy, TaskSubject
 from escalation.models import (
     IDENTITY_HEADER,
@@ -40,7 +45,8 @@ from escalation.models import (
     caller_channel,
     parse_caller_identity,
 )
-from escalation.queue import EscalationQueue
+from escalation.policy_gate import note_unidentified_act
+from escalation.queue import EscalationQueue, MutationResult
 
 _LEVELS = LEVELS_HEADER.lower()
 _IDENTITY = IDENTITY_HEADER.lower()
@@ -191,6 +197,67 @@ def test_legacy_dict_rehydrates_with_channel_fields_none() -> None:
 
 
 # ---------------------------------------------------------------------------
+# Escalation.unidentified_acts
+# ---------------------------------------------------------------------------
+
+
+def _act(**overrides: Any) -> dict[str, Any]:
+    return {
+        'tool': 'resolve_issue', 'action': 'close_only', 'level': 0,
+        'at': '2026-12-31T10:00:00+00:00', **overrides,
+    }
+
+
+def _act_without(key: str) -> dict[str, Any]:
+    act = _act()
+    del act[key]
+    return act
+
+
+def test_unidentified_acts_default_to_empty() -> None:
+    assert _record().unidentified_acts == []
+
+
+def test_a_legacy_dict_rehydrates_with_no_unidentified_acts() -> None:
+    data = _record().to_dict()
+    del data['unidentified_acts']
+    assert Escalation.from_dict(data).unidentified_acts == []
+
+
+def test_unidentified_acts_survive_a_json_round_trip() -> None:
+    acts = [_act(), _act(tool='promote_to_l2', action=None, level=None)]
+    back = Escalation.from_json(_record(unidentified_acts=acts).to_json())
+    assert back.unidentified_acts == acts
+
+
+@pytest.mark.parametrize(
+    ('acts', 'field_name'),
+    [
+        ({'tool': 'resolve_issue'}, 'unidentified_acts'),
+        (None, 'unidentified_acts'),
+        (['resolve_issue'], 'unidentified_acts[0]'),
+        ([_act_without('tool')], 'unidentified_acts[0].tool'),
+        ([_act(tool=7)], 'unidentified_acts[0].tool'),
+        ([_act(action=7)], 'unidentified_acts[0].action'),
+        ([_act(level='1')], 'unidentified_acts[0].level'),
+        ([_act(level=True)], 'unidentified_acts[0].level'),
+        ([_act_without('at')], 'unidentified_acts[0].at'),
+        ([_act(at='yesterday')], 'unidentified_acts[0].at'),
+        ([_act(at='2026-12-31T10:00:00')], 'unidentified_acts[0].at'),
+        ([_act(), _act(at=7)], 'unidentified_acts[1].at'),
+    ],
+    ids=[
+        'not-a-list', 'null', 'entry-not-a-dict', 'tool-missing', 'tool-not-str', 'action-not-str',
+        'level-str', 'level-bool', 'at-missing', 'at-not-iso', 'at-without-offset', 'second-entry',
+    ],
+)
+def test_a_malformed_unidentified_act_names_its_fault(acts: object, field_name: str) -> None:
+    with pytest.raises(UnknownEscalationValue) as excinfo:
+        _record(unidentified_acts=acts)
+    assert excinfo.value.field == field_name
+
+
+# ---------------------------------------------------------------------------
 # The store and the filing door write the channel facts (S2 ε, C6).
 # ---------------------------------------------------------------------------
 
@@ -316,6 +383,174 @@ class TestStoreStampsTheChannel:
         assert record.resolved_by == 'moot-sweep'
         assert record.resolved_via is None
         assert record.resolver_detail is None
+
+
+class TestStoreRecordsUnidentifiedActs:
+    def test_an_act_on_a_pending_record_is_appended_and_nothing_else_moves(self, tmp_path: Path) -> None:
+        queue = EscalationQueue(tmp_path)
+        esc = _seed(queue, level=1, task_id='15754')
+        before = _stored(queue, esc.id).to_dict()
+
+        started = datetime.now(UTC)
+        result = queue.record_unidentified_act(esc.id, tool='stamp_triage', action=None, level=1)
+        ended = datetime.now(UTC)
+
+        assert result.outcome == 'mutated'
+        after = _stored(queue, esc.id).to_dict()
+        (act,) = after.pop('unidentified_acts')
+        at = act.pop('at')
+        assert act == {'tool': 'stamp_triage', 'action': None, 'level': 1}
+        assert started <= datetime.fromisoformat(at) <= ended
+        assert before.pop('unidentified_acts') == []
+        assert after == before, 'recording an act must move no other field, updated_at included'
+
+    def test_a_second_act_is_appended_after_the_first(self, tmp_path: Path) -> None:
+        queue = EscalationQueue(tmp_path)
+        esc = _seed(queue, level=1, task_id='15754')
+        queue.record_unidentified_act(esc.id, tool='stamp_triage', action=None, level=1)
+        (first,) = _stored(queue, esc.id).unidentified_acts
+        queue.record_unidentified_act(esc.id, tool='resolve_issue', action='park', level=1)
+        acts = _stored(queue, esc.id).unidentified_acts
+        assert acts[0] == first
+        assert [(act['tool'], act['action'], act['level']) for act in acts] == [
+            ('stamp_triage', None, 1), ('resolve_issue', 'park', 1),
+        ]
+
+    def test_an_act_on_a_closed_record_lands_on_the_archived_file(self, tmp_path: Path) -> None:
+        queue = EscalationQueue(tmp_path)
+        esc = _seed(queue, level=0, task_id='15754')
+        queue.resolve(esc.id, 'r', resolved_by='steward', resolved_via=CallerChannel.UNIDENTIFIED)
+        assert not (tmp_path / f'{esc.id}.json').exists(), 'precondition: the close archived it'
+
+        result = queue.record_unidentified_act(
+            esc.id, tool='resolve_issue', action='close_only', level=0,
+        )
+
+        assert result.outcome == 'mutated'
+        assert not (tmp_path / f'{esc.id}.json').exists(), 'archived record resurrected into the root'
+        record = _stored(queue, esc.id)
+        assert record.status == 'resolved'
+        assert [act['action'] for act in record.unidentified_acts] == ['close_only']
+
+    def test_later_identified_writes_keep_the_act(self, tmp_path: Path) -> None:
+        queue = EscalationQueue(tmp_path)
+        esc = _seed(queue, level=1, task_id='15754')
+        queue.record_unidentified_act(esc.id, tool='declare_pin', action=None, level=1)
+        recorded = _stored(queue, esc.id).unidentified_acts
+        assert len(recorded) == 1
+
+        queue.stamp_triage(esc.id, triaged_by='interactive', triage_note='n')
+        assert _stored(queue, esc.id).unidentified_acts == recorded
+        queue.resolve(
+            esc.id, 'r', resolved_by='interactive', resolved_via=CallerChannel.IDENTIFIED,
+        )
+        assert _stored(queue, esc.id).unidentified_acts == recorded
+
+    def test_an_unknown_id_is_not_found_and_creates_no_record(self, tmp_path: Path) -> None:
+        queue = EscalationQueue(tmp_path)
+        result = queue.record_unidentified_act(
+            'esc-absent-1', tool='stamp_triage', action=None, level=1,
+        )
+        assert result.outcome == 'not_found'
+        assert result.record is None
+        assert list(tmp_path.rglob('*.json')) == []
+
+
+_UNIDENTIFIED = CallerIdentity(None, None, CallerChannel.UNIDENTIFIED)
+_IDENTIFIED = CallerIdentity('interactive', None, CallerChannel.IDENTIFIED)
+_IN_PROCESS = CallerIdentity(None, None, CallerChannel.IN_PROCESS)
+
+
+class _RaisingActQueue(EscalationQueue):
+    def record_unidentified_act(
+        self, escalation_id: str, *, tool: str, action: str | None, level: int | None,
+    ) -> MutationResult:
+        raise OSError('disk gone')
+
+
+def _messages(caplog: pytest.LogCaptureFixture, level: int, *named: str) -> list[str]:
+    """The messages logged at *level* that contain every string in *named*."""
+    return [
+        record.getMessage() for record in caplog.records
+        if record.levelno == level and all(name in record.getMessage() for name in named)
+    ]
+
+
+class TestNoteUnidentifiedAct:
+    def test_an_unidentified_success_is_warned_and_recorded_once(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        queue = EscalationQueue(tmp_path)
+        payload = _seed(queue, level=1, task_id='15754').to_dict()
+        with caplog.at_level(logging.WARNING):
+            answer = note_unidentified_act(
+                queue, payload, _UNIDENTIFIED, tool='stamp_triage', action=None, level=1,
+            )
+        assert answer == {
+            **payload, 'identity_warning': IdentityRequired('stamp_triage', None, 1).message(),
+        }
+        (act,) = _stored(queue, payload['id']).unidentified_acts
+        assert (act['tool'], act['action'], act['level']) == ('stamp_triage', None, 1)
+        assert len(_messages(caplog, logging.WARNING, 'stamp_triage')) == 1, caplog.messages
+        assert not _messages(caplog, logging.ERROR), caplog.messages
+
+    @pytest.mark.parametrize(
+        'refusal',
+        [{'error': 'not found'}, {'status': 'refused', 'code': 'info_only_cluster'}],
+        ids=['error', 'code-only'],
+    )
+    def test_a_refusal_is_returned_unchanged_and_records_nothing(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture, refusal: dict[str, Any],
+    ) -> None:
+        queue = EscalationQueue(tmp_path)
+        esc = _seed(queue, level=1, task_id='15754')
+        with caplog.at_level(logging.WARNING):
+            answer = note_unidentified_act(
+                queue, dict(refusal), _UNIDENTIFIED, tool='promote_to_l2', action=None, level=2,
+            )
+        assert answer == refusal
+        assert _stored(queue, esc.id).unidentified_acts == []
+        assert caplog.messages == []
+
+    @pytest.mark.parametrize(
+        ('caller', 'tool'),
+        [
+            (_IDENTIFIED, 'stamp_triage'), (_IN_PROCESS, 'stamp_triage'),
+            (_UNIDENTIFIED, 'escalate_info'),
+        ],
+        ids=['identified', 'in-process', 'not-authority-bearing'],
+    )
+    def test_an_act_that_needs_no_identity_is_returned_unchanged_and_not_recorded(
+        self, tmp_path: Path, caller: CallerIdentity, tool: str,
+    ) -> None:
+        queue = EscalationQueue(tmp_path)
+        payload = _seed(queue, level=1, task_id='15754').to_dict()
+        answer = note_unidentified_act(queue, dict(payload), caller, tool=tool, action=None, level=1)
+        assert answer == payload
+        assert _stored(queue, payload['id']).unidentified_acts == []
+
+    @pytest.mark.parametrize(
+        ('queue_type', 'escalation_id', 'reason'),
+        [
+            (EscalationQueue, 'esc-absent-1', 'not_found'),
+            (_RaisingActQueue, 'esc-present-1', 'disk gone'),
+        ],
+        ids=['record-gone', 'write-raises'],
+    )
+    def test_an_act_that_cannot_be_recorded_is_said_in_the_answer_and_logged(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture,
+        queue_type: type[EscalationQueue], escalation_id: str, reason: str,
+    ) -> None:
+        """The act is already applied, so the call still succeeds, and says its record is missing."""
+        with caplog.at_level(logging.WARNING):
+            answer = note_unidentified_act(
+                queue_type(tmp_path), {'id': escalation_id}, _UNIDENTIFIED,
+                tool='declare_pin', action=None, level=1,
+            )
+        assert answer['id'] == escalation_id
+        assert answer['identity_warning'] == IdentityRequired('declare_pin', None, 1).message()
+        assert reason in answer['identity_act_unrecorded']
+        assert len(_messages(caplog, logging.ERROR, escalation_id, 'declare_pin')) == 1, caplog.messages
 
 
 _REQUIRED_DRAFT: dict[str, Any] = {

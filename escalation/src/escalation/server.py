@@ -157,11 +157,11 @@ from escalation.note_to_file import note_to_file_refusal
 from escalation.pins import classify_pins
 from escalation.policy_gate import (
     cascade_candidates,
+    note_unidentified_act,
     perform_claim,
     perform_release,
     queue_kind_of,
     read_class_states,
-    with_identity_warning,
 )
 from escalation.project_root_guard import ProjectRootGuard, project_root_mismatch
 from escalation.queue import (
@@ -2729,7 +2729,8 @@ def create_server(
         record's ``resolver_detail``. The record's ``resolved_via`` stamps the
         caller's channel. A success answered to an UNIDENTIFIED (header-less HTTP)
         connection also carries ``identity_warning``, the text that explains how
-        to add the header (S2 PRD ε, warn only until ο).
+        to add the header (S2 PRD ε, warn only until ο), and the act is recorded in
+        the record's ``unidentified_acts`` (task 15754).
         ``resolution_turns`` records how many conversation turns resolution took.
 
         ``granted_files`` (task 2505): an optional structured scope-expansion
@@ -3044,8 +3045,8 @@ def create_server(
                 )
             case unhandled:
                 assert_never(unhandled)
-        return with_identity_warning(
-            answer, ctx.caller, tool='resolve_issue', action=action, level=ctx.rec.level,
+        return note_unidentified_act(
+            queue, answer, ctx.caller, tool='resolve_issue', action=action, level=ctx.rec.level,
         )
 
     @mcp.tool()
@@ -3435,8 +3436,8 @@ def create_server(
         esc = queue.stamp_triage(escalation_id, triaged_by=triaged_by, triage_note=triage_note)
         if esc is None:
             return {'error': f'Escalation {escalation_id} not found or not pending'}
-        return with_identity_warning(
-            esc.to_dict(), caller, tool='stamp_triage', action=None, level=esc.level,
+        return note_unidentified_act(
+            queue, esc.to_dict(), caller, tool='stamp_triage', action=None, level=esc.level,
         )
 
     @mcp.tool()
@@ -3488,8 +3489,8 @@ def create_server(
             ),
             tool='claim_policy_class', identity=identity, escalation_id=escalation_id,
         )
-        return with_identity_warning(
-            answer, caller, tool='claim_policy_class', action=None, level=answer.get('level'),
+        return note_unidentified_act(
+            queue, answer, caller, tool='claim_policy_class', action=None, level=answer.get('level'),
         )
 
     @mcp.tool()
@@ -3514,8 +3515,8 @@ def create_server(
             ),
             tool='release_policy_class', identity=identity, escalation_id=escalation_id,
         )
-        return with_identity_warning(
-            answer, caller, tool='release_policy_class', action=None, level=answer.get('level'),
+        return note_unidentified_act(
+            queue, answer, caller, tool='release_policy_class', action=None, level=answer.get('level'),
         )
 
     @mcp.tool()
@@ -3631,8 +3632,8 @@ def create_server(
                     'pin_declared_reason': existing.pin_declared_reason,
                 }
             return {'error': f'Escalation {escalation_id} not found or not pending'}
-        return with_identity_warning(
-            esc.to_dict(), caller, tool='declare_pin', action=None, level=esc.level,
+        return note_unidentified_act(
+            queue, esc.to_dict(), caller, tool='declare_pin', action=None, level=esc.level,
         )
 
     @mcp.tool()
@@ -3702,13 +3703,15 @@ def create_server(
                 # under-report exactly the cap pressure it exists to detect.
                 if result['dropped'] > 0:
                     await _report_amendment_truncation_storm(escalation_id)
-                return with_identity_warning(
+                return await asyncio.to_thread(
+                    note_unidentified_act, queue,
                     {**result['escalation'].to_dict(), 'amendment_recorded': True},
                     caller, tool='amend_escalation', action=None,
                     level=result['escalation'].level,
                 )
             case 'repeat_framing':
-                return with_identity_warning(
+                return await asyncio.to_thread(
+                    note_unidentified_act, queue,
                     {
                         **result['escalation'].to_dict(),
                         'amendment_recorded': False,
@@ -4187,12 +4190,13 @@ def create_server(
             agent_role=agent_role, root_cause=root_cause, evidence=evidence,
             options=tuple(options), summary=summary, category=category,
         )
-        return with_identity_warning(
-            await _promote_locked(
-                caller, framing, task_id=task_id, member_ids=member_ids, severity=severity,
-                subject=subject,
-            ),
-            caller, tool='promote_to_l2', action=None, level=PROMOTED_LEVEL,
+        answer = await _promote_locked(
+            caller, framing, task_id=task_id, member_ids=member_ids, severity=severity,
+            subject=subject,
+        )
+        return await asyncio.to_thread(
+            note_unidentified_act, queue, answer, caller,
+            tool='promote_to_l2', action=None, level=PROMOTED_LEVEL,
         )
 
     # --- Merge queue tools ---

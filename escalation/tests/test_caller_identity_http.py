@@ -9,8 +9,9 @@ an identity whose ceiling lacks level 2 is ``level_forbidden``.
 
 Every tool stamps the caller's channel (``filed_via`` / ``resolved_via``), an
 UNIDENTIFIED authority-bearing call succeeds but carries the self-explaining
-``identity_warning`` text and logs one WARNING line (row 18a, warn only until
-ο), and a human identity's own ``resolved_by`` argument is kept as
+``identity_warning`` text, logs one WARNING line (row 18a, warn only until ο)
+and is recorded in the ``unidentified_acts`` of the record it changed (task
+15754), and a human identity's own ``resolved_by`` argument is kept as
 ``resolver_detail`` (row 18b, D11).
 
 The pure half (the parse, the record fields, the store and door stamps) lives
@@ -23,8 +24,11 @@ scan. This module is not exempt: header names reach the wire only through
 from __future__ import annotations
 
 import logging
+import subprocess
+import sys
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -33,10 +37,19 @@ from _escalation_http import escalation_http_call
 from _escalation_seed import seed_escalation
 from _filing_tools import call_info
 from _resolve_issue_call import call_resolve_issue
+from df_pytest_child_env import workspace_child_env
+from shared.project_layout import KNOWN_PROJECT_ROOTS_ENV
+from shared.testing_own_time import run_on_own_time
 
-from escalation.authority import EXECUTOR_IDENTITY, IdentityRequired, watcher_connection_headers
+from escalation.authority import (
+    EXECUTOR_IDENTITY,
+    ClassSwitch,
+    IdentityRequired,
+    watcher_connection_headers,
+)
 from escalation.classify import SeatTier, classify_resolver_tier, resolver_tier
 from escalation.models import LEVELS_HEADER, CallerChannel, Escalation
+from escalation.policy_state import set_class_state
 from escalation.queue import EscalationQueue
 from escalation.server import create_server
 
@@ -377,6 +390,284 @@ class TestUnidentifiedAuthorityBearingCallsAreWarned:
             record for record in caplog.records
             if record.levelno == logging.WARNING and 'resolve_issue' in record.getMessage()
         ]
+
+
+# ---------------------------------------------------------------------------
+# Every successful header-less act is recorded on the record it changed (task 15754).
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class _ActCase:
+    """One authority-bearing call that succeeds header-less, over a record seeded at *seed_level*.
+
+    *act_level* is the level the act states; *after* is the status and level of
+    the record the answer names, once the call has returned.
+    """
+
+    tool: str
+    action: str | None
+    seed_level: int
+    act_level: int
+    after: tuple[str, int]
+    call_kwargs: Callable[[Escalation], dict[str, Any]]
+
+    @property
+    def name(self) -> str:
+        return self.action or self.tool
+
+    @property
+    def act(self) -> tuple[str, str | None, int]:
+        return (self.tool, self.action, self.act_level)
+
+    async def call(self, base_url: str, esc: Escalation, *, identity: str | None = None) -> dict[str, Any]:
+        """The answer to this case's call on *esc*, which must be a success."""
+        result = await escalation_http_call(
+            base_url, self.tool, identity=identity, **self.call_kwargs(esc),
+        )
+        assert 'error' not in result and 'code' not in result, result
+        return result
+
+
+_STAMP_TRIAGE = _ActCase(
+    'stamp_triage', None, 1, 1, ('pending', 1),
+    lambda esc: {'escalation_id': esc.id, 'triaged_by': 'probe'},
+)
+_AMEND = _ActCase(
+    'amend_escalation', None, 1, 1, ('pending', 1),
+    lambda esc: {'escalation_id': esc.id, 'summary': 'new framing'},
+)
+_DECLARE_PIN = _ActCase(
+    'declare_pin', None, 1, 1, ('pending', 1),
+    lambda esc: {'escalation_id': esc.id, 'declared_by': ['probe']},
+)
+_CLOSE = _ActCase(
+    'resolve_issue', 'close_only', 0, 0, ('dismissed', 0),
+    lambda esc: {'escalation_id': esc.id, 'resolution': 'done', 'action': 'close_only'},
+)
+_PARK = _ActCase(
+    'resolve_issue', 'park', 1, 1, ('pending', 2),
+    lambda esc: {'escalation_id': esc.id, 'resolution': 'for a human', 'action': 'park'},
+)
+_PROMOTE = _ActCase(
+    'promote_to_l2', None, 1, 2, ('pending', 2),
+    lambda esc: _promote_kwargs(f'{esc.task_id}-cluster', [esc.id], f'rc-{esc.task_id}'),
+)
+_ACT_CASES = (_STAMP_TRIAGE, _AMEND, _DECLARE_PIN, _CLOSE, _PARK, _PROMOTE)
+
+_CLAIMED_CLASS = 'landing_provenance'
+
+
+def _seed_claimable(queue: EscalationQueue, task_id: str) -> Escalation:
+    """A record the executor may claim for ``_CLAIMED_CLASS``, whose switch is live on *queue*."""
+    set_class_state(queue.queue_dir, _CLAIMED_CLASS, ClassSwitch.LIVE)
+    return _seed(queue, level=2, task_id=task_id, category='provenance_unattributed')
+
+
+def _stored(queue: EscalationQueue, escalation_id: str) -> Escalation:
+    record = queue.get(escalation_id)
+    assert record is not None, escalation_id
+    return record
+
+
+def _acts(queue: EscalationQueue, escalation_id: str) -> list[tuple[str, str | None, int | None]]:
+    """The stored record's acts as ``(tool, action, level)``, each ``at`` checked for its offset."""
+    acts = _stored(queue, escalation_id).unidentified_acts
+    for act in acts:
+        assert datetime.fromisoformat(act['at']).utcoffset() is not None, act
+    return [(act['tool'], act['action'], act['level']) for act in acts]
+
+
+class TestUnidentifiedActsAreRecorded:
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('case', _ACT_CASES, ids=lambda case: case.name)
+    async def test_a_header_less_act_is_recorded_once_on_the_record_it_changed(
+        self, http_server: tuple[str, EscalationQueue], case: _ActCase,
+    ) -> None:
+        base_url, queue = http_server
+        esc = _seed(queue, level=case.seed_level, task_id=f'task-act-{case.name}')
+        result = await case.call(base_url, esc)
+        assert 'identity_act_unrecorded' not in result, result
+        assert _acts(queue, result['id']) == [case.act]
+        record = _stored(queue, result['id'])
+        assert (record.status, record.level) == case.after
+        if result['id'] != esc.id:
+            assert _acts(queue, esc.id) == [], 'a promote acts on the L2, not on its member'
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ('case', 'repeat_answer'),
+        [
+            (_AMEND, {'no_op_reason': 'repeat_framing'}),
+            (_CLOSE, {'late_resolution_captured': False}),
+            (_PROMOTE, {'status': 'updated', 'amendment_recorded': False}),
+        ],
+        ids=['amend_escalation', 'close_only', 'promote_to_l2'],
+    )
+    async def test_a_repeat_that_changes_nothing_is_a_second_act(
+        self, http_server: tuple[str, EscalationQueue], case: _ActCase, repeat_answer: dict[str, Any],
+    ) -> None:
+        """The repeat succeeded and was warned, so the identity denial would refuse it."""
+        base_url, queue = http_server
+        esc = _seed(queue, level=case.seed_level, task_id=f'task-repeat-{case.name}')
+        first = await case.call(base_url, esc)
+        second = await case.call(base_url, esc)
+        assert second['id'] == first['id']
+        assert {key: second.get(key) for key in repeat_answer} == repeat_answer, second
+        assert _acts(queue, first['id']) == [case.act, case.act]
+
+    @pytest.mark.asyncio
+    async def test_a_cascading_close_is_one_act_on_the_head(
+        self, http_server: tuple[str, EscalationQueue],
+    ) -> None:
+        base_url, queue = http_server
+        members = [
+            _seed(queue, level=1, task_id=f'task-act-cascade-{index}') for index in range(2)
+        ]
+        head = _seed(
+            queue, level=2, task_id='task-act-cascade', members=[member.id for member in members],
+        )
+        result = await escalation_http_call(
+            base_url, 'resolve_issue', escalation_id=head.id, resolution='done',
+            action='close_only', resolution_class='benign',
+        )
+        assert 'error' not in result and 'code' not in result, result
+        assert _acts(queue, head.id) == [('resolve_issue', 'close_only', 2)]
+        for member in members:
+            assert _stored(queue, member.id).status == 'dismissed', member.id
+            assert _acts(queue, member.id) == [], member.id
+
+    @pytest.mark.asyncio
+    async def test_a_header_less_claim_or_release_is_refused_and_leaves_no_act(
+        self, http_server: tuple[str, EscalationQueue],
+    ) -> None:
+        base_url, queue = http_server
+        esc = _seed_claimable(queue, 'task-act-policy-class')
+        unclaimed = _stored(queue, esc.id).to_dict()
+
+        claim = await escalation_http_call(
+            base_url, 'claim_policy_class', escalation_id=esc.id, policy_class=_CLAIMED_CLASS,
+        )
+        assert claim.get('code') == 'level_forbidden', claim
+        assert _stored(queue, esc.id).to_dict() == unclaimed
+
+        claimed = await escalation_http_call(
+            base_url, 'claim_policy_class', identity=EXECUTOR_IDENTITY,
+            escalation_id=esc.id, policy_class=_CLAIMED_CLASS,
+        )
+        assert claimed.get('claimed_by') == EXECUTOR_IDENTITY, claimed
+        release = await escalation_http_call(
+            base_url, 'release_policy_class', escalation_id=esc.id,
+        )
+        assert release.get('code') == 'level_forbidden', release
+        record = _stored(queue, esc.id)
+        assert record.claimed_by == EXECUTOR_IDENTITY
+        assert record.claimed_at == claimed['claimed_at']
+        assert record.policy_class == _CLAIMED_CLASS
+        assert _acts(queue, esc.id) == []
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('case', _ACT_CASES, ids=lambda case: case.name)
+    async def test_an_identified_act_is_not_recorded(
+        self, http_server: tuple[str, EscalationQueue], case: _ActCase,
+    ) -> None:
+        base_url, queue = http_server
+        esc = _seed(queue, level=case.seed_level, task_id=f'task-identified-act-{case.name}')
+        result = await case.call(base_url, esc, identity='interactive')
+        record = _stored(queue, result['id'])
+        assert (record.status, record.level) == case.after, 'the act itself was applied'
+        assert _acts(queue, result['id']) == []
+
+    @pytest.mark.asyncio
+    async def test_an_executors_claim_and_release_are_not_recorded(
+        self, http_server: tuple[str, EscalationQueue],
+    ) -> None:
+        base_url, queue = http_server
+        esc = _seed_claimable(queue, 'task-identified-act-policy-class')
+        claimed = await escalation_http_call(
+            base_url, 'claim_policy_class', identity=EXECUTOR_IDENTITY,
+            escalation_id=esc.id, policy_class=_CLAIMED_CLASS,
+        )
+        assert claimed.get('claimed_by') == EXECUTOR_IDENTITY, claimed
+        released = await escalation_http_call(
+            base_url, 'release_policy_class', identity=EXECUTOR_IDENTITY, escalation_id=esc.id,
+        )
+        assert 'error' not in released and released['claimed_by'] is None, released
+        assert _acts(queue, esc.id) == []
+
+
+_CHECK_SCRIPT = (
+    Path(__file__).resolve().parents[2] / 'scripts' / 'check_unidentified_escalation_actions.py'
+)
+
+#: The check's own time to scan one test queue; a loaded host cannot expire it.
+_CHECK_BUDGET_S = 120.0
+
+
+def _run_check(queue_dir: Path) -> subprocess.CompletedProcess[str]:
+    """ξ's predicate, run as the deterministic gate runs it, over *queue_dir* alone."""
+    return run_on_own_time(
+        [sys.executable, str(_CHECK_SCRIPT), '--window-secs', '3600', '--queue-dir', str(queue_dir)],
+        budget=_CHECK_BUDGET_S,
+        env={**workspace_child_env(), KNOWN_PROJECT_ROOTS_ENV: ''},
+    )
+
+
+async def _claim_and_release(
+    base_url: str, queue: EscalationQueue, *, identity: str | None = None,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    esc = _seed_claimable(queue, 'task-check-policy-class')
+    claim = await escalation_http_call(
+        base_url, 'claim_policy_class', identity=identity,
+        escalation_id=esc.id, policy_class=_CLAIMED_CLASS,
+    )
+    release = await escalation_http_call(
+        base_url, 'release_policy_class', identity=identity, escalation_id=esc.id,
+    )
+    return claim, release
+
+
+@pytest.fixture
+def own_server(tmp_path: Path, serve_escalation_mcp) -> tuple[str, EscalationQueue]:
+    """``(base_url, queue)`` of a server whose queue only this test writes, so the check sees no other test's acts."""
+    base_url, _port, queue = serve_escalation_mcp(tmp_path / 'escalations')
+    return base_url, queue
+
+
+class TestTheCheckReadsWhatTheServerWrites:
+    """The user-observable signal: ξ's script lists each act a live server let through."""
+
+    @pytest.mark.asyncio
+    async def test_every_header_less_act_is_listed(self, own_server: tuple[str, EscalationQueue]) -> None:
+        base_url, queue = own_server
+        changed: dict[str, _ActCase] = {}
+        for case in _ACT_CASES:
+            esc = _seed(queue, level=case.seed_level, task_id=f'task-check-{case.name}')
+            changed[(await case.call(base_url, esc))['id']] = case
+        for refused in await _claim_and_release(base_url, queue):
+            assert refused.get('code') == 'level_forbidden', refused
+
+        completed = _run_check(queue.queue_dir)
+
+        assert completed.returncode == 1, completed.stdout + completed.stderr
+        listed = [line.split() for line in completed.stdout.splitlines() if line.startswith('  ')]
+        assert sorted(fields[1:] for fields in listed) == sorted(
+            [case.tool, f'action={case.action}', f'level={case.act_level}', f'record={record_id}']
+            for record_id, case in changed.items()
+        )
+
+    @pytest.mark.asyncio
+    async def test_identified_acts_leave_the_check_green(self, own_server: tuple[str, EscalationQueue]) -> None:
+        base_url, queue = own_server
+        for case in _ACT_CASES:
+            esc = _seed(queue, level=case.seed_level, task_id=f'task-check-{case.name}')
+            await case.call(base_url, esc, identity='interactive')
+        for answer in await _claim_and_release(base_url, queue, identity=EXECUTOR_IDENTITY):
+            assert 'error' not in answer, answer
+
+        completed = _run_check(queue.queue_dir)
+
+        assert completed.returncode == 0, completed.stdout + completed.stderr
 
 
 class TestInProcessCallsAreInProcess:
