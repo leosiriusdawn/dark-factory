@@ -24,6 +24,7 @@ from _verify_cache_fixtures import (
 
 from orchestrator.config import ModuleConfig, OrchestratorConfig
 from orchestrator.deployed_sha import DeployedSha
+from orchestrator.fm_retry import FM_NULL_SENTINEL_URL
 from orchestrator.harness import Harness
 from orchestrator.verify_cache.keys import TREE_UNIT_ID
 from orchestrator.verify_cache.registry import Registry, registry_db_path
@@ -116,3 +117,17 @@ def test_the_harness_units_access_asks_its_git_ops_whether_a_worktree_is_the_per
     assert units is not None
     assert units.persistent_lane == harness.git_ops.is_persistent_merge_lane
     assert units.deployed == deployed_at(CODE_D1)
+
+
+@pytest.mark.parametrize(('url', 'files_to'), [
+    ('http://127.0.0.1:8002', 'http://127.0.0.1:8002'), (FM_NULL_SENTINEL_URL, None),
+], ids=['a-task-server', 'no-fused-memory-by-design'])
+@pytest.mark.usefixtures('code_default_config')
+def test_the_harness_units_access_files_its_divergences_with_the_configured_task_server(repo, url, files_to):
+    config = cache_config(repo, LOG_MODES)
+    config.fused_memory.url = url
+
+    units = _harness_over(config, deployed_at(CODE_D1))._verify_cache.units
+
+    assert units is not None
+    assert (None if units.filing is None else units.filing.task_server_url) == files_to

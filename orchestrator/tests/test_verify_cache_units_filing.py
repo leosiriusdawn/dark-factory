@@ -3,6 +3,8 @@ plans/verify-result-cache-prd-a8-recorded-runs.md A8.6 On every divergence, step
 over a real registry and a fake task server that keeps one store per project."""
 from __future__ import annotations
 
+import asyncio
+import dataclasses
 import logging
 from collections.abc import Iterator
 from datetime import timedelta
@@ -13,13 +15,18 @@ import pytest
 from _fake_task_server import FakeTaskServer
 from _verify_cache_test_units import NOW, OBSERVATIONS, PROGRAM, rust_unit
 from _verify_cache_units_sessions import INFRA, RUST, divergence
-from shared.project_layout import CheckoutRootError
+from shared.project_id import project_id_for_root
+from shared.project_layout import KNOWN_PROJECT_ROOTS_ENV, CheckoutRootError
 from shared.testing_sockets import refused_port
 
 from orchestrator.verify_cache.units import documents as docs
 from orchestrator.verify_cache.units import parts, pins
 from orchestrator.verify_cache.units.evidence import EvidenceFiles
-from orchestrator.verify_cache.units.filing import SITES_LISTED, DivergenceFiling
+from orchestrator.verify_cache.units.filing import (
+    SITES_LISTED,
+    DivergenceFiling,
+    dark_factory_root_for,
+)
 from orchestrator.verify_cache.units.store import TestUnitStore
 
 pytestmark = [pytest.mark.medium, pytest.mark.asyncio]
@@ -537,3 +544,55 @@ class TestStorms:
         assert summary['details'].count('@debug`') == SITES_LISTED
         assert f'and {290 - SITES_LISTED} more' in summary['details']
         assert list((await dispatcher.tasks()).values()).count(_ref(summary)) == 290
+
+
+class TestPassesInTheBackground:
+    async def test_what_is_asked_for_during_a_pass_gets_one_after_it(
+        self, dispatcher: _Dispatcher, tasks: FakeTaskServer,
+    ):
+        with tasks.holding() as holds_a_call:
+            await dispatcher.diverge(_missed(_UNIT))
+            dispatcher.filing.ask('verify-run-1')
+            await asyncio.to_thread(holds_a_call.wait)
+            await dispatcher.diverge(_missed(_ELSEWHERE))
+            dispatcher.filing.ask('verify-run-2')
+            dispatcher.filing.ask('verify-run-3')
+        await dispatcher.filing.settled()
+
+        assert [task['metadata']['x_finding_run'] for task in tasks.created_tasks()] == ['verify-run-1', 'verify-run-3']
+        assert None not in (await dispatcher.tasks()).values()
+
+    async def test_a_pass_that_raises_is_logged_and_the_next_one_is_made(
+        self, dispatcher: _Dispatcher, tasks: FakeTaskServer, caplog: pytest.LogCaptureFixture,
+    ):
+        whole = dispatcher.filing
+
+        def broken() -> Path:
+            raise RuntimeError('the probe broke')
+
+        await dispatcher.diverge(_missed())
+        failing = dataclasses.replace(whole, dark_factory_root=broken)
+        with caplog.at_level(logging.WARNING):
+            failing.ask('verify-run-1')
+            await failing.settled()
+        assert any('the probe broke' in message for message in caplog.messages)
+
+        whole.ask('verify-run-2')
+        await whole.settled()
+
+        assert len(tasks.created_tasks()) == 1
+
+    async def test_one_that_was_never_asked_for_has_settled(self, dispatcher: _Dispatcher):
+        await dispatcher.filing.settled()
+
+
+class TestDarkFactorysRoot:
+    async def test_dark_factorys_own_dispatcher_is_at_it(self, tmp_path: Path):
+        assert dark_factory_root_for(tmp_path / 'dark-factory') == tmp_path / 'dark-factory'
+
+    async def test_another_projects_dispatcher_finds_one_with_dark_factorys_id(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ):
+        monkeypatch.setenv(KNOWN_PROJECT_ROOTS_ENV, f'{tmp_path / "reify"},{tmp_path / "dark-factory"}')
+
+        assert project_id_for_root(dark_factory_root_for(tmp_path / 'reify')) == 'dark_factory'

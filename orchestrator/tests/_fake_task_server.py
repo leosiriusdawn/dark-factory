@@ -12,7 +12,8 @@ import copy
 import itertools
 import threading
 from collections import Counter
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterator, Mapping
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any
@@ -24,6 +25,8 @@ __all__ = ['FILED_AT', 'FakeTaskServer']
 FINDING_KEY = 'x_finding_key'
 #: The updatedAt of a task nothing has written since it was seeded or created.
 FILED_AT = datetime(2026, 1, 1, tzinfo=UTC)
+#: The longest a held call waits, so a test that never lets go fails rather than hangs.
+_HELD_SECS = 60.0
 _DEFAULT_LIMIT = 50
 
 
@@ -54,6 +57,9 @@ class FakeTaskServer:
         self._claims_more_carriers = False
         self._refusals: Counter[str] = Counter()
         self._calls: list[tuple[str, dict[str, Any]]] = []
+        self._answering = threading.Event()
+        self._answering.set()
+        self._holds_a_call = threading.Event()
         self._task_ids = itertools.count(1)
         self._ticket_ids = itertools.count(1)
 
@@ -61,6 +67,17 @@ class FakeTaskServer:
 
     def serve(self) -> StubMcpServer:
         return StubMcpServer(stateful=False, tools=self.handler)
+
+    @contextmanager
+    def holding(self) -> Iterator[threading.Event]:
+        """Answer no call while entered, and every one held on leaving; the event yielded is set once a
+        call is held."""
+        self._holds_a_call.clear()
+        self._answering.clear()
+        try:
+            yield self._holds_a_call
+        finally:
+            self._answering.set()
 
     def seed(
         self, status: str, metadata: Mapping[str, Any], title: str = 'seeded task', project_root: str | None = None,
@@ -140,6 +157,9 @@ class FakeTaskServer:
             'get_tasks': self._get_tasks,
             'update_task': self._update_task,
         }
+        if not self._answering.is_set():
+            self._holds_a_call.set()
+            self._answering.wait(_HELD_SECS)
         with self._lock:
             self._calls.append((name, copy.deepcopy(dict(arguments))))
             tool = tools.get(name)

@@ -14,6 +14,8 @@ from orchestrator.flake_ledger import DebtRow
 from orchestrator.verify_cache.registry import Registry
 from orchestrator.verify_cache.units import collector, dispatch, journal
 from orchestrator.verify_cache.units import documents as docs
+from orchestrator.verify_cache.units.evidence import EvidenceFiles
+from orchestrator.verify_cache.units.filing import DivergenceFiling
 from orchestrator.verify_cache.units.store import ClassRecord, TestUnitStore
 
 RUST = docs.TestUnitClass.RUST
@@ -109,13 +111,19 @@ def units_access(
     read_flake_debt: Callable[[], Sequence[DebtRow] | None] = list,
     persistent_lane: Callable[[Path], bool] = lambda _worktree: False,
     deployed: DeployedSha | None = DEPLOYED, clock: Callable[[], datetime] = lambda: NOW,
-    collector_seams: collector.Seams = collector.REAL_SEAMS,
+    collector_seams: collector.Seams = collector.REAL_SEAMS, task_server_url: str | None = None,
 ) -> dispatch.TestUnitsAccess:
     """A dispatcher's units access over a store and an A7 registry in one file under *tmp_path*, its
-    sessions under tmp_path/verify_units, and a client that is built at once by default."""
+    sessions under tmp_path/verify_units, and a client that is built at once by default. With a
+    *task_server_url* it files its divergences there, as project tmp_path's or as dark-factory's."""
     db = tmp_path / 'verify_cache.db'
+    store = store or TestUnitStore(db, clock=clock)
+    filing = None if task_server_url is None else DivergenceFiling(
+        tmp_path, store, EvidenceFiles.of(tmp_path), task_server_url,
+        dark_factory_root=lambda: tmp_path / 'dark-factory', clock=clock,
+    )
     return dispatch.TestUnitsAccess(
-        store=store or TestUnitStore(db, clock=clock), registry=registry or Registry(db, clock=clock),
+        store=store, registry=registry or Registry(db, clock=clock), filing=filing,
         deployed=deployed, sessions_root=tmp_path / 'verify_units', build_client=build_client or ClientBuilds(),
         read_flake_debt=read_flake_debt, persistent_lane=persistent_lane, clock=clock,
         collector_seams=collector_seams,
