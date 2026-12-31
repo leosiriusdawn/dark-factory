@@ -680,7 +680,7 @@ class TestThePlanProxyIsTheOnlyJudgeRoute:
             self._main(tmp_path, 'f3p', client)
         assert 'write_triage.judge_api_key' in str(refusal.value)
         assert client.responses.create.await_count == 0
-        assert not list(tmp_path.rglob('f3p.jsonl'))
+        assert [path.name for path in tmp_path.iterdir()] == ['cases.jsonl']
 
     def test_a_set_route_reaches_the_judge(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
