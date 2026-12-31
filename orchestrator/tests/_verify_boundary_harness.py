@@ -523,9 +523,9 @@ class HeartbeatWriter:
 def describe_proc_exit(proc: subprocess.Popen, label: str) -> str:
     """Name *proc*'s exit status -- and, once it has exited, its stderr tail.
 
-    The diagnostic a discovery wait appends on timeout: ``<label>
-    rc=<n|None>``.  *label* names *proc* in the message; pass e.g.
-    ``"dispatcher"`` when *proc* is a stand-in process rather than the leader
+    The diagnostic every wait given a *proc*, discovery or marker, appends on
+    timeout: ``<label> rc=<n|None>``.  *label* names *proc* in the message;
+    pass e.g. ``"dispatcher"`` when *proc* is a stand-in process rather than the leader
     itself, so a reader doesn't apply the rc taxonomy below to the wrong
     process.  For the LEADER specifically, that rc distinguishes a watchdog
     self-kill (rc == 1, no ``Error:`` line), an exception exit (rc == 1 WITH
@@ -731,7 +731,12 @@ def wait_subtree_live(
 
 
 def wait_for_marker(
-    path: Path, *, timeout: float | None = None, interval: float = 0.05
+    path: Path,
+    *,
+    proc: subprocess.Popen | None = None,
+    proc_label: str = 'leader',
+    timeout: float | None = None,
+    interval: float = 0.05,
 ) -> None:
     """Poll for a build-produced marker file to appear; raise AssertionError on timeout.
 
@@ -740,6 +745,9 @@ def wait_for_marker(
     proves the build's shell command has actually executed its
     ``touch <marker>`` step, which is the real precondition tests need before
     reading the marker's mtime or asserting on its retention.
+
+    *proc*, when given, is the process whose exit a timeout failure reports,
+    under *proc_label* -- see :func:`describe_proc_exit`.
 
     *timeout* defaults to :data:`ROW_MARKER_CEILING_SECS`, resolved in the
     BODY rather than as a default expression -- the same lazy-default
@@ -753,12 +761,17 @@ def wait_for_marker(
         if path.exists():
             return
         time.sleep(interval)
-    raise AssertionError(f'holder build did not materialize {path} within {timeout}s')
+    message = f'holder build did not materialize {path} within {timeout}s'
+    if proc is not None:
+        message += f'; {describe_proc_exit(proc, proc_label)}'
+    raise AssertionError(message)
 
 
 def wait_for_marker_stable(
     path: Path,
     *,
+    proc: subprocess.Popen | None = None,
+    proc_label: str = 'leader',
     timeout: float | None = None,
     interval: float = 0.02,
     stable_reads: int = 6,
@@ -775,7 +788,8 @@ def wait_for_marker_stable(
     rather than the final, settled value -- task 2819 (~46ms observed drift
     within the same wall-clock second on a loaded 503s full-verify run).
 
-    Reuses :func:`wait_for_marker` as the existence gate, then polls
+    Reuses :func:`wait_for_marker` as the existence gate (which takes *proc*
+    and *proc_label*), then polls
     *path*'s mtime (via the injectable *_read_mtime_ns* seam, defaulting to
     a real ``path.stat().st_mtime_ns`` read) until it is unchanged across
     *stable_reads* consecutive reads, and returns that settled value.
@@ -788,7 +802,9 @@ def wait_for_marker_stable(
     ``_verify_boundary_ceilings.py::_ROW5_WORST_CASE_FIXED_SECS``).
     """
     timeout = ROW_MARKER_CEILING_SECS if timeout is None else timeout
-    wait_for_marker(path, timeout=timeout, interval=interval)
+    wait_for_marker(
+        path, proc=proc, proc_label=proc_label, timeout=timeout, interval=interval,
+    )
     read = _read_mtime_ns or (lambda p: p.stat().st_mtime_ns)
     deadline = time.monotonic() + timeout
     last = read(path)

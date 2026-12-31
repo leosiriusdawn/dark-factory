@@ -87,10 +87,13 @@ ROW_TREE_KILL_CEILING_SECS: float = ROW_WATCHDOG_WINDOW_SECS + 15.0  # 30.0
 #: :func:`wait_for_marker` / :func:`wait_for_marker_stable`, whose bare
 #: defaults resolve to it).  Value unchanged from the literal it replaces;
 #: the point of naming it is that Row 5's budget below references the SAME
-#: symbol those helpers spend, so the two cannot drift.  NOT load-scaled:
-#: unlike descendant discovery, this waits on a single already-forked build
-#: shell reaching one ``touch``, and no measurement in this repo implicates it
-#: in a load flake.
+#: symbol those helpers spend, so the two cannot drift.  NOT load-scaled, so it
+#: must not have to cover the leader's start-up, which can outlast it on a
+#: loaded host: a caller first waits, on the discovery ceiling, for proof that
+#: the build is running (the lane-lock test waits for the build's pgid file).
+#: Row 5 waits out the leader's imports on its pgid file, but then gates only
+#: on wait_subtree_live, which an early git child can satisfy, so its marker
+#: wait may still cover the worktree set-up.
 ROW_MARKER_CEILING_SECS: float = 20.0
 
 #: Base ceiling for the two DISCOVERY waits every row runs BEFORE the
@@ -284,4 +287,12 @@ _ROW5_WORST_CASE_FIXED_SECS: float = (
 ROW5_PER_TEST_TIMEOUT_SECS: int = int(
     2 * _ROW5_WORST_CASE_FIXED_SECS + 2 * ROW_DISCOVERY_CEILING_MAX_SECS
 )  # 460
+
+#: The lane-lock test's per-test budget, derived as Row 5's is: 2x its fixed
+#: terms (the marker wait and one holder teardown) plus its one discovery wait
+#: at MAX.
+LANE_LOCK_PER_TEST_TIMEOUT_SECS: int = int(
+    2 * (ROW_MARKER_CEILING_SECS + ROW5_HOLDER_TEARDOWN_CEILING_SECS)
+    + ROW_DISCOVERY_CEILING_MAX_SECS
+)  # 170
 # ---------------------------------------------------------------------------
