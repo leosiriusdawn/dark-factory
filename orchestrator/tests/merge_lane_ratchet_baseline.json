@@ -3249,6 +3249,7 @@
     "orchestrator/tests/test_merge_lane_contained_entries.py": {"patch_targets": [], "private_reads": 0},
     "orchestrator/tests/test_merge_lane_conviction.py": {"patch_targets": [], "private_reads": 0},
     "orchestrator/tests/test_merge_lane_dead_base_ledger.py": {"patch_targets": [], "private_reads": 0},
+    "orchestrator/tests/test_merge_lane_decided_head.py": {"patch_targets": [], "private_reads": 0},
     "orchestrator/tests/test_merge_lane_docs_landing.py": {"patch_targets": [], "private_reads": 0},
     "orchestrator/tests/test_merge_lane_docs_lane.py": {"patch_targets": [], "private_reads": 0},
     "orchestrator/tests/test_merge_lane_durable_state.py": {"patch_targets": [], "private_reads": 0},
