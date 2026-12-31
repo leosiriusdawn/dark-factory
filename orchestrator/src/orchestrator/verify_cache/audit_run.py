@@ -38,6 +38,7 @@ from orchestrator.verify_cache.audit_nodes import (
     LegNode,
     PytestNode,
     parse_node,
+    qualified_test_id,
 )
 from orchestrator.verify_cache.modes import VERIFY_CACHE_ENV, CacheMode
 from orchestrator.verify_cache.observation_store import (
@@ -184,18 +185,6 @@ class AuditSelection:
     unrunnable: tuple[Unrunnable, ...] = ()
     rerooted: frozenset[str] = frozenset()
     legs: tuple[AuditLeg, ...] = ()
-
-
-def qualified_test_id(tree: Path, prefix: str, test: str) -> str | None:
-    """*test*, a pytest id printed by module *prefix*, relative to *tree*; None when it names no file there.
-
-    A module rooted at its own directory prints ids relative to it, and one rooted at the tree
-    prints them relative to the tree, as ``scripts`` does for ``tests/scripts/...``.
-    """
-    for nodeid in PytestNode(prefix, test).repo_nodeids:
-        if (tree / nodeid.split(NODE_SEPARATOR, 1)[0]).exists():
-            return nodeid
-    return None
 
 
 class _Located(NamedTuple):

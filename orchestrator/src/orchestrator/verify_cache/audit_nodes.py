@@ -8,6 +8,7 @@ node id. A red lint or type leg names no test, so its rest is ``__leg__.py::<leg
 from __future__ import annotations
 
 from dataclasses import dataclass
+from pathlib import Path
 
 from orchestrator.failing_test_owner import MEMBER_SEPARATOR, FailingTest
 from orchestrator.verify_evidence import Leg, module_leg_name, per_test_unit_id
@@ -41,6 +42,18 @@ class PytestNode:
     def unit_ids(self) -> tuple[str, ...]:
         """Every cache unit a replay of this test's verdict is consumed under: its module's test leg, then itself."""
         return (module_leg_name(self.module, Leg.TEST), *(per_test_unit_id(nodeid) for nodeid in self.repo_nodeids))
+
+
+def qualified_test_id(tree: Path, prefix: str, test: str) -> str | None:
+    """*test*, a pytest id printed by module *prefix*, relative to *tree*; None when it names no file there.
+
+    A module rooted at its own directory prints ids relative to it, and one rooted at the tree
+    prints them relative to the tree, as ``scripts`` does for ``tests/scripts/...``.
+    """
+    for nodeid in PytestNode(prefix, test).repo_nodeids:
+        if (tree / nodeid.split(NODE_SEPARATOR, 1)[0]).exists():
+            return nodeid
+    return None
 
 
 @dataclass(frozen=True)

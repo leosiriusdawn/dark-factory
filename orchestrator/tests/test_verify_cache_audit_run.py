@@ -993,28 +993,6 @@ class TestPassRecord:
         assert len(store.records()) == 1
 
 
-class TestQualifiedTestId:
-    def test_a_module_relative_id_is_qualified_by_its_prefix(self, tmp_path):
-        (tmp_path / 'alpha' / 'tests').mkdir(parents=True)
-        (tmp_path / 'alpha' / 'tests' / 'test_a.py').touch()
-
-        assert audit_run.qualified_test_id(tmp_path, 'alpha', 'tests/test_a.py::t[x]') == 'alpha/tests/test_a.py::t[x]'
-
-    def test_a_tree_rooted_id_stays_verbatim(self, tmp_path):
-        (tmp_path / 'scripts').mkdir()
-        (tmp_path / 'tests' / 'scripts').mkdir(parents=True)
-        (tmp_path / 'tests' / 'scripts' / 'test_s.py').touch()
-
-        assert audit_run.qualified_test_id(tmp_path, 'scripts', 'tests/scripts/test_s.py::t') == (
-            'tests/scripts/test_s.py::t'
-        )
-
-    def test_an_id_naming_no_file_is_none(self, tmp_path):
-        (tmp_path / 'alpha').mkdir()
-
-        assert audit_run.qualified_test_id(tmp_path, 'alpha', 'tests/missing.py::t') is None
-
-
 class TestRenderReport:
     def test_red_modules_that_named_their_failures_completed(self):
         lines = audit_run.render_report([

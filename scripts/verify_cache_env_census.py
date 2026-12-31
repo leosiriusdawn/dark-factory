@@ -85,7 +85,7 @@ from orchestrator.offline_lane_confirm import (
 from orchestrator.offline_lane_records import RECORD_RETENTION, EndedBy, RunRecordStore
 from orchestrator.offline_lane_runs import command_cwd
 from orchestrator.predicate_output import PREDICATE_NOTE_MAX_PAYLOAD_CHARS
-from orchestrator.verify_cache.audit_nodes import PytestNode
+from orchestrator.verify_cache.audit_nodes import PytestNode, qualified_test_id
 from orchestrator.verify_cache.audit_run import (
     AuditSelection,
     ModuleRun,
@@ -93,7 +93,6 @@ from orchestrator.verify_cache.audit_run import (
     drop_runner_only_env,
     gate_path,
     provision,
-    qualified_test_id,
     run_module,
     run_selected_modules,
     select_runs,
