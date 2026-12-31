@@ -108,9 +108,9 @@ class TestServerConfigTransport:
 class TestServerConfigThreadWarnThreshold:
     """Tests for ServerConfig.thread_warn_threshold field."""
 
-    def test_default_threshold_is_60(self):
+    def test_default_threshold_is_100(self):
         config = ServerConfig()
-        assert config.thread_warn_threshold == 60
+        assert config.thread_warn_threshold == 100
 
     def test_explicit_override_accepted(self):
         config = ServerConfig(thread_warn_threshold=120)

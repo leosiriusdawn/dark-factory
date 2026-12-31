@@ -1,7 +1,7 @@
 """Tests for the thread monitor in ``server/background_loops.py``.
 
 Covers:
-  * ``_snapshot_threads()`` — categorises live threads by name prefix
+  * ``_snapshot_threads()`` — categorises live threads by name
   * ``_thread_monitor_iteration(prev, threshold) -> int`` — decides log level
     and calls _snapshot_threads when above threshold
   * ``thread_monitor_loop(threshold, interval)`` — feeds each iteration's
@@ -19,7 +19,9 @@ import threading
 
 import pytest
 from _fm_polling import poll_until
+from shared.async_sqlite_base import connect_daemon
 
+from fused_memory.config.schema import ServerConfig
 from fused_memory.server import background_loops
 
 
@@ -109,6 +111,25 @@ class TestSnapshotThreads:
         finally:
             stop_event.set()
             t.join(timeout=2)
+
+    @pytest.mark.asyncio
+    async def test_real_aiosqlite_connection_is_bucketed_under_aiosqlite(self, monkeypatch):
+        """The worker the installed aiosqlite starts for a connection lands in 'aiosqlite'."""
+        before = set(threading.enumerate())
+        conn = await connect_daemon(':memory:')
+        try:
+            opened = [t for t in threading.enumerate() if t not in before]
+            assert len(opened) == 1, (
+                f'Expected one new thread for the connection; got {[t.name for t in opened]}'
+            )
+            with monkeypatch.context() as patched:
+                patched.setattr(threading, 'enumerate', lambda: opened)
+                snapshot = background_loops._snapshot_threads()
+        finally:
+            await conn.close()
+        assert (snapshot['aiosqlite'], snapshot['other'], snapshot['_total']) == (1, 0, 1), (
+            f'thread name={opened[0].name!r}, snapshot={snapshot}'
+        )
 
 
 class TestThreadMonitorIteration:
@@ -240,6 +261,26 @@ class TestThreadMonitorIteration:
         ]
         assert len(primary_records) >= 1
         assert primary_records[0].levelno == logging.WARNING
+
+    def test_default_threshold_is_quiet_at_the_normal_ceiling(self, monkeypatch, caplog):
+        """The default threshold logs nothing at 82 threads, the ceiling of normal load.
+
+        82 = MainThread (1) + asyncio's default pool full at its cap of 32 + 49,
+        the most other long-lived and transient threads seen in the production
+        journal on 2026-12-30.
+        """
+        normal_ceiling = {
+            '_total': 82, 'main': 1, 'asyncio_pool': 32, 'executor': 0,
+            'aiosqlite': 40, 'timer': 0, 'other': 9,
+        }
+        monkeypatch.setattr(threading, 'active_count', lambda: 82)
+        monkeypatch.setattr(background_loops, '_snapshot_threads', lambda: normal_ceiling)
+        with caplog.at_level(logging.DEBUG, logger='fused_memory.server.background_loops'):
+            result = background_loops._thread_monitor_iteration(
+                prev=82, threshold=ServerConfig().thread_warn_threshold
+            )
+        assert result == 82
+        assert [r.getMessage() for r in caplog.records if 'thread_monitor' in r.getMessage()] == []
 
 
 class TestThreadMonitorLoop:

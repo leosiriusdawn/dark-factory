@@ -76,6 +76,10 @@ CHECKPOINT_INTERVAL = 300.0
 # Thread-monitor sampling interval: one thread-count line a minute.
 _THREAD_MONITOR_INTERVAL = 60.0
 
+# aiosqlite does not name its worker thread, so CPython's default name carries
+# the target function: ``Thread-N (<target>)``.
+_AIOSQLITE_WORKER_TARGET = '_connection_worker_thread'
+
 # Event-loop lag heartbeat sampling interval (task 3778). Deliberately much
 # shorter than thread_monitor_loop's 60s: the signal is how late a timer actually
 # ran, so a stall is only measured when it OVERLAPS a deadline. At 5s, a 15-43s
@@ -279,8 +283,9 @@ def _snapshot_threads() -> dict[str, int]:
       - ``executor``    — user-created :class:`concurrent.futures.ThreadPoolExecutor`
                            workers that retain the default ``'ThreadPoolExecutor'``
                            thread name prefix (names start with ``ThreadPoolExecutor``)
-      - ``aiosqlite``   — aiosqlite connection worker threads (name starts with
-                           ``aiosqlite``)
+      - ``aiosqlite``   — one worker thread per open aiosqlite connection (default
+                           thread name ending in ``(_connection_worker_thread)``,
+                           see :data:`_AIOSQLITE_WORKER_TARGET`)
       - ``timer``       — :class:`threading.Timer` instances (short-lived)
       - ``other``       — everything else
 
@@ -303,7 +308,7 @@ def _snapshot_threads() -> dict[str, int]:
             buckets['asyncio_pool'] += 1
         elif name.startswith('ThreadPoolExecutor'):
             buckets['executor'] += 1
-        elif name.startswith('aiosqlite'):
+        elif name.endswith(f'({_AIOSQLITE_WORKER_TARGET})'):
             buckets['aiosqlite'] += 1
         elif isinstance(t, threading.Timer):
             buckets['timer'] += 1

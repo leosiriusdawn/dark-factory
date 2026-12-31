@@ -228,10 +228,15 @@ class ServerConfig(BaseModel):
         ),
     )
     thread_warn_threshold: int = Field(
-        default=60,
+        default=100,
         description=(
             'Threshold above which thread_monitor emits a WARNING (with snapshot breakdown). '
-            'Above the observed ~40-thread normal but low enough to flag a real leak quickly.'
+            'Normal load (measured 2026-12-31) is about 75 threads once the pool is full: '
+            "main, asyncio's default pool at its cap of 32, and a steady 42 long-lived "
+            'threads, mostly aiosqlite workers. It reaches 82 when the long-lived count '
+            'is at its highest transient seen (49). Each registered project adds two (the '
+            'write and read connections of its task store), so 100 leaves room for more '
+            'projects, while a per-call thread leak still crosses it within minutes.'
         ),
     )
     loop_lag_warn_ms: int = Field(

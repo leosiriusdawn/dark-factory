@@ -105,7 +105,7 @@ subprojects:
       - "Server starts on port 8002, singleton lock prevents duplicate instances"
       - "get_status returns healthy for all backends (Graphiti, Mem0, Taskmaster)"
       - "Unit tests pass — they mock backends so no running services needed"
-      - "Thread monitor shows ~33-40 Python threads (threading.active_count) stable over time — MainThread + bounded asyncio default pool + one aiosqlite worker per SQLite store; no upward drift = no leak (OS-level thread count is higher, ~66, due to jemalloc and unnamed python3 kernel threads)"
+      - "Thread monitor shows about 57-74 Python threads (threading.active_count, measured 2026-12-30/31 with 14 known projects): MainThread + asyncio's default pool (fills on demand to its cap of 32, then stops) + about 42 long-lived threads, mostly one aiosqlite worker per open SQLite connection (one or more per store, two per known project). At or below server.thread_warn_threshold it logs only the total, at INFO and only when the total changes, so a missing breakdown is normal there: the sign of a leak is a total that keeps rising after the pool has filled and with no project added. Above the threshold it warns every sample with a per-bucket breakdown: compare that with the composition given here to see which bucket grew (OS-level thread count is about 30 higher, 96 against 65 on 2026-12-31, due to jemalloc and unnamed python3 kernel threads)"
       - "Memories route correctly by category: entities/temporal/decisions → Graphiti, preferences/procedural/observations → Mem0"
       - "tickets.db pragma settings include synchronous=FULL, journal_mode=WAL, wal_autocheckpoint=100"
 
@@ -480,7 +480,9 @@ stability_concerns:
   - area: "Thread leaks in fused-memory"
     history: >
       mem0's Posthog telemetry created ~8000 threads/day. Fixed via MEM0_TELEMETRY=false.
-      Thread monitor (60s interval, warn >30) added for early detection.
+      Thread monitor added for early detection: it samples every 60s and warns, with a per-bucket
+      breakdown, above server.thread_warn_threshold
+      (fused-memory/src/fused_memory/config/schema.py::ServerConfig).
     what_to_check: "Any new per-call object instantiation that spawns threads; any code path that creates clients without cleanup"
 
   - area: "Task tree corruption from concurrent access"
