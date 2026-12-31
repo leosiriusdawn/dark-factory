@@ -123,6 +123,18 @@ class TestAPinLifts:
         assert pins.lifts(pin, CLOSED, has_recording=False, now=expired + WEEK)
 
 
+@pytest.mark.parametrize(('diverged_at', 'closed_at', 'needed'), [
+    pytest.param(CLOSED + SECOND, CLOSED, True, id='the-fix-did-not-hold'),
+    pytest.param(CLOSED, CLOSED, False, id='as-the-task-closed'),
+    pytest.param(NOW, CLOSED, False, id='before-the-closing'),
+    pytest.param(CLOSED + DAY, None, False, id='its-task-is-open'),
+])
+def test_a_pin_needs_a_new_filing_once_it_diverged_after_its_task_closed(
+    diverged_at: datetime, closed_at: datetime | None, needed: bool,
+):
+    assert pins.needs_new_filing(_pin(pins.PinHistory(diverged_at=diverged_at)), closed_at) is needed
+
+
 @pytest.mark.parametrize('name', ['diverged_at', 'held_since', 'held_at', 'recorded_at'])
 def test_a_naive_instant_in_the_history_is_refused_by_name(name: str):
     with pytest.raises(ValueError, match=name):
@@ -324,3 +336,73 @@ class TestTheStoreLiftsPins:
 
         assert await store_at(CLOSED + 5 * WEEK).lift_pins({_TASK: CLOSED}) == ()
         assert set(await _pins(store_at(NOW))) == {_UNIT, _OTHER}
+
+
+@pytest.mark.asyncio
+class TestTheStoreGivesPinsTheirTasks:
+    async def _filed(self, store: TestUnitStore, *subjects: str) -> None:
+        """Missed inputs' pins of *subjects* made at the store's instant, each filed as _TASK."""
+        await store.record_divergences(divergence(K.MISSED_INPUT, subject) for subject in subjects)
+        await store.refer_pins(_TASK, await store.pins())
+
+    async def test_every_named_unfiled_pin_takes_the_task_and_no_other_does(self, store_at: StoreAt):
+        store = store_at(NOW)
+        await store.record_divergences([divergence(K.MISSED_INPUT, _UNIT), divergence(K.MISSED_INPUT, _OTHER)])
+
+        await store.refer_pins(_TASK, [(await _pins(store))[_UNIT]])
+
+        assert {subject: pin.task for subject, pin in (await _pins(store)).items()} == {_UNIT: _TASK, _OTHER: None}
+
+    async def test_what_an_admission_wrote_since_the_pin_was_read_stays(self, store_at: StoreAt):
+        await store_at(NOW).record_divergences([divergence(K.MISSED_INPUT, _UNIT)])
+        read = await store_at(NOW).pins()
+        await store_at(NOW + HOUR).note_held(pins.PinSubject.TEST_UNIT, [_UNIT])
+
+        await store_at(NOW).refer_pins(_TASK, read)
+
+        pin = (await _pins(store_at(NOW)))[_UNIT]
+        assert (pin.task, pin.history) == (_TASK, pins.PinHistory(NOW, held_since=NOW + HOUR, held_at=NOW + HOUR))
+
+    async def test_a_pin_that_became_another_kinds_since_it_was_read_takes_no_task(self, store_at: StoreAt):
+        await store_at(NOW).record_divergences([divergence(K.MISSED_INPUT, _UNIT)])
+        read = await store_at(NOW).pins()
+        await store_at(NOW + HOUR).record_divergences([divergence(K.UNSTABLE_RESULT, _UNIT)])
+
+        await store_at(NOW).refer_pins(_TASK, read)
+
+        assert (await _pins(store_at(NOW)))[_UNIT].task is None
+
+    async def test_a_filed_pin_keeps_the_task_it_has(self, store_at: StoreAt):
+        await store_at(NOW).record_divergences([divergence(K.MISSED_INPUT, _UNIT)])
+        read = await store_at(NOW).pins()
+        await store_at(NOW).refer_pins(_TASK, read)
+
+        await store_at(NOW).refer_pins(pins.TaskRef('dark_factory', 99), read)
+
+        assert (await _pins(store_at(NOW)))[_UNIT].task == _TASK
+
+    async def test_a_pin_lifted_since_it_was_read_does_not_come_back(self, store_at: StoreAt):
+        await store_at(NOW).record_divergences([divergence(K.MISSED_INPUT, _UNIT)])
+        read = await store_at(NOW).pins()
+        await store_at(NOW).remove_pin(pins.PinSubject.TEST_UNIT, _UNIT)
+
+        await store_at(NOW).refer_pins(_TASK, read)
+
+        assert await store_at(NOW).pins() == ()
+
+    async def test_one_that_diverged_after_its_task_closed_loses_it_and_does_not_lift(self, store_at: StoreAt):
+        await self._filed(store_at(NOW), _UNIT, _OTHER)
+        await store_at(CLOSED + HOUR).record_divergences([divergence(K.MISSED_INPUT, _UNIT)])
+
+        released = await store_at(CLOSED + HOUR).release_pins({_TASK: CLOSED})
+
+        assert [(pin.subject, pin.task) for pin in released] == [(_UNIT, None)]
+        found = await _pins(store_at(NOW))
+        assert {subject: pin.task for subject, pin in found.items()} == {_UNIT: None, _OTHER: _TASK}
+        assert [pin.subject for pin in await store_at(CLOSED + 5 * WEEK).lift_pins({_TASK: CLOSED})] == [_OTHER]
+
+    async def test_one_whose_closing_is_not_given_keeps_its_task(self, store_at: StoreAt):
+        await self._filed(store_at(NOW), _UNIT)
+
+        assert await store_at(CLOSED).release_pins({pins.TaskRef('reify', _TASK.task_id): NOW - DAY}) == ()
+        assert (await _pins(store_at(NOW)))[_UNIT].task == _TASK

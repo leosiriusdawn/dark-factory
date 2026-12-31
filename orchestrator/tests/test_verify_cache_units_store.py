@@ -400,6 +400,37 @@ class TestLoopRecords:
         assert await store.class_records() == {RUST: _class_record(state=docs.ClassState.ON, checks=0)}
 
     @pytest.mark.asyncio
+    async def test_tasks_filed_in_one_day_add_up_and_leave_the_rest_of_the_class_record(self, store):
+        await store.write_class_record(_class_record())
+        today = NOW.date()
+
+        await store.count_filed(RUST, today, 1)
+        await store.count_filed(RUST, today, 4)
+
+        assert await store.class_records() == {RUST: _class_record(
+            filings=(units.FilingDay(date(2026, 12, 24), 3), units.FilingDay(today, 5)))}
+
+    @pytest.mark.asyncio
+    async def test_a_class_the_loop_has_no_record_of_starts_one_in_log(self, store):
+        await store.count_filed(INFRA, NOW.date(), 2)
+
+        assert await store.class_records() == {INFRA: units.ClassRecord(
+            unit_class=INFRA, state=docs.ClassState.LOG, state_since=NOW, period_start=NOW, merge_verifies=0, checks=0,
+            missed_inputs=(), returns_to_log=(), filings=(units.FilingDay(NOW.date(), 2),), inhibition=None,
+        )}
+
+    @pytest.mark.asyncio
+    async def test_a_day_is_kept_for_a_week_and_then_dropped(self, store):
+        today = NOW.date()
+        a_week_ago, before = today - timedelta(days=7), today - timedelta(days=8)
+        await store.write_class_record(_class_record(filings=(units.FilingDay(before, 10), units.FilingDay(a_week_ago, 9))))
+
+        await store.count_filed(RUST, today, 1)
+
+        filings = (await store.class_records())[RUST].filings
+        assert filings == (units.FilingDay(a_week_ago, 9), units.FilingDay(today, 1))
+
+    @pytest.mark.asyncio
     async def test_a_host_record_written_is_read_by_a_fresh_store(self, db_path):
         record = units.HostRecord('runner-1', canary_passed_at=NOW, canary_failing_since=None, unusable_streak=2)
         await _store(db_path).write_host_record(record)
