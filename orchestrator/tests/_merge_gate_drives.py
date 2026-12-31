@@ -2,12 +2,17 @@
 
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Any
 
 from orchestrator.event_store import EventStore, EventType
 from orchestrator.git_ops import GitOps
-from orchestrator.merge_lane.gate_measurement import GateSettler, GateUnmeasuredReporter
-from orchestrator.merge_lane.gates import files_dropped_by_merge
+from orchestrator.merge_lane.gate_measurement import (
+    GateSettler,
+    GateUnmeasuredReporter,
+    OnUnmeasured,
+)
+from orchestrator.merge_lane.gates import _check_post_merge_equivalence, files_dropped_by_merge
 
 
 def gate_reporter(event_store: EventStore | None = None) -> GateUnmeasuredReporter:
@@ -38,3 +43,24 @@ async def dropped_files(
         merge_sha, git_ops, main_sha,
         settler=gate_settler(event_store, task_id=task_id), task_id=task_id,
     )
+
+
+async def diverging_paths(
+    worktree: Path,
+    advanced_sha: str,
+    git_ops: GitOps,
+    main_sha: str,
+    *,
+    task_id: str | None = None,
+    merged_tip: str | None = None,
+    allow_worktree_head_fallback: bool = True,
+    event_store: EventStore | None = None,
+) -> list[str]:
+    """What the equivalence gate finds in a landing; no paths when it could not measure."""
+    settler = gate_settler(event_store, task_id=task_id)
+    found = settler.settle(await _check_post_merge_equivalence(
+        worktree, advanced_sha, git_ops, main_sha,
+        settler=settler, task_id=task_id, merged_tip=merged_tip,
+        allow_worktree_head_fallback=allow_worktree_head_fallback,
+    ))
+    return [] if isinstance(found, OnUnmeasured) else found

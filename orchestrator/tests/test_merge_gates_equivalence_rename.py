@@ -29,24 +29,24 @@ in this dedicated file rather than in the 24k-line ``test_merge_queue.py``
 (its docstring, L29-30/36-39: real-git tests plus keeping hot
 ``merge_queue.py`` out of this task's lock scope).  They import the gate
 from ``orchestrator.merge_lane.gates`` DIRECTLY, never through the
-``orchestrator.merge_lane.worker`` shim.  The only deviation from pure real-git
-is :class:`_RunSpy`, used narrowly for the one property real git will not
-produce on demand: a non-zero rc from a specific git subcommand.
+``orchestrator.merge_lane.worker`` shim.  A non-zero rc from a specific git
+subcommand, which real git will not produce on demand, is injected by the
+PATH shim :func:`_git_faults.fail_git_argv`.
 """
 
 from __future__ import annotations
 
-import logging
-from collections.abc import Callable, Sequence
 from pathlib import Path
 
 import pytest
 from _git import run as _run
+from _git_faults import fail_git_argv
 from _git_fixtures import seed_repo
+from _merge_gate_drives import diverging_paths, unmeasured_rows
 
 from orchestrator.config import GitConfig
+from orchestrator.event_store import EventStore
 from orchestrator.git_ops import GitOps
-from orchestrator.merge_lane.gates import _check_post_merge_equivalence
 
 pytestmark = pytest.mark.medium
 
@@ -82,38 +82,6 @@ def git_config() -> GitConfig:
 @pytest.fixture
 def git_ops(git_config: GitConfig, git_repo: Path) -> GitOps:
     return GitOps(git_config, git_repo)
-
-
-# ---------------------------------------------------------------------------
-# _RunSpy — this file's one, narrowly-scoped deviation from pure real-git
-# ---------------------------------------------------------------------------
-
-
-class _RunSpy:
-    """Delegating wrapper around ``merge_gates._run`` with fault injection.
-
-    One gate property is invisible to a pure real-git test: what the gate
-    does when a specific git subcommand returns a non-zero rc, which real
-    git will not produce on demand.  *fail_when* is a predicate over the
-    argv list; a command it matches returns ``(128, '', <fatal>)`` WITHOUT
-    being executed.  Everything else delegates to the real ``_run``, so
-    the surrounding repository work stays real.
-
-    Modelled on ``test_merge_gates_plan_files_rename.py::_RunSpy`` minus
-    its ``calls``/``count`` arm, which this file has no use for.
-    """
-
-    def __init__(
-        self, fail_when: Callable[[Sequence[str]], bool] | None = None,
-    ) -> None:
-        self._fail_when = fail_when
-
-    async def __call__(
-        self, cmd: list[str], cwd: Path | None = None, **kwargs,
-    ) -> tuple[int, str, str]:
-        if self._fail_when is not None and self._fail_when(cmd):
-            return 128, '', 'fatal: injected failure (test fault injection)\n'
-        return await _run(cmd, cwd, **kwargs)
 
 
 # ---------------------------------------------------------------------------
@@ -225,7 +193,7 @@ class TestEquivalenceGateRenameAwareness:
             assert 'BRANCH_EDIT' in blob, 'branch work missing from merge'
             assert 'MAIN_EDIT' in blob, 'main work missing from merge'
 
-            failed = await _check_post_merge_equivalence(
+            failed = await diverging_paths(
                 wt, advanced, git_ops, main_sha, task_id='equiv-rename',
             )
             assert failed == [], (
@@ -275,7 +243,7 @@ class TestEquivalenceGateRenameAwareness:
         # base_sha predates the branch entirely, so the relocated file is
         # absent from it — exactly what a resolution that dropped the
         # branch's work would look like.
-        failed = await _check_post_merge_equivalence(
+        failed = await diverging_paths(
             wt, base_sha, git_ops, main_sha,
             task_id='equiv-rename-unrelated',
         )
@@ -284,15 +252,15 @@ class TestEquivalenceGateRenameAwareness:
             f'compared; got {failed!r}'
         )
 
-    async def test_rename_map_git_error_fails_open(
-        self, git_ops: GitOps, caplog, monkeypatch,
+    async def test_rename_map_git_error_passes_and_is_recorded(
+        self, git_ops: GitOps, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
     ):
-        """A failing rename-pair diff fails OPEN, loudly.
+        """An unreadable rename map leaves the whole gate unmeasured, which passes.
 
-        Uniform with the gate's four existing ``rc != 0`` arms and with its
-        stated policy: a transient git error must not block a successful
-        merge from being recorded.
+        A transient git error must not block a successful merge from being
+        recorded.
         """
+        store = EventStore(tmp_path / 'runs.db', run_id='equivalence')
         await _commit_base_module(git_ops)
         wt = await _branch_relocates_and_edits(git_ops, 'equiv-rename-failopen')
         await _main_edits_the_rename_source(git_ops)
@@ -310,30 +278,17 @@ class TestEquivalenceGateRenameAwareness:
             advanced = outcome.advanced_sha or merge_result.merge_commit
             assert advanced is not None
 
-            spy = _RunSpy(
-                fail_when=lambda cmd: '--name-status' in cmd and '-M' in cmd,
-            )
-            monkeypatch.setattr('orchestrator.merge_lane.gates.run_in_worktree_triple', spy)
+            fail_git_argv(monkeypatch, tmp_path / 'bin', 'diff -M --name-status *')
 
-            with caplog.at_level(
-                logging.WARNING, logger='orchestrator.merge_lane',
-            ):
-                failed = await _check_post_merge_equivalence(
-                    wt, advanced, git_ops, main_sha,
-                    task_id='equiv-rename-failopen',
-                )
+            failed = await diverging_paths(
+                wt, advanced, git_ops, main_sha, event_store=store,
+            )
 
-            assert failed == [], (
-                f'an unreadable rename map must fail open; got {failed!r}'
+            assert failed == []
+            [row] = unmeasured_rows(store)
+            assert (row['probe'], row['rc'], row['disposition']) == (
+                'equivalence.rename_pairs', 128, 'pass',
             )
-            warnings = '\n'.join(
-                r.getMessage() for r in caplog.records
-                if r.levelno >= logging.WARNING
-            )
-            assert 'rename-pair diff' in warnings, (
-                f'fail-open must name the failed command; got {warnings!r}'
-            )
-            assert 'failing open' in warnings, warnings
         finally:
             await git_ops.cleanup_merge_worktree(merge_result.merge_worktree)
 
@@ -442,7 +397,7 @@ class TestEquivalenceSuppressionIsContentVerified:
             for ln in ns_out.splitlines()
         ), f'expected a pairable rename; got {ns_out!r}'
 
-        failed = await _check_post_merge_equivalence(
+        failed = await diverging_paths(
             wt, advanced, git_ops, main_sha, task_id='equiv-discarded',
         )
         assert failed == ['pkg/sub/mod.py'], (
@@ -450,13 +405,13 @@ class TestEquivalenceSuppressionIsContentVerified:
             f'flagged; got {failed!r}'
         )
 
-    async def test_equivalence_content_probe_git_error_fails_closed(
-        self, git_ops: GitOps, monkeypatch,
+    async def test_equivalence_content_probe_git_error_flags_and_is_recorded(
+        self, git_ops: GitOps, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
     ):
         """An unverifiable survival claim must NOT suppress.
 
         The OPPOSITE direction from
-        ``test_rename_map_git_error_fails_open``, deliberately, for the
+        ``test_rename_map_git_error_passes_and_is_recorded``, deliberately, for the
         same reason as the drop-guard's pair: an unreadable rename map
         degrades the whole gate and fails open, while an unproven content
         probe declines only that one suppression, falling back to
@@ -474,14 +429,15 @@ class TestEquivalenceSuppressionIsContentVerified:
             git_ops, branch_head, main_sha,
         )
 
-        spy = _RunSpy(fail_when=lambda cmd: 'apply' in cmd)
-        monkeypatch.setattr('orchestrator.merge_lane.gates.run_in_worktree_triple', spy)
+        store = EventStore(tmp_path / 'runs.db', run_id='equivalence')
+        fail_git_argv(monkeypatch, tmp_path / 'bin', 'apply *')
 
-        failed = await _check_post_merge_equivalence(
-            wt, advanced, git_ops, main_sha, task_id='equiv-probe-error',
-        )
-        assert failed == ['pkg/sub/mod.py'], (
-            f'an unverifiable content probe must not suppress; got {failed!r}'
+        failed = await diverging_paths(wt, advanced, git_ops, main_sha, event_store=store)
+
+        assert failed == ['pkg/sub/mod.py']
+        [row] = unmeasured_rows(store)
+        assert (row['probe'], row['rc'], row['disposition']) == (
+            'equivalence.delta_survival', 128, 'flag',
         )
 
 
@@ -607,7 +563,7 @@ class TestEmptyBranchDeltaIsNotProofOfSurvival:
             for ln in ns_out.splitlines()
         ), f'expected a pairable rename; got {ns_out!r}'
 
-        failed = await _check_post_merge_equivalence(
+        failed = await diverging_paths(
             wt, advanced, git_ops, main_sha, task_id='equiv-pure-rename',
         )
         assert failed == ['pkg/sub/mod.py'], (
@@ -653,7 +609,7 @@ class TestEmptyBranchDeltaIsNotProofOfSurvival:
             assert rc == 0, 'fixture is wrong: the relocation should have landed'
             assert 'MAIN_EDIT' in blob, 'main work missing from merge'
 
-            failed = await _check_post_merge_equivalence(
+            failed = await diverging_paths(
                 wt, advanced, git_ops, main_sha,
                 task_id='equiv-pure-rename-ok',
             )

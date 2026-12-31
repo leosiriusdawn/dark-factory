@@ -21,16 +21,13 @@ from pathlib import Path
 import pytest
 from _git_faults import fail_git_argv
 from _git_fixtures import seed_repo
-from _merge_gate_drives import dropped_files, unmeasured_rows
+from _merge_gate_drives import diverging_paths, dropped_files, unmeasured_rows
 from _resolution_merges import resolution_merge
 
 from orchestrator.config import GitConfig
 from orchestrator.event_store import EventStore
 from orchestrator.git_ops import GitOps
-from orchestrator.merge_lane.gates import (
-    _check_plan_files_touched_in_branch,
-    _check_post_merge_equivalence,
-)
+from orchestrator.merge_lane.gates import _check_plan_files_touched_in_branch
 
 pytestmark = pytest.mark.medium
 
@@ -545,11 +542,11 @@ class TestEquivalenceGateAuditTrail:
         adv = _merge_no_ff(git_repo, 'task/equiv')
 
         with caplog.at_level(logging.INFO, logger=LANE_LOGGER):
-            result = await _check_post_merge_equivalence(
+            failed = await diverging_paths(
                 git_repo, adv, git_ops, main_sha, task_id=TASK, merged_tip=task_head,
             )
 
-        assert result == []
+        assert failed == []
         record = _record(caplog, 'post-merge-equiv: content verified at the new name')
         assert "[('pkg/b.py', 'pkg/a.py')]" in record
         assert record.endswith(f'task_id={TASK}')
@@ -563,29 +560,27 @@ class TestEquivalenceGateAuditTrail:
         )
 
         with caplog.at_level(logging.WARNING, logger=LANE_LOGGER):
-            result = await _check_post_merge_equivalence(
+            failed = await diverging_paths(
                 git_repo, adv, git_ops, main_sha, task_id=TASK, merged_tip=task_head,
             )
 
-        assert result == ['pkg/b.py']
+        assert failed == ['pkg/b.py']
         record = _record(caplog, 'resolves to no blob')
         assert record.startswith('post_merge_equivalence: merged path ')
         assert record.endswith(f'task_id={TASK}')
 
-    async def test_unreadable_rename_map_logs_the_gate_and_the_task(
-        self, git_repo: Path, git_ops: GitOps, tmp_path: Path,
-        caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch,
+    async def test_an_unreadable_rename_map_flags_nothing_and_is_recorded(
+        self, git_repo: Path, git_ops: GitOps, tmp_path: Path, store: EventStore,
+        monkeypatch: pytest.MonkeyPatch,
     ):
         task_head, main_sha = _branch_relocates_what_main_edited(git_repo)
         adv = _merge_no_ff(git_repo, 'task/equiv')
         fail_git_argv(monkeypatch, tmp_path / 'bin', 'diff -M --name-status *')
 
-        with caplog.at_level(logging.WARNING, logger=LANE_LOGGER):
-            result = await _check_post_merge_equivalence(
-                git_repo, adv, git_ops, main_sha, task_id=TASK, merged_tip=task_head,
-            )
+        failed = await diverging_paths(
+            git_repo, adv, git_ops, main_sha, merged_tip=task_head, event_store=store,
+        )
 
-        assert result == []
-        record = _record(caplog, 'rename-pair diff')
-        assert record.startswith('post-merge-equiv: rename-pair diff ')
-        assert record.endswith(f'task_id={TASK}')
+        assert failed == []
+        [row] = unmeasured_rows(store)
+        assert (row['probe'], row['disposition']) == ('equivalence.rename_pairs', 'pass')

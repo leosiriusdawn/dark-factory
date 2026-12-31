@@ -19,7 +19,7 @@ from typing import NamedTuple
 import pytest
 from _git_faults import fail_git_argv
 from _git_fixtures import seed_repo
-from _merge_gate_drives import gate_reporter
+from _merge_gate_drives import gate_reporter, unmeasured_rows
 from _merge_lane_fakes import lane_scene_config
 from _orch_helpers import git_env_with_ceiling
 from df_pytest_isolation import git_redirect_env
@@ -71,6 +71,11 @@ def git_ops(git_config: GitConfig, repo: Path) -> GitOps:
 @pytest.fixture
 def lane_config(repo: Path, git_config: GitConfig) -> OrchestratorConfig:
     return lane_scene_config(repo, git_config)
+
+
+@pytest.fixture
+def event_store(tmp_path: Path) -> EventStore:
+    return EventStore(tmp_path / 'runs.db', run_id=f'run-{TASK_ID}')
 
 
 def _git(cwd: Path, *args: str) -> str:
@@ -322,9 +327,11 @@ def _relocation(
 
 async def _finalize_relocation(
     git_ops: GitOps, config: OrchestratorConfig, scene: Relocation,
+    event_store: EventStore | None = None,
 ) -> MergeOutcome:
     return await _finalize(
         git_ops, _request(config, scene.worktree), landed=scene.landed, base=scene.main_tip,
+        event_store=event_store,
     )
 
 
@@ -379,7 +386,7 @@ async def test_the_verified_relocation_is_logged_against_the_task(
 @pytest.mark.asyncio
 async def test_an_unreadable_branch_delta_keeps_the_relocation_flagged(
     repo: Path, tmp_path: Path, git_ops: GitOps, lane_config: OrchestratorConfig,
-    caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch,
+    event_store: EventStore, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """When the branch's own delta cannot be read, the relocated path is compared and flagged."""
     scene = _relocation(repo, tmp_path)
@@ -387,24 +394,22 @@ async def test_an_unreadable_branch_delta_keeps_the_relocation_flagged(
         monkeypatch, tmp_path / 'bin', f'diff {scene.fork}:a.py {scene.branch_tip}:b.py',
     )
 
-    with caplog.at_level(logging.INFO, logger=GATES_LOGGER):
-        outcome = await _finalize_relocation(git_ops, lane_config, scene)
+    outcome = await _finalize_relocation(git_ops, lane_config, scene, event_store)
 
     assert 'b.py' in _blocked_reason(outcome)
-    assert any(
-        message.startswith(
-            f'post-merge-equiv: branch-delta diff {scene.fork}:a.py..{scene.branch_tip}:b.py '
-            'failed (rc=128'
-        )
-        and message.endswith(f'task_id={TASK_ID}')
-        for message in _warnings(caplog)
-    ), _warnings(caplog)
+    [row] = unmeasured_rows(event_store)
+    assert (row['probe'], row['rc'], row['disposition']) == (
+        'equivalence.delta_survival', 128, 'flag',
+    )
+    assert row['reason'] == (
+        f'branch-delta diff {scene.fork}:a.py..{scene.branch_tip}:b.py failed'
+    )
 
 
 @pytest.mark.asyncio
 async def test_an_undecodable_merged_blob_keeps_the_relocation_flagged(
     repo: Path, tmp_path: Path, git_ops: GitOps, lane_config: OrchestratorConfig,
-    caplog: pytest.LogCaptureFixture,
+    event_store: EventStore,
 ) -> None:
     """A merged blob that is not UTF-8 cannot be patch-verified, so the relocation stays flagged.
 
@@ -413,34 +418,33 @@ async def test_an_undecodable_merged_blob_keeps_the_relocation_flagged(
     """
     scene = _relocation(repo, tmp_path, main_edit=b'MAIN_\xe9DIT')
 
-    with caplog.at_level(logging.INFO, logger=GATES_LOGGER):
-        outcome = await _finalize_relocation(git_ops, lane_config, scene)
+    outcome = await _finalize_relocation(git_ops, lane_config, scene, event_store)
 
     assert 'b.py' in _blocked_reason(outcome)
-    assert any(
-        message.startswith(f'post-merge-equiv: merged blob {scene.landed}:b.py is not valid UTF-8')
-        and message.endswith(f'task_id={TASK_ID}')
-        for message in _warnings(caplog)
-    ), _warnings(caplog)
+    [row] = unmeasured_rows(event_store)
+    assert (row['probe'], row['rc'], row['disposition']) == (
+        'equivalence.delta_survival', None, 'flag',
+    )
+    assert row['reason'] == f'merged blob {scene.landed}:b.py is not valid UTF-8'
 
 
 @pytest.mark.asyncio
 async def test_an_unreadable_merged_blob_keeps_the_relocation_flagged(
     repo: Path, tmp_path: Path, git_ops: GitOps, lane_config: OrchestratorConfig,
-    caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch,
+    event_store: EventStore, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """When the merged blob cannot be read, the relocated path is compared and flagged."""
     scene = _relocation(repo, tmp_path)
     fail_git_argv(monkeypatch, tmp_path / 'bin', f'show {scene.landed}:b.py')
 
-    with caplog.at_level(logging.INFO, logger=GATES_LOGGER):
-        outcome = await _finalize_relocation(git_ops, lane_config, scene)
+    outcome = await _finalize_relocation(git_ops, lane_config, scene, event_store)
 
     assert 'b.py' in _blocked_reason(outcome)
-    assert any(
-        message.startswith(f'post-merge-equiv: reading merged blob {scene.landed}:b.py failed (rc=128')
-        for message in _warnings(caplog)
-    ), _warnings(caplog)
+    [row] = unmeasured_rows(event_store)
+    assert (row['probe'], row['rc'], row['disposition']) == (
+        'equivalence.delta_survival', 128, 'flag',
+    )
+    assert row['reason'] == f'reading merged blob {scene.landed}:b.py failed'
 
 
 @pytest.mark.asyncio
@@ -476,11 +480,6 @@ async def test_a_working_tree_file_cannot_stand_in_for_a_dropped_relocation(
 PRETEND_ELAPSED_S = 1_000_000.0
 PRETEND_ELAPSED_MS = 1_000_000_000
 REAL_ELAPSED_CEILING_MS = 600_000
-
-
-@pytest.fixture
-def event_store(tmp_path: Path) -> EventStore:
-    return EventStore(tmp_path / 'runs.db', run_id=f'run-{TASK_ID}')
 
 
 @pytest.mark.asyncio

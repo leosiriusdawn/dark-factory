@@ -22,6 +22,7 @@ import pytest
 from _merge_gate_drives import gate_reporter, gate_settler
 
 from orchestrator.index_lock_liveness import GitProcess, GitProcessScan
+from orchestrator.merge_lane.gate_measurement import Measured
 
 pytestmark = pytest.mark.medium
 
@@ -123,7 +124,7 @@ class TestFinalizeRecordsQueueVerifiedTip:
         with (
             patch(
                 'orchestrator.merge_lane.gates._check_post_merge_equivalence',
-                AsyncMock(return_value=[]),
+                AsyncMock(return_value=Measured([])),
             ),
             patch(
                 'orchestrator.merge_lane.gates._check_post_merge_pyright',
@@ -182,7 +183,7 @@ class TestFinalizeRecordsQueueVerifiedTip:
         with (
             patch(
                 'orchestrator.merge_lane.gates._check_post_merge_equivalence',
-                AsyncMock(return_value=[]),
+                AsyncMock(return_value=Measured([])),
             ),
             patch(
                 'orchestrator.merge_lane.gates._check_post_merge_pyright',
@@ -338,7 +339,7 @@ class TestGateFunctions:
         ctx = self._make_ctx()
         with patch(
             'orchestrator.merge_lane.gates._check_post_merge_equivalence',
-            AsyncMock(return_value=[]),
+            AsyncMock(return_value=Measured([])),
         ):
             verdict = await _run_equivalence_gate(ctx)
 
@@ -353,7 +354,7 @@ class TestGateFunctions:
         ctx = self._make_ctx()
         with patch(
             'orchestrator.merge_lane.gates._check_post_merge_equivalence',
-            AsyncMock(return_value=['x.py']),
+            AsyncMock(return_value=Measured(['x.py'])),
         ):
             verdict = await _run_equivalence_gate(ctx)
 
@@ -397,7 +398,7 @@ class TestGateFunctions:
         )
         with patch(
             'orchestrator.merge_lane.gates._check_post_merge_equivalence',
-            AsyncMock(return_value=['pkg/sub/mod.py']),
+            AsyncMock(return_value=Measured(['pkg/sub/mod.py'])),
         ):
             verdict = await _run_equivalence_gate(ctx)
 
@@ -511,7 +512,7 @@ class TestFinalizeDrivesRegistry:
         with (
             patch(
                 'orchestrator.merge_lane.gates._check_post_merge_equivalence',
-                AsyncMock(return_value=[]),
+                AsyncMock(return_value=Measured([])),
             ),
             patch(
                 'orchestrator.merge_lane.gates._check_post_merge_pyright',
@@ -532,7 +533,7 @@ class TestFinalizeDrivesRegistry:
         with (
             patch(
                 'orchestrator.merge_lane.gates._check_post_merge_equivalence',
-                AsyncMock(return_value=[]),
+                AsyncMock(return_value=Measured([])),
             ),
             patch(
                 'orchestrator.merge_lane.gates._check_post_merge_pyright',
@@ -563,7 +564,7 @@ class TestFinalizeDrivesRegistry:
         with (
             patch(
                 'orchestrator.merge_lane.gates._check_post_merge_equivalence',
-                AsyncMock(return_value=['f.py']),
+                AsyncMock(return_value=Measured(['f.py'])),
             ),
             caplog.at_level(logging.INFO, logger='orchestrator.merge_lane'),
         ):
@@ -603,7 +604,7 @@ class TestFinalizeDrivesRegistry:
         with (
             patch(
                 'orchestrator.merge_lane.gates._check_post_merge_equivalence',
-                AsyncMock(return_value=[]),
+                AsyncMock(return_value=Measured([])),
             ),
             patch(
                 'orchestrator.merge_lane.gates._check_post_merge_pyright',
@@ -641,7 +642,7 @@ class TestFinalizeDrivesRegistry:
         with (
             patch(
                 'orchestrator.merge_lane.gates._check_post_merge_equivalence',
-                AsyncMock(return_value=[]),
+                AsyncMock(return_value=Measured([])),
             ),
             patch(
                 'orchestrator.merge_lane.gates._check_post_merge_pyright',

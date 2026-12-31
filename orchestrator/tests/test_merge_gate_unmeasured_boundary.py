@@ -12,6 +12,7 @@ import asyncio
 import subprocess
 from collections.abc import Mapping, Sequence
 from pathlib import Path
+from types import MappingProxyType
 from typing import Any, NamedTuple
 
 import pytest
@@ -95,17 +96,24 @@ def _commit(cwd: Path, files: Mapping[str, str], message: str) -> str:
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text(text)
     _git(cwd, 'add', '-A')
-    _git(cwd, 'commit', '-q', '-m', message)
+    _git(cwd, 'commit', '-q', '--allow-empty', '-m', message)
     return _git(cwd, 'rev-parse', 'HEAD')
 
 
-def _landing(repo: Path, tmp_path: Path, *, merge_args: Sequence[str] = ('--no-ff',)) -> Landing:
-    """The branch adds ``feature.txt``, main adds ``main.txt``, and main then merges the branch."""
+def _landing(
+    repo: Path,
+    tmp_path: Path,
+    *,
+    branch_files: Mapping[str, str] = MappingProxyType({'feature.txt': 'branch work\n'}),
+    main_files: Mapping[str, str] = MappingProxyType({'main.txt': 'main work\n'}),
+    merge_args: Sequence[str] = ('--no-ff',),
+) -> Landing:
+    """The branch commits *branch_files*, main *main_files*, and main then merges the branch."""
     fork = _git(repo, 'rev-parse', 'HEAD')
     worktree = tmp_path / 'wt'
     _git(repo, 'worktree', 'add', '-q', '-b', TASK_BRANCH, str(worktree), 'main')
-    branch_tip = _commit(worktree, {'feature.txt': 'branch work\n'}, f'impl({TASK_ID}): work')
-    main_tip = _commit(repo, {'main.txt': 'main work\n'}, 'main moves on')
+    branch_tip = _commit(worktree, branch_files, f'impl({TASK_ID}): work')
+    main_tip = _commit(repo, main_files, 'main moves on')
     _git(repo, 'merge', '-q', *merge_args, '-m', f'Merge {TASK_BRANCH} into main', TASK_BRANCH)
     return Landing(worktree, fork, main_tip, branch_tip, _git(repo, 'rev-parse', 'HEAD'))
 
@@ -350,3 +358,123 @@ async def test_the_lane_blocks_an_edit_it_cannot_trace_and_names_the_guard(
     closing = _closing_row(store)
     assert closing['outcome'] == OutcomeKind.dropped_plan_targets
     assert closing['gates_unmeasured'] == ['drop_guard']
+
+
+@pytest.mark.parametrize(('argv_glob', 'probe'), [
+    ('merge-base {branch_tip} {main_tip}', 'equivalence.merge_base'),
+    ('diff --name-only --no-renames {fork} {branch_tip}', 'equivalence.branch_diff'),
+    ('diff --name-only --no-renames {fork} {main_tip}', 'equivalence.main_diff'),
+    ('diff -M --name-status {fork} {branch_tip}', 'equivalence.rename_pairs'),
+    ('diff --name-only --no-renames {branch_tip} {landed} -- *', 'equivalence.scoped_diff'),
+])
+async def test_each_equivalence_read_that_fails_lands_and_names_its_probe(
+    repo: Path, tmp_path: Path, git_ops: GitOps, lane_config: OrchestratorConfig,
+    store: EventStore, monkeypatch: pytest.MonkeyPatch, argv_glob: str, probe: str,
+) -> None:
+    """The landing dropped the branch's file, so only a gate that could not measure lets it land."""
+    landing = _landing_that_drops_the_branch(repo, tmp_path)
+    fail_git_argv(monkeypatch, tmp_path / 'bin', argv_glob.format_map(landing._asdict()))
+
+    outcome = await _finalize(git_ops, _request(lane_config, landing.worktree), store, landing)
+
+    assert outcome.status == 'done', outcome
+    [row] = unmeasured_rows(store)
+    assert _measured_facts(row) == ('post_merge_equivalence', probe, 128, 'pass')
+    assert _closing_row(store)['gates_unmeasured'] == ['post_merge_equivalence']
+
+
+async def test_a_landing_with_no_readable_branch_tip_at_all_lands(
+    repo: Path, tmp_path: Path, git_ops: GitOps, lane_config: OrchestratorConfig,
+    store: EventStore, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    landing = _landing_that_drops_the_branch(repo, tmp_path)
+    _git(landing.worktree, 'symbolic-ref', 'HEAD', 'refs/heads/unborn')
+    fail_git_argv(monkeypatch, tmp_path / 'bin', 'rev-list --parents*')
+
+    outcome = await _finalize(git_ops, _request(lane_config, landing.worktree), store, landing)
+
+    assert outcome.status == 'done', outcome
+    assert _measured_facts(unmeasured_rows(store)[-1]) == (
+        'post_merge_equivalence', 'equivalence.rev_parse_head', 128, 'pass',
+    )
+    assert _closing_row(store)['gates_unmeasured'] == ['finalize', 'post_merge_equivalence']
+
+
+async def test_a_measured_divergence_blocks_and_records_no_failed_probe(
+    repo: Path, tmp_path: Path, git_ops: GitOps, lane_config: OrchestratorConfig,
+    store: EventStore,
+) -> None:
+    landing = _landing_that_drops_the_branch(repo, tmp_path)
+
+    outcome = await _finalize(git_ops, _request(lane_config, landing.worktree), store, landing)
+
+    assert outcome.reason.startswith(POST_MERGE_EQUIVALENCE_FAILED_REASON_PREFIX), outcome
+    assert unmeasured_rows(store) == []
+    assert 'gates_unmeasured' not in _closing_row(store)
+
+
+@pytest.mark.parametrize(('branch_files', 'main_files'), [
+    pytest.param({}, {'main.txt': 'main work\n'}, id='branch-changed-nothing'),
+    pytest.param({'same.txt': 'x\n'}, {'same.txt': 'x\n'}, id='main-changed-every-branch-path'),
+])
+async def test_nothing_to_compare_is_an_answer(
+    repo: Path, tmp_path: Path, git_ops: GitOps, lane_config: OrchestratorConfig,
+    store: EventStore, branch_files: dict[str, str], main_files: dict[str, str],
+) -> None:
+    landing = _landing(repo, tmp_path, branch_files=branch_files, main_files=main_files)
+
+    outcome = await _finalize(git_ops, _request(lane_config, landing.worktree), store, landing)
+
+    assert outcome.status == 'done', outcome
+    assert unmeasured_rows(store) == []
+
+
+def _landed_relocation(repo: Path, tmp_path: Path, *, branch_text: str, drop: bool) -> Landing:
+    """The branch moves ``a.py`` to ``b.py`` as *branch_text* while main edits ``a.py``.
+
+    With *drop* the merge's resolution deletes ``b.py``.
+    """
+    fork = _commit(repo, {'a.py': BASE_MODULE}, 'add a.py')
+    worktree = tmp_path / 'wt'
+    _git(repo, 'worktree', 'add', '-q', '-b', TASK_BRANCH, str(worktree), 'main')
+    _git(worktree, 'mv', 'a.py', 'b.py')
+    branch_tip = _commit(worktree, {'b.py': branch_text}, f'impl({TASK_ID}): move a.py')
+    main_tip = _commit(repo, {'a.py': MAIN_MODULE}, 'main edits a.py')
+    _git(repo, 'merge', '-q', '--no-ff', '--no-commit', TASK_BRANCH)
+    if drop:
+        _git(repo, 'rm', '-q', '-f', 'b.py')
+    landed = _commit(repo, {}, f'Merge {TASK_BRANCH} into main')
+    return Landing(worktree, fork, main_tip, branch_tip, landed)
+
+
+async def test_a_relocation_that_cannot_be_traced_stays_compared_and_blocks(
+    repo: Path, tmp_path: Path, git_ops: GitOps, lane_config: OrchestratorConfig,
+    store: EventStore, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    landing = _landed_relocation(repo, tmp_path, branch_text=BRANCH_MODULE, drop=False)
+    fail_git_argv(
+        monkeypatch, tmp_path / 'bin', f'diff {landing.fork}:a.py {landing.branch_tip}:b.py',
+    )
+
+    outcome = await _finalize(git_ops, _request(lane_config, landing.worktree), store, landing)
+
+    assert outcome.reason.startswith(POST_MERGE_EQUIVALENCE_FAILED_REASON_PREFIX), outcome
+    assert 'b.py' in outcome.reason
+    [row] = unmeasured_rows(store)
+    assert _measured_facts(row) == (
+        'post_merge_equivalence', 'equivalence.delta_survival', 128, 'flag',
+    )
+    assert _closing_row(store)['gates_unmeasured'] == ['post_merge_equivalence']
+
+
+async def test_a_relocated_path_the_merge_deleted_is_a_measured_absence(
+    repo: Path, tmp_path: Path, git_ops: GitOps, lane_config: OrchestratorConfig,
+    store: EventStore,
+) -> None:
+    landing = _landed_relocation(repo, tmp_path, branch_text=BASE_MODULE, drop=True)
+
+    outcome = await _finalize(git_ops, _request(lane_config, landing.worktree), store, landing)
+
+    assert outcome.reason.startswith(POST_MERGE_EQUIVALENCE_FAILED_REASON_PREFIX), outcome
+    assert 'b.py' in outcome.reason
+    assert unmeasured_rows(store) == []

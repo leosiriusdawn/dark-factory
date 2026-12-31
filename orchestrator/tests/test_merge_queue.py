@@ -20,7 +20,12 @@ import pytest
 from _free_space_fakes import ScriptedFreeSpace
 from _git import run as _run
 from _git_fixtures import seed_repo
-from _merge_gate_drives import dropped_files, gate_reporter, unmeasured_rows
+from _merge_gate_drives import (
+    diverging_paths,
+    dropped_files,
+    gate_reporter,
+    unmeasured_rows,
+)
 from _merge_lane_fakes import (
     FakeClock,
     FakeVerifier,
@@ -72,6 +77,7 @@ from orchestrator.git_ops import (
 )
 from orchestrator.git_run import WorktreeMissing
 from orchestrator.merge_lane.branch_resolution import resolve_queued_branch
+from orchestrator.merge_lane.gate_measurement import Measured
 from orchestrator.merge_lane.gates import (
     POST_MERGE_EQUIVALENCE_FAILED_REASON_PREFIX,
     _check_plan_files_touched_in_branch,
@@ -114,7 +120,6 @@ from orchestrator.merge_lane.worker import (
     RealMergeItem,
     SpeculativeItem,
     SpeculativeMergeWorker,
-    _check_post_merge_equivalence,
     _classify_branch_presence,
     _is_speculation_race,
     item_merge_wt,
@@ -7844,7 +7849,7 @@ class TestCheckPostMergeEquivalence:
             )
             advanced = outcome.advanced_sha or merge_result.merge_commit
             assert advanced is not None
-            failed = await _check_post_merge_equivalence(
+            failed = await diverging_paths(
                 wt, advanced, git_ops, pre_merge_main, task_id='equiv-ff-test',
             )
             assert failed == []
@@ -7878,7 +7883,7 @@ class TestCheckPostMergeEquivalence:
         # Pass synthetic_main as main_sha too: it's the shared baseline, so
         # main_touched is empty and the gate degrades to strict equivalence —
         # this guards that branch-only divergence is STILL flagged.
-        failed = await _check_post_merge_equivalence(
+        failed = await diverging_paths(
             wt, synthetic_main, git_ops, synthetic_main,
             task_id='equiv-diverge-test',
         )
@@ -7912,7 +7917,7 @@ class TestCheckPostMergeEquivalence:
             # affect the branch HEAD commit's tree.  This test asserts the
             # exclusion pathspec doesn't fire spurious flags.
 
-            failed = await _check_post_merge_equivalence(
+            failed = await diverging_paths(
                 wt, advanced, git_ops, pre_merge_main, task_id='equiv-task-test',
             )
             assert failed == []
@@ -7988,7 +7993,7 @@ class TestCheckPostMergeEquivalence:
                 'expected advanced main Cargo.lock to differ from branch tip'
             )
 
-            failed = await _check_post_merge_equivalence(
+            failed = await diverging_paths(
                 wt, advanced, git_ops, main_sha, task_id='lockfile-victim',
             )
             assert failed == [], (
@@ -8022,7 +8027,7 @@ class TestCheckPostMergeEquivalence:
                 branch='spec-equiv', max_attempts=1,
             )
             advanced = outcome.advanced_sha or merge_result.merge_commit
-            clean = await _check_post_merge_equivalence(
+            clean = await diverging_paths(
                 wt, advanced, git_ops, base_sha, task_id='spec-equiv-clean',
             )
             assert clean == []
@@ -8031,25 +8036,29 @@ class TestCheckPostMergeEquivalence:
 
         # Drop: point advanced at base_sha (spec.py absent).  main_touched is
         # empty (base == main_sha), so strict equivalence flags spec.py.
-        dropped = await _check_post_merge_equivalence(
+        dropped = await diverging_paths(
             wt, base_sha, git_ops, base_sha, task_id='spec-equiv-drop',
         )
         assert dropped == ['spec.py']
         assert branch_head != base_sha  # sanity
 
-    async def test_equivalence_fails_open_on_bad_main_sha(
-        self, git_ops: GitOps,
+    async def test_equivalence_passes_and_records_a_bad_main_sha(
+        self, git_ops: GitOps, tmp_path: Path,
     ):
-        """A merge-base failure (bogus main_sha) fails open → no divergence."""
+        """A merge-base failure (bogus main_sha) reports no divergence and leaves one row."""
+        store = EventStore(tmp_path / 'runs.db', run_id='equivalence')
         wt = await _make_branch_with_files(
             git_ops, 'failopen-equiv', {'g.py': 'g = 1\n'}, 'Add g.py',
         )
 
-        failed = await _check_post_merge_equivalence(
+        failed = await diverging_paths(
             wt, await git_ops.get_main_sha(), git_ops,
-            'definitely-not-a-ref', task_id='failopen-equiv',
+            'definitely-not-a-ref', event_store=store,
         )
         assert failed == []
+        [row] = unmeasured_rows(store)
+        assert (row['probe'], row['disposition']) == ('equivalence.merge_base', 'pass')
+        assert 'definitely-not-a-ref' in row['reason']
 
     async def test_merged_tip_prevents_false_positive_on_drifted_worktree(
         self, git_ops: GitOps,
@@ -8105,7 +8114,7 @@ class TestCheckPostMergeEquivalence:
             # Legacy path (no merged_tip): reads worktree HEAD D → false-positive
             # h.py diverges from ADVANCED. This is the bug: the merge was clean
             # but the drifted HEAD makes the gate think work was dropped.
-            legacy_result = await _check_post_merge_equivalence(
+            legacy_result = await diverging_paths(
                 wt, advanced, git_ops, pre_merge_main, task_id='drifted-legacy',
             )
             assert legacy_result != [], (
@@ -8115,7 +8124,7 @@ class TestCheckPostMergeEquivalence:
 
             # New path (merged_tip=SNAP): compares the actual merged tip → clean []
             # RED until step-8: this kwarg doesn't exist yet (TypeError)
-            clean_result = await _check_post_merge_equivalence(
+            clean_result = await diverging_paths(
                 wt, advanced, git_ops, pre_merge_main,
                 task_id='drifted-merged-tip',
                 merged_tip=snap,
@@ -8175,7 +8184,7 @@ class TestCheckPostMergeEquivalence:
 
             # Legacy path (no kwarg, merged_tip=None): reads drifted HEAD → FP.
             # Confirms the worktree-HEAD fallback is in effect and would diverge.
-            legacy_result = await _check_post_merge_equivalence(
+            legacy_result = await diverging_paths(
                 wt, advanced, git_ops, pre_merge_main,
                 task_id='suppress-head-fp',
                 merged_tip=None,
@@ -8188,7 +8197,7 @@ class TestCheckPostMergeEquivalence:
             # Suppressed path (allow_worktree_head_fallback=False, merged_tip=None):
             # must NOT read the worktree HEAD → return [] immediately (fail-safe skip).
             # RED: TypeError until step-2 adds this kwarg.
-            suppressed_result = await _check_post_merge_equivalence(
+            suppressed_result = await diverging_paths(
                 wt, advanced, git_ops, pre_merge_main,
                 task_id='suppress-head-suppressed',
                 merged_tip=None,
@@ -8783,7 +8792,7 @@ class TestMergedBranchTipCarryThroughRebuild:
 
         async def _spy_equiv(*args, **kwargs):
             captured_equiv_kw.update(kwargs)
-            return []  # always clean so outcome proceeds to 'done'
+            return Measured([])  # always clean so outcome proceeds to 'done'
 
         pyright_clean = MagicMock(broken=False, failing_subprojects=[], detail='')
         with (
@@ -8980,7 +8989,7 @@ class TestMergedBranchTipCarryThroughRebuild:
 
         async def _spy_equiv(*args, **kwargs):
             captured_equiv_kw.update(kwargs)
-            return []  # always clean
+            return Measured([])  # always clean
 
         # Mock advance_main: first call → 'cas_failed', second → 'advanced'.
         # Populate advanced_sha on the second AdvanceOutcome so
@@ -9123,7 +9132,7 @@ class TestMergedBranchTipCarryThroughRebuild:
             ),
             patch(
                 'orchestrator.merge_lane.gates._check_post_merge_equivalence',
-                AsyncMock(return_value=[]),
+                AsyncMock(return_value=Measured([])),
             ),
             patch(
                 'orchestrator.merge_lane.gates._check_post_merge_pyright',
@@ -9216,7 +9225,7 @@ class TestMergedBranchTipCarryThroughRebuild:
             patch.object(git_ops, 'get_main_sha', AsyncMock(return_value=new_main_sha)),
             patch(
                 'orchestrator.merge_lane.gates._check_post_merge_equivalence',
-                AsyncMock(return_value=[]),
+                AsyncMock(return_value=Measured([])),
             ),
             patch(
                 'orchestrator.merge_lane.gates._check_post_merge_pyright',
@@ -13717,7 +13726,7 @@ class TestFinalizeAdvancedMerge:
         pyright_clean = MagicMock(broken=False, failing_subprojects=[], detail='')
 
         with (
-            patch('orchestrator.merge_lane.gates._check_post_merge_equivalence', AsyncMock(return_value=[])),
+            patch('orchestrator.merge_lane.gates._check_post_merge_equivalence', AsyncMock(return_value=Measured([]))),
             patch('orchestrator.merge_lane.gates._check_post_merge_pyright', AsyncMock(return_value=pyright_clean)),
         ):
             outcome = await _finalize_advanced_merge(
@@ -13750,7 +13759,7 @@ class TestFinalizeAdvancedMerge:
         cas_retries, timeouts, enospc_retries = self._primed_dicts(req.task_id)
 
         with (
-            patch('orchestrator.merge_lane.gates._check_post_merge_equivalence', AsyncMock(return_value=['file.py'])),
+            patch('orchestrator.merge_lane.gates._check_post_merge_equivalence', AsyncMock(return_value=Measured(['file.py']))),
             patch('orchestrator.merge_lane.gates._check_post_merge_pyright', AsyncMock()) as mock_pyright,
         ):
             outcome = await _finalize_advanced_merge(
@@ -13783,7 +13792,7 @@ class TestFinalizeAdvancedMerge:
         pyright_broken = MagicMock(broken=True, failing_subprojects=['mypackage'], detail='type error detail')
 
         with (
-            patch('orchestrator.merge_lane.gates._check_post_merge_equivalence', AsyncMock(return_value=[])),
+            patch('orchestrator.merge_lane.gates._check_post_merge_equivalence', AsyncMock(return_value=Measured([]))),
             patch('orchestrator.merge_lane.gates._check_post_merge_pyright', AsyncMock(return_value=pyright_broken)),
         ):
             outcome = await _finalize_advanced_merge(
@@ -13815,7 +13824,7 @@ class TestFinalizeAdvancedMerge:
         pyright_clean = MagicMock(broken=False, failing_subprojects=[], detail='')
 
         with (
-            patch('orchestrator.merge_lane.gates._check_post_merge_equivalence', AsyncMock(return_value=[])),
+            patch('orchestrator.merge_lane.gates._check_post_merge_equivalence', AsyncMock(return_value=Measured([]))),
             patch('orchestrator.merge_lane.gates._check_post_merge_pyright', AsyncMock(return_value=pyright_clean)),
         ):
             outcome = await _finalize_advanced_merge(
@@ -13860,7 +13869,7 @@ class TestFinalizeAdvancedMerge:
         cas_retries, timeouts, enospc_retries = self._primed_dicts(req.task_id)
         pyright_clean = MagicMock(broken=False, failing_subprojects=[], detail='')
 
-        equiv_mock = AsyncMock(return_value=[])
+        equiv_mock = AsyncMock(return_value=Measured([]))
 
         def _run_side_effect(cmd, cwd=None, **kw):
             if cmd == ['git', 'rev-list', '--parents', '-n', '1', ADVANCED]:
@@ -13922,7 +13931,7 @@ class TestFinalizeAdvancedMerge:
 
         with (
             patch('orchestrator.merge_lane.gates._check_post_merge_equivalence',
-                  AsyncMock(return_value=['f.py'])),
+                  AsyncMock(return_value=Measured(['f.py']))),
             patch('orchestrator.merge_lane.gates._check_post_merge_pyright', AsyncMock()),
             patch('orchestrator.merge_lane.gates.run_in_worktree_triple', AsyncMock(side_effect=_run_side_effect)),
         ):
@@ -13975,7 +13984,7 @@ class TestFinalizeAdvancedMerge:
 
         with (
             patch('orchestrator.merge_lane.gates._check_post_merge_equivalence',
-                  AsyncMock(return_value=[])),
+                  AsyncMock(return_value=Measured([]))),
             patch('orchestrator.merge_lane.gates._check_post_merge_pyright',
                   AsyncMock(return_value=pyright_broken)),
             patch('orchestrator.merge_lane.gates.run_in_worktree_triple', AsyncMock(side_effect=_run_side_effect)),
@@ -17003,7 +17012,7 @@ class TestTrainEquivalenceFailure:
 
         with patch(
             'orchestrator.merge_lane.gates._check_post_merge_equivalence',
-            AsyncMock(return_value=['train.py']),
+            AsyncMock(return_value=Measured(['train.py'])),
         ):
             outcome = await merge_through_lane(lane, queue, req)
 
