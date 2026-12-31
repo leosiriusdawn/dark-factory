@@ -130,3 +130,17 @@ def test_an_object_that_can_never_match_its_size_is_refused_at_once(tmp_path: Pa
         _staging(tmp_path, {_DIGEST: 0})
 
     assert refused.value.code is FaultCode.MISMATCHED_IDENTITY
+
+
+def test_only_the_parts_this_instance_was_receiving_are_discarded(tmp_path: Path) -> None:
+    empty_too = {_DIGEST: len(_DATA), _EMPTY: 0}
+    staging, another = _staging(tmp_path, empty_too), _staging(tmp_path)
+    another.add(_DIGEST, 0, _DATA[:300])
+    others_part = set(os.listdir(tmp_path)) - {_EMPTY}
+    staging.add(_DIGEST, 0, _DATA[:700])
+
+    staging.discard_unfinished()
+
+    assert set(os.listdir(tmp_path)) == {_EMPTY, *others_part}
+    staging.add(_DIGEST, 0, _DATA)
+    assert staging.path_of(_DIGEST).read_bytes() == _DATA

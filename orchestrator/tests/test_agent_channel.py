@@ -10,7 +10,10 @@ import asyncio
 import contextlib
 import json
 import socket
-from collections.abc import AsyncIterator, Awaitable, Callable
+import threading
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
+from datetime import timedelta
+from pathlib import Path
 from typing import Any, TypeVar
 
 import pytest
@@ -22,18 +25,24 @@ from _agent_worker_peer import (
     WorkerHost,
     connected_streams,
     input_objects,
+    review_manifest,
     review_spec,
+    seal_review,
     worker_host,
 )
+from _poll_responsive import poll_responsive
 
 from orchestrator.agent_attempt_state import AttemptRecord, LeasePolicy, LeaseRefused, Refusal
 from orchestrator.agent_channel import AgentChannel, NoAnswer, WorkerHungUp, conversation
 from orchestrator.agent_execution import AgentAttemptSpec
 from orchestrator.agent_frame_stream import FrameStream, PeerSilent
 from orchestrator.agent_inputs import AttemptInputs
+from orchestrator.agent_object_staging import ObjectStaging
 from orchestrator.agent_protocol import (
+    Acknowledge,
     Cancel,
     Chunk,
+    Collect,
     Fault,
     FaultCode,
     Frame,
@@ -57,6 +66,7 @@ from orchestrator.agent_protocol import (
     TransportPolicy,
     encode_frame,
 )
+from orchestrator.agent_worker_store import StoredAttempt, WorkerStore
 
 pytestmark = [pytest.mark.medium, pytest.mark.asyncio]
 
@@ -318,3 +328,197 @@ class TestAConnectionThatIsLost:
                 await asyncio.gather(living, return_exceptions=True)
 
         assert isinstance(lost.value, ConnectionError)
+
+
+@contextlib.contextmanager
+def _under_way(worker: InProcessWorker, spec: AgentAttemptSpec) -> Iterator[StoredAttempt]:
+    """*spec*'s attempt while a live process, which is this test, runs it."""
+    attempt = WorkerStore(worker.root).admit(spec)
+    for phase in (Phase.READY, Phase.STARTING, Phase.RUNNING):
+        attempt.advance(phase)
+    with attempt.supervision():
+        yield attempt
+
+
+class TestEnding:
+    async def test_an_attempt_that_only_waits_for_its_start_is_ended_at_once(self, worker: InProcessWorker) -> None:
+        spec = worker.host.checkouts.spec()
+        async with _talking(worker, spec) as channel:
+            await channel.prepare(spec, _NOTHING)
+            ended = await channel.cancel('the operator revoked the grant')
+            sealed = await channel.result()
+
+        assert ended is True
+        assert sealed.outcome == NotLaunched(reason='the operator revoked the grant')
+
+    async def test_one_that_is_sealed_already_counts_as_ended(self, worker: InProcessWorker) -> None:
+        spec = worker.host.checkouts.spec()
+        sealed = worker.sealed(spec, {})
+        async with _talking(worker, spec) as channel:
+            await channel.where_it_stands()
+            ended = await channel.cancel('too late')
+
+            assert (ended, await channel.result()) == (True, sealed)
+
+    async def test_one_that_stops_in_time_is_ended(self, worker: InProcessWorker) -> None:
+        spec = worker.host.checkouts.spec()
+        with _under_way(worker, spec) as attempt:
+            async with _talking(worker, spec) as channel:
+                await channel.where_it_stands()
+                ending = asyncio.create_task(channel.cancel('the link was lost'))
+                await poll_responsive(lambda: attempt.record().cancel_reason, label='the cancel reaches the spool')
+                seal_review(attempt, {})
+
+                assert await ending is True
+
+    @pytest.mark.timing(reason='the time a worker has to end an attempt is the behaviour under test')
+    async def test_one_that_still_runs_when_the_time_is_up_is_not(self, worker: InProcessWorker) -> None:
+        spec = worker.host.checkouts.spec()
+        with _under_way(worker, spec) as attempt:
+            async with _talking(worker, spec, TransportPolicy(probe_secs=0.5)) as channel:
+                ended = await channel.cancel('the link was lost')
+
+                assert (ended, attempt.record().cancel_reason) == (False, 'the link was lost')
+
+
+_VERDICT = 'verdict/reviewer_comprehensive.json'
+_LEFT = {_VERDICT: b'{"verdict": "PASS"}', 'transcript/s.jsonl': b'{}\n' * 400, 'pytest_record/1/empty.jsonl': b''}
+
+
+def _expecting(directory: Path, sealed: SealedManifest, kind: type[ObjectStaging] = ObjectStaging) -> ObjectStaging:
+    directory.mkdir(exist_ok=True)
+    staging = kind(directory)
+    staging.expect({entry.sha256: entry.size for entry in sealed.outputs})
+    return staging
+
+
+def _contents(staging: ObjectStaging, sealed: SealedManifest) -> dict[str, bytes]:
+    return {entry.path: staging.path_of(entry.sha256).read_bytes() for entry in sealed.outputs}
+
+
+async def _hand_over(peer: Peer, sealed: SealedManifest, *chunks: tuple[str, int, bytes]) -> None:
+    """Answer a ``Collect`` with *sealed* and *chunks*, each an object, an offset and its bytes."""
+    await _reply(peer, Collect, Seal, manifest=sealed)
+    for sha256, offset, data in chunks:
+        await peer.send(Chunk, object_sha256=sha256, offset=offset, payload=data)
+
+
+class TestCollecting:
+    async def test_every_file_arrives(self, worker: InProcessWorker, tmp_path: Path) -> None:
+        spec = worker.host.checkouts.spec()
+        sealed = worker.sealed(spec, _LEFT)
+        staging = _expecting(tmp_path / 'staging', sealed)
+        async with _talking(worker, spec, TransportPolicy(max_chunk_bytes=500)) as channel:
+            await channel.where_it_stands()
+            answered = await channel.result()
+            await channel.receive_files(staging)
+
+        assert answered == sealed
+        assert _contents(staging, sealed) == _LEFT
+
+    async def test_the_files_are_asked_for_once_and_equal_ones_come_once(self, tmp_path: Path) -> None:
+        spec = review_spec()
+        left = {'markup_outbox/a': b'twice', 'markup_outbox/b': b'twice', _VERDICT: b'once'}
+        sealed = review_manifest(spec, left)
+        staging = _expecting(tmp_path / 'staging', sealed)
+        async with _played(spec) as (channel, peer):
+            result = await _while_answered(channel.result(), _hand_over(
+                peer, sealed, *((sha256, 0, data) for data, sha256 in {
+                    left[entry.path]: entry.sha256 for entry in sealed.outputs}.items())))
+            await channel.receive_files(staging)
+            assert await channel.result() == result == sealed
+        with pytest.raises(AssertionError, match='hung up'):
+            await peer.until(Acknowledge)
+
+        assert _contents(staging, sealed) == left
+        assert peer.kinds() == ['collect']
+
+    async def test_a_file_an_earlier_connection_finished_is_not_waited_for(self, tmp_path: Path) -> None:
+        spec = review_spec()
+        sealed = review_manifest(spec, {'markup_outbox/a': b'first', 'markup_outbox/b': b'second'})
+        first, second = (entry.sha256 for entry in sealed.outputs)
+        _expecting(tmp_path / 'staging', sealed).add(first, 0, b'first')
+        staging = _expecting(tmp_path / 'staging', sealed)
+        async with _played(spec) as (channel, peer):
+            await _while_answered(channel.result(), _hand_over(peer, sealed, (second, 0, b'second')))
+            await channel.receive_files(staging)
+
+        assert staging.missing() == frozenset()
+
+    async def test_an_attempt_without_files_is_complete_unasked(self, tmp_path: Path) -> None:
+        spec = review_spec()
+        staging = _expecting(tmp_path / 'staging', review_manifest(spec, {}))
+        async with _played(spec) as (channel, _):
+            await channel.receive_files(staging)
+
+    @pytest.mark.parametrize(('chunks', 'code'), [
+        (lambda sha256: [(sha256, 0, b'FIVE!')], FaultCode.MISMATCHED_IDENTITY),
+        (lambda sha256: [(sha256, 0, b'five'), (sha256, 4, b'!!')], FaultCode.OVERSIZE),
+        (lambda sha256: [('9' * 64, 0, b'five!')], FaultCode.MISMATCHED_IDENTITY),
+    ], ids=['other-bytes', 'past-its-size', 'unknown-object'])
+    async def test_a_chunk_that_is_not_what_was_sealed_is_refused(
+        self, tmp_path: Path, chunks: Callable[[str], list[tuple[str, int, bytes]]], code: FaultCode,
+    ) -> None:
+        spec = review_spec()
+        sealed = review_manifest(spec, {'markup_outbox/a': b'five!'})
+        [entry] = sealed.outputs
+        staging = _expecting(tmp_path / 'staging', sealed)
+        async with _played(spec) as (channel, peer):
+            with pytest.raises(ProtocolViolation) as refused:
+                await _while_answered(
+                    channel.receive_files(staging), _hand_over(peer, sealed, *chunks(entry.sha256)))
+
+        assert refused.value.code is code
+        with pytest.raises(LookupError):
+            staging.path_of(entry.sha256)
+
+    async def test_a_slow_disk_does_not_stop_the_loop(self, tmp_path: Path) -> None:
+        spec = review_spec()
+        sealed = review_manifest(spec, {'markup_outbox/a': b'five!'})
+        writing, may_finish = threading.Event(), threading.Event()
+
+        class _SlowDisk(ObjectStaging):
+            def add(self, sha256: str, offset: int, data: bytes) -> None:
+                writing.set()
+                may_finish.wait()
+                super().add(sha256, offset, data)
+
+        async with _played(spec) as (channel, peer):
+            receiving = asyncio.create_task(
+                channel.receive_files(_expecting(tmp_path / 'staging', sealed, _SlowDisk)))
+            await _hand_over(peer, sealed, (sealed.outputs[0].sha256, 0, b'five!'))
+            await asyncio.to_thread(writing.wait)
+            may_finish.set()  # Only a loop that still runs gets here.
+            await receiving
+
+
+class TestReleasing:
+    async def test_the_receipt_and_the_reap_can_be_repeated_on_another_connection(
+        self, worker: InProcessWorker,
+    ) -> None:
+        spec = worker.host.checkouts.spec()
+        digest = worker.sealed(spec, _LEFT).content_digest()
+        phases = []
+        for _ in range(2):
+            async with _talking(worker, spec) as channel:
+                phases.append((await channel.where_it_stands()).phase)
+                if phases[-1] is not Phase.REAPED:
+                    phases.append((await channel.acknowledge(digest, NOW)).phase)
+                phases.append((await channel.reap(digest)).phase)
+        async with _talking(worker, spec) as channel:
+            await channel.where_it_stands()
+            with pytest.raises(ProtocolViolation, match='manifest_digest'):
+                await channel.reap('9' * 64)
+
+        assert phases == [Phase.SEALED, Phase.ACKNOWLEDGED, Phase.REAPED, Phase.REAPED, Phase.REAPED]
+
+    async def test_a_repeated_receipt_changes_nothing(self, worker: InProcessWorker) -> None:
+        spec = worker.host.checkouts.spec()
+        digest = worker.sealed(spec, _LEFT).content_digest()
+        for stored_at in (NOW, NOW + timedelta(hours=1)):
+            async with _talking(worker, spec) as channel:
+                await channel.where_it_stands()
+                assert (await channel.acknowledge(digest, stored_at)).phase is Phase.ACKNOWLEDGED
+
+        attempt = worker.attempt(spec)
+        assert attempt is not None and attempt.record().acknowledged_at == NOW

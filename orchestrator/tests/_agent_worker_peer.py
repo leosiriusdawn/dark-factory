@@ -14,7 +14,7 @@ from types import MappingProxyType
 from typing import Any, TypeVar
 
 import pytest
-from _agent_attempt_fakes import WORKER
+from _agent_attempt_fakes import WORKER, manifest
 from _git_fixtures import RepoSeed, seed_repo
 from _scene_git import git
 from shared.backends import Backend
@@ -33,6 +33,9 @@ from orchestrator.agent_protocol import (
     InputKind,
     InputManifest,
     Inspect,
+    Omission,
+    OutputEntry,
+    OutputKind,
     Phase,
     Prepare,
     Received,
@@ -43,6 +46,7 @@ from orchestrator.agent_protocol import (
     Start,
     Status,
     TransportPolicy,
+    pins_of,
     protocol_identity,
 )
 from orchestrator.agent_supervision import HostProcesses
@@ -57,7 +61,7 @@ from orchestrator.session_mcp_registration import required_session_servers
 
 __all__ = [
     'NO_INPUTS', 'PLAN_TEXT', 'Checkouts', 'Controller', 'InProcessWorker', 'Peer', 'WorkerHost', 'connected_streams',
-    'input_objects', 'review_spec', 'worker_host',
+    'input_objects', 'review_manifest', 'review_spec', 'seal_review', 'worker_host',
 ]
 
 NO_INPUTS = InputManifest(entries=())
@@ -194,6 +198,34 @@ class Controller(Peer):
         return manifest, {entry.path: bytes(objects[entry.sha256]) for entry in manifest.outputs}
 
 
+def review_manifest(
+    spec: AgentAttemptSpec, files: Mapping[str, bytes], *, omissions: tuple[Omission, ...] = (), **overrides: Any,
+) -> SealedManifest:
+    """What *spec*'s review is sealed as when it leaves *files*, by an output path that starts with its kind."""
+    pins = pins_of(spec)
+    omitted = {omission.kind for omission in omissions}
+    return manifest(RequestRef.of(spec), **{
+        'input_digest': pins.input_digest, 'base_sha': pins.base_sha, 'head_sha': pins.tip_sha,
+        'outputs': tuple(
+            OutputEntry(
+                kind=OutputKind(path.split('/')[0]), path=path, size=len(data),
+                sha256=hashlib.sha256(data).hexdigest(), mode=0o600)
+            for path, data in files.items()),
+        'covered': tuple(sorted(profile_for(review_spec()).outputs - omitted)), 'omissions': omissions, **overrides,
+    })
+
+
+def seal_review(attempt: StoredAttempt, files: Mapping[str, bytes], **overrides: Any) -> SealedManifest:
+    """Seal *attempt* in its spool as a review that left *files*; see ``review_manifest``."""
+    for path, data in files.items():
+        copy = attempt.outputs_dir / path
+        copy.parent.mkdir(parents=True, exist_ok=True)
+        copy.write_bytes(data)
+    sealed = review_manifest(attempt.spec(), files, **overrides)
+    attempt.seal(sealed)
+    return sealed
+
+
 @dataclass(frozen=True)
 class Checkouts:
     """The controller's repository and the clone a worker owns, with the two commits a review is about."""
@@ -275,6 +307,10 @@ class InProcessWorker:
 
     def attempt(self, spec: AgentAttemptSpec) -> StoredAttempt | None:
         return WorkerStore(self.root).find(RequestRef.of(spec))
+
+    def sealed(self, spec: AgentAttemptSpec, files: Mapping[str, bytes], **overrides: Any) -> SealedManifest:
+        """Have *spec*'s review in the spool, sealed with *files*, without running it."""
+        return seal_review(WorkerStore(self.root).admit(spec), files, **overrides)
 
     def held(self, spec: AgentAttemptSpec) -> Phase | None:
         attempt = self.attempt(spec)
