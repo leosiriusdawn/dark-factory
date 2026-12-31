@@ -501,10 +501,11 @@ to add), pinned word for word by a boundary test. Until ο lands the server does
 `identity_warning`, and one WARNING line names the tool and action. The channel is stamped on
 authority-bearing writes: `filed_via` at submit (the door writes it on every record, S1's draft carries
 it, in-process filers default to `IN_PROCESS`) and `resolved_via` at resolve, park and promote, so
-neither overwrites the other. `scripts/check_unidentified_escalation_actions.py` counts records whose
-`resolved_via` is `unidentified` since a given time in every discovered queue and exits non-zero when
-there is any; it is ξ's predicate. Its queues are each known project root's `data/escalations` plus
-every `--queue-dir` it is given: the reconciliation queue (`data/reconciliation/escalations` under
+neither overwrites the other. Each successful `UNIDENTIFIED` authority-bearing call is also appended to
+the record's `unidentified_acts` (task 15754), which no later write replaces.
+`scripts/check_unidentified_escalation_actions.py` counts those acts, by each act's own time, since a
+given time in every discovered queue and exits non-zero when there is any; it is ξ's predicate.
+Its queues are each known project root's `data/escalations` plus every `--queue-dir` it is given: the reconciliation queue (`data/reconciliation/escalations` under
 dark-factory, where the recon watcher resolves) is under no project's `data/escalations` and the host's
 `DASHBOARD_KNOWN_PROJECT_ROOTS` does not reach it (measured at `fceb951e7e`), so ξ passes it explicitly. Attribution (D11): `authority.HUMAN_IDENTITIES` (`interactive`,
 `escalation-watcher`, `interactive:coordinator`) is the one human set, which `classify.py`'s human tier
@@ -591,7 +592,7 @@ on the escalation, not edited, and the lead files it the same way before ξ.
 
 **ξ and ο — the check, then the denial (filed by the lead, §Not filed).** ξ is a deterministic predicate
 task: three days after μ and ν are done, `scripts/check_unidentified_escalation_actions.py` must find no
-record whose `resolved_via` is `unidentified`; a non-zero exit files `milestone_check_failed` and a human
+unidentified authority-bearing act; a non-zero exit files `milestone_check_failed` and a human
 finds the client the deploy missed. ο turns ε's warning into the refusal: every `UNIDENTIFIED`
 authority-bearing act is refused `identity_required`, a header-less `promote_to_l2` included; the five
 esc-2087-2 test pins change, and the prose that promises the human channel full authority goes.
@@ -1507,7 +1508,7 @@ signature), `HUMAN_IDENTITIES`, `_caller_agent_id`. `no-silent-fail-soft`: the h
 fallthrough goes; unknown status named; an unparseable record is counted, not raised and not dropped; an
 unidentified authority-bearing act is stamped and warned before the denial and refused after it.
 `readers-prove-their-producer`: β1's signal reads the live sweep's output; γ2's readers are shown
-matching both producer shapes; ξ reads the stamp ε writes. `exceptions-owned-or-ratified`: no exemption
+matching both producer shapes; ξ reads the acts task 15754 records. `exceptions-owned-or-ratified`: no exemption
 list. `storm-escape-required`: ν and ξ file one escalation each by construction; nothing else new files
 escalations. `holds-owned-and-bounded`: 6770's hold is released by δ. `one-decision-partition-per-area`
 (INV-23, D10): every table names who decides each row.
@@ -1517,7 +1518,7 @@ escalations. `holds-owned-and-bounded`: 6770's hold is released by δ. `one-deci
 The dated deny-check the draft listed here is withdrawn (sitting ruling S2-2): the high finding closes by
 code when ο lands.
 
-- **ξ — Check: no escalation was resolved, parked or promoted by an unidentified caller for three days
+- **ξ — Check: no authority-bearing escalation act by an unidentified caller for three days
   after the identity deploy.** Trigger: ν is done (so ε's script exists, which `submit_task` validates
   for a deterministic task's `before_done.script`, R58, and μ is merged) and every project's orchestrator
   and fused-memory runs μ (`scripts/orchestrator-watchdog.py --report`), so the window never counts an
@@ -1529,9 +1530,9 @@ code when ο lands.
   `source: review-all`, `x_finding_run`, `prd_path`, `prd_task_label: ξ`, no finding key. Deps: μ, ν.
   Leo's "a few days" read as three, confirmed by the lead (2026-11-13). Exit 0 → done; non-zero → a born-at-L2
   `milestone_check_failed` names the queues and records, and a human finds the client the deploy missed,
-  fixes it and resumes (the check re-runs). The proxy is stated: it counts resolves, parks and promotes,
-  which every client that can stamp, amend or pin also performs; those three acts are warned and logged
-  by ε but not counted. Joins gate 6698.
+  fixes it and resumes (the check re-runs). It counts every successful authority-bearing act recorded by a
+  server that runs task 15754's code; a header-less policy-class claim or release is refused, so it leaves
+  none. Joins gate 6698.
 - **ο — Refuse escalation authority to a caller that sends no identity header, with a self-explaining
   error.** Trigger: ξ is done (the policy-flip rule, R58; ruled order step 4). `task_kind=normal`,
   priority high, `x_finding_key: [fk-ece88b7661b7]` (it closes the key), joins gate 6698. Work: every
