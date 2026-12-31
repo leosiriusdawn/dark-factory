@@ -1,9 +1,12 @@
-"""Whether a merge-gate pass at main's tip proves a red is not main's, with no probe of main (task 15697)."""
+"""Whether a merge-gate pass at main's tip proves a red is not main's, with no probe of main,
+and which of those answers a probe audits (task 15697)."""
 
 from __future__ import annotations
 
+import hashlib
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
+from typing import Final
 
 from orchestrator.junit_ids import (
     junit_classname_under,
@@ -12,7 +15,16 @@ from orchestrator.junit_ids import (
     junit_id_container,
 )
 
-__all__ = ['GatePass']
+__all__ = ['AUDIT_SAMPLE_PERCENT', 'GatePass', 'skip_is_audited']
+
+#: The share of cleared reds the guard probes anyway, to check the answer.
+AUDIT_SAMPLE_PERCENT: Final = 10
+
+
+def skip_is_audited(task_id: str, attempt: int) -> bool:
+    """Whether a red cleared on this attempt is probed all the same: a sha256 sample of the pair."""
+    digest = hashlib.sha256('\0'.join((task_id, str(attempt))).encode('utf-8')).hexdigest()
+    return int(digest, 16) % 100 < AUDIT_SAMPLE_PERCENT
 
 
 @dataclass(frozen=True)
