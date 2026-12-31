@@ -16,13 +16,14 @@ from typing import Literal
 from unittest.mock import patch
 
 import pytest
-from _main_probe_doubles import PROBE_MODULES, MainProbeHarness
+from _main_probe_doubles import PROBE_MODULES, EphemeralWorktreeError, MainProbeHarness
 from _verify_artifact_fixtures import registry_config
 
 from orchestrator import main_probe_units, verify
 from orchestrator.config import OrchestratorConfig
 from orchestrator.main_probe_answer import MainProbeAnswer, MainProbeVerdict
 from orchestrator.main_probe_record import (
+    AuditOutcome,
     MainProbeRecord,
     ProbePath,
     ProbeReason,
@@ -129,7 +130,8 @@ class Guard:
         self._worktree = worktree
 
     def ask(
-        self, failing: VerifyResult, *, role: Literal['merge', 'task'] = 'task', main: VerifyResult | None = None,
+        self, failing: VerifyResult, *, role: Literal['merge', 'task'] = 'task',
+        main: VerifyResult | Exception | None = None, audit_skip: bool = False,
     ) -> tuple[MainProbeVerdict, MainProbeRecord]:
         """The answer on *failing* and its record, when main answers *main*, or by default fails like it."""
         self._harness.scoped_result = fails_like(failing) if main is None else main
@@ -137,7 +139,7 @@ class Guard:
         with self._harness.patched():
             verdict = asyncio.run(verify.main_probe_verdict(
                 self._worktree, self._config, list(PROBE_MODULES.values()), ['A/src/a.py'], failing,
-                self._harness.git_ops, role=role, record_sink=sink,
+                self._harness.git_ops, role=role, record_sink=sink, audit_skip=audit_skip,
             ))
         [record] = sink.records
         return verdict, record
@@ -245,13 +247,116 @@ class TestTheProbeStillRuns:
         assert MAIN_SHA[:8] in warning.getMessage()
 
 
+MERGE_RED = replace(
+    RED, failing_test_ids=['tests.test_a::test_x'], failing_test_ids_by_module={'A': ['tests.test_a::test_x']},
+)
+ID_DIFF_ATTRIBUTABLE = (ProbePath.BASELINE_HIT, ProbeVerdict.TASK_OWN, ProbeReason.ID_DIFF_ATTRIBUTABLE)
+
+
 def test_merge_role_keeps_its_own_id_diff_over_the_same_gate_pass(guard):
     seeded(gate_verify())()
-    junit_ids = ['tests.test_a::test_x']
 
-    _, record = guard.ask(
-        replace(RED, failing_test_ids=junit_ids, failing_test_ids_by_module={'A': junit_ids}), role='merge',
-    )
+    _, record = guard.ask(MERGE_RED, role='merge')
 
-    assert described(record) == (ProbePath.BASELINE_HIT, ProbeVerdict.TASK_OWN, ProbeReason.ID_DIFF_ATTRIBUTABLE)
+    assert described(record) == ID_DIFF_ATTRIBUTABLE
     guard.assert_main_untouched()
+
+
+class TestAnAuditedSkip:
+    """With ``audit_skip`` the guard probes main although the gate pass had answered, and the probe's answer stands."""
+
+    @pytest.fixture(autouse=True)
+    def _a_gate_pass_at_the_tip(self) -> None:
+        seeded(gate_verify())()
+
+    def test_main_passing_agrees(self, guard):
+        verdict, record = guard.ask(RED, main=PASSED, audit_skip=True)
+
+        assert verdict == MainProbeVerdict(MainProbeAnswer.NOT_MAIN)
+        assert described(record) == (ProbePath.LEGACY_PROBE, ProbeVerdict.TASK_OWN, ProbeReason.PROBE_PASSED)
+        assert record.audit is AuditOutcome.AGREED
+        guard.assert_only_the_legacy_probe_ran()
+
+    def test_main_failing_alike_disagrees_and_is_the_answer(self, guard):
+        verdict, record = guard.ask(RED, audit_skip=True)
+
+        assert verdict == MainProbeVerdict(MainProbeAnswer.PREEXISTING, MAIN_SHA)
+        assert described(record) == LEGACY_INHERITED
+        assert record.audit is AuditOutcome.DISAGREED
+
+    def test_a_probe_verify_that_raises_is_inconclusive(self, guard):
+        verdict, record = guard.ask(RED, main=RuntimeError('probe blew up'), audit_skip=True)
+
+        assert verdict == MainProbeVerdict(MainProbeAnswer.DROPPED)
+        assert described(record) == (ProbePath.LEGACY_PROBE, ProbeVerdict.FAILSAFE, None)
+        assert record.audit is AuditOutcome.INCONCLUSIVE
+
+    @pytest.mark.parametrize(('error', 'path'), [
+        (EphemeralWorktreeError('no worktree'), ProbePath.WORKTREE_ERROR),
+        (RuntimeError('disk gone'), ProbePath.ERROR),
+    ])
+    def test_a_probe_with_no_worktree_is_inconclusive(self, guard, harness, error, path):
+        harness.worktree_error = error
+
+        verdict, record = guard.ask(RED, audit_skip=True)
+
+        assert verdict == MainProbeVerdict(MainProbeAnswer.DROPPED)
+        assert described(record) == (path, ProbeVerdict.FAILSAFE, None)
+        assert record.audit is AuditOutcome.INCONCLUSIVE
+
+    @pytest.mark.parametrize(('failing', 'sha'), [
+        pytest.param(red(A_ID, beside=(LINT_RED,)), MAIN_SHA, id='a-red-lint-leg'),
+        pytest.param(RED, OTHER_SHA, id='a-tip-no-gate-pass-vouches-for'),
+    ])
+    def test_a_probe_that_would_have_run_anyway_is_no_audit(self, guard, failing, sha):
+        verify.clear_main_probe_caches()
+        seeded(gate_verify(), sha)()
+
+        _, record = guard.ask(failing, audit_skip=True)
+
+        assert described(record) == LEGACY_INHERITED
+        assert record.audit is None
+
+    def test_a_skip_not_asked_to_be_audited_has_no_audit(self, guard):
+        _, record = guard.ask(RED)
+
+        assert described(record) == ATTRIBUTED
+        assert record.audit is None
+
+
+class TestAnInheritedVerdictWithdrawsTheGatePass:
+    """Main failing at the tip refutes its gate pass, so every later red there is probed again."""
+
+    SIBLING_RED = red('A/tests/test_a.py::test_sibling')
+
+    @pytest.fixture(autouse=True)
+    def _a_gate_pass_at_the_tip(self) -> None:
+        seeded(gate_verify())()
+
+    @pytest.mark.parametrize('inherited', [
+        pytest.param({'failing': RED, 'audit_skip': True}, id='an-audit'),
+        pytest.param({'failing': red(A_ID, beside=(LINT_RED,))}, id='a-red-the-gate-pass-never-answered'),
+    ])
+    def test_a_later_red_at_the_same_tip_is_probed(self, guard, inherited):
+        guard.ask(**inherited)
+
+        _, record = guard.ask(self.SIBLING_RED)
+
+        assert described(record) == LEGACY_INHERITED
+
+    def test_main_passing_an_audit_keeps_it(self, guard):
+        guard.ask(RED, main=PASSED, audit_skip=True)
+
+        _, record = guard.ask(self.SIBLING_RED)
+
+        assert described(record) == ATTRIBUTED
+
+    def test_the_merge_role_answer_and_the_entrys_age_are_unchanged(self, guard):
+        _, before = guard.ask(MERGE_RED, role='merge')
+        guard.ask(RED, audit_skip=True)
+
+        _, after = guard.ask(MERGE_RED, role='merge')
+
+        assert described(before) == described(after) == ID_DIFF_ATTRIBUTABLE
+        assert before.decision.cache_entry_age_secs is not None and after.decision.cache_entry_age_secs is not None
+        assert after.decision.cache_entry_age_secs > before.decision.cache_entry_age_secs
