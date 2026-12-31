@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any, NoReturn
 
@@ -29,6 +29,7 @@ from orchestrator.merge_lane.gate_measurement import (
     STDERR_TAIL_CHARS,
     UNMEASURED_POLICY,
     GateId,
+    GateSettler,
     GateUnmeasuredReporter,
     Measured,
     OnUnmeasured,
@@ -255,6 +256,59 @@ def test_a_failed_write_is_logged_and_the_disposition_still_returned(
 
 def test_a_reporter_without_an_event_store_still_returns_the_disposition(clock: FakeClock):
     assert _reporter(None, clock).settle(_failed(), task_id='42') is OnUnmeasured.pass_
+
+
+def _settler(
+    store: EventStore, clock: FakeClock, unmeasured: Sequence[GateId] = (),
+) -> GateSettler:
+    return GateSettler(_reporter(store, clock), task_id='42', unmeasured=unmeasured)
+
+
+def test_a_settled_measurement_leaves_no_gate_unmeasured(store: EventStore, clock: FakeClock):
+    settler = _settler(store, clock)
+
+    assert settler.settle(Measured(['dropped.py'])) == ['dropped.py']
+
+    assert settler.unmeasured == ()
+    assert _rows(store) == []
+
+
+def test_a_settled_failure_is_recorded_under_the_merges_task_and_remembered(
+    store: EventStore, clock: FakeClock,
+):
+    settler = _settler(store, clock)
+
+    assert settler.settle(_failed(ProbeId.drop_guard_delta_survival)) is OnUnmeasured.flag
+
+    assert settler.unmeasured == (GateId.drop_guard,)
+    [row] = _rows(store)
+    assert row['task_id'] == '42'
+    assert row['data']['probe'] == 'drop_guard.delta_survival'
+
+
+def test_each_unmeasured_gate_is_listed_once_in_first_failure_order(
+    store: EventStore, clock: FakeClock,
+):
+    settler = _settler(store, clock)
+
+    for probe in (
+        ProbeId.pyright_infra,
+        ProbeId.drop_guard_merge_base,
+        ProbeId.pyright_timeout,
+    ):
+        settler.settle(_failed(probe))
+
+    assert settler.unmeasured == (GateId.post_merge_pyright, GateId.drop_guard)
+    assert len(_rows(store)) == 3
+
+
+def test_gates_carried_in_come_first_and_are_not_repeated(store: EventStore, clock: FakeClock):
+    settler = _settler(store, clock, unmeasured=(GateId.post_merge_pyright,))
+
+    settler.settle(_failed(ProbeId.drop_guard_merge_base))
+    settler.settle(_failed(ProbeId.pyright_infra))
+
+    assert settler.unmeasured == (GateId.post_merge_pyright, GateId.drop_guard)
 
 
 _OVER_THRESHOLD = GATE_UNMEASURED_STORM_THRESHOLD + 1
