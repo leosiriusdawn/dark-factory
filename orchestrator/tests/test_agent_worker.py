@@ -50,8 +50,9 @@ from orchestrator.agent_protocol import (
     TransportPolicy,
     WorkerIdentity,
 )
+from orchestrator.agent_supervision import HostProcesses
 from orchestrator.agent_worker import AgentWorker, worker_identity
-from orchestrator.agent_worker_profiles import WorkerProfile
+from orchestrator.agent_worker_profiles import WorkerProfile, profile_for
 from orchestrator.agent_worker_store import WorkerStore
 
 host = worker_host
@@ -67,6 +68,8 @@ class _Worker:
     def __init__(self, host: WorkerHost) -> None:
         self.host = host
         self.root = host.root / 'spool'
+        self.find_profile: Callable[[AgentAttemptSpec], WorkerProfile] = profile_for
+        self.processes = HostProcesses()
 
     def held(self, spec: AgentAttemptSpec) -> Phase | None:
         attempt = WorkerStore(self.root).find(RequestRef.of(spec))
@@ -78,7 +81,8 @@ class _Worker:
     ) -> AsyncIterator[Controller]:
         async with connected_streams(policy) as (ours, theirs):
             worker = AgentWorker(
-                theirs, WorkerStore(self.root), repository=self.host.checkouts.worker, identity=_IDENTITY)
+                theirs, WorkerStore(self.root), repository=self.host.checkouts.worker, identity=_IDENTITY,
+                find_profile=self.find_profile, processes=self.processes)
             serving = asyncio.create_task(worker.serve())
             try:
                 yield Controller(ours, spec)
@@ -165,13 +169,7 @@ def _no_sandbox(worker: _Worker, patch: pytest.MonkeyPatch) -> None:
 
 
 def _profile_takes_nothing(worker: _Worker, patch: pytest.MonkeyPatch) -> None:
-    from orchestrator import agent_worker
-    real = agent_worker.profile_for
-
-    def without_inputs(spec: AgentAttemptSpec) -> WorkerProfile:
-        return dataclasses.replace(real(spec), inputs=frozenset())
-
-    patch.setattr(agent_worker, 'profile_for', without_inputs)
+    worker.find_profile = lambda spec: dataclasses.replace(profile_for(spec), inputs=frozenset())
 
 
 @pytest.mark.medium
@@ -355,7 +353,7 @@ class TestTheConnectionItself:
 
     @pytest.mark.parametrize('seen', [frozenset(), frozenset({os.getpgrp(), 2**22 + 1})], ids=['blind', 'survivor'])
     async def test_an_abandoned_attempt_is_not_sealed_without_proof_that_it_is_over(
-        self, worker: _Worker, monkeypatch: pytest.MonkeyPatch, seen: frozenset[int],
+        self, worker: _Worker, seen: frozenset[int],
     ) -> None:
         """A scan that does not even see the worker itself has not shown that nothing is left."""
         spec = worker.host.checkouts.spec()
@@ -366,11 +364,10 @@ class TestTheConnectionItself:
         assert attempt is not None
         attempt.advance(Phase.STARTING)
 
-        with monkeypatch.context() as patch:
-            patch.setattr(
-                'orchestrator.agent_supervision.scan_process_groups_under_path', lambda *_, **__: set(seen))
-            async with worker.connection(spec) as controller:
-                unsettled = await controller.ask()
+        worker.processes = HostProcesses(groups_using=lambda _: set(seen))
+        async with worker.connection(spec) as controller:
+            unsettled = await controller.ask()
+        worker.processes = HostProcesses()
         async with worker.connection(spec) as controller:
             settled = await controller.ask()
 

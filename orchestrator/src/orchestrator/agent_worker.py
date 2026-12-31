@@ -61,8 +61,13 @@ from orchestrator.agent_protocol import (
     WorkerIdentity,
     pins_of,
 )
-from orchestrator.agent_supervision import AttemptSupervisor, seal_unlaunched, settle_abandoned
-from orchestrator.agent_worker_profiles import ProfileRefused, profile_for
+from orchestrator.agent_supervision import (
+    AttemptSupervisor,
+    HostProcesses,
+    seal_unlaunched,
+    settle_abandoned,
+)
+from orchestrator.agent_worker_profiles import ProfileRefused, WorkerProfile, profile_for
 from orchestrator.agent_worker_store import (
     StoredAttempt,
     SupervisedElsewhere,
@@ -91,11 +96,16 @@ class AgentWorker:
 
     def __init__(
         self, stream: FrameStream, store: WorkerStore, *, repository: Path, identity: WorkerIdentity,
+        find_profile: Callable[[AgentAttemptSpec], WorkerProfile] = profile_for,
+        processes: HostProcesses | None = None,
     ) -> None:
+        """*find_profile* returns the profile a spec asks for, or raises ``ProfileRefused``."""
         self._stream = stream
         self._store = store
         self._repository = repository
         self._identity = identity
+        self._find_profile = find_profile
+        self._processes = processes or HostProcesses()
         self._attempt: StoredAttempt | None = None
         self._supervisor: AttemptSupervisor | None = None
         """What runs the attempt, if the start that counted came over this connection."""
@@ -227,7 +237,7 @@ class AgentWorker:
             await self._refuse_launch(attempt, str(refused))
 
     def _workspace_of(self, attempt: StoredAttempt, spec: AgentAttemptSpec) -> AgentWorkspace:
-        return AgentWorkspace(attempt.workspace_dir, self._repository, spec, profile_for(spec))
+        return AgentWorkspace(attempt.workspace_dir, self._repository, spec, self._find_profile(spec))
 
     async def _take_input(self, chunk: Chunk, data: bytes) -> None:
         attempt = await self._held()
@@ -247,7 +257,7 @@ class AgentWorker:
         """Keep *data*, and return the attempt's manifest once every object it names is there."""
         if chunk.object_sha256 == pins_of(spec).input_digest:
             manifest = InputManifest.from_object(data, chunk.object_sha256, self._stream.policy)
-            profile_for(spec).check_inputs(manifest)
+            self._find_profile(spec).check_inputs(manifest)
             attempt.expect_inputs(manifest)
         else:
             attempt.inputs.add(chunk.object_sha256, chunk.offset, data)
@@ -289,7 +299,7 @@ class AgentWorker:
             return
         self._supervisor = AttemptSupervisor(
             attempt, self._workspace_of(attempt, spec), policy=self._stream.policy,
-            placement=placement, boot_id=self._identity.boot_id,
+            placement=placement, boot_id=self._identity.boot_id, processes=self._processes,
         )
         self._run = asyncio.create_task(self._or_hang_up(self._supervise(self._supervisor, attempt, credential)))
 
@@ -322,7 +332,7 @@ class AgentWorker:
         try:
             await settle_abandoned(
                 attempt, self._workspace_of(attempt, spec), policy=self._stream.policy,
-                boot_id=self._identity.boot_id)
+                boot_id=self._identity.boot_id, processes=self._processes)
         except SupervisedElsewhere:
             pass  # Another connection asked at the same moment, and settles it.
         except AttemptUnresolved as unresolved:

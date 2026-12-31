@@ -18,9 +18,10 @@ import functools
 import logging
 import os
 import time
-from collections.abc import Awaitable, Callable, Mapping
-from dataclasses import replace
+from collections.abc import Awaitable, Callable, Collection, Mapping
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import Any, Final
 
 from pydantic import TypeAdapter
@@ -49,7 +50,7 @@ from orchestrator.agent_workspace import AgentWorkspace, WorkspaceRefused
 from orchestrator.agents.invoke import invoke_agent
 from orchestrator.descendant_processes import adopt_orphans, stop_descendants
 
-__all__ = ['AttemptSupervisor', 'seal_unlaunched', 'settle_abandoned']
+__all__ = ['AttemptSupervisor', 'HostProcesses', 'seal_unlaunched', 'settle_abandoned']
 
 logger = logging.getLogger(__name__)
 
@@ -62,18 +63,32 @@ _CANCEL_POLL_SECS: Final = 1.0
 _OUTCOMES: Final[TypeAdapter[AttemptOutcome]] = TypeAdapter(AttemptOutcome)
 
 
+@dataclass(frozen=True, kw_only=True)
+class HostProcesses:
+    """How this process learns what an attempt left running, and ends it: what every proof of exit rests on."""
+
+    adopt: Callable[[], None] = adopt_orphans
+    """Make this process answerable for all it starts from now on."""
+    end_adopted: Callable[[], Collection[int]] = functools.partial(
+        stop_descendants, grace_secs=_STOP_GRACE_SECS, deadline_secs=_STOP_DEADLINE_SECS)
+    """End all of that, and return the pids that could not be ended."""
+    groups_using: Callable[[Path], set[int]] = scan_process_groups_under_path
+    """The process groups with a working directory or an open file in a directory, this process's own included."""
+
+
 class AttemptSupervisor:
     """Runs one attempt from its start intent to its seal, for as long as somebody still wants it."""
 
     def __init__(
         self, attempt: StoredAttempt, workspace: AgentWorkspace, *, policy: TransportPolicy,
-        placement: CgroupPlacement, boot_id: str,
+        placement: CgroupPlacement, boot_id: str, processes: HostProcesses,
     ) -> None:
         self._attempt = attempt
         self._workspace = workspace
         self._policy = policy
         self._placement = placement
         self._boot_id = boot_id
+        self._processes = processes
         self._renewed_at = time.monotonic()
         self._stop_reason: str | None = None
         self._told_to_stop = asyncio.Event()
@@ -94,7 +109,7 @@ class AttemptSupervisor:
         once that is on record. Raises ``AttemptUnresolved``, and seals
         nothing, if a process of the attempt could not be ended.
         """
-        adopt_orphans()
+        self._processes.adopt()
         with self._attempt.supervision():
             if (reason := (await asyncio.to_thread(self._attempt.record)).cancel_reason) is not None:
                 return await self._seal_unlaunched(reason)
@@ -168,9 +183,7 @@ class AttemptSupervisor:
                 await asyncio.wait_for(self._told_to_stop.wait(), min(left, _CANCEL_POLL_SECS))
 
     async def _stop_what_is_left(self) -> None:
-        survivors = await asyncio.to_thread(
-            stop_descendants, grace_secs=_STOP_GRACE_SECS, deadline_secs=_STOP_DEADLINE_SECS)
-        if survivors:
+        if survivors := await asyncio.to_thread(self._processes.end_adopted):
             raise AttemptUnresolved(
                 self._attempt.request.request_id, f'processes {sorted(survivors)} did not end')
 
@@ -180,6 +193,7 @@ class AttemptSupervisor:
 
 async def settle_abandoned(
     attempt: StoredAttempt, workspace: AgentWorkspace, *, policy: TransportPolicy, boot_id: str,
+    processes: HostProcesses,
 ) -> None:
     """End and seal an *attempt* that was started, and whose supervisor died before it could seal it.
 
@@ -191,7 +205,7 @@ async def settle_abandoned(
     with attempt.supervision():
         if (await asyncio.to_thread(attempt.record)).phase not in (Phase.STARTING, Phase.RUNNING):
             return
-        await asyncio.to_thread(_end_whatever_uses, attempt)
+        await asyncio.to_thread(_end_whatever_uses, attempt, processes)
         # The credential died with its supervisor; the controller's own archive redacts what is kept once more.
         await asyncio.to_thread(
             _seal_finished, attempt, workspace, Interrupted(reason='the worker that ran it died'),
@@ -199,14 +213,14 @@ async def settle_abandoned(
         )
 
 
-def _end_whatever_uses(attempt: StoredAttempt) -> None:
-    reap_process_groups(_groups_using(attempt), grace_secs=_STOP_GRACE_SECS)
-    if survivors := _groups_using(attempt):
+def _end_whatever_uses(attempt: StoredAttempt, processes: HostProcesses) -> None:
+    reap_process_groups(_groups_using(attempt, processes), grace_secs=_STOP_GRACE_SECS)
+    if survivors := _groups_using(attempt, processes):
         raise AttemptUnresolved(
             attempt.request.request_id, f'process groups {sorted(survivors)} still use {attempt.workspace_dir}')
 
 
-def _groups_using(attempt: StoredAttempt) -> set[int]:
+def _groups_using(attempt: StoredAttempt, processes: HostProcesses) -> set[int]:
     """Every process group but this one that uses *attempt*'s workspace.
 
     The scan answers "none" when it fails, so this process uses the workspace
@@ -215,7 +229,7 @@ def _groups_using(attempt: StoredAttempt) -> set[int]:
     own = os.getpgrp()
     held = os.open(attempt.workspace_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
     try:
-        found = scan_process_groups_under_path(attempt.workspace_dir)
+        found = processes.groups_using(attempt.workspace_dir)
     finally:
         os.close(held)
     if own not in found:
