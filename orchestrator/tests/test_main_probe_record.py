@@ -14,6 +14,7 @@ from shared.task_metadata import RetryLedger
 from orchestrator.main_probe_record import (
     MAIN_PROBE_INFO_FORMAT,
     SKIP_PATHS,
+    AuditOutcome,
     BaselineShadow,
     ColdFill,
     Corroboration,
@@ -178,6 +179,69 @@ class TestFailedTwiceOnMain:
             ProbeDecision(ProbePath.LEGACY_PROBE, verdict, failed_twice_on_main=frozenset({'tests/test_a.py::test_x'}))
 
 
+_ATTRIBUTED = ProbeDecision(
+    ProbePath.BASELINE_HIT, ProbeVerdict.TASK_OWN, ProbeReason.BASELINE_ATTRIBUTED, cache_entry_age_secs=90.0,
+)
+_AUDITED = [
+    pytest.param(
+        ProbeDecision(ProbePath.LEGACY_PROBE, ProbeVerdict.TASK_OWN, ProbeReason.PROBE_PASSED),
+        AuditOutcome.AGREED, 'agreed', id='task_own',
+    ),
+    pytest.param(
+        ProbeDecision(ProbePath.LEGACY_PROBE, ProbeVerdict.INHERITED, ProbeReason.SIGNATURE_MATCH),
+        AuditOutcome.DISAGREED, 'disagreed', id='inherited',
+    ),
+    pytest.param(
+        ProbeDecision(ProbePath.WORKTREE_ERROR, ProbeVerdict.FAILSAFE),
+        AuditOutcome.INCONCLUSIVE, 'inconclusive', id='failsafe',
+    ),
+]
+
+
+class TestBaselineAttributed:
+    """The guard answered from the gate pass at main's tip, so nothing ran on main (task 15697)."""
+
+    def test_the_row_carries_the_reason_and_no_probe_field(self) -> None:
+        data = MainProbeEvent(
+            ProbeCallContext.task('7', 1, 'local'), MainProbeRecord(_FAILURE, _ATTRIBUTED, main_sha=_SHA),
+        ).event_data()
+
+        assert (data['path'], data['verdict'], data['reason']) == ('baseline_hit', 'task_own', 'baseline_attributed')
+        assert data['cache_entry_age_secs'] == 90.0
+        assert data['audit'] is None
+        assert [data[key] for key in (
+            'probe_host', 'worktree_setup_secs', 'probe_wall_secs', 'teardown_secs', 'probe_cpu_secs',
+            'probe_scope', 'cold_fill_secs', 'flake_gate_secs',
+        )] == [None] * 8
+
+
+class TestAudit:
+    """An audited call probed a red the baseline had cleared; its outcome is read off the probe's verdict (task 15697)."""
+
+    @pytest.mark.parametrize(('decision', 'outcome', 'rendered'), _AUDITED)
+    def test_the_outcome_follows_the_verdict(self, decision: ProbeDecision, outcome: AuditOutcome, rendered: str) -> None:
+        record = MainProbeRecord(_FAILURE, decision, main_sha=_SHA, audited=True)
+        event = MainProbeEvent(ProbeCallContext.task('7', 1, 'local'), record)
+
+        assert record.audit is outcome
+        assert event.event_data()['audit'] == rendered
+        assert type(event.event_data()['audit']) is str
+        assert (MAIN_PROBE_INFO_FORMAT % event.log_args()).endswith(f' audit={rendered}')
+
+    @pytest.mark.parametrize(('decision', 'outcome', 'rendered'), _AUDITED)
+    def test_an_unaudited_record_has_none(self, decision: ProbeDecision, outcome: AuditOutcome, rendered: str) -> None:
+        assert MainProbeRecord(_FAILURE, decision, main_sha=_SHA).audit is None
+
+    @pytest.mark.parametrize('path', sorted(SKIP_PATHS))
+    def test_a_skipped_path_cannot_be_audited(self, path: ProbePath) -> None:
+        with pytest.raises(ValueError, match=rf'{path.value}.*None'):
+            MainProbeRecord(_FAILURE, ProbeDecision(path, ProbeVerdict.FAILSAFE), audited=True)
+
+    def test_the_answer_an_audit_checks_is_not_itself_audited(self) -> None:
+        with pytest.raises(ValueError, match=r'baseline_hit.*baseline_attributed'):
+            MainProbeRecord(_FAILURE, _ATTRIBUTED, main_sha=_SHA, audited=True)
+
+
 def _populated_event() -> MainProbeEvent:
     failure = ProbedFailure.of(
         'test_failure', 'boom',
@@ -242,6 +306,7 @@ class TestEventData:
             'cold_fill_secs': 40.0,
             'flake_gate_secs': 7.25,
             'cache_entry_age_secs': 3.5,
+            'audit': None,
             'shadow': {
                 'corroborated': {'6h': False, '24h': True, '72h': True, 'match': 'test_ids'},
                 'tip_seeded': {'seeded': True, 'entry_age_secs': 60.0},
@@ -277,6 +342,7 @@ class TestEventData:
             'cold_fill_secs': None,
             'flake_gate_secs': None,
             'cache_entry_age_secs': None,
+            'audit': None,
             'shadow': {
                 'corroborated': None,
                 'tip_seeded': None,
@@ -295,7 +361,7 @@ class TestInfoLine:
             'contagion_guard task=42 role=merge attempt=3 path=baseline_unattributable_fallthrough '
             'verdict=inherited reason=signature_match main=0123456789 cat=test_failure origin=remote '
             'probe_host=local setup=12.3s probe=56.8s cold_fill=40.0s flake_gate=7.2s '
-            'corroborated=n/y/y:test_ids tip_seeded=True'
+            'corroborated=n/y/y:test_ids tip_seeded=True audit=-'
         )
 
     def test_a_skipped_line(self) -> None:
@@ -304,7 +370,7 @@ class TestInfoLine:
         assert line == (
             'contagion_guard task=7 role=task attempt=2 path=skipped_category verdict=failsafe reason=- '
             'main=- cat=infra_timeout origin=local probe_host=- setup=0.0s probe=0.0s cold_fill=- '
-            'flake_gate=0.0s corroborated=- tip_seeded=-'
+            'flake_gate=0.0s corroborated=- tip_seeded=- audit=-'
         )
 
 
