@@ -2315,6 +2315,13 @@ class TestCpuGovernConfig:
 # ---------------------------------------------------------------------------
 
 
+def _warnings_naming(caplog: pytest.LogCaptureFixture, key: str) -> list[str]:
+    return [
+        r.getMessage() for r in caplog.records
+        if r.levelno >= logging.WARNING and key in r.getMessage()
+    ]
+
+
 class TestStarvationWatchdogConfig:
     """Tests for StarvationWatchdogConfig nested config + OrchestratorConfig attachment.
 
@@ -2322,9 +2329,9 @@ class TestStarvationWatchdogConfig:
       (a) defaults — bare OrchestratorConfig() exposes starvation_watchdog sub-object
           with the expected default values.
       (b) full yaml override — a project config with a top-level starvation_watchdog
-          block is loaded via load_config and all three fields adopt the override values.
+          block is loaded via load_config and every field it sets adopts the override value.
       (c) partial override — overriding only `enabled: false` keeps skip_threshold and
-          idle_secs at their defaults (deep-merge / no clobber).
+          idle_only_secs at their defaults (deep-merge / no clobber).
 
     Every (a)-shaped test here carries @pytest.mark.usefixtures("code_default_config"),
     without exception: the autouse _isolate_orch_config pins ORCH_CONFIG_PATH at the
@@ -2349,8 +2356,8 @@ class TestStarvationWatchdogConfig:
         assert cfg.starvation_watchdog.skip_threshold == 50, (
             f'Expected skip_threshold=50; got {cfg.starvation_watchdog.skip_threshold!r}'
         )
-        assert cfg.starvation_watchdog.idle_secs == 259200.0, (
-            f'Expected idle_secs=259200.0; got {cfg.starvation_watchdog.idle_secs!r}'
+        assert cfg.starvation_watchdog.idle_only_secs == 259200.0, (
+            f'Expected idle_only_secs=259200.0; got {cfg.starvation_watchdog.idle_only_secs!r}'
         )
 
     def test_full_yaml_override(self, tmp_path: Path):
@@ -2360,7 +2367,7 @@ class TestStarvationWatchdogConfig:
             'starvation_watchdog': {
                 'enabled': False,
                 'skip_threshold': 10,
-                'idle_secs': 300.0,
+                'idle_only_secs': 300.0,
             },
         }))
         cfg = load_config(project_cfg)
@@ -2371,12 +2378,12 @@ class TestStarvationWatchdogConfig:
         assert cfg.starvation_watchdog.skip_threshold == 10, (
             f'Expected skip_threshold=10; got {cfg.starvation_watchdog.skip_threshold!r}'
         )
-        assert cfg.starvation_watchdog.idle_secs == 300.0, (
-            f'Expected idle_secs=300.0; got {cfg.starvation_watchdog.idle_secs!r}'
+        assert cfg.starvation_watchdog.idle_only_secs == 300.0, (
+            f'Expected idle_only_secs=300.0; got {cfg.starvation_watchdog.idle_only_secs!r}'
         )
 
     def test_partial_override_merges_with_defaults(self, tmp_path: Path):
-        """Overriding only enabled=False preserves skip_threshold and idle_secs defaults."""
+        """Overriding only enabled=False preserves skip_threshold and idle_only_secs defaults."""
         project_cfg = tmp_path / 'config.yaml'
         project_cfg.write_text(yaml.dump({
             'starvation_watchdog': {
@@ -2393,19 +2400,17 @@ class TestStarvationWatchdogConfig:
             f'Expected skip_threshold=50 (default preserved); '
             f'got {cfg.starvation_watchdog.skip_threshold!r}'
         )
-        assert cfg.starvation_watchdog.idle_secs == 259200.0, (
-            f'Expected idle_secs=259200.0 (default preserved); '
-            f'got {cfg.starvation_watchdog.idle_secs!r}'
+        assert cfg.starvation_watchdog.idle_only_secs == 259200.0, (
+            f'Expected idle_only_secs=259200.0 (default preserved); '
+            f'got {cfg.starvation_watchdog.idle_only_secs!r}'
         )
 
     @pytest.mark.usefixtures("code_default_config")
     def test_idle_only_secs_default(self):
-        """Bare OrchestratorConfig() exposes idle_only_secs == 259200.0 (== idle_secs default).
+        """Bare OrchestratorConfig() exposes idle_only_secs == 259200.0 (72h).
 
-        The never-top-scored starvation backstop: a task continuously
-        dispatch-eligible for this many seconds fires the escalation on idle
-        ALONE (skip-gate waived).  Default == idle_secs so a task eligible past
-        the tuned 72h boundary fires regardless of skip_count (reify-5166 RCA).
+        It is the eligibility-age floor of the lock_refused gate, which also
+        needs skip_threshold lock refusals before it fires.
         """
         cfg = OrchestratorConfig()
         assert cfg.starvation_watchdog.idle_only_secs == 259200.0, (
@@ -2414,19 +2419,15 @@ class TestStarvationWatchdogConfig:
         )
 
     def test_idle_only_secs_full_yaml_override(self, tmp_path: Path):
-        """A project config with idle_only_secs (>= idle_secs) is adopted by load_config."""
+        """A project config with idle_only_secs below its default is adopted by load_config."""
         project_cfg = tmp_path / 'config.yaml'
         project_cfg.write_text(yaml.dump({
             'starvation_watchdog': {
-                'idle_secs': 300.0,
                 'idle_only_secs': 400.0,
             },
         }))
         cfg = load_config(project_cfg)
 
-        assert cfg.starvation_watchdog.idle_secs == 300.0, (
-            f'Expected idle_secs=300.0; got {cfg.starvation_watchdog.idle_secs!r}'
-        )
         assert cfg.starvation_watchdog.idle_only_secs == 400.0, (
             f'Expected idle_only_secs=400.0; '
             f'got {cfg.starvation_watchdog.idle_only_secs!r}'
@@ -2447,59 +2448,44 @@ class TestStarvationWatchdogConfig:
             f'got {cfg.starvation_watchdog.idle_only_secs!r}'
         )
 
-    def test_idle_only_secs_below_idle_secs_rejected(self):
-        """A model_validator rejects idle_only_secs < idle_secs, naming both fields.
-
-        An idle-only threshold narrower than the dual-gate's idle component would
-        silently pre-empt the skip path for all tasks — a loud guard rejects it
-        (project norm: loud-over-silent).
-        """
-        from orchestrator.config import StarvationWatchdogConfig
-        with pytest.raises(ValidationError) as excinfo:
-            StarvationWatchdogConfig(idle_secs=300.0, idle_only_secs=100.0)
-        msg = str(excinfo.value)
-        assert 'idle_only_secs' in msg, (
-            f'Validation error must name idle_only_secs; got: {msg}'
-        )
-        assert 'idle_secs' in msg, (
-            f'Validation error must name idle_secs; got: {msg}'
-        )
-
-    def test_idle_secs_only_override_above_default_idle_only_rejected(
-        self, tmp_path: Path,
+    @pytest.mark.parametrize('idle_secs', [
+        pytest.param(86400.0, id='reify-live-value'),
+        pytest.param(300000.0, id='above-idle-only-secs'),
+    ])
+    def test_a_config_that_still_sets_idle_secs_loads_with_a_warning(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture, idle_secs: float,
     ):
-        """Raising ONLY idle_secs above the idle_only_secs default (259200) fails loudly.
+        """The retired dual-gate floor is unread but still a known key (task 15759).
 
-        Regression guard for the silent-at-authoring-time coupling between two
-        independently-overridable knobs (task 2755 amendment, reviewer
-        robustness finding).  Because idle_only_secs defaults to 259200 (== the
-        idle_secs default), an operator who bumps idle_secs above 72h WITHOUT
-        also raising idle_only_secs would otherwise ship a config where the
-        idle-only backstop is narrower than the dual-gate idle component.  The
-        model_validator rejects it at config load (and at hot-reload, since the
-        field is in RELOADABLE_FIELDS) with an ACTIONABLE message naming both
-        fields and stating the fix — loud-over-silent, matching the frozen
-        design decision (hard reject, not a silent clamp).
+        An unknown key would file a critical level-2 escalation at startup.
         """
         project_cfg = tmp_path / 'config.yaml'
         project_cfg.write_text(yaml.dump({
             'starvation_watchdog': {
-                # > idle_only_secs default (259200); idle_only_secs deliberately
-                # left unset so it stays at its default and trips the validator.
-                'idle_secs': 300000.0,
+                'enabled': True,
+                'skip_threshold': 50,
+                'idle_secs': idle_secs,
             },
         }))
-        with pytest.raises(ValidationError) as excinfo:
+
+        with caplog.at_level(logging.WARNING, logger='orchestrator.config'):
+            cfg = load_config(project_cfg)
+
+        assert cfg.starvation_watchdog.idle_only_secs == 259200.0
+        assert cfg.unknown_key_census == []
+        assert len(_warnings_naming(caplog, 'starvation_watchdog.idle_secs')) == 1
+
+    def test_a_config_without_idle_secs_logs_no_retirement_warning(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture,
+    ):
+        """The packaged defaults do not set the retired key either."""
+        project_cfg = tmp_path / 'config.yaml'
+        project_cfg.write_text(yaml.dump({'starvation_watchdog': {'enabled': True}}))
+
+        with caplog.at_level(logging.WARNING, logger='orchestrator.config'):
             load_config(project_cfg)
-        msg = str(excinfo.value)
-        assert 'idle_only_secs' in msg and 'idle_secs' in msg, (
-            'Validation error must name BOTH idle_only_secs and idle_secs so the '
-            f'operator knows to raise idle_only_secs alongside idle_secs; got: {msg}'
-        )
-        # Actionable: the message must tell the operator what to do.
-        assert 'idle_only_secs >= idle_secs' in msg, (
-            f'Message must give the actionable fix (raise idle_only_secs); got: {msg}'
-        )
+
+        assert _warnings_naming(caplog, 'starvation_watchdog.idle_secs') == []
 
     def test_idle_only_secs_in_reloadable_fields(self):
         """'starvation_watchdog.idle_only_secs' is green-tier hot-reloadable."""
@@ -2538,9 +2524,9 @@ class TestStarvationWatchdogConfig:
         assert f'starvation_watchdog.{leaf}' in RELOADABLE_FIELDS
 
     def test_packaged_defaults_keep_thresholds_and_add_knobs(self):
-        """The retune is the predicate, not the numbers: both age floors stay 72h."""
+        """The retune is the predicate, not the numbers: the age floor stays 72h."""
         block = load_packaged_defaults()['starvation_watchdog']
-        assert block['idle_secs'] == 259200.0
+        assert 'idle_secs' not in block
         assert block['idle_only_secs'] == 259200.0
         assert block['skip_threshold'] == 50
         assert block['park_blocked_age_secs'] == 14400.0
