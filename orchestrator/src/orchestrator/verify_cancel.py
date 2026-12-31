@@ -952,7 +952,9 @@ def remove_lock_holder_pgid(worktree_base: Path) -> None:
 # Protocol: the dispatcher (``verify_runner._default_ssh_heartbeat_run``)
 # opens the ssh child on the read end of a pipe it owns and beats one
 # ``HEARTBEAT_TOKEN`` down the write end every ``HEARTBEAT_INTERVAL_SECS`` for
-# the full verify span (see :func:`start_stdin_heartbeat`). The remote
+# the full verify span (see :func:`start_stdin_heartbeat`). The same writer can
+# send a head, bytes the remote reads from fd 0 before its watchdog starts,
+# ahead of the first beat. The remote
 # (``orchestrator verify-merge --request-id``) spawns a watchdog thread owning
 # fd 0 *before* the build starts (see :func:`start_stdin_watchdog`). It fires
 # on stdin EOF (the channel was cleanly closed) or when no heartbeat arrives
@@ -1122,15 +1124,33 @@ window, so this token's CONTENT is not load-bearing — its single-sourcing is,
 and this is the end that writes it."""
 
 
+#: How long the writer waits before offering a full pipe the rest of its head.
+_HEAD_RETRY_SECS: float = 0.01
+
+
+def _write_head(write_fd: int, stop_event: threading.Event, head: bytes, write_fn) -> None:
+    """Write all of *head* to the non-blocking *write_fd*, or return once *stop_event* is set."""
+    unsent = memoryview(head)
+    while unsent and not stop_event.is_set():
+        try:
+            unsent = unsent[write_fn(write_fd, unsent):]
+        except BlockingIOError:
+            stop_event.wait(_HEAD_RETRY_SECS)
+
+
 def run_stdin_heartbeat(
     write_fd: int,
     stop_event: threading.Event,
     *,
+    head: bytes = b'',
     interval: float = HEARTBEAT_INTERVAL_SECS,
     write_fn=os.write,
     close_fn=os.close,
 ) -> None:
-    """Blocking producer loop: write one :data:`HEARTBEAT_TOKEN` per *interval* to *write_fd*.
+    """Blocking producer loop: write *head* once, then one :data:`HEARTBEAT_TOKEN` per *interval*.
+
+    The whole of *head* precedes the first beat. A full pipe delays it rather
+    than skipping any of it, and *stop_event* ends that wait too.
 
     The counterpart of :func:`run_stdin_watchdog`, and hardened the same way
     for the same reason.  Intended to run in a dedicated daemon OS thread (see
@@ -1179,6 +1199,8 @@ def run_stdin_heartbeat(
     *read_fn*.
     """
     try:
+        with contextlib.suppress(BrokenPipeError, ConnectionResetError):
+            _write_head(write_fd, stop_event, head, write_fn)
         while not stop_event.wait(interval):
             with contextlib.suppress(BrokenPipeError, ConnectionResetError, BlockingIOError):
                 write_fn(write_fd, HEARTBEAT_TOKEN)
@@ -1204,11 +1226,14 @@ class HeartbeatHandle(NamedTuple):
 def start_stdin_heartbeat(
     write_fd: int,
     *,
+    head: bytes = b'',
     interval: float = HEARTBEAT_INTERVAL_SECS,
     write_fn=os.write,
     close_fn=os.close,
 ) -> HeartbeatHandle:
     """Spawn a started daemon thread running :func:`run_stdin_heartbeat` against *write_fd*.
+
+    *head* is written by that same thread, so nothing can interleave with it.
 
     The PRODUCER counterpart of :func:`start_stdin_watchdog`, and the reason
     the symmetry matters: the consumer was given a dedicated OS thread so it
@@ -1244,7 +1269,7 @@ def start_stdin_heartbeat(
     thread = threading.Thread(
         target=run_stdin_heartbeat,
         args=(write_fd, stop_event),
-        kwargs={'interval': interval, 'write_fn': write_fn, 'close_fn': close_fn},
+        kwargs={'head': head, 'interval': interval, 'write_fn': write_fn, 'close_fn': close_fn},
         name=HEARTBEAT_THREAD_NAME,
         daemon=True,
     )

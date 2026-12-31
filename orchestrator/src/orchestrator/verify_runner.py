@@ -1546,6 +1546,7 @@ async def _default_ssh_heartbeat_run(
     argv: list[str],
     *,
     cwd: str | Path | None = None,
+    stdin_head: bytes = b'',
     heartbeat_interval: float = HEARTBEAT_INTERVAL_SECS,
     start_heartbeat=start_stdin_heartbeat,
 ) -> tuple[int, str, str]:
@@ -1553,7 +1554,8 @@ async def _default_ssh_heartbeat_run(
     plus a stdin heartbeat (connection-death protocol, PRD §8.1).
 
     Opens *argv* on the read end of a pipe this coroutine owns (unlike
-    :func:`run_captured`, whose stdin is unset/inherited) and beats
+    :func:`run_captured`, whose stdin is unset/inherited), writes *stdin_head*
+    down the write end, and then beats
     one ``verify_cancel.HEARTBEAT_TOKEN`` down the write end every
     *heartbeat_interval* seconds for the full duration of the call.  This is
     the dispatcher half of the connection-death protocol: the remote
@@ -1621,10 +1623,10 @@ async def _default_ssh_heartbeat_run(
     # create_subprocess_exec raises, the outer finally stops the thread, which
     # closes the fd in its own finally, and nothing leaks.  start_stdin_heartbeat
     # puts the write end in non-blocking mode itself, so a full pipe raises
-    # BlockingIOError in the writer (skipping one beat) instead of parking that
-    # thread forever and wedging the teardown join below.
+    # BlockingIOError in the writer (skipping one beat, or delaying the head)
+    # instead of parking that thread forever and wedging the teardown join below.
     read_fd, write_fd = os.pipe()
-    heartbeat = start_heartbeat(write_fd, interval=heartbeat_interval)
+    heartbeat = start_heartbeat(write_fd, head=stdin_head, interval=heartbeat_interval)
     try:
         try:
             proc = await asyncio.create_subprocess_exec(
