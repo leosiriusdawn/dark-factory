@@ -255,7 +255,7 @@ def test_the_journal_parser_types_sweep_verdicts_and_audit_records():
 
     parsed = readout.parse_journal(lines)
 
-    assert [(v.sha12, v.passed, v.filed) for v in parsed.sweeps] == [
+    assert [(v.sha12, v.passed, v.confirmed) for v in parsed.sweeps] == [
         ('1' * 12, True, None), ('2' * 12, False, True), ('3' * 12, True, None), ('4' * 12, False, False),
     ]
     assert parsed.sweeps[1].started_at == at(80)

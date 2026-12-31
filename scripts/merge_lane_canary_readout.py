@@ -221,7 +221,7 @@ _AUDIT_SEPARATOR = '; '
 
 @dataclass(frozen=True)
 class JournalRecords:
-    sweeps: tuple[canary.SweepVerdict, ...]
+    sweeps: tuple[canary.MainVerdict, ...]
     audits: tuple[canary.AuditRecord, ...]
     escalations: tuple[str, ...]
     unparsed: int
@@ -230,14 +230,14 @@ class JournalRecords:
 @dataclass
 class _JournalAccumulator:
     started: dict[str, datetime] = field(default_factory=dict)
-    sweeps: list[canary.SweepVerdict] = field(default_factory=list)
+    sweeps: list[canary.MainVerdict] = field(default_factory=list)
     audits: list[canary.AuditRecord] = field(default_factory=list)
     escalations: list[str] = field(default_factory=list)
 
-    def decide(self, sha12: str, filed: bool) -> None:
+    def decide(self, sha12: str, confirmed: bool) -> None:
         for i in range(len(self.sweeps) - 1, -1, -1):
             if self.sweeps[i].sha12 == sha12:
-                self.sweeps[i] = replace(self.sweeps[i], filed=filed)
+                self.sweeps[i] = replace(self.sweeps[i], confirmed=confirmed)
                 return
 
 
@@ -249,19 +249,19 @@ def _on_start(acc: _JournalAccumulator, m: re.Match[str], moment: datetime, _lev
 
 
 def _on_verdict(acc: _JournalAccumulator, m: re.Match[str], moment: datetime, _level: str) -> None:
-    acc.sweeps.append(canary.SweepVerdict(
+    acc.sweeps.append(canary.MainVerdict(
         started_at=acc.started.pop(m['sha'], moment), verdict_at=moment, sha12=m['sha'],
-        passed=m['result'] == 'passed', filed=None, category=m['category'],
+        passed=m['result'] == 'passed', confirmed=None, category=m['category'],
     ))
 
 
 def _on_filed(acc: _JournalAccumulator, m: re.Match[str], _moment: datetime, _level: str) -> None:
-    acc.decide(m['sha'], filed=True)
+    acc.decide(m['sha'], confirmed=True)
     acc.escalations.append(m['esc'])
 
 
 def _on_unconfirmed(acc: _JournalAccumulator, m: re.Match[str], _moment: datetime, _level: str) -> None:
-    acc.decide(m['sha'], filed=False)
+    acc.decide(m['sha'], confirmed=False)
 
 
 def _on_audit_found(acc: _JournalAccumulator, m: re.Match[str], moment: datetime, level: str) -> None:
@@ -301,7 +301,7 @@ def parse_journal(lines: Iterable[str]) -> JournalRecords:
     """Main-tip sweep verdicts and resource-audit records from orchestrator journal lines.
 
     A sweep's verdict pairs with its 'verifying' line; a failure's 'filed L1'
-    or 'unconfirmed' line sets ``filed`` True or False. A line of no known
+    or 'unconfirmed' line sets ``confirmed`` True or False. A line of no known
     shape is counted in ``unparsed`` and never raises.
     """
     acc = _JournalAccumulator()
@@ -365,7 +365,7 @@ def compute(
     commits = canary.classify_commits(
         history.updates, {row.merge_sha for row in lookback_ledger if row.merge_sha is not None},
     )
-    red = canary.red_episodes(journal.sweeps, commits.landed_at)
+    red = canary.sweep_red_episodes(journal.sweeps, commits.landed_at)
     frozen = canary.frozen_tip_violations(events.voided, events.discards, events.verify_lookback)
     accounting = canary.accounting_violations(journal.audits)
     conditionals = canary.gate_conditionals(ledger, events.gates, events.queued_lookback)
@@ -537,7 +537,7 @@ def _red_section(r: Readout) -> list[str]:
             '(the sweep was retired by task 12492)',
             escalations,
         ]
-    unconfirmed = [v for v in r.journal.sweeps if not v.passed and v.filed is False]
+    unconfirmed = [v for v in r.journal.sweeps if not v.passed and v.confirmed is False]
     return [
         '## Red-main episodes', '',
         *(_episode_line(ep) for ep in r.red.episodes),

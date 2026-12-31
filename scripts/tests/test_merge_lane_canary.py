@@ -584,9 +584,9 @@ def full(letter: str) -> str:
     return letter * 40
 
 
-def sweep(start: float, letter: str, passed: bool, filed: bool | None = None) -> canary.SweepVerdict:
-    return canary.SweepVerdict(
-        started_at=at(start), verdict_at=at(start + 5), sha12=full(letter)[:12], passed=passed, filed=filed,
+def sweep(start: float, letter: str, passed: bool, confirmed: bool | None = None) -> canary.MainVerdict:
+    return canary.MainVerdict(
+        started_at=at(start), verdict_at=at(start + 5), sha12=full(letter)[:12], passed=passed, confirmed=confirmed,
     )
 
 
@@ -598,7 +598,7 @@ def test_red_episodes_open_only_at_a_filed_failure_and_close_at_the_next_green()
     ]
     landed_at = {full(x): at(t) for x, t in [('a', 10), ('b', 20), ('c', 30), ('d', 40), ('e', 50), ('f', 60), ('1', 70)]}
 
-    result = canary.red_episodes(sweeps, landed_at)
+    result = canary.sweep_red_episodes(sweeps, landed_at)
 
     assert result is not None
     closed, still_open = result.episodes
@@ -614,7 +614,7 @@ def test_red_episodes_open_only_at_a_filed_failure_and_close_at_the_next_green()
 def test_an_episode_whose_shas_never_landed_falls_back_to_the_sweep_clock():
     sweeps = [sweep(100, 'b', False, True), sweep(140, 'e', True)]
 
-    result = canary.red_episodes(sweeps, {})
+    result = canary.sweep_red_episodes(sweeps, {})
 
     assert result is not None
     (episode,) = result.episodes
@@ -625,8 +625,8 @@ def test_an_episode_whose_shas_never_landed_falls_back_to_the_sweep_clock():
 def test_red_episodes_of_no_sweep_verdict_are_unmeasured():
     # The main-tip sweep was retired (task 12492): an extract with no sweep
     # verdict did not measure main's colour, so it is not "zero episodes".
-    assert canary.red_episodes([], {}) is None
-    assert canary.red_episodes([sweep(100, 'a', True)], {}) == canary.RedEpisodes(episodes=(), unconfirmed=0)
+    assert canary.sweep_red_episodes([], {}) is None
+    assert canary.sweep_red_episodes([sweep(100, 'a', True)], {}) == canary.RedEpisodes(episodes=(), unconfirmed=0)
 
 
 def episode(start: float, end: float | None, after: float | None = None) -> canary.RedEpisode:

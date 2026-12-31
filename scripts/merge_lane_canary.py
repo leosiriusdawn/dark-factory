@@ -845,14 +845,14 @@ def gate_reverify_split(
 
 
 @dataclass(frozen=True)
-class SweepVerdict:
-    """One main-tip integrity sweep: its swept SHA, verdict and, for a failure, whether it filed an L1."""
+class MainVerdict:
+    """One build of main at a SHA: when it ran, whether it passed and, for a failure, whether it was confirmed."""
 
     started_at: datetime
     verdict_at: datetime
     sha12: str
     passed: bool
-    filed: bool | None
+    confirmed: bool | None
     category: str | None = None
 
 
@@ -873,14 +873,14 @@ class RedEpisodes:
     unconfirmed: int
 
 
-FailureRun = tuple[SweepVerdict | None, tuple[SweepVerdict, ...], SweepVerdict | None]
+FailureRun = tuple[MainVerdict | None, tuple[MainVerdict, ...], MainVerdict | None]
 
 
-def _failure_runs(ordered: Sequence[SweepVerdict]) -> list[FailureRun]:
+def _failure_runs(ordered: Sequence[MainVerdict]) -> list[FailureRun]:
     """Each maximal run of failed verdicts, with the green verdicts before and after it."""
     runs: list[FailureRun] = []
-    last_green: SweepVerdict | None = None
-    run: list[SweepVerdict] = []
+    last_green: MainVerdict | None = None
+    run: list[MainVerdict] = []
     for verdict in ordered:
         if not verdict.passed:
             run.append(verdict)
@@ -895,7 +895,7 @@ def _failure_runs(ordered: Sequence[SweepVerdict]) -> list[FailureRun]:
 
 def _episode(failure_run: FailureRun, landed: Mapping[str, datetime]) -> RedEpisode | None:
     last_green, run, green = failure_run
-    opening = next((v for v in run if v.filed is True), None)
+    opening = next((v for v in run if v.confirmed is True), None)
     if opening is None:
         return None
     return RedEpisode(
@@ -908,7 +908,7 @@ def _episode(failure_run: FailureRun, landed: Mapping[str, datetime]) -> RedEpis
     )
 
 
-def red_episodes(sweeps: Sequence[SweepVerdict], landed_at: Mapping[str, datetime]) -> RedEpisodes | None:
+def sweep_red_episodes(sweeps: Sequence[MainVerdict], landed_at: Mapping[str, datetime]) -> RedEpisodes | None:
     """Red-main episodes: a run of failed sweep verdicts holding a confirmed (L1-filed) failure.
 
     The span runs from the landing of the run's first red swept SHA to the
@@ -925,7 +925,7 @@ def red_episodes(sweeps: Sequence[SweepVerdict], landed_at: Mapping[str, datetim
     runs = _failure_runs(sorted(sweeps, key=lambda v: v.started_at))
     return RedEpisodes(
         episodes=tuple(ep for run in runs if (ep := _episode(run, landed)) is not None),
-        unconfirmed=sum(1 for v in sweeps if not v.passed and v.filed is False),
+        unconfirmed=sum(1 for v in sweeps if not v.passed and v.confirmed is False),
     )
 
 
