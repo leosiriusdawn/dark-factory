@@ -6762,6 +6762,11 @@ class GitOps:
     async def _run_warm_lane_gc_reclaim(self) -> int:
         """Invoke ``warm-lane-gc.sh reclaim``.
 
+        Only when a pool is in use (:meth:`pool_in_use`).  A pool-less project
+        has no base target, so the script would exit 1 before examining any
+        worktree; nothing is resolved or started, and the skip is logged at
+        INFO because it is not a fault.
+
         Located via :meth:`_resolve_warm_lane_script` in
         :meth:`_warm_lane_script_candidates` order (PRD D3); see
         :meth:`_run_warm_lane_disk_guard`.
@@ -6787,8 +6792,9 @@ class GitOps:
         C-1.
 
         **The degraded mode is announced, not inferred.**  A project that
-        carries no warm-lane tooling at all — the very case dark-factory ships
-        these copies for — has no ``seed-warm-lane.sh`` to name, so the flag is
+        configures a pool but carries no warm-lane tooling — the very case
+        dark-factory ships these copies for — has no ``seed-warm-lane.sh`` to
+        name, so the flag is
         omitted and the relocated script falls back to a sibling default that
         PRD §5 guarantees will never exist beside it.  Every non-disk-pressure
         Pass-1 lane reset then fails inside gc.sh, is warned about there, and
@@ -6798,8 +6804,8 @@ class GitOps:
         the project has no seed script, this logs a WARNING naming the missing
         path and what stops working, making the degradation attributable from
         dark-factory's own logs instead of only from gc.sh's stderr.  Not
-        raised and not a sentinel: orphan removal and disk-pressure target
-        removal still work, so reclaim is degraded rather than dead.
+        raised and not a sentinel: a pool's orphan removal and disk-pressure
+        target removal still work, so its reclaim is degraded rather than dead.
 
         Fail-soft: absent script → 127 sentinel; any unexpected exception → 127;
         never raises.  The run's outcome (the rc!=0 WARNING, or on rc=0 the
@@ -6844,19 +6850,23 @@ class GitOps:
         mountpoint must never let the GC script reclaim/reset lanes it can
         only see as missing.  A HEALTHY mount that merely lost its sentinel
         (:meth:`_pool_storage_bootstrap_ok` True) self-heals: the sentinel
-        is recreated and the reclaim proceeds.  Skipped entirely when no
-        pool is in use: ``pool_storage_present()`` is permanently False on
-        a pool-less host (its only writer never runs without a pool), so
-        that alone must never be treated as a mount-down incident.
+        is recreated and the reclaim proceeds.
         Returns the same 127 fail-soft sentinel used for an absent script,
         so callers treat it identically to 'nothing reclaimed'.
 
         Returns:
             0   — reclaim succeeded.
-            127 — no implementation at either location, pool storage absent,
-                merge-verify lease held, or exception (fail-soft sentinel).
+            127 — no pool in use, no implementation at either location, pool
+                storage absent, merge-verify lease held, or exception
+                (fail-soft sentinel).
             other non-zero — reclaim script error (caller still re-checks).
         """
+        if not self.pool_in_use():
+            logger.info(
+                '_run_warm_lane_gc_reclaim: no warm-lane pool in use — '
+                'nothing to reclaim',
+            )
+            return 127
         if self._merge_verify_lease_active():
             logger.info(
                 '_run_warm_lane_gc_reclaim: merge-verify in flight (lease '
@@ -6881,12 +6891,13 @@ class GitOps:
                 cmd += ['--seed-script', str(seed)]
             elif origin == 'dark-factory':
                 logger.warning(
-                    '_run_warm_lane_gc_reclaim: no project seed script at %s, '
-                    'and none ships beside %s (PRD §5 keeps seed-warm-lane.sh '
-                    'project-owned) — lane RESETS will fail inside the script '
-                    '(each logs "reset failed … (seed-script error)" and '
-                    'counts as preserved); reclaim degrades to orphan removal '
-                    'plus disk-pressure target rm',
+                    '_run_warm_lane_gc_reclaim: a warm-lane pool is in use but '
+                    'there is no project seed script at %s, and none ships '
+                    'beside %s (PRD §5 keeps seed-warm-lane.sh project-owned) '
+                    '— lane RESETS will fail inside the script (each logs '
+                    '"reset failed … (seed-script error)" and counts as '
+                    'preserved); reclaim degrades to orphan removal plus '
+                    'disk-pressure target rm',
                     seed, script,
                 )
             started = time.monotonic()
