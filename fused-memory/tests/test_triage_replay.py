@@ -29,6 +29,7 @@ from _triage_observer_fixtures import (
     T_LOW,
     SettableClock,
     ShadowMem0,
+    frozen_over,
     open_journal,
     sequential_id,
     server_error,
@@ -145,7 +146,7 @@ async def _rig(
         if store is None:
             store, _epoch = await shadow_store(data_dir / 'triage', replay_window=replay.window)
         observer = TriageObserver(
-            store, parent_reader=mem0.reader(), journal=journal, clock=clock,
+            store, parent_reader=mem0.reader(), journal=journal, scope_of=frozen_over(_PROJECT), clock=clock,
             settle_grace=_SETTLE_GRACE,
         )
         observer.start()

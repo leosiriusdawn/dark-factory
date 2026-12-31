@@ -57,6 +57,7 @@ from _triage_observer_fixtures import (
     ShadowMem0,
     attach_decision,
     capture,
+    frozen_over,
     journal_intent,
     journal_write_op,
     open_journal,
@@ -400,7 +401,9 @@ class TestEnabledOpen:
         rig.mem0.put('mem-parent-r', PARENT_TEXT, category='procedural_knowledge')
         store = store_at(rig.data_dir)
         await store.open()
-        before = TriageObserver(store, parent_reader=rig.mem0.reader(), journal=rig.journal, clock=rig.clock)
+        before = TriageObserver(
+            store, parent_reader=rig.mem0.reader(), journal=rig.journal, scope_of=frozen_over(PROJECT), clock=rig.clock,
+        )
         before.start()
         try:
             op = before.offer(capture('wk-restart', decision=attach_decision('mem-parent-r')))

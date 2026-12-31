@@ -530,6 +530,11 @@ class TriageControlStore:
             row = await _first(unit, 'SELECT record FROM freezes WHERE epoch_id = ?', (epoch_id,))
         return None if row is None else EpochFreeze.from_record(json.loads(row['record']))
 
+    async def project_scope(self, epoch_id: str) -> frozenset[str] | None:
+        """The projects *epoch_id* was frozen over; None when it has no freeze."""
+        freeze = await self.freeze(epoch_id)
+        return None if freeze is None else freeze.project_scope
+
     # -- the evaluation carry ----------------------------------------------
 
     async def save_cut(self, epoch_id: str, phase_version: int, cut: datetime) -> datetime:

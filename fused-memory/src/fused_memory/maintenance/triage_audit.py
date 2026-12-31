@@ -363,6 +363,8 @@ class Membership:
     baseline_links: tuple[BaselineLink, ...]
     #: Treated separations: changed members whose link was never written, so never sweep-examined.
     withheld_links: tuple[BaselineLink, ...]
+    #: The projects of the epoch's trials: all in its frozen scope, since
+    #: ``server/triage_observer.py::TriageObserver`` enrolls no other.
     projects: frozenset[str]
     #: Baseline links whose evaluation is still pending: any could be a separation.
     unevaluated: int

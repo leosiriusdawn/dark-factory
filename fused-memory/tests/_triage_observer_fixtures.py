@@ -135,6 +135,15 @@ class ParentReader:
         return answer
 
 
+def frozen_over(*projects: str) -> Callable[[str], Awaitable[frozenset[str] | None]]:
+    """A ``scope_of(epoch_id)`` double: every epoch is frozen over *projects*."""
+
+    async def scope_of(epoch_id: str) -> frozenset[str] | None:
+        return frozenset(projects)
+
+    return scope_of
+
+
 def parent_record(memory_id: str, text: str = PARENT_TEXT, parent_id: str | None = None) -> TargetRecord:
     return TargetRecord(memory_id=memory_id, text=text, parent_id=parent_id)
 
@@ -220,7 +229,7 @@ async def journal_intent(
     memory_ids: tuple[str, ...] | None = None,
     parent_id: str | None = None,
     category: str = 'procedural_knowledge',
-    project_id: str = PROJECT,
+    project_id: str | None = PROJECT,
 ) -> str:
     """One Mem0 add intent under *write_op_id*, moved to *status*; returns its id."""
     intent_id = str(uuid.uuid4())

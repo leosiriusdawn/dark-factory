@@ -341,7 +341,8 @@ class TriageController:
         controller: TriageController | None = None
         try:
             observer = TriageObserver(
-                store, parent_reader=mem0_parent_reader(memory_service), journal=journal, clock=clock,
+                store, parent_reader=mem0_parent_reader(memory_service), journal=journal,
+                scope_of=control.project_scope, clock=clock,
             )
             if model_call is None:
                 model_call = candidate_model_call(candidate_client_kwargs(memory_service))
@@ -575,10 +576,10 @@ class TriageController:
             expiry = timedelta(seconds=self._rollout.heartbeat_expiry_seconds)
             if beat is None or self._clock() - beat.at > expiry:
                 return OverrideRefusal.HEARTBEAT_STALE
-            freeze = await self.control.freeze(epoch.epoch_id)
+            scope = await self.control.project_scope(epoch.epoch_id)
         except _UNAVAILABLE:
             return OverrideRefusal.STORE_UNAVAILABLE
-        if freeze is None or project_id not in freeze.project_scope:
+        if scope is None or project_id not in scope:
             return OverrideRefusal.OUT_OF_SCOPE
         bucket = epoch.bucket(write_key)
         return OverrideGrant(

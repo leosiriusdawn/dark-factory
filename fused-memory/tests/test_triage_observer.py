@@ -33,6 +33,7 @@ from _triage_observer_fixtures import (
     attach_decision,
     candidate_reply,
     capture,
+    frozen_over,
     journal_intent,
     journal_write_op,
     live_request,
@@ -63,6 +64,7 @@ from fused_memory.server.triage_observer import (
     receipt_of,
     settings_digest,
 )
+from fused_memory.services.triage_control_store import TriageControlUnavailable
 from fused_memory.services.triage_evidence import (
     EpochState,
     GapReason,
@@ -136,6 +138,7 @@ def _observer(
     kwargs.setdefault('clock', SettableClock())
     kwargs.setdefault('read_deadline_s', 1.0)
     kwargs.setdefault('settle_grace', timedelta(minutes=10))
+    kwargs.setdefault('scope_of', frozen_over(PROJECT))
     return TriageObserver(store, parent_reader=reader, journal=journal, **kwargs)
 
 
@@ -1607,6 +1610,232 @@ class TestUndecodableJournalRows:
         assert (await store.gap_counts(epoch.epoch_id))[GapReason.UNDECODABLE_JOURNAL_ROW] == 0
         assert (await _record(store, enrolled)).state is TrialState.OFFERED
         assert settling.status().undecodable_reads == 1
+
+
+#: A project no epoch of these tests is frozen over.
+ELSEWHERE = 'elsewhere_project'
+
+
+async def _counted_gaps(store: TriageStore, epoch: EpochState) -> dict[GapReason, int]:
+    return {reason: count for reason, count in (await store.gap_counts(epoch.epoch_id)).items() if count}
+
+
+class _BusyScope:
+    """A ``scope_of`` over a control store that cannot answer until :meth:`release`, then frozen over PROJECT."""
+
+    def __init__(self) -> None:
+        self._busy = True
+
+    def release(self) -> None:
+        self._busy = False
+
+    async def __call__(self, epoch_id: str) -> frozenset[str] | None:
+        if self._busy:
+            raise TriageControlUnavailable(UnavailableReason.BUSY, 'freeze')
+        return frozenset({PROJECT})
+
+
+class TestEpochScope:
+    """An epoch enrolls only the projects it was frozen over; a write elsewhere is counted once as an exclusion."""
+
+    @pytest.mark.asyncio
+    async def test_a_write_outside_the_scope_is_excluded_and_reads_no_parent(
+        self, live: tuple[TriageStore, EpochState], journal: WriteJournal, reader: ParentReader,
+    ):
+        store, epoch = live
+        reader.answers = {'mem-in': parent_record('mem-in'), 'mem-out': parent_record('mem-out')}
+        observer = _observer(store, journal, reader, scope_of=frozen_over(PROJECT))
+        try:
+            inside = observer.offer(capture('wk-in', decision=attach_decision('mem-in')))
+            outside = observer.offer(capture(
+                'wk-out', decision=attach_decision('mem-out'), project_id=ELSEWHERE,
+            ))
+            await _drain(observer)
+        finally:
+            await observer.aclose()
+
+        assert (await _only_trial(store)).write_op_id == inside
+        assert await store.trial_evidence(outside) is None
+        assert await _counted_gaps(store, epoch) == {GapReason.OUT_OF_SCOPE: 1}
+        assert reader.calls == [(PROJECT, 'mem-in')]
+
+    @pytest.mark.asyncio
+    async def test_a_dropped_write_outside_the_scope_is_an_exclusion_not_a_gap(
+        self, live: tuple[TriageStore, EpochState], journal: WriteJournal, reader: ParentReader,
+    ):
+        store, epoch = live
+        observer = _observer(store, journal, reader, handoff_capacity=1)
+        try:
+            observer.offer(capture('wk-queued'))
+            observer.offer(capture('wk-dropped-out', project_id=ELSEWHERE))
+            observer.offer(capture('wk-dropped-in'))
+            await _drain(observer)
+        finally:
+            await observer.aclose()
+
+        assert await _counted_gaps(store, epoch) == {GapReason.HANDOFF_FULL: 1, GapReason.OUT_OF_SCOPE: 1}
+
+    @pytest.mark.asyncio
+    async def test_a_write_outside_the_scope_queued_at_close_is_an_exclusion_not_a_gap(
+        self, live: tuple[TriageStore, EpochState], journal: WriteJournal, reader: ParentReader,
+    ):
+        store, epoch = live
+        observer = _observer(store, journal, reader)
+        observer.offer(capture('wk-in'))
+        observer.offer(capture('wk-out', project_id=ELSEWHERE))
+
+        await observer.aclose()
+
+        assert await _counted_gaps(store, epoch) == {GapReason.OBSERVER_CLOSED: 1, GapReason.OUT_OF_SCOPE: 1}
+
+    @pytest.mark.asyncio
+    async def test_the_audit_counts_a_write_outside_the_scope_once_and_never_as_missing(
+        self, settling: TriageObserver, live: tuple[TriageStore, EpochState],
+        journal: WriteJournal, clock: SettableClock,
+    ):
+        """Whatever became of it: excluded when offered, never offered, interrupted, or undecodable."""
+        store, epoch = live
+        (offered,) = await _enrolled(settling, capture('wk-out', project_id=ELSEWHERE))
+        for op in (offered, 'op-never-offered', 'op-poisoned'):
+            await journal_write_op(journal, op, project_id=ELSEWHERE)
+        for op in (offered, 'op-never-offered'):
+            await journal_intent(
+                journal, op, status=Mem0IntentStatus.COMPLETED, memory_ids=(f'mem-{op}',), project_id=ELSEWHERE,
+            )
+        await journal_intent(journal, 'op-interrupted', project_id=ELSEWHERE)
+        _poison(journal, await journal_intent(
+            journal, 'op-poisoned', status=Mem0IntentStatus.COMPLETED, memory_ids=('mem-p',), project_id=ELSEWHERE,
+        ))
+        await journal_write_op(journal, 'op-owed')
+        await journal_intent(journal, 'op-owed', status=Mem0IntentStatus.COMPLETED, memory_ids=('mem-owed',))
+        clock.advance(GRACE * 2)
+
+        first = await settling.audit_journal(50)
+        again = await settling.audit_journal(50)
+
+        assert (first.scanned, first.gaps) == (5, {GapReason.OUT_OF_SCOPE: 3, GapReason.MISSING_OFFER: 1})
+        assert (again.scanned, again.gaps) == (0, {})
+        assert await _counted_gaps(store, epoch) == {GapReason.OUT_OF_SCOPE: 4, GapReason.MISSING_OFFER: 1}
+
+    @pytest.mark.asyncio
+    async def test_a_journaled_write_that_names_no_project_is_never_excused(
+        self, settling: TriageObserver, live: tuple[TriageStore, EpochState],
+        journal: WriteJournal, clock: SettableClock,
+    ):
+        store, epoch = live
+        await journal_write_op(journal, 'op-nowhere')
+        await journal_intent(
+            journal, 'op-nowhere', status=Mem0IntentStatus.COMPLETED, memory_ids=('mem-n',), project_id=None,
+        )
+        clock.advance(GRACE * 2)
+
+        summary = await settling.audit_journal(50)
+
+        assert (summary.scanned, summary.gaps) == (1, {GapReason.MISSING_OFFER: 1})
+        assert await _counted_gaps(store, epoch) == {GapReason.MISSING_OFFER: 1}
+
+    @pytest.mark.asyncio
+    async def test_an_armed_epoch_with_no_freeze_is_neither_enrolled_nor_audited_until_it_has_one(
+        self, live: tuple[TriageStore, EpochState], journal: WriteJournal, reader: ParentReader, clock: SettableClock,
+    ):
+        store, epoch = live
+        frozen: list[frozenset[str]] = []
+
+        async def scope_of(epoch_id: str) -> frozenset[str] | None:
+            return frozen[0] if frozen else None
+
+        observer = _observer(store, journal, reader, clock=clock, settle_grace=GRACE, scope_of=scope_of)
+        try:
+            (op,) = await _enrolled(observer, capture())
+            assert observer.status().offers[OfferOutcome.NO_LIVE_EPOCH] == 1
+            assert await store.trial_evidence(op) is None
+            await journal_write_op(journal, op)
+            await journal_intent(journal, op, status=Mem0IntentStatus.COMPLETED, memory_ids=('mem-1',))
+            clock.advance(GRACE * 2)
+
+            unfrozen = await observer.audit_journal(50)
+
+            assert (unfrozen.scanned, unfrozen.gaps) == (0, {})
+            assert WatermarkSource.JOURNAL not in await store.watermarks(epoch.epoch_id)
+
+            frozen.append(frozenset({PROJECT}))
+            judged = await observer.audit_journal(50)
+
+            assert (judged.scanned, judged.gaps) == (1, {GapReason.MISSING_OFFER: 1})
+            assert (await store.watermarks(epoch.epoch_id))[WatermarkSource.JOURNAL] > 0
+        finally:
+            await observer.aclose()
+        assert await _counted_gaps(store, epoch) == {GapReason.MISSING_OFFER: 1}
+
+    @pytest.mark.asyncio
+    async def test_a_dropped_write_waits_out_an_unreadable_scope_and_keeps_its_own_reason(
+        self, live: tuple[TriageStore, EpochState], journal: WriteJournal, reader: ParentReader, clock: SettableClock,
+    ):
+        store, epoch = live
+        scope = _BusyScope()
+        observer = _observer(
+            store, journal, reader, clock=clock, settle_grace=GRACE, handoff_capacity=1, scope_of=scope,
+        )
+        try:
+            queued = observer.offer(capture('wk-queued'))
+            dropped = observer.offer(capture('wk-dropped'))
+            await _drain(observer)
+
+            status = observer.status()
+            # One for the queued write's flush of the drop, one for the queued write itself.
+            assert (status.errors, status.store_faults) == (2, 0)
+            assert status.running
+            assert status.drops_pending_record == 1
+            for op in (queued, dropped):
+                await journal_write_op(journal, op)
+                await journal_intent(journal, op, status=Mem0IntentStatus.COMPLETED, memory_ids=(f'mem-{op}',))
+            clock.advance(GRACE * 2)
+
+            held = await observer.audit_journal(50)
+
+            assert (held.scanned, held.gaps) == (0, {})
+            status = observer.status()
+            assert (status.errors, status.drops_pending_record) == (3, 1)
+            assert await _counted_gaps(store, epoch) == {}
+            assert WatermarkSource.JOURNAL not in await store.watermarks(epoch.epoch_id)
+
+            scope.release()
+            judged = await observer.audit_journal(50)
+            again = await observer.audit_journal(50)
+
+            assert (judged.scanned, judged.gaps) == (2, {GapReason.MISSING_OFFER: 1})
+            assert (again.scanned, again.gaps) == (0, {})
+            status = observer.status()
+            assert (status.errors, status.drops_pending_record) == (3, 0)
+            assert await _counted_gaps(store, epoch) == {GapReason.HANDOFF_FULL: 1, GapReason.MISSING_OFFER: 1}
+        finally:
+            await observer.aclose()
+
+    @pytest.mark.asyncio
+    async def test_an_audit_that_cannot_read_the_scope_raises_and_judges_nothing(
+        self, live: tuple[TriageStore, EpochState], journal: WriteJournal, reader: ParentReader, clock: SettableClock,
+    ):
+        """With no drop to wait for, the failure reaches the caller: it is not an epoch without a freeze."""
+        store, epoch = live
+        scope = _BusyScope()
+        observer = _observer(store, journal, reader, clock=clock, settle_grace=GRACE, scope_of=scope)
+        try:
+            await journal_write_op(journal, 'op-owed')
+            await journal_intent(journal, 'op-owed', status=Mem0IntentStatus.COMPLETED, memory_ids=('mem-owed',))
+            clock.advance(GRACE * 2)
+
+            with pytest.raises(TriageControlUnavailable):
+                await observer.audit_journal(50)
+
+            assert WatermarkSource.JOURNAL not in await store.watermarks(epoch.epoch_id)
+
+            scope.release()
+            judged = await observer.audit_journal(50)
+
+            assert (judged.scanned, judged.gaps) == (1, {GapReason.MISSING_OFFER: 1})
+            assert await _counted_gaps(store, epoch) == {GapReason.MISSING_OFFER: 1}
+        finally:
+            await observer.aclose()
 
 
 class TestCloseDuringAudit:

@@ -21,9 +21,11 @@ from _related_note_fixtures import service_fixture as service_fixture
 from _triage_observer_fixtures import (
     CHILD_TEXT,
     PARENT_TEXT,
+    PROJECT,
     ParentReader,
     SettableClock,
     capture,
+    frozen_over,
     journal_intent,
     journal_write_op,
     shadow_store,
@@ -54,7 +56,7 @@ async def linked_trial(triage_live, journal, notes):
     """An observer holding one settled, linked trial whose stored id is child C of parent P."""
     store, epoch = triage_live
     observer = TriageObserver(
-        store, parent_reader=ParentReader(), journal=journal,
+        store, parent_reader=ParentReader(), journal=journal, scope_of=frozen_over(PROJECT),
         clock=SettableClock(datetime.now(UTC)), settle_grace=timedelta(minutes=10), read_deadline_s=3600,
     )
     try:
