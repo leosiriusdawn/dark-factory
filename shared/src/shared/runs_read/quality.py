@@ -94,11 +94,15 @@ _COALESCED_TRAIN = """
 json_type(data, '$.member_task_ids') = 'array'
 AND json_array_length(data, '$.member_task_ids') > 0
 AND json_extract(data, '$.merge_commit_sha') IS NOT NULL
+AND json_extract(data, '$.verdict') IS NULL
 """
 
-_ATTRIBUTED_TRAIN = """
+_ATTRIBUTED_SHA = "COALESCE(json_extract(data, '$.merge_commit_sha'), json_extract(data, '$.merge_sha'))"
+"""The commit an attributed member landed in; rows written before task 8597 spell it merge_sha."""
+
+_ATTRIBUTED_TRAIN = f"""
 json_extract(data, '$.verdict') = 'attributed'
-AND json_extract(data, '$.merge_sha') IS NOT NULL
+AND {_ATTRIBUTED_SHA} IS NOT NULL
 """
 
 
@@ -169,7 +173,7 @@ def attributed_train_landings() -> RunsQuery[list[LandingEvent]]:
     """train_merged events of a solo-passing member (verdict 'attributed'), by id."""
     return RunsQuery(
         sql=f"""
-SELECT id, timestamp, task_id, json_extract(data, '$.merge_sha') AS merge_sha
+SELECT id, timestamp, task_id, {_ATTRIBUTED_SHA} AS merge_sha
   FROM events
  WHERE event_type = ? AND {_ATTRIBUTED_TRAIN}
  ORDER BY id
