@@ -24,7 +24,7 @@ def _report(tmp_path, task_link, file_marker, **overrides):
 def _run(path, now, capsys):
     code = main(['--report', str(path), '--below', '200', '--deadline', DEADLINE, '--now', now])
     out = capsys.readouterr().out.strip().splitlines()
-    return code, json.loads(out[-1]) if out else None
+    return code, json.loads(out[-1]) if out else {}
 
 
 @pytest.mark.parametrize(('task_link', 'file_marker', 'expected'), [
