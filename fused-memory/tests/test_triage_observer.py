@@ -33,6 +33,7 @@ from _triage_observer_fixtures import (
     attach_decision,
     candidate_reply,
     capture,
+    frozen_over,
     journal_intent,
     journal_write_op,
     live_request,
@@ -369,6 +370,36 @@ class TestNoLiveEpoch:
         finally:
             await observer.aclose()
             await store.close()
+
+
+#: A project no epoch of these tests is frozen over.
+ELSEWHERE = 'elsewhere_project'
+
+
+class TestEpochScope:
+    """An epoch enrolls only the projects it was frozen over; a write elsewhere is counted once as an exclusion."""
+
+    @pytest.mark.asyncio
+    async def test_a_write_outside_the_scope_is_excluded_and_reads_no_parent(
+        self, live: tuple[TriageStore, EpochState], journal: WriteJournal, reader: ParentReader,
+    ):
+        store, epoch = live
+        reader.answers = {'mem-in': parent_record('mem-in'), 'mem-out': parent_record('mem-out')}
+        observer = _observer(store, journal, reader, scope_of=frozen_over(PROJECT))
+        try:
+            inside = observer.offer(capture('wk-in', decision=attach_decision('mem-in')))
+            outside = observer.offer(capture(
+                'wk-out', decision=attach_decision('mem-out'), project_id=ELSEWHERE,
+            ))
+            await _drain(observer)
+        finally:
+            await observer.aclose()
+
+        assert (await _only_trial(store)).write_op_id == inside
+        assert await store.trial_evidence(outside) is None
+        gaps = await store.gap_counts(epoch.epoch_id)
+        assert {reason: count for reason, count in gaps.items() if count} == {GapReason.OUT_OF_SCOPE: 1}
+        assert reader.calls == [(PROJECT, 'mem-in')]
 
 
 class TestNoNoteText:

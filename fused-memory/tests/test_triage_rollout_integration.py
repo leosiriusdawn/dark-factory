@@ -25,7 +25,7 @@ from _triage_gate_fixtures import (
     SYNTHETIC,
     CohortSpec,
 )
-from _triage_observer_fixtures import throttled
+from _triage_observer_fixtures import PROJECT, throttled
 from _triage_rollout_transports import Candidate, WarmRenderer
 from _triage_rollout_transports import renderer_fixture as renderer_fixture
 from _triage_writer_fixtures import once
@@ -53,6 +53,9 @@ from fused_memory.server.triage_controller import OverrideRefusal
 from fused_memory.services.triage_evidence import Phase
 
 pytestmark = pytest.mark.medium
+
+#: A project the default world's ``link_heal.projects`` does not name, and whose links no sweep here examines.
+NEIGHBOUR = 'autopilot_video'
 
 
 async def write_swept_link(world: World, *, days: float) -> None:
@@ -111,6 +114,49 @@ async def test_a_healthy_baseline_promotes_itself_to_shadow(tmp_path, build_memo
         assert report['metrics']['baseline_fail_open_percent'] == pytest.approx(1.0)
         assert report['metrics']['baseline_overdue_repair_max'] == HEALTHY.baseline_overdue_repair_max
         assert report['metrics']['reconciliation_percent'] == 100.0
+
+
+async def write_beside_a_neighbour(world: World, *, days: float) -> None:
+    """At *days* after arming: one swept link, and one fresh write in NEIGHBOUR through add_memory."""
+    await write_swept_link(world, days=days)
+    await world.add(f'A {NOTE_TEXT_MARK} fact another project learned on day {days}.', project_id=NEIGHBOUR)
+
+
+@pytest.mark.asyncio
+@pytest.mark.defect('followup:15666:d09955d36d3cd378')
+async def test_writes_outside_the_epochs_scope_do_not_stop_its_baseline(
+    tmp_path, build_memory_service, evidences,
+) -> None:
+    evidences(Boundary.REPORT_AUTHORITY, Polarity.POSITIVE)
+    async with rollout_world(tmp_path, build_memory_service) as world:
+        evaluation = None
+        for days in (3, 7.5):
+            await write_beside_a_neighbour(world, days=days)
+            await world.watch()
+            evaluation = await world.evaluate()
+
+        assert evaluation is not None and evaluation['action'] == 'promoted', evaluation
+        assert await world.gaps() == {'out_of_scope': 2}
+        measured = world.inputs.real
+        assert measured is not None
+        assert {op.project_id for op in measured.ops} == {PROJECT}
+        health = measured.health
+        assert health.sweep_overdue is False
+        assert (health.reconciled_writes, health.journal_writes) == (2, 2)
+
+
+@pytest.mark.asyncio
+async def test_an_overdue_project_inside_the_epochs_scope_stops_its_baseline(
+    tmp_path, build_memory_service, evidences,
+) -> None:
+    evidences(Boundary.REPORT_AUTHORITY, Polarity.NEGATIVE)
+    async with rollout_world(
+        tmp_path, build_memory_service, config={'link_heal': {'projects': [PROJECT, NEIGHBOUR]}},
+    ) as world:
+        for days in (3, 7.5):
+            await write_beside_a_neighbour(world, days=days)
+            await world.evaluate()
+        await assert_safely_stopped(world, 'sweep_overdue.sweep_overdue', 'missing_instrumentation.sweep')
 
 
 async def write_and_search(world: World, times: int) -> None:

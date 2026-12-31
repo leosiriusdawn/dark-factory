@@ -254,7 +254,10 @@ class TestSharesAndBacklog:
     def test_reconciliation_charges_every_write_the_store_never_settled(self):
         measured = health(
             Phase.SHADOW, [trial(Phase.SHADOW), trial(Phase.SHADOW)],
-            gaps={GapReason.MISSING_OFFER: 1, GapReason.RECEIPT_EXPIRED: 1, GapReason.SHED: 4},
+            gaps={
+                GapReason.MISSING_OFFER: 1, GapReason.RECEIPT_EXPIRED: 1, GapReason.SHED: 4,
+                GapReason.OUT_OF_SCOPE: 5,
+            },
         )
 
         assert (measured.journal_writes, measured.reconciled_writes) == (4, 2)

@@ -209,6 +209,17 @@ class TestEpochFreeze:
 
         assert await (await reopen()).freeze('epoch-1') == FREEZE
 
+    @pytest.mark.asyncio
+    async def test_an_epochs_project_scope_is_its_freezes_and_none_before_it_has_one(self, reopen):
+        store = await reopen()
+        assert await store.project_scope('epoch-1') is None
+
+        assert await store.write_freeze('epoch-1', FREEZE, at=T0) is None
+
+        assert await store.project_scope('epoch-1') == FREEZE.project_scope
+        assert await store.project_scope('epoch-2') is None
+        assert await (await reopen()).project_scope('epoch-1') == FREEZE.project_scope
+
     def test_a_freeze_round_trips_its_record(self):
         assert EpochFreeze.from_record(FREEZE.as_record()) == FREEZE
 
