@@ -27,6 +27,7 @@ from _link_heal_harness import (
 )
 from _link_heal_sweeps import (
     ANSWERS,
+    BEFORE,
     DAY,
     EXTENDS,
     INSIDE,
@@ -72,12 +73,9 @@ def ledger(tmp_path: Path):
     opened.close()
 
 
-def _window(report: SweepReport) -> tuple[datetime, datetime]:
-    document = report_json(report)
-    return (
-        datetime.fromisoformat(document['window']['since']),
-        datetime.fromisoformat(document['window']['until']),
-    )
+def _window(report: SweepReport, project: str = DF) -> tuple[datetime, datetime]:
+    window = report_json(report)['windows'][project]
+    return datetime.fromisoformat(window['since']), datetime.fromisoformat(window['until'])
 
 
 class TestTheWindow:
@@ -110,6 +108,7 @@ class TestTheWindow:
         )
 
         assert _window(report) == (backlog, later)
+        assert _window(report, REIFY) == (backlog, later)
 
     @pytest.mark.asyncio
     async def test_an_explicit_since_reaches_children_the_window_would_miss(
@@ -191,8 +190,56 @@ class TestTheWindow:
             adjudicate=same, now=last,
         )
 
-        assert _window(report) == (NOW, last)
+        assert _window(report) == (NOW + timedelta(hours=6), last)
+        assert _window(report, REIFY) == (NOW, last)
         assert child in {record.child_id for record in ledger.run_records(report.plan_run_id)}
+
+    @pytest.mark.asyncio
+    async def test_a_project_no_sweep_has_completed_leaves_the_others_start_alone(
+        self, harness, ledger, tmp_path,
+    ):
+        await run_one_sweep(
+            harness, ledger, tmp_path, settings=sweep_settings(projects=(DF,)),
+            filer=RecordingFiler(),
+        )
+        later = NOW + timedelta(hours=6)
+
+        report = await run_one_sweep(
+            harness, ledger, tmp_path, settings=sweep_settings(), filer=RecordingFiler(), now=later,
+        )
+
+        assert _window(report) == (NOW, later)
+        assert _window(report, REIFY) == (later - DAY, later)
+
+    @pytest.mark.asyncio
+    async def test_a_project_with_an_old_watermark_leaves_the_others_start_alone(
+        self, harness, ledger, tmp_path,
+    ):
+        """A project whose first sweep, from an old start, never completed is read from
+        that start again, and drags no other project back to it."""
+        df_child = seed_sighting(harness, 1, 'a judged sighting', INSIDE)
+        reify_child = seed_sighting(harness, 2, 'an old reify sighting', BEFORE, project=REIFY)
+        await run_one_sweep(
+            harness, ledger, tmp_path, settings=sweep_settings(projects=(DF,)),
+            filer=RecordingFiler(), adjudicate=answering_same(),
+        )
+        old_start = datetime(2026, 9, 1, tzinfo=UTC)
+        await run_one_sweep(
+            harness, ledger, tmp_path, settings=sweep_settings(projects=(REIFY,)),
+            filer=RecordingFiler(), since=old_start,
+            adjudicate=FakeAdjudicator(lambda _text: AdjudicationFailure.CLI_FAILED),
+        )
+
+        report = await run_one_sweep(
+            harness, ledger, tmp_path, settings=sweep_settings(), filer=RecordingFiler(),
+            adjudicate=answering_same(), now=NOW + DAY,
+        )
+
+        assert _window(report) == (NOW, NOW + DAY)
+        assert _window(report, REIFY) == (old_start, NOW + DAY)
+        examined = {record.child_id for record in ledger.run_records(report.plan_run_id)}
+        assert reify_child in examined
+        assert df_child not in examined
 
     @pytest.mark.asyncio
     async def test_a_later_since_does_not_skip_the_gap_before_it(self, harness, ledger, tmp_path):
@@ -344,8 +391,9 @@ class TestTheAdjudicationCap:
 
 
 def _window_missed(report: SweepReport) -> None:
-    """The run's created window no longer admits the INSIDE children."""
-    assert report.view.window.since > datetime.fromisoformat(INSIDE)
+    """DF's window in the run no longer admits the INSIDE children."""
+    since, _until = _window(report)
+    assert since > datetime.fromisoformat(INSIDE)
 
 
 class TestASweepRevisitsHealsThatEndedUnwritten:

@@ -1148,7 +1148,7 @@ class TestADryRunSweepDoesNotFeedTheWriteQueue:
             filer=RecordingFiler(), now=NOW + DAY,
         )
 
-        assert report.view.window.since == WINDOW.since
+        assert report_json(report)['windows'][DF]['since'] == WINDOW.since.isoformat()
         assert report.apply_run_id is not None
         applied = ledger.applied_actions(report.apply_run_id)
         assert {(row.planned.child_id, row.planned.action) for row in applied} == STAGED_HEALS

@@ -29,6 +29,7 @@ from fused_memory.maintenance.link_heal_ledger import (
     CandidateRecord,
     Disposition,
     RecordSnapshot,
+    SweptWindow,
 )
 from fused_memory.maintenance.link_heal_report import (
     NONE_CELL,
@@ -51,6 +52,24 @@ LEDGER = Path('/var/lib/fused-memory/link_heal.db')
 WINDOW = CreatedWindow(
     since=datetime(2026, 11, 1, 2, 15, tzinfo=UTC), until=datetime(2026, 11, 2, 2, 15, tzinfo=UTC),
 )
+WINDOWS = (
+    SweptWindow(DF, WINDOW, complete=True),
+    SweptWindow(
+        REIFY,
+        CreatedWindow(since=datetime(2026, 10, 11, 10, 52, tzinfo=UTC), until=WINDOW.until),
+        complete=False,
+    ),
+)
+WINDOWS_BLOCK = {
+    DF: {
+        'since': '2026-11-01T02:15:00+00:00', 'until': '2026-11-02T02:15:00+00:00',
+        'complete': True,
+    },
+    REIFY: {
+        'since': '2026-10-11T10:52:00+00:00', 'until': '2026-11-02T02:15:00+00:00',
+        'complete': False,
+    },
+}
 CALIBRATED = CalibrationStatus(
     model='opus', prompt_sha256='9' * 64, calibration_run_id=CALIBRATION_RUN, passed=True,
 )
@@ -138,7 +157,7 @@ def _view(
         plan=LedgerRun(run_id=PLAN_RUN, counts=PLAN_COUNTS),
         apply=apply,
         records=records,
-        window=WINDOW,
+        windows=WINDOWS,
         calibration=calibration,
         withheld=withheld,
         ledger_path=LEDGER,
@@ -217,7 +236,7 @@ class TestEscapes:
             plan=LedgerRun(run_id=PLAN_RUN, counts=RunCounts()),
             apply=None,
             records=(),
-            window=WINDOW,
+            windows=WINDOWS,
             calibration=UNCALIBRATED,
             withheld=WritesWithheld.DRY_RUN,
             ledger_path=LEDGER,
@@ -239,10 +258,11 @@ class TestUndo:
 
 
 class TestIdentity:
-    def test_the_window_is_iso_strings(self):
-        assert _document(_view())['window'] == {
-            'since': '2026-11-01T02:15:00+00:00', 'until': '2026-11-02T02:15:00+00:00',
-        }
+    def test_the_json_gives_each_projects_window_and_whether_it_completed(self):
+        assert _document(_view())['windows'] == WINDOWS_BLOCK
+
+    def test_the_headline_carries_the_windows_so_the_run_report_escalation_does(self):
+        assert run_headline(_view())['windows'] == WINDOWS_BLOCK
 
     def test_the_calibration_status_is_present(self):
         assert _document(_view())['calibration'] == {
@@ -273,6 +293,19 @@ class TestMarkdown:
         assert markdown.count('| decision | verdict | action | action state | count |') == 2
         assert '| detach | RELATED | detach | applied | 2 |' in markdown
         assert '| has_children | none | none | none | 1 |' in markdown
+
+    def test_one_window_line_per_project_with_only_the_incomplete_one_marked(self):
+        lines = [
+            line for line in _markdown(_view()).splitlines() if line.startswith('- window: ')
+        ]
+
+        df_line, reify_line = lines
+        assert df_line.startswith(f'- window: {DF} ')
+        assert '`2026-11-01T02:15:00+00:00` to `2026-11-02T02:15:00+00:00`' in df_line
+        assert 'incomplete' not in df_line
+        assert reify_line.startswith(f'- window: {REIFY} ')
+        assert '`2026-10-11T10:52:00+00:00` to `2026-11-02T02:15:00+00:00`' in reify_line
+        assert 'incomplete' in reify_line
 
     def test_the_writes_line_says_applied(self):
         assert '- Writes: applied' in _markdown(_view())
@@ -375,7 +408,7 @@ def _acting_view(
         plan=LedgerRun(run_id=PLAN_RUN, counts=PLAN_COUNTS),
         apply=LedgerRun(run_id=APPLY_RUN, counts=counts),
         records=RECORDS,
-        window=WINDOW,
+        windows=WINDOWS,
         calibration=CALIBRATED,
         withheld=None,
         ledger_path=LEDGER,
@@ -450,7 +483,7 @@ class TestActionsThisRunTook:
                 plan=LedgerRun(run_id=PLAN_RUN, counts=PLAN_COUNTS),
                 apply=None,
                 records=RECORDS,
-                window=WINDOW,
+                windows=WINDOWS,
                 calibration=UNCALIBRATED,
                 withheld=WritesWithheld.UNCALIBRATED,
                 ledger_path=LEDGER,
@@ -493,7 +526,7 @@ def _revisiting_view(revisited: tuple[ActionRow, ...] = REVISITED) -> SweepRunVi
         plan=LedgerRun(run_id=PLAN_RUN, counts=PLAN_COUNTS),
         apply=APPLIED,
         records=RECORDS,
-        window=WINDOW,
+        windows=WINDOWS,
         calibration=CALIBRATED,
         withheld=None,
         ledger_path=LEDGER,
