@@ -11,6 +11,7 @@ rather than passing against a hand-typed marker string.
 
 import asyncio
 import dataclasses
+import errno
 import json
 import logging
 import os
@@ -81,6 +82,7 @@ from orchestrator.verify_runner import (
     RunnerUnavailableKind,
     UnscopedTypecheckSpec,
     VerifyCancelledByDispatcher,
+    VerifyCommandTooLarge,
     host_disk_refusal_result,
     remote_verify_process_pattern,
     result_from_json,
@@ -329,7 +331,31 @@ class TestDispatchFailureKinds:
 
     @pytest.mark.asyncio
     async def test_ssh_spawn_failure_is_transport(self):
-        assert await self._kind_of(_FakeTransport(ssh_error=OSError('no ssh'))) == 'transport'
+        missing = OSError(errno.ENOENT, 'No such file or directory', 'ssh')
+
+        assert await self._kind_of(_FakeTransport(ssh_error=missing)) == 'transport'
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('subcommand', ['verify-merge', 'verify-task'])
+    async def test_a_command_too_large_to_spawn_says_nothing_about_the_host(self, subcommand: str):
+        """Every sink benches the host on RunnerUnavailable, so this dispatcher's own fault must not be one."""
+        transport = _FakeTransport(
+            ssh_stdout=result_to_json(_green()),
+            ssh_error=OSError(errno.E2BIG, 'Argument list too long', 'ssh'),
+        )
+        runner = _remote_runner(transport)
+
+        with pytest.raises(VerifyCommandTooLarge) as raised:
+            await _VERIFY_DISPATCHES[subcommand](runner)
+
+        assert not isinstance(raised.value, RunnerUnavailable)
+        [ssh_argv] = transport.ssh_calls()
+        assert 'laptop.local' in str(raised.value)
+        assert f'{len(ssh_argv[-1].encode())} bytes' in str(raised.value)
+        assert transport.deleted_refs() == ['refs/merge-verify/fixed-id']
+        assert runner.dispatch_in_flight is False
+        transport.ssh_error = None
+        assert (await _VERIFY_DISPATCHES[subcommand](runner)).passed
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize('stdout', ['', 'not json!!!'])

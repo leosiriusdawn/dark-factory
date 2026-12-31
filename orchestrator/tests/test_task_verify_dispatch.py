@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
+import errno
 import json
 import logging
 import shlex
@@ -1282,6 +1283,18 @@ class TestRemoteLeg:
 
         assert h.local.calls == []
         assert h.only_sidecar()['reason'] == 'dispatcher_error'
+        _assert_turn_left(h)
+
+    async def test_a_command_too_large_to_spawn_runs_locally_and_benches_no_host(self, tmp_path: Path) -> None:
+        too_large = OSError(errno.E2BIG, 'Argument list too long', 'ssh')
+        h = _harness(tmp_path, _ORCH_ONLY, transport=_Transport(verify=_raises(too_large)))
+
+        result = await h.call()
+
+        assert result is h.local.result
+        assert len(h.local.calls) == 1
+        assert (h.only_sidecar()['reason'], h.only_sidecar()['runner']) == ('dispatcher_error', 'local')
+        assert h.hooks.unavailable == []
         _assert_turn_left(h)
 
 
