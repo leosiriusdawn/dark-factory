@@ -1318,10 +1318,13 @@ class EventType(StrEnum):
     # (each a list of {task_id, host, kind, started_ts, deadline_ts}).
     fleet_drain = 'fleet_drain'
 
-    # Cross-project external-dep gate held — emitted when a pending task's
-    # external deps have been holding dispatch for ``threshold`` consecutive
-    # ticks.  Makes the hold DASHBOARD-VISIBLE (telemetry) without escalating
-    # (which would be premature for a legitimately-slow upstream).
+    # Cross-project external-dep gate held — telemetry, not an escalation
+    # (which would be premature for a legitimately-slow upstream).  Emitted
+    # once a pending task's external deps have held dispatch for ``threshold``
+    # consecutive ticks, when the cause differs from the last one emitted, and
+    # otherwise at a fixed time interval while the hold lasts
+    # (orchestrator/src/orchestrator/scheduler.py::Scheduler._note_external_hold).
+    # ``ticks`` counts consecutive held ticks under ``cause``.
     # cause values: 'resolver_degraded' (MCP resolver returned an unusable
     #   result) or 'deps_live' (deps returned a live non-done status).
     # data keys: {cause, ticks, detail}.
