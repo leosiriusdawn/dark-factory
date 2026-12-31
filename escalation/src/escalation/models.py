@@ -156,6 +156,14 @@ Declared-dependency marker (default-empty; task 4377):
   task 3346); after filing, `queue.declare_pin` is the only writer.
   Enforcement: `escalation/declared_pins.py::blocking_pin_declarations`
   consulted by `escalation/server.py::resolve_issue`.
+
+Unidentified acts (default-empty; task 15754):
+  unidentified_acts:
+              append-only list of UnidentifiedAct, one per successful
+              authority-bearing call on this record by a caller that sent no
+              identity header.  Unlike `resolved_via`, no later write replaces
+              an entry.
+  SOLE WRITER: `queue.record_unidentified_act`.
 """
 
 from __future__ import annotations
@@ -183,7 +191,7 @@ from shared import escalation_layout
 from escalation.categories import EscalationCategory
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping
+    from collections.abc import Callable, Mapping
 
     from shared.task_metadata import TriggerChainSkill
 
@@ -430,6 +438,21 @@ class EvidenceEntry(TypedDict):
     observation: str   # what was measured, e.g. "main red at abc123 (exit 134)"
     measured_at: str   # when/where measured, e.g. "HEAD=abc123 @ 2026-07-14T00:00:00+00:00"
     ref: str           # ref/context this was measured against, e.g. "rerun#2" or "HEAD=abc123"
+
+
+class UnidentifiedAct(TypedDict):
+    """One successful authority-bearing act by a caller that sent no identity header (task 15754).
+
+    ``tool`` and ``action`` are the call as
+    ``escalation/src/escalation/authority.py::AUTHORITY_BEARING`` names it.
+    ``level`` is the record's level when the call was made. ``at`` is the UTC
+    ISO time the queue stamped. ``Escalation.__post_init__`` checks the shape.
+    """
+
+    tool: str
+    action: str | None
+    level: int | None
+    at: str
 
 
 class Amendment(TypedDict):
@@ -1570,6 +1593,9 @@ class Escalation:
     resolved_via: CallerChannel | None = None
     # A human identity's own resolved_by argument, kept beside the identity (D11).
     resolver_detail: str | None = None
+    # Sole writer: EscalationQueue.record_unidentified_act, which only appends.
+    # Zero migration via the from_dict filter.
+    unidentified_acts: list[UnidentifiedAct] = field(default_factory=list)
 
     def __post_init__(self) -> None:
         # The closed fields are parsed here, so a record holding a value
@@ -1594,6 +1620,7 @@ class Escalation:
         with contextlib.suppress(ValueError):
             self.category = EscalationCategory(self.category)
         check_evidence(self.evidence, self.id)
+        check_unidentified_acts(self.unidentified_acts, self.id)
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -1689,6 +1716,43 @@ def parse_evidence(raw: object, *, record_id: str) -> list[EvidenceEntry]:
 def check_evidence(evidence: object, record_id: str) -> None:
     """Raise UnknownEscalationValue unless *evidence* is a list of EvidenceEntry dicts."""
     parse_evidence(evidence, record_id=record_id)
+
+
+def _is_timestamp_with_offset(raw: object) -> bool:
+    if not isinstance(raw, str):
+        return False
+    try:
+        return datetime.fromisoformat(raw).utcoffset() is not None
+    except ValueError:
+        return False
+
+
+#: Each UnidentifiedAct key, the test its value must pass, and that test in words.
+_UNIDENTIFIED_ACT_KEYS: tuple[tuple[str, Callable[[object], bool], str], ...] = (
+    ('tool', lambda raw: isinstance(raw, str), 'a str'),
+    ('action', lambda raw: raw is None or isinstance(raw, str), 'a str or null'),
+    (
+        'level',
+        lambda raw: raw is None or (isinstance(raw, int) and not isinstance(raw, bool)),
+        'an int or null',
+    ),
+    ('at', _is_timestamp_with_offset, 'an ISO timestamp with a UTC offset'),
+)
+
+
+def check_unidentified_acts(acts: object, record_id: str) -> None:
+    """Raise UnknownEscalationValue unless *acts* is a list of UnidentifiedAct dicts."""
+    if not isinstance(acts, list):
+        raise _shape_error('unidentified_acts', acts, 'a list of UnidentifiedAct dicts', record_id)
+    for index, act in enumerate(acts):
+        if not isinstance(act, dict):
+            raise _shape_error(
+                f'unidentified_acts[{index}]', act, 'a dict with tool, action, level and at', record_id,
+            )
+        for key, holds, expected in _UNIDENTIFIED_ACT_KEYS:
+            value = act.get(key, ABSENT)
+            if not holds(value):
+                raise _shape_error(f'unidentified_acts[{index}].{key}', value, expected, record_id)
 
 
 class DeclaresFailureIdentity(Protocol):

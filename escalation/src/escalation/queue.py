@@ -2546,6 +2546,30 @@ class EscalationQueue:
         )
         return esc
 
+    def record_unidentified_act(
+        self, escalation_id: str, *, tool: str, action: str | None, level: int | None,
+    ) -> MutationResult:
+        """Append one :class:`~escalation.models.UnidentifiedAct` to the record, stamped now.
+
+        The sole writer of ``Escalation.unidentified_acts``, which is
+        append-only: nothing rewrites or trims it. It works on an open or a
+        closed record, because a close archives the record before its act is
+        noted. It touches no other field, ``updated_at`` included, and fires no
+        callback. The answer is ``mutated`` when the act was written, else
+        ``not_found`` or ``unparseable``.
+        """
+        def append(esc: Escalation) -> bool:
+            esc.unidentified_acts.append({
+                'tool': tool, 'action': action, 'level': level,
+                'at': datetime.now(UTC).isoformat(),
+            })
+            return True
+
+        result = self._mutate_pending(escalation_id, append)
+        if result.outcome in ('not_pending', 'not_in_root'):
+            return self._mutate_terminal(escalation_id, append)
+        return result
+
     def attach_dedupe_child(
         self, parent_id: str, child_id: str, *, child_severity: str = 'info',
     ) -> Escalation | None:
