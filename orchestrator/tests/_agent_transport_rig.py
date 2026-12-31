@@ -20,6 +20,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+import pytest_asyncio
 from _agent_attempt_fakes import WORKER
 from _agent_frame_relay import Ends, FrameFault, FrameRelay
 from _agent_worker_peer import WorkerHost, input_objects, seal_review, worker_host
@@ -325,7 +326,7 @@ class TransportRig:
                 stream, WorkerStore(self.spool), repository=self.repository, identity=self.worker.identity).serve()
 
 
-@pytest.fixture
+@pytest_asyncio.fixture
 async def rig(worker_host: WorkerHost, monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[TransportRig]:
     root = worker_host.root
     repository = root / 'host-project.git'
