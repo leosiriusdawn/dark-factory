@@ -426,7 +426,6 @@ class TestSecondPass:
 
 
 _LEVERS = ('a1-partial-dispute', 'c1-dispute-marker', 'd1-stale-detail-check')
-_GREENHOUSE = write_triage_judge.JUDGE_EXEMPLARS[0].candidate
 
 
 class TestTheLeverArms:
@@ -463,7 +462,7 @@ class TestTheLeverArms:
         baseline = _wording().EXEMPLARS_THROUGH_F3P
         assert exemplars[:len(baseline)] == baseline
         (added,) = exemplars[len(baseline):]
-        assert (added.candidate, added.verdict) == (_GREENHOUSE, 'contests')
+        assert (added.candidate, added.verdict) == (baseline[0].candidate, 'contests')
         assert added not in baseline
 
     def test_the_first_pass_levers_add_different_exemplars(self) -> None:
