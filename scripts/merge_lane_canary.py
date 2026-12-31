@@ -892,7 +892,7 @@ class RedEpisodes:
 
 @dataclass(frozen=True)
 class MainProbe:
-    """One contagion-guard answer that weighed evidence about bare main: the SHA, the answer and its modules."""
+    """One contagion-guard answer that measured bare main: the SHA, the answer and its modules."""
 
     at: datetime
     sha: str
@@ -935,12 +935,19 @@ def _main_probe(moment: datetime, data: Mapping[str, Any]) -> MainProbe:
 
 
 def main_probes(main_probe_rows: Iterable[Event]) -> tuple[MainProbe, ...]:
-    """The ``main_probe`` rows whose guard weighed evidence about main; a failsafe row did not.
+    """The ``main_probe`` rows that measured main.
+
+    A failsafe row weighed no evidence about it. A ``baseline_attributed`` one
+    was answered from the merge gate's pass at main's tip without probing it,
+    and that pass cannot stand in for a probe (:class:`MainVerdict`).
 
     A verdict, reason or scope kind outside its vocabulary raises ValueError naming it.
     """
     probes = (_main_probe(at, _data(row)) for row in main_probe_rows if (at := _at(row)) is not None)
-    return tuple(probe for probe in probes if probe.verdict is not ProbeVerdict.FAILSAFE)
+    return tuple(
+        probe for probe in probes
+        if probe.verdict is not ProbeVerdict.FAILSAFE and probe.reason is not ProbeReason.BASELINE_ATTRIBUTED
+    )
 
 
 _NOTHING_PASSED_OVER = covered_checks_field(())

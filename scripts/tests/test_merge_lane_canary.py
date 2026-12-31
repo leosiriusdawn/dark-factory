@@ -14,7 +14,7 @@ from typing import Any
 import main_probe_row_fixtures as probe_rows
 import merge_lane_canary as canary
 import pytest
-from orchestrator.main_probe_record import ProbeDecision
+from orchestrator.main_probe_record import ProbeDecision, ProbePath, ProbeReason, ProbeVerdict
 from orchestrator.verify_breadth import Breadth
 from orchestrator.verify_plan import ScopeKind
 
@@ -716,6 +716,13 @@ def episodes_of(result: canary.RedEpisodes | None) -> tuple[canary.RedEpisode, .
 ])
 def test_a_window_with_no_answer_about_main_is_unmeasured(answers, since):
     assert probed(*answers, gate_passes='abcd', since=since) is None
+
+
+@pytest.mark.defect('explore:20261231T152634:1')
+def test_an_answer_taken_from_the_gate_pass_without_probing_main_leaves_the_window_unmeasured():
+    attributed = ProbeDecision(ProbePath.BASELINE_HIT, ProbeVerdict.TASK_OWN, ProbeReason.BASELINE_ATTRIBUTED)
+
+    assert probed(probe_row(50, 'a', attributed), gate_passes='abcd') is None
 
 
 @pytest.mark.parametrize('decision', [probe_rows.passed('orchestrator'), probe_rows.ID_DIFF_ATTRIBUTABLE])
