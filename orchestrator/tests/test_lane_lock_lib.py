@@ -206,8 +206,8 @@ class TestLaneLockAcquire:
         assert 'waiting 1s' in driven.contended_lines[0]
         assert str(lane.lock) in driven.contended_lines[0]
 
+    @pytest.mark.timing(reason='an expired flock -w deadline is the behaviour under test')
     def test_a3b_a_real_holder_outlasts_a_bounded_wait(self, lane: Lane) -> None:
-        """Spends about 1 s: an expired ``flock -w`` deadline is what it tests."""
         with _exclusive_holder(lane.lock):
             driven = _acquire(lane, '1')
         assert (driven.values['rc'], driven.values['fd']) == ('75', 'closed')
