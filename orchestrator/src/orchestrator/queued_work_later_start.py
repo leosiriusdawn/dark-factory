@@ -24,26 +24,23 @@ start cannot disagree on whether work landed.  The harness asks this through
 Ports are narrow protocols: this module never imports the harness, the
 workflow or the scheduler.
 
-INV-15 (a), restored: the edges a later start asks are restored from the
-stack-base ledger (``branch_stack.py::StackBaseLedger.edges_of`` of the
-branch's recorded base), and the first-enqueue time from
+The edges a later start asks are read from the stack-base ledger
+(``branch_stack.py::StackBaseLedger.edges_of`` of the branch's recorded base),
+and the first-enqueue time from
 ``metadata.retry_ledger.merge_first_enqueued_at``
-(``queued_work_launch.py::first_enqueued_at``), which an executed re-cut
-clears (``recut_ruling.py::first_enqueue_cleared``).  Rows 34 and 36 in
-``orchestrator/tests/test_restart_start_on_queued_work.py`` restart through a
-fresh scheduler.
+(``queued_work_launch.py::first_enqueued_at``), which survives a restart
+(row 36, ``orchestrator/tests/test_restart_start_on_queued_work.py``) and which
+an executed re-cut clears (``recut_ruling.py::first_enqueue_cleared``).
 
-INV-15 (c), dropped (plans/start-on-queued-work-prd.md 5.8): the row of
-unknowns in a row (:class:`UnknownStreaks`, held by the scheduler,
-``scheduler.py::Scheduler.observe_later_start``) is dropped at a restart.  The
-row then starts again from zero, so a task gets up to
-``early_start.requeue_streak_alert`` more uncounted unknowns before one
-counts.  The row also starts from zero whenever the scheduler clears the
-task's requeue history (``scheduler.py::Scheduler.clear_requeue_count``, e.g.
-a human resolution of an exhausted cap), and once the task store reports the
-task done or cancelled
+The row of unknowns in a row (:class:`UnknownStreaks`, held by the scheduler,
+``scheduler.py::Scheduler.observe_later_start``) starts from zero whenever the
+scheduler clears the task's requeue history
+(``scheduler.py::Scheduler.clear_requeue_count``, e.g. a human resolution of
+an exhausted cap), and once the task store reports the task done or cancelled
 (``scheduler.py::Scheduler._end_finished_tracked_state``), so a reopened task
-starts from zero.  Owner: task 12591 (T7).
+starts from zero.
+
+Its restart dispositions (INV-15) are in ``scheduler_restart_state.py``.
 """
 
 from __future__ import annotations

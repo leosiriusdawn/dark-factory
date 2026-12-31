@@ -586,14 +586,22 @@ inventory (REPORT.md §5) found the conflict-bounce registry, the retry
 counters, an operator's halt and the redispatch park's front priority lost
 the same way, none of them declared.
 
-**Owners of the state that exists today** (as of 2026-11-21): the merge
-lane's scheduling state is task 11062's (PRD ι2: the lane's register, and
-a guard that fails on undeclared state);
-`orchestrator/src/orchestrator/scheduler.py::Scheduler`'s state is task
-11063's (PRD ι3: the design gate that rules its register). A `/review`
-finding on state that predates this invariant in either component is
-answered by that task, not filed again. State a change ADDS is that
-change's own.
+**Owners of the state that exists today** (as of 2026-12-31): each
+component's register declares its state, and the register's guard fails on a
+name the code holds with no entry.
+
+- The merge lane: `orchestrator/src/orchestrator/merge_lane/restart_state.py`,
+  guarded by `orchestrator/tests/test_merge_lane_restart_state.py`.
+- The scheduler and its collaborators:
+  `orchestrator/src/orchestrator/scheduler_restart_state.py`, guarded by
+  `orchestrator/tests/test_scheduler_restart_state.py`.
+
+The dispatch-gating state the scheduler reads through
+`orchestrator/src/orchestrator/scheduler.py::SchedulerCallbacks` (the
+provider-health gate and the usage gate's reserve refusal) is the harness's,
+and task 15763 inventories it. A `/review` finding on state a register
+declares is answered by its entry, not filed again. State a change ADDS is
+that change's own, and its entry lands in the same commit.
 
 **House pattern**: (a) `orchestrator/src/orchestrator/guard_state.py::PersistentSet`
 for the write-on-every-mutation substrate. Its load fails open, which suits

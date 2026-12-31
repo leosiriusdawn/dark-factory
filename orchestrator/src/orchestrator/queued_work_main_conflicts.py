@@ -27,19 +27,14 @@ since one kept in memory only is lost at a restart, and :attr:`MainConflicts.led
 says how this start loaded the ledger: not yet, failed (retried at the next
 refresh), loaded with the branches whose record was unreadable, or no checkout.
 
-INV-15 (a), restored (plans/start-on-queued-work-prd.md 5.5): the verdicts are
-restored from the main-replay-conflict ledger
-(``main_replay_conflict.py::MainReplayConflictLedger``), loaded at the first
-refresh after a start, after the records of deleted branches are pruned.  A
-root that is not a git checkout (no ``.git``) holds no ledger and loads empty,
-without running git; that is logged once and read as
+The verdicts are loaded from the main-replay-conflict ledger
+(``main_replay_conflict.py::MainReplayConflictLedger``) at the first refresh
+after a start, after the records of deleted branches are pruned.  A root that
+is not a git checkout (no ``.git``) holds no ledger and loads empty, without
+running git; that is logged once and read as
 :attr:`LedgerLoadState.NO_CHECKOUT`.
 
-INV-15 (c), dropped: each verdict's last-checked time is dropped at a restart,
-so every suppressed task is re-checked at the first refresh after it (PRD 5.8,
-restart row "Confirmed replay conflicts on main").  Owner: task 11063, the
-scheduler's register of restart-surviving state, which lists each plan's
-declared drops (PRD section 11, seam row for tasks 11062/11063).
+Its restart dispositions (INV-15) are in ``scheduler_restart_state.py``.
 
 The scheduler owns the only instance.  This module never imports the
 scheduler, the harness or git_ops: the event sink and the lift callback are

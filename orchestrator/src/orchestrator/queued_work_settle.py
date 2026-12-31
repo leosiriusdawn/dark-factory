@@ -11,14 +11,11 @@ the harness only call into it.
 Ports are narrow protocols: this module never imports the harness, the
 workflow or the scheduler.
 
-INV-15: the settle keeps no state beyond one merge phase.  Its in-memory
-state (the moment it was built on its edges, its streak of unknown answers,
-the escalations it filed) is dropped on purpose at a restart: PRD 5.8 sends a
-waiting task back to pending with its branch and record, and its next start
-asks again from the ledger (PRD 5.8, restart row "'Waiting at merge entry'
-and its escalation: dropped").  Owner: task 11063, the scheduler's register
-of restart-surviving state, which lists each plan's declared drops (PRD
-section 11, seam row for tasks 11062/11063).
+The settle keeps no state beyond one merge phase.  A restart sends a waiting
+task back to pending with its branch and record, and its next start asks again
+from the ledger (PRD 5.8).
+
+Its restart dispositions (INV-15) are in ``scheduler_restart_state.py``.
 """
 
 from __future__ import annotations
