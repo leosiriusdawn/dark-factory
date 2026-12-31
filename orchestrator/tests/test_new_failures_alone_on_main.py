@@ -1,10 +1,11 @@
 """Before a merge-role probe blames a branch, it runs each new failure by itself on bare main (task 4585).
 
-A real git repo whose main holds, in modules ``pkg`` and ``lib``, a test that
-passes only after a neighbour has run. Main's baseline is seeded as a merge
-gate that passed there seeds it, and the real ``verify.main_probe_verdict``
-runs real pytest on main. ``TestWhatTheFixerIsTold`` asks through the merge
-lane's own classifier.
+A real git repo whose main holds, in each module, a test that passes only after
+a neighbour has run. ``pkg`` and ``lib`` are rooted at their own directories;
+``tools`` is rooted at the repo and also runs tests outside its own directory,
+as ``scripts`` does here. Main's baseline is seeded as a merge gate that passed
+there seeds it, and the real ``verify.main_probe_verdict`` runs real pytest on
+main. ``TestWhatTheFixerIsTold`` asks through the merge lane's own classifier.
 """
 
 from __future__ import annotations
@@ -23,6 +24,7 @@ from _orch_helpers import VERIFY_CLI_PER_TEST_TIMEOUT
 from orchestrator import verify
 from orchestrator.config import ModuleConfig, OrchestratorConfig
 from orchestrator.git_ops import GitOps, WorktreeKind
+from orchestrator.junit_ids import junit_spelling
 from orchestrator.main_health_fix_owner import (
     FixSpawnContext,
     MainBreak,
@@ -51,7 +53,9 @@ pytestmark = [
     pytest.mark.timeout(VERIFY_CLI_PER_TEST_TIMEOUT),
 ]
 
+ROOTED = 'tools'
 TEST_FILE = 'tests/test_order.py'
+OUTSIDE_FILE = 'tests/tools/test_order.py'
 NEIGHBOURLY = 'test_needs_a_neighbour'
 SOUND = 'test_sound'
 SKIPPED = 'test_skipped'
@@ -80,8 +84,17 @@ def test_skipped():
 '''
 
 MODULES = {
-    prefix: ModuleConfig(prefix=prefix, test_command='pytest', lint_command=None, type_check_command=None)
-    for prefix in ('lib', 'pkg')
+    prefix: ModuleConfig(prefix=prefix, test_command=test_command, lint_command=None, type_check_command=None)
+    for prefix, test_command in (
+        ('lib', 'pytest'), ('pkg', 'pytest'), (ROOTED, 'pytest tools/tests/ tests/tools/'),
+    )
+}
+
+#: Without the root ini, pytest would root a single-file run of ROOTED at that file's directory.
+MAIN_FILES = {
+    **{f'{module}/{TEST_FILE}': _TEST_ORDER for module in MODULES},
+    OUTSIDE_FILE: _TEST_ORDER,
+    **{ini: '[pytest]\n' for ini in ('lib/pytest.ini', 'pkg/pytest.ini', 'pytest.ini')},
 }
 
 
@@ -89,18 +102,18 @@ def node_id(module: str, name: str) -> str:
     return f'{module}/{TEST_FILE}::{name}'
 
 
-def junit_id(name: str) -> str:
-    return f'tests.test_order::{name}'
+def junit_id(name: str, file: str = TEST_FILE) -> str:
+    return junit_spelling(f'{file}::{name}')
 
 
-def red(*names: str, modules: Sequence[str] = ('pkg',)) -> VerifyResult:
-    """A merge verify in which *names*, and nothing else, failed in each of *modules*."""
-    ids = [junit_id(name) for name in names]
-    printed = ''.join(f'FAILED {TEST_FILE}::{name} - AssertionError\n' for _ in modules for name in names)
+def red(*names: str, modules: Sequence[str] = ('pkg',), file: str = TEST_FILE) -> VerifyResult:
+    """A merge verify in which *names* of *file*, and nothing else, failed in each of *modules*."""
+    ids = [junit_id(name, file) for name in names]
+    printed = ''.join(f'FAILED {file}::{name} - AssertionError\n' for _ in modules for name in names)
     return VerifyResult(
         passed=False, test_output=f'{printed}{len(names) * len(modules)} failed in 1.00s\n',
         lint_output='', type_output='', summary='Failures: tests failed',
-        cause_hint=f'FAILED {TEST_FILE}::{names[0]}', category='test_failure',
+        cause_hint=f'FAILED {file}::{names[0]}', category='test_failure',
         failing_test_ids=ids, failing_test_ids_by_module={module: ids for module in modules},
         failing_leg_categories=['test_failure'],
         units=tuple(module_leg_unit(module, 'test', 1) for module in modules),
@@ -134,12 +147,7 @@ class Rig:
 
     @classmethod
     def build(cls, root: Path, *, preprovision_command: str = '') -> Rig:
-        files = {
-            path: text
-            for module in MODULES
-            for path, text in ((f'{module}/pytest.ini', '[pytest]\n'), (f'{module}/{TEST_FILE}', _TEST_ORDER))
-        }
-        repo = ScanRepo(build_repo(root, RepoSeed(files=tuple(files.items()), message='Initial commit')))
+        repo = ScanRepo(build_repo(root, RepoSeed(files=tuple(MAIN_FILES.items()), message='Initial commit')))
         main_sha = repo.git('rev-parse', 'HEAD')
         config = apply_spec_to_host_config(
             make_config(repo.path), verify_env={}, global_verify_command=None,
@@ -215,6 +223,14 @@ class TestNewFailuresAreRunAloneOnMain:
 
         assert (verdict.answer, verdict.main_sha) == (MainProbeAnswer.PREEXISTING, rig.main_sha)
         assert verdict.failed_twice_on_main == {node_id('lib', NEIGHBOURLY), node_id('pkg', NEIGHBOURLY)}
+
+    @pytest.mark.defect('review:4585:1d48d4dc4a2a')
+    def test_a_test_outside_its_modules_own_directory_is_run_where_main_holds_it(self, rig: Rig) -> None:
+        verdict, decision = rig.probe(red(NEIGHBOURLY, modules=(ROOTED,), file=OUTSIDE_FILE))
+
+        assert (verdict.answer, verdict.main_sha) == (MainProbeAnswer.PREEXISTING, rig.main_sha)
+        assert verdict.failed_twice_on_main == {f'{OUTSIDE_FILE}::{NEIGHBOURLY}'}
+        assert decision.reason is ProbeReason.ID_DIFF_FAILS_ALONE
 
     @pytest.mark.parametrize(
         'failing',
