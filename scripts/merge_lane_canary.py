@@ -9,6 +9,7 @@ STRICTLY PURE: no database, no git, no journal, no clock. Event inputs are
 dicts in `merge_lane_throughput.load_events`' shape,
 ``{'timestamp': <iso +00:00>, 'task_id': ..., 'data': {...}}``; everything
 read from git or the journal arrives as one of the small frozen records below.
+From orchestrator it takes only the vocabulary its event rows are written in.
 
 An unmeasured predicate never holds: a canary must not pass on missing signal,
 the same rule as `scripts/merge_deep_canary_predicate.py`'s "a leg with no
@@ -25,8 +26,12 @@ from enum import StrEnum
 from itertools import pairwise
 from typing import Any
 
+import _checkout as _checkout
 import merge_lane_throughput as mlt
 from merge_deep_canary_predicate import pct
+from orchestrator.known_red_wire import covered_checks_field
+from orchestrator.main_probe_record import ProbeReason, ProbeVerdict
+from orchestrator.verify_breadth import Breadth
 
 Event = Mapping[str, Any]
 
@@ -871,6 +876,67 @@ class RedEpisode:
 class RedEpisodes:
     episodes: tuple[RedEpisode, ...]
     unconfirmed: int
+
+
+@dataclass(frozen=True)
+class MainProbe:
+    """One contagion-guard answer that weighed evidence about bare main: the SHA, the answer and its modules."""
+
+    at: datetime
+    sha: str
+    verdict: ProbeVerdict
+    reason: ProbeReason | None
+    failing_modules: tuple[str, ...]
+    probed_modules: tuple[str, ...]
+
+    @property
+    def inherited(self) -> bool:
+        """Main fails at this SHA the way the asking verify did."""
+        return self.verdict is ProbeVerdict.INHERITED
+
+    @property
+    def passed(self) -> bool:
+        """The probe ran ``probed_modules`` at this SHA and they passed: the one task-own answer that shows a green."""
+        return self.reason is ProbeReason.PROBE_PASSED
+
+    @property
+    def failed_another_way(self) -> bool:
+        """Main failed at this SHA, but unlike the asking verify, and nothing re-ran it to confirm."""
+        return self.reason is ProbeReason.SIGNATURE_MISMATCH
+
+
+def _main_probe(moment: datetime, data: Mapping[str, Any]) -> MainProbe:
+    reason, scope = data['reason'], data['probe_scope']
+    return MainProbe(
+        at=moment, sha=data['main_sha'], verdict=ProbeVerdict(data['verdict']),
+        reason=None if reason is None else ProbeReason(reason),
+        failing_modules=tuple(data['failing_modules']),
+        probed_modules=() if scope is None else tuple(scope['modules']),
+    )
+
+
+def main_probes(main_probe_rows: Iterable[Event]) -> tuple[MainProbe, ...]:
+    """The ``main_probe`` rows whose guard weighed evidence about main; a failsafe row did not.
+
+    A verdict or reason outside the guard's vocabulary raises ValueError naming it.
+    """
+    probes = (_main_probe(at, _data(row)) for row in main_probe_rows if (at := _at(row)) is not None)
+    return tuple(probe for probe in probes if probe.verdict is not ProbeVerdict.FAILSAFE)
+
+
+_NOTHING_PASSED_OVER = covered_checks_field(())
+
+
+def whole_tree_gate_passes(verify: Iterable[Event]) -> tuple[str, ...]:
+    """The merge SHAs a merge gate passed on the whole tree without passing over a known red.
+
+    A row that does not state its breadth does not say what it ran, so it is not counted.
+    """
+    return tuple(
+        data['merge_sha'] for data in map(_data, verify)
+        if data.get('passed') is True and data.get('breadth') == Breadth.WHOLE_TREE
+        and data.get('over_known_red') == _NOTHING_PASSED_OVER
+    )
 
 
 FailureRun = tuple[MainVerdict | None, tuple[MainVerdict, ...], MainVerdict | None]
