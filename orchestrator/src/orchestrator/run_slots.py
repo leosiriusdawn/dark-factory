@@ -34,7 +34,7 @@ _POOL_NAMES = {
 
 
 def run_slots_event_data(general: int) -> dict[str, object]:
-    """The ``run_slots_opened`` event's data (event_store.py::EventType)."""
+    """The ``run_slots_opened`` event's data (shared/src/shared/run_events.py::EventType)."""
     return {'slots': general}
 
 

@@ -25,7 +25,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, time, timedelta
 from enum import StrEnum
 from pathlib import Path
-from typing import Final, TypeVar
+from typing import Final, Protocol, TypeVar
 
 
 class AccountEvent(StrEnum):
@@ -522,13 +522,21 @@ def read_scheduler_events(conn: sqlite3.Connection, lower: datetime) -> Schedule
     )
 
 
-def in_effect(rows: Sequence[Row], week: Week, at: Callable[[Row], datetime]) -> list[Row]:
+class CreatedRow(Protocol):
+    @property
+    def created_at(self) -> datetime: ...
+
+
+Created = TypeVar('Created', bound=CreatedRow)
+
+
+def in_effect(rows: Sequence[Created], week: Week) -> list[Created]:
     """The rows in effect at any point in *week*, of *rows* oldest first.
 
     That is the row standing when the week began, and every row made during it.
     """
-    standing = [row for row in rows if at(row) < week.start][-1:]
-    return standing + [row for row in rows if week.holds(at(row))]
+    standing = [row for row in rows if row.created_at < week.start][-1:]
+    return standing + [row for row in rows if week.holds(row.created_at)]
 
 
 @dataclass(frozen=True)
@@ -552,7 +560,7 @@ class StoreReading:
 
     def active_in(self, week: Week) -> bool:
         """Whether the store's process reported an active reserve at any point in *week*."""
-        return any(row.active for row in in_effect(self.configs, week, at=lambda row: row.created_at))
+        return any(row.active for row in in_effect(self.configs, week))
 
     def slots_in(self, week: Week) -> int | None:
         """The largest slot count in effect in *week*, or None when the store names none.
@@ -562,7 +570,7 @@ class StoreReading:
         """
         if self.scheduler is None:
             return None
-        recorded = [row.slots for row in in_effect(self.scheduler.run_slots, week, at=lambda row: row.created_at)]
+        recorded = [row.slots for row in in_effect(self.scheduler.run_slots, week)]
         named = [row.slots for row in self.scheduler.slot_waits if row.slots and week.holds(row.at)]
         return max(recorded or named, default=None)
 
