@@ -124,7 +124,7 @@ async def _sweep_plan(
         plan_path_for=lambda _run_id: tmp_path / 'sweep-plan.json',
         source=RunSource.SWEEP,
         enabled_actions=SWEEP_ACTIONS,
-        created_in=WINDOW,
+        created_in=dict.fromkeys(PROJECTS, WINDOW),
         filer=filer,
     )
 

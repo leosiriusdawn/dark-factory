@@ -19,10 +19,15 @@ from typing import Any
 
 from fused_memory.maintenance.link_heal import RunCounts
 from fused_memory.maintenance.link_heal_executor import undo_command
-from fused_memory.maintenance.link_heal_ledger import ActionRow, ActionState, CandidateRecord
-from fused_memory.maintenance.link_heal_store import CreatedWindow, parse_record_time
+from fused_memory.maintenance.link_heal_ledger import (
+    ActionRow,
+    ActionState,
+    CandidateRecord,
+    SweptWindow,
+)
+from fused_memory.maintenance.link_heal_store import parse_record_time
 
-SWEEP_REPORT_FORMAT = 'link-heal-sweep-report/1'
+SWEEP_REPORT_FORMAT = 'link-heal-sweep-report/2'
 
 #: A cell of a record with no verdict, no applied action, or no staged heal.
 NONE_CELL = 'none'
@@ -84,17 +89,18 @@ class CalibrationStatus:
 @dataclass(frozen=True)
 class SweepRunView:
     """Everything one sweep run's report says: its plan run and records, its apply
-    run or why it made none, its window and calibration, and the ledger.
+    run or why it made none, its window in each project and its calibration, and the
+    ledger.
 
     *carried* are the records of the heals an earlier plan run staged that this
     run's plan or apply run acted on (applied, failed, skipped, withheld or
     superseded), so the counts cover every heal the run acted on, not only those
-    of the links its own window examined.
+    of the links its own windows examined.
 
     *apply_actions* are the heal rows the apply run itself executed, in any state.
 
     *revisited* are the earlier sweep heals that ended withheld, stale or failed
-    whose link this run set out to re-read whatever its window admitted (task
+    whose link this run set out to re-read whatever its windows admitted (task
     9602), taken before the run: they include links whose read then failed, that
     no longer read as a link, or that the adjudication cap left unexamined.
     """
@@ -102,7 +108,7 @@ class SweepRunView:
     plan: LedgerRun
     apply: LedgerRun | None
     records: tuple[CandidateRecord, ...]
-    window: CreatedWindow
+    windows: tuple[SweptWindow, ...]
     calibration: CalibrationStatus
     withheld: WritesWithheld | None
     ledger_path: Path
@@ -112,6 +118,7 @@ class SweepRunView:
 
     def __post_init__(self) -> None:
         object.__setattr__(self, 'records', tuple(self.records))
+        object.__setattr__(self, 'windows', tuple(self.windows))
         object.__setattr__(self, 'carried', tuple(self.carried))
         object.__setattr__(self, 'apply_actions', tuple(self.apply_actions))
         object.__setattr__(self, 'revisited', tuple(self.revisited))
@@ -188,13 +195,18 @@ def _cells(record: CandidateRecord) -> tuple[str, str, str, str, str]:
 
 
 def run_headline(view: SweepRunView) -> dict[str, Any]:
-    """The facts a run's report leads with: its runs, its window and its writes."""
+    """The facts a run's report leads with: its runs, its windows and its writes."""
     return {
         'plan_run_id': view.plan.run_id,
         'apply_run_id': None if view.apply is None else view.apply.run_id,
         'undo_run_id': view.undo_run_id,
-        'window': {
-            'since': view.window.since.isoformat(), 'until': view.window.until.isoformat(),
+        'windows': {
+            swept.project_id: {
+                'since': swept.window.since.isoformat(),
+                'until': swept.window.until.isoformat(),
+                'complete': swept.complete,
+            }
+            for swept in view.windows
         },
         'writes': {
             'mode': _writes_mode(view),
@@ -308,7 +320,7 @@ def _markdown(view: SweepRunView, document: Mapping[str, Any]) -> str:
     lines = [
         f'# Link-heal sweep {view.plan.run_id[:8]}',
         '',
-        f'- window: `{document["window"]["since"]}` to `{document["window"]["until"]}`',
+        *_window_lines(document['windows']),
         f'- plan run: `{view.plan.run_id}`: examined {plan_counts.examined}, '
         f'staged {plan_counts.planned}, not enabled {plan_counts.not_enabled}, '
         f'superseded {plan_counts.superseded}, '
@@ -336,6 +348,14 @@ def _markdown(view: SweepRunView, document: Mapping[str, Any]) -> str:
         *_project_tables(document['counts']['cross_tab']),
     ]
     return '\n'.join(lines)
+
+
+def _window_lines(windows: Mapping[str, Mapping[str, Any]]) -> list[str]:
+    return [
+        f'- window: {project} `{window["since"]}` to `{window["until"]}`'
+        + ('' if window['complete'] else ', incomplete')
+        for project, window in windows.items()
+    ]
 
 
 def _revisited_lines(revisited: Mapping[str, Any]) -> list[str]:

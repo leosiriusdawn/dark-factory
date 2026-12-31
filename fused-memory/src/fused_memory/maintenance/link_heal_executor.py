@@ -927,7 +927,7 @@ async def run_adjudicator_plan(
     plan_path_for: Callable[[str], Path],
     source: RunSource = RunSource.ADJUDICATOR,
     enabled_actions: frozenset[HealAction] | None = None,
-    created_in: CreatedWindow | None = None,
+    created_in: Mapping[str, CreatedWindow] | None = None,
     filer: EscapeFiler | None = None,
     presence_projects: Sequence[str] = (),
     max_adjudications: int | None = None,
@@ -936,9 +936,9 @@ async def run_adjudicator_plan(
 ) -> RunReport:
     """A non-writing run of *source* planning heals from the link adjudicator's verdicts.
 
-    Only the links whose child *created_in* admits are read, when it is given,
-    plus the children *revisit* names per project, which are read whatever
-    *created_in* admits (see :func:`read_links`).
+    When *created_in* is given, only the links whose child its window for their
+    project admits are read, plus the children *revisit* names per project, which
+    are read whatever the window admits (see :func:`read_links`).
     A parent is looked for in *presence_projects* as well as *projects*.
     The adjudicator is asked only about the links the verdict rows decide and
     that this adjudicator (model and prompt version) has not judged at their
