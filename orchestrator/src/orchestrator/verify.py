@@ -161,7 +161,12 @@ from orchestrator.narrow_gate_class import (
     classify_docs_change,
 )
 from orchestrator.narrow_gate_plan import NarrowGateDecision
-from orchestrator.new_failures_on_main import Suspect, all_fail_alone, suspects_of
+from orchestrator.new_failures_on_main import (
+    Suspect,
+    all_fail_alone,
+    printed_new_failures,
+    suspects_on_main,
+)
 from orchestrator.open_file_limit import current_open_file_limit
 from orchestrator.pytest_markers import marker_provably_unregistered
 from orchestrator.pytest_temp_root import PYTEST_TEMP_ROOT_ENV, private_pytest_temp_root
@@ -194,6 +199,7 @@ from orchestrator.verify_cache.attested_counts import (
     attestation_path,
     read_attestation,
 )
+from orchestrator.verify_cache.audit_nodes import PytestNode
 from orchestrator.verify_cache.modes import CacheMode, VerifyRole
 from orchestrator.verify_cache.per_test import PerTestDecisions
 from orchestrator.verify_cache.policy import LegResult
@@ -13059,15 +13065,15 @@ async def _id_diff_decision(
 
 def _suspect_new_failures(
     failing_result: VerifyResult, new_ids: frozenset[str], registered: Collection[str],
-) -> tuple[Suspect, ...]:
-    """*new_ids* as main can run them; empty unless failing tests of *registered* modules are all that is wrong."""
+) -> tuple[PytestNode, ...]:
+    """*new_ids* as their modules printed them; empty unless failing tests of *registered* modules are all that is wrong."""
     red_modules = red_module_prefixes_of(failing_result)
     if red_modules is None or not red_modules <= set(registered) or _unmeasured_session_reason(failing_result):
         return ()
     coverage = main_probe_units.id_coverage(failing_result.units or (), failing_result.failing_test_ids, red_modules)
     if coverage is not main_probe_units.IdCoverage.EXPLAINED:
         return ()
-    return suspects_of(
+    return printed_new_failures(
         new_ids, failing_result.failing_test_ids_by_module or {}, failing_ids_not_passed_over(failing_result),
     )
 
@@ -13090,27 +13096,28 @@ async def _unless_main_fails_alone(
     standing, and nothing is cached.
     """
     registered = {mc.prefix: mc for mc in verify_plan.effective_merge_module_configs(config, module_configs)}
-    suspects = _suspect_new_failures(failing_result, new_ids, registered)
-    if not suspects:
+    printed = _suspect_new_failures(failing_result, new_ids, registered)
+    if not printed:
         return blamed
 
-    async def all_fail_in(tree: Path) -> bool:
+    async def failing_alone_in(tree: Path) -> tuple[Suspect, ...]:
         async def fails_alone(suspect: Suspect) -> bool:
             only = NodeIdGroup(registered[suspect.module], {suspect.node_id: suspect.node_id})
             [run] = await run_node_id_groups(tree, config, [only])
             return run.results[suspect.node_id].status == 'fail'
 
-        return await all_fail_alone(suspects, fails_alone)
+        suspects = suspects_on_main(tree, printed)
+        return suspects if await all_fail_alone(suspects, fails_alone) else ()
 
     started = time.monotonic()
     answer = await _on_main_probe_worktree(
-        config, git_ops, main_sha, all_fail_in,
+        config, git_ops, main_sha, failing_alone_in,
         role=role, log_label='verify_failure_is_preexisting_on_main new failures alone',
     )
     asked = replace(blamed, flake_gate_secs=time.monotonic() - started)
     if answer is None or not answer.provisioned or not answer.outcome:
         return asked
-    node_ids = frozenset(suspect.node_id for suspect in suspects)
+    node_ids = frozenset(suspect.node_id for suspect in answer.outcome)
     logger.warning(
         'verify_failure_is_preexisting_on_main: %s each failed twice alone on main %.8s, whose recorded run '
         'did not fail them; not blaming the branch', sorted(node_ids), main_sha,

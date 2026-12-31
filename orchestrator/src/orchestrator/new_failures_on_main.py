@@ -10,10 +10,12 @@ from __future__ import annotations
 
 from collections.abc import Awaitable, Callable, Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Final
 
 from orchestrator.junit_ids import junit_spelling
 from orchestrator.main_probe_answer import MainProbeVerdict
+from orchestrator.verify_cache.audit_nodes import PytestNode, qualified_test_id
 
 __all__ = [
     'MAX_SUSPECTS',
@@ -21,8 +23,9 @@ __all__ = [
     'FailsAlone',
     'Suspect',
     'all_fail_alone',
+    'printed_new_failures',
     'reproduction_note',
-    'suspects_of',
+    'suspects_on_main',
 ]
 
 #: Each suspect is a pytest process of its own, so a red with more new failures than this is blamed unchecked.
@@ -42,31 +45,42 @@ class Suspect:
 FailsAlone = Callable[[Suspect], Awaitable[bool]]
 
 
-def _by_junit_id(module: str, node_ids: Iterable[str]) -> dict[str, str]:
-    """Each of *node_ids*, read as *module*'s and made repo-relative, under both ids a junit report may give it."""
-    by_junit_id: dict[str, str] = {}
+def _by_junit_id(module: str, node_ids: Iterable[str]) -> dict[str, PytestNode]:
+    """Each of *node_ids*, read as printed by *module*, under both ids a junit report may give it."""
+    by_junit_id: dict[str, PytestNode] = {}
     for node_id in node_ids:
         relative = node_id.removeprefix(f'{module}/')
-        qualified = f'{module}/{relative}'
-        by_junit_id[junit_spelling(relative)] = qualified
-        by_junit_id[junit_spelling(qualified)] = qualified
+        printed = PytestNode(module, node_id)
+        by_junit_id[junit_spelling(relative)] = printed
+        by_junit_id[junit_spelling(f'{module}/{relative}')] = printed
     return by_junit_id
 
 
-def suspects_of(
+def printed_new_failures(
     new_ids: Collection[str], ids_by_module: Mapping[str, Collection[str]], node_ids: Sequence[str],
-) -> tuple[Suspect, ...]:
+) -> tuple[PytestNode, ...]:
     """The junit ids *new_ids*, as the modules in *ids_by_module* reported them, matched to the printed *node_ids*.
 
     Empty when any of them has no printed node id, or when there are more than MAX_SUSPECTS.
     """
-    suspects: list[Suspect] = []
+    printed: list[PytestNode] = []
     for module, reported in sorted(ids_by_module.items()):
-        node_id_of = _by_junit_id(module, node_ids)
+        printed_as = _by_junit_id(module, node_ids)
         for junit_id in sorted(set(reported).intersection(new_ids)):
-            if junit_id not in node_id_of or len(suspects) == MAX_SUSPECTS:
+            if junit_id not in printed_as or len(printed) == MAX_SUSPECTS:
                 return ()
-            suspects.append(Suspect(module, node_id_of[junit_id]))
+            printed.append(printed_as[junit_id])
+    return tuple(printed)
+
+
+def suspects_on_main(tree: Path, printed: Iterable[PytestNode]) -> tuple[Suspect, ...]:
+    """Each of *printed* where *tree*, main's, holds its file; empty when *tree* does not hold one of them."""
+    suspects: list[Suspect] = []
+    for test in printed:
+        node_id = qualified_test_id(tree, test.module, test.test)
+        if node_id is None:
+            return ()
+        suspects.append(Suspect(test.module, node_id))
     return tuple(suspects)
 
 
