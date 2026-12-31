@@ -499,8 +499,8 @@ class FakeVerifier:
     async def check_post_merge_pyright(
         self, advanced_sha: str, git_ops: Any, config: Any, module_configs: list[Any],
         **options: Any,
-    ) -> PostMergePyrightResult:
-        return PostMergePyrightResult()
+    ) -> GateMeasurement[PostMergePyrightResult]:
+        return Measured(PostMergePyrightResult())
 
     async def check_post_merge_equivalence(
         self, task_worktree: Path, advanced_sha: str, git_ops: Any, main_sha: str,

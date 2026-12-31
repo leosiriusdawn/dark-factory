@@ -128,7 +128,7 @@ async def _run_unscoped_typechecks(
             *both* ``timed_out_subprojects`` and ``failing_subprojects``, making
             the result ``broken`` (fail-closed, for the pre-advance gate).
             When ``False``, a timed-out module is appended only to
-            ``timed_out_subprojects`` (fail-open, for the post-advance check).
+            ``timed_out_subprojects`` (for the post-advance check).
         task_id: Optional task identifier for log messages.
         executed: The scoped verify this gate follows (pre-advance only). At
             breadth ``'full'`` a module it already type-checked green is not
@@ -787,7 +787,7 @@ class PostMergePyrightResult:
             type-check command timed out.  A subproject can appear in both
             this list and ``failing_subprojects`` when ``block_on_timeout=True``
             (pre-advance gate), or only here when ``block_on_timeout=False``
-            (post-advance fail-open path).  Empty list means no timeouts.
+            (post-advance check).  Empty list means no timeouts.
         detail: Bounded human-readable detail from the first failing
             subproject's output, for inclusion in the escalation reason.
         checked_tree: The tree of the worktree the check ran in, or None
@@ -998,18 +998,19 @@ async def _run_pyright_gate(ctx: _PostAdvanceContext) -> GateVerdict:
             ctx.req.task_id, ctx.log_label, ctx.advanced_sha[:12], ctx.post_landing_typecheck,
         )
         return GateVerdict.ok()
-    pyright_result = await _check_post_merge_pyright(
+    pyright_result = ctx.settler.settle(await _check_post_merge_pyright(
         ctx.advanced_sha, ctx.git_ops, ctx.req.config, ctx.req.module_configs,
         task_id=ctx.req.task_id,
-    )
-    if not pyright_result.broken:
+    ))
+    if isinstance(pyright_result, OnUnmeasured) or not pyright_result.broken:
         return GateVerdict.ok()
 
     logger.warning(
-        'Task %s%s: post-merge unscoped type-check failed for %s on %s',
+        'Task %s%s: post-merge unscoped type-check failed for %s on %s (timed out: %s)',
         ctx.req.task_id, ctx.log_label,
         ', '.join(pyright_result.failing_subprojects),
         ctx.advanced_sha[:12],
+        ', '.join(pyright_result.timed_out_subprojects) or 'none',
     )
     return GateVerdict.block(
         reason=(
@@ -4127,7 +4128,7 @@ async def _check_post_merge_pyright(
     module_configs: list[ModuleConfig],
     *,
     task_id: str | None = None,
-) -> PostMergePyrightResult:
+) -> GateMeasurement[PostMergePyrightResult]:
     """Run an unscoped, package-wide type-check against the post-merge main SHA.
 
     Second post-merge "equivalence" signal: after ``advance_main`` succeeds,
@@ -4136,25 +4137,17 @@ async def _check_post_merge_pyright(
     detached worktree at ``advanced_sha``.
 
     Delegates the per-module classification loop to
-    :func:`_run_unscoped_typechecks` with ``block_on_timeout=False`` —
-    the merge has already landed; we never block a landed merge on a flaky
-    hang or transient infra error (fail-open on timeout).
+    :func:`_run_unscoped_typechecks` with ``block_on_timeout=False``.
 
-    Returns a :class:`PostMergePyrightResult` whose ``broken`` property is
-    ``True`` when at least one subproject's type-check reports a genuine
-    failure (``not passed AND not timed_out``).
+    The result is ``broken`` when at least one subproject's type-check
+    genuinely failed (``not passed AND not timed_out``), whatever else timed
+    out.  No module with a type-check command is a clean result.  With nothing
+    broken, a timeout leaves the gate unmeasured, and so does any exception
+    from creating the worktree or from the verify: the merge has already
+    landed via ``update-ref``, and we NEVER block a landed merge on a flaky
+    hang or transient infra error.
 
-    Early returns:
-    - Empty or no-type-check-command module_configs → clean (no-op).
-
-    Fail-open:
-    - Timeouts (``verify.timed_out``) → skip, log WARNING, treat as clean.
-    - Any exception creating the worktree or during verify → log WARNING,
-      treat as clean.
-
-    The merge has already landed via ``update-ref`` before this runs; we NEVER
-    block a landed merge on a flaky hang or transient infra error.  A covered
-    landing never reaches it; see
+    A covered landing never reaches this check; see
     ``orchestrator/src/orchestrator/merge_lane/typecheck_coverage.py::post_landing_typecheck``.
 
     .. note::
@@ -4168,7 +4161,7 @@ async def _check_post_merge_pyright(
     # Quick-exit: if no module defines a type_check_command there is nothing to check.
     active = [mc for mc in module_configs if mc.type_check_command is not None]
     if not active:
-        return PostMergePyrightResult()
+        return Measured(PostMergePyrightResult())
 
     merge_wt: Path | None = None
     try:
@@ -4181,23 +4174,18 @@ async def _check_post_merge_pyright(
             merge_wt, config, module_configs,
             block_on_timeout=False, task_id=task_id,
         )
-        # Log timeouts explicitly (fail-open path: not in failing_subprojects).
-        for prefix in result.timed_out_subprojects:
-            logger.warning(
-                'post-merge-pyright: type-check for %r timed out on %s; '
-                'failing open. task_id=%s',
-                prefix, advanced_sha[:12], task_id or '<unknown>',
-            )
-        return result
-
     except Exception as exc:
-        logger.warning(
-            'post-merge-pyright: infra error checking %s — failing open. '
-            'task_id=%s error=%s',
-            advanced_sha[:12], task_id or '<unknown>', exc,
+        return Unmeasurable(
+            ProbeId.pyright_infra, f'type-checking {advanced_sha} raised', None, repr(exc),
         )
-        return PostMergePyrightResult()
-
     finally:
         if merge_wt is not None:
             await git_ops.cleanup_merge_worktree(merge_wt)
+
+    if result.timed_out and not result.broken:
+        return Unmeasurable(
+            ProbeId.pyright_timeout,
+            f'type-check timed out for {", ".join(result.timed_out_subprojects)} on {advanced_sha}',
+            None, '',
+        )
+    return Measured(result)

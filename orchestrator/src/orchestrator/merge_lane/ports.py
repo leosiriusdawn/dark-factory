@@ -96,7 +96,7 @@ class VerifyPort(Protocol):
         module_configs: list[ModuleConfig],
         *,
         task_id: str | None = None,
-    ) -> PostMergePyrightResult: ...
+    ) -> GateMeasurement[PostMergePyrightResult]: ...
 
     async def check_post_merge_equivalence(
         self,
@@ -322,7 +322,7 @@ class ProductionVerifier:
 
     scoped: Resolver[Callable[..., Awaitable[VerifyResult]]]
     unscoped: Resolver[Callable[..., Awaitable[PostMergePyrightResult]]]
-    post_merge_pyright: Resolver[Callable[..., Awaitable[PostMergePyrightResult]]]
+    post_merge_pyright: Resolver[Callable[..., Awaitable[GateMeasurement[PostMergePyrightResult]]]]
     post_merge_equivalence: Resolver[Callable[..., Awaitable[GateMeasurement[list[str]]]]]
     disk_guard: Resolver[Callable[..., Awaitable[str | None]]]
     cold_shadow_verify: Resolver[Callable[..., Awaitable[dict[str, str]]]]
@@ -339,7 +339,9 @@ class ProductionVerifier:
     async def run_unscoped_typechecks(self, *args: Any, **options: Any) -> PostMergePyrightResult:
         return await self.unscoped()(*args, **options)
 
-    async def check_post_merge_pyright(self, *args: Any, **options: Any) -> PostMergePyrightResult:
+    async def check_post_merge_pyright(
+        self, *args: Any, **options: Any,
+    ) -> GateMeasurement[PostMergePyrightResult]:
         return await self.post_merge_pyright()(*args, **options)
 
     async def check_post_merge_equivalence(
