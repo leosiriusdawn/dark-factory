@@ -109,6 +109,8 @@ class ProbeReason(StrEnum):
     ID_DIFF_ATTRIBUTABLE = 'id_diff_attributable'
     ID_DIFF_PREEXISTING = 'id_diff_preexisting'
     ID_DIFF_NO_FAILING_IDS = 'id_diff_no_failing_ids'
+    #: Main's baseline run failed no new failing id, but each failed twice by itself on main (new_failures_on_main.py).
+    ID_DIFF_FAILS_ALONE = 'id_diff_fails_alone'
     UNITS_REPRODUCED = 'units_reproduced'
     UNITS_NOT_REPRODUCED = 'units_not_reproduced'
     #: Main's gate pass proved every failing id green, so main was not probed (baseline_attribution.py).
@@ -233,8 +235,9 @@ class ProbeDecision:
     cold_fill: ColdFill | None = None
     flake_gate_secs: float | None = None
     cache_entry_age_secs: float | None = None
-    #: Repo-relative test ids main failed in the probe's run and again in its confirm gate's isolated re-run,
-    #: as that re-run named them; only an inherited decision carries any. Not part of the event row.
+    #: Repo-relative test ids main failed twice: in the probe's run and again in its confirm gate's isolated
+    #: re-run, as that re-run named them, or in two runs of the test by itself. Only an inherited decision
+    #: carries any. Not part of the event row.
     failed_twice_on_main: frozenset[str] = frozenset()
 
     def __post_init__(self) -> None:

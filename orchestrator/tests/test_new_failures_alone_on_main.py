@@ -43,8 +43,11 @@ pytestmark = [
 TEST_FILE = 'tests/test_order.py'
 NEIGHBOURLY = 'test_needs_a_neighbour'
 SOUND = 'test_sound'
+SKIPPED = 'test_skipped'
 
 _TEST_ORDER = '''\
+import pytest
+
 FILLED = []
 
 
@@ -58,6 +61,11 @@ def test_needs_a_neighbour():
 
 def test_sound():
     pass
+
+
+@pytest.mark.skip(reason='main does not run it')
+def test_skipped():
+    raise AssertionError
 '''
 
 MODULES = {
@@ -70,9 +78,13 @@ def node_id(module: str, name: str) -> str:
     return f'{module}/{TEST_FILE}::{name}'
 
 
+def junit_id(name: str) -> str:
+    return f'tests.test_order::{name}'
+
+
 def red(*names: str, modules: Sequence[str] = ('pkg',)) -> VerifyResult:
     """A merge verify in which *names*, and nothing else, failed in each of *modules*."""
-    ids = [f'tests.test_order::{name}' for name in names]
+    ids = [junit_id(name) for name in names]
     printed = ''.join(f'FAILED {TEST_FILE}::{name} - AssertionError\n' for _ in modules for name in names)
     return VerifyResult(
         passed=False, test_output=f'{printed}{len(names) * len(modules)} failed in 1.00s\n',
@@ -88,7 +100,8 @@ INCIDENT = red(NEIGHBOURLY)
 
 GATE_PASS = VerifyResult(
     passed=True, test_output='', lint_output='', type_output='', summary='All checks passed', category='passed',
-    failing_test_ids=[], failing_test_ids_by_module={module: [] for module in MODULES}, skipped_test_ids=[],
+    failing_test_ids=[], failing_test_ids_by_module={module: [] for module in MODULES},
+    skipped_test_ids=[junit_id(SKIPPED)],
 )
 
 
@@ -178,8 +191,13 @@ class TestNewFailuresAreRunAloneOnMain:
         assert_blamed(verdict, decision)
         assert decision.flake_gate_secs is not None
 
-    def test_a_regression_beside_an_order_dependent_test_is_still_the_branchs(self, rig: Rig) -> None:
-        assert_blamed(*rig.probe(red(NEIGHBOURLY, SOUND)))
+    @pytest.mark.parametrize(
+        'beside', [pytest.param(SOUND, id='main passes it'), pytest.param(SKIPPED, id='main never ran it')],
+    )
+    def test_a_failure_main_does_not_show_beside_an_order_dependent_test_is_still_the_branchs(
+        self, rig: Rig, beside: str,
+    ) -> None:
+        assert_blamed(*rig.probe(red(NEIGHBOURLY, beside)))
 
     def test_one_relative_id_red_in_two_modules_is_run_in_both(self, rig: Rig) -> None:
         verdict, _ = rig.probe(red(NEIGHBOURLY, modules=('lib', 'pkg')))

@@ -161,6 +161,7 @@ from orchestrator.narrow_gate_class import (
     classify_docs_change,
 )
 from orchestrator.narrow_gate_plan import NarrowGateDecision
+from orchestrator.new_failures_on_main import Suspect, all_fail_alone, suspects_of
 from orchestrator.open_file_limit import current_open_file_limit
 from orchestrator.pytest_markers import marker_provably_unregistered
 from orchestrator.pytest_temp_root import PYTEST_TEMP_ROOT_ENV, private_pytest_temp_root
@@ -2731,7 +2732,7 @@ def partition_new_failing_ids(new_ids: Iterable[str], main_sha: str) -> NewFaili
     """Split *new_ids* against main *main_sha*'s skipped baseline (task 3226).
 
     The ONE attribution rule for ids absent from main's failing baseline:
-    ``verify_failure_is_preexisting_on_main`` blames the branch iff any id is
+    ``verify_failure_is_preexisting_on_main`` blames the branch only if some id is
     attributable, and :func:`describe_new_failing_ids` counts only attributable
     ids as new failures.  Cache-only (via
     :func:`cached_main_baseline_skipped_ids`), so it never probes on the
@@ -12531,6 +12532,9 @@ async def main_probe_verdict(
         re-run's on the id-diff path, and the ids cached with a mu-fork confirmed red on a
         hit. It is empty on a signature cache hit, a gate that could not re-run
         (``unconfirmable``) and a lint/type unit probe.
+        ``PREEXISTING`` is also the answer, with ``fails_only_alone``, when a merge red's new
+        ids are absent from main's failing baseline but every one of them fails twice by itself
+        on main (task 4585, :func:`_unless_main_fails_alone`); ``failed_twice_on_main`` names them.
 
         ``DROPPED`` when the probe cannot answer, for any of:
           - ``git_ops.get_main_sha()`` fails or returns empty.
@@ -12552,8 +12556,9 @@ async def main_probe_verdict(
             RAN them, so the diff is evidence of nothing.  The function then
             falls through to the (category, cause_hint) signature comparison
             and returns whatever THAT concludes.  One attributable id (main
-            ran it green) is enough to establish task fault, so a mixed set
-            still returns ``NOT_MAIN`` from the diff — the same partition
+            ran it green) is enough to establish task fault unless every new
+            id, the skipped ones too, fails alone on main (task 4585), so a
+            mixed set still returns ``NOT_MAIN`` from the diff — the same partition
             :func:`partition_new_failing_ids` gives the merge-queue reason.
             See the 2026-07-29 reify-allowlist incident, whose shape was a
             guard that skipped on one side of a comparison and looked
@@ -12651,6 +12656,7 @@ def _verdict_of(outcome: '_GuardOutcome') -> MainProbeVerdict:
         if outcome.main_sha:
             return MainProbeVerdict(
                 MainProbeAnswer.PREEXISTING, outcome.main_sha, failed_twice_on_main=decision.failed_twice_on_main,
+                fails_only_alone=decision.reason is ProbeReason.ID_DIFF_FAILS_ALONE,
             )
         return MainProbeVerdict(MainProbeAnswer.DROPPED)
     if decision.verdict is ProbeVerdict.FAILSAFE and not decision.path.is_skip:
@@ -12999,10 +13005,12 @@ async def _id_diff_decision(
     on main does not depend on the others running: exactly as
     apples-to-apples as a whole-tree probe. It is never narrowed to single
     test ids (task 4585 measured selection-dependent failures; that would
-    false-halt the queue). Unattributable ids fall back to the whole-tree
-    probe. Baselines live for the SHA's lifetime (see
-    _BASELINE_FAILING_IDS_CACHE), so a gate-pass seed or an earlier probe
-    at the same tip answers without probing.
+    false-halt the queue); instead, new failures are re-run alone beside it
+    before they blame the branch (:func:`_unless_main_fails_alone`).
+    Unattributable ids fall back to the whole-tree probe. Baselines live
+    for the SHA's lifetime (see _BASELINE_FAILING_IDS_CACHE), so a
+    gate-pass seed or an earlier probe at the same tip answers without
+    probing.
     """
     assert failing_result.failing_test_ids is not None
     baseline = lookup.ids
@@ -13024,15 +13032,18 @@ async def _id_diff_decision(
             gated, path=path, cold_fill=found.cold_fill, cache_entry_age_secs=found.cache_entry_age_secs,
         )
     # Task 3226: a SKIP is not a PASS.  An attributable id (main
-    # ran it green) blames the branch; a diff made up entirely of
-    # ids main skipped proves nothing and defers to the signature
-    # comparison below.  An empty branch set keeps the task-fault
-    # verdict, exactly as before.
-    attributable, unattributable = partition_new_failing_ids(
-        diff_new_failures(branch_ids, baseline), main_sha,
-    )
+    # ran it green) blames the branch, unless every new id fails
+    # alone on main (task 4585); a diff made up entirely of ids main
+    # skipped proves nothing and defers to the signature comparison
+    # below.  An empty branch set keeps the task-fault verdict,
+    # exactly as before.
+    new_ids = diff_new_failures(branch_ids, baseline)
+    attributable, unattributable = partition_new_failing_ids(new_ids, main_sha)
     if attributable:
-        return replace(found, reason=ProbeReason.ID_DIFF_ATTRIBUTABLE)
+        return await _unless_main_fails_alone(
+            replace(found, reason=ProbeReason.ID_DIFF_ATTRIBUTABLE),
+            failing_result, new_ids, config, module_configs, git_ops, main_sha, role=role,
+        )
     if not unattributable:
         return found
     logger.warning(
@@ -13044,6 +13055,69 @@ async def _id_diff_decision(
     )
     # Every new id was unattributable.
     return None
+
+
+def _suspect_new_failures(
+    failing_result: VerifyResult, new_ids: frozenset[str], registered: Collection[str],
+) -> tuple[Suspect, ...]:
+    """*new_ids* as main can run them; empty unless failing tests of *registered* modules are all that is wrong."""
+    red_modules = red_module_prefixes_of(failing_result)
+    if red_modules is None or not red_modules <= set(registered) or _unmeasured_session_reason(failing_result):
+        return ()
+    coverage = main_probe_units.id_coverage(failing_result.units or (), failing_result.failing_test_ids, red_modules)
+    if coverage is not main_probe_units.IdCoverage.EXPLAINED:
+        return ()
+    return suspects_of(
+        new_ids, failing_result.failing_test_ids_by_module or {}, failing_ids_not_passed_over(failing_result),
+    )
+
+
+async def _unless_main_fails_alone(
+    blamed: ProbeDecision,
+    failing_result: VerifyResult,
+    new_ids: frozenset[str],
+    config: 'OrchestratorConfig',
+    module_configs: 'list[ModuleConfig]',
+    git_ops: 'GitOps',
+    main_sha: str,
+    *,
+    role: CallerVerifyRole,
+) -> ProbeDecision:
+    """*blamed*, unless every one of *new_ids* fails by itself on bare main, twice: then main owns them (task 4585).
+
+    ``new_failures_on_main.py`` says why main's baseline cannot settle this alone. Anything short of that,
+    a red the new ids do not wholly explain or a tree that did not provision included, leaves *blamed*
+    standing, and nothing is cached.
+    """
+    registered = {mc.prefix: mc for mc in verify_plan.effective_merge_module_configs(config, module_configs)}
+    suspects = _suspect_new_failures(failing_result, new_ids, registered)
+    if not suspects:
+        return blamed
+
+    async def all_fail_in(tree: Path) -> bool:
+        async def fails_alone(suspect: Suspect) -> bool:
+            only = NodeIdGroup(registered[suspect.module], {suspect.node_id: suspect.node_id})
+            [run] = await run_node_id_groups(tree, config, [only])
+            return run.results[suspect.node_id].status == 'fail'
+
+        return await all_fail_alone(suspects, fails_alone)
+
+    started = time.monotonic()
+    answer = await _on_main_probe_worktree(
+        config, git_ops, main_sha, all_fail_in,
+        role=role, log_label='verify_failure_is_preexisting_on_main new failures alone',
+    )
+    asked = replace(blamed, flake_gate_secs=time.monotonic() - started)
+    if answer is None or not answer.provisioned or not answer.outcome:
+        return asked
+    node_ids = frozenset(suspect.node_id for suspect in suspects)
+    logger.warning(
+        'verify_failure_is_preexisting_on_main: %s each failed twice alone on main %.8s, whose recorded run '
+        'did not fail them; not blaming the branch', sorted(node_ids), main_sha,
+    )
+    return replace(
+        asked, verdict=ProbeVerdict.INHERITED, reason=ProbeReason.ID_DIFF_FAILS_ALONE, failed_twice_on_main=node_ids,
+    )
 
 
 def _after_baseline_lookup(

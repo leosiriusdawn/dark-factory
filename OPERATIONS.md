@@ -907,7 +907,9 @@ what a null means:
   when that part was not measured.
 - `cold_fill_modules`, `cold_fill_secs`: modules whose main baseline had to be
   computed for this call. Empty and null on a cache hit.
-- `flake_gate_secs`: time spent in the flake gates. Null when none ran.
+- `flake_gate_secs`: time spent re-running named tests on main: in the flake
+  gates, or each new failure by itself before blaming the branch. Null when
+  neither ran.
 - `cache_entry_age_secs`: age of the cache entry that answered. Null unless
   the path is `probe_cache_hit` or `baseline_hit`.
 - `audit`: `agreed`, `disagreed` or `inconclusive` when the call probed main to
@@ -925,8 +927,11 @@ about main: every skip, no main sha, a worktree or other error, and a probe
 that could not answer. `reason` is one of `probe_passed`, `signature_mismatch`,
 `signature_match`, `flake_downgrade_3597`, `mu_fork_downgrade_3788`,
 `id_diff_attributable`, `id_diff_preexisting`, `id_diff_no_failing_ids`,
-`units_reproduced`, `units_not_reproduced` and `baseline_attributed`. It is
-null exactly when the verdict is `failsafe` or the path is `probe_cache_hit`.
+`id_diff_fails_alone`, `units_reproduced`, `units_not_reproduced` and
+`baseline_attributed`. It is null exactly when the verdict is `failsafe` or the
+path is `probe_cache_hit`. `id_diff_fails_alone` is an `inherited` merge-role
+answer: main's recorded run did not fail the new failing ids, but each of them
+failed twice when run by itself on main (task 4585).
 
 **Skipping the probe (task 15697).** A task-role call answers `task_own` with
 path `baseline_hit` and reason `baseline_attributed`, and runs nothing on a
