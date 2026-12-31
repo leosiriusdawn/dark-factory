@@ -3,7 +3,8 @@
 plans/merge-pre-verify-screen-prd.md decisions 4-8: the screen runs the
 manifest's node ids on the merged tree in a warm lane, attributes a finding
 base-first, bounces only the item's own defect, and fails open, loudly, on
-every instrument fault.
+every instrument fault. Decision 7 adds the chain site: the same instrument
+finds where to cut a deep chain, and bounces nothing.
 
 The repo is real git and the lanes are real worktrees. Most cases script the
 node-id runner from the checked-out tree's content; the own-defect and
@@ -27,6 +28,7 @@ from _git_fixtures import RepoSeed, _git, seed_repo
 from _orch_helpers import VERIFY_CLI_PER_TEST_TIMEOUT
 from _screen_fixtures import RecordingEvents, ScriptedRunner, head
 from _screen_fixtures import git_ops as git_ops
+from _screen_fixtures import held_chain_lane as held_chain_lane
 from _screen_fixtures import held_merger_lane as held_merger_lane
 from _verify_artifact_fixtures import registry_config
 from escalation.categories import EscalationCategory
@@ -41,6 +43,7 @@ from orchestrator.git_ops import (
     ScreenLaneUnavailable,
     WorktreeKind,
 )
+from orchestrator.merge_lane.chain_screen import KEEP_CHAIN, ChainScreenDecision, TruncateChain
 from orchestrator.merge_lane.outcome_facts import MergeBlockCategory
 from orchestrator.merge_lane.screen import (
     MERGE_SCREEN_ALARM_TASK_ID,
@@ -593,6 +596,163 @@ async def test_no_lane_and_no_fallback_fails_open(repo: Path, history: History) 
 
 
 # ---------------------------------------------------------------------------
+# the chain site
+
+
+@dataclass(frozen=True)
+class LinkedHistory:
+    """Five commits on a clean base, l1 to l5; l3 adds the defect."""
+
+    base: str
+    links: tuple[tuple[str, str], ...]
+
+    def sha(self, link: str) -> str:
+        return dict(self.links)[link]
+
+
+@pytest.fixture
+def linked(repo: Path) -> LinkedHistory:
+    base = head(repo)
+    links = []
+    for link in ('l1', 'l2', 'l3', 'l4', 'l5'):
+        relpath = 'DEFECT' if link == 'l3' else f'{link}.txt'
+        links.append((link, _commit_file(repo, relpath, f'{link}\n', f'{link}: own work')))
+    return LinkedHistory(base, tuple(links))
+
+
+async def _screen_chain(
+    screen: MergeScreen, config: OrchestratorConfig, linked: LinkedHistory, *, depth: int = 5,
+) -> ChainScreenDecision:
+    return await screen.screen_chain(
+        task_id='42', base_sha=linked.base, links=linked.links[:depth], config=config,
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_red_chain_tip_is_cut_before_its_defective_link(
+    repo: Path, linked: LinkedHistory, git_ops: GitOps,
+) -> None:
+    runner = ScriptedRunner(_defect_fails)
+    screen, events = _screen(git_ops, run_ids=runner)
+
+    decision = await _screen_chain(screen, _config(repo), linked)
+
+    assert decision == TruncateChain(keep=2, check_ids=('clean',))
+    assert [(call.sha, call.ids) for call in runner.calls] == [
+        (linked.sha('l5'), (CLEAN_ID, OTHER_ID)),
+        (linked.sha('l2'), (CLEAN_ID,)),
+        (linked.sha('l3'), (CLEAN_ID,)),
+    ]
+    assert {call.tree.name for call in runner.calls} == {ScreenLane.CHAIN.value}
+    [event] = events.screens()
+    assert (event['site'], event['status'], event['lane']) == ('chain', 'truncate', 'warm')
+    assert (event['merged_sha'], event['base_sha']) == (linked.sha('l5'), linked.base)
+    assert (event['screens'], event['kept_links'], event['truncated_at']) == (3, 2, 'l3')
+    assert [task_id for _, task_id, _ in events.emitted] == ['42']
+
+
+@pytest.mark.asyncio
+async def test_a_clean_chain_is_kept_after_one_screen(
+    repo: Path, linked: LinkedHistory, git_ops: GitOps,
+) -> None:
+    runner = ScriptedRunner(_defect_fails)
+    screen, events = _screen(git_ops, run_ids=runner)
+
+    assert await _screen_chain(screen, _config(repo), linked, depth=2) == KEEP_CHAIN
+
+    assert [call.sha for call in runner.calls] == [linked.sha('l2')]
+    [event] = events.screens()
+    assert (event['status'], event['kept_links'], event['truncated_at']) == ('pass', 2, None)
+
+
+@pytest.mark.asyncio
+@pytest.mark.timing(reason='the chain screen timeout is the behaviour under test')
+async def test_each_chain_screen_is_bounded_by_the_chain_timeout(
+    repo: Path, linked: LinkedHistory, git_ops: GitOps,
+) -> None:
+    screen, events = _screen(git_ops, run_ids=ScriptedRunner(_defect_fails, hangs=True))
+    config = _config(repo, chain_timeout_secs=1.0, timeout_secs=600.0)
+
+    assert await _screen_chain(screen, config, linked) == KEEP_CHAIN
+
+    [event] = events.screens()
+    assert event['status'] == 'error'
+    assert any('timed out after 1.0s' in text for text in event['errors']), event['errors']
+
+
+@pytest.mark.asyncio
+async def test_a_chain_prefix_with_no_verdict_keeps_the_chain(
+    repo: Path, linked: LinkedHistory, git_ops: GitOps,
+) -> None:
+    runner = ScriptedRunner(verdict=_red_item_erroring_base('prefix probe broke'))
+    screen, events = _screen(git_ops, run_ids=runner)
+
+    assert await _screen_chain(screen, _config(repo), linked) == KEEP_CHAIN
+
+    [event] = events.screens()
+    assert (event['status'], event['screens']) == ('error', 2)
+    assert any('prefix probe broke' in text for text in event['errors']), event['errors']
+
+
+@pytest.mark.asyncio
+async def test_the_kill_switch_runs_no_chain_screen_code(repo: Path, linked: LinkedHistory) -> None:
+    trees = _UnenterableTrees(
+        lane_error=AssertionError('lane entered'), fallback_error=AssertionError('fallback entered'),
+    )
+    runner = ScriptedRunner(_defect_fails)
+    screen, events = _screen(trees, run_ids=runner)
+
+    assert await _screen_chain(screen, _config(repo, manifest=None), linked) == KEEP_CHAIN
+    assert (runner.calls, trees.entered, events.emitted) == ([], [], [])
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures('held_chain_lane')
+async def test_a_held_chain_lane_falls_back_and_still_cuts(
+    repo: Path, linked: LinkedHistory, git_ops: GitOps, tmp_path: Path,
+) -> None:
+    stores = bound_reporter(tmp_path / 'stores')
+    runner = ScriptedRunner(_defect_fails)
+    screen, events = _screen(
+        git_ops, run_ids=runner, lane_lock_wait_secs=0.0, cold_fallbacks=stores.reporter,
+    )
+
+    decision = await _screen_chain(screen, _config(repo), linked)
+
+    assert decision == TruncateChain(keep=2, check_ids=('clean',))
+    assert len(runner.calls) == 3 and all(
+        call.tree.name.startswith(WorktreeKind.MERGE_SCREEN.value) for call in runner.calls
+    )
+    [event] = events.screens()
+    assert event['lane'] == 'fallback'
+    assert ScreenLane.CHAIN.value in event['fallback_reason']
+    [record] = stores.all_pending()
+    assert f'wanted_lane={ScreenLane.CHAIN.value}' in record.detail
+    assert record.dedupe_count == 0, 'one chain screen reports one fallback'
+
+
+@pytest.mark.asyncio
+async def test_chain_and_item_screens_share_one_error_streak(
+    repo: Path, linked: LinkedHistory, git_ops: GitOps,
+) -> None:
+    escalations = RecordingEscalationQueue()
+    screen, events = _screen(
+        git_ops, run_ids=ScriptedRunner(verdict=_status_for_clean('error')), escalations=escalations,
+    )
+    config = _config(repo, error_streak_alarm=2)
+
+    await _screen_chain(screen, config, linked)
+    assert escalations.filed == []
+    await _screen_item(screen, config, linked.sha('l1'), linked.base)
+
+    [alarm] = escalations.filed
+    assert alarm.task_id == MERGE_SCREEN_ALARM_TASK_ID
+    assert [(event['site'], event['error_streak']) for event in events.screens()] == [
+        ('chain', 1), ('merger', 2),
+    ]
+
+
+# ---------------------------------------------------------------------------
 # (h) run_screen's status mapping
 
 _MAPPING_MANIFEST = '''\
@@ -810,6 +970,12 @@ class _FixedPort:
         if self.raises is not None:
             raise self.raises
         return self.decision
+
+    async def screen_chain(
+        self, *, task_id: str, base_sha: str, links: tuple[tuple[str, str], ...],
+        config: OrchestratorConfig,
+    ) -> ChainScreenDecision:
+        return KEEP_CHAIN
 
 
 async def _through_guard(port: _FixedPort, config: OrchestratorConfig) -> Any:
