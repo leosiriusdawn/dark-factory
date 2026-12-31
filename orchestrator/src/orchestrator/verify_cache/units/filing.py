@@ -10,7 +10,9 @@ four things. It reads the live status of every task a pin holds, a cancelled one
 clears the task of each pin that diverged after that task closed, since the fix did not hold. It lifts
 the pins that lift (pins.py). And it files the pins without a task through defect_filing.py::file_rows,
 which finds the site's open task or files one. Whatever cannot be done is logged, leaves the pins as they
-are, and is tried again by the next pass.
+are, and is tried again by the next pass. Every verify that brings a complete report asks for a pass,
+which runs in the background, one at a time: talking to the task server may take minutes, and no verdict
+waits for it.
 
 A class files at most TASKS_A_DAY tasks a day, over both stores, counted in its registry row. What is
 over that is listed in one summary task a day, class and store, which carries the finding keys of the
@@ -25,7 +27,7 @@ from __future__ import annotations
 import asyncio
 import logging
 from collections.abc import Callable, Iterable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from types import MappingProxyType
@@ -169,6 +171,14 @@ def dark_factory_root_for(project_root: Path) -> Path:
     return project_root if project_id_for_root(project_root) == DARK_FACTORY else project_checkout(DARK_FACTORY)
 
 
+class _Passes:
+    """The task that makes the passes asked for, and the run the next one is for, if one is asked for."""
+
+    def __init__(self) -> None:
+        self.making: asyncio.Task[None] | None = None
+        self.asked_for: str | None = None
+
+
 @dataclass(frozen=True, eq=False)
 class DivergenceFiling:
     """How the dispatcher of *project_root* files its divergences: from the pins in *store*, with what
@@ -180,6 +190,7 @@ class DivergenceFiling:
     task_server_url: str
     dark_factory_root: Callable[[], Path]
     clock: Callable[[], datetime] = utc_now
+    _passes: _Passes = field(default_factory=_Passes, init=False, repr=False)
 
     @classmethod
     def on_dispatcher(cls, project_root: Path, *, store: TestUnitStore, task_server_url: str) -> DivergenceFiling:
@@ -199,8 +210,28 @@ class DivergenceFiling:
         for site, divergence in latest.items():
             try:
                 self.evidence.keep(self._key(site), Evidence(divergence, now))
-            except OSError as exc:
+            except (OSError, ValueError) as exc:
                 logger.warning('verify_cache.units.evidence_not_kept subject=%s: %s', divergence.subject, exc)
+
+    def ask(self, run_id: str) -> None:
+        """Have a pass made for run *run_id* in the background: now, or once the one being made ends. One
+        pass answers everything asked for before it began."""
+        self._passes.asked_for = run_id
+        if self._passes.making is None or self._passes.making.done():
+            self._passes.making = asyncio.create_task(self._make_passes(), name='test-unit divergence filing')
+
+    async def _make_passes(self) -> None:
+        while (run_id := self._passes.asked_for) is not None:
+            self._passes.asked_for = None
+            try:
+                await self.run_pass(run_id)
+            except Exception as exc:
+                logger.warning('verify_cache.units.filing_failed run=%s: %s: %s', run_id, type(exc).__name__, exc)
+
+    async def settled(self) -> None:
+        """Wait until no pass is being made or asked for."""
+        if self._passes.making is not None:
+            await asyncio.wait({self._passes.making})
 
     async def run_pass(self, run_id: str) -> None:
         """Read the pins' tasks, clear and lift what they say, and file what has none, for run *run_id*."""

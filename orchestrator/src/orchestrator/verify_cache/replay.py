@@ -104,14 +104,16 @@ class CacheAccess:
     @classmethod
     def on_dispatcher(
         cls, project_root: Path, *, deployed: deployed_sha.DeployedSha | None,
-        persistent_lane: Callable[[Path], bool] = _every_worktree_warm,
+        persistent_lane: Callable[[Path], bool] = _every_worktree_warm, task_server_url: str | None = None,
     ) -> CacheAccess:
-        """*persistent_lane* tells whether a worktree is the persistent merge lane (R9)."""
+        """*persistent_lane* tells whether a worktree is the persistent merge lane (R9). The test-unit
+        cache files its divergences with the task server at *task_server_url*, and none without one."""
         registry = Registry(registry_db_path(project_root))
         return cls(
             registry=registry, orchestrator_code=_deployed_code(deployed),
             units=TestUnitsAccess.on_dispatcher(
                 project_root, registry=registry, deployed=deployed, persistent_lane=persistent_lane,
+                task_server_url=task_server_url,
             ),
         )
 
