@@ -1,0 +1,18 @@
+{
+  "task_id": "7922",
+  "reason": "chain-tip merge screen (PRD merge-pre-verify-screen \u03b4): net-additive chain site on the one screen instrument",
+  "measures": [
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/screen.py",
+      "baseline": 77,
+      "current": 83
+    },
+    {
+      "measure": "total:cognitive",
+      "key": "<cluster>",
+      "baseline": 7160,
+      "current": 7186
+    }
+  ]
+}
