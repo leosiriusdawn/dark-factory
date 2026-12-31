@@ -17,7 +17,6 @@ import contextlib
 import functools
 import logging
 import os
-import pwd
 import signal
 import sys
 from collections.abc import Awaitable, Callable, Coroutine, Mapping, Sequence
@@ -28,7 +27,6 @@ from typing import Any, Final
 
 from shared.cgroup_placement import CgroupPlacement
 from shared.proc_group import unified_cgroup_path
-from shared.process_identity import capture
 
 from orchestrator.agent_cgroups import worker_placement
 from orchestrator.agent_execution import AgentAttemptSpec, AttemptUnresolved
@@ -67,6 +65,7 @@ from orchestrator.agent_supervision import (
     seal_unlaunched,
     settle_abandoned,
 )
+from orchestrator.agent_worker_identity import worker_identity
 from orchestrator.agent_worker_profiles import ProfileRefused, WorkerProfile, profile_for
 from orchestrator.agent_worker_store import (
     StoredAttempt,
@@ -75,9 +74,8 @@ from orchestrator.agent_worker_store import (
     WrongPhase,
 )
 from orchestrator.agent_workspace import AgentWorkspace, WorkspaceRefused
-from orchestrator.deployed_sha import checkout_head, resolve_code_checkout
 
-__all__ = ['AgentWorker', 'main', 'worker_identity']
+__all__ = ['AgentWorker', 'main']
 
 logger = logging.getLogger(__name__)
 
@@ -457,23 +455,6 @@ def _own_placement(spec: AgentAttemptSpec) -> CgroupPlacement:
     """Where this process may measure *spec*'s attempt; the placement itself says so if that is nowhere."""
     own = unified_cgroup_path(Path('/proc/self/cgroup').read_text(encoding='utf-8'))
     return worker_placement(own or '', task_id=spec.identity.task_id, role=spec.identity.role)
-
-
-def worker_identity(checkout: Path | None = None) -> WorkerIdentity:
-    """This machine, login and boot, and the commit of *checkout*, by default the one this code is in.
-
-    What cannot be read is an error, never a blank.
-    """
-    checkout = checkout or resolve_code_checkout()
-    own = capture(os.getpid())
-    if checkout is None or own is None:
-        raise RuntimeError(f'cannot say who this worker is: checkout={checkout}, process={own}')
-    return WorkerIdentity(
-        machine_id=Path('/etc/machine-id').read_text(encoding='utf-8').strip(),
-        principal=pwd.getpwuid(os.geteuid()).pw_name,
-        boot_id=own.boot_id,
-        factory_sha=checkout_head(checkout),
-    )
 
 
 async def _serve_stdio(

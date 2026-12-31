@@ -20,7 +20,6 @@ Contract: ``plans/remote-agent-workers-prd.md`` §4.
 
 from __future__ import annotations
 
-import dataclasses
 from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import datetime, timedelta
@@ -45,6 +44,7 @@ from orchestrator.agent_protocol import (
     ProcessState,
     RequestRef,
     SealedManifest,
+    TransportPolicy,
     WorkerIdentity,
 )
 
@@ -90,8 +90,8 @@ class LeasePolicy:
 
     launch_secs: float = 900.0
     """From the reservation to the start intent."""
-    heartbeat_secs: float = 10.0
-    missed_heartbeats: int = 3
+    transport: TransportPolicy = TransportPolicy()
+    """The connection whose heartbeats renew a starting or running attempt, each time for its ``lease_secs``."""
     reconcile_secs: float = 120.0
     max_unanswered_probes: int = 2
     delivery_secs: float = 900.0
@@ -100,13 +100,9 @@ class LeasePolicy:
     """How long recovery keeps trying a held attempt before it goes to an operator."""
 
     def __post_init__(self) -> None:
-        for bound in dataclasses.fields(self):
-            if getattr(self, bound.name) <= 0:
-                raise ValueError(f'{bound.name} must be positive, got {getattr(self, bound.name)}')
-
-    @property
-    def lease_secs(self) -> float:
-        return self.heartbeat_secs * self.missed_heartbeats
+        for name in ('launch_secs', 'reconcile_secs', 'max_unanswered_probes', 'delivery_secs', 'hold_secs'):
+            if getattr(self, name) <= 0:
+                raise ValueError(f'{name} must be positive, got {getattr(self, name)}')
 
     def window(self, state: AttemptState) -> timedelta:
         """How long an attempt that enters *state* may stay in it."""
@@ -114,7 +110,7 @@ class LeasePolicy:
             case AttemptState.RESERVED | AttemptState.PREPARED:
                 secs = self.launch_secs
             case AttemptState.STARTING | AttemptState.RUNNING:
-                secs = self.lease_secs
+                secs = self.transport.lease_secs
             case AttemptState.RECONCILING:
                 secs = self.reconcile_secs
             case AttemptState.HELD:

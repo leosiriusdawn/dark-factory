@@ -23,6 +23,7 @@ from orchestrator.agent_attempt_state import (
     AttemptState,
     Fenced,
     FenceReason,
+    LeasePolicy,
     LeaseRefused,
     Owner,
     Refusal,
@@ -158,7 +159,8 @@ class TestRefusedBeforeTheStart:
         assert await rig.host_failures() == 0
 
     async def test_by_a_spec_that_is_too_long_to_send(self, rig: TransportRig) -> None:
-        rig.policy = TransportPolicy(max_control_bytes=100_000)
+        rig.ledger = AgentLedger(
+            rig.ledger.db_path, policy=LeasePolicy(transport=TransportPolicy(max_control_bytes=100_000)))
 
         assert 'oversize' in await self._refusal(rig, await rig.leased(prompt='x' * 100_000))
         assert 'prepare' not in rig.kinds()
@@ -430,10 +432,11 @@ class TestRetrieving:
         await _unresolved(rig)
         await poll_responsive(lambda: rig.phase() is Phase.RUNNING, label='the agent to run')
 
-        patient, rig.policy = rig.policy, TransportPolicy(probe_secs=1.0)
+        patient, rig.ledger = rig.ledger, AgentLedger(
+            rig.ledger.db_path, policy=LeasePolicy(transport=TransportPolicy(probe_secs=1.0)))
         with pytest.raises(AttemptUnresolved, match='still runs'):
             await _retrieve(rig)
-        rig.policy = patient
+        rig.ledger = patient
         record, attempt = await rig.record(), rig.spooled()
         await rig.worker.end()
 

@@ -134,21 +134,23 @@ class AgentTransport:
     def __init__(
         self, ledger: AgentLedger, results: ResultStore, *, project_root: Path,
         preflight: Callable[[AgentHostTarget], Awaitable[AgentHostProof]],
-        connect: Connect = ssh_worker, run_command: Run = run_captured, policy: TransportPolicy | None = None,
+        connect: Connect = ssh_worker, run_command: Run = run_captured,
     ) -> None:
-        """*preflight* proves a host ready or raises ``AgentHostRefused``; *run_command* runs git and ssh here."""
+        """*preflight* proves a host ready or raises ``AgentHostRefused``; *run_command* runs git and ssh here.
+
+        *ledger*'s own ``LeasePolicy.transport`` bounds every connection, so a
+        connection waits for the next heartbeat as long as the journal does.
+        """
         self._ledger = ledger
         self._results = results
         self._project_root = project_root
         self._preflight = preflight
         self._connect = connect
         self._run_command = run_command
-        self._policy = policy or TransportPolicy()
 
     @classmethod
     def for_project(
         cls, project_root: Path, *, ledger: AgentLedger, deployed_sha: DeployedSha, code_checkout: Path,
-        policy: TransportPolicy | None = None,
     ) -> Self:
         """The transport of the project at *project_root*, over real ssh.
 
@@ -157,8 +159,7 @@ class AgentTransport:
         """
         return cls(
             ledger, ResultStore(agent_results_dir(project_root)), project_root=project_root,
-            preflight=functools.partial(ensure_agent_host, deployed_sha=deployed_sha, code_checkout=code_checkout),
-            policy=policy)
+            preflight=functools.partial(ensure_agent_host, deployed_sha=deployed_sha, code_checkout=code_checkout))
 
     async def run(
         self, work: RemoteWork, credential: str, *, tools: ToolService | None = None,
@@ -400,7 +401,7 @@ class AgentTransport:
         self, record: AttemptRecord, tools: ToolService | None = None,
     ) -> AsyncIterator[AgentChannel]:
         async with (
-            self._connect(record.host, record.pins.factory_sha, self._policy) as stream,
+            self._connect(record.host, record.pins.factory_sha, self._ledger.policy.transport) as stream,
             conversation(stream, record, tools=tools) as channel,
         ):
             yield channel

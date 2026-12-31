@@ -9,6 +9,7 @@ from __future__ import annotations
 import getpass
 import json
 import os
+import pwd
 import shlex
 import shutil
 import subprocess
@@ -41,6 +42,7 @@ from orchestrator.agent_host_probe import (
     read_cli_version,
 )
 from orchestrator.agent_protocol import protocol_identity
+from orchestrator.agent_worker_identity import worker_identity
 
 pytestmark = pytest.mark.medium
 
@@ -223,10 +225,7 @@ def test_an_absent_set_is_refused_only_where_it_is_the_operators(tmp_path: Path)
 def test_a_prepared_host_is_observed_as_it_is(host: _Host):
     facts = host.observe()
 
-    assert facts.worker.factory_sha == _git(host.checkout, 'rev-parse', 'HEAD')
-    assert facts.worker.machine_id == Path('/etc/machine-id').read_text().strip()
-    assert facts.worker.principal == getpass.getuser()
-    assert facts.worker.boot_id == Path('/proc/sys/kernel/random/boot_id').read_text().strip()
+    assert facts.worker == worker_identity(host.checkout)
     assert facts.checkout_modified is False
     assert isinstance(facts.worker_root, DirectoryFacts)
     assert (facts.worker_root.owner, facts.worker_root.mode) == (getpass.getuser(), 0o700)
@@ -239,6 +238,16 @@ def test_a_prepared_host_is_observed_as_it_is(host: _Host):
     assert facts.containment.user_scope and facts.containment.linger
     assert facts.tools == {'sometool': str(host.tools / 'sometool'), 'missingtool': None}
     assert facts.repository.is_repository and facts.repository.writable
+
+
+def test_a_login_without_a_name_proves_nothing(host: _Host, monkeypatch: pytest.MonkeyPatch):
+    def unknown(uid: int) -> pwd.struct_passwd:
+        raise KeyError(f'getpwuid(): uid not found: {uid}')
+
+    monkeypatch.setattr(pwd, 'getpwuid', unknown)
+
+    with pytest.raises(KeyError, match='uid not found'):
+        host.observe()
 
 
 def test_a_tracked_edit_modifies_the_checkout(host: _Host):

@@ -201,7 +201,6 @@ class TransportRig:
     repository: Path
     """The bare repository of the project on the host."""
     ledger: AgentLedger
-    policy: TransportPolicy = field(default_factory=TransportPolicy)
     refuses_preflight: bool = False
     unreachable: str | None = None
     """What ssh says instead of connecting."""
@@ -263,7 +262,7 @@ class TransportRig:
         return AgentTransport(
             self.ledger, ResultStore(self.results, find_profile=find_profile),
             project_root=self.host.checkouts.controller,
-            preflight=preflight or self._preflight, connect=self._connect, run_command=self._run_command, policy=self.policy)
+            preflight=preflight or self._preflight, connect=self._connect, run_command=self._run_command)
 
     async def record(self) -> AttemptRecord:
         return await self.ledger.attempt(self.ref)

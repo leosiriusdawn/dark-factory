@@ -33,12 +33,11 @@ from shared.sandbox import landlock
 
 from orchestrator.agent_execution import ContractRecord, ProtocolIdentity, Sha256Hex
 from orchestrator.agent_protocol import WorkerIdentity, protocol_identity
-from orchestrator.deployed_sha import checkout_head, resolve_code_checkout, wire_path_is_dirty
+from orchestrator.agent_worker_identity import MACHINE_ID_FILE, worker_identity
+from orchestrator.deployed_sha import resolve_code_checkout, wire_path_is_dirty
 from orchestrator.host_disk import volume_free_bytes
 from orchestrator.roster_document import validation_text
 
-_MACHINE_ID = Path('/etc/machine-id')
-_BOOT_ID = Path('/proc/sys/kernel/random/boot_id')
 _CHILD_TIMEOUT_SECS = 30
 _CHILD_STDERR_CHARS = 300
 
@@ -54,7 +53,7 @@ class AnswerUnreadable(ValueError):
 
 # --- Who are you -------------------------------------------------------------
 
-LOGIN_COMMAND = f'cat {_MACHINE_ID} && id -un && id -u'
+LOGIN_COMMAND = f'cat {MACHINE_ID_FILE} && id -un && id -u'
 
 
 @dataclass(frozen=True)
@@ -279,13 +278,6 @@ def _login_name(uid: int) -> str:
         return str(uid)
 
 
-def _worker(checkout: Path) -> WorkerIdentity:
-    return WorkerIdentity(
-        machine_id=_MACHINE_ID.read_text().strip(), principal=_login_name(os.geteuid()),
-        boot_id=_BOOT_ID.read_text().strip(), factory_sha=checkout_head(checkout),
-    )
-
-
 def _directory(path: Path) -> DirectoryFacts | Unread:
     try:
         found = path.lstat()
@@ -313,7 +305,7 @@ def _installed_files(claude_home: Path) -> InstalledFiles:
         return InstalledFiles(files=None, detail=str(exc))
 
 
-def _containment(environ: Mapping[str, str]) -> ContainmentFacts:
+def _containment(login: str, environ: Mapping[str, str]) -> ContainmentFacts:
     problems = []
     user_scope = linger = True
     try:
@@ -322,7 +314,6 @@ def _containment(environ: Mapping[str, str]) -> ContainmentFacts:
         user_scope = False
         problems.append(str(exc))
     try:
-        login = _login_name(os.geteuid())
         answered = _child_output(['loginctl', 'show-user', login, '-p', 'Linger', '--value'], environ).strip()
         if answered != 'yes':
             linger = False
@@ -388,11 +379,12 @@ def observe(
 
     Raises when the machine cannot even say who it is or what it runs.
     """
+    worker = worker_identity(checkout)
     worker_root = Path(question.worker_root)
     claude_home = Path(environ.get('HOME') or pwd.getpwuid(os.geteuid()).pw_dir, '.claude')
     stored_login = claude_home / '.credentials.json'
     return HostFacts(
-        worker=_worker(checkout),
+        worker=worker,
         checkout_modified=wire_path_is_dirty(checkout),
         worker_root=_directory(worker_root),
         free_disk_bytes=_free_disk(worker_root),
@@ -400,7 +392,7 @@ def observe(
         approved_files=_installed_files(claude_home),
         stored_logins=(str(stored_login),) if os.path.lexists(stored_login) else (),
         sandbox=probe_sandbox(worker_root),
-        containment=_containment(environ),
+        containment=_containment(worker.principal, environ),
         tools={tool: shutil.which(tool, path=environ.get('PATH')) for tool in question.required_tools},
         repository=_repository(Path(question.git_target), environ),
     )
