@@ -790,9 +790,10 @@ def pseudo_contradiction_caveat(
     n = scored['per_class'][label]['n']
     breakdown = ', '.join(f'`{outcome}` {row[outcome]}' for outcome in EVAL_OUTCOMES)
     return (
-        'Under the shipped `contests` definition — the entry says a candidate '
-        "is wrong, outdated or different (Leo's ruling 2026-09-30, "
-        "plans/write-triage-flip-readiness-prd.md §11.3 C1'') — the judge "
+        'Under the shipped `contests` definition — the entry says any part of '
+        "a candidate is wrong, outdated or different (Leo's ruling 2026-09-30, "
+        "plans/write-triage-flip-readiness-prd.md §11.3 C1'', read of any part "
+        'since task 15751) — the judge '
         f'answered `contested` on {row[OUTCOME_CONTESTED]} of {n} {label} '
         f'cases{_judged_share(label, routing)}; all outcomes: '
         f'{breakdown}. These records were '
