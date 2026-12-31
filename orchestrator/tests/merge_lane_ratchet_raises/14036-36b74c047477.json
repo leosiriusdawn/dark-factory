@@ -1,0 +1,12 @@
+{
+  "task_id": "14036",
+  "reason": "wire.py's cognitive rises because it now holds the decode-error helpers (constructed, nested, number, check_from_wire) that batch_state.py, batch_rule.py and observation.py each had a copy of; the total over the cluster falls.",
+  "measures": [
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/wire.py",
+      "baseline": 18,
+      "current": 23
+    }
+  ]
+}

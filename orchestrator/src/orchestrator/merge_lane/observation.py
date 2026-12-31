@@ -15,7 +15,7 @@ from __future__ import annotations
 import uuid
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
-from typing import Any, TypeVar
+from typing import Any
 
 from shared.merge_evidence import (
     Check,
@@ -66,8 +66,6 @@ __all__ = [
     'verdict_facts',
     'write_merge_observation',
 ]
-
-_T = TypeVar('_T')
 
 #: Takes one verify's facts and the final result they were read from; set per dispatch.
 VerdictSink = Callable[[VerdictFacts, VerifyResult], None]
@@ -260,10 +258,9 @@ class ChainBuild:
         if reason is not None and reason not in CHAIN_TRUNCATION_REASONS:
             raise MergeEvidenceDecodeError(wire.path(at, 'truncated_reason'), reason, 'not a chain truncation reason')
         reserved, built = wire.field(row, at, 'reserved', int), wire.field(row, at, 'built', int)
-        try:
-            return cls(reserved=reserved, built=built, truncated_reason=reason)
-        except ChainBuildViolation as exc:
-            raise MergeEvidenceDecodeError(at, None, str(exc)) from None
+        return wire.constructed(
+            at, lambda: cls(reserved=reserved, built=built, truncated_reason=reason), ChainBuildViolation,
+        )
 
 
 def merge_observation_data(
@@ -304,16 +301,6 @@ class MergeObservationRecord:
     chain_build: ChainBuild | None
 
 
-def _nested(at: str, decode: Callable[[], _T]) -> _T:
-    """*decode*'s value, with a bad field reported by its path from the row and a broken invariant at *at*."""
-    try:
-        return decode()
-    except MergeEvidenceDecodeError as exc:
-        raise MergeEvidenceDecodeError(wire.path(at, exc.field), exc.value, str(exc)) from None
-    except (MergeEvidenceViolation, TestedTreeViolation) as exc:
-        raise MergeEvidenceDecodeError(at, None, str(exc)) from None
-
-
 def read_merge_observation(data: object) -> MergeObservationRecord:
     """One ``merge_observation`` row, as ``merge_observation_data`` wrote it; ``MergeEvidenceDecodeError`` names a bad field."""
     row = wire.mapping(data, '')
@@ -324,8 +311,8 @@ def read_merge_observation(data: object) -> MergeObservationRecord:
         observation_id=wire.field(row, '', 'observation_id', str),
         request_id=wire.field(row, '', 'request_id', str),
         merge_commit=wire.field(row, '', 'merge_commit', str),
-        tree=None if tree is None else _nested('tree', lambda: TestedTree.from_wire(tree)),
-        facts=_nested('facts', lambda: VerdictFacts.from_event_data(facts)),
+        tree=None if tree is None else wire.nested('tree', lambda: TestedTree.from_wire(tree), TestedTreeViolation),
+        facts=wire.nested('facts', lambda: VerdictFacts.from_event_data(facts), MergeEvidenceViolation),
         rule_plan=None if plan is None else RulePlan.from_wire(plan, 'rule_plan'),
         chain_build=ChainBuild.from_wire(row['chain_build'], 'chain_build') if 'chain_build' in row else None,
     )

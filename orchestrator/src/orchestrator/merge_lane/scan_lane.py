@@ -41,7 +41,6 @@ from orchestrator.merge_lane.batch_rule import Rates
 from orchestrator.merge_lane.batch_state import (
     BatchState,
     EntryVerdict,
-    check_from_wire,
     scan_route,
     scan_verdict_from_wire,
     scan_verdict_to_wire,
@@ -272,7 +271,7 @@ def _statuses_from_wire(row: Mapping[str, Any], at: str, key: str) -> dict[Check
     for i, raw in enumerate(wire.field(row, at, key, list)):
         entry_at = f'{where}[{i}]'
         entry = wire.mapping(raw, entry_at)
-        check = check_from_wire(wire.field(entry, entry_at, 'check', dict), wire.path(entry_at, 'check'))
+        check = wire.check_from_wire(wire.field(entry, entry_at, 'check', dict), wire.path(entry_at, 'check'))
         statuses[check] = wire.member(CheckStatus, entry, entry_at, 'status')
     return statuses
 

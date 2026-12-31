@@ -9,14 +9,10 @@ for operation, because ties at 12 digits decide a plan's members.
 """
 from __future__ import annotations
 
-import math
 from collections import Counter
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from enum import StrEnum
-from typing import Any, TypeVar
-
-from shared.merge_evidence import MergeEvidenceDecodeError
 
 from orchestrator.merge_evidence_config import MergeEvidenceConfig, ScanMode
 from orchestrator.merge_lane import wire
@@ -42,8 +38,6 @@ __all__ = [
     'plan_members',
     'scanning',
 ]
-
-_T = TypeVar('_T')
 
 #: Rounds of the going-cost solve before it is declared unsettled.
 MAX_ITERATIONS = 500
@@ -73,24 +67,6 @@ def _require(holds: bool, invariant: str, what: str, values: str) -> None:
         raise BatchRuleViolation(invariant, what, values)
 
 
-def _decoded(at: str, build: Callable[[], _T]) -> _T:
-    """*build*'s value, with a batch-rule invariant it breaks reported as a decode error at *at*."""
-    try:
-        return build()
-    except BatchRuleViolation as exc:
-        raise MergeEvidenceDecodeError(at or '<row>', None, str(exc)) from None
-
-
-def _number(row: Mapping[str, Any], at: str, key: str) -> float:
-    """*row*'s *key* as a finite number; the range is the value type's to check."""
-    if key not in row:
-        raise MergeEvidenceDecodeError(wire.path(at, key), None, 'missing')
-    value = row[key]
-    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
-        raise MergeEvidenceDecodeError(wire.path(at, key), value, 'expected a finite number')
-    return float(value)
-
-
 @dataclass(frozen=True)
 class RateCounts:
     """How many trials each fitted rate rests on, one count per field of Rates."""
@@ -116,12 +92,12 @@ class RateCounts:
     def from_wire(cls, data: object, at: str) -> RateCounts:
         """The counts ``to_wire`` wrote, read at *at*; ``MergeEvidenceDecodeError`` names a bad field."""
         row = wire.mapping(data, at)
-        return _decoded(at, lambda: cls(
+        return wire.constructed(at, lambda: cls(
             defect_rate=wire.field(row, at, 'defect_rate', int),
             cleared_defect_rate=wire.field(row, at, 'cleared_defect_rate', int),
             unscannable_share=wire.field(row, at, 'unscannable_share', int),
             scan_tree_cost=wire.field(row, at, 'scan_tree_cost', int),
-        ))
+        ), BatchRuleViolation)
 
 
 @dataclass(frozen=True)
@@ -167,13 +143,13 @@ class Rates:
         """The rates ``to_wire`` wrote, read at *at*; ``MergeEvidenceDecodeError`` names a bad field."""
         row = wire.mapping(data, at)
         counts = RateCounts.from_wire(wire.field(row, at, 'n', dict), wire.path(at, 'n'))
-        return _decoded(at, lambda: cls(
-            defect_rate=_number(row, at, 'defect_rate'),
-            cleared_defect_rate=_number(row, at, 'cleared_defect_rate'),
-            unscannable_share=_number(row, at, 'unscannable_share'),
-            scan_tree_cost=_number(row, at, 'scan_tree_cost'),
+        return wire.constructed(at, lambda: cls(
+            defect_rate=wire.number(row, at, 'defect_rate'),
+            cleared_defect_rate=wire.number(row, at, 'cleared_defect_rate'),
+            unscannable_share=wire.number(row, at, 'unscannable_share'),
+            scan_tree_cost=wire.number(row, at, 'scan_tree_cost'),
             n=counts,
-        ))
+        ), BatchRuleViolation)
 
 
 @dataclass(frozen=True)
@@ -385,8 +361,8 @@ class RulePlan:
                 _candidate_from_wire(raw, f'{members_at}[{i}]')
                 for i, raw in enumerate(wire.field(row, at, 'members', list))
             ),
-            pass_chance=_number(row, at, 'pass_chance'),
-            cost=_number(row, at, 'cost'),
+            pass_chance=wire.number(row, at, 'pass_chance'),
+            cost=wire.number(row, at, 'cost'),
             converged=wire.field(row, at, 'converged', bool),
             scanning=wire.field(row, at, 'scanning', bool),
             rates=Rates.from_wire(wire.field(row, at, 'rates', dict), wire.path(at, 'rates')),
