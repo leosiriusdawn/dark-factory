@@ -1,8 +1,9 @@
-"""The merge screen's two dispatch sites, driven through the lane's public surfaces.
+"""The merge screen's three dispatch sites, driven through the lane's public surfaces.
 
 plans/merge-pre-verify-screen-prd.md decisions 1 and 7: the merger screens
-each merged item before it reaches verify, and a declared train screens its
-merged tip. A bounce is an ordinary blocked outcome with no verify and no
+each merged item before it reaches verify, a declared train screens its
+merged tip, and a deep chain is cut before the first link whose prefix fails,
+which bounces no link. A bounce is an ordinary blocked outcome with no verify and no
 host lease; ``screen=None`` and a manifest of null are byte-identical to no
 screen at all; the remerge path never screens.
 """
@@ -19,22 +20,35 @@ from typing import Any
 from unittest.mock import AsyncMock
 
 import pytest
-from _git_fixtures import seed_repo
+from _git_fixtures import RepoSeed, seed_repo
+from _live_merge_worker import REAL_GIT_MERGE_RESULT_TIMEOUT
 from _merge_lane_fakes import (
     FakeVerifier,
     branch_merge_request,
+    hangs_until,
     lane_scene_config,
+    lane_scene_pins,
     make_lane,
     merge_through_lane,
+    pinned_batch_size,
     running_lane,
 )
 from _orch_helpers import VERIFY_CLI_PER_TEST_TIMEOUT, git_env_with_ceiling
-from _screen_fixtures import lane_git_config
+from _screen_fixtures import ScriptedRunner, lane_git_config
+from _verify_artifact_fixtures import registry_config
 from shared.branch_names import QueuedBranch
 
-from orchestrator.config import GitConfig, MergeScreenConfig, OrchestratorConfig
+from orchestrator.config import (
+    GitConfig,
+    MergeDeepConfig,
+    MergeScreenConfig,
+    ModuleConfig,
+    OrchestratorConfig,
+)
 from orchestrator.event_store import EventStore
 from orchestrator.git_ops import GitOps
+from orchestrator.merge_lane import enqueue_merge_request
+from orchestrator.merge_lane.chain_screen import KEEP_CHAIN, ChainScreenDecision, TruncateChain
 from orchestrator.merge_lane.outcome_facts import MergeBlockCategory
 from orchestrator.merge_lane.screen import (
     MERGE_SCREEN_FAILURE_CATEGORY,
@@ -45,12 +59,15 @@ from orchestrator.merge_lane.screen import (
     ScreenDecision,
     ScreenSite,
 )
-from orchestrator.merge_lane.types import MergedOk, MergeOutcome
+from orchestrator.merge_lane.types import MergedOk, MergeOutcome, MergeRequest
 from orchestrator.merge_lane.worker import (
+    PRODUCTION_CLOCK,
     TRAIN_VERIFY_FAILED_REASON_PREFIX,
     GroupMergeRequest,
     classify_and_merge,
 )
+from orchestrator.merge_verify_facts import CHAIN_FAULT_REASONS
+from orchestrator.verify import NodeIdResult
 
 pytestmark = [pytest.mark.timeout(VERIFY_CLI_PER_TEST_TIMEOUT), pytest.mark.medium]
 
@@ -65,13 +82,32 @@ class ScreenCall:
     site: ScreenSite
 
 
+@dataclass(frozen=True)
+class ChainScreenCall:
+    task_id: str
+    base_sha: str
+    links: tuple[tuple[str, str], ...]
+
+
 @dataclass
 class ScriptedScreen:
-    """A ScreenPort that records each call and bounces, proceeds or raises as told."""
+    """A ScreenPort that records each call and bounces, proceeds or raises as told.
+
+    It answers every built chain with *chain_decision*.
+    """
 
     bounce: bool = False
     raises: BaseException | None = None
+    chain_decision: ChainScreenDecision = KEEP_CHAIN
     calls: list[ScreenCall] = field(default_factory=list)
+    chain_calls: list[ChainScreenCall] = field(default_factory=list)
+
+    async def screen_chain(
+        self, *, task_id: str, base_sha: str, links: tuple[tuple[str, str], ...],
+        config: OrchestratorConfig,
+    ) -> ChainScreenDecision:
+        self.chain_calls.append(ChainScreenCall(task_id, base_sha, links))
+        return self.chain_decision
 
     async def screen_item(
         self, *, task_id: str, merged_sha: str, base_sha: str | None,
@@ -414,3 +450,128 @@ async def test_a_raising_screen_fails_open_at_the_train_tip(
     assert req.mark_member_done.call_count == 3
     assert _merge_worktrees(repo) == []
     assert [call.site for call in screen.calls] == [ScreenSite.TRAIN]
+
+
+# ---------------------------------------------------------------------------
+# (f) a deep chain's tip
+
+_MANIFEST = 'ci/screen.yaml'
+_CLEAN_ID = 'pkg/tests/test_screen_probe.py::test_no_defect'
+_SCREENED_SEED = RepoSeed(
+    files=(
+        ('pkg/tests/test_screen_probe.py', 'def test_no_defect():\n    pass\n'),
+        (_MANIFEST, f'checks:\n  - id: clean\n    module: pkg\n    node_ids: [{_CLEAN_ID}]\n'),
+    ),
+    message='base: clean',
+)
+
+
+def _defect_fails(tree: Path, node_id: str) -> NodeIdResult:
+    if (tree / 'DEFECT').exists():
+        return NodeIdResult('fail', 'AssertionError: DEFECT')
+    return NodeIdResult('pass')
+
+
+def _chaining_config(repo: Path, git_config: GitConfig, manifest: str | None) -> OrchestratorConfig:
+    pkg = ModuleConfig(prefix='pkg', test_command='pytest', lint_command=None, type_check_command=None)
+    return registry_config([pkg], **{
+        **lane_scene_pins(),
+        'project_root': repo,
+        'git': git_config,
+        'escalate_preexisting_main_break': False,
+        'merge_deep': MergeDeepConfig(chain_cap=6),
+        'merge_screen': MergeScreenConfig(manifest=manifest),
+        'verify_host_policy': 'prefer_local',
+    })
+
+
+async def _burst_behind_a_held_head(
+    git_ops: GitOps, config: OrchestratorConfig, store: EventStore, screen: Any,
+    follower_files: dict[str, str],
+) -> dict[str, MergeOutcome]:
+    """Every outcome of 'bh', whose verify is held, then the followers arriving in one burst."""
+    head = await branch_merge_request(git_ops, config, 'bh', filename='bh.md')
+    followers = [
+        await branch_merge_request(git_ops, config, task_id, filename=filename)
+        for task_id, filename in follower_files.items()
+    ]
+    release, entered = asyncio.Event(), asyncio.Event()
+    queue: asyncio.Queue[MergeRequest] = asyncio.Queue()
+    lane = make_lane(
+        git_ops, queue, verifier=FakeVerifier(sequence=[hangs_until(release, entered=entered)]),
+        event_store=store, screen=screen, clock=PRODUCTION_CLOCK,
+        merge_evidence=pinned_batch_size(6),
+    )
+    async with running_lane(lane) as run:
+        try:
+            await enqueue_merge_request(queue, head, store)
+            await run.reaches(entered, label='bh verify entry', unresolved=(head,))
+            for request in followers:
+                await enqueue_merge_request(queue, request, store)
+            await run.until(
+                lambda: any(_events(store, 'merge_dequeued', task_id) for task_id in follower_files),
+                label='a follower dequeued', unresolved=(head, *followers),
+            )
+        finally:
+            release.set()
+        return {
+            request.task_id: await run.outcome(request, timeout=REAL_GIT_MERGE_RESULT_TIMEOUT)
+            for request in (head, *followers)
+        }
+
+
+@pytest.mark.asyncio
+async def test_a_defective_chain_link_is_cut_off_and_bounced_by_its_own_screen(
+    tmp_path: Path, git_config: GitConfig, event_store: EventStore,
+) -> None:
+    repo = seed_repo(tmp_path / 'screened', _SCREENED_SEED)
+    git_ops = GitOps(git_config, repo)
+    screen = MergeScreen(git_ops, event_store, None, run_ids=ScriptedRunner(_defect_fails))
+    files = {f'b{i}': f'b{i}.md' for i in range(1, 7)} | {'b4': 'DEFECT'}
+
+    outcomes = await _burst_behind_a_held_head(
+        git_ops, _chaining_config(repo, git_config, _MANIFEST), event_store, screen, files,
+    )
+
+    bounced = outcomes.pop('b4')
+    assert (bounced.status, bounced.failure_category) == ('blocked', 'merge_screen')
+    assert {task_id: outcome.status for task_id, outcome in outcomes.items()} == dict.fromkeys(
+        ('bh', 'b1', 'b2', 'b3', 'b5', 'b6'), 'done',
+    )
+    [deep] = _events(event_store, 'merge_verify', 'b1')
+    assert deep['chain_task_ids'] == ['b1', 'b2', 'b3']
+    assert (deep['chain_truncated_reason'], deep['chain_truncated_at']) == ('screen_failed', 'b4')
+    assert deep['chain_truncated_reason'] not in CHAIN_FAULT_REASONS
+    assert all('b4' not in row['chain_task_ids'] for row in _events(event_store, 'merge_verify'))
+    assert [row['outcome'] for row in _events(event_store, 'merge_attempt', 'b4')] == ['screen_failed']
+    [cut] = [row for row in _events(event_store, 'merge_screen', 'b1') if row['site'] == 'chain']
+    assert (cut['status'], cut['kept_links'], cut['truncated_at']) == ('truncate', 2, 'b4')
+    assert [
+        (row['site'], row['status']) for row in _events(event_store, 'merge_screen', 'b4')
+    ] == [('merger', 'bounce')]
+
+
+@pytest.mark.asyncio
+async def test_a_chain_cut_to_nothing_verifies_the_dispatched_item_alone(
+    git_ops: GitOps, git_config: GitConfig, repo: Path, event_store: EventStore,
+) -> None:
+    screen = ScriptedScreen(chain_decision=TruncateChain(keep=0, check_ids=('clean',)))
+
+    outcomes = await _burst_behind_a_held_head(
+        git_ops, _chaining_config(repo, git_config, _MANIFEST), event_store, screen,
+        {'b1': 'b1.md', 'b2': 'b2.md'},
+    )
+
+    assert {task_id: outcome.status for task_id, outcome in outcomes.items()} == dict.fromkeys(
+        ('bh', 'b1', 'b2'), 'done',
+    )
+    [alone] = _events(event_store, 'merge_verify', 'b1')
+    assert (alone['chain_items'], alone['chain_task_ids']) == (1, ['b1'])
+    assert (alone['chain_truncated_reason'], alone['chain_truncated_at']) == (None, None)
+    [call] = screen.chain_calls
+    [b1_screen] = [screened for screened in screen.calls if screened.task_id == 'b1']
+    assert (call.task_id, call.base_sha) == ('b1', b1_screen.merged_sha)
+    [(link, link_sha)] = call.links
+    assert link == 'b2'
+    assert _git(repo, 'rev-parse', f'{link_sha}^1') == call.base_sha
+    assert _git(repo, 'rev-parse', f'{link_sha}^2') == _git(repo, 'rev-parse', 'task/b2')
