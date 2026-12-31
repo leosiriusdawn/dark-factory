@@ -331,14 +331,11 @@ for a narrow one. Every pass-tail consumer reads that one predicate:
 
 ## Trains and queue order
 
-Docs and comments items never join a train, which would make them pay the full
-gate they were routed away from. `narrow_gate_delta.py::train_exclusions` is
-the rule's one home, and it reads no git while the gate is off. The workflow's
-train former takes its ids from it. Its anchor is the forming task itself, so it
-passes the ids to
-`orchestrator/src/orchestrator/merge_lane/train_selection.py::select_train_members`
-as `excluded=`. An excluded anchor forms no train, and an excluded candidate is
-skipped.
+The lane forms no train by itself. A docs or comments item rides one only when
+its author declared it in `metadata.train`, and it then pays the full gate:
+`orchestrator/src/orchestrator/merge_lane/worker.py::_do_train_merge` gives a
+train's union verify no `narrow_gate_base`, so no train is classified for a
+narrow gate.
 
 Queue order is the docs lane's, described next.
 
