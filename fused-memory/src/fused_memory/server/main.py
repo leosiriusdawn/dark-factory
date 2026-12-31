@@ -1,4 +1,4 @@
-"""Entry point for the Fused Memory MCP server."""
+"""Composes and runs the Fused Memory MCP server; its program entry is ``server/__main__.py``."""
 
 from __future__ import annotations
 
@@ -15,69 +15,46 @@ import threading
 import time
 from collections.abc import Awaitable, Callable, Mapping
 from datetime import UTC, datetime
+from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from dotenv import load_dotenv
+from shared.cost_store import CostStore
+from shared.mcp_envelope import error_envelope
+from shared.systemd_listeners import take_systemd_listeners
+from shared.usage_gate import UsageGate
 
-load_dotenv()
-
-from functools import partial  # noqa: E402
-
-from shared.cost_store import CostStore  # noqa: E402  # debt: task 10130
-from shared.mcp_envelope import error_envelope  # noqa: E402  # debt: task 10130
-from shared.systemd_listeners import take_systemd_listeners  # noqa: E402
-from shared.usage_gate import UsageGate  # noqa: E402  # debt: task 10130
-
-from fused_memory.backends.graphiti_client import GraphitiBackend  # noqa: E402  # debt: task 10130
-from fused_memory.backends.mem0_client import Mem0Backend  # noqa: E402  # debt: task 10130
-from fused_memory.backends.sqlite_task_backend import (  # noqa: E402  # debt: task 10130
-    SqliteTaskBackend,
-)
-from fused_memory.config.checkout_anchor import (  # noqa: E402  # debt: task 10130
-    resolve_data_dir,
-)
-from fused_memory.config.schema import (  # noqa: E402
+from fused_memory.backends.graphiti_client import GraphitiBackend
+from fused_memory.backends.mem0_client import Mem0Backend
+from fused_memory.backends.sqlite_task_backend import SqliteTaskBackend
+from fused_memory.config.checkout_anchor import resolve_data_dir
+from fused_memory.config.schema import (
     DedupOutageDetectorConfig,
     FusedMemoryConfig,
 )
-from fused_memory.embedder.endpoint_probe import (  # noqa: E402  # debt: task 10130
-    EmbedderEndpointProbe,
-)
-from fused_memory.embedder.scope import (  # noqa: E402  # debt: task 10130
+from fused_memory.embedder.endpoint_probe import EmbedderEndpointProbe
+from fused_memory.embedder.scope import (
     ProjectRegistry,
     ScopeRules,
 )
-from fused_memory.embedder.width_guard import EmbedderWidthGuard  # noqa: E402  # debt: task 10130
-from fused_memory.embedder.width_sweep import WidthSweep  # noqa: E402  # debt: task 10130
-from fused_memory.middleware.project_prefix_registry import (  # noqa: E402  # debt: task 10130
-    ProjectPrefixRegistry,
-)
-from fused_memory.middleware.scope_violation_escalator import (  # noqa: E402  # debt: task 10130
-    ScopeViolationEscalator,
-)
-from fused_memory.middleware.task_interceptor import (  # noqa: E402  # debt: task 10130
-    TaskInterceptor,
-)
-from fused_memory.middleware.ticket_store import TicketStore  # noqa: E402  # debt: task 10130
-from fused_memory.models.invocation_ledger import (  # noqa: E402  # debt: task 10130
-    invocations_ledger_path,
-)
-from fused_memory.models.scope import (  # noqa: E402  # debt: task 10130
+from fused_memory.embedder.width_guard import EmbedderWidthGuard
+from fused_memory.embedder.width_sweep import WidthSweep
+from fused_memory.middleware.project_prefix_registry import ProjectPrefixRegistry
+from fused_memory.middleware.scope_violation_escalator import ScopeViolationEscalator
+from fused_memory.middleware.task_interceptor import TaskInterceptor
+from fused_memory.middleware.ticket_store import TicketStore
+from fused_memory.models.invocation_ledger import invocations_ledger_path
+from fused_memory.models.scope import (
     configured_known_projects_map,
     configured_primary_root,
 )
-from fused_memory.recon_state.audit_trail_rotation import (  # noqa: E402  # debt: task 10130
-    memory_service_archive,
-)
-from fused_memory.recon_state.consolidation_gate import (  # noqa: E402  # debt: task 10130
-    closure_exists_probe,
-)
-from fused_memory.recon_state.event_buffer import EventBuffer  # noqa: E402  # debt: task 10130
-from fused_memory.recon_state.journal import ReconciliationJournal  # noqa: E402  # debt: task 10130
-from fused_memory.recon_state.recon_ledger import ReconLedgerStore  # noqa: E402  # debt: task 10130
-from fused_memory.server.add_memory_replay import AddMemoryReplay  # noqa: E402  # debt: task 10130
-from fused_memory.server.background_loops import (  # noqa: E402  # debt: task 10130
+from fused_memory.recon_state.audit_trail_rotation import memory_service_archive
+from fused_memory.recon_state.consolidation_gate import closure_exists_probe
+from fused_memory.recon_state.event_buffer import EventBuffer
+from fused_memory.recon_state.journal import ReconciliationJournal
+from fused_memory.recon_state.recon_ledger import ReconLedgerStore
+from fused_memory.server.add_memory_replay import AddMemoryReplay
+from fused_memory.server.background_loops import (
     CHECKPOINT_INTERVAL,
     backfill_followup_holds_at_startup,
     collect_checkpoint_targets,
@@ -91,29 +68,21 @@ from fused_memory.server.background_loops import (  # noqa: E402  # debt: task 1
     start_remint_sweep,
     thread_monitor_loop,
 )
-from fused_memory.server.boundary_guards import (  # noqa: E402  # debt: task 10130
-    install_boundary_guards,
-)
-from fused_memory.server.logger_levels import apply_logger_levels  # noqa: E402  # debt: task 10130
-from fused_memory.server.markup_residue_spool import (  # noqa: E402  # debt: task 10130
-    MarkupResidueSpool,
-)
-from fused_memory.server.read_deadline import ReadDeadline  # noqa: E402  # debt: task 10130
-from fused_memory.server.related_notes import RelatedNotes  # noqa: E402  # debt: task 10130
-from fused_memory.server.tools import (  # noqa: E402
+from fused_memory.server.boundary_guards import install_boundary_guards
+from fused_memory.server.logger_levels import apply_logger_levels
+from fused_memory.server.markup_residue_spool import MarkupResidueSpool
+from fused_memory.server.read_deadline import ReadDeadline
+from fused_memory.server.related_notes import RelatedNotes
+from fused_memory.server.tools import (
     create_mcp_server,
     per_use_prefix_resolver,
 )
-from fused_memory.server.topic_cluster_store import (  # noqa: E402  # debt: task 10130
-    TopicClusterStore,
-)
-from fused_memory.server.triage_controller import open_or_baseline  # noqa: E402  # debt: task 10130
-from fused_memory.server.triage_writer import build_triage_writer  # noqa: E402  # debt: task 10130
-from fused_memory.server.unknown_argument_guard import (  # noqa: E402  # debt: task 10130
-    install_unknown_argument_guard,
-)
-from fused_memory.services.memory_service import MemoryService  # noqa: E402
-from fused_memory.services.write_journal import WriteJournal  # noqa: E402  # debt: task 10130
+from fused_memory.server.topic_cluster_store import TopicClusterStore
+from fused_memory.server.triage_controller import open_or_baseline
+from fused_memory.server.triage_writer import build_triage_writer
+from fused_memory.server.unknown_argument_guard import install_unknown_argument_guard
+from fused_memory.services.memory_service import MemoryService
+from fused_memory.services.write_journal import WriteJournal
 
 if TYPE_CHECKING:
     from shared.uuid_prefix_guard import PrefixResolver
@@ -2401,4 +2370,6 @@ def main():
 
 
 if __name__ == '__main__':
-    main()
+    from fused_memory.server.__main__ import run
+
+    run()

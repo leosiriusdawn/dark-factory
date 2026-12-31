@@ -80,7 +80,7 @@ add_memory(
 **Procedural Knowledge** (→ Mem0):
 ```
 add_memory(
-  content="To run the fused-memory server locally: 1) Start docker services (cd fused-memory/docker && docker-compose up -d), 2) cd fused-memory && uv run python -m fused_memory.server.main",
+  content="To run the fused-memory server locally: 1) Start docker services (cd fused-memory/docker && docker-compose up -d), 2) cd fused-memory && uv run python -m fused_memory.server",
   project_id="dark_factory",
   category="procedural_knowledge",
   agent_id="claude-interactive",

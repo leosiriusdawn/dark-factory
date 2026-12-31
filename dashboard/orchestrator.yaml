@@ -132,7 +132,7 @@ fused_memory:
     - "fused-memory"
     - "python"
     - "-m"
-    - "fused_memory.server.main"
+    - "fused_memory.server"
     - "--transport"
     - "http"
 

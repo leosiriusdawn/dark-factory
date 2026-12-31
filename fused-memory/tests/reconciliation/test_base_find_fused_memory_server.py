@@ -23,7 +23,7 @@ _DEFAULT_UV_STDIO = {
     'command': 'uv',
     'args': [
         'run', '--project', 'fused-memory',
-        'python', '-m', 'fused_memory.server.main',
+        'python', '-m', 'fused_memory.server',
     ],
 }
 
@@ -97,7 +97,7 @@ class TestFindFusedMemoryServerCandidates:
             'mcpServers': {
                 'fused-memory': {
                     'command': 'python',
-                    'args': ['-m', 'fused_memory.server.main'],
+                    'args': ['-m', 'fused_memory.server'],
                     'env': {'FOO': 'bar'},
                 }
             }
@@ -106,7 +106,7 @@ class TestFindFusedMemoryServerCandidates:
         result = _find_fused_memory_server(candidates=[valid_path])
         assert result == {
             'command': 'python',
-            'args': ['-m', 'fused_memory.server.main'],
+            'args': ['-m', 'fused_memory.server'],
             'env': {'FOO': 'bar'},
         }, f'Expected stdio config dict, got {result!r}.'
 
@@ -131,11 +131,11 @@ class TestReconCoreMcpServers:
     ):
         monkeypatch.setenv('OPENAI_API_KEY', 'sk-from-env')
         candidates = _mcp_json(tmp_path, {
-            'command': 'python', 'args': ['-m', 'fused_memory.server.main'], 'env': {'FOO': 'bar'},
+            'command': 'python', 'args': ['-m', 'fused_memory.server'], 'env': {'FOO': 'bar'},
         })
         assert recon_core_mcp_servers(candidates=candidates)['fused-memory'] == {
             'command': 'python',
-            'args': ['-m', 'fused_memory.server.main'],
+            'args': ['-m', 'fused_memory.server'],
             'env': {'FOO': 'bar', 'OPENAI_API_KEY': 'sk-from-env'},
         }
 

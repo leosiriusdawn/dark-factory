@@ -173,8 +173,8 @@ itself (the last passes `--drain`; see
 ### 2.2 fused-memory (shared, one process, three ports)
 
 A single long-lived process (typically `fused-memory.service`), one instance
-for the whole fleet. Entry: `fused-memory/src/fused_memory/server/main.py`
-`run_server()`. It binds **three HTTP servers in one process**:
+for the whole fleet. Entry: `fused-memory/src/fused_memory/server/__main__.py`,
+which runs `server/main.py`'s `run_server()`. It binds **three HTTP servers in one process**:
 
 - **`:8002`** — the primary MCP tool surface: Graphiti + Mem0 + Taskmaster,
   unified (see [DESIGN.md](DESIGN.md)).
