@@ -20,7 +20,7 @@ import pytest
 from _free_space_fakes import ScriptedFreeSpace
 from _git import run as _run
 from _git_fixtures import seed_repo
-from _merge_gate_drives import gate_reporter
+from _merge_gate_drives import dropped_files, gate_reporter, unmeasured_rows
 from _merge_lane_fakes import (
     FakeClock,
     FakeVerifier,
@@ -74,7 +74,6 @@ from orchestrator.git_run import WorktreeMissing
 from orchestrator.merge_lane.branch_resolution import resolve_queued_branch
 from orchestrator.merge_lane.gates import (
     POST_MERGE_EQUIVALENCE_FAILED_REASON_PREFIX,
-    DropGuardResult,
     _check_plan_files_touched_in_branch,
     _reverify_rebased_tree,
     note_queue_verified_main_tip,
@@ -115,7 +114,6 @@ from orchestrator.merge_lane.worker import (
     RealMergeItem,
     SpeculativeItem,
     SpeculativeMergeWorker,
-    _check_plan_targets_in_tree,
     _check_post_merge_equivalence,
     _classify_branch_presence,
     _is_speculation_race,
@@ -348,12 +346,11 @@ class TestCheckPlanTargetsInTree:
         assert merge_result.success
         assert merge_result.merge_commit is not None
         try:
-            result = await _check_plan_targets_in_tree(
+            dropped = await dropped_files(
                 merge_result.merge_commit, git_ops,
                 await git_ops.get_main_sha(),
             )
-            missing = result.dropped
-            assert missing == []
+            assert dropped == []
         finally:
             if merge_result.merge_worktree:
                 await git_ops.cleanup_merge_worktree(merge_result.merge_worktree)
@@ -385,12 +382,11 @@ class TestCheckPlanTargetsInTree:
         assert merge_result.success
         assert merge_result.merge_commit is not None
         try:
-            result = await _check_plan_targets_in_tree(
+            dropped = await dropped_files(
                 merge_result.merge_commit, git_ops,
                 await git_ops.get_main_sha(),
             )
-            missing = result.dropped
-            assert missing == []
+            assert dropped == []
         finally:
             if merge_result.merge_worktree:
                 await git_ops.cleanup_merge_worktree(merge_result.merge_worktree)
@@ -428,12 +424,11 @@ class TestCheckPlanTargetsInTree:
         assert merge_result.success
         assert merge_result.merge_commit is not None
         try:
-            result = await _check_plan_targets_in_tree(
+            dropped = await dropped_files(
                 merge_result.merge_commit, git_ops,
                 await git_ops.get_main_sha(),
             )
-            missing = result.dropped
-            assert missing == []
+            assert dropped == []
         finally:
             if merge_result.merge_worktree:
                 await git_ops.cleanup_merge_worktree(merge_result.merge_worktree)
@@ -476,9 +471,8 @@ class TestCheckPlanTargetsInTree:
             git_ops.project_root, main_sha=main_sha,
             branch_tip=task_tip, kept_tree_of=pre_drop_sha,
         )
-        result = await _check_plan_targets_in_tree(merge_sha, git_ops, main_sha)
-        missing = result.dropped
-        assert missing == ['dropped.py']
+        dropped = await dropped_files(merge_sha, git_ops, main_sha)
+        assert dropped == ['dropped.py']
 
     async def test_real_conflict_resolution_drop_is_flagged(
         self, git_ops: GitOps,
@@ -551,11 +545,10 @@ class TestCheckPlanTargetsInTree:
             # but leave other.py (present on both) alone.  Pass the real main
             # tip: contested.py is in branch_changed (the branch added it), so
             # it survives the main-side subtraction and stays flagged.
-            result = await _check_plan_targets_in_tree(
+            dropped = await dropped_files(
                 merge_sha, git_ops, await git_ops.get_main_sha(),
             )
-            missing = result.dropped
-            assert missing == ['contested.py']
+            assert dropped == ['contested.py']
         finally:
             await _run(
                 ['git', 'worktree', 'remove', str(merge_wt), '--force'],
@@ -575,12 +568,11 @@ class TestCheckPlanTargetsInTree:
         assert merge_result.success
         assert merge_result.merge_commit is not None
         try:
-            result = await _check_plan_targets_in_tree(
+            dropped = await dropped_files(
                 merge_result.merge_commit, git_ops,
                 await git_ops.get_main_sha(),
             )
-            missing = result.dropped
-            assert missing == []
+            assert dropped == []
         finally:
             if merge_result.merge_worktree:
                 await git_ops.cleanup_merge_worktree(merge_result.merge_worktree)
@@ -614,11 +606,11 @@ class TestCheckPlanTargetsInTree:
         # ── Sub-case 1: dropped is non-empty → structured WARNING ──────────
         caplog.clear()
         with caplog.at_level(logging.WARNING, logger='orchestrator.merge_lane'):
-            result = await _check_plan_targets_in_tree(
+            dropped = await dropped_files(
                 merge_sha, git_ops, main_sha, task_id='warn-test',
             )
-        assert result.dropped == ['dropped.py'], (
-            f'Unexpected dropped: {result.dropped!r}'
+        assert dropped == ['dropped.py'], (
+            f'Unexpected dropped: {dropped!r}'
         )
 
         warn_records = [r for r in caplog.records if r.levelno >= logging.WARNING]
@@ -645,13 +637,13 @@ class TestCheckPlanTargetsInTree:
         try:
             caplog.clear()
             with caplog.at_level(logging.WARNING, logger='orchestrator.merge_lane'):
-                result2 = await _check_plan_targets_in_tree(
+                dropped2 = await dropped_files(
                     merge_result2.merge_commit, git_ops,
                     await git_ops.get_main_sha(),
                     task_id='warn-test-empty',
                 )
-            assert result2.dropped == [], (
-                f'Expected empty dropped, got {result2.dropped!r}'
+            assert dropped2 == [], (
+                f'Expected empty dropped, got {dropped2!r}'
             )
             new_warn = [r for r in caplog.records if r.levelno >= logging.WARNING]
             assert not new_warn, (
@@ -708,14 +700,14 @@ class TestCheckPlanTargetsInTree:
         assert merge_result.success
         assert merge_result.merge_commit is not None
         try:
-            result = await _check_plan_targets_in_tree(
+            dropped = await dropped_files(
                 merge_result.merge_commit, git_ops,
                 await git_ops.get_main_sha(),
                 task_id='drop-gitignore',
             )
-            assert result.dropped == [], (
+            assert dropped == [], (
                 f'Gitignored path must not be flagged as dropped; '
-                f'got {result.dropped!r}'
+                f'got {dropped!r}'
             )
         finally:
             if merge_result.merge_worktree:
@@ -773,14 +765,14 @@ class TestCheckPlanTargetsInTree:
         assert merge_result.success
         assert merge_result.merge_commit is not None
         try:
-            result = await _check_plan_targets_in_tree(
+            dropped = await dropped_files(
                 merge_result.merge_commit, git_ops,
                 await git_ops.get_main_sha(),
                 task_id='drop-branch-del',
             )
-            assert result.dropped == [], (
+            assert dropped == [], (
                 f'Prereq-deleted file must not be flagged as dropped; '
-                f'got {result.dropped!r}'
+                f'got {dropped!r}'
             )
         finally:
             if merge_result.merge_worktree:
@@ -838,14 +830,14 @@ class TestCheckPlanTargetsInTree:
         assert merge_result.success
         assert merge_result.merge_commit is not None
         try:
-            result = await _check_plan_targets_in_tree(
+            dropped = await dropped_files(
                 merge_result.merge_commit, git_ops,
                 await git_ops.get_main_sha(),
                 task_id='drop-amend-del',
             )
-            assert result.dropped == [], (
+            assert dropped == [], (
                 f'Amend-deleted file must not be flagged as dropped; '
-                f'got {result.dropped!r}'
+                f'got {dropped!r}'
             )
         finally:
             if merge_result.merge_worktree:
@@ -908,12 +900,12 @@ class TestCheckPlanTargetsInTree:
                 f'expected merge to drop old/ast.rs; raw drop set: {raw_out!r}'
             )
 
-            result = await _check_plan_targets_in_tree(
+            dropped = await dropped_files(
                 merge_result.merge_commit, git_ops, main_sha,
                 task_id='sibling-move',
             )
-            assert result.dropped == [], (
-                f'sibling-moved file must not be flagged; got {result.dropped!r}'
+            assert dropped == [], (
+                f'sibling-moved file must not be flagged; got {dropped!r}'
             )
         finally:
             if merge_result.merge_worktree:
@@ -952,15 +944,16 @@ class TestCheckPlanTargetsInTree:
             git_ops.project_root, main_sha=main_sha,
             branch_tip=task_tip, kept_tree_of=main_sha,
         )
-        result = await _check_plan_targets_in_tree(
+        dropped = await dropped_files(
             merge_sha, git_ops, main_sha, task_id='genuine-drop',
         )
-        assert result.dropped == ['feature.py']
+        assert dropped == ['feature.py']
 
-    async def test_drop_guard_fails_open_on_bad_main_sha(
-        self, git_ops: GitOps, caplog: pytest.LogCaptureFixture,
+    async def test_drop_guard_passes_and_records_a_bad_main_sha(
+        self, git_ops: GitOps, tmp_path: Path,
     ):
-        """A merge-base failure (bogus main_sha) fails open → no drops flagged."""
+        """A merge-base failure (bogus main_sha) flags no drop and leaves one row."""
+        store = EventStore(tmp_path / 'runs.db', run_id='drop-guard')
         worktree = (await git_ops.create_worktree('failopen-drop')).path
         (worktree / 'f.py').write_text('f = 1\n')
         task_tip = await git_ops.commit(worktree, 'Add f.py')
@@ -970,35 +963,32 @@ class TestCheckPlanTargetsInTree:
             branch_tip=task_tip, kept_tree_of=task_tip,
         )
 
-        with caplog.at_level(logging.WARNING, logger='orchestrator.merge_lane'):
-            result = await _check_plan_targets_in_tree(
-                merge_sha, git_ops, 'definitely-not-a-ref', task_id='failopen-drop',
-            )
-        assert result.dropped == []
-        warnings = [r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING]
-        assert any('merge-base' in m and 'failing open' in m for m in warnings), warnings
+        dropped = await dropped_files(
+            merge_sha, git_ops, 'definitely-not-a-ref', event_store=store,
+        )
 
-    async def test_drop_guard_fails_open_when_merge_commit_has_no_second_parent(
-        self, git_ops: GitOps, caplog: pytest.LogCaptureFixture,
+        assert dropped == []
+        [row] = unmeasured_rows(store)
+        assert (row['probe'], row['disposition']) == ('drop_guard.merge_base', 'pass')
+        assert 'definitely-not-a-ref' in row['reason']
+
+    async def test_drop_guard_passes_and_records_a_merge_commit_with_no_second_parent(
+        self, git_ops: GitOps, tmp_path: Path,
     ):
-        """A single-parent commit names no merged tip → WARNING, fail open."""
+        """A single-parent commit names no merged tip: no drop, and one row."""
+        store = EventStore(tmp_path / 'runs.db', run_id='drop-guard')
         worktree = (await git_ops.create_worktree('no-second-parent')).path
         (worktree / 'f.py').write_text('f = 1\n')
         single_parent_tip = await git_ops.commit(worktree, 'Add f.py')
         assert single_parent_tip
 
-        with caplog.at_level(logging.WARNING, logger='orchestrator.merge_lane'):
-            result = await _check_plan_targets_in_tree(
-                single_parent_tip, git_ops, await git_ops.get_main_sha(),
-                task_id='no-second-parent',
-            )
+        dropped = await dropped_files(
+            single_parent_tip, git_ops, await git_ops.get_main_sha(), event_store=store,
+        )
 
-        assert result.dropped == []
-        warnings = [r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING]
-        assert any(
-            'second parent' in m and 'failing open' in m and 'no-second-parent' in m
-            for m in warnings
-        ), warnings
+        assert dropped == []
+        [row] = unmeasured_rows(store)
+        assert (row['probe'], row['disposition']) == ('drop_guard.second_parent', 'pass')
 
 
 @pytest.mark.asyncio
@@ -1446,65 +1436,10 @@ class TestMergeLaneSingleRequest:
     async def test_blocks_when_merge_drops_plan_target(
         self, git_ops: GitOps, config: OrchestratorConfig,
     ):
-        """The lane blocks and surfaces a clear reason on a real drop.
+        """The lane drives the real detector, blocks on a drop and does not advance main.
 
-        Drop semantics: file was on task HEAD but is absent from the
-        merge commit. Reproducing a real conflict-time drop in a unit
-        test is awkward, so we mock the detector to simulate the drop
-        and verify the lane's handling (reason text, no advance).
-        """
-        worktree = await _make_branch_with_files(
-            git_ops, 'drop-guard-task',
-            {
-                'kept.py': 'kept = True\n',
-                'dropped.py': 'dropped = True\n',
-            },
-            'Add kept + dropped',
-        )
-
-        artifacts = TaskArtifacts(worktree)
-        artifacts.init('drop-guard', 'Drop guard', 'desc')
-        artifacts.write_plan({
-            'files': ['kept.py', 'dropped.py'],
-            'modules': [],
-            'steps': [],
-        })
-
-        queue: asyncio.Queue[MergeRequest] = asyncio.Queue()
-        lane = make_lane(git_ops, queue)
-
-        async def _fake_drop_check(*_args, **_kwargs):
-            return DropGuardResult(dropped=['dropped.py'])
-
-        with patch(
-            'orchestrator.merge_lane.worker._check_plan_targets_in_tree',
-            _fake_drop_check,
-        ):
-            req = _make_request('drop-guard', 'drop-guard-task', worktree, config)
-            outcome = await merge_through_lane(lane, queue, req)
-
-        assert outcome.status == 'blocked'
-        assert 'dropped.py' in outcome.reason
-        assert 'plan target' in outcome.reason.lower()
-
-        # Main must NOT have advanced — drop-guard fires before advance_main
-        _, main_files, _ = await _run(
-            ['git', 'ls-tree', '-r', '--name-only', 'main'],
-            cwd=git_ops.project_root,
-        )
-        assert 'kept.py' not in main_files
-
-    async def test_blocks_when_merge_drops_plan_target_real_detector(
-        self, git_ops: GitOps, config: OrchestratorConfig,
-    ):
-        """The lane drives the real detector and blocks on a synthesised drop.
-
-        Companion to ``test_blocks_when_merge_drops_plan_target``: that test
-        mocks the detector to pin the reason-text contract; this one leaves
-        the detector in place and mocks ``git_ops.merge_to_main`` so a
-        future refactor of the wiring (argument order, return-value
-        interpretation) cannot pass both tests while silently breaking the
-        guard in production.
+        ``git_ops.merge_to_main`` is mocked to return a merge whose resolution
+        dropped a file, because a real conflict-time drop is awkward to stage.
         """
         worktree = (await git_ops.create_worktree('drop-guard-real')).path
         (worktree / 'retained.py').write_text('retained = 1\n')
@@ -1553,6 +1488,7 @@ class TestMergeLaneSingleRequest:
         assert outcome.status == 'blocked'
         assert 'dropped.py' in outcome.reason
         assert 'plan target' in outcome.reason.lower()
+        assert await git_ops.get_main_sha() == main_sha
 
     async def test_already_merged_honors_snapshot_tip(
         self, git_ops: GitOps, config: OrchestratorConfig,

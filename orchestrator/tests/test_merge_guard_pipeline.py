@@ -37,12 +37,13 @@ import sqlite3
 import time
 from pathlib import Path
 from typing import Literal
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock
 
 import pytest
 from _git import run as _run
 from _git_fixtures import seed_repo
 from _live_merge_worker import REAL_GIT_MERGE_RESULT_TIMEOUT, running_merge_worker
+from _merge_gate_drives import unmeasured_rows
 from _merge_lane_fakes import lane_scene_config, remerge_on_main
 from _orch_helpers import make_placeholder_future, wait_responsive
 from _resolution_merges import resolution_merge
@@ -53,7 +54,6 @@ from orchestrator.artifacts import TaskArtifacts
 from orchestrator.config import GitConfig, OrchestratorConfig
 from orchestrator.event_store import EventStore
 from orchestrator.git_ops import GitOps, MergeResult
-from orchestrator.merge_lane.gates import DropGuardResult
 from orchestrator.merge_lane.intake_buffers import MergeIntake
 from orchestrator.merge_lane.worker import (
     DROPPED_PLAN_TARGETS_REASON_PREFIX,
@@ -846,8 +846,9 @@ class TestClassifyAndMergeSpeculativeWorker:
     async def test_drop_guard_uses_passed_base_sha(
         self, git_ops: GitOps, config: OrchestratorConfig, tmp_path: Path,
     ):
-        """The base_sha parameter — not some internally-recomputed value —
-        must reach _check_plan_targets_in_tree as its main_sha argument."""
+        """The base_sha parameter, not some internally recomputed main, is what
+        the drop guard measures against: a sha git cannot read leaves the
+        guard's merge-base probe unmeasured, and the row names that sha."""
         from orchestrator.merge_lane.worker import classify_and_merge
 
         worktree = await _make_branch_with_file(
@@ -855,30 +856,20 @@ class TestClassifyAndMergeSpeculativeWorker:
         )
         custom_base_sha = 'deadbeef' * 5  # 40 hex chars; deliberately not real main
 
-        captured_base_shas: list[str] = []
-
-        async def _spy_check_plan_targets(
-            merge_commit_sha, git_ops_arg, main_sha, *, task_id=None,
-        ):
-            captured_base_shas.append(main_sha)
-            return DropGuardResult(dropped=[])
-
         es = _make_event_store(tmp_path)
         queue: asyncio.Queue[MergeRequest] = asyncio.Queue()
         worker = SpeculativeMergeWorker(git_ops, queue, event_store=es)
         req = _make_request('dropguard-base-1', 'dropguard-base-1', worktree, config)
 
-        with patch(
-            'orchestrator.merge_lane.worker._check_plan_targets_in_tree',
-            _spy_check_plan_targets,
-        ):
-            result = await classify_and_merge(
-                worker, req, custom_base_sha, speculative=False,
-                started_monotonic=time.monotonic(),
-            )
+        result = await classify_and_merge(
+            worker, req, custom_base_sha, speculative=False,
+            started_monotonic=time.monotonic(),
+        )
 
         assert isinstance(result, MergedOk)
-        assert captured_base_shas == [custom_base_sha]
+        [row] = unmeasured_rows(es)
+        assert row['probe'] == 'drop_guard.merge_base'
+        assert custom_base_sha in row['reason']
 
         if result.merge_wt:
             await git_ops.cleanup_merge_worktree(result.merge_wt)

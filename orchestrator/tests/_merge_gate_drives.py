@@ -5,7 +5,9 @@ from __future__ import annotations
 from typing import Any
 
 from orchestrator.event_store import EventStore, EventType
+from orchestrator.git_ops import GitOps
 from orchestrator.merge_lane.gate_measurement import GateSettler, GateUnmeasuredReporter
+from orchestrator.merge_lane.gates import files_dropped_by_merge
 
 
 def gate_reporter(event_store: EventStore | None = None) -> GateUnmeasuredReporter:
@@ -21,3 +23,18 @@ def gate_settler(
 def unmeasured_rows(event_store: EventStore) -> list[dict[str, Any]]:
     """The data of every ``merge_gate_unmeasured`` row, oldest first."""
     return [row['data'] for row in event_store.fetch_events_by_type(EventType.merge_gate_unmeasured)]
+
+
+async def dropped_files(
+    merge_sha: str,
+    git_ops: GitOps,
+    main_sha: str,
+    *,
+    task_id: str | None = None,
+    event_store: EventStore | None = None,
+) -> list[str]:
+    """What the drop guard finds in merge *merge_sha*, settled as the lane settles it."""
+    return await files_dropped_by_merge(
+        merge_sha, git_ops, main_sha,
+        settler=gate_settler(event_store, task_id=task_id), task_id=task_id,
+    )

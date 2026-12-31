@@ -438,7 +438,7 @@ async def test_an_unreadable_merged_blob_keeps_the_relocation_flagged(
 
     assert 'b.py' in _blocked_reason(outcome)
     assert any(
-        message.startswith(f'post-merge-equiv: merged blob {scene.landed}:b.py unreadable (rc=128')
+        message.startswith(f'post-merge-equiv: reading merged blob {scene.landed}:b.py failed (rc=128')
         for message in _warnings(caplog)
     ), _warnings(caplog)
 
@@ -463,7 +463,7 @@ async def test_a_working_tree_file_cannot_stand_in_for_a_dropped_relocation(
     assert 'b.py' in _blocked_reason(outcome)
     assert any(
         message.startswith(
-            f'post-merge-equiv: merged path {scene.landed}:b.py resolves to no blob (rc=128'
+            f'post_merge_equivalence: merged path {scene.landed}:b.py resolves to no blob'
         )
         for message in _warnings(caplog)
     ), _warnings(caplog)

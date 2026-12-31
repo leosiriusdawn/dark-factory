@@ -33,25 +33,25 @@ in this dedicated file rather than in the 24k-line ``test_merge_queue.py``
 (its docstring, L29-30/36-39: real-git tests plus keeping hot
 ``merge_queue.py`` out of this task's lock scope).  They import the guard
 from ``orchestrator.merge_lane.gates`` DIRECTLY, never through the
-``orchestrator.merge_lane.worker`` shim.  The only deviation from pure real-git
-is :class:`_RunSpy`, used narrowly for the one property real git will not
-produce on demand: a non-zero rc from a specific git subcommand.
+``orchestrator.merge_lane.worker`` shim.  A non-zero rc from a specific git
+subcommand, which real git will not produce on demand, is injected by the
+PATH shim :func:`_git_faults.fail_git_argv`.
 """
 
 from __future__ import annotations
 
-import logging
-from collections.abc import Callable, Sequence
 from pathlib import Path
 
 import pytest
 from _git import run as _run
+from _git_faults import fail_git_argv
 from _git_fixtures import seed_repo
+from _merge_gate_drives import dropped_files, unmeasured_rows
 from _resolution_merges import resolution_merge
 
 from orchestrator.config import GitConfig
+from orchestrator.event_store import EventStore
 from orchestrator.git_ops import GitOps
-from orchestrator.merge_lane.gates import _check_plan_targets_in_tree
 
 pytestmark = pytest.mark.medium
 
@@ -87,38 +87,6 @@ def git_config() -> GitConfig:
 @pytest.fixture
 def git_ops(git_config: GitConfig, git_repo: Path) -> GitOps:
     return GitOps(git_config, git_repo)
-
-
-# ---------------------------------------------------------------------------
-# _RunSpy — this file's one, narrowly-scoped deviation from pure real-git
-# ---------------------------------------------------------------------------
-
-
-class _RunSpy:
-    """Delegating wrapper around ``merge_gates._run`` with fault injection.
-
-    One guard property is invisible to a pure real-git test: what the
-    guard does when a specific git subcommand returns a non-zero rc, which
-    real git will not produce on demand.  *fail_when* is a predicate over
-    the argv list; a command it matches returns ``(128, '', <fatal>)``
-    WITHOUT being executed.  Everything else delegates to the real
-    ``_run``, so the surrounding repository work stays real.
-
-    Modelled on ``test_merge_gates_plan_files_rename.py::_RunSpy`` minus
-    its ``calls``/``count`` arm, which this file has no use for.
-    """
-
-    def __init__(
-        self, fail_when: Callable[[Sequence[str]], bool] | None = None,
-    ) -> None:
-        self._fail_when = fail_when
-
-    async def __call__(
-        self, cmd: list[str], cwd: Path | None = None, **kwargs,
-    ) -> tuple[int, str, str]:
-        if self._fail_when is not None and self._fail_when(cmd):
-            return 128, '', 'fatal: injected failure (test fault injection)\n'
-        return await _run(cmd, cwd, **kwargs)
 
 
 # ---------------------------------------------------------------------------
@@ -240,13 +208,13 @@ class TestDropGuardRenameAwareness:
                 f'expected merge to drop pkg/a.py; raw drop set: {raw_out!r}'
             )
 
-            result = await _check_plan_targets_in_tree(
+            dropped = await dropped_files(
                 merge_result.merge_commit, git_ops, main_sha,
                 task_id='drop-rename',
             )
-            assert result.dropped == [], (
+            assert dropped == [], (
                 f'a relocated file the branch modified must not be flagged; '
-                f'got {result.dropped!r}'
+                f'got {dropped!r}'
             )
         finally:
             if merge_result.merge_worktree:
@@ -289,23 +257,23 @@ class TestDropGuardRenameAwareness:
             git_ops.project_root, main_sha=main_sha,
             branch_tip=task_head, kept_tree_of=main_sha,
         )
-        result = await _check_plan_targets_in_tree(
+        dropped = await dropped_files(
             merge_sha, git_ops, main_sha, task_id='drop-genuine',
         )
-        assert result.dropped == ['pkg/a.py'], (
+        assert dropped == ['pkg/a.py'], (
             f'a genuine delete with no pairable rename must still be '
-            f'flagged; got {result.dropped!r}'
+            f'flagged; got {dropped!r}'
         )
 
-    async def test_drop_guard_rename_map_git_error_fails_open(
-        self, git_ops: GitOps, caplog, monkeypatch,
+    async def test_drop_guard_rename_map_git_error_passes_and_is_recorded(
+        self, git_ops: GitOps, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
     ):
-        """A failing rename-pair diff fails OPEN, loudly.
+        """An unreadable rename map leaves the whole guard unmeasured, which passes.
 
-        Uniform with the guard's four existing ``rc != 0`` arms and with
-        its stated policy: flagging a phantom drop on a transient git
-        error is worse than missing a real one.
+        Flagging a phantom drop on a transient git error is worse than
+        missing a real one.
         """
+        store = EventStore(tmp_path / 'runs.db', run_id='drop-guard')
         await _commit_base_module(git_ops)
         wt, _task_head = await _branch_modifies_the_module(
             git_ops, 'drop-rename-failopen',
@@ -317,31 +285,17 @@ class TestDropGuardRenameAwareness:
         assert merge_result.success
         assert merge_result.merge_commit is not None
         try:
-            spy = _RunSpy(
-                fail_when=lambda cmd: '--name-status' in cmd and '-M' in cmd,
-            )
-            monkeypatch.setattr('orchestrator.merge_lane.gates.run_in_worktree_triple', spy)
+            fail_git_argv(monkeypatch, tmp_path / 'bin', 'diff -M --name-status *')
 
-            with caplog.at_level(
-                logging.WARNING, logger='orchestrator.merge_lane',
-            ):
-                result = await _check_plan_targets_in_tree(
-                    merge_result.merge_commit, git_ops, main_sha,
-                    task_id='drop-rename-failopen',
-                )
+            dropped = await dropped_files(
+                merge_result.merge_commit, git_ops, main_sha, event_store=store,
+            )
 
-            assert result.dropped == [], (
-                f'an unreadable rename map must fail open; got '
-                f'{result.dropped!r}'
+            assert dropped == []
+            [row] = unmeasured_rows(store)
+            assert (row['probe'], row['rc'], row['disposition']) == (
+                'drop_guard.rename_pairs', 128, 'pass',
             )
-            warnings = '\n'.join(
-                r.getMessage() for r in caplog.records
-                if r.levelno >= logging.WARNING
-            )
-            assert 'rename-pair diff' in warnings, (
-                f'fail-open must name the failed command; got {warnings!r}'
-            )
-            assert 'failing open' in warnings, warnings
         finally:
             if merge_result.merge_worktree:
                 await git_ops.cleanup_merge_worktree(merge_result.merge_worktree)
@@ -440,24 +394,24 @@ class TestDropGuardSuppressionIsContentVerified:
             for ln in ns_out.splitlines()
         ), f'expected a pairable rename; got {ns_out!r}'
 
-        result = await _check_plan_targets_in_tree(
+        dropped = await dropped_files(
             merge_sha, git_ops, main_sha, task_id='drop-discarded',
         )
-        assert result.dropped == ['pkg/a.py'], (
+        assert dropped == ['pkg/a.py'], (
             f'a relocation that discarded the branch edit is a real drop; '
-            f'got {result.dropped!r}'
+            f'got {dropped!r}'
         )
 
-    async def test_drop_guard_content_probe_git_error_fails_closed(
-        self, git_ops: GitOps, caplog, monkeypatch,
+    async def test_drop_guard_content_probe_git_error_flags_and_is_recorded(
+        self, git_ops: GitOps, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
     ):
         """An unverifiable survival claim must NOT suppress.
 
         Note this is the OPPOSITE direction from
-        ``test_drop_guard_rename_map_git_error_fails_open``, deliberately.
-        An unreadable RENAME MAP means the guard cannot tell a rename from
-        a drop at all, so the whole guard degrades and fails open, uniform
-        with its four existing ``rc != 0`` arms.  An unverifiable CONTENT
+        ``test_drop_guard_rename_map_git_error_passes_and_is_recorded``,
+        deliberately.  An unreadable RENAME MAP means the guard cannot tell a
+        rename from a drop at all, so the whole guard is unmeasured and passes,
+        like its other whole-gate arms.  An unverifiable CONTENT
         PROBE means only that this ONE suppression is unproven; declining
         it falls back to the pre-change ``flag`` behaviour, which by
         construction cannot introduce a false block relative to main.
@@ -472,19 +426,15 @@ class TestDropGuardSuppressionIsContentVerified:
             git_ops, task_head, main_sha,
         )
 
-        spy = _RunSpy(fail_when=lambda cmd: 'apply' in cmd)
-        monkeypatch.setattr('orchestrator.merge_lane.gates.run_in_worktree_triple', spy)
+        store = EventStore(tmp_path / 'runs.db', run_id='drop-guard')
+        fail_git_argv(monkeypatch, tmp_path / 'bin', 'apply *')
 
-        with caplog.at_level(
-            logging.WARNING, logger='orchestrator.merge_lane',
-        ):
-            result = await _check_plan_targets_in_tree(
-                merge_sha, git_ops, main_sha, task_id='drop-probe-error',
-            )
+        dropped = await dropped_files(merge_sha, git_ops, main_sha, event_store=store)
 
-        assert result.dropped == ['pkg/a.py'], (
-            f'an unverifiable content probe must not suppress; got '
-            f'{result.dropped!r}'
+        assert dropped == ['pkg/a.py']
+        [row] = unmeasured_rows(store)
+        assert (row['probe'], row['rc'], row['disposition']) == (
+            'drop_guard.delta_survival', 128, 'flag',
         )
 
 
@@ -580,13 +530,13 @@ class TestDropGuardBinaryRename:
                 f'expected merge to drop pkg/a.bin; raw drop set: {raw_out!r}'
             )
 
-            result = await _check_plan_targets_in_tree(
+            dropped = await dropped_files(
                 merge_result.merge_commit, git_ops, main_sha,
                 task_id='drop-bin',
             )
-            assert result.dropped == [], (
+            assert dropped == [], (
                 f'a relocated binary whose bytes survived must not be '
-                f'flagged; got {result.dropped!r}'
+                f'flagged; got {dropped!r}'
             )
         finally:
             if merge_result.merge_worktree:
@@ -661,10 +611,10 @@ class TestDropGuardBinaryRename:
             for ln in ns_out.splitlines()
         ), f'expected a pairable rename; got {ns_out!r}'
 
-        result = await _check_plan_targets_in_tree(
+        dropped = await dropped_files(
             merge_sha, git_ops, main_sha, task_id='drop-bin-lost',
         )
-        assert result.dropped == ['pkg/a.bin'], (
+        assert dropped == ['pkg/a.bin'], (
             f'a relocation that discarded the branch bytes is a real drop; '
-            f'got {result.dropped!r}'
+            f'got {dropped!r}'
         )
