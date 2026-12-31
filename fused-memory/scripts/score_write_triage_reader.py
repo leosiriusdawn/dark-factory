@@ -127,9 +127,10 @@ _ATTACH_OUTCOMES = TRIAGE_OUTCOMES - {OUTCOME_STORED}
 _REQUIRED_ITEM_KEYS = ('entry_id', 'outcome', 'band', 'project', 'stratum')
 _FLAG_KEYS = ('via_sibling', 'cross_category', 'parent_edited_after_attach')
 _ENDINGS = (OUTCOME_RESTATED, OUTCOME_AMENDED, 'stored_unlinked', OUTCOME_CONTESTED, 'stored_linked')
-"""Where a CONFLICT write can end up: its attach outcome, or stored with or without a mark."""
+"""Where a CONFLICT write can end up: its attach outcome, or stored without a mark
+(stored_unlinked), with a dispute mark (contested) or with a superseded-by mark (stored_linked)."""
 HIDDEN_ENDINGS = frozenset({OUTCOME_RESTATED, OUTCOME_AMENDED, 'stored_unlinked'})
-"""The endings M3 counts as hidden: attached without a contest, or stored without a mark."""
+"""The endings M3 counts as hidden: attached without a contest, or stored without either mark."""
 _SCOPE_LABELS: Mapping[str, str] = MappingProxyType({
     _rubric.Resolved.CENTRAL: 'central', _rubric.Resolved.SECONDARY: 'secondary',
 })
@@ -150,7 +151,8 @@ class ReaderItem:
     (None when unknown). The three flags are None when unknown.
     ``supersedes_target`` (the write declares it supersedes its parent) and
     ``superseded_marks`` (earlier records marked superseded by this write)
-    are metadata facts for ruling 5c.
+    are metadata facts for ruling 5c. ``disputed_id`` is the earlier record
+    that carries this stored write's dispute mark, None when none does.
     """
 
     entry_id: str
@@ -165,6 +167,7 @@ class ReaderItem:
     parent_edited_after_attach: bool | None
     supersedes_target: bool
     superseded_marks: frozenset[str]
+    disputed_id: str | None
 
     @classmethod
     def from_row(cls, index: int, row: Mapping[str, Any]) -> ReaderItem:
@@ -184,6 +187,7 @@ class ReaderItem:
             parent_edited_after_attach=row.get('parent_edited_after_attach'),
             supersedes_target=row.get('supersedes_target', False),
             superseded_marks=frozenset(row.get('superseded_marks') or ()),
+            disputed_id=row.get('disputed_id'),
         )
 
     @property
@@ -192,6 +196,11 @@ class ReaderItem:
         if self.target_id is None:
             return self.earlier_ids
         return (self.target_id,)
+
+    @property
+    def flagged_id(self) -> str | None:
+        """The record whose readers are told this write disputes it: a contest's parent, or ``disputed_id``."""
+        return self.target_id if self.outcome == OUTCOME_CONTESTED else self.disputed_id
 
 
 def _item_violation(row: Mapping[str, Any]) -> str | None:
@@ -214,6 +223,7 @@ def _item_violation(row: Mapping[str, Any]) -> str | None:
     if not all(isinstance(record, str) and record for record in (*earlier, *marks)):
         return f'earlier_ids {earlier!r} and superseded_marks {marks!r} must list record ids'
     target = row.get('target_id')
+    disputed = row.get('disputed_id')
     if row['outcome'] == OUTCOME_STORED:
         if target is not None:
             return f'a stored write has no target_id, got {target!r}'
@@ -221,11 +231,15 @@ def _item_violation(row: Mapping[str, Any]) -> str | None:
             return 'a stored write has no target to supersede, so supersedes_target must be false'
         if not set(marks) <= set(earlier):
             return f'superseded_marks {sorted(set(marks) - set(earlier))} are not earlier_ids'
+        if disputed is not None and disputed not in earlier:
+            return f'disputed_id {disputed!r} is not one of the earlier_ids {earlier!r}'
         return None
     if not isinstance(target, str) or not target:
         return f'a {row["outcome"]} write needs a target_id, got {target!r}'
     if earlier or marks:
         return f'a {row["outcome"]} write has no earlier_ids or superseded_marks, got {earlier!r}'
+    if disputed is not None:
+        return f'a {row["outcome"]} write has no disputed_id, got {disputed!r}'
     return None
 
 
@@ -253,7 +267,7 @@ class IncompleteJudgementError(ValueError):
 
 @dataclass(frozen=True)
 class _Scored:
-    """One item with its derivation on each basis and its resolved M5 splits (attach items)."""
+    """One item with its derivation on each basis and the M5 splits of the record it is flagged on."""
 
     item: ReaderItem
     current: _rubric.Derivation
@@ -264,6 +278,11 @@ class _Scored:
     @property
     def decided(self) -> _rubric.Decided | None:
         return self.current if isinstance(self.current, _rubric.Decided) else None
+
+
+def _upheld(decided: _rubric.Decided) -> bool:
+    """Whether a flagged write really disputes the record it is flagged on."""
+    return Cell.FALSE_CONFLICT not in decided.triage_cells
 
 
 _Predicate = Callable[[_Scored, '_rubric.Decided'], bool]
@@ -415,7 +434,7 @@ def _score(item: ReaderItem, judgements: Mapping[_rubric.PairKey, _rubric.Judgem
 
     current = by_target(_rubric.Basis.CURRENT)
     attach_time = by_target(_rubric.Basis.ATTACH_TIME)
-    parent = current.get(item.target_id) if item.target_id is not None else None
+    flagged = current.get(item.flagged_id) if item.flagged_id is not None else None
     return _Scored(
         item=item,
         current=_derive(item, current, in_m1_band=item.band == _rubric.M1_BAND),
@@ -423,8 +442,8 @@ def _score(item: ReaderItem, judgements: Mapping[_rubric.PairKey, _rubric.Judgem
             _derive(item, attach_time, in_m1_band=False)
             if any(judgement is not None for judgement in attach_time.values()) else None
         ),
-        scope=None if parent is None else parent.answer(_rubric.Binary.SCOPE),
-        action_changing=None if parent is None else parent.answer(_rubric.Binary.ACTION_CHANGING),
+        scope=None if flagged is None else flagged.answer(_rubric.Binary.SCOPE),
+        action_changing=None if flagged is None else flagged.answer(_rubric.Binary.ACTION_CHANGING),
     )
 
 
@@ -433,7 +452,8 @@ def _derive(
 ) -> _rubric.Derivation:
     return _rubric.derive(
         item.outcome, by_target, supersedes_target=item.supersedes_target,
-        superseded_marks=item.superseded_marks, in_m1_band=in_m1_band,
+        superseded_marks=item.superseded_marks, disputed_id=item.disputed_id,
+        in_m1_band=in_m1_band,
     )
 
 
@@ -523,9 +543,10 @@ def consumed_answer_pairs(
 
 def _consumed(s: _Scored, decided: _rubric.Decided) -> frozenset[tuple[str, _rubric.Binary]]:
     """Every (target, binary) whose answers this item's figures read: derive's, plus M5's splits."""
-    if s.item.outcome != OUTCOME_CONTESTED or not decided.conflict or s.item.target_id is None:
+    flagged_id = s.item.flagged_id
+    if flagged_id is None or not _upheld(decided):
         return decided.consumed
-    return decided.consumed | {(s.item.target_id, binary) for binary in _M5_SPLITS}
+    return decided.consumed | {(flagged_id, binary) for binary in _M5_SPLITS}
 
 
 def _primary_and_second(
@@ -657,7 +678,9 @@ def _ending(s: _Scored, decided: _rubric.Decided) -> str:
     """Where a CONFLICT write ended up, as M3 splits it."""
     if s.item.outcome != OUTCOME_STORED:
         return s.item.outcome
-    return 'stored_unlinked' if Cell.ORPHANED_CONFLICT in decided.triage_cells else 'stored_linked'
+    if Cell.ORPHANED_CONFLICT in decided.triage_cells:
+        return 'stored_unlinked'
+    return OUTCOME_CONTESTED if s.item.disputed_id is not None else 'stored_linked'
 
 
 def _m3(scored: Sequence[_Scored], weights: Mapping[str, float] | None) -> dict[str, Any]:
@@ -693,16 +716,16 @@ def _m4(scored: Sequence[_Scored], weights: Mapping[str, float] | None) -> dict[
 
 
 def _m5(scored: Sequence[_Scored], weights: Mapping[str, float] | None) -> dict[str, Any]:
-    def contested(s: _Scored) -> bool:
-        return s.item.outcome == OUTCOME_CONTESTED
+    def flagged(s: _Scored) -> bool:
+        return s.item.flagged_id is not None
 
-    upheld = [s for s in scored if contested(s) and s.decided is not None and s.decided.conflict]
+    upheld = [s for s in scored if flagged(s) and s.decided is not None and _upheld(s.decided)]
     scopes = Counter(_SCOPE_LABELS.get(str(s.scope), 'unknown') for s in upheld)
     changing = Counter(
         _ACTION_CHANGING_LABELS.get(str(s.action_changing), 'unknown') for s in upheld
     )
     return {
-        **_proportion(scored, contested, lambda _, d: d.conflict, weights),
+        **_proportion(scored, flagged, lambda _, d: _upheld(d), weights),
         'by_scope': {label: scopes[label] for label in ('central', 'secondary', 'unknown')},
         'by_action_changing': {label: changing[label] for label in ('yes', 'no', 'unknown')},
     }

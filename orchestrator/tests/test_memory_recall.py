@@ -21,6 +21,7 @@ import pytest
 from _briefing_helpers import (
     AMENDMENT_BODY_FIXTURES,
     AMENDMENT_BULLET,
+    DISPUTED_RECORD_FIXTURES,
     RELATED_NOTE_SCOPE,
     SUPERSEDED_CHILD_FIXTURES,
     WORST_CASE_AMENDMENT_LIST_CHARS,
@@ -36,6 +37,7 @@ from _briefing_helpers import (
 )
 from _task_facts_helpers import LIVE_HEADER, LIVE_LABEL, found_task, task_facts_field
 from shared.elision import elision_marker
+from shared.memory_dispute import DISPUTED_BY_METADATA_KEY
 from shared.memory_supersession import SUPERSEDED_BY_METADATA_KEY
 
 from orchestrator.agents.live_task_status import FactsUnavailable, parse_task_facts
@@ -847,6 +849,76 @@ class TestSupersededRender:
 
         assert render_memory_results((entry,)) == (
             '- [preferences_and_norms · 2026-08-15 · mem0] Old text.'
+        )
+
+
+_DISPUTING_1 = '0f6c2a4e-8b1d-4c3e-9a7f-5d2e1b0c9a8f'
+_DISPUTING_2 = '0f6c2a4e-8b1d-4c3e-9a7f-5d2e1b0c9a90'
+
+
+def _disputed_result(*disputing: object, **metadata: object) -> dict:
+    return _dated(_result(
+        '1', 'Disputed text.',
+        metadata={DISPUTED_BY_METADATA_KEY: list(disputing), **metadata},
+        source_store='mem0',
+    ))
+
+
+class TestDisputedRender:
+    """A disputed entry is tagged in place with what disputes it; it is not replaced."""
+
+    @pytest.mark.parametrize(
+        ('disputing', 'tag'),
+        [
+            ((_DISPUTING_1,), f'disputed by {_DISPUTING_1}'),
+            ((_DISPUTING_1, _DISPUTING_2), f'disputed by {_DISPUTING_1}, {_DISPUTING_2}'),
+        ],
+        ids=['one', 'two'],
+    )
+    def test_a_disputed_result_names_what_disputes_it(self, disputing, tag):
+        assert render_memory_results((_disputed_result(*disputing),)) == (
+            f'- [{tag} · preferences_and_norms · 2026-08-15 · mem0] Disputed text.'
+        )
+
+    def test_a_disputed_result_keeps_its_place_beside_the_disputing_one(self):
+        disputing = _dated(_result(_DISPUTING_1, 'Disputing text.', source_store='mem0'))
+
+        lines = render_memory_results((_disputed_result(_DISPUTING_1), disputing)).splitlines()
+
+        assert [line.rsplit('] ', 1)[1] for line in lines] == ['Disputed text.', 'Disputing text.']
+        assert 'disputed by' not in lines[1]
+
+    def test_a_record_both_superseded_and_disputed_says_so_in_that_order(self):
+        entry = _disputed_result(_DISPUTING_1, **{SUPERSEDED_BY_METADATA_KEY: _DISPUTING_2})
+
+        assert render_memory_results((entry,)).startswith(
+            f'- [superseded by {_DISPUTING_2} · disputed by {_DISPUTING_1} · preferences_and_norms · '
+        )
+
+    def test_the_parent_and_its_amendment_each_name_their_own_disputes(self):
+        """Read from a reply the real ``search`` tool produced; see that fixture's PROVENANCE.md."""
+        reply = parse_search_reply(
+            recorded_search_text('disputed-records', fixtures=DISPUTED_RECORD_FIXTURES),
+        )
+        assert isinstance(reply, SearchReply), reply
+
+        rendered = render_memory_results(reply.results)
+
+        parent, amendment = rendered.splitlines()
+        assert parent.startswith(
+            f'- [disputed by {_DISPUTING_1}, {_DISPUTING_2} · procedural_knowledge · '
+        ), rendered
+        assert amendment.startswith(f'  - [disputed by {_DISPUTING_2} · amendment · '), rendered
+        assert 'superseded by' not in rendered
+
+    @pytest.mark.parametrize('mark', [_DISPUTING_1, [], ['', 7]], ids=['str', 'empty', 'blanks'])
+    def test_an_unreadable_mark_renders_the_plain_tag(self, mark):
+        entry = _dated(_result(
+            '1', 'Text.', metadata={DISPUTED_BY_METADATA_KEY: mark}, source_store='mem0',
+        ))
+
+        assert render_memory_results((entry,)) == (
+            '- [preferences_and_norms · 2026-08-15 · mem0] Text.'
         )
 
 

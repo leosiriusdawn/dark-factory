@@ -102,6 +102,8 @@ from fused_memory.memory_metadata import (
     # produce children that exist but never group, which reads as content
     # loss without being one.
     AMENDMENT_KIND,
+    DISPUTED_BY_METADATA_KEY,
+    DISPUTES_METADATA_KEY,
     PARENT_ID_KEY,
     SIGHTING_KIND,
     SUPERSEDED_BY_METADATA_KEY,
@@ -371,6 +373,7 @@ from fused_memory.services.consolidation_ops import (
     patch_memory_metadata,
     read_topic_closure,
 )
+from fused_memory.services.dispute_mark import mark_disputed
 from fused_memory.services.external_dep_statuses import resolve_external_statuses
 from fused_memory.services.id_resolver import IdResolver, is_uuid_prefix
 from fused_memory.services.memory_metadata_policy import fold_fixable_topic
@@ -3752,6 +3755,13 @@ def create_mcp_server(
         reading, because it says the corpus now holds a claim your write
         disputes.
 
+        A write judged to dispute a memory it is not filed under is ``stored``:
+        the attach guard found that link too weak. The disputed record is then
+        marked with ``metadata.x_disputed_by``, the list of the ids that dispute
+        it, which ``search`` and ``get_memory_by_id`` return, briefings render as
+        ``disputed by <id>``, and the ack's ``dispute`` key reports. Its text is
+        unchanged and it is not replaced.
+
         With triage on, ``metadata={'allow_near_duplicate': True}`` is
         reinterpreted rather than retired: it now means FORCE-STORE — store
         this standalone, do not reroute it — for the same reason it meant
@@ -4329,6 +4339,10 @@ def create_mcp_server(
             cleaned_meta.pop(TRIAGE_CONTESTED_METADATA_KEY, None)
             # Only services/supersession_mark.py::mark_superseded may write this.
             cleaned_meta.pop(SUPERSEDED_BY_METADATA_KEY, None)
+            # Only the refused-contest stamp below, and the mark it leads to
+            # (services/dispute_mark.py::mark_disputed), may write these.
+            cleaned_meta.pop(DISPUTES_METADATA_KEY, None)
+            cleaned_meta.pop(DISPUTED_BY_METADATA_KEY, None)
             # Only the topic_ordinal.py allocation below may write this.
             cleaned_meta.pop(TOPIC_ORDINAL_METADATA_KEY, None)
         ordinal_topic_slug = ordinal_topic(cleaned_meta, category=category, dual_write=dual_write)
@@ -4478,6 +4492,10 @@ def create_mcp_server(
                 write_meta[CONTESTED_METADATA_KEY] = True
                 # Read by link-heal's H1 row 2: a contest triage made is healable.
                 write_meta[TRIAGE_CONTESTED_METADATA_KEY] = True
+        elif triage_decision is not None and triage_decision.disputed_id is not None:
+            # Stored on the new record, so a write deferred to the Mem0 retry
+            # still says which record to mark when it lands.
+            write_meta = {**(cleaned_meta or {}), DISPUTES_METADATA_KEY: triage_decision.disputed_id}
         # Bound once: the override, the baseline and C1's fallback differ only
         # in their metadata. A direct call, not a functools.partial, so the
         # write-site census (tests/test_memory_write_census.py) still sees it.
@@ -4577,8 +4595,9 @@ def create_mcp_server(
             _triage_fail_open_counter.record(project=project_id)
             fail_open_stage = FailOpenStage.ATTACH_NOT_DURABLE
             attached_to = None
-        # Marks each record this write supersedes, now that the new id exists.
-        # Not a triage event; see services/supersession_mark.py.
+        # Marks each record this write supersedes, and the one it disputes, now
+        # that the new id exists. Not triage events; see
+        # services/supersession_mark.py and services/dispute_mark.py.
         supersession = await mark_superseded(
             memory_service,
             metadata=metadata,
@@ -4589,9 +4608,21 @@ def create_mcp_server(
             causation_id=causation_id,
             source=source,
         )
+        dispute = await mark_disputed(
+            memory_service,
+            metadata=write_meta,
+            written=result,
+            project_id=project_id,
+            agent_id=agent_id,
+            session_id=session_id,
+            causation_id=causation_id,
+            source=source,
+        )
         ack = result.model_dump()
         if supersession is not None:
             ack.update(supersession.to_ack())
+        if dispute is not None:
+            ack.update(dispute.to_ack())
         if unverified_flag is not None:
             ack[UNVERIFIED_CLAIM_TAG] = _report_unverified_claims(
                 unverified_flag, agent_id, project_id,

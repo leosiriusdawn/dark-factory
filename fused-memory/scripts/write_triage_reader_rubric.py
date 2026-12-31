@@ -486,8 +486,9 @@ CELL_RULES: Mapping[Cell, str] = MappingProxyType({
         ' dispute is true is never a wrong home (ruling 5b).'
     ),
     Cell.FALSE_CONFLICT: (
-        'A contested write does not dispute its record (CONFLICT=NO), so a reader is'
-        ' told a sound record is in doubt.'
+        'A contested write, or a standalone one whose dispute mark its record carries,'
+        ' does not dispute that record (CONFLICT=NO), so a reader is told a sound'
+        ' record is in doubt.'
     ),
     Cell.DUPLICATE_CLUTTER: (
         'A standalone write restates an earlier record and adds nothing a reader needs'
@@ -495,7 +496,8 @@ CELL_RULES: Mapping[Cell, str] = MappingProxyType({
     ),
     Cell.ORPHANED_CONFLICT: (
         'A standalone write disputes an earlier record (CONFLICT) that carries no'
-        ' superseded-by mark for it, so a reader of that record never learns of it.'
+        ' superseded-by or disputed-by mark for it, so a reader of that record never'
+        ' learns of it.'
     ),
     Cell.ATTACHED_SUPERSESSION: (
         'A write declaring that it supersedes its record was attached under it; a'
@@ -571,6 +573,7 @@ def derive(
     *,
     supersedes_target: bool = False,
     superseded_marks: frozenset[str] = frozenset(),
+    disputed_id: str | None = None,
     in_m1_band: bool = False,
 ) -> Derivation:
     """Derive one write's cells from the judgements of the records it is read against.
@@ -585,13 +588,15 @@ def derive(
     counterfactual-M1 derivations stand or fall together: a gap or an UNCLEAR
     in any one of them decides the whole write, even when the others are
     complete.
-    ``supersedes_target`` and ``superseded_marks`` are metadata facts
-    (ruling 5c), never rater answers.
+    ``supersedes_target`` and ``superseded_marks`` (ruling 5c) and
+    ``disputed_id``, the earlier record that carries a stored write's dispute
+    mark, are metadata facts, never rater answers.
     """
     asked: set[tuple[str, Binary]] = set()
     regimes = _regimes(
         outcome, judgements_by_target, supersedes_target=supersedes_target,
-        superseded_marks=superseded_marks, in_m1_band=in_m1_band, asked=asked,
+        superseded_marks=superseded_marks, disputed_id=disputed_id, in_m1_band=in_m1_band,
+        asked=asked,
     )
     results: dict[str, list[Any]] = {regime: [] for regime in regimes}
     gaps: set[Gap] = set()
@@ -636,7 +641,8 @@ class _Abstained(Exception):
 
 @dataclass(frozen=True)
 class _Reader:
-    """Lazy access to one record's judgement; ``marked`` = it carries a superseded-by mark.
+    """Lazy access to one record's judgement; ``marked`` = it carries a superseded-by mark,
+    ``disputed`` = it carries the write's dispute mark.
 
     Every binary asked is recorded in ``asked``, the one derive call's set.
     """
@@ -645,6 +651,7 @@ class _Reader:
     judgement: Judgement | None
     asked: set[tuple[str, Binary]]
     marked: bool = False
+    disputed: bool = False
 
     def yes(self, binary: Binary) -> bool:
         self.asked.add((self.target_id, binary))
@@ -694,10 +701,12 @@ def _contested_cells(parent: _Reader) -> _Reading:
 
 def _stored_cells(earlier: _Reader) -> _Reading:
     if earlier.yes(Binary.CONFLICT):
-        orphaned = set() if earlier.marked else {Cell.ORPHANED_CONFLICT}
+        orphaned = set() if earlier.marked or earlier.disputed else {Cell.ORPHANED_CONFLICT}
         return _Reading(frozenset(orphaned), conflict=True)
-    duplicate = earlier.yes(Binary.HOME) and not earlier.yes(Binary.LOSS)
-    return _Reading(frozenset({Cell.DUPLICATE_CLUTTER} if duplicate else set()), conflict=False)
+    cells = {Cell.FALSE_CONFLICT} if earlier.disputed else set()
+    if earlier.yes(Binary.HOME) and not earlier.yes(Binary.LOSS):
+        cells.add(Cell.DUPLICATE_CLUTTER)
+    return _Reading(frozenset(cells), conflict=False)
 
 
 def _wrong_home(parent: _Reader) -> frozenset[Cell]:
@@ -731,6 +740,7 @@ def _regimes(
     *,
     supersedes_target: bool,
     superseded_marks: frozenset[str],
+    disputed_id: str | None,
     in_m1_band: bool,
     asked: set[tuple[str, Binary]],
 ) -> dict[str, list[Callable[[], Any]]]:
@@ -738,14 +748,24 @@ def _regimes(
     rule = _CELL_RULES.get(outcome)
     if rule is None:
         raise ValueError(f'outcome {outcome!r} is not one of {sorted(TRIAGE_OUTCOMES)}')
+    if disputed_id is not None and outcome != OUTCOME_STORED:
+        raise ValueError(f'disputed_id {disputed_id!r}: only a stored write has one, not a {outcome} one')
+    if disputed_id is not None and disputed_id not in judgements_by_target:
+        raise ValueError(
+            f'disputed_id {disputed_id!r} is not a record the write is judged against:'
+            f' {sorted(judgements_by_target)}'
+        )
     readers = [
-        _Reader(target, judgement, asked, marked=target in superseded_marks)
+        _Reader(
+            target, judgement, asked,
+            marked=target in superseded_marks, disputed=target == disputed_id,
+        )
         for target, judgement in sorted(judgements_by_target.items())
     ]
     if outcome == OUTCOME_STORED:
         if supersedes_target:
             raise ValueError('a stored write has no attach target, so supersedes_target must be false')
-        flat = readers
+        flat = [replace(reader, disputed=False) for reader in readers]
     elif len(readers) != 1:
         raise ValueError(f'a {outcome} write is read against exactly one target, got {len(readers)}')
     else:

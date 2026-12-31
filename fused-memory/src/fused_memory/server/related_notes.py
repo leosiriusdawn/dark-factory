@@ -92,7 +92,7 @@ _SURFACE_SHAPES: Mapping[ReadSurface, _SurfaceShape] = {
 class RelatedNote:
     """One authorized source note, ready to render beside *earlier_id*.
 
-    *origin* is the source's projected origin tags (``grouped_read.nested_entry_metadata``),
+    *origin* is the source's projected origin tags and marks (``grouped_read.nested_entry_metadata``),
     so a consumer can filter a foreign-origin preview as it filters a nested amendment.
     """
 
@@ -100,7 +100,7 @@ class RelatedNote:
     earlier_id: str
     text: str
     created_at: str | None
-    origin: Mapping[str, str]
+    origin: Mapping[str, str | list[str]]
 
     @classmethod
     def from_record(cls, earlier_id: str, record: Mapping[str, Any]) -> RelatedNote:

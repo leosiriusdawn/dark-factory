@@ -12,14 +12,20 @@ module's contract C1).
 from __future__ import annotations
 
 import logging
-from collections.abc import Mapping, Sequence
+from collections.abc import Mapping
 from dataclasses import dataclass
 from enum import StrEnum
 from typing import TYPE_CHECKING, Any
 
 from fused_memory.memory_metadata import SUPERSEDED_BY_METADATA_KEY, normalize_supersedes
 from fused_memory.models.memory import Mem0WriteState
-from fused_memory.services.consolidation_ops import MemoryUpdater, patch_memory_metadata
+from fused_memory.services.consolidation_ops import MemoryUpdater
+from fused_memory.services.record_marker import (
+    CannotMark,
+    RecordMarker,
+    marker_after_retry,
+    marker_for,
+)
 from fused_memory.services.write_journal import decode_mem0_intent_metadata
 from fused_memory.utils.validation import is_full_uuid
 
@@ -29,7 +35,6 @@ if TYPE_CHECKING:
 
 __all__ = [
     'SUPERSESSION_ACK_KEY',
-    'SUPERSESSION_RETRY_SOURCE',
     'SupersessionMarks',
     'UnmarkedReason',
     'UnmarkedSupersession',
@@ -40,10 +45,6 @@ __all__ = [
 logger = logging.getLogger(__name__)
 
 SUPERSESSION_ACK_KEY = 'supersession'
-
-#: The journal source of a mark the retry pass applies; the intent row does not
-#: journal the original write's source.
-SUPERSESSION_RETRY_SOURCE = 'mem0_write_retry'
 
 
 class UnmarkedReason(StrEnum):
@@ -119,16 +120,15 @@ async def mark_superseded(
             targets,
         )
         return SupersessionMarks(None, (), tuple(invalid), tuple(targets))
-    return await _mark_declared(
-        memory_service,
-        declared,
-        superseding_ids=written.memory_ids,
+    marker = marker_for(
+        written.memory_ids,
         project_id=project_id,
         agent_id=agent_id,
         session_id=session_id,
         causation_id=causation_id,
         source=source,
     )
+    return await _mark_declared(memory_service, declared, marker)
 
 
 async def mark_superseded_after_retry(
@@ -138,25 +138,14 @@ async def mark_superseded_after_retry(
 ) -> SupersessionMarks | None:
     """Mark the records a deferred write's journaled intent supersedes, once it has landed.
 
-    Attributed to the intent's project, agent, session and causation, under
-    :data:`SUPERSESSION_RETRY_SOURCE`. ``None`` when the intent declares no
-    supersession; failures are reported in the result, as
-    :func:`mark_superseded` reports them. An intent naming no project marks
-    nothing: its targets' project is unknown.
+    ``None`` when the intent declares no supersession; failures are reported in
+    the result, as :func:`mark_superseded` reports them. An intent naming no
+    project marks nothing: its targets' project is unknown.
     """
     declared = normalize_supersedes(decode_mem0_intent_metadata(intent).get('supersedes'))
     if not declared:
         return None
-    return await _mark_declared(
-        memory_service,
-        declared,
-        superseding_ids=outcome.memory_ids,
-        project_id=intent.get('project_id') or None,
-        agent_id=intent.get('agent_id'),
-        session_id=intent.get('session_id'),
-        causation_id=intent.get('causation_id'),
-        source=SUPERSESSION_RETRY_SOURCE,
-    )
+    return await _mark_declared(memory_service, declared, marker_after_retry(intent, outcome))
 
 
 def _split_declared(declared: list[Any]) -> tuple[list[UnmarkedSupersession], list[str]]:
@@ -171,59 +160,31 @@ def _split_declared(declared: list[Any]) -> tuple[list[UnmarkedSupersession], li
 
 
 async def _mark_declared(
-    memory_service: MemoryUpdater,
-    declared: list[Any],
-    *,
-    superseding_ids: Sequence[str],
-    project_id: str | None,
-    agent_id: str | None,
-    session_id: str | None,
-    causation_id: str | None,
-    source: str,
+    memory_service: MemoryUpdater, declared: list[Any], marker: RecordMarker | CannotMark,
 ) -> SupersessionMarks:
     unmarked, targets = _split_declared(declared)
-    superseding_id = superseding_ids[0] if len(superseding_ids) == 1 else None
     marked: list[str] = []
-    if superseding_id is None:
-        no_record = (
-            f'the write landed {len(superseding_ids)} Mem0 ids; a mark needs exactly one'
+    if isinstance(marker, CannotMark):
+        reason = (
+            UnmarkedReason.NO_SUPERSEDING_RECORD
+            if marker.landed_id is None
+            else UnmarkedReason.NO_PROJECT_ID
         )
-        unmarked.extend(
-            UnmarkedSupersession(target, UnmarkedReason.NO_SUPERSEDING_RECORD, no_record)
-            for target in targets
-        )
-    elif project_id is None:
-        unmarked.extend(
-            UnmarkedSupersession(
-                target, UnmarkedReason.NO_PROJECT_ID, 'the write names no project to mark in'
-            )
-            for target in targets
-        )
+        unmarked.extend(UnmarkedSupersession(target, reason, marker.error) for target in targets)
     else:
         for target in targets:
-            failure = await patch_memory_metadata(
-                memory_service,
-                memory_id=target,
-                project_id=project_id,
-                patch={SUPERSEDED_BY_METADATA_KEY: superseding_id},
-                agent_id=agent_id,
-                session_id=session_id,
-                causation_id=causation_id,
-                source=source,
+            error = await marker.patch(
+                memory_service, target, {SUPERSEDED_BY_METADATA_KEY: marker.landed_id},
             )
-            if failure is None:
+            if error is None:
                 marked.append(target)
             else:
-                unmarked.append(UnmarkedSupersession(
-                    target,
-                    UnmarkedReason.PATCH_FAILED,
-                    f"{failure['error_type']}: {failure['error']}",
-                ))
-    marks = SupersessionMarks(superseding_id, tuple(marked), tuple(unmarked), ())
+                unmarked.append(UnmarkedSupersession(target, UnmarkedReason.PATCH_FAILED, error))
+    marks = SupersessionMarks(marker.landed_id, tuple(marked), tuple(unmarked), ())
     if marks.unmarked:
         logger.warning(
             'supersession_mark: superseding=%r left %d declared record(s) unmarked: %s',
-            superseding_id,
+            marker.landed_id,
             len(marks.unmarked),
             [(entry.memory_id, entry.reason.value) for entry in marks.unmarked],
         )

@@ -13,7 +13,10 @@ Contract C1 is absolute and every function here is written to it:
   as a child of a canonical;
 * **never block a write** — no path returns an error and no path raises;
 * **never edit a canonical** — triage issues no ``update_memory`` and no
-  ``delete_memory``, so a wrong attach is always re-parentable.
+  ``delete_memory``, so a wrong attach is always re-parentable. When the attach
+  guard refuses a contest, triage only NAMES the disputed record
+  (``BandDecision.disputed_id``); ``services/dispute_mark.py`` marks it, called
+  by the tool after the write lands.
 
 Fail-open (INV-4) is how C1 survives contact with a broken dependency: any
 exception anywhere in the pipeline yields ``stored``, plus a counted and
@@ -451,6 +454,9 @@ class BandDecision:
     attach_refusals: frozenset[AttachRefusal] = frozenset()
     #: Non-``None`` means the write is stored WITHOUT triage, having failed open here.
     fail_open_stage: FailOpenStage | None = None
+    #: The record a contest the attach guard refused disputes, as the judge
+    #: named it, before hoisting; ``None`` for every other decision.
+    disputed_id: str | None = None
 
     @property
     def attach_source_id(self) -> str | None:
@@ -1220,7 +1226,8 @@ async def _guard_attach(
 
     A refusal is a measured fact about the corpus, not a dependency failure,
     so it never touches the fail-open counter; a lookup that raises propagates
-    to the caller, which counts it.
+    to the caller, which counts it. A refused contest names the record it
+    disputes in ``disputed_id``, which its ``stored`` outcome would lose.
     """
     target_id = decision.canonical_id
     if target_id is None:
@@ -1243,12 +1250,20 @@ async def _guard_attach(
     )
     if not refusals:
         return decision
+    disputed_id = source_id if decision.outcome == OUTCOME_CONTESTED else None
     _log_attach_refusal(
         decision, refusals,
+        disputed_id=disputed_id,
         target_cosine=target_cosine, source_cosine=source_cosine,
         judged=judged, guard=guard, project_id=project_id,
     )
-    return replace(decision, outcome=OUTCOME_STORED, canonical_id=None, attach_refusals=refusals)
+    return replace(
+        decision,
+        outcome=OUTCOME_STORED,
+        canonical_id=None,
+        attach_refusals=refusals,
+        disputed_id=disputed_id,
+    )
 
 
 async def _parent_cosine(
@@ -1281,6 +1296,7 @@ def _log_attach_refusal(
     decision: BandDecision,
     refusals: frozenset[AttachRefusal],
     *,
+    disputed_id: str | None,
     target_cosine: float | None,
     source_cosine: float | None,
     judged: bool,
@@ -1290,10 +1306,11 @@ def _log_attach_refusal(
     """One INFO line per refused attach: each rule's rate is measured from these."""
     logger.info(
         'write_triage attach refused: project=%s outcome=%s reasons=%s target=%r '
-        'target_cosine=%s source=%r source_cosine=%s judged=%s min_parent_cosine=%s '
-        'hoist_max_cosine_gap=%s; write stored standalone (not a fail-open)',
+        'target_cosine=%s source=%r source_cosine=%s disputed=%r judged=%s '
+        'min_parent_cosine=%s hoist_max_cosine_gap=%s; '
+        'write stored standalone (not a fail-open)',
         project_id, decision.outcome, ','.join(sorted(refusals)), decision.canonical_id,
-        target_cosine, decision.attach_source_id, source_cosine, judged,
+        target_cosine, decision.attach_source_id, source_cosine, disputed_id, judged,
         guard.min_parent_cosine, guard.hoist_max_cosine_gap,
     )
 

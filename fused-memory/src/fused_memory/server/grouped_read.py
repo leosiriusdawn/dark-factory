@@ -41,6 +41,7 @@ import logging
 from typing import TYPE_CHECKING, Any, NamedTuple
 
 from shared.mcp_envelope import wire_error_type
+from shared.memory_dispute import DISPUTED_BY_METADATA_KEY, disputing_record_ids
 
 # The child rule's one home (task 6720), reached module-qualified so its names
 # are never attributes of this module.
@@ -151,9 +152,10 @@ CONTESTED_METADATA_KEY = f'{EXPERIMENTAL_KEY_PREFIX}contested'
 #: and cannot cause a false-positive drop.
 ORIGIN_PROJECT_TAG_KEYS = ('src_project', 'project_id', 'group_id', 'project')
 
-#: The metadata keys a nested entry (amendment or pinned child) carries: the
-#: origin tags plus the supersession mark, so a superseded child reads as
-#: superseded wherever it is nested.
+#: The string-valued metadata keys a nested entry (amendment or pinned child)
+#: carries: the origin tags plus the supersession mark, so a superseded child
+#: reads as superseded wherever it is nested. The dispute mark, a list, rides
+#: beside them: :func:`nested_entry_metadata`.
 NESTED_ENTRY_METADATA_KEYS = (*ORIGIN_PROJECT_TAG_KEYS, SUPERSEDED_BY_METADATA_KEY)
 
 #: Marks a ``parent_id`` no store could resolve.  ONE spelling shared by both
@@ -251,16 +253,17 @@ def amendment_text(text: str, cap: int = DEFAULT_AMENDMENT_TEXT_CHARS) -> str:
     return amendment_clip(text, cap).text
 
 
-def nested_entry_metadata(meta: Mapping[str, Any] | None) -> dict[str, str]:
+def nested_entry_metadata(meta: Mapping[str, Any] | None) -> dict[str, str | list[str]]:
     """The metadata a nested entry carries, projected from *meta* for the wire.
 
-    A PROJECTION over :data:`NESTED_ENTRY_METADATA_KEYS`, never the payload
-    wholesale: only those keys' non-empty string values are copied, so the
-    body (``data``), the content hash and every other mem0-managed key stay
-    out.  That keeps the added wire bulk to a few short strings AND makes the
-    "no managed key can be mistaken for an origin tag" property structural
-    rather than incidental.  The supersession mark rides along with the origin
-    tags, so a superseded child is read as superseded, not as current.
+    A PROJECTION, never the payload wholesale: only the non-empty string values
+    of :data:`NESTED_ENTRY_METADATA_KEYS` and the readable ids of the dispute
+    mark are copied, so the body (``data``), the content hash and every other
+    mem0-managed key stay out.  That keeps the added wire bulk to a few short
+    strings AND makes the "no managed key can be mistaken for an origin tag"
+    property structural rather than incidental.  The two marks ride along with
+    the origin tags, so a superseded child is read as superseded and a disputed
+    one as disputed, not as current.
 
     WHY the emitters stop narrowing this away: a nested entry (a listed
     amendment, a pinned matched child) is agent-visible content that the
@@ -272,11 +275,14 @@ def nested_entry_metadata(meta: Mapping[str, Any] | None) -> dict[str, str]:
     projection the safeguard is one that never fires on nested bodies: the
     task-4008 gap.
     """
-    return {
+    projected: dict[str, str | list[str]] = {
         key: value
         for key in NESTED_ENTRY_METADATA_KEYS
         if isinstance(value := (meta or {}).get(key), str) and value.strip()
     }
+    if disputed_by := disputing_record_ids(meta):
+        projected[DISPUTED_BY_METADATA_KEY] = list(disputed_by)
+    return projected
 
 
 def _amendment_entry(row: Mapping[str, Any], amendment_text_chars: int) -> dict[str, Any]:
@@ -290,8 +296,8 @@ def _amendment_entry(row: Mapping[str, Any], amendment_text_chars: int) -> dict[
     }
     if is_contested_child(payload):
         entry['contested'] = True
-    # The child's ORIGIN project and supersession mark, so a consumer holding
-    # only this entry can still classify the body it carries — see
+    # The child's ORIGIN project and its supersession and dispute marks, so a
+    # consumer holding only this entry can still classify the body it carries — see
     # :func:`nested_entry_metadata`.  Omitted (never ``{}``) when the child
     # carries none, matching the fault-only/omit-when-absent convention
     # ``contested`` and ``truncated`` already follow: the common corpus is
@@ -615,8 +621,8 @@ def _pin_matched_child(block: dict[str, Any], hit: Any) -> None:
     back less text than the ungrouped response carried, which is the very
     regression this function exists to stop.
 
-    A pinned entry also carries the child's ORIGIN-PROJECT TAGS and
-    supersession mark (see :func:`nested_entry_metadata`) alongside ``kind``,
+    A pinned entry also carries the child's ORIGIN-PROJECT TAGS and its
+    supersession and dispute marks (see :func:`nested_entry_metadata`) alongside ``kind``,
     because a pinned body is agent-visible content — the orchestrator briefing
     renders it verbatim into a dispatched agent's prompt — and a reader can
     only classify it if that metadata rides along with the body.
