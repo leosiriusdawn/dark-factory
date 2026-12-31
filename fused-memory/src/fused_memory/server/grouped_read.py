@@ -253,7 +253,7 @@ def amendment_text(text: str, cap: int = DEFAULT_AMENDMENT_TEXT_CHARS) -> str:
     return amendment_clip(text, cap).text
 
 
-def nested_entry_metadata(meta: Mapping[str, Any] | None) -> dict[str, Any]:
+def nested_entry_metadata(meta: Mapping[str, Any] | None) -> dict[str, str | list[str]]:
     """The metadata a nested entry carries, projected from *meta* for the wire.
 
     A PROJECTION, never the payload wholesale: only the non-empty string values
@@ -275,7 +275,7 @@ def nested_entry_metadata(meta: Mapping[str, Any] | None) -> dict[str, Any]:
     projection the safeguard is one that never fires on nested bodies: the
     task-4008 gap.
     """
-    projected: dict[str, Any] = {
+    projected: dict[str, str | list[str]] = {
         key: value
         for key in NESTED_ENTRY_METADATA_KEYS
         if isinstance(value := (meta or {}).get(key), str) and value.strip()

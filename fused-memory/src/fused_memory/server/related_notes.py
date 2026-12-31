@@ -100,7 +100,7 @@ class RelatedNote:
     earlier_id: str
     text: str
     created_at: str | None
-    origin: Mapping[str, Any]
+    origin: Mapping[str, str | list[str]]
 
     @classmethod
     def from_record(cls, earlier_id: str, record: Mapping[str, Any]) -> RelatedNote:

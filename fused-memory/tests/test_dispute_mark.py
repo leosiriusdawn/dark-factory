@@ -31,7 +31,7 @@ from fused_memory.services.dispute_mark import (
     mark_disputed_after_retry,
 )
 from fused_memory.services.mem0_add_outcome import Mem0AddOutcome
-from fused_memory.services.supersession_mark import MARK_RETRY_SOURCE
+from fused_memory.services.record_marker import MARK_RETRY_SOURCE
 
 PROJECT_ID = 'dark_factory'
 NEW_ID = '0f6c2a4e-8b1d-4c3e-9a7f-5d2e1b0c9a8f'

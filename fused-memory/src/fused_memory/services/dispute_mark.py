@@ -10,7 +10,7 @@ raises: failing the call by then would invent a write failure.
 from __future__ import annotations
 
 import logging
-from collections.abc import Mapping, Sequence
+from collections.abc import Mapping
 from dataclasses import dataclass
 from enum import StrEnum
 from typing import TYPE_CHECKING, Any, Protocol
@@ -20,8 +20,13 @@ from shared.memory_dispute import disputing_record_ids
 from fused_memory.backends.identity_lock import in_process_lock
 from fused_memory.memory_metadata import DISPUTED_BY_METADATA_KEY, disputed_record_id
 from fused_memory.models.memory import Mem0WriteState
-from fused_memory.services.consolidation_ops import MemoryUpdater, patch_memory_metadata
-from fused_memory.services.supersession_mark import MARK_RETRY_SOURCE
+from fused_memory.services.consolidation_ops import MemoryUpdater
+from fused_memory.services.record_marker import (
+    CannotMark,
+    RecordMarker,
+    marker_after_retry,
+    marker_for,
+)
 from fused_memory.services.write_journal import decode_mem0_intent_metadata
 
 if TYPE_CHECKING:
@@ -110,16 +115,15 @@ async def mark_disputed(
             disputed_id,
         )
         return DisputeMark(disputed_id, None, DisputeStatus.PENDING_RETRY)
-    return await _mark(
-        memory_service,
-        disputed_id,
-        disputing_ids=written.memory_ids,
+    marker = marker_for(
+        written.memory_ids,
         project_id=project_id,
         agent_id=agent_id,
         session_id=session_id,
         causation_id=causation_id,
         source=source,
     )
+    return await _mark(memory_service, disputed_id, marker)
 
 
 async def mark_disputed_after_retry(
@@ -129,23 +133,13 @@ async def mark_disputed_after_retry(
 ) -> DisputeMark | None:
     """:func:`mark_disputed` for a deferred write's journaled *intent*, once it has landed.
 
-    Attributed to the intent's project, agent, session and causation, under
-    :data:`MARK_RETRY_SOURCE`. An intent naming no project marks nothing: the
-    disputed record's project is unknown.
+    An intent naming no project marks nothing: the disputed record's project is
+    unknown.
     """
     disputed_id = disputed_record_id(decode_mem0_intent_metadata(intent))
     if disputed_id is None:
         return None
-    return await _mark(
-        memory_service,
-        disputed_id,
-        disputing_ids=outcome.memory_ids,
-        project_id=intent.get('project_id') or None,
-        agent_id=intent.get('agent_id'),
-        session_id=intent.get('session_id'),
-        causation_id=intent.get('causation_id'),
-        source=MARK_RETRY_SOURCE,
-    )
+    return await _mark(memory_service, disputed_id, marker_after_retry(intent, outcome))
 
 
 @dataclass(frozen=True)
@@ -155,68 +149,40 @@ class _Failure:
 
 
 async def _mark(
-    memory_service: DisputeMarkStore,
-    disputed_id: str,
-    *,
-    disputing_ids: Sequence[str],
-    project_id: str | None,
-    agent_id: str | None,
-    session_id: str | None,
-    causation_id: str | None,
-    source: str,
+    memory_service: DisputeMarkStore, disputed_id: str, marker: RecordMarker | CannotMark,
 ) -> DisputeMark:
-    disputing_id = disputing_ids[0] if len(disputing_ids) == 1 else None
-    if disputing_id is None:
+    if isinstance(marker, CannotMark):
         failure = _Failure(
-            DisputeUnmarkedReason.NO_DISPUTING_RECORD,
-            f'the write landed {len(disputing_ids)} Mem0 ids; a mark needs exactly one',
-        )
-    elif project_id is None:
-        failure = _Failure(
-            DisputeUnmarkedReason.NO_PROJECT_ID, 'the write names no project to mark in',
+            DisputeUnmarkedReason.NO_DISPUTING_RECORD
+            if marker.landed_id is None
+            else DisputeUnmarkedReason.NO_PROJECT_ID,
+            marker.error,
         )
     else:
-        failure = await _append(
-            memory_service,
-            disputed_id,
-            disputing_id,
-            project_id=project_id,
-            agent_id=agent_id,
-            session_id=session_id,
-            causation_id=causation_id,
-            source=source,
-        )
+        failure = await _append(memory_service, disputed_id, marker)
     if failure is None:
-        return DisputeMark(disputed_id, disputing_id, DisputeStatus.MARKED)
+        return DisputeMark(disputed_id, marker.landed_id, DisputeStatus.MARKED)
     logger.warning(
         'dispute_mark: disputing=%r left %s unmarked: %s (%s)',
-        disputing_id, disputed_id, failure.reason.value, failure.error,
+        marker.landed_id, disputed_id, failure.reason.value, failure.error,
     )
     return DisputeMark(
-        disputed_id, disputing_id, DisputeStatus.UNMARKED, failure.reason, failure.error,
+        disputed_id, marker.landed_id, DisputeStatus.UNMARKED, failure.reason, failure.error,
     )
 
 
 async def _append(
-    memory_service: DisputeMarkStore,
-    disputed_id: str,
-    disputing_id: str,
-    *,
-    project_id: str,
-    agent_id: str | None,
-    session_id: str | None,
-    causation_id: str | None,
-    source: str,
+    memory_service: DisputeMarkStore, disputed_id: str, marker: RecordMarker,
 ) -> _Failure | None:
-    """Add *disputing_id* to the record's list; ``None`` when it is listed.
+    """Add *marker*'s record to the disputed record's list; ``None`` when it is listed.
 
     ``update_memory`` can only replace the list, so the read and the patch hold
     one lock, and a list that could not be read is never overwritten.
     """
-    async with in_process_lock(DISPUTED_BY_METADATA_KEY, f'{project_id}/{disputed_id}'):
+    async with in_process_lock(DISPUTED_BY_METADATA_KEY, f'{marker.project_id}/{disputed_id}'):
         try:
             record = await memory_service.get_memory_by_id(
-                project_id=project_id, memory_id=disputed_id,
+                project_id=marker.project_id, memory_id=disputed_id,
             )
         except Exception as exc:
             return _Failure(DisputeUnmarkedReason.READ_FAILED, f'{type(exc).__name__}: {exc}')
@@ -225,20 +191,9 @@ async def _append(
                 DisputeUnmarkedReason.RECORD_GONE, f'{disputed_id} is no longer in the store',
             )
         listed = disputing_record_ids(record.get('metadata'))
-        if disputing_id in listed:
+        if marker.landed_id in listed:
             return None
-        failure = await patch_memory_metadata(
-            memory_service,
-            memory_id=disputed_id,
-            project_id=project_id,
-            patch={DISPUTED_BY_METADATA_KEY: [*listed, disputing_id]},
-            agent_id=agent_id,
-            session_id=session_id,
-            causation_id=causation_id,
-            source=source,
+        error = await marker.patch(
+            memory_service, disputed_id, {DISPUTED_BY_METADATA_KEY: [*listed, marker.landed_id]},
         )
-    if failure is None:
-        return None
-    return _Failure(
-        DisputeUnmarkedReason.PATCH_FAILED, f"{failure['error_type']}: {failure['error']}",
-    )
+    return None if error is None else _Failure(DisputeUnmarkedReason.PATCH_FAILED, error)

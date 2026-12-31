@@ -19,8 +19,8 @@ from fused_memory.memory_metadata import (
 from fused_memory.models.enums import SourceStore
 from fused_memory.models.memory import AddMemoryResponse
 from fused_memory.services.mem0_add_outcome import Mem0AddOutcome
+from fused_memory.services.record_marker import MARK_RETRY_SOURCE
 from fused_memory.services.supersession_mark import (
-    MARK_RETRY_SOURCE,
     SUPERSESSION_ACK_KEY,
     SupersessionMarks,
     UnmarkedReason,
