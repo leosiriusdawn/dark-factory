@@ -11501,6 +11501,11 @@ class TaskWorkflow:
         replan is neither authored against the current task text nor
         validated against main (tasks 3157 and 4031). Stamping a plan that is
         not confirmed raises PlanNotConfirmed, uncaught (PRD S9 D3).
+
+        The host's rider carries are reconciled last, because a release moves
+        the fingerprint that stamp writes. EXECUTE runs next, so a carried
+        rider's pending steps are still to come; one the replan left no step
+        is released.
         """
         assert self.artifacts is not None
         pre = self.artifacts.read_plan_model()
@@ -11535,6 +11540,7 @@ class TaskWorkflow:
             base_commit=pre.lifecycle.base_commit if pre is not None else None,
         )
         self.plan = self.artifacts.read_plan()
+        await self._reconcile_rider_carry(execute_is_over=False)
         return None
 
     async def _restamp_after_implementer(self, pre: Plan | None) -> WorkflowOutcome | None:
@@ -14851,6 +14857,10 @@ class TaskWorkflow:
         metadata.files stays wide, a superset the merge-entry tripwire
         tolerates.
 
+        After the commit the host's rider carries are reconciled, so a rider
+        whose files the narrowing dropped is released before the gate's
+        re-check reads the plan.
+
         A narrowing never takes a lock (``_narrowing_rejection``), so the
         scope reconcile cannot be refused.
         """
@@ -14897,6 +14907,7 @@ class TaskWorkflow:
             f'task {self.task_id}: a narrowing that holds every module it '
             f'needs cannot lose its locks: {candidate_files}'
         )
+        await self._reconcile_rider_carry(execute_is_over=True)
         return True
 
     async def _consume_narrowing_exit_report(

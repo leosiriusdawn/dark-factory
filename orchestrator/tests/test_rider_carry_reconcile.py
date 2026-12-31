@@ -535,7 +535,8 @@ class TestAMergeGateNarrowing:
         assert {row['phase'] for row in f.rows(EventType.rider_released)} == {'merge'}
         assert [verdict.rider_id for verdict in rider_verdicts(f.plan())] == [OTHER]
         assert f.wf.plan['files'] == f.plan()['files'] == [A, B]
-        reason = blocked.await_args.args[0]
+        [refusal] = blocked.await_args_list
+        reason = refusal.args[0]
         assert B in reason
         assert C not in reason
 
