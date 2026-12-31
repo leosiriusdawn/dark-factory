@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from unittest.mock import ANY, MagicMock, call, patch
 
@@ -61,6 +62,12 @@ def _bind_lane(harness: Harness, lane: SpeculativeMergeWorker | None) -> None:
 def _shared_registry(harness: Harness) -> InFlightMergeRegistry:
     """The suite's one read of the harness's shared in-flight merge registry."""
     return harness._merge_inflight_registry
+
+
+async def _park_held(sched: ParkedScheduler, tid: str, *, since: datetime) -> None:
+    hold = {'holder': 'prd-session x', 'since': since.isoformat(), 'reason': 'lands x'}
+    sched.task_data[tid] = {'id': tid, 'metadata': {'merge_carrier_hold': hold}}
+    await sched.park(tid)
 
 
 async def _recover(harness: Harness) -> None:
@@ -149,8 +156,7 @@ class TestStrandedReconcilePassWiring:
     async def test_a_held_carrier_survives_two_passes_with_nothing_else_holding_it(
         self, harness: Harness, sched: ParkedScheduler, tmp_path: Path,
     ) -> None:
-        sched.task_data['h'] = {'id': 'h', 'metadata': {'merge_carrier_hold': True}}
-        await sched.park('h')
+        await _park_held(sched, 'h', since=datetime.now(UTC))
         queue = _bind_queue(harness, tmp_path / 'esc')
         lane = _parked_lane()
         _bind_lane(harness, lane)
@@ -160,7 +166,24 @@ class TestStrandedReconcilePassWiring:
 
         lane.redrive_abandoned_members.assert_not_awaited()
         assert sched.statuses == {'h': ['merge-deferred']}
-        assert abandoned_records(queue, 'h') == []
+        assert queue.get_pending() == []
+
+    async def test_a_carrier_held_past_a_day_files_one_overdue_record_and_stays_parked(
+        self, harness: Harness, sched: ParkedScheduler, tmp_path: Path,
+    ) -> None:
+        await _park_held(sched, 'h', since=datetime.now(UTC) - timedelta(hours=25))
+        queue = _bind_queue(harness, tmp_path / 'esc')
+        lane = _parked_lane()
+        _bind_lane(harness, lane)
+
+        await _stranded_reconcile_pass(harness)
+        await _stranded_reconcile_pass(harness)
+
+        lane.redrive_abandoned_members.assert_not_awaited()
+        assert sched.statuses == {'h': ['merge-deferred']}
+        assert [(esc.task_id, esc.category, esc.level) for esc in queue.get_pending()] == [
+            ('h', 'merge_carrier_hold_overdue', 1),
+        ]
 
     async def test_a_live_single_in_the_shared_registry_holds_the_member(
         self, harness: Harness, sched: ParkedScheduler, tmp_path: Path,
