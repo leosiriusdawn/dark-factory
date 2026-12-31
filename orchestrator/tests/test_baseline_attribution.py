@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import pytest
 
-from orchestrator.baseline_attribution import GatePass
+from orchestrator.baseline_attribution import GatePass, skip_is_audited
 
 A = frozenset({'A'})
 RED_ID = 'A/tests/test_a.py::test_x'
@@ -102,3 +102,18 @@ class TestClears:
 
         assert gate_pass('tests.test_a::test_x').clears(A, [proven])
         assert not gate_pass('tests.test_a::test_x').clears(A, [proven, ('A', RED_ID)])
+
+
+class TestSkipIsAudited:
+    @pytest.mark.parametrize(('task_id', 'attempt', 'audited'), [
+        ('8', 4, True), ('15697', 5, True), ('20', 1, True),
+        ('42', 1, False), ('15697', 1, False), ('7', 1, False),
+    ])
+    def test_the_sample_is_a_fixed_function_of_task_and_attempt(self, task_id, attempt, audited):
+        assert skip_is_audited(task_id, attempt) is audited
+
+    def test_about_one_in_ten_is_audited(self):
+        calls = [(str(task), attempt) for task in range(10_000, 12_000) for attempt in range(1, 6)]
+        audited = sum(skip_is_audited(task_id, attempt) for task_id, attempt in calls)
+
+        assert 0.08 <= audited / len(calls) <= 0.12
