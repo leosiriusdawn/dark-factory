@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 import threading
 from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
@@ -846,7 +847,7 @@ class TestCarrierHold:
         assert 'unknown' in esc.summary
         assert 'unknown' in esc.detail
         assert CARRIER_HOLD_RECORD_SHAPE in esc.detail
-        assert ' h old' not in f'{esc.summary} {esc.detail}'
+        assert re.search(r'\d+ h', esc.summary) is None
 
     async def test_the_carrier_closers_open_record_does_not_suppress_the_alarm(
         self, sweep: _Sweep,

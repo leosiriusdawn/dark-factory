@@ -28,7 +28,12 @@ from shared.merge_carrier_hold import CarrierHold, MalformedCarrierHold, parse_c
 from shared.task_claimant import is_stranded_any_status
 from shared.task_statuses import ACTIVE
 
-from orchestrator.carrier_hold_alarm import alarm_overdue_hold, is_hold_alarm
+from orchestrator.carrier_hold_alarm import (
+    PARKED_SWEEP_ROLE,
+    PARKED_SWEEP_RUNBOOK,
+    alarm_overdue_hold,
+    is_hold_alarm,
+)
 from orchestrator.merge_lane import MemberRedriveOutcome
 from orchestrator.recovery_pins import records_pin_recovery
 from orchestrator.scheduler import train_order_key
@@ -42,8 +47,6 @@ logger = logging.getLogger(__name__)
 
 MERGE_DEFERRED_ABANDONED_CATEGORY: Final[str] = EscalationCategory.MERGE_DEFERRED_ABANDONED.value
 
-_AGENT_ROLE = 'harness-merge-deferred-recovery'
-_RUNBOOK = 'OPERATIONS.md § "Abandoned merge-deferred members (task 4737)"'
 _ABSENT_OWNERS = (
     'no train in merge-lane custody, no live single merge request, no live workflow, '
     'no live claimant, no pinning escalation, no carrier hold (metadata.merge_carrier_hold) '
@@ -519,7 +522,7 @@ def _draft(
     )
     return EscalationDraft(
         subject=TaskSubject(target.redrive_id),
-        agent_role=_AGENT_ROLE,
+        agent_role=PARKED_SWEEP_ROLE,
         category=EscalationCategory.MERGE_DEFERRED_ABANDONED,
         severity=filing.severity,
         suggested_action=filing.suggested_action,
@@ -531,6 +534,6 @@ def _draft(
             f'Members: {", ".join(target.members)}{train}',
             f'Outcomes: {_render(outcomes)}',
             f'Found merge-deferred on two consecutive passes with {_ABSENT_OWNERS}.',
-            f'Runbook: {_RUNBOOK}.',
+            f'Runbook: {PARKED_SWEEP_RUNBOOK}.',
         )),
     )

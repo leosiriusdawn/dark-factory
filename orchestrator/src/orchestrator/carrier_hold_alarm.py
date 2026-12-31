@@ -36,11 +36,13 @@ logger = logging.getLogger(__name__)
 
 CARRIER_HOLD_ALARM_AFTER: Final = timedelta(hours=24)
 
+PARKED_SWEEP_ROLE: Final = 'harness-merge-deferred-recovery'
+PARKED_SWEEP_RUNBOOK: Final = 'OPERATIONS.md § "Abandoned merge-deferred members (task 4737)"'
+
 _CATEGORY: Final = EscalationCategory.MERGE_CARRIER_HOLD_OVERDUE
 _ONE_OPEN_PER_TASK: Final = FilingPolicy(
     dedup=OpenAtLevel(any_level=True, category=_CATEGORY), level=1,
 )
-_RUNBOOK: Final = 'OPERATIONS.md § "Abandoned merge-deferred members (task 4737)"'
 
 
 async def alarm_overdue_hold(
@@ -84,7 +86,7 @@ def _draft(task_id: str, hold: CarrierHold, now: datetime) -> EscalationDraft:
     summary, facts = _account(task_id, hold, now)
     return EscalationDraft(
         subject=TaskSubject(task_id),
-        agent_role='harness-merge-deferred-recovery',
+        agent_role=PARKED_SWEEP_ROLE,
         category=_CATEGORY,
         severity='blocking',
         suggested_action='land_restamp_or_release_the_carrier',
@@ -100,7 +102,7 @@ def _draft(task_id: str, hold: CarrierHold, now: datetime) -> EscalationDraft:
             f'- if nobody carries it, release it by setting metadata.{MERGE_CARRIER_HOLD_KEY} '
             'to false.',
             'Then close this record.',
-            f'Runbook: {_RUNBOOK}.',
+            f'Runbook: {PARKED_SWEEP_RUNBOOK}.',
         )),
     )
 
