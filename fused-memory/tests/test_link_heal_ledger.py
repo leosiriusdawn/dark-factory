@@ -22,6 +22,7 @@ from fused_memory.maintenance.link_heal import (
     Verdict,
 )
 from fused_memory.maintenance.link_heal_ledger import (
+    MAX_UNREAD_SWEEPS,
     ActionState,
     AdjudicationRecord,
     AdjudicatorCalibration,
@@ -38,6 +39,7 @@ from fused_memory.maintenance.link_heal_ledger import (
     SweptWindow,
     UndoTarget,
     UnknownRun,
+    UnreadLink,
 )
 from fused_memory.maintenance.link_heal_store import CreatedWindow, LiveRecord, text_sha256
 from fused_memory.server.grouped_read import CONTESTED_METADATA_KEY
@@ -1196,6 +1198,105 @@ class TestPerProjectSweepWindows:
         self._swept(ledger, T0, T1, dry_run=True)
 
         assert ledger.sweep_watermark(PROJECT) is None
+
+
+class TestUnreadLinks:
+    """A link a sweep could not read is carried to its project's later sweeps until a
+    complete one without --dry-run has read it."""
+
+    @staticmethod
+    def _sweep(
+        ledger: LinkHealLedger,
+        *,
+        unread: tuple[str, ...] = (),
+        project: str = PROJECT,
+        complete: bool = True,
+        dry_run: bool = False,
+    ) -> tuple[UnreadLink, ...]:
+        run_id = ledger.start_run(RunSource.SWEEP, writes=False, dry_run=dry_run)
+        window = CreatedWindow(since=T0, until=T1)
+        return ledger.record_sweep_window(
+            run_id, SweptWindow(project, window, complete=complete), unread=unread,
+        )
+
+    def test_a_link_unread_in_a_complete_window_is_carried_and_the_window_still_completes(
+        self, ledger,
+    ):
+        recorded = self._sweep(ledger, unread=(_child(1),))
+
+        assert recorded == (UnreadLink(PROJECT, _child(1), failures=1),)
+        assert ledger.unread_links((PROJECT,)) == [UnreadLink(PROJECT, _child(1), failures=1)]
+        assert ledger.sweep_watermark(PROJECT) == T1
+
+    def test_a_later_complete_sweep_that_read_it_settles_it(self, ledger):
+        self._sweep(ledger, unread=(_child(1),))
+
+        assert self._sweep(ledger) == ()
+
+        assert ledger.unread_links((PROJECT,)) == []
+
+    def test_a_later_incomplete_sweep_that_read_it_leaves_it_as_it_was(self, ledger):
+        self._sweep(ledger, unread=(_child(1),))
+
+        self._sweep(ledger, complete=False)
+
+        assert ledger.unread_links((PROJECT,)) == [UnreadLink(PROJECT, _child(1), failures=1)]
+
+    @pytest.mark.parametrize('complete', [True, False])
+    def test_a_link_unread_again_is_one_entry_with_its_failures_counted(self, ledger, complete):
+        self._sweep(ledger, unread=(_child(1),))
+
+        recorded = self._sweep(ledger, unread=(_child(1), _child(2)), complete=complete)
+
+        assert recorded == (
+            UnreadLink(PROJECT, _child(1), failures=2), UnreadLink(PROJECT, _child(2), failures=1),
+        )
+        assert ledger.unread_links((PROJECT,)) == list(recorded)
+
+    def test_a_settled_link_that_fails_again_starts_its_count_afresh(self, ledger):
+        self._sweep(ledger, unread=(_child(1),))
+        self._sweep(ledger)
+
+        assert self._sweep(ledger, unread=(_child(1),)) == (
+            UnreadLink(PROJECT, _child(1), failures=1),
+        )
+
+    def test_another_projects_complete_sweep_settles_nothing_here(self, ledger):
+        self._sweep(ledger, unread=(_child(1),))
+        self._sweep(ledger, unread=(_child(2),), project='reify')
+
+        assert ledger.unread_links((PROJECT,)) == [UnreadLink(PROJECT, _child(1), failures=1)]
+        assert ledger.unread_links(('reify',)) == [UnreadLink('reify', _child(2), failures=1)]
+        assert ledger.unread_links(()) == []
+
+    def test_a_dry_run_that_could_not_read_a_link_counts_nothing(self, ledger):
+        self._sweep(ledger, unread=(_child(1),))
+
+        recorded = self._sweep(ledger, unread=(_child(1), _child(2)), dry_run=True)
+
+        assert recorded == (
+            UnreadLink(PROJECT, _child(1), failures=1), UnreadLink(PROJECT, _child(2), failures=0),
+        )
+        assert ledger.unread_links((PROJECT,)) == [UnreadLink(PROJECT, _child(1), failures=1)]
+
+    def test_a_complete_dry_run_settles_nothing(self, ledger):
+        self._sweep(ledger, unread=(_child(1),))
+
+        self._sweep(ledger, dry_run=True)
+
+        assert ledger.unread_links((PROJECT,)) == [UnreadLink(PROJECT, _child(1), failures=1)]
+
+    def test_a_link_is_given_up_on_once_its_failures_reach_the_bound(self, ledger):
+        for _sweep in range(MAX_UNREAD_SWEEPS - 1):
+            (recorded,) = self._sweep(ledger, unread=(_child(1),))
+            assert not recorded.given_up
+            assert [link.given_up for link in ledger.unread_links((PROJECT,))] == [False]
+
+        (last,) = self._sweep(ledger, unread=(_child(1),))
+
+        assert last.given_up
+        assert last.failures == MAX_UNREAD_SWEEPS
+        assert ledger.unread_links((PROJECT,)) == [last]
 
 
 class TestRunLock:
