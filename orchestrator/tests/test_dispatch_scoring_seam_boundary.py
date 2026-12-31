@@ -344,7 +344,7 @@ class _SeamWorld:
             max_per_module=1,
             psi_admission=PsiAdmissionConfig(enabled=False),
             starvation_watchdog=StarvationWatchdogConfig(
-                skip_threshold=3, idle_secs=FLOOR, idle_only_secs=FLOOR,
+                skip_threshold=3, idle_only_secs=FLOOR,
                 auto_pin_max_concurrent=1, auto_pin_ttl_secs=10 * FLOOR,
             ),
         )

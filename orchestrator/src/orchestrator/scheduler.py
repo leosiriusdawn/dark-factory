@@ -2048,8 +2048,8 @@ class Scheduler:
         # the counters.
         self._pending_transient_cooldown: dict[str, int] = {}
         # --- Fairness state: the top-skip counter and per-episode cadences ---
-        # The starvation watchdog and get_state_snapshot().skip_counts read the
-        # counter; no skip count installs a park (task 12326).
+        # The top-skip counter is display-only: it feeds the dashboard's skip
+        # counts and the event payloads, and changes no dispatch (task 15759).
         self._skip_count: dict[str, int] = {}  # task_id -> consecutive top-skip count
         # Scans that dispatched a lower-ranked winner while the task waited
         # above it: observability only, never a dispatch-policy input (PRD C8).
@@ -4359,7 +4359,6 @@ class Scheduler:
             facts = CandidateFacts(
                 task_id=tid,
                 eligible_age_secs=self._eligibility.age_secs(tid, now),
-                skip_count=self._skip_count.get(tid, 0),
                 lock_refusals=self._watchdog_state.refusals(tid),
                 park_block=park_block,
                 heal_blocked_by=(
@@ -4648,7 +4647,6 @@ class Scheduler:
         data: dict[str, Any] = {
             'gate': gate.value,
             'eligible_age_secs': facts.eligible_age_secs,
-            'skip_count': facts.skip_count,
             'lock_refusals': facts.lock_refusals,
             'blockers': [b.as_payload() for b in finding.blockers],
             'heal_blocked_by': [w.as_payload() for w in facts.heal_blocked_by],
@@ -5605,10 +5603,10 @@ class Scheduler:
         modules: list[str],
         tier: str = DEFAULT_TIER,
     ) -> None:
-        """Count one more top-skip for *task_id*; it parks nothing (task 12326).
+        """Count one more top-skip for *task_id*: display-only, it changes no dispatch.
 
-        The counter feeds the starvation watchdog and the dashboard's skip
-        counts.  ``task_skipped`` is emitted only when the new count is one of
+        The counter feeds the dashboard's skip counts and event payloads.
+        ``task_skipped`` is emitted only when the new count is one of
         ``_GEOMETRIC_EMIT_COUNTS``, for every *tier*, so a task that
         perpetually loses a race cannot flood the event store.
         """

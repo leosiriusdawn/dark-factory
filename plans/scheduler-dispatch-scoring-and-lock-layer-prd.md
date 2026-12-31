@@ -507,6 +507,7 @@ threshold is its own knob, `park_blocked_age_secs` (default 4h, green-tier): a 1
 a live holder is pathological where 72h of low-priority eligibility is routine.
 
 (Annotation 2026-12-20: task 12013 added a second non-pinning L1 gate, `heal_blocked_by_merge_waiter`, which precedes park_blocked. It fires for a main-health fix whose park waits on a holder whose merge request waits in a halted merge lane, a wait that cannot end on its own. Its threshold is `heal_blocked_by_merge_waiter_age_secs` (default 0). Rationale: `docs/main-health-fix-run-slot-reserve.md` §6.)
+(Annotation 2026-12-31: task 15759 deleted the `dual` gate and retired `idle_secs`, on Leo's ruling on gate task 11063. The pinning gate is `lock_refused`. The current predicate is stated in `orchestrator/src/orchestrator/starvation_watchdog.py`.)
 
 This does **not** introduce preemption of held locks — see §7. The escape route for a
 park_blocked task is to split the urgent leaf into a narrow charter, which became viable when

@@ -27,7 +27,7 @@ from orchestrator.starvation_watchdog import (
 DAY = 86400.0
 FLOOR = 259200.0
 CFG = StarvationWatchdogConfig(
-    skip_threshold=50, idle_secs=FLOOR, idle_only_secs=FLOOR,
+    skip_threshold=50, idle_only_secs=FLOOR,
     park_blocked_age_secs=14400.0,
 )
 HOLDER = Blocker(module='orchestrator/src/orchestrator/harness.py', owner='H', kind=BlockerKind.HELD)
@@ -35,13 +35,13 @@ WAITER = HaltedLaneWaiter(task_id='H', request_id='mr-h', lane='normal')
 
 
 def _facts(
-    *, age: float = 0.0, skips: int = 0, refusals: int = 0,
+    *, age: float = 0.0, refusals: int = 0,
     park: ParkBlock | None = None, task_id: str = 'T',
     heal_blocked_by: tuple[HaltedLaneWaiter, ...] = (),
 ) -> CandidateFacts:
     return CandidateFacts(
-        task_id=task_id, eligible_age_secs=age, skip_count=skips,
-        lock_refusals=refusals, park_block=park, heal_blocked_by=heal_blocked_by,
+        task_id=task_id, eligible_age_secs=age, lock_refusals=refusals,
+        park_block=park, heal_blocked_by=heal_blocked_by,
     )
 
 
@@ -51,14 +51,12 @@ def _park(age: float) -> ParkBlock:
 
 @pytest.mark.parametrize(('facts', 'expected'), [
     pytest.param(_facts(age=10 * DAY), None, id='backlog-alone-never-fires'),
-    pytest.param(_facts(age=FLOOR - 1, skips=500, refusals=500), None, id='signal-below-age-floor'),
-    pytest.param(_facts(age=FLOOR, skips=49, refusals=49), None, id='age-with-sub-threshold-signal'),
-    pytest.param(_facts(age=FLOOR, skips=50), StarvationGate.DUAL, id='dual'),
+    pytest.param(_facts(age=FLOOR - 1, refusals=500), None, id='signal-below-age-floor'),
+    pytest.param(_facts(age=FLOOR, refusals=49), None, id='age-with-sub-threshold-signal'),
     pytest.param(_facts(age=FLOOR, refusals=50), StarvationGate.LOCK_REFUSED, id='lock-refused'),
-    pytest.param(_facts(age=FLOOR, skips=50, refusals=50), StarvationGate.DUAL, id='dual-before-lock-refused'),
     pytest.param(_facts(park=_park(14400.0)), StarvationGate.PARK_BLOCKED, id='park-blocked'),
     pytest.param(
-        _facts(age=FLOOR, skips=50, refusals=50, park=_park(14399.0)), None,
+        _facts(age=FLOOR, refusals=50, park=_park(14399.0)), None,
         id='young-park-never-routes-to-a-pinning-gate',
     ),
     pytest.param(
@@ -77,12 +75,11 @@ def test_classify_known_answers(facts: CandidateFacts, expected: StarvationGate 
     assert classify(facts, CFG) is expected
 
 
-def test_each_gate_has_its_own_age_floor() -> None:
-    cfg = StarvationWatchdogConfig(skip_threshold=5, idle_secs=100.0, idle_only_secs=200.0)
+def test_lock_refused_fires_at_the_configured_age_floor() -> None:
+    cfg = StarvationWatchdogConfig(skip_threshold=5, idle_only_secs=300000.0)
 
-    assert classify(_facts(age=150.0, skips=5), cfg) is StarvationGate.DUAL
-    assert classify(_facts(age=150.0, refusals=5), cfg) is None
-    assert classify(_facts(age=200.0, refusals=5), cfg) is StarvationGate.LOCK_REFUSED
+    assert classify(_facts(age=299999.0, refusals=5), cfg) is None
+    assert classify(_facts(age=300000.0, refusals=5), cfg) is StarvationGate.LOCK_REFUSED
 
 
 def test_heal_gate_has_its_own_age_floor() -> None:
@@ -110,7 +107,6 @@ def test_halted_lane_waiter_payload() -> None:
 
 class TestEscalationText:
     @pytest.mark.parametrize(('facts', 'gate'), [
-        (_facts(age=FLOOR, skips=50), StarvationGate.DUAL),
         (_facts(age=FLOOR, refusals=50), StarvationGate.LOCK_REFUSED),
         (_facts(age=FLOOR, park=_park(20000.0)), StarvationGate.PARK_BLOCKED),
         (
