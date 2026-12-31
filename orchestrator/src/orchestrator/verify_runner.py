@@ -1343,17 +1343,6 @@ class SshHealthProbe:
         return ('ssh', *SSH_BASE_OPTS, self.ssh_target, 'true')
 
 
-# What the one remote argument needs beside the shell-quoted merge spec: the gate
-# wrapper, the verify's own arguments and a cache view trimmed to no candidates.
-_REMOTE_COMMAND_HEADROOM_BYTES = 4_096
-
-
-def merge_spec_fits_one_remote_argument(spec: MergeVerifySpec) -> bool:
-    """Whether *spec*, shell-quoted, fits one argv word beside its command's other arguments."""
-    max_arg_bytes = 131_072 - 1
-    quoted = shlex.quote(spec_to_json(dataclasses.replace(spec, verify_cache=None)))
-    return len(quoted.encode()) + _REMOTE_COMMAND_HEADROOM_BYTES <= max_arg_bytes
-
 # Env probes only: the dispatch sites keep SSH_BASE_OPTS, because the
 # verify-merge ssh child must own its connection for the heartbeat protocol.
 # The socket lives in the dispatching user's home, which always exists and is

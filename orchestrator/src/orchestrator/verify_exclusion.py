@@ -13,8 +13,7 @@ from typing import Protocol
 
 from orchestrator.verify_cmd import ToolKind, VerifyCmd, render, with_ignored
 
-#: Linux MAX_ARG_STRLEN less its NUL: the longest single argument exec accepts,
-#: the same limit as verify_runner.py::_MAX_REMOTE_COMMAND_BYTES.
+#: Linux MAX_ARG_STRLEN less its NUL: the longest single argument exec accepts.
 MAX_COMMAND_BYTES = 131_071
 
 #: Room for what the gate appends after planning: --junitxml, --timeout, -n
