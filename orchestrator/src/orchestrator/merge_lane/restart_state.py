@@ -8,97 +8,32 @@ names this register must cover.
 """
 from __future__ import annotations
 
-from collections.abc import Mapping
-from dataclasses import dataclass
-from types import MappingProxyType
-
-
-@dataclass(frozen=True)
-class StateName:
-    """One name the lane holds: an attribute of class *owner*, or a module-level binding when *owner* is None."""
-
-    path: str
-    owner: str | None
-    name: str
-
-    @property
-    def key(self) -> str:
-        symbol = self.name if self.owner is None else f'{self.owner}.{self.name}'
-        return f'{self.path}::{symbol}'
-
-
-@dataclass(frozen=True)
-class RestartTest:
-    """A test in *path*, named ``TestClass::test_name`` or ``test_name``."""
-
-    path: str
-    test: str
-
-
-@dataclass(frozen=True)
-class OwnerTask:
-    id: int
-
-
-@dataclass(frozen=True)
-class OwnerTicket:
-    id: str
-
-
-@dataclass(frozen=True)
-class RatificationRow:
-    """A row id in ``docs/legibility/exception-ratifications.yaml``."""
-
-    id: str
-
-
-Owner = OwnerTask | OwnerTicket | RatificationRow
-
-
-@dataclass(frozen=True)
-class Restored:
-    store: str
-    restart_test: RestartTest
-
-
-@dataclass(frozen=True)
-class Rebuilt:
-    rows: str
-    restart_test: RestartTest
-
-
-@dataclass(frozen=True)
-class Dropped:
-    after_restart: str
-    owner: Owner
-
-
-@dataclass(frozen=True)
-class NotSchedulingState:
-    reason: str
-
-
-@dataclass(frozen=True)
-class ByKind:
-    """One attribute holding several kinds of state, each labelled with its own fate."""
-
-    parts: tuple[tuple[str, Restored | Rebuilt | Dropped], ...]
-
-
-Disposition = Restored | Rebuilt | Dropped | NotSchedulingState | ByKind
-Entries = tuple[tuple[StateName, Disposition], ...]
+from orchestrator.restart_register import (
+    CACHE,
+    COMPONENT,
+    CONSTANT,
+    OBSERVED,
+    PROCESS,
+    TESTS,
+    VALUE,
+    WIRED,
+    ByKind,
+    Disposition,
+    Dropped,
+    Entries,
+    NotSchedulingState,
+    OwnerTask,
+    RatificationRow,
+    Rebuilt,
+    RestartTest,
+    Restored,
+    entries_for,
+)
 
 LANE = 'orchestrator/src/orchestrator/merge_lane/'
-TESTS = 'orchestrator/tests/'
+VERIFY_RUNNER = 'orchestrator/src/orchestrator/verify_runner.py'
 
-WIRED = NotSchedulingState('a collaborator, port, store handle, path, callback or setting given at construction; each start wires it afresh')
-PROCESS = NotSchedulingState("an asyncio task, event or lock handle, or this process's loop bookkeeping, that no decision reads")
-OBSERVED = NotSchedulingState('a metric, log or alarm throttle, tally or snapshot-only field that no decision reads')
-VALUE = NotSchedulingState('the payload of an exception, result or value object, fixed at construction')
 CALL = NotSchedulingState('held by one merge, verify, scan or landing call and dropped with it; no decision across calls reads it')
-CACHE = NotSchedulingState('a cache of answers that a miss recomputes')
-CONSTANT = NotSchedulingState('a table built at import and never written')
-COMPONENT = NotSchedulingState("holds a component built at construction whose class this register covers; that class's own entries register its state")
 
 BY_DESIGN = RatificationRow('inv12-merge-lane-restart-drops-by-design')
 SPECULATION = Dropped('a restart ends every speculative merge and frees every permit; waiting requests are re-read from the merge journal and speculated afresh', BY_DESIGN)
@@ -142,7 +77,7 @@ LANE_HALT = ByKind(parts=(
 
 
 def _held(path: str, owner: str | None, names: tuple[str, ...], disposition: Disposition) -> Entries:
-    return tuple((StateName(LANE + path, owner, name), disposition) for name in names)
+    return entries_for(LANE + path, owner, names, disposition)
 
 
 def _lane_budget(store: str, test: RestartTest) -> Restored:
@@ -390,33 +325,8 @@ ENTRIES: Entries = (
         '_resume_signal', '_loop_restart_times', '_live_loops', '_loops_finished', '_supervisor_halted',
         '_supervisor_halt_reason'), LOOPS),
     *_held('worker.py', 'SpeculativeMergeWorker', ('auto_heal_registry',), MAIN_HEALTH),
-    *(
-        (StateName('orchestrator/src/orchestrator/verify_runner.py', 'HostAllocator', name), disposition)
-        for name, disposition in (
-            ('_local_name', WIRED), ('_on_dropped', WIRED), ('_remote_runners', HOST_MEMBERSHIP), ('_draining', RETIRING),
-            ('_slots', HOSTS), ('_claimants', HOSTS), ('_handed_over', HOSTS), ('_quarantine', HOSTS), ('_park_epoch', HOSTS),
-        )
-    ),
+    *entries_for(VERIFY_RUNNER, 'HostAllocator', ('_local_name', '_on_dropped'), WIRED),
+    *entries_for(VERIFY_RUNNER, 'HostAllocator', ('_remote_runners',), HOST_MEMBERSHIP),
+    *entries_for(VERIFY_RUNNER, 'HostAllocator', ('_draining',), RETIRING),
+    *entries_for(VERIFY_RUNNER, 'HostAllocator', ('_slots', '_claimants', '_handed_over', '_quarantine', '_park_epoch'), HOSTS),
 )
-
-def labelled(name: StateName, disposition: Disposition) -> tuple[tuple[str, Disposition], ...]:
-    """*disposition* keyed by *name*'s key, or each ByKind part keyed ``key (label)``."""
-    if isinstance(disposition, ByKind):
-        return tuple((f'{name.key} ({label})', part) for label, part in disposition.parts)
-    return ((name.key, disposition),)
-
-
-def _every_labelled(entries: Entries) -> tuple[tuple[str, Disposition], ...]:
-    return tuple(pair for name, disposition in entries for pair in labelled(name, disposition))
-
-
-def dropped(entries: Entries = ENTRIES) -> Mapping[str, Dropped]:
-    """Every dropped entry and ByKind part of *entries*, keyed by its StateName key (a part as ``key (label)``)."""
-    return MappingProxyType({key: d for key, d in _every_labelled(entries) if isinstance(d, Dropped)})
-
-
-def restart_tests(entries: Entries = ENTRIES) -> Mapping[str, RestartTest]:
-    """The restart test of every restored or rebuilt entry and ByKind part of *entries*, keyed as :func:`dropped` keys."""
-    return MappingProxyType({
-        key: d.restart_test for key, d in _every_labelled(entries) if isinstance(d, Restored | Rebuilt)
-    })
