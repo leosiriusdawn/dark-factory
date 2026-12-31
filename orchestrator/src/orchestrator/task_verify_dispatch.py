@@ -58,7 +58,7 @@ from orchestrator.verify_plan import (
     task_screen,
     with_demanded_modules,
 )
-from orchestrator.verify_runner import RemoteRunner, RunnerUnavailable
+from orchestrator.verify_runner import RemoteRunner, RunnerUnavailable, VerifyCommandTooLarge
 
 if TYPE_CHECKING:
     from orchestrator.config import ModuleConfig, OrchestratorConfig
@@ -865,6 +865,9 @@ class TaskVerifyDispatcher(DispatchRecords):
         except RunnerUnavailable as exc:
             self._pool.mark_unavailable(host, exc)
             return 'runner_unavailable'
+        except VerifyCommandTooLarge as exc:
+            logger.warning('Task %s verify runs locally instead of on %s: %s', task_id, host, exc)
+            return 'dispatcher_error'
         finally:
             draft.remote_wall_secs = time.monotonic() - started
         await observe_verify(

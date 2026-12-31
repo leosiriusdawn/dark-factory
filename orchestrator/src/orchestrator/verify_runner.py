@@ -38,6 +38,7 @@ import asyncio
 import collections
 import contextlib
 import dataclasses
+import errno
 import json
 import logging
 import os
@@ -212,6 +213,7 @@ __all__ = [
     "RunnerUnavailable",
     "RunnerUnavailableKind",
     "ConcurrentDispatchError",
+    "VerifyCommandTooLarge",
     "VerifyCancelledByDispatcher",
     "VerifyRunnerPool",
     "run_merge_verify_on",
@@ -938,8 +940,9 @@ class RunnerUnavailable(Exception):
     ``kind`` (``remote_gate.RunnerUnavailableKind``) says why, classed by
     ``remote_gate.classify_remote_exit`` for a failed command: ``transport``
     (the host was not reached: ssh rc 255, an ssh connect failure on a push, a
-    local spawn error), ``gate`` (the host was reached but could not produce a
-    ready, handshake-passing gate, or a command failed there), ``unparseable``
+    local spawn error other than :class:`VerifyCommandTooLarge`), ``gate`` (the
+    host was reached but could not produce a ready, handshake-passing gate, or a
+    command failed there), ``unparseable``
     (stdout is not JSON), ``wire_shape`` (a gate identity or a verdict of the
     wrong shape — a contract skew between the two hosts), ``host_disk_pressure``
     (the host refused the verify below its disk floor), or ``no_verdict`` —
@@ -986,6 +989,14 @@ class ConcurrentDispatchError(RuntimeError):
     A HostLease grants exclusive use of its RemoteRunner (PRD §4.3), so this
     is a broken invariant — a bug, never a fallback signal, and deliberately
     not a RunnerUnavailable, which callers read as a host outage.
+    """
+
+
+class VerifyCommandTooLarge(RuntimeError):
+    """This host's kernel refused to spawn the verify ssh because its command is too large.
+
+    It says nothing about the remote. Like ConcurrentDispatchError, it is
+    deliberately not a RunnerUnavailable, so no caller benches the host.
     """
 
 
@@ -2601,6 +2612,11 @@ class RemoteRunner:
                 self._link.argv(remote_cmd), stdin_head=spec_line(spec_json),
             )
         except OSError as exc:
+            if exc.errno == errno.E2BIG:
+                raise VerifyCommandTooLarge(
+                    f'this host cannot spawn the verify ssh to {self._ssh_host!r}, whose remote '
+                    f'command is {len(remote_cmd.encode())} bytes: {exc}'
+                ) from exc
             raise RunnerUnavailable(
                 f'ssh spawn failed: {exc}', kind=classify_remote_exit(None),
             ) from exc
