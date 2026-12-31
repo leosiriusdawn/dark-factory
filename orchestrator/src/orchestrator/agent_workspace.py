@@ -1,9 +1,13 @@
 """The checkout a worker gives one attempt: a linked worktree of its own, with the task's files and a sandbox.
 
 ``AgentWorkspace`` is built from what the spool holds, so a later process
-finds the workspace an earlier one made. The worker's repository is shared by
-all its attempts; each has its own worktree, private branch, task roots and
-CLI config inside its own directory, and is granted nothing of another's.
+finds the workspace an earlier one made. Each attempt has its own worktree,
+task roots and CLI config, in its own directory. The worker's repository is
+shared by all of them, and the sandbox lets every agent write its ``objects/``
+and the whole of ``refs/heads/task/`` (``agents/write_set.py``). So an
+attempt's branch is its own by name only: another attempt's agent can move or
+delete it. Nothing here prevents that; ``agent_outputs.py`` withholds the
+verdict of a review whose HEAD was moved.
 """
 
 from __future__ import annotations
