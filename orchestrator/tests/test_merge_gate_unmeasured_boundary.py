@@ -378,11 +378,11 @@ async def test_the_lane_blocks_an_edit_it_cannot_trace_and_names_the_guard(
 
 
 @pytest.mark.parametrize(('argv_glob', 'probe'), [
-    ('merge-base {branch_tip} {main_tip}', 'equivalence.merge_base'),
-    ('diff --name-only --no-renames {fork} {branch_tip}', 'equivalence.branch_diff'),
-    ('diff --name-only --no-renames {fork} {main_tip}', 'equivalence.main_diff'),
-    ('diff -M --name-status {fork} {branch_tip}', 'equivalence.rename_pairs'),
-    ('diff --name-only --no-renames {branch_tip} {landed} -- *', 'equivalence.scoped_diff'),
+    ('merge-base {0.branch_tip} {0.main_tip}', 'equivalence.merge_base'),
+    ('diff --name-only --no-renames {0.fork} {0.branch_tip}', 'equivalence.branch_diff'),
+    ('diff --name-only --no-renames {0.fork} {0.main_tip}', 'equivalence.main_diff'),
+    ('diff -M --name-status {0.fork} {0.branch_tip}', 'equivalence.rename_pairs'),
+    ('diff --name-only --no-renames {0.branch_tip} {0.landed} -- *', 'equivalence.scoped_diff'),
 ])
 async def test_each_equivalence_read_that_fails_lands_and_names_its_probe(
     repo: Path, tmp_path: Path, git_ops: GitOps, lane_config: OrchestratorConfig,
@@ -390,7 +390,7 @@ async def test_each_equivalence_read_that_fails_lands_and_names_its_probe(
 ) -> None:
     """The landing dropped the branch's file, so only a gate that could not measure lets it land."""
     landing = _landing_that_drops_the_branch(repo, tmp_path)
-    fail_git_argv(monkeypatch, tmp_path / 'bin', argv_glob.format_map(landing._asdict()))
+    fail_git_argv(monkeypatch, tmp_path / 'bin', argv_glob.format(landing))
 
     outcome = await _finalize(git_ops, _request(lane_config, landing.worktree), store, landing)
 

@@ -36,7 +36,7 @@ from collections.abc import (
 from dataclasses import dataclass, field
 from pathlib import Path
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING, Literal, TypeVar
 
 from escalation.categories import EscalationCategory
 from escalation.models import Escalation, EvidenceEntry
@@ -97,6 +97,8 @@ if TYPE_CHECKING:
     from orchestrator.config import ModuleConfig, OrchestratorConfig
 
 logger = logging.getLogger('orchestrator.merge_lane')
+
+T = TypeVar('T')
 
 
 # Maximum number of characters to include in the detail field of a
@@ -351,27 +353,21 @@ def _emit_merge_attempt(
     ``integration_skew`` row and the ADJUDICATED ``indeterminate`` row.
     """
     if event_store is not None:
-        data: dict = {'outcome': outcome}
-        if attempt is not None:
-            data['attempt'] = attempt
-        if train_id is not None:
-            data['train_id'] = train_id
-        if member_task_ids is not None:
-            data['member_task_ids'] = member_task_ids
-        if disposition is not None:
-            data['disposition'] = disposition.value
-        if origin_host is not None:
-            data['origin_host'] = origin_host
-        if probe_host is not None:
-            data['probe_host'] = probe_host
-        if gate_clearance is not None:
-            data['gate_clearance'] = gate_clearance.value
-        if post_landing_typecheck is not None:
-            data['post_landing_typecheck'] = post_landing_typecheck.value
-        if main_sha is not None:
-            data['main_sha'] = main_sha
-        if gates_unmeasured:
-            data['gates_unmeasured'] = list(gates_unmeasured)
+        optional = {
+            'attempt': attempt,
+            'train_id': train_id,
+            'member_task_ids': member_task_ids,
+            'disposition': disposition,
+            'origin_host': origin_host,
+            'probe_host': probe_host,
+            'gate_clearance': gate_clearance,
+            'post_landing_typecheck': post_landing_typecheck,
+            'main_sha': main_sha,
+            'gates_unmeasured': list(gates_unmeasured) or None,
+        }
+        data: dict = {'outcome': outcome} | {
+            key: value for key, value in optional.items() if value is not None
+        }
         if skew_evidence is not None:
             for key, items in (
                 ('failing_tests', skew_evidence.failing_tests),
@@ -810,6 +806,11 @@ class PostMergePyrightResult:
         return bool(self.timed_out_subprojects)
 
 
+def _measured_or(settled: T | OnUnmeasured, unmeasured: T) -> T:
+    """The settled value of a probe whose policy can only pass, reading an unmeasured one as *unmeasured*."""
+    return unmeasured if isinstance(settled, OnUnmeasured) else settled
+
+
 async def _read_git(
     command: list[str], cwd: Path, *, probe: ProbeId, doing: str,
 ) -> GateMeasurement[str]:
@@ -870,10 +871,9 @@ async def landed_branch_tip(
     git_ops: GitOps, landed_sha: str, settler: GateSettler,
 ) -> str | None:
     """The branch tip *landed_sha* merged, or None when it is linear or unreadable."""
-    tip = settler.settle(
+    return _measured_or(settler.settle(
         await _resolve_second_parent(git_ops, landed_sha, probe=ProbeId.finalize_second_parent),
-    )
-    return None if isinstance(tip, OnUnmeasured) else tip
+    ), None)
 
 
 async def _commit_is_linear(git_ops: GitOps, sha: str) -> GateMeasurement[bool]:
@@ -956,14 +956,14 @@ class _PostAdvanceContext:
 
 async def _run_equivalence_gate(ctx: _PostAdvanceContext) -> GateVerdict:
     """Decision-2 post-merge content-equivalence gate."""
-    equiv_failed = ctx.settler.settle(await _check_post_merge_equivalence(
+    equiv_failed = _measured_or(ctx.settler.settle(await _check_post_merge_equivalence(
         ctx.req.worktree, ctx.advanced_sha, ctx.git_ops, ctx.base_sha,
         settler=ctx.settler,
         task_id=ctx.req.task_id,
         merged_tip=ctx.resolved_merged_tip,
         allow_worktree_head_fallback=ctx.allow_worktree_head_fallback,
-    ))
-    if isinstance(equiv_failed, OnUnmeasured) or not equiv_failed:
+    )), [])
+    if not equiv_failed:
         return GateVerdict.ok()
 
     logger.warning(
@@ -998,19 +998,19 @@ async def _run_pyright_gate(ctx: _PostAdvanceContext) -> GateVerdict:
             ctx.req.task_id, ctx.log_label, ctx.advanced_sha[:12], ctx.post_landing_typecheck,
         )
         return GateVerdict.ok()
-    pyright_result = ctx.settler.settle(await _check_post_merge_pyright(
+    pyright_result = _measured_or(ctx.settler.settle(await _check_post_merge_pyright(
         ctx.advanced_sha, ctx.git_ops, ctx.req.config, ctx.req.module_configs,
         task_id=ctx.req.task_id,
-    ))
-    if isinstance(pyright_result, OnUnmeasured) or not pyright_result.broken:
+    )), PostMergePyrightResult())
+    if not pyright_result.broken:
         return GateVerdict.ok()
 
     logger.warning(
-        'Task %s%s: post-merge unscoped type-check failed for %s on %s (timed out: %s)',
+        'Task %s%s: post-merge unscoped type-check failed for %s on %s (timed out: %r)',
         ctx.req.task_id, ctx.log_label,
         ', '.join(pyright_result.failing_subprojects),
         ctx.advanced_sha[:12],
-        ', '.join(pyright_result.timed_out_subprojects) or 'none',
+        pyright_result.timed_out_subprojects,
     )
     return GateVerdict.block(
         reason=(
@@ -1861,10 +1861,10 @@ async def files_dropped_by_merge(
     task_id: str | None = None,
 ) -> list[str]:
     """The drop guard's finding on one merge; no files when it could not measure."""
-    result = settler.settle(await _check_plan_targets_in_tree(
+    result = _measured_or(settler.settle(await _check_plan_targets_in_tree(
         merge_commit_sha, git_ops, main_sha, settler=settler, task_id=task_id,
-    ))
-    return [] if isinstance(result, OnUnmeasured) else result.dropped
+    )), DropGuardResult())
+    return result.dropped
 
 
 def is_cross_repo_task(

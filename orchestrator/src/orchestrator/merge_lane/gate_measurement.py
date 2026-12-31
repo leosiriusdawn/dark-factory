@@ -106,6 +106,7 @@ class Measured(Generic[T]):
 
     value: T
     measured: ClassVar[Literal[True]] = True
+    unmeasured_gates: ClassVar[tuple[GateId, ...]] = ()
 
 
 @dataclass(frozen=True)
@@ -123,6 +124,10 @@ class Unmeasurable:
 
     def __post_init__(self) -> None:
         object.__setattr__(self, 'stderr', self.stderr.strip()[-STDERR_TAIL_CHARS:])
+
+    @property
+    def unmeasured_gates(self) -> tuple[GateId, ...]:
+        return (self.probe.gate,)
 
 
 GateMeasurement: TypeAlias = Measured[T] | Unmeasurable
@@ -413,6 +418,5 @@ class GateSettler:
 
     def settle(self, m: GateMeasurement[T]) -> T | OnUnmeasured:
         """The measured value, or what the gate must do without one.  Never raises."""
-        if isinstance(m, Unmeasurable):
-            self._unmeasured.setdefault(m.probe.gate)
+        self._unmeasured |= dict.fromkeys(m.unmeasured_gates)
         return self._reporter.settle(m, task_id=self._task_id)
