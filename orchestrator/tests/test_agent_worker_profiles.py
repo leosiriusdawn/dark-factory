@@ -10,7 +10,12 @@ from shared.backends import Backend
 from shared.billing_mode import BillingMode
 
 from orchestrator.agent_protocol import InputEntry, InputKind, InputManifest, OutputKind
-from orchestrator.agent_worker_profiles import ProfileRefused, WorkerProfile, profile_for, profile_named
+from orchestrator.agent_worker_profiles import (
+    ProfileRefused,
+    WorkerProfile,
+    profile_for,
+    profile_named,
+)
 from orchestrator.agents.roles import IMPLEMENTER, REVIEWER_COMPREHENSIVE
 
 _PROMPT = 'Review the diff of the secret project.'

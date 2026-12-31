@@ -20,7 +20,7 @@ from orchestrator.agent_protocol import InputKind, InputManifest, OutputKind, pi
 from orchestrator.agents.roles import REVIEWER_COMPREHENSIVE, AgentRole
 from orchestrator.session_mcp_registration import required_session_servers
 
-__all__ = ['ProfileRefused', 'WorkerProfile', 'profile_for']
+__all__ = ['ProfileRefused', 'WorkerProfile', 'profile_for', 'profile_named']
 
 _SHARED_SERVICE_FAMILY: Final = 'orchestrator'
 
@@ -96,11 +96,15 @@ _PROFILES: Final[Mapping[str, WorkerProfile]] = MappingProxyType({
 })
 
 
-def profile_for(spec: AgentAttemptSpec) -> WorkerProfile:
-    """The profile *spec* asks for, if *spec* keeps to it; ``ProfileRefused`` otherwise."""
-    name = pins_of(spec).profile
+def profile_named(name: str) -> WorkerProfile:
     profile = _PROFILES.get(name)
     if profile is None:
-        raise ProfileRefused(f'profile {name} is unknown here; this worker has {sorted(_PROFILES)}')
+        raise ProfileRefused(f'profile {name} is unknown here; this checkout has {sorted(_PROFILES)}')
+    return profile
+
+
+def profile_for(spec: AgentAttemptSpec) -> WorkerProfile:
+    """The profile *spec* asks for, if *spec* keeps to it; ``ProfileRefused`` otherwise."""
+    profile = profile_named(pins_of(spec).profile)
     profile.check(spec)
     return profile

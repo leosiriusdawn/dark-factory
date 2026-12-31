@@ -14,7 +14,12 @@ from _agent_attempt_fakes import sealed_as, stored_in
 from _agent_worker_peer import review_manifest, review_spec
 
 from orchestrator.agent_attempt_state import AttemptRecord
-from orchestrator.agent_collection import CollectedAttempt, ResultRefused, ResultStore, ResultUnreadable
+from orchestrator.agent_collection import (
+    CollectedAttempt,
+    ResultRefused,
+    ResultStore,
+    ResultUnreadable,
+)
 from orchestrator.agent_execution import AgentAttemptSpec
 from orchestrator.agent_protocol import Omission, OutputEntry, OutputKind, SealedManifest
 from orchestrator.agent_worker_profiles import profile_named
