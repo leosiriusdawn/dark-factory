@@ -483,11 +483,16 @@ def _claim_stdio() -> tuple[int, int]:
     return read_fd, write_fd
 
 
+def _absolute(path: str) -> Path:
+    """*path* from this process's directory: git would read a relative one from its own repository."""
+    return Path(path).resolve()
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     """Serve one controller on stdin and stdout: 0 if all it asked for was settled, 1 if not."""
     parser = argparse.ArgumentParser(prog='orchestrator.agent_worker', description=main.__doc__)
-    parser.add_argument('--root', type=Path, required=True, help='the private spool of this worker')
-    parser.add_argument('--repository', type=Path, required=True, help="this worker's own clone of the project")
+    parser.add_argument('--root', type=_absolute, required=True, help='the private spool of this worker')
+    parser.add_argument('--repository', type=_absolute, required=True, help="this worker's own clone of the project")
     parser.add_argument('--heartbeat-secs', type=float, default=TransportPolicy.heartbeat_secs)
     parser.add_argument('--lease-secs', type=float, default=TransportPolicy.lease_secs)
     args = parser.parse_args(argv)

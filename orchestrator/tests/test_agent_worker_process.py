@@ -139,13 +139,15 @@ class _Machine:
     @contextlib.asynccontextmanager
     async def connection(
         self, spec: AgentAttemptSpec, *, heartbeat_secs: float = 0.2, lease_secs: float = _LONG_LEASE_SECS,
+        relative_to: Path | None = None,
     ) -> AsyncIterator[_Connection]:
+        """A new worker process, started in *relative_to* and told its paths from there, if that is given."""
         to_worker, from_worker = os.pipe(), os.pipe()
         log = self._logs / f'worker-{len(self._processes)}.stderr'
         with log.open('wb') as stderr:
             process = subprocess.Popen(
-                [*self._command(), '--heartbeat-secs', str(heartbeat_secs), '--lease-secs', str(lease_secs)],
-                stdin=to_worker[0], stdout=from_worker[1], stderr=stderr, env=self._environment(),
+                [*self._command(relative_to), '--heartbeat-secs', str(heartbeat_secs), '--lease-secs', str(lease_secs)],
+                stdin=to_worker[0], stdout=from_worker[1], stderr=stderr, env=self._environment(), cwd=relative_to,
             )
         self._processes.append(process)
         os.close(to_worker[0])
@@ -158,11 +160,11 @@ class _Machine:
         finally:
             await stream.close()
 
-    def _command(self) -> list[str]:
-        return [
-            sys.executable, '-m', 'orchestrator.agent_worker', '--root', str(self.root),
-            '--repository', str(self.checkouts.worker),
-        ]
+    def _command(self, relative_to: Path | None = None) -> list[str]:
+        root, repository = (
+            str(path) if relative_to is None else os.path.relpath(path, relative_to)
+            for path in (self.root, self.checkouts.worker))
+        return [sys.executable, '-m', 'orchestrator.agent_worker', '--root', root, '--repository', repository]
 
     def _environment(self) -> dict[str, str]:
         return workspace_child_env({**os.environ, 'HOME': str(self.home), 'CLAUDE_BINARY': str(self._claude)})
@@ -309,6 +311,21 @@ class TestAReviewFromStartToCollection:
         assert machine.cli_runs(spec) == []
         assert machine.attempt(spec).record().phase is Phase.SEALED
         assert git(machine.checkouts.worker, 'rev-parse', 'HEAD') == machine.checkouts.tip
+
+
+async def test_a_worker_told_its_paths_from_where_it_was_started_makes_the_checkout_in_its_spool(
+    machine: _Machine,
+) -> None:
+    """An ssh command starts in its login's home directory, and git resolves a path against its repository."""
+    spec = machine.spec()
+
+    async with machine.connection(spec, relative_to=machine.root.parent) as controller:
+        await controller.prepare(_MANIFEST, _OBJECTS)
+        status = await controller.ask()
+
+    assert (controller.kinds(), status.phase) == (['ready', 'status'], Phase.READY)
+    assert (machine.lane(spec) / 'lib.py').exists()
+    assert git(machine.checkouts.worker, 'status', '--porcelain') == ''
 
 
 _STUBBORN = {'hangs': True, 'ignores_sigterm': True, 'leaves_descendant': True}
