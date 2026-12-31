@@ -16,14 +16,16 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import functools
 import json
 import logging
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TypeAlias
+from typing import Self, TypeAlias
 
+from shared.project_layout import agent_results_dir
 from shared.secret_env import AGENT_CREDENTIAL_VAR
 from shared.secret_redaction import redact_json, redaction_needles
 
@@ -49,7 +51,7 @@ from orchestrator.agent_attempt_state import (
     StartIntended,
     WorkspaceReady,
 )
-from orchestrator.agent_bootstrap import AgentHostProof, AgentHostRefused
+from orchestrator.agent_bootstrap import AgentHostProof, AgentHostRefused, ensure_agent_host
 from orchestrator.agent_channel import AgentChannel, ToolService, conversation
 from orchestrator.agent_collection import (
     CollectedAttempt,
@@ -80,6 +82,7 @@ from orchestrator.agent_protocol import (
 )
 from orchestrator.agent_request_refs import RequestRefs
 from orchestrator.agent_worker_ssh import ssh_worker
+from orchestrator.deployed_sha import DeployedSha
 from orchestrator.gate_deployment import GateUnavailable, Run, run_captured
 
 __all__ = ['AgentTransport', 'RemoteCopyKept', 'RemoteWork']
@@ -128,6 +131,21 @@ class AgentTransport:
         self._connect = connect
         self._run_command = run_command
         self._policy = policy or TransportPolicy()
+
+    @classmethod
+    def for_project(
+        cls, project_root: Path, *, ledger: AgentLedger, deployed_sha: DeployedSha, code_checkout: Path,
+        policy: TransportPolicy | None = None,
+    ) -> Self:
+        """The transport of the project at *project_root*, over real ssh.
+
+        Every host is first made to hold *deployed_sha*, the factory commit
+        this orchestrator runs, which is pushed from *code_checkout*.
+        """
+        return cls(
+            ledger, ResultStore(agent_results_dir(project_root)), project_root=project_root,
+            preflight=functools.partial(ensure_agent_host, deployed_sha=deployed_sha, code_checkout=code_checkout),
+            policy=policy)
 
     async def run(
         self, work: RemoteWork, credential: str, *, tools: ToolService | None = None,

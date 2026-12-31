@@ -1,4 +1,4 @@
-"""A remote review over ssh, from its lease to its reap (plans/remote-agent-workers-prd.md proof B1-B6).
+"""A remote review over ssh, from its lease to its reap (plans/remote-agent-workers-prd.md proof B2-B6).
 
 ``AgentHostScene`` is the host. Only ssh and the claude CLI are stand-ins: the
 readiness check, the gate, the worker process, its landlock sandbox, the
