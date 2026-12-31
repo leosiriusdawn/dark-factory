@@ -7,6 +7,7 @@ number is worked out by hand from the fixture beside it.
 """
 from __future__ import annotations
 
+from collections.abc import Iterable
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
@@ -15,6 +16,7 @@ import merge_lane_canary as canary
 import pytest
 from orchestrator.main_probe_record import ProbeDecision
 from orchestrator.verify_breadth import Breadth
+from orchestrator.verify_plan import ScopeKind
 
 T0 = datetime(2026, 11, 20, 0, 0, tzinfo=UTC)
 
@@ -591,6 +593,7 @@ def full(letter: str) -> str:
 def sweep(start: float, letter: str, passed: bool, confirmed: bool | None = None) -> canary.MainVerdict:
     return canary.MainVerdict(
         started_at=at(start), verdict_at=at(start + 5), sha12=full(letter)[:12], passed=passed, confirmed=confirmed,
+        exonerates=passed,
     )
 
 
@@ -656,12 +659,19 @@ def test_main_probes_type_each_answer_about_bare_main_and_drop_the_failsafe_ones
     assert [(p.inherited, p.passed, p.failed_another_way) for p in probes] == [
         (True, False, False), (False, True, False), (False, False, True), (False, False, False),
     ]
+    assert [p.scope_kinds for p in probes] == [
+        frozenset(), frozenset({ScopeKind.FULL_SUITE}), frozenset(), frozenset(),
+    ]
 
 
-def test_a_probe_answer_outside_the_guards_vocabulary_is_refused():
-    unknown = probe_row(1, 'a', probe_rows.INHERITED)
-    unknown['data']['verdict'] = 'inherited_twice'
-    with pytest.raises(ValueError, match='inherited_twice'):
+@pytest.mark.parametrize('misspelt', [
+    pytest.param({'verdict': 'an_unknown_word'}, id='verdict'),
+    pytest.param({'probe_scope': {'modules': [], 'test_scope_kinds': ['an_unknown_word']}}, id='scope-kind'),
+])
+def test_a_probe_answer_outside_the_guards_vocabulary_is_refused(misspelt):
+    unknown = probe_row(1, 'a', probe_rows.passed('orchestrator'))
+    unknown['data'].update(misspelt)
+    with pytest.raises(ValueError, match='an_unknown_word'):
         canary.main_probes([unknown])
 
 
@@ -742,6 +752,51 @@ def test_a_chain_that_broke_main_is_not_cleared_by_the_gate_it_passed():
     assert [ep.candidate_after for ep in episodes] == [at(10)]
     ledger = canary.CommitLedger(classes={}, landed_at=LANDED_AT)
     assert canary.chain_attributed_episodes(episodes, ledger, [chain_tip]) == 1
+
+
+def red_after_a_chain_tip_the_probe_passed(scope_kinds: Iterable[ScopeKind]) -> tuple[canary.RedEpisode, ...]:
+    """A whole-module pass at a, one of *scope_kinds* at chain tip c, and red first seen at the later landing d."""
+    return episodes_of(probed(
+        probe_row(50, 'a', probe_rows.passed('orchestrator')),
+        probe_row(55, 'c', probe_rows.passed('orchestrator', scope_kinds=scope_kinds)),
+        probe_row(60, 'd', probe_rows.INHERITED),
+    ))
+
+
+@pytest.mark.defect('review:14784:651781c581cd')
+@pytest.mark.parametrize('scope_kinds', [
+    pytest.param((ScopeKind.FILE_SCOPED,), id='file-scoped'),
+    pytest.param((ScopeKind.FILE_SCOPED, ScopeKind.FULL_SUITE), id='partly-file-scoped'),
+    pytest.param((ScopeKind.FULL_SUITE, ScopeKind.SKIPPED), id='partly-skipped'),
+    pytest.param((ScopeKind.FULL_SUITE, ScopeKind.SCHEDULED), id='partly-scheduled'),
+    pytest.param((), id='unstated'),
+])
+def test_a_chain_that_broke_main_is_not_cleared_by_a_probe_that_ran_only_part_of_the_module(scope_kinds):
+    episodes = red_after_a_chain_tip_the_probe_passed(scope_kinds)
+
+    assert [ep.candidate_after for ep in episodes] == [at(10)]
+    ledger = canary.CommitLedger(classes={}, landed_at=LANDED_AT)
+    assert canary.chain_attributed_episodes(episodes, ledger, [full('c')]) == 1
+
+
+def test_a_chain_whose_tip_passed_the_whole_module_is_cleared_of_a_later_red():
+    episodes = red_after_a_chain_tip_the_probe_passed([ScopeKind.FULL_SUITE])
+
+    assert [ep.candidate_after for ep in episodes] == [at(30)]
+    ledger = canary.CommitLedger(classes={}, landed_at=LANDED_AT)
+    assert canary.chain_attributed_episodes(episodes, ledger, [full('c')]) == 0
+
+
+def test_a_probe_pass_of_part_of_the_module_still_ends_an_episode():
+    episodes = episodes_of(probed(
+        probe_row(50, 'a', probe_rows.passed('orchestrator')),
+        probe_row(55, 'b', probe_rows.INHERITED),
+        probe_row(60, 'c', probe_rows.passed('orchestrator', scope_kinds=[ScopeKind.FILE_SCOPED])),
+        probe_row(65, 'd', probe_rows.INHERITED),
+    ))
+    assert [(ep.candidate_after, ep.start, ep.end) for ep in episodes] == [
+        (at(10), at(20), at(30)), (at(10), at(40), None),
+    ]
 
 
 def test_a_probe_pass_of_another_module_says_nothing_about_the_red_one():

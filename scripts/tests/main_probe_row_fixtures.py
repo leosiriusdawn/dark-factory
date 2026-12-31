@@ -28,6 +28,7 @@ from orchestrator.main_probe_record import (
 )
 from orchestrator.task_verify_reds import FailingTests
 from orchestrator.verify_breadth import Breadth
+from orchestrator.verify_plan import ScopeKind
 
 __all__ = [
     'FAILSAFE',
@@ -49,11 +50,16 @@ FAILSAFE: Final = ProbeDecision(ProbePath.WORKTREE_ERROR, ProbeVerdict.FAILSAFE)
 KNOWN_RED: Final = CoveredCheck('orchestrator', 'tests/test_a.py::test_x', 'orchestrator/tests/test_a.py')
 
 
-def passed(*modules: str) -> ProbeDecision:
-    """The probe ran *modules* on main and they passed."""
+def passed(*modules: str, scope_kinds: Iterable[ScopeKind] = (ScopeKind.FULL_SUITE,)) -> ProbeDecision:
+    """The probe ran *modules* on main and what it ran passed.
+
+    *scope_kinds* are the scope kinds of the probe's runs. The default ran
+    every check of *modules* whole.
+    """
+    kinds = tuple(sorted(str(kind) for kind in scope_kinds))
     return ProbeDecision(
         ProbePath.LEGACY_PROBE, ProbeVerdict.TASK_OWN, ProbeReason.PROBE_PASSED,
-        probe=ProbeRun('local', None, None, ProbeScope(modules, (), None)),
+        probe=ProbeRun('local', None, None, ProbeScope(modules, kinds, None)),
     )
 
 
