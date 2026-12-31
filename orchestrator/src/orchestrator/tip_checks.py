@@ -6,9 +6,7 @@ branch tip.  A commit's tree is immutable, so a definitive verdict at a fixed
 tip and descriptor is kept; ERRORED is not, so a transient git error is read
 again on the next pass.
 
-INV-15 (c), dropped (plans/start-on-queued-work-prd.md 5.8): the delivered
-checks read at a tip are dropped at a restart and evaluated again.  Owner:
-task 12588.
+Its restart dispositions (INV-15) are in ``scheduler_restart_state.py``.
 """
 
 from __future__ import annotations
