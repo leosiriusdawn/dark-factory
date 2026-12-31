@@ -235,7 +235,7 @@ class _WorkflowFactory:
         task_id = assignment.task_id
         wf = real_build_workflow(**{
             **kwargs, 'steward_factory': None,
-            'initial_plan': one_step_plan(task_id), 'initial_plan_origin': 'injected',
+            'initial_plan': one_step_plan(assignment), 'initial_plan_origin': 'injected',
         })
         lane = self._dispatch_root / f'{next(self._sequence):03d}-{task_id}' / 'lane'
         self._dispatches[task_id] += 1

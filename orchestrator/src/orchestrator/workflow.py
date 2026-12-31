@@ -92,7 +92,6 @@ from shared.task_metadata import RetryLedger, RoutingDecisionMirror, RoutingStat
 from shared.task_statuses import TaskStatus
 from shared.task_text_fingerprint import (
     TaskTextDrift,
-    task_text_drift,
     task_text_fingerprint,
 )
 from shared.transcript_archive import (
@@ -384,6 +383,7 @@ from orchestrator.plan_riders import (
     settle_pass,
 )
 from orchestrator.plan_step_vocabulary import StepStatus
+from orchestrator.plan_text_drift import PlanTextDriftSite, find_plan_text_drift
 from orchestrator.queued_work_launch import QueuedWorkLaunch, QueuedWorkStartAbandoned
 from orchestrator.queued_work_settle import (
     Blocked,
@@ -3589,6 +3589,59 @@ class TaskWorkflow:
                 cwd=self.worktree,
             )
 
+    async def _establish_plan(self) -> WorkflowOutcome:
+        """Settle this dispatch's plan: the SIMPLE_TASK one, a provided one, or ``_plan()``'s; PLANNED means continue."""
+        assert self.artifacts is not None
+        if self.initial_plan:
+            plan_tid = self.initial_plan.get('task_id')
+            if plan_tid and plan_tid != self.task_id:
+                logger.error(
+                    f'Task {self.task_id}: initial_plan has mismatched '
+                    f'task_id {plan_tid} — discarding, will re-plan'
+                )
+                self.initial_plan = None
+        if self.initial_plan and self._recovered_plan_drifted(self.initial_plan):
+            await self._leave_drifted_plan_for_revalidation()
+        if self.plan:
+            # SIMPLE_TASK already populated self.plan — skip the
+            # initial_plan / _plan() branch entirely.
+            return WorkflowOutcome.PLANNED
+        if self.initial_plan and await self._adopt_initial_plan():
+            logger.info(
+                f'Task {self.task_id}: using provided plan '
+                f'({len(self.plan.get("steps", []))} steps)'
+            )
+            if (requeued := await self._reconcile_adopted_plan_scope()) is not None:
+                return requeued
+            return WorkflowOutcome.PLANNED
+        self._enter_phase(WorkflowState.PLAN)
+        plan_outcome = await self._plan()
+        if plan_outcome == WorkflowOutcome.BLOCKED and self.event_store:
+            self.event_store.emit(
+                EventType.waste_detected,
+                task_id=self.task_id, phase='plan',
+                data={'waste_type': 'replan_after_failure'},
+            )
+        # Only PLANNED continues to execute/verify/review; any other
+        # outcome already settled this dispatch (tasks 2911, 6052).
+        return plan_outcome
+
+    def _recovered_plan_drifted(self, plan: Mapping[str, object]) -> bool:
+        """Whether a crash-recovered *plan* no longer certifies this dispatch's task text; never in eval mode, whose plan is a fixture."""
+        if self._worktree_external:
+            return False
+        return self._check_plan_text_drift(Plan.from_json(plan), site=PlanTextDriftSite.RECOVERED_PLAN) is not None
+
+    async def _leave_drifted_plan_for_revalidation(self) -> None:
+        """Keep the text-drifted ``initial_plan`` on disk for ``_plan()`` to revalidate, dropping the pending resume of a session that worked from it, and still demoting a confirmed recovered one that rulings postdate (task 7708)."""
+        assert self.artifacts is not None and self.initial_plan is not None
+        self.artifacts.write_plan(self.initial_plan)
+        self.initial_plan = None
+        self._clear_pending_resume()
+        plan = self.artifacts.read_plan_model()
+        if self.initial_plan_origin == 'recovered' and is_confirmed(plan):
+            await self._recovered_plan_awaits_rulings(plan)
+
     async def _drive(  # pyright: ignore[reportGeneralTypeIssues]
         self,
     ) -> WorkflowOutcome:
@@ -3679,40 +3732,8 @@ class TaskWorkflow:
                     # this dispatch and ends it.
                     return single_session_outcome
 
-            # PLAN (skip if initial_plan was provided — eval mode, or if
-            # the SIMPLE_TASK path above already populated self.plan)
-            if self.initial_plan:
-                plan_tid = self.initial_plan.get('task_id')
-                if plan_tid and plan_tid != self.task_id:
-                    logger.error(
-                        f'Task {self.task_id}: initial_plan has mismatched '
-                        f'task_id {plan_tid} — discarding, will re-plan'
-                    )
-                    self.initial_plan = None
-            if self.plan:
-                # SIMPLE_TASK already populated self.plan — skip the
-                # initial_plan / _plan() branch entirely.
-                pass
-            elif self.initial_plan and await self._adopt_initial_plan():
-                logger.info(
-                    f'Task {self.task_id}: using provided plan '
-                    f'({len(self.plan.get("steps", []))} steps)'
-                )
-                if (requeued := await self._reconcile_adopted_plan_scope()) is not None:
-                    return requeued
-            else:
-                self._enter_phase(WorkflowState.PLAN)
-                plan_outcome = await self._plan()
-                if plan_outcome == WorkflowOutcome.BLOCKED and self.event_store:
-                    self.event_store.emit(
-                        EventType.waste_detected,
-                        task_id=self.task_id, phase='plan',
-                        data={'waste_type': 'replan_after_failure'},
-                    )
-                if plan_outcome != WorkflowOutcome.PLANNED:
-                    # Only PLANNED continues to execute/verify/review; any other
-                    # outcome already settled this dispatch (tasks 2911, 6052).
-                    return plan_outcome
+            if (planned := await self._establish_plan()) is not WorkflowOutcome.PLANNED:
+                return planned
 
             # ── Ghost-loop early exit (before EXECUTE) ───────────
             # Journal-first (PRD workflow-state-machine α, MP-1/MP-2): a
@@ -5032,6 +5053,8 @@ class TaskWorkflow:
         settle_entry = await self._read_settle_entry()
         if settle_entry.applies:
             await self._stamp_first_merge_enqueue()
+        if (requeued := await self._requeue_if_task_text_moved()) is not None:
+            return requeued
         # The in-memory pre-enqueue stamp is written here at merge entry, so it
         # covers the pre-loop git probes below, and again at each attempt. It is
         # the signal of the self-redeploy coordinator and of the merge-phase
@@ -7798,30 +7821,52 @@ class TaskWorkflow:
     def _current_task_text_fp(self) -> str:
         return task_text_fingerprint(self.task.get('description'), self.task.get('details'))
 
-    def _check_plan_text_drift(self, plan: Plan) -> TaskTextDrift | None:
-        """The plan's task-text drift, or None when current or the gate is off; a drift is emitted."""
+    def _check_plan_text_drift(
+        self, plan: Plan, *,
+        site: PlanTextDriftSite = PlanTextDriftSite.REVALIDATION,
+        task: Mapping[str, object] | None = None,
+    ) -> TaskTextDrift | None:
+        """*plan*'s drift from *task* (default ``self.task``) found at *site*, or None when current or the gate is off; a drift is emitted."""
         if not self.config.plan_text_fp_gate_enabled:
             return None
-        current_fp = self._current_task_text_fp()
-        plan_fp = plan.lifecycle.task_text_fp
-        drift = task_text_drift(plan_fp, current_fp)
-        if drift is TaskTextDrift.CURRENT:
+        finding = find_plan_text_drift(plan, self.task if task is None else task, site=site)
+        if finding is None:
             return None
         logger.info(
-            'Task %s: plan task-text %s (plan %r, task %s) — revalidating',
-            self.task_id, drift.value, plan_fp, current_fp,
+            'Task %s: plan task-text %s at %s (plan %r, task %s)',
+            self.task_id, finding.drift.value, finding.site.value, finding.plan_text_fp, finding.task_text_fp,
         )
         if self.event_store:
             self.event_store.emit(
-                EventType.plan_text_drift, task_id=self.task_id, phase='plan',
-                data={
-                    'drift': drift.value,
-                    'plan_text_fp': plan_fp,
-                    'task_text_fp': current_fp,
-                    'plan_session_id': plan.lifecycle.session_id or '',
-                },
+                EventType.plan_text_drift, task_id=self.task_id, phase=finding.site.phase,
+                data=finding.event_data(),
             )
-        return drift
+        return finding.drift
+
+    async def _requeue_if_task_text_moved(self) -> WorkflowOutcome | None:
+        """Requeue into PLAN's revalidation when the live task text no longer certifies the plan; None to merge (plans/task-amendment-delivery-prd.md, task 7119)."""
+        if not (self.config.plan_text_fp_gate_enabled and self.config.plan_text_merge_gate_enabled):
+            return None
+        assert self.artifacts is not None
+        live = await self.scheduler.get_task(self.task_id)
+        if live is None:
+            return await self._exit_requeued(
+                'task text unreadable at merge submission',
+                detail=f'Task {self.task_id}: the live task read returned nothing, so the plan task-text fingerprint was not re-checked',
+                api_error_status=None,
+                requeue_cause=RequeueCause.TASK_TEXT_UNREADABLE,
+            )
+        plan = Plan.from_json(self.artifacts.read_plan())
+        drift = self._check_plan_text_drift(plan, site=PlanTextDriftSite.MERGE_SUBMISSION, task=live)
+        if drift is None:
+            return None
+        live_fp = task_text_fingerprint(live.get('description'), live.get('details'))
+        return await self._exit_requeued(
+            f'plan task-text fingerprint {drift.value} at merge submission',
+            detail=f'plan _task_text_fp {plan.lifecycle.task_text_fp!r}, live task text {live_fp}; the next dispatch revalidates',
+            api_error_status=None,
+            requeue_cause=RequeueCause.TASK_TEXT_AMENDED,
+        )
 
     async def _stamp_architect_plan(
         self, pre: Plan | None, *,

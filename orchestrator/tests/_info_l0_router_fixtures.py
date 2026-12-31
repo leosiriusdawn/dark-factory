@@ -59,6 +59,7 @@ PASSED = VerifyResult(
 def run_config(
     project_root: Path, *, briefing: ReviewBriefing, router_enabled: bool,
 ) -> OrchestratorConfig:
+    """The run's config; the merge-entry task-text re-check (task 7119) is off, as the scheduler does not track the task."""
     return lane_scene_config(
         project_root,
         GitConfig(
@@ -78,6 +79,7 @@ def run_config(
         info_l0_router_enabled=router_enabled,
         review=ReviewConfig(reviewer_briefing=briefing),
         sandbox=SandboxConfig(enabled=False),
+        plan_text_merge_gate_enabled=False,
     )
 
 

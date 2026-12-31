@@ -81,13 +81,14 @@ class Rig:
 
 
 def rig_config(project_root: Path, **fields: Any) -> OrchestratorConfig:
-    """The rig's holder limits on the code defaults, the switch at its code default; *fields* set or override any other field."""
+    """The rig's holder limits on the code defaults, the switch at its code default, the merge-entry task-text re-check off (its scheduler serves no task text); *fields* set or override any other field."""
     return OrchestratorConfig(**{
         'project_root': project_root,
         'max_per_module': 1,
         'lock_depth': 12,
         'max_concurrent_tasks': 36,
         'module_overrides': {'two.py': 2, 'wide.py': 36},
+        'plan_text_merge_gate_enabled': False,
         **fields,
     })
 

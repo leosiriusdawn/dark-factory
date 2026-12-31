@@ -65,6 +65,12 @@ class RequeueCause(StrEnum):
     REJOIN_STAMP_UNCONSUMED = 'rejoin_stamp_unconsumed'
     """The task store did not land the consume of a ``merge_rejoin`` stamp."""
 
+    TASK_TEXT_AMENDED = 'task_text_amended'
+    """At merge submission the live task text did not match the plan's fingerprint, or the plan had none, so the run went back to PLAN's revalidation."""
+
+    TASK_TEXT_UNREADABLE = 'task_text_unreadable'
+    """The merge-submission re-check could not read the live task text."""
+
     QUEUED_WORK_START_ABANDONED = 'queued_work_start_abandoned'
     """A start on queued work was abandoned before its first agent ran (plans/start-on-queued-work-prd.md 5.5)."""
 

@@ -214,6 +214,10 @@ def config(git_repo: Path) -> OrchestratorConfig:
         # nothing valid to parse. They exercise workflow logic, not
         # sandboxing — keep sandbox off for hermeticity.
         sandbox=SandboxConfig(enabled=False),
+        # FakeScheduler does not track the task, so the merge-entry task-text
+        # re-check (task 7119) would read it as unreadable and requeue; its own
+        # tests are in test_plan_text_recheck.py.
+        plan_text_merge_gate_enabled=False,
     )
 
 
@@ -461,6 +465,7 @@ def _config_with_judge(config: OrchestratorConfig, enabled: bool) -> Orchestrato
         max_review_cycles=config.max_review_cycles,
         judge_after_each_iteration=enabled,
         git=config.git,
+        plan_text_merge_gate_enabled=config.plan_text_merge_gate_enabled,
     )
 
 
@@ -881,6 +886,7 @@ class TestVerifyDebugfixLoop:
             project_root=config.project_root,
             max_verify_attempts=2,
             git=config.git,
+            plan_text_merge_gate_enabled=config.plan_text_merge_gate_enabled,
         )
         workflow, scheduler = _build_workflow(config_strict, git_ops, task_assignment, stub)
 
@@ -1714,6 +1720,7 @@ class TestTaskFailureEscalation:
             project_root=config.project_root,
             max_verify_attempts=1,
             git=config.git,
+            plan_text_merge_gate_enabled=config.plan_text_merge_gate_enabled,
         )
         workflow.config = config_strict
 
@@ -1795,6 +1802,7 @@ class TestTaskFailureEscalation:
             project_root=config.project_root,
             max_verify_attempts=1,
             git=config.git,
+            plan_text_merge_gate_enabled=config.plan_text_merge_gate_enabled,
         )
         workflow.config = config_strict
 
@@ -1830,6 +1838,7 @@ class TestTaskFailureEscalation:
             project_root=config.project_root,
             max_verify_attempts=1,
             git=config.git,
+            plan_text_merge_gate_enabled=config.plan_text_merge_gate_enabled,
         )
         workflow.config = config_strict
 
@@ -1886,6 +1895,7 @@ class TestTaskFailureEscalation:
             project_root=config.project_root,
             max_verify_attempts=1,
             git=config.git,
+            plan_text_merge_gate_enabled=config.plan_text_merge_gate_enabled,
         )
         workflow.config = config_strict
 
@@ -8135,6 +8145,7 @@ class TestMergeRetryLoopSoftCancelExits:
             project_root=config.project_root,
             max_merge_retries=2,
             git=config.git,
+            plan_text_merge_gate_enabled=config.plan_text_merge_gate_enabled,
         )
 
         stub = AgentStub()

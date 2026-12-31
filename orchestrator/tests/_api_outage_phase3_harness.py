@@ -506,7 +506,7 @@ class _WorkflowFactory:
         member = self._members[assignment.task_id]
         self._sequence += 1
         lane = self._dispatch_root / f'{self._sequence:03d}-{member.task_id}' / 'lane'
-        plan = one_step_plan(member.task_id)
+        plan = one_step_plan(assignment)
         if member.kind is _MemberKind.REVIEW:
             seed_task_branch(lane, member.task_id, implemented=True)
             plan['steps'][0] |= {'status': 'done', 'commit': _head(lane)}

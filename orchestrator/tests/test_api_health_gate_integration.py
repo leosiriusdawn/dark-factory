@@ -120,7 +120,7 @@ class _WorkflowFactory:
             self.steward_factories[task_id] = kwargs['steward_factory']
         wf = real_build_workflow(**{
             **kwargs, 'steward_factory': None,
-            'initial_plan': one_step_plan(task_id), 'initial_plan_origin': 'injected',
+            'initial_plan': one_step_plan(assignment), 'initial_plan_origin': 'injected',
         })
         lane = self._root / f'{next(self._sequence):03d}-{task_id}' / 'lane'
 

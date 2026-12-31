@@ -31,9 +31,11 @@ from _workflow_helpers import (
     _init_repo,
     _make_git_ops,
 )
+from shared.task_text_fingerprint import task_text_fingerprint
 
 from orchestrator.agents import memory_recall
 from orchestrator.agents.briefing import BriefingAssembler
+from orchestrator.artifacts import PLAN_TASK_TEXT_FP_KEY
 from orchestrator.config import GitConfig, OrchestratorConfig
 from orchestrator.evals.runner import build_eval_orch_config, eval_mcp_lifecycle
 from orchestrator.event_store import EventStore, EventType
@@ -47,6 +49,7 @@ pytestmark = [pytest.mark.usefixtures(
 ), pytest.mark.medium, pytest.mark.asyncio]
 
 TASK_ID = 'df_shadow_hook'
+DESCRIPTION = 'Reports its phase moves'
 PLAN = WorkflowState.PLAN
 EXECUTE = WorkflowState.EXECUTE
 
@@ -110,7 +113,7 @@ def _assignment(plan: dict | None = None) -> TaskAssignment:
         task={
             'id': TASK_ID,
             'title': 'Shadow hook task',
-            'description': 'Reports its phase moves',
+            'description': DESCRIPTION,
             'status': 'pending',
             'metadata': {'files': files},
             'dependencies': [],
@@ -160,6 +163,7 @@ def _initial_plan() -> dict:
         'design_decisions': [],
         'reuse': [],
         '_finalized_at': '2026-01-01T00:00:00+00:00',
+        PLAN_TASK_TEXT_FP_KEY: task_text_fingerprint(DESCRIPTION, None),
     }
 
 

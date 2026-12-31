@@ -604,6 +604,7 @@ def _workstation_config(
         'verify_host_policy': 'prefer_remote',
         'escalate_preexisting_main_break': False,
         'merge_evidence': MergeEvidenceConfig(),
+        'plan_text_merge_gate_enabled': False,
     }
     return OrchestratorConfig(**{**fields, **overrides})
 

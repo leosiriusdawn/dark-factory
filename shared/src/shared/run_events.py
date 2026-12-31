@@ -1173,9 +1173,13 @@ class EventType(StrEnum):
     #   after the allowance is spent and before the architect runs.
     #   data: GrowthFiring.event_data() = {branch_commits, reviewed_at_commits, threshold, grown}
     plan_growth_revalidation = 'plan_growth_revalidation'
-    # Task 4031 — the revalidation branch found the plan's _task_text_fp absent or unequal to the
-    #   task's current text; the Lever-B skip is declined and the architect told.
-    #   data: {drift, plan_text_fp, task_text_fp, plan_session_id}
+    # Tasks 4031, 7119 — a plan's _task_text_fp was absent or unequal to the task's text at one
+    #   of three sites (orchestrator/src/orchestrator/plan_text_drift.py::PlanTextDriftSite):
+    #   revalidation (the Lever-B skip is declined and the architect told), recovered_plan (a
+    #   crash-recovered plan is routed to _plan(), so the revalidation event follows it) or
+    #   merge_submission (the run is requeued instead of merging). phase: 'plan', or 'merge'
+    #   for merge_submission.
+    #   data: {site, drift, plan_text_fp, task_text_fp, plan_session_id}
     plan_text_drift = 'plan_text_drift'
     # Task 7708 — a replan ruling resolved after the plan's confirmation moved plan.json into
     #   the superseded-plans archive; the architect plans fresh, keeping the branch.

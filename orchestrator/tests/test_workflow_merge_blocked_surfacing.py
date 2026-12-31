@@ -59,6 +59,7 @@ def _make_routing_config(tmp_path: Path) -> OrchestratorConfig:
             remote='origin',
             worktree_dir='.worktrees',
         ),
+        plan_text_merge_gate_enabled=False,
     )
 
 

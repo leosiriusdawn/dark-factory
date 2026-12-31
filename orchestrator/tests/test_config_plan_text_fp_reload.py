@@ -1,6 +1,7 @@
-"""Green-tier registration + default for ``plan_text_fp_gate_enabled`` — the
-task-4031 kill switch on the task-text amendment gate in front of the Lever-B
-revalidation skip.
+"""Green-tier registration + default for the task-text amendment gate flags:
+``plan_text_fp_gate_enabled``, the task-4031 kill switch on the gate in front of
+the Lever-B revalidation skip, and ``plan_text_merge_gate_enabled``, the
+task-7119 kill switch on the merge-submission re-check.
 
 Fixtures are kept MODULE-LOCAL (not conftest.py) for the reason stated in
 test_config_verify_admission_reload.py: a conftest.py edit trips verify.py's
@@ -51,3 +52,31 @@ def test_apply_reload_applies_in_place():
     assert report['reloaded'] is True
     assert report['applied']['plan_text_fp_gate_enabled'] == {'old': True, 'new': False}
     assert live.plan_text_fp_gate_enabled is False
+
+
+@pytest.mark.usefixtures("code_default_config")
+def test_merge_gate_defaults_on():
+    assert OrchestratorConfig().plan_text_merge_gate_enabled is True
+
+
+def test_merge_gate_field_is_reloadable():
+    assert 'plan_text_merge_gate_enabled' in RELOADABLE_FIELDS
+
+
+@pytest.mark.usefixtures("code_default_config")
+def test_merge_gate_edit_lands_in_applied_candidates_not_restart_required():
+    diff = diff_config(
+        OrchestratorConfig(plan_text_merge_gate_enabled=True),
+        OrchestratorConfig(plan_text_merge_gate_enabled=False),
+    )
+    assert 'plan_text_merge_gate_enabled' in diff.applied_candidates
+    assert 'plan_text_merge_gate_enabled' not in diff.restart_required
+
+
+@pytest.mark.usefixtures("code_default_config")
+def test_merge_gate_apply_reload_applies_in_place():
+    live = OrchestratorConfig(plan_text_merge_gate_enabled=True)
+    report = apply_reload(live, OrchestratorConfig(plan_text_merge_gate_enabled=False))
+    assert report['reloaded'] is True
+    assert report['applied']['plan_text_merge_gate_enabled'] == {'old': True, 'new': False}
+    assert live.plan_text_merge_gate_enabled is False

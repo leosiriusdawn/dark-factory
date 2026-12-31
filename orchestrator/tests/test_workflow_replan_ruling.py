@@ -20,6 +20,7 @@ from _workflow_helpers import PLAN, AgentStub, FakeBriefing
 from _workflow_run import WorkflowRun
 from escalation.models import Escalation
 from shared.cli_result import AgentResult
+from shared.task_text_fingerprint import task_text_fingerprint
 
 from orchestrator.agents.review_briefing import ReviewBriefing
 from orchestrator.escalation_rulings import Ruling
@@ -80,10 +81,11 @@ class _ResumeRecordingStub(AgentStub):
 
 
 class _RecoveredRun(WorkflowRun[_ArchitectSideRecorder]):
-    def __init__(self, tmp_path: Path, monkeypatch, *, confirmed_at: str) -> None:
+    def __init__(self, tmp_path: Path, monkeypatch, *, confirmed_at: str, stamped: bool = True) -> None:
         self.stub = _ResumeRecordingStub()
+        assignment = _assignment()
         super().__init__(
-            tmp_path, monkeypatch, self.stub, _ArchitectSideRecorder(), _assignment(),
+            tmp_path, monkeypatch, self.stub, _ArchitectSideRecorder(), assignment,
             briefing=ReviewBriefing.DIFF_ONLY, router_enabled=True,
             resume_session_id={'session_id': _STALE_SESSION, 'role': 'implementer'},
         )
@@ -95,6 +97,11 @@ class _RecoveredRun(WorkflowRun[_ArchitectSideRecorder]):
             'files': ['lib.py'],
             'steps': [{**done, 'status': 'done', 'commit': 'a' * 40}, dict(pending)],
         }
+        if stamped:
+            task = assignment.task
+            self.workflow.initial_plan['_task_text_fp'] = task_text_fingerprint(
+                task.get('description'), task.get('details'),
+            )
         self.workflow.initial_plan_origin = 'recovered'
 
     def resolve_a_ruling(self, *, replan: bool) -> str:
@@ -162,6 +169,32 @@ class TestARecoveredPlanAndTheRulingsSinceItsConfirmation:
         assert superseded is None
         assert run.superseded_archive() == []
         assert run.demoted() == [[ruling_id]]
+        assert run.stale_resume_attempts() == []
+
+    async def test_an_unstamped_recovered_plan_is_still_demoted_by_a_later_ruling(
+        self, tmp_path, monkeypatch,
+    ):
+        run = _RecoveredRun(
+            tmp_path, monkeypatch, confirmed_at=_confirmed_before_the_ruling(), stamped=False,
+        )
+        ruling_id = run.resolve_a_ruling(replan=False)
+
+        await run.run()
+
+        assert run.demoted() == [[ruling_id]]
+        assert run.stale_resume_attempts() == []
+
+    @pytest.mark.defect('7119-S1')
+    async def test_a_text_drifted_recovered_plan_drops_its_resume_without_any_ruling(
+        self, tmp_path, monkeypatch,
+    ):
+        run = _RecoveredRun(
+            tmp_path, monkeypatch, confirmed_at=_CONFIRMED_AFTER_THE_RULING, stamped=False,
+        )
+
+        await run.run()
+
+        assert run.demoted() == []
         assert run.stale_resume_attempts() == []
 
     async def test_a_plan_confirmed_after_the_ruling_is_used_as_is(self, tmp_path, monkeypatch):

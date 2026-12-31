@@ -71,6 +71,9 @@ def config(tmp_path: Path) -> OrchestratorConfig:
         git=GitConfig(main_branch='main', branch_prefix='task/', remote='origin', worktree_dir='.worktrees'),
         sandbox=SandboxConfig(enabled=False),
         terminal_cleanup_cancel_grace_secs=GRACE,
+        # The scheduler double does not track the task; the merge-entry task-text
+        # re-check (task 7119) has its own tests in test_plan_text_recheck.py.
+        plan_text_merge_gate_enabled=False,
     )
 
 
