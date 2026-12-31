@@ -675,7 +675,7 @@ class TestLandedPopulation:
             data={'train_id': 'coalesce-train-0001', 'member_task_ids': ['task-a', 'task-z']},
         )
 
-        with pytest.raises(ValueError, match='merge_sha'):
+        with pytest.raises(ValueError, match='merge_commit_sha'):
             landed_population(project.store, PROJECT_ID)
 
     def test_a_task_past_the_limit_is_still_checked_for_its_reference(self, tmp_path):

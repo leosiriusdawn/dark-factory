@@ -13,10 +13,21 @@ from pathlib import Path
 from typing import TypedDict
 
 import pytest
-from _train_landing_events import emit_attributed_train_landing, emit_coalesced_train_landing
+from _train_landing_events import (
+    emit_attributed_train_landing,
+    emit_coalesced_train_landing,
+    emit_legacy_attributed_train_landing,
+)
 from shared.run_events import IDEMPOTENT_EVENT_TYPES, IdempotentEvent
+from shared.train_merged import TrainLandingKind, TrainMerged
 
-from orchestrator.event_store import EventStore, EventType, MergeFinalizedKey, TrainLanding
+from orchestrator.event_store import (
+    EventStore,
+    EventType,
+    MergeFinalizedKey,
+    TrainLanding,
+    emit_train_merged,
+)
 
 
 def _query_all(db_path: Path) -> list[dict]:
@@ -1197,6 +1208,78 @@ _SHA_U = 'a' * 40
 _SHA_V = 'c' * 40
 
 
+class TestEmitTrainMerged:
+    @pytest.mark.parametrize(
+        'landing',
+        [
+            TrainMerged('train-9', ('5387', '5388'), _SHA_U, TrainLandingKind.UNION, base_sha=_SHA_V),
+            TrainMerged('train-9', ('5388',), _SHA_U, TrainLandingKind.ATTRIBUTED),
+        ],
+        ids=['union', 'attributed'],
+    )
+    def test_each_kind_is_written_as_its_own_payload(
+        self, tmp_path: Path, landing: TrainMerged,
+    ) -> None:
+        store = EventStore(tmp_path / 'runs.db', 'run-A')
+
+        row_id = emit_train_merged(
+            store,
+            task_id='5388',
+            train_id=landing.train_id,
+            member_task_ids=list(landing.member_task_ids),
+            merge_commit_sha=landing.merge_commit_sha,
+            kind=landing.kind,
+            base_sha=landing.base_sha,
+        )
+
+        (row,) = _query_all(store.db_path)
+        assert (row['id'], row['event_type'], row['task_id'], row['phase']) == (
+            row_id, 'train_merged', '5388', 'merge',
+        )
+        assert json.loads(row['data']) == landing.to_event_data()
+
+    def test_no_store_is_a_no_op(self) -> None:
+        assert emit_train_merged(
+            None,
+            task_id='5388',
+            train_id='train-9',
+            member_task_ids=['5388'],
+            merge_commit_sha=_SHA_U,
+            kind=TrainLandingKind.ATTRIBUTED,
+        ) is None
+
+    @pytest.mark.parametrize(
+        ('members', 'sha'), [([], _SHA_U), (['5388'], '')], ids=['no_members', 'blank_sha'],
+    )
+    def test_an_invalid_landing_is_logged_and_not_written(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture, members: list[str], sha: str,
+    ) -> None:
+        store = EventStore(tmp_path / 'runs.db', 'run-A')
+        caplog.set_level(logging.ERROR, logger='orchestrator.event_store')
+
+        row_id = emit_train_merged(
+            store,
+            task_id='5388',
+            train_id='train-9',
+            member_task_ids=members,
+            merge_commit_sha=sha,
+            kind=TrainLandingKind.UNION,
+        )
+
+        assert row_id is None
+        assert _query_all(store.db_path) == []
+        (record,) = caplog.records
+        assert record.levelno == logging.ERROR
+        assert 'train-9' in record.getMessage()
+
+
+_ATTRIBUTED_WRITERS = pytest.mark.parametrize(
+    'emit_attributed',
+    [emit_attributed_train_landing, emit_legacy_attributed_train_landing],
+    ids=['current', 'pre_8597'],
+)
+
+
 class TestLatestTrainLanding:
     """EventStore.latest_train_landing — the train_merged row that landed a task."""
 
@@ -1227,9 +1310,12 @@ class TestLatestTrainLanding:
         assert landing.landed_at == stamped
         assert landing.landed_at.tzinfo is not None
 
-    def test_an_attributed_passer_resolves_to_its_own_merge(self, tmp_path: Path) -> None:
+    @_ATTRIBUTED_WRITERS
+    def test_an_attributed_passer_resolves_to_its_own_merge(
+        self, tmp_path: Path, emit_attributed: Callable[..., None],
+    ) -> None:
         store = EventStore(tmp_path / 'runs.db', 'run-A')
-        emit_attributed_train_landing(store, task_id='5390', sha=_SHA_V, train_id='train-9')
+        emit_attributed(store, task_id='5390', sha=_SHA_V, train_id='train-9')
 
         landing = store.latest_train_landing('5390')
 
@@ -1264,9 +1350,12 @@ class TestLatestTrainLanding:
         assert store.latest_train_landing('5387') is None
         assert store.latest_train_landing('5388') is None
 
-    def test_another_tasks_attributed_landing_is_a_miss(self, tmp_path: Path) -> None:
+    @_ATTRIBUTED_WRITERS
+    def test_another_tasks_attributed_landing_is_a_miss(
+        self, tmp_path: Path, emit_attributed: Callable[..., None],
+    ) -> None:
         store = EventStore(tmp_path / 'runs.db', 'run-A')
-        emit_attributed_train_landing(store, task_id='5390', sha=_SHA_V)
+        emit_attributed(store, task_id='5390', sha=_SHA_V)
 
         assert store.latest_train_landing('5391') is None
 
