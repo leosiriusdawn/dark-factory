@@ -395,6 +395,66 @@ class TestRun:
         assert ws.stores.opened_as == [ServiceOpen.READS]
 
 
+def arm_baseline(ws: Workspace) -> str:
+    """Arm an epoch an hour ago, leave it in BASELINE and answer its id."""
+
+    async def arm() -> str:
+        store = store_at(ws.data_dir)
+        await store.open()
+        try:
+            armed = await store.arm_epoch(ArmRequest(
+                release_id='rel-baseline', policy_digest=expected_policy_digest(),
+                expected_prior_epoch=None, at=cli_now(-1),
+            ))
+            assert armed.state is not None, armed.refusal
+            return armed.state.epoch_id
+        finally:
+            await store.close()
+
+    return asyncio.run(arm())
+
+
+UNPROVEN = {'opus': None, 'astra': None}
+EMPTY_QUEUE = {'due': 0, 'overdue': 0, 'gaps': {}, 'faults': {}, 'exhausted': 0, 'withdrawn': 0}
+
+
+class TestBaseline:
+    """A BASELINE epoch: a run proves the readers, status shows the proofs, and no other command records one."""
+
+    def test_a_run_proves_both_readers_and_status_shows_when(self, ws, capsys):
+        ws.write_config(**ROUTED)
+        epoch_id = arm_baseline(ws)
+        _, before = ws.main('status', capsys=capsys)
+        assert (before['epoch_id'], before['reader_proofs']) == (epoch_id, UNPROVEN)
+
+        code, report = ws.main('run', capsys=capsys, clock=lambda: PREFLIGHT_AT)
+
+        assert (code, report['outcome'], report['epoch_id']) == (0, 'completed', epoch_id), report
+        assert report['counts']['proven'] == 2
+        _, after = ws.main('status', capsys=capsys)
+        assert after['epoch_id'] == epoch_id
+        assert after['reader_proofs'] == {'opus': PREFLIGHT_AT.isoformat(), 'astra': PREFLIGHT_AT.isoformat()}
+        assert after['queue'] == EMPTY_QUEUE
+
+    def test_preflight_passes_but_records_no_proof(self, ws, capsys):
+        ws.write_config(**ROUTED)
+        ws.link_heal().run([])
+        arm_baseline(ws)
+
+        code, report = ws.main('preflight', capsys=capsys)
+
+        assert (code, report['passed']) == (0, True), report
+        assert ws.main('status', capsys=capsys)[1]['reader_proofs'] == UNPROVEN
+
+    def test_snapshot_refuses_because_a_baseline_has_no_audited_separation(self, ws, capsys):
+        ws.write_config(**ROUTED)
+        arm_baseline(ws)
+
+        code, report = ws.main('snapshot', capsys=capsys)
+
+        assert (code, report) == (cli.EXIT_REFUSED, {'refusal': 'no_live_epoch'})
+
+
 class TestStatus:
     def test_status_reports_heartbeats_routes_budget_and_queue_without_a_route(self, ws, capsys):
         ws.write_config(**ROUTED)
@@ -421,9 +481,8 @@ class TestStatus:
 
         assert code == 0
         assert report['runs'] == [] and report['epoch_id'] is None
-        assert report['queue'] == {
-            'due': 0, 'overdue': 0, 'gaps': {}, 'faults': {}, 'exhausted': 0, 'withdrawn': 0,
-        }
+        assert report['queue'] == EMPTY_QUEUE
+        assert report['reader_proofs'] == UNPROVEN
 
 
 class TestSnapshot:
