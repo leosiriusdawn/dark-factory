@@ -5,18 +5,20 @@ one entry for each name its component holds: attributes its classes assign on
 ``self`` or ``cls``, mutables bound in a class body, module-level mutables,
 and the fields of the dataclasses its :class:`StateScope` names.
 :func:`register_gaps` finds where the two disagree.  The guards are
-``test_merge_lane_restart_state.py`` and ``test_scheduler_restart_state.py``.
+``test_merge_lane_restart_state.py``, ``test_scheduler_restart_state.py`` and
+``test_harness_restart_state.py``.
 """
 from __future__ import annotations
 
 import ast
 import enum
+import functools
 from collections import Counter
 from collections.abc import Iterable, Iterator, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
-from _tree_scan import ORCHESTRATOR_SRC, REPO_ROOT, ParsedModule, TreeAnalysis
+from _tree_scan import ORCHESTRATOR_SRC_DIR, REPO_ROOT, ParsedModule, TreeAnalysis, python_files
 from shared.governed_exceptions import Debt, GovernedList, Policy, TaskRef, TicketRef
 
 from orchestrator.restart_register import (
@@ -304,8 +306,12 @@ def state_facts(module: ParsedModule) -> FileStateFacts:
     return facts_of_tree(module.path.relative_to(REPO_ROOT).as_posix(), module.tree)
 
 
-STATE_FACTS = TreeAnalysis(name='restart_register_state', files=ORCHESTRATOR_SRC, extract=state_facts)
-"""Every production file's facts, unscoped: each guard declares this one object, and its scope applies in :func:`found_state`."""
+STATE_FACTS = TreeAnalysis(
+    name='restart_register_state',
+    files=functools.partial(python_files, ORCHESTRATOR_SRC_DIR, REPO_ROOT / 'shared' / 'src' / 'shared'),
+    extract=state_facts,
+)
+"""The facts of every orchestrator and shared source file, unscoped: each guard declares this one object, and its scope applies in :func:`found_state`."""
 
 
 def of_kind(gaps: tuple[RegisterGap, ...], kind: GapKind) -> tuple[RegisterGap, ...]:
