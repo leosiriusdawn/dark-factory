@@ -39,6 +39,7 @@ from _filing_tools import call_info
 from _resolve_issue_call import call_resolve_issue
 from df_pytest_child_env import workspace_child_env
 from shared.project_layout import KNOWN_PROJECT_ROOTS_ENV
+from shared.testing_own_time import run_on_own_time
 
 from escalation.authority import (
     EXECUTOR_IDENTITY,
@@ -599,12 +600,15 @@ _CHECK_SCRIPT = (
     Path(__file__).resolve().parents[2] / 'scripts' / 'check_unidentified_escalation_actions.py'
 )
 
+#: The check's own time to scan one test queue; a loaded host cannot expire it.
+_CHECK_BUDGET_S = 120.0
+
 
 def _run_check(queue_dir: Path) -> subprocess.CompletedProcess[str]:
     """ξ's predicate, run as the deterministic gate runs it, over *queue_dir* alone."""
-    return subprocess.run(
+    return run_on_own_time(
         [sys.executable, str(_CHECK_SCRIPT), '--window-secs', '3600', '--queue-dir', str(queue_dir)],
-        capture_output=True, text=True, check=False, timeout=60,
+        budget=_CHECK_BUDGET_S,
         env={**workspace_child_env(), KNOWN_PROJECT_ROOTS_ENV: ''},
     )
 
