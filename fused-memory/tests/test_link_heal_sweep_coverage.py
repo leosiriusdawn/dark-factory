@@ -150,6 +150,33 @@ class TestTheWindow:
         assert _window(report) == (NOW, third)
 
     @pytest.mark.asyncio
+    async def test_a_sweep_whose_plan_stopped_holds_every_projects_window(
+        self, harness, ledger, tmp_path,
+    ):
+        """A stopped plan run rolls its examinations back, so a window it completed would
+        pass links nobody examined."""
+        await run_one_sweep(harness, ledger, tmp_path, settings=sweep_settings(), filer=RecordingFiler())
+        child = _seed_late(harness, 1, DF_LATE)
+
+        stopped = await run_one_sweep(
+            harness, ledger, tmp_path, settings=sweep_settings(), filer=RecordingFiler(),
+            adjudicate=answering_same(), now=NOW + DAY,
+            plan_path_for=lambda _run_id: tmp_path / 'missing' / 'plan.json',
+        )
+
+        assert stopped.view.plan.counts.stopped_by is not None
+        windows = report_json(stopped)['windows']
+        assert {project: windows[project]['complete'] for project in PROJECTS} == dict.fromkeys(
+            PROJECTS, False,
+        )
+        assert {ledger.sweep_watermark(project) for project in PROJECTS} == {NOW}
+        report = await run_one_sweep(
+            harness, ledger, tmp_path, settings=sweep_settings(), filer=RecordingFiler(),
+            adjudicate=answering_same(), now=NOW + 2 * DAY,
+        )
+        assert _examined(ledger, report) == {child}
+
+    @pytest.mark.asyncio
     async def test_an_incomplete_first_sweep_leaves_its_whole_window_for_the_next(
         self, harness, ledger, tmp_path,
     ):
