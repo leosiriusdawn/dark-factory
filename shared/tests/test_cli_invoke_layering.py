@@ -282,7 +282,6 @@ IMPORT_ALLOWLIST: dict[str, Owner] = {
     'orchestrator/src/orchestrator/merger_failure.py': OMICRON2,
     'orchestrator/src/orchestrator/review_checkpoint.py': OMICRON2,
     'orchestrator/src/orchestrator/routing.py': OMICRON2,
-    'orchestrator/src/orchestrator/scheduler.py': OMICRON2,
     'orchestrator/src/orchestrator/server_error_failure.py': OMICRON2,
     'orchestrator/src/orchestrator/session_mcp_registration.py': OMICRON2,
     'orchestrator/src/orchestrator/steward.py': OMICRON2,
