@@ -31,6 +31,7 @@ from orchestrator.verify_classify import classify_failure
 from orchestrator.verify_cmd import ToolKind
 from orchestrator.verify_event_channel import (
     VERIFY_EVENT_LOG_ENV,
+    MemberOutcome,
     VerifyEventChannel,
     VerifyEventLog,
     allocate_verify_event_log,
@@ -403,7 +404,70 @@ def test_a_completed_or_absent_run_has_no_incomplete_cause(data: bytes) -> None:
     assert parse(data).incomplete_run_cause() is None
 
 
-# (i) build_cache records (canonical-build-path PRD C6) -----------------------
+# (i) what one named member of a run_all did ------------------------------------
+
+A_FINISH = run_finish(failed=[], failures=0)
+
+
+@pytest.mark.parametrize(
+    ('producer', 'outcome'),
+    [
+        pytest.param(member_finish('a.sh', 0), MemberOutcome.PASSED, id='rc-0'),
+        pytest.param(member_finish('a.sh', 1), MemberOutcome.FAILED, id='rc-1'),
+        pytest.param(
+            member_finish('a.sh', 1, attempt=1) + member_finish('a.sh', 0, attempt=2),
+            MemberOutcome.PASSED, id='failed-then-passed',
+        ),
+        pytest.param(
+            member_finish('a.sh', 0, attempt=1) + member_finish('a.sh', 1, attempt=2),
+            MemberOutcome.FAILED, id='passed-then-failed',
+        ),
+        pytest.param(b'', MemberOutcome.ABSENT, id='no-member-ran'),
+        pytest.param(member_finish('b.sh', 1), MemberOutcome.ABSENT, id='only-another-member-ran'),
+        pytest.param(member_finish('a.sh', 124), MemberOutcome.NO_VERDICT, id='killed-by-term'),
+        pytest.param(member_finish('a.sh', 137), MemberOutcome.NO_VERDICT, id='killed-by-kill'),
+        pytest.param(b'not json\n', MemberOutcome.NO_VERDICT, id='no-record-beside-an-unparseable-line'),
+        pytest.param(
+            b'not json\n' + member_finish('a.sh', 1), MemberOutcome.FAILED,
+            id='recorded-beside-an-unparseable-line',
+        ),
+    ],
+)
+def test_a_finished_run_says_what_its_member_did(producer: bytes, outcome: MemberOutcome) -> None:
+    channel = parse(header('V') + run_start() + producer + A_FINISH)
+
+    assert channel.member_outcome('a.sh') is outcome
+
+
+@pytest.mark.parametrize(
+    'data',
+    [
+        pytest.param(header('V') + run_start() + member_finish('a.sh', 1), id='run-start-without-finish'),
+        pytest.param(
+            header('V') + run_start() + member_finish('a.sh', 1) + run_finish(interrupted=True),
+            id='interrupted-finish',
+        ),
+        pytest.param(header('V'), id='header-alone'),
+        pytest.param(
+            header('OTHER') + run_start() + member_finish('a.sh', 1) + A_FINISH, id='absent-channel',
+        ),
+    ],
+)
+def test_a_run_that_did_not_finish_here_says_nothing_of_a_member(data: bytes) -> None:
+    assert parse(data).member_outcome('a.sh') is MemberOutcome.NO_VERDICT
+
+
+def test_a_one_member_run_whose_finish_omits_names_still_shows_that_members_failure() -> None:
+    channel = parse(
+        header('V') + run_start() + member_finish('a.sh', 1)
+        + run_finish(failed=['a.sh'], skipped=['b.sh', 'c.sh'], names_omitted=229)
+    )
+
+    assert channel.failed_run_all_members() == []
+    assert channel.member_outcome('a.sh') is MemberOutcome.FAILED
+
+
+# (j) build_cache records (canonical-build-path PRD C6) -----------------------
 
 
 def build_cache_fact() -> BuildCacheFacts:
