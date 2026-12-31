@@ -260,7 +260,7 @@ def _liveness(
     * JOURNAL: a journal audit applied in this epoch (its watermark moved).
     * READERS: every reader routed, not latched, and answering in this epoch's audit.
     * SWEEP: ``link_heal.db`` readable, no project's sweep overdue, and an exact examination of a trial link.
-    * MODEL: a verdict on such a trial.
+    * MODEL: a verdict on a trial settled within :data:`TRIAL_RECENCY`.
     """
     live: set[Component] = set()
     recent = [trial for trial in trials if trial.cursor.settled_at >= now - TRIAL_RECENCY]
