@@ -313,6 +313,7 @@ def _audit_warnings(caplog: pytest.LogCaptureFixture) -> list[str]:
     ]
 
 
+@pytest.mark.medium
 class TestAnAuditThatDisagrees:
     """The probe found main red where the gate pass had cleared it: one more row and one WARNING (task 15697)."""
 

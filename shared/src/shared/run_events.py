@@ -375,6 +375,12 @@ class EventType(StrEnum):
     # orchestrator/src/orchestrator/main_probe_record.py::MainProbeEvent.event_data.
     # Readers: OPERATIONS.md "The contagion guard's main_probe events".
     main_probe = 'main_probe'
+    # One per audited guard call whose probe found main red where the merge gate's
+    # pass had cleared it (task 15697), beside that call's main_probe row and keyed
+    # alike.  Producer: orchestrator/src/orchestrator/main_probe_events.py::
+    # main_probe_sink; data: orchestrator/src/orchestrator/main_probe_record.py::
+    # MainProbeEvent.audit_disagreement_data.
+    main_probe_audit_disagreement = 'main_probe_audit_disagreement'
     # Client-feed θ (plans/client-feed-prd.md §4 decision 16). Producer:
     # orchestrator/src/orchestrator/workflow.py::TaskWorkflow._emit_review_completed; data:
     # orchestrator/src/orchestrator/review_outcome.py::review_completed_payload.

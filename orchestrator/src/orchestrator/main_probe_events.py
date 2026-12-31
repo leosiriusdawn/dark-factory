@@ -4,8 +4,9 @@ A caller binds :func:`main_probe_sink` and hands it to
 ``verify.py::verify_failure_is_preexisting_on_main`` as ``record_sink``. The
 sink adds main's tip age and whether every failing file is new on the branch
 (both from git), and whether another task failed alike recently (from runs.db's
-own ``main_probe`` rows), then writes one row and logs one INFO line. It never
-raises. Fields and queries: OPERATIONS.md, "The contagion guard's main_probe events".
+own ``main_probe`` rows), then writes one row and logs one INFO line, plus one
+row and one WARNING when an audit disagrees. It never raises. Fields and
+queries: OPERATIONS.md, "The contagion guard's main_probe events".
 """
 
 from __future__ import annotations
@@ -22,6 +23,7 @@ from shared.git_async import run_git
 from orchestrator.event_store import EventType
 from orchestrator.main_probe_record import (
     MAIN_PROBE_INFO_FORMAT,
+    AuditOutcome,
     Corroboration,
     CorroborationMatch,
     MainProbeEvent,
@@ -180,6 +182,24 @@ async def _event(
     )
 
 
+def _report_disagreement(event: MainProbeEvent, event_store: EventStore | None) -> None:
+    ctx = event.context
+    logger.warning(
+        'main_probe audit: task %s attempt %d: probing main %.10s found it red where its merge gate pass had '
+        'cleared the failure; the probe answers, and that pass clears nothing more',
+        ctx.task_id, ctx.attempt, event.record.main_sha,
+    )
+    if event_store is None:
+        return
+    try:
+        event_store.emit(
+            EventType.main_probe_audit_disagreement, task_id=ctx.task_id, phase='verify', role=ctx.role,
+            data=event.audit_disagreement_data(),
+        )
+    except Exception:
+        logger.warning('main_probe_events: writing the disagreement row failed', exc_info=True)
+
+
 def main_probe_sink(
     ctx: ProbeCallContext,
     *,
@@ -191,6 +211,7 @@ def main_probe_sink(
 ) -> MainProbeSink:
     """The ``record_sink`` for one guard call: one ``main_probe`` row (when *event_store* is given) and one INFO line.
 
+    A disagreeing audit adds a ``main_probe_audit_disagreement`` row and a WARNING.
     A failing file resolves against *module_configs* (the caller's) widened by
     *registry* (``config.module_configs_or_empty``), the same widening the
     guard's own shadow facts use (``verify.py::_entry_shadows``).
@@ -214,6 +235,8 @@ def main_probe_sink(
                 )
             except Exception:
                 logger.warning('main_probe_events: writing the main_probe row failed', exc_info=True)
+        if record.audit is AuditOutcome.DISAGREED:
+            _report_disagreement(event, event_store)
         try:
             logger.info(MAIN_PROBE_INFO_FORMAT, *event.log_args())
         except Exception:

@@ -1,10 +1,11 @@
-"""What one call of the contagion guard decided, and the two renderings of it.
+"""What one call of the contagion guard decided, and the renderings of it.
 
 The guard (orchestrator/src/orchestrator/verify.py::verify_failure_is_preexisting_on_main)
 builds a :class:`MainProbeRecord` and hands it to a caller-supplied
 :data:`MainProbeSink`; the caller wraps it in a :class:`MainProbeEvent`, whose
 ``event_data()`` is the runs.db ``main_probe`` payload and whose ``log_args()``
-fill :data:`MAIN_PROBE_INFO_FORMAT`. What each field means, when the shadow
+fill :data:`MAIN_PROBE_INFO_FORMAT`; ``audit_disagreement_data()`` is the payload
+of the second row a disagreeing audit writes. What each field means, when the shadow
 fields are measured and how to aggregate the rows is in OPERATIONS.md, "The
 contagion guard's main_probe events".
 """
@@ -348,7 +349,7 @@ def _or_null(value: object) -> object:
 
 @dataclass(frozen=True)
 class MainProbeEvent:
-    """A guard record plus the facts only its caller measures; the single home of both renderings."""
+    """A guard record plus the facts only its caller measures; the single home of every rendering."""
 
     context: ProbeCallContext
     record: MainProbeRecord
@@ -407,6 +408,11 @@ class MainProbeEvent:
                 'failing_files_all_task_added': self.failing_files_all_task_added,
             },
         }
+
+    def audit_disagreement_data(self) -> dict[str, Any]:
+        """The ``main_probe_audit_disagreement`` payload: which red, at which tip, and what the probe answered."""
+        whole = self.event_data()
+        return {key: whole[key] for key in ('attempt', 'main_sha', 'path', 'reason', 'n_failing_ids', 'failing_ids')}
 
     def log_args(self) -> tuple[object, ...]:
         """The arguments of :data:`MAIN_PROBE_INFO_FORMAT`: a null %s renders '-', a null %.1f renders 0.0."""
