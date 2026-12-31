@@ -59,6 +59,7 @@ OUTSIDE_FILE = 'tests/tools/test_order.py'
 NEIGHBOURLY = 'test_needs_a_neighbour'
 SOUND = 'test_sound'
 SKIPPED = 'test_skipped'
+HOST_STRICKEN = 'test_meets_a_full_disk'
 
 _TEST_ORDER = '''\
 import pytest
@@ -76,6 +77,10 @@ def test_needs_a_neighbour():
 
 def test_sound():
     pass
+
+
+def test_meets_a_full_disk():
+    raise OSError(28, 'No space left on device')
 
 
 @pytest.mark.skip(reason='main does not run it')
@@ -245,6 +250,19 @@ class TestNewFailuresAreRunAloneOnMain:
         [said] = [message for message in caplog.messages if 'still blaming the branch' in message]
         assert node_id('pkg', SKIPPED) in said
         assert "'skipped'" in said
+
+    def test_a_run_on_main_that_hit_the_host_exonerates_nobody(
+        self, rig: Rig, caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        """HOST_STRICKEN stands for any test whose runs on main find the host's disk full: it fails both of them."""
+        with caplog.at_level('INFO', logger=verify.__name__):
+            verdict, decision = rig.probe(red(HOST_STRICKEN))
+
+        assert_blamed(verdict, decision)
+        assert decision.flake_gate_secs is not None
+        [said] = [message for message in caplog.messages if 'still blaming the branch' in message]
+        assert node_id('pkg', HOST_STRICKEN) in said
+        assert FailureCategory.DISK_FULL.value in said
 
     def test_one_relative_id_red_in_two_modules_is_run_in_both(self, rig: Rig) -> None:
         verdict, _ = rig.probe(red(NEIGHBOURLY, modules=('lib', 'pkg')))

@@ -73,5 +73,5 @@ class TestFailsOnlyAlone:
         assert verdict.fails_only_alone is False
 
     def test_it_is_refused_without_the_tests_it_speaks_of(self) -> None:
-        with pytest.raises(ValueError, match='failed_twice_on_main'):
+        with pytest.raises(ValueError, match=r'failed_twice_on_main.*preexisting.*abc'):
             MainProbeVerdict(MainProbeAnswer.PREEXISTING, 'abc', fails_only_alone=True)
