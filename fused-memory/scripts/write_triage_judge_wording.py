@@ -17,6 +17,13 @@ shipped, the era the committed π and π2 populations measured.
 
 ``psi`` is the prompt shipped from task 6149 (ψ) until task 7155's step-8,
 kept selectable, though off the D16 axis, for task 9045's 2x2 judge arms.
+``f3p`` is the F3' prompt shipped from that step until task 15751, kept
+selectable on the same terms: it is the baseline of the M3 lever study and of
+the arbiter runs paired with task 15751's prompt.
+
+Every historical prompt renders :data:`EXEMPLARS_THROUGH_F3P`, never the live
+``JUDGE_EXEMPLARS``, so growing the shipped worked examples leaves history as
+it was sent.
 """
 from __future__ import annotations
 
@@ -27,8 +34,8 @@ from types import MappingProxyType
 
 from fused_memory.server import write_triage_judge
 from fused_memory.server.write_triage_judge import (
-    JUDGE_EXEMPLARS,
     JUDGE_REPLY_SHAPE,
+    JudgeExemplar,
     render_judge_exemplars,
 )
 
@@ -36,16 +43,46 @@ WORDING_SHIPPED = 'shipped'
 WORDING_PRE_PSI = 'pre-psi'
 WORDINGS = (WORDING_SHIPPED, WORDING_PRE_PSI)
 WORDING_PSI = 'psi'
+WORDING_F3P = 'f3p'
 #: The wordings :func:`judge_wording` can hold in force: :data:`WORDINGS`, the
-#: D16 axis with one population fixture report per member, plus ψ.
-SELECTABLE_WORDINGS = (*WORDINGS, WORDING_PSI)
+#: D16 axis with one population fixture report per member, plus ψ and F3'.
+SELECTABLE_WORDINGS = (*WORDINGS, WORDING_PSI, WORDING_F3P)
 
 #: The shipped prompt as imported, before any override can be in force.
 _SHIPPED = write_triage_judge.JUDGE_SYSTEM_PROMPT
 
-#: ``JUDGE_SYSTEM_PROMPT`` as of 16794cdd1d^1, the commit before ψ. Only the
-#: definition text is spelled here; the exemplars and the reply shape are the
-#: public renders ψ left byte-identical, so nothing else is re-spelled.
+_GREENHOUSE = 'The greenhouse thermostat is calibrated in Fahrenheit.'
+
+#: The worked examples every prompt up to and including F3' was sent with.
+EXEMPLARS_THROUGH_F3P: tuple[JudgeExemplar, ...] = (
+    JudgeExemplar(
+        entry='Setpoints for the glasshouse heater are entered in degrees F.',
+        candidate=_GREENHOUSE,
+        verdict='restates',
+    ),
+    JudgeExemplar(
+        entry=(
+            'Glasshouse setpoints are entered in degrees F, and the display '
+            'rounds to the nearest whole degree.'
+        ),
+        candidate=_GREENHOUSE,
+        verdict='amends',
+    ),
+    JudgeExemplar(
+        entry='The greenhouse thermostat was replaced in March after its relay failed.',
+        candidate=_GREENHOUSE,
+        verdict='distinct',
+    ),
+    JudgeExemplar(
+        entry='The greenhouse thermostat reads only in Celsius; it has no Fahrenheit mode.',
+        candidate=_GREENHOUSE,
+        verdict='contests',
+    ),
+)
+
+#: ``JUDGE_SYSTEM_PROMPT`` as of 16794cdd1d^1, the commit before ψ. The
+#: definition text and the worked examples are frozen here; the reply shape
+#: and the exemplar layout are the live ones, which have not changed since.
 PRE_PSI_JUDGE_SYSTEM_PROMPT = f"""\
 You classify the RELATIONSHIP between a new memory entry and a small set of \
 existing entries retrieved as its closest matches. You do not decide which \
@@ -77,7 +114,7 @@ last resort, not a default reading.
 
 Worked examples:
 
-{render_judge_exemplars(JUDGE_EXEMPLARS)}
+{render_judge_exemplars(EXEMPLARS_THROUGH_F3P)}
 
 Reply with a bare JSON object and nothing else:
 
@@ -85,8 +122,8 @@ Reply with a bare JSON object and nothing else:
 """
 
 #: ``JUDGE_SYSTEM_PROMPT`` as of 16794cdd1d (ψ, ruling C1''), the prompt the
-#: committed π and π2 populations' shipped arms measured. As for pre-ψ, only
-#: the definition text is spelled here.
+#: committed π and π2 populations' shipped arms measured. Frozen as
+#: pre-ψ is.
 PSI_JUDGE_SYSTEM_PROMPT = f"""\
 You classify the RELATIONSHIP between a new memory entry and a small set of \
 existing entries retrieved as its closest matches. You do not decide which \
@@ -115,7 +152,48 @@ Answer "distinct", naming none, only when no candidate qualifies.
 
 Worked examples:
 
-{render_judge_exemplars(JUDGE_EXEMPLARS)}
+{render_judge_exemplars(EXEMPLARS_THROUGH_F3P)}
+
+Reply with a bare JSON object and nothing else:
+
+{JUDGE_REPLY_SHAPE}\
+"""
+
+#: ``JUDGE_SYSTEM_PROMPT`` as of 326b773226 (F3', task 7155), shipped until
+#: task 15751: the prompt the M3 lever study's baseline arms measured
+#: (plans/write-triage-m3-levers.md). Frozen as pre-ψ is.
+F3P_JUDGE_SYSTEM_PROMPT = f"""\
+You classify the RELATIONSHIP between a new memory entry and a small set of \
+existing entries retrieved as its closest matches. You do not decide which \
+entry is correct, and you do not merge, rewrite or rank them.
+
+Answer with exactly one of these four words:
+
+- "distinct" — no candidate makes the same core claim as the new entry. \
+Shared wording alone neither makes a match nor rules one out.
+- "restates" — the new entry asserts what a candidate already asserts and \
+adds nothing a reader of that candidate would need: no new number, condition, \
+cause, fix, caveat or newer state. A paraphrase that adds nothing restates; \
+anything new makes it "amends", or "contests" if it says the candidate is \
+wrong, outdated or different.
+- "amends" — the new entry asserts what a candidate asserts AND adds \
+something the candidate does not have: a detail, a scope, a later \
+observation — without saying the candidate is wrong.
+- "contests" — the new entry addresses the same claim or subject as a \
+candidate and says it is wrong, outdated or different, explicitly or \
+implicitly — not when it merely restates it, and not when it agrees and \
+only adds to it. You are DETECTING a contradiction so a human or a \
+downstream gate can adjudicate it; you are NOT deciding which side is true, \
+and nothing you say here deletes or edits anything.
+
+Find the candidate whose core claim the new entry shares (or, for \
+"contests", contradicts), answer about THAT candidate, and name it by its \
+id: the verdict is filed against the candidate you name and no other. \
+Answer "distinct", naming none, only when no candidate qualifies.
+
+Worked examples:
+
+{render_judge_exemplars(EXEMPLARS_THROUGH_F3P)}
 
 Reply with a bare JSON object and nothing else:
 
@@ -135,6 +213,7 @@ _PROMPTS = {
     WORDING_SHIPPED: _SHIPPED,
     WORDING_PRE_PSI: PRE_PSI_JUDGE_SYSTEM_PROMPT,
     WORDING_PSI: PSI_JUDGE_SYSTEM_PROMPT,
+    WORDING_F3P: F3P_JUDGE_SYSTEM_PROMPT,
 }
 
 #: The label of the prompt :func:`judge_system_prompt` currently holds in

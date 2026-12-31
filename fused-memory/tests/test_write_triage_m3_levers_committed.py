@@ -11,14 +11,19 @@ this file alone.
 from __future__ import annotations
 
 import functools
+import hashlib
 import json
 import re
+import sys
 import types
 from pathlib import Path
 from typing import Any
 
 import pytest
 from _fm_helpers import load_script_module
+from _judge_wording_reload import wording_imported_under
+
+from fused_memory.server.write_triage_judge import JudgeExemplar
 
 SCRIPTS = Path(__file__).parent.parent / 'scripts'
 CALIBRATION = Path(__file__).parent.parent / 'calibration'
@@ -192,6 +197,26 @@ class TestTheCommittedLeverReport:
             assert {row['prompt_sha256'] for row in _arm_rows(name)} == {
                 provenance['shipped_prompt_sha256'],
             }, name
+
+    def test_every_arms_prompt_is_the_one_its_rows_measured_whatever_is_shipped(
+        self, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        throwaway = 'run_write_triage_m3_levers_under_another_shipped_prompt'
+        exemplars = tuple(
+            JudgeExemplar(entry=f'entry {index}', candidate='candidate', verdict='amends')
+            for index in range(2)
+        )
+        with wording_imported_under('another shipped prompt', exemplars=exemplars) as wording:
+            monkeypatch.setitem(sys.modules, 'write_triage_judge_wording', wording)
+            try:
+                runner = load_script_module(SCRIPTS / 'run_write_triage_m3_levers.py', throwaway)
+            finally:
+                sys.modules.pop(throwaway, None)
+        prompted = {arm.name: arm.prompt for arm in runner.ARMS if arm.prompt is not None}
+        assert {name: {hashlib.sha256(prompt.encode()).hexdigest()}
+                for name, prompt in prompted.items()} == {
+            name: {row['prompt_sha256'] for row in _arm_rows(name)} for name in prompted
+        }
 
     def test_every_arm_file_on_disk_is_named_by_the_report(self) -> None:
         report = _report()

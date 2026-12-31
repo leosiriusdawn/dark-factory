@@ -195,7 +195,7 @@ class TestTheArmTable:
         assert arm.kind is _mod().ArmKind.SECOND_PASS
         assert arm.scope is _mod().ArmScope.SOAK_JUDGE_BAND
 
-    def test_only_the_shipped_prompt_is_shared(self) -> None:
+    def test_only_the_f3p_prompt_is_shared(self) -> None:
         prompted = [arm for arm in _mod().ARMS if arm.kind != 'transform']
         assert all(arm.prompt for arm in prompted)
         by_sha: dict[str, list[str]] = {}
@@ -203,7 +203,7 @@ class TestTheArmTable:
             by_sha.setdefault(_sha(arm.prompt), []).append(arm.name)
         shared = [names for names in by_sha.values() if len(names) > 1]
         assert shared == [['f3p', 'f3p-repeat', 'b1-sol-medium', 'b2-sol-high']]
-        assert _arm('f3p').prompt is _SHIPPED
+        assert _arm('f3p').prompt == _wording().F3P_JUDGE_SYSTEM_PROMPT
         assert _arm('psi-repro').prompt == _wording().PSI_JUDGE_SYSTEM_PROMPT
 
     def test_the_baseline_arms_run_the_shipped_model_at_each_effort(self) -> None:
@@ -217,9 +217,10 @@ class TestTheArmTable:
 class TestJudgeCase:
     def test_drives_the_shipped_judge_with_a_one_candidate_slate(self) -> None:
         client = _client(_amends)
-        row = asyncio.run(_judge(_case(), _arm('b1-sol-medium'), client))
+        arm = _arm('b1-sol-medium')
+        row = asyncio.run(_judge(_case(), arm, client))
         sent = client.responses.create.call_args.kwargs
-        assert sent['instructions'] is _SHIPPED
+        assert sent['instructions'] == arm.prompt
         assert sent['model'] == 'gpt-6.1-sol'
         assert re.findall(r'- id: (\S+)', str(sent['input'])) == ['T-E1']
         assert row['judge_outcome'] == 'amended'
@@ -227,7 +228,7 @@ class TestJudgeCase:
         assert row['routed_outcome'] == 'amended'
         assert (row['arm'], row['entry_id'], row['target_id']) == ('b1-sol-medium', 'E1', 'T-E1')
         assert (row['model'], row['effort']) == ('gpt-6.1-sol', 'medium')
-        assert row['prompt_sha256'] == _sha(_SHIPPED)
+        assert row['prompt_sha256'] == _sha(arm.prompt)
         assert row['cases_sha256'] == _CASES_SHA
         assert (row['calls'], row['attempts']) == (1, 1)
         assert row['seconds'] >= 0
@@ -341,7 +342,7 @@ class TestRunArms:
         path.write_text(json.dumps(row) + '\n')
         with pytest.raises(ValueError, match='f' * 64) as refusal:
             _run([_case('E1'), _case('E2')], [_arm()], tmp_path, _client(_amends))
-        expected = _CASES_SHA if key == 'cases_sha256' else _sha(_SHIPPED)
+        expected = _CASES_SHA if key == 'cases_sha256' else _sha(_arm().prompt)
         assert expected in str(refusal.value)
 
     def test_the_spend_cap_stops_dispatch_and_names_the_partial_arms(self, tmp_path: Path) -> None:
@@ -425,7 +426,6 @@ class TestSecondPass:
 
 
 _LEVERS = ('a1-partial-dispute', 'c1-dispute-marker', 'd1-stale-detail-check')
-_GREENHOUSE = write_triage_judge.JUDGE_EXEMPLARS[0].candidate
 
 
 class TestTheLeverArms:
@@ -436,7 +436,11 @@ class TestTheLeverArms:
         assert (d1.kind, d1.parent, d1.scope) == ('judge', None, 'all')
         for arm in (a1, c1, d1):
             assert (arm.model, arm.effort) == ('gpt-6.1-sol', 'low')
-            assert arm.prompt != _SHIPPED
+            assert arm.prompt != _wording().F3P_JUDGE_SYSTEM_PROMPT
+
+    def test_the_shipped_judge_runs_lever_a1_as_the_study_measured_it(self) -> None:
+        assert _arm('a1-partial-dispute').prompt == write_triage_judge.JUDGE_SYSTEM_PROMPT
+        assert _mod().LEVER_EXEMPLARS['a1-partial-dispute'] == write_triage_judge.JUDGE_EXEMPLARS
 
     @pytest.mark.parametrize('name', _LEVERS)
     def test_each_lever_prompt_keeps_the_shipped_reply_contract(self, name: str) -> None:
@@ -455,11 +459,11 @@ class TestTheLeverArms:
         self, name: str,
     ) -> None:
         exemplars = _mod().LEVER_EXEMPLARS[name]
-        shipped = write_triage_judge.JUDGE_EXEMPLARS
-        assert exemplars[:len(shipped)] == shipped
-        (added,) = exemplars[len(shipped):]
-        assert (added.candidate, added.verdict) == (_GREENHOUSE, 'contests')
-        assert added not in shipped
+        baseline = _wording().EXEMPLARS_THROUGH_F3P
+        assert exemplars[:len(baseline)] == baseline
+        (added,) = exemplars[len(baseline):]
+        assert (added.candidate, added.verdict) == (baseline[0].candidate, 'contests')
+        assert added not in baseline
 
     def test_the_first_pass_levers_add_different_exemplars(self) -> None:
         a1, d1 = (_mod().LEVER_EXEMPLARS[name][-1] for name in _LEVERS[::2])
@@ -645,3 +649,54 @@ class TestTheTransformArms:
         result = _run([_case('E1')], [_arm('e1-mark-refused-contests')], tmp_path,
                       _client(_amends))
         assert result.partial == ('e1-mark-refused-contests',)
+
+
+class TestThePlanProxyIsTheOnlyJudgeRoute:
+    """``main`` refuses a config whose judge would inherit the API-credit route."""
+
+    _VARS = ('OPENAI_PLAN_PROXY_URL', 'OPENAI_PLAN_PROXY_KEY')
+
+    @staticmethod
+    def _main(tmp_path: Path, arms: str, client: MagicMock) -> int:
+        cases = tmp_path / 'cases.jsonl'
+        cases.write_text(json.dumps(_case().to_row()) + '\n')
+        with patch('openai.AsyncOpenAI', return_value=client):
+            return _mod().main([
+                'run', '--cases', str(cases), '--arms', arms, '--budget-usd', '1',
+                '--arms-dir', str(tmp_path / 'arms'),
+            ])
+
+    def _unset_the_route(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        for name in self._VARS:
+            monkeypatch.delenv(name, raising=False)
+
+    def test_an_unset_route_is_refused_before_any_call(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        self._unset_the_route(monkeypatch)
+        client = _client(_amends)
+        with pytest.raises(ValueError, match='write_triage.judge_api_url') as refusal:
+            self._main(tmp_path, 'f3p', client)
+        assert 'write_triage.judge_api_key' in str(refusal.value)
+        assert client.responses.create.await_count == 0
+        assert [path.name for path in tmp_path.iterdir()] == ['cases.jsonl']
+
+    def test_a_set_route_reaches_the_judge(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        monkeypatch.setenv('OPENAI_PLAN_PROXY_URL', 'http://127.0.0.1:8317/v1')
+        monkeypatch.setenv('OPENAI_PLAN_PROXY_KEY', 'sk-fm-plan-proxy')
+        client = _client(_amends)
+        assert self._main(tmp_path, 'f3p', client) == 0
+        assert client.responses.create.await_count == 1
+        assert [row['entry_id'] for row in _rows(tmp_path / 'arms', 'f3p')] == ['E1']
+
+    def test_a_run_of_transform_arms_needs_no_route(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        self._unset_the_route(monkeypatch)
+        _run([_case()], [_arm('f3p')], tmp_path / 'arms', _client(_amends))
+        client = _client(_amends)
+        assert self._main(tmp_path, 'e1-mark-refused-contests', client) == 0
+        assert client.responses.create.await_count == 0
+        assert _rows(tmp_path / 'arms', 'e1-mark-refused-contests')

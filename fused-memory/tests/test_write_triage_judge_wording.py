@@ -13,10 +13,12 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from _fm_helpers import load_script_module
+from _judge_wording_reload import wording_imported_under
 from _sdk_client_stubs import sdk_client_double
 
 from fused_memory.config.schema import FusedMemoryConfig
 from fused_memory.server import write_triage_judge
+from fused_memory.server.write_triage_judge import JudgeExemplar
 
 SCRIPTS = Path(__file__).parent.parent / 'scripts'
 
@@ -27,11 +29,22 @@ PRE_PSI_SHA256 = '49be71b5f521643bebf434145a0a300bbf4a1d1b0a3a64faf1e19c4a20df20
 #: the committed π and π2 'shipped' arms measured.
 PSI_SHA256 = '312a8c9a7f6ff5fff7d6e8b0af8d327b73e8f860d7025cbac70ceb9b8304cd6a'
 
+#: sha256 of ``JUDGE_SYSTEM_PROMPT`` as of 326b773226 (F3', task 7155), shipped
+#: until task 15751: the prompt the M3 lever study's baseline arms measured.
+F3P_SHA256 = '897885879ce30793ba614b837d1ba28f4732ae8ff27dea41eda65bb1d8fbded5'
+
 
 @functools.cache
 def _mod() -> types.ModuleType:
     return load_script_module(
         SCRIPTS / 'write_triage_judge_wording.py', 'write_triage_judge_wording',
+    )
+
+
+@functools.cache
+def _scoring() -> types.ModuleType:
+    return load_script_module(
+        SCRIPTS / 'eval_write_triage_scoring.py', 'eval_write_triage_scoring',
     )
 
 
@@ -70,15 +83,45 @@ class TestWordings:
         assert _mod().WORDING_PRE_PSI == 'pre-psi'
         assert _mod().WORDINGS == ('shipped', 'pre-psi')
 
-    def test_psi_is_selectable_but_not_on_the_d16_axis(self) -> None:
+    def test_psi_and_f3p_are_selectable_but_not_on_the_d16_axis(self) -> None:
         assert _mod().WORDING_PSI == 'psi'
-        assert _mod().SELECTABLE_WORDINGS == ('shipped', 'pre-psi', 'psi')
+        assert _mod().WORDING_F3P == 'f3p'
+        assert _mod().SELECTABLE_WORDINGS == ('shipped', 'pre-psi', 'psi', 'f3p')
         assert _mod().WORDING_PSI not in _mod().WORDINGS
+        assert _mod().WORDING_F3P not in _mod().WORDINGS
 
     def test_the_psi_wording_names_the_frozen_psi_prompt(self) -> None:
         prompt = _mod().system_prompt(_mod().WORDING_PSI)
         assert prompt is _mod().PSI_JUDGE_SYSTEM_PROMPT
         assert _sha(prompt) == PSI_SHA256
+
+    def test_the_f3p_wording_names_the_frozen_f3p_prompt(self) -> None:
+        prompt = _mod().system_prompt(_mod().WORDING_F3P)
+        assert prompt is _mod().F3P_JUDGE_SYSTEM_PROMPT
+        assert _sha(prompt) == F3P_SHA256
+
+    @pytest.mark.parametrize('wording', ['shipped', 'pre-psi', 'psi', 'f3p'])
+    def test_a_report_reads_contests_under_the_prompt_its_run_sent(self, wording: str) -> None:
+        sha = _mod().prompt_sha256(wording)
+        report = _scoring().build_report(
+            scored=_scoring().score_cases([], []),
+            provenance={'judge_system_prompt_sha256': sha},
+        )
+        (caveat,) = [
+            text for text in report['caveats']
+            if f'0 of 0 {_scoring().LABEL_PSEUDO_CONTRADICTION}' in text
+        ]
+        assert sha in caveat
+
+    def test_no_historical_prompt_follows_the_live_prompt_or_exemplars(self) -> None:
+        exemplars = tuple(
+            JudgeExemplar(entry=f'entry {index}', candidate='candidate', verdict='amends')
+            for index in range(2)
+        )
+        with wording_imported_under('another shipped prompt', exemplars=exemplars) as wording:
+            assert _sha(wording.PRE_PSI_JUDGE_SYSTEM_PROMPT) == PRE_PSI_SHA256
+            assert _sha(wording.PSI_JUDGE_SYSTEM_PROMPT) == PSI_SHA256
+            assert _sha(wording.F3P_JUDGE_SYSTEM_PROMPT) == F3P_SHA256
 
     def test_the_pre_psi_prompt_is_the_historical_one_byte_for_byte(self) -> None:
         assert _sha(_mod().PRE_PSI_JUDGE_SYSTEM_PROMPT) == PRE_PSI_SHA256
@@ -105,8 +148,10 @@ class TestWordings:
             _mod().system_prompt('post-psi')
         assert 'pre-psi' in str(excinfo.value)
         assert "'psi'" in str(excinfo.value)
+        assert "'f3p'" in str(excinfo.value)
 
     def test_each_frozen_wording_hashes_to_its_pinned_sha(self) -> None:
+        assert _mod().prompt_sha256(_mod().WORDING_F3P) == F3P_SHA256
         assert _mod().prompt_sha256(_mod().WORDING_PSI) == PSI_SHA256
         assert _mod().prompt_sha256(_mod().WORDING_PRE_PSI) == PRE_PSI_SHA256
 
@@ -150,7 +195,7 @@ class TestJudgeWordingOverride:
         with _mod().judge_wording(_mod().WORDING_SHIPPED) as sha:
             assert sha == _sha(_mod().system_prompt(_mod().WORDING_SHIPPED))
 
-    @pytest.mark.parametrize('wording', ['shipped', 'pre-psi', 'psi'])
+    @pytest.mark.parametrize('wording', ['shipped', 'pre-psi', 'psi', 'f3p'])
     def test_the_yielded_sha_is_the_wordings_prompt_sha256(self, wording: str) -> None:
         with _mod().judge_wording(wording) as sha:
             assert sha == _mod().prompt_sha256(wording)
@@ -174,7 +219,7 @@ class TestJudgeWordingOverride:
             _mod().WORDING_SHIPPED,
         )
 
-    @pytest.mark.parametrize('wording', ['shipped', 'pre-psi', 'psi'])
+    @pytest.mark.parametrize('wording', ['shipped', 'pre-psi', 'psi', 'f3p'])
     def test_re_entering_the_same_wording_is_refused(self, wording: str) -> None:
         with (
             _mod().judge_wording(wording),

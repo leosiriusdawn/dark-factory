@@ -60,6 +60,24 @@ EXPECTED_FIGURES = {
     ('psi', 'gpt-6.2-sol'): (1, 0, 1, 2, 0),
 }
 
+#: Where each arm of :func:`_attach_grid` files its duplicates: the case it
+#: stores unattached, and the case it files on another cluster's record.
+ATTACHES = {
+    ('shipped', 'gpt-6.1-sol'): (None, None),
+    ('psi', 'gpt-6.1-sol'): (None, 'd-middle'),
+    ('shipped', 'gpt-6.2-sol'): ('d-restate-judged', None),
+    ('psi', 'gpt-6.2-sol'): ('d-restate-judged', 'd-middle'),
+}
+
+#: Of each such arm's 3 duplicates, those attached to their own canonical, then
+#: those attached at all, counted by hand from ATTACHES.
+EXPECTED_ATTACHES = {
+    ('shipped', 'gpt-6.1-sol'): (3, 3),
+    ('psi', 'gpt-6.1-sol'): (2, 3),
+    ('shipped', 'gpt-6.2-sol'): (2, 2),
+    ('psi', 'gpt-6.2-sol'): (1, 2),
+}
+
 #: Every provenance field that says WHICH population an arm judged.
 POPULATION_FIELDS = (
     'fixture_path', 'slate_mode', 'project_id', 't_high', 't_low', 'candidate_k',
@@ -140,6 +158,20 @@ def _grid(directory: Path) -> list[Path]:
     return [_write_arm(directory, wording, model) for model in MODELS for wording in WORDINGS]
 
 
+def _attach_grid(directory: Path) -> list[Path]:
+    """The grid with every judged answer an amendment, filed as ATTACHES says."""
+    paths = []
+    for (wording, model), (stored, misfiled) in ATTACHES.items():
+        rows = _rows((OUTCOME_AMENDED,) * 3)
+        for row in rows:
+            if row['memory_id'] == stored:
+                row['outcome'] = row['verdict'] = OUTCOME_STORED
+            if row['memory_id'] == misfiled:
+                row |= {'attach_target_id': 'z', 'attach_target_is_canonical': False}
+        paths.append(_write_arm(directory, wording, model, rows=rows))
+    return paths
+
+
 def _report(path: Path) -> dict:
     return json.loads(path.read_text())
 
@@ -187,6 +219,19 @@ class TestTheArmsAreReadFromTheirOwnReports:
     def test_the_arms_do_not_all_read_the_same(self, tmp_path: Path) -> None:
         figures = [_mod().arm_figures(arm) for arm in _mod().load_arms(_grid(tmp_path))]
         assert len({json.dumps(f, sort_keys=True) for f in figures}) == len(figures)
+
+    def test_each_arm_reads_where_its_duplicates_attached(self, tmp_path: Path) -> None:
+        arms = _mod().load_arms(_attach_grid(tmp_path))
+        read = {
+            (arm.wording, arm.model): _mod().arm_figures(arm)['duplicate_attach'] for arm in arms
+        }
+        assert read == {
+            (arm.wording, arm.model): arm.report['production_shape']['duplicate_attach']
+            for arm in arms
+        }
+        assert {cell: (d['strict'], d['any'], d['n']) for cell, d in read.items()} == {
+            cell: (strict, attached, 3) for cell, (strict, attached) in EXPECTED_ATTACHES.items()
+        }
 
     @pytest.mark.parametrize('wording', WORDINGS)
     def test_an_arm_is_named_by_the_wording_its_prompt_sha_names(
@@ -236,6 +281,35 @@ class TestTheEffects:
             'shipped', MODELS[0],
         )
 
+    def test_the_attach_effects_are_differences_of_counts(self, tmp_path: Path) -> None:
+        effects = _mod().build_comparison(_mod().load_arms(_attach_grid(tmp_path)))['effects']
+
+        def difference(cell: tuple[str, str], base: tuple[str, str]) -> tuple[int, ...]:
+            pairs = zip(EXPECTED_ATTACHES[cell], EXPECTED_ATTACHES[base], strict=True)
+            return tuple(arm - baseline for arm, baseline in pairs)
+
+        def read(effect: dict) -> tuple[int, int]:
+            return effect['duplicate_attach_strict'], effect['duplicate_attach_any']
+
+        for model in MODELS:
+            assert read(effects['prompt'][model]['psi']) == difference(
+                ('psi', model), ('shipped', model),
+            )
+        for wording in WORDINGS:
+            assert read(effects['model'][wording][MODELS[1]]) == difference(
+                (wording, MODELS[1]), (wording, MODELS[0]),
+            )
+
+    def test_a_one_model_grid_has_a_prompt_effect_and_no_model_effect(
+        self, tmp_path: Path,
+    ) -> None:
+        arms = [_write_arm(tmp_path, wording, MODELS[0]) for wording in WORDINGS]
+        comparison = _mod().build_comparison(_mod().load_arms(arms))
+        assert list(comparison['effects']['prompt'][MODELS[0]]) == ['psi']
+        assert not any(comparison['effects']['model'].values())
+        _, rows = _section(_sections(_mod().render_markdown(comparison)), 'Model effect')
+        assert rows == []
+
     def test_an_unmeasured_side_makes_no_effect(self) -> None:
         def figures(accuracy):
             block = {'n': 1, 'correct': 1, 'accuracy': accuracy}
@@ -243,6 +317,7 @@ class TestTheEffects:
                 'middle_band': block, 'restate_band': block, 'judged': block,
                 'false_contested': 0, 'pseudo_contradiction_contested': 0,
                 'duplicate_contested': 0,
+                'duplicate_attach': {'n': 1, 'strict': 1, 'any': 1},
             }
 
         by_cell = {
@@ -321,6 +396,19 @@ class TestRenderMarkdown:
             assert row['cosine middle band'].startswith(f'{middle}/2 ')
             assert row['judged restate band'].startswith(f'{restate}/1 ')
             assert row['every judged case'].startswith(f'{judged}/3 ')
+
+    def test_each_arm_row_shows_where_its_duplicates_attached(self, tmp_path: Path) -> None:
+        comparison = _mod().build_comparison(_mod().load_arms(_attach_grid(tmp_path)))
+        rows = _sections(_mod().render_markdown(comparison))['Arms']
+        assert {
+            (row['wording'], row['model']): (
+                row['duplicate attach strict'], row['duplicate attach any'],
+            )
+            for row in rows
+        } == {
+            cell: (f'{strict}/3', f'{attached}/3')
+            for cell, (strict, attached) in EXPECTED_ATTACHES.items()
+        }
 
     def test_each_effect_row_carries_its_difference_against_the_named_baseline(
         self, tmp_path: Path,

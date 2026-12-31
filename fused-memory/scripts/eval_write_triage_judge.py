@@ -586,7 +586,7 @@ def _retrieve_snapshot(
     """
     import asyncio
 
-    from fused_memory.maintenance._utils import maintenance_service
+    from fused_memory.maintenance._utils import ServiceOpen, maintenance_service
     from fused_memory.server.write_triage import (
         resolve_bands,
         resolve_candidate_k,
@@ -603,7 +603,9 @@ def _retrieve_snapshot(
     )
 
     async def prefetch() -> dict[str, dict[str, Any]]:
-        async with maintenance_service(config=config) as (_, memory):
+        async with maintenance_service(
+            config=config, open_as=ServiceOpen.NONE,
+        ) as (_, memory):
             return await retrieval.prefetch_retrievals(
                 memory, labelled, project_id=project_id, k=k,
             )
@@ -848,7 +850,8 @@ def main() -> int:
                         help='the judge system prompt the run is made under; '
                              'pre-psi is the pre-psi wording and psi the '
                              'prompt shipped from task 6149 until task 7155, '
-                             'each as an eval-side override. Recorded as '
+                             'and f3p the prompt shipped from task 7155 until '
+                             'task 15751, each as an eval-side override. Recorded as '
                              'provenance.judge_system_prompt_sha256 '
                              '(default: shipped)')
     parser.add_argument('--judge-model', dest='judge_model', default=None,

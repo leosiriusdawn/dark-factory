@@ -163,7 +163,7 @@ class JudgeExemplar(NamedTuple):
 #: which is why coverage of all four is an asserted invariant and not a
 #: stylistic goal.
 #:
-#: WHY THIS PARTICULAR SET. One candidate, four entries. Holding the candidate
+#: WHY THIS PARTICULAR SET. One candidate, five entries. Holding the candidate
 #: fixed isolates the only variable that should decide the answer — the
 #: RELATIONSHIP — and makes the two failure directions visible side by side:
 #:
@@ -177,6 +177,10 @@ class JudgeExemplar(NamedTuple):
 #:
 #: The `restates`/`amends` pair differs only by a trailing novel fragment, so
 #: the discrimination between them is shown on otherwise identical material.
+#:
+#: The last entry is MIXED: it agrees with the candidate, adds to it, and says
+#: part of it is now different. It answers `contests`, because a dispute of any
+#: part outranks the addition (lever a1, plans/write-triage-m3-levers.md §5).
 #:
 #: Declaration order mirrors the instruction the prompt states — find the
 #: candidate that shares the entry's core claim first, answer `distinct` only
@@ -212,6 +216,14 @@ JUDGE_EXEMPLARS: tuple[JudgeExemplar, ...] = (
     ),
     JudgeExemplar(
         entry='The greenhouse thermostat reads only in Celsius; it has no Fahrenheit mode.',
+        candidate=_EXEMPLAR_CANDIDATE,
+        verdict='contests',
+    ),
+    JudgeExemplar(
+        entry=(
+            'Glasshouse setpoints are entered in degrees F, and since the spring firmware '
+            'update the night schedule is set in degrees C.'
+        ),
         candidate=_EXEMPLAR_CANDIDATE,
         verdict='contests',
     ),
@@ -370,7 +382,7 @@ _DEFAULT_JUDGE_FIELD_CHARS: int = WriteTriageConfig.model_fields['judge_field_ch
 #: those up to a count no process could hold. That worst case is measured
 #: afresh on every run by
 #: fused-memory/tests/server/test_write_triage_judge.py::_worst_case_call_chars.
-JUDGE_PROMPT_CHAR_BUDGET = 27_318
+JUDGE_PROMPT_CHAR_BUDGET = 27_838
 
 
 def _elide(text: object, field_chars: int) -> str:
@@ -525,7 +537,8 @@ JUDGE_REPLY_SHAPE = json.dumps({
 #: cannot do. So the instruction says what ``contests`` MEANS — a detection
 #: that routes the entry onward — and says the judge is not deciding truth.
 #: The `contests` clause is Leo's 2026-09-30 ruling,
-#: plans/write-triage-flip-readiness-prd.md §11.3 C1''.
+#: plans/write-triage-flip-readiness-prd.md §11.3 C1'', read of any part of a
+#: candidate: lever a1 of plans/write-triage-m3-levers.md §5.
 JUDGE_SYSTEM_PROMPT = f"""\
 You classify the RELATIONSHIP between a new memory entry and a small set of \
 existing entries retrieved as its closest matches. You do not decide which \
@@ -542,17 +555,21 @@ anything new makes it "amends", or "contests" if it says the candidate is \
 wrong, outdated or different.
 - "amends" — the new entry asserts what a candidate asserts AND adds \
 something the candidate does not have: a detail, a scope, a later \
-observation — without saying the candidate is wrong.
-- "contests" — the new entry addresses the same claim or subject as a \
-candidate and says it is wrong, outdated or different, explicitly or \
-implicitly — not when it merely restates it, and not when it agrees and \
-only adds to it. You are DETECTING a contradiction so a human or a \
+observation — and says nothing the candidate states, central or secondary, \
+is wrong, outdated or different.
+- "contests" — the new entry says that something a candidate states is \
+wrong, outdated or different, explicitly or implicitly. That something may \
+be the candidate's central claim or any secondary part of it, such as a \
+status, a count, a measurement or where something lives. An entry that adds \
+to a candidate AND disputes any part of it contests; it does not amend. It \
+does not contest when it merely restates the candidate, or agrees with all \
+of it and only adds. You are DETECTING a contradiction so a human or a \
 downstream gate can adjudicate it; you are NOT deciding which side is true, \
 and nothing you say here deletes or edits anything.
 
 Find the candidate whose core claim the new entry shares (or, for \
-"contests", contradicts), answer about THAT candidate, and name it by its \
-id: the verdict is filed against the candidate you name and no other. \
+"contests", disputes in any part), answer about THAT candidate, and name it \
+by its id: the verdict is filed against the candidate you name and no other. \
 Answer "distinct", naming none, only when no candidate qualifies.
 
 Worked examples:

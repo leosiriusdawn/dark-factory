@@ -335,7 +335,7 @@ class TestJudgeExemplars:
 
         Asserted on ``entry``, which uniquely identifies an exemplar and
         occurs nowhere else in the prompt. ``candidate`` and ``verdict``
-        deliberately recur — one candidate is shared by all four exemplars, so
+        deliberately recur — one candidate is shared by every exemplar, so
         the only variable is the relationship, and each verdict word already
         appears three to five times in the vocabulary section above the
         examples. Counting occurrences of either would measure the prompt's
@@ -3682,9 +3682,25 @@ class TestTheShippedWordingLive:
     async def test_the_judge_reads_the_entry_against_the_thermostat_record(
         self, entry: str, expected: str,
     ) -> None:
+        await self._assert_judged(entry, candidate=_contests_exemplar().candidate, expected=expected)
+
+    @pytest.mark.asyncio
+    async def test_an_addition_that_disputes_a_secondary_detail_contests(self) -> None:
+        """Task 15751: an entry that adds to a record and disputes any part of it contests."""
+        await self._assert_judged(
+            'The greenhouse thermostat is calibrated in Fahrenheit and is accurate to '
+            'within half a degree; it now hangs beside the north bench.',
+            candidate='The greenhouse thermostat is calibrated in Fahrenheit. It hangs '
+                      'beside the east door.',
+            expected=OUTCOME_CONTESTED,
+        )
+
+    @staticmethod
+    async def _assert_judged(entry: str, *, candidate: str, expected: str) -> None:
+        """The live verdict on *entry* against *candidate* is *expected*, naming *candidate*."""
         candidate_id = str(uuid.uuid4())
         slate = [
-            _result(candidate_id, 0.80, content=_contests_exemplar().candidate),
+            _result(candidate_id, 0.80, content=candidate),
             _result(
                 str(uuid.uuid4()), 0.60,
                 content='The irrigation pump in the greenhouse runs for ten '

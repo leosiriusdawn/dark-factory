@@ -8,8 +8,29 @@ from the model effect. Task 9045 built the arms and task 11213 runs them.
 
 This directory holds what the runs write: `<wording>__<model>.json`, its `.md`
 render and its `.cases.jsonl` for three of the arms, and `comparison.json` with
-its `comparison.md`. The fourth arm, `shipped` x `gpt-6.1-sol`, is the committed
-arbiter, `calibration/write_triage_judge_accuracy_report.json`.
+its `comparison.md`. The fourth arm, `shipped` x `gpt-6.1-sol`, is the arbiter,
+`calibration/write_triage_judge_accuracy_report.json`, as committed at
+`171784f6b4`.
+
+The grid was measured on 2026-11-22, when `shipped` was the F3′ prompt, now
+selectable as `--wording f3p`. Task 15751 has since shipped another prompt and
+regenerated the arbiter, so today's arbiter is not this grid's fourth arm. That
+prompt is compared with F3′ in [`../write_triage_a1_ship/`](../write_triage_a1_ship/README.md).
+
+The commands below are therefore the ones that were run then, and they need
+these changes now:
+
+- Section 4, on the committed arms, refuses today's arbiter: it judged another
+  population. First take both `write_triage_judge_accuracy_report.json` and
+  `write_triage_judge_accuracy_report.cases.jsonl` from `171784f6b4`; the
+  `.json` alone still reads today's cases. Put them back afterwards, and pass a
+  scratch `--out`. The arms' figures are the committed ones, but the F3′ arms are
+  now labelled `f3p`, which sorts after `psi`. So `psi` becomes the baseline arm,
+  and each prompt effect changes sign.
+- To run the grid again, pass `--wording f3p` to the two commands of sections 2
+  and 3 that name no wording, and give the first a scratch `--report-path` and
+  `--cases-path`: F3′ is refused on the arbiter's own report path. Section 4 then
+  compares that scratch report, and `psi` is its baseline too.
 
 Run every command from the fused-memory package root.
 
