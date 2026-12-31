@@ -37,6 +37,7 @@ from orchestrator.main_probe_turns import MainProbeTurns
 from orchestrator.merge_lane.disposition import MergeFailureDisposition
 from orchestrator.merge_lane.gates import _emit_merge_attempt
 from orchestrator.merge_lane.types import MergeOutcome, MergeRequest, OutcomeKind
+from orchestrator.new_failures_on_main import reproduction_note
 from orchestrator.triage_text import clip_cause, clip_summary
 from orchestrator.verify import (
     FlakeObservationSink,
@@ -91,7 +92,7 @@ def _main_health_fingerprint(category: str, cause_hint: str, probe_sha: str) -> 
         return ''
 
 
-def _build_main_health_outcome(verify: VerifyResult, probe_sha: str) -> MergeOutcome:
+def _build_main_health_outcome(verify: VerifyResult, probe_sha: str, *, note: str = '') -> MergeOutcome:
     """Build the main-health-red ``MergeOutcome`` for a confirmed pre-existing break.
 
     Pure function — no I/O, no side effects, no event emission.  Extracted
@@ -103,19 +104,17 @@ def _build_main_health_outcome(verify: VerifyResult, probe_sha: str) -> MergeOut
 
     *probe_sha* is the bare-main SHA the probe actually tested against (fed
     into the dedupe fingerprint so concurrent failing merges against the same
-    main HEAD fold to one escalation parent).
+    main HEAD fold to one escalation parent).  *note* follows the reason's
+    first line, ahead of the failure report.
     """
-    detail = verify.failure_report()
     suffix = clip_cause(verify.cause_hint or verify.summary or '')
-    reason = (
+    summary = (
         f'{MAIN_HEALTH_RED_REASON_PREFIX} '
         f'(category={verify.category!r}): {suffix}'
     )
-    if detail:
-        reason = f'{reason}\n\n{detail}'
     return MergeOutcome(
         'blocked',
-        reason=reason,
+        reason='\n\n'.join(filter(None, (summary, note, verify.failure_report()))),
         failure_category=verify.category,
         failure_cause_hint=verify.cause_hint,
         dedupe_fingerprint=_main_health_fingerprint(
@@ -243,10 +242,10 @@ async def classify_main_health_red(
     tuple pays a full probe build/test cost, bounded by the same
     ``merge_verify_cold_command_timeout_secs`` / ``verify_cold_command_timeout_secs``
     timeout that ``merge_lane/post_merge_verify.py::run_post_merge_verify`` uses (inherited via
-    ``run_scoped_verification``'s config lookup — the probe runs with
-    ``max_retries=0`` so a hung probe cannot stall the worker beyond one
-    timeout window).  Subsequent merges with the same signature hit the
-    ``_PROBE_CACHE`` and pay only a ``get_main_sha()`` round-trip.
+    ``run_scoped_verification``'s config lookup, with ``max_retries=0``).  Later merges
+    with that signature hit ``_PROBE_CACHE``.  Running new failures alone on main is never cached:
+    each red may pay a provisioned worktree and ``MAX_SUSPECTS * RUNS_ON_MAIN`` pytest
+    runs in sequence, each with its own timeout (``new_failures_on_main.py``).
     """
     if _classification_skipped(req, verify):
         return None
@@ -265,7 +264,7 @@ async def classify_main_health_red(
     await _tell_probe_answer(on_answer, req, verdict)
     if not verdict.is_preexisting:
         return None
-    outcome = _build_main_health_outcome(verify, verdict.main_sha)
+    outcome = _build_main_health_outcome(verify, verdict.main_sha, note=reproduction_note(verdict))
     _emit_merge_attempt(
         event_store, req.task_id, OutcomeKind.main_health_red, main_sha=verdict.main_sha,
     )
@@ -448,7 +447,7 @@ async def _run_deferred_main_health_probe(
     if not verdict.is_preexisting or not await _main_is_still_at(git_ops, req, verdict.main_sha):
         return
 
-    outcome = _build_main_health_outcome(verify, verdict.main_sha)
+    outcome = _build_main_health_outcome(verify, verdict.main_sha, note=reproduction_note(verdict))
     _emit_merge_attempt(
         event_store, req.task_id, OutcomeKind.main_health_red,
         origin_host='local' if origin_is_local else 'remote',

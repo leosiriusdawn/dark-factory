@@ -907,7 +907,9 @@ what a null means:
   when that part was not measured.
 - `cold_fill_modules`, `cold_fill_secs`: modules whose main baseline had to be
   computed for this call. Empty and null on a cache hit.
-- `flake_gate_secs`: time spent in the flake gates. Null when none ran.
+- `flake_gate_secs`: time spent re-running named tests on main: in the flake
+  gates, or each new failure by itself before blaming the branch. Null when
+  neither ran.
 - `cache_entry_age_secs`: age of the cache entry that answered. Null unless
   the path is `probe_cache_hit` or `baseline_hit`.
 - `audit`: `agreed`, `disagreed` or `inconclusive` when the call probed main to
@@ -925,8 +927,11 @@ about main: every skip, no main sha, a worktree or other error, and a probe
 that could not answer. `reason` is one of `probe_passed`, `signature_mismatch`,
 `signature_match`, `flake_downgrade_3597`, `mu_fork_downgrade_3788`,
 `id_diff_attributable`, `id_diff_preexisting`, `id_diff_no_failing_ids`,
-`units_reproduced`, `units_not_reproduced` and `baseline_attributed`. It is
-null exactly when the verdict is `failsafe` or the path is `probe_cache_hit`.
+`id_diff_fails_alone`, `units_reproduced`, `units_not_reproduced` and
+`baseline_attributed`. It is null exactly when the verdict is `failsafe` or the
+path is `probe_cache_hit`. `id_diff_fails_alone` is an `inherited` merge-role
+answer: main's recorded run did not fail the new failing ids, but each of them
+failed twice when run by itself on main (task 4585).
 
 **Skipping the probe (task 15697).** A task-role call answers `task_own` with
 path `baseline_hit` and reason `baseline_attributed`, and runs nothing on a
@@ -8320,13 +8325,27 @@ attributable ones and ones main skipped, and both consumers use it. When
 `verify.verify_failure_is_preexisting_on_main` does not return the task-fault
 verdict from the id diff. It logs the ids and falls through to the
 `(category, cause_hint)` signature comparison. A single id that main ran
-green still blames the branch. The merge-queue branch-block reason uses the
-same split: "N new failing test(s) not present on main" counts only tests
-main actually ran, and skipped-on-main ids get their own clause saying they
-are not evidence of a branch fault.
+green still blames the branch, unless the companion rule below clears it. The
+merge-queue branch-block reason uses the same split: "N new failing test(s)
+that did not fail in main's recorded run" counts only tests main actually ran,
+and skipped-on-main ids get their own clause saying they are not evidence of a
+branch fault.
 
 Both refinements are **cache-only** — they never trigger a probe on the
 critical path — so a cold cache degrades to the previous behaviour exactly.
+
+The companion rule (task 4585): one green run of main is not proof either. A
+gate pass is one scheduled run, and a test that needs a neighbour on its xdist
+worker can pass there and fail in the next verify. So before a merge-role
+probe blames a branch, it runs each new failure by itself on bare main
+(`orchestrator/src/orchestrator/new_failures_on_main.py`). If every one fails
+there twice, the break is main's: it is recorded as `id_diff_fails_alone`, and
+its reason names the tests to run alone, because main's whole suite may be
+green. A red that also holds a failure from main's recorded run, or a lint or
+type error, still blames the branch without this check. A run on main that hits
+a host failure, such as a full disk, clears nobody. An INFO line starting
+`verify_failure_is_preexisting_on_main: still blaming the branch` gives the
+reason whenever the branch stays blamed.
 
 ---
 

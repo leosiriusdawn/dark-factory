@@ -24,14 +24,17 @@ class MainProbeAnswer(StrEnum):
 class MainProbeVerdict:
     """The probe's answer; *main_sha* is the sha main was probed at, carried exactly when PREEXISTING.
 
-    *failed_twice_on_main* is the inherited probe decision's repo-relative ids main failed in the probe's run
-    and again in its confirm gate's isolated re-run; only PREEXISTING carries any.
-    ``verify.py::main_probe_verdict`` says what each probe path puts there.
+    *failed_twice_on_main* is the inherited probe decision's repo-relative ids main failed twice; only
+    PREEXISTING carries any. ``verify.py::main_probe_verdict`` says what each probe path puts there.
+
+    *fails_only_alone* says main's recorded whole-suite run did not fail those tests and each failed twice by
+    itself, so a green suite on main does not by itself refute the verdict.
     """
 
     answer: MainProbeAnswer
     main_sha: str = ''
     failed_twice_on_main: frozenset[str] = frozenset()
+    fails_only_alone: bool = False
 
     def __post_init__(self) -> None:
         if bool(self.main_sha) != (self.answer is MainProbeAnswer.PREEXISTING):
@@ -43,6 +46,11 @@ class MainProbeVerdict:
             raise ValueError(
                 'a main probe verdict carries ids main failed twice only when it is preexisting: '
                 f'answer={self.answer!r}, failed_twice_on_main={sorted(self.failed_twice_on_main)!r}',
+            )
+        if self.fails_only_alone and not self.failed_twice_on_main:
+            raise ValueError(
+                'a main probe verdict that fails_only_alone names those tests in failed_twice_on_main: '
+                f'answer={self.answer!r}, main_sha={self.main_sha!r}',
             )
 
     @property

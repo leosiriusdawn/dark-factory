@@ -833,7 +833,7 @@ async def _task_fault_reason(verify: VerifyResult, git_ops: GitOps) -> str:
 
     Task μ (verify-scope-inversion-prd.md, B1).  The peek is COMPLETE for this
     verify's red modules (the whole tree when its ids are unattributed) or
-    None, so "not present on main" is never claimed from a partial baseline.
+    None, so a partial baseline never claims a test did not fail on main.
     CACHE-ONLY: never a probe on the critical path (G4, task 2564); a cold
     cache or failing_test_ids=None keeps the generic wording (B3).  The
     wholly-preexisting case (new_ids empty) is routed to MAIN_HEALTH_RED by
