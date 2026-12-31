@@ -14,13 +14,14 @@ each printing JSON and exiting 0 on success, non-zero on a refusal:
   only a run does.
 * ``run``: one bounded audit run under the audit run lock
   (``<data_dir>/write_triage_audit.lock``) and the configured wall deadline.
-  In a BASELINE epoch, which has no audited separation, it asks each reader
+  In a BASELINE epoch, whose separations are not audited, it asks each reader
   the same three synthetic questions and records a proof of each reader that
   answers all of them (``maintenance/triage_reader_proof.py``).
   With the shipped config (``triage_audit.enabled`` false) it records a
-  DISABLED heartbeat, calls nothing and opens no READS maintenance service
-  (``maintenance_stores``); only the rollout store and the audit ledger it
-  records the heartbeat through are open.
+  DISABLED heartbeat and calls nothing. The READS maintenance service
+  (``maintenance_stores``) opens on the first separation a run renders, so a
+  DISABLED or BASELINE run never opens it. When it will not open, the run's
+  heartbeat is FAILED.
 * ``status``: read-only. The last heartbeats (an unfinished one is reported
   as such), reader route health, calls used today, the live epoch's due and
   overdue receipts and shed gaps, and ``reader_proofs``: when each reader was
@@ -28,8 +29,8 @@ each printing JSON and exiting 0 on success, non-zero on a refusal:
 * ``snapshot``: the live epoch's text-free ``AuditSnapshot`` for ζ, taken
   through the same survey a run starts with, under the same wall deadline. It
   exits 0 whenever it prints a snapshot, a refused one included (read its
-  ``decisive`` and ``refusals``); only a missing live epoch (a BASELINE one
-  has nothing to snapshot, so it counts as missing), an unreadable
+  ``decisive`` and ``refusals``); only a missing live epoch (a BASELINE one's
+  separations are not audited, so it counts as missing), an unreadable
   epoch or a survey that outlives the deadline (``{"refusal": "deadline"}``)
   exits non-zero.
 
@@ -56,7 +57,7 @@ import os
 import sqlite3
 import sys
 from collections.abc import AsyncIterator, Callable, Mapping, Set
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -287,31 +288,32 @@ async def preflight(deps: CommandDeps) -> tuple[int, dict[str, Any]]:
     return (EXIT_OK if passed else EXIT_REFUSED), {'passed': passed, 'checks': checks}
 
 
-class _UnopenedSiblings:
-    """The siblings of a disabled audit, which opened no READS service: reading one is a bug."""
+@dataclass
+class _SiblingsOnDemand:
+    """The READS service's grouped reads; the first one opens the service onto *opened*, whose owner closes it."""
+
+    open_service: Callable[[], contextlib.AbstractAsyncContextManager[Any]]
+    opened: contextlib.AsyncExitStack
+    _grouped: GroupedSiblings | None = field(default=None, init=False)
 
     async def grouped_block(self, project_id: str, earlier_id: str) -> Mapping[str, Any] | None:
-        raise RuntimeError(
-            'a disabled triage audit opened no READS service and reads no sibling; '
-            'run_audit must stop at DISABLED before any survey',
-        )
+        if self._grouped is None:
+            self._grouped = GroupedSiblings(await self.opened.enter_async_context(self.open_service()))
+        return await self._grouped.grouped_block(project_id, earlier_id)
 
 
 @contextlib.asynccontextmanager
-async def _run_siblings(deps: CommandDeps) -> AsyncIterator[SiblingSource]:
-    """The siblings a run reads: the READS service's grouped reads, opened only for an enabled audit."""
-    if not deps.config.triage_audit.enabled:
-        yield _UnopenedSiblings()
-        return
-    async with deps.open_service() as service:
-        yield GroupedSiblings(service)
+async def _siblings_on_demand(deps: CommandDeps) -> AsyncIterator[SiblingSource]:
+    """The siblings one command reads. A command that reads none never opens the READS service or what it needs."""
+    async with contextlib.AsyncExitStack() as opened:
+        yield _SiblingsOnDemand(deps.open_service, opened)
 
 
 async def run(deps: CommandDeps) -> tuple[int, dict[str, Any]]:
     lock_path = deps.data_dir / LOCK_FILENAME
     try:
         with RunLock(lock_path):
-            async with _run_siblings(deps) as siblings:
+            async with _siblings_on_demand(deps) as siblings:
                 now = deps.clock()
                 deadline = now + timedelta(seconds=deps.config.triage_audit.run_deadline_seconds)
                 report = await run_audit(deps.audit_deps(siblings), now=now, deadline=deadline)
@@ -377,8 +379,8 @@ async def snapshot(deps: CommandDeps) -> tuple[int, dict[str, Any] | str]:
     deadline_seconds = deps.config.triage_audit.run_deadline_seconds
     bound = asyncio.timeout(deadline_seconds)
     try:
-        async with bound, deps.open_service() as service:
-            surveyed = await survey_epoch(deps.audit_deps(GroupedSiblings(service)), epoch, now=deps.clock())
+        async with bound, _siblings_on_demand(deps) as siblings:
+            surveyed = await survey_epoch(deps.audit_deps(siblings), epoch, now=deps.clock())
     except TimeoutError:
         if not bound.expired():
             raise

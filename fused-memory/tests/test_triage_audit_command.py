@@ -141,9 +141,9 @@ class Workspace:
 
     def factory(
         self, *, renderer: RendererCommand | None = None, environ=ENVIRON,
-        clock: Callable[[], datetime] | None = None,
+        clock: Callable[[], datetime] | None = None, stores_factory: Callable[..., Any] | None = None,
     ):
-        def stores_factory(*args, config=None, **kwargs):
+        def fake_stores(*args, config=None, **kwargs):
             if self.stores is None:
                 self.stores = self.make_stores(
                     config, self.service, graphiti=self.graphiti, mem0=self.mem0,
@@ -153,7 +153,7 @@ class Workspace:
 
         timing = {} if clock is None else {'clock': clock}
         return partial(
-            cli.open_deps, stores_factory=stores_factory, call_factory=self.call, environ=environ,
+            cli.open_deps, stores_factory=stores_factory or fake_stores, call_factory=self.call, environ=environ,
             renderer=renderer or fast_renderer(), **timing,
         )
 
@@ -167,6 +167,11 @@ class Workspace:
 
     def link_heal(self) -> LinkHealBuilder:
         return LinkHealBuilder(self.data_dir / LEDGER_FILENAME)
+
+
+def unreachable_stores(**open_: Any):
+    """A ``maintenance_stores`` whose opening fails, as its Graphiti does while FalkorDB is down."""
+    raise ConnectionError('FalkorDB is down')
 
 
 @pytest.fixture
@@ -392,7 +397,22 @@ class TestRun:
         assert code == 0, report
         assert report['outcome'] == RunOutcome.COMPLETED.value
         assert report['counts']['calls'] == len(ws.opus.requests) + len(ws.astra.requests) == 10
-        assert ws.stores.opened_as == [ServiceOpen.READS]
+        assert (ws.stores.opened_as, ws.stores.closes) == ([ServiceOpen.READS], 1)
+
+    def test_a_reads_service_that_will_not_open_leaves_a_failed_heartbeat(self, ws, capsys):
+        ws.write_config(**ROUTED)
+        populate(ws)
+
+        with pytest.raises(ConnectionError, match='FalkorDB is down'):
+            ws.main('run', capsys=capsys, stores_factory=unreachable_stores)
+
+        audit = ws.audit()
+        try:
+            [heartbeat] = audit.last_runs(limit=5)
+        finally:
+            audit.close()
+        assert heartbeat.outcome is RunOutcome.FAILED
+        assert ws.opus.requests == [] and ws.astra.requests == []
 
 
 def arm_baseline(ws: Workspace) -> str:
@@ -435,6 +455,14 @@ class TestBaseline:
         assert after['epoch_id'] == epoch_id
         assert after['reader_proofs'] == {'opus': PREFLIGHT_AT.isoformat(), 'astra': PREFLIGHT_AT.isoformat()}
         assert after['queue'] == EMPTY_QUEUE
+
+    def test_a_run_needs_no_reads_service(self, ws, capsys):
+        ws.write_config(**ROUTED)
+        arm_baseline(ws)
+
+        code, report = ws.main('run', capsys=capsys, stores_factory=unreachable_stores)
+
+        assert (code, report['outcome'], report['counts']['proven']) == (0, 'completed', 2), report
 
     def test_preflight_passes_but_records_no_proof(self, ws, capsys):
         ws.write_config(**ROUTED)
