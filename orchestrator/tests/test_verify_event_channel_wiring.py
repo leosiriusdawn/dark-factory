@@ -13,6 +13,7 @@ import json
 import shlex
 import tempfile
 import threading
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -43,7 +44,7 @@ from orchestrator.verify import VerifyResult
 from orchestrator.verify_categories import FailureCategory
 from orchestrator.verify_classify import classify_failure
 from orchestrator.verify_cmd import ToolKind
-from orchestrator.verify_event_channel import VERIFY_EVENT_LOG_ENV
+from orchestrator.verify_event_channel import VERIFY_EVENT_LOG_ENV, MemberOutcome, VerifyEventChannel
 from orchestrator.verify_runner import result_from_dict, result_to_dict
 
 FATAL_SENTINEL = (FIXTURES / 'slot_timeout-fatal.stderr.txt').read_text().rstrip('\n')
@@ -209,6 +210,34 @@ async def test_the_env_recovery_rerun_classifies_with_its_own_channel(tmp_path: 
 
     assert (tmp_path / 'counter').read_text().strip() == '2'
     assert result.category == FailureCategory.SEMAPHORE_TIMEOUT
+
+
+@pytest.mark.asyncio
+async def test_the_result_carries_its_test_legs_channel(tmp_path: Path) -> None:
+    write_leg(tmp_path, 'test_leg.sh', f'cat {POOL} >> "${VERIFY_EVENT_LOG_ENV}"\nexit 1\n')
+
+    channel = (await verify(tmp_path)).test_event_channel
+
+    assert channel is not None and channel.present
+    assert channel.member_outcome('test_fail.sh') is MemberOutcome.FAILED
+
+
+@pytest.mark.asyncio
+async def test_a_test_leg_writing_no_record_leaves_a_channel_with_no_member_verdict(tmp_path: Path) -> None:
+    write_leg(tmp_path, 'test_leg.sh', 'exit 0\n')
+
+    channel = (await verify(tmp_path)).test_event_channel
+
+    assert channel is not None and channel.present
+    assert channel.member_outcome('test_fail.sh') is MemberOutcome.NO_VERDICT
+
+
+def test_the_test_legs_channel_is_off_the_wire_and_out_of_equality() -> None:
+    bare = _bare_result(run_all_failed_members=None)
+    carrying = replace(bare, test_event_channel=VerifyEventChannel(present=True))
+
+    assert carrying == bare
+    assert result_from_dict(result_to_dict(carrying)).test_event_channel is None
 
 
 def _bare_result(run_all_failed_members: list[str] | None) -> VerifyResult:
