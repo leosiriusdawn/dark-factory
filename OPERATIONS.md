@@ -12082,12 +12082,12 @@ three owner-only stores in the data dir:
 | File | Owner | Holds |
 |---|---|---|
 | `write_triage.db` | `services/triage_store.py` | epochs, transitions, frozen reports, trials, watermarks, consumed releases; one check per settled separation, latency samples (45 days), each baseline day's overdue-repair maximum |
-| `write_triage_audit.db` | `maintenance/triage_audit_ledger.py` | audit runs, receipts, reader routes, call budget |
+| `write_triage_audit.db` | `maintenance/triage_audit_ledger.py` | audit runs, receipts, reader routes, call budget; when each blind reader was last proven live in each baseline |
 | `write_triage_control.db` | `services/triage_control_store.py` | the independent stop flag, sticky faults, heartbeats, the alert outbox, each epoch's freeze, the evaluation carry, release first sightings, remediation ids |
 
-A `write_triage.db` at schema version 3 or 4 is upgraded in place, records
-kept, the first time anything opens it. Any other version is refused as
-`schema_mismatch`.
+A `write_triage.db` at schema version 3 or 4, or a `write_triage_audit.db` at
+version 1, is upgraded in place, records kept, the first time anything opens
+it. Any other version but the current one is refused as `schema_mismatch`.
 
 All three are in the server's periodic WAL checkpoint loop
 (`server/background_loops.py::collect_checkpoint_targets`, targets
@@ -12112,12 +12112,10 @@ no readable report, or outlived `--timeout-secs`), so run it again. It works
 over temporary stores only and arms nothing. Two of its tests run on the values
 production measures: a baseline that promotes itself, and a canary's two arms
 and its one treated change. The others inject the health values, so that a gate
-test depends on neither the machine's timer nor a sample size. Baseline reader
-liveness is injected in all of them, so a pass does not show that production
-can prove it: nothing does until task 15672 lands. The ledger/report rows and the add-latency stop go further: they run on
-synthetic cohorts with every component marked live. Every other evaluation past
-baseline, the full sequence and the safe stops included, takes reader liveness
-from the real audit path.
+test depends on neither the machine's timer nor a sample size. The
+ledger/report rows and the add-latency stop go further: they run on synthetic
+cohorts with every component marked live. Every other evaluation, a baseline's
+included, takes reader liveness from the real audit path.
 
 ### A controller that fails to open
 
@@ -12249,6 +12247,46 @@ verdict, an absent RENDERERS beat, or one older than
 renderer_unwitnessed`) and never stops the epoch. A stale heartbeat file left
 by a decommissioned unit holds promotion until the file is removed.
 
+### The audit run, and proving a baseline's readers
+
+A run is due in every live phase: as soon as an epoch is armed, then
+`audit_interval_seconds` (6 h) after the last finished run. `audit_stale` alerts
+when none has finished for twice that, or the last one failed. In SHADOW and
+later a run audits the separations. A BASELINE has none, so its run proves the
+two blind readers live instead. It asks each reader three questions about one
+fixed synthetic pair (6 calls, charged to the daily cap), and records a proof
+for each reader that answers all three. No synthetic answer enters a cohort or a
+count.
+
+The day-7 evaluation needs both proofs under 24 h old
+(`server/triage_evaluation.py::READER_PROOF_RECENCY`), both readers configured
+and neither route latched. Otherwise it stops the epoch on
+`missing_instrumentation` (readers), so check before then. One failed run does
+not matter: the earlier proof stands until it is 24 h old. An
+`audit_interval_seconds` above 24 h would let a proof expire between runs. With
+`triage_audit.enabled` false a run finishes and proves nothing, and
+`audit_stale` stays quiet.
+
+To see how the readers stand, with `CONFIG_PATH` set as under "Normal controls":
+
+```bash
+uv run --no-sync --project fused-memory python fused-memory/scripts/triage_audit.py status
+```
+
+`reader_proofs` is when each reader was last proven in this epoch, `null` for
+never. `routes` is each route's state (`open`, `backing_off` or `latched`), and
+`runs` holds the last runs' outcomes and counts. To repair an unproven reader:
+
+1. fix its route;
+2. run the same command with `preflight`. It names each check that fails, and
+   clears a reader's latch once all of that reader's checks pass. It records no
+   proof;
+3. run it with `run`, which records the proof without waiting for the schedule.
+
+`preflight` and `run` need the route keys in the environment. The scheduled run
+takes its environment from `scripts/fused-memory-triage.sh`, which sources the
+checkout's `.env`.
+
 ### Status fields and findings
 
 `status` carries the epoch (phase, version, policy digest, release, phase
@@ -12378,8 +12416,6 @@ What the values do not say:
   PRODUCER beat's `separations` counts what each tick checked, found and failed
   to look up. A lookup that fails, or outlasts `store_deadline_seconds`, is
   retried after the separations not tried yet.
-- In BASELINE, nothing proves the readers live until task 15672 lands. Until
-  then a real baseline stops at day 7 on `missing_instrumentation` (readers).
 
 ---
 
