@@ -42,7 +42,7 @@ from escalation.models import Escalation
 from escalation.pins import is_queue_handoff, needs_human
 from pydantic import ValidationError
 from shared.billing_mode import BillingMode, invocation_billing_mode
-from shared.branch_names import QueuedBranch, canonical_queued_branch_name
+from shared.branch_names import QueuedBranch
 from shared.cli_invoke import (
     PROGRESS_TIMEOUT_RESUME_PROMPT,
     AgentFailureKind,
@@ -345,7 +345,6 @@ from orchestrator.merge_lane.landing_evidence import (
     validate_reported_landing,
 )
 from orchestrator.merge_lane.skew_directive import skew_suggested_action
-from orchestrator.merge_lane.train_selection import select_train_members
 from orchestrator.merge_lane.types import (
     MergeOutcome,
     MergeRoute,
@@ -366,7 +365,6 @@ from orchestrator.merge_rejoin import (
 )
 from orchestrator.merger_failure import merger_failure_report
 from orchestrator.module_charter import derive_modules
-from orchestrator.narrow_gate_delta import train_exclusions
 from orchestrator.own_work_replay import OwnWorkReplay
 from orchestrator.plan_descope import (
     DoneStepIntegrityVerdict,
@@ -2535,239 +2533,9 @@ class TaskWorkflow:
             escalate_to_human=True,
         )
 
-    async def _train_candidates(self) -> list[dict]:
-        """Discover other tasks that are merge-ready candidates for this train.
-
-        Conservative proxy for "merge-ready": the task is in-progress, has no
-        existing train metadata, and its branch resolves (i.e. the branch exists
-        in the repo).  Self is always excluded.  Tighter merge-ready gating and
-        trigger cadence/debounce are deferred to γ/ε; this proxy is safe because
-        the former is off-by-default.
-
-        The branch name for a task follows the established convention:
-        task_id (bare, same as ``branch_name = self.task_id`` in run()).
-        """
-        # Server-side filter: only in-progress tasks are candidates; applying
-        # the tightest filter here minimises the payload on this per-tick path.
-        # The client-side status check below is kept as defence-in-depth.
-        all_tasks: list[dict] = await self.scheduler.get_tasks(statuses=['in-progress'])
-        # Quick filters that require no git I/O.
-        pre_filtered: list[dict] = []
-        for task in all_tasks:
-            task_id: str = str(task.get('id', ''))
-            # Exclude self.
-            if task_id == self.task_id:
-                continue
-            # Exclude non-in-progress statuses (done, blocked, cancelled,
-            # merge-deferred, deferred, …) — defence-in-depth against the
-            # server-side filter missing any edge case.
-            if task.get('status') != TaskStatus.IN_PROGRESS:
-                continue
-            # Exclude tasks already assigned to a train.
-            metadata: dict = task.get('metadata') or {}
-            if metadata.get('train'):
-                continue
-            pre_filtered.append(task)
-        if not pre_filtered:
-            return []
-        # Branch-existence gate: fan out resolve_branch_sha concurrently
-        # instead of one serial subprocess per candidate.
-        _pre_ids = [str(t.get('id', '')) for t in pre_filtered]
-        _shas = await asyncio.gather(*[
-            self.git_ops.resolve_branch_sha(tid) for tid in _pre_ids
-        ])
-        return [t for t, sha in zip(pre_filtered, _shas, strict=True) if sha is not None]
-
-    async def _maybe_form_train(self) -> bool:
-        """β former: try to form a merge train for this task (PRD §7 β).
-
-        Called at the merge decision point when the former is enabled and self
-        is not already a train member.  Returns True iff a train was formed and
-        self.task['metadata']['train'] was set (routing then sends self into
-        merge-deferred).  Returns False in all other cases (self merges solo on
-        the existing path).
-
-        Guards (return False immediately):
-          - merge_train_former_enabled is False — former is opt-in, off by default.
-          - self._train is not None — self is already a train member (no double-forming).
-          - merge_train_max_members < 2 — defensive; the ge=2 pydantic constraint
-            should prevent this, but guard anyway to keep the invariant local.
-
-        Formation (when guards pass and candidates exist):
-          1. Fetch line ranges for self + each candidate.
-          2. Select a mutually-stackable subset via select_train_members (greedy, capped).
-          3. Assign metadata.train={id, order, members} to every selected member via
-             scheduler.update_task(metadata_mode='additive') — backend recursive-merge
-             touches only the train key, preserving all other metadata keys without a
-             race.
-          4. Set self.task['metadata']['train'] in-memory so self._train flips truthy
-             for the immediate merge-decision routing.
-          5. Emit EventType.train_formed.
-          6. Return True.
-        """
-        # Guard 1: former must be explicitly enabled.
-        if not self.config.merge_train_former_enabled:
-            return False
-        # Guard 2: no double-forming — if self is already in a train, skip.
-        if self._train is not None:
-            return False
-        # Guard 3: defensive cap sanity check.
-        if self.config.merge_train_max_members < 2:
-            return False
-
-        # Discover merge-ready candidates.
-        candidates = await self._train_candidates()
-        if not candidates:
-            return False
-
-        # TOCTOU NOTE: Between _train_candidates() and the update_task writes
-        # below, another anchor's former (running concurrently for a different
-        # task) may assign trains to the same candidates.  The 'additive'
-        # recursive merge is last-write-wins on the 'train' key, so a member
-        # could end up carrying a train id whose members list disagrees with
-        # its own.  Full closure via a compare-and-set or serialised-formation
-        # lock is deferred to γ/ε (the former is off-by-default so this window
-        # is safe to ship).
-
-        # --- Selection ---
-        # Coerce candidate ids to str so all member ids are string-typed,
-        # consistent with self.task_id, regardless of the store's id type.
-        candidate_ids: list[str] = [str(c['id']) for c in candidates]
-        # Fan out line-range fetches concurrently (one git subprocess each).
-        _all_range_ids = [self.task_id] + candidate_ids
-        _range_results = await asyncio.gather(*[
-            self.git_ops.get_changed_line_ranges(cid) for cid in _all_range_ids
-        ])
-        ranges_by_id: dict[str, dict[str, list[tuple[int, int]]]] = {
-            cid: r for cid, r in zip(_all_range_ids, _range_results, strict=True)
-        }
-        excluded = await train_exclusions(
-            self.config.narrow_merge_gate, self.git_ops.project_root, self.git_ops.config.main_branch,
-            {cid: canonical_queued_branch_name(cid, self.git_ops.config.branch_prefix) for cid in _all_range_ids},
-        )
-
-        selected = select_train_members(
-            self.task_id, candidate_ids, ranges_by_id,
-            self.config.merge_train_max_members, excluded=excluded,
-        )
-        if len(selected) < 2:
-            # No viable train (no stackable candidates or lone anchor).
-            return False
-
-        # --- γ: Materialize the linear branch stack ---
-        # Rebase each successor's worktree onto the last surviving member's
-        # branch.  Members that conflict during stacking are ejected; they
-        # carry no train metadata and fall through to the solo merge path.
-        stack_result = await self.git_ops.stack_train_branches(selected)
-        survivors = stack_result.survivors
-        ejected = stack_result.ejected
-
-        # D4: abandon train formation when fewer than 2 members survive.
-        if len(survivors) < 2:
-            logger.info(
-                'Task %s: train abandoned after stacking — only %d survivor(s) '
-                '(ejected: %s); anchor merges solo.',
-                self.task_id, len(survivors), ejected,
-            )
-            return False
-
-        # --- Metadata assignment (survivors only) ---
-        # NOTE: partial-metadata / half-formed-train hazard.
-        # stack_train_branches has already physically rebased the survivor
-        # branches before we reach this point.  If the store refuses a member's
-        # train write (or the process dies mid-loop), some survivors will have
-        # train metadata and others will not — their branches are already
-        # stacked but there is no metadata recording the relationship.
-        # The anchor is written first, and if its own write does not land the
-        # train is abandoned before any member is written.  A member refusal is
-        # logged naming the members written and refused, with reasons; this is
-        # a tolerated window: the former is off-by-default
-        # (merge_train_former_enabled=False), and the solo-merge fallback
-        # recovers the survivors gracefully — a member without train metadata
-        # falls through to the normal solo-merge path unchanged.  A future
-        # hardening task should wrap this loop in a compensating transaction or
-        # idempotent retry.
-        train_id = f'train-{self.task_id}-{uuid.uuid4().hex[:8]}'
-        all_members = survivors  # anchor first (order-0), then surviving members
-
-        written: list[str] = []
-        not_landed: dict[str, str] = {}
-        for order, member_id in enumerate(all_members):
-            train_meta: dict = {
-                'id': train_id,
-                'order': order,
-                'members': list(all_members),
-            }
-            try:
-                await self.scheduler.update_task(
-                    member_id, {'train': train_meta}, metadata_mode='additive',
-                )
-            except MetadataWriteFailed as exc:
-                if member_id == self.task_id:
-                    logger.warning(
-                        'Task %s: train %s abandoned — the anchor\'s own train write '
-                        'did not land (%s); no member was written, anchor merges solo.',
-                        self.task_id, train_id, exc,
-                    )
-                    return False
-                not_landed[member_id] = exc.reason
-            else:
-                written.append(member_id)
-        if not_landed:
-            logger.warning(
-                'Task %s: train %s is half-formed — train metadata written for %s, '
-                'did not land for %s; members without it merge solo',
-                self.task_id, train_id, written, not_landed,
-            )
-
-        # Set self's metadata in-memory so self._train flips truthy immediately
-        # for the subsequent merge-decision routing (avoids a round-trip read).
-        (self.task.setdefault('metadata', {}))['train'] = {
-            'id': train_id,
-            'order': 0,
-            'members': list(all_members),
-        }
-
-        # --- Event emission ---
-        if self.event_store:
-            self.event_store.emit(
-                EventType.train_formed,
-                task_id=self.task_id,
-                data={
-                    'train_id': train_id,
-                    'members': list(all_members),
-                    'size': len(all_members),
-                    # Include ejected for δ failure-attribution telemetry.
-                    'ejected': list(ejected),
-                    'train_write_not_landed': sorted(not_landed),
-                },
-            )
-
-        logger.info(
-            'Task %s: train formed — id=%s members=%s ejected=%s',
-            self.task_id, train_id, all_members, ejected,
-        )
-        return True
-
     async def _maybe_defer_as_train_member(self) -> WorkflowOutcome | None:
-        """Merge-decision routing helper (PRD §7 β, design decision 4).
-
-        Encapsulates the "form-or-defer-or-fall-through" logic so it can be
-        unit-tested independently from the large run() state machine.
-
-        Returns:
-          - The MERGE_DEFERRED outcome (from _enter_merge_deferred) when self
-            is — or becomes — a train member.
-          - None when self is not a train member and the former either did not
-            form a train or is disabled; the caller should fall through to the
-            solo MERGE path.
-
-        Non-train / former-disabled behavior is byte-identical to the previous
-        inline ``if self._train is not None: return await self._enter_merge_deferred()``
-        guard — the former returns False → None → caller falls through.
-        """
-        if self._train is None:
-            await self._maybe_form_train()
+        """Park a declared train member in merge-deferred; None sends any other
+        task to the solo MERGE path."""
         if self._train is not None:
             return await self._enter_merge_deferred()
         return None

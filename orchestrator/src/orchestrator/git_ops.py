@@ -69,7 +69,6 @@ from typing import Any, Concatenate, Literal, NamedTuple, ParamSpec, TypedDict, 
 
 from shared.branch_names import (
     bare_queued_branch_id,
-    canonical_queued_branch_name,
     resolve_queued_ref,
 )
 from shared.git_async import GitRunner, run_git
@@ -10554,47 +10553,12 @@ class GitOps:
         )
         return diff
 
-    async def get_changed_line_ranges(
-        self, ref: str,
-    ) -> dict[str, list[tuple[int, int]]]:
-        """Return old-side (BASE/main) changed line ranges for *ref* vs main.
-
-        Runs ``git diff {main}...{ref} --unified=0 --no-color`` in
-        ``self.project_root`` and delegates parsing to
-        :func:`parse_diff_line_ranges`.  Using ``--unified=0`` gives exact
-        hunk boundaries with no context padding, so the old-side ranges are
-        the minimal set of lines actually modified.  The ``main...{ref}``
-        three-dot syntax diffs *ref* against the merge-base of main and ref,
-        so both tasks diffed against the same main share BASE coordinates that
-        are directly comparable for stackability.
-
-        *ref* may be a bare task id or an already-prefixed branch name; it is
-        canonicalised through
-        ``shared/src/shared/branch_names.py::canonical_queued_branch_name`` so a
-        bare id can never be resolved by git as an abbreviated commit SHA.
-
-        Returns an empty dict when the diff is empty (no changes vs main).
-
-        Raises:
-            GitQueryError: the diff could not be computed (for example a
-                missing ref), naming the command (and so the ref), the exit code and
-                stderr.
-        """
-        branch = canonical_queued_branch_name(ref, self.config.branch_prefix)
-        diff = await self._query(
-            ['git', 'diff', f'{self.config.main_branch}...{branch}',
-             '--unified=0', '--no-color'],
-            cwd=self.project_root,
-        )
-        return parse_diff_line_ranges(diff)
-
     async def get_new_side_changed_line_ranges(
         self, worktree: Path, from_sha: str, to_sha: str = 'HEAD',
     ) -> dict[str, list[tuple[int, int]]]:
         """Return new-side (HEAD) changed line ranges for ``{from_sha}..{to_sha}``.
 
-        New-side counterpart of :meth:`get_changed_line_ranges`.  Runs
-        ``git diff {from_sha}..{to_sha} --unified=0 --no-color`` in *worktree*
+        Runs ``git diff {from_sha}..{to_sha} --unified=0 --no-color`` in *worktree*
         (NOT ``self.project_root`` — the amendment SHA and HEAD live in the
         task worktree) and delegates parsing to
         :func:`parse_diff_added_line_ranges`.  ``--unified=0`` gives exact hunk
