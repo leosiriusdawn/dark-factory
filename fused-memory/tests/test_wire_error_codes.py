@@ -174,21 +174,15 @@ def test_a_direct_subclass_that_declares_its_code_is_accepted() -> None:
     assert error_envelope(declared('TASKMASTER_TOOL_ERROR', 'gone'))['error_type'] == 'TaskNotFoundError'
 
 
-#: Modules the census does not import, for an import-time side effect on the
-#: test process: ``server.main`` calls ``load_dotenv()`` at import (task 10130's
-#: debt). A package's ``__main__`` module is a program entry point and is
-#: skipped by name as well. A class defined in a skipped module is outside the census.
-_CENSUS_SKIPPED_MODULES = frozenset({'fused_memory.server.main'})
-
-
 def _refuse_unimportable(name: str) -> None:
     """Fail the census on a package it cannot import; ``walk_packages`` would otherwise skip it silently."""
     raise AssertionError(f'the census could not import {name}')
 
 
 def _import_every_fused_memory_module() -> None:
+    """Import all but each package's ``__main__``, a program entry point; a class defined there is outside the census."""
     for info in pkgutil.walk_packages(fused_memory.__path__, 'fused_memory.', onerror=_refuse_unimportable):
-        if info.name in _CENSUS_SKIPPED_MODULES or info.name.rpartition('.')[2] == '__main__':
+        if info.name.rpartition('.')[2] == '__main__':
             continue
         importlib.import_module(info.name)
 
