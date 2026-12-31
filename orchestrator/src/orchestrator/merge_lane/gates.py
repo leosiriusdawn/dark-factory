@@ -824,6 +824,16 @@ async def _read_git(
     return Measured(out)
 
 
+async def _ask_git(
+    command: list[str], cwd: Path, *, probe: ProbeId, doing: str,
+) -> GateMeasurement[bool]:
+    """The answer of a git command that exits 0 for yes and 1 for no."""
+    rc, _out, err = await run_in_worktree_triple(command, cwd=cwd)
+    if rc not in (0, 1):
+        return Unmeasurable(probe, f'{doing} failed', rc, err)
+    return Measured(rc == 0)
+
+
 async def _commit_parents(
     git_ops: GitOps, sha: str, *, probe: ProbeId,
 ) -> GateMeasurement[tuple[str, ...]]:
@@ -1482,10 +1492,9 @@ async def _rename_pairs(
     to_ref: str,
     git_ops: GitOps,
     *,
-    log_prefix: str,
-    task_id: str | None = None,
-) -> list[tuple[str, str]] | None:
-    """Return ``(old_path, new_path)`` for every rename between two trees.
+    probe: ProbeId,
+) -> GateMeasurement[list[tuple[str, str]]]:
+    """``(old_path, new_path)`` for every rename between two trees.
 
     The one place in this module that asks git "what was renamed between
     these two trees".  Both rename-aware gates are built on it, on
@@ -1508,31 +1517,24 @@ async def _rename_pairs(
     accounted-for, or a copy source as relocated, would suppress a path
     whose content genuinely could have been dropped.
 
-    Returns ``None`` — never a partial list — on rc != 0, so every caller
-    can tell "git could not answer" from "git answered: no renames".
+    An empty list is an answer: git read both trees and found no renames.
     """
-    rc, out, err = await run_in_worktree_triple(
+    diff = await _read_git(
         ['git', 'diff', '-M', '--name-status', from_ref, to_ref],
-        cwd=git_ops.project_root,
+        git_ops.project_root, probe=probe, doing=f'rename-pair diff {from_ref}..{to_ref}',
     )
-    if rc != 0:
-        logger.warning(
-            '%s: rename-pair diff %s..%s failed (rc=%d, stderr=%s); '
-            'failing open. task_id=%s',
-            log_prefix, from_ref, to_ref, rc, err.strip(),
-            task_id or '<unknown>',
-        )
-        return None
+    if isinstance(diff, Unmeasurable):
+        return diff
 
     pairs: list[tuple[str, str]] = []
-    for line in out.splitlines():
+    for line in diff.value.splitlines():
         fields = line.split('\t')
         if len(fields) < 3:
             continue
         status, old_path, new_path = fields[0], fields[1], fields[2]
         if status.startswith('R') and old_path and new_path:
             pairs.append((old_path, new_path))
-    return pairs
+    return Measured(pairs)
 
 
 async def _branch_delta_survives(
@@ -1541,9 +1543,9 @@ async def _branch_delta_survives(
     merged: tuple[str, str],
     git_ops: GitOps,
     *,
-    log_prefix: str,
+    probe: ProbeId,
     task_id: str | None = None,
-) -> bool:
+) -> GateMeasurement[bool]:
     """True only when the branch's own delta is demonstrably in the merge.
 
     Each argument is a ``(rev, path)`` pair: what the branch started
@@ -1553,17 +1555,17 @@ async def _branch_delta_survives(
     pairs.  A pair is therefore only a CANDIDATE for suppression; this is
     the check that confirms one.
 
-    EVERY failure mode returns False, i.e. "keep flagging".  That is the
-    safe direction even though the surrounding gates fail OPEN on git
-    errors: declining an unproven suppression merely restores the
-    pre-rename-awareness behaviour, which by construction cannot
-    introduce a false block relative to main, whereas failing open here
+    A read git could not make is unmeasured, and the policy row of either
+    delta-survival probe is ``flag`` even though the surrounding gates'
+    whole-gate rows are ``pass``: declining an unproven suppression merely
+    restores the pre-rename-awareness behaviour, which by construction
+    cannot introduce a false block relative to main, whereas passing here
     would hide genuine work loss.
 
     Evidence is gathered in three ascending steps, each cheaper and
     stronger than the one below it:
 
-    1. The merged path must RESOLVE TO A BLOB.  This is checked first and
+    1. The merged path must BE A BLOB in the merge's tree.  This is checked first and
        unconditionally, because a branch delta can legitimately be EMPTY —
        a pure relocation edits nothing — and an empty patch reverse-applies
        against anything, including a resolution that deleted the file
@@ -1585,7 +1587,7 @@ async def _branch_delta_survives(
     three lines away still reverse-applies cleanly).  A blob that is not
     valid UTF-8 — binary, or text in a legacy encoding — cannot reach step
     3 at all, because ``run_in_worktree_triple`` decodes stdout strictly; the read is
-    therefore guarded and flags.  (Step 3 is reached only when step 2
+    therefore guarded and unmeasured.  (Step 3 is reached only when step 2
     failed, i.e. main also edited it — a binary file the branch alone
     touched suppresses at step 2 without a read.)  A third follows from
     ``run_in_worktree_triple`` stripping stdout: a patch whose final context line carries
@@ -1594,83 +1596,79 @@ async def _branch_delta_survives(
     proves survival but inequality proves nothing, so it may only
     short-circuit toward True.
     """
-    rc, patch, err = await run_in_worktree_triple(
-        ['git', 'diff', f'{before[0]}:{before[1]}', f'{after[0]}:{after[1]}'],
-        cwd=git_ops.project_root,
-    )
-    if rc != 0:
-        logger.warning(
-            '%s: branch-delta diff %s:%s..%s:%s failed (rc=%d, stderr=%s); '
-            'not suppressing. task_id=%s',
-            log_prefix, before[0], before[1], after[0], after[1],
-            rc, err.strip(), task_id or '<unknown>',
-        )
-        return False
-    rc, _oid, err = await run_in_worktree_triple(
-        ['git', 'rev-parse', '--verify', f'{merged[0]}:{merged[1]}'],
-        cwd=git_ops.project_root,
-    )
-    if rc != 0:
-        logger.warning(
-            '%s: merged path %s:%s resolves to no blob (rc=%d, stderr=%s); '
-            'the branch delta did not survive, not suppressing. task_id=%s',
-            log_prefix, merged[0], merged[1], rc, err.strip(),
-            task_id or '<unknown>',
-        )
-        return False
+    cwd = git_ops.project_root
+    before_blob, after_blob, merged_blob = (':'.join(at) for at in (before, after, merged))
 
-    if not patch.strip():
-        return True
+    delta = await _read_git(
+        ['git', 'diff', before_blob, after_blob],
+        cwd, probe=probe, doing=f'branch-delta diff {before_blob}..{after_blob}',
+    )
+    if isinstance(delta, Unmeasurable):
+        return delta
+
+    merged_rev, merged_path = merged
+    merged_entry = await _read_git(
+        ['git', 'ls-tree', '--full-tree', merged_rev, '--', merged_path],
+        cwd, probe=probe, doing=f'listing merged path {merged_blob}',
+    )
+    if isinstance(merged_entry, Unmeasurable):
+        return merged_entry
+    if _ls_tree_object_type(merged_entry.value) != 'blob':
+        logger.warning(
+            '%s: merged path %s resolves to no blob; '
+            'the branch delta did not survive, not suppressing. task_id=%s',
+            probe.gate, merged_blob, task_id or '<unknown>',
+        )
+        return Measured(False)
+
+    if not delta.value.strip():
+        return Measured(True)
 
     # ``--quiet`` implies ``--exit-code`` and prints nothing, so this asks
     # "are these two blobs identical?" without decoding either — the one
     # question about an undecodable payload that can still be answered.
-    rc, _out, _err = await run_in_worktree_triple(
-        ['git', 'diff', '--quiet',
-         f'{after[0]}:{after[1]}', f'{merged[0]}:{merged[1]}'],
-        cwd=git_ops.project_root,
+    landed_verbatim = await _ask_git(
+        ['git', 'diff', '--quiet', after_blob, merged_blob],
+        cwd, probe=probe, doing=f'comparing {after_blob} with {merged_blob}',
     )
-    if rc == 0:
-        return True
+    if isinstance(landed_verbatim, Unmeasurable) or landed_verbatim.value:
+        return landed_verbatim
 
     try:
-        rc, blob, err = await run_in_worktree_triple(
-            ['git', 'show', f'{merged[0]}:{merged[1]}'],
-            cwd=git_ops.project_root,
+        landed = await _read_git(
+            ['git', 'show', merged_blob],
+            cwd, probe=probe, doing=f'reading merged blob {merged_blob}',
         )
     except UnicodeDecodeError:
-        logger.warning(
-            '%s: merged blob %s:%s is not valid UTF-8 and cannot be '
-            'patch-verified; not suppressing. task_id=%s',
-            log_prefix, merged[0], merged[1], task_id or '<unknown>',
-        )
-        return False
-    if rc != 0:
-        logger.warning(
-            '%s: merged blob %s:%s unreadable (rc=%d, stderr=%s); '
-            'not suppressing. task_id=%s',
-            log_prefix, merged[0], merged[1], rc, err.strip(),
-            task_id or '<unknown>',
-        )
-        return False
+        return Unmeasurable(probe, f'merged blob {merged_blob} is not valid UTF-8', None, '')
+    if isinstance(landed, Unmeasurable):
+        return landed
+    return await _patch_reverse_applies(delta.value, after[1], landed.value, probe=probe)
 
+
+async def _patch_reverse_applies(
+    patch: str, patched_path: str, content: str, *, probe: ProbeId,
+) -> GateMeasurement[bool]:
+    """Whether *patch*, whose new side is *patched_path*, can be undone in *content*.
+
+    Both texts come from ``run_in_worktree_triple``, which strips stdout, and
+    ``git apply`` rejects a patch with no final newline as "corrupt patch at
+    line N", so *patch* is re-terminated here.
+    """
     with tempfile.TemporaryDirectory() as tmpdir:
         tmp = Path(tmpdir)
-        # ``run_in_worktree_triple`` returns ``stdout.decode().strip()``, and ``git apply``
-        # rejects a patch with no final newline as "corrupt patch at line
-        # N".  Re-terminate rather than reaching for an unstripped runner.
         (tmp / 'delta.patch').write_text(patch + '\n')
-        # The AFTER path, NOT the merged path: `git apply -R` locates the
-        # file by the patch's ``b/`` (new) side.  A fresh tmpdir is also
-        # required — with differing a/b paths, reverse-apply additionally
-        # demands the ``a/`` path be absent.
-        staged = tmp / after[1]
+        # ``git apply -R`` locates the file by the patch's ``b/`` (new) side,
+        # so *content* is staged there and not at the path it was merged to.
+        # The fresh tmpdir is also required: with differing a/b paths,
+        # reverse-apply additionally demands that the ``a/`` path be absent.
+        staged = tmp / patched_path
         staged.parent.mkdir(parents=True, exist_ok=True)
-        staged.write_text(blob)
-        rc, _, _ = await run_in_worktree_triple(
-            ['git', 'apply', '--check', '-R', '-p1', 'delta.patch'], cwd=tmp,
+        staged.write_text(content)
+        return await _ask_git(
+            ['git', 'apply', '--check', '-R', '-p1', 'delta.patch'],
+            tmp, probe=probe, doing=f'reverse-applying the branch delta of {patched_path}',
         )
-    return rc == 0
 
 
 async def _rename_aware_real_drops(
@@ -1681,8 +1679,9 @@ async def _rename_aware_real_drops(
     merge_commit_sha: str,
     git_ops: GitOps,
     *,
+    settler: GateSettler,
     task_id: str | None = None,
-) -> list[str] | None:
+) -> GateMeasurement[list[str]]:
     """Intersect the drop set with branch-authored work, discounting renames.
 
     A path can disappear from ``task_head`` for two very different
@@ -1696,31 +1695,31 @@ async def _rename_aware_real_drops(
     two outcomes are indistinguishable by pairing alone.  The candidate
     is therefore confirmed by :func:`_branch_delta_survives`, which
     re-applies the branch's own delta against the merged blob; only a
-    confirmed pair is discounted.
+    confirmed pair is discounted.  A pair that cannot be confirmed or refuted
+    decides one path only, so it is settled here through *settler*.
 
     Merge-diff order is preserved, as the caller's warning reports it.
 
-    Returns ``None`` when the rename map is unreadable, so the caller can
-    fail open rather than flagging a phantom drop on a transient error.
+    An unreadable rename map leaves the whole guard unmeasured: without it
+    a relocation cannot be told from a drop.
     """
     pairs = await _rename_pairs(
-        task_head, merge_commit_sha, git_ops,
-        log_prefix='drop-guard', task_id=task_id,
+        task_head, merge_commit_sha, git_ops, probe=ProbeId.drop_guard_rename_pairs,
     )
-    if pairs is None:
-        return None
+    if isinstance(pairs, Unmeasurable):
+        return pairs
 
-    relocated = {old: new for old, new in pairs}
+    relocated = {old: new for old, new in pairs.value}
     authored = [p for p in dropped_in_merge if p in branch_changed]
 
     real_drops: list[str] = []
     suppressed: list[tuple[str, str]] = []
     for p in authored:
         new = relocated.get(p)
-        if new is not None and await _branch_delta_survives(
+        if new is not None and settler.settle(await _branch_delta_survives(
             (base, p), (task_head, p), (merge_commit_sha, new),
-            git_ops, log_prefix='drop-guard', task_id=task_id,
-        ):
+            git_ops, probe=ProbeId.drop_guard_delta_survival, task_id=task_id,
+        )) is True:
             suppressed.append((p, new))
         else:
             real_drops.append(p)
@@ -1731,7 +1730,7 @@ async def _rename_aware_real_drops(
             '%r (old, new). task_id=%s merge_commit_sha=%s',
             suppressed, task_id or '<unknown>', merge_commit_sha,
         )
-    return real_drops
+    return Measured(real_drops)
 
 
 async def _check_plan_targets_in_tree(
@@ -1739,9 +1738,10 @@ async def _check_plan_targets_in_tree(
     git_ops: GitOps,
     main_sha: str,
     *,
+    settler: GateSettler,
     task_id: str | None = None,
-) -> DropGuardResult:
-    """Return a :class:`DropGuardResult` listing files dropped by the merger.
+) -> GateMeasurement[DropGuardResult]:
+    """The files dropped by the merger, as a :class:`DropGuardResult`.
 
     Compares ``task_HEAD`` (the merge commit's second parent: the tip
     ``GitOps.merge_to_main`` merged, never a worktree HEAD, which a recycled
@@ -1779,90 +1779,90 @@ async def _check_plan_targets_in_tree(
     that discarded the branch's edit, confirms it by re-applying the
     branch's own delta against the merged blob before discounting it.
 
-    Fail-open on rc != 0: post-merge verify is the next safety net, and
-    flagging a phantom drop on a transient git error is worse than missing
-    a real one.  Loud-log so regressions surface in ops.
+    A read git cannot make leaves the guard unmeasured, which passes:
+    post-merge verify is the next safety net, and flagging a phantom drop on
+    a transient git error is worse than missing a real one.  Only a single
+    relocation that cannot be confirmed is settled here, through *settler*.
     """
     second_parent = await _resolve_second_parent(
         git_ops, merge_commit_sha, probe=ProbeId.drop_guard_second_parent,
     )
-    task_head = second_parent.value if isinstance(second_parent, Measured) else None
+    if isinstance(second_parent, Unmeasurable):
+        return second_parent
+    task_head = second_parent.value
     if task_head is None:
-        logger.warning(
-            'drop-guard: merge commit %s has no readable second parent (not a '
-            '--no-ff merge of a branch); failing open. task_id=%s',
-            merge_commit_sha, task_id or '<unknown>',
+        return Unmeasurable(
+            ProbeId.drop_guard_second_parent, 'merge commit has one parent', None, '',
         )
-        return DropGuardResult()
+    cwd = git_ops.project_root
 
     # Shared baseline: what the branch and main diverged from.  Subtracting
     # main-side change below is anchored here.
-    rc, base_out, base_err = await run_in_worktree_triple(
+    merge_base = await _read_git(
         ['git', 'merge-base', task_head, main_sha],
-        cwd=git_ops.project_root,
+        cwd, probe=ProbeId.drop_guard_merge_base, doing=f'merge-base {task_head} {main_sha}',
     )
-    if rc != 0:
-        logger.warning(
-            'drop-guard: merge-base %s %s failed (rc=%d, stderr=%s); '
-            'failing open. task_id=%s',
-            task_head, main_sha, rc, base_err.strip(),
-            task_id or '<unknown>',
-        )
-        return DropGuardResult()
-    base = base_out.strip()
+    if isinstance(merge_base, Unmeasurable):
+        return merge_base
+    base = merge_base.value.strip()
 
     # Files the branch itself ADDED or MODIFIED since the merge-base.  A
     # legitimately-dropped path the branch never touched (e.g. sibling-moved
     # on main) is absent here, so the intersection below excludes it.
-    rc, changed_out, changed_err = await run_in_worktree_triple(
-        [
-            'git', 'diff', '--name-only', '--no-renames',
-            '--diff-filter=AM', base, task_head,
-        ],
-        cwd=git_ops.project_root,
+    changed = await _read_git(
+        ['git', 'diff', '--name-only', '--no-renames', '--diff-filter=AM', base, task_head],
+        cwd, probe=ProbeId.drop_guard_branch_diff,
+        doing=f'branch-changed diff {base}..{task_head}',
     )
-    if rc != 0:
-        logger.warning(
-            'drop-guard: branch-changed diff %s..%s failed (rc=%d, stderr=%s); '
-            'failing open. task_id=%s',
-            base, task_head, rc, changed_err.strip(),
-            task_id or '<unknown>',
-        )
-        return DropGuardResult()
-    branch_changed = {ln.strip() for ln in changed_out.splitlines() if ln.strip()}
+    if isinstance(changed, Unmeasurable):
+        return changed
 
-    rc, out, err = await run_in_worktree_triple(
+    deleted = await _read_git(
         [
             'git', 'diff', '--name-only', '--no-renames',
             '--diff-filter=D', task_head, merge_commit_sha,
         ],
-        cwd=git_ops.project_root,
+        cwd, probe=ProbeId.drop_guard_deletion_diff,
+        doing=f'dropped-in-merge diff {task_head}..{merge_commit_sha}',
     )
-    if rc != 0:
-        logger.warning(
-            'drop-guard: git diff %s..%s failed (rc=%d, stderr=%s); '
-            'failing open. task_id=%s',
-            task_head, merge_commit_sha, rc, err.strip(),
-            task_id or '<unknown>',
-        )
-        return DropGuardResult()
+    if isinstance(deleted, Unmeasurable):
+        return deleted
 
-    dropped_in_merge = [ln.strip() for ln in out.splitlines() if ln.strip()]
     # Subtract main-side change: only a path the branch actually produced
     # AND the merge discarded — not merely relocated — is a real drop.
     real_drops = await _rename_aware_real_drops(
-        dropped_in_merge, branch_changed, base, task_head, merge_commit_sha,
-        git_ops, task_id=task_id,
+        _listed_paths(deleted.value), set(_listed_paths(changed.value)),
+        base, task_head, merge_commit_sha, git_ops, settler=settler, task_id=task_id,
     )
-    if real_drops is None:
-        return DropGuardResult()
-    if real_drops:
+    if isinstance(real_drops, Unmeasurable):
+        return real_drops
+    if real_drops.value:
         logger.warning(
             'drop-guard: dropped_plan_targets '
             'task_id=%s merge_commit_sha=%s task_head=%s dropped=%r',
-            task_id or '<unknown>', merge_commit_sha, task_head, real_drops,
+            task_id or '<unknown>', merge_commit_sha, task_head, real_drops.value,
         )
-    return DropGuardResult(dropped=real_drops)
+    return Measured(DropGuardResult(dropped=real_drops.value))
+
+
+def _listed_paths(name_only_output: str) -> list[str]:
+    """The paths of a ``git diff --name-only``, in git's order."""
+    return [line.strip() for line in name_only_output.splitlines() if line.strip()]
+
+
+async def files_dropped_by_merge(
+    merge_commit_sha: str,
+    git_ops: GitOps,
+    main_sha: str,
+    *,
+    settler: GateSettler,
+    task_id: str | None = None,
+) -> list[str]:
+    """The drop guard's finding on one merge; no files when it could not measure."""
+    result = settler.settle(await _check_plan_targets_in_tree(
+        merge_commit_sha, git_ops, main_sha, settler=settler, task_id=task_id,
+    ))
+    return [] if isinstance(result, OnUnmeasured) else result.dropped
 
 
 def is_cross_repo_task(
@@ -3403,14 +3403,30 @@ async def _rename_aware_compare_set(
     Returns ``None`` when the rename map is unreadable, so the caller can
     fail open rather than silently running the buggy string-only rule.
     """
+    def log_unmeasured(failed: Unmeasurable, direction: str) -> None:
+        logger.warning(
+            'post-merge-equiv: %s (rc=%s, stderr=%s); %s. task_id=%s',
+            failed.reason, failed.rc, failed.stderr, direction, task_id or '<unknown>',
+        )
+
+    async def survives(old: str, p: str) -> bool:
+        survival = await _branch_delta_survives(
+            (base_sha, old), (branch_head, p), (advanced_sha, p),
+            git_ops, probe=ProbeId.equivalence_delta_survival, task_id=task_id,
+        )
+        if isinstance(survival, Unmeasurable):
+            log_unmeasured(survival, 'not suppressing')
+            return False
+        return survival.value
+
     pairs = await _rename_pairs(
-        base_sha, branch_head, git_ops,
-        log_prefix='post-merge-equiv', task_id=task_id,
+        base_sha, branch_head, git_ops, probe=ProbeId.equivalence_rename_pairs,
     )
-    if pairs is None:
+    if isinstance(pairs, Unmeasurable):
+        log_unmeasured(pairs, 'failing open')
         return None
 
-    sources = {new: old for old, new in pairs}
+    sources = {new: old for old, new in pairs.value}
     compare_set: list[str] = []
     suppressed: list[tuple[str, str]] = []
     for p in branch_touched:
@@ -3421,10 +3437,7 @@ async def _rename_aware_compare_set(
         # branch_head:new), unlike the drop-guard's case where the branch
         # edited in place and the MERGE relocated.  The blob-to-blob diff
         # form absorbs both without special-casing.
-        if old is not None and old in main_touched and await _branch_delta_survives(
-            (base_sha, old), (branch_head, p), (advanced_sha, p),
-            git_ops, log_prefix='post-merge-equiv', task_id=task_id,
-        ):
+        if old is not None and old in main_touched and await survives(old, p):
             suppressed.append((p, old))
         else:
             compare_set.append(p)

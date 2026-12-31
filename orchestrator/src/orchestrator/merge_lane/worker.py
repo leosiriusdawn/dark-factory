@@ -147,7 +147,6 @@ from orchestrator.merge_lane.gate_measurement import (
 )
 from orchestrator.merge_lane.gates import (
     DROPPED_PLAN_TARGETS_REASON_PREFIX,
-    _check_plan_targets_in_tree,
     _check_post_merge_equivalence,
     _check_post_merge_pyright,
     _elapsed_ms,
@@ -156,6 +155,7 @@ from orchestrator.merge_lane.gates import (
     _map_advance_failure,
     _reverify_rebased_tree,
     _run_unscoped_typechecks,
+    files_dropped_by_merge,
     landed_branch_tip,
 )
 from orchestrator.merge_lane.git_read import base_landed_or_none, second_parents
@@ -1809,23 +1809,25 @@ async def classify_and_merge(
         # 6. Drop-guard: every file the task planned must survive the merge.
         assert merge_result.merge_commit is not None
         merge_commit = merge_result.merge_commit.strip()
-        drop_result = await _check_plan_targets_in_tree(
-            merge_commit, git_ops, base_sha, task_id=req.task_id,
+        settler = GateSettler(worker.gate_reporter, task_id=req.task_id)
+        dropped = await files_dropped_by_merge(
+            merge_commit, git_ops, base_sha, settler=settler, task_id=req.task_id,
         )
-        if drop_result.dropped:
+        if dropped:
             if merge_result.merge_worktree:
                 await git_ops.cleanup_merge_worktree(merge_result.merge_worktree)
             logger.warning(
                 'Task %s: merge dropped plan targets: %s',
-                req.task_id, drop_result.dropped,
+                req.task_id, dropped,
             )
             _emit_merge_attempt(
                 event_store, req.task_id, OutcomeKind.dropped_plan_targets,
                 duration_ms=_elapsed_ms(started_monotonic),
+                gates_unmeasured=settler.unmeasured,
             )
             reason = (
                 f'{DROPPED_PLAN_TARGETS_REASON_PREFIX}: '
-                f'{", ".join(drop_result.dropped)}. '
+                f'{", ".join(dropped)}. '
                 f'Conflict resolution likely dropped planned work. '
                 f'Review the merge commit and restore missing files.'
             )
@@ -3282,7 +3284,7 @@ async def _do_train_merge(
        kept for uniformity and because the cost is low relative to the safety
        guarantee.
 
-    3. No drop-guard (_check_plan_targets_in_tree): the drop guard targets
+    3. No drop-guard (files_dropped_by_merge): the drop guard targets
        conflict-RESOLUTION drops (a human resolved and accidentally removed work).
        Trains abort cleanly on rebase conflict (TRAIN_REBASE_CONFLICT), so there
        is no conflict-resolution step from which targets can be dropped.  The
