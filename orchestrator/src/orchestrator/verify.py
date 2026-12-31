@@ -12478,6 +12478,7 @@ async def main_probe_verdict(
     role: CallerVerifyRole,
     flake_sink: FlakeObservationSink | None = None,
     record_sink: MainProbeSink | None = None,
+    audit_skip: bool = False,
 ) -> MainProbeVerdict:
     """Detect whether *failing_result* is inherited from the current main HEAD.
 
@@ -12619,7 +12620,7 @@ async def main_probe_verdict(
     started = time.monotonic()
     outcome = await _main_probe_decision(
         failing_result, worktree, config, module_configs, task_files, git_ops,
-        role=role, flake_sink=flake_sink,
+        role=role, flake_sink=flake_sink, audit_skip=audit_skip,
     )
     if record_sink is not None:
         await _hand_main_probe_record(record_sink, failing_result, outcome, time.monotonic() - started)
@@ -12656,6 +12657,7 @@ async def verify_failure_is_preexisting_on_main(
     role: CallerVerifyRole,
     flake_sink: FlakeObservationSink | None = None,
     record_sink: MainProbeSink | None = None,
+    audit_skip: bool = False,
 ) -> tuple[bool, str]:
     """``(True, main_sha)`` when *failing_result* is inherited from main HEAD, else ``(False, '')``.
 
@@ -12664,7 +12666,7 @@ async def verify_failure_is_preexisting_on_main(
     """
     return (await main_probe_verdict(
         worktree, config, module_configs, task_files, failing_result, git_ops,
-        role=role, flake_sink=flake_sink, record_sink=record_sink,
+        role=role, flake_sink=flake_sink, record_sink=record_sink, audit_skip=audit_skip,
     )).as_pair()
 
 
@@ -12688,6 +12690,7 @@ class _GuardOutcome:
     decision: ProbeDecision
     tip_seeded: TipSeeded | None = None
     ids_wholly_in_baseline: BaselineShadow | None = None
+    audited: bool = False
 
 
 async def record_skipped_main_probe(record_sink: MainProbeSink, failing_result: VerifyResult, skip: ProbePath) -> None:
@@ -12713,6 +12716,7 @@ async def _hand_main_probe_record(
             probed_failure(failing_result), outcome.decision,
             main_sha=outcome.main_sha or None, duration_secs=duration_secs,
             tip_seeded=outcome.tip_seeded, ids_wholly_in_baseline=outcome.ids_wholly_in_baseline,
+            audited=outcome.audited,
         ),
         outcome.decision.path,
     )
@@ -12819,13 +12823,19 @@ async def _main_probe_decision(
     *,
     role: CallerVerifyRole,
     flake_sink: FlakeObservationSink | None,
+    audit_skip: bool,
 ) -> _GuardOutcome:
-    """The guard's decision, with main's SHA once it resolved and the shadow facts measured right then."""
+    """The guard's decision, with main's SHA once it resolved and the shadow facts measured right then.
+
+    With *audit_skip*, a failure the gate pass at main's tip answered for is probed all the same: the
+    probe's decision is returned, marked audited. An inherited decision withdraws that gate pass.
+    """
     from orchestrator.git_ops import EphemeralWorktreeError
 
     main_sha: str | None = None
     tip_seeded: TipSeeded | None = None
     ids_wholly: BaselineShadow | None = None
+    audited = False
     try:
         if failing_result.category == verify_fallback_floor.NO_TESTS_RAN_CATEGORY:
             return _GuardOutcome(None, _failsafe(ProbePath.SKIPPED_NO_TESTS_RAN))
@@ -12841,21 +12851,24 @@ async def _main_probe_decision(
         tip_seeded, ids_wholly = _entry_shadows(failing_result, config, module_configs, main_sha)
         if role == 'task':
             attributed = _baseline_attributed_decision(failing_result, worktree, config, module_configs, main_sha)
-            if attributed is not None:
+            if attributed is not None and not audit_skip:
                 return _GuardOutcome(main_sha, attributed, tip_seeded, ids_wholly)
+            audited = attributed is not None
         decision = await _routed_main_probe_decision(
             failing_result, config, module_configs, task_files, git_ops, main_sha, flake_sink, role=role,
         )
-        return _GuardOutcome(main_sha, decision, tip_seeded, ids_wholly)
+        if decision.inherited:
+            _set_gate_pass(main_sha, None)
+        return _GuardOutcome(main_sha, decision, tip_seeded, ids_wholly, audited)
     except EphemeralWorktreeError as e:
         logger.warning(
             'verify_failure_is_preexisting_on_main: %s — contagion guard '
             'disabled for this attempt', e,
         )
-        return _GuardOutcome(main_sha, _failsafe(ProbePath.WORKTREE_ERROR), tip_seeded, ids_wholly)
+        return _GuardOutcome(main_sha, _failsafe(ProbePath.WORKTREE_ERROR), tip_seeded, ids_wholly, audited)
     except Exception:
         logger.debug('verify_failure_is_preexisting_on_main: unexpected error', exc_info=True)
-        return _GuardOutcome(main_sha, _failsafe(ProbePath.ERROR), tip_seeded, ids_wholly)
+        return _GuardOutcome(main_sha, _failsafe(ProbePath.ERROR), tip_seeded, ids_wholly, audited)
 
 
 async def _routed_main_probe_decision(
