@@ -16,7 +16,9 @@ waits for it.
 
 A class files at most TASKS_A_DAY tasks a day, over both stores, counted in its registry row. What is
 over that is listed in one summary task a day, class and store, which carries the finding keys of the
-sites it lists: so it is their open task, for the lookup as for their pins.
+sites it lists: so it is their open task, for the lookup as for their pins. The curator may fold it into
+another open task, which then is the summary: so a pass only ever adds its own sites to the end of the
+details, whose other text may be another author's.
 
 The task store keeps no closing time. A closed task's updatedAt stands for it: any later write moves it,
 so it is never before the closing and a pin can only lift late. That a pin needs a new filing is kept by
@@ -71,7 +73,7 @@ logger = logging.getLogger(__name__)
 DARK_FACTORY: Final = 'dark_factory'
 #: How many tasks a class files a day, its summaries apart (A8.6 Storms).
 TASKS_A_DAY: Final = 10
-#: How many sites a summary's details list before they count the rest.
+#: How many sites a summary's details list, over every pass that adds to them, before the rest are only counted.
 SITES_LISTED: Final = 100
 #: For how long a key the curator dropped is not submitted again.
 _DROPPED_FOR_HOURS: Final = 24.0
@@ -358,7 +360,7 @@ class DivergenceFiling:
     async def _summarise(
         self, run: FilingRun, storm: TestUnitDaySite, sites: Mapping[_Site, Sequence[Pin]],
     ) -> None:
-        """Have the summary task of *storm* on *run*'s side list *sites* beside those it lists already,
+        """Have the summary task of *storm* on *run*'s side list *sites* after those it lists already,
         filing it when no open one is there, and give it to their pins."""
         filed = await self._file_rows([self._summary_row(run, storm, sites)], 1, run)
         if filed is None:
@@ -368,15 +370,13 @@ class DivergenceFiling:
             _log_unfiled(run, outcome)
             return
         summary = _task(run, outcome.task_id)
-        listed: dict[_Site, list[Pin]] = {site: list(pins) for site, pins in sites.items()}
-        for pin in await self.store.pins():
-            if pin.task == summary:
-                listed.setdefault(_Site.of_pin(pin), []).append(pin)
+        listed = {_Site.of_pin(pin) for pin in await self.store.pins() if pin.task == summary}
+        listing = self._listing(storm, sites, max(0, SITES_LISTED - len(listed)))
         async with open_task_server(
             self.task_server_url, run.task_root, f'test-unit storm summary, run {run.run_id}',
         ) as server:
             failure = await carry_keys(
-                server, outcome.task_id, [self._key(site) for site in sites], details=self._listing(listed))
+                server, outcome.task_id, [self._key(site) for site in sites], appended=listing)
         if failure is not None:
             logger.warning('verify_cache.units.not_listed summary=%s#%d sites=%d: %s',
                            summary.project, summary.task_id, len(sites), failure)
@@ -397,14 +397,20 @@ class DivergenceFiling:
             seconds=0.0, statement=f'{says}\n\n{self._what_a_pin_is()}',
         )
 
-    def _listing(self, listed: Mapping[_Site, Sequence[Pin]]) -> str:
+    def _listing(self, storm: TestUnitDaySite, sites: Mapping[_Site, Sequence[Pin]], room: int) -> str:
+        """The first *room* of *sites* a line each and the number of the rest, under a line that says what
+        they are, since they may follow another author's text."""
+        heading = (
+            f'Divergences of the `{storm.unit_class}` test units of `{storm.project}` on {storm.day.isoformat()}, '
+            f'over the {TASKS_A_DAY} tasks a class files in a day, each with the file that keeps what was observed:'
+        )
         lines = [
             f'- {_TABLE[site.kind].table.title}, `{site.program}`, {len(pins)} pinned: '
             f'{self.evidence.path(self._key(site))}'
-            for site, pins in sorted(listed.items(), key=lambda item: (item[0].kind, item[0].program))
+            for site, pins in sorted(sites.items(), key=lambda item: (item[0].kind, item[0].program))
         ]
-        more = [f'- and {len(lines) - SITES_LISTED} more'] if len(lines) > SITES_LISTED else []
-        return '\n'.join([*lines[:SITES_LISTED], *more])
+        more = [f'- and {len(lines) - room} more'] if len(lines) > room else []
+        return '\n'.join([heading, *lines[:room], *more])
 
     def _drop_unpinned_evidence(self, pins: Sequence[Pin]) -> None:
         """Remove the evidence of every site no pin is of: its pins lifted, or became another kind's."""

@@ -1210,16 +1210,16 @@ async def _combine(server: TaskServer, key: str, ticket: str, entry: TicketEntry
 
 
 async def carry_keys(
-    server: TaskServer, task_id: str, keys: Sequence[str], *, details: str | None = None,
+    server: TaskServer, task_id: str, keys: Sequence[str], *, appended: str | None = None,
 ) -> str | None:
-    """Add *keys* to the finding keys of task *task_id* and, when given, write its *details*; why not,
-    when it could not. Never raises."""
+    """Add *keys* to the finding keys of task *task_id* and, in the same write, *appended* to the end of
+    its details, whose text it keeps; why not, when it could not. Never raises."""
     read = await server.call('get_task', {'id': task_id})
     if read.reply is None:
         return f'unreadable: {read.failure}'
     metadata = read.reply.get('metadata')
     carried = _with_keys(metadata.get(KEY_FIELD) if isinstance(metadata, dict) else None, keys)
-    text = {} if details is None else {'details': details}
+    text = {} if appended is None else {'details': appended, 'text_mode': 'append'}
     written = await server.call(
         'update_task', {'id': task_id, 'metadata': {KEY_FIELD: carried}, 'metadata_mode': 'merge', **text},
     )
