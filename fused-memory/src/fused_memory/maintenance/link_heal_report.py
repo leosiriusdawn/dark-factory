@@ -24,6 +24,7 @@ from fused_memory.maintenance.link_heal_ledger import (
     ActionState,
     CandidateRecord,
     SweptWindow,
+    UnreadLink,
 )
 from fused_memory.maintenance.link_heal_store import parse_record_time
 
@@ -103,6 +104,9 @@ class SweepRunView:
     whose link this run set out to re-read whatever its windows admitted (task
     9602), taken before the run: they include links whose read then failed, that
     no longer read as a link, or that the adjudication cap left unexamined.
+
+    *unread* are the links this run could not read, each with how many sweeps
+    running have failed to read it.
     """
 
     plan: LedgerRun
@@ -115,6 +119,7 @@ class SweepRunView:
     carried: tuple[CandidateRecord, ...] = ()
     apply_actions: tuple[ActionRow, ...] = ()
     revisited: tuple[ActionRow, ...] = ()
+    unread: tuple[UnreadLink, ...] = ()
 
     def __post_init__(self) -> None:
         object.__setattr__(self, 'records', tuple(self.records))
@@ -122,6 +127,7 @@ class SweepRunView:
         object.__setattr__(self, 'carried', tuple(self.carried))
         object.__setattr__(self, 'apply_actions', tuple(self.apply_actions))
         object.__setattr__(self, 'revisited', tuple(self.revisited))
+        object.__setattr__(self, 'unread', tuple(self.unread))
         if (self.apply is None) == (self.withheld is None):
             raise ValueError('a sweep run has an apply run exactly when no write was withheld')
         if self.apply is None:
@@ -214,6 +220,7 @@ def run_headline(view: SweepRunView) -> dict[str, Any]:
         },
         'withheld_heals': view.withheld_heals(),
         'revisited': _revisited(view),
+        'unread': _unread(view),
     }
 
 
@@ -263,6 +270,19 @@ def _revisited(view: SweepRunView) -> dict[str, Any]:
     return {
         'count': len(view.revisited),
         'rows': _count_rows(_REVISIT_KEYS, cells),
+    }
+
+
+def _unread(view: SweepRunView) -> dict[str, Any]:
+    """How many of the links the run could not read later sweeps re-read, and which are
+    given up on."""
+    given_up = [link for link in view.unread if link.given_up]
+    return {
+        'carried': len(view.unread) - len(given_up),
+        'given_up': [
+            {'project': link.project_id, 'child_id': link.child_id, 'failures': link.failures}
+            for link in given_up
+        ],
     }
 
 
@@ -335,6 +355,7 @@ def _markdown(view: SweepRunView, document: Mapping[str, Any]) -> str:
         f'- records: ledger `{view.ledger_path}`, plan run `{view.plan.run_id}`'
         + ('' if view.apply is None else f', apply run `{view.apply.run_id}`'),
         *_revisited_lines(document['revisited']),
+        *_unread_lines(document['unread']),
         *([] if not view.carried else [
             f'- carried: {len(view.carried)} heal(s) staged by earlier plan runs that this '
             'run applied, withheld or superseded; the tables count them too',
@@ -367,6 +388,21 @@ def _revisited_lines(revisited: Mapping[str, Any]) -> list[str]:
     return [
         f'- revisited: {revisited["count"]} earlier heal(s) whose link this run set out '
         f'to re-read: {named}',
+    ]
+
+
+def _unread_lines(unread: Mapping[str, Any]) -> list[str]:
+    return [
+        *([] if not unread['carried'] else [
+            f'- unread: {unread["carried"]} link(s) this run could not read; '
+            'the next sweeps re-read them',
+        ]),
+        *(
+            f'- given up: `{link["child_id"]}` in {link["project"]}, unread in '
+            f'{link["failures"]} sweeps running; only a `sweep --since` from before its '
+            'creation re-reads it'
+            for link in unread['given_up']
+        ),
     ]
 
 
