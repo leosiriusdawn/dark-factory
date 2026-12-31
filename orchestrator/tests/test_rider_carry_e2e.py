@@ -1,0 +1,425 @@
+"""A carried rider from its accept to its end, across the wire: the dispatch side of the riders gate.
+
+plans/followup-riders-prd.md §4.6 rows 7b, 8, 9, 10, 10r and 10c. A real ``TaskWorkflow`` with a real
+plan.json, git worktree and ``Scheduler`` drives a real fused-memory server over HTTP
+(``_live_fused_memory.py``). Only the agents are scripted: each session answers through the real
+plan-tools functions, and VERIFY and the reviewers pass at once. The rows a store alone can show are in
+fused-memory/tests/integration/test_followup_riders.py.
+
+:meth:`HostRun.agreed` is the invariant every row but the landing ends on: the store, the plan, the
+host's text and the workflow's own copy of the host name the same carried riders.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import json
+import logging
+from collections.abc import AsyncIterator, Callable, Iterator
+from dataclasses import dataclass, field
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+from unittest.mock import AsyncMock, MagicMock
+
+import pytest
+import pytest_asyncio
+
+pytest.importorskip('fused_memory')
+
+from _git import run
+from _git_fixtures import RepoSeed, seed_repo
+from _live_fused_memory import LiveFusedMemory
+from _rider_plan_scene import CLEAN_REVIEW, PACKAGE_DEPTH, A, B, C
+from _workflow_helpers import _make_git_ops
+from escalation.queue import EscalationQueue
+from shared.cli_result import AgentResult
+from shared.followup_items import FOLLOWUP_ITEMS_METADATA_KEY
+from shared.mcp_envelope import parse_tool_result
+from shared.rider_ledger import RIDER_OF_METADATA_KEY, RiderMode
+from shared.session_trigger import SessionTrigger, SpawnSite
+
+from orchestrator.agents.briefing import BriefingAssembler
+from orchestrator.agents.roles import IMPLEMENTER, AgentRole
+from orchestrator.artifacts import ReviewAggregation, TaskArtifacts
+from orchestrator.config import (
+    FusedMemoryConfig,
+    GitConfig,
+    OrchestratorConfig,
+    PsiAdmissionConfig,
+    RidersConfig,
+)
+from orchestrator.event_store import EventStore, EventType
+from orchestrator.mcp import plan_tools
+from orchestrator.module_charter import derive_modules
+from orchestrator.plan_riders import RIDERS_KEY, rider_verdicts
+from orchestrator.scheduler import Scheduler, TaskAssignment
+from orchestrator.workflow import TaskWorkflow, WorkflowOutcome, WorkflowState
+
+#: ``real_mcp_session``: every call goes to the fixture's own server, on a loopback port it picked.
+pytestmark = [
+    pytest.mark.medium, pytest.mark.asyncio, pytest.mark.real_mcp_session,
+    pytest.mark.usefixtures('code_default_config'),
+]
+
+PROJECT_ID = 'rider_fixture'
+HOST_DETAILS = 'Host details'
+#: The one file each held rider is about: the first brings the host a file, the second does not.
+RIDER_FILES = (C, A)
+_HELD_AT = '2026-12-20T10:00:00+00:00'
+_TOOL_TIMEOUT_S = 30.0
+_CLOSE_TIMEOUT_S = 5.0
+_SUBMIT_TIMEOUT_S = 60.0
+BLOCKING_REVIEW = ReviewAggregation(
+    has_blocking_issues=True, suggestions=[], reviews={},
+    blocking_issues=[{
+        'reviewer': 'reviewer_comprehensive', 'severity': 'blocking', 'location': f'{A}:1',
+        'category': 'missing_edge_case', 'description': 'needs a fix',
+    }],
+)
+
+
+def _ok(answer: dict[str, Any]) -> None:
+    assert answer.get('status') == 'ok', answer
+
+
+@dataclass
+class HostRun:
+    """One dispatched host over the live server, and the two held riders in its reach.
+
+    ``sessions`` scripts each architect session by its spawn site, and ``implement`` every implementer one.
+    """
+
+    root: Path
+    worktree: Path
+    server: LiveFusedMemory
+    scheduler: Scheduler
+    events: EventStore
+    wf: TaskWorkflow
+    artifacts: TaskArtifacts
+    host: int
+    riders: tuple[int, int]
+    sessions: dict[SpawnSite, Callable[[], None]] = field(default_factory=dict)
+    implement: Callable[[], None] = lambda: None
+
+    async def call(self, tool: str, **arguments: Any) -> dict[str, Any]:
+        reply = await self.scheduler.dispatch_tool(
+            tool, {'project_root': str(self.root), **arguments}, timeout=_TOOL_TIMEOUT_S,
+        )
+        payload, error = parse_tool_result(reply, None, dict)
+        assert payload is not None and 'error' not in payload, (tool, payload, error)
+        return payload
+
+    async def row(self, task_id: int) -> dict[str, Any]:
+        return await self.call('get_task', id=str(task_id))
+
+    def plan(self) -> dict[str, Any]:
+        return self.artifacts.read_plan()
+
+    def step_ids(self) -> list[str]:
+        return [step['id'] for step in self.plan()['steps']]
+
+    async def invoke(self, role: AgentRole, *_args: Any, trigger: SessionTrigger, **_kwargs: Any) -> AgentResult:
+        session = self.implement if role is IMPLEMENTER else self.sessions[trigger.site]
+        session()
+        return AgentResult(success=True, output='done', cost_usd=0.1, duration_ms=100, turns=2)
+
+    def plan_steps(self, *step_ids: str, riders: dict[int, str] | None = None) -> None:
+        """An architect's whole plan over A and B: *step_ids* for the host, then one step per entry of *riders*."""
+        _ok(plan_tools._create_plan(self.artifacts, str(self.host), 'Host', 'analysis', [A, B]))
+        for step_id in step_ids:
+            _ok(plan_tools._add_plan_step(self.artifacts, step_id, 'impl', 'host work'))
+        for rider, step_id in (riders or {}).items():
+            _ok(plan_tools._add_plan_step(self.artifacts, step_id, 'impl', 'rider work', rider_id=str(rider)))
+        _ok(plan_tools._confirm_plan(self.artifacts))
+
+    def accept(self, *riders: int) -> None:
+        for rider in riders:
+            step_id = f'rider-{rider}'
+            _ok(plan_tools._add_plan_step(self.artifacts, step_id, 'impl', 'rider work', rider_id=str(rider)))
+            _ok(plan_tools._accept_rider(self.artifacts, str(rider), step_id))
+        _ok(plan_tools._confirm_plan(self.artifacts))
+
+    async def dispatch(self, *accepted: int) -> None:
+        """PLAN: the host plans one step of its own, then accepts *accepted* of the riders it is offered."""
+        self.sessions[SpawnSite.ARCHITECT_PLAN] = lambda: self.plan_steps('host-1')
+        self.sessions[SpawnSite.ARCHITECT_RIDER_PASS] = lambda: self.accept(*accepted)
+        assert await self.wf._plan() is WorkflowOutcome.PLANNED
+        assert await self.agreed() == set(accepted)
+
+    async def review(self, *reviews: ReviewAggregation) -> None:
+        """EXECUTE to the last of *reviews*, which must pass."""
+        self.wf._review = AsyncMock(side_effect=reviews or (CLEAN_REVIEW,))
+        assert await self.wf._execute_verify_review_loop() is WorkflowOutcome.DONE
+
+    async def commit(self, *files: str) -> str:
+        """Commit a change to each of *files* on the host's branch; its sha."""
+        for path in files:
+            with (self.worktree / path).open('a') as handle:
+                handle.write('# changed\n')
+        await _git(self.worktree, 'add', *files)
+        await _git(self.worktree, 'commit', '-q', '-m', f'work on {len(files)} file(s)')
+        return await _git(self.worktree, 'rev-parse', 'HEAD')
+
+    def finish(self, sha: str, *, leave: tuple[int, ...] = ()) -> None:
+        """An implementer session that marks every pending step done at *sha*, except those of the riders in *leave*."""
+        for step in self.artifacts.get_pending_steps():
+            if step.get('rider_id') not in leave:
+                _ok(plan_tools._mark_step_done(self.artifacts, step['id'], sha))
+
+    async def submit(self) -> None:
+        """MERGE: hand the branch to the merge queue, which it reaches only past the plan-files gate."""
+        self.wf.state = WorkflowState.MERGE
+        self.wf._base_commit = self.artifacts.read_base_commit()
+        self.wf.merge_queue = asyncio.Queue()
+        submission = asyncio.create_task(self.wf._submit_to_merge_queue(str(self.host)))
+        queued = asyncio.create_task(self.wf.merge_queue.get())
+        try:
+            await asyncio.wait({submission, queued}, timeout=_SUBMIT_TIMEOUT_S, return_when=asyncio.FIRST_COMPLETED)
+            assert queued.done(), f'the gate held the branch: {submission.result() if submission.done() else "timeout"}'
+        finally:
+            for task in (submission, queued):
+                task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await task
+
+    async def land(self) -> str:
+        """Merge the branch to main and mark the host done as the merge phase does; the merge's sha."""
+        await _git(self.root, 'merge', '-q', '--no-ff', '-m', 'Merge the host', f'task/{self.host}')
+        sha = await _git(self.root, 'rev-parse', 'HEAD')
+        await self.scheduler.mark_done(str(self.host), kind='merged', sha=sha)
+        return sha
+
+    async def agreed(self) -> set[int]:
+        """The riders the host carries, which its rows, its plan, its text and the workflow's copy must all name alike."""
+        rows = [await self.row(rider) for rider in self.riders]
+        carried = {int(row['id']) for row in rows if row['metadata'].get(RIDER_OF_METADATA_KEY) == self.host}
+        assert {int(row['id']) for row in rows if str(self.host) in map(str, row['dependencies'])} == carried
+        assert {verdict.rider_id for verdict in rider_verdicts(self.plan()) if verdict.accepted} == carried
+        host = await self.row(self.host)
+        assert {rider for rider in self.riders if f'rider {rider}:' in host['details']} == carried
+        items = host['metadata'].get(FOLLOWUP_ITEMS_METADATA_KEY)
+        assert {item['key'] for item in items or []} == {
+            f'k{path}' for rider, path in zip(self.riders, RIDER_FILES, strict=True) if rider in carried
+        }
+        task = self.wf.task
+        assert (task['details'], task['metadata'].get(FOLLOWUP_ITEMS_METADATA_KEY)) == (host['details'], items)
+        return carried
+
+    def released(self) -> list[tuple[int, str]]:
+        return [
+            (row['data']['rider'], row['data']['reason'])
+            for row in self.events.fetch_events_by_type(EventType.rider_released)
+        ]
+
+
+async def _git(cwd: Path, *args: str) -> str:
+    rc, out, err = await run(['git', *args], cwd=cwd)
+    assert rc == 0, err
+    return out.strip()
+
+
+async def _seed(server: LiveFusedMemory, root: Path, title: str, *, metadata: dict[str, Any], **fields: str) -> int:
+    added = await server.run(server.backend.add_task(
+        project_root=str(root), title=title, metadata=json.dumps(metadata), **fields,
+    ))
+    return int(added['id'])
+
+
+async def _seed_rider(server: LiveFusedMemory, root: Path, holder: int, path: str) -> int:
+    """A held follow-up of one item, about *path* alone."""
+    return await _seed(
+        server, root, f'Tidy {path}', description='one observation', priority='low', dependencies=str(holder),
+        metadata={
+            'files': [path], 'followup_hold': {'holder': holder, 'held_at': _HELD_AT},
+            FOLLOWUP_ITEMS_METADATA_KEY: [
+                {'key': f'k{path}', 'summary': f'Tidy {path}', 'files': [path], 'origin_task': '101'},
+            ],
+        },
+    )
+
+
+def _config(root: Path, url: str) -> OrchestratorConfig:
+    return OrchestratorConfig(
+        project_root=root,
+        fused_memory=FusedMemoryConfig(url=url, project_id=PROJECT_ID),
+        git=GitConfig(main_branch='main', branch_prefix='task/'),
+        lock_depth=PACKAGE_DEPTH,
+        psi_admission=PsiAdmissionConfig(enabled=False),
+        riders=RidersConfig(enabled=True, mode=RiderMode.OFFER),
+        max_execute_iterations=3,
+        judge_after_each_iteration=False,
+        inter_iteration_rebase=False,
+        plan_growth_revalidation_commits=0,
+        review_blocker_severity_check=False,
+    )
+
+
+@pytest_asyncio.fixture
+async def host(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[HostRun]:
+    """A pending host over files A and B, dispatched on its own branch, with a rider about C and one about A."""
+    root = seed_repo(
+        tmp_path / PROJECT_ID, RepoSeed(files=tuple((path, '# on main\n') for path in (A, B, C)), message='Initial'),
+    ).resolve()
+    state_dir = tmp_path / 'fused-memory-state'
+    state_dir.mkdir()
+    server = LiveFusedMemory(root, state_dir)
+    config = _config(root, server.url)
+    scheduler = Scheduler(config, event_store=EventStore(tmp_path / 'scheduler-events.db', run_id='riders'))
+    scheduler.finish_startup()
+
+    async def answers() -> None:
+        reply = await scheduler.dispatch_tool('get_tasks', {'project_root': str(root)}, timeout=_TOOL_TIMEOUT_S)
+        payload, error = parse_tool_result(reply, None, dict)
+        assert payload is not None, error
+
+    try:
+        await server.start(answers)
+        holder = await _seed(
+            server, root, 'Follow-up holder', priority='low',
+            metadata={'followup_holder': {'project_id': PROJECT_ID, 'minted_at': _HELD_AT}},
+        )
+        first, second = [await _seed_rider(server, root, holder, path) for path in RIDER_FILES]
+        host_id = await _seed(
+            server, root, 'Host', description='d', details=HOST_DETAILS, priority='high', status='in-progress',
+            metadata={'files': [A, B]},
+        )
+        worktree = root / '.worktrees' / str(host_id)
+        await _git(root, 'worktree', 'add', '-q', '-b', f'task/{host_id}', str(worktree), 'main')
+        artifacts = TaskArtifacts(worktree)
+        artifacts.init(str(host_id), 'Host', 'd', base_commit=await _git(root, 'rev-parse', 'main'))
+        task = await scheduler.get_task(str(host_id))
+        assert task is not None
+        events = EventStore(tmp_path / 'events.db', 'riders')
+        wf = TaskWorkflow(
+            assignment=TaskAssignment(
+                task_id=str(host_id), task=task, modules=derive_modules([A, B], PACKAGE_DEPTH),
+            ),
+            config=config, git_ops=_make_git_ops(root), scheduler=scheduler,
+            briefing=MagicMock(spec=BriefingAssembler), mcp=MagicMock(),
+            escalation_queue=EscalationQueue(tmp_path / 'escalations'), event_store=events, run_id='riders',
+        )
+        wf.worktree, wf.artifacts = worktree, artifacts
+        opened = HostRun(
+            root=root, worktree=worktree, server=server, scheduler=scheduler, events=events, wf=wf,
+            artifacts=artifacts, host=host_id, riders=(first, second),
+        )
+        monkeypatch.setattr(wf, '_invoke', opened.invoke)
+        monkeypatch.setattr(wf, '_verify_debugfix_loop', AsyncMock(return_value=WorkflowOutcome.DONE))
+        monkeypatch.setattr(wf, '_write_suggestions_to_memory', AsyncMock())
+        yield opened
+    finally:
+        try:
+            await asyncio.wait_for(scheduler.aclose(), timeout=_CLOSE_TIMEOUT_S)
+        finally:
+            server.stop()
+
+
+@pytest.fixture(autouse=True)
+def every_reply_is_read(caplog: pytest.LogCaptureFixture) -> Iterator[None]:
+    """No reply the real server sent about a rider may be one the orchestrator could not read."""
+    with caplog.at_level(logging.WARNING, logger='orchestrator.workflow'):
+        yield
+    unread = [
+        record.getMessage() for record in caplog.get_records('call')
+        if any(text in record.getMessage() for text in (
+            'rider offers not recorded', 'rider carries were not reconciled', 'release_rider failed',
+            'stamp_rider_deliverability failed', 'find_tasks_by_metadata failed',
+        ))
+    ]
+    assert unread == []
+
+
+async def test_row_8_a_rider_lands_with_its_host(host: HostRun) -> None:
+    rider, _other = host.riders
+    await host.dispatch(rider)
+    assert host.plan()['files'] == [A, B, C]
+    sha = await host.commit(A, B, C)
+    host.implement = lambda: host.finish(sha)
+
+    await host.review()
+
+    carried = await host.row(rider)
+    assert carried['status'] == 'pending'
+    assert datetime.fromisoformat(carried['metadata']['rider_ledger']['deliverable_at']) <= datetime.now(UTC)
+    assert await host.agreed() == {rider}
+    await host.submit()
+    landed = await host.land()
+    provenance = {'kind': 'merged', 'commit': landed}
+    host_row, rider_row = await host.row(host.host), await host.row(rider)
+    assert (host_row['status'], rider_row['status']) == ('done', 'done')
+    assert host_row['metadata']['done_provenance'].items() >= provenance.items()
+    assert rider_row['metadata']['done_provenance'] == provenance
+    assert rider_row['metadata']['followup_hold']['promoted']['by'] == 'rider'
+    assert host.released() == []
+
+
+async def test_row_9_a_rider_left_undone_leaves_every_record_before_the_gate(host: HostRun) -> None:
+    rider, _other = host.riders
+    modules, files = list(host.wf.modules), (await host.row(host.host))['metadata']['files']
+    await host.dispatch(rider)
+    sha = await host.commit(A, B)
+    host.implement = lambda: host.finish(sha, leave=(rider,))
+
+    await host.review()
+
+    assert host.released() == [(rider, 'steps_undone')]
+    assert await host.agreed() == set()
+    assert host.step_ids() == ['host-1']
+    assert host.plan()['files'] == [A, B]
+    assert (await host.row(host.host))['details'] == HOST_DETAILS
+    await host.submit()
+    row_7b = list(host.wf.modules), (await host.row(host.host))['metadata']['files']
+    assert row_7b == (modules, files)
+
+
+async def test_row_10_a_narrowing_that_drops_a_riders_only_file_releases_it(host: HostRun) -> None:
+    rider, other = host.riders
+    await host.dispatch(rider, other)
+    sha = await host.commit(A, B)
+    host.implement = lambda: host.finish(sha)
+    await host.review()
+    assert await host.agreed() == {rider, other}
+    host.sessions[SpawnSite.ARCHITECT_PLAN_NARROWING] = lambda: _ok(
+        plan_tools._drop_plan_file(host.artifacts, C, 'the rider needed no change there'),
+    )
+
+    await host.submit()
+
+    assert host.released() == [(rider, 'file_dropped')]
+    assert await host.agreed() == {other}
+
+
+async def test_row_10r_a_review_replan_that_drops_a_riders_step_releases_it(host: HostRun) -> None:
+    rider, other = host.riders
+    await host.dispatch(rider, other)
+    sha = await host.commit(A, B, C)
+    released_before_execute: list[list[tuple[int, str]]] = []
+
+    def implement() -> None:
+        released_before_execute.append(host.released())
+        host.finish(sha)
+
+    host.implement = implement
+    host.sessions[SpawnSite.ARCHITECT_REPLAN] = lambda: host.plan_steps('fix-1', riders={other: 'again'})
+
+    await host.review(BLOCKING_REVIEW, CLEAN_REVIEW)
+
+    assert released_before_execute == [[], [(rider, 'step_removed')]]
+    assert host.released() == [(rider, 'step_removed')]
+    assert await host.agreed() == {other}
+    assert 'deliverable_at' in (await host.row(other))['metadata']['rider_ledger']
+
+
+async def test_row_10c_a_plan_that_lost_its_rider_records_releases_the_rider(host: HostRun) -> None:
+    rider, _other = host.riders
+    await host.dispatch(rider)
+    host.artifacts.write_plan({key: value for key, value in host.plan().items() if key != RIDERS_KEY})
+    sha = await host.commit(A, B, C)
+    host.implement = lambda: host.finish(sha)
+
+    await host.review()
+
+    assert host.released() == [(rider, 'records_lost')]
+    assert await host.agreed() == set()
