@@ -899,6 +899,58 @@ class TestCarrierHold:
             for rec in caplog.records
         )
 
+    async def test_an_open_alarm_leaves_the_hold_as_the_owner(self, sweep: _Sweep) -> None:
+        sweep.tasks.rows = [_held_row(_hold(NOW - timedelta(hours=25)))]
+        await sweep.run()
+        assert len(sweep.overdue('h')) == 1
+
+        report = await sweep.run()
+
+        assert report.owners[ParkedOwner.CARRIER_HOLD] == 1
+        assert report.owners[ParkedOwner.EXTERNAL_HOLD] == 0
+
+    async def test_a_carrier_released_under_an_open_alarm_is_redriven_as_any_unheld_member(
+        self, sweep: _Sweep,
+    ) -> None:
+        sweep.tasks.rows = [_held_row(_hold(NOW - timedelta(hours=25)))]
+        await sweep.run()
+        sweep.tasks.rows = [_held_row(False)]
+
+        first = await sweep.run()
+        assert first.suspects == frozenset({'h'})
+        assert sweep.redriven() == []
+
+        await sweep.run()
+
+        assert sweep.redriven() == [(['h'], True)]
+        assert len(sweep.overdue('h')) == 1
+
+    async def test_another_blocking_record_still_pins_a_released_carrier(
+        self, sweep: _Sweep,
+    ) -> None:
+        assert sweep.queue is not None
+        for category in ('merge_carrier_hold_overdue', 'design_concern'):
+            _file(sweep.queue, 'h', category=category, severity='blocking')
+        sweep.tasks.rows = [_held_row(False)]
+
+        await sweep.run()
+        report = await sweep.run()
+
+        assert report.owners[ParkedOwner.EXTERNAL_HOLD] == 1
+        assert sweep.redriven() == []
+
+    async def test_an_unreadable_escalation_store_still_pins_a_released_carrier(
+        self, sweep: _Sweep, tmp_path: Path,
+    ) -> None:
+        sweep.queue = _UnreadableQueue(tmp_path / 'unreadable')
+        sweep.tasks.rows = [_held_row(False)]
+
+        await sweep.run()
+        report = await sweep.run()
+
+        assert report.owners[ParkedOwner.EXTERNAL_HOLD] == 1
+        assert sweep.redriven() == []
+
     async def test_a_malformed_hold_is_redriven_as_an_unheld_member_is(
         self, sweep: _Sweep, caplog: pytest.LogCaptureFixture,
     ) -> None:
