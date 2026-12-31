@@ -170,7 +170,7 @@ class TestConstructorInjectedHooksFire:
 
     @pytest.mark.asyncio
     async def test_on_starvation_warn_fires(self):
-        """A constructor-injected on_starvation_warn fires once both dual-gate halves cross.
+        """A constructor-injected on_starvation_warn fires once a refused task is also old enough.
 
         The eligibility age runs on the WALL clock (task 3821), so that is the
         clock this test advances.
@@ -180,7 +180,7 @@ class TestConstructorInjectedHooksFire:
         config = OrchestratorConfig(
             max_per_module=1,
             starvation_watchdog=StarvationWatchdogConfig(
-                enabled=True, skip_threshold=3, idle_secs=100.0,
+                enabled=True, skip_threshold=3, idle_secs=100.0, idle_only_secs=100.0,
             ),
         )
         scheduler = Scheduler(
@@ -197,22 +197,34 @@ class TestConstructorInjectedHooksFire:
             'dependencies': [],
             'metadata': {'files': ['backend/main.py']},
         }
+        lows = [
+            {
+                'id': f'low-{n}',
+                'title': f'Low task {n}',
+                'status': 'pending',
+                'priority': 'low',
+                'dependencies': [],
+                'metadata': {'files': [f'free/{n}.py']},
+            }
+            for n in range(3)
+        ]
         # Seed a held lock on a dispatched 'seed' task so 'starved' can never
-        # acquire its module (loop-exhausted path -> skip_count bumped each tick).
+        # acquire its module, while the lower-ranked lows dispatch past it.
         scheduler.lock_table.try_acquire('seed', ['backend'])
         scheduler._dispatched.add('seed')
-        scheduler.get_tasks = AsyncMock(return_value=[task])
+        scheduler.get_tasks = AsyncMock(return_value=[task, *lows])
         # The watchdog corroborates a finding with a live status read before
         # it fires (task 3821).
         scheduler.get_statuses = AsyncMock(return_value=({'starved': 'pending'}, None))
         scheduler.finish_startup()
 
-        # Drive 3 ticks to accumulate skip_count >= skip_threshold (3).
-        for _ in range(3):
-            await scheduler.acquire_next()
+        # Each of 3 ticks dispatches a low task, so 'starved' is refused
+        # skip_threshold (3) times.
+        winners = [await scheduler.acquire_next() for _ in range(3)]
+        assert {w.task_id for w in winners if w is not None} == {'low-0', 'low-1', 'low-2'}
 
         spy.assert_not_called()
-        # Advance the wall clock past idle_secs (100s) from the first observed
+        # Advance the wall clock past idle_only_secs (100s) from the first observed
         # tick and tick once more.
         wall[0] += timedelta(seconds=150)
         await scheduler.acquire_next()

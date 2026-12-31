@@ -158,7 +158,7 @@ class TestRestart:
         assert restarted.refusals('a') == 1
         assert any('not json' in r.getMessage() for r in caplog.records)
 
-    def test_a_waiting_row_with_an_unknown_gate_is_skipped(
+    def test_a_stored_row_of_the_retired_dual_gate_is_dropped_with_a_warning(
         self, tmp_path: Path, caplog: pytest.LogCaptureFixture,
     ) -> None:
         state = _state(tmp_path)
@@ -166,14 +166,14 @@ class TestRestart:
         state.wait('c', StarvationGate.LOCK_REFUSED)
         conn = sqlite3.connect(str(_db(tmp_path)))
         with conn:
-            conn.execute("UPDATE cap_waiting SET gate='retired_gate' WHERE task_id='c'")
+            conn.execute("UPDATE cap_waiting SET gate='dual' WHERE task_id='c'")
         conn.close()
 
         with caplog.at_level(logging.WARNING, logger='orchestrator.starvation_state'):
             restarted = _state(tmp_path)
 
         assert dict(restarted.waiting()) == {'b': StarvationGate.LOCK_REFUSED}
-        assert any('retired_gate' in r.getMessage() for r in caplog.records)
+        assert any('dual' in r.getMessage() for r in caplog.records)
 
 
 class TestForget:

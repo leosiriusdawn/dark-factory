@@ -168,7 +168,6 @@ def _rig(
     tmp_path: Path,
     *,
     skip_threshold: int = 3,
-    idle_secs: float = FLOOR,
     idle_only_secs: float = FLOOR,
     enabled: bool = True,
     psi: PsiAdmissionConfig | None = None,
@@ -183,7 +182,7 @@ def _rig(
         max_per_module=1,
         starvation_watchdog=StarvationWatchdogConfig(
             enabled=enabled, skip_threshold=skip_threshold,
-            idle_secs=idle_secs, idle_only_secs=idle_only_secs, **watchdog,
+            idle_only_secs=idle_only_secs, **watchdog,
         ),
         psi_admission=psi if psi is not None else PsiAdmissionConfig(),
     )
@@ -289,8 +288,29 @@ async def test_lock_refused_fires_for_a_task_passed_by_lower_ranked_dispatches(
     assert event['lock_refusals'] >= 3
     assert event['eligible_age_secs'] >= FLOOR
     assert {'module': 'hot/b.py', 'owner': '0', 'kind': 'held'} in event['blockers']
-    assert [e['task_id'] for e in rig.detected() if e['gate'] == 'lock_refused'] == ['2']
+    assert 'skip_count' not in event
     assert rig.warned_ids().count('2') == 1
+    assert sorted((e['task_id'], e['gate']) for e in rig.detected()) == [
+        ('1', 'lock_refused'), ('2', 'lock_refused'),
+    ], 'a skipped top candidate is refused by the same dispatches'
+
+
+@pytest.mark.asyncio
+async def test_top_skips_alone_never_fire(schedulers: Schedulers, tmp_path: Path) -> None:
+    """A top candidate skipped only in scans that nobody wins has no stuck signal (task 15759)."""
+    rig = _rig(schedulers, tmp_path)
+    rig.set_tasks([_seed(), _task('2', 'medium', 'hot/b.py')])
+    assert await rig.tick_id() == '0'
+    threshold = rig.scheduler.config.starvation_watchdog.skip_threshold
+    for _ in range(threshold):
+        assert await rig.tick() is None
+    rig.advance(FLOOR)
+    for _ in range(2):
+        assert await rig.tick() is None
+
+    assert rig.scheduler.get_state_snapshot().skip_counts['2'] >= threshold, 'premise'
+    assert rig.detected() == []
+    rig.warn.assert_not_called()
 
 
 @pytest.mark.asyncio
@@ -344,10 +364,7 @@ async def test_restart_keeps_the_eligibility_age_and_forms_no_cohort(schedulers:
 @pytest.mark.asyncio
 async def test_a_candidacy_gap_does_not_reset_the_eligibility_age(schedulers: Schedulers, tmp_path: Path) -> None:
     rig = _rig(schedulers, tmp_path)
-    rig.set_tasks([_seed(), _task('2', 'medium', 'hot/b.py')])
-    assert await rig.tick_id() == '0'
-    for _ in range(3):
-        assert await rig.tick() is None
+    await _refused_in_scans(rig, 3)
 
     rig.scheduler.release('2', requeued=True)
     rig.wall[0] = T0 + timedelta(seconds=FLOOR / 2)
@@ -357,7 +374,7 @@ async def test_a_candidacy_gap_does_not_reset_the_eligibility_age(schedulers: Sc
     await rig.tick()
 
     [event] = rig.detected('2')
-    assert event['gate'] == 'dual'
+    assert event['gate'] == 'lock_refused'
     assert event['eligible_age_secs'] == FLOOR
 
 
@@ -371,7 +388,7 @@ async def test_leaving_pending_restarts_the_eligibility_age(
     wall = [T0]
     tasks: list[dict] = []
     rig = _rig(schedulers, tmp_path, tasks=tasks, wall=wall)
-    await _top_skipped(rig, 1)
+    await _refused_in_scans(rig, 1)
     rig.set_status('2', status)
     await rig.tick()
 
@@ -381,8 +398,9 @@ async def test_leaving_pending_restarts_the_eligibility_age(
         rig.set_status('0', 'pending')
         rig = _rig(schedulers, tmp_path, tasks=tasks, wall=wall)
         assert await rig.tick_id() == '0'
-    for _ in range(3):
-        assert await rig.tick() is None
+    # The watchdog runs before the scan, so it sees the third refusal on the fourth tick.
+    for _ in range(4):
+        await rig.tick_with_low_winner()
     assert rig.detected() == []
 
     wall[0] = T0 + timedelta(seconds=2 * FLOOR)
@@ -560,14 +578,14 @@ async def test_the_heal_gate_honours_its_age_floor(schedulers: Schedulers, tmp_p
 
 
 @pytest.mark.asyncio
-async def test_a_young_park_suppresses_every_gate_even_when_dual_is_satisfied(
+async def test_a_young_park_suppresses_every_gate_even_when_lock_refused_is_satisfied(
     schedulers: Schedulers,
     tmp_path: Path,
 ) -> None:
     rig = _rig(schedulers, tmp_path)
     await _parked_behind_holder(rig)
     for _ in range(4):
-        assert await rig.tick() is None
+        await rig.tick_with_low_winner()
     rig.advance(FLOOR)
     rig.scheduler.lock_table.install_parks('P', ['park/m1.py', 'park/m2.py'], 'medium')
     rig.advance(PARK_FLOOR - 60)
@@ -684,7 +702,7 @@ def _prerequisite_of_pinned_b() -> list[dict]:
 
 
 def _pinning_gate_events(rig: _Rig, task_id: str) -> list[dict]:
-    return [e for e in rig.detected(task_id) if e['gate'] in ('dual', 'lock_refused')]
+    return [e for e in rig.detected(task_id) if e['gate'] == 'lock_refused']
 
 
 @pytest.mark.asyncio
@@ -692,7 +710,7 @@ async def test_a_pinned_tier_prerequisite_is_never_auto_pinned(schedulers: Sched
     """A is pinned-tier through B's operator pin and the score-top, but has no row of its own.
 
     X, pinned ahead of B and also lock-blocked, is the one pin-reservation
-    head, so A owns no park and reaches the skip gate like any candidate.
+    head, so A owns no park, and only the pinned-tier rule keeps it from firing.
     """
     rig = _rig(schedulers, tmp_path)
     rig.set_tasks([_seed(), _task('X', 'medium', 'hot/a.py'), *_prerequisite_of_pinned_b()])
@@ -979,18 +997,18 @@ async def test_a_previous_process_watchdog_pin_is_released_once_its_task_is_not_
 # ---------------------------------------------------------------------------
 
 
-async def _top_skipped(rig: _Rig, ticks: int) -> None:
-    """S is the top candidate, refused by the seed's lock, with no other winner."""
+async def _refused_in_scans(rig: _Rig, scans: int) -> None:
+    """'2' is refused hot/b.py by the seed in *scans* scans that a lower-ranked low task wins."""
     rig.set_tasks([_seed(), _task('2', 'medium', 'hot/b.py')])
     assert await rig.tick_id() == '0'
-    for _ in range(ticks):
-        assert await rig.tick() is None
+    for _ in range(scans):
+        await rig.tick_with_low_winner()
 
 
 @pytest.mark.asyncio
-async def test_dual_gate_fires_once_after_skips_and_age(schedulers: Schedulers, tmp_path: Path) -> None:
+async def test_lock_refused_fires_once_after_refusals_and_age(schedulers: Schedulers, tmp_path: Path) -> None:
     rig = _rig(schedulers, tmp_path)
-    await _top_skipped(rig, 3)
+    await _refused_in_scans(rig, 3)
     rig.warn.assert_not_called()
 
     rig.advance(FLOOR)
@@ -1000,14 +1018,14 @@ async def test_dual_gate_fires_once_after_skips_and_age(schedulers: Schedulers, 
     assert rig.warned_ids() == ['2']
     assert 'STARVATION_WATCHDOG' in rig.warn.call_args.kwargs['summary']
     [event] = rig.detected('2')
-    assert event['gate'] == 'dual'
-    assert event['skip_count'] >= 3
+    assert event['gate'] == 'lock_refused'
+    assert event['lock_refusals'] == 3
 
 
 @pytest.mark.asyncio
 async def test_below_skip_threshold_does_not_fire(schedulers: Schedulers, tmp_path: Path) -> None:
     rig = _rig(schedulers, tmp_path)
-    await _top_skipped(rig, 1)
+    await _refused_in_scans(rig, 1)
     rig.advance(10 * FLOOR)
     await rig.tick()
 
@@ -1018,7 +1036,7 @@ async def test_below_skip_threshold_does_not_fire(schedulers: Schedulers, tmp_pa
 @pytest.mark.asyncio
 async def test_below_age_floor_does_not_fire(schedulers: Schedulers, tmp_path: Path) -> None:
     rig = _rig(schedulers, tmp_path)
-    await _top_skipped(rig, 6)
+    await _refused_in_scans(rig, 6)
     rig.advance(FLOOR - 1)
     await rig.tick()
 
@@ -1048,7 +1066,7 @@ async def test_never_top_scored_low_task_does_not_fire_without_a_stuck_signal(
 @pytest.mark.asyncio
 async def test_disabled_watchdog_never_fires(schedulers: Schedulers, tmp_path: Path) -> None:
     rig = _rig(schedulers, tmp_path, enabled=False)
-    await _top_skipped(rig, 5)
+    await _refused_in_scans(rig, 5)
     rig.advance(10 * FLOOR)
     await rig.tick()
 
@@ -1059,7 +1077,7 @@ async def test_disabled_watchdog_never_fires(schedulers: Schedulers, tmp_path: P
 @pytest.mark.asyncio
 async def test_dispatch_resolves_the_escalation_and_restarts_the_clock(schedulers: Schedulers, tmp_path: Path) -> None:
     rig = _rig(schedulers, tmp_path)
-    await _top_skipped(rig, 3)
+    await _refused_in_scans(rig, 3)
     rig.advance(FLOOR)
     await rig.tick()
     assert rig.warned_ids() == ['2']
@@ -1074,7 +1092,7 @@ async def test_dispatch_resolves_the_escalation_and_restarts_the_clock(scheduler
     rig.mono[0] += rig.scheduler.config.requeue_cooldown_secs + 1
     assert await rig.tick_id() == '0'
     for _ in range(4):
-        await rig.tick()
+        await rig.tick_with_low_winner()
     assert rig.warned_ids() == ['2'], 'the age restarts at dispatch, so no re-fire'
 
 
@@ -1090,7 +1108,7 @@ async def test_a_finding_the_live_read_contradicts_is_not_delivered(
     tmp_path: Path, live: str,
 ) -> None:
     rig = _rig(schedulers, tmp_path)
-    await _top_skipped(rig, 3)
+    await _refused_in_scans(rig, 3)
     rig.advance(FLOOR)
     rig.live_status['2'] = live
 
@@ -1105,7 +1123,7 @@ async def test_a_finding_the_live_read_contradicts_is_not_delivered(
 @pytest.mark.asyncio
 async def test_a_failed_live_read_delivers_nothing_and_retries_next_tick(schedulers: Schedulers, tmp_path: Path) -> None:
     rig = _rig(schedulers, tmp_path)
-    await _top_skipped(rig, 3)
+    await _refused_in_scans(rig, 3)
     rig.advance(FLOOR)
     rig.status_faults.append(RuntimeError('fused-memory unreachable'))
 
@@ -1115,7 +1133,7 @@ async def test_a_failed_live_read_delivers_nothing_and_retries_next_tick(schedul
 
     await rig.tick()
     [event] = rig.detected('2')
-    assert event['gate'] == 'dual'
+    assert event['gate'] == 'lock_refused'
     assert rig.warned_ids() == ['2']
 
 
@@ -1126,7 +1144,7 @@ def _previous_process_alarm(queue: EscalationQueue, task_id: str, level: int) ->
         agent_role=STARVATION_WATCHDOG_ROLE,
         severity='info',
         category='risk_identified',
-        summary=f'STARVATION_WATCHDOG [dual]: task {task_id}',
+        summary=f'STARVATION_WATCHDOG [lock_refused]: task {task_id}',
         detail='filed before the restart',
         suggested_action='manual_investigation',
         level=level,
@@ -1145,7 +1163,7 @@ async def test_an_open_alarm_from_a_previous_process_is_not_refiled_and_is_gc_re
     _previous_process_alarm(queue, '2', level)
     rig = _rig(schedulers, tmp_path)
     rig.scheduler.escalation_queue = queue
-    await _top_skipped(rig, 3)
+    await _refused_in_scans(rig, 3)
     rig.advance(FLOOR)
 
     for _ in range(2):
@@ -1164,7 +1182,7 @@ async def test_an_open_alarm_from_a_previous_process_is_not_refiled_and_is_gc_re
 @pytest.mark.parametrize('status', ['done', 'blocked'])
 async def test_leaving_pending_resolves_the_escalation(schedulers: Schedulers, tmp_path: Path, status: str) -> None:
     rig = _rig(schedulers, tmp_path)
-    await _top_skipped(rig, 3)
+    await _refused_in_scans(rig, 3)
     rig.advance(FLOOR)
     await rig.tick()
     assert rig.warned_ids() == ['2']

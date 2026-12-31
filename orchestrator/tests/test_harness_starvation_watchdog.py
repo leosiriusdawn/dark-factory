@@ -426,7 +426,7 @@ class TestInfoL0RouterKnowsTheWatchdogRole:
         assert callbacks.on_starvation_warn is not None
 
         await callbacks.on_starvation_warn(
-            'T', summary='STARVATION_WATCHDOG [dual]: task T', detail='d',
+            'T', summary='STARVATION_WATCHDOG [lock_refused]: task T', detail='d',
         )
 
         [esc] = queue.get_by_task('T', status='pending')
