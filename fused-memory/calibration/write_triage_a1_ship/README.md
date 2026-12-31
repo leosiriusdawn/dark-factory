@@ -1,0 +1,161 @@
+# Shipping lever a1 as the judge prompt: the re-run and its acceptance rule
+
+Task 15751 ships lever a1 of `plans/write-triage-m3-levers.md` as the
+write-triage judge prompt: a note that adds to a record and disputes any part
+of it is filed `contested`. This directory holds the live re-run that decides
+whether the change is accepted. The prompt before it is F3′, selectable as
+`f3p` in `scripts/write_triage_judge_wording.py`.
+
+The rule below was committed before any run, so it cannot follow the numbers.
+
+## The acceptance rule
+
+All four are required, on one run each.
+
+1. **Distractor control.** `per_class.distractor.correct` in
+   `shipped__seeded.json` is at least that of `f3p__seeded.json`.
+2. **Attach accuracy.** `production_shape.duplicate_attach.strict` and `.any`
+   in the retrieved `shipped` arbiter
+   (`calibration/write_triage_judge_accuracy_report.json`) are each at least
+   those of `f3p__retrieved.json`, which judged the same slates.
+3. **Hidden corrections (M3).** `a1-e1-combined`'s paired `m3_delta` against
+   the study's committed `f3p` rows is at most -0.110.
+4. **False contests.** The same arm's `false_conflict_change.population` is at
+   most +60.
+
+Reported but not deciding: `f3p-repeat`'s delta, which shows drift and
+transport effects since the study (it predates the plan proxy); duplicate
+accuracy; and the number of duplicates answered contested.
+
+- A run that dies on a transport error is resumed (M3) or restarted from the
+  slate snapshot (arbiter). That is not a second roll.
+- A finished run is never repeated to get a better number, and the prompt is
+  not tuned.
+- A miss is escalated with its numbers.
+
+For context, the study read -0.2005 on criterion 3 and +59.47 on criterion 4.
+One amended-sample write is worth 12.24 on criterion 4, so it can miss on a
+single verdict.
+
+The distractor control needs its own two runs because the arbiter's retrieved
+slates have no distractor class.
+
+## Runbook
+
+Run every command from `fused-memory/`. Scratch output goes under `../data/`,
+which is gitignored: it holds memory texts, so it is never committed, and it is
+deleted at the end.
+
+### Credentials
+
+The judge is reached only through the ChatGPT-plan proxy: set
+`OPENAI_PLAN_PROXY_URL` and `OPENAI_PLAN_PROXY_KEY` as
+`calibration/write_triage_judge_arms/README.md` section 0 says. The arbiter's
+retrieval also embeds the fixture records with `OPENAI_API_KEY`. Agent shells
+are not given these keys, so who runs this, and with what, is a human ruling:
+escalation esc-15751-1.
+
+Unsetting the variables does not prevent a live call from pytest.
+`src/fused_memory/server/main.py` calls `load_dotenv()` at import, which from a
+task worktree finds the main checkout's `.env`. Do not run the live tests of
+section 2 without that ruling.
+
+### 1. The M3 re-run
+
+Rebuild the cases:
+
+```bash
+DATA=/home/leo/src/dark-factory/data
+python scripts/write_triage_m3_replay_cases.py build \
+    --items calibration/write_triage_v2_soak_items.jsonl \
+    --texts $DATA/write-triage-v21-rebase-2026-10-21/texts.json \
+    --key $DATA/write-triage-v21-rebase-2026-10-21/key.json \
+    --hoist $DATA/write-triage-soak-2026-10-19/correctness/hoist.json \
+    --adjudications $DATA/write-triage-soak-2026-10-19/correctness/adjudications.jsonl \
+    --attaches $DATA/write-triage-soak-2026-10-19/correctness/attaches_soak.json \
+    --cases-out ../data/write-triage-m3-levers/cases.jsonl \
+    --features-out ../data/write-triage-m3-levers/features.jsonl
+sha256sum ../data/write-triage-m3-levers/cases.jsonl
+```
+
+The digest must be
+`c145d76ffc73d4b4ffcecc43c1895b94ec19cd797528b6305909adef073a621c`, the one on
+the study's rows. Stop if it is not.
+
+Replay the arms. The first two make 591 judge calls each, the third none. Run
+it again until it exits 0:
+
+```bash
+python scripts/run_write_triage_m3_levers.py run \
+    --cases ../data/write-triage-m3-levers/cases.jsonl \
+    --arms f3p-repeat,a1-partial-dispute,a1-e1-combined \
+    --arms-dir ../data/write-triage-a1-ship/arms --budget-usd 10
+```
+
+Score them against the study's `f3p` rows, and commit the fresh rows only:
+
+```bash
+cp calibration/write_triage_m3_lever_arms/f3p.jsonl ../data/write-triage-a1-ship/arms/
+python scripts/score_write_triage_m3_levers.py report \
+    --arms-dir ../data/write-triage-a1-ship/arms \
+    --arms f3p,f3p-repeat,a1-partial-dispute,a1-e1-combined \
+    --prompt-commit 326b773226 \
+    --out-json calibration/write_triage_a1_ship/m3_report.json \
+    --out-md calibration/write_triage_a1_ship/m3_report.md
+mkdir -p calibration/write_triage_a1_ship/m3_arms
+cp ../data/write-triage-a1-ship/arms/{f3p-repeat,a1-partial-dispute,a1-e1-combined}.jsonl \
+    calibration/write_triage_a1_ship/m3_arms/
+```
+
+### 2. The arbiter, its paired F3′ run and the distractor control
+
+No command here takes `--limit`, `--field-chars`, `--judge-model` or
+`--judge-candidate-count`.
+
+The arbiter retrieves once and snapshots the slates.
+`provenance.degraded_retrievals` must be 0:
+
+```bash
+ALIASES=tests/fixtures/write_triage_calibration.canonical_aliases.json
+OUT=calibration/write_triage_a1_ship
+mkdir -p ../data/write-triage-a1-ship
+python scripts/eval_write_triage_judge.py --slate-mode retrieved --project-id reify \
+    --canonical-aliases $ALIASES \
+    --report-path calibration/write_triage_judge_accuracy_report.json \
+    --cases-path calibration/write_triage_judge_accuracy_report.cases.jsonl \
+    --slates-out ../data/write-triage-a1-ship/slates.json
+```
+
+F3′ on the same slates, then the distractor control under each prompt:
+
+```bash
+python scripts/eval_write_triage_judge.py --slate-mode retrieved \
+    --slates-in ../data/write-triage-a1-ship/slates.json --wording f3p \
+    --canonical-aliases $ALIASES \
+    --report-path $OUT/f3p__retrieved.json --cases-path $OUT/f3p__retrieved.cases.jsonl
+python scripts/eval_write_triage_judge.py --slate-mode seeded \
+    --canonical-aliases $ALIASES \
+    --report-path $OUT/shipped__seeded.json --cases-path $OUT/shipped__seeded.cases.jsonl
+python scripts/eval_write_triage_judge.py --slate-mode seeded --wording f3p \
+    --canonical-aliases $ALIASES \
+    --report-path $OUT/f3p__seeded.json --cases-path $OUT/f3p__seeded.cases.jsonl
+```
+
+The comparison, then the live wording tests. A skipped test is not a pass:
+
+```bash
+python scripts/compare_write_triage_judge_arms.py \
+    --arm calibration/write_triage_judge_accuracy_report.json \
+    --arm $OUT/f3p__retrieved.json --out $OUT/comparison.json
+python -m pytest -n 0 -rs -m integration \
+    tests/server/test_write_triage_judge.py::TestTheShippedWordingLive
+```
+
+The arbiter does not retry a case. If a run dies on a timeout, restart that
+run, from the snapshot once it exists.
+
+### 3. Clean up
+
+```bash
+rm -r ../data/write-triage-m3-levers ../data/write-triage-a1-ship
+```
