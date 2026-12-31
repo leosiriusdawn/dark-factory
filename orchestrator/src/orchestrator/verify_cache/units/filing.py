@@ -16,13 +16,16 @@ waits for it.
 
 A class files at most TASKS_A_DAY tasks a day, over both stores, counted in its registry row. What is
 over that is listed in one summary task a day, class and store, which carries the finding keys of the
-sites it lists: so it is their open task, for the lookup as for their pins. The curator may fold it into
-another open task, which then is the summary: so a pass only ever adds its own sites to the end of the
-details, whose other text may be another author's.
+sites it lists: so it is their open task, for the lookup as for their pins. It is submitted with both, so
+its sites follow its ticket, on a later day too, and get no tasks of their own while it is undecided. The
+curator may fold it into another open task, which then is the summary: so a pass only ever adds its own
+sites to the end of the details, whose other text may be another author's.
 
 The task store keeps no closing time. A closed task's updatedAt stands for it: any later write moves it,
 so it is never before the closing and a pin can only lift late. That a pin needs a new filing is kept by
-clearing its task at once, before a later write can hide it.
+clearing its task at once, before a later write can hide it. A task may be created and closed before a pass
+learns that its ticket became it. Its pins get it all the same, and the next pass, which reads when it
+closed, clears it from those that diverged later.
 """
 from __future__ import annotations
 
@@ -360,8 +363,8 @@ class DivergenceFiling:
     async def _summarise(
         self, run: FilingRun, storm: TestUnitDaySite, sites: Mapping[_Site, Sequence[Pin]],
     ) -> None:
-        """Have the summary task of *storm* on *run*'s side list *sites* after those it lists already,
-        filing it when no open one is there, and give it to their pins."""
+        """Have the summary task of *storm* on *run*'s side list *sites*, filed with them when no open one is
+        there, else after those it lists already, and give it to their pins."""
         filed = await self._file_rows([self._summary_row(run, storm, sites)], 1, run)
         if filed is None:
             return
@@ -395,6 +398,7 @@ class DivergenceFiling:
         return DefectRow(
             storm, _SUMMARIES[run.instrument], tests=tuple(pin.subject for pins in sites.values() for pin in pins),
             seconds=0.0, statement=f'{says}\n\n{self._what_a_pin_is()}',
+            covers=tuple(self._key(site) for site in sites), details=self._listing(storm, sites, SITES_LISTED),
         )
 
     def _listing(self, storm: TestUnitDaySite, sites: Mapping[_Site, Sequence[Pin]], room: int) -> str:

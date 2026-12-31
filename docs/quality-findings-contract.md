@@ -505,9 +505,15 @@ points:
   for the rest. These rows measure no seconds.
 - *A closed task frees its key*, `cancelled` as well as `done`: a divergence
   after it says that the fix did not hold. The new task names the newest of
-  them in `x_supersedes_task`.
+  them in `x_supersedes_task`. A task that closed before its ticket was read is
+  still told to the pins first, because they, not the row, say whether a
+  divergence is later than the closing.
+- *A ticket leaves the run record* once the task it became has been told, not
+  once a lookup finds the key.
 - *The cap* is ten tasks per class and UTC day over both instruments, counted
   in the registry (`verify_cache/units/store.py::ClassRecord.filings`), not by
   a last-filing stamp. The rows over it go into the day's summary task, whose
-  `x_finding_key` lists their keys beside its own.
+  `x_finding_key` lists their keys beside its own. It is submitted with their
+  keys and, in its details, their list. Until its ticket is decided the rows
+  are "awaiting ticket" on it, whatever day they are offered again.
 - *A dropped key* lapses after 24 hours.

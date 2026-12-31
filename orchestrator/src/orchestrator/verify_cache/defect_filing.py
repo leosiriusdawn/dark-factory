@@ -40,12 +40,14 @@ MEDIUM_FROM_SECONDS = 30.0
 #: How long one resolve_ticket waits on the server for an open ticket.
 RESOLVE_WAIT_SECS = 5.0
 FORMAT = 2
-#: Format 1 did not count the unticketed submissions; it is still read, with the count unknown.
+#: Format 1 did not count the unticketed submissions; it is still read, with the count unknown. A record of
+#: either format may have been written before a ticket entry kept its row's details.
 _READ_FORMATS = (1, FORMAT)
 KEY_FIELD = 'x_finding_key'
 #: skills/_shared/ticket-failure-handling.md: these failures are resubmitted, at most MAX_SUBMITS in all.
 RETRYABLE_FAILURES = frozenset({'server_restart', 'unknown_ticket'})
 MAX_SUBMITS = 2
+_TASK_TERMINAL = frozenset({'created', 'combined'})
 _NO_TASK_TERMINAL = frozenset({'refused', 'cancelled'})
 _LISTED_TESTS = 20
 
@@ -91,6 +93,13 @@ class Instrument(StrEnum):
         return _INSTRUMENT_FACTS[self].caller_counts
 
     @property
+    def caller_follows_tasks(self) -> bool:
+        """Whether the caller keeps each row's task, reads its status, and offers the row again when that task's
+        fix did not hold. So it is told what task a ticket became though that has closed since, and the ticket
+        then leaves the run record. Any other instrument's row is measured anew, and is filed again at once."""
+        return _INSTRUMENT_FACTS[self].caller_follows_tasks
+
+    @property
     def drops_lapse(self) -> bool:
         """Whether a dropped key is forgotten once a filing interval has passed since the drop, so a later
         measurement may file it; until then a row an earlier attempt dropped is not yet filed, not settled."""
@@ -115,6 +124,7 @@ class _InstrumentFacts(NamedTuple):
     spec_section: str | None = None
     files_into: TaskStore = TaskStore.PROJECT
     caller_counts: bool = False
+    caller_follows_tasks: bool = False
 
 
 _VERIFY_CACHE_SPEC_DOC = 'plans/verify-result-cache-prd-a7-per-test.md'
@@ -131,11 +141,11 @@ _INSTRUMENT_FACTS = {
     ),
     Instrument.TEST_UNITS_CACHE: _InstrumentFacts(
         refiled_after=TERMINAL, drops_lapse=True, spec_doc=_TEST_UNITS_SPEC_DOC, spec_section='A8.6',
-        files_into=TaskStore.DARK_FACTORY, caller_counts=True,
+        files_into=TaskStore.DARK_FACTORY, caller_counts=True, caller_follows_tasks=True,
     ),
     Instrument.TEST_UNITS_PROJECT: _InstrumentFacts(
         refiled_after=TERMINAL, drops_lapse=True, spec_doc=_TEST_UNITS_SPEC_DOC, spec_section='A8.6',
-        caller_counts=True,
+        caller_counts=True, caller_follows_tasks=True,
     ),
 }
 
@@ -358,7 +368,9 @@ class TestUnitDaySite:
 @dataclass(frozen=True)
 class DefectRow:
     """One site in one table: the tests it reaches, their summed time (0 in a table that measures
-    none), and what is wrong."""
+    none), and what is wrong. A row that stands for others *covers* their finding keys: its ticket is
+    theirs, and so is its task. *details* are its task's, and are added to those of a task the curator
+    folds it into."""
 
     site: DefectSite | TestUnitSite | TestUnitDaySite
     table: DefectTable
@@ -366,6 +378,8 @@ class DefectRow:
     seconds: float
     statement: str
     hold: str | None = None
+    covers: tuple[str, ...] = ()
+    details: str | None = None
 
     def __post_init__(self) -> None:
         anchor = self.site.anchor
@@ -506,10 +520,12 @@ class Filed:
 
 @dataclass(frozen=True)
 class TicketEntry:
-    """A submitted key's live ticket (None once a retryable failure freed it) and its submissions so far."""
+    """A submitted key's live ticket (None once a retryable failure freed it), its submissions so far, and
+    the details of its row."""
 
     ticket: str | None
     submits: int
+    details: str | None = None
 
 
 @dataclass(frozen=True)
@@ -612,7 +628,7 @@ def _record_json(record: RunRecord) -> str:
             'unticketed': attempt.unticketed,
         },
         'tickets': {
-            key: {'ticket': entry.ticket, 'submits': entry.submits}
+            key: {'ticket': entry.ticket, 'submits': entry.submits, 'details': entry.details}
             for key, entry in record.tickets.items()
         },
         'dropped': {
@@ -665,6 +681,7 @@ def _parse_ticket(entry: dict) -> TicketEntry:
     return TicketEntry(
         ticket=_optional_str(entry['ticket'], 'a ticket entry ticket'),
         submits=_count(entry['submits'], 'a ticket entry submits'),
+        details=_optional_str(entry.get('details'), 'a ticket entry details'),
     )
 
 
@@ -806,7 +823,8 @@ async def _file(
     refiled_after = run.instrument.refiled_after
     ledger = _Ledger(tickets=_in_flight(record.tickets, found, keyed, refiled_after), dropped=dict(record.dropped))
     await _resolve(server, ledger.open_tickets(), ledger, run)
-    ledger.forget_filed_and_closed(found, refiled_after)
+    if not run.instrument.caller_follows_tasks:
+        ledger.forget_filed_and_closed(found, refiled_after)
     standing = {
         key: _standing(key, row, _keeper(found.get(key, ()), refiled_after), ledger, window)
         for key, row in keyed.items()
@@ -815,7 +833,7 @@ async def _file(
     submissions = {
         key: _submission(keyed[key], key, run, _superseded(found.get(key, ()), refiled_after)) for key in selected
     }
-    submitted = await _submit(server, submissions, ledger)
+    submitted = await _submit(server, submissions, keyed, ledger)
     last_filing_at = run.at if submitted.tickets else record.last_filing_at
     _write_record(run, ledger.record(last_filing_at, record.last_attempt))
     await _resolve(server, submitted.tickets, ledger, run)
@@ -870,6 +888,8 @@ def _keyed_rows(rows: Sequence[DefectRow], run: FilingRun) -> dict[str, DefectRo
                 f'two rows mint the finding key {key}: {keyed[key].site.anchor!r} and {row.site.anchor!r}'
             )
         keyed[key] = row
+    if both := {key for row in rows for key in row.covers} & keyed.keys():
+        raise ValueError(f'rows offered beside one that covers them would be submitted twice: {sorted(both)}')
     return keyed
 
 
@@ -1141,8 +1161,11 @@ class _Submitted:
     failures: Mapping[str, str]
 
 
-async def _submit(server: TaskServer, submissions: Mapping[str, dict[str, Any]], ledger: _Ledger) -> _Submitted:
-    """Submit each key's task in one batch; *submissions* maps a finding key to its submit_task arguments."""
+async def _submit(
+    server: TaskServer, submissions: Mapping[str, dict[str, Any]], keyed: Mapping[str, DefectRow], ledger: _Ledger,
+) -> _Submitted:
+    """Submit each key's task in one batch; *submissions* maps a finding key to its submit_task arguments.
+    The ticket is also that of every key the row covers."""
     if not submissions:
         return _Submitted({}, {})
     batch = await submit_task_batch(
@@ -1155,87 +1178,96 @@ async def _submit(server: TaskServer, submissions: Mapping[str, dict[str, Any]],
         if outcome.ticket is None:
             failures[key] = outcome.failure or NO_REPLY
             continue
-        tickets[key] = outcome.ticket
-        prior = ledger.tickets.get(key)
-        ledger.tickets[key] = TicketEntry(outcome.ticket, (prior.submits if prior else 0) + 1)
+        for submitted in (key, *keyed[key].covers):
+            tickets[submitted] = outcome.ticket
+            prior = ledger.tickets.get(submitted)
+            ledger.tickets[submitted] = TicketEntry(outcome.ticket, (prior.submits if prior else 0) + 1)
+        ledger.tickets[key] = replace(ledger.tickets[key], details=keyed[key].details)
     return _Submitted(tickets, failures)
 
 
 async def _resolve(server: TaskServer, tickets: Mapping[str, str], ledger: _Ledger, run: FilingRun) -> None:
-    """Resolve every ticket once, together; then settle the keys one by one, so no two combines race on a task."""
+    """Resolve every ticket once, together; then settle ticket by ticket, each for all of its keys, so no two
+    combines race on a task."""
+    keys_of: dict[str, list[str]] = {}
+    for key, ticket in tickets.items():
+        keys_of.setdefault(ticket, []).append(key)
     answers = await server.call_each(
         'resolve_ticket',
-        [{'ticket': ticket, 'timeout_seconds': RESOLVE_WAIT_SECS} for ticket in tickets.values()],
+        [{'ticket': ticket, 'timeout_seconds': RESOLVE_WAIT_SECS} for ticket in keys_of],
         timeout=RESOLVE_WAIT_SECS + CALL_TIMEOUT_SECS,
     )
-    for (key, ticket), answer in zip(tickets.items(), answers, strict=True):
-        ledger.apply(key, await _settle(server, key, ticket, answer, ledger.tickets[key], run.at))
+    for (ticket, keys), answer in zip(keys_of.items(), answers, strict=True):
+        entries = {key: ledger.tickets[key] for key in keys}
+        folded = await _fold(server, entries, answer)
+        for key, entry in entries.items():
+            ledger.apply(key, _settle(ticket, entry, folded, run))
 
 
-async def _settle(
-    server: TaskServer, key: str, ticket: str, answer: Answer, entry: TicketEntry, at: datetime,
-) -> _Settlement:
-    """Map one resolve *answer* for *ticket* to the next state of its key's *entry*."""
+async def _fold(server: TaskServer, entries: Mapping[str, TicketEntry], answer: Answer) -> Answer:
+    """*answer*, once the task the curator folded the ticket of *entries* into, if it did, carries their keys and
+    details; when it could not be made to, an answer with no reply that says why."""
+    reply = answer.reply
+    if reply is None or reply.get('status') != 'combined' or reply.get('task_id') is None:
+        return answer
+    task_id = str(reply['task_id'])
+    details = next((entry.details for entry in entries.values() if entry.details is not None), None)
+    failure = await carry_keys(server, task_id, list(entries), appended=details)
+    return answer if failure is None else Answer(None, f'combined into task {task_id}, {failure}', True)
+
+
+def _settle(ticket: str, entry: TicketEntry, answer: Answer, run: FilingRun) -> _Settlement:
+    """Map the resolve *answer* for *ticket* to the next state of the *entry* of one of its keys."""
     if answer.reply is None:
         return _Settlement.awaiting(ticket, entry, answer.failure)
-    status = answer.reply.get('status')
-    reason = answer.reply.get('reason')
+    status = str(answer.reply.get('status'))
+    given = answer.reply.get('reason')
+    reason = None if given is None else str(given)
     task_id = answer.reply.get('task_id')
-    if status == 'combined' and task_id is not None:
-        return await _combine(server, key, ticket, entry, str(task_id))
-    return _decided(str(status), None if reason is None else str(reason), task_id, ticket, entry, at)
-
-
-def _decided(
-    status: str, reason: str | None, task_id: object, ticket: str, entry: TicketEntry, at: datetime,
-) -> _Settlement:
-    if status == 'created' and task_id is not None:
-        return _Settlement(FilingState.FILED, entry, task_id=str(task_id), ticket=ticket)
+    if status in _TASK_TERMINAL and task_id is not None:
+        kept = None if run.instrument.caller_follows_tasks else entry
+        return _Settlement(FilingState.FILED, kept, task_id=str(task_id), ticket=ticket)
     if status == 'failed' and reason in RETRYABLE_FAILURES and entry.submits < MAX_SUBMITS:
         return _Settlement(FilingState.NOT_YET_FILED, TicketEntry(None, entry.submits), reason=f'failed: {reason}')
     if status in _NO_TASK_TERMINAL or status == 'failed':
         return _Settlement(
             FilingState.DROPPED, None, ticket=ticket, reason=reason,
-            dropped=DroppedEntry(status, reason, ticket, at),
+            dropped=DroppedEntry(status, reason, ticket, run.at),
         )
     return _Settlement.awaiting(ticket, entry, f'{status}: {reason}')
-
-
-async def _combine(server: TaskServer, key: str, ticket: str, entry: TicketEntry, task_id: str) -> _Settlement:
-    """Add *key* to the finding keys of the task the curator folded the row into."""
-    failure = await carry_keys(server, task_id, [key])
-    if failure is not None:
-        return _Settlement.awaiting(ticket, entry, f'combined into task {task_id}, {failure}')
-    return _Settlement(FilingState.FILED, entry, task_id=task_id, ticket=ticket)
 
 
 async def carry_keys(
     server: TaskServer, task_id: str, keys: Sequence[str], *, appended: str | None = None,
 ) -> str | None:
     """Add *keys* to the finding keys of task *task_id* and, in the same write, *appended* to the end of
-    its details, whose text it keeps; why not, when it could not. Never raises."""
+    its details, whose text it keeps; why not, when it could not. A task that carries them all has their
+    text already, so nothing is written. Never raises."""
     read = await server.call('get_task', {'id': task_id})
     if read.reply is None:
         return f'unreadable: {read.failure}'
     metadata = read.reply.get('metadata')
-    carried = _with_keys(metadata.get(KEY_FIELD) if isinstance(metadata, dict) else None, keys)
+    carried = _carried_keys(metadata.get(KEY_FIELD) if isinstance(metadata, dict) else None)
+    missing = [key for key in dict.fromkeys(keys) if key not in carried]
+    if not missing:
+        return None
     text = {} if appended is None else {'details': appended, 'text_mode': 'append'}
     written = await server.call(
-        'update_task', {'id': task_id, 'metadata': {KEY_FIELD: carried}, 'metadata_mode': 'merge', **text},
+        'update_task',
+        {'id': task_id, 'metadata': {KEY_FIELD: [*carried, *missing]}, 'metadata_mode': 'merge', **text},
     )
     return None if written.reply is not None else f'key not written: {written.failure}'
 
 
-def _with_keys(existing: object, added: Sequence[str]) -> list[Any]:
-    """*existing* finding keys (absent, one scalar, or a list) as a list that holds every one of *added*."""
+def _carried_keys(existing: object) -> list[Any]:
+    """A task's *existing* finding keys (absent, one scalar, or a list) as a list."""
     match existing:
         case list():
-            keys = list(existing)
+            return existing
         case None:
-            keys = []
+            return []
         case _:
-            keys = [existing]
-    return [*keys, *(key for key in dict.fromkeys(added) if key not in keys)]
+            return [existing]
 
 
 def _after_selection(
@@ -1269,7 +1301,8 @@ def _attempt_record(run: FilingRun, filed: Filed, lookup_calls: int, window: _Wi
 def _submission(row: DefectRow, key: str, run: FilingRun, superseded: str | None) -> dict[str, Any]:
     """submit_task's arguments for *row*; a re-filed key names the closed task it *superseded* (§8 step 1c),
     and a task filed into another project the one it came from."""
-    metadata: dict[str, Any] = {KEY_FIELD: [key], 'x_finding_run': run.run_id, 'source': run.instrument.value}
+    metadata: dict[str, Any] = {
+        KEY_FIELD: [key, *row.covers], 'x_finding_run': run.run_id, 'source': run.instrument.value}
     if run.task_root != run.project_root:
         metadata[FILED_FROM_PROJECT_KEY] = project_id_for_root(run.project_root)
     title = f'{row.table.title}: {row.site.anchor}'
@@ -1282,6 +1315,7 @@ def _submission(row: DefectRow, key: str, run: FilingRun, superseded: str | None
         'description': _description(row, key, run),
         'priority': severity_of(row).value,
         'metadata': metadata,
+        **({} if row.details is None else {'details': row.details}),
     }
 
 

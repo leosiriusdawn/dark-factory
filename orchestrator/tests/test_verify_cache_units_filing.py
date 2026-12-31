@@ -38,6 +38,10 @@ _SIBLING = rust_unit('beam::plate')
 _ELSEWHERE = rust_unit('tests::adds', 'reify-core@debug')
 _SCRIPT = 'scripts/check.sh'
 _FAILED = docs.LaterRunOutcome.FAILED
+_UNDECIDED = {'status': 'pending', 'reason': 'wait_timeout'}
+#: The finding key of the summary of NOW's Rust divergences that dark-factory's side has over its tasks.
+_SUMMARY_KEY = finding_key(
+    'repo', f'slug:test-units-reify-rust-{NOW.date().isoformat()}', 'kind:test-unit-cache-storm')
 HOUR, DAY = timedelta(hours=1), timedelta(days=1)
 
 
@@ -251,8 +255,7 @@ class TestAFilingThatFails:
         target = tasks.seed('pending', {})
         await dispatcher.diverge(_missed())
         [kept] = dispatcher.evidence.directory.iterdir()
-        tasks.script_next_ticket(
-            kept.stem, {'status': 'pending', 'reason': 'wait_timeout'}, {'status': 'combined', 'task_id': target})
+        tasks.script_next_ticket(kept.stem, _UNDECIDED, {'status': 'combined', 'task_id': target})
         await dispatcher.verify()
         assert await dispatcher.tasks() == {_UNIT: None}
 
@@ -323,6 +326,47 @@ class TestAfterTheTaskClosed:
 
         assert await dispatcher.tasks() == {_UNIT: _ref(task)}
         assert len(tasks.created_tasks()) == 1
+
+    @staticmethod
+    async def _closed_before_its_ticket_was_read(
+        dispatcher: _Dispatcher, tasks: FakeTaskServer, *divergences: docs.Divergence,
+    ) -> dict[str, Any]:
+        """The task of _UNIT's divergence, created after the pass that submitted it and closed an hour later;
+        then two hours after the divergence a verify with *divergences*."""
+        await dispatcher.diverge(_missed())
+        [kept] = dispatcher.evidence.directory.iterdir()
+        tasks.script_next_ticket(kept.stem, _UNDECIDED, {'status': 'created'})
+        await dispatcher.verify()
+        [task_id] = tasks.curate()
+        tasks.set_status(task_id, 'done', NOW + HOUR)
+
+        dispatcher.now = NOW + 2 * HOUR
+        await dispatcher.verify(*divergences)
+        return tasks.task(task_id)
+
+    async def test_one_whose_task_closed_before_its_ticket_was_read_belongs_to_that_task(
+        self, dispatcher: _Dispatcher, tasks: FakeTaskServer,
+    ):
+        first = await self._closed_before_its_ticket_was_read(dispatcher, tasks)
+        assert await dispatcher.tasks() == {_UNIT: _ref(first)}
+
+        dispatcher.now += HOUR
+        await dispatcher.verify()
+
+        assert await dispatcher.tasks() == {_UNIT: _ref(first)}
+        assert len(tasks.created_tasks()) == 1
+
+    async def test_one_after_such_a_closing_files_a_new_task_once_the_closing_is_read(
+        self, dispatcher: _Dispatcher, tasks: FakeTaskServer,
+    ):
+        first = await self._closed_before_its_ticket_was_read(dispatcher, tasks, _missed())
+
+        dispatcher.now += HOUR
+        await dispatcher.verify()
+
+        [_, second] = tasks.created_tasks()
+        assert await dispatcher.tasks() == {_UNIT: _ref(second)}
+        assert second['metadata']['x_supersedes_task'] == first['id']
 
     @pytest.mark.parametrize('closed', ['done', 'cancelled'])
     async def test_a_day_of_holding_later_the_pin_lifts_and_its_evidence_goes(
@@ -413,9 +457,7 @@ def another_authors(dispatcher: _Dispatcher, tasks: FakeTaskServer) -> dict[str,
     task_id = tasks.seed(
         'pending', {}, project_root=str(dispatcher.dark_factory),
         details='FILES_TO_MODIFY: a.rs\nDETAILS: the plan a human wrote')
-    summary_key = finding_key(
-        'repo', f'slug:test-units-reify-rust-{NOW.date().isoformat()}', 'kind:test-unit-cache-storm')
-    tasks.script_next_ticket(summary_key, {'status': 'combined', 'task_id': task_id})
+    tasks.script_next_ticket(_SUMMARY_KEY, {'status': 'combined', 'task_id': task_id})
     return tasks.task(task_id)
 
 
@@ -524,19 +566,58 @@ class TestStorms:
         assert (len(_own_tasks(tasks)), _summaries(tasks)) == (10, [])
 
     @pytest.mark.parametrize('refused', ['get_task', 'update_task'])
-    async def test_a_summary_that_cannot_be_told_what_it_lists_holds_no_pin_until_it_is(
+    async def test_a_summary_that_cannot_be_told_of_another_site_holds_no_pin_of_it_until_it_is(
         self, dispatcher: _Dispatcher, tasks: FakeTaskServer, caplog: pytest.LogCaptureFixture, refused: str,
     ):
+        await dispatcher.verify(*_programs(1, 11))
         tasks.refuse_next(refused)
         with caplog.at_level(logging.WARNING):
-            await dispatcher.verify(*_programs(1, 11))
+            await dispatcher.verify(*_programs(12, 12))
         assert list((await dispatcher.tasks()).values()).count(None) == 1
         assert any(f'scripted refusal of {refused}' in message for message in caplog.messages)
 
         await dispatcher.verify()
 
         [summary] = _summaries(tasks)
-        assert list((await dispatcher.tasks()).values()).count(_ref(summary)) == 1
+        programs = await dispatcher.programs_of(_ref(summary))
+        assert [summary['details'].count(f'`{program}`') for program in programs] == [1, 1]
+
+    @pytest.mark.parametrize('decided', ['between two passes', 'when its ticket is read'])
+    async def test_a_summary_undecided_at_midnight_is_still_the_task_of_what_it_lists(
+        self, dispatcher: _Dispatcher, tasks: FakeTaskServer, decided: str,
+    ):
+        tasks.script_next_ticket(_SUMMARY_KEY, _UNDECIDED, _UNDECIDED, {'status': 'created'})
+        await dispatcher.verify(*_programs(1, 11))
+
+        dispatcher.now = NOW + DAY
+        await dispatcher.verify(*_programs(12, 12))
+        assert list((await dispatcher.tasks()).values()).count(None) == 1
+        if decided == 'between two passes':
+            tasks.curate()
+        dispatcher.now += HOUR
+        await dispatcher.verify()
+
+        [summary] = _summaries(tasks)
+        [listed] = await dispatcher.programs_of(_ref(summary))
+        assert summary['details'].count(f'`{listed}`') == 1
+        assert len(_own_tasks(tasks)) == 11
+        assert None not in (await dispatcher.tasks()).values()
+
+    async def test_a_summary_folded_after_midnight_adds_its_list_to_the_text_there(
+        self, dispatcher: _Dispatcher, tasks: FakeTaskServer, another_authors: dict[str, Any],
+    ):
+        tasks.script_next_ticket(
+            _SUMMARY_KEY, _UNDECIDED, {'status': 'combined', 'task_id': another_authors['id']})
+        await dispatcher.verify(*_programs(1, 11))
+
+        dispatcher.now = NOW + DAY
+        await dispatcher.verify()
+
+        details = tasks.task(another_authors['id'])['details']
+        [listed] = await dispatcher.programs_of(_ref(another_authors))
+        assert details.startswith(another_authors['details'])
+        assert details.count(f'`{listed}`') == 1
+        assert (len(_own_tasks(tasks)), _summaries(tasks)) == (10, [])
 
     async def test_a_summary_not_filed_yet_is_followed_by_the_next_pass(
         self, dispatcher: _Dispatcher, tasks: FakeTaskServer,

@@ -105,6 +105,15 @@ class FakeTaskServer:
         with self._lock:
             self._scripts[finding_key] = [dict(answer) for answer in answers]
 
+    def curate(self) -> tuple[str, ...]:
+        """Create the task of every ticket whose last answer is a plain ``created``, as the curator does between
+        two calls: it is in its store before anyone resolves the ticket. The ids of those tasks."""
+        with self._lock:
+            return tuple(
+                self._task_created_by(ticket) for ticket in self._tickets.values()
+                if ticket.answers[-1] == {'status': 'created'}
+            )
+
     def refuse_lookup(self, finding_key: str) -> None:
         """Answer find_tasks_by_metadata for *finding_key* with a tool error."""
         with self._lock:
@@ -266,6 +275,7 @@ class FakeTaskServer:
                 'description': submitted.get('description', ''),
                 'priority': submitted.get('priority', 'medium'),
                 'metadata': copy.deepcopy(submitted.get('metadata', {})),
+                **({'details': submitted['details']} if 'details' in submitted else {}),
             }, submitted['project_root'])
             self._created.append(ticket.created_task_id)
         return ticket.created_task_id
