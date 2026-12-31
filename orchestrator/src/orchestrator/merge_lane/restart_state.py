@@ -185,6 +185,7 @@ ENTRIES: Entries = (
     *_held('finalize_head_liveness.py', 'PhantomHeadMonitor', ('_episodes',), OBSERVED),
     *_held('gate_measurement.py', 'GateUnmeasuredReporter', ('_escalations', '_event_store', '_policy'), WIRED),
     *_held('gate_measurement.py', 'GateUnmeasuredReporter', ('_storms',), OBSERVED),
+    *_held('gate_measurement.py', 'GateSettler', ('_reporter', '_task_id', '_unmeasured'), CALL),
     *_held('gate_reaper_watch.py', 'GateReaperWatch', ('_escalation_queue',), WIRED),
     *_held('gate_reaper_watch.py', 'GateReaperWatch', ('_tracks',), OBSERVED),
     *_held('gates.py', None, ('POST_ADVANCE_GATES', '_OVERLAP_GIT_ERROR_SENTINEL'), CONSTANT),
