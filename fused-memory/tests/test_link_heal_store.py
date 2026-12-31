@@ -28,6 +28,7 @@ from fused_memory.maintenance.link_heal_store import (
     WriteReply,
     text_sha256,
 )
+from fused_memory.memory_metadata import DISPUTED_BY_METADATA_KEY, DISPUTES_METADATA_KEY
 
 PROJECT = 'dark_factory'
 CHILD = '11111111-1111-1111-1111-111111111111'
@@ -473,6 +474,10 @@ class TestQdrantLinkCensusAgainstQdrant:
                             payload={'data': 'b'}),
                 PointStruct(id=str(uuid.uuid4()), vector=[0.1] * self.VECTOR_DIM,
                             payload={'data': 'c', 'parent_id': None}),
+                PointStruct(id=str(uuid.uuid4()), vector=[0.1] * self.VECTOR_DIM,
+                            payload={'data': 'd', DISPUTED_BY_METADATA_KEY: [str(uuid.uuid4())]}),
+                PointStruct(id=str(uuid.uuid4()), vector=[0.1] * self.VECTOR_DIM,
+                            payload={'data': 'e', DISPUTES_METADATA_KEY: str(uuid.uuid4())}),
             ],
         )
         yield linked
