@@ -9,6 +9,7 @@ host is contacted.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import dataclasses
 import os
 import shlex
@@ -23,6 +24,7 @@ from orchestrator.gate_deployment import (
     GateDeployment,
     GateUnavailable,
     SshLink,
+    gate_python,
     git_ssh_config,
     run_captured,
 )
@@ -138,6 +140,7 @@ def test_a_deployment_names_its_checkout_and_programs(scene: _Scene):
     assert deployment.checkout == checkout
     assert deployment.binary == f'{checkout}/.venv/bin/orchestrator'
     assert deployment.python == f'{checkout}/.venv/bin/python'
+    assert gate_python(deployment.root, deployment.sha) == deployment.python
 
 
 @pytest.mark.asyncio
@@ -246,6 +249,32 @@ async def test_a_publish_that_never_reached_the_host_is_not_retried(scene: _Scen
     assert excinfo.value.kind == 'transport'
     assert _CONNECT_REFUSED in excinfo.value.stderr
     assert len(scene.ssh_calls()) == 1
+
+
+_LOCK_LOST = (1, 'cannot lock ref')
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(('replies', 'pushes', 'arrives'), [
+    ((), 1, True),
+    ((_LOCK_LOST,), 2, True),
+    ((_LOCK_LOST, _LOCK_LOST), 2, False),
+    (((255, _CONNECT_REFUSED),), 1, False),
+], ids=['accepted', 'refused-once', 'refused-twice', 'host-not-reached'])
+async def test_a_push_is_repeated_once_when_a_reached_host_refused_it(
+    scene: _Scene, replies: tuple[tuple[int, str], ...], pushes: int, arrives: bool,
+):
+    deployment = scene.deployment
+    scene.refuse(*replies)
+
+    pushed = deployment.link.push_past_a_lock(
+        f'box:{deployment.source}', f'{deployment.sha}:refs/wanted', cwd=deployment.code_checkout)
+    with contextlib.nullcontext() if arrives else pytest.raises(GateUnavailable, match=replies[-1][1]):
+        await pushed
+
+    assert len(scene.ssh_calls()) == pushes
+    held = _git(Path(deployment.source), 'for-each-ref', '--format=%(refname)')
+    assert held == ('refs/wanted' if arrives else '')
 
 
 def test_the_base_options_reach_git_as_one_transport_command():
