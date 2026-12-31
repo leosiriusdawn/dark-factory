@@ -81,11 +81,13 @@ class FakeTaskServer:
 
     def seed(
         self, status: str, metadata: Mapping[str, Any], title: str = 'seeded task', project_root: str | None = None,
+        details: str | None = None,
     ) -> str:
         with self._lock:
             return self._add_task(
                 {'status': status, 'title': title, 'description': '', 'priority': 'medium',
-                 'metadata': copy.deepcopy(dict(metadata))}, project_root,
+                 'metadata': copy.deepcopy(dict(metadata)),
+                 **({} if details is None else {'details': details})}, project_root,
             )
 
     def set_status(self, task_id: str, status: str, at: datetime = FILED_AT) -> None:
@@ -242,7 +244,8 @@ class FakeTaskServer:
             }
         task['metadata'].update(arguments.get('metadata', {}))
         if 'details' in arguments:
-            task['details'] = arguments['details']
+            before = task.get('details') if arguments.get('text_mode', 'replace') == 'append' else None
+            task['details'] = f'{before}\n\n{arguments["details"]}' if before else arguments['details']
         return copy.deepcopy(task)
 
     # --- internals ------------------------------------------------------------

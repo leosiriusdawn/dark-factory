@@ -15,6 +15,7 @@ import pytest
 from _fake_task_server import FakeTaskServer
 from _verify_cache_test_units import NOW, OBSERVATIONS, PROGRAM, rust_unit
 from _verify_cache_units_sessions import INFRA, RUST, divergence
+from shared.finding_key import finding_key
 from shared.project_id import project_id_for_root
 from shared.project_layout import KNOWN_PROJECT_ROOTS_ENV, CheckoutRootError
 from shared.testing_sockets import refused_port
@@ -75,6 +76,10 @@ class _Dispatcher:
     async def tasks(self) -> dict[str, pins.TaskRef | None]:
         """The task of each pin, by its subject."""
         return {pin.subject: pin.task for pin in await self.store.pins()}
+
+    async def programs_of(self, task: pins.TaskRef) -> list[str]:
+        """The program of each pin of a Rust unit that holds *task*."""
+        return [docs.rust_unit_program(subject) for subject, held in (await self.tasks()).items() if held == task]
 
 
 @pytest.fixture
@@ -402,6 +407,18 @@ def _summaries(tasks: FakeTaskServer, project_root: Path | None = None) -> list[
     return [task for task in tasks.created_tasks(root) if _is_summary(task)]
 
 
+@pytest.fixture
+def another_authors(dispatcher: _Dispatcher, tasks: FakeTaskServer) -> dict[str, Any]:
+    """A pending dark-factory task somebody wrote, into which the curator folds the summary of NOW's Rust storm."""
+    task_id = tasks.seed(
+        'pending', {}, project_root=str(dispatcher.dark_factory),
+        details='FILES_TO_MODIFY: a.rs\nDETAILS: the plan a human wrote')
+    summary_key = finding_key(
+        'repo', f'slug:test-units-reify-rust-{NOW.date().isoformat()}', 'kind:test-unit-cache-storm')
+    tasks.script_next_ticket(summary_key, {'status': 'combined', 'task_id': task_id})
+    return tasks.task(task_id)
+
+
 class TestStorms:
     async def test_eleven_sites_in_one_day_file_ten_tasks_and_a_summary(
         self, dispatcher: _Dispatcher, tasks: FakeTaskServer,
@@ -544,6 +561,42 @@ class TestStorms:
         assert summary['details'].count('@debug`') == SITES_LISTED
         assert f'and {290 - SITES_LISTED} more' in summary['details']
         assert list((await dispatcher.tasks()).values()).count(_ref(summary)) == 290
+
+        dispatcher.now += HOUR
+        await dispatcher.verify(*(
+            divergence(K.MISSED_INPUT, rust_unit('tests::adds', f'crate-{number}@debug')) for number in range(300, 305)))
+
+        [summary] = _summaries(tasks)
+        assert summary['details'].count('@debug`') == SITES_LISTED
+        assert 'and 5 more' in summary['details']
+        assert list((await dispatcher.tasks()).values()).count(_ref(summary)) == 295
+
+    @pytest.mark.defect('review:15452:4d572f3965e4')
+    async def test_a_summary_folded_into_anothers_task_adds_its_list_to_the_text_there(
+        self, dispatcher: _Dispatcher, tasks: FakeTaskServer, another_authors: dict[str, Any],
+    ):
+        await dispatcher.verify(*_programs(1, 11))
+
+        details = tasks.task(another_authors['id'])['details']
+        [program] = await dispatcher.programs_of(_ref(another_authors))
+        assert details.startswith(another_authors['details'])
+        assert details.count(f'`{program}`') == 1
+        assert _summaries(tasks) == []
+
+    @pytest.mark.defect('review:15452:4d572f3965e4')
+    async def test_a_later_pass_adds_its_own_site_to_that_text_and_repeats_none(
+        self, dispatcher: _Dispatcher, tasks: FakeTaskServer, another_authors: dict[str, Any],
+    ):
+        await dispatcher.verify(*_programs(1, 11))
+        dispatcher.now += HOUR
+        await dispatcher.verify(*_programs(12, 12))
+
+        details = tasks.task(another_authors['id'])['details']
+        programs = await dispatcher.programs_of(_ref(another_authors))
+        assert details.startswith(another_authors['details'])
+        assert len(programs) == 2
+        assert [details.count(f'`{program}`') for program in programs] == [1, 1]
+        assert _summaries(tasks) == []
 
 
 class TestPassesInTheBackground:
