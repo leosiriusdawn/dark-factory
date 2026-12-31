@@ -8,13 +8,20 @@ number is worked out by hand from the fixture beside it.
 from __future__ import annotations
 
 from collections.abc import Iterable
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import main_probe_row_fixtures as probe_rows
 import merge_lane_canary as canary
 import pytest
-from orchestrator.main_probe_record import ProbeDecision
+from orchestrator.main_probe_record import (
+    ColdFill,
+    ProbeDecision,
+    ProbePath,
+    ProbeReason,
+    ProbeVerdict,
+)
 from orchestrator.verify_breadth import Breadth
 from orchestrator.verify_plan import ScopeKind
 
@@ -636,18 +643,25 @@ def test_red_episodes_of_no_sweep_verdict_are_unmeasured():
     assert canary.sweep_red_episodes([sweep(100, 'a', True)], {}) == canary.RedEpisodes(episodes=(), unconfirmed=0)
 
 
+COLD_FILLED_ID_DIFF = replace(
+    probe_rows.ID_DIFF_ATTRIBUTABLE,
+    path=ProbePath.BASELINE_COLD_FILL, cold_fill=ColdFill(modules=('orchestrator',), secs=40.0),
+)
+
+
 def probe_row(minutes: float, letter: str, decision: ProbeDecision, *modules: str) -> dict[str, Any]:
     """One main_probe row about the SHA *letter* names, its failing modules *modules* (default orchestrator)."""
     return ev(minutes, '7', **probe_rows.probe_data(full(letter), decision, modules or ('orchestrator',)))
 
 
-def test_main_probes_type_each_answer_about_bare_main_and_drop_the_failsafe_ones():
+def test_main_probes_type_each_answer_that_measured_main_and_drop_the_rest():
     probes = canary.main_probes([
         probe_row(1, 'a', probe_rows.INHERITED, 'orchestrator', 'shared'),
         probe_row(2, 'b', probe_rows.passed('orchestrator', 'scripts')),
         probe_row(3, 'c', probe_rows.MISMATCHED),
-        probe_row(4, 'd', probe_rows.ID_DIFF_ATTRIBUTABLE),
+        probe_row(4, 'd', COLD_FILLED_ID_DIFF),
         probe_row(5, 'e', probe_rows.FAILSAFE),
+        probe_row(6, 'f', probe_rows.ID_DIFF_ATTRIBUTABLE),
     ])
 
     assert [(p.at, p.sha, p.failing_modules, p.probed_modules) for p in probes] == [
@@ -666,6 +680,7 @@ def test_main_probes_type_each_answer_about_bare_main_and_drop_the_failsafe_ones
 
 @pytest.mark.parametrize('misspelt', [
     pytest.param({'verdict': 'an_unknown_word'}, id='verdict'),
+    pytest.param({'path': 'an_unknown_word'}, id='path'),
     pytest.param({'probe_scope': {'modules': [], 'test_scope_kinds': ['an_unknown_word']}}, id='scope-kind'),
 ])
 def test_a_probe_answer_outside_the_guards_vocabulary_is_refused(misspelt):
@@ -718,9 +733,37 @@ def test_a_window_with_no_answer_about_main_is_unmeasured(answers, since):
     assert probed(*answers, gate_passes='abcd', since=since) is None
 
 
-@pytest.mark.parametrize('decision', [probe_rows.passed('orchestrator'), probe_rows.ID_DIFF_ATTRIBUTABLE])
+@pytest.mark.defect('explore:20261231T152634:1')
+@pytest.mark.parametrize('reason', [
+    ProbeReason.BASELINE_ATTRIBUTED, ProbeReason.ID_DIFF_ATTRIBUTABLE, ProbeReason.ID_DIFF_NO_FAILING_IDS,
+])
+def test_a_red_cleared_from_the_cached_baseline_without_running_main_leaves_the_window_unmeasured(reason):
+    cleared = ProbeDecision(ProbePath.BASELINE_HIT, ProbeVerdict.TASK_OWN, reason)
+
+    assert probed(probe_row(50, 'a', cleared), gate_passes='abcd') is None
+
+
+@pytest.mark.parametrize('decision', [
+    pytest.param(probe_rows.passed('orchestrator'), id='probe-passed'),
+    pytest.param(COLD_FILLED_ID_DIFF, id='cold-filled-baseline'),
+    pytest.param(
+        ProbeDecision(
+            ProbePath.BASELINE_HIT, ProbeVerdict.TASK_OWN, ProbeReason.MU_FORK_DOWNGRADE_3788, flake_gate_secs=7.0,
+        ),
+        id='baseline-hit-re-run-on-main',
+    ),
+    pytest.param(ProbeDecision(ProbePath.PROBE_CACHE_HIT, ProbeVerdict.TASK_OWN), id='cached-probe'),
+])
 def test_answers_that_clear_main_measure_zero_episodes(decision):
     assert probed(probe_row(50, 'a', decision)) == canary.RedEpisodes(episodes=(), unconfirmed=0)
+
+
+def test_a_red_found_in_the_cached_baseline_is_an_episode_though_nothing_ran_on_main_for_it():
+    cached_red = ProbeDecision(ProbePath.BASELINE_HIT, ProbeVerdict.INHERITED, ProbeReason.ID_DIFF_PREEXISTING)
+
+    (ep,) = episodes_of(probed(probe_row(50, 'b', cached_red)))
+
+    assert ep.opening_sha12 == full('b')[:12]
 
 
 def test_a_probe_episode_spans_the_landings_of_its_red_and_the_next_probed_green():

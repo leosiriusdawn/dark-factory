@@ -30,7 +30,7 @@ import _checkout as _checkout
 import merge_lane_throughput as mlt
 from merge_deep_canary_predicate import pct
 from orchestrator.known_red_wire import covered_checks_field
-from orchestrator.main_probe_record import ProbeReason, ProbeVerdict
+from orchestrator.main_probe_record import ProbePath, ProbeReason, ProbeVerdict
 from orchestrator.verify_breadth import Breadth
 from orchestrator.verify_plan import ScopeKind
 
@@ -892,15 +892,30 @@ class RedEpisodes:
 
 @dataclass(frozen=True)
 class MainProbe:
-    """One contagion-guard answer that weighed evidence about bare main: the SHA, the answer and its modules."""
+    """One contagion-guard answer about bare main: the SHA, the answer, how it was reached and its modules."""
 
     at: datetime
     sha: str
+    path: ProbePath
+    host: str | None
     verdict: ProbeVerdict
     reason: ProbeReason | None
     failing_modules: tuple[str, ...]
     probed_modules: tuple[str, ...]
     scope_kinds: frozenset[ScopeKind]
+
+    @property
+    def measured_main(self) -> bool:
+        """It is evidence of main's colour that the merge gate's pass alone could not have given.
+
+        A failsafe answer weighed none. A red cleared from the cached baseline
+        with nothing run on main (no ``host``) may rest on the gate's pass at
+        that SHA, which cannot stand in for a probe (:class:`MainVerdict`). An
+        inherited answer is a red main, so it counts however it was reached.
+        """
+        if self.verdict is ProbeVerdict.FAILSAFE:
+            return False
+        return self.inherited or self.path is not ProbePath.BASELINE_HIT or self.host is not None
 
     @property
     def inherited(self) -> bool:
@@ -926,7 +941,8 @@ class MainProbe:
 def _main_probe(moment: datetime, data: Mapping[str, Any]) -> MainProbe:
     reason, scope = data['reason'], data['probe_scope']
     return MainProbe(
-        at=moment, sha=data['main_sha'], verdict=ProbeVerdict(data['verdict']),
+        at=moment, sha=data['main_sha'], path=ProbePath(data['path']), host=data['probe_host'],
+        verdict=ProbeVerdict(data['verdict']),
         reason=None if reason is None else ProbeReason(reason),
         failing_modules=tuple(data['failing_modules']),
         probed_modules=() if scope is None else tuple(scope['modules']),
@@ -935,12 +951,12 @@ def _main_probe(moment: datetime, data: Mapping[str, Any]) -> MainProbe:
 
 
 def main_probes(main_probe_rows: Iterable[Event]) -> tuple[MainProbe, ...]:
-    """The ``main_probe`` rows whose guard weighed evidence about main; a failsafe row did not.
+    """The ``main_probe`` rows that measured main (:attr:`MainProbe.measured_main`).
 
-    A verdict, reason or scope kind outside its vocabulary raises ValueError naming it.
+    A path, verdict, reason or scope kind outside its vocabulary raises ValueError naming it.
     """
     probes = (_main_probe(at, _data(row)) for row in main_probe_rows if (at := _at(row)) is not None)
-    return tuple(probe for probe in probes if probe.verdict is not ProbeVerdict.FAILSAFE)
+    return tuple(probe for probe in probes if probe.measured_main)
 
 
 _NOTHING_PASSED_OVER = covered_checks_field(())
