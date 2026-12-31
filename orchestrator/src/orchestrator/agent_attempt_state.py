@@ -271,7 +271,7 @@ class WorkspaceReady(AttemptEvent):
     input_digest: Sha256Hex
 
     def _facts(self, record: AttemptRecord, at: datetime) -> dict[str, object]:
-        _require_same_worker(record, self.worker)
+        record.require_worker(self.worker)
         _require_equal(record, 'spec_digest', self.spec_digest, record.spec_digest)
         _require_equal(record, 'input_digest', self.input_digest, record.pins.input_digest)
         return {'worker': self.worker}
@@ -373,7 +373,7 @@ class Probed(AttemptEvent):
     def _facts(self, record: AttemptRecord, at: datetime) -> dict[str, object]:
         if self.worker is None:
             return {'unanswered_probes': record.unanswered_probes + 1}
-        _require_same_worker(record, self.worker)
+        record.require_worker(self.worker)
         facts: dict[str, object] = {'unanswered_probes': 0, 'last_answer': Dated[Probed](at=at, event=self)}
         if record.started_at is None and self.process is not ProcessState.NOT_STARTED:
             # Kept beside the last answer, because a worker that crashed can later deny the start.
@@ -795,6 +795,12 @@ class AttemptRecord(ContractRecord):
             raise self.refusal(Refusal.WRONG_STATE, 'it was never held')
         return self.hold
 
+    def require_worker(self, worker: WorkerIdentity) -> None:
+        """Refuse an answer from any but the leased machine, login and factory commit."""
+        _require_equal(self, 'machine_id', worker.machine_id, self.host.machine_id)
+        _require_equal(self, 'principal', worker.principal, self.host.principal)
+        _require_equal(self, 'factory_sha', worker.factory_sha, self.pins.factory_sha)
+
     def refusal(self, code: Refusal, detail: str) -> LeaseRefused:
         """A refusal that names this attempt and what the journal says about it."""
         return LeaseRefused(code, (
@@ -841,12 +847,6 @@ class AttemptRecord(ContractRecord):
 def _require_equal(record: AttemptRecord, name: str, named: object, held: object) -> None:
     if named != held:
         raise record.refusal(Refusal.MISMATCH, f'{name} is {named}, expected {held}')
-
-
-def _require_same_worker(record: AttemptRecord, worker: WorkerIdentity) -> None:
-    _require_equal(record, 'machine_id', worker.machine_id, record.host.machine_id)
-    _require_equal(record, 'principal', worker.principal, record.host.principal)
-    _require_equal(record, 'factory_sha', worker.factory_sha, record.pins.factory_sha)
 
 
 def _require_no_open_effects(record: AttemptRecord) -> None:

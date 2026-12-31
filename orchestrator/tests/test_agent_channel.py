@@ -214,7 +214,7 @@ class TestTheRun:
         assert [type(frame) for frame in heard] == [Started, Heartbeat, Progress, Seal]
         assert isinstance(heard[-1], Seal) and heard[-1].manifest == sealed
 
-    async def test_an_attempt_that_was_ended_before_its_start_reports_its_seal(self, worker: InProcessWorker) -> None:
+    async def test_an_attempt_that_was_ended_before_its_start_is_not_waited_for(self, worker: InProcessWorker) -> None:
         spec = worker.host.checkouts.spec()
         async with _talking(worker, spec) as channel:
             await channel.prepare(spec, _NOTHING)
@@ -222,28 +222,24 @@ class TestTheRun:
                 await another.send(Cancel, reason='changed my mind')
                 await another.until(Seal)
             await channel.start(_CREDENTIAL)
-            ended = await channel.next()
-
-        assert isinstance(ended, Seal)
-        assert ended.manifest.outcome == NotLaunched(reason='changed my mind')
+            with pytest.raises(NoAnswer, match='another connection'):
+                await channel.next()
 
     @pytest.mark.security_invariant
     async def test_the_credential_goes_out_once_and_into_no_text(self) -> None:
-        spec = review_spec()
-        with pytest.raises(WorkerHungUp) as lost:
-            async with _played(spec) as (channel, peer):
-                with pytest.raises(ProtocolViolation) as too_early:
-                    await channel.start(_CREDENTIAL)
-                await _make_ready(channel, peer)
+        async with _played(review_spec()) as (channel, peer):
+            with pytest.raises(ProtocolViolation) as too_early:
                 await channel.start(_CREDENTIAL)
-                start = await peer.until(Start)
-                texts = [repr(channel), str(channel)]
-                await peer.stream.close()
+            await _make_ready(channel, peer)
+            await channel.start(_CREDENTIAL)
+            start = await peer.until(Start)
+            await peer.stream.close()
+            with pytest.raises(WorkerHungUp) as lost:
                 await channel.next()
 
         assert start.credential.get_secret_value() == _CREDENTIAL
         assert [r.frame.kind for r in peer.received].count('start') == 1
-        texts += [repr(lost.value), str(lost.value), repr(too_early.value), str(too_early.value)]
+        texts = [text for told in (channel, too_early.value, lost.value) for text in (repr(told), str(told))]
         assert not any(_CREDENTIAL in text for text in texts)
 
     @pytest.mark.parametrize('sequences', [(1, 1), (2,)], ids=['repeated', 'out-of-order'])
@@ -305,14 +301,14 @@ class TestAConnectionThatIsLost:
                 await channel.next()
 
     @pytest.mark.timing(reason='the time a worker has to answer is the behaviour under test')
-    @pytest.mark.parametrize(('ask', 'bound'), [
-        (AgentChannel.where_it_stands, {'probe_secs': 0.2}),
-        (lambda channel: channel.prepare(_SPEC, _NOTHING), {'work_secs': 0.2}),
+    @pytest.mark.parametrize(('ask', 'policy'), [
+        (AgentChannel.where_it_stands, TransportPolicy(probe_secs=0.2)),
+        (lambda channel: channel.prepare(_SPEC, _NOTHING), TransportPolicy(work_secs=0.2)),
     ], ids=['probe', 'work'])
     async def test_a_worker_that_lives_but_does_not_answer_is_told_apart(
-        self, ask: Callable[[AgentChannel], Awaitable[object]], bound: dict[str, float],
+        self, ask: Callable[[AgentChannel], Awaitable[object]], policy: TransportPolicy,
     ) -> None:
-        async with _played(_SPEC, TransportPolicy(**bound)) as (channel, peer):
+        async with _played(_SPEC, policy) as (channel, peer):
             living = asyncio.create_task(_live_on(peer))
             try:
                 with pytest.raises(NoAnswer, match=r'within 0\.2 seconds') as lost:
