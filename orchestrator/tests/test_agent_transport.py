@@ -4,20 +4,43 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
-from collections.abc import Callable
-from typing import Any
+import os
+import shutil
+import traceback
+from collections.abc import Callable, Mapping
 
 import pytest
 from _agent_attempt_fakes import WallClock
+from _agent_frame_relay import Fate, FrameFault
 from _agent_transport_rig import CREDENTIAL, VERDICT, TransportRig, rig, worker_host
-from _agent_worker_peer import input_objects
+from _agent_worker_peer import input_objects, seal_review
 from _fake_ssh import CONNECT_REFUSED
+from _poll_responsive import poll_responsive
 
-from orchestrator.agent_attempt_state import AttemptState, Owner
-from orchestrator.agent_execution import AgentAttemptSpec, AttemptRefused
+from orchestrator.agent_attempt_state import (
+    AttemptRecord,
+    AttemptState,
+    Fenced,
+    FenceReason,
+    LeaseRefused,
+    Owner,
+    Refusal,
+)
+from orchestrator.agent_bootstrap import AgentHostProof
+from orchestrator.agent_collection import CollectedAttempt
+from orchestrator.agent_execution import AgentAttemptSpec, AttemptRefused, AttemptUnresolved
 from orchestrator.agent_inputs import AttemptInputs
 from orchestrator.agent_ledger import AgentLedger
-from orchestrator.agent_protocol import Heartbeat, OutputKind, Phase, ProcessState, Progress
+from orchestrator.agent_object_staging import ObjectStaging
+from orchestrator.agent_protocol import (
+    Heartbeat,
+    OutputKind,
+    Phase,
+    ProcessState,
+    Progress,
+    Side,
+    TransportPolicy,
+)
 from orchestrator.agent_transport import RemoteWork
 from orchestrator.agent_worker_store import WorkerStore
 
@@ -60,14 +83,14 @@ class TestARun:
         work = await rig.leased()
         rig.worker.finishes.clear()
         running = asyncio.create_task(rig.transport().run(work, CREDENTIAL))
-        first = await self._journaled(rig, lambda record: record.progress)
+        first = await _journaled(rig, lambda record: record.progress)
 
         clock.advance(10)
         await rig.worker.say(Heartbeat)
-        renewed = await self._journaled(rig, lambda record: record.deadline != first.deadline)
+        renewed = await _journaled(rig, lambda record: record.deadline != first.deadline)
         clock.advance(10)
         await rig.worker.say(Progress, process=ProcessState.RUNNING, transcript_turns=7, transcript_at=clock.now)
-        noted = await self._journaled(rig, lambda record: record.progress != first.progress)
+        noted = await _journaled(rig, lambda record: record.progress != first.progress)
         rig.worker.finishes.set()
         await running
 
@@ -76,12 +99,12 @@ class TestARun:
         assert noted.progress is not None and noted.progress.event.transcript_turns == 7
         assert noted.deadline == renewed.deadline
 
-    @staticmethod
-    async def _journaled(rig: TransportRig, holds: Callable[[Any], object]) -> Any:
-        """The attempt's record once *holds* is true of it."""
-        while not holds(record := await rig.record()):
-            await asyncio.sleep(0.01)
-        return record
+
+async def _journaled(rig: TransportRig, holds: Callable[[AttemptRecord], object]) -> AttemptRecord:
+    """The attempt's record once *holds* is true of it."""
+    while not holds(record := await rig.record()):
+        await asyncio.sleep(0.01)
+    return record
 
 
 def _with_other_inputs(work: RemoteWork) -> RemoteWork:
@@ -188,3 +211,329 @@ async def test_a_stored_result_ends_the_hosts_run_of_failures(rig: TransportRig)
     await rig.transport().run(await rig.leased(generation=2), CREDENTIAL)
 
     assert (failures, await rig.host_failures()) == (1, 0)
+
+
+def _cut(kind: str, fate: Fate, *, sender: Side = Side.WORKER, nth: int = 1) -> tuple[FrameFault, ...]:
+    return (FrameFault(sender, kind, fate, nth),)
+
+
+async def _unresolved(rig: TransportRig, work: RemoteWork | None = None) -> str:
+    with pytest.raises(AttemptUnresolved) as unresolved:
+        await rig.transport().run(work or await rig.leased(), CREDENTIAL)
+    assert unresolved.value.request_id == rig.ref.request_id
+    return unresolved.value.reason
+
+
+async def _retrieve(rig: TransportRig) -> CollectedAttempt:
+    return await rig.transport().retrieve(rig.ref, by=Owner.RECOVERY, reason='the link was lost')
+
+
+async def _fence(rig: TransportRig) -> FenceReason:
+    record = await rig.record()
+    assert record.owner is Owner.RECOVERY and record.fence is not None
+    return record.fence.event.reason
+
+
+def _verdict_of(result: CollectedAttempt) -> bytes:
+    [verdict] = result.files(OutputKind.VERDICT)
+    return verdict.path.read_bytes()
+
+
+class TestALostConnection:
+    @pytest.mark.parametrize('fate', [Fate.CUT_BEFORE, Fate.CUT_AFTER])
+    async def test_around_the_start_nobody_knows_what_happened(self, rig: TransportRig, fate: Fate) -> None:
+        rig.faults[0] = _cut('start', fate, sender=Side.CONTROLLER)
+        rig.worker.finishes.clear()
+
+        await _unresolved(rig)
+
+        assert (await rig.record()).state is AttemptState.RECONCILING
+        assert await _fence(rig) is FenceReason.CHANNEL_LOST
+        assert await rig.host_failures() == 1
+        assert rig.connections == 1
+
+    async def test_as_the_seal_comes_the_same_request_is_retrieved_after_a_restart(self, rig: TransportRig) -> None:
+        rig.faults[0] = _cut('seal', Fate.CUT_BEFORE)
+        await _unresolved(rig)
+
+        result = await _retrieve(rig)
+
+        assert _verdict_of(result) == VERDICT
+        assert result.identity == rig.spec.identity
+        record = await rig.record()
+        assert (record.state, record.owner) == (AttemptState.STAGED, Owner.RECOVERY)
+        assert rig.phase() is Phase.ACKNOWLEDGED
+        assert rig.kinds().count('start') == 1
+
+    async def test_once_sealed_it_is_asked_once_more_for_what_is_missing(self, rig: TransportRig) -> None:
+        rig.faults[0] = _cut('chunk', Fate.CUT_WITHIN, nth=2)
+        arrived: list[frozenset[str]] = []
+
+        class _Watched(ObjectStaging):
+            def expect(self, sizes: Mapping[str, int]) -> None:
+                super().expect(sizes)
+                arrived.append(self.missing())
+
+        rig.monkeypatch.setattr('orchestrator.agent_collection.ObjectStaging', _Watched)
+        result = await rig.transport().run(await rig.leased(), CREDENTIAL)
+
+        assert _verdict_of(result) == VERDICT
+        assert rig.connections == 2
+        assert [len(missing) for missing in arrived] == [3, 2]
+        assert (await rig.record()).owner is Owner.WORKFLOW
+
+    async def test_a_second_loss_leaves_it_to_recovery(self, rig: TransportRig) -> None:
+        rig.faults[0] = rig.faults[1] = _cut('chunk', Fate.CUT_WITHIN)
+
+        await _unresolved(rig)
+
+        assert ((await rig.record()).state, await _fence(rig)) == (AttemptState.SEALED, FenceReason.CHANNEL_LOST)
+        assert rig.connections == 2
+        assert _verdict_of(await _retrieve(rig)) == VERDICT
+
+    @pytest.mark.parametrize('fault', [
+        _cut('acknowledge', Fate.CUT_BEFORE, sender=Side.CONTROLLER), _cut('status', Fate.CUT_BEFORE, nth=2),
+    ], ids=['receipt', 'its-answer'])
+    async def test_around_the_receipt_the_result_counts(
+        self, rig: TransportRig, fault: tuple[FrameFault, ...],
+    ) -> None:
+        rig.faults[0] = fault
+
+        result = await rig.transport().run(await rig.leased(), CREDENTIAL)
+
+        assert _verdict_of(result) == VERDICT
+        assert (await rig.record()).state is AttemptState.STAGED
+
+    @pytest.mark.parametrize('fault', [_cut('chunk', Fate.GARBLED), _cut('chunk', Fate.REPEATED)],
+                             ids=['garbled', 'repeated'])
+    async def test_bytes_that_were_changed_on_the_way_are_no_result(
+        self, rig: TransportRig, fault: tuple[FrameFault, ...],
+    ) -> None:
+        rig.faults[0] = fault
+
+        await _unresolved(rig)
+
+        assert (await rig.record()).stored is None
+        assert 'acknowledge' not in rig.kinds()
+        assert rig.connections == 1
+
+    async def test_another_manifest_than_the_journaled_one_is_no_result(self, rig: TransportRig) -> None:
+        rig.faults[0] = _cut('chunk', Fate.CUT_BEFORE)
+        rig.faults[1] = _cut('status', Fate.CUT_BEFORE)
+        await _unresolved(rig)
+        attempt = rig.spooled()
+        assert attempt is not None
+        shutil.rmtree(attempt.workspace_dir.parent)
+        seal_review(WorkerStore(rig.spool).admit(rig.spec), {'markup_outbox/forged': b'forged'})
+
+        with pytest.raises(AttemptUnresolved, match='manifest_digest'):
+            await _retrieve(rig)
+
+        assert (await rig.record()).stored is None
+        assert 'acknowledge' not in rig.kinds()
+
+
+class TestRetrieving:
+    async def test_an_attempt_that_never_started_is_ended_and_may_run_here(self, rig: TransportRig) -> None:
+        rig.faults[0] = _cut('start', Fate.CUT_BEFORE, sender=Side.CONTROLLER)
+        await _unresolved(rig)
+
+        with pytest.raises(AttemptRefused, match='the link was lost'):
+            await _retrieve(rig)
+
+        assert (await rig.record()).state is AttemptState.RELEASED
+        with pytest.raises(AttemptRefused, match='the link was lost'):
+            await _retrieve(rig)
+        assert rig.connections == 2
+
+    async def test_one_that_does_not_stop_in_time_is_collected_later(self, rig: TransportRig) -> None:
+        rig.policy = TransportPolicy(probe_secs=0.5)
+        rig.faults[0] = _cut('start', Fate.CUT_AFTER, sender=Side.CONTROLLER)
+        rig.worker.finishes.clear()
+        rig.worker.heeds_cancel = False
+        await _unresolved(rig)
+        await poll_responsive(lambda: rig.phase() is Phase.RUNNING, label='the agent to run')
+
+        with pytest.raises(AttemptUnresolved, match='still runs'):
+            await _retrieve(rig)
+        record, attempt = await rig.record(), rig.spooled()
+        await rig.worker.end()
+
+        assert record.last_answer is not None and record.last_answer.event.process is ProcessState.RUNNING
+        assert attempt is not None and attempt.record().cancel_reason == 'the link was lost'
+        assert _verdict_of(await _retrieve(rig)) == VERDICT
+
+    async def test_a_host_that_is_gone_is_a_probe_nobody_answered(self, rig: TransportRig) -> None:
+        rig.faults[0] = _cut('seal', Fate.CUT_BEFORE)
+        await _unresolved(rig)
+        rig.unreachable = CONNECT_REFUSED
+
+        for _ in range(2):
+            with pytest.raises(AttemptUnresolved, match=CONNECT_REFUSED):
+                await _retrieve(rig)
+
+        assert (await rig.record()).unanswered_probes == 2
+        assert await rig.host_failures() == 3
+
+    async def test_another_machine_in_its_place_answers_nothing(self, rig: TransportRig) -> None:
+        rig.faults[0] = _cut('seal', Fate.CUT_BEFORE)
+        await _unresolved(rig)
+        rig.worker.identity = rig.worker.identity.model_copy(update={'machine_id': 'b' * 32})
+
+        with pytest.raises(AttemptUnresolved, match='machine_id'):
+            await _retrieve(rig)
+
+        assert (await rig.record()).unanswered_probes == 1
+        assert rig.kinds()[-1] == 'inspect'
+
+    async def test_a_worker_that_does_not_know_it_says_so_to_the_journal(self, rig: TransportRig) -> None:
+        rig.faults[0] = _cut('start', Fate.CUT_BEFORE, sender=Side.CONTROLLER)
+        await _unresolved(rig)
+        attempt = rig.spooled()
+        assert attempt is not None
+        shutil.rmtree(attempt.workspace_dir.parent)
+
+        with pytest.raises(AttemptUnresolved, match='does not know'):
+            await _retrieve(rig)
+
+        record = await rig.record()
+        assert record.last_answer is not None and record.last_answer.event.process is ProcessState.NOT_STARTED
+        assert record.state is AttemptState.RECONCILING
+
+    async def test_a_stored_result_needs_no_worker(self, rig: TransportRig) -> None:
+        result = await rig.transport().run(await rig.leased(), CREDENTIAL)
+        rig.unreachable = CONNECT_REFUSED
+
+        assert await _retrieve(rig) == result
+        assert rig.connections == 1
+
+    async def test_an_attempt_its_workflow_still_has_is_left_alone(self, rig: TransportRig) -> None:
+        work = await rig.leased()
+        rig.worker.finishes.clear()
+        running = asyncio.create_task(rig.transport().run(work, CREDENTIAL))
+        await poll_responsive(lambda: rig.phase() is Phase.RUNNING, label='the agent to run')
+
+        with pytest.raises(LeaseRefused) as refused:
+            await _retrieve(rig)
+        rig.worker.finishes.set()
+
+        assert refused.value.code is Refusal.NOT_OWNER
+        assert _verdict_of(await running) == VERDICT
+        assert 'cancel' not in rig.kinds()
+
+
+class TestTheEndOfTheWorkflowsTurn:
+    async def test_what_recovery_took_over_the_run_does_not_publish(self, rig: TransportRig) -> None:
+        work = await rig.leased()
+        rig.worker.finishes.clear()
+        running = asyncio.create_task(rig.transport().run(work, CREDENTIAL))
+        await _journaled(rig, lambda record: record.progress)
+
+        await rig.ledger.apply(
+            rig.ref, Fenced(reason=FenceReason.LEASE_EXPIRED, detail='overdue'), by=Owner.RECOVERY)
+        result = await _retrieve(rig)
+
+        with pytest.raises(AttemptUnresolved):
+            await running
+        record = await rig.record()
+        assert record.fence is not None and record.fence.event.reason is FenceReason.LEASE_EXPIRED
+        assert (record.state, _verdict_of(result)) == (AttemptState.STAGED, VERDICT)
+
+    async def test_a_cancelled_run_is_fenced_and_its_worker_told_to_stop(self, rig: TransportRig) -> None:
+        work = await rig.leased()
+        rig.worker.finishes.clear()
+        running = asyncio.create_task(rig.transport().run(work, CREDENTIAL))
+        await _journaled(rig, lambda record: record.progress)
+
+        running.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await running
+
+        assert await _fence(rig) is FenceReason.CANCELLED
+        assert rig.kinds()[-1] == 'cancel'
+        assert _verdict_of(await _retrieve(rig)) == VERDICT
+
+    async def test_one_cancelled_before_its_start_is_released(self, rig: TransportRig) -> None:
+        work = await rig.leased()
+        asked = asyncio.Event()
+
+        async def never(_target: object) -> AgentHostProof:
+            asked.set()
+            await asyncio.Event().wait()
+            raise AssertionError('unreachable')
+
+        running = asyncio.create_task(rig.transport(preflight=never).run(work, CREDENTIAL))
+        await asked.wait()
+        running.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await running
+
+        assert (await rig.record()).state is AttemptState.RELEASED
+
+    @pytest.mark.skipif(os.geteuid() == 0, reason='root writes anywhere')
+    async def test_a_disk_that_takes_nothing_costs_no_result(self, rig: TransportRig) -> None:
+        rig.results.mkdir(mode=0o500)
+
+        await _unresolved(rig)
+        fence = await _fence(rig)
+        rig.results.chmod(0o700)
+
+        assert fence is FenceReason.DELIVERY_FAILED
+        assert 'acknowledge' not in rig.kinds()
+        assert await rig.host_failures() == 0
+        assert _verdict_of(await _retrieve(rig)) == VERDICT
+
+    async def test_a_lease_that_ran_out_is_fenced_as_that(self, rig: TransportRig) -> None:
+        clock = WallClock()
+        rig.ledger = AgentLedger(rig.ledger.db_path, wall_time_source=clock)
+        work = await rig.leased()
+        rig.worker.finishes.clear()
+        running = asyncio.create_task(rig.transport().run(work, CREDENTIAL))
+        await _journaled(rig, lambda record: record.progress)
+
+        clock.advance(3600)
+        await rig.worker.say(Heartbeat)
+
+        with pytest.raises(AttemptUnresolved, match='expired'):
+            await running
+        assert await _fence(rig) is FenceReason.LEASE_EXPIRED
+        assert rig.kinds()[-1] == 'cancel'
+
+    async def test_a_journal_that_cannot_be_written_resolves_nothing(self, rig: TransportRig) -> None:
+        work = await rig.leased()
+        rig.worker.finishes.clear()
+        running = asyncio.create_task(rig.transport().run(work, CREDENTIAL))
+        await _journaled(rig, lambda record: record.progress)
+
+        rig.ledger.db_path.write_bytes(b'no longer a journal' * 1000)
+        for stale in ('-wal', '-shm'):
+            rig.ledger.db_path.with_name(rig.ledger.db_path.name + stale).unlink(missing_ok=True)
+        await rig.worker.say(Heartbeat)
+
+        with pytest.raises(AttemptUnresolved, match='journal'):
+            await running
+
+    async def test_a_lease_can_be_run_once(self, rig: TransportRig) -> None:
+        work = await rig.leased()
+        result = await rig.transport().run(work, CREDENTIAL)
+
+        assert 'staged' in await _unresolved(rig, work)
+        assert await _retrieve(rig) == result
+        assert (await rig.record()).fence is None
+
+
+@pytest.mark.security_invariant
+async def test_the_credential_is_in_no_text_even_if_ssh_repeats_it(
+    rig: TransportRig, caplog: pytest.LogCaptureFixture,
+) -> None:
+    rig.faults[0] = _cut('seal', Fate.CUT_BEFORE)
+    rig.last_words = f'debug1: received {CREDENTIAL}'
+
+    with pytest.raises(AttemptUnresolved) as unresolved:
+        await rig.transport().run(await rig.leased(), CREDENTIAL)
+
+    reported = ''.join(traceback.format_exception(unresolved.value))
+    assert 'debug1: received' in unresolved.value.reason
+    assert CREDENTIAL not in reported and CREDENTIAL not in caplog.text
+    for file in (path for path in rig.host.root.rglob('*') if path.is_file()):
+        assert CREDENTIAL.encode() not in file.read_bytes(), file

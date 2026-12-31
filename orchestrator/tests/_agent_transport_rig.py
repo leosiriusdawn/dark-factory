@@ -13,11 +13,11 @@ import asyncio
 import contextlib
 import socket
 import subprocess
-from collections.abc import AsyncIterator, Mapping
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, TypeAlias
 
 import pytest
 import pytest_asyncio
@@ -72,6 +72,8 @@ from orchestrator.deployed_sha import DeployedSha
 from orchestrator.gate_deployment import run_captured
 
 __all__ = ['CREDENTIAL', 'VERDICT', 'ScriptedWorker', 'TransportRig', 'rig', 'worker_host']
+
+Preflight: TypeAlias = Callable[[AgentHostTarget], Awaitable[AgentHostProof]]
 
 CREDENTIAL = 'sk-ant-oat01-the-credential-of-this-run'
 VERDICT = b'{"role": "reviewer_comprehensive", "verdict": "PASS"}'
@@ -193,6 +195,7 @@ class ScriptedWorker:
 class TransportRig:
     host: WorkerHost
     ssh: FakeSsh
+    monkeypatch: pytest.MonkeyPatch
     repository: Path
     """The bare repository of the project on the host."""
     ledger: AgentLedger
@@ -200,6 +203,8 @@ class TransportRig:
     refuses_preflight: bool = False
     unreachable: str | None = None
     """What ssh says instead of connecting."""
+    last_words: str = ''
+    """What ssh adds when a connection is lost."""
     faults: dict[int, tuple[FrameFault, ...]] = field(default_factory=dict)
     """What goes wrong on the first connection (0), the second and so on."""
     seen: list[tuple[str, AttemptState]] = field(default_factory=list)
@@ -241,11 +246,11 @@ class TransportRig:
         await self.ledger.acquire(self.spec, host_binding(self.target), slots=1)
         return RemoteWork(spec=self.spec, inputs=inputs, target=self.target)
 
-    def transport(self) -> AgentTransport:
+    def transport(self, *, preflight: Preflight | None = None) -> AgentTransport:
         """A new one over the same files, as after a restart."""
         return AgentTransport(
             self.ledger, ResultStore(self.results), project_root=self.host.checkouts.controller,
-            preflight=self._preflight, connect=self._connect, run_command=self._run_command, policy=self.policy)
+            preflight=preflight or self._preflight, connect=self._connect, run_command=self._run_command, policy=self.policy)
 
     async def record(self) -> AttemptRecord:
         return await self.ledger.attempt(self.ref)
@@ -313,6 +318,8 @@ class TransportRig:
         serving = asyncio.create_task(self._serve(number, theirs))
         try:
             yield ours
+        except ConnectionError as lost:
+            raise WorkerLost(f'{lost}; {self.last_words}') from lost
         finally:
             await ours.close()
             await asyncio.gather(relaying, serving)
@@ -332,7 +339,8 @@ async def rig(worker_host: WorkerHost, monkeypatch: pytest.MonkeyPatch) -> Async
     repository = root / 'host-project.git'
     subprocess.run(['git', 'init', '-q', '--bare', str(repository)], check=True)
     built = TransportRig(
-        host=worker_host, ssh=install_fake_ssh(root / 'ssh', monkeypatch), repository=repository,
+        host=worker_host, ssh=install_fake_ssh(root / 'ssh', monkeypatch), monkeypatch=monkeypatch,
+        repository=repository,
         ledger=AgentLedger(root / 'agent_attempts.db'))
     yield built
     await built.worker.end()
