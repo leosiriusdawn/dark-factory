@@ -25,7 +25,6 @@ from typing import Any, Final
 
 from fused_memory.config.triage_audit import TriageAuditConfig
 from fused_memory.config.triage_rollout import TriageRolloutConfig
-from fused_memory.maintenance.triage_audit import AUDITED_PHASES
 from fused_memory.maintenance.triage_audit_ledger import (
     AuditLedger,
     AuditLedgerFault,
@@ -33,6 +32,8 @@ from fused_memory.maintenance.triage_audit_ledger import (
     RunOutcome,
     RunRecord,
 )
+from fused_memory.maintenance.triage_reader_proof import recently_proven
+from fused_memory.maintenance.triage_readers import ReaderId
 from fused_memory.server.triage_candidate import CANDIDATE_POLICY_DIGEST
 from fused_memory.services.triage_control_store import TriageControlStore, TriageControlUnavailable
 from fused_memory.services.triage_controls import Beat, FaultRecord, Pulse, StopFlag
@@ -126,6 +127,8 @@ class WatchFinding(StrEnum):
     QUEUE_PRESSURE = 'queue_pressure'
     EXPIRED_HOLDS = 'expired_holds'
     AUDIT_STALE = 'audit_stale'
+    #: Its subject is a blind reader with no proof the day-seven gate would accept; BASELINE only.
+    READERS_UNPROVEN = 'readers_unproven'
     AWAITING_DEPLOYMENT = 'awaiting_deployment'
     COMMISSIONING_OVERDUE = 'commissioning_overdue'
     RELEASE_MISMATCH = 'release_mismatch'
@@ -145,6 +148,7 @@ SEVERITY: Final[Mapping[WatchFinding, Severity]] = MappingProxyType({
     WatchFinding.QUEUE_PRESSURE: Severity.NOTICE,
     WatchFinding.EXPIRED_HOLDS: Severity.ALERT,
     WatchFinding.AUDIT_STALE: Severity.ALERT,
+    WatchFinding.READERS_UNPROVEN: Severity.ALERT,
     WatchFinding.AWAITING_DEPLOYMENT: Severity.NOTICE,
     WatchFinding.COMMISSIONING_OVERDUE: Severity.ALERT,
     WatchFinding.RELEASE_MISMATCH: Severity.ALERT,
@@ -190,6 +194,8 @@ class RolloutStatus:
     beats: Mapping[Pulse, Beat] = field(default_factory=dict)
     release_first_seen: datetime | None = None
     audit_runs: tuple[RunRecord, ...] = ()
+    #: When each reader was last proven in a BASELINE epoch; ``None`` in any other, or when the ledger could not say.
+    reader_proofs: Mapping[ReaderId, datetime] | None = None
     undelivered_alerts: int = 0
     #: Each store that could not answer, by name, with its reason, in the order found.
     unavailable: Mapping[str, StoreFault] = field(default_factory=dict)
@@ -310,6 +316,13 @@ async def _controls(
     return read
 
 
+def _audit(ledger: AuditLedger, epoch: EpochState | None) -> dict[str, Any]:
+    read: dict[str, Any] = {'audit_runs': ledger.last_runs(limit=_RUNS_READ)}
+    if epoch is not None and epoch.phase is Phase.BASELINE:
+        read['reader_proofs'] = ledger.reader_proofs(epoch.epoch_id)
+    return read
+
+
 async def read_status(
     store: TriageStore,
     control: TriageControlStore,
@@ -333,7 +346,7 @@ async def read_status(
         unavailable[STORE_CONTROL] = exc.reason
     if audit_ledger is not None:
         try:
-            read['audit_runs'] = await asyncio.to_thread(audit_ledger.last_runs, limit=_RUNS_READ)
+            read.update(await asyncio.to_thread(_audit, audit_ledger, read.get('epoch')))
         except AuditLedgerUnavailable as exc:
             unavailable[STORE_AUDIT] = exc.reason
     return RolloutStatus(
@@ -346,18 +359,23 @@ async def read_status(
     )
 
 
-def _last_finished(runs: tuple[RunRecord, ...]) -> RunRecord | None:
-    return next((run for run in runs if run.finished_at is not None), None)
+def _last_finished(runs: tuple[RunRecord, ...], epoch: EpochState) -> RunRecord | None:
+    """The newest run finished since *epoch* was armed; an earlier one says nothing of its audit lane."""
+    return next((run for run in runs if run.finished_at is not None and run.finished_at >= epoch.armed_at), None)
 
 
 def audit_due(status: RolloutStatus) -> bool:
-    """Whether the scheduled audit should run now: a live audited phase, its interval spent, no run in flight."""
+    """Whether the scheduled audit should run now: a live epoch, its interval spent, no run in flight.
+
+    Every live phase has a scheduled run: BASELINE's proves the blind readers
+    live, the others' audit the separations.
+    """
     epoch = status.epoch
-    if epoch is None or epoch.phase not in AUDITED_PHASES or status.stop is not None:
+    if epoch is None or not status.live or status.stop is not None:
         return False
     deadline = timedelta(seconds=status.audit_deadline_seconds)
     in_flight = next((run for run in status.audit_runs if run.finished_at is None), None)
-    finished = _last_finished(status.audit_runs)
+    finished = _last_finished(status.audit_runs, epoch)
     running = in_flight is not None and (finished is None or in_flight.started_at >= finished.started_at)
     if running and in_flight is not None and status.now - in_flight.started_at < deadline:
         return False
@@ -366,15 +384,33 @@ def audit_due(status: RolloutStatus) -> bool:
     return status.now - finished.finished_at >= timedelta(seconds=status.config.audit_interval_seconds)
 
 
+def _audit_grace(status: RolloutStatus) -> timedelta:
+    """How long the audit lane may go without a result before it is a finding: two runs fall due in it."""
+    return timedelta(seconds=2 * status.config.audit_interval_seconds)
+
+
 def _audit_stale(status: RolloutStatus) -> bool:
     epoch = status.epoch
-    if epoch is None or epoch.phase not in AUDITED_PHASES:
+    if epoch is None or not status.live:
         return False
-    finished = _last_finished(status.audit_runs)
+    finished = _last_finished(status.audit_runs, epoch)
     if finished is not None and finished.outcome is RunOutcome.FAILED:
         return True
     reference = epoch.phase_started_at if finished is None or finished.finished_at is None else finished.finished_at
-    return status.now - reference > timedelta(seconds=2 * status.config.audit_interval_seconds)
+    return status.now - reference > _audit_grace(status)
+
+
+def _unproven_readers(status: RolloutStatus) -> list[Finding]:
+    """Each reader the day-seven gate would find unproven now, once a baseline's first runs have had their chance.
+
+    AUDIT_STALE cannot say it: a run that is REFUSED or DISABLED, or whose
+    reader keeps faulting, finished on time all the same.
+    """
+    epoch, proofs = status.epoch, status.reader_proofs
+    if epoch is None or proofs is None or status.now - epoch.phase_started_at <= _audit_grace(status):
+        return []
+    proven = recently_proven(proofs, status.now)
+    return [Finding(WatchFinding.READERS_UNPROVEN, reader.value) for reader in ReaderId if reader not in proven]
 
 
 def _liveness(status: RolloutStatus) -> list[Finding]:
@@ -444,5 +480,6 @@ def watch_findings(status: RolloutStatus) -> tuple[Finding, ...]:
         findings.append(Finding(WatchFinding.EXPIRED_HOLDS))
     if _audit_stale(status):
         findings.append(Finding(WatchFinding.AUDIT_STALE))
+    findings += _unproven_readers(status)
     findings += _renderers(status)
     return tuple(findings)

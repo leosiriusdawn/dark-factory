@@ -19,8 +19,11 @@ from _triage_audit_fixtures import TrialBuilder
 from fused_memory.config.triage_audit import TriageAuditConfig
 from fused_memory.config.triage_rollout import TriageRolloutConfig
 from fused_memory.maintenance.triage_audit_ledger import AuditLedger, RunOutcome, ledger_path
+from fused_memory.maintenance.triage_reader_proof import READER_PROOF_RECENCY
+from fused_memory.maintenance.triage_readers import ReaderId
 from fused_memory.maintenance.triage_rollout_status import (
     STATUS_VERSION,
+    STORE_AUDIT,
     STORE_CONTROL,
     STORE_EVIDENCE,
     UNVERSIONED_WITNESSES,
@@ -51,6 +54,7 @@ T0 = datetime(2026, 12, 1, 9, 0, tzinfo=UTC)
 RELEASE = 'write-triage-v1'
 CONFIG = TriageRolloutConfig()
 AUDIT = TriageAuditConfig()
+INTERVAL = timedelta(seconds=CONFIG.audit_interval_seconds)
 CHILD_TEXT = 'zebra-quill status child note body'
 
 
@@ -80,6 +84,11 @@ class Rig:
             assert moved.state is not None, moved.refusal
             state = moved.state
         return state
+
+    def finished_run(self, run_id: str, at: datetime, outcome: RunOutcome = RunOutcome.COMPLETED) -> None:
+        """An audit run that began and finished at *at*."""
+        self.ledger.begin_run(run_id, at=at)
+        self.ledger.finish_run(run_id, outcome, {}, at=at)
 
     async def status(self, now: datetime, *, config: TriageRolloutConfig = CONFIG, **kwargs):
         return await read_status(
@@ -197,11 +206,58 @@ class TestPressure:
 
 class TestAuditScheduling:
     @pytest.mark.asyncio
-    async def test_baseline_is_never_due(self, rig: Rig):
+    async def test_a_baseline_is_due_once_armed_and_again_after_each_interval(self, rig: Rig):
         await rig.arm()
-        await rig.beat_alive(T0 + timedelta(days=3))
+        assert audit_due(await rig.status(T0)) is True
 
-        assert audit_due(await rig.status(T0 + timedelta(days=3))) is False
+        rig.finished_run('run-1', T0 + timedelta(minutes=5))
+
+        assert audit_due(await rig.status(T0 + INTERVAL)) is False
+        assert audit_due(await rig.status(T0 + INTERVAL + timedelta(minutes=6))) is True
+
+    @pytest.mark.asyncio
+    async def test_a_baseline_whose_audit_lane_is_dead_is_stale(self, rig: Rig):
+        await rig.arm()
+        assert WatchFinding.AUDIT_STALE not in _findings(await rig.status(T0 + 2 * INTERVAL))
+        late = T0 + 2 * INTERVAL + timedelta(minutes=1)
+        assert WatchFinding.AUDIT_STALE in _findings(await rig.status(late))
+
+        rig.finished_run('run-1', late)
+
+        assert WatchFinding.AUDIT_STALE not in _findings(await rig.status(late))
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('outcome', [RunOutcome.COMPLETED, RunOutcome.FAILED])
+    async def test_a_run_from_before_the_epoch_was_armed_says_nothing_of_its_lane(self, rig: Rig, outcome):
+        rig.finished_run('an-earlier-epochs', T0 - timedelta(days=9), outcome)
+        rig.finished_run('just-before-arming', T0 - timedelta(minutes=5), outcome)
+        await rig.arm()
+
+        status = await rig.status(T0 + timedelta(minutes=1))
+
+        assert audit_due(status) is True
+        assert WatchFinding.AUDIT_STALE not in _findings(status)
+
+    @pytest.mark.asyncio
+    async def test_a_baseline_under_a_standing_stop_is_not_due(self, rig: Rig):
+        state = await rig.arm()
+        await rig.control.latch_stop(StopFlag(
+            epoch_id=state.epoch_id, cause=TransitionCause.OPERATOR_STOP, reason=StopReason.OPERATOR,
+            at=T0, report_id='report-stop',
+        ))
+
+        assert audit_due(await rig.status(T0)) is False
+
+    @pytest.mark.asyncio
+    async def test_a_stopped_epoch_is_not_due(self, rig: Rig):
+        state = await rig.arm()
+        stopped = await rig.store.transition(TransitionRequest(
+            epoch_id=state.epoch_id, expected_version=state.version, target=Phase.STOPPED,
+            cause=TransitionCause.OPERATOR_STOP, at=T0,
+        ))
+        assert stopped.applied, stopped.refusal
+
+        assert audit_due(await rig.status(T0)) is False
 
     @pytest.mark.asyncio
     async def test_an_audited_phase_is_due_after_the_interval(self, rig: Rig):
@@ -238,6 +294,59 @@ class TestAuditScheduling:
         rig.ledger.begin_run('run-2', at=old)
         rig.ledger.finish_run('run-2', RunOutcome.FAILED, {}, at=old)
         assert WatchFinding.AUDIT_STALE in _findings(await rig.status(old + timedelta(minutes=1)))
+
+
+def _unproven(status) -> list[str | None]:
+    return [f.subject for f in watch_findings(status) if f.finding is WatchFinding.READERS_UNPROVEN]
+
+
+class TestBaselineReaderProofs:
+    """A baseline's audit lane can run on time and still prove nothing; the readers' own finding says so."""
+
+    @pytest.mark.asyncio
+    async def test_a_lane_that_runs_and_proves_nothing_alerts_once_two_runs_were_due(self, rig: Rig):
+        await rig.arm()
+        rig.finished_run('run-1', T0 + timedelta(minutes=5))
+        rig.finished_run('run-2', T0 + INTERVAL + timedelta(minutes=5), RunOutcome.REFUSED)
+        assert _unproven(await rig.status(T0 + 2 * INTERVAL)) == []
+
+        status = await rig.status(T0 + 2 * INTERVAL + timedelta(minutes=1))
+
+        assert _unproven(status) == [reader.value for reader in ReaderId]
+        assert {f.severity for f in watch_findings(status) if f.finding is WatchFinding.READERS_UNPROVEN} == {
+            Severity.ALERT,
+        }
+        assert WatchFinding.AUDIT_STALE not in _findings(status)
+
+    @pytest.mark.asyncio
+    async def test_each_reader_stands_on_its_own_proof_until_it_lapses(self, rig: Rig):
+        state = await rig.arm()
+        proven = T0 + timedelta(days=3)
+        rig.ledger.record_reader_proof(state.epoch_id, ReaderId.OPUS, at=proven)
+        assert _unproven(await rig.status(proven)) == [ReaderId.ASTRA.value]
+
+        rig.ledger.record_reader_proof(state.epoch_id, ReaderId.ASTRA, at=proven + timedelta(hours=1))
+
+        assert _unproven(await rig.status(proven + READER_PROOF_RECENCY)) == []
+        assert _unproven(await rig.status(proven + READER_PROOF_RECENCY + timedelta(minutes=1))) == [
+            ReaderId.OPUS.value,
+        ]
+
+    @pytest.mark.asyncio
+    async def test_a_phase_whose_separations_are_audited_needs_no_proof(self, rig: Rig):
+        await rig.arm(to=Phase.SHADOW)
+
+        assert _unproven(await rig.status(T0 + timedelta(days=3))) == []
+
+    @pytest.mark.asyncio
+    async def test_an_unreadable_audit_ledger_says_nothing_of_the_readers(self, rig: Rig):
+        await rig.arm()
+        rig.ledger.close()
+
+        status = await rig.status(T0 + timedelta(days=3))
+
+        assert STORE_AUDIT in status.unavailable
+        assert _unproven(status) == []
 
 
 class TestCommissioning:

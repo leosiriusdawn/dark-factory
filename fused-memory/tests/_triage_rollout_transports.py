@@ -96,14 +96,20 @@ _READER_REPLIES: Mapping[str, str] = {
 
 
 class MarkedReader:
-    """One blind reader's transport: a separated link was wrong unless the note is marked useful to this reader."""
+    """One blind reader's transport: a separated link was wrong unless the note is marked useful to this reader.
+
+    *fault* is raised in place of every answer while it is set.
+    """
 
     def __init__(self, reader: ReaderId) -> None:
         self._useful = useful_marker(reader)
+        self.fault: BaseException | None = None
 
     async def __call__(
         self, *, model: str, system: str, user: str, max_output_tokens: int, timeout: float,
     ) -> ReaderReply:
+        if self.fault is not None:
+            raise self.fault
         text = fill(_READER_REPLIES[question_of(system)], user)
         if self._useful in user:
             text = text.replace(f'"{Verdict.RELATED}"', f'"{Verdict.SAME}"')

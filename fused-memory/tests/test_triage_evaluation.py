@@ -17,7 +17,6 @@ import asyncio
 import contextlib
 import dataclasses
 import json
-import sys
 from collections.abc import AsyncIterator
 from dataclasses import dataclass
 from datetime import datetime, timedelta
@@ -28,16 +27,21 @@ import pytest
 import pytest_asyncio
 from _triage_audit_fixtures import (
     CHILD_TEXT,
+    FAKE_RENDERER,
     PARENT_TEXT,
     SWEEP_MODEL,
     SWEEP_PROMPT_SHA256,
     T0,
     LinkHealBuilder,
+    NoSiblings,
     ReplayReaderCall,
     SettableClock,
     SweptLink,
     TrialBuilder,
+    answering_readers,
+    reader_route,
     tagged,
+    throttled_reader,
     trial_measures,
 )
 from _triage_observer_fixtures import POLICY, shadow_store, store_at
@@ -51,11 +55,11 @@ from fused_memory.maintenance.triage_audit import (
     AuditExpectations,
     AuditRefusal,
     ControlSampler,
+    RunReport,
     run_audit,
     survey_epoch,
 )
 from fused_memory.maintenance.triage_audit_ledger import AuditLedger, ledger_path
-from fused_memory.maintenance.triage_audit_render import RendererCommand
 from fused_memory.maintenance.triage_cohort import (
     Arm,
     CohortOp,
@@ -74,7 +78,7 @@ from fused_memory.maintenance.triage_gates import (
     RolloutDecision,
     evaluate_rollout,
 )
-from fused_memory.maintenance.triage_readers import QUESTIONS_DIGEST, ReaderId, ReaderRoute
+from fused_memory.maintenance.triage_readers import QUESTIONS_DIGEST, ReaderFault, ReaderId
 from fused_memory.maintenance.triage_rollout_status import read_status
 from fused_memory.maintenance.triage_sweep_evidence import AdjudicatorFingerprint
 from fused_memory.server.triage_evaluation import (
@@ -123,43 +127,11 @@ KEEP = ObservedAction.KEEP
 STANDALONE = ObservedAction.STANDALONE
 PREVIEW = ObservedAction.STANDALONE_WITH_PREVIEW
 
-#: A fast stand-in for the δ2 command, as ``test_triage_audit.py`` uses: the same reply shape and witness.
-FAKE_RENDERER_SOURCE = r"""
-import json, sys
-document = json.load(sys.stdin)
-shown = []
-for section in document['sections']:
-    for entry in json.loads(section['reply'])['results']:
-        shown.append(entry.get('content') or '')
-        shown.extend(
-            '- [Related note (separate record) · %s · %s] %s' % (
-                note.get('id'), note.get('created_at') or 'undated', note.get('content') or '',
-            )
-            for note in entry.get('related_notes') or ()
-        )
-print(json.dumps({'renderer': {'related_notes': 1}, 'context': '\n'.join(shown)}))
-"""
-FAKE_RENDERER = RendererCommand(argv=(sys.executable, '-c', FAKE_RENDERER_SOURCE), timeout=30.0)
-
 #: Both readers' resolved membership answers on a plain separation.
 ANSWERS = {
     ReaderId.OPUS: ReaderAnswers(membership=Verdict.RELATED),
     ReaderId.ASTRA: ReaderAnswers(membership=Verdict.UNRELATED),
 }
-
-
-class NoSiblings:
-    """A SiblingSource for earlier records with no existing children."""
-
-    async def grouped_block(self, project_id: str, earlier_id: str):
-        return None
-
-
-def reader_route(reader: ReaderId) -> ReaderRoute:
-    return ReaderRoute(
-        reader=reader, base_url=None, api_key='synthetic-key',
-        call_timeout_seconds=30.0, throttle_floor_seconds=60.0,
-    )
 
 
 def swept(write_key: str, *, verdict: Verdict = Verdict.UNRELATED) -> SweptLink:
@@ -788,6 +760,114 @@ class TestMeasuredHealth:
 
         assert health.fail_open == FailOpenCounts(attempts=3, fail_opens=1)
         assert health.control_fail_open == FailOpenCounts(attempts=2, fail_opens=1)
+
+
+#: When a baseline's deciding evaluation falls, and its last scheduled audit run before it.
+DAY_SEVEN = T0 + timedelta(days=STEADY_DAYS)
+LAST_AUDIT = DAY_SEVEN - timedelta(hours=2)
+
+
+async def audited(rig: Rig, calls: dict[ReaderId, ReplayReaderCall], at: datetime) -> RunReport:
+    """The rig's scheduled audit run at *at*, its readers answering on *calls*."""
+    rig.clock.now = at
+    return await run_audit(rig.deps(calls=calls), now=at, deadline=at + timedelta(hours=1))
+
+
+def prove(rig: Rig, at: datetime = LAST_AUDIT, *, epoch_id: str | None = None) -> None:
+    """Both readers proven at *at*, in the rig's epoch unless *epoch_id* names another."""
+    for reader in ReaderId:
+        rig.audit.record_reader_proof(epoch_id or rig.epoch.epoch_id, reader, at=at)
+
+
+async def readers_live(rig: Rig, at: datetime = DAY_SEVEN, **overrides) -> bool:
+    return Component.READERS in (await rig.inputs(**overrides).collect(rig.epoch, at)).liveness
+
+
+class TestBaselineReaders:
+    """The day-seven gate needs both blind readers proven live, and no audit asks them about a baseline's separations."""
+
+    @pytest.mark.asyncio
+    @pytest.mark.defect('followup:15666:2f884a7e50eb77dd')
+    async def test_both_readers_answering_are_live_on_day_seven(self, baseline_rig):
+        report = await audited(baseline_rig, answering_readers(), LAST_AUDIT)
+
+        inputs = await baseline_rig.inputs().collect(baseline_rig.epoch, DAY_SEVEN)
+
+        assert Component.READERS in inputs.liveness, report
+        findings = evaluate_rollout(inputs).findings
+        assert Component.READERS not in {finding.component for finding in findings}
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('failing', [
+        pytest.param({ReaderId.ASTRA: throttled_reader(ReaderId.ASTRA)}, id='route-fault'),
+        # Its recorded HARM reply quotes a passage the synthetic pair does not contain.
+        pytest.param({ReaderId.OPUS: ReplayReaderCall.answering('opus')}, id='answer-fault'),
+    ])
+    async def test_a_failing_reader_is_not_live_on_day_seven(self, baseline_rig, failing):
+        await audited(baseline_rig, answering_readers() | failing, LAST_AUDIT)
+
+        inputs = await baseline_rig.inputs().collect(baseline_rig.epoch, DAY_SEVEN)
+
+        assert Component.READERS not in inputs.liveness
+        assert GateFinding(
+            GateReason.MISSING_INSTRUMENTATION, component=Component.READERS,
+        ) in evaluate_rollout(inputs).findings
+
+    @pytest.mark.asyncio
+    async def test_a_proof_counts_for_a_day_and_each_reader_needs_its_own(self, baseline_rig):
+        prove(baseline_rig, DAY_SEVEN - timedelta(hours=24))
+        assert await readers_live(baseline_rig)
+
+        baseline_rig.audit.record_reader_proof(
+            baseline_rig.epoch.epoch_id, ReaderId.ASTRA, at=DAY_SEVEN - timedelta(hours=24, seconds=1),
+        )
+
+        assert not await readers_live(baseline_rig)
+
+    @pytest.mark.asyncio
+    async def test_a_route_latched_after_its_proof_is_not_live(self, baseline_rig):
+        prove(baseline_rig)
+        assert await readers_live(baseline_rig)
+
+        for _ in range(TriageAuditConfig().latch_after_failures):
+            baseline_rig.audit.record_fault(
+                ReaderId.OPUS, ReaderFault.TRANSPORT, retry_after=None, at=LAST_AUDIT,
+            )
+
+        assert not await readers_live(baseline_rig)
+
+    @pytest.mark.asyncio
+    async def test_one_failed_run_below_the_latch_does_not_end_a_seven_day_baseline(self, baseline_rig):
+        await audited(baseline_rig, answering_readers(), LAST_AUDIT - timedelta(hours=6))
+
+        failed = await audited(baseline_rig, {r: throttled_reader(r) for r in ReaderId}, LAST_AUDIT)
+
+        assert (failed.counts['faults'], failed.counts['proven']) == (2, 0)
+        assert await readers_live(baseline_rig)
+
+    @pytest.mark.asyncio
+    async def test_a_reader_no_longer_routed_is_not_live(self, baseline_rig):
+        prove(baseline_rig)
+        assert await readers_live(baseline_rig)
+
+        assert not await readers_live(baseline_rig, routes={ReaderId.OPUS: reader_route(ReaderId.OPUS)})
+
+    @pytest.mark.asyncio
+    async def test_another_epochs_proofs_prove_nothing_here(self, baseline_rig):
+        prove(baseline_rig, epoch_id='another-epoch')
+        assert not await readers_live(baseline_rig)
+
+        prove(baseline_rig)
+        assert await readers_live(baseline_rig)
+
+    @pytest.mark.asyncio
+    async def test_a_proof_is_not_accepted_once_separations_are_audited(self, baseline_rig):
+        prove(baseline_rig)
+        assert await readers_live(baseline_rig)
+
+        await baseline_rig.promoted(Phase.SHADOW, DAY_SEVEN)
+
+        assert not await readers_live(baseline_rig)
 
 
 # ---------------------------------------------------------------------------

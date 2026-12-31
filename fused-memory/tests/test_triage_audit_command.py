@@ -141,9 +141,9 @@ class Workspace:
 
     def factory(
         self, *, renderer: RendererCommand | None = None, environ=ENVIRON,
-        clock: Callable[[], datetime] | None = None,
+        clock: Callable[[], datetime] | None = None, stores_factory: Callable[..., Any] | None = None,
     ):
-        def stores_factory(*args, config=None, **kwargs):
+        def fake_stores(*args, config=None, **kwargs):
             if self.stores is None:
                 self.stores = self.make_stores(
                     config, self.service, graphiti=self.graphiti, mem0=self.mem0,
@@ -153,7 +153,7 @@ class Workspace:
 
         timing = {} if clock is None else {'clock': clock}
         return partial(
-            cli.open_deps, stores_factory=stores_factory, call_factory=self.call, environ=environ,
+            cli.open_deps, stores_factory=stores_factory or fake_stores, call_factory=self.call, environ=environ,
             renderer=renderer or fast_renderer(), **timing,
         )
 
@@ -167,6 +167,11 @@ class Workspace:
 
     def link_heal(self) -> LinkHealBuilder:
         return LinkHealBuilder(self.data_dir / LEDGER_FILENAME)
+
+
+def unreachable_stores(**open_: Any):
+    """A ``maintenance_stores`` whose opening fails, as its Graphiti does while FalkorDB is down."""
+    raise ConnectionError('FalkorDB is down')
 
 
 @pytest.fixture
@@ -392,7 +397,90 @@ class TestRun:
         assert code == 0, report
         assert report['outcome'] == RunOutcome.COMPLETED.value
         assert report['counts']['calls'] == len(ws.opus.requests) + len(ws.astra.requests) == 10
-        assert ws.stores.opened_as == [ServiceOpen.READS]
+        assert (ws.stores.opened_as, ws.stores.closes) == ([ServiceOpen.READS], 1)
+
+    def test_a_reads_service_that_will_not_open_leaves_a_failed_heartbeat(self, ws, capsys):
+        ws.write_config(**ROUTED)
+        populate(ws)
+
+        with pytest.raises(ConnectionError, match='FalkorDB is down'):
+            ws.main('run', capsys=capsys, stores_factory=unreachable_stores)
+
+        audit = ws.audit()
+        try:
+            [heartbeat] = audit.last_runs(limit=5)
+        finally:
+            audit.close()
+        assert heartbeat.outcome is RunOutcome.FAILED
+        assert ws.opus.requests == [] and ws.astra.requests == []
+
+
+def arm_baseline(ws: Workspace) -> str:
+    """Arm an epoch an hour ago, leave it in BASELINE and answer its id."""
+
+    async def arm() -> str:
+        store = store_at(ws.data_dir)
+        await store.open()
+        try:
+            armed = await store.arm_epoch(ArmRequest(
+                release_id='rel-baseline', policy_digest=expected_policy_digest(),
+                expected_prior_epoch=None, at=cli_now(-1),
+            ))
+            assert armed.state is not None, armed.refusal
+            return armed.state.epoch_id
+        finally:
+            await store.close()
+
+    return asyncio.run(arm())
+
+
+UNPROVEN = {'opus': None, 'astra': None}
+EMPTY_QUEUE = {'due': 0, 'overdue': 0, 'gaps': {}, 'faults': {}, 'exhausted': 0, 'withdrawn': 0}
+
+
+class TestBaseline:
+    """A BASELINE epoch: a run proves the readers, status shows the proofs, and no other command records one."""
+
+    def test_a_run_proves_both_readers_and_status_shows_when(self, ws, capsys):
+        ws.write_config(**ROUTED)
+        epoch_id = arm_baseline(ws)
+        _, before = ws.main('status', capsys=capsys)
+        assert (before['epoch_id'], before['reader_proofs']) == (epoch_id, UNPROVEN)
+
+        code, report = ws.main('run', capsys=capsys, clock=lambda: PREFLIGHT_AT)
+
+        assert (code, report['outcome'], report['epoch_id']) == (0, 'completed', epoch_id), report
+        assert report['counts']['proven'] == 2
+        _, after = ws.main('status', capsys=capsys)
+        assert after['epoch_id'] == epoch_id
+        assert after['reader_proofs'] == {'opus': PREFLIGHT_AT.isoformat(), 'astra': PREFLIGHT_AT.isoformat()}
+        assert after['queue'] == EMPTY_QUEUE
+
+    def test_a_run_needs_no_reads_service(self, ws, capsys):
+        ws.write_config(**ROUTED)
+        arm_baseline(ws)
+
+        code, report = ws.main('run', capsys=capsys, stores_factory=unreachable_stores)
+
+        assert (code, report['outcome'], report['counts']['proven']) == (0, 'completed', 2), report
+
+    def test_preflight_passes_but_records_no_proof(self, ws, capsys):
+        ws.write_config(**ROUTED)
+        ws.link_heal().run([])
+        arm_baseline(ws)
+
+        code, report = ws.main('preflight', capsys=capsys)
+
+        assert (code, report['passed']) == (0, True), report
+        assert ws.main('status', capsys=capsys)[1]['reader_proofs'] == UNPROVEN
+
+    def test_snapshot_refuses_because_a_baselines_separations_are_not_audited(self, ws, capsys):
+        ws.write_config(**ROUTED)
+        arm_baseline(ws)
+
+        code, report = ws.main('snapshot', capsys=capsys)
+
+        assert (code, report) == (cli.EXIT_REFUSED, {'refusal': 'no_live_epoch'})
 
 
 class TestStatus:
@@ -421,9 +509,8 @@ class TestStatus:
 
         assert code == 0
         assert report['runs'] == [] and report['epoch_id'] is None
-        assert report['queue'] == {
-            'due': 0, 'overdue': 0, 'gaps': {}, 'faults': {}, 'exhausted': 0, 'withdrawn': 0,
-        }
+        assert report['queue'] == EMPTY_QUEUE
+        assert report['reader_proofs'] == UNPROVEN
 
 
 class TestSnapshot:

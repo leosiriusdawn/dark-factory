@@ -94,14 +94,18 @@ async def assert_safely_stopped(world: World, *findings: str) -> str:
 
 
 @pytest.mark.asyncio
-async def test_a_healthy_baseline_promotes_itself_to_shadow(tmp_path, build_memory_service, evidences) -> None:
+async def test_a_healthy_baseline_promotes_itself_to_shadow(
+    tmp_path, build_memory_service, evidences, renderer: WarmRenderer,
+) -> None:
     evidences(Boundary.REPORT_AUTHORITY, Polarity.POSITIVE)
-    async with rollout_world(tmp_path, build_memory_service) as world:
+    async with rollout_world(tmp_path, build_memory_service, renderer=renderer) as world:
         await write_swept_link(world, days=3)
         early = await world.evaluate()
         assert early is not None and (early['outcome'], early['reasons']) == ('wait', ['awaiting_days'])
 
         await write_swept_link(world, days=7.5)
+        audit = await world.scheduled_audit()
+        assert audit is not None and (audit.code, audit.output['counts']['proven']) == (0, len(ReaderId)), audit
         await world.watch()
         promoted = await world.evaluate()
         assert promoted is not None and promoted['action'] == 'promoted'
@@ -125,13 +129,14 @@ async def write_beside_a_neighbour(world: World, *, days: float) -> None:
 @pytest.mark.asyncio
 @pytest.mark.defect('followup:15666:d09955d36d3cd378')
 async def test_writes_outside_the_epochs_scope_do_not_stop_its_baseline(
-    tmp_path, build_memory_service, evidences,
+    tmp_path, build_memory_service, evidences, renderer: WarmRenderer,
 ) -> None:
     evidences(Boundary.REPORT_AUTHORITY, Polarity.POSITIVE)
-    async with rollout_world(tmp_path, build_memory_service) as world:
+    async with rollout_world(tmp_path, build_memory_service, renderer=renderer) as world:
         evaluation = None
         for days in (3, 7.5):
             await write_beside_a_neighbour(world, days=days)
+            await world.scheduled_audit()
             await world.watch()
             evaluation = await world.evaluate()
 
@@ -147,14 +152,15 @@ async def test_writes_outside_the_epochs_scope_do_not_stop_its_baseline(
 
 @pytest.mark.asyncio
 async def test_an_overdue_project_inside_the_epochs_scope_stops_its_baseline(
-    tmp_path, build_memory_service, evidences,
+    tmp_path, build_memory_service, evidences, renderer: WarmRenderer,
 ) -> None:
     evidences(Boundary.REPORT_AUTHORITY, Polarity.NEGATIVE)
     async with rollout_world(
-        tmp_path, build_memory_service, config={'link_heal': {'projects': [PROJECT, NEIGHBOUR]}},
+        tmp_path, build_memory_service, config={'link_heal': {'projects': [PROJECT, NEIGHBOUR]}}, renderer=renderer,
     ) as world:
         for days in (3, 7.5):
             await write_beside_a_neighbour(world, days=days)
+            await world.scheduled_audit()
             await world.evaluate()
         await assert_safely_stopped(world, 'sweep_overdue.sweep_overdue', 'missing_instrumentation.sweep')
 
@@ -173,17 +179,20 @@ async def measured_health(world: World) -> dict[str, Any]:
 
 @pytest.mark.asyncio
 async def test_a_baseline_promotes_itself_on_what_production_measured(
-    tmp_path, build_memory_service, evidences,
+    tmp_path, build_memory_service, evidences, renderer: WarmRenderer,
 ) -> None:
     """No measurement is injected. Every value here is asserted to exist, never by its size: the timer is the real one."""
     evidences(Boundary.REPORT_AUTHORITY, Polarity.POSITIVE)
-    async with rollout_world(tmp_path, build_memory_service, measurements=None) as world:
+    async with rollout_world(
+        tmp_path, build_memory_service, measurements=None, renderer=renderer,
+    ) as world:
         for day in range(7):
             await write_swept_link(world, days=day + 0.5)
             await write_and_search(world, 3)
             waiting = await world.evaluate()
             assert waiting is not None and waiting['outcome'] == 'wait', waiting
         await write_swept_link(world, days=7.5)
+        await world.scheduled_audit()
         await world.watch()
         promoted = await world.evaluate()
         assert promoted is not None and promoted['action'] == 'promoted', promoted
@@ -228,6 +237,7 @@ async def decide_baseline(world: World) -> None:
     """The first evaluation that may promote a baseline epoch, after a wait."""
     for days in (3, 7.5):
         await write_swept_link(world, days=days)
+        await world.scheduled_audit()
         await world.evaluate()
 
 
@@ -257,6 +267,8 @@ class SafeStop:
     finding: str
     measurements: Measurements = HEALTHY
     overdue_heal: bool = False
+    #: The blind reader whose every call fails.
+    failing_reader: ReaderId | None = None
     #: The finding is about the one treated change, so its op id must reach the operator and nobody else.
     about_the_change: bool = False
 
@@ -278,7 +290,7 @@ _RISEN = FailOpenCounts(attempts=1000, fail_opens=16)
         Phase.BASELINE, 'missing_measurement.repair_backlog', replace(HEALTHY, baseline_overdue_repair_max=None),
     ), id='baseline-repair-maximum-unmeasured'),
     pytest.param(SafeStop(
-        Phase.BASELINE, 'missing_instrumentation.readers', replace(HEALTHY, baseline_readers_live=False),
+        Phase.BASELINE, 'missing_instrumentation.readers', failing_reader=ReaderId.ASTRA,
     ), id='baseline-readers-unproven'),
     pytest.param(SafeStop(
         Phase.CANARY, 'fail_open_rise.fail_open_rise_points',
@@ -325,6 +337,8 @@ async def test_rollout_safe_stop(
     ) as world:
         if case.overdue_heal:
             world.leave_heal_overdue()
+        if case.failing_reader is not None:
+            world.fail_reader(case.failing_reader, throttled())
         await _DECIDE[case.phase](world)
         report_id = await assert_safely_stopped(world, case.finding)
         if case.about_the_change:
@@ -372,12 +386,15 @@ async def test_an_absent_control_measurement_is_never_missing(
 
 
 @pytest.mark.asyncio
-async def test_a_stale_renderer_holds_the_promotion(tmp_path, build_memory_service, evidences) -> None:
+async def test_a_stale_renderer_holds_the_promotion(
+    tmp_path, build_memory_service, evidences, renderer: WarmRenderer,
+) -> None:
     evidences(Boundary.REPORT_AUTHORITY, Polarity.NEGATIVE)
-    async with rollout_world(tmp_path, build_memory_service) as world:
+    async with rollout_world(tmp_path, build_memory_service, renderer=renderer) as world:
         await write_swept_link(world, days=3)
         await world.evaluate()
         await write_swept_link(world, days=7.5)
+        await world.scheduled_audit()
         await world.watch(world.config.triage_audit.renderer_version - 1)
         held = await world.evaluate()
         assert held is not None
@@ -387,6 +404,7 @@ async def test_a_stale_renderer_holds_the_promotion(tmp_path, build_memory_servi
         assert 'renderer_blocked' in {finding['finding'] for finding in status['findings']}
 
         await write_swept_link(world, days=8.6)
+        await world.scheduled_audit()
         await world.watch()
         promoted = await world.evaluate()
         assert promoted is not None and promoted['action'] == 'promoted'
@@ -417,6 +435,7 @@ async def promote_baseline(world: World) -> None:
     await write_swept_link(world, days=7.5)
     await world.tick()
     world.at(days=7.95)
+    await world.scheduled_audit()
     await world.watch()
     promoted = await world.evaluate()
     assert promoted is not None and promoted['action'] == 'promoted'
@@ -910,13 +929,14 @@ async def test_a_service_reopened_under_other_settings_drifts_and_stops(
 
 @pytest.mark.asyncio
 async def test_a_crash_after_a_promotion_reopens_on_it_without_a_second(
-    tmp_path, build_memory_service, evidences,
+    tmp_path, build_memory_service, evidences, renderer: WarmRenderer,
 ) -> None:
     evidences(Boundary.RUNTIME_OPERATIONS, Polarity.NEGATIVE)
-    async with rollout_world(tmp_path, build_memory_service) as world:
+    async with rollout_world(tmp_path, build_memory_service, renderer=renderer) as world:
         await write_swept_link(world, days=3)
         await world.evaluate()
         await write_swept_link(world, days=7.5)
+        await world.scheduled_audit()
         await world.watch()
         await world.evaluate()
         promoted = await world.status()

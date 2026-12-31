@@ -10,20 +10,27 @@ each printing JSON and exiting 0 on success, non-zero on a refusal:
   read-only. Each reader call is charged to the audit's daily call cap
   (PRD §4); a reader check the spent cap refuses is not asked and fails as
   ``budget_exhausted``. Exits 0 only when every check passes; a reader whose
-  checks all pass has its latched route cleared.
+  checks all pass has its latched route cleared. It records no reader proof:
+  only a run does.
 * ``run``: one bounded audit run under the audit run lock
   (``<data_dir>/write_triage_audit.lock``) and the configured wall deadline.
+  In a BASELINE epoch, whose separations are not audited, it asks each reader
+  the same three synthetic questions and records a proof of each reader that
+  answers all of them (``maintenance/triage_reader_proof.py``).
   With the shipped config (``triage_audit.enabled`` false) it records a
-  DISABLED heartbeat, calls nothing and opens no READS maintenance service
-  (``maintenance_stores``); only the rollout store and the audit ledger it
-  records the heartbeat through are open.
+  DISABLED heartbeat and calls nothing. The READS maintenance service
+  (``maintenance_stores``) opens on the first separation a run renders, so a
+  DISABLED or BASELINE run never opens it. When it will not open, the run's
+  heartbeat is FAILED.
 * ``status``: read-only. The last heartbeats (an unfinished one is reported
   as such), reader route health, calls used today, the live epoch's due and
-  overdue receipts and shed gaps. Opens no model route.
+  overdue receipts and shed gaps, and ``reader_proofs``: when each reader was
+  last proven in that epoch, ``null`` for never. Opens no model route.
 * ``snapshot``: the live epoch's text-free ``AuditSnapshot`` for ζ, taken
   through the same survey a run starts with, under the same wall deadline. It
   exits 0 whenever it prints a snapshot, a refused one included (read its
-  ``decisive`` and ``refusals``); only a missing live epoch, an unreadable
+  ``decisive`` and ``refusals``); only a missing live epoch (a BASELINE one's
+  separations are not audited, so it counts as missing), an unreadable
   epoch or a survey that outlives the deadline (``{"refusal": "deadline"}``)
   exits non-zero.
 
@@ -49,8 +56,8 @@ import json
 import os
 import sqlite3
 import sys
-from collections.abc import AsyncIterator, Callable, Mapping
-from dataclasses import dataclass
+from collections.abc import AsyncIterator, Callable, Mapping, Set
+from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -82,24 +89,20 @@ from fused_memory.maintenance.triage_audit_ledger import (
     ledger_path,
 )
 from fused_memory.maintenance.triage_audit_render import (
-    EarlierRecord,
     RendererCommand,
     Rendering,
     RenderRefused,
-    Separation,
-    counterfactual_renderings,
-    worst_rendering,
 )
 from fused_memory.maintenance.triage_audit_setup import (
     GroupedSiblings,
     deployed_renderer,
     expectations,
 )
+from fused_memory.maintenance.triage_reader_proof import synthetic_item, synthetic_rendering
 from fused_memory.maintenance.triage_readers import (
     Question,
     ReaderCall,
     ReaderId,
-    ReaderItem,
     ReaderRoute,
     RouteRefused,
     ask_reader,
@@ -107,20 +110,12 @@ from fused_memory.maintenance.triage_readers import (
     reader_call,
 )
 from fused_memory.server.grouped_read import DEFAULT_AMENDMENT_TEXT_CHARS
-from fused_memory.services.triage_evidence import EpochState
+from fused_memory.services.triage_evidence import TRIAL_PHASES, EpochState, Phase
 from fused_memory.services.triage_store import TriageStore, TriageStoreUnavailable
 
 LOCK_FILENAME = 'write_triage_audit.lock'
 #: Heartbeats ``status`` shows.
 STATUS_RUNS = 5
-
-#: The preflight's synthetic pair: fixed text, never store content.
-SYNTHETIC_ITEM = 'preflight-synthetic'
-SYNTHETIC_PARENT = 'Restart the ingest worker after changing its queue size so the new size takes effect.'
-SYNTHETIC_CHILD = 'The ingest worker restart also clears its retry backlog, so drain the backlog first.'
-SYNTHETIC_PROJECT = 'preflight'
-#: A fixed date, so the preview label reads as a live one does.
-SYNTHETIC_CREATED_AT = '2026-01-01T00:00:00+00:00'
 
 EXIT_OK = 0
 EXIT_REFUSED = 1
@@ -234,30 +229,6 @@ def _check(name: str, passed: bool, detail: str = '') -> dict[str, Any]:
     return {'check': name, 'passed': passed, 'detail': detail}
 
 
-async def _synthetic_rendering(deps: CommandDeps) -> Rendering | None:
-    earlier = EarlierRecord(
-        SYNTHETIC_PROJECT, 'preflight-earlier', text=SYNTHETIC_PARENT, created_at=SYNTHETIC_CREATED_AT,
-    )
-    separation = Separation(
-        'preflight-source', child_text=SYNTHETIC_CHILD, preview=True, created_at=SYNTHETIC_CREATED_AT,
-    )
-    renderings = await counterfactual_renderings(
-        earlier, None, [separation], renderer=deps.renderer, text_cap=DEFAULT_AMENDMENT_TEXT_CHARS,
-    )
-    return worst_rendering(renderings)
-
-
-def _synthetic_item(question: Question, rendering: Rendering | None) -> ReaderItem | None:
-    if question is not Question.RENDERED:
-        return ReaderItem(SYNTHETIC_ITEM, child_text=SYNTHETIC_CHILD, parent_text=SYNTHETIC_PARENT)
-    if rendering is None:
-        return None
-    return ReaderItem(
-        SYNTHETIC_ITEM, child_text=SYNTHETIC_CHILD, rendered_text=rendering.text,
-        preview_ids=rendering.preview_ids,
-    )
-
-
 def _ledger_check(path: Path) -> dict[str, Any]:
     if not path.exists():
         return _check('link_heal_ledger', False, f'{path} does not exist')
@@ -281,8 +252,8 @@ async def preflight(deps: CommandDeps) -> tuple[int, dict[str, Any]]:
 
     rendering: Rendering | None = None
     try:
-        rendering = await _synthetic_rendering(deps)
-        checks.append(_check('renderer', rendering is not None, '' if rendering else 'no search read'))
+        rendering = await synthetic_rendering(deps.renderer, text_cap=DEFAULT_AMENDMENT_TEXT_CHARS)
+        checks.append(_check('renderer', True))
     except RenderRefused as refused:
         checks.append(_check('renderer', False, refused.reason.value))
 
@@ -290,8 +261,7 @@ async def preflight(deps: CommandDeps) -> tuple[int, dict[str, Any]]:
     for reader, route in deps.routes.items():
         reader_ok = True
         for question in Question:
-            item = _synthetic_item(question, rendering)
-            if item is None:
+            if question is Question.RENDERED and rendering is None:
                 checks.append(_check(f'{reader.value}:{question.value}', False, 'no synthetic rendering'))
                 reader_ok = False
                 continue
@@ -299,7 +269,9 @@ async def preflight(deps: CommandDeps) -> tuple[int, dict[str, Any]]:
                 checks.append(_check(f'{reader.value}:{question.value}', False, RunOutcome.BUDGET_EXHAUSTED.value))
                 reader_ok = False
                 continue
-            outcome = await ask_reader(route, question, item, call=deps.calls[reader])
+            outcome = await ask_reader(
+                route, question, synthetic_item(question, rendering), call=deps.calls[reader],
+            )
             ok = outcome.fault is None
             reader_ok &= ok
             checks.append(_check(
@@ -316,31 +288,32 @@ async def preflight(deps: CommandDeps) -> tuple[int, dict[str, Any]]:
     return (EXIT_OK if passed else EXIT_REFUSED), {'passed': passed, 'checks': checks}
 
 
-class _UnopenedSiblings:
-    """The siblings of a disabled audit, which opened no READS service: reading one is a bug."""
+@dataclass
+class _SiblingsOnDemand:
+    """The READS service's grouped reads; the first one opens the service onto *opened*, whose owner closes it."""
+
+    open_service: Callable[[], contextlib.AbstractAsyncContextManager[Any]]
+    opened: contextlib.AsyncExitStack
+    _grouped: GroupedSiblings | None = field(default=None, init=False)
 
     async def grouped_block(self, project_id: str, earlier_id: str) -> Mapping[str, Any] | None:
-        raise RuntimeError(
-            'a disabled triage audit opened no READS service and reads no sibling; '
-            'run_audit must stop at DISABLED before any survey',
-        )
+        if self._grouped is None:
+            self._grouped = GroupedSiblings(await self.opened.enter_async_context(self.open_service()))
+        return await self._grouped.grouped_block(project_id, earlier_id)
 
 
 @contextlib.asynccontextmanager
-async def _run_siblings(deps: CommandDeps) -> AsyncIterator[SiblingSource]:
-    """The siblings a run reads: the READS service's grouped reads, opened only for an enabled audit."""
-    if not deps.config.triage_audit.enabled:
-        yield _UnopenedSiblings()
-        return
-    async with deps.open_service() as service:
-        yield GroupedSiblings(service)
+async def _siblings_on_demand(deps: CommandDeps) -> AsyncIterator[SiblingSource]:
+    """The siblings one command reads. A command that reads none never opens the READS service or what it needs."""
+    async with contextlib.AsyncExitStack() as opened:
+        yield _SiblingsOnDemand(deps.open_service, opened)
 
 
 async def run(deps: CommandDeps) -> tuple[int, dict[str, Any]]:
     lock_path = deps.data_dir / LOCK_FILENAME
     try:
         with RunLock(lock_path):
-            async with _run_siblings(deps) as siblings:
+            async with _siblings_on_demand(deps) as siblings:
                 now = deps.clock()
                 deadline = now + timedelta(seconds=deps.config.triage_audit.run_deadline_seconds)
                 report = await run_audit(deps.audit_deps(siblings), now=now, deadline=deadline)
@@ -353,9 +326,10 @@ async def run(deps: CommandDeps) -> tuple[int, dict[str, Any]]:
     return (EXIT_REFUSED if refused else EXIT_OK), record
 
 
-async def _live_epoch(deps: CommandDeps) -> EpochState | None:
+async def _epoch_in(deps: CommandDeps, phases: Set[Phase]) -> EpochState | None:
+    """The current epoch, when it stands in one of *phases*."""
     epoch = await deps.store.current_epoch()
-    return epoch if epoch is not None and epoch.phase in AUDITED_PHASES else None
+    return epoch if epoch is not None and epoch.phase in phases else None
 
 
 def _status_record(deps: CommandDeps, epoch: EpochState | None, now: datetime) -> dict[str, Any]:
@@ -372,11 +346,15 @@ def _status_record(deps: CommandDeps, epoch: EpochState | None, now: datetime) -
         for record in ledger.last_runs(limit=STATUS_RUNS)
     ]
     queue = QueueSummary.empty() if epoch is None else ledger.queue_summary(epoch.epoch_id, at=now)
+    proofs = {} if epoch is None else ledger.reader_proofs(epoch.epoch_id)
     return {
         'epoch_id': None if epoch is None else epoch.epoch_id,
         'enabled': deps.config.triage_audit.enabled,
         'runs': runs,
         'routes': {reader.value: ledger.route_health(reader, at=now).state.value for reader in ReaderId},
+        'reader_proofs': {
+            reader.value: proofs[reader].isoformat() if reader in proofs else None for reader in ReaderId
+        },
         'calls_used_today': deps.config.triage_audit.daily_call_cap - ledger.calls_left(now),
         'queue': queue.as_record(),
     }
@@ -384,7 +362,7 @@ def _status_record(deps: CommandDeps, epoch: EpochState | None, now: datetime) -
 
 async def status(deps: CommandDeps) -> tuple[int, dict[str, Any]]:
     try:
-        epoch = await _live_epoch(deps)
+        epoch = await _epoch_in(deps, TRIAL_PHASES)
     except TriageStoreUnavailable as unavailable:
         return EXIT_REFUSED, {'refusal': 'store_unavailable', 'detail': str(unavailable)}
     return EXIT_OK, await asyncio.to_thread(_status_record, deps, epoch, deps.clock())
@@ -392,7 +370,7 @@ async def status(deps: CommandDeps) -> tuple[int, dict[str, Any]]:
 
 async def snapshot(deps: CommandDeps) -> tuple[int, dict[str, Any] | str]:
     try:
-        epoch = await _live_epoch(deps)
+        epoch = await _epoch_in(deps, AUDITED_PHASES)
     except TriageStoreUnavailable as unavailable:
         return EXIT_REFUSED, {'refusal': 'store_unavailable', 'detail': str(unavailable)}
     if epoch is None:
@@ -401,8 +379,8 @@ async def snapshot(deps: CommandDeps) -> tuple[int, dict[str, Any] | str]:
     deadline_seconds = deps.config.triage_audit.run_deadline_seconds
     bound = asyncio.timeout(deadline_seconds)
     try:
-        async with bound, deps.open_service() as service:
-            surveyed = await survey_epoch(deps.audit_deps(GroupedSiblings(service)), epoch, now=deps.clock())
+        async with bound, _siblings_on_demand(deps) as siblings:
+            surveyed = await survey_epoch(deps.audit_deps(siblings), epoch, now=deps.clock())
     except TimeoutError:
         if not bound.expired():
             raise

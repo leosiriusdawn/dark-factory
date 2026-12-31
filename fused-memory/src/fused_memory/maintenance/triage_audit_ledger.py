@@ -21,7 +21,10 @@ needs to survive a restart and nothing else:
 * reader route health (``reader_routes``): back-off and the failure latch; a
   plan cap backs a route off without counting toward the latch;
 * run heartbeats (``audit_runs``), so a scheduler can tell a dead audit lane
-  from an idle one.
+  from an idle one;
+* reader proofs (``reader_proofs``): when each reader last answered every
+  synthetic question of one baseline run of an epoch. A proof is never a
+  receipt or a reading, so no queue, fault or reading count holds one.
 
 No pair text is ever written: the note texts stay in ``write_triage.db``, whose
 erasure and purge paths own them. Hence ``secure_delete`` is off here.
@@ -83,9 +86,20 @@ __all__ = [
 ]
 
 AUDIT_LEDGER_FILENAME: Final = 'write_triage_audit.db'
-SCHEMA_VERSION: Final = 1
+SCHEMA_VERSION: Final = 2
 
 _BUSY_TIMEOUT_MS: Final = 5000
+
+#: What version 2 adds (task 15672).
+_READER_PROOFS: Final = """
+CREATE TABLE reader_proofs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    epoch_id TEXT NOT NULL,
+    reader TEXT NOT NULL,
+    at TEXT NOT NULL,
+    UNIQUE (epoch_id, reader)
+);
+"""
 
 _SCHEMA: Final = """
 CREATE TABLE audit_items (
@@ -133,7 +147,7 @@ CREATE TABLE audit_runs (
     outcome TEXT,
     counts TEXT
 );
-"""
+""" + _READER_PROOFS
 
 
 class AuditLedgerFault(StrEnum):
@@ -306,6 +320,17 @@ def _key(row: sqlite3.Row) -> AuditKey:
     return AuditKey(row['item_id'], ReaderId(row['reader']), Question(row['question']))
 
 
+def _steps_from(version: int, *, empty: bool) -> str:
+    """The statements that bring a file at *version* to the current schema; any other file is a SCHEMA_MISMATCH."""
+    if version == SCHEMA_VERSION:
+        return ''
+    if version == 1:
+        return _READER_PROOFS
+    if version == 0 and empty:
+        return _SCHEMA
+    raise AuditLedgerUnavailable(AuditLedgerFault.SCHEMA_MISMATCH)
+
+
 def _due_items(rows: Iterable[sqlite3.Row], at: datetime) -> tuple[DueItem, ...]:
     return tuple(
         DueItem(
@@ -407,14 +432,14 @@ class AuditLedger:
             raise AuditLedgerUnavailable(AuditLedgerFault.STORAGE, exc) from exc
 
     def _ensure_schema(self) -> None:
+        """Create the schema in an empty file or upgrade an older one, in one transaction; refuse any other file."""
         with self._unit() as conn:
             version = conn.execute('PRAGMA user_version').fetchone()[0]
-            if version == SCHEMA_VERSION:
-                return
             tables = conn.execute("SELECT COUNT(*) FROM sqlite_master WHERE type = 'table'").fetchone()[0]
-            if version != 0 or tables:
-                raise AuditLedgerUnavailable(AuditLedgerFault.SCHEMA_MISMATCH)
-            for statement in _SCHEMA.split(';'):
+            steps = _steps_from(version, empty=not tables)
+            if not steps:
+                return
+            for statement in steps.split(';'):
                 if statement.strip():
                     conn.execute(statement)
             conn.execute(f'PRAGMA user_version = {SCHEMA_VERSION}')
@@ -756,6 +781,26 @@ class AuditLedger:
             backing_off_until=until,
             last_fault=ReaderFault(row['last_fault']) if row['last_fault'] else None,
         )
+
+    # -- reader proofs ------------------------------------------------------
+
+    def record_reader_proof(self, epoch_id: str, reader: ReaderId, *, at: datetime) -> None:
+        """*reader* answered every synthetic question in *epoch_id* at *at*; an earlier proof's time is replaced."""
+        stamp = _stamp(at)
+        with self._unit() as conn:
+            try:
+                conn.execute(
+                    'INSERT INTO reader_proofs (epoch_id, reader, at) VALUES (?, ?, ?) '
+                    'ON CONFLICT (epoch_id, reader) DO UPDATE SET at = excluded.at',
+                    (epoch_id, reader.value, stamp),
+                )
+            except sqlite3.Error as exc:
+                raise AuditLedgerUnavailable(AuditLedgerFault.STORAGE, exc) from exc
+
+    def reader_proofs(self, epoch_id: str) -> Mapping[ReaderId, datetime]:
+        """When each reader proven in *epoch_id* was last proven; an unproven one is absent."""
+        rows = self._read('SELECT reader, at FROM reader_proofs WHERE epoch_id = ?', (epoch_id,))
+        return {ReaderId(row['reader']): _time(row['at']) for row in rows}
 
     # -- run heartbeats -----------------------------------------------------
 
