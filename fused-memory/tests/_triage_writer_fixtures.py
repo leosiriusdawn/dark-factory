@@ -44,7 +44,7 @@ from fused_memory.llm.openai_responses import ResponsesReply
 from fused_memory.maintenance.triage_cohort import Arm
 from fused_memory.server import triage_prompts
 from fused_memory.server.add_memory_replay import AddMemoryReplay, write_key
-from fused_memory.server.related_notes import RelatedNotes
+from fused_memory.server.main import build_related_notes
 from fused_memory.server.tools import create_mcp_server
 from fused_memory.server.triage_candidate import CANDIDATE_POLICY_DIGEST, Check
 from fused_memory.server.triage_controller import (
@@ -53,9 +53,11 @@ from fused_memory.server.triage_controller import (
     TriageController,
     mem0_parent_reader,
 )
+from fused_memory.server.triage_duplicates import mem0_duplicate_probe
 from fused_memory.server.triage_evaluation import arm_of
 from fused_memory.server.triage_freeze import current_freeze
-from fused_memory.server.triage_writer import LiveRequest, TriageWriter, mem0_duplicate_probe
+from fused_memory.server.triage_latency import LatencyLog
+from fused_memory.server.triage_writer import LiveRequest, TriageWriter
 from fused_memory.server.write_triage_judge import CANDIDATE_ID_KEY, VERDICT_KEY
 from fused_memory.services.triage_control_store import TriageControlStore
 from fused_memory.services.triage_controls import StopFlag, StopReason
@@ -272,6 +274,9 @@ class WriterRig:
     server: Any
     #: The controller's wall clock: move it past the settle grace before a tick.
     controller_clock: SettableClock
+    #: The server's add_memory samples, timed on ``latency_timer``.
+    latency: LatencyLog
+    latency_timer: SteppedClock
 
     async def add(self, content: str = CHILD_TEXT, **arguments: Any) -> dict:
         ack = await self.server._tool_manager.call_tool('add_memory', {
@@ -321,7 +326,7 @@ class WriterRig:
 def live_request(write_op_id: str, content: str = CHILD_TEXT) -> LiveRequest:
     """A fresh, bound, judged amendment of the parent, as the handler hands it to ``propose``."""
     return LiveRequest(
-        project_id=PROJECT, write_key=f'wk-{write_op_id}', write_op_id=write_op_id, category='procedural_knowledge',
+        project_id=PROJECT, write_key=f'wk-{write_op_id}', write_op_id=write_op_id,
         content=content, decision=attach_decision(PARENT_ID), caller_controls=frozenset(), dual_write=False,
         previews_readable=True,
     )
@@ -381,6 +386,7 @@ async def writer_rig(
     transport: CheckTransport | None = None,
     wire_writer: bool = True,
     previews: bool = True,
+    timed: bool = True,
 ) -> AsyncIterator[WriterRig]:
     """A :class:`WriterRig` in *phase*; closed (controller, journal) on exit."""
     config = triage_config(mock_config)
@@ -403,17 +409,20 @@ async def writer_rig(
         await controller.run_tick()
         authority = HookedAuthority(controller)
         writer = _writer(authority, service, controller, clock)
+        latency_timer = SteppedClock()
+        latency = LatencyLog(controller.store.measurements, clock=controller_clock, timer=latency_timer)
         server = create_mcp_server(
             service, write_journal=journal,
             add_memory_replay=AddMemoryReplay(journal, window=REPLAY_WINDOW, deadline_seconds=math.inf),
             triage_observer=controller.observer,
             triage_writer=writer if wire_writer else None,
-            related_notes=RelatedNotes(journal.related_note_index_store(), service) if previews else None,
+            related_notes=build_related_notes(config, service, journal, latency) if previews else None,
+            triage_latency=latency if timed else None,
         )
         with patch('openai.AsyncOpenAI', return_value=amends_client()):
             yield WriterRig(
                 tmp_path, config, mem0, service, journal, controller, authority, writer, transport, clock, epoch,
-                server, controller_clock,
+                server, controller_clock, latency, latency_timer,
             )
     finally:
         await controller.aclose()

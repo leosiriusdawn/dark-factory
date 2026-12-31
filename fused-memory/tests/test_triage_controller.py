@@ -27,7 +27,7 @@ import math
 import os
 import sqlite3
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, closing
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -35,6 +35,7 @@ from typing import Any
 
 import pytest
 import pytest_asyncio
+from _related_note_fixtures import reference_for
 from _triage_controller_fixtures import HangingTransport
 from _triage_gate_fixtures import (
     DAY,
@@ -62,6 +63,7 @@ from _triage_observer_fixtures import (
     sequential_id,
     store_at,
 )
+from _triage_writer_fixtures import writer_rig
 from shared.project_layout import escalation_queue_dir
 
 from fused_memory.config.checkout_anchor import resolve_data_dir
@@ -81,7 +83,7 @@ from fused_memory.maintenance.triage_rollout_status import (
 )
 from fused_memory.server.add_memory_replay import AddMemoryReplay
 from fused_memory.server.background_loops import collect_checkpoint_targets
-from fused_memory.server.main import start_triage_controller
+from fused_memory.server.main import build_related_notes, start_triage_controller
 from fused_memory.server.tools import create_mcp_server
 from fused_memory.server.triage_alerts import watch_alert_key, watch_alert_prefix
 from fused_memory.server.triage_candidate import CANDIDATE_POLICY_DIGEST, TargetRecord
@@ -113,10 +115,13 @@ from fused_memory.services.triage_evidence import (
     EpochState,
     GapReason,
     Phase,
+    SeparationCheck,
     TransitionCause,
     TransitionRequest,
     TrialState,
 )
+from fused_memory.services.triage_measurements import LatencyKind
+from fused_memory.services.triage_observation import ObservedAction
 from fused_memory.services.triage_store import STORE_FILENAME, TriageStore, TriageStoreUnavailable
 from fused_memory.services.write_journal import Mem0IntentStatus, WriteJournal
 
@@ -923,6 +928,39 @@ class TestClose:
             assert (await store.gap_counts(epoch.epoch_id))[GapReason.OBSERVER_CLOSED] == 1
             assert len(await store.transitions(epoch.epoch_id)) == 2
 
+    @pytest.mark.asyncio
+    async def test_aclose_writes_the_samples_no_tick_has_written(self, rig):
+        await rig.arm(Phase.SHADOW)
+        controller = await rig.open()
+        controller.latency.note_add(controller.latency.now())
+
+        await controller.aclose()
+
+        async with rig.second_stores() as (store, _control):
+            samples = await store.measurements.latencies(
+                LatencyKind.ADD, since=rig.clock.now - timedelta(hours=1), before=rig.clock.now + timedelta(hours=1),
+            )
+        assert len(samples) == 1
+
+    @pytest.mark.asyncio
+    async def test_a_failed_flush_still_closes_every_store(self, rig, caplog):
+        await rig.arm(Phase.SHADOW)
+        controller = await rig.open()
+        controller.latency.note_add(controller.latency.now())
+        with closing(sqlite3.connect(rig.data_dir / STORE_FILENAME)) as raw:
+            raw.execute('DROP TABLE latency_samples')
+            raw.commit()
+
+        await controller.aclose()
+
+        with pytest.raises(TriageStoreUnavailable):
+            await controller.store.current_epoch()
+        with pytest.raises(TriageControlUnavailable):
+            await controller.control.stop_flag()
+        with pytest.raises(AuditLedgerUnavailable):
+            controller.audit_ledger.checkpoint()
+        assert 'TriageStoreUnavailable' in caplog.text
+
 
 # ---------------------------------------------------------------------------
 # The production parent reader.
@@ -1050,6 +1088,85 @@ class TestServingWiring:
 
         with pytest.raises(TriageStoreUnavailable):
             await controller.store.current_epoch()
+
+
+async def _bound_note(rig: Rig) -> str:
+    """The parent, with one separate note bound to it by a related-note reference; the note's id."""
+    text = 'The drain takes an hour on the second worker pool.'
+    rig.mem0.put(_PARENT_ID, _PARENT_BODY, category='procedural_knowledge')
+    written = await rig.service.add_memory(
+        content=text, category='procedural_knowledge', project_id=PROJECT, agent_id=_AGENT,
+        related_note=reference_for(earlier_id=_PARENT_ID, earlier_text=_PARENT_BODY, source_text=text),
+    )
+    [memory_id] = written.memory_ids
+    return memory_id
+
+
+class TestRelatedNoteWiring:
+    """server/main.py::build_related_notes: the read decoration a rollout serves, and its emergency switch."""
+
+    @staticmethod
+    async def _shown(server: Any) -> list[str]:
+        """The related notes an exact read of the parent shows."""
+        reply = await server._tool_manager.call_tool('get_memory_by_id', {
+            'memory_id': _PARENT_ID, 'project_id': PROJECT,
+        })
+        assert 'error' not in reply, reply
+        return [note['id'] for note in reply.get('related_notes', ())]
+
+    @pytest.mark.asyncio
+    async def test_the_default_config_serves_undecorated_reads(self, rig):
+        assert build_related_notes(rig.config, rig.service, rig.journal, None) is None
+
+    @pytest.mark.asyncio
+    async def test_an_enabled_rollout_decorates_and_times_reads_until_they_are_suspended(self, rig):
+        await rig.arm(Phase.SHADOW)
+        controller = await rig.open()
+        note_id = await _bound_note(rig)
+        server = create_mcp_server(
+            rig.service, write_journal=rig.journal,
+            related_notes=build_related_notes(rig.config, rig.service, rig.journal, controller.latency),
+        )
+
+        assert await self._shown(server) == [note_id]
+        assert controller.latency.status().buffered == 1
+
+        rig.config.triage_rollout.suspend_related_notes = True
+        assert await self._shown(server) == []
+        assert controller.latency.status().buffered == 1
+
+        rig.config.triage_rollout.suspend_related_notes = False
+        assert await self._shown(server) == [note_id]
+
+    @pytest.mark.asyncio
+    async def test_a_controller_that_failed_to_open_hides_no_existing_note(self, rig):
+        rig.config.triage_rollout = TriageRolloutConfig(enabled=True)
+        note_id = await _bound_note(rig)
+        server = create_mcp_server(
+            rig.service, write_journal=rig.journal,
+            related_notes=build_related_notes(rig.config, rig.service, rig.journal, None),
+        )
+
+        assert await self._shown(server) == [note_id]
+
+
+class TestSeparationsAreChecked:
+    @pytest.mark.asyncio
+    async def test_a_write_the_candidate_separates_is_checked_by_the_tick_that_scores_it(
+        self, tmp_path, mock_config, build_memory_service,
+    ):
+        async with writer_rig(tmp_path, mock_config, build_memory_service, phase=Phase.SHADOW) as served:
+            await served.add()
+            served.controller_clock.advance(timedelta(hours=1))
+
+            await served.controller.run_tick()
+
+            [trial] = await served.controller.store.evaluated_trials(served.epoch.epoch_id, limit=10)
+            assert trial.evidence.verdict is not None
+            assert trial.evidence.verdict.action is ObservedAction.STANDALONE
+            assert trial.evidence.check == SeparationCheck(
+                duplicate=False, readable=None, checked_at=served.controller_clock.now,
+            )
 
 
 # ---------------------------------------------------------------------------

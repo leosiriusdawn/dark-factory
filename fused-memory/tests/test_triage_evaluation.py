@@ -14,8 +14,11 @@ and the δ2 renderer is a fast stand-in subprocess, as ε's own suite uses.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import dataclasses
+import json
 import sys
+from collections.abc import AsyncIterator
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from itertools import islice
@@ -35,6 +38,7 @@ from _triage_audit_fixtures import (
     SweptLink,
     TrialBuilder,
     tagged,
+    trial_measures,
 )
 from _triage_observer_fixtures import POLICY, shadow_store, store_at
 
@@ -56,6 +60,8 @@ from fused_memory.maintenance.triage_cohort import (
     Arm,
     CohortOp,
     Component,
+    FailOpenCounts,
+    OperationalHealth,
     ReaderAnswers,
     ResolvedEvidence,
     RolloutInputs,
@@ -66,6 +72,7 @@ from fused_memory.maintenance.triage_gates import (
     GateOutcome,
     GateReason,
     RolloutDecision,
+    evaluate_rollout,
 )
 from fused_memory.maintenance.triage_readers import QUESTIONS_DIGEST, ReaderId, ReaderRoute
 from fused_memory.maintenance.triage_rollout_status import read_status
@@ -91,6 +98,7 @@ from fused_memory.services.triage_evidence import (
     GapReason,
     JournalAudit,
     Phase,
+    SeparationCheck,
     TransitionCause,
     TransitionRefusal,
     TransitionRequest,
@@ -100,7 +108,8 @@ from fused_memory.services.triage_evidence import (
     WorkPriority,
     WorkState,
 )
-from fused_memory.services.triage_observation import ObservedAction
+from fused_memory.services.triage_measurements import LatencyKind, LatencySample
+from fused_memory.services.triage_observation import ObservedAction, ObservedFailOpenStage
 from fused_memory.services.triage_store import TriageStore
 
 # Medium: real sqlite stores on disk, and the survey runs a stand-in renderer subprocess.
@@ -205,6 +214,23 @@ class Rig:
         self.control = TriageControlStore.in_data_dir(self.tmp_path / 'control')
         await self.control.open()
 
+    async def reopen_store(self) -> None:
+        """A restart of the evidence store."""
+        await self.store.close()
+        self.store = store_at(self.tmp_path / 'store')
+        await self.store.open()
+        self.trials.store = self.store
+
+    async def promoted(self, target: Phase, at: datetime) -> EpochState:
+        """The epoch moved one edge to *target* at *at*, with the rig's trials now offered in it."""
+        moved = await self.store.transition(TransitionRequest(
+            epoch_id=self.epoch.epoch_id, expected_version=self.epoch.version, target=target,
+            cause=TransitionCause.PROMOTED, at=at,
+        ))
+        assert moved.applied and moved.state is not None, moved.refusal
+        self.epoch = self.trials.epoch = moved.state
+        return moved.state
+
     async def settled(self) -> list[EvaluatedTrial]:
         rows: list[EvaluatedTrial] = []
         after: EvaluatedCursor | None = None
@@ -220,9 +246,9 @@ async def _open_control(tmp_path: Path) -> TriageControlStore:
     return control
 
 
-@pytest_asyncio.fixture
-async def rig(tmp_path: Path):
-    store, epoch = await shadow_store(tmp_path / 'store')
+@contextlib.asynccontextmanager
+async def rig_over(tmp_path: Path, store: TriageStore, epoch: EpochState) -> AsyncIterator[Rig]:
+    """A :class:`Rig` on *store*'s live *epoch*; closes every store, *store* included."""
     audit = AuditLedger(ledger_path(tmp_path), config=TriageAuditConfig(enabled=True))
     control = await _open_control(tmp_path)
     made = Rig(
@@ -235,7 +261,27 @@ async def rig(tmp_path: Path):
     finally:
         await made.control.close()
         audit.close()
-        await store.close()
+        await made.store.close()
+
+
+@pytest_asyncio.fixture
+async def rig(tmp_path: Path):
+    store, epoch = await shadow_store(tmp_path / 'store')
+    async with rig_over(tmp_path, store, epoch) as made:
+        yield made
+
+
+@pytest_asyncio.fixture
+async def baseline_rig(tmp_path: Path):
+    """A :class:`Rig` whose epoch was armed at T0 and is still in BASELINE."""
+    store = store_at(tmp_path / 'store')
+    await store.open()
+    armed = await store.arm_epoch(ArmRequest(
+        release_id='rel-baseline', policy_digest=POLICY, expected_prior_epoch=None, at=T0,
+    ))
+    assert armed.state is not None, armed.refusal
+    async with rig_over(tmp_path, store, armed.state) as made:
+        yield made
 
 
 def by_key(ops: tuple[CohortOp, ...]) -> dict[str, CohortOp]:
@@ -399,8 +445,11 @@ class TestCollectedOps:
         trials = TrialBuilder(rig.store, canary)
         await trials.trial(kept[0], minute=1, action=KEEP)
         await trials.trial(kept[1], minute=1.5, action=KEEP)
-        await trials.trial(treated[0], minute=2, action=STANDALONE, treated=True)
-        await trials.trial(treated[1], minute=3, action=PREVIEW, treated=True)
+        for minute, name, action in ((2, treated[0], STANDALONE), (3, treated[1], PREVIEW)):
+            changed = await trials.trial(name, minute=minute, action=action, treated=True)
+            await rig.store.record_separation_check(
+                changed.key, SeparationCheck(duplicate=False, readable=True, checked_at=NOW),
+            )
         rig.link_heal.run([swept(name) for name in kept])
         await run_audit(rig.deps(), now=NOW, deadline=NOW + timedelta(hours=1))
 
@@ -410,7 +459,7 @@ class TestCollectedOps:
         for name in treated:
             op = ops[name]
             assert (op.arm, op.changed, op.parent_id, op.sweep) == (Arm.TREATED, True, 'mem-parent-1', None)
-            assert (op.matched, op.delivered) == (False, True)
+            assert (op.matched, op.delivered, op.duplicate) == (False, True, False)
             assert op.missing_readers == () and op.pending_flags == frozenset(), name
 
 
@@ -577,7 +626,7 @@ class TestLivenessAndHealth:
         assert Component.READERS not in (await unrouted.collect(rig.epoch, NOW)).liveness
 
     @pytest.mark.asyncio
-    async def test_coverage_reconciliation_and_backlog_are_measured_and_the_rest_stays_none(self, rig):
+    async def test_coverage_reconciliation_and_backlog_are_measured_from_the_stores(self, rig):
         await rig.trials.trial('w-keep', minute=1, action=KEEP)
         await rig.trials.trial('w-sep', minute=2, action=STANDALONE)
         await rig.trials.trial('w-pending', minute=3, action=None)
@@ -597,11 +646,17 @@ class TestLivenessAndHealth:
         assert (health.journal_writes, health.reconciled_writes) == (5, 4)
         assert health.overdue_repair == 2
         assert health.sweep_overdue is False
+
+    @pytest.mark.asyncio
+    async def test_with_nothing_recorded_the_measurements_stay_none(self, rig):
+        health = (await rig.inputs().collect(rig.epoch, NOW)).health
+
         for unmeasured in (
-            'fail_open', 'baseline_fail_open', 'control_fail_open', 'baseline_overdue_repair_max',
+            'control_fail_open', 'overdue_repair', 'baseline_overdue_repair_max',
             'decorated_read_extra_p95_ms', 'add_p95_extra_ms',
         ):
             assert getattr(health, unmeasured) is None, unmeasured
+        assert (health.decorated_reads, health.add_samples, health.baseline_add_samples) == (0, 0, 0)
 
     @pytest.mark.asyncio
     async def test_an_unreadable_sweep_ledger_measures_no_backlog(self, rig):
@@ -618,6 +673,107 @@ class TestLivenessAndHealth:
 
         assert (health.eligible_pairs, health.executed_pairs) == (None, None)
         assert (health.journal_writes, health.reconciled_writes) == (None, None)
+
+
+MEASURED = trial_measures()
+#: The epoch is armed at 09:00, so seven complete UTC days lie behind it at the eighth daily evaluation.
+STEADY_DAYS = 8
+
+
+def owed(inputs: RolloutInputs) -> set[GateReason | None]:
+    """The measurements the real gates find missing in *inputs*."""
+    return {
+        finding.check for finding in evaluate_rollout(inputs).findings
+        if finding.reason is GateReason.MISSING_MEASUREMENT
+    }
+
+
+class TestMeasuredHealth:
+    """The health the gates judge, from what a running service left in the stores."""
+
+    async def _daily(self, rig: Rig, *, unreadable_on: int | None = None, reopening: bool = False) -> RolloutInputs:
+        """Evaluate the baseline at T0 and once a day after it, two heals overdue; the last inputs.
+
+        The count was three on day 2 only. *unreadable_on* hides the sweep's ledger for that day's evaluation.
+        """
+        inputs = None
+        for day in range(STEADY_DAYS + 1):
+            now = T0 + timedelta(days=day)
+            if day:
+                await rig.trials.trial(f'w-{day}', minute=day * 1440 - 1, action=KEEP, measures=MEASURED)
+            rig.link_heal.path.unlink(missing_ok=True)
+            if day != unreadable_on:
+                links = [swept(f'w-{day}-{n}') for n in range(3 if day == 2 else 2)]
+                rig.link_heal.run(links, stage=True)
+                rig.link_heal.backdate_pending(timedelta(hours=49), now=now)
+            if reopening:
+                await rig.reopen_store()
+            inputs = await rig.inputs().collect(rig.epoch, now)
+        assert inputs is not None
+        return inputs
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('reopening', [False, True])
+    async def test_seven_evaluated_days_measure_the_baseline(self, baseline_rig, reopening):
+        inputs = await self._daily(baseline_rig, reopening=reopening)
+
+        health = inputs.health
+        assert health.fail_open == health.baseline_fail_open == FailOpenCounts(attempts=8, fail_opens=0)
+        assert health.baseline_overdue_repair_max == 3
+        assert evaluate_rollout(inputs).outcome is not GateOutcome.WAIT
+        assert not {GateReason.FAIL_OPEN_RISE, GateReason.REPAIR_BACKLOG} & owed(inputs)
+
+    @pytest.mark.asyncio
+    async def test_a_day_with_no_readable_ledger_leaves_the_maximum_unknown(self, baseline_rig):
+        inputs = await self._daily(baseline_rig, unreadable_on=4)
+
+        assert inputs.health.baseline_overdue_repair_max is None
+        assert GateReason.REPAIR_BACKLOG in owed(inputs)
+        sampled = await baseline_rig.store.measurements.overdue_repair_days(baseline_rig.epoch.epoch_id)
+        # The survey reads the backlog of the projects it has trials for, and day 0 has none yet.
+        assert set(sampled) == {(T0 + timedelta(days=day)).date() for day in (1, 2, 3, 5, 6, 7, 8)}
+
+    @pytest.mark.asyncio
+    async def test_the_shadow_is_timed_against_the_baseline_and_samples_no_backlog(self, baseline_rig):
+        rig = baseline_rig
+        promoted_at = T0 + timedelta(days=STEADY_DAYS, hours=1)
+        now = promoted_at + timedelta(days=1)
+        await self._daily(rig)
+        shadow = await rig.promoted(Phase.SHADOW, promoted_at)
+        measurements = rig.store.measurements
+        await measurements.record_latencies([
+            *(LatencySample(LatencyKind.ADD, T0 + timedelta(hours=n), float(n)) for n in range(1, 21)),
+            *(LatencySample(LatencyKind.ADD, promoted_at + timedelta(minutes=n), 100.0 + n) for n in range(1, 21)),
+            *(LatencySample(LatencyKind.READ, promoted_at + timedelta(minutes=n), 1.0) for n in range(1, 40)),
+            LatencySample(LatencyKind.READ_NOTED, now, 9.0),
+            LatencySample(LatencyKind.READ, promoted_at - timedelta(minutes=1), 500.0),
+        ])
+        before = dict(await measurements.overdue_repair_days(shadow.epoch_id))
+
+        health = (await rig.inputs().collect(shadow, now)).health
+
+        assert health.add_p95_extra_ms == 100.0
+        assert (health.add_samples, health.baseline_add_samples) == (20, 20)
+        assert health.decorated_read_extra_p95_ms == 1.0
+        assert (health.decorated_reads, health.noted_reads) == (40, 1)
+        assert dict(await measurements.overdue_repair_days(shadow.epoch_id)) == before
+
+    @pytest.mark.asyncio
+    async def test_a_canary_counts_each_arm_and_a_failed_attach(self, rig):
+        canary = await rig.promoted(Phase.CANARY, T0 - timedelta(minutes=30))
+        treated, kept = canary_keys(canary, Arm.TREATED, 3), canary_keys(canary, Arm.CONTROL, 2)
+        await rig.trials.trial(treated[0], minute=1, action=STANDALONE, treated=True, measures=MEASURED)
+        await rig.trials.trial(treated[1], minute=2, action=KEEP, measures=MEASURED)
+        await rig.trials.trial(treated[2], minute=3, action=None, measures=MEASURED, failed=True)
+        await rig.trials.trial(kept[0], minute=4, action=KEEP, measures=MEASURED)
+        await rig.trials.trial(kept[1], minute=5, action=KEEP, measures=trial_measures(
+            fail_open_stage=ObservedFailOpenStage.JUDGE,
+        ))
+
+        health = (await rig.inputs().collect(canary, NOW)).health
+
+        assert health.fail_open == FailOpenCounts(attempts=3, fail_opens=1)
+        assert health.control_fail_open == FailOpenCounts(attempts=2, fail_opens=1)
 
 
 # ---------------------------------------------------------------------------
@@ -865,6 +1021,7 @@ class TestEvaluateOnce:
             await store.close()
 
     @pytest.mark.asyncio
+    @pytest.mark.timing(reason='the evaluation deadline cutting a hung collection is the behaviour under test')
     async def test_an_evaluation_cut_by_its_timeout_changes_nothing_and_is_counted(self, rig):
         quick = TriageRolloutConfig(evaluation_timeout_seconds=0.05)
         before = await rig.store.transitions(rig.epoch.epoch_id)
@@ -891,3 +1048,61 @@ class TestEvaluateOnce:
 
         assert (applied.action, applied.outcome) == (AppliedAction.RECORDED, GateOutcome.INERT)
         assert not source.entered.is_set()
+
+
+class TestWhatStatusShows:
+    """The EVALUATION beat publishes the values an evaluation judged, so status answers from the stores alone."""
+
+    @pytest.mark.asyncio
+    async def test_the_beat_holds_the_health_and_the_separation_checks(self, rig):
+        canary = await rig.promoted(Phase.CANARY, T0 - timedelta(minutes=30))
+        treated, [kept] = canary_keys(canary, Arm.TREATED, 3), canary_keys(canary, Arm.CONTROL, 1)
+        for minute, (name, readable) in enumerate(zip(treated, (True, False, None), strict=True), start=1):
+            trial = await rig.trials.trial(
+                name, minute=minute, action=STANDALONE, treated=True, measures=MEASURED,
+            )
+            if readable is not None:
+                await rig.store.record_separation_check(
+                    trial.key, SeparationCheck(duplicate=False, readable=readable, checked_at=NOW),
+                )
+        control = await rig.trials.trial(kept, minute=4, action=STANDALONE, measures=MEASURED)
+        await rig.store.record_separation_check(
+            control.key, SeparationCheck(duplicate=True, readable=None, checked_at=NOW),
+        )
+        source = rig.inputs()
+
+        await evaluate_once(source, store=rig.store, control=rig.control, config=CONFIG, now=NOW)
+
+        detail = await evaluation_beat(rig.control)
+        assert detail['health'] == (await source.collect(canary, NOW)).health.as_record()
+        assert set(detail['health']) == {field.name for field in dataclasses.fields(OperationalHealth)}
+        assert detail['health']['fail_open'] == {'attempts': 3, 'fail_opens': 0}
+        assert detail['health']['add_p95_extra_ms'] is None
+        assert detail['separations'] == {
+            'changed': 4,
+            'duplicate': {'yes': 1, 'no': 2, 'unmeasured': 1},
+            'delivered': {'yes': 1, 'no': 1, 'unmeasured': 1},
+        }
+        assert not [name for name in (*treated, kept) if name in json.dumps(detail)]
+        status = await read_status(rig.store, rig.control, rig.audit, CONFIG, TriageAuditConfig(), NOW)
+        shown = status.as_record()['beats']['evaluation']['detail']
+        assert (shown['health'], shown['separations']) == (detail['health'], detail['separations'])
+
+    @pytest.mark.asyncio
+    @pytest.mark.timing(reason='the evaluation deadline cutting a hung collection is the behaviour under test')
+    async def test_an_evaluation_cut_by_its_timeout_shows_no_values(self, rig):
+        quick = TriageRolloutConfig(evaluation_timeout_seconds=0.05)
+
+        await evaluate_once(HangingInputs(), store=rig.store, control=rig.control, config=quick, now=NOW)
+
+        beat = await evaluation_beat(rig.control)
+        assert (beat['action'], beat['health'], beat['separations']) == ('timed_out', None, None)
+
+    @pytest.mark.asyncio
+    async def test_an_evaluation_of_a_stopped_epoch_shows_no_values(self, rig):
+        await rig.store.stop(rig.epoch.epoch_id, cause=TransitionCause.OPERATOR_STOP, at=NOW)
+
+        await evaluate_once(HangingInputs(), store=rig.store, control=rig.control, config=CONFIG, now=NOW)
+
+        beat = await evaluation_beat(rig.control)
+        assert (beat['action'], beat['health'], beat['separations']) == ('recorded', None, None)

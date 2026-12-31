@@ -58,6 +58,7 @@ from fused_memory.maintenance.triage_sweep_evidence import (
 from fused_memory.services.triage_evidence import (
     EvaluatedTrial,
     Phase,
+    SeparationCheck,
     TrialEvidence,
     TrialKey,
     TrialPair,
@@ -147,6 +148,7 @@ def _trial(
     related_earlier_id: str | None = None,
     purged: bool = False,
     erased: bool = False,
+    check: SeparationCheck | None = None,
 ) -> EvaluatedTrial:
     settled = T0 + timedelta(minutes=minute)
     record = TrialRecord(
@@ -173,6 +175,7 @@ def _trial(
             record=record,
             measures=_measures() if measures is None else measures,
             verdict=None if action is None else _verdict(action),
+            check=check,
         ),
         pair=None if purged or erased else _pair(write_key),
         pair_erased=erased,
@@ -728,13 +731,21 @@ def _reopened(op_id: str, owed_since: datetime) -> CohortOp:
 
 
 # ---------------------------------------------------------------------------
-# Delivery, derived from the receipt for treated separations
+# Duplicate and delivery, from the separation's recorded check and its receipt
 # ---------------------------------------------------------------------------
 
 
-def _delivered(trial: EvaluatedTrial, arm: Arm = Arm.TREATED) -> bool | None:
+def _derived(trial: EvaluatedTrial, arm: Arm = Arm.TREATED) -> CohortOp:
     (op,) = cohort_ops(_snapshot((), ()), [trial], arm_of=lambda _record: arm, now=NOW)
-    return op.delivered
+    return op
+
+
+def _delivered(trial: EvaluatedTrial, arm: Arm = Arm.TREATED) -> bool | None:
+    return _derived(trial, arm).delivered
+
+
+def _check(*, duplicate: bool = False, readable: bool | None = True) -> SeparationCheck:
+    return SeparationCheck(duplicate=duplicate, readable=readable, checked_at=NOW)
 
 
 @pytest.mark.parametrize(('action', 'reference', 'linked_parent', 'delivered'), [
@@ -747,14 +758,43 @@ def _delivered(trial: EvaluatedTrial, arm: Arm = Arm.TREATED) -> bool | None:
     (ObservedAction.STANDALONE, None, 'parent-w', False),
     (ObservedAction.STANDALONE_WITH_PREVIEW, 'parent-w', 'parent-w', False),
 ])
-def test_a_treated_separation_is_delivered_exactly_as_its_receipt_shows(
+def test_a_treated_separation_a_read_shows_is_delivered_exactly_as_its_receipt_shows(
     action: ObservedAction, reference: str | None, linked_parent: str | None, delivered: bool,
 ) -> None:
     trial = _trial(
         'w', linked=linked_parent is not None, linked_parent_id=linked_parent,
-        action=action, related_earlier_id=reference,
+        action=action, related_earlier_id=reference, check=_check(),
     )
     assert _delivered(trial) is delivered
+
+
+def test_a_receipt_that_refutes_delivery_needs_no_check() -> None:
+    trial = _trial('w', linked=False, action=ObservedAction.STANDALONE_WITH_PREVIEW, related_earlier_id=None)
+
+    assert _delivered(trial) is False
+
+
+@pytest.mark.parametrize(('check', 'delivered'), [
+    (None, None), (_check(readable=True), True), (_check(readable=False), False),
+])
+def test_a_receipt_that_agrees_waits_for_a_read_to_show_it(check: SeparationCheck | None, delivered: bool | None) -> None:
+    trial = _trial('w', linked=False, action=ObservedAction.STANDALONE, check=check)
+
+    assert _delivered(trial) is delivered
+
+
+@pytest.mark.parametrize('arm', list(Arm))
+@pytest.mark.parametrize('duplicate', [False, True])
+def test_a_separations_duplicate_is_its_checks_answer_in_any_arm(arm: Arm, duplicate: bool) -> None:
+    linked = arm is not Arm.TREATED
+    trial = _trial('w', linked=linked, action=ObservedAction.STANDALONE, check=_check(duplicate=duplicate))
+
+    assert _derived(trial, arm).duplicate is duplicate
+
+
+def test_a_duplicate_is_unknown_without_a_check_and_for_a_kept_write() -> None:
+    assert _derived(_trial('w', action=ObservedAction.STANDALONE), Arm.SHADOW).duplicate is None
+    assert _derived(_trial('w', action=ObservedAction.KEEP, check=_check()), Arm.SHADOW).duplicate is None
 
 
 @pytest.mark.parametrize(('arm', 'action'), [
@@ -764,11 +804,16 @@ def test_a_treated_separation_is_delivered_exactly_as_its_receipt_shows(
 ])
 def test_delivery_stays_unknown_off_a_treated_separation(arm: Arm, action: ObservedAction) -> None:
     linked = action is ObservedAction.KEEP
-    assert _delivered(_trial('w', linked=linked, action=action), arm) is None
+    assert _delivered(_trial('w', linked=linked, action=action, check=_check()), arm) is None
 
 
-def _derived_canary(undelivered: str | None = None) -> tuple[list[CohortOp], str]:
-    """A canary cohort whose treated changes carry the delivery cohort_ops derives from standalone receipts."""
+_CLEAN_CHECK = _check()
+
+
+def _derived_canary(
+    undelivered: str | None = None, *, check: SeparationCheck | None = _CLEAN_CHECK,
+) -> tuple[list[CohortOp], str]:
+    """A canary cohort whose treated changes carry what cohort_ops derives from standalone receipts and *check*."""
     treated = CohortSpec(
         writes=120, linked=60, matched_wrong=20, matched_useful=40, vetoed_wrong=5, vetoed_useful=1,
         preview_wrong=2, preview_useful=1, avoided=(5, 4), lost=(1, 1), distracting=(0, 0), arm=Arm.TREATED,
@@ -790,30 +835,44 @@ def _derived_canary(undelivered: str | None = None) -> tuple[list[CohortOp], str
             reference = f'parent-{op.op_id}' if preview else None
             if op.op_id == undelivered:
                 reference = 'parent-elsewhere' if preview else 'parent-unasked'
-            trial = _trial(op.op_id, linked=False, action=op.action, related_earlier_id=reference)
-            op = dataclasses.replace(op, delivered=_delivered(trial))
+            found = _derived(_trial(
+                op.op_id, linked=False, action=op.action, related_earlier_id=reference, check=check,
+            ))
+            op = dataclasses.replace(op, delivered=found.delivered, duplicate=found.duplicate)
         derived.append(op)
     return derived, first
 
 
-def _undelivered_findings(ops: list[CohortOp]) -> list[Any]:
+_CHECKED_REASONS = (GateReason.DUPLICATE_STANDALONE, GateReason.UNDELIVERED_CHANGE)
+
+
+def _check_findings(ops: list[CohortOp]) -> list[Any]:
+    """The canary decision's findings about a duplicate or a delivery."""
     decision = evaluate_rollout(gate_inputs(ops, phase=Phase.CANARY, now=START + timedelta(days=7, hours=1)))
     return [
         finding for finding in decision.findings
-        if GateReason.UNDELIVERED_CHANGE in (finding.reason, finding.check)
+        if any(reason in (finding.reason, finding.check) for reason in _CHECKED_REASONS)
     ]
 
 
-def test_a_canary_whose_treated_changes_were_delivered_raises_no_delivery_finding() -> None:
+def test_a_canary_whose_treated_changes_were_checked_raises_no_finding_about_them() -> None:
     ops, _ = _derived_canary()
     assert all(op.delivered is True for op in ops if op.arm is Arm.TREATED and op.changed)
-    assert _undelivered_findings(ops) == []
+    assert _check_findings(ops) == []
+
+
+def test_a_canary_whose_treated_changes_were_never_checked_is_missing_both_measurements() -> None:
+    ops, _ = _derived_canary(check=None)
+
+    assert {(finding.reason, finding.check) for finding in _check_findings(ops)} == {
+        (GateReason.MISSING_MEASUREMENT, reason) for reason in _CHECKED_REASONS
+    }
 
 
 def test_an_undelivered_treated_change_is_harm_naming_its_op() -> None:
     _, first = _derived_canary()
     ops, _ = _derived_canary(undelivered=first)
-    (finding,) = _undelivered_findings(ops)
+    (finding,) = _check_findings(ops)
     assert finding.reason is GateReason.UNDELIVERED_CHANGE
     assert finding.op_ids == (first,)
 

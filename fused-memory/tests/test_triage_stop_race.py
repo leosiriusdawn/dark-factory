@@ -76,7 +76,7 @@ async def test_a_cancel_before_the_intent_leaves_nothing_of_the_override(
     async with writer_rig(tmp_path, mock_config, build_memory_service) as rig:
         entered = asyncio.Event()
 
-        async def hanging_probe(project_id: str, category: str, content: str) -> bool:
+        async def hanging_probe(project_id: str, content: str) -> bool:
             entered.set()
             await asyncio.Event().wait()
             raise AssertionError('a hung probe never answers')

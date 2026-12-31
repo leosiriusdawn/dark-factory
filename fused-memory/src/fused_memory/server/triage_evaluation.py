@@ -11,29 +11,30 @@ This module adds only what ζ leaves to its caller:
   only: ε's survey (``maintenance/triage_audit.py::survey_epoch``), β's settled
   trials and history, ζ's ``cohort_ops`` (run off the loop) with the carry the
   control store persisted (prior ops, refusal first-seen, the phase's frozen
-  cut), the beats, and the measured health. A health field with no producer
-  on this base (fail-open rates, the baseline's daily repair maximum, add and
-  decorated-read latency) stays ``None`` and so fails closed.
+  cut), the beats, and the evidence ``maintenance/triage_health.py`` measures
+  the operational health from: the trials that ended without one stored
+  record, the latency samples (``services/triage_measurements.py``) and, in
+  BASELINE, each day's overdue repairs, which collection itself samples.
 * :func:`apply_decision`, the transition authority. It persists a cut once,
   promotes only by β's CAS transition with the decision's frozen report, and
   holds a PROMOTE while the renderer witness is not CURRENT or a stop stands.
   A STOP latches the independent stop flag, keeps the affected op ids behind
   the report in the owner-only control store, enqueues one alert and stops
-  the epoch. Every application is recorded as the EVALUATION beat, which
-  status reads.
+  the epoch. Every application is recorded as the EVALUATION beat, with the
+  health and separation checks the evaluation judged, which status reads.
 * :func:`evaluate_once`: collect, then ζ off the loop, inside one wall bound.
   A cut evaluation makes no transition, stop or hold and is counted on the
   beat; the carry its collection already saved stands.
 
-What each liveness component is proven by, and how coverage and
-reconciliation are counted, is stated beside :func:`_liveness` and
-:func:`_health`. Operations: ``OPERATIONS.md`` §"Write-triage rollout
+What each liveness component is proven by is stated beside :func:`_liveness`.
+Operations: ``OPERATIONS.md`` §"Write-triage rollout
 controller (PRD write-triage-shadow η)".
 """
 
 from __future__ import annotations
 
 import asyncio
+import collections
 import dataclasses
 import hashlib
 import logging
@@ -48,7 +49,6 @@ from fused_memory.maintenance.triage_audit import (
     AuditDeps,
     AuditRefusal,
     AuditSnapshot,
-    baseline_link,
     survey_epoch,
 )
 from fused_memory.maintenance.triage_audit_ledger import AuditLedgerUnavailable, RouteState
@@ -56,7 +56,6 @@ from fused_memory.maintenance.triage_cohort import (
     Arm,
     CohortOp,
     Component,
-    OperationalHealth,
     RolloutInputs,
     cohort_ops,
 )
@@ -67,6 +66,15 @@ from fused_memory.maintenance.triage_gates import (
     GatePolicy,
     RolloutDecision,
     evaluate_rollout_off_loop,
+)
+from fused_memory.maintenance.triage_health import (
+    HealthEvidence,
+    LatencyValues,
+    Window,
+    baseline_window,
+    decision_window,
+    operational_health,
+    overdue_repairs,
 )
 from fused_memory.maintenance.triage_readers import ReaderId
 from fused_memory.maintenance.triage_rollout_status import (
@@ -80,22 +88,22 @@ from fused_memory.server.triage_alerts import AlertFacts, stop_alert_key
 from fused_memory.services.triage_control_store import TriageControlStore
 from fused_memory.services.triage_controls import AlertKind, Beat, Pulse, StopFlag, StopReason
 from fused_memory.services.triage_evidence import (
-    PER_WRITE_GAPS,
     ROUTING_BUCKETS,
     TRIAL_PHASES,
     EpochState,
     EvaluatedCursor,
     EvaluatedTrial,
     FrozenReport,
-    GapReason,
     Phase,
+    PhaseChange,
     TransitionCause,
     TransitionRefusal,
     TransitionRequest,
     TrialRecord,
+    TrialState,
     WatermarkSource,
-    WorkState,
 )
+from fused_memory.services.triage_measurements import LatencyKind, TriageMeasurements
 from fused_memory.services.triage_store import MAX_PAGE, TriageStore
 
 logger = logging.getLogger(__name__)
@@ -118,13 +126,17 @@ __all__ = [
 CANARY_BUCKETS: Final = ROUTING_BUCKETS // 10
 #: A verdict on a trial settled this recently proves the candidate model live.
 MODEL_RECENCY: Final = timedelta(hours=24)
-#: The gaps that are writes the journal or the store saw with no settled trial: each is an unreconciled write.
-RECONCILIATION_GAPS: Final = PER_WRITE_GAPS | {GapReason.RECEIPT_EXPIRED}
+
+#: The states of a triaged write that no one stored record settled.
+_UNLANDED: Final = frozenset({TrialState.FAILED, TrialState.AMBIGUOUS})
 
 #: The EVALUATION beat's detail keys that status and the operator read.
 EVALUATION_ACTION: Final = 'action'
 EVALUATION_HOLD: Final = 'hold'
 EVALUATION_TIMEOUTS: Final = 'timeouts'
+#: What the evaluation judged; ``None`` when it was cut or had no live phase to measure.
+EVALUATION_HEALTH: Final = 'health'
+EVALUATION_SEPARATIONS: Final = 'separations'
 
 
 def arm_of(phase: Phase, bucket: int) -> Arm:
@@ -162,13 +174,34 @@ class InputsSource(Protocol):
     async def collect(self, epoch: EpochState, now: datetime) -> RolloutInputs: ...
 
 
-async def _settled_trials(store: TriageStore, epoch_id: str, page: int) -> list[EvaluatedTrial]:
+async def _trials(
+    store: TriageStore, epoch_id: str, page: int, states: frozenset[TrialState],
+) -> list[EvaluatedTrial]:
     trials: list[EvaluatedTrial] = []
     after: EvaluatedCursor | None = None
-    while rows := await store.evaluated_trials(epoch_id, after=after, limit=page):
+    while rows := await store.evaluated_trials(epoch_id, after=after, limit=page, states=states):
         trials.extend(rows)
         after = rows[-1].cursor
     return trials
+
+
+async def _latencies(
+    measurements: TriageMeasurements, phase: Phase, history: Sequence[PhaseChange], now: datetime,
+) -> LatencyValues:
+    """The recorded durations over the windows ``maintenance/triage_health.py`` names."""
+
+    async def within(kind: LatencyKind, window: Window | None) -> tuple[float, ...]:
+        if window is None:
+            return ()
+        return await measurements.latencies(kind, since=window.start, before=window.end)
+
+    judged = decision_window(phase, history, now, health_window=GATE_POLICY.health_window)
+    return LatencyValues(
+        adds=await within(LatencyKind.ADD, judged),
+        baseline_adds=await within(LatencyKind.ADD, baseline_window(history, now)),
+        plain_reads=await within(LatencyKind.READ, judged),
+        noted_reads=await within(LatencyKind.READ_NOTED, judged),
+    )
 
 
 def _prior_ops(records: Iterable[Mapping[str, Any]]) -> dict[str, CohortOp]:
@@ -220,6 +253,7 @@ def _liveness(
     journal_position: int,
     readers: bool,
     snapshot: AuditSnapshot,
+    backlog: Mapping[str, ProjectBacklog] | None,
     trials: Sequence[EvaluatedTrial],
     now: datetime,
     expiry_seconds: float,
@@ -239,7 +273,6 @@ def _liveness(
         live.add(Component.JOURNAL)
     if readers:
         live.add(Component.READERS)
-    backlog = _backlog(snapshot)
     if (
         backlog is not None and not any(project.sweep_overdue for project in backlog.values())
         and any(match.rating is not SweepRating.MISSING for match in snapshot.sweep_matches)
@@ -251,44 +284,6 @@ def _liveness(
     ):
         live.add(Component.MODEL)
     return frozenset(live)
-
-
-def _comparable(trial: EvaluatedTrial) -> bool:
-    record, measures = trial.evidence.record, trial.evidence.measures
-    return record.stored_id is not None and not (measures is not None and measures.excluded)
-
-
-def _health(
-    trials: Sequence[EvaluatedTrial], gaps: Mapping[GapReason, int], snapshot: AuditSnapshot,
-) -> OperationalHealth:
-    """What durable stores measure of PRD §6's health; every other field stays ``None`` and fails closed.
-
-    * Coverage: eligible pairs are comparable settled trials with a hashed
-      baseline link whose candidate work has ended; executed pairs are those
-      with a verdict. A shed or lost evaluation counts against coverage.
-    * Reconciliation: every settled trial is a reconciled write; each
-      :data:`RECONCILIATION_GAPS` gap is a write with none.
-    * Repair backlog and sweep lateness: the survey's per-project backlog.
-
-    A share over no writes is no measurement, so it is ``None`` too. These are
-    the epoch's cumulative counts.
-    """
-    eligible = [
-        trial for trial in trials
-        if _comparable(trial) and baseline_link(trial) is not None
-        and not (trial.evidence.verdict is None and trial.evidence.record.work is WorkState.PENDING)
-    ]
-    executed = sum(1 for trial in eligible if trial.evidence.verdict is not None)
-    journal = len(trials) + sum(gaps.get(reason, 0) for reason in RECONCILIATION_GAPS)
-    backlog = _backlog(snapshot)
-    return OperationalHealth(
-        eligible_pairs=len(eligible) if eligible else None,
-        executed_pairs=executed if eligible else None,
-        journal_writes=journal if journal else None,
-        reconciled_writes=len(trials) if journal else None,
-        overdue_repair=None if backlog is None else sum(project.overdue_heals for project in backlog.values()),
-        sweep_overdue=None if backlog is None else any(project.sweep_overdue for project in backlog.values()),
-    )
 
 
 @dataclass(frozen=True)
@@ -307,17 +302,24 @@ class StoreInputs:
     async def collect(self, epoch: EpochState, now: datetime) -> RolloutInputs:
         """*epoch*'s inputs at *now*, persisting the ops and refusal first-seen as the next evaluation's carry.
 
+        In BASELINE it also samples the sweep's overdue repairs into the store:
+        the ledger shows only today's, and the later phases are judged against
+        the baseline's worst day.
+
         :class:`~fused_memory.services.triage_store.TriageStoreUnavailable` and
         :class:`~fused_memory.services.triage_control_store.TriageControlUnavailable`
         propagate: an evaluation that cannot read its stores decides nothing.
         """
         store, control = self.store, self.control
         snapshot = (await survey_epoch(self.audit, epoch, now=now)).snapshot
-        trials = await _settled_trials(store, epoch.epoch_id, min(self.page, MAX_PAGE))
-        phases = {change.version: change.to_phase for change in await store.transitions(epoch.epoch_id)}
+        page = min(self.page, MAX_PAGE)
+        trials = await _trials(store, epoch.epoch_id, page, frozenset({TrialState.SETTLED}))
+        unlanded = await _trials(store, epoch.epoch_id, page, _UNLANDED)
+        history = await store.transitions(epoch.epoch_id)
+        arms = trial_arms({change.version: change.to_phase for change in history})
         carry = await control.carry(epoch.epoch_id, epoch.version)
         ops = await asyncio.to_thread(
-            cohort_ops, snapshot, trials, arm_of=trial_arms(phases), now=now, prior=_prior_ops(carry.ops),
+            cohort_ops, snapshot, trials, arm_of=arms, now=now, prior=_prior_ops(carry.ops),
         )
         refusals = {
             refusal: min(carry.refusals.get(refusal.value, now), now) for refusal in snapshot.refusals
@@ -325,6 +327,9 @@ class StoreInputs:
         beats = await control.beats()
         marks = await store.watermarks(epoch.epoch_id)
         gaps = await store.gap_counts(epoch.epoch_id)
+        backlog = _backlog(snapshot)
+        if epoch.phase is Phase.BASELINE and backlog is not None:
+            await store.measurements.record_overdue_repair(epoch.epoch_id, overdue_repairs(backlog), at=now)
         async with asyncio.timeout(self.audit.read_timeout):
             readers = await asyncio.to_thread(_readers_live, self.audit, epoch.epoch_id, now)
         inputs = RolloutInputs(
@@ -333,10 +338,15 @@ class StoreInputs:
             phase_started_at=epoch.phase_started_at,
             now=now,
             ops=ops,
-            health=_health(trials, gaps, snapshot),
+            health=operational_health(HealthEvidence(
+                phase=epoch.phase, now=now, history=history, settled=trials, unlanded=unlanded, gaps=gaps,
+                backlog=backlog, arm_of=arms, health_window=GATE_POLICY.health_window,
+                overdue_days=await store.measurements.overdue_repair_days(epoch.epoch_id),
+                latencies=await _latencies(store.measurements, epoch.phase, history, now),
+            )),
             liveness=_liveness(
                 producer=beats.get(Pulse.PRODUCER), journal_position=marks.get(WatermarkSource.JOURNAL, 0),
-                readers=readers, snapshot=snapshot, trials=trials, now=now,
+                readers=readers, snapshot=snapshot, backlog=backlog, trials=trials, now=now,
                 expiry_seconds=self.config.heartbeat_expiry_seconds,
             ),
             audit_refusals=refusals,
@@ -492,9 +502,27 @@ async def _stop(
     )
 
 
+def _tally(answers: Iterable[bool | None]) -> dict[str, int]:
+    counts = collections.Counter(answers)
+    return {'yes': counts[True], 'no': counts[False], 'unmeasured': counts[None]}
+
+
+def _measured(inputs: RolloutInputs) -> dict[str, Any]:
+    """The health and the separation checks *inputs* carry, as the beat publishes them: counts, never an op id."""
+    changed = [op for op in inputs.ops if op.changed]
+    return {
+        EVALUATION_HEALTH: inputs.health.as_record(),
+        EVALUATION_SEPARATIONS: {
+            'changed': len(changed),
+            'duplicate': _tally(op.duplicate for op in changed),
+            'delivered': _tally(op.delivered for op in changed if op.arm is Arm.TREATED),
+        },
+    }
+
+
 async def _record(
     control: TriageControlStore, epoch: EpochState, applied: Applied, now: datetime,
-    decision: RolloutDecision | None = None,
+    decision: RolloutDecision | None = None, measured: Mapping[str, Any] | None = None,
 ) -> None:
     """Write the EVALUATION beat status reads, carrying the epoch's count of cut evaluations."""
     prior = (await control.beats()).get(Pulse.EVALUATION)
@@ -517,6 +545,7 @@ async def _record(
         'inputs_digest': None if decision is None else decision.inputs_digest,
         'evaluated_at': now.isoformat(),
         EVALUATION_TIMEOUTS: timeouts,
+        **({EVALUATION_HEALTH: None, EVALUATION_SEPARATIONS: None} if measured is None else measured),
     })
 
 
@@ -529,6 +558,7 @@ async def apply_decision(
     renderer_ok: bool,
     now: datetime,
     suspended: bool = False,
+    measured: Mapping[str, Any] | None = None,
 ) -> Applied:
     """Apply *decision*, made on *epoch* as read, through β's CAS methods and the control store.
 
@@ -538,7 +568,8 @@ async def apply_decision(
     is False (a hold). STOP latches the flag, keeps the
     findings' op ids behind the report, enqueues one alert under
     ``stop:<epoch>:<report>`` and stops the epoch. WAIT, CONTINUE and INERT
-    are recorded only. A decision about another epoch or phase raises
+    are recorded only. *measured* (:func:`_measured`) goes on the EVALUATION
+    beat with the application. A decision about another epoch or phase raises
     ValueError before anything is written.
     """
     if decision.epoch_id != epoch.epoch_id or decision.phase is not epoch.phase:
@@ -558,7 +589,7 @@ async def apply_decision(
     else:
         applied = Applied(AppliedAction.RECORDED, epoch.epoch_id, epoch.version, decision.outcome)
     applied = dataclasses.replace(applied, cut=cut)
-    await _record(control, epoch, applied, now, decision)
+    await _record(control, epoch, applied, now, decision, measured)
     if applied.action is not AppliedAction.RECORDED:
         logger.info(
             'triage evaluation: epoch %s %s -> %s (%s)', epoch.epoch_id, decision.outcome.value,
@@ -613,5 +644,5 @@ async def evaluate_once(
     renderer_ok = not blocked_renderers(renderers, now=now, expiry_seconds=config.renderer_witness_expiry_seconds)
     return await apply_decision(
         decision, epoch=epoch, store=store, control=control, renderer_ok=renderer_ok, now=now,
-        suspended=suspended,
+        suspended=suspended, measured=_measured(inputs) if epoch.phase in TRIAL_PHASES else None,
     )

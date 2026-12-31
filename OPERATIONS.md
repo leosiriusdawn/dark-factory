@@ -12049,8 +12049,9 @@ path, and κ arms the first baseline.
 
 `triage_rollout.enabled` is false and `triage_rollout.release_id` is null, so
 `server/main.py::start_triage_controller` builds nothing: there is no worker,
-no observer and no store open in the server. Every `triage_rollout` leaf is
-restart-only except `suspend_overrides` (below). κ ships the commissioned
+no observer and no store open in the server, and reads show no related note.
+Every `triage_rollout` leaf is restart-only except the two emergency switches,
+`suspend_overrides` and `suspend_related_notes` (below). κ ships the commissioned
 policy version in watched fused-memory source, together with
 `triage_rollout.enabled: true`, a `release_id` and an
 `operator_project_root` (the queue that receives the alerts). Either half
@@ -12059,9 +12060,13 @@ three owner-only stores in the data dir:
 
 | File | Owner | Holds |
 |---|---|---|
-| `write_triage.db` | `services/triage_store.py` | epochs, transitions, frozen reports, trials, watermarks, consumed releases |
+| `write_triage.db` | `services/triage_store.py` | epochs, transitions, frozen reports, trials, watermarks, consumed releases; one check per settled separation, latency samples (45 days), each baseline day's overdue-repair maximum |
 | `write_triage_audit.db` | `maintenance/triage_audit_ledger.py` | audit runs, receipts, reader routes, call budget |
 | `write_triage_control.db` | `services/triage_control_store.py` | the independent stop flag, sticky faults, heartbeats, the alert outbox, each epoch's freeze, the evaluation carry, release first sightings, remediation ids |
+
+A `write_triage.db` at schema version 3 or 4 is upgraded in place, records
+kept, the first time anything opens it. Any other version is refused as
+`schema_mismatch`.
 
 All three are in the server's periodic WAL checkpoint loop
 (`server/background_loops.py::collect_checkpoint_targets`, targets
@@ -12083,10 +12088,12 @@ passing test for every row. Exit 0 means every row passed. Exit 1 means a row
 has no passing test, or a test did not pass: its last line, a JSON verdict,
 names which, and κ must not arm. Exit 2 means it could not check (a suite left
 no readable report, or outlived `--timeout-secs`), so run it again. It works
-over temporary stores only and arms nothing. It proves the sequence with
-injected health inputs and an injected baseline reader liveness, so a pass does
-not show that the production producers of those values work (tasks 15666 and
-15672). The ledger/report rows and the add-latency stop go further: they run on
+over temporary stores only and arms nothing. Two of its tests run on the values
+production measures: a baseline that promotes itself, and a canary's two arms
+and its one treated change. The others inject the health values, so that a gate
+test depends on neither the machine's timer nor a sample size. Baseline reader
+liveness is injected in all of them, so a pass does not show that production
+can prove it: nothing does until task 15672 lands. The ledger/report rows and the add-latency stop go further: they run on
 synthetic cohorts with every component marked live. Every other evaluation past
 baseline, the full sequence and the safe stops included, takes reader liveness
 from the real audit path.
@@ -12140,10 +12147,25 @@ the configured `release_id` shows `release_mismatch`. So after a rearm, set
 ### Emergency controls
 
 - **`triage_rollout.suspend_overrides: true`** through
-  `mcp__escalation__reload_config` (green tier). It forces baseline on every
+  `mcp__fused-memory__reload_config` (green tier). It forces baseline on every
   write and holds every PROMOTE (`hold: suspended`), without a restart. It
   only withholds authority, so a reload can never skip a phase. Set it back
   to false to restore.
+- **`triage_rollout.suspend_related_notes: true`**, by the same reload, hides
+  the related notes that reads show beside an earlier record. It is for a
+  privacy fault. Stopping the epoch does not hide them: notes already filed
+  stay readable after a stop, and after a controller that failed to open. Set it
+  back to false to restore. What it does to a live epoch while it is on:
+  - In CANARY and FULL it ends the epoch at the first treated note that needs a
+    preview. The live writer files that note under its parent instead, so the
+    change was judged but not delivered, and the next evaluation stops on
+    `undelivered_change`. With `suspend_overrides` on as well, no treated note
+    is judged live, so this does not happen, but each one lowers `coverage`.
+  - It does not hold a PROMOTE. Only `suspend_overrides` does.
+  - No read is timed. The read-latency gate fails closed only where its window
+    has under 20 samples: in FULL once the last 24 h drain, or in a phase that
+    had not yet collected 20. In SHADOW and CANARY the window is the phase to
+    date, so samples taken before the switch keep passing.
 - **`triage_rollout.py stop`** works with the server down. The stop flag
   lives in `write_triage_control.db`, apart from the epoch row, so it latches
   even when `write_triage.db` cannot be read (exit 3, `epoch_stopped: false`).
@@ -12287,16 +12309,44 @@ An undelivered alert is retried from 60 s, doubling, capped at
 is still owed. While its incident stands, a delivered alert is reminded once
 per `alert_reminder_hours` (24). With the worker down, `watch` delivers.
 
-### Health fields with no producer yet
+### Where each health field comes from
 
-Missing measurement fails closed (PRD §6): ζ treats a `None` health field as
-unproven, so a gate that needs it cannot pass, and a baseline that cannot
-prove its measurements stops at day 7. η fills only what the durable stores
-measure: coverage, reconciliation, repair backlog, sweep lateness, and
-liveness from beats, ledgers and verdicts. These `OperationalHealth` fields
-have no producer on this base and stay `None`: `fail_open`,
-`baseline_fail_open`, `control_fail_open`, `baseline_overdue_repair_max`,
-`decorated_read_extra_p95_ms` and `add_p95_extra_ms`.
+Missing measurement fails closed (PRD §6): the gates treat a `None` as
+unproven, so a gate that needs it cannot pass, and a baseline that cannot prove
+its measurements stops at day 7. `maintenance/triage_health.py` defines every
+value below, from records in `write_triage.db`. Read the last evaluation's
+values under `beats.evaluation.detail.health` and
+`beats.evaluation.detail.separations` in `triage_rollout.py status`. Both are
+null when that evaluation was cut or the epoch was not live.
+
+| Value | Source record | Window | `None` when |
+|---|---|---|---|
+| `fail_open` | the trials: a recorded fail-open stage, or a chosen parent the durable write does not link | the phase's own writes; CANARY its treated arm; FULL the treated writes of the last 24 h | a write in it has no measures |
+| `baseline_fail_open` | the same | the baseline phase | the same |
+| `control_fail_open` | the same | CANARY's control arm | the same, and always outside CANARY |
+| `baseline_overdue_repair_max` | the sweep ledger's overdue count, sampled by each baseline evaluation, largest per UTC day | the baseline phase | a complete day has no sample |
+| `add_p95_extra_ms` | one sample per fresh, triaged `add_memory` its caller did not steer | SHADOW's p95 minus the baseline's | either has under 20 samples, and always outside SHADOW |
+| `decorated_read_extra_p95_ms` | one sample per read reply: the time decoration added to it | the phase; FULL the last 24 h | under 20 replies |
+| an op's `duplicate` | the separation's check: was a standalone with the same text there before the write | once, after it settles | not checked yet |
+| an op's `delivered` | the receipt, and the same check: can a read show the note | the same, treated changes only | not checked yet |
+
+What the values do not say:
+
+- The "before" of add latency is the baseline phase. There is no earlier window.
+- Add latency is end to end, so a slower judge moves it as well as the shadow.
+- The read figure is what decoration added to a reply, not the reply's own time.
+  Once 20 replies considered a related note, it is the slower of all replies and
+  those.
+- The worker writes the samples each tick, and a clean stop writes the rest. A
+  crash loses at most those since the last tick.
+- A preview counts as delivered when it is valid to show. Newer notes on the
+  same earlier record may take the few places a reply has.
+- The worker checks at most eight separations per tick, oldest first. The
+  PRODUCER beat's `separations` counts what each tick checked, found and failed
+  to look up. A lookup that fails, or outlasts `store_deadline_seconds`, is
+  retried after the separations not tried yet.
+- In BASELINE, nothing proves the readers live until task 15672 lands. Until
+  then a real baseline stops at day 7 on `missing_instrumentation` (readers).
 
 ---
 

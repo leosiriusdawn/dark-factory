@@ -4,10 +4,11 @@ Inert by default: ``enabled`` is False and no ``release_id`` is bound, so the
 server builds no controller. Operations: ``OPERATIONS.md`` §"Write-triage
 rollout controller (PRD write-triage-shadow η)".
 
-Every leaf is RESTART-ONLY and frozen in process, except ``suspend_overrides``,
-the one green-tier emergency leaf registered in
-``config/reload.py::RELOADABLE_FIELDS``. It only withholds authority, so a
-reload can never skip a phase. Pydantic and the stdlib only, following
+Every leaf is RESTART-ONLY and frozen in process, except the two green-tier
+emergency switches registered in ``config/reload.py::RELOADABLE_FIELDS``:
+``suspend_overrides`` withholds authority over writes, and
+``suspend_related_notes`` hides the related notes reads show. Both only take
+away, so a reload can never skip a phase. Pydantic and the stdlib only, following
 ``config/triage_audit.py``.
 """
 
@@ -39,6 +40,15 @@ class TriageRolloutConfig(BaseModel):
         description=(
             'GREEN-TIER emergency: forces baseline on every write and never promotes; '
             'read live per authorization.'
+        ),
+    )
+    suspend_related_notes: bool = Field(
+        default=False,
+        description=(
+            'GREEN-TIER emergency: reads show no related note, whatever wrote it; read live per reply. '
+            'It ends a CANARY or FULL epoch at the first treated note that needs a preview: that note is '
+            'filed under its parent instead, which the next evaluation stops as undelivered_change. '
+            'It holds no promotion.'
         ),
     )
     heartbeat_seconds: float = _restart_only(30.0, 'worker heartbeat cadence.', gt=0)

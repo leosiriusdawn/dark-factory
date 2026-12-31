@@ -58,10 +58,14 @@ from fused_memory.services.triage_evidence import (
     WorkPriority,
 )
 from fused_memory.services.triage_observation import (
+    NO_JUDGE_CALL,
     ObservedAction,
     ObservedCheck,
     ObservedKeepReason,
+    ObservedOutcome,
     ShadowVerdict,
+    TargetState,
+    TrialMeasures,
 )
 from fused_memory.services.triage_store import TriageStore
 
@@ -449,6 +453,31 @@ def shadow_verdict(action: ObservedAction, *, policy_digest: str = VERDICT_POLIC
     )
 
 
+def trial_measures(**overrides: Any) -> TrialMeasures:
+    """What an unsteered amendment of :data:`PARENT_TEXT`'s record measured at offer, with *overrides*."""
+    values: dict[str, Any] = {
+        'category': 'procedural_knowledge',
+        'caller_controls': frozenset(),
+        'outcome': ObservedOutcome.AMENDED,
+        'canonical_id': 'mem-parent-1',
+        'source_id': 'mem-parent-1',
+        'hoisted': False,
+        'similarity': 0.81,
+        't_high': 0.92,
+        't_low': 0.70,
+        'fail_open_stage': None,
+        'attach_refusals': frozenset(),
+        'judge': NO_JUDGE_CALL,
+        'target_state': TargetState.READ,
+        'child_sha256': sha(CHILD_TEXT),
+        'settings_digest': sha('write-triage settings'),
+        'judge_model': 'gpt-judge-test',
+        'agent_id': 'claude-test',
+        **overrides,
+    }
+    return TrialMeasures(**values)
+
+
 def trial_pair(parent_id: str, *, tag: str = '', child_text: str | None = None,
                parent_text: str | None = None) -> TrialPair:
     child = tagged(CHILD_TEXT, tag) if child_text is None else child_text
@@ -481,6 +510,8 @@ class TrialBuilder:
         project_id: str = PROJECT,
         policy_digest: str = VERDICT_POLICY,
         treated: bool = False,
+        measures: TrialMeasures | None = None,
+        failed: bool = False,
     ) -> TrialRecord:
         """One settled trial; *action* None leaves its evaluation pending (no verdict).
 
@@ -490,6 +521,8 @@ class TrialBuilder:
         *treated* makes it a separation the live writer applied: its verdict is
         recorded while the trial is still OFFERED, and its receipt stores a
         standalone that names the pair's parent exactly when it asks for a preview.
+        *measures* is what was measured at offer; None records none. *failed*
+        ends the trial FAILED: its write stored nothing.
         """
         if treated and action not in SEPARATIONS:
             raise ValueError(f'a treated trial is a separation, not {action}')
@@ -509,6 +542,7 @@ class TrialBuilder:
             priority=WorkPriority.BACKGROUND,
             at=at,
             pair=frozen,
+            measures=measures,
         )
         offered = await self.store.offer(offer)
         assert offered.trial is not None, offered.outcome
@@ -518,8 +552,8 @@ class TrialBuilder:
             await self.store.finish_work(key, verdict=verdict)
         receipt = Receipt(
             write_op_id=offer.write_op_id,
-            state=ReceiptState.DURABLE,
-            stored_ids=(stored_id or f'mem-{write_key}',),
+            state=ReceiptState.FAILED if failed else ReceiptState.DURABLE,
+            stored_ids=() if failed else (stored_id or f'mem-{write_key}',),
             at=at + timedelta(seconds=30),
             linked_parent_id=frozen.parent_id if links_parent else None,
             related_earlier_id=(
@@ -528,6 +562,6 @@ class TrialBuilder:
         )
         settled = await self.store.settle(receipt)
         assert settled.trial is not None, settled.outcome
-        if verdict is not None and not treated:
+        if verdict is not None and not treated and not failed:
             await self.store.finish_work(key, verdict=verdict)
         return settled.trial

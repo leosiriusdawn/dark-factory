@@ -95,7 +95,7 @@ __all__ = [
 ]
 
 #: Bump whenever a threshold, a definition or the evaluation's order changes.
-GATE_POLICY_VERSION: Final = 7
+GATE_POLICY_VERSION: Final = 8
 
 _DAY: Final = timedelta(days=1)
 _P95: Final = Fraction(19, 20)
@@ -203,7 +203,7 @@ class GateReason(StrEnum):
     CLUTTER_ABOVE_CEILING = 'clutter_above_ceiling'
     SAFETY_FAILURE = 'safety_failure'
     DUPLICATE_STANDALONE = 'duplicate_standalone'
-    #: A treated change did not reach the store as the candidate decided.
+    #: A treated change was not stored as the candidate decided, or no read shows it.
     UNDELIVERED_CHANGE = 'undelivered_change'
     DRIFT = 'drift'
     MISSING_READER = 'missing_reader'

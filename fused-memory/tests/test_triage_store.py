@@ -41,6 +41,7 @@ from fused_memory.services.triage_evidence import (
     PurgeReport,
     Receipt,
     ReceiptState,
+    SeparationCheck,
     SettleOutcome,
     SettleResult,
     Tally,
@@ -54,6 +55,7 @@ from fused_memory.services.triage_evidence import (
     TrialPair,
     TrialRecord,
     TrialState,
+    UncheckedSeparation,
     WatermarkSource,
     WorkPriority,
     WorkState,
@@ -73,13 +75,12 @@ from fused_memory.services.triage_observation import (
 )
 from fused_memory.services.triage_store import (
     MAX_PAGE,
-    REQUIRED_TABLES,
-    SCHEMA_VERSION,
     STORE_FILENAME,
     TriageStore,
     TriageStoreUnavailable,
     UnavailableReason,
 )
+from fused_memory.services.triage_store_schema import REQUIRED_TABLES, SCHEMA_VERSION
 
 pytestmark = pytest.mark.medium
 
@@ -1753,21 +1754,6 @@ class TestObservationEvidence:
             assert await second.trial_evidence('op-wk-s') == before
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize('older', [1, 2, 3])
-    async def test_an_older_version_file_is_refused(self, tmp_path: Path, older: int):
-        first = _store(tmp_path)
-        await first.open()
-        await first.close()
-        with closing(sqlite3.connect(tmp_path / STORE_FILENAME)) as raw:
-            raw.execute(f'PRAGMA user_version = {older}')
-            raw.commit()
-
-        refusal = await _refused(_store(tmp_path))
-
-        assert SCHEMA_VERSION == 4
-        assert refusal.reason is UnavailableReason.SCHEMA_MISMATCH
-
-    @pytest.mark.asyncio
     async def test_no_note_text_reaches_the_measures_or_verdicts(self, store: TriageStore):
         epoch = await _shadow(store)
         pair = _secret_pair('mem-secret-parent')
@@ -2062,6 +2048,105 @@ class TestEvaluatedTrials:
             await store.evaluated_trials(epoch.epoch_id, limit=0)
 
 
+def _separated(action: ObservedAction = ObservedAction.STANDALONE) -> ShadowVerdict:
+    return _verdict(action=action, keep_reason=None, keep_check=None)
+
+
+class TestSeparationChecks:
+    """A separation's two facts about the live stores are looked up once, after it settled, and kept."""
+
+    async def _unchecked_keys(self, store: TriageStore, limit: int = 10) -> list[str]:
+        return [found.trial.key.write_key for found in await store.unchecked_separations(limit)]
+
+    @pytest.mark.asyncio
+    async def test_settled_separations_await_a_check_oldest_settled_first(self, roomy_store: TriageStore):
+        epoch = await _shadow(roomy_store)
+        later = await _settled_with(
+            roomy_store, epoch, 'wk-later', 5, verdict=_separated(ObservedAction.STANDALONE_WITH_PREVIEW),
+        )
+        earlier = await _settled_with(roomy_store, epoch, 'wk-earlier', 1, verdict=_separated())
+
+        found = await roomy_store.unchecked_separations(10)
+
+        assert found == (
+            UncheckedSeparation(
+                trial=dataclasses.replace(earlier, work=WorkState.DONE),
+                action=ObservedAction.STANDALONE, child_text=NOTE_CHILD + ' [wk-earlier]',
+            ),
+            UncheckedSeparation(
+                trial=dataclasses.replace(later, work=WorkState.DONE),
+                action=ObservedAction.STANDALONE_WITH_PREVIEW, child_text=NOTE_CHILD + ' [wk-later]',
+            ),
+        )
+        assert await self._unchecked_keys(roomy_store, 1) == ['wk-earlier']
+        assert NOTE_CHILD not in repr(found)
+
+    @pytest.mark.asyncio
+    async def test_a_trial_with_nothing_to_check_is_left_out(self, roomy_store: TriageStore):
+        epoch = await _shadow(roomy_store)
+        await _settled_with(roomy_store, epoch, 'wk-kept', 0, verdict=_verdict())
+        await _settled_with(roomy_store, epoch, 'wk-pending', 1)
+        offered = await _enrolled(roomy_store, _measured_offer(epoch, 'wk-offered', _minutes(2), pair=_pair()))
+        await roomy_store.finish_work(offered.key, verdict=_separated())
+        await _settled_with(roomy_store, epoch, 'wk-erased', 3, verdict=_separated())
+        await roomy_store.erase_memory('m-wk-erased', at=_minutes(4))
+
+        assert await self._unchecked_keys(roomy_store) == []
+
+        await _settled_with(roomy_store, epoch, 'wk-purged', 5, verdict=_separated())
+        assert await self._unchecked_keys(roomy_store) == ['wk-purged']
+        await roomy_store.purge_expired(_minutes(5) + timedelta(days=36), limit=10)
+        assert await self._unchecked_keys(roomy_store) == []
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('readable', [None, True, False])
+    async def test_the_first_check_of_a_trial_stands(self, roomy_store: TriageStore, readable: bool | None):
+        epoch = await _shadow(roomy_store)
+        trial = await _settled_with(roomy_store, epoch, 'wk-c', 0, verdict=_separated())
+        await _settled_with(roomy_store, epoch, 'wk-d', 1, verdict=_separated())
+        check = SeparationCheck(duplicate=True, readable=readable, checked_at=_minutes(2))
+
+        await roomy_store.record_separation_check(trial.key, check)
+        await roomy_store.record_separation_check(
+            trial.key, SeparationCheck(duplicate=False, readable=None, checked_at=_minutes(3)),
+        )
+
+        assert await self._unchecked_keys(roomy_store) == ['wk-d']
+        async with _restarted(roomy_store) as second:
+            rows = await second.evaluated_trials(epoch.epoch_id, limit=10)
+            evidence = await second.trial_evidence('op-wk-c')
+        assert [row.evidence.check for row in rows] == [check, None]
+        assert evidence is not None
+        assert evidence.check == check
+
+
+class TestEndedTrialStates:
+    """The paged read answers any final state on request, and settled trials only by default."""
+
+    @pytest.mark.asyncio
+    async def test_failed_and_ambiguous_trials_page_with_their_measures(self, roomy_store: TriageStore):
+        epoch = await _shadow(roomy_store)
+        await _settled_with(roomy_store, epoch, 'wk-s', 0)
+        for minute, (write_key, state) in enumerate(
+            {'wk-f': ReceiptState.FAILED, 'wk-a': ReceiptState.DURABLE}.items(), start=1,
+        ):
+            await _enrolled(roomy_store, _measured_offer(epoch, write_key, _minutes(minute), pair=_pair()))
+            await roomy_store.settle(_receipt(f'op-{write_key}', _minutes(minute), state=state, ids=()))
+        ended = frozenset({TrialState.FAILED, TrialState.AMBIGUOUS})
+
+        first = await roomy_store.evaluated_trials(epoch.epoch_id, limit=1, states=ended)
+        rest = await roomy_store.evaluated_trials(
+            epoch.epoch_id, after=first[-1].cursor, limit=10, states=ended,
+        )
+
+        assert [(row.evidence.record.key.write_key, row.evidence.record.state) for row in (*first, *rest)] == [
+            ('wk-f', TrialState.FAILED), ('wk-a', TrialState.AMBIGUOUS),
+        ]
+        assert all(row.evidence.measures == _measures() for row in (*first, *rest))
+        default = await roomy_store.evaluated_trials(epoch.epoch_id, limit=10)
+        assert [row.evidence.record.key.write_key for row in default] == ['wk-s']
+
+
 class TestRelatedNoteReference:
     """A settled trial stores the earlier record its stored note's related-note reference names."""
 
@@ -2103,19 +2188,127 @@ class TestRelatedNoteReference:
         assert evidence is not None
         assert evidence.record.related_earlier_id is None
 
+
+#: What each version added over the one before it, undone: a file of an older version is a current one without these.
+_UNDO: dict[int, tuple[str, ...]] = {
+    5: (
+        'DROP TABLE separation_checks',
+        'DROP TABLE latency_samples',
+        'DROP TABLE overdue_repair_days',
+    ),
+    4: ('ALTER TABLE trials DROP COLUMN related_earlier_id',),
+}
+
+
+def _downgrade(data_dir: Path, version: int) -> None:
+    """Turn the current, closed store file under *data_dir* into one of *version*."""
+    with closing(sqlite3.connect(data_dir / STORE_FILENAME)) as raw:
+        for added_in in range(SCHEMA_VERSION, version, -1):
+            for statement in _UNDO[added_in]:
+                raw.execute(statement)
+        raw.execute(f'PRAGMA user_version = {version}')
+        raw.commit()
+
+
+def _file_version(data_dir: Path) -> int:
+    with closing(sqlite3.connect(data_dir / STORE_FILENAME)) as raw:
+        return raw.execute('PRAGMA user_version').fetchone()[0]
+
+
+def _file_shape(data_dir: Path) -> dict[str, list[tuple]]:
+    """Every table and index in the file, each with its columns."""
+    with closing(sqlite3.connect(data_dir / STORE_FILENAME)) as raw:
+        shape = {
+            f'{kind} {name}': raw.execute(f'PRAGMA {kind}_info({name})').fetchall()
+            for kind, name in raw.execute(
+                "SELECT type, name FROM sqlite_master WHERE type IN ('table', 'index')",
+            ).fetchall()
+        }
+    return shape
+
+
+async def _created(data_dir: Path) -> None:
+    created = _store(data_dir)
+    await created.open()
+    await created.close()
+
+
+class TestSchemaUpgrade:
+    """An older file with a known path to the current schema is upgraded in place when it opens; any other is refused."""
+
     @pytest.mark.asyncio
-    async def test_a_v3_file_is_refused(self, tmp_path: Path):
+    @pytest.mark.parametrize('older', [3, 4])
+    async def test_an_older_file_opens_with_its_records_unchanged(self, tmp_path: Path, older: int):
         first = _store(tmp_path)
         await first.open()
+        epoch = await _shadow(first)
+        trial = await _settled_with(first, epoch, 'wk-u', 0, verdict=_verdict())
         await first.close()
+        _downgrade(tmp_path, older)
+
+        upgraded = _store(tmp_path)
+        await upgraded.open()
+        try:
+            assert await upgraded.current_epoch() == epoch
+            evidence = await upgraded.trial_evidence('op-wk-u')
+        finally:
+            await upgraded.close()
+
+        assert evidence is not None
+        assert evidence.record == dataclasses.replace(trial, work=WorkState.DONE)
+        assert evidence.record.related_earlier_id is None
+        assert evidence.measures == _measures()
+        assert _file_version(tmp_path) == SCHEMA_VERSION == 5
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('older', [3, 4])
+    async def test_an_upgraded_file_has_the_shape_of_a_fresh_one(self, tmp_path: Path, older: int):
+        fresh, aged = tmp_path / 'fresh', tmp_path / 'aged'
+        for data_dir in (fresh, aged):
+            data_dir.mkdir()
+            await _created(data_dir)
+        _downgrade(aged, older)
+        assert _file_shape(aged) != _file_shape(fresh)
+
+        assert await _opens(aged)
+
+        assert _file_shape(aged) == _file_shape(fresh)
+
+    @pytest.mark.asyncio
+    async def test_an_upgraded_file_opens_again(self, tmp_path: Path):
+        await _created(tmp_path)
+        _downgrade(tmp_path, 3)
+
+        assert await _opens(tmp_path)
+        assert await _opens(tmp_path)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('version', [1, 2, SCHEMA_VERSION + 1])
+    async def test_a_version_with_no_upgrade_path_is_refused_and_left_alone(self, tmp_path: Path, version: int):
+        await _created(tmp_path)
         with closing(sqlite3.connect(tmp_path / STORE_FILENAME)) as raw:
-            raw.execute('ALTER TABLE trials DROP COLUMN related_earlier_id')
-            raw.execute('PRAGMA user_version = 3')
+            raw.execute(f'PRAGMA user_version = {version}')
             raw.commit()
 
         refusal = await _refused(_store(tmp_path))
 
         assert refusal.reason is UnavailableReason.SCHEMA_MISMATCH
+        assert _file_version(tmp_path) == version
+
+    @pytest.mark.asyncio
+    async def test_an_older_file_missing_a_table_is_refused_and_not_half_upgraded(self, tmp_path: Path):
+        await _created(tmp_path)
+        _downgrade(tmp_path, 3)
+        with closing(sqlite3.connect(tmp_path / STORE_FILENAME)) as raw:
+            raw.execute('DROP TABLE trial_pairs')
+            raw.commit()
+        before = _file_shape(tmp_path)
+
+        refusal = await _refused(_store(tmp_path))
+
+        assert refusal.reason is UnavailableReason.SCHEMA_MISMATCH
+        assert _file_version(tmp_path) == 3
+        assert _file_shape(tmp_path) == before
 
 
 class TestVerdictBeforeSettle:

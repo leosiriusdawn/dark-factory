@@ -319,6 +319,7 @@ from fused_memory.server.topic_ordinal import (
     ordinal_topic,
 )
 from fused_memory.server.triage_candidate import CallerControl
+from fused_memory.server.triage_latency import LatencyLog
 from fused_memory.server.triage_observer import TriageCapture, TriageObserver, settings_digest
 from fused_memory.server.triage_writer import LiveRequest, TriageWriter
 from fused_memory.server.write_triage import (
@@ -1520,6 +1521,7 @@ def create_mcp_server(
     triage_observer: TriageObserver | None = None,
     related_notes: RelatedNotes | None = None,
     triage_writer: TriageWriter | None = None,
+    triage_latency: LatencyLog | None = None,
 ) -> FastMCP:
     """Create and configure the FastMCP server with all tools.
 
@@ -1527,6 +1529,8 @@ def create_mcp_server(
     triaged add_memory write; ``None`` leaves the write path exactly as it was.
     ``triage_writer`` (``server/triage_writer.py``, task 14602) may file an
     authorized live veto standalone; ``None`` leaves every filing as it was.
+    ``triage_latency`` (``server/triage_latency.py``, task 15666) times each
+    fresh, triaged add_memory write its caller did not steer; no reply changes.
     ``related_notes`` (``server/related_notes.py``, task 14597) decorates the
     search, get_memory_by_id and get_memories_by_metadata replies; ``None``
     leaves every reply exactly as it was.
@@ -3997,6 +4001,7 @@ def create_mcp_server(
         entities: Any,
     ) -> WriteAttempt:
         """add_memory's write past identity and project validation; run under its replay key."""
+        started = None if triage_latency is None else triage_latency.now()
         agent_id = identity.raw
         if err := await _backlog_gate(project_id):
             return WriteAttempt.refused(err)
@@ -4424,12 +4429,11 @@ def create_mcp_server(
                 project_id=project_id,
                 write_key=write_key,
                 write_op_id=write_op_id,
-                category=category or '',
                 content=content,
                 decision=triage_decision,
                 caller_controls=caller_controls,
                 dual_write=dual_write,
-                previews_readable=related_notes is not None,
+                previews_readable=related_notes is not None and related_notes.showing(),
             ))
         write_meta = cleaned_meta
         if attached_to is not None:
@@ -4635,6 +4639,8 @@ def create_mcp_server(
         )
         if task_facts is not None:
             ack['task_facts'] = task_facts
+        if triage_latency is not None and started is not None and write_op_id is not None and not caller_controls:
+            triage_latency.note_add(started)
         return WriteAttempt.written(ack, result)
 
     @mcp.tool()

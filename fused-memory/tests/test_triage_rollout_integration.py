@@ -113,6 +113,71 @@ async def test_a_healthy_baseline_promotes_itself_to_shadow(tmp_path, build_memo
         assert report['metrics']['reconciliation_percent'] == 100.0
 
 
+async def write_and_search(world: World, times: int) -> None:
+    """*times* fresh writes and as many searches: a latency sample of each kind per round."""
+    for _ in range(times):
+        await world.standalone()
+        await world.search('rotate the key')
+
+
+async def measured_health(world: World) -> dict[str, Any]:
+    """The health the last evaluation judged, as an operator's status shows it."""
+    return (await world.status())['beats']['evaluation']['detail']['health']
+
+
+@pytest.mark.asyncio
+async def test_a_baseline_promotes_itself_on_what_production_measured(
+    tmp_path, build_memory_service, evidences,
+) -> None:
+    """No measurement is injected. Every value here is asserted to exist, never by its size: the timer is the real one."""
+    evidences(Boundary.REPORT_AUTHORITY, Polarity.POSITIVE)
+    async with rollout_world(tmp_path, build_memory_service, measurements=None) as world:
+        for day in range(7):
+            await write_swept_link(world, days=day + 0.5)
+            await write_and_search(world, 3)
+            waiting = await world.evaluate()
+            assert waiting is not None and waiting['outcome'] == 'wait', waiting
+        await write_swept_link(world, days=7.5)
+        await world.watch()
+        promoted = await world.evaluate()
+        assert promoted is not None and promoted['action'] == 'promoted', promoted
+
+        health = await measured_health(world)
+        for name in (
+            'fail_open', 'baseline_fail_open', 'baseline_overdue_repair_max', 'decorated_read_extra_p95_ms',
+        ):
+            assert health[name] is not None, name
+        assert (health['control_fail_open'], health['add_p95_extra_ms']) == (None, None)
+
+        world.at(days=8)
+        await write_and_search(world, 20)
+        await write_swept_link(world, days=8.6)
+        waiting = await world.evaluate()
+        assert waiting is not None and (waiting['phase'], waiting['outcome']) == ('shadow', 'wait'), waiting
+        health = await measured_health(world)
+        assert health['add_p95_extra_ms'] is not None
+        assert health['baseline_fail_open'] is not None and health['control_fail_open'] is None
+
+
+@pytest.mark.asyncio
+async def test_a_canary_measures_both_arms_and_checks_its_treated_change(
+    tmp_path, build_memory_service, evidences,
+) -> None:
+    evidences(Boundary.REPORT_AUTHORITY, Polarity.POSITIVE)
+    async with rollout_world(tmp_path, build_memory_service, phase=Phase.CANARY) as world:
+        await world.prove_live(treated_writes=20)
+        world.at(days=25 / 24)
+
+        assert await world.evaluate() is not None
+
+        assert world.inputs.real is not None
+        health = world.inputs.real.health
+        assert health.fail_open is not None and health.fail_open.attempts == 20
+        assert health.control_fail_open is not None and health.control_fail_open.attempts == 1
+        (change,) = [op for op in world.inputs.real.ops if op.changed and op.arm is Arm.TREATED]
+        assert (change.duplicate, change.delivered) == (False, True)
+
+
 async def decide_baseline(world: World) -> None:
     """The first evaluation that may promote a baseline epoch, after a wait."""
     for days in (3, 7.5):

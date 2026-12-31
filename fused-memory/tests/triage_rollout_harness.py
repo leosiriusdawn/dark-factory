@@ -19,10 +19,14 @@ renderer itself is the deployed one, served warm because a survey renders
 about a hundred documents.
 
 Injected, through :class:`InjectedInputs` only: the measurements of
-:class:`Measurements` and, in BASELINE, whether the readers are live. Nothing in
-production produces those values yet. So these suites prove the sequence with
-injected health inputs and injected BASELINE reader liveness; the production
-producers are owned by tasks 15666 and 15672, and nothing here shows they work.
+:class:`Measurements` and, in BASELINE, whether the readers are live. Production
+measures all of the first. They are injected so that a test of the gates depends
+neither on the machine's timer nor on reaching a sample size; a world opened
+with ``measurements=None`` runs on production's own values instead, as
+``test_a_baseline_promotes_itself_on_what_production_measured`` does, and
+``test_a_canary_measures_both_arms_and_checks_its_treated_change`` reads them
+beside the injected ones. BASELINE reader liveness is injected in every world:
+nothing in production proves it yet (task 15672).
 """
 
 from __future__ import annotations
@@ -80,7 +84,7 @@ from fused_memory.maintenance.triage_cohort import (
 )
 from fused_memory.maintenance.triage_readers import ReaderId, ReaderRoute
 from fused_memory.server.add_memory_replay import AddMemoryReplay
-from fused_memory.server.related_notes import RelatedNotes
+from fused_memory.server.main import build_related_notes
 from fused_memory.server.tools import create_mcp_server
 from fused_memory.server.triage_candidate import CANDIDATE_POLICY_DIGEST
 from fused_memory.server.triage_controller import TriageController, mem0_parent_reader
@@ -138,7 +142,7 @@ def evidences_fixture(record_property: Callable[[str, object], None]) -> Callabl
 
 @dataclass(frozen=True)
 class Measurements:
-    """Every value an evaluation needs that no production code measures yet; ``None`` is "not measured"."""
+    """The measured values a gate test chooses for itself; ``None`` is "not measured"."""
 
     fail_open: FailOpenCounts | None
     baseline_fail_open: FailOpenCounts | None
@@ -148,7 +152,7 @@ class Measurements:
     add_p95_extra_ms: float | None
     #: Of each changed op: it repeats a standalone already in scope.
     duplicate: bool | None
-    #: Of each treated change: it reached the store as decided.
+    #: Of each treated change: it was stored as decided and a read shows it.
     delivered: bool | None
     #: In BASELINE only: every reader route has been proven live.
     baseline_readers_live: bool
@@ -171,12 +175,13 @@ HEALTHY = Measurements(
 class InjectedInputs:
     """*inner*'s inputs with every :class:`Measurements` value set over them, ``None`` and False included.
 
-    Setting each value in every evaluation, rather than filling gaps, keeps a
-    test's meaning once production measures the value itself. *real* is the
-    last inputs *inner* answered, before the injection.
+    Each value is set in every evaluation, whatever production measured, so a
+    test decides what the gates see. With no *measurements*, production's
+    values stand and only BASELINE reader liveness is set. *real* is the last
+    inputs *inner* answered, before the injection.
     """
 
-    def __init__(self, inner: InputsSource, measurements: Measurements) -> None:
+    def __init__(self, inner: InputsSource, measurements: Measurements | None) -> None:
         self.inner = inner
         self.measurements = measurements
         self.real: RolloutInputs | None = None
@@ -184,10 +189,12 @@ class InjectedInputs:
     async def collect(self, epoch: EpochState, now: datetime) -> RolloutInputs:
         self.real = real = await self.inner.collect(epoch, now)
         values = self.measurements
+        if values is None:
+            return replace(real, liveness=self._liveness(real, readers_live=True))
         return replace(
             real,
-            ops=tuple(self._measured(op) for op in real.ops),
-            liveness=self._liveness(real),
+            ops=tuple(self._measured(op, values) for op in real.ops),
+            liveness=self._liveness(real, readers_live=values.baseline_readers_live),
             health=replace(
                 real.health,
                 fail_open=values.fail_open,
@@ -199,17 +206,19 @@ class InjectedInputs:
             ),
         )
 
-    def _measured(self, op: CohortOp) -> CohortOp:
+    @staticmethod
+    def _measured(op: CohortOp, values: Measurements) -> CohortOp:
         if not op.changed:
             return op
-        delivered = self.measurements.delivered if op.arm is Arm.TREATED else op.delivered
-        return replace(op, duplicate=self.measurements.duplicate, delivered=delivered)
+        delivered = values.delivered if op.arm is Arm.TREATED else op.delivered
+        return replace(op, duplicate=values.duplicate, delivered=delivered)
 
-    def _liveness(self, real: RolloutInputs) -> frozenset[Component]:
+    @staticmethod
+    def _liveness(real: RolloutInputs, *, readers_live: bool) -> frozenset[Component]:
         if real.phase is not Phase.BASELINE:
             return real.liveness
         readers = {Component.READERS}
-        return real.liveness | readers if self.measurements.baseline_readers_live else real.liveness - readers
+        return real.liveness | readers if readers_live else real.liveness - readers
 
 
 @dataclass(frozen=True)
@@ -338,7 +347,7 @@ class World:
     """
 
     def __init__(
-        self, root: Path, build_memory_service: Callable[..., Any], *, measurements: Measurements = HEALTHY,
+        self, root: Path, build_memory_service: Callable[..., Any], *, measurements: Measurements | None = HEALTHY,
         config: ConfigSections | None = None, renderer: WarmRenderer | None = None, observed: bool = True,
         parked_handoff: int | None = None,
     ) -> None:
@@ -441,12 +450,14 @@ class World:
             self.writer = build_triage_writer(controller, service)
             self.observer = self._observer(controller, journal)
             stack.push_async_callback(self.observer.aclose)
+        latency = None if controller is None else controller.latency
         self._server = create_mcp_server(
             service, write_journal=journal,
             add_memory_replay=AddMemoryReplay(journal, window=REPLAY_WINDOW, deadline_seconds=math.inf),
             triage_observer=self.observer if self._observed and controller is not None else None,
             triage_writer=None if controller is None else self.writer,
-            related_notes=RelatedNotes(journal.related_note_index_store(), service),
+            related_notes=build_related_notes(self.config, service, journal, latency),
+            triage_latency=latency,
         )
 
     @property
@@ -696,8 +707,8 @@ class World:
 @contextlib.asynccontextmanager
 async def rollout_world(
     tmp_path: Path, build_memory_service: Callable[..., Any], *, phase: Phase = Phase.BASELINE,
-    measurements: Measurements = HEALTHY, config: ConfigSections | None = None, renderer: WarmRenderer | None = None,
-    observed: bool = True, parked_handoff: int | None = None,
+    measurements: Measurements | None = HEALTHY, config: ConfigSections | None = None,
+    renderer: WarmRenderer | None = None, observed: bool = True, parked_handoff: int | None = None,
 ) -> AsyncIterator[World]:
     """A :class:`World` with an epoch armed into *phase* and its service open; closed on exit.
 

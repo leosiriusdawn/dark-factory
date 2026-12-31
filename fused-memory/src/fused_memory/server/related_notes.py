@@ -363,6 +363,7 @@ class Decoration:
     past :data:`HYDRATION_CAP`, never hydrated and so never validated.
     *window_exhausted* counts the earlier records with more than
     :data:`CANDIDATES_PER_EARLIER` index rows, whose oldest rows were not considered.
+    *hydrated* counts the candidate rows that were hydrated and validated.
     """
 
     entries: list[dict[str, Any]]
@@ -371,6 +372,7 @@ class Decoration:
     incidents: tuple[RelatedNoteIncident, ...]
     window_exhausted: int = 0
     hydration_overflow: int = 0
+    hydrated: int = 0
 
 
 async def decorate_related_notes(
@@ -456,7 +458,28 @@ async def decorate_related_notes(
         incidents=tuple(incidents),
         window_exhausted=window_exhausted,
         hydration_overflow=overflow,
+        hydrated=len(candidates),
     )
+
+
+#: The index rows searched for one note beside its earlier record.
+_NOTE_LOOKUP_ROWS = 1000
+
+
+async def note_may_be_shown(
+    project_id: str, source_id: str, earlier_id: str, *, index: RelatedNoteIndex, store: RelatedNoteStore,
+) -> bool:
+    """Whether a read of *earlier_id* may show *source_id* beside it, by the live reads' own :func:`validate`.
+
+    A note that newer ones crowd out of a reply still may be shown: the display
+    limits say how many notes fit, not which are readable. Any fault propagates.
+    """
+    rows = await index.related_note_sources(project_id, [earlier_id], per_earlier=_NOTE_LOOKUP_ROWS)
+    row = next((row for row in rows.get(earlier_id, ()) if row.source_id == source_id), None)
+    if row is None:
+        return False
+    records = await store.get_memories_by_ids(project_id, [source_id, earlier_id])
+    return validate(row, records, project_id=project_id).stale is None
 
 
 @dataclass(frozen=True, slots=True)
@@ -504,6 +527,14 @@ def _never_suppressed() -> bool:
 KNOWN_OPEN_INCIDENTS_CAP = 4096
 
 
+class ReadTimer(Protocol):
+    """What times the decoration of a served reply; ``server/triage_latency.py::LatencyLog`` answers it."""
+
+    def now(self) -> float: ...
+
+    def note_read(self, since: float, *, noted: bool) -> None: ...
+
+
 class RelatedNotes:
     """The live decoration: the read switch, fault containment, durable incidents and counters.
 
@@ -512,7 +543,9 @@ class RelatedNotes:
     *reads_suppressed* is the emergency read switch: while it answers True no
     lookup runs and replies are left as they are. A fault anywhere in the
     decoration leaves the reply's entries unchanged and is reported as
-    ``RELATED_NOTES_UNAVAILABLE_KEY``; it never fails the read.
+    ``RELATED_NOTES_UNAVAILABLE_KEY``; it never fails the read. *timer* is
+    told how long each decoration took, and whether it had a note to consider
+    or failed; a suppressed read is not timed.
 
     A read opens an incident only for a source not yet known to have one, so
     repeated reads of the same stale row do not each take the journal's write
@@ -525,10 +558,12 @@ class RelatedNotes:
         store: RelatedNoteStore,
         *,
         reads_suppressed: Callable[[], bool] = _never_suppressed,
+        timer: ReadTimer | None = None,
     ) -> None:
         self._index = index
         self._store = store
         self._reads_suppressed = reads_suppressed
+        self._timer = timer
         self._known_open: OrderedDict[str, None] = OrderedDict()
         self._stale: dict[RelatedNoteStaleness, int] = dict.fromkeys(RelatedNoteStaleness, 0)
         self._capacity_suppressed = 0
@@ -564,10 +599,48 @@ class RelatedNotes:
         text_cap: int,
     ) -> DecoratedReply:
         """*entries* with their related notes, or unchanged with ``unavailable`` on a fault."""
+        started = self._start_timing()
+        reply, noted = await self._decorate(
+            entries, surface=surface, project_id=project_id, text_cap=text_cap,
+        )
+        if noted is not None:
+            self._finish_timing(started, noted=noted)
+        return reply
+
+    def showing(self) -> bool:
+        """Whether reads show related notes now: the emergency switch is off."""
+        return not self._reads_suppressed()
+
+    def _start_timing(self) -> float | None:
+        if self._timer is None:
+            return None
+        try:
+            return self._timer.now()
+        except Exception as exc:  # timing must never cost the read
+            logger.warning('related notes: the read timer failed (%s)', type(exc).__name__)
+            return None
+
+    def _finish_timing(self, started: float | None, *, noted: bool) -> None:
+        if self._timer is None or started is None:
+            return
+        try:
+            self._timer.note_read(started, noted=noted)
+        except Exception as exc:  # timing must never cost the read
+            logger.warning('related notes: a read was not timed (%s)', type(exc).__name__)
+
+    async def _decorate(
+        self,
+        entries: Sequence[Mapping[str, Any]],
+        *,
+        surface: ReadSurface,
+        project_id: str,
+        text_cap: int,
+    ) -> tuple[DecoratedReply, bool | None]:
+        """The reply, and whether it had a note to consider or failed; ``None`` when reads are suppressed."""
         try:
             if self._reads_suppressed():
                 self._suppressed_reads += 1
-                return DecoratedReply([dict(entry) for entry in entries])
+                return DecoratedReply([dict(entry) for entry in entries]), None
             decoration = await decorate_related_notes(
                 entries, surface=surface, project_id=project_id,
                 index=self._index, store=self._store, text_cap=text_cap,
@@ -581,7 +654,7 @@ class RelatedNotes:
             self._faults += 1
             return DecoratedReply(
                 [dict(entry) for entry in entries], {'error_type': type(exc).__name__},
-            )
+            ), True
         for reason, count in decoration.stale.items():
             self._stale[reason] += count
         self._capacity_suppressed += decoration.capacity_suppressed
@@ -591,7 +664,7 @@ class RelatedNotes:
             len(entry.get(RELATED_NOTES_KEY) or ()) for entry in decoration.entries
         )
         await self._open_incidents(decoration.incidents)
-        return DecoratedReply(decoration.entries)
+        return DecoratedReply(decoration.entries), decoration.hydrated > 0
 
     async def _open_incidents(self, incidents: Sequence[RelatedNoteIncident]) -> None:
         """Open the *incidents* not known open, durably; a failure is counted, never raised into a read."""
