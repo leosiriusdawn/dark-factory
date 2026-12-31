@@ -169,7 +169,11 @@ def _config(state: str, created_at: datetime) -> report.ConfigRow:
     )
 
 
-def _reading(configs: Sequence[report.ConfigRow], waits: Sequence[report.WaitRow] = ()) -> report.StoreReading:
+def _reading(
+    configs: Sequence[report.ConfigRow],
+    waits: Sequence[report.WaitRow] = (),
+    scheduler: report.SchedulerEvents | None = None,
+) -> report.StoreReading:
     return report.StoreReading(
         store=report.Store('store', Path('store.db')),
         configs=tuple(configs),
@@ -179,7 +183,7 @@ def _reading(configs: Sequence[report.ConfigRow], waits: Sequence[report.WaitRow
         invocations=(),
         waits=tuple(waits),
         wait_starts=(),
-        scheduler=None,
+        scheduler=scheduler,
     )
 
 
@@ -221,6 +225,61 @@ class TestStoreActiveInWeek:
         assert not _reading([]).active_in(WEEK)
         assert not _reading([_config('invalid', T - timedelta(days=1))]).active_in(WEEK)
         assert not _reading([_config('active', WEEK.end)]).active_in(WEEK)
+
+
+def _scheduler(
+    *, recorded: Sequence[tuple[int, datetime]] = (), slot_waits: Sequence[tuple[int, datetime]] = ()
+) -> report.SchedulerEvents:
+    """Slot counts as (count, instant): *recorded* by run_slots_opened rows, or named by *slot_waits*."""
+    return report.SchedulerEvents(
+        holds=(),
+        slot_waits=tuple(report.SlotWaitRow(waited_secs=90.0, slots=n, outcome='started', at=at) for n, at in slot_waits),
+        run_slots=tuple(report.RunSlotsRow(slots=n, created_at=at) for n, at in recorded),
+    )
+
+
+class TestSlotsInWeek:
+    def test_a_count_recorded_before_the_week_stands_until_a_newer_one(self):
+        reading = _reading([], scheduler=_scheduler(recorded=[(24, T - timedelta(days=1))]))
+
+        assert reading.slots_in(WEEK) == 24
+        assert reading.slots_in(NEXT_WEEK) == 24
+
+    def test_a_week_the_count_changed_in_has_the_largest_and_the_next_week_the_newest(self):
+        reading = _reading(
+            [], scheduler=_scheduler(recorded=[(36, T - timedelta(days=1)), (24, T + timedelta(days=3))])
+        )
+
+        assert reading.slots_in(WEEK) == 36
+        assert reading.slots_in(NEXT_WEEK) == 24
+
+    def test_a_week_before_the_first_recorded_count_has_none(self):
+        reading = _reading(
+            [_config('active', T - timedelta(days=1))],
+            scheduler=_scheduler(recorded=[(24, NEXT_WEEK.start + timedelta(days=3))]),
+        )
+
+        assert reading.slots_in(WEEK) is None
+        assert 'not known without a slot count' in report.render_store_waits(_report_of(reading), reading, WEEK)
+
+    def test_with_none_recorded_a_slot_wait_names_the_count_for_its_own_week_only(self):
+        reading = _reading([], scheduler=_scheduler(slot_waits=[(24, T + timedelta(days=1))]))
+
+        assert reading.slots_in(WEEK) == 24
+        assert reading.slots_in(NEXT_WEEK) is None
+
+    def test_a_recorded_count_wins_over_the_one_a_slot_wait_names(self):
+        reading = _reading(
+            [],
+            scheduler=_scheduler(
+                recorded=[(24, T - timedelta(days=1))], slot_waits=[(36, T + timedelta(days=1))]
+            ),
+        )
+
+        assert reading.slots_in(WEEK) == 24
+
+    def test_a_store_with_no_events_table_has_none(self):
+        assert _reading([]).slots_in(WEEK) is None
 
 
 
