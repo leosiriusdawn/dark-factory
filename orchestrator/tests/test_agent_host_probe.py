@@ -25,10 +25,12 @@ from orchestrator.agent_host_probe import (
     LOGIN_COMMAND,
     AnswerUnreadable,
     ApprovedFilesError,
+    DirectoryFacts,
     HostFacts,
     HostQuestion,
     LoginIdentity,
     SandboxFacts,
+    Unread,
     main,
     observe,
     parse_answer,
@@ -226,10 +228,10 @@ def test_a_prepared_host_is_observed_as_it_is(host: _Host):
     assert facts.worker.principal == getpass.getuser()
     assert facts.worker.boot_id == Path('/proc/sys/kernel/random/boot_id').read_text().strip()
     assert facts.checkout_modified is False
-    assert facts.worker_root is not None
+    assert isinstance(facts.worker_root, DirectoryFacts)
     assert (facts.worker_root.owner, facts.worker_root.mode) == (getpass.getuser(), 0o700)
     assert facts.worker_root.writable
-    assert facts.free_disk_bytes is not None and facts.free_disk_bytes > 0
+    assert isinstance(facts.free_disk_bytes, int) and facts.free_disk_bytes > 0
     assert facts.cli_version == '2.1.302'
     assert facts.approved_files.files is not None and set(facts.approved_files.files) == {'CLAUDE.md'}
     assert facts.stored_logins == ()
@@ -244,23 +246,67 @@ def test_a_tracked_edit_modifies_the_checkout(host: _Host):
     assert host.observe().checkout_modified is True
 
 
+def _assert_unread(reading: object, *said: str) -> None:
+    assert isinstance(reading, Unread)
+    for text in said:
+        assert text in reading.reason
+
+
 def test_an_absent_worker_root_is_not_measured(host: _Host):
     (host.root / 'work').rmdir()
 
     facts = host.observe()
 
-    assert facts.worker_root is None
-    assert facts.free_disk_bytes is None
+    _assert_unread(facts.worker_root, 'No such file', str(host.root / 'work'))
+    _assert_unread(facts.free_disk_bytes, 'No such file')
 
 
-@pytest.mark.parametrize('body', ['echo "2.1.302"; exit 3', 'true'])
-def test_a_cli_that_cannot_say_its_version_has_none(host: _Host, body: str):
+@pytest.mark.skipif(os.geteuid() == 0, reason='root looks into any directory')
+def test_a_worker_root_the_login_may_not_look_at_is_not_called_absent(host: _Host):
+    closed = host.root / 'closed'
+    (closed / 'work').mkdir(parents=True)
+    question = host.question.model_copy(update={'worker_root': str(closed / 'work')})
+    closed.chmod(0)
+    try:
+        facts = observe(
+            question, checkout=host.checkout, environ=host.environ, probe_sandbox=lambda _: _CONFINED,
+        )
+    finally:
+        closed.chmod(0o700)
+
+    _assert_unread(facts.worker_root, 'Permission denied')
+    _assert_unread(facts.free_disk_bytes, 'Permission denied')
+
+
+@pytest.mark.parametrize('make', [Path.touch, lambda path: path.symlink_to('/')])
+def test_a_worker_root_that_is_no_plain_directory_says_so(host: _Host, make: Callable[[Path], None]):
+    (host.root / 'work').rmdir()
+    make(host.root / 'work')
+    _assert_unread(host.observe().worker_root, 'not a plain directory')
+
+
+@pytest.mark.parametrize(('body', 'said'), [
+    ('echo "2.1.302"; echo no node >&2; exit 3', ('exited 3', 'no node')), ('true', ('printed no version',)),
+])
+def test_a_cli_that_cannot_say_its_version_says_why(host: _Host, body: str, said: tuple[str, ...]):
     _executable(host.tools / 'agent-cli', body)
-    assert host.observe().cli_version is None
+    _assert_unread(host.observe().cli_version, *said)
 
 
-def test_a_missing_cli_has_no_version(host: _Host):
-    assert read_cli_version({**host.environ, 'CLAUDE_BINARY': str(host.root / 'nothing')}) is None
+def test_a_missing_cli_is_named(host: _Host):
+    missing = str(host.root / 'nothing')
+    _assert_unread(read_cli_version({**host.environ, 'CLAUDE_BINARY': missing}), 'No such file', missing)
+
+
+def test_a_reading_that_failed_reaches_the_other_side_with_its_reason(
+    host: _Host, capsys: pytest.CaptureFixture[str],
+):
+    (host.root / 'work').rmdir()
+    _executable(host.tools / 'agent-cli', 'exit 3')
+
+    assert host.answer() == 0
+
+    assert parse_answer(capsys.readouterr().out).facts() == host.observe()
 
 
 def test_a_stored_login_is_reported_by_path_only(host: _Host):

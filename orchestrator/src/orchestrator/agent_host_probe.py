@@ -5,8 +5,8 @@ none of our code there, so it can be asked before any is delivered.  *Are you
 ready* is this module, run by the pinned gate's own python on the host; the
 workstation imports the same records and parsers to read the answer.
 
-An answer reports what was measured: a reading that failed is None or False
-with the reason beside it.  Nothing here prints an environment value or a
+An answer reports what was measured: a reading that failed is Unread, None or
+False with the reason beside it.  Nothing here prints an environment value or a
 file's content, only digests, versions and paths.
 """
 
@@ -151,6 +151,12 @@ class HostQuestion(ContractRecord):
     required_tools: tuple[str, ...]
 
 
+class Unread(ContractRecord):
+    """The reading that stands in this place failed."""
+
+    reason: str
+
+
 class DirectoryFacts(ContractRecord):
     owner: str
     mode: int
@@ -189,9 +195,9 @@ class RepositoryFacts(ContractRecord):
 class HostFacts(ContractRecord):
     worker: WorkerIdentity
     checkout_modified: bool
-    worker_root: DirectoryFacts | None
-    free_disk_bytes: int | None
-    cli_version: str | None
+    worker_root: DirectoryFacts | Unread
+    free_disk_bytes: int | Unread
+    cli_version: str | Unread
     approved_files: InstalledFiles
     stored_logins: tuple[str, ...]
     sandbox: SandboxFacts
@@ -256,14 +262,14 @@ def _child_output(argv: Sequence[str], environ: Mapping[str, str]) -> str:
     return done.stdout
 
 
-def read_cli_version(environ: Mapping[str, str]) -> str | None:
-    """The version of the claude CLI a fleet session launched from *environ* would run, or None."""
+def read_cli_version(environ: Mapping[str, str]) -> str | Unread:
+    """The version of the claude CLI a fleet session launched from *environ* would run."""
+    cli = claude_executable(ClaudeLaunchSurface.FLEET, environ)
     try:
-        answered = _child_output([claude_executable(ClaudeLaunchSurface.FLEET, environ), '--version'], environ)
-    except _ChildFailed:
-        return None
-    words = answered.split()
-    return words[0] if words else None
+        words = _child_output([cli, '--version'], environ).split()
+    except _ChildFailed as exc:
+        return Unread(reason=str(exc))
+    return words[0] if words else Unread(reason=f'{cli} printed no version')
 
 
 def _login_name(uid: int) -> str:
@@ -280,24 +286,24 @@ def _worker(checkout: Path) -> WorkerIdentity:
     )
 
 
-def _directory(path: Path) -> DirectoryFacts | None:
+def _directory(path: Path) -> DirectoryFacts | Unread:
     try:
         found = path.lstat()
-    except OSError:
-        return None
+    except OSError as exc:
+        return Unread(reason=f'cannot look at {path}: {exc.strerror}')
     if not stat.S_ISDIR(found.st_mode):
-        return None
+        return Unread(reason=f'{path} is not a plain directory')
     return DirectoryFacts(
         owner=_login_name(found.st_uid), mode=stat.S_IMODE(found.st_mode),
         writable=os.access(path, os.W_OK | os.X_OK),
     )
 
 
-def _free_disk(path: Path) -> int | None:
+def _free_disk(path: Path) -> int | Unread:
     try:
         return volume_free_bytes(path)
-    except OSError:
-        return None
+    except OSError as exc:
+        return Unread(reason=f'cannot read the free space for {path}: {exc.strerror}')
 
 
 def _installed_files(claude_home: Path) -> InstalledFiles:

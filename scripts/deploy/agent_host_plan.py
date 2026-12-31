@@ -28,6 +28,7 @@ import _checkout as _checkout
 from orchestrator.agent_host_probe import (
     ApprovedFile,
     ApprovedFilesError,
+    Unread,
     read_approved_files,
     read_cli_version,
 )
@@ -53,8 +54,8 @@ class _Plan:
 def _plan(host_name: str, env: Mapping[str, str]) -> _Plan:
     host = load_agent_hosts(env).host(host_name)
     cli_version = read_cli_version(env)
-    if cli_version is None:
-        raise PlanError("this workstation's provider CLI reports no version, so there is nothing to match")
+    if isinstance(cli_version, Unread):
+        raise PlanError(f"no version of this workstation's provider CLI to match: {cli_version.reason}")
     source = Path(host.approved_files)
     approved = read_approved_files(source, only_approved=True)
     return _Plan(

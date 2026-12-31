@@ -19,7 +19,7 @@ from typing import Any
 from shared.elision import elide_middle_at_word
 
 from orchestrator.agent_execution import ProtocolIdentity
-from orchestrator.agent_host_probe import ApprovedFile, HostFacts, LoginIdentity
+from orchestrator.agent_host_probe import ApprovedFile, HostFacts, LoginIdentity, Unread
 from orchestrator.agent_hosts import AgentHostTarget
 from orchestrator.deployed_sha import DeployedSha
 from orchestrator.host_disk import GIB, floor_bytes_from_gib
@@ -41,7 +41,7 @@ class Requirement(StrEnum):
     TRUST = 'trust', "the operator's trust in this machine for this project"
     HOST_KEY = 'host_key', 'the ssh host key pinned in the roster'
     MACHINE = 'machine', 'the machine named in the roster'
-    PRINCIPAL = 'principal', 'the dedicated, unprivileged agent login'
+    PRINCIPAL = 'principal', 'the login named in the roster, not root'
     TOOLCHAIN = 'toolchain', "the project's required tools on PATH"
     WORKER_ROOT = 'worker_root', "a worker directory of the login's own"
     DISK = 'disk', "the roster's floor of free disk space"
@@ -76,7 +76,7 @@ class Finding:
 class WorkstationReference:
     """What this workstation runs, for a host to match; ``problem`` says why ``approved_files`` is None."""
 
-    cli_version: str | None
+    cli_version: str | Unread
     approved_files: Mapping[str, ApprovedFile] | None
     problem: str = ''
 
@@ -157,8 +157,8 @@ def _toolchain(reading: _Reading) -> Finding:
 def _worker_root(reading: _Reading) -> Finding:
     host, found = reading.target.host, reading.facts.worker_root
     required = f'{host.worker_root}, owned by {host.principal}, mode 0700'
-    if found is None:
-        return Finding(Requirement.WORKER_ROOT, met=False, observed='no directory there', required=required)
+    if isinstance(found, Unread):
+        return Finding(Requirement.WORKER_ROOT, met=False, observed=found.reason, required=required)
     private = found.mode & 0o077 == 0
     return Finding(
         Requirement.WORKER_ROOT, met=found.owner == host.principal and private and found.writable,
@@ -170,8 +170,8 @@ def _worker_root(reading: _Reading) -> Finding:
 def _disk(reading: _Reading) -> Finding:
     gib, free = reading.target.host.min_free_disk_gib, reading.facts.free_disk_bytes
     required = f'at least {gib} GiB free for {reading.target.host.worker_root}'
-    if free is None:
-        return Finding(Requirement.DISK, met=False, observed='free space could not be read', required=required)
+    if isinstance(free, Unread):
+        return Finding(Requirement.DISK, met=False, observed=free.reason, required=required)
     return Finding(
         Requirement.DISK, met=free >= floor_bytes_from_gib(gib),
         observed=f'{free / GIB:.2f} GiB free ({free} bytes)', required=required,
@@ -191,9 +191,12 @@ def _deployment(reading: _Reading) -> Finding:
 def _provider_cli(reading: _Reading) -> Finding:
     installed, expected = reading.facts.cli_version, reading.reference.cli_version
     return Finding(
-        Requirement.PROVIDER_CLI, met=expected is not None and installed == expected,
-        observed=installed or 'it reports no version',
-        required=expected or 'the version this workstation runs, which could not be read',
+        Requirement.PROVIDER_CLI, met=isinstance(expected, str) and installed == expected,
+        observed=installed.reason if isinstance(installed, Unread) else installed,
+        required=(
+            f'the version this workstation runs, which could not be read: {expected.reason}'
+            if isinstance(expected, Unread) else expected
+        ),
     )
 
 

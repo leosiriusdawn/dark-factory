@@ -26,7 +26,7 @@ set -euo pipefail
 #     principal, and for --admin a second alias of the SAME machine whose login
 #     has passwordless sudo.
 #
-# The agent login holds no sudo, so creating it, installing packages and
+# The agent login is given no sudo, so creating it, installing packages and
 # turning linger on go to the --admin alias. Without one, those steps print the
 # commands to run by hand. Every ssh, to either alias, accepts only the host
 # key pinned in the roster.

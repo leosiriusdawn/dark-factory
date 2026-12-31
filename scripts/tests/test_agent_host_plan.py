@@ -173,4 +173,5 @@ def test_an_outsized_approved_file_is_refused(operator: Operator) -> None:
 
 def test_an_unreadable_workstation_cli_version_is_refused(operator: Operator) -> None:
     _tool(operator.tools / 'agent-cli', 'exit 1')
-    assert 'CLI' in operator.refusal()
+    refusal = operator.refusal()
+    assert 'CLI' in refusal and 'exited 1' in refusal
