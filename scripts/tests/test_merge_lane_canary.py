@@ -855,6 +855,16 @@ def test_an_episode_over_before_the_window_is_left_out_and_one_still_open_is_kep
     assert (kept.start, kept.end) == (at(20), None)
 
 
+def test_a_break_first_answered_in_the_window_is_kept_though_main_moved_past_it_before():
+    answered_in_window = probe_row(65, 'b', probe_rows.INHERITED)
+
+    episodes = episodes_of(probed(answered_in_window, gate_passes='c', since=60))
+
+    assert [(ep.start, ep.end) for ep in episodes] == [(at(20), at(30))]
+    ledger = canary.CommitLedger(classes={}, landed_at=LANDED_AT)
+    assert canary.chain_attributed_episodes(episodes, ledger, [full('b')]) == 1
+
+
 def test_main_failing_another_way_in_the_window_is_unconfirmed_and_opens_no_episode():
     result = probed(
         probe_row(50, 'a', probe_rows.MISMATCHED), probe_row(70, 'b', probe_rows.MISMATCHED), since=60,

@@ -1057,6 +1057,11 @@ def _module_verdicts(
     return sorted(known, key=lambda v: (landed.get(v.sha12, v.started_at), v.passed))
 
 
+def _open_or_answered_since(episode: RedEpisode, failure_run: FailureRun, since: datetime) -> bool:
+    _, reds, _ = failure_run
+    return episode.end is None or episode.end > since or any(red.verdict_at >= since for red in reds)
+
+
 def probe_red_episodes(
     probes: Sequence[MainProbe], gate_pass_shas: Sequence[str], landed_at: Mapping[str, datetime], since: datetime,
 ) -> RedEpisodes | None:
@@ -1068,12 +1073,15 @@ def probe_red_episodes(
     answers long after that. A break shows only where some verify failed on it.
     And a whole-tree merge gate's pass and a probe pass narrower than the module
     each end an episode, but neither bounds the candidate range
-    (:class:`MainVerdict`), so attribution errs high.
+    (:class:`MainVerdict`), so the range errs wide.
 
     *probes* and *gate_pass_shas* may reach back before *since*, so that an
-    earlier green can bound an episode; one already over by *since* is left
-    out. With no answer at or after *since*, main's colour was not measured and
-    the result is None.
+    earlier green can bound an episode. An episode is kept when it was still
+    open after *since*, or when any of its red answers arrived at or after
+    *since*: an answer can come after main has moved past the break, and no
+    earlier window saw it. An episode answered on both sides of *since* counts
+    in both windows. With no answer at or after *since*, main's colour was not
+    measured and the result is None.
     """
     in_window = [p for p in probes if p.at >= since]
     if not in_window:
@@ -1084,7 +1092,7 @@ def probe_red_episodes(
         replace(ep, module=module)
         for module in red_modules
         for run in _failure_runs(_module_verdicts(module, probes, gate_pass_shas, landed))
-        if (ep := _episode(run, landed)) is not None and (ep.end is None or ep.end > since)
+        if (ep := _episode(run, landed)) is not None and _open_or_answered_since(ep, run, since)
     ]
     return RedEpisodes(
         episodes=tuple(sorted(episodes, key=lambda ep: ep.start)),
@@ -1166,8 +1174,9 @@ def chain_attributed_episodes(
     """Episodes with a chain landing after the last SHA known green and at or before the first red one.
 
     What makes a SHA known green is :class:`MainVerdict`'s ``exonerates``.
-    Conservative: a chain landing in the range need not be the cause, so this
-    can only over-attribute.
+    An episode's own start is over-attributed: a chain landing in the range need
+    not be the cause. A chain that lands while the module is already red belongs
+    to the open episode and is not attributed separately.
     """
     landings_at = [ledger.landed_at.get(sha) for sha in chain_landing_shas]
     return sum(1 for ep in episodes if any(_in_candidate_range(ep, t) for t in landings_at))
