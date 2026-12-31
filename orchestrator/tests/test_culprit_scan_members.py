@@ -30,7 +30,13 @@ from shared.merge_evidence import Check, CheckKind
 
 from orchestrator.config import ModuleConfig
 from orchestrator.merge_lane import culprit_scan
-from orchestrator.merge_lane.culprit_scan import CheckStatus, MemberVerdict, ScanInput, ScanOutcome, TreeRun
+from orchestrator.merge_lane.culprit_scan import (
+    CheckStatus,
+    MemberVerdict,
+    ScanInput,
+    ScanOutcome,
+    TreeRun,
+)
 
 pytestmark = [
     pytest.mark.xdist_group('culprit_scan_real_pytest'),

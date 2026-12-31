@@ -313,7 +313,7 @@ def _member_checks(*names: str) -> tuple[Check, ...]:
     return tuple(Check(CheckKind.RUN_ALL_MEMBER, None, name) for name in names)
 
 
-def _members_red(*names: str, units: tuple[VerifyUnit, ...] = (), **fields: object) -> VerifyResult:
+def _members_red(*names: str, units: tuple[VerifyUnit, ...] = (), **fields: Any) -> VerifyResult:
     """A red of a project whose one global test command failed the run-all members *names*."""
     return _result(
         test_leg_failed=True, run_all_failed_members=list(names), units=(_GLOBAL_TEST_RED, *units), **fields,

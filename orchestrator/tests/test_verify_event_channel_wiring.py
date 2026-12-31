@@ -44,7 +44,11 @@ from orchestrator.verify import VerifyResult
 from orchestrator.verify_categories import FailureCategory
 from orchestrator.verify_classify import classify_failure
 from orchestrator.verify_cmd import ToolKind
-from orchestrator.verify_event_channel import VERIFY_EVENT_LOG_ENV, MemberOutcome, VerifyEventChannel
+from orchestrator.verify_event_channel import (
+    VERIFY_EVENT_LOG_ENV,
+    MemberOutcome,
+    VerifyEventChannel,
+)
 from orchestrator.verify_runner import result_from_dict, result_to_dict
 
 FATAL_SENTINEL = (FIXTURES / 'slot_timeout-fatal.stderr.txt').read_text().rstrip('\n')
