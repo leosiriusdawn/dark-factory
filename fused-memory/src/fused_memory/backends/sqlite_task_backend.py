@@ -26,6 +26,7 @@ from collections.abc import (
     Sequence,
 )
 from datetime import UTC, datetime
+from enum import Enum, auto
 from types import MappingProxyType
 from typing import Any, Final, cast, overload
 
@@ -213,7 +214,11 @@ _PROMPT_TITLE_MAX = 200
 # Sentinel distinguishing "leave the claimant column untouched" (default) from
 # "clear it to NULL" (explicit None). Module-level and private — never
 # compared across processes, only used as an in-process default marker.
-_UNSET = object()
+class _Unset(Enum):
+    UNSET = auto()
+
+
+_UNSET: Final = _Unset.UNSET
 
 # Store-level vocabulary floor (PRD task-status-authority C2, finding 6.4):
 # set_task_status/add_task reject any status outside this set instead of
@@ -2912,8 +2917,8 @@ class SqliteTaskBackend:
         actor: ActorClass,
         reopen_reason: str | None,
         row_candidate_key: str | None,
-        claimant_run_id: str | None,
-        heartbeat_at: str | None,
+        claimant_run_id: str | _Unset | None,
+        heartbeat_at: str | _Unset | None,
         project_root: str,
         caller_name: str,
         write_desc: str,
@@ -3159,8 +3164,8 @@ class SqliteTaskBackend:
         clear_keys: frozenset[str],
         actor: ActorClass,
         reopen_reason: str | None = None,
-        claimant_run_id: str | None = _UNSET,  # type: ignore[assignment]
-        heartbeat_at: str | None = _UNSET,  # type: ignore[assignment]
+        claimant_run_id: str | _Unset | None = _UNSET,
+        heartbeat_at: str | _Unset | None = _UNSET,
         pending_since_now: str | None = None,
     ) -> tuple[str, str]:
         """Land *status* and *audit_fields* on one row of the open write unit; its old and its read-back status.
