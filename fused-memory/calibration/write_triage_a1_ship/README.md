@@ -21,7 +21,8 @@ All four are required, on one run each.
 3. **Hidden corrections (M3).** `a1-e1-combined`'s paired `m3_delta` against
    the study's committed `f3p` rows is at most -0.110.
 4. **False contests.** The same arm's `false_conflict_change.population` is at
-   most +60.
+   most +72. Leo widened this limit from +60 on 2026-12-31, before any run, by
+   one amended-sample verdict (12.24), rounded down.
 
 Reported but not deciding: `f3p-repeat`'s delta, which shows drift and
 transport effects since the study (it predates the plan proxy); duplicate
@@ -34,8 +35,8 @@ accuracy; and the number of duplicates answered contested.
 - A miss is escalated with its numbers.
 
 For context, the study read -0.2005 on criterion 3 and +59.47 on criterion 4.
-One amended-sample write is worth 12.24 on criterion 4, so it can miss on a
-single verdict.
+One amended-sample write is worth 12.24 on criterion 4, so the study's own
+result is one verdict inside the limit.
 
 The distractor control needs its own two runs because the arbiter's retrieved
 slates have no distractor class.
@@ -52,8 +53,10 @@ The judge is reached only through the ChatGPT-plan proxy: set
 `OPENAI_PLAN_PROXY_URL` and `OPENAI_PLAN_PROXY_KEY` as
 `calibration/write_triage_judge_arms/README.md` section 0 says. The arbiter's
 retrieval also embeds the fixture records with `OPENAI_API_KEY`. Agent shells
-are not given these keys, so who runs this, and with what, is a human ruling:
-escalation esc-15751-1.
+are not given these keys, so who runs this, and with what, is a human ruling.
+Leo ruled on 2026-12-31 (escalation esc-15751-5) that the interactive L2
+watcher session runs sections 1 and 2 through its own sub-agent. No task agent
+does, and no credential is granted to the task.
 
 Unsetting the variables does not prevent a live call from pytest.
 `src/fused_memory/server/main.py` calls `load_dotenv()` at import, which from a
