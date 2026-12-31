@@ -21,11 +21,10 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
-from orchestrator.config import OrchestratorConfig
+from orchestrator.config import GitConfig, OrchestratorConfig
 from orchestrator.event_store import EventStore
 from orchestrator.harness import Harness
 from orchestrator.run_store import RunStore
-from orchestrator.warm_lane_pool import WarmLanePool
 
 pytestmark = pytest.mark.medium
 
@@ -34,13 +33,17 @@ pytestmark = pytest.mark.medium
 # ---------------------------------------------------------------------------
 
 
-def _make_harness(tmp_path: Path) -> tuple[Harness, MagicMock]:
+def _make_harness(
+    tmp_path: Path, *, warm_lane_pool: bool = False,
+) -> tuple[Harness, MagicMock]:
     """Bare Harness with a real config and a spy RunStore.
 
     Mirrors test_harness_no_landings_breaker._make_harness.
     Returns (harness, mock_run_store).
     """
-    config = OrchestratorConfig(project_root=tmp_path)
+    config = OrchestratorConfig(
+        project_root=tmp_path, git=GitConfig(warm_lane_pool=warm_lane_pool),
+    )
     harness = Harness(config)
     mock_run_store = MagicMock(spec=RunStore)
     harness._run_store = mock_run_store
@@ -162,10 +165,8 @@ def _messages(caplog: pytest.LogCaptureFixture, logger_name: str, level: int) ->
 
 def _make_pooled_harness(tmp_path: Path) -> Harness:
     """A harness whose reclaim reaches the script: it runs only with a pool."""
-    harness, _rs = _make_harness(tmp_path)
-    git_ops = harness.git_ops
-    git_ops.warm_lane_pool = WarmLanePool(worktree_base=git_ops.worktree_base, size=1)
-    git_ops.mark_pool_storage_present()
+    harness, _rs = _make_harness(tmp_path, warm_lane_pool=True)
+    harness.git_ops.mark_pool_storage_present()
     return harness
 
 

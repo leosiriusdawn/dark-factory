@@ -1,0 +1,24 @@
+{
+  "task_id": "15729",
+  "reason": "Net-additive bug-fix guard: _run_warm_lane_gc_reclaim returns its fail-soft 127 sentinel before resolving or starting warm-lane-gc.sh when pool_in_use() is False, because on a pool-less project the script exits 1 before it examines any worktree and the pass was reported as a fault every cycle. One added early return.",
+  "measures": [
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/git_ops.py",
+      "baseline": 1582,
+      "current": 1583
+    },
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/git_ops.py::GitOps::_run_warm_lane_gc_reclaim",
+      "baseline": 6,
+      "current": 7
+    },
+    {
+      "measure": "total:cognitive",
+      "key": "<cluster>",
+      "baseline": 7206,
+      "current": 7207
+    }
+  ]
+}

@@ -134,7 +134,7 @@
     "complete": true
   },
   "files": {
-    "orchestrator/src/orchestrator/git_ops.py": {"cognitive": 1582, "function_local_imports": 4, "lines": 17882, "prose_lines": 9883, "reexport_names": 1},
+    "orchestrator/src/orchestrator/git_ops.py": {"cognitive": 1583, "function_local_imports": 4, "lines": 17893, "prose_lines": 9887, "reexport_names": 1},
     "orchestrator/src/orchestrator/lane_lifecycle.py": {"cognitive": 58, "function_local_imports": 1, "lines": 870, "prose_lines": 361, "reexport_names": 0},
     "orchestrator/src/orchestrator/merge_lane/__init__.py": {"cognitive": 1, "function_local_imports": 0, "lines": 251, "prose_lines": 22, "reexport_names": 0},
     "orchestrator/src/orchestrator/merge_lane/batch_rule.py": {"cognitive": 36, "function_local_imports": 0, "lines": 416, "prose_lines": 52, "reexport_names": 0},
@@ -348,7 +348,7 @@
     "orchestrator/src/orchestrator/git_ops.py::GitOps::_run_no_ff_merge": 1,
     "orchestrator/src/orchestrator/git_ops.py::GitOps::_run_warm_lane_audit": 6,
     "orchestrator/src/orchestrator/git_ops.py::GitOps::_run_warm_lane_disk_guard": 3,
-    "orchestrator/src/orchestrator/git_ops.py::GitOps::_run_warm_lane_gc_reclaim": 6,
+    "orchestrator/src/orchestrator/git_ops.py::GitOps::_run_warm_lane_gc_reclaim": 7,
     "orchestrator/src/orchestrator/git_ops.py::GitOps::_run_warm_lane_soft_guard": 3,
     "orchestrator/src/orchestrator/git_ops.py::GitOps::_safe_restore_park_with_recovery": 4,
     "orchestrator/src/orchestrator/git_ops.py::GitOps::_scan_index_lock_holders": 0,
