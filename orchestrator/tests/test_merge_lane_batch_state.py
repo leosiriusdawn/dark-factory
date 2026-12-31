@@ -609,6 +609,10 @@ class TestCheckpoints:
         assert 'zz' not in str(data)
 
 
+class _StrSubclass(str):
+    """A value the row encoders pass through and the decoder refuses, which json.dumps writes as a plain str."""
+
+
 class TestRebuild:
 
     @pytest.mark.parametrize('checkpoint_every', [3, 1000], ids=['checkpointed', 'tail_only'])
@@ -622,6 +626,26 @@ class TestRebuild:
 
         assert report.ok
         assert _answers(second) == _answers(first)
+
+    @pytest.mark.defect('followup:13738:b2b0cc587f9b6a4f')
+    def test_a_change_the_decoder_refuses_is_not_written_for_a_rebuild_to_replay(self, tmp_path: Path) -> None:
+        first = _state(EventStore(tmp_path / 'events.db', 'run-a'), RecordingEscalations())
+        first.begin_scan(_scan('obs1', ('a', 'ta'), ('b', 'tb')))
+        evidence = FailureEvidence(category='test_failure', cause_hint='assert', report=_StrSubclass('1 failed'))
+
+        with pytest.raises(MergeEvidenceDecodeError) as refused:
+            first.apply_scan('obs1', _verdict({'a': MemberVerdict.CULPRIT, 'b': MemberVerdict.CLEARED}), {'a': evidence})
+        first.abandon_scan('obs1')
+
+        store = EventStore(tmp_path / 'events.db', 'run-b')
+        second = _state(store, RecordingEscalations())
+        report = second.rebuild(set(_IDS))
+
+        assert refused.value.field == 'evidence.a.report'
+        assert report.ok
+        assert _answers(second) == _answers(first)
+        written = store.fetch_events_after([EventType.merge_batch_state], 0, 1000)
+        assert [row['data']['change'] for row in written] == ['scan_begun', 'scan_abandoned']
 
     @pytest.mark.parametrize('checkpoint_every', [1, 1000], ids=['checkpointed', 'tail_only'])
     def test_a_conviction_with_a_failure_category_rebuilds_as_it_was_applied(
