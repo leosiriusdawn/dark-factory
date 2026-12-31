@@ -81,6 +81,7 @@ class EscalationCategory(StrEnum):
     MEM0_WRITE_RETRY_BACKLOG = 'mem0_write_retry_backlog'
     MEMORY_METADATA_UNKNOWN_KEY_STORM = 'memory_metadata_unknown_key_storm'
     MERGE_CANCELLED_BY_OPERATOR = 'merge_cancelled_by_operator'
+    MERGE_CARRIER_HOLD_OVERDUE = 'merge_carrier_hold_overdue'
     MERGE_COALESCE_LIVE_ORIGINAL = 'merge_coalesce_live_original'
     MERGE_DEFERRED_ABANDONED = 'merge_deferred_abandoned'
     MERGE_ERROR = 'merge_error'

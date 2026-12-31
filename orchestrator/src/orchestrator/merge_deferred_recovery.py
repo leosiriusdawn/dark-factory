@@ -17,7 +17,7 @@ import asyncio
 import enum
 import logging
 from collections import Counter
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any, Final, Literal, Protocol
@@ -28,6 +28,7 @@ from shared.merge_carrier_hold import CarrierHold, MalformedCarrierHold, parse_c
 from shared.task_claimant import is_stranded_any_status
 from shared.task_statuses import ACTIVE
 
+from orchestrator.carrier_hold_alarm import alarm_overdue_hold
 from orchestrator.merge_lane import MemberRedriveOutcome
 from orchestrator.recovery_pins import records_pin_recovery
 from orchestrator.scheduler import train_order_key
@@ -272,13 +273,20 @@ _NOTHING_SWEPT = SweepReport(owners={}, suspects=frozenset(), outcomes={})
 class _Snapshot:
     members: tuple[ParkedMember, ...]
     peers: tuple[TrainPeer, ...]
+    read_at: datetime
+
+
+def _utc_now() -> datetime:
+    return datetime.now(UTC)
 
 
 class AbandonedMemberSweep:
     """Re-drives each merge-deferred member found abandoned on two consecutive
-    passes, and files one escalation per target it acted on."""
+    passes, and files one escalation per target it acted on.  A member under a
+    carrier hold is never re-driven; one held too long is alarmed on."""
 
-    def __init__(self) -> None:
+    def __init__(self, clock: Callable[[], datetime] = _utc_now) -> None:
+        self._clock = clock
         self._suspects: frozenset[str] = frozenset()
 
     async def run_pass(
@@ -293,13 +301,18 @@ class AbandonedMemberSweep:
         previous, self._suspects = self._suspects, frozenset()
         if lane is None:
             return _NOTHING_SWEPT
-        snapshot = await _snapshot(tasks, claimant_ttl)
+        snapshot = await _snapshot(tasks, claimant_ttl, self._clock)
         if snapshot is None:
             return _NOTHING_SWEPT
         view = _ownership_view(snapshot, lane, requests, tasks, escalations)
         owners = {member.task_id: owner_of(member, view) for member in snapshot.members}
         abandoned = [m for m in snapshot.members if owners[m.task_id] is ParkedOwner.NONE]
         self._suspects = frozenset(member.task_id for member in abandoned)
+        for member in snapshot.members:
+            if member.carrier_hold is not None:
+                await alarm_overdue_hold(
+                    escalations, member.task_id, member.carrier_hold, now=snapshot.read_at,
+                )
         outcomes: dict[str, MemberRedriveOutcome] = {}
         for target in recovery_targets(abandoned, view):
             if target.redrive_id in previous and not _submitted_since_view(requests, target):
@@ -333,7 +346,9 @@ def _submitted_since_view(requests: LiveMergeRequests, target: RecoveryTarget) -
     return bool(submitted)
 
 
-async def _snapshot(tasks: ParkedTaskStore, claimant_ttl: timedelta) -> _Snapshot | None:
+async def _snapshot(
+    tasks: ParkedTaskStore, claimant_ttl: timedelta, clock: Callable[[], datetime],
+) -> _Snapshot | None:
     """Every non-terminal row, infra-hold included: an infra-held peer keeps
     its declared train active."""
     rows = await tasks.get_tasks(statuses=ACTIVE, distinguish_failure=True)
@@ -343,13 +358,14 @@ async def _snapshot(tasks: ParkedTaskStore, claimant_ttl: timedelta) -> _Snapsho
             'pass; every member needs two fresh consecutive sightings again',
         )
         return None
-    now = datetime.now(UTC)
+    now = clock()
     parked = (row for row in rows if row.get('status') == TaskStatus.MERGE_DEFERRED)
     members = (ParkedMember.from_task(row, now=now, claimant_ttl=claimant_ttl) for row in parked)
     peers = (TrainPeer.from_task(row) for row in rows)
     return _Snapshot(
         members=tuple(m for m in members if m is not None),
         peers=tuple(p for p in peers if p is not None),
+        read_at=now,
     )
 
 
