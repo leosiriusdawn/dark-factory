@@ -69,6 +69,7 @@ from escalation.queue import EscalationQueue
 from shared import project_layout
 from shared.branch_names import QueuedBranch
 from shared.project_layout import verify_logs_dir
+from shared.train_merged import TrainLandingKind, TrainMerged
 
 from orchestrator.artifacts import TaskArtifacts
 from orchestrator.config import GitConfig, MergeDeepConfig, ModuleConfig, OrchestratorConfig
@@ -12480,6 +12481,30 @@ class TestTrainLifecycleEvents:
         assert merged_data['train_id'] == req.train_id
         assert merged_data['merge_commit_sha'], 'merge_commit_sha must be non-empty'
         assert merged_data['base_sha'], 'base_sha must be non-empty'
+
+    async def test_a_landed_train_records_exactly_the_union_payload(
+        self, git_ops: GitOps, config: OrchestratorConfig, tmp_path: Path,
+    ) -> None:
+        import json
+
+        req = await _make_stacked_train(git_ops, config)
+        event_store = EventStore(db_path=tmp_path / 'runs.db', run_id='train-union-run')
+        queue: asyncio.Queue[MergeRequest] = asyncio.Queue()
+        lane = make_lane(git_ops, queue, event_store=event_store)
+
+        outcome = await merge_through_lane(lane, queue, req)
+
+        with contextlib.closing(sqlite3.connect(event_store.db_path)) as conn:
+            ((row_task_id, raw_data),) = conn.execute(
+                "SELECT task_id, data FROM events WHERE event_type = 'train_merged'"
+            ).fetchall()
+        data = json.loads(raw_data)
+        landing = TrainMerged.from_event_data(data, task_id=row_task_id)
+        assert landing.kind is TrainLandingKind.UNION
+        assert landing.member_task_ids == tuple(req.member_task_ids)
+        assert landing.merge_commit_sha == outcome.merge_sha
+        assert landing.base_sha
+        assert landing.to_event_data() == data
 
     async def test_verify_failed_emits_train_derailed(
         self, git_ops: GitOps, config: OrchestratorConfig, tmp_path: Path,
