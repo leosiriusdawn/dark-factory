@@ -469,9 +469,9 @@ one level-1 escalation; the class may still turn itself on again.
 
 **Storms.** At most ten tasks a day per class, over both projects of the table. The rest are listed in one
 summary task, or in one for each of the two when both have some left over; their pins refer to it and lift by
-the same rule. A later divergence of a listed kind and program belongs to it while it is open. If more than 1% of a class and at least three units are pinned, or the cap is reached
-twice in a week, one level-1 escalation is raised and the class is inhibited until fewer are pinned and a week
-has passed without the cap.
+the same rule. A later divergence of a listed kind and program belongs to it while it is open. If more than 1%
+of a class and at least three units are pinned, or the cap is reached twice in a week, one level-1 escalation is
+raised and the class is inhibited until fewer are pinned and a week has passed without the cap.
 
 **Telling Leo.** A change of a class's state files one record at level 2, the only level that reaches Leo, with the
 counts it rests on. It asks for nothing and can be closed unread.
