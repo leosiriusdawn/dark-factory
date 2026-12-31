@@ -71,7 +71,7 @@ def _level_forbidden(detail: str) -> dict[str, Any]:
     return {'error': detail, 'code': 'level_forbidden'}
 
 
-def _unrecorded_reason(
+def _record_act(
     queue: EscalationQueue, escalation_id: str, *, tool: str, action: str | None, level: int | None,
 ) -> str | None:
     """Record the act on *escalation_id*; None once it is on disk, else why it is not."""
@@ -117,7 +117,7 @@ def note_unidentified_act(
     )
     answer = {**payload, 'identity_warning': refusal.message()}
     escalation_id = payload['id']
-    unrecorded = _unrecorded_reason(queue, escalation_id, tool=tool, action=action, level=level)
+    unrecorded = _record_act(queue, escalation_id, tool=tool, action=action, level=level)
     if unrecorded is None:
         return answer
     logger.error(
