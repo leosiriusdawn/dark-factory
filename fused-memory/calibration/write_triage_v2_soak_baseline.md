@@ -41,9 +41,9 @@ Bootstrap: 10000 resamples, seed 7157.
 | hidden_conflict | 25 | 0 | 3 | A restated write disputes its record (CONFLICT), and the dispute sits in a sighting a reader of the record never sees. |
 | digest_conflict | 14 | 0 | 2 | An amended write disputes its record (CONFLICT), and a reader of the record meets the dispute only as an untagged amendment, not as a correction. |
 | wrong_home | 233 | 0 | 1 | An attached write is not about its record's claim (HOME=NO); a contest whose dispute is true is never a wrong home (ruling 5b). |
-| false_conflict | 140 | 0 | 2 | A contested write does not dispute its record (CONFLICT=NO), so a reader is told a sound record is in doubt. |
+| false_conflict | 140 | 0 | 2 | A contested write, or a standalone one whose dispute mark its record carries, does not dispute that record (CONFLICT=NO), so a reader is told a sound record is in doubt. |
 | duplicate_clutter | 0 | 31 | 0.5 | A standalone write restates an earlier record and adds nothing a reader needs (HOME, no LOSS, no CONFLICT). |
-| orphaned_conflict | 0 | 371 | 1.5 | A standalone write disputes an earlier record (CONFLICT) that carries no superseded-by mark for it, so a reader of that record never learns of it. |
+| orphaned_conflict | 0 | 371 | 1.5 | A standalone write disputes an earlier record (CONFLICT) that carries no superseded-by or disputed-by mark for it, so a reader of that record never learns of it. |
 | attached_supersession | 12 | 0 | 1 | A write declaring that it supersedes its record was attached under it; a supersession is a new standalone record plus a mark, never an attach (ruling 5c). |
 
 ## Harm per write (weights: provisional)

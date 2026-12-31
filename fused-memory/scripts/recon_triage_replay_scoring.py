@@ -205,6 +205,7 @@ def derive_item(
         },
         supersedes_target=item.supersedes_target,
         superseded_marks=item.superseded_marks,
+        disputed_id=item.disputed_id,
         in_m1_band=item.band == _rubric.M1_BAND,
     )
 
