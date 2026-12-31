@@ -8863,12 +8863,7 @@ class TestParseDiffLineRanges:
     # --- deleted / renamed / new-file edge cases (amendment, suggestion 1+2) ---
 
     def test_file_deletion_records_old_path_with_sentinel(self):
-        """'+++ /dev/null' → old path represented with whole-file sentinel.
-
-        A task that deletes a file must not appear stackable with any task that
-        modifies the same file.  The sentinel ensures the shared-file intersection
-        always returns non-stackable.
-        """
+        """'+++ /dev/null' → old path represented with whole-file sentinel."""
         from orchestrator.git_ops import _WHOLE_FILE_SENTINEL
         fn = self._fn()
         result = fn(CANNED_DIFF_FILE_DELETED)
@@ -8882,10 +8877,7 @@ class TestParseDiffLineRanges:
         )
 
     def test_pure_rename_records_old_path_with_sentinel(self):
-        """Pure rename (R100, no hunks) → old path with sentinel; new path absent.
-
-        The old file is gone; any task modifying the old name conflicts.
-        """
+        """Pure rename (R100, no hunks) → old path with sentinel; new path absent."""
         from orchestrator.git_ops import _WHOLE_FILE_SENTINEL
         fn = self._fn()
         result = fn(CANNED_DIFF_PURE_RENAME)
