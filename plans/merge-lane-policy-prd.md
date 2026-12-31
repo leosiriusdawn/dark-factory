@@ -372,6 +372,23 @@ The instrument is `scripts/merge_lane_canary.py::D12_ROWS`; it still evaluates t
 `reanchored_off_tip`. The `verify_base_frozen_tip_violations` predicate is unchanged: it is measured from void
 and discard rows (`scripts/merge_lane_canary.py::frozen_tip_violations`), not from the detector.
 
+*Amended 2026-12-31, Leo's ruling (esc-14784-2, task 14784).* The row "no chain-attributed red main" stays,
+with a new source. Task 12492 removed the main-tip sweep, whose journal lines were its only source. Main's
+colour now comes from the runs.db `main_probe` rows: every answer the contagion guard gives about bare main,
+for a failed merge verify or a failed task verify. An `inherited` answer is red for each failing module. A
+`probe_passed` answer ends an episode in each module the probe names, and so does a whole-tree merge-gate pass
+over no known red. Neither shows a SHA known green by itself: a task's probe usually runs only the test files
+that task touched, and a chain that broke main passed that same gate. So only a probe pass whose
+`probe_scope.test_scope_kinds` is exactly `full_suite` bounds the candidate range. When no such answer precedes
+a red, the range is open, and any chain landing in the 7-day lookback before the red counts. No `probe_passed`
+row in this repo's runs.db qualified as of 2026-12-31 (0 of 143), so the row over-attributes until the probe
+records which checks ran whole. The readout marks an open range.
+A probe episode differs from a sweep episode in three more ways: there is one per failing module, the evidence
+is ordered by main's landings, and a break is only seen where some verify failed. A window with no answer that
+weighed evidence about main reads "not measured", which is not a pass. Journal extracts that still hold sweep
+lines are read as before, a window with both sources counts both, and the readout names its sources. The
+2026-11-26 readout's figures are unchanged. See `scripts/merge_lane_canary.py::probe_red_episodes`.
+
 **D13. 5056 closes with the report as its measurement; 5098 closes when this PRD commits.** 5059/7860 (the
 chain assessment and the trains human gate) stay; 7860 reads leaf ι's readout.
 

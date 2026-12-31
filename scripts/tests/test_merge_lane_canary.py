@@ -7,11 +7,16 @@ number is worked out by hand from the fixture beside it.
 """
 from __future__ import annotations
 
+from collections.abc import Iterable
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
+import main_probe_row_fixtures as probe_rows
 import merge_lane_canary as canary
 import pytest
+from orchestrator.main_probe_record import ProbeDecision
+from orchestrator.verify_breadth import Breadth
+from orchestrator.verify_plan import ScopeKind
 
 T0 = datetime(2026, 11, 20, 0, 0, tzinfo=UTC)
 
@@ -533,7 +538,8 @@ def test_worktree_ledger_records_alone_are_not_accounting_violations():
 
 # ---------------------------------------------------------------------------
 # Main's history: which commits the queue landed, the gate re-verify split,
-# red-main episodes from the main-tip sweep, and what started on a red main.
+# red-main episodes from the main-tip sweep and the main-health probe, and what
+# started on a red main.
 # ---------------------------------------------------------------------------
 
 
@@ -584,9 +590,10 @@ def full(letter: str) -> str:
     return letter * 40
 
 
-def sweep(start: float, letter: str, passed: bool, filed: bool | None = None) -> canary.SweepVerdict:
-    return canary.SweepVerdict(
-        started_at=at(start), verdict_at=at(start + 5), sha12=full(letter)[:12], passed=passed, filed=filed,
+def sweep(start: float, letter: str, passed: bool, confirmed: bool | None = None) -> canary.MainVerdict:
+    return canary.MainVerdict(
+        started_at=at(start), verdict_at=at(start + 5), sha12=full(letter)[:12], passed=passed, confirmed=confirmed,
+        exonerates=passed,
     )
 
 
@@ -598,7 +605,7 @@ def test_red_episodes_open_only_at_a_filed_failure_and_close_at_the_next_green()
     ]
     landed_at = {full(x): at(t) for x, t in [('a', 10), ('b', 20), ('c', 30), ('d', 40), ('e', 50), ('f', 60), ('1', 70)]}
 
-    result = canary.red_episodes(sweeps, landed_at)
+    result = canary.sweep_red_episodes(sweeps, landed_at)
 
     assert result is not None
     closed, still_open = result.episodes
@@ -614,7 +621,7 @@ def test_red_episodes_open_only_at_a_filed_failure_and_close_at_the_next_green()
 def test_an_episode_whose_shas_never_landed_falls_back_to_the_sweep_clock():
     sweeps = [sweep(100, 'b', False, True), sweep(140, 'e', True)]
 
-    result = canary.red_episodes(sweeps, {})
+    result = canary.sweep_red_episodes(sweeps, {})
 
     assert result is not None
     (episode,) = result.episodes
@@ -625,8 +632,255 @@ def test_an_episode_whose_shas_never_landed_falls_back_to_the_sweep_clock():
 def test_red_episodes_of_no_sweep_verdict_are_unmeasured():
     # The main-tip sweep was retired (task 12492): an extract with no sweep
     # verdict did not measure main's colour, so it is not "zero episodes".
-    assert canary.red_episodes([], {}) is None
-    assert canary.red_episodes([sweep(100, 'a', True)], {}) == canary.RedEpisodes(episodes=(), unconfirmed=0)
+    assert canary.sweep_red_episodes([], {}) is None
+    assert canary.sweep_red_episodes([sweep(100, 'a', True)], {}) == canary.RedEpisodes(episodes=(), unconfirmed=0)
+
+
+def probe_row(minutes: float, letter: str, decision: ProbeDecision, *modules: str) -> dict[str, Any]:
+    """One main_probe row about the SHA *letter* names, its failing modules *modules* (default orchestrator)."""
+    return ev(minutes, '7', **probe_rows.probe_data(full(letter), decision, modules or ('orchestrator',)))
+
+
+def test_main_probes_type_each_answer_about_bare_main_and_drop_the_failsafe_ones():
+    probes = canary.main_probes([
+        probe_row(1, 'a', probe_rows.INHERITED, 'orchestrator', 'shared'),
+        probe_row(2, 'b', probe_rows.passed('orchestrator', 'scripts')),
+        probe_row(3, 'c', probe_rows.MISMATCHED),
+        probe_row(4, 'd', probe_rows.ID_DIFF_ATTRIBUTABLE),
+        probe_row(5, 'e', probe_rows.FAILSAFE),
+    ])
+
+    assert [(p.at, p.sha, p.failing_modules, p.probed_modules) for p in probes] == [
+        (at(1), full('a'), ('orchestrator', 'shared'), ()),
+        (at(2), full('b'), ('orchestrator',), ('orchestrator', 'scripts')),
+        (at(3), full('c'), ('orchestrator',), ()),
+        (at(4), full('d'), ('orchestrator',), ()),
+    ]
+    assert [(p.inherited, p.passed, p.failed_another_way) for p in probes] == [
+        (True, False, False), (False, True, False), (False, False, True), (False, False, False),
+    ]
+    assert [p.scope_kinds for p in probes] == [
+        frozenset(), frozenset({ScopeKind.FULL_SUITE}), frozenset(), frozenset(),
+    ]
+
+
+@pytest.mark.parametrize('misspelt', [
+    pytest.param({'verdict': 'an_unknown_word'}, id='verdict'),
+    pytest.param({'probe_scope': {'modules': [], 'test_scope_kinds': ['an_unknown_word']}}, id='scope-kind'),
+])
+def test_a_probe_answer_outside_the_guards_vocabulary_is_refused(misspelt):
+    unknown = probe_row(1, 'a', probe_rows.passed('orchestrator'))
+    unknown['data'].update(misspelt)
+    with pytest.raises(ValueError, match='an_unknown_word'):
+        canary.main_probes([unknown])
+
+
+def test_whole_tree_gate_passes_leave_out_every_verdict_that_does_not_show_the_whole_tree_green():
+    unstated = probe_rows.gate_data(full('f'))
+    del unstated['breadth']
+    verify = [
+        ev(minute, 'm', **data) for minute, data in enumerate([
+            probe_rows.gate_data(full('a')),
+            probe_rows.gate_data(full('b'), passed=False),
+            probe_rows.gate_data(full('c'), breadth=Breadth.NARROW),
+            probe_rows.gate_data(full('d'), breadth=Breadth.SUBSET),
+            probe_rows.gate_data(full('e'), over_known_red=[probe_rows.KNOWN_RED]),
+            unstated,
+        ])
+    ]
+
+    assert canary.whole_tree_gate_passes(verify) == (full('a'),)
+
+
+LANDED_AT = {full(letter): at(minutes) for letter, minutes in [('a', 10), ('b', 20), ('c', 30), ('d', 40)]}
+
+
+def probed(
+    *answers: dict[str, Any], gate_passes: str = '', since: float = 0,
+) -> canary.RedEpisodes | None:
+    """The episodes of *answers* on the a-b-c-d main, each letter of *gate_passes* a SHA a gate passed."""
+    return canary.probe_red_episodes(
+        canary.main_probes(answers), [full(letter) for letter in gate_passes], LANDED_AT, since=at(since),
+    )
+
+
+def episodes_of(result: canary.RedEpisodes | None) -> tuple[canary.RedEpisode, ...]:
+    assert result is not None
+    return result.episodes
+
+
+@pytest.mark.parametrize(('answers', 'since'), [
+    pytest.param([], 0, id='no-answer'),
+    pytest.param([probe_row(50, 'a', probe_rows.FAILSAFE)], 0, id='only-failsafe'),
+    pytest.param([probe_row(50, 'a', probe_rows.passed('orchestrator'))], 60, id='only-before-the-window'),
+])
+def test_a_window_with_no_answer_about_main_is_unmeasured(answers, since):
+    assert probed(*answers, gate_passes='abcd', since=since) is None
+
+
+@pytest.mark.parametrize('decision', [probe_rows.passed('orchestrator'), probe_rows.ID_DIFF_ATTRIBUTABLE])
+def test_answers_that_clear_main_measure_zero_episodes(decision):
+    assert probed(probe_row(50, 'a', decision)) == canary.RedEpisodes(episodes=(), unconfirmed=0)
+
+
+def test_a_probe_episode_spans_the_landings_of_its_red_and_the_next_probed_green():
+    (ep,) = episodes_of(probed(
+        probe_row(50, 'a', probe_rows.passed('orchestrator')),
+        probe_row(60, 'b', probe_rows.INHERITED),
+        probe_row(70, 'd', probe_rows.passed('orchestrator')),
+    ))
+
+    assert ep == canary.RedEpisode(
+        first_red_sha12=full('b')[:12], opening_sha12=full('b')[:12], green_sha12=full('d')[:12],
+        candidate_after=at(10), start=at(20), end=at(40), red_verdicts=1, module='orchestrator',
+    )
+
+
+def test_probe_evidence_is_ordered_by_mains_landings_not_by_when_the_probe_answered():
+    (ep,) = episodes_of(probed(probe_row(100, 'b', probe_rows.INHERITED), gate_passes='c'))
+    assert (ep.start, ep.end, ep.green_sha12) == (at(20), at(30), full('c')[:12])
+
+
+def test_a_chain_that_broke_main_is_not_cleared_by_the_gate_it_passed():
+    chain_tip = full('c')
+    episodes = episodes_of(probed(
+        probe_row(50, 'a', probe_rows.passed('orchestrator')),
+        probe_row(60, 'd', probe_rows.INHERITED),
+        gate_passes='c',
+    ))
+
+    assert [ep.candidate_after for ep in episodes] == [at(10)]
+    ledger = canary.CommitLedger(classes={}, landed_at=LANDED_AT)
+    assert canary.chain_attributed_episodes(episodes, ledger, [chain_tip]) == 1
+
+
+def red_after_a_chain_tip_the_probe_passed(scope_kinds: Iterable[ScopeKind]) -> tuple[canary.RedEpisode, ...]:
+    """A whole-module pass at a, one of *scope_kinds* at chain tip c, and red first seen at the later landing d."""
+    return episodes_of(probed(
+        probe_row(50, 'a', probe_rows.passed('orchestrator')),
+        probe_row(55, 'c', probe_rows.passed('orchestrator', scope_kinds=scope_kinds)),
+        probe_row(60, 'd', probe_rows.INHERITED),
+    ))
+
+
+@pytest.mark.defect('review:14784:651781c581cd')
+@pytest.mark.parametrize('scope_kinds', [
+    pytest.param((ScopeKind.FILE_SCOPED,), id='file-scoped'),
+    pytest.param((ScopeKind.FILE_SCOPED, ScopeKind.FULL_SUITE), id='partly-file-scoped'),
+    pytest.param((ScopeKind.FULL_SUITE, ScopeKind.SKIPPED), id='partly-skipped'),
+    pytest.param((ScopeKind.FULL_SUITE, ScopeKind.SCHEDULED), id='partly-scheduled'),
+    pytest.param((), id='unstated'),
+])
+def test_a_chain_that_broke_main_is_not_cleared_by_a_probe_that_ran_only_part_of_the_module(scope_kinds):
+    episodes = red_after_a_chain_tip_the_probe_passed(scope_kinds)
+
+    assert [ep.candidate_after for ep in episodes] == [at(10)]
+    ledger = canary.CommitLedger(classes={}, landed_at=LANDED_AT)
+    assert canary.chain_attributed_episodes(episodes, ledger, [full('c')]) == 1
+
+
+def test_a_chain_whose_tip_passed_the_whole_module_is_cleared_of_a_later_red():
+    episodes = red_after_a_chain_tip_the_probe_passed([ScopeKind.FULL_SUITE])
+
+    assert [ep.candidate_after for ep in episodes] == [at(30)]
+    ledger = canary.CommitLedger(classes={}, landed_at=LANDED_AT)
+    assert canary.chain_attributed_episodes(episodes, ledger, [full('c')]) == 0
+
+
+def test_a_probe_pass_of_part_of_the_module_still_ends_an_episode():
+    episodes = episodes_of(probed(
+        probe_row(50, 'a', probe_rows.passed('orchestrator')),
+        probe_row(55, 'b', probe_rows.INHERITED),
+        probe_row(60, 'c', probe_rows.passed('orchestrator', scope_kinds=[ScopeKind.FILE_SCOPED])),
+        probe_row(65, 'd', probe_rows.INHERITED),
+    ))
+    assert [(ep.candidate_after, ep.start, ep.end) for ep in episodes] == [
+        (at(10), at(20), at(30)), (at(10), at(40), None),
+    ]
+
+
+def test_a_probe_pass_of_another_module_says_nothing_about_the_red_one():
+    (ep,) = episodes_of(probed(
+        probe_row(50, 'a', probe_rows.passed('scripts')),
+        probe_row(60, 'b', probe_rows.INHERITED),
+        probe_row(70, 'd', probe_rows.passed('scripts')),
+    ))
+    assert (ep.candidate_after, ep.end) == (None, None)
+
+
+def test_a_pass_at_the_red_sha_itself_neither_ends_nor_bounds_the_episode():
+    (ep,) = episodes_of(probed(
+        probe_row(50, 'b', probe_rows.passed('orchestrator')),
+        probe_row(60, 'b', probe_rows.INHERITED),
+        probe_row(70, 'c', probe_rows.INHERITED),
+        gate_passes='b',
+    ))
+    assert (ep.candidate_after, ep.start, ep.end, ep.red_verdicts) == (None, at(20), None, 2)
+
+
+def test_an_inherited_answer_naming_no_module_is_ended_only_by_a_whole_tree_gate_pass():
+    unnamed = ev(60, '7', **probe_rows.probe_data(full('b'), probe_rows.INHERITED, failing_modules=()))
+    probe_pass = probe_row(70, 'c', probe_rows.passed('orchestrator'))
+
+    (open_episode,) = episodes_of(probed(unnamed, probe_pass))
+    (closed,) = episodes_of(probed(unnamed, probe_pass, gate_passes='d'))
+
+    assert (open_episode.module, open_episode.end) == (canary.UNNAMED_MODULE, None)
+    assert closed.end == at(40)
+
+
+def test_one_answer_failing_in_two_modules_is_one_episode_per_module():
+    episodes = episodes_of(probed(
+        probe_row(60, 'b', probe_rows.INHERITED, 'orchestrator', 'shared'),
+        probe_row(70, 'c', probe_rows.passed('shared')),
+    ))
+    assert {ep.module: ep.end for ep in episodes} == {'orchestrator': None, 'shared': at(30)}
+
+
+def test_a_probe_pass_at_a_sha_main_never_landed_neither_bounds_nor_ends_an_episode():
+    (ep,) = episodes_of(probed(
+        probe_row(5, 'e', probe_rows.passed('orchestrator')),
+        probe_row(60, 'b', probe_rows.INHERITED),
+        probe_row(70, 'f', probe_rows.passed('orchestrator')),
+    ))
+    assert (ep.candidate_after, ep.end) == (None, None)
+
+
+def test_an_episode_over_before_the_window_is_left_out_and_one_still_open_is_kept():
+    in_window = probe_row(65, 'd', probe_rows.passed('scripts'))
+    red = probe_row(25, 'b', probe_rows.INHERITED)
+
+    assert episodes_of(probed(red, in_window, gate_passes='c', since=60)) == ()
+    (kept,) = episodes_of(probed(red, in_window, since=60))
+    assert (kept.start, kept.end) == (at(20), None)
+
+
+def test_a_break_first_answered_in_the_window_is_kept_though_main_moved_past_it_before():
+    answered_in_window = probe_row(65, 'b', probe_rows.INHERITED)
+
+    episodes = episodes_of(probed(answered_in_window, gate_passes='c', since=60))
+
+    assert [(ep.start, ep.end) for ep in episodes] == [(at(20), at(30))]
+    ledger = canary.CommitLedger(classes={}, landed_at=LANDED_AT)
+    assert canary.chain_attributed_episodes(episodes, ledger, [full('b')]) == 1
+
+
+def test_main_failing_another_way_in_the_window_is_unconfirmed_and_opens_no_episode():
+    result = probed(
+        probe_row(50, 'a', probe_rows.MISMATCHED), probe_row(70, 'b', probe_rows.MISMATCHED), since=60,
+    )
+    assert result == canary.RedEpisodes(episodes=(), unconfirmed=1)
+
+
+def test_pooled_episodes_join_every_measured_source_in_start_order():
+    early, late = episode(20, 50), episode(90, None)
+    swept = canary.RedEpisodes(episodes=(late,), unconfirmed=0)
+    probed_red = canary.RedEpisodes(episodes=(early,), unconfirmed=2)
+
+    assert canary.pooled_episodes(None, None) is None
+    assert canary.pooled_episodes(swept, None) == (late,)
+    assert canary.pooled_episodes(None, probed_red) == (early,)
+    assert canary.pooled_episodes(swept, probed_red) == (early, late)
 
 
 def episode(start: float, end: float | None, after: float | None = None) -> canary.RedEpisode:
