@@ -420,12 +420,12 @@ def loopback_ssh_run(
     :func:`apply_dispatcher_env`.
     """
 
-    async def ssh_run(argv: list[str], *, cwd: str | Path | None = None) -> tuple[int, str, str]:
+    async def ssh_run(argv: list[str], *, stdin_head: bytes) -> tuple[int, str, str]:
         assert argv[0] == 'ssh', f'RemoteRunner no longer dispatches through ssh: {argv!r}'
         cli_args = gate_argv(argv[-1])
         return await _default_ssh_heartbeat_run(
             [sys.executable, '-c', STOCK_BOOTSTRAP, *cli_args],
-            cwd=cwd,
+            stdin_head=stdin_head,
             heartbeat_interval=heartbeat_interval,
         )
 

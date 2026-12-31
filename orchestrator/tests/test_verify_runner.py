@@ -25,6 +25,7 @@ from _gate_fixtures import (
     gate_argv,
     gated_remote_runner,
     gated_run,
+    ssh_run_through,
 )
 from _git_fixtures import RepoSeed, seed_repo
 from _orch_helpers import pydantic_spec, wait_responsive
@@ -88,7 +89,6 @@ from orchestrator.verify_runner import (
     VerifyRunnerPool,
     build_merge_verify_spec,
     host_disk_refusal_result,
-    merge_spec_fits_one_remote_argument,
     poll_until_clean,
     result_from_dict,
     result_from_json,
@@ -97,6 +97,7 @@ from orchestrator.verify_runner import (
     spec_from_json,
     spec_to_json,
 )
+from orchestrator.verify_spec_stdin import SPEC_ON_STDIN, spec_line
 
 pytestmark = pytest.mark.medium
 
@@ -464,48 +465,6 @@ class TestMergeVerifySpec:
         assert spec.narrow_gate is None
         assert 'narrow_gate' not in record
         assert spec_to_json(MergeVerifySpec.from_dict(record)) == spec_to_json(spec)
-
-    # Measured on a real dark_factory docs-only decision (2026-12-23): 33 runs over 11 modules
-    # and 655 scoped targets, an 83,441-byte wire in an 85,691-byte spec.
-
-    def test_a_dark_factory_sized_narrow_spec_fits_one_remote_argument(self):
-        spec = _narrow_spec_of(modules=11, runs_per_module=3, targets=655)
-
-        assert 80_000 < len(spec_to_json(spec).encode()) < 95_000
-        assert merge_spec_fits_one_remote_argument(spec)
-
-    def test_a_narrow_spec_past_the_argument_limit_does_not_fit(self):
-        # A guard family about two thirds larger: one ssh spawn of it would fail with E2BIG.
-        spec = _narrow_spec_of(modules=11, runs_per_module=3, targets=1100)
-
-        assert len(spec_to_json(spec).encode()) > 131_071
-        assert not merge_spec_fits_one_remote_argument(spec)
-
-
-def _narrow_spec_of(*, modules: int, runs_per_module: int, targets: int) -> MergeVerifySpec:
-    """A docs-only spec carrying a narrow plan of that many modules, runs and scoped test targets."""
-    prefixes = [f'package{index:02d}' for index in range(modules)]
-    slots = [(prefix, slot) for prefix in prefixes for slot in range(runs_per_module)]
-    runs = []
-    for index, (prefix, slot) in enumerate(slots):
-        scoped = tuple(
-            f'{prefix}/tests/test_whole_tree_guard_family_{slot}_{case:04d}.py'
-            for case in range(index, targets, len(slots))
-        )
-        runs.append(PlannedRun(
-            prefix, parse_config_command(f'cd {prefix} && uv run pytest {" ".join(t.split("/", 1)[1] for t in scoped)}'),
-            ScopeKind.FILE_SCOPED, f'pytest: docs_gate: the whole-tree guard family {slot}', scoped_targets=scoped,
-        ))
-    decision = NarrowGateDecision(GateClassification(MergeGateResolution.DOCS), VerifyPlan(runs=tuple(runs)), ('docs/x.md',))
-    registry = [
-        ModuleConfig(
-            prefix=prefix, test_command=f'cd {prefix} && uv run pytest',
-            lint_command=f'cd {prefix} && uv run ruff check', type_check_command=f'cd {prefix} && uv run pyright',
-        )
-        for prefix in prefixes
-    ]
-    spec = build_merge_verify_spec(OrchestratorConfig(project_root=Path('/repo')), [], ('docs/x.md',))
-    return dataclasses.replace(spec, narrow_gate=NarrowGateWire.of(decision, registry))
 
 
 # ---------------------------------------------------------------------------
@@ -4211,10 +4170,9 @@ class TestRemoteRunnerHappyPath:
         assert push_argv == ['git', 'push', 'origin', 'abc123:refs/merge-verify/fixed-id']
         assert push_cwd == '/repo'
 
-    async def test_ssh_argv_with_shlex_quoted_spec(self):
+    async def test_ssh_argv_names_the_spec_on_stdin(self):
         """ssh is called as ['ssh', host, remote_cmd] where shlex.split(remote_cmd) round-trips."""
 
-        from orchestrator.verify_runner import spec_to_json
         spec = _make_spec()
         expected = VerifyResult(passed=True, test_output='', lint_output='', type_output='', summary='ok')
         runner, calls = self._make_runner_and_calls(expected)
@@ -4226,9 +4184,7 @@ class TestRemoteRunnerHappyPath:
         remote_cmd = ssh_argv[-1]               # quoted remote command is last
         parsed = gate_argv(remote_cmd)
         assert parsed[:3] == ['verify-merge', '--sha', 'abc123']
-        # spec JSON survives as a single token
-        spec_idx = parsed.index('--spec') + 1
-        assert parsed[spec_idx] == spec_to_json(spec)
+        assert parsed[parsed.index('--spec') + 1] == SPEC_ON_STDIN
         # no --config when not set
         assert '--config' not in parsed
 
@@ -8734,8 +8690,8 @@ class TestRemoteRunnerRequestId:
 
     @pytest.mark.parametrize('config_path', [None, '/etc/orch.yaml'])
     async def test_request_id_precedes_the_spec_and_the_config(self, config_path):
-        """--request-id follows --sha, ahead of the unbounded --spec JSON, so the
-        cancel probe's pgrep finds it inside a 4096-byte command-line read."""
+        """--request-id follows --sha, ahead of the --config path, so the cancel
+        probe's pgrep finds it inside a 4096-byte command-line read."""
 
         runner, calls = self._make_runner_and_calls(config_path=config_path)
         await runner.run_merge_verify('abc123', _make_spec())
@@ -8743,7 +8699,9 @@ class TestRemoteRunnerRequestId:
         ssh_call = next(c for c in calls if c[0][0] == 'ssh')
         parsed = gate_argv(ssh_call[0][-1])
 
-        assert parsed[:6] == ['verify-merge', '--sha', 'abc123', '--request-id', 'fixed-id', '--spec']
+        assert parsed[:7] == [
+            'verify-merge', '--sha', 'abc123', '--request-id', 'fixed-id', '--spec', SPEC_ON_STDIN,
+        ]
 
     async def test_dispatch_not_in_flight_after_exception(self):
         """The dispatch is no longer in flight after RunnerUnavailable (cleared in the finally)."""
@@ -10623,6 +10581,31 @@ class TestDefaultSshHeartbeatRun:
         assert 'HEARTBEAT_MARKER' in stdout
         assert stderr == ''
 
+    async def test_a_head_larger_than_the_pipe_arrives_whole_ahead_of_the_beats(self):
+        import hashlib
+        import sys
+
+        from orchestrator.verify_cancel import HEARTBEAT_TOKEN
+        from orchestrator.verify_runner import _default_ssh_heartbeat_run
+
+        head = b'x' * 300_000 + b'\n'
+        child = (
+            'import hashlib, os\n'
+            "got = b''\n"
+            "while b'\\n' not in got:\n"
+            '    got += os.read(0, 65536)\n'
+            "head, newline, beats = got.partition(b'\\n')\n"
+            'beat = beats or os.read(0, 1)\n'
+            'print(len(head + newline), hashlib.sha256(head + newline).hexdigest(), beat[:1].hex())\n'
+        )
+
+        rc, stdout, stderr = await _default_ssh_heartbeat_run(
+            [sys.executable, '-c', child], stdin_head=head, heartbeat_interval=0.05,
+        )
+
+        assert (rc, stderr) == (0, '')
+        assert stdout.split() == [str(len(head)), hashlib.sha256(head).hexdigest(), HEARTBEAT_TOKEN.hex()]
+
     async def test_swallows_epipe_on_immediate_child_exit(self):
         """A child that closes its own stdin (simulating the read end vanishing,
         as happens once ssh/the child is gone) and keeps running briefly gives
@@ -10854,13 +10837,12 @@ class TestDefaultSshHeartbeatRun:
 @pytest.mark.asyncio
 class TestRemoteRunnerSshRunSeam:
     """The ssh dispatch in run_merge_verify is routed through self._ssh_run, a
-    seam parallel to self._run (git ops).  self._ssh_run resolves: injected
-    ssh_run -> injected run (back-compat) -> heartbeat default (production)."""
+    seam parallel to self._run (git ops)."""
 
     async def test_ssh_routed_through_ssh_run_happy_path_unchanged(self):
         """run=fake_git only ever sees git argv; ssh_run=fake_ssh receives the
-        ['ssh', ..., host, remote_cmd] argv and its VerifyResult JSON is
-        returned unchanged — the happy path is byte-identical to today's."""
+        ['ssh', ..., host, remote_cmd] argv and the spec line for its stdin, and
+        its VerifyResult JSON is returned unchanged."""
         git_calls = []
         ssh_calls = []
 
@@ -10874,9 +10856,9 @@ class TestRemoteRunnerSshRunSeam:
             summary='ok',
         )
 
-        async def fake_ssh(argv, *, cwd=None):
+        async def fake_ssh(argv, *, stdin_head):
             assert argv[0] == 'ssh', f'self._ssh_run received non-ssh argv: {argv!r}'
-            ssh_calls.append((argv, cwd))
+            ssh_calls.append((argv, stdin_head))
             return (0, result_to_json(expected), '')
 
         runner = gated_remote_runner(
@@ -10894,9 +10876,10 @@ class TestRemoteRunnerSshRunSeam:
         assert result == expected
         # exactly one ssh dispatch, routed through ssh_run, host + remote_cmd shape intact
         assert len(ssh_calls) == 1
-        ssh_argv, _ = ssh_calls[0]
+        ssh_argv, stdin_head = ssh_calls[0]
         assert ssh_argv[0] == 'ssh'
         assert ssh_argv[-2] == 'laptop.local'
+        assert stdin_head == spec_line(spec_to_json(_make_spec()))
         # git ops (merge-sha push + best-effort ref cleanup in the finally) went
         # through run, never ssh_run
         assert len(git_calls) == 2
@@ -10914,6 +10897,15 @@ class TestRemoteRunnerSshRunSeam:
             cwd='/repo',
         )
         assert runner._ssh_run is not runner._run
+
+    @pytest.mark.parametrize('stdin_head', [b'', b'{}', b'[]\n', b'{}\n{}\n'])
+    async def test_a_run_only_test_runner_fails_on_a_lost_or_malformed_spec_line(self, stdin_head):
+        """Tests that inject only `run` cannot see the spec, so their adapter checks it."""
+        async def run(argv, *, cwd=None):
+            return (0, '', '')
+
+        with pytest.raises(AssertionError):
+            await ssh_run_through(run)(['ssh', 'laptop.local', 'verify'], stdin_head=stdin_head)
 
 
 # ---------------------------------------------------------------------------
@@ -11118,6 +11110,7 @@ def _raw_recording_runner(inner):
         'laptop', 'laptop.local', 'origin', '/repo',
         main_branch='main',
         run=recording_run,
+        ssh_run=ssh_run_through(recording_run),
         id_factory=lambda: 'fixed-id',
         df_remote_checkout=TEST_DF_REMOTE,
         gate_checkouts_path=TEST_GATE_ROOT,

@@ -174,11 +174,6 @@ class _Legs:
         return shlex.quote(str(self._path(kind, label)))
 
 
-def _spec_of(argv: list[str]) -> TaskVerifySpec:
-    words = shlex.split(argv[-1])
-    return task_spec_from_json(words[words.index('--spec') + 1])
-
-
 @dataclass
 class _Remote:
     """One host's scripted transport: every argv is logged; the verify answers *verdict*
@@ -194,6 +189,7 @@ class _Remote:
     at_pgrep: list[object] = field(default_factory=list)
     log: list[str] = field(default_factory=list)
     argvs: list[list[str]] = field(default_factory=list)
+    stdin_heads: list[bytes] = field(default_factory=list)
     started: asyncio.Event = field(default_factory=asyncio.Event)
     released: asyncio.Event = field(default_factory=asyncio.Event)
 
@@ -209,9 +205,10 @@ class _Remote:
         }
         return answers.get(label, (127, '', 'unscripted'))
 
-    async def ssh_run(self, argv: list[str], *, cwd: Any = None) -> tuple[int, str, str]:
+    async def ssh_run(self, argv: list[str], *, stdin_head: bytes) -> tuple[int, str, str]:
         self.log.append('verify_task')
         self.argvs.append(list(argv))
+        self.stdin_heads.append(stdin_head)
         self.started.set()
         if self.hold:
             await self.released.wait()
@@ -222,10 +219,7 @@ class _Remote:
         return 0, result_to_json(self.verdict), ''
 
     def specs(self) -> list[TaskVerifySpec]:
-        return [
-            _spec_of(argv)
-            for argv, label in zip(self.argvs, self.log, strict=True) if label == 'verify_task'
-        ]
+        return [task_spec_from_json(stdin_head.decode()) for stdin_head in self.stdin_heads]
 
     @staticmethod
     def _label(argv: list[str]) -> str:

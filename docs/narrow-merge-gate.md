@@ -243,14 +243,9 @@ ruff and pyright read `# noqa`.
     under the same `no_verdict` kind as a host that answered nothing. A
     systematic miss therefore benches each healthy remote in turn, and the
     reprobe re-admits it only for the next miss to bench it again.
-  - **The size limit.** The spec travels as one shell-quoted argument of the
-    remote command, capped at `MAX_ARG_STRLEN`. Only the shipped cache view is
-    trimmed to fit. A narrow decision whose spec does not leave room for the
-    command wrapper and a minimal view
-    (`verify_runner.py::merge_spec_fits_one_remote_argument`) verifies on the
-    local host instead, with a warning; its `merge_gate_resolution` row names
-    `runner: local`. A dark_factory docs-only spec measured about 86 KB of the
-    128 KiB argument on 2026-12-23.
+  - **The transport.** The spec travels as the first line of the verify ssh's
+    stdin (`orchestrator/src/orchestrator/verify_spec_stdin.py`), so a narrow
+    decision's size does not decide where it runs.
   - **No remote cross-check.** The task-2822 cross-check re-runs a remote green
     full gate on local. A narrow pass is not whole-tree evidence (see
     [below](#a-narrow-pass-is-not-whole-tree-evidence)), so there is no full

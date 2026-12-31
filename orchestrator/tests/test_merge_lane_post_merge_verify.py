@@ -35,6 +35,7 @@ from _merge_lane_fakes import (
 from _narrow_gate_fixtures import REGISTERED_MODULE, SOURCE, NarrowGateRecorder
 from _narrow_remote_host import RUNNABLE_MODULE, NarrowRemoteHost, evidenced_verdict
 from _orch_helpers import git_env_with_ceiling
+from _outsized_specs import MAX_ARG_STRLEN
 from _verify_cache_fixtures import put_pytest_on_path
 from shared.branch_names import QueuedBranch
 from shared.merge_evidence import Evidence, NoEvidence, ScanBlocker, VerdictFacts
@@ -77,6 +78,7 @@ from orchestrator.verify_runner import (
     MergeVerifySpec,
     RunnerUnavailable,
     make_flock_contention_result,
+    spec_to_json,
 )
 
 pytestmark = pytest.mark.medium
@@ -901,8 +903,8 @@ async def _docs_decision(scene: _Scene, base: str) -> NarrowGateDecision:
     return decision
 
 
-def _too_large_for_one_remote_argument(decision: NarrowGateDecision) -> NarrowGateDecision:
-    """*decision* with a guard run scoped to enough targets that its wire spec passes MAX_ARG_STRLEN."""
+def _outsized(decision: NarrowGateDecision) -> NarrowGateDecision:
+    """*decision* with a guard run scoped to enough targets that no argv word could hold its spec."""
     assert decision.plan is not None
     targets = tuple(f'pkg/tests/test_whole_tree_guard_family_case_{case:05d}.py' for case in range(1500))
     guard = PlannedRun(
@@ -939,18 +941,21 @@ class TestDecidedGate:
         }
         assert isinstance(event['duration_ms'], int) and event['duration_ms'] >= 0
 
-    async def test_a_gate_too_large_for_one_remote_argument_runs_on_the_local_host(self, lane: _NarrowLane) -> None:
-        # Task 14033: the spec rides one shell-quoted ssh argument; past the limit the spawn fails E2BIG.
+    async def test_an_outsized_gate_runs_on_the_handed_remote(self, lane: _NarrowLane) -> None:
+        # Task 15705: the spec crosses ssh on stdin, so its size does not decide where the gate runs.
         scene, base = await lane.merge(_DOCS)
-        decision = _too_large_for_one_remote_argument(await _docs_decision(scene, base))
+        decision = _outsized(await _docs_decision(scene, base))
         remote = _EvidencingRemote()
 
         assert await lane.verify(scene, decided_gate=DecidedGate(decision, base_sha=base), runner=remote) is None
 
-        assert remote.calls == []
-        assert lane.recorder.decisions == [decision]
+        assert remote.calls == [scene.merge_sha]
+        [spec] = remote.specs
+        assert len(spec_to_json(spec).encode()) > MAX_ARG_STRLEN
+        assert spec.narrow_gate is not None and spec.narrow_gate.decision() == decision
+        assert lane.recorder.decisions == []
         [event] = lane.resolutions()
-        assert (event['resolution'], event['runner']) == ('docs_gate', 'local')
+        assert (event['resolution'], event['runner']) == ('docs_gate', 'laptop')
 
     @pytest.mark.parametrize('other', ['history_leg_command', 'narrow_gate_base'])
     async def test_a_decided_gate_is_exclusive_with_the_other_gate_inputs(

@@ -38,6 +38,7 @@ import asyncio
 import collections
 import contextlib
 import dataclasses
+import errno
 import json
 import logging
 import os
@@ -182,6 +183,7 @@ from orchestrator.verify_spec_shared import (
     canonical_json,
     module_config_from_command,
 )
+from orchestrator.verify_spec_stdin import SPEC_ON_STDIN, spec_line
 
 if TYPE_CHECKING:
     from orchestrator.config import OrchestratorConfig
@@ -211,6 +213,7 @@ __all__ = [
     "RunnerUnavailable",
     "RunnerUnavailableKind",
     "ConcurrentDispatchError",
+    "VerifyCommandTooLarge",
     "VerifyCancelledByDispatcher",
     "VerifyRunnerPool",
     "run_merge_verify_on",
@@ -937,8 +940,9 @@ class RunnerUnavailable(Exception):
     ``kind`` (``remote_gate.RunnerUnavailableKind``) says why, classed by
     ``remote_gate.classify_remote_exit`` for a failed command: ``transport``
     (the host was not reached: ssh rc 255, an ssh connect failure on a push, a
-    local spawn error), ``gate`` (the host was reached but could not produce a
-    ready, handshake-passing gate, or a command failed there), ``unparseable``
+    local spawn error other than :class:`VerifyCommandTooLarge`), ``gate`` (the
+    host was reached but could not produce a ready, handshake-passing gate, or a
+    command failed there), ``unparseable``
     (stdout is not JSON), ``wire_shape`` (a gate identity or a verdict of the
     wrong shape — a contract skew between the two hosts), ``host_disk_pressure``
     (the host refused the verify below its disk floor), or ``no_verdict`` —
@@ -985,6 +989,14 @@ class ConcurrentDispatchError(RuntimeError):
     A HostLease grants exclusive use of its RemoteRunner (PRD §4.3), so this
     is a broken invariant — a bug, never a fallback signal, and deliberately
     not a RunnerUnavailable, which callers read as a host outage.
+    """
+
+
+class VerifyCommandTooLarge(RuntimeError):
+    """This host's kernel refused to spawn the verify ssh because its command is too large.
+
+    It says nothing about the remote. Like ConcurrentDispatchError, it is
+    deliberately not a RunnerUnavailable, so no caller benches the host.
     """
 
 
@@ -1186,9 +1198,8 @@ class LocalRunner:
         config, not from the spec (by design). The one per-dispatch fact it reads
         off the spec is ``retry``, handed to ``run_scoped`` only when set, since a
         pool calls a runner with nothing else per dispatch.  RemoteRunner (defined below in this
-        module) is now the spec consumer for off-host dispatch — it serialises
-        the spec via ``spec_to_json(spec)`` and ships it as the ``--spec``
-        argument to ``orchestrator verify-merge`` over ssh.
+        module) is the spec consumer for off-host dispatch: it ships
+        ``spec_to_json(spec)`` to ``orchestrator verify-merge`` over ssh.
         """
         options_when_set: dict[str, Any] = {} if self._narrow_gate is None else {'narrow_gate': self._narrow_gate}
         if self._chain_task_ids is not None:
@@ -1341,25 +1352,6 @@ class SshHealthProbe:
     def argv(self) -> tuple[str, ...]:
         return ('ssh', *SSH_BASE_OPTS, self.ssh_target, 'true')
 
-
-# Linux MAX_ARG_STRLEN less its NUL: the remote shell is handed the whole verify
-# command as one -c argument, so a shipped cache view is trimmed to fit it (task 9123).
-_MAX_REMOTE_COMMAND_BYTES = 131_072 - 1
-
-# What the one remote argument needs beside the shell-quoted merge spec: the gate
-# wrapper, the verify's own arguments and a cache view trimmed to no candidates.
-_REMOTE_COMMAND_HEADROOM_BYTES = 4_096
-
-
-def merge_spec_fits_one_remote_argument(spec: MergeVerifySpec) -> bool:
-    """Whether *spec*, shell-quoted as RemoteRunner ships it, leaves the remote verify command
-    room within _MAX_REMOTE_COMMAND_BYTES for its wrapper and a minimal cache view.
-
-    Only the shipped view is trimmed to fit; a spec carrying a large narrow plan is not, and
-    an oversized command fails at ssh spawn with E2BIG (task 14033).
-    """
-    quoted = shlex.quote(spec_to_json(dataclasses.replace(spec, verify_cache=None)))
-    return len(quoted.encode()) + _REMOTE_COMMAND_HEADROOM_BYTES <= _MAX_REMOTE_COMMAND_BYTES
 
 # Env probes only: the dispatch sites keep SSH_BASE_OPTS, because the
 # verify-merge ssh child must own its connection for the heartbeat protocol.
@@ -1542,10 +1534,19 @@ async def env_probe_local_run(
 HEARTBEAT_STOP_JOIN_SECS: float = 5.0
 
 
+class SshVerifyRun(Protocol):
+    """Runs the verify ssh, whose spec is *stdin_head*; returns (returncode, stdout, stderr)."""
+
+    def __call__(
+        self, argv: list[str], /, *, stdin_head: bytes,
+    ) -> Awaitable[tuple[int, str, str]]: ...
+
+
 async def _default_ssh_heartbeat_run(
     argv: list[str],
     *,
     cwd: str | Path | None = None,
+    stdin_head: bytes = b'',
     heartbeat_interval: float = HEARTBEAT_INTERVAL_SECS,
     start_heartbeat=start_stdin_heartbeat,
 ) -> tuple[int, str, str]:
@@ -1553,7 +1554,8 @@ async def _default_ssh_heartbeat_run(
     plus a stdin heartbeat (connection-death protocol, PRD §8.1).
 
     Opens *argv* on the read end of a pipe this coroutine owns (unlike
-    :func:`run_captured`, whose stdin is unset/inherited) and beats
+    :func:`run_captured`, whose stdin is unset/inherited), writes *stdin_head*
+    down the write end, and then beats
     one ``verify_cancel.HEARTBEAT_TOKEN`` down the write end every
     *heartbeat_interval* seconds for the full duration of the call.  This is
     the dispatcher half of the connection-death protocol: the remote
@@ -1621,10 +1623,10 @@ async def _default_ssh_heartbeat_run(
     # create_subprocess_exec raises, the outer finally stops the thread, which
     # closes the fd in its own finally, and nothing leaks.  start_stdin_heartbeat
     # puts the write end in non-blocking mode itself, so a full pipe raises
-    # BlockingIOError in the writer (skipping one beat) instead of parking that
-    # thread forever and wedging the teardown join below.
+    # BlockingIOError in the writer (skipping one beat, or delaying the head)
+    # instead of parking that thread forever and wedging the teardown join below.
     read_fd, write_fd = os.pipe()
-    heartbeat = start_heartbeat(write_fd, interval=heartbeat_interval)
+    heartbeat = start_heartbeat(write_fd, head=stdin_head, interval=heartbeat_interval)
     try:
         try:
             proc = await asyncio.create_subprocess_exec(
@@ -1679,9 +1681,9 @@ def remote_verify_process_pattern(request_id: str) -> str:
     The subcommand alternation keeps a ``cancel-verify --request-id <id>`` from
     matching, and the ``)`` after it keeps the probing command line from matching
     itself.  The id must end at a space or the line's end, so no id matches a
-    longer one it prefixes.  A dispatch puts ``--request-id`` ahead of the
-    unbounded ``--spec`` JSON, so the id lies inside the first 4096 bytes of the
-    command line that procps 3.3's ``pgrep -f`` reads.
+    longer one it prefixes.  A dispatch sends its spec on stdin and puts
+    ``--request-id`` ahead of ``--spec -`` and ``--config``, so the id lies inside
+    the first 4096 bytes of the command line that procps 3.3's ``pgrep -f`` reads.
     """
     return f'({REMOTE_VERIFY_PROCESS_PATTERN}) .*--request-id {request_id}( |$)'
 
@@ -1840,7 +1842,8 @@ class RemoteRunner:
     (PRD §4.3), which first ensures the remote holds an immutable gate checkout
     of ``deployed_sha`` that answers this process's identity
     (:meth:`ensure_gate`, design D2), then runs the verify through that gate's
-    binary.  The spec is shipped over ssh as a shlex-quoted JSON argument;
+    binary.  The spec is the first line of that ssh's stdin
+    (``verify_spec_stdin.py``), ahead of the heartbeats, so its size is unbounded;
     stdout is parsed as a VerifyResult via result_from_json.
 
     A host that produces no usable verdict raises RunnerUnavailable, its
@@ -1869,8 +1872,8 @@ class RemoteRunner:
         code_checkout: str | Path | None = None,
         config_path: str | None = None,
         main_branch: str | None = None,
-        run: Callable[..., Awaitable[tuple[int, str, str]]] | None = None,
-        ssh_run: Callable[..., Awaitable[tuple[int, str, str]]] | None = None,
+        run: Run | None = None,
+        ssh_run: SshVerifyRun | None = None,
         heartbeat_interval: float | None = None,
         id_factory: Callable[[], str] | None = None,
         watchdog_heartbeat_timeout_secs: float | None = None,
@@ -1930,17 +1933,20 @@ class RemoteRunner:
         # it is routed through a PARALLEL self._ssh_run seam rather than overloading
         # self._run (shared by git push/rev-parse/delete, which return only after
         # completion with no stdin hook). Resolution order: injected ssh_run ->
-        # injected run (back-compat: existing tests inject only `run` and expect
-        # it to serve ssh too) -> heartbeat default (production).
+        # injected run -> heartbeat default (production).  The middle arm drops
+        # the spec; only tests/test_remote_gate.py still relies on it.
         self._heartbeat_interval = heartbeat_interval or HEARTBEAT_INTERVAL_SECS
+        self._ssh_run: SshVerifyRun
         if ssh_run is not None:
             self._ssh_run = ssh_run
         elif run is not None:
-            self._ssh_run = run
+            async def _run_without_stdin(argv: list[str], *, stdin_head: bytes) -> tuple[int, str, str]:
+                return await run(argv)
+            self._ssh_run = _run_without_stdin
         else:
-            async def _heartbeat_ssh_run(argv, *, cwd=None):
+            async def _heartbeat_ssh_run(argv: list[str], *, stdin_head: bytes) -> tuple[int, str, str]:
                 return await _default_ssh_heartbeat_run(
-                    argv, cwd=cwd, heartbeat_interval=self._heartbeat_interval,
+                    argv, stdin_head=stdin_head, heartbeat_interval=self._heartbeat_interval,
                 )
             self._ssh_run = _heartbeat_ssh_run
         self._id_factory = id_factory if id_factory is not None else (lambda: uuid.uuid4().hex)
@@ -2136,9 +2142,9 @@ class RemoteRunner:
         return ['--config', self._config_path] if self._config_path else []
 
     def _verify_command(
-        self, subcommand: RemoteVerifySubcommand, sha: str, request_id: str, spec_json: str,
+        self, subcommand: RemoteVerifySubcommand, sha: str, request_id: str,
     ) -> str:
-        """The remote command running verify *subcommand* of *sha* under *request_id* with *spec_json*.
+        """The remote command running verify *subcommand* of *sha* under *request_id*, its spec on stdin.
 
         It also carries this runner's watchdog window when the runner sets one,
         which wins over the host shim's ``:-`` default, and its disk floor when
@@ -2148,7 +2154,7 @@ class RemoteRunner:
         floor = self._min_free_disk_bytes
         return self._gate_command(
             [
-                subcommand, '--sha', sha, '--request-id', request_id, '--spec', spec_json,
+                subcommand, '--sha', sha, '--request-id', request_id, '--spec', SPEC_ON_STDIN,
                 *self._config_args(),
                 *(['--min-free-disk-bytes', str(floor)] if floor > 0 else []),
             ],
@@ -2187,16 +2193,11 @@ class RemoteRunner:
         cache: RemoteCache | None,
         role: VerifyRole,
         commands: Sequence[VerifyCommand | None],
-        command_carrying: Callable[[ShippedView], str],
     ) -> ShippedView | None:
-        """The view of *cache* a *role* verify of *commands* ships, as deep as the remote
-        command *command_carrying* it builds still fits one argument; None outside the cache."""
+        """The view of *cache* a *role* verify of *commands* ships; None outside the cache."""
         if cache is None:
             return None
-        return await cache.ship(
-            role, planned_unit_ids(command for command in commands if command is not None),
-            fits=lambda view: len(command_carrying(view).encode()) <= _MAX_REMOTE_COMMAND_BYTES,
-        )
+        return await cache.ship(role, planned_unit_ids(command for command in commands if command is not None))
 
     async def _settled(
         self,
@@ -2302,12 +2303,7 @@ class RemoteRunner:
             if archive_root is not None and task_id is not None else None
         )
         commands = _merge_spec_commands(spec)
-        view = await self._shipped_view(
-            verify_cache, 'merge', commands,
-            lambda shipped: self._verify_command(
-                'verify-merge', merge_sha, request_id, spec_to_json(dataclasses.replace(spec, verify_cache=shipped)),
-            ),
-        )
+        view = await self._shipped_view(verify_cache, 'merge', commands)
         spec = dataclasses.replace(spec, verify_cache=view)
         await self._push_main_mirror(task_id=task_id, event_store=event_store)
         outcome = await self._dispatch(
@@ -2377,13 +2373,7 @@ class RemoteRunner:
         )
         request_id = self._id_factory()
         commands = (*spec.verify_commands, spec.global_verify_command)
-        view = await self._shipped_view(
-            verify_cache, 'task', commands,
-            lambda shipped: self._verify_command(
-                'verify-task', spec.tip_sha, request_id,
-                task_spec_to_json(dataclasses.replace(spec, verify_cache=shipped)),
-            ),
-        )
+        view = await self._shipped_view(verify_cache, 'task', commands)
         spec = dataclasses.replace(spec, verify_cache=view)
         outcome = await self._dispatch(
             spec.tip_sha, 'verify-task', task_spec_to_json(spec),
@@ -2616,7 +2606,7 @@ class RemoteRunner:
     async def _run_gate_verify(
         self, sha: str, subcommand: RemoteVerifySubcommand, spec_json: str, request_id: str,
     ) -> _DispatchOutcome:
-        remote_cmd = self._verify_command(subcommand, sha, request_id, spec_json)
+        remote_cmd = self._verify_command(subcommand, sha, request_id)
         if self._cancelled_by_this_dispatcher(request_id):
             raise VerifyCancelledByDispatcher(
                 f'request {request_id!r} was cancelled before its verify ssh to '
@@ -2627,9 +2617,14 @@ class RemoteRunner:
         ssh_t0 = time.monotonic()
         try:
             ssh_rc, ssh_stdout, ssh_stderr = await self._ssh_run(
-                self._link.argv(remote_cmd),
+                self._link.argv(remote_cmd), stdin_head=spec_line(spec_json),
             )
         except OSError as exc:
+            if exc.errno == errno.E2BIG:
+                raise VerifyCommandTooLarge(
+                    f'this host cannot spawn the verify ssh to {self._ssh_host!r}, whose remote '
+                    f'command is {len(remote_cmd.encode())} bytes: {exc}'
+                ) from exc
             raise RunnerUnavailable(
                 f'ssh spawn failed: {exc}', kind=classify_remote_exit(None),
             ) from exc

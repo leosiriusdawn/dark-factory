@@ -74,6 +74,7 @@ from orchestrator.verify_scope_registry import (
     registry_dir,
     scope_run,
 )
+from orchestrator.verify_spec_stdin import SPEC_ON_STDIN, read_spec_line
 
 if TYPE_CHECKING:
     from orchestrator.git_ops import GitOps
@@ -1304,9 +1305,19 @@ def _start_dispatch_watchdog(
     return fired, thread
 
 
+def _spec_text(spec: str) -> str:
+    """The spec JSON the ``--spec`` value *spec* names: itself, or for ``-`` the first line of stdin.
+
+    A silent stdin is given up on after the window the watchdog would give it.
+    """
+    if spec != SPEC_ON_STDIN:
+        return spec
+    return read_spec_line(timeout=_env_float(WATCHDOG_HEARTBEAT_TIMEOUT_ENV, WATCHDOG_HEARTBEAT_TIMEOUT_SECS))
+
+
 def _run_remote_verify(
     config: OrchestratorConfig,
-    spec_json: str,
+    spec_option: str,
     request_id: str | None,
     *,
     parse_spec: Callable[[str], _SpecT],
@@ -1318,9 +1329,11 @@ def _run_remote_verify(
 ) -> None:
     """The prologue and exit contract every remote verify subcommand shares.
 
-    It parses ``--spec`` first.  Then, below a *min_free_disk_bytes* floor, it
-    prints a refusal carrying the disk reading and exits 0 before the pgid
-    file, *preflight* or any build (task 7038); a volume it cannot read is
+    It reads and parses ``--spec`` first: a spec on stdin must be off fd 0
+    before the watchdog, which discards what it reads, owns it.  Then, below
+    a *min_free_disk_bytes* floor, it prints a refusal carrying the disk
+    reading and exits 0 before the pgid file, *preflight* or any build (task
+    7038); a volume it cannot read is
     warned about on stderr and the verify proceeds.  Otherwise it joins its
     own process group and writes the pgid file
     (with ``--request-id``), enters *preflight*, enters the run's scope
@@ -1339,7 +1352,7 @@ def _run_remote_verify(
     from orchestrator.verify_runner import host_disk_refusal_result, result_to_json
 
     try:
-        spec = parse_spec(spec_json)
+        spec = parse_spec(_spec_text(spec_option))
     except Exception as e:
         click.echo(f'Error: invalid --spec: {e}', err=True)
         sys.exit(1)
@@ -1628,7 +1641,9 @@ _MIN_FREE_DISK_OPTION = click.option(
 
 @main.command('verify-merge')
 @click.option('--sha', required=True, help='Merge commit SHA to verify (must be present in the local repo)')
-@click.option('--spec', 'spec_json', required=True, help='MergeVerifySpec as a JSON string (from RemoteRunner dispatch)')
+@click.option('--spec', 'spec_option', required=True,
+              help="MergeVerifySpec as JSON, or '-' to read it from the first line of stdin, "
+                   'which is how RemoteRunner sends it')
 @pass_config()
 @click.option('--request-id', default=None,
               help='Optional request ID for cancellation support (task 1732 α).  '
@@ -1640,7 +1655,7 @@ _MIN_FREE_DISK_OPTION = click.option(
                    'Absent → today\'s exact behavior, back-compat.  '
                    'RemoteRunner wiring is deferred to tasks β/γ.')
 @_MIN_FREE_DISK_OPTION
-def verify_merge(sha: str, spec_json: str, config: OrchestratorConfig, request_id: str | None,
+def verify_merge(sha: str, spec_option: str, config: OrchestratorConfig, request_id: str | None,
                  min_free_disk_bytes: int):
     """Run the merge-verify bundle at a given SHA and emit a VerifyResult JSON to stdout.
 
@@ -1678,7 +1693,7 @@ def verify_merge(sha: str, spec_json: str, config: OrchestratorConfig, request_i
     from orchestrator.verify_runner import spec_from_json
 
     _run_remote_verify(
-        config, spec_json, request_id,
+        config, spec_option, request_id,
         parse_spec=spec_from_json,
         body=functools.partial(_verify_merge_body, sha),
         preflight=_merge_lane_gate,
@@ -1716,15 +1731,16 @@ async def _verify_task_body(
 
 @main.command('verify-task')
 @click.option('--sha', required=True, help='Task tip SHA to verify (must be present in the local repo)')
-@click.option('--spec', 'spec_json', required=True,
-              help='TaskVerifySpec as a JSON string (from RemoteRunner.run_task_verify)')
+@click.option('--spec', 'spec_option', required=True,
+              help="TaskVerifySpec as JSON, or '-' to read it from the first line of stdin, "
+                   'which is how RemoteRunner sends it')
 @pass_config()
 @click.option('--request-id', default=None,
               help='Optional cancellation key: joins a new process group and records the '
                    'pgid and worktree under <worktree_base>/.merge_verify_pgids/ for '
                    '``orchestrator cancel-verify --request-id X``.')
 @_MIN_FREE_DISK_OPTION
-def verify_task(sha: str, spec_json: str, config: OrchestratorConfig, request_id: str | None,
+def verify_task(sha: str, spec_option: str, config: OrchestratorConfig, request_id: str | None,
                 min_free_disk_bytes: int):
     """Run a task-role verify of --sha; print one VerifyResult JSON.
 
@@ -1739,7 +1755,7 @@ def verify_task(sha: str, spec_json: str, config: OrchestratorConfig, request_id
     plans/remote-task-leg-verify-prd.md §5.3.
     """
     _run_remote_verify(
-        config, spec_json, request_id,
+        config, spec_option, request_id,
         parse_spec=functools.partial(_task_spec_for_sha, sha),
         body=functools.partial(_verify_task_body, sha),
         min_free_disk_bytes=min_free_disk_bytes,

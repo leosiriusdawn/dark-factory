@@ -11,6 +11,7 @@ Covers:
 import asyncio
 import contextlib
 import dataclasses
+import errno
 import logging
 import shlex
 from pathlib import Path
@@ -1405,6 +1406,37 @@ class TestRunInflightVerifyRunnerUnavailableSpecWarm:
         assert result.status == 'RUNNER_UNAVAILABLE'
         assert result.merge_wt == cold_wt
         assert result.spec_warm is False
+
+    async def test_a_command_too_large_to_spawn_blocks_the_merge_and_benches_no_host(self, tmp_path):
+        """E2BIG is this dispatcher's own fault (task 15705): the host stays eligible."""
+        async def push_succeeds(argv, *, cwd=None):
+            return (0, '', '')
+
+        async def too_large_to_spawn(argv, *, stdin_head):
+            raise OSError(errno.E2BIG, 'Argument list too long', 'ssh')
+
+        runner = gated_remote_runner(
+            'leo-laptop', 'laptop.local', 'origin', str(tmp_path),
+            run=push_succeeds, ssh_run=too_large_to_spawn,
+        )
+        worker = SpeculativeMergeWorker(
+            git_ops=git_ops_mock_for_verify(), queue=asyncio.Queue(), verifier=FakeVerifier(),
+            remote_runners=[runner],
+        )
+        merge_wt = tmp_path / '_merge-cold'
+        merge_wt.mkdir()
+        item = self._make_item(tmp_path, merge_wt)
+        lease = worker.ensure_host_allocator(item.request.config).acquire_remote()
+        assert lease is not None
+
+        result = await worker.verify_dispatch.run_inflight_verify(item, lease)
+
+        assert result.status != 'RUNNER_UNAVAILABLE'
+        assert result.outcome is not None and result.outcome.status == 'blocked'
+        assert result.outcome.reason.startswith('Verification error:')
+        assert ' bytes' in result.outcome.reason
+        [host] = [host for host in worker.snapshot()['hosts'] if host['name'] == 'leo-laptop']
+        assert (host['streak'], host['quarantined']) == (None, False)
 
 
 # ---------------------------------------------------------------------------

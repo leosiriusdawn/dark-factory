@@ -80,7 +80,6 @@ from orchestrator.verify_runner import (
     VerifyRunner,
     VerifyRunnerPool,
     build_merge_verify_spec,
-    merge_spec_fits_one_remote_argument,
 )
 
 if TYPE_CHECKING:
@@ -606,18 +605,7 @@ class _PostMergeVerify:
         # (test_merge_boundary_effective_module_configs.py::
         # TestMergeBoundaryLeavesTheZeroModuleTaskAlone).
         spec = build_merge_verify_spec(self.req.config, self.effective_module_configs, task_files)
-        remote_spec = self._remote_spec(spec)
-        if (
-            self.runner is not None and remote_spec.narrow_gate is not None
-            and not merge_spec_fits_one_remote_argument(remote_spec)
-        ):
-            logger.warning(
-                'Task %s: the %s plan of merge %s does not fit one remote argument with its cache view; '
-                'it verifies on the local host instead of %s',
-                self.task_id, remote_spec.narrow_gate.resolution.value, self.merge_sha, self.runner.name,
-            )
-            return await dataclasses.replace(self, runner=None)._verdict(task_files, spec)
-        return await self._verdict(task_files, remote_spec)
+        return await self._verdict(task_files, self._remote_spec(spec))
 
     async def _verdict(
         self, task_files: tuple[str, ...] | None, spec: MergeVerifySpec,

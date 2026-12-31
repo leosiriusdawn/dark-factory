@@ -619,29 +619,26 @@ class TestSkipParity:
 
 
 class RecordingTransport:
-    """The project side of a RemoteRunner: git answers rc 0, and verify-merge answers *verdict*."""
+    """The project side of a RemoteRunner: git answers rc 0, and verify-merge answers *verdict*.
+
+    :meth:`run` is its git seam and :meth:`ssh_run` its verify ssh.
+    """
 
     def __init__(self, main_sha: str, verdict: VerifyResult) -> None:
         self.main_sha = main_sha
         self.verdict = verdict
-        self.calls: list[list[str]] = []
+        self.verifies: list[tuple[list[str], bytes]] = []
 
-    async def __call__(self, argv: list[str], *, cwd: Any = None) -> tuple[int, str, str]:
-        self.calls.append(argv)
+    async def run(self, argv: list[str], *, cwd: Any = None) -> tuple[int, str, str]:
         if argv[:2] == ['git', 'rev-parse']:
             return (0, f'{self.main_sha}\n', '')
         if argv[:2] == ['git', 'push']:
             return (0, '', '')
-        if argv[:1] == ['ssh'] and gate_argv(argv[-1])[:1] == ['verify-merge']:
-            return (0, result_to_json(self.verdict), '')
         return (1, '', f'unexpected call: {argv!r}')
 
-    def verify_merge_argv(self) -> list[str]:
-        [command] = [
-            gate_argv(argv[-1]) for argv in self.calls
-            if argv[:1] == ['ssh'] and gate_argv(argv[-1])[:1] == ['verify-merge']
-        ]
-        return command
+    async def ssh_run(self, argv: list[str], *, stdin_head: bytes) -> tuple[int, str, str]:
+        self.verifies.append((gate_argv(argv[-1]), stdin_head))
+        return (0, result_to_json(self.verdict), '')
 
 
 @pytest.mark.asyncio
@@ -655,7 +652,7 @@ class TestProductionPathFidelity:
         def build(rc: VerifyRunnerConfig) -> RemoteRunner:
             return gated_remote_runner(
                 rc.name, rc.ssh_host, rc.git_remote, repo,
-                run=transport, main_branch='main', gate_built=True,
+                run=transport.run, ssh_run=transport.ssh_run, main_branch='main', gate_built=True,
             )
 
         outcome = await preflight.run_preflight(
@@ -663,9 +660,10 @@ class TestProductionPathFidelity:
             deployed_sha=TEST_DEPLOYED_SHA, build_runner=build,
         )
 
-        command = transport.verify_merge_argv()
+        [(command, stdin_head)] = transport.verifies
+        assert command[0] == 'verify-merge'
         assert command[command.index('--sha') + 1] == main_sha
-        spec = spec_from_json(command[command.index('--spec') + 1])
+        spec = spec_from_json(stdin_head.decode())
         assert spec.merge_verify_breadth == 'full'
         assert spec.task_files is None
         assert spec.verify_cache is None

@@ -6,7 +6,7 @@ from __future__ import annotations
 
 import dataclasses
 import logging
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from types import MappingProxyType
@@ -104,11 +104,9 @@ async def ship_view(
     modes: VerifyCacheConfig,
     role: VerifyRole,
     unit_ids: Sequence[str],
-    *,
-    fits: Callable[[ShippedView], bool],
 ) -> ShippedView | None:
-    """The view a remote *role* verify of *unit_ids* carries, at the deepest uniform
-    per-unit depth that *fits*; None, logged, when the registry cannot be read."""
+    """The view a remote *role* verify of *unit_ids* carries, its candidates capped per
+    unit by *modes*; None, logged, when the registry cannot be read."""
     mode = modes.remote_mode_for(role)
     if mode is CacheMode.OFF:
         return ShippedView(CacheMode.OFF, None, None, (), False)
@@ -122,12 +120,11 @@ async def ship_view(
     by_unit: dict[str, list[Candidate]] = {}
     for candidate in read:
         by_unit.setdefault(candidate.unit_id, []).append(candidate)
-    held = max((len(greens) for greens in by_unit.values()), default=0)
-    deepest = min(cap, held)
-    view = _at_depth(mode, switch, by_unit, deepest, truncated=held > cap)
-    if fits(view):
-        return view
-    return _at_depth(mode, switch, by_unit, _deepest_fitting(mode, switch, by_unit, deepest, fits), truncated=True)
+    return ShippedView(
+        mode, switch.disabled_until, switch.reason,
+        candidates=tuple(candidate for greens in by_unit.values() for candidate in greens[:cap]),
+        truncated=any(len(greens) > cap for greens in by_unit.values()),
+    )
 
 
 @dataclass(frozen=True)
@@ -151,10 +148,8 @@ class RemoteCache:
     def of(cls, registry: Registry | None, modes: VerifyCacheConfig) -> RemoteCache | None:
         return None if registry is None else cls(registry, modes)
 
-    async def ship(
-        self, role: VerifyRole, unit_ids: Sequence[str], *, fits: Callable[[ShippedView], bool],
-    ) -> ShippedView | None:
-        return await ship_view(self.registry, self.modes, role, unit_ids, fits=fits)
+    async def ship(self, role: VerifyRole, unit_ids: Sequence[str]) -> ShippedView | None:
+        return await ship_view(self.registry, self.modes, role, unit_ids)
 
     async def settle(
         self,
@@ -264,32 +259,6 @@ def _refused(
             disagreeing, 'the runner reported another evidence event than its verdict for the replay of',
         )
     return None
-
-
-def _deepest_fitting(
-    mode: CacheMode,
-    switch: KillSwitch,
-    by_unit: Mapping[str, Sequence[Candidate]],
-    too_deep: int,
-    fits: Callable[[ShippedView], bool],
-) -> int:
-    """The deepest depth below *too_deep* whose view fits, by bisection (a view only
-    shrinks as its depth does); 0 when none does."""
-    low, high = 0, too_deep - 1
-    while low < high:
-        middle = (low + high + 1) // 2
-        if fits(_at_depth(mode, switch, by_unit, middle, truncated=True)):
-            low = middle
-        else:
-            high = middle - 1
-    return low
-
-
-def _at_depth(
-    mode: CacheMode, switch: KillSwitch, by_unit: Mapping[str, Sequence[Candidate]], depth: int, *, truncated: bool,
-) -> ShippedView:
-    candidates = tuple(candidate for greens in by_unit.values() for candidate in greens[:depth])
-    return ShippedView(mode, switch.disabled_until, switch.reason, candidates, truncated)
 
 
 def _mode(value: str) -> CacheMode:
