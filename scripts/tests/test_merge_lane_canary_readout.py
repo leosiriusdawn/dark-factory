@@ -9,13 +9,16 @@ from __future__ import annotations
 
 import os
 import subprocess
+from collections.abc import Callable, Sequence
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
+import main_probe_row_fixtures as probe_rows
 import merge_lane_canary as canary
 import merge_lane_canary_readout as readout
 import pytest
+from orchestrator.main_probe_record import ProbeDecision
 from shared.project_layout import runs_db
 
 pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]
@@ -136,15 +139,40 @@ def alpha_events(shas: dict[str, str]) -> list[dict[str, Any]]:
     ]
 
 
+Project = tuple[Path, dict[str, str], Path]
+ExtraRows = Callable[[dict[str, str]], Sequence[dict[str, Any]]]
+
+
 @pytest.fixture
-def project(tmp_path: Path, make_runs_db) -> tuple[Path, dict[str, str], Path]:
-    root = tmp_path / 'project'
-    shas = build_repo(root)
-    runs_db(root).parent.mkdir(parents=True)
-    make_runs_db(alpha_events(shas), directory=runs_db(root).parent)
-    extract = tmp_path / 'journal.txt'
-    extract.write_text('\n'.join(journal(shas)) + '\n', encoding='utf-8')
-    return root, shas, extract
+def make_project(tmp_path: Path, make_runs_db) -> Callable[..., Project]:
+    """Factory: a project whose runs.db also holds *extra* rows and whose extract may lack the retired sweep's lines."""
+    def _make(extra: ExtraRows = lambda _shas: (), *, swept: bool = True) -> Project:
+        root = tmp_path / 'project'
+        shas = build_repo(root)
+        runs_db(root).parent.mkdir(parents=True)
+        make_runs_db([*alpha_events(shas), *extra(shas)], directory=runs_db(root).parent)
+        extract = tmp_path / 'journal.txt'
+        lines = [line for line in journal(shas) if swept or HARNESS not in line]
+        extract.write_text('\n'.join(lines) + '\n', encoding='utf-8')
+        return root, shas, extract
+
+    return _make
+
+
+@pytest.fixture
+def project(make_project) -> Project:
+    return make_project()
+
+
+def probe(minutes: float, main_sha: str, decision: ProbeDecision) -> dict[str, Any]:
+    return row('main_probe', minutes, '7', 'verify', **probe_rows.probe_data(main_sha, decision))
+
+
+def red_at_the_chain_landing_then_green(shas: dict[str, str]) -> list[dict[str, Any]]:
+    return [
+        probe(100, shas['f2'], probe_rows.INHERITED),
+        probe(320, shas['d2'], probe_rows.passed('orchestrator')),
+    ]
 
 
 def run_readout(root: Path, extract: Path, out: Path) -> int:
@@ -195,21 +223,72 @@ def test_the_readout_values_follow_the_fixture(project, tmp_path):
 
 
 @pytest.mark.defect('review:12492:efce0cd8b094')
-def test_an_extract_with_no_sweep_verdict_leaves_the_red_main_row_unmeasured(project, tmp_path):
-    root, shas, extract = project
+@pytest.mark.parametrize('extra', [
+    pytest.param(lambda _shas: (), id='no-probe'),
+    pytest.param(lambda shas: [probe(100, shas['f2'], probe_rows.FAILSAFE)], id='only-a-failsafe-probe'),
+    pytest.param(
+        lambda shas: [probe(-60, shas['c0'], probe_rows.passed('orchestrator'))], id='only-a-probe-before-the-window',
+    ),
+])
+def test_an_extract_with_no_sweep_verdict_leaves_the_red_main_row_unmeasured(make_project, tmp_path, extra):
     # The retired main-tip sweep writes no verdict line; the lane's resource
     # audit lines are all that a post-deploy extract carries.
-    extract.write_text('\n'.join(line for line in journal(shas) if HARNESS not in line) + '\n', encoding='utf-8')
+    root, _shas, extract = make_project(extra, swept=False)
     out = tmp_path / 'canary.md'
 
     rc = run_readout(root, extract, out)
 
     text = out.read_text(encoding='utf-8')
     assert rc == 0
+    assert 'the window holds no main_probe answer' in text
     assert '| chain-attributed red-main episodes | not measured | = 0 | FALSE |' in text
     assert '| speculation accounting violations | 0 | = 0 | holds |' in text
     assert '- red-main episodes: not measured: the journal extract holds no main-tip sweep verdict' in text
     assert 'verifies started on red' not in text
+
+
+def test_an_inherited_probe_at_a_chain_landing_is_a_chain_attributed_red_main(make_project, tmp_path):
+    root, shas, extract = make_project(red_at_the_chain_landing_then_green, swept=False)
+    out = tmp_path / 'canary.md'
+
+    assert run_readout(root, extract, out) == 0
+
+    lines = out.read_text(encoding='utf-8').splitlines()
+    assert any(line.startswith('| chain-attributed red-main episodes | 1 | = 0 | FALSE |') for line in lines)
+    (episode,) = [line for line in lines if line.startswith(f'- first red {shas["f2"][:12]}')]
+    assert '(module orchestrator)' in episode
+    assert f'green {shas["d2"][:12]}' in episode
+    assert '- merge verifies started on red: 1 of 2 (50.0%), 0 failed' in lines
+    assert '- task verifies started on red: 2 of 2 (100.0%), 1 failed' in lines
+
+
+def test_a_window_whose_probes_all_passed_holds_the_red_main_row(make_project, tmp_path):
+    root, _shas, extract = make_project(
+        lambda shas: [probe(100, shas['f2'], probe_rows.passed('orchestrator'))], swept=False,
+    )
+    out = tmp_path / 'canary.md'
+    run_readout(root, extract, out)
+    assert '| chain-attributed red-main episodes | 0 | = 0 | holds |' in out.read_text(encoding='utf-8')
+
+
+@pytest.mark.parametrize(('extra', 'swept', 'sources', 'n_episodes'), [
+    pytest.param(lambda _shas: (), True, {'sweep'}, 1, id='sweep'),
+    pytest.param(red_at_the_chain_landing_then_green, False, {'probe'}, 1, id='probe'),
+    pytest.param(red_at_the_chain_landing_then_green, True, {'sweep', 'probe'}, 2, id='both'),
+])
+def test_the_red_main_section_names_the_sources_that_measured_main(
+    make_project, tmp_path, extra, swept, sources, n_episodes,
+):
+    root, _shas, extract = make_project(extra, swept=swept)
+    out = tmp_path / 'canary.md'
+    run_readout(root, extract, out)
+    lines = out.read_text(encoding='utf-8').splitlines()
+
+    (measured_from,) = [line for line in lines if line.startswith('- measured from: ')]
+    assert ('main-tip sweep' in measured_from) == ('sweep' in sources)
+    assert ('main-health probe' in measured_from) == ('probe' in sources)
+    assert sum(line.startswith('- first red ') for line in lines) == n_episodes
+    assert any(line.startswith(f'| chain-attributed red-main episodes | {n_episodes} |') for line in lines)
 
 
 def test_the_window_is_half_open(project, tmp_path):
