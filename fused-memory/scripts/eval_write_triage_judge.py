@@ -848,7 +848,8 @@ def main() -> int:
                         help='the judge system prompt the run is made under; '
                              'pre-psi is the pre-psi wording and psi the '
                              'prompt shipped from task 6149 until task 7155, '
-                             'each as an eval-side override. Recorded as '
+                             'and f3p the prompt shipped from task 7155 until '
+                             'task 15751, each as an eval-side override. Recorded as '
                              'provenance.judge_system_prompt_sha256 '
                              '(default: shipped)')
     parser.add_argument('--judge-model', dest='judge_model', default=None,
