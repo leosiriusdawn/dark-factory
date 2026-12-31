@@ -324,7 +324,7 @@ header guard this plan builds on).
 | `fk-479375564c2f` | medium | leaves α (evidence parsed), γ (hypothesis field) | `cast` ×2 unchanged; no hypothesis field |
 | `fk-755f786c32be` | medium | leaf ε | five hand-written header reads with four meanings (S3 κ 9173 unifies the read, not the meaning); `promote_to_l2` ignores the levels header |
 | `fk-48a76ee9f746` | high | leaf ε2 | `L2_AUTO_CLOSE_ALLOWLIST` rows (`superseded_main_sweep`, `self_cleared_infra`, `stale_task_scoped`) still authorise on presence-only regexes over the watcher's own text, and the executor gate reads the same rows; the server never asks the task store, though `create_server` takes `task_status_lookup` |
-| `fk-ece88b7661b7` | high | closed by ο, the denial (filed by the lead after ξ is done, §Not filed), on top of ε (parser, channel stamp, self-explaining refusal, no denial), μ and ν (identity deployed to every client) and ξ (the check, filed by the lead once ν is done and the fleet runs μ); the key is stamped on ο when it is filed | header-less callers keep full authority (the esc-2087-2 guarantee) and the server cannot tell an in-process call from an unidentified HTTP client |
+| `fk-ece88b7661b7` | high | closed by ο, the denial (filed by the lead after ξ is done, §Not filed), on top of ε (parser, channel stamp, self-explaining refusal, no denial), μ and ν (identity deployed to every client) and ξ (the check, filed by the lead once ν is done and the fleet runs task 15754's code, gate 15755); the key is stamped on ο when it is filed | header-less callers keep full authority (the esc-2087-2 guarantee) and the server cannot tell an in-process call from an unidentified HTTP client |
 | `fk-9c7ebc2b50b2` | low | leaf κ | 133 references in 32 `.py` files (measured at `ba17934861`), still mutable, two "historical" disclaimers (three at as_of) |
 | `fk-a65731424439` | medium | leaf η | 11 dashboard sites in 5 modules by the guard rule (the run's grep rule counted 12, including `memory_evals._OPEN_ESCALATION_STATUS`), four unknown-status behaviours unchanged |
 | `fk-89388166d3ca` | medium | leaf ζ | the 600 s / bypass / new-page claims unchanged |
@@ -370,9 +370,10 @@ header guard this plan builds on).
   to all existing projects before denying"). ε lands the parser, the channel stamp and the refusal's
   message with no denial; μ (dark-factory's own clients and every spawned agent) and ν (the other
   projects, an operator-sweep gate) deploy the identity; ξ, filed by the lead once ν is done and every
-  orchestrator and fused-memory runs μ, shows three days with no unidentified authority-bearing action; ο, the denial, is filed by the
-  lead only after ξ is done (R58's policy-flip rule). The escalation server runs inside each project's
-  orchestrator from the shared package, so the denial reaches a project when that orchestrator restarts.
+  orchestrator and fused-memory runs task 15754's code (gate 15755), shows three days with no
+  unidentified authority-bearing action; ο, the denial, is filed by the lead only after ξ is done
+  (R58's policy-flip rule). The escalation server runs inside each project's orchestrator from the
+  shared package, so the denial reaches a project when that orchestrator restarts.
   A client neither μ nor ν found loses its authority-bearing
   act with ε's self-explaining `identity_required` message, never an escalation: filings and reads stay open.
 
@@ -591,9 +592,10 @@ the denial ο, which follow ν, come after it. Any further such caller the sessi
 on the escalation, not edited, and the lead files it the same way before ξ.
 
 **ξ and ο — the check, then the denial (filed by the lead, §Not filed).** ξ is a deterministic predicate
-task: three days after μ and ν are done, `scripts/check_unidentified_escalation_actions.py` must find no
-unidentified authority-bearing act; a non-zero exit files `milestone_check_failed` and a human
-finds the client the deploy missed. ο turns ε's warning into the refusal: every `UNIDENTIFIED`
+task: three days after μ, ν and gate 15755 (the fleet runs task 15754's code) are done,
+`scripts/check_unidentified_escalation_actions.py` must find no unidentified authority-bearing act;
+a non-zero exit files `milestone_check_failed` and a human finds the client the deploy missed.
+ο turns ε's warning into the refusal: every `UNIDENTIFIED`
 authority-bearing act is refused `identity_required`, a header-less `promote_to_l2` included; the five
 esc-2087-2 test pins change, and the prose that promises the human channel full authority goes.
 
@@ -1476,7 +1478,7 @@ edge here rests only on a shared test file. `high` leaves (δ, ε, ε2, μ, ν) 
   `metadata.x_preauthorised_spawn = {ruled_by: 'human', ruled_on: '2026-11-12', ruling_ref:
   'plans/review-all-s2-typed-escalation-record-facts-prd.md::Rulings (sitting of 2026-11-12)',
   prompt_from: 'description'}`, the key S16 χ's watcher rule reads, so the watcher spawns the session in
-  attended and AFK posture alike. A resume marks the gate done and releases ξ.
+  attended and AFK posture alike. A resume marks the gate done; ξ also waits on gate 15755.
 - Signal: every project's escalation entry and every side checkout's sends the header (the escalation's
   per-repository sha list and side-checkout list); any other-repository HTTP caller of an
   authority-bearing tool the grep found is listed on the escalation.
@@ -1520,16 +1522,18 @@ code when ο lands.
 
 - **ξ — Check: no authority-bearing escalation act by an unidentified caller for three days
   after the identity deploy.** Trigger: ν is done (so ε's script exists, which `submit_task` validates
-  for a deterministic task's `before_done.script`, R58, and μ is merged) and every project's orchestrator
-  and fused-memory runs μ (`scripts/orchestrator-watchdog.py --report`), so the window never counts an
-  agent spawned by pre-μ code. `task_kind='deterministic'`,
+  for a deterministic task's `before_done.script`, R58, and μ is merged) and gate 15755 is resolved: every
+  project's orchestrator and fused-memory runs task 15754's code (`scripts/orchestrator-watchdog.py
+  --report`). A server on older code records no act, so a window over one exits 0 without having seen its
+  acts, and that false green would release ο. 15754's code contains μ, so the window never counts an agent
+  spawned by pre-μ code either. `task_kind='deterministic'`,
   `before_done: {kind: predicate, script: scripts/check_unidentified_escalation_actions.py,
   args: ['--window-secs', '259200', '--queue-dir', '<dark-factory>/data/reconciliation/escalations'],
   env: {DASHBOARD_KNOWN_PROJECT_ROOTS: <the host's project roots>},
   timeout_secs: 120}`, `metadata.milestone: {mode: delayed, after_secs: 259200}`, priority high,
-  `source: review-all`, `x_finding_run`, `prd_path`, `prd_task_label: ξ`, no finding key. Deps: μ, ν.
-  Leo's "a few days" read as three, confirmed by the lead (2026-11-13). Exit 0 → done; non-zero → a born-at-L2
-  `milestone_check_failed` names the queues and records, and a human finds the client the deploy missed,
+  `source: review-all`, `x_finding_run`, `prd_path`, `prd_task_label: ξ`, no finding key.
+  Deps: μ, ν, 15754, 15755. Leo's "a few days" read as three, confirmed by the lead (2026-11-13).
+  Exit 0 → done; non-zero → a born-at-L2 `milestone_check_failed` names the queues and records, and a human finds the client the deploy missed,
   fixes it and resumes (the check re-runs). It counts every successful authority-bearing act recorded by a
   server that runs task 15754's code; a header-less policy-class claim or release is refused, so it leaves
   none. Joins gate 6698.
