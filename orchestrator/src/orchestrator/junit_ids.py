@@ -8,6 +8,7 @@ __all__ = [
     'junit_classname_under',
     'junit_container',
     'junit_dotted_path',
+    'junit_id_container',
     'junit_spelling',
 ]
 
@@ -36,6 +37,18 @@ def junit_container(node_id: str) -> str:
     """The junit classname of *node_id* read as a module or class, when the rootdir is the id's root."""
     path, *names = node_id.partition('[')[0].split('::')
     return '.'.join([junit_dotted_path(path), *names])
+
+
+def junit_id_container(junit_id: str) -> str:
+    """A report's testcase id in :func:`junit_container`'s form, so the two compare whatever the parameters.
+
+    An id owned by a file path is a whole file that never ran: pytest writes no
+    classname for one, and under junit_family=xunit1 it writes the file instead.
+    """
+    owner, _, name = junit_id.partition('[')[0].partition('::')
+    if owner.endswith('.py'):
+        return junit_dotted_path(owner)
+    return f'{owner}.{name}' if name else owner
 
 
 def junit_classname_under(classname: str, containers: Collection[str]) -> bool:
