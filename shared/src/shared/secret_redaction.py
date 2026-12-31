@@ -55,6 +55,7 @@ __all__ = [
     'file_stamp',
     'preview_redaction',
     'redact_in_place',
+    'redact_json',
     'redaction_needles',
 ]
 
@@ -207,6 +208,16 @@ def redact_in_place(
     finally:
         temp.unlink(missing_ok=True)
     return result
+
+
+def redact_json(document: bytes, needles: Sequence[Needle]) -> bytes:
+    """One JSON *document* as :func:`redact_in_place` would leave a file that holds it.
+
+    Raises :class:`RedactionWouldCorruptJson` where that would report a refused line.
+    """
+    redacted = io.BytesIO()
+    _copy_lines(io.BytesIO(document), redacted.write, needles).raise_if_refused('a document in memory')
+    return redacted.getvalue()
 
 
 def preview_redaction(

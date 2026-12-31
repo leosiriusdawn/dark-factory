@@ -38,7 +38,7 @@ from orchestrator.verify_outcome_store import (
     record_worktree_session,
 )
 
-__all__ = ['discard_record_dir', 'ingest_record_dir', 'open_record_dir', 'records_exist']
+__all__ = ['discard_record_dir', 'ingest_record_dir', 'open_record_dir', 'record_dirs', 'records_exist']
 
 logger = logging.getLogger(__name__)
 
@@ -65,6 +65,12 @@ def open_record_dir(worktree: Path) -> Path | None:
         discard_record_dir(record_dir)
         return None
     return record_dir
+
+
+def record_dirs(worktree: Path) -> list[Path]:
+    """Every record dir opened in *worktree*, in name order; a worktree that never had one has none."""
+    root = worktree.joinpath(*_RECORD_ROOT)
+    return sorted(root.iterdir()) if root.exists() else []
 
 
 def records_exist(record_dir: Path) -> bool:

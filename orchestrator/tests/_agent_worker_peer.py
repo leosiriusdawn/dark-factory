@@ -1,0 +1,253 @@
+"""What an agent worker's tests put around it: the controller's half of the conversation, and the worker's machine."""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import hashlib
+import socket
+import uuid
+from collections.abc import AsyncIterator, Mapping
+from dataclasses import dataclass
+from pathlib import Path
+from types import MappingProxyType
+from typing import Any, TypeVar
+
+import pytest
+from _git_fixtures import RepoSeed, seed_repo
+from _scene_git import git
+from shared.backends import Backend
+from shared.billing_mode import BillingMode
+from shared.testing_sandbox import fake_sandbox_probes
+
+from orchestrator.agent_execution import AgentAttemptSpec, AttemptIdentity, LaunchInputs, RemotePins
+from orchestrator.agent_frame_stream import FrameStream
+from orchestrator.agent_protocol import (
+    Chunk,
+    Collect,
+    Frame,
+    FrameBase,
+    Heartbeat,
+    InputEntry,
+    InputKind,
+    InputManifest,
+    Inspect,
+    Prepare,
+    Received,
+    RequestRef,
+    Seal,
+    SealedManifest,
+    Side,
+    Start,
+    Status,
+    TransportPolicy,
+    protocol_identity,
+)
+from orchestrator.agent_worker_profiles import profile_for
+from orchestrator.agent_workspace import AgentWorkspace
+from orchestrator.agents import sandbox_dispatch
+from orchestrator.agents.codex_login import CodexAuth
+from orchestrator.agents.roles import REVIEWER_COMPREHENSIVE
+from orchestrator.session_mcp_registration import required_session_servers
+
+__all__ = [
+    'NO_INPUTS', 'PLAN_TEXT', 'Checkouts', 'Controller', 'WorkerHost', 'connected_streams', 'input_objects',
+    'review_spec', 'worker_host',
+]
+
+NO_INPUTS = InputManifest(entries=())
+NO_OBJECTS: Mapping[str, bytes] = MappingProxyType({})
+PLAN_TEXT = '{"steps": []}'
+
+_F = TypeVar('_F', bound=FrameBase)
+
+
+def review_spec(
+    *,
+    request_id: uuid.UUID | None = None,
+    generation: int = 1,
+    task_id: str = '42',
+    role: str = REVIEWER_COMPREHENSIVE.name,
+    profile: str = 'reviewer',
+    factory_sha: str = 'a' * 40,
+    base_sha: str = 'b' * 40,
+    tip_sha: str = 'c' * 40,
+    inputs: InputManifest = NO_INPUTS,
+    sandboxed: bool = True,
+    billing: BillingMode | None = BillingMode.POOL,
+    **launch: Any,
+) -> AgentAttemptSpec:
+    """The pinned spec of one review, as ``TaskWorkflow._invoke_session`` launches ``REVIEWER_COMPREHENSIVE``."""
+    role_policy = REVIEWER_COMPREHENSIVE
+    return AgentAttemptSpec(
+        identity=AttemptIdentity(
+            request_id=request_id or uuid.uuid4(), project_id='dark_factory', task_id=task_id,
+            claimant=f'run-1/{task_id}-abcd1234/pid=7', role=role,
+        ),
+        launch=LaunchInputs(**{
+            'prompt': 'Review this diff.', 'system_prompt': role_policy.system_prompt, 'output_schema': None,
+            'claude_md_in_system_prompt': False, 'backend': Backend.CLAUDE, 'model': role_policy.default_model,
+            'effort': 'high', 'codex_auth': CodexAuth.ANY, 'max_turns': role_policy.default_max_turns,
+            'max_budget_usd': role_policy.default_budget, 'timeout_seconds': 600.0, 'startup_grace_secs': 120.0,
+            'server_error_startup_grace_secs': 600.0, 'working_idle_secs': 900.0, 'absolute_cap_secs': 3600.0,
+            'session_id': str(uuid.uuid4()), 'resume_session_id': None,
+            'allowed_tools': tuple(role_policy.allowed_tools),
+            'disallowed_tools': tuple(role_policy.disallowed_tools),
+            'strict_mcp_config': role_policy.strict_mcp_scope,
+            'required_mcp_servers': required_session_servers(role_policy),
+            'spawn_env': {'CLAUDE_SPAWN_ROLE': role_policy.name, 'CLAUDE_SPAWN_TASK_ID': task_id},
+            **launch,
+        }),
+        sandboxed=sandboxed, billing=billing,
+        pins=RemotePins(
+            protocol=protocol_identity(), profile=profile, generation=generation, factory_sha=factory_sha,
+            base_sha=base_sha, tip_sha=tip_sha, input_digest=inputs.content_digest(),
+        ),
+    )
+
+
+@contextlib.asynccontextmanager
+async def connected_streams(policy: TransportPolicy | None = None) -> AsyncIterator[tuple[FrameStream, FrameStream]]:
+    """A controller's stream and a worker's stream, each the other's peer."""
+    policy = policy or TransportPolicy()
+    ours, theirs = socket.socketpair()
+    controller = FrameStream(*await asyncio.open_connection(sock=ours), side=Side.CONTROLLER, policy=policy)
+    worker = FrameStream(*await asyncio.open_connection(sock=theirs), side=Side.WORKER, policy=policy)
+    try:
+        yield controller, worker
+    finally:
+        await controller.close()
+        await worker.close()
+
+
+def input_objects(plan: str = PLAN_TEXT, iterations: str = '') -> tuple[InputManifest, dict[str, bytes]]:
+    """The manifest of a task's two files, and their bytes by digest."""
+    texts = {InputKind.PLAN: plan.encode(), InputKind.ITERATIONS: iterations.encode()}
+    entries = tuple(
+        InputEntry(kind=kind, size=len(data), sha256=hashlib.sha256(data).hexdigest()) for kind, data in texts.items())
+    return InputManifest(entries=entries), {hashlib.sha256(data).hexdigest(): data for data in texts.values()}
+
+
+class Controller:
+    """The controller's moves about *spec* on one connection, and every frame the worker answered with."""
+
+    def __init__(self, stream: FrameStream, spec: AgentAttemptSpec) -> None:
+        self.stream = stream
+        self.spec = spec
+        self.request = RequestRef.of(spec)
+        self.received: list[Received] = []
+
+    async def send(self, kind: type[Frame], *, payload: bytes = b'', **fields: Any) -> None:
+        await self.stream.send(kind, request=self.request, payload=payload, **fields)
+
+    async def prepare(self, manifest: InputManifest = NO_INPUTS, objects: Mapping[str, bytes] = NO_OBJECTS) -> None:
+        await self.send(Prepare, spec=self.spec)
+        await self.send_inputs(manifest, objects)
+
+    async def send_inputs(self, manifest: InputManifest, objects: Mapping[str, bytes]) -> None:
+        await self.send(
+            Chunk, object_sha256=manifest.content_digest(), offset=0, payload=manifest.canonical_json())
+        for sha256, data in objects.items():
+            if data:
+                await self.send(Chunk, object_sha256=sha256, offset=0, payload=data)
+
+    async def until(self, kind: type[_F]) -> _F:
+        """The worker's next *kind* frame; the frames before it are kept in ``received``."""
+        while (received := await self.stream.receive()) is not None:
+            self.received.append(received)
+            if isinstance(received.frame, kind):
+                return received.frame
+        raise AssertionError(f'the worker hung up after {self.kinds()} without a {kind.__name__}')
+
+    async def ask(self) -> Status:
+        await self.send(Inspect)
+        return await self.until(Status)
+
+    async def start(self, credential: str) -> None:
+        await self.send(Start, spec_digest=self.spec.content_digest(), credential=credential)
+
+    async def collect(self) -> tuple[SealedManifest, dict[str, bytes]]:
+        """The sealed manifest and the bytes of every file it names, each checked against its digest."""
+        await self.send(Collect)
+        manifest = (await self.until(Seal)).manifest
+        sizes = {entry.sha256: entry.size for entry in manifest.outputs}
+        objects = {sha256: bytearray() for sha256 in sizes}
+        while any(len(objects[sha256]) < size for sha256, size in sizes.items()):
+            chunk = await self.until(Chunk)
+            assert chunk.offset == len(objects[chunk.object_sha256])
+            objects[chunk.object_sha256] += self.received[-1].payload
+        for sha256, data in objects.items():
+            assert hashlib.sha256(data).hexdigest() == sha256
+        return manifest, {entry.path: bytes(objects[entry.sha256]) for entry in manifest.outputs}
+
+    def kinds(self) -> list[str]:
+        """What the worker said, in order, without its heartbeats."""
+        return [r.frame.kind for r in self.received if not isinstance(r.frame, Heartbeat)]
+
+
+@dataclass(frozen=True)
+class Checkouts:
+    """The controller's repository and the clone a worker owns, with the two commits a review is about."""
+
+    controller: Path
+    worker: Path
+    base: str
+    tip: str
+
+    @classmethod
+    def seed(cls, root: Path) -> Checkouts:
+        controller = seed_repo(root / 'controller', RepoSeed(files=(('lib.py', 'x = 1\n'),), message='base'))
+        base = git(controller, 'rev-parse', 'HEAD')
+        (controller / 'lib.py').write_text('x = 2\n')
+        git(controller, 'commit', '-qam', 'the change under review')
+        worker = root / 'worker-repository'
+        git(controller, 'clone', '-q', str(controller), str(worker))
+        return cls(controller, worker, base=base, tip=git(controller, 'rev-parse', 'HEAD'))
+
+    def spec(self, **overrides: Any) -> AgentAttemptSpec:
+        return review_spec(**{'base_sha': self.base, 'tip_sha': self.tip, **overrides})
+
+
+@dataclass(frozen=True)
+class WorkerHost:
+    """A worker's machine: its repository, a spool directory per attempt, and a sandbox that is always there."""
+
+    root: Path
+    checkouts: Checkouts
+
+    def workspace(self, spec: AgentAttemptSpec, *, repository: Path | None = None) -> AgentWorkspace:
+        directory = self.root / 'attempts' / str(spec.identity.request_id)
+        directory.mkdir(parents=True, exist_ok=True)
+        return AgentWorkspace(directory, repository or self.checkouts.worker, spec, profile_for(spec))
+
+    async def created(self, **overrides: Any) -> AgentWorkspace:
+        workspace = self.workspace(self.checkouts.spec(**overrides))
+        await workspace.create(self.inputs())
+        return workspace
+
+    def inputs(self) -> dict[InputKind, Path]:
+        plan, iterations = self.root / 'plan-object', self.root / 'iterations-object'
+        plan.write_text(PLAN_TEXT)
+        iterations.write_text('')
+        return {InputKind.PLAN: plan, InputKind.ITERATIONS: iterations}
+
+    def worktrees(self) -> list[str]:
+        listed = git(self.checkouts.worker, 'worktree', 'list', '--porcelain')
+        return [line.removeprefix('worktree ') for line in listed.splitlines() if line.startswith('worktree ')]
+
+    def task_branches(self) -> list[str]:
+        return git(
+            self.checkouts.worker, 'for-each-ref', '--format=%(refname:short)', 'refs/heads/task').split()
+
+    def in_lane(self, workspace: AgentWorkspace, *args: str) -> str:
+        return git(self.checkouts.worker, '-C', str(workspace.worktree), *args)
+
+
+@pytest.fixture
+def worker_host(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> WorkerHost:
+    home = tmp_path / 'home'
+    home.mkdir()
+    monkeypatch.setenv('HOME', str(home))
+    sandbox_dispatch.set_backend('auto')
+    fake_sandbox_probes(monkeypatch, landlock_ok=True, bwrap_ok=False)
+    return WorkerHost(tmp_path, Checkouts.seed(tmp_path))

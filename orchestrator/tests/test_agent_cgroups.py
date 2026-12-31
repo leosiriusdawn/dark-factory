@@ -34,6 +34,7 @@ from orchestrator.agent_cgroups import (
     SplitService,
     SweepOutcome,
     prepare_service_split,
+    worker_placement,
 )
 from orchestrator.agent_cgroups_config import AgentCgroupsConfig
 from orchestrator.config import OrchestratorConfig, apply_reload
@@ -128,6 +129,48 @@ class TestServiceSplit:
         assert isinstance(outcome, SplitRefusal)
         assert 'IsADirectoryError' in outcome.reason
         assert str(service_dir / SUBTREE_CONTROL) in outcome.reason
+
+
+class TestAWorkersPlacement:
+    """A remote worker measures its attempts in its own delegated unit, whatever that unit is called."""
+
+    @staticmethod
+    def _placement(root: Path, own: str) -> CgroupPlacement:
+        return worker_placement(
+            own, task_id='42', role='reviewer_comprehensive', cgroup_root=root, remove_child=remove_tree,
+            exit_settle_secs=0,
+        )
+
+    @pytest.mark.parametrize('tree', [
+        {'slices': ('user.slice', 'app.slice'), 'service': 'agent-worker@7.service'},
+        {'service': 'orchestrator-test.service'},
+    ], ids=['a-unit-of-another-name', 'an-orchestrators'])
+    def test_an_attempt_is_measured_in_a_child_of_its_delegated_unit(self, tmp_path: Path, tree) -> None:
+        unit_dir, own = split_service_tree(tmp_path, **tree)
+        placement = self._placement(tmp_path, own)
+
+        placed = placement.before_spawn()
+        assert placed.cgroup_dir.parent == unit_dir
+        assert placed.cgroup_dir.name.startswith(f'{AGENT_CHILD_PREFIX}42-reviewer-comprehensive-')
+        assert (unit_dir / SUBTREE_CONTROL).read_text() == '+memory'
+        seed_attempt(placed.cgroup_dir, cpu_usec=700, memory_peak=4096, populated=False)
+        reading = placement.after_attempt(placed)
+
+        assert (reading.cgroup_capture, reading.cpu_usec) == (CgroupCapture.EXIT, 700)
+        assert _agent_children(unit_dir) == []
+
+    def test_a_worker_outside_a_delegated_unit_says_why_it_measures_nothing(self, tmp_path: Path) -> None:
+        placement = self._placement(tmp_path, '/user.slice/user-1000.slice/session-3.scope')
+
+        with pytest.raises(AgentCgroupUnavailable, match='session-3.scope'):
+            placement.before_spawn()
+
+    def test_a_unit_without_the_memory_controller_says_why_it_measures_nothing(self, tmp_path: Path) -> None:
+        unit_dir, own = split_service_tree(tmp_path, service='agent-worker.service', controllers='cpu pids')
+
+        with pytest.raises(AgentCgroupUnavailable, match='memory controller'):
+            self._placement(tmp_path, own).before_spawn()
+        assert _agent_children(unit_dir) == []
 
 
 @pytest.fixture

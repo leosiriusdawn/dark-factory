@@ -21,15 +21,16 @@ import dataclasses
 import functools
 import hashlib
 import json
+import math
 import re
 import struct
 import uuid
-from collections.abc import Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass, field
 from enum import StrEnum
 from pathlib import PurePosixPath
 from types import MappingProxyType
-from typing import Annotated, Any, Final, Literal, NamedTuple, Self, TypeAlias
+from typing import Annotated, Any, Final, Literal, NamedTuple, Self, TypeAlias, TypeVar
 
 from pydantic import (
     AfterValidator,
@@ -92,18 +93,30 @@ class ProtocolViolation(Exception):
 
 @dataclass(frozen=True, kw_only=True)
 class TransportPolicy:
-    """The most one peer accepts from the other, in bytes."""
+    """What one peer accepts from the other: at most this many bytes, and at most this long a silence."""
 
     max_control_bytes: int = 16 * 2**20
     max_chunk_bytes: int = 2**20
     max_file_bytes: int = 256 * 2**20
     max_artifact_bytes: int = 2**30
-    """All of one attempt's output files together."""
+    """All of one attempt's input files together, and all of its output files together."""
+    heartbeat_secs: float = 10.0
+    """How often a peer with nothing else to say says so with a ``Heartbeat``."""
+    lease_secs: float = 30.0
+    """How long a peer may be silent before the other gives its connection up."""
 
     def __post_init__(self) -> None:
-        for limit in dataclasses.fields(self):
-            if getattr(self, limit.name) < 1:
-                raise ValueError(f'{limit.name} must be at least 1, got {getattr(self, limit.name)}')
+        for name in ('max_control_bytes', 'max_chunk_bytes', 'max_file_bytes', 'max_artifact_bytes'):
+            if getattr(self, name) < 1:
+                raise ValueError(f'{name} must be at least 1, got {getattr(self, name)}')
+        for name in ('heartbeat_secs', 'lease_secs'):
+            if not (math.isfinite(getattr(self, name)) and getattr(self, name) > 0):
+                raise ValueError(f'{name} must be a positive number of seconds, got {getattr(self, name)}')
+        if self.lease_secs < 2 * self.heartbeat_secs:
+            raise ValueError(
+                f'lease_secs={self.lease_secs} is shorter than two heartbeats '
+                f'(heartbeat_secs={self.heartbeat_secs}), so one late heartbeat would end it'
+            )
         for name in ('max_control_bytes', 'max_chunk_bytes'):
             if getattr(self, name) > _MAX_LENGTH:
                 raise ValueError(f'{name}={getattr(self, name)} does not fit the length field ({_MAX_LENGTH})')
@@ -125,10 +138,11 @@ class RequestRef(ContractRecord):
 
     @classmethod
     def of(cls, spec: AgentAttemptSpec) -> Self:
-        return cls(request_id=spec.identity.request_id, generation=_pins_of(spec).generation)
+        return cls(request_id=spec.identity.request_id, generation=pins_of(spec).generation)
 
 
-def _pins_of(spec: AgentAttemptSpec) -> RemotePins:
+def pins_of(spec: AgentAttemptSpec) -> RemotePins:
+    """What *spec* pins another machine to; a ``ValueError`` for one that never leaves this machine."""
     if spec.pins is None:
         raise ValueError(f'attempt {spec.identity.request_id} is not pinned, so it can only run where it was prepared')
     return spec.pins
@@ -163,7 +177,7 @@ class Phase(StrEnum):
     """One side refused the other; what became of the attempt is for a new connection to ask."""
 
 
-_ONCE_SEALED: Final = frozenset({Phase.SEALED, Phase.ACKNOWLEDGED, Phase.REAPED})
+ONCE_SEALED: Final = frozenset({Phase.SEALED, Phase.ACKNOWLEDGED, Phase.REAPED})
 """The phases in which the worker holds the digest of the manifest it sealed."""
 
 
@@ -171,6 +185,54 @@ class ProcessState(StrEnum):
     NOT_STARTED = 'not_started'
     RUNNING = 'running'
     EXITED = 'exited'
+
+
+# --- What an attempt starts from ---------------------------------------------
+
+
+class InputKind(StrEnum):
+    """An input file. The value is its name in ``artifacts.py::ARTIFACT_ROOTS``, so no entry carries a path."""
+
+    PLAN = 'plan.json'
+    ITERATIONS = 'iterations.jsonl'
+
+
+class InputEntry(ContractRecord):
+    kind: InputKind
+    size: int = Field(ge=0)
+    sha256: Sha256Hex
+
+
+class InputManifest(ContractRecord):
+    """The files an attempt starts from; ``RemotePins.input_digest`` is its ``content_digest``.
+
+    It travels as an object itself: its ``canonical_json``, whole, in the one
+    controller ``Chunk`` whose ``object_sha256`` is that digest, before any
+    object it names. An entry of size 0 needs no chunk.
+    """
+
+    entries: tuple[InputEntry, ...]
+
+    @model_validator(mode='after')
+    def _names_a_kind_once(self) -> Self:
+        kinds = [entry.kind for entry in self.entries]
+        if len(set(kinds)) != len(kinds):
+            raise ValueError('entries names a kind twice')
+        return self
+
+    @classmethod
+    def from_object(cls, data: bytes, sha256: str, policy: TransportPolicy) -> Self:
+        """The manifest whose object is *data*; a ``ProtocolViolation`` unless it is exactly the one *sha256* names."""
+        if (arrived := hashlib.sha256(data).hexdigest()) != sha256:
+            raise ProtocolViolation(
+                FaultCode.MISMATCHED_IDENTITY, f'the input manifest is {arrived}, expected {sha256}')
+        manifest = _parsed(data, cls.model_validate_json, what='the input manifest')
+        if manifest.canonical_json() != data:
+            raise ProtocolViolation(FaultCode.MALFORMED, 'the input manifest is not in its canonical form')
+        for entry in manifest.entries:
+            _require_length(f'input {entry.kind}', entry.size, policy.max_file_bytes)
+        _require_length('all inputs', sum(entry.size for entry in manifest.entries), policy.max_artifact_bytes)
+        return manifest
 
 
 # --- A sealed attempt --------------------------------------------------------
@@ -211,6 +273,8 @@ class ExitEvidence(StrEnum):
     """What shows that no process of the attempt is left."""
 
     CGROUP_EMPTY = 'cgroup_empty'
+    DESCENDANTS_GONE = 'descendants_gone'
+    """The supervisor adopts every orphan of the attempt, and has no descendant left."""
     PROCESS_GROUP_EMPTY = 'process_group_empty'
     NEVER_STARTED = 'never_started'
 
@@ -330,7 +394,7 @@ class Prepare(FrameBase):
 
     @model_validator(mode='after')
     def _is_pinned(self) -> Self:
-        _pins_of(self.spec)
+        pins_of(self.spec)
         return self
 
 
@@ -415,7 +479,8 @@ class Inspect(FrameBase):
 
 
 class Status(FrameBase):
-    """The answer to an ``Inspect``, or to a ``Start`` the worker had already acted on."""
+    """Where the attempt stands: the answer to an ``Inspect`` or to a ``Start`` the worker had already acted on,
+    and what a connection hears before the seal of an attempt it did not prepare."""
 
     kind: Literal['status'] = 'status'
     worker: WorkerIdentity
@@ -437,7 +502,7 @@ class Status(FrameBase):
             raise ValueError(f'phase {self.phase} is about a connection, not about the attempt')
         if (self.spec_digest is None) != (self.phase is Phase.NEW):
             raise ValueError(f'phase {self.phase} with spec_digest={self.spec_digest}')
-        if (self.manifest_digest is not None) != (self.phase in _ONCE_SEALED):
+        if (self.manifest_digest is not None) != (self.phase in ONCE_SEALED):
             raise ValueError(f'phase {self.phase} with manifest_digest={self.manifest_digest}')
         return self
 
@@ -504,9 +569,14 @@ _MAX_LENGTH: Final = 2**32 - 1
 
 @functools.cache
 def protocol_identity() -> ProtocolIdentity:
-    """This code's protocol. The fingerprint is a digest of the frames' JSON schema, without its prose."""
-    shape = json.dumps(_without_prose(_FRAMES.json_schema()), sort_keys=True, separators=(',', ':'))
+    """This code's protocol. The fingerprint is a digest of ``protocol_schema``."""
+    shape = json.dumps(protocol_schema(), sort_keys=True, separators=(',', ':'))
     return ProtocolIdentity(version=PROTOCOL_VERSION, fingerprint=hashlib.sha256(shape.encode()).hexdigest())
+
+
+def protocol_schema() -> dict[str, Any]:
+    """The JSON schema of everything peers parse, without its prose: the frames, and the manifest a chunk carries."""
+    return _without_prose({'frames': _FRAMES.json_schema(), 'input_manifest': InputManifest.model_json_schema()})
 
 
 def _without_prose(schema: Any) -> Any:
@@ -540,7 +610,7 @@ def _require_sendable(frame: Frame, payload: bytes, policy: TransportPolicy) -> 
     if isinstance(frame, Chunk) != bool(payload):
         raise ProtocolViolation(FaultCode.MALFORMED, f'a {frame.kind} frame with {len(payload)} payload bytes')
     if isinstance(frame, Prepare):
-        pinned = _pins_of(frame.spec).protocol
+        pinned = pins_of(frame.spec).protocol
         _require_same_protocol(pinned.version, pinned.fingerprint)
     if isinstance(frame, Seal):
         for entry in frame.manifest.outputs:
@@ -634,35 +704,39 @@ class FrameDecoder:
             return None
         control, payload = bytes(buffer[_PREFIX_SIZE:control_end]), bytes(buffer[control_end:end])
         del buffer[:end]
-        frame = _parse(control)
+        frame = _parsed(control, _FRAMES.validate_json, what='the control record')
         _require_sendable(frame, payload, self._policy)
         return Received(frame, payload)
 
 
-def _parse(control: bytes) -> Frame:
+_T = TypeVar('_T')
+
+
+def _parsed(data: bytes, validate: Callable[[bytes], _T], *, what: str) -> _T:
+    """*data* as the record *validate* reads, refused if it is not strict JSON; *what* names it in the refusal."""
     # The violation is raised outside the except blocks: a JSONDecodeError holds
     # the whole document, and an exception raised inside one would keep it.
     try:
-        json.loads(control, object_pairs_hook=_unique_keys, parse_constant=_refuse_constant)
-        return _FRAMES.validate_json(control)
+        json.loads(data, object_pairs_hook=_unique_keys, parse_constant=_refuse_constant)
+        return validate(data)
     except ProtocolViolation as refused:
         violation = ProtocolViolation(refused.code, refused.detail)
     except ValidationError as invalid:
         violation = _field_violation(invalid)
     except (ValueError, RecursionError) as unreadable:
-        violation = ProtocolViolation(FaultCode.MALFORMED, f'the control record is not JSON ({type(unreadable).__name__})')
+        violation = ProtocolViolation(FaultCode.MALFORMED, f'{what} is not JSON ({type(unreadable).__name__})')
     raise violation
 
 
 def _unique_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     keys = [key for key, _ in pairs]
     if len(set(keys)) != len(keys):
-        raise ProtocolViolation(FaultCode.DUPLICATE_KEY, 'an object in the control record repeats a key')
+        raise ProtocolViolation(FaultCode.DUPLICATE_KEY, 'a JSON object repeats a key')
     return dict(pairs)
 
 
 def _refuse_constant(name: str) -> None:
-    raise ProtocolViolation(FaultCode.MALFORMED, f'the control record holds {name}, which is not JSON')
+    raise ProtocolViolation(FaultCode.MALFORMED, f'{name} is not JSON')
 
 
 def _field_violation(invalid: ValidationError) -> ProtocolViolation:
@@ -702,9 +776,9 @@ _MOVES: Final[Mapping[tuple[type[FrameBase], Side], Mapping[Phase, Phase]]] = Ma
     (Cancel, Side.CONTROLLER): _stay(*_OPEN),
     (Inspect, Side.CONTROLLER): _stay(*_OPEN),
     (Status, Side.WORKER): _stay(*_OPEN),
-    (Seal, Side.WORKER): {**dict.fromkeys(_LAUNCHING, Phase.SEALED), **_stay(*_ONCE_SEALED)},
+    (Seal, Side.WORKER): {**dict.fromkeys(_LAUNCHING, Phase.SEALED), **_stay(*ONCE_SEALED)},
     (Collect, Side.CONTROLLER): _stay(Phase.SEALED, Phase.ACKNOWLEDGED),
-    (Chunk, Side.WORKER): _stay(*_ONCE_SEALED),
+    (Chunk, Side.WORKER): _stay(*ONCE_SEALED),
     (Acknowledge, Side.CONTROLLER): {Phase.SEALED: Phase.ACKNOWLEDGED, **_stay(Phase.ACKNOWLEDGED)},
     (Reap, Side.CONTROLLER): {Phase.ACKNOWLEDGED: Phase.REAPED, **_stay(Phase.REAPED)},
     **{(Heartbeat, side): _stay(*_OPEN) for side in Side},
@@ -714,7 +788,7 @@ _MOVES: Final[Mapping[tuple[type[FrameBase], Side], Mapping[Phase, Phase]]] = Ma
 
 def _facts_of(spec: AgentAttemptSpec) -> dict[str, Any]:
     """What *spec* settles about its attempt, by the ``Exchange`` field that holds it."""
-    pins = _pins_of(spec)
+    pins = pins_of(spec)
     return {
         'request': RequestRef.of(spec), 'spec_digest': spec.content_digest(), 'factory_sha': pins.factory_sha,
         'base_sha': pins.base_sha, 'input_digest': pins.input_digest,

@@ -4,13 +4,14 @@ from __future__ import annotations
 
 import json
 import os
-import sys
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+import _fake_review_cli
 import pytest
+from _fake_review_cli import FakeReview
 from _session_trigger_doubles import DIRECT_INVOKE_TRIGGER
 from _workflow_helpers import (
     ENC,
@@ -290,59 +291,6 @@ def test_the_spec_accepts_no_unknown_field() -> None:
     assert '/home/me' not in str(refused.value)
 
 
-# A stdlib-only stand-in for the claude CLI: it records how it was run, writes
-# the transcript the CLI would and, when told to, submits a review through
-# whatever verdict-tools server its --mcp-config names, over real MCP stdio.
-_FAKE_CLAUDE = '''#!{python}
-import json, os, pathlib, subprocess, sys
-
-state = pathlib.Path({state!r})
-argv, prompt = sys.argv[1:], sys.stdin.read()
-runs = state / 'runs.jsonl'
-earlier = len(runs.read_text().splitlines()) if runs.exists() else 0
-with runs.open('a') as log:
-    log.write(json.dumps({{'argv': argv, 'prompt': prompt}}) + chr(10))
-if earlier < {rejections}:
-    sys.exit('Error: Input must be provided either through stdin or as a prompt argument when using --print')
-
-def flag(name):
-    return argv[argv.index(name) + 1]
-
-session = flag('--session-id')
-transcript = pathlib.Path(os.environ['CLAUDE_CONFIG_DIR'], 'projects', {enc!r}, session + '.jsonl')
-transcript.parent.mkdir(parents=True, exist_ok=True)
-transcript.write_text(json.dumps({{
-    'type': 'assistant', 'sessionId': session, 'message': {{
-        'id': 'm1', 'role': 'assistant', 'model': 'claude-opus-5', 'content': [{{'type': 'text', 'text': 'ok'}}]}},
-}}) + chr(10))
-
-def submit_review():
-    server = json.loads(pathlib.Path(flag('--mcp-config')).read_text())['mcpServers']['verdict-tools']
-    child = subprocess.Popen(
-        [server['command'], *server['args']], env={{**os.environ, **server.get('env', {{}})}},
-        stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
-
-    def ask(request, method, params):
-        child.stdin.write(json.dumps({{'jsonrpc': '2.0', 'id': request, 'method': method, 'params': params}}) + chr(10))
-        child.stdin.flush()
-        if not any(json.loads(line).get('id') == request for line in child.stdout):
-            sys.exit('the verdict server closed before answering ' + method)
-
-    ask(1, 'initialize', {{
-        'protocolVersion': '2025-03-26', 'capabilities': {{}}, 'clientInfo': {{'name': 'fake', 'version': '1'}}}})
-    child.stdin.write(json.dumps({{'jsonrpc': '2.0', 'method': 'notifications/initialized'}}) + chr(10))
-    ask(2, 'tools/call', {{'name': 'submit_review_verdict', 'arguments': {{
-        'reviewer': 'reviewer_comprehensive', 'verdict': 'PASS', 'issues': [], 'summary': 'reviewed by the fake'}}}})
-    child.stdin.close()
-    child.wait()
-
-if {submits}:
-    submit_review()
-print(json.dumps({{
-    'type': 'result', 'subtype': 'success', 'is_error': False, 'result': 'submitted', 'session_id': session,
-    'num_turns': 1, 'total_cost_usd': 0.25, 'duration_ms': 5}}))
-'''
-
 _FAKE_CODEX = '''#!/bin/sh
 cat >/dev/null
 echo '{"type":"thread.started","thread_id":"codex-thread"}'
@@ -366,13 +314,6 @@ def _sent_and_received(spec: AgentAttemptSpec) -> AgentAttemptSpec:
     return received.frame.spec
 
 
-def _executable(path: Path, text: str) -> Path:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(text)
-    path.chmod(0o755)
-    return path
-
-
 @dataclass(frozen=True)
 class _Session:
     """A real workflow on a real lane, and every attempt its call site handed to the local executor."""
@@ -388,7 +329,7 @@ class _Session:
 
     @property
     def cli_runs(self) -> list[dict[str, Any]]:
-        return [json.loads(line) for line in (self.state / 'runs.jsonl').read_text().splitlines()]
+        return _fake_review_cli.cli_runs(self.state)
 
 
 @pytest.fixture
@@ -407,8 +348,8 @@ def start(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, code_default_config: 
     async def build(*, rejections: int = 0, submits: bool = False, **config: Any) -> _Session:
         state = tmp_path / 'cli-state'
         state.mkdir()
-        claude = _executable(tmp_path / 'bin' / 'claude', _FAKE_CLAUDE.format(
-            python=sys.executable, state=str(state), rejections=rejections, submits=submits, enc=ENC,
+        claude = _fake_review_cli.install(tmp_path / 'bin' / 'claude', FakeReview(
+            state=state, rejections=rejections, submits=submits, transcript_dir=ENC,
         ))
         monkeypatch.setenv('CLAUDE_BINARY', str(claude))
         monkeypatch.setenv('HOME', str(tmp_path / 'home'))
@@ -476,7 +417,7 @@ class TestTheWorkflowRunsItsAttemptsLocally:
     async def test_another_backend_still_runs_here(
         self, tmp_path: Path, start: Any, monkeypatch: pytest.MonkeyPatch,
     ) -> None:
-        _executable(tmp_path / 'path' / 'codex', _FAKE_CODEX)
+        _fake_review_cli.executable(tmp_path / 'path' / 'codex', _FAKE_CODEX)
         monkeypatch.setenv('PATH', f'{tmp_path / "path"}{os.pathsep}{os.environ["PATH"]}')
         session: _Session = await start(backends=BackendsConfig(implementer='codex'))
 
@@ -497,7 +438,7 @@ class TestTheWorkflowRunsItsAttemptsLocally:
         monkeypatch.setenv('ORCH_AGENT_HOSTS_FILE', str(roster))
         contacted = tmp_path / 'contacted'
         for tool in ('ssh', 'scp', 'sftp', 'rsync'):
-            _executable(tmp_path / 'path' / tool, f'#!/bin/sh\necho {tool} >>{contacted}\nexit 255\n')
+            _fake_review_cli.executable(tmp_path / 'path' / tool, f'#!/bin/sh\necho {tool} >>{contacted}\nexit 255\n')
         monkeypatch.setenv('PATH', f'{tmp_path / "path"}{os.pathsep}{os.environ["PATH"]}')
         session: _Session = await start()
 

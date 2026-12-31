@@ -89,12 +89,15 @@ class ContractRecord(BaseModel):
         hide_input_in_errors=True, revalidate_instances='always',
     )
 
-    def content_digest(self) -> str:
-        """sha256 of this record's canonical JSON; equal records have equal digests on every machine."""
-        canonical = json.dumps(
+    def canonical_json(self) -> bytes:
+        """This record's one spelling: equal records are the same bytes on every machine."""
+        return json.dumps(
             self.model_dump(mode='python'), default=_canonical, sort_keys=True, separators=(',', ':'),
-        )
-        return hashlib.sha256(canonical.encode()).hexdigest()
+        ).encode()
+
+    def content_digest(self) -> str:
+        """sha256 of ``canonical_json``."""
+        return hashlib.sha256(self.canonical_json()).hexdigest()
 
 
 def _canonical(value: object) -> object:
