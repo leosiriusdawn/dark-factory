@@ -64,6 +64,7 @@ from fused_memory.server.triage_observer import (
     receipt_of,
     settings_digest,
 )
+from fused_memory.services.triage_control_store import TriageControlUnavailable
 from fused_memory.services.triage_evidence import (
     EpochState,
     GapReason,
@@ -1619,6 +1620,21 @@ async def _counted_gaps(store: TriageStore, epoch: EpochState) -> dict[GapReason
     return {reason: count for reason, count in (await store.gap_counts(epoch.epoch_id)).items() if count}
 
 
+class _BusyScope:
+    """A ``scope_of`` over a control store that cannot answer until :meth:`release`, then frozen over PROJECT."""
+
+    def __init__(self) -> None:
+        self._busy = True
+
+    def release(self) -> None:
+        self._busy = False
+
+    async def __call__(self, epoch_id: str) -> frozenset[str] | None:
+        if self._busy:
+            raise TriageControlUnavailable(UnavailableReason.BUSY, 'freeze')
+        return frozenset({PROJECT})
+
+
 class TestEpochScope:
     """An epoch enrolls only the projects it was frozen over; a write elsewhere is counted once as an exclusion."""
 
@@ -1750,6 +1766,76 @@ class TestEpochScope:
         finally:
             await observer.aclose()
         assert await _counted_gaps(store, epoch) == {GapReason.MISSING_OFFER: 1}
+
+    @pytest.mark.asyncio
+    async def test_a_dropped_write_waits_out_an_unreadable_scope_and_keeps_its_own_reason(
+        self, live: tuple[TriageStore, EpochState], journal: WriteJournal, reader: ParentReader, clock: SettableClock,
+    ):
+        store, epoch = live
+        scope = _BusyScope()
+        observer = _observer(
+            store, journal, reader, clock=clock, settle_grace=GRACE, handoff_capacity=1, scope_of=scope,
+        )
+        try:
+            queued = observer.offer(capture('wk-queued'))
+            dropped = observer.offer(capture('wk-dropped'))
+            await _drain(observer)
+
+            status = observer.status()
+            # One for the queued write's flush of the drop, one for the queued write itself.
+            assert (status.errors, status.store_faults) == (2, 0)
+            assert status.running
+            assert status.drops_pending_record == 1
+            for op in (queued, dropped):
+                await journal_write_op(journal, op)
+                await journal_intent(journal, op, status=Mem0IntentStatus.COMPLETED, memory_ids=(f'mem-{op}',))
+            clock.advance(GRACE * 2)
+
+            held = await observer.audit_journal(50)
+
+            assert (held.scanned, held.gaps) == (0, {})
+            status = observer.status()
+            assert (status.errors, status.drops_pending_record) == (3, 1)
+            assert await _counted_gaps(store, epoch) == {}
+            assert WatermarkSource.JOURNAL not in await store.watermarks(epoch.epoch_id)
+
+            scope.release()
+            judged = await observer.audit_journal(50)
+            again = await observer.audit_journal(50)
+
+            assert (judged.scanned, judged.gaps) == (2, {GapReason.MISSING_OFFER: 1})
+            assert (again.scanned, again.gaps) == (0, {})
+            status = observer.status()
+            assert (status.errors, status.drops_pending_record) == (3, 0)
+            assert await _counted_gaps(store, epoch) == {GapReason.HANDOFF_FULL: 1, GapReason.MISSING_OFFER: 1}
+        finally:
+            await observer.aclose()
+
+    @pytest.mark.asyncio
+    async def test_an_audit_that_cannot_read_the_scope_raises_and_judges_nothing(
+        self, live: tuple[TriageStore, EpochState], journal: WriteJournal, reader: ParentReader, clock: SettableClock,
+    ):
+        """With no drop to wait for, the failure reaches the caller: it is not an epoch without a freeze."""
+        store, epoch = live
+        scope = _BusyScope()
+        observer = _observer(store, journal, reader, clock=clock, settle_grace=GRACE, scope_of=scope)
+        try:
+            await journal_write_op(journal, 'op-owed')
+            await journal_intent(journal, 'op-owed', status=Mem0IntentStatus.COMPLETED, memory_ids=('mem-owed',))
+            clock.advance(GRACE * 2)
+
+            with pytest.raises(TriageControlUnavailable):
+                await observer.audit_journal(50)
+
+            assert WatermarkSource.JOURNAL not in await store.watermarks(epoch.epoch_id)
+
+            scope.release()
+            judged = await observer.audit_journal(50)
+
+            assert (judged.scanned, judged.gaps) == (1, {GapReason.MISSING_OFFER: 1})
+            assert await _counted_gaps(store, epoch) == {GapReason.MISSING_OFFER: 1}
+        finally:
+            await observer.aclose()
 
 
 class TestCloseDuringAudit:
