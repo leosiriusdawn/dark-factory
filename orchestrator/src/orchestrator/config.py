@@ -886,8 +886,6 @@ class StarvationWatchdogConfig(BaseModel):
     observed while the task was a dispatch candidate, so age alone, which
     every task in a deep backlog has, never fires (esc-4851-3).
 
-    - ``dual`` — at least ``skip_threshold`` top-candidate skips AND an
-      eligibility age of at least ``idle_secs``.
     - ``lock_refused`` — at least ``skip_threshold`` scans in which the task
       was refused its locks while a LOWER-ranked candidate dispatched, AND an
       eligibility age of at least ``idle_only_secs``.  A task the scan never
@@ -895,7 +893,7 @@ class StarvationWatchdogConfig(BaseModel):
       ``idle_only`` backstop of task 2755.
     - ``park_blocked`` — the task owns a live park, one of whose modules is
       held by another task, for at least ``park_blocked_age_secs``.  It takes
-      precedence over the other two and never pins.
+      precedence over ``lock_refused`` and never pins.
     - ``heal_blocked_by_merge_waiter`` — a main-health fix's live park waits
       on a module held by a task whose merge request waits, undecided, in a
       halted merge lane, for at least ``heal_blocked_by_merge_waiter_age_secs``
@@ -906,8 +904,8 @@ class StarvationWatchdogConfig(BaseModel):
     (``data/orchestrator/scheduler_eligibility.db``).  It survives restarts and
     transient candidacy gaps, so a restart cannot stamp an alarm cohort.
 
-    Consequence: a ``dual`` or ``lock_refused`` firing on a task with no
-    overrides row auto-pins it (``source='starvation_watchdog'``, TTL
+    Consequence: a ``lock_refused`` firing on a task with no overrides
+    row auto-pins it (``source='starvation_watchdog'``, TTL
     ``auto_pin_ttl_secs``), at most ``auto_pin_max_concurrent`` at a time, with
     an INFO trail; firings beyond the cap file no per-task escalation, only one
     shared level-1 escalation naming the capped cohort.  A task still pending
@@ -937,36 +935,36 @@ class StarvationWatchdogConfig(BaseModel):
         default=50,
         ge=1,
         description=(
-            'Count threshold of the stuck signal, for BOTH gates that count: '
-            'top-candidate skips (dual gate) and rank-relative lock refusals '
-            '(lock_refused gate).  Must be >= 1.  Crossing it alone never fires: '
-            'the gate\'s eligibility-age floor must also be crossed.'
+            'Rank-relative lock refusals the lock_refused gate needs: scans in '
+            'which the task was refused its locks while a lower-ranked candidate '
+            'dispatched.  Must be >= 1.  Crossing it alone never fires: the '
+            'eligibility-age floor idle_only_secs must also be crossed.'
         ),
     )
-    idle_secs: float = Field(
-        default=259200.0,
-        gt=0,
+    idle_secs: float | None = Field(
+        default=None,
+        deprecated=True,
         description=(
-            'Eligibility-age floor of the dual gate, in wall-clock seconds since '
-            'the task first became a dispatch candidate (a durable anchor that '
-            'survives restarts and transient candidacy gaps).  Must be > 0.  '
-            'Default 259200s (72h): archive analysis of 209 prior firings showed '
-            'max starving duration was 5.8h and sibling-project reify tasks '
-            'legitimately wait ~48h on locks, so 72h isolates genuine multi-day '
-            'wedges without false-positive noise.'
+            'Deprecated (task 15759): no longer read; kept so an existing config '
+            'still loads.  Delete it from the config.  idle_only_secs is the '
+            'eligibility-age floor.'
         ),
     )
     idle_only_secs: float = Field(
         default=259200.0,
         gt=0,
         description=(
-            'Eligibility-age floor of the lock_refused gate.  The name is kept '
-            'for config compatibility: the gate it once controlled fired on age '
-            'ALONE and so fired on every low/medium task in a deep backlog '
-            '(esc-4851-3).  It now also needs skip_threshold scans in which the '
-            'task was refused its locks while a lower-ranked candidate '
-            'dispatched.  Must be > 0 and >= idle_secs (enforced by a '
-            'model_validator).  Default 259200s (72h) == idle_secs default.'
+            'Eligibility-age floor of the lock_refused gate, in wall-clock '
+            'seconds since the task first became a dispatch candidate (a durable '
+            'anchor that survives restarts and transient candidacy gaps).  The '
+            'name is kept for config compatibility: the gate it once controlled '
+            'fired on age ALONE and so fired on every low/medium task in a deep '
+            'backlog (esc-4851-3).  It now also needs skip_threshold scans in '
+            'which the task was refused its locks while a lower-ranked candidate '
+            'dispatched.  Must be > 0.  Default 259200s (72h): archive analysis '
+            'of 209 prior firings showed max starving duration was 5.8h and '
+            'sibling-project reify tasks legitimately wait ~48h on locks, so 72h '
+            'isolates genuine multi-day wedges without false-positive noise.'
         ),
     )
     park_blocked_age_secs: float = Field(
@@ -1018,13 +1016,15 @@ class StarvationWatchdogConfig(BaseModel):
     )
 
     @model_validator(mode='after')
-    def _reject_idle_only_below_idle(self) -> 'StarvationWatchdogConfig':
-        if self.idle_only_secs < self.idle_secs:
-            raise ValueError(
-                f'StarvationWatchdogConfig.idle_only_secs ({self.idle_only_secs}) '
-                f'must be >= idle_secs ({self.idle_secs}); an idle-only backstop '
-                'narrower than the dual-gate idle component would silently pre-empt '
-                'the skip path for all tasks.  Set idle_only_secs >= idle_secs.'
+    def _warn_idle_secs_is_retired(self) -> 'StarvationWatchdogConfig':
+        # Plain access to a deprecated field raises pydantic's DeprecationWarning.
+        idle_secs = self.__dict__['idle_secs']
+        if idle_secs is not None:
+            logger.warning(
+                'starvation_watchdog.idle_secs (%s) has no effect and can be '
+                'deleted from the config: the gate it set the age floor for is '
+                'gone.  The live age floor is starvation_watchdog.idle_only_secs (%s).',
+                idle_secs, self.idle_only_secs,
             )
         return self
 

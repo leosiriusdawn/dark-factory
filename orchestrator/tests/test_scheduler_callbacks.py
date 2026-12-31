@@ -180,7 +180,7 @@ class TestConstructorInjectedHooksFire:
         config = OrchestratorConfig(
             max_per_module=1,
             starvation_watchdog=StarvationWatchdogConfig(
-                enabled=True, skip_threshold=3, idle_secs=100.0, idle_only_secs=100.0,
+                enabled=True, skip_threshold=3, idle_only_secs=100.0,
             ),
         )
         scheduler = Scheduler(
