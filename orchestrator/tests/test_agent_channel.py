@@ -589,7 +589,8 @@ class TestCollecting:
                 await poll_responsive(staging.writing.is_set, label='the first write')
                 for _ in range(cancellations):
                     receiving.cancel()
-                    await asyncio.wait({receiving}, timeout=0.05)
+                    for _ in range(20):  # Many more turns of the loop than a cancellation takes to arrive.
+                        await asyncio.sleep(0)
                 heard_early = receiving.done()
             finally:
                 staging.may_finish.set()
