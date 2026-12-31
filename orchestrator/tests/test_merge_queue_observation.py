@@ -47,6 +47,8 @@ from orchestrator.event_store import EventStore, EventType
 from orchestrator.git_ops import GitOps
 from orchestrator.merge_lane.observation import ChainBuild, read_merge_observation
 from orchestrator.merge_lane.types import MergeOutcome, MergeRequest
+from orchestrator.merge_test_schedule.model import Mode
+from orchestrator.merge_test_schedule_config import MergeTestScheduleConfig
 from orchestrator.verify import VerifyResult
 from orchestrator.verify_categories import INFRA_TRANSIENT_CATEGORIES
 from orchestrator.verify_runner import make_flock_contention_result
@@ -285,6 +287,20 @@ async def test_a_local_fail_adopted_over_a_remote_green_writes_one_red_row(tmp_p
     [row] = rows
     assert row['data']['facts']['evidence'] == 'red'
     assert _facts(row).host == 'local'
+
+
+async def test_a_scheduled_remote_verdicts_row_names_the_host_its_verify_ran_on(tmp_path: Path) -> None:
+    outcome, rows, _ = await _solo(
+        tmp_path, FakeVerifier(), remote_runners=(FakeRemoteRunner('laptop'),),
+        verify_host_policy='prefer_remote', verify_cross_check_remote_green=False,
+        merge_test_schedule=MergeTestScheduleConfig(mode=Mode.LOG),
+    )
+
+    assert outcome.status == 'done'
+    store = EventStore(db_path=tmp_path / 'events.db', run_id='readback')
+    [verify] = store.fetch_recent_events_by_type(EventType.merge_verify, limit=100)
+    [row] = rows
+    assert (_facts(row).host, verify['data']['runner']) == ('laptop', 'laptop')
 
 
 async def test_a_red_row_names_its_failing_test(tmp_path: Path) -> None:

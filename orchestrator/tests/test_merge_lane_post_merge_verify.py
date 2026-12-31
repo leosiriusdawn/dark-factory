@@ -59,6 +59,8 @@ from orchestrator.merge_lane.types import (
     TerminalOutcomeRecord,
 )
 from orchestrator.merge_lane.verify_failure_outcome import TRANSIENT_INFRA_REASON_PREFIX
+from orchestrator.merge_test_schedule.model import Mode
+from orchestrator.merge_test_schedule_config import MergeTestScheduleConfig
 from orchestrator.merge_verify_facts import ChainMembers, MergeVerifyDispatchFacts, RunnerReason
 from orchestrator.narrow_gate_class import MergeGateResolution, MissReason
 from orchestrator.narrow_gate_plan import NarrowGateDecision, planned_commands
@@ -69,6 +71,7 @@ from orchestrator.verify import (
     narrow_merge_gate_decision,
     seed_main_baseline,
 )
+from orchestrator.verify_categories import FailureCategory
 from orchestrator.verify_cmd import parse_config_command, render
 from orchestrator.verify_evidence import module_leg_unit
 from orchestrator.verify_plan import PlannedRun, ScopeKind, VerifyPlan
@@ -139,6 +142,13 @@ async def _merged_scene(repo: Path, config: OrchestratorConfig, files: dict[str,
     return _Scene(git_ops, req, merged.merge_worktree, merged.merge_commit)
 
 
+def _schedule_in_log_mode(scene: _Scene, **config: Any) -> None:
+    """Plan *scene*'s verify on the rotating test schedule, which rebuilds its verdict with the plan's record."""
+    scene.req = replace(scene.req, config=scene.req.config.model_copy(update={
+        'merge_test_schedule': MergeTestScheduleConfig(mode=Mode.LOG), **config,
+    }))
+
+
 @pytest_asyncio.fixture
 async def scene(tmp_path: Path) -> _Scene:
     repo = seed_repo(tmp_path / 'repo')
@@ -161,6 +171,18 @@ class _ScriptedRemote(FakeRemoteRunner):
         self.calls.append(merge_sha)
         self.specs.append(spec)
         return self.result
+
+
+class _SequencedRemote(FakeRemoteRunner):
+    """A remote verify host that answers *results* in turn, one per verify."""
+
+    def __init__(self, *results: VerifyResult) -> None:
+        super().__init__('laptop')
+        self._results = iter(results)
+
+    async def run_merge_verify(self, merge_sha: str, spec: Any) -> VerifyResult:
+        self.calls.append(merge_sha)
+        return next(self._results)
 
 
 class _EvidencingRemote(_ScriptedRemote):
@@ -562,6 +584,80 @@ class TestVerdictSink:
 
 
 @pytest.mark.asyncio
+class TestTheHostOfARebuiltVerdict:
+    """A scheduled verify's verdict is rebuilt with the schedule's record; its facts still name the host that ran it."""
+
+    @pytest.mark.parametrize(
+        ('script', 'evidence'),
+        [
+            pytest.param(passes(), Evidence.PASS, id='pass'),
+            pytest.param(fails(category='test_failure', summary='2 failed'), Evidence.RED, id='red'),
+        ],
+    )
+    async def test_a_remote_verdict_names_the_remote(
+        self, scene: _Scene, script: VerifyScript, evidence: Evidence,
+    ) -> None:
+        _schedule_in_log_mode(scene, verify_cross_check_remote_green=False)
+        verdicts = _Verdicts()
+
+        await scene.verify(FakeVerifier(), runner=_ScriptedRemote(script.result), verdict_sink=verdicts)
+
+        facts, result = verdicts.only()
+        assert result.schedule_dispatch is not None
+        assert (facts.evidence, facts.host) == (evidence, 'laptop')
+
+    async def test_a_remote_pass_an_agreeing_anchor_leaves_standing_names_the_remote(self, scene: _Scene) -> None:
+        _schedule_in_log_mode(scene)
+        verdicts = _Verdicts()
+        anchor = FakeVerifier(passes())
+
+        await scene.verify(anchor, runner=FakeRemoteRunner('laptop'), verdict_sink=verdicts)
+
+        assert anchor.verified == [TASK_ID]
+        facts, result = verdicts.only()
+        assert result.schedule_dispatch is not None
+        assert (facts.evidence, facts.host) == (Evidence.PASS, 'laptop')
+
+    async def test_an_anchor_fail_adopted_over_a_remote_pass_is_local(self, scene: _Scene) -> None:
+        _schedule_in_log_mode(scene)
+        verdicts = _Verdicts()
+
+        await scene.verify(
+            FakeVerifier(fails(category='test_failure', summary='red on the anchor')),
+            runner=FakeRemoteRunner('laptop'), escalation_queue=RecordingEscalations(), verdict_sink=verdicts,
+        )
+
+        facts, result = verdicts.only()
+        assert result.schedule_dispatch is not None
+        assert result.summary == 'red on the anchor'
+        assert (facts.evidence, facts.host) == (Evidence.RED, 'local')
+
+    async def test_a_verify_handed_no_remote_is_local(self, scene: _Scene) -> None:
+        _schedule_in_log_mode(scene)
+        verdicts = _Verdicts()
+
+        await scene.verify(FakeVerifier(passes()), verdict_sink=verdicts)
+
+        facts, result = verdicts.only()
+        assert result.schedule_dispatch is not None
+        assert facts.host == 'local'
+
+    async def test_a_remote_red_retried_green_on_the_remote_names_the_remote(self, scene: _Scene) -> None:
+        _schedule_in_log_mode(scene, verify_cross_check_remote_green=False)
+        verdicts = _Verdicts()
+        remote = _SequencedRemote(
+            fails(category=FailureCategory.ENV_TRANSIENT, summary='infra').result, passes().result,
+        )
+
+        await scene.verify(FakeVerifier(), runner=remote, verdict_sink=verdicts)
+
+        assert remote.calls == [scene.merge_sha, scene.merge_sha]
+        facts, result = verdicts.only()
+        assert result.schedule_dispatch is not None
+        assert (facts.evidence, facts.host) == (Evidence.PASS, 'laptop')
+
+
+@pytest.mark.asyncio
 class TestOneInfraPredicateForTheFactsAndTheOutcome:
     async def test_a_spent_enospc_budget(self, scene: _Scene) -> None:
         verdicts = _Verdicts()
@@ -766,6 +862,19 @@ class TestNarrowMergeGate:
         assert (event['resolution'], event['decided'], event['miss_reason'], event['commands']) == (
             'full_gate', 'full_gate', MissReason.CODE_CHANGED, None,
         )
+
+    async def test_a_scheduled_code_merge_records_the_remote_that_verified_it(self, lane: _NarrowLane) -> None:
+        scene, base = await lane.merge({SOURCE: '"""Module."""\nx = 2\n'})
+        _schedule_in_log_mode(scene)
+        verdicts = _Verdicts()
+
+        await lane.verify(
+            scene, narrow_gate_base=base, runner=_ScriptedRemote(passes().result), verdict_sink=verdicts,
+        )
+
+        assert verdicts.only()[1].schedule_dispatch is not None
+        [event] = lane.resolutions()
+        assert (event['resolution'], event['runner']) == ('full_gate', 'laptop')
 
     async def test_a_trivial_pass_never_feeds_the_shadow(self, lane: _NarrowLane) -> None:
         scene, _base = await lane.merge({'pyproject.toml': '[project]\nname = "x"\n'})
