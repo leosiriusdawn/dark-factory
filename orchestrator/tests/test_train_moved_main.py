@@ -2,7 +2,7 @@
 
 Task 5070.  Every scenario drives a real three-member train through the
 production lane over a real git repo.  The members are stacked by
-``GitOps.stack_train_branches``, and main is moved from inside the merge verify, which is the window
+``_stacked_repo.stack_branches``, and main is moved from inside the merge verify, which is the window
 in which a direct commit or a queued landing really moves it.
 """
 from __future__ import annotations
@@ -33,6 +33,7 @@ from _moved_main_scene import (
     shared_lines_at,
 )
 from _recording_event_store import _RecordingEventStore
+from _stacked_repo import stack_branches
 from shared.branch_names import QueuedBranch
 
 from orchestrator.config import OrchestratorConfig
@@ -87,8 +88,7 @@ async def _stacked_train_scene(tmp_path: Path, **config_overrides: Any) -> _Scen
     worktrees = {
         member: await _member_worktree(seeded.git_ops, member) for member in _MEMBERS
     }
-    stacked = await seeded.git_ops.stack_train_branches(list(_MEMBERS))
-    assert stacked.survivors == list(_MEMBERS), stacked
+    await stack_branches(seeded.git_ops, *_MEMBERS)
     return _Scene(
         repo=seeded.repo, git_ops=seeded.git_ops, config=seeded.config,
         tip_worktree=worktrees[_TIP],

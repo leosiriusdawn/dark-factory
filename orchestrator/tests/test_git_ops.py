@@ -68,7 +68,6 @@ from orchestrator.git_ops import (
     MergeParkError,
     MergeParkLockContentionError,
     TrainMembership,
-    TrainStackResult,
     WorktreeConflictError,
     WorktreeInfo,
     _assert_no_conflict_markers,
@@ -593,29 +592,6 @@ async def _build_conflict_pair(root: Path) -> ConflictPairFacts:
 
 CONFLICT_PAIR_SCENE = GitScene(
     name='git-ops-conflicting-branch-pair', build=_build_conflict_pair, facts=ConflictPairFacts,
-)
-
-
-@dataclass(frozen=True)
-class StackAnchorFacts:
-    """Train anchor task/<anchor> (via _make_member) writing *file* = *content* off main."""
-
-    anchor: str
-    file: str
-    content: str
-
-
-async def _build_stack_anchor(root: Path) -> StackAnchorFacts:
-    build_repo(root, README_SEED)
-    git_ops = GitOps(_default_git_config(), root)
-    git_ops.worktree_base.mkdir(parents=True, exist_ok=True)
-    facts = StackAnchorFacts(anchor='anchor', file='foo.txt', content='version: alpha\n')
-    await _make_member(git_ops, facts.anchor, 'main', facts.file, facts.content)
-    return facts
-
-
-STACK_ANCHOR_SCENE = GitScene(
-    name='git-ops-stack-anchor-foo', build=_build_stack_anchor, facts=StackAnchorFacts,
 )
 
 
@@ -9116,9 +9092,8 @@ async def _make_member(
     """Create branch task/<name> off base_ref, write filename, commit.
 
     Returns the worktree path (git_ops.worktree_base/<name>).  Used by
-    TestRebaseOntoArbitraryRef, TestStackTrainBranchesHappyPath, and
-    TestStackTrainBranchesConflictEject — all need a branch with a single-file
-    edit off an arbitrary base ref.  Mirrors the make_stacked_member helper in
+    TestRebaseOntoArbitraryRef, which needs branches with a single-file edit
+    off an arbitrary base ref.  Mirrors the make_stacked_member helper in
     test_atomic_train_merge.py.
     """
     full_branch = f'{git_ops.config.branch_prefix}{name}'
@@ -9214,174 +9189,6 @@ class TestRebaseOntoArbitraryRef:
         # Worktree must be clean — rebase was aborted.
         # git status exits 0 even mid-rebase so we check the gitdir directly.
         await _assert_no_rebase_in_progress(feature_wt)
-
-
-# ---------------------------------------------------------------------------
-# step-3: stack_train_branches happy path (all members survive)
-# ---------------------------------------------------------------------------
-
-
-@pytest.mark.asyncio
-class TestStackTrainBranchesHappyPath:
-    """stack_train_branches happy path: anchor + two non-conflicting members.
-
-    Currently RED: TrainStackResult and stack_train_branches do not exist.
-    """
-
-    async def test_all_members_survive_stackable_edits(
-        self, git_ops: GitOps, git_repo: Path,
-    ):
-        """Three branches off main each editing a different file.
-
-        Expected: TrainStackResult(survivors=['A','B','C'], ejected=[])
-        and the tip worktree (C) contains fileA, fileB, and fileC.
-        """
-        git_ops.worktree_base.mkdir(parents=True, exist_ok=True)
-        main_ref = 'main'
-
-        # Anchor: edits fileA
-        await _make_member(git_ops, 'A', main_ref, 'fileA.txt', 'content A\n')
-        # Member B: edits fileB (independent of A)
-        await _make_member(git_ops, 'B', main_ref, 'fileB.txt', 'content B\n')
-        # Member C: edits fileC (independent of A and B)
-        await _make_member(git_ops, 'C', main_ref, 'fileC.txt', 'content C\n')
-
-        result = await git_ops.stack_train_branches(['A', 'B', 'C'])
-
-        assert isinstance(result, TrainStackResult)
-        assert result.survivors == ['A', 'B', 'C']
-        assert result.ejected == []
-
-        # The tip worktree (C) must carry all three files.
-        tip_wt = git_ops.worktree_base / 'C'
-        assert (tip_wt / 'fileA.txt').exists(), 'tip must contain fileA (from anchor)'
-        assert (tip_wt / 'fileB.txt').exists(), 'tip must contain fileB (from B)'
-        assert (tip_wt / 'fileC.txt').exists(), 'tip must contain fileC (own commit)'
-
-
-# ---------------------------------------------------------------------------
-# step-5: conflict-eject + re-link + clean-abort
-# ---------------------------------------------------------------------------
-
-
-@pytest.mark.asyncio
-class TestStackTrainBranchesConflictEject:
-    """Conflict-eject: member with conflicting edits is ejected; branch left clean.
-
-    Currently RED: step-4 always returns ejected=[] (no conflict detection).
-    """
-
-    async def test_tail_conflict_eject(
-        self, scene_ops: SceneOps,
-    ):
-        """TAIL conflict: C edits the same line as A → C ejected, A+B survive.
-
-        Setup:
-          - anchor A: writes foo.txt with "version: alpha\n"
-          - member B: writes bar.txt (different file, clean)
-          - member C: writes foo.txt with "version: gamma\n" (conflicts with A)
-
-        Expected:
-          - survivors == ['A', 'B']
-          - ejected  == ['C']
-          - task/C branch left clean (git status exits 0, no rebase in progress)
-        """
-        # The scene made anchor A, writing foo.txt "version: alpha"
-        git_ops, anchor = scene_ops(STACK_ANCHOR_SCENE)
-        main_ref = 'main'
-
-        await _make_member(git_ops, 'tb', main_ref, 'bar.txt', 'bar content\n')
-        # C conflicts with A on foo.txt
-        await _make_member(git_ops, 'tc', main_ref, anchor.file, 'version: gamma\n')
-
-        result = await git_ops.stack_train_branches([anchor.anchor, 'tb', 'tc'])
-
-        assert result.survivors == [anchor.anchor, 'tb'], f'got survivors={result.survivors}'
-        assert result.ejected == ['tc'], f'got ejected={result.ejected}'
-
-        # task/tc branch must be in a clean state (rebase properly aborted).
-        # git status exits 0 even mid-rebase, so check the gitdir directly.
-        tc_wt = git_ops.worktree_base / 'tc'
-        await _assert_no_rebase_in_progress(tc_wt)
-
-    async def test_middle_conflict_relink(
-        self, scene_ops: SceneOps,
-    ):
-        """MIDDLE conflict / re-link: B conflicts on A; C (clean) re-links onto A.
-
-        Setup:
-          - anchor A: writes foo.txt with "version: alpha\n"
-          - member B: writes foo.txt with "version: beta\n" (conflicts with A)
-          - member C: writes baz.txt (different file, clean)
-
-        Expected:
-          - survivors == ['A', 'C']   (C re-linked onto A, not the dropped B)
-          - ejected  == ['B']
-          - task/B branch left clean
-          - tip worktree (C) contains foo.txt (from A) and baz.txt (own commit)
-        """
-        # The scene made anchor A, writing foo.txt "version: alpha"
-        git_ops, anchor = scene_ops(STACK_ANCHOR_SCENE)
-        main_ref = 'main'
-
-        # B conflicts with A on foo.txt
-        await _make_member(git_ops, 'mb', main_ref, anchor.file, 'version: beta\n')
-        await _make_member(git_ops, 'mc', main_ref, 'baz.txt', 'baz content\n')
-
-        result = await git_ops.stack_train_branches([anchor.anchor, 'mb', 'mc'])
-
-        assert result.survivors == [anchor.anchor, 'mc'], f'got survivors={result.survivors}'
-        assert result.ejected == ['mb'], f'got ejected={result.ejected}'
-
-        # task/mb branch must be in a clean state (rebase properly aborted).
-        # git status exits 0 even mid-rebase, so check the gitdir directly.
-        mb_wt = git_ops.worktree_base / 'mb'
-        await _assert_no_rebase_in_progress(mb_wt)
-
-        # tip worktree (C) must have foo.txt (from A, since C re-linked onto A)
-        # and its own baz.txt
-        mc_wt = git_ops.worktree_base / 'mc'
-        assert (mc_wt / 'foo.txt').exists(), 'tip C must contain foo.txt from anchor A'
-        assert (mc_wt / 'baz.txt').exists(), 'tip C must contain its own baz.txt'
-
-    async def test_missing_worktree_eject_and_relink(
-        self, git_ops: GitOps, git_repo: Path,
-    ):
-        """Missing worktree directory is treated as an eject; re-link invariant holds.
-
-        Setup:
-          - anchor A: worktree exists, edits fileA.txt
-          - member MISSING: worktree directory never created
-          - member C: worktree exists, edits fileC.txt (different file, clean)
-
-        Expected:
-          - 'missing' is ejected (wt_path.is_dir() → False)
-          - last_good_id stays 'xa' (not advanced past the missing member)
-          - 'xc' re-links onto 'xa' and survives (clean rebase)
-          - survivors == ['xa', 'xc'], ejected == ['xmissing']
-          - No exception is raised
-        """
-        git_ops.worktree_base.mkdir(parents=True, exist_ok=True)
-        main_ref = 'main'
-
-        await _make_member(git_ops, 'xa', main_ref, 'fileA.txt', 'content A\n')
-        # xmissing: deliberately omit worktree creation
-        await _make_member(git_ops, 'xc', main_ref, 'fileC.txt', 'content C\n')
-
-        result = await git_ops.stack_train_branches(['xa', 'xmissing', 'xc'])
-
-        assert result.survivors == ['xa', 'xc'], (
-            f'xc should re-link onto xa after xmissing is ejected; '
-            f'got survivors={result.survivors}'
-        )
-        assert result.ejected == ['xmissing'], (
-            f'xmissing should be ejected; got ejected={result.ejected}'
-        )
-        # xc's tip must carry fileA (from xa, since it re-linked onto xa)
-        xc_wt = git_ops.worktree_base / 'xc'
-        assert (xc_wt / 'fileA.txt').exists(), (
-            'xc must contain fileA from anchor xa after re-linking'
-        )
 
 
 # ---------------------------------------------------------------------------

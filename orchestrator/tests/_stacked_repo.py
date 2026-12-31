@@ -69,6 +69,7 @@ The merged-main scene is one too (:func:`build_merged_main_replay`).
 from __future__ import annotations
 
 from dataclasses import dataclass
+from itertools import pairwise
 from pathlib import Path
 
 from _git import run as _run
@@ -176,6 +177,20 @@ async def add_worktree(git_ops: GitOps, name: str, start_ref: str) -> Path:
     await git(git_ops.project_root, 'worktree', 'add', '-b', f'task/{name}', str(wt), start_ref)
     await _set_identity(wt)
     return wt
+
+
+async def stack_branches(git_ops: GitOps, *names: str) -> None:
+    """Stack each of task/<names> on the one before it, first one lowest: the
+    branch and stack-base ledger shape a declared train's successor has.  Each
+    needs a clean worktree at ``worktree_base/<name>``."""
+    for below, name in pairwise(names):
+        lower, branch = f'task/{below}', f'task/{name}'
+        if not await git_ops.rebase_onto_main(git_ops.worktree_base / name, onto=lower):
+            raise SceneGitError(f'{branch} did not rebase onto {lower}')
+        base = await rev_parse(git_ops.project_root, lower)
+        recorded = await ledger_of(git_ops).ensure_record(branch, base)
+        if not recorded.names(base):
+            raise SceneGitError(f'the stack base of {branch} reads {recorded}, not {lower} at {base}')
 
 
 async def release_into_lane(git_ops: GitOps, name: str) -> Path:

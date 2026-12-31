@@ -1,9 +1,9 @@
 """Tests for orchestrator.branch_stack: stack-base provenance (task 5618).
 
-A branch the train stacker rebased onto an unlanded predecessor carries the
-predecessor's commits below its own.  branch_stack records the base each
-branch was stacked onto (StackBaseLedger) and computes which commits of the
-branch are therefore not its own (foreign_commit_cut).
+A branch stacked onto an unlanded predecessor carries the predecessor's
+commits below its own.  branch_stack records the base each branch was stacked
+onto (StackBaseLedger) and computes which commits of the branch are therefore
+not its own (foreign_commit_cut).
 
 Every test runs against a REAL temp git repository; the git runner is
 ``orchestrator/src/orchestrator/git_run.py::run_in_worktree_triple``, injected

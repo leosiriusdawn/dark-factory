@@ -4,7 +4,7 @@ Chaining such a link would land the base's commits under the link's name, the
 mis-attribution task 5618 removed from the sequential admission path.  The
 chain is truncated there instead, so the link takes the sequential path, where
 ``classify_and_merge`` un-stacks it.  These tests drive public seams only
-(``GitOps.stack_train_branches``, ``GitOps.unlanded_stack_base``,
+(``GitOps.rebase_onto_main``, ``GitOps.unlanded_stack_base``,
 ``StackBaseLedger.base_of``, ``build_chain``) against real temp git repos.
 
 Base fixture: main has shared.txt and other.txt.  After stacking, main
@@ -19,6 +19,7 @@ from pathlib import Path
 import pytest
 from _git import run as _run
 from _orch_helpers import VERIFY_CLI_PER_TEST_TIMEOUT
+from _stacked_repo import stack_branches
 from shared.branch_names import QueuedBranch
 
 from orchestrator.branch_stack import StackBaseLedger
@@ -161,8 +162,7 @@ async def _stack_m_on_unlanded_p(git_ops: GitOps) -> str:
     """task/M stacked on task/P, which never lands; main then advances.  Returns main's sha."""
     await _member(git_ops, 'P', {'p_only.txt': 'p\n'})
     await _member(git_ops, 'M', {'m.txt': 'm\n'})
-    result = await git_ops.stack_train_branches(['P', 'M'])
-    assert result.survivors == ['P', 'M'], f'{result=}'
+    await stack_branches(git_ops, 'P', 'M')
     return await _commit(git_ops.project_root, {'other.txt': 'main\n'}, 'main advances')
 
 
