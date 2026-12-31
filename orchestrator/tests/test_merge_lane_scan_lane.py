@@ -621,6 +621,13 @@ class TestTheMergeScanRow:
             read_merge_scan(row)
         assert raised.value.field == 'trees[0].statuses[0].status'
 
+    async def test_a_check_that_breaks_its_invariant_is_refused_at_its_own_path(self) -> None:
+        check = {'kind': 'test', 'module': None, 'test_id': None}
+        row = self._row(self._tree_row(statuses=[{'check': check, 'status': 'pass'}]))
+        with pytest.raises(MergeEvidenceDecodeError) as raised:
+            read_merge_scan(row)
+        assert raised.value.field == 'trees[0].statuses[0].check'
+
 
 class TestTheQueue:
 

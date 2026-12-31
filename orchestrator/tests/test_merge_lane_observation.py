@@ -588,6 +588,24 @@ class TestReadMergeObservation:
             read_merge_observation(data)
         assert raised.value.field == 'chain_build.truncated_reason'
 
+    @pytest.mark.parametrize(
+        ('key', 'overlay', 'invariant'),
+        [
+            ('tree', {'members': []}, 'no own member'),
+            ('facts', {'failing': None}, 'failing is set exactly when'),
+            ('chain_build', {'built': 4}, 'built_within_reserved'),
+        ],
+    )
+    def test_a_broken_invariant_is_refused_at_its_values_path(
+        self, key: str, overlay: dict[str, object], invariant: str,
+    ) -> None:
+        data = self._data()
+        data[key] = {**data[key], **overlay}
+
+        with pytest.raises(MergeEvidenceDecodeError, match=invariant) as raised:
+            read_merge_observation(data)
+        assert raised.value.field == key
+
 
 class TestChainBuild:
     @pytest.mark.parametrize(('reserved', 'built'), [(2, 3), (1, 0), (0, 0)])

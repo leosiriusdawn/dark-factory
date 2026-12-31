@@ -2,20 +2,33 @@
 
 Each reader returns the field's value or raises ``MergeEvidenceDecodeError``
 naming the bad field by its dotted path from the row (*at* is the path of the
-mapping read, '' for the row itself).
+value read, '' for the row itself). ``constructed`` and ``nested`` do the same
+for a value type's own checks: an invariant it breaks is refused at *at*.
 """
 from __future__ import annotations
 
 import math
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from enum import StrEnum
 from typing import Any, TypeVar
 
-from shared.merge_evidence import MergeEvidenceDecodeError
+from shared.merge_evidence import Check, MergeEvidenceDecodeError, MergeEvidenceViolation
 
-__all__ = ['field', 'mapping', 'member', 'path', 'seconds', 'strings']
+__all__ = [
+    'check_from_wire',
+    'constructed',
+    'field',
+    'mapping',
+    'member',
+    'nested',
+    'number',
+    'path',
+    'seconds',
+    'strings',
+]
 
 _E = TypeVar('_E', bound=StrEnum)
+_T = TypeVar('_T')
 
 
 def path(at: str, key: str) -> str:
@@ -58,11 +71,47 @@ def strings(row: Mapping[str, Any], at: str, key: str) -> list[str]:
     return list(values)
 
 
-def seconds(row: Mapping[str, Any], at: str, key: str) -> float:
-    """*row*'s *key* as a finite, non-negative count of seconds."""
+def _finite(row: Mapping[str, Any], at: str, key: str, expected: str) -> float:
     if key not in row:
         raise MergeEvidenceDecodeError(path(at, key), None, 'missing')
     value = row[key]
-    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value < 0:
-        raise MergeEvidenceDecodeError(path(at, key), value, 'expected seconds')
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+        raise MergeEvidenceDecodeError(path(at, key), value, f'expected {expected}')
     return float(value)
+
+
+def number(row: Mapping[str, Any], at: str, key: str) -> float:
+    """*row*'s *key* as a finite number; the range is the value type's to check."""
+    return _finite(row, at, key, 'a finite number')
+
+
+def seconds(row: Mapping[str, Any], at: str, key: str) -> float:
+    """*row*'s *key* as a finite, non-negative count of seconds."""
+    value = _finite(row, at, key, 'seconds')
+    if value < 0:
+        raise MergeEvidenceDecodeError(path(at, key), row[key], 'expected seconds')
+    return value
+
+
+def constructed(at: str, build: Callable[[], _T], *violations: type[Exception]) -> _T:
+    """*build*'s value, with one of *violations* it raises reported as a decode error at *at*."""
+    try:
+        return build()
+    except violations as exc:
+        raise MergeEvidenceDecodeError(at or '<row>', None, str(exc)) from None
+
+
+def nested(at: str, decode: Callable[[], _T], *violations: type[Exception]) -> _T:
+    """``constructed`` for a *decode* that names a bad field from its own top: the path is re-prefixed with *at*."""
+    def decoded() -> _T:
+        try:
+            return decode()
+        except MergeEvidenceDecodeError as exc:
+            raise MergeEvidenceDecodeError(path(at, exc.field), exc.value, str(exc)) from None
+
+    return constructed(at, decoded, *violations)
+
+
+def check_from_wire(data: object, at: str) -> Check:
+    """The check ``Check.to_event_data`` wrote, read at *at*."""
+    return nested(at, lambda: Check.from_event_data(data), MergeEvidenceViolation)

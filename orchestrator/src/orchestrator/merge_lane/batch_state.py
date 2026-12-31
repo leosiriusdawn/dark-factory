@@ -23,7 +23,6 @@ from shared.merge_evidence import (
     Check,
     Evidence,
     MergeEvidenceDecodeError,
-    MergeEvidenceViolation,
     VerdictFacts,
 )
 
@@ -62,7 +61,6 @@ __all__ = [
     'LapseReason',
     'MemberTip',
     'RowChange',
-    'check_from_wire',
     'read_change_row',
     'red_batch_route',
     'scan_route',
@@ -295,29 +293,13 @@ def _scan_members(scan: ScanInput) -> tuple[MemberTip, ...]:
 # Wire decoding: a bad field is refused by its dotted path
 # ---------------------------------------------------------------------------
 
-def _constructed(at: str, build: Callable[[], Any]) -> Any:
-    """*build*'s value, with a value-type invariant it breaks reported as a decode error at *at*."""
-    try:
-        return build()
-    except (MergeEvidenceViolation, ScanInputViolation) as exc:
-        raise MergeEvidenceDecodeError(at or '<row>', None, str(exc)) from None
-
-
-def check_from_wire(data: object, at: str) -> Check:
-    """The check ``Check.to_event_data`` wrote, read at *at*; ``MergeEvidenceDecodeError`` names a bad field by its path."""
-    try:
-        return _constructed(at, lambda: Check.from_event_data(data))
-    except MergeEvidenceDecodeError as exc:
-        raise MergeEvidenceDecodeError(wire.path(at, exc.field), exc.value, str(exc)) from None
-
-
 def _checks_to_wire(checks: Iterable[Check]) -> list[dict[str, Any]]:
     return [check.to_event_data() for check in checks]
 
 
 def _checks_from_wire(row: Mapping[str, Any], at: str, key: str) -> tuple[Check, ...]:
     where = wire.path(at, key)
-    return tuple(check_from_wire(raw, f'{where}[{i}]') for i, raw in enumerate(wire.field(row, at, key, list)))
+    return tuple(wire.check_from_wire(raw, f'{where}[{i}]') for i, raw in enumerate(wire.field(row, at, key, list)))
 
 
 def _evidence_to_wire(evidence: FailureEvidence) -> dict[str, Any]:
@@ -363,7 +345,7 @@ def _scan_from_wire(data: object, at: str) -> ScanInput:
         _scan_member_from_wire(raw, f'{members_at}[{i}]') for i, raw in enumerate(wire.field(row, at, 'members', list))
     )
     checks = _checks_from_wire(row, at, 'checks')
-    return _constructed(at, lambda: ScanInput(
+    return wire.constructed(at, lambda: ScanInput(
         observation_id=wire.field(row, at, 'observation_id', str),
         root_commit=wire.field(row, at, 'root_commit', str),
         base_commit=wire.field(row, at, 'base_commit', str),
@@ -373,7 +355,7 @@ def _scan_from_wire(data: object, at: str) -> ScanInput:
         complete=wire.field(row, at, 'complete', bool),
         red_test_modules=frozenset(wire.strings(row, at, 'red_test_modules')),
         tree_task_ids=_later_strings(row, at, 'tree_task_ids'),
-    ))
+    ), ScanInputViolation)
 
 
 def _later_strings(row: Mapping[str, Any], at: str, key: str) -> frozenset[str]:
