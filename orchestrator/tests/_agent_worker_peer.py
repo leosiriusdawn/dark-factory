@@ -7,13 +7,14 @@ import contextlib
 import hashlib
 import socket
 import uuid
-from collections.abc import AsyncIterator, Mapping
+from collections.abc import AsyncIterator, Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from types import MappingProxyType
 from typing import Any, TypeVar
 
 import pytest
+from _agent_attempt_fakes import WORKER
 from _git_fixtures import RepoSeed, seed_repo
 from _scene_git import git
 from shared.backends import Backend
@@ -32,6 +33,7 @@ from orchestrator.agent_protocol import (
     InputKind,
     InputManifest,
     Inspect,
+    Phase,
     Prepare,
     Received,
     RequestRef,
@@ -43,7 +45,10 @@ from orchestrator.agent_protocol import (
     TransportPolicy,
     protocol_identity,
 )
-from orchestrator.agent_worker_profiles import profile_for
+from orchestrator.agent_supervision import HostProcesses
+from orchestrator.agent_worker import AgentWorker
+from orchestrator.agent_worker_profiles import WorkerProfile, profile_for
+from orchestrator.agent_worker_store import StoredAttempt, WorkerStore
 from orchestrator.agent_workspace import AgentWorkspace
 from orchestrator.agents import sandbox_dispatch
 from orchestrator.agents.codex_login import CodexAuth
@@ -51,8 +56,8 @@ from orchestrator.agents.roles import REVIEWER_COMPREHENSIVE
 from orchestrator.session_mcp_registration import required_session_servers
 
 __all__ = [
-    'NO_INPUTS', 'PLAN_TEXT', 'Checkouts', 'Controller', 'WorkerHost', 'connected_streams', 'input_objects',
-    'review_spec', 'worker_host',
+    'NO_INPUTS', 'PLAN_TEXT', 'Checkouts', 'Controller', 'InProcessWorker', 'Peer', 'WorkerHost', 'connected_streams',
+    'input_objects', 'review_spec', 'worker_host',
 ]
 
 NO_INPUTS = InputManifest(entries=())
@@ -128,8 +133,8 @@ def input_objects(plan: str = PLAN_TEXT, iterations: str = '') -> tuple[InputMan
     return InputManifest(entries=entries), {hashlib.sha256(data).hexdigest(): data for data in texts.values()}
 
 
-class Controller:
-    """The controller's moves about *spec* on one connection, and every frame the worker answered with."""
+class Peer:
+    """One side of a conversation about *spec*, played by a test, and every frame the other side sent it."""
 
     def __init__(self, stream: FrameStream, spec: AgentAttemptSpec) -> None:
         self.stream = stream
@@ -139,6 +144,22 @@ class Controller:
 
     async def send(self, kind: type[Frame], *, payload: bytes = b'', **fields: Any) -> None:
         await self.stream.send(kind, request=self.request, payload=payload, **fields)
+
+    async def until(self, kind: type[_F]) -> _F:
+        """The other side's next *kind* frame; the frames before it are kept in ``received``."""
+        while (received := await self.stream.receive()) is not None:
+            self.received.append(received)
+            if isinstance(received.frame, kind):
+                return received.frame
+        raise AssertionError(f'the peer hung up after {self.kinds()} without a {kind.__name__}')
+
+    def kinds(self) -> list[str]:
+        """What the other side said, in order, without its heartbeats."""
+        return [r.frame.kind for r in self.received if not isinstance(r.frame, Heartbeat)]
+
+
+class Controller(Peer):
+    """The controller's moves on one connection."""
 
     async def prepare(self, manifest: InputManifest = NO_INPUTS, objects: Mapping[str, bytes] = NO_OBJECTS) -> None:
         await self.send(Prepare, spec=self.spec)
@@ -150,14 +171,6 @@ class Controller:
         for sha256, data in objects.items():
             if data:
                 await self.send(Chunk, object_sha256=sha256, offset=0, payload=data)
-
-    async def until(self, kind: type[_F]) -> _F:
-        """The worker's next *kind* frame; the frames before it are kept in ``received``."""
-        while (received := await self.stream.receive()) is not None:
-            self.received.append(received)
-            if isinstance(received.frame, kind):
-                return received.frame
-        raise AssertionError(f'the worker hung up after {self.kinds()} without a {kind.__name__}')
 
     async def ask(self) -> Status:
         await self.send(Inspect)
@@ -179,10 +192,6 @@ class Controller:
         for sha256, data in objects.items():
             assert hashlib.sha256(data).hexdigest() == sha256
         return manifest, {entry.path: bytes(objects[entry.sha256]) for entry in manifest.outputs}
-
-    def kinds(self) -> list[str]:
-        """What the worker said, in order, without its heartbeats."""
-        return [r.frame.kind for r in self.received if not isinstance(r.frame, Heartbeat)]
 
 
 @dataclass(frozen=True)
@@ -251,3 +260,43 @@ def worker_host(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> WorkerHost:
     sandbox_dispatch.set_backend('auto')
     fake_sandbox_probes(monkeypatch, landlock_ok=True, bwrap_ok=False)
     return WorkerHost(tmp_path, Checkouts.seed(tmp_path))
+
+
+class InProcessWorker:
+    """A worker's machine whose real ``AgentWorker`` takes one connection after another over one spool."""
+
+    def __init__(self, host: WorkerHost) -> None:
+        self.host = host
+        self.root = host.root / 'spool'
+        self.find_profile: Callable[[AgentAttemptSpec], WorkerProfile] = profile_for
+        self.processes = HostProcesses()
+        self.served: bool | None = None
+        """What the worker of the last connection to end answered for its part."""
+
+    def attempt(self, spec: AgentAttemptSpec) -> StoredAttempt | None:
+        return WorkerStore(self.root).find(RequestRef.of(spec))
+
+    def held(self, spec: AgentAttemptSpec) -> Phase | None:
+        attempt = self.attempt(spec)
+        return None if attempt is None else attempt.record().phase
+
+    @contextlib.asynccontextmanager
+    async def stream(self, policy: TransportPolicy | None = None) -> AsyncIterator[FrameStream]:
+        """The controller's end of a new connection."""
+        async with connected_streams(policy) as (ours, theirs):
+            worker = AgentWorker(
+                theirs, WorkerStore(self.root), repository=self.host.checkouts.worker, identity=WORKER,
+                find_profile=self.find_profile, processes=self.processes)
+            serving = asyncio.create_task(worker.serve())
+            try:
+                yield ours
+            finally:
+                await ours.close()
+                self.served = await serving
+
+    @contextlib.asynccontextmanager
+    async def connection(
+        self, spec: AgentAttemptSpec, policy: TransportPolicy | None = None,
+    ) -> AsyncIterator[Controller]:
+        async with self.stream(policy) as ours:
+            yield Controller(ours, spec)
