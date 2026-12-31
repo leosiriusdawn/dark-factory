@@ -489,8 +489,12 @@ async def _burst_behind_a_held_head(
     git_ops: GitOps, config: OrchestratorConfig, store: EventStore, screen: Any,
     follower_files: dict[str, str],
 ) -> dict[str, MergeOutcome]:
-    """Every outcome of 'bh', whose verify is held, then the followers arriving in one burst."""
-    head = await branch_merge_request(git_ops, config, 'bh', filename='bh.md')
+    """Every outcome of 'bh', whose verify is held, then the followers arriving in one burst.
+
+    No file is a docs file: a docs-only request is taken ahead of the others,
+    which would break the burst's order.
+    """
+    head = await branch_merge_request(git_ops, config, 'bh', filename='bh.py')
     followers = [
         await branch_merge_request(git_ops, config, task_id, filename=filename)
         for task_id, filename in follower_files.items()
@@ -527,7 +531,7 @@ async def test_a_defective_chain_link_is_cut_off_and_bounced_by_its_own_screen(
     repo = seed_repo(tmp_path / 'screened', _SCREENED_SEED)
     git_ops = GitOps(git_config, repo)
     screen = MergeScreen(git_ops, event_store, None, run_ids=ScriptedRunner(_defect_fails))
-    files = {f'b{i}': f'b{i}.md' for i in range(1, 7)} | {'b4': 'DEFECT'}
+    files = {f'b{i}': f'b{i}.py' for i in range(1, 7)} | {'b4': 'DEFECT'}
 
     outcomes = await _burst_behind_a_held_head(
         git_ops, _chaining_config(repo, git_config, _MANIFEST), event_store, screen, files,
@@ -559,7 +563,7 @@ async def test_a_chain_cut_to_nothing_verifies_the_dispatched_item_alone(
 
     outcomes = await _burst_behind_a_held_head(
         git_ops, _chaining_config(repo, git_config, _MANIFEST), event_store, screen,
-        {'b1': 'b1.md', 'b2': 'b2.md'},
+        {'b1': 'b1.py', 'b2': 'b2.py'},
     )
 
     assert {task_id: outcome.status for task_id, outcome in outcomes.items()} == dict.fromkeys(
