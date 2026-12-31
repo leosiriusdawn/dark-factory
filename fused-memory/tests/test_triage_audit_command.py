@@ -474,7 +474,7 @@ class TestBaseline:
         assert (code, report['passed']) == (0, True), report
         assert ws.main('status', capsys=capsys)[1]['reader_proofs'] == UNPROVEN
 
-    def test_snapshot_refuses_because_a_baseline_has_no_audited_separation(self, ws, capsys):
+    def test_snapshot_refuses_because_a_baselines_separations_are_not_audited(self, ws, capsys):
         ws.write_config(**ROUTED)
         arm_baseline(ws)
 

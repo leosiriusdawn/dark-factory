@@ -49,8 +49,8 @@ membership once, renders its changed ops and takes the snapshot of both. A
 run asks about exactly those members, and its closing snapshot reports them,
 so a trial settled mid-run waits for the next run.
 
-:func:`run_audit` is one bounded run. In a BASELINE epoch, which has no
-audited separation, it proves both readers live on a synthetic pair
+:func:`run_audit` is one bounded run. In a BASELINE epoch, whose
+separations are not audited, it proves both readers live on a synthetic pair
 (``maintenance/triage_reader_proof.py``) and surveys nothing.
 
 In an audited phase it is one run of the queue: it refuses before calling on
@@ -1052,8 +1052,9 @@ def _rendering_facts(
 # One bounded run.
 # ---------------------------------------------------------------------------
 
-#: The phases whose separations are audited (PRD §4: "in shadow and canary", and on). A BASELINE
-#: epoch has none to audit: its run proves the readers instead (``maintenance/triage_reader_proof.py``).
+#: The phases whose separations are audited (PRD §4: "in shadow and canary", and on). A BASELINE epoch's
+#: are not, and a quiet one may have none: its run proves the readers on a synthetic pair instead
+#: (``maintenance/triage_reader_proof.py``).
 AUDITED_PHASES: Final = frozenset({Phase.SHADOW, Phase.CANARY, Phase.FULL})
 #: A refusal that makes any reader call pointless or unsafe. An incomplete membership is not one:
 #: in a live epoch some verdict is nearly always pending, and the members already known can be asked.

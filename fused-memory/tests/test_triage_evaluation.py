@@ -784,7 +784,7 @@ async def readers_live(rig: Rig, at: datetime = DAY_SEVEN, **overrides) -> bool:
 
 
 class TestBaselineReaders:
-    """The day-seven gate needs both blind readers proven live, and a baseline has no separation to ask them about."""
+    """The day-seven gate needs both blind readers proven live, and no audit asks them about a baseline's separations."""
 
     @pytest.mark.asyncio
     @pytest.mark.defect('followup:15666:2f884a7e50eb77dd')

@@ -162,7 +162,7 @@ class TestBothReadersAnswer:
 
         assert report.outcome is RunOutcome.COMPLETED, report
         assert report.epoch_id == rig.epoch.epoch_id
-        assert report.snapshot is None, 'a baseline has no audited separation to snapshot'
+        assert report.snapshot is None, 'a baseline run surveys nothing, so it has no snapshot'
         assert rig.asked() == {OPUS: QUESTIONS, ASTRA: QUESTIONS}
         assert (report.counts['calls'], report.counts['proven'], report.counts['readings']) == (6, 2, 0)
         assert rig.proven() == {OPUS: NOW, ASTRA: NOW}
