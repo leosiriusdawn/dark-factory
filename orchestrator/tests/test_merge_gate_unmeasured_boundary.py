@@ -9,6 +9,7 @@ merge names the gates that could not measure.
 from __future__ import annotations
 
 import asyncio
+import logging
 import subprocess
 from collections.abc import Mapping, Sequence
 from pathlib import Path
@@ -25,13 +26,14 @@ from _orch_helpers import git_env_with_ceiling
 from df_pytest_isolation import git_redirect_env
 from shared.branch_names import QueuedBranch
 
-from orchestrator.config import GitConfig, OrchestratorConfig
+from orchestrator.config import GitConfig, ModuleConfig, OrchestratorConfig
 from orchestrator.event_store import EventStore, EventType
 from orchestrator.git_ops import GitOps
 from orchestrator.merge_lane.gate_measurement import GateId
 from orchestrator.merge_lane.gates import (
     DROPPED_PLAN_TARGETS_REASON_PREFIX,
     POST_MERGE_EQUIVALENCE_FAILED_REASON_PREFIX,
+    POST_MERGE_PYRIGHT_BROKEN_REASON_PREFIX,
     _finalize_advanced_merge,
 )
 from orchestrator.merge_lane.types import MergeOutcome, MergeRequest, OutcomeKind
@@ -135,7 +137,11 @@ def _linear_landing(repo: Path, tmp_path: Path) -> Landing:
 
 
 def _request(
-    config: OrchestratorConfig, worktree: Path, *, snapshot_tip: str | None = None,
+    config: OrchestratorConfig,
+    worktree: Path,
+    *,
+    snapshot_tip: str | None = None,
+    module_configs: Sequence[ModuleConfig] = (),
 ) -> MergeRequest:
     return MergeRequest(
         task_id=TASK_ID,
@@ -143,7 +149,7 @@ def _request(
         worktree=worktree,
         pre_rebased=False,
         task_files=None,
-        module_configs=[],
+        module_configs=list(module_configs),
         config=config,
         result=asyncio.get_running_loop().create_future(),
         snapshot_tip=snapshot_tip,
@@ -478,3 +484,91 @@ async def test_a_relocated_path_the_merge_deleted_is_a_measured_absence(
     assert outcome.reason.startswith(POST_MERGE_EQUIVALENCE_FAILED_REASON_PREFIX), outcome
     assert 'b.py' in outcome.reason
     assert unmeasured_rows(store) == []
+
+
+def _type_checked(prefix: str, command: str) -> ModuleConfig:
+    return ModuleConfig(
+        prefix=prefix, test_command=None, lint_command=None, type_check_command=command,
+    )
+
+
+def _with_verify_budget(config: OrchestratorConfig, secs: float) -> OrchestratorConfig:
+    return config.model_copy(update={
+        'verify_command_timeout_secs': secs,
+        'verify_cold_command_timeout_secs': secs,
+        'merge_verify_cold_command_timeout_secs': secs,
+    })
+
+
+async def test_a_landing_that_cannot_be_checked_out_for_type_checks_lands(
+    repo: Path, tmp_path: Path, git_ops: GitOps, lane_config: OrchestratorConfig,
+    store: EventStore, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    landing = _landing(repo, tmp_path)
+    req = _request(lane_config, landing.worktree, module_configs=[_type_checked('pkg', 'false')])
+    fail_git_argv(monkeypatch, tmp_path / 'bin', '*worktree add *')
+
+    outcome = await _finalize(git_ops, req, store, landing)
+
+    assert outcome.status == 'done', outcome
+    [row] = unmeasured_rows(store)
+    assert _measured_facts(row) == ('post_merge_pyright', 'pyright.infra', None, 'pass')
+    assert landing.landed in row['reason']
+    assert _closing_row(store)['gates_unmeasured'] == ['post_merge_pyright']
+
+
+async def test_a_type_check_that_outruns_its_budget_lands_and_names_the_module(
+    repo: Path, tmp_path: Path, git_ops: GitOps, lane_config: OrchestratorConfig,
+    store: EventStore,
+) -> None:
+    landing = _landing(repo, tmp_path)
+    req = _request(
+        _with_verify_budget(lane_config, 1.0), landing.worktree,
+        module_configs=[_type_checked('slowpkg', 'sleep 60')],
+    )
+
+    outcome = await _finalize(git_ops, req, store, landing)
+
+    assert outcome.status == 'done', outcome
+    [row] = unmeasured_rows(store)
+    assert _measured_facts(row) == ('post_merge_pyright', 'pyright.timeout', None, 'pass')
+    assert 'slowpkg' in row['reason']
+    assert _closing_row(store)['gates_unmeasured'] == ['post_merge_pyright']
+
+
+async def test_a_failing_type_check_blocks_and_records_no_failed_probe(
+    repo: Path, tmp_path: Path, git_ops: GitOps, lane_config: OrchestratorConfig,
+    store: EventStore,
+) -> None:
+    landing = _landing(repo, tmp_path)
+    req = _request(lane_config, landing.worktree, module_configs=[_type_checked('pkg', 'false')])
+
+    outcome = await _finalize(git_ops, req, store, landing)
+
+    assert outcome.reason.startswith(POST_MERGE_PYRIGHT_BROKEN_REASON_PREFIX), outcome
+    assert unmeasured_rows(store) == []
+    closing = _closing_row(store)
+    assert closing['outcome'] == OutcomeKind.post_merge_pyright_broken
+    assert 'gates_unmeasured' not in closing
+
+
+async def test_a_timeout_beside_a_real_failure_decides_nothing_but_is_named(
+    repo: Path, tmp_path: Path, git_ops: GitOps, lane_config: OrchestratorConfig,
+    store: EventStore, caplog: pytest.LogCaptureFixture,
+) -> None:
+    landing = _landing(repo, tmp_path)
+    req = _request(
+        _with_verify_budget(lane_config, 5.0), landing.worktree,
+        module_configs=[_type_checked('badpkg', 'false'), _type_checked('slowpkg', 'sleep 60')],
+    )
+
+    with caplog.at_level(logging.WARNING, logger='orchestrator.merge_lane'):
+        outcome = await _finalize(git_ops, req, store, landing)
+
+    assert outcome.reason.startswith(POST_MERGE_PYRIGHT_BROKEN_REASON_PREFIX), outcome
+    assert unmeasured_rows(store) == []
+    [warning] = [
+        record.getMessage() for record in caplog.records
+        if 'post-merge unscoped type-check failed for badpkg' in record.getMessage()
+    ]
+    assert 'slowpkg' in warning

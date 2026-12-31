@@ -80,6 +80,7 @@ from orchestrator.merge_lane.branch_resolution import resolve_queued_branch
 from orchestrator.merge_lane.gate_measurement import Measured
 from orchestrator.merge_lane.gates import (
     POST_MERGE_EQUIVALENCE_FAILED_REASON_PREFIX,
+    PostMergePyrightResult,
     _check_plan_files_touched_in_branch,
     _reverify_rebased_tree,
     note_queue_verified_main_tip,
@@ -8794,7 +8795,7 @@ class TestMergedBranchTipCarryThroughRebuild:
             captured_equiv_kw.update(kwargs)
             return Measured([])  # always clean so outcome proceeds to 'done'
 
-        pyright_clean = MagicMock(broken=False, failing_subprojects=[], detail='')
+        pyright_clean = PostMergePyrightResult()
         with (
             patch(
                 'orchestrator.merge_lane.worker._reverify_rebased_tree',
@@ -8806,7 +8807,7 @@ class TestMergedBranchTipCarryThroughRebuild:
             ),
             patch(
                 'orchestrator.merge_lane.gates._check_post_merge_pyright',
-                AsyncMock(return_value=pyright_clean),
+                AsyncMock(return_value=Measured(pyright_clean)),
             ),
         ):
             advanced = await drive_verify_and_advance(worker, item)
@@ -8886,7 +8887,7 @@ class TestMergedBranchTipCarryThroughRebuild:
             cwd=git_ops.project_root,
         )
 
-        pyright_clean = MagicMock(broken=False, failing_subprojects=[], detail='')
+        pyright_clean = PostMergePyrightResult()
         with (
             patch(
                 'orchestrator.merge_lane.worker._reverify_rebased_tree',
@@ -8894,7 +8895,7 @@ class TestMergedBranchTipCarryThroughRebuild:
             ),
             patch(
                 'orchestrator.merge_lane.gates._check_post_merge_pyright',
-                AsyncMock(return_value=pyright_clean),
+                AsyncMock(return_value=Measured(pyright_clean)),
             ),
             # No spy on _check_post_merge_equivalence: real impl runs so the
             # drifted-HEAD false-positive (RED state) is observable end-to-end.
@@ -9003,7 +9004,7 @@ class TestMergedBranchTipCarryThroughRebuild:
                 return AdvanceOutcome('cas_failed')
             return AdvanceOutcome('advanced', advanced_sha=flattened)
 
-        pyright_clean = MagicMock(broken=False, failing_subprojects=[], detail='')
+        pyright_clean = PostMergePyrightResult()
         with (
             patch.object(git_ops, 'advance_main', side_effect=_fake_advance),
             patch.object(git_ops, 'get_main_sha', AsyncMock(return_value=base_sha)),
@@ -9013,7 +9014,7 @@ class TestMergedBranchTipCarryThroughRebuild:
             ),
             patch(
                 'orchestrator.merge_lane.gates._check_post_merge_pyright',
-                AsyncMock(return_value=pyright_clean),
+                AsyncMock(return_value=Measured(pyright_clean)),
             ),
         ):
             advanced = await drive_verify_and_advance(worker, item)
@@ -9124,7 +9125,7 @@ class TestMergedBranchTipCarryThroughRebuild:
                 captured.append(rebuilt)
             return rebuilt
 
-        pyright_clean = MagicMock(broken=False, failing_subprojects=[], detail='')
+        pyright_clean = PostMergePyrightResult()
         with (
             patch(
                 'orchestrator.merge_lane.worker._reverify_rebased_tree',
@@ -9136,7 +9137,7 @@ class TestMergedBranchTipCarryThroughRebuild:
             ),
             patch(
                 'orchestrator.merge_lane.gates._check_post_merge_pyright',
-                AsyncMock(return_value=pyright_clean),
+                AsyncMock(return_value=Measured(pyright_clean)),
             ),
             patch('orchestrator.merge_lane.worker.dataclasses.replace', side_effect=_spy_replace),
         ):
@@ -9219,7 +9220,7 @@ class TestMergedBranchTipCarryThroughRebuild:
                 return AdvanceOutcome('cas_failed')
             return AdvanceOutcome('advanced', advanced_sha=actual_merge_commit)
 
-        pyright_clean = MagicMock(broken=False, failing_subprojects=[], detail='')
+        pyright_clean = PostMergePyrightResult()
         with (
             patch.object(git_ops, 'advance_main', side_effect=_fake_advance),
             patch.object(git_ops, 'get_main_sha', AsyncMock(return_value=new_main_sha)),
@@ -9229,7 +9230,7 @@ class TestMergedBranchTipCarryThroughRebuild:
             ),
             patch(
                 'orchestrator.merge_lane.gates._check_post_merge_pyright',
-                AsyncMock(return_value=pyright_clean),
+                AsyncMock(return_value=Measured(pyright_clean)),
             ),
             patch('orchestrator.merge_lane.worker.dataclasses.replace', side_effect=_spy_replace),
         ):
@@ -13723,11 +13724,11 @@ class TestFinalizeAdvancedMerge:
         git_ops = self._make_git_ops()
         req = self._make_req()
         cas_retries, timeouts, enospc_retries = self._primed_dicts(req.task_id)
-        pyright_clean = MagicMock(broken=False, failing_subprojects=[], detail='')
+        pyright_clean = PostMergePyrightResult()
 
         with (
             patch('orchestrator.merge_lane.gates._check_post_merge_equivalence', AsyncMock(return_value=Measured([]))),
-            patch('orchestrator.merge_lane.gates._check_post_merge_pyright', AsyncMock(return_value=pyright_clean)),
+            patch('orchestrator.merge_lane.gates._check_post_merge_pyright', AsyncMock(return_value=Measured(pyright_clean))),
         ):
             outcome = await _finalize_advanced_merge(
                 git_ops, req, None,
@@ -13789,11 +13790,11 @@ class TestFinalizeAdvancedMerge:
         git_ops = self._make_git_ops()
         req = self._make_req()
         cas_retries, timeouts, enospc_retries = self._primed_dicts(req.task_id)
-        pyright_broken = MagicMock(broken=True, failing_subprojects=['mypackage'], detail='type error detail')
+        pyright_broken = PostMergePyrightResult(failing_subprojects=['mypackage'], detail='type error detail')
 
         with (
             patch('orchestrator.merge_lane.gates._check_post_merge_equivalence', AsyncMock(return_value=Measured([]))),
-            patch('orchestrator.merge_lane.gates._check_post_merge_pyright', AsyncMock(return_value=pyright_broken)),
+            patch('orchestrator.merge_lane.gates._check_post_merge_pyright', AsyncMock(return_value=Measured(pyright_broken))),
         ):
             outcome = await _finalize_advanced_merge(
                 git_ops, req, None,
@@ -13821,11 +13822,11 @@ class TestFinalizeAdvancedMerge:
         git_ops = self._make_git_ops()
         req = self._make_req()
         cas_retries, timeouts, enospc_retries = self._primed_dicts(req.task_id)
-        pyright_clean = MagicMock(broken=False, failing_subprojects=[], detail='')
+        pyright_clean = PostMergePyrightResult()
 
         with (
             patch('orchestrator.merge_lane.gates._check_post_merge_equivalence', AsyncMock(return_value=Measured([]))),
-            patch('orchestrator.merge_lane.gates._check_post_merge_pyright', AsyncMock(return_value=pyright_clean)),
+            patch('orchestrator.merge_lane.gates._check_post_merge_pyright', AsyncMock(return_value=Measured(pyright_clean))),
         ):
             outcome = await _finalize_advanced_merge(
                 git_ops, req, None,
@@ -13867,7 +13868,7 @@ class TestFinalizeAdvancedMerge:
         req.snapshot_tip = SNAP
 
         cas_retries, timeouts, enospc_retries = self._primed_dicts(req.task_id)
-        pyright_clean = MagicMock(broken=False, failing_subprojects=[], detail='')
+        pyright_clean = PostMergePyrightResult()
 
         equiv_mock = AsyncMock(return_value=Measured([]))
 
@@ -13879,7 +13880,7 @@ class TestFinalizeAdvancedMerge:
 
         with (
             patch('orchestrator.merge_lane.gates._check_post_merge_equivalence', equiv_mock),
-            patch('orchestrator.merge_lane.gates._check_post_merge_pyright', AsyncMock(return_value=pyright_clean)),
+            patch('orchestrator.merge_lane.gates._check_post_merge_pyright', AsyncMock(return_value=Measured(pyright_clean))),
             patch('orchestrator.merge_lane.gates.run_in_worktree_triple', AsyncMock(side_effect=_run_side_effect)),
         ):
             outcome = await _finalize_advanced_merge(
@@ -13975,7 +13976,7 @@ class TestFinalizeAdvancedMerge:
         req.snapshot_tip = None
 
         cas_retries, timeouts, enospc_retries = self._primed_dicts(req.task_id)
-        pyright_broken = MagicMock(broken=True, failing_subprojects=['pkg'], detail='type error')
+        pyright_broken = PostMergePyrightResult(failing_subprojects=['pkg'], detail='type error')
 
         def _run_side_effect(cmd, cwd=None, **kw):
             if cmd == ['git', 'rev-list', '--parents', '-n', '1', ADVANCED]:
@@ -13986,7 +13987,7 @@ class TestFinalizeAdvancedMerge:
             patch('orchestrator.merge_lane.gates._check_post_merge_equivalence',
                   AsyncMock(return_value=Measured([]))),
             patch('orchestrator.merge_lane.gates._check_post_merge_pyright',
-                  AsyncMock(return_value=pyright_broken)),
+                  AsyncMock(return_value=Measured(pyright_broken))),
             patch('orchestrator.merge_lane.gates.run_in_worktree_triple', AsyncMock(side_effect=_run_side_effect)),
         ):
             outcome = await _finalize_advanced_merge(
