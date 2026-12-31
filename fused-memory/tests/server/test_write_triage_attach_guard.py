@@ -41,6 +41,7 @@ from fused_memory.server.write_triage import (
     AttachGuard,
     AttachRefusal,
     BandDecision,
+    FailOpenStage,
     TriageFailOpenCounter,
     TriageJudgeVerdict,
     decide_band,
@@ -584,6 +585,83 @@ class TestRefusalsArePlainStoredNotFailOpens:
 
         assert (decision.outcome, decision.canonical_id) == (OUTCOME_RESTATED, _PARENT)
         service.cosine_to_memories.assert_not_awaited()
+
+
+class TestARefusedContestNamesTheRecordItDisputes:
+    """The disputed record is the one the judge named, never the parent it was hoisted to."""
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ('results', 'judge', 'disputed'),
+        [
+            ([_result('w', 0.55)], _judge(OUTCOME_CONTESTED, 'w'), 'w'),
+            ([_child('c', 0.80), _result(_PARENT, 0.70)], _judge(OUTCOME_CONTESTED, 'c'), 'c'),
+            ([_child('c', 0.80)], _judge(OUTCOME_CONTESTED, 'c'), 'c'),
+            (
+                [_child('c', 0.80), _result(_PARENT, 0.70)],
+                AsyncMock(return_value=OUTCOME_CONTESTED),
+                'c',
+            ),
+            ([_result('w', 0.80), _result('x', 0.55)], _judge(OUTCOME_CONTESTED, 'x'), 'x'),
+        ],
+        ids=['floor', 'hoist-gap', 'parent-missing', 'bare-word', 'not-the-band-winner'],
+    )
+    async def test_the_named_record_is_carried_out_of_the_refusal(self, results, judge, disputed):
+        decision = await _triage(_svc(results), judge=judge)
+
+        assert (decision.outcome, decision.canonical_id) == (OUTCOME_STORED, None)
+        assert decision.attach_refusals
+        assert decision.disputed_id == disputed
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ('results', 'judge'),
+        [
+            ([_result('w', 0.55)], _judge(OUTCOME_AMENDED, 'w')),
+            ([_child('c', 0.80), _result(_PARENT, 0.70)], _judge(OUTCOME_AMENDED, 'c')),
+            ([_restating_child('c', 0.95), _result(_PARENT, 0.55)], None),
+        ],
+        ids=['amended-floor', 'amended-hoist-gap', 'restated-floor'],
+    )
+    async def test_a_refusal_of_any_other_verdict_disputes_nothing(self, results, judge):
+        decision = await _triage(_svc(results), judge=judge)
+
+        assert (decision.outcome, decision.canonical_id) == (OUTCOME_STORED, None)
+        assert decision.attach_refusals
+        assert decision.disputed_id is None
+
+    @pytest.mark.asyncio
+    async def test_an_accepted_contest_is_told_by_its_attach_alone(self):
+        decision = await _triage(_svc([_result('w', 0.80)]), judge=_judge(OUTCOME_CONTESTED, 'w'))
+
+        assert (decision.outcome, decision.canonical_id) == (OUTCOME_CONTESTED, 'w')
+        assert decision.disputed_id is None
+
+    @pytest.mark.asyncio
+    async def test_a_judged_stored_disputes_nothing(self):
+        decision = await _triage(_svc([_result('w', 0.80)]), judge=_judge(OUTCOME_STORED))
+
+        assert decision.outcome == OUTCOME_STORED
+        assert decision.disputed_id is None
+
+    @pytest.mark.asyncio
+    async def test_a_contest_whose_guard_lookup_raised_disputes_nothing(self):
+        service = _svc([_child('c', 0.80)])
+        service.cosine_to_memories.side_effect = TimeoutError('Mem0 cosine_to_points blew 5s')
+
+        decision = await _triage(service, judge=_judge(OUTCOME_CONTESTED, 'c'))
+
+        assert decision.fail_open_stage == FailOpenStage.ATTACH_GUARD
+        assert decision.disputed_id is None
+
+    @pytest.mark.asyncio
+    async def test_the_refusal_line_names_the_disputed_record(self, caplog):
+        caplog.set_level(logging.INFO, logger=_TRIAGE_LOGGER)
+
+        await _triage(_svc([_result('w', 0.55)]), judge=_judge(OUTCOME_CONTESTED, 'w'))
+
+        [line] = _refusal_lines(caplog)
+        assert "disputed='w'" in line.getMessage()
 
 
 class TestTheToolAcksARefusalAsStored:
