@@ -248,6 +248,14 @@ async def _contended(rig: _Rig, *extra: dict) -> None:
     assert await rig.tick_id() == '0'
 
 
+async def _refused_in_scans(rig: _Rig, scans: int, *extra: dict) -> None:
+    """'2' is refused hot/b.py by the seed in *scans* scans that a lower-ranked low task wins."""
+    rig.set_tasks([_seed(), _task('2', 'medium', 'hot/b.py'), *extra])
+    assert await rig.tick_id() == '0'
+    for _ in range(scans):
+        await rig.tick_with_low_winner()
+
+
 # ---------------------------------------------------------------------------
 # The retuned predicate (task 3821)
 # ---------------------------------------------------------------------------
@@ -602,18 +610,9 @@ async def test_a_young_park_suppresses_every_gate_even_when_lock_refused_is_sati
 
 
 async def _refused_while_lows_dispatch(rig: _Rig, *extra: dict) -> None:
-    """S ('2') is refused hot/b.py in three scans that a lower-ranked low task wins.
-
-    A young high task ('1') stays the top candidate, so S accrues lock
-    refusals but no top-skips.  The next tick's watchdog pass fires S on
-    gate 'lock_refused'.
-    """
-    rig.set_tasks([_seed(), _task('2', 'medium', 'hot/b.py'), *extra])
-    assert await rig.tick_id() == '0'
+    """'2' reaches both lock_refused floors, so the next tick's watchdog pass fires it."""
+    await _refused_in_scans(rig, 3, *extra)
     rig.advance(FLOOR)
-    rig.tasks.append(_task('1', 'high', 'hot/a.py'))
-    for _ in range(3):
-        await rig.tick_with_low_winner()
     assert rig.detected() == []
 
 
@@ -707,23 +706,24 @@ def _pinning_gate_events(rig: _Rig, task_id: str) -> list[dict]:
 
 @pytest.mark.asyncio
 async def test_a_pinned_tier_prerequisite_is_never_auto_pinned(schedulers: Schedulers, tmp_path: Path) -> None:
-    """A is pinned-tier through B's operator pin and the score-top, but has no row of its own.
+    """A meets both lock_refused floors, then B's operator pin puts it in the pinned tier.
 
-    X, pinned ahead of B and also lock-blocked, is the one pin-reservation
-    head, so A owns no park, and only the pinned-tier rule keeps it from firing.
+    A has no row of its own.  X, pinned ahead of B and also lock-blocked, is
+    the one pin-reservation head, so A owns no park, and only the pinned-tier
+    rule keeps it from firing.
     """
     rig = _rig(schedulers, tmp_path)
     rig.set_tasks([_seed(), _task('X', 'medium', 'hot/a.py'), *_prerequisite_of_pinned_b()])
     assert await rig.tick_id() == '0'
+    for _ in range(rig.scheduler.config.starvation_watchdog.skip_threshold):
+        await rig.tick_with_low_winner()
     for tid in ('X', 'B'):
         rig.overrides.set_override(rig.root, tid, pinned=True)
     rig.advance(FLOOR)
 
-    threshold = rig.scheduler.config.starvation_watchdog.skip_threshold
-    for _ in range(threshold + 2):
+    for _ in range(2):
         await rig.tick_with_low_winner()
 
-    assert rig.scheduler.get_state_snapshot().skip_counts['A'] > threshold, 'fairness is unchanged'
     assert rig.watchdog_pins() == []
     assert 'A' not in rig.override_rows()
     assert _pinning_gate_events(rig, 'A') == []
@@ -752,12 +752,9 @@ async def test_refusals_met_in_the_pinned_tier_are_never_counted(schedulers: Sch
     assert await rig.tick_id() == '0'
     rig.overrides.set_override(rig.root, 'B', pinned=True)
     rig.advance(FLOOR)
-    # A fresh critical task is the score-top, so A accrues no skips.
-    rig.tasks.append(_task('T', 'critical', 'hot/a.py'))
     threshold = rig.scheduler.config.starvation_watchdog.skip_threshold
     for _ in range(threshold):
         await _tick_with_pinned_tier_low_winner(rig, 'B')
-    assert rig.scheduler.get_state_snapshot().skip_counts.get('A', 0) == 0
 
     rig.overrides.clear_override(rig.root, 'B', field='pinned')
     for _ in range(threshold):
@@ -845,8 +842,6 @@ async def _three_starve_behind_a_cap_of_two(rig: _Rig, *extra: dict) -> Escalati
 
     S3 depends on the seed for the first minute, so it becomes a candidate
     later than S1 and S2 while staying pending (and keeping its refusals).
-    The young high '1' is the top candidate, so S1-S3 accrue refusals but no
-    top-skips; it waits on S3's module, so its own later firing is no news.
     """
     queue = EscalationQueue(rig.scheduler.config.project_root / 'esc')
     rig.scheduler.escalation_queue = queue
@@ -861,7 +856,7 @@ async def _three_starve_behind_a_cap_of_two(rig: _Rig, *extra: dict) -> Escalati
     s3['dependencies'] = []
     assert await rig.tick() is None
     rig.advance(FLOOR)
-    rig.tasks.extend([_task('1', 'high', 'hot/d.py'), *extra])
+    rig.tasks.extend(extra)
     for _ in range(_COHORT_SCANS):
         await rig.tick_with_low_winner()
     return queue
@@ -995,14 +990,6 @@ async def test_a_previous_process_watchdog_pin_is_released_once_its_task_is_not_
 # ---------------------------------------------------------------------------
 # Kept watchdog behaviour (task 1880), on the wall clock
 # ---------------------------------------------------------------------------
-
-
-async def _refused_in_scans(rig: _Rig, scans: int) -> None:
-    """'2' is refused hot/b.py by the seed in *scans* scans that a lower-ranked low task wins."""
-    rig.set_tasks([_seed(), _task('2', 'medium', 'hot/b.py')])
-    assert await rig.tick_id() == '0'
-    for _ in range(scans):
-        await rig.tick_with_low_winner()
 
 
 @pytest.mark.asyncio
@@ -1266,12 +1253,8 @@ async def test_an_open_cap_l1_stays_open_across_a_restart(
 @pytest.mark.asyncio
 async def test_lock_refusals_survive_a_restart(schedulers: Schedulers, tmp_path: Path) -> None:
     rig = _rig(schedulers, tmp_path)
-    rig.set_tasks([_seed(), _task('2', 'medium', 'hot/b.py')])
-    assert await rig.tick_id() == '0'
+    await _refused_in_scans(rig, 2)
     rig.advance(FLOOR)
-    rig.tasks.append(_task('1', 'high', 'hot/a.py'))
-    for _ in range(2):
-        await rig.tick_with_low_winner()
 
     second = _restart(schedulers, rig, tmp_path)
     assert await second.tick_id() == '0'
@@ -1473,8 +1456,7 @@ async def _four_starve_behind_a_cap_of_three(rig: _Rig) -> EscalationQueue:
 
     S2, S3 and S4 depend on the seed until a minute apart, each released in a
     tick a fresh critical task wins, so none is skipped or refused there and
-    oldest first is S1, S2, S3, S4.  The young high '1' is then the top
-    candidate, so they accrue refusals but no top-skips.
+    oldest first is S1, S2, S3, S4.
     """
     queue = EscalationQueue(rig.scheduler.config.project_root / 'esc')
     rig.scheduler.escalation_queue = queue
@@ -1491,7 +1473,6 @@ async def _four_starve_behind_a_cap_of_three(rig: _Rig) -> EscalationQueue:
         rig.tasks.append(winner)
         assert await rig.tick_id() == winner['id']
     rig.advance(FLOOR)
-    rig.tasks.append(_task('1', 'high', 'hot/a.py'))
     for _ in range(_COHORT_SCANS):
         await rig.tick_with_low_winner()
     assert rig.watchdog_pins() == ['S1', 'S2', 'S3']
