@@ -51,7 +51,7 @@ pytestmark = [pytest.mark.whole_tree_guard]
 
 DISPUTING_1 = '0f6c2a4e-8b1d-4c3e-9a7f-5d2e1b0c9a8f'
 DISPUTING_2 = '0f6c2a4e-8b1d-4c3e-9a7f-5d2e1b0c9a90'
-MARK = {DISPUTED_BY_METADATA_KEY: [DISPUTING_1, DISPUTING_2]}
+MARK: dict[str, Any] = {DISPUTED_BY_METADATA_KEY: [DISPUTING_1, DISPUTING_2]}
 
 
 def _amendment_row(**metadata: Any) -> dict[str, Any]:
