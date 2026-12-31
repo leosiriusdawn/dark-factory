@@ -200,6 +200,16 @@ def test_restart_leaves_no_thread_of_the_old_instance(started: UnitWorld) -> Non
     assert started.pid() != old_pid
 
 
+def test_a_running_unit_whose_file_was_removed_still_stops(started: UnitWorld) -> None:
+    pid = started.pid()
+    started.unit_file.unlink()
+
+    proc = started.systemctl("stop", UNIT)
+
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert not started.any_thread_runs(pid), f"a thread of the stopped unit (pid {pid}) runs"
+
+
 @pytest.mark.timing(reason="a stop outliving the unit's TimeoutStopSec= is the behaviour under test")
 @pytest.mark.parametrize("command", ["restart", "stop"])
 def test_a_unit_still_running_at_the_stop_deadline_fails_naming_it(

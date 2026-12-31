@@ -95,8 +95,12 @@ def unit_settings(unit: str) -> list[tuple[str, str]]:
 
 
 def stop_timeout_secs(unit: str) -> float:
-    """The unit's TimeoutStopSec=, which must be a plain number of seconds."""
-    return float(dict(unit_settings(unit)).get("TimeoutStopSec", SYSTEMD_DEFAULT_STOP_TIMEOUT_SECS))
+    """The unit's TimeoutStopSec=, a plain number of seconds; systemd's default if unset or the file is gone."""
+    try:
+        settings = dict(unit_settings(unit))
+    except FileNotFoundError:
+        return SYSTEMD_DEFAULT_STOP_TIMEOUT_SECS
+    return float(settings.get("TimeoutStopSec", SYSTEMD_DEFAULT_STOP_TIMEOUT_SECS))
 
 
 def stop(unit: str) -> bool:
