@@ -73,6 +73,7 @@ def test_stdin_closed_before_the_newline_is_refused_with_what_arrived(pipe):
         read_spec_line(read_fd, timeout=_NEVER_REACHED_SECS)
 
 
+@pytest.mark.timing(reason='the read timeout is the behaviour under test, on a scripted select')
 def test_a_silent_stdin_is_refused_naming_the_timeout(pipe):
     read_fd, _ = pipe
     waits: list[float] = []
@@ -87,6 +88,7 @@ def test_a_silent_stdin_is_refused_naming_the_timeout(pipe):
     assert waits == [12.5]
 
 
+@pytest.mark.timing(reason='the read timeout is the behaviour under test, on a scripted select')
 def test_the_timeout_bounds_each_read_and_not_the_whole_line():
     """A slow link that keeps delivering is never refused, however many reads the line takes."""
     chunks = [bytes([byte]) for byte in spec_line('{"slow": true}')]
