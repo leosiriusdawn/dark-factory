@@ -2543,7 +2543,7 @@ it.
 | `invariants` | authors (prose convention) | none in code | The design invariants (`docs/legibility/design-invariants.md`) the task touches. Tier-B canonical for `inv`. |
 | `last_blocked_at` | `orchestrator/src/orchestrator/workflow.py::TaskWorkflow._mark_blocked` | `orchestrator/src/orchestrator/agents/briefing.py::BriefingAssembler._format_prior_proposal` | When the task last blocked; the briefing's stale-briefing check. |
 | `main_health_signature` | `orchestrator/src/orchestrator/main_health_fix_owner.py` | the same, through `find_tasks_by_metadata` | The sha-independent main-break signature a fix-main task owns; its dedupe key. |
-| `merge_carrier_hold` | an operator or skill, through `update_task`; `Scheduler.mark_done` resets it | `orchestrator/src/orchestrator/merge_deferred_recovery.py::ParkedMember.from_task` | Literal `true` keeps the abandoned merge-deferred sweep off a hand-parked carrier (below). |
+| `merge_carrier_hold` | an operator or skill, through `update_task`; `Scheduler.mark_done` resets it | `orchestrator/src/orchestrator/merge_deferred_recovery.py::ParkedMember.from_task` | The record `{holder, since, reason}` keeps the abandoned merge-deferred sweep off a hand-parked carrier (below). |
 | `merge_first_enqueued_at` | none since task 2172 moved the stamp to `RetryLedger.merge_first_enqueued_at` | `orchestrator/src/orchestrator/workflow.py::TaskWorkflow._stamp_first_merge_enqueue`, a legacy fast path that adopts a numeric value | When the task first entered the merge queue. Blessed for historical carriers. |
 | `merge_lane` | `orchestrator/src/orchestrator/main_health_fix_owner.py::build_main_fix_task_arguments`, `orchestrator/src/orchestrator/offline_lane_filing.py`, the operator tool `escalation/src/escalation/server.py::merge_relane` | `orchestrator/src/orchestrator/merge_lane/worker.py::lane_for_task_metadata`, `escalation/src/escalation/merge_lane_resolution.py::resolve_merge_lane` | The merge-queue priority lane, `normal` or `high` (below). Blessed for being load-bearing and stable, not for corpus volume. |
 | `merge_phase_liveness` | `orchestrator/src/orchestrator/workflow.py::TaskWorkflow._stamp_merge_phase_entered`, cleared by `::_clear_merge_phase_entered` | none in code | `{entered_at}`, stamped at merge entry. Stays blessed for historical carriers once task 9614 retires the writer. |
@@ -2658,11 +2658,16 @@ another key in the same update: `merge_carrier_hold`, below. Authors must
 not write it. Operator meaning: `OPERATIONS.md` §"Restart rejoin".
 
 `merge_carrier_hold` is Tier-A blessed, with its one home in
-`shared/src/shared/merge_carrier_hold.py`. Only the literal `true` keeps the
-abandoned merge-deferred sweep off a hand-parked carrier. An operator or a
-skill sets it with `update_task`, and `Scheduler.mark_done` resets it to
-`false` at the done write. Operator meaning: `OPERATIONS.md` §"Abandoned
-merge-deferred members (task 4737)".
+`shared/src/shared/merge_carrier_hold.py`. Its value is the record
+`{"holder": "<session or skill>", "since": "<ISO-8601 UTC>", "reason": "<what
+it waits for>"}`, and while it is set the abandoned merge-deferred sweep never
+re-drives the hand-parked carrier. The sweep files a blocking
+`merge_carrier_hold_overdue` L1 once the hold is older than 24 h. A bare `true`
+is the legacy form: it still holds, and alarms at once because its age is
+unknown. A record missing a field, or whose `since` has no UTC offset, does not
+hold. An operator or a skill sets the record with `update_task`, and
+`Scheduler.mark_done` resets the key to `false` at the done write. Operator
+meaning: `OPERATIONS.md` §"Abandoned merge-deferred members (task 4737)".
 
 `superseded_by` and `cancel_dispositions` are the cancel-with-children
 vocabulary (contract `plans/cancel-with-children-prd.md` §4.8). Their shapes
