@@ -536,7 +536,8 @@ def test_worktree_ledger_records_alone_are_not_accounting_violations():
 
 # ---------------------------------------------------------------------------
 # Main's history: which commits the queue landed, the gate re-verify split,
-# red-main episodes from the main-tip sweep, and what started on a red main.
+# red-main episodes from the main-tip sweep and the main-health probe, and what
+# started on a red main.
 # ---------------------------------------------------------------------------
 
 

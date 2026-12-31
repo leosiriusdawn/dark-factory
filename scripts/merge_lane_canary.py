@@ -20,7 +20,7 @@ from __future__ import annotations
 import statistics
 from collections import Counter, defaultdict
 from collections.abc import Callable, Iterable, Mapping, Sequence, Set
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from enum import StrEnum
 from itertools import pairwise
@@ -765,8 +765,8 @@ def accounting_violations(records: Sequence[AuditRecord]) -> AccountingTally:
 
 # ---------------------------------------------------------------------------
 # Main's history (from its reflog), the gate re-verify split, red-main
-# episodes (from the main-tip integrity sweep's journal verdicts) and the
-# verifies that started on a red main.
+# episodes (from the main-health probe's rows and, before task 12492, the
+# main-tip sweep's journal verdicts) and the verifies that started on a red main.
 # ---------------------------------------------------------------------------
 
 
@@ -851,7 +851,12 @@ def gate_reverify_split(
 
 @dataclass(frozen=True)
 class MainVerdict:
-    """One build of main at a SHA: when it ran, whether it passed and, for a failure, whether it was confirmed."""
+    """One build of main at a SHA: when it ran, whether it passed and, for a failure, whether it was confirmed.
+
+    A pass always ends an episode; one that ``exonerates`` also bounds the next
+    episode's candidate range, as the last SHA known good. A merge gate's pass
+    does not: a chain that broke main passed that same gate.
+    """
 
     started_at: datetime
     verdict_at: datetime
@@ -859,10 +864,13 @@ class MainVerdict:
     passed: bool
     confirmed: bool | None
     category: str | None = None
+    exonerates: bool = True
 
 
 @dataclass(frozen=True)
 class RedEpisode:
+    """One stretch of red main; ``module`` is None when the builds that saw it covered the whole tree."""
+
     first_red_sha12: str
     opening_sha12: str
     green_sha12: str | None
@@ -870,6 +878,7 @@ class RedEpisode:
     start: datetime
     end: datetime | None
     red_verdicts: int
+    module: str | None = None
 
 
 @dataclass(frozen=True)
@@ -943,7 +952,7 @@ FailureRun = tuple[MainVerdict | None, tuple[MainVerdict, ...], MainVerdict | No
 
 
 def _failure_runs(ordered: Sequence[MainVerdict]) -> list[FailureRun]:
-    """Each maximal run of failed verdicts, with the green verdicts before and after it."""
+    """Each maximal run of failed verdicts, with the last exonerating pass before it and the pass that ended it."""
     runs: list[FailureRun] = []
     last_green: MainVerdict | None = None
     run: list[MainVerdict] = []
@@ -953,10 +962,16 @@ def _failure_runs(ordered: Sequence[MainVerdict]) -> list[FailureRun]:
             continue
         if run:
             runs.append((last_green, tuple(run), verdict))
-        last_green, run = verdict, []
+            run = []
+        if verdict.exonerates:
+            last_green = verdict
     if run:
         runs.append((last_green, tuple(run), None))
     return runs
+
+
+def _by_sha12(landed_at: Mapping[str, datetime]) -> dict[str, datetime]:
+    return {sha[:12]: moment for sha, moment in landed_at.items()}
 
 
 def _episode(failure_run: FailureRun, landed: Mapping[str, datetime]) -> RedEpisode | None:
@@ -987,12 +1002,94 @@ def sweep_red_episodes(sweeps: Sequence[MainVerdict], landed_at: Mapping[str, da
     """
     if not sweeps:
         return None
-    landed = {sha[:12]: moment for sha, moment in landed_at.items()}
+    landed = _by_sha12(landed_at)
     runs = _failure_runs(sorted(sweeps, key=lambda v: v.started_at))
     return RedEpisodes(
         episodes=tuple(ep for run in runs if (ep := _episode(run, landed)) is not None),
         unconfirmed=sum(1 for v in sweeps if not v.passed and v.confirmed is False),
     )
+
+
+UNNAMED_MODULE = '(module not named)'
+
+
+def _red_modules(probe: MainProbe) -> tuple[str, ...]:
+    """The modules an inherited answer found red on main."""
+    return probe.failing_modules or (UNNAMED_MODULE,)
+
+
+def _probe_verdict(probe: MainProbe, *, passed: bool) -> MainVerdict:
+    return MainVerdict(
+        started_at=probe.at, verdict_at=probe.at, sha12=probe.sha[:12], passed=passed,
+        confirmed=None if passed else True,
+    )
+
+
+def _gate_verdict(sha12: str, landed: datetime) -> MainVerdict:
+    return MainVerdict(
+        started_at=landed, verdict_at=landed, sha12=sha12, passed=True, confirmed=None, exonerates=False,
+    )
+
+
+def _module_verdicts(
+    module: str, probes: Sequence[MainProbe], gate_pass_shas: Iterable[str], landed: Mapping[str, datetime],
+) -> list[MainVerdict]:
+    """What is known of *module* on main, in the order main landed the SHAs.
+
+    A pass counts only at a SHA that landed and that no probe found red. A red
+    at a SHA whose landing is unknown is kept, at its answer's instant.
+    """
+    reds = [_probe_verdict(p, passed=False) for p in probes if p.inherited and module in _red_modules(p)]
+    greens = [_probe_verdict(p, passed=True) for p in probes if p.passed and module in p.probed_modules]
+    greens += [_gate_verdict(sha[:12], landed[sha[:12]]) for sha in gate_pass_shas if sha[:12] in landed]
+    red_shas = {v.sha12 for v in reds}
+    known = reds + [v for v in greens if v.sha12 in landed and v.sha12 not in red_shas]
+    return sorted(known, key=lambda v: (landed.get(v.sha12, v.started_at), v.passed))
+
+
+def probe_red_episodes(
+    probes: Sequence[MainProbe], gate_pass_shas: Sequence[str], landed_at: Mapping[str, datetime], since: datetime,
+) -> RedEpisodes | None:
+    """Red-main episodes the main-health probe saw: a run of inherited answers about one module.
+
+    They differ from :func:`sweep_red_episodes`' in four ways. Each failing
+    module has its own episodes, because a probe runs only the modules it was
+    asked about. Evidence is ordered by when main landed the SHA, since a probe
+    answers long after that. A break shows only where some verify failed on it.
+    And a whole-tree merge gate's pass ends an episode but never bounds the
+    candidate range (:class:`MainVerdict`), so attribution can only err high.
+
+    *probes* and *gate_pass_shas* may reach back before *since*, so that an
+    earlier green can bound an episode; one already over by *since* is left
+    out. With no answer at or after *since*, main's colour was not measured and
+    the result is None.
+    """
+    in_window = [p for p in probes if p.at >= since]
+    if not in_window:
+        return None
+    landed = _by_sha12(landed_at)
+    red_modules = sorted({module for p in probes if p.inherited for module in _red_modules(p)})
+    episodes = [
+        replace(ep, module=module)
+        for module in red_modules
+        for run in _failure_runs(_module_verdicts(module, probes, gate_pass_shas, landed))
+        if (ep := _episode(run, landed)) is not None and (ep.end is None or ep.end > since)
+    ]
+    return RedEpisodes(
+        episodes=tuple(sorted(episodes, key=lambda ep: ep.start)),
+        unconfirmed=sum(1 for p in in_window if p.failed_another_way),
+    )
+
+
+def pooled_episodes(*by_source: RedEpisodes | None) -> tuple[RedEpisode, ...] | None:
+    """Every measured source's episodes by start, or None when no source measured main.
+
+    A break two sources saw is two episodes: harmless against D12's limit of 0.
+    """
+    measured = [source for source in by_source if source is not None]
+    if not measured:
+        return None
+    return tuple(sorted((ep for source in measured for ep in source.episodes), key=lambda ep: ep.start))
 
 
 @dataclass(frozen=True)
@@ -1055,7 +1152,7 @@ def _in_candidate_range(episode: RedEpisode, landed: datetime | None) -> bool:
 def chain_attributed_episodes(
     episodes: Sequence[RedEpisode], ledger: CommitLedger, chain_landing_shas: Iterable[str],
 ) -> int:
-    """Episodes with a chain landing after the last green swept SHA and at or before the first red one.
+    """Episodes with a chain landing after the last green swept or probed SHA and at or before the first red one.
 
     Conservative: a chain landing in the range need not be the cause, so this
     can only over-attribute.
