@@ -833,7 +833,12 @@ such a session does not make a pass run again. `divergences` counts, by kind
 (`verify_cache/units/documents.py::DivergenceKind`), how often what a recording
 said and what a run did came apart: each such unit, or for `wrong_build` the
 program, is evicted and pinned by the time the next verify starts, and
-`verify-cache units status` prints the pin. The field is
+`verify-cache units status` prints the pin with the task filed for it. A task
+goes into dark-factory or into the project, by its kind (A8.6 of
+`plans/verify-result-cache-prd-a8-recorded-runs.md`), in the background. A pin
+that stays `not filed` has its reason in the orchestrator's log, under
+`verify_cache.units.not_filed` or `verify_cache.units.no_dark_factory_root`.
+The field is
 null for a verdict with no session record, a remote one included, and absent
 from rows written before the field. The verdict's complete test-unit reports
 are admitted to the store citing this row, since an implement-phase red writes

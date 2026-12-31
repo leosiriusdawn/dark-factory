@@ -357,7 +357,7 @@ goes in the program doc or the task record; rationale that must outlive
 the run goes in `docs/` with a pointer from the code. A report is never
 the home of a rule.
 
-## 13. Lane instruments: the verify cache's stage-1 report, the test-environment census and the cost-class cadence
+## 13. Lane instruments: the verify cache's stage-1 report, the test-environment census, the cost-class cadence and the test-unit cache
 
 Three lane commands file findings with no human in the run.
 `verify-cache-report` (`orchestrator verify-cache report`) files its table 1,
@@ -366,12 +366,17 @@ observation", once a test has been flagged in three observed passes running.
 `verify-cache-env-census` files a test that fails in two censuses running,
 per switch. `cost-class-cadence` (`scripts/cost_class_cadence.py`) files a
 verify module whose per-pass test cost grew notably since the previous weekly
-cost-class baseline. All three file through one helper,
+cost-class baseline. The orchestrator's dispatcher files too, with no command:
+a divergence of the test-unit cache, by one of two instruments,
+`verify-units-cache` and `verify-units-project`. All five file through one helper,
 `orchestrator/src/orchestrator/verify_cache/defect_filing.py::file_rows`. A
 row is one site, and one task is filed per site. The report's tables 2 and 4
 are structural and file nothing (§6). The spec of the first two is
 `plans/verify-result-cache-prd-a7-per-test.md` A7.4 and A7.20; the cadence's
-is `docs/test-cost-classes.md`, "The weekly cadence".
+is `docs/test-cost-classes.md`, "The weekly cadence", and the test-unit
+cache's `plans/verify-result-cache-prd-a8-recorded-runs.md` A8.6. "Lane
+command" below means any of the five, and what the last two do otherwise is
+under "The test-unit cache" at the end of this section.
 
 They follow §8 with three departures:
 
@@ -412,6 +417,10 @@ on its verify module's directory, repo-relative (`orchestrator`,
 | `verify-cache-env-census` | the working-directory list (`--check working-directory`) | `kind:census-working-directory` |
 | `verify-cache-env-census` | the home-and-git list (`--check home-and-git`) | `kind:census-home-and-git` |
 | `cost-class-cadence` | a verify module's notable growth in per-pass test cost | `kind:cost-class-growth` |
+| `verify-units-cache` | a missed input, unstable observations, an unclassified failure | `kind:test-unit-missed-input`, `kind:test-unit-unstable-observations`, `kind:test-unit-unclassified` |
+| `verify-units-cache` | the day's summary | `kind:test-unit-cache-storm` |
+| `verify-units-project` | an unstable result, a wrong build, a shared path | `kind:test-unit-unstable-result`, `kind:test-unit-wrong-build`, `kind:test-unit-shared-path` |
+| `verify-units-project` | the day's summary | `kind:test-unit-project-storm` |
 
 **Severity** (open question 10). A band by the row's summed test time:
 `high` at 300 s or more, `medium` at 30 s or more, `low` below. The band is
@@ -479,3 +488,26 @@ record's `.lock` sibling from reading the record to writing it. An attempt
 by the same lane command that begins meanwhile, say a hand-run report
 during the lane's own pass, raises `FilingInProgress` before any call and
 files nothing, so two attempts cannot both find the window open.
+
+**The test-unit cache.** Its two instruments differ from the rest in these
+points:
+
+- *Where a task goes.* `verify-units-cache` files into dark-factory whatever
+  project the dispatcher verifies, `verify-units-project` into that project.
+  Each keeps its run record in the project the dispatcher verifies. A task
+  filed into another project than that carries `filed_from_project`
+  (`docs/task-authoring.md` §1, "Filing into another project").
+- *Anchor.* `test-unit:<project>/<name> (<class>)`, the name being a test
+  program's, a script's or a GUI command's in the cache. A backslash in it is
+  written `/`, and every `::` after the first `.`. A day's summary is anchored
+  `slug:test-units-<project>-<class>-<day>`. The area is `repo`.
+- *Severity.* `high` for a missed input, a wrong build and a summary, `medium`
+  for the rest. These rows measure no seconds.
+- *A closed task frees its key*, `cancelled` as well as `done`: a divergence
+  after it says that the fix did not hold. The new task names the newest of
+  them in `x_supersedes_task`.
+- *The cap* is ten tasks per class and UTC day over both instruments, counted
+  in the registry (`verify_cache/units/store.py::ClassRecord.filings`), not by
+  a last-filing stamp. The rows over it go into the day's summary task, whose
+  `x_finding_key` lists their keys beside its own.
+- *A dropped key* lapses after 24 hours.
