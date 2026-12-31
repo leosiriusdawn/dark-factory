@@ -23,11 +23,14 @@ FAKE_SYSTEMCTL_FRESH_AFTER_CALLS `show` calls after `restart`, then fresh.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import re
+import signal
 import subprocess
 import textwrap
+from collections.abc import Callable
 from pathlib import Path
 
 import pytest
@@ -35,8 +38,11 @@ import pytest
 from df_pytest_isolation import (
     CLOCK_PROVENANCE_SESSION_KEY,
     CLOCK_PROVENANCE_SOURCE_KEY,
+    PIPE_CLOSING_LEAKER_SRC,
     PYTEST_SESSION_TOKEN_ENV,
     assert_synthetic_units,
+    read_leaked_pid,
+    wait_pid_gone,
 )
 
 REPO_ROOT = Path(__file__).parents[2]
@@ -209,6 +215,71 @@ def _run_script(
         capture_output=True,
         timeout=subprocess_timeout,
     )
+
+
+def test_the_script_bound_counts_its_own_time_not_the_wall_clock(tmp_path: Path) -> None:
+    """The injected clock never moves, so a run that outlasts its budget many
+    times over on the wall clock, as one queued for a CPU does, still finishes."""
+    clocked_pids: list[int] = []
+    reads = 0
+
+    def stall_clock(pid: int) -> Callable[[], float]:
+        clocked_pids.append(pid)
+
+        def still_clock() -> float:
+            nonlocal reads
+            reads += 1
+            return 0.0
+
+        return still_clock
+
+    result = _run_script(
+        tmp_path,
+        scenario="fresh",
+        clock_file=tmp_path / "last_redeploy_orchestrator.json",
+        own_time_budget=0.01,
+        stall_clock=stall_clock,
+    )
+
+    assert result.returncode == 0, f"stdout={result.stdout!r} stderr={result.stderr!r}"
+    # The first two reads only arm the bound; the third is held against the budget.
+    assert reads >= 3, f"the run was never held against its budget; clock reads={reads}"
+    sweep_pid = _assert_held_mid_sweep(tmp_path, result)[0][1]["pid"]
+    assert clocked_pids == [sweep_pid]
+
+
+def test_a_script_that_never_exits_is_stopped_with_its_whole_group(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pidfile = tmp_path / "leaked.pid"
+    stand_in = tmp_path / "never_exits.sh"
+    stand_in.write_text("#!/bin/sh\n" + PIPE_CLOSING_LEAKER_SRC)
+    stand_in.chmod(0o755)
+    monkeypatch.setenv("LEAK_PIDFILE", str(pidfile))
+
+    leaked_pid = None
+    try:
+        with pytest.raises(subprocess.TimeoutExpired) as raised:
+            _run_script(
+                tmp_path,
+                scenario="fresh",
+                clock_file=tmp_path / "last_redeploy_orchestrator.json",
+                script=stand_in,
+                own_time_budget=2,
+            )
+
+        leaked_pid = read_leaked_pid(pidfile)
+        assert raised.value.timeout == 2
+        assert any("MAIN_UP" in note for note in raised.value.__notes__), raised.value.__notes__
+        assert wait_pid_gone(leaked_pid), (
+            f"pid {leaked_pid}, backgrounded by the stand-in script, is still "
+            "alive after _run_script timed out: the stop reached only the "
+            "direct child."
+        )
+    finally:
+        if leaked_pid is not None:
+            with contextlib.suppress(OSError):
+                os.kill(leaked_pid, signal.SIGKILL)
 
 
 def test_verified_fresh_restart_stamps_the_fleet_deploy_clock(tmp_path: Path) -> None:
