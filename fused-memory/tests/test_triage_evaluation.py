@@ -33,6 +33,7 @@ from _triage_audit_fixtures import (
     SWEEP_PROMPT_SHA256,
     T0,
     LinkHealBuilder,
+    NoSiblings,
     ReplayReaderCall,
     SettableClock,
     SweptLink,
@@ -131,13 +132,6 @@ ANSWERS = {
     ReaderId.OPUS: ReaderAnswers(membership=Verdict.RELATED),
     ReaderId.ASTRA: ReaderAnswers(membership=Verdict.UNRELATED),
 }
-
-
-class NoSiblings:
-    """A SiblingSource for earlier records with no existing children."""
-
-    async def grouped_block(self, project_id: str, earlier_id: str):
-        return None
 
 
 def swept(write_key: str, *, verdict: Verdict = Verdict.UNRELATED) -> SweptLink:

@@ -335,6 +335,13 @@ print(json.dumps({'renderer': {'related_notes': 1}, 'context': '\n'.join(shown)}
 FAKE_RENDERER = RendererCommand(argv=(sys.executable, '-c', FAKE_RENDERER_SOURCE), timeout=30.0)
 
 
+class NoSiblings:
+    """A SiblingSource for earlier records with no existing children."""
+
+    async def grouped_block(self, project_id: str, earlier_id: str):
+        return None
+
+
 # ---------------------------------------------------------------------------
 # A real link_heal.db, written only through LinkHealLedger's writer API.
 # ---------------------------------------------------------------------------

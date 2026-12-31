@@ -23,6 +23,7 @@ from _triage_audit_fixtures import (
     SWEEP_MODEL,
     SWEEP_PROMPT_SHA256,
     T0,
+    NoSiblings,
     ReplayReaderCall,
     SettableClock,
     TrialBuilder,
@@ -81,13 +82,6 @@ EXPECTED = AuditExpectations(
     adjudicator=AdjudicatorFingerprint(model=SWEEP_MODEL, prompt_sha256=SWEEP_PROMPT_SHA256),
     renderer_version=1, questions_digest=QUESTIONS_DIGEST, sampler=ControlSampler(seed=1580701),
 )
-
-
-class NoSiblings:
-    """A SiblingSource for earlier records with no existing children."""
-
-    async def grouped_block(self, project_id: str, earlier_id: str):
-        return None
 
 
 @dataclass

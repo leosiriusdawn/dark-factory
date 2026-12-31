@@ -31,6 +31,7 @@ from _triage_audit_fixtures import (
     SWEEP_PROMPT_SHA256,
     T0,
     LinkHealBuilder,
+    NoSiblings,
     ReplayReaderCall,
     SettableClock,
     SweptLink,
@@ -148,13 +149,6 @@ async def world(tmp_path: Path):
     finally:
         ledger.close()
         await store.close()
-
-
-class NoSiblings:
-    """A SiblingSource for earlier records with no existing children."""
-
-    async def grouped_block(self, project_id: str, earlier_id: str):
-        return None
 
 
 async def snapshot_of(world, *, expected: AuditExpectations | None = None,
