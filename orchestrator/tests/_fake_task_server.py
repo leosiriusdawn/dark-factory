@@ -25,8 +25,6 @@ __all__ = ['FILED_AT', 'FakeTaskServer']
 FINDING_KEY = 'x_finding_key'
 #: The updatedAt of a task nothing has written since it was seeded or created.
 FILED_AT = datetime(2026, 1, 1, tzinfo=UTC)
-#: The longest a held call waits, so a test that never lets go fails rather than hangs.
-_HELD_SECS = 60.0
 _DEFAULT_LIMIT = 50
 
 
@@ -170,7 +168,7 @@ class FakeTaskServer:
         }
         if not self._answering.is_set():
             self._holds_a_call.set()
-            self._answering.wait(_HELD_SECS)
+            self._answering.wait()
         with self._lock:
             self._calls.append((name, copy.deepcopy(dict(arguments))))
             tool = tools.get(name)

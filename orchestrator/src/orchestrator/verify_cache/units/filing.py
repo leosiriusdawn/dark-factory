@@ -251,12 +251,13 @@ class DivergenceFiling:
         for pin in pins:
             if pin.task is None:
                 unfiled.setdefault(_Site.of_pin(pin), []).append(pin)
+        awaited = self._awaited(unfiled)
         for instrument in _SUMMARIES:
             for unit_class in TestUnitClass:
                 sites = {site: held for site, held in unfiled.items()
                          if site.instrument is instrument and site.unit_class is unit_class}
                 if sites and (root := roots.get(instrument.files_into)) is not None:
-                    await self._file(instrument, root, sites, run_id)
+                    await self._file(instrument, root, sites, awaited, run_id)
 
     def _roots(self) -> Mapping[TaskStore, Path]:
         """The root of each side's project; dark-factory's is left out, and why is logged, when it cannot
@@ -302,6 +303,16 @@ class DivergenceFiling:
         """The finding key of *site*'s task, which also names its evidence."""
         return site_key(self._anchored(site), _TABLE[site.kind].table, _AREA)
 
+    def _awaited(self, unfiled: Iterable[_Site]) -> frozenset[str]:
+        """The finding keys of all *unfiled* sites and of today's summaries. A pass files each class, and each
+        summary, in a call of its own, so a call must not take what another one offers for gone."""
+        today = _day_of(self.clock())
+        summaries = {
+            site_key(TestUnitDaySite(self._project, unit_class, today), table, _AREA)
+            for table in _SUMMARIES.values() for unit_class in TestUnitClass
+        }
+        return frozenset(summaries.union(map(self._key, unfiled)))
+
     def _row(self, site: _Site, pins: Sequence[Pin]) -> DefectRow:
         """The row of *site*, whose *pins* have no task, with what is kept of its latest divergence."""
         kind_filing = _TABLE[site.kind]
@@ -319,17 +330,19 @@ class DivergenceFiling:
         )
 
     async def _file(
-        self, instrument: Instrument, root: Path, sites: Mapping[_Site, Sequence[Pin]], run_id: str,
+        self, instrument: Instrument, root: Path, sites: Mapping[_Site, Sequence[Pin]],
+        awaited: frozenset[str], run_id: str,
     ) -> None:
         """File *sites*, of one class and *instrument*, into the project at *root*, as far as the class's
-        day allows, list the rest in the day's summary, and give their pins the tasks."""
+        day allows, list the rest in the day's summary, and give their pins the tasks. *awaited* are the
+        finding keys of every site and summary of the pass."""
         now = self.clock()
         run = FilingRun(
             self.project_root, instrument, run_id, now, _AREA,
-            filed_into=root if instrument.files_into is TaskStore.DARK_FACTORY else None,
+            filed_into=root if instrument.files_into is TaskStore.DARK_FACTORY else None, awaited=awaited,
         )
         [unit_class] = {site.unit_class for site in sites}
-        day = now.astimezone(UTC).date()
+        day = _day_of(now)
         rows = await asyncio.to_thread(lambda: [self._row(site, pins) for site, pins in sites.items()])
         filed = await self._file_rows(rows, await self._left(unit_class, day), run)
         if filed is None:
@@ -423,6 +436,11 @@ class DivergenceFiling:
             evidence = self.evidence.read(name)
             if isinstance(evidence, NoEvidence) or self.clock() - evidence.at >= _UNPINNED_FOR:
                 self.evidence.remove(name)
+
+
+def _day_of(at: datetime) -> date:
+    """The day *at* counts for: a class's ten, and its summary, are of a UTC day."""
+    return at.astimezone(UTC).date()
 
 
 def _task(run: FilingRun, task_id: str) -> TaskRef:

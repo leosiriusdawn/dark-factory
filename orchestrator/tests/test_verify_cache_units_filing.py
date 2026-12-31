@@ -42,6 +42,10 @@ _UNDECIDED = {'status': 'pending', 'reason': 'wait_timeout'}
 #: The finding key of the summary of NOW's Rust divergences that dark-factory's side has over its tasks.
 _SUMMARY_KEY = finding_key(
     'repo', f'slug:test-units-reify-rust-{NOW.date().isoformat()}', 'kind:test-unit-cache-storm')
+#: What a pin is told of its ticket, and how often it is submitted, when several calls of a pass share one run record.
+_SHARED_RECORD_DEFECT = 'review:15452:b5ac5086fc54'
+#: A summary the curator folded into another author's task wrote over that task's details.
+_FOLDED_SUMMARY_DEFECT = 'review:15452:4d572f3965e4'
 HOUR, DAY = timedelta(hours=1), timedelta(days=1)
 
 
@@ -264,6 +268,22 @@ class TestAFilingThatFails:
         assert await dispatcher.tasks() == {_UNIT: pins.TaskRef('dark_factory', int(target))}
         assert len(tasks.calls('submit_task')) == 1
 
+    @pytest.mark.defect(_SHARED_RECORD_DEFECT)
+    async def test_a_site_whose_submissions_fail_is_submitted_twice_at_most_whatever_other_classes_file(
+        self, dispatcher: _Dispatcher, tasks: FakeTaskServer,
+    ):
+        await dispatcher.diverge(_missed())
+        [rust] = dispatcher.evidence.names()
+        await dispatcher.diverge(divergence(K.MISSED_INPUT, _SCRIPT, INFRA))
+        [infra] = dispatcher.evidence.names() - {rust}
+        tasks.script_next_ticket(infra, _UNDECIDED)
+
+        for _ in range(4):
+            tasks.script_next_ticket(rust, {'status': 'failed', 'reason': 'server_restart'})
+            await dispatcher.verify()
+
+        assert tasks.submitted_keys().count(rust) == 2
+
     async def test_an_unknown_dark_factory_root_is_named_and_holds_back_its_side_alone(
         self, dispatcher: _Dispatcher, tasks: FakeTaskServer, caplog: pytest.LogCaptureFixture,
     ):
@@ -355,6 +375,26 @@ class TestAfterTheTaskClosed:
 
         assert await dispatcher.tasks() == {_UNIT: _ref(first)}
         assert len(tasks.created_tasks()) == 1
+
+    @pytest.mark.defect(_SHARED_RECORD_DEFECT)
+    async def test_one_whose_ticket_was_decided_while_another_class_was_filed_belongs_to_that_task(
+        self, dispatcher: _Dispatcher, tasks: FakeTaskServer,
+    ):
+        await dispatcher.diverge(_missed())
+        [rust] = dispatcher.evidence.names()
+        tasks.script_next_ticket(rust, _UNDECIDED, {'status': 'created'})
+        await dispatcher.verify(divergence(K.MISSED_INPUT, _SCRIPT, INFRA))
+        created = tasks.created_tasks()
+        assert len(created) == 2
+        for task in created:
+            tasks.set_status(task['id'], 'done', NOW + HOUR)
+
+        dispatcher.now = NOW + 2 * HOUR
+        await dispatcher.verify()
+
+        [first] = [task for task in created if rust in task['metadata']['x_finding_key']]
+        assert (await dispatcher.tasks())[_UNIT] == _ref(first)
+        assert len(tasks.created_tasks()) == 2
 
     async def test_one_after_such_a_closing_files_a_new_task_once_the_closing_is_read(
         self, dispatcher: _Dispatcher, tasks: FakeTaskServer,
@@ -619,6 +659,27 @@ class TestStorms:
         assert details.count(f'`{listed}`') == 1
         assert (len(_own_tasks(tasks)), _summaries(tasks)) == (10, [])
 
+    @pytest.mark.defect(_SHARED_RECORD_DEFECT)
+    async def test_tickets_decided_while_the_summary_is_filed_give_their_sites_the_tasks_they_became(
+        self, dispatcher: _Dispatcher, tasks: FakeTaskServer,
+    ):
+        await dispatcher.diverge(*_programs(1, 15))
+        for key in dispatcher.evidence.names():
+            tasks.script_next_ticket(key, _UNDECIDED, {'status': 'created'})
+        await dispatcher.verify()
+        tasks.curate()
+        for task in tasks.created_tasks():
+            tasks.set_status(task['id'], 'done', NOW + HOUR)
+
+        dispatcher.now = NOW + 2 * HOUR
+        await dispatcher.verify()
+
+        [summary] = _summaries(tasks)
+        own = _own_tasks(tasks)
+        assert len(own) == 10
+        assert all([len(await dispatcher.programs_of(_ref(task))) == 1 for task in own])
+        assert len(await dispatcher.programs_of(_ref(summary))) == 5
+
     async def test_a_summary_not_filed_yet_is_followed_by_the_next_pass(
         self, dispatcher: _Dispatcher, tasks: FakeTaskServer,
     ):
@@ -653,6 +714,7 @@ class TestStorms:
         assert list((await dispatcher.tasks()).values()).count(_ref(summary)) == 295
 
     @pytest.mark.defect('review:15452:4d572f3965e4')
+    @pytest.mark.defect(_FOLDED_SUMMARY_DEFECT)
     async def test_a_summary_folded_into_anothers_task_adds_its_list_to_the_text_there(
         self, dispatcher: _Dispatcher, tasks: FakeTaskServer, another_authors: dict[str, Any],
     ):
@@ -665,6 +727,7 @@ class TestStorms:
         assert _summaries(tasks) == []
 
     @pytest.mark.defect('review:15452:4d572f3965e4')
+    @pytest.mark.defect(_FOLDED_SUMMARY_DEFECT)
     async def test_a_later_pass_adds_its_own_site_to_that_text_and_repeats_none(
         self, dispatcher: _Dispatcher, tasks: FakeTaskServer, another_authors: dict[str, Any],
     ):

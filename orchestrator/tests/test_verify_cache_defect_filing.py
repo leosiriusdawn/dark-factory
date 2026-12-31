@@ -1432,6 +1432,53 @@ class TestTestUnitDivergences:
         [filed] = after.of(FilingState.FILED)
         assert fake.task(str(filed.task_id))['metadata']['x_supersedes_task'] == first_task
 
+    @pytest.mark.defect('review:15452:b5ac5086fc54')
+    @pytest.mark.parametrize('decided', ['before the other rows attempt', 'when that attempt reads the ticket'])
+    @pytest.mark.asyncio
+    async def test_an_awaited_key_is_told_its_task_though_an_attempt_with_other_rows_came_first(
+        self, tmp_path: Path, decided: str,
+    ) -> None:
+        fake = FakeTaskServer()
+        _, [row, other] = self._covered_rows()
+        fake.script_next_ticket(_key(row), {'status': 'pending', 'reason': 'wait_timeout'}, {'status': 'created'})
+
+        with fake.serve() as server:
+            await self._file(server.url, [row], self._divergence_run(tmp_path))
+            if decided == 'before the other rows attempt':
+                fake.curate()
+            await self._file(
+                server.url, [other],
+                dataclasses.replace(self._divergence_run(tmp_path), awaited=frozenset({_key(row), _key(other)})))
+            [task, _] = fake.created_tasks()
+            fake.set_status(task['id'], 'done')
+            told = await self._file(server.url, [row], self._divergence_run(tmp_path, T0 + timedelta(hours=1)))
+
+        assert [outcome.task_id for outcome in told.of(FilingState.FILED)] == [task['id']]
+        assert read_run_record(tmp_path / 'reify', Instrument.TEST_UNITS_CACHE).tickets == {}
+
+    @pytest.mark.defect('review:15452:b5ac5086fc54')
+    @pytest.mark.asyncio
+    async def test_only_an_awaited_key_keeps_its_place_among_the_two_submissions_when_it_is_not_offered(
+        self, tmp_path: Path,
+    ) -> None:
+        fake = FakeTaskServer()
+        _, [awaited, gone, other] = self._covered_rows(3)
+        for row in (awaited, gone):
+            fake.script_next_ticket(_key(row), {'status': 'failed', 'reason': 'server_restart'})
+
+        with fake.serve() as server:
+            await self._file(server.url, [awaited, gone], self._divergence_run(tmp_path))
+            await self._file(
+                server.url, [other],
+                dataclasses.replace(self._divergence_run(tmp_path), awaited=frozenset({_key(awaited)})))
+
+        tickets = read_run_record(tmp_path / 'reify', Instrument.TEST_UNITS_CACHE).tickets
+        assert {key: (entry.ticket, entry.submits) for key, entry in tickets.items()} == {_key(awaited): (None, 1)}
+
+    def test_only_a_caller_that_follows_its_tasks_awaits_keys(self, tmp_path: Path) -> None:
+        with pytest.raises(ValueError, match='awaited'):
+            dataclasses.replace(_run(tmp_path, T0), awaited=frozenset({'fk-aaaaaaaaaaaa'}))
+
     @staticmethod
     def _covered_rows(count: int = 2) -> tuple[DefectRow, list[DefectRow]]:
         """A day's summary row, and the *count* rows whose keys it covers."""

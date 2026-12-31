@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import fcntl
 import json
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence, Set
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from datetime import date, datetime, timedelta
@@ -95,9 +95,9 @@ class Instrument(StrEnum):
     @property
     def caller_follows_tasks(self) -> bool:
         """Whether the caller keeps each row's task, reads its status, and offers the row again when that task's
-        fix did not hold. So it is told what task a ticket became though that has closed since, and the ticket
-        then leaves the run record. A row of any other instrument is taken for a new measurement, and is
-        filed again at once."""
+        fix did not hold. So it is told what task a ticket became though that has closed since, and only then
+        does the ticket leave the run record. A row of any other instrument is taken for a new measurement,
+        and is filed again at once."""
         return _INSTRUMENT_FACTS[self].caller_follows_tasks
 
     @property
@@ -404,7 +404,9 @@ class AreaRule(Protocol):
 class FilingRun:
     """One filing attempt's identity: the project it ran for, which keeps its run record, by which
     instrument, when, the area rule it keys with, and dark-factory's root in *filed_into* when the
-    instrument files into it."""
+    instrument files into it. *awaited* are the keys of every row a caller that follows its tasks offers in
+    this attempt or another: one it does not offer in this attempt is not gone, so its ticket and its count
+    of submissions stay in the run record."""
 
     project_root: Path
     instrument: Instrument
@@ -412,6 +414,7 @@ class FilingRun:
     at: datetime
     area_rule: AreaRule
     filed_into: Path | None = None
+    awaited: frozenset[str] = frozenset()
 
     @property
     def task_root(self) -> Path:
@@ -424,6 +427,8 @@ class FilingRun:
                 f'a {self.instrument} run files into {self.instrument.files_into}, and filed_into names the '
                 f'root of dark-factory alone: {self.filed_into}'
             )
+        if self.awaited and not self.instrument.caller_follows_tasks:
+            raise ValueError(f'a {self.instrument} run has no awaited keys, since its caller follows no task')
         if not self.run_id.strip():
             raise ValueError(f'a filing run needs a run id: {self.run_id!r}')
         if self.at.tzinfo is None or self.at.utcoffset() is None:
@@ -822,8 +827,10 @@ async def _file(
 ) -> tuple[Filed, RunRecord]:
     """Settle recorded tickets, submit under the cap, resolve the new tickets; the record carries the old attempt."""
     refiled_after = run.instrument.refiled_after
-    ledger = _Ledger(tickets=_in_flight(record.tickets, found, keyed, refiled_after), dropped=dict(record.dropped))
-    await _resolve(server, ledger.open_tickets(), ledger, run)
+    offered = keyed.keys() | {key for row in keyed.values() for key in row.covers}
+    untold = run.awaited - offered
+    ledger = _Ledger(_in_flight(record.tickets, found, offered, untold, refiled_after), dict(record.dropped))
+    await _resolve(server, ledger.open_tickets(), ledger, run, untold)
     if not run.instrument.caller_follows_tasks:
         ledger.forget_filed_and_closed(found, refiled_after)
     standing = {
@@ -837,7 +844,7 @@ async def _file(
     submitted = await _submit(server, submissions, keyed, ledger)
     last_filing_at = run.at if submitted.tickets else record.last_filing_at
     _write_record(run, ledger.record(last_filing_at, record.last_attempt))
-    await _resolve(server, submitted.tickets, ledger, run)
+    await _resolve(server, submitted.tickets, ledger, run, untold)
     outcomes = tuple(
         standing[key] or _after_selection(key, row, submitted, ledger, window)
         for key, row in keyed.items()
@@ -852,13 +859,16 @@ async def _file(
 def _in_flight(
     tickets: Mapping[str, TicketEntry],
     found: Mapping[str, tuple[_Carrier, ...]],
-    keyed: Mapping[str, DefectRow],
+    offered: Set[str],
+    untold: Set[str],
     refiled_after: frozenset[TaskStatus],
 ) -> dict[str, TicketEntry]:
-    """The recorded entries still to follow: no task keeps the key, and a ticket or a row to resubmit is left."""
+    """The recorded entries still to follow: every *untold* key's, whose caller cannot be told in this attempt
+    what became of it, and each other's that no task keeps and that has a ticket or a row to resubmit."""
     return {
         key: entry for key, entry in tickets.items()
-        if _keeper(found.get(key, ()), refiled_after) is None and (entry.ticket is not None or key in keyed)
+        if key in untold or (
+            _keeper(found.get(key, ()), refiled_after) is None and (entry.ticket is not None or key in offered))
     }
 
 
@@ -1187,9 +1197,11 @@ async def _submit(
     return _Submitted(tickets, failures)
 
 
-async def _resolve(server: TaskServer, tickets: Mapping[str, str], ledger: _Ledger, run: FilingRun) -> None:
+async def _resolve(
+    server: TaskServer, tickets: Mapping[str, str], ledger: _Ledger, run: FilingRun, untold: Set[str],
+) -> None:
     """Resolve every ticket once, together; then settle ticket by ticket, each for all of its keys, so no two
-    combines race on a task."""
+    combines race on a task. An *untold* key keeps the ticket that filed it, to be told by a later attempt."""
     keys_of: dict[str, list[str]] = {}
     for key, ticket in tickets.items():
         keys_of.setdefault(ticket, []).append(key)
@@ -1202,7 +1214,8 @@ async def _resolve(server: TaskServer, tickets: Mapping[str, str], ledger: _Ledg
         entries = {key: ledger.tickets[key] for key in keys}
         folded = await _fold(server, entries, answer)
         for key, entry in entries.items():
-            ledger.apply(key, _settle(ticket, entry, folded, run))
+            kept_once_filed = key in untold or not run.instrument.caller_follows_tasks
+            ledger.apply(key, _settle(ticket, entry, folded, run, kept_once_filed=kept_once_filed))
 
 
 async def _fold(server: TaskServer, entries: Mapping[str, TicketEntry], answer: Answer) -> Answer:
@@ -1217,7 +1230,9 @@ async def _fold(server: TaskServer, entries: Mapping[str, TicketEntry], answer: 
     return answer if failure is None else Answer(None, f'combined into task {task_id}, {failure}', True)
 
 
-def _settle(ticket: str, entry: TicketEntry, answer: Answer, run: FilingRun) -> _Settlement:
+def _settle(
+    ticket: str, entry: TicketEntry, answer: Answer, run: FilingRun, *, kept_once_filed: bool,
+) -> _Settlement:
     """Map the resolve *answer* for *ticket* to the next state of the *entry* of one of its keys."""
     if answer.reply is None:
         return _Settlement.awaiting(ticket, entry, answer.failure)
@@ -1226,7 +1241,7 @@ def _settle(ticket: str, entry: TicketEntry, answer: Answer, run: FilingRun) -> 
     reason = None if given is None else str(given)
     task_id = answer.reply.get('task_id')
     if status in _TASK_TERMINAL and task_id is not None:
-        kept = None if run.instrument.caller_follows_tasks else entry
+        kept = entry if kept_once_filed else None
         return _Settlement(FilingState.FILED, kept, task_id=str(task_id), ticket=ticket)
     if status == 'failed' and reason in RETRYABLE_FAILURES and entry.submits < MAX_SUBMITS:
         return _Settlement(FilingState.NOT_YET_FILED, TicketEntry(None, entry.submits), reason=f'failed: {reason}')

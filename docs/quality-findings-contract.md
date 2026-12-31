@@ -509,7 +509,12 @@ points:
   still told to the pins first, because they, not the row, say whether a
   divergence is later than the closing.
 - *A ticket leaves the run record* once the task it became has been told, not
-  once a lookup finds the key.
+  once a lookup finds the key. One pass makes several attempts on one record, a
+  class at a time and its summary after it, so each names the keys the whole
+  pass awaits (`FilingRun.awaited`): those of every pin without a task, and of
+  the day's summaries. An awaited key an attempt does not offer keeps its ticket
+  and its count of submissions. Any other follows the rule above for a key whose
+  row is gone.
 - *The cap* is ten tasks per class and UTC day over both instruments, counted
   in the registry (`verify_cache/units/store.py::ClassRecord.filings`), not by
   a last-filing stamp. The rows over it go into the day's summary task, whose
