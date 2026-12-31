@@ -1,0 +1,205 @@
+"""Every piece of harness and shared state that answers the scheduler has a restart disposition (INV-15).
+
+The register is ``orchestrator/src/orchestrator/harness_restart_state.py``.
+Its names come from two readings of the code: what the component files of
+:data:`HARNESS_SCOPE` hold, and which ``Harness`` attributes are read by the
+methods ``Harness`` hands to its scheduler (:func:`read_for_the_scheduler`).
+A name with no entry fails, and so does an entry naming nothing, a name
+entered twice, and a restored or rebuilt entry whose restart test does not
+exist.  The shared reader and its controls are ``_restart_register_scan.py``
+and ``test_restart_register_scan.py``.
+"""
+from __future__ import annotations
+
+import ast
+import textwrap
+from collections.abc import Iterable, Iterator
+from pathlib import Path
+
+import pytest
+from _restart_register_scan import (
+    FUNCTIONS,
+    STATE_FACTS,
+    FileStateFacts,
+    GapKind,
+    RegisterGap,
+    StateScope,
+    callee_name,
+    found_state,
+    of_kind,
+    register_gaps,
+    target_leaves,
+)
+from _tree_scan import REPO_ROOT, TREE_PASS_XDIST_GROUP, ParsedModule, TreeAnalysis, TreePass
+
+from orchestrator import harness_restart_state
+from orchestrator.restart_register import StateName
+
+# The family marker and shared group: shared/src/shared/whole_tree_guard_family.py::WHOLE_TREE_GUARD_MARKER, _tree_scan.py.
+pytestmark = [
+    pytest.mark.whole_tree_guard,
+    pytest.mark.xdist_group(TREE_PASS_XDIST_GROUP),
+    pytest.mark.medium,
+]
+
+ORCHESTRATOR = 'orchestrator/src/orchestrator/'
+SHARED = 'shared/src/shared/'
+HARNESS = ORCHESTRATOR + 'harness.py'
+HARNESS_REGISTER = ORCHESTRATOR + 'harness_restart_state.py'
+
+HARNESS_SCOPE = StateScope(
+    files=frozenset({
+        ORCHESTRATOR + 'already_landed_abstain_memo.py',
+        ORCHESTRATOR + 'api_health_policy.py',
+        ORCHESTRATOR + 'auto_eval_pair.py',
+        ORCHESTRATOR + 'provenance_conflict.py',
+        ORCHESTRATOR + 'reserve_dispatch_hold.py',
+        SHARED + 'api_health.py',
+    }),
+    classes_alone=frozenset({(SHARED + 'usage_gate.py', 'UsageGate')}),
+    dataclass_fields_of=frozenset({(SHARED + 'account_state.py', 'AccountState')}),
+)
+
+
+def self_attributes(node: ast.AST) -> frozenset[str]:
+    """Every ``X`` of a ``self.X`` anywhere under *node*."""
+    return frozenset(
+        child.attr for child in ast.walk(node)
+        if isinstance(child, ast.Attribute) and isinstance(child.value, ast.Name) and child.value.id == 'self'
+    )
+
+
+def is_scheduler_port(target: ast.expr) -> bool:
+    """Whether *target* is ``self.scheduler.<port>``."""
+    return (
+        isinstance(target, ast.Attribute)
+        and isinstance(target.value, ast.Attribute) and target.value.attr == 'scheduler'
+        and isinstance(target.value.value, ast.Name) and target.value.value.id == 'self'
+    )
+
+
+def handed_to_the_scheduler(harness: ast.ClassDef) -> Iterator[str]:
+    """The ``self.X`` names in a ``Scheduler(...)`` call or assigned to a ``self.scheduler`` port."""
+    for node in ast.walk(harness):
+        if isinstance(node, ast.Call) and callee_name(node) == 'Scheduler':
+            yield from self_attributes(node)
+        elif isinstance(node, ast.Assign) and any(
+            is_scheduler_port(leaf) for target in node.targets for leaf in target_leaves(target)
+        ):
+            yield from self_attributes(node.value)
+
+
+def read_for_the_scheduler(tree: ast.Module) -> frozenset[str]:
+    """The ``Harness`` names that are not its methods and that the names handed to the scheduler are, or read through its methods."""
+    read: set[str] = set()
+    for harness in (node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == 'Harness'):
+        methods = {node.name: node for node in harness.body if isinstance(node, FUNCTIONS)}
+        followed: set[str] = set()
+        pending = set(handed_to_the_scheduler(harness))
+        while pending:
+            name = pending.pop()
+            if name not in methods:
+                read.add(name)
+            elif name not in followed:
+                followed.add(name)
+                pending |= self_attributes(methods[name])
+    return frozenset(read)
+
+
+def harness_facts(module: ParsedModule) -> frozenset[str]:
+    return read_for_the_scheduler(module.tree)
+
+
+def harness_file() -> tuple[Path, ...]:
+    return (REPO_ROOT / HARNESS,)
+
+
+READ_FOR_THE_SCHEDULER = TreeAnalysis(name='harness_read_for_the_scheduler', files=harness_file, extract=harness_facts)
+
+TREE_ANALYSES = (STATE_FACTS, READ_FOR_THE_SCHEDULER)
+
+
+def harness_state(facts: Iterable[FileStateFacts], read: frozenset[str]) -> frozenset[StateName]:
+    """The attributes ``Harness`` assigns on ``self`` that are among *read*; a class constant is not one."""
+    return frozenset(
+        StateName(HARNESS, owner, name)
+        for file_facts in facts if file_facts.path == HARNESS
+        for owner, name in file_facts.class_attributes if owner == 'Harness' and name in read
+    )
+
+
+@pytest.fixture(scope='module')
+def answering_state(tree_pass: TreePass) -> frozenset[StateName]:
+    facts = tuple(tree_pass.facts(STATE_FACTS).values())
+    read = frozenset[str]().union(*tree_pass.facts(READ_FOR_THE_SCHEDULER).values())
+    return found_state(facts, HARNESS_SCOPE) | harness_state(facts, read)
+
+
+@pytest.fixture(scope='module')
+def live_register_gaps(answering_state: frozenset[StateName]) -> tuple[RegisterGap, ...]:
+    return register_gaps(
+        answering_state, harness_restart_state.ENTRIES, register=HARNESS_REGISTER, repo_root=REPO_ROOT,
+    )
+
+
+HANDED_SOURCE = """
+    class Harness:
+        LIMIT = 3
+
+        def __init__(self, config):
+            self.scheduler = Scheduler(
+                config,
+                callbacks=SchedulerCallbacks(
+                    direct=self._direct,
+                    through=self._through,
+                    in_a_lambda=lambda: self._read_in_a_lambda,
+                ),
+            )
+            self.scheduler._gate = self._gate
+
+        def _direct(self):
+            return self._read_directly and self.LIMIT
+
+        def _through(self):
+            return self._helper()
+
+        async def _helper(self):
+            return self._read_by_the_helper or self._through()
+
+        def _gate(self):
+            return self._read_by_the_gate
+
+        def _not_handed(self):
+            return self._read_by_nobody_handed
+
+    class Other:
+        def __init__(self):
+            self.scheduler = Scheduler(on_x=self._another_class_s)
+"""
+
+
+def test_the_reader_follows_every_name_handed_to_the_scheduler_and_no_other() -> None:
+    assert read_for_the_scheduler(ast.parse(textwrap.dedent(HANDED_SOURCE))) == {
+        'LIMIT', '_read_directly', '_read_by_the_helper', '_read_in_a_lambda', '_read_by_the_gate',
+    }
+
+
+def test_the_pass_read_every_file_the_scope_names(tree_pass: TreePass) -> None:
+    read = {file.path for file in tree_pass.facts(STATE_FACTS).values()}
+    named_through_a_class = {path for path, _ in HARNESS_SCOPE.classes_alone | HARNESS_SCOPE.dataclass_fields_of}
+
+    assert {HARNESS, *HARNESS_SCOPE.files, *named_through_a_class} <= read
+
+
+COMPONENT_NOTE = (
+    'an undeclared attribute that holds a component whose file HARNESS_SCOPE does not list needs that file '
+    "added to the scope, so the component's own state is declared too"
+)
+
+
+@pytest.mark.parametrize('kind', GapKind)
+def test_the_register_agrees_with_the_code(live_register_gaps: tuple[RegisterGap, ...], kind: GapKind) -> None:
+    gaps = of_kind(live_register_gaps, kind)
+    notes = [COMPONENT_NOTE] if kind is GapKind.UNDECLARED else []
+
+    assert not gaps, '\n'.join([f'{len(gaps)} gap(s):', *(gap.render() for gap in gaps), *notes])
