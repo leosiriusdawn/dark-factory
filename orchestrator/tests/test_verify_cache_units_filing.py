@@ -19,7 +19,7 @@ from shared.testing_sockets import refused_port
 from orchestrator.verify_cache.units import documents as docs
 from orchestrator.verify_cache.units import parts, pins
 from orchestrator.verify_cache.units.evidence import EvidenceFiles
-from orchestrator.verify_cache.units.filing import DivergenceFiling
+from orchestrator.verify_cache.units.filing import SITES_LISTED, DivergenceFiling
 from orchestrator.verify_cache.units.store import TestUnitStore
 
 pytestmark = [pytest.mark.medium, pytest.mark.asyncio]
@@ -373,3 +373,167 @@ class TestAfterTheTaskClosed:
 
         assert await dispatcher.tasks() == {_UNIT: _ref(task)}
         assert any(f'dark_factory#{task["id"]}' in message for message in caplog.messages)
+
+
+def _programs(first: int, last: int, kind: docs.DivergenceKind = K.MISSED_INPUT) -> list[docs.Divergence]:
+    """One divergence of *kind* in each of the programs numbered *first* to *last*."""
+    return [divergence(kind, rust_unit('tests::adds', f'crate-{number:02}@debug')) for number in range(first, last + 1)]
+
+
+def _is_summary(task: dict[str, Any]) -> bool:
+    return 'more divergences' in task['title']
+
+
+def _own_tasks(tasks: FakeTaskServer, project_root: Path | None = None) -> list[dict[str, Any]]:
+    """The created tasks that are about one site."""
+    root = None if project_root is None else str(project_root)
+    return [task for task in tasks.created_tasks(root) if not _is_summary(task)]
+
+
+def _summaries(tasks: FakeTaskServer, project_root: Path | None = None) -> list[dict[str, Any]]:
+    root = None if project_root is None else str(project_root)
+    return [task for task in tasks.created_tasks(root) if _is_summary(task)]
+
+
+class TestStorms:
+    async def test_eleven_sites_in_one_day_file_ten_tasks_and_a_summary(
+        self, dispatcher: _Dispatcher, tasks: FakeTaskServer,
+    ):
+        await dispatcher.verify(*_programs(1, 11))
+
+        assert len(_own_tasks(tasks)) == 10
+        [summary] = _summaries(tasks)
+        [listed] = [subject for subject, ref in (await dispatcher.tasks()).items() if ref == _ref(summary)]
+        assert listed.partition('$')[0] in summary['details']
+        assert None not in (await dispatcher.tasks()).values()
+        [filed] = (await dispatcher.store.class_records())[RUST].filings
+        assert (filed.day, filed.filed) == (NOW.date(), 10)
+
+    async def test_ten_sites_need_no_summary(self, dispatcher: _Dispatcher, tasks: FakeTaskServer):
+        await dispatcher.verify(*_programs(1, 10))
+
+        assert (len(_own_tasks(tasks)), _summaries(tasks)) == (10, [])
+
+    async def test_the_passes_of_one_day_share_its_ten_and_its_one_summary(
+        self, dispatcher: _Dispatcher, tasks: FakeTaskServer,
+    ):
+        await dispatcher.verify(*_programs(1, 6))
+        dispatcher.now += HOUR
+        await dispatcher.verify(*_programs(7, 11))
+        dispatcher.now += HOUR
+        await dispatcher.verify(*_programs(12, 12))
+
+        assert len(_own_tasks(tasks)) == 10
+        [summary] = _summaries(tasks)
+        listed = [subject for subject, ref in (await dispatcher.tasks()).items() if ref == _ref(summary)]
+        assert len(listed) == 2
+        assert all(subject.partition('$')[0] in summary['details'] for subject in listed)
+        assert None not in (await dispatcher.tasks()).values()
+
+    async def test_the_two_projects_share_the_ten_of_a_class_and_each_lists_its_own_rest(
+        self, dispatcher: _Dispatcher, tasks: FakeTaskServer,
+    ):
+        await dispatcher.verify(*_programs(1, 11), *_programs(21, 21, K.UNSTABLE_RESULT))
+
+        assert len(_own_tasks(tasks, dispatcher.dark_factory)) == 10
+        assert _own_tasks(tasks, dispatcher.project_root) == []
+        [_] = _summaries(tasks, dispatcher.dark_factory)
+        [summary] = _summaries(tasks, dispatcher.project_root)
+        assert 'crate-21@debug' in summary['details']
+        assert (await dispatcher.tasks())[rust_unit('tests::adds', 'crate-21@debug')] == _ref(summary, 'reify')
+
+    async def test_each_class_has_its_own_ten(self, dispatcher: _Dispatcher, tasks: FakeTaskServer):
+        await dispatcher.verify(*_programs(1, 11), divergence(K.MISSED_INPUT, _SCRIPT, INFRA))
+
+        assert len(_own_tasks(tasks)) == 11
+        records = await dispatcher.store.class_records()
+        assert {unit_class: record.filings[-1].filed for unit_class, record in records.items()} == {RUST: 10, INFRA: 1}
+
+    async def test_a_listed_site_that_diverges_again_belongs_to_the_open_summary(
+        self, dispatcher: _Dispatcher, tasks: FakeTaskServer,
+    ):
+        await dispatcher.verify(*_programs(1, 11))
+        [summary] = _summaries(tasks)
+        [listed] = [subject for subject, ref in (await dispatcher.tasks()).items() if ref == _ref(summary)]
+        sibling = rust_unit('tests::subtracts', listed.partition('$')[0])
+
+        dispatcher.now += DAY
+        await dispatcher.verify(_missed(sibling))
+
+        assert (await dispatcher.tasks())[sibling] == _ref(summary)
+        assert len(tasks.created_tasks()) == 11
+
+    async def test_a_listed_site_that_diverges_after_the_summary_closed_gets_a_task_of_its_own(
+        self, dispatcher: _Dispatcher, tasks: FakeTaskServer,
+    ):
+        await dispatcher.verify(*_programs(1, 11))
+        [summary] = _summaries(tasks)
+        [listed] = [subject for subject, ref in (await dispatcher.tasks()).items() if ref == _ref(summary)]
+        tasks.set_status(summary['id'], 'done', NOW + HOUR)
+
+        dispatcher.now = NOW + DAY
+        await dispatcher.verify(_missed(listed))
+
+        newest = tasks.created_tasks()[-1]
+        assert not _is_summary(newest)
+        assert (await dispatcher.tasks())[listed] == _ref(newest)
+
+    async def test_the_next_day_has_ten_of_its_own_and_a_summary_of_its_own(
+        self, dispatcher: _Dispatcher, tasks: FakeTaskServer,
+    ):
+        await dispatcher.verify(*_programs(1, 11))
+        dispatcher.now += DAY
+        await dispatcher.verify(*_programs(21, 31))
+
+        assert len(_own_tasks(tasks)) == 20
+        assert len(_summaries(tasks)) == 2
+
+    async def test_a_submission_without_a_ticket_leaves_its_place_in_the_ten(
+        self, dispatcher: _Dispatcher, tasks: FakeTaskServer,
+    ):
+        tasks.refuse_next('submit_task')
+        await dispatcher.verify(*_programs(1, 10))
+        assert len(_own_tasks(tasks)) == 9
+
+        await dispatcher.verify()
+
+        assert (len(_own_tasks(tasks)), _summaries(tasks)) == (10, [])
+
+    @pytest.mark.parametrize('refused', ['get_task', 'update_task'])
+    async def test_a_summary_that_cannot_be_told_what_it_lists_holds_no_pin_until_it_is(
+        self, dispatcher: _Dispatcher, tasks: FakeTaskServer, caplog: pytest.LogCaptureFixture, refused: str,
+    ):
+        tasks.refuse_next(refused)
+        with caplog.at_level(logging.WARNING):
+            await dispatcher.verify(*_programs(1, 11))
+        assert list((await dispatcher.tasks()).values()).count(None) == 1
+        assert any(f'scripted refusal of {refused}' in message for message in caplog.messages)
+
+        await dispatcher.verify()
+
+        [summary] = _summaries(tasks)
+        assert list((await dispatcher.tasks()).values()).count(_ref(summary)) == 1
+
+    async def test_a_summary_not_filed_yet_is_followed_by_the_next_pass(
+        self, dispatcher: _Dispatcher, tasks: FakeTaskServer,
+    ):
+        await dispatcher.verify(*_programs(1, 10))
+        tasks.refuse_next('submit_task')
+        await dispatcher.verify(*_programs(11, 11))
+        assert list((await dispatcher.tasks()).values()).count(None) == 1
+
+        await dispatcher.verify()
+
+        [summary] = _summaries(tasks)
+        assert (await dispatcher.tasks())[rust_unit('tests::adds', 'crate-11@debug')] == _ref(summary)
+
+    async def test_a_storm_of_hundreds_lists_some_and_counts_the_rest(
+        self, dispatcher: _Dispatcher, tasks: FakeTaskServer,
+    ):
+        await dispatcher.verify(*(
+            divergence(K.MISSED_INPUT, rust_unit('tests::adds', f'crate-{number}@debug')) for number in range(300)))
+
+        [summary] = _summaries(tasks)
+        assert summary['details'].count('@debug`') == SITES_LISTED
+        assert f'and {290 - SITES_LISTED} more' in summary['details']
+        assert list((await dispatcher.tasks()).values()).count(_ref(summary)) == 290
