@@ -522,6 +522,15 @@ def read_scheduler_events(conn: sqlite3.Connection, lower: datetime) -> Schedule
     )
 
 
+def in_effect(rows: Sequence[Row], week: Week, at: Callable[[Row], datetime]) -> list[Row]:
+    """The rows in effect at any point in *week*, of *rows* oldest first.
+
+    That is the row standing when the week began, and every row made during it.
+    """
+    standing = [row for row in rows if at(row) < week.start][-1:]
+    return standing + [row for row in rows if week.holds(at(row))]
+
+
 @dataclass(frozen=True)
 class StoreReading:
     """Everything the report reads from one store over the reported weeks."""
@@ -542,22 +551,19 @@ class StoreReading:
         return rows[-1] if rows else None
 
     def active_in(self, week: Week) -> bool:
-        """Whether the store's process reported an active reserve at any point in *week*.
+        """Whether the store's process reported an active reserve at any point in *week*."""
+        return any(row.active for row in in_effect(self.configs, week, at=lambda row: row.created_at))
 
-        That is the report standing when the week began, or any report made during it.
+    def slots_in(self, week: Week) -> int | None:
+        """The largest slot count in effect in *week*, or None when the store names none.
+
+        A week with no run_slots_opened row in effect takes its reserve_slot_wait rows' count instead:
+        stores older than run_slots_opened have only those.
         """
-        reports = [row for row in self.configs if week.holds(row.created_at)]
-        if (standing := self.last_reported(week.start)) is not None:
-            reports.append(standing)
-        return any(row.active for row in reports)
-
-    @property
-    def slots(self) -> int | None:
-        """The store's slot count as its run_slots_opened rows record it, else as its reserve_slot_wait rows do."""
         if self.scheduler is None:
             return None
-        recorded = [row.slots for row in self.scheduler.run_slots]
-        named = [row.slots for row in self.scheduler.slot_waits if row.slots]
+        recorded = [row.slots for row in in_effect(self.scheduler.run_slots, week, at=lambda row: row.created_at)]
+        named = [row.slots for row in self.scheduler.slot_waits if row.slots and week.holds(row.at)]
         return max(recorded or named, default=None)
 
 
@@ -1062,7 +1068,7 @@ def render_store_waits(report: Report, reading: StoreReading, week: Week) -> str
         if week.holds(start.created_at)
     ]
     return (
-        f'{label}: {plural(len(waits), "wait")}; {render_slots_held(waits, reading.slots, reading.configs)}; '
+        f'{label}: {plural(len(waits), "wait")}; {render_slots_held(waits, reading.slots_in(week), reading.configs)}; '
         f'{plural(len(unended), "wait")} with no recorded end'
     )
 
