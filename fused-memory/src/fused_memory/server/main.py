@@ -39,7 +39,9 @@ from fused_memory.embedder.scope import (
 )
 from fused_memory.embedder.width_guard import EmbedderWidthGuard
 from fused_memory.embedder.width_sweep import WidthSweep
+from fused_memory.middleware.followup_hold import register_promotion_guard
 from fused_memory.middleware.project_prefix_registry import ProjectPrefixRegistry
+from fused_memory.middleware.rider_carry import rider_promotion_guard
 from fused_memory.middleware.scope_violation_escalator import ScopeViolationEscalator
 from fused_memory.middleware.task_interceptor import TaskInterceptor
 from fused_memory.middleware.ticket_store import TicketStore
@@ -996,9 +998,6 @@ async def run_server():
         _wire_audit_trail_archive(task_interceptor, memory_service)
 
     if taskmaster is not None:
-        from fused_memory.middleware.followup_hold import register_promotion_guard
-        from fused_memory.middleware.rider_carry import rider_promotion_guard
-
         register_promotion_guard(rider_promotion_guard)
         await backfill_followup_holds_at_startup(config, task_interceptor, _known_projects_map.values())
 
