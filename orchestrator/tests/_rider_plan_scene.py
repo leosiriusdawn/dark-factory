@@ -10,7 +10,8 @@ it with *rider_pass*, a callable over the plan's ``TaskArtifacts`` that answers 
 plan-tools functions. The store's reply comes from :func:`reply_for_mode` unless a scene gives one.
 
 The carries the store already holds are the scene's :class:`HostCarries`, empty until a test adds one.
-:func:`planned` and :func:`reviewed` run the host through its PLAN phase and through its review loop.
+:func:`planned`, :func:`reviewed` and :func:`submitted` run the host through its PLAN phase, its
+review loop and its merge submission.
 """
 
 from __future__ import annotations
@@ -51,7 +52,7 @@ from orchestrator.artifacts import (
 from orchestrator.config import GitConfig, OrchestratorConfig, RidersConfig
 from orchestrator.event_store import EventStore, EventType
 from orchestrator.module_charter import derive_modules
-from orchestrator.workflow import TaskWorkflow, WorkflowOutcome
+from orchestrator.workflow import TaskWorkflow, WorkflowOutcome, WorkflowState
 
 LOCK_DEPTH = 12
 HOST = 8500
@@ -403,6 +404,15 @@ async def reviewed(
     monkeypatch.setattr(f.wf, '_review', AsyncMock(side_effect=reviews))
     monkeypatch.setattr(f.wf, '_write_suggestions_to_memory', AsyncMock())
     return await f.wf._execute_verify_review_loop()
+
+
+async def submitted(f: RiderPlanScene) -> WorkflowOutcome:
+    """The host's branch handed to the merge queue, from its plan-files gate on."""
+    f.wf.state = WorkflowState.MERGE
+    f.wf.plan = f.plan()
+    f.wf.merge_queue = MagicMock()
+    f.wf._base_commit = 'oldbase'  # the gate runs only for a branch with a recorded base
+    return await f.wf._submit_to_merge_queue(str(HOST))
 
 
 def offer_row(rider: int, rank: int, *, mode: str = 'observe') -> dict[str, Any]:

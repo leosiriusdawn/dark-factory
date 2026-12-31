@@ -1,8 +1,8 @@
 """A host's carries against its plan: what ends one, and what stays (plans/followup-riders-prd.md §4.5).
 
-``_rider_plan_scene.py`` driven to the points where a carry is judged: the review top and the plan
-boundary. The host's branch is a real one, so which files it touched is git's answer. Sketch rows 8, 9
-and 10c, orchestrator half.
+``_rider_plan_scene.py`` driven to the points where a carry is judged: the review top, the plan
+boundary, a review replan and a merge-gate narrowing. The host's branch is a real one, so which files
+it touched is git's answer. Sketch rows 8, 9, 10, 10r and 10c, orchestrator half.
 """
 
 from __future__ import annotations
@@ -16,6 +16,8 @@ from unittest.mock import AsyncMock
 import pytest
 from _orch_helpers import mcp_tool_envelope
 from _rider_plan_scene import (
+    ARCHITECT_SUCCESS,
+    CLEAN_REVIEW,
     HOST,
     PACKAGE_DEPTH,
     R1,
@@ -31,12 +33,17 @@ from _rider_plan_scene import (
     planned,
     put_on_a_branch,
     reviewed,
+    submitted,
 )
+from shared.cli_result import AgentResult
 from shared.rider_ledger import RiderVerdictKind
 
+from orchestrator.artifacts import ReviewAggregation
 from orchestrator.config import RidersConfig
 from orchestrator.event_store import EventType
+from orchestrator.mcp import plan_tools
 from orchestrator.plan_riders import RiderAuthority, RiderVerdict, rider_verdicts
+from orchestrator.plan_text_drift import PlanTextDriftSite, find_plan_text_drift
 from orchestrator.workflow import WorkflowOutcome
 
 pytestmark = [pytest.mark.medium, pytest.mark.asyncio]
@@ -388,3 +395,157 @@ class TestThePlanBoundary:
 
         assert f.carry_calls('release_rider') == [_release(RIDER, 'records_lost')]
         assert f.scheduler.dispatch_tool_calls[-1][0] == 'apply_rider_verdicts'
+
+
+BLOCKING_REVIEW = ReviewAggregation(
+    has_blocking_issues=True, suggestions=[], reviews={},
+    blocking_issues=[{
+        'reviewer': 'reviewer_comprehensive', 'severity': 'blocking', 'location': f'{A}:1',
+        'category': 'missing_edge_case', 'description': 'needs a fix',
+    }],
+)
+#: A host whose own step and both riders' steps are done; RIDER brought file C.
+BOTH_DONE = {
+    'steps': [host_step(), rider_step(RIDER, 'done'), rider_step(OTHER, 'done')],
+    'files': [A, B, C], '_riders': [accepted(RIDER, C), accepted(OTHER)],
+}
+CARRIES_BOTH = {RIDER: (C,), OTHER: (A,)}
+
+
+def _done(answer: dict[str, Any]) -> None:
+    assert answer['status'] == 'ok', answer
+
+
+def _replanning(f: RiderPlanScene, monkeypatch: pytest.MonkeyPatch, *, keeps: Sequence[int]) -> None:
+    """Script the architect of the review replan: a whole new plan, with a pending step for each of *keeps*."""
+    async def architect(*_args: Any, **_kwargs: Any) -> AgentResult:
+        _done(plan_tools._create_plan(f.artifacts, str(HOST), 'Host', 'replanned', [A, B, C]))
+        _done(plan_tools._add_plan_step(f.artifacts, 'fix-1', 'impl', 'fix the finding'))
+        for rider in keeps:
+            _done(plan_tools._add_plan_step(f.artifacts, f'again-{rider}', 'impl', 'd', rider_id=str(rider)))
+        _done(plan_tools._confirm_plan(f.artifacts))
+        return ARCHITECT_SUCCESS
+
+    f.config.review_blocker_severity_check = False
+    f.briefing.build_replan_prompt = AsyncMock(return_value='REPLAN PROMPT')
+    monkeypatch.setattr(f.wf, '_invoke', architect)
+
+
+async def _replanned(
+    f: RiderPlanScene, monkeypatch: pytest.MonkeyPatch, *, keeps: Sequence[int],
+) -> dict[str, Any]:
+    """The loop through a blocking review, a replan and a clean review, every step done by the second EXECUTE; the replanned plan."""
+    _replanning(f, monkeypatch, keeps=keeps)
+    executes: list[dict[str, Any]] = []
+
+    async def execute() -> WorkflowOutcome:
+        executes.append(f.plan())
+        for step in f.artifacts.get_pending_steps():
+            f.artifacts.update_step_status(step['id'], 'done', 'c0ffee1')
+        return WorkflowOutcome.DONE
+
+    outcome = await reviewed(f, monkeypatch, execute=execute, reviews=(BLOCKING_REVIEW, CLEAN_REVIEW))
+    assert outcome is WorkflowOutcome.DONE
+    _first, replanned = executes
+    return replanned
+
+
+class TestAReviewReplan:
+    async def test_row_10r_a_rider_the_replan_drops_is_released_and_the_others_stay(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        f = await _scene(tmp_path, monkeypatch, carried=CARRIES_BOTH, plan=BOTH_DONE, touched=(A, B))
+
+        replanned = await _replanned(f, monkeypatch, keeps=[OTHER])
+
+        assert _released(f) == [{'host': HOST, 'rider': RIDER, 'reason': 'step_removed'}]
+        assert [verdict.rider_id for verdict in rider_verdicts(replanned)] == [OTHER]
+        assert _step_ids(replanned) == ['fix-1', f'again-{OTHER}']
+
+    async def test_a_rider_with_a_new_step_loses_its_stamp_until_the_step_is_done(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        f = await _scene(tmp_path, monkeypatch, carried={RIDER: (C,)}, plan=BOTH_DONE | {
+            'steps': BOTH_DONE['steps'][:2], '_riders': [accepted(RIDER, C)],
+        })
+
+        await _replanned(f, monkeypatch, keeps=[RIDER])
+
+        assert f.carry_calls('stamp_rider_deliverability') == [
+            _stamp(RIDER, deliverable=True), _stamp(RIDER, deliverable=False), _stamp(RIDER, deliverable=True),
+        ]
+        assert _released(f) == []
+
+    async def test_the_replanned_plan_is_written_for_the_text_the_release_left(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        f = await _scene(tmp_path, monkeypatch, carried=CARRIES_BOTH, plan=BOTH_DONE)
+
+        replanned = await _replanned(f, monkeypatch, keeps=[OTHER])
+
+        assert replanned['_task_text_fp'] == f.carries.text_fp
+        assert f.wf.task['details'] == f'Riders: [{OTHER}]'
+        f.config.plan_text_fp_gate_enabled = True
+        plan = f.artifacts.read_plan_model()
+        assert plan is not None
+        assert find_plan_text_drift(plan, f.wf.task, site=PlanTextDriftSite.REVALIDATION) is None
+
+    async def test_the_scope_that_follows_is_the_plans_after_the_release(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        f = await _scene(tmp_path, monkeypatch, carried=CARRIES_BOTH, plan=BOTH_DONE, touched=(A, B))
+
+        replanned = await _replanned(f, monkeypatch, keeps=[OTHER])
+
+        assert replanned['files'] == [A, B]
+        [persisted] = [
+            metadata['files'] for _task, metadata in f.scheduler.update_task_calls
+            if isinstance(metadata, dict) and 'files' in metadata
+        ]
+        assert persisted == [A, B]
+
+
+def _narrowing(f: RiderPlanScene, monkeypatch: pytest.MonkeyPatch, *, succeeds: bool) -> AsyncMock:
+    """Script the merge gate's narrowing architect to drop file C; the ``_mark_blocked`` spy the gate reports to."""
+    async def architect(*_args: Any, **_kwargs: Any) -> AgentResult:
+        _done(plan_tools._drop_plan_file(f.artifacts, C, 'nothing on the branch needs it'))
+        return AgentResult(success=succeeds, output='')
+
+    f.briefing.build_plan_tightening_prompt = AsyncMock(return_value='NARROWING PROMPT')
+    monkeypatch.setattr(f.wf, '_invoke', architect)
+    blocked = AsyncMock(return_value=WorkflowOutcome.BLOCKED)
+    monkeypatch.setattr(f.wf, '_mark_blocked', blocked)
+    return blocked
+
+
+#: The branch touched A alone, so the gate flags B, the host's own, and C, which RIDER brought.
+UNTOUCHED_BY_THE_BRANCH = {'touched': (A,), 'carried': CARRIES_BOTH, 'plan': BOTH_DONE}
+
+
+class TestAMergeGateNarrowing:
+    async def test_row_10_a_rider_whose_only_file_goes_is_released(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        f = await _scene(tmp_path, monkeypatch, **UNTOUCHED_BY_THE_BRANCH)
+        blocked = _narrowing(f, monkeypatch, succeeds=True)
+
+        assert await submitted(f) is WorkflowOutcome.BLOCKED
+
+        assert _released(f) == [{'host': HOST, 'rider': RIDER, 'reason': 'file_dropped'}]
+        assert {row['phase'] for row in f.rows(EventType.rider_released)} == {'merge'}
+        assert [verdict.rider_id for verdict in rider_verdicts(f.plan())] == [OTHER]
+        assert f.wf.plan['files'] == f.plan()['files'] == [A, B]
+        reason = blocked.await_args.args[0]
+        assert B in reason
+        assert C not in reason
+
+    async def test_a_declined_narrowing_leaves_every_carry_alone(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        f = await _scene(tmp_path, monkeypatch, **UNTOUCHED_BY_THE_BRANCH)
+        _narrowing(f, monkeypatch, succeeds=False)
+
+        assert await submitted(f) is WorkflowOutcome.BLOCKED
+
+        assert f.carry_calls() == []
+        assert f.plan()['files'] == [A, B, C]
