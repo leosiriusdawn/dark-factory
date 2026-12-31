@@ -69,7 +69,6 @@ from typing import Any, Concatenate, Literal, NamedTuple, ParamSpec, TypedDict, 
 
 from shared.branch_names import (
     bare_queued_branch_id,
-    canonical_queued_branch_name,
     resolve_queued_ref,
 )
 from shared.git_async import GitRunner, run_git
@@ -486,27 +485,6 @@ class TrainPredecessor:
     """Resolved predecessor for a train member with order > 0."""
     task_id: str
     branch: str
-
-
-@dataclass(frozen=True)
-class TrainStackResult:
-    """Result of stack_train_branches: which members survived and which were ejected.
-
-    survivors: member ids that were successfully rebased into the linear stack
-               (or are the anchor, which is the base).  Empty when the
-               anchor could not be un-stacked from an earlier unlanded base.
-    ejected:   member ids that conflicted during stacking and were dropped;
-               their branches are left clean (rebase aborted) so they can
-               merge solo.  Holds only the anchor when the anchor could not
-               be un-stacked from an earlier unlanded base; that branch is
-               left as found (a dirty tree stays dirty).
-    pre_stack_tips: one restore point per stacked survivor, so a train that
-               does not land can hand it back.  Never the anchor: it is not
-               stacked onto anything, and un-stacking it is never undone.
-    """
-    survivors: list[str]
-    ejected: list[str]
-    pre_stack_tips: tuple[PreStackTip, ...] = ()
 
 
 # Default commit-citation pattern for ``find_task_citation_commit``.
@@ -3060,8 +3038,8 @@ def _merge_worktree_remove_argv(path: Path) -> list[str]:
 
 
 # Sentinel range used to represent files that are fully deleted or renamed.
-# The range (0, 2**30) spans every plausible line number, so an intersection
-# check against any real hunk range always returns True (not stackable).
+# The range (0, 2**30) spans every plausible line number, so it intersects
+# any real hunk range.
 _WHOLE_FILE_SENTINEL: tuple[int, int] = (0, 2**30)
 
 
@@ -3070,20 +3048,15 @@ def parse_diff_line_ranges(diff_text: str) -> dict[str, list[tuple[int, int]]]:
 
     Given the output of ``git diff <main>...<ref> --unified=0 --no-color``,
     returns a mapping of file path → list of (start, end) tuples representing
-    old-side (BASE/main-relative) changed line ranges.  Using old-side ranges
-    from both branches diffed against the same main makes ranges directly
-    comparable for stackability checks.
+    old-side (BASE/main-relative) changed line ranges.
 
     Pure insertion hunks (old_count == 0, e.g. ``@@ -7,0 +8,3 @@``) are
-    mapped to a point range ``(old_start, old_start)`` so they are still
-    comparable; ``@@ -N,0 ... @@`` anchors at line N (the line *before* the
-    insertion in the old file).
+    mapped to a point range ``(old_start, old_start)``; ``@@ -N,0 ... @@``
+    anchors at line N (the line *before* the insertion in the old file).
 
     Deleted files (``+++ /dev/null``), pure renames (``rename from``), and
     renames with content changes (``--- a/old`` → ``+++ b/new``) are
-    represented via ``_WHOLE_FILE_SENTINEL`` on the old-side path.  This
-    ensures that a modify/delete or rename/modify pair between two tasks is
-    always flagged non-stackable by the stackability gate.
+    represented via ``_WHOLE_FILE_SENTINEL`` on the old-side path.
 
     Returns an empty dict for an empty or header-only diff.
     """
@@ -3106,8 +3079,7 @@ def parse_diff_line_ranges(diff_text: str) -> dict[str, list[tuple[int, int]]]:
         elif line.startswith('+++ b/'):
             new_path = line[6:]
             # Rename with content changes: old_path ≠ new_path.  The old file is
-            # gone; represent it with a sentinel so tasks touching the old name
-            # are flagged non-stackable with this rename.
+            # gone; represent it with the whole-file sentinel.
             if old_path and old_path != new_path and old_path not in result:
                 result[old_path] = [_WHOLE_FILE_SENTINEL]
             current_file = new_path
@@ -3115,16 +3087,15 @@ def parse_diff_line_ranges(diff_text: str) -> dict[str, list[tuple[int, int]]]:
                 result[current_file] = []
         elif line.startswith('+++ /dev/null'):
             # File deletion: old file is completely gone.  Represent old_path
-            # with the whole-file sentinel so any task modifying this file is
-            # flagged non-stackable with the deletion.
+            # with the whole-file sentinel.
             if old_path and old_path not in result:
                 result[old_path] = [_WHOLE_FILE_SENTINEL]
             current_file = None  # no new file; skip hunk parsing
         elif line.startswith('rename from '):
             # Pure rename (R100) header — no --- / +++ lines follow for the old
-            # path.  Add it with the sentinel so tasks touching the old name are
-            # flagged.  For renames with content changes the --- a/ handler above
-            # also runs, but the 'not in result' guard prevents a double-insert.
+            # path.  Add it with the sentinel.  For renames with content changes
+            # the --- a/ handler above also runs, but the 'not in result' guard
+            # prevents a double-insert.
             renamed_from = line[len('rename from '):]
             if renamed_from not in result:
                 result[renamed_from] = [_WHOLE_FILE_SENTINEL]
@@ -10554,47 +10525,12 @@ class GitOps:
         )
         return diff
 
-    async def get_changed_line_ranges(
-        self, ref: str,
-    ) -> dict[str, list[tuple[int, int]]]:
-        """Return old-side (BASE/main) changed line ranges for *ref* vs main.
-
-        Runs ``git diff {main}...{ref} --unified=0 --no-color`` in
-        ``self.project_root`` and delegates parsing to
-        :func:`parse_diff_line_ranges`.  Using ``--unified=0`` gives exact
-        hunk boundaries with no context padding, so the old-side ranges are
-        the minimal set of lines actually modified.  The ``main...{ref}``
-        three-dot syntax diffs *ref* against the merge-base of main and ref,
-        so both tasks diffed against the same main share BASE coordinates that
-        are directly comparable for stackability.
-
-        *ref* may be a bare task id or an already-prefixed branch name; it is
-        canonicalised through
-        ``shared/src/shared/branch_names.py::canonical_queued_branch_name`` so a
-        bare id can never be resolved by git as an abbreviated commit SHA.
-
-        Returns an empty dict when the diff is empty (no changes vs main).
-
-        Raises:
-            GitQueryError: the diff could not be computed (for example a
-                missing ref), naming the command (and so the ref), the exit code and
-                stderr.
-        """
-        branch = canonical_queued_branch_name(ref, self.config.branch_prefix)
-        diff = await self._query(
-            ['git', 'diff', f'{self.config.main_branch}...{branch}',
-             '--unified=0', '--no-color'],
-            cwd=self.project_root,
-        )
-        return parse_diff_line_ranges(diff)
-
     async def get_new_side_changed_line_ranges(
         self, worktree: Path, from_sha: str, to_sha: str = 'HEAD',
     ) -> dict[str, list[tuple[int, int]]]:
         """Return new-side (HEAD) changed line ranges for ``{from_sha}..{to_sha}``.
 
-        New-side counterpart of :meth:`get_changed_line_ranges`.  Runs
-        ``git diff {from_sha}..{to_sha} --unified=0 --no-color`` in *worktree*
+        Runs ``git diff {from_sha}..{to_sha} --unified=0 --no-color`` in *worktree*
         (NOT ``self.project_root`` — the amendment SHA and HEAD live in the
         task worktree) and delegates parsing to
         :func:`parse_diff_added_line_ranges`.  ``--unified=0`` gives exact hunk
@@ -10996,9 +10932,10 @@ class GitOps:
         ``main_branch`` — identical to the original behaviour, keeping all
         existing callers byte-compatible.
 
-        When *onto* is provided (e.g. a sibling branch like ``task/123``),
-        rebases the branch in *worktree* onto that ref instead.  This is used
-        by ``stack_train_branches`` to chain members into a linear stack.
+        When *onto* is provided, rebases the branch in *worktree* onto that
+        ref instead: the suffix graph's frozen tip
+        (``orchestrator/src/orchestrator/suffix_graph.py``), or the ref
+        :meth:`rebase_preserving_task_commits` was given.
 
         Returns True on success; False when the rebase failed and its abort
         left nothing in progress, or when a rebase already in progress refused
@@ -11105,8 +11042,8 @@ class GitOps:
         (``TaskWorkflow._inter_iteration_rebase``, ``GitOps.create_worktree``'s
         cold-requeue reuse block, and ``GitOps._reuse_warm_lane`` — see
         ``WIP_SAFETY_COMMIT_PREFIXES``). Train/merge callers of
-        ``rebase_onto_main`` (``stack_train_branches``, the train tip-rebase,
-        the suffix_graph frozen-tip rebase) intentionally keep calling the
+        ``rebase_onto_main`` (the train tip-rebase, the suffix_graph
+        frozen-tip rebase) intentionally keep calling the
         unguarded primitive directly — see this task's design decisions for
         why an unconditional guard on the primitive itself would be wrong.
 
@@ -11293,152 +11230,6 @@ class GitOps:
             f'git merge-tree failed (rc={rc}) '
             f'merging {branch_head} onto {base_tip}: {err}'
         )
-
-    async def stack_train_branches(self, member_ids: list[str]) -> TrainStackResult:
-        """Materialize a linear branch stack for a merge-train formation.
-
-        The anchor (``member_ids[0]``) is first un-stacked from any earlier
-        unlanded base, like every member.  If it cannot be, formation is
-        abandoned: survivors is empty, ejected is ``[anchor]`` and no member
-        is rebased.  Otherwise it is the stack base and is NOT rebased onto
-        anything (the _do_train_merge tip-rebase at merge time handles the
-        anchor→main rebase).
-
-        Each successor member's worktree (``self.worktree_base / member_id``)
-        is rebased onto the last-surviving member's branch
-        (``self.config.branch_prefix + last_good_id``) via
-        ``rebase_onto_main(wt, onto=...)``.
-
-        On a clean rebase the member is appended to *survivors* and becomes
-        the new last-good predecessor for the next member, and the base it
-        was stacked onto is recorded (see
-        ``orchestrator/src/orchestrator/branch_stack.py::StackBaseLedger``).
-        Records are only ever written here, so this is also where the
-        records of branches that no longer exist are pruned.
-        A member is always stacked from its own delta: before the rebase it
-        is un-stacked from any earlier unlanded base, and a member that
-        cannot be un-stacked is ejected.  Its tips from before and after the
-        rebase are its restore point (``pre_stack_tips``); a member whose tip
-        cannot be read is ejected, so no member is stacked without one.
-
-        On a rebase conflict the member is added to *ejected*; the last-good
-        predecessor is NOT advanced, so the next member re-links onto the last
-        survivor (re-link invariant).  rebase_onto_main ATTEMPTS a guarded
-        abort on the conflicting branch; a clean tree is not guaranteed.
-
-        A missing worktree directory is treated as an eject (defensive;
-        logged at WARNING level).
-
-        Args:
-            member_ids: Ordered list of member task ids, anchor first.
-
-        Returns:
-            TrainStackResult(survivors, ejected, pre_stack_tips).
-        """
-        if not member_ids:
-            return TrainStackResult(survivors=[], ejected=[])
-        await self._stack_ledger().prune_orphans()
-
-        anchor_id = member_ids[0]
-        if not await self._shed_unlanded_base(f'{self.config.branch_prefix}{anchor_id}'):
-            logger.warning(
-                'stack_train_branches: abandoning formation — anchor %s is still '
-                'stacked on an unlanded base, so every member merges solo',
-                anchor_id,
-            )
-            return TrainStackResult(survivors=[], ejected=[anchor_id])
-        survivors: list[str] = [anchor_id]
-        ejected: list[str] = []
-        pre_stack_tips: list[PreStackTip] = []
-        last_good_id = anchor_id
-
-        for member_id in member_ids[1:]:
-            wt_path = self.worktree_base / member_id
-            if not wt_path.is_dir():
-                logger.warning(
-                    'stack_train_branches: worktree %s not found for member %s — ejecting',
-                    wt_path, member_id,
-                )
-                ejected.append(member_id)
-                # Do not advance last_good_id — next member re-links onto last survivor.
-                continue
-
-            onto_branch = f'{self.config.branch_prefix}{last_good_id}'
-            tip = await self._stack_member(wt_path, member_id, onto_branch)
-            if tip is not None:
-                survivors.append(member_id)
-                pre_stack_tips.append(tip)
-                last_good_id = member_id
-            else:
-                ejected.append(member_id)
-                # Do not advance last_good_id.
-
-        return TrainStackResult(
-            survivors=survivors, ejected=ejected, pre_stack_tips=tuple(pre_stack_tips),
-        )
-
-    async def _stack_member(
-        self, wt_path: Path, member_id: str, onto_branch: str,
-    ) -> PreStackTip | None:
-        """Stack *member_id*'s branch onto *onto_branch* from its own delta.
-
-        Returns its restore point, or None when the member must be ejected:
-        it could not be un-stacked from an earlier unlanded base, its tip
-        could not be read before or after the rebase, or the rebase
-        conflicted or its abort left it mid-rebase.  A member ejected after
-        its rebase keeps its stack-base
-        record, so its solo merge un-stacks it.
-        """
-        member_branch = f'{self.config.branch_prefix}{member_id}'
-        if not await self._shed_unlanded_base(member_branch):
-            return None
-        pre_stack_sha = await self.resolve_branch_sha(member_branch)
-        if pre_stack_sha is None:
-            logger.warning(
-                'stack_train_branches: ejecting %s — its tip did not resolve, '
-                'so it would have no restore point',
-                member_branch,
-            )
-            return None
-        try:
-            if not await self.rebase_onto_main(wt_path, onto=onto_branch):
-                return None
-        except rebase_recovery.WedgedWorktreeError as wedged:
-            logger.warning('stack_train_branches: ejecting %s — %s', member_branch, wedged)
-            return None
-        await self._record_stack_base(member_branch, onto_branch)
-        stacked_sha = await self.resolve_branch_sha(member_branch)
-        if stacked_sha is None:
-            logger.warning(
-                'stack_train_branches: ejecting %s — its tip did not resolve '
-                'after stacking, so a restore could not tell its train\'s '
-                'commits from later ones',
-                member_branch,
-            )
-            return None
-        return PreStackTip(member_id=member_id, sha=pre_stack_sha, stacked_sha=stacked_sha)
-
-    async def _shed_unlanded_base(self, branch: str) -> bool:
-        """Un-stack *branch* from any unlanded base; False (logged) when it still carries one."""
-        earlier = await self.unstack_from_unlanded_base(branch)
-        if earlier.stops_merge:
-            logger.warning(
-                'stack_train_branches: cannot un-stack %s — %s',
-                branch, earlier.merge_block_reason(),
-            )
-            return False
-        return True
-
-    async def _record_stack_base(self, member_branch: str, onto_branch: str) -> None:
-        base_sha = await self.resolve_branch_sha(onto_branch)
-        if base_sha is None:
-            logger.warning(
-                'stack_train_branches: %s did not resolve after stacking %s '
-                'onto it; no stack base recorded',
-                onto_branch, member_branch,
-            )
-            return
-        await self._stack_ledger().record(member_branch, base_sha)
 
     def _stack_ledger(self) -> StackBaseLedger:
         return StackBaseLedger(self.project_root, self._git)
@@ -11761,8 +11552,8 @@ class GitOps:
 
         inside that worktree, replaying only the commits between
         ``predecessor_ref`` and the member branch tip onto the current main
-        HEAD.  This is the opposite of the cumulative stacking performed by
-        ``stack_train_branches``: it extracts the member's *own* delta.
+        HEAD.  A stacked member's branch also carries its predecessors'
+        commits; this extracts the member's *own* delta.
 
         On success returns a :class:`WorktreeInfo` whose *path* is the solo
         worktree directory and *base_commit* is the rebased tip SHA.  The
@@ -11774,7 +11565,7 @@ class GitOps:
         ``_solo-*`` worktrees or branches are left behind.
 
         Does NOT hold ``_merge_lock`` — runs outside the lock like
-        ``rebase_onto_main`` and ``stack_train_branches``.
+        ``rebase_onto_main``.
 
         Args:
             member_id: The member's task id (used to locate its branch/worktree).

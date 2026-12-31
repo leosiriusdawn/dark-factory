@@ -22,6 +22,7 @@ from pathlib import Path
 import pytest
 import pytest_asyncio
 from _git import run as _run
+from _stacked_repo import stack_branches
 
 from orchestrator.branch_stack import UnstackOutcome
 from orchestrator.config import GitConfig
@@ -190,8 +191,7 @@ class TestUnstackRecordsDrops:
         m_wt = await repo.add_branch('M')
         await _commit_files(m_wt, {'m.txt': 'm\n'}, 'feat(M): own m')
         await _commit_files(m_wt, {'index.html': 'v=44\n'}, 'chore(M): bump 43 -> 44')
-        stacked = await repo.git_ops.stack_train_branches(['P', 'M'])
-        assert stacked.survivors == ['P', 'M']
+        await stack_branches(repo.git_ops, 'P', 'M')
         stacked_bump = await _rev_parse(repo.root, 'task/M')
         await repo.advance_main({'index.html': 'v=44\n', 'x.txt': 'x\n'}, 'main: bump')
 

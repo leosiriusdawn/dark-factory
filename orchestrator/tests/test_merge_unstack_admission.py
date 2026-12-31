@@ -12,9 +12,9 @@ its public seams against real temp git repositories:
   loop (``queue.put`` + ``worker.run()``), with the real ``_do_train_merge``:
   nothing in ``orchestrator.merge_lane.worker`` is patched.
 
-Base fixture: main has shared.txt and other.txt.  Stacking is done with the
-production ``GitOps.stack_train_branches``.  After stacking, main advances
-with a commit that edits shared.txt, so the base no longer merges cleanly.
+Base fixture: main has shared.txt and other.txt.  Stacking is done with
+``_stacked_repo.stack_branches``.  After stacking, main advances with a commit
+that edits shared.txt, so the base no longer merges cleanly.
 """
 
 from __future__ import annotations
@@ -29,6 +29,7 @@ import pytest
 from _git import run as _run
 from _merge_lane_fakes import FakeVerifier, lane_scene_config
 from _orch_helpers import wait_responsive
+from _stacked_repo import stack_branches
 from shared.branch_names import QueuedBranch
 
 from orchestrator.branch_stack import (
@@ -134,11 +135,6 @@ async def _member(git_ops: GitOps, name: str, writes: dict[str, str]) -> Path:
     return wt
 
 
-async def _stack(git_ops: GitOps, anchor: str, member: str) -> None:
-    result = await git_ops.stack_train_branches([anchor, member])
-    assert result.survivors == [anchor, member]
-
-
 async def _advance_main(git_ops: GitOps, writes: dict[str, str]) -> str:
     return await _commit(git_ops.project_root, writes, 'main advances')
 
@@ -157,7 +153,7 @@ async def _stack_m_on_unlanded_p(
     """task/P edits shared.txt; task/M is stacked on it; main then advances."""
     await _member(git_ops, 'P', {'shared.txt': 'p\n', 'p_only.txt': 'p\n'})
     m_wt = await _member(git_ops, 'M', m_writes)
-    await _stack(git_ops, 'P', 'M')
+    await stack_branches(git_ops, 'P', 'M')
     await _advance_main(git_ops, main_writes)
     return m_wt
 
@@ -261,7 +257,7 @@ class TestAdmissionUnstacks:
     ) -> None:
         await _member(git_ops, 'A', {'a.txt': 'a\n'})
         await _member(git_ops, 'T', {'t.txt': 't\n'})
-        await _stack(git_ops, 'A', 'T')
+        await stack_branches(git_ops, 'A', 'T')
         main_sha = await git_ops.get_main_sha()
         train = _train(git_ops, config, members=['A', 'T'], statuses={})
 
@@ -356,7 +352,7 @@ class TestTrainLanding:
     ) -> None:
         await _member(git_ops, 'A', {'a.txt': 'a\n'})
         await _member(git_ops, 'T', {'t.txt': 't\n'})
-        await _stack(git_ops, 'A', 'T')
+        await stack_branches(git_ops, 'A', 'T')
         main_before = await _advance_main(git_ops, {'other.txt': 'main\n'})
         train = _train(
             git_ops, no_op_verify_config,

@@ -36,6 +36,7 @@ from _merge_lane_fakes import (
 )
 from _orch_helpers import git_env_with_ceiling
 from _recording_event_store import _RecordingEventStore
+from _stacked_repo import stack_branches
 from df_pytest_isolation import git_redirect_env
 from shared.branch_names import QueuedBranch
 
@@ -290,8 +291,7 @@ async def _run_train_whose_member_patch_lands_upstream(
     for member in members:
         worktrees[member] = (await scene.git_ops.create_worktree(member)).path
         _commit_file(worktrees[member], f'{member}.txt')
-    stacked = await scene.git_ops.stack_train_branches(list(members))
-    assert stacked.survivors == list(members), stacked
+    await stack_branches(scene.git_ops, *members)
     first_member_commit = _git(scene.repo, 'rev-parse', f'task/{members[0]}')
     tip = QueuedBranch.parse(members[-1], scene.config.git.branch_prefix)
     request = GroupMergeRequest(

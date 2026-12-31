@@ -481,9 +481,6 @@ imports the worker:
   so both stay under the 1500-line new-file ceiling (esc-5305-1).
 - `tip_relation.py` holds the C3 tip-relation decisions that coalesce consults.
 
-`train_selection.py` holds train-member selection by changed line ranges. It moved down from
-`workflow.py`, so the worker no longer imports the workflow.
-
 `halt.py::HaltState` owns the lane and operator halt state, and the worker keeps its public halt
 API as one-statement delegators.
 
@@ -493,7 +490,6 @@ API as one-statement delegators.
 | `dedupe_merge_request()` | merge_lane/intake.py | De-dup gate for the `merge_request` MCP chokepoint, decomposed into named steps (registry fast path, C3 submit gate, disk scan, enqueue); façade-exported |
 | `MERGE_LANES` / `normalize_lane()` | merge_lane/intake.py | Lane pick order (high → docs → normal; `docs` is queue-assigned, task 10996) and lane-name normalization |
 | `_emit_merge_queued()` / `emit_merge_deduplicated()` | merge_lane/intake.py | `merge_queued` / `merge_deduplicated` event emitters (`merge_coalesced` is the legacy name historical rows carry) |
-| `select_train_members()` / `line_ranges_stackable()` | merge_lane/train_selection.py | Select a mutually-stackable train subset, capped at `max_members` (moved from `workflow.py`) |
 | `MergeIntake` | merge_lane/intake_buffers.py | Sole writer of the lane buffers, the redispatch park and the `SuffixConflictTracker` |
 | `IntakeLifecycle` | merge_lane/intake_buffers.py | Frozen port of the five lifecycle-registry operations the intake drives |
 | `MergeIntake.buffer_owned_request()` | merge_lane/intake_buffers.py | Register at QUEUED, advance to LANE_BUFFERED, buffer a fresh request and re-admit it to the journal (idempotent); coalesces a re-entrant drain |

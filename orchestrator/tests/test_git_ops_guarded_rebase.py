@@ -11,7 +11,6 @@ The abort failure is scripted on the runner each GitOps is built with.
 
 from __future__ import annotations
 
-import logging
 import os
 import time
 from pathlib import Path
@@ -131,40 +130,6 @@ async def test_rebase_preserving_task_commits_propagates_the_wedge(
 
     assert excinfo.value.outcome.worktree == wt
     git(wt, '-c', 'rerere.enabled=false', 'rebase', '--abort')
-
-
-def _member(ops: GitOps, member_id: str, filename: str, content: str) -> Path:
-    """A task/<member_id> branch cut from main, in its own worktree, with one commit."""
-    wt = ops.worktree_base / member_id
-    wt.parent.mkdir(parents=True, exist_ok=True)
-    git(ops.project_root, 'worktree', 'add', '-b', f'task/{member_id}', str(wt), 'main')
-    commit(wt, f'add {filename}', {filename: content})
-    return wt
-
-
-async def test_stack_train_branches_ejects_a_member_whose_abort_wedged(
-    tmp_path: Path, git_runner: ScriptedGitRunner, caplog,
-) -> None:
-    repo = seed_repo(
-        tmp_path / 'repo',
-        RepoSeed(files=(('f.txt', _BASE), ('.gitignore', '.task/\n')), message='base'),
-    )
-    ops = _make_git_ops(repo, runner=git_runner)
-    _member(ops, 'ta', 'foo.txt', 'version: alpha\n')
-    _member(ops, 'tb', 'bar.txt', 'bar content\n')
-    tc_wt = _member(ops, 'tc', 'foo.txt', 'version: gamma\n')
-    git_runner.fail('git', 'rebase', '--abort')
-
-    with caplog.at_level(logging.WARNING, logger='orchestrator.git_ops'):
-        result = await ops.stack_train_branches(['ta', 'tb', 'tc'])
-
-    assert result.survivors == ['ta', 'tb']
-    assert result.ejected == ['tc']
-    wedge_warnings = [
-        r.getMessage() for r in caplog.records
-        if 'task/tc' in r.getMessage() and str(tc_wt) in r.getMessage()
-    ]
-    assert wedge_warnings, [r.getMessage() for r in caplog.records]
 
 
 async def test_an_abandoned_index_lock_does_not_fail_a_clean_rebase(tmp_path: Path) -> None:

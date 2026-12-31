@@ -32,6 +32,7 @@ from _parked_task_store import (
     single_request,
     submit_single,
 )
+from _stacked_repo import stack_branches
 from escalation.models import Escalation
 from escalation.queue import EscalationQueue
 from shared.merge_carrier_hold import (
@@ -1051,9 +1052,8 @@ class TestRecoveryAfterARestart:
         await land_attributed(git_ops, 'landed')
         for mid in ('unlanded', 'stacked', 'd0', 'd1'):
             await add_unlanded(git_ops, mid)
-        stacked = await git_ops.stack_train_branches(['unlanded', 'stacked'])
-        declared = await git_ops.stack_train_branches(['d0', 'd1'])
-        assert (stacked.survivors, declared.survivors) == (['unlanded', 'stacked'], ['d0', 'd1'])
+        await stack_branches(git_ops, 'unlanded', 'stacked')
+        await stack_branches(git_ops, 'd0', 'd1')
         unlanded_commit = await _rev_parse(root, 'task/unlanded')
         d1_tip = await _rev_parse(root, 'task/d1')
 

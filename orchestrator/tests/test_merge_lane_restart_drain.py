@@ -35,6 +35,7 @@ from _orch_helpers import (
     git_env_with_ceiling,
     wait_responsive,
 )
+from _stacked_repo import stack_branches
 from df_pytest_isolation import git_redirect_env
 from shared.branch_names import QueuedBranch
 
@@ -283,8 +284,7 @@ _MEMBERS = ('tr-a', 'tr-b')
 
 async def _stacked_train(scene: _Scene) -> GroupMergeRequest:
     worktrees = [await _branch(scene, member) for member in _MEMBERS]
-    stacked = await scene.git_ops.stack_train_branches(list(_MEMBERS))
-    assert stacked.survivors == list(_MEMBERS), stacked
+    await stack_branches(scene.git_ops, *_MEMBERS)
     tip = QueuedBranch.parse(_MEMBERS[-1], _GIT.branch_prefix)
     return GroupMergeRequest(
         task_id=_MEMBERS[-1],

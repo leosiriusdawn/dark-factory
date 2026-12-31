@@ -452,13 +452,12 @@ def code_default_config(monkeypatch, tmp_path):
     ``settings_customise_sources`` (config.py) falls back to the *relative*
     ``Path('config.yaml')`` -> the tracked ``orchestrator/config.yaml``, whose
     live operational overrides (commit b012af0e0e:
-    ``merge_verify_breadth='full'``, ``merge_train_former_enabled=true``)
-    then bleed into any bare
+    ``merge_verify_breadth='full'``) then bleed into any bare
     ``OrchestratorConfig()``.  Since task 7008 the code defaults carry
     ``merge_verify_breadth='full'`` too, so breadth no longer differs between
     them.
 
-    Tests that assert the CODE DEFAULTS (``defaults.yaml``: trains OFF) must be
+    Tests that assert the CODE DEFAULTS (``defaults.yaml``) must be
     isolated from those live overrides; scoped-merge tests pin breadth to
     ``'scoped'`` explicitly rather than rely on this hatch.  Pointing
     ``ORCH_CONFIG_PATH`` at a guaranteed-absent file makes

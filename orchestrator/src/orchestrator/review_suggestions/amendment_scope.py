@@ -12,8 +12,7 @@ curator by the caller instead of re-arming the amendment loop.
 Sibling of :mod:`orchestrator.review_suggestions.dedup`.  Pure functions —
 no git invocation, no workflow state.  A location's file and line are read by
 :mod:`orchestrator.review_suggestions.location`.  The range-membership check
-reuses the closed-interval overlap idea from
-``merge_lane/train_selection.py::line_ranges_stackable`` (``s1 <= e2 and s2 <= e1``).
+is the closed-interval overlap test (``s1 <= e2 and s2 <= e1``).
 """
 
 from __future__ import annotations
@@ -28,9 +27,8 @@ def line_in_ranges(
 
     Closed-interval membership: a point ``[line, line]`` overlaps a range
     ``[start, end]`` widened by ``context_lines`` on each side iff
-    ``start - context_lines <= line <= end + context_lines`` — the same
-    ``s1 <= e2 and s2 <= e1`` intersection test used by
-    ``merge_lane/train_selection.py::line_ranges_stackable``.
+    ``start - context_lines <= line <= end + context_lines``: the overlap test
+    ``s1 <= e2 and s2 <= e1`` for two closed intervals.
     """
     return any(
         start - context_lines <= line <= end + context_lines

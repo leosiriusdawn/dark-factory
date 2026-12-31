@@ -16,6 +16,7 @@ from unittest.mock import AsyncMock, call
 
 import pytest
 import pytest_asyncio
+from _stacked_repo import stack_branches
 from escalation.queue import EscalationQueue
 from test_git_ops_unstack import (
     _add_member,
@@ -277,8 +278,7 @@ class TestUnlandedBase:
     async def _stack_pair(self, repo: _Repo) -> str:
         await _add_member(repo.git_ops, 'A', 'main', {'a.txt': 'a\n'})
         await _add_member(repo.git_ops, 'B', 'main', {'b.txt': 'b\n'})
-        result = await repo.git_ops.stack_train_branches(['A', 'B'])
-        assert result.survivors == ['A', 'B']
+        await stack_branches(repo.git_ops, 'A', 'B')
         return await _rev_parse(repo.root, 'task/A')
 
     async def test_strip_removes_the_unlanded_base(self, repo: _Repo) -> None:
@@ -313,7 +313,7 @@ class TestUnlandedBase:
     async def test_an_unstack_conflict_does_not_block_the_redrive(self, repo: _Repo) -> None:
         await _add_member(repo.git_ops, 'A', 'main', {'a.txt': 'a\n'})
         await _add_member(repo.git_ops, 'B', 'main', {'shared.txt': 'b\n'})
-        assert (await repo.git_ops.stack_train_branches(['A', 'B'])).survivors == ['A', 'B']
+        await stack_branches(repo.git_ops, 'A', 'B')
         await _commit_files(repo.root, {'shared.txt': 'main\n'}, 'main advances')
         tip_before = await _rev_parse(repo.root, 'task/B')
         redrive_member = AsyncMock()

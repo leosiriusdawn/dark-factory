@@ -1686,9 +1686,9 @@ recovery_emission:
   streak_escalation_enabled: false
 
 # Verify-scope inversion — σ capstone (plans/verify-scope-inversion-prd.md).
-# Flips the broad merge-role verify gate on and enables merge-train formation
-# now that ξ (boundary suite) is green and 2501 (per-project verify-slot
-# scoping) has landed the contention headroom this needs on the shared host.
+# Flips the broad merge-role verify gate on now that ξ (boundary suite) is
+# green and 2501 (per-project verify-slot scoping) has landed the contention
+# headroom this needs on the shared host.
 #
 # merge_verify_breadth: "full" makes merge-role verify run every REGISTERED
 # module's full suite instead of only the touched modules (Resolved decision
@@ -1696,18 +1696,11 @@ recovery_emission:
 # (defaults.yaml); the key is declared here so this repo's whole-tree gate
 # does not depend on the shipped default.
 #
-# merge_train_former_enabled / merge_train_max_members: the train former at
-# N=3 (Resolved decision 6; now off, see below). The train former is DF code
-# (tasks 1704-1708), production-proven in reify since 2026-06-10 (GO-N3
-# precedent: s(3)=0.962, coupling-failure 0/104) — amortizes the now-broader
-# gate's cost across up to 3 members per train, same per-tip correctness gate
-# as a single merge.
-#
-# ACTIVATION NOTE: like the U2 restart-on-merge flip above, these three knobs
-# are restart-only — NOT in the config hot-reload allowlist
-# (RELOADABLE_FIELDS, orchestrator/src/orchestrator/config.py) — so this edit
-# is inert in the running daemon until the next orchestrator restart. Unlike
-# most restart-only edits, this one is NOT auto-covered by the U2 coordinator
+# ACTIVATION NOTE: like the U2 restart-on-merge flip above,
+# merge_verify_breadth is restart-only — NOT in the config hot-reload allowlist
+# (RELOADABLE_FIELDS, orchestrator/src/orchestrator/config.py) — so an edit to
+# it is inert in the running daemon until the next orchestrator restart. Unlike
+# most restart-only edits, such an edit is NOT auto-covered by the U2 coordinator
 # either: this file is not in the watched set,
 # shared/src/shared/fleet_coordination.py::WATCH_CLOSURE[Tier.ORCHESTRATOR_FLEET],
 # so a merge of this file alone does not auto-fire a fleet restart. Activation is the
@@ -1725,16 +1718,6 @@ merge_test_schedule:
 # marks, this leg's segments and the flag in step.
 merge_gate_history_pure: true
 merge_gate_history_test_command: "uv run --directory fused-memory pytest tests/ -m 'reads_git_history and not integration and not large and not host' --tb=short -q --timeout=300 && uv run --directory orchestrator pytest tests/ -m 'reads_git_history and not warm_lane_bash and not large and not host' --tb=short -q --timeout=300 && uv run --directory dashboard pytest tests/ -m 'reads_git_history and not large and not host' --tb=short -q --timeout=300"
-# Workflow-side train former OFF (Leo's ruling, 2026-10-29). It formed no
-# trains in 399k events (task 5375); deep merge-ahead chains
-# (merge_deep.chain_cap below) batch queued singles from any submitter
-# instead, MCP included, and need no train membership contract. Its
-# get_changed_line_ranges screen is fixed separately, as hygiene, by
-# plans/merge-pre-verify-screen-prd.md (ε). Not in RELOADABLE_FIELDS: goes live
-# at the next fleet restart. Declared atomic trains (task-authored
-# metadata.train) never read this flag and are unaffected.
-merge_train_former_enabled: false
-merge_train_max_members: 3
 
 # Serialize the per-merge module fan-out to 1 (operator decision, 2026-07-19)
 # to cut merge-verify CPU oversubscription on the shared 32-core host. With

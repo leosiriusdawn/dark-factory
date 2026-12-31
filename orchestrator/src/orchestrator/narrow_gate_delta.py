@@ -23,7 +23,6 @@ from orchestrator.narrow_gate_class import (
     has_comment_predicate,
     is_docs_path,
 )
-from orchestrator.narrow_gate_config import NarrowMergeGateConfig
 
 logger = logging.getLogger(__name__)
 
@@ -73,16 +72,6 @@ async def classify_tree_delta(repo: Path, base: str, head: str, docs_paths: Sequ
     return await asyncio.to_thread(classify_change, delta, docs_paths, lambda path: pairs.get(path, (None, None)))
 
 
-async def classify_branch_change(
-    repo: Path, main_ref: str, branch_ref: str, docs_paths: Sequence[str],
-) -> GateClassification:
-    """The gate *branch_ref*'s own change qualifies for: merge-base(*main_ref*, *branch_ref*)..*branch_ref*."""
-    merge_base = await _merge_base(repo, main_ref, branch_ref)
-    if merge_base is None:
-        return full_gate(MissReason.DELTA_UNREADABLE)
-    return await classify_tree_delta(repo, merge_base, branch_ref, docs_paths)
-
-
 async def classify_branch_docs_change(
     repo: Path, main_ref: str, branch_ref: str, docs_paths: Sequence[str],
 ) -> GateClassification:
@@ -96,48 +85,9 @@ async def classify_branch_docs_change(
     return classify_docs_change(delta, docs_paths)
 
 
-async def narrow_member_ids(
-    repo: Path, main_ref: str, branch_refs: Mapping[str, str], docs_paths: Sequence[str],
-) -> frozenset[str]:
-    """The ids in *branch_refs* whose branch qualifies for a narrow gate; one whose classification raised is not narrow."""
-    ids = list(branch_refs)
-    results = await asyncio.gather(
-        *(classify_branch_change(repo, main_ref, branch_refs[member_id], docs_paths) for member_id in ids),
-        return_exceptions=True,
-    )
-    narrow: set[str] = set()
-    for member_id, result in zip(ids, results, strict=True):
-        if isinstance(result, GateClassification):
-            if result.resolution.is_narrow:
-                narrow.add(member_id)
-        elif isinstance(result, Exception):
-            logger.warning('narrow gate: classifying %s (%s) raised; it is not narrow', member_id,
-                           branch_refs[member_id], exc_info=result)
-        else:
-            raise result
-    return frozenset(narrow)
-
-
-async def train_exclusions(
-    gate: NarrowMergeGateConfig, repo: Path, main_ref: str, branch_refs: Mapping[str, str],
-) -> frozenset[str]:
-    """The ids in *branch_refs* that must not ride a merge train because the gate would verify them narrowly; none, read from no git, while it is off."""
-    if not gate.enabled:
-        return frozenset()
-    excluded = await narrow_member_ids(repo, main_ref, branch_refs, gate.docs_paths)
-    if excluded:
-        logger.info('narrow gate: %s stay off any merge train', sorted(excluded))
-    return excluded
-
-
 async def _read_delta(repo: Path, *revisions: str) -> tuple[ChangedPath, ...] | None:
     out = await _git_stdout(repo, ['diff', '--raw', '--no-renames', '--no-color', '-z', *revisions])
     return None if out is None else _parse_raw_delta(out)
-
-
-async def _merge_base(repo: Path, main_ref: str, branch_ref: str) -> str | None:
-    merge_base = await _git_stdout(repo, ['merge-base', main_ref, branch_ref])
-    return merge_base if merge_base is not None and _OBJECT_ID.fullmatch(merge_base) else None
 
 
 async def _git_stdout(repo: Path, args: Sequence[str], *, input_text: str | None = None) -> str | None:

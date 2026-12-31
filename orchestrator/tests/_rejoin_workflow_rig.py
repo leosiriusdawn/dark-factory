@@ -101,7 +101,6 @@ class RejoinWorkflowRig:
         wf.config.max_merge_retries = 1
         wf.config.max_pre_merge_retries = 1
         wf.config.max_consecutive_merge_thrash = OrchestratorConfig.model_fields['max_consecutive_merge_thrash'].default
-        wf.config.merge_train_former_enabled = False
         wf.config.timeouts.steward = 0.1
         wf.config.steward_completion_timeout = 0.1
         wf.scheduler.get_task = AsyncMock(side_effect=self._live_row)

@@ -158,7 +158,6 @@ _EVENT_TYPES_BEFORE_THE_MOVE: frozenset[str] = frozenset({
     'task_verify_red',
     'train_coalesced',
     'train_derailed',
-    'train_formed',
     'train_member_deferred',
     'train_merged',
     'train_started',

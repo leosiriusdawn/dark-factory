@@ -31,6 +31,7 @@ from _merge_lane_fakes import (
 )
 from _orch_helpers import wait_responsive
 from _recording_event_store import _RecordingEventStore
+from _stacked_repo import stack_branches
 from shared.branch_names import QueuedBranch
 
 from orchestrator.config import GitConfig, OrchestratorConfig
@@ -100,8 +101,7 @@ async def _stacked_train(
 ) -> _Train:
     names = [f'tr-{index}' for index in range(members)]
     worktrees = [await _branch(scene, name) for name in names]
-    stacked = await scene.git_ops.stack_train_branches(names)
-    assert stacked.survivors == names, stacked
+    await stack_branches(scene.git_ops, *names)
     tip = QueuedBranch.parse(names[-1], _GIT.branch_prefix)
     mark_member_done = AsyncMock()
     request = GroupMergeRequest(

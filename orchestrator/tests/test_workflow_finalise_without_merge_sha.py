@@ -189,7 +189,6 @@ async def test_already_merged_queue_reply_blocks_through_the_merge_phase(
     wf.merge_queue = merge_queue = asyncio.Queue()
     wf.config.max_merge_retries = 1
     wf.config.max_pre_merge_retries = 1
-    wf.config.merge_train_former_enabled = False
     wf.scheduler.get_task = AsyncMock(return_value={'id': wf.task_id, 'metadata': {}})
     wf.git_ops.rebase_onto_main = AsyncMock(return_value=False)
     wf.git_ops.rebind_branch_to_head = AsyncMock(return_value=True)

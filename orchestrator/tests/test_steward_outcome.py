@@ -116,8 +116,6 @@ def _make_workflow(*, tmp_path: Path, task_id: str = '2248') -> TaskWorkflow:
     config.lock_depth = 2
     config.steward_completion_timeout = 300.0
     config.project_root = tmp_path / 'proj'
-    config.merge_train_former_enabled = False
-    config.merge_train_max_members = 3
 
     scheduler = MagicMock()
     git_ops = MagicMock()
