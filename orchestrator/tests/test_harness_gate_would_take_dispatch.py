@@ -22,6 +22,8 @@ from orchestrator.git_ops import GitOps
 from orchestrator.merge_lane.known_red import MainRedRelease
 from orchestrator.merge_lane.post_merge_verify import run_post_merge_verify
 from orchestrator.merge_lane.types import MergeOutcome, MergeRequest
+from orchestrator.merge_test_schedule.model import Mode
+from orchestrator.merge_test_schedule_config import MergeTestScheduleConfig
 from orchestrator.verify import VerifyResult
 from orchestrator.verify_runner import VerifyRunner
 
@@ -92,13 +94,15 @@ class _Scene:
         return out
 
 
-async def _merged_scene(root: Path, files: dict[str, str], *, manifest: bool = True) -> _Scene:
+async def _merged_scene(
+    root: Path, files: dict[str, str], *, manifest: bool = True, **overrides: Any,
+) -> _Scene:
     repo = seed_repo(root / 'repo')
     if manifest:
         write_manifest(repo, ['tests/infra/*', 'scripts/*', 'hooks/*', '!*.rs'])
     write_fake_guard(repo, listed=('scripts/verify.sh',), log_path=root / 'guard-calls.log')
     base_sha = commit_files(repo, {})
-    config = lane_scene_config(repo, _git_config(), narrow_merge_gate=NarrowMergeGateConfig())
+    config = lane_scene_config(repo, _git_config(), narrow_merge_gate=NarrowMergeGateConfig(), **overrides)
     git_ops = GitOps(_git_config(), repo)
     worktree = (await git_ops.create_worktree(TASK_ID)).path
     for path, text in files.items():
@@ -149,6 +153,17 @@ class TestDispatcherRecordsWouldTake:
         [row] = scene.events.would_takes()
         assert row['full_gate']['runner'] == 'laptop'
         assert row['full_gate']['red_class'] == 'run_class'
+
+    async def test_a_scheduled_remote_red_still_names_the_host(self, tmp_path: Path) -> None:
+        scene = await _merged_scene(
+            tmp_path, _HARNESS_CHANGE, merge_test_schedule=MergeTestScheduleConfig(mode=Mode.LOG),
+        )
+        remote = _ScriptedRemote(_red('', run_all_failed_members=['test_new.sh']))
+
+        await scene.verify(FakeVerifier(), runner=remote)
+
+        [row] = scene.events.would_takes()
+        assert row['full_gate']['runner'] == 'laptop'
 
     async def test_log_mode_never_changes_the_outcome(self, tmp_path: Path) -> None:
         observed = await _merged_scene(tmp_path / 'with', _HARNESS_CHANGE)

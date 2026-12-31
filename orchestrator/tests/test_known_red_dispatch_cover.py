@@ -21,7 +21,7 @@ from _known_red_fakes import evidence, make_book
 from _merge_lane_fakes import FakeRemoteRunner, FakeVerifier, VerifyScript, lane_scene_pins, passes
 from _scene_git import commit, git
 from shared.branch_names import QueuedBranch
-from shared.merge_evidence import Check, CheckKind
+from shared.merge_evidence import Check, CheckKind, VerdictFacts
 
 from orchestrator.config import GitConfig, OrchestratorConfig
 from orchestrator.git_ops import GitOps
@@ -238,6 +238,18 @@ class TestTheCoverAtDispatch:
         assert outcome is None
         assert anchor.verified == [TASK_ID], 'the remote pass over T was not cross-checked'
         assert on.halts == []
+
+    async def test_a_covered_remote_verdict_names_the_remote(self, on: _Scene) -> None:
+        verdicts: list[tuple[VerdictFacts, VerifyResult]] = []
+
+        await on.verify(
+            FakeVerifier(passes()), runner=_RecordingRemote(passes().result),
+            verdict_sink=lambda facts, result: verdicts.append((facts, result)),
+        )
+
+        [(facts, result)] = verdicts
+        assert result.known_red_cover is not None
+        assert facts.host == 'laptop'
 
     async def test_k2_a_tree_holding_the_owner_is_not_covered(self, on: _Scene) -> None:
         remote = _RecordingRemote(passes().result)
