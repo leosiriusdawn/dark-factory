@@ -49,6 +49,7 @@ from orchestrator.pause_policy import (
     PauseClass,
 )
 from orchestrator.scheduler import (
+    _EXTERNAL_HOLD_REPORT_SECS,
     BlastRadiusResult,
     DeferralRejection,
     ExternalResolverError,
@@ -9983,6 +9984,114 @@ class TestExternalDepGateHeld_DepsLive:
             f'After dep done: _streak_hold must have no "T" entry; '
             f'got {scheduler._streak_hold.tracked()!r}'
         )
+
+
+# ---------------------------------------------------------------------------
+# TestExternalDepGateHeld_ReportCadence (task 15727)
+# ---------------------------------------------------------------------------
+
+
+class TestExternalDepGateHeld_ReportCadence:
+    """A hold reports at its start and on a cause change, then only by elapsed time."""
+
+    _TASK = {
+        'id': 'T',
+        'status': 'pending',
+        'dependencies': [],
+        'metadata': {'external_deps': ['upstream_proj:1']},
+    }
+
+    def setup_method(self) -> None:
+        self.now = 0.0
+        self.events = _RecordingEventStore()
+        self.scheduler = Scheduler(
+            OrchestratorConfig(max_per_module=1),
+            event_store=self.events,  # type: ignore[arg-type]
+            time_source=lambda: self.now,
+        )
+        self.scheduler.finish_startup()
+        self.threshold = self.scheduler.config.max_external_dep_unresolved_cycles
+
+    async def _tick(
+        self, ticks: int, *, status: str = 'pending', degraded: bool = False
+    ) -> None:
+        for _ in range(ticks):
+            await self.scheduler._apply_external_dep_policy(
+                [self._TASK],
+                {} if degraded else {'upstream_proj:1': status},
+                ExternalResolverError('degraded') if degraded else None,
+            )
+
+    def _reported(self) -> list[tuple[str, int]]:
+        return [
+            (data['data']['cause'], data['data']['ticks'])
+            for evt, data in self.events.events
+            if evt == str(EventType.external_dep_gate_held)
+        ]
+
+    @pytest.mark.defect('explore:20261230T225940:1')
+    @pytest.mark.asyncio
+    async def test_long_hold_reports_once_then_once_per_interval(self):
+        await self._tick(self.threshold * 20)
+        assert self._reported() == [('deps_live', self.threshold)]
+
+        self.now += _EXTERNAL_HOLD_REPORT_SECS - 1
+        await self._tick(self.threshold)
+        assert len(self._reported()) == 1
+
+        self.now += 1
+        await self._tick(self.threshold * 20)
+        assert self._reported() == [
+            ('deps_live', self.threshold),
+            ('deps_live', self.threshold * 21 + 1),
+        ]
+
+    @pytest.mark.asyncio
+    async def test_cause_change_reports_again(self):
+        await self._tick(self.threshold)
+        await self._tick(self.threshold * 3, degraded=True)
+        await self._tick(self.threshold * 3)
+
+        assert self._reported() == [
+            ('deps_live', self.threshold),
+            ('resolver_degraded', self.threshold),
+            ('deps_live', self.threshold),
+        ]
+
+    @pytest.mark.asyncio
+    async def test_blip_below_threshold_does_not_report_again(self):
+        await self._tick(self.threshold)
+        await self._tick(self.threshold - 1, degraded=True)
+        await self._tick(self.threshold * 3)
+
+        assert self._reported() == [('deps_live', self.threshold)]
+
+    @pytest.mark.asyncio
+    async def test_a_new_hold_reports_again(self):
+        await self._tick(self.threshold)
+        await self._tick(1, status='done')
+        await self._tick(self.threshold)
+
+        assert self._reported() == [('deps_live', self.threshold)] * 2
+
+    @pytest.mark.asyncio
+    async def test_only_resolver_degraded_warns(
+        self, caplog: pytest.LogCaptureFixture
+    ):
+        caplog.set_level(logging.WARNING, logger='orchestrator.scheduler')
+
+        def hold_warnings() -> list[str]:
+            return [
+                r.getMessage() for r in caplog.records
+                if 'external-dep gate has held' in r.getMessage()
+            ]
+
+        await self._tick(self.threshold * 3)
+        assert caplog.records == []
+
+        await self._tick(self.threshold * 3, degraded=True)
+        assert len(hold_warnings()) == 1
+        assert 'resolver_degraded' in hold_warnings()[0]
 
 
 # ---------------------------------------------------------------------------

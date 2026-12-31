@@ -289,6 +289,10 @@ _GEOMETRIC_EMIT_COUNTS: frozenset[int] = frozenset({1, 10, 100, 1000, 10000})
 # journald while the per-tick dispatch_deferred event still fires every tick.
 _DISPATCH_DEFERRED_LOG_SECS: float = 180.0
 
+# How often a continuing external-dep hold with an unchanged cause is reported
+# again (Scheduler._note_external_hold).
+_EXTERNAL_HOLD_REPORT_SECS: float = 3600.0
+
 # Delivered-check gate (task 2580, reviewer_comprehensive amendment): bounds
 # the WARNING-level diagnostic log for a dep whose check(s) stay ERRORED
 # (git/script error, malformed descriptor) across many consecutive sweeps.
@@ -2166,6 +2170,9 @@ class Scheduler:
         self._streak_external_unresolved = StreakCounter(key_fn=lambda k: k[0])
         self._streak_local_backfill = StreakCounter(key_fn=lambda k: k[0])
         self._streak_hold = StreakCounter()
+        # The cause and time of each hold's last external_dep_gate_held report;
+        # only the cause and stamp layers are used (_note_external_hold).
+        self._hold_last_report = StreakCounter()
         self._streak_resolver_degraded = StreakCounter()
         self._streak_starvation: StreakCounter[str] = StreakCounter()
         # Delivered-check dep-gate hold-visibility streak (task 2580, delta
@@ -2272,6 +2279,7 @@ class Scheduler:
         self._streak_registry.register('external_unresolved', self._streak_external_unresolved)
         self._streak_registry.register('local_backfill', self._streak_local_backfill)
         self._streak_registry.register('hold', self._streak_hold)
+        self._streak_registry.register('hold_last_report', self._hold_last_report)
         self._streak_registry.register('resolver_degraded', self._streak_resolver_degraded)
         self._streak_registry.register('delivered_hold', self._streak_delivered_hold)
         self._streak_registry.register('delivered_fail', self._streak_delivered_fail)
@@ -3383,12 +3391,15 @@ class Scheduler:
         threshold: int,
         detail: str | None = None,
     ) -> None:
-        """Bump the hold-streak for ``task_id`` and emit an event at the threshold.
+        """Bump the hold-streak for ``task_id`` and report the hold when due.
 
         Called once per held tick (either ``'resolver_degraded'`` or
-        ``'deps_live'``).  Emits ``EventType.external_dep_gate_held`` the
-        first time the streak reaches ``threshold`` and on each subsequent
-        ``threshold``-multiple tick, so the event is durable and bounded.
+        ``'deps_live'``).  A report is one ``EventType.external_dep_gate_held``
+        and one log line.  Once the streak has reached ``threshold``, it is
+        due when ``cause`` differs from the last reported one, and otherwise
+        once per ``_EXTERNAL_HOLD_REPORT_SECS``; :meth:`_end_external_hold`
+        makes the next hold report afresh.  ``'deps_live'`` is ordinary
+        waiting and logs at INFO, ``'resolver_degraded'`` at WARNING.
 
         Does NOT touch ``_streak_external_unresolved`` (sentinel-counter)
         — that counter is owned by the sentinel-escalation path.
@@ -3396,21 +3407,35 @@ class Scheduler:
         # Reset when the cause changes so emitted events always reflect a
         # single consecutive-run cause, not a mixed accumulation.
         streak = self._streak_hold.touch(task_id, cause=cause)
-        if streak >= threshold and streak % threshold == 0:
-            logger.warning(
-                'Task %s: external-dep gate has held dispatch for %d consecutive '
-                'ticks (cause=%r, threshold=%d)',
-                task_id,
-                streak,
-                cause,
-                threshold,
+        if streak < threshold:
+            return
+        now = self._time_source()
+        last = self._hold_last_report
+        if last.cause(task_id) == cause and last.age(task_id, now) < _EXTERNAL_HOLD_REPORT_SECS:
+            return
+        last.clear(task_id)
+        last.touch(task_id, cause=cause)
+        last.stamp(task_id, now)
+        log = logger.warning if cause == 'resolver_degraded' else logger.info
+        log(
+            'Task %s: external-dep gate has held dispatch for %d consecutive '
+            'ticks (cause=%r, threshold=%d)',
+            task_id,
+            streak,
+            cause,
+            threshold,
+        )
+        if self.event_store is not None:
+            self.event_store.emit(
+                EventType.external_dep_gate_held,
+                task_id=task_id,
+                data={'cause': cause, 'ticks': streak, 'detail': detail},
             )
-            if self.event_store is not None:
-                self.event_store.emit(
-                    EventType.external_dep_gate_held,
-                    task_id=task_id,
-                    data={'cause': cause, 'ticks': streak, 'detail': detail},
-                )
+
+    def _end_external_hold(self, task_id: str) -> None:
+        """Forget ``task_id``'s hold, so a later one counts and reports from the start."""
+        self._streak_hold.clear(task_id)
+        self._hold_last_report.clear(task_id)
 
     def _note_delivered_hold(
         self,
@@ -3504,7 +3529,7 @@ class Scheduler:
             # Resolver-degraded tick: fail-safe wait with visibility at threshold.
             # - NO sentinel-counter bumps (fail-safe invariant from task 1580).
             # - Bump hold streak for every pending task with external deps so the
-            #   hold becomes dashboard-visible once it persists too long.
+            #   hold is reported once it persists too long.
             # - Also bump the per-task resolver-degraded consecutive-tick counter
             #   (_streak_resolver_degraded).  At threshold, escalate via
             #   _on_external_dep_block(category='infra_issue') — a PERMANENT
@@ -3548,10 +3573,10 @@ class Scheduler:
                             detail=detail,
                             category='infra_issue',
                         )
-                        # Clear the hold streak so no spurious gate_held event fires
+                        # End the hold so no spurious gate_held event fires
                         # for a task being terminally blocked (mirrors blocked_this_tick
                         # suppression in the non-degraded branch).
-                        self._streak_hold.clear(task_id)
+                        self._end_external_hold(task_id)
                         continue
                     else:
                         logger.warning(
@@ -3681,7 +3706,7 @@ class Scheduler:
             # - If any dep held the task live AND no terminal action fired this
             #   tick: bump+emit streak (genuinely waiting).
             # - Otherwise (all deps done, OR task was blocked via
-            #   cancelled/threshold-sentinel): pop the streak.  A blocked task
+            #   cancelled/threshold-sentinel): end the hold.  A blocked task
             #   is not "still waiting" so gate_held must not fire for it.
             if held_live and not blocked_this_tick:
                 self._note_external_hold(
@@ -3690,7 +3715,7 @@ class Scheduler:
                     threshold=threshold,
                 )
             else:
-                self._streak_hold.clear(task_id)
+                self._end_external_hold(task_id)
 
     async def _resolve_main_sha(self) -> str | None:
         """Resolve the current commit SHA of ``main`` via ``git rev-parse``.
