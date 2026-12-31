@@ -994,20 +994,6 @@ watcher_backend: claude
 watcher_daily_cost_ceiling_usd: 500.0
 orch_daily_cost_ceiling_usd: 10000.0
 
-# Workflow-side merge-train former (task 1718)
-#
-# merge_train_former_enabled: enable the train-former opt-in (β, task 1718).
-#   Off by default — projects opt in once the full α–ε stack is in place.
-#   When false the scheduler never assigns metadata.train and never routes
-#   members to 'merge-deferred'.
-#
-# merge_train_max_members: maximum members per train, inclusive of anchor.
-#   Default 3 — calibrated to the s(N) go/no-go gate resolved GO at N=3
-#   (reify esc-4455-16; s(3)=0.962 >> 1/3, true coupling-failure rate 0/104
-#   at N>=3).  ge=2 because a single-member "train" is meaningless.
-merge_train_former_enabled: false
-merge_train_max_members: 3
-
 # merge_verify_breadth: the breadth of the MERGE-role verify gate.
 #   'full' (shipped default; task 7008, Leo's 2026-10-15 ruling): every
 #   REGISTERED module's full suite runs on the merged tree, whatever the diff
