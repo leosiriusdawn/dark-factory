@@ -222,6 +222,67 @@ class TestTheWindow:
         assert report.complete
 
 
+DF_LATE = 'a late dark_factory sighting'
+REIFY_LATE = 'a late reify sighting'
+
+
+def _seed_late(harness: LinkHealHarness, n: int, text: str, *, project: str = DF) -> str:
+    """A sighting created after the sweep at NOW and before the one at NOW + DAY."""
+    created = (NOW + timedelta(hours=n)).isoformat()
+    return seed_sighting(harness, n, text, created, project=project)
+
+
+class TestCompletenessIsPerProject:
+    """A sweep at NOW completes both projects; the next leaves one link in DF undecided."""
+
+    @pytest.mark.defect('explore:20261230T225940:2')
+    @pytest.mark.asyncio
+    async def test_a_failed_read_in_one_project_leaves_the_others_watermark_advancing(
+        self, harness, ledger, tmp_path,
+    ):
+        await run_one_sweep(
+            harness, ledger, tmp_path, settings=sweep_settings(), filer=RecordingFiler(),
+        )
+        harness.mem0.read_failures.add(_seed_late(harness, 1, DF_LATE))
+        _seed_late(harness, 2, REIFY_LATE, project=REIFY)
+
+        await run_one_sweep(
+            harness, ledger, tmp_path, settings=sweep_settings(), filer=RecordingFiler(),
+            adjudicate=answering_same(), now=NOW + DAY,
+        )
+
+        assert ledger.sweep_watermark(REIFY) == NOW + DAY
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('unjudged', ['failed', 'capped'])
+    async def test_an_unjudged_link_holds_only_its_own_project(
+        self, harness, ledger, tmp_path, unjudged,
+    ):
+        await run_one_sweep(
+            harness, ledger, tmp_path, settings=sweep_settings(), filer=RecordingFiler(),
+        )
+        _seed_late(harness, 1, DF_LATE)
+        _seed_late(harness, 2, REIFY_LATE, project=REIFY)
+        if unjudged == 'capped':
+            _seed_late(harness, 3, DF_LATE)
+        answers = {
+            DF_LATE: AdjudicationFailure.CLI_FAILED if unjudged == 'failed' else Verdict.SAME,
+            REIFY_LATE: Verdict.SAME,
+        }
+
+        report = await run_one_sweep(
+            harness, ledger, tmp_path, settings=sweep_settings(max_adjudications=2),
+            filer=RecordingFiler(), adjudicate=FakeAdjudicator(answers.__getitem__), now=NOW + DAY,
+        )
+
+        counts = report.view.plan.counts
+        assert (counts.adjudication_failed, counts.adjudication_capped) == (
+            (1, 0) if unjudged == 'failed' else (0, 1)
+        )
+        assert ledger.sweep_watermark(REIFY) == NOW + DAY
+        assert ledger.sweep_watermark(DF) == NOW
+
+
 class TestTheAdjudicationCap:
     @staticmethod
     def _seed_five(harness: LinkHealHarness) -> None:
