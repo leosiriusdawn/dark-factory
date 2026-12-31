@@ -147,7 +147,6 @@ class AgentTransport:
         self._preflight = preflight
         self._connect = connect
         self._run_command = run_command
-        self._policy = ledger.policy.transport
 
     @classmethod
     def for_project(
@@ -402,7 +401,7 @@ class AgentTransport:
         self, record: AttemptRecord, tools: ToolService | None = None,
     ) -> AsyncIterator[AgentChannel]:
         async with (
-            self._connect(record.host, record.pins.factory_sha, self._policy) as stream,
+            self._connect(record.host, record.pins.factory_sha, self._ledger.policy.transport) as stream,
             conversation(stream, record, tools=tools) as channel,
         ):
             yield channel
