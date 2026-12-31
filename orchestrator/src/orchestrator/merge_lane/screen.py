@@ -289,13 +289,23 @@ async def _failing_open(
     try:
         async with asyncio.timeout(timeout_secs):
             return await screening
-    except TimeoutError:
-        return errored(f'screen timed out after {timeout_secs}s')
-    except EphemeralWorktreeError as exc:
-        return errored(f'no screen tree: lane: {lane.fallback_reason}; fallback: {exc}')
     except Exception as exc:
-        logger.warning('merge screen of %s raised; the merge proceeds', sha, exc_info=True)
-        return errored(f'screen raised {type(exc).__name__}: {exc}')
+        cause = _fault_cause(exc, timeout_secs=timeout_secs, lane=lane)
+        logger.warning(
+            'merge screen of %s in %s has no verdict; the merge proceeds: %s',
+            sha, lane.wanted.value, cause, exc_info=True,
+        )
+        return errored(cause)
+
+
+def _fault_cause(exc: Exception, *, timeout_secs: float, lane: _LaneChoice) -> str:
+    match exc:
+        case TimeoutError():
+            return f'screen timed out after {timeout_secs}s'
+        case EphemeralWorktreeError():
+            return f'no screen tree: lane: {lane.fallback_reason}; fallback: {exc}'
+        case _:
+            return f'screen raised {type(exc).__name__}: {exc}'
 
 
 def _prefix_errored(cause: str) -> PrefixVerdict:
@@ -330,10 +340,11 @@ class MergeScreen:
     """The production :class:`ScreenPort`.
 
     It keeps only what must outlive one screen: a bounded per-base-sha cache
-    of pass/finding verdicts, the consecutive-error streak behind the
+    of pass/finding verdicts, the consecutive-error streaks behind the
     ``merge_screen_unavailable`` alarm, and whether the switched-off screen
-    has already closed that alarm. Both sites share them: a broken runner
-    breaks item and chain screens alike. The event sink and the alarm queue are
+    has already closed that alarm. The streak is per screen lane, because each
+    lane has its own timeout, tree and .venv: one lane's clean screens neither
+    hide nor close the other's fault. The event sink and the alarm queue are
     optional, and a fault in either is logged and swallowed: reporting never
     costs an item its decision. A screen that falls back from its warm lane is
     reported once, through ``cold_fallbacks`` (``cold_fallback.py``); its base
@@ -357,7 +368,7 @@ class MergeScreen:
         self._run_ids = run_ids
         self._lane_lock_wait_secs = lane_lock_wait_secs
         self._base_verdicts: OrderedDict[str, dict[str, ScreenCheckStatus]] = OrderedDict()
-        self._error_streak = 0
+        self._error_streak: dict[ScreenLane, int] = dict.fromkeys(ScreenLane, 0)
         self._stood_down = False
 
     async def screen_item(
@@ -373,7 +384,7 @@ class MergeScreen:
             self._screen(merged_sha, base_sha, config, lane), _errored,
             sha=merged_sha, timeout_secs=config.merge_screen.timeout_secs, lane=lane,
         )
-        self._note_instrument(outcome.status, outcome.causes, config)
+        self._note_instrument(lane.wanted, outcome.status, outcome.causes, config)
         self._emit(task_id, site, outcome.status, lane, time.monotonic() - started, {
             'merged_sha': merged_sha,
             'base_sha': base_sha,
@@ -405,7 +416,7 @@ class MergeScreen:
             )
 
         search = await search_chain(links, screen_prefix)
-        self._note_instrument(search.status, search.causes, config)
+        self._note_instrument(lane.wanted, search.status, search.causes, config)
         self._emit(task_id, ScreenSite.CHAIN, search.status, lane, time.monotonic() - started, {
             'merged_sha': links[-1][1],
             'base_sha': base_sha,
@@ -495,30 +506,32 @@ class MergeScreen:
             self._base_verdicts.popitem(last=False)
 
     def _note_instrument(
-        self, status: ScreenStatus, causes: tuple[str, ...], config: OrchestratorConfig,
+        self, lane: ScreenLane, status: ScreenStatus, causes: tuple[str, ...], config: OrchestratorConfig,
     ) -> None:
-        """Count one screen, of either site, into the error streak and sync the alarm to it."""
-        self._error_streak = self._error_streak + 1 if status == 'error' else 0
-        self._sync_alarm(status, causes, config)
+        """Count one screen into *lane*'s error streak and sync the alarm to it."""
+        self._error_streak[lane] = self._error_streak[lane] + 1 if status == 'error' else 0
+        self._sync_alarm(lane, status, causes, config)
 
     def _stand_down(self) -> None:
         """Close the alarm for a switched-off screen, which runs no clean screen to close it.
 
         Once per switch-off: again only after a screen has errored since.
         """
-        if self._stood_down and not self._error_streak:
+        if self._stood_down and not any(self._error_streak.values()):
             return
         self._stood_down = True
-        self._error_streak = 0
+        self._error_streak = dict.fromkeys(ScreenLane, 0)
         self._close_alarm('merge screen switched off (merge_screen.manifest: null)')
 
     def _sync_alarm(
-        self, status: ScreenStatus, causes: tuple[str, ...], config: OrchestratorConfig,
+        self, lane: ScreenLane, status: ScreenStatus, causes: tuple[str, ...], config: OrchestratorConfig,
     ) -> None:
-        if status != 'error':
+        threshold = config.merge_screen.error_streak_alarm
+        if status == 'error':
+            if self._error_streak[lane] >= threshold:
+                self._on_alarm_queue(lambda queue: self._raise_alarm(queue, lane, causes))
+        elif max(self._error_streak.values()) < threshold:
             self._close_alarm('merge screen ran clean again')
-        elif self._error_streak >= config.merge_screen.error_streak_alarm:
-            self._on_alarm_queue(lambda queue: self._raise_alarm(queue, causes))
 
     def _close_alarm(self, resolution: str) -> None:
         self._on_alarm_queue(lambda queue: resolve_pending_alarm(
@@ -534,7 +547,7 @@ class MergeScreen:
         except Exception:
             logger.warning('merge screen alarm sync failed; the screen goes on', exc_info=True)
 
-    def _raise_alarm(self, queue: ScreenAlarmQueue, causes: tuple[str, ...]) -> None:
+    def _raise_alarm(self, queue: ScreenAlarmQueue, lane: ScreenLane, causes: tuple[str, ...]) -> None:
         if queue.has_open_l1(MERGE_SCREEN_ALARM_TASK_ID):
             return
         last_cause = causes[0] if causes else 'unknown'
@@ -546,19 +559,21 @@ class MergeScreen:
             level=1,
             category=EscalationCategory.MERGE_SCREEN_UNAVAILABLE.value,
             summary=(
-                f'Merge screen errored on {self._error_streak} consecutive screens; '
+                f'Merge screen errored on {self._error_streak[lane]} consecutive screens '
+                f'in {lane.value}; '
                 f'last cause: {last_cause}'
             ),
             detail=(
-                'Every errored screen let its item proceed to verify (fail open), so '
-                'nothing is blocked, but the screen is catching nothing.\n'
+                'Every errored screen let its item or chain go on to verify (fail '
+                'open), so nothing is blocked, but the screen is catching nothing in '
+                'that lane.\n'
                 'Causes of the last screen:\n' + '\n'.join(causes)
             ),
             suggested_action=(
                 'Fix the cause named above, or switch the screen off with a config '
-                'reload setting merge_screen.manifest: null. The next clean screen, '
-                'or the first merge the switched-off screen lets through, resolves '
-                'this alarm.'
+                'reload setting merge_screen.manifest: null. This alarm closes on a '
+                'clean screen once no screen lane is at the alarm threshold, or on '
+                'the first merge the switched-off screen lets through.'
             ),
         ))
 
@@ -577,7 +592,7 @@ class MergeScreen:
                 'fallback_reason': lane.fallback_reason,
                 **findings,
                 'wall_s': wall_s,
-                'error_streak': self._error_streak,
+                'error_streak': self._error_streak[lane.wanted],
             })
         except Exception:
             logger.warning('merge screen event emit failed; the screen goes on', exc_info=True)

@@ -1855,8 +1855,9 @@ class MergeScreenConfig(BaseModel):
         default=5,
         ge=1,
         description=(
-            'Consecutive instrument-error screens that file one info L1 naming '
-            'the kill switch. Errors never block an item. See '
+            'Consecutive instrument-error screens in one screen lane that file '
+            'one info L1 naming that lane and the kill switch. Errors never '
+            'block an item. See '
             'plans/merge-pre-verify-screen-prd.md decision 8.'
         ),
     )
