@@ -56,6 +56,7 @@ from df_child_trace import (
     install,
     parse_trace,
     probe_tracer,
+    program_started,
     read_given,
     read_tracer_cpu,
     resolve,
@@ -1323,6 +1324,33 @@ class TestTracerCpu:
             report.write_bytes(text)
 
         assert read_tracer_cpu(report) is None
+
+
+_STARTED = b'2218479 execve("/usr/bin/sh", ["sh", "-c", "exit 3"], 0x7ffd2427ab60 /* 100 vars */) = 0\n'
+_NOT_EXECUTABLE = (
+    b'2218694 execve("./bad", ["./bad"], 0x7ffc7bb76720 /* 100 vars */) = -1 ENOEXEC (Exec format error)\n'
+    b'2218694 +++ exited with 1 +++\n'
+)
+
+
+class TestWhetherTheProgramStarted:
+    """Over what strace 6.8 wrote on 2026-12-30: a program it cannot start exits 1, as a test that fails does."""
+
+    @pytest.mark.parametrize('rest', [b'', b'2218479 exit_group(3) = ?\n2218479 +++ exited with 3 +++\n'])
+    def test_a_first_exec_that_succeeded_started_it(self, tmp_path: Path, rest: bytes) -> None:
+        trace = tmp_path / 'trace'
+        trace.write_bytes(_STARTED + rest)
+
+        assert program_started(trace)
+
+    @pytest.mark.parametrize('text', [None, b'', _NOT_EXECUTABLE, _STARTED[:40], _STARTED[:-1], b'\xff\xfe\n'], ids=[
+        'absent', 'empty', 'not-executable', 'cut-short', 'no-newline', 'no-text'])
+    def test_anything_else_did_not(self, tmp_path: Path, text: bytes | None) -> None:
+        trace = tmp_path / 'trace'
+        if text is not None:
+            trace.write_bytes(text)
+
+        assert not program_started(trace)
 
 
 class TestProbeTracer:

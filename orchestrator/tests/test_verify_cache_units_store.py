@@ -10,11 +10,12 @@ from typing import Any
 
 import pytest
 from _verify_cache_test_units import NOW, OBSERVATIONS, PROGRAM, build, run, rust_unit
+from _verify_cache_units_sessions import divergence
 
 from orchestrator.verify_cache import keys, registry
 from orchestrator.verify_cache.recording import RECORDING_MAX_AGE
 from orchestrator.verify_cache.units import documents as docs
-from orchestrator.verify_cache.units import parts
+from orchestrator.verify_cache.units import parts, pins
 from orchestrator.verify_cache.units import store as units
 from orchestrator.verify_evidence import UnitTier
 
@@ -63,13 +64,13 @@ def _contents(db_path: Path) -> int:
     return count
 
 
-_PIN = units.Pin(
-    subject_kind=units.PinSubject.TEST_UNIT, subject=rust_unit('beam::cantilever'), unit_class=RUST,
-    divergence=docs.DivergenceKind.MISSED_INPUT, task=units.TaskRef('dark_factory', 15451), pinned_at=NOW,
+_PIN = pins.Pin(
+    subject_kind=pins.PinSubject.TEST_UNIT, subject=rust_unit('beam::cantilever'), unit_class=RUST,
+    divergence=docs.DivergenceKind.MISSED_INPUT, task=pins.TaskRef('dark_factory', 15451), pinned_at=NOW,
 )
 
 
-def _pin(**changes: object) -> units.Pin:
+def _pin(**changes: object) -> pins.Pin:
     """The pin of one missed input, with *changes* applied in one construction."""
     return dataclasses.replace(_PIN, **changes)
 
@@ -119,7 +120,7 @@ class TestRecordings:
         unit, other = rust_unit('beam::cantilever'), rust_unit('beam::plate')
         await _record(store, run(unit), run(other))
 
-        await store.evict_test_units([unit], reason=MISSED_INPUT)
+        await store.record_divergences([divergence(MISSED_INPUT, unit)])
 
         assert [recording.run.observations for recording in (await store.recordings([other]))[other]] == [OBSERVATIONS]
 
@@ -137,10 +138,9 @@ class TestRecordings:
         await _record(store, *(run(unit) for unit in many))
 
         found = await store.recordings(many)
-        evicted = await store.evict_test_units(many, reason=MISSED_INPUT)
+        await store.record_divergences(divergence(MISSED_INPUT, unit) for unit in many)
 
         assert list(found) == many
-        assert evicted == _PAST_ONE_QUERYS_NAMES
         assert await store.recordings(many) == {}
 
     @pytest.mark.asyncio
@@ -227,9 +227,8 @@ class TestBuilds:
             host='runner-1', evidence_event_id=9, run_id='r',
         )
 
-        evicted = await store.evict_programs([PROGRAM], reason=WRONG_BUILD)
+        await store.record_divergences([divergence(WRONG_BUILD, PROGRAM)])
 
-        assert evicted == 2
         assert list(await store.build_recordings([PROGRAM, OTHER_PROGRAM])) == [OTHER_PROGRAM]
 
     @pytest.mark.asyncio
@@ -245,16 +244,17 @@ class TestEviction:
         unit, other = rust_unit('beam::cantilever'), rust_unit('beam::plate')
         await _record(store, run(unit), run(unit, ran_at=NOW - timedelta(hours=1)), run(other))
 
-        evicted = await store.evict_test_units([unit], reason=MISSED_INPUT)
+        await store.record_divergences([divergence(MISSED_INPUT, unit)])
 
-        assert evicted == 2
         assert list(await store.recordings([unit, other])) == [other]
 
     @pytest.mark.asyncio
     async def test_evicting_an_unrecorded_unit_removes_nothing(self, store):
-        await _record(store, run())
+        [recorded] = await _record(store, run())
 
-        assert await store.evict_test_units(['scripts/never.sh'], reason=MISSED_INPUT) == 0
+        await store.record_divergences([divergence(MISSED_INPUT, 'scripts/never.sh', INFRA)])
+
+        assert await store.recordings([recorded.run.test_unit]) == {recorded.run.test_unit: (recorded,)}
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize('deletion', ['evict', 'prune'])
@@ -265,8 +265,9 @@ class TestEviction:
         assert _contents(db_path) > 0
 
         if deletion == 'evict':
-            await _store(db_path).evict_test_units(test_units, reason=MISSED_INPUT)
-            await _store(db_path).evict_programs([PROGRAM], reason=WRONG_BUILD)
+            await _store(db_path).record_divergences(
+                [*(divergence(MISSED_INPUT, unit) for unit in test_units), divergence(WRONG_BUILD, PROGRAM)],
+            )
         else:
             await _store(db_path, NOW + RECORDING_MAX_AGE + timedelta(days=1)).prune()
 
@@ -355,19 +356,19 @@ class TestPins:
     @pytest.mark.asyncio
     async def test_writing_a_pin_of_the_same_subject_replaces_it(self, store):
         await store.write_pin(_pin(task=None))
-        await store.write_pin(_pin(task=units.TaskRef('reify', 12999)))
+        await store.write_pin(_pin(task=pins.TaskRef('reify', 12999)))
 
-        assert await store.pins() == (_pin(task=units.TaskRef('reify', 12999)),)
+        assert await store.pins() == (_pin(task=pins.TaskRef('reify', 12999)),)
 
     @pytest.mark.asyncio
     async def test_a_removed_pin_is_gone_and_others_stay(self, store):
-        other = _pin(subject=OTHER_PROGRAM, subject_kind=units.PinSubject.PROGRAM,
+        other = _pin(subject=OTHER_PROGRAM, subject_kind=pins.PinSubject.PROGRAM,
                      divergence=docs.DivergenceKind.WRONG_BUILD)
         await store.write_pin(_pin())
         await store.write_pin(other)
 
-        assert await store.remove_pin(units.PinSubject.TEST_UNIT, rust_unit('beam::cantilever'))
-        assert not await store.remove_pin(units.PinSubject.TEST_UNIT, rust_unit('beam::cantilever'))
+        assert await store.remove_pin(pins.PinSubject.TEST_UNIT, rust_unit('beam::cantilever'))
+        assert not await store.remove_pin(pins.PinSubject.TEST_UNIT, rust_unit('beam::cantilever'))
         assert await store.pins() == (other,)
 
     def test_a_pin_knows_its_age(self):
@@ -375,7 +376,7 @@ class TestPins:
 
     @pytest.mark.parametrize(('changes', 'named'), [
         ({'divergence': docs.DivergenceKind.WRONG_BUILD}, 'wrong_build'),
-        ({'subject_kind': units.PinSubject.PROGRAM}, 'program'),
+        ({'subject_kind': pins.PinSubject.PROGRAM}, 'program'),
         ({'pinned_at': datetime(2026, 12, 25)}, 'pinned_at'),
     ])
     def test_a_pin_breaking_its_rules_is_refused(self, changes, named):
@@ -632,7 +633,7 @@ class TestOfNoUseToBegin:
         assert _marks(db_path) == 1
 
         if deletion == 'evict':
-            await _store(db_path).evict_test_units([unit], reason=MISSED_INPUT)
+            await _store(db_path).record_divergences([divergence(MISSED_INPUT, unit)])
         elif deletion == 'prune':
             await _store(db_path, NOW + RECORDING_MAX_AGE + timedelta(days=1)).prune()
         else:
@@ -654,9 +655,9 @@ class TestOfNoUseToBegin:
         elif write == 'record_a_build':
             await _record_build(_store(db_path), build())
         elif write == 'evict_another_unit':
-            await _store(db_path).evict_test_units([other], reason=MISSED_INPUT)
+            await _store(db_path).record_divergences([divergence(MISSED_INPUT, other)])
         elif write == 'evict_a_program':
-            await _store(db_path).evict_programs([PROGRAM], reason=WRONG_BUILD)
+            await _store(db_path).record_divergences([divergence(WRONG_BUILD, PROGRAM)])
         else:
             assert (await _store(db_path, NOW + timedelta(seconds=1)).prune()).recordings == 1
 
@@ -679,7 +680,7 @@ class TestBacked:
     @pytest.mark.asyncio
     async def test_an_evicted_recording_backs_nothing(self, store):
         [recorded] = await _record(store, run())
-        await store.evict_test_units([recorded.run.test_unit], reason=MISSED_INPUT)
+        await store.record_divergences([divergence(MISSED_INPUT, recorded.run.test_unit)])
 
         assert await store.backed([recorded.citation]) == frozenset()
 

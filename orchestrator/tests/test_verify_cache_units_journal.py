@@ -139,10 +139,11 @@ class TestNames:
         names = (
             journal.SESSION_FILE, journal.JOURNAL, journal.UNITS_DIR, journal.CLIENT_DIR, journal.COLLECTOR_LOCK,
             journal.COLLECTOR_STOP, journal.DRAIN_REQUEST, journal.DRAIN_DONE, journal.COLLECTOR_STATE,
+            journal.LATER_RUNS_LOCK,
         )
         unit_names = (
             journal.COMMAND, journal.TRACE, journal.TRACE_LOCK, journal.TRACER_CPU, journal.OUTPUTS_DIR,
-            journal.COLLECTED, journal.UNTRACED_MARK,
+            journal.COLLECTED, journal.UNTRACED_MARK, journal.LATER_LIMIT, journal.LATER_OUTPUT,
         )
 
         for group in (names, unit_names):
@@ -198,3 +199,56 @@ class TestOpenedAndReplayed:
 
     def test_a_replayed_unit_is_no_unit_without_an_end(self) -> None:
         assert journal.units_without_end((OPENED, REPLAYED, ENTERED, ENDED)) == ()
+
+
+GRANTED = journal.LaterRunGranted(unit_dir='u-AbC123', number=1, limit_seconds=12.5, unit_temp='/tmp/df-unit-later1')
+LATER_ENDED = journal.LaterRunEnded(unit_dir='u-AbC123', number=1, exit_code=7, signal=None, stopped=False, wall_seconds=2.5)
+
+
+class TestLaterRuns:
+    def test_the_two_records_come_back_as_appended(self, tmp_path: Path) -> None:
+        killed = replace(LATER_ENDED, number=2, exit_code=None, signal=9, stopped=True)
+        for record in (GRANTED, LATER_ENDED, killed):
+            journal.append(tmp_path, record)
+
+        assert journal.read_journal(tmp_path)[0] == (GRANTED, LATER_ENDED, killed)
+
+    @pytest.mark.parametrize(('record', 'changes', 'named'), [
+        (GRANTED, {'number': 0}, 'number'), (LATER_ENDED, {'number': 0}, 'number'),
+        (GRANTED, {'unit_dir': 'a/b'}, 'unit_dir'), (LATER_ENDED, {'unit_dir': '..'}, 'unit_dir'),
+        (LATER_ENDED, {'signal': 9}, 'exit_code'), (LATER_ENDED, {'exit_code': None}, 'exit_code'),
+    ])
+    def test_a_record_breaking_its_rules_is_refused(self, record: Any, changes: dict[str, Any], named: str) -> None:
+        with pytest.raises(ValueError, match=named):
+            replace(record, **changes)
+
+    def test_they_alone_are_read_from_a_journal_of_every_kind_past_a_damaged_line(self, tmp_path: Path) -> None:
+        for record in (FIRST_USE, ENTERED, ENDED, GRANTED, FAULT):
+            journal.append(tmp_path, record)
+        with open(tmp_path / journal.JOURNAL, 'a') as handle:
+            handle.write('{"record":"later_run_ended","unit_dir":\n{"record":"ent\n')
+        journal.append(tmp_path, LATER_ENDED)
+        with open(tmp_path / journal.JOURNAL, 'a') as handle:
+            handle.write('{"record":"later_run_ended","unit_dir":"u-AbC123","num')
+
+        assert journal.later_run_records(tmp_path) == (GRANTED, LATER_ENDED)
+
+    def test_a_session_with_no_journal_has_none(self, tmp_path: Path) -> None:
+        assert journal.later_run_records(tmp_path) == ()
+
+    def test_a_later_run_with_no_end_is_no_unit_without_an_end(self) -> None:
+        assert journal.units_without_end((ENTERED, ENDED, GRANTED)) == ()
+
+    def test_each_later_run_has_a_directory_of_its_own_in_its_units(self, tmp_path: Path) -> None:
+        directories = {journal.later_run_directory(tmp_path, 'u-AbC123', number) for number in (1, 2, 3)}
+
+        assert len(directories) == 3
+        assert {directory.parent for directory in directories} == {journal.unit_directory(tmp_path, 'u-AbC123')}
+
+    def test_an_ended_line_as_the_client_spells_it_reads_as_that_record(self, tmp_path: Path) -> None:
+        (tmp_path / journal.JOURNAL).write_text(
+            '{"record":"later_run_ended","unit_dir":"u-AbC123","number":1,"exit_code":7,"signal":null,'
+            '"stopped":false,"wall_seconds":2.500000}\n'
+        )
+
+        assert journal.later_run_records(tmp_path) == (LATER_ENDED,)

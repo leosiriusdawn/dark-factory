@@ -7,14 +7,22 @@ so no module or tree green follows (A8.8 row 30). Each verify is a new attempt o
 task workflow runs them, and gives its leg command fresh PYTEST_DEBUG_TEMPROOT,
 REIFY_VERIFY_EVENT_LOG and DF_VERIFY_TEST_COUNTS values, so these pass only while no unit's command
 or launch compares them.
+
+A test whose input the tracer cannot see is run again when it fails, called a missed input on the
+verify's row, evicted and pinned, and `verify-cache units status` shows the pin (A8 E1, the
+user-observable signal).
 """
 from __future__ import annotations
 
+import asyncio
 import shutil
 import subprocess
+from collections.abc import Mapping
 from pathlib import Path
+from types import MappingProxyType
 
 import pytest
+import yaml
 from _git_fixtures import RepoSeed, build_repo
 from _verify_cache_units_fixture_project import (
     BEGIN_ANSWERED,
@@ -23,7 +31,9 @@ from _verify_cache_units_fixture_project import (
     VERIFY_TIMEOUT_SECONDS,
 )
 from _verify_cache_units_sessions import DEPLOYED, class_record
+from click.testing import CliRunner
 
+from orchestrator.cli import main
 from orchestrator.config import OrchestratorConfig, VerifyCacheConfig
 from orchestrator.event_store import EventStore, EventType
 from orchestrator.verify import VerifyResult, run_scoped_verification
@@ -47,13 +57,15 @@ _RUST_AUTO = VerifyCacheConfig(task_mode=CacheMode.LOG, units_rust=TestUnitSwitc
 
 class _Dispatcher:
     """A dispatcher of its own under *base*, verifying a committed copy of the fixture project at
-    task role, as a task worktree is verified, and recording each verdict on a workflow_verify row."""
+    task role, as a task worktree is verified, and recording each verdict on a workflow_verify row.
+    *added* are files committed beside the fixture's own, by path."""
 
-    def __init__(self, base: Path) -> None:
+    def __init__(self, base: Path, added: Mapping[str, str] = MappingProxyType({})) -> None:
         self.checkout = base / 'fixture'
         shutil.copytree(FIXTURE, self.checkout, ignore=shutil.ignore_patterns('target'))
         ignored = (FIXTURE / '.gitignore').read_text() + '.task/\n'
-        build_repo(self.checkout, RepoSeed(files=(('.gitignore', ignored),), message='the test-unit cache fixture'))
+        build_repo(self.checkout, RepoSeed(
+            files=(('.gitignore', ignored), *added.items()), message='the test-unit cache fixture'))
         self.tip = subprocess.run(
             ['git', 'rev-parse', 'HEAD'], cwd=self.checkout, capture_output=True, text=True, check=True,
         ).stdout.strip()
@@ -62,9 +74,10 @@ class _Dispatcher:
         temp = base / 'tmp'
         temp.mkdir()
         self._verify_env = {'TMPDIR': str(temp), 'CARGO_TARGET_DIR': str(base / 'target')}
-        project_root = base / 'dispatcher'
-        project_root.mkdir()
-        self.access = CacheAccess.on_dispatcher(project_root, deployed=DEPLOYED, persistent_lane=lambda _worktree: False)
+        self.project_root = base / 'dispatcher'
+        self.project_root.mkdir()
+        self.access = CacheAccess.on_dispatcher(
+            self.project_root, deployed=DEPLOYED, persistent_lane=lambda _worktree: False)
         self.events = EventStore(base / 'runs.db', run_id=_RUN_ID)
 
     @property
@@ -169,3 +182,58 @@ async def test_a_policy_the_loader_refuses_is_named_on_the_event_of_a_verify_tha
     [tested] = [session for session in fields['sessions'] if session['leg'] == Leg.TEST.value]
     assert tested['ending'] == 'unused', fields
     assert any('is refused' in fault and 'nonsense' in fault for fault in tested['faults']), fields
+
+
+_SIZED_DATA = 'crates/core/data/sized.txt'
+_SIZED_UNIT = docs.rust_unit_id('fixture-core::sized@debug', 'has_five_bytes')
+#: A test that asks how long a tracked file is and never reads it: a recording keeps the type and mode
+#: of a path a test only asked about, not its length, so it still holds after an edit.
+_SIZED = MappingProxyType({
+    _SIZED_DATA: 'five\n',
+    'crates/core/tests/sized.rs': """#[test]
+fn has_five_bytes() {
+    assert_eq!(std::fs::metadata("data/sized.txt").unwrap().len(), 5);
+}
+""",
+})
+
+
+async def _units_status(dispatcher: _Dispatcher) -> list[str]:
+    """What `verify-cache units status` prints for the dispatcher's project. The runner puts back both
+    variables, the second of which loading a config sets: were either to stay, the units of the next
+    verify would start in another environment than their recordings."""
+    config = dispatcher.project_root / 'dark-factory-orchestrator.yaml'
+    config.write_text(yaml.dump({'project_root': str(dispatcher.project_root)}))
+    runner = CliRunner(env={'ORCH_PROJECT_ROOT': str(dispatcher.project_root), 'ORCH_CONFIG_PATH': None})
+    shown = await asyncio.to_thread(
+        runner.invoke, main, ['verify-cache', 'units', 'status', '--config', str(config)])
+    assert shown.exit_code == 0, shown.output
+    return [line.strip() for line in shown.output.splitlines()]
+
+
+@pytest.mark.host
+@pytest.mark.asyncio
+async def test_a_missed_input_is_counted_on_the_row_evicted_pinned_shown_and_run_from_then_on(
+    tmp_path: Path,
+) -> None:
+    dispatcher = _Dispatcher(tmp_path, _SIZED)
+    first = await dispatcher.verify()
+    assert first.passed, first.summary
+    _, fields = await dispatcher.recorded(first)
+    assert list(await dispatcher.units.store.recordings([_SIZED_UNIT])) == [_SIZED_UNIT], fields
+    (dispatcher.checkout / _SIZED_DATA).write_text('no longer five\n')
+
+    second = await dispatcher.verify()
+    assert not second.passed, second.summary
+    _, fields = await dispatcher.recorded(second)
+    assert fields['divergences'] == {docs.DivergenceKind.MISSED_INPUT.value: 1}, fields
+    assert fields['would_replay'] == len(_RUST_UNITS) + 1, fields
+    assert await dispatcher.units.store.recordings([_SIZED_UNIT]) == {}
+
+    shown = await _units_status(dispatcher)
+    assert any(line.startswith(f'pin test_unit {_SIZED_UNIT}: missed_input, not filed') for line in shown), shown
+
+    third = await dispatcher.verify()
+    _, fields = await dispatcher.recorded(third)
+    assert fields['ran_because'] == {docs.DecisionReason.PINNED.value: 1}, fields
+    assert fields['divergences'] == {}, fields

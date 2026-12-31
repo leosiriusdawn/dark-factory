@@ -244,6 +244,8 @@ class TestUnitsRecord:
             'programs_built': sum(len(report.built) for report in reports),
             'programs_left_out': sum(len(report.left_out) for report in reports),
             'checked': sum(report.checked for report in reports),
+            'divergences': dict(Counter(
+                divergence.kind.value for report in reports for divergence in report.divergences)),
             'saved_cpu_seconds': math.fsum(report.saved_cpu_seconds for report in reports),
             'tracer_cpu_seconds': math.fsum(report.tracer_cpu_seconds for report in reports),
             'no_verdict': None if self.no_verdict is None else self.no_verdict.value,

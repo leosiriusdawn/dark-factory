@@ -47,6 +47,7 @@ from orchestrator.verify_cache.units.documents import (
     Session,
     SessionRecordings,
     TestUnitClass,
+    TestUnitDecision,
     load_policy,
     load_programs,
     load_session,
@@ -302,7 +303,7 @@ def _units_verdict(
         test_unit = rust_unit_id(program, test)
         runs = recordings.runs_of(test_unit)
         decided = decide.decide(unit_class, test_unit, session, runs, lambda cited: _why_not_held(cited, identity, now))
-        if decided.held is None:
+        if decided.held is None or decided.decision is TestUnitDecision.RUN:
             differed = _differed(runs[0].run.launch, now.launch) if runs else ()
             return Built(program, BuildReason.UNIT_RUNS, test_unit, decided.reason, differed)
         if now.judged.reads_writable_content(decided.held.run.observations, identity):

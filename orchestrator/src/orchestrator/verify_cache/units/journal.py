@@ -4,10 +4,13 @@
 The journal is JSON lines, one record per line, its kind under the key ``record``. Every append is a
 single O_APPEND write of one whole line, so concurrent writers never interleave and a reader that
 meets a partial last line (a writer killed mid-write) stops before it. Python appends FirstUse
-records, an Opened record for each pass ``open`` decides, and Fault records for faults it meets
-itself; the C client df_verify_units_client.c writes Entered, Ended, Replayed and Fault records in
-this same format, with the same append discipline. The host
-tests in tests/scripts/test_df_verify_units_run.py pin that agreement. read_lines keeps a complete
+records, an Opened record for each pass ``open`` decides, a LaterRunGranted for each later run of a
+failed unit it grants, and Fault records for faults it meets
+itself; the C client df_verify_units_client.c writes Entered, Ended, Replayed, LaterRunEnded and Fault
+records in this same format, with the same append discipline. The host tests in
+tests/scripts/test_df_verify_units_run.py and test_df_verify_units_later_runs.py pin that agreement.
+Both writers put the record key first, by which later_run_records passes over a line of another kind
+without parsing it. read_lines keeps a complete
 line that is no record as its JournalError and reads on, so one damaged line costs only itself;
 read_journal raises it.
 
@@ -50,6 +53,8 @@ HELD_COMMAND: Final = 'command'
 REPORT: Final = 'report.json'
 #: What the collected units observed: one file per distinct set, named by its digest.
 OBSERVATION_SETS_DIR: Final = 'observations'
+#: What a grant of a later run holds while it reads what is left of the session's time and takes a share.
+LATER_RUNS_LOCK: Final = 'later-runs.lock'
 #: The mark new_session leaves in a session whose store is the caller's own.
 PRIVATE_STORE: Final = 'private-store'
 
@@ -61,6 +66,12 @@ TRACER_CPU: Final = 'tracer.cpu'
 OUTPUTS_DIR: Final = 'outputs'
 COLLECTED: Final = 'collected.json'
 UNTRACED_MARK: Final = 'untraced'
+#: What the name of a later run's own directory starts with, before its number (later_run_directory).
+#: It holds the run's trace, trace lock and tracer CPU line under a unit's names, and the two below:
+#: how long the run may take, in seconds as text, and what it printed.
+LATER_RUN_PREFIX: Final = 'later-'
+LATER_LIMIT: Final = 'limit'
+LATER_OUTPUT: Final = 'output'
 #: The name every unit's own temporary directory starts with, under the TMPDIR the client inherited.
 UNIT_TEMP_PREFIX: Final = 'df-unit-'
 
@@ -199,9 +210,7 @@ class Ended:
 
     def __post_init__(self) -> None:
         _require_unit_dir(self.unit_dir)
-        if (self.exit_code is None) == (self.signal is None):
-            raise ValueError(f'ended {self.unit_dir}: exactly one of exit_code and signal, got '
-                             f'{self.exit_code} and {self.signal}')
+        _require_one_ending(f'ended {self.unit_dir}', self.exit_code, self.signal)
 
     def to_wire(self) -> dict[str, Any]:
         return {_RECORD_KEY: self.kind, 'unit_dir': self.unit_dir, 'exit_code': self.exit_code, 'signal': self.signal,
@@ -305,9 +314,84 @@ class Replayed:
         )
 
 
-Record: TypeAlias = FirstUse | Entered | Ended | Fault | Opened | Replayed
+#: What the kinds of the two later-run records start with, and no other kind does.
+_LATER_RUN_KINDS: Final = 'later_run_'
+
+
+@dataclass(frozen=True)
+class LaterRunGranted:
+    """A later run of the unit in *unit_dir*, which failed although its recording held (A8.6 The later
+    runs), granted: its number from 1, how long it may take, and its own temporary directory. Its files
+    are in later_run_directory."""
+
+    kind: ClassVar[str] = f'{_LATER_RUN_KINDS}granted'
+    keys: ClassVar[frozenset[str]] = frozenset({'unit_dir', 'number', 'limit_seconds', 'unit_temp'})
+
+    unit_dir: str
+    number: int
+    limit_seconds: float
+    unit_temp: str
+
+    def __post_init__(self) -> None:
+        _require_unit_dir(self.unit_dir)
+        _require_later_run_number(self.kind, self.number)
+
+    def to_wire(self) -> dict[str, Any]:
+        return {_RECORD_KEY: self.kind, 'unit_dir': self.unit_dir, 'number': self.number,
+                'limit_seconds': self.limit_seconds, 'unit_temp': self.unit_temp}
+
+    @classmethod
+    def from_wire(cls, fields: Mapping[str, object]) -> LaterRunGranted:
+        where = cls.kind
+        return cls(_text(fields, 'unit_dir', where), _integer(fields, 'number', where),
+                   _seconds(fields, 'limit_seconds', where), _text(fields, 'unit_temp', where))
+
+
+@dataclass(frozen=True)
+class LaterRunEnded:
+    """How the later run *number* of the unit in *unit_dir* ended: as Ended says it, *stopped* being a stop
+    by the client, at the run's limit or for a signal the client was sent; and the wall time."""
+
+    kind: ClassVar[str] = f'{_LATER_RUN_KINDS}ended'
+    keys: ClassVar[frozenset[str]] = frozenset({
+        'unit_dir', 'number', 'exit_code', 'signal', 'stopped', 'wall_seconds',
+    })
+
+    unit_dir: str
+    number: int
+    exit_code: int | None
+    signal: int | None
+    stopped: bool
+    wall_seconds: float
+
+    def __post_init__(self) -> None:
+        _require_unit_dir(self.unit_dir)
+        _require_later_run_number(self.kind, self.number)
+        _require_one_ending(f'{self.kind} {self.unit_dir}', self.exit_code, self.signal)
+
+    def to_wire(self) -> dict[str, Any]:
+        return {_RECORD_KEY: self.kind, 'unit_dir': self.unit_dir, 'number': self.number,
+                'exit_code': self.exit_code, 'signal': self.signal, 'stopped': self.stopped,
+                'wall_seconds': self.wall_seconds}
+
+    @classmethod
+    def from_wire(cls, fields: Mapping[str, object]) -> LaterRunEnded:
+        where = cls.kind
+        return cls(
+            unit_dir=_text(fields, 'unit_dir', where),
+            number=_integer(fields, 'number', where),
+            exit_code=_optional_integer(fields, 'exit_code', where),
+            signal=_optional_integer(fields, 'signal', where),
+            stopped=typed_field(fields, 'stopped', bool, where),
+            wall_seconds=_seconds(fields, 'wall_seconds', where),
+        )
+
+
+LaterRun: TypeAlias = LaterRunGranted | LaterRunEnded
+Record: TypeAlias = FirstUse | Entered | Ended | Fault | Opened | Replayed | LaterRun
 _KINDS: Final[Mapping[str, type[Record]]] = {
-    record.kind: record for record in (FirstUse, Entered, Ended, Fault, Opened, Replayed)
+    record.kind: record
+    for record in (FirstUse, Entered, Ended, Fault, Opened, Replayed, LaterRunGranted, LaterRunEnded)
 }
 
 
@@ -315,6 +399,11 @@ def unit_directory(session_dir: Path, unit_dir: str) -> Path:
     """The directory of the unit journalled as *unit_dir*."""
     _require_unit_dir(unit_dir)
     return session_dir / UNITS_DIR / unit_dir
+
+
+def later_run_directory(session_dir: Path, unit_dir: str, number: int) -> Path:
+    """The directory of the later run *number* of the unit journalled as *unit_dir*, inside the unit's own."""
+    return unit_directory(session_dir, unit_dir) / f'{LATER_RUN_PREFIX}{number}'
 
 
 def collector_running(session_dir: Path) -> bool:
@@ -390,6 +479,21 @@ def read_journal(session_dir: Path, offset: int = 0) -> tuple[tuple[Record, ...]
     return tuple(records), after
 
 
+def later_run_records(session_dir: Path) -> tuple[LaterRun, ...]:
+    """The records of the session's later runs, in order; a line that is no record is passed over. Each
+    failed unit asks for its runs one call at a time, and the journal of one pass can hold tens of
+    thousands of units, so a line of another kind is never parsed."""
+    path = session_dir / JOURNAL
+    start = f'{{"{_RECORD_KEY}":"{_LATER_RUN_KINDS}'.encode()
+    try:
+        with open(path, 'rb') as handle:
+            lines = [line for line in handle if line.startswith(start) and line.endswith(_NEWLINE)]
+    except FileNotFoundError:
+        return ()
+    records = (_record(line, 0, path) for line in lines)
+    return tuple(record for record in records if isinstance(record, (LaterRunGranted, LaterRunEnded)))
+
+
 def units_without_end(records: Sequence[Record]) -> tuple[Entered, ...]:
     """Each unit entered and never ended: the mark a killed client leaves (R1)."""
     ended = {record.unit_dir for record in records if isinstance(record, Ended)}
@@ -411,6 +515,16 @@ def _record(line: bytes, offset: int, path: Path) -> Record | JournalError:
 
 def _require_unit_dir(unit_dir: str) -> None:
     _require_plain_name('unit_dir', unit_dir)
+
+
+def _require_later_run_number(what: str, number: int) -> None:
+    if number < 1:
+        raise ValueError(f'{what}.number must be >= 1, got {number}')
+
+
+def _require_one_ending(what: str, exit_code: int | None, signal: int | None) -> None:
+    if (exit_code is None) == (signal is None):
+        raise ValueError(f'{what}: exactly one of exit_code and signal, got {exit_code} and {signal}')
 
 
 def _require_plain_name(what: str, name: str) -> None:

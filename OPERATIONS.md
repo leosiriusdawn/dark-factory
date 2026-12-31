@@ -829,7 +829,11 @@ session names its `ending`, a `reason` when it is `off` or `unreported`, and in
 is one the cache failed for, such as by a policy file it refuses; one without
 is a project that never called the cache. A session is `superseded` when the
 verdict rests on another attempt of its leg, as after a timeout retry; a gap in
-such a session does not make a pass run again. The field is
+such a session does not make a pass run again. `divergences` counts, by kind
+(`verify_cache/units/documents.py::DivergenceKind`), how often what a recording
+said and what a run did came apart: each such unit, or for `wrong_build` the
+program, is evicted and pinned by the time the next verify starts, and
+`verify-cache units status` prints the pin. The field is
 null for a verdict with no session record, a remote one included, and absent
 from rows written before the field. The verdict's complete test-unit reports
 are admitted to the store citing this row, since an implement-phase red writes

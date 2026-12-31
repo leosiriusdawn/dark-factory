@@ -19,6 +19,7 @@ from orchestrator.cli import main
 from orchestrator.verify_cache import keys, registry
 from orchestrator.verify_cache.status import render_units_status, units_status_json
 from orchestrator.verify_cache.units import documents as docs
+from orchestrator.verify_cache.units import pins
 from orchestrator.verify_cache.units import store as units
 from orchestrator.verify_evidence import UnitTier
 
@@ -156,11 +157,11 @@ class TestVerifyCacheStatus:
 _PINNED, _UNFILED = rust_unit('beam::cantilever'), rust_unit('beam::plate')
 
 
-def _pins(now: datetime) -> tuple[units.Pin, units.Pin]:
+def _pins(now: datetime) -> tuple[pins.Pin, pins.Pin]:
     """A filed pin 2 days and a minute old at *now*, and an unfiled one 3 hours old."""
-    filed = units.Pin(
-        subject_kind=units.PinSubject.TEST_UNIT, subject=_PINNED, unit_class=docs.TestUnitClass.RUST,
-        divergence=docs.DivergenceKind.MISSED_INPUT, task=units.TaskRef('dark_factory', 15451),
+    filed = pins.Pin(
+        subject_kind=pins.PinSubject.TEST_UNIT, subject=_PINNED, unit_class=docs.TestUnitClass.RUST,
+        divergence=docs.DivergenceKind.MISSED_INPUT, task=pins.TaskRef('dark_factory', 15451),
         pinned_at=now - timedelta(days=2, minutes=1),
     )
     return filed, dataclasses.replace(filed, subject=_UNFILED, task=None, pinned_at=now - timedelta(hours=3))

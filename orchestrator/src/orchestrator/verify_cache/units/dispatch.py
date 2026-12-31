@@ -63,6 +63,7 @@ from orchestrator.verify_cache.units.documents import (
     CLIENT_VARIABLE,
     ON_VARIABLE,
     SESSION_VARIABLE,
+    STOP_MARGIN_SECONDS,
     ClassState,
     FlakeDebt,
     Session,
@@ -73,7 +74,8 @@ from orchestrator.verify_cache.units.documents import (
     load_report,
 )
 from orchestrator.verify_cache.units.flake_debt import units_in_debt
-from orchestrator.verify_cache.units.store import PinSubject, TestUnitStore
+from orchestrator.verify_cache.units.pins import PinSubject
+from orchestrator.verify_cache.units.store import TestUnitStore
 from orchestrator.verify_cache.units.verify_record import (
     LegSession,
     NoVerdict,
@@ -91,8 +93,6 @@ ENTRY_NAME: Final = 'df_verify_units.py'
 CLIENT_BUILD_TIMEOUT_SECS: Final = 300.0
 #: How long the dispatcher waits for a collector still running after its command to stop.
 COLLECTOR_STOP_SECONDS: Final = 60.0
-#: What stop_at allows past a command's own limit, for writing its session and for killing it.
-STOP_MARGIN_SECONDS: Final = 60.0
 #: The stop_at of a command nothing stops by a known time.
 _NEVER: Final = datetime.max.replace(tzinfo=UTC)
 #: What a verify event keeps of one session's faults, a row being no place for a journal.

@@ -61,6 +61,7 @@ class UnitSpec:
     cpu_seconds: float = 0.5
     wall_seconds: float = 1.25
     policy_key: str = '0123456789abcdef'
+    command_matched: bool | None = None
 
 
 def write_unit(
@@ -88,6 +89,7 @@ def write_unit(
         test_unit=spec.test_unit, unit_class=spec.unit_class, attempt=spec.attempt, limit_seconds=None,
         unit_dir=spec.unit_dir, policy_key=spec.policy_key, untraced_reason=spec.untraced_reason,
         started_ns=started_ns, pid=4200, cwd=str(cwd), unit_temp=str(unit_temp), outputs=tuple(spec.outputs),
+        command_matched=spec.command_matched,
     )
     journal.append(session_dir, entered)
     if not ended:
@@ -98,6 +100,30 @@ def write_unit(
     )
     journal.append(session_dir, end)
     return entered, end
+
+
+#: The first line of the trace of a program that started, and the trace of one strace could not start.
+STARTED_LINE = b'200 execve("/usr/bin/sh", ["sh", "-c", "exit 3"], 0x7ffd2427ab60 /* 100 vars */) = 0\n'
+NOT_STARTED_TRACE = (
+    b'200 execve("./bad", ["./bad"], 0x7ffc7bb76720 /* 100 vars */) = -1 ENOEXEC (Exec format error)\n'
+    b'200 +++ exited with 1 +++\n'
+)
+
+
+def write_later_run(
+    session_dir: Path, unit_dir: str, number: int, *, exit_code: int | None = 0, signal: int | None = None,
+    stopped: bool = False, started: bool = True, ended: bool = True, limit_seconds: float = 20.0,
+    wall_seconds: float = 2.0, unit_temp: str = '/nonexistent/df-unit-later',
+) -> None:
+    """One later run of the unit in *unit_dir* as its grant and the client leave it: its journal records
+    and its trace."""
+    journal.append(session_dir, journal.LaterRunGranted(unit_dir, number, limit_seconds, unit_temp))
+    directory = journal.later_run_directory(session_dir, unit_dir, number)
+    directory.mkdir(parents=True)
+    (directory / journal.TRACE).write_bytes(STARTED_LINE if started else NOT_STARTED_TRACE)
+    if ended:
+        journal.append(session_dir, journal.LaterRunEnded(
+            unit_dir, number, None if signal is not None else exit_code, signal, stopped, wall_seconds))
 
 
 @contextmanager

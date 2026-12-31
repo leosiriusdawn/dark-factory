@@ -4,18 +4,20 @@
 decide gives a unit its decision from the session and the unit's recordings: the most recent
 RECORDINGS_PER_UNIT are tried, and the first that holds is the one held. A recording holds when its
 code is the code now and every observation, asked again, answers as it did; when none holds, the
-decision names what first kept the most recent one from holding.
+decision names what first kept the most recent one from holding. A unit that runs for one of
+documents.RUN_AND_COMPARED holds its recording too, so its run is compared with it (A8.6).
 
 A unit's decision lives in <session>/decided/<decision_key(unit)>/, whose files are written in this
 order:
 
 - decision.json, the Decided, which read_decision reads; it cites the recording it holds, which the
-  session's recordings keep;
-- for a replay or a would-be replay, ``command``: collector.render_command of the held recording's
-  command, the bytes the client compares with the command it renders;
+  session's recordings keep, and says how long that recording's run took, which recorded_seconds
+  reads without them;
+- when it holds a recording, ``command``: collector.render_command of that recording's command, the
+  bytes the client compares with the command it renders;
 - for a replay, outputs/<n>: each recorded output's content;
-- for a replay or a would-be replay, ``held``: the descriptor in tagged_fields framing under
-  HELD_VERSION, naming the unit, the decision and the index of each recorded output.
+- when it holds a recording, ``held``: the descriptor in tagged_fields framing under HELD_VERSION,
+  naming the unit, the decision and the index of each recorded output.
 
 A pass has tens of thousands of these, so each file is created in place, with no staging directory
 and no rename. A write cut short is still safe for both that may read it. Nothing replays without
@@ -51,6 +53,7 @@ from orchestrator.verify_cache.units.collector import (
     render_command,
 )
 from orchestrator.verify_cache.units.documents import (
+    RUN_AND_COMPARED,
     Citation,
     CitedRun,
     ClassState,
@@ -69,6 +72,7 @@ from orchestrator.verify_cache.units.documents import (
     require_test_unit,
     rust_unit_program,
 )
+from orchestrator.verify_cache.units.fields import Fields
 from orchestrator.verify_cache.units.observations import (
     Ask,
     Asker,
@@ -85,7 +89,9 @@ HELD_VERSION: Final = b'df-verify-units-held/1\n'
 DECIDED_AT_OPEN: Final = TestUnitClass.RUST
 _UNIT, _DECISION, _OUTPUT = 'unit', 'decision', 'output'
 _HOLDING: Final = frozenset({TestUnitDecision.REPLAY, TestUnitDecision.WOULD_REPLAY})
-_DECIDED_KEYS: Final = frozenset({'test_unit', 'class', 'decision', 'reason', 'held', 'unheld'})
+_DECIDED_KEYS: Final = frozenset({
+    'test_unit', 'class', 'decision', 'reason', 'held', 'recorded_seconds', 'unheld',
+})
 #: Finds a run of the session's recordings by the id of its recording (SessionRecordings.cited_run).
 FindRun: TypeAlias = Callable[[int], CitedRun | None]
 #: Beside a recordings file, the directory of its slices, one per decision key.
@@ -101,8 +107,9 @@ class NotHeld:
 
 @dataclass(frozen=True)
 class Decided:
-    """What was decided for one unit and why, the recording held for a replay or would-be replay,
-    and, when none held, what first kept the most recent one from holding, as far as it shows."""
+    """What was decided for one unit and why, the recording held for a replay or would-be replay or
+    to compare a run with, and, when none held, what first kept the most recent one from holding, as
+    far as it shows."""
 
     test_unit: str
     unit_class: TestUnitClass
@@ -114,11 +121,14 @@ class Decided:
     def __post_init__(self) -> None:
         require_test_unit(self.unit_class, self.test_unit, 'decided.test_unit')
         holding = self.decision in _HOLDING
-        if holding != (self.reason is DecisionReason.HELD) or holding != (self.held is not None):
+        if holding != (self.reason is DecisionReason.HELD) or (holding and self.held is None):
             raise ValueError(
                 f'unit {self.test_unit!r}: decision {self.decision} with reason {self.reason}; a replay or '
                 'would-be replay alone is held, and holds a recording',
             )
+        if self.held is not None and not (holding or self.reason in RUN_AND_COMPARED):
+            raise ValueError(f'unit {self.test_unit!r}: reason {self.reason} holds a recording; a unit that runs '
+                             f'holds one to compare its run with only for {sorted(RUN_AND_COMPARED)}')
         if self.unheld is not None and self.reason is not DecisionReason.NOT_HELD:
             raise ValueError(f'unit {self.test_unit!r}: reason {self.reason} with {self.unheld}; only a unit none '
                              'of whose recordings held names what kept one from holding')
@@ -127,6 +137,7 @@ class Decided:
         return {
             'test_unit': self.test_unit, 'class': self.unit_class.value, 'decision': self.decision.value,
             'reason': self.reason.value, 'held': None if self.held is None else self.held.cites.to_wire(),
+            'recorded_seconds': None if self.held is None else self.held.run.wall_seconds,
             'unheld': None if self.unheld is None else self.unheld.to_wire(),
         }
 
@@ -158,24 +169,38 @@ def decide(
     """*test_unit*'s decision. It runs, in this order, when the session does not list its class, in a
     retry session, when it or its program
     is pinned, when the flake debt is unreadable, when it is in debt, with no recording, and when no
-    recording tried holds; otherwise it replays when its class is on, and would replay in log.
+    recording tried holds; otherwise it replays when its class is on, and would replay in log. One
+    that runs for a reason of RUN_AND_COMPARED holds the recording that would have been held.
     *why_not* says why a recording does not hold, None when it does."""
     reason = _ran_because(unit_class, test_unit, session)
-    if reason is None and not candidates:
-        reason = DecisionReason.NO_RECORDING
-    if reason is not None:
+    if reason is not None and reason not in RUN_AND_COMPARED:
         return Decided(test_unit, unit_class, TestUnitDecision.RUN, reason, None)
+    held, unheld = _first_that_holds(candidates, why_not)
+    if reason is not None:
+        return Decided(test_unit, unit_class, TestUnitDecision.RUN, reason, held)
+    if held is not None:
+        on = session.classes.get(unit_class) is ClassState.ON
+        decision = TestUnitDecision.REPLAY if on else TestUnitDecision.WOULD_REPLAY
+        return Decided(test_unit, unit_class, decision, DecisionReason.HELD, held)
+    if not candidates:
+        return Decided(test_unit, unit_class, TestUnitDecision.RUN, DecisionReason.NO_RECORDING, None)
+    return Decided(test_unit, unit_class, TestUnitDecision.RUN, DecisionReason.NOT_HELD, None, unheld)
+
+
+def _first_that_holds(
+    candidates: Sequence[CitedRun], why_not: Callable[[CitedRun], NotHeld | None],
+) -> tuple[CitedRun | None, Unheld | None]:
+    """The first of the RECORDINGS_PER_UNIT most recent of *candidates* that holds, and what first kept
+    the most recent of them from holding."""
     tried = sorted(candidates, key=lambda candidate: candidate.run.ran_at, reverse=True)[:RECORDINGS_PER_UNIT]
     unheld: Unheld | None = None
     for candidate in tried:
         kept_from_holding = why_not(candidate)
         if kept_from_holding is None:
-            on = session.classes.get(unit_class) is ClassState.ON
-            decision = TestUnitDecision.REPLAY if on else TestUnitDecision.WOULD_REPLAY
-            return Decided(test_unit, unit_class, decision, DecisionReason.HELD, candidate)
+            return candidate, None
         if candidate is tried[0]:
             unheld = kept_from_holding.first
-    return Decided(test_unit, unit_class, TestUnitDecision.RUN, DecisionReason.NOT_HELD, None, unheld)
+    return None, unheld
 
 
 def faulted(unit_class: TestUnitClass, test_unit: str, session: Session) -> Decided:
@@ -270,6 +295,16 @@ def read_decision(session_dir: Path, test_unit: str, cited_run: FindRun) -> Deci
     if decided.test_unit != test_unit:
         raise ValueError(f'the decision under the key of {test_unit!r} is that of {decided.test_unit!r}')
     return decided
+
+
+def recorded_seconds(session_dir: Path, test_unit: str) -> float | None:
+    """How long the run of the recording *test_unit*'s decision holds took, None when it holds none, from
+    the decision alone: the session's recordings are too large for a call made at each failure.
+    OSError or DocumentError for a decision that cannot be read."""
+    directory = session_dir / journal.DECIDED_DIR / decision_key(test_unit)
+    where = f'decision {directory}'
+    text = (directory / journal.DECISION).read_text()
+    return loaded(where, lambda: Fields(json.loads(text), where, _DECIDED_KEYS).optional_number('recorded_seconds'))
 
 
 def session_recordings(session: Session) -> SessionRecordings | None:

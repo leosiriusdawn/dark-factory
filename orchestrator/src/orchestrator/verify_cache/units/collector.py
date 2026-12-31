@@ -22,10 +22,15 @@ prints it. A serving collector ends by itself, recording SessionEnding.ABANDONED
 process carries the session id journalled at first use (asked every ALIVE_CHECK_SECONDS), the
 session's stop_at has passed, or its directory is gone.
 
+A collected unit's trace is deleted, except that of a unit that failed with the command of a
+recording it held: a divergence rests on it (A8.5), and it stays while the session directory does.
+
 A session's end, by stop, by a collector that ends by itself, or by delete_unit_temps when the
 collector was killed with the command, deletes the temporary directories of the units nobody
 collected, since nothing observes them and only the units ran in them. Their traces stay with the
-session directory, as evidence of why they were not read.
+session directory, as evidence of why they were not read. A later run of a failed unit
+(later_runs.py) is not collected; its temporary directory is deleted once it ended, and at the
+session's end when it never did.
 """
 from __future__ import annotations
 
@@ -598,6 +603,7 @@ class Collector:
         self._session = load_session((session_dir / journal.SESSION_FILE).read_bytes())
         self._offset = 0
         self._uncollected: dict[str, _Uncollected] = {}
+        self._later_runs: dict[tuple[str, int], journal.LaterRunGranted] = {}
         self._first_use: journal.FirstUse | None = None
         self._programs: frozenset[PurePosixPath] = frozenset()
         self._alive_asked_at: float | None = None
@@ -614,8 +620,8 @@ class Collector:
 
     def sweep(self, stopping: Callable[[], bool] = _never) -> Swept:
         """Collects every ended unit whose trace is final, or whose tracer kept its lock
-        FINAL_WAIT_SECONDS past the end while its trace names a process still running, then deletes
-        its trace and its temporary directory. A tracer with nothing left to trace is waited for
+        FINAL_WAIT_SECONDS past the end while its trace names a process still running, then clears
+        what it left (_clear). A tracer with nothing left to trace is waited for
         until it lets go. The units are chosen first and share one Moment per policy, so no answer
         is older than the unit it is used for; one that becomes final meanwhile is left to the next
         sweep. *stopping* is asked before each unit, and ends the sweep there."""
@@ -629,7 +635,7 @@ class Collector:
             if entered.policy_key not in moments:
                 moments[entered.policy_key] = self._moment(entered.policy_key)
             dump_collected(self._session_dir, self._collect(entered, ended, moments[entered.policy_key]))
-            _clear(journal.unit_directory(self._session_dir, entered.unit_dir), entered)
+            _clear(journal.unit_directory(self._session_dir, entered.unit_dir), entered, ended)
             self._forget(entered.unit_dir)
             collected += 1
         return Swept(collected, pending)
@@ -712,6 +718,12 @@ class Collector:
                 unit = self._uncollected.get(record.unit_dir)
                 if unit is not None:
                     self._uncollected[record.unit_dir] = replace(unit, end=_End(record, line.offset))
+            elif isinstance(record, journal.LaterRunGranted):
+                self._later_runs[record.unit_dir, record.number] = record
+            elif isinstance(record, journal.LaterRunEnded):
+                granted = self._later_runs.pop((record.unit_dir, record.number), None)
+                if granted is not None:
+                    _delete_unit_temp(granted.unit_temp)
             elif isinstance(record, journal.FirstUse) and self._first_use is None:
                 self._first_use = record
             elif isinstance(record, journal.Opened):
@@ -800,10 +812,10 @@ class Collector:
         return not self._session_dir.exists()
 
     def _end_abandoned(self) -> None:
-        """Deletes what the uncollected units left, by the entries kept here since the journal may be
-        gone, and records the ending where a session directory is left to hold it."""
-        for unit in self._uncollected.values():
-            _delete_unit_temp(unit.entered)
+        """Deletes what the uncollected units and the later runs with no end left, by the records kept here
+        since the journal may be gone, and records the ending where a session directory is left to hold it."""
+        for left in (*(unit.entered for unit in self._uncollected.values()), *self._later_runs.values()):
+            _delete_unit_temp(left.unit_temp)
         with suppress(FileNotFoundError):
             atomic_write_text(self._session_dir / journal.COLLECTOR_STATE,
                               json.dumps({_ENDING_KEY: SessionEnding.ABANDONED.value}))
@@ -843,18 +855,18 @@ def drain(session_dir: Path, deadline: float, seams: Seams = REAL_SEAMS) -> Drai
 def stop(session_dir: Path, deadline: float, seams: Seams = REAL_SEAMS) -> Drained | Late:
     """Ends the session: tells the serving collector to stop, waits for its lock, then sweeps
     in-process until every unit that ended before the call is collected. Whether or not that was in
-    time, it then deletes the temporary directory of every unit the session entered."""
+    time, it then deletes the temporary directory of every unit and later run of the session."""
     stopped = _stopped(session_dir, deadline, seams)
     delete_unit_temps(session_dir)
     return stopped
 
 
 def delete_unit_temps(session_dir: Path) -> None:
-    """Deletes the temporary directory of every unit the session entered, for a session no
-    collector reads any longer."""
+    """Deletes the temporary directory of every unit the session entered and of every later run it
+    granted, for a session no collector reads any longer."""
     for line in journal.read_lines(session_dir)[0]:
-        if isinstance(line.record, journal.Entered):
-            _delete_unit_temp(line.record)
+        if isinstance(line.record, (journal.Entered, journal.LaterRunGranted)):
+            _delete_unit_temp(line.record.unit_temp)
 
 
 def _stopped(session_dir: Path, deadline: float, seams: Seams) -> Drained | Late:
@@ -900,16 +912,17 @@ def _drained_to(session_dir: Path) -> int:
         return -1
 
 
-def _clear(directory: Path, entered: journal.Entered) -> None:
-    """Deletes a collected unit's trace and its own temporary directory; the collected document and
-    the output copies stay."""
-    (directory / journal.TRACE).unlink(missing_ok=True)
-    _delete_unit_temp(entered)
+def _clear(directory: Path, entered: journal.Entered, ended: journal.Ended) -> None:
+    """Deletes a collected unit's own temporary directory, and its trace unless a divergence needs it;
+    the collected document and the output copies stay."""
+    if not (entered.command_matched and _ending(ended) is TestUnitEnding.FAILED):
+        (directory / journal.TRACE).unlink(missing_ok=True)
+    _delete_unit_temp(entered.unit_temp)
 
 
-def _delete_unit_temp(entered: journal.Entered) -> None:
-    """Deletes a unit's own temporary directory, when the journalled path is one the client makes:
-    absolute, and named with UNIT_TEMP_PREFIX."""
-    temporary = Path(entered.unit_temp)
+def _delete_unit_temp(unit_temp: str) -> None:
+    """Deletes the temporary directory of a unit or of a later run, when the journalled path is one the
+    client makes: absolute, and named with UNIT_TEMP_PREFIX."""
+    temporary = Path(unit_temp)
     if temporary.is_absolute() and temporary.name.startswith(journal.UNIT_TEMP_PREFIX):
         shutil.rmtree(temporary, ignore_errors=True)

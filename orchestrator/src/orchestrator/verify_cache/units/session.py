@@ -9,10 +9,15 @@ attempt fixes its decision and ending; a later attempt changes neither (R10).
 A unit that ran is recorded when the collector found no reason against it and every shared
 observation it made still holds (shared_paths.recheck); one that does not is counted under
 SHARED_PATH. A replayed unit whose recording's shared observation no longer answers as stored is a
-SHARED_PATH divergence, which voids the session (R1). A Rust unit's recording carries its program's
+SHARED_PATH divergence, which voids the session (R1). A unit whose first attempt ran with the command
+of a recording it held is compared with that recording, whatever reason it is reported to have run
+for, and divergence.py says what the two, and the later runs of one that failed, show (A8.6). A later
+run is no attempt: it adds no unit, no recording and no count. A Rust unit's recording carries its program's
 identity and launch from the pass; a unit of a class decided at run carries no code and a launch of
 its own start. A held unit whose command differed under its recording's launch marks that recording
-as of no use to begin (A8.4 Which process does this).
+as of no use to begin (A8.4 Which process does this). A unit that runs for one of
+documents.RUN_AND_COMPARED is reported so whatever its recording, which it cites only when the
+command matched: what cites a recording and ran was compared with it.
 
 An entered unit with no collected document is reported unended; when the journal says it did end,
 the collector was late, and the report is not complete.
@@ -30,16 +35,24 @@ from typing import Final, NamedTuple
 
 from shared.safe_io import atomic_write_text
 
-from orchestrator.verify_cache.units import collector, decide, journal, shared_paths
+from orchestrator.verify_cache.units import (
+    collector,
+    decide,
+    divergence,
+    journal,
+    later_runs,
+    shared_paths,
+)
 from orchestrator.verify_cache.units.collector import CollectedUnit
 from orchestrator.verify_cache.units.decide import Decided
 from orchestrator.verify_cache.units.documents import (
+    RUN_AND_COMPARED,
     CanaryResult,
     CitedRun,
     CommandPart,
     DecisionReason,
     Divergence,
-    DivergenceKind,
+    LaterRunOutcome,
     NotRecordedReason,
     ProgramTests,
     RecordedBuild,
@@ -131,6 +144,7 @@ def build_report(session_dir: Path, seams: Seams = REAL_SEAMS) -> SessionReport:
     tally = _Tally([], Counter(reason for unit in collected.values() for reason in unit.reasons), [])
     units: list[TestUnitReport] = []
     held_runs = _HeldRuns(session)
+    later = tuple(record for record in records if isinstance(record, journal.LaterRunEnded))
     for first in _first_attempts(records):
         decided = _decision(session_dir, first.test_unit, held_runs)
         if isinstance(first, journal.Replayed):
@@ -142,6 +156,8 @@ def build_report(session_dir: Path, seams: Seams = REAL_SEAMS) -> SessionReport:
             tally.complete = False
         ran_as = decided or decide.undecided(first.unit_class, first.test_unit, session)
         units.append(_ran_unit(first, ran_as, unit, passes.launch_of(first.unit_class, first.test_unit)))
+        if unit is not None and decided is not None and decided.held is not None and first.command_matched:
+            _compare(unit, decided.held.run, later_runs.outcomes(session_dir, first.unit_dir, later), tally)
         if unit is not None and unit.recorded:
             _record(first, unit, passes, asks.of(first.policy_key), thresholds[first.unit_dir], tally)
     return SessionReport(
@@ -237,7 +253,7 @@ def _ran_unit(
     cpu = None if unit is None else unit.cpu_seconds
     tracer = None if unit is None else unit.tracer_cpu_seconds
     reported = _ran_decision(entered, decided, unit, launch)
-    held = decided.held
+    held = decided.held if entered.command_matched or decided.reason not in RUN_AND_COMPARED else None
     return TestUnitReport(
         entered.test_unit, entered.unit_class, reported.decision, reported.reason, ending, cpu, tracer,
         None if held is None else held.cites, None if held is None else held.run.cpu_seconds, reported.differing,
@@ -259,11 +275,11 @@ def _ran_decision(
     entered: journal.Entered, decided: Decided, unit: CollectedUnit | None, launch: RecordedLaunch | None,
 ) -> _RanDecision:
     """What a unit that was started, under *launch* when it came from a pass, reports as decided: a
-    held recording it did not replay ran it as a would-be replay when the command matched, for a
-    differing command when it did not, and as a fault when the client could not compare or could
-    not replay. A differing command under the held recording's own launch makes that recording of no
+    reason of RUN_AND_COMPARED as it is; for any other a held recording it did not replay ran it as a
+    would-be replay when the command matched, for a differing command when it did not, and as a fault
+    when the client could not compare or could not replay. A differing command under the held recording's own launch makes that recording of no
     use to begin."""
-    if decided.held is None:
+    if decided.held is None or decided.reason in RUN_AND_COMPARED:
         return _RanDecision(TestUnitDecision.RUN, decided.reason)
     if entered.command_matched and decided.decision is TestUnitDecision.WOULD_REPLAY:
         return _RanDecision(TestUnitDecision.WOULD_REPLAY, DecisionReason.HELD)
@@ -273,6 +289,14 @@ def _ran_decision(
             under_its_launch = launch is not None and launch == decided.held.run.launch
             return _RanDecision(TestUnitDecision.RUN, DecisionReason.COMMAND_DIFFERS, differing, differed, under_its_launch)
     return _RanDecision(TestUnitDecision.RUN, DecisionReason.FAULT)
+
+
+def _compare(
+    unit: CollectedUnit, held: RecordedRun, later: tuple[LaterRunOutcome, ...], tally: _Tally,
+) -> None:
+    found = divergence.after_first_attempt(unit, held, later)
+    if found is not None:
+        tally.divergences.append(found)
 
 
 def differing_parts(held: TestUnitCommand, now: TestUnitCommand) -> tuple[tuple[CommandPart, ...], tuple[str, ...]]:
@@ -332,8 +356,7 @@ def _recheck_replayed(
     shared = [observation for observation in decided.held.run.observations
               if shared_paths.is_shared(observation, places)]
     if shared_paths.recheck_replayed(shared, ask):
-        tally.divergences.append(Divergence(DivergenceKind.SHARED_PATH, replayed.test_unit, replayed.unit_class,
-                                            None, None))
+        tally.divergences.append(divergence.of_replay(decided.held.run))
 
 
 def _host(records: Sequence[journal.Record], seams: Seams) -> str:

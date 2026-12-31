@@ -100,7 +100,8 @@ before they take effect, and how each unit that ran ended, a stop by the runner 
 
 The *report* (`df.verify-report/1`) holds the host, how the session ended, the programs built and left out with
 their tests, and per unit what was decided, the reason, how it ended, its CPU and the tracer's; the new
-recordings; the divergences with their traces; the draw; and the canary's result. For a unit whose recording did
+recordings; the divergences, each with what its recording observed, what the failing or diverging run observed,
+and how each later run ended (A8.6); the draw; and the canary's result. For a unit whose recording did
 not hold it also names the first observation of the most recent one that no longer answered. The report, the
 recordings and what `open` keeps of a pass write each observation, observation set, launch and variable once and
 name it by number, because the units of a session repeat most of them. The report is complete when its last field
@@ -391,26 +392,35 @@ refiled by the agent that finds out.
 **The later runs** are up to three, and stop when two agree. `run` does them itself, at once, before it returns
 the failure: a unit whose recording held has failed at its first attempt, and its command, environment and files
 are all still there, on a remote host as on a local one. They run observed, and are neither recorded nor counted
-as attempts. The first attempt's outputs are set aside before them and put back after them, so the caller finds
-what the failure left. A run that could not start the test counts for neither side. `run` begins them only if
-three runs as long as the longer of the first attempt and the recorded run fit into what is left of ten minutes
-for the session, of the command's own limit, and of `--limit`, the time the project's runner gives this unit; so
-no lane budget changes (INV-16), and a failure does not become a timeout. It stops one that takes longer than
-that. The first attempt's end is in the journal before they begin. Without enough time the divergence is
-unclassified. They never change a verdict: `run` returns the first failure, and the project's own rules, its
-retries included, decide from there.
+as attempts. The first attempt's outputs are kept in the session, where no later run finds them, and put back after
+them, so the caller finds what the failure left. A run that could not start the test counts for neither side. `run`
+begins them only if three runs as long as the longer of the first attempt and the recorded run fit into what is left
+of ten minutes for the session, of the command's own limit, and of `--limit`, the time the project's runner gives this
+unit; so no lane budget changes (INV-16), and a failure does not become a timeout. Each may take its share: at least
+as long as the longer of the first attempt and the recorded run, at most its part of what is left. `run` stops one
+that outlives its share, and it counts for neither side. However a later run ended, every process it started has
+ended before the next one begins and before the outputs are put back. The first attempt's end is in the journal
+before they begin. Without enough time the divergence is unclassified. They never change a verdict: `run`
+returns the first failure, and the project's own rules, its retries included, decide from there.
 
 **On every divergence, with no human involved:**
 1. Every recording of the unit is evicted at once, in `log` and in `on`; for a wrong build, every build recording
    of the program. A verify in flight that cites one gets no verdict (R2).
 2. The unit is pinned; for a wrong build, the program. What is pinned always builds and runs, and is recorded and
    compared as in log mode, but never replays. A pin stores its task's id and its date, never the task's status.
+   A second divergence of the same kind keeps both; one of another kind replaces the pin. Either way the pin's
+   days of holding, and its week without a recording, start again. While its task is open, a second divergence of
+   the same kind belongs to that task. One later than the task's closing needs a new filing, because the fix did
+   not hold. The pin alone cannot tell the two apart: leaf E2 does, by comparing the pin's last divergence with
+   the closing time it reads.
 3. A task is filed for an agent to debug and fix at the root, carrying the kind, the recording's trace and the
    failing run's, or which of them does not exist. One open task per kind and program or script.
 
 A pin lifts when its task is closed, done or cancelled, and since then either its subject's recordings have held
 for a day without a divergence, or a week has passed in which the subject had no recording at all: the test was
-removed or renamed, or it can no longer be recorded. A unit's pin looks at unit recordings, a program's at build
+removed or renamed, or it can no longer be recorded. The day is counted by checks, so silence is not taken for
+holding: a run finds that the recording held at least a day after the closing, and at least a day after the
+first that did since the last divergence. A unit's pin looks at unit recordings, a program's at build
 recordings. If filing fails, the pin stays and filing is tried again with the next report. `units status` prints
 each pin's age.
 

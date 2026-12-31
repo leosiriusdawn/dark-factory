@@ -27,10 +27,11 @@ from orchestrator.artifacts import ReviewAggregation
 from orchestrator.config import OrchestratorConfig, VerifyCacheConfig
 from orchestrator.event_store import EventStore, EventType
 from orchestrator.verify import VerifyResult
-from orchestrator.verify_cache.modes import CacheMode
+from orchestrator.verify_cache.modes import CacheMode, TestUnitSwitch
 from orchestrator.verify_cache.recorder import CacheRecord
 from orchestrator.verify_cache.replay import CacheAccess
 from orchestrator.verify_cache.units import documents as docs
+from orchestrator.verify_cache.units import journal
 from orchestrator.verify_cache.units import store as units
 from orchestrator.verify_cache.units.dispatch import TestUnitsAccess
 from orchestrator.verify_cache.units.verify_record import (
@@ -197,13 +198,16 @@ class TestAdmissionAfterTheMergeVerifyRow:
         assert await access.store.recordings([_UNIT]) == {}
 
     @pytest.mark.asyncio
-    async def test_a_void_reports_shared_path_unit_is_evicted(self, tmp_path, store, access):
+    async def test_a_void_reports_shared_path_unit_is_evicted_pinned_and_runs_in_the_next_verify(
+        self, tmp_path, store, access,
+    ):
         await access.store.record_runs([run(_SHARED)], host='ws-1', evidence_event_id=7, run_id='earlier')
         voided = _record(_session(SessionUse.VOID, report(divergences=(shared_path(_SHARED),))))
 
         await _dispatched(tmp_path, store, access, verify_result(test_units=voided))
 
         assert _SHARED not in await access.store.recordings([_SHARED])
+        await _pinned_as_a_shared_path(access)
 
     @pytest.mark.asyncio
     async def test_an_admission_that_raises_leaves_the_verdict_and_the_row_and_is_logged(
@@ -226,6 +230,22 @@ class TestAdmissionAfterTheMergeVerifyRow:
 
         assert row['data']['test_unit'] is None
         assert await access.store.recordings([_UNIT]) == {}
+
+
+async def _pinned_as_a_shared_path(access: TestUnitsAccess) -> None:
+    """Asserts that _SHARED is pinned for its shared path, and that a session the next verify is handed
+    names it, so it runs there and cannot void that verify too."""
+    [pin] = await access.store.pins()
+    assert (pin.subject, pin.divergence) == (_SHARED, docs.DivergenceKind.SHARED_PATH)
+    config = VerifyCacheConfig(units_rust=TestUnitSwitch.AUTO)
+    prepared = access.prepare_verify(
+        config, role='task', worktree=Path('/work/tree'), dispatch_reason=None, retry=False, environ={},
+    )
+    async with prepared as sessions, sessions.session(
+        'alpha', Leg.TEST, leg_env={}, first_of_leg=True, timeout=None,
+    ) as handed:
+        session = docs.load_session((Path(handed.exports[docs.SESSION_VARIABLE]) / journal.SESSION_FILE).read_bytes())
+    assert session.pinned_units == {_SHARED}
 
 
 class TestAdmissionAfterTheWorkflowVerifyRow:
@@ -285,13 +305,14 @@ class TestAdmissionAfterTheTaskVerifyRedRow:
         assert (recording.evidence_event_id, recording.run_id) == (row.id, row.run_id)
 
     @pytest.mark.asyncio
-    async def test_a_void_verify_whose_second_run_is_red_evicts_its_shared_path_unit(self, tmp_path, access):
+    async def test_a_void_verify_whose_second_run_is_red_evicts_and_pins_its_shared_path_unit(self, tmp_path, access):
         await access.store.record_runs([run(_SHARED)], host='ws-1', evidence_event_id=7, run_id='earlier')
         voided = _record(_session(SessionUse.VOID, report(divergences=(shared_path(_SHARED),))))
 
         scene = await self._red_then_fixed(tmp_path, access, voided.settled(NoVerdict.VOID).second_ran())
 
         assert _SHARED not in await access.store.recordings([_SHARED])
+        await _pinned_as_a_shared_path(access)
         [row] = scene.reds()
         assert (row.data['test_unit']['no_verdict'], row.data['test_unit']['second_run']) == ('void', True)
 
