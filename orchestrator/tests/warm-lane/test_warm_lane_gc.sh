@@ -21,7 +21,9 @@
 #       missing sibling scripts/lib_warm_lane_worktrees.sh (A13, a port of reify
 #       task 8635's A11, renamed because test_warm_lane_gc_native.sh owns
 #       A10-A12; task 14277); --help renders the retired worktrees env names
-#       from the lib's WARM_LANE_WORKTREES_RETIRED array (A14, task 14277)
+#       from the lib's WARM_LANE_WORKTREES_RETIRED array (A14, task 14277); a
+#       missing sibling scripts/lib_lane_lock.sh is the same wiring error (A9b,
+#       a port of reify task 8624)
 #   B — reset a divergent FREE lane (seed-script invoked with resolved gen path)
 #   C — remove an orphaned-landed clean worktree
 #   D — always-reclaim (task 5326): a DIRTY POOL LANE is now RECLAIMED (reset),
@@ -33,7 +35,9 @@
 #       gates, holding even for a lane that is ALSO dirty+ahead (5326). It was
 #       the SOLE gate when 5326 collapsed the Tier-3 machinery; 5572 added the
 #       /proc live-reference gate and 3075 the durable-record gate (Block S,
-#       in test_warm_lane_gc_native.sh)
+#       in test_warm_lane_gc_native.sh). F-lockdir (a port of reify task 8624):
+#       a lock that cannot be OPENED preserves that entry, in both passes, and
+#       never aborts the sweep
 #   G — combined PRD δ signal: pool lanes (clean + dirty) reset, orphan removed,
 #       ahead orphan + live-consumer lane + protect-glob preserved + summary line
 #   H — --mount derivation (the DF consumer contract), plus the worktrees-dir
@@ -104,7 +108,19 @@
 #       only a re-check once locked notices (barrier: _wait_until_waiter_queued
 #       on /proc/locks); T3 is a dangling base — bounded give-up, no seed, no
 #       lock-file litter, lane left cold; T4 is a gen whose lock cannot be
-#       opened, with an inherited FD 9 that must not stand in for it
+#       opened, with an inherited FD 9 that must not stand in for it; T5 (a
+#       port of reify task 9183) is a gen with NO reader lock, which gc must
+#       not pin and must not create a lock for
+#   U — the protect and lane globs are matched as patterns, never expanded
+#       against the caller's CWD (a port of reify task 9661): from a CWD holding
+#       matching names, the default protect list still protects and a pool lane
+#       is still reset, not removed
+#   W — every per-entry outcome in one pool, by the exact summary line (a port of
+#       reify task 8668's W1-W3): normal mode (W1), --disk-pressure (W2), and a
+#       dirty orphan that is also live, which must be preserved as dirty without
+#       paying the /proc walk (W3). The record gate's outcomes are
+#       test_warm_lane_gc_native.sh's Block W. reify's W4 counts increment sites
+#       in the script's source and is not ported (README.md "Delta 13")
 #
 # The former Tier-3 blocks I/J/L (terminal-task reclaim + Pass-2 boundary,
 # task 5167) were deleted when task 5326 collapsed the Pass-1 gate to the
@@ -313,6 +329,7 @@ echo "${lane##*/} $gen $state" >> "$SEED_LOG"
 rm -rf "$lane/target/DIVERGENT_MARKER" 2>/dev/null || true
 if [ -n "${ROTATE_AFTER_LANE:-}" ] && [ "${lane##*/}" = "$ROTATE_AFTER_LANE" ]; then
     mkdir "$ROTATE_BASE/target.gen.2"
+    touch "$ROTATE_BASE/target.gen.2.lock"
     ln -sfn "$ROTATE_BASE/target.gen.2" "$ROTATE_BASE/target"
     rm -rf "$ROTATE_BASE/target.gen.1"
     rm -f "$ROTATE_BASE/target.gen.1.lock"
@@ -457,6 +474,25 @@ assert "A9: missing sibling lib_live_refs.sh exits 2 (wiring error, not runtime 
 assert "A9: stderr names the missing library (fail LOUD, not silent)" \
     bash -c 'printf "%s\n" "$1" | grep -qF "lib_live_refs.sh not found"' _ "$A9_ERR"
 
+# A9b (reify task 8624): gc takes the lane lock through scripts/lib_lane_lock.sh,
+# and a copy without it is the same wiring error. Its guard sits after the four
+# older ones, so this copy stages all four: otherwise an earlier guard's exit 2
+# would pass this case for the wrong reason.
+A9B_DIR="$(mktemp -d /tmp/test-gc-a9b-XXXXXX)"
+_TMPDIRS+=("$A9B_DIR")
+cp "$SCRIPT" "$A9B_DIR/warm-lane-gc.sh"
+cp "$WARM_LANE_SCRIPTS_DIR/lib_live_refs.sh" "$WARM_LANE_SCRIPTS_DIR/lib_lane_state.sh" \
+    "$WARM_LANE_SCRIPTS_DIR/lib_lane_seed.sh" "$WARM_LANE_SCRIPTS_DIR/lib_warm_lane_worktrees.sh" \
+    "$A9B_DIR/"
+assert "A9b: fixture — the copy has the four older sibling libs but no lib_lane_lock.sh" \
+    bash -c '[ -f "$1/lib_live_refs.sh" ] && [ -f "$1/lib_lane_state.sh" ] && [ -f "$1/lib_lane_seed.sh" ] && [ -f "$1/lib_warm_lane_worktrees.sh" ] && [ ! -e "$1/lib_lane_lock.sh" ]' _ "$A9B_DIR"
+A9B_RC=0
+A9B_ERR="$(bash "$A9B_DIR/warm-lane-gc.sh" --help 2>&1 >/dev/null)" || A9B_RC=$?
+assert "A9b: missing sibling lib_lane_lock.sh exits 2 (wiring error, even for --help)" \
+    test "$A9B_RC" -eq 2
+assert "A9b: stderr names the missing lane-lock library" \
+    bash -c 'printf "%s\n" "$1" | grep -qF "lib_lane_lock.sh not found"' _ "$A9B_ERR"
+
 # A13 (task 8635; reify's A11, renamed because test_warm_lane_gc_native.sh owns
 # A10-A12): gc reads its worktrees-dir input contract through
 # scripts/lib_warm_lane_worktrees.sh, and a copy carrying the three OTHER
@@ -480,15 +516,12 @@ assert "A13: stderr names the missing worktrees-contract library" \
 # A14 (task 14277 review, dark-factory-native): --help's exit-2 entry renders
 # the retired worktrees env names from WARM_LANE_WORKTREES_RETIRED in
 # scripts/lib_warm_lane_worktrees.sh, the list's one home, rather than typing
-# them out again. The copy stages all four libs and appends a made-up fifth name
+# them out again. The copy stages every sibling lib and appends a made-up fifth name
 # to the copied lib's array: --help must name it, so retiring a name is a
 # one-place edit that --help cannot under-report.
 A14_DIR="$(mktemp -d /tmp/test-gc-a14-XXXXXX)"
 _TMPDIRS+=("$A14_DIR")
-cp "$SCRIPT" "$A14_DIR/warm-lane-gc.sh"
-cp "$WARM_LANE_SCRIPTS_DIR/lib_live_refs.sh" "$WARM_LANE_SCRIPTS_DIR/lib_lane_state.sh" \
-    "$WARM_LANE_SCRIPTS_DIR/lib_lane_seed.sh" "$WARM_LANE_SCRIPTS_DIR/lib_warm_lane_worktrees.sh" \
-    "$A14_DIR/"
+cp "$SCRIPT" "$WARM_LANE_SCRIPTS_DIR"/lib_*.sh "$A14_DIR/"
 printf '%s\n' 'WARM_LANE_WORKTREES_RETIRED+=(DF_TEST_A14_RETIRED_PROBE)' \
     >> "$A14_DIR/lib_warm_lane_worktrees.sh"
 A14_RC=0
@@ -864,6 +897,57 @@ assert "F6: dirty+ahead live-consumer lane _lane-5 divergent marker intact" \
 # Release the locks
 kill "$F4_LOCK_PID" "$F5_LOCK_PID" 2>/dev/null || true
 _BGPIDS=()  # clear so cleanup doesn't double-kill
+
+# ── F-lockdir: a lane lock that cannot be OPENED preserves only its own entry ──
+# A port of reify task 8624. A lock that cannot be opened for writing (here
+# <lane>.lock is a DIRECTORY, so the open fails with EISDIR) proves nothing about
+# the entry's consumer, so gc keeps its hands off that entry and still sweeps the
+# rest. Before the lib, a bare `exec 8>` on it aborted the WHOLE pass under
+# set -e. _lane-1 has such a lock; _lane-2 is an ordinary divergent FREE lane;
+# task-9998 is a clean landed orphan Pass 2 would remove, but for its lock.
+FL_ROOT="$F_ROOT/lockdir"
+make_gc_fixture "$FL_ROOT"
+FL_REPO="$FL_ROOT/repo"
+FL_WORKTREES="$FL_ROOT/worktrees"
+FL_BASE="$FL_ROOT/base"
+
+git -C "$FL_REPO" worktree add -q "$FL_WORKTREES/_lane-1"
+mkdir -p "$FL_WORKTREES/_lane-1/target"
+touch "$FL_WORKTREES/_lane-1/target/DIVERGENT_MARKER"
+mkdir "$FL_WORKTREES/_lane-1.lock"
+
+git -C "$FL_REPO" worktree add -q "$FL_WORKTREES/_lane-2"
+mkdir -p "$FL_WORKTREES/_lane-2/target"
+touch "$FL_WORKTREES/_lane-2/target/DIVERGENT_MARKER"
+
+git -C "$FL_REPO" worktree add -q "$FL_WORKTREES/task-9998"
+mkdir "$FL_WORKTREES/task-9998.lock"
+
+FL_SEED_LOG="$FL_ROOT/seed_calls.log"
+FL_SEED_STUB="$FL_ROOT/seed_stub.sh"
+_seed_stub_body > "$FL_SEED_STUB"
+chmod +x "$FL_SEED_STUB"
+export SEED_LOG="$FL_SEED_LOG"
+
+run_helper reclaim \
+    --worktrees-dir "$FL_WORKTREES" \
+    --base-target "$FL_BASE/target" \
+    --seed-script "$FL_SEED_STUB"
+
+assert "F7: an unopenable lane lock does not abort the sweep (exit 0)" \
+    test "$RC" -eq 0
+assert "F8: summary counts _lane-1 and the orphan preserved, _lane-2 reset (reset=1 removed=0 preserved=2)" \
+    bash -c 'printf "%s\n" "$1" | grep -qE "reset=1 removed=0 preserved=2 "' _ "$OUT"
+assert "F9: _lane-2 (ordinary lock) was still reset — its seed stub ran" \
+    bash -c 'test -f "$1" && grep -q "_lane-2" "$1"' _ "$FL_SEED_LOG"
+assert "F10: _lane-1 (lock unopenable) was NOT reset — no seed call, divergent marker intact" \
+    bash -c '{ [ ! -f "$1" ] || ! grep -q "_lane-1" "$1"; } && [ -f "$2" ]' \
+    _ "$FL_SEED_LOG" "$FL_WORKTREES/_lane-1/target/DIVERGENT_MARKER"
+assert "F11: stderr names _lane-1 with a lock-unavailable preserve warn" \
+    bash -c 'printf "%s\n" "$1" | grep -qF "preserving _lane-1: lane lock unavailable"' _ "$ERR_OUT"
+assert "F12: Pass 2 — the orphan task-9998 with an unopenable lock is PRESERVED, not removed" \
+    bash -c '[ -d "$1" ] && printf "%s\n" "$2" | grep -qF "preserving task-9998: lane lock unavailable"' \
+    _ "$FL_WORKTREES/task-9998" "$ERR_OUT"
 
 # ──────────────────────────────────────────────────────────────────────────────
 # Block G — combined PRD δ signal under always-reclaim (task 5326)
@@ -2606,7 +2690,7 @@ _assert_sd5_arm "S-discard5c (--mount, no --seed-script, sibling absent)" "$SD5C
 # discards that lane's target/ and counts it reset_cold — cold-but-safe, but a
 # degradation that lasts for the rest of the pass.
 #
-# Four cases, because resolving per lane is necessary but not sufficient:
+# Five cases, because resolving per lane is necessary but not sufficient:
 #   T1  rotation BETWEEN lanes — closed by resolving per lane.
 #   T2  a reap between a reader's resolve and its `flock -s` — NOT closed by
 #       resolving per lane: Step 6 unlinks the .lock it reaped, so the reader can
@@ -2615,6 +2699,10 @@ _assert_sd5_arm "S-discard5c (--mount, no --seed-script, sibling absent)" "$SD5C
 #   T3  a base that dangles (no gen at all) — the pin must give up in bounded
 #       time instead of looping, leave the lane cold-but-safe, and litter nothing.
 #   T4  a gen whose lock cannot be opened — the seed must not run unpinned.
+#   T5  a gen with no reader lock — refresh creates the lock with the gen, so gc
+#       opens the existing lock and never creates one: the seed is not run
+#       unpinned, and no lock is littered for refresh's GC to chase (reify task
+#       9183).
 #
 # Fixtures use _gen_probe_seed_stub_body, whose refusal (exit 76) is what makes
 # that consequence observable, and whose optional rotation models Steps 5-6.
@@ -2718,6 +2806,7 @@ export SEED_LOG="$T2_SEED_LOG"
     touch "$T2_READY"
     if _wait_until_waiter_queued "$T2_BASE/target.gen.1.lock" 120; then
         mkdir "$T2_BASE/target.gen.2"
+        touch "$T2_BASE/target.gen.2.lock"
         ln -sfn "$T2_BASE/target.gen.2" "$T2_BASE/target"
         rm -rf "$T2_BASE/target.gen.1"
         touch "$T2_REAPED"
@@ -2794,20 +2883,22 @@ assert "T3f: no reader lock file was created for a gen that does not exist" \
     bash -c '[ ! -e "$1" ]' _ "$T3_BASE/target.gen.1.lock"
 
 # ── T4: the gen's lock cannot be OPENED — the seed must not run unpinned ───────
-# A failed `exec 9>>lock` neither exits the shell nor touches FD 9. If the caller
-# leaked its own open FD 9 into gc, a bare `flock -s 9` after it would succeed on
-# THAT file, and the seed would run with no reader lock on the gen at all — so the
-# open has to be part of the pin's condition. The open is made to fail by making
-# the lock path a directory, which needs no DAC (works as root too); FD 9 is
-# leaked by a per-command redirect (it reaches `bash "$SCRIPT"` through _run_gc),
-# not an `exec 9>`, for the same fork-guard reason as T2's `7>>`.
-T4_REPO="$T_ROOT/t4-repo"
-T4_WORKTREES="$T_ROOT/t4-worktrees"
-T4_BASE="$T_ROOT/t4-base"
+# A failed `exec 9` open of the lock neither exits the shell nor touches FD 9. If
+# the caller leaked its own open FD 9 into gc, a bare `flock -s 9` after it would
+# succeed on THAT file, and the seed would run with no reader lock on the gen at
+# all — so the open has to be part of the pin's condition. The open is made to
+# fail by making the lock path a self-referencing symlink: every open of it fails
+# with ELOOP, read-only or not, and it needs no DAC (works as root too). A
+# directory would not do: a read-only open of a directory succeeds. FD 9 is leaked
+# by a per-command redirect (it reaches `bash "$SCRIPT"` through _run_gc), not an
+# `exec 9>`, for the same fork-guard reason as T2's `7>>`.
+make_gc_fixture "$T_ROOT/t4"
+T4_REPO="$T_ROOT/t4/repo"
+T4_WORKTREES="$T_ROOT/t4/worktrees"
+T4_BASE="$T_ROOT/t4/base"
 T4_LEAKED_FD9="$T_ROOT/t4-leaked-fd9"
-mkdir -p "$T4_WORKTREES" "$T4_BASE/target.gen.1" "$T4_BASE/target.gen.1.lock"
-make_repo "$T4_REPO"
-ln -sfn "$T4_BASE/target.gen.1" "$T4_BASE/target"
+rm -f "$T4_BASE/target.gen.1.lock"
+ln -s target.gen.1.lock "$T4_BASE/target.gen.1.lock"
 
 git -C "$T4_REPO" worktree add -q "$T4_WORKTREES/_lane-1"
 mkdir -p "$T4_WORKTREES/_lane-1/target"
@@ -2832,6 +2923,274 @@ assert "T4c: a stderr line says gc cannot pin a base generation" \
     bash -c 'printf "%s\n" "$1" | grep -qF "cannot pin a base generation"' _ "$ERR_OUT"
 assert "T4d: the lane is reset cold (reset=1 removed=0 preserved=0, reset_cold=1)" \
     bash -c 'printf "%s\n" "$1" | grep -qE "reset=1 removed=0 preserved=0 .*reset_cold=1"' _ "$OUT"
+
+# ── T5: gc opens the gen's reader lock without creating it (reify task 9183) ───
+# refresh-warm-base.sh creates <gen>.lock with the gen, before the swap, and its
+# GC removes the lock last when it reaps the gen. A reader that CREATED a missing
+# lock would re-create the lock of a gen refresh had just reaped, leaving an
+# orphan sidecar behind. So a gen with no lock is not pinnable: the seed is not
+# run, the lane is left cold-but-safe, and the lock file is still absent after.
+make_gc_fixture "$T_ROOT/t5"
+T5_REPO="$T_ROOT/t5/repo"
+T5_WORKTREES="$T_ROOT/t5/worktrees"
+T5_BASE="$T_ROOT/t5/base"
+rm -f "$T5_BASE/target.gen.1.lock"
+
+git -C "$T5_REPO" worktree add -q "$T5_WORKTREES/_lane-1"
+mkdir -p "$T5_WORKTREES/_lane-1/target"
+touch "$T5_WORKTREES/_lane-1/target/DIVERGENT_MARKER"
+
+T5_SEED_LOG="$T_ROOT/t5-seed-calls.log"
+T5_SEED_STUB="$T_ROOT/t5-seed-stub.sh"
+_gen_probe_seed_stub_body > "$T5_SEED_STUB"
+chmod +x "$T5_SEED_STUB"
+export SEED_LOG="$T5_SEED_LOG"
+
+run_helper reclaim \
+    --worktrees-dir "$T5_WORKTREES" \
+    --base-target "$T5_BASE/target" \
+    --seed-script "$T5_SEED_STUB"
+
+assert "T5a: exit 0 — a gen with no reader lock is a per-lane failure, not a pass abort" \
+    test "$RC" -eq 0
+assert "T5b: the seed was NOT invoked — a gen with no reader lock is not pinned" \
+    bash -c '[ ! -s "$1" ]' _ "$T5_SEED_LOG"
+assert "T5c: a stderr line says gc cannot pin a base generation" \
+    bash -c 'printf "%s\n" "$1" | grep -qF "cannot pin a base generation"' _ "$ERR_OUT"
+assert "T5d: the lane is reset cold (reset=1 removed=0 preserved=0, reset_cold=1)" \
+    bash -c 'printf "%s\n" "$1" | grep -qE "reset=1 removed=0 preserved=0 .*reset_cold=1"' _ "$OUT"
+assert "T5e: gc did not create the gen's reader lock" \
+    bash -c '[ ! -e "$1" ] && [ ! -L "$1" ]' _ "$T5_BASE/target.gen.1.lock"
+
+# ──────────────────────────────────────────────────────────────────────────────
+# Block U — PROTECT_GLOB / LANE_GLOB are matched as patterns, never
+# pathname-expanded against the caller's CWD (a port of reify task 9661)
+# gc runs from whatever CWD its caller had. A split that also pathname-expands
+# turns `_mainsweep-*` into a literal decoy name when that CWD holds a matching
+# entry, so the protect glob fails OPEN and Pass 2 removes a clean landed
+# _mainsweep-* worktree; `_lane-*` collapses the same way and a pool lane is
+# removed as an orphan instead of reset. DF-faithful like Block M: --mount only
+# and run_helper_live_default, so the DEFAULT comma lists are what is tested.
+# ──────────────────────────────────────────────────────────────────────────────
+echo ""
+echo "--- Block U: PROTECT_GLOB / LANE_GLOB are CWD-independent ---"
+
+U_ROOT="$(mktemp -d /tmp/test-gc-u-XXXXXX)"
+_TMPDIRS+=("$U_ROOT")
+make_gc_fixture "$U_ROOT"
+U_REPO="$U_ROOT/repo"
+U_WORKTREES="$U_ROOT/worktrees"
+
+# Clean and landed, so ONLY the default protect glob keeps Pass 2 off it.
+git -C "$U_REPO" worktree add -q "$U_WORKTREES/_mainsweep-abcd1234"
+touch "$U_WORKTREES/_mainsweep-abcd1234/PROTECTED_MARKER"
+
+# A pool lane: must be reset via the seed stub, never removed as an orphan.
+make_task_lane "$U_REPO" "$U_WORKTREES" "_lane-1" "task/9661"
+
+U_CWD="$(mktemp -d /tmp/test-gc-u-cwd-XXXXXX)"
+_TMPDIRS+=("$U_CWD")
+mkdir -p "$U_CWD/_mainsweep-decoy" "$U_CWD/_lane-decoy"
+
+U_SEED_LOG="$U_ROOT/seed_calls.log"
+U_SEED_STUB="$U_ROOT/seed_stub.sh"
+_seed_stub_body > "$U_SEED_STUB"
+chmod +x "$U_SEED_STUB"
+export SEED_LOG="$U_SEED_LOG"
+
+assert "U0: fixture precondition — _mainsweep-* and _lane-* really expand to the decoys in U_CWD" \
+    bash -c 'cd "$1" && set -- _mainsweep-* && [ "$1" = _mainsweep-decoy ] && set -- _lane-* && [ "$1" = _lane-decoy ]' _ "$U_CWD"
+
+pushd "$U_CWD" >/dev/null
+run_helper_live_default reclaim \
+    --mount "$U_WORKTREES" \
+    --seed-script "$U_SEED_STUB"
+popd >/dev/null
+
+assert "U1: exit 0" test "$RC" -eq 0
+assert "U2: _mainsweep-abcd1234 preserved with PROTECTED_MARKER intact (protect glob fails CLOSED from any CWD)" \
+    test -f "$U_WORKTREES/_mainsweep-abcd1234/PROTECTED_MARKER"
+assert "U3: _lane-1 reset as a pool lane (seed stub invoked for it)" \
+    bash -c '[ -f "$1" ] && grep -q "_lane-1" "$1"' _ "$U_SEED_LOG"
+assert "U3: ...and not removed as an orphan" \
+    test -d "$U_WORKTREES/_lane-1"
+assert "U4: summary shows preserved=1 reset=1 removed=0 (nothing else protected or skipped)" \
+    bash -c 'printf "%s\n" "$1" | grep -qE "reset=1 removed=0 preserved=1 "' _ "$OUT"
+
+# ──────────────────────────────────────────────────────────────────────────────
+# Block W — every per-entry outcome through one gate, one tally (a port of reify
+# task 8668)
+# Every entry goes through the same sequence: lane lock → precheck → live-reference
+# check → act, and ends in exactly one outcome; one tally turns the outcomes into
+# the summary line. W1 and W2 drive every outcome in one pool each and pin the
+# WHOLE stdout by string equality, so every counter and the one-line contract are
+# checked at once. W3 pins Pass 2's cost order.
+# The failure paths use selective PATH stubs rather than chmod tricks, so they
+# behave the same under uid 0: `rm` fails only for the two named target/ dirs
+# (_rm_fail_stub_body), `git` fails only `worktree remove …/task-rmfail`.
+# ──────────────────────────────────────────────────────────────────────────────
+echo ""
+echo "--- Block W: every per-entry outcome through one gate, one tally (reify task 8668) ---"
+
+W_TMP="$(mktemp -d /tmp/test-gc-w-XXXXXX)"
+_TMPDIRS+=("$W_TMP")
+W_SEED_STUB="$W_TMP/seed_stub.sh"
+_every_outcome_seed_stub_body > "$W_SEED_STUB"
+chmod +x "$W_SEED_STUB"
+W_STUB_DIR="$W_TMP/stubs"
+mkdir -p "$W_STUB_DIR"
+_rm_fail_stub_body > "$W_STUB_DIR/rm"
+{
+    printf '#!/usr/bin/env bash\nREAL_GIT=%q\n' "$(command -v git)"
+    cat << 'STUB_EOF'
+case " $* " in
+    *" worktree remove "*"/task-rmfail "*)
+        echo "fatal: simulated 'git worktree remove' failure for task-rmfail (test stub)" >&2
+        exit 128 ;;
+esac
+exec "$REAL_GIT" "$@"
+STUB_EOF
+} > "$W_STUB_DIR/git"
+chmod +x "$W_STUB_DIR/rm" "$W_STUB_DIR/git"
+
+# ── W1: normal mode, every outcome in one pool ─────────────────────────────────
+#   _merge-verify        protect-glob                     preserved
+#   notes/               not a git worktree               counted nowhere
+#   _lane-held           flock held                       preserved
+#   _lane-lockdir        <lane>.lock is a dir (F-lockdir) preserved (lock unavailable)
+#   _lane-live           cwd holder in its target/        preserved + preserved_live_ref
+#   _lane-ok             seed certifies                   reset
+#   _lane-refuse-target  seed refuses after staging       reset + reset_cold
+#   _lane-refuse-empty   seed refuses, nothing to discard reset + reset_cold
+#   _lane-discard-fail   seed refuses, discard rm fails   preserved
+#   _lane-unchanged      unwritten since its seed         skipped_unchanged
+#   task-dirty           tracked README edit              preserved (dirty WIP)
+#   task-free            clean, landed orphan             removed
+#   task-rmfail          clean, landed; remove fails      preserved
+W1="$W_TMP/w1"
+make_gc_fixture "$W1"
+W1_WT="$W1/worktrees"
+git -C "$W1/repo" worktree add -q "$W1_WT/_merge-verify"
+mkdir -p "$W1_WT/notes"
+for _w_name in _lane-held _lane-lockdir _lane-live _lane-ok _lane-refuse-target \
+        _lane-refuse-empty _lane-discard-fail _lane-unchanged; do
+    add_divergent_lane "$W1" "$_w_name"
+done
+mkdir "$W1_WT/_lane-lockdir.lock"
+make_lane_unchanged "$W1" _lane-unchanged
+for _w_name in task-dirty task-free task-rmfail; do
+    git -C "$W1/repo" worktree add -q "$W1_WT/$_w_name"
+done
+echo "dirty" >> "$W1_WT/task-dirty/README.md"
+
+# Holders, each behind a causal READY marker. `exec sleep` makes the recorded
+# PID the holder itself, so the kill below really ends it.
+W1_HELD_READY="$W1/held.ready"
+( flock -x 9 && touch "$W1_HELD_READY" && exec sleep 300 ) 9>"$W1_WT/_lane-held.lock" &
+W1_HELD_PID=$!
+_BGPIDS+=("$W1_HELD_PID")
+W1_LIVE_READY="$W1/live.ready"
+( cd "$W1_WT/_lane-live/target" && touch "$W1_LIVE_READY" && exec sleep 300 ) &
+W1_LIVE_PID=$!
+_BGPIDS+=("$W1_LIVE_PID")
+assert "W1 fixture: _lane-held's flock is provably held before the sweep (causal barrier)" \
+    _wait_for_reader_lock "$W1_HELD_READY" 150
+assert "W1 fixture: _lane-live's cwd holder is provably running before the sweep (causal barrier)" \
+    _wait_for_reader_lock "$W1_LIVE_READY" 150
+
+export SEED_LOG="$W1/seed_calls.log"
+PATH="$W_STUB_DIR:$PATH" run_helper reclaim \
+    --worktrees-dir "$W1_WT" \
+    --base-target "$W1/base/target" \
+    --seed-script "$W_SEED_STUB"
+
+assert "W1: exit 0" test "$RC" -eq 0
+assert_out_is "W1" \
+    "reclaim: reset=3 removed=1 preserved=7 preserved_live_ref=1 preserved_assigned=0 downgraded_assigned=0 reset_cold=2 skipped_unchanged=1"
+for _w_frag in \
+        "preserving _lane-held: live consumer (flock held)" \
+        "preserving _lane-lockdir: lane lock unavailable (lane_lock_acquire rc 1)" \
+        "preserving _lane-live: live consumer (process reference)" \
+        "skipping unchanged lane: _lane-unchanged" \
+        "discard failed for _lane-discard-fail" \
+        "preserving task-dirty: dirty WIP" \
+        "remove failed for task-rmfail; continuing"; do
+    assert_err_has "W1" "$_w_frag"
+done
+assert "W1: the seed ran (its log names _lane-ok), so the next check is not vacuous" \
+    bash -c 'grep -qF "/_lane-ok " "$1"' _ "$SEED_LOG"
+assert "W1: the seed log has no _lane-unchanged or _lane-live line" \
+    bash -c '! grep -qE "/_lane-(unchanged|live) " "$1"' _ "$SEED_LOG"
+assert "W1: orphan task-free was removed" bash -c '[ ! -e "$1" ]' _ "$W1_WT/task-free"
+assert "W1: dirty orphan task-dirty is still present" test -d "$W1_WT/task-dirty"
+
+kill "$W1_HELD_PID" "$W1_LIVE_PID" 2>/dev/null || true
+wait "$W1_HELD_PID" "$W1_LIVE_PID" 2>/dev/null || true
+_BGPIDS=()  # clear so EXIT cleanup does not re-kill a possibly-reused PID
+
+# ── W2: --disk-pressure — the rm branch, and the unchanged-lane gate is off ────
+#   _lane-dp-ok          rm succeeds                      reset
+#   _lane-rmfail         the rm stub fails its target rm  preserved
+#   _lane-dp-unchanged   a valid unchanged stamp          reset (precheck off)
+W2="$W_TMP/w2"
+make_gc_fixture "$W2"
+for _w_name in _lane-dp-ok _lane-rmfail _lane-dp-unchanged; do
+    add_divergent_lane "$W2" "$_w_name"
+done
+make_lane_unchanged "$W2" _lane-dp-unchanged
+
+export SEED_LOG="$W2/seed_calls.log"
+PATH="$W_STUB_DIR:$PATH" run_helper reclaim \
+    --worktrees-dir "$W2/worktrees" \
+    --base-target "$W2/base/target" \
+    --seed-script "$W_SEED_STUB" \
+    --disk-pressure
+
+assert "W2: exit 0" test "$RC" -eq 0
+assert_out_is "W2" \
+    "reclaim: reset=2 removed=0 preserved=1 preserved_live_ref=0 preserved_assigned=0 downgraded_assigned=0 reset_cold=0 skipped_unchanged=0"
+assert "W2: _lane-dp-unchanged's target/ is gone (the precheck is off under --disk-pressure)" \
+    bash -c '[ ! -e "$1" ]' _ "$W2/worktrees/_lane-dp-unchanged/target"
+assert "W2: _lane-rmfail's target/ survives (the rm stub fired)" \
+    test -f "$W2/worktrees/_lane-rmfail/target/DIVERGENT_MARKER"
+assert "W2: the seed was never invoked (log absent or empty)" \
+    bash -c '[ ! -s "$1" ]' _ "$SEED_LOG"
+assert_err_has "W2" "disk-pressure reset failed for _lane-rmfail"
+
+# ── W3: a dirty orphan that is ALSO live — _is_reclaimable runs first ─────────
+# Pass 2 runs the cheap git pair before the /proc walk, so a dirty orphan is
+# preserved as dirty and never reaches the live-reference check.
+W3="$W_TMP/w3"
+make_gc_fixture "$W3"
+W3_ORPHAN="$W3/worktrees/task-dirty-live"
+git -C "$W3/repo" worktree add -q "$W3_ORPHAN"
+echo "dirty" >> "$W3_ORPHAN/README.md"
+W3_READY="$W3/live.ready"
+( cd "$W3_ORPHAN" && touch "$W3_READY" && exec sleep 300 ) &
+W3_LIVE_PID=$!
+_BGPIDS+=("$W3_LIVE_PID")
+assert "W3 fixture: the cwd holder is provably running before the sweep (causal barrier)" \
+    _wait_for_reader_lock "$W3_READY" 150
+# Control: the holder IS a live reference, so the absence check below can fail.
+assert "W3 control: live_ref_present sees the holder in task-dirty-live" \
+    bash -c 'source "$1" && live_ref_present "$2"' _ "$WARM_LANE_SCRIPTS_DIR/lib_live_refs.sh" "$W3_ORPHAN"
+
+export SEED_LOG="$W3/seed_calls.log"
+run_helper reclaim \
+    --worktrees-dir "$W3/worktrees" \
+    --base-target "$W3/base/target" \
+    --seed-script "$W_SEED_STUB"
+
+assert "W3: exit 0" test "$RC" -eq 0
+assert_out_is "W3" \
+    "reclaim: reset=0 removed=0 preserved=1 preserved_live_ref=0 preserved_assigned=0 downgraded_assigned=0 reset_cold=0 skipped_unchanged=0"
+assert_err_has "W3" "preserving task-dirty-live: dirty WIP"
+assert "W3: no live-reference preserve line for task-dirty-live (_is_reclaimable ran first)" \
+    bash -c '! grep -qF "task-dirty-live: live consumer (process reference)" <<< "$1"' _ "$ERR_OUT"
+
+kill "$W3_LIVE_PID" 2>/dev/null || true
+wait "$W3_LIVE_PID" 2>/dev/null || true
+_BGPIDS=()  # clear so EXIT cleanup does not re-kill a possibly-reused PID
 
 # ─────────────────────────────────────────────────────────────────────────────
 # Block TRASH: shared-trash litter guard (task 5612). Two asserts, deliberately

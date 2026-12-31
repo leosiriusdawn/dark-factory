@@ -49,7 +49,9 @@ suites' protect-glob pins depend on.
 `test_live_refs_lib.py` pins `lib_live_refs.sh`'s reference detection and its
 scan footprint, at the merge gate. `test_plan_sync_lib.py` pins
 `lib_plan_sync.sh`'s verdicts and `read_plan_record.py`'s reading of a plan, at
-the merge gate too. The **behaviour** of
+the merge gate too. So do `test_lane_lock_lib.py` for `lib_lane_lock.sh`,
+including that its path is the one `verify_cancel.py::lane_lock_path` names, and
+`test_lane_entry_lib.py` for `lib_lane_entry.sh`. The **behaviour** of
 every invocable script here is
 covered by the ported bash tests in `orchestrator/tests/warm-lane/` — see
 [that directory's README](../../tests/warm-lane/README.md) for provenance, the
@@ -77,6 +79,8 @@ Copied at reify HEAD `638d97d8aba4de09a603494bfb5f239426fa73ef`
 | `lib_warm_lane_worktrees.sh` | `e1543a544f` / `dffe35b355` (reify branch `task/8635`) | 2026-12-16 |
 | `lib_plan_sync.sh` | port of part of `warm-lane-audit.sh` at `d2efe258c6` | 2026-12-25 |
 | `read_plan_record.py` | port of part of `warm_lane_records.py` at `35b2ada721` | 2026-12-25 |
+| `lib_lane_lock.sh` | the acquire side of `3a8dc2c4fd` | 2026-12-30 |
+| `lib_lane_entry.sh` | `29e870c6ce` | 2026-12-24 |
 | `lib_lane_state.sh` | — **dark-factory-native** | 2026-07-30 |
 | `lib_lane_seed.sh` | — **dark-factory-native** | 2026-11-01 |
 
@@ -118,6 +122,13 @@ stood at reify main `c07482848414` (2026-12-30). The port's own two files,
 `lib_plan_sync.sh` and `read_plan_record.py`, are parts of reify files under new
 names, so do not diff them whole against reify. See Delta 22.
 
+**`warm-lane-gc.sh` carries a further partial re-sync, from the same reify
+state.** **Task 14403** ported the behaviour of reify tasks 8624, 8641, 9183 and
+9661 and the structure of task 8668, as they stood at reify main `c07482848414`
+(2026-12-30), and vendored `lib_lane_lock.sh` and `lib_lane_entry.sh` with them.
+The script's row still stays at `973fde7955`. See Delta 23, which records what
+still differs.
+
 The copy includes reify task 5572's per-lane live-consumer `/proc` check
 (merged as reify `a4bddeaa51`), which is why `lib_live_refs.sh` travels here.
 Since task 5307 `thin-warm-lane.sh` sources it too, for its own live-reference
@@ -140,8 +151,8 @@ PRD §2.1 audited each script for project-specific coupling. The token grep
 `cargo|rustc|RUSTFLAGS|OUT_DIR|Cargo|nextest|occt|manifold|reify-gui|tauri`
 across the ten **relocated** files yields exactly two hits, both in
 **comments** — re-measured by task 5566 after `lib_task_citation.sh` joined
-them, at `warm-lane-gc.sh:231` and `lib_live_refs.sh:137`, and the new lib adds
-none. No code path branches on anything reify-specific. (The eleventh,
+them, in `warm-lane-gc.sh`'s live-reference note and above
+`lib_live_refs.sh::_live_refs_scan_maps`, and the new lib adds none. No code path branches on anything reify-specific. (The eleventh,
 `lib_lane_state.sh`, is dark-factory-native and deliberately reify-free; the
 coupling it carries runs the other way, to
 `orchestrator/src/orchestrator/`. A twelfth, `lib_lane_seed.sh`, is also
@@ -150,7 +161,9 @@ dark-factory-native: task 7859's skip-unchanged predicate, sourced by
 is a reify relocation, added by task 14277; the token grep finds nothing in
 it — see Delta 21. A fourteenth and a fifteenth, `lib_plan_sync.sh` and the
 `read_plan_record.py` it runs, are task 15694's port of the audit's plan
-reader — see Delta 22.)
+reader — see Delta 22. A sixteenth and a seventeenth, `lib_lane_lock.sh` and
+`lib_lane_entry.sh`, are reify relocations added by task 14403; the token grep
+finds nothing in either — see Delta 23.)
 
 Five of the eleven source a sibling lib, and none of those libs is among the
 seven scripts the task named — copying only seven would ship five scripts that
@@ -161,7 +174,10 @@ cannot execute:
   (reify 5572 made that fail-loud so a silently-missing liveness guard cannot
   recur). Since task 14277 both also source
   `$SCRIPT_DIR/lib_warm_lane_worktrees.sh` behind the same `exit 2` guard,
-  ordered after every earlier guard. See Delta 21.
+  ordered after every earlier guard. See Delta 21. `warm-lane-gc.sh` sources
+  four more the same way: `lib_lane_state.sh` (Delta 6), `lib_lane_seed.sh`
+  (Delta 14), and since task 14403 `lib_lane_lock.sh` and then
+  `lib_lane_entry.sh`, last in the order (Delta 23).
 - `warm-lane-audit.sh` sources **three**: `$SCRIPT_DIR/lib_portable.sh`; since
   task 3074, `$SCRIPT_DIR/lib_lane_state.sh`; and since task 15694,
   `$SCRIPT_DIR/lib_plan_sync.sh`. Each sits behind a guard copied in shape from
@@ -527,8 +543,8 @@ asymmetry" below:
 | `thin-warm-lane.sh` | self-clobber guard, `basename "$_rp_lane_dir"` → `${_rp_lane_dir##*/}` | the `= "base"` refusal, 33 lines above `rm -rf "$LANE_DIR/target"` |
 | `warm-lane-gc.sh` | `BASE_TARGET`, `dirname "$MOUNT"` → guarded `%/*` | the `--mount` derivation |
 | `warm-lane-gc.sh` | `_is_reclaimable`'s `name` | diagnostics only |
-| `warm-lane-gc.sh` | classification loop's `name` | `_matches_glob "$name" "$PROTECT_GLOB"`, then `"$LANE_GLOB"` |
-| `warm-lane-gc.sh` | Pass 1 lane `name`, Pass 2 orphan `name` | `${WORKTREES_DIR}/${name}.lock`, the per-entry mutex |
+| `warm-lane-gc.sh` | classification loop's `name` | `lane_entry_matches_glob "$name" "$PROTECT_GLOB"`, then `"$LANE_GLOB"` |
+| `warm-lane-gc.sh` | each per-entry function's `name` | diagnostics only since task 14403; it used to name the lock file, whose path is now `lane_lock_path`'s (Delta 23) |
 | `warm-lane-audit.sh` | resident-walk `name` | `_lane_role`, `_probe_live "$MOUNT/$name.lock"`, `_read_lane_assignment` |
 
 The five leaf extractions are plain `${X##*/}`: each operand is an assignment
@@ -939,7 +955,7 @@ prints it in a digest and never acts.
 
 **The fix.** The record keeps its verdict unless one of two **orthogonal**
 reasons makes it non-decisive, OR'd at a single site
-(`_record_gate_downgrade_reason`) rather than nested into the loop body:
+(`_record_gate_downgrade_reason`) rather than nested into the gate:
 
 - **ACUTE** — `--disk-pressure` downgrades the gate for the whole pass.
 - **CHRONIC** — an `updated_at` older than `--max-record-age-days` (default 14)
@@ -947,8 +963,8 @@ reasons makes it non-decisive, OR'd at a single site
 
 Four properties, none of them cosmetic:
 
-- **"Downgrade" means FALL THROUGH, never "reclaim outright".** FD 8 stays open
-  and there is no `continue`, so the lane still meets Pass 1's third gate,
+- **"Downgrade" means FALL THROUGH, never "reclaim outright".** The lane lock
+  stays held and the precheck goes on, so the lane still meets Pass 1's last gate,
   `live_ref_present`, inside the same critical section. The emergency trades an
   AUTHORITATIVE preserve for a PROBED one, not for none. A live build is still
   protected on both branches, the inv.2 flock is untouched, Pass 2's
@@ -1835,10 +1851,9 @@ scripts at reify branch `task/8635`, tip `dffe35b355`, plus a new vendored lib,
   stays reserved for a RESOLVED dir that does not exist, the cold-host case.
 
 **What was left out of the lib.** Reify's copy has a third function,
-`warm_lane_worktrees_warn_if_mount`. It needs `lane_lock_path` from reify's
-`lib_lane_lock.sh`, which dark-factory does not ship and no script here
-defines, so here it could only report that function missing and return 2. Its
-only callers are reify's `warm-lane-audit.sh` and `warm-lane-lock-guard.sh`,
+`warm_lane_worktrees_warn_if_mount`. It needs `lane_lock_path` from
+`lib_lane_lock.sh`, which this directory did not have until Delta 23, so it could
+only have reported that function missing and returned 2. Its only callers are reify's `warm-lane-audit.sh` and `warm-lane-lock-guard.sh`,
 whose contract was not ported. It is omitted, and the lib's header names this
 directory's two consumers instead of reify's five.
 
@@ -1950,6 +1965,90 @@ stash row differed.
 `test_warm_lane_scripts_shipped.py`. The left-out reify cases are listed in
 [`orchestrator/tests/warm-lane/README.md`](../../tests/warm-lane/README.md)
 "Delta 12".
+
+### Delta 23 — `warm-lane-gc.sh` converges with reify's: the lane-lock and entry libs, one gate, one tally
+
+Added by **task 14403**, so that reify can delete its own `warm-lane-gc.sh`
+without losing a fix. This directory's copy is the one both production arms
+already run for reify. Whether reify's copy goes is dark-factory gate 15695's
+decision; the parity table below is this task's evidence for it.
+
+**What was ported**, from reify main `c07482848414`:
+
+| reify task | Now | Before |
+|---|---|---|
+| 8624 | Both passes take the lane lock through `lib_lane_lock.sh`. A lock that cannot be opened preserves its own entry and the sweep goes on. | A bare `exec 8>` failed under `set -e`, so one such lock aborted the whole pass with no summary. |
+| 8624 | The lock is dropped with `flock -u` before FD 8 is closed. | A process the seed left behind kept the lane locked after gc had moved on. |
+| 9661, 8641 | `lib_lane_entry.sh` replaces `_matches_glob` and `_is_git_worktree`. A glob list is split with `read`. | The split also expanded each glob against the caller's CWD. From a directory holding a `_mainsweep-*` name the protect glob failed OPEN, and Pass 2 removed a protected worktree. |
+| 9183 | A gen's reader lock is opened read-only. No lock means the gen cannot be pinned. | gc created the lock, re-creating the one of a gen that refresh had just reaped. |
+| 8668 | Every entry goes through `_with_entry_gate` and yields one outcome token; `_print_reclaim_summary` is the only counter. No behaviour change. | Counters were incremented at every exit of two long loops. |
+
+Reify 12232's gc half was already here (Delta 21). The status-oracle half of 8641
+has no call site in gc.
+
+**Why the release needs `flock -u`.** A flock belongs to the open file
+description, not to a descriptor. The seed forks detached background jobs that
+close their inherited descriptors only after the fork, and until then each holds a
+dup of FD 8, so closing it in gc releases nothing, and an acquirer that does not
+wait is refused. Reify measured the same defect in its seed, as locks still held
+just after exit in 200 trials, on a 32-core host under 24 busy workers: 16 with
+only the child closing its dup, 14 with the parent closing its own as well, and 0
+with the parent running `flock -u`.
+
+**What was left out of `lib_lane_lock.sh`.** `lane_lock_probe` and
+`lane_lock_assert_held`. Reify's audit and lock guard call the first and its seed
+the second; nothing here does. Reify keeps its own lib for `seed-warm-lane.sh`, so
+its deletion loses neither. The constant is still `LANE_LOCK_PROBE_CONFLICT_RC`,
+so the two copies diff cleanly. `thin-warm-lane.sh` and `warm-lane-audit.sh` still
+derive the lock path themselves, and the audit keeps its own two entry helpers;
+adopting the libs there is later work.
+
+**How the record gate fits.** Reify's gc has no lane record (Deltas 6 and 10), so
+this part has no reify source:
+
+- The record gate is a precheck, `_preserve_if_assigned`, in BOTH modes. Reify
+  passes `true` as its `--disk-pressure` precheck; doing that here would drop the
+  downgrade's warn and its count.
+- A lane the record stops yields the token `preserved_assigned`.
+- A downgraded record is not an outcome, since the lane can still end in any of
+  them. It is a `downgraded_assigned` line printed before the lane's token. The
+  tally strips that one line and counts it. Anything else that is not exactly one
+  known token is named on stderr, and gc exits 1 with no summary.
+- A precheck runs where errexit is off. A record gate that fails there prints no
+  token, so the lane is left alone and the run fails, rather than reading as "not
+  assigned" and resetting it.
+
+**Other differences from reify that a re-sync must keep:** the seed-presence guard,
+now the first thing `_reseed_lane` checks, and the field order (Delta 13);
+`${entry##*/}` instead of `$(basename …)` (Delta 7); and one call to
+`lib_live_refs.sh::live_refs_env_probe` before Pass 1. Each entry runs in its own
+subshell, so without that call a degraded `/proc` is warned about once per entry,
+which is what reify's copy does (its task 12251).
+
+**Parity, measured 2026-12-30.** Reify's own `tests/infra/test_warm_lane_gc.sh`, run
+in scratch extracts of reify main `7cd8f81d7f6`, whose gc, libs and gc suite are
+unchanged since `c07482848414`. For the last two rows, `warm-lane-gc.sh` and the
+libs it sources were copied over the extract's `scripts/`:
+
+| `warm-lane-gc.sh` under test | passed | failed |
+|---|---|---|
+| reify's | 339 | 0 |
+| this one, as task 15694 left the directory | 310 | 29 |
+| this one, now | 333 | 6 |
+
+The six are documented differences, not gaps:
+
+| Failing assert | Why |
+|---|---|
+| W1, W2 and W3, "stdout is exactly …" | The summary line has two more fields, `preserved_assigned=` and `downgraded_assigned=`, both 0 there. Every field reify prints has reify's value. |
+| A9b, A10 and A11, "stderr names the missing library" | Those fixtures stage only reify's libs, so the `lib_lane_state.sh` guard (Delta 6) speaks first. The exit status 2 they also assert is right. |
+
+**Pinned by:** `orchestrator/tests/test_lane_lock_lib.py` and
+`test_lane_entry_lib.py`, at the merge gate; `test_warm_lane_gc.sh` A9b, F-lockdir,
+T5, U and W; `test_warm_lane_gc_native.sh` A15, L and W; and the sibling-lib entries
+in `test_warm_lane_scripts_shipped.py`. The test half is
+[`orchestrator/tests/warm-lane/README.md`](../../tests/warm-lane/README.md)
+"Delta 13".
 
 ## Sibling-seed defaults, and who resolves them
 
