@@ -78,14 +78,18 @@ _LEG_WITHOUT_VERDICT_PREFIX = 'leg_without_verdict:'
 _CHECK_KIND_OF_LEG = {leg: kind for kind, leg in LEG_OF_CHECK_KIND.items()}
 
 
-def verdict_facts(result: VerifyResult, *, duration_secs: float, host: str) -> VerdictFacts:
-    """What *result*, a verify's final result, shows: PASS, RED with its failing checks, or NONE and why."""
+def verdict_facts(result: VerifyResult, *, duration_secs: float, host: str, scans_members: bool) -> VerdictFacts:
+    """What *result*, a verify's final result, shows: PASS, RED with its failing checks, or NONE and why.
+
+    *scans_members* is whether the project configures a command that runs one
+    member of its run-all suite.
+    """
     no_evidence = _no_evidence(result)
     if no_evidence is not None:
         return VerdictFacts(Evidence.NONE, no_evidence, None, duration_secs, host)
     if result.passed:
         return VerdictFacts(Evidence.PASS, None, None, duration_secs, host)
-    return VerdictFacts(Evidence.RED, None, _failing_checks(result), duration_secs, host)
+    return VerdictFacts(Evidence.RED, None, _failing_checks(result, scans_members=scans_members), duration_secs, host)
 
 
 def skipped_facts(*, host: str) -> VerdictFacts:
@@ -103,13 +107,16 @@ def _no_evidence(result: VerifyResult) -> NoEvidence | None:
     return None
 
 
-def _failing_checks(result: VerifyResult) -> FailingChecks:
+def _failing_checks(result: VerifyResult, *, scans_members: bool) -> FailingChecks:
     tests = _test_checks(result)
+    members = _member_checks(result)
     legs = tuple(_leg_checks(result.units or ()))
     return FailingChecks(
-        checks=tests + legs,
+        checks=tests + members + legs,
         complete=_complete(result),
-        blocker=_blocker(result, has_tests=bool(tests), legs=legs),
+        blocker=_blocker(
+            result, has_tests=bool(tests), has_members=bool(members), scans_members=scans_members, legs=legs,
+        ),
     )
 
 
@@ -117,6 +124,10 @@ def _test_checks(result: VerifyResult) -> tuple[Check, ...]:
     observed = result.flake_suppression.test_ids if result.flake_suppression is not None else ()
     ids = observed or failing_ids_not_passed_over(result)
     return tuple(Check(CheckKind.TEST, None, test_id) for test_id in ids)
+
+
+def _member_checks(result: VerifyResult) -> tuple[Check, ...]:
+    return tuple(Check(CheckKind.RUN_ALL_MEMBER, None, member) for member in result.run_all_failed_members or ())
 
 
 def _module_legs(units: tuple[VerifyUnit, ...]) -> Iterator[tuple[str, Leg, UnitOutcome]]:
@@ -132,12 +143,20 @@ def _leg_checks(units: tuple[VerifyUnit, ...]) -> Iterator[Check]:
             yield Check(_CHECK_KIND_OF_LEG[leg], module, None)
 
 
-def _blocker(result: VerifyResult, *, has_tests: bool, legs: tuple[Check, ...]) -> ScanBlocker | None:
-    """Why *result*'s red cannot be scanned, first match; a global command's leg is a check the scan cannot run."""
+def _blocker(
+    result: VerifyResult, *, has_tests: bool, has_members: bool, scans_members: bool, legs: tuple[Check, ...],
+) -> ScanBlocker | None:
+    """Why *result*'s red cannot be scanned, first match; a global command's leg is a check the scan cannot run.
+
+    One check the scan can run is enough, whatever else failed: a conviction
+    rests on that check's own runs, and ``_complete`` keeps the rest uncleared.
+    """
     if is_unscoped_gate_failure(result):
         return ScanBlocker.UNSCOPED_GATE
     if has_tests:
         return None
+    if has_members:
+        return None if scans_members else ScanBlocker.NO_MEMBER_COMMAND
     if not legs:
         return ScanBlocker.NO_CHECKS
     if _test_leg_red(result):

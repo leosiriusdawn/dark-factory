@@ -1,0 +1,24 @@
+{
+  "task_id": "15765",
+  "reason": "A red verify's facts gain the failed run-all members as checks (_member_checks, +2) and _blocker gains the member rule: scannable when the project configures a member command, else no_member_command (+3).",
+  "measures": [
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/observation.py",
+      "baseline": 53,
+      "current": 58
+    },
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/observation.py::_blocker",
+      "baseline": 6,
+      "current": 9
+    },
+    {
+      "measure": "total:cognitive",
+      "key": "<cluster>",
+      "baseline": 7175,
+      "current": 7180
+    }
+  ]
+}

@@ -986,7 +986,10 @@ class _PostMergeVerify:
     def _verdict_facts(self, verify: VerifyResult, *, host: str, started: float) -> VerdictFacts | None:
         """*verify*'s facts, computed once for the verdict sink and the red path; None when they cannot be."""
         try:
-            return verdict_facts(verify, duration_secs=time.monotonic() - started, host=host)
+            return verdict_facts(
+                verify, duration_secs=time.monotonic() - started, host=host,
+                scans_members=self.req.config.merge_evidence.scans_members,
+            )
         except Exception:
             logger.exception('Task %s: the facts of merge %s could not be read', self.task_id, self.merge_sha)
             return None
