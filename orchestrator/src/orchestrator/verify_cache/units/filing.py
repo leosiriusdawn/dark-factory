@@ -19,11 +19,13 @@ over that is listed in one summary task a day, class and store, which carries th
 sites it lists: so it is their open task, for the lookup as for their pins. It is submitted with both, so
 its sites follow its ticket, on a later day too, and get no tasks of their own while it is undecided. The
 curator may fold it into another open task, which then is the summary: so a pass only ever adds its own
-sites to the end of the details, whose other text may be another author's.
+sites to the end of the details, whose other text may be another author's. Once it has closed it lists no more,
+and the next pass files another.
 
 The task store keeps no closing time. A closed task's updatedAt stands for it: any later write moves it,
 so it is never before the closing and a pin can only lift late. That a pin needs a new filing is kept by
-clearing its task at once, before a later write can hide it. A task may be created and closed before a pass
+clearing its task at once, before a later write can hide it, and filing itself never writes to a closed task
+(defect_filing.py::Instrument.unwritten_after). A task may be created and closed before a pass
 learns that its ticket became it. Its pins get it all the same, and the next pass, which reads when it
 closed, clears it from those that diverged later.
 """
@@ -350,11 +352,14 @@ class DivergenceFiling:
         if tasks := filed.submitted - filed.unticketed:
             await self.store.count_filed(unit_class, day, tasks)
         by_key = {self._key(site): site for site in sites}
+        pins_of: dict[TaskRef, list[Pin]] = {}
         for outcome in filed.outcomes:
             if outcome.task_id is not None:
-                await self.store.refer_pins(_task(run, outcome.task_id), sites[by_key[outcome.key]])
+                pins_of.setdefault(_task(run, outcome.task_id), []).extend(sites[by_key[outcome.key]])
             elif not outcome.over_cap:
                 _log_unfiled(run, outcome)
+        for task, pins in pins_of.items():
+            await self.store.refer_pins(task, pins)
         over = {by_key[outcome.key]: sites[by_key[outcome.key]] for outcome in filed.outcomes if outcome.over_cap}
         if over:
             await self._summarise(run, TestUnitDaySite(self._project, unit_class, day), over)
@@ -377,7 +382,8 @@ class DivergenceFiling:
         self, run: FilingRun, storm: TestUnitDaySite, sites: Mapping[_Site, Sequence[Pin]],
     ) -> None:
         """Have the summary task of *storm* on *run*'s side list *sites*, filed with them when no open one is
-        there, else after those it lists already, and give it to their pins."""
+        there, else after those it lists already, and give it to their pins. One that has closed since it was
+        filed takes none of them, and the next pass files another."""
         filed = await self._file_rows([self._summary_row(run, storm, sites)], 1, run)
         if filed is None:
             return
@@ -391,11 +397,11 @@ class DivergenceFiling:
         async with open_task_server(
             self.task_server_url, run.task_root, f'test-unit storm summary, run {run.run_id}',
         ) as server:
-            failure = await carry_keys(
-                server, outcome.task_id, [self._key(site) for site in sites], appended=listing)
-        if failure is not None:
+            refusal = await carry_keys(
+                server, outcome.task_id, [self._key(site) for site in sites], run.instrument, appended=listing)
+        if refusal is not None:
             logger.warning('verify_cache.units.not_listed summary=%s#%d sites=%d: %s',
-                           summary.project, summary.task_id, len(sites), failure)
+                           summary.project, summary.task_id, len(sites), refusal.why)
             return
         await self.store.refer_pins(summary, [pin for pins in sites.values() for pin in pins])
 

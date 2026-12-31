@@ -94,7 +94,9 @@ def tasks() -> FakeTaskServer:
 @pytest.fixture
 def dispatcher(tmp_path: Path, tasks: FakeTaskServer) -> Iterator[_Dispatcher]:
     with tasks.serve() as server:
-        yield _Dispatcher(tmp_path, server.url)
+        dispatcher = _Dispatcher(tmp_path, server.url)
+        tasks.clock = lambda: dispatcher.now
+        yield dispatcher
 
 
 def _missed(unit: str = _UNIT) -> docs.Divergence:
@@ -404,6 +406,26 @@ class TestAfterTheTaskClosed:
         assert await dispatcher.tasks() == {_UNIT: _ref(second)}
         assert second['metadata']['x_supersedes_task'] == first['id']
 
+    @pytest.mark.defect('review:15452:bcce20b45bcd')
+    async def test_one_after_the_closing_of_a_task_its_ticket_was_folded_into_files_a_new_task(
+        self, dispatcher: _Dispatcher, tasks: FakeTaskServer,
+    ):
+        await dispatcher.diverge(_missed())
+        [key] = dispatcher.evidence.names()
+        another = tasks.seed('pending', {}, project_root=str(dispatcher.dark_factory))
+        tasks.script_next_ticket(key, _UNDECIDED, {'status': 'combined', 'task_id': another})
+        await dispatcher.verify()
+        tasks.set_status(another, 'done', NOW + HOUR)
+
+        dispatcher.now = NOW + 2 * HOUR
+        await dispatcher.verify(_missed())
+        assert await dispatcher.tasks() == {_UNIT: _ref(tasks.task(another))}
+        dispatcher.now += HOUR
+        await dispatcher.verify()
+
+        [new] = tasks.created_tasks()
+        assert await dispatcher.tasks() == {_UNIT: _ref(new)}
+
     @pytest.mark.parametrize('closed', ['done', 'cancelled'])
     async def test_a_day_of_holding_later_the_pin_lifts_and_its_evidence_goes(
         self, dispatcher: _Dispatcher, tasks: FakeTaskServer, closed: str,
@@ -675,6 +697,29 @@ class TestStorms:
         assert len(own) == 10
         assert all([len(await dispatcher.programs_of(_ref(task))) == 1 for task in own])
         assert len(await dispatcher.programs_of(_ref(summary))) == 5
+
+    @pytest.mark.defect('review:15452:bcce20b45bcd')
+    @pytest.mark.parametrize('closed', ['done', 'cancelled'])
+    async def test_sites_over_the_ten_after_the_summary_closed_get_a_new_summary_that_day(
+        self, dispatcher: _Dispatcher, tasks: FakeTaskServer, closed: str,
+    ):
+        tasks.script_next_ticket(_SUMMARY_KEY, _UNDECIDED, {'status': 'created'})
+        await dispatcher.verify(*_programs(1, 11))
+        dispatcher.now = NOW + HOUR / 6
+        await dispatcher.verify()
+        [first] = _summaries(tasks)
+        tasks.set_status(first['id'], closed, NOW + HOUR)
+        as_closed = tasks.task(first['id'])
+
+        for hours in (2, 3):
+            dispatcher.now = NOW + hours * HOUR
+            await dispatcher.verify(*(_programs(12, 14) if hours == 2 else ()))
+
+        [_, second] = _summaries(tasks)
+        assert tasks.task(first['id']) == as_closed
+        assert second['metadata']['x_supersedes_task'] == first['id']
+        assert await dispatcher.programs_of(_ref(second)) == [f'crate-{number}@debug' for number in (12, 13, 14)]
+        assert len(await dispatcher.programs_of(_ref(first))) == 1
 
     async def test_a_summary_not_filed_yet_is_followed_by_the_next_pass(
         self, dispatcher: _Dispatcher, tasks: FakeTaskServer,

@@ -508,6 +508,10 @@ points:
   them in `x_supersedes_task`. A task that closed before its ticket was read is
   still told to the pins first, because they, not the row, say whether a
   divergence is later than the closing.
+- *A closed task is never written to*, since its last write stands for its
+  closing. A ticket `combined` into a task that has closed since is filed
+  without its key, and a summary that has closed gets no more sites: the
+  next pass files a new one.
 - *A ticket leaves the run record* once the task it became has been told, not
   once a lookup finds the key. One pass makes several attempts on one record, a
   class at a time and its summary after it, so each names the keys the whole

@@ -101,6 +101,12 @@ class Instrument(StrEnum):
         return _INSTRUMENT_FACTS[self].caller_follows_tasks
 
     @property
+    def unwritten_after(self) -> frozenset[TaskStatus]:
+        """The statuses after which no task is written to: a caller that follows its tasks takes a closed one's
+        last write for its closing, so a write would hide what came between the two."""
+        return self.refiled_after if self.caller_follows_tasks else frozenset()
+
+    @property
     def drops_lapse(self) -> bool:
         """Whether a dropped key is forgotten once a filing interval has passed since the drop, so a later
         measurement may file it; until then a row an earlier attempt dropped is not yet filed, not settled."""
@@ -1212,22 +1218,27 @@ async def _resolve(
     )
     for (ticket, keys), answer in zip(keys_of.items(), answers, strict=True):
         entries = {key: ledger.tickets[key] for key in keys}
-        folded = await _fold(server, entries, answer)
+        folded = await _fold(server, entries, answer, run.instrument)
         for key, entry in entries.items():
             kept_once_filed = key in untold or not run.instrument.caller_follows_tasks
             ledger.apply(key, _settle(ticket, entry, folded, run, kept_once_filed=kept_once_filed))
 
 
-async def _fold(server: TaskServer, entries: Mapping[str, TicketEntry], answer: Answer) -> Answer:
+async def _fold(
+    server: TaskServer, entries: Mapping[str, TicketEntry], answer: Answer, instrument: Instrument,
+) -> Answer:
     """*answer*, once the task the curator folded the ticket of *entries* into, if it did, carries their keys and
-    details; when it could not be made to, an answer with no reply that says why."""
+    details, or has closed and *instrument* writes to no closed task; when it could not be made to carry them,
+    an answer with no reply that says why."""
     reply = answer.reply
     if reply is None or reply.get('status') != 'combined' or reply.get('task_id') is None:
         return answer
     task_id = str(reply['task_id'])
     details = next((entry.details for entry in entries.values() if entry.details is not None), None)
-    failure = await carry_keys(server, task_id, list(entries), appended=details)
-    return answer if failure is None else Answer(None, f'combined into task {task_id}, {failure}', True)
+    refusal = await carry_keys(server, task_id, list(entries), instrument, appended=details)
+    if refusal is None or refusal.task_closed:
+        return answer
+    return Answer(None, f'combined into task {task_id}, {refusal.why}', True)
 
 
 def _settle(
@@ -1253,26 +1264,37 @@ def _settle(
     return _Settlement.awaiting(ticket, entry, f'{status}: {reason}')
 
 
+class NotCarried(NamedTuple):
+    """Why a task was not given finding keys, and whether that is because it has closed, which no retry changes."""
+
+    why: str
+    task_closed: bool = False
+
+
 async def carry_keys(
-    server: TaskServer, task_id: str, keys: Sequence[str], *, appended: str | None = None,
-) -> str | None:
+    server: TaskServer, task_id: str, keys: Sequence[str], instrument: Instrument, *, appended: str | None = None,
+) -> NotCarried | None:
     """Add *keys* to the finding keys of task *task_id* and, in the same write, *appended* to the end of
-    its details, whose text it keeps; why not, when it could not. A task that carries them all has their
-    text already, so nothing is written. Never raises."""
+    its details, whose text it keeps; why not, when it did not. A task that carries them all has their
+    text already, so nothing is written, and nor is it to one whose status is in *instrument*'s
+    unwritten_after. Never raises."""
     read = await server.call('get_task', {'id': task_id})
     if read.reply is None:
-        return f'unreadable: {read.failure}'
+        return NotCarried(f'unreadable: {read.failure}')
     metadata = read.reply.get('metadata')
     carried = _carried_keys(metadata.get(KEY_FIELD) if isinstance(metadata, dict) else None)
     missing = [key for key in dict.fromkeys(keys) if key not in carried]
     if not missing:
         return None
+    status = _status(read.reply.get('status'))
+    if status in instrument.unwritten_after:
+        return NotCarried(f'already {status}', task_closed=True)
     text = {} if appended is None else {'details': appended, 'text_mode': 'append'}
     written = await server.call(
         'update_task',
         {'id': task_id, 'metadata': {KEY_FIELD: [*carried, *missing]}, 'metadata_mode': 'merge', **text},
     )
-    return None if written.reply is not None else f'key not written: {written.failure}'
+    return None if written.reply is not None else NotCarried(f'key not written: {written.failure}')
 
 
 def _carried_keys(existing: object) -> list[Any]:

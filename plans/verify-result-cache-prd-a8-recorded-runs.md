@@ -413,8 +413,9 @@ returns the first failure, and the project's own rules, its retries included, de
    the same kind belongs to that task. One later than the task's closing needs a new filing, because the fix did
    not hold. Filing tells the two apart by comparing the pin's last divergence with the closing time it reads,
    and at once clears the task of a pin that needs a new one. The task store keeps no closing time: a closed
-   task's last write stands for it, which is never earlier, so a pin can lift late but not early. A pin whose
-   task was created and closed before filing read its ticket gets that task too, and is then judged the same way.
+   task's last write stands for it, which is never earlier, so a pin can lift late but not early, and filing
+   itself writes to no closed task. A pin whose task was created and closed before filing read its ticket gets
+   that task too, and is then judged the same way.
 3. A task is filed for an agent to debug and fix at the root, carrying the kind, the recording's trace and the
    failing run's, or which of them does not exist. One open task per kind and program or script. The traces are
    what each side observed. The task tells how they differ, within a bound, and names a file with both whole,
@@ -473,9 +474,9 @@ summary task, or in one for each of the two when both have some left over; their
 the same rule. What a summary lists waits for that summary's ticket, on a later day too, and gets no task of its
 own meanwhile. A later divergence of a listed kind and program belongs to it while it is open. When the curator
 folds a summary into another open task, that task is the summary, and the list is added to its text without
-replacing any. If more than 1% of a class and at least three units are pinned, or the cap is reached twice in a
-week, one level-1 escalation is raised and the class is inhibited until fewer are pinned and a week has passed
-without the cap.
+replacing any. A summary that has closed lists no more: what is over the ten after that goes into a new one. If
+more than 1% of a class and at least three units are pinned, or the cap is reached twice in a week, one level-1
+escalation is raised and the class is inhibited until fewer are pinned and a week has passed without the cap.
 
 **Telling Leo.** A change of a class's state files one record at level 2, the only level that reaches Leo, with the
 counts it rests on. It asks for nothing and can be closed unread.

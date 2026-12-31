@@ -23,7 +23,7 @@ from shared.testing_mcp_stub import StubMcpServer
 __all__ = ['FILED_AT', 'FakeTaskServer']
 
 FINDING_KEY = 'x_finding_key'
-#: The updatedAt of a task nothing has written since it was seeded or created.
+#: The instant every write has when the test gives the fake no clock.
 FILED_AT = datetime(2026, 1, 1, tzinfo=UTC)
 _DEFAULT_LIMIT = 50
 
@@ -39,12 +39,14 @@ class _Ticket:
 class FakeTaskServer:
     """Tasks ``{id: {id, status, title, description, priority, metadata, updatedAt}}`` and the tickets
     that create them. A task a submission created is in the store of the project_root it named, and
-    no other project's calls see it; a seeded task is in every store unless seeded into one.
+    no other project's calls see it; a seeded task is in every store unless seeded into one. As in the
+    real store, every write of a task moves its updatedAt, to what *clock* says.
 
     Thread-safe: the stub answers each request on its own handler thread.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, clock: Callable[[], datetime] = lambda: FILED_AT) -> None:
+        self.clock = clock
         self._lock = threading.Lock()
         self._tasks: dict[str, dict[str, Any]] = {}
         self._roots: dict[str, str | None] = {}
@@ -88,9 +90,9 @@ class FakeTaskServer:
                  **({} if details is None else {'details': details})}, project_root,
             )
 
-    def set_status(self, task_id: str, status: str, at: datetime = FILED_AT) -> None:
+    def set_status(self, task_id: str, status: str, at: datetime | None = None) -> None:
         with self._lock:
-            self._tasks[task_id].update(status=status, updatedAt=_wire_time(at))
+            self._tasks[task_id].update(status=status, updatedAt=_wire_time(self.clock() if at is None else at))
 
     def remove(self, task_id: str) -> None:
         with self._lock:
@@ -253,6 +255,7 @@ class FakeTaskServer:
         if 'details' in arguments:
             before = task.get('details') if arguments.get('text_mode', 'replace') == 'append' else None
             task['details'] = f'{before}\n\n{arguments["details"]}' if before else arguments['details']
+        task['updatedAt'] = _wire_time(self.clock())
         return copy.deepcopy(task)
 
     # --- internals ------------------------------------------------------------
@@ -280,7 +283,7 @@ class FakeTaskServer:
 
     def _add_task(self, task: dict[str, Any], project_root: str | None) -> str:
         task_id = str(next(self._task_ids))
-        self._tasks[task_id] = {'id': task_id, **task, 'updatedAt': _wire_time(FILED_AT)}
+        self._tasks[task_id] = {'id': task_id, **task, 'updatedAt': _wire_time(self.clock())}
         self._roots[task_id] = project_root
         return task_id
 

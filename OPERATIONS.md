@@ -840,11 +840,12 @@ that stays `not filed` has its reason in the orchestrator's log, as one of four
 warnings: `verify_cache.units.not_filed` (its task was not filed, or its ticket
 is not decided yet), `verify_cache.units.no_dark_factory_root` (dark-factory's
 checkout was not found), `verify_cache.units.not_listed` (the day's summary
-could not be told of it) and `verify_cache.units.filing_failed` (the whole pass
-raised). The field is null for a verdict with no session record, a remote one
-included, and absent from rows written before the field. The verdict's complete
-test-unit reports are admitted to the store citing this row, since an
-implement-phase red writes no `workflow_verify` row.
+could not be told of it, or has closed, and the next pass files another) and
+`verify_cache.units.filing_failed` (the whole pass raised). The field is null
+for a verdict with no session record, a remote one included, and absent from
+rows written before the field. The verdict's complete test-unit reports are
+admitted to the store citing this row, since an implement-phase red writes no
+`workflow_verify` row.
 
 `task_verify_green_after_red` (`GreenAfterRed.event_data`) carries
 `green_event_id` (the green `workflow_verify` row), `red_event_id`, `red_sha`,

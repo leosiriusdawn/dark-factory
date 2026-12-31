@@ -552,6 +552,18 @@ class TestTicketStatuses:
         assert keyed.task_id == target
         assert len(fake.calls('submit_task')) == 1
 
+    @pytest.mark.asyncio
+    async def test_a_combine_adds_the_key_to_a_target_that_has_closed(self, tmp_path: Path) -> None:
+        """The key is all that keeps this instrument, whose caller follows no task, from filing the row again."""
+        fake = FakeTaskServer()
+        row = self._row()
+        target = fake.seed('done', {})
+        fake.script_next_ticket(_key(row), {'status': 'combined', 'task_id': target})
+
+        await self._attempts(fake, tmp_path, [row], 0)
+
+        assert fake.task(target)['metadata']['x_finding_key'] == [_key(row)]
+
     @pytest.mark.parametrize(('status', 'reason'), [
         ('refused', 'premise_cancelled'), ('cancelled', 'user_cancelled'),
     ])
@@ -1525,6 +1537,25 @@ class TestTestUnitDivergences:
         assert fake.task(target)['details'] == 'another plan\n\n- scripts/0.sh\n- scripts/1.sh'
         assert len(fake.calls('submit_task')) == 1
         assert len(fake.calls('resolve_ticket')) == 3
+
+    @pytest.mark.defect('review:15452:bcce20b45bcd')
+    @pytest.mark.parametrize('closed', sorted(TERMINAL))
+    @pytest.mark.asyncio
+    async def test_a_closed_task_the_ticket_was_folded_into_is_told_and_left_unwritten(
+        self, tmp_path: Path, closed: TaskStatus,
+    ) -> None:
+        fake = FakeTaskServer()
+        summary, rows = self._covered_rows()
+        target = fake.seed(closed, {'x_finding_key': ['fk-aaaaaaaaaaaa']}, details='another plan')
+        before = fake.task(target)
+        fake.script_next_ticket(_key(summary), {'status': 'combined', 'task_id': target})
+
+        with fake.serve() as server:
+            filed = await self._file(server.url, [summary], self._divergence_run(tmp_path))
+
+        assert [(outcome.state, outcome.task_id) for outcome in filed.outcomes] == [(FilingState.FILED, target)]
+        assert fake.task(target) == before
+        assert fake.calls('update_task') == ()
 
     @pytest.mark.asyncio
     async def test_a_dropped_ticket_drops_what_its_row_covers_until_the_drop_lapses(self, tmp_path: Path) -> None:
