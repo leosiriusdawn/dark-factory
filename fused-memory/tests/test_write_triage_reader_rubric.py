@@ -620,6 +620,44 @@ class TestTheStoredRule:
             self._derive({}, supersedes_target=True)
 
 
+class TestAStoredWriteWhoseRecordCarriesItsDisputeMark:
+    @pytest.mark.parametrize(('vote', 'triage', 'status_quo', 'conflict'), [
+        ({'conflict': 'YES'}, set(), {'orphaned_conflict'}, True),
+        ({'home': 'NO', 'conflict': 'NO'}, {'false_conflict'}, set(), False),
+        (_HOME_MORE, {'false_conflict'}, set(), False),
+        (_HOME_FLAT, {'false_conflict', 'duplicate_clutter'}, {'duplicate_clutter'}, False),
+    ])
+    def test_a_true_dispute_is_told_and_a_false_one_is_charged(
+        self, vote: dict[str, str], triage: set[str], status_quo: set[str], conflict: bool,
+    ) -> None:
+        result = _decided(_derive('stored', vote, disputed_id='p'))
+        assert result.triage_cells == triage
+        assert result.status_quo_cells == status_quo
+        assert result.conflict is conflict
+
+    @pytest.mark.parametrize(
+        'vote', [{'conflict': 'YES'}, {'home': 'NO', 'conflict': 'NO'}, _HOME_MORE, _HOME_FLAT],
+    )
+    def test_the_mark_asks_the_raters_nothing_more(self, vote: dict[str, str]) -> None:
+        marked = _decided(_derive('stored', vote, disputed_id='p'))
+        assert marked.consumed == _decided(_derive('stored', vote)).consumed
+
+    def test_another_unmarked_record_it_conflicts_with_is_still_orphaned(self) -> None:
+        result = _decided(_mod().derive('stored', {
+            'p': _judged('p', {'conflict': 'YES'}), 'q': _judged('q', {'conflict': 'YES'}),
+        }, disputed_id='p'))
+        assert result.triage_cells == {'orphaned_conflict'}
+
+    @pytest.mark.parametrize('outcome', ['restated', 'amended', 'contested'])
+    def test_an_attached_write_marks_no_record(self, outcome: str) -> None:
+        with pytest.raises(ValueError, match=f"disputed_id 'p'.*{outcome}"):
+            _derive(outcome, {'conflict': 'YES'}, disputed_id='p')
+
+    def test_a_record_the_write_is_not_judged_against_is_refused(self) -> None:
+        with pytest.raises(ValueError, match="disputed_id 'z'.*'p'"):
+            _derive('stored', {'conflict': 'YES'}, disputed_id='z')
+
+
 class TestDecisiveness:
     def _gaps(self, result: Any) -> list[tuple[str, str, str]]:
         assert isinstance(result, _mod().Incomplete), result

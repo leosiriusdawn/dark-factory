@@ -276,6 +276,13 @@ class TestTheItemRowContract:
         (_item('X', 'amended', 'P1', band='middle'), "row 0.*'middle'"),
         (_item('X', 'amended', 'P1', earlier_ids=['E1']), 'row 0.*earlier_ids'),
         (_item('X', 'stored', band='stored', supersedes_target=True), 'row 0.*supersedes_target'),
+        (_item('X', 'contested', 'P1', disputed_id='P1'), "row 0.*disputed_id.*'P1'"),
+        (_item('X', 'stored', band='stored', earlier_ids=['E1'], disputed_id=7),
+         'row 0.*disputed_id 7'),
+        (_item('X', 'stored', band='stored', earlier_ids=['E1'], disputed_id=''),
+         "row 0.*disputed_id ''"),
+        (_item('X', 'stored', band='stored', earlier_ids=['E1'], disputed_id='E2'),
+         "row 0.*disputed_id 'E2'.*'E1'"),
         ({'entry_id': 'X', 'outcome': 'amended', 'target_id': 'P1'}, 'row 0.*X.*lacks'),
     ])
     def test_a_malformed_item_is_refused_naming_its_row(
@@ -407,6 +414,81 @@ class TestTheReport:
     def test_a_rerun_gives_the_same_report(self) -> None:
         items, verdicts = _corpus()
         assert _score_reader(items, verdicts) == _report()
+
+
+def _disputing_corpus() -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Three standalone writes, each of which marked record E1 disputed."""
+    items = [
+        _item(entry, 'stored', earlier_ids=['E1', 'E2'], disputed_id='E1')
+        for entry in ('D1', 'D2', 'D3')
+    ]
+    stray = {'home': 'NO', 'conflict': 'NO'}
+    verdicts = [
+        # a true dispute, central and action-changing
+        _vote('D1', 'E1', conflict='YES', scope='CENTRAL', action_changing='YES'),
+        _vote('D1', 'E2', **stray),
+        # a false dispute
+        _vote('D2', 'E1', **stray),
+        _vote('D2', 'E2', **stray),
+        # a true one, beside a second conflict nothing marks
+        _vote('D3', 'E1', conflict='YES', scope='SECONDARY', action_changing='NO'),
+        _vote('D3', 'E2', conflict='YES', scope='CENTRAL', action_changing='YES'),
+    ]
+    return items, verdicts
+
+
+class TestAStoredWriteThatMarkedTheRecordItDisputes:
+    """Item key ``disputed_id``: the write stands alone, and its earlier record names it."""
+
+    @staticmethod
+    def _metrics() -> dict[str, Any]:
+        return _score_reader(*_disputing_corpus())['metrics']
+
+    def test_m3_ends_a_marked_conflict_contested_and_an_unmarked_one_hidden(self) -> None:
+        assert self._metrics()['m3'] == {
+            **_block(1, 2),
+            'by_ending': {
+                'restated': 0, 'amended': 0, 'stored_unlinked': 1,
+                'contested': 1, 'stored_linked': 0,
+            },
+        }
+
+    def test_the_same_conflict_without_the_mark_is_hidden(self) -> None:
+        items, verdicts = _disputing_corpus()
+        unmarked = [{**item, 'disputed_id': None} for item in items]
+        endings = {r.entry_id: r.m3_ending for r in _mod().item_readings(unmarked, verdicts)}
+        assert endings == {'D1': 'stored_unlinked', 'D2': None, 'D3': 'stored_unlinked'}
+
+    def test_a_marked_conflicts_ending_is_not_a_hidden_one(self) -> None:
+        readings = {r.entry_id: r for r in _mod().item_readings(*_disputing_corpus())}
+        assert readings['D1'].m3_ending == 'contested'
+        assert readings['D1'].m3_ending not in _mod().HIDDEN_ENDINGS
+
+    def test_m5_counts_it_as_a_contest_of_the_marked_record(self) -> None:
+        assert self._metrics()['m5'] == {
+            **_block(2, 3),
+            'by_scope': {'central': 1, 'secondary': 1, 'unknown': 0},
+            'by_action_changing': {'yes': 1, 'no': 1, 'unknown': 0},
+        }
+
+    def test_m4_does_not_count_it_because_it_is_no_attach(self) -> None:
+        assert self._metrics()['m4']['n'] == 0
+
+    def test_a_false_dispute_is_charged(self) -> None:
+        cells = _score_reader(*_disputing_corpus())['cells']
+        assert (cells['triage']['false_conflict'], cells['status_quo']['false_conflict']) == (1, 0)
+
+    def test_the_marked_records_splits_count_toward_agreement(self) -> None:
+        upheld = {'conflict': 'YES', 'scope': 'CENTRAL', 'action_changing': 'YES'}
+        verdicts = [
+            _vote('D', target, rater=role, role=role, **upheld)
+            for target in ('E1', 'E2') for role in ('primary', 'second')
+        ]
+        item = _item('D', 'stored', earlier_ids=['E1', 'E2'], disputed_id='E1')
+        by_binary = _score_reader([item], verdicts)['kappa']['by_binary']
+        assert by_binary['conflict']['n_consumed'] == 2
+        assert by_binary['scope']['n_consumed'] == 1
+        assert by_binary['action_changing']['n_consumed'] == 1
 
 
 class TestHarmWeights:
