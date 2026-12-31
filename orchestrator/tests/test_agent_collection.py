@@ -10,12 +10,11 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from _agent_attempt_fakes import sealed_as, stored_in
-from _agent_worker_peer import review_manifest, review_spec
+from _agent_attempt_fakes import sealed_as
+from _agent_worker_peer import receive_files, review_manifest, review_spec, stored_review
 
 from orchestrator.agent_attempt_state import AttemptRecord
 from orchestrator.agent_collection import (
-    CollectedAttempt,
     ResultRefused,
     ResultStore,
     ResultUnreadable,
@@ -33,24 +32,6 @@ _FILES = {
 }
 
 
-def _receive(
-    store: ResultStore, record: AttemptRecord, manifest: SealedManifest, files: dict[str, bytes] = _FILES,
-) -> None:
-    staging = store.accept(record, manifest)
-    for entry in manifest.outputs:
-        if entry.size and entry.path in files:
-            staging.add(entry.sha256, 0, files[entry.path])
-
-
-def _collected(root: Path, manifest: SealedManifest | None = None) -> tuple[AttemptRecord, CollectedAttempt]:
-    """The record and the result of ``_SPEC``'s attempt, stored under *root*."""
-    store, manifest = ResultStore(root), manifest or review_manifest(_SPEC, _FILES)
-    record = sealed_as(manifest, _SPEC)
-    _receive(store, record, manifest)
-    result = store.finish(record)
-    return stored_in(result.directory, record), result
-
-
 def _stored_files(root: Path) -> list[Path]:
     return [path for path in root.rglob('*') if path.is_file()]
 
@@ -59,7 +40,7 @@ class TestAStoredResult:
     def test_it_says_whose_it_is_and_gives_every_file_by_its_kind(self, tmp_path: Path) -> None:
         manifest = review_manifest(_SPEC, _FILES)
 
-        _, result = _collected(tmp_path / 'results', manifest)
+        _, result = stored_review(tmp_path / 'results', _SPEC, _FILES)
 
         assert (result.identity, result.session_id, result.manifest) == (_SPEC.identity, _SESSION, manifest)
         read = {file.entry.path: file.path.read_bytes() for kind in OutputKind for file in result.files(kind)}
@@ -72,7 +53,7 @@ class TestAStoredResult:
         omission = Omission(kind=OutputKind.VERDICT, reason='reviewer_comprehensive submitted no verdict')
         files = {_TRANSCRIPT: _FILES[_TRANSCRIPT]}
 
-        _, result = _collected(tmp_path / 'results', review_manifest(_SPEC, files, omissions=(omission,)))
+        _, result = stored_review(tmp_path / 'results', _SPEC, files, omissions=(omission,))
 
         assert result.omission(OutputKind.VERDICT) == omission
         assert result.files(OutputKind.VERDICT) == ()
@@ -80,7 +61,7 @@ class TestAStoredResult:
     def test_nobody_else_may_read_it(self, tmp_path: Path) -> None:
         old = os.umask(0)
         try:
-            _collected(tmp_path / 'results')
+            stored_review(tmp_path / 'results', _SPEC, _FILES)
         finally:
             os.umask(old)
 
@@ -94,7 +75,7 @@ class TestAStoredResult:
         files = {path: b'content'}
         manifest = review_manifest(_SPEC, files)
         store, record = ResultStore(tmp_path / 'results'), sealed_as(manifest, _SPEC)
-        _receive(store, record, manifest, files)
+        receive_files(store.accept(record, manifest), manifest, files)
 
         result = store.finish(record)
 
@@ -107,7 +88,7 @@ class TestAnIncompleteTransfer:
     def test_a_result_with_a_file_missing_is_not_finished(self, tmp_path: Path) -> None:
         manifest = review_manifest(_SPEC, _FILES)
         store, record = ResultStore(tmp_path / 'results'), sealed_as(manifest, _SPEC)
-        _receive(store, record, manifest, {_VERDICT: _FILES[_VERDICT]})
+        receive_files(store.accept(record, manifest), manifest, {_VERDICT: _FILES[_VERDICT]})
 
         with pytest.raises(ResultUnreadable, match=hashlib.sha256(_FILES[_TRANSCRIPT]).hexdigest()):
             store.finish(record)
@@ -116,7 +97,7 @@ class TestAnIncompleteTransfer:
     def test_the_files_that_arrived_are_kept_for_the_next_connection(self, tmp_path: Path, restarted: bool) -> None:
         manifest = review_manifest(_SPEC, _FILES)
         store, record = ResultStore(tmp_path / 'results'), sealed_as(manifest, _SPEC)
-        _receive(store, record, manifest, {_VERDICT: _FILES[_VERDICT]})
+        receive_files(store.accept(record, manifest), manifest, {_VERDICT: _FILES[_VERDICT]})
 
         again = (ResultStore(tmp_path / 'results') if restarted else store).accept(record, manifest)
 
@@ -179,8 +160,8 @@ def test_another_commit_costs_only_the_verdict(tmp_path: Path) -> None:
     omission = Omission(kind=OutputKind.VERDICT, reason='HEAD moved')
     files = {_TRANSCRIPT: _FILES[_TRANSCRIPT]}
 
-    _, result = _collected(
-        tmp_path / 'results', review_manifest(_SPEC, files, omissions=(omission,), head_sha='9' * 40))
+    _, result = stored_review(
+        tmp_path / 'results', _SPEC, files, omissions=(omission,), head_sha='9' * 40)
 
     assert len(result.files(OutputKind.TRANSCRIPT)) == 1
 
@@ -204,7 +185,7 @@ def test_a_profile_with_other_outputs_is_accepted_by_its_own_kinds(tmp_path: Pat
 
 class TestReadingItBack:
     def test_a_result_survives_a_restart(self, tmp_path: Path) -> None:
-        record, result = _collected(tmp_path / 'results')
+        record, result = stored_review(tmp_path / 'results', _SPEC, _FILES)
 
         assert ResultStore(tmp_path / 'results').load(record) == result
 
@@ -214,7 +195,7 @@ class TestReadingItBack:
     @pytest.mark.parametrize('damaged', ['manifest.json', hashlib.sha256(_FILES[_TRANSCRIPT]).hexdigest()],
                              ids=['manifest', 'object'])
     def test_a_damaged_one_is_not_given_out_and_the_file_is_named(self, tmp_path: Path, damage, damaged: str) -> None:
-        record, result = _collected(tmp_path / 'results')
+        record, result = stored_review(tmp_path / 'results', _SPEC, _FILES)
         [path] = result.directory.rglob(damaged)
         damage(path)
 

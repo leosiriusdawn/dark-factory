@@ -14,15 +14,18 @@ from types import MappingProxyType
 from typing import Any, TypeVar
 
 import pytest
-from _agent_attempt_fakes import WORKER, manifest
+from _agent_attempt_fakes import WORKER, manifest, sealed_as, stored_in
 from _git_fixtures import RepoSeed, seed_repo
 from _scene_git import git
 from shared.backends import Backend
 from shared.billing_mode import BillingMode
 from shared.testing_sandbox import fake_sandbox_probes
 
+from orchestrator.agent_attempt_state import AttemptRecord
+from orchestrator.agent_collection import CollectedAttempt, ResultStore
 from orchestrator.agent_execution import AgentAttemptSpec, AttemptIdentity, LaunchInputs, RemotePins
 from orchestrator.agent_frame_stream import FrameStream
+from orchestrator.agent_object_staging import ObjectStaging
 from orchestrator.agent_protocol import (
     Chunk,
     Collect,
@@ -61,7 +64,7 @@ from orchestrator.session_mcp_registration import required_session_servers
 
 __all__ = [
     'NO_INPUTS', 'PLAN_TEXT', 'Checkouts', 'Controller', 'InProcessWorker', 'Peer', 'WorkerHost', 'connected_streams',
-    'input_objects', 'review_manifest', 'review_spec', 'seal_review', 'worker_host',
+    'input_objects', 'receive_files', 'review_manifest', 'review_spec', 'seal_review', 'stored_review', 'worker_host',
 ]
 
 NO_INPUTS = InputManifest(entries=())
@@ -224,6 +227,24 @@ def seal_review(attempt: StoredAttempt, files: Mapping[str, bytes], **overrides:
     sealed = review_manifest(attempt.spec(), files, **overrides)
     attempt.seal(sealed)
     return sealed
+
+
+def receive_files(staging: ObjectStaging, sealed: SealedManifest, files: Mapping[str, bytes]) -> None:
+    """Put those of *sealed*'s outputs that *files* holds, by path, into *staging*."""
+    for entry in sealed.outputs:
+        if entry.size and entry.path in files:
+            staging.add(entry.sha256, 0, files[entry.path])
+
+
+def stored_review(
+    root: Path, spec: AgentAttemptSpec, files: Mapping[str, bytes], **overrides: Any,
+) -> tuple[AttemptRecord, CollectedAttempt]:
+    """The record and the result of *spec*'s review, stored under *root*; see ``review_manifest``."""
+    store, sealed = ResultStore(root), review_manifest(spec, files, **overrides)
+    record = sealed_as(sealed, spec)
+    receive_files(store.accept(record, sealed), sealed, files)
+    result = store.finish(record)
+    return stored_in(result.directory, record), result
 
 
 @dataclass(frozen=True)
