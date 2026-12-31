@@ -361,6 +361,7 @@ class TriageController:
                     checks=SeparationChecks(
                         store, duplicate_probe=mem0_duplicate_probe(memory_service),
                         reader=related_note_reader(journal.related_note_index_store(), memory_service), clock=clock,
+                        lookup_seconds=config.triage_rollout.store_deadline_seconds,
                     ),
                     latency=latency,
                 ),

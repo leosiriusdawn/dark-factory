@@ -80,7 +80,7 @@ logger = logging.getLogger(__name__)
 
 _T = TypeVar('_T')
 
-#: Each check is a search and up to three reads of the stores live traffic uses, so one tick takes few.
+#: Each check is a search and up to two reads of the stores live traffic uses, so one tick takes few.
 SEPARATIONS_PER_TICK = 8
 
 

@@ -4,6 +4,7 @@
 ``ShadowMem0`` at the Mem0 backend seam, and the journal's related-note index.
 """
 
+import asyncio
 import logging
 from collections.abc import AsyncIterator
 from dataclasses import dataclass
@@ -26,6 +27,7 @@ from _triage_observer_fixtures import (
 )
 
 from fused_memory.memory_metadata import RelatedNoteReference
+from fused_memory.server.related_notes import CANDIDATES_PER_EARLIER
 from fused_memory.server.triage_duplicates import mem0_duplicate_probe
 from fused_memory.server.triage_separation_checks import (
     CheckCounts,
@@ -108,6 +110,7 @@ async def rig(tmp_path: Path, mock_config, build_memory_service) -> AsyncIterato
                 duplicate_probe=mem0_duplicate_probe(service),
                 reader=related_note_reader(journal.related_note_index_store(), service),
                 clock=SettableClock(NOW),
+                lookup_seconds=5.0,
             ),
         )
     finally:
@@ -175,6 +178,28 @@ class TestReadable:
         assert shown is not None and shown.readable is True
         assert unshown is not None and unshown.readable is False
 
+    @pytest.mark.asyncio
+    async def test_a_preview_that_newer_notes_crowd_out_of_the_reply_is_still_readable(self, rig: Rig):
+        crowd = CANDIDATES_PER_EARLIER + 2
+        for minute in range(crowd):
+            await rig.previewed(f'n{minute}', minute)
+
+        counts = await rig.checks.run(crowd)
+
+        assert counts == CheckCounts(checked=crowd, duplicates=0, unreadable=0, failed=0)
+        checks = [await rig.check(f'n{minute}') for minute in range(crowd)]
+        assert [check and check.readable for check in checks] == [True] * crowd
+
+    @pytest.mark.asyncio
+    async def test_a_preview_moved_under_a_parent_is_not_readable(self, rig: Rig):
+        moved = await rig.previewed('a', 5)
+        rig.mem0.points[moved].update(CHILD)
+
+        await rig.checks.run(10)
+
+        check = await rig.check('a')
+        assert check is not None and check.readable is False
+
 
 class TestContainment:
     @pytest.mark.asyncio
@@ -220,3 +245,48 @@ class TestContainment:
         assert [await rig.check(tag) is None for tag in ('c', 'a', 'b')] == [False, False, True]
         assert (await rig.checks.run(2)).checked == 1
         assert await rig.checks.run(2) == CheckCounts(checked=0, duplicates=0, unreadable=0, failed=0)
+
+    @pytest.mark.asyncio
+    async def test_lookups_that_keep_failing_do_not_hold_up_later_separations(
+        self, rig: Rig, monkeypatch: pytest.MonkeyPatch,
+    ):
+        search = rig.mem0.search
+        failing = {rig.pair(tag).child_text for tag in ('x', 'y')}
+
+        async def failing_search(query: str, *args: Any, **kwargs: Any) -> Any:
+            if query in failing:
+                raise ConnectionError('no search')
+            return await search(query, *args, **kwargs)
+
+        monkeypatch.setattr(rig.mem0, 'search', failing_search)
+        for minute, tag in enumerate(('x', 'y', 'a', 'b', 'c'), start=1):
+            await rig.separation(tag, minute, stored=CHILD)
+
+        passes = [await rig.checks.run(2) for _ in range(3)]
+
+        assert [(counts.checked, counts.failed) for counts in passes] == [(0, 2), (2, 0), (1, 1)]
+        monkeypatch.undo()
+        assert (await rig.checks.run(2)).checked == 2
+        assert await rig.store.unchecked_separations(10) == ()
+
+    @pytest.mark.asyncio
+    @pytest.mark.timing(reason='the per-lookup deadline cutting a hung lookup is the behaviour under test')
+    async def test_a_hung_lookup_costs_one_slot_not_the_pass(self, rig: Rig):
+        async def hangs_on_one(project_id: str, content: str, **_kwargs: Any) -> bool:
+            if content == rig.pair('hung').child_text:
+                await asyncio.Event().wait()
+            return False
+
+        async def reads_back(_found: Any) -> bool:
+            return True
+
+        checks = SeparationChecks(
+            rig.store, duplicate_probe=hangs_on_one, reader=reads_back, clock=SettableClock(NOW), lookup_seconds=0.2,
+        )
+        for minute, tag in enumerate(('hung', 'fine'), start=1):
+            await rig.separation(tag, minute, stored=CHILD)
+
+        counts = await checks.run(2)
+
+        assert (counts.checked, counts.failed) == (1, 1)
+        assert [await rig.check(tag) is None for tag in ('hung', 'fine')] == [True, False]

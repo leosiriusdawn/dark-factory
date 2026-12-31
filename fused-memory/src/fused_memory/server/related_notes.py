@@ -462,6 +462,26 @@ async def decorate_related_notes(
     )
 
 
+#: The index rows searched for one note beside its earlier record.
+_NOTE_LOOKUP_ROWS = 1000
+
+
+async def note_may_be_shown(
+    project_id: str, source_id: str, earlier_id: str, *, index: RelatedNoteIndex, store: RelatedNoteStore,
+) -> bool:
+    """Whether a read of *earlier_id* may show *source_id* beside it, by the live reads' own :func:`validate`.
+
+    A note that newer ones crowd out of a reply still may be shown: the display
+    limits say how many notes fit, not which are readable. Any fault propagates.
+    """
+    rows = await index.related_note_sources(project_id, [earlier_id], per_earlier=_NOTE_LOOKUP_ROWS)
+    row = next((row for row in rows.get(earlier_id, ()) if row.source_id == source_id), None)
+    if row is None:
+        return False
+    records = await store.get_memories_by_ids(project_id, [source_id, earlier_id])
+    return validate(row, records, project_id=project_id).stale is None
+
+
 @dataclass(frozen=True, slots=True)
 class DecoratedReply:
     """What a read tool returns: *entries*, and ``{'error_type'}`` when a fault omitted the previews."""

@@ -85,7 +85,10 @@ async def _reads_back(_found: UncheckedSeparation) -> bool:
 
 def _checks(rig: WorkerRig, duplicate_probe: DuplicateProbe = _no_duplicate) -> SeparationChecks:
     """The real check pass over the rig's store; the lookups behind it are the doubles."""
-    return SeparationChecks(rig.store, duplicate_probe=duplicate_probe, reader=_reads_back, clock=rig.clock)
+    return SeparationChecks(
+        rig.store, duplicate_probe=duplicate_probe, reader=_reads_back, clock=rig.clock,
+        lookup_seconds=CONFIG.store_deadline_seconds,
+    )
 
 
 def _latency(rig: WorkerRig, **kwargs: Any) -> LatencyLog:
