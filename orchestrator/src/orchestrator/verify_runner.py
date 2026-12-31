@@ -1198,9 +1198,8 @@ class LocalRunner:
         config, not from the spec (by design). The one per-dispatch fact it reads
         off the spec is ``retry``, handed to ``run_scoped`` only when set, since a
         pool calls a runner with nothing else per dispatch.  RemoteRunner (defined below in this
-        module) is now the spec consumer for off-host dispatch — it serialises
-        the spec via ``spec_to_json(spec)`` and ships it as the ``--spec``
-        argument to ``orchestrator verify-merge`` over ssh.
+        module) is the spec consumer for off-host dispatch: it ships
+        ``spec_to_json(spec)`` to ``orchestrator verify-merge`` over ssh.
         """
         options_when_set: dict[str, Any] = {} if self._narrow_gate is None else {'narrow_gate': self._narrow_gate}
         if self._chain_task_ids is not None:
