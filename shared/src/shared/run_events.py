@@ -1389,6 +1389,14 @@ class EventType(StrEnum):
     #   outcome:         started | put_back | nothing_picked
     reserve_slot_wait = 'reserve_slot_wait'
 
+    # The run loop opened its slot pools (run_slots.py).  Emitted once per
+    # process, so a dry run, or a start that fails before the loop, writes
+    # none.  Read by scripts/allowance_reserve_report.py.  task_id is None.
+    # data keys: {slots}
+    #   slots: the general pool's size, config.max_concurrent_tasks, which
+    #          changes only at a restart
+    run_slots_opened = 'run_slots_opened'
+
     # Per-tick latency breakdown for Scheduler.acquire_next, emitted once at
     # the END of every tick (including the ones that dispatch nothing) from a
     # `finally`, so a tick that short-circuits out of the phase loop is

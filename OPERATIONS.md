@@ -8410,7 +8410,9 @@ listed too (ruling 2026-10-06: never disabled or commented out).
   `invalid`, with the next reset and release), `reserve_wait_started` and
   `reserve_wait_ended`, `reserve_served`, `reserve_schedule_drift` and
   `reserve_account_unavailable`. In the orchestrator's event store:
-  `dispatch_reserve_hold` and `reserve_slot_wait`.
+  `dispatch_reserve_hold`, `reserve_slot_wait` and `run_slots_opened`, one row
+  per process start with its general slot count, which the report's
+  "every slot held" is measured against.
 
 Check what the live file says, from the repo root. It prints the details the
 `reserve_config` event records (state, reason, next reset, release time), or

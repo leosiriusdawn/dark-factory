@@ -379,7 +379,7 @@ from orchestrator.review_phase1 import run_phase1
 from orchestrator.review_trigger import ReviewTrigger
 from orchestrator.reviewer_fingerprint import reviewer_config_fingerprint
 from orchestrator.run_reports import HarnessReport, TaskReport
-from orchestrator.run_slots import DispatchScope, RunSlots
+from orchestrator.run_slots import DispatchScope, RunSlots, run_slots_event_data
 from orchestrator.run_store import RunExitReason, RunStore
 from orchestrator.scheduled_deploy_settle import ScheduledDeploySettler
 from orchestrator.scheduler import (
@@ -3878,6 +3878,10 @@ class Harness:
             general_run_slots = self.config.max_concurrent_tasks
             slots = RunSlots(general_run_slots, self.config.main_health_fix_reserved_slots)
             self._api_health.attach_general_run_slots(general_run_slots)
+            if self.event_store is not None:
+                self.event_store.emit(
+                    EventType.run_slots_opened, data=run_slots_event_data(general_run_slots),
+                )
 
             slot_wait: SlotWait | None = None
             # The startup pass has just swept stranded tasks; a launched slot
