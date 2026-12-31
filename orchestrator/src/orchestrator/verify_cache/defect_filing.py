@@ -1,8 +1,9 @@
-"""Turn lane instruments' finding rows into tasks, slowly and never twice for one open site.
+"""Turn instruments' finding rows into tasks, slowly and never twice for one open site.
 
 Spec: plans/verify-result-cache-prd-a7-per-test.md A7.4 and A7.20;
 docs/quality-findings-contract.md §13; docs/test-cost-classes.md for the
-cost-class cadence.
+cost-class cadence; plans/verify-result-cache-prd-a8-recorded-runs.md A8.6 for
+the test-unit cache, whose rows units/filing.py makes.
 """
 
 from __future__ import annotations
@@ -12,16 +13,19 @@ import json
 from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from enum import StrEnum
 from pathlib import Path
 from typing import Any, BinaryIO, NamedTuple, Protocol, TypeVar
 
+from shared.filing_origin import FILED_FROM_PROJECT_KEY
 from shared.finding_key import finding_key, normalise_anchor
+from shared.project_id import project_id_for_root
 from shared.safe_io import atomic_write_text, load_json_or_warn
-from shared.task_statuses import TaskStatus
+from shared.task_statuses import TERMINAL, TaskStatus
 
 from orchestrator.curator_submit import submit_task_batch
+from orchestrator.verify_cache.modes import TestUnitClass
 from orchestrator.verify_cache.task_server import (
     CALL_TIMEOUT_SECS,
     NO_REPLY,
@@ -48,20 +52,43 @@ _LISTED_TESTS = 20
 _T = TypeVar('_T')
 
 _CHILD_PREFIX = 'child:'
-_RESERVED_PREFIXES = ('slug:', _CHILD_PREFIX)
+_SLUG_PREFIX = 'slug:'
+_TEST_UNIT_PREFIX = 'test-unit:'
+_RESERVED_PREFIXES = (_SLUG_PREFIX, _CHILD_PREFIX, _TEST_UNIT_PREFIX)
+
+
+class TaskStore(StrEnum):
+    """Whose task store an instrument's tasks go into: the project it ran for, or dark-factory's."""
+
+    PROJECT = 'project'
+    DARK_FACTORY = 'dark_factory'
 
 
 class Instrument(StrEnum):
-    """A lane command that files defect rows; the value is its name and the tasks' source."""
+    """What files defect rows, a lane command or a dispatcher's verify; the value is its name and the
+    tasks' source. A dispatcher files its test-unit divergences by two, one per task store."""
 
     REPORT = 'verify-cache-report'
     CENSUS = 'verify-cache-env-census'
     COST_CLASS_CADENCE = 'cost-class-cadence'
+    TEST_UNITS_CACHE = 'verify-units-cache'
+    TEST_UNITS_PROJECT = 'verify-units-project'
 
     @property
-    def refiles_done(self) -> bool:
-        """Whether a key whose every carrying task is done is filed again (§8 step 1c), not kept (§13 departure 3)."""
-        return _INSTRUMENT_FACTS[self].refiles_done
+    def files_into(self) -> TaskStore:
+        return _INSTRUMENT_FACTS[self].files_into
+
+    @property
+    def refiled_after(self) -> frozenset[TaskStatus]:
+        """The statuses that free a key: one whose every carrying task has one of them is filed again
+        (§8 step 1c). A task of any other status keeps its key (§13 departure 3)."""
+        return _INSTRUMENT_FACTS[self].refiled_after
+
+    @property
+    def caller_counts(self) -> bool:
+        """Whether the caller counts what was filed and gives each attempt what is left as its cap, so a
+        filing shuts no window."""
+        return _INSTRUMENT_FACTS[self].caller_counts
 
     @property
     def drops_lapse(self) -> bool:
@@ -82,22 +109,33 @@ class Instrument(StrEnum):
 
 
 class _InstrumentFacts(NamedTuple):
-    refiles_done: bool
+    refiled_after: frozenset[TaskStatus]
     drops_lapse: bool
     spec_doc: str
     spec_section: str | None = None
+    files_into: TaskStore = TaskStore.PROJECT
+    caller_counts: bool = False
 
 
 _VERIFY_CACHE_SPEC_DOC = 'plans/verify-result-cache-prd-a7-per-test.md'
+_TEST_UNITS_SPEC_DOC = 'plans/verify-result-cache-prd-a8-recorded-runs.md'
 _INSTRUMENT_FACTS = {
     Instrument.REPORT: _InstrumentFacts(
-        refiles_done=False, drops_lapse=False, spec_doc=_VERIFY_CACHE_SPEC_DOC, spec_section='A7.4',
+        refiled_after=frozenset(), drops_lapse=False, spec_doc=_VERIFY_CACHE_SPEC_DOC, spec_section='A7.4',
     ),
     Instrument.CENSUS: _InstrumentFacts(
-        refiles_done=False, drops_lapse=False, spec_doc=_VERIFY_CACHE_SPEC_DOC, spec_section='A7.4',
+        refiled_after=frozenset(), drops_lapse=False, spec_doc=_VERIFY_CACHE_SPEC_DOC, spec_section='A7.4',
     ),
     Instrument.COST_CLASS_CADENCE: _InstrumentFacts(
-        refiles_done=True, drops_lapse=True, spec_doc='docs/test-cost-classes.md',
+        refiled_after=frozenset({TaskStatus.DONE}), drops_lapse=True, spec_doc='docs/test-cost-classes.md',
+    ),
+    Instrument.TEST_UNITS_CACHE: _InstrumentFacts(
+        refiled_after=TERMINAL, drops_lapse=True, spec_doc=_TEST_UNITS_SPEC_DOC, spec_section='A8.6',
+        files_into=TaskStore.DARK_FACTORY, caller_counts=True,
+    ),
+    Instrument.TEST_UNITS_PROJECT: _InstrumentFacts(
+        refiled_after=TERMINAL, drops_lapse=True, spec_doc=_TEST_UNITS_SPEC_DOC, spec_section='A8.6',
+        caller_counts=True,
     ),
 }
 
@@ -125,6 +163,14 @@ class DefectTable(StrEnum):
     CENSUS_WORKING_DIRECTORY = 'kind:census-working-directory'
     CENSUS_HOME_AND_GIT = 'kind:census-home-and-git'
     COST_CLASS_GROWTH = 'kind:cost-class-growth'
+    TEST_UNIT_MISSED_INPUT = 'kind:test-unit-missed-input'
+    TEST_UNIT_UNSTABLE_OBSERVATIONS = 'kind:test-unit-unstable-observations'
+    TEST_UNIT_UNCLASSIFIED = 'kind:test-unit-unclassified'
+    TEST_UNIT_UNSTABLE_RESULT = 'kind:test-unit-unstable-result'
+    TEST_UNIT_WRONG_BUILD = 'kind:test-unit-wrong-build'
+    TEST_UNIT_SHARED_PATH = 'kind:test-unit-shared-path'
+    TEST_UNIT_CACHE_STORM = 'kind:test-unit-cache-storm'
+    TEST_UNIT_PROJECT_STORM = 'kind:test-unit-project-storm'
 
     @property
     def instrument(self) -> Instrument:
@@ -144,8 +190,8 @@ class DefectTable(StrEnum):
         return _TABLE_FACTS[self].tests_label
 
     @property
-    def seconds_label(self) -> str:
-        """What a filed task's description calls the row's seconds."""
+    def seconds_label(self) -> str | None:
+        """What a filed task's description calls the row's seconds; None when its rows measure none."""
         return _TABLE_FACTS[self].seconds_label
 
 
@@ -154,7 +200,12 @@ class _TableFacts(NamedTuple):
     title: str
     severity_floor: Severity
     tests_label: str = 'Tests affected'
-    seconds_label: str = 'summed'
+    seconds_label: str | None = 'summed'
+
+
+def _divergence_facts(instrument: Instrument, title: str, severity_floor: Severity) -> _TableFacts:
+    return _TableFacts(
+        instrument, f'Test-unit cache: {title}', severity_floor, tests_label='Pinned', seconds_label=None)
 
 
 _TABLE_FACTS = {
@@ -176,6 +227,22 @@ _TABLE_FACTS = {
         Instrument.COST_CLASS_CADENCE, 'Test cost grew', Severity.LOW,
         tests_label='Costliest tests now', seconds_label='of growth per pass',
     ),
+    DefectTable.TEST_UNIT_MISSED_INPUT: _divergence_facts(
+        Instrument.TEST_UNITS_CACHE, 'missed input', Severity.HIGH),
+    DefectTable.TEST_UNIT_UNSTABLE_OBSERVATIONS: _divergence_facts(
+        Instrument.TEST_UNITS_CACHE, 'unstable observations', Severity.MEDIUM),
+    DefectTable.TEST_UNIT_UNCLASSIFIED: _divergence_facts(
+        Instrument.TEST_UNITS_CACHE, 'unclassified failure', Severity.MEDIUM),
+    DefectTable.TEST_UNIT_UNSTABLE_RESULT: _divergence_facts(
+        Instrument.TEST_UNITS_PROJECT, 'unstable result', Severity.MEDIUM),
+    DefectTable.TEST_UNIT_WRONG_BUILD: _divergence_facts(
+        Instrument.TEST_UNITS_PROJECT, 'wrong build', Severity.HIGH),
+    DefectTable.TEST_UNIT_SHARED_PATH: _divergence_facts(
+        Instrument.TEST_UNITS_PROJECT, 'shared path', Severity.MEDIUM),
+    DefectTable.TEST_UNIT_CACHE_STORM: _divergence_facts(
+        Instrument.TEST_UNITS_CACHE, 'more divergences than the day\'s tasks', Severity.HIGH),
+    DefectTable.TEST_UNIT_PROJECT_STORM: _divergence_facts(
+        Instrument.TEST_UNITS_PROJECT, 'more divergences than the day\'s tasks', Severity.HIGH),
 }
 
 
@@ -200,7 +267,8 @@ class CodeSite:
 
     def __post_init__(self) -> None:
         if self.anchor.startswith(_RESERVED_PREFIXES):
-            raise ValueError(f'a code site anchor must not carry a slug: or child: prefix: {self.anchor!r}')
+            raise ValueError(
+                f'a code site anchor must not carry a prefix of {_RESERVED_PREFIXES}: {self.anchor!r}')
         _refuse_unless_normal(self.anchor)
         path, frame, member = self.anchor.partition('::')
         if frame and not (path and member):
@@ -244,12 +312,52 @@ class ChildReadSite:
         return f'{_CHILD_PREFIX}{self.program}:{self.path}'
 
 
-DefectSite = CodeSite | ChildReadSite
+@dataclass(frozen=True)
+class TestUnitSite:
+    """A test program, a test script or a GUI command of *project*, by its name in the test-unit cache."""
+
+    __test__ = False
+
+    project: str
+    unit_class: TestUnitClass
+    name: str
+
+    def __post_init__(self) -> None:
+        if not (self.project and self.name):
+            raise ValueError(f'a test-unit site names its project and its program or script: {self!r}')
+        _refuse_unless_normal(self.anchor)
+
+    @property
+    def anchor(self) -> str:
+        """The site in contract §2's normal form, whatever its name: with "/" for a backslash and "." for
+        every "::" after the first, and with its class last, so no name ends it like a line pin."""
+        first, separator, rest = self.name.replace('\\', '/').partition('::')
+        name = first + separator + rest.replace('::', '.')
+        return f'{_TEST_UNIT_PREFIX}{self.project}/{name} ({self.unit_class})'
+
+
+@dataclass(frozen=True)
+class TestUnitDaySite:
+    """One class of *project*'s test units on one day, whose divergences outnumbered the day's tasks."""
+
+    __test__ = False
+
+    project: str
+    unit_class: TestUnitClass
+    day: date
+
+    @property
+    def anchor(self) -> str:
+        return f'{_SLUG_PREFIX}test-units-{self.project}-{self.unit_class}-{self.day.isoformat()}'
+
+
+DefectSite = CodeSite | ChildReadSite | TestUnitSite | TestUnitDaySite
 
 
 @dataclass(frozen=True)
 class DefectRow:
-    """One site in one table: the tests it reaches, their summed time, and what is wrong."""
+    """One site in one table: the tests it reaches, their summed time (0 in a table that measures
+    none), and what is wrong."""
 
     site: DefectSite
     table: DefectTable
@@ -278,15 +386,28 @@ class AreaRule(Protocol):
 
 @dataclass(frozen=True)
 class FilingRun:
-    """One filing attempt's identity: where, by which instrument, when, and the area rule it keys with."""
+    """One filing attempt's identity: the project it ran for, which keeps its run record, by which
+    instrument, when, the area rule it keys with, and dark-factory's root in *filed_into* when the
+    instrument files into it."""
 
     project_root: Path
     instrument: Instrument
     run_id: str
     at: datetime
     area_rule: AreaRule
+    filed_into: Path | None = None
+
+    @property
+    def task_root(self) -> Path:
+        """The root of the project the tasks go into."""
+        return self.project_root if self.filed_into is None else self.filed_into
 
     def __post_init__(self) -> None:
+        if (self.filed_into is None) != (self.instrument.files_into is TaskStore.PROJECT):
+            raise ValueError(
+                f'a {self.instrument} run files into {self.instrument.files_into}, and filed_into names the '
+                f'root of dark-factory alone: {self.filed_into}'
+            )
         if not self.run_id.strip():
             raise ValueError(f'a filing run needs a run id: {self.run_id!r}')
         if self.at.tzinfo is None or self.at.utcoffset() is None:
@@ -338,6 +459,8 @@ class RowOutcome:
     task_id: str | None = None
     ticket: str | None = None
     reason: str | None = None
+    over_cap: bool = False
+    """Whether nothing but the cap kept this attempt from submitting the row."""
 
 
 @dataclass(frozen=True)
@@ -606,8 +729,9 @@ async def file_rows(
     since_last_filing_hours: float,
     run: FilingRun,
 ) -> Filed:
-    """File the largest fileable rows, at most *cap* per *since_last_filing_hours* window; never a keyed site,
-    except that an instrument that refiles_done files again a site only done tasks key.
+    """File the largest fileable rows, at most *cap* per *since_last_filing_hours* window, or in this attempt
+    for an instrument whose caller_counts; never a site a task keys, unless its instrument files a key
+    again after the status every such task has.
 
     An attempt whose key lookup the task server did not answer files and
     resolves nothing. Either way the run record says whether it answered.
@@ -618,10 +742,10 @@ async def file_rows(
     keyed = _checked(rows, cap, since_last_filing_hours, run)
     with _sole_attempt(run):
         record = read_run_record(run.project_root, run.instrument)
-        window = _Window(record.last_filing_at, run.at, since_last_filing_hours, cap, run.instrument.drops_lapse)
+        window = _Window(record.last_filing_at, run.at, since_last_filing_hours, cap, run.instrument)
         record = _without_lapsed_drops(record, window)
         async with open_task_server(
-            base_url, run.project_root, f'{run.instrument} defect filing, run {run.run_id}',
+            base_url, run.task_root, f'{run.instrument} defect filing, run {run.run_id}',
         ) as server:
             lookup = await _look_up(server, [*keyed, *(key for key in record.tickets if key not in keyed)])
             if lookup.failure is None:
@@ -674,17 +798,18 @@ async def _file(
     run: FilingRun,
 ) -> tuple[Filed, RunRecord]:
     """Settle recorded tickets, submit under the cap, resolve the new tickets; the record carries the old attempt."""
-    refiles_done = run.instrument.refiles_done
-    ledger = _Ledger(tickets=_in_flight(record.tickets, found, keyed, refiles_done), dropped=dict(record.dropped))
+    refiled_after = run.instrument.refiled_after
+    ledger = _Ledger(tickets=_in_flight(record.tickets, found, keyed, refiled_after), dropped=dict(record.dropped))
     await _resolve(server, ledger.open_tickets(), ledger, run)
-    if refiles_done:
-        ledger.forget_filed_as_done(found)
+    ledger.forget_filed_and_closed(found, refiled_after)
     standing = {
-        key: _standing(key, row, _keeper(found.get(key, ()), refiles_done), ledger, window)
+        key: _standing(key, row, _keeper(found.get(key, ()), refiled_after), ledger, window)
         for key, row in keyed.items()
     }
     selected = window.select([key for key, outcome in standing.items() if outcome is None], keyed)
-    submissions = {key: _submission(keyed[key], key, run, _superseded(found.get(key, ()))) for key in selected}
+    submissions = {
+        key: _submission(keyed[key], key, run, _superseded(found.get(key, ()), refiled_after)) for key in selected
+    }
     submitted = await _submit(server, submissions, ledger)
     last_filing_at = run.at if submitted.tickets else record.last_filing_at
     _write_record(run, ledger.record(last_filing_at, record.last_attempt))
@@ -704,12 +829,12 @@ def _in_flight(
     tickets: Mapping[str, TicketEntry],
     found: Mapping[str, tuple[_Carrier, ...]],
     keyed: Mapping[str, DefectRow],
-    refiles_done: bool,
+    refiled_after: frozenset[TaskStatus],
 ) -> dict[str, TicketEntry]:
     """The recorded entries still to follow: no task keeps the key, and a ticket or a row to resubmit is left."""
     return {
         key: entry for key, entry in tickets.items()
-        if _keeper(found.get(key, ()), refiles_done) is None and (entry.ticket is not None or key in keyed)
+        if _keeper(found.get(key, ()), refiled_after) is None and (entry.ticket is not None or key in keyed)
     }
 
 
@@ -836,8 +961,7 @@ def _found_carriers(answer: Answer) -> tuple[tuple[_Carrier, ...], str | None]:
 
 
 def _status(value: object) -> TaskStatus | None:
-    """*value* as a task status; None when it is absent, not a string or unknown, which keeps the key as any
-    status but done does."""
+    """*value* as a task status; None when it is absent, not a string or unknown, which frees no key."""
     if not isinstance(value, str):
         return None
     try:
@@ -846,19 +970,16 @@ def _status(value: object) -> TaskStatus | None:
         return None
 
 
-def _keeper(carriers: Sequence[_Carrier], refiles_done: bool) -> str | None:
-    """The carrying task that keeps a key from being filed: the first carrier not done, or, when the instrument
-    does not refile done keys, the first carrier of any status."""
-    if not refiles_done:
-        return carriers[0].task_id if carriers else None
-    return next((carrier.task_id for carrier in carriers if carrier.status is not TaskStatus.DONE), None)
+def _keeper(carriers: Sequence[_Carrier], refiled_after: frozenset[TaskStatus]) -> str | None:
+    """The carrying task that keeps a key from being filed: the first whose status does not free it."""
+    return next((carrier.task_id for carrier in carriers if carrier.status not in refiled_after), None)
 
 
-def _superseded(carriers: Sequence[_Carrier]) -> str | None:
-    """The newest done task a re-filed key supersedes: the lookup's pages, read in full, list carriers by
-    ascending task id."""
-    done = [carrier.task_id for carrier in carriers if carrier.status is TaskStatus.DONE]
-    return done[-1] if done else None
+def _superseded(carriers: Sequence[_Carrier], refiled_after: frozenset[TaskStatus]) -> str | None:
+    """The newest freeing task a re-filed key supersedes: the lookup's pages, read in full, list carriers
+    by ascending task id."""
+    freeing = [carrier.task_id for carrier in carriers if carrier.status in refiled_after]
+    return freeing[-1] if freeing else None
 
 
 def _unanswered(keyed: Mapping[str, DefectRow], record: RunRecord, failure: str, window: _Window) -> Filed:
@@ -907,11 +1028,14 @@ class _Ledger:
         if settlement.dropped is not None:
             self.dropped[key] = settlement.dropped
 
-    def forget_filed_as_done(self, found: Mapping[str, tuple[_Carrier, ...]]) -> None:
-        """Forget each key whose recorded ticket filed a task now done, so the key may be filed again."""
+    def forget_filed_and_closed(
+        self, found: Mapping[str, tuple[_Carrier, ...]], refiled_after: frozenset[TaskStatus],
+    ) -> None:
+        """Forget each key whose recorded ticket filed a task that has since freed it, so the key may be
+        filed again."""
         for key, settlement in list(self.settled.items()):
-            done = {carrier.task_id for carrier in found.get(key, ()) if carrier.status is TaskStatus.DONE}
-            if settlement.state is FilingState.FILED and settlement.task_id in done:
+            freeing = {carrier.task_id for carrier in found.get(key, ()) if carrier.status in refiled_after}
+            if settlement.state is FilingState.FILED and settlement.task_id in freeing:
                 del self.settled[key]
                 self.tickets.pop(key, None)
 
@@ -959,14 +1083,14 @@ def _under_drop(
 
 @dataclass(frozen=True)
 class _Window:
-    """One attempt's filing limits: at most *cap* submissions per filing interval, and, when *drops_lapse*, a
-    dropped key held back for one interval after its drop."""
+    """One attempt's filing limits: at most *cap* submissions, per filing interval unless the instrument's
+    caller_counts, and, when its drops_lapse, a dropped key held back for one interval after its drop."""
 
     last_filing_at: datetime | None
     at: datetime
     since_last_filing_hours: float
     cap: int
-    drops_lapse: bool
+    instrument: Instrument
 
     def _interval_after(self, moment: datetime) -> datetime:
         return moment + timedelta(hours=self.since_last_filing_hours)
@@ -977,17 +1101,20 @@ class _Window:
 
     @property
     def is_open(self) -> bool:
-        return self.last_filing_at is None or self.a_full_interval_has_passed_since(self.last_filing_at)
+        return (
+            self.instrument.caller_counts or self.last_filing_at is None
+            or self.a_full_interval_has_passed_since(self.last_filing_at)
+        )
 
     def a_full_interval_has_passed_since(self, moment: datetime) -> bool:
         return self._interval_after(moment) <= self.at
 
     def drop_lapses_at(self, drop: DroppedEntry) -> datetime | None:
         """When the dropped key may be filed again; None when drops never lapse."""
-        return self._interval_after(drop.at) if self.drops_lapse else None
+        return self._interval_after(drop.at) if self.instrument.drops_lapse else None
 
     def drop_has_lapsed(self, drop: DroppedEntry) -> bool:
-        return self.drops_lapse and self.a_full_interval_has_passed_since(drop.at)
+        return self.instrument.drops_lapse and self.a_full_interval_has_passed_since(drop.at)
 
     def select(self, fileable: Sequence[str], keyed: Mapping[str, DefectRow]) -> tuple[str, ...]:
         """Up to the cap of *fileable*, largest summed test time first, while the window is open."""
@@ -998,6 +1125,8 @@ class _Window:
     def why_not_filed(self) -> str:
         if not self.is_open:
             return f'the filing window is shut until {_iso(self.reopens_at)}'
+        if self.instrument.caller_counts:
+            return f'over the cap of {self.cap} submissions left to this attempt'
         return f'over the cap of {self.cap} submissions per {self.since_last_filing_hours:g} h'
 
 
@@ -1069,23 +1198,31 @@ def _decided(
 
 async def _combine(server: TaskServer, key: str, ticket: str, entry: TicketEntry, task_id: str) -> _Settlement:
     """Add *key* to the finding keys of the task the curator folded the row into."""
-    read = await server.call('get_task', {'id': task_id})
-    if read.reply is None:
-        return _Settlement.awaiting(ticket, entry, f'combined into task {task_id}, unreadable: {read.failure}')
-    metadata = read.reply.get('metadata')
-    keys = _with_key(metadata.get(KEY_FIELD) if isinstance(metadata, dict) else None, key)
-    written = await server.call(
-        'update_task', {'id': task_id, 'metadata': {KEY_FIELD: keys}, 'metadata_mode': 'merge'},
-    )
-    if written.reply is None:
-        return _Settlement.awaiting(
-            ticket, entry, f'combined into task {task_id}, key not written: {written.failure}',
-        )
+    failure = await carry_keys(server, task_id, [key])
+    if failure is not None:
+        return _Settlement.awaiting(ticket, entry, f'combined into task {task_id}, {failure}')
     return _Settlement(FilingState.FILED, entry, task_id=task_id, ticket=ticket)
 
 
-def _with_key(existing: object, key: str) -> list[Any]:
-    """*existing* finding keys (absent, one scalar, or a list) as a list that holds *key*."""
+async def carry_keys(
+    server: TaskServer, task_id: str, keys: Sequence[str], *, details: str | None = None,
+) -> str | None:
+    """Add *keys* to the finding keys of task *task_id* and, when given, write its *details*; why not,
+    when it could not. Never raises."""
+    read = await server.call('get_task', {'id': task_id})
+    if read.reply is None:
+        return f'unreadable: {read.failure}'
+    metadata = read.reply.get('metadata')
+    carried = _with_keys(metadata.get(KEY_FIELD) if isinstance(metadata, dict) else None, keys)
+    text = {} if details is None else {'details': details}
+    written = await server.call(
+        'update_task', {'id': task_id, 'metadata': {KEY_FIELD: carried}, 'metadata_mode': 'merge', **text},
+    )
+    return None if written.reply is not None else f'key not written: {written.failure}'
+
+
+def _with_keys(existing: object, added: Sequence[str]) -> list[Any]:
+    """*existing* finding keys (absent, one scalar, or a list) as a list that holds every one of *added*."""
     match existing:
         case list():
             keys = list(existing)
@@ -1093,7 +1230,7 @@ def _with_key(existing: object, key: str) -> list[Any]:
             keys = []
         case _:
             keys = [existing]
-    return keys if key in keys else [*keys, key]
+    return [*keys, *(key for key in dict.fromkeys(added) if key not in keys)]
 
 
 def _after_selection(
@@ -1102,8 +1239,11 @@ def _after_selection(
     """The outcome of a row that was fileable when the attempt began."""
     if key in submitted.tickets:
         return ledger.settled[key].outcome(row, key)
-    reason = submitted.failures.get(key) or window.why_not_filed()
-    return RowOutcome(row, key, FilingState.NOT_YET_FILED, reason=reason)
+    failure = submitted.failures.get(key)
+    return RowOutcome(
+        row, key, FilingState.NOT_YET_FILED, reason=failure or window.why_not_filed(),
+        over_cap=failure is None and window.is_open,
+    )
 
 
 def _attempt_record(run: FilingRun, filed: Filed, lookup_calls: int, window: _Window) -> AttemptRecord:
@@ -1122,14 +1262,17 @@ def _attempt_record(run: FilingRun, filed: Filed, lookup_calls: int, window: _Wi
 
 
 def _submission(row: DefectRow, key: str, run: FilingRun, superseded: str | None) -> dict[str, Any]:
-    """submit_task's arguments for *row*; a re-filed key names the done task it *superseded* (§8 step 1c)."""
+    """submit_task's arguments for *row*; a re-filed key names the closed task it *superseded* (§8 step 1c),
+    and a task filed into another project the one it came from."""
     metadata: dict[str, Any] = {KEY_FIELD: [key], 'x_finding_run': run.run_id, 'source': run.instrument.value}
+    if run.task_root != run.project_root:
+        metadata[FILED_FROM_PROJECT_KEY] = project_id_for_root(run.project_root)
     title = f'{row.table.title}: {row.site.anchor}'
     if superseded is not None:
         metadata['x_supersedes_task'] = superseded
         title = f'{title} (supersedes task {superseded})'
     return {
-        'project_root': str(run.project_root),
+        'project_root': str(run.task_root),
         'title': title,
         'description': _description(row, key, run),
         'priority': severity_of(row).value,
@@ -1141,15 +1284,17 @@ def _description(row: DefectRow, key: str, run: FilingRun) -> str:
     listed = [f'- `{test}`' for test in row.tests[:_LISTED_TESTS]]
     if len(row.tests) > _LISTED_TESTS:
         listed.append(f'- and {len(row.tests) - _LISTED_TESTS} more')
+    label = row.table.seconds_label
+    seconds = '' if label is None else f' ({row.seconds:.1f} s {label})'
     return '\n'.join([
         row.statement,
         '',
         f'Site: `{row.site.anchor}`',
         f'Table: {row.table.title} (`{row.table.value}`)',
-        f'{row.table.tests_label}: {len(row.tests)} ({row.seconds:.1f} s {row.table.seconds_label})',
+        f'{row.table.tests_label}: {len(row.tests)}{seconds}',
         *listed,
         '',
         f'Finding key: {key}',
         f'Filed by {run.instrument.value}, run {run.run_id}.',
-        f'Contract: docs/quality-findings-contract.md §13. Spec: {run.instrument.spec}.',
+        f'Contract: docs/quality-findings-contract.md §13. Spec: {run.instrument.spec}. Both are dark-factory\'s.',
     ])
