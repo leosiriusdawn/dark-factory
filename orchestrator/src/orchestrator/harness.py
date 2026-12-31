@@ -10092,8 +10092,9 @@ class Harness:
           * rc==0   → DEBUG, because git_ops' preceding line reports the pass:
             the INFO ``reclaim pass`` record, or an "uncounted" WARNING
           * rc==127 → INFO, cause-free; git_ops' preceding line names the
-            cause: a lease deferral at INFO; a pool refusal, script not found
-            (naming both candidates) or unexpected error at WARNING
+            cause: no pool in use or a lease deferral at INFO; a pool storage
+            refusal, script not found (naming both candidates) or unexpected
+            error at WARNING
           * other   → WARNING (unexpected non-zero)
 
         Also folds in the interactive-worktree (``_iact-*``) crash-safety

@@ -35,6 +35,7 @@ import pytest
 import orchestrator.git_ops as git_ops_mod
 from orchestrator.config import GitConfig, OrchestratorConfig, apply_reload
 from orchestrator.git_ops import GitOps
+from orchestrator.warm_lane_pool import WarmLanePool
 
 pytestmark = pytest.mark.medium
 
@@ -956,7 +957,9 @@ class TestDarkFactoryPreferredScripts:
             GC_WRAPPER.script, project_root, df_warm_lane_script_dir(), call_log,
         )
         live = OrchestratorConfig()
-        git_ops = GitOps(live.git, project_root, warm_lane_pool_size=1)
+        git_ops = GitOps(live.git, project_root)
+        # gc runs only with a pool; `live` keeps the code-default git config.
+        git_ops.warm_lane_pool = WarmLanePool(worktree_base=git_ops.worktree_base, size=1)
 
         await GC_WRAPPER.invoke(git_ops)
         flip = apply_reload(live, OrchestratorConfig(

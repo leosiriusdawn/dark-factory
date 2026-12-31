@@ -6169,10 +6169,11 @@ class OrchestratorConfig(BaseSettings):
     # bound FREE _lane-*/_spec-* target/ re-accretion.  gc.sh only resets FREE
     # lanes (preserves dirty/unlanded), is idempotent/cheap when nothing to
     # reclaim, and _run_warm_lane_gc_reclaim() is fail-soft (rc 127 no-op when
-    # the script is absent), so the loop is harmless on hosts without gc.sh and
-    # active on hosts that have it.  This is independent of warm_lane_disk_guard
-    # (the reactive acquire-time burst gate, defaults False/opt-in) and
-    # warm_lane_pool (gc reclaims both _lane-* and _spec-*).
+    # no pool is in use or the script is absent), so the loop is harmless on
+    # such hosts.  A pool is warm_lane_pool or merge_spec_warm_lane_pool (gc
+    # reclaims both _lane-* and _spec-*).  This is independent of
+    # warm_lane_disk_guard (the reactive acquire-time burst gate, defaults
+    # False/opt-in).
     # Operator kill-switch (set to False to disable without a code change).  Default: True (MUST be on automatically
     # — the whole point of this task is to close the ε gap with zero manual
     # wiring, unlike the reactive gate that requires explicit enabling).

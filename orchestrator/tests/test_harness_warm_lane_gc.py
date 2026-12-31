@@ -21,7 +21,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
-from orchestrator.config import OrchestratorConfig
+from orchestrator.config import GitConfig, OrchestratorConfig
 from orchestrator.event_store import EventStore
 from orchestrator.harness import Harness
 from orchestrator.run_store import RunStore
@@ -33,13 +33,17 @@ pytestmark = pytest.mark.medium
 # ---------------------------------------------------------------------------
 
 
-def _make_harness(tmp_path: Path) -> tuple[Harness, MagicMock]:
+def _make_harness(
+    tmp_path: Path, *, warm_lane_pool: bool = False,
+) -> tuple[Harness, MagicMock]:
     """Bare Harness with a real config and a spy RunStore.
 
     Mirrors test_harness_no_landings_breaker._make_harness.
     Returns (harness, mock_run_store).
     """
-    config = OrchestratorConfig(project_root=tmp_path)
+    config = OrchestratorConfig(
+        project_root=tmp_path, git=GitConfig(warm_lane_pool=warm_lane_pool),
+    )
     harness = Harness(config)
     mock_run_store = MagicMock(spec=RunStore)
     harness._run_store = mock_run_store
@@ -159,6 +163,13 @@ def _messages(caplog: pytest.LogCaptureFixture, logger_name: str, level: int) ->
     ]
 
 
+def _make_pooled_harness(tmp_path: Path) -> Harness:
+    """A harness whose reclaim reaches the script: it runs only with a pool."""
+    harness, _rs = _make_harness(tmp_path, warm_lane_pool=True)
+    harness.git_ops.mark_pool_storage_present()
+    return harness
+
+
 class TestWarmLaneGcPassRecord:
     """A real GitOps runs a stub gc.sh; the pass record is read back from the log.
 
@@ -182,7 +193,7 @@ class TestWarmLaneGcPassRecord:
     ) -> None:
         stub_dir = tmp_path / 'scripts' if origin == 'project' else df_warm_lane_script_dir()
         stub = _write_gc_stub(stub_dir / 'warm-lane-gc.sh', f"printf '%s\\n' '{summary}'\n")
-        harness, _rs = _make_harness(tmp_path)
+        harness = _make_pooled_harness(tmp_path)
         caplog.set_level(logging.DEBUG)
 
         await harness._run_warm_lane_gc_pass()
@@ -205,7 +216,7 @@ class TestWarmLaneGcPassRecord:
         self, tmp_path: Path, caplog: pytest.LogCaptureFixture,
     ) -> None:
         stub = _write_gc_stub(tmp_path / 'scripts' / 'warm-lane-gc.sh', 'exit 0\n')
-        harness, _rs = _make_harness(tmp_path)
+        harness = _make_pooled_harness(tmp_path)
         caplog.set_level(logging.DEBUG)
 
         await harness._run_warm_lane_gc_pass()
@@ -234,7 +245,7 @@ class TestWarmLaneGcPassRecord:
             f"printf '%s\\n' '{_REIFY_SUMMARY}'\n",
             mode=0o644,
         )
-        harness, _rs = _make_harness(tmp_path)
+        harness = _make_pooled_harness(tmp_path)
         caplog.set_level(logging.DEBUG)
 
         await harness._run_warm_lane_gc_pass()
