@@ -22,6 +22,7 @@ from types import MappingProxyType
 from typing import Any, ClassVar
 
 from shared.cost_store import CostStore
+from shared.train_merged import TrainLandingKind, TrainMerged
 
 Timestamp = datetime | str
 
@@ -176,15 +177,24 @@ class RunsDbBuilder:
     def train_merged(
         self, ts: Timestamp, tip_task: str, members: Sequence[str], sha: str, base_sha: str
     ) -> None:
-        self.event(ts, 'train_merged', tip_task, {
-            'train_id': f'coalesce-{tip_task}-{sha[:8]}',
-            'member_task_ids': list(members),
-            'merge_commit_sha': sha,
-            'base_sha': base_sha,
-        }, phase='merge')
+        landing = TrainMerged(
+            train_id=f'coalesce-{tip_task}-{sha[:8]}',
+            member_task_ids=tuple(members),
+            merge_commit_sha=sha,
+            kind=TrainLandingKind.UNION,
+            base_sha=base_sha,
+        )
+        self.event(ts, 'train_merged', tip_task, landing.to_event_data(), phase='merge')
 
     def train_attributed(self, ts: Timestamp, member: str, train_id: str, sha: str) -> None:
         """The solo-passer payload of orchestrator workflow.py::_attribute_train_failure."""
+        landing = TrainMerged(train_id, (member,), sha, TrainLandingKind.ATTRIBUTED)
+        self.event(ts, 'train_merged', member, landing.to_event_data(), phase='merge')
+
+    def train_attributed_before_8597(
+        self, ts: Timestamp, member: str, train_id: str, sha: str
+    ) -> None:
+        """The solo-passer payload an orchestrator deployed before task 8597 writes."""
         self.event(ts, 'train_merged', member, {
             'train_id': train_id,
             'verdict': 'attributed',

@@ -48,6 +48,9 @@ _SHA_A = 'a' * 40
 _SHA_B = 'b' * 40
 _SHA_C = 'c' * 40
 _IMPLEMENTER_ROLES = ('implementer', 'simple_task')
+_ATTRIBUTED_WRITERS = pytest.mark.parametrize(
+    'attributed_writer', ['train_attributed', 'train_attributed_before_8597'],
+)
 
 
 @pytest.fixture
@@ -101,15 +104,17 @@ class TestCoalescedTrainLandings:
         assert len({r.event_id for r in rows}) == 1
         assert all(r.at == at_hour(5) and _aware(r.at) for r in rows)
 
-    def test_an_attributed_train_event_is_not_a_coalesced_one(self, db):
-        db.train_attributed(at_hour(5), '107', 'coalesce-x', _SHA_B)
+    @_ATTRIBUTED_WRITERS
+    def test_an_attributed_train_event_is_not_a_coalesced_one(self, db, attributed_writer):
+        getattr(db, attributed_writer)(at_hour(5), '107', 'coalesce-x', _SHA_B)
 
         assert run_query(db.conn, coalesced_train_landings()) == []
 
 
 class TestAttributedTrainLandings:
-    def test_an_attributed_member_lands_under_its_own_sha(self, db):
-        db.train_attributed(at_hour(6), '107', 'coalesce-x', _SHA_B)
+    @_ATTRIBUTED_WRITERS
+    def test_an_attributed_member_lands_under_its_own_sha(self, db, attributed_writer):
+        getattr(db, attributed_writer)(at_hour(6), '107', 'coalesce-x', _SHA_B)
         db.train_merged(at_hour(7), '105', ['103', '105'], _SHA_C, _SHA_A)
 
         rows = run_query(db.conn, attributed_train_landings())
@@ -118,20 +123,21 @@ class TestAttributedTrainLandings:
         assert isinstance(rows[0], LandingEvent)
 
 
+@_ATTRIBUTED_WRITERS
 class TestUnrecognisedTrainEventIds:
-    def test_lists_train_events_with_neither_payload_ascending(self, db):
+    def test_lists_train_events_with_neither_payload_ascending(self, db, attributed_writer):
         db.train_merged(at_hour(1), '105', ['103', '105'], _SHA_C, _SHA_A)
         db.event(at_hour(2), 'train_merged', '110', {'train_id': 'odd'})
-        db.train_attributed(at_hour(3), '107', 'coalesce-x', _SHA_B)
+        getattr(db, attributed_writer)(at_hour(3), '107', 'coalesce-x', _SHA_B)
         db.event(at_hour(4), 'train_merged', '111', {'member_task_ids': []})
 
         ids = run_query(db.conn, unrecognised_train_event_ids())
 
         assert ids == [2, 4]
 
-    def test_recognised_events_only_answer_empty(self, db):
+    def test_recognised_events_only_answer_empty(self, db, attributed_writer):
         db.train_merged(at_hour(1), '105', ['103', '105'], _SHA_C, _SHA_A)
-        db.train_attributed(at_hour(3), '107', 'coalesce-x', _SHA_B)
+        getattr(db, attributed_writer)(at_hour(3), '107', 'coalesce-x', _SHA_B)
 
         assert run_query(db.conn, unrecognised_train_event_ids()) == []
 

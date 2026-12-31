@@ -755,9 +755,9 @@ def _write_through_the_real_producers(db: Path) -> Path:
         events, task_id=_TASK, train_id=_TRAIN_ID, member_task_ids=[_TASK, _TRAIN_MEMBER],
         merge_commit_sha=_TRAIN_SHA, kind=TrainLandingKind.UNION,
     ) is not None
-    assert events.emit(
-        EventType.train_merged, task_id=_TASK,
-        data={"train_id": _TRAIN_ID, "verdict": "attributed", "merge_sha": _ATTRIBUTED_SHA},
+    assert emit_train_merged(
+        events, task_id=_TASK, train_id=_TRAIN_ID, member_task_ids=[_TASK],
+        merge_commit_sha=_ATTRIBUTED_SHA, kind=TrainLandingKind.ATTRIBUTED,
     ) is not None
     assert events.emit(
         EventType.merge_blocked, task_id=_TASK,

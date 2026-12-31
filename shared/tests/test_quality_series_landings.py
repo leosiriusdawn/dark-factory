@@ -281,14 +281,16 @@ class TestLateClaim:
 class TestTrainAttribution:
     """A train member that passed solo after the train's union verify went red."""
 
-    @pytest.fixture
-    def solo(self, tmp_path: Path) -> tuple[GitRepoBuilder, RunsDbBuilder, str, str]:
+    @pytest.fixture(params=['train_attributed', 'train_attributed_before_8597'])
+    def solo(
+        self, tmp_path: Path, request: pytest.FixtureRequest
+    ) -> tuple[GitRepoBuilder, RunsDbBuilder, str, str]:
         repo = GitRepoBuilder(tmp_path / 'proj')
         repo.commit({'README.md': 'solo\n'}, 'root')
         a = repo.branch_merge('301', {'pkg/src/pkg/a.py': 'a = 1\n'})
         b = repo.branch_merge('302', {'pkg/src/pkg/b.py': 'b = 1\n'})
         db = RunsDbBuilder(repo.root / 'data' / 'orchestrator' / 'runs.db')
-        db.train_attributed(at_hour(10.0), '301', 'train-x', a)
+        getattr(db, request.param)(at_hour(10.0), '301', 'train-x', a)
         db.merge_done(at_hour(11.0), '302', b)
         return repo, db, a, b
 
