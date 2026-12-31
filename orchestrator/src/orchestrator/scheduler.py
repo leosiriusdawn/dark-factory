@@ -150,6 +150,7 @@ from orchestrator.first_eligible_seed import first_dispatches, seed_stamps
 from orchestrator.fm_retry import fm_retry_backoffs
 from orchestrator.git_run import run_in_worktree_triple
 from orchestrator.hold_history import HoldHistory
+from orchestrator.hold_report import HoldReportLimiter
 from orchestrator.id_tie_break import id_tie_break
 from orchestrator.lock_table import (
     Edge,
@@ -2170,9 +2171,7 @@ class Scheduler:
         self._streak_external_unresolved = StreakCounter(key_fn=lambda k: k[0])
         self._streak_local_backfill = StreakCounter(key_fn=lambda k: k[0])
         self._streak_hold = StreakCounter()
-        # The cause and time of each hold's last external_dep_gate_held report;
-        # only the cause and stamp layers are used (_note_external_hold).
-        self._hold_last_report = StreakCounter()
+        self._external_hold_reports = HoldReportLimiter()
         self._streak_resolver_degraded = StreakCounter()
         self._streak_starvation: StreakCounter[str] = StreakCounter()
         # Delivered-check dep-gate hold-visibility streak (task 2580, delta
@@ -2279,7 +2278,6 @@ class Scheduler:
         self._streak_registry.register('external_unresolved', self._streak_external_unresolved)
         self._streak_registry.register('local_backfill', self._streak_local_backfill)
         self._streak_registry.register('hold', self._streak_hold)
-        self._streak_registry.register('hold_last_report', self._hold_last_report)
         self._streak_registry.register('resolver_degraded', self._streak_resolver_degraded)
         self._streak_registry.register('delivered_hold', self._streak_delivered_hold)
         self._streak_registry.register('delivered_fail', self._streak_delivered_fail)
@@ -3397,9 +3395,11 @@ class Scheduler:
         ``'deps_live'``).  A report is one ``EventType.external_dep_gate_held``
         and one log line.  Once the streak has reached ``threshold``, it is
         due when ``cause`` differs from the last reported one, and otherwise
-        once per ``_EXTERNAL_HOLD_REPORT_SECS``; :meth:`_end_external_hold`
-        makes the next hold report afresh.  ``'deps_live'`` is ordinary
-        waiting and logs at INFO, ``'resolver_degraded'`` at WARNING.
+        once per ``_EXTERNAL_HOLD_REPORT_SECS``
+        (:class:`~orchestrator.hold_report.HoldReportLimiter`);
+        :meth:`_end_external_hold` makes the next hold report afresh.
+        ``'deps_live'`` is ordinary waiting and logs at INFO,
+        ``'resolver_degraded'`` at WARNING.
 
         Does NOT touch ``_streak_external_unresolved`` (sentinel-counter)
         — that counter is owned by the sentinel-escalation path.
@@ -3409,13 +3409,13 @@ class Scheduler:
         streak = self._streak_hold.touch(task_id, cause=cause)
         if streak < threshold:
             return
-        now = self._time_source()
-        last = self._hold_last_report
-        if last.cause(task_id) == cause and last.age(task_id, now) < _EXTERNAL_HOLD_REPORT_SECS:
+        if not self._external_hold_reports.due(
+            task_id,
+            cause=cause,
+            now=self._time_source(),
+            interval=_EXTERNAL_HOLD_REPORT_SECS,
+        ):
             return
-        last.clear(task_id)
-        last.touch(task_id, cause=cause)
-        last.stamp(task_id, now)
         log = logger.warning if cause == 'resolver_degraded' else logger.info
         log(
             'Task %s: external-dep gate has held dispatch for %d consecutive '
@@ -3435,7 +3435,7 @@ class Scheduler:
     def _end_external_hold(self, task_id: str) -> None:
         """Forget ``task_id``'s hold, so a later one counts and reports from the start."""
         self._streak_hold.clear(task_id)
-        self._hold_last_report.clear(task_id)
+        self._external_hold_reports.forget(task_id)
 
     def _note_delivered_hold(
         self,
@@ -3607,6 +3607,8 @@ class Scheduler:
             # non-sentinel) status this tick — used to drive hold-streak
             # visibility after the dep loop.
             held_live = False
+            # Set True when a dep reads as a sentinel still within its grace.
+            held_unresolved = False
             # Set True in the cancelled / threshold-crossing-sentinel branches
             # so the post-loop hold-streak code knows not to emit a spurious
             # 'deps_live' gate-held event for a task being terminally blocked.
@@ -3684,6 +3686,7 @@ class Scheduler:
                             )
                         blocked_this_tick = True
                     else:
+                        held_unresolved = True
                         logger.debug(
                             'Task %s: external dep %r status=%r (%d/%d ticks) — '
                             'waiting silently',
@@ -3703,17 +3706,24 @@ class Scheduler:
                     held_live = True
 
             # After the dep loop: drive the hold-streak for live-status holds.
-            # - If any dep held the task live AND no terminal action fired this
-            #   tick: bump+emit streak (genuinely waiting).
-            # - Otherwise (all deps done, OR task was blocked via
-            #   cancelled/threshold-sentinel): end the hold.  A blocked task
-            #   is not "still waiting" so gate_held must not fire for it.
-            if held_live and not blocked_this_tick:
+            # - Task blocked via cancelled/threshold-sentinel, or all deps
+            #   done: end the hold.  A blocked task is not "still waiting" so
+            #   gate_held must not fire for it.
+            # - Any dep held the task live: bump+emit streak (genuinely
+            #   waiting).
+            # - Held only by a sentinel within its grace: the live streak
+            #   breaks but the hold goes on, so its last report still counts
+            #   and a blip does not report it again.
+            if blocked_this_tick:
+                self._end_external_hold(task_id)
+            elif held_live:
                 self._note_external_hold(
                     task_id,
                     cause='deps_live',
                     threshold=threshold,
                 )
+            elif held_unresolved:
+                self._streak_hold.clear(task_id)
             else:
                 self._end_external_hold(task_id)
 
@@ -6758,8 +6768,11 @@ class Scheduler:
         terminal-or-absent ``stale_ids`` sweep: neither has a born-at-L2
         escalation that a transient-absence reset could permanently
         suppress, so narrowing them would only keep their counters alive
-        unnecessarily. It also drops the first-eligible stamp of a task that a
-        live status read shows done or cancelled, and never on absence alone
+        unnecessarily. The last ``external_dep_gate_held`` report of each hold
+        (``_external_hold_reports``) is dropped on the same broad set, so a
+        held task's transient absence costs at most one extra report. It also
+        drops the first-eligible stamp of a task that a live status read shows
+        done or cancelled, and never on absence alone
         (plans/priority-at-later-gates-prd.md §6.2), and on the same rule ends
         the storm escape, with its escalation, of such a task
         (plans/start-on-queued-work-prd.md 5.4). Always continues.
@@ -6783,6 +6796,7 @@ class Scheduler:
                 self._module_cache.pop(tid_str, None)
                 stale_ids.add(tid_str)
         self._passed_over_count.forget(stale_ids)
+        self._external_hold_reports.forget(*stale_ids)
         self.age_anchors.record_departures(stale_ids)
         self._forget_starvation_inputs(ctx.status_map)
         await self._end_finished_tracked_state(ctx)
@@ -6802,6 +6816,8 @@ class Scheduler:
         # the base terminal-or-absent stale_ids sweep: neither escalates, so
         # a transient-absence reset suppresses nothing worth protecting, and
         # narrowing them would only keep their counters alive unnecessarily.
+        # _external_hold_reports, swept above on that same set, is alike: a
+        # transient absence costs at most one extra external_dep_gate_held.
         #
         # Accepted trade-off (tasks 2743/2746): because the four narrowed
         # streaks no longer sweep on the absent-from-tasks_by_id path, a

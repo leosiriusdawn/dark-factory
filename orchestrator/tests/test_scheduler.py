@@ -10066,6 +10066,48 @@ class TestExternalDepGateHeld_ReportCadence:
 
         assert self._reported() == [('deps_live', self.threshold)]
 
+    @pytest.mark.parametrize('sentinel', ['unknown_task', 'unknown_project'])
+    @pytest.mark.asyncio
+    async def test_sentinel_blip_below_threshold_does_not_report_again(
+        self, sentinel: str
+    ):
+        for _ in range(4):
+            await self._tick(self.threshold)
+            await self._tick(self.threshold - 1, status=sentinel)
+
+        assert self._reported() == [('deps_live', self.threshold)]
+
+    @pytest.mark.asyncio
+    async def test_a_sentinel_that_blocks_the_task_ends_the_hold(self):
+        await self._tick(self.threshold)
+        await self._tick(self.threshold, status='unknown_task')
+        await self._tick(self.threshold)
+
+        assert self._reported() == [('deps_live', self.threshold)] * 2
+
+    @pytest.mark.asyncio
+    async def test_absence_from_one_active_fetch_costs_one_extra_report(
+        self, schedulers: Schedulers
+    ):
+        scheduler = schedulers.own(self.scheduler)
+        scheduler.get_external_statuses = AsyncMock(
+            return_value=({'upstream_proj:1': 'pending'}, None)
+        )
+
+        other = {'id': 'U', 'status': 'in-progress', 'dependencies': [], 'metadata': {}}
+
+        async def scan(tasks: list[dict], ticks: int) -> None:
+            scheduler.get_tasks = AsyncMock(return_value=[*tasks, other])
+            for _ in range(ticks):
+                assert await scheduler.acquire_next() is None
+
+        await scan([self._TASK], self.threshold * 3)
+        assert len(self._reported()) == 1
+
+        await scan([], 1)
+        await scan([self._TASK], self.threshold * 3)
+        assert self._reported() == [('deps_live', self.threshold)] * 2
+
     @pytest.mark.asyncio
     async def test_a_new_hold_reports_again(self):
         await self._tick(self.threshold)
