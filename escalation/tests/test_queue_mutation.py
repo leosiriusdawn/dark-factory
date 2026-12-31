@@ -32,7 +32,7 @@ from shared.testing_own_time import exited_unreaped, wait_on_own_time
 import escalation.queue as queue_module
 from escalation.amendments import MAX_AMENDMENTS
 from escalation.models import Escalation
-from escalation.queue import ClaimResult, EscalationQueue
+from escalation.queue import ClaimResult, EscalationQueue, MutationResult
 
 pytestmark = pytest.mark.medium
 
@@ -256,6 +256,10 @@ _ALL_MUTATOR_CALLS: dict[str, tuple[Callable[[EscalationQueue, str], Any], Any]]
     'note_suppressed_refile': (lambda q, i: q.note_suppressed_refile(i), None),
     'resolve': (lambda q, i: q.resolve(i, 'done'), None),
     'park': (lambda q, i: q.park(i, 'parked'), None),
+    'record_unidentified_act': (
+        lambda q, i: q.record_unidentified_act(i, tool='stamp_triage', action=None, level=0),
+        MutationResult('unparseable', None),
+    ),
 }
 
 
