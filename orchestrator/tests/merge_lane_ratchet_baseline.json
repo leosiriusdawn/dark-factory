@@ -3401,6 +3401,7 @@
     "orchestrator/tests/test_merge_worker_retired.py": {"patch_targets": [], "private_reads": 0},
     "orchestrator/tests/test_merge_worktree_lifecycle_integration_gate.py": {"patch_targets": [], "private_reads": 7},
     "orchestrator/tests/test_multihost_verify_integration.py": {"patch_targets": [], "private_reads": 0},
+    "orchestrator/tests/test_new_failures_alone_on_main.py": {"patch_targets": [], "private_reads": 0},
     "orchestrator/tests/test_offline_lane.py": {"patch_targets": [], "private_reads": 38},
     "orchestrator/tests/test_offline_lane_infra_integration.py": {"patch_targets": [], "private_reads": 11},
     "orchestrator/tests/test_offline_lane_integration.py": {"patch_targets": [], "private_reads": 13},

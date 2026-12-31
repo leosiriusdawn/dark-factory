@@ -62,3 +62,16 @@ class TestFailedTwiceOnMain:
     def test_ids_on_any_other_answer_are_refused(self, answer: MainProbeAnswer) -> None:
         with pytest.raises(ValueError, match=rf'only when it is preexisting.*{answer.value}.*t::x'):
             MainProbeVerdict(answer, failed_twice_on_main=frozenset({'t::x'}))
+
+
+class TestFailsOnlyAlone:
+    """Main's whole-suite run passed the named tests, and each failed twice by itself (task 4585)."""
+
+    def test_it_defaults_to_false(self) -> None:
+        verdict = MainProbeVerdict(MainProbeAnswer.PREEXISTING, 'abc', failed_twice_on_main=frozenset({'t::x'}))
+
+        assert verdict.fails_only_alone is False
+
+    def test_it_is_refused_without_the_tests_it_speaks_of(self) -> None:
+        with pytest.raises(ValueError, match='failed_twice_on_main'):
+            MainProbeVerdict(MainProbeAnswer.PREEXISTING, 'abc', fails_only_alone=True)
