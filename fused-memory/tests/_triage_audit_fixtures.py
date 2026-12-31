@@ -44,6 +44,7 @@ from fused_memory.maintenance.link_heal_ledger import (
     ExaminationRecord,
     LinkHealLedger,
     RunSource,
+    SweptWindow,
 )
 from fused_memory.maintenance.link_heal_store import CreatedWindow, LiveRecord, text_sha256
 from fused_memory.services.triage_evidence import (
@@ -370,7 +371,8 @@ class LinkHealBuilder:
                 pass
             if source is RunSource.SWEEP:
                 window = CreatedWindow(since=T0 - timedelta(days=1), until=T0)
-                ledger.record_sweep_window(run_id, window, projects=projects, complete=True)
+                for project in projects:
+                    ledger.record_sweep_window(run_id, SweptWindow(project, window, complete=True))
             if finished:
                 ledger.finish_run(run_id, counts={'examined': len(links)})
             return run_id

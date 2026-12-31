@@ -591,6 +591,15 @@ class UndoStepRow:
     after_child_snapshot_id: int | None = None
 
 
+@dataclass(frozen=True)
+class SweptWindow:
+    """One project's creation window in one sweep, and whether the sweep completed it."""
+
+    project_id: str
+    window: CreatedWindow
+    complete: bool
+
+
 class LinkHealLedger:
     """``link_heal.db``: runs, adjudications and actions.
 
@@ -1169,24 +1178,19 @@ class LinkHealLedger:
             )
         return self.adjudicator_calibration(row['model'], row['prompt_sha256'])
 
-    def record_sweep_window(
-        self,
-        run_id: str,
-        window: CreatedWindow,
-        *,
-        projects: Sequence[str],
-        complete: bool,
-    ) -> None:
-        """Record the window sweep run *run_id* examined, once for each of *projects*;
-        only a *complete* one can move a project's watermark."""
-        since = window.since.astimezone(UTC).isoformat()
-        until = window.until.astimezone(UTC).isoformat()
-        at = _now()
+    def record_sweep_window(self, run_id: str, swept: SweptWindow) -> None:
+        """Record the window sweep run *run_id* examined for one project; only a
+        complete one can move the project's watermark."""
         with self._conn:
-            self._conn.executemany(
+            self._conn.execute(
                 'INSERT INTO sweep_windows (run_id, project_id, since, until, complete, at) '
                 'VALUES (?, ?, ?, ?, ?, ?)',
-                [(run_id, project_id, since, until, int(complete), at) for project_id in projects],
+                (
+                    run_id, swept.project_id,
+                    swept.window.since.astimezone(UTC).isoformat(),
+                    swept.window.until.astimezone(UTC).isoformat(),
+                    int(swept.complete), _now(),
+                ),
             )
 
     def sweep_watermark(self, project_id: str) -> datetime | None:

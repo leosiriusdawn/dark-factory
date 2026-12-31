@@ -660,8 +660,8 @@ class RunCounts:
     about and gave no verdict. ``adjudications_asked`` counts the pairs put to the
     adjudicator this run, failed ones included; ``adjudication_capped`` the
     candidates the run did not ask because it reached its adjudication cap.
-    Capped candidates are also counted in ``unexamined`` and leave the run partial,
-    so a sweep holds its window until they have been asked.
+    Capped candidates are also counted in ``unexamined`` and leave the run partial;
+    a sweep holds their project's window until they have been asked.
     ``withheld_uncalibrated`` counts the heals a writing sweep's plan run or an
     apply run withheld because the adjudicator behind their verdict has no passing
     calibration: a policy refusal, not a failure, so it leaves a run complete.

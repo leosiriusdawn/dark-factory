@@ -35,6 +35,7 @@ from fused_memory.maintenance.link_heal_ledger import (
     RunLock,
     RunLockHeld,
     RunSource,
+    SweptWindow,
     UndoTarget,
     UnknownRun,
 )
@@ -1127,9 +1128,9 @@ class TestPerProjectSweepWindows:
         dry_run: bool = False,
     ) -> None:
         run_id = ledger.start_run(RunSource.SWEEP, writes=False, dry_run=dry_run)
-        ledger.record_sweep_window(
-            run_id, CreatedWindow(since=since, until=until), projects=projects, complete=complete,
-        )
+        window = CreatedWindow(since=since, until=until)
+        for project in projects:
+            ledger.record_sweep_window(run_id, SweptWindow(project, window, complete=complete))
 
     def test_a_complete_window_sets_only_its_own_projects_watermark(self, ledger):
         self._swept(ledger, T0, T1)

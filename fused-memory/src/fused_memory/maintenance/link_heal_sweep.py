@@ -46,6 +46,7 @@ from fused_memory.maintenance.link_heal_ledger import (
     CandidateRecord,
     LinkHealLedger,
     RunSource,
+    SweptWindow,
     plan_document_path,
 )
 from fused_memory.maintenance.link_heal_metrics import SweepMetrics, SweepMetricsTarget
@@ -72,7 +73,8 @@ class SweepSettings:
     whether it asks to write.
 
     *max_adjudications* is the most pairs the run asks the adjudicator about; the
-    rest are recorded unexamined and leave the run partial, so its window holds.
+    rest are recorded unexamined and leave the run partial, and hold the window of
+    each project they are in.
     *presence_projects* always includes *projects*: they are where a parent missing
     from its child's project is looked for, so a sweep over a subset of the
     configured projects reports a parent hosted in another one instead of
@@ -225,13 +227,14 @@ async def run_sweep(
     summary are written under *metrics* after the report. A report or metrics that
     cannot be written are still escalated, naming why.
 
-    The window is recorded for each project the sweep covers, and only a complete
-    plan run moves a project's watermark, so links a failed read or adjudication
-    left undecided, a project the sweep did not cover, and a gap before an explicit
-    *since* are all examined by a later sweep. Examining a link again is harmless:
-    adjudications are reused, pending heals are deduped, and a pending heal the
-    newest ruling no longer plans is superseded. A sweep that may write
-    files its adjudicator storm. One that may not only forecasts it.
+    The window is recorded for each project the sweep covers, with whether the plan
+    run decided every link of that project, and only a completed one moves the
+    project's watermark. So a link that a failed read or adjudication left undecided
+    (it holds its own project's window alone), a project the sweep did not cover, and
+    a gap before an explicit *since* are all examined by a later sweep. Examining a
+    link again is harmless: adjudications are reused, pending heals are deduped, and
+    a pending heal the newest ruling no longer plans is superseded. A sweep that may
+    write files its adjudicator storm. One that may not only forecasts it.
 
     Before planning, the run also takes the heals of earlier sweeps that ended
     withheld, stale or failed (``LinkHealLedger.sweep_revisits``) and re-reads their
@@ -265,9 +268,10 @@ async def run_sweep(
         dry_run=settings.dry_run,
         revisit=_revisit_children(revisits),
     )
-    ledger.record_sweep_window(
-        plan.run_id, window, projects=settings.projects, complete=plan.counts.complete,
-    )
+    for project in settings.projects:
+        ledger.record_sweep_window(
+            plan.run_id, SweptWindow(project, window, complete=_completed(project, plan)),
+        )
     if withheld is None and plan.counts.stopped_by is not None:
         withheld = WritesWithheld.PLAN_STOPPED
     applied = None if withheld is not None else await run_apply(
@@ -300,6 +304,16 @@ async def run_sweep(
     return SweepReport(
         view=view, json_path=json_path, report_path=report_path, escalation_id=escalation_id,
         metrics=emitted, report_unwritten=unwritten,
+    )
+
+
+def _completed(project: str, plan: RunReport) -> bool:
+    """Whether the plan run *plan* decided every link of *project* it set out to."""
+    undecided = plan.undecided
+    return (
+        plan.counts.stopped_by is None
+        and project not in undecided.unjudged_projects
+        and all(unread_project != project for unread_project, _child in undecided.unread)
     )
 
 
