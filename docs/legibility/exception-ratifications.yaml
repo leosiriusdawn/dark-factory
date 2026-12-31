@@ -484,3 +484,16 @@
     that end with the process; the entries are listed in
     orchestrator/src/orchestrator/scheduler_restart_state.py (Leo, 2026-12-31,
     gate task 11063 Q2-Q5).
+
+- id: inv12-usage-gate-caps-restart-drops-by-design
+  date: 2026-12-30
+  source: esc-13387-1
+  covers: >-
+    The account cap state the usage gate learned from calls (each account's
+    phase, reset time, resume-probe count and per-model caps), which an
+    orchestrator restart drops by design, so a restarted process counts every
+    account open until a call finds otherwise and may start below-reserve-tier
+    work first; the entries are listed in
+    orchestrator/src/orchestrator/harness_restart_state.py (Leo, 2026-12-30,
+    gate task 13387, keeping plans/allowance-reserve-by-account-prd.md section
+    6.4 as it is).
