@@ -68,7 +68,7 @@ from orchestrator.agent_attempt_state import (
     StepPublished,
     StepStanding,
 )
-from orchestrator.agent_protocol import ProcessState
+from orchestrator.agent_protocol import ProcessState, TransportPolicy
 
 S = AttemptState
 _WORKFLOW, _RECOVERY, _OPERATOR = Owner.WORKFLOW, Owner.RECOVERY, Owner.OPERATOR
@@ -124,6 +124,14 @@ class TestDeadlines:
         assert renewed.deadline == renewed.updated_at + timedelta(seconds=30)
         if state is S.RUNNING:
             assert _after(renewed, RUNNING_PROGRESS).deadline == renewed.deadline
+
+    @pytest.mark.parametrize('state', [S.STARTING, S.RUNNING])
+    def test_a_slower_heartbeat_lengthens_the_lease_with_it(self, state: AttemptState) -> None:
+        policy = LeasePolicy(transport=TransportPolicy(heartbeat_secs=60.0, lease_secs=180.0))
+        record = record_in(state)
+        at = record.updated_at + timedelta(seconds=10)
+        renewed = record.after(LeaseRenewed(), by=record.owner, at=at, policy=policy)
+        assert renewed.deadline == renewed.updated_at + timedelta(seconds=policy.transport.lease_secs)
 
     @pytest.mark.parametrize(('state', 'window'), [
         (S.RECONCILING, 120), (S.SEALED, 900), (S.STAGED, 900), (S.PUBLISHING, 900), (S.HELD, 3600),
@@ -517,7 +525,8 @@ class TestARecordIsConsistent:
 
 
 class TestThePolicy:
-    @pytest.mark.parametrize('field', [field.name for field in dataclasses.fields(LeasePolicy)])
+    @pytest.mark.parametrize(
+        'field', [field.name for field in dataclasses.fields(LeasePolicy) if field.name != 'transport'])
     def test_every_bound_is_positive(self, field: str) -> None:
         with pytest.raises(ValueError, match=field):
             LeasePolicy(**{field: 0})
