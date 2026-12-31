@@ -10,6 +10,7 @@ import asyncio
 import collections
 import dataclasses
 import functools
+import itertools
 import logging
 import time
 from collections.abc import Callable, Collection, Iterable
@@ -806,8 +807,8 @@ class MergeIntake:
     def _retire_decided_requests(self) -> None:
         """Retire each buffered request whose outcome is decided, unless a round hides it."""
         decided = [
-            entry.request for entry in self.pool_order()
-            if not (entry.request.undecided or self.is_hidden(entry.request.request_id))
+            req for req in itertools.chain.from_iterable(self._lane_buffers.values())
+            if not (req.undecided or self.is_hidden(req.request_id))
         ]
         if not decided:
             return
