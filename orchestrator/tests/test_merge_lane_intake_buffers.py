@@ -369,6 +369,80 @@ async def test_a_reserved_older_neighbour_does_not_block_the_item_behind_it(
 
 
 # ---------------------------------------------------------------------------
+# (c3) A request whose outcome is decided is never picked (task 13292)
+# ---------------------------------------------------------------------------
+
+
+def retired_unpicked(req: MergeRequest) -> list[tuple[str, State, State]]:
+    """The hops of a request the intake buffered and then retired, never MERGING."""
+    return [
+        (req.request_id, State.QUEUED, State.LANE_BUFFERED),
+        (req.request_id, State.LANE_BUFFERED, State.TERMINAL),
+    ]
+
+
+def hops_of(scene: Scene, req: MergeRequest) -> list[tuple[str, State, State]]:
+    return [hop for hop in scene.lifecycle.hops if hop[0] == req.request_id]
+
+
+@pytest.mark.parametrize('decide', [
+    pytest.param(lambda req: req.result.cancel(), id='cancelled'),
+    pytest.param(lambda req: req.result.set_result(MergeOutcome('done')), id='resolved'),
+])
+async def test_the_pick_retires_a_decided_request_and_takes_the_live_one_behind_it(
+    scene: Scene, decide: Callable[[MergeRequest], object],
+) -> None:
+    dead, live = request(scene, '101'), request(scene, '102')
+    scene.intake.buffer_owned_request(dead)
+    scene.intake.buffer_owned_request(live)
+    decide(dead)
+
+    assert scene.intake.pop_next_pickable() is live
+    assert scene.intake.pop_next_pickable() is None
+    assert scene.intake.buffered('normal') == ()
+    assert hops_of(scene, dead) == retired_unpicked(dead)
+
+
+@pytest.mark.parametrize('hidden_by', [
+    pytest.param(lambda scene: scene.reserved, id='chain-reservation'),
+    pytest.param(lambda scene: scene.in_scan, id='culprit-scan'),
+])
+async def test_a_decided_request_another_round_holds_is_left_for_it_then_retired_once(
+    scene: Scene, hidden_by: Callable[[Scene], set[str]],
+) -> None:
+    held, behind = request(scene, '101'), request(scene, '102')
+    scene.intake.buffer_owned_request(held)
+    scene.intake.buffer_owned_request(behind)
+    hidden_by(scene).add(held.request_id)
+    held.result.cancel()
+
+    assert scene.intake.pop_next_pickable() is behind
+    assert scene.intake.buffered('normal') == (held,)
+    assert scene.lifecycle.current(held.request_id) is State.LANE_BUFFERED
+
+    hidden_by(scene).discard(held.request_id)
+
+    assert scene.intake.pop_next_pickable() is None
+    assert scene.intake.buffered('normal') == ()
+    assert hops_of(scene, held) == retired_unpicked(held)
+
+
+async def test_a_decided_request_in_a_halted_lane_is_retired_without_unhalting_it(
+    scene: Scene,
+) -> None:
+    dead, live = request(scene, '101', lane='high'), request(scene, '102')
+    scene.halt.halt_lane('high', 'test halt')
+    scene.intake.buffer_owned_request(dead)
+    scene.intake.buffer_owned_request(live)
+    dead.result.cancel()
+
+    assert scene.intake.pop_next_pickable() is live
+    assert scene.intake.buffered('high') == ()
+    assert hops_of(scene, dead) == retired_unpicked(dead)
+    assert scene.halt.is_lane_halted('high')
+
+
+# ---------------------------------------------------------------------------
 # (d) A re-entrant drain of a request already past QUEUED
 # ---------------------------------------------------------------------------
 
