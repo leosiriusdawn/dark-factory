@@ -90,6 +90,7 @@ from orchestrator import (
     verify_tests_only_selection,
 )
 from orchestrator.attempt_summary import AttemptSummary
+from orchestrator.baseline_attribution import GatePass
 from orchestrator.build_cache_facts import BuildCacheFacts
 from orchestrator.build_cache_facts import fold as fold_build_cache
 from orchestrator.build_canon import resolve_leg_launcher_reaping_stamped
@@ -2236,6 +2237,8 @@ class _MainShaBaseline:
     every_module: frozenset[str] | None = None
     # Module prefix -> that module's failing ids, from narrowed probes.
     by_module: Mapping[str, frozenset[str]] = field(default_factory=dict)
+    # What the full-breadth merge gate that passed here proved; None when no gate pass vouches for this SHA.
+    gate_pass: GatePass | None = None
     # time.monotonic() when _remember_main_baseline wrote this record (task 12045).
     written_at: float = field(default=0.0, compare=False)
 
@@ -2271,6 +2274,13 @@ def _recall_main_baseline(main_sha: str, *, touch: bool) -> _MainShaBaseline | N
     if record is not None and touch:
         _BASELINE_FAILING_IDS_CACHE.move_to_end(main_sha)
     return record
+
+
+def _set_gate_pass(main_sha: str, gate_pass: GatePass | None) -> None:
+    """Rewrite only *main_sha*'s gate pass: its ids, its ``written_at`` and its place in the recency order stay."""
+    record = _recall_main_baseline(main_sha, touch=False)
+    if record is not None:
+        _BASELINE_FAILING_IDS_CACHE[main_sha] = replace(record, gate_pass=gate_pass)
 
 
 def _baseline_entry_age(main_sha: str) -> float | None:
@@ -2332,6 +2342,17 @@ def seed_main_baseline(
         _BASELINE_SKIPPED_IDS_CACHE.pop(main_sha, None)
     else:
         _BASELINE_SKIPPED_IDS_CACHE[main_sha] = frozenset(skipped)
+
+
+def seed_gate_pass_baseline(main_sha: str, verify: 'VerifyResult') -> None:
+    """Seed *main_sha* as all green, from *verify*, the full-breadth merge gate that passed on that tree.
+
+    The only writer of a :class:`GatePass`, so the one source of a tip whose
+    reds the task-role guard answers without a probe
+    (:func:`_baseline_attributed_decision`). A probe's own fill never is one.
+    """
+    seed_main_baseline(main_sha, frozenset(), skipped=verify.skipped_test_ids)
+    _set_gate_pass(main_sha, GatePass.of(verify.skipped_test_ids, verify.failing_test_ids_by_module))
 
 
 async def main_baseline_failing_ids(
@@ -12597,7 +12618,7 @@ async def main_probe_verdict(
     """
     started = time.monotonic()
     outcome = await _main_probe_decision(
-        failing_result, config, module_configs, task_files, git_ops,
+        failing_result, worktree, config, module_configs, task_files, git_ops,
         role=role, flake_sink=flake_sink,
     )
     if record_sink is not None:
@@ -12749,8 +12770,48 @@ def _ids_wholly_in_baseline(
     return BaselineShadow(wholly, mapped)
 
 
+def _baseline_attributed_decision(
+    failing_result: VerifyResult,
+    worktree: Path,
+    config: 'OrchestratorConfig',
+    module_configs: 'list[ModuleConfig]',
+    main_sha: str,
+) -> ProbeDecision | None:
+    """Task-own when the gate pass at *main_sha* proved every failing id green, else None. Cache-only, never raised.
+
+    None whenever *failing_result* is red in anything but module test legs, or an id does not map to
+    exactly one of those modules in *worktree*: the caller then takes the route it took before task 15697.
+    """
+    try:
+        record = _recall_main_baseline(main_sha, touch=False)
+        red_modules = main_probe_units.red_test_modules_only(failing_result.units)
+        if record is None or record.gate_pass is None or red_modules is None:
+            return None
+        registered = {**config.module_configs_or_empty, **{mc.prefix: mc for mc in module_configs}}
+        red_configs = {prefix: mc for prefix, mc in registered.items() if prefix in red_modules}
+        mapped_ids: list[tuple[str, str]] = []
+        for node_id in failing_ids_not_passed_over(failing_result):
+            candidates = node_id_module_candidates(worktree, red_configs, node_id)
+            if len(candidates) != 1:
+                return None
+            mapped_ids += candidates
+        if not record.gate_pass.clears(red_modules, mapped_ids):
+            return None
+        return ProbeDecision(
+            ProbePath.BASELINE_HIT, ProbeVerdict.TASK_OWN, ProbeReason.BASELINE_ATTRIBUTED,
+            cache_entry_age_secs=_baseline_entry_age(main_sha),
+        )
+    except Exception:
+        logger.warning(
+            'verify_failure_is_preexisting_on_main: attributing the failure to the gate pass at main %.8s '
+            'raised; probing main instead', main_sha, exc_info=True,
+        )
+        return None
+
+
 async def _main_probe_decision(
     failing_result: VerifyResult,
+    worktree: Path,
     config: 'OrchestratorConfig',
     module_configs: 'list[ModuleConfig]',
     task_files: 'list[str] | None',
@@ -12778,6 +12839,10 @@ async def _main_probe_decision(
             return _GuardOutcome(None, _failsafe(ProbePath.NO_MAIN_SHA))
         # Measured before any route can probe or seed the baseline cache.
         tip_seeded, ids_wholly = _entry_shadows(failing_result, config, module_configs, main_sha)
+        if role == 'task':
+            attributed = _baseline_attributed_decision(failing_result, worktree, config, module_configs, main_sha)
+            if attributed is not None:
+                return _GuardOutcome(main_sha, attributed, tip_seeded, ids_wholly)
         decision = await _routed_main_probe_decision(
             failing_result, config, module_configs, task_files, git_ops, main_sha, flake_sink, role=role,
         )
