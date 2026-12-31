@@ -10,9 +10,6 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import os
-import shlex
-import shutil
 import subprocess
 import time
 from collections.abc import Callable, Mapping
@@ -20,6 +17,7 @@ from pathlib import Path
 from typing import NamedTuple
 
 import pytest
+from _git_faults import fail_git_argv
 from _git_fixtures import seed_repo
 from _merge_lane_fakes import lane_scene_config
 from _orch_helpers import git_env_with_ceiling
@@ -139,24 +137,6 @@ async def _finalize(
     )
 
 
-def _fail_one_git_call(monkeypatch: pytest.MonkeyPatch, bin_dir: Path, argv: str) -> None:
-    """Put a ``git`` first on PATH that fails exactly *argv* and runs every other call."""
-    real_git = shutil.which('git')
-    assert real_git is not None
-    bin_dir.mkdir(parents=True)
-    shim = bin_dir / 'git'
-    shim.write_text(
-        '#!/bin/sh\n'
-        f'if [ "$*" = {shlex.quote(argv)} ]; then\n'
-        "  echo 'fatal: injected failure (test fault injection)' >&2\n"
-        '  exit 128\n'
-        'fi\n'
-        f'exec {shlex.quote(real_git)} "$@"\n'
-    )
-    shim.chmod(0o755)
-    monkeypatch.setenv('PATH', f'{bin_dir}{os.pathsep}{os.environ["PATH"]}')
-
-
 def _blocked_reason(outcome: MergeOutcome) -> str:
     assert outcome.status == 'blocked', outcome
     assert outcome.reason is not None
@@ -188,7 +168,7 @@ async def test_a_failed_second_parent_probe_compares_the_task_worktree_head(
     the worktree's live HEAD and still sees the dropped file.
     """
     scene = _landing_that_drops_the_branch(repo, tmp_path, {'feature.txt': 'branch work\n'})
-    _fail_one_git_call(monkeypatch, tmp_path / 'bin', f'rev-parse {scene.landed}^2')
+    fail_git_argv(monkeypatch, tmp_path / 'bin', f'rev-parse {scene.landed}^2')
 
     outcome = await _finalize(
         git_ops, _request(lane_config, scene.worktree), landed=scene.landed, base=scene.base,
@@ -227,7 +207,7 @@ async def test_the_triage_hint_names_a_placeholder_when_no_tip_is_on_record(
 ) -> None:
     """Without a recorded tip the triage command names ``<branch-tip>`` for the human to fill in."""
     scene = _landing_that_drops_the_branch(repo, tmp_path, {'feature.txt': 'branch work\n'})
-    _fail_one_git_call(monkeypatch, tmp_path / 'bin', f'rev-parse {scene.landed}^2')
+    fail_git_argv(monkeypatch, tmp_path / 'bin', f'rev-parse {scene.landed}^2')
 
     outcome = await _finalize(
         git_ops, _request(lane_config, scene.worktree), landed=scene.landed, base=scene.base,
@@ -401,7 +381,7 @@ async def test_an_unreadable_branch_delta_keeps_the_relocation_flagged(
 ) -> None:
     """When the branch's own delta cannot be read, the relocated path is compared and flagged."""
     scene = _relocation(repo, tmp_path)
-    _fail_one_git_call(
+    fail_git_argv(
         monkeypatch, tmp_path / 'bin', f'diff {scene.fork}:a.py {scene.branch_tip}:b.py',
     )
 
@@ -449,7 +429,7 @@ async def test_an_unreadable_merged_blob_keeps_the_relocation_flagged(
 ) -> None:
     """When the merged blob cannot be read, the relocated path is compared and flagged."""
     scene = _relocation(repo, tmp_path)
-    _fail_one_git_call(monkeypatch, tmp_path / 'bin', f'show {scene.landed}:b.py')
+    fail_git_argv(monkeypatch, tmp_path / 'bin', f'show {scene.landed}:b.py')
 
     with caplog.at_level(logging.INFO, logger=GATES_LOGGER):
         outcome = await _finalize_relocation(git_ops, lane_config, scene)

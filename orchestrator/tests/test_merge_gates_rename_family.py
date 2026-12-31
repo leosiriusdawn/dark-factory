@@ -6,21 +6,19 @@ Each test drives one of the three gate entry points production calls —
 (merge_lane/worker.py) — against a real git repository, and pins the exact
 log record the gate emits, because for a passing stale-path entry that
 record is the gate's only output.  Git failures are injected at the process
-boundary by a PATH ``git`` shim (:func:`_fail_git_argv`), never by patching
+boundary by a PATH ``git`` shim (:func:`_git_faults.fail_git_argv`), never by patching
 lane internals.
 """
 
 from __future__ import annotations
 
 import logging
-import os
-import shlex
-import shutil
 import subprocess
 from collections.abc import Mapping
 from pathlib import Path
 
 import pytest
+from _git_faults import fail_git_argv
 from _git_fixtures import seed_repo
 from _resolution_merges import resolution_merge
 
@@ -100,25 +98,6 @@ def _record(caplog: pytest.LogCaptureFixture, needle: str) -> str:
         f'expected exactly one record containing {needle!r}; got {messages!r}'
     )
     return messages[0]
-
-
-def _fail_git_argv(
-    monkeypatch: pytest.MonkeyPatch, bin_dir: Path, argv_glob: str,
-) -> None:
-    """Fail every git argv matching *argv_glob* at the process boundary, so no ``_run`` patch is needed."""
-    real_git = shutil.which('git')
-    assert real_git is not None
-    bin_dir.mkdir(parents=True)
-    shim = bin_dir / 'git'
-    shim.write_text(
-        '#!/bin/sh\n'
-        f'fail_glob={shlex.quote(argv_glob)}\n'
-        'case "$*" in $fail_glob) '
-        "echo 'fatal: injected failure (test fault injection)' >&2; exit 128 ;; esac\n"
-        f'exec {shlex.quote(real_git)} "$@"\n'
-    )
-    shim.chmod(0o755)
-    monkeypatch.setenv('PATH', f'{bin_dir}{os.pathsep}{os.environ["PATH"]}')
 
 
 @pytest.mark.asyncio
@@ -328,7 +307,7 @@ class TestResolverProbeFailuresNameTheTask:
         _commit(git_repo, {'pkg/old.py': _module('mod')}, 'add old')
         sha = _mv(git_repo, 'pkg/old.py', 'pkg/new.py', 'rename')
         head = _commit(git_repo, {'pkg/new.py': _module('edited')}, 'edit')
-        _fail_git_argv(monkeypatch, tmp_path / 'bin', 'log --diff-filter=D *')
+        fail_git_argv(monkeypatch, tmp_path / 'bin', 'log --diff-filter=D *')
 
         with caplog.at_level(logging.WARNING, logger=LANE_LOGGER):
             result = await _check_plan_files_touched_in_branch(
@@ -347,7 +326,7 @@ class TestResolverProbeFailuresNameTheTask:
     ):
         base = _commit(git_repo, {'pkg/real.py': _module('real')}, 'add real')
         head = _commit(git_repo, {'pkg/real.py': _module('edited')}, 'edit real')
-        _fail_git_argv(monkeypatch, tmp_path / 'bin', 'log -1 --format=%H *')
+        fail_git_argv(monkeypatch, tmp_path / 'bin', 'log -1 --format=%H *')
 
         with caplog.at_level(logging.WARNING, logger=LANE_LOGGER):
             result = await _check_plan_files_touched_in_branch(
@@ -409,7 +388,7 @@ class TestPlanFilesGateArms:
             },
             'edit three',
         )
-        _fail_git_argv(monkeypatch, tmp_path / 'bin', 'ls-tree * -- pkg/broken.py')
+        fail_git_argv(monkeypatch, tmp_path / 'bin', 'ls-tree * -- pkg/broken.py')
 
         with caplog.at_level(logging.WARNING, logger=LANE_LOGGER):
             result = await _check_plan_files_touched_in_branch(
@@ -509,7 +488,7 @@ class TestDropGuardAuditTrail:
         caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch,
     ):
         merge, main_sha = _main_relocates_what_the_branch_edited(git_repo)
-        _fail_git_argv(monkeypatch, tmp_path / 'bin', 'diff -M --name-status *')
+        fail_git_argv(monkeypatch, tmp_path / 'bin', 'diff -M --name-status *')
 
         with caplog.at_level(logging.WARNING, logger=LANE_LOGGER):
             result = await _check_plan_targets_in_tree(
@@ -601,7 +580,7 @@ class TestEquivalenceGateAuditTrail:
     ):
         task_head, main_sha = _branch_relocates_what_main_edited(git_repo)
         adv = _merge_no_ff(git_repo, 'task/equiv')
-        _fail_git_argv(monkeypatch, tmp_path / 'bin', 'diff -M --name-status *')
+        fail_git_argv(monkeypatch, tmp_path / 'bin', 'diff -M --name-status *')
 
         with caplog.at_level(logging.WARNING, logger=LANE_LOGGER):
             result = await _check_post_merge_equivalence(
