@@ -1841,11 +1841,14 @@ class MergeScreenConfig(BaseModel):
         ),
     )
     chain_timeout_secs: float = Field(
-        default=30.0,
+        default=90.0,
         gt=0,
         description=(
-            'Bound on one chain-tip screen. On overrun the chain proceeds '
-            '(fail open). See plans/merge-pre-verify-screen-prd.md decisions 4 and 8.'
+            'Bound on one screen of one chain prefix, lane reset included. It '
+            "runs inside the dispatch's verify task while that holds its verify "
+            'host lease, at most 1 + ceil(log2 links) times per chain. On '
+            'overrun the chain is verified as built (fail open). See '
+            'plans/merge-pre-verify-screen-prd.md decisions 4 and 8.'
         ),
     )
     error_streak_alarm: int = Field(
