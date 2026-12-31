@@ -195,7 +195,7 @@ class TestTheArmTable:
         assert arm.kind is _mod().ArmKind.SECOND_PASS
         assert arm.scope is _mod().ArmScope.SOAK_JUDGE_BAND
 
-    def test_only_the_shipped_prompt_is_shared(self) -> None:
+    def test_only_the_f3p_prompt_is_shared(self) -> None:
         prompted = [arm for arm in _mod().ARMS if arm.kind != 'transform']
         assert all(arm.prompt for arm in prompted)
         by_sha: dict[str, list[str]] = {}
@@ -203,7 +203,7 @@ class TestTheArmTable:
             by_sha.setdefault(_sha(arm.prompt), []).append(arm.name)
         shared = [names for names in by_sha.values() if len(names) > 1]
         assert shared == [['f3p', 'f3p-repeat', 'b1-sol-medium', 'b2-sol-high']]
-        assert _arm('f3p').prompt is _SHIPPED
+        assert _arm('f3p').prompt == _wording().F3P_JUDGE_SYSTEM_PROMPT
         assert _arm('psi-repro').prompt == _wording().PSI_JUDGE_SYSTEM_PROMPT
 
     def test_the_baseline_arms_run_the_shipped_model_at_each_effort(self) -> None:
@@ -217,9 +217,10 @@ class TestTheArmTable:
 class TestJudgeCase:
     def test_drives_the_shipped_judge_with_a_one_candidate_slate(self) -> None:
         client = _client(_amends)
-        row = asyncio.run(_judge(_case(), _arm('b1-sol-medium'), client))
+        arm = _arm('b1-sol-medium')
+        row = asyncio.run(_judge(_case(), arm, client))
         sent = client.responses.create.call_args.kwargs
-        assert sent['instructions'] is _SHIPPED
+        assert sent['instructions'] == arm.prompt
         assert sent['model'] == 'gpt-6.1-sol'
         assert re.findall(r'- id: (\S+)', str(sent['input'])) == ['T-E1']
         assert row['judge_outcome'] == 'amended'
@@ -227,7 +228,7 @@ class TestJudgeCase:
         assert row['routed_outcome'] == 'amended'
         assert (row['arm'], row['entry_id'], row['target_id']) == ('b1-sol-medium', 'E1', 'T-E1')
         assert (row['model'], row['effort']) == ('gpt-6.1-sol', 'medium')
-        assert row['prompt_sha256'] == _sha(_SHIPPED)
+        assert row['prompt_sha256'] == _sha(arm.prompt)
         assert row['cases_sha256'] == _CASES_SHA
         assert (row['calls'], row['attempts']) == (1, 1)
         assert row['seconds'] >= 0
@@ -341,7 +342,7 @@ class TestRunArms:
         path.write_text(json.dumps(row) + '\n')
         with pytest.raises(ValueError, match='f' * 64) as refusal:
             _run([_case('E1'), _case('E2')], [_arm()], tmp_path, _client(_amends))
-        expected = _CASES_SHA if key == 'cases_sha256' else _sha(_SHIPPED)
+        expected = _CASES_SHA if key == 'cases_sha256' else _sha(_arm().prompt)
         assert expected in str(refusal.value)
 
     def test_the_spend_cap_stops_dispatch_and_names_the_partial_arms(self, tmp_path: Path) -> None:
@@ -436,7 +437,7 @@ class TestTheLeverArms:
         assert (d1.kind, d1.parent, d1.scope) == ('judge', None, 'all')
         for arm in (a1, c1, d1):
             assert (arm.model, arm.effort) == ('gpt-6.1-sol', 'low')
-            assert arm.prompt != _SHIPPED
+            assert arm.prompt != _wording().F3P_JUDGE_SYSTEM_PROMPT
 
     @pytest.mark.parametrize('name', _LEVERS)
     def test_each_lever_prompt_keeps_the_shipped_reply_contract(self, name: str) -> None:
@@ -455,11 +456,11 @@ class TestTheLeverArms:
         self, name: str,
     ) -> None:
         exemplars = _mod().LEVER_EXEMPLARS[name]
-        shipped = write_triage_judge.JUDGE_EXEMPLARS
-        assert exemplars[:len(shipped)] == shipped
-        (added,) = exemplars[len(shipped):]
+        baseline = _wording().EXEMPLARS_THROUGH_F3P
+        assert exemplars[:len(baseline)] == baseline
+        (added,) = exemplars[len(baseline):]
         assert (added.candidate, added.verdict) == (_GREENHOUSE, 'contests')
-        assert added not in shipped
+        assert added not in baseline
 
     def test_the_first_pass_levers_add_different_exemplars(self) -> None:
         a1, d1 = (_mod().LEVER_EXEMPLARS[name][-1] for name in _LEVERS[::2])
