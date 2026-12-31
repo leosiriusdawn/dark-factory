@@ -287,6 +287,16 @@ class TestChainTruncationOnTheRow:
         fields = facts.event_fields()
         assert (fields['chain_truncated_reason'], fields['chain_truncated_at']) == ('conflict', 'b3')
 
+    def test_a_screen_truncation_is_recorded_on_the_row(self) -> None:
+        screened = ChainTruncation('screen_failed', 'b4')
+        assert screened.event_fields() == {
+            'chain_truncated_reason': 'screen_failed', 'chain_truncated_at': 'b4',
+        }
+        fields = MergeVerifyDispatchFacts().truncated_by(
+            ChainTruncation.of('screen_failed', 'b4'),
+        ).event_fields()
+        assert (fields['chain_truncated_reason'], fields['chain_truncated_at']) == ('screen_failed', 'b4')
+
 
 class TestChainTruncationInvariants:
     def test_of_nothing_is_no_truncation(self) -> None:
@@ -338,7 +348,7 @@ class TestClosedVocabulary:
         reasons = set(typing.get_args(ChainTruncationReason))
         assert reasons == {
             'conflict', 'train_request', 'stacked_on_unlanded_base', 'already_merged',
-            'merge_error', 'lane_base_mismatch',
+            'merge_error', 'lane_base_mismatch', 'screen_failed',
         }
         assert reasons == CHAIN_TRUNCATION_REASONS
 
