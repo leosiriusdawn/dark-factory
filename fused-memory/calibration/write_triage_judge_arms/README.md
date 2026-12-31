@@ -8,8 +8,14 @@ from the model effect. Task 9045 built the arms and task 11213 runs them.
 
 This directory holds what the runs write: `<wording>__<model>.json`, its `.md`
 render and its `.cases.jsonl` for three of the arms, and `comparison.json` with
-its `comparison.md`. The fourth arm, `shipped` x `gpt-6.1-sol`, is the committed
-arbiter, `calibration/write_triage_judge_accuracy_report.json`.
+its `comparison.md`. The fourth arm, `shipped` x `gpt-6.1-sol`, is the arbiter,
+`calibration/write_triage_judge_accuracy_report.json`, as committed at
+`171784f6b4`.
+
+The grid was measured on 2026-11-22, when `shipped` was the F3′ prompt, now
+selectable as `--wording f3p`. Task 15751 has since shipped another prompt and
+regenerated the arbiter, so today's arbiter is not this grid's fourth arm. That
+prompt is compared with F3′ in [`../write_triage_a1_ship/`](../write_triage_a1_ship/README.md).
 
 Run every command from the fused-memory package root.
 

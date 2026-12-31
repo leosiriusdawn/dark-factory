@@ -358,9 +358,19 @@ contest (lever e1).**
 - *Acceptance:* the arbiter's distractor control and attach accuracy are
   no worse than F3′'s. A re-run of `a1-e1-combined` against the shipped
   prompt reproduces ΔM3 ≤ −0.110 against f3p, and false contests within
-  +60 population.
+  +72 population. Leo widened that limit from +60 on 2026-12-31, before the
+  run.
 - *Estimated cost:* about $2 per corpus replay at list price, plus the
   arbiter's own run.
+- *Status (2026-12-31):* shipped by task 15751, on one run of each
+  measurement. Three acceptance results pass: distractor control 18/18 against
+  18/18 for F3′, ΔM3 −0.2323, and false contests +60.97. Attach accuracy misses
+  by one duplicate: strict is 17/75 against 18/75, while any is 73/75 against
+  72/75. Leo accepted the prompt as an exception, not as a pass (esc-15751-5).
+  The rule and the evidence are in
+  `fused-memory/calibration/write_triage_a1_ship/README.md`. The population
+  artifacts were not republished: `publish` judges nothing, so it would stamp
+  the new prompt on rows measured under the old one.
 
 **F3. Out-of-sample confirmation of M3 after F1 and F2 land.**
 - *Description:* Rate a fresh sample as in

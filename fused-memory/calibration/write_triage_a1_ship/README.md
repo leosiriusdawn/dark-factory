@@ -55,13 +55,24 @@ One run each, 2026-12-31. The rule above is unchanged.
 
 Criterion 2 is not met. Leo accepted the prompt anyway on 2026-12-31
 (escalation esc-15751-5), as an exception to this rule and not as a pass. The
-miss is one duplicate: F3′ called it `restated` and linked it to its canonical
-record, and a1 calls it `contested` and links it to a record of another
-cluster. The other 74 agree on this measure.
+miss is one duplicate, case index 2: F3′ called it `restated` and linked it to
+its canonical record, and a1 calls it `contested` and links it to
+`288805b3-c2e2-4af5-ade1-ef3968fb1b60`, a live record outside the labelled
+fixture. The other 74 agree on this measure.
 
 The price Leo was shown: on the same slates a1 answers 47 of the 75 duplicates
 `contested`, against 35 for F3′. The week of live filings rated by task 15752,
 before task 3131 is released, is the check on what this costs in use.
+
+The other figures the rule reports without deciding on:
+
+- `f3p-repeat`'s `m3_delta` is +0.0444 [-0.0062, +0.1108].
+- Duplicate accuracy is 26/75 on the retrieved slates against 37/75 for F3′,
+  and 43/75 on the seeded slates against 49/75.
+
+One step differed from the runbook. The slates were snapshotted by the
+arbiter's own retrieval in a separate step and checked before any judge call,
+so the arbiter run also read them with `--slates-in`, not `--slates-out`.
 
 ## Runbook
 
@@ -81,9 +92,10 @@ watcher session runs sections 1 and 2 through its own sub-agent. No task agent
 does, and no credential is granted to the task.
 
 Unsetting the variables does not prevent a live call from pytest.
-`src/fused_memory/server/main.py` calls `load_dotenv()` at import, which from a
-task worktree finds the main checkout's `.env`. Do not run the live tests of
-section 2 without that ruling.
+`graphiti_core` calls `load_dotenv()` at import, which from a task worktree
+finds the main checkout's `.env` (task 10728). Set `PYTHON_DOTENV_DISABLED=1`
+on every fused-memory pytest run that is not meant to call the judge, and do
+not run the live tests of section 2 without that ruling.
 
 ### 1. The M3 re-run
 
