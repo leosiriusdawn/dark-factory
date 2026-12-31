@@ -2002,6 +2002,99 @@ class TestRunStdinHeartbeat:
         assert excinfo.value.errno == errno.EBADF
         assert closed == [7]
 
+    def test_the_whole_head_precedes_the_first_beat(self):
+        """A head the channel takes a few bytes at a time arrives whole, before any token."""
+        from orchestrator.verify_cancel import HEARTBEAT_TOKEN, run_stdin_heartbeat
+
+        head = b'0123456789'
+        stop = threading.Event()
+        sent = bytearray()
+        closed: list[int] = []
+
+        def write_three_bytes_at_most(fd, data):
+            taken = bytes(data[:3])
+            sent.extend(taken)
+            if len(sent) == len(head) + 2:
+                stop.set()
+            return len(taken)
+
+        run_stdin_heartbeat(
+            7, stop, interval=0.0, head=head, write_fn=write_three_bytes_at_most, close_fn=closed.append,
+        )
+
+        assert bytes(sent) == head + HEARTBEAT_TOKEN * 2
+        assert closed == [7]
+
+    def test_a_full_pipe_mid_head_is_retried_and_loses_no_byte(self):
+        """Unlike a beat, which a full pipe skips, every byte of the head is delivered once."""
+        from orchestrator.verify_cancel import HEARTBEAT_TOKEN, run_stdin_heartbeat
+
+        head = b'0123456789'
+        stop = threading.Event()
+        attempts: list[int] = []
+        sent = bytearray()
+        closed: list[int] = []
+
+        def full_on_every_other_write(fd, data):
+            attempts.append(fd)
+            if len(attempts) % 2 == 0:
+                raise BlockingIOError('pipe full')
+            taken = bytes(data[:4])
+            sent.extend(taken)
+            if len(sent) > len(head):
+                stop.set()
+            return len(taken)
+
+        run_stdin_heartbeat(
+            7, stop, interval=0.0, head=head, write_fn=full_on_every_other_write, close_fn=closed.append,
+        )
+
+        assert bytes(sent) == head + HEARTBEAT_TOKEN
+        assert closed == [7]
+
+    def test_a_channel_that_dies_mid_head_raises_nothing(self):
+        """EPIPE in the head is as benign as in a beat: the dispatch reports the dead child itself."""
+        from orchestrator.verify_cancel import run_stdin_heartbeat
+
+        stop = threading.Event()
+        attempts: list[int] = []
+        closed: list[int] = []
+
+        def broken_after_one_write(fd, data):
+            attempts.append(fd)
+            if len(attempts) == 1:
+                return 1
+            if len(attempts) == 3:
+                stop.set()
+            raise BrokenPipeError('child gone')
+
+        run_stdin_heartbeat(
+            7, stop, interval=0.0, head=b'0123456789', write_fn=broken_after_one_write, close_fn=closed.append,
+        )
+
+        assert closed == [7]
+
+    def test_a_stop_ends_a_head_that_cannot_be_written(self):
+        """A pipe nobody drains cannot hold the writer past its stop."""
+        from orchestrator.verify_cancel import run_stdin_heartbeat
+
+        stop = threading.Event()
+        attempts: list[int] = []
+        closed: list[int] = []
+
+        def always_full(fd, data):
+            attempts.append(fd)
+            if len(attempts) == 3:
+                stop.set()
+            raise BlockingIOError('pipe full')
+
+        run_stdin_heartbeat(
+            7, stop, interval=0.0, head=b'0123456789', write_fn=always_full, close_fn=closed.append,
+        )
+
+        assert len(attempts) == 3
+        assert closed == [7]
+
 
 #: Wedge detector for the writer's stop, not a performance budget — paid only
 #: when the test is already failing.  Taken FROM production rather than

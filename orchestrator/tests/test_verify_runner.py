@@ -10623,6 +10623,31 @@ class TestDefaultSshHeartbeatRun:
         assert 'HEARTBEAT_MARKER' in stdout
         assert stderr == ''
 
+    async def test_a_head_larger_than_the_pipe_arrives_whole_ahead_of_the_beats(self):
+        import hashlib
+        import sys
+
+        from orchestrator.verify_cancel import HEARTBEAT_TOKEN
+        from orchestrator.verify_runner import _default_ssh_heartbeat_run
+
+        head = b'x' * 300_000 + b'\n'
+        child = (
+            'import hashlib, os\n'
+            "got = b''\n"
+            "while b'\\n' not in got:\n"
+            '    got += os.read(0, 65536)\n'
+            "head, newline, beats = got.partition(b'\\n')\n"
+            'beat = beats or os.read(0, 1)\n'
+            'print(len(head + newline), hashlib.sha256(head + newline).hexdigest(), beat[:1].hex())\n'
+        )
+
+        rc, stdout, stderr = await _default_ssh_heartbeat_run(
+            [sys.executable, '-c', child], stdin_head=head, heartbeat_interval=0.05,
+        )
+
+        assert (rc, stderr) == (0, '')
+        assert stdout.split() == [str(len(head)), hashlib.sha256(head).hexdigest(), HEARTBEAT_TOKEN.hex()]
+
     async def test_swallows_epipe_on_immediate_child_exit(self):
         """A child that closes its own stdin (simulating the read end vanishing,
         as happens once ssh/the child is gone) and keeps running briefly gives
