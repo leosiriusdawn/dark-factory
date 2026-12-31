@@ -8325,13 +8325,22 @@ attributable ones and ones main skipped, and both consumers use it. When
 `verify.verify_failure_is_preexisting_on_main` does not return the task-fault
 verdict from the id diff. It logs the ids and falls through to the
 `(category, cause_hint)` signature comparison. A single id that main ran
-green still blames the branch. The merge-queue branch-block reason uses the
-same split: "N new failing test(s) not present on main" counts only tests
-main actually ran, and skipped-on-main ids get their own clause saying they
-are not evidence of a branch fault.
+green still blames the branch, unless the companion rule below clears it. The
+merge-queue branch-block reason uses the same split: "N new failing test(s)
+that did not fail in main's recorded run" counts only tests main actually ran,
+and skipped-on-main ids get their own clause saying they are not evidence of a
+branch fault.
 
 Both refinements are **cache-only** — they never trigger a probe on the
 critical path — so a cold cache degrades to the previous behaviour exactly.
+
+The companion rule (task 4585): one green run of main is not proof either. A
+gate pass is one scheduled run, and a test that needs a neighbour on its xdist
+worker can pass there and fail in the next verify. So before a merge-role
+probe blames a branch, it runs each new failure by itself on bare main
+(`orchestrator/src/orchestrator/new_failures_on_main.py`). If every one fails
+there twice, the break is main's: it is recorded as `id_diff_fails_alone`, and
+its reason names the tests to run alone, because main's whole suite is green.
 
 ---
 

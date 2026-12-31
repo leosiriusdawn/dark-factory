@@ -2754,14 +2754,14 @@ def describe_new_failing_ids(new_ids: Iterable[str], main_sha: str) -> str:
 
     Partitioned by :func:`partition_new_failing_ids`: only attributable ids are
     counted as new failures; unattributable ones are named under
-    :data:`SKIPPED_ON_MAIN_REASON_CLAUSE`.  With no unattributable id the
-    wording is the pre-3226 one byte for byte.
+    :data:`SKIPPED_ON_MAIN_REASON_CLAUSE`.  Neither clause says main is green
+    for a test: its baseline is one recorded run.
     """
     attributable, unattributable = partition_new_failing_ids(new_ids, main_sha)
     clauses = []
     if attributable:
         clauses.append(
-            f'{len(attributable)} new failing test(s) not present on main: '
+            f"{len(attributable)} new failing test(s) that did not fail in main's recorded run: "
             f"{', '.join(sorted(attributable))}"
         )
     if unattributable:
