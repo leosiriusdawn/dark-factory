@@ -2,7 +2,7 @@
 
 The channel is newline-delimited C2 v1 JSON records. This module writes DF's own
 ``channel_open`` header and applies C3 rules 1 (presence) and 3 (the failed
-run_all members), and reads the ``build_cache`` events of the canonical build
+run_all members), reads what one named member did, and reads the ``build_cache`` events of the canonical build
 primitive (plans/canonical-build-path-shared-cache-prd.md C6) through
 ``build_cache_facts.py``. The contract's home is reify
 ``docs/prds/v0_6/run-all-runner-infra-harness.md`` §4 C2/C3, as amended by reify
@@ -24,6 +24,7 @@ import time
 import uuid
 from collections.abc import AsyncIterator, Iterator, Mapping
 from dataclasses import dataclass
+from enum import StrEnum
 from pathlib import Path
 
 from shared.asyncio_tasks import await_all_through_cancels
@@ -54,6 +55,15 @@ def encode_channel_open(*, role: str, verify_id: str) -> bytes:
         'verify_id': verify_id,
     }
     return json.dumps(record, separators=(',', ':')).encode() + b'\n'
+
+
+class MemberOutcome(StrEnum):
+    """What one named member of a run_all did; ``ABSENT``: the run finished and ran no such member."""
+
+    PASSED = 'passed'
+    FAILED = 'failed'
+    ABSENT = 'absent'
+    NO_VERDICT = 'no_verdict'
 
 
 @dataclass(frozen=True)
@@ -107,14 +117,32 @@ class VerifyEventChannel:
         """
         if not self._ran_run_all():
             return None
-        if self.run_starts > len(self.run_finishes) or any(
-            finish.interrupted for finish in self.run_finishes
-        ):
+        if self._run_was_cut_short():
             return IncompleteRunCause.RUN_INTERRUPTED
         failed = self.failed_run_all_members() or []
         if failed and all(self._last_rc(name) in MEMBER_KILLED_RCS for name in failed):
             return IncompleteRunCause.MEMBER_KILLED
         return None
+
+    def member_outcome(self, member: str) -> MemberOutcome:
+        """What ``member`` did here, from its own finish record.
+
+        ``run_finish`` cannot tell: a run of one member lists every other one as
+        skipped, and the producer omits names past its record limit.
+        """
+        if not self._ran_run_all() or self._run_was_cut_short():
+            return MemberOutcome.NO_VERDICT
+        rc = self._last_rc(member)
+        if rc is None:
+            return MemberOutcome.NO_VERDICT if self.skipped_lines else MemberOutcome.ABSENT
+        if rc in MEMBER_KILLED_RCS:
+            return MemberOutcome.NO_VERDICT
+        return MemberOutcome.FAILED if rc else MemberOutcome.PASSED
+
+    def _run_was_cut_short(self) -> bool:
+        return self.run_starts > len(self.run_finishes) or any(
+            finish.interrupted for finish in self.run_finishes
+        )
 
     def _last_rc(self, member: str) -> int | None:
         attempts = [finish for finish in self.member_finishes if finish.member == member]
