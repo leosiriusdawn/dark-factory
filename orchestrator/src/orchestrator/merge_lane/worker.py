@@ -12141,24 +12141,22 @@ class SpeculativeMergeWorker:
                         item = self._verifier_queue.get_nowait()
                         is_from_verifier_queue = True
                     except asyncio.QueueEmpty:
-                        # Multi-host fill-ahead: when real verify tasks are
-                        # STILL RUNNING (not done) AND a host slot is free, race the
-                        # next queue item against the running verifies so dispatch-
-                        # fill launches N+1 to the free slot while N verifies — but a
-                        # verify *completing*, or a parked head's gate re-verify
-                        # completing (task 6155), must ALSO wake us so FINALIZE-HEAD
-                        # runs.
+                        # Multi-host fill-ahead: while the HEAD is undecided AND a
+                        # host slot is free, race the next queue item against the
+                        # running verifies so dispatch-fill launches N+1 to the free
+                        # slot while N verifies — but a verify *completing*, or a
+                        # parked head's gate re-verify completing (task 6155), must
+                        # ALSO wake us so FINALIZE-HEAD runs.
                         # Otherwise the last item of a merge burst would hang: its
                         # verify finishes in the background but FINALIZE-HEAD is never
                         # reached, so _finalize_inflight() never runs and the merge()
                         # caller's result Future is never resolved.
+                        # A decided head never waits here: its task is done, so it is
+                        # not in the wait set below and could not end the wait. It is
+                        # finalized now, whatever still runs behind it (task 9341).
                         # Single-host: free_host_count()==0 when the local slot is
                         # held → else branch, break immediately → byte-identical to
                         # prior serial behaviour.
-                        # Guard: only block while the HEAD is undecided.  A task
-                        # already done is not in the wait set below, so a head
-                        # decided before it became the head is finalized now,
-                        # whatever still runs behind it (task 9341).
                         if (
                             self._running_head_task() is not None
                             and self._host_allocator is not None
