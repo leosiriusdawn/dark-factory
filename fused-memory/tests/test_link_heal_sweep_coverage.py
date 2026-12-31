@@ -20,6 +20,7 @@ from _link_heal_harness import (
     DF,
     PROJECTS,
     REIFY,
+    Answer,
     FakeAdjudicator,
     LinkHealHarness,
     RecordingFiler,
@@ -48,7 +49,9 @@ from _link_heal_sweeps import (
 
 from fused_memory.maintenance.link_adjudicator import AdjudicationFailure
 from fused_memory.maintenance.link_heal import HealAction, LinkImage, Verdict
+from fused_memory.maintenance.link_heal_executor import RUN_REPORT_ANCHOR
 from fused_memory.maintenance.link_heal_ledger import (
+    MAX_UNREAD_SWEEPS,
     ActionState,
     Disposition,
     LinkHealLedger,
@@ -124,15 +127,12 @@ class TestTheWindow:
         assert OLD in {record.child_id for record in ledger.run_records(report.plan_run_id)}
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize('failure', ['adjudication', 'read'])
     async def test_an_incomplete_sweep_does_not_advance_the_watermark(
-        self, harness, ledger, tmp_path, failure,
+        self, harness, ledger, tmp_path,
     ):
         await run_one_sweep(harness, ledger, tmp_path, settings=sweep_settings(), filer=RecordingFiler())
         second = NOW + DAY
-        child = seed_sighting(harness, 1, 'an unjudgeable sighting', '2026-11-02T12:00:00+00:00')
-        if failure == 'read':
-            harness.mem0.read_failures.add(child)
+        seed_sighting(harness, 1, 'an unjudgeable sighting', '2026-11-02T12:00:00+00:00')
         failing = FakeAdjudicator(lambda _text: AdjudicationFailure.CLI_FAILED)
 
         incomplete = await run_one_sweep(
@@ -390,6 +390,98 @@ class TestTheAdjudicationCap:
         assert _window(fourth)[0] == _window(third)[1]
 
 
+class TestAnUnreadLinkIsCarried:
+    """A failed read does not hold its project's window: the link is re-read by later
+    sweeps until a complete one has read it, or given up on after a bound."""
+
+    async def _swept_then_seeded_unreadable(self, harness, ledger, tmp_path) -> str:
+        """After a complete sweep at NOW, a DF sighting whose read fails."""
+        await run_one_sweep(
+            harness, ledger, tmp_path, settings=sweep_settings(), filer=RecordingFiler(),
+        )
+        child = _seed_late(harness, 1, DF_LATE)
+        harness.mem0.read_failures.add(child)
+        return child
+
+    async def _night(
+        self, harness, ledger, tmp_path, n: int, *, adjudicate: FakeAdjudicator | None = None,
+        filer: RecordingFiler | None = None,
+    ) -> SweepReport:
+        """The sweep at NOW + (n - 1) days; night 1 is the sweep at NOW."""
+        return await run_one_sweep(
+            harness, ledger, tmp_path, settings=sweep_settings(), filer=filer or RecordingFiler(),
+            adjudicate=adjudicate or answering_same(), now=NOW + (n - 1) * DAY,
+        )
+
+    @pytest.mark.asyncio
+    async def test_it_is_examined_by_the_next_sweep_although_its_window_completed(
+        self, harness, ledger, tmp_path,
+    ):
+        child = await self._swept_then_seeded_unreadable(harness, ledger, tmp_path)
+        second = await self._night(harness, ledger, tmp_path, 2)
+        assert ledger.sweep_watermark(DF) == NOW + DAY
+        assert report_json(second)['unread'] == {'carried': 1, 'given_up': []}
+        harness.mem0.read_failures.discard(child)
+
+        third = await self._night(harness, ledger, tmp_path, 3)
+
+        assert _window(third)[0] == NOW + DAY
+        assert _examined(ledger, third) == {child}
+        fourth = await self._night(harness, ledger, tmp_path, 4)
+        assert _examined(ledger, fourth) == set()
+
+    @pytest.mark.asyncio
+    async def test_a_carried_link_read_but_left_unjudged_is_examined_again(
+        self, harness, ledger, tmp_path,
+    ):
+        """The window night 3 holds starts after the link was created, so only carrying
+        it on brings it back."""
+        child = await self._swept_then_seeded_unreadable(harness, ledger, tmp_path)
+        await self._night(harness, ledger, tmp_path, 2)
+        harness.mem0.read_failures.discard(child)
+        await self._night(
+            harness, ledger, tmp_path, 3,
+            adjudicate=FakeAdjudicator(lambda _text: AdjudicationFailure.CLI_FAILED),
+        )
+        assert ledger.sweep_watermark(DF) == NOW + DAY
+
+        fourth = await self._night(harness, ledger, tmp_path, 4)
+
+        (record,) = ledger.run_records(fourth.plan_run_id)
+        assert (record.child_id, record.verdict) == (child, Verdict.SAME)
+
+    @pytest.mark.asyncio
+    async def test_a_link_that_never_reads_is_given_up_after_the_bound_and_named(
+        self, harness, ledger, tmp_path,
+    ):
+        child = await self._swept_then_seeded_unreadable(harness, ledger, tmp_path)
+        for night in range(2, MAX_UNREAD_SWEEPS + 1):
+            report = await self._night(harness, ledger, tmp_path, night)
+            assert ledger.sweep_watermark(DF) == NOW + (night - 1) * DAY
+            assert report_json(report)['unread'] == {'carried': 1, 'given_up': []}
+        filer = RecordingFiler()
+
+        last = await self._night(harness, ledger, tmp_path, MAX_UNREAD_SWEEPS + 1, filer=filer)
+
+        given_up = [{'project': DF, 'child_id': child, 'failures': MAX_UNREAD_SWEEPS}]
+        assert ledger.sweep_watermark(DF) == NOW + MAX_UNREAD_SWEEPS * DAY
+        assert report_json(last)['unread'] == {'carried': 0, 'given_up': given_up}
+        assert child in last.report_path.read_text()
+        (escape,) = [escape for escape in filer.escapes if escape.anchor == RUN_REPORT_ANCHOR]
+        assert escape.detail['unread']['given_up'] == given_up
+        after = await self._night(harness, ledger, tmp_path, MAX_UNREAD_SWEEPS + 2)
+        assert after.view.plan.counts.read_failed == 0
+
+
+def _examined(ledger: LinkHealLedger, report: SweepReport) -> set[str]:
+    return {record.child_id for record in ledger.run_records(report.plan_run_id)}
+
+
+def _answering_late(late: Answer) -> FakeAdjudicator:
+    """The corpus's answers, and *late* for the sighting created after the sweep at NOW."""
+    return FakeAdjudicator({**ANSWERS, DF_LATE: late}.__getitem__)
+
+
 def _window_missed(report: SweepReport) -> None:
     """DF's window in the run no longer admits the INSIDE children."""
     since, _until = _window(report)
@@ -529,11 +621,13 @@ class TestASweepRevisitsHealsThatEndedUnwritten:
         failed, _first = await _a_failed_sweep_heal(harness, ledger, tmp_path)
         child = failed.planned.child_id
         harness.mem0.read_failures.add(child)
+        _seed_late(harness, 1, DF_LATE)
         second = await run_one_sweep(
             harness, ledger, tmp_path, settings=sweep_settings(writes=True), filer=RecordingFiler(),
-            now=NOW + DAY,
+            adjudicate=_answering_late(AdjudicationFailure.CLI_FAILED), now=NOW + DAY,
         )
         assert not second.view.plan.counts.complete
+        assert ledger.sweep_watermark(DF) == NOW
         assert report_json(second)['revisited']['count'] == 1
         assert second.apply_run_id is not None
         assert ledger.applied_actions(second.apply_run_id) == []
@@ -542,10 +636,38 @@ class TestASweepRevisitsHealsThatEndedUnwritten:
 
         third = await run_one_sweep(
             harness, ledger, tmp_path, settings=sweep_settings(writes=True), filer=RecordingFiler(),
-            now=NOW + 2 * DAY,
+            adjudicate=_answering_late(Verdict.SAME), now=NOW + 2 * DAY,
         )
 
         assert report_json(third)['revisited']['count'] == 1
+        assert third.apply_run_id is not None
+        (healed,) = ledger.applied_actions(third.apply_run_id)
+        assert healed.planned.child_id == child
+        assert LinkImage.from_metadata(harness.mem0.payload(DF, child)) == healed.planned.post_image
+
+    @pytest.mark.asyncio
+    async def test_a_revisited_heal_whose_link_was_unread_is_carried_and_healed(
+        self, harness, ledger, tmp_path,
+    ):
+        """A complete sweep settles the heal although it could not read its link: the
+        link is carried as unread instead, so the next sweep still heals it."""
+        failed, _first = await _a_failed_sweep_heal(harness, ledger, tmp_path)
+        child = failed.planned.child_id
+        harness.mem0.read_failures.add(child)
+        second = await run_one_sweep(
+            harness, ledger, tmp_path, settings=sweep_settings(writes=True), filer=RecordingFiler(),
+            now=NOW + DAY,
+        )
+        assert report_json(second)['revisited']['count'] == 1
+        assert ledger.sweep_watermark(DF) == NOW + DAY
+        harness.mem0.read_failures.discard(child)
+
+        third = await run_one_sweep(
+            harness, ledger, tmp_path, settings=sweep_settings(writes=True), filer=RecordingFiler(),
+            now=NOW + 2 * DAY,
+        )
+
+        assert report_json(third)['revisited']['count'] == 0
         assert third.apply_run_id is not None
         (healed,) = ledger.applied_actions(third.apply_run_id)
         assert healed.planned.child_id == child

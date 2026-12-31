@@ -6,6 +6,7 @@ document and a Markdown page, and the same view always renders the same bytes.
 
 from __future__ import annotations
 
+import dataclasses
 import json
 from datetime import UTC, datetime
 from pathlib import Path
@@ -24,12 +25,14 @@ from fused_memory.maintenance.link_heal import (
 )
 from fused_memory.maintenance.link_heal_executor import undo_command
 from fused_memory.maintenance.link_heal_ledger import (
+    MAX_UNREAD_SWEEPS,
     ActionRow,
     ActionState,
     CandidateRecord,
     Disposition,
     RecordSnapshot,
     SweptWindow,
+    UnreadLink,
 )
 from fused_memory.maintenance.link_heal_report import (
     NONE_CELL,
@@ -560,3 +563,48 @@ class TestRevisited:
 
         assert _document(view)['revisited'] == {'count': 0, 'rows': []}
         assert '- revisited:' not in _markdown(view)
+
+
+UNREAD = (
+    UnreadLink(DF, 'child-21', failures=1),
+    UnreadLink(REIFY, 'child-22', failures=MAX_UNREAD_SWEEPS),
+    UnreadLink(REIFY, 'child-23', failures=MAX_UNREAD_SWEEPS - 1),
+)
+UNREAD_BLOCK = {
+    'carried': 2,
+    'given_up': [{'project': REIFY, 'child_id': 'child-22', 'failures': MAX_UNREAD_SWEEPS}],
+}
+
+
+def _unread_view(unread: tuple[UnreadLink, ...] = UNREAD) -> SweepRunView:
+    return dataclasses.replace(_view(), unread=unread)
+
+
+class TestUnread:
+    """The links the run could not read: how many later sweeps re-read, and which are
+    given up on."""
+
+    def test_the_json_counts_the_carried_links_and_names_the_given_up_one(self):
+        assert _document(_unread_view())['unread'] == UNREAD_BLOCK
+
+    def test_the_headline_carries_them_so_the_run_report_escalation_does(self):
+        assert run_headline(_unread_view())['unread'] == UNREAD_BLOCK
+
+    def test_the_markdown_counts_the_carried_and_names_the_given_up(self):
+        lines = _markdown(_unread_view()).splitlines()
+
+        (carried,) = [line for line in lines if line.startswith('- unread:')]
+        assert '2 link(s)' in carried
+        (given_up,) = [line for line in lines if line.startswith('- given up:')]
+        assert '`child-22`' in given_up
+        assert REIFY in given_up
+        assert f'{MAX_UNREAD_SWEEPS} sweeps' in given_up
+        assert '--since' in given_up
+
+    def test_a_run_that_read_every_link_says_so_in_the_json_only(self):
+        view = _unread_view(())
+
+        assert _document(view)['unread'] == {'carried': 0, 'given_up': []}
+        markdown = _markdown(view)
+        assert '- unread:' not in markdown
+        assert '- given up:' not in markdown
