@@ -1,0 +1,212 @@
+{
+  "per_class": {
+    "duplicate": {
+      "n": 75,
+      "correct": 49,
+      "accuracy": 0.6533
+    },
+    "distinct": {
+      "n": 3,
+      "correct": 0,
+      "accuracy": 0.0
+    },
+    "pseudo_contradiction": {
+      "n": 6,
+      "correct": 3,
+      "accuracy": 0.5
+    },
+    "distractor": {
+      "n": 18,
+      "correct": 18,
+      "accuracy": 1.0
+    }
+  },
+  "confusion": {
+    "duplicate": {
+      "amended": 13,
+      "contested": 23,
+      "restated": 36,
+      "stored": 3
+    },
+    "distinct": {
+      "amended": 1,
+      "contested": 0,
+      "restated": 2,
+      "stored": 0
+    },
+    "pseudo_contradiction": {
+      "amended": 0,
+      "contested": 3,
+      "restated": 3,
+      "stored": 0
+    },
+    "distractor": {
+      "amended": 0,
+      "contested": 0,
+      "restated": 0,
+      "stored": 18
+    }
+  },
+  "duplicate_outcome_split": {
+    "restated": 36,
+    "amended": 13
+  },
+  "false_contested": 26,
+  "production_shape": {
+    "attach_outcomes": [
+      "amended",
+      "contested",
+      "restated"
+    ],
+    "duplicate_attach": {
+      "n": 75,
+      "strict": 72,
+      "strict_rate": 0.96,
+      "any": 72,
+      "any_rate": 0.96
+    },
+    "wrong_record_attach": {
+      "n": 0,
+      "attached": 81,
+      "rate_of_attaches": 0.0,
+      "rate_of_cases": 0.0,
+      "cases": []
+    },
+    "false_attach": {
+      "n": 9,
+      "denominator": 27,
+      "rate": 0.3333,
+      "classes": [
+        "distinct",
+        "pseudo_contradiction",
+        "distractor"
+      ]
+    },
+    "band_split": {
+      "duplicate": {
+        "restated": 0,
+        "judge": 75,
+        "stored": 0
+      },
+      "distinct": {
+        "restated": 0,
+        "judge": 3,
+        "stored": 0
+      },
+      "pseudo_contradiction": {
+        "restated": 0,
+        "judge": 6,
+        "stored": 0
+      },
+      "distractor": {
+        "restated": 0,
+        "judge": 18,
+        "stored": 0
+      }
+    },
+    "band_split_all": {
+      "restated": 0,
+      "judge": 102,
+      "stored": 0
+    },
+    "middle_band": {
+      "n": 102,
+      "correct": 70,
+      "accuracy": 0.6863
+    },
+    "canonical_in_slate": {
+      "n": 102,
+      "hits": 84,
+      "rate": 0.8235
+    },
+    "canonical_absent": 0,
+    "judge_calls": 102,
+    "judge_spend": {
+      "calls_with_usage": 102,
+      "prompt_tokens": 387137,
+      "completion_tokens": 4841,
+      "total_tokens": 391978
+    }
+  },
+  "routing": {
+    "route_split": {
+      "duplicate": {
+        "restated": 0,
+        "judge": 75,
+        "stored": 0
+      },
+      "distinct": {
+        "restated": 0,
+        "judge": 3,
+        "stored": 0
+      },
+      "pseudo_contradiction": {
+        "restated": 0,
+        "judge": 6,
+        "stored": 0
+      },
+      "distractor": {
+        "restated": 0,
+        "judge": 18,
+        "stored": 0
+      }
+    },
+    "route_split_all": {
+      "restated": 0,
+      "judge": 102,
+      "stored": 0
+    },
+    "restate_band": {
+      "n": 0,
+      "judged": 0,
+      "verbatim": 0,
+      "correct": 0,
+      "accuracy": null
+    },
+    "judged": {
+      "n": 102,
+      "correct": 70,
+      "accuracy": 0.6863
+    }
+  },
+  "contested_ground_truth": {
+    "available": false,
+    "reason": "no_positive_contested_labels: the fixture carries 6 pseudo_contradiction records, every one curator-adjudicated NOT a contradiction, and 0 records labelled as a genuine contradiction. Contested recall and precision are therefore unmeasurable against this corpus; only the false-positive count below is a measurement."
+  },
+  "caveats": [
+    "No accuracy floor is asserted anywhere in this script or its tests (PRD D10). This artifact is evidence for a human decision, not a gate.",
+    "false_contested counts EVERY contested verdict, and every one of them is a false positive \u2014 see contested_ground_truth. A judge structurally incapable of ever answering `contested` would score identically to a perfect one here, so a low number is not evidence that the contradiction detector works.",
+    "The duplicate class accepts BOTH `restated` and `amended`, because the curator's labels do not separate a verbatim restatement from a rediscovery carrying a novel fragment. The split between them is reported as a distribution and is not scored as error. NOT SCORED IS NOT THE SAME AS NOT CONSEQUENTIAL: `_TRIAGE_ATTACH_KINDS` in `server/tools.py` files a `restated` verdict as a SIGHTING, which `grouped_read` only counts, and an `amended` one as an AMENDMENT, whose text is digested into the canonical's grouped read. A swing between the two therefore changes what an operator reads while leaving every accuracy above unmoved, so read this split as a behaviour selector rather than as noise.",
+    "The distractor class is a control this script constructs, not a curator label: one case per cluster whose slate carries no correct attach target at all. It is what distinguishes a judge that classifies from a judge that attaches to whatever it is shown.",
+    "Every accuracy here is measured over the WHOLE labelled corpus, not over the [t_low, t_high) middle band the production judge is actually responsible for. `build_judge_cases` emits a case for every non-canonical record and `run_judge_eval` calls the judge on each one directly \u2014 `decide_band`, `t_high` and `t_low` never enter the picture, and the band decision handed to `judge_write` is SYNTHESIZED as a middle-band one. So these figures include records that in production are answered deterministically without the judge ever seeing them, and whether the middle band alone would score higher or lower is not measured here. Filtering the cases to the band would need real per-record similarities and is deliberately not done.",
+    "Under the shipped `contests` definition \u2014 the entry says any part of a candidate is wrong, outdated or different (Leo's ruling 2026-09-30, plans/write-triage-flip-readiness-prd.md \u00a711.3 C1'', read of any part since task 15751) \u2014 the judge answered `contested` on 3 of 6 pseudo_contradiction cases (of the 6 the judge saw); all outcomes: `amended` 0, `contested` 3, `restated` 3, `stored` 0. These records were adjudicated NOT contradictions under the EARLIER definition (\"cannot be true at the same time\"), and this report still scores `contested` on them as wrong and counts it in false_contested. The fixture is deliberately not relabelled, so this reports how the new definition reads them without asserting which reading is right.",
+    "The judge, `gpt-6.1-sol`, answered `contested` on 23 of 75 duplicate cases (of the 75 the judge saw). The curator labelled each duplicate the same claim as its canonical, so this report scores `contested` on one as wrong; with triage enabled, each is a write this judge would flag `contested` for a human to read. The `contests` definition was settled on a frontier reasoning judge: its live boundary test, fused-memory/tests/server/test_write_triage_judge.py::TestTheShippedWordingLive, pins one, because gpt-4o-mini answers that test's outdated cases `contested` under the earlier wording too. Where this judge is not the model that test pins, the figure measures the wording on a judge it was not settled on: read it beside a run on that model before deciding which judge the flip ships."
+  ],
+  "provenance": {
+    "fixture_path": "tests/fixtures/write_triage_calibration.jsonl",
+    "judge_provider": "openai",
+    "judge_model": "gpt-6.1-sol",
+    "judge_system_prompt_sha256": "897885879ce30793ba614b837d1ba28f4732ae8ff27dea41eda65bb1d8fbded5",
+    "limit": null,
+    "canonical_aliases_path": "tests/fixtures/write_triage_calibration.canonical_aliases.json",
+    "canonical_aliases_count": 3,
+    "cases_path": "calibration/write_triage_a1_ship/f3p__seeded.cases.jsonl",
+    "slate_mode": "seeded",
+    "field_chars": 4000,
+    "record_count": 104,
+    "case_count": 102,
+    "candidate_count": 5,
+    "candidate_count_min": 5,
+    "distractor_count": 4,
+    "distractor_count_requested": 4,
+    "judge_candidate_count": 5,
+    "judge_enabled": true,
+    "project_id": null,
+    "t_high": null,
+    "t_low": null,
+    "candidate_k": null,
+    "canonical_absent": null,
+    "degraded_retrievals": null,
+    "self_retrieved": null
+  }
+}
