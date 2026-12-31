@@ -1,4 +1,4 @@
-"""Which red lint and type units a failing verify's test ids cannot explain, and whether main reproduces each (task 12046)."""
+"""Which red units a failing verify's test ids can and cannot explain, and whether main reproduces the rest (task 12046)."""
 
 from __future__ import annotations
 
@@ -11,6 +11,7 @@ from orchestrator.main_probe_units import (
     id_coverage,
     lint_type_reds,
     probeable,
+    red_test_modules_only,
     reproduced_on_main,
 )
 from orchestrator.verify_categories import FailureCategory
@@ -21,6 +22,7 @@ from orchestrator.verify_evidence import (
     UnitTier,
     VerifyUnit,
     module_leg_unit,
+    per_test_unit_id,
 )
 
 LINT = UnitFailure(FailureCategory.LINT_ERROR, 'Found 1 error.')
@@ -38,6 +40,9 @@ def green(module: str, leg: str) -> VerifyUnit:
 
 
 TREE_RED = VerifyUnit(unit='tree', tier=UnitTier.TREE, key=None, outcome=UnitOutcome.RAN_RED)
+TEST_RED = VerifyUnit(
+    unit=per_test_unit_id('A/tests/test_a.py::test_x'), tier=UnitTier.TEST, key=None, outcome=UnitOutcome.RAN_RED,
+)
 
 
 class TestLintTypeReds:
@@ -72,6 +77,38 @@ class TestLintTypeReds:
         units = (red(GLOBAL_MODULE, 'type', TYPE),)
 
         assert lint_type_reds(units, MODULES | {GLOBAL_MODULE}) is None
+
+
+class TestRedTestModulesOnly:
+    def test_one_red_test_leg_among_green_units(self):
+        units = (red('A', 'test', TEST), green('A', 'lint'), green('A', 'type'), green('B', 'test'))
+
+        assert red_test_modules_only(units) == {'A'}
+
+    def test_two_red_test_legs(self):
+        units = (red('A', 'test', TEST), red('B', 'test', None), green('C', 'test'))
+
+        assert red_test_modules_only(units) == {'A', 'B'}
+
+    def test_a_red_test_tier_unit_beside_its_modules_red_leg_changes_nothing(self):
+        units = (red('A', 'test', TEST), TEST_RED)
+
+        assert red_test_modules_only(units) == {'A'}
+
+    @pytest.mark.parametrize('units', [
+        pytest.param(None, id='unrecorded'),
+        pytest.param((), id='nothing-ran'),
+        pytest.param((green('A', 'test'), green('A', 'lint')), id='no-red'),
+        pytest.param((red('A', 'test', TEST), red('A', 'lint', LINT)), id='lint-with-a-failure'),
+        pytest.param((red('A', 'test', TEST), red('B', 'type', None)), id='type-without-a-failure'),
+        pytest.param((red('A', 'lint', LINT),), id='lint-alone'),
+        pytest.param((red(GLOBAL_MODULE, 'test', TEST),), id='global-test-leg'),
+        pytest.param((red('A', 'test', TEST), red(GLOBAL_MODULE, 'test', TEST)), id='global-test-leg-beside-a-module'),
+        pytest.param((red('A', 'test', TEST), TREE_RED), id='tree'),
+        pytest.param((TEST_RED,), id='test-tier-alone'),
+    ])
+    def test_any_other_shape_is_none(self, units):
+        assert red_test_modules_only(units) is None
 
 
 class TestIdCoverage:
