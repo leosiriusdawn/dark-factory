@@ -529,4 +529,4 @@ class TestThePolicy:
         'field', [field.name for field in dataclasses.fields(LeasePolicy) if field.name != 'transport'])
     def test_every_bound_is_positive(self, field: str) -> None:
         with pytest.raises(ValueError, match=field):
-            LeasePolicy(**{field: 0})
+            dataclasses.replace(LeasePolicy(), **{field: 0})
