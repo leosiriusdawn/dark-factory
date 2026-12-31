@@ -646,3 +646,54 @@ class TestTheTransformArms:
         result = _run([_case('E1')], [_arm('e1-mark-refused-contests')], tmp_path,
                       _client(_amends))
         assert result.partial == ('e1-mark-refused-contests',)
+
+
+class TestThePlanProxyIsTheOnlyJudgeRoute:
+    """``main`` refuses a config whose judge would inherit the API-credit route."""
+
+    _VARS = ('OPENAI_PLAN_PROXY_URL', 'OPENAI_PLAN_PROXY_KEY')
+
+    @staticmethod
+    def _main(tmp_path: Path, arms: str, client: MagicMock) -> int:
+        cases = tmp_path / 'cases.jsonl'
+        cases.write_text(json.dumps(_case().to_row()) + '\n')
+        with patch('openai.AsyncOpenAI', return_value=client):
+            return _mod().main([
+                'run', '--cases', str(cases), '--arms', arms, '--budget-usd', '1',
+                '--arms-dir', str(tmp_path / 'arms'),
+            ])
+
+    def _unset_the_route(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        for name in self._VARS:
+            monkeypatch.delenv(name, raising=False)
+
+    def test_an_unset_route_is_refused_before_any_call(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        self._unset_the_route(monkeypatch)
+        client = _client(_amends)
+        with pytest.raises(ValueError, match='write_triage.judge_api_url') as refusal:
+            self._main(tmp_path, 'f3p', client)
+        assert 'write_triage.judge_api_key' in str(refusal.value)
+        assert client.responses.create.await_count == 0
+        assert not list(tmp_path.rglob('f3p.jsonl'))
+
+    def test_a_set_route_reaches_the_judge(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        monkeypatch.setenv('OPENAI_PLAN_PROXY_URL', 'http://127.0.0.1:8317/v1')
+        monkeypatch.setenv('OPENAI_PLAN_PROXY_KEY', 'sk-fm-plan-proxy')
+        client = _client(_amends)
+        assert self._main(tmp_path, 'f3p', client) == 0
+        assert client.responses.create.await_count == 1
+        assert [row['entry_id'] for row in _rows(tmp_path / 'arms', 'f3p')] == ['E1']
+
+    def test_a_run_of_transform_arms_needs_no_route(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        self._unset_the_route(monkeypatch)
+        _run([_case()], [_arm('f3p')], tmp_path / 'arms', _client(_amends))
+        client = _client(_amends)
+        assert self._main(tmp_path, 'e1-mark-refused-contests', client) == 0
+        assert client.responses.create.await_count == 0
+        assert _rows(tmp_path / 'arms', 'e1-mark-refused-contests')
