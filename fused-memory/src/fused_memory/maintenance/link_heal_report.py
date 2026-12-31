@@ -106,7 +106,7 @@ class SweepRunView:
     no longer read as a link, or that the adjudication cap left unexamined.
 
     *unread* are the links this run could not read, each with how many sweeps
-    running have failed to read it.
+    running have failed to read it, a dry run not counted.
     """
 
     plan: LedgerRun
@@ -274,11 +274,13 @@ def _revisited(view: SweepRunView) -> dict[str, Any]:
 
 
 def _unread(view: SweepRunView) -> dict[str, Any]:
-    """How many of the links the run could not read later sweeps re-read, and which are
-    given up on."""
+    """How many of the links the run could not read the next sweeps re-read, how many they
+    do not because only a dry run failed to read them, and which are given up on."""
+    carried = [link for link in view.unread if link.carried]
     given_up = [link for link in view.unread if link.given_up]
     return {
-        'carried': len(view.unread) - len(given_up),
+        'carried': len(carried),
+        'not_carried': len(view.unread) - len(carried) - len(given_up),
         'given_up': [
             {'project': link.project_id, 'child_id': link.child_id, 'failures': link.failures}
             for link in given_up
@@ -397,10 +399,14 @@ def _unread_lines(unread: Mapping[str, Any]) -> list[str]:
             f'- unread: {unread["carried"]} link(s) this run could not read; '
             'the next sweeps re-read them',
         ]),
+        *([] if not unread['not_carried'] else [
+            f'- unread, not carried: {unread["not_carried"]} link(s) this dry run could not '
+            'read; a later sweep reads one only if its window admits it',
+        ]),
         *(
             f'- given up: `{link["child_id"]}` in {link["project"]}, unread in '
-            f'{link["failures"]} sweeps running; only a `sweep --since` from before its '
-            'creation re-reads it'
+            f'{link["failures"]} sweeps running; no longer carried: once its project\'s '
+            'window completes, only a `sweep --since` from before its creation re-reads it'
             for link in unread['given_up']
         ),
     ]

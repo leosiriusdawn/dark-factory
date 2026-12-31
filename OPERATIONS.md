@@ -9506,8 +9506,10 @@ check.
   complete sweep of its project without `--dry-run` has read it
   (`fused-memory/src/fused_memory/maintenance/link_heal_ledger.py::LinkHealLedger.unread_links`).
   A link that fails 7 sweeps running (`MAX_UNREAD_SWEEPS` in the same file) is
-  given up on: it is not carried again, and the report names it. Once its read
-  is fixed, `sweep --since` from before its creation examines it. A writing run's
+  given up on: it is not carried again, and the report names it. A project
+  window still held over that link keeps reading it each night. Once the
+  window has completed, fix the read and run `sweep --since` from before the
+  link's creation to examine it. A writing run's
   report also counts the heals it wrote that earlier runs staged. A run over fewer projects leaves the
   other projects' windows for the next run. A run starting after a project's
   start (`--since`) leaves the gap before it, so the next run covers that gap.
@@ -9656,8 +9658,10 @@ check.
     because they ended withheld, stale or failed; the Markdown gives it a
     `- revisited:` line when there are any. Their `unread` block covers the
     links this run could not read: `carried` counts those later sweeps re-read,
-    and `given_up` names each link given up on, with its project and its count
-    of failed sweeps. The Markdown gives them an `- unread:` line and one
+    `not_carried` those only a `--dry-run` failed to read, which a later sweep
+    reads only if its window admits them, and `given_up` names each link given
+    up on, with its project and its count of failed sweeps. The Markdown gives
+    them an `- unread:` line, an `- unread, not carried:` line and one
     `- given up:` line per link. The run-report escalation's detail carries
     `windows` and both blocks.
   - One info escalation per run naming the report, or naming why the report

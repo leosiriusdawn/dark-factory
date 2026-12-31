@@ -572,6 +572,7 @@ UNREAD = (
 )
 UNREAD_BLOCK = {
     'carried': 2,
+    'not_carried': 0,
     'given_up': [{'project': REIFY, 'child_id': 'child-22', 'failures': MAX_UNREAD_SWEEPS}],
 }
 
@@ -599,12 +600,33 @@ class TestUnread:
         assert '`child-22`' in given_up
         assert REIFY in given_up
         assert f'{MAX_UNREAD_SWEEPS} sweeps' in given_up
-        assert '--since' in given_up
+        assert "once its project's window completes, only a `sweep --since`" in given_up
+
+    def test_a_dry_run_promises_no_re_read_of_a_link_the_ledger_does_not_carry(self):
+        """The ledger still carries the link an earlier sweep failed to read, but records
+        nothing for one only this dry run failed to read."""
+        view = dataclasses.replace(
+            _view(apply=None, withheld=WritesWithheld.DRY_RUN),
+            unread=(
+                UnreadLink(DF, 'child-24', failures=0),
+                UnreadLink(DF, 'child-25', failures=0),
+                UnreadLink(REIFY, 'child-26', failures=1),
+            ),
+        )
+
+        assert _document(view)['unread'] == {'carried': 1, 'not_carried': 2, 'given_up': []}
+        lines = _markdown(view).splitlines()
+        (carried,) = [line for line in lines if line.startswith('- unread:')]
+        assert '1 link(s)' in carried
+        assert 'the next sweeps re-read them' in carried
+        (not_carried,) = [line for line in lines if line.startswith('- unread, not carried:')]
+        assert '2 link(s)' in not_carried
+        assert 'only if its window admits it' in not_carried
 
     def test_a_run_that_read_every_link_says_so_in_the_json_only(self):
         view = _unread_view(())
 
-        assert _document(view)['unread'] == {'carried': 0, 'given_up': []}
+        assert _document(view)['unread'] == {'carried': 0, 'not_carried': 0, 'given_up': []}
         markdown = _markdown(view)
-        assert '- unread:' not in markdown
+        assert '- unread' not in markdown
         assert '- given up:' not in markdown

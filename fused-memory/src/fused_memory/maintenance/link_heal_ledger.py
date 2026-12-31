@@ -629,11 +629,17 @@ class SweptWindow:
 @dataclass(frozen=True)
 class UnreadLink:
     """A link whose read failed in a sweep. ``failures`` counts the sweeps without
-    ``--dry-run`` whose read of it failed since a complete one last settled it."""
+    ``--dry-run`` whose read of it failed since a complete one last settled it. It is 0
+    for a link only a dry run failed to read, which the ledger does not record."""
 
     project_id: str
     child_id: str
     failures: int
+
+    @property
+    def carried(self) -> bool:
+        """Whether the next sweep re-reads it whatever its window admits."""
+        return self.failures > 0 and not self.given_up
 
     @property
     def given_up(self) -> bool:

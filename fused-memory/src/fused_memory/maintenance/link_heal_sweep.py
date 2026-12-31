@@ -256,9 +256,7 @@ async def run_sweep(
     running. It is then given up on, and the report names it.
     """
     revisits = tuple(ledger.sweep_revisits(settings.projects))
-    unread_before = [
-        link for link in ledger.unread_links(settings.projects) if not link.given_up
-    ]
+    unread_before = [link for link in ledger.unread_links(settings.projects) if link.carried]
     windows = resolve_windows(
         ledger, now=now, since=since, window_hours=settings.window_hours,
         projects=settings.projects,

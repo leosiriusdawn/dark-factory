@@ -447,7 +447,7 @@ class TestAnUnreadLinkIsCarried:
         child = await self._swept_then_seeded_unreadable(harness, ledger, tmp_path)
         second = await self._night(harness, ledger, tmp_path, 2)
         assert ledger.sweep_watermark(DF) == NOW + DAY
-        assert report_json(second)['unread'] == {'carried': 1, 'given_up': []}
+        assert report_json(second)['unread'] == {'carried': 1, 'not_carried': 0, 'given_up': []}
         harness.mem0.read_failures.discard(child)
 
         third = await self._night(harness, ledger, tmp_path, 3)
@@ -485,19 +485,68 @@ class TestAnUnreadLinkIsCarried:
         for night in range(2, MAX_UNREAD_SWEEPS + 1):
             report = await self._night(harness, ledger, tmp_path, night)
             assert ledger.sweep_watermark(DF) == NOW + (night - 1) * DAY
-            assert report_json(report)['unread'] == {'carried': 1, 'given_up': []}
+            assert report_json(report)['unread'] == {'carried': 1, 'not_carried': 0, 'given_up': []}
         filer = RecordingFiler()
 
         last = await self._night(harness, ledger, tmp_path, MAX_UNREAD_SWEEPS + 1, filer=filer)
 
         given_up = [{'project': DF, 'child_id': child, 'failures': MAX_UNREAD_SWEEPS}]
         assert ledger.sweep_watermark(DF) == NOW + MAX_UNREAD_SWEEPS * DAY
-        assert report_json(last)['unread'] == {'carried': 0, 'given_up': given_up}
+        assert report_json(last)['unread'] == {
+            'carried': 0, 'not_carried': 0, 'given_up': given_up,
+        }
         assert child in last.report_path.read_text()
         (escape,) = [escape for escape in filer.escapes if escape.anchor == RUN_REPORT_ANCHOR]
         assert escape.detail['unread']['given_up'] == given_up
         after = await self._night(harness, ledger, tmp_path, MAX_UNREAD_SWEEPS + 2)
         assert after.view.plan.counts.read_failed == 0
+
+    @pytest.mark.asyncio
+    async def test_a_link_given_up_inside_a_held_window_is_still_read_while_it_holds(
+        self, harness, ledger, tmp_path,
+    ):
+        """Giving a link up stops only the carrying: the window an unjudged link holds
+        still admits it, so it needs no ``--since``."""
+        child = await self._swept_then_seeded_unreadable(harness, ledger, tmp_path)
+        _seed_late(harness, 2, 'a sighting never judged')
+
+        async def unjudged_night(n: int) -> SweepReport:
+            return await self._night(
+                harness, ledger, tmp_path, n,
+                adjudicate=FakeAdjudicator(lambda _text: AdjudicationFailure.CLI_FAILED),
+            )
+
+        nights = [await unjudged_night(n) for n in range(2, MAX_UNREAD_SWEEPS + 2)]
+        given_up = report_json(nights[-1])['unread']['given_up']
+        assert [link['child_id'] for link in given_up] == [child]
+        assert ledger.sweep_watermark(DF) == NOW
+        harness.mem0.read_failures.discard(child)
+
+        after = await unjudged_night(MAX_UNREAD_SWEEPS + 2)
+
+        assert child in _examined(ledger, after)
+
+    @pytest.mark.asyncio
+    async def test_a_dry_run_does_not_carry_the_link_it_could_not_read_and_says_so(
+        self, harness, ledger, tmp_path,
+    ):
+        await run_one_sweep(
+            harness, ledger, tmp_path, settings=sweep_settings(), filer=RecordingFiler(),
+        )
+        child = seed_sighting(harness, 1, 'an old sighting', BEFORE)
+        harness.mem0.read_failures.add(child)
+
+        dry = await run_one_sweep(
+            harness, ledger, tmp_path, settings=sweep_settings(dry_run=True),
+            filer=RecordingFiler(), adjudicate=answering_same(), now=NOW + timedelta(hours=6),
+            since=datetime(2026, 9, 1, tzinfo=UTC),
+        )
+
+        assert dry.view.plan.counts.read_failed == 1
+        assert report_json(dry)['unread'] == {'carried': 0, 'not_carried': 1, 'given_up': []}
+        harness.mem0.read_failures.discard(child)
+        nightly = await self._night(harness, ledger, tmp_path, 2)
+        assert _examined(ledger, nightly) == set()
 
 
 def _examined(ledger: LinkHealLedger, report: SweepReport) -> set[str]:

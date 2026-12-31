@@ -1277,6 +1277,7 @@ class TestUnreadLinks:
         assert recorded == (
             UnreadLink(PROJECT, _child(1), failures=1), UnreadLink(PROJECT, _child(2), failures=0),
         )
+        assert [link.carried for link in recorded] == [True, False]
         assert ledger.unread_links((PROJECT,)) == [UnreadLink(PROJECT, _child(1), failures=1)]
 
     def test_a_complete_dry_run_settles_nothing(self, ledger):
@@ -1289,12 +1290,12 @@ class TestUnreadLinks:
     def test_a_link_is_given_up_on_once_its_failures_reach_the_bound(self, ledger):
         for _sweep in range(MAX_UNREAD_SWEEPS - 1):
             (recorded,) = self._sweep(ledger, unread=(_child(1),))
-            assert not recorded.given_up
+            assert (recorded.carried, recorded.given_up) == (True, False)
             assert [link.given_up for link in ledger.unread_links((PROJECT,))] == [False]
 
         (last,) = self._sweep(ledger, unread=(_child(1),))
 
-        assert last.given_up
+        assert (last.carried, last.given_up) == (False, True)
         assert last.failures == MAX_UNREAD_SWEEPS
         assert ledger.unread_links((PROJECT,)) == [last]
 
