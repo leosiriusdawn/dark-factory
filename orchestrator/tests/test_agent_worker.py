@@ -459,6 +459,15 @@ def test_a_worker_says_who_it_is() -> None:
 
 
 @pytest.mark.medium
+def test_a_worker_told_its_checkout_names_the_commit_of_that_one(host: WorkerHost) -> None:
+    checkouts = host.checkouts
+
+    identity = worker_identity(checkouts.controller)
+
+    assert identity == worker_identity().model_copy(update={'factory_sha': checkouts.tip})
+
+
+@pytest.mark.medium
 def test_a_worker_runs_without_the_orchestrators_own_machinery() -> None:
     """PRD §1: the worker must have no dependency on the workflow composition root."""
     probe = (
