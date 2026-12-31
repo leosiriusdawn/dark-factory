@@ -44,8 +44,6 @@ _SUMMARY_KEY = finding_key(
     'repo', f'slug:test-units-reify-rust-{NOW.date().isoformat()}', 'kind:test-unit-cache-storm')
 #: What a pin is told of its ticket, and how often it is submitted, when several calls of a pass share one run record.
 _SHARED_RECORD_DEFECT = 'review:15452:b5ac5086fc54'
-#: A summary the curator folded into another author's task wrote over that task's details.
-_FOLDED_SUMMARY_DEFECT = 'review:15452:4d572f3965e4'
 HOUR, DAY = timedelta(hours=1), timedelta(days=1)
 
 
@@ -714,7 +712,6 @@ class TestStorms:
         assert list((await dispatcher.tasks()).values()).count(_ref(summary)) == 295
 
     @pytest.mark.defect('review:15452:4d572f3965e4')
-    @pytest.mark.defect(_FOLDED_SUMMARY_DEFECT)
     async def test_a_summary_folded_into_anothers_task_adds_its_list_to_the_text_there(
         self, dispatcher: _Dispatcher, tasks: FakeTaskServer, another_authors: dict[str, Any],
     ):
@@ -727,7 +724,6 @@ class TestStorms:
         assert _summaries(tasks) == []
 
     @pytest.mark.defect('review:15452:4d572f3965e4')
-    @pytest.mark.defect(_FOLDED_SUMMARY_DEFECT)
     async def test_a_later_pass_adds_its_own_site_to_that_text_and_repeats_none(
         self, dispatcher: _Dispatcher, tasks: FakeTaskServer, another_authors: dict[str, Any],
     ):
