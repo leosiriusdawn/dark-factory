@@ -299,6 +299,7 @@ class TestDefaults:
         assert '--project' in cmd
         project_arg_idx = cmd.index('--project')
         assert cmd[project_arg_idx + 1] == 'fused-memory'
+        assert cmd[cmd.index('-m') + 1] == 'fused_memory.server'
 
     @pytest.mark.usefixtures("code_default_config")
     def test_fused_memory_defaults_no_parent_traversal(self):

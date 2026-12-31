@@ -304,6 +304,18 @@ def _command_argv(exec_line: str) -> list[str]:
     return exec_line.split("=", 1)[1].removeprefix("-").split()
 
 
+def _exec_start_argv(unit_path: Path) -> list[str]:
+    unit_text = unit_path.read_text(encoding="utf-8").replace("\\\n", " ")
+    [exec_start] = [line for line in unit_text.splitlines() if line.startswith("ExecStart=")]
+    return _command_argv(exec_start)
+
+
+@pytest.mark.parametrize("unit_path", _SERVICE_UNITS, ids=lambda p: p.name)
+def test_the_service_starts_the_program_entry(unit_path: Path) -> None:
+    argv = _exec_start_argv(unit_path)
+    assert argv[argv.index("-m") + 1] == "fused_memory.server"
+
+
 def _bound_secs(exec_line: str) -> int | None:
     """How long the line's command may run, or None when nothing bounds it."""
     argv = _command_argv(exec_line)
