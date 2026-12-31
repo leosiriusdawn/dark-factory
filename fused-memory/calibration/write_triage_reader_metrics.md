@@ -102,9 +102,9 @@ left out.
 | **M1** hidden information in the high-cosine band | the write's dispute or needed detail is not visible to a reader of the parent: CONFLICT, or HOME with LOSS for a restated write, or HOME with LOSS and DIGEST=NO for an amended one (`derive`, `Decided.m1_hidden`); contested and stored writes are visible. DIGEST is YES only when every LOSS-YES rater's spans all lie in the amendment text a reader sees (`digest_visible`, via `amendment_text`, resolved all-visible) | every write whose band-winner cosine was >= t_high when it was written (about 105 a week), whatever its outcome; unit = write | census | **gate: point estimate <= 0.15**, Wilson reported. Soak baseline 0.3736 under rubric v2.1 (§8); the v1 proxy was 0.50 |
 | **M1 as amended** (counterfactual) | M1's rule with every band attach read as if it were amended: CONFLICT, or HOME with LOSS and DIGEST=NO (`Decided.m1_hidden_as_amended`) | M1's band writes that were attached; unit = write | shared with M1 | report-only |
 | **M2** ack truth per outcome | the outcome triage gave is correct, meaning no triage cell | attach and stored acks; unit = write, per outcome | 100 per outcome, stratified outcome × project | report-only |
-| **M3** hidden corrections | of the writes that dispute their parent or an earlier record (CONFLICT), the share that ended restated, amended, or stored with no mark on the record they dispute | every CONFLICT write; unit = write | >= 60 CONFLICT writes, drawn from the contested census, the M2 samples, and 150 stored writes rated against their nearest earlier records | **gate: population point estimate <= 0.35** (Leo 2026-10-26, esc-7301-1; no interval condition; the sample rate is not gated because it depends on the sampling design). Long-term target 0.10, work owned by task 7519 |
+| **M3** hidden corrections | of the writes that dispute their parent or an earlier record (CONFLICT), the share that ended restated, amended, or stored with no mark on the record they dispute. A stored write whose disputed record carries its dispute mark (§5, `disputed_id`) is visible and ends `contested`; one whose record carries a superseded-by mark ends `stored_linked` | every CONFLICT write; unit = write | >= 60 CONFLICT writes, drawn from the contested census, the M2 samples, and 150 stored writes rated against their nearest earlier records | **gate: population point estimate <= 0.35** (Leo 2026-10-26, esc-7301-1; no interval condition; the sample rate is not gated because it depends on the sampling design). Long-term target 0.10, work owned by task 7519 |
 | **M4** wrong home | wrong_home over decided attaches, split direct vs via-sibling and same vs cross category | attaches; unit = write | shared with M2 | reported against 0.20 |
-| **M5** conflict-flag precision | contested writes with CONFLICT, split by SCOPE (central, secondary, unknown) and by action_changing (yes, no, unknown) | contested writes; unit = write | census or 100 | report-only |
+| **M5** conflict-flag precision | writes flagged as a dispute that have CONFLICT, split by SCOPE (central, secondary, unknown) and by action_changing (yes, no, unknown). A dispute mark that is wrong is charged as false_conflict, as a wrong contest is | contested writes, and stored writes whose disputed record carries their dispute mark; unit = write | census or 100 | report-only |
 | **M6** read-time drift | children whose triage cells differ when re-rated against the parent's text at attach time | children whose parent was edited after they attached; unit = write | census | report-only until the edit guard of ruling 5d lands |
 
 ## 4. Rater protocol
@@ -205,6 +205,12 @@ when the measurement is run.
   listed in the child's reserved `supersedes` metadata key, and
   `superseded_marks` lists the earlier records carrying a superseded-by mark
   for the write.
+- **Dispute mark** (`disputed_id`, stored writes only): when the attach guard
+  refused a judged contest, the write's `x_disputes` metadata key names the
+  record it disputes. Set `disputed_id` to that record only when the record's
+  own `x_disputed_by` list holds the write's id. A mark that failed leaves the
+  record's readers untold, so the write has no `disputed_id` and reads
+  `stored_unlinked`.
 
 ## 6. Harm weights — PROVISIONAL until Leo ratifies them (ruling 5f)
 
@@ -248,7 +254,10 @@ record marked). The window opens when the last of them is live, runs at least
    stratified by project; the contested census; 150 stored writes against
    their nearest earlier records for M3; and the M6 census of children whose
    parent was edited after attach. Record each stratum's population in a
-   strata file.
+   strata file. A stored write with a `disputed_id` (§5) joins the contested
+   census, not the stored sample. It is rated against that one record, its only
+   `earlier_ids` member, as a contested write is rated against its parent; task
+   15752 follows this section.
 3. Build shards with `fused-memory/scripts/write_triage_rating_rounds.py`, as
    the soak builder does: the brief verbatim, texts capped at 4,000 characters, no digest,
    opaque item ids, a separate key, and a record of the texts each rater saw.
