@@ -274,7 +274,7 @@ tasks:
           kind: manual
           reason: "Behaviour over fixture stores; H23 and H24 assert it."
   - label: "ζ"
-    task_id: null
+    task_id: 15780
     title: "Give the merge lane's follow-up rows one wire home in shared"
     note: "Revision 6 (2026-12-31): a move; no row changes shape and no decision changes (PRD D34)."
     capabilities:
@@ -324,7 +324,7 @@ tasks:
           kind: manual
           reason: "A before-and-after comparison over a live store; the moved encoder, decoder and rebuild tests pin it in CI."
   - label: "η"
-    task_id: null
+    task_id: 15781
     title: "Make the follow-up rows of a red batch readable without a replay"
     note: "Revision 6 (2026-12-31): keys and one change are added; no lane decision changes (PRD P4)."
     capabilities:
@@ -402,7 +402,7 @@ tasks:
           kind: manual
           reason: "A behavioural equality over scene stores; F17 and F18 assert it."
   - label: "ι"
-    task_id: null
+    task_id: 15782
     title: "Show what followed a red round in the Chain rounds panel"
     note: "Revision 6 (2026-12-31): Leo's ruling on gate 11058, question 7 (PRD D33)."
     capabilities:

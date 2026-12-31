@@ -2,7 +2,8 @@
 
 **Status:** revision 6 (2026-12-31). Leaves α to ε are filed (tasks 10758, 10759, 10761, 10762; δ's 10760 cancelled);
 α is done. Revision 6 adds leaves ζ, η and ι: the "Chain rounds" panel also shows what followed a red round (Leo's
-ruling of 2026-12-31 on gate task 11058, question 7; gate task 15777). It changes nothing β, γ or ε build. Revision 5
+ruling of 2026-12-31 on gate task 11058, question 7; gate task 15777; tasks 15780, 15781, 15782). It changes nothing
+β, γ or ε build. Revision 5
 is the outcome of gate task 11059 (design gate θ of `plans/merge-pool-batches-prd.md`; Leo's rulings on
 esc-11059-1): the un-chained mark and the depth table that revisions 2 to 4 recorded and showed no longer exist.
 Earlier history: revision 2 folds in PRD critic pass 1, revision 3 pass 2, revision 4 Leo's ruling on esc-8528-11
@@ -611,7 +612,7 @@ pass.
   (`control_failed`); "scanned, not settled (incomplete): 4 verify alone"; "not scanned (scan busy): 4 verify alone";
   "main fails the same checks: all 3 released unblamed"; "scan abandoned (overran): 3 verify alone", or "(no reason
   recorded)"; "scan dropped at the restart of ‹time›"; "batch state lost at the restart of ‹time›"; "scan: no end
-  recorded"; "not recorded"; "written before task ‹η›".
+  recorded"; "not recorded"; "written before task 15781".
 - Member: "10759 · culprit → convicted → blocked as culprit · ended blocked 14:02"; "10760 · culprit → convicted ·
   ended done 14:20" (its own verify passed); "10761 · fallback → alone (scan fallback) → blocked, released 10762 ·
   ended blocked 14:40"; "10762 · fallback → alone (scan fallback) → new again when 10761 blocked · ended done 15:10".
@@ -777,7 +778,7 @@ pairs carry real edges (overlay). Sizes are expected changed lines. Task ids: α
   reads "β not deployed"; H22–H24 and UI states pass.
   Prerequisites: β, γ (same files); θ 9852, 8547. Size ~800–1,100.
 
-- **ζ — One wire home for the lane's follow-up rows** (shared, orchestrator, scripts; revision 6).
+- **ζ — One wire home for the lane's follow-up rows** (shared, orchestrator, scripts; revision 6; task 15780).
   Files: new `shared/src/shared/merge_batch_rows.py`, `shared/tests/test_merge_batch_rows.py`; `merge_lane/wire.py` →
   `shared/src/shared/wire_fields.py`; `merge_lane/batch_state.py`, `scan_lane.py`, `culprit_scan.py`, `batch_rule.py`,
   `rule_rates.py`; the import lines of the moved names' other users in `merge_lane/` and `orchestrator/tests/`;
@@ -790,7 +791,7 @@ pairs carry real edges (overlay). Sizes are expected changed lines. Task ids: α
   Prerequisites: ε (it shares `orchestrator/tests/test_runs_read_contract.py`, and through it γ and β, which share the
   lane files; β adds `MemberKind`), 14036. Size ~1,000–1,500, mostly moved.
 - **η — The follow-up rows say what happened; one reader; the audit checks it** (orchestrator, shared, scripts;
-  revision 6). Files: `shared/src/shared/merge_batch_rows.py`; new `shared/src/shared/merge_follow_up.py`,
+  revision 6; task 15781). Files: `shared/src/shared/merge_batch_rows.py`; new `shared/src/shared/merge_follow_up.py`,
   `shared/tests/test_merge_follow_up.py`; `merge_lane/batch_state.py`; `merge_lane/inflight_verify.py`,
   `dispatch_ports.py`, `worker.py` (the `main_red` call and its port); `scripts/check_chain_round_records.py`,
   `scripts/tests/test_check_chain_round_records.py`; `scripts/merge_evidence_readout.py` (a `main_red` batch's route);
@@ -804,12 +805,12 @@ pairs carry real edges (overlay). Sizes are expected changed lines. Task ids: α
   CI runs it over F1 to F16's stores (F21). On df red rounds are rare today (one after 2026-12-24), so run it with
   `--since` the deploy. Prerequisites: ζ, 13743. Size ~1,000–1,400.
 - **ι — "What followed" in the "Chain rounds" panel; follow-up-seam integration gate** (shared, dashboard, orchestrator
-  tests; revision 6). Files: `shared/src/shared/runs_read/merge_lane.py` (`follow_up_rows`);
+  tests; revision 6; task 15782). Files: `shared/src/shared/runs_read/merge_lane.py` (`follow_up_rows`);
   `orchestrator/tests/test_runs_read_contract.py`; `data/merge_chains.py`, `data/merge_queue.py`, `data/redux_api.py`;
   `static/redux/merge_queue.js`, `merge_chains.jsx`, `index.html`; dashboard tests. Decisions D33, D37, D40.
   Signal: on df, a red round in "Chain rounds" shows how it was followed up (scanned, not scanned and why, or main
   red), each member's verdict, where it was sent and why, whom a block released, and how its request ended; a round
-  from before η reads "written before task ‹η›"; F22, F23 and the UI states pass.
+  from before η reads "written before task 15781"; F22, F23 and the UI states pass.
   Prerequisites: η (and through it ε, same files). Size ~700–1,000.
 
 **No reverse edges.** Out-of-batch tasks sharing files with these leaves (θ 9852, γ2 9802, 8547 with α; 11056,
@@ -892,11 +893,12 @@ producers (§3 item 3; the snapshot keys are on main). INV-15: the ledger is not
 > the join key exists. If the answer is yes, it is a revision of that PRD: a leaf that gives those rows one wire
 > home in `shared`, fixes in the lane for the four gaps, then the panel's read.
 
-**A-10762 (ε)** (its paragraph "What this panel does NOT show"; new 2026-12-31). The paragraph is replaced by:
-> What this panel does NOT show: what the lane did with the members of a red round. That is leaf ι (its task is named
-> in this task's details), which extends this panel after you (PRD revision 6, D33). Read no merge_batch_state,
-> merge_scan, merge_observation or merge_finalized row here. A red or no-evidence round shows its `observation_id` in
-> full, or "no observation recorded" when it is null.
+**A-10762 (ε)** (append to details; new 2026-12-31):
+> AMENDED 2026-12-31 (revision 6, D33). Your scope is unchanged: build this panel for rounds only. The description's
+> sentence that task 11058 decides whether the panel shows what followed a red round is spent: Leo said yes, and task
+> 15782 (leaf ι) adds it to this panel after you. Still read no merge_batch_state, merge_scan, merge_observation or
+> merge_finalized row here. A red or no-evidence round still shows its `observation_id` in full, or "no observation
+> recorded" when it is null: task 15782 joins by it.
 
 **A-5245**, **A-8532**: appended 2026-11-18; both tasks are done, so the texts are spent and are not repeated here.
 
