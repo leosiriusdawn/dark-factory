@@ -78,8 +78,6 @@ from fused_memory.maintenance.triage_health import (
 )
 from fused_memory.maintenance.triage_readers import ReaderId
 from fused_memory.maintenance.triage_rollout_status import (
-    PRODUCER_ATTEMPTS,
-    PRODUCER_JOURNAL_ADDS,
     PRODUCER_RUNNING,
     blocked_renderers,
 )
@@ -110,7 +108,7 @@ logger = logging.getLogger(__name__)
 
 __all__ = [
     'CANARY_BUCKETS',
-    'MODEL_RECENCY',
+    'TRIAL_RECENCY',
     'Applied',
     'AppliedAction',
     'Hold',
@@ -124,8 +122,8 @@ __all__ = [
 
 #: The canary's treated share of the routing buckets: PRD §5's 10%, and this is its one home.
 CANARY_BUCKETS: Final = ROUTING_BUCKETS // 10
-#: A verdict on a trial settled this recently proves the candidate model live.
-MODEL_RECENCY: Final = timedelta(hours=24)
+#: A trial settled this recently proves the producer live, and its verdict the candidate model.
+TRIAL_RECENCY: Final = timedelta(hours=24)
 
 #: The states of a triaged write that no one stored record settled.
 _UNLANDED: Final = frozenset({TrialState.FAILED, TrialState.AMBIGUOUS})
@@ -238,13 +236,10 @@ def _backlog(snapshot: AuditSnapshot) -> Mapping[str, ProjectBacklog] | None:
     return snapshot.repair_backlog
 
 
-def _producer_live(beat: Beat | None, now: datetime, expiry_seconds: float) -> bool:
+def _producer_running(beat: Beat | None, now: datetime, expiry_seconds: float) -> bool:
     if beat is None or now - beat.at > timedelta(seconds=expiry_seconds):
         return False
-    detail = beat.detail
-    return bool(detail.get(PRODUCER_RUNNING)) and bool(
-        detail.get(PRODUCER_ATTEMPTS) or detail.get(PRODUCER_JOURNAL_ADDS),
-    )
+    return bool(beat.detail.get(PRODUCER_RUNNING))
 
 
 def _liveness(
@@ -260,14 +255,16 @@ def _liveness(
 ) -> frozenset[Component]:
     """The components whose actual liveness durable evidence proves (PRD §5).
 
-    * PRODUCER: a fresh PRODUCER beat that says running and saw attempts or journal adds.
+    * PRODUCER: a fresh PRODUCER beat that says running, and a trial settled within :data:`TRIAL_RECENCY`.
+      The beat's own counters restart with the process, so they prove nothing.
     * JOURNAL: a journal audit applied in this epoch (its watermark moved).
     * READERS: every reader routed, not latched, and answering in this epoch's audit.
     * SWEEP: ``link_heal.db`` readable, no project's sweep overdue, and an exact examination of a trial link.
-    * MODEL: a verdict on a trial settled within :data:`MODEL_RECENCY`.
+    * MODEL: a verdict on a trial settled within :data:`TRIAL_RECENCY`.
     """
     live: set[Component] = set()
-    if _producer_live(producer, now, expiry_seconds):
+    recent = [trial for trial in trials if trial.cursor.settled_at >= now - TRIAL_RECENCY]
+    if recent and _producer_running(producer, now, expiry_seconds):
         live.add(Component.PRODUCER)
     if journal_position > 0:
         live.add(Component.JOURNAL)
@@ -278,10 +275,7 @@ def _liveness(
         and any(match.rating is not SweepRating.MISSING for match in snapshot.sweep_matches)
     ):
         live.add(Component.SWEEP)
-    recent = now - MODEL_RECENCY
-    if any(
-        trial.evidence.verdict is not None and trial.cursor.settled_at >= recent for trial in trials
-    ):
+    if any(trial.evidence.verdict is not None for trial in recent):
         live.add(Component.MODEL)
     return frozenset(live)
 
