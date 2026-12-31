@@ -1088,13 +1088,55 @@ class TestLineageShadowSections:
         db.shadow(W51, ShadowSite.BASE_CHOICE, ShadowFinding.NOT_JUDGED, not_judged(NotJudgedReason.TRAIN))
 
         assert self.lineage_section_of(db, 'base choices that differ from the lineage tip', capsys) == [
-            '  refused a lineage-live tip: 3',
+            '  refused a lineage-live tip: 2',
             '    offer tip_dead: 2',
             '    claim tip_dead: 1',
-            '  other differences: 2',
+            '  other differences: 1',
             '    detector live_tip: 1',
             '    dispatch live_tip: 1',
         ]
+
+    def base_choice_section_of(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str],
+        *choices: tuple[Chooser, str | None, str | None, str, str],
+    ) -> list[str]:
+        db = SeededDb.at(tmp_path)
+        for chooser, request_id, today_tip, reason, lineage_tip in choices:
+            db.shadow(W51, ShadowSite.BASE_CHOICE, ShadowFinding.DIFFERENCE, BaseChoiceDifference(
+                chooser, request_id, today_tip, reason, lineage_tip, f'mr-of-{lineage_tip}',
+            ))
+        return self.lineage_section_of(db, 'base choices that differ from the lineage tip', capsys)
+
+    def test_a_disagreement_several_choosers_met_is_one_in_the_heading(self, tmp_path, capsys):
+        assert self.base_choice_section_of(
+            tmp_path, capsys,
+            (Chooser.OFFER, None, None, 'tip_dead', 'sha-n'),
+            (Chooser.REANCHOR, None, None, 'tip_dead', 'sha-n'),
+            (Chooser.CLAIM, 'mr-x', None, 'tip_dead', 'sha-n'),
+            (Chooser.CLAIM, 'mr-y', None, 'tip_dead', 'sha-n'),
+            (Chooser.DETECTOR, None, None, 'tip_dead', 'sha-n'),
+            (Chooser.OFFER, None, None, 'tip_dead', 'sha-m'),
+            (Chooser.DETECTOR, None, None, 'tip_vacated', 'sha-k'),
+            (Chooser.DISPATCH, 'mr-x', 'sha-a', 'live_tip', 'sha-b'),
+            (Chooser.OFFER, None, 'sha-a', 'live_tip', 'sha-b'),
+            (Chooser.DETECTOR, None, 'sha-c', 'live_tip', 'sha-d'),
+        ) == [
+            '  refused a lineage-live tip: 2',
+            '    claim tip_dead: 2',
+            '    offer tip_dead: 2',
+            '    detector tip_dead: 1',
+            '    detector tip_vacated: 1',
+            '    reanchor tip_dead: 1',
+            '  other differences: 1',
+            '    detector live_tip: 1',
+            '    dispatch live_tip: 1',
+            '    offer live_tip: 1',
+        ]
+
+    def test_a_refusal_only_the_detector_met_is_no_base_decision(self, tmp_path, capsys):
+        assert self.base_choice_section_of(
+            tmp_path, capsys, (Chooser.DETECTOR, None, None, 'tip_dead', 'sha-n'),
+        ) == ['  refused a lineage-live tip: 0', '    detector tip_dead: 1']
 
     def test_a_verify_under_two_deaths_is_counted_once_under_the_earlier(self, tmp_path, capsys):
         """A link withdrawn, then a red below it: one verify end, counted from the first death."""
