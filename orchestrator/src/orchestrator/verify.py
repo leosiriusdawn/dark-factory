@@ -6194,6 +6194,9 @@ class VerifyResult:
     # Task 15583: every leg run killed at its command timeout, in run order, those a retry
     # replaced included (`units` holds only each leg's last run). Off-wire: the paths are this host's.
     killed_runs: tuple[KilledRun, ...] = remote_gate.off_wire_field(default=(), compare=False)
+    # Task 15765: the test leg's event channel as read on this host, for a caller that runs one
+    # run-all member; None on an aggregate or a remote verdict.
+    test_event_channel: VerifyEventChannel | None = remote_gate.off_wire_field(default=None, compare=False)
 
     def __post_init__(self) -> None:
         mismatch = _module_attribution_mismatch(
@@ -10144,6 +10147,7 @@ async def run_verification(
             for check in attempt.checks if check.cmd is not None
         ),
         killed_runs=_killed_runs(module_prefix, ran),
+        test_event_channel=attempt.test.event_channel,
         cache_record=CacheRecord(
             role=role, modes=config.verify_cache,
             legs=_leg_runs(attempt.checks, module_config, junit_testcases=junit_testcases, attested=attested),
