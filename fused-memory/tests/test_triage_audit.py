@@ -23,6 +23,7 @@ import pytest
 import pytest_asyncio
 from _triage_audit_fixtures import (
     CHILD_TEXT,
+    FAKE_RENDERER,
     LOSS_SPAN,
     PARENT_TEXT,
     PROJECT,
@@ -34,6 +35,7 @@ from _triage_audit_fixtures import (
     SettableClock,
     SweptLink,
     TrialBuilder,
+    reader_route,
     sha,
     shadow_store,
     shadow_verdict,
@@ -79,7 +81,6 @@ from fused_memory.maintenance.triage_readers import (
     ReaderFault,
     ReaderId,
     ReaderOutcome,
-    ReaderRoute,
     normalized,
 )
 from fused_memory.maintenance.triage_sweep_evidence import (
@@ -145,25 +146,6 @@ async def world(tmp_path: Path):
     finally:
         ledger.close()
         await store.close()
-
-
-#: A fast stand-in for the δ2 command: the same reply shape, witness and preview label, every content shown.
-FAKE_RENDERER_SOURCE = r"""
-import json, sys
-document = json.load(sys.stdin)
-shown = []
-for section in document['sections']:
-    for entry in json.loads(section['reply'])['results']:
-        shown.append(entry.get('content') or '')
-        shown.extend(
-            '- [Related note (separate record) · %s · %s] %s' % (
-                note.get('id'), note.get('created_at') or 'undated', note.get('content') or '',
-            )
-            for note in entry.get('related_notes') or ()
-        )
-print(json.dumps({'renderer': {'related_notes': 1}, 'context': '\n'.join(shown)}))
-"""
-FAKE_RENDERER = RendererCommand(argv=(sys.executable, '-c', FAKE_RENDERER_SOURCE), timeout=30.0)
 
 
 class NoSiblings:
@@ -692,13 +674,6 @@ def _item_id(user: str) -> str:
     match = _ITEM.search(user)
     assert match is not None, user
     return match.group(1)
-
-
-def reader_route(reader: ReaderId, *, plan_billed: bool = False) -> ReaderRoute:
-    return ReaderRoute(
-        reader=reader, base_url=None, api_key='synthetic-key',
-        call_timeout_seconds=30.0, throttle_floor_seconds=60.0, plan_billed=plan_billed,
-    )
 
 
 @dataclass

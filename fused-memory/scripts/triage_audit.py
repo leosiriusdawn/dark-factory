@@ -82,24 +82,20 @@ from fused_memory.maintenance.triage_audit_ledger import (
     ledger_path,
 )
 from fused_memory.maintenance.triage_audit_render import (
-    EarlierRecord,
     RendererCommand,
     Rendering,
     RenderRefused,
-    Separation,
-    counterfactual_renderings,
-    worst_rendering,
 )
 from fused_memory.maintenance.triage_audit_setup import (
     GroupedSiblings,
     deployed_renderer,
     expectations,
 )
+from fused_memory.maintenance.triage_reader_proof import synthetic_item, synthetic_rendering
 from fused_memory.maintenance.triage_readers import (
     Question,
     ReaderCall,
     ReaderId,
-    ReaderItem,
     ReaderRoute,
     RouteRefused,
     ask_reader,
@@ -113,14 +109,6 @@ from fused_memory.services.triage_store import TriageStore, TriageStoreUnavailab
 LOCK_FILENAME = 'write_triage_audit.lock'
 #: Heartbeats ``status`` shows.
 STATUS_RUNS = 5
-
-#: The preflight's synthetic pair: fixed text, never store content.
-SYNTHETIC_ITEM = 'preflight-synthetic'
-SYNTHETIC_PARENT = 'Restart the ingest worker after changing its queue size so the new size takes effect.'
-SYNTHETIC_CHILD = 'The ingest worker restart also clears its retry backlog, so drain the backlog first.'
-SYNTHETIC_PROJECT = 'preflight'
-#: A fixed date, so the preview label reads as a live one does.
-SYNTHETIC_CREATED_AT = '2026-01-01T00:00:00+00:00'
 
 EXIT_OK = 0
 EXIT_REFUSED = 1
@@ -234,30 +222,6 @@ def _check(name: str, passed: bool, detail: str = '') -> dict[str, Any]:
     return {'check': name, 'passed': passed, 'detail': detail}
 
 
-async def _synthetic_rendering(deps: CommandDeps) -> Rendering | None:
-    earlier = EarlierRecord(
-        SYNTHETIC_PROJECT, 'preflight-earlier', text=SYNTHETIC_PARENT, created_at=SYNTHETIC_CREATED_AT,
-    )
-    separation = Separation(
-        'preflight-source', child_text=SYNTHETIC_CHILD, preview=True, created_at=SYNTHETIC_CREATED_AT,
-    )
-    renderings = await counterfactual_renderings(
-        earlier, None, [separation], renderer=deps.renderer, text_cap=DEFAULT_AMENDMENT_TEXT_CHARS,
-    )
-    return worst_rendering(renderings)
-
-
-def _synthetic_item(question: Question, rendering: Rendering | None) -> ReaderItem | None:
-    if question is not Question.RENDERED:
-        return ReaderItem(SYNTHETIC_ITEM, child_text=SYNTHETIC_CHILD, parent_text=SYNTHETIC_PARENT)
-    if rendering is None:
-        return None
-    return ReaderItem(
-        SYNTHETIC_ITEM, child_text=SYNTHETIC_CHILD, rendered_text=rendering.text,
-        preview_ids=rendering.preview_ids,
-    )
-
-
 def _ledger_check(path: Path) -> dict[str, Any]:
     if not path.exists():
         return _check('link_heal_ledger', False, f'{path} does not exist')
@@ -281,8 +245,8 @@ async def preflight(deps: CommandDeps) -> tuple[int, dict[str, Any]]:
 
     rendering: Rendering | None = None
     try:
-        rendering = await _synthetic_rendering(deps)
-        checks.append(_check('renderer', rendering is not None, '' if rendering else 'no search read'))
+        rendering = await synthetic_rendering(deps.renderer, text_cap=DEFAULT_AMENDMENT_TEXT_CHARS)
+        checks.append(_check('renderer', True))
     except RenderRefused as refused:
         checks.append(_check('renderer', False, refused.reason.value))
 
@@ -290,8 +254,7 @@ async def preflight(deps: CommandDeps) -> tuple[int, dict[str, Any]]:
     for reader, route in deps.routes.items():
         reader_ok = True
         for question in Question:
-            item = _synthetic_item(question, rendering)
-            if item is None:
+            if question is Question.RENDERED and rendering is None:
                 checks.append(_check(f'{reader.value}:{question.value}', False, 'no synthetic rendering'))
                 reader_ok = False
                 continue
@@ -299,7 +262,9 @@ async def preflight(deps: CommandDeps) -> tuple[int, dict[str, Any]]:
                 checks.append(_check(f'{reader.value}:{question.value}', False, RunOutcome.BUDGET_EXHAUSTED.value))
                 reader_ok = False
                 continue
-            outcome = await ask_reader(route, question, item, call=deps.calls[reader])
+            outcome = await ask_reader(
+                route, question, synthetic_item(question, rendering), call=deps.calls[reader],
+            )
             ok = outcome.fault is None
             reader_ok &= ok
             checks.append(_check(

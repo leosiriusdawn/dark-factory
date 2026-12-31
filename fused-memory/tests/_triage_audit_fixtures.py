@@ -14,6 +14,7 @@ import hashlib
 import json
 import re
 import sqlite3
+import sys
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import closing
 from dataclasses import dataclass, field
@@ -47,6 +48,8 @@ from fused_memory.maintenance.link_heal_ledger import (
     SweptWindow,
 )
 from fused_memory.maintenance.link_heal_store import CreatedWindow, LiveRecord, text_sha256
+from fused_memory.maintenance.triage_audit_render import RendererCommand
+from fused_memory.maintenance.triage_readers import ReaderId, ReaderRoute
 from fused_memory.services.triage_evidence import (
     SEPARATIONS,
     EpochState,
@@ -289,6 +292,32 @@ class ReplayReaderCall:
         if question not in self.answers:
             raise AssertionError(f'{self.reader} was asked {question} with no answer scripted')
         return self.answers[question]
+
+
+def reader_route(reader: ReaderId, *, plan_billed: bool = False) -> ReaderRoute:
+    return ReaderRoute(
+        reader=reader, base_url=None, api_key='synthetic-key',
+        call_timeout_seconds=30.0, throttle_floor_seconds=60.0, plan_billed=plan_billed,
+    )
+
+
+#: A fast stand-in for the δ2 command: the same reply shape, witness and preview label, every content shown.
+FAKE_RENDERER_SOURCE = r"""
+import json, sys
+document = json.load(sys.stdin)
+shown = []
+for section in document['sections']:
+    for entry in json.loads(section['reply'])['results']:
+        shown.append(entry.get('content') or '')
+        shown.extend(
+            '- [Related note (separate record) · %s · %s] %s' % (
+                note.get('id'), note.get('created_at') or 'undated', note.get('content') or '',
+            )
+            for note in entry.get('related_notes') or ()
+        )
+print(json.dumps({'renderer': {'related_notes': 1}, 'context': '\n'.join(shown)}))
+"""
+FAKE_RENDERER = RendererCommand(argv=(sys.executable, '-c', FAKE_RENDERER_SOURCE), timeout=30.0)
 
 
 # ---------------------------------------------------------------------------

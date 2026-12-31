@@ -17,7 +17,6 @@ import asyncio
 import contextlib
 import dataclasses
 import json
-import sys
 from collections.abc import AsyncIterator
 from dataclasses import dataclass
 from datetime import datetime, timedelta
@@ -28,6 +27,7 @@ import pytest
 import pytest_asyncio
 from _triage_audit_fixtures import (
     CHILD_TEXT,
+    FAKE_RENDERER,
     PARENT_TEXT,
     SWEEP_MODEL,
     SWEEP_PROMPT_SHA256,
@@ -37,6 +37,7 @@ from _triage_audit_fixtures import (
     SettableClock,
     SweptLink,
     TrialBuilder,
+    reader_route,
     tagged,
     trial_measures,
 )
@@ -55,7 +56,6 @@ from fused_memory.maintenance.triage_audit import (
     survey_epoch,
 )
 from fused_memory.maintenance.triage_audit_ledger import AuditLedger, ledger_path
-from fused_memory.maintenance.triage_audit_render import RendererCommand
 from fused_memory.maintenance.triage_cohort import (
     Arm,
     CohortOp,
@@ -74,7 +74,7 @@ from fused_memory.maintenance.triage_gates import (
     RolloutDecision,
     evaluate_rollout,
 )
-from fused_memory.maintenance.triage_readers import QUESTIONS_DIGEST, ReaderId, ReaderRoute
+from fused_memory.maintenance.triage_readers import QUESTIONS_DIGEST, ReaderId
 from fused_memory.maintenance.triage_rollout_status import read_status
 from fused_memory.maintenance.triage_sweep_evidence import AdjudicatorFingerprint
 from fused_memory.server.triage_evaluation import (
@@ -123,24 +123,6 @@ KEEP = ObservedAction.KEEP
 STANDALONE = ObservedAction.STANDALONE
 PREVIEW = ObservedAction.STANDALONE_WITH_PREVIEW
 
-#: A fast stand-in for the δ2 command, as ``test_triage_audit.py`` uses: the same reply shape and witness.
-FAKE_RENDERER_SOURCE = r"""
-import json, sys
-document = json.load(sys.stdin)
-shown = []
-for section in document['sections']:
-    for entry in json.loads(section['reply'])['results']:
-        shown.append(entry.get('content') or '')
-        shown.extend(
-            '- [Related note (separate record) · %s · %s] %s' % (
-                note.get('id'), note.get('created_at') or 'undated', note.get('content') or '',
-            )
-            for note in entry.get('related_notes') or ()
-        )
-print(json.dumps({'renderer': {'related_notes': 1}, 'context': '\n'.join(shown)}))
-"""
-FAKE_RENDERER = RendererCommand(argv=(sys.executable, '-c', FAKE_RENDERER_SOURCE), timeout=30.0)
-
 #: Both readers' resolved membership answers on a plain separation.
 ANSWERS = {
     ReaderId.OPUS: ReaderAnswers(membership=Verdict.RELATED),
@@ -153,13 +135,6 @@ class NoSiblings:
 
     async def grouped_block(self, project_id: str, earlier_id: str):
         return None
-
-
-def reader_route(reader: ReaderId) -> ReaderRoute:
-    return ReaderRoute(
-        reader=reader, base_url=None, api_key='synthetic-key',
-        call_timeout_seconds=30.0, throttle_floor_seconds=60.0,
-    )
 
 
 def swept(write_key: str, *, verdict: Verdict = Verdict.UNRELATED) -> SweptLink:
