@@ -54,7 +54,7 @@ from orchestrator.agent_protocol import (
     TransportPolicy,
 )
 from orchestrator.agent_supervision import HostProcesses
-from orchestrator.agent_worker import AgentWorker, worker_identity
+from orchestrator.agent_worker import AgentWorker
 from orchestrator.agent_worker_profiles import WorkerProfile, profile_for
 from orchestrator.agent_worker_store import WorkerStore
 
@@ -447,24 +447,6 @@ async def test_a_reap_that_fails_leaves_the_attempt_to_be_reaped_again(
     assert (failed.phase, reaped.phase) == (Phase.ACKNOWLEDGED, Phase.REAPED)
     assert 'could not be reaped' in caplog.text
     assert (worker.host.worktrees(), worker.host.task_branches()) == ([str(repository)], [])
-
-
-@pytest.mark.medium
-def test_a_worker_says_who_it_is() -> None:
-    identity = worker_identity()
-
-    assert identity.machine_id == Path('/etc/machine-id').read_text().strip()
-    assert identity.boot_id == Path('/proc/sys/kernel/random/boot_id').read_text().strip()
-    assert len(identity.factory_sha) == 40
-
-
-@pytest.mark.medium
-def test_a_worker_told_its_checkout_names_the_commit_of_that_one(host: WorkerHost) -> None:
-    checkouts = host.checkouts
-
-    identity = worker_identity(checkouts.controller)
-
-    assert identity == worker_identity().model_copy(update={'factory_sha': checkouts.tip})
 
 
 @pytest.mark.medium

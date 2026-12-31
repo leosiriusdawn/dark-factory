@@ -62,7 +62,7 @@ from orchestrator.agent_protocol import (
     TransportPolicy,
     encode_frame,
 )
-from orchestrator.agent_worker import worker_identity
+from orchestrator.agent_worker_identity import worker_identity
 from orchestrator.agent_worker_store import StoredAttempt, WorkerStore
 
 pytestmark = [
