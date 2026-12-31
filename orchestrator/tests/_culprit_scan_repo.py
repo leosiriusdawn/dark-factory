@@ -43,6 +43,7 @@ from shared.merge_evidence import Check
 
 from orchestrator.config import GitConfig, ModuleConfig, OrchestratorConfig
 from orchestrator.git_ops import GitOps
+from orchestrator.merge_evidence_config import MergeEvidenceConfig
 from orchestrator.merge_lane import culprit_scan
 from orchestrator.merge_lane.culprit_scan import ScanInput, ScanMember, TreeRun
 from orchestrator.verify_evidence import COMMAND_FIELD_BY_LEG
@@ -265,8 +266,13 @@ def module_configs(*, lib: bool = False) -> dict[str, ModuleConfig]:
     return {prefix: _module_config(prefix) for prefix in _prefixes(lib)}
 
 
-def make_config(repo: Path, *, preprovision_command: str = '') -> OrchestratorConfig:
-    """As ``test_run_node_ids.py::_make_config``: a bare ``pytest`` resolves; nothing is provisioned by default."""
+def make_config(
+    repo: Path, *, preprovision_command: str = '', member_command: str | None = None,
+) -> OrchestratorConfig:
+    """As ``test_run_node_ids.py::_make_config``: a bare ``pytest`` resolves; nothing is provisioned by default.
+
+    *member_command* is ``merge_evidence.scan_member_command``.
+    """
     return OrchestratorConfig(
         project_root=repo,
         max_concurrent_tasks=1,
@@ -277,6 +283,7 @@ def make_config(repo: Path, *, preprovision_command: str = '') -> OrchestratorCo
         verify_admission_enabled=False,
         verify_cold_preprovision_command=preprovision_command,
         verify_env={'PATH': env_resolving_running_interpreter(os.environ)['PATH']},
+        merge_evidence=MergeEvidenceConfig(scan_member_command=member_command),
     )
 
 
@@ -343,9 +350,10 @@ def run_repo_tree(
     budget_secs: float = 240.0,
     preprovision_command: str = '',
     modules: Mapping[str, ModuleConfig] | None = None,
+    member_command: str | None = None,
 ) -> tuple[TreeRun, GitOps]:
     """``culprit_scan.run_tree`` of *checks* on *commit*, with *modules* (default :func:`module_configs`)."""
-    config = make_config(repo.path, preprovision_command=preprovision_command)
+    config = make_config(repo.path, preprovision_command=preprovision_command, member_command=member_command)
     git_ops = GitOps(config.git, repo.path)
     run = asyncio.run(culprit_scan.run_tree(
         git_ops, config, module_configs() if modules is None else modules, commit, checks,
@@ -362,12 +370,13 @@ def run_repo_scan(
     tree_budget_secs: float = 240.0,
     concurrency: int = 4,
     modules: Mapping[str, ModuleConfig] | None = None,
+    member_command: str | None = None,
 ) -> tuple[dict[str, TreeRun], tuple[str, ...], GitOps]:
     """The scan's runs by tree, the trees in the order run_scan returned them, and its GitOps.
 
     *modules* defaults to :func:`module_configs` of *lib*.
     """
-    config = make_config(repo.path)
+    config = make_config(repo.path, member_command=member_command)
     git_ops = GitOps(config.git, repo.path)
     runs = asyncio.run(culprit_scan.run_scan(
         git_ops, config, module_configs(lib=lib) if modules is None else modules, scan,
