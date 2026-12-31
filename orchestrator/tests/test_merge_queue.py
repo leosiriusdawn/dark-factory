@@ -5803,22 +5803,21 @@ class TestEmitTrainEventHelper:
 
         _emit_train_event(
             es,
-            EventType.train_merged,
+            EventType.train_derailed,
             task_id='trn-a',
             train_id='train-002',
             member_task_ids=['trn-a', 'trn-b'],
-            data={'merge_commit_sha': 'abc999', 'base_sha': 'base111'},
+            data={'derail_reason': 'verify failed'},
         )
 
         conn = sqlite3.connect(str(db_path))
-        row = conn.execute("SELECT data FROM events WHERE event_type = 'train_merged'").fetchone()
+        row = conn.execute("SELECT data FROM events WHERE event_type = 'train_derailed'").fetchone()
         conn.close()
 
         assert row is not None
         payload = json.loads(row[0])
         assert payload['train_id'] == 'train-002'
-        assert payload['merge_commit_sha'] == 'abc999'
-        assert payload['base_sha'] == 'base111'
+        assert payload['derail_reason'] == 'verify failed'
 
     def test_emit_train_event_noop_when_event_store_is_none(self) -> None:
         """Call with event_store=None — no exception, nothing written."""
