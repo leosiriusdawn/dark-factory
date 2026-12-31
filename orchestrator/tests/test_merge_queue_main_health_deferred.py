@@ -480,6 +480,30 @@ class TestDeferredProbeHappyPath:
             f'event_store.emit calls: {calls}'
         )
 
+    @pytest.mark.parametrize('fails_only_alone', [True, False])
+    def test_only_a_break_that_fails_alone_names_its_tests_in_the_detail(
+        self, tmp_path: Path, fails_only_alone: bool,
+    ) -> None:
+        config = _make_config(tmp_path, escalate_preexisting=True)
+        (tmp_path / 'task-wt').mkdir()
+        req = _make_req('99', tmp_path / 'task-wt', config)
+        escalation_queue = EscalationQueue(tmp_path / 'escalations')
+        needs_a_neighbour = 'pkg/tests/test_order.py::test_needs_a_neighbour'
+        verdict = MainProbeVerdict(
+            MainProbeAnswer.PREEXISTING, MAIN_SHA,
+            failed_twice_on_main=frozenset({needs_a_neighbour}), fails_only_alone=fails_only_alone,
+        )
+
+        with patch(
+            'orchestrator.merge_lane.main_health_probe.main_probe_verdict', new=AsyncMock(return_value=verdict),
+        ):
+            asyncio.run(_run_deferred_main_health_probe(
+                _make_git_ops(tmp_path), req, COMPILE_ERROR_RESULT, escalation_queue=escalation_queue,
+            ))
+
+        [escalation] = escalation_queue.get_pending()
+        assert (needs_a_neighbour in escalation.detail) is fails_only_alone
+
     def test_negative_probe_files_no_escalation(self, tmp_path: Path) -> None:
         config = _make_config(tmp_path, escalate_preexisting=True)
         git_ops = _make_git_ops(tmp_path)

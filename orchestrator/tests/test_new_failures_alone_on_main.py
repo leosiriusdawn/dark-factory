@@ -3,7 +3,8 @@
 A real git repo whose main holds, in modules ``pkg`` and ``lib``, a test that
 passes only after a neighbour has run. Main's baseline is seeded as a merge
 gate that passed there seeds it, and the real ``verify.main_probe_verdict``
-runs real pytest on main.
+runs real pytest on main. ``TestWhatTheFixerIsTold`` asks through the merge
+lane's own classifier.
 """
 
 from __future__ import annotations
@@ -16,11 +17,17 @@ from pathlib import Path
 import pytest
 from _culprit_scan_repo import ScanRepo, make_config
 from _git_fixtures import RepoSeed, build_repo
+from _merge_worker_drive import make_merge_request
 from _orch_helpers import VERIFY_CLI_PER_TEST_TIMEOUT
 
 from orchestrator import verify
 from orchestrator.config import ModuleConfig, OrchestratorConfig
 from orchestrator.git_ops import GitOps, WorktreeKind
+from orchestrator.main_health_fix_owner import (
+    FixSpawnContext,
+    MainBreak,
+    build_main_fix_task_arguments,
+)
 from orchestrator.main_probe_answer import MainProbeAnswer, MainProbeVerdict
 from orchestrator.main_probe_record import (
     MainProbeRecord,
@@ -28,6 +35,10 @@ from orchestrator.main_probe_record import (
     ProbePath,
     ProbeReason,
     ProbeVerdict,
+)
+from orchestrator.merge_lane.main_health_probe import (
+    MAIN_HEALTH_RED_REASON_PREFIX,
+    classify_main_health_red,
 )
 from orchestrator.verify import VerifyResult
 from orchestrator.verify_categories import FailureCategory
@@ -246,3 +257,22 @@ class TestNewFailuresAreRunAloneOnMain:
 
         assert_blamed(verdict, decision)
         assert decision.flake_gate_secs is not None
+
+
+class TestWhatTheFixerIsTold:
+    """The fix-main brief says to close the task when main is green, and main's whole suite is green here."""
+
+    def test_the_break_says_how_to_reproduce_it(self, rig: Rig) -> None:
+        req = make_merge_request('99', 'task/99', rig.repo.path, rig.config)
+
+        outcome = asyncio.run(classify_main_health_red(rig.git_ops, req, INCIDENT))
+
+        assert outcome is not None
+        summary, *paragraphs = outcome.reason.split('\n\n')
+        assert summary == f"{MAIN_HEALTH_RED_REASON_PREFIX} (category='test_failure'): {INCIDENT.cause_hint}"
+        [note] = [text for text in paragraphs if node_id('pkg', NEIGHBOURLY) in text]
+        assert rig.main_sha[:8] in note
+        task = build_main_fix_task_arguments(
+            MainBreak.of_outcome(outcome), project_root=str(rig.repo.path), spawn_context=FixSpawnContext.FILED,
+        )
+        assert note in task['details']
