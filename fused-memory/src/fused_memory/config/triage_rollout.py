@@ -46,7 +46,9 @@ class TriageRolloutConfig(BaseModel):
         default=False,
         description=(
             'GREEN-TIER emergency: reads show no related note, whatever wrote it; read live per reply. '
-            'It also withholds their latency samples, so the rollout fails closed on them.'
+            'It ends a CANARY or FULL epoch at the first treated note that needs a preview: that note is '
+            'filed under its parent instead, which the next evaluation stops as undelivered_change. '
+            'It holds no promotion.'
         ),
     )
     heartbeat_seconds: float = _restart_only(30.0, 'worker heartbeat cadence.', gt=0)

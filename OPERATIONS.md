@@ -12154,10 +12154,18 @@ the configured `release_id` shows `release_mismatch`. So after a rearm, set
 - **`triage_rollout.suspend_related_notes: true`**, by the same reload, hides
   the related notes that reads show beside an earlier record. It is for a
   privacy fault. Stopping the epoch does not hide them: notes already filed
-  stay readable after a stop, and after a controller that failed to open. While
-  it is on, the live writer files no note that needs a preview, and no read is
-  timed, so once the window has too few samples the read-latency gate fails
-  closed and stops the epoch. Set it back to false to restore.
+  stay readable after a stop, and after a controller that failed to open. Set it
+  back to false to restore. What it does to a live epoch while it is on:
+  - In CANARY and FULL it ends the epoch at the first treated note that needs a
+    preview. The live writer files that note under its parent instead, so the
+    change was judged but not delivered, and the next evaluation stops on
+    `undelivered_change`. With `suspend_overrides` on as well, no treated note
+    is judged live, so this does not happen, but each one lowers `coverage`.
+  - It does not hold a PROMOTE. Only `suspend_overrides` does.
+  - No read is timed. The read-latency gate fails closed only where its window
+    has under 20 samples: in FULL once the last 24 h drain, or in a phase that
+    had not yet collected 20. In SHADOW and CANARY the window is the phase to
+    date, so samples taken before the switch keep passing.
 - **`triage_rollout.py stop`** works with the server down. The stop flag
   lives in `write_triage_control.db`, apart from the epoch row, so it latches
   even when `write_triage.db` cannot be read (exit 3, `epoch_stopped: false`).
@@ -12320,7 +12328,7 @@ null when that evaluation was cut or the epoch was not live.
 | `add_p95_extra_ms` | one sample per fresh, triaged `add_memory` its caller did not steer | SHADOW's p95 minus the baseline's | either has under 20 samples, and always outside SHADOW |
 | `decorated_read_extra_p95_ms` | one sample per read reply: the time decoration added to it | the phase; FULL the last 24 h | under 20 replies |
 | an op's `duplicate` | the separation's check: was a standalone with the same text there before the write | once, after it settles | not checked yet |
-| an op's `delivered` | the receipt, and the same check: does a read show the note | the same, treated changes only | not checked yet |
+| an op's `delivered` | the receipt, and the same check: can a read show the note | the same, treated changes only | not checked yet |
 
 What the values do not say:
 
@@ -12331,9 +12339,12 @@ What the values do not say:
   those.
 - The worker writes the samples each tick, and a clean stop writes the rest. A
   crash loses at most those since the last tick.
+- A preview counts as delivered when it is valid to show. Newer notes on the
+  same earlier record may take the few places a reply has.
 - The worker checks at most eight separations per tick, oldest first. The
   PRODUCER beat's `separations` counts what each tick checked, found and failed
-  to look up. A failed lookup is retried.
+  to look up. A lookup that fails, or outlasts `store_deadline_seconds`, is
+  retried after the separations not tried yet.
 - In BASELINE, nothing proves the readers live until task 15672 lands. Until
   then a real baseline stops at day 7 on `missing_instrumentation` (readers).
 
