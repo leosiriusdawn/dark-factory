@@ -827,6 +827,7 @@ async def test_a_store_busy_for_five_ticks_is_lost_and_stops(tmp_path, build_mem
         await assert_fault_stopped(world, 'store_lost')
 
 
+@pytest.mark.defect('followup:14603:4e4c9a1bd1258944')
 @pytest.mark.asyncio
 async def test_a_close_mid_evaluation_changes_nothing_and_the_reopened_service_evaluates_once(
     tmp_path, build_memory_service, evidences, renderer: WarmRenderer,
@@ -843,9 +844,8 @@ async def test_a_close_mid_evaluation_changes_nothing_and_the_reopened_service_e
         await assert_no_transition(world, before)
         assert (await world.status())['beats']['evaluation'] == before['beats']['evaluation']
 
-        await world.amend(canary_arm=Arm.CONTROL)
         decision = await world.evaluate()
-        assert decision is not None and decision['outcome'] == 'wait'
+        assert decision is not None and (decision['outcome'], decision['reasons']) == ('wait', ['awaiting_cut'])
         assert await world.evaluate() is None
         await assert_no_transition(world, before)
 

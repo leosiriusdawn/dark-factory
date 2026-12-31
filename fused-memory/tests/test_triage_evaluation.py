@@ -567,10 +567,14 @@ class TestLivenessAndHealth:
         assert inputs.liveness == frozenset()
 
     @pytest.mark.asyncio
-    async def test_the_producer_is_live_on_a_fresh_running_beat_that_saw_writes(self, rig):
-        beat = {'running': True, 'attempts': 3, 'journal_adds': 2}
+    async def test_the_producer_is_live_on_a_fresh_running_beat_and_a_recent_trial(self, rig):
+        # What a restart with no write since leaves: the counters start again with the process.
+        beat = {'running': True, 'attempts': 0, 'journal_adds': 0}
         await rig.control.beat(Pulse.PRODUCER, at=NOW - timedelta(seconds=10), detail=beat)
-        assert Component.PRODUCER in (await rig.inputs().collect(rig.epoch, NOW)).liveness
+        assert Component.PRODUCER not in (await rig.inputs().collect(rig.epoch, NOW)).liveness
+
+        await rig.trials.trial('w-pending', minute=1, action=None)
+        assert (await rig.inputs().collect(rig.epoch, NOW)).liveness == {Component.PRODUCER}
 
         await rig.control.beat(Pulse.PRODUCER, at=NOW - timedelta(seconds=10), detail={**beat, 'running': False})
         assert Component.PRODUCER not in (await rig.inputs().collect(rig.epoch, NOW)).liveness
@@ -578,6 +582,16 @@ class TestLivenessAndHealth:
         stale = NOW - timedelta(seconds=CONFIG.heartbeat_expiry_seconds + 1)
         await rig.control.beat(Pulse.PRODUCER, at=stale, detail=beat)
         assert Component.PRODUCER not in (await rig.inputs().collect(rig.epoch, NOW)).liveness
+
+    @pytest.mark.asyncio
+    async def test_a_producer_with_no_recent_trial_is_not_live_whatever_it_has_counted(self, rig):
+        await rig.trials.trial('w-old', minute=1, action=None)
+        later = NOW + timedelta(days=1)
+        await rig.control.beat(
+            Pulse.PRODUCER, at=later - timedelta(seconds=10), detail={'running': True, 'attempts': 3, 'journal_adds': 2},
+        )
+
+        assert Component.PRODUCER not in (await rig.inputs().collect(rig.epoch, later)).liveness
 
     @pytest.mark.asyncio
     async def test_the_journal_is_live_once_a_journal_audit_applied(self, rig):
