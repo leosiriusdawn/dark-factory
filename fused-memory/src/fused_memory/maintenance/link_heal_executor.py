@@ -522,6 +522,16 @@ def _file(filer: EscapeFiler, escape: Escape | None) -> tuple[Mapping[str, Any],
 
 
 @dataclass(frozen=True)
+class Undecided:
+    """The links an adjudicator plan run did not decide: those it could not read, as
+    ``(project, child)``, and the projects with a link it read but left without a
+    verdict, because the question failed or the adjudication cap left it unasked."""
+
+    unread: tuple[tuple[str, str], ...] = ()
+    unjudged_projects: frozenset[str] = frozenset()
+
+
+@dataclass(frozen=True)
 class RunReport:
     run_id: str
     counts: RunCounts
@@ -529,6 +539,8 @@ class RunReport:
     plan_path: Path | None = None
     #: For a plan run, the apply that approves this plan: same source, same projects.
     approve_command: str | None = None
+    #: Set by an adjudicator plan run; empty on every other run.
+    undecided: Undecided = Undecided()
 
 
 def render_plan_document(rows: Iterable[ActionRow]) -> bytes:
@@ -833,14 +845,23 @@ def _adjudicator_basis(adjudication_id: int, record: AdjudicationRecord) -> Link
 
 @dataclass(frozen=True)
 class _Adjudicated:
-    """What a plan run learned about its candidates, before anything is ledgered."""
+    """What a plan run learned about its candidates, before anything is ledgered.
+
+    ``failed`` are the candidates asked about without a verdict coming back;
+    ``capped`` those the adjudication cap left unasked."""
 
     reused: tuple[AdjudicationRow, ...]
     records: tuple[AdjudicationRecord, ...]
     asked: int
-    failed: int
-    capped: int
+    failed: tuple[_Candidate, ...]
+    capped: tuple[_Candidate, ...]
     storms: tuple[Mapping[str, Any], ...]
+
+    @property
+    def unjudged_projects(self) -> frozenset[str]:
+        return frozenset(
+            candidate.state.project_id for candidate in (*self.failed, *self.capped)
+        )
 
     def storm_escapes(self, projects: Sequence[str]) -> tuple[Escape, ...]:
         return tuple(adjudicator_storm_escape(storm, projects=projects) for storm in self.storms)
@@ -873,24 +894,24 @@ async def _adjudicate(
             unjudged.append(candidate)
         else:
             reused.append(row)
-    asked = _in_turn_by_project(unjudged)[:max_asked]
+    in_turn = _in_turn_by_project(unjudged)
+    asked = in_turn[:max_asked]
     storms: list[Mapping[str, Any]] = []
     verdicts = (
         await adjudicate([candidate.pair() for candidate in asked], on_failure_storm=storms.append)
         if asked
         else []
     )
-    answered = (
-        candidate.record(verdict, adjudicate.prompt_sha256)
+    answered = [
+        (candidate, candidate.record(verdict, adjudicate.prompt_sha256))
         for candidate, verdict in zip(asked, verdicts, strict=True)
-    )
-    records = tuple(record for record in answered if record is not None)
+    ]
     return _Adjudicated(
         reused=tuple(reused),
-        records=records,
+        records=tuple(record for _candidate, record in answered if record is not None),
         asked=len(asked),
-        failed=len(verdicts) - len(records),
-        capped=len(unjudged) - len(asked),
+        failed=tuple(candidate for candidate, record in answered if record is None),
+        capped=tuple(in_turn[len(asked):]),
         storms=tuple(storms),
     )
 
@@ -906,7 +927,7 @@ async def run_adjudicator_plan(
     plan_path_for: Callable[[str], Path],
     source: RunSource = RunSource.ADJUDICATOR,
     enabled_actions: frozenset[HealAction] | None = None,
-    created_in: CreatedWindow | None = None,
+    created_in: Mapping[str, CreatedWindow] | None = None,
     filer: EscapeFiler | None = None,
     presence_projects: Sequence[str] = (),
     max_adjudications: int | None = None,
@@ -915,23 +936,25 @@ async def run_adjudicator_plan(
 ) -> RunReport:
     """A non-writing run of *source* planning heals from the link adjudicator's verdicts.
 
-    Only the links whose child *created_in* admits are read, when it is given,
-    plus the children *revisit* names per project, which are read whatever
-    *created_in* admits (see :func:`read_links`).
+    When *created_in* is given, only the links whose child its window for their
+    project admits are read, plus the children *revisit* names per project, which
+    are read whatever the window admits (see :func:`read_links`).
     A parent is looked for in *presence_projects* as well as *projects*.
     The adjudicator is asked only about the links the verdict rows decide and
     that this adjudicator (model and prompt version) has not judged at their
     current texts, so a model or brief change asks again. Only the first
     *max_adjudications* of those, taken in turn by project, are asked (``None``
     asks them all); the rest are unexamined, counted ``adjudication_capped``, and
-    leave the run partial. Every read and every question is made before the run
-    row exists. The run rests on the adjudications it makes and on those it
-    reuses. A failed verdict is counted, never ledgered. Only heals in
-    *enabled_actions* are staged (``None`` stages every one). A share over its
-    ceiling is recorded as ``would_escape``, never filed; so is a failure storm, unless *filer* is given, which files it and
-    discloses it as ``escaped``. A run given a *filer* is about to be applied, so
-    for a source in :data:`CALIBRATION_GATED_SOURCES` it first withholds the
-    pending heals whose adjudicator has no passing calibration (see
+    leave the run partial. The report's ``undecided`` names the links the run could
+    not read and the projects with a link it left unjudged. Every read and every
+    question is made before the run row exists. The run rests on the adjudications
+    it makes and on those it reuses. A failed verdict is counted, never ledgered.
+    Only heals in *enabled_actions* are staged (``None`` stages every one). A share
+    over its ceiling is recorded as ``would_escape``, never filed; so is a failure
+    storm, unless *filer* is given, which files it and discloses it as ``escaped``. A
+    run given a *filer* is about to be applied, so for a source in
+    :data:`CALIBRATION_GATED_SOURCES` it first withholds the pending heals whose
+    adjudicator has no passing calibration (see
     :func:`_publish_plan`). The run row names the invocations-ledger run its
     adjudicator's calls were written under.
 
@@ -963,21 +986,24 @@ async def run_adjudicator_plan(
     counts = replace(
         plan.counts,
         adjudications_reused=len(adjudicated.reused),
-        adjudication_failed=adjudicated.failed,
+        adjudication_failed=len(adjudicated.failed),
         adjudications_asked=adjudicated.asked,
-        adjudication_capped=adjudicated.capped,
+        adjudication_capped=len(adjudicated.capped),
     )
     storms = adjudicated.storm_escapes(projects)
     escaped = () if filer is None else tuple(
         entry for storm in storms for entry in _file(filer, storm)
     )
-    return await _publish_plan(
+    report = await _publish_plan(
         replace(plan, counts=counts), run_id,
         ledger=ledger, limits=limits, projects=projects, source=source,
         plan_path=plan_path_for(run_id), escapes=storms if filer is None else (),
         escaped=escaped, enabled_actions=enabled_actions,
         withhold_uncalibrated=filer is not None and source in CALIBRATION_GATED_SOURCES,
     )
+    return replace(report, undecided=Undecided(
+        unread=reads.unread, unjudged_projects=adjudicated.unjudged_projects,
+    ))
 
 
 def link_heal_agent_id(run_id: str) -> str:

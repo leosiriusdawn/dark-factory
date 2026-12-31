@@ -9494,13 +9494,22 @@ check.
 
 - **What one run examines.** `fused-memory/scripts/link_heal.py sweep` plans
   over every link in each project of `link_heal.projects` (else the home
-  project) whose child was created inside the run window. The window runs up
-  to now from the earliest start over the run's projects. A project's start is
-  the end of its unbroken run of complete sweeps, or
-  `link_heal.sweep_window_hours` back for a project no sweep has completed. A
-  run with a read or adjudication failure does not move the window, so the
-  next run examines those links again; when a project's first run was the
-  failed one, the next run starts from that run's start. A writing run's
+  project) whose child was created inside that project's window. Each project
+  has its own window, which runs up to now from the end of the project's own
+  unbroken run of complete sweeps, or from `link_heal.sweep_window_hours` back
+  for a project no sweep has covered. So a project that joins late, or is held
+  at an old start, does not move another project's window. A failed
+  adjudication does not move its own project's window, so the next run examines
+  that project's links again; when a project's first run was the failed one,
+  the next run starts from that run's start. A failed read holds no window.
+  The following sweeps re-read that link, whatever their windows admit, until a
+  complete sweep of its project without `--dry-run` has read it
+  (`fused-memory/src/fused_memory/maintenance/link_heal_ledger.py::LinkHealLedger.unread_links`).
+  A link that fails 7 sweeps running (`MAX_UNREAD_SWEEPS` in the same file) is
+  given up on: it is not carried again, and the report names it. A project
+  window still held over that link keeps reading it each night. Once the
+  window has completed, fix the read and run `sweep --since` from before the
+  link's creation to examine it. A writing run's
   report also counts the heals it wrote that earlier runs staged. A run over fewer projects leaves the
   other projects' windows for the next run. A run starting after a project's
   start (`--since`) leaves the gap before it, so the next run covers that gap.
@@ -9518,8 +9527,9 @@ check.
   (200) pairs it has no verdict for; verdicts it reuses do not count. The pairs
   are taken from each project in turn, so one project's backlog cannot starve
   the others. The rest are recorded `unexamined`, the run is partial
-  (`adjudication_capped`, exit 0) and does not move the window, so later runs
-  drain a backlog a batch at a time (task 6188).
+  (`adjudication_capped`, exit 0) and does not move the window of any project
+  with a link left waiting, so later runs drain a backlog a batch at a time
+  (task 6188).
   Each run also re-reads, whatever their creation time, the links of the sweep
   heals that ended `withheld_uncalibrated`, `skipped_stale` or `failed` since
   the project's last complete sweep without `--dry-run`
@@ -9527,10 +9537,10 @@ check.
   Such a link is examined again, asked about again where its texts or the
   adjudicator changed, and its heal staged afresh. A dry run or an incomplete
   run leaves it for the next run, and a link a landed heal already removed
-  simply reads as no link (task 9602). Two consequences follow. A revisited
-  link whose read fails makes the run incomplete like any failed read, so it
-  holds every covered project's window watermark, not only the revisit: later
-  runs re-read the whole window from there until that read succeeds. And a heal
+  simply reads as no link (task 9602). Two consequences follow. When a
+  revisited link's read fails and the project's window completes, the heal is
+  settled and its link is carried as unread instead, within the same bound of 7
+  sweeps; the sweep that reads it stages the heal afresh. And a heal
   whose write fails every time (a record the server always refuses) is
   revisited, staged and attempted again by every complete writing sweep, one
   new ledger row a night; several such links trip `write_failure_streak` and
@@ -9639,14 +9649,21 @@ check.
   - A JSON and a Markdown report,
     `<reconciliation.data_dir>/link-heal-reports/link-heal-sweep-<date>-<run8>.{json,md}`.
     They give counts by project × decision × verdict × action, the escapes
-    filed and would-escape, the window, the calibration status and the undo
-    run. Their "Actions this run took" section counts the apply run's own
-    ledger rows by project × action × state, and names the heals the run left
-    pending outside its projects or behind a dry run. Their `revisited` block
-    counts, by project × state, the earlier heals whose link the run set out to re-read
+    filed and would-escape, the calibration status and the undo run, and
+    `windows`: each project's window and whether this run completed it. Their
+    "Actions this run took" section counts the apply run's own ledger rows by
+    project × action × state, and names the heals the run left pending outside
+    its projects or behind a dry run. Their `revisited` block counts, by
+    project × state, the earlier heals whose link the run set out to re-read
     because they ended withheld, stale or failed; the Markdown gives it a
-    `- revisited:` line when there are any, and the run-report escalation's
-    detail carries the same block.
+    `- revisited:` line when there are any. Their `unread` block covers the
+    links this run could not read: `carried` counts those later sweeps re-read,
+    `not_carried` those only a `--dry-run` failed to read, which a later sweep
+    reads only if its window admits them, and `given_up` names each link given
+    up on, with its project and its count of failed sweeps. The Markdown gives
+    them an `- unread:` line, an `- unread, not carried:` line and one
+    `- given up:` line per link. The run-report escalation's detail carries
+    `windows` and both blocks.
   - One info escalation per run naming the report, or naming why the report
     could not be written (the run then exits 1): category
     `link_heal_run_report`, anchor `link-heal-run-report`, never folded.
@@ -9700,7 +9717,9 @@ check.
     name the failure as `stale_summary_unremoved`.
 - **Exit codes.** 0 when the run is complete, or partial only by the write or
   adjudication cap or stale skips. 1 on a read, adjudication or write failure,
-  a stopped run, or a report or metrics it could not write.
+  a stopped run, or a report or metrics it could not write. A night whose only
+  fault is a read it carried to the next sweep still exits 1, so the unit reads
+  failed; the report's `unread` block tells that night from a broken sweep.
   2 when the run was refused before it started, including when no pool
   account resolved.
 

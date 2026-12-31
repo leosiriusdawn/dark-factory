@@ -19,10 +19,16 @@ from typing import Any
 
 from fused_memory.maintenance.link_heal import RunCounts
 from fused_memory.maintenance.link_heal_executor import undo_command
-from fused_memory.maintenance.link_heal_ledger import ActionRow, ActionState, CandidateRecord
-from fused_memory.maintenance.link_heal_store import CreatedWindow, parse_record_time
+from fused_memory.maintenance.link_heal_ledger import (
+    ActionRow,
+    ActionState,
+    CandidateRecord,
+    SweptWindow,
+    UnreadLink,
+)
+from fused_memory.maintenance.link_heal_store import parse_record_time
 
-SWEEP_REPORT_FORMAT = 'link-heal-sweep-report/1'
+SWEEP_REPORT_FORMAT = 'link-heal-sweep-report/2'
 
 #: A cell of a record with no verdict, no applied action, or no staged heal.
 NONE_CELL = 'none'
@@ -84,37 +90,44 @@ class CalibrationStatus:
 @dataclass(frozen=True)
 class SweepRunView:
     """Everything one sweep run's report says: its plan run and records, its apply
-    run or why it made none, its window and calibration, and the ledger.
+    run or why it made none, its window in each project and its calibration, and the
+    ledger.
 
     *carried* are the records of the heals an earlier plan run staged that this
     run's plan or apply run acted on (applied, failed, skipped, withheld or
     superseded), so the counts cover every heal the run acted on, not only those
-    of the links its own window examined.
+    of the links its own windows examined.
 
     *apply_actions* are the heal rows the apply run itself executed, in any state.
 
     *revisited* are the earlier sweep heals that ended withheld, stale or failed
-    whose link this run set out to re-read whatever its window admitted (task
+    whose link this run set out to re-read whatever its windows admitted (task
     9602), taken before the run: they include links whose read then failed, that
     no longer read as a link, or that the adjudication cap left unexamined.
+
+    *unread* are the links this run could not read, each with how many sweeps
+    running have failed to read it, a dry run not counted.
     """
 
     plan: LedgerRun
     apply: LedgerRun | None
     records: tuple[CandidateRecord, ...]
-    window: CreatedWindow
+    windows: tuple[SweptWindow, ...]
     calibration: CalibrationStatus
     withheld: WritesWithheld | None
     ledger_path: Path
     carried: tuple[CandidateRecord, ...] = ()
     apply_actions: tuple[ActionRow, ...] = ()
     revisited: tuple[ActionRow, ...] = ()
+    unread: tuple[UnreadLink, ...] = ()
 
     def __post_init__(self) -> None:
         object.__setattr__(self, 'records', tuple(self.records))
+        object.__setattr__(self, 'windows', tuple(self.windows))
         object.__setattr__(self, 'carried', tuple(self.carried))
         object.__setattr__(self, 'apply_actions', tuple(self.apply_actions))
         object.__setattr__(self, 'revisited', tuple(self.revisited))
+        object.__setattr__(self, 'unread', tuple(self.unread))
         if (self.apply is None) == (self.withheld is None):
             raise ValueError('a sweep run has an apply run exactly when no write was withheld')
         if self.apply is None:
@@ -188,13 +201,18 @@ def _cells(record: CandidateRecord) -> tuple[str, str, str, str, str]:
 
 
 def run_headline(view: SweepRunView) -> dict[str, Any]:
-    """The facts a run's report leads with: its runs, its window and its writes."""
+    """The facts a run's report leads with: its runs, its windows and its writes."""
     return {
         'plan_run_id': view.plan.run_id,
         'apply_run_id': None if view.apply is None else view.apply.run_id,
         'undo_run_id': view.undo_run_id,
-        'window': {
-            'since': view.window.since.isoformat(), 'until': view.window.until.isoformat(),
+        'windows': {
+            swept.project_id: {
+                'since': swept.window.since.isoformat(),
+                'until': swept.window.until.isoformat(),
+                'complete': swept.complete,
+            }
+            for swept in view.windows
         },
         'writes': {
             'mode': _writes_mode(view),
@@ -202,6 +220,7 @@ def run_headline(view: SweepRunView) -> dict[str, Any]:
         },
         'withheld_heals': view.withheld_heals(),
         'revisited': _revisited(view),
+        'unread': _unread(view),
     }
 
 
@@ -251,6 +270,21 @@ def _revisited(view: SweepRunView) -> dict[str, Any]:
     return {
         'count': len(view.revisited),
         'rows': _count_rows(_REVISIT_KEYS, cells),
+    }
+
+
+def _unread(view: SweepRunView) -> dict[str, Any]:
+    """How many of the links the run could not read the next sweeps re-read, how many they
+    do not because only a dry run failed to read them, and which are given up on."""
+    carried = [link for link in view.unread if link.carried]
+    given_up = [link for link in view.unread if link.given_up]
+    return {
+        'carried': len(carried),
+        'not_carried': len(view.unread) - len(carried) - len(given_up),
+        'given_up': [
+            {'project': link.project_id, 'child_id': link.child_id, 'failures': link.failures}
+            for link in given_up
+        ],
     }
 
 
@@ -308,7 +342,7 @@ def _markdown(view: SweepRunView, document: Mapping[str, Any]) -> str:
     lines = [
         f'# Link-heal sweep {view.plan.run_id[:8]}',
         '',
-        f'- window: `{document["window"]["since"]}` to `{document["window"]["until"]}`',
+        *_window_lines(document['windows']),
         f'- plan run: `{view.plan.run_id}`: examined {plan_counts.examined}, '
         f'staged {plan_counts.planned}, not enabled {plan_counts.not_enabled}, '
         f'superseded {plan_counts.superseded}, '
@@ -323,6 +357,7 @@ def _markdown(view: SweepRunView, document: Mapping[str, Any]) -> str:
         f'- records: ledger `{view.ledger_path}`, plan run `{view.plan.run_id}`'
         + ('' if view.apply is None else f', apply run `{view.apply.run_id}`'),
         *_revisited_lines(document['revisited']),
+        *_unread_lines(document['unread']),
         *([] if not view.carried else [
             f'- carried: {len(view.carried)} heal(s) staged by earlier plan runs that this '
             'run applied, withheld or superseded; the tables count them too',
@@ -338,6 +373,14 @@ def _markdown(view: SweepRunView, document: Mapping[str, Any]) -> str:
     return '\n'.join(lines)
 
 
+def _window_lines(windows: Mapping[str, Mapping[str, Any]]) -> list[str]:
+    return [
+        f'- window: {project} `{window["since"]}` to `{window["until"]}`'
+        + ('' if window['complete'] else ', incomplete')
+        for project, window in windows.items()
+    ]
+
+
 def _revisited_lines(revisited: Mapping[str, Any]) -> list[str]:
     if not revisited['count']:
         return []
@@ -347,6 +390,25 @@ def _revisited_lines(revisited: Mapping[str, Any]) -> list[str]:
     return [
         f'- revisited: {revisited["count"]} earlier heal(s) whose link this run set out '
         f'to re-read: {named}',
+    ]
+
+
+def _unread_lines(unread: Mapping[str, Any]) -> list[str]:
+    return [
+        *([] if not unread['carried'] else [
+            f'- unread: {unread["carried"]} link(s) this run could not read; '
+            'the next sweeps re-read them',
+        ]),
+        *([] if not unread['not_carried'] else [
+            f'- unread, not carried: {unread["not_carried"]} link(s) this dry run could not '
+            'read; a later sweep reads one only if its window admits it',
+        ]),
+        *(
+            f'- given up: `{link["child_id"]}` in {link["project"]}, unread in '
+            f'{link["failures"]} sweeps running; no longer carried: once its project\'s '
+            'window completes, only a `sweep --since` from before its creation re-reads it'
+            for link in unread['given_up']
+        ),
     ]
 
 

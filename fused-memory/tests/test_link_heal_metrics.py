@@ -55,7 +55,7 @@ from fused_memory.maintenance.link_heal_executor import (
     RunLimits,
     run_adjudicator_plan,
 )
-from fused_memory.maintenance.link_heal_ledger import LinkHealLedger, RunSource
+from fused_memory.maintenance.link_heal_ledger import LinkHealLedger, RunSource, SweptWindow
 from fused_memory.maintenance.link_heal_metrics import (
     CONTRACT_METRICS,
     EVAL_ID,
@@ -98,7 +98,7 @@ def _view(plan: LedgerRun, apply: LedgerRun | None = None, records=()) -> SweepR
         plan=plan,
         apply=apply,
         records=records,
-        window=CreatedWindow(since=NOW - DAY, until=NOW),
+        windows=(SweptWindow(DF, CreatedWindow(since=NOW - DAY, until=NOW), complete=True),),
         calibration=CalibrationStatus(FAKE_ADJUDICATOR_MODEL, FAKE_PROMPT_SHA256, None, False),
         withheld=WritesWithheld.WRITES_OFF if apply is None else None,
         ledger_path=Path('link_heal.db'),

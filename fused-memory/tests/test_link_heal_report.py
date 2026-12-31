@@ -6,6 +6,7 @@ document and a Markdown page, and the same view always renders the same bytes.
 
 from __future__ import annotations
 
+import dataclasses
 import json
 from datetime import UTC, datetime
 from pathlib import Path
@@ -24,11 +25,14 @@ from fused_memory.maintenance.link_heal import (
 )
 from fused_memory.maintenance.link_heal_executor import undo_command
 from fused_memory.maintenance.link_heal_ledger import (
+    MAX_UNREAD_SWEEPS,
     ActionRow,
     ActionState,
     CandidateRecord,
     Disposition,
     RecordSnapshot,
+    SweptWindow,
+    UnreadLink,
 )
 from fused_memory.maintenance.link_heal_report import (
     NONE_CELL,
@@ -51,6 +55,24 @@ LEDGER = Path('/var/lib/fused-memory/link_heal.db')
 WINDOW = CreatedWindow(
     since=datetime(2026, 11, 1, 2, 15, tzinfo=UTC), until=datetime(2026, 11, 2, 2, 15, tzinfo=UTC),
 )
+WINDOWS = (
+    SweptWindow(DF, WINDOW, complete=True),
+    SweptWindow(
+        REIFY,
+        CreatedWindow(since=datetime(2026, 10, 11, 10, 52, tzinfo=UTC), until=WINDOW.until),
+        complete=False,
+    ),
+)
+WINDOWS_BLOCK = {
+    DF: {
+        'since': '2026-11-01T02:15:00+00:00', 'until': '2026-11-02T02:15:00+00:00',
+        'complete': True,
+    },
+    REIFY: {
+        'since': '2026-10-11T10:52:00+00:00', 'until': '2026-11-02T02:15:00+00:00',
+        'complete': False,
+    },
+}
 CALIBRATED = CalibrationStatus(
     model='opus', prompt_sha256='9' * 64, calibration_run_id=CALIBRATION_RUN, passed=True,
 )
@@ -138,7 +160,7 @@ def _view(
         plan=LedgerRun(run_id=PLAN_RUN, counts=PLAN_COUNTS),
         apply=apply,
         records=records,
-        window=WINDOW,
+        windows=WINDOWS,
         calibration=calibration,
         withheld=withheld,
         ledger_path=LEDGER,
@@ -217,7 +239,7 @@ class TestEscapes:
             plan=LedgerRun(run_id=PLAN_RUN, counts=RunCounts()),
             apply=None,
             records=(),
-            window=WINDOW,
+            windows=WINDOWS,
             calibration=UNCALIBRATED,
             withheld=WritesWithheld.DRY_RUN,
             ledger_path=LEDGER,
@@ -239,10 +261,11 @@ class TestUndo:
 
 
 class TestIdentity:
-    def test_the_window_is_iso_strings(self):
-        assert _document(_view())['window'] == {
-            'since': '2026-11-01T02:15:00+00:00', 'until': '2026-11-02T02:15:00+00:00',
-        }
+    def test_the_json_gives_each_projects_window_and_whether_it_completed(self):
+        assert _document(_view())['windows'] == WINDOWS_BLOCK
+
+    def test_the_headline_carries_the_windows_so_the_run_report_escalation_does(self):
+        assert run_headline(_view())['windows'] == WINDOWS_BLOCK
 
     def test_the_calibration_status_is_present(self):
         assert _document(_view())['calibration'] == {
@@ -273,6 +296,19 @@ class TestMarkdown:
         assert markdown.count('| decision | verdict | action | action state | count |') == 2
         assert '| detach | RELATED | detach | applied | 2 |' in markdown
         assert '| has_children | none | none | none | 1 |' in markdown
+
+    def test_one_window_line_per_project_with_only_the_incomplete_one_marked(self):
+        lines = [
+            line for line in _markdown(_view()).splitlines() if line.startswith('- window: ')
+        ]
+
+        df_line, reify_line = lines
+        assert df_line.startswith(f'- window: {DF} ')
+        assert '`2026-11-01T02:15:00+00:00` to `2026-11-02T02:15:00+00:00`' in df_line
+        assert 'incomplete' not in df_line
+        assert reify_line.startswith(f'- window: {REIFY} ')
+        assert '`2026-10-11T10:52:00+00:00` to `2026-11-02T02:15:00+00:00`' in reify_line
+        assert 'incomplete' in reify_line
 
     def test_the_writes_line_says_applied(self):
         assert '- Writes: applied' in _markdown(_view())
@@ -375,7 +411,7 @@ def _acting_view(
         plan=LedgerRun(run_id=PLAN_RUN, counts=PLAN_COUNTS),
         apply=LedgerRun(run_id=APPLY_RUN, counts=counts),
         records=RECORDS,
-        window=WINDOW,
+        windows=WINDOWS,
         calibration=CALIBRATED,
         withheld=None,
         ledger_path=LEDGER,
@@ -450,7 +486,7 @@ class TestActionsThisRunTook:
                 plan=LedgerRun(run_id=PLAN_RUN, counts=PLAN_COUNTS),
                 apply=None,
                 records=RECORDS,
-                window=WINDOW,
+                windows=WINDOWS,
                 calibration=UNCALIBRATED,
                 withheld=WritesWithheld.UNCALIBRATED,
                 ledger_path=LEDGER,
@@ -493,7 +529,7 @@ def _revisiting_view(revisited: tuple[ActionRow, ...] = REVISITED) -> SweepRunVi
         plan=LedgerRun(run_id=PLAN_RUN, counts=PLAN_COUNTS),
         apply=APPLIED,
         records=RECORDS,
-        window=WINDOW,
+        windows=WINDOWS,
         calibration=CALIBRATED,
         withheld=None,
         ledger_path=LEDGER,
@@ -527,3 +563,70 @@ class TestRevisited:
 
         assert _document(view)['revisited'] == {'count': 0, 'rows': []}
         assert '- revisited:' not in _markdown(view)
+
+
+UNREAD = (
+    UnreadLink(DF, 'child-21', failures=1),
+    UnreadLink(REIFY, 'child-22', failures=MAX_UNREAD_SWEEPS),
+    UnreadLink(REIFY, 'child-23', failures=MAX_UNREAD_SWEEPS - 1),
+)
+UNREAD_BLOCK = {
+    'carried': 2,
+    'not_carried': 0,
+    'given_up': [{'project': REIFY, 'child_id': 'child-22', 'failures': MAX_UNREAD_SWEEPS}],
+}
+
+
+def _unread_view(unread: tuple[UnreadLink, ...] = UNREAD) -> SweepRunView:
+    return dataclasses.replace(_view(), unread=unread)
+
+
+class TestUnread:
+    """The links the run could not read: how many later sweeps re-read, and which are
+    given up on."""
+
+    def test_the_json_counts_the_carried_links_and_names_the_given_up_one(self):
+        assert _document(_unread_view())['unread'] == UNREAD_BLOCK
+
+    def test_the_headline_carries_them_so_the_run_report_escalation_does(self):
+        assert run_headline(_unread_view())['unread'] == UNREAD_BLOCK
+
+    def test_the_markdown_counts_the_carried_and_names_the_given_up(self):
+        lines = _markdown(_unread_view()).splitlines()
+
+        (carried,) = [line for line in lines if line.startswith('- unread:')]
+        assert '2 link(s)' in carried
+        (given_up,) = [line for line in lines if line.startswith('- given up:')]
+        assert '`child-22`' in given_up
+        assert REIFY in given_up
+        assert f'{MAX_UNREAD_SWEEPS} sweeps' in given_up
+        assert "once its project's window completes, only a `sweep --since`" in given_up
+
+    def test_a_dry_run_promises_no_re_read_of_a_link_the_ledger_does_not_carry(self):
+        """The ledger still carries the link an earlier sweep failed to read, but records
+        nothing for one only this dry run failed to read."""
+        view = dataclasses.replace(
+            _view(apply=None, withheld=WritesWithheld.DRY_RUN),
+            unread=(
+                UnreadLink(DF, 'child-24', failures=0),
+                UnreadLink(DF, 'child-25', failures=0),
+                UnreadLink(REIFY, 'child-26', failures=1),
+            ),
+        )
+
+        assert _document(view)['unread'] == {'carried': 1, 'not_carried': 2, 'given_up': []}
+        lines = _markdown(view).splitlines()
+        (carried,) = [line for line in lines if line.startswith('- unread:')]
+        assert '1 link(s)' in carried
+        assert 'the next sweeps re-read them' in carried
+        (not_carried,) = [line for line in lines if line.startswith('- unread, not carried:')]
+        assert '2 link(s)' in not_carried
+        assert 'only if its window admits it' in not_carried
+
+    def test_a_run_that_read_every_link_says_so_in_the_json_only(self):
+        view = _unread_view(())
+
+        assert _document(view)['unread'] == {'carried': 0, 'not_carried': 0, 'given_up': []}
+        markdown = _markdown(view)
+        assert '- unread' not in markdown
+        assert '- given up:' not in markdown

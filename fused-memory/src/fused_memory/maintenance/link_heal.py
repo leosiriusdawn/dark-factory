@@ -660,8 +660,8 @@ class RunCounts:
     about and gave no verdict. ``adjudications_asked`` counts the pairs put to the
     adjudicator this run, failed ones included; ``adjudication_capped`` the
     candidates the run did not ask because it reached its adjudication cap.
-    Capped candidates are also counted in ``unexamined`` and leave the run partial,
-    so a sweep holds its window until they have been asked.
+    Capped candidates are also counted in ``unexamined`` and leave the run partial;
+    a sweep holds their project's window until they have been asked.
     ``withheld_uncalibrated`` counts the heals a writing sweep's plan run or an
     apply run withheld because the adjudicator behind their verdict has no passing
     calibration: a policy refusal, not a failure, so it leaves a run complete.
@@ -856,14 +856,15 @@ async def read_links(
     store: LinkHealStore,
     census: LinkCensus,
     projects: Sequence[str],
-    created_in: CreatedWindow | None = None,
+    created_in: Mapping[str, CreatedWindow] | None = None,
     *,
     presence_projects: Sequence[str] = (),
     revisit: Mapping[str, Collection[str]] = MappingProxyType({}),
 ) -> LinkReads:
-    """Every live link of *projects*, only those whose child *created_in* admits
-    when it is given, then the children *revisit* names for each project, whatever
-    *created_in* says. Each child is read once; one that is no longer a link reads
+    """Every live link of *projects*, then the children *revisit* names for each
+    project. *created_in*, when it is given, gives every one of *projects* its window:
+    only the links whose child it admits are read, and *revisit*'s children whatever
+    it says. Each child is read once; one that is no longer a link reads
     as nothing, as a census child does.
 
     A parent missing from its child's project is looked for in *projects* and in
@@ -874,7 +875,8 @@ async def read_links(
     states: list[LinkState] = []
     unread: list[tuple[str, str]] = []
     for project_id in projects:
-        census_ids = await census.linked_ids(project_id, created_in)
+        window = None if created_in is None else created_in[project_id]
+        census_ids = await census.linked_ids(project_id, window)
         for child_id in dict.fromkeys((*census_ids, *revisit.get(project_id, ()))):
             try:
                 state = await read_link_state(store, project_id, child_id, universe)
@@ -902,11 +904,9 @@ async def build_plan(
     store: LinkHealStore,
     census: LinkCensus,
     projects: Sequence[str],
-    created_in: CreatedWindow | None = None,
 ) -> Plan:
-    """Decide every live link of *projects* (narrowed by *created_in*, as in
-    :func:`read_links`) against *bases*. Writes nothing."""
-    return plan_links(await read_links(store, census, projects, created_in), bases)
+    """Decide every live link of *projects* against *bases*. Writes nothing."""
+    return plan_links(await read_links(store, census, projects), bases)
 
 
 def _link_key(project_id: str, child_id: str, parent_id: str | None) -> tuple[str, str, str | None]:

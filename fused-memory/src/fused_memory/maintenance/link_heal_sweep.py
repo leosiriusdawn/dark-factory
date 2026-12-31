@@ -1,28 +1,35 @@
 """One scheduled, windowed link-heal sweep run (task 7159).
 
 A sweep plans from the link adjudicator's verdicts on the links whose child was
-created since the last complete sweep, staging only the heals it is enabled for,
-then heals what it staged, but only if it may write. This module decides whether
-a sweep attempts writes: it does when ``link_heal.writes`` is on, the run is not
-a dry run, and the exact model and prompt version the adjudicator asks under has
-a passing calibration, and its own plan run finished. At write time,
-``link_heal_executor.py::run_apply`` re-checks that each sweep heal's verdict
-came from an adjudicator with a passing calibration, and withholds any other.
-A ``--dry-run`` sweep's heals wait for an attended apply or a later non-dry-run
-sweep that re-examines their link, while a writes-off sweep's heals wait for the
-first writing run (PRD H1). Each run also re-reads, whatever its window
-admits, the links of the sweep heals that ended withheld, stale or failed
-(``link_heal_ledger.py::LinkHealLedger.sweep_revisits``), so a heal the window
-has passed is examined and staged afresh (task 9602). Every run, writing or not, leaves its records in the
-ledger, one report on disk, its metric series and the rolling summary under the
-metrics root, and one info escalation naming the report and the summary, or
-naming why either could not be written.
+created since the last complete sweep of their project, so each project has its own
+window. It stages only the heals it is enabled for, then heals what it staged, but
+only if it may write. This module decides whether a sweep attempts writes: it does
+when ``link_heal.writes`` is on, the run is not a dry run, and the exact model and
+prompt version the adjudicator asks under has a passing calibration, and its own
+plan run finished. At write time, ``link_heal_executor.py::run_apply`` re-checks
+that each sweep heal's verdict came from an adjudicator with a passing calibration,
+and withholds any other. A ``--dry-run`` sweep's heals wait for an attended apply or
+a later non-dry-run sweep that re-examines their link, while a writes-off sweep's
+heals wait for the first writing run (PRD H1).
+
+A question that failed, or that the adjudication cap left unasked, holds its own
+project's window. A failed read holds none. Each run re-reads, whatever its windows
+admit, the links an earlier sweep could not read
+(``link_heal_ledger.py::LinkHealLedger.unread_links``) and the links of the sweep
+heals that ended withheld, stale or failed
+(``link_heal_ledger.py::LinkHealLedger.sweep_revisits``), so a heal its window has
+passed is examined and staged afresh (task 9602).
+
+Every run, writing or not, leaves its records in the ledger, one report on disk, its
+metric series and the rolling summary under the metrics root, and one info
+escalation naming the report and the summary, or naming why either could not be
+written.
 """
 
 from __future__ import annotations
 
 import logging
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -41,11 +48,12 @@ from fused_memory.maintenance.link_heal_executor import (
     run_report_escape,
 )
 from fused_memory.maintenance.link_heal_ledger import (
-    ActionRow,
     AdjudicatorCalibration,
     CandidateRecord,
     LinkHealLedger,
     RunSource,
+    SweptWindow,
+    UnreadLink,
     plan_document_path,
 )
 from fused_memory.maintenance.link_heal_metrics import SweepMetrics, SweepMetricsTarget
@@ -72,7 +80,8 @@ class SweepSettings:
     whether it asks to write.
 
     *max_adjudications* is the most pairs the run asks the adjudicator about; the
-    rest are recorded unexamined and leave the run partial, so its window holds.
+    rest are recorded unexamined and leave the run partial, and hold the window of
+    each project they are in.
     *presence_projects* always includes *projects*: they are where a parent missing
     from its child's project is looked for, so a sweep over a subset of the
     configured projects reports a parent hosted in another one instead of
@@ -149,24 +158,24 @@ def _heal_actions(values: Sequence[str]) -> frozenset[HealAction]:
     return frozenset(known[value] for value in values)
 
 
-def resolve_window(
+def resolve_windows(
     ledger: LinkHealLedger,
     *,
     now: datetime,
     since: datetime | None,
     window_hours: int,
     projects: Sequence[str],
-) -> CreatedWindow:
-    """``[since, now)``. With no *since*, the window starts at the earliest start over
-    *projects*: each project's sweep watermark, or *window_hours* before *now* for a
-    project no sweep has completed. Re-examining a project's links from an earlier
-    start is harmless: adjudications are reused, pending heals are deduped, and a
-    pending heal the newest ruling no longer plans is superseded."""
-    if since is not None:
-        return CreatedWindow(since=since, until=now)
+) -> dict[str, CreatedWindow]:
+    """Each project's window. It ends at *now* and starts at *since* or, with no
+    *since*, at the project's own sweep watermark, or *window_hours* before *now* for a
+    project with none yet."""
     fallback = now - timedelta(hours=window_hours)
-    start = min(ledger.sweep_watermark(project) or fallback for project in projects)
-    return CreatedWindow(since=start, until=now)
+    return {
+        project: CreatedWindow(
+            since=since or ledger.sweep_watermark(project) or fallback, until=now,
+        )
+        for project in projects
+    }
 
 
 @dataclass(frozen=True)
@@ -215,8 +224,8 @@ async def run_sweep(
     since: datetime | None = None,
     plan_path_for: Callable[[str], Path] | None = None,
 ) -> SweepReport:
-    """Plan a sweep over the links created in its window, heal what it staged when it
-    may write, and report the run.
+    """Plan a sweep over the links created in each project's window, heal what it
+    staged when it may write, and report the run.
 
     The plan document goes to ``plan_path_for(run_id)``, beside the ledger by
     default. A plan run that stopped recorded no examinations, so no heal is
@@ -225,22 +234,30 @@ async def run_sweep(
     summary are written under *metrics* after the report. A report or metrics that
     cannot be written are still escalated, naming why.
 
-    The window is recorded for each project the sweep covers, and only a complete
-    plan run moves a project's watermark, so links a failed read or adjudication
-    left undecided, a project the sweep did not cover, and a gap before an explicit
-    *since* are all examined by a later sweep. Examining a link again is harmless:
-    adjudications are reused, pending heals are deduped, and a pending heal the
-    newest ruling no longer plans is superseded. A sweep that may write
-    files its adjudicator storm. One that may not only forecasts it.
+    Each project's window is recorded, and only a completed one moves the project's
+    watermark. A window completes unless the plan run stopped or left one of the
+    project's links unjudged, by a failed question or by the cap. So such a link, a
+    project the sweep did not cover, and a gap before an explicit *since* are all
+    examined by a later sweep. Examining a link again is harmless: adjudications are
+    reused, pending heals are deduped, and a pending heal the newest ruling no longer
+    plans is superseded. A sweep that may write files its adjudicator storm. One that
+    may not only forecasts it.
 
     Before planning, the run also takes the heals of earlier sweeps that ended
     withheld, stale or failed (``LinkHealLedger.sweep_revisits``) and re-reads their
-    links whatever the window admits, so each is examined, asked about (within
+    links whatever their window admits, so each is examined, asked about (within
     *max_adjudications*) and staged afresh like a window link. A link a landed heal
     already removed reads as no link.
+
+    It re-reads in the same way the links earlier sweeps could not read
+    (``LinkHealLedger.unread_links``). A link this run cannot read is recorded with its
+    project's window, which completes all the same: later sweeps re-read the link until
+    a complete one has read it, or until it has failed ``MAX_UNREAD_SWEEPS`` sweeps
+    running. It is then given up on, and the report names it.
     """
     revisits = tuple(ledger.sweep_revisits(settings.projects))
-    window = resolve_window(
+    unread_before = [link for link in ledger.unread_links(settings.projects) if link.carried]
+    windows = resolve_windows(
         ledger, now=now, since=since, window_hours=settings.window_hours,
         projects=settings.projects,
     )
@@ -258,16 +275,17 @@ async def run_sweep(
         ),
         source=RunSource.SWEEP,
         enabled_actions=settings.actions,
-        created_in=window,
+        created_in=windows,
         filer=filer if withheld is None else None,
         presence_projects=settings.presence_projects,
         max_adjudications=settings.max_adjudications,
         dry_run=settings.dry_run,
-        revisit=_revisit_children(revisits),
+        revisit=_children_by_project((
+            *((row.planned.project_id, row.planned.child_id) for row in revisits),
+            *((link.project_id, link.child_id) for link in unread_before),
+        )),
     )
-    ledger.record_sweep_window(
-        plan.run_id, window, projects=settings.projects, complete=plan.counts.complete,
-    )
+    swept, unread = _record_windows(ledger, plan, windows)
     if withheld is None and plan.counts.stopped_by is not None:
         withheld = WritesWithheld.PLAN_STOPPED
     applied = None if withheld is not None else await run_apply(
@@ -280,13 +298,14 @@ async def run_sweep(
         plan=_ledger_run(plan),
         apply=None if applied is None else _ledger_run(applied),
         records=records,
-        window=window,
+        windows=swept,
         calibration=_calibration_status(adjudicate, calibration),
         withheld=withheld,
         ledger_path=ledger.db_path,
         carried=_carried(ledger, acted, records),
         apply_actions=() if applied is None else tuple(ledger.executed_actions(applied.run_id)),
         revisited=revisits,
+        unread=unread,
     )
     json_path, report_path = report_paths(reports_dir, now, plan.run_id)
     unwritten = _write_report(view, json_path, report_path)
@@ -303,12 +322,36 @@ async def run_sweep(
     )
 
 
-def _revisit_children(revisits: Sequence[ActionRow]) -> dict[str, list[str]]:
-    """Project -> the children of *revisits*, oldest heal first (``read_links``
-    reads each child once)."""
+def _record_windows(
+    ledger: LinkHealLedger, plan: RunReport, windows: Mapping[str, CreatedWindow],
+) -> tuple[tuple[SweptWindow, ...], tuple[UnreadLink, ...]]:
+    """Record each project's window of plan run *plan* with the links it could not read
+    there; the windows as recorded, and those links."""
+    unread = _children_by_project(plan.undecided.unread)
+    swept = tuple(
+        SweptWindow(project, window, complete=_completed(project, plan))
+        for project, window in windows.items()
+    )
+    links = tuple(
+        link
+        for project_window in swept
+        for link in ledger.record_sweep_window(
+            plan.run_id, project_window, unread.get(project_window.project_id, ()),
+        )
+    )
+    return swept, links
+
+
+def _completed(project: str, plan: RunReport) -> bool:
+    """Whether plan run *plan* judged every link of *project* it read."""
+    return plan.counts.stopped_by is None and project not in plan.undecided.unjudged_projects
+
+
+def _children_by_project(links: Iterable[tuple[str, str]]) -> dict[str, list[str]]:
+    """The children of the ``(project, child)`` *links*, by project, in order."""
     children: dict[str, list[str]] = {}
-    for row in revisits:
-        children.setdefault(row.planned.project_id, []).append(row.planned.child_id)
+    for project_id, child_id in links:
+        children.setdefault(project_id, []).append(child_id)
     return children
 
 

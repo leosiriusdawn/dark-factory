@@ -9,7 +9,8 @@ the adjudicator storm escape rather than only forecasting it.
 
 End to end, :func:`run_sweep` resolves its window from the ledger, gates its
 writes on the adjudicator's calibration, and leaves one report on disk and one
-info escalation naming it, whether or not it wrote.
+info escalation naming it, whether or not it wrote. Which links it reads is
+``test_link_heal_sweep_coverage.py``'s subject.
 """
 
 from __future__ import annotations
@@ -17,8 +18,6 @@ from __future__ import annotations
 import dataclasses
 import json
 from collections import Counter
-from collections.abc import Callable
-from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
@@ -37,6 +36,30 @@ from _link_heal_harness import (
     RecordingFiler,
     build_harness,
 )
+from _link_heal_sweeps import (
+    AMENDMENT_CORRECTS,
+    ANSWERS,
+    DAY,
+    EXTENDS,
+    HAND_CONTESTED,
+    INSIDE,
+    LIMITS,
+    MISFILED,
+    NOW,
+    OLD,
+    SECOND_PROMPT_SHA256,
+    SIGHTING_CORRECTS,
+    STAGED_HEALS,
+    SWEEP_ACTIONS,
+    TRIAGE_CONTESTED,
+    WINDOW,
+    answering,
+    link_id,
+    report_json,
+    run_one_sweep,
+    seed_corpus,
+    sweep_settings,
+)
 
 from fused_memory.config.schema import LinkHealConfig
 from fused_memory.maintenance.link_adjudicator import AdjudicationFailure
@@ -46,7 +69,6 @@ from fused_memory.maintenance.link_heal_executor import (
     MISFILE_SHARE_ANCHOR,
     RUN_REPORT_ANCHOR,
     EscapeFiler,
-    RunLimits,
     RunReport,
     pending_plan_sha256,
     run_adjudicator_plan,
@@ -59,48 +81,13 @@ from fused_memory.maintenance.link_heal_ledger import (
     LinkHealLedger,
     RunSource,
 )
-from fused_memory.maintenance.link_heal_metrics import SweepMetricsTarget
 from fused_memory.maintenance.link_heal_report import WritesWithheld
-from fused_memory.maintenance.link_heal_store import CreatedWindow
-from fused_memory.maintenance.link_heal_sweep import SweepReport, SweepSettings, run_sweep
-from fused_memory.memory_metadata import AMENDMENT_KIND, PARENT_ID_KEY, SIGHTING_KIND
+from fused_memory.maintenance.link_heal_sweep import SweepReport, SweepSettings
+from fused_memory.memory_metadata import PARENT_ID_KEY, SIGHTING_KIND
 from fused_memory.models.scope import Scope
 from fused_memory.server.grouped_read import CONTESTED_METADATA_KEY
 
-LIMITS = RunLimits(
-    max_actions_per_run=25, backlog_multiplier=5, write_failure_streak=3,
-    misfile_share_ceiling=0.25, corrects_share_ceiling=0.60,
-)
-SWEEP_ACTIONS = frozenset({HealAction.DETACH, HealAction.RELABEL})
-WINDOW = CreatedWindow(
-    since=datetime(2026, 11, 1, tzinfo=UTC), until=datetime(2026, 11, 2, tzinfo=UTC),
-)
-INSIDE = '2026-11-01T12:00:00+00:00'
-BEFORE = '2026-10-01T12:00:00+00:00'
 STORM = {'count': 3, 'threshold': 3, 'labels': ['cli_failed'], 'model': 'opus'}
-
-
-def _id(prefix: str, n: int) -> str:
-    return f'{prefix}-0000-4000-8000-{n:012d}'
-
-
-MISFILED = _id('aaaaaaaa', 1)
-EXTENDS = _id('aaaaaaaa', 2)
-AMENDMENT_CORRECTS = _id('aaaaaaaa', 3)
-SIGHTING_CORRECTS = _id('aaaaaaaa', 4)
-OLD = _id('aaaaaaaa', 5)
-TRIAGE_CONTESTED = _id('aaaaaaaa', 6)
-HAND_CONTESTED = _id('aaaaaaaa', 7)
-
-ANSWERS: dict[str, Answer] = {
-    'misfiled sighting': Verdict.RELATED,
-    'extending sighting': Verdict.EXTENDS,
-    'correcting amendment': Verdict.CORRECTS,
-    'correcting sighting': Verdict.CORRECTS,
-    'an old misfiled sighting': Verdict.RELATED,
-    'a triage-contested sighting': Verdict.RELATED,
-    'a hand-contested sighting': Verdict.RELATED,
-}
 
 
 @pytest_asyncio.fixture
@@ -117,24 +104,6 @@ def ledger(tmp_path: Path):
     opened = LinkHealLedger(tmp_path / 'link_heal.db')
     yield opened
     opened.close()
-
-
-def _seed(harness: LinkHealHarness) -> None:
-    links = (
-        (MISFILED, 'misfiled sighting', SIGHTING_KIND, INSIDE, False, False),
-        (EXTENDS, 'extending sighting', SIGHTING_KIND, INSIDE, False, False),
-        (AMENDMENT_CORRECTS, 'correcting amendment', AMENDMENT_KIND, INSIDE, False, False),
-        (SIGHTING_CORRECTS, 'correcting sighting', SIGHTING_KIND, INSIDE, False, False),
-        (OLD, 'an old misfiled sighting', SIGHTING_KIND, BEFORE, False, False),
-        (TRIAGE_CONTESTED, 'a triage-contested sighting', SIGHTING_KIND, INSIDE, False, True),
-        (HAND_CONTESTED, 'a hand-contested sighting', SIGHTING_KIND, INSIDE, True, False),
-    )
-    for n, (child, text, kind, created_at, by_hand, by_triage) in enumerate(links):
-        harness.seed_link(
-            kind=kind, child=child, parent=_id('bbbbbbbb', n), child_text=text,
-            parent_text=f'the parent of {text}', meta={'created_at': created_at},
-            contested=by_hand, contested_by_triage=by_triage,
-        )
 
 
 async def _sweep_plan(
@@ -155,21 +124,17 @@ async def _sweep_plan(
         plan_path_for=lambda _run_id: tmp_path / 'sweep-plan.json',
         source=RunSource.SWEEP,
         enabled_actions=SWEEP_ACTIONS,
-        created_in=WINDOW,
+        created_in=dict.fromkeys(PROJECTS, WINDOW),
         filer=filer,
     )
-
-
-def _answering() -> FakeAdjudicator:
-    return FakeAdjudicator(ANSWERS.__getitem__)
 
 
 class TestTheSweepPlan:
     @pytest.mark.asyncio
     async def test_the_run_is_a_sweep_run(self, harness, ledger, tmp_path):
-        _seed(harness)
+        seed_corpus(harness)
 
-        report = await _sweep_plan(harness, ledger, _answering(), tmp_path)
+        report = await _sweep_plan(harness, ledger, answering(), tmp_path)
 
         run = ledger.resolve_run(report.run_id)
         assert run.source is RunSource.SWEEP
@@ -179,8 +144,8 @@ class TestTheSweepPlan:
     async def test_only_children_created_in_the_window_are_examined_or_asked(
         self, harness, ledger, tmp_path,
     ):
-        _seed(harness)
-        adjudicate = _answering()
+        seed_corpus(harness)
+        adjudicate = answering()
 
         report = await _sweep_plan(harness, ledger, adjudicate, tmp_path)
 
@@ -198,9 +163,9 @@ class TestTheSweepPlan:
     async def test_a_heal_the_sweep_is_not_enabled_for_is_recorded_never_pending(
         self, harness, ledger, tmp_path,
     ):
-        _seed(harness)
+        seed_corpus(harness)
 
-        report = await _sweep_plan(harness, ledger, _answering(), tmp_path)
+        report = await _sweep_plan(harness, ledger, answering(), tmp_path)
 
         records = {record.child_id: record for record in ledger.run_records(report.run_id)}
         for child, decision in (
@@ -218,9 +183,9 @@ class TestTheSweepPlan:
     async def test_only_detach_and_relabel_heals_are_pending_and_only_under_the_sweep(
         self, harness, ledger, tmp_path,
     ):
-        _seed(harness)
+        seed_corpus(harness)
 
-        await _sweep_plan(harness, ledger, _answering(), tmp_path)
+        await _sweep_plan(harness, ledger, answering(), tmp_path)
 
         pending = {
             (row.planned.child_id, row.planned.action) for row in ledger.pending_actions(RunSource.SWEEP)
@@ -236,9 +201,9 @@ class TestTheSweepPlan:
     async def test_contests_carry_their_6533_outcomes_through_the_sweep(
         self, harness, ledger, tmp_path,
     ):
-        _seed(harness)
+        seed_corpus(harness)
 
-        report = await _sweep_plan(harness, ledger, _answering(), tmp_path)
+        report = await _sweep_plan(harness, ledger, answering(), tmp_path)
 
         records = {record.child_id: record for record in ledger.run_records(report.run_id)}
         triage = records[TRIAGE_CONTESTED]
@@ -255,7 +220,7 @@ class TestTheSweepFilesItsStorm:
     async def test_a_writing_sweep_files_the_storm_once_and_discloses_it(
         self, harness, ledger, tmp_path,
     ):
-        _seed(harness)
+        seed_corpus(harness)
         filer = RecordingFiler()
 
         report = await _sweep_plan(
@@ -271,7 +236,7 @@ class TestTheSweepFilesItsStorm:
 
     @pytest.mark.asyncio
     async def test_without_a_filer_the_storm_is_only_forecast(self, harness, ledger, tmp_path):
-        _seed(harness)
+        seed_corpus(harness)
 
         report = await _sweep_plan(
             harness, ledger, FakeAdjudicator(ANSWERS.__getitem__, storm=STORM), tmp_path,
@@ -281,53 +246,6 @@ class TestTheSweepFilesItsStorm:
         assert report.counts.escaped == ()
 
 
-NOW = datetime(2026, 11, 2, tzinfo=UTC)
-DAY = timedelta(hours=24)
-
-
-def _settings(
-    *,
-    writes: bool = False,
-    dry_run: bool = False,
-    projects: tuple[str, ...] = PROJECTS,
-    max_adjudications: int = 200,
-) -> SweepSettings:
-    return SweepSettings(
-        projects=projects, writes=writes, dry_run=dry_run, actions=SWEEP_ACTIONS, window_hours=24,
-        max_adjudications=max_adjudications,
-    )
-
-
-async def _sweep(
-    harness: LinkHealHarness,
-    ledger: LinkHealLedger,
-    tmp_path: Path,
-    *,
-    settings: SweepSettings,
-    filer: RecordingFiler,
-    adjudicate: FakeAdjudicator | None = None,
-    now: datetime = NOW,
-    since: datetime | None = None,
-    limits: RunLimits = LIMITS,
-    reports_dir: Path | None = None,
-    plan_path_for: Callable[[str], Path] | None = None,
-) -> SweepReport:
-    return await run_sweep(
-        adjudicate=adjudicate or _answering(),
-        store=harness.store(),
-        census=harness.mem0,
-        ledger=ledger,
-        limits=limits,
-        settings=settings,
-        filer=filer,
-        reports_dir=tmp_path / 'reports' if reports_dir is None else reports_dir,
-        now=now,
-        since=since,
-        plan_path_for=plan_path_for,
-        metrics=SweepMetricsTarget(tmp_path / 'memory-evals', DF),
-    )
-
-
 def _sweep_runs(ledger: LinkHealLedger, *, writes: bool) -> list[str]:
     return [
         run.run_id for run in ledger.recent_runs(50)
@@ -335,16 +253,12 @@ def _sweep_runs(ledger: LinkHealLedger, *, writes: bool) -> list[str]:
     ]
 
 
-def _report_json(report: SweepReport) -> dict:
-    return json.loads(report.json_path.read_text())
-
-
 class TestADryRunSweep:
     @pytest.mark.asyncio
     async def test_it_plans_once_and_never_applies(self, harness, ledger, tmp_path):
-        _seed(harness)
+        seed_corpus(harness)
 
-        report = await _sweep(harness, ledger, tmp_path, settings=_settings(), filer=RecordingFiler())
+        report = await run_one_sweep(harness, ledger, tmp_path, settings=sweep_settings(), filer=RecordingFiler())
 
         assert _sweep_runs(ledger, writes=False) == [report.plan_run_id]
         assert _sweep_runs(ledger, writes=True) == []
@@ -355,9 +269,9 @@ class TestADryRunSweep:
     async def test_every_record_took_no_action_and_kept_its_before_state(
         self, harness, ledger, tmp_path,
     ):
-        _seed(harness)
+        seed_corpus(harness)
 
-        report = await _sweep(harness, ledger, tmp_path, settings=_settings(), filer=RecordingFiler())
+        report = await run_one_sweep(harness, ledger, tmp_path, settings=sweep_settings(), filer=RecordingFiler())
 
         records = ledger.run_records(report.plan_run_id)
         assert len(records) == 6
@@ -369,10 +283,10 @@ class TestADryRunSweep:
     async def test_it_leaves_a_report_and_one_info_escalation_naming_it(
         self, harness, ledger, tmp_path,
     ):
-        _seed(harness)
+        seed_corpus(harness)
         filer = RecordingFiler()
 
-        report = await _sweep(harness, ledger, tmp_path, settings=_settings(), filer=filer)
+        report = await run_one_sweep(harness, ledger, tmp_path, settings=sweep_settings(), filer=filer)
 
         assert report.json_path.parent == tmp_path / 'reports'
         assert report.json_path.is_file()
@@ -385,11 +299,11 @@ class TestADryRunSweep:
 
     @pytest.mark.asyncio
     async def test_the_report_says_dry_run_and_names_no_undo(self, harness, ledger, tmp_path):
-        _seed(harness)
+        seed_corpus(harness)
 
-        report = await _sweep(harness, ledger, tmp_path, settings=_settings(), filer=RecordingFiler())
+        report = await run_one_sweep(harness, ledger, tmp_path, settings=sweep_settings(), filer=RecordingFiler())
 
-        document = _report_json(report)
+        document = report_json(report)
         assert document['writes'] == {'mode': 'dry_run', 'withheld': WritesWithheld.WRITES_OFF.value}
         assert document['undo_run_id'] is None
         assert document['plan_run_id'] == report.plan_run_id
@@ -399,11 +313,11 @@ class TestADryRunSweep:
     async def test_a_dry_run_forecasts_the_storm_rather_than_filing_it(
         self, harness, ledger, tmp_path,
     ):
-        _seed(harness)
+        seed_corpus(harness)
         filer = RecordingFiler()
 
-        await _sweep(
-            harness, ledger, tmp_path, settings=_settings(), filer=filer,
+        await run_one_sweep(
+            harness, ledger, tmp_path, settings=sweep_settings(), filer=filer,
             adjudicate=FakeAdjudicator(ANSWERS.__getitem__, storm=STORM),
         )
 
@@ -423,20 +337,20 @@ class TestWithheldWrites:
     async def test_writes_wait_for_a_passing_calibration_of_this_adjudicator(
         self, harness, ledger, tmp_path, calibration, reason,
     ):
-        _seed(harness)
+        seed_corpus(harness)
         if calibration == 'failed':
             record_calibration(ledger, passed=False)
         elif calibration == 'another prompt':
             record_calibration(ledger, passed=True, prompt_sha256='f' * 64)
 
-        report = await _sweep(
-            harness, ledger, tmp_path, settings=_settings(writes=True), filer=RecordingFiler(),
+        report = await run_one_sweep(
+            harness, ledger, tmp_path, settings=sweep_settings(writes=True), filer=RecordingFiler(),
         )
 
         assert report.apply_run_id is None
         assert _sweep_runs(ledger, writes=True) == []
         assert harness.mem0.write_count == 0
-        document = _report_json(report)
+        document = report_json(report)
         assert document['writes'] == {'mode': 'withheld', 'withheld': reason.value}
         assert f'- Writes: withheld ({reason.value})' in report.report_path.read_text()
 
@@ -444,18 +358,18 @@ class TestWithheldWrites:
     async def test_the_dry_run_override_withholds_a_calibrated_writing_sweep(
         self, harness, ledger, tmp_path,
     ):
-        _seed(harness)
+        seed_corpus(harness)
         record_calibration(ledger, passed=True)
 
-        report = await _sweep(
-            harness, ledger, tmp_path, settings=_settings(writes=True, dry_run=True),
+        report = await run_one_sweep(
+            harness, ledger, tmp_path, settings=sweep_settings(writes=True, dry_run=True),
             filer=RecordingFiler(),
         )
 
         assert report.apply_run_id is None
         assert _sweep_runs(ledger, writes=True) == []
         assert harness.mem0.write_count == 0
-        assert _report_json(report)['writes'] == {
+        assert report_json(report)['writes'] == {
             'mode': 'dry_run', 'withheld': WritesWithheld.DRY_RUN.value,
         }
 
@@ -463,11 +377,11 @@ class TestWithheldWrites:
 class TestAllowedWrites:
     @pytest.mark.asyncio
     async def test_one_apply_run_applies_the_staged_heals(self, harness, ledger, tmp_path):
-        _seed(harness)
+        seed_corpus(harness)
         calibration_run = record_calibration(ledger, passed=True)
 
-        report = await _sweep(
-            harness, ledger, tmp_path, settings=_settings(writes=True), filer=RecordingFiler(),
+        report = await run_one_sweep(
+            harness, ledger, tmp_path, settings=sweep_settings(writes=True), filer=RecordingFiler(),
         )
 
         assert _sweep_runs(ledger, writes=True) == [report.apply_run_id]
@@ -480,7 +394,7 @@ class TestAllowedWrites:
             (EXTENDS, HealAction.RELABEL),
             (TRIAGE_CONTESTED, HealAction.DETACH),
         }
-        document = _report_json(report)
+        document = report_json(report)
         assert document['undo_run_id'] == report.apply_run_id
         assert document['calibration']['calibration_run_id'] == calibration_run
         assert f'link_heal.py undo --run {report.apply_run_id}' in report.report_path.read_text()
@@ -489,11 +403,11 @@ class TestAllowedWrites:
     async def test_only_the_plan_run_names_the_invocations_run_its_adjudicator_wrote_under(
         self, harness, ledger, tmp_path,
     ):
-        _seed(harness)
+        seed_corpus(harness)
         record_calibration(ledger, passed=True)
 
-        report = await _sweep(
-            harness, ledger, tmp_path, settings=_settings(writes=True), filer=RecordingFiler(),
+        report = await run_one_sweep(
+            harness, ledger, tmp_path, settings=sweep_settings(writes=True), filer=RecordingFiler(),
             adjudicate=FakeAdjudicator(ANSWERS.__getitem__, invocation_run_id='inv-sweep'),
         )
 
@@ -503,11 +417,11 @@ class TestAllowedWrites:
 
     @pytest.mark.asyncio
     async def test_the_records_show_each_heal_and_its_after_state(self, harness, ledger, tmp_path):
-        _seed(harness)
+        seed_corpus(harness)
         record_calibration(ledger, passed=True)
 
-        report = await _sweep(
-            harness, ledger, tmp_path, settings=_settings(writes=True), filer=RecordingFiler(),
+        report = await run_one_sweep(
+            harness, ledger, tmp_path, settings=sweep_settings(writes=True), filer=RecordingFiler(),
         )
 
         post_images = {
@@ -529,10 +443,10 @@ class TestAllowedWrites:
     async def test_undoing_the_apply_run_restores_every_before_state(
         self, harness, ledger, tmp_path,
     ):
-        _seed(harness)
+        seed_corpus(harness)
         record_calibration(ledger, passed=True)
-        report = await _sweep(
-            harness, ledger, tmp_path, settings=_settings(writes=True), filer=RecordingFiler(),
+        report = await run_one_sweep(
+            harness, ledger, tmp_path, settings=sweep_settings(writes=True), filer=RecordingFiler(),
         )
         assert report.apply_run_id is not None
 
@@ -549,10 +463,10 @@ class TestAllowedWrites:
     async def test_an_undone_heal_keeps_its_action_and_after_state_and_names_its_undo(
         self, harness, ledger, tmp_path,
     ):
-        _seed(harness)
+        seed_corpus(harness)
         record_calibration(ledger, passed=True)
-        report = await _sweep(
-            harness, ledger, tmp_path, settings=_settings(writes=True), filer=RecordingFiler(),
+        report = await run_one_sweep(
+            harness, ledger, tmp_path, settings=sweep_settings(writes=True), filer=RecordingFiler(),
         )
         assert report.apply_run_id is not None
 
@@ -582,12 +496,12 @@ class TestAllowedWrites:
 
     @pytest.mark.asyncio
     async def test_a_writing_sweep_files_its_storm(self, harness, ledger, tmp_path):
-        _seed(harness)
+        seed_corpus(harness)
         record_calibration(ledger, passed=True)
         filer = RecordingFiler()
 
-        await _sweep(
-            harness, ledger, tmp_path, settings=_settings(writes=True), filer=filer,
+        await run_one_sweep(
+            harness, ledger, tmp_path, settings=sweep_settings(writes=True), filer=filer,
             adjudicate=FakeAdjudicator(ANSWERS.__getitem__, storm=STORM),
         )
 
@@ -595,14 +509,7 @@ class TestAllowedWrites:
             ADJUDICATOR_ANCHOR, RUN_REPORT_ANCHOR,
         ]
 
-
-SECOND_PROMPT_SHA256 = 'e' * 64
-DANGLING = _id('aaaaaaaa', 8)
-STAGED_HEALS = {
-    (MISFILED, HealAction.DETACH),
-    (EXTENDS, HealAction.RELABEL),
-    (TRIAGE_CONTESTED, HealAction.DETACH),
-}
+DANGLING = link_id('aaaaaaaa', 8)
 
 
 class TestAWritingSweepAfterReportOnlyNights:
@@ -610,23 +517,23 @@ class TestAWritingSweepAfterReportOnlyNights:
     async def test_its_report_counts_the_heals_earlier_plans_staged(
         self, harness, ledger, tmp_path,
     ):
-        _seed(harness)
-        await _sweep(harness, ledger, tmp_path, settings=_settings(), filer=RecordingFiler())
+        seed_corpus(harness)
+        await run_one_sweep(harness, ledger, tmp_path, settings=sweep_settings(), filer=RecordingFiler())
         record_calibration(ledger, passed=True)
 
-        report = await _sweep(
-            harness, ledger, tmp_path, settings=_settings(writes=True), filer=RecordingFiler(),
+        report = await run_one_sweep(
+            harness, ledger, tmp_path, settings=sweep_settings(writes=True), filer=RecordingFiler(),
             now=NOW + DAY,
         )
 
         assert ledger.run_records(report.plan_run_id) == []
-        counts = _report_json(report)['counts']
+        counts = report_json(report)['counts']
         assert counts['examined'] == 0
         assert counts['carried_from_earlier_plans'] == 3
         assert counts['by_action'] == {'detach': 2, 'relabel': 1}
         assert counts['by_verdict'] == {'RELATED': 2, 'EXTENDS': 1}
         assert counts['by_project'] == {DF: {'detach': 2, 'relabel': 1}}
-        assert _report_json(report)['records_ref']['apply_run_id'] == report.apply_run_id
+        assert report_json(report)['records_ref']['apply_run_id'] == report.apply_run_id
         assert 'No links were examined.' not in report.report_path.read_text()
 
 
@@ -635,12 +542,12 @@ class TestAWriteThatLandedButFailedVerification:
     async def test_its_record_shows_the_verification_read_and_the_failed_state(
         self, harness, ledger, tmp_path,
     ):
-        _seed(harness)
+        seed_corpus(harness)
         record_calibration(ledger, passed=True)
         _tamper_every_write(harness)
 
-        report = await _sweep(
-            harness, ledger, tmp_path, settings=_settings(writes=True), filer=RecordingFiler(),
+        report = await run_one_sweep(
+            harness, ledger, tmp_path, settings=sweep_settings(writes=True), filer=RecordingFiler(),
         )
 
         record = {r.child_id: r for r in ledger.run_records(report.plan_run_id)}[MISFILED]
@@ -649,7 +556,7 @@ class TestAWriteThatLandedButFailedVerification:
         assert record.after_child is not None
         assert record.after_child.metadata.get(TAMPER_KEY) is True
         assert TAMPER_KEY not in record.before_child.metadata
-        assert _report_json(report)['counts']['by_action_state'][ActionState.FAILED.value] == 3
+        assert report_json(report)['counts']['by_action_state'][ActionState.FAILED.value] == 3
 
 
 TAMPER_KEY = 'x_tampered_after_write'
@@ -677,7 +584,7 @@ def _tamper_every_write(harness: LinkHealHarness) -> None:
 class TestAParentHostedInAProjectTheSweepDoesNotExamine:
     @pytest.mark.asyncio
     async def test_is_reported_cross_project_and_never_detached(self, harness, ledger, tmp_path):
-        child, parent = _id('cccccccc', 1), _id('dddddddd', 1)
+        child, parent = link_id('cccccccc', 1), link_id('dddddddd', 1)
         harness.seed(REIFY, parent, 'a parent hosted in reify')
         harness.seed_link(
             kind=SIGHTING_KIND, child=child, parent=parent, project=DF, parent_text=None,
@@ -689,7 +596,7 @@ class TestAParentHostedInAProjectTheSweepDoesNotExamine:
             actions=SWEEP_ACTIONS, window_hours=24, max_adjudications=200,
         )
 
-        report = await _sweep(
+        report = await run_one_sweep(
             harness, ledger, tmp_path, settings=settings, filer=RecordingFiler(),
             adjudicate=FakeAdjudicator(lambda _text: Verdict.RELATED),
         )
@@ -706,17 +613,17 @@ class TestTheWriteTimeCalibrationGate:
     async def test_heals_staged_under_a_failed_calibration_are_withheld_after_another_prompt_passes(
         self, harness, ledger, tmp_path,
     ):
-        _seed(harness)
+        seed_corpus(harness)
         failed = record_calibration(ledger, passed=False)
-        first = await _sweep(
-            harness, ledger, tmp_path, settings=_settings(writes=True), filer=RecordingFiler(),
+        first = await run_one_sweep(
+            harness, ledger, tmp_path, settings=sweep_settings(writes=True), filer=RecordingFiler(),
         )
         assert first.apply_run_id is None
-        assert _report_json(first)['writes']['withheld'] == WritesWithheld.CALIBRATION_FAILED.value
+        assert report_json(first)['writes']['withheld'] == WritesWithheld.CALIBRATION_FAILED.value
         record_calibration(ledger, passed=True, prompt_sha256=SECOND_PROMPT_SHA256)
 
-        second = await _sweep(
-            harness, ledger, tmp_path, settings=_settings(writes=True), filer=RecordingFiler(),
+        second = await run_one_sweep(
+            harness, ledger, tmp_path, settings=sweep_settings(writes=True), filer=RecordingFiler(),
             adjudicate=FakeAdjudicator(ANSWERS.__getitem__, prompt_sha256=SECOND_PROMPT_SHA256),
             now=NOW + DAY,
         )
@@ -742,16 +649,16 @@ class TestTheWriteTimeCalibrationGate:
     async def test_a_recalibrated_adjudicator_s_verdicts_heal_links_a_stale_basis_had_staged(
         self, harness, ledger, tmp_path,
     ):
-        _seed(harness)
+        seed_corpus(harness)
         record_calibration(ledger, passed=False)
-        first = await _sweep(
-            harness, ledger, tmp_path, settings=_settings(writes=True), filer=RecordingFiler(),
+        first = await run_one_sweep(
+            harness, ledger, tmp_path, settings=sweep_settings(writes=True), filer=RecordingFiler(),
         )
         assert first.apply_run_id is None
         record_calibration(ledger, passed=True, prompt_sha256=SECOND_PROMPT_SHA256)
 
-        second = await _sweep(
-            harness, ledger, tmp_path, settings=_settings(writes=True), filer=RecordingFiler(),
+        second = await run_one_sweep(
+            harness, ledger, tmp_path, settings=sweep_settings(writes=True), filer=RecordingFiler(),
             adjudicate=FakeAdjudicator(ANSWERS.__getitem__, prompt_sha256=SECOND_PROMPT_SHA256),
             now=NOW + DAY, since=WINDOW.since,
         )
@@ -775,16 +682,16 @@ class TestTheWriteTimeCalibrationGate:
     async def test_staged_heals_apply_once_their_own_adjudicator_passes(
         self, harness, ledger, tmp_path,
     ):
-        _seed(harness)
-        first = await _sweep(
-            harness, ledger, tmp_path, settings=_settings(writes=True), filer=RecordingFiler(),
+        seed_corpus(harness)
+        first = await run_one_sweep(
+            harness, ledger, tmp_path, settings=sweep_settings(writes=True), filer=RecordingFiler(),
         )
         assert first.apply_run_id is None
-        assert _report_json(first)['writes']['withheld'] == WritesWithheld.UNCALIBRATED.value
+        assert report_json(first)['writes']['withheld'] == WritesWithheld.UNCALIBRATED.value
         record_calibration(ledger, passed=True)
 
-        second = await _sweep(
-            harness, ledger, tmp_path, settings=_settings(writes=True), filer=RecordingFiler(),
+        second = await run_one_sweep(
+            harness, ledger, tmp_path, settings=sweep_settings(writes=True), filer=RecordingFiler(),
             now=NOW + DAY,
         )
 
@@ -801,13 +708,13 @@ class TestTheWriteTimeCalibrationGate:
     async def test_an_attended_sweep_apply_withholds_uncalibrated_heals_but_not_deterministic_ones(
         self, harness, ledger, tmp_path,
     ):
-        _seed(harness)
+        seed_corpus(harness)
         harness.seed_link(
-            child=DANGLING, parent=_id('bbbbbbbb', 8), child_text='a dangling amendment',
+            child=DANGLING, parent=link_id('bbbbbbbb', 8), child_text='a dangling amendment',
             parent_text=None, meta={'created_at': INSIDE},
         )
-        planned = await _sweep(
-            harness, ledger, tmp_path, settings=_settings(dry_run=True), filer=RecordingFiler(),
+        planned = await run_one_sweep(
+            harness, ledger, tmp_path, settings=sweep_settings(dry_run=True), filer=RecordingFiler(),
         )
 
         report = await run_apply(
@@ -839,8 +746,8 @@ class TestThePlanTimeCalibrationGate:
     async def test_a_gated_plan_about_to_be_applied_withholds_stale_basis_heals_first(
         self, harness, ledger, tmp_path,
     ):
-        _seed(harness)
-        first = await _sweep_plan(harness, ledger, _answering(), tmp_path)
+        seed_corpus(harness)
+        first = await _sweep_plan(harness, ledger, answering(), tmp_path)
         record_calibration(ledger, passed=True, prompt_sha256=SECOND_PROMPT_SHA256)
 
         second = await _sweep_plan(
@@ -860,9 +767,9 @@ class TestThePlanTimeCalibrationGate:
 
     @pytest.mark.asyncio
     async def test_an_ungated_plan_never_withholds(self, harness, ledger, tmp_path):
-        _seed(harness)
+        seed_corpus(harness)
         first = await run_adjudicator_plan(
-            adjudicate=_answering(), store=harness.store(), census=harness.mem0, ledger=ledger,
+            adjudicate=answering(), store=harness.store(), census=harness.mem0, ledger=ledger,
             limits=LIMITS, projects=PROJECTS, plan_path_for=lambda _run_id: tmp_path / 'a.json',
         )
 
@@ -893,12 +800,12 @@ class TestANewerRulingAtTheSameTexts:
     async def _two_nights(
         self, harness, ledger, tmp_path, misfiled: Answer,
     ) -> tuple[SweepReport, SweepReport]:
-        _seed(harness)
+        seed_corpus(harness)
         record_calibration(ledger, passed=True)
-        first = await _sweep(harness, ledger, tmp_path, settings=_settings(), filer=RecordingFiler())
+        first = await run_one_sweep(harness, ledger, tmp_path, settings=sweep_settings(), filer=RecordingFiler())
         record_calibration(ledger, passed=True, prompt_sha256=SECOND_PROMPT_SHA256)
-        second = await _sweep(
-            harness, ledger, tmp_path, settings=_settings(writes=True), filer=RecordingFiler(),
+        second = await run_one_sweep(
+            harness, ledger, tmp_path, settings=sweep_settings(writes=True), filer=RecordingFiler(),
             adjudicate=_second_prompt_answering(misfiled), now=NOW + DAY, since=WINDOW.since,
         )
         return first, second
@@ -929,7 +836,7 @@ class TestANewerRulingAtTheSameTexts:
         applied = {row.planned.child_id for row in ledger.applied_actions(second.apply_run_id)}
         assert MISFILED not in applied
         assert applied == {EXTENDS, TRIAGE_CONTESTED}
-        assert harness.mem0.payload(DF, MISFILED)[PARENT_ID_KEY] == _id('bbbbbbbb', 0)
+        assert harness.mem0.payload(DF, MISFILED)[PARENT_ID_KEY] == link_id('bbbbbbbb', 0)
         assert second.view.plan.counts.superseded == 1
 
     @pytest.mark.asyncio
@@ -966,13 +873,13 @@ class TestASweepWhosePlanStopped:
     async def test_writes_nothing_not_even_earlier_pending_heals_and_says_why(
         self, harness, ledger, tmp_path,
     ):
-        _seed(harness)
+        seed_corpus(harness)
         record_calibration(ledger, passed=True)
-        await _sweep(harness, ledger, tmp_path, settings=_settings(), filer=RecordingFiler())
+        await run_one_sweep(harness, ledger, tmp_path, settings=sweep_settings(), filer=RecordingFiler())
         assert ledger.pending_actions(RunSource.SWEEP)
 
-        report = await _sweep(
-            harness, ledger, tmp_path, settings=_settings(writes=True), filer=RecordingFiler(),
+        report = await run_one_sweep(
+            harness, ledger, tmp_path, settings=sweep_settings(writes=True), filer=RecordingFiler(),
             now=NOW + DAY, plan_path_for=lambda _run_id: tmp_path / 'missing' / 'plan.json',
         )
 
@@ -981,7 +888,7 @@ class TestASweepWhosePlanStopped:
         assert _sweep_runs(ledger, writes=True) == []
         assert harness.mem0.write_count == 0
         assert report.view.withheld is WritesWithheld.PLAN_STOPPED
-        assert _report_json(report)['writes'] == {
+        assert report_json(report)['writes'] == {
             'mode': 'withheld', 'withheld': WritesWithheld.PLAN_STOPPED.value,
         }
 
@@ -989,13 +896,13 @@ class TestASweepWhosePlanStopped:
 class TestASweepReportThatCannotBeWritten:
     @pytest.mark.asyncio
     async def test_is_still_escalated_naming_the_failure(self, harness, ledger, tmp_path):
-        _seed(harness)
+        seed_corpus(harness)
         blocker = tmp_path / 'a-regular-file'
         blocker.write_text('')
         filer = RecordingFiler()
 
-        report = await _sweep(
-            harness, ledger, tmp_path, settings=_settings(), filer=filer,
+        report = await run_one_sweep(
+            harness, ledger, tmp_path, settings=sweep_settings(), filer=filer,
             reports_dir=blocker / 'reports',
         )
 
@@ -1012,18 +919,18 @@ class TestTheReportNamesEveryHealTheRunActedOn:
     async def test_heals_withheld_at_plan_time_are_counted_with_their_oldest_child(
         self, harness, ledger, tmp_path,
     ):
-        _seed(harness)
+        seed_corpus(harness)
         record_calibration(ledger, passed=False)
-        await _sweep(harness, ledger, tmp_path, settings=_settings(), filer=RecordingFiler())
+        await run_one_sweep(harness, ledger, tmp_path, settings=sweep_settings(), filer=RecordingFiler())
         record_calibration(ledger, passed=True, prompt_sha256=SECOND_PROMPT_SHA256)
 
-        report = await _sweep(
-            harness, ledger, tmp_path, settings=_settings(writes=True), filer=RecordingFiler(),
+        report = await run_one_sweep(
+            harness, ledger, tmp_path, settings=sweep_settings(writes=True), filer=RecordingFiler(),
             adjudicate=FakeAdjudicator(ANSWERS.__getitem__, prompt_sha256=SECOND_PROMPT_SHA256),
             now=NOW + DAY,
         )
 
-        document = _report_json(report)
+        document = report_json(report)
         assert document['counts']['examined'] == 0
         assert document['counts']['by_action_state'] == {
             ActionState.WITHHELD_UNCALIBRATED.value: len(STAGED_HEALS),
@@ -1035,15 +942,15 @@ class TestTheReportNamesEveryHealTheRunActedOn:
 
     @pytest.mark.asyncio
     async def test_a_dry_run_that_supersedes_a_heal_counts_it(self, harness, ledger, tmp_path):
-        _seed(harness)
-        await _sweep(harness, ledger, tmp_path, settings=_settings(), filer=RecordingFiler())
+        seed_corpus(harness)
+        await run_one_sweep(harness, ledger, tmp_path, settings=sweep_settings(), filer=RecordingFiler())
 
-        report = await _sweep(
-            harness, ledger, tmp_path, settings=_settings(), filer=RecordingFiler(),
+        report = await run_one_sweep(
+            harness, ledger, tmp_path, settings=sweep_settings(), filer=RecordingFiler(),
             adjudicate=_second_prompt_answering(Verdict.SAME), now=NOW + DAY, since=WINDOW.since,
         )
 
-        counts = _report_json(report)['counts']
+        counts = report_json(report)['counts']
         assert counts['by_action_state'][ActionState.SUPERSEDED.value] == 1
         assert counts['carried_from_earlier_plans'] == 1
 
@@ -1053,7 +960,7 @@ def _seed_misfile_heavy(harness: LinkHealHarness) -> None:
     for n in range(20):
         text = f'misfiled sighting {n}' if n < 8 else f'belonging sighting {n}'
         harness.seed_link(
-            kind=SIGHTING_KIND, child=_id('cccccccc', n), parent=_id('dddddddd', n),
+            kind=SIGHTING_KIND, child=link_id('cccccccc', n), parent=link_id('dddddddd', n),
             child_text=text, parent_text=f'the parent of {text}', meta={'created_at': INSIDE},
         )
 
@@ -1070,8 +977,8 @@ class TestTheShareEscape:
             lambda text: Verdict.RELATED if text.startswith('misfiled') else Verdict.SAME,
         )
 
-        report = await _sweep(
-            harness, ledger, tmp_path, settings=_settings(writes=True), filer=filer,
+        report = await run_one_sweep(
+            harness, ledger, tmp_path, settings=sweep_settings(writes=True), filer=filer,
             adjudicate=adjudicate,
         )
 
@@ -1080,232 +987,7 @@ class TestTheShareEscape:
         assert report.apply_run_id is not None
         records = ledger.run_records(report.plan_run_id)
         assert {record.action_taken for record in records} == {None}
-        assert _report_json(report)['undo_run_id'] is None
-
-
-def _seed_one(
-    harness: LinkHealHarness, n: int, text: str, created_at: str, *, project: str = DF,
-) -> str:
-    child = _id('eeeeeeee', n)
-    harness.seed_link(
-        kind=SIGHTING_KIND, child=child, parent=_id('ffffffff', n), project=project,
-        child_text=text, parent_text=f'the parent of {text}', meta={'created_at': created_at},
-    )
-    return child
-
-
-def _window(report: SweepReport) -> tuple[datetime, datetime]:
-    document = _report_json(report)
-    return (
-        datetime.fromisoformat(document['window']['since']),
-        datetime.fromisoformat(document['window']['until']),
-    )
-
-
-class TestTheWindow:
-    @pytest.mark.asyncio
-    async def test_the_first_sweep_looks_back_its_window_hours(self, harness, ledger, tmp_path):
-        report = await _sweep(harness, ledger, tmp_path, settings=_settings(), filer=RecordingFiler())
-
-        assert _window(report) == (NOW - DAY, NOW)
-
-    @pytest.mark.asyncio
-    async def test_the_next_sweep_starts_where_the_last_one_ended(self, harness, ledger, tmp_path):
-        await _sweep(harness, ledger, tmp_path, settings=_settings(), filer=RecordingFiler())
-        later = NOW + timedelta(hours=6)
-
-        report = await _sweep(
-            harness, ledger, tmp_path, settings=_settings(), filer=RecordingFiler(), now=later,
-        )
-
-        assert _window(report) == (NOW, later)
-
-    @pytest.mark.asyncio
-    async def test_an_explicit_since_overrides_the_watermark(self, harness, ledger, tmp_path):
-        await _sweep(harness, ledger, tmp_path, settings=_settings(), filer=RecordingFiler())
-        backlog = datetime(2026, 1, 1, tzinfo=UTC)
-        later = NOW + DAY
-
-        report = await _sweep(
-            harness, ledger, tmp_path, settings=_settings(), filer=RecordingFiler(),
-            now=later, since=backlog,
-        )
-
-        assert _window(report) == (backlog, later)
-
-    @pytest.mark.asyncio
-    async def test_an_explicit_since_reaches_children_the_window_would_miss(
-        self, harness, ledger, tmp_path,
-    ):
-        _seed(harness)
-
-        report = await _sweep(
-            harness, ledger, tmp_path, settings=_settings(), filer=RecordingFiler(),
-            since=datetime(2026, 9, 1, tzinfo=UTC),
-        )
-
-        assert OLD in {record.child_id for record in ledger.run_records(report.plan_run_id)}
-
-    @pytest.mark.asyncio
-    @pytest.mark.parametrize('failure', ['adjudication', 'read'])
-    async def test_an_incomplete_sweep_does_not_advance_the_watermark(
-        self, harness, ledger, tmp_path, failure,
-    ):
-        await _sweep(harness, ledger, tmp_path, settings=_settings(), filer=RecordingFiler())
-        second = NOW + DAY
-        child = _seed_one(harness, 1, 'an unjudgeable sighting', '2026-11-02T12:00:00+00:00')
-        if failure == 'read':
-            harness.mem0.read_failures.add(child)
-        failing = FakeAdjudicator(lambda _text: AdjudicationFailure.CLI_FAILED)
-
-        incomplete = await _sweep(
-            harness, ledger, tmp_path, settings=_settings(), filer=RecordingFiler(),
-            adjudicate=failing, now=second,
-        )
-        assert not incomplete.complete
-        third = second + DAY
-
-        report = await _sweep(
-            harness, ledger, tmp_path, settings=_settings(), filer=RecordingFiler(),
-            adjudicate=FakeAdjudicator(lambda _text: Verdict.SAME), now=third,
-        )
-
-        assert _window(report) == (NOW, third)
-
-    @pytest.mark.asyncio
-    async def test_an_incomplete_first_sweep_leaves_its_whole_window_for_the_next(
-        self, harness, ledger, tmp_path,
-    ):
-        child = _seed_one(harness, 1, 'an unjudgeable sighting', INSIDE)
-        failing = FakeAdjudicator(lambda _text: AdjudicationFailure.CLI_FAILED)
-        first = await _sweep(
-            harness, ledger, tmp_path, settings=_settings(), filer=RecordingFiler(),
-            adjudicate=failing,
-        )
-        assert not first.complete
-        second = NOW + DAY
-
-        report = await _sweep(
-            harness, ledger, tmp_path, settings=_settings(), filer=RecordingFiler(),
-            adjudicate=FakeAdjudicator(lambda _text: Verdict.SAME), now=second,
-        )
-
-        assert _window(report) == (NOW - DAY, second)
-        assert child in {record.child_id for record in ledger.run_records(report.plan_run_id)}
-
-    @pytest.mark.asyncio
-    async def test_a_one_project_sweep_leaves_the_other_projects_window_open(
-        self, harness, ledger, tmp_path,
-    ):
-        same = FakeAdjudicator(lambda _text: Verdict.SAME)
-        await _sweep(harness, ledger, tmp_path, settings=_settings(), filer=RecordingFiler())
-        child = _seed_one(
-            harness, 1, 'a reify sighting', (NOW + timedelta(hours=2)).isoformat(), project=REIFY,
-        )
-        await _sweep(
-            harness, ledger, tmp_path, settings=_settings(projects=(DF,)), filer=RecordingFiler(),
-            adjudicate=same, now=NOW + timedelta(hours=6),
-        )
-        last = NOW + timedelta(hours=12)
-
-        report = await _sweep(
-            harness, ledger, tmp_path, settings=_settings(), filer=RecordingFiler(),
-            adjudicate=same, now=last,
-        )
-
-        assert _window(report) == (NOW, last)
-        assert child in {record.child_id for record in ledger.run_records(report.plan_run_id)}
-
-    @pytest.mark.asyncio
-    async def test_a_later_since_does_not_skip_the_gap_before_it(self, harness, ledger, tmp_path):
-        same = FakeAdjudicator(lambda _text: Verdict.SAME)
-        await _sweep(harness, ledger, tmp_path, settings=_settings(), filer=RecordingFiler())
-        child = _seed_one(harness, 1, 'a gap sighting', (NOW + timedelta(hours=2)).isoformat())
-        await _sweep(
-            harness, ledger, tmp_path, settings=_settings(), filer=RecordingFiler(),
-            adjudicate=same, now=NOW + timedelta(hours=6), since=NOW + timedelta(hours=4),
-        )
-        nightly = NOW + timedelta(hours=12)
-
-        report = await _sweep(
-            harness, ledger, tmp_path, settings=_settings(), filer=RecordingFiler(),
-            adjudicate=same, now=nightly,
-        )
-
-        assert _window(report) == (NOW, nightly)
-        assert child in {record.child_id for record in ledger.run_records(report.plan_run_id)}
-
-    @pytest.mark.asyncio
-    async def test_a_complete_sweep_says_so(self, harness, ledger, tmp_path):
-        _seed(harness)
-
-        report = await _sweep(harness, ledger, tmp_path, settings=_settings(), filer=RecordingFiler())
-
-        assert report.complete
-
-
-def _same() -> FakeAdjudicator:
-    return FakeAdjudicator(lambda _text: Verdict.SAME)
-
-
-class TestTheAdjudicationCap:
-    @staticmethod
-    def _seed_five(harness: LinkHealHarness) -> None:
-        for n in range(5):
-            _seed_one(harness, n, f'a capped sighting {n}', INSIDE)
-
-    @pytest.mark.asyncio
-    async def test_a_capped_sweep_is_partial_and_its_report_says_how_many_waited(
-        self, harness, ledger, tmp_path,
-    ):
-        self._seed_five(harness)
-        fake = _same()
-
-        report = await _sweep(
-            harness, ledger, tmp_path, settings=_settings(max_adjudications=2),
-            filer=RecordingFiler(), adjudicate=fake,
-        )
-
-        assert len(fake.pairs) == 2
-        assert report.view.plan.counts.adjudication_capped == 3
-        assert report.complete is False
-        assert 'adjudication capped 3' in report.report_path.read_text()
-
-    @pytest.mark.asyncio
-    async def test_the_window_holds_until_every_link_has_been_asked(
-        self, harness, ledger, tmp_path,
-    ):
-        self._seed_five(harness)
-        settings = _settings(max_adjudications=2)
-        first = await _sweep(
-            harness, ledger, tmp_path, settings=settings, filer=RecordingFiler(), adjudicate=_same(),
-        )
-        second_fake = _same()
-
-        second = await _sweep(
-            harness, ledger, tmp_path, settings=settings, filer=RecordingFiler(),
-            adjudicate=second_fake, now=NOW + DAY,
-        )
-
-        assert _window(second)[0] == _window(first)[0]
-        assert second.view.plan.counts.adjudications_reused == 2
-        assert len(second_fake.pairs) == 2
-        assert second.complete is False
-        third_fake = _same()
-
-        third = await _sweep(
-            harness, ledger, tmp_path, settings=settings, filer=RecordingFiler(),
-            adjudicate=third_fake, now=NOW + 2 * DAY,
-        )
-
-        assert len(third_fake.pairs) == 1
-        assert third.complete is True
-        assert _window(third)[0] == _window(first)[0]
-        fourth = await _sweep(
-            harness, ledger, tmp_path, settings=settings, filer=RecordingFiler(),
-            adjudicate=_same(), now=NOW + 3 * DAY,
-        )
-        assert _window(fourth)[0] == _window(third)[1]
+        assert report_json(report)['undo_run_id'] is None
 
 
 class TestSweepSettings:
@@ -1323,7 +1005,7 @@ class TestSweepSettings:
 
     def test_a_cap_below_one_is_refused_by_its_leaf_name(self):
         with pytest.raises(ValueError, match='link_heal.max_adjudications_per_run'):
-            _settings(max_adjudications=0)
+            sweep_settings(max_adjudications=0)
 
     def test_a_projects_override_replaces_the_configured_projects(self):
         config = LinkHealConfig(projects=[DF])
@@ -1351,14 +1033,14 @@ class TestSweepSettings:
             assert action.value in str(raised.value)
 
 
-REIFY_MISFILED = (_id('cccccccc', 1), _id('cccccccc', 2))
+REIFY_MISFILED = (link_id('cccccccc', 1), link_id('cccccccc', 2))
 
 
 def _seed_reify(harness: LinkHealHarness) -> None:
     """Two misfiled sightings in REIFY, created inside the window."""
     for n, child in enumerate(REIFY_MISFILED):
         harness.seed_link(
-            kind=SIGHTING_KIND, child=child, parent=_id('dddddddd', n),
+            kind=SIGHTING_KIND, child=child, parent=link_id('dddddddd', n),
             child_text='misfiled sighting', parent_text=f'the reify parent {n}',
             meta={'created_at': INSIDE}, project=REIFY,
         )
@@ -1370,15 +1052,15 @@ def _staged_by(ledger: LinkHealLedger, run_id: str) -> set[tuple[str, HealAction
 
 class TestADryRunSweepDoesNotFeedTheWriteQueue:
     async def _dry_run(self, harness, ledger, tmp_path, projects: tuple[str, ...]) -> SweepReport:
-        return await _sweep(
+        return await run_one_sweep(
             harness, ledger, tmp_path,
-            settings=_settings(writes=True, dry_run=True, projects=projects),
+            settings=sweep_settings(writes=True, dry_run=True, projects=projects),
             filer=RecordingFiler(),
         )
 
     @pytest.mark.asyncio
     async def test_an_unlisted_project_is_left_alone(self, harness, ledger, tmp_path):
-        _seed(harness)
+        seed_corpus(harness)
         _seed_reify(harness)
         dry = await self._dry_run(harness, ledger, tmp_path, (REIFY,))
         staged = ledger.run_actions(dry.plan_run_id)
@@ -1386,8 +1068,8 @@ class TestADryRunSweepDoesNotFeedTheWriteQueue:
         payloads = {child: dict(harness.mem0.payload(REIFY, child)) for child in REIFY_MISFILED}
         record_calibration(ledger, passed=True)
 
-        report = await _sweep(
-            harness, ledger, tmp_path, settings=_settings(writes=True, projects=(DF,)),
+        report = await run_one_sweep(
+            harness, ledger, tmp_path, settings=sweep_settings(writes=True, projects=(DF,)),
             filer=RecordingFiler(), now=NOW + DAY, since=WINDOW.since,
         )
 
@@ -1409,13 +1091,13 @@ class TestADryRunSweepDoesNotFeedTheWriteQueue:
     async def test_a_window_that_misses_them_does_not_drain_them(
         self, harness, ledger, tmp_path,
     ):
-        _seed(harness)
+        seed_corpus(harness)
         dry = await self._dry_run(harness, ledger, tmp_path, (DF,))
         assert _staged_by(ledger, dry.plan_run_id) == STAGED_HEALS
         record_calibration(ledger, passed=True)
 
-        report = await _sweep(
-            harness, ledger, tmp_path, settings=_settings(writes=True, projects=(DF,)),
+        report = await run_one_sweep(
+            harness, ledger, tmp_path, settings=sweep_settings(writes=True, projects=(DF,)),
             filer=RecordingFiler(), now=NOW + DAY,
         )
 
@@ -1429,12 +1111,12 @@ class TestADryRunSweepDoesNotFeedTheWriteQueue:
     async def test_a_writing_sweep_that_re_examines_them_releases_them(
         self, harness, ledger, tmp_path,
     ):
-        _seed(harness)
+        seed_corpus(harness)
         dry = await self._dry_run(harness, ledger, tmp_path, (DF,))
         record_calibration(ledger, passed=True)
 
-        report = await _sweep(
-            harness, ledger, tmp_path, settings=_settings(writes=True, projects=(DF,)),
+        report = await run_one_sweep(
+            harness, ledger, tmp_path, settings=sweep_settings(writes=True, projects=(DF,)),
             filer=RecordingFiler(), now=NOW + DAY, since=WINDOW.since,
         )
 
@@ -1452,28 +1134,28 @@ class TestADryRunSweepDoesNotFeedTheWriteQueue:
     async def test_the_next_nightly_re_examines_them_and_releases_them(
         self, harness, ledger, tmp_path,
     ):
-        _seed(harness)
-        await _sweep(
-            harness, ledger, tmp_path, settings=_settings(projects=(DF,)),
+        seed_corpus(harness)
+        await run_one_sweep(
+            harness, ledger, tmp_path, settings=sweep_settings(projects=(DF,)),
             filer=RecordingFiler(), now=WINDOW.since,
         )
         dry = await self._dry_run(harness, ledger, tmp_path, (DF,))
         assert _staged_by(ledger, dry.plan_run_id) == STAGED_HEALS
         record_calibration(ledger, passed=True)
 
-        report = await _sweep(
-            harness, ledger, tmp_path, settings=_settings(writes=True, projects=(DF,)),
+        report = await run_one_sweep(
+            harness, ledger, tmp_path, settings=sweep_settings(writes=True, projects=(DF,)),
             filer=RecordingFiler(), now=NOW + DAY,
         )
 
-        assert report.view.window.since == WINDOW.since
+        assert report_json(report)['windows'][DF]['since'] == WINDOW.since.isoformat()
         assert report.apply_run_id is not None
         applied = ledger.applied_actions(report.apply_run_id)
         assert {(row.planned.child_id, row.planned.action) for row in applied} == STAGED_HEALS
 
     @pytest.mark.asyncio
     async def test_an_attended_apply_drains_them(self, harness, ledger, tmp_path):
-        _seed(harness)
+        seed_corpus(harness)
         dry = await self._dry_run(harness, ledger, tmp_path, (DF,))
         record_calibration(ledger, passed=True)
 
@@ -1497,10 +1179,10 @@ class TestADryRunSweepDoesNotFeedTheWriteQueue:
     async def test_a_sweep_run_records_whether_it_was_a_dry_run_and_its_projects(
         self, harness, ledger, tmp_path,
     ):
-        _seed(harness)
+        seed_corpus(harness)
         dry = await self._dry_run(harness, ledger, tmp_path, (DF,))
-        report_only = await _sweep(
-            harness, ledger, tmp_path, settings=_settings(projects=(DF,)),
+        report_only = await run_one_sweep(
+            harness, ledger, tmp_path, settings=sweep_settings(projects=(DF,)),
             filer=RecordingFiler(), now=NOW + DAY,
         )
 
@@ -1513,14 +1195,14 @@ class TestADryRunSweepDoesNotFeedTheWriteQueue:
     async def test_a_dry_run_reads_dry_run_whether_or_not_writes_are_on(
         self, harness, ledger, tmp_path, writes,
     ):
-        _seed(harness)
+        seed_corpus(harness)
 
-        report = await _sweep(
-            harness, ledger, tmp_path, settings=_settings(writes=writes, dry_run=True),
+        report = await run_one_sweep(
+            harness, ledger, tmp_path, settings=sweep_settings(writes=writes, dry_run=True),
             filer=RecordingFiler(),
         )
 
-        assert _report_json(report)['writes'] == {
+        assert report_json(report)['writes'] == {
             'mode': 'dry_run', 'withheld': WritesWithheld.DRY_RUN.value,
         }
         assert '- Writes: dry-run (dry_run)' in report.report_path.read_text()
@@ -1531,15 +1213,15 @@ class TestTheActionsThisRunTook:
     async def test_the_section_counts_exactly_the_apply_runs_rows(
         self, harness, ledger, tmp_path,
     ):
-        _seed(harness)
+        seed_corpus(harness)
         record_calibration(ledger, passed=True)
 
-        report = await _sweep(
-            harness, ledger, tmp_path, settings=_settings(writes=True), filer=RecordingFiler(),
+        report = await run_one_sweep(
+            harness, ledger, tmp_path, settings=sweep_settings(writes=True), filer=RecordingFiler(),
             limits=dataclasses.replace(LIMITS, max_actions_per_run=2),
         )
 
-        taken = _report_json(report)['actions_taken']
+        taken = report_json(report)['actions_taken']
         assert report.apply_run_id is not None
         assert taken['apply_run_id'] == report.apply_run_id
         by_state: Counter[str] = Counter()
@@ -1564,249 +1246,20 @@ class TestTheActionsThisRunTook:
     async def test_heals_left_in_an_unlisted_project_are_named_not_counted(
         self, harness, ledger, tmp_path,
     ):
-        _seed(harness)
+        seed_corpus(harness)
         _seed_reify(harness)
-        await _sweep(
+        await run_one_sweep(
             harness, ledger, tmp_path,
-            settings=_settings(writes=True, dry_run=True, projects=(REIFY,)),
+            settings=sweep_settings(writes=True, dry_run=True, projects=(REIFY,)),
             filer=RecordingFiler(),
         )
         record_calibration(ledger, passed=True)
 
-        report = await _sweep(
-            harness, ledger, tmp_path, settings=_settings(writes=True, projects=(DF,)),
+        report = await run_one_sweep(
+            harness, ledger, tmp_path, settings=sweep_settings(writes=True, projects=(DF,)),
             filer=RecordingFiler(), now=NOW + DAY, since=WINDOW.since,
         )
 
-        taken = _report_json(report)['actions_taken']
+        taken = report_json(report)['actions_taken']
         assert {row['project'] for row in taken['rows']} == {DF}
         assert taken['left_out_of_scope'] == {REIFY: len(REIFY_MISFILED)}
-
-
-def _window_missed(report: SweepReport) -> None:
-    """The run's created window no longer admits the INSIDE children."""
-    assert report.view.window.since > datetime.fromisoformat(INSIDE)
-
-
-class TestASweepRevisitsHealsThatEndedUnwritten:
-    """A heal that ended withheld, stale or failed leaves its link unhealed, and
-    the watermark has moved past its child: the next sweep re-reads that link
-    anyway (task 9602)."""
-
-    @pytest.mark.asyncio
-    async def test_a_heal_withheld_after_a_recalibration_is_healed_by_the_next_sweep(
-        self, harness, ledger, tmp_path,
-    ):
-        _seed(harness)
-        record_calibration(ledger, passed=False)
-        first = await _sweep(
-            harness, ledger, tmp_path, settings=_settings(writes=True), filer=RecordingFiler(),
-        )
-        assert first.apply_run_id is None
-        record_calibration(ledger, passed=True, prompt_sha256=SECOND_PROMPT_SHA256)
-        second_prompt = FakeAdjudicator(ANSWERS.__getitem__, prompt_sha256=SECOND_PROMPT_SHA256)
-        second = await _sweep(
-            harness, ledger, tmp_path, settings=_settings(writes=True), filer=RecordingFiler(),
-            adjudicate=second_prompt, now=NOW + DAY,
-        )
-        assert {row.state for row in ledger.run_actions(first.plan_run_id)} == {
-            ActionState.WITHHELD_UNCALIBRATED,
-        }
-        _window_missed(second)
-
-        third = await _sweep(
-            harness, ledger, tmp_path, settings=_settings(writes=True), filer=RecordingFiler(),
-            adjudicate=FakeAdjudicator(ANSWERS.__getitem__, prompt_sha256=SECOND_PROMPT_SHA256),
-            now=NOW + 2 * DAY,
-        )
-
-        _window_missed(third)
-        records = {r.child_id: r for r in ledger.run_records(third.plan_run_id)}
-        assert set(records) == {MISFILED, EXTENDS, TRIAGE_CONTESTED}
-        assert {r.prompt_sha256 for r in records.values()} == {SECOND_PROMPT_SHA256}
-        assert third.apply_run_id is not None
-        applied = {
-            (row.planned.child_id, row.planned.action)
-            for row in ledger.applied_actions(third.apply_run_id)
-        }
-        assert applied == STAGED_HEALS
-        assert PARENT_ID_KEY not in harness.mem0.payload(DF, MISFILED)
-        assert _report_json(third)['revisited'] == {
-            'count': 3,
-            'rows': [{'project': DF, 'state': 'withheld_uncalibrated', 'count': 3}],
-        }
-
-    @pytest.mark.asyncio
-    async def test_a_heal_skipped_stale_is_re_examined_at_the_new_texts_and_healed(
-        self, harness, ledger, tmp_path,
-    ):
-        _seed(harness)
-        record_calibration(ledger, passed=True)
-        first = await _sweep(harness, ledger, tmp_path, settings=_settings(), filer=RecordingFiler())
-        harness.mem0.payload(DF, _id('bbbbbbbb', 0))['data'] = 'the misfiled parent, edited'
-        second = await _sweep(
-            harness, ledger, tmp_path, settings=_settings(writes=True), filer=RecordingFiler(),
-            now=NOW + DAY,
-        )
-        (stale,) = [
-            row for row in ledger.run_actions(first.plan_run_id) if row.planned.child_id == MISFILED
-        ]
-        assert stale.state is ActionState.SKIPPED_STALE
-        assert stale.detail == {'stale_field': 'parent_sha256'}
-        _window_missed(second)
-
-        third = await _sweep(
-            harness, ledger, tmp_path, settings=_settings(writes=True), filer=RecordingFiler(),
-            now=NOW + 2 * DAY,
-        )
-
-        _window_missed(third)
-        assert {r.child_id for r in ledger.run_records(third.plan_run_id)} == {MISFILED}
-        (fresh,) = ledger.run_actions(third.plan_run_id)
-        assert (fresh.planned.child_id, fresh.planned.action) == (MISFILED, HealAction.DETACH)
-        assert fresh.planned.parent_sha256 != stale.planned.parent_sha256
-        assert fresh.state is ActionState.APPLIED
-        assert fresh.executed_run_id == third.apply_run_id
-        assert PARENT_ID_KEY not in harness.mem0.payload(DF, MISFILED)
-
-    @pytest.mark.asyncio
-    async def test_a_failed_heal_is_re_examined_and_written_by_the_next_sweep(
-        self, harness, ledger, tmp_path,
-    ):
-        failed, first = await _a_failed_sweep_heal(harness, ledger, tmp_path)
-
-        second = await _sweep(
-            harness, ledger, tmp_path, settings=_settings(writes=True), filer=RecordingFiler(),
-            now=NOW + DAY,
-        )
-
-        _window_missed(second)
-        assert {r.child_id for r in ledger.run_records(second.plan_run_id)} == {
-            failed.planned.child_id,
-        }
-        assert second.apply_run_id is not None
-        (healed,) = ledger.applied_actions(second.apply_run_id)
-        assert healed.planned.child_id == failed.planned.child_id
-        assert healed.action_id != failed.action_id
-        assert LinkImage.from_metadata(
-            harness.mem0.payload(DF, failed.planned.child_id),
-        ) == healed.planned.post_image
-
-
-    @pytest.mark.asyncio
-    async def test_a_complete_sweep_revisits_a_heal_once(self, harness, ledger, tmp_path):
-        failed, _first = await _a_failed_sweep_heal(harness, ledger, tmp_path)
-        second = await _sweep(
-            harness, ledger, tmp_path, settings=_settings(writes=True), filer=RecordingFiler(),
-            now=NOW + DAY,
-        )
-        assert _report_json(second)['revisited']['count'] == 1
-        assert second.view.plan.counts.complete
-
-        third = await _sweep(
-            harness, ledger, tmp_path, settings=_settings(writes=True), filer=RecordingFiler(),
-            now=NOW + 2 * DAY,
-        )
-
-        assert _report_json(third)['revisited'] == {'count': 0, 'rows': []}
-        assert ledger.run_records(third.plan_run_id) == []
-        assert ledger.sweep_revisits(PROJECTS) == []
-        assert failed.planned.child_id not in {
-            row.planned.child_id for row in ledger.executed_actions(third.plan_run_id)
-        }
-
-    @pytest.mark.asyncio
-    async def test_an_incomplete_sweep_leaves_the_revisit_for_the_next(
-        self, harness, ledger, tmp_path,
-    ):
-        failed, _first = await _a_failed_sweep_heal(harness, ledger, tmp_path)
-        child = failed.planned.child_id
-        harness.mem0.read_failures.add(child)
-        second = await _sweep(
-            harness, ledger, tmp_path, settings=_settings(writes=True), filer=RecordingFiler(),
-            now=NOW + DAY,
-        )
-        assert not second.view.plan.counts.complete
-        assert _report_json(second)['revisited']['count'] == 1
-        assert second.apply_run_id is not None
-        assert ledger.applied_actions(second.apply_run_id) == []
-        assert PARENT_ID_KEY in harness.mem0.payload(DF, child)
-        harness.mem0.read_failures.discard(child)
-
-        third = await _sweep(
-            harness, ledger, tmp_path, settings=_settings(writes=True), filer=RecordingFiler(),
-            now=NOW + 2 * DAY,
-        )
-
-        assert _report_json(third)['revisited']['count'] == 1
-        assert third.apply_run_id is not None
-        (healed,) = ledger.applied_actions(third.apply_run_id)
-        assert healed.planned.child_id == child
-        assert LinkImage.from_metadata(harness.mem0.payload(DF, child)) == healed.planned.post_image
-
-    @pytest.mark.asyncio
-    async def test_a_dry_run_revisit_does_not_settle_it(self, harness, ledger, tmp_path):
-        failed, _first = await _a_failed_sweep_heal(harness, ledger, tmp_path)
-        child = failed.planned.child_id
-        writes_before = harness.mem0.write_count
-        dry = await _sweep(
-            harness, ledger, tmp_path, settings=_settings(writes=True, dry_run=True),
-            filer=RecordingFiler(), now=NOW + DAY,
-        )
-        assert _report_json(dry)['revisited']['count'] == 1
-        (restaged,) = ledger.run_actions(dry.plan_run_id)
-        assert restaged.planned.child_id == child
-        assert restaged.dry_run_only
-        assert harness.mem0.write_count == writes_before
-
-        third = await _sweep(
-            harness, ledger, tmp_path, settings=_settings(writes=True), filer=RecordingFiler(),
-            now=NOW + 2 * DAY,
-        )
-
-        assert _report_json(third)['revisited']['count'] == 1
-        (record,) = ledger.run_records(third.plan_run_id)
-        assert (record.child_id, record.disposition) == (child, Disposition.ALREADY_PENDING)
-        assert third.apply_run_id is not None
-        (healed,) = ledger.applied_actions(third.apply_run_id)
-        assert healed.action_id == restaged.action_id
-        assert LinkImage.from_metadata(harness.mem0.payload(DF, child)) == healed.planned.post_image
-
-    @pytest.mark.asyncio
-    async def test_a_revisited_child_that_is_no_longer_a_link_is_settled_by_one_sweep(
-        self, harness, ledger, tmp_path,
-    ):
-        """The revisit set is bounded: a child detached since (by hand, or by a write
-        that landed late) reads as no link, records nothing and is not revisited
-        again once a complete sweep has re-read it."""
-        failed, _first = await _a_failed_sweep_heal(harness, ledger, tmp_path)
-        child = failed.planned.child_id
-        harness.mem0.payload(DF, child).pop(PARENT_ID_KEY)
-
-        second = await _sweep(
-            harness, ledger, tmp_path, settings=_settings(writes=True), filer=RecordingFiler(),
-            now=NOW + DAY,
-        )
-
-        _window_missed(second)
-        assert _report_json(second)['revisited']['count'] == 1
-        assert second.view.plan.counts.complete
-        assert ledger.run_records(second.plan_run_id) == []
-        assert ledger.run_actions(second.plan_run_id) == []
-        assert ledger.sweep_revisits(PROJECTS) == []
-
-
-async def _a_failed_sweep_heal(harness, ledger, tmp_path):
-    """Night 1, calibrated and writing, with one detach write failing: the heal
-    that failed, and night 1's report."""
-    _seed(harness)
-    record_calibration(ledger, passed=True)
-    harness.mem0.write_failures['delete_payload'] = 1
-    first = await _sweep(
-        harness, ledger, tmp_path, settings=_settings(writes=True), filer=RecordingFiler(),
-    )
-    (failed,) = [
-        row for row in ledger.run_actions(first.plan_run_id) if row.state is ActionState.FAILED
-    ]
-    assert failed.planned.action is HealAction.DETACH
-    return failed, first
