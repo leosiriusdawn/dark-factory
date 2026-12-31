@@ -376,8 +376,13 @@ and discard rows (`scripts/merge_lane_canary.py::frozen_tip_violations`), not fr
 with a new source. Task 12492 removed the main-tip sweep, whose journal lines were its only source. Main's
 colour now comes from the runs.db `main_probe` rows: every answer the contagion guard gives about bare main,
 for a failed merge verify or a failed task verify. An `inherited` answer is red for each failing module. A
-`probe_passed` answer is green for each module the probe ran. A whole-tree merge-gate pass over no known red
-ends an episode but never bounds the candidate range, because a chain that broke main passed that same gate.
+`probe_passed` answer ends an episode in each module the probe names, and so does a whole-tree merge-gate pass
+over no known red. Neither shows a SHA known green by itself: a task's probe usually runs only the test files
+that task touched, and a chain that broke main passed that same gate. So only a probe pass whose
+`probe_scope.test_scope_kinds` is exactly `full_suite` bounds the candidate range. When no such answer precedes
+a red, the range is open, and any chain landing in the 7-day lookback before the red counts. No `probe_passed`
+row in this repo's runs.db qualified as of 2026-12-31 (0 of 143), so the row over-attributes until the probe
+records which checks ran whole. The readout marks an open range.
 A probe episode differs from a sweep episode in three more ways: there is one per failing module, the evidence
 is ordered by main's landings, and a break is only seen where some verify failed. A window with no answer that
 weighed evidence about main reads "not measured", which is not a pass. Journal extracts that still hold sweep
