@@ -157,6 +157,21 @@ class SshLink:
                 kind=classify_remote_exit(rc, stderr, channel='git_push'), stderr=stderr,
             )
 
+    async def push_past_a_lock(self, target: str, *push_args: str, cwd: str | Path) -> None:
+        """:meth:`push`, tried once more when a reached host refused it.
+
+        Two roles that push to one repository can collide on ``cannot lock ref``,
+        which is classed 'gate'. A real refusal fails twice.
+        """
+        try:
+            await self.push(target, *push_args, cwd=cwd)
+        except GateUnavailable as exc:
+            if exc.kind == 'transport':
+                raise
+            logger.info('push to %r refused, retrying once: %s', self.ssh_host, exc)
+            await asyncio.sleep(REFUSED_PUSH_RETRY_DELAY_SECS)
+            await self.push(target, *push_args, cwd=cwd)
+
     async def command(self, remote_cmd: str, *, what: str, timeout_secs: float) -> str:
         """Run *remote_cmd* in the host's shell and return its stdout, or raise GateUnavailable naming *what*."""
         try:
@@ -177,6 +192,11 @@ class SshLink:
                 kind=classify_remote_exit(rc), stderr=stderr,
             )
         return stdout
+
+
+def gate_python(root: str, sha: str) -> str:
+    """The interpreter of the checkout of *sha* under the gate directory *root* on its host."""
+    return posixpath.join(root, sha, '.venv', 'bin', 'python')
 
 
 @dataclass(frozen=True)
@@ -204,7 +224,7 @@ class GateDeployment:
 
     @property
     def python(self) -> str:
-        return posixpath.join(self.checkout, '.venv', 'bin', 'python')
+        return gate_python(self.root, self.sha)
 
     async def publish(self) -> None:
         """Push the commit to the host's source repository as ``refs/gate/<sha>``.
@@ -213,23 +233,11 @@ class GateDeployment:
         has ever seen.  Near-free when the host already holds the objects.
 
         ensure-gate.sh deletes ``refs/gate/<sha>`` after every ensure, so two
-        roles publishing one sha collide on ``cannot lock ref`` (classed gate).
-        A non-transport failure is retried once: the retry finds the ref present
-        or absent, and a real refusal fails twice.
+        roles publishing one sha collide on its lock; the retry finds the ref
+        present or absent.
         """
-        target = f'{self.link.ssh_host}:{self.source}'
-        refspec = f'{self.sha}:refs/gate/{self.sha}'
-        try:
-            await self.link.push(target, refspec, cwd=self.code_checkout)
-        except GateUnavailable as exc:
-            if exc.kind == 'transport':
-                raise
-            logger.info(
-                'publish of gate sha %s to %r refused, retrying once: %s',
-                self.sha, self.link.ssh_host, exc,
-            )
-            await asyncio.sleep(REFUSED_PUSH_RETRY_DELAY_SECS)
-            await self.link.push(target, refspec, cwd=self.code_checkout)
+        await self.link.push_past_a_lock(
+            f'{self.link.ssh_host}:{self.source}', f'{self.sha}:refs/gate/{self.sha}', cwd=self.code_checkout)
 
     async def ensure(self) -> EnsureReport:
         """Have the host hold a ready checkout of the published commit; returns what its gate answered.

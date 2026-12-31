@@ -172,16 +172,24 @@ class HostBinding(ContractRecord):
     worker_root: NonBlank
     gate_root: NonBlank
     git_target: NonBlank
-    """Where this project's private request refs are pushed and fetched."""
+    """The absolute path, on the host, of this project's repository."""
 
 
 class FenceReason(StrEnum):
     CANCELLED = 'cancelled'
     CHANNEL_LOST = 'channel_lost'
+    PROTOCOL_VIOLATION = 'protocol_violation'
+    """One side refused a frame of the other."""
+    WORKER_MISMATCH = 'worker_mismatch'
+    """Another worker answered than the leased one, or for another spec or result than the journal holds."""
     LEASE_EXPIRED = 'lease_expired'
     DRAIN_TIMEOUT = 'drain_timeout'
     REVOKED = 'revoked'
     CONTROLLER_RESTARTED = 'controller_restarted'
+    DELIVERY_FAILED = 'delivery_failed'
+    """The result could not be checked or stored on the workstation."""
+    UNEXPECTED_FAILURE = 'unexpected_failure'
+    """None of the others; the detail says what it was."""
 
 
 class HoldReason(StrEnum):
@@ -271,7 +279,7 @@ class WorkspaceReady(AttemptEvent):
     input_digest: Sha256Hex
 
     def _facts(self, record: AttemptRecord, at: datetime) -> dict[str, object]:
-        _require_same_worker(record, self.worker)
+        record.require_worker(self.worker)
         _require_equal(record, 'spec_digest', self.spec_digest, record.spec_digest)
         _require_equal(record, 'input_digest', self.input_digest, record.pins.input_digest)
         return {'worker': self.worker}
@@ -373,7 +381,7 @@ class Probed(AttemptEvent):
     def _facts(self, record: AttemptRecord, at: datetime) -> dict[str, object]:
         if self.worker is None:
             return {'unanswered_probes': record.unanswered_probes + 1}
-        _require_same_worker(record, self.worker)
+        record.require_worker(self.worker)
         facts: dict[str, object] = {'unanswered_probes': 0, 'last_answer': Dated[Probed](at=at, event=self)}
         if record.started_at is None and self.process is not ProcessState.NOT_STARTED:
             # Kept beside the last answer, because a worker that crashed can later deny the start.
@@ -409,9 +417,7 @@ class ResultSealed(AttemptEvent):
         _require_equal(record, 'request', self.request, record.ref)
         _require_equal(record, 'input_digest', self.input_digest, record.pins.input_digest)
         _require_equal(record, 'base_sha', self.base_sha, record.pins.base_sha)
-        if record.sealed is not None:
-            _require_equal(
-                record, 'manifest_digest', self.manifest_digest, record.sealed.event.manifest_digest)
+        record.require_same_seal(self.manifest_digest)
         if self.never_launched and record.started_at is not None:
             raise record.refusal(
                 Refusal.MISMATCH,
@@ -555,9 +561,7 @@ class RemoteCopyReaped(AttemptEvent):
         return record.remote_copy is RemoteCopy.REAPED
 
     def _facts(self, record: AttemptRecord, at: datetime) -> dict[str, object]:
-        discarded = record.state is AttemptState.ABANDONED and self.discarded_by is not None
-        if record.remote_copy is RemoteCopy.UNSTORED and not discarded:
-            raise record.refusal(Refusal.UNPROVEN, 'the worker may hold the only copy of its work')
+        record.require_releasable(self.discarded_by)
         return {'reaped_at': at}
 
 
@@ -795,6 +799,25 @@ class AttemptRecord(ContractRecord):
             raise self.refusal(Refusal.WRONG_STATE, 'it was never held')
         return self.hold
 
+    def require_worker(self, worker: WorkerIdentity) -> None:
+        """Refuse an answer from any but the leased machine, login and factory commit."""
+        _require_equal(self, 'machine_id', worker.machine_id, self.host.machine_id)
+        _require_equal(self, 'principal', worker.principal, self.host.principal)
+        _require_equal(self, 'factory_sha', worker.factory_sha, self.pins.factory_sha)
+
+    def require_same_seal(self, manifest_digest: str | None) -> None:
+        """Refuse, once the attempt is sealed, any other result than the one it was sealed as."""
+        if self.sealed is not None:
+            _require_equal(self, 'manifest_digest', manifest_digest, self.sealed.event.manifest_digest)
+
+    def require_releasable(self, discarded_by: str | None) -> None:
+        """Refuse while the worker's copy may still be needed; *discarded_by* is the operator who gives up a lost one."""
+        if self.state not in _MOVES[RemoteCopyReaped]:
+            raise self.refusal(Refusal.WRONG_STATE, "the worker's copy cannot be released now")
+        discarded = self.state is AttemptState.ABANDONED and discarded_by is not None
+        if self.remote_copy is RemoteCopy.UNSTORED and not discarded:
+            raise self.refusal(Refusal.UNPROVEN, 'the worker may hold the only copy of its work')
+
     def refusal(self, code: Refusal, detail: str) -> LeaseRefused:
         """A refusal that names this attempt and what the journal says about it."""
         return LeaseRefused(code, (
@@ -841,12 +864,6 @@ class AttemptRecord(ContractRecord):
 def _require_equal(record: AttemptRecord, name: str, named: object, held: object) -> None:
     if named != held:
         raise record.refusal(Refusal.MISMATCH, f'{name} is {named}, expected {held}')
-
-
-def _require_same_worker(record: AttemptRecord, worker: WorkerIdentity) -> None:
-    _require_equal(record, 'machine_id', worker.machine_id, record.host.machine_id)
-    _require_equal(record, 'principal', worker.principal, record.host.principal)
-    _require_equal(record, 'factory_sha', worker.factory_sha, record.pins.factory_sha)
 
 
 def _require_no_open_effects(record: AttemptRecord) -> None:

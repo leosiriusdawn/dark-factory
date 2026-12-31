@@ -459,9 +459,12 @@ def _own_placement(spec: AgentAttemptSpec) -> CgroupPlacement:
     return worker_placement(own or '', task_id=spec.identity.task_id, role=spec.identity.role)
 
 
-def worker_identity() -> WorkerIdentity:
-    """This machine, login, boot and factory checkout. What cannot be read is an error, never a blank."""
-    checkout = resolve_code_checkout()
+def worker_identity(checkout: Path | None = None) -> WorkerIdentity:
+    """This machine, login and boot, and the commit of *checkout*, by default the one this code is in.
+
+    What cannot be read is an error, never a blank.
+    """
+    checkout = checkout or resolve_code_checkout()
     own = capture(os.getpid())
     if checkout is None or own is None:
         raise RuntimeError(f'cannot say who this worker is: checkout={checkout}, process={own}')
@@ -473,11 +476,13 @@ def worker_identity() -> WorkerIdentity:
     )
 
 
-async def _serve_stdio(args: argparse.Namespace, policy: TransportPolicy, read_fd: int, write_fd: int) -> bool:
+async def _serve_stdio(
+    args: argparse.Namespace, policy: TransportPolicy, checkout: Path | None, read_fd: int, write_fd: int,
+) -> bool:
     stream = await open_pipes(read_fd, write_fd, side=Side.WORKER, policy=policy)
     worker = AgentWorker(
         stream, WorkerStore(args.root), repository=args.repository,
-        identity=await asyncio.to_thread(worker_identity),
+        identity=await asyncio.to_thread(worker_identity, checkout),
     )
     terminating: set[asyncio.Task[None]] = set()
     loop = asyncio.get_running_loop()
@@ -503,7 +508,7 @@ def _absolute(path: str) -> Path:
     return Path(path).resolve()
 
 
-def main(argv: Sequence[str] | None = None) -> int:
+def main(argv: Sequence[str] | None = None, *, checkout: Path | None = None) -> int:
     """Serve one controller on stdin and stdout: 0 if all it asked for was settled, 1 if not."""
     parser = argparse.ArgumentParser(prog='orchestrator.agent_worker', description=main.__doc__)
     parser.add_argument('--root', type=_absolute, required=True, help='the private spool of this worker')
@@ -514,7 +519,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     policy = TransportPolicy(heartbeat_secs=args.heartbeat_secs, lease_secs=args.lease_secs)
     # At INFO, claude_runner.py logs whole CLI outputs.
     logging.basicConfig(level=logging.WARNING, stream=sys.stderr)
-    return 0 if asyncio.run(_serve_stdio(args, policy, *_claim_stdio())) else 1
+    return 0 if asyncio.run(_serve_stdio(args, policy, checkout, *_claim_stdio())) else 1
 
 
 if __name__ == '__main__':

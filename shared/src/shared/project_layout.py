@@ -23,6 +23,7 @@ __all__ = [
     'CheckoutRootError',
     'StrPath',
     'agent_attempts_db',
+    'agent_results_dir',
     'agent_transcripts_dir',
     'default_project_root',
     'escalation_queue_dir',
@@ -124,6 +125,10 @@ def landing_test_probe_db(root: StrPath) -> Path:
 
 def agent_attempts_db(root: StrPath) -> Path:
     return orchestrator_data_dir(root) / 'agent_attempts.db'
+
+
+def agent_results_dir(root: StrPath) -> Path:
+    return orchestrator_data_dir(root) / 'agent-results'
 
 
 def usage_accounts_file(root: StrPath) -> Path:

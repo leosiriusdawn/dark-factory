@@ -3,25 +3,24 @@
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import dataclasses
 import os
 import socket
 import subprocess
 import sys
 import threading
-from collections.abc import AsyncIterator, Callable
+from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
 import pytest
+from _agent_attempt_fakes import WORKER
 from _agent_worker_peer import (
     NO_INPUTS,
     PLAN_TEXT,
-    Controller,
+    InProcessWorker,
     WorkerHost,
-    connected_streams,
     input_objects,
     worker_host,
 )
@@ -53,7 +52,6 @@ from orchestrator.agent_protocol import (
     Start,
     Status,
     TransportPolicy,
-    WorkerIdentity,
 )
 from orchestrator.agent_supervision import HostProcesses
 from orchestrator.agent_worker import AgentWorker, worker_identity
@@ -62,75 +60,43 @@ from orchestrator.agent_worker_store import WorkerStore
 
 host = worker_host
 
-_IDENTITY = WorkerIdentity(machine_id='m-1', principal='df-agent', boot_id='boot-1', factory_sha='a' * 40)
 _MANIFEST, _OBJECTS = input_objects()
 _PLAN_DIGEST = _MANIFEST.entries[0].sha256
 #: Above the kernel's highest pid (PID_MAX_LIMIT), so no process or group has it.
 _NOBODYS_PID = 2**22 + 1
 
 
-class _Worker:
-    """A worker's machine that takes one connection after another."""
-
-    def __init__(self, host: WorkerHost) -> None:
-        self.host = host
-        self.root = host.root / 'spool'
-        self.find_profile: Callable[[AgentAttemptSpec], WorkerProfile] = profile_for
-        self.processes = HostProcesses()
-        self.served: bool | None = None
-        """What the worker of the last connection to end answered for its part."""
-
-    def held(self, spec: AgentAttemptSpec) -> Phase | None:
-        attempt = WorkerStore(self.root).find(RequestRef.of(spec))
-        return None if attempt is None else attempt.record().phase
-
-    @contextlib.asynccontextmanager
-    async def connection(
-        self, spec: AgentAttemptSpec, policy: TransportPolicy | None = None,
-    ) -> AsyncIterator[Controller]:
-        async with connected_streams(policy) as (ours, theirs):
-            worker = AgentWorker(
-                theirs, WorkerStore(self.root), repository=self.host.checkouts.worker, identity=_IDENTITY,
-                find_profile=self.find_profile, processes=self.processes)
-            serving = asyncio.create_task(worker.serve())
-            try:
-                yield Controller(ours, spec)
-            finally:
-                await ours.close()
-                self.served = await serving
-
-
 @pytest.fixture
-def worker(host: WorkerHost) -> _Worker:
-    return _Worker(host)
+def worker(host: WorkerHost) -> InProcessWorker:
+    return InProcessWorker(host)
 
 
 @pytest.mark.medium
 @pytest.mark.asyncio
 class TestAnAttemptBecomesReady:
-    async def test_a_request_nobody_sent_is_new(self, worker: _Worker) -> None:
+    async def test_a_request_nobody_sent_is_new(self, worker: InProcessWorker) -> None:
         async with worker.connection(worker.host.checkouts.spec()) as controller:
             status = await controller.ask()
 
         assert (status.phase, status.process) == (Phase.NEW, ProcessState.NOT_STARTED)
-        assert status.worker == _IDENTITY
+        assert status.worker == WORKER
         assert status.spec_digest is None
 
-    async def test_the_inputs_arrive_and_the_checkout_is_made(self, worker: _Worker) -> None:
+    async def test_the_inputs_arrive_and_the_checkout_is_made(self, worker: InProcessWorker) -> None:
         spec = worker.host.checkouts.spec(inputs=_MANIFEST)
         async with worker.connection(spec) as controller:
             await controller.prepare(_MANIFEST, _OBJECTS)
             ready = await controller.until(Ready)
             status = await controller.ask()
 
-        assert ready.worker == _IDENTITY
+        assert ready.worker == WORKER
         assert (ready.spec_digest, ready.input_digest) == (spec.content_digest(), _MANIFEST.content_digest())
         assert (status.phase, status.process) == (Phase.READY, ProcessState.NOT_STARTED)
         assert worker.held(spec) is Phase.READY
         [_, lane] = worker.host.worktrees()
         assert (Path(lane) / '.task' / 'plan.json').read_text() == PLAN_TEXT
 
-    async def test_an_attempt_that_starts_from_no_file_is_ready_too(self, worker: _Worker) -> None:
+    async def test_an_attempt_that_starts_from_no_file_is_ready_too(self, worker: InProcessWorker) -> None:
         spec = worker.host.checkouts.spec()
         async with worker.connection(spec) as controller:
             await controller.prepare()
@@ -139,7 +105,7 @@ class TestAnAttemptBecomesReady:
         assert ready.input_digest == NO_INPUTS.content_digest()
         assert worker.held(spec) is Phase.READY
 
-    async def test_a_corrupted_input_is_refused_and_can_be_sent_again(self, worker: _Worker) -> None:
+    async def test_a_corrupted_input_is_refused_and_can_be_sent_again(self, worker: InProcessWorker) -> None:
         spec = worker.host.checkouts.spec(inputs=_MANIFEST)
         async with worker.connection(spec) as controller:
             await controller.prepare(_MANIFEST, {_PLAN_DIGEST: PLAN_TEXT.replace('steps', 'STEPS').encode()})
@@ -154,7 +120,7 @@ class TestAnAttemptBecomesReady:
 
         assert worker.held(spec) is Phase.READY
 
-    async def test_what_a_worker_that_died_here_left_is_replaced(self, worker: _Worker) -> None:
+    async def test_what_a_worker_that_died_here_left_is_replaced(self, worker: InProcessWorker) -> None:
         spec = worker.host.checkouts.spec(inputs=_MANIFEST)
         async with worker.connection(spec) as controller:
             await controller.send(Prepare, spec=spec)
@@ -172,7 +138,7 @@ class TestAnAttemptBecomesReady:
 
         assert not (half_made / 'left-over').exists() and (half_made / 'lib.py').exists()
 
-    async def test_the_slower_of_two_connections_leaves_a_started_attempt_alone(self, worker: _Worker) -> None:
+    async def test_the_slower_of_two_connections_leaves_a_started_attempt_alone(self, worker: InProcessWorker) -> None:
         """Both send the inputs. While one looks up the profile, the other is served, and its worker dies at work."""
         spec = worker.host.checkouts.spec()
         async with worker.connection(spec) as controller:
@@ -211,11 +177,11 @@ class TestAnAttemptBecomesReady:
         assert left_by_the_agent.exists()
 
 
-def _no_sandbox(worker: _Worker, patch: pytest.MonkeyPatch) -> None:
+def _no_sandbox(worker: InProcessWorker, patch: pytest.MonkeyPatch) -> None:
     fake_sandbox_probes(patch, landlock_ok=False, bwrap_ok=False)
 
 
-def _profile_takes_nothing(worker: _Worker, patch: pytest.MonkeyPatch) -> None:
+def _profile_takes_nothing(worker: InProcessWorker, patch: pytest.MonkeyPatch) -> None:
     worker.find_profile = lambda spec: dataclasses.replace(profile_for(spec), inputs=frozenset())
 
 
@@ -231,8 +197,8 @@ class TestAnAttemptThisWorkerCannotRun:
         ({}, _no_sandbox, 'andbox'),
     ], ids=['backend', 'policy', 'task-id', 'input-kind', 'tip', 'sandbox'])
     async def test_it_is_sealed_as_never_launched_for_everyone_who_asks(
-        self, worker: _Worker, monkeypatch: pytest.MonkeyPatch, overrides: dict[str, Any],
-        arrange: Callable[[_Worker, pytest.MonkeyPatch], None] | None, named: str,
+        self, worker: InProcessWorker, monkeypatch: pytest.MonkeyPatch, overrides: dict[str, Any],
+        arrange: Callable[[InProcessWorker, pytest.MonkeyPatch], None] | None, named: str,
     ) -> None:
         spec = worker.host.checkouts.spec(**overrides)
         manifest, objects = (_MANIFEST, _OBJECTS) if 'inputs' in overrides else (NO_INPUTS, {})
@@ -248,7 +214,7 @@ class TestAnAttemptThisWorkerCannotRun:
         assert isinstance(seal.manifest.outcome, NotLaunched)
         assert named in seal.manifest.outcome.reason
         assert seal.manifest.exit_proof.evidence is ExitEvidence.NEVER_STARTED
-        assert seal.manifest.exit_proof.boot_id == _IDENTITY.boot_id
+        assert seal.manifest.exit_proof.boot_id == WORKER.boot_id
         assert (seal.manifest.head_sha, seal.manifest.outputs) == (spec.pins and spec.pins.tip_sha, ())
         assert (status.phase, status.manifest_digest) == (Phase.SEALED, seal.manifest.content_digest())
 
@@ -256,7 +222,7 @@ class TestAnAttemptThisWorkerCannotRun:
 @pytest.mark.medium
 @pytest.mark.asyncio
 class TestWhatIsRefusedOutright:
-    async def test_a_spec_for_other_factory_code_is_not_even_stored(self, worker: _Worker) -> None:
+    async def test_a_spec_for_other_factory_code_is_not_even_stored(self, worker: InProcessWorker) -> None:
         spec = worker.host.checkouts.spec(factory_sha='e' * 40)
         async with worker.connection(spec) as controller:
             await controller.send(Prepare, spec=spec)
@@ -266,7 +232,7 @@ class TestWhatIsRefusedOutright:
         assert 'factory_sha' in fault.detail
         assert worker.held(spec) is None
 
-    async def test_an_attempt_is_prepared_once(self, worker: _Worker) -> None:
+    async def test_an_attempt_is_prepared_once(self, worker: InProcessWorker) -> None:
         spec = worker.host.checkouts.spec()
         async with worker.connection(spec) as controller:
             await controller.prepare()
@@ -278,7 +244,7 @@ class TestWhatIsRefusedOutright:
         assert fault.code is FaultCode.BAD_ORDER
         assert worker.held(spec) is Phase.READY
 
-    async def test_an_object_before_its_manifest_is_refused(self, worker: _Worker) -> None:
+    async def test_an_object_before_its_manifest_is_refused(self, worker: InProcessWorker) -> None:
         spec = worker.host.checkouts.spec(inputs=_MANIFEST)
         async with worker.connection(spec) as controller:
             await controller.send(Prepare, spec=spec)
@@ -293,7 +259,7 @@ class TestWhatIsRefusedOutright:
 @pytest.mark.asyncio
 class TestACancelBeforeTheStart:
     @pytest.mark.parametrize('ready', [True, False])
-    async def test_it_settles_the_attempt_and_a_start_changes_nothing(self, worker: _Worker, ready: bool) -> None:
+    async def test_it_settles_the_attempt_and_a_start_changes_nothing(self, worker: InProcessWorker, ready: bool) -> None:
         spec = worker.host.checkouts.spec(inputs=_MANIFEST)
         async with worker.connection(spec) as controller:
             if ready:
@@ -312,7 +278,7 @@ class TestACancelBeforeTheStart:
     @pytest.mark.defect('review:15639:f47ca79578d8')
     @pytest.mark.parametrize('held', [Phase.PREPARING, Phase.READY])
     async def test_one_that_is_all_a_new_connection_says_is_answered_with_the_seal(
-        self, worker: _Worker, held: Phase,
+        self, worker: InProcessWorker, held: Phase,
     ) -> None:
         spec = worker.host.checkouts.spec(inputs=_MANIFEST)
         async with worker.connection(spec) as controller:
@@ -334,7 +300,7 @@ class TestACancelBeforeTheStart:
         assert heard == ['status', 'seal']
         assert collected == (seal.manifest, {})
 
-    async def test_one_that_comes_while_the_checkout_is_made_counts(self, worker: _Worker) -> None:
+    async def test_one_that_comes_while_the_checkout_is_made_counts(self, worker: InProcessWorker) -> None:
         spec = worker.host.checkouts.spec(inputs=_MANIFEST)
         async with worker.connection(spec) as controller:
             await controller.send(Prepare, spec=spec)
@@ -350,7 +316,7 @@ class TestACancelBeforeTheStart:
 
         assert seal.manifest.outcome == NotLaunched(reason='changed my mind')
 
-    async def test_there_is_nothing_to_cancel_in_an_unknown_attempt(self, worker: _Worker) -> None:
+    async def test_there_is_nothing_to_cancel_in_an_unknown_attempt(self, worker: InProcessWorker) -> None:
         spec = worker.host.checkouts.spec()
         async with worker.connection(spec) as controller:
             await controller.send(Cancel, reason='too early')
@@ -363,13 +329,13 @@ class TestACancelBeforeTheStart:
 @pytest.mark.medium
 @pytest.mark.asyncio
 class TestTheConnectionItself:
-    async def test_bytes_that_are_no_frame_end_it_with_nothing_stored(self, worker: _Worker) -> None:
+    async def test_bytes_that_are_no_frame_end_it_with_nothing_stored(self, worker: InProcessWorker) -> None:
         ours, theirs = socket.socketpair()
         ours.sendall(b'Welcome to host m-1!\n')
         stream = FrameStream(*await asyncio.open_connection(sock=theirs), side=Side.WORKER, policy=TransportPolicy())
 
         served = await AgentWorker(
-            stream, WorkerStore(worker.root), repository=worker.host.checkouts.worker, identity=_IDENTITY).serve()
+            stream, WorkerStore(worker.root), repository=worker.host.checkouts.worker, identity=WORKER).serve()
 
         assert served is False
         assert ours.recv(1) == b''
@@ -377,7 +343,7 @@ class TestTheConnectionItself:
         assert not (worker.root / 'attempts').exists()
 
     async def test_a_worker_whose_own_part_fails_hangs_up(
-        self, worker: _Worker, caplog: pytest.LogCaptureFixture,
+        self, worker: InProcessWorker, caplog: pytest.LogCaptureFixture,
     ) -> None:
         """An attempt under way elsewhere, and a spool that stops answering while this connection watches it."""
         spec = worker.host.checkouts.spec()
@@ -400,7 +366,7 @@ class TestTheConnectionItself:
 
     @pytest.mark.parametrize('seen', [frozenset(), frozenset({os.getpgrp(), _NOBODYS_PID})], ids=['blind', 'survivor'])
     async def test_an_abandoned_attempt_is_not_sealed_without_proof_that_it_is_over(
-        self, worker: _Worker, seen: frozenset[int],
+        self, worker: InProcessWorker, seen: frozenset[int],
     ) -> None:
         """A scan that does not even see the worker itself has not shown that nothing is left."""
         spec = worker.host.checkouts.spec()
@@ -423,7 +389,7 @@ class TestTheConnectionItself:
 
     @pytest.mark.spawns_agent_cli
     async def test_an_attempt_that_may_still_run_is_not_sealed(
-        self, worker: _Worker, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+        self, worker: InProcessWorker, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
     ) -> None:
         """Its CLI has exited, but one process it left does not end, whatever is done to it."""
         monkeypatch.setenv('CLAUDE_BINARY', str(executable(tmp_path / 'bin' / 'claude', '#!/bin/sh\nexit 1\n')))
@@ -444,7 +410,7 @@ class TestTheConnectionItself:
         assert settled.phase is Phase.SEALED
 
     @pytest.mark.timing(reason='the heartbeat interval and the lease are the behaviour under test')
-    async def test_it_shows_that_it_lives_and_gives_up_a_peer_that_does_not(self, worker: _Worker) -> None:
+    async def test_it_shows_that_it_lives_and_gives_up_a_peer_that_does_not(self, worker: InProcessWorker) -> None:
         spec = worker.host.checkouts.spec()
         async with worker.connection(spec, TransportPolicy(heartbeat_secs=0.05, lease_secs=0.5)) as controller:
             await controller.ask()
@@ -457,7 +423,7 @@ class TestTheConnectionItself:
 @pytest.mark.medium
 @pytest.mark.asyncio
 async def test_a_reap_that_fails_leaves_the_attempt_to_be_reaped_again(
-    worker: _Worker, caplog: pytest.LogCaptureFixture,
+    worker: InProcessWorker, caplog: pytest.LogCaptureFixture,
 ) -> None:
     spec = worker.host.checkouts.spec()
     repository = worker.host.checkouts.worker
@@ -490,6 +456,15 @@ def test_a_worker_says_who_it_is() -> None:
     assert identity.machine_id == Path('/etc/machine-id').read_text().strip()
     assert identity.boot_id == Path('/proc/sys/kernel/random/boot_id').read_text().strip()
     assert len(identity.factory_sha) == 40
+
+
+@pytest.mark.medium
+def test_a_worker_told_its_checkout_names_the_commit_of_that_one(host: WorkerHost) -> None:
+    checkouts = host.checkouts
+
+    identity = worker_identity(checkouts.controller)
+
+    assert identity == worker_identity().model_copy(update={'factory_sha': checkouts.tip})
 
 
 @pytest.mark.medium

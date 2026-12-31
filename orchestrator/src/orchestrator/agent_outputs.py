@@ -31,6 +31,7 @@ from shared.secret_redaction import Needle, RedactionError, redact_in_place, red
 from shared.transcript import transcript_path
 
 from orchestrator.agent_protocol import Omission, OutputEntry, OutputKind, TransportPolicy, pins_of
+from orchestrator.agent_transcripts import subagent_output, transcript_output
 from orchestrator.agent_workspace import AgentWorkspace, WorkspaceRefused
 from orchestrator.artifacts import MARKUP_OUTBOX
 
@@ -146,9 +147,9 @@ def _transcript(workspace: AgentWorkspace, _checkout: _Checkout) -> Iterator[_Ca
     transcript = transcript_path(workspace.config_dir, session_id)
     if transcript is None:
         raise _Unusable(f'session {session_id} left no transcript')
-    yield _Candidate(transcript, f'transcript/{session_id}.jsonl', workspace.worktree)
+    yield _Candidate(transcript, transcript_output(session_id), workspace.worktree)
     for subagent in _jsonl_under(transcript.with_suffix('') / 'subagents'):
-        yield _Candidate(subagent, f'transcript/{session_id}/subagents/{subagent.name}', workspace.worktree)
+        yield _Candidate(subagent, subagent_output(session_id, subagent.name), workspace.worktree)
 
 
 def _markup_outbox(workspace: AgentWorkspace, _checkout: _Checkout) -> Iterator[_Candidate]:

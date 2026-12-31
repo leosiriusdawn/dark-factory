@@ -18,12 +18,13 @@ from typing import Any
 
 from _markup_corpus import corpus_specimen
 
-__all__ = ['FakeReview', 'cli_runs', 'executable', 'install']
+__all__ = ['CLI_VERSION', 'FakeReview', 'cli_runs', 'executable', 'install']
 
 #: A measured argument the markup guard cannot repair, so verdict-tools refuses it and spools a record.
 _UNREPAIRABLE_SUMMARY: str = corpus_specimen('toolu_012YjuXbKZAMwNAo9WR4Pvjx')['value']
 
 SUMMARY = 'reviewed by the fake'
+CLI_VERSION = '2.1.302'
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -59,6 +60,7 @@ def install(path: Path, review: FakeReview) -> Path:
     behaviour = {
         **dataclasses.asdict(review),
         'summary': SUMMARY,
+        'version': CLI_VERSION,
         'leaked_summary': _UNREPAIRABLE_SUMMARY if review.leaks_markup else None,
     }
     executable(path, f'#!{sys.executable}\n{_SCRIPT}')
@@ -83,6 +85,8 @@ _SCRIPT = r'''
 import hashlib, json, os, pathlib, re, signal, subprocess, sys, time
 
 behaviour = json.loads(pathlib.Path(__file__ + '.json').read_text())
+if sys.argv[1:] == ['--version']:
+    sys.exit(print(behaviour['version'], '(Claude Code)'))
 argv, prompt = sys.argv[1:], sys.stdin.read()
 credential = os.environ.get('CLAUDE_CODE_OAUTH_TOKEN', '')
 if behaviour['ignores_sigterm']:

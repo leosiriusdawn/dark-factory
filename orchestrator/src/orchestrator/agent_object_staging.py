@@ -70,6 +70,12 @@ class ObjectStaging:
             raise ProtocolViolation(FaultCode.MISMATCHED_IDENTITY, f'object {sha256} is not one that is expected')
         self._receive(sha256, offset, data)
 
+    def discard_unfinished(self) -> None:
+        """Delete what this instance has received of objects it did not finish."""
+        self._unfinished.clear()
+        for part in self._directory.glob(f'*{self._part_suffix}'):
+            part.unlink(missing_ok=True)
+
     def _receive(self, sha256: str, offset: int, data: bytes) -> None:
         arriving = self._unfinished.get(sha256) or _Unfinished()
         if offset == 0:
@@ -82,7 +88,8 @@ class ObjectStaging:
             raise ProtocolViolation(
                 FaultCode.OVERSIZE, f'object {sha256} reaches {offset + len(data)} bytes, but was declared as {expected}')
         part = self._directory / (sha256 + self._part_suffix)
-        fd = os.open(part, os.O_WRONLY | os.O_CREAT | (os.O_APPEND if offset else os.O_TRUNC), 0o600)
+        # Later bytes never create the file: without the first ones they are not the object.
+        fd = os.open(part, os.O_WRONLY | (os.O_APPEND if offset else os.O_CREAT | os.O_TRUNC), 0o600)
         with os.fdopen(fd, 'wb') as file:
             file.write(data)
         arriving.size += len(data)

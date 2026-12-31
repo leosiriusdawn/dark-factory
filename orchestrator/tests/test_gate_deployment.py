@@ -1,28 +1,28 @@
 """Deploying one factory commit to a remote host (orchestrator/gate_deployment.py).
 
-A fake ``ssh``, first on PATH, parses its command line as the client does and
-runs the remote command on this machine under a bare "host" environment, so
-git's own ssh transport, the word quoting and ensure-gate.sh are all real.  No
-host is contacted.
+The fake ``ssh`` runs the remote command on this machine (``_fake_ssh.py``), so
+git's own ssh transport, the word quoting and ensure-gate.sh are all real.
 """
 
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import dataclasses
-import os
 import shlex
 import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 
 import pytest
+from _fake_ssh import CONNECT_REFUSED, FakeSsh, executable, install_fake_ssh
 
 from orchestrator.gate_deployment import (
     SSH_BASE_OPTS,
     GateDeployment,
     GateUnavailable,
     SshLink,
+    gate_python,
     git_ssh_config,
     run_captured,
 )
@@ -32,28 +32,6 @@ pytestmark = pytest.mark.medium
 
 _FINGERPRINT = 'a' * 64
 _PINNED = ('-o', 'KnownHostsCommand=/bin/echo a b c')
-_CONNECT_REFUSED = 'ssh: connect to host box port 22: Connection refused'
-
-# One record per call, its words NUL-separated.  A line of $SCENE/refusals,
-# "<rc> <message>", answers one call in the host's place.
-_FAKE_SSH = r'''#!/usr/bin/env bash
-set -eu
-printf '%s\0' "$@" >> "$SCENE/ssh.log"
-printf '\036' >> "$SCENE/ssh.log"
-while [[ ${1:-} == -* ]]; do
-	[[ $1 == -o ]] && shift
-	shift
-done
-shift
-if [[ -s $SCENE/refusals ]]; then
-	read -r rc message < "$SCENE/refusals"
-	sed -i 1d "$SCENE/refusals"
-	echo "$message" >&2
-	exit "$rc"
-fi
-cd "$SCENE/home"
-exec env -i HOME="$SCENE/home" PATH="$SCENE/sysbin:/usr/local/bin:/usr/bin:/bin" bash -c "$*"
-'''
 
 _FAKE_UV = f'''#!/usr/bin/env bash
 set -eu
@@ -67,12 +45,6 @@ chmod +x .venv/bin/orchestrator
 '''
 
 
-def _executable(path: Path, text: str) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(text)
-    path.chmod(0o755)
-
-
 def _git(repo: Path, *args: str) -> str:
     return subprocess.run(
         ['git', '-C', str(repo), *args], capture_output=True, text=True, check=True,
@@ -82,17 +54,8 @@ def _git(repo: Path, *args: str) -> str:
 @dataclass(frozen=True)
 class _Scene:
     root: Path
+    ssh: FakeSsh
     deployment: GateDeployment
-
-    def refuse(self, *replies: tuple[int, str]) -> None:
-        """Answer the next ssh calls with these exit statuses and stderr lines."""
-        (self.root / 'refusals').write_text(''.join(f'{rc} {message}\n' for rc, message in replies))
-
-    def ssh_calls(self) -> list[list[str]]:
-        log = self.root / 'ssh.log'
-        if not log.exists():
-            return []
-        return [call.split('\0')[:-1] for call in log.read_text().split('\036')[:-1]]
 
 
 @pytest.fixture
@@ -103,14 +66,10 @@ def scene(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> _Scene:
     _git(checkout, '-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-q', '--allow-empty', '-m', 'one')
     source = tmp_path / 'source.git'
     _git(tmp_path, 'init', '-q', '--bare', str(source))
-    (tmp_path / 'home').mkdir()
-    _executable(tmp_path / 'bin/ssh', _FAKE_SSH)
-    _executable(tmp_path / 'sysbin/uv', _FAKE_UV)
-    _executable(tmp_path / 'sysbin/orchestrator', '#!/usr/bin/env bash\nexec "${ORCH_GATE_BIN:?}" "$@"\n')
-    monkeypatch.setenv('SCENE', str(tmp_path))
-    monkeypatch.setenv('PATH', f'{tmp_path / "bin"}:{os.environ["PATH"]}')
-    monkeypatch.setattr('orchestrator.gate_deployment.REFUSED_PUSH_RETRY_DELAY_SECS', 0.0)
-    return _Scene(root=tmp_path, deployment=GateDeployment(
+    ssh = install_fake_ssh(tmp_path / 'ssh', monkeypatch)
+    executable(ssh.sysbin / 'uv', _FAKE_UV)
+    executable(ssh.sysbin / 'orchestrator', '#!/usr/bin/env bash\nexec "${ORCH_GATE_BIN:?}" "$@"\n')
+    return _Scene(root=tmp_path, ssh=ssh, deployment=GateDeployment(
         link=SshLink(ssh_host='box', run=run_captured),
         source=str(source), root=str(tmp_path / 'gates'),
         sha=_git(checkout, 'rev-parse', 'HEAD'), code_checkout=checkout,
@@ -138,6 +97,7 @@ def test_a_deployment_names_its_checkout_and_programs(scene: _Scene):
     assert deployment.checkout == checkout
     assert deployment.binary == f'{checkout}/.venv/bin/orchestrator'
     assert deployment.python == f'{checkout}/.venv/bin/python'
+    assert gate_python(deployment.root, deployment.sha) == deployment.python
 
 
 @pytest.mark.asyncio
@@ -148,7 +108,7 @@ async def test_the_links_options_reach_the_push_and_the_ensure_word_for_word(sce
     await deployment.publish()
     await deployment.ensure()
 
-    calls = scene.ssh_calls()
+    calls = scene.ssh.calls()
     assert 'git-receive-pack' in calls[0][-1]
     assert calls[-1][-1].endswith(' ensure-gate')
     for call in calls:
@@ -164,17 +124,17 @@ async def test_no_ssh_command_of_the_operators_replaces_the_links_options(scene:
 
     await dataclasses.replace(scene.deployment, link=link).publish()
 
-    [push] = scene.ssh_calls()
+    [push] = scene.ssh.calls()
     assert push[:len(link.options)] == list(link.options)
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(('refusal', 'kind'), [
-    ((255, _CONNECT_REFUSED), 'transport'),
+    ((255, CONNECT_REFUSED), 'transport'),
     ((70, 'ensure-gate: fresh gate failed its handshake'), 'gate'),
 ])
 async def test_a_failed_ensure_is_classed_and_carries_the_hosts_words(scene: _Scene, refusal, kind):
-    scene.refuse(refusal)
+    scene.ssh.refuse(refusal)
 
     with pytest.raises(GateUnavailable) as excinfo:
         await scene.deployment.ensure()
@@ -217,18 +177,18 @@ async def test_a_command_that_never_returns_is_gate(scene: _Scene, monkeypatch, 
 
 @pytest.mark.asyncio
 async def test_a_publish_refused_once_by_a_reached_host_is_retried(scene: _Scene):
-    scene.refuse((1, 'cannot lock ref'))
+    scene.ssh.refuse((1, 'cannot lock ref'))
 
     await scene.deployment.publish()
 
-    assert len(scene.ssh_calls()) == 2
+    assert len(scene.ssh.calls()) == 2
     source = Path(scene.deployment.source)
     assert _git(source, 'rev-parse', f'refs/gate/{scene.deployment.sha}') == scene.deployment.sha
 
 
 @pytest.mark.asyncio
 async def test_a_publish_refused_twice_is_gate(scene: _Scene):
-    scene.refuse((1, 'cannot lock ref'), (1, 'cannot lock ref'))
+    scene.ssh.refuse((1, 'cannot lock ref'), (1, 'cannot lock ref'))
 
     with pytest.raises(GateUnavailable, match='cannot lock ref') as excinfo:
         await scene.deployment.publish()
@@ -238,14 +198,40 @@ async def test_a_publish_refused_twice_is_gate(scene: _Scene):
 
 @pytest.mark.asyncio
 async def test_a_publish_that_never_reached_the_host_is_not_retried(scene: _Scene):
-    scene.refuse((255, _CONNECT_REFUSED))
+    scene.ssh.refuse((255, CONNECT_REFUSED))
 
     with pytest.raises(GateUnavailable) as excinfo:
         await scene.deployment.publish()
 
     assert excinfo.value.kind == 'transport'
-    assert _CONNECT_REFUSED in excinfo.value.stderr
-    assert len(scene.ssh_calls()) == 1
+    assert CONNECT_REFUSED in excinfo.value.stderr
+    assert len(scene.ssh.calls()) == 1
+
+
+_LOCK_LOST = (1, 'cannot lock ref')
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(('replies', 'pushes', 'arrives'), [
+    ((), 1, True),
+    ((_LOCK_LOST,), 2, True),
+    ((_LOCK_LOST, _LOCK_LOST), 2, False),
+    (((255, CONNECT_REFUSED),), 1, False),
+], ids=['accepted', 'refused-once', 'refused-twice', 'host-not-reached'])
+async def test_a_push_is_repeated_once_when_a_reached_host_refused_it(
+    scene: _Scene, replies: tuple[tuple[int, str], ...], pushes: int, arrives: bool,
+):
+    deployment = scene.deployment
+    scene.ssh.refuse(*replies)
+
+    pushed = deployment.link.push_past_a_lock(
+        f'box:{deployment.source}', f'{deployment.sha}:refs/pushed/one', cwd=deployment.code_checkout)
+    with contextlib.nullcontext() if arrives else pytest.raises(GateUnavailable, match=replies[-1][1]):
+        await pushed
+
+    assert len(scene.ssh.calls()) == pushes
+    held = _git(Path(deployment.source), 'for-each-ref', '--format=%(refname)')
+    assert held == ('refs/pushed/one' if arrives else '')
 
 
 def test_the_base_options_reach_git_as_one_transport_command():

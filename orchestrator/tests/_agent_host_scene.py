@@ -5,9 +5,11 @@ repository standing for the factory checkout, the operator's approved files, a
 fake provider CLI and the roster.  ``host/`` holds a login's home, its gate,
 worker and project directories, and its tools.  A fake ``ssh``, first on the
 workstation's PATH, checks the pinned host key as the client does and then
-runs the remote words under the host's environment alone.  The gate it builds
-runs the real ``agent_host_probe.main``.  So the push, ensure-gate.sh, the
-probe and the judge are real, and no host is contacted.
+runs the remote words under the host's environment alone; the words that start
+a worker go through ``_agent_frame_relay.py``.  The gate it builds runs the
+real ``agent_host_probe.main`` and ``agent_worker.main``.  So the push,
+ensure-gate.sh, the probe, the judge and the worker are real, and no host is
+contacted.
 """
 
 from __future__ import annotations
@@ -23,8 +25,11 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+import _agent_frame_relay
 import pytest
 import yaml
+from _agent_frame_relay import RelayedWorkers
+from _fake_review_cli import CLI_VERSION
 from df_pytest_child_env import workspace_child_env
 
 from orchestrator.agent_bootstrap import AgentHostProof, check_agent_host, ensure_agent_host
@@ -34,7 +39,6 @@ from orchestrator.deployed_sha import DeployedSha
 
 PROJECT_ID = 'dark_factory'
 HOST_NAME = 'box'
-CLI_VERSION = '2.1.302'
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 _HOST_KEY = 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIBoxBoxBoxBoxBoxBoxBoxBoxBoxBoxBoxBoxBoxBox'
 OTHER_HOST_KEY = _HOST_KEY.replace('Box', 'Xob')
@@ -64,6 +68,9 @@ fi
 cd "$scene/host/home"
 host_env=(HOME="$PWD" PATH="$scene/host/sysbin:/usr/local/bin:/usr/bin:/bin")
 env -i "${host_env[@]}" env >> "$scene/host/environment.log"
+if [[ $* == *' orchestrator.agent_worker '* ]]; then
+	exec env -i "${host_env[@]}" PYTHONPATH=@@PYTHONPATH@@ @@PYTHON@@ @@RELAY@@ "$scene/relay" bash -c "$*"
+fi
 exec env -i "${host_env[@]}" bash -c "$*"
 '''
 
@@ -84,13 +91,17 @@ BIN
 chmod +x .venv/bin/orchestrator .venv/bin/python
 '''
 
-# The gate's interpreter: the real probe over the gate directory. Its answer
-# is edited as host/drift.json says; the sandbox is not tried for real.
+# The gate's interpreter: the real worker, or the real probe, over the gate
+# directory. The probe's answer is edited as host/drift.json says, and it does
+# not try the sandbox for real.
 _GATE_PYTHON = '''
 import contextlib, io, json, pathlib, sys
 from orchestrator.agent_host_probe import SandboxFacts, main
 
 checkout, *words = sys.argv[1:]
+if words[:3] == ['-I', '-m', 'orchestrator.agent_worker']:
+    from orchestrator import agent_worker
+    sys.exit(agent_worker.main(words[3:], checkout=pathlib.Path(checkout)))
 assert words[:3] == ['-I', '-m', 'orchestrator.agent_host_probe'], words
 drift = json.loads(pathlib.Path(__file__).with_name('drift.json').read_text())
 confines = drift.get('confines', True)
@@ -157,6 +168,16 @@ class AgentHostScene:
         return self.root / 'workstation/factory'
 
     @property
+    def workers(self) -> RelayedWorkers:
+        """The workers started on the host, and what befalls their connections."""
+        return RelayedWorkers(self.root / 'relay')
+
+    @property
+    def project(self) -> Path:
+        """The host's bare repository of the project."""
+        return self.host / 'project.git'
+
+    @property
     def approved(self) -> Path:
         return self.root / 'workstation/approved'
 
@@ -175,7 +196,7 @@ class AgentHostScene:
             'min_free_disk_gib': 1,
             'approved_files': str(self.approved),
             'projects': {PROJECT_ID: {
-                'git_target': str(self.host / 'project.git'),
+                'git_target': str(self.project),
                 'roles': ['reviewer_comprehensive'],
                 'slots': 2,
                 'required_tools': ['sometool'],
@@ -234,7 +255,6 @@ def build_agent_host_scene(root: Path, monkeypatch: pytest.MonkeyPatch) -> Agent
     executable(approved / 'hooks/guard.sh', 'exit 0')
     (approved / 'CLAUDE.md').write_text('be good\n')
     executable(root / 'workstation/bin/agent-cli', f'echo "{CLI_VERSION} (Claude Code)"')
-    executable(root / 'workstation/bin/ssh', _FAKE_SSH.replace('@@SCENE@@', shlex.quote(str(root))))
 
     host = root / 'host'
     (host / 'work').mkdir(parents=True, mode=0o700)
@@ -244,13 +264,15 @@ def build_agent_host_scene(root: Path, monkeypatch: pytest.MonkeyPatch) -> Agent
     shutil.copytree(approved, host / 'home/.claude')
     executable(host / 'home/.local/bin/orchestrator', (_REPO_ROOT / 'scripts/deploy/agent-gate-shim.sh').read_text())
     substitutions = {
+        '@@SCENE@@': shlex.quote(str(root)), '@@RELAY@@': shlex.quote(_agent_frame_relay.__file__),
         '@@HOST@@': shlex.quote(str(host)), '@@PYTHON@@': shlex.quote(sys.executable),
         '@@PYTHONPATH@@': shlex.quote(workspace_child_env()['PYTHONPATH']),
     }
-    uv = _FAKE_UV
+    uv, ssh = _FAKE_UV, _FAKE_SSH
     for name, value in substitutions.items():
-        uv = uv.replace(name, value)
+        uv, ssh = uv.replace(name, value), ssh.replace(name, value)
     executable(host / 'sysbin/uv', uv)
+    executable(root / 'workstation/bin/ssh', ssh)
     executable(host / 'sysbin/claude', f'echo "{CLI_VERSION} (Claude Code)"')
     executable(host / 'sysbin/systemd-run', 'exit 0')
     executable(host / 'sysbin/loginctl', 'echo yes')

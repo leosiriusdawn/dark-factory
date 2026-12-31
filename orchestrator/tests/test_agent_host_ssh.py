@@ -12,8 +12,9 @@ from pathlib import Path
 import pytest
 from shared.testing_own_time import run_on_own_time
 
-from orchestrator.agent_host_ssh import agent_host_link
-from orchestrator.agent_hosts import AgentHost
+from orchestrator.agent_attempt_state import HostBinding
+from orchestrator.agent_host_ssh import agent_host_link, bound_host_link, host_binding
+from orchestrator.agent_hosts import AgentHost, AgentHostTarget
 from orchestrator.gate_deployment import SSH_BASE_OPTS, SshLink, git_ssh_config
 
 pytestmark = pytest.mark.medium
@@ -53,14 +54,19 @@ async def _unused_run(argv: list[str], *, cwd: object = None) -> tuple[int, str,
 
 
 @pytest.fixture
-def link() -> SshLink:
+def target() -> AgentHostTarget:
     host = AgentHost.model_validate({
         'ssh_host': 'box-alias', 'host_key': _HOST_KEY, 'machine_id': 'a' * 32, 'principal': 'agent',
         'worker_root': '/srv/work', 'gate_root': '/srv/gate', 'min_free_disk_gib': 1,
         'approved_files': '/srv/approved',
         'projects': {'p': {'git_target': '/srv/p.git', 'roles': ['reviewer_comprehensive'], 'slots': 1}},
     })
-    return agent_host_link('box', host, _unused_run)
+    return AgentHostTarget(name='box', host=host, project_id='p', grant=host.projects['p'])
+
+
+@pytest.fixture
+def link(target: AgentHostTarget) -> SshLink:
+    return agent_host_link(target.name, target.host, _unused_run)
 
 
 @pytest.fixture
@@ -109,3 +115,22 @@ def test_the_link_keeps_the_bounds_every_remote_ssh_has(link: SshLink):
 def test_gits_shell_reads_the_options_back_unchanged(link: SshLink):
     _, config = git_ssh_config(link.options)
     assert shlex.split(config.removeprefix('core.sshCommand=')) == ['ssh', *link.options]
+
+
+def test_a_binding_keeps_what_the_roster_said_about_the_host_and_the_project(target: AgentHostTarget):
+    binding = host_binding(target)
+
+    assert (binding.name, binding.ssh_alias, binding.server_identity) == ('box', 'box-alias', _HOST_KEY)
+    assert (binding.machine_id, binding.principal) == ('a' * 32, 'agent')
+    assert (binding.worker_root, binding.gate_root) == ('/srv/work', '/srv/gate')
+    assert binding.git_target == '/srv/p.git'
+
+
+def test_a_host_is_reached_from_its_binding_as_it_was_from_the_roster(target: AgentHostTarget, link: SshLink):
+    """The journal's copy of the binding is all there is once the roster drops the host."""
+    kept = HostBinding.model_validate_json(host_binding(target).model_dump_json())
+
+    bound = bound_host_link(kept, _unused_run)
+
+    assert bound == link
+    assert bound.argv('true') == link.argv('true')
