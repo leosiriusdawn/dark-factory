@@ -4,11 +4,12 @@ from __future__ import annotations
 
 import asyncio
 import os
+import sqlite3
 import subprocess
 import sys
 import uuid
 from collections.abc import AsyncIterator, Callable, Mapping, Sequence
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, closing
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -18,6 +19,7 @@ from fused_memory.reconciliation.reserve_step_aside import RECONCILIATION_WORK_C
 from orchestrator.event_store import EventStore, EventType
 from orchestrator.reserve_dispatch_hold import ReserveHold, ReserveHoldTick
 from orchestrator.reserve_slot_wait import SlotWait, SlotWaitOutcome, slot_wait_event_data
+from orchestrator.run_slots import run_slots_event_data
 from shared.account_reserve import ReserveEvent, WeeklyReset, WorkClass, WorkClassSource, WorkKind
 from shared.cli_result import AgentResult
 from shared.cost_store import CostStore
@@ -444,6 +446,18 @@ async def project_store_with_waits(
         cap_all_but_reserve(gate)
         await record_reserve_waits(gate, store, [_task(root.name, 'low', task_id, 'implementer') for task_id in task_ids])
     return runs_db(root)
+
+
+def record_run_slots(root: Path, slots: int, *, started_ago: timedelta = timedelta(0)) -> None:
+    """Record in *root*'s store that a process whose run loop opened *started_ago* ago has *slots* general slots."""
+    row_id = EventStore(runs_db(root), 'run-w1').emit(EventType.run_slots_opened, data=run_slots_event_data(slots))
+    assert row_id is not None
+    if not started_ago:
+        return
+    with closing(sqlite3.connect(runs_db(root))) as conn, conn:
+        (stamped,) = conn.execute('SELECT timestamp FROM events WHERE id = ?', (row_id,)).fetchone()
+        backdated = datetime.fromisoformat(stamped) - started_ago
+        conn.execute('UPDATE events SET timestamp = ? WHERE id = ?', (backdated.isoformat(), row_id))
 
 
 async def project_store_without_reserve(root: Path, tmp: Path, *, now: datetime, spent_usd: float) -> Path:

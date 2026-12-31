@@ -31,6 +31,7 @@ from allowance_reserve_report_fixtures import (
     project_store_without_reserve,
     protected_block,
     real_now,
+    record_run_slots,
     report_env,
     rotated_proxy_log,
     run_report,
@@ -57,6 +58,7 @@ class TestLocalCopies:
         assert {e.value for e in report.OrchestratorEvent} == {
             EventType.dispatch_reserve_hold.value,
             EventType.reserve_slot_wait.value,
+            EventType.run_slots_opened.value,
         }
 
     def test_store_path_is_the_project_layouts(self, tmp_path: Path):
@@ -628,6 +630,22 @@ class TestWeeklyReport:
         assert 'peak 2 waiting tasks against a slot count not recorded' in line
         assert re.search(r'against \d+ slot', line) is None
 
+    @pytest.mark.timing(reason='the report reads reserve waits the gate timed in real seconds')
+    async def test_a_store_with_no_slot_wait_is_measured_against_its_recorded_slot_count(self, tmp_path: Path):
+        gamma = tmp_path / 'gamma'
+        await project_store_with_waits(gamma, tmp_path, now=real_now(), task_ids=('t1', 't2'))
+        record_run_slots(gamma, 2)
+
+        result = run_report(['--weeks', '1', '--project-root', str(gamma)], {'HOME': str(tmp_path)})
+
+        assert result.returncode == 0, result.stdout + result.stderr
+        current = _weeks(result.stdout)[-1]
+        line = _store_line(_block(current, 'Waits per store'), gamma)
+        assert 'peak 2 waiting tasks against 2 slots' in line
+        assert 'every slot held 1 time for ' in line
+        assert 'not known without a slot count' not in line
+        assert _store_line(_block(current, 'Scheduler signals per store'), gamma).endswith('; 0 slot waits')
+
     def test_dispatch_holds_and_slot_waits_per_store(self, fleet: Fleet, fleet_report):
         current = _weeks(fleet_report.stdout)[-1]
         alpha = _store_line(_block(current, 'Scheduler signals per store'), fleet.alpha)
@@ -812,6 +830,21 @@ class TestReportStates:
         scheduler = _store_line(_block(current, 'Scheduler signals per store'), zeta)
         assert scheduler == f'{zeta}: records no scheduler events'
         assert _store_line(_block(previous, 'Waits per store'), zeta).startswith(f'{zeta}: 0 waits;')
+
+    @pytest.mark.timing(reason='the report reads reserve waits the gate timed in real seconds')
+    async def test_a_slot_count_recorded_before_the_reported_weeks_still_stands(self, tmp_path: Path):
+        zeta = tmp_path / 'zeta'
+        started_ago = timedelta(days=8)
+        await project_store_with_waits(
+            zeta, tmp_path, now=real_now(), task_ids=('t1', 't2'), started_ago=started_ago
+        )
+        record_run_slots(zeta, 3, started_ago=started_ago)
+
+        result = run_report(['--weeks', '1', '--project-root', str(zeta)], {'HOME': str(tmp_path)})
+
+        assert result.returncode == 0, result.stdout + result.stderr
+        line = _store_line(_block(_weeks(result.stdout)[-1], 'Waits per store'), zeta)
+        assert 'peak 2 waiting tasks against 3 slots; every slot held 0 times' in line
 
     def test_a_week_before_the_switch_on_is_not_active(self, fleet: Fleet, fleet_report):
         previous = _weeks(fleet_report.stdout)[0]
