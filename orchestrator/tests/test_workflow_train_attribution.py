@@ -11,7 +11,10 @@ Step-13 (RED): edge cases — tip-as-offender, un-stack conflict, advance failur
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
+import sqlite3
+from contextlib import closing
 from dataclasses import dataclass
 from pathlib import Path
 from typing import cast
@@ -20,10 +23,11 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 from _merge_queue_doubles import ResolvingMergeQueue
 from _orch_helpers import MOCK_WORKFLOW_PROJECT_ROOT, pydantic_spec
+from shared.train_merged import TrainLandingKind, TrainMerged
 
 from orchestrator.config import OrchestratorConfig
 from orchestrator.delivered_checks import DeliveredChecksBlock
-from orchestrator.event_store import EventType
+from orchestrator.event_store import EventStore, EventType
 from orchestrator.git_ops import AdvanceOutcome
 from orchestrator.merge_lane.landed_outbox import LandedOutbox, LandedRow, MergeProvenance
 from orchestrator.merge_lane.worker import (
@@ -1569,6 +1573,31 @@ class TestAttributeTrainFailurePasserDeliveredChecksGuard:
         assert call.kwargs['note'] == (
             f'train {_ATTR_TRAIN} attribution: member passed solo'
         )
+
+    async def test_each_passer_is_recorded_as_its_own_attributed_landing(self, tmp_path: Path):
+        f = _armed_attr_fixture()
+        store = EventStore(tmp_path / 'runs.db', 'run-attr')
+        f.wf.event_store = store
+
+        with patch(_ATTR_GATE_TARGET, AsyncMock(return_value=None)):
+            await _run_attribution(f)
+
+        with closing(sqlite3.connect(store.db_path)) as conn:
+            rows = conn.execute(
+                "SELECT task_id, data FROM events WHERE event_type = 'train_merged' ORDER BY id"
+            ).fetchall()
+        assert [(task_id, json.loads(data)) for task_id, data in rows] == [
+            (
+                member,
+                TrainMerged(
+                    train_id=_ATTR_TRAIN,
+                    member_task_ids=(member,),
+                    merge_commit_sha='landedsha',
+                    kind=TrainLandingKind.ATTRIBUTED,
+                ).to_event_data(),
+            )
+            for member in ('102', '103')
+        ]
 
     # --- row 3: no delivered_checks -> unchanged (the common case) --------
 
