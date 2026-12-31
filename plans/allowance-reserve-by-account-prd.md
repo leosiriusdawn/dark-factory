@@ -424,8 +424,9 @@ The gate gains a method by which a store is attached, and writes `reserve_config
 in place of writing the gate's private attribute. The memory service's curator gate, which is given its store in
 its constructor today, attaches it through the same method, so the curator store gets its row.
 
-By the orchestrator, in its event store: `dispatch_reserve_hold` (section 6.4) and `reserve_slot_wait`
-(section 6.5).
+By the orchestrator, in its event store: `dispatch_reserve_hold` (section 6.4), `reserve_slot_wait`
+(section 6.5) and `run_slots_opened`, written once per process, when its run loop opens its slot pools, with its
+general slot count (`max_concurrent_tasks`, which changes only at a restart).
 
 Calls in the release window are not recorded one by one: there the reserve serves everything, and the `invocations`
 table already has the account and cost of each call.
@@ -447,7 +448,9 @@ memory service's curator store. For each of the reserve's weeks (reset to reset)
 - spend and calls on the reserve in the protected window by project, tier, kind and role (from `reserve_served`),
   and in the release window by project (from `invocations`);
 - waits on the reserve: count and total hours by project, tier and kind; the peak number waiting at once per
-  project against its slot count, and how many times and for how long every slot was held by a waiting task;
+  project against its slot count, and how many times and for how long every slot was held by a waiting task. The
+  count is the largest that `run_slots_opened` recorded as in effect that week or, for a store from before that
+  event, the one a `reserve_slot_wait` of that week names; a week with neither says the count is not recorded;
 - ticks in which the scheduler held tasks back, and the slot waits of section 6.5, per project;
 - unclassified waits, by process, so a call site that passes no class is seen;
 - interactive requests the proxy sent to the reserve account in the week, from the proxy's log.
