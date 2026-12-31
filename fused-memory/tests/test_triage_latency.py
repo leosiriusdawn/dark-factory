@@ -115,7 +115,9 @@ class TestLatencyLog:
         finally:
             await store.close()
 
-    def test_a_clock_that_fails_drops_the_sample_and_never_raises(self, tmp_path: Path):
+    def test_a_clock_that_fails_drops_the_sample_with_a_warning_and_never_raises(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture,
+    ):
         def broken() -> Any:
             raise OSError('no clock')
 
@@ -125,6 +127,8 @@ class TestLatencyLog:
         log.note_read(log.now(), noted=True)
 
         assert log.status() == LatencyStatus(buffered=0, dropped=2)
+        warnings = [r for r in caplog.records if r.name == 'fused_memory.server.triage_latency']
+        assert [(r.levelname, 'no clock' in str(r.exc_info and r.exc_info[1])) for r in warnings] == [('WARNING', True)] * 2
 
 
 class TestTheAddMemoryTool:
@@ -175,5 +179,7 @@ class TestTheAddMemoryTool:
 
 
 def test_the_status_is_a_frozen_record():
-    with pytest.raises(dataclasses.FrozenInstanceError):
-        LatencyStatus(buffered=0, dropped=0).buffered = 1  # type: ignore[misc]
+    status = LatencyStatus(buffered=0, dropped=0)
+    for field in dataclasses.fields(status):
+        with pytest.raises(dataclasses.FrozenInstanceError):
+            setattr(status, field.name, 1)

@@ -7,6 +7,7 @@ never sees a fault from here. :meth:`LatencyLog.flush` writes the buffer to
 
 from __future__ import annotations
 
+import logging
 import time
 from collections import deque
 from collections.abc import Callable
@@ -15,6 +16,8 @@ from datetime import datetime
 from itertools import islice
 
 from fused_memory.services.triage_measurements import LatencyKind, LatencySample, TriageMeasurements
+
+logger = logging.getLogger(__name__)
 
 _MS_PER_SECOND = 1000.0
 
@@ -62,6 +65,7 @@ class LatencyLog:
         try:
             sample = LatencySample(kind, self._clock(), (self._timer() - since) * _MS_PER_SECOND)
         except Exception:  # a lost sample must not cost the request it measured
+            logger.warning('triage latency: a %s sample could not be made and is dropped', kind, exc_info=True)
             self._dropped += 1
             return
         self._buffer.append(sample)

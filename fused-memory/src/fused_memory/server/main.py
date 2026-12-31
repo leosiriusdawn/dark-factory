@@ -99,6 +99,7 @@ from fused_memory.server.markup_residue_spool import (  # noqa: E402  # debt: ta
     MarkupResidueSpool,
 )
 from fused_memory.server.read_deadline import ReadDeadline  # noqa: E402  # debt: task 10130
+from fused_memory.server.related_notes import RelatedNotes  # noqa: E402  # debt: task 10130
 from fused_memory.server.tools import (  # noqa: E402
     create_mcp_server,
     per_use_prefix_resolver,
@@ -124,7 +125,6 @@ if TYPE_CHECKING:
     from fused_memory.reconciliation.harness import ReconciliationHarness
     from fused_memory.reconciliation.sqlite_watchdog import SqliteWatchdog
     from fused_memory.server.embedded_uvicorn import EmbeddedUvicornServer
-    from fused_memory.server.related_notes import RelatedNotes
     from fused_memory.server.triage_controller import TriageController
     from fused_memory.server.triage_latency import LatencyLog
 
@@ -1445,8 +1445,6 @@ def build_related_notes(
     """
     if not config.triage_rollout.enabled:
         return None
-    from fused_memory.server.related_notes import RelatedNotes
-
     return RelatedNotes(
         journal.related_note_index_store(), memory_service,
         reads_suppressed=lambda: config.triage_rollout.suspend_related_notes, timer=latency,
