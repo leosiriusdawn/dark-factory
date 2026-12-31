@@ -30,6 +30,7 @@ if TYPE_CHECKING:
 __all__ = [
     'MAIN_PROBE_INFO_FORMAT',
     'SKIP_PATHS',
+    'AuditOutcome',
     'BaselineShadow',
     'ColdFill',
     'Corroboration',
@@ -55,7 +56,7 @@ __all__ = [
 MAIN_PROBE_INFO_FORMAT: Final = (
     'contagion_guard task=%s role=%s attempt=%d path=%s verdict=%s reason=%s main=%.10s cat=%s '
     'origin=%s probe_host=%s setup=%.1fs probe=%.1fs cold_fill=%s flake_gate=%.1fs '
-    'corroborated=%s tip_seeded=%s'
+    'corroborated=%s tip_seeded=%s audit=%s'
 )
 
 _NULL: Final = '-'
@@ -109,6 +110,23 @@ class ProbeReason(StrEnum):
     ID_DIFF_NO_FAILING_IDS = 'id_diff_no_failing_ids'
     UNITS_REPRODUCED = 'units_reproduced'
     UNITS_NOT_REPRODUCED = 'units_not_reproduced'
+    #: Main's gate pass proved every failing id green, so main was not probed (baseline_attribution.py).
+    BASELINE_ATTRIBUTED = 'baseline_attributed'
+
+
+class AuditOutcome(StrEnum):
+    """What probing main said of a red the baseline had cleared as the task's own."""
+
+    AGREED = 'agreed'
+    DISAGREED = 'disagreed'
+    INCONCLUSIVE = 'inconclusive'
+
+
+_AUDIT_BY_VERDICT: Final = {
+    ProbeVerdict.TASK_OWN: AuditOutcome.AGREED,
+    ProbeVerdict.INHERITED: AuditOutcome.DISAGREED,
+    ProbeVerdict.FAILSAFE: AuditOutcome.INCONCLUSIVE,
+}
 
 
 class CorroborationMatch(StrEnum):
@@ -278,6 +296,8 @@ class MainProbeRecord:
     duration_secs: float = 0.0
     tip_seeded: TipSeeded | None = None
     ids_wholly_in_baseline: BaselineShadow | None = None
+    #: The baseline had cleared this red, and *decision* is the probe that ran to check it.
+    audited: bool = False
 
     def __post_init__(self) -> None:
         path, verdict, reason = self.decision.path, self.decision.verdict, self.decision.reason
@@ -289,6 +309,12 @@ class MainProbeRecord:
             )
         if path.is_skip and verdict is not ProbeVerdict.FAILSAFE:
             raise ValueError(f'a skipped path is failsafe, got path={path.value} verdict={verdict.value} reason={reason}')
+        if self.audited and (path.is_skip or reason is ProbeReason.BASELINE_ATTRIBUTED):
+            raise ValueError(f'only a probe of main audits a baseline answer, got path={path.value} reason={reason}')
+
+    @property
+    def audit(self) -> AuditOutcome | None:
+        return _AUDIT_BY_VERDICT[self.decision.verdict] if self.audited else None
 
     @classmethod
     def skipped(cls, failure: ProbedFailure, path: ProbePath) -> MainProbeRecord:
@@ -364,6 +390,7 @@ class MainProbeEvent:
             'cold_fill_secs': None if cold_fill is None else cold_fill.secs,
             'flake_gate_secs': decision.flake_gate_secs,
             'cache_entry_age_secs': decision.cache_entry_age_secs,
+            'audit': None if record.audit is None else record.audit.value,
             'shadow': {
                 'corroborated': None if corroborated is None else {
                     '6h': corroborated.within_6h,
@@ -403,6 +430,7 @@ class MainProbeEvent:
             decision.flake_gate_secs or 0.0,
             _NULL if self.corroborated is None else self.corroborated.render(),
             _NULL if record.tip_seeded is None else str(record.tip_seeded.seeded),
+            _NULL if record.audit is None else record.audit.value,
         )
 
 
