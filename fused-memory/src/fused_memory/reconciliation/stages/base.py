@@ -681,6 +681,6 @@ def _find_fused_memory_server(candidates: list[Path] | None = None) -> dict:
         'command': 'uv',
         'args': [
             'run', '--project', 'fused-memory',
-            'python', '-m', 'fused_memory.server.main',
+            'python', '-m', 'fused_memory.server',
         ],
     }

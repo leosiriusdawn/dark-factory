@@ -2001,7 +2001,7 @@ class FusedMemoryConfig(BaseModel):
     server_command: list[str] = Field(
         default_factory=lambda: [
             'uv', 'run', '--project', 'fused-memory',
-            'python', '-m', 'fused_memory.server.main',
+            'python', '-m', 'fused_memory.server',
             '--transport', 'http',
         ]
     )

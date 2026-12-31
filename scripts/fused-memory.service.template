@@ -68,7 +68,7 @@ ExecStartPre=/home/leo/bin/wait-for-port.py --timeout 280 127.0.0.1:6379 127.0.0
 # embedder already serving.
 ExecStartPre=-/home/leo/bin/wait-for-port.py --timeout 5 127.0.0.1:8420
 ExecStart=__UV_PATH__ run --no-sync --project fused-memory \
-  python -m fused_memory.server.main \
+  python -m fused_memory.server \
   --transport http \
   --config __REPO_ROOT__/fused-memory/config/config.yaml
 
