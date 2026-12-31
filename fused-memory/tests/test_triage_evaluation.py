@@ -52,6 +52,7 @@ from fused_memory.maintenance.triage_audit import (
     AuditExpectations,
     AuditRefusal,
     ControlSampler,
+    RunReport,
     run_audit,
     survey_epoch,
 )
@@ -763,6 +764,62 @@ class TestMeasuredHealth:
 
         assert health.fail_open == FailOpenCounts(attempts=3, fail_opens=1)
         assert health.control_fail_open == FailOpenCounts(attempts=2, fail_opens=1)
+
+
+#: When a baseline's deciding evaluation falls, and its last scheduled audit run before it.
+DAY_SEVEN = T0 + timedelta(days=STEADY_DAYS)
+LAST_AUDIT = DAY_SEVEN - timedelta(hours=2)
+
+
+def answering() -> dict[ReaderId, ReplayReaderCall]:
+    """Both readers answering every question on the synthetic pair, whose text the default Opus HARM body misquotes."""
+    return {
+        ReaderId.OPUS: ReplayReaderCall.answering('opus', harm='opus_harm_unclear.json'),
+        ReaderId.ASTRA: ReplayReaderCall.answering('astra'),
+    }
+
+
+def throttled(reader: ReaderId) -> ReplayReaderCall:
+    """*reader* refusing every question with its recorded 429: a route fault."""
+    body = f'{reader.value}_throttled.json'
+    return ReplayReaderCall.answering(reader.value, membership=body, harm=body, rendered=body)
+
+
+async def audited(rig: Rig, calls: dict[ReaderId, ReplayReaderCall], at: datetime) -> RunReport:
+    """The rig's scheduled audit run at *at*, its readers answering on *calls*."""
+    rig.clock.now = at
+    return await run_audit(rig.deps(calls=calls), now=at, deadline=at + timedelta(hours=1))
+
+
+class TestBaselineReaders:
+    """The day-seven gate needs both blind readers proven live, and a baseline has no separation to ask them about."""
+
+    @pytest.mark.asyncio
+    @pytest.mark.defect('followup:15666:2f884a7e50eb77dd')
+    async def test_both_readers_answering_are_live_on_day_seven(self, baseline_rig):
+        report = await audited(baseline_rig, answering(), LAST_AUDIT)
+
+        inputs = await baseline_rig.inputs().collect(baseline_rig.epoch, DAY_SEVEN)
+
+        assert Component.READERS in inputs.liveness, report
+        findings = evaluate_rollout(inputs).findings
+        assert Component.READERS not in {finding.component for finding in findings}
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('failing', [
+        pytest.param({ReaderId.ASTRA: throttled(ReaderId.ASTRA)}, id='route-fault'),
+        # Its recorded HARM reply quotes a passage the synthetic pair does not contain.
+        pytest.param({ReaderId.OPUS: ReplayReaderCall.answering('opus')}, id='answer-fault'),
+    ])
+    async def test_a_failing_reader_is_not_live_on_day_seven(self, baseline_rig, failing):
+        await audited(baseline_rig, answering() | failing, LAST_AUDIT)
+
+        inputs = await baseline_rig.inputs().collect(baseline_rig.epoch, DAY_SEVEN)
+
+        assert Component.READERS not in inputs.liveness
+        assert GateFinding(
+            GateReason.MISSING_INSTRUMENTATION, component=Component.READERS,
+        ) in evaluate_rollout(inputs).findings
 
 
 # ---------------------------------------------------------------------------
