@@ -25,7 +25,7 @@ from _api_outage_sim import (
 from shared.agent_failure import AgentFailureKind, classify_agent_failure
 from shared.cli_result import is_zero_output_timeout
 
-from orchestrator.scheduler import is_transient_api_requeue
+from orchestrator.requeue_ledger import transient_api_error_status
 from orchestrator.workflow import ZERO_OUTPUT_HANG_REASON, WorkflowOutcome
 
 pytestmark = pytest.mark.medium
@@ -86,9 +86,9 @@ def _assert_row_1(ledger: BurstLedger) -> None:
             assert report.outcome == WorkflowOutcome.REQUEUED, f'{where}: outcome {report.outcome!r}'
             assert report.api_error_status == 529, f'{where}: api_error_status {report.api_error_status!r}'
             assert _API_ERROR_MARKER in report.block_reason, f'{where}: reason {report.block_reason!r}'
-            assert is_transient_api_requeue(
+            assert transient_api_error_status(
                 report.block_reason, api_error_status=report.api_error_status,
-            ), f'{where}: the scheduler does not read this report as a transient requeue'
+            ) == 529, f'{where}: the scheduler does not read this report as a transient requeue'
             assert record.cli_calls == 1, (
                 f'{where}: {record.cli_calls} CLI calls — a 5xx must leave on the first, '
                 'not feed the zero-output counter'
@@ -175,7 +175,7 @@ def _assert_row_4(ledger: BurstLedger) -> None:
     where = f'row 4: genuine control {genuine}'
     assert first.report.outcome == WorkflowOutcome.REQUEUED, f'{where}: outcome {first.report.outcome!r}'
     assert first.report.api_error_status is None, f'{where}: api_error_status {first.report.api_error_status}'
-    assert not is_transient_api_requeue(first.report.block_reason, api_error_status=None), (
+    assert transient_api_error_status(first.report.block_reason, api_error_status=None) is None, (
         f'{where}: reason reads as a transient requeue: {first.report.block_reason!r}'
     )
     assert first.cooldown is not None, f'{where}: no cooldown armed'

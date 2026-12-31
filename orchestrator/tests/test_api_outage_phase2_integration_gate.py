@@ -21,7 +21,7 @@ from shared.agent_failure import AgentFailureKind, classify_agent_failure
 from orchestrator.agents.roles import reviewers_for
 from orchestrator.digest import CategoryShare, aggregate_escalations
 from orchestrator.requeue_cause import RequeueCause
-from orchestrator.scheduler import RequeueLane, is_transient_api_requeue
+from orchestrator.requeue_ledger import RequeueLane, transient_api_error_status
 from orchestrator.server_error_failure import is_server_error_failure
 from orchestrator.workflow import WorkflowOutcome
 
@@ -84,9 +84,9 @@ def _assert_planning_and_simple_requeue(ledger: Phase2Ledger) -> None:
         assert report.requeue_cause is RequeueCause.PROVIDER_SERVER_ERROR, (
             f'{where}: requeue_cause {report.requeue_cause!r}'
         )
-        assert is_transient_api_requeue(
+        assert transient_api_error_status(
             report.block_reason, api_error_status=report.api_error_status,
-        ), f'{where}: the scheduler does not read this report as a transient requeue'
+        ) == 529, f'{where}: the scheduler does not read this report as a transient requeue'
         assert first.transient_requeue_count == 1, (
             f'{where}: transient_requeue_count {first.transient_requeue_count}'
         )
@@ -130,9 +130,9 @@ def _assert_row_7(ledger: Phase2Ledger) -> None:
     assert report.requeue_cause is RequeueCause.PROVIDER_SERVER_ERROR, (
         f'{where}: requeue_cause {report.requeue_cause!r}'
     )
-    assert is_transient_api_requeue(
+    assert transient_api_error_status(
         report.block_reason, api_error_status=report.api_error_status,
-    ), f'{where}: the scheduler does not read this report as a transient requeue'
+    ) == 529, f'{where}: the scheduler does not read this report as a transient requeue'
     assert first.transient_requeue_count == 1, (
         f'{where}: transient_requeue_count {first.transient_requeue_count}'
     )
@@ -158,7 +158,7 @@ def _assert_row_8(ledger: Phase2Ledger) -> None:
     assert report.outcome == WorkflowOutcome.BLOCKED, f'{where}: outcome {report.outcome!r}'
     assert 'without a usable verdict' in report.block_reason, f'{where}: reason {report.block_reason!r}'
     assert report.api_error_status is None, f'{where}: api_error_status {report.api_error_status!r}'
-    assert not is_transient_api_requeue(report.block_reason, api_error_status=None), (
+    assert transient_api_error_status(report.block_reason, api_error_status=None) is None, (
         f'{where}: reason reads as a transient requeue: {report.block_reason!r}'
     )
     assert first.transient_requeue_count == 0, (

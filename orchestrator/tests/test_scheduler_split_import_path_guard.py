@@ -1,11 +1,11 @@
-"""Guard: nothing under orchestrator/ imports a name the lock-table split moved
-out of ``orchestrator.scheduler`` by its old path.
+"""Guard: nothing under orchestrator/ imports a name the lock-table or the
+requeue-ledger split moved out of ``orchestrator.scheduler`` by its old path.
 
 scheduler.py still imports each of these names to use them, so the old path
 keeps resolving and no type checker objects to it. Dropping them from
 ``__all__`` (test_lock_table.py::TestModuleBoundary) only declares the
 surface; this sweep is what stops an importer from re-coupling to the
-scheduler for a lock-table, tie-break or clock name.
+scheduler for a lock-table, tie-break, clock or requeue-ledger name.
 """
 from __future__ import annotations
 
@@ -29,9 +29,15 @@ _TESTS_DIR = _ORCH_ROOT / 'tests'
 _OLD_HOME = 'orchestrator.scheduler'
 _HOME_OF = {
     'ModuleLockTable': 'orchestrator.lock_table',
+    'RequeueLane': 'orchestrator.requeue_ledger',
+    'RequeueRecord': 'orchestrator.requeue_ledger',
+    'ServerErrorRequeues': 'orchestrator.requeue_ledger',
     'id_tie_break': 'orchestrator.id_tie_break',
+    'render_retry_cap_report': 'orchestrator.requeue_ledger',
     'resolve_monotonic_time_source': 'orchestrator.time_sources',
     'resolve_wall_time_source': 'orchestrator.time_sources',
+    'transient_api_error_status': 'orchestrator.requeue_ledger',
+    'transient_requeue_cooldown': 'orchestrator.requeue_ledger',
 }
 
 

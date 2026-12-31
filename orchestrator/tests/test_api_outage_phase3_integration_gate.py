@@ -26,7 +26,7 @@ from shared.watchdog_bounds import KillRegime
 
 from orchestrator.agents.roles import reviewers_for
 from orchestrator.api_health_policy import is_api_attributed
-from orchestrator.scheduler import is_transient_api_requeue
+from orchestrator.requeue_ledger import transient_api_error_status
 from orchestrator.workflow import ZERO_OUTPUT_HANG_REASON, WorkflowOutcome
 
 pytestmark = pytest.mark.medium
@@ -283,7 +283,7 @@ def _assert_row_13a(ledger: StormLedger) -> None:
         assert (report.outcome, report.api_error_status) == (WorkflowOutcome.REQUEUED, 529), (
             f'row 13(a): the kill requeues 529, got {(report.outcome, report.api_error_status)}'
         )
-        assert is_transient_api_requeue(report.block_reason, api_error_status=529), (
+        assert transient_api_error_status(report.block_reason, api_error_status=529) == 529, (
             'row 13(a): the requeue is not transient'
         )
     assert 'blocked' not in ledger.status_writes[member], 'row 13(a): the 5xx-killed member was blocked'

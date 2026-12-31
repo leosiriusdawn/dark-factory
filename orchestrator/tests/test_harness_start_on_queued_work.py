@@ -42,7 +42,7 @@ from orchestrator.branch_stack import BaseEdge, EdgeKind, RestackTrialOutcome, S
 from orchestrator.event_store import EventType
 from orchestrator.queued_work_claim import QueuedWorkRefusal, pause_sentinel
 from orchestrator.requeue_cause import RequeueCause
-from orchestrator.scheduler import RequeueLane
+from orchestrator.requeue_ledger import RequeueLane
 from orchestrator.workflow import WorkflowOutcome
 
 pytestmark = [pytest.mark.usefixtures('code_default_config'), pytest.mark.asyncio, pytest.mark.medium]

@@ -52,8 +52,8 @@ from orchestrator.queued_work_settle import (
     UNKNOWN_CATEGORY,
     WAIT_CATEGORY,
 )
+from orchestrator.requeue_ledger import RequeueLane
 from orchestrator.run_reports import TaskReport
-from orchestrator.scheduler import RequeueLane
 from orchestrator.workflow import WorkflowOutcome
 
 pytestmark = [pytest.mark.usefixtures('code_default_config'), pytest.mark.asyncio, pytest.mark.medium]

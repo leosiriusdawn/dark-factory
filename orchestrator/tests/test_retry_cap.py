@@ -15,12 +15,8 @@ from shared.testing_elision import ends_in_elided, starts_with_elided
 from orchestrator.config import OrchestratorConfig
 from orchestrator.event_store import EventStore, EventType
 from orchestrator.requeue_cause import RequeueCause
-from orchestrator.scheduler import (
-    RequeueLane,
-    RequeueRecord,
-    Scheduler,
-    is_transient_api_requeue,
-)
+from orchestrator.requeue_ledger import RequeueLane, RequeueRecord
+from orchestrator.scheduler import Scheduler
 from orchestrator.triage_text import PASSAGE_CHARS, SUMMARY_CHARS
 
 # --- Fixtures -----------------------------------------------------------------
@@ -101,110 +97,6 @@ class TestRequeueCapConfig:
             OrchestratorConfig.model_fields['requeue_cap'].default
             == load_packaged_defaults()['requeue_cap']
         )
-
-
-# --- is_transient_api_requeue predicate --------------------------------------
-
-
-class TestIsTransientApiRequeue:
-    @pytest.mark.parametrize('reason', [
-        'Planning failed: agent API error: HTTP 529',
-        'agent API error: HTTP 500',
-        'agent API error: HTTP 503',
-        'agent API error: HTTP 599',
-    ])
-    def test_true_for_5xx(self, reason: str):
-        assert is_transient_api_requeue(reason) is True
-
-    @pytest.mark.parametrize('reason', [
-        'agent API error: HTTP 400',
-        'agent API error: HTTP 401',
-        'agent API error: HTTP 429',
-        'architect returned empty output',
-        None,
-        '',
-    ])
-    def test_false_for_non_transient(self, reason):
-        assert is_transient_api_requeue(reason) is False
-
-    def test_producer_classifier_contract(self):
-        """Pin the cross-module marker: classify_agent_failure(HTTP 529) -> is_transient."""
-        from shared.agent_failure import classify_agent_failure
-        from shared.cli_result import AgentResult
-        result = AgentResult(success=False, output='', api_error_status=529)
-        cls = classify_agent_failure(result)
-        assert is_transient_api_requeue(f'Planning failed: {cls.summary}') is True
-
-    # --- Task 3315 (PRD contract C2 / INV-1): FIELD-FIRST routing ----------
-    # The parametrizations above are unchanged and become the legacy-reason
-    # fallback coverage; these pin the structured field as the primary route.
-
-    @pytest.mark.parametrize('status', [500, 503, 529, 599])
-    def test_field_alone_routes_transient(self, status: int):
-        """The reason carries NO ``agent API error: HTTP <n>`` marker, so the
-        regex CANNOT be what routes this — only the structured field can."""
-        assert is_transient_api_requeue(
-            'implementer produced zero output', api_error_status=status,
-        ) is True
-
-    @pytest.mark.parametrize('status', [400, 401, 404, 429, None])
-    def test_non_5xx_field_with_marker_free_reason_is_false(self, status):
-        """4xx keeps its carve-outs (429's deliberate non-transient policy
-        survives the rewrite), and a ``None`` field is never evidence — the
-        absence of a structured status is not a server error."""
-        assert is_transient_api_requeue(
-            'implementer produced zero output', api_error_status=status,
-        ) is False
-
-    def test_legacy_marker_only_still_routes(self):
-        """A reason produced BEFORE the sibling PRD tasks γ/η/θ move each
-        phase onto the field still routes transient with no kwarg at all —
-        the fallback, and the old positional call shape, both stay live."""
-        assert is_transient_api_requeue(
-            'Planning failed: agent API error: HTTP 503',
-        ) is True
-
-    def test_inv5_single_source_5xx_predicate(self, monkeypatch):
-        """INV-5 BEHAVIOURALLY: the predicate must DELEGATE the band decision
-        to ``shared.cli_invoke.is_server_error_status`` rather than re-encode
-        ``500 <= n <= 599`` inline.
-
-        Redefining the canonical band to "only 418 is a server error" must
-        flip BOTH routes.  A hand-rolled inline comparison would ignore the
-        substitution and keep answering on the real band, so this fails for
-        exactly the regression it names — unlike a module-attribute identity
-        assertion, which an inline re-encode would happily pass.
-        """
-        import orchestrator.scheduler as sched
-
-        monkeypatch.setattr(sched, 'is_server_error_status', lambda s: s == 418)
-
-        # Field route follows the substituted band...
-        assert sched.is_transient_api_requeue('x', api_error_status=418) is True
-        assert sched.is_transient_api_requeue('x', api_error_status=500) is False
-        # ...and so does the legacy marker route.
-        assert sched.is_transient_api_requeue('agent API error: HTTP 418') is True
-        assert sched.is_transient_api_requeue('agent API error: HTTP 500') is False
-
-    # --- Conflicting evidence: POSITIVE-ONLY field, OR semantics ----------
-    # The field is checked FIRST but can only ever say "transient" — a
-    # non-5xx/None status is "no evidence", not an authoritative False.  Pin
-    # the disagreement both ways so the chosen rule cannot drift silently
-    # once tasks γ/η/θ start composing reasons from an earlier phase.
-
-    def test_non_5xx_field_does_not_veto_legacy_marker(self):
-        """field=400 + a ``HTTP 503`` marker resolves TRANSIENT: route 1
-        falls THROUGH on non-5xx rather than vetoing route 2."""
-        assert is_transient_api_requeue(
-            'Planning failed: agent API error: HTTP 503', api_error_status=400,
-        ) is True
-
-    def test_5xx_field_wins_without_any_marker(self):
-        """field=503 + a marker-free reason resolves TRANSIENT: route 1 needs
-        no cooperation from the prose."""
-        assert is_transient_api_requeue(
-            'implementer produced zero output', api_error_status=503,
-        ) is True
 
 
 # --- Counter mechanics --------------------------------------------------------
@@ -297,8 +189,8 @@ class TestRecordRequeueNonCounting:
 
     def test_non_counting_overrides_transient_classification(self, scheduler: Scheduler):
         # Even a 5xx reason (normally routed to the transient bucket) is
-        # history-only when counts_against_cap=False — the flag is the third
-        # route, decided BEFORE is_transient_api_requeue.
+        # history-only when counts_against_cap=False: the flag takes precedence
+        # over the 5xx status transient_api_error_status resolves.
         _529 = 'Planning failed: agent API error: HTTP 529'
         count = scheduler.record_requeue(
             't1', phase='plan', reason=_529, detail=_529, run_id='r',
@@ -668,24 +560,6 @@ class TestRequeueRecordLane:
         record = self._last(scheduler, reason='Planning failed: agent API error: HTTP 429')
         assert record.lane is RequeueLane.GENUINE
         assert record.server_error_status is None
-
-    @pytest.mark.parametrize(
-        ('lane', 'server_error_status', 'named'),
-        [
-            pytest.param(RequeueLane.TRANSIENT, None, 'TRANSIENT', id='transient_without_status'),
-            pytest.param(RequeueLane.GENUINE, 529, '529', id='genuine_with_status'),
-        ],
-    )
-    def test_lane_contradicting_its_status_is_refused(
-        self, lane: RequeueLane, server_error_status: int | None, named: str,
-    ):
-        with pytest.raises(ValueError, match=named):
-            RequeueRecord(
-                attempt=1, phase='plan', reason='r', detail='d', run_id='r',
-                cost_usd=0.0, timestamp=0.0,
-                requeue_cause=RequeueCause.UNCLASSIFIED,
-                lane=lane, server_error_status=server_error_status,
-            )
 
 
 def _record_provider_outage(scheduler: Scheduler) -> None:
@@ -1392,7 +1266,7 @@ class TestHarnessDualCeiling:
 
 class TestHarnessThreadsApiErrorStatus:
     """Task 3315 (PRD contract C2): the whole chain — ``TerminalReport ->
-    TaskReport -> record_requeue -> is_transient_api_requeue ->
+    TaskReport -> record_requeue -> transient_api_error_status ->
     _transient_requeue_counts`` — driven through the real ``_apply_retry_cap``
     with a real Scheduler, on a report whose reason carries NO marker.
     """

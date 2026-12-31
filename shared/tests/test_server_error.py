@@ -247,7 +247,7 @@ class TestClassifyInvocationServerErrorPrecedence:
 
 
 # shared/ must not import orchestrator/ (layering doctrine), so this is a
-# byte-identical LOCAL copy of orchestrator/src/orchestrator/scheduler.py's
+# byte-identical LOCAL copy of orchestrator/src/orchestrator/requeue_ledger.py's
 # ``_API_ERROR_REASON_RE``.  The scheduler's transient-requeue lane keys on this
 # marker to read the status out of block_reason, so the ``agent API error: HTTP
 # <status>`` prefix is a cross-module contract: this test pins the PRODUCING

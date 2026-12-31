@@ -172,10 +172,10 @@ class TerminalReport:
     # transient-requeue routing signal (INV-1 "structured field over regex"),
     # replacing the regex-over-prose match on the block reason — which
     # survives only as a legacy fallback in
-    # ``scheduler.transient_api_error_status``.  The thread is
+    # ``requeue_ledger.py::transient_api_error_status``.  The thread is
     # ``TerminalReport -> TaskReport ->
     # Scheduler.record_requeue(api_error_status=...) ->
-    # transient_api_error_status``.
+    # requeue_ledger.py::transient_api_error_status``.
     # PRODUCERS — the phases that SET this on a REQUEUED report — are γ
     # (execute), ι (debugfix), η (review) and θ (planning and simple_task,
     # task 3322). One BLOCKED report carries it too: an exhausted EXECUTE

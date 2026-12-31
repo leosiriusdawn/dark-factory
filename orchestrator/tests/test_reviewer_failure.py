@@ -11,6 +11,7 @@ import pytest
 from shared.cli_result import AgentResult
 
 from orchestrator.requeue_cause import RequeueCause
+from orchestrator.requeue_ledger import transient_api_error_status
 from orchestrator.reviewer_failure import (
     ReviewerFailure,
     ReviewerFailureKind,
@@ -20,7 +21,6 @@ from orchestrator.reviewer_failure import (
     should_retry_reviewer,
     triage_reviewer_errors,
 )
-from orchestrator.scheduler import is_transient_api_requeue
 
 ROLE = 'reviewer_comprehensive'
 
@@ -259,43 +259,42 @@ def _triage(results: dict[str, AgentResult]):
 _REQUEUEING_PANELS = {
     'single_5xx': (
         {ROLE: _SERVER_529},
-        RequeueCause.PROVIDER_SERVER_ERROR, 529, True,
+        RequeueCause.PROVIDER_SERVER_ERROR, 529,
     ),
     'two_5xx': (
         {'reviewer_a': _SERVER_529, 'reviewer_b': _SERVER_503},
-        RequeueCause.PROVIDER_SERVER_ERROR, 529, True,
+        RequeueCause.PROVIDER_SERVER_ERROR, 529,
     ),
     '5xx_plus_zero_work': (
         {'reviewer_a': _SERVER_529, 'reviewer_b': _zero_work(transcript_turns=0)},
-        RequeueCause.REVIEWER_TRANSIENT, 529, True,
+        RequeueCause.REVIEWER_TRANSIENT, 529,
     ),
     'zero_work_only': (
         {ROLE: _zero_work(transcript_turns=0)},
-        RequeueCause.REVIEWER_TRANSIENT, None, False,
+        RequeueCause.REVIEWER_TRANSIENT, None,
     ),
 }
 
 
 class TestTriageRequeues:
     @pytest.mark.parametrize(
-        ('panel', 'cause', 'status', 'transient_lane'),
+        ('panel', 'cause', 'status'),
         list(_REQUEUEING_PANELS.values()),
         ids=list(_REQUEUEING_PANELS),
     )
-    def test_panel_cause_status_and_lane(
+    def test_panel_cause_and_status(
         self,
         panel: dict[str, AgentResult],
         cause: RequeueCause,
         status: int | None,
-        transient_lane: bool,
     ):
         triage = _triage(panel)
         assert triage.requeue
         assert triage.requeue_cause is cause
         assert triage.api_error_status == status
-        assert is_transient_api_requeue(
+        assert transient_api_error_status(
             triage.reason, api_error_status=triage.api_error_status,
-        ) is transient_lane
+        ) == status
 
     def test_5xx_reason_names_the_status(self):
         assert 'agent API error: HTTP 529' in _triage({ROLE: _SERVER_529}).reason
