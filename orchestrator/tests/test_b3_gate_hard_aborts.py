@@ -240,7 +240,7 @@ class TestStopScanExcludesCapturedOutput:
     _NOW = datetime(2026, 6, 4, 12, 0, 0, tzinfo=UTC)
 
     _RATCHET_RED_BLOCK_REASON = (
-        'Post-merge verification failed: 1 new failing test(s) not present on main: '
+        "Post-merge verification failed: 1 new failing test(s) that did not fail in main's recorded run: "
         'tests.test_merge_lane_ratchet::test_baseline_matches_a_fresh_measurement'
         '@merge_lane_ratchet'
         '\n\n## Failure Cause\n\nFAILED tests/test_merge_lane_ratchet.py::'

@@ -1439,8 +1439,8 @@ class TestBaselineAttributionOverBlockPath:
 
 
 class TestBaselineEnrichmentNeedsACompleteBaseline:
-    """The block reason claims "not present on main" only from a baseline
-    that is complete for the branch's red modules (task 5627). A cache that
+    """The block reason claims a red "did not fail in main's recorded run" only from
+    a baseline that is complete for the branch's red modules (task 5627). A cache that
     knows other modules, or only some of the red ones, says nothing about
     the branch's ids, so the reason keeps its generic wording."""
 
@@ -1473,7 +1473,7 @@ class TestBaselineEnrichmentNeedsACompleteBaseline:
     @staticmethod
     def _assert_generic_reason(outcome: MergeOutcome | None) -> None:
         assert outcome is not None
-        assert 'not present on main' not in outcome.reason, outcome.reason
+        assert "did not fail in main's recorded run" not in outcome.reason, outcome.reason
         assert outcome.reason.startswith(
             'Post-merge verification failed: Failures: tests failed'
         ), outcome.reason
@@ -1503,7 +1503,7 @@ class TestBaselineEnrichmentNeedsACompleteBaseline:
         outcome = self._drive_sync(tmp_path, config, branch)
 
         assert outcome is not None
-        assert '1 new failing test(s) not present on main: b2' in outcome.reason, outcome.reason
+        assert "1 new failing test(s) that did not fail in main's recorded run: b2" in outcome.reason, outcome.reason
         assert 'b1' not in outcome.reason, outcome.reason
 
     def test_deferred_mode_enrichment_never_claims_a_red_is_new_on_main(
@@ -1546,7 +1546,7 @@ class TestBaselineEnrichmentNeedsACompleteBaseline:
         outcome = asyncio.run(_run())
 
         assert outcome is not None
-        assert 'not present on main' not in outcome.reason, outcome.reason
+        assert "did not fail in main's recorded run" not in outcome.reason, outcome.reason
 
 
 # ---------------------------------------------------------------------------
@@ -1726,9 +1726,9 @@ class TestTrivialPassMainRedGate:
 # ---------------------------------------------------------------------------
 # Task 3226: the human-facing half of "a SKIP is not a PASS".
 #
-# The branch-block reason enrichment cites "N new failing test(s) not present
-# on main".  "Not present on main['s failing baseline]" is true of two very
-# different populations: tests main RAN and passed (real evidence the branch
+# The branch-block reason enrichment cites "N new failing test(s) that did not
+# fail in main's recorded run".  That is true of two very different
+# populations: tests main RAN and passed (evidence the branch
 # broke them) and tests main NEVER RAN (evidence of nothing).  Counting them
 # together overstates the branch's fault in the one artifact a human actually
 # reads, so the two must be partitioned and worded distinguishably.
@@ -1792,7 +1792,7 @@ class TestBranchBlockReasonSkippedOnMainPartition:
         )
         reason = outcome.reason
 
-        assert '1 new failing test(s) not present on main' in reason, (
+        assert "1 new failing test(s) that did not fail in main's recorded run" in reason, (
             f'only the genuinely-new id may be counted as a new failure; got {reason!r}'
         )
         assert '2 new failing test(s)' not in reason, (
@@ -1833,8 +1833,8 @@ class TestBranchBlockReasonSkippedOnMainPartition:
 
         assert reason.startswith(
             'Post-merge verification failed: 1 new failing test(s) '
-            'not present on main: Y'
-        ), f'expected today wording byte-identical; got {reason!r}'
+            "that did not fail in main's recorded run: Y"
+        ), f'expected the attributable clause alone; got {reason!r}'
         assert SKIPPED_ON_MAIN_REASON_CLAUSE not in reason, (
             f'no skipped clause may appear when nothing was skipped; got {reason!r}'
         )
@@ -1852,7 +1852,7 @@ class TestBranchBlockReasonSkippedOnMainPartition:
         )
         reason = outcome.reason
 
-        assert 'new failing test(s) not present on main' not in reason, (
+        assert "new failing test(s) that did not fail in main's recorded run" not in reason, (
             f'no genuinely-new failing test may be claimed when every new id was '
             f'skipped on main; got {reason!r}'
         )
