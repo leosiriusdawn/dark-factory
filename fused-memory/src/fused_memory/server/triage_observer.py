@@ -174,10 +174,11 @@ class AuditSummary:
 
     ``settled`` holds the store's settle answers by outcome, UNENROLLED
     included. ``gaps`` holds the per-write gaps this pass newly recorded, by
-    reason. ``applied`` is False when the JOURNAL watermark moved under the
-    pass: it then records nothing, and any rows it read past the winning
-    pass's position are audited again by the next pass. A pass that read no
-    row has nothing to apply, so it reports True.
+    reason, OUT_OF_SCOPE exclusions included. ``applied`` is False when the
+    JOURNAL watermark moved under the pass: it then records nothing, and any
+    rows it read past the winning pass's position are audited again by the
+    next pass. A pass that read no row has nothing to apply, so it reports
+    True.
     """
 
     scanned: int
@@ -224,8 +225,13 @@ class _Offered:
 @dataclass(frozen=True, slots=True)
 class _Drop:
     write_op_id: str
+    project_id: str
     reason: GapReason
     at: datetime
+
+
+def _closed_drop(notice: _Offered) -> _Drop:
+    return _Drop(notice.write_op_id, notice.capture.project_id, GapReason.OBSERVER_CLOSED, notice.at)
 
 
 @dataclass(frozen=True, slots=True)
@@ -396,7 +402,7 @@ class TriageObserver:
         except asyncio.QueueFull:
             self._dropped += 1
             reason = GapReason.OBSERVER_CLOSED if self._closed else GapReason.HANDOFF_FULL
-            self._buffer_drops([_Drop(write_op_id, reason, self._clock())])
+            self._buffer_drops([_Drop(write_op_id, capture.project_id, reason, self._clock())])
         except Exception:  # the handler must never see an observer fault
             self._errors += 1
             logger.warning('triage observer: offer failed for write_op_id=%s', write_op_id)
@@ -465,7 +471,7 @@ class TriageObserver:
         self._closed = True
         in_flight = self._in_flight
         if in_flight is not None:
-            self._buffer_drops([_Drop(in_flight.write_op_id, GapReason.OBSERVER_CLOSED, in_flight.at)])
+            self._buffer_drops([_closed_drop(in_flight)])
         drainer, self._drainer = self._drainer, None
         if drainer is not None:
             drainer.cancel()
@@ -476,7 +482,7 @@ class TriageObserver:
             notice = self._queue.get_nowait()
             self._queue.task_done()
             if isinstance(notice, _Offered):
-                closing.append(_Drop(notice.write_op_id, GapReason.OBSERVER_CLOSED, notice.at))
+                closing.append(_closed_drop(notice))
             elif isinstance(notice, _LiveReport):
                 self._live_dropped += 1
             else:
@@ -528,12 +534,14 @@ class TriageObserver:
     async def _flush_drops(self) -> None:
         """Record every buffered drop in the store by its write_op_id, under the live epoch.
 
-        The buffer is taken before the first await, so a drop made meanwhile
-        waits for the next flush; the taken ids stay in ``_drops_in_flush``
-        until this flush ends, so a concurrent audit can see them. With no live
-        epoch the drops are discarded; a drop older than the epoch's arming
-        is not the epoch's. On a failure the drops not yet recorded go back
-        to the front of the buffer, and the error propagates.
+        A drop in a project outside the epoch's scope is recorded as
+        OUT_OF_SCOPE, any other under its own reason. The buffer is taken
+        before the first await, so a drop made meanwhile waits for the next
+        flush; the taken ids stay in ``_drops_in_flush`` until this flush ends,
+        so a concurrent audit can see them. With no live epoch, or one not
+        frozen yet, the drops are discarded; a drop older than the epoch's
+        arming is not the epoch's. On a failure the drops not yet recorded go
+        back to the front of the buffer, and the error propagates.
         """
         drops, self._drops = self._drops, []
         if not drops:
@@ -541,22 +549,23 @@ class TriageObserver:
         remaining = drops
         self._drops_in_flush.update(dict.fromkeys(drop.write_op_id for drop in drops))
         try:
-            epoch = await self._store.current_epoch()
-            if epoch is None or epoch.phase not in TRIAL_PHASES:
+            live = await self._live_epoch()
+            if live is None:
                 return
             by_reason: dict[GapReason, list[_Drop]] = {}
             for drop in drops:
-                if drop.at >= epoch.armed_at:
-                    by_reason.setdefault(drop.reason, []).append(drop)
+                if drop.at >= live.epoch.armed_at:
+                    reason = GapReason.OUT_OF_SCOPE if live.excludes(drop.project_id) else drop.reason
+                    by_reason.setdefault(reason, []).append(drop)
             pages = [
-                group[start:start + MAX_PAGE]
-                for group in by_reason.values()
+                (reason, group[start:start + MAX_PAGE])
+                for reason, group in by_reason.items()
                 for start in range(0, len(group), MAX_PAGE)
             ]
-            remaining = [drop for page in pages for drop in page]
-            for page in pages:
+            remaining = [drop for _reason, page in pages for drop in page]
+            for reason, page in pages:
                 await self._store.record_unenrolled(
-                    epoch.epoch_id, page[0].reason, [drop.write_op_id for drop in page], page[0].at,
+                    live.epoch.epoch_id, reason, [drop.write_op_id for drop in page], page[0].at,
                 )
                 remaining = remaining[len(page):]
         except BaseException:
@@ -751,24 +760,28 @@ class TriageObserver:
         ValueError before anything is flushed, read or settled. Adds younger
         than the settle grace wait. A known write is settled from its
         receipt; an add owed an offer with no trial is one per-write gap
-        (:func:`_row_gap` names which), counted once per write_op_id; at
-        most one per row read, so a pass's gaps always fit one page. The
-        gaps and the JOURNAL watermark covering them persist as one unit, so
-        a journal range is audited at most once and a reopen never recounts;
-        ``applied`` in the summary says whether this pass was that once.
+        (:func:`_row_gap` names which, OUT_OF_SCOPE for a project the epoch
+        excludes), counted once per write_op_id; at most one per row read, so a
+        pass's gaps always fit one page. The gaps and the JOURNAL watermark
+        covering them persist as one unit, so a journal range is audited at
+        most once and a reopen never recounts; ``applied`` in the summary says
+        whether this pass was that once.
 
-        The pass reads nothing while a dropped id is not yet recorded, and
-        stops just before a row whose write the observer still owns (handed
-        off, or its drop buffered or in a flush), so that write is audited
-        once enrolled or recorded, never counted missing first.
+        The pass reads nothing while a dropped id is not yet recorded, nor
+        while the epoch has no freeze: the watermark then stays, so its rows
+        are judged once the scope is known. It stops just before a row whose
+        write the observer still owns (handed off, or its drop buffered or in a
+        flush), so that write is audited once enrolled or recorded, never
+        counted missing first.
         """
         require_page(limit)
         await self._counted_flush('audit')
         if self._drops or self._drops_in_flush:
             return _NOTHING_AUDITED
-        epoch = await self._store.current_epoch()
-        if epoch is None or epoch.phase not in TRIAL_PHASES:
+        live = await self._live_epoch()
+        if live is None:
             return _NOTHING_AUDITED
+        epoch = live.epoch
         after = (await self._store.watermarks(epoch.epoch_id)).get(WatermarkSource.JOURNAL, 0)
         now = self._clock()
         try:
@@ -794,7 +807,7 @@ class TriageObserver:
                 outcome = (await self._store.settle(receipt)).outcome
                 if outcome is not SettleOutcome.UNKNOWN_WRITE_OP:
                     settled[outcome] += 1
-            reason = _row_gap(row, epoch, outcome)
+            reason = _row_gap(row, live, outcome)
             if reason is not None:
                 gap_ids.setdefault(reason, {})[row.write_op_id] = None
         if not read:
@@ -935,19 +948,22 @@ def _owed_offer(row: JournaledAdd, epoch: EpochState) -> bool:
     return row.category in _TRIAGED_CATEGORIES and row.created_at >= epoch.armed_at
 
 
-def _row_gap(row: JournaledAdd, epoch: EpochState, outcome: SettleOutcome | None) -> GapReason | None:
-    """The per-write gap the audited *row* is under *epoch*, or None; *outcome* None means it did not decode.
+def _row_gap(row: JournaledAdd, live: _LiveEpoch, outcome: SettleOutcome | None) -> GapReason | None:
+    """The per-write gap the audited *row* is under *live*, or None; *outcome* None means it did not decode.
 
-    Only an add owed an offer with no trial is a gap. Its row not decoding is
-    UNDECODABLE_JOURNAL_ROW (the store skips it if the write holds a trial);
-    otherwise it is MISSING_OFFER when its write_ops row landed, and
-    INTERRUPTED when it did not, since a process death or a recovery path
-    left only its intent.
+    Only an add owed an offer with no trial is a gap. In a project the epoch
+    excludes it is OUT_OF_SCOPE, whatever became of the row. In any other, its
+    row not decoding is UNDECODABLE_JOURNAL_ROW (the store skips it if the
+    write holds a trial); otherwise it is MISSING_OFFER when its write_ops row
+    landed, and INTERRUPTED when it did not, since a process death or a
+    recovery path left only its intent.
     """
     if outcome is not None and outcome is not SettleOutcome.UNKNOWN_WRITE_OP:
         return None
-    if not _owed_offer(row, epoch):
+    if not _owed_offer(row, live.epoch):
         return None
+    if live.excludes(row.project_id):
+        return GapReason.OUT_OF_SCOPE
     if outcome is None:
         return GapReason.UNDECODABLE_JOURNAL_ROW
     return GapReason.MISSING_OFFER if row.write_op_logged else GapReason.INTERRUPTED
