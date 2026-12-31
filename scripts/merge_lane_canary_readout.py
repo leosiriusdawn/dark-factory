@@ -15,9 +15,10 @@ SPEC is the shared grammar scripts/_report_stats.py::WINDOW_GRAMMAR; the dated
 STRICTLY READ-ONLY: runs.db is opened through a ``mode=ro`` URI, git is only
 read, and --out is the one file written.
 
-LOOKBACK. Red chains, retirements, submissions, chain landings and main's
-reflog are also read for the 7 days before the window, so a figure whose
-cause predates the window's start still sees it.
+LOOKBACK. Red chains, retirements, submissions, chain landings, main's reflog
+and the main-health probe's answers about main are also read for the 7 days
+before the window, so a figure whose cause predates the window's start still
+sees it.
 
 EXIT CODES: 0 the readout was written, whatever its predicates say; 3 the
 window's rows predate the D10 alpha fields, and the refusal naming them was
@@ -82,6 +83,7 @@ class WindowEvents:
     train_merged_lookback: list[Event]
     gates: list[Event]
     heartbeats: list[Event]
+    main_probe_lookback: list[Event]
 
 
 def load_window(conn: sqlite3.Connection, lo: datetime, hi: datetime) -> WindowEvents:
@@ -98,6 +100,7 @@ def load_window(conn: sqlite3.Connection, lo: datetime, hi: datetime) -> WindowE
         finalized_lookback=lookback('merge_finalized'), queued_lookback=lookback('merge_queued'),
         train_merged=window('train_merged'), train_merged_lookback=lookback('train_merged'),
         gates=window('merge_reverify_gate'), heartbeats=window('merge_heartbeat'),
+        main_probe_lookback=lookback('main_probe'),
     )
 
 
@@ -344,7 +347,8 @@ class Readout:
     gate_split: dict[canary.GateRange, int]
     frozen: canary.FrozenTipResult
     accounting: canary.AccountingTally
-    red: canary.RedEpisodes | None
+    sweep_red: canary.RedEpisodes | None
+    probe_red: canary.RedEpisodes | None
     red_starts: canary.RedStarts | None
     journal: JournalRecords
 
@@ -365,7 +369,12 @@ def compute(
     commits = canary.classify_commits(
         history.updates, {row.merge_sha for row in lookback_ledger if row.merge_sha is not None},
     )
-    red = canary.sweep_red_episodes(journal.sweeps, commits.landed_at)
+    sweep_red = canary.sweep_red_episodes(journal.sweeps, commits.landed_at)
+    probe_red = canary.probe_red_episodes(
+        canary.main_probes(events.main_probe_lookback), canary.whole_tree_gate_passes(events.verify_lookback),
+        commits.landed_at, since=lo,
+    )
+    episodes = canary.pooled_episodes(sweep_red, probe_red)
     frozen = canary.frozen_tip_violations(events.voided, events.discards, events.verify_lookback)
     accounting = canary.accounting_violations(journal.audits)
     conditionals = canary.gate_conditionals(ledger, events.gates, events.queued_lookback)
@@ -380,8 +389,8 @@ def compute(
         laptop_finished_share=canary.host_finished_share(events.heartbeats, hi, host=hosts.laptop),
         frozen_tip_violations=len(frozen.violations),
         speculation_accounting_violations=accounting.distinct_texts,
-        chain_attributed_red_main=None if red is None else canary.chain_attributed_episodes(
-            red.episodes, commits,
+        chain_attributed_red_main=None if episodes is None else canary.chain_attributed_episodes(
+            episodes, commits,
             [row.merge_sha for row in lookback_ledger if row.via_chain and row.merge_sha is not None],
         ),
         queue_to_land_p50_hours=queue.p50_hours,
@@ -397,9 +406,9 @@ def compute(
         solos=canary.post_red_chain_solos(events.verify_lookback, events.finalized_lookback, lo, hi),
         wall=canary.per_item_chain_wall(events.verify, min_items=PER_ITEM_WALL_MIN_ITEMS),
         gate_split=canary.gate_reverify_split(events.gates, history.gate_ranges, commits.classes),
-        frozen=frozen, accounting=accounting, red=red,
-        red_starts=None if red is None else canary.verifies_started_on_red(
-            red.episodes, events.verify, events.cancelled, task_starts,
+        frozen=frozen, accounting=accounting, sweep_red=sweep_red, probe_red=probe_red,
+        red_starts=None if episodes is None else canary.verifies_started_on_red(
+            episodes, events.verify, events.cancelled, task_starts,
         ),
         journal=journal,
     )
@@ -517,8 +526,9 @@ def _invariant_sections(r: Readout) -> list[str]:
 
 
 def _episode_line(ep: canary.RedEpisode) -> str:
+    seen_by = f'opened by the filed failure at {ep.opening_sha12}' if ep.module is None else f'module {ep.module}'
     return (
-        f'- first red {ep.first_red_sha12} (opened by the filed failure at {ep.opening_sha12}), '
+        f'- first red {ep.first_red_sha12} ({seen_by}), '
         f'green {ep.green_sha12 or "none"}; span [{_when(ep.start)}, {_when(ep.end)}); candidate range after '
         f'{_when(ep.candidate_after)}; {ep.red_verdicts} red verdicts'
     )
@@ -528,24 +538,51 @@ def _started_line(kind: str, s: canary.StartedOnRed) -> str:
     return f'- {kind} verifies started on red: {s.started} of {s.total} ({_pct(s.share)}), {s.failed} failed'
 
 
-def _red_section(r: Readout) -> list[str]:
-    escalations = f'- L1 escalations filed by the sweep: {", ".join(r.journal.escalations) or "none"}'
-    if r.red is None or r.red_starts is None:
-        return [
-            '## Red-main episodes', '',
-            '- red-main episodes: not measured: the journal extract holds no main-tip sweep verdict '
-            '(the sweep was retired by task 12492)',
-            escalations,
-        ]
+def _escalations_line(r: Readout) -> str:
+    return f'- L1 escalations filed by the sweep: {", ".join(r.journal.escalations) or "none"}'
+
+
+def _sweep_red_lines(r: Readout, red: canary.RedEpisodes) -> list[str]:
     unconfirmed = [v for v in r.journal.sweeps if not v.passed and v.confirmed is False]
     return [
-        '## Red-main episodes', '',
-        *(_episode_line(ep) for ep in r.red.episodes),
-        f'- episodes: {len(r.red.episodes)}; unconfirmed sweep failures: {r.red.unconfirmed}',
+        *(_episode_line(ep) for ep in red.episodes),
+        f'- episodes: {len(red.episodes)}; unconfirmed sweep failures: {red.unconfirmed}',
         *[f'  - {v.sha12} ({v.category}) at {_when(v.verdict_at)}' for v in unconfirmed],
+        _escalations_line(r),
+    ]
+
+
+def _probe_red_lines(red: canary.RedEpisodes) -> list[str]:
+    return [
+        *(_episode_line(ep) for ep in red.episodes),
+        f'- probe episodes: {len(red.episodes)}; unconfirmed: {red.unconfirmed} answers found main red another way',
+    ]
+
+
+def _red_section(r: Readout) -> list[str]:
+    heading = ['## Red-main episodes', '']
+    if r.red_starts is None:
+        return [
+            *heading,
+            '- red-main episodes: not measured: the journal extract holds no main-tip sweep verdict '
+            '(the sweep was retired by task 12492) and the window holds no main_probe answer that weighed '
+            'evidence about main',
+            _escalations_line(r),
+        ]
+    sources: list[str] = []
+    lines: list[str] = []
+    if r.sweep_red is not None:
+        sources.append('main-tip sweep (journal extract)')
+        lines += _sweep_red_lines(r, r.sweep_red)
+    if r.probe_red is not None:
+        sources.append('main-health probe (runs.db main_probe rows)')
+        lines += _probe_red_lines(r.probe_red)
+    return [
+        *heading,
+        f'- measured from: {"; ".join(sources)}',
+        *lines,
         _started_line('merge', r.red_starts.merge),
         _started_line('task', r.red_starts.task),
-        escalations,
     ]
 
 

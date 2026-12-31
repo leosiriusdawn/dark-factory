@@ -1231,8 +1231,10 @@ D12_ROWS: tuple[D12Row, ...] = (
     ),
     D12Row(
         'chain_attributed_red_main', 'chain-attributed red-main episodes', 0, Comparison.EQ0,
-        'confirmed (L1-filed) main-tip sweep episode with a chain landing after the last green and at '
-        'or before the first red swept SHA',
+        'red-main episode (an inherited main_probe answer, per failing module; or an L1-filed main-tip '
+        'sweep failure in a journal extract from before task 12492) with a chain landing after the last '
+        'green swept or probed SHA and at or before the first red one; a merge-gate pass ends an episode '
+        'but never bounds that range',
         '—', chain_traced=True,
     ),
     D12Row(
