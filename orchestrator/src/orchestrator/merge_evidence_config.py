@@ -1,11 +1,14 @@
-"""The ``merge_evidence`` config file: scanning, batch caps, batch-state checkpoints and the batch rule's rates."""
+"""The ``merge_evidence`` config file: scanning and its member command, batch caps, batch-state checkpoints and the batch rule's rates."""
 from __future__ import annotations
 
+import shlex
 from typing import Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 ScanMode = Literal['off', 'on', 'auto']
+
+_MEMBER_PLACEHOLDER = '{member}'
 
 
 class MergeEvidenceConfig(BaseModel):
@@ -33,6 +36,15 @@ class MergeEvidenceConfig(BaseModel):
     scan_tree_budget_secs: float = Field(
         default=600, gt=0,
         description="Seconds one scanned tree may take before the supervisor abandons the scan; task sigma2.",
+    )
+    scan_member_command: str | None = Field(
+        default=None,
+        description=(
+            "Shell command that runs one named member of the project's run-all suite in a scanned tree, "
+            'where {member} stands unquoted for its name, e.g. "ONLY={member} bash suite/run_all.sh". '
+            'It must run only that member and write the run-all records to the verify event channel. '
+            'Unset, a red that names only members takes the fallback.'
+        ),
     )
     max_fresh: int = Field(
         default=12, ge=1,
@@ -70,3 +82,20 @@ class MergeEvidenceConfig(BaseModel):
         default=0.05, gt=0,
         description='The starting cost of one scanned tree, as a share of a verify (tasks beta1/beta2).',
     )
+
+    @field_validator('scan_member_command')
+    @classmethod
+    def _names_its_member(cls, command: str | None) -> str | None:
+        if command is not None and _MEMBER_PLACEHOLDER not in command:
+            raise ValueError(f'must hold {_MEMBER_PLACEHOLDER}, or it runs the same thing for every member')
+        return command
+
+    @property
+    def scans_members(self) -> bool:
+        return self.scan_member_command is not None
+
+    def member_command(self, member: str) -> str | None:
+        """The shell command that runs only ``member``; None when the project configures none."""
+        if self.scan_member_command is None:
+            return None
+        return self.scan_member_command.replace(_MEMBER_PLACEHOLDER, shlex.quote(member))
