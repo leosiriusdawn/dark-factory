@@ -411,18 +411,27 @@ returns the first failure, and the project's own rules, its retries included, de
    A second divergence of the same kind keeps both; one of another kind replaces the pin. Either way the pin's
    days of holding, and its week without a recording, start again. While its task is open, a second divergence of
    the same kind belongs to that task. One later than the task's closing needs a new filing, because the fix did
-   not hold. The pin alone cannot tell the two apart: leaf E2 does, by comparing the pin's last divergence with
-   the closing time it reads.
+   not hold. Filing tells the two apart by comparing the pin's last divergence with the closing time it reads,
+   and at once clears the task of a pin that needs a new one. The task store keeps no closing time: a closed
+   task's last write stands for it, which is never earlier, so a pin can lift late but not early, and filing
+   itself writes to no closed task. A pin whose task was created and closed before filing read its ticket gets
+   that task too, and is then judged the same way.
 3. A task is filed for an agent to debug and fix at the root, carrying the kind, the recording's trace and the
-   failing run's, or which of them does not exist. One open task per kind and program or script.
+   failing run's, or which of them does not exist. One open task per kind and program or script. The traces are
+   what each side observed. The task tells how they differ, within a bound, and names a file with both whole,
+   which the dispatcher writes before the pin, under `data/verify_cache/divergences/` of the project it verifies.
+   Each such file holds the latest divergence of one kind and program, and goes when no pin is of it.
 
 A pin lifts when its task is closed, done or cancelled, and since then either its subject's recordings have held
 for a day without a divergence, or a week has passed in which the subject had no recording at all: the test was
 removed or renamed, or it can no longer be recorded. The day is counted by checks, so silence is not taken for
 holding: a run finds that the recording held at least a day after the closing, and at least a day after the
 first that did since the last divergence. A unit's pin looks at unit recordings, a program's at build
-recordings. If filing fails, the pin stays and filing is tried again with the next report. `units status` prints
-each pin's age.
+recordings. `units status` prints each pin's age.
+
+Filing starts from the pins without a task, after every complete report, in the background: no verdict waits for
+the task server. If it fails, the pin stays and filing is tried again with the next report. A submission the
+curator refused is made again after a day.
 
 **log to on.** One function decides, after each report, from rows in the registry. All of these must hold:
 - in the *clean period*, which is at least 24 hours long, no missed input and no wrong build in the class. A
@@ -460,10 +469,14 @@ as *unavailable*, never as passed.
 it to `log`, and the clean period starts again. So does an inhibition. The third return in 30 days also raises
 one level-1 escalation; the class may still turn itself on again.
 
-**Storms.** At most ten tasks a day per class. The rest are listed in one summary task; their pins refer to it
-and lift by the same rule. If more than 1% of a class and at least three units are pinned, or the cap is reached
-twice in a week, one level-1 escalation is raised and the class is inhibited until fewer are pinned and a week
-has passed without the cap.
+**Storms.** At most ten tasks a day per class, over both projects of the table. The rest are listed in one
+summary task, or in one for each of the two when both have some left over; their pins refer to it and lift by
+the same rule. What a summary lists waits for that summary's ticket, on a later day too, and gets no task of its
+own meanwhile. A later divergence of a listed kind and program belongs to it while it is open. When the curator
+folds a summary into another open task, that task is the summary, and the list is added to its text without
+replacing any. A summary that has closed lists no more: what is over the ten after that goes into a new one. If
+more than 1% of a class and at least three units are pinned, or the cap is reached twice in a week, one level-1
+escalation is raised and the class is inhibited until fewer are pinned and a week has passed without the cap.
 
 **Telling Leo.** A change of a class's state files one record at level 2, the only level that reaches Leo, with the
 counts it rests on. It asks for nothing and can be closed unread.

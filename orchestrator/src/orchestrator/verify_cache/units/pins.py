@@ -2,9 +2,10 @@
 A8.6).
 
 A pinned unit, or for a wrong build a pinned program, always builds and runs, and is recorded and
-compared, but never replays. pinned_by gives the pin a divergence leaves on its subject, and lifts
-says whether a pin may be removed. Both are pure: store.py applies them inside its transactions,
-persists the types here, and keeps each pin's history as recordings are admitted and hold.
+compared, but never replays. pinned_by gives the pin a divergence leaves on its subject,
+needs_new_filing says whether its task's fix did not hold, and lifts whether it may be removed. All are
+pure: store.py applies them inside its transactions, persists the types here, and keeps each pin's
+history as recordings are admitted and hold.
 """
 from __future__ import annotations
 
@@ -104,15 +105,21 @@ class Pin:
 
 def pinned_by(divergence: Divergence, earlier: Pin | None, now: datetime) -> Pin:
     """The pin *divergence* leaves at *now* on its subject, whose pin until now is *earlier*. A
-    divergence of the pin's own kind keeps the task and the date, also when that task has closed: whether
-    it needs a new filing is for the caller that reads the closing time to say, from last_divergence. One
-    of another kind replaces them. Either starts the history again."""
+    divergence of the pin's own kind keeps the task and the date, also when that task has closed, since
+    only needs_new_filing is given the closing time. One of another kind replaces them. Either starts the
+    history again."""
     history = PinHistory(diverged_at=now)
     if earlier is not None and earlier.divergence is divergence.kind:
         return replace(earlier, history=history)
     return Pin(
         subject_kind_of(divergence.kind), divergence.subject, divergence.unit_class, divergence.kind, None, now, history,
     )
+
+
+def needs_new_filing(pin: Pin, closed_at: datetime | None) -> bool:
+    """Whether *pin* diverged after its task closed at *closed_at* (None: it is open): its fix did not
+    hold, so the divergence is not that task's (A8.6)."""
+    return closed_at is not None and pin.last_divergence > closed_at
 
 
 def lifts(pin: Pin, closed_at: datetime | None, *, has_recording: bool, now: datetime) -> bool:

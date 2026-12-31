@@ -25,7 +25,7 @@ import sqlite3
 from collections import Counter
 from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, replace
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from enum import StrEnum
 from pathlib import Path
 from types import MappingProxyType
@@ -59,6 +59,7 @@ from orchestrator.verify_cache.units.pins import (
     PinSubject,
     TaskRef,
     lifts,
+    needs_new_filing,
     pinned_by,
     subject_kind_of,
 )
@@ -72,6 +73,8 @@ _CHUNK = 500
 #: How many recordings one unit keeps, the most recent by run (A8.12 item 2): enough for a few
 #: hosts with different libraries to keep theirs side by side.
 RECORDINGS_PER_UNIT = 4
+#: For how long a class record keeps the number of tasks a day filed: the storm rule looks back a week.
+FILINGS_KEPT = timedelta(days=7)
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS test_unit_contents (
@@ -412,10 +415,24 @@ class TestUnitStore:
         await self._call(lambda conn: _note_on_pins(conn, subject_kind, held, lambda history: replace(
             history, held_since=history.held_since or now, held_at=now)))
 
+    async def refer_pins(self, task: TaskRef, pins: Iterable[Pin]) -> None:
+        """Give *task* to each of *pins* that is still there, of the kind it was read as and unfiled. No
+        pins opens no store."""
+        read = {(pin.subject_kind, pin.subject, pin.divergence) for pin in pins}
+        if read:
+            await self._call(lambda conn: _refer_pins(conn, task, read))
+
+    async def release_pins(self, closed_at: Mapping[TaskRef, datetime]) -> tuple[Pin, ...]:
+        """Clear the task of every pin that needs a new filing, *closed_at* giving the instant each closed
+        task closed; those pins, now unfiled."""
+        released = await self._call(lambda conn: _release_pins(conn, closed_at))
+        if released:
+            logger.info('verify_cache.units.release %s', ' '.join(pin.subject for pin in released))
+        return released
+
     async def lift_pins(self, closed_at: Mapping[TaskRef, datetime]) -> tuple[Pin, ...]:
         """Remove and return every pin that lifts now, *closed_at* giving the instant each closed task
-        closed; a pin with no task, or whose task it does not name, stays. Leaf E2 calls it with the
-        closing times the task stores give."""
+        closed; a pin with no task, or whose task it does not name, stays."""
         now = self._clock()
         lifted = await self._call(lambda conn: _lift_pins(conn, closed_at, now))
         if lifted:
@@ -444,6 +461,12 @@ class TestUnitStore:
         """Write *record*, replacing the class's earlier one."""
         now = self._clock()
         await self._call(lambda conn: _write_class_record(conn, record, now))
+
+    async def count_filed(self, unit_class: TestUnitClass, day: date, filed: int) -> None:
+        """Add *filed* tasks to those *unit_class* filed on *day*, and drop the days FILINGS_KEPT before it.
+        A class with no record starts one, in log, whose clean period begins now."""
+        now = self._clock()
+        await self._call(lambda conn: _count_filed(conn, unit_class, day, filed, now))
 
     async def class_records(self) -> Mapping[TestUnitClass, ClassRecord]:
         return await self._call(_class_records)
@@ -852,6 +875,24 @@ def _note_on_pins(
             _write_pin(conn, replace(pin, history=change(pin.history)))
 
 
+def _refer_pins(
+    conn: sqlite3.Connection, task: TaskRef, read: Collection[tuple[PinSubject, str, DivergenceKind]],
+) -> None:
+    for pin in _pins(conn):
+        if pin.task is None and (pin.subject_kind, pin.subject, pin.divergence) in read:
+            _write_pin(conn, replace(pin, task=task))
+
+
+def _release_pins(conn: sqlite3.Connection, closed_at: Mapping[TaskRef, datetime]) -> tuple[Pin, ...]:
+    released = tuple(
+        replace(pin, task=None) for pin in _pins(conn)
+        if pin.task is not None and needs_new_filing(pin, closed_at.get(pin.task))
+    )
+    for pin in released:
+        _write_pin(conn, pin)
+    return released
+
+
 def _lift_pins(conn: sqlite3.Connection, closed_at: Mapping[TaskRef, datetime], now: datetime) -> tuple[Pin, ...]:
     cutoff = now - RECORDING_MAX_AGE
     lifted = tuple(
@@ -931,6 +972,19 @@ def _write_class_record(conn: sqlite3.Connection, record: ClassRecord, now: date
             now.isoformat(),
         ),
     )
+
+
+def _count_filed(
+    conn: sqlite3.Connection, unit_class: TestUnitClass, day: date, filed: int, now: datetime,
+) -> None:
+    record = _class_records(conn).get(unit_class) or ClassRecord(
+        unit_class, ClassState.LOG, state_since=now, period_start=now, merge_verifies=0, checks=0,
+        missed_inputs=(), returns_to_log=(), filings=(), inhibition=None,
+    )
+    counts = {filing.day: filing.filed for filing in record.filings if filing.day >= day - FILINGS_KEPT}
+    counts[day] = counts.get(day, 0) + filed
+    filings = tuple(FilingDay(on, counts[on]) for on in sorted(counts))
+    _write_class_record(conn, replace(record, filings=filings), now)
 
 
 def _class_records(conn: sqlite3.Connection) -> Mapping[TestUnitClass, ClassRecord]:

@@ -833,11 +833,19 @@ such a session does not make a pass run again. `divergences` counts, by kind
 (`verify_cache/units/documents.py::DivergenceKind`), how often what a recording
 said and what a run did came apart: each such unit, or for `wrong_build` the
 program, is evicted and pinned by the time the next verify starts, and
-`verify-cache units status` prints the pin. The field is
-null for a verdict with no session record, a remote one included, and absent
-from rows written before the field. The verdict's complete test-unit reports
-are admitted to the store citing this row, since an implement-phase red writes
-no `workflow_verify` row.
+`verify-cache units status` prints the pin with the task filed for it. A task
+goes into dark-factory or into the project, by its kind (A8.6 of
+`plans/verify-result-cache-prd-a8-recorded-runs.md`), in the background. A pin
+that stays `not filed` has its reason in the orchestrator's log, as one of four
+warnings: `verify_cache.units.not_filed` (its task was not filed, or its ticket
+is not decided yet), `verify_cache.units.no_dark_factory_root` (dark-factory's
+checkout was not found), `verify_cache.units.not_listed` (the day's summary
+could not be told of it, or has closed, and the next pass files another) and
+`verify_cache.units.filing_failed` (the whole pass raised). The field is null
+for a verdict with no session record, a remote one included, and absent from
+rows written before the field. The verdict's complete test-unit reports are
+admitted to the store citing this row, since an implement-phase red writes no
+`workflow_verify` row.
 
 `task_verify_green_after_red` (`GreenAfterRed.event_data`) carries
 `green_event_id` (the green `workflow_verify` row), `red_event_id`, `red_sha`,

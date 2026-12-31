@@ -3,15 +3,17 @@
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import json
 from collections.abc import Sequence
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 
 import pytest
 from _fake_task_server import FakeTaskServer
 from shared.finding_area import load_area_map
 from shared.finding_key import finding_key
+from shared.task_statuses import TERMINAL, TaskStatus
 from shared.testing_sockets import refused_port
 
 from orchestrator.verify_cache.defect_filing import (
@@ -28,6 +30,9 @@ from orchestrator.verify_cache.defect_filing import (
     Instrument,
     RunRecordUnreadable,
     Severity,
+    TaskStore,
+    TestUnitDaySite,
+    TestUnitSite,
     check_attempt,
     file_rows,
     read_run_record,
@@ -35,6 +40,7 @@ from orchestrator.verify_cache.defect_filing import (
     run_record_path,
     severity_of,
 )
+from orchestrator.verify_cache.modes import TestUnitClass
 
 pytestmark = pytest.mark.medium
 
@@ -216,6 +222,9 @@ class TestSeverity:
         (DefectTable.COST_CLASS_GROWTH, 29.9, Severity.LOW),
         (DefectTable.COST_CLASS_GROWTH, 30.0, Severity.MEDIUM),
         (DefectTable.COST_CLASS_GROWTH, 300.0, Severity.HIGH),
+        (DefectTable.TEST_UNIT_MISSED_INPUT, 0.0, Severity.HIGH),
+        (DefectTable.TEST_UNIT_WRONG_BUILD, 0.0, Severity.HIGH),
+        (DefectTable.TEST_UNIT_UNSTABLE_RESULT, 0.0, Severity.MEDIUM),
     ])
     def test_the_time_band_is_raised_to_the_table_floor(
         self, table: DefectTable, seconds: float, severity: Severity,
@@ -244,15 +253,25 @@ class TestInstrument:
             'kind:census-working-directory',
             'kind:census-home-and-git',
             'kind:cost-class-growth',
+            'kind:test-unit-missed-input',
+            'kind:test-unit-unstable-observations',
+            'kind:test-unit-unclassified',
+            'kind:test-unit-unstable-result',
+            'kind:test-unit-wrong-build',
+            'kind:test-unit-shared-path',
+            'kind:test-unit-cache-storm',
+            'kind:test-unit-project-storm',
         ]
 
     def test_the_growth_table_belongs_to_the_cost_class_cadence(self) -> None:
         assert DefectTable.COST_CLASS_GROWTH.instrument is Instrument.COST_CLASS_CADENCE
         assert Instrument.COST_CLASS_CADENCE.value == 'cost-class-cadence'
 
-    def test_only_the_cadence_files_a_key_again_after_its_task_is_done(self) -> None:
-        assert {i: i.refiles_done for i in Instrument} == {
-            Instrument.REPORT: False, Instrument.CENSUS: False, Instrument.COST_CLASS_CADENCE: True,
+    def test_an_instrument_says_after_which_statuses_of_its_tasks_it_files_a_key_again(self) -> None:
+        assert {i: i.refiled_after for i in Instrument} == {
+            Instrument.REPORT: frozenset(), Instrument.CENSUS: frozenset(),
+            Instrument.COST_CLASS_CADENCE: {TaskStatus.DONE},
+            Instrument.TEST_UNITS_CACHE: TERMINAL, Instrument.TEST_UNITS_PROJECT: TERMINAL,
         }
 
     def test_each_instrument_spec_names_a_doc_in_the_repo(self) -> None:
@@ -532,6 +551,18 @@ class TestTicketStatuses:
         [keyed] = second.of(FilingState.ALREADY_KEYED)
         assert keyed.task_id == target
         assert len(fake.calls('submit_task')) == 1
+
+    @pytest.mark.asyncio
+    async def test_a_combine_adds_the_key_to_a_target_that_has_closed(self, tmp_path: Path) -> None:
+        """The key is all that keeps this instrument, whose caller follows no task, from filing the row again."""
+        fake = FakeTaskServer()
+        row = self._row()
+        target = fake.seed('done', {})
+        fake.script_next_ticket(_key(row), {'status': 'combined', 'task_id': target})
+
+        await self._attempts(fake, tmp_path, [row], 0)
+
+        assert fake.task(target)['metadata']['x_finding_key'] == [_key(row)]
 
     @pytest.mark.parametrize(('status', 'reason'), [
         ('refused', 'premise_cancelled'), ('cancelled', 'user_cancelled'),
@@ -1028,6 +1059,24 @@ class TestCostClassCadence:
         assert len(fake.created_tasks()) == 2
 
     @pytest.mark.asyncio
+    async def test_a_growth_task_filed_and_done_between_two_attempts_is_filed_again_at_once(self, tmp_path: Path) -> None:
+        """The later row is measured anew, so it is not the done task's (contract §8 step 1c)."""
+        fake = FakeTaskServer()
+        row = self._growth_row()
+        fake.script_next_ticket(_key(row), {'status': 'pending', 'reason': 'wait_timeout'}, {'status': 'created'})
+
+        with fake.serve() as server:
+            await self._file(server.url, [row], self._cadence_run(tmp_path, T0, 'week-1'))
+            [first_task] = fake.curate()
+            fake.set_status(first_task, 'done')
+            second = await self._file(
+                server.url, [row], self._cadence_run(tmp_path, T0 + timedelta(hours=self.CADENCE_HOURS), 'week-2'),
+            )
+
+        [filed] = second.of(FilingState.FILED)
+        assert fake.task(str(filed.task_id))['metadata']['x_supersedes_task'] == first_task
+
+    @pytest.mark.asyncio
     @pytest.mark.defect('review:13851:3db5187bf0e1')
     async def test_a_superseding_ticket_still_pending_is_followed_at_the_next_attempt(self, tmp_path: Path) -> None:
         fake = FakeTaskServer()
@@ -1232,6 +1281,363 @@ class TestCostClassCadence:
         description = fake.task(str(outcome.task_id))['description']
         assert 'Tests affected: 1 (7.5 s summed)' in description
         assert 'Spec: plans/verify-result-cache-prd-a7-per-test.md A7.4.' in description
+
+
+_REIFY_UNIT = TestUnitSite('reify', TestUnitClass.RUST, 'reify-eval::harness_modal@debug')
+
+
+def _divergence_row(site: TestUnitSite = _REIFY_UNIT, statement: str = 'something was not observed') -> DefectRow:
+    return DefectRow(site, DefectTable.TEST_UNIT_MISSED_INPUT, (f'{site.name}$beam::cantilever',), 0.0, statement)
+
+
+class TestTestUnitSites:
+    @pytest.mark.parametrize('name', [
+        'reify-eval::harness_modal@debug', 'scripts/check.sh', 'smoke:2', 'a::b::c', 'odd\\name ', 'two words',
+    ])
+    def test_every_name_a_program_a_script_or_a_command_may_have_makes_an_anchor(self, name: str) -> None:
+        site = TestUnitSite('reify', TestUnitClass.GUI, name)
+
+        assert site.anchor.startswith('test-unit:reify/')
+        assert row_key(_divergence_row(site), RULE) == finding_key('repo', site.anchor, 'kind:test-unit-missed-input')
+
+    def test_the_project_the_class_and_the_name_each_tell_two_sites_apart(self) -> None:
+        sites = [
+            _REIFY_UNIT, dataclasses.replace(_REIFY_UNIT, project='autotrade'),
+            dataclasses.replace(_REIFY_UNIT, unit_class=TestUnitClass.INFRA),
+            dataclasses.replace(_REIFY_UNIT, name='reify-eval@debug'),
+        ]
+
+        assert len({row_key(_divergence_row(site), RULE) for site in sites}) == len(sites)
+
+    def test_a_storm_is_one_site_per_project_class_and_day(self) -> None:
+        site = TestUnitDaySite('reify', TestUnitClass.RUST, date(2026, 12, 25))
+        others = [
+            dataclasses.replace(site, project='autotrade'), dataclasses.replace(site, unit_class=TestUnitClass.INFRA),
+            dataclasses.replace(site, day=date(2026, 12, 26)),
+        ]
+
+        assert len({one.anchor for one in (site, *others)}) == 4
+
+    def test_a_code_site_does_not_take_a_test_units_prefix(self) -> None:
+        with pytest.raises(ValueError, match='test-unit:'):
+            CodeSite('test-unit:reify/scripts/check.sh')
+
+
+class TestTestUnitDivergences:
+    """The dispatcher's two instruments: one for the kinds that are dark-factory's, one for the project's."""
+
+    @staticmethod
+    def _divergence_run(tmp_path: Path, at: datetime = T0, run_id: str = 'verify-run-1') -> FilingRun:
+        """A run of reify's dispatcher that files into dark-factory."""
+        return FilingRun(
+            project_root=tmp_path / 'reify', instrument=Instrument.TEST_UNITS_CACHE, run_id=run_id, at=at,
+            area_rule=RULE, filed_into=tmp_path / 'dark-factory',
+        )
+
+    async def _file(self, url: str, rows: Sequence[DefectRow], run: FilingRun, cap: int = CAP) -> Filed:
+        return await file_rows(url, rows, cap=cap, since_last_filing_hours=WINDOW_HOURS, run=run)
+
+    @pytest.mark.asyncio
+    async def test_a_task_goes_into_the_other_project_and_the_run_record_stays_in_its_own(self, tmp_path: Path) -> None:
+        fake = FakeTaskServer()
+        row, run = _divergence_row(), self._divergence_run(tmp_path)
+
+        with fake.serve() as server:
+            filed = await self._file(server.url, [row], run)
+
+        [outcome] = filed.of(FilingState.FILED)
+        [task] = fake.created_tasks(str(tmp_path / 'dark-factory'))
+        assert task['id'] == outcome.task_id
+        assert task['metadata'] == {
+            'x_finding_key': [_key(row)], 'x_finding_run': 'verify-run-1', 'source': 'verify-units-cache',
+            'filed_from_project': 'reify',
+        }
+        assert {arguments['project_root'] for arguments in fake.calls()} == {str(tmp_path / 'dark-factory')}
+        assert run_record_path(tmp_path / 'reify', Instrument.TEST_UNITS_CACHE).is_file()
+        assert not (tmp_path / 'dark-factory').exists()
+
+    @pytest.mark.asyncio
+    async def test_a_task_filed_into_its_own_project_names_no_other_and_no_seconds(self, tmp_path: Path) -> None:
+        fake = FakeTaskServer()
+        row = dataclasses.replace(_divergence_row(), table=DefectTable.TEST_UNIT_UNSTABLE_RESULT)
+        run = FilingRun(
+            project_root=tmp_path / 'reify', instrument=Instrument.TEST_UNITS_PROJECT, run_id='verify-run-1', at=T0,
+            area_rule=RULE,
+        )
+
+        with fake.serve() as server:
+            await self._file(server.url, [row], run)
+
+        [task] = fake.created_tasks(str(tmp_path / 'reify'))
+        assert 'filed_from_project' not in task['metadata']
+        assert 'Pinned: 1\n- `reify-eval::harness_modal@debug$beam::cantilever`' in task['description']
+        assert 'Spec: plans/verify-result-cache-prd-a8-recorded-runs.md A8.6' in task['description']
+
+    @pytest.mark.parametrize(('instrument', 'filed_into'), [
+        (Instrument.TEST_UNITS_CACHE, None), (Instrument.TEST_UNITS_PROJECT, 'dark-factory'),
+    ])
+    def test_a_run_names_another_root_exactly_when_its_instrument_files_into_dark_factory(
+        self, tmp_path: Path, instrument: Instrument, filed_into: str | None,
+    ) -> None:
+        with pytest.raises(ValueError, match=instrument.value):
+            FilingRun(
+                project_root=tmp_path / 'reify', instrument=instrument, run_id='verify-run-1', at=T0, area_rule=RULE,
+                filed_into=None if filed_into is None else tmp_path / filed_into,
+            )
+
+    def test_the_cache_side_files_into_dark_factory_and_every_other_instrument_into_its_project(self) -> None:
+        assert {i for i in Instrument if i.files_into is TaskStore.DARK_FACTORY} == {Instrument.TEST_UNITS_CACHE}
+
+    @pytest.mark.parametrize('closed', sorted(TERMINAL))
+    @pytest.mark.asyncio
+    async def test_a_key_only_closed_tasks_carry_is_filed_again_superseding_the_newest(
+        self, tmp_path: Path, closed: TaskStatus,
+    ) -> None:
+        fake = FakeTaskServer()
+        row = _divergence_row()
+        fake.seed('done', {'x_finding_key': [_key(row)]})
+        newest = fake.seed(closed, {'x_finding_key': [_key(row)]})
+
+        with fake.serve() as server:
+            filed = await self._file(server.url, [row], self._divergence_run(tmp_path))
+
+        [outcome] = filed.of(FilingState.FILED)
+        assert fake.task(str(outcome.task_id))['metadata']['x_supersedes_task'] == newest
+
+    @pytest.mark.parametrize('closed', sorted(TERMINAL))
+    @pytest.mark.asyncio
+    async def test_a_task_it_filed_and_that_closed_since_does_not_settle_the_key(
+        self, tmp_path: Path, closed: TaskStatus,
+    ) -> None:
+        fake = FakeTaskServer()
+        row = _divergence_row()
+
+        with fake.serve() as server:
+            first = await self._file(server.url, [row], self._divergence_run(tmp_path))
+            [filed_first] = first.of(FilingState.FILED)
+            fake.set_status(str(filed_first.task_id), closed)
+            second = await self._file(server.url, [row], self._divergence_run(tmp_path, T0 + timedelta(hours=1)))
+
+        [filed_second] = second.of(FilingState.FILED)
+        assert filed_second.task_id != filed_first.task_id
+        assert fake.task(str(filed_second.task_id))['metadata']['x_supersedes_task'] == filed_first.task_id
+
+    @pytest.mark.parametrize('closed', sorted(TERMINAL))
+    @pytest.mark.asyncio
+    async def test_a_task_filed_and_closed_between_two_attempts_is_told_once_and_then_frees_the_key(
+        self, tmp_path: Path, closed: TaskStatus,
+    ) -> None:
+        fake = FakeTaskServer()
+        row = _divergence_row()
+        fake.script_next_ticket(_key(row), {'status': 'pending', 'reason': 'wait_timeout'}, {'status': 'created'})
+
+        with fake.serve() as server:
+            await self._file(server.url, [row], self._divergence_run(tmp_path))
+            [first_task] = fake.curate()
+            fake.set_status(first_task, closed)
+            told, after = [
+                await self._file(server.url, [row], self._divergence_run(tmp_path, T0 + timedelta(hours=hours)))
+                for hours in (1, 2)
+            ]
+
+        assert [outcome.task_id for outcome in told.of(FilingState.FILED)] == [first_task]
+        [filed] = after.of(FilingState.FILED)
+        assert fake.task(str(filed.task_id))['metadata']['x_supersedes_task'] == first_task
+
+    @pytest.mark.defect('review:15452:b5ac5086fc54')
+    @pytest.mark.parametrize('decided', ['before the other rows attempt', 'when that attempt reads the ticket'])
+    @pytest.mark.asyncio
+    async def test_an_awaited_key_is_told_its_task_though_an_attempt_with_other_rows_came_first(
+        self, tmp_path: Path, decided: str,
+    ) -> None:
+        fake = FakeTaskServer()
+        _, [row, other] = self._covered_rows()
+        fake.script_next_ticket(_key(row), {'status': 'pending', 'reason': 'wait_timeout'}, {'status': 'created'})
+
+        with fake.serve() as server:
+            await self._file(server.url, [row], self._divergence_run(tmp_path))
+            if decided == 'before the other rows attempt':
+                fake.curate()
+            await self._file(
+                server.url, [other],
+                dataclasses.replace(self._divergence_run(tmp_path), awaited=frozenset({_key(row), _key(other)})))
+            [task, _] = fake.created_tasks()
+            fake.set_status(task['id'], 'done')
+            told = await self._file(server.url, [row], self._divergence_run(tmp_path, T0 + timedelta(hours=1)))
+
+        assert [outcome.task_id for outcome in told.of(FilingState.FILED)] == [task['id']]
+        assert read_run_record(tmp_path / 'reify', Instrument.TEST_UNITS_CACHE).tickets == {}
+
+    @pytest.mark.defect('review:15452:b5ac5086fc54')
+    @pytest.mark.asyncio
+    async def test_only_an_awaited_key_keeps_its_place_among_the_two_submissions_when_it_is_not_offered(
+        self, tmp_path: Path,
+    ) -> None:
+        fake = FakeTaskServer()
+        _, [awaited, gone, other] = self._covered_rows(3)
+        for row in (awaited, gone):
+            fake.script_next_ticket(_key(row), {'status': 'failed', 'reason': 'server_restart'})
+
+        with fake.serve() as server:
+            await self._file(server.url, [awaited, gone], self._divergence_run(tmp_path))
+            await self._file(
+                server.url, [other],
+                dataclasses.replace(self._divergence_run(tmp_path), awaited=frozenset({_key(awaited)})))
+
+        tickets = read_run_record(tmp_path / 'reify', Instrument.TEST_UNITS_CACHE).tickets
+        assert {key: (entry.ticket, entry.submits) for key, entry in tickets.items()} == {_key(awaited): (None, 1)}
+
+    def test_only_a_caller_that_follows_its_tasks_awaits_keys(self, tmp_path: Path) -> None:
+        with pytest.raises(ValueError, match='awaited'):
+            dataclasses.replace(_run(tmp_path, T0), awaited=frozenset({'fk-aaaaaaaaaaaa'}))
+
+    @staticmethod
+    def _covered_rows(count: int = 2) -> tuple[DefectRow, list[DefectRow]]:
+        """A day's summary row, and the *count* rows whose keys it covers."""
+        rows = [_divergence_row(dataclasses.replace(_REIFY_UNIT, name=f'scripts/{n}.sh')) for n in range(count)]
+        summary = DefectRow(
+            TestUnitDaySite('reify', TestUnitClass.RUST, T0.date()), DefectTable.TEST_UNIT_CACHE_STORM,
+            ('scripts/0.sh', 'scripts/1.sh'), 0.0, 'more than the day has tasks for',
+            covers=tuple(_key(row) for row in rows), details='- scripts/0.sh\n- scripts/1.sh',
+        )
+        return summary, rows
+
+    @pytest.mark.asyncio
+    async def test_a_row_files_the_keys_it_covers_and_its_details_with_its_task(self, tmp_path: Path) -> None:
+        fake = FakeTaskServer()
+        summary, rows = self._covered_rows()
+
+        with fake.serve() as server:
+            await self._file(server.url, [summary], self._divergence_run(tmp_path))
+
+        [task] = fake.created_tasks()
+        assert task['metadata']['x_finding_key'] == [_key(summary), *map(_key, rows)]
+        assert task['details'] == '- scripts/0.sh\n- scripts/1.sh'
+        assert fake.calls('update_task') == ()
+
+    @pytest.mark.asyncio
+    async def test_covered_rows_follow_the_covering_rows_ticket_whichever_attempt_reads_it(self, tmp_path: Path) -> None:
+        fake = FakeTaskServer()
+        summary, rows = self._covered_rows()
+        target = fake.seed('pending', {'x_finding_key': ['fk-aaaaaaaaaaaa']}, details='another plan')
+        undecided = {'status': 'pending', 'reason': 'wait_timeout'}
+        fake.script_next_ticket(_key(summary), undecided, undecided, {'status': 'combined', 'task_id': target})
+
+        with fake.serve() as server:
+            await self._file(server.url, [summary], self._divergence_run(tmp_path))
+            waiting, filed = [
+                await self._file(server.url, rows, self._divergence_run(tmp_path, T0 + timedelta(hours=hours)))
+                for hours in (24, 25)
+            ]
+
+        assert [outcome.state for outcome in waiting.outcomes] == [FilingState.AWAITING_TICKET] * 2
+        assert [(outcome.state, outcome.task_id) for outcome in filed.outcomes] == [(FilingState.FILED, target)] * 2
+        assert set(fake.task(target)['metadata']['x_finding_key']) == {
+            'fk-aaaaaaaaaaaa', _key(summary), *map(_key, rows)}
+        assert fake.task(target)['details'] == 'another plan\n\n- scripts/0.sh\n- scripts/1.sh'
+        assert len(fake.calls('submit_task')) == 1
+        assert len(fake.calls('resolve_ticket')) == 3
+
+    @pytest.mark.defect('review:15452:bcce20b45bcd')
+    @pytest.mark.parametrize('closed', sorted(TERMINAL))
+    @pytest.mark.asyncio
+    async def test_a_closed_task_the_ticket_was_folded_into_is_told_and_left_unwritten(
+        self, tmp_path: Path, closed: TaskStatus,
+    ) -> None:
+        fake = FakeTaskServer()
+        summary, rows = self._covered_rows()
+        target = fake.seed(closed, {'x_finding_key': ['fk-aaaaaaaaaaaa']}, details='another plan')
+        before = fake.task(target)
+        fake.script_next_ticket(_key(summary), {'status': 'combined', 'task_id': target})
+
+        with fake.serve() as server:
+            filed = await self._file(server.url, [summary], self._divergence_run(tmp_path))
+
+        assert [(outcome.state, outcome.task_id) for outcome in filed.outcomes] == [(FilingState.FILED, target)]
+        assert fake.task(target) == before
+        assert fake.calls('update_task') == ()
+
+    @pytest.mark.asyncio
+    async def test_a_dropped_ticket_drops_what_its_row_covers_until_the_drop_lapses(self, tmp_path: Path) -> None:
+        fake = FakeTaskServer()
+        summary, rows = self._covered_rows()
+        fake.script_next_ticket(_key(summary), {'status': 'refused', 'reason': 'premise_cancelled'})
+
+        with fake.serve() as server:
+            await self._file(server.url, [summary], self._divergence_run(tmp_path))
+            states = [
+                {outcome.state for outcome in (
+                    await self._file(server.url, rows, self._divergence_run(tmp_path, T0 + timedelta(hours=hours)))
+                ).outcomes}
+                for hours in (23, 24)
+            ]
+
+        assert states == [{FilingState.NOT_YET_FILED}, {FilingState.FILED}]
+
+    @pytest.mark.asyncio
+    async def test_a_row_beside_one_that_covers_it_is_refused_before_any_call(self, tmp_path: Path) -> None:
+        fake = FakeTaskServer()
+        summary, rows = self._covered_rows()
+
+        with fake.serve() as server, pytest.raises(ValueError, match=_key(rows[0])):
+            await self._file(server.url, [summary, rows[0]], self._divergence_run(tmp_path))
+
+        assert fake.calls() == ()
+
+    @pytest.mark.asyncio
+    async def test_attempts_of_one_day_each_file_up_to_the_cap_their_caller_gives(self, tmp_path: Path) -> None:
+        fake = FakeTaskServer()
+        rows = [_divergence_row(dataclasses.replace(_REIFY_UNIT, name=f'scripts/{n}.sh')) for n in range(4)]
+
+        with fake.serve() as server:
+            first = await self._file(server.url, rows[:1], self._divergence_run(tmp_path), cap=3)
+            second = await self._file(
+                server.url, rows, self._divergence_run(tmp_path, T0 + timedelta(minutes=1)), cap=2)
+
+        assert (first.submitted, second.submitted) == (1, 2)
+        [left_out] = second.of(FilingState.NOT_YET_FILED)
+        assert left_out.over_cap
+        assert not any(outcome.over_cap for outcome in second.outcomes if outcome is not left_out)
+
+    @pytest.mark.asyncio
+    async def test_a_row_whose_submission_got_no_ticket_is_not_over_the_cap(self, tmp_path: Path) -> None:
+        fake = FakeTaskServer()
+        fake.refuse_next('submit_task')
+
+        with fake.serve() as server:
+            filed = await self._file(server.url, [_divergence_row()], self._divergence_run(tmp_path))
+
+        [outcome] = filed.outcomes
+        assert (outcome.state, outcome.over_cap) == (FilingState.NOT_YET_FILED, False)
+        assert filed.unticketed == 1
+
+    @pytest.mark.asyncio
+    async def test_a_row_outside_a_shut_window_is_not_over_the_cap(self, tmp_path: Path) -> None:
+        fake = FakeTaskServer()
+        rows = _numbered_rows(2)
+
+        with fake.serve() as server:
+            await _attempt(server.url, rows[:1], _run(tmp_path, T0))
+            filed = await _attempt(server.url, rows, _run(tmp_path, T0 + timedelta(hours=1)))
+
+        [waiting] = filed.of(FilingState.NOT_YET_FILED)
+        assert not waiting.over_cap
+
+    @pytest.mark.asyncio
+    async def test_a_dropped_key_is_offered_again_a_day_later(self, tmp_path: Path) -> None:
+        fake = FakeTaskServer()
+        row = _divergence_row()
+        fake.script_next_ticket(_key(row), {'status': 'refused', 'reason': 'premise_cancelled'})
+
+        with fake.serve() as server:
+            states = [
+                [outcome.state for outcome in (
+                    await self._file(server.url, [row], self._divergence_run(tmp_path, T0 + timedelta(hours=hours)))
+                ).outcomes]
+                for hours in (0, 23, 24)
+            ]
+
+        assert states == [[FilingState.DROPPED], [FilingState.NOT_YET_FILED], [FilingState.FILED]]
 
 
 class TestSettled:

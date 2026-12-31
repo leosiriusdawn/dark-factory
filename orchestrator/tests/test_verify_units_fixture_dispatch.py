@@ -10,6 +10,7 @@ or launch compares them.
 
 A test whose input the tracer cannot see is run again when it fails, called a missed input on the
 verify's row, evicted and pinned, and `verify-cache units status` shows the pin (A8 E1, the
+user-observable signal). One task is filed for it, into dark-factory, and the pin holds it (A8 E2, the
 user-observable signal).
 """
 from __future__ import annotations
@@ -23,6 +24,7 @@ from types import MappingProxyType
 
 import pytest
 import yaml
+from _fake_task_server import FakeTaskServer
 from _git_fixtures import RepoSeed, build_repo
 from _verify_cache_units_fixture_project import (
     BEGIN_ANSWERED,
@@ -32,6 +34,7 @@ from _verify_cache_units_fixture_project import (
 )
 from _verify_cache_units_sessions import DEPLOYED, class_record
 from click.testing import CliRunner
+from shared.project_layout import KNOWN_PROJECT_ROOTS_ENV
 
 from orchestrator.cli import main
 from orchestrator.config import OrchestratorConfig, VerifyCacheConfig
@@ -58,9 +61,12 @@ _RUST_AUTO = VerifyCacheConfig(task_mode=CacheMode.LOG, units_rust=TestUnitSwitc
 class _Dispatcher:
     """A dispatcher of its own under *base*, verifying a committed copy of the fixture project at
     task role, as a task worktree is verified, and recording each verdict on a workflow_verify row.
-    *added* are files committed beside the fixture's own, by path."""
+    *added* are files committed beside the fixture's own, by path; its divergences are filed with the
+    task server at *task_server_url*, if it has one."""
 
-    def __init__(self, base: Path, added: Mapping[str, str] = MappingProxyType({})) -> None:
+    def __init__(
+        self, base: Path, added: Mapping[str, str] = MappingProxyType({}), task_server_url: str | None = None,
+    ) -> None:
         self.checkout = base / 'fixture'
         shutil.copytree(FIXTURE, self.checkout, ignore=shutil.ignore_patterns('target'))
         ignored = (FIXTURE / '.gitignore').read_text() + '.task/\n'
@@ -77,7 +83,8 @@ class _Dispatcher:
         self.project_root = base / 'dispatcher'
         self.project_root.mkdir()
         self.access = CacheAccess.on_dispatcher(
-            self.project_root, deployed=DEPLOYED, persistent_lane=lambda _worktree: False)
+            self.project_root, deployed=DEPLOYED, persistent_lane=lambda _worktree: False,
+            task_server_url=task_server_url)
         self.events = EventStore(base / 'runs.db', run_id=_RUN_ID)
 
     @property
@@ -111,6 +118,8 @@ class _Dispatcher:
         assert event_id is not None, 'the event store emitted no workflow_verify row'
         assert result.test_units is not None, 'the verify carries no test-unit record'
         await self.units.admit(result.test_units, evidence_event_id=event_id, run_id=_RUN_ID)
+        if self.units.filing is not None:
+            await self.units.filing.settled()
         (row,) = [row for row in self.events.fetch_events_by_type(EventType.workflow_verify) if row['id'] == event_id]
         return event_id, row['data']['test_unit']
 
@@ -213,10 +222,16 @@ async def _units_status(dispatcher: _Dispatcher) -> list[str]:
 
 @pytest.mark.host
 @pytest.mark.asyncio
-async def test_a_missed_input_is_counted_on_the_row_evicted_pinned_shown_and_run_from_then_on(
-    tmp_path: Path,
+async def test_a_missed_input_is_counted_on_the_row_evicted_pinned_filed_once_shown_and_run_from_then_on(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    dispatcher = _Dispatcher(tmp_path, _SIZED)
+    monkeypatch.setenv(KNOWN_PROJECT_ROOTS_ENV, str(tmp_path / 'dark-factory'))
+    tasks = FakeTaskServer()
+    with tasks.serve() as server:
+        await _a_missed_input_is_filed_once(_Dispatcher(tmp_path, _SIZED, server.url), tasks)
+
+
+async def _a_missed_input_is_filed_once(dispatcher: _Dispatcher, tasks: FakeTaskServer) -> None:
     first = await dispatcher.verify()
     assert first.passed, first.summary
     _, fields = await dispatcher.recorded(first)
@@ -230,10 +245,15 @@ async def test_a_missed_input_is_counted_on_the_row_evicted_pinned_shown_and_run
     assert fields['would_replay'] == len(_RUST_UNITS) + 1, fields
     assert await dispatcher.units.store.recordings([_SIZED_UNIT]) == {}
 
+    [task] = tasks.created_tasks()
+    assert task['metadata']['filed_from_project'] == 'dispatcher', task
+    assert _SIZED_UNIT in task['description'] and 'failed, failed' in task['description'], task
     shown = await _units_status(dispatcher)
-    assert any(line.startswith(f'pin test_unit {_SIZED_UNIT}: missed_input, not filed') for line in shown), shown
+    pinned = f'pin test_unit {_SIZED_UNIT}: missed_input, task dark_factory#{task["id"]}'
+    assert any(line.startswith(pinned) for line in shown), shown
 
     third = await dispatcher.verify()
     _, fields = await dispatcher.recorded(third)
     assert fields['ran_because'] == {docs.DecisionReason.PINNED.value: 1}, fields
     assert fields['divergences'] == {}, fields
+    assert len(tasks.created_tasks()) == 1

@@ -23,7 +23,8 @@ session removes its directory. A session that cannot be ended or read back is un
 could be read of it, and never fails its command. The access's settle then gives the verify's record
 its no-verdict: R1 from the sessions alone, else R2, every replay's citation backed by the store in
 one read. Once the verify's event is emitted, the access's admit admits its complete reports citing
-it.
+it, keeps the evidence of their divergences, and asks for these to be filed (filing.py) in the
+background.
 
 The client is built by the deployed checkout's own df_verify_units.py --build, as a subprocess,
 once per access; a failed build is tried again at the next verify.
@@ -73,6 +74,7 @@ from orchestrator.verify_cache.units.documents import (
     dump_session,
     load_report,
 )
+from orchestrator.verify_cache.units.filing import DivergenceFiling
 from orchestrator.verify_cache.units.flake_debt import units_in_debt
 from orchestrator.verify_cache.units.pins import PinSubject
 from orchestrator.verify_cache.units.store import TestUnitStore
@@ -396,8 +398,9 @@ class _ClientMemo:
 @dataclass(frozen=True, eq=False)
 class TestUnitsAccess:
     """How a dispatcher's local verifies reach the test-unit cache: its store and the A7 registry
-    holding the kill switch, the deployed code, where sessions are made, and the seams that build
-    the client, read the flake ledger, tell a persistent merge lane and tell the time."""
+    holding the kill switch, the deployed code, where sessions are made, how divergences are filed (None:
+    they are not), and the seams that build the client, read the flake ledger, tell a persistent merge
+    lane and tell the time."""
 
     __test__ = False
 
@@ -410,20 +413,25 @@ class TestUnitsAccess:
     persistent_lane: Callable[[Path], bool]
     clock: Callable[[], datetime] = utc_now
     collector_seams: collector.Seams = collector.REAL_SEAMS
+    filing: DivergenceFiling | None = None
     _client: _ClientMemo = field(default_factory=_ClientMemo, init=False, repr=False)
 
     @classmethod
     def on_dispatcher(
         cls, project_root: Path, *, registry: Registry, deployed: deployed_sha.DeployedSha | None,
-        persistent_lane: Callable[[Path], bool],
+        persistent_lane: Callable[[Path], bool], task_server_url: str | None = None,
     ) -> TestUnitsAccess:
-        """The access of the dispatcher of *project_root*, whose client its own deployed checkout builds."""
+        """The access of the dispatcher of *project_root*, whose client its own deployed checkout builds
+        and whose divergences are filed with the task server at *task_server_url*, if there is one."""
         sessions_root = orchestrator_data_dir(project_root) / SESSIONS_ROOT_NAME
+        store = TestUnitStore.of(project_root)
         return cls(
-            store=TestUnitStore.of(project_root), registry=registry, deployed=deployed, sessions_root=sessions_root,
+            store=store, registry=registry, deployed=deployed, sessions_root=sessions_root,
             build_client=functools.partial(build_client_in, deployed_sha.resolve_code_checkout(), sessions_root / _BIN_DIR),
             read_flake_debt=functools.partial(read_open_debt, ledger_db_path(project_root)),
             persistent_lane=persistent_lane,
+            filing=None if task_server_url is None else DivergenceFiling.on_dispatcher(
+                project_root, store=store, task_server_url=task_server_url),
         )
 
     @asynccontextmanager
@@ -522,11 +530,14 @@ class TestUnitsAccess:
 
     async def admit(self, record: TestUnitsRecord, *, evidence_event_id: int, run_id: str) -> None:
         """Admit *record*'s complete reports, of the classes its verify allowed, citing verify event
-        *evidence_event_id* of run *run_id*, whatever the verdict (R3). A failure is logged and
-        never raised, so it changes no verdict and no emitted row."""
+        *evidence_event_id* of run *run_id*, whatever the verdict (R3), and have what diverged filed,
+        without waiting for it. A failure is logged and never raised, so it changes no verdict and no
+        emitted row."""
         reports = record.reports
         if not reports:
             return
+        if self.filing is not None:
+            await self.filing.keep_evidence(divergence for report in reports for divergence in report.divergences)
         try:
             await admit_reports(
                 self.store, reports, evidence_event_id=evidence_event_id, run_id=run_id, classes=record.classes,
@@ -535,6 +546,8 @@ class TestUnitsAccess:
             logger.warning(
                 'verify_cache.units.not_admitted event=%d reports=%d: %s', evidence_event_id, len(reports), _said(exc),
             )
+        if self.filing is not None:
+            self.filing.ask(run_id)
 
 
 def _write_recordings(sessions_root: Path, recordings: SessionRecordings) -> Path:

@@ -10,6 +10,7 @@ from typing import ClassVar
 from unittest.mock import AsyncMock
 
 import pytest
+from _fake_task_server import FakeTaskServer
 from _task_verify_red_scene import (
     FAILING_TEST_FILE,
     SOURCE_FILE,
@@ -22,6 +23,7 @@ from _task_workflow_scene import scene_git_ops, task_scene_config, task_workflow
 from _verify_cache_test_units import NOW, run, rust_unit
 from _verify_cache_units import verify_result
 from _verify_cache_units_sessions import DEPLOYED, report, shared_path, units_access
+from shared.project_id import project_id_for_root
 
 from orchestrator.artifacts import ReviewAggregation
 from orchestrator.config import OrchestratorConfig, VerifyCacheConfig
@@ -34,6 +36,7 @@ from orchestrator.verify_cache.units import documents as docs
 from orchestrator.verify_cache.units import journal
 from orchestrator.verify_cache.units import store as units
 from orchestrator.verify_cache.units.dispatch import TestUnitsAccess
+from orchestrator.verify_cache.units.pins import TaskRef
 from orchestrator.verify_cache.units.verify_record import (
     LegSession,
     NoVerdict,
@@ -230,6 +233,45 @@ class TestAdmissionAfterTheMergeVerifyRow:
 
         assert row['data']['test_unit'] is None
         assert await access.store.recordings([_UNIT]) == {}
+
+
+class TestADivergenceIsFiled:
+    @pytest.mark.asyncio
+    async def test_the_verdict_does_not_wait_for_the_task_its_divergence_files(self, tmp_path, store):
+        voided = _record(_session(SessionUse.VOID, report(divergences=(shared_path(_SHARED),))))
+        tasks = FakeTaskServer()
+
+        with tasks.serve() as server:
+            access = units_access(tmp_path, task_server_url=server.url)
+            assert access.filing is not None
+            with tasks.holding():
+                dispatched, _ = await _dispatched(tmp_path, store, access, verify_result(test_units=voided))
+                [pinned] = await access.store.pins()
+            await access.filing.settled()
+
+        assert (dispatched.passed, pinned.task) == (True, None)
+        [task] = tasks.created_tasks(str(tmp_path))
+        assert (task['metadata']['x_finding_run'], _SHARED in task['description']) == (_RUN_ID, True)
+        [filed] = await access.store.pins()
+        assert filed.task == TaskRef(project_id_for_root(tmp_path), int(task['id']))
+
+    @pytest.mark.asyncio
+    async def test_the_next_verify_files_what_an_earlier_one_could_not(self, tmp_path, store):
+        voided = _record(_session(SessionUse.VOID, report(divergences=(shared_path(_SHARED),))))
+        clean = _record(_session(SessionUse.REPORTED, report(recordings=(run(_UNIT),))))
+        tasks = FakeTaskServer()
+        tasks.refuse_next('submit_task')
+
+        with tasks.serve() as server:
+            access = units_access(tmp_path, task_server_url=server.url)
+            assert access.filing is not None
+            for record in (voided, clean):
+                await access.admit(record, evidence_event_id=7, run_id=_RUN_ID)
+                await access.filing.settled()
+
+        assert len(tasks.created_tasks()) == 1
+        [pin] = await access.store.pins()
+        assert pin.task is not None
 
 
 async def _pinned_as_a_shared_path(access: TestUnitsAccess) -> None:
