@@ -18,7 +18,8 @@ set -euo pipefail
 #
 # By hand first:
 #   - write the roster entry: read the host key and machine id on the machine's
-#     own console, and give the trust you mean to give;
+#     own console, and give the trust you mean to give. --apply contacts
+#     nothing until one project gives the machine all the trust its roles need;
 #   - fill the entry's approved_files directory. Turn the provider CLI's
 #     auto-update off in its settings.json, or the version will drift;
 #   - add the entry's ssh_host alias to ~/.ssh/config, logging in as its
@@ -35,7 +36,8 @@ set -euo pipefail
 #                           [--config FILE] [--admin SSH_ALIAS [--authorized-key FILE]]
 #   provision_agent_host.sh --list-steps
 #     --dry-run         print what each step would do; no ssh
-#     --apply           every step in table order, then `agent-host check`
+#     --apply           every step in table order, then `agent-host check`;
+#                       stops before any ssh when no project trusts the machine
 #     --config          the orchestrator config choosing the project to check
 #                       (default: ORCH_CONFIG_PATH)
 #     --admin           alias of a login with passwordless sudo on the same machine
@@ -85,8 +87,16 @@ planned() {
 
 only_checked() { echo "$CURRENT_STEP: only checked: $*"; }
 
+# The first step, so nothing reaches a machine, or its admin login, that no project trusts.
 step_trust() {
-    only_checked "the roster is yours to edit; the closing check reports trust it withholds"
+    if [ ${#TRUSTED_PROJECTS[@]} -gt 0 ]; then
+        echo "$CURRENT_STEP: the roster trusts this machine with ${TRUSTED_PROJECTS[*]}, so --apply goes on"
+        return
+    fi
+    local untrusted="no project trusts this machine with all its roles need, so it is sent nothing;"
+    untrusted+=" if you mean to trust it, set to true in the roster every field of one project: ${WITHHELD_TRUST[*]}"
+    [ "$MODE" = dry-run ] || die "$untrusted"
+    echo "$CURRENT_STEP: --apply would stop here: $untrusted"
 }
 
 # Before the agent login exists only the admin login can answer, so that is the

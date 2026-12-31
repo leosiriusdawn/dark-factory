@@ -142,6 +142,11 @@ class AgentHost(_Closed):
         """The bare factory repository on the host that gate checkouts are cloned from."""
         return posixpath.join(self.gate_root, '.source.git')
 
+    @property
+    def trusted_projects(self) -> tuple[str, ...]:
+        """The projects trusting this machine with all their roles need; with none, it is sent nothing."""
+        return tuple(project_id for project_id, grant in self.projects.items() if not grant.missing_trust)
+
     @field_validator('principal')
     @classmethod
     def _is_not_root(cls, principal: str) -> str:

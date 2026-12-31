@@ -48,8 +48,12 @@ hosts:
         # Commands the project's sessions need on the machine's PATH.
         required_tools: [git, uv]
         # Each true is your statement that this machine may hold that.
+        # provision_agent_host.sh contacts the machine only once one project
+        # gives it every item that project's roles need.
         trust:
+          # The project's code, and the factory's own, which every agent host runs.
           source: false
+          # Includes the approved hooks and instruction files.
           prompts: false
           provider_credential: false
           # Needed only for roles that use the shared task and memory tools.

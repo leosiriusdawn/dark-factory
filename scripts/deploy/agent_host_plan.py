@@ -90,6 +90,11 @@ def _host_env(
     arrays = {
         'SSH_OPTS': agent_ssh_options(host_name, host),
         'PROJECT_IDS': tuple(host.projects),
+        'TRUSTED_PROJECTS': host.trusted_projects,
+        'WITHHELD_TRUST': tuple(
+            f'hosts.{host_name}.projects.{project_id}.trust.{item}'
+            for project_id, grant in host.projects.items() for item in grant.missing_trust
+        ),
         'GIT_TARGETS': tuple(grant.git_target for grant in host.projects.values()),
         'REQUIRED_TOOLS': tuple(sorted({tool for grant in host.projects.values() for tool in grant.required_tools})),
         'APPROVED_FILES': tuple(approved),
