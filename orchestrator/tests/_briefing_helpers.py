@@ -148,6 +148,7 @@ def _text_block_envelope(text: str) -> dict:
 
 CONTESTING_CHILD_FIXTURES = Path(__file__).parent / 'fixtures' / 'grouped_search_contesting_child'
 SUPERSEDED_CHILD_FIXTURES = Path(__file__).parent / 'fixtures' / 'grouped_search_superseded_child'
+DISPUTED_RECORD_FIXTURES = Path(__file__).parent / 'fixtures' / 'grouped_search_disputed_record'
 AMENDMENT_BODY_FIXTURES = Path(__file__).parent / 'fixtures' / 'grouped_search_amendment_bodies'
 RELATED_NOTE_REPLIES = Path(__file__).parent / 'fixtures' / 'related_notes' / 'replies.json'
 
