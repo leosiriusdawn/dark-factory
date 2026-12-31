@@ -34,7 +34,7 @@ from orchestrator.starvation_watchdog import (
 
 NOW = datetime(2026, 11, 16, 12, 0, tzinfo=UTC)
 TTL = timedelta(seconds=300)
-REFUSED, DUAL = StarvationGate.LOCK_REFUSED, StarvationGate.DUAL
+REFUSED = StarvationGate.LOCK_REFUSED
 CAP = 3
 
 
@@ -106,7 +106,7 @@ def _cohort_of(size: int, module: str = 'hot/d.py') -> CapReport:
 class TestCapReport:
     def test_members_carry_gate_and_first_blocker_module(self) -> None:
         report = _report(
-            {'S4': DUAL, 'S3': REFUSED, 'S5': REFUSED},
+            {'S4': REFUSED, 'S3': REFUSED, 'S5': REFUSED},
             {
                 'S3': [_held('hot/d.py', '0'), _held('hot/e.py', '0')],
                 'S4': [_held('hot/e.py', '0')],
@@ -116,7 +116,7 @@ class TestCapReport:
 
         assert report.members == (
             CohortMember('S3', REFUSED, 'hot/d.py'),
-            CohortMember('S4', DUAL, 'hot/e.py'),
+            CohortMember('S4', REFUSED, 'hot/e.py'),
             CohortMember('S5', REFUSED, None),
         )
         assert report.cap == CAP
@@ -151,14 +151,14 @@ class TestCapReport:
         assert report.subjects == frozenset()
 
     def test_a_cohort_with_no_recorded_blocker_is_alarming_about_its_members(self) -> None:
-        report = _report({'S3': REFUSED, 'S4': DUAL}, {}, {})
+        report = _report({'S3': REFUSED, 'S4': REFUSED}, {}, {})
 
         assert report.unexplained
         assert report.alarming
         assert report.subjects == frozenset({'S3', 'S4'})
 
     def test_a_cohort_without_blockers_while_no_lock_is_held_is_not_alarming(self) -> None:
-        report = _report({'S3': REFUSED, 'S4': DUAL}, {}, {}, locks_held=False)
+        report = _report({'S3': REFUSED, 'S4': REFUSED}, {}, {}, locks_held=False)
 
         assert not report.unexplained
         assert not report.alarming
@@ -277,7 +277,7 @@ class TestChangeRule:
     def test_a_cohort_waiting_while_no_lock_is_held_changes_nothing(
         self, open_detail: str | None,
     ) -> None:
-        report = _report({'S3': REFUSED, 'S4': DUAL}, {}, {}, locks_held=False)
+        report = _report({'S3': REFUSED, 'S4': REFUSED}, {}, {}, locks_held=False)
 
         assert cap_action(report, self.BASE, open_detail) is CapAction.NONE
         assert next_baseline(CapAction.NONE, report, self.BASE) == self.BASE
@@ -334,7 +334,7 @@ class TestCapText:
 
     def test_detail_names_members_by_module_holders_with_reasons_and_the_cap(self) -> None:
         report = _report(
-            {'S3': REFUSED, 'S4': DUAL, 'S5': REFUSED},
+            {'S3': REFUSED, 'S4': REFUSED, 'S5': REFUSED},
             {'S3': [_held('hot/d.py', '0')], 'S4': [_held('hot/e.py', '7')]},
             {'0': _stale(), '7': {'status': 'blocked', 'claimant_run_id': 'r'}},
         )
@@ -359,7 +359,7 @@ class TestCapText:
     def test_the_text_carries_no_ages_or_counts(self) -> None:
         _, detail = cap_text(_wedged('S3'))
 
-        for volatile in ('eligible_age_secs', 'skip_count', 'lock_refusals'):
+        for volatile in ('eligible_age_secs', 'lock_refusals'):
             assert volatile not in detail
 
 

@@ -94,7 +94,7 @@ class TestRestart:
         first.note_scan(['a'])
         first.announce('a')
         first.wait('b', StarvationGate.LOCK_REFUSED)
-        first.wait('c', StarvationGate.DUAL)
+        first.wait('c', StarvationGate.LOCK_REFUSED)
         first.record_baseline(BASELINE)
         first.note_pinned('d', T0)
 
@@ -104,7 +104,7 @@ class TestRestart:
         assert restarted.refusals('b') == 1
         assert restarted.announced() == frozenset({'a'})
         assert dict(restarted.waiting()) == {
-            'b': StarvationGate.LOCK_REFUSED, 'c': StarvationGate.DUAL,
+            'b': StarvationGate.LOCK_REFUSED, 'c': StarvationGate.LOCK_REFUSED,
         }
         assert restarted.baseline() == BASELINE
         assert restarted.pin('d') == WatchdogPin(pinned_at=T0, lapsed=False)
@@ -120,10 +120,10 @@ class TestRestart:
 
     def test_rewaiting_replaces_the_gate(self, tmp_path: Path) -> None:
         state = _state(tmp_path)
+        state.wait('b', StarvationGate.PARK_BLOCKED)
         state.wait('b', StarvationGate.LOCK_REFUSED)
-        state.wait('b', StarvationGate.DUAL)
 
-        assert dict(_state(tmp_path).waiting()) == {'b': StarvationGate.DUAL}
+        assert dict(_state(tmp_path).waiting()) == {'b': StarvationGate.LOCK_REFUSED}
 
     def test_an_unrecorded_project_has_the_empty_baseline(self, tmp_path: Path) -> None:
         baseline = _state(tmp_path).baseline()
@@ -163,7 +163,7 @@ class TestRestart:
     ) -> None:
         state = _state(tmp_path)
         state.wait('b', StarvationGate.LOCK_REFUSED)
-        state.wait('c', StarvationGate.DUAL)
+        state.wait('c', StarvationGate.LOCK_REFUSED)
         conn = sqlite3.connect(str(_db(tmp_path)))
         with conn:
             conn.execute("UPDATE cap_waiting SET gate='retired_gate' WHERE task_id='c'")
@@ -183,7 +183,7 @@ class TestForget:
         state.announce('a')
         state.announce('b')
         state.wait('a', StarvationGate.LOCK_REFUSED)
-        state.wait('b', StarvationGate.DUAL)
+        state.wait('b', StarvationGate.LOCK_REFUSED)
         state.record_baseline(BASELINE)
 
         state.forget(['a'])
@@ -192,7 +192,7 @@ class TestForget:
             assert view.refusals('a') == 0
             assert view.refusals('b') == 1
             assert view.announced() == frozenset({'b'})
-            assert dict(view.waiting()) == {'b': StarvationGate.DUAL}
+            assert dict(view.waiting()) == {'b': StarvationGate.LOCK_REFUSED}
             assert view.task_ids() == frozenset({'b'})
             assert view.baseline() == BASELINE
 
@@ -201,7 +201,7 @@ class TestForget:
         state.note_scan(['a'])
         state.announce('a')
         state.wait('a', StarvationGate.LOCK_REFUSED)
-        state.wait('b', StarvationGate.DUAL)
+        state.wait('b', StarvationGate.LOCK_REFUSED)
 
         state.drop_waiting(['a', 'b'])
 
@@ -214,19 +214,19 @@ class TestForget:
     def test_waiting_is_a_snapshot_its_reader_may_drop_from(self, tmp_path: Path) -> None:
         state = _state(tmp_path)
         state.wait('a', StarvationGate.LOCK_REFUSED)
-        state.wait('b', StarvationGate.DUAL)
+        state.wait('b', StarvationGate.LOCK_REFUSED)
         before = state.waiting()
 
         state.drop_waiting(tid for tid in state.waiting())
 
-        assert dict(before) == {'a': StarvationGate.LOCK_REFUSED, 'b': StarvationGate.DUAL}
+        assert dict(before) == {'a': StarvationGate.LOCK_REFUSED, 'b': StarvationGate.LOCK_REFUSED}
         assert dict(_state(tmp_path).waiting()) == {}
 
     def test_task_ids_is_the_union_of_every_per_task_fact(self, tmp_path: Path) -> None:
         state = _state(tmp_path)
         state.note_scan(['r'])
         state.announce('n')
-        state.wait('w', StarvationGate.DUAL)
+        state.wait('w', StarvationGate.LOCK_REFUSED)
 
         assert state.task_ids() == frozenset({'r', 'n', 'w'})
 
@@ -236,7 +236,7 @@ class TestScope:
         mine = _state(tmp_path)
         mine.note_scan(['a'])
         mine.announce('a')
-        mine.wait('a', StarvationGate.DUAL)
+        mine.wait('a', StarvationGate.LOCK_REFUSED)
         mine.record_baseline(BASELINE)
 
         other = _state(tmp_path, '/other')
@@ -429,7 +429,7 @@ class TestFailOpen:
             state.note_scan(['a', 'b'])
             state.announce('a')
             state.wait('a', StarvationGate.LOCK_REFUSED)
-            state.wait('b', StarvationGate.DUAL)
+            state.wait('b', StarvationGate.LOCK_REFUSED)
             state.drop_waiting(['b'])
             state.forget(['b'])
             state.record_baseline(BASELINE)
@@ -477,7 +477,7 @@ class TestFailOpen:
         state = WatchdogState(None, ROOT)
         state.note_scan(['a'])
         state.announce('a')
-        state.wait('a', StarvationGate.DUAL)
+        state.wait('a', StarvationGate.LOCK_REFUSED)
         state.record_baseline(BASELINE)
 
         assert state.refusals('a') == 1
