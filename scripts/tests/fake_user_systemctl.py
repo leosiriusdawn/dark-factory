@@ -7,8 +7,9 @@ Every invocation's argv, a service's pid and output, and a marker for each
 enabled unit are kept under $FAKE_SYSTEMD_STATE, laid out by
 fake_user_systemctl_state.py.
 A service counts as running until every thread of its process has exited, as
-systemd's stop waits for the unit's cgroup to empty;
-$FAKE_SYSTEMD_STOP_DEADLINE_SECS (default 5) bounds that wait.
+systemd's stop waits for the unit's cgroup to empty. A stop waits at most the
+unit's TimeoutStopSec=; one that runs out fails, saying what each remaining
+thread is doing.
 A timer is active exactly when it is enabled.
 """
 from __future__ import annotations
@@ -35,7 +36,8 @@ finally:
 STATE = Path(os.environ["FAKE_SYSTEMD_STATE"])
 UNIT_DIR = Path(os.environ["HOME"]) / ".config" / "systemd" / "user"
 EXITED_STATES = {"Z", "X"}
-STOP_DEADLINE_SECS = float(os.environ.get("FAKE_SYSTEMD_STOP_DEADLINE_SECS", "5"))
+UNKNOWN = "?"
+SYSTEMD_DEFAULT_STOP_TIMEOUT_SECS = 90.0
 
 
 def task_state(stat: Path) -> str:
@@ -46,19 +48,59 @@ def task_state(stat: Path) -> str:
         return "X"
 
 
+def running_threads(pid: int) -> list[Path]:
+    """The /proc/<pid>/task entry of each thread that has not exited; none once the process has gone."""
+    try:
+        tasks = list(Path(f"/proc/{pid}/task").iterdir())
+    except OSError:
+        return []
+    return [task for task in tasks if task_state(task / "stat") not in EXITED_STATES]
+
+
+def read_or_unknown(proc_file: Path) -> str:
+    """The text of one /proc file; ? when its thread has gone or it holds nothing."""
+    try:
+        return proc_file.read_text().strip() or UNKNOWN
+    except OSError:
+        return UNKNOWN
+
+
+def thread_report(task: Path) -> str:
+    """What one thread is doing: its state, the kernel function it waits in (0 if none), its CPU time."""
+    on_cpu_ns = read_or_unknown(task / "schedstat").split()[0]
+    on_cpu_secs = UNKNOWN if on_cpu_ns == UNKNOWN else f"{int(on_cpu_ns) / 1e9:.3f}"
+    return (
+        f"  tid={task.name} state={task_state(task / 'stat')}"
+        f" wchan={read_or_unknown(task / 'wchan')} on_cpu_secs={on_cpu_secs}"
+    )
+
+
 def live_pid(unit: str) -> int:
     """The unit's pid while any thread of its process still runs, else 0."""
     try:
         pid = unit_pid(STATE, unit)
-        tasks = list(Path(f"/proc/{pid}/task").iterdir())
     except (OSError, ValueError):
         return 0
-    running = any(task_state(task / "stat") not in EXITED_STATES for task in tasks)
-    return pid if running else 0
+    return pid if running_threads(pid) else 0
 
 
 def is_enabled(unit: str) -> bool:
     return enabled_marker(STATE, unit).exists()
+
+
+def unit_settings(unit: str) -> list[tuple[str, str]]:
+    """The unit file's key=value lines, in file order."""
+    lines = (UNIT_DIR / unit).read_text().splitlines()
+    return [(key, value) for key, sep, value in (line.partition("=") for line in lines) if sep]
+
+
+def stop_timeout_secs(unit: str) -> float:
+    """The unit's TimeoutStopSec=, a plain number of seconds; systemd's default if unset or the file is gone."""
+    try:
+        settings = dict(unit_settings(unit))
+    except FileNotFoundError:
+        return SYSTEMD_DEFAULT_STOP_TIMEOUT_SECS
+    return float(settings.get("TimeoutStopSec", SYSTEMD_DEFAULT_STOP_TIMEOUT_SECS))
 
 
 def stop(unit: str) -> bool:
@@ -66,19 +108,22 @@ def stop(unit: str) -> bool:
     pid = live_pid(unit)
     if not pid:
         return True
+    timeout_secs = stop_timeout_secs(unit)
     with contextlib.suppress(ProcessLookupError):
         os.killpg(pid, signal.SIGKILL)
-    deadline = time.monotonic() + STOP_DEADLINE_SECS
-    while live_pid(unit) and time.monotonic() < deadline:
+    deadline = time.monotonic() + timeout_secs
+    while running_threads(pid) and time.monotonic() < deadline:
         time.sleep(0.05)
-    if live_pid(unit):
+    remaining = running_threads(pid)
+    if remaining:
         print(
             f"fake systemctl: {unit} (pid {pid}) still running"
-            f" {STOP_DEADLINE_SECS:g}s after SIGKILL",
+            f" {timeout_secs:g}s after SIGKILL",
+            *map(thread_report, remaining),
+            sep="\n",
             file=sys.stderr,
         )
-        return False
-    return True
+    return not remaining
 
 
 def start(unit: str) -> int:
@@ -86,8 +131,7 @@ def start(unit: str) -> int:
         return 0
     env = dict(os.environ)
     command: list[str] = []
-    for line in (UNIT_DIR / unit).read_text().splitlines():
-        key, _, value = line.partition("=")
+    for key, value in unit_settings(unit):
         if key == "Environment":
             name, _, setting = value.partition("=")
             env[name] = setting

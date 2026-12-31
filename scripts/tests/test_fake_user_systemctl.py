@@ -6,14 +6,16 @@ counts such a unit as running until its cgroup is empty, so the fake must too:
 a restart that starts the new instance before every thread of the old one has
 gone races it for the port.
 
-Past its stop deadline, a stop or restart of a unit still running must fail
-naming it, never start a second instance beside it.
+A stop or restart waits at most the unit file's own TimeoutStopSec=. Past that,
+one whose unit still runs must fail naming it and what each remaining thread is
+doing, never start a second instance beside it.
 """
 from __future__ import annotations
 
 import errno
 import fcntl
 import os
+import re
 import shlex
 import socket
 import subprocess
@@ -43,6 +45,12 @@ SERVICE = HERE / "zombie_leader_service.py"
 CLI_TIMEOUT = cli_timeout_from_env("FAKE_USER_SYSTEMCTL_TEST_TIMEOUT")
 UNIT = "zombie-leader.service"
 INACTIVE = 3
+HANG_GUARD_SECS = CLI_TIMEOUT / 2  # so the fake reports a hang before CLI_TIMEOUT hides it
+SHORT_STOP_SECS = 0.01
+THREAD_REPORT = re.compile(
+    r"^\s+tid=(?P<tid>\d+) state=(?P<state>\S) wchan=(?P<wchan>\S+) on_cpu_secs=(?P<on_cpu>\S+)$",
+    re.MULTILINE,
+)
 
 
 def bind_errno(port: int) -> int:
@@ -58,16 +66,23 @@ def bind_errno(port: int) -> int:
 
 @dataclass(frozen=True)
 class UnitWorld:
+    command: list[str]
+    unit_file: Path
     env: dict[str, str] = field(repr=False)
     state: Path
     ready: Path
     release: Path
     locks: Path
 
-    def systemctl(self, *args: str, **env: str) -> subprocess.CompletedProcess[str]:
+    def write_unit_file(self, stop_timeout_secs: float) -> None:
+        self.unit_file.write_text(
+            f"ExecStart={shlex.join(self.command)}\nTimeoutStopSec={stop_timeout_secs}\n"
+        )
+
+    def systemctl(self, *args: str) -> subprocess.CompletedProcess[str]:
         return subprocess.run(
             [sys.executable, "-I", str(FAKE_SYSTEMCTL), "--user", *args],
-            env={**self.env, **env},
+            env=self.env,
             capture_output=True,
             text=True,
             timeout=CLI_TIMEOUT,
@@ -112,8 +127,9 @@ def world(tmp_path: Path) -> Iterator[UnitWorld]:
     os.mkfifo(ready)
     locks.mkdir()
     command = [sys.executable, "-I", str(SERVICE), str(ready), str(release), str(locks)]
-    (unit_dir / UNIT).write_text(f"ExecStart={shlex.join(command)}\n")
     world = UnitWorld(
+        command=command,
+        unit_file=unit_dir / UNIT,
         env={**os.environ, "HOME": str(home), "FAKE_SYSTEMD_STATE": str(tmp_path / "state")},
         state=tmp_path / "state",
         ready=ready,
@@ -121,6 +137,7 @@ def world(tmp_path: Path) -> Iterator[UnitWorld]:
         locks=locks,
     )
     world.state.mkdir()
+    world.write_unit_file(HANG_GUARD_SECS)
     try:
         yield world
     finally:
@@ -147,6 +164,19 @@ def ungrouped_child() -> Iterator[subprocess.Popen[bytes]]:
         child.wait()
 
 
+@pytest.fixture
+def ungrouped_service(world: UnitWorld) -> Iterator[subprocess.Popen[bytes]]:
+    """zombie-leader.service's command, its leader already Z, leading no process group."""
+    service = subprocess.Popen(world.command)
+    try:
+        assert world.port
+        yield service
+    finally:
+        world.release.touch()
+        service.kill()
+        service.wait()
+
+
 def test_a_unit_whose_main_thread_exited_is_active_while_a_thread_runs(
     started: UnitWorld,
 ) -> None:
@@ -170,15 +200,51 @@ def test_restart_leaves_no_thread_of_the_old_instance(started: UnitWorld) -> Non
     assert started.pid() != old_pid
 
 
+def test_a_running_unit_whose_file_was_removed_still_stops(started: UnitWorld) -> None:
+    pid = started.pid()
+    started.unit_file.unlink()
+
+    proc = started.systemctl("stop", UNIT)
+
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert not started.any_thread_runs(pid), f"a thread of the stopped unit (pid {pid}) runs"
+
+
+@pytest.mark.timing(reason="a stop outliving the unit's TimeoutStopSec= is the behaviour under test")
 @pytest.mark.parametrize("command", ["restart", "stop"])
 def test_a_unit_still_running_at_the_stop_deadline_fails_naming_it(
     world: UnitWorld, ungrouped_child: subprocess.Popen[bytes], command: str
 ) -> None:
+    world.write_unit_file(SHORT_STOP_SECS)
     pid_file(world.state, UNIT).write_text(str(ungrouped_child.pid))
 
-    proc = world.systemctl(command, UNIT, FAKE_SYSTEMD_STOP_DEADLINE_SECS="0")
+    proc = world.systemctl(command, UNIT)
 
     assert proc.returncode == 1, proc.stdout + proc.stderr
-    assert f"{UNIT} (pid {ungrouped_child.pid}) still running" in proc.stderr
+    assert (
+        f"{UNIT} (pid {ungrouped_child.pid}) still running {SHORT_STOP_SECS}s after SIGKILL"
+        in proc.stderr
+    )
     assert unit_pid(world.state, UNIT) == ungrouped_child.pid
     assert ungrouped_child.poll() is None
+
+
+@pytest.mark.timing(reason="a stop outliving the unit's TimeoutStopSec= is the behaviour under test")
+def test_a_failed_stop_says_what_each_remaining_thread_is_doing(
+    world: UnitWorld, ungrouped_service: subprocess.Popen[bytes]
+) -> None:
+    pid = ungrouped_service.pid
+    world.write_unit_file(SHORT_STOP_SECS)
+    pid_file(world.state, UNIT).write_text(str(pid))
+
+    proc = world.systemctl("stop", UNIT)
+
+    assert proc.returncode == 1, proc.stdout + proc.stderr
+    assert f"{UNIT} (pid {pid}) still running" in proc.stderr
+    remaining = {task.name for task in Path(f"/proc/{pid}/task").iterdir()} - {str(pid)}
+    reported = list(THREAD_REPORT.finditer(proc.stderr))
+    assert {thread["tid"] for thread in reported} == remaining, proc.stderr
+    for thread in reported:
+        assert thread["state"] not in {"Z", "X", "?"}, thread[0]
+        assert thread["wchan"] != "?", thread[0]
+        assert float(thread["on_cpu"]) >= 0, thread[0]
