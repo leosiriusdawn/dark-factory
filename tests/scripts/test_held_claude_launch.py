@@ -87,13 +87,12 @@ def test_an_unending_watchdog_is_reported_with_the_launchers_pid(tmp_path: Path)
 
 def test_claude_is_held_until_the_watchdog_has_returned(tmp_path: Path) -> None:
     claude, argv, env = _held_launch(tmp_path, (
-        'claude &\n'
-        'claude_pid=$!\n'
         '( while [ ! -e started ]; do sleep 0.05; done\n'
         '  sleep 0.5\n'
         '  if [ -e release ]; then echo released; else echo held; fi > at_watchdog_return ) &\n'
-        'wait "$claude_pid"\n'
+        'claude\n'
         'echo "claude exited $?" >&2\n'
+        'wait\n'
         'exit 7\n'
     ))
 
