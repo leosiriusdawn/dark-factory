@@ -70,6 +70,12 @@ class ObjectStaging:
             raise ProtocolViolation(FaultCode.MISMATCHED_IDENTITY, f'object {sha256} is not one that is expected')
         self._receive(sha256, offset, data)
 
+    def discard_unfinished(self) -> None:
+        """Delete what this instance has received of objects it did not finish."""
+        self._unfinished.clear()
+        for part in self._directory.glob(f'*{self._part_suffix}'):
+            part.unlink(missing_ok=True)
+
     def _receive(self, sha256: str, offset: int, data: bytes) -> None:
         arriving = self._unfinished.get(sha256) or _Unfinished()
         if offset == 0:

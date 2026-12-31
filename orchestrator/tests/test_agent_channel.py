@@ -396,6 +396,16 @@ def _contents(staging: ObjectStaging, sealed: SealedManifest) -> dict[str, bytes
     return {entry.path: staging.path_of(entry.sha256).read_bytes() for entry in sealed.outputs}
 
 
+@contextlib.asynccontextmanager
+async def _played_once_sealed(sealed: SealedManifest) -> AsyncIterator[tuple[AgentChannel, Peer]]:
+    """``_played``, once the worker has said that the attempt is sealed as *sealed*."""
+    async with _played(_SPEC) as (channel, peer):
+        standing = _standing(
+            _SPEC, Phase.SEALED, process=ProcessState.EXITED, manifest_digest=sealed.content_digest())
+        await _while_answered(channel.where_it_stands(), _reply(peer, Inspect, Status, **standing))
+        yield channel, peer
+
+
 async def _hand_over(peer: Peer, sealed: SealedManifest, *chunks: tuple[str, int, bytes]) -> None:
     """Answer a ``Collect`` with *sealed* and *chunks*, each an object, an offset and its bytes."""
     await _reply(peer, Collect, Seal, manifest=sealed)
@@ -417,11 +427,10 @@ class TestCollecting:
         assert _contents(staging, sealed) == _LEFT
 
     async def test_the_files_are_asked_for_once_and_equal_ones_come_once(self, tmp_path: Path) -> None:
-        spec = review_spec()
         left = {'markup_outbox/a': b'twice', 'markup_outbox/b': b'twice', _VERDICT: b'once'}
-        sealed = review_manifest(spec, left)
+        sealed = review_manifest(_SPEC, left)
         staging = _expecting(tmp_path / 'staging', sealed)
-        async with _played(spec) as (channel, peer):
+        async with _played_once_sealed(sealed) as (channel, peer):
             result = await _while_answered(channel.result(), _hand_over(
                 peer, sealed, *((sha256, 0, data) for data, sha256 in {
                     left[entry.path]: entry.sha256 for entry in sealed.outputs}.items())))
@@ -431,25 +440,26 @@ class TestCollecting:
             await peer.until(Acknowledge)
 
         assert _contents(staging, sealed) == left
-        assert peer.kinds() == ['collect']
+        assert peer.kinds() == ['inspect', 'collect']
 
     async def test_a_file_an_earlier_connection_finished_is_not_waited_for(self, tmp_path: Path) -> None:
-        spec = review_spec()
-        sealed = review_manifest(spec, {'markup_outbox/a': b'first', 'markup_outbox/b': b'second'})
+        sealed = review_manifest(_SPEC, {'markup_outbox/a': b'first', 'markup_outbox/b': b'second'})
         first, second = (entry.sha256 for entry in sealed.outputs)
         _expecting(tmp_path / 'staging', sealed).add(first, 0, b'first')
         staging = _expecting(tmp_path / 'staging', sealed)
-        async with _played(spec) as (channel, peer):
+        async with _played_once_sealed(sealed) as (channel, peer):
             await _while_answered(channel.result(), _hand_over(peer, sealed, (second, 0, b'second')))
             await channel.receive_files(staging)
 
         assert staging.missing() == frozenset()
 
     async def test_an_attempt_without_files_is_complete_unasked(self, tmp_path: Path) -> None:
-        spec = review_spec()
-        staging = _expecting(tmp_path / 'staging', review_manifest(spec, {}))
-        async with _played(spec) as (channel, _):
+        sealed = review_manifest(_SPEC, {})
+        staging = _expecting(tmp_path / 'staging', sealed)
+        async with _played_once_sealed(sealed) as (channel, _):
             await channel.receive_files(staging)
+
+        assert staging.missing() == frozenset()
 
     @pytest.mark.parametrize(('chunks', 'code'), [
         (lambda sha256: [(sha256, 0, b'FIVE!')], FaultCode.MISMATCHED_IDENTITY),
@@ -459,11 +469,10 @@ class TestCollecting:
     async def test_a_chunk_that_is_not_what_was_sealed_is_refused(
         self, tmp_path: Path, chunks: Callable[[str], list[tuple[str, int, bytes]]], code: FaultCode,
     ) -> None:
-        spec = review_spec()
-        sealed = review_manifest(spec, {'markup_outbox/a': b'five!'})
+        sealed = review_manifest(_SPEC, {'markup_outbox/a': b'five!'})
         [entry] = sealed.outputs
         staging = _expecting(tmp_path / 'staging', sealed)
-        async with _played(spec) as (channel, peer):
+        async with _played_once_sealed(sealed) as (channel, peer):
             with pytest.raises(ProtocolViolation) as refused:
                 await _while_answered(
                     channel.receive_files(staging), _hand_over(peer, sealed, *chunks(entry.sha256)))
@@ -473,8 +482,7 @@ class TestCollecting:
             staging.path_of(entry.sha256)
 
     async def test_a_slow_disk_does_not_stop_the_loop(self, tmp_path: Path) -> None:
-        spec = review_spec()
-        sealed = review_manifest(spec, {'markup_outbox/a': b'five!'})
+        sealed = review_manifest(_SPEC, {'markup_outbox/a': b'five!'})
         writing, may_finish = threading.Event(), threading.Event()
 
         class _SlowDisk(ObjectStaging):
@@ -483,12 +491,15 @@ class TestCollecting:
                 may_finish.wait()
                 super().add(sha256, offset, data)
 
-        async with _played(spec) as (channel, peer):
+        async with _played_once_sealed(sealed) as (channel, peer):
             receiving = asyncio.create_task(
                 channel.receive_files(_expecting(tmp_path / 'staging', sealed, _SlowDisk)))
             await _hand_over(peer, sealed, (sealed.outputs[0].sha256, 0, b'five!'))
-            await asyncio.to_thread(writing.wait)
-            may_finish.set()  # Only a loop that still runs gets here.
+            try:
+                await poll_responsive(writing.is_set, label='the first write')
+                assert not receiving.done()
+            finally:
+                may_finish.set()  # Only a loop that still runs gets here.
             await receiving
 
 

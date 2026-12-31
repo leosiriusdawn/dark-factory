@@ -15,15 +15,20 @@ import asyncio
 import contextlib
 import logging
 from collections.abc import AsyncIterator
+from datetime import datetime
 from typing import Any, TypeAlias, TypeVar
 
 from orchestrator.agent_attempt_state import AttemptRecord
 from orchestrator.agent_execution import AgentAttemptSpec
 from orchestrator.agent_frame_stream import FrameStream
 from orchestrator.agent_inputs import AttemptInputs
+from orchestrator.agent_object_staging import ObjectStaging
 from orchestrator.agent_protocol import (
     ONCE_SEALED,
+    Acknowledge,
+    Cancel,
     Chunk,
+    Collect,
     Fault,
     Frame,
     FrameBase,
@@ -34,6 +39,7 @@ from orchestrator.agent_protocol import (
     Progress,
     ProtocolViolation,
     Ready,
+    Reap,
     Received,
     Seal,
     SealedManifest,
@@ -84,6 +90,9 @@ class AgentChannel:
         self._stream = stream
         self._record = record
         self._policy = stream.policy
+        self._collecting = False
+        """Whether the worker was asked for the files, which it then sends behind the manifest."""
+        self._sealed: SealedManifest | None = None
 
     async def keep_alive(self) -> None:
         """Send a heartbeat whenever one is due. A connection that is lost, or over, is the reader's to report."""
@@ -132,6 +141,59 @@ class AgentChannel:
                     return frame
                 case Status(phase=phase) if phase in ONCE_SEALED:
                     raise NoAnswer(f'the attempt was {phase} on another connection before this start')
+
+    async def cancel(self, reason: str) -> bool:
+        """Have the worker end the attempt; False if it is not sealed within ``probe_secs``, and may still run."""
+        try:
+            async with self._within(self._policy.probe_secs, 'end the attempt'):
+                await self._send(Cancel, reason=reason)
+                while True:
+                    answer = await self._until(Status, Seal)
+                    if isinstance(answer, Seal) or answer.phase in ONCE_SEALED:
+                        return True
+        except NoAnswer:
+            return False
+
+    # --- Once it is sealed ---
+
+    async def result(self) -> SealedManifest:
+        """What the worker sealed the attempt as."""
+        if self._sealed is None:
+            async with self._within(self._policy.work_secs, 'hand over the manifest'):
+                await self._collect()
+                self._sealed = (await self._until(Seal)).manifest
+        return self._sealed
+
+    async def receive_files(self, staging: ObjectStaging) -> None:
+        """Have the worker send its files until *staging* misses none; one that is there already is not waited for."""
+        async with self._within(self._policy.work_secs, 'hand over its files'):
+            while await asyncio.to_thread(staging.missing):
+                await self._collect()
+                chunk, data = await self._next_chunk()
+                await asyncio.to_thread(staging.add, chunk.object_sha256, chunk.offset, data)
+
+    async def _collect(self) -> None:
+        if not self._collecting:
+            await self._send(Collect)
+            self._collecting = True
+
+    async def _next_chunk(self) -> tuple[Chunk, bytes]:
+        while True:
+            received = await self._receive()
+            if isinstance(received.frame, Chunk):
+                return received.frame, received.payload
+
+    async def acknowledge(self, digest: str, stored_at: datetime) -> Status:
+        """Tell the worker that everything the manifest *digest* names has been durable here since *stored_at*."""
+        async with self._within(self._policy.work_secs, 'take the receipt'):
+            await self._send(Acknowledge, manifest_digest=digest, stored_at=stored_at)
+            return await self._until(Status)
+
+    async def reap(self, digest: str) -> Status:
+        """Have the worker delete its copy. It says ``REAPED`` only if it could."""
+        async with self._within(self._policy.work_secs, 'delete its copy'):
+            await self._send(Reap, manifest_digest=digest)
+            return await self._until(Status)
 
     # --- The conversation itself ---
 
