@@ -330,17 +330,15 @@ class TestDeathBelow:
 
 @pytest.mark.asyncio
 class TestNotJudged:
-    """(g) trains, docs-lane entries and gate-parked heads are not judged."""
+    """(g) trains and gate-parked heads are not judged."""
 
     async def test_each_kind_names_its_reason(self, scene: LineageScene) -> None:
         train = train_entry(scene, 't', base=MAIN, commit='sha-t')
-        docs = docs_entry(scene, 'd', base=MAIN, commit='sha-d')
         gated = scene.entry('g', base=MAIN, commit='sha-g', gated=True)
-        lineage = _lineage([train, docs, gated])
+        lineage = _lineage([train, gated])
         assert lineage.landable('sha-t').not_judged is NotJudgedReason.TRAIN
-        assert lineage.landable('sha-d').not_judged is NotJudgedReason.DOCS_LANE
         assert lineage.landable('sha-g').not_judged is NotJudgedReason.GATE_PARKED
-        for commit in ('sha-t', 'sha-d', 'sha-g'):
+        for commit in ('sha-t', 'sha-g'):
             assert lineage.landable(commit).verdict is Verdict.NOT_JUDGED
 
     async def test_anything_built_on_it_is_not_judged_alike(self, scene: LineageScene) -> None:
@@ -359,6 +357,27 @@ class TestNotJudged:
         upper = scene.entry('u', base='sha-t', commit='sha-u')
         lineage = _lineage([a, train, upper])
         assert _dead(lineage, 'sha-t').commit == 'sha-a'
+        assert _dead(lineage, 'sha-u').commit == 'sha-a'
+
+
+@pytest.mark.asyncio
+class TestDocsRider:
+    """A docs-lane request riding the code pipeline is judged like any member."""
+
+    async def test_it_and_what_is_built_on_it_are_landable(self, scene: LineageScene) -> None:
+        docs = docs_entry(scene, 'd', base=MAIN, commit='sha-d')
+        built = scene.item('b', base='sha-d', commit='sha-b')
+        lineage = _lineage([docs], [built])
+        assert lineage.landable('sha-d').verdict is Verdict.LANDABLE
+        assert lineage.landable('sha-b').verdict is Verdict.LANDABLE
+        assert lineage.live_tip() == TipJudgement('sha-d', docs.item.request.request_id, None)
+
+    async def test_a_death_below_it_reaches_what_is_built_on_it(self, scene: LineageScene) -> None:
+        a = scene.entry('a', base=MAIN, commit='sha-a', verdict=red_facts())
+        docs = docs_entry(scene, 'd', base='sha-a', commit='sha-d')
+        upper = scene.entry('u', base='sha-d', commit='sha-u')
+        lineage = _lineage([a, docs, upper])
+        assert _dead(lineage, 'sha-d').commit == 'sha-a'
         assert _dead(lineage, 'sha-u').commit == 'sha-a'
 
 
