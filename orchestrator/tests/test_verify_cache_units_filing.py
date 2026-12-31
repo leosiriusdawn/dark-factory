@@ -42,8 +42,6 @@ _UNDECIDED = {'status': 'pending', 'reason': 'wait_timeout'}
 #: The finding key of the summary of NOW's Rust divergences that dark-factory's side has over its tasks.
 _SUMMARY_KEY = finding_key(
     'repo', f'slug:test-units-reify-rust-{NOW.date().isoformat()}', 'kind:test-unit-cache-storm')
-#: What a pin is told of its ticket, and how often it is submitted, when several calls of a pass share one run record.
-_SHARED_RECORD_DEFECT = 'review:15452:b5ac5086fc54'
 HOUR, DAY = timedelta(hours=1), timedelta(days=1)
 
 
@@ -266,7 +264,7 @@ class TestAFilingThatFails:
         assert await dispatcher.tasks() == {_UNIT: pins.TaskRef('dark_factory', int(target))}
         assert len(tasks.calls('submit_task')) == 1
 
-    @pytest.mark.defect(_SHARED_RECORD_DEFECT)
+    @pytest.mark.defect('review:15452:b5ac5086fc54')
     async def test_a_site_whose_submissions_fail_is_submitted_twice_at_most_whatever_other_classes_file(
         self, dispatcher: _Dispatcher, tasks: FakeTaskServer,
     ):
@@ -374,7 +372,7 @@ class TestAfterTheTaskClosed:
         assert await dispatcher.tasks() == {_UNIT: _ref(first)}
         assert len(tasks.created_tasks()) == 1
 
-    @pytest.mark.defect(_SHARED_RECORD_DEFECT)
+    @pytest.mark.defect('review:15452:b5ac5086fc54')
     async def test_one_whose_ticket_was_decided_while_another_class_was_filed_belongs_to_that_task(
         self, dispatcher: _Dispatcher, tasks: FakeTaskServer,
     ):
@@ -657,7 +655,7 @@ class TestStorms:
         assert details.count(f'`{listed}`') == 1
         assert (len(_own_tasks(tasks)), _summaries(tasks)) == (10, [])
 
-    @pytest.mark.defect(_SHARED_RECORD_DEFECT)
+    @pytest.mark.defect('review:15452:b5ac5086fc54')
     async def test_tickets_decided_while_the_summary_is_filed_give_their_sites_the_tasks_they_became(
         self, dispatcher: _Dispatcher, tasks: FakeTaskServer,
     ):
