@@ -9580,8 +9580,8 @@ class Harness:
         gracefully when no escalation queue is attached.
 
         **Routing note:** filed at ``severity='info'`` and the scheduler's
-        *level*.  Level 0 is the info trail of a pinning gate (``dual``,
-        ``lock_refused``): the info-L0 router (task 5223) closes it as
+        *level*.  Level 0 is the info trail of the pinning gate
+        (``lock_refused``): the info-L0 router (task 5223) closes it as
         status-info, keyed by ``STARVATION_WATCHDOG_ROLE``, which
         ``escalation.classify.INFO_L0_MECHANICAL_ROLES`` must list.  Level 1
         is a ``park_blocked`` firing: an auto-pin cannot help a task parked
