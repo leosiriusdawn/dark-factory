@@ -19,11 +19,12 @@ import contextlib
 import functools
 import json
 import logging
+import traceback
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Self, TypeAlias
+from typing import Final, Self, TypeAlias
 
 from shared.project_layout import agent_results_dir
 from shared.secret_env import AGENT_CREDENTIAL_VAR
@@ -52,14 +53,19 @@ from orchestrator.agent_attempt_state import (
     WorkspaceReady,
 )
 from orchestrator.agent_bootstrap import AgentHostProof, AgentHostRefused, ensure_agent_host
-from orchestrator.agent_channel import AgentChannel, ToolService, conversation
+from orchestrator.agent_channel import AgentChannel, OwnFrameRefused, ToolService, conversation
 from orchestrator.agent_collection import (
     CollectedAttempt,
     ResultRefused,
     ResultStore,
     ResultUnreadable,
 )
-from orchestrator.agent_execution import AgentAttemptSpec, AttemptRefused, AttemptUnresolved
+from orchestrator.agent_execution import (
+    AgentAttemptSpec,
+    AttemptRefused,
+    AttemptUnresolved,
+    RemotePins,
+)
 from orchestrator.agent_frame_stream import FrameStream
 from orchestrator.agent_host_health import HostFailed, HostObservation, HostSucceeded
 from orchestrator.agent_host_ssh import bound_host_link, host_binding
@@ -108,6 +114,13 @@ class RemoteCopyKept(Exception):
 
 class _CannotGoOn(Exception):
     """This attempt gets no further here, for a reason that is neither the host's nor the connection's."""
+
+
+_FORESEEN: Final = (
+    _CannotGoOn, LeaseRefused, LedgerUnavailable, AgentHostRefused, GateUnavailable, ProtocolViolation, ResultRefused,
+    ResultUnreadable, OSError, asyncio.CancelledError,
+)
+"""How an attempt can fail although this code does what it should; a ``ConnectionError`` is an ``OSError``."""
 
 
 class AgentTransport:
@@ -196,7 +209,7 @@ class AgentTransport:
             given_up = await self._given_up(ref, by, failure, {})
             if isinstance(failure, asyncio.CancelledError):
                 raise
-            raise given_up from None
+            raise given_up from failure
 
     async def reap(self, ref: RequestRef, *, discarded_by: str | None = None) -> None:
         """Have the host delete what it holds of *ref*'s attempt, its private refs included.
@@ -225,6 +238,7 @@ class AgentTransport:
         self, record: AttemptRecord, work: RemoteWork, credential: str, tools: ToolService | None,
     ) -> CollectedAttempt:
         _require_leased(record, work)
+        await self._require_commits_here(record.pins)
         proof = await self._preflight(work.target)
         if (proof.worker.factory_sha, proof.protocol) != (record.pins.factory_sha, record.pins.protocol):
             raise _CannotGoOn(
@@ -245,6 +259,14 @@ class AgentTransport:
                 _told(lost, {AGENT_CREDENTIAL_VAR: credential}))
         # Its processes are gone, so asking once more only copies what they left.
         return await self._retrieve(record, Owner.WORKFLOW, 'the connection was lost')
+
+    async def _require_commits_here(self, pins: RemotePins) -> None:
+        """Refuse commits the project does not have here, whose push would fail as if its host had refused it."""
+        for name, sha in (('base_sha', pins.base_sha), ('tip_sha', pins.tip_sha)):
+            code, _, said = await self._run_command(
+                ['git', 'cat-file', '-e', f'{sha}^{{commit}}'], cwd=self._project_root)
+            if code != 0:
+                raise _CannotGoOn(f'{self._project_root} does not have the {name} {sha}: {said}')
 
     async def _have_prepared(self, channel: AgentChannel, record: AttemptRecord, work: RemoteWork) -> None:
         status = await channel.where_it_stands()
@@ -340,6 +362,10 @@ class AgentTransport:
     ) -> AttemptRefused | AttemptUnresolved:
         """Journal that *failure* ended the attempt for *by*, and return what its caller has to hear."""
         reason = _told(failure, secrets)
+        if not isinstance(failure, _FORESEEN):
+            logger.error(
+                'attempt %s met an error in this code: %s', ref.request_id,
+                _without(secrets, ''.join(traceback.format_exception(failure))))
         try:
             record = await self._ledger.attempt(ref)
             if _is_the_hosts(failure):
@@ -422,24 +448,39 @@ def _fence_reason(failure: BaseException) -> FenceReason:
     match failure:
         case asyncio.CancelledError():
             return FenceReason.CANCELLED
-        case LeaseRefused():
+        case LeaseRefused(code=Refusal.EXPIRED):
             return FenceReason.LEASE_EXPIRED
+        case LeaseRefused(code=Refusal.MISMATCH):
+            return FenceReason.WORKER_MISMATCH
         case ConnectionError():  # Before OSError, which it is too.
             return FenceReason.CHANNEL_LOST
+        case ProtocolViolation():
+            return FenceReason.PROTOCOL_VIOLATION
         case ResultRefused() | ResultUnreadable() | OSError():
             return FenceReason.DELIVERY_FAILED
         case _:
-            return FenceReason.CHANNEL_LOST
+            return FenceReason.UNEXPECTED_FAILURE
 
 
 def _is_the_hosts(failure: BaseException) -> bool:
     """Whether *failure* counts against the host: its worker, its repository or the way to them."""
-    if isinstance(failure, LeaseRefused):
-        return failure.code is Refusal.MISMATCH
-    return isinstance(failure, (ConnectionError, ProtocolViolation, GateUnavailable, AgentHostRefused))
+    match failure:
+        case LeaseRefused(code=code):
+            return code is Refusal.MISMATCH
+        case OwnFrameRefused():  # Before ProtocolViolation, which it is too.
+            return False
+        case _:
+            return isinstance(failure, (ConnectionError, ProtocolViolation, GateUnavailable, AgentHostRefused))
 
 
 def _told(failure: BaseException, secrets: Mapping[str, str]) -> str:
-    """What *failure* says, without the value of any of *secrets*."""
-    text = json.dumps(str(failure).strip() or type(failure).__name__).encode()
-    return json.loads(redact_json(text, redaction_needles(secrets)))
+    """What *failure* says, with its type if that alone would not tell, and without the value of any of *secrets*."""
+    said, kind = str(failure).strip(), type(failure).__name__
+    if not said:
+        return kind
+    return _without(secrets, said if isinstance(failure, _FORESEEN) else f'{kind}: {said}')
+
+
+def _without(secrets: Mapping[str, str], text: str) -> str:
+    """*text* with the value of each of *secrets* blotted out."""
+    return json.loads(redact_json(json.dumps(text).encode(), redaction_needles(secrets)))

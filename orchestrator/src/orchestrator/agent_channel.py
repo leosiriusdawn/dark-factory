@@ -6,7 +6,8 @@ and decides nothing; ``agent_transport.py`` does, between two calls.
 
 A worker that is gone, silent or does not answer is a ``ConnectionError``, and
 what became of its attempt is for a new conversation to ask. A frame that breaks
-the protocol, on either side, is a ``ProtocolViolation``.
+the protocol is a ``ProtocolViolation``, and an ``OwnFrameRefused`` if it is one
+of this side's, which the worker then never saw.
 """
 
 from __future__ import annotations
@@ -54,7 +55,10 @@ from orchestrator.agent_protocol import (
     ToolReply,
 )
 
-__all__ = ['AgentChannel', 'NoAnswer', 'RunEvent', 'ToolAnswer', 'ToolService', 'WorkerHungUp', 'conversation']
+__all__ = [
+    'AgentChannel', 'NoAnswer', 'OwnFrameRefused', 'RunEvent', 'ToolAnswer', 'ToolService', 'WorkerHungUp',
+    'conversation',
+]
 
 logger = logging.getLogger(__name__)
 
@@ -91,6 +95,10 @@ class WorkerHungUp(ConnectionError):
 
 class NoAnswer(ConnectionError):
     """The worker lives, but this connection does not get what it asked for."""
+
+
+class OwnFrameRefused(ProtocolViolation):
+    """This side may not send what it was about to, so it did not; the worker has no part in that."""
 
 
 @contextlib.asynccontextmanager
@@ -243,7 +251,10 @@ class AgentChannel:
     # --- The conversation itself ---
 
     async def _send(self, kind: type[Frame], *, payload: bytes = b'', **fields: Any) -> None:
-        await self._stream.send(kind, request=self._record.ref, payload=payload, **fields)
+        try:
+            await self._stream.send(kind, request=self._record.ref, payload=payload, **fields)
+        except ProtocolViolation as refused:
+            raise OwnFrameRefused(refused.code, refused.detail) from refused
 
     async def _until(self, *kinds: type[_F]) -> _F:
         """The worker's next frame of one of *kinds*; what it says before that is of no use to who asks."""

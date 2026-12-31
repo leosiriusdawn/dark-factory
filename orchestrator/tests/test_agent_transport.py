@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
+import logging
 import os
 import shutil
 import traceback
 from collections.abc import Callable, Mapping
+from typing import NoReturn
 
 import pytest
 from _agent_attempt_fakes import GIVE_UP, UNREACHABLE, WallClock
@@ -28,6 +30,7 @@ from orchestrator.agent_attempt_state import (
 from orchestrator.agent_bootstrap import AgentHostProof
 from orchestrator.agent_collection import CollectedAttempt
 from orchestrator.agent_execution import AgentAttemptSpec, AttemptRefused, AttemptUnresolved
+from orchestrator.agent_hosts import AgentHostTarget
 from orchestrator.agent_inputs import AttemptInputs
 from orchestrator.agent_ledger import AgentLedger
 from orchestrator.agent_object_staging import ObjectStaging
@@ -140,11 +143,27 @@ class TestRefusedBeforeTheStart:
         assert 'inspect' not in rig.kinds()
         assert await rig.host_failures() == 1
 
-    async def test_by_a_host_that_is_gone(self, rig: TransportRig) -> None:
+    async def test_by_a_host_that_is_gone(self, rig: TransportRig, caplog: pytest.LogCaptureFixture) -> None:
         rig.unreachable = CONNECT_REFUSED
 
         assert CONNECT_REFUSED in await self._refusal(rig, await rig.leased())
         assert await rig.host_failures() == 1
+        assert _errors(caplog) == []
+
+    @pytest.mark.parametrize('pin', ['base_sha', 'tip_sha'])
+    async def test_by_a_commit_this_workstation_does_not_have(self, rig: TransportRig, pin: str) -> None:
+        reason = await self._refusal(rig, await rig.leased(**{pin: '9' * 40}))
+
+        assert pin in reason and '9' * 40 in reason
+        assert rig.kinds() == []
+        assert await rig.host_failures() == 0
+
+    async def test_by_a_spec_that_is_too_long_to_send(self, rig: TransportRig) -> None:
+        rig.policy = TransportPolicy(max_control_bytes=100_000)
+
+        assert 'oversize' in await self._refusal(rig, await rig.leased(prompt='x' * 100_000))
+        assert 'prepare' not in rig.kinds()
+        assert await rig.host_failures() == 0
 
     @pytest.mark.security_invariant
     @pytest.mark.parametrize('other', [
@@ -191,6 +210,49 @@ async def test_a_worker_that_cannot_launch_it_after_all_is_a_refusal_too(rig: Tr
     assert (record.state, record.stored) == (AttemptState.RELEASED, None)
     assert record.sealed is not None and record.sealed.event.never_launched
     assert await rig.host_failures() == 0
+
+
+def _errors(caplog: pytest.LogCaptureFixture) -> list[str]:
+    return [record.getMessage() for record in caplog.records if record.levelno >= logging.ERROR]
+
+
+class TestAnErrorNobodyForesaw:
+    """A fault in this code, which must not pass for a refusal like any other."""
+
+    @staticmethod
+    def _broken(_: object) -> NoReturn:
+        raise KeyError(f'plan of {CREDENTIAL}')
+
+    async def test_before_the_start_it_is_a_refusal_whose_whole_story_is_logged(
+        self, rig: TransportRig, caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        async def preflight(target: AgentHostTarget) -> AgentHostProof:
+            self._broken(target)
+
+        with pytest.raises(AttemptRefused, match='KeyError.*plan of') as refused:
+            await rig.transport(preflight=preflight).run(await rig.leased(), CREDENTIAL)
+
+        [told] = _errors(caplog)
+        assert str(rig.ref.request_id) in told
+        assert 'Traceback' in told and 'in _broken' in told and 'KeyError' in told
+        assert CREDENTIAL not in told and CREDENTIAL not in str(refused.value)
+        assert await rig.host_failures() == 0
+
+    async def test_after_the_start_the_fence_says_that_it_was_one(self, rig: TransportRig) -> None:
+        with pytest.raises(AttemptUnresolved, match='KeyError'):
+            await rig.transport(find_profile=self._broken).run(await rig.leased(), CREDENTIAL)
+
+        assert await _fence(rig) is FenceReason.UNEXPECTED_FAILURE
+        assert await rig.host_failures() == 0
+
+    async def test_from_a_retrieval_it_comes_with_its_cause(self, rig: TransportRig) -> None:
+        rig.faults[0] = _cut('seal', Fate.CUT_BEFORE)
+        await _unresolved(rig)
+
+        with pytest.raises(AttemptUnresolved) as unresolved:
+            await rig.transport(find_profile=self._broken).retrieve(rig.ref, by=Owner.RECOVERY, reason='lost')
+
+        assert isinstance(unresolved.value.__cause__, KeyError)
 
 
 async def test_a_stored_result_ends_the_hosts_run_of_failures(rig: TransportRig) -> None:
@@ -274,6 +336,20 @@ class TestALostConnection:
         assert [len(missing) for missing in arrived] == [3, 2]
         assert (await rig.record()).owner is Owner.WORKFLOW
 
+    async def test_another_machine_behind_the_second_connection_is_fenced_as_that(self, rig: TransportRig) -> None:
+        rig.faults[0] = _cut('chunk', Fate.CUT_WITHIN)
+        work = await rig.leased()
+        rig.worker.finishes.clear()
+        running = asyncio.create_task(rig.transport().run(work, CREDENTIAL))
+        await rig.journaled(lambda record: record.progress)
+        rig.worker.identity = rig.worker.identity.model_copy(update={'machine_id': 'b' * 32})
+        rig.worker.finishes.set()
+
+        with pytest.raises(AttemptUnresolved, match='machine_id'):
+            await running
+
+        assert ((await rig.record()).state, await _fence(rig)) == (AttemptState.SEALED, FenceReason.WORKER_MISMATCH)
+
     async def test_a_second_loss_leaves_it_to_recovery(self, rig: TransportRig) -> None:
         rig.faults[0] = rig.faults[1] = _cut('chunk', Fate.CUT_WITHIN)
 
@@ -319,6 +395,8 @@ class TestALostConnection:
         await _unresolved(rig)
 
         assert (await rig.record()).stored is None
+        assert await _fence(rig) is FenceReason.PROTOCOL_VIOLATION
+        assert await rig.host_failures() == 1
         assert 'acknowledge' not in rig.kinds()
         assert rig.connections == 1
 

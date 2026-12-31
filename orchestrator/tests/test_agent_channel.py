@@ -36,6 +36,7 @@ from orchestrator.agent_attempt_state import AttemptRecord, LeasePolicy, LeaseRe
 from orchestrator.agent_channel import (
     AgentChannel,
     NoAnswer,
+    OwnFrameRefused,
     ToolAnswer,
     ToolService,
     WorkerHungUp,
@@ -250,7 +251,7 @@ class TestTheRun:
     @pytest.mark.security_invariant
     async def test_the_credential_goes_out_once_and_into_no_text(self) -> None:
         async with _played(review_spec()) as (channel, peer):
-            with pytest.raises(ProtocolViolation) as too_early:
+            with pytest.raises(OwnFrameRefused) as too_early:
                 await channel.start(_CREDENTIAL)
             await _make_ready(channel, peer)
             await channel.start(_CREDENTIAL)
@@ -285,9 +286,11 @@ class TestTheRun:
     async def test_a_worker_that_refuses_is_quoted(self) -> None:
         spec = review_spec()
         async with _played(spec) as (channel, peer):
-            with pytest.raises(ProtocolViolation, match='schema_drift: .*schema 1234'):
+            with pytest.raises(ProtocolViolation, match='schema_drift: .*schema 1234') as refused:
                 await _while_answered(channel.where_it_stands(), _reply(
                     peer, Inspect, Fault, code=FaultCode.SCHEMA_DRIFT, detail='schema 1234'))
+
+        assert not isinstance(refused.value, OwnFrameRefused)
 
 
 def _read_all(raw: socket.socket) -> bytes:

@@ -178,12 +178,18 @@ class HostBinding(ContractRecord):
 class FenceReason(StrEnum):
     CANCELLED = 'cancelled'
     CHANNEL_LOST = 'channel_lost'
+    PROTOCOL_VIOLATION = 'protocol_violation'
+    """One side refused a frame of the other."""
+    WORKER_MISMATCH = 'worker_mismatch'
+    """Another worker answered than the leased one, or for another spec or result than the journal holds."""
     LEASE_EXPIRED = 'lease_expired'
     DRAIN_TIMEOUT = 'drain_timeout'
     REVOKED = 'revoked'
     CONTROLLER_RESTARTED = 'controller_restarted'
     DELIVERY_FAILED = 'delivery_failed'
     """The result could not be checked or stored on the workstation."""
+    UNEXPECTED_FAILURE = 'unexpected_failure'
+    """None of the others; the detail says what it was."""
 
 
 class HoldReason(StrEnum):

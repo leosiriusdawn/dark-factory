@@ -67,6 +67,7 @@ from orchestrator.agent_protocol import (
 from orchestrator.agent_supervision import seal_unlaunched
 from orchestrator.agent_transport import AgentTransport, RemoteWork
 from orchestrator.agent_worker import AgentWorker
+from orchestrator.agent_worker_profiles import WorkerProfile, profile_named
 from orchestrator.agent_worker_ssh import WorkerLost
 from orchestrator.agent_worker_store import StoredAttempt, WorkerStore
 from orchestrator.deployed_sha import DeployedSha
@@ -248,10 +249,13 @@ class TransportRig:
         await self.ledger.acquire(self.spec, host_binding(self.target), slots=1)
         return RemoteWork(spec=self.spec, inputs=inputs, target=self.target)
 
-    def transport(self, *, preflight: Preflight | None = None) -> AgentTransport:
+    def transport(
+        self, *, preflight: Preflight | None = None, find_profile: Callable[[str], WorkerProfile] = profile_named,
+    ) -> AgentTransport:
         """A new one over the same files, as after a restart."""
         return AgentTransport(
-            self.ledger, ResultStore(self.results), project_root=self.host.checkouts.controller,
+            self.ledger, ResultStore(self.results, find_profile=find_profile),
+            project_root=self.host.checkouts.controller,
             preflight=preflight or self._preflight, connect=self._connect, run_command=self._run_command, policy=self.policy)
 
     async def record(self) -> AttemptRecord:
@@ -314,7 +318,8 @@ class TransportRig:
             report=report, worker=_IDENTITY, protocol=protocol_identity(), gate_python='/srv/gate/a/python')
 
     async def _run_command(self, argv: list[str], *, cwd: str | Path | None = None) -> tuple[int, str, str]:
-        await self._note('refs' if argv[0] == 'git' else 'ssh')
+        if 'push' in argv or argv[0] == 'ssh':
+            await self._note('refs' if 'push' in argv else 'ssh')
         return await run_captured(argv, cwd=cwd)
 
     async def _observe(self, sender: Side, frame: Frame) -> None:
