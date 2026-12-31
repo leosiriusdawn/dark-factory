@@ -69,6 +69,8 @@ EFFECT_FIGURES: tuple[tuple[str, tuple[str, ...]], ...] = (
     ('false_contested', ('false_contested',)),
     ('pseudo_contradiction_contested', ('pseudo_contradiction_contested',)),
     ('duplicate_contested', ('duplicate_contested',)),
+    ('duplicate_attach_strict', ('duplicate_attach', 'strict')),
+    ('duplicate_attach_any', ('duplicate_attach', 'any')),
 )
 
 _SHA_PREFIX = 12
@@ -188,6 +190,7 @@ def arm_figures(arm: Arm) -> dict[str, Any]:
             confusion[_scoring.LABEL_PSEUDO_CONTRADICTION][OUTCOME_CONTESTED]
         ),
         'duplicate_contested': confusion[_scoring.LABEL_DUPLICATE][OUTCOME_CONTESTED],
+        'duplicate_attach': report['production_shape']['duplicate_attach'],
     }
 
 
@@ -270,6 +273,10 @@ def _rate_cell(block: Mapping[str, Any], denominator: str = 'n') -> str:
     return f'{block["correct"]}/{block[denominator]} = `{block["accuracy"]}`'
 
 
+def _attach_cell(block: Mapping[str, Any], count: str) -> str:
+    return f'{block[count]}/{block["n"]}'
+
+
 def _table(header: Sequence[str], rows: Sequence[Sequence[Any]]) -> list[str]:
     return [
         '| ' + ' | '.join(header) + ' |',
@@ -291,6 +298,8 @@ def render_markdown(comparison: Mapping[str, Any]) -> str:
             arm['figures']['false_contested'],
             arm['figures']['pseudo_contradiction_contested'],
             arm['figures']['duplicate_contested'],
+            _attach_cell(arm['figures']['duplicate_attach'], 'strict'),
+            _attach_cell(arm['figures']['duplicate_attach'], 'any'),
         )
         for arm in comparison['arms']
     ]
@@ -317,7 +326,7 @@ def render_markdown(comparison: Mapping[str, Any]) -> str:
         *_table(
             ['wording', 'model', 'cosine middle band', 'judged restate band',
              'every judged case', 'false contested', 'pseudo_contradiction contested',
-             'duplicate contested'],
+             'duplicate contested', 'duplicate attach strict', 'duplicate attach any'],
             arms,
         ),
         '',
