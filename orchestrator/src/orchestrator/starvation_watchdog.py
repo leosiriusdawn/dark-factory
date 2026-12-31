@@ -6,14 +6,13 @@ eligibility age past its gate's floor AND a stuck signal observed while it was
 a dispatch candidate.  Age alone is what every task in a deep backlog has, so
 age alone never fires.
 
-- ``dual`` — top-candidate skips >= ``skip_threshold`` and age >= ``idle_secs``.
 - ``lock_refused`` — lock refusals >= ``skip_threshold`` and age >=
   ``idle_only_secs``.  A refusal is a scan in which the task was refused its
   locks while a LOWER-ranked candidate dispatched, so priority does not explain
   the wait.  A task the scan never reaches accrues none.
 - ``park_blocked`` — the task's live park has a module held by another task,
   and the park is at least ``park_blocked_age_secs`` old.  It takes precedence:
-  a task parked behind a holder is never routed to a pinning gate.
+  a task parked behind a holder is never routed to the pinning gate.
 - ``heal_blocked_by_merge_waiter`` — a main-health fix's live park waits on a
   holder whose merge request waits, undecided, in a halted merge lane, and the
   park is at least ``heal_blocked_by_merge_waiter_age_secs`` old (task 12013).
@@ -45,7 +44,6 @@ _SUMMARY_LIMIT = 200
 
 
 class StarvationGate(StrEnum):
-    DUAL = 'dual'
     LOCK_REFUSED = 'lock_refused'
     PARK_BLOCKED = 'park_blocked'
     HEAL_BLOCKED_BY_MERGE_WAITER = 'heal_blocked_by_merge_waiter'
@@ -53,7 +51,7 @@ class StarvationGate(StrEnum):
     @property
     def pins(self) -> bool:
         """Whether a firing earns an auto-pin; a parked task needs its holder to finish."""
-        return self in (StarvationGate.DUAL, StarvationGate.LOCK_REFUSED)
+        return self is StarvationGate.LOCK_REFUSED
 
     @property
     def escalation_level(self) -> int:
@@ -92,7 +90,6 @@ class HaltedLaneWaiter:
 class CandidateFacts:
     task_id: str
     eligible_age_secs: float
-    skip_count: int
     lock_refusals: int
     park_block: ParkBlock | None
     # Filled only for a main-health fix with a park: its holders waiting in a halted lane.
@@ -159,10 +156,7 @@ def classify(facts: CandidateFacts, cfg: StarvationWatchdogConfig) -> Starvation
         if park_age >= cfg.park_blocked_age_secs:
             return StarvationGate.PARK_BLOCKED
         return None
-    age = facts.eligible_age_secs
-    if facts.skip_count >= cfg.skip_threshold and age >= cfg.idle_secs:
-        return StarvationGate.DUAL
-    if facts.lock_refusals >= cfg.skip_threshold and age >= cfg.idle_only_secs:
+    if facts.lock_refusals >= cfg.skip_threshold and facts.eligible_age_secs >= cfg.idle_only_secs:
         return StarvationGate.LOCK_REFUSED
     return None
 
@@ -236,25 +230,6 @@ def _park_blocked_text(
     return summary, detail
 
 
-def _dual_text(
-    facts: CandidateFacts, cfg: StarvationWatchdogConfig, head: str, tail: str,
-    blockers: Sequence[Blocker],
-) -> tuple[str, str]:
-    age = facts.eligible_age_secs
-    summary = (
-        f'{head} eligible {_hours(age)}, {facts.skip_count} top-skips '
-        f'(threshold {cfg.skip_threshold}); first blocker {_first_blocker(blockers)}'
-    )
-    detail = (
-        f'Task {facts.task_id} has been dispatch-eligible for {age:.0f}s (idle_secs='
-        f'{cfg.idle_secs}) and was skipped {facts.skip_count} times as the '
-        f'top-scored candidate because it could not take its module locks.  '
-        f'No reservation has resolved the contention.\n\n'
-        f'{tail}'
-    )
-    return summary, detail
-
-
 def _lock_refused_text(
     facts: CandidateFacts, cfg: StarvationWatchdogConfig, head: str, tail: str,
     blockers: Sequence[Blocker],
@@ -284,7 +259,7 @@ def escalation_text(
     """The (summary, detail) of one task's watchdog escalation: one text builder per gate."""
     head = f'{STARVATION_WATCHDOG_MARKER} [{gate.value}]: task {facts.task_id}'
     tail = (
-        f'eligible_age_secs={facts.eligible_age_secs:.0f}, skip_count={facts.skip_count}, '
+        f'eligible_age_secs={facts.eligible_age_secs:.0f}, '
         f'lock_refusals={facts.lock_refusals}, skip_threshold={cfg.skip_threshold}'
         f'\nBlockers:\n{_blocker_lines(blockers)}'
     )
@@ -293,8 +268,6 @@ def escalation_text(
             summary, detail = _heal_blocked_text(facts, cfg, head, tail)
         case StarvationGate.PARK_BLOCKED:
             summary, detail = _park_blocked_text(facts, cfg, head, tail)
-        case StarvationGate.DUAL:
-            summary, detail = _dual_text(facts, cfg, head, tail, blockers)
         case StarvationGate.LOCK_REFUSED:
             summary, detail = _lock_refused_text(facts, cfg, head, tail, blockers)
         case _:
