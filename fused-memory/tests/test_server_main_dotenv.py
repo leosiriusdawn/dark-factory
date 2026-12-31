@@ -90,3 +90,33 @@ os.chdir('sentinel')
 runpy.run_module('fused_memory.server', run_name='__main__')
 """
     assert PROBE in _names_reported_by(snippet, probe_dir)
+
+
+def test_importing_the_server_module_loads_no_dotenv(probe_dir: Path):
+    snippet = """
+import graphiti_core.graphiti
+
+os.chdir('sentinel')
+import fused_memory.server.main
+
+report()
+"""
+    assert _names_reported_by(snippet, probe_dir) == []
+
+
+def test_running_the_server_module_by_name_loads_the_dotenv_before_serving(probe_dir: Path):
+    """An installed unit starts the server by this name until an operator re-renders it.
+
+    Without ``socket.socket = None`` a regression would take the host-wide singleton lock and start a real server.
+    """
+    snippet = """
+import runpy, socket
+
+import fused_memory.server.main as server_main
+
+os.chdir('sentinel')
+server_main.main = report
+socket.socket = None
+runpy.run_module('fused_memory.server.main', run_name='__main__')
+"""
+    assert PROBE in _names_reported_by(snippet, probe_dir)
