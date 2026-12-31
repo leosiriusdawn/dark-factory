@@ -453,6 +453,7 @@ class TestWarmLaneGcReclaimGuard:
     ):
         git_ops.mark_pool_storage_present()
         script = _write_warm_lane_gc_stub(git_ops.project_root)
+        git_ops.warm_lane_pool = WarmLanePool(worktree_base=git_ops.worktree_base, size=1)
         assert git_ops.pool_storage_present()
 
         rc = await git_ops._run_warm_lane_gc_reclaim()
@@ -465,33 +466,26 @@ class TestWarmLaneGcReclaimGuard:
             ),
         ]
 
-    async def test_reclaim_runs_when_no_pool_configured(
-        self, git_ops: GitOps, gitless_runner: ScriptedGitRunner,
+    @pytest.mark.defect('explore:20261230T225940:3')
+    async def test_reclaim_skipped_quietly_when_no_pool_configured(
+        self, git_ops: GitOps, gitless_runner: ScriptedGitRunner, caplog,
     ):
-        """Step-15 review-fix: same rationale as
-        test_prune_runs_when_no_pool_configured — no pool configured means
-        pool_storage_present() is permanently False by design, not a real
-        mount-down incident; the guard must not fire and reclaim must
-        proceed normally."""
+        """A pool-less project has no base target, so warm-lane-gc.sh exits 1
+        before it examines a single worktree: do not start it, and do not
+        report the skip as a fault."""
         git_ops.worktree_base.mkdir(parents=True, exist_ok=True)
-        script = _write_warm_lane_gc_stub(git_ops.project_root)
-        assert git_ops.warm_lane_pool is None
-        assert git_ops.spec_warm_lane_pool is None
+        _write_warm_lane_gc_stub(git_ops.project_root)
         assert not git_ops.pool_in_use()
-        assert not git_ops.pool_storage_present()
 
         callback = Mock()
         git_ops._on_pool_storage_absent = callback
 
-        rc = await git_ops._run_warm_lane_gc_reclaim()
+        with caplog.at_level(logging.INFO, logger='orchestrator'):
+            rc = await git_ops._run_warm_lane_gc_reclaim()
 
-        assert rc == 0
-        assert gitless_runner.calls == [
-            GitCall(
-                (str(script), 'reclaim', '--mount', str(git_ops.worktree_base)),
-                git_ops.project_root,
-            ),
-        ]
+        assert rc == 127
+        assert gitless_runner.calls == []
+        assert [r.message for r in caplog.records if r.levelno >= logging.WARNING] == []
         callback.assert_not_called()
 
     async def test_reclaim_runs_and_recreates_sentinel_when_bootstrap_ok(
