@@ -51,7 +51,11 @@ from fused_memory.maintenance.triage_audit import (
     AuditSnapshot,
     survey_epoch,
 )
-from fused_memory.maintenance.triage_audit_ledger import AuditLedgerUnavailable, RouteState
+from fused_memory.maintenance.triage_audit_ledger import (
+    AuditLedger,
+    AuditLedgerUnavailable,
+    RouteState,
+)
 from fused_memory.maintenance.triage_cohort import (
     Arm,
     CohortOp,
@@ -108,6 +112,7 @@ logger = logging.getLogger(__name__)
 
 __all__ = [
     'CANARY_BUCKETS',
+    'READER_PROOF_RECENCY',
     'TRIAL_RECENCY',
     'Applied',
     'AppliedAction',
@@ -124,6 +129,9 @@ __all__ = [
 CANARY_BUCKETS: Final = ROUTING_BUCKETS // 10
 #: A trial settled this recently proves the producer live, and its verdict the candidate model.
 TRIAL_RECENCY: Final = timedelta(hours=24)
+#: A baseline's reader proof this recent still proves the reader live. The gate reads it once, on day
+#: seven, and an unproven reader ends the epoch, so it spans several scheduled audit runs.
+READER_PROOF_RECENCY: Final = timedelta(hours=24)
 
 #: The states of a triaged write that no one stored record settled.
 _UNLANDED: Final = frozenset({TrialState.FAILED, TrialState.AMBIGUOUS})
@@ -215,11 +223,19 @@ def _prior_ops(records: Iterable[Mapping[str, Any]]) -> dict[str, CohortOp]:
     return prior
 
 
-def _readers_live(audit: AuditDeps, epoch_id: str, now: datetime) -> bool:
-    """Every reader is routed, its route is not latched, and it has answered in this epoch's audit."""
+def _answered(ledger: AuditLedger, epoch: EpochState, now: datetime) -> frozenset[ReaderId]:
+    """The readers *epoch*'s audit has had answers from; in BASELINE, those with a proof still recent at *now*."""
+    if epoch.phase is Phase.BASELINE:
+        proofs = ledger.reader_proofs(epoch.epoch_id)
+        return frozenset(reader for reader, at in proofs.items() if now - at <= READER_PROOF_RECENCY)
+    return frozenset(reading.key.reader for reading in ledger.readings(epoch.epoch_id))
+
+
+def _readers_live(audit: AuditDeps, epoch: EpochState, now: datetime) -> bool:
+    """Every reader is routed, its route is not latched, and *epoch*'s audit has had its answers (:func:`_answered`)."""
     ledger = audit.audit_ledger
     try:
-        answered = {reading.key.reader for reading in ledger.readings(epoch_id)}
+        answered = _answered(ledger, epoch, now)
         return all(
             reader in audit.routes and reader in answered
             and ledger.route_health(reader, at=now).state is not RouteState.LATCHED
@@ -258,7 +274,8 @@ def _liveness(
     * PRODUCER: a fresh PRODUCER beat that says running, and a trial settled within :data:`TRIAL_RECENCY`.
       The beat's own counters restart with the process, so they prove nothing.
     * JOURNAL: a journal audit applied in this epoch (its watermark moved).
-    * READERS: every reader routed, not latched, and answering in this epoch's audit.
+    * READERS: every reader routed, not latched, and answering in this epoch's audit; in BASELINE, which
+      audits no separation, each reader's proof on the synthetic pair within :data:`READER_PROOF_RECENCY`.
     * SWEEP: ``link_heal.db`` readable, no project's sweep overdue, and an exact examination of a trial link.
     * MODEL: a verdict on a trial settled within :data:`TRIAL_RECENCY`.
     """
@@ -325,7 +342,7 @@ class StoreInputs:
         if epoch.phase is Phase.BASELINE and backlog is not None:
             await store.measurements.record_overdue_repair(epoch.epoch_id, overdue_repairs(backlog), at=now)
         async with asyncio.timeout(self.audit.read_timeout):
-            readers = await asyncio.to_thread(_readers_live, self.audit, epoch.epoch_id, now)
+            readers = await asyncio.to_thread(_readers_live, self.audit, epoch, now)
         inputs = RolloutInputs(
             epoch_id=epoch.epoch_id,
             phase=epoch.phase,
