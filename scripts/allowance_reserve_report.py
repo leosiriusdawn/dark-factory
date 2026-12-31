@@ -43,6 +43,7 @@ CAP_HIT: Final = 'cap_hit'
 class OrchestratorEvent(StrEnum):
     DISPATCH_HOLD = 'dispatch_reserve_hold'
     SLOT_WAIT = 'reserve_slot_wait'
+    RUN_SLOTS_OPENED = 'run_slots_opened'
 
 
 RUNS_DB_RELPATH: Final = Path('data/orchestrator/runs.db')
@@ -404,6 +405,14 @@ class SlotWaitRow:
 
 
 @dataclass(frozen=True)
+class RunSlotsRow:
+    """One run_slots_opened event: a process's general slot count, recorded when its run loop began."""
+
+    slots: int
+    created_at: datetime
+
+
+@dataclass(frozen=True)
 class InvocationRow:
     """One attempt of a call on the reserve account, from the invocations table.
 
@@ -471,10 +480,11 @@ def read_invocations(conn: sqlite3.Connection, store: Store, account: str, lower
 
 @dataclass(frozen=True)
 class SchedulerEvents:
-    """The orchestrator's reserve events in one store; a store with no events table has none."""
+    """The orchestrator's reserve events and run-slot counts in one store; a store with no events table has none."""
 
     holds: tuple[HoldRow, ...]
     slot_waits: tuple[SlotWaitRow, ...]
+    run_slots: tuple[RunSlotsRow, ...]
 
 
 def has_table(conn: sqlite3.Connection, name: str) -> bool:
@@ -482,13 +492,23 @@ def has_table(conn: sqlite3.Connection, name: str) -> bool:
     return found is not None
 
 
+def read_run_slots(conn: sqlite3.Connection) -> tuple[RunSlotsRow, ...]:
+    """Every recorded slot count, oldest first, however old: a process records its count once, when it starts."""
+    rows = conn.execute(
+        'SELECT data, timestamp FROM events WHERE event_type = ?', (OrchestratorEvent.RUN_SLOTS_OPENED.value,)
+    ).fetchall()
+    recorded = (
+        RunSlotsRow(slots, parse_instant(at)) for data, at in rows if (slots := _count(_details(data), 'slots'))
+    )
+    return tuple(sorted(recorded, key=lambda row: row.created_at))
+
+
 def read_scheduler_events(conn: sqlite3.Connection, lower: datetime) -> SchedulerEvents | None:
     if not has_table(conn, 'events'):
         return None
-    types = tuple(event.value for event in OrchestratorEvent)
     rows = conn.execute(
         'SELECT event_type, data, timestamp FROM events WHERE timestamp >= ? AND event_type IN (?, ?)',
-        (lower.isoformat(), *types),
+        (lower.isoformat(), OrchestratorEvent.DISPATCH_HOLD.value, OrchestratorEvent.SLOT_WAIT.value),
     ).fetchall()
     parsed = [(event_type, _details(data), parse_instant(at)) for event_type, data, at in rows]
     return SchedulerEvents(
@@ -498,6 +518,7 @@ def read_scheduler_events(conn: sqlite3.Connection, lower: datetime) -> Schedule
         slot_waits=tuple(
             SlotWaitRow.of(data, at) for event_type, data, at in parsed if event_type == OrchestratorEvent.SLOT_WAIT
         ),
+        run_slots=read_run_slots(conn),
     )
 
 
@@ -532,9 +553,12 @@ class StoreReading:
 
     @property
     def slots(self) -> int | None:
-        """The store's slot count as its reserve_slot_wait rows record it, or None."""
-        recorded = [row.slots for row in self.scheduler.slot_waits if row.slots] if self.scheduler else []
-        return max(recorded) if recorded else None
+        """The store's slot count as its run_slots_opened rows record it, else as its reserve_slot_wait rows do."""
+        if self.scheduler is None:
+            return None
+        recorded = [row.slots for row in self.scheduler.run_slots]
+        named = [row.slots for row in self.scheduler.slot_waits if row.slots]
+        return max(recorded or named, default=None)
 
 
 def read_store(store: Store, configs: Sequence[ConfigRow], account: str, lower: datetime) -> StoreReading:
