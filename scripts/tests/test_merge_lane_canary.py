@@ -10,8 +10,11 @@ from __future__ import annotations
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
+import main_probe_row_fixtures as probe_rows
 import merge_lane_canary as canary
 import pytest
+from orchestrator.main_probe_record import ProbeDecision
+from orchestrator.verify_breadth import Breadth
 
 T0 = datetime(2026, 11, 20, 0, 0, tzinfo=UTC)
 
@@ -627,6 +630,55 @@ def test_red_episodes_of_no_sweep_verdict_are_unmeasured():
     # verdict did not measure main's colour, so it is not "zero episodes".
     assert canary.sweep_red_episodes([], {}) is None
     assert canary.sweep_red_episodes([sweep(100, 'a', True)], {}) == canary.RedEpisodes(episodes=(), unconfirmed=0)
+
+
+def probe_row(minutes: float, letter: str, decision: ProbeDecision, *modules: str) -> dict[str, Any]:
+    """One main_probe row about the SHA *letter* names, its failing modules *modules* (default orchestrator)."""
+    return ev(minutes, '7', **probe_rows.probe_data(full(letter), decision, modules or ('orchestrator',)))
+
+
+def test_main_probes_type_each_answer_about_bare_main_and_drop_the_failsafe_ones():
+    probes = canary.main_probes([
+        probe_row(1, 'a', probe_rows.INHERITED, 'orchestrator', 'shared'),
+        probe_row(2, 'b', probe_rows.passed('orchestrator', 'scripts')),
+        probe_row(3, 'c', probe_rows.MISMATCHED),
+        probe_row(4, 'd', probe_rows.ID_DIFF_ATTRIBUTABLE),
+        probe_row(5, 'e', probe_rows.FAILSAFE),
+    ])
+
+    assert [(p.at, p.sha, p.failing_modules, p.probed_modules) for p in probes] == [
+        (at(1), full('a'), ('orchestrator', 'shared'), ()),
+        (at(2), full('b'), ('orchestrator',), ('orchestrator', 'scripts')),
+        (at(3), full('c'), ('orchestrator',), ()),
+        (at(4), full('d'), ('orchestrator',), ()),
+    ]
+    assert [(p.inherited, p.passed, p.failed_another_way) for p in probes] == [
+        (True, False, False), (False, True, False), (False, False, True), (False, False, False),
+    ]
+
+
+def test_a_probe_answer_outside_the_guards_vocabulary_is_refused():
+    unknown = probe_row(1, 'a', probe_rows.INHERITED)
+    unknown['data']['verdict'] = 'inherited_twice'
+    with pytest.raises(ValueError, match='inherited_twice'):
+        canary.main_probes([unknown])
+
+
+def test_whole_tree_gate_passes_leave_out_every_verdict_that_does_not_show_the_whole_tree_green():
+    unstated = probe_rows.gate_data(full('f'))
+    del unstated['breadth']
+    verify = [
+        ev(minute, 'm', **data) for minute, data in enumerate([
+            probe_rows.gate_data(full('a')),
+            probe_rows.gate_data(full('b'), passed=False),
+            probe_rows.gate_data(full('c'), breadth=Breadth.NARROW),
+            probe_rows.gate_data(full('d'), breadth=Breadth.SUBSET),
+            probe_rows.gate_data(full('e'), over_known_red=[probe_rows.KNOWN_RED]),
+            unstated,
+        ])
+    ]
+
+    assert canary.whole_tree_gate_passes(verify) == (full('a'),)
 
 
 def episode(start: float, end: float | None, after: float | None = None) -> canary.RedEpisode:
