@@ -70,6 +70,15 @@ The other figures the rule reports without deciding on:
 - Duplicate accuracy is 26/75 on the retrieved slates against 37/75 for F3′,
   and 43/75 on the seeded slates against 49/75.
 
+Two labels in the committed files name the wrong prompt. The figures and the
+`judge_system_prompt_sha256` values beside them are right:
+
+- The `pseudo_contradiction` caveat in `f3p__retrieved.{json,md}` and
+  `f3p__seeded.{json,md}` gives the new any-part definition of `contests`. Those
+  runs sent F3′, which does not contain it.
+- `shipped_prompt_commit` and `shipped_prompt_sha256` in `m3_report.{json,md}`
+  name the baseline arm's prompt, which is F3′, not the prompt shipped here.
+
 One step differed from the runbook. The slates were snapshotted by the
 arbiter's own retrieval in a separate step and checked before any judge call,
 so the arbiter run also read them with `--slates-in`, not `--slates-out`.

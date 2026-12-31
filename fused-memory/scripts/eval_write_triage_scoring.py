@@ -776,10 +776,14 @@ def _judged_share(label: str, routing: Mapping[str, Any] | None) -> str:
 
 
 def pseudo_contradiction_caveat(
-    scored: Mapping[str, Any], routing: Mapping[str, Any] | None,
+    scored: Mapping[str, Any],
+    routing: Mapping[str, Any] | None,
+    judge_system_prompt_sha256: Any,
 ) -> str:
-    """How the pseudo_contradiction class read under the shipped `contests` definition.
+    """How the pseudo_contradiction class read under the run's own `contests` definition.
 
+    The definition belongs to the prompt the run sent, so the caveat names
+    that prompt and never restates it: a run may send a historical wording.
     Derived from the scored confusion row, and from the route split where the
     run measured one, so the counts have one source. It reports the reading
     and asserts nothing about whether it is right: the records keep the labels
@@ -790,18 +794,16 @@ def pseudo_contradiction_caveat(
     n = scored['per_class'][label]['n']
     breakdown = ', '.join(f'`{outcome}` {row[outcome]}' for outcome in EVAL_OUTCOMES)
     return (
-        'Under the shipped `contests` definition — the entry says any part of '
-        "a candidate is wrong, outdated or different (Leo's ruling 2026-09-30, "
-        "plans/write-triage-flip-readiness-prd.md §11.3 C1'', read of any part "
-        'since task 15751) — the judge '
+        'Under the `contests` definition of the prompt this run sent '
+        f'(sha256 `{judge_system_prompt_sha256}`), the judge '
         f'answered `contested` on {row[OUTCOME_CONTESTED]} of {n} {label} '
         f'cases{_judged_share(label, routing)}; all outcomes: '
         f'{breakdown}. These records were '
-        'adjudicated NOT contradictions under the EARLIER definition ("cannot '
-        'be true at the same time"), and this report still scores `contested` '
+        'adjudicated NOT contradictions under the definition "cannot be true '
+        'at the same time", and this report scores `contested` '
         'on them as wrong and counts it in false_contested. The fixture is '
-        'deliberately not relabelled, so this reports how the new definition '
-        'reads them without asserting which reading is right.'
+        "deliberately not relabelled, so this reports how that prompt's "
+        'definition reads them without asserting which reading is right.'
     )
 
 
@@ -901,7 +903,9 @@ def build_report(
         },
         'caveats': [
             *caveats_for(run_provenance.get('slate_mode')),
-            pseudo_contradiction_caveat(scored, routing),
+            pseudo_contradiction_caveat(
+                scored, routing, run_provenance['judge_system_prompt_sha256'],
+            ),
             duplicate_contested_caveat(
                 scored, routing, run_provenance['judge_model'],
             ),

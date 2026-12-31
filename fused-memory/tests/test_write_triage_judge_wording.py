@@ -41,6 +41,13 @@ def _mod() -> types.ModuleType:
     )
 
 
+@functools.cache
+def _scoring() -> types.ModuleType:
+    return load_script_module(
+        SCRIPTS / 'eval_write_triage_scoring.py', 'eval_write_triage_scoring',
+    )
+
+
 def _sha(text: str) -> str:
     return hashlib.sha256(text.encode()).hexdigest()
 
@@ -92,6 +99,19 @@ class TestWordings:
         prompt = _mod().system_prompt(_mod().WORDING_F3P)
         assert prompt is _mod().F3P_JUDGE_SYSTEM_PROMPT
         assert _sha(prompt) == F3P_SHA256
+
+    @pytest.mark.parametrize('wording', ['shipped', 'pre-psi', 'psi', 'f3p'])
+    def test_a_report_reads_contests_under_the_prompt_its_run_sent(self, wording: str) -> None:
+        sha = _mod().prompt_sha256(wording)
+        report = _scoring().build_report(
+            scored=_scoring().score_cases([], []),
+            provenance={'judge_system_prompt_sha256': sha},
+        )
+        (caveat,) = [
+            text for text in report['caveats']
+            if f'0 of 0 {_scoring().LABEL_PSEUDO_CONTRADICTION}' in text
+        ]
+        assert sha in caveat
 
     def test_no_historical_prompt_follows_the_live_prompt_or_exemplars(self) -> None:
         exemplars = tuple(
