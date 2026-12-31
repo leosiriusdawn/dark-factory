@@ -3,11 +3,12 @@
 A member parks merge-deferred to wait for a train.  It stays owned while a
 train the merge lane holds lists it, a live single merge request was submitted
 under its id (task 7022), a live workflow holds it, a live claimant or a
-pinning escalation holds it, it carries a carrier hold
-(``metadata.merge_carrier_hold: true``, task 13019), or a peer of its declared
-train is still active.  A member with none of these owners is abandoned.  The operator's view
-of the sweep, including how to hold a member by hand, is OPERATIONS.md
-§ "Abandoned merge-deferred members (task 4737)".
+pinning escalation holds it, it carries a carrier hold (the
+``metadata.merge_carrier_hold`` record of who holds it, since when and why,
+task 13019), or a peer of its declared train is still active.  A member with
+none of these owners is abandoned.  The operator's view of the sweep, including
+how to hold a member by hand, is OPERATIONS.md § "Abandoned merge-deferred
+members (task 4737)".
 """
 
 from __future__ import annotations
@@ -16,17 +17,23 @@ import asyncio
 import enum
 import logging
 from collections import Counter
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any, Final, Literal, Protocol
 
 from escalation.categories import EscalationCategory
 from escalation.filing import EscalationDraft, EscalationFiler, FilingPolicy, TaskSubject
-from shared.merge_carrier_hold import carrier_held
+from shared.merge_carrier_hold import CarrierHold, MalformedCarrierHold, parse_carrier_hold
 from shared.task_claimant import is_stranded_any_status
 from shared.task_statuses import ACTIVE
 
+from orchestrator.carrier_hold_alarm import (
+    PARKED_SWEEP_ROLE,
+    PARKED_SWEEP_RUNBOOK,
+    alarm_overdue_hold,
+    is_hold_alarm,
+)
 from orchestrator.merge_lane import MemberRedriveOutcome
 from orchestrator.recovery_pins import records_pin_recovery
 from orchestrator.scheduler import train_order_key
@@ -40,8 +47,6 @@ logger = logging.getLogger(__name__)
 
 MERGE_DEFERRED_ABANDONED_CATEGORY: Final[str] = EscalationCategory.MERGE_DEFERRED_ABANDONED.value
 
-_AGENT_ROLE = 'harness-merge-deferred-recovery'
-_RUNBOOK = 'OPERATIONS.md § "Abandoned merge-deferred members (task 4737)"'
 _ABSENT_OWNERS = (
     'no train in merge-lane custody, no live single merge request, no live workflow, '
     'no live claimant, no pinning escalation, no carrier hold (metadata.merge_carrier_hold) '
@@ -87,12 +92,22 @@ class DeclaredTrainRef:
         return cls(str(train['id']), train_order_key(task))
 
 
+def _carrier_hold(task_id: str, metadata: Mapping[str, Any] | None) -> CarrierHold | None:
+    try:
+        return parse_carrier_hold(metadata)
+    except MalformedCarrierHold as malformed:
+        logger.warning(
+            'Abandoned merge-deferred sweep: task %s is not held: %s', task_id, malformed,
+        )
+        return None
+
+
 @dataclass(frozen=True)
 class ParkedMember:
     task_id: str
     declared_train: DeclaredTrainRef | None
     claimant_live: bool
-    carrier_held: bool = False
+    carrier_hold: CarrierHold | None = None
 
     @classmethod
     def from_task(
@@ -101,12 +116,11 @@ class ParkedMember:
         task_id = _task_id(task)
         if task_id is None:
             return None
-        metadata = task.get('metadata')
         return cls(
             task_id=task_id,
             declared_train=DeclaredTrainRef.from_task(task),
             claimant_live=not is_stranded_any_status(task, now, claimant_ttl),
-            carrier_held=carrier_held(metadata if isinstance(metadata, Mapping) else None),
+            carrier_hold=_carrier_hold(task_id, task.get('metadata')),
         )
 
 
@@ -262,13 +276,20 @@ _NOTHING_SWEPT = SweepReport(owners={}, suspects=frozenset(), outcomes={})
 class _Snapshot:
     members: tuple[ParkedMember, ...]
     peers: tuple[TrainPeer, ...]
+    read_at: datetime
+
+
+def _utc_now() -> datetime:
+    return datetime.now(UTC)
 
 
 class AbandonedMemberSweep:
     """Re-drives each merge-deferred member found abandoned on two consecutive
-    passes, and files one escalation per target it acted on."""
+    passes, and files one escalation per target it acted on.  A member under a
+    carrier hold is never re-driven; one held too long is alarmed on."""
 
-    def __init__(self) -> None:
+    def __init__(self, clock: Callable[[], datetime] = _utc_now) -> None:
+        self._clock = clock
         self._suspects: frozenset[str] = frozenset()
 
     async def run_pass(
@@ -283,13 +304,18 @@ class AbandonedMemberSweep:
         previous, self._suspects = self._suspects, frozenset()
         if lane is None:
             return _NOTHING_SWEPT
-        snapshot = await _snapshot(tasks, claimant_ttl)
+        snapshot = await _snapshot(tasks, claimant_ttl, self._clock)
         if snapshot is None:
             return _NOTHING_SWEPT
         view = _ownership_view(snapshot, lane, requests, tasks, escalations)
         owners = {member.task_id: owner_of(member, view) for member in snapshot.members}
         abandoned = [m for m in snapshot.members if owners[m.task_id] is ParkedOwner.NONE]
         self._suspects = frozenset(member.task_id for member in abandoned)
+        for member in snapshot.members:
+            if member.carrier_hold is not None:
+                await alarm_overdue_hold(
+                    escalations, member.task_id, member.carrier_hold, now=snapshot.read_at,
+                )
         outcomes: dict[str, MemberRedriveOutcome] = {}
         for target in recovery_targets(abandoned, view):
             if target.redrive_id in previous and not _submitted_since_view(requests, target):
@@ -323,7 +349,9 @@ def _submitted_since_view(requests: LiveMergeRequests, target: RecoveryTarget) -
     return bool(submitted)
 
 
-async def _snapshot(tasks: ParkedTaskStore, claimant_ttl: timedelta) -> _Snapshot | None:
+async def _snapshot(
+    tasks: ParkedTaskStore, claimant_ttl: timedelta, clock: Callable[[], datetime],
+) -> _Snapshot | None:
     """Every non-terminal row, infra-hold included: an infra-held peer keeps
     its declared train active."""
     rows = await tasks.get_tasks(statuses=ACTIVE, distinguish_failure=True)
@@ -333,13 +361,14 @@ async def _snapshot(tasks: ParkedTaskStore, claimant_ttl: timedelta) -> _Snapsho
             'pass; every member needs two fresh consecutive sightings again',
         )
         return None
-    now = datetime.now(UTC)
+    now = clock()
     parked = (row for row in rows if row.get('status') == TaskStatus.MERGE_DEFERRED)
     members = (ParkedMember.from_task(row, now=now, claimant_ttl=claimant_ttl) for row in parked)
     peers = (TrainPeer.from_task(row) for row in rows)
     return _Snapshot(
         members=tuple(m for m in members if m is not None),
         peers=tuple(p for p in peers if p is not None),
+        read_at=now,
     )
 
 
@@ -361,7 +390,7 @@ def _ownership_view(
         externally_held=frozenset(
             m.task_id for m in snapshot.members if _externally_held(m, escalations)
         ),
-        carrier_held=frozenset(m.task_id for m in snapshot.members if m.carrier_held),
+        carrier_held=frozenset(m.task_id for m in snapshot.members if m.carrier_hold is not None),
         declared_trains={train_id: tuple(peers) for train_id, peers in trains.items()},
     )
 
@@ -370,6 +399,8 @@ def _externally_held(member: ParkedMember, escalations: EscalationQueue | None) 
     if member.claimant_live:
         return True
     records = _pending_records(escalations, member.task_id)
+    if records is not None:
+        records = [record for record in records if not is_hold_alarm(record)]
     return records_pin_recovery(member.task_id, records, live_claimant=False)
 
 
@@ -491,7 +522,7 @@ def _draft(
     )
     return EscalationDraft(
         subject=TaskSubject(target.redrive_id),
-        agent_role=_AGENT_ROLE,
+        agent_role=PARKED_SWEEP_ROLE,
         category=EscalationCategory.MERGE_DEFERRED_ABANDONED,
         severity=filing.severity,
         suggested_action=filing.suggested_action,
@@ -503,6 +534,6 @@ def _draft(
             f'Members: {", ".join(target.members)}{train}',
             f'Outcomes: {_render(outcomes)}',
             f'Found merge-deferred on two consecutive passes with {_ABSENT_OWNERS}.',
-            f'Runbook: {_RUNBOOK}.',
+            f'Runbook: {PARKED_SWEEP_RUNBOOK}.',
         )),
     )

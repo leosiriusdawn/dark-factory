@@ -13,6 +13,8 @@ callbacks.
 from __future__ import annotations
 
 import asyncio
+import logging
+import re
 import threading
 from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
@@ -32,6 +34,12 @@ from _parked_task_store import (
 )
 from escalation.models import Escalation
 from escalation.queue import EscalationQueue
+from shared.merge_carrier_hold import (
+    CARRIER_HOLD_RECORD_SHAPE,
+    CarrierHold,
+    CarrierHoldRecord,
+    LegacyCarrierHold,
+)
 from test_git_ops_unstack import _commit_files, _init_repo, _make_git_ops, _rev_parse
 from test_merge_lane_member_redrive import add_unlanded, land_attributed
 from test_merge_lane_parked_custody import held_train_request, until_custody
@@ -107,6 +115,13 @@ def _view(
     )
 
 
+def _sweep_warnings(caplog: pytest.LogCaptureFixture) -> list[str]:
+    return [
+        rec.getMessage() for rec in caplog.records
+        if rec.name == 'orchestrator.merge_deferred_recovery' and rec.levelno == logging.WARNING
+    ]
+
+
 class TestParkedMemberFromTask:
     def test_the_id_is_a_string(self) -> None:
         member = _parse(_row(42))
@@ -157,21 +172,45 @@ class TestParkedMemberFromTask:
     def test_a_row_without_an_id_is_skipped(self, tid: Any) -> None:
         assert _parse(_row(tid)) is None
 
-    def test_a_literal_true_carrier_hold_holds_the_member(self) -> None:
-        member = _parse(_row('a', metadata={'merge_carrier_hold': True}))
+    @pytest.mark.parametrize(('value', 'hold'), [
+        (
+            {'holder': 'prd-session x', 'since': '2026-10-14T09:00:00Z', 'reason': 'lands x'},
+            CarrierHoldRecord(
+                holder='prd-session x', since=datetime(2026, 10, 14, 9, 0, tzinfo=UTC),
+                reason='lands x',
+            ),
+        ),
+        (True, LegacyCarrierHold()),
+    ], ids=['record', 'legacy-true'])
+    def test_a_carrier_hold_is_carried_typed(self, value: object, hold: CarrierHold) -> None:
+        member = _parse(_row('a', metadata={'merge_carrier_hold': value}))
         assert member is not None
-        assert member.carrier_held
+        assert member.carrier_hold == hold
 
     @pytest.mark.parametrize('metadata', [
-        {}, {'merge_carrier_hold': False}, {'merge_carrier_hold': 'yes'},
-        {'merge_carrier_hold': 1}, {'merge_carrier_hold': None},
+        {}, {'merge_carrier_hold': False}, {'merge_carrier_hold': None},
     ])
-    def test_anything_but_a_literal_true_carrier_hold_does_not(
-        self, metadata: dict[str, Any],
+    def test_no_carrier_hold_is_silent(
+        self, metadata: dict[str, Any], caplog: pytest.LogCaptureFixture,
     ) -> None:
         member = _parse(_row('a', metadata=metadata))
         assert member is not None
-        assert not member.carrier_held
+        assert member.carrier_hold is None
+        assert caplog.records == []
+
+    @pytest.mark.parametrize(('value', 'defect'), [
+        ('yes', "'yes'"), (1, '1, not a record'),
+        ({'holder': 'prd-session x', 'reason': 'lands x'}, "'since'"),
+    ])
+    def test_a_malformed_carrier_hold_does_not_hold_and_warns_once(
+        self, value: object, defect: str, caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        member = _parse(_row('t-7', metadata={'merge_carrier_hold': value}))
+        assert member is not None
+        assert member.carrier_hold is None
+        (warning,) = _sweep_warnings(caplog)
+        for part in ('t-7', 'merge_carrier_hold', defect):
+            assert part in warning
 
 
 class TestTrainPeerFromTask:
@@ -203,7 +242,10 @@ class TestOwnerOf:
         assert owner_of(_member('a'), _view(external=['a'])) is ParkedOwner.EXTERNAL_HOLD
 
     def test_a_carrier_hold_owns_its_member(self) -> None:
-        held = ParkedMember(task_id='a', declared_train=None, claimant_live=False, carrier_held=True)
+        held = ParkedMember(
+            task_id='a', declared_train=None, claimant_live=False,
+            carrier_hold=LegacyCarrierHold(),
+        )
         assert owner_of(held, _view(carrier=['a'])) is ParkedOwner.CARRIER_HOLD
 
     def test_an_external_hold_wins_over_a_carrier_hold(self) -> None:
@@ -343,6 +385,11 @@ class _UnreadableQueue(EscalationQueue):
         raise OSError('escalation store unreadable')
 
 
+class _UnwritableQueue(EscalationQueue):
+    def submit(self, escalation: Escalation) -> str:
+        raise OSError('escalation store unwritable')
+
+
 @dataclass
 class _Sweep:
     lane: _FakeLane
@@ -366,6 +413,13 @@ class _Sweep:
         return [
             esc for esc in self.queue.get_by_task(tid, status='pending')
             if esc.category == MERGE_DEFERRED_ABANDONED_CATEGORY
+        ]
+
+    def overdue(self, tid: str) -> list[Escalation]:
+        assert self.queue is not None
+        return [
+            esc for esc in self.queue.get_by_task(tid, status='pending')
+            if esc.category == 'merge_carrier_hold_overdue'
         ]
 
     def redriven(self) -> list[tuple[list[str], bool]]:
@@ -686,15 +740,30 @@ class TestOwnership:
         assert sweep.redriven() == []
 
 
+def _hold(since: datetime) -> dict[str, str]:
+    return {
+        'holder': 'prd-session x', 'since': since.isoformat(), 'reason': 'lands the x PRD family',
+    }
+
+
+def _held_row(hold: object, tid: str = 'h') -> dict:
+    return _row(tid, metadata={'merge_carrier_hold': hold})
+
+
 @pytest.mark.asyncio
 class TestCarrierHold:
-    """A carrier parked by hand with ``metadata.merge_carrier_hold: true`` (task 13019)."""
+    """A carrier parked by hand under ``metadata.merge_carrier_hold`` (tasks 13019 and 15758)."""
+
+    @pytest.fixture
+    def sweep(self, sweep: _Sweep) -> _Sweep:
+        sweep.sweep = AbandonedMemberSweep(clock=lambda: NOW)
+        return sweep
 
     async def test_a_held_carrier_is_never_a_suspect_while_its_unheld_twin_is_redriven(
         self, sweep: _Sweep,
     ) -> None:
         sweep.tasks.rows = [
-            _row('h', claimant_run_id='run-dead', metadata={'merge_carrier_hold': True}),
+            _row('h', claimant_run_id='run-dead', metadata={'merge_carrier_hold': _hold(NOW)}),
             _row('a'),
         ]
 
@@ -706,20 +775,198 @@ class TestCarrierHold:
             assert report.owners[ParkedOwner.CARRIER_HOLD] == 1
         assert reports[1].outcomes == {'a': MemberRedriveOutcome.NOT_ON_MAIN}
         assert {tuple(members) for members, _strip in sweep.redriven()} == {('a',)}
-        assert sweep.filed('h') == []
+        assert sweep.queue is not None
+        assert sweep.queue.get_by_task('h', status='pending') == []
         assert [row['status'] for row in sweep.tasks.rows or () if row['id'] == 'h'] == [
             'merge-deferred',
         ]
 
     async def test_a_held_carrier_alone_is_left_parked_and_unfiled(self, sweep: _Sweep) -> None:
-        sweep.tasks.rows = [_row('h', metadata={'merge_carrier_hold': True})]
+        sweep.tasks.rows = [_held_row(_hold(NOW))]
 
         reports = [await sweep.run() for _ in range(3)]
 
         assert [report.outcomes for report in reports] == [{}, {}, {}]
         assert [report.suspects for report in reports] == [frozenset()] * 3
         assert sweep.redriven() == []
-        assert sweep.filed('h') == []
+        assert sweep.queue is not None
+        assert sweep.queue.get_pending() == []
+
+    @pytest.mark.parametrize('since', [
+        NOW - timedelta(hours=24) + timedelta(seconds=1),
+        NOW - timedelta(hours=24),
+        NOW + timedelta(hours=1),
+    ], ids=['just-inside', 'exactly-24h', 'slightly-ahead'])
+    async def test_a_hold_within_the_bound_files_nothing(
+        self, sweep: _Sweep, since: datetime,
+    ) -> None:
+        sweep.tasks.rows = [_held_row(_hold(since))]
+
+        await sweep.run()
+
+        assert sweep.queue is not None
+        assert sweep.queue.get_pending() == []
+
+    @pytest.mark.parametrize('since', [
+        NOW - timedelta(hours=24, seconds=1), NOW + timedelta(days=365),
+    ], ids=['just-past', 'a-year-ahead'])
+    async def test_a_hold_past_the_bound_files_one_blocking_l1_across_passes(
+        self, sweep: _Sweep, since: datetime,
+    ) -> None:
+        sweep.tasks.rows = [_held_row(_hold(since))]
+
+        for _ in range(3):
+            await sweep.run()
+
+        (esc,) = sweep.overdue('h')
+        assert (esc.level, esc.severity) == (1, 'blocking')
+        for part in (
+            'prd-session x', since.isoformat(), 'lands the x PRD family', 'OPERATIONS.md',
+        ):
+            assert part in esc.detail
+
+    async def test_a_carrier_held_long_past_the_bound_is_still_never_redriven(
+        self, sweep: _Sweep,
+    ) -> None:
+        sweep.tasks.rows = [_held_row(_hold(NOW - timedelta(hours=72)))]
+
+        reports = [await sweep.run() for _ in range(3)]
+
+        assert [report.outcomes for report in reports] == [{}, {}, {}]
+        assert [report.suspects for report in reports] == [frozenset()] * 3
+        assert sweep.redriven() == []
+        assert [row['status'] for row in sweep.tasks.rows] == ['merge-deferred']
+
+    async def test_a_legacy_true_alarms_at_once_with_its_age_unknown(self, sweep: _Sweep) -> None:
+        sweep.tasks.rows = [_held_row(True)]
+
+        await sweep.run()
+
+        (esc,) = sweep.overdue('h')
+        assert (esc.level, esc.severity) == (1, 'blocking')
+        assert 'unknown' in esc.summary
+        assert 'unknown' in esc.detail
+        assert CARRIER_HOLD_RECORD_SHAPE in esc.detail
+        assert re.search(r'\d+ h', esc.summary) is None
+
+    async def test_the_carrier_closers_open_record_does_not_suppress_the_alarm(
+        self, sweep: _Sweep,
+    ) -> None:
+        assert sweep.queue is not None
+        _file(sweep.queue, 'h', category=MERGE_DEFERRED_ABANDONED_CATEGORY, severity='info')
+        sweep.tasks.rows = [_held_row(_hold(NOW - timedelta(hours=25)))]
+
+        await sweep.run()
+
+        assert len(sweep.overdue('h')) == 1
+
+    @pytest.mark.parametrize('level', [1, 2])
+    async def test_an_open_alarm_at_any_level_suppresses_another(
+        self, sweep: _Sweep, level: int,
+    ) -> None:
+        assert sweep.queue is not None
+        _file(
+            sweep.queue, 'h', category='merge_carrier_hold_overdue', severity='blocking',
+            level=level,
+        )
+        sweep.tasks.rows = [_held_row(_hold(NOW - timedelta(hours=25)))]
+
+        await sweep.run()
+
+        assert [esc.summary for esc in sweep.overdue('h')] == ['pre-existing']
+
+    async def test_a_malformed_hold_files_no_alarm(self, sweep: _Sweep) -> None:
+        sweep.tasks.rows = [_held_row({'holder': 'prd-session x', 'reason': 'lands x'})]
+
+        await sweep.run()
+
+        assert sweep.overdue('h') == []
+
+    @pytest.mark.parametrize('broken', ['no-queue', 'submit-raises'])
+    async def test_an_alarm_that_cannot_be_filed_does_not_stop_the_pass(
+        self, sweep: _Sweep, tmp_path: Path, broken: str, caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        sweep.queue = None if broken == 'no-queue' else _UnwritableQueue(tmp_path / 'unwritable')
+        sweep.tasks.rows = [_held_row(_hold(NOW - timedelta(hours=25))), _row('a')]
+
+        await sweep.run()
+        report = await sweep.run()
+
+        assert report.outcomes == {'a': MemberRedriveOutcome.NOT_ON_MAIN}
+        assert sweep.redriven() == [(['a'], True)]
+        assert any(
+            rec.levelno == logging.WARNING and 'task h' in rec.getMessage()
+            and 'carrier hold' in rec.getMessage()
+            for rec in caplog.records
+        )
+
+    async def test_an_open_alarm_leaves_the_hold_as_the_owner(self, sweep: _Sweep) -> None:
+        sweep.tasks.rows = [_held_row(_hold(NOW - timedelta(hours=25)))]
+        await sweep.run()
+        assert len(sweep.overdue('h')) == 1
+
+        report = await sweep.run()
+
+        assert report.owners[ParkedOwner.CARRIER_HOLD] == 1
+        assert report.owners[ParkedOwner.EXTERNAL_HOLD] == 0
+
+    async def test_a_carrier_released_under_an_open_alarm_is_redriven_as_any_unheld_member(
+        self, sweep: _Sweep,
+    ) -> None:
+        sweep.tasks.rows = [_held_row(_hold(NOW - timedelta(hours=25)))]
+        await sweep.run()
+        sweep.tasks.rows = [_held_row(False)]
+
+        first = await sweep.run()
+        assert first.suspects == frozenset({'h'})
+        assert sweep.redriven() == []
+
+        await sweep.run()
+
+        assert sweep.redriven() == [(['h'], True)]
+        assert len(sweep.overdue('h')) == 1
+
+    async def test_another_blocking_record_still_pins_a_released_carrier(
+        self, sweep: _Sweep,
+    ) -> None:
+        assert sweep.queue is not None
+        for category in ('merge_carrier_hold_overdue', 'design_concern'):
+            _file(sweep.queue, 'h', category=category, severity='blocking')
+        sweep.tasks.rows = [_held_row(False)]
+
+        await sweep.run()
+        report = await sweep.run()
+
+        assert report.owners[ParkedOwner.EXTERNAL_HOLD] == 1
+        assert sweep.redriven() == []
+
+    async def test_an_unreadable_escalation_store_still_pins_a_released_carrier(
+        self, sweep: _Sweep, tmp_path: Path,
+    ) -> None:
+        sweep.queue = _UnreadableQueue(tmp_path / 'unreadable')
+        sweep.tasks.rows = [_held_row(False)]
+
+        await sweep.run()
+        report = await sweep.run()
+
+        assert report.owners[ParkedOwner.EXTERNAL_HOLD] == 1
+        assert sweep.redriven() == []
+
+    async def test_a_malformed_hold_is_redriven_as_an_unheld_member_is(
+        self, sweep: _Sweep, caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        sweep.tasks.rows = [_row(
+            'h', metadata={'merge_carrier_hold': {'holder': 'prd-session x', 'reason': 'lands x'}},
+        )]
+
+        first = await sweep.run()
+        second = await sweep.run()
+
+        assert first.suspects == frozenset({'h'})
+        assert second.outcomes == {'h': MemberRedriveOutcome.NOT_ON_MAIN}
+        assert any(
+            'merge_carrier_hold' in text and "'since'" in text for text in _sweep_warnings(caplog)
+        )
 
 
 @pytest.mark.asyncio

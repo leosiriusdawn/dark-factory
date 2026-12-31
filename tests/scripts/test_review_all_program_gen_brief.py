@@ -43,6 +43,7 @@ from review_all_program_fixture import (
     running_fake_store,
 )
 from review_all_program_seeded_run import StoreCopy
+from shared.merge_carrier_hold import CARRIER_HOLD_RECORD_SHAPE
 
 pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]
 
@@ -573,6 +574,7 @@ def test_the_decompose_brief_names_the_carrier_and_the_landing_worktree_as_manif
     assert str(landing / S_PRDS['S2']) in decompose
     assert 'manifest_root' in decompose and str(landing) in decompose
     assert 'merge_carrier_hold' in decompose and '`carrier`' in decompose
+    assert CARRIER_HOLD_RECORD_SHAPE in decompose
     assert str(landing / S2_SIDECAR) in decompose
     assert str(decomposed.home / 'prds' / 'S2' / Path(S2_SIDECAR).name) in decompose
     assert str(decomposed.project / S_PRDS['S2']) not in decompose
@@ -585,6 +587,9 @@ def test_the_decompose_return_section_requires_the_carrier(decomposed: BriefRun)
     (required,) = [line for line in section(text, _section_heading('RETURN'))
                    if line.startswith('- required keys:')]
     assert '`carrier`' in required
+    (carrier,) = [line for line in section(text, _section_heading('RETURN'))
+                  if '`carrier`: ' in line]
+    assert CARRIER_HOLD_RECORD_SHAPE in carrier
 
 
 def _briefs(run: BriefRun) -> list[str]:

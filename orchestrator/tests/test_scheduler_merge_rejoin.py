@@ -248,9 +248,15 @@ class TestMarkDoneReleasesACarrierHold:
         assert _hold_on(session) is False
         assert _record_on(session) == MergeRejoinRecord()
 
-    async def test_a_hold_alone_is_reset_alone(self, schedulers: Schedulers, tmp_path: Path) -> None:
+    @pytest.mark.parametrize('hold', [
+        True,
+        {'holder': 'prd-session x', 'since': '2026-12-31T09:00:00Z', 'reason': 'lands the x PRD family'},
+    ], ids=['legacy-true', 'record'])
+    async def test_a_hold_alone_is_reset_alone(
+        self, schedulers: Schedulers, tmp_path: Path, hold: object,
+    ) -> None:
         scheduler, session = _rig(
-            schedulers, tmp_path, {MERGE_CARRIER_HOLD_KEY: True}, status='merge-deferred',
+            schedulers, tmp_path, {MERGE_CARRIER_HOLD_KEY: hold}, status='merge-deferred',
         )
 
         await scheduler.mark_done(_TID, kind='merged', sha='d' * 40)

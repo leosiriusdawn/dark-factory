@@ -13,6 +13,7 @@ from typing import Any
 
 import pytest
 from review_all_program_fixture import FIXTURE_DIR, FakeStore, load_state, running_fake_store
+from shared.merge_carrier_hold import CARRIER_HOLD_RECORD_SHAPE
 
 pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]
 
@@ -391,6 +392,12 @@ def test_a_landed_carrier_is_no_contradiction(tmp_path: Path) -> None:
     assert check.ok, check.rejections
 
 
+def test_a_carrier_parked_under_the_legacy_true_is_no_contradiction(tmp_path: Path) -> None:
+    check = _validate_on(_edited_store(tmp_path, _carrier_status('merge-deferred', hold=True)),
+                         _text('S1.decompose.json'))
+    assert check.ok, check.rejections
+
+
 def test_a_carrier_absent_from_the_store_is_a_contradiction(reader: Any) -> None:
     text = _mutated('S1.decompose.json', _set('carrier', 999))
     reasons = _contradictions(_validate(text, reader, AUTHORED))['carrier']
@@ -400,6 +407,7 @@ def test_a_carrier_absent_from_the_store_is_a_contradiction(reader: Any) -> None
 @pytest.mark.parametrize(('status', 'hold'), [
     ('pending', True), ('merge-deferred', None), ('merge-deferred', False),
     ('merge-deferred', 'true'), ('merge-deferred', 1),
+    ('merge-deferred', {'holder': 'S1 seat', 'reason': 'lands the S1 PRD family'}),
 ])
 def test_an_unparked_carrier_is_a_contradiction(
     tmp_path: Path, status: str, hold: object,
@@ -408,7 +416,7 @@ def test_an_unparked_carrier_is_a_contradiction(
                          _text('S1.decompose.json'))
     reasons = _contradictions(check)['carrier']
     assert any('114' in reason and status in reason and 'merge_carrier_hold' in reason
-               for reason in reasons), reasons
+               and CARRIER_HOLD_RECORD_SHAPE in reason for reason in reasons), reasons
 
 
 def test_a_carrier_for_another_prd_family_is_a_contradiction(tmp_path: Path) -> None:

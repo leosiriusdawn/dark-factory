@@ -3264,8 +3264,8 @@ these owners:
 - a live claimant holds it (`claimant_run_id` with a heartbeat inside
   `claimant_liveness_ttl_secs`);
 - an open escalation pins it;
-- it carries a carrier hold, `metadata.merge_carrier_hold: true` (task
-  13019). Only the literal `true` holds;
+- it carries a carrier hold, the `metadata.merge_carrier_hold` record (task
+  13019; its shape is under "The carrier-hold record" below);
 - a peer of its declared train (`metadata.train`) is still active in any
   other non-terminal status (`pending`, `in-progress`, `blocked`,
   `infra-hold`, …), or is itself held.
@@ -3370,8 +3370,8 @@ evidence (`git_error`), the evidence found none of the branch's work on main,
 a `metadata.delivered_checks` check withheld the done-write, or the
 done-write raised. A stale done-evidence refusal goes to
 `provenance_conflict` instead. The info record never pins, so an unheld
-carrier is still re-driven by the sweep. A carrier with
-`metadata.merge_carrier_hold: true` is closed by nothing else, so re-read a
+carrier is still re-driven by the sweep. A carrier under a
+`metadata.merge_carrier_hold` is closed by nothing else, so re-read a
 held carrier after its request lands. If it is still `merge-deferred`, stamp
 it done by hand with the commit that carries its work, and set
 `merge_carrier_hold` to `false` in the same sitting.
@@ -3384,9 +3384,53 @@ it done by hand.
 A hand-stamped done goes through `set_task_status`, not
 `Scheduler.mark_done`, so it does not reset the hold. Set
 `metadata.merge_carrier_hold` to `false` yourself whenever you stamp a carrier
-done by hand or cancel it. A hold left `true` holds the task again if it is
-ever reopened and parked `merge-deferred`, and the sweep then never re-drives
-it.
+done by hand or cancel it. A hold left in place holds the task again if it is
+ever reopened and parked `merge-deferred`: the sweep then never re-drives it,
+and alarms once the old `since` is more than 24 h back.
+
+**The carrier-hold record.** A hold says who holds the carrier, since when and
+why. Set it with `update_task`, taking `since` from
+`date -u +%Y-%m-%dT%H:%M:%SZ`:
+
+```
+update_task(
+  id="<carrier id>", project_root="<project root>", metadata_mode="merge",
+  metadata={"merge_carrier_hold": {
+    "holder": "prd-session merge-carrier-alarm",
+    "since": "2026-12-31T09:00:00Z",
+    "reason": "lands the merge-carrier-alarm PRD family"}})
+```
+
+- `metadata_mode="merge"` replaces the whole value under the key, so every
+  write, a re-stamp included, sends all three fields.
+- A malformed value does **not** hold: a missing or blank field, a `since`
+  with no UTC offset, or anything that is not a record. The sweep logs a
+  WARNING naming the task and the defect, and re-drives the task after two
+  passes like any unheld member.
+- A bare `true` is the legacy form. It still holds, but it alarms on the next
+  pass, because its age is unknown.
+- `false` releases the member.
+- An orchestrator process started before task 15758 landed honours only a bare
+  `true`: to it a record is no hold, so it re-drives the carrier. Before you
+  rely on a record, check that the project's unit started after the landing
+  (`systemctl --user show -p ActiveEnterTimestamp orchestrator-<project>.service`).
+  If it did not, set a bare `true`, and replace it with the record once the unit
+  has restarted.
+
+**The 24 h carrier-hold alarm (task 15758).** Once a hold's `since` is more
+than 24 h back (or, for a mistyped one, more than 24 h ahead), the sweep files
+one `blocking` L1 `merge_carrier_hold_overdue` on the carrier, naming its
+holder, `since` and reason. The sweep never re-drives a held carrier, however
+old the hold, and the alarm never pins the task for the sweep. Do one of
+these, then close the record:
+
+- land the carrier;
+- if it is still being carried, re-stamp the record with a new `since`;
+- if nobody carries it, release it with `false`.
+
+Closing the record without one of those re-files it on the next pass. Leaving
+it open after a release makes the re-dispatched workflow treat the open L1 as
+a human hand-off.
 
 **Parking a carrier before you submit it.** A `/prd` decompose lands its PRD
 family through one carrier task, parked `merge-deferred` under
@@ -3398,8 +3442,9 @@ dispatch it in the moment it is `pending`. Then `commit_planning` the carrier
 alone to `pending`, and `set_task_status` it `pending` → `in-progress` →
 `merge-deferred` (all three edges are in
 `shared/src/shared/task_transitions.py::_UNION`, which `ActorClass.HUMAN`
-uses; `deferred` → `in-progress` is not). Set `metadata.merge_carrier_hold`
-to `true` with `update_task`, and remove the guard dependency. When the
+uses; `deferred` → `in-progress` is not). Set the
+`metadata.merge_carrier_hold` record (above), and remove the guard
+dependency. When the
 carrier's branch lands, the closer above marks it done, kind `merged`, at the
 landed commit, and `Scheduler.mark_done` resets the hold.
 
@@ -3407,7 +3452,7 @@ landed commit, and `Scheduler.mark_done` resets the hold.
 hold the sweep ignores, and Table A still refuses `merge-deferred → deferred`.
 To keep the sweep off a member you are carrying by hand, do one of these:
 
-- set `metadata.merge_carrier_hold: true` with `update_task`, and set it to
+- set the `metadata.merge_carrier_hold` record (above), and set the key to
   `false` to release the member. `Scheduler.mark_done` resets it to `false`
   when the task goes done through the closer or a workflow. A done stamped
   by hand with `set_task_status`, and a cancel, do not reset it, so set it to
