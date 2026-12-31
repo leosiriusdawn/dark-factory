@@ -25,7 +25,6 @@ from typing import Any, Final
 
 from fused_memory.config.triage_audit import TriageAuditConfig
 from fused_memory.config.triage_rollout import TriageRolloutConfig
-from fused_memory.maintenance.triage_audit import AUDITED_PHASES
 from fused_memory.maintenance.triage_audit_ledger import (
     AuditLedger,
     AuditLedgerFault,
@@ -346,18 +345,23 @@ async def read_status(
     )
 
 
-def _last_finished(runs: tuple[RunRecord, ...]) -> RunRecord | None:
-    return next((run for run in runs if run.finished_at is not None), None)
+def _last_finished(runs: tuple[RunRecord, ...], epoch: EpochState) -> RunRecord | None:
+    """The newest run finished since *epoch* was armed; an earlier one says nothing of its audit lane."""
+    return next((run for run in runs if run.finished_at is not None and run.finished_at >= epoch.armed_at), None)
 
 
 def audit_due(status: RolloutStatus) -> bool:
-    """Whether the scheduled audit should run now: a live audited phase, its interval spent, no run in flight."""
+    """Whether the scheduled audit should run now: a live epoch, its interval spent, no run in flight.
+
+    Every live phase has a scheduled run: BASELINE's proves the blind readers
+    live, the others' audit the separations.
+    """
     epoch = status.epoch
-    if epoch is None or epoch.phase not in AUDITED_PHASES or status.stop is not None:
+    if epoch is None or not status.live or status.stop is not None:
         return False
     deadline = timedelta(seconds=status.audit_deadline_seconds)
     in_flight = next((run for run in status.audit_runs if run.finished_at is None), None)
-    finished = _last_finished(status.audit_runs)
+    finished = _last_finished(status.audit_runs, epoch)
     running = in_flight is not None and (finished is None or in_flight.started_at >= finished.started_at)
     if running and in_flight is not None and status.now - in_flight.started_at < deadline:
         return False
@@ -368,9 +372,9 @@ def audit_due(status: RolloutStatus) -> bool:
 
 def _audit_stale(status: RolloutStatus) -> bool:
     epoch = status.epoch
-    if epoch is None or epoch.phase not in AUDITED_PHASES:
+    if epoch is None or not status.live:
         return False
-    finished = _last_finished(status.audit_runs)
+    finished = _last_finished(status.audit_runs, epoch)
     if finished is not None and finished.outcome is RunOutcome.FAILED:
         return True
     reference = epoch.phase_started_at if finished is None or finished.finished_at is None else finished.finished_at
