@@ -12146,6 +12146,11 @@ A rearm needs a fresh release id, and a live epoch whose release differs from
 the configured `release_id` shows `release_mismatch`. So after a rearm, set
 `triage_rollout.release_id` to the new release with the next restart.
 
+Editing `link_heal.projects` later does not change a live epoch's scope. A
+project added stays excluded until the next rearm. A project removed stays in
+scope: once the epoch holds a trial from it, 48 h without a sweep of it stops
+the epoch on `sweep_overdue`.
+
 ### Emergency controls
 
 - **`triage_rollout.suspend_overrides: true`** through
@@ -12232,8 +12237,12 @@ start), watermarks, pending count against capacity, gap counts, recent
 transitions and report ids, the stop flag, faults, every beat (WORKER,
 PRODUCER, RENDERERS, EVALUATION with its outcome, hold and timeout count),
 audit runs, `audit_due`, `undelivered_alerts` and the stores it could not
-read. `findings` is `watch_findings`, with each finding's severity from the
-one table `triage_rollout_status.py::SEVERITY`:
+read. `gaps.out_of_scope` counts the writes made in projects outside the
+epoch's frozen scope, each once. They keep their baseline filing, are never
+trials (`server/triage_observer.py::TriageObserver`) and do not lower
+reconciliation; every other gap counted per write does. `findings` is
+`watch_findings`, with each finding's severity from the one table
+`triage_rollout_status.py::SEVERITY`:
 
 | Alert | Notice |
 |---|---|
@@ -12334,6 +12343,9 @@ null when that evaluation was cut or the epoch was not live.
 
 What the values do not say:
 
+- Every count of trials, and the sweep's overdue repairs and lateness, cover only
+  the epoch's frozen project scope. Add and read latency cover every project,
+  because they time the one service process the shadow runs in.
 - The "before" of add latency is the baseline phase. There is no earlier window.
 - Add latency is end to end, so a slower judge moves it as well as the shadow.
 - The read figure is what decoration added to a reply, not the reply's own time.
