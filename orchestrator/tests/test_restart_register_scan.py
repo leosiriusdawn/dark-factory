@@ -1,7 +1,8 @@
 """The controls of the INV-15 register guards' shared reader and gap computation, on seeded sources.
 
 The guards that run ``_restart_register_scan.py`` over the live tree are
-``test_merge_lane_restart_state.py`` and ``test_scheduler_restart_state.py``.
+``test_merge_lane_restart_state.py``, ``test_scheduler_restart_state.py`` and
+``test_harness_restart_state.py``.
 """
 from __future__ import annotations
 
@@ -10,6 +11,7 @@ from pathlib import Path
 
 import pytest
 from _restart_register_scan import (
+    STATE_FACTS,
     FileStateFacts,
     GapKind,
     StateScope,
@@ -19,6 +21,7 @@ from _restart_register_scan import (
     owner_disagreements,
     register_gaps,
 )
+from _tree_scan import REPO_ROOT
 from shared.governed_exceptions import Debt, GovernedList, Policy, TaskRef, TicketRef
 
 from orchestrator.restart_register import (
@@ -48,6 +51,16 @@ def seeded(path: str, source: str) -> FileStateFacts:
 
 def found_in(*files: tuple[str, str], scope: StateScope = SEED_SCOPE) -> frozenset[StateName]:
     return found_state((seeded(path, source) for path, source in files), scope)
+
+
+@pytest.mark.medium
+def test_the_shared_analysis_reads_the_orchestrator_s_and_shared_s_sources() -> None:
+    read = set(STATE_FACTS.files())
+
+    assert {
+        REPO_ROOT / 'orchestrator/src/orchestrator/harness.py',
+        REPO_ROOT / 'shared/src/shared/api_health.py',
+    } <= read
 
 
 CLASS_SOURCE = """
