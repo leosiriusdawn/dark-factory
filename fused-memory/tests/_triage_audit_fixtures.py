@@ -1,6 +1,7 @@
 """Shared builders for the write-triage audit suites (PRD plans/write-triage-shadow-prd.md leaf ε).
 
 Used by the ``test_triage_sweep_evidence``, ``test_triage_readers``,
+``test_triage_reader_proof``, ``test_triage_evaluation`` and
 ``test_triage_audit*`` suites. Everything is real on-disk state over a caller's
 ``tmp_path`` except the readers, which :class:`ReplayReaderCall` replays from
 the synthetic recorded bodies in ``tests/fixtures/triage_audit/`` (see its
@@ -299,6 +300,20 @@ def reader_route(reader: ReaderId, *, plan_billed: bool = False) -> ReaderRoute:
         reader=reader, base_url=None, api_key='synthetic-key',
         call_timeout_seconds=30.0, throttle_floor_seconds=60.0, plan_billed=plan_billed,
     )
+
+
+def answering_readers() -> dict[ReaderId, ReplayReaderCall]:
+    """Both readers answering every question validly on the audit's synthetic pair, which holds no fixture text."""
+    return {
+        ReaderId.OPUS: ReplayReaderCall.answering('opus', harm='opus_harm_unclear.json'),
+        ReaderId.ASTRA: ReplayReaderCall.answering('astra'),
+    }
+
+
+def throttled_reader(reader: ReaderId) -> ReplayReaderCall:
+    """*reader* refusing every question with its recorded 429: a route fault."""
+    body = f'{reader.value}_throttled.json'
+    return ReplayReaderCall.answering(reader.value, membership=body, harm=body, rendered=body)
 
 
 #: A fast stand-in for the δ2 command: the same reply shape, witness and preview label, every content shown.

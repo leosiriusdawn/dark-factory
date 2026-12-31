@@ -89,10 +89,12 @@ from fused_memory.maintenance.triage_sweep_evidence import (
     SweepRating,
 )
 from fused_memory.services.triage_evidence import (
-    ArmRequest,
     EpochState,
     EvaluatedCursor,
     EvaluatedTrial,
+    Phase,
+    TransitionCause,
+    TransitionRequest,
     TrialKey,
 )
 from fused_memory.services.triage_observation import ObservedAction
@@ -1374,19 +1376,22 @@ class TestInertAndReadOnly:
         assert heartbeat.outcome is RunOutcome.DISABLED and heartbeat.finished_at is not None
 
     @pytest.mark.asyncio
-    async def test_no_live_epoch_or_a_baseline_epoch_is_idle(self, rig, tmp_path: Path):
+    async def test_no_epoch_or_a_stopped_epoch_is_idle(self, rig, tmp_path: Path):
         empty = store_at(tmp_path / 'empty')
         await empty.open()
         try:
-            report = await rig.run(store=empty)
-            assert report.outcome is RunOutcome.IDLE
-            await empty.arm_epoch(ArmRequest(
-                release_id='rel-baseline', policy_digest=POLICY, expected_prior_epoch=None, at=T0,
-            ))
-            baseline = await rig.run(store=empty)
-            assert baseline.outcome is RunOutcome.IDLE
+            assert (await rig.run(store=empty)).outcome is RunOutcome.IDLE
         finally:
             await empty.close()
+        stopped = await rig.store.transition(TransitionRequest(
+            epoch_id=rig.epoch.epoch_id, expected_version=rig.epoch.version, target=Phase.STOPPED,
+            cause=TransitionCause.OPERATOR_STOP, at=NOW,
+        ))
+        assert stopped.applied, stopped.refusal
+
+        report = await rig.run()
+
+        assert (report.outcome, report.epoch_id) == (RunOutcome.IDLE, None)
         assert rig.opus.requests == [] and rig.astra.requests == []
 
     @pytest.mark.asyncio
