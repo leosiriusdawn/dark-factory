@@ -25,6 +25,7 @@ from _agent_attempt_fakes import WORKER
 from _agent_frame_relay import Ends, FrameFault, FrameRelay
 from _agent_worker_peer import WorkerHost, input_objects, seal_review, worker_host
 from _fake_ssh import FakeSsh, install_fake_ssh
+from _poll_responsive import poll_responsive
 
 from orchestrator.agent_attempt_state import AttemptRecord, AttemptState, HostBinding
 from orchestrator.agent_bootstrap import AgentHostProof, AgentHostRefused
@@ -164,8 +165,9 @@ class ScriptedWorker:
             await self.say(Heartbeat)
             await self.say(
                 Progress, process=ProcessState.RUNNING, transcript_turns=2, transcript_at=datetime.now(UTC))
-            while not (self.finishes.is_set() or self.heeds_cancel and attempt.record().cancel_reason):
-                await asyncio.sleep(0.01)
+            await poll_responsive(
+                lambda: self.finishes.is_set() or self.heeds_cancel and attempt.record().cancel_reason,
+                label='the agent to end')
             sealed = seal_review(attempt, self.files)
         await self.say(Seal, manifest=sealed)
 
@@ -254,6 +256,22 @@ class TransportRig:
 
     async def record(self) -> AttemptRecord:
         return await self.ledger.attempt(self.ref)
+
+    async def journaled(self, holds: Callable[[AttemptRecord], object]) -> AttemptRecord:
+        """The attempt's record once *holds* is true of it."""
+        reading: asyncio.Task[AttemptRecord] | None = None
+
+        def look() -> AttemptRecord | None:
+            """The journal is read off the loop, so one look starts a reading and a later one takes it."""
+            nonlocal reading
+            if reading is None:
+                reading = asyncio.create_task(self.record())
+            if not reading.done():
+                return None
+            record, reading = reading.result(), None
+            return record if holds(record) else None
+
+        return await poll_responsive(look, label='the journal to say so')
 
     def spooled(self) -> StoredAttempt | None:
         return WorkerStore(self.spool).find(self.ref)

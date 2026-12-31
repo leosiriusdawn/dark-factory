@@ -295,12 +295,6 @@ def _read_all(raw: socket.socket) -> bytes:
         return b''.join(iter(lambda: raw.recv(2**16), b''))
 
 
-async def _live_on(peer: Peer) -> None:
-    while True:
-        await peer.send(Heartbeat)
-        await asyncio.sleep(0.02)
-
-
 class TestAConnectionThatIsLost:
     @pytest.mark.timing(reason='the heartbeat interval is the behaviour under test')
     async def test_the_worker_hears_a_heartbeat_while_the_caller_only_waits(self) -> None:
@@ -342,8 +336,13 @@ class TestAConnectionThatIsLost:
     async def test_a_worker_that_lives_but_does_not_answer_is_told_apart(
         self, ask: Callable[[AgentChannel], Awaitable[object]], policy: TransportPolicy,
     ) -> None:
+        async def live_on(peer: Peer) -> None:
+            while True:
+                await peer.send(Heartbeat)
+                await asyncio.sleep(0.02)
+
         async with _played(_SPEC, policy) as (channel, peer):
-            living = asyncio.create_task(_live_on(peer))
+            living = asyncio.create_task(live_on(peer))
             try:
                 with pytest.raises(NoAnswer, match=r'within 0\.2 seconds') as lost:
                     await ask(channel)

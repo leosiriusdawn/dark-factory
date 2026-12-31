@@ -18,7 +18,6 @@ from _fake_ssh import CONNECT_REFUSED
 from _poll_responsive import poll_responsive
 
 from orchestrator.agent_attempt_state import (
-    AttemptRecord,
     AttemptState,
     Fenced,
     FenceReason,
@@ -83,14 +82,14 @@ class TestARun:
         work = await rig.leased()
         rig.worker.finishes.clear()
         running = asyncio.create_task(rig.transport().run(work, CREDENTIAL))
-        first = await _journaled(rig, lambda record: record.progress)
+        first = await rig.journaled(lambda record: record.progress)
 
         clock.advance(10)
         await rig.worker.say(Heartbeat)
-        renewed = await _journaled(rig, lambda record: record.deadline != first.deadline)
+        renewed = await rig.journaled(lambda record: record.deadline != first.deadline)
         clock.advance(10)
         await rig.worker.say(Progress, process=ProcessState.RUNNING, transcript_turns=7, transcript_at=clock.now)
-        noted = await _journaled(rig, lambda record: record.progress != first.progress)
+        noted = await rig.journaled(lambda record: record.progress != first.progress)
         rig.worker.finishes.set()
         await running
 
@@ -98,13 +97,6 @@ class TestARun:
         assert (renewed.deadline - first.deadline).total_seconds() == 10
         assert noted.progress is not None and noted.progress.event.transcript_turns == 7
         assert noted.deadline == renewed.deadline
-
-
-async def _journaled(rig: TransportRig, holds: Callable[[AttemptRecord], object]) -> AttemptRecord:
-    """The attempt's record once *holds* is true of it."""
-    while not holds(record := await rig.record()):
-        await asyncio.sleep(0.01)
-    return record
 
 
 def _with_other_inputs(work: RemoteWork) -> RemoteWork:
@@ -427,7 +419,7 @@ class TestTheEndOfTheWorkflowsTurn:
         work = await rig.leased()
         rig.worker.finishes.clear()
         running = asyncio.create_task(rig.transport().run(work, CREDENTIAL))
-        await _journaled(rig, lambda record: record.progress)
+        await rig.journaled(lambda record: record.progress)
 
         await rig.ledger.apply(
             rig.ref, Fenced(reason=FenceReason.LEASE_EXPIRED, detail='overdue'), by=Owner.RECOVERY)
@@ -443,7 +435,7 @@ class TestTheEndOfTheWorkflowsTurn:
         work = await rig.leased()
         rig.worker.finishes.clear()
         running = asyncio.create_task(rig.transport().run(work, CREDENTIAL))
-        await _journaled(rig, lambda record: record.progress)
+        await rig.journaled(lambda record: record.progress)
 
         running.cancel()
         with pytest.raises(asyncio.CancelledError):
@@ -489,7 +481,7 @@ class TestTheEndOfTheWorkflowsTurn:
         work = await rig.leased()
         rig.worker.finishes.clear()
         running = asyncio.create_task(rig.transport().run(work, CREDENTIAL))
-        await _journaled(rig, lambda record: record.progress)
+        await rig.journaled(lambda record: record.progress)
 
         clock.advance(3600)
         await rig.worker.say(Heartbeat)
@@ -503,7 +495,7 @@ class TestTheEndOfTheWorkflowsTurn:
         work = await rig.leased()
         rig.worker.finishes.clear()
         running = asyncio.create_task(rig.transport().run(work, CREDENTIAL))
-        await _journaled(rig, lambda record: record.progress)
+        await rig.journaled(lambda record: record.progress)
 
         rig.ledger.db_path.write_bytes(b'no longer a journal' * 1000)
         for stale in ('-wal', '-shm'):
