@@ -142,6 +142,7 @@ from orchestrator.merge_lane.finalize_head_liveness import (
 )
 from orchestrator.merge_lane.gate_measurement import (
     UNMEASURED_POLICY,
+    GateSettler,
     GateUnmeasuredReporter,
 )
 from orchestrator.merge_lane.gates import (
@@ -153,9 +154,9 @@ from orchestrator.merge_lane.gates import (
     _emit_merge_attempt,
     _finalize_advanced_merge,
     _map_advance_failure,
-    _resolve_second_parent,
     _reverify_rebased_tree,
     _run_unscoped_typechecks,
+    landed_branch_tip,
 )
 from orchestrator.merge_lane.git_read import base_landed_or_none, second_parents
 from orchestrator.merge_lane.halt import AdmissionHalt, HaltKind, HaltState, OperatorHalt
@@ -1168,6 +1169,10 @@ class _TrainMergeHost(_GateHost, Protocol):
 
     # ── Class-level thresholds ────────────────────────────────────────────
     MAX_CAS_RETRIES: int
+
+    # ── Unmeasured merge gates ────────────────────────────────────────────
+    @property
+    def gate_reporter(self) -> GateUnmeasuredReporter: ...
 
     # ── WIP halt / abandon helpers ────────────────────────────────────────
     def halt_for_wip(self, reason: str) -> None: ...
@@ -3606,6 +3611,7 @@ async def _do_train_merge(
     # for the whole train attempt, not just the post-advance window.
     outcome = await _finalize_advanced_merge(
         git_ops, req, event_store,
+        reporter=worker.gate_reporter,
         merge_commit_fallback=merge_commit,
         base_sha=train_advance.landing_base,
         started_monotonic=t0,
@@ -3775,6 +3781,7 @@ class _WorkerDocsLandingPorts:
             )
         return await _finalize_advanced_merge(
             worker._git_ops, req, worker._event_store,
+            reporter=worker.gate_reporter,
             merge_commit_fallback=merge.merge_sha,
             base_sha=merge.base_sha,
             started_monotonic=self._started,
@@ -14001,7 +14008,8 @@ class SpeculativeMergeWorker:
                 # incorporated — the same derivation _finalize_advanced_merge
                 # prefers, resolved here as well so the write-ahead LandedRow the
                 # startup reconciler reads is not blank.
-                branch_tip = await _resolve_second_parent(self._git_ops, merge_commit)
+                settler = GateSettler(self.gate_reporter, task_id=link_req.task_id)
+                branch_tip = await landed_branch_tip(self._git_ops, merge_commit, settler)
                 adv_outcome = await _journal_landed_then_advance(
                     self._landed_outbox, self._git_ops,
                     task_id=link_req.task_id,
@@ -14053,6 +14061,8 @@ class SpeculativeMergeWorker:
                 landed_sha = adv_outcome.advanced_sha or merge_commit
                 outcome = await _finalize_advanced_merge(
                     self._git_ops, link_req, self._event_store,
+                    reporter=self.gate_reporter,
+                    gates_unmeasured=settler.unmeasured,
                     merge_commit_fallback=merge_commit,
                     base_sha=expected_main,
                     # A link has no dispatch stamp — it never dispatched.  None is
@@ -14269,6 +14279,7 @@ class SpeculativeMergeWorker:
         await self._release_or_cleanup(merge_wt, spec_warm=spec_warm)
         outcome = await _finalize_advanced_merge(
             self._git_ops, req, self._event_store,
+            reporter=self.gate_reporter,
             merge_commit_fallback=landed_sha,
             base_sha=item.base_sha,
             started_monotonic=item.started_monotonic,
@@ -15097,6 +15108,7 @@ class SpeculativeMergeWorker:
         await self._release_or_cleanup(merge_wt, spec_warm=_vr_spec_warm)
         outcome = await _finalize_advanced_merge(
             self._git_ops, req, self._event_store,
+            reporter=self.gate_reporter,
             merge_commit_fallback=merge_commit,
             base_sha=item.base_sha,
             started_monotonic=item.started_monotonic,

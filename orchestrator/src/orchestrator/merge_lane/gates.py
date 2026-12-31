@@ -24,7 +24,15 @@ import posixpath
 import re
 import tempfile
 import time
-from collections.abc import Awaitable, Callable, Collection, Iterable, Mapping, MutableMapping
+from collections.abc import (
+    Awaitable,
+    Callable,
+    Collection,
+    Iterable,
+    Mapping,
+    MutableMapping,
+    Sequence,
+)
 from dataclasses import dataclass, field
 from pathlib import Path
 from types import MappingProxyType
@@ -46,6 +54,16 @@ from orchestrator.merge_lane.branch_range import (
     snapshot_branch_range,
 )
 from orchestrator.merge_lane.disposition import MergeFailureDisposition, SkewEvidence
+from orchestrator.merge_lane.gate_measurement import (
+    GateId,
+    GateMeasurement,
+    GateSettler,
+    GateUnmeasuredReporter,
+    Measured,
+    OnUnmeasured,
+    ProbeId,
+    Unmeasurable,
+)
 from orchestrator.merge_lane.git_read import GitReadFailed, resolve_commit_or_none_in
 from orchestrator.merge_lane.outcome_facts import ConflictEvidence, conflict_event_payload
 from orchestrator.merge_lane.reverify_gate_decision import (
@@ -246,6 +264,7 @@ def _emit_merge_attempt(
     conflict_evidence: ConflictEvidence | None = None,
     post_landing_typecheck: PostLandingTypecheck | None = None,
     main_sha: str | None = None,
+    gates_unmeasured: Sequence[GateId] = (),
 ) -> None:
     """Emit a ``merge_attempt`` event for the given outcome.
 
@@ -321,6 +340,11 @@ def _emit_merge_attempt(
     ``shared/src/shared/chain_telemetry.py`` reads it to attribute red mains to
     chain landings.  When omitted (every other row), no key is added.
 
+    *gates_unmeasured* is the gates of this merge that could not measure
+    (task 9139), written under ``'gates_unmeasured'`` on a row that closes the
+    merge.  When empty, no key is added.  Each failed probe has its own
+    ``merge_gate_unmeasured`` row under the same task.
+
     This helper is deliberately disposition-AGNOSTIC about evidence: it writes
     whatever bundle it is handed, and deciding *when* to emit at all is the
     caller's guard. That is what lets one code path serve both the
@@ -346,6 +370,8 @@ def _emit_merge_attempt(
             data['post_landing_typecheck'] = post_landing_typecheck.value
         if main_sha is not None:
             data['main_sha'] = main_sha
+        if gates_unmeasured:
+            data['gates_unmeasured'] = list(gates_unmeasured)
         if skew_evidence is not None:
             for key, items in (
                 ('failing_tests', skew_evidence.failing_tests),
@@ -784,86 +810,68 @@ class PostMergePyrightResult:
         return bool(self.timed_out_subprojects)
 
 
-async def _resolve_second_parent(git_ops: GitOps, sha: str) -> str | None:
-    """Return the second parent (``sha^2``) of a merge commit, or None.
+async def _read_git(
+    command: list[str], cwd: Path, *, probe: ProbeId, doing: str,
+) -> GateMeasurement[str]:
+    """*command*'s stdout, or *probe* unmeasured when git exits non-zero.
 
-    Runs ``git rev-parse <sha>^2`` in *git_ops.project_root*.  Returns the
-    stripped SHA string on success (rc==0) or ``None`` if the commit has no
-    second parent or the command fails (e.g. fast-forward commit, transient
-    git error, or missing worktree).
-
-    Used by :func:`_finalize_advanced_merge` to derive the branch tip that was
-    actually merged into the ``--no-ff`` merge commit so the post-merge
-    equivalence gate compares the right tree (drift-proof vs a lane whose
-    worktree HEAD has been hijacked or rebased after snapshotting).
-
-    Fail-open: any exception returns ``None`` so the caller falls back to the
-    next tier (``merged_branch_tip`` or ``req.snapshot_tip``).
+    *doing* must name the revisions read: ``git merge-base`` fails with an
+    empty stderr, so the reason is then all that says what could not be read.
     """
-    try:
-        rc, out, _err = await run_in_worktree_triple(
-            ['git', 'rev-parse', f'{sha}^2'],
-            cwd=git_ops.project_root,
-        )
-    except Exception:
-        # Abnormal failure (subprocess spawn error etc.) — the routine
-        # "commit has no second parent" case returns rc != 0 below, NOT here.
-        # Log so the fail-open to the next tip-resolution tier is observable
-        # (task 1917 added this fail-open silently; greens the shared
-        # silent-fallthrough gate, which requires WARN+ logging or re-raise).
-        logger.warning(
-            '_resolve_second_parent: git rev-parse %s^2 raised — '
-            'falling open to None (caller uses next tip tier)',
-            sha,
-            exc_info=True,
-        )
-        return None
+    rc, out, err = await run_in_worktree_triple(command, cwd=cwd)
     if rc != 0:
-        return None
-    return out.strip() or None
+        return Unmeasurable(probe, f'{doing} failed', rc, err)
+    return Measured(out)
 
 
-async def _commit_is_linear(git_ops: GitOps, sha: str) -> bool:
-    """Return ``True`` iff *sha* is a commit with at most one parent (linear/rebase).
-
-    Runs ``git rev-list --parents -n 1 <sha>`` in *git_ops.project_root*.  The
-    output is a single line of the form ``<sha> [<parent1> [<parent2> ...]]``.
-    A linear (rebase-flattened) commit has ≤1 parent token after its own SHA,
-    so the split yields ≤2 tokens total.
-
-    Returns ``False`` on any git error or if the commit has ≥2 parents (a real
-    ``--no-ff`` merge commit).  Fail-closed: returns ``False`` on error so the
-    caller does NOT suppress the worktree-HEAD fallback when the linearity check
-    is inconclusive (defense-in-depth — never masks a drop).
-
-    Used by :func:`_finalize_advanced_merge` as the gating condition for the
-    task-1928 fail-safe: the fail-safe (``allow_worktree_head_fallback=False``)
-    is applied ONLY when (a) no trusted branch tip is recoverable via the
-    three-term chain AND (b) the advanced SHA is *positively* linear.  This
-    distinguishes a genuinely rebase-flattened landing (safe to skip the
-    redundant gate — the tree was already re-verified by ``_reverify_rebased_tree``)
-    from a transient ``^2`` git error on a real merge commit (must keep the
-    legacy HEAD check to avoid masking a real drop).
-    """
+async def _commit_parents(
+    git_ops: GitOps, sha: str, *, probe: ProbeId,
+) -> GateMeasurement[tuple[str, ...]]:
+    """The parents of commit *sha*, first parent first."""
+    doing = f'reading the parents of {sha}'
     try:
-        rc, out, _err = await run_in_worktree_triple(
+        listed = await _read_git(
             ['git', 'rev-list', '--parents', '-n', '1', sha],
-            cwd=git_ops.project_root,
+            git_ops.project_root, probe=probe, doing=doing,
         )
-    except Exception:
-        logger.warning(
-            '_commit_is_linear: git rev-list raised for %s — '
-            'returning False (fail-closed: keep legacy HEAD check)',
-            sha,
-            exc_info=True,
-        )
-        return False
-    if rc != 0:
-        return False
-    # Output: "<sha> [parent1] [parent2] ..."
-    # Linear commit → ≤1 parent → ≤2 tokens.
-    tokens = out.strip().split()
-    return len(tokens) <= 2
+    except Exception as exc:
+        return Unmeasurable(probe, f'{doing} raised', None, repr(exc))
+    if isinstance(listed, Unmeasurable):
+        return listed
+    return Measured(tuple(listed.value.split()[1:]))
+
+
+async def _resolve_second_parent(
+    git_ops: GitOps, sha: str, *, probe: ProbeId,
+) -> GateMeasurement[str | None]:
+    """The second parent of commit *sha*, ``Measured(None)`` when it has only one.
+
+    For the ``--no-ff`` merge of a branch that is the branch tip the merge was
+    built from, which a worktree HEAD that has since been rebased or hijacked
+    is not.
+    """
+    parents = await _commit_parents(git_ops, sha, probe=probe)
+    if isinstance(parents, Unmeasurable):
+        return parents
+    return Measured(parents.value[1] if len(parents.value) > 1 else None)
+
+
+async def landed_branch_tip(
+    git_ops: GitOps, landed_sha: str, settler: GateSettler,
+) -> str | None:
+    """The branch tip *landed_sha* merged, or None when it is linear or unreadable."""
+    tip = settler.settle(
+        await _resolve_second_parent(git_ops, landed_sha, probe=ProbeId.finalize_second_parent),
+    )
+    return None if isinstance(tip, OnUnmeasured) else tip
+
+
+async def _commit_is_linear(git_ops: GitOps, sha: str) -> GateMeasurement[bool]:
+    """Whether *sha* has at most one parent, as a rebase or fast-forward landing leaves it."""
+    parents = await _commit_parents(git_ops, sha, probe=ProbeId.finalize_linearity)
+    if isinstance(parents, Unmeasurable):
+        return parents
+    return Measured(len(parents.value) <= 1)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -924,6 +932,7 @@ class _PostAdvanceContext:
     git_ops: GitOps
     req: MergeRequest
     event_store: EventStore | None
+    settler: GateSettler
     advanced_sha: str
     base_sha: str
     resolved_merged_tip: str | None
@@ -1019,6 +1028,7 @@ async def _finalize_advanced_merge(
     req: MergeRequest,
     event_store: EventStore | None,
     *,
+    reporter: GateUnmeasuredReporter,
     merge_commit_fallback: str,
     base_sha: str,
     started_monotonic: float | None,
@@ -1031,6 +1041,7 @@ async def _finalize_advanced_merge(
     merged_branch_tip: str | None = None,
     advanced_sha: str | None = None,
     typecheck_coverage: TypecheckCoverage | None = None,
+    gates_unmeasured: Sequence[GateId] = (),
 ) -> MergeOutcome:
     """Post-advance success block shared by MergeWorker and SpeculativeMergeWorker.
 
@@ -1065,6 +1076,10 @@ async def _finalize_advanced_merge(
     may rest on; ``typecheck_coverage.py::post_landing_typecheck`` decides
     from it whether the pyright gate runs (task 10998).  ``None`` (trains,
     and every landing whose verify reported no tree) runs it.
+
+    *reporter* records each gate that cannot measure and says what it does
+    then.  *gates_unmeasured* is the gates that already could not measure this
+    merge before it landed; the closing ``merge_attempt`` row names them first.
     """
     cas_retries.pop(req.task_id, None)
     timeouts.pop(req.task_id, None)
@@ -1079,8 +1094,9 @@ async def _finalize_advanced_merge(
     # equivalence gate is drift-proof when a warm lane's worktree HEAD has
     # been rebased or hijacked after the snapshot was taken.
     # Fallback chain: advanced_sha^2 → merged_branch_tip (caller) → req.snapshot_tip.
+    settler = GateSettler(reporter, task_id=req.task_id, unmeasured=gates_unmeasured)
     resolved_merged_tip = (
-        (await _resolve_second_parent(git_ops, advanced_sha))
+        (await landed_branch_tip(git_ops, advanced_sha, settler))
         or merged_branch_tip
         or getattr(req, 'snapshot_tip', None)
     )
@@ -1094,18 +1110,19 @@ async def _finalize_advanced_merge(
     # landings (where _reverify_rebased_tree also ran) and ff-style landings (where
     # it did not): in both cases a genuine file drop would require the branch itself
     # to have differed from what was merged, which the linear commit topology rules
-    # out.  The positive-linearity check (_commit_is_linear) distinguishes a confirmed
-    # linear commit from a transient ^2 git error on a real merge commit —
-    # the latter must keep the legacy HEAD check to avoid masking a real drop.
-    allow_worktree_head_fallback = True
-    if resolved_merged_tip is None and await _commit_is_linear(git_ops, advanced_sha):
-        allow_worktree_head_fallback = False
+    # out.  A landing whose linearity could not be measured may be a real merge
+    # commit, so it keeps the HEAD check to avoid masking a real drop.
+    allow_worktree_head_fallback = not (
+        resolved_merged_tip is None
+        and settler.settle(await _commit_is_linear(git_ops, advanced_sha)) is True
+    )
 
     typecheck = await _decide_post_landing_typecheck(git_ops, advanced_sha, typecheck_coverage)
     ctx = _PostAdvanceContext(
         git_ops=git_ops,
         req=req,
         event_store=event_store,
+        settler=settler,
         advanced_sha=advanced_sha,
         base_sha=base_sha,
         resolved_merged_tip=resolved_merged_tip,
@@ -1149,6 +1166,7 @@ async def _finalize_advanced_merge(
             duration_ms=_elapsed_ms(started_monotonic),
             train_id=train_id,
             member_task_ids=member_task_ids,
+            gates_unmeasured=settler.unmeasured,
         )
         terminal = MergeOutcome('blocked', merge_sha=verdict.merge_sha, reason=reason)
         break
@@ -1167,6 +1185,7 @@ async def _finalize_advanced_merge(
         train_id=train_id,
         member_task_ids=member_task_ids,
         post_landing_typecheck=ctx.post_landing_typecheck,
+        gates_unmeasured=settler.unmeasured,
     )
     # *advanced_sha* is on main and every post-advance gate passed, so it is a
     # commit a green gate run has been observed on.  For every caller but
@@ -1764,7 +1783,10 @@ async def _check_plan_targets_in_tree(
     flagging a phantom drop on a transient git error is worse than missing
     a real one.  Loud-log so regressions surface in ops.
     """
-    task_head = await _resolve_second_parent(git_ops, merge_commit_sha)
+    second_parent = await _resolve_second_parent(
+        git_ops, merge_commit_sha, probe=ProbeId.drop_guard_second_parent,
+    )
+    task_head = second_parent.value if isinstance(second_parent, Measured) else None
     if task_head is None:
         logger.warning(
             'drop-guard: merge commit %s has no readable second parent (not a '
