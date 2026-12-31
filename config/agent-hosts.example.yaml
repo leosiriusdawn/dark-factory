@@ -40,7 +40,7 @@ hosts:
     # has nothing on this machine.
     projects:
       example_project:
-        # The project's bare repository on the machine.
+        # The project's bare repository on the machine, apart from both roots above.
         git_target: /home/example-agent/repos/example-project.git
         roles: [reviewer_comprehensive]
         # How many agents of this project may run there at once.

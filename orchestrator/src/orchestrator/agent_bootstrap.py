@@ -64,7 +64,11 @@ _QUESTION_TIMEOUT_SECS = 300
 
 @dataclass(frozen=True)
 class AgentHostProof:
-    """A host that met every requirement: who answered, and the interpreter of the gate that did."""
+    """A host that met every requirement: who answered, and the interpreter of the gate that did.
+
+    It proves readiness, not permission: a disabled grant can be ready too, so
+    whoever starts work there must check ``report.target.grant.enabled``.
+    """
 
     report: AgentHostReport
     worker: WorkerIdentity

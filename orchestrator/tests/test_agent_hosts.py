@@ -179,6 +179,10 @@ def _set_grant(field: str, value: object) -> Callable[[dict[str, Any]], object]:
     return lambda host: host['projects']['dark_factory'].__setitem__(field, value)
 
 
+def _edit_all(*edits: Callable[[dict[str, Any]], object]) -> Callable[[dict[str, Any]], object]:
+    return lambda host: [edit(host) for edit in edits]
+
+
 @pytest.mark.parametrize(('edit', 'named'), [
     (_set('surprise', _SENTINEL), 'hosts.box.surprise'),
     (_set_grant('surprise', _SENTINEL), 'hosts.box.projects.dark_factory.surprise'),
@@ -210,7 +214,11 @@ def _set_grant(field: str, value: object) -> Callable[[dict[str, Any]], object]:
     (_set('worker_root', '/srv/agent/gate'), 'worker_root and gate_root'),
     (_set('worker_root', '/srv/agent/gate/work'), 'worker_root and gate_root'),
     (_set('gate_root', '/srv/agent/work/gate'), 'worker_root and gate_root'),
-    (_set_grant('git_target', '/srv/agent/gate/df.git'), 'projects.dark_factory.git_target'),
+    (_set_grant('git_target', '/srv/agent/gate/df.git'), 'projects.dark_factory.git_target and gate_root'),
+    (_set_grant('git_target', '/srv/agent/work'), 'projects.dark_factory.git_target and worker_root'),
+    (_set_grant('git_target', '/srv/agent/work/df.git'), 'projects.dark_factory.git_target and worker_root'),
+    (_edit_all(_set('gate_root', '/srv/gate'), _set_grant('git_target', '/srv/agent')),
+     'projects.dark_factory.git_target and worker_root'),
     (_set('projects', {'dark_factory': _grant(), 'reify': _grant()}), 'git_target'),
     (_set('projects', {'dark-factory': _grant()}), 'hosts.box.projects.dark-factory'),
     (_set('projects', {}), 'hosts.box.projects'),

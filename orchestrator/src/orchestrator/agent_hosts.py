@@ -159,8 +159,9 @@ class AgentHost(_Closed):
         if _overlap(self.worker_root, self.gate_root):
             raise ValueError('worker_root and gate_root must be separate directories')
         for project_id, grant in self.projects.items():
-            if _overlap(grant.git_target, self.gate_root):
-                raise ValueError(f'projects.{project_id}.git_target and gate_root must be separate directories')
+            for name, directory in (('worker_root', self.worker_root), ('gate_root', self.gate_root)):
+                if _overlap(grant.git_target, directory):
+                    raise ValueError(f'projects.{project_id}.git_target and {name} must be separate directories')
         for (one, first), (other, second) in combinations(self.projects.items(), 2):
             if first.git_target == second.git_target:
                 raise ValueError(f'projects {one} and {other} share a git_target')
