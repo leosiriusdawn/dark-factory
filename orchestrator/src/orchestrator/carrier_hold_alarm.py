@@ -29,6 +29,7 @@ from shared.merge_carrier_hold import (
 )
 
 if TYPE_CHECKING:
+    from escalation.models import Escalation
     from escalation.queue import EscalationQueue
 
 logger = logging.getLogger(__name__)
@@ -64,6 +65,11 @@ async def alarm_overdue_hold(
         logger.warning(
             'Filing the overdue carrier hold on task %s failed', task_id, exc_info=True,
         )
+
+
+def is_hold_alarm(record: Escalation) -> bool:
+    """Whether *record* is this module's alarm, which reports a hold and is not itself one."""
+    return record.category == _CATEGORY
 
 
 def _overdue(hold: CarrierHold, now: datetime) -> bool:

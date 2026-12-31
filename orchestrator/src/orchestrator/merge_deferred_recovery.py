@@ -28,7 +28,7 @@ from shared.merge_carrier_hold import CarrierHold, MalformedCarrierHold, parse_c
 from shared.task_claimant import is_stranded_any_status
 from shared.task_statuses import ACTIVE
 
-from orchestrator.carrier_hold_alarm import alarm_overdue_hold
+from orchestrator.carrier_hold_alarm import alarm_overdue_hold, is_hold_alarm
 from orchestrator.merge_lane import MemberRedriveOutcome
 from orchestrator.recovery_pins import records_pin_recovery
 from orchestrator.scheduler import train_order_key
@@ -396,6 +396,8 @@ def _externally_held(member: ParkedMember, escalations: EscalationQueue | None) 
     if member.claimant_live:
         return True
     records = _pending_records(escalations, member.task_id)
+    if records is not None:
+        records = [record for record in records if not is_hold_alarm(record)]
     return records_pin_recovery(member.task_id, records, live_claimant=False)
 
 
