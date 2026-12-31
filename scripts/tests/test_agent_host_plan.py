@@ -44,6 +44,7 @@ class Operator:
                 'dark_factory': {
                     'git_target': '/srv/df.git', 'roles': ['reviewer_comprehensive'], 'slots': 1,
                     'required_tools': ['git', 'uv'],
+                    'trust': {'source': True, 'prompts': True, 'provider_credential': True},
                 },
                 'reify': {
                     'git_target': '/srv/re ify.git', 'roles': ['reviewer_comprehensive'], 'slots': 1,
@@ -118,6 +119,10 @@ def test_host_env_reads_back_exactly(operator: Operator) -> None:
     assert options == list(agent_ssh_options('box', host))
     assert any(' ' in option for option in options)
     assert _sourced(env_file, 'PROJECT_IDS') == ['dark_factory', 'reify']
+    assert _sourced(env_file, 'TRUSTED_PROJECTS') == ['dark_factory']
+    assert _sourced(env_file, 'WITHHELD_TRUST') == [
+        f'hosts.box.projects.reify.trust.{item}' for item in ('source', 'prompts', 'provider_credential')
+    ]
     assert _sourced(env_file, 'GIT_TARGETS') == ['/srv/df.git', '/srv/re ify.git']
     assert _sourced(env_file, 'REQUIRED_TOOLS') == ['cargo', 'git', 'uv']
     assert dict(zip(

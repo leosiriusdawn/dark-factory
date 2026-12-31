@@ -31,8 +31,9 @@ PLAN = DEPLOY / 'agent_host_plan.py'
 CLI_TIMEOUT = cli_timeout_from_env('PROVISION_AGENT_HOST_TEST_TIMEOUT')
 TOKEN = 'sentinel-credential'
 CLI_VERSION, UV_VERSION, NODE_VERSION = '2.1.302', '0.11.6', 'v22.22.3'
+TRUST = {'source': True, 'prompts': True, 'provider_credential': True}
 PUBLIC_KEY = 'ssh-ed25519 AAAAoperator operator@workstation'
-CHECK_ONLY = {'trust', 'disk', 'protocol', 'stored_login', 'sandbox'}
+CHECK_ONLY = {'disk', 'protocol', 'stored_login', 'sandbox'}
 
 # The fake ssh, plus a record of the scripts sent to it on stdin.
 _RECORDING_SSH = '''#!/usr/bin/env bash
@@ -88,7 +89,7 @@ class Scene:
             'min_free_disk_gib': 1, 'approved_files': str(self.approved),
             'projects': {name: {
                 'git_target': str(self.remote / f'repos/{name}.git'), 'roles': ['reviewer_comprehensive'],
-                'slots': 1, 'required_tools': ['git', 'sometool'],
+                'slots': 1, 'required_tools': ['git', 'sometool'], 'trust': dict(TRUST),
             } for name in ('dark_factory', 'reify')},
         }
         self.env = {
@@ -103,6 +104,13 @@ class Scene:
             'AGENT_HOST_FACTORY_CHECKOUT': str(self.factory),
             'FAKE_SSH_LOG': str(self.ssh_log),
         }
+
+    def withhold(self, trust: dict[str, bool] | None) -> None:
+        """Give every project's grant exactly *trust*, or no `trust` key at all."""
+        for grant in self.fields['projects'].values():
+            del grant['trust']
+            if trust is not None:
+                grant['trust'] = trust
 
     @staticmethod
     def tool(path: Path, body: str) -> None:
@@ -200,12 +208,55 @@ def test_a_dry_run_says_what_each_step_would_do_and_contacts_nothing(scene: Scen
     lines = {line.split(':', 1)[0]: line for line in proc.stdout.splitlines()}
     assert tuple(name for name in lines if name in _step_ids()) == _step_ids()
     assert {step for step in _step_ids() if 'only checked' in lines[step]} == CHECK_ONLY
+    assert 'dark_factory' in lines['trust'] and 'reify' in lines['trust']
     for value in ('box-alias', getpass.getuser(), str(scene.remote / 'agent work'), str(scene.remote / 'gate'),
                   str(scene.remote / 'repos/dark_factory.git'), CLI_VERSION):
         assert value in proc.stdout
     assert TOKEN not in proc.stdout + proc.stderr
     assert scene.ssh_calls() == []
     assert not scene.remote.exists()
+    assert not (scene.root / 'check.argv').exists()
+
+
+def _trust_fields(*items: str) -> list[str]:
+    return [f'hosts.box.projects.{project}.trust.{item}' for project in ('dark_factory', 'reify') for item in items]
+
+
+def test_a_dry_run_on_an_untrusted_host_says_apply_would_stop(scene: Scene) -> None:
+    scene.withhold(None)
+
+    proc = scene.run('box', '--dry-run')
+
+    assert proc.returncode == 0, proc.stderr
+    lines = {line.split(':', 1)[0]: line for line in proc.stdout.splitlines()}
+    assert tuple(name for name in lines if name in _step_ids()) == _step_ids()
+    assert '--apply would stop here' in lines['trust']
+    for field in _trust_fields(*TRUST):
+        assert field in lines['trust']
+    assert scene.ssh_calls() == []
+
+
+@pytest.mark.defect('review:15637:f02f27e7c9bd')
+@pytest.mark.parametrize(('trust', 'missing', 'options'), [
+    (None, tuple(TRUST), ()),
+    (dict.fromkeys(TRUST, False), tuple(TRUST), ()),
+    ({**TRUST, 'source': False}, ('source',), ()),
+    ({**TRUST, 'prompts': False}, ('prompts',), ()),
+    (None, tuple(TRUST), ('--admin', 'root-alias')),
+], ids=['no_trust', 'all_false', 'no_source', 'no_prompts', 'admin'])
+def test_a_machine_no_project_trusts_is_sent_nothing(
+    scene: Scene, trust: dict[str, bool] | None, missing: tuple[str, ...], options: tuple[str, ...],
+) -> None:
+    scene.withhold(trust)
+
+    proc = scene.apply(*options)
+
+    assert proc.returncode != 0
+    for field in _trust_fields(*missing):
+        assert field in proc.stderr
+    assert scene.ssh_calls() == []
+    assert not scene.remote.exists()
+    assert not (scene.home / '.claude').exists()
     assert not (scene.root / 'check.argv').exists()
 
 

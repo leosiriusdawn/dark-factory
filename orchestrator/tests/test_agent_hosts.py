@@ -288,6 +288,26 @@ def test_only_a_role_using_shared_tools_needs_trust_in_task_operations(
         assert 'trust.task_operations' in operator.refusal()
 
 
+def test_a_host_whose_grants_give_no_trust_is_trusted_by_no_project(operator: _Operator):
+    operator.write(box=_host())
+    assert operator.load().hosts['box'].trusted_projects == ()
+
+
+@pytest.mark.parametrize('enabled', [True, False])
+def test_only_a_project_giving_every_item_its_roles_need_trusts_the_host(operator: _Operator, enabled: bool):
+    operator.write(box=_host(projects={
+        'dark_factory': _grant(enabled=enabled, trust=_EVERY_TRUST),
+        'reify': _grant('/srv/agent/reify.git'),
+    }))
+    assert operator.load().hosts['box'].trusted_projects == ('dark_factory',)
+
+
+@pytest.mark.parametrize('withheld', ['source', 'prompts', 'provider_credential'])
+def test_a_project_withholding_one_needed_item_does_not_trust_the_host(operator: _Operator, withheld: str):
+    operator.write(box=_host(projects={'dark_factory': _grant(trust={**_EVERY_TRUST, withheld: False})}))
+    assert operator.load().hosts['box'].trusted_projects == ()
+
+
 # ---------------------------------------------------------------------------
 # verification hosts are another matter
 # ---------------------------------------------------------------------------
