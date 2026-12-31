@@ -18,6 +18,7 @@ from _npm_error_fixtures import (
     NPM10_ERROR_REPORT,
     PASSED_NPM_PARAM_ID_WITH_SETUP_ERRORS,
 )
+from _orch_helpers import wait_responsive
 from _serial_recovery_helpers import ORCH_SHAPED_PYPROJECT, ROOT_SHAPED_PYPROJECT, addopts_values
 from _verify_virtual_clock import virtual_clock_leg_io
 from _xdist_crash_fixtures import (
@@ -1176,8 +1177,7 @@ class TestRunScopedVerificationSkipsUntouched:
             state['peak'] = max(state['peak'], state['current'])
             if state['current'] == 2:
                 saturated.set()
-            with contextlib.suppress(TimeoutError):
-                await asyncio.wait_for(saturated.wait(), timeout=10.0)
+            await wait_responsive(saturated.wait(), label='two fanned-out verifies to overlap')
             await asyncio.sleep(0.02)  # hold the slot so a call beyond the bound is observable
             state['current'] -= 1
             return 0, '', False
