@@ -858,16 +858,23 @@ static char *output_path(const char *path, const char *cwd) {
     return resolved;
 }
 
-static void copy_outputs(const Unit *unit) {
+static char *output_copy(const Unit *unit, size_t index) {
+    return format("%s/%s/%zu", unit->unit_dir, DF_VU_OUTPUTS_DIR, index + 1);
+}
+
+/* Copies each output the test wrote into the unit's directory; -1 when one cannot be copied. */
+static int copy_outputs(const Unit *unit) {
+    int result = 0;
     char *directory = format("%s/%s", unit->unit_dir, DF_VU_OUTPUTS_DIR);
     for (size_t index = 0; index < unit->options.output_count; index++) {
         if (access(unit->outputs[index], F_OK) != 0) continue;
         mkdir(directory, 0755);
-        char *copy = format("%s/%zu", directory, index + 1);
-        copy_file(unit->outputs[index], copy);
+        char *copy = output_copy(unit, index);
+        if (copy_file(unit->outputs[index], copy) != 0) result = -1;
         free(copy);
     }
     free(directory);
+    return result;
 }
 
 static double seconds(struct timeval value) { return (double)value.tv_sec + (double)value.tv_usec / 1e6; }
@@ -950,37 +957,59 @@ static sigset_t block_forwarded(void) {
 
 /* --- the later runs (units/later_runs.py) ------------------------------------------------------ */
 
-/* A failed first attempt that is run again: its unit, when this client began it, and how long it took. */
+/* A failed first attempt that is run again: its unit, when this client began it, how long it took, and
+   whether copy_outputs has every output it wrote. */
 typedef struct {
     const Unit *unit;
     struct timespec began;
     double seconds;
+    int outputs_copied;
 } FailedAttempt;
 
-/* Moves each output the first attempt wrote aside, beside itself so that a rename moves it back, its
-   place then in *aside*, which keeps NULL for one never written; -1, with every output where it was,
-   when one cannot be moved. */
-static int set_outputs_aside(const Unit *unit, char **aside) {
-    for (size_t index = 0; index < unit->options.output_count; index++) {
-        const char *output = unit->outputs[index];
-        if (access(output, F_OK) != 0) continue;
-        char *beside = format("%s.%s", output, unit->unit_dir_name);
-        if (rename(output, beside) == 0) {
-            aside[index] = beside;
-            continue;
-        }
-        while (index-- > 0)
-            if (aside[index]) rename(aside[index], unit->outputs[index]);
-        return -1;
-    }
-    return 0;
+/* What the first attempt left at each output, with st_mode 0 for one it never wrote; NULL when there is
+   no memory for it. */
+static struct stat *outputs_left(const Unit *unit) {
+    struct stat *left = calloc(unit->options.output_count + 1, sizeof *left);
+    for (size_t index = 0; left && index < unit->options.output_count; index++)
+        if (stat(unit->outputs[index], &left[index]) != 0) left[index].st_mode = 0;
+    return left;
 }
 
-/* Leaves exactly the outputs set_outputs_aside moved, each in its own place. */
-static void put_outputs_back(const Unit *unit, char *const *aside) {
-    for (size_t index = 0; index < unit->options.output_count; index++) unlink(unit->outputs[index]);
+/* Whether *path* is still what *left* says: every change to a file gives it a new st_ctim. */
+static int is_as_left(const char *path, const struct stat *left) {
+    struct stat now;
+    if (stat(path, &now) != 0) return left->st_mode == 0;
+    return now.st_dev == left->st_dev && now.st_ino == left->st_ino &&
+           now.st_ctim.tv_sec == left->st_ctim.tv_sec && now.st_ctim.tv_nsec == left->st_ctim.tv_nsec;
+}
+
+/* Makes *output* what *left* says again: *copy*'s content with the mode and times it had, or no file. */
+static int put_back(const char *output, const char *copy, const struct stat *left) {
+    if (is_as_left(output, left)) return 0;
+    unlink(output);
+    if (left->st_mode == 0) return access(output, F_OK) != 0 ? 0 : -1;
+    const struct timespec times[2] = {left->st_atim, left->st_mtim};
+    return copy_file(copy, output) == 0 && chmod(output, left->st_mode & 07777) == 0 &&
+           utimensat(AT_FDCWD, output, times, 0) == 0 ? 0 : -1;
+}
+
+/* Makes each output what *left* says again, from the copies in the unit's directory: a file kept beside
+   the output is one a later run could list or remove. -1 when one cannot be put back. */
+static int put_outputs_back(const Unit *unit, const struct stat *left) {
+    int result = 0;
+    for (size_t index = 0; index < unit->options.output_count; index++) {
+        char *copy = output_copy(unit, index);
+        if (put_back(unit->outputs[index], copy, &left[index]) != 0) result = -1;
+        free(copy);
+    }
+    return result;
+}
+
+/* Removes every output, so that a later run finds none; -1 when one is still there. */
+static int remove_outputs(const Unit *unit) {
     for (size_t index = 0; index < unit->options.output_count; index++)
-        if (aside[index]) rename(aside[index], unit->outputs[index]);
+        if (unlink(unit->outputs[index]) != 0 && access(unit->outputs[index], F_OK) == 0) return -1;
+    return 0;
 }
 
 /* Asks Python whether the later run *number*, whose temporary directory is *unit_temp*, is made. */
@@ -1095,11 +1124,14 @@ static int stop_later_run(pid_t leader, int *status) {
    when this returns 1, and its end is journalled; 0 when that cannot be said, or it was not started. A
    strace that cannot be started ends the run: one that is not observed says nothing. */
 static int perform_later_run(const Unit *unit, int number, double limit) {
+    if (remove_outputs(unit) != 0) {
+        journal_fault("an output cannot be removed for a later run; the unit is not run again");
+        return 0;
+    }
     Environment test = test_environment(unit->conf, unit->unit_temp);
     char **strace = strace_argv(unit->conf, unit, &test);
     Environment strace_env = strace_environment(unit->conf, unit, &test);
     char *printed = format("%s/%s", unit->unit_dir, DF_VU_LATER_OUTPUT);
-    for (size_t index = 0; index < unit->options.output_count; index++) unlink(unit->outputs[index]);
 
     pid_t client = getpid();
     sigset_t previous = block_forwarded();
@@ -1169,13 +1201,14 @@ static void run_again(const FailedAttempt *first) {
         journal_fault("the client cannot be made a subreaper; the unit is not run again");
         return;
     }
-    char **aside = calloc(first->unit->options.output_count + 1, sizeof *aside);
-    if (!aside || set_outputs_aside(first->unit, aside) != 0) {
-        journal_fault("an output cannot be set aside; the unit is not run again");
+    struct stat *left = first->outputs_copied ? outputs_left(first->unit) : NULL;
+    if (!left) {
+        journal_fault("an output cannot be kept for the caller; the unit is not run again");
         return;
     }
     for (int number = 1; number <= (int)DF_VU_LATER_RUNS && later_run(first, number); number++) continue;
-    put_outputs_back(first->unit, aside);
+    if (put_outputs_back(first->unit, left) != 0) journal_fault("an output the first failure left cannot be put back");
+    free(left);
 }
 
 /* --- the first attempt -------------------------------------------------------------------------- */
@@ -1265,10 +1298,10 @@ static int run(int argc, char **argv) {
         if (errno != EINTR) _exit(70);
     test_pid = 0;
     double wall_seconds = elapsed(wall);
-    copy_outputs(&unit);
+    int outputs_copied = copy_outputs(&unit) == 0;
     append_ended(&unit, status, stopped_by != 0, seconds(usage.ru_utime) + seconds(usage.ru_stime), wall_seconds);
     if (status != 0 && !unit.untraced && !stopped_by && strcmp(command_matched, "true") == 0)
-        run_again(&(FailedAttempt){&unit, began, wall_seconds});
+        run_again(&(FailedAttempt){&unit, began, wall_seconds, outputs_copied});
     exit_as(status);
     return 1;
 }

@@ -305,7 +305,8 @@ class TestClassified:
 class TestWhatTheCallerFinds:
     def test_the_outputs_are_those_the_first_failure_left(self, scene: Scene, tmp_path: Path) -> None:
         outputs = tmp_path / 'one.txt', tmp_path / 'two.txt'
-        failing = 'echo "run $n" > "$2"; [ "$n" -gt 1 ] && echo extra > "$3"; [ "$n" = 1 ] && chmod 640 "$2"; exit 7'
+        failing = ('echo "run $n" > "$2"; [ "$n" -gt 1 ] && echo extra > "$3"; '
+                   '[ "$n" = 1 ] && chmod 640 "$2" && touch -d @1000000000 "$2"; exit 7')
         hidden = _hidden(tmp_path, failing, *outputs, outputs=outputs)
         session = _then_edited(scene, hidden)
 
@@ -315,9 +316,52 @@ class TestWhatTheCallerFinds:
         assert ran.returncode == 7, ran.stderr
         assert hidden.times_failed == 3
         one, two = outputs
-        assert one.read_text() == 'run 1\n' and stat.S_IMODE(one.stat().st_mode) == 0o640
+        assert one.read_text() == 'run 1\n'
+        assert (stat.S_IMODE(one.stat().st_mode), one.stat().st_mtime) == (0o640, 1_000_000_000)
         assert not two.exists()
         assert {path.name for path in tmp_path.glob('*.txt*')} == {'one.txt'}, 'nothing set aside is left behind'
+
+    def test_a_later_run_neither_sees_nor_removes_what_the_first_failure_left(self, scene: Scene, tmp_path: Path) -> None:
+        directory = tmp_path / 'out'
+        directory.mkdir()
+        output = directory / 'result.txt'
+        hidden = _hidden(tmp_path, 'ls -A "$3"; rm -f "$3"/*; echo "run $n" > "$2"; exit 7', output, directory,
+                         outputs=(output,))
+        session = _then_edited(scene, hidden)
+
+        ran = scene.call(hidden.arguments(), session)
+
+        assert ran.returncode == 7, ran.stderr
+        listed = [(_later_directory(session, run.number) / journal.LATER_OUTPUT).read_text() for run in _granted(session)]
+        assert listed == ['', '']
+        assert output.read_text() == 'run 1\n' and list(directory.iterdir()) == [output]
+        assert faults_of(session, UNIT) == []
+
+    def test_an_output_whose_directory_a_later_run_removed_is_a_fault(self, scene: Scene, tmp_path: Path) -> None:
+        directory = tmp_path / 'out'
+        directory.mkdir()
+        output = directory / 'result.txt'
+        hidden = _hidden(tmp_path, '[ "$n" -gt 1 ] && rm -rf "$3"; echo "run $n" > "$2"; exit 7', output, directory,
+                         outputs=(output,))
+        session = _then_edited(scene, hidden)
+
+        ran = scene.call(hidden.arguments(), session)
+
+        assert ran.returncode == 7, ran.stderr
+        assert len(_granted(session)) == 2 and not output.exists()
+        [fault] = faults_of(session, UNIT)
+        assert 'cannot be put back' in fault.reason
+
+    def test_an_output_is_not_touched_when_no_later_run_is_made(self, scene: Scene, tmp_path: Path) -> None:
+        output = tmp_path / 'one.txt'
+        hidden = _hidden(tmp_path, 'echo "run $n" > "$2"; stat -c %i "$2"; exit 7', output, outputs=(output,))
+        session = _then_edited(scene, hidden)
+
+        ran = scene.call(hidden.arguments(limit=1), session)
+
+        assert ran.returncode == 7, ran.stderr
+        assert _granted(session) == []
+        assert output.read_text() == 'run 1\n' and ran.stdout == f'{output.stat().st_ino}\n'
 
     def test_a_later_run_is_traced_in_a_temporary_directory_of_its_own_and_its_output_is_kept_apart(
         self, scene: Scene, tmp_path: Path,
@@ -340,6 +384,7 @@ class TestWhatTheCallerFinds:
             assert (directory / journal.LATER_OUTPUT).read_text() == f'{number + 1} in {temp}\n{number + 1} complains\n'
 
     @pytest.mark.defect('review:15451:d85ee20ea9f1')
+    @pytest.mark.timing(reason='a later run that outlives its share is stopped: the share is the behaviour under test')
     def test_later_runs_that_hang_are_stopped_at_their_share_with_every_process_they_started(
         self, scene: Scene, tmp_path: Path,
     ) -> None:
@@ -436,6 +481,16 @@ class TestWhatIsNotRunAgain:
 
         assert entered_of(session, UNIT).command_matched is False
         self._failed_once(hidden, session)
+
+    def test_a_unit_whose_output_cannot_be_copied(self, scene: Scene, tmp_path: Path) -> None:
+        output = tmp_path / 'result'
+        hidden = _hidden(tmp_path, 'mkdir "$2"; exit 7', output, outputs=(output,))
+        session = _then_edited(scene, hidden)
+
+        assert scene.call(hidden.arguments(), session).returncode == 7
+
+        self._failed_once(hidden, session)
+        assert len(faults_of(session, UNIT)) == 1 and output.is_dir()
 
     def test_a_unit_whose_client_was_started_with_a_child_of_its_own(
         self, scene: Scene, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
