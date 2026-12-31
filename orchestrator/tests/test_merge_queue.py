@@ -47,7 +47,11 @@ from _merge_lane_fakes import (
 )
 from _merge_pool_fixtures import drain_picks
 from _merge_queue_harness import drive_verify_and_advance
-from _merge_worker_drive import STACKED_MERGE_WAIT_TEST_TIMEOUT, stop_merge_worker
+from _merge_worker_drive import (
+    STACKED_MERGE_WAIT_TEST_TIMEOUT,
+    make_real_merge_item,
+    stop_merge_worker,
+)
 from _orch_helpers import (
     MERGE_GATE_BARRIER_TIMEOUT,
     MERGE_RESULT_TIMEOUT,
@@ -77,7 +81,8 @@ from orchestrator.git_ops import (
 )
 from orchestrator.git_run import WorktreeMissing
 from orchestrator.merge_lane.branch_resolution import resolve_queued_branch
-from orchestrator.merge_lane.gate_measurement import Measured
+from orchestrator.merge_lane.disposition import MergeFailureDisposition
+from orchestrator.merge_lane.gate_measurement import GateId, Measured
 from orchestrator.merge_lane.gates import (
     POST_MERGE_EQUIVALENCE_FAILED_REASON_PREFIX,
     PostMergePyrightResult,
@@ -16989,6 +16994,30 @@ class TestMergedBranchTipReachesFinalize:
         assert advanced is True
         finalize_mock.assert_awaited_once()
         assert finalize_mock.call_args.kwargs.get('merged_branch_tip') == 'T1'
+
+
+@pytest.mark.asyncio
+async def test_a_red_verify_names_the_gates_that_could_not_measure_the_merge(
+    git_ops: GitOps, config: OrchestratorConfig, tmp_path: Path,
+) -> None:
+    store = EventStore(tmp_path / 'runs.db', run_id='verify-failed')
+    worker = make_lane(git_ops, event_store=store)
+    item = dataclasses.replace(
+        make_real_merge_item(git_ops, config, 'red-1', await git_ops.get_main_sha()),
+        gates_unmeasured=(GateId.drop_guard,),
+    )
+    red = MergeOutcome(
+        'blocked', reason='tests failed', disposition=MergeFailureDisposition.BRANCH_BUG,
+    )
+
+    with patch(
+        'orchestrator.merge_lane.verify_dispatch.run_post_merge_verify', AsyncMock(return_value=red),
+    ):
+        assert not await drive_verify_and_advance(worker, item)
+
+    [row] = store.fetch_events_by_type(EventType.merge_attempt)
+    assert row['data']['outcome'] == 'verify_failed'
+    assert row['data']['gates_unmeasured'] == ['drop_guard']
 
 
 # ---------------------------------------------------------------------------

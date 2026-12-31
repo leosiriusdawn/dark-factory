@@ -18,17 +18,25 @@ from typing import Any, NamedTuple
 
 import pytest
 from _git_faults import fail_git_argv
-from _git_fixtures import seed_repo
+from _git_fixtures import RepoSeed, seed_repo
 from _merge_gate_drives import dropped_files, gate_reporter, unmeasured_rows
-from _merge_lane_fakes import lane_scene_config, make_lane, merge_through_lane
+from _merge_lane_fakes import (
+    branch_merge_request,
+    lane_scene_config,
+    make_lane,
+    merge_through_lane,
+    remerge_on_main,
+    running_lane,
+)
 from _merge_worker_drive import make_merge_request
+from _narrow_gate_fixtures import REGISTERED_MODULE, scene_config_with_registry
 from _orch_helpers import git_env_with_ceiling
 from df_pytest_isolation import git_redirect_env
 from shared.branch_names import QueuedBranch
 
 from orchestrator.config import GitConfig, ModuleConfig, OrchestratorConfig
 from orchestrator.event_store import EventStore, EventType
-from orchestrator.git_ops import GitOps
+from orchestrator.git_ops import AdvanceOutcome, GitOps, MergeResult
 from orchestrator.merge_lane.gate_measurement import GateId
 from orchestrator.merge_lane.gates import (
     DROPPED_PLAN_TARGETS_REASON_PREFIX,
@@ -36,7 +44,10 @@ from orchestrator.merge_lane.gates import (
     POST_MERGE_PYRIGHT_BROKEN_REASON_PREFIX,
     _finalize_advanced_merge,
 )
-from orchestrator.merge_lane.types import MergeOutcome, MergeRequest, OutcomeKind
+from orchestrator.merge_lane.intake import enqueue_merge_request
+from orchestrator.merge_lane.screen import Bounce
+from orchestrator.merge_lane.types import MergeOutcome, MergeRequest, OutcomeKind, RealMergeItem
+from orchestrator.narrow_gate_config import NarrowMergeGateConfig
 
 pytestmark = [pytest.mark.medium, pytest.mark.asyncio]
 
@@ -572,3 +583,132 @@ async def test_a_timeout_beside_a_real_failure_decides_nothing_but_is_named(
         if 'post-merge unscoped type-check failed for badpkg' in record.getMessage()
     ]
     assert 'slowpkg' in warning
+
+
+class _HistoryCutOffAtTheMerge(GitOps):
+    """The real GitOps over a repo that is shallow at each merge's parents until main advances."""
+
+    def _shallow_file(self) -> Path:
+        return self.project_root / '.git' / 'shallow'
+
+    async def merge_to_main(self, *args: Any, **options: Any) -> MergeResult:
+        merged = await super().merge_to_main(*args, **options)
+        assert merged.merge_commit is not None, merged
+        parents = _git(self.project_root, 'show', '-s', '--format=%P', merged.merge_commit).split()
+        self._shallow_file().write_text(''.join(f'{parent}\n' for parent in parents))
+        return merged
+
+    async def advance_main(self, *args: Any, **options: Any) -> AdvanceOutcome:
+        self._shallow_file().unlink()
+        return await super().advance_main(*args, **options)
+
+
+class _NeverAdvances(GitOps):
+    """The real GitOps whose every advance of main loses its CAS."""
+
+    async def advance_main(self, *_args: Any, **_options: Any) -> AdvanceOutcome:
+        return AdvanceOutcome('cas_failed')
+
+
+class _BouncingScreen:
+    async def screen_item(self, **_options: Any) -> Bounce:
+        return Bounce(MergeOutcome('blocked', reason='own defect'), ('inline_suppressions',))
+
+
+DROP_GUARD_READ = 'diff --name-only --no-renames --diff-filter=AM *'
+"""A read only the drop guard makes, so failing it leaves the rest of the lane measured."""
+
+
+async def _merge_one(
+    git_ops: GitOps, config: OrchestratorConfig, store: EventStore, **lane_options: Any,
+) -> MergeOutcome:
+    queue: asyncio.Queue[Any] = asyncio.Queue()
+    lane = make_lane(git_ops, queue, event_store=store, **lane_options)
+    req = await branch_merge_request(git_ops, config, TASK_ID, filename='feature.py')
+    return await merge_through_lane(lane, queue, req)
+
+
+async def test_a_merge_the_drop_guard_could_not_measure_lands_and_names_it(
+    repo: Path, git_config: GitConfig, lane_config: OrchestratorConfig, store: EventStore,
+) -> None:
+    outcome = await _merge_one(_HistoryCutOffAtTheMerge(git_config, repo), lane_config, store)
+
+    assert outcome.status == 'done', outcome
+    [row] = unmeasured_rows(store)
+    assert _measured_facts(row) == ('drop_guard', 'drop_guard.merge_base', 1, 'pass')
+    closing = _closing_row(store)
+    assert closing['outcome'] == OutcomeKind.done
+    assert closing['gates_unmeasured'] == ['drop_guard']
+
+
+async def test_only_the_cas_row_that_closes_the_merge_names_the_drop_guard(
+    repo: Path, tmp_path: Path, git_config: GitConfig, lane_config: OrchestratorConfig,
+    store: EventStore, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fail_git_argv(monkeypatch, tmp_path / 'bin', DROP_GUARD_READ)
+
+    await _merge_one(_NeverAdvances(git_config, repo), lane_config, store)
+
+    *retries, closing = [
+        row['data'] for row in store.fetch_events_by_type(EventType.merge_attempt)
+    ]
+    assert retries
+    assert {row['outcome'] for row in retries} == {OutcomeKind.cas_retry}
+    assert not any('gates_unmeasured' in row for row in retries)
+    assert closing['outcome'] == OutcomeKind.cas_exhausted
+    assert closing['gates_unmeasured'] == ['drop_guard']
+
+
+async def test_a_screened_out_merge_names_the_drop_guard(
+    tmp_path: Path, git_ops: GitOps, lane_config: OrchestratorConfig,
+    store: EventStore, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fail_git_argv(monkeypatch, tmp_path / 'bin', DROP_GUARD_READ)
+
+    await _merge_one(git_ops, lane_config, store, screen=_BouncingScreen())
+
+    closing = _closing_row(store)
+    assert closing['outcome'] == OutcomeKind.screen_failed
+    assert closing['gates_unmeasured'] == ['drop_guard']
+
+
+async def test_a_docs_lane_landing_names_the_drop_guard(
+    tmp_path: Path, git_config: GitConfig, store: EventStore, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    repo = seed_repo(tmp_path / 'docs-repo', RepoSeed(
+        files=(('docs/a.md', 'a\n'), *REGISTERED_MODULE.items()), message='Initial commit',
+    ))
+    monkeypatch.setenv('ORCH_PROJECT_ROOT', str(repo))
+    config = scene_config_with_registry(
+        tmp_path / 'config.yaml', repo, git_config,
+        narrow_merge_gate=NarrowMergeGateConfig(enabled=True, docs_paths=['docs/**']),
+    )
+    git_ops = GitOps(git_config, repo)
+    worktree = (await git_ops.create_worktree(TASK_ID)).path
+    _commit(worktree, {'docs/a.md': 'reworded\n'}, 'reword a.md')
+    req = make_merge_request(TASK_ID, TASK_BRANCH, worktree, config)
+    queue: asyncio.Queue[Any] = asyncio.Queue()
+    lane = make_lane(git_ops, queue, event_store=store)
+    fail_git_argv(monkeypatch, tmp_path / 'bin', DROP_GUARD_READ)
+
+    async with running_lane(lane) as run:
+        await enqueue_merge_request(queue, req, store)
+        outcome = await run.outcome(req, timeout=120.0)
+
+    assert outcome.status == 'done', outcome
+    [dequeued] = store.fetch_events_by_type(EventType.merge_dequeued)
+    assert dequeued['data']['docs_route'] == 'inline'
+    assert _closing_row(store)['gates_unmeasured'] == ['drop_guard']
+
+
+async def test_a_re_merged_item_carries_the_drop_guard(
+    tmp_path: Path, git_ops: GitOps, lane_config: OrchestratorConfig,
+    store: EventStore, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    req = await branch_merge_request(git_ops, lane_config, TASK_ID, filename='feature.py')
+    fail_git_argv(monkeypatch, tmp_path / 'bin', DROP_GUARD_READ)
+
+    item = await remerge_on_main(make_lane(git_ops, event_store=store), req)
+
+    assert isinstance(item, RealMergeItem)
+    assert item.gates_unmeasured == (GateId.drop_guard,)
