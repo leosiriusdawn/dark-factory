@@ -409,6 +409,7 @@ class _Transport:
     pgrep_rc: int = 1
     log: list[str] = field(default_factory=list)
     argvs: list[list[str]] = field(default_factory=list)
+    stdin_heads: list[bytes] = field(default_factory=list)
     on_delete_ref: Callable[[], object] | None = None
     at_delete_ref: list[object] = field(default_factory=list)
     cancel_raises: Exception | None = None
@@ -428,9 +429,10 @@ class _Transport:
             await asyncio.Event().wait()
         return answer
 
-    async def ssh_run(self, argv: list[str], *, cwd: Any = None) -> Answer:
+    async def ssh_run(self, argv: list[str], *, stdin_head: bytes) -> Answer:
         self.log.append('verify_task')
         self.argvs.append(list(argv))
+        self.stdin_heads.append(stdin_head)
         return await self.verify(argv)
 
     def answer(self, argv: list[str]) -> tuple[str, Answer]:
@@ -1074,9 +1076,7 @@ def _request_id_of(remote_cmd: str) -> str:
 
 
 def _sent_spec(transport: _Transport) -> TaskVerifySpec:
-    remote_cmd = transport.argvs[transport.log.index('verify_task')][-1]
-    words = shlex.split(remote_cmd)
-    return task_spec_from_json(words[words.index('--spec') + 1])
+    return task_spec_from_json(transport.stdin_heads[0].decode())
 
 
 class _Events:

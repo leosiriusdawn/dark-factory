@@ -1702,7 +1702,7 @@ class _TagScene:
         done = await asyncio.to_thread(subprocess.run, argv, cwd=cwd, capture_output=True, text=True)
         return done.returncode, done.stdout.strip(), done.stderr.strip()
 
-    async def ssh_run(self, argv: list[str], *, cwd: object = None) -> tuple[int, str, str]:
+    async def ssh_run(self, argv: list[str], *, stdin_head: bytes) -> tuple[int, str, str]:
         done = subprocess.run(
             ['git', '-C', str(self.remote), 'rev-parse', '-q', '--verify',
              f'refs/tags/{self.watched_tag}^{{commit}}'],

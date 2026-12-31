@@ -43,7 +43,7 @@ from _verify_cache_fixtures import (
     use_real_legs,
     workspace_git,
 )
-from _verify_cache_remote_host import LAPTOP, RemoteHost, SentVerify, shipped_view
+from _verify_cache_remote_host import LAPTOP, RemoteHost, SentVerify
 from _verify_cache_units import (
     clean_leg,
     ran_unit,
@@ -1085,7 +1085,7 @@ class TestARemoteTaskVerifyThroughTheRealRemoteRunner:
 
         assert raised.value.kind == 'no_verdict'
         assert _ALPHA in str(raised.value) and evicted.key in str(raised.value)
-        shipped = shipped_view(laptop.commands[0])
+        shipped = laptop.sent[0].view
         assert shipped is not None and evicted.candidate in shipped.candidates
 
     @pytest.mark.timeout(VERIFY_CLI_PER_TEST_TIMEOUT)

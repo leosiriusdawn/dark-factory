@@ -97,6 +97,7 @@ from orchestrator.verify_runner import (
     spec_from_json,
     spec_to_json,
 )
+from orchestrator.verify_spec_stdin import SPEC_ON_STDIN, spec_line
 
 pytestmark = pytest.mark.medium
 
@@ -4211,10 +4212,9 @@ class TestRemoteRunnerHappyPath:
         assert push_argv == ['git', 'push', 'origin', 'abc123:refs/merge-verify/fixed-id']
         assert push_cwd == '/repo'
 
-    async def test_ssh_argv_with_shlex_quoted_spec(self):
+    async def test_ssh_argv_names_the_spec_on_stdin(self):
         """ssh is called as ['ssh', host, remote_cmd] where shlex.split(remote_cmd) round-trips."""
 
-        from orchestrator.verify_runner import spec_to_json
         spec = _make_spec()
         expected = VerifyResult(passed=True, test_output='', lint_output='', type_output='', summary='ok')
         runner, calls = self._make_runner_and_calls(expected)
@@ -4226,9 +4226,7 @@ class TestRemoteRunnerHappyPath:
         remote_cmd = ssh_argv[-1]               # quoted remote command is last
         parsed = gate_argv(remote_cmd)
         assert parsed[:3] == ['verify-merge', '--sha', 'abc123']
-        # spec JSON survives as a single token
-        spec_idx = parsed.index('--spec') + 1
-        assert parsed[spec_idx] == spec_to_json(spec)
+        assert parsed[parsed.index('--spec') + 1] == SPEC_ON_STDIN
         # no --config when not set
         assert '--config' not in parsed
 
@@ -8734,8 +8732,8 @@ class TestRemoteRunnerRequestId:
 
     @pytest.mark.parametrize('config_path', [None, '/etc/orch.yaml'])
     async def test_request_id_precedes_the_spec_and_the_config(self, config_path):
-        """--request-id follows --sha, ahead of the unbounded --spec JSON, so the
-        cancel probe's pgrep finds it inside a 4096-byte command-line read."""
+        """--request-id follows --sha, ahead of the --config path, so the cancel
+        probe's pgrep finds it inside a 4096-byte command-line read."""
 
         runner, calls = self._make_runner_and_calls(config_path=config_path)
         await runner.run_merge_verify('abc123', _make_spec())
@@ -8743,7 +8741,9 @@ class TestRemoteRunnerRequestId:
         ssh_call = next(c for c in calls if c[0][0] == 'ssh')
         parsed = gate_argv(ssh_call[0][-1])
 
-        assert parsed[:6] == ['verify-merge', '--sha', 'abc123', '--request-id', 'fixed-id', '--spec']
+        assert parsed[:7] == [
+            'verify-merge', '--sha', 'abc123', '--request-id', 'fixed-id', '--spec', SPEC_ON_STDIN,
+        ]
 
     async def test_dispatch_not_in_flight_after_exception(self):
         """The dispatch is no longer in flight after RunnerUnavailable (cleared in the finally)."""
@@ -10880,12 +10880,12 @@ class TestDefaultSshHeartbeatRun:
 class TestRemoteRunnerSshRunSeam:
     """The ssh dispatch in run_merge_verify is routed through self._ssh_run, a
     seam parallel to self._run (git ops).  self._ssh_run resolves: injected
-    ssh_run -> injected run (back-compat) -> heartbeat default (production)."""
+    ssh_run -> injected run (without the stdin) -> heartbeat default (production)."""
 
     async def test_ssh_routed_through_ssh_run_happy_path_unchanged(self):
         """run=fake_git only ever sees git argv; ssh_run=fake_ssh receives the
-        ['ssh', ..., host, remote_cmd] argv and its VerifyResult JSON is
-        returned unchanged — the happy path is byte-identical to today's."""
+        ['ssh', ..., host, remote_cmd] argv and the spec line for its stdin, and
+        its VerifyResult JSON is returned unchanged."""
         git_calls = []
         ssh_calls = []
 
@@ -10899,9 +10899,9 @@ class TestRemoteRunnerSshRunSeam:
             summary='ok',
         )
 
-        async def fake_ssh(argv, *, cwd=None):
+        async def fake_ssh(argv, *, stdin_head):
             assert argv[0] == 'ssh', f'self._ssh_run received non-ssh argv: {argv!r}'
-            ssh_calls.append((argv, cwd))
+            ssh_calls.append((argv, stdin_head))
             return (0, result_to_json(expected), '')
 
         runner = gated_remote_runner(
@@ -10919,9 +10919,10 @@ class TestRemoteRunnerSshRunSeam:
         assert result == expected
         # exactly one ssh dispatch, routed through ssh_run, host + remote_cmd shape intact
         assert len(ssh_calls) == 1
-        ssh_argv, _ = ssh_calls[0]
+        ssh_argv, stdin_head = ssh_calls[0]
         assert ssh_argv[0] == 'ssh'
         assert ssh_argv[-2] == 'laptop.local'
+        assert stdin_head == spec_line(spec_to_json(_make_spec()))
         # git ops (merge-sha push + best-effort ref cleanup in the finally) went
         # through run, never ssh_run
         assert len(git_calls) == 2

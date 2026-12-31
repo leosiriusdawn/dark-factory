@@ -64,7 +64,9 @@ async def test_a_verify_task_child_that_exits_before_recording_fails_at_once_wit
     pgf = pgid_file(tmp_path / 'base', 'req1')
     children = ChildCli()
     try:
-        rc, _, _ = await children.invoke(['verify-task', '--request-id', 'req1', '--no-such-option'])
+        rc, _, _ = await children.invoke(
+            ['verify-task', '--request-id', 'req1', '--no-such-option'], stdin_head=b'',
+        )
     finally:
         await children.close()
 
