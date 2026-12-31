@@ -39,6 +39,7 @@ from orchestrator.restart_register import (
 ORCHESTRATOR = 'orchestrator/src/orchestrator/'
 
 PIN_PHASE = NotSchedulingState('held by one pin phase and dropped with it; no decision across phases reads it')
+LAST_TICK_ANSWER = NotSchedulingState("the last tick's answer, which every tick resets before the run loop reads it")
 STREAK_STORAGE = NotSchedulingState(
     'the storage every streak counter has; what losing one counter means is the entry of the attribute holding it')
 
@@ -180,11 +181,10 @@ ENTRIES: Entries = (
     *_held('scheduler.py', 'StaleEvidenceRejection', ('agent_id', 'evidence_commit', 'evidence_committed_at', 'reopen_at'), VALUE),
     *_held('scheduler.py', 'TaskStoreUnreadable', ('statuses',), VALUE),
     *_held('scheduler.py', 'Scheduler', (
-        '_already_landed_gate', '_branch_work_reader', '_callbacks', '_is_task_id', '_jitter_source', '_landed_outbox_gate',
-        '_mcp_session', '_memory_url', '_override_store', '_park_eviction_store', '_park_stop_clock', '_pause_policy_lookup',
-        '_project_root', '_read_psi_sample', '_refresh_dispatch_row', '_resume_record', '_state_snapshot_path', '_time_source',
-        '_wall_now', 'config', 'escalation_queue', 'event_store', 'override_store'), WIRED),
-    *_held('scheduler.py', 'Scheduler', ('_RECONCILE_CANCEL_GRACE_S',), CONSTANT),
+        '_RECONCILE_CANCEL_GRACE_S', '_already_landed_gate', '_branch_work_reader', '_callbacks', '_is_task_id', '_jitter_source',
+        '_landed_outbox_gate', '_mcp_session', '_memory_url', '_override_store', '_park_eviction_store', '_park_stop_clock',
+        '_pause_policy_lookup', '_project_root', '_read_psi_sample', '_refresh_dispatch_row', '_resume_record',
+        '_state_snapshot_path', '_time_source', '_wall_now', 'config', 'escalation_queue', 'event_store', 'override_store'), WIRED),
     *_held('scheduler.py', 'Scheduler', (
         '_delivered_check_cache', '_delivered_check_sha', '_terminal_dep_record_cache', '_terminal_dep_record_fetched_at'), CACHE),
     *_held('scheduler.py', 'Scheduler', (
@@ -198,11 +198,12 @@ ENTRIES: Entries = (
     *_held('scheduler.py', 'Scheduler', (
         '_backfill_outcomes', '_backfill_outcomes_factor', '_blocked_task_ids_in_window', '_blocked_transitions',
         '_fallback_warned', '_heal_lookup_failing', '_last_cap_report', '_last_dispatch_deferred_log', '_last_snapshot_payload',
-        '_last_snapshot_write_ts', '_last_tick_reserve_hold', '_override_store_warned', '_park_stop_trip_evidence_ts',
+        '_last_snapshot_write_ts', '_override_store_warned', '_park_stop_trip_evidence_ts',
         '_prev_overrides_snapshot', '_psi_degradation_logged_at', '_recovery_queue_absent_emitted', '_snapshot_guard_warned',
         '_streak_delivered_check_error', '_streak_delivered_hold', '_streak_fm_read_failure', '_streak_hold',
-        '_streak_local_backfill', '_streak_milestone_malformed', '_streak_park_install_blocked', '_streak_starvation',
+        '_streak_local_backfill', '_streak_milestone_malformed', '_streak_park_install_blocked',
         '_warm_base_hard_down_since', '_warm_base_l2_promoted'), OBSERVED),
+    *_held('scheduler.py', 'Scheduler', ('_last_tick_reserve_hold',), LAST_TICK_ANSWER),
     *_held('scheduler.py', 'Scheduler', ('_restored_holds',), Rebuilt(HOLD_ROWS, RestartTest(
         RECOVERED_HOLDS, 'TestOneStatusRuleForAStampOwnedHold::test_across_a_restart'))),
     *_held('scheduler.py', 'Scheduler', ('_unfinished_deps',), Rebuilt('the task rows, on every pass before selection', RestartTest(
@@ -211,6 +212,9 @@ ENTRIES: Entries = (
         SCENES, 'test_a_restarted_scheduler_derives_a_widened_task_s_keys_from_its_row'))),
     *_held('scheduler.py', 'Scheduler', ('_warm_base_hard_down',), Rebuilt('the warm-base health probe, on the first tick', RestartTest(
         SCENES, 'test_a_restarted_scheduler_probes_the_warm_base_before_it_dispatches'))),
+    *_held('scheduler.py', 'Scheduler', ('_streak_starvation',), Rebuilt(
+        f'the announced tasks in {ELIGIBILITY_DB} and the open watchdog escalations', RestartTest(
+            TESTS + 'test_scheduler_starvation.py', 'test_an_announced_task_is_not_reannounced_after_a_restart'))),
     *_held('scheduler.py', 'Scheduler', ('_last_effective_priorities', '_last_pin_reach'), LAST_WRITTEN_TIERS),
     *_held('scheduler.py', 'Scheduler', ('_holds',), Restored('scheduler_state rows in runs.db', RestartTest(
         TESTS + 'test_harness_resume_scheduler.py', 'TestClassScopedResume::test_a_restart_rehydrates_every_held_class'))),
