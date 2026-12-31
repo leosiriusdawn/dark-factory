@@ -18,7 +18,9 @@ from pathlib import Path
 
 import pytest
 from _orch_helpers import VERIFY_CLI_PER_TEST_TIMEOUT
+from _outsized_specs import MAX_ARG_STRLEN, outsized_task_spec
 from _task_verify_fixtures import seed_verify_repo, task_verify_spec
+from _verify_boundary_harness import apply_dispatcher_env
 from _verify_merge_cli_fixtures import (
     _patched_verify_merge,
     _wait_for_pgid_file_or_report_crash,
@@ -56,7 +58,12 @@ from orchestrator.verify_cancel import (
     write_pgid_file,
     write_worktree_path,
 )
-from orchestrator.verify_runner import is_flock_contention_failure, result_from_json
+from orchestrator.verify_runner import (
+    _default_ssh_heartbeat_run,
+    is_flock_contention_failure,
+    result_from_json,
+)
+from orchestrator.verify_spec_stdin import spec_line
 
 pytestmark = pytest.mark.medium
 
@@ -492,3 +499,50 @@ def test_cancel_verify_kills_a_real_verify_task_and_reaps_its_worktree(
         if child.poll() is None:
             kill_process_tree(child.pid, backstop_pgid=pgid)
             child.wait(timeout=5)
+
+
+class TestSpecOnStdin:
+    """``--spec -``: the spec is the first line of the stdin whose later bytes are heartbeats."""
+
+    def _verify_task_argv(self, tmp_path: Path, repo: Path, sha: str) -> list[str]:
+        cfg_file = tmp_path / 'config.yaml'
+        cfg_file.write_text(f"project_root: {repo}\nverify_cold_preprovision_command: ''\n")
+        return [
+            sys.executable, '-c', 'from orchestrator.cli import main; main()',
+            'verify-task', '--sha', sha, '--request-id', 'req-stdin', '--config', str(cfg_file), '--spec', '-',
+        ]
+
+    @pytest.mark.timeout(VERIFY_CLI_PER_TEST_TIMEOUT)
+    def test_a_spec_no_argv_word_can_hold_is_verified(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, verify_repo,
+    ) -> None:
+        repo, head_sha = verify_repo
+        apply_dispatcher_env(monkeypatch)
+        spec_json = task_spec_to_json(outsized_task_spec(head_sha, 'true'))
+        assert len(spec_json.encode()) > MAX_ARG_STRLEN
+
+        rc, stdout, stderr = asyncio.run(_default_ssh_heartbeat_run(
+            self._verify_task_argv(tmp_path, repo, head_sha),
+            stdin_head=spec_line(spec_json), heartbeat_interval=0.2,
+        ))
+
+        assert rc == 0, stderr[-2000:]
+        assert result_from_json(stdout).passed
+
+    @pytest.mark.timeout(VERIFY_CLI_PER_TEST_TIMEOUT)
+    def test_a_stdin_closed_partway_through_the_spec_verifies_nothing(self, tmp_path: Path, verify_repo) -> None:
+        repo, head_sha = verify_repo
+        line = spec_line(task_spec_to_json(task_verify_spec(head_sha, 'true')))
+
+        done = subprocess.run(
+            self._verify_task_argv(tmp_path, repo, head_sha),
+            input=line[:len(line) // 2], env=verify_task_child_env(), capture_output=True,
+        )
+
+        assert done.returncode == 1
+        assert done.stdout == b''
+        assert b'Error: invalid --spec' in done.stderr
+        assert b'stdin closed' in done.stderr
+        worktree_base = GitOps(OrchestratorConfig(project_root=repo).git, repo).worktree_base
+        assert merge_entries(worktree_base) == []
+        assert not pgid_file(worktree_base, 'req-stdin').exists()

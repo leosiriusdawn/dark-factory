@@ -40,7 +40,7 @@ from _verify_cache_gate_fixture import (
     GateWorkspace,
     replayed_tests,
 )
-from _verify_cache_remote_host import LAPTOP, shipped_view
+from _verify_cache_remote_host import LAPTOP
 
 from orchestrator.verify import VerifyResult
 from orchestrator.verify_cache import keys
@@ -573,13 +573,13 @@ async def test_row_24_green_evicted_between_ship_and_answer_is_no_verdict_and_ne
 
     assert raised.value.kind == 'no_verdict'
     assert _ALPHA_TEST in str(raised.value) and evicted.key in str(raised.value)
-    shipped = shipped_view(remote.commands[0])
+    shipped = remote.sent[0].view
     assert shipped is not None and evicted.candidate in shipped.candidates
 
     result = await gate.dispatch(pool)
 
     assert result.passed, result.summary
-    reshipped = shipped_view(remote.commands[-1])
+    reshipped = remote.sent[-1].view
     assert reshipped is not None
     assert evicted.key not in {candidate.key for candidate in reshipped.candidates}
     assert units_by_id(result)[_ALPHA_TEST].outcome is UnitOutcome.RAN_GREEN

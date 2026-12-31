@@ -81,6 +81,7 @@ from orchestrator.verify_admission_gate import (
 from orchestrator.verify_cancel import kill_process_tree, pgid_file, read_worktree_path
 from orchestrator.verify_hosts import HostPool
 from orchestrator.verify_runner import RemoteRunner, result_to_json
+from orchestrator.verify_spec_stdin import SPEC_ON_STDIN
 from orchestrator.workflow import TaskWorkflow, build_workflow
 from orchestrator.workflow_types import TerminalReport
 
@@ -250,7 +251,7 @@ class ChildCli:
         self.children: list[asyncio.subprocess.Process] = []
         self._by_request: dict[str, asyncio.subprocess.Process] = {}
 
-    async def invoke(self, args: Sequence[str]) -> tuple[int, str, str]:
+    async def invoke(self, args: Sequence[str], *, stdin_head: bytes) -> tuple[int, str, str]:
         child = await asyncio.create_subprocess_exec(
             sys.executable, '-c', 'from orchestrator.cli import main; main()', *args,
             env=child_env(), stdin=asyncio.subprocess.PIPE,
@@ -259,7 +260,8 @@ class ChildCli:
         self.children.append(child)
         if (request_id := _option(args, '--request-id')) is not None:
             self._by_request[request_id] = child
-        assert child.stdout is not None and child.stderr is not None
+        assert child.stdin is not None and child.stdout is not None and child.stderr is not None
+        child.stdin.write(stdin_head)
         stdout, stderr = await asyncio.gather(child.stdout.read(), child.stderr.read())
         return await child.wait(), stdout.decode(), stderr.decode()
 
@@ -295,6 +297,12 @@ def _orchestrator_args(remote_cmd: str) -> list[str]:
 
 def _option(args: Sequence[str], name: str) -> str | None:
     return args[args.index(name) + 1] if name in args else None
+
+
+def _with_spec_inline(args: Sequence[str], stdin_head: bytes) -> list[str]:
+    """*args* with the spec they read from stdin given inline: an in-process CLI shares pytest's fd 0."""
+    spec_json = stdin_head.decode().removesuffix('\n')
+    return [spec_json if word == SPEC_ON_STDIN else word for word in args]
 
 
 def _push_label(argv: Sequence[str]) -> tuple[str, str | None]:
@@ -351,12 +359,12 @@ class LaptopHost:
             return await self._git(argv, cwd)
         return await self._ssh(argv)
 
-    async def ssh_run(self, argv: list[str], *, cwd: Any = None) -> tuple[int, str, str]:
+    async def ssh_run(self, argv: list[str], *, stdin_head: bytes) -> tuple[int, str, str]:
         args = _orchestrator_args(argv[-1])
         subcommand, request_id = args[0], _option(args, '--request-id')
         assert request_id is not None, args
         self._log(subcommand.replace('-', '_'), request_id, argv)
-        rc, stdout, stderr = await self._answer(self.answers[subcommand], args, request_id)
+        rc, stdout, stderr = await self._answer(self.answers[subcommand], args, request_id, stdin_head)
         self._outcomes[request_id] = (rc, stdout)
         return rc, stdout, stderr
 
@@ -446,17 +454,19 @@ class LaptopHost:
             self.release(request_id, Exit(137, '', 'Killed'))
         return self.cancel_rc, '', ''
 
-    async def _answer(self, answer: Answer, args: list[str], request_id: str) -> tuple[int, str, str]:
+    async def _answer(
+        self, answer: Answer, args: list[str], request_id: str, stdin_head: bytes,
+    ) -> tuple[int, str, str]:
         match answer:
             case Cli():
                 # Not cleared when the await is cancelled: the worker thread runs on.
                 self._in_process.add(request_id)
-                settled = await self._cli.invoke(args)
+                settled = await self._cli.invoke(_with_spec_inline(args, stdin_head))
                 self._in_process.discard(request_id)
                 return settled
             case Subprocess():
                 self._in_child.add(request_id)
-                return await self._children.invoke(args)
+                return await self._children.invoke(args, stdin_head=stdin_head)
             case Exit(rc=rc, stdout=stdout, stderr=stderr):
                 return rc, stdout, stderr
             case Verdict(result=result):
@@ -464,7 +474,7 @@ class LaptopHost:
             case Raises(error=error):
                 raise error
             case Hold(then=then):
-                return await self._answer(await self._hold(request_id, then), args, request_id)
+                return await self._answer(await self._hold(request_id, then), args, request_id, stdin_head)
 
     async def _hold(self, request_id: str, then: Settled) -> Settled:
         held: asyncio.Future[Settled] = asyncio.get_running_loop().create_future()

@@ -1073,7 +1073,7 @@
       ],
       [
         "--spec TEXT",
-        "MergeVerifySpec as a JSON string (from RemoteRunner dispatch)  [required]"
+        "MergeVerifySpec as JSON, or '-' to read it from the first line of stdin, which is how RemoteRunner sends it  [required]"
       ],
       [
         "--config PATH",
@@ -1102,7 +1102,7 @@
       ],
       [
         "--spec TEXT",
-        "TaskVerifySpec as a JSON string (from RemoteRunner.run_task_verify)  [required]"
+        "TaskVerifySpec as JSON, or '-' to read it from the first line of stdin, which is how RemoteRunner sends it  [required]"
       ],
       [
         "--config PATH",

@@ -10,6 +10,7 @@ import asyncio
 import collections
 import dataclasses
 import functools
+import itertools
 import logging
 import time
 from collections.abc import Callable, Collection, Iterable
@@ -399,6 +400,7 @@ class MergeIntake:
         self._event_store = event_store
         self._escalation_queue: Any = escalation_queue
         self._assert_merger_owns = assert_merger_owns
+        self._retire_item = retire_item
         # Per-lane buffers — items are drained from _queue into these so
         # pick-order can prefer high over normal.  Arrivals join at the back,
         # except those _keeps_its_place admits at their aging position.
@@ -469,7 +471,7 @@ class MergeIntake:
         return next(
             (req for lane in self._lanes if self._halt.is_lane_halted(lane)
              for req in self._lane_buffers[lane]
-             if not req.result.done() and answers_to(req, None, task_id)),
+             if req.undecided and answers_to(req, None, task_id)),
             None,
         )
 
@@ -753,6 +755,10 @@ class MergeIntake:
         through :meth:`take_buffered`. A scan member waits until its scan is
         applied or abandoned.
 
+        A request whose outcome is already decided is never returned (task
+        13292). One that no round hides is retired here; a hidden one is left
+        to the round that hides it.
+
         One ranker, at one instant, orders the pool, gives the pick record
         each request's standing, and tells ``note_pick`` the picked request's
         priority.
@@ -760,6 +766,7 @@ class MergeIntake:
         if self._admission_halted():
             return None
         self._rebucket_relaned_requests()
+        self._retire_decided_requests()
         ranker = self._ranker()
         entries = self._order(ranker)
         entry = pick_next(
@@ -790,8 +797,29 @@ class MergeIntake:
         return order_pool(self._lane_buffers, self._lanes, order=self._merge_pool.order, ranker=ranker)
 
     def _pickable(self, entry: PoolEntry) -> bool:
-        """The one pick filter: the entry's lane is not halted and its request is not hidden."""
-        return not self._halt.is_lane_halted(entry.lane) and not self.is_hidden(entry.request.request_id)
+        """The one pick filter: the entry's lane is not halted, its request is undecided and not hidden."""
+        return (
+            entry.request.undecided
+            and not self._halt.is_lane_halted(entry.lane)
+            and not self.is_hidden(entry.request.request_id)
+        )
+
+    def _retire_decided_requests(self) -> None:
+        """Retire each buffered request whose outcome is decided, unless a round hides it."""
+        decided = [
+            req for req in itertools.chain.from_iterable(self._lane_buffers.values())
+            if not (req.undecided or self.is_hidden(req.request_id))
+        ]
+        if not decided:
+            return
+        self.remove_buffered({req.request_id for req in decided})
+        for req in decided:
+            logger.info(
+                'Task %s: request %s was decided while it waited in the %s lane '
+                '(cancelled=%s) — retired without a pick',
+                req.task_id, req.request_id, req.lane, req.result.cancelled(),
+            )
+            self._retire_item(req.request_id)
 
     def _rebucket_relaned_requests(self) -> None:
         """Move each buffered request whose ``lane`` was changed by
@@ -839,7 +867,7 @@ class MergeIntake:
         ]
         target = next(
             (req for req in waiting
-             if not req.result.done() and answers_to(req, request_id, task_id)),
+             if req.undecided and answers_to(req, request_id, task_id)),
             None,
         )
         if target is None:

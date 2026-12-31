@@ -971,6 +971,8 @@ Phase 1 = α, β. Phase 2 (vertical slice, user-observable) = γ, γ2, δ, ε, �
    γ2's test, and set `truncated` when the bound bites. In `log` mode the dispatcher can count how
    often a returned key had an entry that was not shipped; if that is not rare, raise the cap or
    ship the view as a file. Decide in γ2.
+   *Settled 2026-12-31 (task 15705): the view stays in the spec, the spec goes over the verify
+   ssh's stdin, and `truncated` now means only that `remote_candidates_per_unit` bit.*
 7. **Per-test tier on remote runners** (A5.3). Revisit once ζ2 has landed and its recordings'
    size is known.
 8. **What one leak is, for the kill switch's streak** (decision 7; raised 2026-12-07 in task

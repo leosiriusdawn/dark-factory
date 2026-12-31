@@ -2536,25 +2536,23 @@ class TestTwoHostFalseGreenCapstone:
         assert spec.merge_verify_breadth == 'full'
 
         # --- transport: a real RemoteRunner ships the spec over a fake ssh ---
-        captured_argvs: list[list[str]] = []
+        shipped_specs: list[str] = []
         pass_result = VerifyResult(
             passed=True, test_output='green', lint_output='', type_output='',
             summary='ok', category='merge_ok',
         )
-        _it = iter([
-            (0, '', ''),                              # git push
-            (0, result_to_json(pass_result), ''),     # ssh verify -> PASS
-        ])
 
-        async def fake_run(argv, *, cwd=None):
-            captured_argvs.append(list(argv))
-            if argv[0] == 'git' and '--delete' in argv:
-                return (0, '', '')
-            return next(_it)
+        async def push_succeeds(argv, *, cwd=None):
+            assert argv[:2] == ['git', 'push'], argv
+            return (0, '', '')
+
+        async def verify_passes(argv, *, stdin_head):
+            shipped_specs.append(stdin_head.decode())
+            return (0, result_to_json(pass_result), '')
 
         runner = gated_remote_runner(
             name='leo-laptop', ssh_host='leo-laptop.local', git_remote='origin',
-            cwd='/repo', run=fake_run, id_factory=lambda: 'cap-id',
+            cwd='/repo', run=push_succeeds, ssh_run=verify_passes, id_factory=lambda: 'cap-id',
         )
         result = await runner.run_merge_verify(
             'mergesha_cap', spec, task_id='2822', archive_root=tmp_path,
@@ -2564,13 +2562,11 @@ class TestTwoHostFalseGreenCapstone:
         assert replace(result, archive_log_paths=[]) == pass_result
         assert [Path(path).parent for path in result.archive_log_paths] == [tmp_path / '2822']
 
-        # fix (a), transport half: the shipped ssh payload carries the full profile.
-        ssh_argvs = [a for a in captured_argvs if a and a[0] == 'ssh']
-        assert ssh_argvs, f'no ssh dispatch captured; argvs={captured_argvs}'
-        joined = ' '.join(' '.join(a) for a in ssh_argvs)
-        assert 'merge_verify_workspace' in joined
-        assert 'merge_verify_breadth' in joined
-        assert 'full' in joined
+        # fix (a), transport half: the shipped spec carries the full profile.
+        [shipped_spec] = shipped_specs
+        shipped = json.loads(shipped_spec)
+        assert shipped['merge_verify_workspace'] is True
+        assert shipped['merge_verify_breadth'] == 'full'
 
         # fix (c): the passing remote verify is archived with scope+result+timing.
         summaries = list((tmp_path / '2822').glob('attempt-1.remote-leo-laptop.pass-summary-*.json'))

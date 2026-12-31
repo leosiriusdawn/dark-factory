@@ -1,9 +1,10 @@
-"""A second host answering RemoteRunner's verify ssh in-process, and the view a verify command shipped it."""
+"""A second host answering RemoteRunner's verify ssh in-process, and what each verify ssh sent it."""
 
 from __future__ import annotations
 
 import shutil
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -29,17 +30,27 @@ from orchestrator.verify_runner import (
 LAPTOP = 'laptop'
 
 
-def _flag(words: Sequence[str], flag: str) -> str:
-    return words[words.index(flag) + 1]
+@dataclass(frozen=True)
+class SentVerify:
+    """One verify ssh: the remote command it ran, and the head of the stdin it was given."""
 
+    command: str
+    stdin_head: bytes
 
-def shipped_view(command: str) -> ShippedView | None:
-    """The view the remote verify *command* carries in its ``--spec``."""
-    words = gate_argv(command)
-    spec_json = _flag(words, '--spec')
-    if words[0] == 'verify-task':
-        return task_spec_from_json(spec_json).verify_cache
-    return spec_from_json(spec_json).verify_cache
+    @property
+    def subcommand(self) -> str:
+        return gate_argv(self.command)[0]
+
+    @property
+    def sha(self) -> str:
+        words = gate_argv(self.command)
+        return words[words.index('--sha') + 1]
+
+    @property
+    def view(self) -> ShippedView | None:
+        """The view the spec on its stdin carries."""
+        parse = task_spec_from_json if self.subcommand == 'verify-task' else spec_from_json
+        return parse(self.stdin_head.decode()).verify_cache
 
 
 class RemoteHost:
@@ -51,11 +62,11 @@ class RemoteHost:
     def __init__(self, checkout: Path, modes: VerifyCacheConfig, config: OrchestratorConfig | None = None) -> None:
         self.checkout = checkout
         self.config = (cache_config(checkout) if config is None else config).model_copy(update={'verify_cache': modes})
-        self.commands: list[str] = []
+        self.sent: list[SentVerify] = []
         self.before_answer: Callable[[], Awaitable[None]] | None = None
 
     def runner(self, dispatcher_repo: Path) -> RemoteRunner:
-        return gated_remote_runner(LAPTOP, 'laptop.local', 'origin', str(dispatcher_repo), run=self.run)
+        return gated_remote_runner(LAPTOP, 'laptop.local', 'origin', str(dispatcher_repo), run=self._run, ssh_run=self._ssh_run)
 
     def pool(
         self, dispatcher_repo: Path, registry: Registry, store: EventStore, modes: VerifyCacheConfig, *, task_id: str,
@@ -66,15 +77,15 @@ class RemoteHost:
             verify_cache_registry=registry, verify_cache_modes=modes,
         )
 
-    async def run(self, argv: list[str], *, cwd: Any = None) -> tuple[int, str, str]:
-        if argv[:2] == ['git', 'push']:
-            return (0, '', '')
-        assert argv[0] == 'ssh', argv
-        self.commands.append(argv[-1])
-        words = gate_argv(argv[-1])
-        sha = _flag(words, '--sha')
-        workspace_git(self.checkout, 'checkout', '-q', '--detach', sha)
-        result = await self._verify(words[0], sha, _flag(words, '--spec'))
+    async def _run(self, argv: list[str], *, cwd: Any = None) -> tuple[int, str, str]:
+        assert argv[:2] == ['git', 'push'], argv
+        return (0, '', '')
+
+    async def _ssh_run(self, argv: list[str], *, stdin_head: bytes) -> tuple[int, str, str]:
+        sent = SentVerify(argv[-1], stdin_head)
+        self.sent.append(sent)
+        workspace_git(self.checkout, 'checkout', '-q', '--detach', sent.sha)
+        result = await self._verify(sent.subcommand, sent.sha, stdin_head.decode())
         if self.before_answer is not None:
             await self.before_answer()
         return (0, result_to_json(result), '')

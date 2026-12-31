@@ -63,6 +63,15 @@ def cascade_cancels(scene: LiveLaneScene, task_id: str) -> list[Any]:
     ]
 
 
+def voided_bases(scene: LiveLaneScene, task_id: str) -> list[tuple[str, Any]]:
+    """The dead commit and its ledger killer, per voided verdict of *task_id*."""
+    return [
+        (event['data']['dead_link'], event['data']['killer'])
+        for event in scene.events.fetch_events_by_type(EventType.verdict_voided)
+        if event.get('task_id') == task_id
+    ]
+
+
 async def test_a_lane_that_agrees_with_the_lineage_writes_no_shadow_row(scene: LiveLaneScene) -> None:
     reqs = await lane_requests(scene, 'A')
 
@@ -130,7 +139,8 @@ async def test_an_operator_cancel_of_a_verifying_head_is_a_death_row_at_the_canc
     The operator cancels H through the lane. The shadow watches H's own
     request (it watched it when H entered the frontier), so H's commit dies
     with cause owner_decided at the cancel, naming S running; the lane's later
-    ledger record of the same commit writes no second row, and S still lands.
+    ledger record of the same commit, which S's voided verdict names as its
+    dead base, writes no second row, and S still lands.
     """
     reqs = await lane_requests(scene, 'H', 'S')
     h_entered, release_h = asyncio.Event(), asyncio.Event()
@@ -153,6 +163,9 @@ async def test_an_operator_cancel_of_a_verifying_head_is_a_death_row_at_the_canc
 
     assert s_outcome.status == 'done', s_outcome
     h_commit = head_host.calls[0]
+    assert voided_bases(scene, 'S') == [(h_commit, {'site': 'abandoned', 'task_id': 'H'})], (
+        "the lane recorded H's commit dead in its ledger"
+    )
     rows = shadow_rows(scene)
     assert [(row.site, row.finding) for row in rows] == [(ShadowSite.DEATH, ShadowFinding.DIFFERENCE)], rows
     (death,) = rows

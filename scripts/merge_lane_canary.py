@@ -9,6 +9,7 @@ STRICTLY PURE: no database, no git, no journal, no clock. Event inputs are
 dicts in `merge_lane_throughput.load_events`' shape,
 ``{'timestamp': <iso +00:00>, 'task_id': ..., 'data': {...}}``; everything
 read from git or the journal arrives as one of the small frozen records below.
+From orchestrator it takes only the vocabulary its event rows are written in.
 
 An unmeasured predicate never holds: a canary must not pass on missing signal,
 the same rule as `scripts/merge_deep_canary_predicate.py`'s "a leg with no
@@ -19,14 +20,19 @@ from __future__ import annotations
 import statistics
 from collections import Counter, defaultdict
 from collections.abc import Callable, Iterable, Mapping, Sequence, Set
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from enum import StrEnum
 from itertools import pairwise
 from typing import Any
 
+import _checkout as _checkout
 import merge_lane_throughput as mlt
 from merge_deep_canary_predicate import pct
+from orchestrator.known_red_wire import covered_checks_field
+from orchestrator.main_probe_record import ProbeReason, ProbeVerdict
+from orchestrator.verify_breadth import Breadth
+from orchestrator.verify_plan import ScopeKind
 
 Event = Mapping[str, Any]
 
@@ -760,8 +766,8 @@ def accounting_violations(records: Sequence[AuditRecord]) -> AccountingTally:
 
 # ---------------------------------------------------------------------------
 # Main's history (from its reflog), the gate re-verify split, red-main
-# episodes (from the main-tip integrity sweep's journal verdicts) and the
-# verifies that started on a red main.
+# episodes (from the main-health probe's rows and, before task 12492, the
+# main-tip sweep's journal verdicts) and the verifies that started on a red main.
 # ---------------------------------------------------------------------------
 
 
@@ -845,19 +851,29 @@ def gate_reverify_split(
 
 
 @dataclass(frozen=True)
-class SweepVerdict:
-    """One main-tip integrity sweep: its swept SHA, verdict and, for a failure, whether it filed an L1."""
+class MainVerdict:
+    """One build of main at a SHA: when it ran, whether it passed and, for a failure, whether it was confirmed.
+
+    A pass always ends an episode; one that ``exonerates`` also bounds the next
+    episode's candidate range, as the last SHA known green. Only a pass that ran
+    the whole of what it speaks for exonerates. A probe narrowed to the asking
+    task's files does not, and nor does a merge gate's pass: a chain that broke
+    main passed that same gate.
+    """
 
     started_at: datetime
     verdict_at: datetime
     sha12: str
     passed: bool
-    filed: bool | None
+    confirmed: bool | None
+    exonerates: bool
     category: str | None = None
 
 
 @dataclass(frozen=True)
 class RedEpisode:
+    """One stretch of red main; ``module`` is None when the builds that saw it covered the whole tree."""
+
     first_red_sha12: str
     opening_sha12: str
     green_sha12: str | None
@@ -865,6 +881,7 @@ class RedEpisode:
     start: datetime
     end: datetime | None
     red_verdicts: int
+    module: str | None = None
 
 
 @dataclass(frozen=True)
@@ -873,29 +890,103 @@ class RedEpisodes:
     unconfirmed: int
 
 
-FailureRun = tuple[SweepVerdict | None, tuple[SweepVerdict, ...], SweepVerdict | None]
+@dataclass(frozen=True)
+class MainProbe:
+    """One contagion-guard answer that weighed evidence about bare main: the SHA, the answer and its modules."""
+
+    at: datetime
+    sha: str
+    verdict: ProbeVerdict
+    reason: ProbeReason | None
+    failing_modules: tuple[str, ...]
+    probed_modules: tuple[str, ...]
+    scope_kinds: frozenset[ScopeKind]
+
+    @property
+    def inherited(self) -> bool:
+        """Main fails at this SHA the way the asking verify did."""
+        return self.verdict is ProbeVerdict.INHERITED
+
+    @property
+    def passed(self) -> bool:
+        """What the probe ran of ``probed_modules`` at this SHA passed: usually only the asking task's own test files."""
+        return self.reason is ProbeReason.PROBE_PASSED
+
+    @property
+    def ran_whole_modules(self) -> bool:
+        """Every check of ``probed_modules`` ran unscoped; a row that states no scope kind proves nothing."""
+        return self.scope_kinds == frozenset({ScopeKind.FULL_SUITE})
+
+    @property
+    def failed_another_way(self) -> bool:
+        """Main failed at this SHA, but unlike the asking verify, and nothing re-ran it to confirm."""
+        return self.reason is ProbeReason.SIGNATURE_MISMATCH
 
 
-def _failure_runs(ordered: Sequence[SweepVerdict]) -> list[FailureRun]:
-    """Each maximal run of failed verdicts, with the green verdicts before and after it."""
+def _main_probe(moment: datetime, data: Mapping[str, Any]) -> MainProbe:
+    reason, scope = data['reason'], data['probe_scope']
+    return MainProbe(
+        at=moment, sha=data['main_sha'], verdict=ProbeVerdict(data['verdict']),
+        reason=None if reason is None else ProbeReason(reason),
+        failing_modules=tuple(data['failing_modules']),
+        probed_modules=() if scope is None else tuple(scope['modules']),
+        scope_kinds=frozenset() if scope is None else frozenset(map(ScopeKind, scope['test_scope_kinds'])),
+    )
+
+
+def main_probes(main_probe_rows: Iterable[Event]) -> tuple[MainProbe, ...]:
+    """The ``main_probe`` rows whose guard weighed evidence about main; a failsafe row did not.
+
+    A verdict, reason or scope kind outside its vocabulary raises ValueError naming it.
+    """
+    probes = (_main_probe(at, _data(row)) for row in main_probe_rows if (at := _at(row)) is not None)
+    return tuple(probe for probe in probes if probe.verdict is not ProbeVerdict.FAILSAFE)
+
+
+_NOTHING_PASSED_OVER = covered_checks_field(())
+
+
+def whole_tree_gate_passes(verify: Iterable[Event]) -> tuple[str, ...]:
+    """The merge SHAs a merge gate passed on the whole tree without passing over a known red.
+
+    A row that does not state its breadth does not say what it ran, so it is not counted.
+    """
+    return tuple(
+        data['merge_sha'] for data in map(_data, verify)
+        if data.get('passed') is True and data.get('breadth') == Breadth.WHOLE_TREE
+        and data.get('over_known_red') == _NOTHING_PASSED_OVER
+    )
+
+
+FailureRun = tuple[MainVerdict | None, tuple[MainVerdict, ...], MainVerdict | None]
+
+
+def _failure_runs(ordered: Sequence[MainVerdict]) -> list[FailureRun]:
+    """Each maximal run of failed verdicts, with the last exonerating pass before it and the pass that ended it."""
     runs: list[FailureRun] = []
-    last_green: SweepVerdict | None = None
-    run: list[SweepVerdict] = []
+    last_green: MainVerdict | None = None
+    run: list[MainVerdict] = []
     for verdict in ordered:
         if not verdict.passed:
             run.append(verdict)
             continue
         if run:
             runs.append((last_green, tuple(run), verdict))
-        last_green, run = verdict, []
+            run = []
+        if verdict.exonerates:
+            last_green = verdict
     if run:
         runs.append((last_green, tuple(run), None))
     return runs
 
 
+def _by_sha12(landed_at: Mapping[str, datetime]) -> dict[str, datetime]:
+    return {sha[:12]: moment for sha, moment in landed_at.items()}
+
+
 def _episode(failure_run: FailureRun, landed: Mapping[str, datetime]) -> RedEpisode | None:
     last_green, run, green = failure_run
-    opening = next((v for v in run if v.filed is True), None)
+    opening = next((v for v in run if v.confirmed is True), None)
     if opening is None:
         return None
     return RedEpisode(
@@ -908,7 +999,7 @@ def _episode(failure_run: FailureRun, landed: Mapping[str, datetime]) -> RedEpis
     )
 
 
-def red_episodes(sweeps: Sequence[SweepVerdict], landed_at: Mapping[str, datetime]) -> RedEpisodes | None:
+def sweep_red_episodes(sweeps: Sequence[MainVerdict], landed_at: Mapping[str, datetime]) -> RedEpisodes | None:
     """Red-main episodes: a run of failed sweep verdicts holding a confirmed (L1-filed) failure.
 
     The span runs from the landing of the run's first red swept SHA to the
@@ -921,12 +1012,103 @@ def red_episodes(sweeps: Sequence[SweepVerdict], landed_at: Mapping[str, datetim
     """
     if not sweeps:
         return None
-    landed = {sha[:12]: moment for sha, moment in landed_at.items()}
+    landed = _by_sha12(landed_at)
     runs = _failure_runs(sorted(sweeps, key=lambda v: v.started_at))
     return RedEpisodes(
         episodes=tuple(ep for run in runs if (ep := _episode(run, landed)) is not None),
-        unconfirmed=sum(1 for v in sweeps if not v.passed and v.filed is False),
+        unconfirmed=sum(1 for v in sweeps if not v.passed and v.confirmed is False),
     )
+
+
+UNNAMED_MODULE = '(module not named)'
+
+
+def _red_modules(probe: MainProbe) -> tuple[str, ...]:
+    """The modules an inherited answer found red on main."""
+    return probe.failing_modules or (UNNAMED_MODULE,)
+
+
+def _probe_verdict(probe: MainProbe, *, passed: bool) -> MainVerdict:
+    return MainVerdict(
+        started_at=probe.at, verdict_at=probe.at, sha12=probe.sha[:12], passed=passed,
+        confirmed=None if passed else True, exonerates=passed and probe.ran_whole_modules,
+    )
+
+
+def _gate_verdict(sha12: str, landed: datetime) -> MainVerdict:
+    return MainVerdict(
+        started_at=landed, verdict_at=landed, sha12=sha12, passed=True, confirmed=None, exonerates=False,
+    )
+
+
+def _module_verdicts(
+    module: str, probes: Sequence[MainProbe], gate_pass_shas: Iterable[str], landed: Mapping[str, datetime],
+) -> list[MainVerdict]:
+    """What is known of *module* on main, in the order main landed the SHAs.
+
+    A pass counts only at a SHA that landed and that no probe found red. A red
+    at a SHA whose landing is unknown is kept, at its answer's instant.
+    """
+    reds = [_probe_verdict(p, passed=False) for p in probes if p.inherited and module in _red_modules(p)]
+    greens = [_probe_verdict(p, passed=True) for p in probes if p.passed and module in p.probed_modules]
+    greens += [_gate_verdict(sha[:12], landed[sha[:12]]) for sha in gate_pass_shas if sha[:12] in landed]
+    red_shas = {v.sha12 for v in reds}
+    known = reds + [v for v in greens if v.sha12 in landed and v.sha12 not in red_shas]
+    return sorted(known, key=lambda v: (landed.get(v.sha12, v.started_at), v.passed))
+
+
+def _open_or_answered_since(episode: RedEpisode, failure_run: FailureRun, since: datetime) -> bool:
+    _, reds, _ = failure_run
+    return episode.end is None or episode.end > since or any(red.verdict_at >= since for red in reds)
+
+
+def probe_red_episodes(
+    probes: Sequence[MainProbe], gate_pass_shas: Sequence[str], landed_at: Mapping[str, datetime], since: datetime,
+) -> RedEpisodes | None:
+    """Red-main episodes the main-health probe saw: a run of inherited answers about one module.
+
+    They differ from :func:`sweep_red_episodes`' in four ways. Each failing
+    module has its own episodes, because a probe runs only the modules it was
+    asked about. Evidence is ordered by when main landed the SHA, since a probe
+    answers long after that. A break shows only where some verify failed on it.
+    And a whole-tree merge gate's pass and a probe pass narrower than the module
+    each end an episode, but neither bounds the candidate range
+    (:class:`MainVerdict`), so the range errs wide.
+
+    *probes* and *gate_pass_shas* may reach back before *since*, so that an
+    earlier green can bound an episode. An episode is kept when it was still
+    open after *since*, or when any of its red answers arrived at or after
+    *since*: an answer can come after main has moved past the break, and no
+    earlier window saw it. An episode answered on both sides of *since* counts
+    in both windows. With no answer at or after *since*, main's colour was not
+    measured and the result is None.
+    """
+    in_window = [p for p in probes if p.at >= since]
+    if not in_window:
+        return None
+    landed = _by_sha12(landed_at)
+    red_modules = sorted({module for p in probes if p.inherited for module in _red_modules(p)})
+    episodes = [
+        replace(ep, module=module)
+        for module in red_modules
+        for run in _failure_runs(_module_verdicts(module, probes, gate_pass_shas, landed))
+        if (ep := _episode(run, landed)) is not None and _open_or_answered_since(ep, run, since)
+    ]
+    return RedEpisodes(
+        episodes=tuple(sorted(episodes, key=lambda ep: ep.start)),
+        unconfirmed=sum(1 for p in in_window if p.failed_another_way),
+    )
+
+
+def pooled_episodes(*by_source: RedEpisodes | None) -> tuple[RedEpisode, ...] | None:
+    """Every measured source's episodes by start, or None when no source measured main.
+
+    A break two sources saw is two episodes: harmless against D12's limit of 0.
+    """
+    measured = [source for source in by_source if source is not None]
+    if not measured:
+        return None
+    return tuple(sorted((ep for source in measured for ep in source.episodes), key=lambda ep: ep.start))
 
 
 @dataclass(frozen=True)
@@ -989,10 +1171,12 @@ def _in_candidate_range(episode: RedEpisode, landed: datetime | None) -> bool:
 def chain_attributed_episodes(
     episodes: Sequence[RedEpisode], ledger: CommitLedger, chain_landing_shas: Iterable[str],
 ) -> int:
-    """Episodes with a chain landing after the last green swept SHA and at or before the first red one.
+    """Episodes with a chain landing after the last SHA known green and at or before the first red one.
 
-    Conservative: a chain landing in the range need not be the cause, so this
-    can only over-attribute.
+    What makes a SHA known green is :class:`MainVerdict`'s ``exonerates``.
+    An episode's own start is over-attributed: a chain landing in the range need
+    not be the cause. A chain that lands while the module is already red belongs
+    to the open episode and is not attributed separately.
     """
     landings_at = [ledger.landed_at.get(sha) for sha in chain_landing_shas]
     return sum(1 for ep in episodes if any(_in_candidate_range(ep, t) for t in landings_at))
@@ -1068,8 +1252,11 @@ D12_ROWS: tuple[D12Row, ...] = (
     ),
     D12Row(
         'chain_attributed_red_main', 'chain-attributed red-main episodes', 0, Comparison.EQ0,
-        'confirmed (L1-filed) main-tip sweep episode with a chain landing after the last green and at '
-        'or before the first red swept SHA',
+        'red-main episode (an inherited main_probe answer, per failing module; or an L1-filed main-tip '
+        'sweep failure in a journal extract from before task 12492) with a chain landing after the last '
+        'SHA known green and at or before the first red one; only a sweep pass, or a probe pass whose checks '
+        'all ran unscoped, makes a SHA known green; a narrower probe pass or a merge-gate pass ends an '
+        'episode but never bounds that range',
         '—', chain_traced=True,
     ),
     D12Row(

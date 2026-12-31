@@ -5657,6 +5657,7 @@ class SpeculativeMergeWorker:
         current = self._lifecycle.current(request_id)
         if current is not None and current != ItemLifecycleState.TERMINAL:
             self._note_transition(request_id, current, ItemLifecycleState.TERMINAL)
+        self._drift_base.pop(request_id, None)
         retired = self._live_items.pop(request_id, None)
         if retired is None:
             return
@@ -7015,7 +7016,7 @@ class SpeculativeMergeWorker:
         return (
             not isinstance(req, GroupMergeRequest)
             and not self._intake.is_hidden(req.request_id)
-            and not req.result.done()
+            and req.undecided
             and not self._batch_state.alone(req.request_id)
         )
 
@@ -8604,9 +8605,6 @@ class SpeculativeMergeWorker:
         Its future is already cancelled and nothing resolves it.
         """
         self._speculation_controller.on_abort()
-        # ι=1894 amend: drop stashed drift base — request retired without
-        # landing or conflict detection, so it would otherwise leak forever.
-        self._drift_base.pop(req.request_id, None)
         # MQ-reliability kappa (task 2169): this request never proceeds past
         # MERGING — retire it here or it leaks in the registry forever.
         self._retire_item(req.request_id)
@@ -8800,7 +8798,7 @@ class SpeculativeMergeWorker:
                 (r for r in self._intake.queued_arrivals() if r.request_id == request_id), None,
             )
             state = ItemLifecycleState.QUEUED
-        if req is None or req.result.done():
+        if req is None or not req.undecided:
             return None
         return req, state
 
@@ -8816,11 +8814,11 @@ class SpeculativeMergeWorker:
         """
         registered = {
             rid for rid, state in self._lifecycle.non_terminal_items().items()
-            if state in _REQUEUED_STATES and _request_of(self._live_items[rid]).result.done()
+            if state in _REQUEUED_STATES and not _request_of(self._live_items[rid]).undecided
         }
         buffered = [req for lane in MERGE_LANES for req in self._intake.buffered(lane)]
         return frozenset(registered | {
-            req.request_id for req in (*buffered, *arrivals) if req.result.done()
+            req.request_id for req in (*buffered, *arrivals) if not req.undecided
         })
 
     def _rendered_inflight(self) -> tuple[InflightEntry | None, list[InflightEntry]]:
@@ -10940,7 +10938,6 @@ class SpeculativeMergeWorker:
         elif isinstance(result, DocsHeld):
             self._hold_docs_request(req)
         elif isinstance(result, DocsAbandoned):
-            self._drift_base.pop(req.request_id, None)
             self._retire_item(req.request_id)
         else:
             decided = DecidedItem(
@@ -13997,8 +13994,8 @@ class SpeculativeMergeWorker:
                 break
             _lane, _idx, link_req = taken
             if self._request_abandoned(link_req):
-                # Cancelled while the head verified: it must not land, and
-                # every later link's tree contains it, so the walk ends here.
+                # Cancelled while the head verified: every later link's tree contains it, so the walk ends
+                # here. The pick retires it once its reservation ends (MergeIntake.pop_next_pickable).
                 self._intake.restore_buffered(_lane, _idx, link_req)
                 break
             # Set the instant the link's future is resolved, which is the point

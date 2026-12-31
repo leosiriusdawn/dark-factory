@@ -5,7 +5,7 @@
 test handles the plan the dispatcher would really build rather than a hand-built one.
 
 :class:`NarrowRemoteHost` is a remote verify host behind a REAL ``RemoteRunner``: its ssh
-``verify-merge`` answer is computed by decoding the shipped ``--spec`` and running
+``verify-merge`` answer is computed by decoding the spec on its stdin and running
 ``verify_runner.run_merge_verify_on_worktree`` on a checkout of the pushed sha.
 """
 from __future__ import annotations
@@ -149,7 +149,7 @@ RunScoped = Callable[..., Awaitable[VerifyResult]]
 class NarrowRemoteHost:
     """A remote verify host over *repo*, reached through a real ``RemoteRunner`` (:attr:`runner`).
 
-    Git pushes are answered. The ssh ``verify-merge`` decodes ``--spec``, records it in
+    Git pushes are answered. The ssh ``verify-merge`` decodes the spec on its stdin, records it in
     :attr:`specs`, checks *repo* out at the pushed sha (or at *checkout_sha*, standing for a
     host whose checkout is not the commit it was sent) and answers the verdict
     ``run_merge_verify_on_worktree`` gives there under *host_config*, recorded in
@@ -179,7 +179,8 @@ class NarrowRemoteHost:
         self.verdicts: list[VerifyResult] = []
         self._checkouts = itertools.count()
         self.runner: RemoteRunner = gated_remote_runner(
-            name, f'{name}.local', 'origin', str(repo), run=self._run, id_factory=lambda: 'narrow-remote',
+            name, f'{name}.local', 'origin', str(repo),
+            run=self._run, ssh_run=self._ssh_run, id_factory=lambda: 'narrow-remote',
         )
 
     @property
@@ -187,13 +188,16 @@ class NarrowRemoteHost:
         return self.runner.name
 
     async def _run(self, argv: list[str], *, cwd: Any = None) -> tuple[int, str, str]:
-        if argv[0] == 'git':
-            return 0, '', ''
+        if argv[0] != 'git':
+            raise AssertionError(f'the narrow remote host answers verify-merge only; got {argv!r}')
+        return 0, '', ''
+
+    async def _ssh_run(self, argv: list[str], *, stdin_head: bytes) -> tuple[int, str, str]:
         command = gate_argv(argv[-1])
         if command[0] != 'verify-merge':
             raise AssertionError(f'the narrow remote host answers verify-merge only; got {command[:1]!r}')
         merge_sha = command[command.index('--sha') + 1]
-        spec = spec_from_json(command[command.index('--spec') + 1])
+        spec = spec_from_json(stdin_head.decode())
         self.specs.append(spec)
         verdict = await self.verify_on_checkout(spec, merge_sha)
         sent = verdict if self.answer is None else self.answer(verdict)

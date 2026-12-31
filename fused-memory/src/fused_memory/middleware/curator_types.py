@@ -46,10 +46,7 @@ CURATOR_FILES_FIELD: Final = 'files'
 The values come from task metadata (``metadata.files``, read through
 :func:`shared.declared_files.declared_files`), but this name is the curator's
 own contract and is kept apart from
-:data:`shared.declared_files.DECLARED_FILES_KEY`. Corpus payloads written
-before the rename (task 9307) carry the old key and read as no files until
-re-indexed by
-``fused_memory/maintenance/backfill_curator_corpus.py::main``.
+:data:`shared.declared_files.DECLARED_FILES_KEY`.
 """
 
 

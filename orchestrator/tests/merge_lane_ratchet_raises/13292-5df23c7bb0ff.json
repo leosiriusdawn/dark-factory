@@ -1,0 +1,18 @@
+{
+  "task_id": "13292",
+  "reason": "intake_buffers.py cognitive 85 -> 91: MergeIntake.pop_next_pickable now retires unhidden decided requests from the lane buffers (_retire_decided_requests) and _pickable requires MergeRequest.undecided, so the pick and the look-ahead never return a request whose outcome is already decided (task 13292); net-additive behaviour",
+  "measures": [
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/intake_buffers.py",
+      "baseline": 85,
+      "current": 91
+    },
+    {
+      "measure": "total:cognitive",
+      "key": "<cluster>",
+      "baseline": 7174,
+      "current": 7180
+    }
+  ]
+}
