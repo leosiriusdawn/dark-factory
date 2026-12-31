@@ -528,10 +528,13 @@ def _invariant_sections(r: Readout) -> list[str]:
 
 def _episode_line(ep: canary.RedEpisode) -> str:
     seen_by = f'opened by the filed failure at {ep.opening_sha12}' if ep.module is None else f'module {ep.module}'
+    candidates = (
+        'open: no earlier SHA is known green' if ep.candidate_after is None else f'after {_when(ep.candidate_after)}'
+    )
     return (
         f'- first red {ep.first_red_sha12} ({seen_by}), '
-        f'green {ep.green_sha12 or "none"}; span [{_when(ep.start)}, {_when(ep.end)}); candidate range after '
-        f'{_when(ep.candidate_after)}; {ep.red_verdicts} red verdicts'
+        f'green {ep.green_sha12 or "none"}; span [{_when(ep.start)}, {_when(ep.end)}); '
+        f'candidate range {candidates}; {ep.red_verdicts} red verdicts'
     )
 
 
