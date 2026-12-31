@@ -19,6 +19,7 @@ import threading
 
 import pytest
 from _fm_polling import poll_until
+from shared.async_sqlite_base import connect_daemon
 
 from fused_memory.server import background_loops
 
@@ -109,6 +110,25 @@ class TestSnapshotThreads:
         finally:
             stop_event.set()
             t.join(timeout=2)
+
+    @pytest.mark.asyncio
+    async def test_real_aiosqlite_connection_is_bucketed_under_aiosqlite(self, monkeypatch):
+        """The worker the installed aiosqlite starts for a connection lands in 'aiosqlite'."""
+        before = set(threading.enumerate())
+        conn = await connect_daemon(':memory:')
+        try:
+            opened = [t for t in threading.enumerate() if t not in before]
+            assert len(opened) == 1, (
+                f'Expected one new thread for the connection; got {[t.name for t in opened]}'
+            )
+            with monkeypatch.context() as patched:
+                patched.setattr(threading, 'enumerate', lambda: opened)
+                snapshot = background_loops._snapshot_threads()
+        finally:
+            await conn.close()
+        assert (snapshot['aiosqlite'], snapshot['other'], snapshot['_total']) == (1, 0, 1), (
+            f'thread name={opened[0].name!r}, snapshot={snapshot}'
+        )
 
 
 class TestThreadMonitorIteration:
