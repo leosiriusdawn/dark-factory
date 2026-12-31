@@ -11,9 +11,9 @@ These tables constrain ONLY identified callers whose identity is a key of
 connection (no X-Escalation-Identity) was the esc-2087-2 human-channel
 guarantee. Since S2 ε (``plans/review-all-s2-typed-escalation-record-facts-prd.md``
 ε, C6, D11) a header-less HTTP connection is UNIDENTIFIED: it keeps its
-authority, but every authority-bearing act (:data:`AUTHORITY_BEARING`) is
-warned with :class:`IdentityRequired`'s text and stamped ``resolved_via``
-(INV-11), until ο refuses it.
+authority, but every successful authority-bearing act (:data:`AUTHORITY_BEARING`)
+is warned with :class:`IdentityRequired`'s text and recorded in the record's
+``unidentified_acts`` (INV-11), until ο refuses it.
 Policy is DATA at module scope (mirrors
 ``escalation/src/escalation/action_effects.py::ACTION_EFFECTS`` and
 ``escalation/models.py::HARNESS_SENTINEL_ROLE_PREFIXES``), not an
@@ -249,7 +249,7 @@ class IdentityRequired:
     """An authority-bearing act by an UNIDENTIFIED connection, and the text that explains the fix.
 
     Before ο the text is returned beside a successful answer under ``identity_warning``
-    (``escalation/src/escalation/policy_gate.py::with_identity_warning``); from ο it is
+    (``escalation/src/escalation/policy_gate.py::note_unidentified_act``); from ο it is
     returned as ``{'error': message(), 'code': code}``. The text therefore never claims
     the call was allowed.
     """

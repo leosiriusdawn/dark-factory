@@ -71,34 +71,6 @@ def _level_forbidden(detail: str) -> dict[str, Any]:
     return {'error': detail, 'code': 'level_forbidden'}
 
 
-def with_identity_warning(
-    payload: dict[str, Any],
-    caller: CallerIdentity,
-    *,
-    tool: str,
-    action: str | None,
-    level: int | None,
-) -> dict[str, Any]:
-    """*payload*, plus ``identity_warning`` when it answers an UNIDENTIFIED authority-bearing success.
-
-    A refusal (``'error'`` or ``'code'`` in *payload*) carries its own message and
-    is returned unchanged, as is any answer
-    :func:`~escalation.authority.identity_required_refusal` does not cover. A
-    warned answer logs one WARNING line naming *tool*, *action* and *level*.
-    """
-    if 'error' in payload or 'code' in payload:
-        return payload
-    refusal = identity_required_refusal(caller, tool=tool, action=action, level=level)
-    if refusal is None:
-        return payload
-    logger.warning(
-        '%s(action=%r, level=%r) by an unidentified connection: warned until the '
-        'identity denial lands',
-        tool, action, level,
-    )
-    return {**payload, 'identity_warning': refusal.message()}
-
-
 def _unrecorded_reason(
     queue: EscalationQueue, escalation_id: str, *, tool: str, action: str | None, level: int | None,
 ) -> str | None:

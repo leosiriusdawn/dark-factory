@@ -9,8 +9,9 @@ an identity whose ceiling lacks level 2 is ``level_forbidden``.
 
 Every tool stamps the caller's channel (``filed_via`` / ``resolved_via``), an
 UNIDENTIFIED authority-bearing call succeeds but carries the self-explaining
-``identity_warning`` text and logs one WARNING line (row 18a, warn only until
-ο), and a human identity's own ``resolved_by`` argument is kept as
+``identity_warning`` text, logs one WARNING line (row 18a, warn only until ο)
+and is recorded in the ``unidentified_acts`` of the record it changed (task
+15754), and a human identity's own ``resolved_by`` argument is kept as
 ``resolver_detail`` (row 18b, D11).
 
 The pure half (the parse, the record fields, the store and door stamps) lives
