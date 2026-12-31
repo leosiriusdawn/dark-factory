@@ -24,6 +24,7 @@ from _verify_boundary_harness import (
     snapshot_pre_kill_tree,
     sweep_tagged,
     tagged_pids,
+    wait_for_marker,
     wait_for_marker_stable,
     wait_for_pgid_file,
     wait_pid_tagged,
@@ -117,8 +118,8 @@ def test_wait_for_marker_stable_raises_when_never_settles(tmp_path):
 # below): the two timeout-diagnostic tests spawn a real `proc` because the
 # diagnostic message's CONTENT -- the leader's actual returncode and, where
 # applicable, its stderr tail -- is exactly what is under test.  Each test
-# covers BOTH discovery waiters (wait_subtree_live and wait_for_pgid_file),
-# since they share one exit diagnostic.  The poll loop each one drives still
+# covers every waiter that shares the one exit diagnostic (the two discovery
+# waits and the two marker waits).  The poll loop each one drives still
 # runs zero ticks (timeout=0), so timing stays zero even there.
 # ---------------------------------------------------------------------------
 
@@ -281,10 +282,22 @@ def _time_out_build_pgid_file(proc: subprocess.Popen, tmp_path: Path) -> None:
     )
 
 
+def _time_out_marker(proc: subprocess.Popen, tmp_path: Path) -> None:
+    """Drive :func:`wait_for_marker` straight into its timeout branch for *proc*."""
+    wait_for_marker(tmp_path / 'never-touched.marker', proc=proc, proc_label='leader', timeout=0)
+
+
+def _time_out_marker_stable(proc: subprocess.Popen, tmp_path: Path) -> None:
+    """Drive :func:`wait_for_marker_stable`'s existence gate into its timeout branch for *proc*."""
+    wait_for_marker_stable(
+        tmp_path / 'never-touched.marker', proc=proc, proc_label='leader', timeout=0,
+    )
+
+
 _DISCOVERY_WAIT_TIMEOUTS = pytest.mark.parametrize(
     'time_out',
-    [_time_out_subtree_live, _time_out_build_pgid_file],
-    ids=['wait_subtree_live', 'wait_for_pgid_file'],
+    [_time_out_subtree_live, _time_out_build_pgid_file, _time_out_marker, _time_out_marker_stable],
+    ids=['wait_subtree_live', 'wait_for_pgid_file', 'wait_for_marker', 'wait_for_marker_stable'],
 )
 
 

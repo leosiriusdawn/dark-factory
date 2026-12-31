@@ -56,6 +56,7 @@ import pytest
 from _gate_fixtures import gated_remote_runner
 from _leader_stderr import assert_watchdog_fire_trigger, drain_exited_stderr
 from _verify_boundary_ceilings import (
+    LANE_LOCK_PER_TEST_TIMEOUT_SECS,
     ROW5_HOLDER_TEARDOWN_CEILING_SECS,
     ROW5_PER_TEST_TIMEOUT_SECS,
     ROW5_WAITER_COMPLETION_CEILING_SECS,
@@ -250,6 +251,7 @@ _KNOWN_DISCOVERY_ROWS: frozenset[str] = frozenset({
     'test_ssh_dropped_mid_build_tree_killed_via_eof_dispatcher_alive',    # Row 2
     'test_heartbeat_starved_hard_partition_tree_killed_via_timeout',      # Row 3
     'test_flock_contention_full_two_way_seam_blocks_and_escalates',       # Row 5
+    'test_live_verify_merge_holds_lane_lock_real_subprocess',             # lane lock
 })
 
 
@@ -1657,7 +1659,7 @@ def test_flock_contention_full_two_way_seam_blocks_and_escalates(tmp_path):
         # can straddle a preemption, so the instant-of-appearance mtime can
         # still drift ~tens of ms (task 2819), which would spuriously trip
         # the retention equality assertion below.
-        marker_mtime_before = wait_for_marker_stable(marker)
+        marker_mtime_before = wait_for_marker_stable(marker, proc=holder)
 
         waiter = spawn_verify_merge(
             sha=head_sha,
@@ -1774,13 +1776,14 @@ def test_flock_contention_full_two_way_seam_blocks_and_escalates(tmp_path):
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.timeout(LANE_LOCK_PER_TEST_TIMEOUT_SECS)
 def test_live_verify_merge_holds_lane_lock_real_subprocess(tmp_path):
     """SS9 Signal: a live knob-ON verify-merge holds the SHARED lane lock mid-build (task 2830).
 
     The task's Signal, at the REAL subprocess seam: spawn a real knob-ON
     ``orchestrator verify-merge`` with a sleeper build, poll until it is genuinely
-    mid-build (the sleeper's marker inside the persistent ``_merge-verify`` worktree
-    appears), then from THIS test process take a non-blocking exclusive flock on
+    mid-build (the build has published its pgid file, after touching its marker inside
+    the persistent ``_merge-verify`` worktree), then from THIS test process take a non-blocking exclusive flock on
     ``lane_lock_path(persistent_merge_worktree_path)`` = ``<worktree_base>/
     _merge-verify.lock`` -- the SAME lock reify's seed/thin/gc and
     ``GitOps.merge_verify_lease`` take (task 2685) -- and assert it is DENIED
@@ -1811,14 +1814,22 @@ def test_live_verify_merge_holds_lane_lock_real_subprocess(tmp_path):
     # No --request-id -> the stdin watchdog is never armed, so the sleeper holder
     # stays alive until we kill it in the finally (mirrors the env-override probe
     # test's spawn shape, test_flock_wait_env_override_speeds_up_contention_result).
-    holder = spawn_verify_merge(sha=head_sha, spec=sleeper_spec(300.0), cfg_file=cfg_file)
+    build_pgf = tmp_path / 'lane-lock-build.pgid'
+    holder = spawn_verify_merge(
+        sha=head_sha,
+        spec=sleeper_spec(300.0, build_pgid_file=build_pgf),
+        cfg_file=cfg_file,
+    )
     try:
         persistent_wt = worktree_base / '_merge-verify'
         marker = persistent_wt / 'target' / 'warm.marker'
         # Poll until the sleeper build is genuinely mid-run. The build-scoped lane-lock
         # hold is acquired (and the holder-pgid written) BEFORE the build runs, so the
         # marker's appearance implies the lane lock is currently held -- no race.
-        wait_for_marker(marker)
+        # The leader's whole start-up precedes that, so it is waited out on the
+        # discovery ceiling, not on the marker's.
+        wait_for_pgid_file(build_pgf, proc=holder, timeout=row_discovery_ceiling_secs())
+        wait_for_marker(marker, proc=holder)
 
         # THE SIGNAL: a non-blocking exclusive flock on the shared lane lock from this
         # (independent) process must be DENIED while the live CLI span holds it.
