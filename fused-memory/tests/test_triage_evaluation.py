@@ -77,7 +77,7 @@ from fused_memory.maintenance.triage_gates import (
     RolloutDecision,
     evaluate_rollout,
 )
-from fused_memory.maintenance.triage_readers import QUESTIONS_DIGEST, ReaderId
+from fused_memory.maintenance.triage_readers import QUESTIONS_DIGEST, ReaderFault, ReaderId
 from fused_memory.maintenance.triage_rollout_status import read_status
 from fused_memory.maintenance.triage_sweep_evidence import AdjudicatorFingerprint
 from fused_memory.server.triage_evaluation import (
@@ -779,6 +779,16 @@ async def audited(rig: Rig, calls: dict[ReaderId, ReplayReaderCall], at: datetim
     return await run_audit(rig.deps(calls=calls), now=at, deadline=at + timedelta(hours=1))
 
 
+def prove(rig: Rig, at: datetime = LAST_AUDIT, *, epoch_id: str | None = None) -> None:
+    """Both readers proven at *at*, in the rig's epoch unless *epoch_id* names another."""
+    for reader in ReaderId:
+        rig.audit.record_reader_proof(epoch_id or rig.epoch.epoch_id, reader, at=at)
+
+
+async def readers_live(rig: Rig, at: datetime = DAY_SEVEN, **overrides) -> bool:
+    return Component.READERS in (await rig.inputs(**overrides).collect(rig.epoch, at)).liveness
+
+
 class TestBaselineReaders:
     """The day-seven gate needs both blind readers proven live, and a baseline has no separation to ask them about."""
 
@@ -808,6 +818,62 @@ class TestBaselineReaders:
         assert GateFinding(
             GateReason.MISSING_INSTRUMENTATION, component=Component.READERS,
         ) in evaluate_rollout(inputs).findings
+
+    @pytest.mark.asyncio
+    async def test_a_proof_counts_for_a_day_and_each_reader_needs_its_own(self, baseline_rig):
+        prove(baseline_rig, DAY_SEVEN - timedelta(hours=24))
+        assert await readers_live(baseline_rig)
+
+        baseline_rig.audit.record_reader_proof(
+            baseline_rig.epoch.epoch_id, ReaderId.ASTRA, at=DAY_SEVEN - timedelta(hours=24, seconds=1),
+        )
+
+        assert not await readers_live(baseline_rig)
+
+    @pytest.mark.asyncio
+    async def test_a_route_latched_after_its_proof_is_not_live(self, baseline_rig):
+        prove(baseline_rig)
+        assert await readers_live(baseline_rig)
+
+        for _ in range(TriageAuditConfig().latch_after_failures):
+            baseline_rig.audit.record_fault(
+                ReaderId.OPUS, ReaderFault.TRANSPORT, retry_after=None, at=LAST_AUDIT,
+            )
+
+        assert not await readers_live(baseline_rig)
+
+    @pytest.mark.asyncio
+    async def test_one_failed_run_below_the_latch_does_not_end_a_seven_day_baseline(self, baseline_rig):
+        await audited(baseline_rig, answering_readers(), LAST_AUDIT - timedelta(hours=6))
+
+        failed = await audited(baseline_rig, {r: throttled_reader(r) for r in ReaderId}, LAST_AUDIT)
+
+        assert (failed.counts['faults'], failed.counts['proven']) == (2, 0)
+        assert await readers_live(baseline_rig)
+
+    @pytest.mark.asyncio
+    async def test_a_reader_no_longer_routed_is_not_live(self, baseline_rig):
+        prove(baseline_rig)
+        assert await readers_live(baseline_rig)
+
+        assert not await readers_live(baseline_rig, routes={ReaderId.OPUS: reader_route(ReaderId.OPUS)})
+
+    @pytest.mark.asyncio
+    async def test_another_epochs_proofs_prove_nothing_here(self, baseline_rig):
+        prove(baseline_rig, epoch_id='another-epoch')
+        assert not await readers_live(baseline_rig)
+
+        prove(baseline_rig)
+        assert await readers_live(baseline_rig)
+
+    @pytest.mark.asyncio
+    async def test_a_proof_is_not_accepted_once_separations_are_audited(self, baseline_rig):
+        prove(baseline_rig)
+        assert await readers_live(baseline_rig)
+
+        await baseline_rig.promoted(Phase.SHADOW, DAY_SEVEN)
+
+        assert not await readers_live(baseline_rig)
 
 
 # ---------------------------------------------------------------------------
