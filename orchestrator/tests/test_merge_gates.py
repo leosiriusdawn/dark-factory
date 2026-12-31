@@ -135,6 +135,7 @@ class TestFinalizeRecordsQueueVerifiedTip:
             outcome = await _finalize_advanced_merge(
                 git_ops, req, None,
                 reporter=gate_reporter(),
+                gates_unmeasured=(),
                 merge_commit_fallback='fallback-sha',
                 base_sha='base-sha',
                 started_monotonic=0.0,
@@ -192,6 +193,7 @@ class TestFinalizeRecordsQueueVerifiedTip:
             outcome = await _finalize_advanced_merge(
                 git_ops, req, None,
                 reporter=gate_reporter(),
+                gates_unmeasured=(),
                 merge_commit_fallback='fallback-sha',
                 base_sha='base-sha',
                 started_monotonic=0.0,
@@ -483,6 +485,7 @@ class TestFinalizeDrivesRegistry:
             req=req,
             event_store=None,
             reporter=gate_reporter(),
+            gates_unmeasured=(),
             merge_commit_fallback='fallback-sha',
             base_sha='base-sha',
             started_monotonic=0.0,

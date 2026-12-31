@@ -3620,6 +3620,7 @@ async def _do_train_merge(
     outcome = await _finalize_advanced_merge(
         git_ops, req, event_store,
         reporter=worker.gate_reporter,
+        gates_unmeasured=(),
         merge_commit_fallback=merge_commit,
         base_sha=train_advance.landing_base,
         started_monotonic=t0,

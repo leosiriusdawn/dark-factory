@@ -13738,6 +13738,7 @@ class TestFinalizeAdvancedMerge:
             outcome = await _finalize_advanced_merge(
                 git_ops, req, None,
                 reporter=gate_reporter(),
+                gates_unmeasured=(),
                 merge_commit_fallback='fallback-sha',
                 base_sha='base-sha',
                 started_monotonic=0.0,
@@ -13771,6 +13772,7 @@ class TestFinalizeAdvancedMerge:
             outcome = await _finalize_advanced_merge(
                 git_ops, req, None,
                 reporter=gate_reporter(),
+                gates_unmeasured=(),
                 merge_commit_fallback='fallback-sha',
                 base_sha='base-sha',
                 started_monotonic=0.0,
@@ -13804,6 +13806,7 @@ class TestFinalizeAdvancedMerge:
             outcome = await _finalize_advanced_merge(
                 git_ops, req, None,
                 reporter=gate_reporter(),
+                gates_unmeasured=(),
                 merge_commit_fallback='fallback-sha',
                 base_sha='base-sha',
                 started_monotonic=0.0,
@@ -13836,6 +13839,7 @@ class TestFinalizeAdvancedMerge:
             outcome = await _finalize_advanced_merge(
                 git_ops, req, None,
                 reporter=gate_reporter(),
+                gates_unmeasured=(),
                 merge_commit_fallback='the-fallback-sha',
                 base_sha='base-sha',
                 started_monotonic=0.0,
@@ -13891,6 +13895,7 @@ class TestFinalizeAdvancedMerge:
             outcome = await _finalize_advanced_merge(
                 git_ops, req, None,
                 reporter=gate_reporter(),
+                gates_unmeasured=(),
                 merge_commit_fallback='fallback-sha',
                 base_sha='base-sha',
                 started_monotonic=0.0,
@@ -13944,6 +13949,7 @@ class TestFinalizeAdvancedMerge:
             outcome = await _finalize_advanced_merge(
                 git_ops, req, None,
                 reporter=gate_reporter(),
+                gates_unmeasured=(),
                 merge_commit_fallback='fallback-sha',
                 base_sha='base-sha',
                 started_monotonic=0.0,
@@ -13998,6 +14004,7 @@ class TestFinalizeAdvancedMerge:
             outcome = await _finalize_advanced_merge(
                 git_ops, req, None,
                 reporter=gate_reporter(),
+                gates_unmeasured=(),
                 merge_commit_fallback='fallback-sha',
                 base_sha='base-sha',
                 started_monotonic=0.0,

@@ -21,7 +21,9 @@ from _git_faults import fail_git_argv
 from _git_fixtures import RepoSeed, seed_repo
 from _merge_gate_drives import dropped_files, gate_reporter, unmeasured_rows
 from _merge_lane_fakes import (
+    FakeVerifier,
     branch_merge_request,
+    delegates_to,
     lane_scene_config,
     make_lane,
     merge_through_lane,
@@ -48,6 +50,7 @@ from orchestrator.merge_lane.intake import enqueue_merge_request
 from orchestrator.merge_lane.screen import Bounce
 from orchestrator.merge_lane.types import MergeOutcome, MergeRequest, OutcomeKind, RealMergeItem
 from orchestrator.narrow_gate_config import NarrowMergeGateConfig
+from orchestrator.verify import VerifyResult
 
 pytestmark = [pytest.mark.medium, pytest.mark.asyncio]
 
@@ -636,6 +639,38 @@ async def test_a_merge_the_drop_guard_could_not_measure_lands_and_names_it(
     assert outcome.status == 'done', outcome
     [row] = unmeasured_rows(store)
     assert _measured_facts(row) == ('drop_guard', 'drop_guard.merge_base', 1, 'pass')
+    closing = _closing_row(store)
+    assert closing['outcome'] == OutcomeKind.done
+    assert closing['gates_unmeasured'] == ['drop_guard']
+
+
+async def test_a_merge_a_later_landing_carried_onto_main_names_the_drop_guard(
+    repo: Path, tmp_path: Path, git_ops: GitOps, lane_config: OrchestratorConfig,
+    store: EventStore, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Main moves to a child of the item's merge commit while that commit is being verified."""
+    verified: list[str] = []
+
+    async def passes_as_a_successor_lands(
+        worktree: Path, *_args: Any, **_options: Any,
+    ) -> VerifyResult:
+        verified.append(_git(worktree, 'rev-parse', 'HEAD'))
+        _git(repo, 'merge', '-q', '--ff-only', verified[0])
+        _commit(repo, {'successor.txt': 'later landing\n'}, 'a later landing')
+        return VerifyResult(
+            passed=True, test_output='ok', lint_output='', type_output='', summary='ok',
+        )
+
+    fail_git_argv(monkeypatch, tmp_path / 'bin', DROP_GUARD_READ)
+
+    outcome = await _merge_one(
+        git_ops, lane_config, store,
+        verifier=FakeVerifier(delegates_to(passes_as_a_successor_lands)),
+    )
+
+    assert outcome.status == 'done', outcome
+    assert [outcome.merge_sha] == verified
+    assert _git(repo, 'rev-parse', 'main') != outcome.merge_sha
     closing = _closing_row(store)
     assert closing['outcome'] == OutcomeKind.done
     assert closing['gates_unmeasured'] == ['drop_guard']

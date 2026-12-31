@@ -1041,6 +1041,7 @@ async def _finalize_advanced_merge(
     event_store: EventStore | None,
     *,
     reporter: GateUnmeasuredReporter,
+    gates_unmeasured: Sequence[GateId],
     merge_commit_fallback: str,
     base_sha: str,
     started_monotonic: float | None,
@@ -1053,7 +1054,6 @@ async def _finalize_advanced_merge(
     merged_branch_tip: str | None = None,
     advanced_sha: str | None = None,
     typecheck_coverage: TypecheckCoverage | None = None,
-    gates_unmeasured: Sequence[GateId] = (),
 ) -> MergeOutcome:
     """Post-advance success block shared by MergeWorker and SpeculativeMergeWorker.
 

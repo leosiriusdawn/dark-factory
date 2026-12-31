@@ -363,6 +363,7 @@ async def test_a_landing_is_vouched_only_by_a_gated_commit_that_contains_it(
     outcome = await _finalize_advanced_merge(
         scene.git_ops, landed_req, scene.store,
         reporter=gate_reporter(scene.store),
+        gates_unmeasured=(),
         merge_commit_fallback=landed, base_sha=base, started_monotonic=None,
         cas_retries={}, timeouts={}, enospc_retries={},
         advanced_sha=landed, typecheck_coverage=coverage,

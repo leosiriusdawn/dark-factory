@@ -31,11 +31,10 @@ These tests exercise the guard against a REAL git repository, so they live
 in this dedicated file rather than in the 24k-line ``test_merge_queue.py``
 — the precedent set by the sibling ``test_merge_gates_plan_files_rename.py``
 (its docstring, L29-30/36-39: real-git tests plus keeping hot
-``merge_queue.py`` out of this task's lock scope).  They import the guard
-from ``orchestrator.merge_lane.gates`` DIRECTLY, never through the
-``orchestrator.merge_lane.worker`` shim.  A non-zero rc from a specific git
-subcommand, which real git will not produce on demand, is injected by the
-PATH shim :func:`_git_faults.fail_git_argv`.
+``merge_queue.py`` out of this task's lock scope).  They drive the
+guard through :func:`_merge_gate_drives.dropped_files`.  A non-zero rc
+from a specific git subcommand, which real git will not produce on demand,
+is injected by the PATH shim :func:`_git_faults.fail_git_argv`.
 """
 
 from __future__ import annotations

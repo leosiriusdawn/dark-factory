@@ -152,6 +152,7 @@ async def _finalize(
     return await _finalize_advanced_merge(
         git_ops, req, event_store,
         reporter=gate_reporter(event_store),
+        gates_unmeasured=(),
         merge_commit_fallback=advanced_sha,
         base_sha=base_sha,
         started_monotonic=started_monotonic,
