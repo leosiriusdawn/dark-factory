@@ -85,7 +85,7 @@ def binding(name: str = 'laptop', **overrides: Any) -> HostBinding:
     return HostBinding(**{
         'name': name, 'ssh_alias': f'{name}-agent', 'server_identity': 'SHA256:host-key', 'machine_id': 'm-1',
         'principal': 'df-agent', 'worker_root': '/srv/df-agent', 'gate_root': '/srv/df-gate',
-        'git_target': f'{name}-agent:/srv/df-agent/repos/dark_factory.git', **overrides,
+        'git_target': '/srv/df-agent-repos/dark_factory.git', **overrides,
     })
 
 

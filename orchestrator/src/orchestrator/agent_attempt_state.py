@@ -172,7 +172,7 @@ class HostBinding(ContractRecord):
     worker_root: NonBlank
     gate_root: NonBlank
     git_target: NonBlank
-    """Where this project's private request refs are pushed and fetched."""
+    """The absolute path, on the host, of this project's repository."""
 
 
 class FenceReason(StrEnum):

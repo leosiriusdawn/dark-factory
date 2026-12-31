@@ -268,13 +268,13 @@ async def test_a_push_is_repeated_once_when_a_reached_host_refused_it(
     scene.refuse(*replies)
 
     pushed = deployment.link.push_past_a_lock(
-        f'box:{deployment.source}', f'{deployment.sha}:refs/wanted', cwd=deployment.code_checkout)
+        f'box:{deployment.source}', f'{deployment.sha}:refs/pushed/one', cwd=deployment.code_checkout)
     with contextlib.nullcontext() if arrives else pytest.raises(GateUnavailable, match=replies[-1][1]):
         await pushed
 
     assert len(scene.ssh_calls()) == pushes
     held = _git(Path(deployment.source), 'for-each-ref', '--format=%(refname)')
-    assert held == ('refs/wanted' if arrives else '')
+    assert held == ('refs/pushed/one' if arrives else '')
 
 
 def test_the_base_options_reach_git_as_one_transport_command():
