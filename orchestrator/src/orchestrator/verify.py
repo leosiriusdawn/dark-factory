@@ -2316,12 +2316,9 @@ def seed_main_baseline(
     """Seed (or refresh) the per-main-SHA baselines — failing, and skipped when known.
 
     *ids* is the whole tree's failing set at *main_sha*; ``frozenset()``
-    means every module is green there. Called from the PASS path of a
-    merge+full gate run (merge_sha IS the merged tree that is about to
-    CAS-advance to become the next main tip — see merge_lane/post_merge_verify.py::run_post_merge_verify), so in steady state
-    ``main_baseline_failing_ids`` below is a cache hit for as long as that
-    SHA is main's tip and never pays for a probe (B2); and from that
-    function's own whole-tree cold-start probe.
+    means every module is green there. Called by ``main_baseline_failing_ids``'s
+    own whole-tree cold-start probe, and by :func:`seed_gate_pass_baseline`
+    for a merge gate's pass. It never makes *main_sha* a gate pass by itself.
 
     THE SKIPPED-SIDE RULE (task 3226), stated here and nowhere else: the
     skipped entry for *main_sha* describes the same whole-tree run as its
@@ -2346,6 +2343,11 @@ def seed_main_baseline(
 
 def seed_gate_pass_baseline(main_sha: str, verify: 'VerifyResult') -> None:
     """Seed *main_sha* as all green, from *verify*, the full-breadth merge gate that passed on that tree.
+
+    *main_sha* is the merged tree about to CAS-advance to main's tip (see
+    merge_lane/post_merge_verify.py::run_post_merge_verify), so in steady state
+    ``main_baseline_failing_ids`` below is a cache hit for as long as that SHA
+    is main's tip and never pays for a probe (B2).
 
     The only writer of a :class:`GatePass`, so the one source of a tip whose
     reds the task-role guard answers without a probe
@@ -12484,7 +12486,8 @@ async def main_probe_verdict(
 
     The caller's *role* admits every verify this probe runs: the signature
     probe and both isolated confirm re-runs. The junit baseline diff runs only
-    for ``role='merge'``. Design: plans/verify-oversubscription-control-prd.md §10.
+    for ``role='merge'``, and the gate-pass attribution below only for
+    ``role='task'``. Design: plans/verify-oversubscription-control-prd.md §10.
 
     LEASE-SAFETY & HOST-AFFINITY (task 2565): this is a leaseless,
     local-only detective classifier.  It NEVER acquires or holds a merge
@@ -12535,7 +12538,10 @@ async def main_probe_verdict(
           - A probe verify raises, or any unexpected exception during probing.
           - A red lint or type unit's probe on main cannot answer.
 
-        ``NOT_MAIN`` (the probe answered: main does not fail this way) for any of:
+        ``NOT_MAIN`` (main does not fail this way) for any of:
+          - GATE PASS (task 15697, role 'task'): the merge gate that passed at
+            main's tip ran every failing id green, or main holds no such test, so
+            nothing is run (:func:`_baseline_attributed_decision`).
           - Main probe passes (break is task-own).
           - Different signature (break is task-own or different inherited break).
           - A ``no_tests_ran`` failure: a property of the diff's fallback
@@ -12577,6 +12583,11 @@ async def main_probe_verdict(
     linter's error tally, ``_unit_failure``), and a unit red in a probe-skip
     category is never probed.
 
+    AUDITED SKIPS (task 15697): with *audit_skip*, a failure the gate pass
+    answers for is probed as if it did not. The probe's answer is returned,
+    and the record says whether it agreed. Any inherited verdict withdraws the
+    gate pass of main's tip, so later task reds there are probed.
+
     CONFIRM GATES: neither decision path trusts a match blindly.  The
     signature-comparison path re-runs through
     ``_main_probe_failure_is_isolated_flake`` (task 3597); the task-μ
@@ -12594,7 +12605,8 @@ async def main_probe_verdict(
     the narrowed and full probes differ only when a module green in the
     failing verify is red on main.
 
-    The task worktree is NEVER mutated — all git ops target *config.project_root*
+    The task's *worktree* is read only to map failing ids to modules, and is
+    NEVER mutated — all git ops target *config.project_root*
     (for worktree-level commands) and the detached probe path (for probe verify).
     Cleanup (worktree remove --force + remove_tree of the probe dir) always
     runs in a ``finally`` block.  No broad ``git worktree prune`` is issued so
@@ -12735,7 +12747,11 @@ async def _hand_record(record_sink: MainProbeSink, build: Callable[[], MainProbe
 def _entry_shadows(
     failing_result: VerifyResult, config: 'OrchestratorConfig', module_configs: 'list[ModuleConfig]', main_sha: str,
 ) -> tuple[TipSeeded | None, BaselineShadow | None]:
-    """What the baseline cache could have said about *failing_result* when the guard was entered. Cache-only, never raised."""
+    """What the baseline cache could have said about *failing_result* when the guard was entered. Cache-only, never raised.
+
+    Recorded, never acted on. :func:`_baseline_attributed_decision` reads the same entry but also needs it
+    to be a gate pass, which ``TipSeeded.seeded`` does not say.
+    """
     try:
         seeded = _recall_main_baseline(main_sha, touch=False) is not None
         tip_seeded = TipSeeded(seeded, _baseline_entry_age(main_sha) if seeded else None)

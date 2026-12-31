@@ -898,6 +898,9 @@ what a null means:
 - `flake_gate_secs`: time spent in the flake gates. Null when none ran.
 - `cache_entry_age_secs`: age of the cache entry that answered. Null unless
   the path is `probe_cache_hit` or `baseline_hit`.
+- `audit`: `agreed`, `disagreed` or `inconclusive` when the call probed main to
+  check a skip (see "Skipping the probe" below). Null on every other call, and
+  absent from rows written before task 15697.
 
 `path` is one of `skipped_disabled`, `skipped_category`, `skipped_timed_out`,
 `skipped_no_tests_ran`, `no_main_sha`, `probe_cache_hit`, `baseline_hit`,
@@ -910,11 +913,45 @@ about main: every skip, no main sha, a worktree or other error, and a probe
 that could not answer. `reason` is one of `probe_passed`, `signature_mismatch`,
 `signature_match`, `flake_downgrade_3597`, `mu_fork_downgrade_3788`,
 `id_diff_attributable`, `id_diff_preexisting`, `id_diff_no_failing_ids`,
-`units_reproduced` and `units_not_reproduced`. It is null exactly when the
-verdict is `failsafe` or the path is `probe_cache_hit`.
+`units_reproduced`, `units_not_reproduced` and `baseline_attributed`. It is
+null exactly when the verdict is `failsafe` or the path is `probe_cache_hit`.
 
-The `shadow` fields are recorded and never acted on. They measure what a
-cheaper guard could have decided:
+**Skipping the probe (task 15697).** A task-role call answers `task_own` with
+path `baseline_hit` and reason `baseline_attributed`, and runs nothing on a
+main worktree, when all of these hold:
+
+- main's tip is a tree that a full-breadth merge gate passed on in this
+  orchestrator process. A narrow, trivial or scheduled-subset pass, a pass over
+  a known red, a vouched landing, a probe's own baseline fill, and a restart
+  all leave the tip without one.
+- The failing verify is red only in modules' test legs, and it names at least
+  one failing id in each.
+- Every failing id maps to exactly one of those modules in the task's worktree,
+  the gate collected that module's junit report, and the gate neither skipped
+  the test nor saw it fail before it passed. A test main has never had
+  qualifies.
+
+Any other red is probed as before, including one with a lint or type failure
+beside its test failures. Merge role never skips.
+
+About 1 skip in 10 is audited, chosen by a hash of the task id and attempt
+(`orchestrator/src/orchestrator/baseline_attribution.py::skip_is_audited`). The
+call then takes the path it would have taken without the skip, normally
+`legacy_probe`. That path's answer is the guard's answer, and `audit` says how
+it compares with the skip: `agreed` for `task_own`, `disagreed` for
+`inherited`, `inconclusive` for `failsafe`. An audit that finds main red in some
+other way reads as `agreed`; its reason is `signature_mismatch`.
+
+A disagreement also logs a WARNING and writes one `main_probe_audit_disagreement`
+row with the same `task_id`, `role` and `phase` (`data`: `attempt`, `main_sha`,
+`path`, `reason`, `n_failing_ids`, `failing_ids`). Any `inherited` verdict,
+audited or not, withdraws the tip's gate pass, so later task reds there are
+probed until main moves.
+
+The `shadow` fields themselves are recorded and never acted on. They measure
+what a cheaper guard could have decided. The skip above reads the same baseline
+cache as `tip_seeded` but asks a stricter question: a tip can be seeded by a
+probe's own fill, so `seeded: true` does not mean the skip was open to it.
 
 - `tip_seeded` (`seeded`, `entry_age_secs`) and `ids_wholly_in_baseline`
   (`wholly`, `mapped_root_to_module`) are measured at guard entry, after main's
@@ -929,8 +966,17 @@ cheaper guard could have decided:
   other row's `failing_ids`), else `category_hint` (equal `category` and
   `hint_digest`). Null when no store was available or the read failed.
 
-Task 12048 reads these rows to decide whether the guard can be made cheaper.
-Four queries, run against `data/orchestrator/runs.db` with `sqlite3`:
+Task 12048 read ten days of these rows, and Leo ruled on 2026-12-30
+(esc-12048-1) for the skip above. The ruling is read again after the first
+`inherited` verdict since the skip was deployed, or the first audit that
+disagreed. `scripts/check_main_probe_reread.py` watches for that row: it exits 75
+while there is none and 3 once there is, which escalates its predicate gate with
+the counts. To close the gate after the re-read, use `abandon` on the escalation.
+To keep watching, first move `--since` past the break in the gate's
+`before_done.args`, then `resume`; a plain `resume` finds the same row and
+escalates again.
+
+Six queries, run against `data/orchestrator/runs.db` with `sqlite3`:
 
 ```sql
 -- (1) Guard calls per day, by path.
@@ -938,7 +984,8 @@ SELECT date(timestamp) AS day, json_extract(data, '$.path') AS path, count(*) AS
 FROM events WHERE event_type = 'main_probe'
 GROUP BY day, path ORDER BY day, n DESC;
 
--- (2) Cache hit rate per day, over the calls that were not skipped.
+-- (2) Cache hit rate per day, over the calls the guard was not skipped for.
+-- Since task 15697 a task-role call that skipped the probe counts as a hit.
 SELECT date(timestamp) AS day,
        round(avg(json_extract(data, '$.path') IN ('probe_cache_hit', 'baseline_hit')), 3) AS hit_rate,
        count(*) AS calls
@@ -964,6 +1011,25 @@ SELECT json_extract(data, '$.verdict') AS verdict,
            AND json_extract(data, '$.verdict') = 'inherited') AS uncorroborated_inherited
 FROM events WHERE event_type = 'main_probe'
 GROUP BY 1, 2, 3, 4, 5 ORDER BY n DESC;
+
+-- (5) Task-role skips, audits by outcome, and what the remaining legacy probes cost, per week.
+SELECT strftime('%Y-%W', timestamp) AS week,
+       sum(json_extract(data, '$.reason') IS 'baseline_attributed') AS skipped,
+       sum(json_extract(data, '$.audit') IS 'agreed') AS agreed,
+       sum(json_extract(data, '$.audit') IS 'disagreed') AS disagreed,
+       sum(json_extract(data, '$.audit') IS 'inconclusive') AS inconclusive,
+       sum(json_extract(data, '$.path') = 'legacy_probe') AS legacy_probes,
+       round(sum(CASE WHEN json_extract(data, '$.path') = 'legacy_probe'
+                      THEN json_extract(data, '$.probe_cpu_secs') END) / 3600.0, 2) AS legacy_cpu_hours
+FROM events WHERE event_type = 'main_probe' AND role = 'task'
+GROUP BY week ORDER BY week;
+
+-- (6) The rows that make the re-read due; bound timestamp by the gate's --since, in UTC.
+SELECT id, timestamp, task_id, role, json_extract(data, '$.path') AS path,
+       json_extract(data, '$.reason') AS reason, json_extract(data, '$.audit') AS audit,
+       json_extract(data, '$.main_sha') AS main_sha
+FROM events WHERE event_type = 'main_probe' AND json_extract(data, '$.verdict') = 'inherited'
+ORDER BY id;
 ```
 
 In (4), `uncorroborated_inherited` counts the rows a corroboration-only guard
