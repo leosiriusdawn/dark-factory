@@ -1,9 +1,11 @@
 # Machine-readable twin of merge-chain-visibility-prd.capability-manifest.md
 # α's pointers resolved against main fd3f84d7ed (2026-11-18). β, γ and ε's were re-resolved against main
-# 84b4e51535 (2026-12-14) for the PRD's revision 5 (gate task 11059). Cited by symbol, never by line.
+# 84b4e51535 (2026-12-14) for the PRD's revision 5 (gate task 11059). ζ, η and ι's, and β's exit-sites and
+# lifetime-budget-sources, were resolved against main 33bc1815a1 (2026-12-31) for revision 6 (gate task 15777).
+# Cited by symbol, never by line.
 prd: plans/merge-chain-visibility-prd.md
 schema_version: 1
-signal_leaves: ["γ", "ε"]
+signal_leaves: ["γ", "ι"]
 tasks:
   - label: "α"
     task_id: 10758
@@ -73,7 +75,7 @@ tasks:
         binding: "`grep:orchestrator/src/orchestrator/merge_lane/batch_state.py::BatchState` `grep:orchestrator/src/orchestrator/merge_lane/batch_state.py::red_batch_route` wired: a red batch begins a scan or takes the fallback under the observation id (tasks 11051 and 11052, done); β records none of it"
         verdict: PASS
       - name: "exit-sites"
-        binding: "`grep:orchestrator/src/orchestrator/merge_lane/worker.py::SpeculativeMergeWorker._build_planned_chain` `grep:orchestrator/src/orchestrator/merge_lane/worker.py::SpeculativeMergeWorker._tear_down_inflight_entry` `grep:orchestrator/src/orchestrator/merge_lane/worker.py::SpeculativeMergeWorker._land_chain_prefix` `grep:orchestrator/src/orchestrator/merge_lane/worker.py::SpeculativeMergeWorker._void_and_remerge` `grep:orchestrator/src/orchestrator/merge_lane/worker.py::SpeculativeMergeWorker._land_rebased_or_park_gate` `grep:orchestrator/src/orchestrator/merge_lane/worker.py::SpeculativeMergeWorker._finalize_landed_by_successor` `grep:orchestrator/src/orchestrator/merge_lane/worker.py::SpeculativeMergeWorker._finalize_inflight` `grep:orchestrator/src/orchestrator/merge_lane/worker.py::SpeculativeMergeWorker._end_chain_reservation` `grep:orchestrator/src/orchestrator/merge_lane/worker.py::SpeculativeMergeWorker._expire_chain_reservations` `grep:orchestrator/src/orchestrator/merge_lane/worker.py::SpeculativeMergeWorker.stop` `grep:orchestrator/src/orchestrator/merge_lane/worker.py::SpeculativeMergeWorker._end_inflight_verifies` `grep:orchestrator/src/orchestrator/merge_lane/worker.py::SpeculativeMergeWorker._advance_candidate` `grep:orchestrator/src/orchestrator/merge_lane/worker.py::SpeculativeMergeWorker._land_advanced_candidate` `grep:orchestrator/src/orchestrator/merge_lane/worker.py::SpeculativeMergeWorker._candidate_after_gate` `grep:orchestrator/src/orchestrator/merge_lane/worker.py::SpeculativeMergeWorker._admit_gate_attempt` `grep:orchestrator/src/orchestrator/merge_lane/worker.py::SpeculativeMergeWorker._dispatch_rebased_head` `grep:orchestrator/src/orchestrator/merge_lane/worker.py::SpeculativeMergeWorker._cancel_adopted_verify` `grep:orchestrator/src/orchestrator/merge_lane/worker.py::_HALT_ADVANCE_RESULTS` `grep:orchestrator/src/orchestrator/merge_lane/inflight_verify.py::InflightVerifyRun._take_verdict` `grep:orchestrator/src/orchestrator/merge_lane/inflight_verify.py::InflightVerifyRun._settle_chain` `grep:orchestrator/src/orchestrator/merge_lane/inflight_verify.py::InflightVerifyRun._abort_abandoned` `grep:orchestrator/src/orchestrator/merge_lane/inflight_verify.py::InflightVerifyRun._abort_operator_halt` `grep:orchestrator/src/orchestrator/merge_lane/inflight_verify.py::InflightVerifyRun._abort_no_progress` `grep:orchestrator/src/orchestrator/merge_lane/inflight_verify.py::InflightVerifyRun._on_verify_error` `grep:orchestrator/src/orchestrator/merge_lane/inflight_verify.py::InflightVerifyRun._on_runner_unavailable` `grep:orchestrator/src/orchestrator/merge_lane/inflight_verify.py::InflightVerifyRun._on_lane_unavailable` `grep:orchestrator/src/orchestrator/merge_lane/inflight_verify.py::InflightVerifyRun._cap_out_contended_lane` `grep:orchestrator/src/orchestrator/merge_lane/verify_dispatch.py::VerifyDispatcher._start_verify`"
+        binding: "`grep:orchestrator/src/orchestrator/merge_lane/worker.py::SpeculativeMergeWorker._build_planned_chain` `grep:orchestrator/src/orchestrator/merge_lane/worker.py::SpeculativeMergeWorker._tear_down_inflight_entry` `grep:orchestrator/src/orchestrator/merge_lane/worker.py::SpeculativeMergeWorker._land_chain_prefix` `grep:orchestrator/src/orchestrator/merge_lane/worker.py::SpeculativeMergeWorker._void_and_remerge` `grep:orchestrator/src/orchestrator/merge_lane/worker.py::SpeculativeMergeWorker._land_rebased_or_park_gate` `grep:orchestrator/src/orchestrator/merge_lane/worker.py::SpeculativeMergeWorker._finalize_landed_by_successor` `grep:orchestrator/src/orchestrator/merge_lane/worker.py::SpeculativeMergeWorker._finalize_inflight` `grep:orchestrator/src/orchestrator/merge_lane/worker.py::SpeculativeMergeWorker._end_chain_reservation` `grep:orchestrator/src/orchestrator/merge_lane/worker.py::SpeculativeMergeWorker._expire_chain_reservations` `grep:orchestrator/src/orchestrator/merge_lane/worker.py::SpeculativeMergeWorker.stop` `grep:orchestrator/src/orchestrator/merge_lane/worker.py::SpeculativeMergeWorker._end_inflight_verifies` `grep:orchestrator/src/orchestrator/merge_lane/worker.py::SpeculativeMergeWorker._advance_candidate` `grep:orchestrator/src/orchestrator/merge_lane/worker.py::SpeculativeMergeWorker._land_advanced_candidate` `grep:orchestrator/src/orchestrator/merge_lane/worker.py::SpeculativeMergeWorker._candidate_after_gate` `grep:orchestrator/src/orchestrator/merge_lane/worker.py::SpeculativeMergeWorker._block_exhausted_landing` `grep:orchestrator/src/orchestrator/merge_lane/worker.py::SpeculativeMergeWorker._settle_advance` `grep:orchestrator/src/orchestrator/merge_lane/worker.py::SpeculativeMergeWorker._retire_if_cancelled_during_gate` `grep:orchestrator/src/orchestrator/merge_lane/worker.py::SpeculativeMergeWorker._requeue_voided_known_red_pass` `grep:orchestrator/src/orchestrator/merge_lane/worker.py::SpeculativeMergeWorker._dispatch_rebased_head` `grep:orchestrator/src/orchestrator/merge_lane/worker.py::SpeculativeMergeWorker._cancel_adopted_verify` `grep:orchestrator/src/orchestrator/merge_lane/worker.py::_HALT_ADVANCE_RESULTS` `grep:orchestrator/src/orchestrator/merge_lane/inflight_verify.py::InflightVerifyRun._take_verdict` `grep:orchestrator/src/orchestrator/merge_lane/inflight_verify.py::InflightVerifyRun._settle_chain` `grep:orchestrator/src/orchestrator/merge_lane/inflight_verify.py::InflightVerifyRun._abort_abandoned` `grep:orchestrator/src/orchestrator/merge_lane/inflight_verify.py::InflightVerifyRun._abort_operator_halt` `grep:orchestrator/src/orchestrator/merge_lane/inflight_verify.py::InflightVerifyRun._abort_no_progress` `grep:orchestrator/src/orchestrator/merge_lane/inflight_verify.py::InflightVerifyRun._on_verify_error` `grep:orchestrator/src/orchestrator/merge_lane/inflight_verify.py::InflightVerifyRun._on_runner_unavailable` `grep:orchestrator/src/orchestrator/merge_lane/inflight_verify.py::InflightVerifyRun._on_lane_unavailable` `grep:orchestrator/src/orchestrator/merge_lane/inflight_verify.py::InflightVerifyRun._cap_out_contended_lane` `grep:orchestrator/src/orchestrator/merge_lane/verify_dispatch.py::VerifyDispatcher._start_verify`"
         verdict: PASS
       - name: "abort-causes"
         binding: "`grep:orchestrator/src/orchestrator/merge_lane/verify_cancellation.py::VerifyCancelCause` `grep:orchestrator/src/orchestrator/verify_runner.py::RunnerUnavailable` `grep:orchestrator/src/orchestrator/git_ops.py::MergeVerifyLeaseContended`"
@@ -85,7 +87,7 @@ tasks:
         binding: "`grep:orchestrator/src/orchestrator/event_store.py::EventStore.fetch_events_by_type_all_runs` `grep:orchestrator/src/orchestrator/event_store.py::EventStore.emit` `grep:orchestrator/src/orchestrator/event_store.py::EventStore.__init__` (emit never raises; the constructor creates a missing store)"
         verdict: PASS
       - name: "lifetime-budget-sources"
-        binding: "`grep:orchestrator/src/orchestrator/verify.py::merge_verify_command_budget_secs` `grep:orchestrator/src/orchestrator/config.py::MergeDeepConfig.chain_build_timeout_secs` `grep:orchestrator/src/orchestrator/merge_lane/worker.py::SpeculativeMergeWorker.MAX_CAS_RETRIES` `grep:orchestrator/src/orchestrator/merge_lane/worker.py::SpeculativeMergeWorker.MAX_POST_MERGE_VERIFY_TIMEOUTS` `grep:orchestrator/src/orchestrator/merge_lane/worker.py::SpeculativeMergeWorker.MAX_POST_MERGE_VERIFY_ENOSPC_RETRIES` `grep:orchestrator/src/orchestrator/merge_lane/worker.py::SpeculativeMergeWorker.MAX_POST_MERGE_VERIFY_NARROWED_RETRIES`"
+        binding: "`grep:orchestrator/src/orchestrator/verify.py::merge_verify_command_budget_secs` `grep:orchestrator/src/orchestrator/config.py::MergeDeepConfig.chain_build_timeout_secs` `grep:orchestrator/src/orchestrator/merge_lane/worker.py::SpeculativeMergeWorker.MAX_CAS_RETRIES` `grep:orchestrator/src/orchestrator/merge_lane/worker.py::SpeculativeMergeWorker.MAX_POST_MERGE_VERIFY_TIMEOUTS` `grep:orchestrator/src/orchestrator/merge_lane/worker.py::SpeculativeMergeWorker.MAX_POST_MERGE_VERIFY_ENOSPC_RETRIES`"
         verdict: PASS
       - name: "public-fault-seams-for-lane-scenes"
         binding: "`grep:orchestrator/tests/_merge_lane_fakes.py::make_lane` `grep:orchestrator/tests/_merge_lane_fakes.py::pinned_batch_size` `grep:orchestrator/tests/_merge_lane_fakes.py::TreeScanRunner` `grep:orchestrator/tests/test_merge_speculation.py::_AdvanceFailingGitOps`"
@@ -271,3 +273,184 @@ tasks:
         delivered_check:
           kind: manual
           reason: "Behaviour over fixture stores; H23 and H24 assert it."
+  - label: "ζ"
+    task_id: 15780
+    title: "Give the merge lane's follow-up rows one wire home in shared"
+    note: "Revision 6 (2026-12-31): a move; no row changes shape and no decision changes (PRD D34)."
+    capabilities:
+      - name: "rows-and-decoders-to-move"
+        binding: "`grep:orchestrator/src/orchestrator/merge_lane/batch_state.py::read_change_row` `grep:orchestrator/src/orchestrator/merge_lane/batch_state.py::RebuildReport` `grep:orchestrator/src/orchestrator/merge_lane/batch_state.py::AloneReason` `grep:orchestrator/src/orchestrator/merge_lane/scan_lane.py::read_merge_scan` `grep:orchestrator/src/orchestrator/merge_lane/scan_lane.py::merge_scan_data` `grep:orchestrator/src/orchestrator/merge_lane/culprit_scan.py::ScanInput` `grep:orchestrator/src/orchestrator/merge_lane/culprit_scan.py::ScanVerdict` `grep:orchestrator/src/orchestrator/merge_lane/wire.py::field` wired: the rebuild, the rate window and the readout read rows through them"
+        verdict: PASS
+      - name: "check-already-shared"
+        binding: "`grep:shared/src/shared/merge_evidence.py::Check` `grep:shared/src/shared/merge_evidence.py::MergeEvidenceDecodeError` wired: every row decoder raises it"
+        verdict: PASS
+      - name: "row-readers"
+        binding: "`grep:orchestrator/src/orchestrator/merge_lane/rule_rates.py::rate_row` `grep:scripts/merge_evidence_readout.py::load_rows` wired: the two readers of ChangeRow that move to the typed rows"
+        verdict: PASS
+      - name: "member-kind"
+        binding: "producer:task-β upstream, transitively through ε (shared/src/shared/merge_chain.py MemberKind)"
+        verdict: PASS
+      - name: "decode-error-helpers"
+        binding: "producer:task-14036 upstream (one home for the decode-error helpers in merge_lane/wire.py)"
+        verdict: PASS
+      - name: "shared-row-module"
+        binding: "built here: shared/src/shared/merge_batch_rows.py, the typed rows with their encoders and decoders"
+        verdict: PASS
+        delivered_check:
+          kind: grep
+          pattern: "^class ScanApplied\\b"
+          paths: ["shared/src/shared/merge_batch_rows.py"]
+          expect: present
+      - name: "lane-decoder-retired"
+        binding: "built here: batch_state.py keeps no second read form of a row"
+        verdict: PASS
+        delivered_check:
+          kind: grep
+          pattern: "^class ChangeRow\\b"
+          paths: ["orchestrator/src/orchestrator/merge_lane/batch_state.py"]
+          expect: absent
+      - name: "second-kind-retired"
+        binding: "built here: batch_rule.py's Kind gives way to MemberKind"
+        verdict: PASS
+        delivered_check:
+          kind: grep
+          pattern: "^class Kind\\b"
+          paths: ["orchestrator/src/orchestrator/merge_lane/batch_rule.py"]
+          expect: absent
+      - name: "nothing-else-changes"
+        binding: "built here: a process importing only shared decodes every existing follow-up row of a copy of df's store, and the readout over a fixed window prints the same text"
+        verdict: PASS
+        delivered_check:
+          kind: manual
+          reason: "A before-and-after comparison over a live store; the moved encoder, decoder and rebuild tests pin it in CI."
+  - label: "η"
+    task_id: 15781
+    title: "Make the follow-up rows of a red batch readable without a replay"
+    note: "Revision 6 (2026-12-31): keys and one change are added; no lane decision changes (PRD P4)."
+    capabilities:
+      - name: "one-transition"
+        binding: "`grep:orchestrator/src/orchestrator/merge_lane/batch_state.py::BatchState._commit` `grep:orchestrator/src/orchestrator/merge_lane/batch_state.py::_replay` wired: live changes and the restart replay apply the same decoded row"
+        verdict: PASS
+      - name: "fallback-decision"
+        binding: "`grep:orchestrator/src/orchestrator/merge_lane/batch_state.py::_split_fallback` `grep:orchestrator/src/orchestrator/merge_lane/batch_state.py::_release` wired: who verifies alone after a scan is decided here, and no row says so"
+        verdict: PASS
+      - name: "every-red-batch-is-routed"
+        binding: "`grep:orchestrator/src/orchestrator/merge_lane/batch_state.py::red_batch_route` `grep:orchestrator/src/orchestrator/merge_lane/inflight_verify.py::InflightVerifyRun._take_verdict` `grep:orchestrator/src/orchestrator/merge_lane/inflight_verify.py::InflightVerifyRun._settle_release` wired: a settled red batch gets a scan or a fallback; only the release because main is red skips it"
+        verdict: PASS
+      - name: "restart-drops"
+        binding: "`grep:orchestrator/src/orchestrator/merge_lane/batch_state.py::_drop_unrecovered` `grep:orchestrator/src/orchestrator/merge_lane/batch_state.py::BatchState.rebuild` wired: the rebuild writes one merge_batch_state_rebuild row per start"
+        verdict: PASS
+      - name: "finalized-is-final"
+        binding: "`grep:orchestrator/src/orchestrator/merge_lane/queue_store.py::survives_restart` `grep:orchestrator/src/orchestrator/merge_lane/suspension.py::resolved_with_shutdown` wired: a kept request writes merge_suspended, so merge_finalized comes once (task 6310, done)"
+        verdict: PASS
+      - name: "decode-before-write"
+        binding: "producer:task-13743 upstream (BatchState._commit decodes a row before it writes it)"
+        verdict: PASS
+      - name: "typed-rows"
+        binding: "producer:task-ζ upstream (shared/src/shared/merge_batch_rows.py)"
+        verdict: PASS
+      - name: "round-audit-script"
+        binding: "producer:task-β upstream (scripts/check_chain_round_records.py, transitively through ζ)"
+        verdict: PASS
+      - name: "scan-and-restart-scenes"
+        binding: "`grep:orchestrator/tests/_batch_state_scene.py::deep_scene` `grep:orchestrator/tests/_merge_lane_fakes.py::TreeScanRunner`"
+        verdict: PASS
+      - name: "placements-on-the-row"
+        binding: "built here: placements on scan_applied and scan_abandoned"
+        verdict: PASS
+        delivered_check:
+          kind: grep
+          pattern: "^class Placement\\b"
+          paths: ["shared/src/shared/merge_batch_rows.py"]
+          expect: present
+      - name: "main-red-route"
+        binding: "built here: the main_red change, naming the members of a batch released because main is red"
+        verdict: PASS
+        delivered_check:
+          kind: grep
+          pattern: "^class MainRed\\b"
+          paths: ["shared/src/shared/merge_batch_rows.py"]
+          expect: present
+      - name: "restart-names-its-drops"
+        binding: "built here: dropped_scans and dropped_requests on the rebuild row"
+        verdict: PASS
+        delivered_check:
+          kind: grep
+          pattern: "dropped_scans"
+          paths: ["shared/src/shared/merge_batch_rows.py"]
+          expect: present
+      - name: "follow-up-reader"
+        binding: "built here: shared/src/shared/merge_follow_up.py follow_ups"
+        verdict: PASS
+        delivered_check:
+          kind: grep
+          pattern: "^def follow_ups\\("
+          paths: ["shared/src/shared/merge_follow_up.py"]
+          expect: present
+      - name: "follow-up-audit"
+        binding: "built here: the audit script reports and checks the follow-up of each red round"
+        verdict: PASS
+        delivered_check:
+          kind: grep
+          pattern: "audit_follow_ups"
+          paths: ["scripts/check_chain_round_records.py"]
+          expect: present
+      - name: "no-decision-changes"
+        binding: "built here: F17 and F18, the rebuild and the fitted rates with and without the new keys"
+        verdict: PASS
+        delivered_check:
+          kind: manual
+          reason: "A behavioural equality over scene stores; F17 and F18 assert it."
+  - label: "ι"
+    task_id: 15782
+    title: "Show what followed a red round in the Chain rounds panel"
+    note: "Revision 6 (2026-12-31): Leo's ruling on gate 11058, question 7 (PRD D33)."
+    capabilities:
+      - name: "chain-rounds-panel"
+        binding: "producer:task-ε upstream, transitively through ζ and η (chain_rounds query, Datum and panel)"
+        verdict: PASS
+      - name: "follow-up-reader"
+        binding: "producer:task-η upstream (shared/src/shared/merge_follow_up.py follow_ups)"
+        verdict: PASS
+      - name: "row-query-builder"
+        binding: "`grep:shared/src/shared/runs_read/events.py::events_of_types` wired: every runs_read/merge_lane.py query composes over it"
+        verdict: PASS
+      - name: "query-contract-test"
+        binding: "`grep:orchestrator/tests/test_runs_read_contract.py::test_every_exported_query_constructor_has_a_row`"
+        verdict: PASS
+      - name: "datum-leg"
+        binding: "`grep:dashboard/src/dashboard/data/merge_queue.py::_read_leg` wired: a leg that cannot be read is served unknown with its reason"
+        verdict: PASS
+      - name: "jsdom-harness-and-wire-fixtures"
+        binding: "`grep:dashboard/tests/js/dom_harness.mjs` `grep:dashboard/tests/js/wire_fixtures.mjs`"
+        verdict: PASS
+      - name: "follow-up-query"
+        binding: "built here: follow_up_rows, a RunsQuery in runs_read/merge_lane.py"
+        verdict: PASS
+        delivered_check:
+          kind: grep
+          pattern: "def follow_up_rows\\("
+          paths: ["shared/src/shared/runs_read/merge_lane.py"]
+          expect: present
+      - name: "follow-up-on-the-datum"
+        binding: "built here: follow_up on each red or no-evidence round of the chain_rounds Datum"
+        verdict: PASS
+        delivered_check:
+          kind: grep
+          pattern: "follow_ups"
+          paths: ["dashboard/src/dashboard/data/"]
+          expect: present
+      - name: "follow-up-rendered"
+        binding: "built here: the summary and member lines under a red round"
+        verdict: PASS
+        delivered_check:
+          kind: grep
+          pattern: "follow_up"
+          paths: ["dashboard/src/dashboard/static/redux/merge_chains.jsx"]
+          expect: present
+      - name: "states-worded-apart"
+        binding: "built here: not recorded, written before η, open and unknown each have a wording (F22, F23)"
+        verdict: PASS
+        delivered_check:
+          kind: manual
+          reason: "Rendering states; the jsdom states and F22, F23 assert them."
