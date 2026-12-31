@@ -1,4 +1,4 @@
-"""Everything a worker says about an attempt before it starts one (plans/remote-agent-workers-prd.md §3, §4)."""
+"""What a worker says about an attempt it does not run, or cannot answer for (plans/remote-agent-workers-prd.md §3, §4)."""
 
 from __future__ import annotations
 
@@ -11,6 +11,7 @@ import subprocess
 import sys
 import threading
 from collections.abc import AsyncIterator, Callable
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -24,6 +25,7 @@ from _agent_worker_peer import (
     input_objects,
     worker_host,
 )
+from _fake_review_cli import executable
 from df_pytest_child_env import workspace_child_env
 from shared.backends import Backend
 from shared.testing_sandbox import fake_sandbox_probes
@@ -31,6 +33,7 @@ from shared.testing_sandbox import fake_sandbox_probes
 from orchestrator.agent_execution import AgentAttemptSpec
 from orchestrator.agent_frame_stream import FrameStream
 from orchestrator.agent_protocol import (
+    Acknowledge,
     Cancel,
     Chunk,
     ExitEvidence,
@@ -43,6 +46,7 @@ from orchestrator.agent_protocol import (
     Prepare,
     ProcessState,
     Ready,
+    Reap,
     RequestRef,
     Seal,
     Side,
@@ -61,6 +65,8 @@ host = worker_host
 _IDENTITY = WorkerIdentity(machine_id='m-1', principal='df-agent', boot_id='boot-1', factory_sha='a' * 40)
 _MANIFEST, _OBJECTS = input_objects()
 _PLAN_DIGEST = _MANIFEST.entries[0].sha256
+#: Above the kernel's highest pid (PID_MAX_LIMIT), so no process or group has it.
+_NOBODYS_PID = 2**22 + 1
 
 
 class _Worker:
@@ -71,6 +77,8 @@ class _Worker:
         self.root = host.root / 'spool'
         self.find_profile: Callable[[AgentAttemptSpec], WorkerProfile] = profile_for
         self.processes = HostProcesses()
+        self.served: bool | None = None
+        """What the worker of the last connection to end answered for its part."""
 
     def held(self, spec: AgentAttemptSpec) -> Phase | None:
         attempt = WorkerStore(self.root).find(RequestRef.of(spec))
@@ -89,7 +97,7 @@ class _Worker:
                 yield Controller(ours, spec)
             finally:
                 await ours.close()
-                await serving
+                self.served = await serving
 
 
 @pytest.fixture
@@ -390,7 +398,7 @@ class TestTheConnectionItself:
 
         assert 'attempt.json' in caplog.text
 
-    @pytest.mark.parametrize('seen', [frozenset(), frozenset({os.getpgrp(), 2**22 + 1})], ids=['blind', 'survivor'])
+    @pytest.mark.parametrize('seen', [frozenset(), frozenset({os.getpgrp(), _NOBODYS_PID})], ids=['blind', 'survivor'])
     async def test_an_abandoned_attempt_is_not_sealed_without_proof_that_it_is_over(
         self, worker: _Worker, seen: frozenset[int],
     ) -> None:
@@ -413,6 +421,28 @@ class TestTheConnectionItself:
         assert (unsettled.phase, settled.phase) == (Phase.STARTING, Phase.SEALED)
         assert isinstance(attempt.manifest().outcome, Interrupted)
 
+    @pytest.mark.spawns_agent_cli
+    async def test_an_attempt_that_may_still_run_is_not_sealed(
+        self, worker: _Worker, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Its CLI has exited, but one process it left does not end, whatever is done to it."""
+        monkeypatch.setenv('CLAUDE_BINARY', str(executable(tmp_path / 'bin' / 'claude', '#!/bin/sh\nexit 1\n')))
+        spec = worker.host.checkouts.spec()
+        worker.processes = HostProcesses(adopt=lambda: None, end_adopted=lambda: (_NOBODYS_PID,))
+        async with worker.connection(spec) as controller:
+            await controller.prepare()
+            await controller.until(Ready)
+            await controller.start('a-credential')
+            with pytest.raises(AssertionError, match='hung up'):
+                await controller.until(Seal)
+        unresolved = worker.served, worker.held(spec)
+        worker.processes = HostProcesses()
+        async with worker.connection(spec) as controller:
+            settled = await controller.ask()
+
+        assert unresolved == (False, Phase.RUNNING)
+        assert settled.phase is Phase.SEALED
+
     @pytest.mark.timing(reason='the heartbeat interval and the lease are the behaviour under test')
     async def test_it_shows_that_it_lives_and_gives_up_a_peer_that_does_not(self, worker: _Worker) -> None:
         spec = worker.host.checkouts.spec()
@@ -422,6 +452,35 @@ class TestTheConnectionItself:
             await controller.until(Heartbeat)
             with pytest.raises(AssertionError, match='hung up'):
                 await controller.until(Ready)
+
+
+@pytest.mark.medium
+@pytest.mark.asyncio
+async def test_a_reap_that_fails_leaves_the_attempt_to_be_reaped_again(
+    worker: _Worker, caplog: pytest.LogCaptureFixture,
+) -> None:
+    spec = worker.host.checkouts.spec()
+    repository = worker.host.checkouts.worker
+    async with worker.connection(spec) as controller:
+        await controller.prepare()
+        await controller.until(Ready)
+        await controller.send(Cancel, reason='not needed')
+        digest = (await controller.until(Seal)).manifest.content_digest()
+        await controller.send(Acknowledge, manifest_digest=digest, stored_at=datetime.now(UTC))
+        await controller.until(Status)
+
+        away = repository.rename(repository.with_name('unmounted'))
+        await controller.send(Reap, manifest_digest=digest)
+        failed = await controller.until(Status)
+    away.rename(repository)
+    async with worker.connection(spec) as controller:
+        await controller.ask()
+        await controller.send(Reap, manifest_digest=digest)
+        reaped = await controller.until(Status)
+
+    assert (failed.phase, reaped.phase) == (Phase.ACKNOWLEDGED, Phase.REAPED)
+    assert 'could not be reaped' in caplog.text
+    assert (worker.host.worktrees(), worker.host.task_branches()) == ([str(repository)], [])
 
 
 @pytest.mark.medium
