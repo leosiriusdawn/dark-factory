@@ -3410,6 +3410,12 @@ update_task(
 - A bare `true` is the legacy form. It still holds, but it alarms on the next
   pass, because its age is unknown.
 - `false` releases the member.
+- An orchestrator process started before task 15758 landed honours only a bare
+  `true`: to it a record is no hold, so it re-drives the carrier. Before you
+  rely on a record, check that the project's unit started after the landing
+  (`systemctl --user show -p ActiveEnterTimestamp orchestrator-<project>.service`).
+  If it did not, set a bare `true`, and replace it with the record once the unit
+  has restarted.
 
 **The 24 h carrier-hold alarm (task 15758).** Once a hold's `since` is more
 than 24 h back (or, for a mistyped one, more than 24 h ahead), the sweep files
