@@ -1021,6 +1021,7 @@ class TestEvaluateOnce:
             await store.close()
 
     @pytest.mark.asyncio
+    @pytest.mark.timing(reason='the evaluation deadline cutting a hung collection is the behaviour under test')
     async def test_an_evaluation_cut_by_its_timeout_changes_nothing_and_is_counted(self, rig):
         quick = TriageRolloutConfig(evaluation_timeout_seconds=0.05)
         before = await rig.store.transitions(rig.epoch.epoch_id)
@@ -1088,15 +1089,20 @@ class TestWhatStatusShows:
         assert (shown['health'], shown['separations']) == (detail['health'], detail['separations'])
 
     @pytest.mark.asyncio
-    async def test_an_evaluation_that_measured_nothing_says_so(self, rig):
+    @pytest.mark.timing(reason='the evaluation deadline cutting a hung collection is the behaviour under test')
+    async def test_an_evaluation_cut_by_its_timeout_shows_no_values(self, rig):
         quick = TriageRolloutConfig(evaluation_timeout_seconds=0.05)
 
         await evaluate_once(HangingInputs(), store=rig.store, control=rig.control, config=quick, now=NOW)
-        cut = await evaluation_beat(rig.control)
-        await rig.store.stop(rig.epoch.epoch_id, cause=TransitionCause.OPERATOR_STOP, at=NOW)
-        await evaluate_once(HangingInputs(), store=rig.store, control=rig.control, config=CONFIG, now=NOW)
-        inert = await evaluation_beat(rig.control)
 
-        assert [(beat['action'], beat['health'], beat['separations']) for beat in (cut, inert)] == [
-            ('timed_out', None, None), ('recorded', None, None),
-        ]
+        beat = await evaluation_beat(rig.control)
+        assert (beat['action'], beat['health'], beat['separations']) == ('timed_out', None, None)
+
+    @pytest.mark.asyncio
+    async def test_an_evaluation_of_a_stopped_epoch_shows_no_values(self, rig):
+        await rig.store.stop(rig.epoch.epoch_id, cause=TransitionCause.OPERATOR_STOP, at=NOW)
+
+        await evaluate_once(HangingInputs(), store=rig.store, control=rig.control, config=CONFIG, now=NOW)
+
+        beat = await evaluation_beat(rig.control)
+        assert (beat['action'], beat['health'], beat['separations']) == ('recorded', None, None)
