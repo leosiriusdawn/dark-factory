@@ -24,6 +24,8 @@ scan. This module is not exempt: header names reach the wire only through
 from __future__ import annotations
 
 import logging
+import subprocess
+import sys
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from datetime import datetime
@@ -35,6 +37,8 @@ from _escalation_http import escalation_http_call
 from _escalation_seed import seed_escalation
 from _filing_tools import call_info
 from _resolve_issue_call import call_resolve_issue
+from df_pytest_child_env import workspace_child_env
+from shared.project_layout import KNOWN_PROJECT_ROOTS_ENV
 
 from escalation.authority import (
     EXECUTOR_IDENTITY,
@@ -589,6 +593,77 @@ class TestUnidentifiedActsAreRecorded:
         )
         assert 'error' not in released and released['claimed_by'] is None, released
         assert _acts(queue, esc.id) == []
+
+
+_CHECK_SCRIPT = (
+    Path(__file__).resolve().parents[2] / 'scripts' / 'check_unidentified_escalation_actions.py'
+)
+
+
+def _run_check(queue_dir: Path) -> subprocess.CompletedProcess[str]:
+    """ξ's predicate, run as the deterministic gate runs it, over *queue_dir* alone."""
+    return subprocess.run(
+        [sys.executable, str(_CHECK_SCRIPT), '--window-secs', '3600', '--queue-dir', str(queue_dir)],
+        capture_output=True, text=True, check=False, timeout=60,
+        env={**workspace_child_env(), KNOWN_PROJECT_ROOTS_ENV: ''},
+    )
+
+
+async def _claim_and_release(
+    base_url: str, queue: EscalationQueue, *, identity: str | None = None,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    esc = _seed_claimable(queue, 'task-check-policy-class')
+    claim = await escalation_http_call(
+        base_url, 'claim_policy_class', identity=identity,
+        escalation_id=esc.id, policy_class=_CLAIMED_CLASS,
+    )
+    release = await escalation_http_call(
+        base_url, 'release_policy_class', identity=identity, escalation_id=esc.id,
+    )
+    return claim, release
+
+
+@pytest.fixture
+def own_server(tmp_path: Path, serve_escalation_mcp) -> tuple[str, EscalationQueue]:
+    """``(base_url, queue)`` of a server whose queue only this test writes, so the check sees no other test's acts."""
+    base_url, _port, queue = serve_escalation_mcp(tmp_path / 'escalations')
+    return base_url, queue
+
+
+class TestTheCheckReadsWhatTheServerWrites:
+    """The user-observable signal: ξ's script lists each act a live server let through."""
+
+    @pytest.mark.asyncio
+    async def test_every_header_less_act_is_listed(self, own_server: tuple[str, EscalationQueue]) -> None:
+        base_url, queue = own_server
+        changed: dict[str, _ActCase] = {}
+        for case in _ACT_CASES:
+            esc = _seed(queue, level=case.seed_level, task_id=f'task-check-{case.name}')
+            changed[(await case.call(base_url, esc))['id']] = case
+        for refused in await _claim_and_release(base_url, queue):
+            assert refused.get('code') == 'level_forbidden', refused
+
+        completed = _run_check(queue.queue_dir)
+
+        assert completed.returncode == 1, completed.stdout + completed.stderr
+        listed = [line.split() for line in completed.stdout.splitlines() if line.startswith('  ')]
+        assert sorted(fields[1:] for fields in listed) == sorted(
+            [case.tool, f'action={case.action}', f'level={case.act_level}', f'record={record_id}']
+            for record_id, case in changed.items()
+        )
+
+    @pytest.mark.asyncio
+    async def test_identified_acts_leave_the_check_green(self, own_server: tuple[str, EscalationQueue]) -> None:
+        base_url, queue = own_server
+        for case in _ACT_CASES:
+            esc = _seed(queue, level=case.seed_level, task_id=f'task-check-{case.name}')
+            await case.call(base_url, esc, identity='interactive')
+        for answer in await _claim_and_release(base_url, queue, identity=EXECUTOR_IDENTITY):
+            assert 'error' not in answer, answer
+
+        completed = _run_check(queue.queue_dir)
+
+        assert completed.returncode == 0, completed.stdout + completed.stderr
 
 
 class TestInProcessCallsAreInProcess:
