@@ -32,8 +32,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import _checkout as _checkout
 import verify_host_contract as contract
 import verify_host_reference
+from orchestrator.gate_deployment import REMOTE_TOOL_PATH_PRELUDE, SSH_BASE_OPTS
 from orchestrator.verify_host_roster_file import RosterFileError, load_roster, roster_file_path
-from orchestrator.verify_runner import REMOTE_TOOL_PATH_PRELUDE
 from verify_host_observe import EnvironmentFacts, HostFacts
 
 OBSERVER = Path(__file__).with_name('verify_host_observe.py')
@@ -81,7 +81,7 @@ def _host_facts(spec: contract.HostSpec, ssh: list[str]) -> tuple[HostFacts | No
 
 
 def observe(spec: contract.HostSpec, ssh_bin: str) -> contract.Observation:
-    ssh = [ssh_bin, *contract.DISPATCHER_SSH_OPTS]
+    ssh = [ssh_bin, *SSH_BASE_OPTS]
     network = _network(spec, ssh)
     if not network.reachable:
         return contract.Observation(network=network, host=None, unobserved_reason='the host is unreachable')

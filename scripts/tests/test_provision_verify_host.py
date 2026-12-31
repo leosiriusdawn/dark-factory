@@ -171,6 +171,7 @@ def test_a_step_list_out_of_step_with_the_table_is_refused(scene: Scene, tmp_pat
     script = copy / PROVISION.name
     script.write_text(PROVISION.read_text())
     script.chmod(0o755)
+    (copy / 'remote_steps.sh').write_text((DEPLOY / 'remote_steps.sh').read_text())
     ids = [row for row in _table_ids() if row != 'network'] + ['teleport']
     (copy / CONTRACT.name).write_text(f'print({chr(10).join(ids)!r})\n')
     proc = scene.run('--list-steps', script=script)

@@ -15,12 +15,12 @@ import pytest
 import yaml
 from cli_subprocess_timeout import cli_timeout_from_env
 from orchestrator.config import GitConfig, OrchestratorConfig, VerifyCgroupMemoryConfig
+from orchestrator.gate_deployment import REMOTE_TOOL_PATH_PRELUDE, SSH_BASE_OPTS
 from orchestrator.verify_cancel import (
     WATCHDOG_HEARTBEAT_TIMEOUT_ENV,
     WATCHDOG_HEARTBEAT_TIMEOUT_SECS,
 )
 from orchestrator.verify_host_roster_file import load_roster
-from orchestrator.verify_runner import GIT_PUSH_SSH_CONFIG, REMOTE_TOOL_PATH_PRELUDE
 from stand_in_daemon import fake_tool, reaped_pid, stand_in_daemon
 from verify_host_roster_waived import with_waived
 
@@ -180,7 +180,7 @@ class TestRender:
         assert _sourced(env_file, 'DF_CHECKOUT_PATH') == [f'{tmp_path}/host/df']
         assert _sourced(env_file, 'WRAPPER_PATH') == ['/usr/local/bin/orchestrator']
         assert _sourced(env_file, 'SSH_BIN') == ['ssh']
-        assert _sourced(env_file, 'SSH_OPTS') == list(contract.DISPATCHER_SSH_OPTS)
+        assert _sourced(env_file, 'SSH_OPTS') == list(SSH_BASE_OPTS)
         assert _sourced(env_file, 'TOOL_PATH_PRELUDE') == [REMOTE_TOOL_PATH_PRELUDE]
         assert _sourced(env_file, 'PROJECT_IDS') == ['p', 'q']
         assert _sourced(env_file, 'CONFIG_PATHS') == ['/srv/host/p.yaml', '/srv/host/q.yaml']
@@ -390,10 +390,6 @@ def test_the_tracked_example_builds_a_host_spec_for_every_host() -> None:
 
 
 class TestPins:
-    def test_the_ssh_options_are_the_dispatchers(self) -> None:
-        opts = _contract().DISPATCHER_SSH_OPTS
-        assert ('-c', 'core.sshCommand=ssh ' + ' '.join(opts)) == GIT_PUSH_SSH_CONFIG
-
     def test_the_wrapper_path_line_is_the_dispatchers_prelude(self, tmp_path: Path) -> None:
         wrapper = (_rendered(tmp_path, _roster(tmp_path)) / 'wrapper.sh').read_text()
         assert f'export {REMOTE_TOOL_PATH_PRELUDE}' in wrapper.splitlines()

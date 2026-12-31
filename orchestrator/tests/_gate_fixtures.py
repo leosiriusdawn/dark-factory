@@ -19,8 +19,12 @@ from collections.abc import Awaitable, Callable
 from typing import Any
 
 from orchestrator.deployed_sha import DeployedSha
+from orchestrator.gate_deployment import SSH_BASE_OPTS, git_ssh_config
 from orchestrator.remote_gate import GateIdentity, local_gate_identity
-from orchestrator.verify_runner import GIT_PUSH_SSH_CONFIG, RemoteRunner
+from orchestrator.verify_runner import RemoteRunner
+
+# The transport options every RemoteRunner push carries.
+GIT_PUSH_SSH_CONFIG = git_ssh_config(SSH_BASE_OPTS)
 
 TEST_DEPLOYED_SHA = DeployedSha(sha='d' * 40, indeterminate=False, dirty_wire_path=False)
 TEST_DF_REMOTE = '/remote/dark-factory'

@@ -33,7 +33,13 @@ from typing import Any, ClassVar
 import pytest
 from _drift_probes import UncalledProbe
 from _flock_waiters import a_child_flock_waits_on
-from _gate_fixtures import RecordingEvents, is_tag_listing, is_tag_push, without_push_ssh_config
+from _gate_fixtures import (
+    GIT_PUSH_SSH_CONFIG,
+    RecordingEvents,
+    is_tag_listing,
+    is_tag_push,
+    without_push_ssh_config,
+)
 from _task_verify_fixtures import task_verify_spec
 from click.testing import CliRunner
 from df_pytest_isolation import read_leaked_pid
@@ -46,6 +52,7 @@ from shared.proc_group import (
 
 from orchestrator.deployed_sha import DeployedSha
 from orchestrator.event_store import EventType
+from orchestrator.gate_deployment import REMOTE_TOOL_PATH_PRELUDE
 from orchestrator.host_disk import HostDiskReading
 from orchestrator.remote_gate import (
     GATE_ROOT_MARKER,
@@ -71,8 +78,6 @@ from orchestrator.remote_gate import (
 )
 from orchestrator.verify import SIGNAL_KILL_SUMMARY_MARKER, VerifyResult, is_no_verdict_summary
 from orchestrator.verify_runner import (
-    GIT_PUSH_SSH_CONFIG,
-    REMOTE_TOOL_PATH_PRELUDE,
     DriftDetector,
     DriftVerdict,
     HostAllocator,
@@ -1067,7 +1072,7 @@ async def test_an_ensure_failure_is_classed_and_spends_no_verify(ensure, kind, s
 
 @pytest.mark.asyncio
 async def test_an_ensure_that_never_answers_is_gate(monkeypatch):
-    monkeypatch.setattr('orchestrator.verify_runner.ENSURE_CLIENT_TIMEOUT_SECS', 0.05)
+    monkeypatch.setattr('orchestrator.gate_deployment.ENSURE_CLIENT_TIMEOUT_SECS', 0.05)
 
     async def hang() -> tuple[int, str, str]:
         await asyncio.Event().wait()
@@ -1100,7 +1105,7 @@ async def test_a_push_that_never_returns_is_gate(monkeypatch, role):
     A sleeping or lost host fails well inside the bound on the batch-mode
     ssh options, with an ssh client line ('transport'); see the classify table.
     """
-    monkeypatch.setattr('orchestrator.verify_runner.ENSURE_CLIENT_TIMEOUT_SECS', 0.05)
+    monkeypatch.setattr('orchestrator.gate_deployment.ENSURE_CLIENT_TIMEOUT_SECS', 0.05)
 
     async def hang() -> tuple[int, str, str]:
         await asyncio.Event().wait()

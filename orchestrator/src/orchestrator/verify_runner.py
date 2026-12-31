@@ -62,7 +62,6 @@ from typing import (
 )
 
 from escalation.models import Escalation
-from shared.git_async import run_git
 
 from orchestrator import flake_ledger, verify, verify_known_red, verify_outcome_store
 from orchestrator.attempt_summary import AttemptSummary, attempt_summaries_from_wire
@@ -96,6 +95,16 @@ from orchestrator.env_probe_seam import (
     usable_home,
 )
 from orchestrator.event_store import EventType
+from orchestrator.gate_deployment import (
+    REFUSED_PUSH_RETRY_DELAY_SECS,
+    REMOTE_TOOL_PATH_PRELUDE,
+    SSH_BASE_OPTS,
+    GateDeployment,
+    GateUnavailable,
+    Run,
+    SshLink,
+    run_captured,
+)
 from orchestrator.host_disk import HostDiskReading, parse_host_disk_reply
 from orchestrator.known_red_wire import WireCover
 from orchestrator.leg_outcomes import leg_outcomes_from_wire, record_remote_leg_outcomes
@@ -108,7 +117,6 @@ from orchestrator.narrow_gate_evidence import remote_verdict_miss, worktree_miss
 from orchestrator.narrow_gate_plan import NarrowGateDecision
 from orchestrator.narrow_gate_wire import NarrowGateWire
 from orchestrator.remote_gate import (
-    ENSURE_CLIENT_TIMEOUT_SECS,
     REAP_STAMP,
     SHIM_REMEDY,
     EnsureReport,
@@ -118,9 +126,7 @@ from orchestrator.remote_gate import (
     ReapStampUnreadable,
     RunnerUnavailableKind,
     classify_remote_exit,
-    ensure_script_text,
     local_gate_identity,
-    parse_ensure_report,
     parse_reap_stamp,
     reap_script_text,
     reap_stamp_script_text,
@@ -159,8 +165,6 @@ from orchestrator.verify_cache.runner_report import with_cache_report
 from orchestrator.verify_cache.units.dispatch import TestUnitsAccess
 from orchestrator.verify_cancel import (
     HEARTBEAT_INTERVAL_SECS,
-    SSH_SERVER_ALIVE_COUNT_MAX,
-    SSH_SERVER_ALIVE_INTERVAL,
     WATCHDOG_HEARTBEAT_TIMEOUT_ENV,
     check_watchdog_heartbeat_timeout,
     elide_middle,
@@ -211,8 +215,6 @@ __all__ = [
     "VerifyRunnerPool",
     "run_merge_verify_on",
     "RunnerUnavailableSink",
-    "REMOTE_TOOL_PATH_PRELUDE",
-    "GIT_PUSH_SSH_CONFIG",
     "build_merge_verify_spec",
     "_module_config_from_command",
     "run_merge_verify_on_worktree",
@@ -966,6 +968,12 @@ class RunnerUnavailable(Exception):
         self.identity = identity
 
 
+def _runner_unavailable(failure: GateUnavailable) -> RunnerUnavailable:
+    """*failure* as this host's RunnerUnavailable, naming the remedy when the host shim is suspected."""
+    remedy = f'; {SHIM_REMEDY}' if shim_suspected(failure.stderr) else ''
+    return RunnerUnavailable(f'{failure}{remedy}', kind=failure.kind)
+
+
 # Where a pool or drift check reports a remote it could not use, so the merge
 # worker benches it by kind (design D6).
 RunnerUnavailableSink = Callable[[str, RunnerUnavailable], None]
@@ -1323,20 +1331,6 @@ _STDERR_ARCHIVE_TS_FMT = '%Y%m%dT%H%M%S_%fZ'
 # fallback the local merge path uses (verify.py::_archive_attempt_id).
 _MERGE_ARCHIVE_ATTEMPT_ID = 1
 
-# Shared base ssh options for all four RemoteRunner ssh argv sites (health,
-# run_merge_verify dispatch, cancel_verify, probe_clean) — kept in one place
-# so the keepalive flags can't drift apart across sites. The two keepalive
-# values themselves are imported from verify_cancel, which derives the remote
-# watchdog's deadline from them (task 4195), so the transport's dead-peer
-# verdict and the watchdog's cannot drift apart either.
-_SSH_BASE_OPTS = [
-    '-o', 'BatchMode=yes',
-    '-o', 'ConnectTimeout=10',
-    '-o', f'ServerAliveInterval={SSH_SERVER_ALIVE_INTERVAL}',
-    '-o', f'ServerAliveCountMax={SSH_SERVER_ALIVE_COUNT_MAX}',
-]
-
-
 @dataclass(frozen=True)
 class SshHealthProbe:
     """The ``ssh <opts> <target> true`` reachability probe a RemoteRunner's health() runs."""
@@ -1345,7 +1339,7 @@ class SshHealthProbe:
 
     @property
     def argv(self) -> tuple[str, ...]:
-        return ('ssh', *_SSH_BASE_OPTS, self.ssh_target, 'true')
+        return ('ssh', *SSH_BASE_OPTS, self.ssh_target, 'true')
 
 
 # Linux MAX_ARG_STRLEN less its NUL: the remote shell is handed the whole verify
@@ -1367,23 +1361,18 @@ def merge_spec_fits_one_remote_argument(spec: MergeVerifySpec) -> bool:
     quoted = shlex.quote(spec_to_json(dataclasses.replace(spec, verify_cache=None)))
     return len(quoted.encode()) + _REMOTE_COMMAND_HEADROOM_BYTES <= _MAX_REMOTE_COMMAND_BYTES
 
-# Env probes only: the dispatch sites keep _SSH_BASE_OPTS, because the
+# Env probes only: the dispatch sites keep SSH_BASE_OPTS, because the
 # verify-merge ssh child must own its connection for the heartbeat protocol.
 # The socket lives in the dispatching user's home, which always exists and is
 # not world-writable; %C makes it per host, port and user.  ssh reaps it: the
 # master exits 30s after its last session and unlinks it, and the next
 # ControlMaster=auto client replaces a stale socket a killed master left.
 _SSH_PROBE_OPTS = (
-    *_SSH_BASE_OPTS,
+    *SSH_BASE_OPTS,
     '-o', 'ControlMaster=auto',
     '-o', 'ControlPersist=30',
     '-o', 'ControlPath=~/.df-env-probe-%C',
 )
-
-# The same options for git's own ssh transport, as a `git -c` global option, so
-# a RemoteRunner push to a sleeping host fails as fast and as batch-safely as
-# its ssh commands do instead of riding ~/.ssh/config (task 6565).
-GIT_PUSH_SSH_CONFIG = ('-c', f'core.sshCommand=ssh {" ".join(_SSH_BASE_OPTS)}')
 
 # Every tag of the project checkout, to the same name on the runner's git_remote
 # (task 11840, RemoteRunner._mirror_tags).
@@ -1402,18 +1391,9 @@ _TAG_MIRROR_REFSPEC = 'refs/tags/*:refs/tags/*'
 # alarm.  See RemoteRunner.env_probe_run.
 _SSH_TRANSPORT_ERROR_RC = 255
 
-# A plain (non-login) ssh shell gets sshd's default PATH, which omits the uv
-# installer's ~/.local/bin (and its older ~/.cargo/bin).  $HOME expands on the
-# REMOTE side, so this is never passed through shlex.quote.
-REMOTE_TOOL_PATH_PRELUDE = 'PATH="$HOME/.local/bin:$HOME/.cargo/bin:$PATH"'
-
 # The env-probe master open, which also learns the remote $HOME.  Like the
 # prelude above, it is never shlex-quoted: $HOME must expand remotely.
 _ENV_PROBE_OPEN_CMD = 'printf %s "$HOME"'
-
-# How much of a failed ensure's stderr (git and uv output included) its
-# RunnerUnavailable keeps: the cause is at the end, and the message reaches an L1.
-_ENSURE_STDERR_TAIL_CHARS = 1500
 
 
 def _undotted(value: str, what: str) -> str:
@@ -1453,28 +1433,6 @@ def _safe_name_component(name: str) -> str:
     return _undotted(name, 'runner name').replace('/', '_').replace(' ', '_')
 
 
-async def _default_subprocess_run(
-    argv: list[str],
-    *,
-    cwd: str | Path | None = None,
-) -> tuple[int, str, str]:
-    """Default subprocess helper: (returncode, stdout, stderr), both streams stripped.
-
-    A thin adapter over ``shared.git_async.run_git``, which owns the
-    cancellation contract: on any interruption, including one landing
-    mid-spawn, the child's whole process group is killed and reaped (task
-    6346; this transport's former copy lacked the mid-spawn half, task 7304),
-    so a timed-out ``git push`` takes its ssh with it.  ``bounded=False``
-    because every caller imposes its own deadline and pushes are long-lived.
-    ``pin_c_locale=False`` because the child must see the dispatcher's own
-    environment: ssh forwards ``LANG``/``LC_*`` to the verify host.  A missing
-    binary or ``cwd`` surfaces as a raw ``FileNotFoundError``, which callers
-    class as transport.
-    """
-    result = await run_git(argv, cwd, bounded=False, pin_c_locale=False)
-    return (result.returncode, result.stdout, result.stderr)
-
-
 def _env_probe_local_home() -> str:
     """The local host's ``$HOME``, the one an env_probe_local_run child inherits."""
     return os.path.expanduser('~')
@@ -1509,9 +1467,9 @@ async def env_probe_local_run(
     *,
     cwd: str | Path | None = None,
 ) -> tuple[int, str, str]:
-    """LOCAL env-probe seam — :func:`_default_subprocess_run` under the VERIFY env.
+    """LOCAL env-probe seam — :func:`run_captured` under the VERIFY env.
 
-    Same contract as ``_default_subprocess_run`` — ``(argv, *, cwd=None) ->
+    Same contract as ``run_captured`` — ``(argv, *, cwd=None) ->
     (rc, stdout, stderr)`` with both streams decoded and stripped, and a raw
     OSError for an absent binary (``_probe_run_safe`` normalises that to
     rc=127, unchanged) — differing only in WHERE it runs: the env comes from
@@ -1522,7 +1480,7 @@ async def env_probe_local_run(
     systemd as ``uv run --frozen --project orchestrator ...``
     (``scripts/orchestrator-dark-factory.service``), and ``/proc/<pid>/environ``
     of the live unit carries ``VIRTUAL_ENV=<root>/.venv`` with PATH fronted by
-    ``<root>/.venv/bin``.  ``_default_subprocess_run`` passes no ``env=`` at
+    ``<root>/.venv/bin``.  ``run_captured`` passes no ``env=`` at
     all, so a probe issued through it inherits that verbatim and a bare
     ``python3`` resolves ``<root>/.venv/bin/python3`` — Python 3.13.9 on this
     workstation — while ``/usr/bin/python3`` is 3.12.3.  Every REAL local
@@ -1583,10 +1541,6 @@ async def env_probe_local_run(
 #: reused descriptor.
 HEARTBEAT_STOP_JOIN_SECS: float = 5.0
 
-#: Pause before the one plain retry of a refused push that may have lost a ref
-#: lock race to another role (``RemoteRunner.publish_sha``, ``RemoteRunner._mirror_tags``).
-_REFUSED_PUSH_RETRY_DELAY_SECS: float = 1.0
-
 
 async def _default_ssh_heartbeat_run(
     argv: list[str],
@@ -1595,11 +1549,11 @@ async def _default_ssh_heartbeat_run(
     heartbeat_interval: float = HEARTBEAT_INTERVAL_SECS,
     start_heartbeat=start_stdin_heartbeat,
 ) -> tuple[int, str, str]:
-    """Default ssh-dispatch subprocess helper — like :func:`_default_subprocess_run`,
+    """Default ssh-dispatch subprocess helper — like :func:`run_captured`,
     plus a stdin heartbeat (connection-death protocol, PRD §8.1).
 
     Opens *argv* on the read end of a pipe this coroutine owns (unlike
-    :func:`_default_subprocess_run`, whose stdin is unset/inherited) and beats
+    :func:`run_captured`, whose stdin is unset/inherited) and beats
     one ``verify_cancel.HEARTBEAT_TOKEN`` down the write end every
     *heartbeat_interval* seconds for the full duration of the call.  This is
     the dispatcher half of the connection-death protocol: the remote
@@ -1619,7 +1573,7 @@ async def _default_ssh_heartbeat_run(
     would put the write back on the very loop whose stalls are the defect.
 
     That raw stdin fd is also why this keeps its own spawn instead of adapting
-    ``shared.git_async.run_git`` as :func:`_default_subprocess_run` does:
+    ``shared.git_async.run_git`` as :func:`run_captured` does:
     ``run_git`` only feeds a one-shot ``input_text`` through ``communicate()``
     and then closes stdin.  So its kill-the-group-on-cancel contract does not
     cover this child.  A cancelled dispatch is ended by the connection-death
@@ -1955,9 +1909,6 @@ class RemoteRunner:
         # Task 6565: the commit this process's wire path was imported from, the
         # sha every gate this runner uses is built from.
         self.deployed_sha = deployed_sha
-        self._gate_bin = posixpath.join(
-            gate_checkouts_path, deployed_sha.sha, '.venv', 'bin', 'orchestrator',
-        )
         resolved_checkout = code_checkout if code_checkout is not None else resolve_code_checkout()
         if resolved_checkout is None:
             raise ValueError(
@@ -1968,7 +1919,12 @@ class RemoteRunner:
         # The sha the last successful ensure found or built, for runner_stale's
         # remote_head when a later ensure has to build again.
         self._ensured_sha: str | None = None
-        self._run = run if run is not None else _default_subprocess_run
+        self._run: Run = run if run is not None else run_captured
+        self._link = SshLink(ssh_host=ssh_host, run=self._run)
+        self._gate = GateDeployment(
+            link=self._link, source=df_remote_checkout, root=gate_checkouts_path,
+            sha=deployed_sha.sha, code_checkout=resolved_checkout,
+        )
         # γ: connection-death heartbeat-watchdog (PRD §8.1). The ssh dispatch is
         # load-bearing (it's the call that blocks for the whole remote build), so
         # it is routed through a PARALLEL self._ssh_run seam rather than overloading
@@ -2038,10 +1994,9 @@ class RemoteRunner:
     ) -> EnsureReport:
         """Make the remote hold a ready gate of the deployed sha that answers this process's identity.
 
-        Publishes the sha (:meth:`publish_sha`), then runs
-        ``remote_gate/ensure-gate.sh`` over ssh in one round trip bounded by
-        ``ENSURE_CLIENT_TIMEOUT_SECS``, and compares the identity the gate
-        reports with this process's own (design D2/D3).  Every failure raises
+        Publishes the sha (:meth:`publish_sha`), has the host build or find its
+        gate (``gate_deployment.py::GateDeployment.ensure``), and compares the
+        identity the gate reports with this process's own (design D2/D3).  Every failure raises
         RunnerUnavailable before any verify is spent: a failed command is classed
         by ``classify_remote_exit``; a timeout or a malformed reply is 'gate'; an
         identity mismatch is 'wire_shape' carrying both identities.  When the
@@ -2049,7 +2004,10 @@ class RemoteRunner:
         (kind 'gate_checkout') are emitted to the None-safe *event_store*.
         """
         await self.publish_sha()
-        report = self._parse_ensure_reply(await self._run_ensure_script())
+        try:
+            report = await self._gate.ensure()
+        except GateUnavailable as exc:
+            raise _runner_unavailable(exc) from exc
         pair = GateIdentityPair(
             local=local_gate_identity(self.deployed_sha.sha), remote=report.identity,
         )
@@ -2063,30 +2021,13 @@ class RemoteRunner:
     async def publish_sha(self) -> None:
         """Push the deployed sha to the remote source repo as ``refs/gate/<sha>`` (design D2).
 
-        The push names the remote by URL, so it reaches the Dark-Factory repo
-        the gates are cloned from whatever this runner's project remote is, and
-        it delivers a sha origin has never seen.  Near-free when the remote
-        already holds the objects.
-
-        ensure-gate.sh deletes ``refs/gate/<sha>`` after every ensure, so two
-        roles publishing one sha collide on ``cannot lock ref`` (classed gate).
-        A non-transport failure is retried once: the retry finds the ref present
-        or absent, and a real refusal fails twice.
+        The push reaches the Dark-Factory repo the gates are cloned from,
+        whatever this runner's project remote is.
         """
-        sha = self.deployed_sha.sha
-        target = f'{self._ssh_host}:{self._df_remote_checkout}'
-        refspec = f'{sha}:refs/gate/{sha}'
         try:
-            await self._push(target, refspec, cwd=self._code_checkout)
-        except RunnerUnavailable as exc:
-            if exc.kind == 'transport':
-                raise
-            logger.info(
-                'RemoteRunner %r: publish of gate sha %s refused, retrying once: %s',
-                self.name, sha, exc,
-            )
-            await asyncio.sleep(_REFUSED_PUSH_RETRY_DELAY_SECS)
-            await self._push(target, refspec, cwd=self._code_checkout)
+            await self._gate.publish()
+        except GateUnavailable as exc:
+            raise _runner_unavailable(exc) from exc
 
     async def launch_remote_reapers(self) -> ReapReading | None:
         """Read the remote's gate reap stamp, then launch both remote reapers detached; never raises.
@@ -2115,7 +2056,7 @@ class RemoteRunner:
         )
         try:
             async with asyncio.timeout(_SSH_PROBE_TIMEOUT_SECS):
-                rc, stdout, stderr = await self._run(['ssh', *_SSH_BASE_OPTS, self._ssh_host, remote_cmd])
+                rc, stdout, stderr = await self._run(self._link.argv(remote_cmd))
         except OSError as exc:
             logger.warning('RemoteRunner %r: remote reapers launch failed: %r', self.name, exc)
             return None
@@ -2139,73 +2080,11 @@ class RemoteRunner:
         return shlex.join(['env', f'GATE_ROOT={self._gate_root}', 'bash', '-c', script_text, name])
 
     async def _push(self, target: str, *push_args: str, cwd: str | Path) -> None:
-        """``git push <target> <push_args...>`` over the bounded ssh transport, or raise RunnerUnavailable.
-
-        Every RemoteRunner push goes through here.  A failure is classed on the
-        push channel.  The ssh options make an unreachable or lost host fail
-        within about a minute with an ssh client line ('transport'), so a push
-        still running after ``ENSURE_CLIENT_TIMEOUT_SECS`` has a live session to
-        a host whose receive-pack or hook hung: 'gate', as for ensure-gate's own
-        timeout.
-        """
-        argv = ['git', *GIT_PUSH_SSH_CONFIG, 'push', target, *push_args]
-        pushed = ' '.join(push_args)
+        """``git push <target> <push_args...>`` over the bounded ssh transport, or raise RunnerUnavailable."""
         try:
-            async with asyncio.timeout(ENSURE_CLIENT_TIMEOUT_SECS):
-                rc, _, stderr = await self._run(argv, cwd=cwd)
-        except TimeoutError as exc:
-            # BEFORE the OSError clause: TimeoutError subclasses OSError.
-            raise RunnerUnavailable(
-                f'git push {target} {pushed} exceeded {ENSURE_CLIENT_TIMEOUT_SECS}s '
-                'on a reached host',
-                kind='gate',
-            ) from exc
-        except OSError as exc:
-            raise RunnerUnavailable(
-                f'git push spawn failed: {exc}', kind=classify_remote_exit(None),
-            ) from exc
-        if rc != 0:
-            raise RunnerUnavailable(
-                f'git push {target} {pushed} failed (rc={rc}): {stderr}',
-                kind=classify_remote_exit(rc, stderr, channel='git_push'),
-            )
-
-    async def _run_ensure_script(self) -> str:
-        """Run ensure-gate.sh on the remote and return its stdout, or raise RunnerUnavailable."""
-        script = ' '.join(shlex.quote(a) for a in (
-            'env', f'GATE_ROOT={self._gate_root}', f'SHA={self.deployed_sha.sha}',
-            f'SOURCE={self._df_remote_checkout}', 'bash', '-c', ensure_script_text(), 'ensure-gate',
-        ))
-        argv = ['ssh', *_SSH_BASE_OPTS, self._ssh_host, f'{REMOTE_TOOL_PATH_PRELUDE} {script}']
-        try:
-            async with asyncio.timeout(ENSURE_CLIENT_TIMEOUT_SECS):
-                rc, stdout, stderr = await self._run(argv)
-        except TimeoutError as exc:
-            # BEFORE the OSError clause: TimeoutError subclasses OSError.
-            raise RunnerUnavailable(
-                f'ensure-gate on {self._ssh_host!r} exceeded {ENSURE_CLIENT_TIMEOUT_SECS}s',
-                kind='gate',
-            ) from exc
-        except OSError as exc:
-            raise RunnerUnavailable(
-                f'ssh spawn failed: {exc}', kind=classify_remote_exit(None),
-            ) from exc
-        if rc != 0:
-            remedy = f'; {SHIM_REMEDY}' if shim_suspected(stderr) else ''
-            raise RunnerUnavailable(
-                f'ensure-gate on {self._ssh_host!r} exited {rc}{remedy}: '
-                f'{stderr[-_ENSURE_STDERR_TAIL_CHARS:]}',
-                kind=classify_remote_exit(rc),
-            )
-        return stdout
-
-    def _parse_ensure_reply(self, stdout: str) -> EnsureReport:
-        try:
-            return parse_ensure_report(stdout)
-        except GateReplyError as exc:
-            raise RunnerUnavailable(
-                f'ensure-gate on {self._ssh_host!r} gave a malformed reply: {exc}', kind='gate',
-            ) from exc
+            await self._link.push(target, *push_args, cwd=cwd)
+        except GateUnavailable as exc:
+            raise _runner_unavailable(exc) from exc
 
     def _handshake_mismatch_text(self, pair: GateIdentityPair) -> str:
         remedy = f'; {SHIM_REMEDY}' if shim_suspected('', pair) else ''
@@ -2249,7 +2128,7 @@ class RemoteRunner:
         when shlex has to quote it.  The host shim keeps its PATH and its
         invocation log (design D3).
         """
-        environment = {'ORCH_GATE_BIN': self._gate_bin, **(assignments or {})}
+        environment = {'ORCH_GATE_BIN': self._gate.binary, **(assignments or {})}
         argv = ['env', *(f'{name}={value}' for name, value in environment.items()), 'orchestrator', *args]
         return ' '.join(shlex.quote(a) for a in argv)
 
@@ -2288,7 +2167,7 @@ class RemoteRunner:
         )
         try:
             async with asyncio.timeout(_SSH_PROBE_TIMEOUT_SECS):
-                rc, stdout, stderr = await self._run(['ssh', *_SSH_BASE_OPTS, self._ssh_host, remote_cmd])
+                rc, stdout, stderr = await self._run(self._link.argv(remote_cmd))
         except (OSError, TimeoutError) as exc:
             logger.warning('RemoteRunner %r: host-disk probe failed: %r', self.name, exc)
             return None
@@ -2628,7 +2507,7 @@ class RemoteRunner:
         if refused is None:
             return
         logger.info('RemoteRunner %r: tag mirror push refused, retrying once: %s', self.name, refused)
-        await asyncio.sleep(_REFUSED_PUSH_RETRY_DELAY_SECS)
+        await asyncio.sleep(REFUSED_PUSH_RETRY_DELAY_SECS)
         refused = await self._refused_tag_push()
         if refused is None:
             return
@@ -2748,7 +2627,7 @@ class RemoteRunner:
         ssh_t0 = time.monotonic()
         try:
             ssh_rc, ssh_stdout, ssh_stderr = await self._ssh_run(
-                ['ssh', *_SSH_BASE_OPTS, self._ssh_host, remote_cmd],
+                self._link.argv(remote_cmd),
             )
         except OSError as exc:
             raise RunnerUnavailable(
@@ -3151,7 +3030,7 @@ class RemoteRunner:
 
         Once the verify ssh has started it issues, through the gate binary
         (design D3):
-            ssh <_SSH_BASE_OPTS> <host>
+            ssh <SSH_BASE_OPTS> <host>
                 env ORCH_GATE_BIN=<gate bin> orchestrator cancel-verify
                     --request-id <id> [--config <path>]
 
@@ -3176,7 +3055,7 @@ class RemoteRunner:
         ])
         try:
             rc, _, _ = await self._run(
-                ['ssh', *_SSH_BASE_OPTS, self._ssh_host, remote_cmd]
+                self._link.argv(remote_cmd)
             )
             return rc
         except OSError:
@@ -3203,7 +3082,7 @@ class RemoteRunner:
         pattern = remote_verify_process_pattern(request_id)
         try:
             rc, _, _ = await self._run(
-                ['ssh', *_SSH_BASE_OPTS, self._ssh_host, f'pgrep -f {shlex.quote(pattern)}'],
+                self._link.argv(f'pgrep -f {shlex.quote(pattern)}'),
             )
             return rc == 1
         except Exception:
@@ -3270,7 +3149,7 @@ class RemoteRunner:
     async def _probe_ssh(self, remote_cmd: str) -> tuple[int, str, str]:
         """One bounded probe-option ssh; every transport failure is RunnerUnavailable.
 
-        ``self._run`` defaults to :func:`_default_subprocess_run`, which RETURNS
+        ``self._run`` defaults to :func:`run_captured`, which RETURNS
         ssh's own rc=255 for an unreachable host rather than raising.  Recorded
         verbatim, a sleeping laptop would read as total env skew, so rc=255, a
         spawn OSError and a hang past ``_SSH_PROBE_TIMEOUT_SECS`` (ConnectTimeout
@@ -3983,7 +3862,7 @@ _PROBE_TIMEOUT_SECS = 30.0
 # deterministically surface as RunnerUnavailable (-> INCONCLUSIVE) rather than
 # as a recorded '<unavailable rc=124>' compared against a real local version,
 # which would read as env divergence and file a false L1 against a slow link.
-# ssh's own ConnectTimeout=10 in _SSH_BASE_OPTS bounds only the HANDSHAKE; a
+# ssh's own ConnectTimeout=10 in SSH_BASE_OPTS bounds only the HANDSHAKE; a
 # connection that establishes and then hangs is bounded by this and nothing
 # else.  RemoteRunner.env_probe_run's master open gets its own bound of this
 # size, separate from every probe's, so no single adapter call can exceed it.
@@ -4662,7 +4541,7 @@ class DriftDetector:
             Injected local run seam.  None uses :func:`env_probe_local_run` —
             the VERIFY seam (``verify._target_subprocess_env``, cwd ``$HOME``),
             deliberately not ``capture_env_fingerprint``'s own
-            ``_default_subprocess_run`` default, which would inherit the
+            ``run_captured`` default, which would inherit the
             daemon's ``uv run`` venv activation and report the daemon's
             interpreter instead of the host's.
         dimensions:
@@ -4770,7 +4649,7 @@ class DriftDetector:
                 include_toolchain=include_toolchain,
             )
             local_seam = EnvProbeSeam(
-                # NOT _default_subprocess_run: that is a bare
+                # NOT run_captured: that is a bare
                 # create_subprocess_exec with no env=, so it would probe under
                 # the orchestrator daemon's venv activation rather than under
                 # the verify environment.  See env_probe_local_run.
@@ -5115,10 +4994,10 @@ async def capture_sccache_stats(
     ----------
     run:
         Injected async callable ``(argv, *, cwd=None) -> (rc, stdout, stderr)``.
-        Defaults to ``_default_subprocess_run`` for local capture; pass an
+        Defaults to ``run_captured`` for local capture; pass an
         ssh-wrapping adapter for remote capture.
     """
-    _run = run if run is not None else _default_subprocess_run
+    _run = run if run is not None else run_captured
     rc, stdout, _ = await _run(['sccache', '--show-stats'])
     stats = parse_sccache_stats(stdout)
     if rc != 0:

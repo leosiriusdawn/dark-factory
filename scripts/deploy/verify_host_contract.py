@@ -36,26 +36,16 @@ import verify_host_observe
 import verify_host_reference
 import yaml
 from orchestrator.config import GitConfig, VerifyRunnerConfig
-from orchestrator.verify_cancel import (
-    SSH_SERVER_ALIVE_COUNT_MAX,
-    SSH_SERVER_ALIVE_INTERVAL,
-    WATCHDOG_HEARTBEAT_TIMEOUT_SECS,
-)
+from orchestrator.gate_deployment import REMOTE_TOOL_PATH_PRELUDE, SSH_BASE_OPTS
+from orchestrator.verify_cancel import WATCHDOG_HEARTBEAT_TIMEOUT_SECS
 from orchestrator.verify_host_roster_file import (
     Roster,
     RosterFileError,
     load_roster,
     roster_file_path,
 )
-from orchestrator.verify_runner import REMOTE_TOOL_PATH_PRELUDE
 from verify_host_observe import EnvironmentFacts, HostFacts
 
-DISPATCHER_SSH_OPTS = (
-    '-o', 'BatchMode=yes',
-    '-o', 'ConnectTimeout=10',
-    '-o', f'ServerAliveInterval={SSH_SERVER_ALIVE_INTERVAL}',
-    '-o', f'ServerAliveCountMax={SSH_SERVER_ALIVE_COUNT_MAX}',
-)
 DEFAULT_WRAPPER_PATH = '/usr/local/bin/orchestrator'
 SETUP_BWRAP = 'orchestrator/scripts/setup-bwrap.sh'
 WRAPPER_PATH_ENV = 'VERIFY_HOST_WRAPPER_PATH'
@@ -256,7 +246,7 @@ def render_host_env(spec: HostSpec, reference: EnvironmentFacts | None, ssh_bin:
         **(_reference_scalars(reference) if reference is not None else {}),
     }
     arrays = {
-        'SSH_OPTS': DISPATCHER_SSH_OPTS,
+        'SSH_OPTS': SSH_BASE_OPTS,
         'PROJECT_IDS': tuple(project.project_id for project in spec.projects),
         'CONFIG_PATHS': tuple(project.config_path for project in spec.projects),
         'PROJECT_ROOTS': tuple(project.project_root for project in spec.projects),
@@ -360,7 +350,7 @@ def _on_host_facts(judge: HostJudge) -> Judge:
 
 
 def _network_needed(reference: EnvironmentFacts, spec: HostSpec) -> str:
-    return f'ssh {" ".join(DISPATCHER_SSH_OPTS)} {spec.ssh_host} true exits 0; its host key in known_hosts'
+    return f'ssh {" ".join(SSH_BASE_OPTS)} {spec.ssh_host} true exits 0; its host key in known_hosts'
 
 
 def _network(observation: Observation, reference: EnvironmentFacts, spec: HostSpec) -> Finding:

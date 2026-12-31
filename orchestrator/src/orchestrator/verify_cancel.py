@@ -976,13 +976,9 @@ def remove_lock_holder_pgid(worktree_base: Path) -> None:
 # keeps the session alive and is unaffected. Values are chosen well inside the
 # remote verify timeout budget.
 #
-# They live HERE, rather than beside ``_SSH_BASE_OPTS`` in verify_runner.py
-# where they were defined until task 4195, because this module now derives the
-# watchdog's deadline from them — and verify_runner imports one-way from here
-# (the direction named in this module's §"Self-kill report"), so deriving in
-# the other direction would be a circular import. verify_runner re-exports both
-# names and keeps interpolating them into ``_SSH_BASE_OPTS``, so all four ssh
-# argv sites are unaffected.
+# They live HERE, rather than beside ``gate_deployment.py::SSH_BASE_OPTS``,
+# which interpolates them, because this module derives the watchdog's deadline
+# from them (task 4195) and gate_deployment imports one-way from here.
 SSH_SERVER_ALIVE_INTERVAL: int = 15
 SSH_SERVER_ALIVE_COUNT_MAX: int = 4
 

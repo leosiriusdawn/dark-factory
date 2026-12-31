@@ -2851,7 +2851,7 @@ class TestWatchdogTimeoutDerivedFromTransport:
         (``is``) and said it proved verify_runner "does not keep a second
         copy": 15 and 4 both sit inside CPython's small-int cache, so two
         independently written literals ARE identical and a re-introduced
-        ``SSH_SERVER_ALIVE_INTERVAL = 15`` in verify_runner would have left it
+        ``SSH_SERVER_ALIVE_INTERVAL = 15`` in gate_deployment would have left it
         green — it would have regained its advertised strength only if a future
         retune happened to push a value past 256.
 
@@ -2860,7 +2860,7 @@ class TestWatchdogTimeoutDerivedFromTransport:
         agreeing with the deadline the remote waits out. Equality catches that
         at the drift.
 
-        An argv-level check — that verify_runner's private ``_SSH_BASE_OPTS``
+        An argv-level check — that gate_deployment's ``SSH_BASE_OPTS``
         interpolates verify_cancel's pair — was considered and deliberately not
         made. It would be exactly as blind to a same-valued second copy (such a
         copy renders identical flags), so it detects nothing this does not,
@@ -2870,10 +2870,10 @@ class TestWatchdogTimeoutDerivedFromTransport:
         is covered on its own side of the boundary by
         ``test_verify_runner.py::test_all_four_sites_carry_identical_keepalive_flags``.
         """
-        from orchestrator import verify_cancel, verify_runner
+        from orchestrator import gate_deployment, verify_cancel
 
-        assert verify_runner.SSH_SERVER_ALIVE_INTERVAL == verify_cancel.SSH_SERVER_ALIVE_INTERVAL
-        assert verify_runner.SSH_SERVER_ALIVE_COUNT_MAX == verify_cancel.SSH_SERVER_ALIVE_COUNT_MAX
+        assert gate_deployment.SSH_SERVER_ALIVE_INTERVAL == verify_cancel.SSH_SERVER_ALIVE_INTERVAL
+        assert gate_deployment.SSH_SERVER_ALIVE_COUNT_MAX == verify_cancel.SSH_SERVER_ALIVE_COUNT_MAX
 
         # ...and the deadline the remote waits out, from those same two names.
         assert verify_cancel.WATCHDOG_HEARTBEAT_TIMEOUT_SECS == (

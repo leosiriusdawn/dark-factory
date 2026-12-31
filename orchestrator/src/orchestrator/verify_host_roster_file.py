@@ -6,15 +6,15 @@ orchestrator.config.VerifyRunnerConfig, which every consumer validates through.
 """
 
 import re
-from collections.abc import Hashable, Mapping
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
 
-import yaml
 from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, ValidationError, field_validator
 
 from orchestrator.operator_config_home import operator_config_dir
+from orchestrator.roster_document import RosterDocumentError, read_roster_document, validation_text
 
 ROSTER_FILE_ENV = 'ORCH_VERIFY_HOSTS_FILE'
 
@@ -150,54 +150,13 @@ def _runner(name: str, host: RosterHost, project: RosterProject) -> RosterRunner
     )
 
 
-_YAML_MERGE_TAG = 'tag:yaml.org,2002:merge'
-
-
-class _UniqueKeyLoader(yaml.SafeLoader):
-    """SafeLoader that refuses a repeated mapping key instead of keeping the last one.
-
-    A merge key (`<<: *anchor`) is not a repeated key: SafeLoader flattens it,
-    and an explicit key overrides a merged one as YAML specifies.
-    """
-
-    def construct_mapping(self, node: yaml.MappingNode, deep: bool = False) -> dict[Hashable, Any]:
-        seen: set[Hashable] = set()
-        for key_node, _ in node.value:
-            if key_node.tag == _YAML_MERGE_TAG:
-                continue
-            key = self.construct_object(key_node, deep=deep)
-            if isinstance(key, Hashable) and key in seen:
-                raise yaml.constructor.ConstructorError(
-                    'while constructing a mapping', node.start_mark,
-                    f'found duplicate key {key!r}', key_node.start_mark,
-                )
-            seen.add(key)
-        return super().construct_mapping(node, deep=deep)
-
-
 def load_roster(path: Path) -> Roster:
     """Parse the roster at *path*; an absent file is an empty roster, anything unreadable raises."""
     try:
-        text = path.read_text()
-    except FileNotFoundError:
-        return Roster.from_document({}, path)
-    except OSError as exc:
-        raise RosterFileError(f'{path}: cannot read the roster file: {exc}') from exc
+        document = read_roster_document(path)
+    except RosterDocumentError as exc:
+        raise RosterFileError(str(exc)) from exc
     try:
-        document = yaml.load(text, Loader=_UniqueKeyLoader)
-    except yaml.YAMLError as exc:
-        raise RosterFileError(f'{path}: not valid YAML: {exc}') from exc
-    if not document:
-        raise RosterFileError(f'{path}: the roster file is empty; delete it to declare no hosts')
-    if not isinstance(document, dict):
-        raise RosterFileError(f'{path}: the top level must be a mapping, got {type(document).__name__}')
-    try:
-        return Roster.from_document(document, path)
+        return Roster.from_document({} if document is None else document, path)
     except ValidationError as exc:
-        raise RosterFileError(f'{path}: {_render(exc)}') from exc
-
-
-def _render(exc: ValidationError) -> str:
-    return '; '.join(
-        f"{'.'.join(str(part) for part in error['loc'])}: {error['msg']}" for error in exc.errors()
-    )
+        raise RosterFileError(f'{path}: {validation_text(exc)}') from exc
