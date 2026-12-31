@@ -2,16 +2,25 @@
 
 It passes on what ``encode_frame`` would write for each frame it reads, so a
 connection without faults carries the same bytes as one without a relay.
+
+Run as a program it is the far end of a fake ssh: it starts the worker and
+relays its own stdin and stdout to it. ``RelayedWorkers`` is what a test tells
+it, and what it tells the test.
 """
 
 from __future__ import annotations
 
 import asyncio
 import contextlib
+import json
+import os
+import subprocess
+import sys
 from collections import Counter
 from collections.abc import Awaitable, Callable, Sequence
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from enum import StrEnum
+from pathlib import Path
 from typing import NamedTuple, TypeAlias
 
 from orchestrator.agent_protocol import (
@@ -23,7 +32,7 @@ from orchestrator.agent_protocol import (
     encode_frame,
 )
 
-__all__ = ['Fate', 'FrameFault', 'FrameRelay', 'Ends']
+__all__ = ['Ends', 'Fate', 'FrameFault', 'FrameRelay', 'RelayedWorkers']
 
 
 class Fate(StrEnum):
@@ -77,8 +86,8 @@ class FrameRelay:
         self._sent: Counter[tuple[Side, str]] = Counter()
         self._policy = TransportPolicy()
 
-    async def run(self, controller: Ends, worker: Ends) -> None:
-        """Relay until both have hung up, or a fault cuts the connection for both."""
+    async def run(self, controller: Ends, worker: Ends) -> bool:
+        """Relay until both have hung up, or a fault cuts the connection for both, which returns False."""
         pumps = {
             asyncio.create_task(self._pump(Side.CONTROLLER, controller.reader, worker.writer)),
             asyncio.create_task(self._pump(Side.WORKER, worker.reader, controller.writer)),
@@ -86,8 +95,10 @@ class FrameRelay:
         try:
             done, _ = await asyncio.wait(pumps, return_when=asyncio.FIRST_EXCEPTION)
             for pump in done:
-                with contextlib.suppress(_Cut):
-                    pump.result()
+                pump.result()
+            return True
+        except _Cut:
+            return False
         finally:
             for pump in pumps:
                 pump.cancel()
@@ -120,3 +131,68 @@ class FrameRelay:
                 end = {Fate.CUT_BEFORE: 0, Fate.CUT_WITHIN: len(encoded) // 2, Fate.CUT_AFTER: len(encoded)}[cut]
                 writer.write(encoded[:end])
                 raise _Cut
+
+
+@dataclass(frozen=True)
+class RelayedWorkers:
+    """The connections of one host: the faults each one meets, and the processes behind it."""
+
+    state: Path
+
+    def plan(self, *faults: Sequence[FrameFault]) -> None:
+        """What goes wrong on the first connection, on the second and so on."""
+        self.state.mkdir(exist_ok=True)
+        (self.state / 'faults.json').write_text(json.dumps([[asdict(fault) for fault in each] for each in faults]))
+
+    def workers(self) -> list[int]:
+        return self._pids('worker')
+
+    def relays(self) -> list[int]:
+        """The process that stands for ssh on each connection."""
+        return self._pids('relay')
+
+    def stderr(self) -> str:
+        """What every worker wrote to its stderr."""
+        return ''.join(log.read_text() for log in sorted(self.state.glob('*.stderr')))
+
+    def _pids(self, kind: str) -> list[int]:
+        return [int(recorded.read_text()) for recorded in sorted(self.state.glob(f'*.{kind}'))]
+
+    async def connect(self, command: Sequence[str]) -> int:
+        """Relay this process's stdin and stdout to *command*, and return the exit status ssh would have.
+
+        The worker leads a session of its own, so it outlives this process as
+        a remote one outlives the ssh client.
+        """
+        self.state.mkdir(exist_ok=True)
+        number = len(self.workers())
+        planned = self.state / 'faults.json'
+        plan = json.loads(planned.read_text()) if planned.exists() else []
+        faults = [
+            FrameFault(Side(each['sender']), each['kind'], Fate(each['fate']), each['nth'])
+            for each in (plan[number] if number < len(plan) else [])]
+        to_worker, from_worker = os.pipe(), os.pipe()
+        with (self.state / f'{number}.stderr').open('wb') as stderr:
+            worker = subprocess.Popen(
+                command, stdin=to_worker[0], stdout=from_worker[1], stderr=stderr, start_new_session=True)
+        os.close(to_worker[0])
+        os.close(from_worker[1])
+        (self.state / f'{number}.relay').write_text(str(os.getpid()))
+        (self.state / f'{number}.worker').write_text(str(worker.pid))
+        ended = await FrameRelay(faults).run(
+            await _over_pipes(read_fd=0, write_fd=1), await _over_pipes(read_fd=from_worker[0], write_fd=to_worker[1]))
+        return await asyncio.to_thread(worker.wait) if ended else 255
+
+
+async def _over_pipes(*, read_fd: int, write_fd: int) -> Ends:
+    loop = asyncio.get_running_loop()
+    reader = asyncio.StreamReader()
+    await loop.connect_read_pipe(
+        lambda: asyncio.StreamReaderProtocol(reader), os.fdopen(read_fd, 'rb', buffering=0))
+    transport, protocol = await loop.connect_write_pipe(
+        lambda: asyncio.StreamReaderProtocol(asyncio.StreamReader()), os.fdopen(write_fd, 'wb', buffering=0))
+    return Ends(reader, asyncio.StreamWriter(transport, protocol, None, loop))
+
+
+if __name__ == '__main__':
+    sys.exit(asyncio.run(RelayedWorkers(Path(sys.argv[1])).connect(sys.argv[2:])))
