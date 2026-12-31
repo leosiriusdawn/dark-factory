@@ -178,11 +178,15 @@ class AgentChannel:
                 case Status(phase=phase) if phase in ONCE_SEALED:
                     raise NoAnswer(f'the attempt was {phase} on another connection before this start')
 
+    async def tell_to_stop(self, reason: str) -> None:
+        """Tell the worker to end the attempt, and wait for nothing."""
+        await self._send(Cancel, reason=reason)
+
     async def cancel(self, reason: str) -> bool:
         """Have the worker end the attempt; False if it is not sealed within ``probe_secs``, and may still run."""
         try:
             async with self._within(self._policy.probe_secs, 'end the attempt'):
-                await self._send(Cancel, reason=reason)
+                await self.tell_to_stop(reason)
                 while True:
                     answer = await self._until(Status, Seal)
                     if isinstance(answer, Seal) or answer.phase in ONCE_SEALED:
@@ -245,7 +249,7 @@ class AgentChannel:
 
     async def _receive(self) -> Received:
         """The worker's next frame that is not a tool call: those are answered beside whoever reads."""
-        while (received := await self._stream.receive()) is not None:
+        while (received := await self._next_frame()) is not None:
             match received.frame:
                 case Fault(code=code, detail=detail):
                     raise ProtocolViolation(code, f'the worker refused: {detail}')
@@ -254,6 +258,14 @@ class AgentChannel:
                 case _:
                     return received
         raise WorkerHungUp('the worker hung up')
+
+    async def _next_frame(self) -> Received | None:
+        try:
+            return await self._stream.receive()
+        except ProtocolViolation as violation:
+            if violation.code is FaultCode.TRUNCATED:
+                raise WorkerHungUp(f'the connection was lost: {violation.detail}') from violation
+            raise
 
     def _take_call(self, call: ToolCall) -> None:
         if self._tools is None:

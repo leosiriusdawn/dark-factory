@@ -316,6 +316,18 @@ class TestAConnectionThatIsLost:
 
         assert isinstance(lost.value, ConnectionError)
 
+    async def test_one_that_was_lost_within_a_frame_is_one_that_hung_up(self) -> None:
+        policy = TransportPolicy()
+        near, raw = socket.socketpair()
+        ours = FrameStream(*await asyncio.open_connection(sock=near), side=Side.CONTROLLER, policy=policy)
+        raw.sendall(encode_frame(Heartbeat(request=RequestRef.of(_SPEC), sequence=1), policy)[:-1])
+        raw.close()
+
+        async with conversation(ours, _leased(_SPEC)) as channel:
+            with pytest.raises(WorkerHungUp, match='into a frame'):
+                await channel.next()
+        await ours.close()
+
     @pytest.mark.timing(reason='the lease running out is the behaviour under test')
     async def test_a_worker_that_fell_silent_is_told_apart(self) -> None:
         async with _played(review_spec(), TransportPolicy(heartbeat_secs=0.05, lease_secs=0.2)) as (channel, _):

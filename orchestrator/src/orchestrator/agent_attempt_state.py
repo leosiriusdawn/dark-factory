@@ -182,6 +182,8 @@ class FenceReason(StrEnum):
     DRAIN_TIMEOUT = 'drain_timeout'
     REVOKED = 'revoked'
     CONTROLLER_RESTARTED = 'controller_restarted'
+    DELIVERY_FAILED = 'delivery_failed'
+    """The result could not be checked or stored on the workstation."""
 
 
 class HoldReason(StrEnum):
@@ -409,9 +411,7 @@ class ResultSealed(AttemptEvent):
         _require_equal(record, 'request', self.request, record.ref)
         _require_equal(record, 'input_digest', self.input_digest, record.pins.input_digest)
         _require_equal(record, 'base_sha', self.base_sha, record.pins.base_sha)
-        if record.sealed is not None:
-            _require_equal(
-                record, 'manifest_digest', self.manifest_digest, record.sealed.event.manifest_digest)
+        record.require_same_seal(self.manifest_digest)
         if self.never_launched and record.started_at is not None:
             raise record.refusal(
                 Refusal.MISMATCH,
@@ -800,6 +800,11 @@ class AttemptRecord(ContractRecord):
         _require_equal(self, 'machine_id', worker.machine_id, self.host.machine_id)
         _require_equal(self, 'principal', worker.principal, self.host.principal)
         _require_equal(self, 'factory_sha', worker.factory_sha, self.pins.factory_sha)
+
+    def require_same_seal(self, manifest_digest: str | None) -> None:
+        """Refuse, once the attempt is sealed, any other result than the one it was sealed as."""
+        if self.sealed is not None:
+            _require_equal(self, 'manifest_digest', manifest_digest, self.sealed.event.manifest_digest)
 
     def refusal(self, code: Refusal, detail: str) -> LeaseRefused:
         """A refusal that names this attempt and what the journal says about it."""

@@ -31,10 +31,13 @@ from orchestrator.agent_attempt_state import (
     AttemptEvent,
     AttemptRecord,
     AttemptState,
+    Fenced,
+    FenceReason,
     HostBinding,
     LeaseRefused,
     LeaseRenewed,
     Owner,
+    Probed,
     ProgressObserved,
     Refusal,
     Released,
@@ -46,7 +49,12 @@ from orchestrator.agent_attempt_state import (
 )
 from orchestrator.agent_bootstrap import AgentHostProof, AgentHostRefused
 from orchestrator.agent_channel import AgentChannel, ToolService, conversation
-from orchestrator.agent_collection import CollectedAttempt, ResultStore
+from orchestrator.agent_collection import (
+    CollectedAttempt,
+    ResultRefused,
+    ResultStore,
+    ResultUnreadable,
+)
 from orchestrator.agent_execution import AgentAttemptSpec, AttemptRefused, AttemptUnresolved
 from orchestrator.agent_frame_stream import FrameStream
 from orchestrator.agent_host_health import HostFailed, HostObservation, HostSucceeded
@@ -55,6 +63,7 @@ from orchestrator.agent_hosts import AgentHostTarget
 from orchestrator.agent_inputs import AttemptInputs
 from orchestrator.agent_ledger import AgentLedger, LedgerUnavailable
 from orchestrator.agent_protocol import (
+    ONCE_SEALED,
     Heartbeat,
     NotLaunched,
     Phase,
@@ -64,6 +73,7 @@ from orchestrator.agent_protocol import (
     Seal,
     SealedManifest,
     Started,
+    Status,
     TransportPolicy,
 )
 from orchestrator.agent_request_refs import RequestRefs
@@ -138,6 +148,32 @@ class AgentTransport:
             # Its cause may quote the credential.
             raise given_up from None
 
+    async def retrieve(self, ref: RequestRef, *, by: Owner, reason: str) -> CollectedAttempt:
+        """End *ref*'s attempt if it still runs, for *reason*, and return its result once that is durable here.
+
+        One bounded conversation, which goes as far as the worker lets it; the
+        journal shows how far, and a repeat carries on from there.
+        ``LeaseRefused``, before the worker is asked, if *by* does not own the
+        attempt. Otherwise it raises what ``run`` does.
+        """
+        try:
+            record = await self._ledger.attempt(ref)
+        except LedgerUnavailable as unavailable:
+            raise AttemptUnresolved(ref.request_id, str(unavailable)) from unavailable
+        if record.release is not None:
+            raise AttemptRefused(record.release.event.reason)
+        if record.stored is None and record.owner is not by:
+            raise record.refusal(Refusal.NOT_OWNER, f'{by} may not retrieve its result')
+        try:
+            if record.stored is not None:
+                return await asyncio.to_thread(self._results.load, record)
+            return await self._retrieve(record, by, reason)
+        except (Exception, asyncio.CancelledError) as failure:
+            given_up = await self._given_up(ref, by, failure, {})
+            if isinstance(failure, asyncio.CancelledError):
+                raise
+            raise given_up from None
+
     # --- The steps of a run ---
 
     async def _run(
@@ -150,12 +186,20 @@ class AgentTransport:
                 f'the attempt is pinned to factory_sha {record.pins.factory_sha} and its protocol, '
                 f'but the host was prepared with {proof.worker.factory_sha}')
         await self._refs_of(record).publish(record.pins, project_root=self._project_root)
-        async with self._talking_about(record, tools) as channel:
-            await self._have_prepared(channel, record, work)
-            await self._apply(record.ref, StartIntended(), Owner.WORKFLOW)
-            await channel.start(credential)
-            manifest = await self._until_sealed(channel, record.ref)
-            return await self._take_in(channel, record.ref, manifest, Owner.WORKFLOW)
+        try:
+            async with self._talking_about(record, tools) as channel:
+                await self._have_prepared(channel, record, work)
+                manifest = await self._have_run(channel, record.ref, credential)
+                return await self._take_in(channel, record.ref, manifest, Owner.WORKFLOW)
+        except ConnectionError as lost:
+            record = await self._ledger.attempt(record.ref)
+            if record.sealed is None:
+                raise
+            logger.warning(
+                'attempt %s is sealed, but its connection was lost: %s', record.ref.request_id,
+                _told(lost, {AGENT_CREDENTIAL_VAR: credential}))
+        # Its processes are gone, so asking once more only copies what they left.
+        return await self._retrieve(record, Owner.WORKFLOW, 'the connection was lost')
 
     async def _have_prepared(self, channel: AgentChannel, record: AttemptRecord, work: RemoteWork) -> None:
         status = await channel.where_it_stands()
@@ -168,6 +212,17 @@ class AgentTransport:
             record.ref,
             WorkspaceReady(worker=ready.worker, spec_digest=ready.spec_digest, input_digest=ready.input_digest),
             Owner.WORKFLOW)
+
+    async def _have_run(self, channel: AgentChannel, ref: RequestRef, credential: str) -> SealedManifest:
+        """Start the attempt and see it to its seal; a worker this side no longer waits for is told to stop."""
+        try:
+            await self._apply(ref, StartIntended(), Owner.WORKFLOW)
+            await channel.start(credential)
+            return await self._until_sealed(channel, ref)
+        except (LeaseRefused, LedgerUnavailable, asyncio.CancelledError):
+            with contextlib.suppress(ConnectionError, ProtocolViolation):
+                await channel.tell_to_stop('its workflow gave it up')
+            raise
 
     async def _until_sealed(self, channel: AgentChannel, ref: RequestRef) -> SealedManifest:
         """Journal what the worker reports until it seals the attempt."""
@@ -208,6 +263,31 @@ class AgentTransport:
         await self._observe_host(record, HostSucceeded())
         return result
 
+    async def _retrieve(self, record: AttemptRecord, by: Owner, reason: str) -> CollectedAttempt:
+        answered = False
+        try:
+            async with self._talking_about(record) as channel:
+                status = await channel.where_it_stands()
+                answered = True
+                record.require_same_seal(status.manifest_digest)
+                if record.sealed is None:
+                    await self._see_it_ended(channel, record.ref, status, by, reason)
+                return await self._take_in(channel, record.ref, await channel.result(), by)
+        except (ConnectionError, ProtocolViolation, LeaseRefused) as failure:
+            if not answered and record.sealed is None:
+                await self._apply(record.ref, Probed(worker=None, process=None, detail=_told(failure, {})), by)
+            raise
+
+    async def _see_it_ended(
+        self, channel: AgentChannel, ref: RequestRef, status: Status, by: Owner, reason: str,
+    ) -> None:
+        """Journal what the worker answered, and return once the attempt is sealed."""
+        await self._apply(ref, Probed(worker=status.worker, process=status.process, detail=str(status.phase)), by)
+        if status.phase is Phase.NEW:
+            raise _CannotGoOn('the worker does not know the attempt')
+        if status.phase not in ONCE_SEALED and not await channel.cancel(reason):
+            raise _CannotGoOn('it was told to stop, but it still runs')
+
     # --- The end of an attempt that got no result ---
 
     async def _given_up(
@@ -222,6 +302,8 @@ class AgentTransport:
             if record.never_launched:
                 await self._ledger.apply(ref, Released(reason=reason), by=by)
                 return AttemptRefused(reason)
+            if by is Owner.WORKFLOW:
+                await self._ledger.apply(ref, Fenced(reason=_fence_reason(failure), detail=reason), by=by)
         except (LeaseRefused, LedgerUnavailable) as unjournaled:
             logger.error(
                 'attempt %s failed (%s), and the journal could not take it: %s', ref.request_id, reason, unjournaled)
@@ -271,6 +353,20 @@ def _require_leased(record: AttemptRecord, work: RemoteWork) -> None:
 def _never_launched(manifest: SealedManifest) -> _CannotGoOn:
     outcome = manifest.outcome
     return _CannotGoOn(outcome.reason if isinstance(outcome, NotLaunched) else f'sealed as {outcome.kind} unasked')
+
+
+def _fence_reason(failure: BaseException) -> FenceReason:
+    match failure:
+        case asyncio.CancelledError():
+            return FenceReason.CANCELLED
+        case LeaseRefused():
+            return FenceReason.LEASE_EXPIRED
+        case ConnectionError():  # Before OSError, which it is too.
+            return FenceReason.CHANNEL_LOST
+        case ResultRefused() | ResultUnreadable() | OSError():
+            return FenceReason.DELIVERY_FAILED
+        case _:
+            return FenceReason.CHANNEL_LOST
 
 
 def _is_the_hosts(failure: BaseException) -> bool:
