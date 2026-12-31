@@ -20,8 +20,8 @@ from fused_memory.models.enums import SourceStore
 from fused_memory.models.memory import AddMemoryResponse
 from fused_memory.services.mem0_add_outcome import Mem0AddOutcome
 from fused_memory.services.supersession_mark import (
+    MARK_RETRY_SOURCE,
     SUPERSESSION_ACK_KEY,
-    SUPERSESSION_RETRY_SOURCE,
     SupersessionMarks,
     UnmarkedReason,
     mark_superseded,
@@ -308,7 +308,7 @@ class TestMarkSupersededAfterRetry:
             assert call.kwargs['agent_id'] == _RETRY_AGENT
             assert call.kwargs['session_id'] == _RETRY_SESSION
             assert call.kwargs['causation_id'] == _RETRY_CAUSATION
-            assert call.kwargs['_source'] == SUPERSESSION_RETRY_SOURCE
+            assert call.kwargs['_source'] == MARK_RETRY_SOURCE
         assert marks == SupersessionMarks(
             superseded_by=NEW_ID, marked=(OLD, OLD2), unmarked=(), pending_retry=(),
         )
