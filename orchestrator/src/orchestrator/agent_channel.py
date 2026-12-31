@@ -14,7 +14,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any, Final, Protocol, TypeAlias, TypeVar
@@ -207,12 +207,15 @@ class AgentChannel:
         return self._sealed
 
     async def receive_files(self, staging: ObjectStaging) -> None:
-        """Have the worker send its files until *staging* misses none; one that is there already is not waited for."""
+        """Have the worker send its files until *staging* misses none; one that is there already is not waited for.
+
+        However this ends, nothing writes to *staging* any more.
+        """
         async with self._within(self._policy.work_secs, 'hand over its files'):
             while await asyncio.to_thread(staging.missing):
                 await self._collect()
                 chunk, data = await self._next_chunk()
-                await asyncio.to_thread(staging.add, chunk.object_sha256, chunk.offset, data)
+                await _seen_through(staging.add, chunk.object_sha256, chunk.offset, data)
 
     async def _collect(self) -> None:
         if not self._collecting:
@@ -303,3 +306,14 @@ class AgentChannel:
                 yield
         except TimeoutError:
             raise NoAnswer(f'the worker did not {what} within {secs} seconds') from None
+
+
+async def _seen_through(call: Callable[..., None], *args: object) -> None:
+    """Run *call* on a worker thread; a cancellation, or several, is passed on only once *call* has ended."""
+    running = asyncio.ensure_future(asyncio.to_thread(call, *args))
+    try:
+        await asyncio.shield(running)
+    finally:
+        while not running.done():
+            with contextlib.suppress(asyncio.CancelledError):
+                await asyncio.wait({running})

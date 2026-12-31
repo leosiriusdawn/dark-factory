@@ -132,6 +132,18 @@ def test_an_object_that_can_never_match_its_size_is_refused_at_once(tmp_path: Pa
     assert refused.value.code is FaultCode.MISMATCHED_IDENTITY
 
 
+def test_an_object_whose_first_bytes_are_gone_is_not_published_as_its_last_ones(tmp_path: Path) -> None:
+    staging = _staging(tmp_path)
+    staging.add(_DIGEST, 0, _DATA[:700])
+    [part] = tmp_path.iterdir()
+    part.unlink()
+
+    with pytest.raises(FileNotFoundError):
+        staging.add(_DIGEST, 700, _DATA[700:])
+
+    assert _nothing_is_readable(staging, tmp_path)
+
+
 def test_only_the_parts_this_instance_was_receiving_are_discarded(tmp_path: Path) -> None:
     empty_too = {_DIGEST: len(_DATA), _EMPTY: 0}
     staging, another = _staging(tmp_path, empty_too), _staging(tmp_path)

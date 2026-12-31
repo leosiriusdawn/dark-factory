@@ -17,7 +17,7 @@ from __future__ import annotations
 
 import hashlib
 import os
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Final
@@ -106,18 +106,30 @@ class ResultStore:
     def finish(self, record: AttemptRecord) -> CollectedAttempt:
         """The result of *record*'s attempt once everything has arrived, durable from here on.
 
-        ``ResultUnreadable`` while something is missing.
+        ``ResultUnreadable`` while something is missing. What went bad here is
+        deleted then, so the next ``accept`` expects it from the worker again.
         """
-        result = _verified(record, self._directory_of(record))
-        for directory in (result.directory / _OBJECTS, result.directory, self._root, self._root.parent):
-            _sync_directory(directory)
-        return result
+        directory = self._directory_of(record)
+        manifest = _sealed_manifest(record, directory)
+        unreadable: list[ResultUnreadable] = []
+        for bad in _unreadable_objects(manifest, directory):
+            bad.path.unlink(missing_ok=True)
+            unreadable.append(bad)
+        if unreadable:
+            raise unreadable[0]
+        for changed in (directory / _OBJECTS, directory, self._root, self._root.parent):
+            _sync_directory(changed)
+        return _collected(record, manifest, directory)
 
     def load(self, record: AttemptRecord) -> CollectedAttempt:
-        """The result the journal says is stored, checked again from the disk."""
+        """The result the journal says is stored, checked again from the disk, where it changes nothing."""
         if record.stored is None:
             raise ValueError(f'no result of attempt {record.identity.request_id} is stored')
-        return _verified(record, Path(record.stored.event.location))
+        directory = Path(record.stored.event.location)
+        manifest = _sealed_manifest(record, directory)
+        for bad in _unreadable_objects(manifest, directory):
+            raise bad
+        return _collected(record, manifest, directory)
 
     def _directory_of(self, record: AttemptRecord) -> Path:
         return self._root / f'{record.ref.request_id}-g{record.ref.generation}'
@@ -140,15 +152,26 @@ class ResultStore:
                 f'the verdict is about {manifest.head_sha}, not about the dispatched {record.pins.tip_sha}')
 
 
-def _verified(record: AttemptRecord, directory: Path) -> CollectedAttempt:
-    """The result in *directory*, if every byte of it is what the journal says the worker sealed."""
-    manifest_path = directory / _MANIFEST
-    if _digest_of(manifest_path) != _sealed_digest(record):
-        raise ResultUnreadable(manifest_path, f'its digest is not the journaled {_sealed_digest(record)}')
-    manifest = SealedManifest.model_validate_json(manifest_path.read_bytes())
+def _sealed_manifest(record: AttemptRecord, directory: Path) -> SealedManifest:
+    """The manifest in *directory*, if it is the one the journal says the worker sealed."""
+    path = directory / _MANIFEST
+    if _digest_of(path) != _sealed_digest(record):
+        raise ResultUnreadable(path, f'its digest is not the journaled {_sealed_digest(record)}')
+    return SealedManifest.model_validate_json(path.read_bytes())
+
+
+def _unreadable_objects(manifest: SealedManifest, directory: Path) -> Iterator[ResultUnreadable]:
+    """What is wrong with each object of *manifest* that is not in *directory* as it was sealed."""
     for entry in {entry.sha256: entry for entry in manifest.outputs}.values():
-        if _digest_of(path := _object_path(directory, entry)) != entry.sha256:
-            raise ResultUnreadable(path, f'its content is not that of output {entry.path}')
+        path = _object_path(directory, entry)
+        try:
+            if _digest_of(path) != entry.sha256:
+                yield ResultUnreadable(path, f'its content is not that of output {entry.path}')
+        except ResultUnreadable as unreadable:
+            yield unreadable
+
+
+def _collected(record: AttemptRecord, manifest: SealedManifest, directory: Path) -> CollectedAttempt:
     return CollectedAttempt(
         identity=record.identity, session_id=record.session_id, manifest=manifest, directory=directory)
 

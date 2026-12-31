@@ -425,7 +425,25 @@ _VERDICT = 'verdict/reviewer_comprehensive.json'
 _LEFT = {_VERDICT: b'{"verdict": "PASS"}', 'transcript/s.jsonl': b'{}\n' * 400, 'pytest_record/1/empty.jsonl': b''}
 
 
-def _expecting(directory: Path, sealed: SealedManifest, kind: type[ObjectStaging] = ObjectStaging) -> ObjectStaging:
+class _SlowDisk(ObjectStaging):
+    """Takes no byte before the test lets it."""
+
+    def __init__(self, directory: Path) -> None:
+        super().__init__(directory)
+        self.writing, self.may_finish = threading.Event(), threading.Event()
+
+    def add(self, sha256: str, offset: int, data: bytes) -> None:
+        self.writing.set()
+        self.may_finish.wait()
+        super().add(sha256, offset, data)
+
+
+_Staging = TypeVar('_Staging', bound=ObjectStaging)
+
+
+def _expecting(
+    directory: Path, sealed: SealedManifest, kind: type[_Staging] = ObjectStaging,
+) -> _Staging:
     directory.mkdir(exist_ok=True)
     staging = kind(directory)
     staging.expect({entry.sha256: entry.size for entry in sealed.outputs})
@@ -523,24 +541,39 @@ class TestCollecting:
 
     async def test_a_slow_disk_does_not_stop_the_loop(self, tmp_path: Path) -> None:
         sealed = review_manifest(_SPEC, {'markup_outbox/a': b'five!'})
-        writing, may_finish = threading.Event(), threading.Event()
-
-        class _SlowDisk(ObjectStaging):
-            def add(self, sha256: str, offset: int, data: bytes) -> None:
-                writing.set()
-                may_finish.wait()
-                super().add(sha256, offset, data)
-
+        staging = _expecting(tmp_path / 'staging', sealed, _SlowDisk)
         async with _played_once_sealed(sealed) as (channel, peer):
-            receiving = asyncio.create_task(
-                channel.receive_files(_expecting(tmp_path / 'staging', sealed, _SlowDisk)))
+            receiving = asyncio.create_task(channel.receive_files(staging))
             await _hand_over(peer, sealed, (sealed.outputs[0].sha256, 0, b'five!'))
             try:
-                await poll_responsive(writing.is_set, label='the first write')
+                await poll_responsive(staging.writing.is_set, label='the first write')
                 assert not receiving.done()
             finally:
-                may_finish.set()  # Only a loop that still runs gets here.
+                staging.may_finish.set()  # Only a loop that still runs gets here.
             await receiving
+
+    @pytest.mark.parametrize('cancellations', [1, 2])
+    async def test_a_write_under_way_is_over_when_a_cancelled_caller_gets_the_word(
+        self, tmp_path: Path, cancellations: int,
+    ) -> None:
+        sealed = review_manifest(_SPEC, {'markup_outbox/a': b'five!'})
+        staging = _expecting(tmp_path / 'staging', sealed, _SlowDisk)
+        async with _played_once_sealed(sealed) as (channel, peer):
+            receiving = asyncio.create_task(channel.receive_files(staging))
+            await _hand_over(peer, sealed, (sealed.outputs[0].sha256, 0, b'five!'))
+            try:
+                await poll_responsive(staging.writing.is_set, label='the first write')
+                for _ in range(cancellations):
+                    receiving.cancel()
+                    await asyncio.wait({receiving}, timeout=0.05)
+                heard_early = receiving.done()
+            finally:
+                staging.may_finish.set()
+            with pytest.raises(asyncio.CancelledError):
+                await receiving
+
+        assert not heard_early
+        assert staging.missing() == frozenset()
 
 
 class TestReleasing:

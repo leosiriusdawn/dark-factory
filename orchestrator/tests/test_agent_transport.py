@@ -283,6 +283,19 @@ class TestALostConnection:
         assert rig.connections == 2
         assert _verdict_of(await _retrieve(rig)) == VERDICT
 
+    async def test_an_object_that_went_bad_here_is_fetched_again(self, rig: TransportRig) -> None:
+        rig.faults[0] = _cut('chunk', Fate.CUT_WITHIN, nth=2)
+        rig.faults[1] = _cut('status', Fate.CUT_BEFORE)
+        await _unresolved(rig)
+        [arrived] = [path for path in rig.results.rglob('*') if path.is_file() and path.name != 'manifest.json']
+        arrived.write_bytes(arrived.read_bytes()[:-1] + b'!')
+
+        with pytest.raises(AttemptUnresolved, match=arrived.name):
+            await _retrieve(rig)
+
+        assert rig.phase() is Phase.SEALED
+        assert _verdict_of(await _retrieve(rig)) == VERDICT
+
     @pytest.mark.parametrize('fault', [
         _cut('acknowledge', Fate.CUT_BEFORE, sender=Side.CONTROLLER), _cut('status', Fate.CUT_BEFORE, nth=2),
     ], ids=['receipt', 'its-answer'])

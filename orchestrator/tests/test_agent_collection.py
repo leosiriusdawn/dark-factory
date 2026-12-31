@@ -105,6 +105,30 @@ class TestAnIncompleteTransfer:
             hashlib.sha256(_FILES[path]).hexdigest() for path in (_TRANSCRIPT, 'markup_outbox/one')}
 
 
+_DAMAGES = pytest.mark.parametrize('damage', [
+    lambda path: path.write_bytes(path.read_bytes()[:-1] + b'!'), lambda path: os.truncate(path, 3), Path.unlink,
+], ids=['altered', 'shortened', 'missing'])
+
+
+@_DAMAGES
+def test_every_object_that_was_damaged_before_the_end_is_expected_again(tmp_path: Path, damage) -> None:
+    manifest = review_manifest(_SPEC, _FILES)
+    store, record = ResultStore(tmp_path / 'results'), sealed_as(manifest, _SPEC)
+    receive_files(store.accept(record, manifest), manifest, _FILES)
+    damaged = {hashlib.sha256(_FILES[path]).hexdigest() for path in (_VERDICT, _TRANSCRIPT)}
+    for digest in damaged:
+        [path] = tmp_path.rglob(digest)
+        damage(path)
+
+    with pytest.raises(ResultUnreadable):
+        store.finish(record)
+    again = store.accept(record, manifest)
+
+    assert again.missing() == damaged
+    receive_files(again, manifest, _FILES)
+    assert {file.path.read_bytes() for file in store.finish(record).files(OutputKind.VERDICT)} == {_FILES[_VERDICT]}
+
+
 def _verdict_about(head_sha: str) -> SealedManifest:
     return review_manifest(_SPEC, _FILES, head_sha=head_sha)
 
@@ -189,18 +213,19 @@ class TestReadingItBack:
 
         assert ResultStore(tmp_path / 'results').load(record) == result
 
-    @pytest.mark.parametrize('damage', [
-        lambda path: path.write_bytes(path.read_bytes()[:-1] + b'!'), lambda path: os.truncate(path, 3), Path.unlink,
-    ], ids=['altered', 'shortened', 'missing'])
+    @_DAMAGES
     @pytest.mark.parametrize('damaged', ['manifest.json', hashlib.sha256(_FILES[_TRANSCRIPT]).hexdigest()],
                              ids=['manifest', 'object'])
     def test_a_damaged_one_is_not_given_out_and_the_file_is_named(self, tmp_path: Path, damage, damaged: str) -> None:
         record, result = stored_review(tmp_path / 'results', _SPEC, _FILES)
         [path] = result.directory.rglob(damaged)
         damage(path)
+        left = {file: file.read_bytes() for file in _stored_files(tmp_path)}
 
         with pytest.raises(ResultUnreadable, match=damaged):
             ResultStore(tmp_path / 'results').load(record)
+
+        assert {file: file.read_bytes() for file in _stored_files(tmp_path)} == left
 
     @pytest.mark.skipif(os.geteuid() == 0, reason='root writes anywhere')
     def test_a_disk_that_takes_nothing_gives_no_result(self, tmp_path: Path) -> None:
