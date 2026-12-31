@@ -3,14 +3,13 @@
 Covers:
 - ``PostMergePyrightResult`` dataclass and ``.broken`` property
 - ``_check_post_merge_pyright`` function — real-git behavioural tests
-  (using hermetic stand-in type_check_command), classification / fail-open
-  edge cases, and call-site integration with the merge lane.
+  (using hermetic stand-in type_check_command), classification / unmeasured
+  arms, and call-site integration with the merge lane.
 """
 
 from __future__ import annotations
 
 import asyncio
-import logging
 import sqlite3
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
@@ -25,6 +24,7 @@ from orchestrator.config import GitConfig, ModuleConfig, OrchestratorConfig
 from orchestrator.event_store import EventStore
 from orchestrator.git_ops import GitOps
 from orchestrator.merge_lane import POST_MERGE_PYRIGHT_BROKEN_REASON_PREFIX
+from orchestrator.merge_lane.gate_measurement import Measured, ProbeId, Unmeasurable
 from orchestrator.merge_lane.gates import PostMergePyrightResult
 from orchestrator.merge_lane.worker import (
     MergeOutcome,
@@ -175,9 +175,11 @@ class TestCheckPostMergePyrightBehavioral:
             assert advanced_sha is not None
 
             mc = _make_module_config()
-            result = await _check_post_merge_pyright(
+            measured = await _check_post_merge_pyright(
                 advanced_sha, git_ops, config, [mc], task_id='pyright-clean-test',
             )
+            assert isinstance(measured, Measured)
+            result = measured.value
             assert result.broken is False
             assert result.failing_subprojects == []
         finally:
@@ -207,9 +209,11 @@ class TestCheckPostMergePyrightBehavioral:
             assert advanced_sha is not None
 
             mc = _make_module_config(prefix='subpkg')
-            result = await _check_post_merge_pyright(
+            measured = await _check_post_merge_pyright(
                 advanced_sha, git_ops, config, [mc], task_id='pyright-broken-test',
             )
+            assert isinstance(measured, Measured)
+            result = measured.value
             assert result.broken is True
             assert 'subpkg' in result.failing_subprojects
             # detail carries the deterministic sentinel written to stderr by
@@ -225,9 +229,11 @@ class TestCheckPostMergePyrightBehavioral:
         # We don't even need a real merge for this; use any valid SHA
         advanced_sha = await git_ops.get_main_sha()
 
-        result = await _check_post_merge_pyright(
+        measured = await _check_post_merge_pyright(
             advanced_sha, git_ops, config, [], task_id='pyright-empty-mc',
         )
+        assert isinstance(measured, Measured)
+        result = measured.value
         assert result.broken is False
         assert result.failing_subprojects == []
 
@@ -238,9 +244,11 @@ class TestCheckPostMergePyrightBehavioral:
         advanced_sha = await git_ops.get_main_sha()
         mc = _make_module_config(type_check_command=None)
 
-        result = await _check_post_merge_pyright(
+        measured = await _check_post_merge_pyright(
             advanced_sha, git_ops, config, [mc], task_id='pyright-no-cmd',
         )
+        assert isinstance(measured, Measured)
+        result = measured.value
         assert result.broken is False
         assert result.failing_subprojects == []
 
@@ -289,12 +297,12 @@ async def _land(git_ops: GitOps, worktree: Path, branch: str) -> str:
 
 
 # ---------------------------------------------------------------------------
-# _check_post_merge_pyright — fail-open edge cases, over real git
+# _check_post_merge_pyright — unmeasured arms and cleanup, over real git
 # ---------------------------------------------------------------------------
 
 
 @pytest.mark.asyncio
-class TestCheckPostMergePyrightFailOpen:
+class TestCheckPostMergePyrightUnmeasured:
     """The gate never blocks a landed merge on a hang or an infra error.
 
     Each row produces the condition for real — a type-check that outruns its
@@ -303,28 +311,26 @@ class TestCheckPostMergePyrightFailOpen:
     left on disk.
     """
 
-    async def test_a_hanging_type_check_fails_open(
-        self, git_ops: GitOps, config: OrchestratorConfig, caplog,
+    async def test_a_hanging_type_check_is_unmeasured(
+        self, git_ops: GitOps, config: OrchestratorConfig,
     ):
-        """A type-check that outruns its budget → not broken, warning logged."""
+        """A type-check that outruns its budget, with nothing broken, is no verdict."""
         advanced_sha = await git_ops.get_main_sha()
         mc = _make_module_config(prefix='pkg', type_check_command=_TYPE_CMD_HANGS)
 
-        with caplog.at_level(logging.WARNING):
-            result = await _check_post_merge_pyright(
-                advanced_sha, git_ops, _impatient(config), [mc], task_id='timeout-test',
-            )
+        result = await _check_post_merge_pyright(
+            advanced_sha, git_ops, _impatient(config), [mc], task_id='timeout-test',
+        )
 
-        assert result.broken is False
-        assert result.failing_subprojects == []
-        assert result.timed_out_subprojects == ['pkg']
-        assert any('timed out' in r.message.lower() for r in caplog.records)
+        assert isinstance(result, Unmeasurable)
+        assert result.probe is ProbeId.pyright_timeout
+        assert 'pkg' in result.reason
         assert _merge_worktrees(git_ops) == []
 
-    async def test_a_sha_no_worktree_can_be_created_at_fails_open(
-        self, git_ops: GitOps, config: OrchestratorConfig, caplog,
+    async def test_a_sha_no_worktree_can_be_created_at_is_unmeasured(
+        self, git_ops: GitOps, config: OrchestratorConfig,
     ):
-        """An unresolvable SHA makes worktree creation raise → not broken.
+        """An unresolvable SHA makes worktree creation raise, which is no verdict.
 
         Nothing was created here, so the merge-worktree set is empty either
         way: what this row pins is that the infra-error path does not go on
@@ -339,15 +345,14 @@ class TestCheckPostMergePyrightFailOpen:
             cleanups.append(merge_wt)
             return await original_cleanup(merge_wt)
 
-        with caplog.at_level(logging.WARNING), \
-                patch.object(git_ops, 'cleanup_merge_worktree', _recording_cleanup):
+        with patch.object(git_ops, 'cleanup_merge_worktree', _recording_cleanup):
             result = await _check_post_merge_pyright(
                 'f' * 40, git_ops, config, [mc], task_id='infra-error-test',
             )
 
-        assert result.broken is False
-        assert result.failing_subprojects == []
-        assert any('infra error' in r.message.lower() for r in caplog.records)
+        assert isinstance(result, Unmeasurable)
+        assert (result.probe, result.rc) == (ProbeId.pyright_infra, None)
+        assert 'f' * 40 in result.reason
         assert cleanups == [], (
             f'the infra-error path cleaned up a worktree it never created: '
             f'{cleanups!r}'
@@ -368,7 +373,8 @@ class TestCheckPostMergePyrightFailOpen:
             task_id='cleanup-test',
         )
 
-        assert result.broken is True
+        assert isinstance(result, Measured)
+        assert result.value.broken is True
         assert _merge_worktrees(git_ops) == []
 
 

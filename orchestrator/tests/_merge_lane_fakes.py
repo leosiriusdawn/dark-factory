@@ -99,6 +99,7 @@ from orchestrator.merge_lane.culprit_scan import (
     live_checks,
 )
 from orchestrator.merge_lane.durable_state import LaneDurableState
+from orchestrator.merge_lane.gate_measurement import GateMeasurement, Measured
 from orchestrator.merge_lane.gates import PostMergePyrightResult
 from orchestrator.merge_lane.intake import enqueue_merge_request
 from orchestrator.merge_lane.ports import ClockPort, VerifyPort
@@ -498,14 +499,14 @@ class FakeVerifier:
     async def check_post_merge_pyright(
         self, advanced_sha: str, git_ops: Any, config: Any, module_configs: list[Any],
         **options: Any,
-    ) -> PostMergePyrightResult:
-        return PostMergePyrightResult()
+    ) -> GateMeasurement[PostMergePyrightResult]:
+        return Measured(PostMergePyrightResult())
 
     async def check_post_merge_equivalence(
         self, task_worktree: Path, advanced_sha: str, git_ops: Any, main_sha: str,
         **options: Any,
-    ) -> list[str]:
-        return []
+    ) -> GateMeasurement[list[str]]:
+        return Measured([])
 
     async def ensure_disk_space(
         self,

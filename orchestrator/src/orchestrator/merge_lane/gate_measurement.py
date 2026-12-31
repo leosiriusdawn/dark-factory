@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import logging
 import time
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from enum import StrEnum
 from types import MappingProxyType
@@ -386,3 +386,33 @@ class GateUnmeasuredReporter:
             ))
         except Exception:
             logger.warning('merge gate: failed to file storm %s', sentinel, exc_info=True)
+
+
+class GateSettler:
+    """Settles one merge's gate measurements and remembers which gates could not measure.
+
+    Test the settled value of a bool probe with ``is True``: every
+    ``OnUnmeasured`` member is a non-empty string, so ``flag`` is truthy too.
+    """
+
+    def __init__(
+        self,
+        reporter: GateUnmeasuredReporter,
+        *,
+        task_id: str | None,
+        unmeasured: Sequence[GateId] = (),
+    ) -> None:
+        self._reporter = reporter
+        self._task_id = task_id
+        self._unmeasured = dict.fromkeys(unmeasured)
+
+    @property
+    def unmeasured(self) -> tuple[GateId, ...]:
+        """Each gate that could not measure, once, in first-failure order."""
+        return tuple(self._unmeasured)
+
+    def settle(self, m: GateMeasurement[T]) -> T | OnUnmeasured:
+        """The measured value, or what the gate must do without one.  Never raises."""
+        if isinstance(m, Unmeasurable):
+            self._unmeasured.setdefault(m.probe.gate)
+        return self._reporter.settle(m, task_id=self._task_id)

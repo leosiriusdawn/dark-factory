@@ -19,8 +19,11 @@ import logging
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from _merge_gate_drives import gate_reporter, gate_settler
 
 from orchestrator.index_lock_liveness import GitProcess, GitProcessScan
+from orchestrator.merge_lane.gate_measurement import Measured
+from orchestrator.merge_lane.gates import PostMergePyrightResult
 
 pytestmark = pytest.mark.medium
 
@@ -118,19 +121,21 @@ class TestFinalizeRecordsQueueVerifiedTip:
             'precondition: the tip must not already be registered'
         )
 
-        clean_pyright = MagicMock(broken=False, failing_subprojects=[], detail='')
+        clean_pyright = PostMergePyrightResult()
         with (
             patch(
                 'orchestrator.merge_lane.gates._check_post_merge_equivalence',
-                AsyncMock(return_value=[]),
+                AsyncMock(return_value=Measured([])),
             ),
             patch(
                 'orchestrator.merge_lane.gates._check_post_merge_pyright',
-                AsyncMock(return_value=clean_pyright),
+                AsyncMock(return_value=Measured(clean_pyright)),
             ),
         ):
             outcome = await _finalize_advanced_merge(
                 git_ops, req, None,
+                reporter=gate_reporter(),
+                gates_unmeasured=(),
                 merge_commit_fallback='fallback-sha',
                 base_sha='base-sha',
                 started_monotonic=0.0,
@@ -174,21 +179,21 @@ class TestFinalizeRecordsQueueVerifiedTip:
         req.module_configs = []
 
         landed = 'deadbeefcafe0002'
-        broken_pyright = MagicMock(
-            broken=True, failing_subprojects=['pkg'], detail='boom',
-        )
+        broken_pyright = PostMergePyrightResult(failing_subprojects=['pkg'], detail='boom')
         with (
             patch(
                 'orchestrator.merge_lane.gates._check_post_merge_equivalence',
-                AsyncMock(return_value=[]),
+                AsyncMock(return_value=Measured([])),
             ),
             patch(
                 'orchestrator.merge_lane.gates._check_post_merge_pyright',
-                AsyncMock(return_value=broken_pyright),
+                AsyncMock(return_value=Measured(broken_pyright)),
             ),
         ):
             outcome = await _finalize_advanced_merge(
                 git_ops, req, None,
+                reporter=gate_reporter(),
+                gates_unmeasured=(),
                 merge_commit_fallback='fallback-sha',
                 base_sha='base-sha',
                 started_monotonic=0.0,
@@ -258,10 +263,12 @@ def test_gate_and_context_construct() -> None:
 
     git_ops = MagicMock()
     req = MagicMock()
+    settler = gate_settler()
     ctx = _PostAdvanceContext(
         git_ops=git_ops,
         req=req,
         event_store=None,
+        settler=settler,
         advanced_sha='adv-sha',
         base_sha='base-sha',
         resolved_merged_tip='tip-sha',
@@ -274,6 +281,7 @@ def test_gate_and_context_construct() -> None:
     assert ctx.git_ops is git_ops
     assert ctx.req is req
     assert ctx.event_store is None
+    assert ctx.settler is settler
     assert ctx.advanced_sha == 'adv-sha'
     assert ctx.base_sha == 'base-sha'
     assert ctx.resolved_merged_tip == 'tip-sha'
@@ -313,6 +321,7 @@ class TestGateFunctions:
             git_ops=MagicMock(),
             req=req,
             event_store=None,
+            settler=gate_settler(),
             advanced_sha='advanced-sha-123',
             base_sha='base-sha-456',
             resolved_merged_tip='resolved-tip',
@@ -331,7 +340,7 @@ class TestGateFunctions:
         ctx = self._make_ctx()
         with patch(
             'orchestrator.merge_lane.gates._check_post_merge_equivalence',
-            AsyncMock(return_value=[]),
+            AsyncMock(return_value=Measured([])),
         ):
             verdict = await _run_equivalence_gate(ctx)
 
@@ -346,7 +355,7 @@ class TestGateFunctions:
         ctx = self._make_ctx()
         with patch(
             'orchestrator.merge_lane.gates._check_post_merge_equivalence',
-            AsyncMock(return_value=['x.py']),
+            AsyncMock(return_value=Measured(['x.py'])),
         ):
             verdict = await _run_equivalence_gate(ctx)
 
@@ -390,7 +399,7 @@ class TestGateFunctions:
         )
         with patch(
             'orchestrator.merge_lane.gates._check_post_merge_equivalence',
-            AsyncMock(return_value=['pkg/sub/mod.py']),
+            AsyncMock(return_value=Measured(['pkg/sub/mod.py'])),
         ):
             verdict = await _run_equivalence_gate(ctx)
 
@@ -416,10 +425,10 @@ class TestGateFunctions:
         from orchestrator.merge_lane.gates import _run_pyright_gate
 
         ctx = self._make_ctx()
-        clean = MagicMock(broken=False, failing_subprojects=[], detail='')
+        clean = PostMergePyrightResult()
         with patch(
             'orchestrator.merge_lane.gates._check_post_merge_pyright',
-            AsyncMock(return_value=clean),
+            AsyncMock(return_value=Measured(clean)),
         ):
             verdict = await _run_pyright_gate(ctx)
 
@@ -432,10 +441,10 @@ class TestGateFunctions:
         )
 
         ctx = self._make_ctx()
-        broken = MagicMock(broken=True, failing_subprojects=['pkg'], detail='boom')
+        broken = PostMergePyrightResult(failing_subprojects=['pkg'], detail='boom')
         with patch(
             'orchestrator.merge_lane.gates._check_post_merge_pyright',
-            AsyncMock(return_value=broken),
+            AsyncMock(return_value=Measured(broken)),
         ):
             verdict = await _run_pyright_gate(ctx)
 
@@ -475,6 +484,8 @@ class TestFinalizeDrivesRegistry:
             git_ops=git_ops,
             req=req,
             event_store=None,
+            reporter=gate_reporter(),
+            gates_unmeasured=(),
             merge_commit_fallback='fallback-sha',
             base_sha='base-sha',
             started_monotonic=0.0,
@@ -498,16 +509,16 @@ class TestFinalizeDrivesRegistry:
             [*merge_gates.POST_ADVANCE_GATES, Gate('noop-probe', spy_run)],
         )
 
-        clean_pyright = MagicMock(broken=False, failing_subprojects=[], detail='')
+        clean_pyright = PostMergePyrightResult()
         args = self._make_finalize_args()
         with (
             patch(
                 'orchestrator.merge_lane.gates._check_post_merge_equivalence',
-                AsyncMock(return_value=[]),
+                AsyncMock(return_value=Measured([])),
             ),
             patch(
                 'orchestrator.merge_lane.gates._check_post_merge_pyright',
-                AsyncMock(return_value=clean_pyright),
+                AsyncMock(return_value=Measured(clean_pyright)),
             ),
         ):
             outcome = await _finalize_advanced_merge(**args)
@@ -519,16 +530,16 @@ class TestFinalizeDrivesRegistry:
     async def test_finalize_logs_gate_names_per_landing(self, caplog) -> None:
         from orchestrator.merge_lane.gates import _finalize_advanced_merge
 
-        clean_pyright = MagicMock(broken=False, failing_subprojects=[], detail='')
+        clean_pyright = PostMergePyrightResult()
         args = self._make_finalize_args()
         with (
             patch(
                 'orchestrator.merge_lane.gates._check_post_merge_equivalence',
-                AsyncMock(return_value=[]),
+                AsyncMock(return_value=Measured([])),
             ),
             patch(
                 'orchestrator.merge_lane.gates._check_post_merge_pyright',
-                AsyncMock(return_value=clean_pyright),
+                AsyncMock(return_value=Measured(clean_pyright)),
             ),
             caplog.at_level(logging.INFO, logger='orchestrator.merge_lane'),
         ):
@@ -555,7 +566,7 @@ class TestFinalizeDrivesRegistry:
         with (
             patch(
                 'orchestrator.merge_lane.gates._check_post_merge_equivalence',
-                AsyncMock(return_value=['f.py']),
+                AsyncMock(return_value=Measured(['f.py'])),
             ),
             caplog.at_level(logging.INFO, logger='orchestrator.merge_lane'),
         ):
@@ -588,18 +599,16 @@ class TestFinalizeDrivesRegistry:
             _finalize_advanced_merge,
         )
 
-        broken_pyright = MagicMock(
-            broken=True, failing_subprojects=['pkg'], detail='pyright-detail',
-        )
+        broken_pyright = PostMergePyrightResult(failing_subprojects=['pkg'], detail='pyright-detail')
         args = self._make_finalize_args()
         with (
             patch(
                 'orchestrator.merge_lane.gates._check_post_merge_equivalence',
-                AsyncMock(return_value=[]),
+                AsyncMock(return_value=Measured([])),
             ),
             patch(
                 'orchestrator.merge_lane.gates._check_post_merge_pyright',
-                AsyncMock(return_value=broken_pyright),
+                AsyncMock(return_value=Measured(broken_pyright)),
             ),
             caplog.at_level(logging.INFO, logger='orchestrator.merge_lane'),
         ):
@@ -628,16 +637,16 @@ class TestFinalizeDrivesRegistry:
         advanced_sha contract pinned above (populated case)."""
         from orchestrator.merge_lane.gates import _finalize_advanced_merge
 
-        clean_pyright = MagicMock(broken=False, failing_subprojects=[], detail='')
+        clean_pyright = PostMergePyrightResult()
         args = self._make_finalize_args(advanced_sha=None)
         with (
             patch(
                 'orchestrator.merge_lane.gates._check_post_merge_equivalence',
-                AsyncMock(return_value=[]),
+                AsyncMock(return_value=Measured([])),
             ),
             patch(
                 'orchestrator.merge_lane.gates._check_post_merge_pyright',
-                AsyncMock(return_value=clean_pyright),
+                AsyncMock(return_value=Measured(clean_pyright)),
             ),
         ):
             outcome = await _finalize_advanced_merge(**args)

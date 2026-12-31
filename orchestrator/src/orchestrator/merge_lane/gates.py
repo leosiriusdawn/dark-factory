@@ -24,11 +24,19 @@ import posixpath
 import re
 import tempfile
 import time
-from collections.abc import Awaitable, Callable, Collection, Iterable, Mapping, MutableMapping
+from collections.abc import (
+    Awaitable,
+    Callable,
+    Collection,
+    Iterable,
+    Mapping,
+    MutableMapping,
+    Sequence,
+)
 from dataclasses import dataclass, field
 from pathlib import Path
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING, Literal, TypeVar
 
 from escalation.categories import EscalationCategory
 from escalation.models import Escalation, EvidenceEntry
@@ -46,6 +54,16 @@ from orchestrator.merge_lane.branch_range import (
     snapshot_branch_range,
 )
 from orchestrator.merge_lane.disposition import MergeFailureDisposition, SkewEvidence
+from orchestrator.merge_lane.gate_measurement import (
+    GateId,
+    GateMeasurement,
+    GateSettler,
+    GateUnmeasuredReporter,
+    Measured,
+    OnUnmeasured,
+    ProbeId,
+    Unmeasurable,
+)
 from orchestrator.merge_lane.git_read import GitReadFailed, resolve_commit_or_none_in
 from orchestrator.merge_lane.outcome_facts import ConflictEvidence, conflict_event_payload
 from orchestrator.merge_lane.reverify_gate_decision import (
@@ -80,6 +98,8 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger('orchestrator.merge_lane')
 
+T = TypeVar('T')
+
 
 # Maximum number of characters to include in the detail field of a
 # ``PostMergePyrightResult`` — keeps the blocked reason string in the
@@ -110,7 +130,7 @@ async def _run_unscoped_typechecks(
             *both* ``timed_out_subprojects`` and ``failing_subprojects``, making
             the result ``broken`` (fail-closed, for the pre-advance gate).
             When ``False``, a timed-out module is appended only to
-            ``timed_out_subprojects`` (fail-open, for the post-advance check).
+            ``timed_out_subprojects`` (for the post-advance check).
         task_id: Optional task identifier for log messages.
         executed: The scoped verify this gate follows (pre-advance only). At
             breadth ``'full'`` a module it already type-checked green is not
@@ -246,6 +266,7 @@ def _emit_merge_attempt(
     conflict_evidence: ConflictEvidence | None = None,
     post_landing_typecheck: PostLandingTypecheck | None = None,
     main_sha: str | None = None,
+    gates_unmeasured: Sequence[GateId] = (),
 ) -> None:
     """Emit a ``merge_attempt`` event for the given outcome.
 
@@ -321,31 +342,32 @@ def _emit_merge_attempt(
     ``shared/src/shared/chain_telemetry.py`` reads it to attribute red mains to
     chain landings.  When omitted (every other row), no key is added.
 
+    *gates_unmeasured* is the gates of this merge that could not measure
+    (task 9139), written under ``'gates_unmeasured'`` on a row that closes the
+    merge.  When empty, no key is added.  Each failed probe has its own
+    ``merge_gate_unmeasured`` row under the same task.
+
     This helper is deliberately disposition-AGNOSTIC about evidence: it writes
     whatever bundle it is handed, and deciding *when* to emit at all is the
     caller's guard. That is what lets one code path serve both the
     ``integration_skew`` row and the ADJUDICATED ``indeterminate`` row.
     """
     if event_store is not None:
-        data: dict = {'outcome': outcome}
-        if attempt is not None:
-            data['attempt'] = attempt
-        if train_id is not None:
-            data['train_id'] = train_id
-        if member_task_ids is not None:
-            data['member_task_ids'] = member_task_ids
-        if disposition is not None:
-            data['disposition'] = disposition.value
-        if origin_host is not None:
-            data['origin_host'] = origin_host
-        if probe_host is not None:
-            data['probe_host'] = probe_host
-        if gate_clearance is not None:
-            data['gate_clearance'] = gate_clearance.value
-        if post_landing_typecheck is not None:
-            data['post_landing_typecheck'] = post_landing_typecheck.value
-        if main_sha is not None:
-            data['main_sha'] = main_sha
+        optional = {
+            'attempt': attempt,
+            'train_id': train_id,
+            'member_task_ids': member_task_ids,
+            'disposition': disposition,
+            'origin_host': origin_host,
+            'probe_host': probe_host,
+            'gate_clearance': gate_clearance,
+            'post_landing_typecheck': post_landing_typecheck,
+            'main_sha': main_sha,
+            'gates_unmeasured': list(gates_unmeasured) or None,
+        }
+        data: dict = {'outcome': outcome} | {
+            key: value for key, value in optional.items() if value is not None
+        }
         if skew_evidence is not None:
             for key, items in (
                 ('failing_tests', skew_evidence.failing_tests),
@@ -761,7 +783,7 @@ class PostMergePyrightResult:
             type-check command timed out.  A subproject can appear in both
             this list and ``failing_subprojects`` when ``block_on_timeout=True``
             (pre-advance gate), or only here when ``block_on_timeout=False``
-            (post-advance fail-open path).  Empty list means no timeouts.
+            (post-advance check).  Empty list means no timeouts.
         detail: Bounded human-readable detail from the first failing
             subproject's output, for inclusion in the escalation reason.
         checked_tree: The tree of the worktree the check ran in, or None
@@ -784,86 +806,82 @@ class PostMergePyrightResult:
         return bool(self.timed_out_subprojects)
 
 
-async def _resolve_second_parent(git_ops: GitOps, sha: str) -> str | None:
-    """Return the second parent (``sha^2``) of a merge commit, or None.
+def _measured_or(settled: T | OnUnmeasured, unmeasured: T) -> T:
+    """The settled value of a probe whose policy can only pass, reading an unmeasured one as *unmeasured*."""
+    return unmeasured if isinstance(settled, OnUnmeasured) else settled
 
-    Runs ``git rev-parse <sha>^2`` in *git_ops.project_root*.  Returns the
-    stripped SHA string on success (rc==0) or ``None`` if the commit has no
-    second parent or the command fails (e.g. fast-forward commit, transient
-    git error, or missing worktree).
 
-    Used by :func:`_finalize_advanced_merge` to derive the branch tip that was
-    actually merged into the ``--no-ff`` merge commit so the post-merge
-    equivalence gate compares the right tree (drift-proof vs a lane whose
-    worktree HEAD has been hijacked or rebased after snapshotting).
+async def _read_git(
+    command: list[str], cwd: Path, *, probe: ProbeId, doing: str,
+) -> GateMeasurement[str]:
+    """*command*'s stdout, or *probe* unmeasured when git exits non-zero.
 
-    Fail-open: any exception returns ``None`` so the caller falls back to the
-    next tier (``merged_branch_tip`` or ``req.snapshot_tip``).
+    *doing* must name the revisions read: ``git merge-base`` fails with an
+    empty stderr, so the reason is then all that says what could not be read.
     """
-    try:
-        rc, out, _err = await run_in_worktree_triple(
-            ['git', 'rev-parse', f'{sha}^2'],
-            cwd=git_ops.project_root,
-        )
-    except Exception:
-        # Abnormal failure (subprocess spawn error etc.) — the routine
-        # "commit has no second parent" case returns rc != 0 below, NOT here.
-        # Log so the fail-open to the next tip-resolution tier is observable
-        # (task 1917 added this fail-open silently; greens the shared
-        # silent-fallthrough gate, which requires WARN+ logging or re-raise).
-        logger.warning(
-            '_resolve_second_parent: git rev-parse %s^2 raised — '
-            'falling open to None (caller uses next tip tier)',
-            sha,
-            exc_info=True,
-        )
-        return None
+    rc, out, err = await run_in_worktree_triple(command, cwd=cwd)
     if rc != 0:
-        return None
-    return out.strip() or None
+        return Unmeasurable(probe, f'{doing} failed', rc, err)
+    return Measured(out)
 
 
-async def _commit_is_linear(git_ops: GitOps, sha: str) -> bool:
-    """Return ``True`` iff *sha* is a commit with at most one parent (linear/rebase).
+async def _ask_git(
+    command: list[str], cwd: Path, *, probe: ProbeId, doing: str,
+) -> GateMeasurement[bool]:
+    """The answer of a git command that exits 0 for yes and 1 for no."""
+    rc, _out, err = await run_in_worktree_triple(command, cwd=cwd)
+    if rc not in (0, 1):
+        return Unmeasurable(probe, f'{doing} failed', rc, err)
+    return Measured(rc == 0)
 
-    Runs ``git rev-list --parents -n 1 <sha>`` in *git_ops.project_root*.  The
-    output is a single line of the form ``<sha> [<parent1> [<parent2> ...]]``.
-    A linear (rebase-flattened) commit has ≤1 parent token after its own SHA,
-    so the split yields ≤2 tokens total.
 
-    Returns ``False`` on any git error or if the commit has ≥2 parents (a real
-    ``--no-ff`` merge commit).  Fail-closed: returns ``False`` on error so the
-    caller does NOT suppress the worktree-HEAD fallback when the linearity check
-    is inconclusive (defense-in-depth — never masks a drop).
-
-    Used by :func:`_finalize_advanced_merge` as the gating condition for the
-    task-1928 fail-safe: the fail-safe (``allow_worktree_head_fallback=False``)
-    is applied ONLY when (a) no trusted branch tip is recoverable via the
-    three-term chain AND (b) the advanced SHA is *positively* linear.  This
-    distinguishes a genuinely rebase-flattened landing (safe to skip the
-    redundant gate — the tree was already re-verified by ``_reverify_rebased_tree``)
-    from a transient ``^2`` git error on a real merge commit (must keep the
-    legacy HEAD check to avoid masking a real drop).
-    """
+async def _commit_parents(
+    git_ops: GitOps, sha: str, *, probe: ProbeId,
+) -> GateMeasurement[tuple[str, ...]]:
+    """The parents of commit *sha*, first parent first."""
+    doing = f'reading the parents of {sha}'
     try:
-        rc, out, _err = await run_in_worktree_triple(
+        listed = await _read_git(
             ['git', 'rev-list', '--parents', '-n', '1', sha],
-            cwd=git_ops.project_root,
+            git_ops.project_root, probe=probe, doing=doing,
         )
-    except Exception:
-        logger.warning(
-            '_commit_is_linear: git rev-list raised for %s — '
-            'returning False (fail-closed: keep legacy HEAD check)',
-            sha,
-            exc_info=True,
-        )
-        return False
-    if rc != 0:
-        return False
-    # Output: "<sha> [parent1] [parent2] ..."
-    # Linear commit → ≤1 parent → ≤2 tokens.
-    tokens = out.strip().split()
-    return len(tokens) <= 2
+    except Exception as exc:
+        return Unmeasurable(probe, f'{doing} raised', None, repr(exc))
+    if isinstance(listed, Unmeasurable):
+        return listed
+    return Measured(tuple(listed.value.split()[1:]))
+
+
+async def _resolve_second_parent(
+    git_ops: GitOps, sha: str, *, probe: ProbeId,
+) -> GateMeasurement[str | None]:
+    """The second parent of commit *sha*, ``Measured(None)`` when it has only one.
+
+    For the ``--no-ff`` merge of a branch that is the branch tip the merge was
+    built from, which a worktree HEAD that has since been rebased or hijacked
+    is not.
+    """
+    parents = await _commit_parents(git_ops, sha, probe=probe)
+    if isinstance(parents, Unmeasurable):
+        return parents
+    return Measured(parents.value[1] if len(parents.value) > 1 else None)
+
+
+async def landed_branch_tip(
+    git_ops: GitOps, landed_sha: str, settler: GateSettler,
+) -> str | None:
+    """The branch tip *landed_sha* merged, or None when it is linear or unreadable."""
+    return _measured_or(settler.settle(
+        await _resolve_second_parent(git_ops, landed_sha, probe=ProbeId.finalize_second_parent),
+    ), None)
+
+
+async def _commit_is_linear(git_ops: GitOps, sha: str) -> GateMeasurement[bool]:
+    """Whether *sha* has at most one parent, as a rebase or fast-forward landing leaves it."""
+    parents = await _commit_parents(git_ops, sha, probe=ProbeId.finalize_linearity)
+    if isinstance(parents, Unmeasurable):
+        return parents
+    return Measured(len(parents.value) <= 1)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -924,6 +942,7 @@ class _PostAdvanceContext:
     git_ops: GitOps
     req: MergeRequest
     event_store: EventStore | None
+    settler: GateSettler
     advanced_sha: str
     base_sha: str
     resolved_merged_tip: str | None
@@ -937,12 +956,13 @@ class _PostAdvanceContext:
 
 async def _run_equivalence_gate(ctx: _PostAdvanceContext) -> GateVerdict:
     """Decision-2 post-merge content-equivalence gate."""
-    equiv_failed = await _check_post_merge_equivalence(
+    equiv_failed = _measured_or(ctx.settler.settle(await _check_post_merge_equivalence(
         ctx.req.worktree, ctx.advanced_sha, ctx.git_ops, ctx.base_sha,
+        settler=ctx.settler,
         task_id=ctx.req.task_id,
         merged_tip=ctx.resolved_merged_tip,
         allow_worktree_head_fallback=ctx.allow_worktree_head_fallback,
-    )
+    )), [])
     if not equiv_failed:
         return GateVerdict.ok()
 
@@ -978,18 +998,19 @@ async def _run_pyright_gate(ctx: _PostAdvanceContext) -> GateVerdict:
             ctx.req.task_id, ctx.log_label, ctx.advanced_sha[:12], ctx.post_landing_typecheck,
         )
         return GateVerdict.ok()
-    pyright_result = await _check_post_merge_pyright(
+    pyright_result = _measured_or(ctx.settler.settle(await _check_post_merge_pyright(
         ctx.advanced_sha, ctx.git_ops, ctx.req.config, ctx.req.module_configs,
         task_id=ctx.req.task_id,
-    )
+    )), PostMergePyrightResult())
     if not pyright_result.broken:
         return GateVerdict.ok()
 
     logger.warning(
-        'Task %s%s: post-merge unscoped type-check failed for %s on %s',
+        'Task %s%s: post-merge unscoped type-check failed for %s on %s (timed out: %r)',
         ctx.req.task_id, ctx.log_label,
         ', '.join(pyright_result.failing_subprojects),
         ctx.advanced_sha[:12],
+        pyright_result.timed_out_subprojects,
     )
     return GateVerdict.block(
         reason=(
@@ -1019,6 +1040,8 @@ async def _finalize_advanced_merge(
     req: MergeRequest,
     event_store: EventStore | None,
     *,
+    reporter: GateUnmeasuredReporter,
+    gates_unmeasured: Sequence[GateId],
     merge_commit_fallback: str,
     base_sha: str,
     started_monotonic: float | None,
@@ -1065,6 +1088,10 @@ async def _finalize_advanced_merge(
     may rest on; ``typecheck_coverage.py::post_landing_typecheck`` decides
     from it whether the pyright gate runs (task 10998).  ``None`` (trains,
     and every landing whose verify reported no tree) runs it.
+
+    *reporter* records each gate that cannot measure and says what it does
+    then.  *gates_unmeasured* is the gates that already could not measure this
+    merge before it landed; the closing ``merge_attempt`` row names them first.
     """
     cas_retries.pop(req.task_id, None)
     timeouts.pop(req.task_id, None)
@@ -1079,8 +1106,9 @@ async def _finalize_advanced_merge(
     # equivalence gate is drift-proof when a warm lane's worktree HEAD has
     # been rebased or hijacked after the snapshot was taken.
     # Fallback chain: advanced_sha^2 → merged_branch_tip (caller) → req.snapshot_tip.
+    settler = GateSettler(reporter, task_id=req.task_id, unmeasured=gates_unmeasured)
     resolved_merged_tip = (
-        (await _resolve_second_parent(git_ops, advanced_sha))
+        (await landed_branch_tip(git_ops, advanced_sha, settler))
         or merged_branch_tip
         or getattr(req, 'snapshot_tip', None)
     )
@@ -1094,18 +1122,19 @@ async def _finalize_advanced_merge(
     # landings (where _reverify_rebased_tree also ran) and ff-style landings (where
     # it did not): in both cases a genuine file drop would require the branch itself
     # to have differed from what was merged, which the linear commit topology rules
-    # out.  The positive-linearity check (_commit_is_linear) distinguishes a confirmed
-    # linear commit from a transient ^2 git error on a real merge commit —
-    # the latter must keep the legacy HEAD check to avoid masking a real drop.
-    allow_worktree_head_fallback = True
-    if resolved_merged_tip is None and await _commit_is_linear(git_ops, advanced_sha):
-        allow_worktree_head_fallback = False
+    # out.  A landing whose linearity could not be measured may be a real merge
+    # commit, so it keeps the HEAD check to avoid masking a real drop.
+    allow_worktree_head_fallback = not (
+        resolved_merged_tip is None
+        and settler.settle(await _commit_is_linear(git_ops, advanced_sha)) is True
+    )
 
     typecheck = await _decide_post_landing_typecheck(git_ops, advanced_sha, typecheck_coverage)
     ctx = _PostAdvanceContext(
         git_ops=git_ops,
         req=req,
         event_store=event_store,
+        settler=settler,
         advanced_sha=advanced_sha,
         base_sha=base_sha,
         resolved_merged_tip=resolved_merged_tip,
@@ -1149,6 +1178,7 @@ async def _finalize_advanced_merge(
             duration_ms=_elapsed_ms(started_monotonic),
             train_id=train_id,
             member_task_ids=member_task_ids,
+            gates_unmeasured=settler.unmeasured,
         )
         terminal = MergeOutcome('blocked', merge_sha=verdict.merge_sha, reason=reason)
         break
@@ -1167,6 +1197,7 @@ async def _finalize_advanced_merge(
         train_id=train_id,
         member_task_ids=member_task_ids,
         post_landing_typecheck=ctx.post_landing_typecheck,
+        gates_unmeasured=settler.unmeasured,
     )
     # *advanced_sha* is on main and every post-advance gate passed, so it is a
     # commit a green gate run has been observed on.  For every caller but
@@ -1463,10 +1494,9 @@ async def _rename_pairs(
     to_ref: str,
     git_ops: GitOps,
     *,
-    log_prefix: str,
-    task_id: str | None = None,
-) -> list[tuple[str, str]] | None:
-    """Return ``(old_path, new_path)`` for every rename between two trees.
+    probe: ProbeId,
+) -> GateMeasurement[list[tuple[str, str]]]:
+    """``(old_path, new_path)`` for every rename between two trees.
 
     The one place in this module that asks git "what was renamed between
     these two trees".  Both rename-aware gates are built on it, on
@@ -1489,31 +1519,24 @@ async def _rename_pairs(
     accounted-for, or a copy source as relocated, would suppress a path
     whose content genuinely could have been dropped.
 
-    Returns ``None`` — never a partial list — on rc != 0, so every caller
-    can tell "git could not answer" from "git answered: no renames".
+    An empty list is an answer: git read both trees and found no renames.
     """
-    rc, out, err = await run_in_worktree_triple(
+    diff = await _read_git(
         ['git', 'diff', '-M', '--name-status', from_ref, to_ref],
-        cwd=git_ops.project_root,
+        git_ops.project_root, probe=probe, doing=f'rename-pair diff {from_ref}..{to_ref}',
     )
-    if rc != 0:
-        logger.warning(
-            '%s: rename-pair diff %s..%s failed (rc=%d, stderr=%s); '
-            'failing open. task_id=%s',
-            log_prefix, from_ref, to_ref, rc, err.strip(),
-            task_id or '<unknown>',
-        )
-        return None
+    if isinstance(diff, Unmeasurable):
+        return diff
 
     pairs: list[tuple[str, str]] = []
-    for line in out.splitlines():
+    for line in diff.value.splitlines():
         fields = line.split('\t')
         if len(fields) < 3:
             continue
         status, old_path, new_path = fields[0], fields[1], fields[2]
         if status.startswith('R') and old_path and new_path:
             pairs.append((old_path, new_path))
-    return pairs
+    return Measured(pairs)
 
 
 async def _branch_delta_survives(
@@ -1522,9 +1545,9 @@ async def _branch_delta_survives(
     merged: tuple[str, str],
     git_ops: GitOps,
     *,
-    log_prefix: str,
+    probe: ProbeId,
     task_id: str | None = None,
-) -> bool:
+) -> GateMeasurement[bool]:
     """True only when the branch's own delta is demonstrably in the merge.
 
     Each argument is a ``(rev, path)`` pair: what the branch started
@@ -1534,17 +1557,17 @@ async def _branch_delta_survives(
     pairs.  A pair is therefore only a CANDIDATE for suppression; this is
     the check that confirms one.
 
-    EVERY failure mode returns False, i.e. "keep flagging".  That is the
-    safe direction even though the surrounding gates fail OPEN on git
-    errors: declining an unproven suppression merely restores the
-    pre-rename-awareness behaviour, which by construction cannot
-    introduce a false block relative to main, whereas failing open here
+    A read git could not make is unmeasured, and the policy row of either
+    delta-survival probe is ``flag`` even though the surrounding gates'
+    whole-gate rows are ``pass``: declining an unproven suppression merely
+    restores the pre-rename-awareness behaviour, which by construction
+    cannot introduce a false block relative to main, whereas passing here
     would hide genuine work loss.
 
     Evidence is gathered in three ascending steps, each cheaper and
     stronger than the one below it:
 
-    1. The merged path must RESOLVE TO A BLOB.  This is checked first and
+    1. The merged path must BE A BLOB in the merge's tree.  This is checked first and
        unconditionally, because a branch delta can legitimately be EMPTY —
        a pure relocation edits nothing — and an empty patch reverse-applies
        against anything, including a resolution that deleted the file
@@ -1566,7 +1589,7 @@ async def _branch_delta_survives(
     three lines away still reverse-applies cleanly).  A blob that is not
     valid UTF-8 — binary, or text in a legacy encoding — cannot reach step
     3 at all, because ``run_in_worktree_triple`` decodes stdout strictly; the read is
-    therefore guarded and flags.  (Step 3 is reached only when step 2
+    therefore guarded and unmeasured.  (Step 3 is reached only when step 2
     failed, i.e. main also edited it — a binary file the branch alone
     touched suppresses at step 2 without a read.)  A third follows from
     ``run_in_worktree_triple`` stripping stdout: a patch whose final context line carries
@@ -1575,83 +1598,79 @@ async def _branch_delta_survives(
     proves survival but inequality proves nothing, so it may only
     short-circuit toward True.
     """
-    rc, patch, err = await run_in_worktree_triple(
-        ['git', 'diff', f'{before[0]}:{before[1]}', f'{after[0]}:{after[1]}'],
-        cwd=git_ops.project_root,
-    )
-    if rc != 0:
-        logger.warning(
-            '%s: branch-delta diff %s:%s..%s:%s failed (rc=%d, stderr=%s); '
-            'not suppressing. task_id=%s',
-            log_prefix, before[0], before[1], after[0], after[1],
-            rc, err.strip(), task_id or '<unknown>',
-        )
-        return False
-    rc, _oid, err = await run_in_worktree_triple(
-        ['git', 'rev-parse', '--verify', f'{merged[0]}:{merged[1]}'],
-        cwd=git_ops.project_root,
-    )
-    if rc != 0:
-        logger.warning(
-            '%s: merged path %s:%s resolves to no blob (rc=%d, stderr=%s); '
-            'the branch delta did not survive, not suppressing. task_id=%s',
-            log_prefix, merged[0], merged[1], rc, err.strip(),
-            task_id or '<unknown>',
-        )
-        return False
+    cwd = git_ops.project_root
+    before_blob, after_blob, merged_blob = (':'.join(at) for at in (before, after, merged))
 
-    if not patch.strip():
-        return True
+    delta = await _read_git(
+        ['git', 'diff', before_blob, after_blob],
+        cwd, probe=probe, doing=f'branch-delta diff {before_blob}..{after_blob}',
+    )
+    if isinstance(delta, Unmeasurable):
+        return delta
+
+    merged_rev, merged_path = merged
+    merged_entry = await _read_git(
+        ['git', 'ls-tree', '--full-tree', merged_rev, '--', merged_path],
+        cwd, probe=probe, doing=f'listing merged path {merged_blob}',
+    )
+    if isinstance(merged_entry, Unmeasurable):
+        return merged_entry
+    if _ls_tree_object_type(merged_entry.value) != 'blob':
+        logger.warning(
+            '%s: merged path %s resolves to no blob; '
+            'the branch delta did not survive, not suppressing. task_id=%s',
+            probe.gate, merged_blob, task_id or '<unknown>',
+        )
+        return Measured(False)
+
+    if not delta.value.strip():
+        return Measured(True)
 
     # ``--quiet`` implies ``--exit-code`` and prints nothing, so this asks
     # "are these two blobs identical?" without decoding either — the one
     # question about an undecodable payload that can still be answered.
-    rc, _out, _err = await run_in_worktree_triple(
-        ['git', 'diff', '--quiet',
-         f'{after[0]}:{after[1]}', f'{merged[0]}:{merged[1]}'],
-        cwd=git_ops.project_root,
+    landed_verbatim = await _ask_git(
+        ['git', 'diff', '--quiet', after_blob, merged_blob],
+        cwd, probe=probe, doing=f'comparing {after_blob} with {merged_blob}',
     )
-    if rc == 0:
-        return True
+    if isinstance(landed_verbatim, Unmeasurable) or landed_verbatim.value:
+        return landed_verbatim
 
     try:
-        rc, blob, err = await run_in_worktree_triple(
-            ['git', 'show', f'{merged[0]}:{merged[1]}'],
-            cwd=git_ops.project_root,
+        landed = await _read_git(
+            ['git', 'show', merged_blob],
+            cwd, probe=probe, doing=f'reading merged blob {merged_blob}',
         )
     except UnicodeDecodeError:
-        logger.warning(
-            '%s: merged blob %s:%s is not valid UTF-8 and cannot be '
-            'patch-verified; not suppressing. task_id=%s',
-            log_prefix, merged[0], merged[1], task_id or '<unknown>',
-        )
-        return False
-    if rc != 0:
-        logger.warning(
-            '%s: merged blob %s:%s unreadable (rc=%d, stderr=%s); '
-            'not suppressing. task_id=%s',
-            log_prefix, merged[0], merged[1], rc, err.strip(),
-            task_id or '<unknown>',
-        )
-        return False
+        return Unmeasurable(probe, f'merged blob {merged_blob} is not valid UTF-8', None, '')
+    if isinstance(landed, Unmeasurable):
+        return landed
+    return await _patch_reverse_applies(delta.value, after[1], landed.value, probe=probe)
 
+
+async def _patch_reverse_applies(
+    patch: str, patched_path: str, content: str, *, probe: ProbeId,
+) -> GateMeasurement[bool]:
+    """Whether *patch*, whose new side is *patched_path*, can be undone in *content*.
+
+    Both texts come from ``run_in_worktree_triple``, which strips stdout, and
+    ``git apply`` rejects a patch with no final newline as "corrupt patch at
+    line N", so *patch* is re-terminated here.
+    """
     with tempfile.TemporaryDirectory() as tmpdir:
         tmp = Path(tmpdir)
-        # ``run_in_worktree_triple`` returns ``stdout.decode().strip()``, and ``git apply``
-        # rejects a patch with no final newline as "corrupt patch at line
-        # N".  Re-terminate rather than reaching for an unstripped runner.
         (tmp / 'delta.patch').write_text(patch + '\n')
-        # The AFTER path, NOT the merged path: `git apply -R` locates the
-        # file by the patch's ``b/`` (new) side.  A fresh tmpdir is also
-        # required — with differing a/b paths, reverse-apply additionally
-        # demands the ``a/`` path be absent.
-        staged = tmp / after[1]
+        # ``git apply -R`` locates the file by the patch's ``b/`` (new) side,
+        # so *content* is staged there and not at the path it was merged to.
+        # The fresh tmpdir is also required: with differing a/b paths,
+        # reverse-apply additionally demands that the ``a/`` path be absent.
+        staged = tmp / patched_path
         staged.parent.mkdir(parents=True, exist_ok=True)
-        staged.write_text(blob)
-        rc, _, _ = await run_in_worktree_triple(
-            ['git', 'apply', '--check', '-R', '-p1', 'delta.patch'], cwd=tmp,
+        staged.write_text(content)
+        return await _ask_git(
+            ['git', 'apply', '--check', '-R', '-p1', 'delta.patch'],
+            tmp, probe=probe, doing=f'reverse-applying the branch delta of {patched_path}',
         )
-    return rc == 0
 
 
 async def _rename_aware_real_drops(
@@ -1662,8 +1681,9 @@ async def _rename_aware_real_drops(
     merge_commit_sha: str,
     git_ops: GitOps,
     *,
+    settler: GateSettler,
     task_id: str | None = None,
-) -> list[str] | None:
+) -> GateMeasurement[list[str]]:
     """Intersect the drop set with branch-authored work, discounting renames.
 
     A path can disappear from ``task_head`` for two very different
@@ -1677,31 +1697,31 @@ async def _rename_aware_real_drops(
     two outcomes are indistinguishable by pairing alone.  The candidate
     is therefore confirmed by :func:`_branch_delta_survives`, which
     re-applies the branch's own delta against the merged blob; only a
-    confirmed pair is discounted.
+    confirmed pair is discounted.  A pair that cannot be confirmed or refuted
+    decides one path only, so it is settled here through *settler*.
 
     Merge-diff order is preserved, as the caller's warning reports it.
 
-    Returns ``None`` when the rename map is unreadable, so the caller can
-    fail open rather than flagging a phantom drop on a transient error.
+    An unreadable rename map leaves the whole guard unmeasured: without it
+    a relocation cannot be told from a drop.
     """
     pairs = await _rename_pairs(
-        task_head, merge_commit_sha, git_ops,
-        log_prefix='drop-guard', task_id=task_id,
+        task_head, merge_commit_sha, git_ops, probe=ProbeId.drop_guard_rename_pairs,
     )
-    if pairs is None:
-        return None
+    if isinstance(pairs, Unmeasurable):
+        return pairs
 
-    relocated = {old: new for old, new in pairs}
+    relocated = {old: new for old, new in pairs.value}
     authored = [p for p in dropped_in_merge if p in branch_changed]
 
     real_drops: list[str] = []
     suppressed: list[tuple[str, str]] = []
     for p in authored:
         new = relocated.get(p)
-        if new is not None and await _branch_delta_survives(
+        if new is not None and settler.settle(await _branch_delta_survives(
             (base, p), (task_head, p), (merge_commit_sha, new),
-            git_ops, log_prefix='drop-guard', task_id=task_id,
-        ):
+            git_ops, probe=ProbeId.drop_guard_delta_survival, task_id=task_id,
+        )) is True:
             suppressed.append((p, new))
         else:
             real_drops.append(p)
@@ -1712,7 +1732,7 @@ async def _rename_aware_real_drops(
             '%r (old, new). task_id=%s merge_commit_sha=%s',
             suppressed, task_id or '<unknown>', merge_commit_sha,
         )
-    return real_drops
+    return Measured(real_drops)
 
 
 async def _check_plan_targets_in_tree(
@@ -1720,9 +1740,10 @@ async def _check_plan_targets_in_tree(
     git_ops: GitOps,
     main_sha: str,
     *,
+    settler: GateSettler,
     task_id: str | None = None,
-) -> DropGuardResult:
-    """Return a :class:`DropGuardResult` listing files dropped by the merger.
+) -> GateMeasurement[DropGuardResult]:
+    """The files dropped by the merger, as a :class:`DropGuardResult`.
 
     Compares ``task_HEAD`` (the merge commit's second parent: the tip
     ``GitOps.merge_to_main`` merged, never a worktree HEAD, which a recycled
@@ -1760,87 +1781,90 @@ async def _check_plan_targets_in_tree(
     that discarded the branch's edit, confirms it by re-applying the
     branch's own delta against the merged blob before discounting it.
 
-    Fail-open on rc != 0: post-merge verify is the next safety net, and
-    flagging a phantom drop on a transient git error is worse than missing
-    a real one.  Loud-log so regressions surface in ops.
+    A read git cannot make leaves the guard unmeasured, which passes:
+    post-merge verify is the next safety net, and flagging a phantom drop on
+    a transient git error is worse than missing a real one.  Only a single
+    relocation that cannot be confirmed is settled here, through *settler*.
     """
-    task_head = await _resolve_second_parent(git_ops, merge_commit_sha)
+    second_parent = await _resolve_second_parent(
+        git_ops, merge_commit_sha, probe=ProbeId.drop_guard_second_parent,
+    )
+    if isinstance(second_parent, Unmeasurable):
+        return second_parent
+    task_head = second_parent.value
     if task_head is None:
-        logger.warning(
-            'drop-guard: merge commit %s has no readable second parent (not a '
-            '--no-ff merge of a branch); failing open. task_id=%s',
-            merge_commit_sha, task_id or '<unknown>',
+        return Unmeasurable(
+            ProbeId.drop_guard_second_parent, 'merge commit has one parent', None, '',
         )
-        return DropGuardResult()
+    cwd = git_ops.project_root
 
     # Shared baseline: what the branch and main diverged from.  Subtracting
     # main-side change below is anchored here.
-    rc, base_out, base_err = await run_in_worktree_triple(
+    merge_base = await _read_git(
         ['git', 'merge-base', task_head, main_sha],
-        cwd=git_ops.project_root,
+        cwd, probe=ProbeId.drop_guard_merge_base, doing=f'merge-base {task_head} {main_sha}',
     )
-    if rc != 0:
-        logger.warning(
-            'drop-guard: merge-base %s %s failed (rc=%d, stderr=%s); '
-            'failing open. task_id=%s',
-            task_head, main_sha, rc, base_err.strip(),
-            task_id or '<unknown>',
-        )
-        return DropGuardResult()
-    base = base_out.strip()
+    if isinstance(merge_base, Unmeasurable):
+        return merge_base
+    base = merge_base.value.strip()
 
     # Files the branch itself ADDED or MODIFIED since the merge-base.  A
     # legitimately-dropped path the branch never touched (e.g. sibling-moved
     # on main) is absent here, so the intersection below excludes it.
-    rc, changed_out, changed_err = await run_in_worktree_triple(
-        [
-            'git', 'diff', '--name-only', '--no-renames',
-            '--diff-filter=AM', base, task_head,
-        ],
-        cwd=git_ops.project_root,
+    changed = await _read_git(
+        ['git', 'diff', '--name-only', '--no-renames', '--diff-filter=AM', base, task_head],
+        cwd, probe=ProbeId.drop_guard_branch_diff,
+        doing=f'branch-changed diff {base}..{task_head}',
     )
-    if rc != 0:
-        logger.warning(
-            'drop-guard: branch-changed diff %s..%s failed (rc=%d, stderr=%s); '
-            'failing open. task_id=%s',
-            base, task_head, rc, changed_err.strip(),
-            task_id or '<unknown>',
-        )
-        return DropGuardResult()
-    branch_changed = {ln.strip() for ln in changed_out.splitlines() if ln.strip()}
+    if isinstance(changed, Unmeasurable):
+        return changed
 
-    rc, out, err = await run_in_worktree_triple(
+    deleted = await _read_git(
         [
             'git', 'diff', '--name-only', '--no-renames',
             '--diff-filter=D', task_head, merge_commit_sha,
         ],
-        cwd=git_ops.project_root,
+        cwd, probe=ProbeId.drop_guard_deletion_diff,
+        doing=f'dropped-in-merge diff {task_head}..{merge_commit_sha}',
     )
-    if rc != 0:
-        logger.warning(
-            'drop-guard: git diff %s..%s failed (rc=%d, stderr=%s); '
-            'failing open. task_id=%s',
-            task_head, merge_commit_sha, rc, err.strip(),
-            task_id or '<unknown>',
-        )
-        return DropGuardResult()
+    if isinstance(deleted, Unmeasurable):
+        return deleted
 
-    dropped_in_merge = [ln.strip() for ln in out.splitlines() if ln.strip()]
     # Subtract main-side change: only a path the branch actually produced
     # AND the merge discarded — not merely relocated — is a real drop.
     real_drops = await _rename_aware_real_drops(
-        dropped_in_merge, branch_changed, base, task_head, merge_commit_sha,
-        git_ops, task_id=task_id,
+        _listed_paths(deleted.value), set(_listed_paths(changed.value)),
+        base, task_head, merge_commit_sha, git_ops, settler=settler, task_id=task_id,
     )
-    if real_drops is None:
-        return DropGuardResult()
-    if real_drops:
+    if isinstance(real_drops, Unmeasurable):
+        return real_drops
+    if real_drops.value:
         logger.warning(
             'drop-guard: dropped_plan_targets '
             'task_id=%s merge_commit_sha=%s task_head=%s dropped=%r',
-            task_id or '<unknown>', merge_commit_sha, task_head, real_drops,
+            task_id or '<unknown>', merge_commit_sha, task_head, real_drops.value,
         )
-    return DropGuardResult(dropped=real_drops)
+    return Measured(DropGuardResult(dropped=real_drops.value))
+
+
+def _listed_paths(name_only_output: str) -> list[str]:
+    """The paths of a ``git diff --name-only``, in git's order."""
+    return [line.strip() for line in name_only_output.splitlines() if line.strip()]
+
+
+async def files_dropped_by_merge(
+    merge_commit_sha: str,
+    git_ops: GitOps,
+    main_sha: str,
+    *,
+    settler: GateSettler,
+    task_id: str | None = None,
+) -> list[str]:
+    """The drop guard's finding on one merge; no files when it could not measure."""
+    result = _measured_or(settler.settle(await _check_plan_targets_in_tree(
+        merge_commit_sha, git_ops, main_sha, settler=settler, task_id=task_id,
+    )), DropGuardResult())
+    return result.dropped
 
 
 def is_cross_repo_task(
@@ -3355,8 +3379,9 @@ async def _rename_aware_compare_set(
     advanced_sha: str,
     git_ops: GitOps,
     *,
+    settler: GateSettler,
     task_id: str | None = None,
-) -> list[str] | None:
+) -> GateMeasurement[list[str]]:
     """Subtract main-side change from *branch_touched*, following renames.
 
     The string-only rule — "keep a branch-touched path main did not touch"
@@ -3372,23 +3397,24 @@ async def _rename_aware_compare_set(
     covers that case, since the branch's old path is already absent from
     ``task_head`` and so never reaches the drop-guard's ``D`` set.
     Exclusion therefore requires :func:`_branch_delta_survives` to
-    re-apply the branch's delta against the merged blob.
+    re-apply the branch's delta against the merged blob.  A pair that cannot
+    be confirmed or refuted decides one path only, so it is settled here
+    through *settler*.
 
     The branch's OLD path deliberately stays in the compare set when main
     did not touch it: a resolution that RESURRECTS a path the branch
     deleted is caught precisely because that path is still compared.
 
-    Returns ``None`` when the rename map is unreadable, so the caller can
-    fail open rather than silently running the buggy string-only rule.
+    An unreadable rename map leaves the whole gate unmeasured rather than
+    silently running the buggy string-only rule.
     """
     pairs = await _rename_pairs(
-        base_sha, branch_head, git_ops,
-        log_prefix='post-merge-equiv', task_id=task_id,
+        base_sha, branch_head, git_ops, probe=ProbeId.equivalence_rename_pairs,
     )
-    if pairs is None:
-        return None
+    if isinstance(pairs, Unmeasurable):
+        return pairs
 
-    sources = {new: old for old, new in pairs}
+    sources = {new: old for old, new in pairs.value}
     compare_set: list[str] = []
     suppressed: list[tuple[str, str]] = []
     for p in branch_touched:
@@ -3399,10 +3425,12 @@ async def _rename_aware_compare_set(
         # branch_head:new), unlike the drop-guard's case where the branch
         # edited in place and the MERGE relocated.  The blob-to-blob diff
         # form absorbs both without special-casing.
-        if old is not None and old in main_touched and await _branch_delta_survives(
-            (base_sha, old), (branch_head, p), (advanced_sha, p),
-            git_ops, log_prefix='post-merge-equiv', task_id=task_id,
-        ):
+        if old is not None and old in main_touched and settler.settle(
+            await _branch_delta_survives(
+                (base_sha, old), (branch_head, p), (advanced_sha, p),
+                git_ops, probe=ProbeId.equivalence_delta_survival, task_id=task_id,
+            ),
+        ) is True:
             suppressed.append((p, old))
         else:
             compare_set.append(p)
@@ -3413,7 +3441,7 @@ async def _rename_aware_compare_set(
             'comparing %r (target, source). task_id=%s',
             suppressed, task_id or '<unknown>',
         )
-    return compare_set
+    return Measured(compare_set)
 
 
 async def _check_post_merge_equivalence(
@@ -3422,11 +3450,12 @@ async def _check_post_merge_equivalence(
     git_ops: GitOps,
     main_sha: str,
     *,
+    settler: GateSettler,
     task_id: str | None = None,
     merged_tip: str | None = None,
     allow_worktree_head_fallback: bool = True,
-) -> list[str]:
-    """Return branch-touched paths whose ``advanced_sha`` blob differs from ``branch_HEAD``.
+) -> GateMeasurement[list[str]]:
+    """Branch-touched paths whose ``advanced_sha`` blob differs from ``branch_HEAD``.
 
     Decision-2 post-merge gate: every file the branch touched must appear
     in the advanced main commit with identical content.  Files the branch
@@ -3473,9 +3502,10 @@ async def _check_post_merge_equivalence(
     Empty list = clean preservation (ff-merge, --no-ff with no conflicts,
     clean rebase).  Non-empty = caller treats as a hard failure.
 
-    Fail-open on git error: returns an empty list and logs a WARNING.
-    The call is a defense-in-depth check; a transient git error must
-    not block a successful merge from being recorded.
+    A read git cannot make leaves the gate unmeasured, which passes: this is
+    a defense-in-depth check, and a transient git error must not block a
+    successful merge from being recorded.  Only a single relocation that
+    cannot be confirmed is settled here, through *settler*.
 
     *merged_tip* — when provided, it is used directly as the branch tip to
     compare against ``advanced_sha``, bypassing the ``git rev-parse HEAD``
@@ -3486,8 +3516,7 @@ async def _check_post_merge_equivalence(
     worktree-HEAD behaviour is preserved for back-compat.
 
     *allow_worktree_head_fallback* — when ``False`` and ``merged_tip`` is
-    ``None``, return ``[]`` immediately WITHOUT reading the live worktree
-    HEAD.  This is set to ``False`` by :func:`_finalize_advanced_merge`
+    ``None``, nothing diverges and the live worktree HEAD is NOT read.  This is set to ``False`` by :func:`_finalize_advanced_merge`
     when no trusted branch tip is recoverable AND ``advanced_sha`` is
     positively linear (confirmed single-parent commit).  A linear
     ``advanced_sha`` means the landed tree is a fast-forward or
@@ -3502,64 +3531,46 @@ async def _check_post_merge_equivalence(
     elif not allow_worktree_head_fallback:
         # No trusted tip and caller explicitly suppressed the worktree-HEAD
         # fallback (advanced_sha is a positively-linear commit — the landed
-        # tree is equivalent to the branch tip by construction).  Return []
-        # rather than reading a potentially drifted live HEAD.
+        # tree is equivalent to the branch tip by construction), so a
+        # potentially drifted live HEAD is not read.
         logger.debug(
             'post-merge-equiv: allow_worktree_head_fallback=False with '
             'merged_tip=None — skipping gate (no HEAD read). '
             'task_id=%s advanced_sha=%s',
             task_id or '<unknown>', advanced_sha,
         )
-        return []
+        return Measured([])
     else:
-        rc, head_out, head_err = await run_in_worktree_triple(
-            ['git', 'rev-parse', 'HEAD'], cwd=task_worktree,
+        worktree_head = await _read_git(
+            ['git', 'rev-parse', 'HEAD'], task_worktree,
+            probe=ProbeId.equivalence_rev_parse_head, doing=f'rev-parse HEAD in {task_worktree}',
         )
-        if rc != 0:
-            logger.warning(
-                'post-merge-equiv: git rev-parse HEAD failed in %s '
-                '(rc=%d, stderr=%s); failing open. task_id=%s advanced_sha=%s',
-                task_worktree, rc, head_err.strip(),
-                task_id or '<unknown>', advanced_sha,
-            )
-            return []
-        branch_head = head_out.strip()
+        if isinstance(worktree_head, Unmeasurable):
+            return worktree_head
+        branch_head = worktree_head.value.strip()
+    cwd = git_ops.project_root
 
     # Determine the branch's touched set against the merge-base with the
     # PRE-merge main tip (main_sha).  Using main_sha rather than advanced_sha
     # lets us subtract main-side change below and stays rebase-robust.
-    rc, mb_out, mb_err = await run_in_worktree_triple(
+    merge_base = await _read_git(
         ['git', 'merge-base', branch_head, main_sha],
-        cwd=git_ops.project_root,
+        cwd, probe=ProbeId.equivalence_merge_base, doing=f'merge-base {branch_head} {main_sha}',
     )
-    if rc != 0:
-        logger.warning(
-            'post-merge-equiv: merge-base failed for %s..%s '
-            '(rc=%d, stderr=%s); failing open. task_id=%s',
-            branch_head, main_sha, rc, mb_err.strip(),
-            task_id or '<unknown>',
-        )
-        return []
-    base_sha = mb_out.strip()
+    if isinstance(merge_base, Unmeasurable):
+        return merge_base
+    base_sha = merge_base.value.strip()
 
-    rc, touched_out, touched_err = await run_in_worktree_triple(
-        [
-            'git', 'diff', '--name-only', '--no-renames',
-            base_sha, branch_head,
-        ],
-        cwd=git_ops.project_root,
+    touched = await _read_git(
+        ['git', 'diff', '--name-only', '--no-renames', base_sha, branch_head],
+        cwd, probe=ProbeId.equivalence_branch_diff,
+        doing=f'branch-touched diff {base_sha}..{branch_head}',
     )
-    if rc != 0:
-        logger.warning(
-            'post-merge-equiv: branch-touched diff failed for %s..%s '
-            '(rc=%d, stderr=%s); failing open. task_id=%s',
-            base_sha, branch_head, rc, touched_err.strip(),
-            task_id or '<unknown>',
-        )
-        return []
-    branch_touched = [ln.strip() for ln in touched_out.splitlines() if ln.strip()]
+    if isinstance(touched, Unmeasurable):
+        return touched
+    branch_touched = _listed_paths(touched.value)
     if not branch_touched:
-        return []
+        return Measured([])
 
     # Paths main independently changed since the shared baseline.  A clean
     # merge combining the branch's and a sibling's edits to such a path makes
@@ -3572,52 +3583,37 @@ async def _check_post_merge_equivalence(
     # advanced main past main_sha, main_touched may be a subset of what main
     # really changed, making the gate slightly more conservative (a rare
     # re-introduced FP) but never masking a drop — the safe direction.
-    rc, main_touched_out, main_touched_err = await run_in_worktree_triple(
-        [
-            'git', 'diff', '--name-only', '--no-renames',
-            base_sha, main_sha,
-        ],
-        cwd=git_ops.project_root,
+    main_changed = await _read_git(
+        ['git', 'diff', '--name-only', '--no-renames', base_sha, main_sha],
+        cwd, probe=ProbeId.equivalence_main_diff,
+        doing=f'main-touched diff {base_sha}..{main_sha}',
     )
-    if rc != 0:
-        logger.warning(
-            'post-merge-equiv: main-touched diff failed for %s..%s '
-            '(rc=%d, stderr=%s); failing open. task_id=%s',
-            base_sha, main_sha, rc, main_touched_err.strip(),
-            task_id or '<unknown>',
-        )
-        return []
-    main_touched = {ln.strip() for ln in main_touched_out.splitlines() if ln.strip()}
+    if isinstance(main_changed, Unmeasurable):
+        return main_changed
 
     compare_set = await _rename_aware_compare_set(
-        branch_touched, main_touched, base_sha, branch_head, advanced_sha,
-        git_ops, task_id=task_id,
+        branch_touched, set(_listed_paths(main_changed.value)),
+        base_sha, branch_head, advanced_sha, git_ops, settler=settler, task_id=task_id,
     )
-    if compare_set is None:
-        return []
-    if not compare_set:
+    if isinstance(compare_set, Unmeasurable):
+        return compare_set
+    if not compare_set.value:
         # Empty pathspec on ``git diff -- `` means *all files*, not none, so
         # short-circuit rather than running an unscoped diff.
-        return []
+        return Measured([])
 
     # Compare branch_head vs advanced_sha restricted to the surviving paths.
-    rc, out, err = await run_in_worktree_triple(
+    diverged = await _read_git(
         [
             'git', 'diff', '--name-only', '--no-renames',
-            branch_head, advanced_sha, '--', *compare_set,
+            branch_head, advanced_sha, '--', *compare_set.value,
         ],
-        cwd=git_ops.project_root,
+        cwd, probe=ProbeId.equivalence_scoped_diff,
+        doing=f'scoped diff {branch_head}..{advanced_sha}',
     )
-    if rc != 0:
-        logger.warning(
-            'post-merge-equiv: scoped diff %s..%s failed (rc=%d, stderr=%s); '
-            'failing open. task_id=%s',
-            branch_head, advanced_sha, rc, err.strip(),
-            task_id or '<unknown>',
-        )
-        return []
-
-    return [ln.strip() for ln in out.splitlines() if ln.strip()]
+    if isinstance(diverged, Unmeasurable):
+        return diverged
+    return Measured(_listed_paths(diverged.value))
 
 
 # Sentinel returned by _rebase_delta_touched_overlap when a git error makes
@@ -4132,7 +4128,7 @@ async def _check_post_merge_pyright(
     module_configs: list[ModuleConfig],
     *,
     task_id: str | None = None,
-) -> PostMergePyrightResult:
+) -> GateMeasurement[PostMergePyrightResult]:
     """Run an unscoped, package-wide type-check against the post-merge main SHA.
 
     Second post-merge "equivalence" signal: after ``advance_main`` succeeds,
@@ -4141,25 +4137,17 @@ async def _check_post_merge_pyright(
     detached worktree at ``advanced_sha``.
 
     Delegates the per-module classification loop to
-    :func:`_run_unscoped_typechecks` with ``block_on_timeout=False`` —
-    the merge has already landed; we never block a landed merge on a flaky
-    hang or transient infra error (fail-open on timeout).
+    :func:`_run_unscoped_typechecks` with ``block_on_timeout=False``.
 
-    Returns a :class:`PostMergePyrightResult` whose ``broken`` property is
-    ``True`` when at least one subproject's type-check reports a genuine
-    failure (``not passed AND not timed_out``).
+    The result is ``broken`` when at least one subproject's type-check
+    genuinely failed (``not passed AND not timed_out``), whatever else timed
+    out.  No module with a type-check command is a clean result.  With nothing
+    broken, a timeout leaves the gate unmeasured, and so does any exception
+    from creating the worktree or from the verify: the merge has already
+    landed via ``update-ref``, and we NEVER block a landed merge on a flaky
+    hang or transient infra error.
 
-    Early returns:
-    - Empty or no-type-check-command module_configs → clean (no-op).
-
-    Fail-open:
-    - Timeouts (``verify.timed_out``) → skip, log WARNING, treat as clean.
-    - Any exception creating the worktree or during verify → log WARNING,
-      treat as clean.
-
-    The merge has already landed via ``update-ref`` before this runs; we NEVER
-    block a landed merge on a flaky hang or transient infra error.  A covered
-    landing never reaches it; see
+    A covered landing never reaches this check; see
     ``orchestrator/src/orchestrator/merge_lane/typecheck_coverage.py::post_landing_typecheck``.
 
     .. note::
@@ -4173,7 +4161,7 @@ async def _check_post_merge_pyright(
     # Quick-exit: if no module defines a type_check_command there is nothing to check.
     active = [mc for mc in module_configs if mc.type_check_command is not None]
     if not active:
-        return PostMergePyrightResult()
+        return Measured(PostMergePyrightResult())
 
     merge_wt: Path | None = None
     try:
@@ -4186,23 +4174,18 @@ async def _check_post_merge_pyright(
             merge_wt, config, module_configs,
             block_on_timeout=False, task_id=task_id,
         )
-        # Log timeouts explicitly (fail-open path: not in failing_subprojects).
-        for prefix in result.timed_out_subprojects:
-            logger.warning(
-                'post-merge-pyright: type-check for %r timed out on %s; '
-                'failing open. task_id=%s',
-                prefix, advanced_sha[:12], task_id or '<unknown>',
-            )
-        return result
-
     except Exception as exc:
-        logger.warning(
-            'post-merge-pyright: infra error checking %s — failing open. '
-            'task_id=%s error=%s',
-            advanced_sha[:12], task_id or '<unknown>', exc,
+        return Unmeasurable(
+            ProbeId.pyright_infra, f'type-checking {advanced_sha} raised', None, repr(exc),
         )
-        return PostMergePyrightResult()
-
     finally:
         if merge_wt is not None:
             await git_ops.cleanup_merge_worktree(merge_wt)
+
+    if result.timed_out and not result.broken:
+        return Unmeasurable(
+            ProbeId.pyright_timeout,
+            f'type-check timed out for {", ".join(result.timed_out_subprojects)} on {advanced_sha}',
+            None, '',
+        )
+    return Measured(result)

@@ -142,20 +142,22 @@ from orchestrator.merge_lane.finalize_head_liveness import (
 )
 from orchestrator.merge_lane.gate_measurement import (
     UNMEASURED_POLICY,
+    GateId,
+    GateSettler,
     GateUnmeasuredReporter,
 )
 from orchestrator.merge_lane.gates import (
     DROPPED_PLAN_TARGETS_REASON_PREFIX,
-    _check_plan_targets_in_tree,
     _check_post_merge_equivalence,
     _check_post_merge_pyright,
     _elapsed_ms,
     _emit_merge_attempt,
     _finalize_advanced_merge,
     _map_advance_failure,
-    _resolve_second_parent,
     _reverify_rebased_tree,
     _run_unscoped_typechecks,
+    files_dropped_by_merge,
+    landed_branch_tip,
 )
 from orchestrator.merge_lane.git_read import base_landed_or_none, second_parents
 from orchestrator.merge_lane.halt import AdmissionHalt, HaltKind, HaltState, OperatorHalt
@@ -1169,6 +1171,10 @@ class _TrainMergeHost(_GateHost, Protocol):
     # ── Class-level thresholds ────────────────────────────────────────────
     MAX_CAS_RETRIES: int
 
+    # ── Unmeasured merge gates ────────────────────────────────────────────
+    @property
+    def gate_reporter(self) -> GateUnmeasuredReporter: ...
+
     # ── WIP halt / abandon helpers ────────────────────────────────────────
     def halt_for_wip(self, reason: str) -> None: ...
     def unhalt_wip(self, reason: str | None = None) -> None: ...
@@ -1495,6 +1501,7 @@ async def _screen_merged_item(
     _emit_merge_attempt(
         worker._event_store, req.task_id, OutcomeKind.screen_failed,
         duration_ms=_elapsed_ms(started_monotonic),
+        gates_unmeasured=result.gates_unmeasured,
     )
     return Decided(decision.outcome)
 
@@ -1804,23 +1811,25 @@ async def classify_and_merge(
         # 6. Drop-guard: every file the task planned must survive the merge.
         assert merge_result.merge_commit is not None
         merge_commit = merge_result.merge_commit.strip()
-        drop_result = await _check_plan_targets_in_tree(
-            merge_commit, git_ops, base_sha, task_id=req.task_id,
+        settler = GateSettler(worker.gate_reporter, task_id=req.task_id)
+        dropped = await files_dropped_by_merge(
+            merge_commit, git_ops, base_sha, settler=settler, task_id=req.task_id,
         )
-        if drop_result.dropped:
+        if dropped:
             if merge_result.merge_worktree:
                 await git_ops.cleanup_merge_worktree(merge_result.merge_worktree)
             logger.warning(
                 'Task %s: merge dropped plan targets: %s',
-                req.task_id, drop_result.dropped,
+                req.task_id, dropped,
             )
             _emit_merge_attempt(
                 event_store, req.task_id, OutcomeKind.dropped_plan_targets,
                 duration_ms=_elapsed_ms(started_monotonic),
+                gates_unmeasured=settler.unmeasured,
             )
             reason = (
                 f'{DROPPED_PLAN_TARGETS_REASON_PREFIX}: '
-                f'{", ".join(drop_result.dropped)}. '
+                f'{", ".join(dropped)}. '
                 f'Conflict resolution likely dropped planned work. '
                 f'Review the merge commit and restore missing files.'
             )
@@ -1831,6 +1840,7 @@ async def classify_and_merge(
             merge_result=merge_result,
             merge_wt=merge_result.merge_worktree,
             branch_tip=branch_head,
+            gates_unmeasured=settler.unmeasured,
         )
     except Exception:
         if merge_result.merge_worktree:
@@ -2892,6 +2902,7 @@ class _LandingCasPorts:
     merged_branch_tip: str | None
     started_monotonic: float | None
     attribution: LandingAttribution
+    gates_unmeasured: tuple[GateId, ...]
 
     @classmethod
     def for_landing(
@@ -2900,7 +2911,7 @@ class _LandingCasPorts:
         item = candidate.item
         return cls(
             worker, item.request, candidate.merge_wt, item.merged_branch_tip,
-            item.started_monotonic, entry.landing_attribution,
+            item.started_monotonic, entry.landing_attribution, item.gates_unmeasured,
         )
 
     async def advance(self, cursor: CasCursor) -> AdvanceOutcome:
@@ -2934,6 +2945,8 @@ class _LandingCasPorts:
             self.worker._event_store, self.req.task_id, kind,
             attempt=attempt, duration_ms=_elapsed_ms(self.started_monotonic),
             gate_clearance=gate_clearance,
+            # Of these kinds only this one closes the merge.
+            gates_unmeasured=self.gates_unmeasured if kind is OutcomeKind.cas_exhausted else (),
         )
 
     def retry_spent(self, cursor: CasCursor) -> None:
@@ -3277,7 +3290,7 @@ async def _do_train_merge(
        kept for uniformity and because the cost is low relative to the safety
        guarantee.
 
-    3. No drop-guard (_check_plan_targets_in_tree): the drop guard targets
+    3. No drop-guard (files_dropped_by_merge): the drop guard targets
        conflict-RESOLUTION drops (a human resolved and accidentally removed work).
        Trains abort cleanly on rebase conflict (TRAIN_REBASE_CONFLICT), so there
        is no conflict-resolution step from which targets can be dropped.  The
@@ -3606,6 +3619,8 @@ async def _do_train_merge(
     # for the whole train attempt, not just the post-advance window.
     outcome = await _finalize_advanced_merge(
         git_ops, req, event_store,
+        reporter=worker.gate_reporter,
+        gates_unmeasured=(),
         merge_commit_fallback=merge_commit,
         base_sha=train_advance.landing_base,
         started_monotonic=t0,
@@ -3693,6 +3708,7 @@ class _WorkerDocsLandingPorts:
         self._started = started_monotonic
         self._allocator = worker.ensure_host_allocator(req.config)
         self._branch_tip: str | None = None
+        self._gates_unmeasured: tuple[GateId, ...] = ()
 
     async def lease_host(self) -> HostLease:
         """The fastest free host by ``verify_host_policy``; only when none is free, the local host once free."""
@@ -3731,6 +3747,7 @@ class _WorkerDocsLandingPorts:
         merge_commit = merged.merge_result.merge_commit
         assert merge_commit is not None and merged.merge_wt is not None
         self._branch_tip = merged.branch_tip
+        self._gates_unmeasured = merged.gates_unmeasured
         self._worker._register_owned_merge_worktree(merged.merge_wt)
         return DocsMerge(merged.merge_wt, merge_commit.strip(), merged.merge_result.pre_merge_sha or main_sha)
 
@@ -3775,6 +3792,8 @@ class _WorkerDocsLandingPorts:
             )
         return await _finalize_advanced_merge(
             worker._git_ops, req, worker._event_store,
+            reporter=worker.gate_reporter,
+            gates_unmeasured=self._gates_unmeasured,
             merge_commit_fallback=merge.merge_sha,
             base_sha=merge.base_sha,
             started_monotonic=self._started,
@@ -11434,6 +11453,7 @@ class SpeculativeMergeWorker:
                             base_sha=base_for_merge, speculative=speculative,
                             started_monotonic=t0,
                             merged_branch_tip=branch_head,  # the tip this merge was built from
+                            gates_unmeasured=result.gates_unmeasured,
                             cap_permit=cap_permit,
                         )
                         await self._verifier_queue.put(_real_item)
@@ -12905,6 +12925,7 @@ class SpeculativeMergeWorker:
                 merge_wt=result.merge_wt,
                 base_sha=base_sha, speculative=speculative,
                 merged_branch_tip=result.branch_tip,  # the tip this re-merge was built from
+                gates_unmeasured=result.gates_unmeasured,
                 started_monotonic=started_monotonic,
             )
         return DecidedItem(
@@ -13003,17 +13024,8 @@ class SpeculativeMergeWorker:
                 # semantically-unverified main commits land on the protected
                 # branch, so this always returns a RealMergeItem (verified by the
                 # caller), never a passthrough.
-                #
-                # A successful merge always has a worktree; RealMergeItem.merge_wt
-                # is required non-None (task ο), so narrow explicitly.
-                assert retry.merge_wt is not None
-                self._register_owned_merge_worktree(retry.merge_wt)
-                return RealMergeItem(
-                    request=req, merge_result=retry.merge_result,
-                    merge_wt=retry.merge_wt,
-                    base_sha=retry_main, speculative=False,
-                    merged_branch_tip=retry.branch_tip,  # the tip this retry was built from
-                    started_monotonic=started_monotonic,
+                return self._remerged_item(
+                    req, retry, retry_main, speculative=False, started_monotonic=started_monotonic,
                 )
 
             # Retry Decided.  classify_and_merge already emitted whichever
@@ -14001,7 +14013,8 @@ class SpeculativeMergeWorker:
                 # incorporated — the same derivation _finalize_advanced_merge
                 # prefers, resolved here as well so the write-ahead LandedRow the
                 # startup reconciler reads is not blank.
-                branch_tip = await _resolve_second_parent(self._git_ops, merge_commit)
+                settler = GateSettler(self.gate_reporter, task_id=link_req.task_id)
+                branch_tip = await landed_branch_tip(self._git_ops, merge_commit, settler)
                 adv_outcome = await _journal_landed_then_advance(
                     self._landed_outbox, self._git_ops,
                     task_id=link_req.task_id,
@@ -14053,6 +14066,8 @@ class SpeculativeMergeWorker:
                 landed_sha = adv_outcome.advanced_sha or merge_commit
                 outcome = await _finalize_advanced_merge(
                     self._git_ops, link_req, self._event_store,
+                    reporter=self.gate_reporter,
+                    gates_unmeasured=settler.unmeasured,
                     merge_commit_fallback=merge_commit,
                     base_sha=expected_main,
                     # A link has no dispatch stamp — it never dispatched.  None is
@@ -14269,6 +14284,8 @@ class SpeculativeMergeWorker:
         await self._release_or_cleanup(merge_wt, spec_warm=spec_warm)
         outcome = await _finalize_advanced_merge(
             self._git_ops, req, self._event_store,
+            reporter=self.gate_reporter,
+            gates_unmeasured=item.gates_unmeasured,
             merge_commit_fallback=landed_sha,
             base_sha=item.base_sha,
             started_monotonic=item.started_monotonic,
@@ -14908,11 +14925,14 @@ class SpeculativeMergeWorker:
                     MergeFailureDisposition.INTEGRATION_SKEW,
                     MergeFailureDisposition.BRANCH_BUG,
                 ) or vr.outcome.skew_evidence is not None:
+                    # A DecidedItem's entry returned above, before any verify.
+                    assert isinstance(item, RealMergeItem)
                     _emit_merge_attempt(
                         self._event_store, req.task_id, OutcomeKind.verify_failed,
                         disposition=vr.outcome.disposition,
                         skew_evidence=vr.outcome.skew_evidence,
                         duration_ms=_elapsed_ms(item.started_monotonic),
+                        gates_unmeasured=item.gates_unmeasured,
                     )
                 self._release_red_set_on_block(req, entry, vr.outcome)
                 self._resolve_or_drop_abandoned(req, vr.outcome)
@@ -15097,6 +15117,8 @@ class SpeculativeMergeWorker:
         await self._release_or_cleanup(merge_wt, spec_warm=_vr_spec_warm)
         outcome = await _finalize_advanced_merge(
             self._git_ops, req, self._event_store,
+            reporter=self.gate_reporter,
+            gates_unmeasured=item.gates_unmeasured,
             merge_commit_fallback=merge_commit,
             base_sha=item.base_sha,
             started_monotonic=item.started_monotonic,

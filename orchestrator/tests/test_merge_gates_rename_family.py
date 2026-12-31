@@ -2,35 +2,32 @@
 
 Each test drives one of the three gate entry points production calls —
 ``_check_plan_files_touched_in_branch`` (workflow.py),
-``_check_plan_targets_in_tree`` and ``_check_post_merge_equivalence``
+``files_dropped_by_merge`` and ``_check_post_merge_equivalence``
 (merge_lane/worker.py) — against a real git repository, and pins the exact
 log record the gate emits, because for a passing stale-path entry that
-record is the gate's only output.  Git failures are injected at the process
-boundary by a PATH ``git`` shim (:func:`_fail_git_argv`), never by patching
+record is the gate's only output.  A gate that could not measure is pinned by
+its ``merge_gate_unmeasured`` row instead.  Git failures are injected at the process
+boundary by a PATH ``git`` shim (:func:`_git_faults.fail_git_argv`), never by patching
 lane internals.
 """
 
 from __future__ import annotations
 
 import logging
-import os
-import shlex
-import shutil
 import subprocess
 from collections.abc import Mapping
 from pathlib import Path
 
 import pytest
+from _git_faults import fail_git_argv
 from _git_fixtures import seed_repo
+from _merge_gate_drives import diverging_paths, dropped_files, unmeasured_rows
 from _resolution_merges import resolution_merge
 
 from orchestrator.config import GitConfig
+from orchestrator.event_store import EventStore
 from orchestrator.git_ops import GitOps
-from orchestrator.merge_lane.gates import (
-    _check_plan_files_touched_in_branch,
-    _check_plan_targets_in_tree,
-    _check_post_merge_equivalence,
-)
+from orchestrator.merge_lane.gates import _check_plan_files_touched_in_branch
 
 pytestmark = pytest.mark.medium
 
@@ -55,6 +52,11 @@ def git_ops(git_repo: Path) -> GitOps:
         ),
         git_repo,
     )
+
+
+@pytest.fixture
+def store(tmp_path: Path) -> EventStore:
+    return EventStore(tmp_path / 'runs.db', run_id='rename-family')
 
 
 def _git(repo: Path, *args: str) -> str:
@@ -100,25 +102,6 @@ def _record(caplog: pytest.LogCaptureFixture, needle: str) -> str:
         f'expected exactly one record containing {needle!r}; got {messages!r}'
     )
     return messages[0]
-
-
-def _fail_git_argv(
-    monkeypatch: pytest.MonkeyPatch, bin_dir: Path, argv_glob: str,
-) -> None:
-    """Fail every git argv matching *argv_glob* at the process boundary, so no ``_run`` patch is needed."""
-    real_git = shutil.which('git')
-    assert real_git is not None
-    bin_dir.mkdir(parents=True)
-    shim = bin_dir / 'git'
-    shim.write_text(
-        '#!/bin/sh\n'
-        f'fail_glob={shlex.quote(argv_glob)}\n'
-        'case "$*" in $fail_glob) '
-        "echo 'fatal: injected failure (test fault injection)' >&2; exit 128 ;; esac\n"
-        f'exec {shlex.quote(real_git)} "$@"\n'
-    )
-    shim.chmod(0o755)
-    monkeypatch.setenv('PATH', f'{bin_dir}{os.pathsep}{os.environ["PATH"]}')
 
 
 @pytest.mark.asyncio
@@ -328,7 +311,7 @@ class TestResolverProbeFailuresNameTheTask:
         _commit(git_repo, {'pkg/old.py': _module('mod')}, 'add old')
         sha = _mv(git_repo, 'pkg/old.py', 'pkg/new.py', 'rename')
         head = _commit(git_repo, {'pkg/new.py': _module('edited')}, 'edit')
-        _fail_git_argv(monkeypatch, tmp_path / 'bin', 'log --diff-filter=D *')
+        fail_git_argv(monkeypatch, tmp_path / 'bin', 'log --diff-filter=D *')
 
         with caplog.at_level(logging.WARNING, logger=LANE_LOGGER):
             result = await _check_plan_files_touched_in_branch(
@@ -347,7 +330,7 @@ class TestResolverProbeFailuresNameTheTask:
     ):
         base = _commit(git_repo, {'pkg/real.py': _module('real')}, 'add real')
         head = _commit(git_repo, {'pkg/real.py': _module('edited')}, 'edit real')
-        _fail_git_argv(monkeypatch, tmp_path / 'bin', 'log -1 --format=%H *')
+        fail_git_argv(monkeypatch, tmp_path / 'bin', 'log -1 --format=%H *')
 
         with caplog.at_level(logging.WARNING, logger=LANE_LOGGER):
             result = await _check_plan_files_touched_in_branch(
@@ -409,7 +392,7 @@ class TestPlanFilesGateArms:
             },
             'edit three',
         )
-        _fail_git_argv(monkeypatch, tmp_path / 'bin', 'ls-tree * -- pkg/broken.py')
+        fail_git_argv(monkeypatch, tmp_path / 'bin', 'ls-tree * -- pkg/broken.py')
 
         with caplog.at_level(logging.WARNING, logger=LANE_LOGGER):
             result = await _check_plan_files_touched_in_branch(
@@ -462,17 +445,15 @@ class TestDropGuardAuditTrail:
         merge, main_sha = _main_relocates_what_the_branch_edited(git_repo)
 
         with caplog.at_level(logging.INFO, logger=LANE_LOGGER):
-            result = await _check_plan_targets_in_tree(
-                merge, git_ops, main_sha, task_id=TASK,
-            )
+            dropped = await dropped_files(merge, git_ops, main_sha, task_id=TASK)
 
-        assert result.dropped == []
+        assert dropped == []
         record = _record(caplog, 'drop-guard: content verified at the new name')
         assert "[('pkg/a.py', 'pkg/b.py')]" in record
         assert f'task_id={TASK} ' in record
 
-    async def test_unverifiable_binary_relocation_logs_the_gate_and_the_task(
-        self, git_repo: Path, git_ops: GitOps, caplog: pytest.LogCaptureFixture,
+    async def test_an_unverifiable_binary_relocation_is_flagged_and_recorded(
+        self, git_repo: Path, git_ops: GitOps, store: EventStore,
     ):
         _commit(git_repo, {'pkg/a.bin': _BASE_BLOB}, 'add pkg/a.bin')
         task_head = _on_branch(
@@ -494,32 +475,27 @@ class TestDropGuardAuditTrail:
             if ln.startswith('R') and 'pkg/a.bin' in ln and 'pkg/b.bin' in ln
         ]
 
-        with caplog.at_level(logging.WARNING, logger=LANE_LOGGER):
-            result = await _check_plan_targets_in_tree(
-                merge, git_ops, main_sha, task_id=TASK,
-            )
+        dropped = await dropped_files(merge, git_ops, main_sha, event_store=store)
 
-        assert result.dropped == ['pkg/a.bin']
-        record = _record(caplog, 'is not valid UTF-8')
-        assert record.startswith('drop-guard: merged blob ')
-        assert record.endswith(f'task_id={TASK}')
+        assert dropped == ['pkg/a.bin']
+        [row] = unmeasured_rows(store)
+        assert (row['probe'], row['rc'], row['disposition']) == (
+            'drop_guard.delta_survival', None, 'flag',
+        )
+        assert row['reason'] == f'merged blob {merge}:pkg/b.bin is not valid UTF-8'
 
-    async def test_unreadable_rename_map_logs_the_gate_and_the_task(
-        self, git_repo: Path, git_ops: GitOps, tmp_path: Path,
-        caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch,
+    async def test_an_unreadable_rename_map_flags_nothing_and_is_recorded(
+        self, git_repo: Path, git_ops: GitOps, tmp_path: Path, store: EventStore,
+        monkeypatch: pytest.MonkeyPatch,
     ):
         merge, main_sha = _main_relocates_what_the_branch_edited(git_repo)
-        _fail_git_argv(monkeypatch, tmp_path / 'bin', 'diff -M --name-status *')
+        fail_git_argv(monkeypatch, tmp_path / 'bin', 'diff -M --name-status *')
 
-        with caplog.at_level(logging.WARNING, logger=LANE_LOGGER):
-            result = await _check_plan_targets_in_tree(
-                merge, git_ops, main_sha, task_id=TASK,
-            )
+        dropped = await dropped_files(merge, git_ops, main_sha, event_store=store)
 
-        assert result.dropped == []
-        record = _record(caplog, 'rename-pair diff')
-        assert record.startswith('drop-guard: rename-pair diff ')
-        assert record.endswith(f'task_id={TASK}')
+        assert dropped == []
+        [row] = unmeasured_rows(store)
+        assert (row['probe'], row['disposition']) == ('drop_guard.rename_pairs', 'pass')
 
     async def test_relocation_of_a_path_containing_spaces_is_not_a_drop(
         self, git_repo: Path, git_ops: GitOps,
@@ -539,11 +515,9 @@ class TestDropGuardAuditTrail:
         )
         assert 'pkg/my mod.py' in raw_drops
 
-        result = await _check_plan_targets_in_tree(
-            merge, git_ops, main_sha, task_id=TASK,
-        )
+        dropped = await dropped_files(merge, git_ops, main_sha)
 
-        assert result.dropped == []
+        assert dropped == []
 
 
 def _branch_relocates_what_main_edited(repo: Path) -> tuple[str, str]:
@@ -568,11 +542,11 @@ class TestEquivalenceGateAuditTrail:
         adv = _merge_no_ff(git_repo, 'task/equiv')
 
         with caplog.at_level(logging.INFO, logger=LANE_LOGGER):
-            result = await _check_post_merge_equivalence(
+            failed = await diverging_paths(
                 git_repo, adv, git_ops, main_sha, task_id=TASK, merged_tip=task_head,
             )
 
-        assert result == []
+        assert failed == []
         record = _record(caplog, 'post-merge-equiv: content verified at the new name')
         assert "[('pkg/b.py', 'pkg/a.py')]" in record
         assert record.endswith(f'task_id={TASK}')
@@ -586,29 +560,27 @@ class TestEquivalenceGateAuditTrail:
         )
 
         with caplog.at_level(logging.WARNING, logger=LANE_LOGGER):
-            result = await _check_post_merge_equivalence(
+            failed = await diverging_paths(
                 git_repo, adv, git_ops, main_sha, task_id=TASK, merged_tip=task_head,
             )
 
-        assert result == ['pkg/b.py']
+        assert failed == ['pkg/b.py']
         record = _record(caplog, 'resolves to no blob')
-        assert record.startswith('post-merge-equiv: merged path ')
+        assert record.startswith('post_merge_equivalence: merged path ')
         assert record.endswith(f'task_id={TASK}')
 
-    async def test_unreadable_rename_map_logs_the_gate_and_the_task(
-        self, git_repo: Path, git_ops: GitOps, tmp_path: Path,
-        caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch,
+    async def test_an_unreadable_rename_map_flags_nothing_and_is_recorded(
+        self, git_repo: Path, git_ops: GitOps, tmp_path: Path, store: EventStore,
+        monkeypatch: pytest.MonkeyPatch,
     ):
         task_head, main_sha = _branch_relocates_what_main_edited(git_repo)
         adv = _merge_no_ff(git_repo, 'task/equiv')
-        _fail_git_argv(monkeypatch, tmp_path / 'bin', 'diff -M --name-status *')
+        fail_git_argv(monkeypatch, tmp_path / 'bin', 'diff -M --name-status *')
 
-        with caplog.at_level(logging.WARNING, logger=LANE_LOGGER):
-            result = await _check_post_merge_equivalence(
-                git_repo, adv, git_ops, main_sha, task_id=TASK, merged_tip=task_head,
-            )
+        failed = await diverging_paths(
+            git_repo, adv, git_ops, main_sha, merged_tip=task_head, event_store=store,
+        )
 
-        assert result == []
-        record = _record(caplog, 'rename-pair diff')
-        assert record.startswith('post-merge-equiv: rename-pair diff ')
-        assert record.endswith(f'task_id={TASK}')
+        assert failed == []
+        [row] = unmeasured_rows(store)
+        assert (row['probe'], row['disposition']) == ('equivalence.rename_pairs', 'pass')

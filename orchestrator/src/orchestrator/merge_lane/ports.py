@@ -30,6 +30,7 @@ from shared.task_read import TaskFound
 from orchestrator.config import ModuleConfig, OrchestratorConfig
 from orchestrator.event_store import EventStore
 from orchestrator.git_ops import GitOps
+from orchestrator.merge_lane.gate_measurement import GateMeasurement, GateSettler
 from orchestrator.merge_lane.gates import PostMergePyrightResult
 from orchestrator.merge_lane.types import DiskGuardOutcome, EscalationRecord, MergeRequest
 from orchestrator.unblock_types import BlockClass
@@ -95,7 +96,7 @@ class VerifyPort(Protocol):
         module_configs: list[ModuleConfig],
         *,
         task_id: str | None = None,
-    ) -> PostMergePyrightResult: ...
+    ) -> GateMeasurement[PostMergePyrightResult]: ...
 
     async def check_post_merge_equivalence(
         self,
@@ -104,10 +105,11 @@ class VerifyPort(Protocol):
         git_ops: GitOps,
         main_sha: str,
         *,
+        settler: GateSettler,
         task_id: str | None = None,
         merged_tip: str | None = None,
         allow_worktree_head_fallback: bool = True,
-    ) -> list[str]: ...
+    ) -> GateMeasurement[list[str]]: ...
 
     async def ensure_disk_space(
         self,
@@ -320,8 +322,8 @@ class ProductionVerifier:
 
     scoped: Resolver[Callable[..., Awaitable[VerifyResult]]]
     unscoped: Resolver[Callable[..., Awaitable[PostMergePyrightResult]]]
-    post_merge_pyright: Resolver[Callable[..., Awaitable[PostMergePyrightResult]]]
-    post_merge_equivalence: Resolver[Callable[..., Awaitable[list[str]]]]
+    post_merge_pyright: Resolver[Callable[..., Awaitable[GateMeasurement[PostMergePyrightResult]]]]
+    post_merge_equivalence: Resolver[Callable[..., Awaitable[GateMeasurement[list[str]]]]]
     disk_guard: Resolver[Callable[..., Awaitable[str | None]]]
     cold_shadow_verify: Resolver[Callable[..., Awaitable[dict[str, str]]]]
     dry_run: Resolver[Callable[..., Coroutine[Any, Any, None]]]
@@ -337,10 +339,14 @@ class ProductionVerifier:
     async def run_unscoped_typechecks(self, *args: Any, **options: Any) -> PostMergePyrightResult:
         return await self.unscoped()(*args, **options)
 
-    async def check_post_merge_pyright(self, *args: Any, **options: Any) -> PostMergePyrightResult:
+    async def check_post_merge_pyright(
+        self, *args: Any, **options: Any,
+    ) -> GateMeasurement[PostMergePyrightResult]:
         return await self.post_merge_pyright()(*args, **options)
 
-    async def check_post_merge_equivalence(self, *args: Any, **options: Any) -> list[str]:
+    async def check_post_merge_equivalence(
+        self, *args: Any, **options: Any,
+    ) -> GateMeasurement[list[str]]:
         return await self.post_merge_equivalence()(*args, **options)
 
     async def ensure_disk_space(self, *args: Any, **options: Any) -> DiskGuardOutcome:

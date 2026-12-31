@@ -20,6 +20,12 @@ import pytest
 from _free_space_fakes import ScriptedFreeSpace
 from _git import run as _run
 from _git_fixtures import seed_repo
+from _merge_gate_drives import (
+    diverging_paths,
+    dropped_files,
+    gate_reporter,
+    unmeasured_rows,
+)
 from _merge_lane_fakes import (
     FakeClock,
     FakeVerifier,
@@ -41,7 +47,11 @@ from _merge_lane_fakes import (
 )
 from _merge_pool_fixtures import drain_picks
 from _merge_queue_harness import drive_verify_and_advance
-from _merge_worker_drive import STACKED_MERGE_WAIT_TEST_TIMEOUT, stop_merge_worker
+from _merge_worker_drive import (
+    STACKED_MERGE_WAIT_TEST_TIMEOUT,
+    make_real_merge_item,
+    stop_merge_worker,
+)
 from _orch_helpers import (
     MERGE_GATE_BARRIER_TIMEOUT,
     MERGE_RESULT_TIMEOUT,
@@ -71,9 +81,11 @@ from orchestrator.git_ops import (
 )
 from orchestrator.git_run import WorktreeMissing
 from orchestrator.merge_lane.branch_resolution import resolve_queued_branch
+from orchestrator.merge_lane.disposition import MergeFailureDisposition
+from orchestrator.merge_lane.gate_measurement import GateId, Measured
 from orchestrator.merge_lane.gates import (
     POST_MERGE_EQUIVALENCE_FAILED_REASON_PREFIX,
-    DropGuardResult,
+    PostMergePyrightResult,
     _check_plan_files_touched_in_branch,
     _reverify_rebased_tree,
     note_queue_verified_main_tip,
@@ -114,8 +126,6 @@ from orchestrator.merge_lane.worker import (
     RealMergeItem,
     SpeculativeItem,
     SpeculativeMergeWorker,
-    _check_plan_targets_in_tree,
-    _check_post_merge_equivalence,
     _classify_branch_presence,
     _is_speculation_race,
     item_merge_wt,
@@ -347,12 +357,11 @@ class TestCheckPlanTargetsInTree:
         assert merge_result.success
         assert merge_result.merge_commit is not None
         try:
-            result = await _check_plan_targets_in_tree(
+            dropped = await dropped_files(
                 merge_result.merge_commit, git_ops,
                 await git_ops.get_main_sha(),
             )
-            missing = result.dropped
-            assert missing == []
+            assert dropped == []
         finally:
             if merge_result.merge_worktree:
                 await git_ops.cleanup_merge_worktree(merge_result.merge_worktree)
@@ -384,12 +393,11 @@ class TestCheckPlanTargetsInTree:
         assert merge_result.success
         assert merge_result.merge_commit is not None
         try:
-            result = await _check_plan_targets_in_tree(
+            dropped = await dropped_files(
                 merge_result.merge_commit, git_ops,
                 await git_ops.get_main_sha(),
             )
-            missing = result.dropped
-            assert missing == []
+            assert dropped == []
         finally:
             if merge_result.merge_worktree:
                 await git_ops.cleanup_merge_worktree(merge_result.merge_worktree)
@@ -427,12 +435,11 @@ class TestCheckPlanTargetsInTree:
         assert merge_result.success
         assert merge_result.merge_commit is not None
         try:
-            result = await _check_plan_targets_in_tree(
+            dropped = await dropped_files(
                 merge_result.merge_commit, git_ops,
                 await git_ops.get_main_sha(),
             )
-            missing = result.dropped
-            assert missing == []
+            assert dropped == []
         finally:
             if merge_result.merge_worktree:
                 await git_ops.cleanup_merge_worktree(merge_result.merge_worktree)
@@ -475,9 +482,8 @@ class TestCheckPlanTargetsInTree:
             git_ops.project_root, main_sha=main_sha,
             branch_tip=task_tip, kept_tree_of=pre_drop_sha,
         )
-        result = await _check_plan_targets_in_tree(merge_sha, git_ops, main_sha)
-        missing = result.dropped
-        assert missing == ['dropped.py']
+        dropped = await dropped_files(merge_sha, git_ops, main_sha)
+        assert dropped == ['dropped.py']
 
     async def test_real_conflict_resolution_drop_is_flagged(
         self, git_ops: GitOps,
@@ -550,11 +556,10 @@ class TestCheckPlanTargetsInTree:
             # but leave other.py (present on both) alone.  Pass the real main
             # tip: contested.py is in branch_changed (the branch added it), so
             # it survives the main-side subtraction and stays flagged.
-            result = await _check_plan_targets_in_tree(
+            dropped = await dropped_files(
                 merge_sha, git_ops, await git_ops.get_main_sha(),
             )
-            missing = result.dropped
-            assert missing == ['contested.py']
+            assert dropped == ['contested.py']
         finally:
             await _run(
                 ['git', 'worktree', 'remove', str(merge_wt), '--force'],
@@ -574,12 +579,11 @@ class TestCheckPlanTargetsInTree:
         assert merge_result.success
         assert merge_result.merge_commit is not None
         try:
-            result = await _check_plan_targets_in_tree(
+            dropped = await dropped_files(
                 merge_result.merge_commit, git_ops,
                 await git_ops.get_main_sha(),
             )
-            missing = result.dropped
-            assert missing == []
+            assert dropped == []
         finally:
             if merge_result.merge_worktree:
                 await git_ops.cleanup_merge_worktree(merge_result.merge_worktree)
@@ -613,11 +617,11 @@ class TestCheckPlanTargetsInTree:
         # ── Sub-case 1: dropped is non-empty → structured WARNING ──────────
         caplog.clear()
         with caplog.at_level(logging.WARNING, logger='orchestrator.merge_lane'):
-            result = await _check_plan_targets_in_tree(
+            dropped = await dropped_files(
                 merge_sha, git_ops, main_sha, task_id='warn-test',
             )
-        assert result.dropped == ['dropped.py'], (
-            f'Unexpected dropped: {result.dropped!r}'
+        assert dropped == ['dropped.py'], (
+            f'Unexpected dropped: {dropped!r}'
         )
 
         warn_records = [r for r in caplog.records if r.levelno >= logging.WARNING]
@@ -644,13 +648,13 @@ class TestCheckPlanTargetsInTree:
         try:
             caplog.clear()
             with caplog.at_level(logging.WARNING, logger='orchestrator.merge_lane'):
-                result2 = await _check_plan_targets_in_tree(
+                dropped2 = await dropped_files(
                     merge_result2.merge_commit, git_ops,
                     await git_ops.get_main_sha(),
                     task_id='warn-test-empty',
                 )
-            assert result2.dropped == [], (
-                f'Expected empty dropped, got {result2.dropped!r}'
+            assert dropped2 == [], (
+                f'Expected empty dropped, got {dropped2!r}'
             )
             new_warn = [r for r in caplog.records if r.levelno >= logging.WARNING]
             assert not new_warn, (
@@ -707,14 +711,14 @@ class TestCheckPlanTargetsInTree:
         assert merge_result.success
         assert merge_result.merge_commit is not None
         try:
-            result = await _check_plan_targets_in_tree(
+            dropped = await dropped_files(
                 merge_result.merge_commit, git_ops,
                 await git_ops.get_main_sha(),
                 task_id='drop-gitignore',
             )
-            assert result.dropped == [], (
+            assert dropped == [], (
                 f'Gitignored path must not be flagged as dropped; '
-                f'got {result.dropped!r}'
+                f'got {dropped!r}'
             )
         finally:
             if merge_result.merge_worktree:
@@ -772,14 +776,14 @@ class TestCheckPlanTargetsInTree:
         assert merge_result.success
         assert merge_result.merge_commit is not None
         try:
-            result = await _check_plan_targets_in_tree(
+            dropped = await dropped_files(
                 merge_result.merge_commit, git_ops,
                 await git_ops.get_main_sha(),
                 task_id='drop-branch-del',
             )
-            assert result.dropped == [], (
+            assert dropped == [], (
                 f'Prereq-deleted file must not be flagged as dropped; '
-                f'got {result.dropped!r}'
+                f'got {dropped!r}'
             )
         finally:
             if merge_result.merge_worktree:
@@ -837,14 +841,14 @@ class TestCheckPlanTargetsInTree:
         assert merge_result.success
         assert merge_result.merge_commit is not None
         try:
-            result = await _check_plan_targets_in_tree(
+            dropped = await dropped_files(
                 merge_result.merge_commit, git_ops,
                 await git_ops.get_main_sha(),
                 task_id='drop-amend-del',
             )
-            assert result.dropped == [], (
+            assert dropped == [], (
                 f'Amend-deleted file must not be flagged as dropped; '
-                f'got {result.dropped!r}'
+                f'got {dropped!r}'
             )
         finally:
             if merge_result.merge_worktree:
@@ -907,12 +911,12 @@ class TestCheckPlanTargetsInTree:
                 f'expected merge to drop old/ast.rs; raw drop set: {raw_out!r}'
             )
 
-            result = await _check_plan_targets_in_tree(
+            dropped = await dropped_files(
                 merge_result.merge_commit, git_ops, main_sha,
                 task_id='sibling-move',
             )
-            assert result.dropped == [], (
-                f'sibling-moved file must not be flagged; got {result.dropped!r}'
+            assert dropped == [], (
+                f'sibling-moved file must not be flagged; got {dropped!r}'
             )
         finally:
             if merge_result.merge_worktree:
@@ -951,15 +955,16 @@ class TestCheckPlanTargetsInTree:
             git_ops.project_root, main_sha=main_sha,
             branch_tip=task_tip, kept_tree_of=main_sha,
         )
-        result = await _check_plan_targets_in_tree(
+        dropped = await dropped_files(
             merge_sha, git_ops, main_sha, task_id='genuine-drop',
         )
-        assert result.dropped == ['feature.py']
+        assert dropped == ['feature.py']
 
-    async def test_drop_guard_fails_open_on_bad_main_sha(
-        self, git_ops: GitOps, caplog: pytest.LogCaptureFixture,
+    async def test_drop_guard_passes_and_records_a_bad_main_sha(
+        self, git_ops: GitOps, tmp_path: Path,
     ):
-        """A merge-base failure (bogus main_sha) fails open → no drops flagged."""
+        """A merge-base failure (bogus main_sha) flags no drop and leaves one row."""
+        store = EventStore(tmp_path / 'runs.db', run_id='drop-guard')
         worktree = (await git_ops.create_worktree('failopen-drop')).path
         (worktree / 'f.py').write_text('f = 1\n')
         task_tip = await git_ops.commit(worktree, 'Add f.py')
@@ -969,35 +974,32 @@ class TestCheckPlanTargetsInTree:
             branch_tip=task_tip, kept_tree_of=task_tip,
         )
 
-        with caplog.at_level(logging.WARNING, logger='orchestrator.merge_lane'):
-            result = await _check_plan_targets_in_tree(
-                merge_sha, git_ops, 'definitely-not-a-ref', task_id='failopen-drop',
-            )
-        assert result.dropped == []
-        warnings = [r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING]
-        assert any('merge-base' in m and 'failing open' in m for m in warnings), warnings
+        dropped = await dropped_files(
+            merge_sha, git_ops, 'definitely-not-a-ref', event_store=store,
+        )
 
-    async def test_drop_guard_fails_open_when_merge_commit_has_no_second_parent(
-        self, git_ops: GitOps, caplog: pytest.LogCaptureFixture,
+        assert dropped == []
+        [row] = unmeasured_rows(store)
+        assert (row['probe'], row['disposition']) == ('drop_guard.merge_base', 'pass')
+        assert 'definitely-not-a-ref' in row['reason']
+
+    async def test_drop_guard_passes_and_records_a_merge_commit_with_no_second_parent(
+        self, git_ops: GitOps, tmp_path: Path,
     ):
-        """A single-parent commit names no merged tip → WARNING, fail open."""
+        """A single-parent commit names no merged tip: no drop, and one row."""
+        store = EventStore(tmp_path / 'runs.db', run_id='drop-guard')
         worktree = (await git_ops.create_worktree('no-second-parent')).path
         (worktree / 'f.py').write_text('f = 1\n')
         single_parent_tip = await git_ops.commit(worktree, 'Add f.py')
         assert single_parent_tip
 
-        with caplog.at_level(logging.WARNING, logger='orchestrator.merge_lane'):
-            result = await _check_plan_targets_in_tree(
-                single_parent_tip, git_ops, await git_ops.get_main_sha(),
-                task_id='no-second-parent',
-            )
+        dropped = await dropped_files(
+            single_parent_tip, git_ops, await git_ops.get_main_sha(), event_store=store,
+        )
 
-        assert result.dropped == []
-        warnings = [r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING]
-        assert any(
-            'second parent' in m and 'failing open' in m and 'no-second-parent' in m
-            for m in warnings
-        ), warnings
+        assert dropped == []
+        [row] = unmeasured_rows(store)
+        assert (row['probe'], row['disposition']) == ('drop_guard.second_parent', 'pass')
 
 
 @pytest.mark.asyncio
@@ -1445,65 +1447,10 @@ class TestMergeLaneSingleRequest:
     async def test_blocks_when_merge_drops_plan_target(
         self, git_ops: GitOps, config: OrchestratorConfig,
     ):
-        """The lane blocks and surfaces a clear reason on a real drop.
+        """The lane drives the real detector, blocks on a drop and does not advance main.
 
-        Drop semantics: file was on task HEAD but is absent from the
-        merge commit. Reproducing a real conflict-time drop in a unit
-        test is awkward, so we mock the detector to simulate the drop
-        and verify the lane's handling (reason text, no advance).
-        """
-        worktree = await _make_branch_with_files(
-            git_ops, 'drop-guard-task',
-            {
-                'kept.py': 'kept = True\n',
-                'dropped.py': 'dropped = True\n',
-            },
-            'Add kept + dropped',
-        )
-
-        artifacts = TaskArtifacts(worktree)
-        artifacts.init('drop-guard', 'Drop guard', 'desc')
-        artifacts.write_plan({
-            'files': ['kept.py', 'dropped.py'],
-            'modules': [],
-            'steps': [],
-        })
-
-        queue: asyncio.Queue[MergeRequest] = asyncio.Queue()
-        lane = make_lane(git_ops, queue)
-
-        async def _fake_drop_check(*_args, **_kwargs):
-            return DropGuardResult(dropped=['dropped.py'])
-
-        with patch(
-            'orchestrator.merge_lane.worker._check_plan_targets_in_tree',
-            _fake_drop_check,
-        ):
-            req = _make_request('drop-guard', 'drop-guard-task', worktree, config)
-            outcome = await merge_through_lane(lane, queue, req)
-
-        assert outcome.status == 'blocked'
-        assert 'dropped.py' in outcome.reason
-        assert 'plan target' in outcome.reason.lower()
-
-        # Main must NOT have advanced — drop-guard fires before advance_main
-        _, main_files, _ = await _run(
-            ['git', 'ls-tree', '-r', '--name-only', 'main'],
-            cwd=git_ops.project_root,
-        )
-        assert 'kept.py' not in main_files
-
-    async def test_blocks_when_merge_drops_plan_target_real_detector(
-        self, git_ops: GitOps, config: OrchestratorConfig,
-    ):
-        """The lane drives the real detector and blocks on a synthesised drop.
-
-        Companion to ``test_blocks_when_merge_drops_plan_target``: that test
-        mocks the detector to pin the reason-text contract; this one leaves
-        the detector in place and mocks ``git_ops.merge_to_main`` so a
-        future refactor of the wiring (argument order, return-value
-        interpretation) cannot pass both tests while silently breaking the
-        guard in production.
+        ``git_ops.merge_to_main`` is mocked to return a merge whose resolution
+        dropped a file, because a real conflict-time drop is awkward to stage.
         """
         worktree = (await git_ops.create_worktree('drop-guard-real')).path
         (worktree / 'retained.py').write_text('retained = 1\n')
@@ -1552,6 +1499,7 @@ class TestMergeLaneSingleRequest:
         assert outcome.status == 'blocked'
         assert 'dropped.py' in outcome.reason
         assert 'plan target' in outcome.reason.lower()
+        assert await git_ops.get_main_sha() == main_sha
 
     async def test_already_merged_honors_snapshot_tip(
         self, git_ops: GitOps, config: OrchestratorConfig,
@@ -7907,7 +7855,7 @@ class TestCheckPostMergeEquivalence:
             )
             advanced = outcome.advanced_sha or merge_result.merge_commit
             assert advanced is not None
-            failed = await _check_post_merge_equivalence(
+            failed = await diverging_paths(
                 wt, advanced, git_ops, pre_merge_main, task_id='equiv-ff-test',
             )
             assert failed == []
@@ -7941,7 +7889,7 @@ class TestCheckPostMergeEquivalence:
         # Pass synthetic_main as main_sha too: it's the shared baseline, so
         # main_touched is empty and the gate degrades to strict equivalence —
         # this guards that branch-only divergence is STILL flagged.
-        failed = await _check_post_merge_equivalence(
+        failed = await diverging_paths(
             wt, synthetic_main, git_ops, synthetic_main,
             task_id='equiv-diverge-test',
         )
@@ -7975,7 +7923,7 @@ class TestCheckPostMergeEquivalence:
             # affect the branch HEAD commit's tree.  This test asserts the
             # exclusion pathspec doesn't fire spurious flags.
 
-            failed = await _check_post_merge_equivalence(
+            failed = await diverging_paths(
                 wt, advanced, git_ops, pre_merge_main, task_id='equiv-task-test',
             )
             assert failed == []
@@ -8051,7 +7999,7 @@ class TestCheckPostMergeEquivalence:
                 'expected advanced main Cargo.lock to differ from branch tip'
             )
 
-            failed = await _check_post_merge_equivalence(
+            failed = await diverging_paths(
                 wt, advanced, git_ops, main_sha, task_id='lockfile-victim',
             )
             assert failed == [], (
@@ -8085,7 +8033,7 @@ class TestCheckPostMergeEquivalence:
                 branch='spec-equiv', max_attempts=1,
             )
             advanced = outcome.advanced_sha or merge_result.merge_commit
-            clean = await _check_post_merge_equivalence(
+            clean = await diverging_paths(
                 wt, advanced, git_ops, base_sha, task_id='spec-equiv-clean',
             )
             assert clean == []
@@ -8094,25 +8042,29 @@ class TestCheckPostMergeEquivalence:
 
         # Drop: point advanced at base_sha (spec.py absent).  main_touched is
         # empty (base == main_sha), so strict equivalence flags spec.py.
-        dropped = await _check_post_merge_equivalence(
+        dropped = await diverging_paths(
             wt, base_sha, git_ops, base_sha, task_id='spec-equiv-drop',
         )
         assert dropped == ['spec.py']
         assert branch_head != base_sha  # sanity
 
-    async def test_equivalence_fails_open_on_bad_main_sha(
-        self, git_ops: GitOps,
+    async def test_equivalence_passes_and_records_a_bad_main_sha(
+        self, git_ops: GitOps, tmp_path: Path,
     ):
-        """A merge-base failure (bogus main_sha) fails open → no divergence."""
+        """A merge-base failure (bogus main_sha) reports no divergence and leaves one row."""
+        store = EventStore(tmp_path / 'runs.db', run_id='equivalence')
         wt = await _make_branch_with_files(
             git_ops, 'failopen-equiv', {'g.py': 'g = 1\n'}, 'Add g.py',
         )
 
-        failed = await _check_post_merge_equivalence(
+        failed = await diverging_paths(
             wt, await git_ops.get_main_sha(), git_ops,
-            'definitely-not-a-ref', task_id='failopen-equiv',
+            'definitely-not-a-ref', event_store=store,
         )
         assert failed == []
+        [row] = unmeasured_rows(store)
+        assert (row['probe'], row['disposition']) == ('equivalence.merge_base', 'pass')
+        assert 'definitely-not-a-ref' in row['reason']
 
     async def test_merged_tip_prevents_false_positive_on_drifted_worktree(
         self, git_ops: GitOps,
@@ -8168,7 +8120,7 @@ class TestCheckPostMergeEquivalence:
             # Legacy path (no merged_tip): reads worktree HEAD D → false-positive
             # h.py diverges from ADVANCED. This is the bug: the merge was clean
             # but the drifted HEAD makes the gate think work was dropped.
-            legacy_result = await _check_post_merge_equivalence(
+            legacy_result = await diverging_paths(
                 wt, advanced, git_ops, pre_merge_main, task_id='drifted-legacy',
             )
             assert legacy_result != [], (
@@ -8178,7 +8130,7 @@ class TestCheckPostMergeEquivalence:
 
             # New path (merged_tip=SNAP): compares the actual merged tip → clean []
             # RED until step-8: this kwarg doesn't exist yet (TypeError)
-            clean_result = await _check_post_merge_equivalence(
+            clean_result = await diverging_paths(
                 wt, advanced, git_ops, pre_merge_main,
                 task_id='drifted-merged-tip',
                 merged_tip=snap,
@@ -8238,7 +8190,7 @@ class TestCheckPostMergeEquivalence:
 
             # Legacy path (no kwarg, merged_tip=None): reads drifted HEAD → FP.
             # Confirms the worktree-HEAD fallback is in effect and would diverge.
-            legacy_result = await _check_post_merge_equivalence(
+            legacy_result = await diverging_paths(
                 wt, advanced, git_ops, pre_merge_main,
                 task_id='suppress-head-fp',
                 merged_tip=None,
@@ -8251,7 +8203,7 @@ class TestCheckPostMergeEquivalence:
             # Suppressed path (allow_worktree_head_fallback=False, merged_tip=None):
             # must NOT read the worktree HEAD → return [] immediately (fail-safe skip).
             # RED: TypeError until step-2 adds this kwarg.
-            suppressed_result = await _check_post_merge_equivalence(
+            suppressed_result = await diverging_paths(
                 wt, advanced, git_ops, pre_merge_main,
                 task_id='suppress-head-suppressed',
                 merged_tip=None,
@@ -8846,9 +8798,9 @@ class TestMergedBranchTipCarryThroughRebuild:
 
         async def _spy_equiv(*args, **kwargs):
             captured_equiv_kw.update(kwargs)
-            return []  # always clean so outcome proceeds to 'done'
+            return Measured([])  # always clean so outcome proceeds to 'done'
 
-        pyright_clean = MagicMock(broken=False, failing_subprojects=[], detail='')
+        pyright_clean = PostMergePyrightResult()
         with (
             patch(
                 'orchestrator.merge_lane.worker._reverify_rebased_tree',
@@ -8860,7 +8812,7 @@ class TestMergedBranchTipCarryThroughRebuild:
             ),
             patch(
                 'orchestrator.merge_lane.gates._check_post_merge_pyright',
-                AsyncMock(return_value=pyright_clean),
+                AsyncMock(return_value=Measured(pyright_clean)),
             ),
         ):
             advanced = await drive_verify_and_advance(worker, item)
@@ -8940,7 +8892,7 @@ class TestMergedBranchTipCarryThroughRebuild:
             cwd=git_ops.project_root,
         )
 
-        pyright_clean = MagicMock(broken=False, failing_subprojects=[], detail='')
+        pyright_clean = PostMergePyrightResult()
         with (
             patch(
                 'orchestrator.merge_lane.worker._reverify_rebased_tree',
@@ -8948,7 +8900,7 @@ class TestMergedBranchTipCarryThroughRebuild:
             ),
             patch(
                 'orchestrator.merge_lane.gates._check_post_merge_pyright',
-                AsyncMock(return_value=pyright_clean),
+                AsyncMock(return_value=Measured(pyright_clean)),
             ),
             # No spy on _check_post_merge_equivalence: real impl runs so the
             # drifted-HEAD false-positive (RED state) is observable end-to-end.
@@ -9043,7 +8995,7 @@ class TestMergedBranchTipCarryThroughRebuild:
 
         async def _spy_equiv(*args, **kwargs):
             captured_equiv_kw.update(kwargs)
-            return []  # always clean
+            return Measured([])  # always clean
 
         # Mock advance_main: first call → 'cas_failed', second → 'advanced'.
         # Populate advanced_sha on the second AdvanceOutcome so
@@ -9057,7 +9009,7 @@ class TestMergedBranchTipCarryThroughRebuild:
                 return AdvanceOutcome('cas_failed')
             return AdvanceOutcome('advanced', advanced_sha=flattened)
 
-        pyright_clean = MagicMock(broken=False, failing_subprojects=[], detail='')
+        pyright_clean = PostMergePyrightResult()
         with (
             patch.object(git_ops, 'advance_main', side_effect=_fake_advance),
             patch.object(git_ops, 'get_main_sha', AsyncMock(return_value=base_sha)),
@@ -9067,7 +9019,7 @@ class TestMergedBranchTipCarryThroughRebuild:
             ),
             patch(
                 'orchestrator.merge_lane.gates._check_post_merge_pyright',
-                AsyncMock(return_value=pyright_clean),
+                AsyncMock(return_value=Measured(pyright_clean)),
             ),
         ):
             advanced = await drive_verify_and_advance(worker, item)
@@ -9178,7 +9130,7 @@ class TestMergedBranchTipCarryThroughRebuild:
                 captured.append(rebuilt)
             return rebuilt
 
-        pyright_clean = MagicMock(broken=False, failing_subprojects=[], detail='')
+        pyright_clean = PostMergePyrightResult()
         with (
             patch(
                 'orchestrator.merge_lane.worker._reverify_rebased_tree',
@@ -9186,11 +9138,11 @@ class TestMergedBranchTipCarryThroughRebuild:
             ),
             patch(
                 'orchestrator.merge_lane.gates._check_post_merge_equivalence',
-                AsyncMock(return_value=[]),
+                AsyncMock(return_value=Measured([])),
             ),
             patch(
                 'orchestrator.merge_lane.gates._check_post_merge_pyright',
-                AsyncMock(return_value=pyright_clean),
+                AsyncMock(return_value=Measured(pyright_clean)),
             ),
             patch('orchestrator.merge_lane.worker.dataclasses.replace', side_effect=_spy_replace),
         ):
@@ -9273,17 +9225,17 @@ class TestMergedBranchTipCarryThroughRebuild:
                 return AdvanceOutcome('cas_failed')
             return AdvanceOutcome('advanced', advanced_sha=actual_merge_commit)
 
-        pyright_clean = MagicMock(broken=False, failing_subprojects=[], detail='')
+        pyright_clean = PostMergePyrightResult()
         with (
             patch.object(git_ops, 'advance_main', side_effect=_fake_advance),
             patch.object(git_ops, 'get_main_sha', AsyncMock(return_value=new_main_sha)),
             patch(
                 'orchestrator.merge_lane.gates._check_post_merge_equivalence',
-                AsyncMock(return_value=[]),
+                AsyncMock(return_value=Measured([])),
             ),
             patch(
                 'orchestrator.merge_lane.gates._check_post_merge_pyright',
-                AsyncMock(return_value=pyright_clean),
+                AsyncMock(return_value=Measured(pyright_clean)),
             ),
             patch('orchestrator.merge_lane.worker.dataclasses.replace', side_effect=_spy_replace),
         ):
@@ -13777,14 +13729,16 @@ class TestFinalizeAdvancedMerge:
         git_ops = self._make_git_ops()
         req = self._make_req()
         cas_retries, timeouts, enospc_retries = self._primed_dicts(req.task_id)
-        pyright_clean = MagicMock(broken=False, failing_subprojects=[], detail='')
+        pyright_clean = PostMergePyrightResult()
 
         with (
-            patch('orchestrator.merge_lane.gates._check_post_merge_equivalence', AsyncMock(return_value=[])),
-            patch('orchestrator.merge_lane.gates._check_post_merge_pyright', AsyncMock(return_value=pyright_clean)),
+            patch('orchestrator.merge_lane.gates._check_post_merge_equivalence', AsyncMock(return_value=Measured([]))),
+            patch('orchestrator.merge_lane.gates._check_post_merge_pyright', AsyncMock(return_value=Measured(pyright_clean))),
         ):
             outcome = await _finalize_advanced_merge(
                 git_ops, req, None,
+                reporter=gate_reporter(),
+                gates_unmeasured=(),
                 merge_commit_fallback='fallback-sha',
                 base_sha='base-sha',
                 started_monotonic=0.0,
@@ -13812,11 +13766,13 @@ class TestFinalizeAdvancedMerge:
         cas_retries, timeouts, enospc_retries = self._primed_dicts(req.task_id)
 
         with (
-            patch('orchestrator.merge_lane.gates._check_post_merge_equivalence', AsyncMock(return_value=['file.py'])),
+            patch('orchestrator.merge_lane.gates._check_post_merge_equivalence', AsyncMock(return_value=Measured(['file.py']))),
             patch('orchestrator.merge_lane.gates._check_post_merge_pyright', AsyncMock()) as mock_pyright,
         ):
             outcome = await _finalize_advanced_merge(
                 git_ops, req, None,
+                reporter=gate_reporter(),
+                gates_unmeasured=(),
                 merge_commit_fallback='fallback-sha',
                 base_sha='base-sha',
                 started_monotonic=0.0,
@@ -13841,14 +13797,16 @@ class TestFinalizeAdvancedMerge:
         git_ops = self._make_git_ops()
         req = self._make_req()
         cas_retries, timeouts, enospc_retries = self._primed_dicts(req.task_id)
-        pyright_broken = MagicMock(broken=True, failing_subprojects=['mypackage'], detail='type error detail')
+        pyright_broken = PostMergePyrightResult(failing_subprojects=['mypackage'], detail='type error detail')
 
         with (
-            patch('orchestrator.merge_lane.gates._check_post_merge_equivalence', AsyncMock(return_value=[])),
-            patch('orchestrator.merge_lane.gates._check_post_merge_pyright', AsyncMock(return_value=pyright_broken)),
+            patch('orchestrator.merge_lane.gates._check_post_merge_equivalence', AsyncMock(return_value=Measured([]))),
+            patch('orchestrator.merge_lane.gates._check_post_merge_pyright', AsyncMock(return_value=Measured(pyright_broken))),
         ):
             outcome = await _finalize_advanced_merge(
                 git_ops, req, None,
+                reporter=gate_reporter(),
+                gates_unmeasured=(),
                 merge_commit_fallback='fallback-sha',
                 base_sha='base-sha',
                 started_monotonic=0.0,
@@ -13872,14 +13830,16 @@ class TestFinalizeAdvancedMerge:
         git_ops = self._make_git_ops()
         req = self._make_req()
         cas_retries, timeouts, enospc_retries = self._primed_dicts(req.task_id)
-        pyright_clean = MagicMock(broken=False, failing_subprojects=[], detail='')
+        pyright_clean = PostMergePyrightResult()
 
         with (
-            patch('orchestrator.merge_lane.gates._check_post_merge_equivalence', AsyncMock(return_value=[])),
-            patch('orchestrator.merge_lane.gates._check_post_merge_pyright', AsyncMock(return_value=pyright_clean)),
+            patch('orchestrator.merge_lane.gates._check_post_merge_equivalence', AsyncMock(return_value=Measured([]))),
+            patch('orchestrator.merge_lane.gates._check_post_merge_pyright', AsyncMock(return_value=Measured(pyright_clean))),
         ):
             outcome = await _finalize_advanced_merge(
                 git_ops, req, None,
+                reporter=gate_reporter(),
+                gates_unmeasured=(),
                 merge_commit_fallback='the-fallback-sha',
                 base_sha='base-sha',
                 started_monotonic=0.0,
@@ -13900,7 +13860,7 @@ class TestFinalizeAdvancedMerge:
         """merged_tip=SECONDP (from ADVANCED^2) is forwarded to _check_post_merge_equivalence.
 
         _finalize_advanced_merge must:
-        (1) resolve the second parent of advanced_sha via `git rev-parse <sha>^2`,
+        (1) resolve the second parent of advanced_sha from its parent list,
         (2) pass it as merged_tip= kwarg to _check_post_merge_equivalence.
 
         RED until step-10: _finalize_advanced_merge currently calls
@@ -13917,24 +13877,25 @@ class TestFinalizeAdvancedMerge:
         req.snapshot_tip = SNAP
 
         cas_retries, timeouts, enospc_retries = self._primed_dicts(req.task_id)
-        pyright_clean = MagicMock(broken=False, failing_subprojects=[], detail='')
+        pyright_clean = PostMergePyrightResult()
 
-        equiv_mock = AsyncMock(return_value=[])
+        equiv_mock = AsyncMock(return_value=Measured([]))
 
         def _run_side_effect(cmd, cwd=None, **kw):
-            # Intercept the _resolve_second_parent call
-            if cmd == ['git', 'rev-parse', f'{ADVANCED}^2']:
-                return (0, f'{SECONDP}\n', '')
+            if cmd == ['git', 'rev-list', '--parents', '-n', '1', ADVANCED]:
+                return (0, f'{ADVANCED} firstparent01 {SECONDP}\n', '')
             # Should not be called for anything else in this unit test
             raise AssertionError(f'Unexpected _run call: {cmd!r}')
 
         with (
             patch('orchestrator.merge_lane.gates._check_post_merge_equivalence', equiv_mock),
-            patch('orchestrator.merge_lane.gates._check_post_merge_pyright', AsyncMock(return_value=pyright_clean)),
+            patch('orchestrator.merge_lane.gates._check_post_merge_pyright', AsyncMock(return_value=Measured(pyright_clean))),
             patch('orchestrator.merge_lane.gates.run_in_worktree_triple', AsyncMock(side_effect=_run_side_effect)),
         ):
             outcome = await _finalize_advanced_merge(
                 git_ops, req, None,
+                reporter=gate_reporter(),
+                gates_unmeasured=(),
                 merge_commit_fallback='fallback-sha',
                 base_sha='base-sha',
                 started_monotonic=0.0,
@@ -13975,18 +13936,20 @@ class TestFinalizeAdvancedMerge:
         cas_retries, timeouts, enospc_retries = self._primed_dicts(req.task_id)
 
         def _run_side_effect(cmd, cwd=None, **kw):
-            if len(cmd) >= 3 and cmd[1] == 'rev-parse' and cmd[2].endswith('^2'):
-                return (1, '', 'fatal: bad revision')  # no second parent → fallback
+            if cmd == ['git', 'rev-list', '--parents', '-n', '1', ADVANCED]:
+                return (0, f'{ADVANCED} firstparent01\n', '')  # one parent → fallback
             raise AssertionError(f'Unexpected _run call: {cmd!r}')
 
         with (
             patch('orchestrator.merge_lane.gates._check_post_merge_equivalence',
-                  AsyncMock(return_value=['f.py'])),
+                  AsyncMock(return_value=Measured(['f.py']))),
             patch('orchestrator.merge_lane.gates._check_post_merge_pyright', AsyncMock()),
             patch('orchestrator.merge_lane.gates.run_in_worktree_triple', AsyncMock(side_effect=_run_side_effect)),
         ):
             outcome = await _finalize_advanced_merge(
                 git_ops, req, None,
+                reporter=gate_reporter(),
+                gates_unmeasured=(),
                 merge_commit_fallback='fallback-sha',
                 base_sha='base-sha',
                 started_monotonic=0.0,
@@ -14024,22 +13987,24 @@ class TestFinalizeAdvancedMerge:
         req.snapshot_tip = None
 
         cas_retries, timeouts, enospc_retries = self._primed_dicts(req.task_id)
-        pyright_broken = MagicMock(broken=True, failing_subprojects=['pkg'], detail='type error')
+        pyright_broken = PostMergePyrightResult(failing_subprojects=['pkg'], detail='type error')
 
         def _run_side_effect(cmd, cwd=None, **kw):
-            if len(cmd) >= 3 and cmd[1] == 'rev-parse' and cmd[2].endswith('^2'):
-                return (1, '', 'fatal: bad revision')
+            if cmd == ['git', 'rev-list', '--parents', '-n', '1', ADVANCED]:
+                return (0, f'{ADVANCED} firstparent01\n', '')  # one parent → fallback
             raise AssertionError(f'Unexpected _run call: {cmd!r}')
 
         with (
             patch('orchestrator.merge_lane.gates._check_post_merge_equivalence',
-                  AsyncMock(return_value=[])),
+                  AsyncMock(return_value=Measured([]))),
             patch('orchestrator.merge_lane.gates._check_post_merge_pyright',
-                  AsyncMock(return_value=pyright_broken)),
+                  AsyncMock(return_value=Measured(pyright_broken))),
             patch('orchestrator.merge_lane.gates.run_in_worktree_triple', AsyncMock(side_effect=_run_side_effect)),
         ):
             outcome = await _finalize_advanced_merge(
                 git_ops, req, None,
+                reporter=gate_reporter(),
+                gates_unmeasured=(),
                 merge_commit_fallback='fallback-sha',
                 base_sha='base-sha',
                 started_monotonic=0.0,
@@ -17038,6 +17003,30 @@ class TestMergedBranchTipReachesFinalize:
         assert finalize_mock.call_args.kwargs.get('merged_branch_tip') == 'T1'
 
 
+@pytest.mark.asyncio
+async def test_a_red_verify_names_the_gates_that_could_not_measure_the_merge(
+    git_ops: GitOps, config: OrchestratorConfig, tmp_path: Path,
+) -> None:
+    store = EventStore(tmp_path / 'runs.db', run_id='verify-failed')
+    worker = make_lane(git_ops, event_store=store)
+    item = dataclasses.replace(
+        make_real_merge_item(git_ops, config, 'red-1', await git_ops.get_main_sha()),
+        gates_unmeasured=(GateId.drop_guard,),
+    )
+    red = MergeOutcome(
+        'blocked', reason='tests failed', disposition=MergeFailureDisposition.BRANCH_BUG,
+    )
+
+    with patch(
+        'orchestrator.merge_lane.verify_dispatch.run_post_merge_verify', AsyncMock(return_value=red),
+    ):
+        assert not await drive_verify_and_advance(worker, item)
+
+    [row] = store.fetch_events_by_type(EventType.merge_attempt)
+    assert row['data']['outcome'] == 'verify_failed'
+    assert row['data']['gates_unmeasured'] == ['drop_guard']
+
+
 # ---------------------------------------------------------------------------
 # TestTrainEquivalenceFailure — PRD D9 / boundary test 12
 # ---------------------------------------------------------------------------
@@ -17060,7 +17049,7 @@ class TestTrainEquivalenceFailure:
 
         with patch(
             'orchestrator.merge_lane.gates._check_post_merge_equivalence',
-            AsyncMock(return_value=['train.py']),
+            AsyncMock(return_value=Measured(['train.py'])),
         ):
             outcome = await merge_through_lane(lane, queue, req)
 

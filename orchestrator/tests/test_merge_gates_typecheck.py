@@ -35,7 +35,7 @@ from _typecheck_scene import (
 from shared.branch_names import QueuedBranch
 
 from orchestrator.config import GitConfig, MergeDeepConfig, ModuleConfig, OrchestratorConfig
-from orchestrator.event_store import EventStore
+from orchestrator.event_store import EventStore, EventType
 from orchestrator.git_ops import GitOps
 from orchestrator.merge_lane import (
     POST_MERGE_PYRIGHT_BROKEN_REASON_PREFIX,
@@ -261,14 +261,16 @@ async def _branch_with(git_ops: GitOps, task_id: str, filename: str) -> Path:
     return worktree
 
 
-async def _merge(git_ops: GitOps, request: MergeRequest) -> MergeOutcome:
+async def _merge(
+    git_ops: GitOps, request: MergeRequest, event_store: EventStore | None = None,
+) -> MergeOutcome:
     """Merge *request* through a lane whose scoped verify passes.
 
     The post-advance type check is not a port call, so it still runs the
     request's real commands against the landed tree.
     """
     queue: asyncio.Queue[Any] = asyncio.Queue()
-    lane = make_lane(git_ops, queue, verifier=FakeVerifier())
+    lane = make_lane(git_ops, queue, verifier=FakeVerifier(), event_store=event_store)
     return await merge_through_lane(lane, queue, request, timeout=60)
 
 
@@ -293,24 +295,24 @@ async def test_the_blocked_reason_names_every_failing_subproject_and_the_landed_
 
 
 @pytest.mark.asyncio
-async def test_a_timed_out_post_advance_check_lands_and_names_the_sha_and_task(
-    git_ops: GitOps, caplog: pytest.LogCaptureFixture,
+async def test_a_timed_out_post_advance_check_lands_and_records_the_sha_and_task(
+    git_ops: GitOps, tmp_path: Path,
 ) -> None:
     task_id = 'tc6414-hang'
     worktree = await _branch_with(git_ops, task_id, 'mod.txt')
     config = _impatient(git_ops.project_root)
     request = _request(task_id, worktree, config, [_module('pkg', type_cmd=_HANG)])
 
-    with caplog.at_level(logging.WARNING, logger='orchestrator.merge_lane'):
-        outcome = await _merge(git_ops, request)
-    landed = await git_ops.get_main_sha()
+    store = EventStore(tmp_path / 'runs.db', run_id=task_id)
 
-    messages = [r.getMessage() for r in caplog.records if r.name == 'orchestrator.merge_lane']
+    outcome = await _merge(git_ops, request, event_store=store)
+
+    landed = await git_ops.get_main_sha()
     assert outcome.status == 'done'
-    assert any(
-        'failing open' in m and f'on {landed[:12]}' in m and f'task_id={task_id}' in m
-        for m in messages
-    ), messages
+    [row] = store.fetch_events_by_type(EventType.merge_gate_unmeasured)
+    assert row['task_id'] == task_id
+    assert row['data']['probe'] == 'pyright.timeout'
+    assert landed in row['data']['reason']
 
 
 def _type_checked_green_by_the_scoped_leg(

@@ -185,6 +185,7 @@ ENTRIES: Entries = (
     *_held('finalize_head_liveness.py', 'PhantomHeadMonitor', ('_episodes',), OBSERVED),
     *_held('gate_measurement.py', 'GateUnmeasuredReporter', ('_escalations', '_event_store', '_policy'), WIRED),
     *_held('gate_measurement.py', 'GateUnmeasuredReporter', ('_storms',), OBSERVED),
+    *_held('gate_measurement.py', 'GateSettler', ('_reporter', '_task_id', '_unmeasured'), CALL),
     *_held('gate_reaper_watch.py', 'GateReaperWatch', ('_escalation_queue',), WIRED),
     *_held('gate_reaper_watch.py', 'GateReaperWatch', ('_tracks',), OBSERVED),
     *_held('gates.py', None, ('POST_ADVANCE_GATES', '_OVERLAP_GIT_ERROR_SENTINEL'), CONSTANT),
@@ -344,7 +345,7 @@ ENTRIES: Entries = (
     *_held('worker.py', '_DuplicateRenderLog', ('_duplicated',), OBSERVED),
     *_held('worker.py', '_TrainVerifyHost', (
         '_abandoned', '_allocator', '_lease', '_local_factory', '_request_id', '_task_id', '_worker'), CALL),
-    *_held('worker.py', '_WorkerDocsLandingPorts', ('_allocator', '_branch_tip', '_req', '_started', '_worker'), CALL),
+    *_held('worker.py', '_WorkerDocsLandingPorts', ('_allocator', '_branch_tip', '_gates_unmeasured', '_req', '_started', '_worker'), CALL),
     *_held('worker.py', 'SpeculativeMergeWorker', (
         '_git_ops', '_timing', '_queue', '_screen', '_event_store', '_scheduler', '_mcp', '_usage_gate', '_cost_store',
         '_known_red', '_dry_run_handles', '_on_merge_landed', '_merge_store', '_speculation_depth', '_escalation_queue',

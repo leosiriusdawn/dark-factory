@@ -45,6 +45,7 @@ from orchestrator.git_ops import MergeResult
 from orchestrator.merge_lane.batch_rule import RulePlan
 from orchestrator.merge_lane.cas_cursor import CasCursor, RebasedTip
 from orchestrator.merge_lane.disposition import MergeFailureDisposition, SkewEvidence
+from orchestrator.merge_lane.gate_measurement import GateId
 from orchestrator.merge_lane.outcome_facts import (
     ConflictBase,
     ConflictEvidence,
@@ -1448,6 +1449,8 @@ class RealMergeItem:
     # by rebased_head.py::rebased_head_item and kept across every re-merge of the
     # item by carry_cas_retries, so one budget spans the request.
     cas_retries: int = 0
+    # The gates that could not measure this merge; the row that closes it names them.
+    gates_unmeasured: tuple[GateId, ...] = ()
 
 
 @dataclass
@@ -1533,6 +1536,7 @@ class MergedOk:
     merge_result: MergeResult
     merge_wt: Path | None
     branch_tip: str | None
+    gates_unmeasured: tuple[GateId, ...] = ()
 
 
 @dataclass

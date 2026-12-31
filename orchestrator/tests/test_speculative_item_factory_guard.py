@@ -65,8 +65,11 @@ _BACKUP_GLOBS = ('*.tmp.*', '*.py.tmp.*', '*.orig', '*.rej', '*.bak', '*.swp', '
 # shape-valid item, so it would sail through construction undetected. The
 # count is what makes that rebuild visible; it is expected to require a
 # deliberate bump for genuine new sites, not something to relax away.
+#
+# Task 9139 dropped a REAL site: _remerge's speculation-race retry now wraps
+# its merge through _remerged_item, which builds the same item.
 _EXPECTED_REAL_MERGE_ITEM_SITES = {
-    'orchestrator/src/orchestrator/merge_lane/worker.py': 3,
+    'orchestrator/src/orchestrator/merge_lane/worker.py': 2,
 }
 # Task 10996 added the seventh DECIDED site: a settled docs-lane landing
 # (_land_docs_lane_request) hands its outcome to the verifier as a train does.
