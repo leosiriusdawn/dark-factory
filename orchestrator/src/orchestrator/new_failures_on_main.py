@@ -13,8 +13,17 @@ from dataclasses import dataclass
 from typing import Final
 
 from orchestrator.junit_ids import junit_spelling
+from orchestrator.main_probe_answer import MainProbeVerdict
 
-__all__ = ['MAX_SUSPECTS', 'RUNS_ON_MAIN', 'FailsAlone', 'Suspect', 'all_fail_alone', 'suspects_of']
+__all__ = [
+    'MAX_SUSPECTS',
+    'RUNS_ON_MAIN',
+    'FailsAlone',
+    'Suspect',
+    'all_fail_alone',
+    'reproduction_note',
+    'suspects_of',
+]
 
 #: Each suspect is a pytest process of its own, so a red with more new failures than this is blamed unchecked.
 MAX_SUSPECTS: Final = 10
@@ -68,3 +77,15 @@ async def all_fail_alone(suspects: Sequence[Suspect], fails_alone: FailsAlone) -
             if not await fails_alone(suspect):
                 return False
     return bool(suspects)
+
+
+def reproduction_note(verdict: MainProbeVerdict) -> str:
+    """How to reproduce a break that main's whole suite does not show; '' for any other *verdict*."""
+    if not verdict.fails_only_alone:
+        return ''
+    return '\n'.join((
+        f'Main at {verdict.main_sha[:8]} did not fail the tests below in its recorded whole-suite run, but fails each '
+        'one, twice, when it runs by itself: their result depends on which tests run before them. A green suite on '
+        'main does not refute this. To reproduce, run each one alone on main:',
+        *(f'- {node_id}' for node_id in sorted(verdict.failed_twice_on_main)),
+    ))
