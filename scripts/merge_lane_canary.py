@@ -32,6 +32,7 @@ from merge_deep_canary_predicate import pct
 from orchestrator.known_red_wire import covered_checks_field
 from orchestrator.main_probe_record import ProbeReason, ProbeVerdict
 from orchestrator.verify_breadth import Breadth
+from orchestrator.verify_plan import ScopeKind
 
 Event = Mapping[str, Any]
 
@@ -854,8 +855,10 @@ class MainVerdict:
     """One build of main at a SHA: when it ran, whether it passed and, for a failure, whether it was confirmed.
 
     A pass always ends an episode; one that ``exonerates`` also bounds the next
-    episode's candidate range, as the last SHA known good. A merge gate's pass
-    does not: a chain that broke main passed that same gate.
+    episode's candidate range, as the last SHA known green. Only a pass that ran
+    the whole of what it speaks for exonerates. A probe narrowed to the asking
+    task's files does not, and nor does a merge gate's pass: a chain that broke
+    main passed that same gate.
     """
 
     started_at: datetime
@@ -863,8 +866,8 @@ class MainVerdict:
     sha12: str
     passed: bool
     confirmed: bool | None
+    exonerates: bool
     category: str | None = None
-    exonerates: bool = True
 
 
 @dataclass(frozen=True)
@@ -897,6 +900,7 @@ class MainProbe:
     reason: ProbeReason | None
     failing_modules: tuple[str, ...]
     probed_modules: tuple[str, ...]
+    scope_kinds: frozenset[ScopeKind]
 
     @property
     def inherited(self) -> bool:
@@ -905,8 +909,13 @@ class MainProbe:
 
     @property
     def passed(self) -> bool:
-        """The probe ran ``probed_modules`` at this SHA and they passed: the one task-own answer that shows a green."""
+        """What the probe ran of ``probed_modules`` at this SHA passed: usually only the asking task's own test files."""
         return self.reason is ProbeReason.PROBE_PASSED
+
+    @property
+    def ran_whole_modules(self) -> bool:
+        """Every check of ``probed_modules`` ran unscoped; a row that states no scope kind proves nothing."""
+        return self.scope_kinds == frozenset({ScopeKind.FULL_SUITE})
 
     @property
     def failed_another_way(self) -> bool:
@@ -921,13 +930,14 @@ def _main_probe(moment: datetime, data: Mapping[str, Any]) -> MainProbe:
         reason=None if reason is None else ProbeReason(reason),
         failing_modules=tuple(data['failing_modules']),
         probed_modules=() if scope is None else tuple(scope['modules']),
+        scope_kinds=frozenset() if scope is None else frozenset(map(ScopeKind, scope['test_scope_kinds'])),
     )
 
 
 def main_probes(main_probe_rows: Iterable[Event]) -> tuple[MainProbe, ...]:
     """The ``main_probe`` rows whose guard weighed evidence about main; a failsafe row did not.
 
-    A verdict or reason outside the guard's vocabulary raises ValueError naming it.
+    A verdict, reason or scope kind outside its vocabulary raises ValueError naming it.
     """
     probes = (_main_probe(at, _data(row)) for row in main_probe_rows if (at := _at(row)) is not None)
     return tuple(probe for probe in probes if probe.verdict is not ProbeVerdict.FAILSAFE)
@@ -1021,7 +1031,7 @@ def _red_modules(probe: MainProbe) -> tuple[str, ...]:
 def _probe_verdict(probe: MainProbe, *, passed: bool) -> MainVerdict:
     return MainVerdict(
         started_at=probe.at, verdict_at=probe.at, sha12=probe.sha[:12], passed=passed,
-        confirmed=None if passed else True,
+        confirmed=None if passed else True, exonerates=passed and probe.ran_whole_modules,
     )
 
 
@@ -1056,8 +1066,9 @@ def probe_red_episodes(
     module has its own episodes, because a probe runs only the modules it was
     asked about. Evidence is ordered by when main landed the SHA, since a probe
     answers long after that. A break shows only where some verify failed on it.
-    And a whole-tree merge gate's pass ends an episode but never bounds the
-    candidate range (:class:`MainVerdict`), so attribution can only err high.
+    And a whole-tree merge gate's pass and a probe pass narrower than the module
+    each end an episode, but neither bounds the candidate range
+    (:class:`MainVerdict`), so attribution errs high.
 
     *probes* and *gate_pass_shas* may reach back before *since*, so that an
     earlier green can bound an episode; one already over by *since* is left
@@ -1152,8 +1163,9 @@ def _in_candidate_range(episode: RedEpisode, landed: datetime | None) -> bool:
 def chain_attributed_episodes(
     episodes: Sequence[RedEpisode], ledger: CommitLedger, chain_landing_shas: Iterable[str],
 ) -> int:
-    """Episodes with a chain landing after the last green swept or probed SHA and at or before the first red one.
+    """Episodes with a chain landing after the last SHA known green and at or before the first red one.
 
+    What makes a SHA known green is :class:`MainVerdict`'s ``exonerates``.
     Conservative: a chain landing in the range need not be the cause, so this
     can only over-attribute.
     """
@@ -1233,8 +1245,9 @@ D12_ROWS: tuple[D12Row, ...] = (
         'chain_attributed_red_main', 'chain-attributed red-main episodes', 0, Comparison.EQ0,
         'red-main episode (an inherited main_probe answer, per failing module; or an L1-filed main-tip '
         'sweep failure in a journal extract from before task 12492) with a chain landing after the last '
-        'green swept or probed SHA and at or before the first red one; a merge-gate pass ends an episode '
-        'but never bounds that range',
+        'SHA known green and at or before the first red one; only a sweep pass, or a probe pass whose checks '
+        'all ran unscoped, makes a SHA known green; a narrower probe pass or a merge-gate pass ends an '
+        'episode but never bounds that range',
         '—', chain_traced=True,
     ),
     D12Row(

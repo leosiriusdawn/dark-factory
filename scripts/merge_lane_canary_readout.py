@@ -252,9 +252,10 @@ def _on_start(acc: _JournalAccumulator, m: re.Match[str], moment: datetime, _lev
 
 
 def _on_verdict(acc: _JournalAccumulator, m: re.Match[str], moment: datetime, _level: str) -> None:
+    passed = m['result'] == 'passed'
     acc.sweeps.append(canary.MainVerdict(
         started_at=acc.started.pop(m['sha'], moment), verdict_at=moment, sha12=m['sha'],
-        passed=m['result'] == 'passed', confirmed=None, category=m['category'],
+        passed=passed, confirmed=None, exonerates=passed, category=m['category'],
     ))
 
 
