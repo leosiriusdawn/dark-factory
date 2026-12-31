@@ -140,7 +140,8 @@ def classify_agent_failure(result: AgentResult) -> AgentFailureClass:
        ``API_ERROR`` (status code in the summary; a pool backend's 401/403
        are failed over by ``invoke_with_cap_retry``'s ``AuthFailed`` branch;
        any other backend's is returned terminally; other 4xx/429 are
-       not transient — see ``scheduler.py::is_transient_api_requeue``).
+       not transient — see
+       ``orchestrator/src/orchestrator/requeue_ledger.py::transient_api_error_status``).
        ``AuthFailed`` ({401, 403}) is a
        strict subset of "api_error_status is not None", so the ``OR`` never
        changes the verdict — it keeps this rule visibly tied to the
@@ -245,7 +246,7 @@ def classify_agent_failure(result: AgentResult) -> AgentFailureClass:
     # definition (INV-5) shared with invocation_outcome's ServerError tier.
     #
     # The `agent API error: HTTP <status>` PREFIX is a cross-module contract:
-    # orchestrator scheduler.py's _API_ERROR_REASON_RE searches block_reason
+    # orchestrator requeue_ledger.py's _API_ERROR_REASON_RE searches block_reason
     # for it and reads the status out to route the transient requeue lane, so
     # it must stay verbatim and leading. The kill-context SUFFIX is free-form
     # operator forensics (PRD open question 5) and is emitted only on the

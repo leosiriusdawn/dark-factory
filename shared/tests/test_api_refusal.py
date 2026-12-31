@@ -122,7 +122,7 @@ class TestClassifyAgentFailureApiRefusal:
 
     @MEASURED_REFUSAL_TEXTS
     def test_summary_is_specific_and_not_the_transient_requeue_marker(self, refusal_text):
-        """'agent API error: HTTP' is the prefix orchestrator scheduler.py's
+        """'agent API error: HTTP' is the prefix orchestrator requeue_ledger.py's
         transient requeue lane keys on; a content-driven refusal must never
         be routed there."""
         failure = classify_agent_failure(_parsed_refusal(refusal_text))

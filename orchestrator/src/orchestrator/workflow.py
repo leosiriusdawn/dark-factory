@@ -6486,7 +6486,7 @@ class TaskWorkflow:
         # would describe this requeue as a "wedge" while this guard classified
         # it as a provider outage. Compose unconditionally so the reason never
         # describes a provider outage as a wedge: the marker is what the
-        # legacy fallback in scheduler.transient_api_error_status, and every
+        # legacy fallback in `requeue_ledger.py::transient_api_error_status`, and every
         # operator-facing block-reason reader, keys on. Which rules of that
         # ladder defer, and why, is deliberately NOT restated here — the
         # ladder is owned and enumerated by its own docstring, and a copy on

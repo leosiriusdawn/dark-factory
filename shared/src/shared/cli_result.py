@@ -648,8 +648,8 @@ def is_server_error_status(status: int | None) -> TypeGuard[int]:
       ZeroOutputWedge).
     - ``classify_agent_failure``'s 5xx rule, which emits the verbatim
       ``agent API error: HTTP <status>`` marker.
-    - Via ``shared``'s re-export, the orchestrator scheduler / workflow
-      consumers landing in PRD tasks beta/gamma/delta.
+    - The orchestrator's requeue routing, e.g. ``requeue_ledger.py`` and
+      ``workflow.py``.
 
     Every one of those callers must call THIS function rather than inline a
     ``500 <= n <= 599`` check, so the band has exactly one definition.
