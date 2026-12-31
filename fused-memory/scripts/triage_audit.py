@@ -10,20 +10,26 @@ each printing JSON and exiting 0 on success, non-zero on a refusal:
   read-only. Each reader call is charged to the audit's daily call cap
   (PRD §4); a reader check the spent cap refuses is not asked and fails as
   ``budget_exhausted``. Exits 0 only when every check passes; a reader whose
-  checks all pass has its latched route cleared.
+  checks all pass has its latched route cleared. It records no reader proof:
+  only a run does.
 * ``run``: one bounded audit run under the audit run lock
   (``<data_dir>/write_triage_audit.lock``) and the configured wall deadline.
+  In a BASELINE epoch, which has no audited separation, it asks each reader
+  the same three synthetic questions and records a proof of each reader that
+  answers all of them (``maintenance/triage_reader_proof.py``).
   With the shipped config (``triage_audit.enabled`` false) it records a
   DISABLED heartbeat, calls nothing and opens no READS maintenance service
   (``maintenance_stores``); only the rollout store and the audit ledger it
   records the heartbeat through are open.
 * ``status``: read-only. The last heartbeats (an unfinished one is reported
   as such), reader route health, calls used today, the live epoch's due and
-  overdue receipts and shed gaps. Opens no model route.
+  overdue receipts and shed gaps, and ``reader_proofs``: when each reader was
+  last proven in that epoch, ``null`` for never. Opens no model route.
 * ``snapshot``: the live epoch's text-free ``AuditSnapshot`` for ζ, taken
   through the same survey a run starts with, under the same wall deadline. It
   exits 0 whenever it prints a snapshot, a refused one included (read its
-  ``decisive`` and ``refusals``); only a missing live epoch, an unreadable
+  ``decisive`` and ``refusals``); only a missing live epoch (a BASELINE one
+  has nothing to snapshot, so it counts as missing), an unreadable
   epoch or a survey that outlives the deadline (``{"refusal": "deadline"}``)
   exits non-zero.
 
@@ -49,7 +55,7 @@ import json
 import os
 import sqlite3
 import sys
-from collections.abc import AsyncIterator, Callable, Mapping
+from collections.abc import AsyncIterator, Callable, Mapping, Set
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -103,7 +109,7 @@ from fused_memory.maintenance.triage_readers import (
     reader_call,
 )
 from fused_memory.server.grouped_read import DEFAULT_AMENDMENT_TEXT_CHARS
-from fused_memory.services.triage_evidence import EpochState
+from fused_memory.services.triage_evidence import TRIAL_PHASES, EpochState, Phase
 from fused_memory.services.triage_store import TriageStore, TriageStoreUnavailable
 
 LOCK_FILENAME = 'write_triage_audit.lock'
@@ -318,9 +324,10 @@ async def run(deps: CommandDeps) -> tuple[int, dict[str, Any]]:
     return (EXIT_REFUSED if refused else EXIT_OK), record
 
 
-async def _live_epoch(deps: CommandDeps) -> EpochState | None:
+async def _epoch_in(deps: CommandDeps, phases: Set[Phase]) -> EpochState | None:
+    """The current epoch, when it stands in one of *phases*."""
     epoch = await deps.store.current_epoch()
-    return epoch if epoch is not None and epoch.phase in AUDITED_PHASES else None
+    return epoch if epoch is not None and epoch.phase in phases else None
 
 
 def _status_record(deps: CommandDeps, epoch: EpochState | None, now: datetime) -> dict[str, Any]:
@@ -337,11 +344,15 @@ def _status_record(deps: CommandDeps, epoch: EpochState | None, now: datetime) -
         for record in ledger.last_runs(limit=STATUS_RUNS)
     ]
     queue = QueueSummary.empty() if epoch is None else ledger.queue_summary(epoch.epoch_id, at=now)
+    proofs = {} if epoch is None else ledger.reader_proofs(epoch.epoch_id)
     return {
         'epoch_id': None if epoch is None else epoch.epoch_id,
         'enabled': deps.config.triage_audit.enabled,
         'runs': runs,
         'routes': {reader.value: ledger.route_health(reader, at=now).state.value for reader in ReaderId},
+        'reader_proofs': {
+            reader.value: proofs[reader].isoformat() if reader in proofs else None for reader in ReaderId
+        },
         'calls_used_today': deps.config.triage_audit.daily_call_cap - ledger.calls_left(now),
         'queue': queue.as_record(),
     }
@@ -349,7 +360,7 @@ def _status_record(deps: CommandDeps, epoch: EpochState | None, now: datetime) -
 
 async def status(deps: CommandDeps) -> tuple[int, dict[str, Any]]:
     try:
-        epoch = await _live_epoch(deps)
+        epoch = await _epoch_in(deps, TRIAL_PHASES)
     except TriageStoreUnavailable as unavailable:
         return EXIT_REFUSED, {'refusal': 'store_unavailable', 'detail': str(unavailable)}
     return EXIT_OK, await asyncio.to_thread(_status_record, deps, epoch, deps.clock())
@@ -357,7 +368,7 @@ async def status(deps: CommandDeps) -> tuple[int, dict[str, Any]]:
 
 async def snapshot(deps: CommandDeps) -> tuple[int, dict[str, Any] | str]:
     try:
-        epoch = await _live_epoch(deps)
+        epoch = await _epoch_in(deps, AUDITED_PHASES)
     except TriageStoreUnavailable as unavailable:
         return EXIT_REFUSED, {'refusal': 'store_unavailable', 'detail': str(unavailable)}
     if epoch is None:
