@@ -779,8 +779,9 @@ async def train_throughput_stats(
     """Throughput amortisation metrics over the window's train landings and merge attempts.
 
     The counts are shared/src/shared/runs_read/merge_lane.py::TrainThroughputCounts:
-    - trains_landed: landed trains
-    - tasks_landed_via_trains: Σ members over the landed trains
+    - trains_landed: union trains; an attributed solo passer is a landing in
+      :func:`landing_rate`, not a train here
+    - tasks_landed_via_trains: Σ members over the union trains
     - train_verifies_per_landed_task: trains_landed / tasks_landed_via_trains
       (one union verify per landed train; 0.0 when no trains)
     - baseline_solo_landed: done merge attempts that carry no train

@@ -69,6 +69,7 @@ from escalation.queue import EscalationQueue
 from shared import project_layout
 from shared.branch_names import QueuedBranch
 from shared.project_layout import verify_logs_dir
+from shared.train_merged import TrainLandingKind, TrainMerged
 
 from orchestrator.artifacts import TaskArtifacts
 from orchestrator.config import GitConfig, MergeDeepConfig, ModuleConfig, OrchestratorConfig
@@ -5802,22 +5803,21 @@ class TestEmitTrainEventHelper:
 
         _emit_train_event(
             es,
-            EventType.train_merged,
+            EventType.train_derailed,
             task_id='trn-a',
             train_id='train-002',
             member_task_ids=['trn-a', 'trn-b'],
-            data={'merge_commit_sha': 'abc999', 'base_sha': 'base111'},
+            data={'derail_reason': 'verify failed'},
         )
 
         conn = sqlite3.connect(str(db_path))
-        row = conn.execute("SELECT data FROM events WHERE event_type = 'train_merged'").fetchone()
+        row = conn.execute("SELECT data FROM events WHERE event_type = 'train_derailed'").fetchone()
         conn.close()
 
         assert row is not None
         payload = json.loads(row[0])
         assert payload['train_id'] == 'train-002'
-        assert payload['merge_commit_sha'] == 'abc999'
-        assert payload['base_sha'] == 'base111'
+        assert payload['derail_reason'] == 'verify failed'
 
     def test_emit_train_event_noop_when_event_store_is_none(self) -> None:
         """Call with event_store=None — no exception, nothing written."""
@@ -12480,6 +12480,30 @@ class TestTrainLifecycleEvents:
         assert merged_data['train_id'] == req.train_id
         assert merged_data['merge_commit_sha'], 'merge_commit_sha must be non-empty'
         assert merged_data['base_sha'], 'base_sha must be non-empty'
+
+    async def test_a_landed_train_records_exactly_the_union_payload(
+        self, git_ops: GitOps, config: OrchestratorConfig, tmp_path: Path,
+    ) -> None:
+        import json
+
+        req = await _make_stacked_train(git_ops, config)
+        event_store = EventStore(db_path=tmp_path / 'runs.db', run_id='train-union-run')
+        queue: asyncio.Queue[MergeRequest] = asyncio.Queue()
+        lane = make_lane(git_ops, queue, event_store=event_store)
+
+        outcome = await merge_through_lane(lane, queue, req)
+
+        with contextlib.closing(sqlite3.connect(event_store.db_path)) as conn:
+            ((row_task_id, raw_data),) = conn.execute(
+                "SELECT task_id, data FROM events WHERE event_type = 'train_merged'"
+            ).fetchall()
+        data = json.loads(raw_data)
+        landing = TrainMerged.from_event_data(data, task_id=row_task_id)
+        assert landing.kind is TrainLandingKind.UNION
+        assert landing.member_task_ids == tuple(req.member_task_ids)
+        assert landing.merge_commit_sha == outcome.merge_sha
+        assert landing.base_sha
+        assert landing.to_event_data() == data
 
     async def test_verify_failed_emits_train_derailed(
         self, git_ops: GitOps, config: OrchestratorConfig, tmp_path: Path,

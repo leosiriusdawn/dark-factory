@@ -94,6 +94,7 @@ from shared.task_text_fingerprint import (
     TaskTextDrift,
     task_text_fingerprint,
 )
+from shared.train_merged import TrainLandingKind
 from shared.transcript_archive import (
     archive_before_delete,
     archive_task_transcripts,
@@ -249,7 +250,12 @@ from orchestrator.escalation_rulings import (
     select_rulings,
     superseding_replan_ruling,
 )
-from orchestrator.event_store import EventStore, EventType, cli_resume_failed_data
+from orchestrator.event_store import (
+    EventStore,
+    EventType,
+    cli_resume_failed_data,
+    emit_train_merged,
+)
 from orchestrator.execution_path import (
     PathSelection,
     is_finished_session_plan,
@@ -16669,17 +16675,14 @@ class TaskWorkflow:
                 # (workflow.py:1912-1917) and the harness sites (steps 2/4).
                 MergeProvenance.consume(r.member_id)
                 landed_ids.append(r.member_id)
-                if self.event_store is not None:
-                    self.event_store.emit(
-                        EventType.train_merged,
-                        task_id=r.member_id,
-                        phase='merge',
-                        data={
-                            'train_id': train_id,
-                            'verdict': 'attributed',
-                            'merge_sha': landed_sha,
-                        },
-                    )
+                emit_train_merged(
+                    self.event_store,
+                    task_id=r.member_id,
+                    train_id=train_id,
+                    member_task_ids=[r.member_id],
+                    merge_commit_sha=landed_sha,
+                    kind=TrainLandingKind.ATTRIBUTED,
+                )
                 logger.info(
                     'Task %s: train %r member %s passed solo — advanced main to %s',
                     self.task_id, train_id, r.member_id, landed_sha,

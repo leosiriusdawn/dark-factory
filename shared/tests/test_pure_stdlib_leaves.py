@@ -174,6 +174,7 @@ PURE_STDLIB_LEAVES = (
     'testing_timeout_markers',
     'testing_virtual_clock',
     'timestamps',
+    'train_merged',
     'transcript',
     'transcript_archive',
     'transcript_fields',

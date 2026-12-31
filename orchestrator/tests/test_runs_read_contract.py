@@ -137,8 +137,9 @@ from shared.runs_read.task_results import (
 )
 from shared.scheduler_overrides import OverrideStore
 from shared.session_trigger import SessionCause, SpawnSite, TriggerKind
+from shared.train_merged import TrainLandingKind
 
-from orchestrator.event_store import EventStore
+from orchestrator.event_store import EventStore, emit_train_merged
 from orchestrator.flake_ledger import (
     FlakeCallSite,
     FlakeSuppression,
@@ -186,6 +187,7 @@ _DONE_SHA = "d" * 40
 _TRAIN_SHA = "e" * 40
 _ATTRIBUTED_SHA = "f" * 40
 _TRAIN_MEMBER = "4243"
+_TRAIN_ID = "train-4242"
 _CODE_SHA = "c" * 40
 _DISCARDED_MODEL_ID = "claude-opus-discarded"
 _RETURNED_MODEL_ID = "claude-opus-returned"
@@ -265,7 +267,7 @@ def _check_train_lifecycle_events(rows: list[EventRow]) -> None:
 
 def _check_train_throughput_counts(counts: TrainThroughputCounts) -> None:
     assert counts == TrainThroughputCounts(
-        trains_landed=2, tasks_landed_via_trains=2, solo_done=1,
+        trains_landed=1, tasks_landed_via_trains=2, solo_done=1,
         train_cas_retries=0, solo_cas_retries=0,
     )
 
@@ -749,13 +751,13 @@ def _write_through_the_real_producers(db: Path) -> Path:
         EventType.merge_attempt, task_id=_TASK, phase="merge",
         data={"outcome": OutcomeKind.done}, duration_ms=_MERGE_DURATION_MS,
     ) is not None
-    assert events.emit(
-        EventType.train_merged, task_id=_TASK,
-        data={"member_task_ids": [_TASK, _TRAIN_MEMBER], "merge_commit_sha": _TRAIN_SHA},
+    assert emit_train_merged(
+        events, task_id=_TASK, train_id=_TRAIN_ID, member_task_ids=[_TASK, _TRAIN_MEMBER],
+        merge_commit_sha=_TRAIN_SHA, kind=TrainLandingKind.UNION,
     ) is not None
-    assert events.emit(
-        EventType.train_merged, task_id=_TASK,
-        data={"verdict": "attributed", "merge_sha": _ATTRIBUTED_SHA},
+    assert emit_train_merged(
+        events, task_id=_TASK, train_id=_TRAIN_ID, member_task_ids=[_TASK],
+        merge_commit_sha=_ATTRIBUTED_SHA, kind=TrainLandingKind.ATTRIBUTED,
     ) is not None
     assert events.emit(
         EventType.merge_blocked, task_id=_TASK,

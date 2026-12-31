@@ -70,13 +70,15 @@ class CursorNotOnMain(Exception):
 
 
 class UnrecognisedTrainEvent(Exception):
-    """A train_merged event carries neither the coalesced nor the attributed payload."""
+    """A train_merged event carries neither payload of shared/src/shared/train_merged.py::TrainMerged."""
 
     def __init__(self, event_ids: list[int]) -> None:
         self.event_ids = tuple(event_ids)
         super().__init__(
-            'train_merged events with neither member_task_ids + merge_commit_sha nor '
-            f"verdict='attributed' + merge_sha (event ids={list(self.event_ids)})"
+            'train_merged events with neither a union payload (member_task_ids + merge_commit_sha, '
+            "no verdict) nor an attributed one (verdict='attributed' + merge_commit_sha, or a "
+            'pre-8597 merge_sha); see shared/src/shared/train_merged.py::TrainMerged '
+            f'(event ids={list(self.event_ids)})'
         )
 
 

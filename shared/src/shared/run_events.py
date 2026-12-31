@@ -1298,6 +1298,7 @@ class EventType(StrEnum):
     # Atomic train lifecycle (PRD 13.7)
     train_started = 'train_started'
     train_member_deferred = 'train_member_deferred'
+    # data: shared/src/shared/train_merged.py::TrainMerged
     train_merged = 'train_merged'
     train_derailed = 'train_derailed'
     # Retroactive coalescing pass (γ/1719): waiting singles merged into one train.

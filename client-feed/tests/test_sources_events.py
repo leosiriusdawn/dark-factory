@@ -7,6 +7,7 @@ import pytest
 from _stores import RunsDb
 from shared.project_layout import runs_db
 from shared.run_events import EventType
+from shared.train_merged import TrainLandingKind, TrainMerged
 
 from client_feed.contract import (
     NOT_RECORDED,
@@ -123,6 +124,36 @@ class TestLandedCommits:
         assert read_all(root).events == (
             LandedCommit(event_id=row, at=at(0), commit=SHA_B, task_ids=(5985, 5959)),
         )
+
+    @pytest.mark.parametrize(
+        'landing',
+        [
+            TrainMerged('train-9', ('5985', '5959'), SHA_B, TrainLandingKind.UNION, base_sha=SHA_C),
+            TrainMerged('train-9', ('5990',), SHA_A, TrainLandingKind.ATTRIBUTED),
+        ],
+        ids=['union', 'attributed'],
+    )
+    def test_every_train_merged_payload_the_orchestrator_writes_lands_its_members(
+        self, root: Path, runs: RunsDb, landing: TrainMerged
+    ) -> None:
+        row = runs.emit(
+            'train_merged',
+            at=at(0),
+            task_id=landing.member_task_ids[0],
+            data=landing.to_event_data(),
+        )
+
+        batch = read_all(root)
+
+        assert batch.events == (
+            LandedCommit(
+                event_id=row,
+                at=at(0),
+                commit=landing.merge_commit_sha,
+                task_ids=tuple(int(member) for member in landing.member_task_ids),
+            ),
+        )
+        assert batch.skipped == ()
 
 
 class TestVerifyVerdicts:

@@ -23,6 +23,7 @@ from shared.run_events import EventType
 from shared.runs_read.fixture import write_runs_db_fixture
 from shared.runs_read.merge_lane import TRAIN_LIFECYCLE, MergeVerifyActivity
 from shared.testing_virtual_clock import virtual_clock_test
+from shared.train_merged import TrainLandingKind, TrainMerged
 
 from dashboard.api.window import WINDOW_DAYS
 
@@ -3017,6 +3018,31 @@ class TestTrainThroughputStats:
         assert result['baseline_cas_retry_rate'] == 0.0
         assert result['cas_retry_rate_delta'] == 0.0
         assert result['improved'] is False
+
+    async def test_an_attributed_solo_passer_counts_as_no_train(self, tmp_path):
+        now = datetime(2026, 1, 10, 12, 0, 0, tzinfo=UTC)
+        union = TrainMerged('t1', ('10', '11'), 'a' * 40, TrainLandingKind.UNION)
+        attributed = TrainMerged('t2', ('12',), 'b' * 40, TrainLandingKind.ATTRIBUTED)
+        rows = [
+            ('train_merged', '11', union.to_event_data()),
+            ('train_merged', '12', attributed.to_event_data()),
+            ('train_merged', '13', {'train_id': 't2', 'verdict': 'attributed', 'merge_sha': 'c' * 40}),
+            ('merge_attempt', '20', {'outcome': 'done'}),
+            ('merge_attempt', '21', {'outcome': 'done'}),
+        ]
+        db_path = _make_db(tmp_path, 'attributed.db', [
+            dict(event_type=event_type, timestamp=now - timedelta(hours=1), run_id='run-1',
+                 task_id=task_id, data=data)
+            for event_type, task_id, data in rows
+        ])
+
+        async with _opened(db_path) as store:
+            stats = (await merge_queue.train_throughput_stats(store, hours=24, now=now)).value
+
+        assert stats is not None
+        assert (stats['trains_landed'], stats['tasks_landed_via_trains']) == (1, 2)
+        assert stats['train_verifies_per_landed_task'] == 0.5
+        assert stats['baseline_solo_landed'] == 2
 
     async def test_verifies_per_landed_task_counting(self, tmp_path):
         """train_merged + solo done rows → verifies-per-landed-task counting identity.

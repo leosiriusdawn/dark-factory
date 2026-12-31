@@ -33,6 +33,7 @@ from shared.runs_read.merge_lane import (
     train_throughput_counts,
 )
 from shared.runs_read.query import Read, RunsQuery, read_runs_db
+from shared.train_merged import TrainLandingKind, TrainMerged
 
 pytestmark = pytest.mark.medium
 
@@ -50,6 +51,18 @@ def _at(seconds: int) -> str:
 
 def _db(tmp_path: Path, events) -> Path:
     return write_runs_db_fixture(tmp_path / "runs.db", events=events)
+
+
+def _union(*members: str) -> dict[str, object]:
+    return TrainMerged("train-1", members, "a" * 40, TrainLandingKind.UNION).to_event_data()
+
+
+def _attributed(member: str) -> dict[str, object]:
+    return TrainMerged("train-1", (member,), "b" * 40, TrainLandingKind.ATTRIBUTED).to_event_data()
+
+
+def _pre_8597_attributed() -> dict[str, object]:
+    return {"train_id": "train-1", "verdict": "attributed", "merge_sha": "c" * 40}
 
 
 def _read(db: Path, query: RunsQuery):
@@ -233,9 +246,10 @@ def test_train_lifecycle_events_honour_the_window(tmp_path):
 
 def test_train_throughput_counts_count_trains_members_solo_landings_and_retries(tmp_path):
     db = _db(tmp_path, [
-        {"event_type": _MERGED, "timestamp": _at(0), "data": {"member_task_ids": ["1", "2", "3"]}},
-        {"event_type": _MERGED, "timestamp": _at(1), "data": {"member_task_ids": ["4"]}},
-        {"event_type": _MERGED, "timestamp": _at(2), "data": {"verdict": "attributed"}},
+        {"event_type": _MERGED, "timestamp": _at(0), "task_id": "3", "data": _union("1", "2", "3")},
+        {"event_type": _MERGED, "timestamp": _at(1), "task_id": "4", "data": _union("4")},
+        {"event_type": _MERGED, "timestamp": _at(2), "task_id": "5", "data": _attributed("5")},
+        {"event_type": _MERGED, "timestamp": _at(2), "task_id": "6", "data": _pre_8597_attributed()},
         {"event_type": _ATTEMPT, "timestamp": _at(3), "data": {"outcome": "done"}},
         {"event_type": _ATTEMPT, "timestamp": _at(4), "data": {"outcome": "done", "train_id": "t1"}},
         {"event_type": _ATTEMPT, "timestamp": _at(5), "data": {"outcome": "done"}},
@@ -243,13 +257,13 @@ def test_train_throughput_counts_count_trains_members_solo_landings_and_retries(
         {"event_type": _ATTEMPT, "timestamp": _at(7), "data": {"outcome": "cas_retry", "train_id": "t2"}},
         {"event_type": _ATTEMPT, "timestamp": _at(8), "data": {"outcome": "cas_retry"}},
         {"event_type": _ATTEMPT, "timestamp": _at(9), "data": {"outcome": "conflict"}},
-        {"event_type": _MERGED, "timestamp": _at(-5), "data": {"member_task_ids": ["9"]}},
+        {"event_type": _MERGED, "timestamp": _at(-5), "data": _union("9")},
     ])
 
     counts = _read(db, train_throughput_counts(since=_SINCE))
 
     assert counts == TrainThroughputCounts(
-        trains_landed=3,
+        trains_landed=2,
         tasks_landed_via_trains=4,
         solo_done=2,
         train_cas_retries=2,
@@ -265,8 +279,8 @@ def test_train_throughput_counts_of_an_empty_window_are_zeros(tmp_path):
 
 def test_train_throughput_counts_honour_until(tmp_path):
     db = _db(tmp_path, [
-        {"event_type": _MERGED, "timestamp": _at(0), "data": {"member_task_ids": ["1"]}},
-        {"event_type": _MERGED, "timestamp": _at(10), "data": {"member_task_ids": ["2"]}},
+        {"event_type": _MERGED, "timestamp": _at(0), "data": _union("1")},
+        {"event_type": _MERGED, "timestamp": _at(10), "data": _union("2")},
     ])
 
     counts = _read(db, train_throughput_counts(since=_SINCE, until=_SINCE + timedelta(seconds=10)))
@@ -277,8 +291,8 @@ def test_train_throughput_counts_honour_until(tmp_path):
 @pytest.mark.parametrize("members", ["1,2", 2, None, {"a": 1}])
 def test_a_train_merged_whose_members_are_not_a_list_names_the_row(tmp_path, members):
     db = _db(tmp_path, [
-        {"event_type": _MERGED, "timestamp": _at(0), "data": {"member_task_ids": ["1"]}},
-        {"event_type": _MERGED, "timestamp": _at(1), "data": {"member_task_ids": members}},
+        {"event_type": _MERGED, "timestamp": _at(0), "data": _union("1")},
+        {"event_type": _MERGED, "timestamp": _at(1), "data": {**_union("1"), "member_task_ids": members}},
     ])
 
     with pytest.raises(MalformedEventRow) as excinfo:
@@ -286,6 +300,23 @@ def test_a_train_merged_whose_members_are_not_a_list_names_the_row(tmp_path, mem
 
     assert "events row 2:" in str(excinfo.value)
     assert "member_task_ids" in str(excinfo.value)
+
+
+@pytest.mark.parametrize(
+    "defect",
+    [{"verdict": "other"}, {"merge_commit_sha": None}],
+    ids=["unknown_verdict", "no_merge_commit_sha"],
+)
+def test_a_train_merged_in_neither_landing_shape_names_the_row(tmp_path, defect):
+    db = _db(tmp_path, [
+        {"event_type": _MERGED, "timestamp": _at(0), "data": _union("1")},
+        {"event_type": _MERGED, "timestamp": _at(1), "data": {**_union("1"), **defect}},
+    ])
+
+    with pytest.raises(MalformedEventRow) as excinfo:
+        read_runs_db(db, train_throughput_counts(since=_SINCE))
+
+    assert "events row 2:" in str(excinfo.value)
 
 
 def test_train_throughput_counts_name_a_merge_attempt_with_no_outcome(tmp_path):

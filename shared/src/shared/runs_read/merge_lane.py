@@ -26,15 +26,16 @@ home, and this module holds no SQL text of its own.
 The malformed-row rule, stated once: a row the producer could not have
 written is named, never skipped. A payload that is not a JSON object, a
 ``merge_attempt`` with no outcome string or whose timestamp carries no
-offset, a ``train_merged`` whose ``member_task_ids`` is present but not
-a list, a merge-verify activity row whose timestamp carries no offset or
+offset, a ``train_merged`` that
+shared/src/shared/train_merged.py::TrainMerged.from_event_data refuses, a
+merge-verify activity row whose timestamp carries no offset or
 whose optional key holds a type its producer never writes, and a
 ``merge_verify_cancelled`` with no cause string each raise
 :class:`~shared.runs_read.events.MalformedEventRow` naming ``events row <id>``.
 A skipped row would be silent; a named one is loud (INV-4).
 
-Stdlib-only, plus shared.run_events, shared.merge_outcomes and
-shared.chain_telemetry.
+Stdlib-only, plus shared.run_events, shared.merge_outcomes,
+shared.chain_telemetry and shared.train_merged.
 """
 from __future__ import annotations
 
@@ -61,6 +62,7 @@ from shared.runs_read.events import (
     newest_events_per_type,
 )
 from shared.runs_read.query import RunsQuery
+from shared.train_merged import TrainLandingKind, TrainMerged
 
 __all__ = [
     'MERGE_VERIFY_ACTIVITY',
@@ -114,9 +116,9 @@ class MergeAttemptRow:
 class TrainThroughputCounts:
     """One window's train and solo landing counts.
 
-    *trains_landed* counts ``train_merged`` rows and
-    *tasks_landed_via_trains* sums their ``member_task_ids`` lengths (an
-    absent key counts 0). *solo_done* counts done attempts with no train;
+    *trains_landed* counts union ``train_merged`` rows and
+    *tasks_landed_via_trains* sums their members. An attributed solo passer
+    is a landing, not a train, so no count here includes it. *solo_done* counts done attempts with no train;
     the cas_retry attempts split by whether they carry a train.
     """
 
@@ -211,24 +213,21 @@ def train_lifecycle_events(
     )
 
 
-def _member_count(event: EventRow) -> int:
-    if 'member_task_ids' not in event.data:
-        return 0
-    members = event.data['member_task_ids']
-    if not isinstance(members, list):
-        raise MalformedEventRow(
-            f"events row {event.id}: train_merged member_task_ids is a "
-            f"{type(members).__name__}, but the producer writes only lists"
-        )
-    return len(members)
+def _train_merged(event: EventRow) -> TrainMerged:
+    try:
+        return TrainMerged.from_event_data(event.data, task_id=event.task_id)
+    except ValueError as exc:
+        raise MalformedEventRow(f"events row {event.id}: train_merged {exc}") from exc
 
 
 def _throughput_counts(events: list[EventRow]) -> TrainThroughputCounts:
     trains_landed = tasks_landed = solo_done = train_retries = solo_retries = 0
     for event in events:
         if event.event_type is EventType.train_merged:
-            trains_landed += 1
-            tasks_landed += _member_count(event)
+            landing = _train_merged(event)
+            if landing.kind is TrainLandingKind.UNION:
+                trains_landed += 1
+                tasks_landed += len(landing.member_task_ids)
             continue
         attempt = _merge_attempt(event)
         if attempt.outcome is OutcomeKind.done and attempt.train_id is None:

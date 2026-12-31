@@ -46,12 +46,13 @@ from shared.branch_names import QueuedBranch, queued_branch_ref_candidates
 from shared.mcp_post import open_mcp_client, post_mcp_tool_call
 from shared.merge_evidence import Evidence
 from shared.task_statuses import TaskStatus
+from shared.train_merged import TrainLandingKind
 
 from orchestrator.branch_stack import UnstackOutcome
 from orchestrator.delivered_checks import gate_mark_done_on_delivered_checks
 from orchestrator.deployed_sha import DeployedSha
 from orchestrator.dry_run_unblock import run_dry_run_unblock
-from orchestrator.event_store import EventStore, EventType
+from orchestrator.event_store import EventStore, EventType, emit_train_merged
 from orchestrator.git_ops import (
     PERSISTENT_MERGE_WORKTREE_NAME,
     AdvanceOutcome,
@@ -3649,11 +3650,10 @@ async def _do_train_merge(
     # outcome.merge_sha: post-rebase advanced SHA resolved by finalize (rebase-robust).
     advanced_sha: str = outcome.merge_sha  # type: ignore[assignment]
 
-    _emit_train_event(
-        event_store, EventType.train_merged,
-        task_id=req.task_id, train_id=req.train_id,
-        member_task_ids=req.member_task_ids,
-        data={'merge_commit_sha': advanced_sha, 'base_sha': train_advance.landing_base},
+    emit_train_merged(
+        event_store, task_id=req.task_id, train_id=req.train_id,
+        member_task_ids=req.member_task_ids, merge_commit_sha=advanced_sha,
+        kind=TrainLandingKind.UNION, base_sha=train_advance.landing_base,
     )
 
     # (g) Flip all members done — ONLY after advance + finalize succeed.
