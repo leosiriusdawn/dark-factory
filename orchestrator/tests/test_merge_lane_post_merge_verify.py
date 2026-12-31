@@ -12,6 +12,7 @@ from __future__ import annotations
 import asyncio
 import importlib
 import subprocess
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -19,6 +20,7 @@ import pytest
 import pytest_asyncio
 import yaml
 from _git_fixtures import RepoSeed, seed_repo
+from _main_probe_doubles import PROBE_MODULES, MainProbeHarness
 from _merge_lane_fakes import (
     FakeRemoteRunner,
     FakeVerifier,
@@ -40,6 +42,8 @@ from shared.merge_evidence import Evidence, NoEvidence, ScanBlocker, VerdictFact
 from orchestrator.config import GitConfig, OrchestratorConfig, load_config
 from orchestrator.event_store import EventType
 from orchestrator.git_ops import GitOps
+from orchestrator.known_red_wire import CoveredCheck
+from orchestrator.main_probe_record import MainProbeRecord, ProbePath, ProbeReason
 from orchestrator.merge_lane.known_red import MainRedRelease
 from orchestrator.merge_lane.observation import VerdictCapture
 from orchestrator.merge_lane.outcome_facts import MergeBlockCategory, StaleCandidate
@@ -60,10 +64,12 @@ from orchestrator.narrow_gate_plan import NarrowGateDecision, planned_commands
 from orchestrator.verify import (
     VerifyResult,
     cached_main_baseline_failing_ids,
+    main_probe_verdict,
     narrow_merge_gate_decision,
     seed_main_baseline,
 )
 from orchestrator.verify_cmd import parse_config_command, render
+from orchestrator.verify_evidence import module_leg_unit
 from orchestrator.verify_plan import PlannedRun, ScopeKind, VerifyPlan
 from orchestrator.verify_runner import (
     FLOCK_CONTENTION_CATEGORY,
@@ -780,6 +786,72 @@ class TestNarrowMergeGate:
         assert await lane.verify(scene, narrow_gate_base=base) is None
         assert lane.recorder.decisions == [None]
         assert lane.resolutions() == []
+
+
+_FULL_PASS = replace(
+    passes().result, failing_test_ids=[], failing_test_ids_by_module={'A': []}, skipped_test_ids=[],
+)
+
+
+async def _guard_on_a_red_of_module_a(scene: _Scene, tmp_path: Path) -> tuple[MainProbeRecord, MainProbeHarness]:
+    """The task-role contagion guard's record on a red of module A, once *scene*'s merge is main's tip."""
+    task_tree = tmp_path / 'task'
+    (task_tree / 'A' / 'tests').mkdir(parents=True)
+    (task_tree / 'A' / 'tests' / 'test_a.py').write_text('')
+    red = VerifyResult(
+        passed=False, test_output='FAILED A/tests/test_a.py::test_x - boom\n', lint_output='', type_output='',
+        summary='red', category='test_failure', units=(module_leg_unit('A', 'test', 1),),
+    )
+    harness = MainProbeHarness(scene.req.config, scene.merge_sha, tmp_path / 'probe')
+    harness.scoped_result = passes().result
+    records: list[MainProbeRecord] = []
+
+    async def sink(record: MainProbeRecord) -> None:
+        records.append(record)
+
+    with harness.patched():
+        await main_probe_verdict(
+            task_tree, scene.req.config, [PROBE_MODULES['A']], None, red, harness.git_ops,
+            role='task', record_sink=sink,
+        )
+    [record] = records
+    return record, harness
+
+
+@pytest.mark.asyncio
+class TestWhichPassesAnswerForMainsTip:
+    """The gate decides which landed tips answer the contagion guard without a probe (task 15697)."""
+
+    async def test_a_full_pass_that_collected_junit_does(self, scene: _Scene, tmp_path: Path) -> None:
+        assert await scene.verify(FakeVerifier(VerifyScript(result=_FULL_PASS))) is None
+
+        record, harness = await _guard_on_a_red_of_module_a(scene, tmp_path)
+
+        assert (record.decision.path, record.decision.reason) == (
+            ProbePath.BASELINE_HIT, ProbeReason.BASELINE_ATTRIBUTED,
+        )
+        assert harness.worktrees == []
+
+    async def test_a_narrow_pass_does_not(self, lane: _NarrowLane, tmp_path: Path) -> None:
+        async def with_junit(*args: Any, **options: Any) -> VerifyResult:
+            return replace(await lane.recorder(*args, **options), failing_test_ids_by_module={'A': []})
+
+        scene, base = await lane.merge(_DOCS)
+        verifier = FakeVerifier(delegates_to(with_junit))
+        assert await scene.verify(verifier, event_store=lane.events, narrow_gate_base=base) is None
+
+        record, _ = await _guard_on_a_red_of_module_a(scene, tmp_path)
+
+        assert (record.decision.path, record.decision.reason) == (ProbePath.LEGACY_PROBE, ProbeReason.PROBE_PASSED)
+
+    async def test_a_full_pass_over_a_known_red_does_not(self, scene: _Scene, tmp_path: Path) -> None:
+        known_red = CoveredCheck(module='A', test_id='tests/test_a.py::test_known', file='tests/test_a.py')
+        over_it = replace(_FULL_PASS, over_known_red=(known_red,))
+        assert await scene.verify(FakeVerifier(VerifyScript(result=over_it))) is None
+
+        record, _ = await _guard_on_a_red_of_module_a(scene, tmp_path)
+
+        assert (record.decision.path, record.decision.reason) == (ProbePath.LEGACY_PROBE, ProbeReason.PROBE_PASSED)
 
 
 @pytest.mark.asyncio

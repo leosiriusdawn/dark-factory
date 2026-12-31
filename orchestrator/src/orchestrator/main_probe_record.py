@@ -1,10 +1,11 @@
-"""What one call of the contagion guard decided, and the two renderings of it.
+"""What one call of the contagion guard decided, and the renderings of it.
 
 The guard (orchestrator/src/orchestrator/verify.py::verify_failure_is_preexisting_on_main)
 builds a :class:`MainProbeRecord` and hands it to a caller-supplied
 :data:`MainProbeSink`; the caller wraps it in a :class:`MainProbeEvent`, whose
 ``event_data()`` is the runs.db ``main_probe`` payload and whose ``log_args()``
-fill :data:`MAIN_PROBE_INFO_FORMAT`. What each field means, when the shadow
+fill :data:`MAIN_PROBE_INFO_FORMAT`; ``audit_disagreement_data()`` is the payload
+of the second row a disagreeing audit writes. What each field means, when the shadow
 fields are measured and how to aggregate the rows is in OPERATIONS.md, "The
 contagion guard's main_probe events".
 """
@@ -30,6 +31,7 @@ if TYPE_CHECKING:
 __all__ = [
     'MAIN_PROBE_INFO_FORMAT',
     'SKIP_PATHS',
+    'AuditOutcome',
     'BaselineShadow',
     'ColdFill',
     'Corroboration',
@@ -55,7 +57,7 @@ __all__ = [
 MAIN_PROBE_INFO_FORMAT: Final = (
     'contagion_guard task=%s role=%s attempt=%d path=%s verdict=%s reason=%s main=%.10s cat=%s '
     'origin=%s probe_host=%s setup=%.1fs probe=%.1fs cold_fill=%s flake_gate=%.1fs '
-    'corroborated=%s tip_seeded=%s'
+    'corroborated=%s tip_seeded=%s audit=%s'
 )
 
 _NULL: Final = '-'
@@ -109,6 +111,23 @@ class ProbeReason(StrEnum):
     ID_DIFF_NO_FAILING_IDS = 'id_diff_no_failing_ids'
     UNITS_REPRODUCED = 'units_reproduced'
     UNITS_NOT_REPRODUCED = 'units_not_reproduced'
+    #: Main's gate pass proved every failing id green, so main was not probed (baseline_attribution.py).
+    BASELINE_ATTRIBUTED = 'baseline_attributed'
+
+
+class AuditOutcome(StrEnum):
+    """What probing main said of a red the baseline had cleared as the task's own."""
+
+    AGREED = 'agreed'
+    DISAGREED = 'disagreed'
+    INCONCLUSIVE = 'inconclusive'
+
+
+_AUDIT_BY_VERDICT: Final = {
+    ProbeVerdict.TASK_OWN: AuditOutcome.AGREED,
+    ProbeVerdict.INHERITED: AuditOutcome.DISAGREED,
+    ProbeVerdict.FAILSAFE: AuditOutcome.INCONCLUSIVE,
+}
 
 
 class CorroborationMatch(StrEnum):
@@ -278,6 +297,8 @@ class MainProbeRecord:
     duration_secs: float = 0.0
     tip_seeded: TipSeeded | None = None
     ids_wholly_in_baseline: BaselineShadow | None = None
+    #: The baseline had cleared this red, and *decision* is the probe that ran to check it.
+    audited: bool = False
 
     def __post_init__(self) -> None:
         path, verdict, reason = self.decision.path, self.decision.verdict, self.decision.reason
@@ -289,6 +310,12 @@ class MainProbeRecord:
             )
         if path.is_skip and verdict is not ProbeVerdict.FAILSAFE:
             raise ValueError(f'a skipped path is failsafe, got path={path.value} verdict={verdict.value} reason={reason}')
+        if self.audited and (path.is_skip or reason is ProbeReason.BASELINE_ATTRIBUTED):
+            raise ValueError(f'only a probe of main audits a baseline answer, got path={path.value} reason={reason}')
+
+    @property
+    def audit(self) -> AuditOutcome | None:
+        return _AUDIT_BY_VERDICT[self.decision.verdict] if self.audited else None
 
     @classmethod
     def skipped(cls, failure: ProbedFailure, path: ProbePath) -> MainProbeRecord:
@@ -322,7 +349,7 @@ def _or_null(value: object) -> object:
 
 @dataclass(frozen=True)
 class MainProbeEvent:
-    """A guard record plus the facts only its caller measures; the single home of both renderings."""
+    """A guard record plus the facts only its caller measures; the single home of every rendering."""
 
     context: ProbeCallContext
     record: MainProbeRecord
@@ -364,6 +391,7 @@ class MainProbeEvent:
             'cold_fill_secs': None if cold_fill is None else cold_fill.secs,
             'flake_gate_secs': decision.flake_gate_secs,
             'cache_entry_age_secs': decision.cache_entry_age_secs,
+            'audit': None if record.audit is None else record.audit.value,
             'shadow': {
                 'corroborated': None if corroborated is None else {
                     '6h': corroborated.within_6h,
@@ -380,6 +408,11 @@ class MainProbeEvent:
                 'failing_files_all_task_added': self.failing_files_all_task_added,
             },
         }
+
+    def audit_disagreement_data(self) -> dict[str, Any]:
+        """The ``main_probe_audit_disagreement`` payload: which red, at which tip, and what the probe answered."""
+        whole = self.event_data()
+        return {key: whole[key] for key in ('attempt', 'main_sha', 'path', 'reason', 'n_failing_ids', 'failing_ids')}
 
     def log_args(self) -> tuple[object, ...]:
         """The arguments of :data:`MAIN_PROBE_INFO_FORMAT`: a null %s renders '-', a null %.1f renders 0.0."""
@@ -403,6 +436,7 @@ class MainProbeEvent:
             decision.flake_gate_secs or 0.0,
             _NULL if self.corroborated is None else self.corroborated.render(),
             _NULL if record.tip_seeded is None else str(record.tip_seeded.seeded),
+            _NULL if record.audit is None else record.audit.value,
         )
 
 

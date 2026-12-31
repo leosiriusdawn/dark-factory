@@ -299,3 +299,90 @@ class TestMainProbeSink:
         assert row['data']['main_tip_age_secs'] is None
         assert row['data']['shadow']['failing_files_all_task_added'] is None
         assert row['data']['path'] == 'skipped_timed_out'
+
+
+_AGREES = ProbeDecision(ProbePath.LEGACY_PROBE, ProbeVerdict.TASK_OWN, ProbeReason.PROBE_PASSED)
+_DISAGREES = ProbeDecision(ProbePath.LEGACY_PROBE, ProbeVerdict.INHERITED, ProbeReason.SIGNATURE_MATCH)
+_DISAGREED = MainProbeRecord(FAILURE, _DISAGREES, main_sha='f' * 40, duration_secs=1.5, audited=True)
+
+
+def _audit_warnings(caplog: pytest.LogCaptureFixture) -> list[str]:
+    return [
+        r.getMessage() for r in caplog.records
+        if r.name == 'orchestrator.main_probe_events' and r.levelno == logging.WARNING and 'audit' in r.getMessage()
+    ]
+
+
+@pytest.mark.medium
+class TestAnAuditThatDisagrees:
+    """The probe found main red where the gate pass had cleared it: one more row and one WARNING (task 15697)."""
+
+    @staticmethod
+    def _sink(store: EventStore | None, tmp_path: Path) -> MainProbeSink:
+        return main_probe_sink(
+            ProbeCallContext.task('7', 2, 'local'),
+            event_store=store, project_root=tmp_path, task_tree=tmp_path, module_configs=MODULES, registry={},
+        )
+
+    def test_it_writes_a_disagreement_row_after_its_main_probe_row(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        store = EventStore(tmp_path / 'runs.db', 'run-a')
+
+        with caplog.at_level(logging.INFO, logger='orchestrator.main_probe_events'):
+            _drive(self._sink(store, tmp_path), _DISAGREED)
+
+        [probe_row] = store.fetch_events_by_type(EventType.main_probe)
+        assert probe_row['data']['audit'] == 'disagreed'
+        [row] = store.fetch_events_by_type(EventType.main_probe_audit_disagreement)
+        assert (row['task_id'], row['role'], row['phase']) == ('7', 'task', 'verify')
+        assert row['data'] == {
+            'attempt': 2, 'main_sha': 'f' * 40, 'path': 'legacy_probe', 'reason': 'signature_match',
+            'n_failing_ids': 1, 'failing_ids': ['A/tests/test_new.py::test_x'],
+        }
+        [warning] = _audit_warnings(caplog)
+        assert 'task 7' in warning and 'f' * 10 in warning
+
+    @pytest.mark.parametrize('record', [
+        pytest.param(MainProbeRecord(FAILURE, _AGREES, main_sha='f' * 40, audited=True), id='agreed'),
+        pytest.param(
+            MainProbeRecord(
+                FAILURE, ProbeDecision(ProbePath.WORKTREE_ERROR, ProbeVerdict.FAILSAFE), main_sha='f' * 40, audited=True,
+            ),
+            id='inconclusive',
+        ),
+        pytest.param(MainProbeRecord(FAILURE, _DISAGREES, main_sha='f' * 40), id='inherited-but-unaudited'),
+        pytest.param(MainProbeRecord.skipped(FAILURE, ProbePath.SKIPPED_TIMED_OUT), id='skipped'),
+    ])
+    def test_no_other_record_does(self, tmp_path: Path, caplog: pytest.LogCaptureFixture, record: MainProbeRecord) -> None:
+        store = EventStore(tmp_path / 'runs.db', 'run-a')
+
+        with caplog.at_level(logging.INFO, logger='orchestrator.main_probe_events'):
+            _drive(self._sink(store, tmp_path), record)
+
+        assert len(store.fetch_events_by_type(EventType.main_probe)) == 1
+        assert store.fetch_events_by_type(EventType.main_probe_audit_disagreement) == []
+        assert _audit_warnings(caplog) == []
+
+    def test_a_store_that_raises_on_the_second_row_never_raises_out_of_the_sink(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        store = MagicMock(spec=EventStore)
+        store.fetch_events_since.return_value = []
+        store.emit.side_effect = [1, RuntimeError('db locked')]
+
+        with caplog.at_level(logging.INFO, logger='orchestrator.main_probe_events'):
+            _drive(self._sink(store, tmp_path), _DISAGREED)
+
+        assert [call.args[0] for call in store.emit.call_args_list] == [
+            EventType.main_probe, EventType.main_probe_audit_disagreement,
+        ]
+        [line] = _sink_logs(caplog)
+        assert line.endswith(' audit=disagreed')
+
+    def test_with_no_store_the_warning_is_still_logged(self, tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
+        with caplog.at_level(logging.INFO, logger='orchestrator.main_probe_events'):
+            _drive(self._sink(None, tmp_path), _DISAGREED)
+
+        assert len(_audit_warnings(caplog)) == 1
+        assert len(_sink_logs(caplog)) == 1

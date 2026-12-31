@@ -68,7 +68,7 @@ from orchestrator.verify import (
     _derive_task_files_from_git,
     known_failing_ids_on_main,
     narrow_merge_gate_decision,
-    seed_main_baseline,
+    seed_gate_pass_baseline,
 )
 from orchestrator.verify_cache.replay import CacheAccess
 from orchestrator.verify_categories import INFRA_TRANSIENT_CATEGORIES
@@ -1121,7 +1121,7 @@ class _PostMergeVerify:
                 self.task_id, len(verify.failing_test_ids),
                 ', '.join(sorted(verify.failing_test_ids)), self.merge_sha,
             )
-        seed_main_baseline(self.merge_sha, frozenset(), skipped=verify.skipped_test_ids)
+        seed_gate_pass_baseline(self.merge_sha, verify)
 
 
 def _narrow(decision: NarrowGateDecision | None) -> NarrowGateDecision | None:

@@ -217,7 +217,7 @@ def owning_module(path: str, prefixes: frozenset[str]) -> str | None:
 class TestFileIndex:
     """Which enumerated test files a failing test id names, answered by lookup rather than a scan per id.
 
-    A junit id names its file as a dotted classname (``verify.py::_junit_dotted_path``), possibly followed
+    A junit id names its file as a dotted classname (``junit_ids.py::junit_dotted_path``), possibly followed
     by a class; a pytest node id names it as a path. Either is relative to the module's root, and an empty
     module reads the id repo-relative. Build one per verdict: each module's index is built once, on first
     use, so mapping K ids over N files costs O(N + K x the id's dotted depth), not O(K x N) (INV-8).

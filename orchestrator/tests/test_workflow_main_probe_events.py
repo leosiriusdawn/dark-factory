@@ -10,18 +10,21 @@ from __future__ import annotations
 import asyncio
 import logging
 from contextlib import ExitStack
+from dataclasses import replace
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
-from _main_probe_doubles import MainProbeHarness
+from _main_probe_doubles import PROBE_MODULES, MainProbeHarness
 
+from orchestrator import verify
 from orchestrator.agents.invoke import AgentResult
 from orchestrator.artifacts import TaskArtifacts
 from orchestrator.config import GitConfig, OrchestratorConfig
 from orchestrator.event_store import EventStore, EventType
 from orchestrator.scheduler import TaskAssignment
 from orchestrator.verify import VerifyResult
+from orchestrator.verify_evidence import module_leg_unit
 from orchestrator.workflow import TaskWorkflow, WorkflowOutcome
 
 pytestmark = pytest.mark.medium
@@ -37,7 +40,7 @@ PASSED = VerifyResult(passed=True, test_output='', lint_output='', type_output='
 
 
 class _Scene:
-    def __init__(self, tmp_path: Path, *, escalate: bool = True) -> None:
+    def __init__(self, tmp_path: Path, *, escalate: bool = True, task_id: str = TASK_ID) -> None:
         self.config = OrchestratorConfig(
             project_root=tmp_path,
             max_concurrent_tasks=1,
@@ -54,9 +57,9 @@ class _Scene:
         scheduler.set_task_status = AsyncMock()
         self.workflow = TaskWorkflow(
             assignment=TaskAssignment(
-                task_id=TASK_ID,
+                task_id=task_id,
                 task={
-                    'id': TASK_ID, 'title': 'X', 'description': '', 'status': 'pending',
+                    'id': task_id, 'title': 'X', 'description': '', 'status': 'pending',
                     'metadata': {'files': ['lib']}, 'dependencies': [],
                 },
                 modules=['lib'],
@@ -67,9 +70,9 @@ class _Scene:
         workflow = self.workflow
         workflow.worktree = worktree
         artifacts = TaskArtifacts(worktree)
-        artifacts.init(TASK_ID, 'X', 'desc', base_commit='base-sha-old')
+        artifacts.init(task_id, 'X', 'desc', base_commit='base-sha-old')
         workflow.artifacts = artifacts
-        workflow.plan = {'task_id': TASK_ID, 'steps': []}
+        workflow.plan = {'task_id': task_id, 'steps': []}
         workflow._check_escalations = MagicMock(return_value=[])
         workflow.briefing.build_debugger_prompt = AsyncMock(return_value='debug')
         self.invoke = AsyncMock(return_value=AgentResult(success=True, output=''))
@@ -95,8 +98,8 @@ class _Scene:
 
         return asyncio.run(_drive())
 
-    def rows(self) -> list[dict]:
-        return self.store.fetch_events_by_type(EventType.main_probe)
+    def rows(self, event_type: EventType = EventType.main_probe) -> list[dict]:
+        return self.store.fetch_events_by_type(event_type)
 
 
 def _lines(caplog: pytest.LogCaptureFixture) -> list[str]:
@@ -185,6 +188,70 @@ class TestTheRealGuard:
         assert (row['data']['path'], row['data']['verdict'], row['data']['reason']) == (
             'legacy_probe', 'inherited', 'signature_match',
         )
+
+
+class TestTheGatePassAtMainsTip:
+    """Main's gate proved the failing test green: 9 calls in 10 skip the probe, the tenth audits it (task 15697)."""
+
+    TEST_RED = VerifyResult(
+        passed=False, test_output='FAILED A/tests/test_a.py::test_x - boom\n', lint_output='', type_output='',
+        summary='1 failed', cause_hint='FAILED A/tests/test_a.py::test_x', category='test_failure',
+        units=(module_leg_unit('A', 'test', 1),),
+    )
+    MAIN_ALIKE = replace(TEST_RED, test_output='')
+    NOT_AUDITED, AUDITED = '42', '20'
+
+    def _scene(self, tmp_path: Path, task_id: str) -> _Scene:
+        scene = _Scene(tmp_path, task_id=task_id)
+        scene.config._module_configs = {'A': PROBE_MODULES['A']}
+        assert scene.workflow.worktree is not None
+        test_file = scene.workflow.worktree / 'A' / 'tests' / 'test_a.py'
+        test_file.parent.mkdir(parents=True)
+        test_file.write_text('')
+        verify.seed_gate_pass_baseline(MAIN_SHA, replace(
+            PASSED, failing_test_ids=[], failing_test_ids_by_module={'A': []}, skipped_test_ids=[],
+        ))
+        return scene
+
+    def test_an_unaudited_attempt_goes_to_the_debugger_without_a_probe(self, tmp_path: Path) -> None:
+        scene = self._scene(tmp_path, self.NOT_AUDITED)
+        scene.harness.scoped_result = self.MAIN_ALIKE
+
+        outcome = scene.run(self.TEST_RED)
+
+        assert outcome is WorkflowOutcome.DONE
+        scene.invoke.assert_called()
+        assert scene.harness.worktrees == []
+        [row] = scene.rows()
+        assert [row['data'][key] for key in ('path', 'verdict', 'reason', 'audit')] == [
+            'baseline_hit', 'task_own', 'baseline_attributed', None,
+        ]
+
+    def test_an_audit_main_passes_agrees(self, tmp_path: Path) -> None:
+        scene = self._scene(tmp_path, self.AUDITED)
+        scene.harness.scoped_result = PASSED
+
+        outcome = scene.run(self.TEST_RED)
+
+        assert outcome is WorkflowOutcome.DONE
+        [row] = scene.rows()
+        assert (row['data']['path'], row['data']['audit']) == ('legacy_probe', 'agreed')
+        assert scene.rows(EventType.main_probe_audit_disagreement) == []
+
+    def test_an_audit_that_finds_main_red_blocks_on_it(self, tmp_path: Path) -> None:
+        scene = self._scene(tmp_path, self.AUDITED)
+        scene.harness.scoped_result = self.MAIN_ALIKE
+
+        outcome = scene.run(self.TEST_RED)
+
+        assert outcome is WorkflowOutcome.BLOCKED
+        info = scene.workflow._inherited_break_info
+        assert info is not None and info['category'] == 'preexisting_main_break'
+        [row] = scene.rows()
+        assert (row['data']['path'], row['data']['audit']) == ('legacy_probe', 'disagreed')
+        [disagreement] = scene.rows(EventType.main_probe_audit_disagreement)
+        assert disagreement['task_id'] == self.AUDITED
+        assert disagreement['data']['main_sha'] == MAIN_SHA
 
 
 def test_a_patched_guard_is_handed_a_sink_and_writes_nothing(tmp_path: Path) -> None:

@@ -90,6 +90,7 @@ from orchestrator import (
     verify_tests_only_selection,
 )
 from orchestrator.attempt_summary import AttemptSummary
+from orchestrator.baseline_attribution import GatePass
 from orchestrator.build_cache_facts import BuildCacheFacts
 from orchestrator.build_cache_facts import fold as fold_build_cache
 from orchestrator.build_canon import resolve_leg_launcher_reaping_stamped
@@ -127,6 +128,7 @@ from orchestrator.isolated_rerun_reach import (
     isolation_scope,
     require_pytest_rerun_call_sites,
 )
+from orchestrator.junit_ids import junit_classname_under, junit_container, junit_spelling
 from orchestrator.known_red_wire import CoveredCheck, WireCover, covered_from_wire, not_passed_over
 from orchestrator.leg_logs import KilledRun, LegLogs
 from orchestrator.leg_outcomes import LegOutcomes
@@ -1670,36 +1672,6 @@ def _junit_testcase_id(testcase: ET.Element) -> str:
     return strip_xdist_group_suffix(f'{owner}::{name}' if owner else name)
 
 
-def _junit_dotted_path(path: str) -> str:
-    """A node id's file *path* as a junit classname spells it.
-
-    The path half of ``_pytest/junitxml.py::mangle_test_address``.
-    """
-    return path.replace('/', '.').removesuffix('.py')
-
-
-def junit_spelling(node_id: str) -> str:
-    """*node_id* as :func:`_junit_testcase_id` spells its testcase, when the rootdir is the id's root.
-
-    Mirrors ``_pytest/junitxml.py::mangle_test_address``.
-    """
-    path, bracket, params = node_id.partition('[')
-    names = path.split('::')
-    names[0] = _junit_dotted_path(names[0])
-    names[-1] += bracket + params
-    return f"{'.'.join(names[:-1])}::{names[-1]}"
-
-
-def _junit_container(node_id: str) -> str:
-    """The junit classname of *node_id* read as a module or class, when the rootdir is the id's root."""
-    path, *names = node_id.partition('[')[0].split('::')
-    return '.'.join([_junit_dotted_path(path), *names])
-
-
-def _junit_classname_under(classname: str, containers: Collection[str]) -> bool:
-    return any(classname == container or classname.startswith(f'{container}.') for container in containers)
-
-
 def _junit_testcase_never_ran(testcase: ET.Element) -> bool:
     skipped = testcase.find('skipped')
     return (
@@ -2265,6 +2237,8 @@ class _MainShaBaseline:
     every_module: frozenset[str] | None = None
     # Module prefix -> that module's failing ids, from narrowed probes.
     by_module: Mapping[str, frozenset[str]] = field(default_factory=dict)
+    # What the full-breadth merge gate that passed here proved; None when no gate pass vouches for this SHA.
+    gate_pass: GatePass | None = None
     # time.monotonic() when _remember_main_baseline wrote this record (task 12045).
     written_at: float = field(default=0.0, compare=False)
 
@@ -2302,6 +2276,13 @@ def _recall_main_baseline(main_sha: str, *, touch: bool) -> _MainShaBaseline | N
     return record
 
 
+def _set_gate_pass(main_sha: str, gate_pass: GatePass | None) -> None:
+    """Rewrite only *main_sha*'s gate pass: its ids, its ``written_at`` and its place in the recency order stay."""
+    record = _recall_main_baseline(main_sha, touch=False)
+    if record is not None:
+        _BASELINE_FAILING_IDS_CACHE[main_sha] = replace(record, gate_pass=gate_pass)
+
+
 def _baseline_entry_age(main_sha: str) -> float | None:
     """Seconds since *main_sha*'s baseline entry was last written; None when there is none. Cache-only."""
     record = _recall_main_baseline(main_sha, touch=False)
@@ -2335,12 +2316,9 @@ def seed_main_baseline(
     """Seed (or refresh) the per-main-SHA baselines — failing, and skipped when known.
 
     *ids* is the whole tree's failing set at *main_sha*; ``frozenset()``
-    means every module is green there. Called from the PASS path of a
-    merge+full gate run (merge_sha IS the merged tree that is about to
-    CAS-advance to become the next main tip — see merge_lane/post_merge_verify.py::run_post_merge_verify), so in steady state
-    ``main_baseline_failing_ids`` below is a cache hit for as long as that
-    SHA is main's tip and never pays for a probe (B2); and from that
-    function's own whole-tree cold-start probe.
+    means every module is green there. Called by ``main_baseline_failing_ids``'s
+    own whole-tree cold-start probe, and by :func:`seed_gate_pass_baseline`
+    for a merge gate's pass. It never makes *main_sha* a gate pass by itself.
 
     THE SKIPPED-SIDE RULE (task 3226), stated here and nowhere else: the
     skipped entry for *main_sha* describes the same whole-tree run as its
@@ -2361,6 +2339,22 @@ def seed_main_baseline(
         _BASELINE_SKIPPED_IDS_CACHE.pop(main_sha, None)
     else:
         _BASELINE_SKIPPED_IDS_CACHE[main_sha] = frozenset(skipped)
+
+
+def seed_gate_pass_baseline(main_sha: str, verify: 'VerifyResult') -> None:
+    """Seed *main_sha* as all green, from *verify*, the full-breadth merge gate that passed on that tree.
+
+    *main_sha* is the merged tree about to CAS-advance to main's tip (see
+    merge_lane/post_merge_verify.py::run_post_merge_verify), so in steady state
+    ``main_baseline_failing_ids`` below is a cache hit for as long as that SHA
+    is main's tip and never pays for a probe (B2).
+
+    The only writer of a :class:`GatePass`, so the one source of a tip whose
+    reds the task-role guard answers without a probe
+    (:func:`_baseline_attributed_decision`). A probe's own fill never is one.
+    """
+    seed_main_baseline(main_sha, frozenset(), skipped=verify.skipped_test_ids)
+    _set_gate_pass(main_sha, GatePass.of(verify.skipped_test_ids, verify.failing_test_ids_by_module))
 
 
 async def main_baseline_failing_ids(
@@ -12486,12 +12480,14 @@ async def main_probe_verdict(
     role: CallerVerifyRole,
     flake_sink: FlakeObservationSink | None = None,
     record_sink: MainProbeSink | None = None,
+    audit_skip: bool = False,
 ) -> MainProbeVerdict:
     """Detect whether *failing_result* is inherited from the current main HEAD.
 
     The caller's *role* admits every verify this probe runs: the signature
     probe and both isolated confirm re-runs. The junit baseline diff runs only
-    for ``role='merge'``. Design: plans/verify-oversubscription-control-prd.md §10.
+    for ``role='merge'``, and the gate-pass attribution below only for
+    ``role='task'``. Design: plans/verify-oversubscription-control-prd.md §10.
 
     LEASE-SAFETY & HOST-AFFINITY (task 2565): this is a leaseless,
     local-only detective classifier.  It NEVER acquires or holds a merge
@@ -12542,7 +12538,10 @@ async def main_probe_verdict(
           - A probe verify raises, or any unexpected exception during probing.
           - A red lint or type unit's probe on main cannot answer.
 
-        ``NOT_MAIN`` (the probe answered: main does not fail this way) for any of:
+        ``NOT_MAIN`` (main does not fail this way) for any of:
+          - GATE PASS (task 15697, role 'task'): the merge gate that passed at
+            main's tip ran every failing id green, or main holds no such test, so
+            nothing is run (:func:`_baseline_attributed_decision`).
           - Main probe passes (break is task-own).
           - Different signature (break is task-own or different inherited break).
           - A ``no_tests_ran`` failure: a property of the diff's fallback
@@ -12584,6 +12583,11 @@ async def main_probe_verdict(
     linter's error tally, ``_unit_failure``), and a unit red in a probe-skip
     category is never probed.
 
+    AUDITED SKIPS (task 15697): with *audit_skip*, a failure the gate pass
+    answers for is probed as if it did not. The probe's answer is returned,
+    and the record says whether it agreed. Any inherited verdict withdraws the
+    gate pass of main's tip, so later task reds there are probed.
+
     CONFIRM GATES: neither decision path trusts a match blindly.  The
     signature-comparison path re-runs through
     ``_main_probe_failure_is_isolated_flake`` (task 3597); the task-μ
@@ -12601,7 +12605,8 @@ async def main_probe_verdict(
     the narrowed and full probes differ only when a module green in the
     failing verify is red on main.
 
-    The task worktree is NEVER mutated — all git ops target *config.project_root*
+    The task's *worktree* is read only to map failing ids to modules, and is
+    NEVER mutated — all git ops target *config.project_root*
     (for worktree-level commands) and the detached probe path (for probe verify).
     Cleanup (worktree remove --force + remove_tree of the probe dir) always
     runs in a ``finally`` block.  No broad ``git worktree prune`` is issued so
@@ -12626,8 +12631,8 @@ async def main_probe_verdict(
     """
     started = time.monotonic()
     outcome = await _main_probe_decision(
-        failing_result, config, module_configs, task_files, git_ops,
-        role=role, flake_sink=flake_sink,
+        failing_result, worktree, config, module_configs, task_files, git_ops,
+        role=role, flake_sink=flake_sink, audit_skip=audit_skip,
     )
     if record_sink is not None:
         await _hand_main_probe_record(record_sink, failing_result, outcome, time.monotonic() - started)
@@ -12664,6 +12669,7 @@ async def verify_failure_is_preexisting_on_main(
     role: CallerVerifyRole,
     flake_sink: FlakeObservationSink | None = None,
     record_sink: MainProbeSink | None = None,
+    audit_skip: bool = False,
 ) -> tuple[bool, str]:
     """``(True, main_sha)`` when *failing_result* is inherited from main HEAD, else ``(False, '')``.
 
@@ -12672,7 +12678,7 @@ async def verify_failure_is_preexisting_on_main(
     """
     return (await main_probe_verdict(
         worktree, config, module_configs, task_files, failing_result, git_ops,
-        role=role, flake_sink=flake_sink, record_sink=record_sink,
+        role=role, flake_sink=flake_sink, record_sink=record_sink, audit_skip=audit_skip,
     )).as_pair()
 
 
@@ -12696,6 +12702,7 @@ class _GuardOutcome:
     decision: ProbeDecision
     tip_seeded: TipSeeded | None = None
     ids_wholly_in_baseline: BaselineShadow | None = None
+    audited: bool = False
 
 
 async def record_skipped_main_probe(record_sink: MainProbeSink, failing_result: VerifyResult, skip: ProbePath) -> None:
@@ -12721,6 +12728,7 @@ async def _hand_main_probe_record(
             probed_failure(failing_result), outcome.decision,
             main_sha=outcome.main_sha or None, duration_secs=duration_secs,
             tip_seeded=outcome.tip_seeded, ids_wholly_in_baseline=outcome.ids_wholly_in_baseline,
+            audited=outcome.audited,
         ),
         outcome.decision.path,
     )
@@ -12739,7 +12747,11 @@ async def _hand_record(record_sink: MainProbeSink, build: Callable[[], MainProbe
 def _entry_shadows(
     failing_result: VerifyResult, config: 'OrchestratorConfig', module_configs: 'list[ModuleConfig]', main_sha: str,
 ) -> tuple[TipSeeded | None, BaselineShadow | None]:
-    """What the baseline cache could have said about *failing_result* when the guard was entered. Cache-only, never raised."""
+    """What the baseline cache could have said about *failing_result* when the guard was entered. Cache-only, never raised.
+
+    Recorded, never acted on. :func:`_baseline_attributed_decision` reads the same entry but also needs it
+    to be a gate pass, which ``TipSeeded.seeded`` does not say.
+    """
     try:
         seeded = _recall_main_baseline(main_sha, touch=False) is not None
         tip_seeded = TipSeeded(seeded, _baseline_entry_age(main_sha) if seeded else None)
@@ -12778,8 +12790,48 @@ def _ids_wholly_in_baseline(
     return BaselineShadow(wholly, mapped)
 
 
+def _baseline_attributed_decision(
+    failing_result: VerifyResult,
+    worktree: Path,
+    config: 'OrchestratorConfig',
+    module_configs: 'list[ModuleConfig]',
+    main_sha: str,
+) -> ProbeDecision | None:
+    """Task-own when the gate pass at *main_sha* proved every failing id green, else None. Cache-only, never raised.
+
+    None whenever *failing_result* is red in anything but module test legs, or an id does not map to
+    exactly one of those modules in *worktree*: the caller then takes the route it took before task 15697.
+    """
+    try:
+        record = _recall_main_baseline(main_sha, touch=False)
+        red_modules = main_probe_units.red_test_modules_only(failing_result.units)
+        if record is None or record.gate_pass is None or red_modules is None:
+            return None
+        registered = {**config.module_configs_or_empty, **{mc.prefix: mc for mc in module_configs}}
+        red_configs = {prefix: mc for prefix, mc in registered.items() if prefix in red_modules}
+        mapped_ids: list[tuple[str, str]] = []
+        for node_id in failing_ids_not_passed_over(failing_result):
+            candidates = node_id_module_candidates(worktree, red_configs, node_id)
+            if len(candidates) != 1:
+                return None
+            mapped_ids += candidates
+        if not record.gate_pass.clears(red_modules, mapped_ids):
+            return None
+        return ProbeDecision(
+            ProbePath.BASELINE_HIT, ProbeVerdict.TASK_OWN, ProbeReason.BASELINE_ATTRIBUTED,
+            cache_entry_age_secs=_baseline_entry_age(main_sha),
+        )
+    except Exception:
+        logger.warning(
+            'verify_failure_is_preexisting_on_main: attributing the failure to the gate pass at main %.8s '
+            'raised; probing main instead', main_sha, exc_info=True,
+        )
+        return None
+
+
 async def _main_probe_decision(
     failing_result: VerifyResult,
+    worktree: Path,
     config: 'OrchestratorConfig',
     module_configs: 'list[ModuleConfig]',
     task_files: 'list[str] | None',
@@ -12787,13 +12839,19 @@ async def _main_probe_decision(
     *,
     role: CallerVerifyRole,
     flake_sink: FlakeObservationSink | None,
+    audit_skip: bool,
 ) -> _GuardOutcome:
-    """The guard's decision, with main's SHA once it resolved and the shadow facts measured right then."""
+    """The guard's decision, with main's SHA once it resolved and the shadow facts measured right then.
+
+    With *audit_skip*, a failure the gate pass at main's tip answered for is probed all the same: the
+    probe's decision is returned, marked audited. An inherited decision withdraws that gate pass.
+    """
     from orchestrator.git_ops import EphemeralWorktreeError
 
     main_sha: str | None = None
     tip_seeded: TipSeeded | None = None
     ids_wholly: BaselineShadow | None = None
+    audited = False
     try:
         if failing_result.category == verify_fallback_floor.NO_TESTS_RAN_CATEGORY:
             return _GuardOutcome(None, _failsafe(ProbePath.SKIPPED_NO_TESTS_RAN))
@@ -12807,19 +12865,26 @@ async def _main_probe_decision(
             return _GuardOutcome(None, _failsafe(ProbePath.NO_MAIN_SHA))
         # Measured before any route can probe or seed the baseline cache.
         tip_seeded, ids_wholly = _entry_shadows(failing_result, config, module_configs, main_sha)
+        if role == 'task':
+            attributed = _baseline_attributed_decision(failing_result, worktree, config, module_configs, main_sha)
+            if attributed is not None and not audit_skip:
+                return _GuardOutcome(main_sha, attributed, tip_seeded, ids_wholly)
+            audited = attributed is not None
         decision = await _routed_main_probe_decision(
             failing_result, config, module_configs, task_files, git_ops, main_sha, flake_sink, role=role,
         )
-        return _GuardOutcome(main_sha, decision, tip_seeded, ids_wholly)
+        if decision.inherited:
+            _set_gate_pass(main_sha, None)
+        return _GuardOutcome(main_sha, decision, tip_seeded, ids_wholly, audited)
     except EphemeralWorktreeError as e:
         logger.warning(
             'verify_failure_is_preexisting_on_main: %s — contagion guard '
             'disabled for this attempt', e,
         )
-        return _GuardOutcome(main_sha, _failsafe(ProbePath.WORKTREE_ERROR), tip_seeded, ids_wholly)
+        return _GuardOutcome(main_sha, _failsafe(ProbePath.WORKTREE_ERROR), tip_seeded, ids_wholly, audited)
     except Exception:
         logger.debug('verify_failure_is_preexisting_on_main: unexpected error', exc_info=True)
-        return _GuardOutcome(main_sha, _failsafe(ProbePath.ERROR), tip_seeded, ids_wholly)
+        return _GuardOutcome(main_sha, _failsafe(ProbePath.ERROR), tip_seeded, ids_wholly, audited)
 
 
 async def _routed_main_probe_decision(
@@ -13832,11 +13897,11 @@ def _node_id_results(
     for node_id, qualified in qualified_by_id.items():
         rooted = (qualified, qualified.removeprefix(f'{prefix}/'))
         spellings = {junit_spelling(spelled) for spelled in rooted}
-        containers = {_junit_container(spelled) for spelled in rooted}
+        containers = {junit_container(spelled) for spelled in rooted}
         named = [
             result for testcase, result in testcases.items()
             if spellings & {testcase, testcase.partition('[')[0]}
-            or _junit_classname_under(testcase.partition('::')[0], containers)
+            or junit_classname_under(testcase.partition('::')[0], containers)
         ]
         if named:
             results[node_id] = min(named, key=_by_node_id_precedence)
