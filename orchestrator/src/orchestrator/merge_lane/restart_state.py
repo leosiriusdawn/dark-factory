@@ -345,7 +345,7 @@ ENTRIES: Entries = (
     *_held('worker.py', '_DuplicateRenderLog', ('_duplicated',), OBSERVED),
     *_held('worker.py', '_TrainVerifyHost', (
         '_abandoned', '_allocator', '_lease', '_local_factory', '_request_id', '_task_id', '_worker'), CALL),
-    *_held('worker.py', '_WorkerDocsLandingPorts', ('_allocator', '_branch_tip', '_req', '_started', '_worker'), CALL),
+    *_held('worker.py', '_WorkerDocsLandingPorts', ('_allocator', '_branch_tip', '_gates_unmeasured', '_req', '_started', '_worker'), CALL),
     *_held('worker.py', 'SpeculativeMergeWorker', (
         '_git_ops', '_timing', '_queue', '_screen', '_event_store', '_scheduler', '_mcp', '_usage_gate', '_cost_store',
         '_known_red', '_dry_run_handles', '_on_merge_landed', '_merge_store', '_speculation_depth', '_escalation_queue',
