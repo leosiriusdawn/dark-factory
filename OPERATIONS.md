@@ -8342,7 +8342,8 @@ probe blames a branch, it runs each new failure by itself on bare main
 there twice, the break is main's: it is recorded as `id_diff_fails_alone`, and
 its reason names the tests to run alone, because main's whole suite may be
 green. A red that also holds a failure from main's recorded run, or a lint or
-type error, still blames the branch without this check. An INFO line starting
+type error, still blames the branch without this check. A run on main that hits
+a host failure, such as a full disk, clears nobody. An INFO line starting
 `verify_failure_is_preexisting_on_main: still blaming the branch` gives the
 reason whenever the branch stays blamed.
 

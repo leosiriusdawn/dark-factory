@@ -48,7 +48,10 @@ class MainProbeVerdict:
                 f'answer={self.answer!r}, failed_twice_on_main={sorted(self.failed_twice_on_main)!r}',
             )
         if self.fails_only_alone and not self.failed_twice_on_main:
-            raise ValueError('a main probe verdict that fails_only_alone names those tests in failed_twice_on_main')
+            raise ValueError(
+                'a main probe verdict that fails_only_alone names those tests in failed_twice_on_main: '
+                f'answer={self.answer!r}, main_sha={self.main_sha!r}',
+            )
 
     @property
     def answered(self) -> bool:

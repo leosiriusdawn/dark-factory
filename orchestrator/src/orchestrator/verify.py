@@ -13084,18 +13084,34 @@ def _suspect_new_failures(
     )
 
 
+@dataclass(frozen=True)
+class _RunAloneOnMain:
+    """One run of *node_id* by itself on bare main; any *host_failures* make it evidence about the host."""
+
+    node_id: str
+    status: NodeIdStatus
+    host_failures: tuple[str, ...]
+
+    @property
+    def shows_main_failing(self) -> bool:
+        return self.status == 'fail' and not self.host_failures
+
+    def __str__(self) -> str:
+        read = f'{self.node_id} read {self.status!r} when run by itself there'
+        return f'{read}, in a run that hit a host failure ({", ".join(self.host_failures)})' if self.host_failures else read
+
+
 def _why_main_is_not_shown_at_fault(
-    answer: _MainProbeAnswer[bool] | None, runs: Sequence[tuple[str, NodeIdStatus]],
+    answer: _MainProbeAnswer[bool] | None, runs: Sequence[_RunAloneOnMain],
 ) -> str:
-    """Why *answer*, whose *runs* on main each ended in a status, exonerates nobody."""
+    """Why *answer*, reached by *runs*, exonerates nobody."""
     if answer is None:
         return 'the check on main could not be completed'
     if not runs:
         return "main's tree does not hold every failing test's file"
     if not answer.provisioned:
         return "main's tree did not provision"
-    node_id, status = runs[-1]
-    return f'{node_id} read {status!r} when run by itself there'
+    return str(runs[-1])
 
 
 async def _unless_main_fails_alone(
@@ -13112,8 +13128,9 @@ async def _unless_main_fails_alone(
     """*blamed*, unless every one of *new_ids* fails by itself on bare main, twice: then main owns them (task 4585).
 
     ``new_failures_on_main.py`` says why main's baseline cannot settle this alone. Anything short of that,
-    a red the new ids do not wholly explain or a tree that did not provision included, leaves *blamed*
-    standing and logs why, and nothing is cached. ``flake_gate_secs`` is set when a test ran on main.
+    a red the new ids do not wholly explain, a tree that did not provision or a run that hit a host
+    failure included, leaves *blamed* standing and logs why, and nothing is cached. ``flake_gate_secs``
+    is set when a test ran on main.
     """
     registered = {mc.prefix: mc for mc in verify_plan.effective_merge_module_configs(config, module_configs)}
     printed = _suspect_new_failures(failing_result, new_ids, registered)
@@ -13123,15 +13140,16 @@ async def _unless_main_fails_alone(
             'are not all that is wrong with the red, or cannot each be run alone', main_sha, len(new_ids),
         )
         return blamed
-    runs: list[tuple[str, NodeIdStatus]] = []
+    runs: list[_RunAloneOnMain] = []
 
     async def every_suspect_fails_alone_in(tree: Path) -> bool:
         async def fails_alone(suspect: Suspect) -> bool:
             only = NodeIdGroup(registered[suspect.module], {suspect.node_id: suspect.node_id})
-            [run] = await run_node_id_groups(tree, config, [only])
-            status = run.results[suspect.node_id].status
-            runs.append((suspect.node_id, status))
-            return status == 'fail'
+            [ran] = await run_node_id_groups(tree, config, [only])
+            host_failures = _host_failure_categories(ran.verify) if ran.verify is not None else ()
+            run = _RunAloneOnMain(suspect.node_id, ran.results[suspect.node_id].status, tuple(host_failures))
+            runs.append(run)
+            return run.shows_main_failing
 
         return await all_fail_alone(suspects_on_main(tree, printed), fails_alone)
 
@@ -13147,7 +13165,7 @@ async def _unless_main_fails_alone(
             main_sha, _why_main_is_not_shown_at_fault(answer, runs),
         )
         return asked
-    node_ids = frozenset(node_id for node_id, _ in runs)
+    node_ids = frozenset(run.node_id for run in runs)
     logger.warning(
         'verify_failure_is_preexisting_on_main: %s each failed twice alone on main %.8s, whose recorded run '
         'did not fail them; not blaming the branch', sorted(node_ids), main_sha,
