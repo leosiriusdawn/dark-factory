@@ -218,7 +218,7 @@ ENTRIES: Entries = (
     *_held('intake_buffers.py', 'MergeIntake', (
         '_admission_halted', '_assert_merger_owns', '_escalation_queue', '_event_store', '_finalized_sink', '_halt',
         '_is_chain_reserved', '_is_in_scan', '_lanes', '_lifecycle', '_merge_pool', '_merge_store', '_note_pick',
-        '_now', '_on_outcome', '_queue', '_task_priority', '_unawaited_landing_sink'), WIRED),
+        '_now', '_on_outcome', '_queue', '_retire_item', '_task_priority', '_unawaited_landing_sink'), WIRED),
     *_held('intake_buffers.py', 'MergeIntake', ('_lane_buffers',), Rebuilt('the merge journal, re-enqueued at start-up', RestartTest(
         SCENES, 'test_a_request_buffered_in_its_lane_is_back_in_that_lane_after_a_restart'))),
     *_held('intake_buffers.py', 'MergeIntake', ('_redispatch',), REDISPATCH),

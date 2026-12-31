@@ -1072,6 +1072,11 @@ class MergeRequest:
         the age the picker orders footprint conflicts by, and the one the lane records."""
         return self.merge_first_enqueued_at if self.merge_first_enqueued_at is not None else self.enqueued_at
 
+    @property
+    def undecided(self) -> bool:
+        """No outcome has been delivered to this request, and its waiter has not cancelled it."""
+        return not self.result.done()
+
 
 @dataclass(frozen=True)
 class LaneMetadataWrite:
