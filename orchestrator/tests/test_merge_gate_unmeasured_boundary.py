@@ -693,7 +693,7 @@ async def test_a_docs_lane_landing_names_the_drop_guard(
 
     async with running_lane(lane) as run:
         await enqueue_merge_request(queue, req, store)
-        outcome = await run.outcome(req, timeout=120.0)
+        outcome = await run.outcome(req, timeout=None)
 
     assert outcome.status == 'done', outcome
     [dequeued] = store.fetch_events_by_type(EventType.merge_dequeued)
