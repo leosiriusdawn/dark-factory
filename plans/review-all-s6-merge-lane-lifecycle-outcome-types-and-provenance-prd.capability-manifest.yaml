@@ -67,10 +67,8 @@ tasks:
         binding: "capability→producer (β1) — merge_lane/types.py::TrainKind"
         verdict: PASS
         delivered_check:
-          kind: grep
-          pattern: "class TrainKind"
-          paths: ["orchestrator/src/orchestrator/merge_lane/types.py"]
-          expect: present
+          kind: manual
+          reason: "not built: Leo's 2026-12-09 ruling esc-7860-1 removed automatic trains (task 13389), so a train kind would have one value and no reader; dropped under Leo's ruling on esc-9144-4 (2026-12-31)"
       - name: "no-reason-prefix-routing"
         binding: "anti-inversion — workflow routes MergeOutcome on kind (unblock_types.classify_block_reason is S9 η's)"
         verdict: PASS
