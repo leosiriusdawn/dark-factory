@@ -1,5 +1,5 @@
-"""A task per divergence, for an agent to fix at the root (plans/verify-result-cache-prd-a8-recorded-runs.md
-A8.6 On every divergence, step 3).
+"""A task per divergence, for an agent to fix at the root, and a cap on them
+(plans/verify-result-cache-prd-a8-recorded-runs.md A8.6 On every divergence, step 3, and Storms).
 
 Admission evicts and pins; this module files. _TABLE is A8.6's table: each kind's DefectTable, whose
 instrument says into whose store its tasks go, dark-factory's or the project's own. A *site* is a kind and
@@ -12,6 +12,10 @@ the pins that lift (pins.py). And it files the pins without a task through defec
 which finds the site's open task or files one. Whatever cannot be done is logged, leaves the pins as they
 are, and is tried again by the next pass.
 
+A class files at most TASKS_A_DAY tasks a day, over both stores, counted in its registry row. What is
+over that is listed in one summary task a day, class and store, which carries the finding keys of the
+sites it lists: so it is their open task, for the lookup as for their pins.
+
 The task store keeps no closing time. A closed task's updatedAt stands for it: any later write moves it,
 so it is never before the closing and a pin can only lift late. That a pin needs a new filing is kept by
 clearing its task at once, before a later write can hide it.
@@ -22,7 +26,7 @@ import asyncio
 import logging
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from types import MappingProxyType
 from typing import Final, NamedTuple
@@ -36,11 +40,15 @@ from orchestrator.evals.paths import project_checkout
 from orchestrator.verify_cache.defect_filing import (
     DefectRow,
     DefectTable,
+    Filed,
     FilingNotStarted,
     FilingRun,
     Instrument,
+    RowOutcome,
     TaskStore,
+    TestUnitDaySite,
     TestUnitSite,
+    carry_keys,
     file_rows,
     site_key,
 )
@@ -59,7 +67,10 @@ from orchestrator.verify_cache.units.store import TestUnitStore
 logger = logging.getLogger(__name__)
 
 DARK_FACTORY: Final = 'dark_factory'
+#: How many tasks a class files a day, its summaries apart (A8.6 Storms).
 TASKS_A_DAY: Final = 10
+#: How many sites a summary's details list before they count the rest.
+SITES_LISTED: Final = 100
 #: For how long a key the curator dropped is not submitted again.
 _DROPPED_FOR_HOURS: Final = 24.0
 #: How old evidence no pin refers to must be to go: a verify writes it just before its pin.
@@ -110,8 +121,12 @@ _TABLE: Final[Mapping[DivergenceKind, _Filed]] = MappingProxyType({
         'of its own.',
     ),
 })
-#: Dark-factory's side first: a missed input is what keeps a class from turning on.
-_INSTRUMENTS: Final = (Instrument.TEST_UNITS_CACHE, Instrument.TEST_UNITS_PROJECT)
+#: The two sides and the table of each one's summaries. Dark-factory's comes first: a missed input is
+#: what keeps a class from turning on, so it is not to wait for the day's last tasks.
+_SUMMARIES: Final[Mapping[Instrument, DefectTable]] = MappingProxyType({
+    Instrument.TEST_UNITS_CACHE: DefectTable.TEST_UNIT_CACHE_STORM,
+    Instrument.TEST_UNITS_PROJECT: DefectTable.TEST_UNIT_PROJECT_STORM,
+})
 
 
 @dataclass(frozen=True)
@@ -200,7 +215,7 @@ class DivergenceFiling:
         for pin in pins:
             if pin.task is None:
                 unfiled.setdefault(_Site.of_pin(pin), []).append(pin)
-        for instrument in _INSTRUMENTS:
+        for instrument in _SUMMARIES:
             for unit_class in TestUnitClass:
                 sites = {site: held for site, held in unfiled.items()
                          if site.instrument is instrument and site.unit_class is unit_class}
@@ -270,29 +285,95 @@ class DivergenceFiling:
     async def _file(
         self, instrument: Instrument, root: Path, sites: Mapping[_Site, Sequence[Pin]], run_id: str,
     ) -> None:
-        """File *sites*, of one class and *instrument*, into the project at *root*, and give their pins
-        the tasks."""
+        """File *sites*, of one class and *instrument*, into the project at *root*, as far as the class's
+        day allows, list the rest in the day's summary, and give their pins the tasks."""
         now = self.clock()
         run = FilingRun(
             self.project_root, instrument, run_id, now, _AREA,
             filed_into=root if instrument.files_into is TaskStore.DARK_FACTORY else None,
         )
+        [unit_class] = {site.unit_class for site in sites}
+        day = now.astimezone(UTC).date()
         rows = await asyncio.to_thread(lambda: [self._row(site, pins) for site, pins in sites.items()])
-        try:
-            filed = await file_rows(self.task_server_url, rows, TASKS_A_DAY, _DROPPED_FOR_HOURS, run)
-        except FilingNotStarted as exc:
-            logger.warning('verify_cache.units.not_filed instrument=%s sites=%d: %s', instrument, len(sites), exc)
+        filed = await self._file_rows(rows, await self._left(unit_class, day), run)
+        if filed is None:
             return
-        pins_of = {self._key(site): pins for site, pins in sites.items()}
+        if tasks := filed.submitted - filed.unticketed:
+            await self.store.count_filed(unit_class, day, tasks)
+        by_key = {self._key(site): site for site in sites}
         for outcome in filed.outcomes:
             if outcome.task_id is not None:
-                await self.store.refer_pins(
-                    TaskRef(project_id_for_root(root), int(outcome.task_id)), pins_of[outcome.key])
-            else:
-                logger.warning(
-                    'verify_cache.units.not_filed instrument=%s site=%s: %s, %s',
-                    instrument, outcome.row.site.anchor, outcome.state, outcome.reason,
-                )
+                await self.store.refer_pins(_task(run, outcome.task_id), sites[by_key[outcome.key]])
+            elif not outcome.over_cap:
+                _log_unfiled(run, outcome)
+        over = {by_key[outcome.key]: sites[by_key[outcome.key]] for outcome in filed.outcomes if outcome.over_cap}
+        if over:
+            await self._summarise(run, TestUnitDaySite(self._project, unit_class, day), over)
+
+    async def _left(self, unit_class: TestUnitClass, day: date) -> int:
+        """How many tasks *unit_class* may still file on *day*."""
+        record = (await self.store.class_records()).get(unit_class)
+        filed = 0 if record is None else sum(filing.filed for filing in record.filings if filing.day == day)
+        return max(0, TASKS_A_DAY - filed)
+
+    async def _file_rows(self, rows: Sequence[DefectRow], cap: int, run: FilingRun) -> Filed | None:
+        """What file_rows made of *rows*; None, and why is logged, when it did not start."""
+        try:
+            return await file_rows(self.task_server_url, rows, cap, _DROPPED_FOR_HOURS, run)
+        except FilingNotStarted as exc:
+            logger.warning('verify_cache.units.not_filed instrument=%s rows=%d: %s', run.instrument, len(rows), exc)
+            return None
+
+    async def _summarise(
+        self, run: FilingRun, storm: TestUnitDaySite, sites: Mapping[_Site, Sequence[Pin]],
+    ) -> None:
+        """Have the summary task of *storm* on *run*'s side list *sites* beside those it lists already,
+        filing it when no open one is there, and give it to their pins."""
+        filed = await self._file_rows([self._summary_row(run, storm, sites)], 1, run)
+        if filed is None:
+            return
+        [outcome] = filed.outcomes
+        if outcome.task_id is None:
+            _log_unfiled(run, outcome)
+            return
+        summary = _task(run, outcome.task_id)
+        listed: dict[_Site, list[Pin]] = {site: list(pins) for site, pins in sites.items()}
+        for pin in await self.store.pins():
+            if pin.task == summary:
+                listed.setdefault(_Site.of_pin(pin), []).append(pin)
+        async with open_task_server(
+            self.task_server_url, run.task_root, f'test-unit storm summary, run {run.run_id}',
+        ) as server:
+            failure = await carry_keys(
+                server, outcome.task_id, [self._key(site) for site in sites], details=self._listing(listed))
+        if failure is not None:
+            logger.warning('verify_cache.units.not_listed summary=%s#%d sites=%d: %s',
+                           summary.project, summary.task_id, len(sites), failure)
+            return
+        await self.store.refer_pins(summary, [pin for pins in sites.values() for pin in pins])
+
+    def _summary_row(
+        self, run: FilingRun, storm: TestUnitDaySite, sites: Mapping[_Site, Sequence[Pin]],
+    ) -> DefectRow:
+        says = (
+            f'On {storm.day.isoformat()} the `{storm.unit_class}` test units had more divergences than the '
+            f'{TASKS_A_DAY} tasks a class files in a day. This task is about the rest, which its details list '
+            'with the file that keeps what was observed of each. Look for one cause behind them first, and '
+            'file a task for each that needs its own fix.'
+        )
+        return DefectRow(
+            storm, _SUMMARIES[run.instrument], tests=tuple(pin.subject for pins in sites.values() for pin in pins),
+            seconds=0.0, statement=f'{says}\n\n{self._what_a_pin_is()}',
+        )
+
+    def _listing(self, listed: Mapping[_Site, Sequence[Pin]]) -> str:
+        lines = [
+            f'- {_TABLE[site.kind].table.title}, `{site.program}`, {len(pins)} pinned: '
+            f'{self.evidence.path(self._key(site))}'
+            for site, pins in sorted(listed.items(), key=lambda item: (item[0].kind, item[0].program))
+        ]
+        more = [f'- and {len(lines) - SITES_LISTED} more'] if len(lines) > SITES_LISTED else []
+        return '\n'.join([*lines[:SITES_LISTED], *more])
 
     def _drop_unpinned_evidence(self, pins: Sequence[Pin]) -> None:
         """Remove the evidence of every site no pin is of: its pins lifted, or became another kind's."""
@@ -301,6 +382,16 @@ class DivergenceFiling:
             evidence = self.evidence.read(name)
             if isinstance(evidence, NoEvidence) or self.clock() - evidence.at >= _UNPINNED_FOR:
                 self.evidence.remove(name)
+
+
+def _task(run: FilingRun, task_id: str) -> TaskRef:
+    """Task *task_id* of the project *run* files into."""
+    return TaskRef(project_id_for_root(run.task_root), int(task_id))
+
+
+def _log_unfiled(run: FilingRun, outcome: RowOutcome) -> None:
+    logger.warning('verify_cache.units.not_filed instrument=%s site=%s: %s, %s',
+                   run.instrument, outcome.row.site.anchor, outcome.state, outcome.reason)
 
 
 def _closed(asked: Sequence[TaskRef], answer: Answer) -> Mapping[TaskRef, datetime]:
