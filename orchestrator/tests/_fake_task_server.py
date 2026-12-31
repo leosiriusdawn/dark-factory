@@ -14,13 +14,16 @@ import threading
 from collections import Counter
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from typing import Any
 
 from shared.testing_mcp_stub import StubMcpServer
 
-__all__ = ['FakeTaskServer']
+__all__ = ['FILED_AT', 'FakeTaskServer']
 
 FINDING_KEY = 'x_finding_key'
+#: The updatedAt of a task nothing has written since it was seeded or created.
+FILED_AT = datetime(2026, 1, 1, tzinfo=UTC)
 _DEFAULT_LIMIT = 50
 
 
@@ -33,7 +36,9 @@ class _Ticket:
 
 
 class FakeTaskServer:
-    """Tasks ``{id: {id, status, title, description, priority, metadata}}`` and the tickets that create them.
+    """Tasks ``{id: {id, status, title, description, priority, metadata, updatedAt}}`` and the tickets
+    that create them. A task a submission created is in the store of the project_root it named, and
+    no other project's calls see it; a seeded task is in every store unless seeded into one.
 
     Thread-safe: the stub answers each request on its own handler thread.
     """
@@ -41,6 +46,7 @@ class FakeTaskServer:
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._tasks: dict[str, dict[str, Any]] = {}
+        self._roots: dict[str, str | None] = {}
         self._created: list[str] = []
         self._tickets: dict[str, _Ticket] = {}
         self._scripts: dict[str, list[dict[str, Any]]] = {}
@@ -56,16 +62,22 @@ class FakeTaskServer:
     def serve(self) -> StubMcpServer:
         return StubMcpServer(stateful=False, tools=self.handler)
 
-    def seed(self, status: str, metadata: Mapping[str, Any], title: str = 'seeded task') -> str:
+    def seed(
+        self, status: str, metadata: Mapping[str, Any], title: str = 'seeded task', project_root: str | None = None,
+    ) -> str:
         with self._lock:
             return self._add_task(
                 {'status': status, 'title': title, 'description': '', 'priority': 'medium',
-                 'metadata': copy.deepcopy(dict(metadata))},
+                 'metadata': copy.deepcopy(dict(metadata))}, project_root,
             )
 
-    def set_status(self, task_id: str, status: str) -> None:
+    def set_status(self, task_id: str, status: str, at: datetime = FILED_AT) -> None:
         with self._lock:
-            self._tasks[task_id]['status'] = status
+            self._tasks[task_id].update(status=status, updatedAt=_wire_time(at))
+
+    def remove(self, task_id: str) -> None:
+        with self._lock:
+            del self._tasks[task_id]
 
     def script_next_ticket(self, finding_key: str, *answers: Mapping[str, Any]) -> None:
         """Script the resolve answers of the next submit_task carrying *finding_key*; the last repeats."""
@@ -93,10 +105,14 @@ class FakeTaskServer:
         with self._lock:
             return copy.deepcopy(self._tasks[task_id])
 
-    def created_tasks(self) -> tuple[dict[str, Any], ...]:
-        """The tasks a resolved ticket created, in creation order."""
+    def created_tasks(self, project_root: str | None = None) -> tuple[dict[str, Any], ...]:
+        """The tasks a resolved ticket created, in creation order; only those in *project_root*'s
+        store when it is given."""
         with self._lock:
-            return tuple(copy.deepcopy(self._tasks[task_id]) for task_id in self._created)
+            return tuple(
+                copy.deepcopy(self._tasks[task_id]) for task_id in self._created
+                if project_root is None or self._roots[task_id] == project_root
+            )
 
     def submitted_keys(self) -> tuple[str, ...]:
         """Every finding key carried by every submit_task call, in arrival order."""
@@ -121,6 +137,7 @@ class FakeTaskServer:
             'submit_task': self._submit_task,
             'resolve_ticket': self._resolve_ticket,
             'get_task': self._get_task,
+            'get_tasks': self._get_tasks,
             'update_task': self._update_task,
         }
         with self._lock:
@@ -143,7 +160,7 @@ class FakeTaskServer:
         offset = arguments.get('offset', 0)
         matching = [
             task for task in self._tasks.values()
-            if key in task['metadata']
+            if self._in_store(task['id'], arguments) and key in task['metadata']
             and (not has_value or arguments['value'] in _keys_of(task['metadata'][key]))
             and (statuses is None or task['status'] in statuses)
         ]
@@ -180,13 +197,22 @@ class FakeTaskServer:
         return {**answer, 'ticket': ticket_id}
 
     def _get_task(self, arguments: dict[str, Any]) -> dict[str, Any]:
-        task = self._tasks.get(str(arguments['id']))
+        task = self._stored(arguments)
         if task is None:
             return {'error': f'task {arguments["id"]!r} not found', 'error_type': 'TaskNotFound'}
         return copy.deepcopy(task)
 
+    def _get_tasks(self, arguments: dict[str, Any]) -> dict[str, Any]:
+        """The rows of the asked ids the project's store holds, each cut to the asked fields and its id."""
+        kept = {'id', *arguments['fields']}
+        return {'tasks': [
+            {name: value for name, value in self._tasks[task_id].items() if name in kept}
+            for task_id in map(str, arguments['ids'])
+            if task_id in self._tasks and self._in_store(task_id, arguments)
+        ]}
+
     def _update_task(self, arguments: dict[str, Any]) -> dict[str, Any]:
-        task = self._tasks.get(str(arguments['id']))
+        task = self._stored(arguments)
         if task is None:
             return {'error': f'task {arguments["id"]!r} not found', 'error_type': 'TaskNotFound'}
         if arguments.get('metadata_mode') != 'merge':
@@ -195,9 +221,18 @@ class FakeTaskServer:
                 'error_type': 'ToolError',
             }
         task['metadata'].update(arguments.get('metadata', {}))
+        if 'details' in arguments:
+            task['details'] = arguments['details']
         return copy.deepcopy(task)
 
     # --- internals ------------------------------------------------------------
+
+    def _in_store(self, task_id: str, arguments: Mapping[str, Any]) -> bool:
+        return self._roots[task_id] in (None, arguments['project_root'])
+
+    def _stored(self, arguments: Mapping[str, Any]) -> dict[str, Any] | None:
+        task_id = str(arguments['id'])
+        return self._tasks[task_id] if task_id in self._tasks and self._in_store(task_id, arguments) else None
 
     def _task_created_by(self, ticket: _Ticket) -> str:
         if ticket.created_task_id is None:
@@ -208,14 +243,20 @@ class FakeTaskServer:
                 'description': submitted.get('description', ''),
                 'priority': submitted.get('priority', 'medium'),
                 'metadata': copy.deepcopy(submitted.get('metadata', {})),
-            })
+            }, submitted['project_root'])
             self._created.append(ticket.created_task_id)
         return ticket.created_task_id
 
-    def _add_task(self, task: dict[str, Any]) -> str:
+    def _add_task(self, task: dict[str, Any], project_root: str | None) -> str:
         task_id = str(next(self._task_ids))
-        self._tasks[task_id] = {'id': task_id, **task}
+        self._tasks[task_id] = {'id': task_id, **task, 'updatedAt': _wire_time(FILED_AT)}
+        self._roots[task_id] = project_root
         return task_id
+
+
+def _wire_time(at: datetime) -> str:
+    """*at* as the task store writes a row's time."""
+    return at.astimezone(UTC).isoformat(timespec='milliseconds').replace('+00:00', 'Z')
 
 
 def _keys_of(value: object) -> tuple[str, ...]:
