@@ -12,6 +12,7 @@ and ``test_restart_register_scan.py``.
 from __future__ import annotations
 
 import ast
+import sys
 import textwrap
 from collections.abc import Iterable, Iterator
 from pathlib import Path
@@ -27,13 +28,34 @@ from _restart_register_scan import (
     callee_name,
     found_state,
     of_kind,
+    owner_disagreements,
     register_gaps,
     target_leaves,
 )
 from _tree_scan import REPO_ROOT, TREE_PASS_XDIST_GROUP, ParsedModule, TreeAnalysis, TreePass
+from shared.governed_exceptions import Debt, Policy, TaskRef, governed_exceptions
 
 from orchestrator import harness_restart_state
-from orchestrator.restart_register import StateName
+from orchestrator.restart_register import StateName, dropped
+
+sys.path.insert(0, str(REPO_ROOT / 'scripts'))
+
+import governed_list_agreement
+
+DROPPED_HARNESS_STATE = governed_exceptions(
+    'orchestrator.harness_restart_state.dropped',
+    "State behind the scheduler's dispatch questions that an orchestrator restart drops: each entry is owned by a live "
+    'task, or is dropped by design under a ratification row.',
+    sorted(dropped(harness_restart_state.ENTRIES)),
+    default=Policy('inv12-usage-gate-caps-restart-drops-by-design'),
+    default_covers=4,
+    dispositions={
+        'orchestrator/src/orchestrator/harness.py::Harness._action_teardown_tasks': Debt(TaskRef(15817)),
+        'orchestrator/src/orchestrator/api_health_policy.py::ApiHealthPolicy._deferring': Debt(TaskRef(15817)),
+        'shared/src/shared/api_health.py::ApiHealthGate._samples': Debt(TaskRef(15817)),
+        'shared/src/shared/api_health.py::ApiHealthGate._state': Debt(TaskRef(15817)),
+    },
+)
 
 # The family marker and shared group: shared/src/shared/whole_tree_guard_family.py::WHOLE_TREE_GUARD_MARKER, _tree_scan.py.
 pytestmark = [
@@ -203,3 +225,11 @@ def test_the_register_agrees_with_the_code(live_register_gaps: tuple[RegisterGap
     notes = [COMPONENT_NOTE] if kind is GapKind.UNDECLARED else []
 
     assert not gaps, '\n'.join([f'{len(gaps)} gap(s):', *(gap.render() for gap in gaps), *notes])
+
+
+def test_the_static_register_reads_every_declaration_here_as_it_evaluates() -> None:
+    governed_list_agreement.assert_register_reads_as_evaluated(__file__, globals())
+
+
+def test_every_dropped_entry_s_owner_agrees_with_its_declaration() -> None:
+    assert owner_disagreements(dropped(harness_restart_state.ENTRIES), DROPPED_HARNESS_STATE) == ()
