@@ -1112,10 +1112,7 @@ class BatchState:
             self.unclear(cleared, red_set=red_set, scanning=scanning)
 
     def _commit(self, change: _Change) -> None:
-        """Write *change*'s row and apply it as the rebuild's replay will: decoded from the row (R1).
-
-        The row is decoded before it is written, so one the decoder refuses is never stored.
-        """
+        """Apply *change* as replay will, decoded from its row (R1), and decode first so a refused row is never written."""
         row = change.to_row()
         decoded = _decode_change(row)
         self._write(EventType.merge_batch_state, row)
