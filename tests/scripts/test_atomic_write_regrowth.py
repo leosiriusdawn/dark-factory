@@ -164,6 +164,11 @@ _ALLOWED_RENAMERS = {
         'MOVES a finished file: a remote attempt object arrives in many chunks, '
         'up to 256 MiB, and is renamed onto its digest only once the whole of it '
         'is verified. atomic_write_text takes the complete text in one call.',
+    ('orchestrator/src/orchestrator/agent_transcripts.py', '_place'):
+        'COPIES a finished file: a remote session transcript, up to 256 MiB, '
+        'goes from the result store into a config dir with shutil.copyfile, so '
+        'memory stays flat. atomic_write_text takes a str already fully in '
+        'memory. Same class as transcript_archive.restore_archived_transcript.',
     ('orchestrator/src/orchestrator/session_hooks.py', '_run_install'):
         'Out of task 3223 enumerated scope; left alone deliberately.',
     ('escalation/src/escalation/queue.py', 'EscalationQueue._atomic_write_path'):
