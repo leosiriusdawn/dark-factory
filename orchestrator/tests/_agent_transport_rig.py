@@ -271,7 +271,9 @@ class TransportRig:
             record, reading = reading.result(), None
             return record if holds(record) else None
 
-        return await poll_responsive(look, label='the journal to say so')
+        record = await poll_responsive(look, label='the journal to say so')
+        assert record is not None
+        return record
 
     def spooled(self) -> StoredAttempt | None:
         return WorkerStore(self.spool).find(self.ref)
