@@ -22,6 +22,7 @@ from typing import Any
 
 from shared.run_events import IDEMPOTENT_EVENT_TYPES, EventType, IdempotentEvent
 from shared.sqlite_sync_base import CheckpointResult, apply_full_durability_pragmas_sync
+from shared.train_merged import TrainLandingKind, TrainMerged
 
 logger = logging.getLogger(__name__)
 
@@ -220,16 +221,12 @@ _TRAIN_LANDING_SELECT = (
 
 
 def _train_landing(task_id: str, run_id: str, raw_data: str, timestamp: str) -> TrainLanding:
-    data = json.loads(raw_data)
-    if data.get('verdict') == 'attributed':
-        sha, members = data.get('merge_sha'), (task_id,)
-    else:
-        sha, members = data.get('merge_commit_sha'), tuple(str(m) for m in data['member_task_ids'])
+    landing = TrainMerged.from_event_data(json.loads(raw_data), task_id=task_id)
     return TrainLanding(
         task_id=task_id,
-        train_id=data.get('train_id'),
-        merge_sha=sha,
-        members=members,
+        train_id=landing.train_id,
+        merge_sha=landing.merge_commit_sha,
+        members=landing.member_task_ids,
         landed_at=datetime.fromisoformat(timestamp),
         run_id=run_id,
     )
@@ -574,11 +571,12 @@ class EventStore:
     ) -> TrainLanding | None:
         """Return the newest ``train_merged`` row that landed *task_id*, or None.
 
-        Matches both emitters' shapes: a union member listed in
-        ``member_task_ids``
-        (orchestrator/src/orchestrator/merge_lane/worker.py::_emit_train_event)
-        and an attributed solo passer
-        (orchestrator/src/orchestrator/workflow.py::TaskWorkflow._attribute_train_failure).
+        Both writers, the union merge
+        (orchestrator/src/orchestrator/merge_lane/worker.py::_do_train_merge)
+        and the attributed solo passer
+        (orchestrator/src/orchestrator/workflow.py::TaskWorkflow._attribute_train_failure),
+        go through :func:`emit_train_merged`; the shapes read here are
+        shared/src/shared/train_merged.py::TrainMerged's.
         Run scope and read-failure policy are latest_merge_finalized's.
         """
         run_scope = '' if cross_run else 'AND run_id = ? '
@@ -760,3 +758,32 @@ class EventStore:
                 'event_store.fetch_events_by_type_all_runs failed', exc_info=True
             )
             return []
+
+
+def emit_train_merged(
+    events: EventStore | None,
+    *,
+    task_id: str,
+    train_id: str,
+    member_task_ids: Sequence[str],
+    merge_commit_sha: str,
+    kind: TrainLandingKind,
+    base_sha: str | None = None,
+) -> int | None:
+    """Write one shared/src/shared/train_merged.py::TrainMerged row and return its id.
+
+    Never raises, since its callers run after main has advanced: an invalid landing is logged and not written.
+    """
+    if events is None:
+        return None
+    try:
+        landing = TrainMerged(train_id, tuple(member_task_ids), merge_commit_sha, kind, base_sha)
+    except ValueError as exc:
+        logger.error(
+            'event_store.emit_train_merged refused the landing of task %s in train %s: %s',
+            task_id, train_id, exc,
+        )
+        return None
+    return events.emit(
+        EventType.train_merged, task_id=task_id, phase='merge', data=landing.to_event_data(),
+    )
