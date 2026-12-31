@@ -54,7 +54,8 @@ RECOVERED_WORK = NotSchedulingState(
 AGENT_CALLS = NotSchedulingState('how the usage gate serves, waits out or settles agent calls; no reserve refusal reads it')
 
 CAPS = Dropped(
-    'every account, and every model on it, counts as open until a call finds it capped, so a task the reserve would refuse may start first',
+    'every account, and every model on it, counts as open until a call finds it capped or its credentials rejected, '
+    'so a task the reserve would refuse may start first',
     RatificationRow('inv12-usage-gate-caps-restart-drops-by-design'))
 
 UNRULED = OwnerTask(15817)
@@ -72,7 +73,7 @@ CONTESTED_TASKS = Rebuilt('the pending provenance_conflict escalations', Restart
     'TestAlreadyLandedDispatchGateArbitrationHoldIsDurable::test_cold_sink_memo_still_withholds_contested_task'))
 
 ENTRIES: Entries = (
-    *entries_for(HARNESS, 'Harness', ('_escalation_queue', 'config', 'event_store', 'git_ops'), WIRED),
+    *entries_for(HARNESS, 'Harness', ('_escalation_queue', '_run_id', 'config', 'event_store', 'git_ops'), WIRED),
     *entries_for(HARNESS, 'Harness', ('_merge_worker', 'scheduler'), OTHER_REGISTER),
     *entries_for(HARNESS, 'Harness', (
         '_api_health', '_auto_eval_pair_gate', '_provenance_conflict_sink', '_silent_abstains', 'usage_gate'), COMPONENT),

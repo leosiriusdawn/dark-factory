@@ -83,12 +83,20 @@ HARNESS_SCOPE = StateScope(
 )
 
 
+def is_self(node: ast.expr) -> bool:
+    return isinstance(node, ast.Name) and node.id == 'self'
+
+
 def self_attributes(node: ast.AST) -> frozenset[str]:
-    """Every ``X`` of a ``self.X`` anywhere under *node*."""
-    return frozenset(
-        child.attr for child in ast.walk(node)
-        if isinstance(child, ast.Attribute) and isinstance(child.value, ast.Name) and child.value.id == 'self'
-    )
+    """Every ``X`` of a ``self.X`` or a ``getattr(self, 'X', ...)`` anywhere under *node*."""
+    names: set[str] = set()
+    for child in ast.walk(node):
+        match child:
+            case ast.Attribute(value=owner, attr=name) if is_self(owner):
+                names.add(name)
+            case ast.Call(func=ast.Name(id='getattr'), args=[owner, ast.Constant(value=str(name)), *_]) if is_self(owner):
+                names.add(name)
+    return frozenset(names)
 
 
 def is_scheduler_port(target: ast.expr) -> bool:
@@ -96,7 +104,7 @@ def is_scheduler_port(target: ast.expr) -> bool:
     return (
         isinstance(target, ast.Attribute)
         and isinstance(target.value, ast.Attribute) and target.value.attr == 'scheduler'
-        and isinstance(target.value.value, ast.Name) and target.value.value.id == 'self'
+        and is_self(target.value.value)
     )
 
 
@@ -186,7 +194,10 @@ HANDED_SOURCE = """
             return self._helper()
 
         async def _helper(self):
-            return self._read_by_the_helper or self._through()
+            return self._read_by_the_helper or self._through() or getattr(self, '_named_helper', None)
+
+        def _named_helper(self):
+            return getattr(self, '_read_by_name', None) or getattr(self.config, '_another_object_s', None)
 
         def _gate(self):
             return self._read_by_the_gate
@@ -203,6 +214,7 @@ HANDED_SOURCE = """
 def test_the_reader_follows_every_name_handed_to_the_scheduler_and_no_other() -> None:
     assert read_for_the_scheduler(ast.parse(textwrap.dedent(HANDED_SOURCE))) == {
         'LIMIT', '_read_directly', '_read_by_the_helper', '_read_in_a_lambda', '_read_by_the_gate',
+        '_read_by_name', 'config',
     }
 
 
