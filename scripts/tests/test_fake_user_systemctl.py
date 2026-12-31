@@ -200,6 +200,7 @@ def test_restart_leaves_no_thread_of_the_old_instance(started: UnitWorld) -> Non
     assert started.pid() != old_pid
 
 
+@pytest.mark.timing(reason="a stop outliving the unit's TimeoutStopSec= is the behaviour under test")
 @pytest.mark.parametrize("command", ["restart", "stop"])
 def test_a_unit_still_running_at_the_stop_deadline_fails_naming_it(
     world: UnitWorld, ungrouped_child: subprocess.Popen[bytes], command: str
@@ -218,6 +219,7 @@ def test_a_unit_still_running_at_the_stop_deadline_fails_naming_it(
     assert ungrouped_child.poll() is None
 
 
+@pytest.mark.timing(reason="a stop outliving the unit's TimeoutStopSec= is the behaviour under test")
 def test_a_failed_stop_says_what_each_remaining_thread_is_doing(
     world: UnitWorld, ungrouped_service: subprocess.Popen[bytes]
 ) -> None:
