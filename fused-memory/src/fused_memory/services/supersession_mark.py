@@ -28,8 +28,8 @@ if TYPE_CHECKING:
     from fused_memory.services.mem0_add_outcome import Mem0AddOutcome
 
 __all__ = [
+    'MARK_RETRY_SOURCE',
     'SUPERSESSION_ACK_KEY',
-    'SUPERSESSION_RETRY_SOURCE',
     'SupersessionMarks',
     'UnmarkedReason',
     'UnmarkedSupersession',
@@ -41,9 +41,10 @@ logger = logging.getLogger(__name__)
 
 SUPERSESSION_ACK_KEY = 'supersession'
 
-#: The journal source of a mark the retry pass applies; the intent row does not
-#: journal the original write's source.
-SUPERSESSION_RETRY_SOURCE = 'mem0_write_retry'
+#: The journal source of any mark the retry pass applies, this one or
+#: ``services/dispute_mark.py``'s; the intent row does not journal the original
+#: write's source.
+MARK_RETRY_SOURCE = 'mem0_write_retry'
 
 
 class UnmarkedReason(StrEnum):
@@ -139,7 +140,7 @@ async def mark_superseded_after_retry(
     """Mark the records a deferred write's journaled intent supersedes, once it has landed.
 
     Attributed to the intent's project, agent, session and causation, under
-    :data:`SUPERSESSION_RETRY_SOURCE`. ``None`` when the intent declares no
+    :data:`MARK_RETRY_SOURCE`. ``None`` when the intent declares no
     supersession; failures are reported in the result, as
     :func:`mark_superseded` reports them. An intent naming no project marks
     nothing: its targets' project is unknown.
@@ -155,7 +156,7 @@ async def mark_superseded_after_retry(
         agent_id=intent.get('agent_id'),
         session_id=intent.get('session_id'),
         causation_id=intent.get('causation_id'),
-        source=SUPERSESSION_RETRY_SOURCE,
+        source=MARK_RETRY_SOURCE,
     )
 
 
