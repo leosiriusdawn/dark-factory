@@ -51,6 +51,7 @@ T0 = datetime(2026, 12, 1, 9, 0, tzinfo=UTC)
 RELEASE = 'write-triage-v1'
 CONFIG = TriageRolloutConfig()
 AUDIT = TriageAuditConfig()
+INTERVAL = timedelta(seconds=CONFIG.audit_interval_seconds)
 CHILD_TEXT = 'zebra-quill status child note body'
 
 
@@ -80,6 +81,11 @@ class Rig:
             assert moved.state is not None, moved.refusal
             state = moved.state
         return state
+
+    def finished_run(self, run_id: str, at: datetime, outcome: RunOutcome = RunOutcome.COMPLETED) -> None:
+        """An audit run that began and finished at *at*."""
+        self.ledger.begin_run(run_id, at=at)
+        self.ledger.finish_run(run_id, outcome, {}, at=at)
 
     async def status(self, now: datetime, *, config: TriageRolloutConfig = CONFIG, **kwargs):
         return await read_status(
@@ -197,11 +203,58 @@ class TestPressure:
 
 class TestAuditScheduling:
     @pytest.mark.asyncio
-    async def test_baseline_is_never_due(self, rig: Rig):
+    async def test_a_baseline_is_due_once_armed_and_again_after_each_interval(self, rig: Rig):
         await rig.arm()
-        await rig.beat_alive(T0 + timedelta(days=3))
+        assert audit_due(await rig.status(T0)) is True
 
-        assert audit_due(await rig.status(T0 + timedelta(days=3))) is False
+        rig.finished_run('run-1', T0 + timedelta(minutes=5))
+
+        assert audit_due(await rig.status(T0 + INTERVAL)) is False
+        assert audit_due(await rig.status(T0 + INTERVAL + timedelta(minutes=6))) is True
+
+    @pytest.mark.asyncio
+    async def test_a_baseline_whose_audit_lane_is_dead_is_stale(self, rig: Rig):
+        await rig.arm()
+        assert WatchFinding.AUDIT_STALE not in _findings(await rig.status(T0 + 2 * INTERVAL))
+        late = T0 + 2 * INTERVAL + timedelta(minutes=1)
+        assert WatchFinding.AUDIT_STALE in _findings(await rig.status(late))
+
+        rig.finished_run('run-1', late)
+
+        assert WatchFinding.AUDIT_STALE not in _findings(await rig.status(late))
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('outcome', [RunOutcome.COMPLETED, RunOutcome.FAILED])
+    async def test_a_run_from_before_the_epoch_was_armed_says_nothing_of_its_lane(self, rig: Rig, outcome):
+        rig.finished_run('an-earlier-epochs', T0 - timedelta(days=9), outcome)
+        rig.finished_run('just-before-arming', T0 - timedelta(minutes=5), outcome)
+        await rig.arm()
+
+        status = await rig.status(T0 + timedelta(minutes=1))
+
+        assert audit_due(status) is True
+        assert WatchFinding.AUDIT_STALE not in _findings(status)
+
+    @pytest.mark.asyncio
+    async def test_a_baseline_under_a_standing_stop_is_not_due(self, rig: Rig):
+        state = await rig.arm()
+        await rig.control.latch_stop(StopFlag(
+            epoch_id=state.epoch_id, cause=TransitionCause.OPERATOR_STOP, reason=StopReason.OPERATOR,
+            at=T0, report_id='report-stop',
+        ))
+
+        assert audit_due(await rig.status(T0)) is False
+
+    @pytest.mark.asyncio
+    async def test_a_stopped_epoch_is_not_due(self, rig: Rig):
+        state = await rig.arm()
+        stopped = await rig.store.transition(TransitionRequest(
+            epoch_id=state.epoch_id, expected_version=state.version, target=Phase.STOPPED,
+            cause=TransitionCause.OPERATOR_STOP, at=T0,
+        ))
+        assert stopped.applied, stopped.refusal
+
+        assert audit_due(await rig.status(T0)) is False
 
     @pytest.mark.asyncio
     async def test_an_audited_phase_is_due_after_the_interval(self, rig: Rig):
