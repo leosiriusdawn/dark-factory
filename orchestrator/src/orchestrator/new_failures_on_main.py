@@ -99,7 +99,8 @@ def reproduction_note(verdict: MainProbeVerdict) -> str:
         return ''
     return '\n'.join((
         f'Main at {verdict.main_sha[:8]} did not fail the tests below in its recorded whole-suite run, but fails each '
-        'one, twice, when it runs by itself: their result depends on which tests run before them. A green suite on '
-        'main does not refute this. To reproduce, run each one alone on main:',
+        'one, twice, when it runs by itself. Either their result depends on which tests run before them, or something '
+        'outside the repo changed since that run. A green suite on main does not by itself refute this. To reproduce, '
+        'run each one alone on main:',
         *(f'- {node_id}' for node_id in sorted(verdict.failed_twice_on_main)),
     ))

@@ -28,7 +28,7 @@ class MainProbeVerdict:
     PREEXISTING carries any. ``verify.py::main_probe_verdict`` says what each probe path puts there.
 
     *fails_only_alone* says main's recorded whole-suite run did not fail those tests and each failed twice by
-    itself, so a green suite on main does not refute the verdict.
+    itself, so a green suite on main does not by itself refute the verdict.
     """
 
     answer: MainProbeAnswer

@@ -242,10 +242,10 @@ async def classify_main_health_red(
     tuple pays a full probe build/test cost, bounded by the same
     ``merge_verify_cold_command_timeout_secs`` / ``verify_cold_command_timeout_secs``
     timeout that ``merge_lane/post_merge_verify.py::run_post_merge_verify`` uses (inherited via
-    ``run_scoped_verification``'s config lookup — the probe runs with
-    ``max_retries=0`` so a hung probe cannot stall the worker beyond one
-    timeout window).  Subsequent merges with the same signature hit the
-    ``_PROBE_CACHE`` and pay only a ``get_main_sha()`` round-trip.
+    ``run_scoped_verification``'s config lookup, with ``max_retries=0``).  Later merges
+    with that signature hit ``_PROBE_CACHE``.  Running new failures alone on main is never cached:
+    each red may pay a provisioned worktree and ``MAX_SUSPECTS * RUNS_ON_MAIN`` pytest
+    runs in sequence, each with its own timeout (``new_failures_on_main.py``).
     """
     if _classification_skipped(req, verify):
         return None

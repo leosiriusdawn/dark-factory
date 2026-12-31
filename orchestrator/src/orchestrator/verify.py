@@ -13066,7 +13066,13 @@ async def _id_diff_decision(
 def _suspect_new_failures(
     failing_result: VerifyResult, new_ids: frozenset[str], registered: Collection[str],
 ) -> tuple[PytestNode, ...]:
-    """*new_ids* as their modules printed them; empty unless failing tests of *registered* modules are all that is wrong."""
+    """*new_ids* as their modules printed them; empty unless they are all that is wrong, in *registered* modules.
+
+    A failing id outside *new_ids* is in main's baseline, one run that may itself have flaked, so nothing here
+    vouches for it.
+    """
+    if new_ids != frozenset(failing_result.failing_test_ids or ()):
+        return ()
     red_modules = red_module_prefixes_of(failing_result)
     if red_modules is None or not red_modules <= set(registered) or _unmeasured_session_reason(failing_result):
         return ()
@@ -13076,6 +13082,20 @@ def _suspect_new_failures(
     return printed_new_failures(
         new_ids, failing_result.failing_test_ids_by_module or {}, failing_ids_not_passed_over(failing_result),
     )
+
+
+def _why_main_is_not_shown_at_fault(
+    answer: _MainProbeAnswer[bool] | None, runs: Sequence[tuple[str, NodeIdStatus]],
+) -> str:
+    """Why *answer*, whose *runs* on main each ended in a status, exonerates nobody."""
+    if answer is None:
+        return 'the check on main could not be completed'
+    if not runs:
+        return "main's tree does not hold every failing test's file"
+    if not answer.provisioned:
+        return "main's tree did not provision"
+    node_id, status = runs[-1]
+    return f'{node_id} read {status!r} when run by itself there'
 
 
 async def _unless_main_fails_alone(
@@ -13093,31 +13113,41 @@ async def _unless_main_fails_alone(
 
     ``new_failures_on_main.py`` says why main's baseline cannot settle this alone. Anything short of that,
     a red the new ids do not wholly explain or a tree that did not provision included, leaves *blamed*
-    standing, and nothing is cached.
+    standing and logs why, and nothing is cached. ``flake_gate_secs`` is set when a test ran on main.
     """
     registered = {mc.prefix: mc for mc in verify_plan.effective_merge_module_configs(config, module_configs)}
     printed = _suspect_new_failures(failing_result, new_ids, registered)
     if not printed:
+        logger.info(
+            'verify_failure_is_preexisting_on_main: still blaming the branch on main %.8s: its %d new failing id(s) '
+            'are not all that is wrong with the red, or cannot each be run alone', main_sha, len(new_ids),
+        )
         return blamed
+    runs: list[tuple[str, NodeIdStatus]] = []
 
-    async def failing_alone_in(tree: Path) -> tuple[Suspect, ...]:
+    async def every_suspect_fails_alone_in(tree: Path) -> bool:
         async def fails_alone(suspect: Suspect) -> bool:
             only = NodeIdGroup(registered[suspect.module], {suspect.node_id: suspect.node_id})
             [run] = await run_node_id_groups(tree, config, [only])
-            return run.results[suspect.node_id].status == 'fail'
+            status = run.results[suspect.node_id].status
+            runs.append((suspect.node_id, status))
+            return status == 'fail'
 
-        suspects = suspects_on_main(tree, printed)
-        return suspects if await all_fail_alone(suspects, fails_alone) else ()
+        return await all_fail_alone(suspects_on_main(tree, printed), fails_alone)
 
     started = time.monotonic()
     answer = await _on_main_probe_worktree(
-        config, git_ops, main_sha, failing_alone_in,
+        config, git_ops, main_sha, every_suspect_fails_alone_in,
         role=role, log_label='verify_failure_is_preexisting_on_main new failures alone',
     )
-    asked = replace(blamed, flake_gate_secs=time.monotonic() - started)
+    asked = replace(blamed, flake_gate_secs=time.monotonic() - started if runs else None)
     if answer is None or not answer.provisioned or not answer.outcome:
+        logger.info(
+            'verify_failure_is_preexisting_on_main: still blaming the branch on main %.8s: %s',
+            main_sha, _why_main_is_not_shown_at_fault(answer, runs),
+        )
         return asked
-    node_ids = frozenset(suspect.node_id for suspect in answer.outcome)
+    node_ids = frozenset(node_id for node_id, _ in runs)
     logger.warning(
         'verify_failure_is_preexisting_on_main: %s each failed twice alone on main %.8s, whose recorded run '
         'did not fail them; not blaming the branch', sorted(node_ids), main_sha,
