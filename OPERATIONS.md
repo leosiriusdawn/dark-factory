@@ -3570,6 +3570,98 @@ stopped service. Each release also writes one `deferral_expired` event
 (`task_id`, `kind`, `cause`, `record`). A newly surfaced hold is logged at
 WARNING as `deferral sweep: newly surfaced holds`.
 
+### Follow-up riders (task 8440)
+
+A held low follow-up can ride on a medium-or-higher task that is about to touch
+the same files. The host's plan does its work, and the two land together.
+Design: `plans/followup-riders-prd.md`. The fields on the tasks
+(`rider_of`, `rider_ledger`): `docs/task-authoring.md` §8.
+
+**Modes.** `riders.mode` in a project's `dark-factory-orchestrator.yaml`, hot
+through `reload_config`. No code flips it: each change is the operator's decision.
+
+| Mode | What a host dispatch does |
+|---|---|
+| `observe` (default) | records which follow-ups it could carry, on their `rider_ledger` |
+| `shadow` | also runs one architect pass over the offers, on the `riders.shadow_sample` share of hosts, records its verdicts and cost, and applies nothing |
+| `offer` | runs that pass on every host with offers and carries what the architect accepts |
+
+**Switching it off.** The observation report (task 8441) prints a `KILL` line
+when hosts with riders pay too many extra verifies. The answer is a config
+edit: `riders.mode: observe`, or `riders.enabled: false`. Both stop new carries
+only. Riders already carried still close or are released as below.
+
+**How a carry ends.** With no action from anyone:
+
+- **The host lands `done` by a commit on main.** Each rider whose steps were
+  all done is closed `done` in the same write, with
+  `done_provenance {kind: merged, commit: <the host's>}`. This holds for a
+  `done` stamped by hand too, as in the `/merge-queue` procedure.
+- **The host is cancelled, or finishes any other way.** Each rider goes back to
+  the held pool, still held, and can be offered again. A cancel needs no
+  `children` entry for it: the reply lists it in `defaulted_keep`.
+- **The host's own workflow lets the rider go**, when it is dispatched again, at
+  its review, at a re-plan or at the merge gate, because its plan did not or
+  will not do the rider's work.
+
+A rider never holds up its host. If its close cannot be written it is released
+instead.
+
+| `last_release_reason` | Meaning |
+|---|---|
+| `steps_undone` | the host reached review with a step of the rider not done |
+| `step_removed` | a re-plan left the rider no step |
+| `file_dropped` | the plan no longer declares any file of the rider |
+| `records_lost` | the plan has no record of accepting the rider |
+| `not_deliverable` | the host landed, but nothing had recorded the rider's steps as done |
+| `host_not_merged` | the host is `done` without a commit on main |
+| `host_cancelled` | the host was cancelled, or its row is gone |
+| `host_stalled` | the carry is over 14 days old and the host is not at work |
+| `close_failed` | the host landed, but the rider's own close was refused, for example because someone had deferred the rider |
+| `human` | an operator called `release_rider` |
+
+**Releasing a rider by hand.** `mcp__fused-memory__release_rider(project_root,
+host_id, rider_id)` puts a carried rider back in the held pool. The operator or
+the escalation watcher uses it when the rider must not wait for its host: its
+work is wanted now, or an escalation about the host turns out to be about the
+rider's steps. It answers `released: false` and writes nothing when that host
+does not carry the rider. To dispatch the rider at once, also remove its edge
+on the follow-up holder (`remove_dependency`).
+
+Prefer a host that is not running. A running host learns of the release only at
+its next review, so its session may still do the rider's steps, and the
+follow-up may then be done twice. The release also rewrites the host's `details`, so
+that host's merge entry requeues it once, with cause `task_text_amended`, to
+revalidate its plan.
+
+**The carry sweep.** fused-memory runs `reconcile_carries` for every known
+project at startup and then every `riders.carry_sweep_interval_secs` (default
+3600, restart-only, in `fused-memory/config/config.yaml`; absent there means
+the default). It settles the riders of a host that finished while no rider code
+ran, releases the `host_stalled` ones, and returns a rider to `pending` if the
+cancel of its own host had blocked it. A host that is `in-progress` or
+`merge-deferred` keeps its riders at any age.
+
+**What to grep.** In the fused-memory log:
+
+- `Rider carry sweep: at startup, then every` — the loop started.
+- `rider_carry_sweep_failed: project_root=` — a whole pass failed for one project.
+- `rider_carry: the sweep could not settle the riders of host` — one host failed; the next pass retries it.
+- `rider_carry: host <id> lands without one of its patches` — a close or release was refused, and the host landed anyway.
+
+In the orchestrator log, `release_rider failed for`,
+`stamp_rider_deliverability failed for`, `find_tasks_by_metadata failed for` and
+`its rider carries were not reconciled` each name the host. A missed release is
+repaired by the host's next review, its landing or the sweep. A missed stamp
+costs a `not_deliverable` release: the follow-up is held again although its work
+landed, so close it by hand.
+
+**Counting.** `rider_ledger.releases` and `last_release_reason` on the task, and
+`followup_hold.promoted.by: rider` on one that landed with its host, are the
+lasting record. `runs.db` has a `rider_released` row for each release a workflow
+decided. fused-memory's own events (`rider_closed`, `rider_released`,
+`rider_close_failed`, `rider_reconciled`) are deleted after about an hour.
+
 ### Restart rejoin: a recovered merge request that failed fixably (task 10216)
 
 A merge request recovered from the journal at startup has no workflow

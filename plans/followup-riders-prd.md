@@ -1039,3 +1039,68 @@ they need the same rule.
 - EXECUTE ends DONE at its iteration cap when only rider steps are pending
   (`plan_riders.py::only_rider_steps`). Before this, an undone rider step blocked its host there, so γ's
   release at execute to review could not have been reached.
+
+## γ implementation record (task 8440, 2026-12-31)
+
+What the end of a carry does where §3 and §4 left it open or say otherwise. For the implementer of δ
+(8441). The rules live in `fused-memory/src/fused_memory/middleware/rider_carry.py` (store side) and
+`orchestrator/src/orchestrator/plan_riders.py` (plan side). The operator's view is `OPERATIONS.md`
+"Follow-up riders".
+
+**Where δ finds the counts**
+
+- `rider_closed`, `rider_released`, `rider_close_failed` and `rider_reconciled` are fused-memory events
+  (`models/reconciliation.py::EventType`), not runs.db rows. They are recorded ledger rows, deleted after
+  about an hour, so a report that runs two weeks later finds none.
+- The lasting record is on the rider: `rider_ledger.releases` and `last_release_reason` for every release,
+  whoever decided it, and `followup_hold.promoted {by: rider, ref: <host>}` with `done_provenance.commit`
+  for every close. `last_release_reason` holds only the last one, so a rider released twice shows one
+  reason and a count of two.
+- runs.db has one `rider_released {host, rider, reason}` row for each release the workflow decided and the
+  store confirmed (`steps_undone`, `step_removed`, `file_dropped`, `records_lost`), under the phase it
+  happened in. The store's own reasons and `human` have no runs.db row.
+- `rider_ledger` also gained `waited_on_host`. It, `releases` and `last_release_reason` are left out while
+  empty, for the reason β's record gives.
+
+**The close**
+
+- A host and its riders are settled in one backend write unit (`backends/row_patch.py::RowPatch`,
+  `set_status_and_stamp_audit(row_patches=)`). The riders' rows are written before the host's, and a
+  failed host write leaves them untouched.
+- A rider the store refuses to close is demoted to a release (`close_failed`), and if that is refused too
+  it stays carried for the sweep. The unit is tried again each time, so a rider never fails its host.
+- The close makes no git call. It uses the host's `done_provenance` as the transition resolved and checked
+  it. Any kind in `DoneProvenance.COMMIT_REQUIRED_KINDS` closes riders, and each is recorded `merged`.
+- The close does not call `promote`. It stamps `promoted {by: rider}` in the rider's own patch, so the
+  held tasks the rider depends on stay held.
+- The host edge the carry added is dropped at a close as well as at a release. A `rider_of` and that edge
+  therefore exist together or not at all.
+- The promotion guard has no store handle. It returns its `deferred_promotion` as
+  `PromotionDeferral.stamp`, and the promotion walk writes it.
+
+**The workflow** (`workflow.py::TaskWorkflow._reconcile_rider_carry`)
+
+- It runs at four sites. The review top and a committed narrowing judge a pending rider step undone. The
+  plan boundary, before riders are offered, and the end of a review replan treat it as still to come: the
+  rider's deliverability stamp is withdrawn and the rider stays.
+- The plan boundary is not in §4.5's list. Without it, a rider the sweep or an operator released while its
+  host was parked would have its steps run by the host's next dispatch and be dispatched on its own too.
+- plan.json is written before the store. A crash between the two is a `records_lost` release later.
+- When one of two carried riders that share an added file is released, the file now stays and moves to the
+  other's `added_files`. What β's record says of it still holds for a rider that is offered again.
+- A released rider's added file leaves `plan.files` only if the branch never touched it, by the merge
+  gate's own check. When the branch's history cannot be read, every file stays.
+- A host whose task id is not an integer, such as an eval cell's, asks the store nothing.
+- A release by an operator or the sweep changes the host's `details` behind a running host. Its merge entry
+  then finds drift and requeues it once for revalidation. That is intended: the plan was written for a text
+  that is gone.
+
+**The clock and the cancel**
+
+- `merge-deferred` keeps its riders at any age, as `in-progress` does: a parked train member's branch
+  already holds their steps.
+- A cancel is refused while a live dependent has no disposition. A carried rider is outside that rule: it
+  defaults to `keep`, is named in the reply's `defaulted_keep`, and is not listed by `get_cancel_children`.
+  The stamped `keep` also holds the cancel backstop off a rider that was spawned from its host.
+- The sweep recognises a rider its host's cancel had blocked by `metadata.parent_cancelled`, not by a
+  `reopen_reason`, which nothing writes any more.

@@ -7,7 +7,8 @@ plan-tools functions, and VERIFY and the reviewers pass at once. The rows a stor
 fused-memory/tests/integration/test_followup_riders.py.
 
 :meth:`HostRun.agreed` is the invariant every row but the landing ends on: the store, the plan, the
-host's text and the workflow's own copy of the host name the same carried riders.
+host's text and the workflow's own copy of the host name the same carried riders, and the plan is
+written for the text the store holds, so merge entry finds no drift.
 """
 
 from __future__ import annotations
@@ -39,6 +40,7 @@ from shared.followup_items import FOLLOWUP_ITEMS_METADATA_KEY
 from shared.mcp_envelope import parse_tool_result
 from shared.rider_ledger import RIDER_OF_METADATA_KEY, RiderMode
 from shared.session_trigger import SessionTrigger, SpawnSite
+from shared.task_text_fingerprint import task_text_fingerprint
 
 from orchestrator.agents.briefing import BriefingAssembler
 from orchestrator.agents.roles import IMPLEMENTER, AgentRole
@@ -203,6 +205,7 @@ class HostRun:
         assert {item['key'] for item in items or []} == {
             f'k{path}' for rider, path in zip(self.riders, RIDER_FILES, strict=True) if rider in carried
         }
+        assert self.plan()['_task_text_fp'] == task_text_fingerprint(host['description'], host['details'])
         task = self.wf.task
         assert (task['details'], task['metadata'].get(FOLLOWUP_ITEMS_METADATA_KEY)) == (host['details'], items)
         return carried

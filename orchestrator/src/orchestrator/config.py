@@ -4734,8 +4734,9 @@ class RidersConfig(BaseModel):
         description=(
             'observe records offers only. shadow also runs the rider pass on a sampled share of hosts, '
             'records its verdicts and cost, and applies nothing. offer runs it on every host with offers '
-            'and carries the accepted riders; do not switch it on before task 8440 lands, because until '
-            'then nothing closes or releases a carried rider.'
+            'and carries the accepted riders. A carry ends when its host lands or is cancelled, when '
+            'release_rider or the host\'s own plan lets the rider go, or by the fused-memory carry sweep; '
+            'switching the mode back ends no carry.'
         ),
     )
     shadow_sample: _SampleRate = Field(
