@@ -33,6 +33,11 @@ _POOL_NAMES = {
 }
 
 
+def run_slots_event_data(general: int) -> dict[str, object]:
+    """The ``run_slots_opened`` event's data (event_store.py::EventType)."""
+    return {'slots': general}
+
+
 class RunSlotInvariantError(RuntimeError):
     """A claim that the loop's own ``free_scope`` check should have made impossible."""
 
