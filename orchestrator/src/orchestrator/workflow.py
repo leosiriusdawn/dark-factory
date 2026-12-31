@@ -75,7 +75,13 @@ from shared.merge_retry_pending import MERGE_RETRY_PENDING_KEY, merge_retry_pend
 from shared.project_layout import verify_logs_dir, verify_outcomes_db
 from shared.prompt_artifact import PromptArtifactStore, default_artifacts_root
 from shared.quality_series.rows import CharterClass
-from shared.rider_ledger import CarriedHost, RiderApplyResult, RiderMode
+from shared.rider_ledger import (
+    RIDER_OF_METADATA_KEY,
+    CarriedHost,
+    RiderApplyResult,
+    RiderMode,
+    RiderReleaseReason,
+)
 from shared.route_rejection import RouteRejection
 from shared.sandbox.backends import ResolvedBackend
 from shared.session.records import build_session_slug
@@ -390,11 +396,14 @@ from orchestrator.plan_riders import (
     apply_outcomes,
     closed_pass,
     invalid_pass,
+    judge_carries,
     offered_riders,
     only_rider_steps,
     opened_pass,
     pass_mode,
+    rider_verdicts,
     settle_pass,
+    without_riders,
 )
 from orchestrator.plan_step_vocabulary import StepStatus
 from orchestrator.plan_text_drift import PlanTextDriftSite, find_plan_text_drift
@@ -503,10 +512,13 @@ from orchestrator.riders import (
     SkipReason,
     applied_outcomes,
     apply_result,
+    carried_riders,
     host_item_count,
     host_view,
     may_take_riders,
+    release_result,
     select_rider_offers,
+    stamp_result,
     wire_offers,
 )
 from orchestrator.routing import (
@@ -995,6 +1007,7 @@ class _BriefingLike(Protocol):
 logger = logging.getLogger(__name__)
 
 _SuggestionT = TypeVar('_SuggestionT', bound=Mapping[str, Any])
+_StoreAnswer = TypeVar('_StoreAnswer')
 
 # Reason string used when the fresh-invocation zero-output circuit breaker trips.
 # Mirrors the _inherited_break_info pattern: set by _execute_iterations, consumed
@@ -6590,6 +6603,7 @@ class TaskWorkflow:
                     )
                     if skipped is not None:
                         if skipped is WorkflowOutcome.PLANNED:
+                            await self._reconcile_rider_carry(execute_is_over=False)
                             await self._offer_riders()
                         return skipped
                     # A pre-flight check inside _apply_revalidation_skip declined
@@ -6666,6 +6680,7 @@ class TaskWorkflow:
         ):
             return outcome
 
+        await self._reconcile_rider_carry(execute_is_over=False)
         await self._offer_riders()
 
         logger.info(
@@ -6846,7 +6861,7 @@ class TaskWorkflow:
             settlement = apply_outcomes(settlement, applied_outcomes(applied))
         self._restore_plan(closed_pass(settlement.plan))
         if applied is not None and applied.host is not None:
-            await self._take_carried_host(applied.host)
+            await self._take_host_text(applied.host)
         return settlement
 
     def _abandon_unfinished_rider_pass(self) -> None:
@@ -6867,24 +6882,100 @@ class TaskWorkflow:
             self.task_id, list(offered_riders(plan)),
         )
 
-    async def _take_carried_host(self, host: CarriedHost) -> None:
-        """Take the host text and items a carry wrote, and move the plan's text fingerprint with them.
+    async def _take_host_text(self, host: CarriedHost) -> None:
+        """Take the host text and items a carry or a release wrote, and move the plan's text fingerprint with them.
 
-        The fingerprint moves only when the plan was written for the text the store read before the
-        carry. If someone edited the task meanwhile it stays, so the next dispatch sees that drift
-        (plans/task-amendment-delivery-prd.md C1).
+        The fingerprint moves only when a confirmed plan was written for the text the store read
+        before that write. If someone edited the task meanwhile it stays, so the next dispatch sees
+        that drift (plans/task-amendment-delivery-prd.md C1).
         """
         assert self.artifacts is not None
         self.task['details'] = host.details
+        metadata = self._mutable_task_metadata()
         if host.followup_items:
-            self._mutable_task_metadata()[FOLLOWUP_ITEMS_METADATA_KEY] = [
-                item.model_dump(mode='json') for item in host.followup_items
-            ]
-        if self._stamped_task_text_fp() != host.text_fp_before:
+            metadata[FOLLOWUP_ITEMS_METADATA_KEY] = [item.model_dump(mode='json') for item in host.followup_items]
+        else:
+            metadata.pop(FOLLOWUP_ITEMS_METADATA_KEY, None)
+        plan = self.artifacts.read_plan_model()
+        if not is_confirmed(plan) or plan.lifecycle.task_text_fp != host.text_fp_before:
             return
         stamped = self.artifacts.stamp_plan_provenance(self.session_id, task_text_fp=host.text_fp_after)
         self.plan = stamped.to_json()
         await self._mirror_plan_text_fp(host.text_fp_after, stamped.lifecycle.created_at)
+
+    async def _reconcile_rider_carry(self, *, execute_is_over: bool) -> None:
+        """Bring this host's carries in line with its plan (plans/followup-riders-prd.md §4.5).
+
+        Glue only: ``orchestrator/src/orchestrator/plan_riders.py::judge_carries`` says what each
+        carry has come to. *execute_is_over* is whether no plan step will run any more, so a pending
+        rider step is undone rather than waiting.
+
+        A rider that will not land leaves plan.json first and is released second: a crash between the
+        two leaves the store carrying a rider the plan has no record of, which the next call releases.
+        It runs whatever ``riders.enabled`` says, because the carries there are must still end.
+
+        Total: a failure is logged and the host goes on. A task whose id is not an integer, as every
+        eval cell's is, can carry nothing and asks the store nothing.
+        """
+        if self.artifacts is None or not self.task_id.isdecimal():
+            return
+        try:
+            await self._settle_carries(int(self.task_id), execute_is_over=execute_is_over)
+        except WorkflowCancelled:
+            raise
+        except Exception:
+            logger.warning('Task %s: its rider carries were not reconciled', self.task_id, exc_info=True)
+
+    async def _settle_carries(self, host_id: int, *, execute_is_over: bool) -> None:
+        assert self.artifacts is not None
+        carried = await self._ask_store_about_carries(
+            carried_riders, 'find_tasks_by_metadata', key=RIDER_OF_METADATA_KEY, value=host_id, include_rows=True,
+        )
+        if carried is None:
+            return
+        plan = self.artifacts.read_plan()
+        judgement = judge_carries(plan, carried, execute_is_over=execute_is_over)
+        if judgement.ending:
+            brought = [
+                path for verdict in rider_verdicts(plan) if verdict.rider_id in judgement.ending
+                for path in verdict.added_files
+            ]
+            untouched = await self._untouched_by_branch(brought, 'the released rider files')
+            self._restore_plan(without_riders(plan, judgement.ending, untouched=untouched, carried=carried))
+        for rider_id, reason in judgement.released.items():
+            await self._release_rider(host_id, rider_id, reason)
+        for rider_id in (*judgement.deliverable, *judgement.waiting):
+            await self._ask_store_about_carries(
+                stamp_result, 'stamp_rider_deliverability',
+                host_id=host_id, rider_id=rider_id, deliverable=rider_id in judgement.deliverable,
+            )
+
+    async def _release_rider(self, host_id: int, rider_id: int, reason: RiderReleaseReason) -> None:
+        release = await self._ask_store_about_carries(
+            release_result, 'release_rider', host_id=host_id, rider_id=rider_id, reason=reason.value,
+        )
+        if release is None:
+            return
+        if release.released:
+            self._emit_rider_event(
+                EventType.rider_released, {'host': host_id, 'rider': rider_id, 'reason': reason.value},
+            )
+        if release.host is not None:
+            await self._take_host_text(release.host)
+
+    async def _ask_store_about_carries(
+        self, read: Callable[[object], _StoreAnswer], tool: str, **arguments: Any,
+    ) -> _StoreAnswer | None:
+        """The answer of *tool*, as *read* validates its reply; None after a logged failure."""
+        try:
+            return read(await self.scheduler.dispatch_tool(
+                tool, {'project_root': str(self.config.project_root), **arguments}, timeout=15,
+            ))
+        except WorkflowCancelled:
+            raise
+        except Exception as exc:
+            logger.warning('Task %s: %s failed for %s: %s', self.task_id, tool, arguments, exc)
+            return None
 
     async def _invoke_rider_pass(self, offers: Sequence[RiderOffer]) -> AgentResult | None:
         """Run the architect once over *offers*; None when the run raised.
@@ -6974,7 +7065,7 @@ class TaskWorkflow:
 
     def _emit_rider_event(self, event_type: EventType, data: dict[str, Any]) -> None:
         if self.event_store:
-            self.event_store.emit(event_type, task_id=self.task_id, phase='plan', data=data)
+            self.event_store.emit(event_type, task_id=self.task_id, phase=self.state.value, data=data)
 
     def _emit_rider_offers_skipped(self, host_id: int, reason: SkipReason, error: BaseException) -> None:
         self._emit_rider_event(EventType.rider_offers_skipped, {
@@ -9171,19 +9262,8 @@ class TaskWorkflow:
             candidates = [path for path in granted_files(records) if path in plan_files]
             if not candidates:
                 return False
-            head = await self._head_commit_or_none('the granted-edit check')
-            if head is None:
-                return False
-            check = await merge_gates._check_plan_files_touched_in_branch(
-                candidates, await self._own_work_base(), head, self.git_ops, task_id=self.task_id,
-            )
-            if check.touched_set_error is not None:
-                logger.warning(
-                    'Task %s: granted-edit check could not read the touched set (%s); no grant step added',
-                    self.task_id, check.touched_set_error,
-                )
-                return False
-            added = append_grant_steps(self.artifacts, unmade_grant_edits(records, untouched=check.not_touched))
+            untouched = await self._untouched_by_branch(candidates, 'the granted-edit check')
+            added = append_grant_steps(self.artifacts, unmade_grant_edits(records, untouched=untouched))
         except WorkflowCancelled:
             raise
         except Exception:
@@ -9194,6 +9274,22 @@ class TaskWorkflow:
         if added:
             logger.info('Task %s: planned unmade granted edits as steps %s', self.task_id, list(added))
         return bool(added)
+
+    async def _untouched_by_branch(self, files: list[str], purpose: str) -> list[str]:
+        """Those of *files* the branch's own work leaves untouched, by the merge gate's rule; none, logged, when its history is unreadable."""
+        head = await self._head_commit_or_none(purpose) if files else None
+        if head is None:
+            return []
+        check = await merge_gates._check_plan_files_touched_in_branch(
+            files, await self._own_work_base(), head, self.git_ops, task_id=self.task_id,
+        )
+        if check.touched_set_error is not None:
+            logger.warning(
+                'Task %s: could not read the touched set for %s (%s); taking every file as touched',
+                self.task_id, purpose, check.touched_set_error,
+            )
+            return []
+        return check.not_touched
 
     async def _check_merge_outcome_thrash(
         self,
@@ -11090,6 +11186,7 @@ class TaskWorkflow:
 
             # REVIEW
             self._enter_phase(WorkflowState.REVIEW)
+            await self._reconcile_rider_carry(execute_is_over=True)
             await self._record_task_verify_cache(
                 self._verify_green_result, self._verify_green_event_id, self._verify_green_tip_sha,
             )

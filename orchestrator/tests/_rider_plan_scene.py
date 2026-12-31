@@ -1,4 +1,4 @@
-"""The plan-boundary scene the rider suites share: a host, its holder and a held pool, under ``TaskWorkflow._plan``.
+"""The scene the rider suites share: a host, its holder and a held pool, under a real ``TaskWorkflow``.
 
 ``_plan`` is driven with the architect dispatch seam (``_invoke``) scripted to write a confirmed
 plan, over a ``FakeScheduler`` holding the host, the holder and the held pool, and a real
@@ -10,13 +10,14 @@ it with *rider_pass*, a callable over the plan's ``TaskArtifacts`` that answers 
 plan-tools functions. The store's reply comes from :func:`reply_for_mode` unless a scene gives one.
 
 The carries the store already holds are the scene's :class:`HostCarries`, empty until a test adds one.
+:func:`planned` and :func:`reviewed` run the host through its PLAN phase and through its review loop.
 """
 
 from __future__ import annotations
 
 import copy
 import json
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -24,8 +25,10 @@ from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from _git import run
+from _git_fixtures import RepoSeed, seed_repo
 from _orch_helpers import mcp_tool_envelope, metadata_page
-from _workflow_helpers import FakeScheduler
+from _workflow_helpers import FakeScheduler, _make_git_ops
 from shared.cli_result import AgentResult
 from shared.followup_items import FollowupItem
 from shared.rider_ledger import (
@@ -39,7 +42,12 @@ from shared.rider_ledger import (
 from shared.session_trigger import SessionTrigger, SpawnSite
 from shared.task_text_fingerprint import task_text_fingerprint
 
-from orchestrator.artifacts import PLAN_BASE_COMMIT_KEY, PLAN_SCHEMA_VERSION, TaskArtifacts
+from orchestrator.artifacts import (
+    PLAN_BASE_COMMIT_KEY,
+    PLAN_SCHEMA_VERSION,
+    ReviewAggregation,
+    TaskArtifacts,
+)
 from orchestrator.config import GitConfig, OrchestratorConfig, RidersConfig
 from orchestrator.event_store import EventStore, EventType
 from orchestrator.module_charter import derive_modules
@@ -52,6 +60,7 @@ R1, R2, R3, R4 = 8601, 8602, 8603, 8604
 A = 'pkg/src/pkg/a.py'
 B = 'pkg/src/pkg/b.py'
 C = 'pkg/src/pkg/c.py'
+D = 'pkg/src/pkg/d.py'
 HELD_AT = '2026-12-20T10:00:00+00:00'
 CONFIRMED_AT = '2026-12-22T09:00:00+00:00'
 ARCHITECT_SUCCESS = AgentResult(success=True, output='done', cost_usd=1.0, duration_ms=1000, turns=3)
@@ -62,6 +71,7 @@ RiderPass = Callable[[TaskArtifacts], AgentResult]
 PACKAGE_DEPTH = 3
 RIDER_PASS_SUCCESS = AgentResult(success=True, output='done', cost_usd=0.4, duration_ms=9000, turns=7)
 CARRIED_DETAILS = 'Riders: carried'
+CLEAN_REVIEW = ReviewAggregation(has_blocking_issues=False, blocking_issues=[], suggestions=[], reviews={})
 
 
 def held_row(task_id: int, files: list[str]) -> dict[str, Any]:
@@ -356,6 +366,43 @@ def make_scene(
         wf=wf, artifacts=artifacts, scheduler=scheduler, events=events, invoke=invoke, config=config, briefing=briefing,
         carries=carries,
     )
+
+
+async def put_on_a_branch(f: RiderPlanScene, repo: Path, touched: Sequence[str]) -> None:
+    """Give the host a real branch in *repo*, off a ``main`` that has every scene file, whose one commit rewrites *touched*."""
+    seed_repo(repo, RepoSeed(files=tuple((path, '# on main\n') for path in (A, B, C, D)), message='Initial'))
+    for path in touched:
+        (repo / path).write_text('# touched\n')
+    for command in (['checkout', '-q', '-b', f'task/{HOST}'], ['add', '-A'], ['commit', '-q', '-m', 'work']):
+        rc, _out, err = await run(['git', *command], cwd=repo)
+        assert rc == 0, err
+    f.wf.worktree = f.wf.git_ops.project_root = repo
+    f.wf.git_ops.own_delta_cut = AsyncMock(return_value=None)
+    f.wf.git_ops.get_files_touched_in_branch = _make_git_ops(repo).get_files_touched_in_branch
+
+
+async def planned(f: RiderPlanScene) -> WorkflowOutcome:
+    """One PLAN phase of the host."""
+    return await f.wf._plan()
+
+
+async def _executed() -> WorkflowOutcome:
+    return WorkflowOutcome.DONE
+
+
+async def reviewed(
+    f: RiderPlanScene, monkeypatch: pytest.MonkeyPatch, *,
+    execute: Callable[[], Awaitable[WorkflowOutcome]] = _executed,
+    reviews: Sequence[ReviewAggregation] = (CLEAN_REVIEW,),
+) -> WorkflowOutcome:
+    """The host's loop over the plan on disk, from *execute* and a VERIFY that succeeds at once, to the last of *reviews*."""
+    f.wf.plan = f.artifacts.stamp_plan_provenance(f.wf.session_id).to_json()
+    f.wf.git_ops.get_head_tree_hash = AsyncMock(return_value='tree')
+    monkeypatch.setattr(f.wf, '_execute_iterations', execute)
+    monkeypatch.setattr(f.wf, '_verify_debugfix_loop', AsyncMock(return_value=WorkflowOutcome.DONE))
+    monkeypatch.setattr(f.wf, '_review', AsyncMock(side_effect=reviews))
+    monkeypatch.setattr(f.wf, '_write_suggestions_to_memory', AsyncMock())
+    return await f.wf._execute_verify_review_loop()
 
 
 def offer_row(rider: int, rank: int, *, mode: str = 'observe') -> dict[str, Any]:

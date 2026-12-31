@@ -1,8 +1,7 @@
 """A host's carries against its plan: what ends one, and what stays (plans/followup-riders-prd.md §4.5).
 
-``TaskWorkflow`` over ``_rider_plan_scene.py`` at the points where a carry is judged: the review top,
-through ``_execute_verify_review_loop`` with EXECUTE and VERIFY stubbed, and the plan boundary, through
-``_plan``. The host's branch is a real one, so which files it touched is git's answer. Sketch rows 8, 9
+``_rider_plan_scene.py`` driven to the points where a carry is judged: the review top and the plan
+boundary. The host's branch is a real one, so which files it touched is git's answer. Sketch rows 8, 9
 and 10c, orchestrator half.
 """
 
@@ -15,12 +14,26 @@ from typing import Any
 from unittest.mock import AsyncMock
 
 import pytest
-from _git import run
-from _git_fixtures import seed_repo
-from _rider_plan_scene import HOST, A, B, C, RiderPlanScene, item_of, make_scene
+from _orch_helpers import mcp_tool_envelope
+from _rider_plan_scene import (
+    HOST,
+    PACKAGE_DEPTH,
+    R1,
+    R2,
+    R3,
+    A,
+    B,
+    C,
+    D,
+    RiderPlanScene,
+    item_of,
+    make_scene,
+    planned,
+    put_on_a_branch,
+    reviewed,
+)
 from shared.rider_ledger import RiderVerdictKind
 
-from orchestrator.artifacts import ReviewAggregation
 from orchestrator.config import RidersConfig
 from orchestrator.event_store import EventType
 from orchestrator.plan_riders import RiderAuthority, RiderVerdict, rider_verdicts
@@ -30,8 +43,6 @@ pytestmark = [pytest.mark.medium, pytest.mark.asyncio]
 
 #: Two riders outside the scene's held pool, so no offer of the same dispatch is about them.
 RIDER, OTHER = 8598, 8599
-D = 'pkg/src/pkg/d.py'
-CLEAN_REVIEW = ReviewAggregation(has_blocking_issues=False, blocking_issues=[], suggestions=[], reviews={})
 
 
 def host_step(status: str = 'done') -> dict[str, Any]:
@@ -49,17 +60,6 @@ def accepted(rider: int, *added_files: str) -> dict[str, Any]:
     ).to_dict()
 
 
-async def _branch_touching(repo: Path, files: Sequence[str]) -> None:
-    """A branch off ``main`` in *repo* whose one commit writes *files*."""
-    seed_repo(repo)
-    for path in files:
-        (repo / path).parent.mkdir(parents=True, exist_ok=True)
-        (repo / path).write_text('# touched\n')
-    for command in (['checkout', '-q', '-b', f'task/{HOST}'], ['add', '-A'], ['commit', '-q', '-m', 'work']):
-        rc, _out, err = await run(['git', *command], cwd=repo)
-        assert rc == 0, err
-
-
 async def _scene(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -70,28 +70,15 @@ async def _scene(
     **scene: Any,
 ) -> RiderPlanScene:
     """A host whose store carries *carried*, whose branch touched *touched*, and whose stamped plan is *plan*'s."""
-    f = make_scene(tmp_path, monkeypatch, **{'revalidation_skip_enabled': True, **scene})
+    f = make_scene(
+        tmp_path, monkeypatch, **{'revalidation_skip_enabled': True, 'lock_depth': PACKAGE_DEPTH, **scene},
+    )
     f.carries.files.update(carried)
     f.wf.task['details'] = f.carries.details
     f.wf.task['metadata']['followup_items'] = [item_of(rider).model_dump(mode='json') for rider in carried]
-    f.stage_stamped_plan(_task_text_fp=f.carries.text_fp, **plan)
-    repo = tmp_path / 'repo'
-    await _branch_touching(repo, touched)
-    f.wf.worktree = f.wf.git_ops.project_root = repo
-    f.wf.git_ops.own_delta_cut = AsyncMock(return_value=None)
+    f.stage_stamped_plan(**{'_task_text_fp': f.carries.text_fp, **plan})
+    await put_on_a_branch(f, tmp_path / 'repo', touched)
     return f
-
-
-async def _reviewed(f: RiderPlanScene, monkeypatch: pytest.MonkeyPatch) -> WorkflowOutcome:
-    """Run the host's loop from an EXECUTE and a VERIFY that succeed at once to a clean review."""
-    f.wf.plan = f.artifacts.stamp_plan_provenance(f.wf.session_id).to_json()
-    f.wf.git_ops.get_head_tree_hash = AsyncMock(return_value='tree')
-    for name, value in (
-        ('_execute_iterations', WorkflowOutcome.DONE), ('_verify_debugfix_loop', WorkflowOutcome.DONE),
-        ('_review', CLEAN_REVIEW), ('_write_suggestions_to_memory', None),
-    ):
-        monkeypatch.setattr(f.wf, name, AsyncMock(return_value=value))
-    return await f.wf._execute_verify_review_loop()
 
 
 def _released(f: RiderPlanScene) -> list[dict[str, Any]]:
@@ -128,7 +115,7 @@ class TestTheReviewTop:
         plan = {'steps': [host_step(), rider_step(RIDER, 'done')], '_riders': [accepted(RIDER)]}
         f = await _scene(tmp_path, monkeypatch, carried={RIDER: (A,)}, plan=plan)
 
-        assert await _reviewed(f, monkeypatch) is WorkflowOutcome.DONE
+        assert await reviewed(f, monkeypatch) is WorkflowOutcome.DONE
 
         assert f.carry_calls() == [_lookup(), _stamp(RIDER, deliverable=True)]
         assert _step_ids(f.plan()) == ['step-1', f'rider-{RIDER}']
@@ -148,7 +135,7 @@ class TestTheReviewTop:
 
         f.scheduler.dispatch_tool_replies['release_rider'] = release
 
-        assert await _reviewed(f, monkeypatch) is WorkflowOutcome.DONE
+        assert await reviewed(f, monkeypatch) is WorkflowOutcome.DONE
 
         [left] = plans_at_release
         assert _step_ids(left) == ['step-1']
@@ -165,7 +152,7 @@ class TestTheReviewTop:
         f = await _scene(tmp_path, monkeypatch, carried=CARRIES_ONE, plan=UNDONE)
         monkeypatch.setattr(f.wf, '_own_work_base', AsyncMock(return_value='0' * 40))
 
-        assert await _reviewed(f, monkeypatch) is WorkflowOutcome.DONE
+        assert await reviewed(f, monkeypatch) is WorkflowOutcome.DONE
 
         assert _step_ids(f.plan()) == ['step-1']
         assert f.plan()['files'] == [A, B, C]
@@ -176,7 +163,7 @@ class TestTheReviewTop:
     ) -> None:
         f = await _scene(tmp_path, monkeypatch, carried={RIDER: (A,)}, plan={'steps': [host_step()]})
 
-        assert await _reviewed(f, monkeypatch) is WorkflowOutcome.DONE
+        assert await reviewed(f, monkeypatch) is WorkflowOutcome.DONE
 
         assert f.carry_calls('release_rider') == [_release(RIDER, 'records_lost')]
         assert _released(f) == [{'host': HOST, 'rider': RIDER, 'reason': 'records_lost'}]
@@ -192,7 +179,7 @@ class TestTheReviewTop:
 
         f.scheduler.dispatch_tool_replies['release_rider'] = released_meanwhile
 
-        assert await _reviewed(f, monkeypatch) is WorkflowOutcome.DONE
+        assert await reviewed(f, monkeypatch) is WorkflowOutcome.DONE
 
         assert _step_ids(f.plan()) == ['step-1']
         assert _released(f) == []
@@ -203,7 +190,7 @@ class TestTheReviewTop:
         f = await _scene(tmp_path, monkeypatch, carried={}, plan={'steps': [host_step()]})
         before = f.plan()
 
-        assert await _reviewed(f, monkeypatch) is WorkflowOutcome.DONE
+        assert await reviewed(f, monkeypatch) is WorkflowOutcome.DONE
 
         assert f.carry_calls() == [_lookup()]
         assert f.plan()['steps'] == before['steps']
@@ -216,7 +203,7 @@ class TestTheReviewTop:
             tmp_path, monkeypatch, carried=CARRIES_ONE, plan=UNDONE, riders=RidersConfig(enabled=False),
         )
 
-        assert await _reviewed(f, monkeypatch) is WorkflowOutcome.DONE
+        assert await reviewed(f, monkeypatch) is WorkflowOutcome.DONE
 
         assert f.carry_calls('release_rider') == [_release(RIDER, 'steps_undone')]
 
@@ -227,7 +214,7 @@ class TestTheReviewTop:
         f = await _scene(tmp_path, monkeypatch, carried=CARRIES_ONE, plan=UNDONE)
         f.wf.task_id = 'df_task_12'
 
-        assert await _reviewed(f, monkeypatch) is WorkflowOutcome.DONE
+        assert await reviewed(f, monkeypatch) is WorkflowOutcome.DONE
 
         assert f.carry_calls() == []
         assert _step_ids(f.plan()) == ['step-1', f'rider-{RIDER}']
@@ -242,7 +229,7 @@ class TestTheReleasedHost:
         }
         f = await _scene(tmp_path, monkeypatch, carried=CARRIES_ONE | {OTHER: (A,)}, plan=plan)
 
-        await _reviewed(f, monkeypatch)
+        await reviewed(f, monkeypatch)
 
         assert f.wf.task['details'] == f'Riders: [{OTHER}]'
         assert f.wf.task['metadata']['followup_items'] == [item_of(OTHER).model_dump(mode='json')]
@@ -252,7 +239,7 @@ class TestTheReleasedHost:
     ) -> None:
         f = await _scene(tmp_path, monkeypatch, carried=CARRIES_ONE, plan=UNDONE)
 
-        await _reviewed(f, monkeypatch)
+        await reviewed(f, monkeypatch)
 
         assert f.wf.task['details'] == ''
         assert 'followup_items' not in f.wf.task['metadata']
@@ -265,23 +252,42 @@ class TestTheReleasedHost:
         }
         f = await _scene(tmp_path, monkeypatch, carried=CARRIES_ONE | {OTHER: (A,)}, plan=plan)
 
-        await _reviewed(f, monkeypatch)
+        await reviewed(f, monkeypatch)
 
         assert f.carries.files == {}
         assert f.plan()['_task_text_fp'] == f.wf.task['metadata']['plan_text_fp'] == f.carries.text_fp
+
+    async def test_an_unconfirmed_plan_takes_no_stamp_and_every_release_is_made(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """A raw edit in EXECUTE can leave one, and it stays unconfirmed until an architect's next pass."""
+        plan = UNDONE | {
+            'steps': [*UNDONE['steps'], rider_step(OTHER, 'pending')], '_riders': [accepted(RIDER, C), accepted(OTHER)],
+        }
+        f = await _scene(tmp_path, monkeypatch, carried=CARRIES_ONE | {OTHER: (A,)}, plan=plan)
+        carried_fp = f.carries.text_fp
+
+        async def edited() -> WorkflowOutcome:
+            f.artifacts.write_plan({key: value for key, value in f.plan().items() if key != '_finalized_at'})
+            return WorkflowOutcome.DONE
+
+        await reviewed(f, monkeypatch, execute=edited)
+
+        assert [row['rider'] for row in _released(f)] == [RIDER, OTHER]
+        assert f.plan()['_task_text_fp'] == carried_fp
 
     async def test_an_edit_made_meanwhile_stays_visible_as_drift(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
     ) -> None:
         f = await _scene(tmp_path, monkeypatch, carried=CARRIES_ONE, plan=UNDONE | {'_task_text_fp': 'tfp:older'})
 
-        await _reviewed(f, monkeypatch)
+        await reviewed(f, monkeypatch)
 
         assert f.plan()['_task_text_fp'] == 'tfp:older'
 
 
 def _error_reply(_arguments: dict[str, Any]) -> dict[str, Any]:
-    return {'jsonrpc': '2.0', 'id': 1, 'error': {'code': -32000, 'message': 'store is down'}}
+    return mcp_tool_envelope({'error': 'store is down', 'error_type': 'TaskmasterError'})
 
 
 def _unreachable(_arguments: dict[str, Any]) -> dict[str, Any]:
@@ -304,7 +310,7 @@ class TestAStoreThatFails:
         f.scheduler.dispatch_tool_replies[tool] = fail
 
         with caplog.at_level(logging.WARNING, logger='orchestrator.workflow'):
-            assert await _reviewed(f, monkeypatch) is WorkflowOutcome.DONE
+            assert await reviewed(f, monkeypatch) is WorkflowOutcome.DONE
 
         assert any(tool in record.getMessage() and 'store is down' in record.getMessage() for record in caplog.records)
         lookup_failed = tool == 'find_tasks_by_metadata'
@@ -324,7 +330,7 @@ class TestAStoreThatFails:
 
         f.scheduler.dispatch_tool_replies['release_rider'] = first_fails
 
-        assert await _reviewed(f, monkeypatch) is WorkflowOutcome.DONE
+        assert await reviewed(f, monkeypatch) is WorkflowOutcome.DONE
 
         assert [row['rider'] for row in _released(f)] == [OTHER]
 
@@ -337,21 +343,21 @@ class TestThePlanBoundary:
     ) -> None:
         f = await _scene(tmp_path, monkeypatch, carried={}, plan=UNDONE)
 
-        assert await f.wf._plan() is WorkflowOutcome.PLANNED
+        assert await planned(f) is WorkflowOutcome.PLANNED
 
         assert _step_ids(f.plan()) == ['step-1']
         assert f.plan()['files'] == [A, B]
         assert rider_verdicts(f.plan()) == ()
         assert f.carry_calls() == [_lookup()]
         assert _released(f) == []
-        assert len(f.offered()) == 2
+        assert [row['rider'] for row in f.offered()] == [R1, R2, R3]
 
     async def test_a_rider_with_steps_to_come_is_kept_and_not_deliverable(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
     ) -> None:
         f = await _scene(tmp_path, monkeypatch, carried=CARRIES_ONE, plan=UNDONE)
 
-        assert await f.wf._plan() is WorkflowOutcome.PLANNED
+        assert await planned(f) is WorkflowOutcome.PLANNED
 
         assert _step_ids(f.plan()) == ['step-1', f'rider-{RIDER}']
         assert [name for name, _arguments in f.scheduler.dispatch_tool_calls] == [
@@ -364,7 +370,7 @@ class TestThePlanBoundary:
     ) -> None:
         f = await _scene(tmp_path, monkeypatch, carried=CARRIES_ONE, plan=UNDONE | {'steps': [host_step('pending')]})
 
-        assert await f.wf._plan() is WorkflowOutcome.PLANNED
+        assert await planned(f) is WorkflowOutcome.PLANNED
 
         assert _released(f) == [{'host': HOST, 'rider': RIDER, 'reason': 'step_removed'}]
         assert {row['phase'] for row in f.rows(EventType.rider_released)} == {'plan'}
@@ -378,7 +384,7 @@ class TestThePlanBoundary:
         )
         f.artifacts.artifact_path('plan.json').unlink()
 
-        assert await f.wf._plan() is WorkflowOutcome.PLANNED
+        assert await planned(f) is WorkflowOutcome.PLANNED
 
         assert f.carry_calls('release_rider') == [_release(RIDER, 'records_lost')]
         assert f.scheduler.dispatch_tool_calls[-1][0] == 'apply_rider_verdicts'

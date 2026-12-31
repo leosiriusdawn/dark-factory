@@ -704,6 +704,7 @@ class TestTheCarriedHost:
         f.stage_stamped_plan(
             steps=[host_step, {**host_step, 'id': 'rider-8599', 'rider_id': 8599}], _riders=[earlier.to_dict()],
         )
+        f.carries.files[8599] = (A,)
 
         assert await f.wf._plan() is WorkflowOutcome.PLANNED
 
