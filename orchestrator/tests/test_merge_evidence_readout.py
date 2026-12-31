@@ -1133,6 +1133,30 @@ class TestLineageShadowSections:
             '    offer live_tip: 1',
         ]
 
+    def test_a_tip_refused_for_two_reasons_is_two_in_the_heading(self, tmp_path, capsys):
+        section = self.base_choice_section_of(
+            tmp_path, capsys,
+            (Chooser.OFFER, None, None, 'tip_dead', 'sha-n'),
+            (Chooser.CLAIM, 'mr-x', None, 'tip_vacated', 'sha-n'),
+        )
+        assert section[0] == '  refused a lineage-live tip: 2'
+
+    @pytest.mark.parametrize('changed', [
+        {'today_tip': 'sha-c'},
+        {'today_reason': 'tip_dead'},
+        {'lineage_tip': 'sha-d'},
+        {'lineage_owner': 'mr-d'},
+    ], ids=lambda changed: next(iter(changed)))
+    def test_disagreements_that_differ_in_one_part_are_two_in_the_heading(self, tmp_path, capsys, changed):
+        offered = BaseChoiceDifference(Chooser.OFFER, None, 'sha-a', 'live_tip', 'sha-b', 'mr-b')
+        dispatched = dataclasses.replace(offered, chooser=Chooser.DISPATCH, request_id='mr-x', **changed)
+        db = SeededDb.at(tmp_path)
+        for choice in (offered, dispatched):
+            db.shadow(W51, ShadowSite.BASE_CHOICE, ShadowFinding.DIFFERENCE, choice)
+
+        section = self.lineage_section_of(db, 'base choices that differ from the lineage tip', capsys)
+        assert section[0] == '  other differences: 2'
+
     def test_a_refusal_only_the_detector_met_is_no_base_decision(self, tmp_path, capsys):
         assert self.base_choice_section_of(
             tmp_path, capsys, (Chooser.DETECTOR, None, None, 'tip_dead', 'sha-n'),
