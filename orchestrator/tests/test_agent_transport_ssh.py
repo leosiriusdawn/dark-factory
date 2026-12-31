@@ -31,7 +31,7 @@ from shared.project_layout import agent_attempts_db, agent_transcripts_dir
 from shared.transcript import transcript_exists
 from shared.transcript_archive import durable_archive_path
 
-from orchestrator.agent_attempt_state import AttemptState, Owner
+from orchestrator.agent_attempt_state import AttemptState, LeasePolicy, Owner
 from orchestrator.agent_collection import CollectedAttempt
 from orchestrator.agent_execution import AttemptRefused, AttemptUnresolved
 from orchestrator.agent_host_ssh import host_binding
@@ -59,7 +59,7 @@ _CREDENTIAL = 'sk-ant-oat01-the-selected-credential'
 _PROMPT = 'Review the diff of the secret project.'
 _FAKE_STATE = Path('.task/fake-cli')
 #: No wait here is what is under test, so none may depend on how fast this host is.
-_PATIENT = TransportPolicy(heartbeat_secs=1.0, lease_secs=600.0, probe_secs=300.0)
+_PATIENT = LeasePolicy(transport=TransportPolicy(heartbeat_secs=1.0, lease_secs=600.0, probe_secs=300.0))
 
 
 @dataclass
@@ -76,13 +76,12 @@ class _Workstation:
 
     @property
     def ledger(self) -> AgentLedger:
-        return AgentLedger(agent_attempts_db(self.project))
+        return AgentLedger(agent_attempts_db(self.project), policy=_PATIENT)
 
     def transport(self) -> AgentTransport:
         """A new one, as after a restart of the orchestrator."""
         return AgentTransport.for_project(
-            self.project, ledger=self.ledger, deployed_sha=self.scene.deployed, code_checkout=self.scene.factory,
-            policy=_PATIENT)
+            self.project, ledger=self.ledger, deployed_sha=self.scene.deployed, code_checkout=self.scene.factory)
 
     async def run(self) -> CollectedAttempt:
         await self.ledger.acquire(self.work.spec, host_binding(self.work.target), slots=1)
