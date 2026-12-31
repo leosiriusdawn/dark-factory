@@ -31,8 +31,9 @@ from fused_memory.services.triage_evidence import (
     WorkState,
 )
 
-#: The gaps that are writes the journal or the store saw with no settled trial: each is an unreconciled write.
-RECONCILIATION_GAPS: Final = PER_WRITE_GAPS | {GapReason.RECEIPT_EXPIRED}
+#: The gaps that are writes the journal or the store saw with no settled trial: each is an unreconciled
+#: write. A write outside the epoch's scope is excluded, not unreconciled.
+RECONCILIATION_GAPS: Final = (PER_WRITE_GAPS - {GapReason.OUT_OF_SCOPE}) | {GapReason.RECEIPT_EXPIRED}
 #: The smallest sample whose nearest-rank p95 is not simply its maximum.
 MIN_P95_SAMPLES: Final = 20
 _P95: Final = Fraction(95, 100)

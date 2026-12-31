@@ -74,17 +74,21 @@ class GapReason(StrEnum):
     #: The journal row of an owed write with no trial does not decode, so the audit cannot tell
     #: what the write did.
     UNDECODABLE_JOURNAL_ROW = 'undecodable_journal_row'
+    #: A write in a project outside the epoch's frozen scope: it keeps its baseline filing and is
+    #: never a trial, so it is an exclusion, not a shortfall.
+    OUT_OF_SCOPE = 'out_of_scope'
 
 
 #: Offers the observer or the store saw that never became trials, each recorded once by its write_op_id.
 UNENROLLED_GAPS: frozenset[GapReason] = frozenset({
     GapReason.QUEUE_FULL, GapReason.HANDOFF_FULL, GapReason.OBSERVER_CLOSED, GapReason.LIFETIME_TAKEN,
+    GapReason.OUT_OF_SCOPE,
 })
 
 #: The writes the journal audit finds with no trial, recorded per write_op_id in the same unit as
 #: the watermark covering them.
 JOURNAL_AUDIT_GAPS: frozenset[GapReason] = frozenset({
-    GapReason.MISSING_OFFER, GapReason.INTERRUPTED, GapReason.UNDECODABLE_JOURNAL_ROW,
+    GapReason.MISSING_OFFER, GapReason.INTERRUPTED, GapReason.UNDECODABLE_JOURNAL_ROW, GapReason.OUT_OF_SCOPE,
 })
 
 #: Every gap counted once per write_op_id, never as a bare count.

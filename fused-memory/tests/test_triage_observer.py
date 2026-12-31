@@ -137,6 +137,7 @@ def _observer(
     kwargs.setdefault('clock', SettableClock())
     kwargs.setdefault('read_deadline_s', 1.0)
     kwargs.setdefault('settle_grace', timedelta(minutes=10))
+    kwargs.setdefault('scope_of', frozen_over(PROJECT))
     return TriageObserver(store, parent_reader=reader, journal=journal, **kwargs)
 
 

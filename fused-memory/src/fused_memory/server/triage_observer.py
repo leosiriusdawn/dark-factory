@@ -5,7 +5,9 @@ a synchronous, never-raising put into a bounded in-memory handoff; a drainer
 task re-reads the write's final parent and enrolls the trial in
 ``services/triage_store.py::TriageStore`` (``plans/write-triage-shadow-prd.md``
 §1 population and writer, §4 evidence, §6 the 128-slot handoff and counted
-gaps). A dropped write carries its write_op_id into the store, and close
+gaps). Only a write in a project the live epoch was frozen over becomes a
+trial; one in any other project is counted once as OUT_OF_SCOPE (§5
+exclusions). A dropped write carries its write_op_id into the store, and close
 records every write the observer still owns, so each is counted once and never
 also as a missing offer. Logs carry ids and enum values only, never note
 text. Starting, supervising and stopping the observer in the server's
@@ -111,6 +113,8 @@ logger = logging.getLogger(__name__)
 
 #: ``parent_reader(project_id, memory_id)``: the record as it stands now, or ``None`` when absent.
 ParentReader = Callable[[str, str], Awaitable[TargetRecord | None]]
+#: ``scope_of(epoch_id)``: the projects that epoch was frozen over, or ``None`` before it has a freeze.
+ScopeReader = Callable[[str], Awaitable[frozenset[str] | None]]
 
 HANDOFF_CAPACITY = 128
 #: Dropped write_op_ids buffered for the store; past this a drop is counted in status() only.
@@ -196,6 +200,18 @@ class ScoreSummary:
     preempted: int = 0
     #: Treated trials the live writer decides, ended with no verdict because none was reported.
     live_unrecorded: int = 0
+
+
+@dataclass(frozen=True, slots=True)
+class _LiveEpoch:
+    """An epoch that enrolls trials, with the project scope it was frozen over."""
+
+    epoch: EpochState
+    scope: frozenset[str]
+
+    def excludes(self, project_id: str | None) -> bool:
+        """Whether *project_id* is outside the scope; a write that names no project cannot be shown to be."""
+        return project_id is not None and project_id not in self.scope
 
 
 @dataclass(frozen=True, slots=True)
@@ -314,6 +330,7 @@ class TriageObserver:
         *,
         parent_reader: ParentReader,
         journal: WriteJournal,
+        scope_of: ScopeReader,
         clock: Callable[[], datetime] = _utc_now,
         handoff_capacity: int = HANDOFF_CAPACITY,
         read_deadline_s: float = 2.0,
@@ -331,6 +348,7 @@ class TriageObserver:
         self._store = store
         self._parent_reader = parent_reader
         self._journal = journal
+        self._scope_of = scope_of
         self._clock = clock
         self._read_deadline_s = read_deadline_s
         self._settle_grace = settle_grace
@@ -609,14 +627,27 @@ class TriageObserver:
             return
         await self._store.count_redirects(epoch.epoch_id, notice.ids)
 
+    async def _live_epoch(self) -> _LiveEpoch | None:
+        """The current epoch while it enrolls trials; None when there is none, or it is armed but not frozen yet."""
+        epoch = await self._store.current_epoch()
+        if epoch is None or epoch.phase not in TRIAL_PHASES:
+            return None
+        scope = await self._scope_of(epoch.epoch_id)
+        return None if scope is None else _LiveEpoch(epoch, scope)
+
     async def _process(self, notice: _Offered) -> None:
         # Other writes' drops: a fault recording them leaves them buffered, never costs this notice its trial.
         await self._counted_flush('drain')
-        epoch = await self._store.current_epoch()
-        if epoch is None or epoch.phase not in TRIAL_PHASES:
+        live = await self._live_epoch()
+        if live is None:
             self._offers[OfferOutcome.NO_LIVE_EPOCH] += 1
             return
-        capture = notice.capture
+        epoch, capture = live.epoch, notice.capture
+        if live.excludes(capture.project_id):
+            await self._store.record_unenrolled(
+                epoch.epoch_id, GapReason.OUT_OF_SCOPE, (notice.write_op_id,), notice.at,
+            )
+            return
         target_state, target = await self._read_target(capture)
         child_sha256 = text_sha256(capture.content)
         pair = None

@@ -23,11 +23,13 @@ import openai
 from _triage_observer_fixtures import (
     CHILD_TEXT,
     PARENT_TEXT,
+    PROJECT,
     T0,
     ParentReader,
     SettableClock,
     attach_decision,
     capture,
+    frozen_over,
     journal_intent,
     journal_write_op,
     open_journal,
@@ -126,7 +128,7 @@ async def worker_rig(
     journal = await open_journal(tmp_path / 'journal')
     reader = ParentReader()
     observer = TriageObserver(
-        store, parent_reader=reader, journal=journal, clock=clock,
+        store, parent_reader=reader, journal=journal, scope_of=frozen_over(PROJECT), clock=clock,
         read_deadline_s=1.0, settle_grace=settle_grace,
     )
     observer.start()

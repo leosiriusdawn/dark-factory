@@ -470,8 +470,8 @@ class World:
         if self._parked_handoff is None:
             return controller.observer
         return TriageObserver(
-            controller.store, parent_reader=mem0_parent_reader(self.service), journal=journal, clock=self.clock,
-            handoff_capacity=self._parked_handoff,
+            controller.store, parent_reader=mem0_parent_reader(self.service), journal=journal,
+            scope_of=controller.control.project_scope, clock=self.clock, handoff_capacity=self._parked_handoff,
         )
 
     async def close(self) -> None:
