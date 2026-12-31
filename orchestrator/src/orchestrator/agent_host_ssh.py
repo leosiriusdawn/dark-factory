@@ -20,6 +20,7 @@ def agent_ssh_options(name: str, host: AgentHost) -> tuple[str, ...]:
         f'HostKeyAlias={alias}',
         f'KnownHostsCommand=/bin/echo {alias} {host.host_key}',
         'UpdateHostKeys=no',
+        'VerifyHostKeyDNS=no',
         # A master already open for the same alias would skip the key check.
         'ControlMaster=no',
         'ControlPath=none',

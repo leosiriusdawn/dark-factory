@@ -157,6 +157,18 @@ async def test_the_links_options_reach_the_push_and_the_ensure_word_for_word(sce
 
 
 @pytest.mark.asyncio
+async def test_no_ssh_command_of_the_operators_replaces_the_links_options(scene: _Scene, monkeypatch):
+    monkeypatch.setenv('GIT_SSH_COMMAND', 'false')
+    monkeypatch.setenv('GIT_SSH_VARIANT', 'simple')
+    link = dataclasses.replace(scene.deployment.link, options=(*SSH_BASE_OPTS, *_PINNED))
+
+    await dataclasses.replace(scene.deployment, link=link).publish()
+
+    [push] = scene.ssh_calls()
+    assert push[:len(link.options)] == list(link.options)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(('refusal', 'kind'), [
     ((255, _CONNECT_REFUSED), 'transport'),
     ((70, 'ensure-gate: fresh gate failed its handshake'), 'gate'),
@@ -185,6 +197,7 @@ async def test_an_unreadable_ensure_reply_is_gate(scene: _Scene):
     assert excinfo.value.kind == 'gate'
 
 
+@pytest.mark.timing(reason='the client-side bound on a push or an ensure is the behaviour under test')
 @pytest.mark.asyncio
 @pytest.mark.parametrize('operation', ['publish', 'ensure'])
 async def test_a_command_that_never_returns_is_gate(scene: _Scene, monkeypatch, operation: str):
@@ -248,3 +261,10 @@ def test_an_option_holding_spaces_survives_gits_shell():
     flag, value = git_ssh_config(_PINNED)
     assert flag == '-c'
     assert shlex.split(value.removeprefix('core.sshCommand=')) == ['ssh', *_PINNED]
+
+
+@pytest.mark.asyncio
+async def test_a_program_that_is_not_there_is_an_oserror():
+    """Callers class a local spawn failure as transport, which an exit status would not be."""
+    with pytest.raises(FileNotFoundError, match='no-such-program'):
+        await run_captured(['no-such-program'])

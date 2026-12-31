@@ -7,6 +7,7 @@ configuration it would use and contacts nothing.
 from __future__ import annotations
 
 import shlex
+from pathlib import Path
 
 import pytest
 from shared.testing_own_time import run_on_own_time
@@ -20,6 +21,25 @@ pytestmark = pytest.mark.medium
 _HOST_KEY = 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIBoxBoxBoxBoxBoxBoxBoxBoxBoxBoxBoxBoxBoxBox'
 
 _CHILD_OWN_TIME_BUDGET_SECS = 60.0
+
+# An operator's ssh config asking for the opposite of every option under test.
+_CONTRARY_CONFIG = """\
+Host *
+    StrictHostKeyChecking no
+    VerifyHostKeyDNS yes
+    UserKnownHostsFile /home/op/.ssh/known_hosts
+    GlobalKnownHostsFile /etc/ssh/ssh_known_hosts
+    HostKeyAlias another
+    KnownHostsCommand /bin/echo another key
+    UpdateHostKeys yes
+    ControlMaster auto
+    ControlPath /tmp/master-%C
+    BatchMode no
+    ForwardAgent yes
+    ForwardX11 yes
+    LocalForward 8000 localhost:8000
+    RequestTTY force
+"""
 
 
 def _printed_by(argv: list[str]) -> str:
@@ -44,9 +64,11 @@ def link() -> SshLink:
 
 
 @pytest.fixture
-def effective(link: SshLink) -> dict[str, str]:
-    """What the ssh client makes of the link's options."""
-    printed = _printed_by(['ssh', '-G', '-F', '/dev/null', *link.options, link.ssh_host])
+def effective(link: SshLink, tmp_path: Path) -> dict[str, str]:
+    """What the ssh client makes of the link's options over an operator's contrary ones."""
+    config = tmp_path / 'ssh_config'
+    config.write_text(_CONTRARY_CONFIG)
+    printed = _printed_by(['ssh', '-G', '-F', str(config), *link.options, link.ssh_host])
     return dict(line.split(' ', 1) for line in printed.splitlines() if ' ' in line)
 
 
@@ -58,6 +80,7 @@ def test_only_the_rosters_key_identifies_the_host(effective: dict[str, str]):
     assert effective['userknownhostsfile'] == '/dev/null'
     assert effective['globalknownhostsfile'] == '/dev/null'
     assert effective['updatehostkeys'] in ('no', 'false')
+    assert effective['verifyhostkeydns'] in ('no', 'false')
 
     assert _printed_by(shlex.split(effective['knownhostscommand'])) == f'{alias} {_HOST_KEY}\n'
 
@@ -74,6 +97,7 @@ def test_nothing_is_forwarded_and_nobody_is_prompted(effective: dict[str, str]):
     assert effective['forwardagent'] == 'no'
     assert effective['forwardx11'] == 'no'
     assert effective['clearallforwardings'] == 'yes'
+    assert 'localforward' not in effective
     assert effective['requesttty'] in ('no', 'false')
 
 

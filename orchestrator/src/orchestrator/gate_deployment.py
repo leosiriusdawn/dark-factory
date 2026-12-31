@@ -11,9 +11,12 @@ is for.
 from __future__ import annotations
 
 import asyncio
+import errno
 import logging
+import os
 import posixpath
 import shlex
+import shutil
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -61,6 +64,9 @@ REFUSED_PUSH_RETRY_DELAY_SECS: float = 1.0
 # How much of a failed command's stderr is kept: the cause is at the end.
 _STDERR_TAIL_CHARS = 1500
 
+# git prefers these to the core.sshCommand that carries a link's options.
+_WITHOUT_AMBIENT_GIT_SSH = ('env', '-u', 'GIT_SSH_COMMAND', '-u', 'GIT_SSH_VARIANT')
+
 
 async def run_captured(
     argv: list[str],
@@ -76,16 +82,23 @@ async def run_captured(
     so a timed-out ``git push`` takes its ssh with it.  ``bounded=False``
     because every caller imposes its own deadline and pushes are long-lived.
     ``pin_c_locale=False`` because the child must see the dispatcher's own
-    environment: ssh forwards ``LANG``/``LC_*`` to the remote host.  A missing
-    binary or ``cwd`` surfaces as a raw ``FileNotFoundError``, which callers
-    class as transport.
+    environment: ssh forwards ``LANG``/``LC_*`` to the remote host.  Only an
+    ssh command meant for git is withheld from it.  A missing binary or
+    ``cwd`` surfaces as a raw ``FileNotFoundError``, which callers class as
+    transport.
     """
-    result = await run_git(argv, cwd, bounded=False, pin_c_locale=False)
+    if shutil.which(argv[0]) is None:
+        # env would report it as an exit status, which reads as an answer.
+        raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), argv[0])
+    result = await run_git([*_WITHOUT_AMBIENT_GIT_SSH, *argv], cwd, bounded=False, pin_c_locale=False)
     return (result.returncode, result.stdout, result.stderr)
 
 
 def git_ssh_config(options: Sequence[str]) -> tuple[str, str]:
-    """The ``git -c`` global option making git's own ssh transport use *options*."""
+    """The ``git -c`` global option making git's own ssh transport use *options*.
+
+    ``GIT_SSH_COMMAND`` overrides it, so git must be run through :func:`run_captured`.
+    """
     return ('-c', f'core.sshCommand={shlex.join(["ssh", *options])}')
 
 
