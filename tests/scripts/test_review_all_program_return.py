@@ -391,6 +391,12 @@ def test_a_landed_carrier_is_no_contradiction(tmp_path: Path) -> None:
     assert check.ok, check.rejections
 
 
+def test_a_carrier_parked_under_the_legacy_true_is_no_contradiction(tmp_path: Path) -> None:
+    check = _validate_on(_edited_store(tmp_path, _carrier_status('merge-deferred', hold=True)),
+                         _text('S1.decompose.json'))
+    assert check.ok, check.rejections
+
+
 def test_a_carrier_absent_from_the_store_is_a_contradiction(reader: Any) -> None:
     text = _mutated('S1.decompose.json', _set('carrier', 999))
     reasons = _contradictions(_validate(text, reader, AUTHORED))['carrier']
@@ -400,6 +406,7 @@ def test_a_carrier_absent_from_the_store_is_a_contradiction(reader: Any) -> None
 @pytest.mark.parametrize(('status', 'hold'), [
     ('pending', True), ('merge-deferred', None), ('merge-deferred', False),
     ('merge-deferred', 'true'), ('merge-deferred', 1),
+    ('merge-deferred', {'holder': 'S1 seat', 'reason': 'lands the S1 PRD family'}),
 ])
 def test_an_unparked_carrier_is_a_contradiction(
     tmp_path: Path, status: str, hold: object,

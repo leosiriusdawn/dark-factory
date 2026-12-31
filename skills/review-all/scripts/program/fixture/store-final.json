@@ -438,7 +438,11 @@
           "plans/review-all-fixture-s1-prd.capability-manifest.md",
           "plans/review-all-fixture-s1-prd.capability-manifest.yaml"
         ],
-        "merge_carrier_hold": true
+        "merge_carrier_hold": {
+          "holder": "review-all S1 decompose seat",
+          "since": "2026-10-19T09:00:00+00:00",
+          "reason": "lands the review-all-fixture-s1-prd PRD family"
+        }
       }
     },
     {
@@ -455,7 +459,11 @@
           "plans/review-all-fixture-s2-prd.capability-manifest.md",
           "plans/review-all-fixture-s2-prd.capability-manifest.yaml"
         ],
-        "merge_carrier_hold": true
+        "merge_carrier_hold": {
+          "holder": "review-all S2 decompose seat",
+          "since": "2026-10-19T09:00:00+00:00",
+          "reason": "lands the review-all-fixture-s2-prd PRD family"
+        }
       }
     },
     {
