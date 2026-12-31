@@ -484,7 +484,7 @@ def _drop_unrecovered(tables: _Tables, recovered: Collection[str]) -> None:
 
 
 # ---------------------------------------------------------------------------
-# The changes: each is one row, written and then applied by the one transition
+# The changes: each is one row, decoded, written and then applied
 # ---------------------------------------------------------------------------
 
 
@@ -839,11 +839,6 @@ def read_change_row(data: object) -> ChangeRow:
     return _decode_change(data).read()
 
 
-def _apply(tables: _Tables, row: Mapping[str, Any]) -> None:
-    """The one transition: live changes and the rebuild's replay both go through it (R1)."""
-    _decode_change(row).apply(tables)
-
-
 def _replay(tables: _Tables, tail: Sequence[Mapping[str, Any]]) -> tuple[int, int]:
     """Apply each decodable tail row; returns (rows applied, rows skipped)."""
     applied = skipped = 0
@@ -1117,9 +1112,11 @@ class BatchState:
             self.unclear(cleared, red_set=red_set, scanning=scanning)
 
     def _commit(self, change: _Change) -> None:
+        """Apply *change* as replay will, decoded from its row (R1), and decode first so a refused row is never written."""
         row = change.to_row()
+        decoded = _decode_change(row)
         self._write(EventType.merge_batch_state, row)
-        _apply(self._tables, row)
+        decoded.apply(self._tables)
         self._changes_since_checkpoint += 1
         if self._changes_since_checkpoint >= self._settings.checkpoint_every:
             self._checkpoint()
