@@ -49,8 +49,12 @@ membership once, renders its changed ops and takes the snapshot of both. A
 run asks about exactly those members, and its closing snapshot reports them,
 so a trial settled mid-run waits for the next run.
 
-:func:`run_audit` is one bounded run of the queue: it refuses before calling
-on any refusal but an incomplete membership, withdraws the open receipts of
+:func:`run_audit` is one bounded run. In a BASELINE epoch, which has no
+audited separation, it proves both readers live on a synthetic pair
+(``maintenance/triage_reader_proof.py``) and surveys nothing.
+
+In an audited phase it is one run of the queue: it refuses before calling on
+any refusal but an incomplete membership, withdraws the open receipts of
 questions that left the membership (a member whose pair is gone), enrolls
 every askable member's questions as receipts, renders each earlier record
 once, then asks the due questions one request at a time, MEMBERSHIP before
@@ -58,16 +62,16 @@ HARM before RENDERED, in item-id order. Only a key the ledger holds is asked:
 one shed at ``pending_capacity`` waits for a later run. An answer fault
 (malformed, incomplete, invalid evidence) is retried in later runs up to
 ``answer_fault_limit``, then the key is exhausted and its answer left
-unresolved. A
-RENDERED answer is due again when its earlier record's worst rendering changed.
-A route fault (a 429, a timeout, a refused key, a drifted model) is recorded
-on the route and sheds that reader's remaining work for the run, so a route
-that reopens takes one probe first. A plan-billed route's 429 (PLAN_CAPPED) is
-the plan's cap, so it is deferred instead: no reading is recorded and the item
-stays due, and the route backs off without counting toward its latch. The daily
-cap and the wall deadline end the run. Every run leaves a heartbeat with its
-:class:`RunOutcome`, even when disabled. Nothing here writes ``link_heal.db``
-or the rollout store, and no note text, prompt or reply is logged.
+unresolved. A RENDERED answer is due again when its earlier record's worst
+rendering changed. A route fault (a 429, a timeout, a refused key, a drifted
+model) is recorded on the route and sheds that reader's remaining work for the
+run, so a route that reopens takes one probe first. A plan-billed route's 429
+(PLAN_CAPPED) is the plan's cap, so it is deferred instead: no reading is
+recorded and the item stays due, and the route backs off without counting
+toward its latch. The daily cap and the wall deadline end the run. Every run
+leaves a heartbeat with its :class:`RunOutcome`, even when disabled. Nothing
+here writes ``link_heal.db`` or the rollout store, and no note text, prompt or
+reply is logged.
 """
 
 from __future__ import annotations
@@ -108,6 +112,7 @@ from fused_memory.maintenance.triage_audit_render import (
     span_visibility,
     worst_rendering,
 )
+from fused_memory.maintenance.triage_reader_proof import prove_readers, synthetic_rendering
 from fused_memory.maintenance.triage_readers import (
     ModelFamily,
     Question,
@@ -823,12 +828,7 @@ async def audit_snapshot(
     :func:`render_separations` report of that membership; ``None`` refuses a
     snapshot that has changed ops (RENDERINGS_ABSENT).
     """
-    refusals: set[AuditRefusal] = set()
-    if epoch.policy_digest != expected.policy_digest:
-        refusals.add(AuditRefusal.DRIFT_POLICY)
-    if await asyncio.to_thread(questions_digest) != expected.questions_digest:
-        refusals.add(AuditRefusal.DRIFT_QUESTIONS)
-
+    refusals = await _configured_drift(epoch, expected)
     if membership is None:
         refusals.add(AuditRefusal.STORE_UNAVAILABLE)
     elif not membership.complete:
@@ -874,6 +874,16 @@ async def audit_snapshot(
         lineage=reader_lineage(),
         queue=view.queue,
     )
+
+
+async def _configured_drift(epoch: EpochState, expected: AuditExpectations) -> set[AuditRefusal]:
+    """Where *epoch*'s policy and the frozen questions on disk differ from what the audit was configured with."""
+    drift: set[AuditRefusal] = set()
+    if epoch.policy_digest != expected.policy_digest:
+        drift.add(AuditRefusal.DRIFT_POLICY)
+    if await asyncio.to_thread(questions_digest) != expected.questions_digest:
+        drift.add(AuditRefusal.DRIFT_QUESTIONS)
+    return drift
 
 
 def _render_refusals(renders: RenderReport | None, renderer_version: int) -> set[AuditRefusal]:
@@ -1042,7 +1052,8 @@ def _rendering_facts(
 # One bounded run.
 # ---------------------------------------------------------------------------
 
-#: The phases whose separations are audited (PRD §4: "in shadow and canary", and on).
+#: The phases whose separations are audited (PRD §4: "in shadow and canary", and on). A BASELINE
+#: epoch has none to audit: its run proves the readers instead (``maintenance/triage_reader_proof.py``).
 AUDITED_PHASES: Final = frozenset({Phase.SHADOW, Phase.CANARY, Phase.FULL})
 #: A refusal that makes any reader call pointless or unsafe. An incomplete membership is not one:
 #: in a live epoch some verdict is nearly always pending, and the members already known can be asked.
@@ -1051,7 +1062,7 @@ _QUESTION_ORDER: Final[Mapping[Question, int]] = {
     Question.MEMBERSHIP: 0, Question.HARM: 1, Question.RENDERED: 2,
 }
 _COUNT_KEYS: Final = (
-    'calls', 'readings', 'faults', 'plan_capped', 'enrolled', 'shed', 'withdrawn', 'skipped', 'unrouted',
+    'calls', 'readings', 'faults', 'plan_capped', 'enrolled', 'shed', 'withdrawn', 'skipped', 'unrouted', 'proven',
 )
 
 
@@ -1079,13 +1090,14 @@ class AuditDeps:
 class RunReport:
     """One run's outcome, its counts and the snapshot it left; text-free.
 
-    ``epoch_id`` names the epoch the run audited; it is ``None`` when the run
-    reached no audited epoch (DISABLED, IDLE, an unreadable rollout store, or
-    a cut before the epoch was read). A run its wall bound cut (DEADLINE)
-    took no closing snapshot: it still names its epoch, but its ``snapshot``
-    is ``None`` and so its record's ``decisive`` is ``None``. A DEADLINE run
-    that stopped before a call it could not finish in time took its closing
-    snapshot, as a finished run does.
+    ``epoch_id`` names the epoch the run audited, or whose readers it proved
+    in BASELINE; it is ``None`` when the run reached no live epoch (DISABLED,
+    IDLE, an unreadable rollout store, or a cut before the epoch was read). A
+    BASELINE run takes no snapshot. Nor does a run its wall bound cut
+    (DEADLINE): it still names its epoch, but its ``snapshot`` is ``None`` and
+    so its record's ``decisive`` is ``None``. A DEADLINE run that stopped
+    before a call it could not finish in time took its closing snapshot, as a
+    finished run does.
     """
 
     run_id: str
@@ -1111,7 +1123,7 @@ class _Progress:
     """What a run has learnt so far, held outside its wall bound so a run the bound cuts still reports it."""
 
     counts: Counter[str] = field(default_factory=lambda: Counter(dict.fromkeys(_COUNT_KEYS, 0)))
-    #: The epoch under audit, once the run has read it and found it in an audited phase.
+    #: The epoch under audit, once the run has read it and found it live.
     epoch_id: str | None = None
 
     def report(self, run_id: str, outcome: RunOutcome, **fields: Any) -> RunReport:
@@ -1188,6 +1200,11 @@ async def _run(
             epoch = await deps.store.current_epoch()
     except (TriageStoreUnavailable, TimeoutError):
         return report(RunOutcome.REFUSED, refusals=frozenset({AuditRefusal.STORE_UNAVAILABLE}))
+    calls = ReaderCalls(deps.audit_ledger, deps.routes, deps.calls, deps.clock, deadline, counts)
+    if epoch is not None and epoch.phase is Phase.BASELINE:
+        progress.epoch_id = epoch.epoch_id
+        outcome, refusals = await _prove_baseline_readers(deps, epoch, calls)
+        return report(outcome, refusals=refusals)
     if epoch is None or epoch.phase not in AUDITED_PHASES:
         return report(RunOutcome.IDLE)
     progress.epoch_id = epoch.epoch_id
@@ -1210,7 +1227,6 @@ async def _run(
 
     readings = await asyncio.to_thread(deps.audit_ledger.readings, epoch.epoch_id)
     work = _work(askable, readings, renders, held=enrolled.askable)
-    calls = ReaderCalls(deps.audit_ledger, deps.routes, deps.calls, deps.clock, deadline, counts)
     outcome = await _drain(deps, epoch, work, calls) if work else RunOutcome.IDLE
     # Taken again for the drain's readings; membership and renderings stay the survey's (see survey_epoch).
     after = await audit_snapshot(
@@ -1218,6 +1234,22 @@ async def _run(
         expected=deps.expected, now=deps.clock(), renders=renders, read_timeout=deps.read_timeout,
     )
     return report(outcome, refusals=after.refusals, snapshot=after)
+
+
+async def _prove_baseline_readers(
+    deps: AuditDeps, epoch: EpochState, calls: ReaderCalls,
+) -> tuple[RunOutcome, frozenset[AuditRefusal]]:
+    """What a BASELINE *epoch*'s run does; it is REFUSED before any call on drift, no route or no rendering."""
+    if drift := await _configured_drift(epoch, deps.expected):
+        return RunOutcome.REFUSED, frozenset(drift)
+    if not deps.routes:
+        return RunOutcome.REFUSED, frozenset()
+    try:
+        rendering = await synthetic_rendering(deps.renderer, text_cap=deps.text_cap)
+    except RenderRefused as refused:
+        renders = RenderReport(refusal=refused.reason)
+        return RunOutcome.REFUSED, frozenset(_render_refusals(renders, deps.expected.renderer_version))
+    return await prove_readers(calls, epoch.epoch_id, rendering), frozenset()
 
 
 @dataclass(frozen=True)
