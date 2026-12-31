@@ -1381,19 +1381,28 @@ of the promoted task that depends on it.
 
 **Guards.** `followup_hold.py::register_promotion_guard` adds a function
 that every promotion consults with the live row, the cause and the ref. A
-`PromotionDeferral {guard, reason}` answer leaves that task held, journals
+`PromotionDeferral {guard, reason, stamp}` answer leaves that task held, journals
 `followup_promotion_deferred {task_id, by, ref, guard, reason}` and promotes
-none of its dependencies. A guard that raises counts as a deferral, with
+none of its dependencies. `stamp` is optional metadata the guard wants kept
+on the task it defers: the promotion writes it in the same lock, and it
+appears in no event. A guard that raises counts as a deferral, with
 `guard` its name and `reason` naming the exception, so a faulty guard keeps
 its task held instead of failing the trigger. A human removal that a guard
 defers returns error `followup_promotion_deferred` with the guard and
-reason, and writes nothing. None is registered by default. A caller outside
+reason, and writes nothing. The server registers one guard at start,
+`rider_carry.py::rider_promotion_guard` (`guard: rider`). While a host carries
+the task (`rider_of`, §8) it defers every cause but `human` and `rider`, and
+stamps the first one it defers on `rider_ledger.deferred_promotion`. The
+release of that carry applies it. A caller outside
 the interceptor passes `TaskInterceptor.hold_emit(project_root)` as the
 `emit` every promotion function takes, so its events are journaled like the
 interceptor's own.
 
 `by` is one of `dependent`, `citation`, `combine`, `pack`, `rider` or
-`human`; the packer and riders call `followup_hold.py::promote` themselves.
+`human`. The packer calls `followup_hold.py::promote` itself, and so does the
+release of a carried rider, with the cause the guard deferred. A rider that
+lands with its host is not promoted through `promote`: the write that closes it
+also records `by: rider`, with `ref` the host.
 Held does not expire: there is no age-out (decision 15).
 
 #### The path hold (`holders.path_holds`)
@@ -2569,7 +2578,7 @@ it.
 | `related_memory_ids` | the recon Stage 1/2 prompts (`fused-memory/src/fused_memory/reconciliation/prompts/`) | none in code | The memory ids the originating finding cites. Corpus dominance, `esc-3796-1` (below). |
 | `related_tasks` | authors (LLM prose convention) | none in code | Related tasks. Tier-B canonical; corpus dominance, `esc-3796-1`; blessed rather than typed or retired (Known gaps). |
 | `review_suggestions_not_filed` | `orchestrator/src/orchestrator/workflow.py::TaskWorkflow._note_unfiled_suggestions` | the same | Review suggestions the workflow did not file; shape `orchestrator/src/orchestrator/review_suggestions/not_filed.py::UnfiledSuggestion`. |
-| `rider_of` | `fused-memory/src/fused_memory/middleware/rider_carry.py`, only | `orchestrator/src/orchestrator/riders.py::offerable`, `fused-memory/src/fused_memory/middleware/pack_sweep.py` | The id of the host task that carries this held follow-up, an int; absent when no host does (below). |
+| `rider_of` | `fused-memory/src/fused_memory/middleware/rider_carry.py`, only | `orchestrator/src/orchestrator/riders.py::offerable`, `orchestrator/src/orchestrator/workflow.py::TaskWorkflow._reconcile_rider_carry`, and `pack_sweep.py`, `cancel_children_gate.py` and the combine in `task_interceptor.py` under `fused-memory/src/fused_memory/middleware/` | The id of the host task that carries this held follow-up, an int; absent when no host does (below). |
 | `source` | every filer (`agent-followup`, `prd-decomposition`, `review-all`, ...) | `fused-memory/src/fused_memory/middleware/followup_hold.py::filed_as_followup` | The channel the task was filed through. |
 | `source_finding_id` | authors (LLM prose convention) | none in code | The finding the task was spawned from. Tier-B canonical; corpus dominance, `esc-3796-1` (below). |
 | `spawn_context` | follow-up and sweep filers, e.g. `orchestrator/src/orchestrator/review_suggestions/curator_intake.py`, `orchestrator/src/orchestrator/flake_ledger.py` | `fused-memory/src/fused_memory/middleware/followup_hold.py::filed_as_followup`, `fused-memory/src/fused_memory/middleware/task_interceptor.py::TaskInterceptor._build_candidate` | What spawned the filing (`agent_followup`, `review_suggestions`, ...). |
@@ -2759,9 +2768,12 @@ slice (`shared/src/shared/rider_ledger.py::RiderLedger`, cardinality dict)
 and a row of `shared/src/shared/task_metadata.py::SLICES`, so every process
 that parses metadata validates it. It is machine-written only, and
 deliberately not Tier-A blessed. Its one writer is
-`fused-memory/src/fused_memory/middleware/rider_carry.py`, reached through the
-`apply_rider_verdicts` verb, which the orchestrator harness calls and every
-recon stage is denied. Its fields:
+`fused-memory/src/fused_memory/middleware/rider_carry.py`. The host's own `done`
+or `cancelled` write and the carry sweep reach it inside fused-memory. The verbs
+`apply_rider_verdicts`, `stamp_rider_deliverability` and `release_rider` reach
+it from outside: the orchestrator harness calls all three, an operator may call
+`release_rider` (`OPERATIONS.md` §"Follow-up riders"), and every recon stage is
+denied them. Its fields:
 
 - `offers`, `last_host` and `last_offered_at` count each offer, in every
   `riders.mode` (`observe`, `shadow` and `offer`). In `observe` and `shadow`
@@ -2772,8 +2784,19 @@ recon stage is denied. Its fields:
 - `carried_at` and `merged_keys` are stamped in `offer` mode when a host
   accepts the rider: when the carry began, and the item keys it added to the
   host's `followup_items`. `merged_keys` is absent when it added none.
-- `deliverable_at` and `deferred_promotion` are written by the carry's close
-  and its promotion guard (γ, task 8440).
+- `waited_on_host` is `true` when the rider already depended on the host before
+  the carry, and absent otherwise. Ending the carry then leaves that edge.
+- `deliverable_at` is when the harness last found every step of the rider done.
+  A rider without it is released when its host lands, not closed.
+- `deferred_promotion` (`{by, ref, at, guard}`) is the first promotion the rider
+  guard held back during the carry (§3.4).
+- `releases` and `last_release_reason` count the carries that ended without the
+  rider landing. The reasons are
+  `shared/src/shared/rider_ledger.py::RiderReleaseReason`.
+
+`carried_at`, `merged_keys`, `waited_on_host`, `deliverable_at` and
+`deferred_promotion` describe the current carry, and are cleared when it ends.
+The others are the task's history and stay.
 
 Two readers rely on it. The selector
 (`orchestrator/src/orchestrator/riders.py::select_rider_offers`) ranks fewer
@@ -2787,8 +2810,27 @@ rider's `dependencies`, so the two always agree; a rider that already depended
 on the host gains no second edge. A carried rider keeps its holder edge, so it
 is still held. The host gains the rider's items in `followup_items` and a
 `Riders:` block in its `details`, between `<!-- riders:begin -->` and
-`<!-- riders:end -->`. The block is rewritten whole on each carry, so do not
-edit inside it. No carry writes either task's `metadata.files`.
+`<!-- riders:end -->`. The block is rewritten whole on each carry and each
+release, so do not edit inside it. No carry writes either task's
+`metadata.files`.
+
+A carry ends in one of two ways. Both clear `rider_of` and drop the host edge
+the carry added.
+
+- **Closed.** The host lands `done` by a commit on main and the rider is
+  stamped deliverable. In the host's own write the rider goes `done` with
+  `{kind: merged, commit}` naming the host's commit, whatever kind the host's
+  provenance has.
+- **Released.** The rider is still held and may be offered again, and the host
+  loses its items and its line in the block. The host's plan could not deliver
+  it (`steps_undone`, `step_removed`, `file_dropped`, `records_lost`), the host
+  finished without delivering it (`not_deliverable`, `host_not_merged`,
+  `host_cancelled`, `close_failed`), the carry sweep found it older than
+  `followup_packing.py::RIDER_RESERVE_DAYS` on a host that is not at work
+  (`host_stalled`), or an operator asked (`human`).
+
+A host that finished without settling its riders is settled by the next carry
+sweep, as its own write would have done.
 
 `submit_task` and `update_task` refuse a caller-supplied `rider_of` or
 `rider_ledger` with `error_type` `RiderWriteAuthorityError`, whose `paths`

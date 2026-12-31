@@ -227,8 +227,8 @@ async def release_rider(
     The rider loses ``rider_of``, the edge its carry added and the carry's ledger stamps; the host
     loses the items the carry added and the rider's line in its ``Riders:`` block. Both rows change
     in one write, or neither does, and then one ``rider_released`` event is emitted. The rider's
-    status is neither read nor written, and a promotion the carry deferred is applied. A rider *host_id* does not carry is left alone, whichever
-    host the caller meant, and the reply describes the host as it stands.
+    status is neither read nor written, and a promotion the carry deferred is applied. A rider
+    *host_id* does not carry is left alone, and the reply describes the host as it stands.
     """
     async with write_lock:
         host = await _row_or_none(tm, project_root, host_id)
