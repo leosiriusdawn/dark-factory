@@ -41,6 +41,28 @@ result is one verdict inside the limit.
 The distractor control needs its own two runs because the arbiter's retrieved
 slates have no distractor class.
 
+## The result, and the exception Leo granted
+
+One run each, 2026-12-31. The rule above is unchanged.
+
+| criterion | value | limit | result |
+|---|---|---|---|
+| 1. distractor control | 18/18 | 18/18 | pass |
+| 2. attach accuracy, strict | 17/75 | 18/75 | **miss** |
+| 2. attach accuracy, any | 73/75 | 72/75 | met |
+| 3. hidden corrections | -0.2323 | -0.110 | pass |
+| 4. false contests | +60.97 | +72 | pass (over the original +60) |
+
+Criterion 2 is not met. Leo accepted the prompt anyway on 2026-12-31
+(escalation esc-15751-5), as an exception to this rule and not as a pass. The
+miss is one duplicate: F3′ called it `restated` and linked it to its canonical
+record, and a1 calls it `contested` and links it to a record of another
+cluster. The other 74 agree on this measure.
+
+The price Leo was shown: on the same slates a1 answers 47 of the 75 duplicates
+`contested`, against 35 for F3′. The week of live filings rated by task 15752,
+before task 3131 is released, is the check on what this costs in use.
+
 ## Runbook
 
 Run every command from `fused-memory/`. Scratch output goes under `../data/`,
