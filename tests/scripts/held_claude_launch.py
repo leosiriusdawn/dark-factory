@@ -71,7 +71,9 @@ def await_watchdog_return(launcher_pid: int, *, budget_secs: float) -> None:
     """Return once *launcher_pid* has no child running the launcher's own command line.
 
     A bash background subshell keeps its parent's command line; a program the
-    launcher started has its own.
+    launcher started has its own. A watchdog the launcher has not forked yet
+    looks the same as one that has returned, so the caller must know it was
+    forked before calling.
     """
     launcher_cmdline = _cmdline(launcher_pid)
 
@@ -94,6 +96,9 @@ def run_launcher_holding(
     exit_budget_secs: float,
 ) -> subprocess.CompletedProcess[bytes]:
     """Run the launcher *argv*, releasing *claude* only once the watchdog has returned.
+
+    The launcher must fork its watchdog before it starts claude, as
+    skills/spawn/spawn-claude.sh does.
 
     A launcher that exits before claude starts is not an error here: its result
     is returned for the caller to judge. If this raises, claude has been
