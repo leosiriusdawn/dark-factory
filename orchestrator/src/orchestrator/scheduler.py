@@ -388,7 +388,6 @@ __all__ = [
     'CancelChildrenRejection',
     'cancel_call_timeout',
     'ExternalResolverError',
-    'is_transient_api_requeue',
 ]
 
 
@@ -712,13 +711,6 @@ class ExternalResolverError(RuntimeError):
     In both cases ``_external_resolver_failed`` becomes ``True`` via the existing
     ``external_err is not None`` plumbing — no gate-logic changes needed.
     """
-
-
-def is_transient_api_requeue(
-    reason: str | None, *, api_error_status: int | None = None,
-) -> bool:
-    """True when :func:`transient_api_error_status` resolves a 5xx for this requeue."""
-    return transient_api_error_status(reason, api_error_status=api_error_status) is not None
 
 
 @dataclass(frozen=True)

@@ -114,7 +114,7 @@ class TestPendingTransientCooldownStamp:
         assert scheduler.transient_requeue_count('T1') == 2
 
     def test_legacy_marker_route_also_stamps(self):
-        """The stamp is keyed off the SAME is_transient_api_requeue decision.
+        """The stamp is keyed off the SAME transient_api_error_status decision.
 
         A reason-marker-only transient (no structured status yet — the phases
         that produce the field land in sibling PRD tasks) must stamp too, or

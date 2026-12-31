@@ -45,7 +45,7 @@ from orchestrator.queued_work_launch import first_enqueued_at
 from orchestrator.queued_work_main_conflicts import LedgerLoad, LedgerLoadState
 from orchestrator.recut_ruling import RECUT_EXECUTED_KEY, RECUT_RULING_KEY
 from orchestrator.requeue_cause import RequeueCause
-from orchestrator.scheduler import RequeueLane
+from orchestrator.requeue_ledger import RequeueLane
 from orchestrator.task_write import MetadataWriteFailed
 from orchestrator.workflow import WorkflowOutcome
 

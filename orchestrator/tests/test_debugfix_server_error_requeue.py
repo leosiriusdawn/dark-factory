@@ -30,11 +30,8 @@ from _workflow_helpers import (
 from orchestrator.agents.invoke import AgentResult
 from orchestrator.config import GitConfig, OrchestratorConfig, SandboxConfig
 from orchestrator.git_ops import GitOps
-from orchestrator.scheduler import (
-    TaskAssignment,
-    TerminalExitRejection,
-    is_transient_api_requeue,
-)
+from orchestrator.requeue_ledger import transient_api_error_status
+from orchestrator.scheduler import TaskAssignment, TerminalExitRejection
 from orchestrator.task_status import TERMINAL_STATUSES
 from orchestrator.workflow import TerminalReport, WorkflowOutcome, WorkflowState
 
@@ -192,10 +189,10 @@ class TestFiveHundredKilledDebuggerRequeues:
             config, git_ops, task_assignment, monkeypatch, incident_529_result(),
         )
 
-        assert is_transient_api_requeue(
+        assert transient_api_error_status(
             report.reason, api_error_status=report.api_error_status,
-        ) is True
-        assert is_transient_api_requeue(report.reason, api_error_status=None) is True
+        ) == 529
+        assert transient_api_error_status(report.reason, api_error_status=None) == 529
 
 
 @pytest.mark.asyncio

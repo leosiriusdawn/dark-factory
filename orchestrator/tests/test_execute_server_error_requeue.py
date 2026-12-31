@@ -37,7 +37,8 @@ from test_liveness_boundary_gate import _make_workflow, _stub_iteration_helpers
 
 from orchestrator.agents.invoke import AgentResult
 from orchestrator.requeue_cause import RequeueCause
-from orchestrator.scheduler import TerminalExitRejection, is_transient_api_requeue
+from orchestrator.requeue_ledger import transient_api_error_status
+from orchestrator.scheduler import TerminalExitRejection
 from orchestrator.workflow import ZERO_OUTPUT_HANG_REASON, WorkflowOutcome, WorkflowState
 
 
@@ -148,14 +149,14 @@ class TestExecuteIterationsRow1Requeue:
 
         report = wf._terminal_report
         assert report is not None
-        assert is_transient_api_requeue(
+        assert transient_api_error_status(
             report.reason, api_error_status=report.api_error_status,
-        ) is True
+        ) == 529
         # Field-alone (INV-1): prose carrying no marker at all is still routed
         # transient when the structured field is 5xx.
-        assert is_transient_api_requeue(
+        assert transient_api_error_status(
             'Execution failed: unrelated prose', api_error_status=report.api_error_status,
-        ) is True
+        ) == 529
 
 
 # ---------------------------------------------------------------------------
@@ -167,7 +168,7 @@ class TestExecuteIterationsRow1Requeue:
 class TestExecuteIterationsServerErrorBand:
     """(e) Only the 500-599 band requeues; everything else still feeds the
     zero-output breaker. Guards against an ``api_error_status is not None``
-    mis-guard, and pins the 429 policy ``is_transient_api_requeue`` documents.
+    mis-guard, and pins the 429 policy ``transient_api_error_status`` documents.
     """
 
     @pytest.mark.parametrize('status', [500, 599])
@@ -305,10 +306,10 @@ class TestExecuteIterationsMarkerAlwaysComposed:
             f'marker missing from reason: {report.reason!r}'
         )
         assert report.api_error_status == 529
-        # The marker-only legacy fallback (scheduler.py's _API_ERROR_REASON_RE)
+        # The marker-only legacy fallback (requeue_ledger.py's _API_ERROR_REASON_RE)
         # must reach the same verdict a field-first reader would — i.e. a
         # consumer reading only the prose still classifies this transient.
-        assert is_transient_api_requeue(report.reason, api_error_status=None) is True
+        assert transient_api_error_status(report.reason, api_error_status=None) == 529
 
 
 # ---------------------------------------------------------------------------

@@ -15,7 +15,8 @@ from shared.testing_elision import ends_in_elided, starts_with_elided
 from orchestrator.config import OrchestratorConfig
 from orchestrator.event_store import EventStore, EventType
 from orchestrator.requeue_cause import RequeueCause
-from orchestrator.scheduler import RequeueLane, RequeueRecord, Scheduler
+from orchestrator.requeue_ledger import RequeueLane, RequeueRecord
+from orchestrator.scheduler import Scheduler
 from orchestrator.triage_text import PASSAGE_CHARS, SUMMARY_CHARS
 
 # --- Fixtures -----------------------------------------------------------------
@@ -189,7 +190,7 @@ class TestRecordRequeueNonCounting:
     def test_non_counting_overrides_transient_classification(self, scheduler: Scheduler):
         # Even a 5xx reason (normally routed to the transient bucket) is
         # history-only when counts_against_cap=False — the flag is the third
-        # route, decided BEFORE is_transient_api_requeue.
+        # route, decided BEFORE transient_api_error_status.
         _529 = 'Planning failed: agent API error: HTTP 529'
         count = scheduler.record_requeue(
             't1', phase='plan', reason=_529, detail=_529, run_id='r',
@@ -1265,7 +1266,7 @@ class TestHarnessDualCeiling:
 
 class TestHarnessThreadsApiErrorStatus:
     """Task 3315 (PRD contract C2): the whole chain — ``TerminalReport ->
-    TaskReport -> record_requeue -> is_transient_api_requeue ->
+    TaskReport -> record_requeue -> transient_api_error_status ->
     _transient_requeue_counts`` — driven through the real ``_apply_retry_cap``
     with a real Scheduler, on a report whose reason carries NO marker.
     """
