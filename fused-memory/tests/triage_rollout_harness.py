@@ -19,14 +19,14 @@ renderer itself is the deployed one, served warm because a survey renders
 about a hundred documents.
 
 Injected, through :class:`InjectedInputs` only: the measurements of
-:class:`Measurements` and, in BASELINE, whether the readers are live. Production
-measures all of the first. They are injected so that a test of the gates depends
-neither on the machine's timer nor on reaching a sample size; a world opened
-with ``measurements=None`` runs on production's own values instead, as
+:class:`Measurements`. Production measures all of them. They are injected so
+that a test of the gates depends neither on the machine's timer nor on reaching
+a sample size; a world opened with ``measurements=None`` runs on production's
+own values instead, as
 ``test_a_baseline_promotes_itself_on_what_production_measured`` does, and
 ``test_a_canary_measures_both_arms_and_checks_its_treated_change`` reads them
-beside the injected ones. BASELINE reader liveness is injected in every world:
-nothing in production proves it yet (task 15672).
+beside the injected ones. No liveness is injected: a component is live on what
+its own path recorded, the readers on an audit run (:meth:`World.scheduled_audit`).
 """
 
 from __future__ import annotations
@@ -154,8 +154,6 @@ class Measurements:
     duplicate: bool | None
     #: Of each treated change: it was stored as decided and a read shows it.
     delivered: bool | None
-    #: In BASELINE only: every reader route has been proven live.
-    baseline_readers_live: bool
 
 
 _ONE_PERCENT = FailOpenCounts(attempts=1000, fail_opens=10)
@@ -168,7 +166,6 @@ HEALTHY = Measurements(
     add_p95_extra_ms=20.0,
     duplicate=False,
     delivered=True,
-    baseline_readers_live=True,
 )
 
 
@@ -176,9 +173,8 @@ class InjectedInputs:
     """*inner*'s inputs with every :class:`Measurements` value set over them, ``None`` and False included.
 
     Each value is set in every evaluation, whatever production measured, so a
-    test decides what the gates see. With no *measurements*, production's
-    values stand and only BASELINE reader liveness is set. *real* is the last
-    inputs *inner* answered, before the injection.
+    test decides what the gates see. With no *measurements* it changes
+    nothing. *real* is the last inputs *inner* answered, before the injection.
     """
 
     def __init__(self, inner: InputsSource, measurements: Measurements | None) -> None:
@@ -190,11 +186,10 @@ class InjectedInputs:
         self.real = real = await self.inner.collect(epoch, now)
         values = self.measurements
         if values is None:
-            return replace(real, liveness=self._liveness(real, readers_live=True))
+            return real
         return replace(
             real,
             ops=tuple(self._measured(op, values) for op in real.ops),
-            liveness=self._liveness(real, readers_live=values.baseline_readers_live),
             health=replace(
                 real.health,
                 fail_open=values.fail_open,
@@ -212,13 +207,6 @@ class InjectedInputs:
             return op
         delivered = values.delivered if op.arm is Arm.TREATED else op.delivered
         return replace(op, duplicate=values.duplicate, delivered=delivered)
-
-    @staticmethod
-    def _liveness(real: RolloutInputs, *, readers_live: bool) -> frozenset[Component]:
-        if real.phase is not Phase.BASELINE:
-            return real.liveness
-        readers = {Component.READERS}
-        return real.liveness | readers if readers_live else real.liveness - readers
 
 
 @dataclass(frozen=True)
@@ -644,6 +632,19 @@ class World:
         """One run of ``scripts/triage_audit.py``, with a service of its own over this world's Mem0 and readers."""
         renderer = None if deployed_renderer else self._renderer
         return await self._command(audit_command.main, self._audit_deps_factory(renderer), argv)
+
+    async def scheduled_audit(self) -> CommandRun | None:
+        """The audit run the watchdog would start now; ``None`` when status says none is due.
+
+        It asks ``status`` rather than ``watch``, which also raises alerts.
+        """
+        if not (await self.status())['audit_due']:
+            return None
+        return await self.audit('run')
+
+    def fail_reader(self, reader: ReaderId, fault: BaseException) -> None:
+        """From now on *reader*'s transport raises *fault* in place of every answer."""
+        self._readers[reader].fault = fault
 
     async def _command(self, main: Callable[..., int], deps_factory: Any, argv: Sequence[str]) -> CommandRun:
         """*main* in a thread of its own, because it runs its own event loop, with its JSON output parsed."""
