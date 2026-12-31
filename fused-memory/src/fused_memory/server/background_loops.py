@@ -8,10 +8,10 @@ from __future__ import annotations
 import asyncio
 import logging
 import threading
-from collections.abc import Awaitable, Callable, Iterable, Sequence
+from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from datetime import UTC, datetime
 from functools import partial
-from typing import TYPE_CHECKING, Protocol
+from typing import TYPE_CHECKING, Any, Protocol
 
 from shared.project_layout import scheduler_overrides_db
 from shared.scheduler_overrides import OverrideStore
@@ -25,6 +25,7 @@ from fused_memory.middleware.recurrence_mint import (
 from fused_memory.models.scope import is_phantom_project_root
 from fused_memory.server.manifest_resync import ManifestResyncSweeper, ResyncTaskStore
 from fused_memory.server.wal_status import CHECKPOINT_STATUS
+from fused_memory.services.dispute_mark import mark_disputed_after_retry
 from fused_memory.services.mem0_write_retry import run_periodic_mem0_retry
 from fused_memory.services.supersession_mark import mark_superseded_after_retry
 from fused_memory.utils.per_root_sweep import run_per_root_sweep
@@ -34,15 +35,16 @@ if TYPE_CHECKING:
 
     from fused_memory.backends.task_backend_protocol import TaskBackendProtocol
     from fused_memory.config.schema import FusedMemoryConfig
-    from fused_memory.services.consolidation_ops import MemoryUpdater
+    from fused_memory.services.dispute_mark import DisputeMarkStore
     from fused_memory.services.journal_growth_alarm import JournalGrowthAlarm
+    from fused_memory.services.mem0_add_outcome import Mem0AddOutcome
     from fused_memory.services.mem0_retry_backlog_alarm import Mem0RetryBacklogChecker
     from fused_memory.services.mem0_write_retry import Mem0RetryRunner, OnMem0Landed
 
     class _Mem0WriteDurabilityService(
-        Mem0RetryRunner, Mem0RetryBacklogChecker, MemoryUpdater, Protocol
+        Mem0RetryRunner, Mem0RetryBacklogChecker, DisputeMarkStore, Protocol
     ):
-        """What startup recovery, the Mem0 retry loop and their supersession landing hook read of the memory service."""
+        """What startup recovery, the Mem0 retry loop and their landing hook read of the memory service."""
 
         async def recover_mem0_intents(
             self, *, on_landed: OnMem0Landed | None = None
@@ -450,18 +452,24 @@ def start_loop_lag_monitor(config) -> asyncio.Task[None]:
     )
 
 
-def _mark_supersedes_on_landing(memory_service: MemoryUpdater) -> OnMem0Landed:
-    """The hook every Mem0 re-issue path runs when it lands: mark the write's journaled supersedes.
+def _mark_named_records_on_landing(memory_service: DisputeMarkStore) -> OnMem0Landed:
+    """The hook every Mem0 re-issue path runs when it lands: mark the records the write's journaled metadata names.
 
-    Composed here because the service layer cannot import supersession_mark
-    without pulling server modules up into it.
+    Those are the ones it supersedes and the one it disputes. Composed here
+    because the service layer cannot import the mark modules without pulling
+    server modules up into it.
     """
-    return partial(mark_superseded_after_retry, memory_service)
+
+    async def mark(intent: Mapping[str, Any], outcome: Mem0AddOutcome) -> None:
+        await mark_superseded_after_retry(memory_service, intent, outcome)
+        await mark_disputed_after_retry(memory_service, intent, outcome)
+
+    return mark
 
 
 async def recover_mem0_intents_at_startup(memory_service: _Mem0WriteDurabilityService) -> None:
     summary = await memory_service.recover_mem0_intents(
-        on_landed=_mark_supersedes_on_landing(memory_service)
+        on_landed=_mark_named_records_on_landing(memory_service)
     )
     logger.info(f'mem0 intent recovery at startup: {summary}')
 
@@ -478,7 +486,7 @@ def start_mem0_retry_loop(memory_service: _Mem0WriteDurabilityService) -> asynci
             loops.create_task(run_periodic_mem0_retry(
                 partial(
                     memory_service.retry_due_mem0_intents,
-                    on_landed=_mark_supersedes_on_landing(memory_service),
+                    on_landed=_mark_named_records_on_landing(memory_service),
                 ),
                 interval_seconds=policy.poll_interval_seconds,
                 what='retry pass',
