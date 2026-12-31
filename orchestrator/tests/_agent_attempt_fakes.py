@@ -6,6 +6,7 @@ import uuid
 from collections.abc import Iterator
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from typing import Any
 
 from shared.backends import Backend
@@ -141,6 +142,24 @@ def result_sealed(ref: RequestRef, **overrides: Any) -> ResultSealed:
 def result_stored(ref: RequestRef, **overrides: Any) -> ResultStored:
     return ResultStored(
         manifest_digest=manifest(ref, **overrides).content_digest(), location=f'agent-results/{ref.request_id}')
+
+
+def sealed_as(manifest: SealedManifest, spec: AgentAttemptSpec) -> AttemptRecord:
+    """The record of *spec*'s attempt once it ran and was sealed as *manifest*."""
+    record = reserved(spec)
+    for event in (
+        workspace_ready(record, input_digest=record.pins.input_digest), StartIntended(), StartConfirmed(),
+        ResultSealed.of(manifest),
+    ):
+        record = record.after(event, by=Owner.WORKFLOW, at=NOW, policy=POLICY)
+    return record
+
+
+def stored_in(directory: Path, record: AttemptRecord) -> AttemptRecord:
+    """The *record* of a sealed attempt once its result is durable in *directory*."""
+    assert record.sealed is not None
+    event = ResultStored(manifest_digest=record.sealed.event.manifest_digest, location=str(directory))
+    return record.after(event, by=Owner.WORKFLOW, at=NOW, policy=POLICY)
 
 
 RUNNING_PROGRESS = ProgressObserved(process=ProcessState.RUNNING, transcript_turns=4, transcript_at=NOW)
