@@ -50,6 +50,7 @@ from orchestrator.merge_lane.known_red import ArmSource
 from orchestrator.merge_lane.lineage_shadow import (
     BaseChoiceDifference,
     CascadeDifference,
+    Chooser,
     DeathDifference,
     LaunchDifference,
     NotJudgedFinding,
@@ -737,9 +738,12 @@ RULE_BY_WEEK = (
     '(site, key) once while it remembers it), per site and finding, by the ISO week (UTC) of the row'
 )
 RULE_BASE_CHOICE = (
-    'per base_choice difference row: a refusal of a lineage-live tip (today named no tip, the lineage '
-    "named one) by chooser and today's reason, apart from every other difference (today named a tip "
-    "the lineage judged dead, or another tip) by chooser and today's reason"
+    "each heading counts distinct disagreements (the tip today named, today's reason, the lineage's tip "
+    'and its owner) a base decision met, leaving out one only the verify-base detector met, which chooses '
+    "no base; the lines under it count rows by chooser and today's reason, and the shadow writes one "
+    'disagreement once per chooser, and for claim and dispatch once per request, so they can sum to more; '
+    'a refusal of a lineage-live tip is today naming no tip where the lineage named one, and any other '
+    'difference is today naming a tip the lineage judged dead, or another tip'
 )
 RULE_AFTER_DEATH = (
     'per death row, oldest first, each running dependent: seconds from the death row to the first '
@@ -795,15 +799,23 @@ def base_choice_label(choice: BaseChoiceDifference) -> str:
     return f'{choice.chooser.value} {choice.today_reason}'
 
 
+def disagreement(choice: BaseChoiceDifference) -> tuple[str | None, ...]:
+    """What today's rule named and what the lineage named, whichever chooser and request asked."""
+    return choice.today_tip, choice.today_reason, choice.lineage_tip, choice.lineage_owner
+
+
+def base_choice_lines(title: str, choices: Sequence[BaseChoiceDifference]) -> list[str]:
+    if not choices:
+        return []
+    decided = {disagreement(c) for c in choices if c.chooser is not Chooser.DETECTOR}
+    return [f'{INDENT}{title}: {len(decided)}', *tally(Counter(base_choice_label(c) for c in choices))]
+
+
 def base_choices(rows: EvidenceRows) -> list[str]:
     choices = [row.record for row in shadow_bodies(rows, BaseChoiceDifference, ShadowSite.BASE_CHOICE)]
-    refused = Counter(base_choice_label(c) for c in choices if c.today_tip is None and c.lineage_tip is not None)
-    other = Counter(base_choice_label(c) for c in choices if c.today_tip is not None or c.lineage_tip is None)
-    lines: list[str] = []
-    for title, counts in (('refused a lineage-live tip', refused), ('other differences', other)):
-        if counts:
-            lines += [f'{INDENT}{title}: {counts.total()}', *tally(counts)]
-    return lines
+    refused = [c for c in choices if c.today_tip is None and c.lineage_tip is not None]
+    other = [c for c in choices if c.today_tip is not None or c.lineage_tip is None]
+    return [*base_choice_lines('refused a lineage-live tip', refused), *base_choice_lines('other differences', other)]
 
 
 def verify_ends(rows: EvidenceRows) -> dict[str, list[datetime]]:
