@@ -7,8 +7,9 @@ Every invocation's argv, a service's pid and output, and a marker for each
 enabled unit are kept under $FAKE_SYSTEMD_STATE, laid out by
 fake_user_systemctl_state.py.
 A service counts as running until every thread of its process has exited, as
-systemd's stop waits for the unit's cgroup to empty;
-$FAKE_SYSTEMD_STOP_DEADLINE_SECS (default 5) bounds that wait.
+systemd's stop waits for the unit's cgroup to empty. A stop waits at most the
+unit's TimeoutStopSec=; one that runs out fails, saying what each remaining
+thread is doing.
 A timer is active exactly when it is enabled.
 """
 from __future__ import annotations
@@ -36,7 +37,7 @@ STATE = Path(os.environ["FAKE_SYSTEMD_STATE"])
 UNIT_DIR = Path(os.environ["HOME"]) / ".config" / "systemd" / "user"
 EXITED_STATES = {"Z", "X"}
 UNKNOWN = "?"
-STOP_DEADLINE_SECS = float(os.environ.get("FAKE_SYSTEMD_STOP_DEADLINE_SECS", "5"))
+SYSTEMD_DEFAULT_STOP_TIMEOUT_SECS = 90.0
 
 
 def task_state(stat: Path) -> str:
@@ -87,21 +88,33 @@ def is_enabled(unit: str) -> bool:
     return enabled_marker(STATE, unit).exists()
 
 
+def unit_settings(unit: str) -> list[tuple[str, str]]:
+    """The unit file's key=value lines, in file order."""
+    lines = (UNIT_DIR / unit).read_text().splitlines()
+    return [(key, value) for key, sep, value in (line.partition("=") for line in lines) if sep]
+
+
+def stop_timeout_secs(unit: str) -> float:
+    """The unit's TimeoutStopSec=, which must be a plain number of seconds."""
+    return float(dict(unit_settings(unit)).get("TimeoutStopSec", SYSTEMD_DEFAULT_STOP_TIMEOUT_SECS))
+
+
 def stop(unit: str) -> bool:
     """SIGKILL the unit's process group; True once every thread of it has exited."""
     pid = live_pid(unit)
     if not pid:
         return True
+    timeout_secs = stop_timeout_secs(unit)
     with contextlib.suppress(ProcessLookupError):
         os.killpg(pid, signal.SIGKILL)
-    deadline = time.monotonic() + STOP_DEADLINE_SECS
+    deadline = time.monotonic() + timeout_secs
     while running_threads(pid) and time.monotonic() < deadline:
         time.sleep(0.05)
     remaining = running_threads(pid)
     if remaining:
         print(
             f"fake systemctl: {unit} (pid {pid}) still running"
-            f" {STOP_DEADLINE_SECS:g}s after SIGKILL",
+            f" {timeout_secs:g}s after SIGKILL",
             *map(thread_report, remaining),
             sep="\n",
             file=sys.stderr,
@@ -114,8 +127,7 @@ def start(unit: str) -> int:
         return 0
     env = dict(os.environ)
     command: list[str] = []
-    for line in (UNIT_DIR / unit).read_text().splitlines():
-        key, _, value = line.partition("=")
+    for key, value in unit_settings(unit):
         if key == "Environment":
             name, _, setting = value.partition("=")
             env[name] = setting
