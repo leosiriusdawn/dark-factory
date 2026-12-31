@@ -17,7 +17,8 @@ import asyncio
 import logging
 import os
 import sys
-from collections.abc import Mapping, Sequence
+from collections.abc import AsyncIterator, Collection, Mapping, Sequence
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -32,6 +33,7 @@ from _screen_fixtures import held_chain_lane as held_chain_lane
 from _screen_fixtures import held_merger_lane as held_merger_lane
 from _verify_artifact_fixtures import registry_config
 from escalation.categories import EscalationCategory
+from shared.testing_virtual_clock import virtual_clock_test
 
 from orchestrator.cold_fallback import ColdFallbackSite, ShortfallReason
 from orchestrator.config import GitConfig, MergeScreenConfig, ModuleConfig, OrchestratorConfig
@@ -252,6 +254,17 @@ class _UnpreparableLane:
 
     def ephemeral_worktree(self, kind: WorktreeKind, sha: str, **kwargs: Any) -> Any:
         return self._git_ops.ephemeral_worktree(kind, sha, **kwargs)
+
+
+class _PlainTrees:
+    """A GitOps stand-in whose lane at a sha is the plain directory *root*/sha, so no subprocess runs."""
+
+    def __init__(self, root: Path) -> None:
+        self.project_root = root
+
+    @asynccontextmanager
+    async def screen_lane(self, lane: ScreenLane, sha: str, **_: Any) -> AsyncIterator[Path]:
+        yield self.project_root / sha
 
 
 # ---------------------------------------------------------------------------
@@ -663,6 +676,46 @@ async def test_a_clean_chain_is_kept_after_one_screen(
     assert [call.sha for call in runner.calls] == [linked.sha('l2')]
     [event] = events.screens()
     assert (event['status'], event['kept_links'], event['truncated_at']) == ('pass', 2, None)
+
+
+#: p99.9 wall of a full-manifest warm screen: ``merge_screen`` events in
+#: data/orchestrator/runs.db, site merger, lane warm, status pass, the 11-check
+#: manifest, 2026-12-03..2026-12-31, n=1007 (p50 33.3, p90 42.2, p99 59.3,
+#: p99.9 68.2; one screen above 90, at 103.0).
+FULL_SCREEN_P999_SECS = 68.2
+
+
+def _plain_links(root: Path) -> tuple[tuple[str, str], ...]:
+    """Directories s1 to s5 under *root*, the trees of links l1 to l5; l3 adds the defect."""
+    for number in range(1, 6):
+        tree = root / f's{number}'
+        (tree / MANIFEST).parent.mkdir(parents=True)
+        (tree / MANIFEST).write_text(_MANIFEST_TEXT, encoding='utf-8')
+        if number >= 3:
+            (tree / 'DEFECT').write_text('defect\n', encoding='utf-8')
+    return tuple((f'l{number}', f's{number}') for number in range(1, 6))
+
+
+@pytest.mark.defect('review:7922:0a06b1bf759b')
+@virtual_clock_test
+async def test_the_default_chain_bound_fits_a_full_manifest_screen(tmp_path: Path) -> None:
+    async def slow_runner(
+        tree: Path, config: OrchestratorConfig, module_configs: Sequence[ModuleConfig],
+        ids: Collection[str], *, concurrent_groups: bool = False,
+    ) -> Mapping[str, NodeIdResult]:
+        await asyncio.sleep(FULL_SCREEN_P999_SECS)
+        return {node_id: _defect_fails(tree, node_id) for node_id in ids}
+
+    links = _plain_links(tmp_path)
+    screen, events = _screen(_PlainTrees(tmp_path), run_ids=slow_runner)
+
+    decision = await screen.screen_chain(
+        task_id='42', base_sha='s0', links=links, config=_config(tmp_path),
+    )
+
+    assert decision == TruncateChain(keep=2, check_ids=('clean',))
+    [event] = events.screens()
+    assert (event['status'], event['errors']) == ('truncate', [])
 
 
 @pytest.mark.asyncio

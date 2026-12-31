@@ -34,7 +34,7 @@ class TestDefaults:
         screen = MergeScreenConfig()
         assert screen.manifest is None
         assert screen.timeout_secs == 180.0
-        assert screen.chain_timeout_secs == 30.0
+        assert screen.chain_timeout_secs == 90.0
         assert screen.error_streak_alarm == 5
 
     def test_code_default_config_carries_the_kill_switch(self):
