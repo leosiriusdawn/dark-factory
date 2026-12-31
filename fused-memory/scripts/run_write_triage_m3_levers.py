@@ -24,10 +24,12 @@ calls. The run exits 0 only when every named arm is complete.
 
 Usage
 -----
-Run from ``fused-memory/`` with the key loaded for this one command. The
-replay takes many minutes, so run it detached and read its log::
+The judge is reached only through the ChatGPT-plan proxy: a run that would
+judge without ``OPENAI_PLAN_PROXY_URL`` and ``OPENAI_PLAN_PROXY_KEY`` is
+refused. Set the two as ``calibration/write_triage_judge_arms/README.md``
+section 0 says. Run from ``fused-memory/``. The replay takes many minutes, so
+run it detached and read its log::
 
-    set -a; . /home/leo/src/dark-factory/.env; set +a
     setsid uv run python scripts/run_write_triage_m3_levers.py run \\
         --cases ../data/write-triage-m3-levers/cases.jsonl \\
         --arms psi-repro,f3p,f3p-repeat --budget-usd 60 \\
@@ -79,10 +81,14 @@ from fused_memory.utils.script_loader import load_script
 _SCRIPTS = Path(__file__).resolve().parent
 
 if TYPE_CHECKING:
+    import eval_write_triage_live_judge as _live_judge
     import score_write_triage_pairs as _pairs
     import write_triage_judge_wording as _wording
     import write_triage_m3_replay_cases as _cases
 else:
+    _live_judge = load_script(
+        _SCRIPTS / 'eval_write_triage_live_judge.py', 'eval_write_triage_live_judge',
+    )
     _cases = load_script(_SCRIPTS / 'write_triage_m3_replay_cases.py', 'write_triage_m3_replay_cases')
     _pairs = load_script(_SCRIPTS / 'score_write_triage_pairs.py', 'score_write_triage_pairs')
     _wording = load_script(_SCRIPTS / 'write_triage_judge_wording.py', 'write_triage_judge_wording')
@@ -844,8 +850,11 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     validate_arms(ARMS)
     arms = [arm_named(name.strip()) for name in args.arms.split(',') if name.strip()]
+    config = FusedMemoryConfig()
+    if any(arm.kind is not ArmKind.TRANSFORM for arm in arms):
+        _live_judge.require_plan_judge_route(config)
     result = asyncio.run(run_arms(
-        _cases.read_cases(args.cases), arms, config=FusedMemoryConfig(), arms_dir=args.arms_dir,
+        _cases.read_cases(args.cases), arms, config=config, arms_dir=args.arms_dir,
         budget_usd=args.budget_usd, cases_sha256=cases_digest(args.cases),
         concurrency=args.concurrency,
     ))
