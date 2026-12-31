@@ -19,6 +19,7 @@ from typing import NamedTuple
 import pytest
 from _git_faults import fail_git_argv
 from _git_fixtures import seed_repo
+from _merge_gate_drives import gate_reporter
 from _merge_lane_fakes import lane_scene_config
 from _orch_helpers import git_env_with_ceiling
 from df_pytest_isolation import git_redirect_env
@@ -126,6 +127,7 @@ async def _finalize(
 ) -> MergeOutcome:
     return await _finalize_advanced_merge(
         git_ops, req, event_store,
+        reporter=gate_reporter(event_store),
         merge_commit_fallback=landed,
         advanced_sha=landed,
         base_sha=base,
@@ -162,13 +164,13 @@ async def test_a_failed_second_parent_probe_compares_the_task_worktree_head(
     repo: Path, tmp_path: Path, git_ops: GitOps, lane_config: OrchestratorConfig,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A real merge whose ``^2`` probe failed falls back to the task worktree's HEAD.
+    """A real merge whose parents could not be read falls back to the task worktree's HEAD.
 
-    No tip is recoverable and the landing is not linear, so the gate compares
-    the worktree's live HEAD and still sees the dropped file.
+    No tip is recoverable and the landing cannot be shown to be linear, so the
+    gate compares the worktree's live HEAD and still sees the dropped file.
     """
     scene = _landing_that_drops_the_branch(repo, tmp_path, {'feature.txt': 'branch work\n'})
-    fail_git_argv(monkeypatch, tmp_path / 'bin', f'rev-parse {scene.landed}^2')
+    fail_git_argv(monkeypatch, tmp_path / 'bin', f'rev-list --parents -n 1 {scene.landed}')
 
     outcome = await _finalize(
         git_ops, _request(lane_config, scene.worktree), landed=scene.landed, base=scene.base,
@@ -207,7 +209,7 @@ async def test_the_triage_hint_names_a_placeholder_when_no_tip_is_on_record(
 ) -> None:
     """Without a recorded tip the triage command names ``<branch-tip>`` for the human to fill in."""
     scene = _landing_that_drops_the_branch(repo, tmp_path, {'feature.txt': 'branch work\n'})
-    fail_git_argv(monkeypatch, tmp_path / 'bin', f'rev-parse {scene.landed}^2')
+    fail_git_argv(monkeypatch, tmp_path / 'bin', f'rev-list --parents -n 1 {scene.landed}')
 
     outcome = await _finalize(
         git_ops, _request(lane_config, scene.worktree), landed=scene.landed, base=scene.base,

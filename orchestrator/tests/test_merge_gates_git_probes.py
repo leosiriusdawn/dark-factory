@@ -15,6 +15,7 @@ from typing import NamedTuple
 
 import pytest
 from _git_fixtures import seed_repo
+from _merge_gate_drives import gate_reporter
 from _merge_lane_fakes import lane_scene_config
 from _orch_helpers import git_env_with_ceiling
 from df_pytest_isolation import git_redirect_env
@@ -150,6 +151,7 @@ async def _finalize(
 ) -> MergeOutcome:
     return await _finalize_advanced_merge(
         git_ops, req, event_store,
+        reporter=gate_reporter(event_store),
         merge_commit_fallback=advanced_sha,
         base_sha=base_sha,
         started_monotonic=started_monotonic,

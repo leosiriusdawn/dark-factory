@@ -19,6 +19,7 @@ import logging
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from _merge_gate_drives import gate_reporter, gate_settler
 
 from orchestrator.index_lock_liveness import GitProcess, GitProcessScan
 
@@ -131,6 +132,7 @@ class TestFinalizeRecordsQueueVerifiedTip:
         ):
             outcome = await _finalize_advanced_merge(
                 git_ops, req, None,
+                reporter=gate_reporter(),
                 merge_commit_fallback='fallback-sha',
                 base_sha='base-sha',
                 started_monotonic=0.0,
@@ -189,6 +191,7 @@ class TestFinalizeRecordsQueueVerifiedTip:
         ):
             outcome = await _finalize_advanced_merge(
                 git_ops, req, None,
+                reporter=gate_reporter(),
                 merge_commit_fallback='fallback-sha',
                 base_sha='base-sha',
                 started_monotonic=0.0,
@@ -258,10 +261,12 @@ def test_gate_and_context_construct() -> None:
 
     git_ops = MagicMock()
     req = MagicMock()
+    settler = gate_settler()
     ctx = _PostAdvanceContext(
         git_ops=git_ops,
         req=req,
         event_store=None,
+        settler=settler,
         advanced_sha='adv-sha',
         base_sha='base-sha',
         resolved_merged_tip='tip-sha',
@@ -274,6 +279,7 @@ def test_gate_and_context_construct() -> None:
     assert ctx.git_ops is git_ops
     assert ctx.req is req
     assert ctx.event_store is None
+    assert ctx.settler is settler
     assert ctx.advanced_sha == 'adv-sha'
     assert ctx.base_sha == 'base-sha'
     assert ctx.resolved_merged_tip == 'tip-sha'
@@ -313,6 +319,7 @@ class TestGateFunctions:
             git_ops=MagicMock(),
             req=req,
             event_store=None,
+            settler=gate_settler(),
             advanced_sha='advanced-sha-123',
             base_sha='base-sha-456',
             resolved_merged_tip='resolved-tip',
@@ -475,6 +482,7 @@ class TestFinalizeDrivesRegistry:
             git_ops=git_ops,
             req=req,
             event_store=None,
+            reporter=gate_reporter(),
             merge_commit_fallback='fallback-sha',
             base_sha='base-sha',
             started_monotonic=0.0,

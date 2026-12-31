@@ -20,6 +20,7 @@ import pytest
 from _free_space_fakes import ScriptedFreeSpace
 from _git import run as _run
 from _git_fixtures import seed_repo
+from _merge_gate_drives import gate_reporter
 from _merge_lane_fakes import (
     FakeClock,
     FakeVerifier,
@@ -13785,6 +13786,7 @@ class TestFinalizeAdvancedMerge:
         ):
             outcome = await _finalize_advanced_merge(
                 git_ops, req, None,
+                reporter=gate_reporter(),
                 merge_commit_fallback='fallback-sha',
                 base_sha='base-sha',
                 started_monotonic=0.0,
@@ -13817,6 +13819,7 @@ class TestFinalizeAdvancedMerge:
         ):
             outcome = await _finalize_advanced_merge(
                 git_ops, req, None,
+                reporter=gate_reporter(),
                 merge_commit_fallback='fallback-sha',
                 base_sha='base-sha',
                 started_monotonic=0.0,
@@ -13849,6 +13852,7 @@ class TestFinalizeAdvancedMerge:
         ):
             outcome = await _finalize_advanced_merge(
                 git_ops, req, None,
+                reporter=gate_reporter(),
                 merge_commit_fallback='fallback-sha',
                 base_sha='base-sha',
                 started_monotonic=0.0,
@@ -13880,6 +13884,7 @@ class TestFinalizeAdvancedMerge:
         ):
             outcome = await _finalize_advanced_merge(
                 git_ops, req, None,
+                reporter=gate_reporter(),
                 merge_commit_fallback='the-fallback-sha',
                 base_sha='base-sha',
                 started_monotonic=0.0,
@@ -13900,7 +13905,7 @@ class TestFinalizeAdvancedMerge:
         """merged_tip=SECONDP (from ADVANCED^2) is forwarded to _check_post_merge_equivalence.
 
         _finalize_advanced_merge must:
-        (1) resolve the second parent of advanced_sha via `git rev-parse <sha>^2`,
+        (1) resolve the second parent of advanced_sha from its parent list,
         (2) pass it as merged_tip= kwarg to _check_post_merge_equivalence.
 
         RED until step-10: _finalize_advanced_merge currently calls
@@ -13922,9 +13927,8 @@ class TestFinalizeAdvancedMerge:
         equiv_mock = AsyncMock(return_value=[])
 
         def _run_side_effect(cmd, cwd=None, **kw):
-            # Intercept the _resolve_second_parent call
-            if cmd == ['git', 'rev-parse', f'{ADVANCED}^2']:
-                return (0, f'{SECONDP}\n', '')
+            if cmd == ['git', 'rev-list', '--parents', '-n', '1', ADVANCED]:
+                return (0, f'{ADVANCED} firstparent01 {SECONDP}\n', '')
             # Should not be called for anything else in this unit test
             raise AssertionError(f'Unexpected _run call: {cmd!r}')
 
@@ -13935,6 +13939,7 @@ class TestFinalizeAdvancedMerge:
         ):
             outcome = await _finalize_advanced_merge(
                 git_ops, req, None,
+                reporter=gate_reporter(),
                 merge_commit_fallback='fallback-sha',
                 base_sha='base-sha',
                 started_monotonic=0.0,
@@ -13975,8 +13980,8 @@ class TestFinalizeAdvancedMerge:
         cas_retries, timeouts, enospc_retries = self._primed_dicts(req.task_id)
 
         def _run_side_effect(cmd, cwd=None, **kw):
-            if len(cmd) >= 3 and cmd[1] == 'rev-parse' and cmd[2].endswith('^2'):
-                return (1, '', 'fatal: bad revision')  # no second parent → fallback
+            if cmd == ['git', 'rev-list', '--parents', '-n', '1', ADVANCED]:
+                return (0, f'{ADVANCED} firstparent01\n', '')  # one parent → fallback
             raise AssertionError(f'Unexpected _run call: {cmd!r}')
 
         with (
@@ -13987,6 +13992,7 @@ class TestFinalizeAdvancedMerge:
         ):
             outcome = await _finalize_advanced_merge(
                 git_ops, req, None,
+                reporter=gate_reporter(),
                 merge_commit_fallback='fallback-sha',
                 base_sha='base-sha',
                 started_monotonic=0.0,
@@ -14027,8 +14033,8 @@ class TestFinalizeAdvancedMerge:
         pyright_broken = MagicMock(broken=True, failing_subprojects=['pkg'], detail='type error')
 
         def _run_side_effect(cmd, cwd=None, **kw):
-            if len(cmd) >= 3 and cmd[1] == 'rev-parse' and cmd[2].endswith('^2'):
-                return (1, '', 'fatal: bad revision')
+            if cmd == ['git', 'rev-list', '--parents', '-n', '1', ADVANCED]:
+                return (0, f'{ADVANCED} firstparent01\n', '')  # one parent → fallback
             raise AssertionError(f'Unexpected _run call: {cmd!r}')
 
         with (
@@ -14040,6 +14046,7 @@ class TestFinalizeAdvancedMerge:
         ):
             outcome = await _finalize_advanced_merge(
                 git_ops, req, None,
+                reporter=gate_reporter(),
                 merge_commit_fallback='fallback-sha',
                 base_sha='base-sha',
                 started_monotonic=0.0,
