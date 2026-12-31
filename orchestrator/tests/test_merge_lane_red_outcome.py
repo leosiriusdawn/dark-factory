@@ -194,6 +194,12 @@ class TestConvictionOutcome:
 
         assert out.failure_cause_hint == ''
 
+    def test_a_conviction_on_a_run_all_member_names_the_member(self) -> None:
+        out = conviction_outcome(_EVIDENCE, (Check(CheckKind.RUN_ALL_MEMBER, None, 'test_boom.sh'),))
+
+        assert 'test_boom.sh' in out.reason
+        assert 'None' not in out.reason
+
     @pytest.mark.asyncio
     async def test_a_conviction_shares_a_red_single_s_thrash_signature(self, scene: _Scene) -> None:
         """Row 42: the merge-thrash ladder keys a conviction as it keys a red single."""
