@@ -626,9 +626,9 @@ class TestTheAgentsToolCalls:
     async def test_an_answer_that_cannot_be_sent_is_an_error_to_the_agent(self) -> None:
         class _TooMuch:
             async def answer(self, call: ToolCall) -> ToolAnswer:
-                return ToolAnswer('x' * 10_000, is_error=False)
+                return ToolAnswer('x' * 100_000, is_error=False)
 
-        async with _running(_TooMuch(), TransportPolicy(max_control_bytes=9_000)) as (channel, peer):
+        async with _running(_TooMuch(), TransportPolicy(max_control_bytes=60_000)) as (channel, peer):
             await _call(peer, 'c-1')
             await peer.send(Heartbeat)
             await channel.next()
@@ -644,7 +644,7 @@ class TestTheAgentsToolCalls:
                     await _call(peer, f'c-{number}')
                 await channel.next()
 
-        assert tools is None or sorted(tools.cancelled) == ['c-0', 'c-1']
+        assert tools is None or tools.cancelled == [call.call_id for call in tools.asked]
 
     async def test_leaving_the_conversation_cancels_the_open_calls(self) -> None:
         tools = _Tools()

@@ -15,8 +15,11 @@ import asyncio
 import contextlib
 import logging
 from collections.abc import AsyncIterator
+from dataclasses import dataclass, field
 from datetime import datetime
-from typing import Any, TypeAlias, TypeVar
+from typing import Any, Final, Protocol, TypeAlias, TypeVar
+
+from pydantic import JsonValue, ValidationError
 
 from orchestrator.agent_attempt_state import AttemptRecord
 from orchestrator.agent_execution import AgentAttemptSpec
@@ -30,6 +33,7 @@ from orchestrator.agent_protocol import (
     Chunk,
     Collect,
     Fault,
+    FaultCode,
     Frame,
     FrameBase,
     Heartbeat,
@@ -46,15 +50,39 @@ from orchestrator.agent_protocol import (
     Start,
     Started,
     Status,
+    ToolCall,
+    ToolReply,
 )
 
-__all__ = ['AgentChannel', 'NoAnswer', 'RunEvent', 'WorkerHungUp', 'conversation']
+__all__ = ['AgentChannel', 'NoAnswer', 'RunEvent', 'ToolAnswer', 'ToolService', 'WorkerHungUp', 'conversation']
 
 logger = logging.getLogger(__name__)
 
 RunEvent: TypeAlias = Started | Heartbeat | Progress | Seal
 """What a worker reports of an attempt it was told to start."""
 _F = TypeVar('_F', bound=FrameBase)
+
+
+@dataclass(frozen=True)
+class ToolAnswer:
+    """What a tool call is answered with."""
+
+    result: JsonValue = field(repr=False)
+    is_error: bool
+
+
+class ToolService(Protocol):
+    """Answers the calls a running agent makes to tools its worker does not have.
+
+    Whether the agent may make a call, and the receipt of what the call
+    changed, are the service's. It can be asked again before it has answered,
+    and it is cancelled when the conversation ends.
+    """
+
+    async def answer(self, call: ToolCall) -> ToolAnswer: ...
+
+
+_CALL_FAILED: Final = ToolAnswer('the call failed on the workstation', is_error=True)
 
 
 class WorkerHungUp(ConnectionError):
@@ -66,12 +94,15 @@ class NoAnswer(ConnectionError):
 
 
 @contextlib.asynccontextmanager
-async def conversation(stream: FrameStream, record: AttemptRecord) -> AsyncIterator[AgentChannel]:
+async def conversation(
+    stream: FrameStream, record: AttemptRecord, *, tools: ToolService | None = None,
+) -> AsyncIterator[AgentChannel]:
     """A conversation over *stream* about the attempt of *record*, whose worker hears this side live throughout.
 
+    *tools* answers the agent's calls; without it, a call breaks the protocol.
     *stream* stays open; whoever opened it closes it.
     """
-    channel = AgentChannel(stream, record)
+    channel = AgentChannel(stream, record, tools)
     heartbeat = asyncio.create_task(channel.keep_alive())
     try:
         yield channel
@@ -79,17 +110,22 @@ async def conversation(stream: FrameStream, record: AttemptRecord) -> AsyncItera
         await stream.refuse(violation)
         raise
     finally:
-        heartbeat.cancel()
-        await asyncio.gather(heartbeat, return_exceptions=True)
+        beside = [heartbeat, *channel.open_calls]
+        for task in beside:
+            task.cancel()
+        await asyncio.gather(*beside, return_exceptions=True)
 
 
 class AgentChannel:
     """What can be asked of the worker, one question at a time."""
 
-    def __init__(self, stream: FrameStream, record: AttemptRecord) -> None:
+    def __init__(self, stream: FrameStream, record: AttemptRecord, tools: ToolService | None) -> None:
         self._stream = stream
         self._record = record
         self._policy = stream.policy
+        self._tools = tools
+        self.open_calls: set[asyncio.Task[None]] = set()
+        """The agent's tool calls that are being answered beside the conversation."""
         self._collecting = False
         """Whether the worker was asked for the files, which it then sends behind the manifest."""
         self._sealed: SealedManifest | None = None
@@ -208,12 +244,43 @@ class AgentChannel:
                 return frame
 
     async def _receive(self) -> Received:
-        received = await self._stream.receive()
-        if received is None:
-            raise WorkerHungUp('the worker hung up')
-        if isinstance(received.frame, Fault):
-            raise ProtocolViolation(received.frame.code, f'the worker refused: {received.frame.detail}')
-        return received
+        """The worker's next frame that is not a tool call: those are answered beside whoever reads."""
+        while (received := await self._stream.receive()) is not None:
+            match received.frame:
+                case Fault(code=code, detail=detail):
+                    raise ProtocolViolation(code, f'the worker refused: {detail}')
+                case ToolCall() as call:
+                    self._take_call(call)
+                case _:
+                    return received
+        raise WorkerHungUp('the worker hung up')
+
+    def _take_call(self, call: ToolCall) -> None:
+        if self._tools is None:
+            raise ProtocolViolation(FaultCode.BAD_ORDER, f'tool call {call.call_id}, but nothing answers any here')
+        if len(self.open_calls) >= self._policy.max_tool_calls:
+            raise ProtocolViolation(
+                FaultCode.OVERSIZE, f'tool call {call.call_id}, but {len(self.open_calls)} are open already')
+        answering = asyncio.create_task(self._answer(self._tools, call))
+        self.open_calls.add(answering)
+        answering.add_done_callback(self.open_calls.discard)
+
+    async def _answer(self, tools: ToolService, call: ToolCall) -> None:
+        try:
+            answer = await tools.answer(call)
+        except Exception as failure:
+            # Its text may quote the arguments.
+            logger.error(
+                'tool call %s to %s/%s failed: %s', call.call_id, call.server, call.tool, type(failure).__name__)
+            answer = _CALL_FAILED
+        for sendable in (answer, _CALL_FAILED):
+            try:
+                return await self._send(
+                    ToolReply, call_id=call.call_id, result=sendable.result, is_error=sendable.is_error)
+            except ConnectionError:
+                return  # Whoever reads finds out.
+            except (ProtocolViolation, ValidationError) as unsendable:
+                logger.error('an answer to tool call %s cannot be sent: %s', call.call_id, unsendable)
 
     @contextlib.asynccontextmanager
     async def _within(self, secs: float, what: str) -> AsyncIterator[None]:
