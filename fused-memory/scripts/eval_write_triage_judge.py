@@ -586,7 +586,7 @@ def _retrieve_snapshot(
     """
     import asyncio
 
-    from fused_memory.maintenance._utils import maintenance_service
+    from fused_memory.maintenance._utils import ServiceOpen, maintenance_service
     from fused_memory.server.write_triage import (
         resolve_bands,
         resolve_candidate_k,
@@ -603,7 +603,9 @@ def _retrieve_snapshot(
     )
 
     async def prefetch() -> dict[str, dict[str, Any]]:
-        async with maintenance_service(config=config) as (_, memory):
+        async with maintenance_service(
+            config=config, open_as=ServiceOpen.NONE,
+        ) as (_, memory):
             return await retrieval.prefetch_retrievals(
                 memory, labelled, project_id=project_id, k=k,
             )
