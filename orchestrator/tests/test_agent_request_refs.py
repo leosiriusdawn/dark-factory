@@ -16,7 +16,6 @@ from _fake_ssh import CONNECT_REFUSED, FakeSsh, install_fake_ssh
 from _git_fixtures import RepoSeed, seed_repo
 from _scene_git import commit, git
 
-from orchestrator.agent_execution import RemotePins
 from orchestrator.agent_protocol import RequestRef, pins_of
 from orchestrator.agent_request_refs import RequestRefs
 from orchestrator.gate_deployment import GateUnavailable, SshLink, run_captured
@@ -37,11 +36,9 @@ class _Project:
     def refs_of(self, request: RequestRef) -> RequestRefs:
         return RequestRefs(SshLink(ssh_host='box', run=run_captured), str(self.host_copy), request)
 
-    def pins(self, **overrides: str) -> RemotePins:
-        return pins_of(review_spec(**{'base_sha': self.main, 'tip_sha': self.tip, **overrides}))
-
-    async def publish(self, request: RequestRef, **overrides: str) -> None:
-        await self.refs_of(request).publish(self.pins(**overrides), project_root=self.checkout)
+    async def publish(self, request: RequestRef, *, tip_sha: str | None = None) -> None:
+        pins = pins_of(review_spec(base_sha=self.main, tip_sha=tip_sha or self.tip))
+        await self.refs_of(request).publish(pins, project_root=self.checkout)
 
     def on_host(self, *args: str) -> str:
         return git(self.checkout, '--git-dir', str(self.host_copy), *args)
