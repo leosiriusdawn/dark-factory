@@ -14,6 +14,7 @@ from __future__ import annotations
 import errno
 import fcntl
 import os
+import re
 import shlex
 import socket
 import subprocess
@@ -43,6 +44,10 @@ SERVICE = HERE / "zombie_leader_service.py"
 CLI_TIMEOUT = cli_timeout_from_env("FAKE_USER_SYSTEMCTL_TEST_TIMEOUT")
 UNIT = "zombie-leader.service"
 INACTIVE = 3
+THREAD_REPORT = re.compile(
+    r"^\s+tid=(?P<tid>\d+) state=(?P<state>\S) wchan=(?P<wchan>\S+) on_cpu_secs=(?P<on_cpu>\S+)$",
+    re.MULTILINE,
+)
 
 
 def bind_errno(port: int) -> int:
@@ -58,6 +63,7 @@ def bind_errno(port: int) -> int:
 
 @dataclass(frozen=True)
 class UnitWorld:
+    command: list[str]
     env: dict[str, str] = field(repr=False)
     state: Path
     ready: Path
@@ -114,6 +120,7 @@ def world(tmp_path: Path) -> Iterator[UnitWorld]:
     command = [sys.executable, "-I", str(SERVICE), str(ready), str(release), str(locks)]
     (unit_dir / UNIT).write_text(f"ExecStart={shlex.join(command)}\n")
     world = UnitWorld(
+        command=command,
         env={**os.environ, "HOME": str(home), "FAKE_SYSTEMD_STATE": str(tmp_path / "state")},
         state=tmp_path / "state",
         ready=ready,
@@ -145,6 +152,19 @@ def ungrouped_child() -> Iterator[subprocess.Popen[bytes]]:
     finally:
         child.kill()
         child.wait()
+
+
+@pytest.fixture
+def ungrouped_service(world: UnitWorld) -> Iterator[subprocess.Popen[bytes]]:
+    """zombie-leader.service's command, its leader already Z, leading no process group."""
+    service = subprocess.Popen(world.command)
+    try:
+        assert world.port
+        yield service
+    finally:
+        world.release.touch()
+        service.kill()
+        service.wait()
 
 
 def test_a_unit_whose_main_thread_exited_is_active_while_a_thread_runs(
@@ -182,3 +202,22 @@ def test_a_unit_still_running_at_the_stop_deadline_fails_naming_it(
     assert f"{UNIT} (pid {ungrouped_child.pid}) still running" in proc.stderr
     assert unit_pid(world.state, UNIT) == ungrouped_child.pid
     assert ungrouped_child.poll() is None
+
+
+def test_a_failed_stop_says_what_each_remaining_thread_is_doing(
+    world: UnitWorld, ungrouped_service: subprocess.Popen[bytes]
+) -> None:
+    pid = ungrouped_service.pid
+    pid_file(world.state, UNIT).write_text(str(pid))
+
+    proc = world.systemctl("stop", UNIT, FAKE_SYSTEMD_STOP_DEADLINE_SECS="0")
+
+    assert proc.returncode == 1, proc.stdout + proc.stderr
+    assert f"{UNIT} (pid {pid}) still running" in proc.stderr
+    remaining = {task.name for task in Path(f"/proc/{pid}/task").iterdir()} - {str(pid)}
+    reported = list(THREAD_REPORT.finditer(proc.stderr))
+    assert {thread["tid"] for thread in reported} == remaining, proc.stderr
+    for thread in reported:
+        assert thread["state"] not in {"Z", "X", "?"}, thread[0]
+        assert thread["wchan"] != "?", thread[0]
+        assert float(thread["on_cpu"]) >= 0, thread[0]
