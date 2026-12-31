@@ -74,7 +74,6 @@ from orchestrator.git_ops import (
     _assert_no_conflict_markers,
     _git_stderr_is_unresolved_ref,
 )
-from orchestrator.git_run import GitQueryError
 from orchestrator.index_lock_liveness import GitProcess, GitProcessScan, scan_index_lock_holders
 from orchestrator.lane_branch_holder import BranchCheckedOutElsewhere, BranchHolderAction
 from orchestrator.merge_lane.gates import _map_advance_failure
@@ -8955,90 +8954,6 @@ class TestParseDiffLineRanges:
 
 
 # ---------------------------------------------------------------------------
-# get_changed_line_ranges — async method unit tests (step-5)
-# ---------------------------------------------------------------------------
-
-
-@pytest.mark.asyncio
-class TestGetChangedLineRanges:
-    """PRD merge-pre-verify-screen §7 S1.3 ref: real git, not a mocked ``_run``."""
-
-    @staticmethod
-    def _commit_on(repo: Path, branch: str, name: str, text: str = 'changed\n') -> None:
-        _git(repo, 'checkout', '-q', '-b', branch, 'main')
-        (repo / name).write_text(text)
-        _git(repo, 'add', name)
-        _git(repo, 'commit', '-q', '-m', f'add {name}')
-        _git(repo, 'checkout', '-q', 'main')
-
-    async def test_returns_exact_old_side_ranges_whatever_the_colour_config(
-        self, git_config, git_repo,
-    ):
-        lines = [f'line {n}\n' for n in range(1, 11)]
-        (git_repo / 'lines.txt').write_text(''.join(lines))
-        _git(git_repo, 'add', 'lines.txt')
-        _git(git_repo, 'commit', '-q', '-m', 'add lines.txt')
-        lines[4] = 'line 5 changed\n'
-        self._commit_on(git_repo, 'task/31', 'lines.txt', ''.join(lines))
-        _git(git_repo, 'config', 'color.ui', 'always')
-        ops = GitOps(git_config, git_repo)
-
-        result = await ops.get_changed_line_ranges('31')
-
-        assert result == {'lines.txt': [(5, 5)]}
-
-    async def test_branch_with_no_commits_returns_empty_dict(self, git_config, git_repo):
-        _git(git_repo, 'branch', 'task/789', 'main')
-        ops = GitOps(git_config, git_repo)
-
-        assert await ops.get_changed_line_ranges('789') == {}
-
-    async def test_bare_id_diffs_the_task_branch_not_a_same_named_ref(self, git_config, git_repo):
-        self._commit_on(git_repo, 'task/5563', 'task_file.txt')
-        self._commit_on(git_repo, '5563', 'unrelated_file.txt')
-        ops = GitOps(git_config, git_repo)
-
-        result = await ops.get_changed_line_ranges('5563')
-
-        assert set(result) == {'task_file.txt'}
-
-    async def test_bare_id_never_resolves_as_an_abbreviated_commit_sha(
-        self, git_config, git_repo,
-    ):
-        self._commit_on(git_repo, 'scratch', 'unrelated_file.txt')
-        abbrev = subprocess.run(
-            ['git', 'rev-parse', '--short=7', 'scratch'],
-            cwd=git_repo, check=True, capture_output=True, text=True,
-        ).stdout.strip()
-        _git(git_repo, 'branch', '-q', '-D', 'scratch')
-        self._commit_on(git_repo, f'task/{abbrev}', 'task_file.txt')
-        ops = GitOps(git_config, git_repo)
-
-        result = await ops.get_changed_line_ranges(abbrev)
-
-        assert set(result) == {'task_file.txt'}
-
-    async def test_prefixed_ref_still_works(self, git_config, git_repo):
-        self._commit_on(git_repo, 'task/77', 'task_file.txt')
-        ops = GitOps(git_config, git_repo)
-
-        result = await ops.get_changed_line_ranges('task/77')
-
-        assert set(result) == {'task_file.txt'}
-
-    async def test_missing_ref_raises_naming_ref_rc_and_stderr(self, git_config, git_repo):
-        ops = GitOps(git_config, git_repo)
-
-        with pytest.raises(GitQueryError) as excinfo:
-            await ops.get_changed_line_ranges('9999')
-
-        message = str(excinfo.value)
-        assert 'main...task/9999' in message
-        assert 'exited 128' in message
-        assert 'task/9999' in message.partition('exited 128')[2]
-
-
-# ---------------------------------------------------------------------------
 # parse_diff_added_line_ranges — NEW-side pure parser unit tests (task 2750)
 # ---------------------------------------------------------------------------
 
@@ -9130,9 +9045,8 @@ class TestParseDiffAddedLineRanges:
 class TestGetNewSideChangedLineRanges:
     """Unit tests for GitOps.get_new_side_changed_line_ranges (task 2750).
 
-    New-side counterpart of get_changed_line_ranges: runs the diff in the
-    *worktree* (not project_root), over ``{from_sha}..HEAD`` (not
-    ``main...ref``), and delegates to the new-side parser.
+    Runs the diff in the *worktree* (not project_root), over
+    ``{from_sha}..HEAD``, and delegates to the new-side parser.
     """
 
     async def test_invokes_correct_git_command_in_worktree(

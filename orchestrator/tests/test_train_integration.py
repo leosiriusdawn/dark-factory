@@ -1,23 +1,19 @@
 """Integration gate: ε task 1708 — real reify train lands via one union verify (§B B1-B8).
 
-Characterization/gate tests of the already-landed coupling-tolerant train former
-(tasks α=1704, β=1705, γ=1706, δ=1707).  These tests are GREEN-on-arrival against
-the landed code; a persistent RED after the harness scaffolding (step-2) is built
-signals a real integration regression and must be escalated.
+Characterization/gate tests of how an atomic train lands.  A persistent RED signals
+a real integration regression and must be escalated.
 
 Scope:
   B1+B7 — a real 2-member, different-crate train lands via exactly ONE union verify;
            verifies-per-landed-task = 0.5 < the single-merge baseline 1.0
   B2     — a lower-member compile break is CAUGHT by the union verify → blocked
-  B3+B4  — real select_train_members co-selects non-overlapping ranges, rejects overlapping
   B8     — a lone merge-ready task merges solo without forming a train
 
 B5 (conflict-eject) and B6 (bounded attribution) are already locked by their owning
 tasks' tests (test_atomic_train_merge.py / test_workflow_train_attribution.py) and
 are not re-derived here.
 
-Pattern: real git + real cargo where observable (B1/B2/B8 via cargo_or_skip);
-         real git + no cargo for B3/B4 (selection predicate only).
+Pattern: real git + real cargo where observable (B1/B2/B8 via cargo_or_skip).
 Helper functions are folded into this file (used by this file only) to avoid any
 sys.modules['conftest'] collision (repo convention).
 """
@@ -266,8 +262,8 @@ class TestTrainIntegrationB1B7:
     Verifies-per-landed-task = 1 (union verify) / 2 (members) = 0.5, which is
     strictly less than the single-merge baseline of 1.0, recording a delta of 0.5.
 
-    Gated by cargo_or_skip (session fixture).  GREEN on arrival against the landed
-    former; persistent RED = integration regression → escalate.
+    Gated by cargo_or_skip (session fixture).  Persistent RED = integration
+    regression → escalate.
     """
 
     @pytest.mark.large
@@ -412,8 +408,8 @@ class TestTrainIntegrationB2:
     is captured.
 
     This is the load-bearing union-scope correctness invariant (§A.1 / §B B2) proven
-    end-to-end.  Gated by cargo_or_skip.  GREEN on arrival — a persistent RED signals
-    a regression in the former's post-merge verify→block path.
+    end-to-end.  Gated by cargo_or_skip.  A persistent RED signals a
+    regression in the train's post-merge verify→block path.
     """
 
     @pytest.mark.large
@@ -499,157 +495,6 @@ class TestTrainIntegrationB2:
         assert not merged_events, (
             f"expected NO train_merged event when train is blocked by compile break, "
             f"got: {merged_events}"
-        )
-
-
-# ---------------------------------------------------------------------------
-# B3+B4: selection contract — non-overlapping co-selected, overlapping rejected
-# ---------------------------------------------------------------------------
-
-
-@pytest.mark.asyncio
-class TestTrainIntegrationB3B4:
-    """B3+B4 selection contract: real select_train_members over real git line ranges.
-
-    B3: two candidates edit the SAME file in NON-overlapping line ranges →
-        co-selected (returns 2-member list).
-    B4: two candidates edit OVERLAPPING line ranges → NOT co-selected (returns []).
-
-    No cargo needed — this only tests the selection predicate with real git diffs.
-    GREEN on arrival.
-    """
-
-    async def test_non_overlapping_ranges_co_selected(
-        self,
-        tmp_path: Path,
-    ) -> None:
-        """B3: non-overlapping edits to the same file are co-selected.
-
-        Anchor edits line 3 of crate_a/src/lib.rs (modifies the ``value`` field
-        comment); candidate appends after the last line (anchored at line 21).
-        parse_diff_line_ranges maps pure insertions to point ranges at their
-        old-side anchor: (3,3) vs (21,21) → non-overlapping → co-selected.
-        """
-        from orchestrator.merge_lane.train_selection import select_train_members
-
-        repo = seed_repo(tmp_path, _workspace_seed())
-        config = make_train_config(repo, tmp_path / "target_b3")
-        git_ops = GitOps(config.git, repo)
-
-        _, main_sha, _ = await _run(["git", "rev-parse", "main"], cwd=repo)
-        main_sha = main_sha.strip()
-
-        # Anchor: modifies line 3 ("pub value: u32,") — a CHANGE, not an insertion,
-        # so the diff covers the exact line number in the old (main) side.
-        def edit_b3_anchor(wt: Path) -> None:
-            lib = wt / "crate_a" / "src" / "lib.rs"
-            lib.write_text(
-                lib.read_text().replace(
-                    "    pub value: u32,",
-                    "    pub value: u32, // b3_anchor_edit",
-                )
-            )
-
-        # Candidate: appends a new public function after the closing brace (line 21).
-        # The insertion is anchored at line 21 → range (21,21) vs anchor's (3,3).
-        def edit_b3_candidate(wt: Path) -> None:
-            lib = wt / "crate_a" / "src" / "lib.rs"
-            lib.write_text(lib.read_text() + "\npub fn b3_candidate_fn() -> u32 { 31 }\n")
-
-        _wt_anchor, _sha_anchor = await make_stacked_member(
-            git_ops, "b3_anchor", main_sha, edit_b3_anchor
-        )
-        _wt_candidate, _sha_candidate = await make_stacked_member(
-            git_ops, "b3_candidate", main_sha, edit_b3_candidate
-        )
-
-        # Get real git line ranges for each branch vs main.
-        ranges_anchor = await git_ops.get_changed_line_ranges("task/b3_anchor")
-        ranges_candidate = await git_ops.get_changed_line_ranges("task/b3_candidate")
-
-        ranges_by_id = {
-            "b3_anchor": ranges_anchor,
-            "b3_candidate": ranges_candidate,
-        }
-
-        result = select_train_members(
-            "b3_anchor",
-            ["b3_candidate"],
-            ranges_by_id,
-            max_members=2,
-        )
-
-        assert len(result) == 2, (
-            f"B3: expected non-overlapping pair to be co-selected (2-member list), "
-            f"got: {result!r}; "
-            f"anchor ranges: {ranges_anchor!r}, candidate ranges: {ranges_candidate!r}"
-        )
-
-    async def test_overlapping_ranges_not_co_selected(
-        self,
-        tmp_path: Path,
-    ) -> None:
-        """B4: overlapping edits to the same file line are NOT co-selected.
-
-        Both anchor and candidate modify line 3 of crate_a/src/lib.rs
-        (the ``value`` field) → both get range (3,3) on the old side →
-        overlapping → select_train_members returns [].
-        """
-        from orchestrator.merge_lane.train_selection import select_train_members
-
-        repo = seed_repo(tmp_path, _workspace_seed())
-        config = make_train_config(repo, tmp_path / "target_b4")
-        git_ops = GitOps(config.git, repo)
-
-        _, main_sha, _ = await _run(["git", "rev-parse", "main"], cwd=repo)
-        main_sha = main_sha.strip()
-
-        # Anchor: changes the same line 3 with one variant.
-        def edit_b4_anchor(wt: Path) -> None:
-            lib = wt / "crate_a" / "src" / "lib.rs"
-            lib.write_text(
-                lib.read_text().replace(
-                    "    pub value: u32,",
-                    "    pub value: u32, // b4_anchor",
-                )
-            )
-
-        # Candidate: changes the SAME line 3 with a different variant.
-        def edit_b4_candidate(wt: Path) -> None:
-            lib = wt / "crate_a" / "src" / "lib.rs"
-            lib.write_text(
-                lib.read_text().replace(
-                    "    pub value: u32,",
-                    "    pub value: u32, // b4_candidate",
-                )
-            )
-
-        _wt_anchor, _sha_anchor = await make_stacked_member(
-            git_ops, "b4_anchor", main_sha, edit_b4_anchor
-        )
-        _wt_candidate, _sha_candidate = await make_stacked_member(
-            git_ops, "b4_candidate", main_sha, edit_b4_candidate
-        )
-
-        ranges_anchor = await git_ops.get_changed_line_ranges("task/b4_anchor")
-        ranges_candidate = await git_ops.get_changed_line_ranges("task/b4_candidate")
-
-        ranges_by_id = {
-            "b4_anchor": ranges_anchor,
-            "b4_candidate": ranges_candidate,
-        }
-
-        result = select_train_members(
-            "b4_anchor",
-            ["b4_candidate"],
-            ranges_by_id,
-            max_members=2,
-        )
-
-        assert result == [], (
-            f"B4: expected overlapping pair NOT to be co-selected (returns []), "
-            f"got: {result!r}; "
-            f"anchor ranges: {ranges_anchor!r}, candidate ranges: {ranges_candidate!r}"
         )
 
 

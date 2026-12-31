@@ -13,14 +13,10 @@ from orchestrator.narrow_gate_class import (
     MergeGateResolution,
     MissReason,
 )
-from orchestrator.narrow_gate_config import NarrowMergeGateConfig
 from orchestrator.narrow_gate_delta import (
-    classify_branch_change,
     classify_branch_docs_change,
     classify_tree_delta,
-    narrow_member_ids,
     read_tree_delta,
-    train_exclusions,
 )
 
 pytestmark = pytest.mark.medium
@@ -156,62 +152,6 @@ class TestClassifyTreeDelta:
         classification = await classify_tree_delta(repo.root, '0' * 40, repo.sha('HEAD'), DOCS_PATHS)
 
         assert classification == _full(MissReason.DELTA_UNREADABLE, None)
-
-
-@pytest.mark.asyncio
-class TestBranchChange:
-
-    async def test_a_docs_branch_stays_docs_after_main_moves_ahead_with_code(self, repo: LandingRepo) -> None:
-        repo.git('checkout', '-q', '-b', 'task/docs')
-        repo.commit('docs', {'docs/a.md': 'reworded\n'})
-        repo.git('checkout', '-q', 'main')
-        repo.commit('code on main', {_PY: '"""Module."""\nx = 99\n'})
-
-        classification = await classify_branch_change(repo.root, 'main', 'task/docs', DOCS_PATHS)
-
-        assert classification == GateClassification(MergeGateResolution.DOCS)
-
-    async def test_an_unknown_branch_takes_the_full_gate(self, repo: LandingRepo) -> None:
-        classification = await classify_branch_change(repo.root, 'main', 'task/absent', DOCS_PATHS)
-
-        assert classification == _full(MissReason.DELTA_UNREADABLE, None)
-
-    async def test_narrow_member_ids_keeps_only_narrow_branches(self, repo: LandingRepo) -> None:
-        for branch, files in (
-            ('task/docs', {'docs/a.md': 'reworded\n'}),
-            ('task/comments', {_PY: '"""Module."""\nx = 1  # why\n'}),
-            ('task/code', {_PY: '"""Module."""\nx = 3\n'}),
-        ):
-            repo.git('checkout', '-q', '-b', branch, 'main')
-            repo.commit(branch, files)
-        repo.git('checkout', '-q', 'main')
-
-        members = await narrow_member_ids(repo.root, 'main', {
-            '1': 'task/docs', '2': 'task/comments', '3': 'task/code', '4': 'task/absent',
-        }, DOCS_PATHS)
-
-        assert members == frozenset({'1', '2'})
-
-    async def test_train_exclusions_are_the_narrow_members_while_the_gate_is_on(self, repo: LandingRepo) -> None:
-        for branch, files in (('task/docs', {'docs/a.md': 'reworded\n'}), ('task/code', {_PY: 'x = 3\n'})):
-            repo.git('checkout', '-q', '-b', branch, 'main')
-            repo.commit(branch, files)
-        repo.git('checkout', '-q', 'main')
-        gate = NarrowMergeGateConfig(enabled=True, docs_paths=DOCS_PATHS)
-
-        excluded = await train_exclusions(gate, repo.root, 'main', {'1': 'task/docs', '2': 'task/code'})
-
-        assert excluded == frozenset({'1'})
-
-    async def test_train_exclusions_read_no_git_while_the_gate_is_off(
-        self, tmp_path: Path, caplog: pytest.LogCaptureFixture,
-    ) -> None:
-        gate = NarrowMergeGateConfig(enabled=False, docs_paths=DOCS_PATHS)
-
-        excluded = await train_exclusions(gate, tmp_path / 'no-repo', 'main', {'1': 'task/docs'})
-
-        assert excluded == frozenset()
-        assert caplog.records == []
 
 
 @pytest.mark.asyncio
