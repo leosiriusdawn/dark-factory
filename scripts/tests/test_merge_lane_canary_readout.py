@@ -258,6 +258,7 @@ def test_an_inherited_probe_at_a_chain_landing_is_a_chain_attributed_red_main(ma
     (episode,) = [line for line in lines if line.startswith(f'- first red {shas["f2"][:12]}')]
     assert '(module orchestrator)' in episode
     assert f'green {shas["d2"][:12]}' in episode
+    assert 'candidate range open: no earlier SHA is known green' in episode
     assert '- merge verifies started on red: 1 of 2 (50.0%), 0 failed' in lines
     assert '- task verifies started on red: 2 of 2 (100.0%), 1 failed' in lines
 
@@ -289,6 +290,15 @@ def test_the_red_main_section_names_the_sources_that_measured_main(
     assert ('main-health probe' in measured_from) == ('probe' in sources)
     assert sum(line.startswith('- first red ') for line in lines) == n_episodes
     assert any(line.startswith(f'| chain-attributed red-main episodes | {n_episodes} |') for line in lines)
+
+
+def test_a_sweep_episode_states_the_landing_its_candidate_range_starts_after(project, tmp_path):
+    root, _shas, extract = project
+    out = tmp_path / 'canary.md'
+    run_readout(root, extract, out)
+    (episode,) = [line for line in out.read_text(encoding='utf-8').splitlines() if line.startswith('- first red ')]
+    d1_landed = at(30).isoformat(timespec='seconds')
+    assert f'candidate range after {d1_landed}' in episode
 
 
 def test_the_window_is_half_open(project, tmp_path):
