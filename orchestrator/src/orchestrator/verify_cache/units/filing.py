@@ -84,44 +84,44 @@ _DROPPED_FOR_HOURS: Final = 24.0
 _UNPINNED_FOR: Final = timedelta(hours=1)
 
 
-class _Filed(NamedTuple):
+class _KindFiling(NamedTuple):
     """How a kind of divergence is filed: its table, and what its task says it is evidence of."""
 
     table: DefectTable
     says: str
 
 
-_TABLE: Final[Mapping[DivergenceKind, _Filed]] = MappingProxyType({
-    DivergenceKind.MISSED_INPUT: _Filed(
+_TABLE: Final[Mapping[DivergenceKind, _KindFiling]] = MappingProxyType({
+    DivergenceKind.MISSED_INPUT: _KindFiling(
         DefectTable.TEST_UNIT_MISSED_INPUT,
         'A unit whose recording held was run and failed, and two of its later runs failed too. The test '
         'depends on something that was not observed, so a replay of it would have hidden the failure. Find '
         'what it is and make the cache observe it.',
     ),
-    DivergenceKind.UNSTABLE_OBSERVATIONS: _Filed(
+    DivergenceKind.UNSTABLE_OBSERVATIONS: _KindFiling(
         DefectTable.TEST_UNIT_UNSTABLE_OBSERVATIONS,
         'A unit whose recording held was run and passed, but read the content of a file its recording does '
         'not name. Something that decides what the test reads was not observed. Find what it is and make the '
         'cache observe it.',
     ),
-    DivergenceKind.UNCLASSIFIED: _Filed(
+    DivergenceKind.UNCLASSIFIED: _KindFiling(
         DefectTable.TEST_UNIT_UNCLASSIFIED,
         'A unit whose recording held was run and failed, and its later runs did not settle whether it fails '
         'again. Find out whether the cache missed an input or the test gives different results on the same '
         'inputs, and fix that.',
     ),
-    DivergenceKind.UNSTABLE_RESULT: _Filed(
+    DivergenceKind.UNSTABLE_RESULT: _KindFiling(
         DefectTable.TEST_UNIT_UNSTABLE_RESULT,
         'A unit whose recording held was run and failed, and then two of its later runs passed. The test '
         'gives different results on the same inputs. Make it give one.',
     ),
-    DivergenceKind.WRONG_BUILD: _Filed(
+    DivergenceKind.WRONG_BUILD: _KindFiling(
         DefectTable.TEST_UNIT_WRONG_BUILD,
         'A build recording held, the program was built anyway, and its content or its list of tests '
         'differed. The inputs the project lists for the program leave something out. Find what it is and '
         'list it.',
     ),
-    DivergenceKind.SHARED_PATH: _Filed(
+    DivergenceKind.SHARED_PATH: _KindFiling(
         DefectTable.TEST_UNIT_SHARED_PATH,
         'A unit replayed or was left out, and an answer it had been given about a place verifies can write '
         'had changed by the end. The test reads what another test or another verify writes. Give it a place '
@@ -304,10 +304,10 @@ class DivergenceFiling:
 
     def _row(self, site: _Site, pins: Sequence[Pin]) -> DefectRow:
         """The row of *site*, whose *pins* have no task, with what is kept of its latest divergence."""
-        filed = _TABLE[site.kind]
-        statement = f'{filed.says}\n\n{self._what_a_pin_is()}\n\n{self.evidence.told(self._key(site))}'
+        kind_filing = _TABLE[site.kind]
+        statement = f'{kind_filing.says}\n\n{self._what_a_pin_is()}\n\n{self.evidence.told(self._key(site))}'
         return DefectRow(
-            self._anchored(site), filed.table, tests=tuple(pin.subject for pin in pins), seconds=0.0, statement=statement)
+            self._anchored(site), kind_filing.table, tests=tuple(pin.subject for pin in pins), seconds=0.0, statement=statement)
 
     def _what_a_pin_is(self) -> str:
         config = self.project_root / 'dark-factory-orchestrator.yaml'
@@ -349,8 +349,8 @@ class DivergenceFiling:
     async def _left(self, unit_class: TestUnitClass, day: date) -> int:
         """How many tasks *unit_class* may still file on *day*."""
         record = (await self.store.class_records()).get(unit_class)
-        filed = 0 if record is None else sum(filing.filed for filing in record.filings if filing.day == day)
-        return max(0, TASKS_A_DAY - filed)
+        already_filed = 0 if record is None else sum(filing.filed for filing in record.filings if filing.day == day)
+        return max(0, TASKS_A_DAY - already_filed)
 
     async def _file_rows(self, rows: Sequence[DefectRow], cap: int, run: FilingRun) -> Filed | None:
         """What file_rows made of *rows*; None, and why is logged, when it did not start."""
