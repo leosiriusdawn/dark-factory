@@ -181,16 +181,19 @@ class _Machine:
         return done.returncode, [frame for frame in frames if not isinstance(frame, Heartbeat)]
 
     @contextlib.asynccontextmanager
-    async def started(self, spec: AgentAttemptSpec, **timing: Any) -> AsyncIterator[_Connection]:
-        """A connection whose attempt has started and whose CLI has set itself up."""
-        async with self.connection(spec, **timing) as controller:
-            async with _alive(controller):
-                await controller.prepare(_MANIFEST, _OBJECTS)
-                await controller.until(Ready)
-                await controller.start(_CREDENTIAL)
-                await controller.until(Started)
-                await self.running_cli(spec)
+    async def started(self, spec: AgentAttemptSpec) -> AsyncIterator[_Connection]:
+        """A connection whose attempt runs."""
+        async with self.connection(spec) as controller:
+            await self.run(controller)
             yield controller
+
+    async def run(self, controller: Controller) -> None:
+        """Prepare and start *controller*'s attempt; returns once its CLI has set itself up."""
+        await controller.prepare(_MANIFEST, _OBJECTS)
+        await controller.until(Ready)
+        await controller.start(_CREDENTIAL)
+        await controller.until(Started)
+        await self.running_cli(controller.spec)
 
     def stop_everything(self) -> None:
         for process in self._processes:
@@ -202,23 +205,6 @@ class _Machine:
                 for pid in filter(None, (run['pid'], run['descendant'])):
                     if pid_running(pid):
                         os.kill(pid, signal.SIGKILL)
-
-
-@pytest.mark.timing(reason="a worker's lease runs out in real time, so its controller renews it in real time")
-@contextlib.asynccontextmanager
-async def _alive(controller: Controller) -> AsyncIterator[None]:
-    """Keep the worker's lease on *controller* renewed for as long as this lasts."""
-    async def beat() -> None:
-        while True:
-            await controller.send(Heartbeat)
-            await asyncio.sleep(0.2)
-
-    beating = asyncio.create_task(beat())
-    try:
-        yield
-    finally:
-        beating.cancel()
-        await asyncio.gather(beating, return_exceptions=True)
 
 
 @pytest.fixture
@@ -393,10 +379,21 @@ class TestARunningAttemptIsStopped:
     async def test_by_a_controller_that_is_gone_for_a_whole_lease(
         self, machine: _Machine, bystander: Any, hung_up: bool,
     ) -> None:
+        async def renew_the_lease(controller: Controller) -> None:
+            while True:
+                await controller.send(Heartbeat)
+                await asyncio.sleep(0.2)
+
         machine.install_cli(**_STUBBORN)
         spec = machine.spec()
 
-        async with machine.started(spec, lease_secs=3.0) as controller:
+        async with machine.connection(spec, lease_secs=3.0) as controller:
+            renewing = asyncio.create_task(renew_the_lease(controller))
+            try:
+                await machine.run(controller)
+            finally:
+                renewing.cancel()
+                await asyncio.gather(renewing, return_exceptions=True)
             if hung_up:
                 await controller.stream.close()
             assert await controller.exit_status() == 0, controller.stderr
