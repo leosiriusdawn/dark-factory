@@ -220,7 +220,7 @@ ENTRIES: Entries = (
         '_cold_fallbacks', '_escalation_queue', '_event_store', '_git_ops', '_lane_lock_wait_secs', '_run_ids'), WIRED),
     *_held('screen.py', 'MergeScreen', ('_base_verdicts',), CACHE),
     *_held('screen.py', 'MergeScreen', ('_error_streak', '_stood_down'), OBSERVED),
-    *_held('screen.py', '_LaneChoice', ('fallback_reason', 'kind', 'wanted'), VALUE),
+    *_held('screen.py', '_LaneChoice', ('fallback_reason', 'kind'), VALUE),
     *_held('skew_tripwire.py', None, ('_ABANDONED_ORACLES',), PROCESS),
     *_held('speculation_controller.py', 'PermitLedger', ('_depth', '_token_factory'), WIRED),
     *_held('speculation_controller.py', 'PermitLedger', ('_live', '_slot'), SPECULATION),

@@ -2126,7 +2126,6 @@
     "orchestrator/src/orchestrator/merge_lane/screen.py::ScreenPort::screen_item": 0,
     "orchestrator/src/orchestrator/merge_lane/screen.py::ScreenVerdict::error_checks": 2,
     "orchestrator/src/orchestrator/merge_lane/screen.py::ScreenVerdict::finding_checks": 2,
-    "orchestrator/src/orchestrator/merge_lane/screen.py::_LaneChoice::__init__": 0,
     "orchestrator/src/orchestrator/merge_lane/screen.py::_LaneChoice::fall_back": 0,
     "orchestrator/src/orchestrator/merge_lane/screen.py::_bounce_outcome": 3,
     "orchestrator/src/orchestrator/merge_lane/screen.py::_check_rows": 1,

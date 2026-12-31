@@ -302,13 +302,13 @@ def _prefix_errored(cause: str) -> PrefixVerdict:
     return PrefixVerdict('error', causes=(cause,))
 
 
+@dataclass
 class _LaneChoice:
     """Which tree kind one screen runs in; a fallback from *wanted* sticks for its re-runs."""
 
-    def __init__(self, wanted: ScreenLane) -> None:
-        self.wanted = wanted
-        self.kind: ScreenLaneKind = 'warm'
-        self.fallback_reason = ''
+    wanted: ScreenLane
+    kind: ScreenLaneKind = 'warm'
+    fallback_reason: str = ''
 
     def fall_back(self, reason: str) -> None:
         self.kind = 'fallback'
