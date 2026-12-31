@@ -173,6 +173,7 @@ from orchestrator.artifacts import (
     verdict_minted_under,
 )
 from orchestrator.base_staleness import BaseStaleness, measure_base_staleness
+from orchestrator.baseline_attribution import skip_is_audited
 from orchestrator.blocker_severity_check import check_blocker_severity
 from orchestrator.branch_base import commits_above, own_work_base
 from orchestrator.branch_growth import (
@@ -3282,9 +3283,10 @@ class TaskWorkflow:
         The guard is skipped when switched off, when the verify timed out, or
         for a category too flaky to re-check on main. Either way, the call or
         the skip is recorded as one ``main_probe`` row and one INFO line
-        (task 12045). The returned sha is the one the probe used, so the
-        caller's fingerprint names the same main without a second
-        ``get_main_sha()`` call.
+        (task 12045). About one answer in ten that main's gate pass gives
+        without a probe is probed to audit it (task 15697). The returned sha
+        is the one the probe used, so the caller's fingerprint names the same
+        main without a second ``get_main_sha()`` call.
         """
         assert self.worktree is not None
         sink = main_probe_sink(
@@ -3306,6 +3308,7 @@ class TaskWorkflow:
         return await verify_failure_is_preexisting_on_main(
             self.worktree, self.config, self._module_configs,
             self._task_files, result, self.git_ops, role='task', record_sink=sink,
+            audit_skip=skip_is_audited(self.task_id, attempt),
         )
 
     async def _record_task_verify_red(self, result: VerifyResult, *, attempt_id: int) -> None:
