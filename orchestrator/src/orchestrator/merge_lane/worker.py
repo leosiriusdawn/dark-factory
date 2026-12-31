@@ -91,6 +91,7 @@ from orchestrator.merge_lane.cas_loop import (
     open_gate,
 )
 from orchestrator.merge_lane.chain_reservation import ChainReservations
+from orchestrator.merge_lane.chain_screen import screened_chain
 from orchestrator.merge_lane.contained_entries import (
     contained_entries,
     entries_to_adopt,
@@ -7623,11 +7624,16 @@ class SpeculativeMergeWorker:
     async def _build_planned_chain(
         self, item: RealMergeItem, plan: ChainPlan,
     ) -> ChainResult | None:
-        """Build *plan* inside *item*'s verify task, then confirm its reservation
-        onto the built links, or release it on None or any raise (task 7824)."""
+        """Build *plan* inside *item*'s verify task (task 7824), screen its tip,
+        then confirm its reservation onto the links the screen kept, or release
+        it on None or any raise. A cut link goes back to the pool."""
         owner = item.request
         try:
             result = await self._build_deep_chain(item, plan)
+            result = await screened_chain(
+                self._screen, self._git_ops, task_id=owner.task_id,
+                base_sha=plan.base, chain=result, config=owner.config,
+            )
         except BaseException:
             self._chain_reservations.release(owner.request_id)
             raise
