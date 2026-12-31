@@ -9,7 +9,9 @@ members. ``run_tree`` runs one tree on its own. ``main`` is the read-only
 command ``python -m orchestrator.merge_lane.culprit_scan <observation id>``.
 
 A test check runs as its node id in its module's test leg; a lint or
-type-check check runs as its module's leg alone (``LEG_OF_CHECK_KIND``).
+type-check check runs as its module's leg alone (``LEG_OF_CHECK_KIND``); a
+run-all member check runs as that member alone, through the project's own
+command for one (``run_all_member.py::run_member_alone``).
 """
 
 from __future__ import annotations
@@ -42,6 +44,7 @@ from orchestrator.config import ModuleConfig, OrchestratorConfig, load_config
 from orchestrator.event_store import EventStore, EventType
 from orchestrator.git_ops import GitOps, WorktreeKind
 from orchestrator.merge_lane.tested_tree import TestedTree, TestedTreeViolation
+from orchestrator.run_all_member import run_member_alone
 from orchestrator.verify import (
     LegVerdict,
     NodeIdCollection,
@@ -55,6 +58,7 @@ from orchestrator.verify import (
     run_leg_alone,
     run_node_id_groups,
 )
+from orchestrator.verify_event_channel import MemberOutcome
 from orchestrator.verify_evidence import Leg, module_leg_of, red_module_legs, units_from_wire
 
 logger = logging.getLogger(__name__)
@@ -80,7 +84,7 @@ __all__ = [
 ]
 
 
-#: The module leg each non-test check kind runs as.
+#: The module leg each leg check kind runs as.
 LEG_OF_CHECK_KIND: Mapping[CheckKind, Leg] = MappingProxyType({CheckKind.LINT: Leg.LINT, CheckKind.TYPE: Leg.TYPE})
 
 
@@ -456,7 +460,7 @@ def _map_checks(
     checks: Sequence[Check],
     red_test_modules: frozenset[str],
 ) -> dict[Check, _Target]:
-    """Each test check's target; a leg check names its module and needs none."""
+    """Each test check's target; a leg check names its module and a member check itself, so neither needs one."""
     return {
         check: _map_check(tree, module_configs, check, red_test_modules)
         for check in checks if check.kind is CheckKind.TEST
@@ -606,7 +610,7 @@ async def _prepare(env: _Env, spec: _TreeSpec, worktree: Path | None) -> TreePro
 
 @dataclass(frozen=True)
 class _FailedRun:
-    """The checks one verify of a run failed, a test module's or a leg's, and that verify's evidence."""
+    """The checks one verify of a run failed, a test module's, a leg's or a member's, and that verify's evidence."""
 
     checks: tuple[Check, ...]
     evidence: FailureEvidence
@@ -618,16 +622,16 @@ _Ran = tuple[dict[Check, CheckStatus], tuple[_FailedRun, ...]]
 async def _run_checks(
     env: _Env, worktree: Path, checks: Sequence[Check], mapping: Mapping[Check, _Target],
 ) -> _Ran:
-    """One run of *checks* on *worktree*, in the merge role: the tests, then the legs; statuses in *checks* order.
+    """One run of *checks* on *worktree*, in the merge role: the tests, then the rest; statuses in *checks* order.
 
-    The failed runs are the test modules' in run order, then the legs'.
+    The failed runs are the test modules' in run order, then the rest's in *checks* order.
     """
     tests = [check for check in checks if check.kind is CheckKind.TEST]
-    legs = [check for check in checks if check.kind is not CheckKind.TEST]
+    rest = [check for check in checks if check.kind is not CheckKind.TEST]
     test_statuses, test_failed = await _run_tests(env, worktree, tests, mapping)
-    leg_statuses, leg_failed = await _run_legs(env, worktree, legs)
-    statuses = test_statuses | leg_statuses
-    return {check: statuses[check] for check in checks}, test_failed + leg_failed
+    rest_statuses, rest_failed = await _run_each_alone(env, worktree, rest)
+    statuses = test_statuses | rest_statuses
+    return {check: statuses[check] for check in checks}, test_failed + rest_failed
 
 
 def _confirmed(failed_runs: Sequence[_FailedRun], confirm: Mapping[Check, CheckStatus]) -> FailureEvidence | None:
@@ -697,13 +701,21 @@ _STATUS_OF_LEG_VERDICT: Mapping[LegVerdict, CheckStatus] = MappingProxyType({
     LegVerdict.PASSED: CheckStatus.PASS, LegVerdict.FAILED: CheckStatus.FAIL, LegVerdict.NO_VERDICT: CheckStatus.ERROR,
 })
 
+_STATUS_OF_MEMBER_OUTCOME: Mapping[MemberOutcome, CheckStatus] = MappingProxyType({
+    MemberOutcome.PASSED: CheckStatus.PASS,
+    MemberOutcome.FAILED: CheckStatus.FAIL,
+    MemberOutcome.ABSENT: CheckStatus.ABSENT,
+    MemberOutcome.NO_VERDICT: CheckStatus.ERROR,
+})
 
-async def _run_legs(env: _Env, worktree: Path, legs: Sequence[Check]) -> _Ran:
-    """Each leg check run alone on *worktree*, serially, in order."""
+
+async def _run_each_alone(env: _Env, worktree: Path, checks: Sequence[Check]) -> _Ran:
+    """Each leg or member check run alone on *worktree*, serially, in order."""
     statuses: dict[Check, CheckStatus] = {}
     failed: list[_FailedRun] = []
-    for check in legs:
-        statuses[check], verify = await _run_leg(env, worktree, check)
+    for check in checks:
+        run = _run_member if check.kind is CheckKind.RUN_ALL_MEMBER else _run_leg
+        statuses[check], verify = await run(env, worktree, check)
         failed.extend(_failed_run(verify, statuses, (check,)))
     return statuses, tuple(failed)
 
@@ -717,6 +729,12 @@ async def _run_leg(env: _Env, worktree: Path, check: Check) -> tuple[CheckStatus
         return CheckStatus.ABSENT, None
     run = await run_leg_alone(worktree, env.config, module, LEG_OF_CHECK_KIND[check.kind])
     return _STATUS_OF_LEG_VERDICT[run.verdict], run.verify
+
+
+async def _run_member(env: _Env, worktree: Path, check: Check) -> tuple[CheckStatus, VerifyResult | None]:
+    """*check*'s run-all member alone: ABSENT when the suite in *worktree* has no such member."""
+    run = await run_member_alone(worktree, env.config, check.test_id or '')
+    return _STATUS_OF_MEMBER_OUTCOME[run.outcome], run.verify
 
 
 async def run_tree(
@@ -864,7 +882,7 @@ async def run_scan(
     """Run *scan*'s checks on the root, the base (when it differs) and the tip, then on each member alone.
 
     The test checks are mapped to modules once, on the tip; a leg check names
-    its own. The controls run one after the other; the members run only on
+    its own, and a member check needs none. The controls run one after the other; the members run only on
     the live checks, ``concurrency`` at a time, starting in land order, and
     only when no control has a problem.
     A member's second run starts when no other tree of the scan is running,

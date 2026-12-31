@@ -1,0 +1,18 @@
+{
+  "task_id": "15765",
+  "reason": "The culprit scan runs a new check kind, a failing member of a project's run-all suite: _run_each_alone picks the member runner or the leg runner by kind (+1), and a member check names its member (+1).",
+  "measures": [
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/culprit_scan.py",
+      "baseline": 161,
+      "current": 163
+    },
+    {
+      "measure": "total:cognitive",
+      "key": "<cluster>",
+      "baseline": 7173,
+      "current": 7175
+    }
+  ]
+}
