@@ -11,7 +11,8 @@ import pytest_asyncio
 from _lane_test_helpers import add_warm_lane_scripts, make_warm_lane_repo
 from _seed_script_stubs import warm_pool_git_config
 
-from orchestrator.git_ops import GitOps, WorktreeInfo, _run
+from orchestrator.gate_deployment import run_captured
+from orchestrator.git_ops import GitOps, WorktreeInfo
 from orchestrator.quarantine_provenance import NOT_RELOCATED
 from orchestrator.teardown import TeardownFence, teardown_refusal
 from orchestrator.warm_lane_pool import LaneState
@@ -45,7 +46,7 @@ class _Checkout:
         return self.path / 'draft.txt'
 
     async def branch_exists(self, branch: str) -> bool:
-        code, _, _ = await _run(
+        code, _, _ = await run_captured(
             ['git', 'rev-parse', '--verify', '-q', f'refs/heads/{branch}'], cwd=self.git_ops.project_root)
         return code == 0
 
