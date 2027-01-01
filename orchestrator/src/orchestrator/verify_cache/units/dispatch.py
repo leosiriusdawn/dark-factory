@@ -37,6 +37,7 @@ import functools
 import logging
 import os
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
@@ -145,14 +146,15 @@ class Off:
 
 @dataclass(frozen=True)
 class HandedSession:
-    """What one leg command of *module* is handed: the variables naming its *session* directory and
-    the classes on in it, or none, and then why not."""
+    """What one leg command of *module* is handed: the variables naming its *session* directory, the
+    classes on in it and when it was handed over, or none, and then why not."""
 
     module: str | None
     leg: Leg
     exports: Mapping[str, str]
     session: Path | Off
     classes_on: frozenset[TestUnitClass] = frozenset()
+    started_at: datetime | None = None
     collector_seams: collector.Seams = field(default=collector.REAL_SEAMS, repr=False)
 
     def export_into(self, env: Mapping[str, str]) -> dict[str, str]:
@@ -190,7 +192,7 @@ class HandedSession:
                 use, report = SessionUse.VOID if found.void else SessionUse.REPORTED, found
         return LegSession(
             self.module, self.leg, use, reason, report, journalled.failed_units, journalled.unended, timed_out,
-            self.classes_on, _bounded(faults),
+            self.classes_on, _bounded(faults), started_at=self.started_at,
         )
 
 
@@ -328,10 +330,13 @@ class _Prepared:
 
 @dataclass(frozen=True)
 class VerifySessions:
-    """One verify's sessions: prepared, or off for a reason; and the deployed code that decides them."""
+    """One verify's sessions: prepared, or off for a reason; the deployed code that decides them, and
+    the verify's role and host (None for a verify given no access)."""
 
     deployed: deployed_sha.DeployedSha | None
     _state: Off | _Prepared
+    role: VerifyRole | None = None
+    host: str | None = None
 
     @classmethod
     def off_for(
@@ -345,13 +350,13 @@ class VerifySessions:
 
     def second_run(self) -> VerifySessions:
         """The sessions of a verify's run again after a no-verdict: none."""
-        return self.off_for(OffReason.SECOND_RUN, deployed=self.deployed)
+        return dataclasses.replace(self, _state=Off(OffReason.SECOND_RUN))
 
     def record(self, sessions: Iterable[LegSession]) -> TestUnitsRecord:
         """The record of *sessions*, run by this verify, and the classes it allowed."""
         state = self._state
         allowed = frozenset() if isinstance(state, Off) else frozenset(state.template.classes)
-        return TestUnitsRecord.of(self.deployed, sessions, classes=allowed)
+        return TestUnitsRecord.of(self.deployed, sessions, classes=allowed, role=self.role, host=self.host)
 
     @asynccontextmanager
     async def session(
@@ -369,6 +374,7 @@ class VerifySessions:
             off = state if isinstance(state, Off) else Off(OffReason.FORCED_OFF, 'the leg env sets DF_VERIFY_CACHE=off')
             yield HandedSession(module, leg, _NO_EXPORTS, off)
             return
+        started_at = state.clock()
         try:
             session_dir = await asyncio.to_thread(
                 state.write_session, leg, first_of_leg=first_of_leg, timeout=timeout,
@@ -382,7 +388,8 @@ class VerifySessions:
             yield HandedSession(module, leg, _NO_EXPORTS, unwritten)
             return
         try:
-            yield HandedSession(module, leg, state.exports(session_dir), session_dir, state.classes_on, state.collector_seams)
+            yield HandedSession(
+                module, leg, state.exports(session_dir), session_dir, state.classes_on, started_at, state.collector_seams)
         finally:
             await asyncio.to_thread(_dispose, session_dir, state.collector_seams)
 
@@ -400,7 +407,7 @@ class TestUnitsAccess:
     """How a dispatcher's local verifies reach the test-unit cache: its store and the A7 registry
     holding the kill switch, the deployed code, where sessions are made, how divergences are filed (None:
     they are not), and the seams that build the client, read the flake ledger, tell a persistent merge
-    lane and tell the time."""
+    lane, tell the time and name the host its verifies run on."""
 
     __test__ = False
 
@@ -414,6 +421,7 @@ class TestUnitsAccess:
     clock: Callable[[], datetime] = utc_now
     collector_seams: collector.Seams = collector.REAL_SEAMS
     filing: DivergenceFiling | None = None
+    host: Callable[[], str] = socket.gethostname
     _client: _ClientMemo = field(default_factory=_ClientMemo, init=False, repr=False)
 
     @classmethod
@@ -444,7 +452,7 @@ class TestUnitsAccess:
             config, role=role, worktree=worktree, dispatch_reason=dispatch_reason, retry=retry, environ=environ,
         )
         try:
-            yield VerifySessions(self.deployed, state)
+            yield VerifySessions(self.deployed, state, role, self.host())
         finally:
             if isinstance(state, _Prepared):
                 await asyncio.to_thread(shutil.rmtree, state.directory, ignore_errors=True)

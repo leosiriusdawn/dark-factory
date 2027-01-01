@@ -25,13 +25,17 @@ import math
 from collections import Counter
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
+from datetime import datetime
 from enum import StrEnum
 from types import MappingProxyType
 from typing import Any, Final
 
 from orchestrator.deployed_sha import DeployedSha
+from orchestrator.verify_cache.modes import VerifyRole
 from orchestrator.verify_cache.units.documents import (
+    CanaryResult,
     Citation,
+    NotRecordedReason,
     SessionReport,
     TestUnitClass,
     TestUnitDecision,
@@ -76,6 +80,19 @@ _REASON_OF: Final[Mapping[SessionUse, type[OffReason | UnreportedReason]]] = Map
 })
 
 
+#: The off reasons that leave a verify without a cache it asked for; the rest are by rule.
+_COULD_NOT_BE_USED: Final = frozenset({OffReason.NO_CLIENT, OffReason.NOT_PREPARED, OffReason.KILL_SWITCH_UNREADABLE})
+
+
+class CacheUse(StrEnum):
+    """Whether a verify used the cache, for the streak of verifies that could not (R1)."""
+
+    USED = 'used'
+    UNUSABLE = 'unusable'
+    NOT_ASKED = 'not_asked'
+    """It asked nothing of the cache: off by rule, or no command of it used its session."""
+
+
 class NoVerdict(StrEnum):
     """Why a verify's sessions leave it no verdict (R1, R2)."""
 
@@ -90,8 +107,9 @@ class LegSession:
     """How one *leg* command of *module* used its session: its ending and, when off or
     unreported, why; its complete report (reported or void only); whether a unit ended in failure,
     whether a unit was left unended, whether the dispatcher stopped the command; the session's
-    classes on; what went wrong with the cache in it, for a reader; and whether it is superseded,
-    the verify's verdict resting on another attempt's result instead of its command's."""
+    classes on; what went wrong with the cache in it, for a reader; whether it is superseded, the
+    verify's verdict resting on another attempt's result instead of its command's; and when it was
+    handed over (None: it never was)."""
 
     module: str | None
     leg: Leg
@@ -104,6 +122,7 @@ class LegSession:
     classes_on: frozenset[TestUnitClass]
     faults: tuple[str, ...] = ()
     superseded: bool = False
+    started_at: datetime | None = None
 
     def __post_init__(self) -> None:
         if type(self.reason) is not _REASON_OF.get(self.use, type(None)):
@@ -129,6 +148,24 @@ class LegSession:
             return self.use is SessionUse.UNREPORTED and bool(self.classes_on)
         return bool(report.left_out) or any(unit.decision is TestUnitDecision.REPLAY for unit in report.units)
 
+    @property
+    def cache_use(self) -> CacheUse:
+        """Whether this session used the cache. One whose canary failed, or that ran a unit without a
+        tracer, could not, its report notwithstanding."""
+        if self.report is not None:
+            untraced = self.report.not_recorded.get(NotRecordedReason.UNTRACED, 0)
+            return CacheUse.UNUSABLE if self.canary_failed or untraced else CacheUse.USED
+        unusable = (
+            self.use is SessionUse.UNREPORTED
+            or self.use is SessionUse.UNUSED and bool(self.faults)
+            or self.reason in _COULD_NOT_BE_USED
+        )
+        return CacheUse.UNUSABLE if unusable else CacheUse.NOT_ASKED
+
+    @property
+    def canary_failed(self) -> bool:
+        return self.report is not None and self.report.canary is CanaryResult.FAILED
+
     def event_fields(self) -> dict[str, Any]:
         return {
             'module': self.module, 'leg': self.leg.value, 'ending': self.use.value,
@@ -141,7 +178,8 @@ class LegSession:
 class TestUnitsRecord:
     """Every session of one verify, the deployed code that decided them, and the verify's
     no-verdict, whether it was run a second time for it, and the citations no recording backed;
-    and the classes the verify allowed, the only ones whose runs and builds it admits."""
+    the classes the verify allowed, the only ones whose runs and builds it admits; and its role and
+    the host it ran on (None for a verify given no access)."""
 
     __test__ = False
 
@@ -152,17 +190,21 @@ class TestUnitsRecord:
     second_run: bool = False
     unbacked: tuple[Citation, ...] = ()
     classes: frozenset[TestUnitClass] = frozenset()
+    role: VerifyRole | None = None
+    host: str | None = None
 
     @classmethod
     def of(
         cls, deployed: DeployedSha | None, sessions: Iterable[LegSession], *,
-        classes: frozenset[TestUnitClass] = frozenset(),
+        classes: frozenset[TestUnitClass] = frozenset(), role: VerifyRole | None = None, host: str | None = None,
     ) -> TestUnitsRecord:
         return cls(
             deployed_sha=None if deployed is None else deployed.sha,
             deployed_flagged=None if deployed is None else deployed.flagged,
             sessions=tuple(sessions),
             classes=classes,
+            role=role,
+            host=host,
         )
 
     @classmethod
@@ -179,12 +221,23 @@ class TestUnitsRecord:
             second_run=any(record.second_run for record in records),
             unbacked=tuple(citation for record in records for citation in record.unbacked),
             classes=frozenset().union(*(record.classes for record in records)),
+            role=first.role,
+            host=first.host,
         )
 
     @property
     def reports(self) -> tuple[SessionReport, ...]:
         """Every complete report, of a reported or a void session."""
         return tuple(session.report for session in self.sessions if session.report is not None)
+
+    @property
+    def cache_use(self) -> CacheUse:
+        """Whether the verify used the cache: it could not when it ran a second time, or when any session
+        of it could not."""
+        uses = {session.cache_use for session in self.sessions}
+        if self.second_run or CacheUse.UNUSABLE in uses:
+            return CacheUse.UNUSABLE
+        return CacheUse.USED if CacheUse.USED in uses else CacheUse.NOT_ASKED
 
     @property
     def replay_citations(self) -> tuple[Citation, ...]:
