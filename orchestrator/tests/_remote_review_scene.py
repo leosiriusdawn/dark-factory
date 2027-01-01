@@ -14,7 +14,6 @@ from contextlib import closing
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
-from unittest.mock import AsyncMock
 
 import _fake_review_cli
 import pytest
@@ -74,14 +73,12 @@ def seed_project(root: Path) -> Path:
 
 
 def usage_gate(monkeypatch: pytest.MonkeyPatch, store: CostStore) -> UsageGate:
-    """A real gate over two accounts, which asks no provider whether a cap is over."""
+    """A real gate over two accounts; it would ask whether a cap is over long after any test."""
     for name, credential in CREDENTIALS.items():
         monkeypatch.setenv(f'TOKEN_OF_{name[-1].upper()}', credential)
     monkeypatch.setattr('shared.cli_invoke._CAP_HIT_COOLDOWN_SECS', 0.0)
     accounts = [AccountConfig(name=name, oauth_token_env=f'TOKEN_OF_{name[-1].upper()}') for name in CREDENTIALS]
-    gate = UsageGate(UsageCapConfig(accounts=accounts, wait_for_reset=False), cost_store=store)
-    gate._run_probe = AsyncMock(return_value=False)
-    return gate
+    return UsageGate(UsageCapConfig(accounts=accounts, wait_for_reset=False), cost_store=store)
 
 
 @dataclass
@@ -219,4 +216,6 @@ async def remote_reviews(
     yield build
     for scene in built:
         scene.stop_everything()
+        assert scene.workflow.usage_gate is not None
+        await scene.workflow.usage_gate.shutdown()
         await scene.store.close()
