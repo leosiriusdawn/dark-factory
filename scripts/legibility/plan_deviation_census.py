@@ -114,6 +114,7 @@ _FIELD_PARSERS: Mapping[str, Callable[[str, object], object]] = {
     'rate_rise_factor': _rate_rise_factor,
     'min_records': _positive_int,
     'pattern_share': _share,
+    'pattern_share_rise': _share,
     'prose_only_min': _positive_int,
     'cooldown_days': _positive_int,
     'horizon_days': _horizon_days,

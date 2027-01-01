@@ -220,7 +220,10 @@ class PlanDeviationCensus(BaseModel):
     ``rate_rise_factor`` and ``min_records`` set each per-source rate arm,
     which measures records per finalized plan against that source's own
     baseline and cannot fire while the source is warming up.
-    ``prose_only_min`` is the prose-only arm's count floor, not a firing bar."""
+    ``prose_only_min`` is the prose-only arm's count floor, not a firing bar.
+    ``pattern_share`` is the kind pattern's share bar, and
+    ``pattern_share_rise`` is how far (0.10 = ten percentage points) the share
+    must also stand above the same kind's baseline share."""
 
     model_config = ConfigDict(extra='allow', frozen=True)
 
@@ -228,6 +231,7 @@ class PlanDeviationCensus(BaseModel):
     rate_rise_factor: float = 2.0
     min_records: int = 10
     pattern_share: float = 0.5
+    pattern_share_rise: float = 0.10
     prose_only_min: int = 3
     cooldown_days: int = 7
     horizon_days: int = 28
