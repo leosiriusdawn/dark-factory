@@ -98,15 +98,20 @@ class TestTheTasksRouteServesFilingTime:
             assert pairs[task_uid(ROOT, task_id)] == SERVED_PAIRS[task_id]
 
     @pytest.mark.large
-    def test_a_tasks_row_at_the_default_source_lands_with_its_pair(self, client, tmp_path):
-        """A row whose source is its entry's default carries it only once the client's own decoder has run."""
+    def test_tasks_rows_at_and_off_the_default_source_land_with_their_pairs(self, client, tmp_path):
+        """The client's own decoder gives a row at its entry's default source that source, and leaves the others theirs."""
         with _served(client, _substrate(), tmp_path):
             body = _get(client)
 
+        wire = _rows_by_uid(body['TASKS_SNAPSHOT'][ROOT]['rows']['value'])
+        assert 'created_at_source' not in wire[task_uid(ROOT, UNBACKFILLED)]
+        assert 'created_at_source' in wire[task_uid(ROOT, IN_PROGRESS)]
+
         rows = _client_rows_datum(body)
         assert rows['state'] == 'fresh', rows['reason']
-        served = _pairs_by_uid(rows['value'])
-        assert served[task_uid(ROOT, IN_PROGRESS)] == SERVED_PAIRS[IN_PROGRESS]
+        pairs = _pairs_by_uid(rows['value'])
+        for task_id in (IN_PROGRESS, PENDING, UNBACKFILLED):
+            assert pairs[task_uid(ROOT, task_id)] == SERVED_PAIRS[task_id]
 
     def test_the_terminal_window_carries_the_served_pair(self, client, tmp_path):
         with _served(client, _substrate(), tmp_path):
