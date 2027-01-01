@@ -94,14 +94,16 @@ from outside.
 `session.json` in that directory (`df.verify-session/1`) says what only the dispatcher knows: the role, whether
 this is a retry, whether this `target/` may become the warm base (R9), each class's state, the pinned units and
 programs, the units in open flake debt, the spot check's share and seed, whether the canary is due on this host,
-the time by which the command will be stopped, and the file of recordings. The executable keeps the rest of its
+the time by which the command will be stopped, and the file of recordings. Where the canary is due, the session's
+first call runs it and puts `passed` or `failed` in its place, so every later call reads the outcome there. The
+executable keeps the rest of its
 state there too: the traces, and a journal in which it marks its first use, each unit entered and each replay
 before they take effect, and how each unit that ran ended, a stop by the runner included.
 
 The *report* (`df.verify-report/1`) holds the host, how the session ended, the programs built and left out with
 their tests, and per unit what was decided, the reason, how it ended, its CPU and the tracer's; the new
 recordings; the divergences, each with what its recording observed, what the failing or diverging run observed,
-and how each later run ended (A8.6); the draw; and the canary's result. For a unit whose recording did
+and how each later run ended (A8.6); the draw; and the canary as `session.json` has it at the end. For a unit whose recording did
 not hold it also names the first observation of the most recent one that no longer answered. The report, the
 recordings and what `open` keeps of a pass write each observation, observation set, launch and variable once and
 name it by number, because the units of a session repeat most of them. The report is complete when its last field
@@ -349,7 +351,7 @@ with one batched read (I7).
 | `open` for reify's full debug pass, 837 programs and 36,789 tests | 21 to 83 s of wall time with no recordings, and 64 to 65 s when every test has one that holds, which writes three files a test instead of one (same day and host, load 50 to 130, the programs' contents in the page cache) |
 | Log mode | the tracing cost on every verify, with no saving, until the class turns on |
 | The spot check | about 2% of what is saved |
-| The canary | a few short runs in one session a day per host; not part of the time in which `begin` counts as late |
+| The canary | 3.2 to 4.0 s of wall time and 3.0 to 3.5 s of CPU, once a day per host and in every session while it fails (five runs, 2027-01-01, workstation with 32 threads, load 57 to 61). On the same host at load 204 to 249 one start of Python took 11 s, and a canary starts three. It runs inside the session's first call, so that call takes this much longer |
 | The later runs | up to ten minutes per verify command, spent only when a test that should have replayed has failed |
 
 - **Before any verify is traced:** leaf P builds a harness that runs a class traced with production options and
@@ -456,6 +458,16 @@ nothing replays, is left out or is recorded. Until the host passes again the can
 sessions, recordings it made since it last passed are evicted, because they serve other hosts, and nothing from
 its sessions still running is admitted or backed. Two days in a row raise one level-1 escalation.
 
+The project times the first call from outside, and no call comes before it, so the canary's time counts against
+that call. A call the project gives up on leaves the canary due, the next call runs it, and until one ends it
+the project builds and runs everything. A canary that has not ended after five minutes has failed.
+
+The dispatcher learns of a failure from a report, while other sessions of that host run. It dates a failure when
+it admits the report, and a pass when the session started. A session counts only if its host is not failing and
+it started after the last failure. So no order of overlapping sessions lets one count that ran while observing
+was broken; now and then a sound session is thrown away. What such a session found is not filed either: where
+observing is broken, a divergence says nothing about the test.
+
 This is weaker evidence than it looks. A missed input shows only when a test that would have replayed fails,
 and few fail: on verify-trial 16 Rust tests in seven days, all in task verifies. The spot check, which never
 ends, is what carries the risk after the switch.
@@ -476,14 +488,16 @@ own meanwhile. A later divergence of a listed kind and program belongs to it whi
 folds a summary into another open task, that task is the summary, and the list is added to its text without
 replacing any. A summary that has closed lists no more: what is over the ten after that goes into a new one. If
 more than 1% of a class and at least three units are pinned, or the cap is reached twice in a week, one level-1
-escalation is raised and the class is inhibited until fewer are pinned and a week has passed without the cap.
+escalation is raised and the class is inhibited until fewer are pinned and a week has passed without the cap. A
+pinned program counts as every unit of it that has a recording.
 
 **Telling Leo.** A change of a class's state files one record at level 2, the only level that reaches Leo, with the
 counts it rests on. It asks for nothing and can be closed unread.
 
 **Checks for a waiting task.** `units check` answers for a predicate task with 0 (yes), 75 (not yet) or 1 (it
 could not tell), and prints what is missing. `units check live`: every allowed class has, on every host that ran
-a merge verify in the last 24 hours, an event with a non-zero count of units that replayed or would have. `units
+a merge verify in the last 24 hours, an event with a non-zero count of units that replayed or would have. The
+registry keeps the last such event of each class and host, whatever its age, and the check prints it. `units
 check on <class>`: the class is on and an event since then shows replayed units; for `rust`, also a program left
 out.
 
@@ -613,7 +627,9 @@ must run. Leaving out binaries that tests start. Dark-factory's own suite.
 5. Function-level records. Not built. Look again if, once Rust has been on for a month, more than half of the
    Rust test time still run belongs to programs whose content changed; measure then on consecutive merges.
    `entered_functions.c` in the evidence folder is a working recorder.
-6. Whether the canary should run oftener than once a day per host. Decide from its cost in E3.
+6. Whether the canary should run oftener than once a day per host. Decided in E3: once a day, and in every session
+   while it fails. It costs 3 to 4 s of the first call that runs it (A8.5), which is little a day and too much for
+   every session.
 
 ## A8.13 What the decompose review changed (2026-12-25)
 
