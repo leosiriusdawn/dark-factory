@@ -214,7 +214,7 @@ class _Ports:
         self.replacements.append(replacement)
         return replacement
 
-    def _dispatch_anchor(self, item: RealMergeItem, main: str) -> DispatchAnchor:
+    def _dispatch_anchor(self, item: SpeculativeItem, main: str) -> DispatchAnchor:
         """The live policy's answer when there is one, else the next queued
         answer, else the empty frontier's: no tip, no restack."""
         self.record('dispatch_anchor', item.request.task_id)

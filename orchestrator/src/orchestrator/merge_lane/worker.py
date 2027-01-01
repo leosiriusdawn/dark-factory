@@ -12872,7 +12872,7 @@ class SpeculativeMergeWorker:
         )
         return claim
 
-    def _dispatch_anchor(self, item: RealMergeItem, main_sha: str) -> DispatchAnchor:
+    def _dispatch_anchor(self, item: SpeculativeItem, main_sha: str) -> DispatchAnchor:
         """The base policy's anchor for *item* at dispatch, and whether its
         tree lacks it.  Never awaits, acquires or releases: the re-merge's
         own :meth:`_claim_remerge_base` takes the permit (D1)."""

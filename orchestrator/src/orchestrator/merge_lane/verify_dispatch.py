@@ -442,8 +442,9 @@ class VerifyDispatcher:
         dispatch-time re-merge's replacement when there was one), or
         :class:`AnchorPending` when its live anchor is still building its
         chain, holding the item untouched (task 12569). A conflict decided on
-        a base INV-3 finds dead is re-merged first, and its replacement
-        dispatched in its place (task 7250). No return carries a cap permit.
+        a base INV-3 finds dead parks the same way, else is re-merged first and
+        its replacement dispatched in its place (task 7250). No return carries
+        a cap permit.
         """
         item = self._release_cap_permit(item)
         req = item.request
@@ -454,21 +455,22 @@ class VerifyDispatcher:
         if halted and isinstance(item, RealMergeItem):
             return await self._requeue_predispatch(item)
         if isinstance(item, DecidedItem):
-            return await self._dispatch_decided(item, halted)
+            return await self._dispatch_decided(item, halted, announced_tip)
         allocator = self._host_allocator(req.config)
         if allocator.free_host_count(policy=merge_host_policy(req.config)) == 0:
             return NoHost(item)
         return await self._dispatch_on_free_host(item, allocator, announced_tip)
 
     async def _dispatch_decided(
-        self, item: DecidedItem, halted: bool,
+        self, item: DecidedItem, halted: bool, announced_tip: str | None,
     ) -> InflightEntry | ParkedDispatch:
         """Pass *item*'s outcome through, unless INV-3 finds the base it was decided on dead.
 
         Only an item that rests on its base (``types.py::rests_on_base``) is
         judged, and main is read only with a non-empty ledger.  A conflict
-        decided on a dead base is re-merged instead of delivered (task 7250),
-        or, under a halt, requeued as a built item is.
+        decided on a dead base is re-merged instead of delivered (task 7250);
+        as for a built item, a halt requeues it instead, and a provisional
+        anchor parks it, before anything is merged.
         """
         self._chain_invalidated = False
         if not rests_on_base(item) or not self._dead_bases.has_dead_bases():
@@ -479,6 +481,9 @@ class VerifyDispatcher:
             return _passthrough(item, item.speculative)
         if halted:
             return await self._requeue_predispatch(item)
+        stacking = self._remerge.dispatch_anchor(item, main_sha)
+        if stacking.tip_pending:
+            return self._park_for_the_build(item, stacking.anchor.tip, announced_tip)
         return await self._remerge_decided(item, main_sha, _DeadBase(dead_link, self._dead_bases))
 
     async def _remerge_decided(
@@ -571,7 +576,7 @@ class VerifyDispatcher:
         return await self._launch_replacement(item, allocator, was_speculative, anchor_reason)
 
     def _park_for_the_build(
-        self, item: RealMergeItem, tip: str | None, announced_tip: str | None,
+        self, item: SpeculativeItem, tip: str | None, announced_tip: str | None,
     ) -> AnchorPending:
         """*item* waits for its anchor's owner to decide its successor base
         (task 12569).  The park is logged at INFO once per request and

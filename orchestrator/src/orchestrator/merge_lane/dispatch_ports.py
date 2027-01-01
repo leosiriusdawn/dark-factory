@@ -142,7 +142,7 @@ class DispatchRemerge:
     """``(task_id, reason, anchor)``: the ``speculative_discard`` row of a stale merge."""
     remerge: Callable[[SpeculativeItem, RemergeClaim], Awaitable[SpeculativeItem]]
     """``(item, claim)``: re-merge *item*'s request onto the claim's anchor, keeping the CAS retries it spent."""
-    dispatch_anchor: Callable[[RealMergeItem, str], DispatchAnchor]
+    dispatch_anchor: Callable[[SpeculativeItem, str], DispatchAnchor]
     """(item, main_sha): the base policy for *item*, whether its tree lacks the live tip, and whether that tip is still provisional (``tip_pending``, task 12569) (merge_lane/remerge_base.py::dispatch_anchor)"""
 
 

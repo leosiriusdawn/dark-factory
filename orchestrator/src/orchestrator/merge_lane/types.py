@@ -2396,10 +2396,10 @@ class ParkedDispatch:
     """
 
     reason: ClassVar[str]
-    item: RealMergeItem
+    item: SpeculativeItem
 
     def __post_init__(self) -> None:
-        if self.item.cap_permit is not None:
+        if isinstance(self.item, RealMergeItem) and self.item.cap_permit is not None:
             raise ValueError(
                 f'{type(self).__name__}.item must hold no cap_permit: dispatch released it; got '
                 f'task={self.item.request.task_id!r} cap_permit={self.item.cap_permit!r}',
@@ -2408,9 +2408,11 @@ class ParkedDispatch:
 
 @dataclass(frozen=True)
 class NoHost(ParkedDispatch):
-    """``VerifyDispatcher.dispatch`` found no free verify host: park ``item``."""
+    """``VerifyDispatcher.dispatch`` found no free verify host: park ``item``,
+    a built merge, since a decided item needs no host."""
 
     reason = 'no_host'
+    item: RealMergeItem
 
 
 @dataclass(frozen=True)

@@ -21,6 +21,7 @@ from orchestrator.merge_lane.types import (
     RealMergeItem,
     RemergeBase,
     SpecPermit,
+    SpeculativeItem,
 )
 from orchestrator.merge_verify_facts import RemergeReason
 
@@ -288,7 +289,7 @@ def _owner_pending(owner: InflightEntry | None) -> bool:
 
 
 def dispatch_anchor(
-    item: RealMergeItem,
+    item: SpeculativeItem,
     *,
     main_sha: str,
     dead_bases: Container[str],
