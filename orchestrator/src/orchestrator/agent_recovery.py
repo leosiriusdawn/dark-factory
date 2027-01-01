@@ -354,8 +354,7 @@ class AgentRecovery:
         """
         async with self._turn(ref):
             record = await self._ledger.attempt(ref)
-            if self._judge(record).step is RecoveryStep.WAIT:
-                raise record.refusal(Refusal.NOT_OWNER, 'its workflow drives it')
+            self._judge_for_an_operator(record)
             if record.is_active:
                 if record.owner is Owner.OPERATOR:
                     await self._ledger.apply(ref, RetryOrdered(operator=operator, reason=reason), by=Owner.OPERATOR)
@@ -363,29 +362,19 @@ class AgentRecovery:
             return self._report(record)
 
     async def abandon(self, ref: RequestRef, order: AbandonOrder) -> RecoveryReport:
-        """End *ref*'s attempt as *order* says, first taking it over and holding it if nobody has yet.
+        """End *ref*'s attempt as *order* says, also when nobody has taken it over or held it yet.
 
-        ``LeaseRefused`` when the state machine misses the proof or an
-        outcome; the attempt then stays fenced. One that turns out never to
-        have launched anything is released instead.
+        ``LeaseRefused`` while a live workflow drives the attempt, and when
+        the proof or an outcome is missing; the journal is then as it was. An
+        attempt that never launched anything is released instead.
         """
         async with self._turn(ref):
             record = await self._ledger.attempt(ref)
-            decision = self._judge(record)
-            if decision.step in (RecoveryStep.RELEASE, RecoveryStep.FENCE):
-                await self._end_the_workflows_turn(record, decision)
-                record = await self._ledger.attempt(ref)
-                if record.release is not None:
-                    return self._report(record)
-            if record.is_active and record.owner is Owner.RECOVERY and record.state is not AttemptState.HELD:
-                await self._ledger.apply(ref, Held(
-                    reason=hold_reason_now(record), detail=f'{order.operator} gives it up: {order.reason}',
-                    next_action='abandon'), by=Owner.RECOVERY)
-            for call_id, outcome in order.effects.items():
-                await self._ledger.apply(ref, EffectReported(call_id=call_id, outcome=outcome), by=Owner.OPERATOR)
-            given_up = Abandoned(
-                operator=order.operator, reason=order.reason, loss=order.loss, termination=order.termination)
-            record = (await self._ledger.apply(ref, given_up, by=Owner.OPERATOR)).record
+            decision = self._judge_for_an_operator(record)
+            if decision.step is RecoveryStep.RELEASE:
+                released = Released(reason=decision.detail)
+                return self._report((await self._ledger.apply(ref, released, by=Owner.RECOVERY)).record)
+            record = (await self._ledger.apply_all(ref, _giving_up(record, decision, order))).record
             await self._escalations.close(record, _resolution(record))
             self._closed.add(ref.request_id)
             if not order.discard_copy:
@@ -395,6 +384,13 @@ class AgentRecovery:
             except RemoteCopyKept as kept:
                 return self._report(record, f"; the worker's copy was not discarded: {kept}")
             return self._report(record, "; the worker's copy is discarded")
+
+    def _judge_for_an_operator(self, record: AttemptRecord) -> Decision:
+        """What *record*'s attempt needs next; ``LeaseRefused`` while a live workflow drives it."""
+        decision = self._judge(record)
+        if decision.step is RecoveryStep.WAIT:
+            raise record.refusal(Refusal.NOT_OWNER, 'its workflow drives it')
+        return decision
 
     def _report(self, record: AttemptRecord, more: str = '') -> RecoveryReport:
         return RecoveryReport(
@@ -452,6 +448,24 @@ class AgentRecovery:
             logger.warning(
                 'attempt %s of task %s is now %s: %s', record.ref.request_id, record.identity.task_id,
                 applied.record.state, event)
+
+
+def _giving_up(record: AttemptRecord, decision: Decision, order: AbandonOrder) -> list[tuple[AttemptEvent, Owner]]:
+    """Everything that ends *record*'s attempt as *order* says, with the takeover and the hold that are still missing."""
+    events: list[tuple[AttemptEvent, Owner]] = []
+    if decision.fence_reason is not None:
+        events.append((Fenced(reason=decision.fence_reason, detail=decision.detail), Owner.RECOVERY))
+    if record.is_active and record.state is not AttemptState.HELD:
+        held = Held(
+            reason=hold_reason_now(record), detail=f'{order.operator} gives it up: {order.reason}',
+            next_action='abandon')
+        events.append((held, Owner.RECOVERY))
+    events += [
+        (EffectReported(call_id=call_id, outcome=outcome), Owner.OPERATOR)
+        for call_id, outcome in order.effects.items()]
+    given_up = Abandoned(
+        operator=order.operator, reason=order.reason, loss=order.loss, termination=order.termination)
+    return [*events, (given_up, Owner.OPERATOR)]
 
 
 def _standing(record: AttemptRecord) -> tuple[AttemptState, Owner]:

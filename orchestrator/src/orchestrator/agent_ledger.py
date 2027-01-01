@@ -22,7 +22,7 @@ from __future__ import annotations
 
 import asyncio
 import sqlite3
-from collections.abc import Callable, Collection, Iterator
+from collections.abc import Callable, Collection, Iterator, Sequence
 from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from datetime import datetime
@@ -160,7 +160,11 @@ class AgentLedger:
 
     async def apply(self, ref: RequestRef, event: AttemptEvent, *, by: Owner) -> Applied:
         """Make *event* durable; see ``AttemptRecord.after`` for what is refused."""
-        return await asyncio.to_thread(self._apply, ref, event, by)
+        return await self.apply_all(ref, [(event, by)])
+
+    async def apply_all(self, ref: RequestRef, events: Sequence[tuple[AttemptEvent, Owner]]) -> Applied:
+        """Make *events* durable in their order, each by its owner, or none of them once one is refused."""
+        return await asyncio.to_thread(self._apply_all, ref, events)
 
     async def attempt(self, ref: RequestRef) -> AttemptRecord:
         """The attempt *ref* names, whether or not it is its task's newest."""
@@ -249,10 +253,12 @@ class AgentLedger:
         if taken >= slots:
             raise LeaseRefused(Refusal.HOST_FULL, f'{taken} of {slots} slots of {record.host.name} are taken')
 
-    def _apply(self, ref: RequestRef, event: AttemptEvent, by: Owner) -> Applied:
+    def _apply_all(self, ref: RequestRef, events: Sequence[tuple[AttemptEvent, Owner]]) -> Applied:
         with self._writing() as journal:
-            record = _read_attempt(journal, ref)
-            after = record.after(event, by=by, at=self._now(), policy=self.policy)
+            record = after = _read_attempt(journal, ref)
+            at = self._now()
+            for event, by in events:
+                after = after.after(event, by=by, at=at, policy=self.policy)
             if after is not record:
                 journal.execute(
                     'UPDATE attempts SET active = ?, holds_slot = ?, outstanding = ?, record = ? WHERE request_id = ?',
