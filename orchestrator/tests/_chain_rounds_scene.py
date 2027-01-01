@@ -1,42 +1,68 @@
-"""Reading a deep-chain lane scene's merge-chain round records (task 10759, plans/merge-chain-visibility-prd.md §8.1).
+"""Staging a deep-chain lane scene's merge-chain rounds and reading their records (plans/merge-chain-visibility-prd.md §8.1, §9).
 
-Built on ``_batch_state_scene.py``: a scene's lane writes its round records to
-the scene's events db, and these helpers read them back through
-``EventStore`` and decode them with ``shared.merge_chain``. ``audit_clean``
-runs the operator audit, ``scripts/check_chain_round_records.py``, over the
-same db, which is the end of every round scene (H21).
+Built on ``_batch_state_scene.py``. A scene's advances and pushes of main are
+scripted per call (``scripted``, ``pushing``, ``moving_main``), and three
+situations come ready-made:
+
+- ``gate_parking_scene``: the first advanced head parks on its gate for as long as the lane's verifier holds its tree.
+- ``dead_base_scene``: a base dies under the verify stacked on it, which ``behind_held_head`` keeps running.
+- ``expiring_scene`` with ``expire_chain_holds``: a round's links go back to the merger while its tip still verifies.
+
+The scene's lane writes its round records to the scene's events db; they are
+read back through ``EventStore`` and decoded with ``shared.merge_chain``.
+``audit_clean`` runs the operator audit,
+``scripts/check_chain_round_records.py``, over the same db, which is the end
+of every round scene (H21).
 """
 from __future__ import annotations
 
+import asyncio
+import contextlib
 import dataclasses
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
+from pathlib import Path
 from typing import Any
 
-from _merge_lane_fakes import RestartScene
+from _batch_state_scene import HoldingTreeVerifier, Running, deep_scene, red_with, running
+from _merge_lane_fakes import FakeClock, RestartScene, TreeKeyedRemote, TreeVerdict
+from _scene_git import git
 from _scripts_loader import load_script
 from shared.merge_chain import ChainRecordRejected, ChainRoundSettled, ChainRoundStarted
 
+from orchestrator.config import NarrowMergeGateConfig
 from orchestrator.event_store import EventType
 from orchestrator.git_ops import AdvanceOutcome, GitOps, PushResult
+from orchestrator.merge_lane import MergeRequest
+from orchestrator.narrow_gate_config import NarrowCommandSet, NarrowGlobalCommands
 
 __all__ = [
     'Advance',
+    'BehindHead',
+    'MoveOfMain',
     'ScriptedAdvanceGitOps',
     'ScriptedPushGitOps',
     'answering',
     'audit_clean',
-    'raising',
-    'scripted',
+    'behind_held_head',
+    'dead_base_scene',
+    'expire_chain_holds',
+    'expiring_scene',
+    'gate_parking_scene',
+    'lands_code',
     'merge_verify_chain_ids',
+    'moving_main',
     'owned_by',
     'pushing',
+    'raising',
     'rejected',
+    'scripted',
     'settle_of',
     'settled',
     'started',
 ]
 
 _EVERY_ROW = 100_000
+_HOLD_SECS = 1e7
 _EPOCH = '1970-01-01T00:00:00+00:00'
 _AUDIT = load_script('check_chain_round_records.py', '_check_chain_round_records_in_scenes')
 
@@ -107,6 +133,119 @@ def pushing(scene: RestartScene, script: Mapping[int, Callable[[], Awaitable[Non
     """*scene* over a ``ScriptedPushGitOps`` on the same repo."""
     git_ops = ScriptedPushGitOps(scene.git_ops.config, scene.git_ops.project_root, script=script)
     return dataclasses.replace(scene, git_ops=git_ops)
+
+
+MoveOfMain = Callable[[Path], None]
+"""One foreign commit landed on main in the repo at the given root."""
+
+
+def _lands_file(root: Path, path: str, content: str) -> None:
+    """Commit *path* alone: staging everything would also land the lane's live ``.worktrees``."""
+    target = root / path
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(content)
+    git(root, 'add', '--', path)
+    git(root, 'commit', '-m', f'Foreign landing of {path}')
+
+
+def lands_code(root: Path) -> None:
+    """A move of main by a Python file no request touches."""
+    _lands_file(root, 'foreign/module.py', 'X = 1\n')
+
+
+def _lands_docs(root: Path) -> None:
+    _lands_file(root, 'docs/note.md', 'A note.\n')
+
+
+def moving_main(scene: RestartScene, move: MoveOfMain) -> RestartScene:
+    """*scene*, where *move* lands under the lane's first advance of main, so that advance finds main moved."""
+    async def moved_first(real: RealAdvance) -> AdvanceOutcome:
+        move(scene.git_ops.project_root)
+        return await real()
+    return scripted(scene, {1: moved_first})
+
+
+def gate_parking_scene(tmp_path: Path) -> RestartScene:
+    """A deep scene whose first advanced head parks on its gate, in lane state ``gate_reverify``.
+
+    Main moves under that advance by a docs file, so the gate runs its docs
+    check inline, on the lane's verifier, over the head's own tree alone. A
+    ``HoldingTreeVerifier`` holding that tree parks the gate; its verdict ends it.
+    """
+    docs_gate = NarrowMergeGateConfig(
+        enabled=True, reverify_docs_delta=True, docs_paths=['docs/**'],
+        global_commands=NarrowGlobalCommands(docs=NarrowCommandSet(test_command='true')),
+    )
+    return moving_main(deep_scene(tmp_path, narrow_merge_gate=docs_gate), _lands_docs)
+
+
+def dead_base_scene(tmp_path: Path) -> RestartScene:
+    """A deep scene whose first advanced head lands rebased with no re-verify.
+
+    Main moves under that advance by a disjoint file, and this scene's gate
+    trusts disjointness. The commit the head verified as is then a dead base,
+    so the verdict of whatever is stacked on it is voided at adoption.
+    """
+    trusting = deep_scene(
+        tmp_path, merge_verify_breadth='scoped', merge_disjoint_skip_requires_verified_drift=False,
+    )
+    return moving_main(trusting, lands_code)
+
+
+def expiring_scene(tmp_path: Path) -> RestartScene:
+    """A deep scene whose chain holds expire only once ``expire_chain_holds`` moves the lane clock past them."""
+    scene = deep_scene(tmp_path)
+    deep = scene.config.merge_deep.model_copy(update={'chain_reservation_timeout_secs': _HOLD_SECS})
+    return dataclasses.replace(scene, config=scene.config.model_copy(update={'merge_deep': deep}))
+
+
+async def expire_chain_holds(run: Running, clock: FakeClock) -> None:
+    """Move *clock* past the deadline of every chain hold of an ``expiring_scene``, and wait until the lane has let go."""
+    clock.mono += 2 * _HOLD_SECS
+    await run.run.until(lambda: not run.lane.snapshot()['chain_reservations'], label='the chain holds expired')
+
+
+@dataclasses.dataclass(frozen=True)
+class BehindHead:
+    """A running ``behind_held_head`` lane, and the events that release its two held verifies."""
+
+    run: Running
+    release_head: asyncio.Event
+    release_batch: asyncio.Event
+
+
+def _files(requests: Sequence[MergeRequest]) -> frozenset[str]:
+    return frozenset(f'{request.task_id}.txt' for request in requests)
+
+
+@contextlib.asynccontextmanager
+async def behind_held_head(
+    scene: RestartScene, head: Sequence[MergeRequest], batch: Sequence[MergeRequest],
+    *, head_verdict: TreeVerdict, speculation_depth: int = 2, **lane_kwargs: Any,
+) -> AsyncIterator[BehindHead]:
+    """A lane over *scene* where *batch* is stacked on the unlanded *head*, yielded with both verifies held.
+
+    The head verifies with *head_verdict* on the remote ``head-host``; the
+    batch's tree, head included, verifies green on the local host.
+    """
+    head_files = _files(head)
+    stacked_files = head_files | _files(batch)
+    head_entered, release_head = asyncio.Event(), asyncio.Event()
+    remote = TreeKeyedRemote(
+        'head-host', scene.git_ops.project_root, verdict=head_verdict,
+        hold=lambda files: files == head_files, release=release_head, entered=head_entered,
+    )
+    verifier = HoldingTreeVerifier(red_with(), hold=lambda files: files == stacked_files)
+    async with running(
+        scene, verifier, speculation_depth=speculation_depth, remote_runners=[remote], **lane_kwargs,
+    ) as run:
+        run.put(*head)
+        await run.run.reaches(head_entered, label="the head's verify held on the remote", unresolved=head)
+        run.put(*batch)
+        await run.run.reaches(
+            verifier.entered, label="the stacked batch's verify held locally", unresolved=(*head, *batch),
+        )
+        yield BehindHead(run, release_head, verifier.release)
 
 
 def _data(scene: RestartScene, event_type: EventType) -> list[dict[str, Any]]:

@@ -15,7 +15,6 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import dataclasses
 from collections.abc import AsyncIterator, Callable
 from pathlib import Path
 from typing import Any
@@ -37,7 +36,14 @@ from _chain_rounds_scene import (
     RealAdvance,
     answering,
     audit_clean,
+    behind_held_head,
+    dead_base_scene,
+    expire_chain_holds,
+    expiring_scene,
+    gate_parking_scene,
+    lands_code,
     merge_verify_chain_ids,
+    moving_main,
     owned_by,
     pushing,
     raising,
@@ -59,10 +65,11 @@ from _merge_lane_fakes import (
     passes,
     pinned_batch_size,
 )
-from _scan_scene import stacked
+from _scan_scene import T, event_rows, red_of, stacked
 from _scene_git import commit
 from shared.merge_chain import ChainRoundSettled, ChainRoundStarted
 
+from orchestrator.event_store import EventType
 from orchestrator.git_ops import AdvanceOutcome, MergeVerifyLeaseContended
 from orchestrator.merge_lane.known_red import ArmSource, ClearReason
 from orchestrator.verify import VerifyResult
@@ -85,6 +92,10 @@ async def _outcomes(run: Running, requests: dict[str, Any]) -> dict[str, str]:
 
 def _the_four(tree: frozenset[str]) -> bool:
     return tree == _FOUR_FILES
+
+
+def _the_owner_alone(tree: frozenset[str]) -> bool:
+    return tree == {'S.txt'}
 
 
 def _finals(settle: ChainRoundSettled) -> list[str]:
@@ -289,14 +300,14 @@ class TestAnExpiredReservation:
     """H10: the hold expires mid-verify and its links go back to the merger."""
 
     async def test_h10_a_link_taken_elsewhere_stops_the_walk(self, tmp_path: Path) -> None:
-        scene = _expiring(tmp_path)
+        scene = expiring_scene(tmp_path)
         requests = await _requests(scene, *_BATCH)
         verifier = HoldingTreeVerifier(red_with(), hold=first_call(_the_four))
         clock = healthy_verify_clock()
         async with running(scene, verifier, speculation_depth=2, clock=clock) as run:
             run.put(*requests.values())
             await run.run.reaches(verifier.entered, label='the tip verify under way')
-            clock.mono += 2 * _UNTIL_TOLD
+            await expire_chain_holds(run, clock)
             await run.run.until(
                 lambda: _awaiting_verify(run, requests['B1']), label='the merger took link 1 back from the expired hold',
             )
@@ -308,15 +319,34 @@ class TestAnExpiredReservation:
         assert (settle.outcome.value, settle.landed, settle.stop) == ('landed_prefix', 1, 'link_taken_elsewhere')
         audit_clean(scene)
 
+    async def test_h10_a_verdict_on_the_expired_tip_is_voided_naming_the_round_that_held_it(
+        self, tmp_path: Path,
+    ) -> None:
+        scene = expiring_scene(tmp_path)
+        requests = await _requests(scene, *_BATCH, 'X')
+        four = [requests[name] for name in _BATCH]
+        clock = healthy_verify_clock()
+        async with behind_held_head(
+            scene, four, [requests['X']], head_verdict=red_with(), speculation_depth=3, clock=clock,
+        ) as ahead:
+            (hold,) = ahead.run.lane.snapshot()['chain_reservations']
+            await expire_chain_holds(ahead.run, clock)
+            await ahead.run.run.until(
+                lambda: _awaiting_verify(ahead.run, requests['B1']),
+                label='the merger took link 1 back from the expired hold',
+            )
+            ahead.release_head.set()
+            await ahead.run.run.until(lambda: _first_round_settled(scene), label='the round settled')
+            ahead.release_batch.set()
+            outcomes = await _outcomes(ahead.run, requests)
 
-def _expiring(tmp_path: Path) -> RestartScene:
-    """A deep scene whose chain holds expire only once a test moves the lane clock past them."""
-    scene = deep_scene(tmp_path)
-    deep = scene.config.merge_deep.model_copy(update={'chain_reservation_timeout_secs': _UNTIL_TOLD})
-    return _with_config(scene, merge_deep=deep)
-
-
-_UNTIL_TOLD = 1e7
+        chain_id, settle = _first_round(scene, requests, *_BATCH)
+        assert outcomes == dict.fromkeys(requests, 'done')
+        assert (settle.outcome.value, settle.landed, settle.stop) == ('landed_prefix', 1, 'link_taken_elsewhere')
+        (voided,) = event_rows(scene, EventType.verdict_voided, 'X')
+        assert (voided['point'], voided['dead_link']) == ('adoption', hold['tip'])
+        assert voided['killer'] == {'site': 'chain_released', 'task_id': 'S', 'chain_id': chain_id}
+        audit_clean(scene)
 
 
 def _awaiting_verify(run: Running, request: Any) -> bool:
@@ -324,7 +354,28 @@ def _awaiting_verify(run: Running, request: Any) -> bool:
 
 
 class TestAVerdictVoidedAtAdoption:
-    """K6: a pass whose known-red cover cleared before its advance is requeued unblamed."""
+    """H11 and K6: a green tip whose base died, or whose known-red cover cleared, before its advance lands nothing."""
+
+    async def test_h11_a_base_that_died_under_the_tip_verify_voids_its_verdict(self, tmp_path: Path) -> None:
+        scene = dead_base_scene(tmp_path)
+        requests = await _requests(scene, 'H', *_BATCH)
+        four = [requests[name] for name in _BATCH]
+        async with behind_held_head(scene, [requests['H']], four, head_verdict=red_with()) as ahead:
+            ahead.release_head.set()
+            head = (await ahead.run.run.outcome(requests['H'])).status
+            settled_under_the_verify = settled(scene)
+            ahead.release_batch.set()
+            outcomes = await _outcomes(ahead.run, requests)
+
+        chain_id, settle = _first_round(scene, requests, *_BATCH)
+        assert (head, settled_under_the_verify) == ('done', [])
+        assert outcomes == dict.fromkeys(requests, 'done')
+        assert (settle.outcome.value, settle.built, settle.landed) == ('voided_at_adoption', 4, 0)
+        assert _finals(settle) == ['restored'] * 4
+        (voided,) = event_rows(scene, EventType.verdict_voided, 'S')
+        assert (voided['point'], voided['chain_id']) == ('adoption', chain_id)
+        assert voided['killer'] == {'site': 'gate_rebased', 'task_id': 'H', 'chain_id': None}
+        audit_clean(scene)
 
     async def test_k6_a_pass_over_a_cleared_known_red_is_voided_at_adoption(self, tmp_path: Path) -> None:
         names = ('A', 'B', 'C', 'D')
@@ -425,13 +476,7 @@ class TestAGateParkedOwner:
     """H16: main moved under the owner's CAS, so its rebased tree is gated."""
 
     async def test_h16_a_gate_that_decides_a_full_re_verify_ends_the_round(self, tmp_path: Path) -> None:
-        holder: dict[str, RestartScene] = {}
-
-        async def main_moves_first(real: Any) -> AdvanceOutcome:
-            commit(holder['scene'].config.project_root, 'Foreign landing', {'foreign/module.py': 'X = 1\n'})
-            return await real()
-
-        scene = holder['scene'] = scripted(deep_scene(tmp_path), {1: main_moves_first})
+        scene = moving_main(deep_scene(tmp_path), lands_code)
         requests = await _requests(scene, *_BATCH)
         async with running(scene, TreeKeyedVerifier(red_with())) as run:
             run.put(*requests.values())
@@ -441,6 +486,33 @@ class TestAGateParkedOwner:
         assert outcomes == dict.fromkeys(_BATCH, 'done')
         assert (settle.outcome.value, settle.fault, settle.landed) == ('head_not_landed', 'rebased_at_gate', 0)
         assert _finals(settle) == ['restored'] * 4
+        audit_clean(scene)
+
+    async def test_h16_an_owner_parked_past_its_tip_budget_settles_when_its_gate_goes_red(
+        self, tmp_path: Path,
+    ) -> None:
+        scene = gate_parking_scene(tmp_path)
+        requests = await _requests(scene, *_BATCH)
+        verifier = HoldingTreeVerifier(red_of(T, where=_the_owner_alone), hold=_the_owner_alone)
+        clock = healthy_verify_clock()
+        async with running(scene, verifier, clock=clock) as run:
+            run.put(*requests.values())
+            await run.run.reaches(verifier.entered, label="S's gate under way")
+            clock.time = max(clock.time, started(scene)[0].tip_budget_deadline_ts)
+            slept = len(clock.sleeps)
+            await run.run.until(
+                lambda: len(clock.sleeps) > slept + 2, label="the lane's periodic loops ran past the tip budget",
+            )
+            parked, settled_while_parked = lane_state(run.lane, requests['S'].request_id), settled(scene)
+            audit_clean(scene)
+            verifier.release.set()
+            outcomes = await _outcomes(run, requests)
+
+        _, settle = _first_round(scene, requests, *_BATCH)
+        assert (parked, settled_while_parked) == ('gate_reverify', [])
+        assert outcomes == {'S': 'blocked', **dict.fromkeys(_BATCH[1:], 'done')}
+        assert (settle.outcome.value, settle.fault, settle.landed) == ('head_not_landed', 'gate_red', 0)
+        assert _finals(settle) == ['blocked', 'restored', 'restored', 'restored']
         audit_clean(scene)
 
 
@@ -606,8 +678,3 @@ class TestALostHost:
         assert (settle.outcome.value, settle.fault, settle.landed) == ('aborted', 'runner_unavailable', 0)
         assert _finals(settle) == ['restored'] * 4
         audit_clean(scene)
-
-
-def _with_config(scene: RestartScene, **fields: Any) -> RestartScene:
-    return dataclasses.replace(scene, config=scene.config.model_copy(update=fields))
-

@@ -33,6 +33,9 @@ from _chain_rounds_scene import (
     Advance,
     RealAdvance,
     audit_clean,
+    behind_held_head,
+    lands_code,
+    moving_main,
     owned_by,
     pushing,
     rejected,
@@ -54,7 +57,6 @@ from _merge_lane_fakes import (
     running_lane,
     slot_states,
 )
-from _scene_git import commit
 from shared.merge_chain import ChainRoundSettled
 
 from orchestrator.event_store import EventStore, EventType
@@ -106,22 +108,13 @@ class TestARoundBehindAHeadThatMoves:
     ) -> AsyncIterator[tuple[Running, dict[str, Any]]]:
         """H verified on a remote with *h_verdict* while the four's tip verify, stacked on it, is held
         locally; yields once H's verdict has ended the four's round, with nothing held any more."""
-        h_entered, h_release = asyncio.Event(), asyncio.Event()
-        remote = TreeKeyedRemote(
-            'ahead-host', scene.git_ops.project_root, verdict=h_verdict,
-            hold=lambda files: files == {'H.txt'}, release=h_release, entered=h_entered,
-        )
-        verifier = HoldingTreeVerifier(red_with(), hold=lambda files: files == _FOUR_FILES | {'H.txt'})
         requests = await _requests(scene, 'H', *_BATCH)
-        async with running(scene, verifier, speculation_depth=2, remote_runners=[remote]) as run:
-            run.put(requests['H'])
-            await run.run.reaches(h_entered, label="H's verify under way on the remote")
-            run.put(*(requests[name] for name in _BATCH))
-            await run.run.reaches(verifier.entered, label="the four's tip verify under way on H")
-            h_release.set()
-            await run.run.until(lambda: bool(settled(scene)), label="the four's round settled")
-            verifier.release.set()
-            yield run, requests
+        four = [requests[name] for name in _BATCH]
+        async with behind_held_head(scene, [requests['H']], four, head_verdict=h_verdict) as ahead:
+            ahead.release_head.set()
+            await ahead.run.run.until(lambda: bool(settled(scene)), label="the four's round settled")
+            ahead.release_batch.set()
+            yield ahead.run, requests
 
     async def test_h13_a_failed_head_cascades_onto_the_round(self, tmp_path: Path) -> None:
         scene = deep_scene(tmp_path)
@@ -135,13 +128,7 @@ class TestARoundBehindAHeadThatMoves:
         audit_clean(scene)
 
     async def test_a_head_landing_rebased_re_anchors_the_round(self, tmp_path: Path) -> None:
-        holder: dict[str, RestartScene] = {}
-
-        async def main_moves_first(real: RealAdvance) -> AdvanceOutcome:
-            commit(holder['scene'].config.project_root, 'Foreign landing', {'foreign/module.py': 'X = 1\n'})
-            return await real()
-
-        scene = holder['scene'] = scripted(deep_scene(tmp_path), {1: main_moves_first})
+        scene = moving_main(deep_scene(tmp_path), lands_code)
         async with self._stacked_on_h(scene, h_verdict=red_with()) as (run, requests):
             outcomes = await _outcomes(run, requests)
 
