@@ -120,7 +120,7 @@ from orchestrator import digest as digest_mod
 from orchestrator import verify as verify_mod
 from orchestrator.agent_cgroups import AgentCgroups, placement_kwargs
 from orchestrator.agent_hosts import AgentHostsError
-from orchestrator.agent_ledger import AgentLedger
+from orchestrator.agent_ledger import AgentLedger, LedgerUnavailable
 from orchestrator.agent_pool import AgentPool
 from orchestrator.agent_recovery import AgentRecovery
 from orchestrator.agent_recovery_escalations import AttemptEscalations
@@ -2870,6 +2870,19 @@ class Harness:
 
     async def _block_for_remote_attempt(self, task_id: str) -> None:
         await self.scheduler.set_task_status(task_id, TaskStatus.BLOCKED)
+
+    async def _reload_agent_hosts(self) -> dict[str, Any]:
+        """Put the agent-host roster in force and fence what it revokes; the ``agent_hosts`` of a reload's report."""
+        reloaded = await self.agent_pool.reload(os.environ)
+        journal_fault = None
+        try:
+            await self.agent_recovery.take_over()
+        except LedgerUnavailable as unavailable:
+            journal_fault = str(unavailable)
+        return {
+            'refusal': reloaded.refusal, 'draining': list(reloaded.draining), 'revoked': list(reloaded.revoked),
+            'journal_fault': journal_fault,
+        }
 
     async def _start_agent_workers(self) -> None:
         """Put the agent-host roster in force and take over what the last process left running.
@@ -20871,6 +20884,9 @@ class Harness:
           remote-host gate) re-offers its free turns, so a raised
           ``verify_admission_task_slots`` or host ``task_slots`` grants queued
           legs at once instead of at the next arrival or departure.
+        * Agent-host roster (task 15641) — re-read first, and applied even when
+          the config then fails to load: its ``enabled`` flag is the kill
+          switch of a host, which a typo in another file must not disarm.
         * config_path injection — ``apply_reload``'s return dict intentionally omits
           ``config_path``; this method supplies it from ``ORCH_CONFIG_PATH``.
         * I7 audit — every call (success or failure) is recorded as a
@@ -20880,9 +20896,13 @@ class Harness:
         error}`` verbatim from ``apply_reload`` plus the injected ``config_path``,
         the two config-key census lists, and ``verify_hosts``: one row per host
         whose action is not ``unchanged`` (verify_host_roster.py::host_report_rows),
-        ``[]`` when the load failed.
+        ``[]`` when the load failed.  ``agent_hosts`` is always there:
+        ``{refusal, draining, revoked, journal_fault}``
+        (agent_pool.py::RosterReload), the last one None while the journal of
+        remote attempts can be read.
         """
         config_path = os.environ.get('ORCH_CONFIG_PATH')
+        agent_hosts = await self._reload_agent_hosts()
 
         def _load_failure_report(error: str) -> dict[str, Any]:
             """Build+audit+warn the shared I1 fail-closed shape for a load failure."""
@@ -20899,6 +20919,7 @@ class Harness:
                 'unknown_config_keys': [],
                 'ignored_config_keys': [],
                 'verify_hosts': [],
+                'agent_hosts': agent_hosts,
             }
             if self.event_store:
                 self.event_store.emit(EventType.config_reload, data=report)
@@ -20929,6 +20950,7 @@ class Harness:
             speculation_headroom=self._speculation_headroom(),
         )
         report['config_path'] = config_path
+        report['agent_hosts'] = agent_hosts
         # Surface the freshly-loaded config's unknown-key census (task 2989) so
         # the reload MCP tool reports phantom keys pydantic silently dropped.
         # apply_reload itself is left unchanged (it only diffs model_fields).

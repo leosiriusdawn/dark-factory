@@ -565,7 +565,8 @@ def register_ops_tools(
 
         Returns the harness's report verbatim: ``{reloaded, config_path,
         applied, restart_required, unchanged, error, unknown_config_keys,
-        ignored_config_keys, verify_hosts}``.  ``verify_hosts`` has one row per
+        ignored_config_keys, verify_hosts, agent_hosts}``.  ``agent_hosts`` is
+        the agent-host roster's own outcome.  ``verify_hosts`` has one row per
         verify host the reload moved, with a ``disposition`` of its own to read
         too: OPERATIONS.md §5 "Taking a verify host in or out of service by
         reload".

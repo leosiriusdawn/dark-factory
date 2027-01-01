@@ -154,6 +154,7 @@ class TestHarnessReloadConfigSuccess:
             'ignored_config_keys': [],
             # The verify-host reconcile (task 11735): no host moved.
             'verify_hosts': [],
+            'agent_hosts': {'refusal': None, 'draining': [], 'revoked': [], 'journal_fault': None},
         }
         assert report == expected_report
 
@@ -397,6 +398,7 @@ class TestHarnessReloadConfigHybridRollback:
             'unknown_config_keys': [],
             'ignored_config_keys': [],
             'verify_hosts': [],
+            'agent_hosts': {'refusal': None, 'draining': [], 'revoked': [], 'journal_fault': None},
         }
 
         assert harness.config.model_dump_json() == before, (
