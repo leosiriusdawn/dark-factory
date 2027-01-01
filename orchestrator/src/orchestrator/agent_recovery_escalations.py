@@ -13,7 +13,7 @@ from __future__ import annotations
 import asyncio
 import logging
 from collections.abc import Awaitable, Callable
-from typing import Final
+from typing import Any, Final
 
 from escalation.categories import EscalationCategory
 from escalation.filing import (
@@ -27,13 +27,14 @@ from escalation.filing import (
     TaskSubject,
     TerminalTask,
 )
-from escalation.models import Sentinel
+from escalation.models import Escalation, Sentinel
 from escalation.queue import EscalationQueue
 from shared.task_statuses import TaskStatus
 
 from orchestrator.agent_attempt_state import AttemptRecord, TerminationKind
 from orchestrator.agent_host_health import HostHealth
 from orchestrator.agent_recovery_ports import Ruling
+from orchestrator.recovery_pins import records_pin_blocked_recovery
 from orchestrator.sentinel_alarm_wrappers import discharge_sentinel_wrappers
 
 __all__ = ['AttemptEscalations']
@@ -97,8 +98,8 @@ class AttemptEscalations:
         return Ruling(resolver=record.resolved_by or 'unknown', text=record.resolution or str(record.status))
 
     async def close(self, record: AttemptRecord, resolution: str) -> None:
-        """Resolve what is open about *record*'s attempt with ``resume``, which puts its blocked task back to pending."""
-        await self._close(record.identity.task_id, resolution, fingerprint=_fingerprint(record), action='resume')
+        """Resolve what is open about *record*'s attempt; its blocked task resumes once no other record holds it."""
+        await self._close(record.identity.task_id, resolution, fingerprint=_fingerprint(record))
 
     async def raise_bench(self, health: HostHealth) -> str | None:
         return await self._file(EscalationDraft(
@@ -109,7 +110,7 @@ class AttemptEscalations:
         ), _BENCH_POLICY)
 
     async def clear_bench(self, host: str) -> None:
-        await self._close(_bench(host).task_id, f'{host} passed its recheck', fingerprint=None, action=None)
+        await self._close(_bench(host).task_id, f'{host} passed its recheck', fingerprint=None)
 
     async def _block(self, task_id: str) -> None:
         """Mark the task as waiting for a person, unless somebody else decided on it; the fence holds it either way."""
@@ -135,23 +136,45 @@ class AttemptEscalations:
                 logger.error('the escalation about %s is not known to be filed: %s', draft.subject.task_id, outcome)
                 return None
 
-    async def _close(self, subject: str, resolution: str, *, fingerprint: str | None, action: str | None) -> None:
+    async def _close(self, subject: str, resolution: str, *, fingerprint: str | None) -> None:
         queue = self._queue()
         if queue is not None:
-            await asyncio.to_thread(_resolve_own, queue, subject, resolution, fingerprint, action)
+            await asyncio.to_thread(_resolve_own, queue, subject, resolution, fingerprint)
 
 
-def _resolve_own(
-    queue: EscalationQueue, subject: str, resolution: str, fingerprint: str | None, action: str | None,
-) -> None:
+class _LastOneResumes:
+    """Closes records so that only the last one that holds a task puts it back to pending.
+
+    A record that leaves another one holding its task is closed with
+    ``close_only``, as the other may be somebody's deliberate park. This is
+    the part of the queue that ``discharge_sentinel_wrappers`` uses.
+    """
+
+    def __init__(self, queue: EscalationQueue) -> None:
+        self._queue = queue
+
+    def get(self, escalation_id: str) -> Escalation | None:
+        return self._queue.get(escalation_id)
+
+    def resolve(self, escalation_id: str, resolution: str, **how: Any) -> None:
+        if (record := self._queue.get(escalation_id)) is None:
+            return
+        others = [
+            other for other in self._queue.get_by_task(record.task_id, status='pending') if other.id != escalation_id]
+        held = records_pin_blocked_recovery(record.task_id, others, live_claimant=False)
+        self._queue.resolve(
+            escalation_id, resolution, resolution_action='close_only' if held else 'resume', **how)
+
+
+def _resolve_own(queue: EscalationQueue, subject: str, resolution: str, fingerprint: str | None) -> None:
     """Resolve recovery's open records about *subject*, and then a wrapper that holds nothing else."""
     own = queue.find_open(subject, level=None, agent_role=_ROLE, dedupe_fingerprint=fingerprint)
+    closer = _LastOneResumes(queue)
     for record in own:
-        queue.resolve(
-            record.id, resolution, resolved_by=_ROLE, resolution_class='benign', resolution_action=action)
+        closer.resolve(record.id, resolution, resolved_by=_ROLE, resolution_class='benign')
     if own:
         discharge_sentinel_wrappers(
-            queue, queue.get_pending(), alarm_role=_ROLE, sentinel=subject, resolution=resolution)
+            closer, queue.get_pending(), alarm_role=_ROLE, sentinel=subject, resolution=resolution)
 
 
 def _fingerprint(record: AttemptRecord) -> str:

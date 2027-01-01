@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-import dataclasses
 from pathlib import Path
+from typing import Any
 
 import pytest
 from _agent_attempt_fakes import NOW, attempt_spec, record_in, reserved
@@ -135,20 +135,26 @@ class TestTheRuling:
         assert 'esc-15638-9' in caplog.text
 
 
+def _filed(ladder: Ladder, task: str, **fields: Any) -> Escalation:
+    """A record of *task* that somebody else filed."""
+    assert ladder.queue is not None
+    record = Escalation(**{
+        'id': ladder.queue.make_id(task), 'task_id': task, 'agent_role': 'implementer', 'severity': 'blocking',
+        'category': 'infra_issue', 'summary': 'another thing', 'level': 1, **fields})
+    ladder.queue.submit(record)
+    return record
+
+
+def _wrapper(ladder: Ladder, task: str, escalation_id: str | None) -> Escalation:
+    return _filed(
+        ladder, task, level=2, agent_role='auto-watcher', members=[str(escalation_id)], root_cause='a dead laptop')
+
+
 class TestClosing:
-    async def test_resumes_the_task_and_touches_nothing_else_on_it(self, ladder: Ladder, held: AttemptRecord) -> None:
+    async def test_resumes_the_task_once(self, ladder: Ladder, held: AttemptRecord) -> None:
         escalations = ladder.escalations()
         escalation_id = await escalations.hand_over(held, 'held too long')
-        assert ladder.queue is not None
-        task = held.identity.task_id
-        unrelated = Escalation(
-            id=ladder.queue.make_id(task), task_id=task, agent_role='implementer', severity='blocking',
-            category='infra_issue', summary='another thing', level=1)
-        ladder.queue.submit(unrelated)
-        wrapper = dataclasses.replace(
-            unrelated, id=ladder.queue.make_id(task), level=2, agent_role='auto-watcher',
-            members=[str(escalation_id)], root_cause='a dead laptop')
-        ladder.queue.submit(wrapper)
+        note = _filed(ladder, held.identity.task_id, severity='info')
 
         for _ in range(2):
             await escalations.close(held, 'the attempt settled')
@@ -156,7 +162,33 @@ class TestClosing:
         closed = ladder.record(escalation_id)
         assert (closed.status, closed.resolution, closed.resolution_action) == (
             'resolved', 'the attempt settled', 'resume')
-        assert ladder.record(wrapper.id).status == 'resolved'
+        assert [record.id for record in ladder.open()] == [note.id]
+
+    async def test_resumes_it_with_the_last_record_that_held_it(self, ladder: Ladder, held: AttemptRecord) -> None:
+        escalations = ladder.escalations()
+        escalation_id = await escalations.hand_over(held, 'held too long')
+        wrapper = _wrapper(ladder, held.identity.task_id, escalation_id)
+
+        await escalations.close(held, 'the attempt settled')
+
+        assert ladder.record(escalation_id).resolution_action == 'close_only'
+        assert ladder.record(wrapper.id).resolution_action == 'resume'
+        assert ladder.open() == []
+
+    @pytest.mark.parametrize('level', [1, 2])
+    async def test_moves_no_task_that_another_record_still_holds(
+        self, ladder: Ladder, held: AttemptRecord, level: int,
+    ) -> None:
+        escalations = ladder.escalations()
+        escalation_id = await escalations.hand_over(held, 'held too long')
+        task = held.identity.task_id
+        unrelated = _filed(ladder, task, level=level)
+        wrapper = _wrapper(ladder, task, escalation_id)
+
+        await escalations.close(held, 'the attempt settled')
+
+        for closed in (ladder.record(escalation_id), ladder.record(wrapper.id)):
+            assert (closed.status, closed.resolution_action) == ('resolved', 'close_only')
         assert [record.id for record in ladder.open()] == [unrelated.id]
 
     async def test_closes_no_other_attempts_record(self, ladder: Ladder, held: AttemptRecord) -> None:
