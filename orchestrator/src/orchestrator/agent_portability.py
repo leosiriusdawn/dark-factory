@@ -53,7 +53,8 @@ class AttemptSite:
     """The commit the task's own work starts from, by any name git knows it by."""
     pooled: bool
     """Whether this host keeps a pool of warm or spec lanes."""
-    archive_root: Path
+    archive_root: Callable[[], Path | None]
+    """Where transcripts are archived now, or None while archival is off."""
     run_id: str
     charge_role: str | None
     """The role its cost is booked under; None for the session's own."""

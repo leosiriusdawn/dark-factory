@@ -32,7 +32,7 @@ from shared.cli_result import AgentResult
 from shared.config_dir import TaskConfigDir
 from shared.cost_store import CostStore
 from shared.run_events import EventType
-from shared.transcript_archive import durable_archive_path, resolve_archive_root
+from shared.transcript_archive import durable_archive_path
 from shared.usage_gate import UsageGate
 
 from orchestrator.agent_attempt_state import AttemptRecord
@@ -61,6 +61,7 @@ from orchestrator.artifacts import TaskArtifacts
 from orchestrator.config import OrchestratorConfig
 from orchestrator.deployed_sha import DeployedSha
 from orchestrator.git_run import run_git
+from orchestrator.lane_task_dir import archive_root_for
 from orchestrator.review_inputs import gather_review_subject
 from orchestrator.session_mcp_registration import required_session_servers
 
@@ -344,7 +345,7 @@ class ReviewTrial:
             publisher=ReviewPublisher(
                 self._ledger, AttemptCharges(lambda: self._cost_store),
                 lambda task_id: workspace_of_task(
-                    scratch.checkout.parent, task_id, archive_root=self._archive_root)))
+                    scratch.checkout.parent, task_id, archive_root=self._archive_root())))
 
     def _session(self, dispatch: AgentDispatch, scratch: _Scratch) -> SessionDispatch:
         async def base() -> str:
@@ -370,12 +371,12 @@ class ReviewTrial:
                 raise _Failed(f'the host still holds attempt {record.ref.request_id}: {kept}') from kept
         return mine[-1]
 
-    @property
-    def _archive_root(self) -> Path:
-        return resolve_archive_root(self._config.project_root, self._config.transcript_archive.root)
+    def _archive_root(self) -> Path | None:
+        return archive_root_for(self._config.transcript_archive, self._config.project_root)
 
     def _transcript(self, session_id: str) -> str | None:
-        archived = durable_archive_path(self._archive_root, self.task_id, session_id)
+        root = self._archive_root()
+        archived = None if root is None else durable_archive_path(root, self.task_id, session_id)
         return None if archived is None else str(archived)
 
 

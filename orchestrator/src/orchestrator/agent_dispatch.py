@@ -191,7 +191,7 @@ class SessionDispatch:
     ) -> Delivered:
         into = ReviewWorkspace(
             artifacts=self._site.artifacts, checkout=Path(context.cwd), config_dir=context.config_dir,
-            archive_root=self._site.archive_root)
+            archive_root=self._site.archive_root())
         delivered = await self._dispatch.publisher.deliver(record, collected, into, by=Owner.WORKFLOW)
         self._dispatch.emit(
             EventType.agent_attempt_delivered, task_id=record.identity.task_id, role=record.identity.role,

@@ -298,6 +298,7 @@ from orchestrator.implementer_brief_variant import execute_iteration_cap
 from orchestrator.invocation_provenance import cap_hit_resume_data, invocation_provenance_data
 from orchestrator.invocation_sidecar import InvocationSidecar
 from orchestrator.l0_promotion import promote_l0_to_l1
+from orchestrator.lane_task_dir import archive_root_for
 from orchestrator.main_health_actions import MainHealthNextAction
 from orchestrator.main_health_fix_owner import (
     FixOwner,
@@ -6306,7 +6307,7 @@ class TaskWorkflow:
         gate = self.usage_gate
         return self._agent_dispatch.session(self._attempt_executor(), AttemptSite(
             artifacts=self.artifacts, base=self._own_work_base, pooled=self.git_ops.pool_in_use(),
-            archive_root=resolve_archive_root(self.config.project_root, self.config.transcript_archive.root),
+            archive_root=lambda: archive_root_for(self.config.transcript_archive, self.config.project_root),
             run_id=self.event_store.run_id if self.event_store else '', charge_role=None,
             account_name_of=(lambda token: '') if gate is None else gate.account_name_of,
         ))

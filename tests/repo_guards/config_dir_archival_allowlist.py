@@ -408,7 +408,8 @@ AUDITED_SITES: tuple[dict[str, Any], ...] = (
             'No session ever runs in this dir: a trial runs its reviewer on an agent host only. '
             'The dir gets the copy of the host\'s transcript that restore_transcripts places when the '
             'result is delivered, and the same call archives it under the project\'s archive root '
-            'before the attempt is settled. The trial\'s report names that archived file.'
+            'before the attempt is settled, unless the operator has switched archival off. '
+            'The trial\'s report names that archived file, or none while archival is off.'
         ),
     },
 )

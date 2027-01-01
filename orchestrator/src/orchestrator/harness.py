@@ -252,6 +252,7 @@ from orchestrator.lane_record_divergence import (
     advance_lane_record_divergence,
     file_persistent_divergence_alarm,
 )
+from orchestrator.lane_task_dir import archive_root_for
 from orchestrator.main_health_fix_owner import MainFixTaskFiler, ensure_fix_owner_for_escalation
 from orchestrator.mcp.ops_tools import OPS_TOOL_NAMES, PollingWorkflowSlots, register_ops_tools
 from orchestrator.mcp_lifecycle import McpLifecycle
@@ -2868,7 +2869,7 @@ class Harness:
             ledger, AttemptCharges(lambda: self.cost_store),
             lambda task_id: workspace_of_task(
                 self.git_ops.worktree_base, task_id,
-                archive_root=resolve_archive_root(root, self.config.transcript_archive.root)))
+                archive_root=archive_root_for(self.config.transcript_archive, root)))
         self.agent_dispatch = AgentDispatch(
             ledger=ledger, hosts=self.agent_pool, transport=transport, publisher=publisher,
             factory_sha=None if self._deployed_sha is None else self._deployed_sha.sha,

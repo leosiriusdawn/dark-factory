@@ -17,7 +17,6 @@ from typing import Final, TypeAlias
 from escalation.queue import EscalationQueue
 from shared.cost_store import CostStore
 from shared.project_layout import agent_attempts_db, escalation_queue_dir, runs_db
-from shared.transcript_archive import resolve_archive_root
 
 from orchestrator.agent_attempt_state import LeasePolicy, LeaseRefused
 from orchestrator.agent_charges import AttemptCharges
@@ -30,6 +29,7 @@ from orchestrator.agent_recovery_requests import abandon_arguments
 from orchestrator.agent_review import ReviewPublisher, workspace_of_task
 from orchestrator.agent_transport import AgentTransport
 from orchestrator.config import EscalationConfig, OrchestratorConfig
+from orchestrator.lane_task_dir import archive_root_for
 from orchestrator.project_lock import ProjectLocked, hold_project_lock
 
 __all__ = ['AbandonRequest', 'RecoverRequest', 'RequestRefused', 'carry_out']
@@ -84,7 +84,6 @@ def _recovery_of_a_stopped_project(config: OrchestratorConfig, cost_store: CostS
     """
     project_root = config.project_root
     worktrees = (project_root / config.git.worktree_dir).resolve()
-    archive_root = resolve_archive_root(project_root, config.transcript_archive.root)
     ledger, queue = AgentLedger(agent_attempts_db(project_root)), EscalationQueue(escalation_queue_dir(project_root))
 
     async def no_task_store(task_id: str) -> None:
@@ -96,7 +95,8 @@ def _recovery_of_a_stopped_project(config: OrchestratorConfig, cost_store: CostS
         live_claimants=tuple, revoked_hosts=tuple,
         publisher=ReviewPublisher(
             ledger, AttemptCharges(lambda: cost_store),
-            lambda task_id: workspace_of_task(worktrees, task_id, archive_root=archive_root)),
+            lambda task_id: workspace_of_task(
+                worktrees, task_id, archive_root=archive_root_for(config.transcript_archive, project_root))),
         escalations=AttemptEscalations(
             queue=lambda: queue, task_status=no_task_store, block_task=no_task_store, filing_claimant=lambda: None))
 

@@ -40,15 +40,24 @@ def subagent_output(session_id: str, file_name: str) -> str:
 @dataclass(frozen=True)
 class RestoredTranscript:
     path: Path | None
-    """The session's transcript on this machine, or None if the worker could not capture it."""
+    """The session's transcript on this machine.
+
+    None if the worker could not capture it, or if there was no place for it
+    here (see ``restore_transcripts``).
+    """
     missing: str | None
     """What the worker could not capture of the session's transcripts, and why."""
 
 
 def restore_transcripts(
-    collected: CollectedAttempt, *, config_dir: Path, cwd: Path, archive_root: Path,
+    collected: CollectedAttempt, *, config_dir: Path | None, cwd: Path, archive_root: Path | None,
 ) -> RestoredTranscript:
     """Put the session of *collected* under *config_dir*, as if it had run in *cwd*, and archive it for its task.
+
+    *config_dir* is None when the task's own is gone; then only the archive
+    gains the session, by way of the directory of the stored result.
+    *archive_root* is None while archival is off; then nothing is archived.
+    With both None nothing is written.
 
     Synchronous and blocking. A transcript of the session that is already there
     is kept, because a session's transcript only grows. The session's own
@@ -62,13 +71,18 @@ def restore_transcripts(
     own, subagents = _by_name(collected, session_id)
     if own is None:
         return RestoredTranscript(path=None, missing=missing or f'the worker sent no transcript of {session_id}')
+    if config_dir is None:
+        if archive_root is None:
+            return RestoredTranscript(path=None, missing=missing)
+        config_dir = collected.directory / 'sessions'
     if (live := transcript_path(config_dir, session_id)) is None:
         directory = config_dir / 'projects' / encode_cwd(str(cwd))
         for name, subagent in subagents.items():
             _place(subagent, directory / session_id / 'subagents' / name)
         live = directory / f'{session_id}{_SUFFIX}'
         _place(own, live)
-    archive_task_transcripts(config_dir, collected.identity.task_id, session_id, archive_root=archive_root)
+    if archive_root is not None:
+        archive_task_transcripts(config_dir, collected.identity.task_id, session_id, archive_root=archive_root)
     return RestoredTranscript(path=live, missing=missing)
 
 

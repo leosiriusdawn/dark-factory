@@ -88,8 +88,8 @@ class ReviewScene:
         async def base() -> str:
             return self.scene.rig.host.checkouts.base
         return AttemptSite(**{
-            'artifacts': self.artifacts, 'base': base, 'pooled': False, 'archive_root': self.archive_root,
-            'run_id': 'run-1', 'charge_role': None,
+            'artifacts': self.artifacts, 'base': base, 'pooled': False,
+            'archive_root': lambda: self.archive_root, 'run_id': 'run-1', 'charge_role': None,
             'account_name_of': lambda token: 'max-d' if token == CREDENTIAL else '', **overrides})
 
     async def launch(

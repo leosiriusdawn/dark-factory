@@ -48,10 +48,11 @@ class ReviewWorkspace:
     """None when it is gone, so that nothing waits for a verdict."""
     config_dir: Path | None
     """The config dir of the task's sessions; None when it is gone with the checkout."""
-    archive_root: Path
+    archive_root: Path | None
+    """Where transcripts are archived; None while archival is off."""
 
 
-def workspace_of_task(worktree_base: Path, task_id: str, *, archive_root: Path) -> ReviewWorkspace:
+def workspace_of_task(worktree_base: Path, task_id: str, *, archive_root: Path | None) -> ReviewWorkspace:
     """The workspace of *task_id* as it is now."""
     checkout = worktree_base / task_id
     there = checkout.is_dir()
@@ -100,10 +101,8 @@ class ReviewPublisher:
         except _Withheld as reason:
             withheld = str(reason)
         restored = await asyncio.to_thread(
-            restore_transcripts, result,
-            # Without the task's own config dir only the archive is to gain the session.
-            config_dir=into.config_dir or result.directory / 'sessions',
-            cwd=into.artifacts.worktree, archive_root=into.archive_root)
+            restore_transcripts, result, config_dir=into.config_dir, cwd=into.artifacts.worktree,
+            archive_root=into.archive_root)
         record = await carry_out(self._ledger, record, changes, by=by)
         return Delivered(record, withheld=withheld, transcript_missing=restored.missing)
 

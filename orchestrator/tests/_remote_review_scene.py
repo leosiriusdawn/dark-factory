@@ -54,6 +54,7 @@ from orchestrator.artifacts import TaskArtifacts
 from orchestrator.config import OrchestratorConfig, SandboxConfig
 from orchestrator.event_store import EventStore
 from orchestrator.harness import Harness
+from orchestrator.lane_task_dir import archive_root_for
 from orchestrator.mcp.verdict_tools import MARKUP_SINK_SPEC
 from orchestrator.scheduler import TaskAssignment
 from orchestrator.workflow import TaskWorkflow
@@ -115,7 +116,6 @@ class RemoteReviews:
     def dispatch(self) -> AgentDispatch:
         """What the harness gives its workflows."""
         ledger = self.ledger
-        archive_root = resolve_archive_root(self.project, self.config.transcript_archive.root)
 
         def emit(event_type: EventType, *, task_id: str, role: str, data: dict[str, object]) -> None:
             self.events.emit(event_type, task_id=task_id, role=role, data=data)
@@ -127,7 +127,9 @@ class RemoteReviews:
                 self.project, ledger=ledger, deployed_sha=self.host.deployed, code_checkout=self.host.factory),
             publisher=ReviewPublisher(
                 ledger, AttemptCharges(lambda: self.store),
-                lambda task_id: workspace_of_task(self.lane.parent, task_id, archive_root=archive_root)))
+                lambda task_id: workspace_of_task(
+                    self.lane.parent, task_id,
+                    archive_root=archive_root_for(self.config.transcript_archive, self.project))))
 
     async def harness(self, monkeypatch: pytest.MonkeyPatch) -> Harness:
         """A new Harness over the same files, which drives this workflow and has read the roster."""
