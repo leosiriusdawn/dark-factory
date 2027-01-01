@@ -15,6 +15,7 @@ from typing import Any
 import pytest
 from _agent_attempt_fakes import (
     APPLIED,
+    CHARGE,
     CLAIMANT,
     EFFECT,
     GIVE_UP,
@@ -32,6 +33,7 @@ from _agent_attempt_fakes import (
     reserved,
     result_sealed,
     result_stored,
+    trial_receipt,
     workspace_ready,
 )
 
@@ -216,7 +218,63 @@ class TestADeployment:
         assert [effect.outcome for effect in held.effects] == [EffectOutcome.APPLIED, EffectOutcome.NOT_APPLIED]
         assert [(host.host, host.is_benched, host.escalation_id) for host in snapshot.hosts] == [('laptop', True, 'esc-1')]
         assert (await ledger.apply(held.ref, PLAN, by=Owner.RECOVERY)).record.state is S.PUBLISHING
-        assert (await ledger.acquire(attempt_spec(), binding('tower'), slots=1)).state is S.RESERVED
+        assert snapshot.trials == ()
+        receipt = trial_receipt()
+        await ledger.record_trial(receipt)
+        assert (await ledger.acquire(attempt_spec(), binding('tower'), slots=1, charge=CHARGE)).state is S.RESERVED
+        after = await journal.open().snapshot()
+        assert after.trials == (receipt,)
+        assert after.attempts[-1].charge == CHARGE
+        with journal.raw() as conn:
+            assert conn.execute('PRAGMA user_version').fetchone() == (version,)
+
+
+class TestTheChargeBasis:
+    async def test_stays_with_the_attempt_to_its_end(self, journal: _Journal) -> None:
+        record = await journal.open().acquire(attempt_spec(), binding(), slots=1, charge=CHARGE)
+        for move in journeys(record)['clean']:
+            record = (await journal.open().apply(record.ref, move.event, by=move.by)).record
+            assert record.charge == CHARGE
+        assert (await journal.open().attempt(record.ref)).charge == CHARGE
+
+    async def test_is_absent_when_nobody_gave_one(self, journal: _Journal) -> None:
+        assert (await journal.attempt_in(S.RESERVED)).charge is None
+
+
+class TestTrials:
+    async def test_the_latest_receipt_of_a_profile_on_a_machine_stands(self, journal: _Journal) -> None:
+        first, later = trial_receipt(), trial_receipt(host='renamed', cost_usd=0.5)
+        for receipt in (first, later):
+            await journal.open().record_trial(receipt)
+        assert (await journal.open().snapshot()).trials == (later,)
+
+    @pytest.mark.parametrize('another', [
+        {'project_id': 'reify'}, {'machine_id': 'm-2'}, {'principal': 'someone'}, {'profile': 'implementer'},
+    ], ids=lambda another: next(iter(another)))
+    async def test_a_receipt_of_something_else_stands_beside_it(
+        self, journal: _Journal, another: dict[str, str],
+    ) -> None:
+        first, other = trial_receipt(), trial_receipt(**another)
+        for receipt in (first, other):
+            await journal.open().record_trial(receipt)
+        assert set((await journal.open().snapshot()).trials) == {first, other}
+
+    async def test_one_nobody_can_read_proves_nothing_and_harms_nothing(
+        self, journal: _Journal, caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        running = await journal.attempt_in(S.RUNNING)
+        intact = trial_receipt(machine_id='m-2')
+        for receipt in (trial_receipt(), intact):
+            await journal.open().record_trial(receipt)
+        with journal.raw() as conn:
+            conn.execute("UPDATE trials SET receipt = json_remove(receipt, '$.runtime') WHERE machine_id = 'm-1'")
+        snapshot = await journal.open().snapshot()
+        assert (snapshot.trials, snapshot.attempts, snapshot.unreadable) == ((intact,), (running,), ())
+        assert 'm-1' in caplog.text
+        assert 'runtime' in caplog.text
+        fences = await journal.open().fences(live_claimants=(CLAIMANT,))
+        assert fences.on('another') is None
+        assert fences.journal_fault is None
 
 
 class TestAnObsoleteGeneration:
@@ -288,6 +346,17 @@ class TestApplying:
 
 
 class TestTheSnapshot:
+    async def test_can_be_taken_without_an_event_loop(self, journal: _Journal) -> None:
+        await journal.attempt_in(S.RUNNING)
+        await journal.open().record_trial(trial_receipt())
+        assert journal.open().snapshot_now() == await journal.open().snapshot()
+
+    async def test_cannot_be_taken_from_a_damaged_journal(self, journal: _Journal) -> None:
+        journal.path.parent.mkdir(parents=True)
+        journal.path.write_bytes(b'half a download' * 1000)
+        with pytest.raises(LedgerUnavailable):
+            journal.open().snapshot_now()
+
     async def test_holds_what_is_still_outstanding_in_the_order_it_was_acquired(self, journal: _Journal) -> None:
         settled = await journal.attempt_in(S.SETTLED, spec=attempt_spec(task='1'))
         journal.clock.advance(1)
@@ -368,6 +437,7 @@ _CALLS: dict[str, Callable[[AgentLedger], Awaitable[object]]] = {
     'acquire': lambda ledger: ledger.acquire(attempt_spec(), binding(), slots=1),
     'apply': lambda ledger: ledger.apply(RequestRef(request_id=uuid.uuid4(), generation=1), LOST, by=Owner.WORKFLOW),
     'record_host': lambda ledger: ledger.record_host('laptop', _FAILED),
+    'record_trial': lambda ledger: ledger.record_trial(trial_receipt()),
 }
 
 
