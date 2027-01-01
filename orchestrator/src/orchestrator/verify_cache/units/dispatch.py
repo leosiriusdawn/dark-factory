@@ -24,7 +24,8 @@ could be read of it, and never fails its command. The access's settle then gives
 its no-verdict: R1 from the sessions alone, else R2, every replay's citation backed by the store in
 one read, and none of a session that is not trusted because its host's canary failed (state.py).
 Once the verify's event is emitted, the access's admit admits what it brought (admit.py), one verify
-at a time, and asks for its divergences to be filed (filing.py) in the background.
+at a time, files what the loop has to tell (notices.py), and asks for its divergences to be filed
+(filing.py) in the background.
 
 The client is built by the deployed checkout's own df_verify_units.py --build, as a subprocess,
 once per access; a failed build is tried again at the next verify.
@@ -47,8 +48,9 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import MappingProxyType
-from typing import Final
+from typing import TYPE_CHECKING, Final
 
+from shared.project_id import project_id_for_root
 from shared.project_layout import orchestrator_data_dir
 from shared.safe_io import atomic_write_text
 
@@ -78,6 +80,7 @@ from orchestrator.verify_cache.units.documents import (
 )
 from orchestrator.verify_cache.units.filing import DivergenceFiling
 from orchestrator.verify_cache.units.flake_debt import units_in_debt
+from orchestrator.verify_cache.units.notices import NoticeFiling
 from orchestrator.verify_cache.units.pins import PinSubject
 from orchestrator.verify_cache.units.state import HostRecord
 from orchestrator.verify_cache.units.store import TestUnitStore
@@ -91,6 +94,9 @@ from orchestrator.verify_cache.units.verify_record import (
     UnreportedReason,
 )
 from orchestrator.verify_evidence import Leg
+
+if TYPE_CHECKING:
+    from escalation.queue import EscalationQueue
 
 logger = logging.getLogger(__name__)
 
@@ -408,8 +414,8 @@ class _ClientMemo:
 @dataclass(frozen=True, eq=False)
 class TestUnitsAccess:
     """How a dispatcher's local verifies reach the test-unit cache: its store and the A7 registry
-    holding the kill switch, the deployed code, where sessions are made, how divergences are filed (None:
-    they are not), and the seams that build the client, read the flake ledger, tell a persistent merge
+    holding the kill switch, the deployed code, where sessions are made, how divergences are filed and
+    how somebody is told of the loop (None: they are not), and the seams that build the client, read the flake ledger, tell a persistent merge
     lane, tell the time and name the host its verifies run on."""
 
     __test__ = False
@@ -424,6 +430,7 @@ class TestUnitsAccess:
     clock: Callable[[], datetime] = utc_now
     collector_seams: collector.Seams = collector.REAL_SEAMS
     filing: DivergenceFiling | None = None
+    notices: NoticeFiling | None = None
     host: Callable[[], str] = socket.gethostname
     _client: _ClientMemo = field(default_factory=_ClientMemo, init=False, repr=False)
     _admitting: asyncio.Lock = field(default_factory=asyncio.Lock, init=False, repr=False)
@@ -432,9 +439,11 @@ class TestUnitsAccess:
     def on_dispatcher(
         cls, project_root: Path, *, registry: Registry, deployed: deployed_sha.DeployedSha | None,
         persistent_lane: Callable[[Path], bool], task_server_url: str | None = None,
+        escalation_queue: Callable[[], EscalationQueue | None] | None = None,
     ) -> TestUnitsAccess:
-        """The access of the dispatcher of *project_root*, whose client its own deployed checkout builds
-        and whose divergences are filed with the task server at *task_server_url*, if there is one."""
+        """The access of the dispatcher of *project_root*, whose client its own deployed checkout builds.
+        Its divergences are filed with the task server at *task_server_url*, if there is one, and its
+        notices with the queue *escalation_queue* gives once there is one."""
         sessions_root = orchestrator_data_dir(project_root) / SESSIONS_ROOT_NAME
         store = TestUnitStore.of(project_root)
         return cls(
@@ -444,6 +453,7 @@ class TestUnitsAccess:
             persistent_lane=persistent_lane,
             filing=None if task_server_url is None else DivergenceFiling.on_dispatcher(
                 project_root, store=store, task_server_url=task_server_url),
+            notices=None if escalation_queue is None else NoticeFiling(escalation_queue, project_id_for_root(project_root)),
         )
 
     @asynccontextmanager
@@ -555,7 +565,8 @@ class TestUnitsAccess:
 
     async def admit(self, record: TestUnitsRecord, *, evidence_event_id: int, run_id: str) -> None:
         """Admit what *record*'s verify brought, citing verify event *evidence_event_id* of run *run_id*,
-        whatever the verdict (R3), and have what diverged filed, without waiting for it. A verify that
+        whatever the verdict (R3), tell what there is to tell, and have what diverged filed, without
+        waiting for it. A verify that
         asked nothing of the cache opens no store. A failure is logged and never raised, so it changes no
         verdict and no emitted row."""
         if record.cache_use is CacheUse.NOT_ASKED:
@@ -570,6 +581,11 @@ class TestUnitsAccess:
             logger.warning(
                 'verify_cache.units.not_admitted event=%d reports=%d: %s', evidence_event_id, len(record.reports), _said(exc),
             )
+        if self.notices is not None:
+            try:
+                await self.notices.file_pending(self.store)
+            except Exception as exc:
+                logger.warning('verify_cache.units.nothing_told event=%d: %s', evidence_event_id, _said(exc))
         if self.filing is not None and record.reports:
             self.filing.ask(run_id)
 

@@ -12,6 +12,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 from types import MappingProxyType
+from typing import TYPE_CHECKING
 
 from shared.git_async import run_git
 
@@ -46,6 +47,9 @@ from orchestrator.verify_evidence import (
 )
 from orchestrator.verify_plan import VerifyPlan
 from orchestrator.verify_spec_shared import canonical_json
+
+if TYPE_CHECKING:
+    from escalation.queue import EscalationQueue
 
 logger = logging.getLogger(__name__)
 
@@ -105,15 +109,17 @@ class CacheAccess:
     def on_dispatcher(
         cls, project_root: Path, *, deployed: deployed_sha.DeployedSha | None,
         persistent_lane: Callable[[Path], bool] = _every_worktree_warm, task_server_url: str | None = None,
+        escalation_queue: Callable[[], EscalationQueue | None] | None = None,
     ) -> CacheAccess:
         """*persistent_lane* tells whether a worktree is the persistent merge lane (R9). The test-unit
-        cache files its divergences with the task server at *task_server_url*, and none without one."""
+        cache files its divergences with the task server at *task_server_url*, and what its loop has to
+        tell with the queue *escalation_queue* gives once there is one; none without."""
         registry = Registry(registry_db_path(project_root))
         return cls(
             registry=registry, orchestrator_code=_deployed_code(deployed),
             units=TestUnitsAccess.on_dispatcher(
                 project_root, registry=registry, deployed=deployed, persistent_lane=persistent_lane,
-                task_server_url=task_server_url,
+                task_server_url=task_server_url, escalation_queue=escalation_queue,
             ),
         )
 

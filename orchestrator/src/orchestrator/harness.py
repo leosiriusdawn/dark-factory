@@ -2577,6 +2577,7 @@ class Harness:
         self._verify_cache = CacheAccess.on_dispatcher(
             config.project_root, deployed=deployed_sha, persistent_lane=self.git_ops.is_persistent_merge_lane,
             task_server_url=None if is_fm_null_sentinel(task_server_url) else task_server_url,
+            escalation_queue=lambda: self._escalation_queue,
         )
         self._task_selector = TaskSelectorSource(config.project_root)
         self._task_verify_lane_alarm = DegradedLaneAlarm(self._cold_fallbacks)

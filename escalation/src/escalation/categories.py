@@ -149,6 +149,8 @@ class EscalationCategory(StrEnum):
     STRANDED_LANDING_GIT_ERROR = 'stranded_landing_git_error'
     STRANDED_MERGE_FAILED = 'stranded_merge_failed'
     TASK_FAILURE = 'task_failure'
+    TEST_UNIT_CACHE_FAULT = 'test_unit_cache_fault'
+    TEST_UNIT_CACHE_STATE = 'test_unit_cache_state'
     TICKET_FAILURE = 'ticket_failure'
     UNMERGED_STATE = 'unmerged_state'
     UNVERIFIED_COMPLETION_CLAIM = 'unverified_completion_claim'

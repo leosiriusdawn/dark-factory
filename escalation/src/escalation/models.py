@@ -1062,6 +1062,7 @@ class Sentinel(StrEnum):
     STALE_L0_STRAND_SWEEP = '__stale_l0_strand_sweep__'
     STARVATION_AUTO_PIN_CAP = '__starvation_auto_pin_cap__'
     TASK_META_GC = '__task_meta_gc__'
+    TEST_UNIT_CACHE = '__test_unit_cache__'
     TRANSCRIPT_ARCHIVAL_STORM = '__transcript_archival_storm__'
     VERIFY_CROSS_CHECK = '__verify_cross_check__'
     WARM_BASE_HARD_DOWN = '__warm_base_hard_down__'
@@ -1188,6 +1189,7 @@ PREFIX_SENTINELS: frozenset[Sentinel] = frozenset({
     Sentinel.PROGRESS_STALL,
     Sentinel.QUEUED_WORK_REQUEUE_STORM,
     Sentinel.RECOVERY_VETO_STREAK,
+    Sentinel.TEST_UNIT_CACHE,
     Sentinel.VERIFY_HOST_LOW_DISK,
     Sentinel.VERIFY_HOST_SKEW,
     Sentinel.VERIFY_HOST_UNREACHABLE,
