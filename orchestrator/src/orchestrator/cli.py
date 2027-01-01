@@ -81,9 +81,7 @@ if TYPE_CHECKING:
     from orchestrator.git_ops import GitOps
     from orchestrator.task_verify_spec import TaskVerifySpec
     from orchestrator.verify import VerifyResult
-    from orchestrator.verify_cache.registry import RegistryError
     from orchestrator.verify_cache.units.checks import Checked
-    from orchestrator.verify_cache.units.store import TestUnitSummary
     from orchestrator.verify_runner import MergeVerifySpec
 
 LOG_FORMAT = '%(asctime)s %(levelname)-8s [%(name)s] %(message)s'
@@ -603,25 +601,18 @@ def verify_cache_units_status_cmd(config: OrchestratorConfig, as_json: bool):
     """
     from datetime import UTC, datetime
 
-    from orchestrator.verify_cache.status import render_units_status, units_status_json
+    from orchestrator.verify_cache.status import (
+        read_units_summary,
+        render_units_status,
+        units_status_json,
+    )
 
-    summary, now = _test_unit_summary(config), datetime.now(UTC)
+    summary, now = asyncio.run(read_units_summary(Path(config.project_root))), datetime.now(UTC)
     if as_json:
         click.echo(json.dumps(units_status_json(summary, now)))
         return
     for line in render_units_status(summary, now):
         click.echo(line)
-
-
-def _test_unit_summary(config: OrchestratorConfig) -> 'TestUnitSummary | RegistryError':
-    """The summary of the project's test-unit store, or why it cannot be read. Creates nothing."""
-    from orchestrator.verify_cache.registry import RegistryError
-    from orchestrator.verify_cache.units.store import TestUnitStore
-
-    try:
-        return asyncio.run(TestUnitStore.of(Path(config.project_root)).summary())
-    except RegistryError as e:
-        return e
 
 
 @verify_cache_units_group.group('check')
@@ -641,10 +632,12 @@ def verify_cache_units_check_live_cmd(config: OrchestratorConfig):
     """
     from datetime import UTC, datetime
 
+    from orchestrator.verify_cache.status import read_units_summary
     from orchestrator.verify_cache.units.checks import check_live
 
     allowed = config.verify_cache.allowed_test_unit_classes()
-    _exit_as_checked(check_live(allowed, _test_unit_summary(config), datetime.now(UTC)))
+    summary = asyncio.run(read_units_summary(Path(config.project_root)))
+    _exit_as_checked(check_live(allowed, summary, datetime.now(UTC)))
 
 
 @verify_cache_units_check_group.command('on')
@@ -654,10 +647,12 @@ def verify_cache_units_check_on_cmd(config: OrchestratorConfig, unit_class: str)
     """Is CLASS on, and has it replayed since, and for rust also left a program out?"""
     from datetime import UTC, datetime
 
+    from orchestrator.verify_cache.status import read_units_summary
     from orchestrator.verify_cache.units.checks import check_on
 
     allowed = config.verify_cache.allowed_test_unit_classes()
-    _exit_as_checked(check_on(TestUnitClass(unit_class), allowed, _test_unit_summary(config), datetime.now(UTC)))
+    summary = asyncio.run(read_units_summary(Path(config.project_root)))
+    _exit_as_checked(check_on(TestUnitClass(unit_class), allowed, summary, datetime.now(UTC)))
 
 
 def _exit_as_checked(checked: 'Checked') -> NoReturn:

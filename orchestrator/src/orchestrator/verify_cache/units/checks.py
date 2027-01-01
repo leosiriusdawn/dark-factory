@@ -1,7 +1,7 @@
 """`orchestrator verify-cache units check`: whether the test-unit cache does what a waiting task waits for
 (plans/verify-result-cache-prd-a8-recorded-runs.md A8.6 Checks for a waiting task).
 
-Both answer from a TestUnitSummary alone, and say in their lines what they saw or what is missing. A
+Both answer from the store's summary alone, and say in their lines what they saw or what is missing. A
 store no verify has written to is not yet, not unreadable.
 """
 from __future__ import annotations

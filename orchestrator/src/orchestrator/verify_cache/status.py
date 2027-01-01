@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from datetime import datetime, timedelta
+from pathlib import Path
 from typing import Any
 
 from orchestrator.config import VerifyCacheConfig
@@ -15,7 +16,7 @@ from orchestrator.verify_cache.instants import iso_or_none
 from orchestrator.verify_cache.registry import PolicyState, RegistryError, RegistrySummary
 from orchestrator.verify_cache.units.pins import Pin
 from orchestrator.verify_cache.units.state import ClassRecord, ConditionStatus, HostRecord
-from orchestrator.verify_cache.units.store import ClassSummary, TestUnitSummary
+from orchestrator.verify_cache.units.store import ClassSummary, TestUnitStore, TestUnitSummary
 from orchestrator.verify_evidence import UnitTier
 
 #: What a class, or the whole store, reads as before any verify has written for it (INV-13).
@@ -50,6 +51,14 @@ def _policy_line(policy: PolicyState, now: datetime) -> str:
         f'policy: DISABLED until {policy.disabled_until.isoformat()} — {policy.reason} '
         f'(streak {policy.streak}, leaks: {", ".join(policy.leaks)})'
     )
+
+
+async def read_units_summary(project_root: Path) -> TestUnitSummary | RegistryError:
+    """The summary of *project_root*'s test-unit store, or why it cannot be read. Creates nothing."""
+    try:
+        return await TestUnitStore.of(project_root).summary()
+    except RegistryError as exc:
+        return exc
 
 
 def render_units_status(summary: TestUnitSummary | RegistryError, now: datetime) -> list[str]:
