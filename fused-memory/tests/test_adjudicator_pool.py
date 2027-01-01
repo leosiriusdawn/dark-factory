@@ -162,6 +162,7 @@ class TestLoadCheckoutEnv:
     def test_it_sets_what_the_file_defines_and_keeps_what_is_already_set(
         self, tmp_path, monkeypatch,
     ):
+        monkeypatch.delenv('PYTHON_DOTENV_DISABLED', raising=False)
         env_file = tmp_path / '.env'
         env_file.write_text('POOL_TEST_FROM_FILE=from-file\nPOOL_TEST_ALREADY_SET=from-file\n')
         # setenv then delenv: the undo removes whatever dotenv sets.

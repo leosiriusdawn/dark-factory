@@ -1859,8 +1859,8 @@ def _real_config(
     write_triage leaves are assigned after construction rather than merged
     through init kwargs, so the rest of that section stays the shipped one.
     Both endpoint leaves are ALWAYS assigned, even as None: the shipped values
-    come from the environment, which graphiti_core's import-time
-    load_dotenv() can fill from the main checkout's .env (task 10728).
+    come from the environment, which the shell or lane running the tests may
+    have set.
     """
     cfg = FusedMemoryConfig(
         llm=LLMConfig(
@@ -2049,8 +2049,8 @@ _PLAN_PROXY_VARS = ('OPENAI_PLAN_PROXY_URL', 'OPENAI_PLAN_PROXY_KEY')
 class TestTheShippedJudgeRoute:
     """The tracked config.yaml routes the judge by the plan-proxy variables.
 
-    Each test sets or deletes both variables itself: graphiti_core's import-time
-    load_dotenv() can inject the main checkout's .env into this process (task 10728).
+    Each test sets or deletes both variables itself: the shell or lane running the
+    tests may have them set.
     """
 
     @pytest.mark.asyncio
@@ -3308,10 +3308,8 @@ async def _frontier_arm_triage(
 def _pin_the_live_judge_route(write_triage: WriteTriageConfig) -> None:
     """Route a live judge call explicitly: the plan proxy when both its variables are set, else the API key.
 
-    Assigned rather than read from the shipped config, whose leaves depend on
-    whether graphiti_core's import-time load_dotenv() has run (task 10728), so a
-    half-set pair never sends OPENAI_API_KEY to the proxy. Skips when the chosen
-    route has no credential.
+    Assigned rather than read from the shipped config, so a half-set pair never
+    sends OPENAI_API_KEY to the proxy. Skips when the chosen route has no credential.
     """
     proxy_url, proxy_key = (os.environ.get(name) for name in _PLAN_PROXY_VARS)
     if proxy_url and proxy_key:
