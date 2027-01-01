@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from shared.cli_result import AgentResult
+from shared.cli_result import AgentResult, RemoteAttempt
 
 from orchestrator.event_store import EventType
 from orchestrator.invocation_provenance import cap_hit_resume_data, invocation_provenance_data
@@ -16,6 +16,7 @@ def test_provenance_reports_the_returned_attempt():
         resumed=True,
         sysprompt_sha='ab' * 32,
         permission_denied_tools=('Edit', 'Bash', 'Edit'),
+        remote_attempt=RemoteAttempt('request-1', 'box'),
     )
 
     assert invocation_provenance_data(result) == {
@@ -23,6 +24,7 @@ def test_provenance_reports_the_returned_attempt():
         'session_id': 's-1',
         'sysprompt_sha': 'ab' * 32,
         'permission_denials': {'Edit': 2, 'Bash': 1},
+        'remote_attempt': {'request_id': 'request-1', 'host': 'box'},
     }
 
 
@@ -32,6 +34,7 @@ def test_every_provenance_key_is_present_when_nothing_was_recorded():
         'session_id': None,
         'sysprompt_sha': None,
         'permission_denials': {},
+        'remote_attempt': None,
     }
 
 
