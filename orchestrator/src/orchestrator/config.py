@@ -119,14 +119,11 @@ logger = logging.getLogger(__name__)
 
 # --- Merge-verify host selection policy (Lever C) ---
 #
-# Defined ONCE here and imported by verify_runner.py, so the config field and
-# HostAllocator.acquire's parameter share one vocabulary: acquire's match ends
-# in assert_never, so a future third policy added here is a pyright error until
-# the allocator handles it, and pyright rejects a typo'd policy string at every
-# call site.  The import direction is
-# one-way (verify_runner -> config); config.py imports nothing from
-# verify_runner.py, so there is no cycle.
-VerifyHostPolicy = Literal['prefer_local', 'prefer_remote']
+# The config field's vocabulary.  The merge lane turns it into the value
+# HostAllocator takes in verify_host_policy.py::merge_host_policy, whose match
+# ends in assert_never, so a policy added here is a pyright error until that
+# function and the allocator handle it.
+VerifyHostPolicy = Literal['prefer_local', 'prefer_remote', 'local_last_resort']
 
 # --- Task-verify host policy (remote task leg, task 6670) ---
 #
@@ -7131,15 +7128,34 @@ class OrchestratorConfig(BaseSettings):
             "otherwise.  'prefer_remote' inverts it: take the first eligible remote "
             '(FREE, not quarantined, not PARKED) and fall back to local when no '
             'remote is available, so a free remote host absorbs verify load instead '
-            'of idling while the lane serialises on local.  Eligibility rules are '
-            'unchanged in both directions, so a busy/quarantined/PARKED remote still '
-            'falls through to local and the queue never stalls.  '
+            'of idling while the lane serialises on local.  '
+            "'local_last_resort' takes the first eligible remote too, but never falls "
+            'back to local while a remote is busy or has been out of the pool for less '
+            'than verify_host_local_last_resort_after_secs: the verify waits for a '
+            'remote instead.  Which host states count: OPERATIONS.md section "Which '
+            'host a merge verify takes".  '
             'TRUST-ANCHOR CAVEAT: prefer-local exists because local is the trust '
             'anchor — a laptop false-green once landed a red commit.  Under '
-            "'prefer_remote' nearly every verdict becomes a REMOTE verdict, so "
+            "'prefer_remote' and 'local_last_resort' nearly every verdict becomes a "
+            'REMOTE verdict, so '
             'verify_drift_check_every_n_lands becomes the standing fidelity guard '
             'rather than a spot check.  This field changes no cadence; set that one '
             'deliberately before flipping this one.'
+        ),
+    )
+    verify_host_local_last_resort_after_secs: float = Field(
+        default=600.0,
+        ge=0,
+        description=(
+            "Under verify_host_policy 'local_last_resort', how many seconds every "
+            'remote host must have been out of the pool, each counted from the start '
+            'of its bench (or from its failed cancel), before the workstation takes a '
+            'merge verify.  A busy remote is in the pool however long it runs.  The '
+            'default is 600 because a remote bench usually lasts about a minute, and '
+            'without the grace such a blip starts an hour-long workstation run.  The '
+            'cost: in a real outage of every remote, merges wait up to this long once '
+            'before the workstation takes over.  0 removes the grace, not the wait for '
+            'a busy remote.  Unused under the other two policies.'
         ),
     )
     verify_host_reprobe_interval_s: float = Field(
@@ -8740,12 +8756,13 @@ RELOADABLE_FIELDS: frozenset[str] = frozenset().union(
         # Merge-submission task-text re-check (task 7119) — read off self.config
         # at each merge-phase entry and never captured.
         'plan_text_merge_gate_enabled',
-        # Merge-verify host selection order (task 5097, Lever C) — green-tier
+        # Merge-verify host selection (tasks 5097 and 15764, Lever C) — green-tier
         # because the policy is read per HostAllocator.acquire call and never
         # captured on the allocator, so a flip only changes which host the NEXT
         # dispatch prefers and cannot split an in-flight merge.  Read the
         # field's trust-anchor caveat before flipping it live.
         'verify_host_policy',
+        'verify_host_local_last_resort_after_secs',
         # Remote task-leg dispatch policy and parity knobs (task 6670) — read
         # per dispatch and per remote grant through
         # task_verify_dispatch.py::policy_from_config, so a reload never

@@ -87,6 +87,7 @@ from orchestrator.merge_verify_facts import (
     RunnerReason,
     classify_base_relation,
 )
+from orchestrator.verify_host_policy import merge_host_policy
 from orchestrator.verify_runner import HostAllocator, HostLease, LocalRunner, RunnerUnavailable
 
 logger = logging.getLogger('orchestrator.merge_lane')
@@ -450,7 +451,7 @@ class VerifyDispatcher:
             self._chain_invalidated = False
             return _passthrough(item, item.speculative)
         allocator = self._host_allocator(req.config)
-        if allocator.free_host_count(policy=req.config.verify_host_policy) == 0:
+        if allocator.free_host_count(policy=merge_host_policy(req.config)) == 0:
             return NoHost(item)
         return await self._dispatch_on_free_host(item, allocator, announced_tip)
 
@@ -691,7 +692,7 @@ class VerifyDispatcher:
         (task 7824).
         """
         lease = await allocator.acquire(
-            self._local_runner_factory(item), policy=item.request.config.verify_host_policy,
+            self._local_runner_factory(item), policy=merge_host_policy(item.request.config),
         )
         if lease is None:
             return NoHost(item)

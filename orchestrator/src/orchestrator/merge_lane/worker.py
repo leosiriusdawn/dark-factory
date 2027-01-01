@@ -403,6 +403,7 @@ from orchestrator.verify import (
     run_scoped_verification,
 )
 from orchestrator.verify_cancel import elide_middle
+from orchestrator.verify_host_policy import merge_host_policy
 from orchestrator.verify_host_roster import HostPlan
 from orchestrator.verify_runner import (
     HostAllocator,
@@ -3117,7 +3118,7 @@ class _TrainVerifyHost:
         """
         allocator = worker.ensure_host_allocator(req.config)
         factory = functools.partial(placeholder_local_runner, merge_wt, req, worker._verifier)
-        lease = await allocator.acquire(factory, policy=req.config.verify_host_policy)
+        lease = await allocator.acquire(factory, policy=merge_host_policy(req.config))
         return cls(worker, allocator, factory, lease, req)
 
     @property
@@ -3713,7 +3714,7 @@ class _WorkerDocsLandingPorts:
 
     async def lease_host(self) -> HostLease:
         """The fastest free host by ``verify_host_policy``; only when none is free, the local host once free."""
-        lease = await self._allocator.acquire(self._local_factory(), policy=self._req.config.verify_host_policy)
+        lease = await self._allocator.acquire(self._local_factory(), policy=merge_host_policy(self._req.config))
         return lease if lease is not None else await self._local_when_free()
 
     async def fall_back_to_local(self, lease: HostLease, exc: RunnerUnavailable) -> HostLease:
@@ -12167,7 +12168,7 @@ class SpeculativeMergeWorker:
                             self._running_head_task() is not None
                             and self._host_allocator is not None
                             and self._host_allocator.free_host_count(
-                                policy=self._inflight[0].item.request.config.verify_host_policy,
+                                policy=merge_host_policy(self._inflight[0].item.request.config),
                             ) > 0
                         ):
                             # Persistent getter (never cancelled mid-race → no lost
@@ -12353,7 +12354,7 @@ class SpeculativeMergeWorker:
                 # docstring.
                 config = entry.item.request.config
                 allocator = self._ensure_host_allocator(config)
-                if allocator.free_host_count(policy=config.verify_host_policy) == 0:
+                if allocator.free_host_count(policy=merge_host_policy(config)) == 0:
                     fill_done = True
                     break
 
@@ -12715,7 +12716,7 @@ class SpeculativeMergeWorker:
         item_ready = (
             getter.done() if getter is not None else not self._verifier_queue.empty()
         )
-        host_free = allocator is None or allocator.free_host_count(policy=config.verify_host_policy) > 0
+        host_free = allocator is None or allocator.free_host_count(policy=merge_host_policy(config)) > 0
         return (
             not self._stop_requested.is_set()
             and host_free
