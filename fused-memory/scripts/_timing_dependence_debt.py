@@ -77,7 +77,7 @@
 # where they poll through poll_responsive, so test_git_ops.py dropped from 11 to 9.
 TIMING_DEPENDENCE_DEBT: dict[str, int] = {
     # orchestrator/tests
-    'orchestrator/tests/test_merge_queue_request_liveness.py': 46,
+    'orchestrator/tests/test_merge_queue_request_liveness.py': 45,
     'orchestrator/tests/test_merge_queue.py': 24,
     'orchestrator/tests/test_steward_outcome.py': 35,
     'orchestrator/tests/test_verify_boundary_harness.py': 30,

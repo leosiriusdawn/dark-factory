@@ -68,6 +68,7 @@ from _orch_helpers import MERGE_GATE_BARRIER_TIMEOUT, VERIFY_CLI_PER_TEST_TIMEOU
 from _recording_event_store import _RecordingEventStore
 from _scene_git import gitops_task_branch
 from shared.branch_names import QueuedBranch
+from shared.testing_virtual_clock import virtual_clock_test
 
 from orchestrator.config import GitConfig, OrchestratorConfig
 from orchestrator.git_ops import GitOps
@@ -919,10 +920,14 @@ class _DispatchReturnsMidVerifyRemote:
     over a mutable flag — not a MagicMock snapshot — so it can genuinely
     transition True -> False mid-verify while the awaited
     `run_merge_verify` coroutine stays pending. Mirrors production
-    (`verify_runner.py` sets the flag live before ssh dispatch and clears
-    it in the outer `finally` once dispatch returns, while the lease may
-    still be held for post-dispatch work such as task 2822's local
-    cross-check).
+    (`orchestrator/src/orchestrator/verify_runner.py::RemoteRunner.dispatch_in_flight`
+    goes live before ssh dispatch and clears in the outer `finally` once
+    dispatch returns, while the lease may still be held for post-dispatch
+    work such as task 2822's local cross-check).
+
+    The dispatch returns only once its flag has been read live, which is the
+    abort poll seeing it. So how long the host takes to reach that poll does
+    not matter.
 
     Shared by every trigger-3 dispatch-transition test below (reviewer
     finding, duplication) so the transition they all depend on cannot
@@ -945,24 +950,47 @@ class _DispatchReturnsMidVerifyRemote:
         self._never_release = never_release
         self._on_dispatch_start = on_dispatch_start
         self._dispatch_live = False
+        self._seen_in_flight = asyncio.Event()
         self.dispatch_returned = asyncio.Event()
 
     @property
     def dispatch_in_flight(self) -> bool:
+        if self._dispatch_live:
+            self._seen_in_flight.set()
         return self._dispatch_live
 
     async def run_merge_verify(self, *args: object, **kwargs: object) -> MagicMock:
         if self._on_dispatch_start is not None:
             self._on_dispatch_start()
         self._dispatch_live = True  # ssh dispatch is LIVE
-        await asyncio.sleep(0.06)  # a few VERIFY_ABANDON_POLL_SECS ticks
-        self._dispatch_live = False  # dispatch RETURNS (verify_runner.py:1483)
+        await self._seen_in_flight.wait()
+        # dispatch RETURNS (orchestrator/src/orchestrator/verify_runner.py::RemoteRunner.dispatch_in_flight)
+        self._dispatch_live = False
         self.dispatch_returned.set()
         await self._never_release.wait()  # the (simulated) post-dispatch window
         raise AssertionError('unreachable — never_release is never set in this test')
 
     async def cancel_verify(self) -> int:
         return 0
+
+
+class TestDispatchReturnsMidVerifyRemote:
+    """The remote dispatch stub returns on a poll's read of its flag, never on elapsed time."""
+
+    @virtual_clock_test
+    async def test_the_dispatch_returns_only_once_a_poll_has_seen_it_in_flight(self) -> None:
+        runner = _DispatchReturnsMidVerifyRemote(asyncio.Event())
+        verify = asyncio.ensure_future(runner.run_merge_verify())
+
+        await asyncio.sleep(3600.0)
+        assert not runner.dispatch_returned.is_set(), (
+            'the dispatch returned with no poll having seen it in flight'
+        )
+
+        assert runner.dispatch_in_flight is True
+        await runner.dispatch_returned.wait()
+        assert runner.dispatch_in_flight is False
+        assert not verify.done(), 'the verify must outlive its dispatch'
 
 
 class _RemoteSeedScene(NamedTuple):
