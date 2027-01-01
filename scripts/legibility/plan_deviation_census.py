@@ -425,8 +425,8 @@ class _KindShare:
 
 
 @dataclass(frozen=True)
-class _TopKind:
-    """The recent window's most recorded kind, and its share in each window."""
+class _KindReading:
+    """One kind, and its share in each window."""
 
     kind: str
     recent: _KindShare
@@ -488,18 +488,19 @@ class _Windows:
         history = self.history_days(source)
         return history is None or history < self.baseline_days
 
-    def top_kind(self) -> _TopKind | None:
-        """The most recorded recent kind, ties by name; ``None`` when no
-        recent record carries a kind."""
+    def kind_readings(self) -> tuple[_KindReading, ...]:
+        """Every kind a recent record carries, most recorded first, ties by
+        name."""
         recent, baseline = _kind_counts(self.recent), _kind_counts(self.baseline)
-        kinded = sum(recent.values())
-        if not kinded:
-            return None
-        top = min(recent, key=lambda kind: (-recent[kind], kind))
-        return _TopKind(
-            kind=top,
-            recent=_KindShare(recent[top], kinded),
-            baseline=_KindShare(baseline[top], sum(baseline.values())),
+        recent_kinded, baseline_kinded = sum(recent.values()), sum(baseline.values())
+        recorded = (kind for kind, count in recent.items() if count)
+        return tuple(
+            _KindReading(
+                kind=kind,
+                recent=_KindShare(recent[kind], recent_kinded),
+                baseline=_KindShare(baseline[kind], baseline_kinded),
+            )
+            for kind in sorted(recorded, key=lambda kind: (-recent[kind], kind))
         )
 
 
@@ -634,29 +635,43 @@ def _rise_bar(baseline: _KindShare, config: PlanDeviationCensus) -> float | None
     return baseline.share + config.pattern_share_rise
 
 
+def _dominates(reading: _KindReading, config: PlanDeviationCensus) -> bool:
+    """Whether *reading*'s kind meets every condition of the kind pattern."""
+    rise_bar = _rise_bar(reading.baseline, config)
+    return (
+        reading.recent.reaches(config.pattern_share)
+        and reading.recent.count >= config.min_records
+        and (rise_bar is None or reading.recent.reaches(rise_bar))
+    )
+
+
+def _reported_kind(windows: _Windows, config: PlanDeviationCensus) -> _KindReading | None:
+    """The most recorded kind that dominates, or the most recorded kind when
+    none does; ``None`` when no recent record carries a kind."""
+    readings = windows.kind_readings()
+    if not readings:
+        return None
+    return next((reading for reading in readings if _dominates(reading, config)), readings[0])
+
+
 def _kind_pattern(windows: _Windows, config: PlanDeviationCensus) -> tuple[bool, str]:
-    top = windows.top_kind()
-    if top is None:
+    reported = _reported_kind(windows, config)
+    if reported is None:
         return False, (
             f'kind-pattern: no kinded records in {RECENT_WINDOW_DAYS}d '
             f'({len(windows.recent)} record(s))'
         )
-    rise_bar = _rise_bar(top.baseline, config)
-    fired = (
-        top.recent.reaches(config.pattern_share)
-        and top.recent.count >= config.min_records
-        and (rise_bar is None or top.recent.reaches(rise_bar))
-    )
+    rise_bar = _rise_bar(reported.baseline, config)
     margin = f'+{config.pattern_share_rise}'
     rise_text = (
         f'too little baseline to judge a rise, min {config.min_records}; '
         f'margin {margin} not applied'
         if rise_bar is None else f'bar {margin} = {rise_bar:.3f}'
     )
-    return fired, (
-        f'kind-pattern: {top.kind} {top.recent} of {RECENT_WINDOW_DAYS}d kinded records '
+    return _dominates(reported, config), (
+        f'kind-pattern: {reported.kind} {reported.recent} of {RECENT_WINDOW_DAYS}d kinded records '
         f'(bar {config.pattern_share}; min {config.min_records}) '
-        f'vs prior {windows.baseline_days}d {top.baseline} ({rise_text})'
+        f'vs prior {windows.baseline_days}d {reported.baseline} ({rise_text})'
     )
 
 
@@ -708,40 +723,44 @@ def _kinds_evidence(windows: _Windows, config: PlanDeviationCensus) -> tuple[str
     kinded = sum(counts.values())
     unkinded = sum(record.kind is None for record in windows.recent)
     named = ', '.join(f'{kind} {n}' for kind, n in counts.items() if n) or 'none'
-    top_text, top_fields = _top_kind_evidence(windows, config)
+    reported_text, reported_fields = _reported_kind_evidence(windows, config)
     return 'kinds', (
-        f'recent records by kind: {named}; {kinded} with a kind, {unkinded} without; {top_text}'
+        f'recent records by kind: {named}; {kinded} with a kind, {unkinded} without; '
+        f'{reported_text}'
     ), {
         'kind_counts': counts,
         'kinded_count': kinded,
         'unkinded': unkinded,
         'recent_count': len(windows.recent),
-        **top_fields,
+        **reported_fields,
         'pattern_share': config.pattern_share,
         'pattern_share_rise': config.pattern_share_rise,
     }
 
 
-def _top_kind_evidence(windows: _Windows, config: PlanDeviationCensus) -> tuple[str, dict]:
-    top = windows.top_kind()
-    if top is None:
-        return 'no top kind', {
-            'top_kind': None,
-            'top_kind_count': 0,
+def _reported_kind_evidence(windows: _Windows, config: PlanDeviationCensus) -> tuple[str, dict]:
+    reported = _reported_kind(windows, config)
+    if reported is None:
+        return 'no reported kind', {
+            'reported_kind': None,
+            'reported_kind_count': 0,
             'recent_share': None,
-            'baseline_top_kind_count': None,
+            'baseline_reported_kind_count': None,
             'baseline_kinded_count': None,
             'baseline_share': None,
             'rise_judged': False,
         }
-    return f'top kind {top.kind}: {top.recent} recent, {top.baseline} in the baseline', {
-        'top_kind': top.kind,
-        'top_kind_count': top.recent.count,
-        'recent_share': top.recent.share,
-        'baseline_top_kind_count': top.baseline.count,
-        'baseline_kinded_count': top.baseline.kinded,
-        'baseline_share': top.baseline.share,
-        'rise_judged': _rise_bar(top.baseline, config) is not None,
+    return (
+        f'reported kind {reported.kind}: {reported.recent} recent, '
+        f'{reported.baseline} in the baseline'
+    ), {
+        'reported_kind': reported.kind,
+        'reported_kind_count': reported.recent.count,
+        'recent_share': reported.recent.share,
+        'baseline_reported_kind_count': reported.baseline.count,
+        'baseline_kinded_count': reported.baseline.kinded,
+        'baseline_share': reported.baseline.share,
+        'rise_judged': _rise_bar(reported.baseline, config) is not None,
     }
 
 
