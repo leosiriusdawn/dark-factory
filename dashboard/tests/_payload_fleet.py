@@ -255,9 +255,11 @@ class FleetCensus:
     (task 14013) held 49 (e1), 47 (e4), 44 (e6) and 48 (e7) runs and served
     81,290 bytes, projected to plateau at 106,143 once every window is full,
     around 2027-02-20. The budget must hold that plateau. The fleet serves
-    74,933, short of it because live also holds a link-heal eval (8 metric
-    rows over 40 runs, 5,607 bytes), which the fleet does not seed, and 124
-    e4 tripwire items to the 76 seeded here.
+    74,933. About 17.5 KB of the shortfall is sample width: the seeder writes
+    0.9 for every window metric, where many of live's e1 and e6 samples are
+    ratios of up to 17 digits. Live also holds a link-heal eval (8 metric
+    rows, about 8.3 KB at 90 runs), which the fleet does not seed, and 124 e4
+    tripwire items to the 76 seeded here (about 4.8 KB).
 
     The live merge queue's verify hosts were read on 2026-12-20 (task 10758)
     from df's get_merge_queue reply committed as
