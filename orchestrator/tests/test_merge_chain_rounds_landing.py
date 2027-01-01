@@ -37,6 +37,8 @@ from _chain_rounds_scene import (
     RealAdvance,
     answering,
     audit_clean,
+    behind_held_head,
+    dead_base_scene,
     merge_verify_chain_ids,
     owned_by,
     pushing,
@@ -59,10 +61,11 @@ from _merge_lane_fakes import (
     passes,
     pinned_batch_size,
 )
-from _scan_scene import stacked
+from _scan_scene import event_rows, stacked
 from _scene_git import commit
 from shared.merge_chain import ChainRoundSettled, ChainRoundStarted
 
+from orchestrator.event_store import EventType
 from orchestrator.git_ops import AdvanceOutcome, MergeVerifyLeaseContended
 from orchestrator.merge_lane.known_red import ArmSource, ClearReason
 from orchestrator.verify import VerifyResult
@@ -324,7 +327,28 @@ def _awaiting_verify(run: Running, request: Any) -> bool:
 
 
 class TestAVerdictVoidedAtAdoption:
-    """K6: a pass whose known-red cover cleared before its advance is requeued unblamed."""
+    """H11 and K6: a green tip whose base died, or whose known-red cover cleared, before its advance lands nothing."""
+
+    async def test_h11_a_base_that_died_under_the_tip_verify_voids_its_verdict(self, tmp_path: Path) -> None:
+        scene = dead_base_scene(tmp_path)
+        requests = await _requests(scene, 'H', *_BATCH)
+        four = [requests[name] for name in _BATCH]
+        async with behind_held_head(scene, [requests['H']], four, head_verdict=red_with()) as ahead:
+            ahead.release_head.set()
+            head = (await ahead.run.run.outcome(requests['H'])).status
+            settled_under_the_verify = settled(scene)
+            ahead.release_batch.set()
+            outcomes = await _outcomes(ahead.run, requests)
+
+        chain_id, settle = _first_round(scene, requests, *_BATCH)
+        assert (head, settled_under_the_verify) == ('done', [])
+        assert outcomes == dict.fromkeys(requests, 'done')
+        assert (settle.outcome.value, settle.built, settle.landed) == ('voided_at_adoption', 4, 0)
+        assert _finals(settle) == ['restored'] * 4
+        (voided,) = event_rows(scene, EventType.verdict_voided, 'S')
+        assert (voided['point'], voided['chain_id']) == ('adoption', chain_id)
+        assert voided['killer'] == {'site': 'gate_rebased', 'task_id': 'H', 'chain_id': None}
+        audit_clean(scene)
 
     async def test_k6_a_pass_over_a_cleared_known_red_is_voided_at_adoption(self, tmp_path: Path) -> None:
         names = ('A', 'B', 'C', 'D')
