@@ -343,8 +343,8 @@ class MergeScreen:
     of pass/finding verdicts, the consecutive-error streaks behind the
     ``merge_screen_unavailable`` alarm, and whether the switched-off screen
     has already closed that alarm. The streak is per screen lane, because each
-    lane has its own timeout, tree and .venv: one lane's clean screens neither
-    hide nor close the other's fault. The event sink and the alarm queue are
+    lane has its own timeout, tree and .venv: one lane's clean screens never
+    hide the other's fault. The event sink and the alarm queue are
     optional, and a fault in either is logged and swallowed: reporting never
     costs an item its decision. A screen that falls back from its warm lane is
     reported once, through ``cold_fallbacks`` (``cold_fallback.py``); its base
@@ -509,8 +509,28 @@ class MergeScreen:
         self, lane: ScreenLane, status: ScreenStatus, causes: tuple[str, ...], config: OrchestratorConfig,
     ) -> None:
         """Count one screen into *lane*'s error streak and sync the alarm to it."""
-        self._error_streak[lane] = self._error_streak[lane] + 1 if status == 'error' else 0
-        self._sync_alarm(lane, status, causes, config)
+        threshold = config.merge_screen.error_streak_alarm
+        if status == 'error':
+            self._note_error(lane, causes, threshold)
+            return
+        self._note_clean(lane, threshold)
+
+    def _note_error(self, lane: ScreenLane, causes: tuple[str, ...], threshold: int) -> None:
+        self._error_streak[lane] += 1
+        if self._error_streak[lane] >= threshold:
+            self._on_alarm_queue(lambda queue: self._raise_alarm(queue, lane, causes))
+
+    def _note_clean(self, lane: ScreenLane, threshold: int) -> None:
+        """Reset *lane*'s streak, and close the alarm unless only another lane is failing.
+
+        The one open alarm names one lane, so a lane that recovers from the
+        threshold closes it even while another is failing: that lane's next
+        error files an alarm with its own name and cause.
+        """
+        recovered = self._error_streak[lane] >= threshold
+        self._error_streak[lane] = 0
+        if recovered or max(self._error_streak.values()) < threshold:
+            self._close_alarm('merge screen ran clean again')
 
     def _stand_down(self) -> None:
         """Close the alarm for a switched-off screen, which runs no clean screen to close it.
@@ -522,16 +542,6 @@ class MergeScreen:
         self._stood_down = True
         self._error_streak = dict.fromkeys(ScreenLane, 0)
         self._close_alarm('merge screen switched off (merge_screen.manifest: null)')
-
-    def _sync_alarm(
-        self, lane: ScreenLane, status: ScreenStatus, causes: tuple[str, ...], config: OrchestratorConfig,
-    ) -> None:
-        threshold = config.merge_screen.error_streak_alarm
-        if status == 'error':
-            if self._error_streak[lane] >= threshold:
-                self._on_alarm_queue(lambda queue: self._raise_alarm(queue, lane, causes))
-        elif max(self._error_streak.values()) < threshold:
-            self._close_alarm('merge screen ran clean again')
 
     def _close_alarm(self, resolution: str) -> None:
         self._on_alarm_queue(lambda queue: resolve_pending_alarm(
@@ -571,15 +581,17 @@ class MergeScreen:
             ),
             suggested_action=(
                 'Fix the cause named above, or switch the screen off with a config '
-                'reload setting merge_screen.manifest: null. This alarm closes on a '
-                'clean screen once no screen lane is at the alarm threshold, or on '
-                'the first merge the switched-off screen lets through.'
+                'reload setting merge_screen.manifest: null. This alarm closes on the '
+                'first clean screen in the lane named above, or on the first merge '
+                'the switched-off screen lets through. It also closes when another '
+                'screen lane recovers from the alarm threshold: a lane still '
+                'failing then files a new alarm on its next error.'
             ),
         ))
 
     def _emit(
         self, task_id: str, site: ScreenSite, status: ScreenStatus, lane: _LaneChoice,
-        wall_s: float, findings: Mapping[str, Any],
+        wall_s: float, site_fields: Mapping[str, Any],
     ) -> None:
         sink = self._event_store
         if sink is None:
@@ -590,7 +602,7 @@ class MergeScreen:
                 'status': status,
                 'lane': lane.kind,
                 'fallback_reason': lane.fallback_reason,
-                **findings,
+                **site_fields,
                 'wall_s': wall_s,
                 'error_streak': self._error_streak[lane.wanted],
             })

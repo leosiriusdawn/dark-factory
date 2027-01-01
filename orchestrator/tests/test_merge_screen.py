@@ -869,6 +869,38 @@ async def test_a_clean_chain_screen_does_not_close_an_item_lane_alarm(
     assert escalations.resolved == [alarm.id]
 
 
+@pytest.mark.parametrize('recovering', [ScreenLane.MERGER, ScreenLane.CHAIN])
+@pytest.mark.asyncio
+async def test_when_one_of_two_failing_lanes_recovers_the_open_alarm_names_the_other(
+    repo: Path, linked: LinkedHistory, git_ops: GitOps, recovering: ScreenLane,
+) -> None:
+    [failing] = {ScreenLane.MERGER, ScreenLane.CHAIN} - {recovering}
+    runner = ScriptedRunner(lambda tree, node_id: NodeIdResult('error', f'{tree.name} broke'))
+    escalations = RecordingEscalationQueue()
+    screen, _ = _screen(git_ops, run_ids=runner, escalations=escalations)
+    config = _config(repo, error_streak_alarm=2)
+
+    async def screen_in(lane: ScreenLane) -> None:
+        if lane is ScreenLane.CHAIN:
+            await _screen_chain(screen, config, linked)
+        else:
+            await _screen_item(screen, config, linked.sha('l1'), linked.base)
+
+    for lane in (ScreenLane.MERGER, ScreenLane.CHAIN):
+        await screen_in(lane)
+        await screen_in(lane)
+    [first] = escalations.filed
+    assert ScreenLane.MERGER.value in first.summary
+
+    runner.verdict = _breaks_in(failing)
+    await screen_in(recovering)
+    await screen_in(failing)
+    await screen_in(recovering)
+
+    [current] = escalations.get_by_task(MERGE_SCREEN_ALARM_TASK_ID, status='pending')
+    assert failing.value in current.summary and f'{failing.value} broke' in current.detail
+
+
 @pytest.mark.asyncio
 async def test_switching_the_screen_off_covers_the_chain_lane(
     repo: Path, linked: LinkedHistory, git_ops: GitOps,
