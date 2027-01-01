@@ -4,7 +4,7 @@ rows (plans/verify-result-cache-prd-a8-recorded-runs.md A8.6, A8.8 rows 17 and 1
 from __future__ import annotations
 
 import dataclasses
-from datetime import timedelta
+from datetime import datetime, timedelta
 
 import pytest
 from _verify_cache_test_units import NOW, PROGRAM, rust_unit
@@ -194,6 +194,88 @@ class TestReturningToLog:
 
         assert _kinds(moved) == [NoticeKind.STATE_CHANGED, *([NoticeKind.RETURNED_OFTEN] if often else [])]
         assert moved.record.returns_to_log[-1] == NOW
+
+
+def _units(count: int, program: str = PROGRAM) -> frozenset[str]:
+    return frozenset(rust_unit(f'beam::case_{number}', program) for number in range(count))
+
+
+def _pinned(count: int) -> tuple[pins.Pin, ...]:
+    """Pins of the first *count* of _units."""
+    return tuple(_pin(docs.DivergenceKind.UNSTABLE_RESULT, unit) for unit in sorted(_units(count)))
+
+
+def _capped(*days_ago: int) -> tuple[state.FilingDay, ...]:
+    """The cap reached on each of these days before NOW's."""
+    return tuple(state.FilingDay(NOW.date() - timedelta(days=ago), state.TASKS_A_DAY) for ago in days_ago)
+
+
+def _storm(since: datetime) -> state.Inhibition:
+    return state.Inhibition(state.InhibitionReason.STORM, since)
+
+
+class TestStorms:
+    def test_three_units_over_one_in_a_hundred_inhibit_the_class_and_are_told_once(self):
+        facts = _facts(pins=_pinned(3), recorded_units=_units(200))
+        record = _ready(merge_verifies=0)
+
+        moved = state.moved(record, facts, NOW)
+
+        assert moved.record == dataclasses.replace(record, inhibitions=(_storm(NOW),))
+        [notice] = moved.notices
+        assert (notice.kind, notice.subject, notice.at) == (NoticeKind.STORM, 'rust', NOW)
+        assert '3 of 200' in notice.text
+        assert state.moved(moved.record, facts, NOW + HOUR) == state.Moved(moved.record, ())
+
+    @pytest.mark.parametrize(('pinned', 'known'), [(2, 100), (3, 400)], ids=['two', 'under-one-in-a-hundred'])
+    def test_fewer_pinned_units_inhibit_nothing(self, pinned, known):
+        record = _ready(merge_verifies=0)
+
+        assert state.moved(record, _facts(pins=_pinned(pinned), recorded_units=_units(known)), NOW) == state.Moved(record, ())
+
+    def test_a_pinned_program_holds_back_each_of_its_recorded_units(self):
+        facts = _facts(
+            pins=(_pin(docs.DivergenceKind.WRONG_BUILD, 'reify-core::lib@debug'),),
+            recorded_units=_units(197) | _units(3, 'reify-core::lib@debug'),
+        )
+
+        assert state.moved(_ready(merge_verifies=0), facts, NOW).record.inhibitions == (_storm(NOW),)
+
+    def test_a_pinned_unit_whose_recordings_are_gone_counts_among_the_known(self):
+        facts = _facts(pins=_pinned(3), recorded_units=frozenset())
+
+        assert '3 of 3' in state.moved(_ready(merge_verifies=0), facts, NOW).notices[0].text
+
+    @pytest.mark.parametrize(('filings', 'inhibited'), [
+        (_capped(6, 0), True), (_capped(0), False), (_capped(8, 0), False),
+        ((*_capped(0), state.FilingDay(NOW.date() - timedelta(days=1), state.TASKS_A_DAY - 1)), False),
+    ], ids=['twice-in-a-week', 'once', 'eight-days-apart', 'once-and-nearly'])
+    def test_the_daily_cap_reached_twice_in_a_week_inhibits(self, filings, inhibited):
+        moved = state.moved(_ready(merge_verifies=0, filings=filings), _facts(), NOW)
+
+        assert moved.record.inhibitions == ((_storm(NOW),) if inhibited else ())
+        assert _kinds(moved) == ([NoticeKind.STORM] if inhibited else [])
+
+    @pytest.mark.parametrize(('filings', 'facts', 'ends'), [
+        (_capped(6), _facts(), False),
+        (_capped(7), _facts(), True),
+        ((), _facts(), True),
+        ((), _facts(pins=_pinned(3), recorded_units=_units(200)), False),
+    ], ids=['capped-six-days-ago', 'capped-a-week-ago', 'never-capped', 'still-pinned'])
+    def test_a_storm_ends_once_fewer_are_held_back_and_a_week_passed_without_the_cap(self, filings, facts, ends):
+        economics = state.Inhibition(state.InhibitionReason.ECONOMICS, NOW - 9 * DAY)
+        record = _ready(merge_verifies=0, filings=filings, inhibitions=(economics, _storm(NOW - 8 * DAY)))
+
+        moved = state.moved(record, facts, NOW)
+
+        assert moved.record.inhibitions == ((economics,) if ends else record.inhibitions)
+        assert moved.notices == ()
+
+    def test_a_class_that_is_on_returns_to_log_with_the_storm(self):
+        moved = state.moved(_on(), _facts(pins=_pinned(3), recorded_units=_units(200)), NOW)
+
+        assert moved.record.state is LOG and moved.record.inhibitions == (_storm(NOW),)
+        assert sorted(_kinds(moved)) == [NoticeKind.STATE_CHANGED, NoticeKind.STORM]
 
 
 class TestRules:
