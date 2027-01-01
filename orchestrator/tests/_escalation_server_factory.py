@@ -58,6 +58,7 @@ class StubHarnessOps:
         clear_verify_host_quarantine: Callable[..., Any] | None = None,
         recover_agent_attempt: Callable[..., Any] | None = None,
         abandon_agent_attempt: Callable[..., Any] | None = None,
+        run_agent_trial: Callable[..., Any] | None = None,
     ) -> None:
         self._delegates: dict[str, Callable[..., Any] | None] = {
             'task_runtime_snapshot': task_runtime_snapshot,
@@ -70,6 +71,7 @@ class StubHarnessOps:
             'clear_verify_host_quarantine': clear_verify_host_quarantine,
             'recover_agent_attempt': recover_agent_attempt,
             'abandon_agent_attempt': abandon_agent_attempt,
+            'run_agent_trial': run_agent_trial,
         }
 
     def _delegate(self, method: str) -> Callable[..., Any]:
@@ -111,6 +113,9 @@ class StubHarnessOps:
 
     async def abandon_agent_attempt(self, ref: RequestRef, order: AbandonOrder) -> dict[str, Any]:
         return await self._delegate('abandon_agent_attempt')(ref, order)
+
+    async def run_agent_trial(self, host: str, role: str) -> dict[str, Any]:
+        return await self._delegate('run_agent_trial')(host, role)
 
 
 def _unwired(port: str, method: str) -> AssertionError:

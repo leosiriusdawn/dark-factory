@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import dataclasses
 import json
 from dataclasses import dataclass, field
@@ -41,6 +42,7 @@ from escalation.models import Escalation
 from escalation.queue import EscalationQueue
 from shared.cost_store import CostStore
 from shared.project_layout import agent_attempts_db, agent_results_dir, runs_db
+from shared.usage_gate import UsageGate
 
 from orchestrator.agent_attempt_state import (
     AttemptRecord,
@@ -60,6 +62,7 @@ from orchestrator.agent_ledger import AgentLedger
 from orchestrator.agent_pool import NotPlaced, NotPlacedReason
 from orchestrator.agent_portability import AttemptSite
 from orchestrator.agent_recovery import AbandonOrder
+from orchestrator.agent_review_trial import TrialRefused, TrialReport
 from orchestrator.artifacts import AgentSession, TaskArtifacts
 from orchestrator.event_store import EventStore
 from orchestrator.git_ops import WorktreeInfo
@@ -557,6 +560,51 @@ class TestReloadingTheConfig:
         report = await h.reload_config()
         assert str(site.journal) in report['agent_hosts']['journal_fault']
         assert report['reloaded'] is True
+
+
+class TestATrial:
+    async def test_runs_on_this_process_own_parts_and_recovery_leaves_it_alone(
+        self, site: _Site, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        h = await site.started()
+        h.usage_gate, h.cost_store = cast(UsageGate, MagicMock()), cast(CostStore, MagicMock())
+        leased: list[AttemptRecord] = []
+        running, over = asyncio.Event(), asyncio.Event()
+
+        class Trial:
+            def __init__(self, **parts: Any) -> None:
+                assert parts['ledger'] is h.agent_ledger
+                assert (parts['usage_gate'], parts['cost_store']) == (h.usage_gate, h.cost_store)
+                self.claimant = 'trial-1/pid=1'
+
+            async def run(self, host: str, role: str) -> TrialReport:
+                if host == 'nobox':
+                    raise TrialRefused('no such host')
+                leased.append(await site.running('trial-1', claimant=self.claimant))
+                running.set()
+                await over.wait()
+                return TrialReport(
+                    host=host, machine_id='m-1', role=role, profile='reviewer', qualified=True, detail='it holds')
+        monkeypatch.setattr('orchestrator.harness.ReviewTrial', Trial)
+
+        first = asyncio.create_task(h.run_agent_trial('box', ROLE))
+        await running.wait()
+        await h.agent_recovery.take_over()
+        assert await site.ledger.attempt(leased[0].ref) == leased[0]
+        second = await h.run_agent_trial('box', ROLE)
+        assert second['code'] == 'refused'
+        assert 'box' in second['error']
+        over.set()
+        assert (await first)['qualified'] is True
+
+        await h.agent_recovery.take_over()
+        assert (await site.ledger.attempt(leased[0].ref)).owner is Owner.RECOVERY
+        assert await h.run_agent_trial('nobox', ROLE) == {'error': 'no such host', 'code': 'refused'}
+
+    async def test_is_refused_without_accounts(self, site: _Site) -> None:
+        h = site.harness()
+        h.usage_gate = None
+        assert (await h.run_agent_trial('box', ROLE))['code'] == 'refused'
 
 
 class TestAnOperatorsRequest:

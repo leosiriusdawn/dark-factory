@@ -81,6 +81,7 @@ EXPECTED_OPS_TOOLS = frozenset({
     'clear_verify_host_quarantine',
     'recover_agent_attempt',
     'abandon_agent_attempt',
+    'run_agent_trial',
     'get_task_runtime_state',
     'claim_warm_worktree',
     'release_warm_worktree',
@@ -294,6 +295,7 @@ OPS_TOOLS_BUDGET = DescriptionBudget(
         'release_workflow': 2250,
         'reload_config': 1250,
         'resume_scheduler': 750,
+        'run_agent_trial': 1000,
         'unhalt_merge_queue': 750,
     }),
     instructions=BUDGET_STEP,
@@ -1482,6 +1484,24 @@ class TestTheAgentAttemptTools:
         assert named in answer['error']
         assert answer['code'] == 'malformed_request'
         assert asked == []
+
+
+@pytest.mark.asyncio
+class TestRunAgentTrial:
+    async def test_hands_the_host_and_the_role_on(self, queue: EscalationQueue) -> None:
+        async def trial(host: str, role: str) -> dict[str, Any]:
+            return {'error': f'{host} is benched for {role}', 'code': 'refused'}
+        server = dark_factory_server(queue, ops=StubHarnessOps(run_agent_trial=trial))
+        answer = await call_tool(server, 'run_agent_trial', host='box', role='reviewer_comprehensive')
+        assert answer == {'error': 'box is benched for reviewer_comprehensive', 'code': 'refused'}
+
+    @pytest.mark.parametrize('blank', ['host', 'role'])
+    async def test_a_blank_argument_is_named_and_nothing_is_tried(self, queue: EscalationQueue, blank: str) -> None:
+        server = dark_factory_server(queue, ops=StubHarnessOps())
+        answer = await call_tool(
+            server, 'run_agent_trial', **{'host': 'box', 'role': 'reviewer_comprehensive', blank: ' '})
+        assert blank in answer['error']
+        assert answer['code'] == 'malformed_request'
 
 
 # ---------------------------------------------------------------------------
