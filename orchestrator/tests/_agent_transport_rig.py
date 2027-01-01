@@ -257,12 +257,13 @@ class TransportRig:
 
     def transport(
         self, *, preflight: Preflight | None = None, find_profile: Callable[[str], WorkerProfile] = profile_named,
+        knows_its_commit: bool = True,
     ) -> AgentTransport:
         """A new one over the same files, as after a restart."""
         return AgentTransport(
             self.ledger, ResultStore(self.results, find_profile=find_profile),
             project_root=self.host.checkouts.controller,
-            preflight=preflight or self._preflight, connect=self._connect, run_command=self._run_command)
+            preflight=(preflight or self._preflight) if knows_its_commit else None, connect=self._connect, run_command=self._run_command)
 
     async def record(self) -> AttemptRecord:
         return await self.ledger.attempt(self.ref)

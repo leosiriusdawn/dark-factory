@@ -9,6 +9,7 @@ import os
 import shutil
 import traceback
 from collections.abc import Callable
+from pathlib import Path
 from typing import NoReturn
 
 import pytest
@@ -43,8 +44,9 @@ from orchestrator.agent_protocol import (
     Side,
     TransportPolicy,
 )
-from orchestrator.agent_transport import RemoteCopyKept, RemoteWork
+from orchestrator.agent_transport import AgentTransport, RemoteCopyKept, RemoteWork
 from orchestrator.agent_worker_store import WorkerStore
+from orchestrator.deployed_sha import DeployedSha
 
 __all__ = ['rig', 'worker_host']
 
@@ -757,3 +759,33 @@ class TestReleasingTheWorkersCopy:
         assert rig.phase() is Phase.ACKNOWLEDGED
         assert _spool_entries(rig) == entries and 'spec.json' in entries
         assert [str(rig.ref.request_id) in ref for ref in rig.host_refs()] == [True, True]
+
+
+class TestAControllerThatDoesNotKnowItsOwnCommit:
+    """It can finish what is there, and launches nothing, because no host could be made to match it."""
+
+    @pytest.mark.parametrize(('deployed', 'checkout'), [
+        (None, Path('/srv/factory')), (DeployedSha('a' * 40, indeterminate=False, dirty_wire_path=False), None),
+    ], ids=['no commit', 'no checkout'])
+    async def test_has_no_host_check(self, rig: TransportRig, deployed: DeployedSha | None, checkout: Path | None) -> None:
+        transport = AgentTransport.for_project(
+            rig.host.checkouts.controller, ledger=rig.ledger, deployed_sha=deployed, code_checkout=checkout)
+        work = await rig.leased()
+
+        with pytest.raises(AttemptRefused, match='commit'):
+            await transport.run(work, CREDENTIAL)
+
+        record = await rig.record()
+        assert (record.state, rig.connections) == (AttemptState.RELEASED, 0)
+        assert await rig.host_failures() == 0
+
+    async def test_retrieves_and_reaps(self, rig: TransportRig) -> None:
+        rig.faults[0] = _cut('seal', Fate.CUT_BEFORE)
+        await _unresolved(rig)
+        transport = rig.transport(knows_its_commit=False)
+
+        result = await transport.retrieve(rig.ref, by=Owner.RECOVERY, reason='a restart')
+        await transport.reap(rig.ref)
+
+        assert _verdict_of(result) == VERDICT
+        assert (await rig.record()).reaped_at is not None
