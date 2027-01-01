@@ -421,7 +421,7 @@ from orchestrator.verify_runner import (
 from orchestrator.warm_base_pin_alarm import WarmBasePinAlarm
 
 if TYPE_CHECKING:
-    from orchestrator.config import ModuleConfig, OrchestratorConfig
+    from orchestrator.config import DeliveredChecksConfig, ModuleConfig, OrchestratorConfig
 
 logger = logging.getLogger('orchestrator.merge_lane')
 
@@ -4979,6 +4979,7 @@ class SpeculativeMergeWorker:
         note_pick: Callable[[TaskPriority], None] = ignore_pick,
         timing: LaneTimingBudgets | None = None,
         durable_state: LaneDurableState | None = None,
+        delivered_checks: DeliveredChecksConfig | None = None,
     ):
         self._git_ops = git_ops
         # The lane timing budgets (task 9140, INV-16): production derives them
@@ -5071,6 +5072,9 @@ class SpeculativeMergeWorker:
             known_red_book=lambda: None if self._known_red is None else self._known_red.book,
         )
         self._task_metadata: TaskMetadataPort = task_metadata_port(scheduler)
+        # The project's live sub-model, read per re-drive so a config reload
+        # reaches it; None leaves a parked member's declared checks unconsulted.
+        self._delivered_checks = delivered_checks
         # Shared done_evidence_stale sink (task 2677): injected BY REFERENCE
         # from the harness's single ProvenanceConflictSink instance so a
         # parked member's re-drive rejection folds into the same memo + dedupe
@@ -10919,7 +10923,9 @@ class SpeculativeMergeWorker:
             escalation_queue=self._escalation_queue,
             agent_role='orchestrator-merge-worker',
             task_metadata=self._task_metadata,
-            checks_enabled=None,
+            checks_enabled=(
+                None if self._delivered_checks is None else self._delivered_checks.enabled
+            ),
         )
 
     def train_member_ids_in_custody(self) -> frozenset[str]:

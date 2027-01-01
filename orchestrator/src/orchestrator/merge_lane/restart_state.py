@@ -288,8 +288,8 @@ ENTRIES: Entries = (
     *_held('worker.py', 'SpeculativeMergeWorker', (
         '_git_ops', '_timing', '_queue', '_screen', '_event_store', '_scheduler', '_mcp', '_usage_gate', '_cost_store',
         '_known_red', '_dry_run_handles', '_on_merge_landed', '_merge_store', '_speculation_depth', '_escalation_queue',
-        '_verifier', '_clock', '_escalation', '_merge_evidence', '_task_metadata', '_provenance_conflict_sink',
-        '_train_callback_factory', '_shadow_state_path', '_reprobe_interval_s',
+        '_verifier', '_clock', '_escalation', '_merge_evidence', '_delivered_checks', '_task_metadata',
+        '_provenance_conflict_sink', '_train_callback_factory', '_shadow_state_path', '_reprobe_interval_s',
         '_remote_runners', '_shutdown_timeout', '_heartbeat_interval_s', '_reap_interval_s', '_reap_sweep_timeout_s',
         '_max_loop_restarts', '_loop_restart_window_s', '_restart_clock', 'main_fix_filer'), WIRED),
     *_held('worker.py', 'SpeculativeMergeWorker', (
