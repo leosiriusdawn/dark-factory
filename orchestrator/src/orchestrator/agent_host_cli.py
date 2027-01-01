@@ -3,18 +3,23 @@
 from __future__ import annotations
 
 import asyncio
+import getpass
 import importlib
 import json
 import os
 import sys
+from collections.abc import Callable
 from pathlib import Path
-from typing import NoReturn
+from typing import TYPE_CHECKING, NoReturn
 
 import click
 from shared.project_layout import agent_attempts_db
 
 from orchestrator.cli_config import pass_config
 from orchestrator.config import OrchestratorConfig
+
+if TYPE_CHECKING:
+    from orchestrator.agent_recovery_control import RecoveryRequest
 
 
 @click.group('agent-host')
@@ -119,3 +124,95 @@ def status(as_json: bool, config: OrchestratorConfig) -> None:
     if roster.refusal is not None:
         click.echo(f'Error: the roster cannot be used: {roster.refusal}', err=True)
         sys.exit(1)
+
+
+_DEFAULT_REASON = 'asked for on the command line'
+
+
+def _attempt_options(command: Callable[..., None]) -> Callable[..., None]:
+    """The options that name one exact attempt, as ``status`` shows it."""
+    for option in (
+        click.option('--generation', required=True, type=click.IntRange(min=1), help='The generation of the attempt'),
+        click.option('--request', 'request_id', required=True, help='The full request id of the attempt'),
+    ):
+        command = option(command)
+    return command
+
+
+@agent_host_cli.command('recover')
+@_attempt_options
+@click.option('--reason', default=_DEFAULT_REASON, show_default=True, help='Why it is tried again now')
+@click.option('--json', 'as_json', is_flag=True, help='Print the outcome as one JSON document')
+@pass_config()
+def recover(request_id: str, generation: int, reason: str, as_json: bool, config: OrchestratorConfig) -> None:
+    """Try one unresolved remote attempt again now.
+
+    Asks the running orchestrator, or does it here while that is stopped.
+
+    Exit 0 when the attempt is resolved, 1 when it is not yet, 2 when refused.
+    """
+    from orchestrator.agent_recovery_control import RecoverRequest
+    from orchestrator.agent_recovery_requests import MalformedRequest, filled, request_ref
+
+    try:
+        request = RecoverRequest(
+            request_ref(request_id, generation), operator=getpass.getuser(), reason=filled('--reason', reason))
+    except MalformedRequest as malformed:
+        _refuse(malformed)
+    _carry_out(request, config, as_json)
+
+
+@agent_host_cli.command('abandon')
+@_attempt_options
+@click.option('--reason', required=True, help='Why the attempt is given up')
+@click.option('--loss', required=True, help='What is lost with it')
+@click.option('--terminated', metavar='KIND', help='Why its worker cannot act any more: processes_exited, '
+              'host_rebooted or host_isolated')
+@click.option('--evidence', help='What shows it')
+@click.option('--effect', 'effects', multiple=True, metavar='CALL=OUTCOME',
+              help='What an open tool call did: applied or not_applied')
+@click.option('--discard-copy', is_flag=True, help="Delete the worker's copy too, which may be the only one")
+@click.option('--json', 'as_json', is_flag=True, help='Print the outcome as one JSON document')
+@pass_config()
+def abandon(
+    request_id: str, generation: int, reason: str, loss: str, terminated: str | None, evidence: str | None,
+    effects: tuple[str, ...], discard_copy: bool, as_json: bool, config: OrchestratorConfig,
+) -> None:
+    """End one unresolved remote attempt without its result, which frees its task.
+
+    Needs --terminated and --evidence unless the journal already shows that
+    the old worker cannot act any more.  Asks the running orchestrator, or
+    does it here while that is stopped.
+
+    Exit 0 when the attempt is resolved, 2 when refused; the task then stays
+    fenced.
+    """
+    from orchestrator.agent_recovery_control import AbandonRequest
+    from orchestrator.agent_recovery_requests import MalformedRequest, abandon_order, request_ref
+
+    outcomes: dict[str, str] = {}
+    for effect in effects:
+        call_id, separator, outcome = effect.rpartition('=')
+        if not separator:
+            _refuse(f'--effect {effect!r} is not CALL=OUTCOME')
+        outcomes[call_id] = outcome
+    try:
+        request = AbandonRequest(request_ref(request_id, generation), abandon_order(
+            operator=getpass.getuser(), reason=reason, loss=loss, termination_kind=terminated,
+            termination_evidence=evidence, effects=outcomes, discard_copy=discard_copy))
+    except MalformedRequest as malformed:
+        _refuse(malformed)
+    _carry_out(request, config, as_json)
+
+
+def _carry_out(request: RecoveryRequest, config: OrchestratorConfig, as_json: bool) -> NoReturn:
+    from orchestrator.agent_recovery_control import RequestRefused, carry_out
+
+    try:
+        report = carry_out(request, config)
+    except RequestRefused as refused:
+        _refuse(refused)
+    click.echo(json.dumps(report.to_dict(), indent=2) if as_json else (
+        f'task {report.task_id}: attempt {report.request_id} generation {report.generation} on {report.host} '
+        f'is {report.state}\n  {report.detail}'))
+    sys.exit(0 if report.resolved else 1)
