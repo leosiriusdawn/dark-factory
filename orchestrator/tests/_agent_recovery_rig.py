@@ -21,6 +21,8 @@ from _agent_attempt_fakes import (
 )
 from _agent_frame_relay import Fate, FrameFault
 from _agent_transport_rig import CREDENTIAL, TransportRig, rig, worker_host
+from escalation.models import Escalation
+from escalation.queue import EscalationQueue
 
 from orchestrator.agent_attempt_state import (
     AttemptEvent,
@@ -40,8 +42,9 @@ from orchestrator.agent_host_ssh import host_binding
 from orchestrator.agent_ledger import AgentLedger
 from orchestrator.agent_protocol import Side, TransportPolicy
 from orchestrator.agent_recovery import AgentRecovery, RecoveryEscalations, Ruling
+from orchestrator.agent_recovery_escalations import AttemptEscalations
 
-__all__ = ['RecordingEscalations', 'RecordingPublisher', 'RecoveryScene', 'rig', 'scene', 'worker_host']
+__all__ = ['Ladder', 'RecordingEscalations', 'RecordingPublisher', 'RecoveryScene', 'rig', 'scene', 'worker_host']
 
 LOST_SEAL = (FrameFault(Side.WORKER, 'seal', Fate.CUT_BEFORE),)
 LOST_START = (FrameFault(Side.CONTROLLER, 'start', Fate.CUT_AFTER),)
@@ -71,6 +74,41 @@ class RecordingEscalations:
 
     async def clear_bench(self, host: str) -> None:
         self.closed.append(host)
+
+
+@dataclass
+class Ladder:
+    """A real queue, and a task store that remembers the order things were written in."""
+
+    queue: EscalationQueue | None
+    status: str | None = 'in-progress'
+    blocking_fails: bool = False
+    blocked: list[tuple[str, int]] = field(default_factory=list)
+    """Each task that was written blocked, with how many records were open then."""
+
+    def escalations(self) -> AttemptEscalations:
+        async def status(task_id: str) -> str | None:
+            return self.status
+
+        async def block(task_id: str) -> None:
+            if self.blocking_fails:
+                raise OSError('the task store is down')
+            self.blocked.append((task_id, len(self.open())))
+            self.status = 'blocked'
+
+        return AttemptEscalations(
+            queue=lambda: self.queue, task_status=status, block_task=block, filing_claimant=lambda: 'run-9')
+
+    def open(self) -> list[Escalation]:
+        assert self.queue is not None
+        return self.queue.get_pending()
+
+    def record(self, escalation_id: str | None) -> Escalation:
+        assert self.queue is not None
+        assert escalation_id is not None
+        found = self.queue.get(escalation_id)
+        assert found is not None
+        return found
 
 
 class ControllerDied(Exception):

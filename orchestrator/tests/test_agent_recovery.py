@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import shutil
 import sqlite3
 from contextlib import closing
+from pathlib import Path
 
 import pytest
 from _agent_attempt_fakes import CLAIMANT, PLAN
@@ -13,6 +15,7 @@ from _agent_frame_relay import Fate, FrameFault
 from _agent_recovery_rig import (
     LOST_SEAL,
     LOST_START,
+    Ladder,
     RecordingPublisher,
     RecoveryScene,
     rig,
@@ -23,19 +26,26 @@ from _agent_transport_rig import VERDICT
 from _agent_worker_peer import seal_review
 from _fake_ssh import CONNECT_REFUSED
 from _poll_responsive import poll_responsive
+from escalation.models import Escalation, Sentinel
+from escalation.queue import EscalationQueue
 
 from orchestrator.agent_attempt_state import (
     BEFORE_START_INTENT,
+    AttemptEvent,
+    AttemptRecord,
     AttemptState,
     FenceReason,
+    HandedToOperator,
     HoldReason,
     LeaseRefused,
     LeaseRenewed,
     Owner,
     RemoteCopy,
+    RetryOrdered,
 )
-from orchestrator.agent_ledger import LedgerUnavailable
-from orchestrator.agent_protocol import OutputKind, Phase, Side
+from orchestrator.agent_host_health import HostFailed, HostRechecked, HostSucceeded
+from orchestrator.agent_ledger import AgentLedger, Applied, LedgerUnavailable
+from orchestrator.agent_protocol import OutputKind, Phase, RequestRef, Side
 from orchestrator.agent_recovery import AgentRecovery, RecoveryPacing, RecoveryPassFailed
 from orchestrator.agent_worker_store import WorkerStore
 
@@ -330,3 +340,152 @@ async def test_a_silent_worker_does_not_hold_up_this_process(scene: RecoveryScen
     scene.rig.worker.finishes.set()
     await passing
     assert (await scene.again(lost)).state is S.SETTLED
+
+
+_HOUR = 3600.0
+
+
+@pytest.fixture
+def ladder(scene: RecoveryScene, tmp_path: Path) -> Ladder:
+    """The real ladder, to which the scene's recovery escalates from now on."""
+    ladder = Ladder(EscalationQueue(tmp_path / 'escalations'))
+    scene.escalations = ladder.escalations()
+    return ladder
+
+
+def _about(ladder: Ladder, subject: str) -> list[Escalation]:
+    return [record for record in ladder.open() if record.task_id == subject]
+
+
+_BENCH = f'{Sentinel.AGENT_HOST_BENCHED.value}box'
+
+
+class TestAHoldThatNeedsAPerson:
+    async def _handed_over(self, scene: RecoveryScene) -> tuple[AttemptRecord, AgentRecovery]:
+        """An attempt whose worker was gone for longer than recovery waits."""
+        lost = await scene.lost(*LOST_SEAL)
+        scene.rig.unreachable = CONNECT_REFUSED
+        recovery = scene.recovery()
+        await _passes(scene, recovery, secs=1.5 * _HOUR, every=60)
+        handed = await scene.again(lost)
+        assert handed.owner is Owner.OPERATOR
+        return handed, recovery
+
+    async def test_gets_one_record_however_long_the_worker_is_gone(
+        self, scene: RecoveryScene, ladder: Ladder,
+    ) -> None:
+        handed, recovery = await self._handed_over(scene)
+
+        assert await _passes(scene, recovery, secs=4 * _HOUR, every=300) == []
+
+        [record], [_] = _about(ladder, '42'), _about(ladder, _BENCH)
+        assert len(ladder.open()) == 2
+        assert (handed.state, handed.require_hold().escalation_id) == (S.HELD, record.id)
+        assert [task for task, _ in ladder.blocked] == ['42']
+        assert await recovery.teardown_refusal('42') is not None
+
+    async def test_gets_the_same_record_after_a_crash_before_it_was_journaled(
+        self, scene: RecoveryScene, ladder: Ladder,
+    ) -> None:
+        lost = await scene.lost(*LOST_SEAL)
+        scene.rig.unreachable = CONNECT_REFUSED
+
+        class _DiesOnce(AgentLedger):
+            died = False
+
+            async def apply(self, ref: RequestRef, event: AttemptEvent, *, by: Owner) -> Applied:
+                if isinstance(event, HandedToOperator) and not self.died:
+                    self.died = True
+                    raise LedgerUnavailable(self.db_path, 'the disk is full')
+                return await super().apply(ref, event, by=by)
+
+        ledger = _DiesOnce(scene.ledger.db_path, wall_time_source=scene.clock)
+        recovery = scene.recovery(ledger=ledger)
+        for _ in range(150):
+            with contextlib.suppress(RecoveryPassFailed):
+                await recovery.reconcile()
+            scene.clock.advance(60)
+
+        assert ledger.died
+        [record] = _about(ladder, '42')
+        assert (await scene.again(lost)).require_hold().escalation_id == record.id
+
+    async def test_stays_with_recovery_until_there_is_a_queue(self, scene: RecoveryScene, ladder: Ladder) -> None:
+        queue, ladder.queue = ladder.queue, None
+        lost = await scene.lost(*LOST_SEAL)
+        scene.rig.unreachable = CONNECT_REFUSED
+        recovery = scene.recovery()
+        await _passes(scene, recovery, secs=2 * _HOUR, every=60)
+        waiting = await scene.again(lost)
+        assert (waiting.state, waiting.owner) == (S.HELD, Owner.RECOVERY)
+
+        ladder.queue = queue
+        await _passes(scene, recovery, secs=600, every=60)
+
+        assert (await scene.again(lost)).owner is Owner.OPERATOR
+        assert len(_about(ladder, '42')) == 1
+
+    @pytest.mark.parametrize('dismiss', [False, True])
+    async def test_gets_another_window_when_its_record_is_closed(
+        self, scene: RecoveryScene, ladder: Ladder, dismiss: bool,
+    ) -> None:
+        handed, _ = await self._handed_over(scene)
+        assert ladder.queue is not None
+        [record] = _about(ladder, '42')
+        ladder.queue.resolve(record.id, 'try once more', dismiss=dismiss, resolved_by='leo')
+
+        recovery = scene.recovery()  # No controller ran while it was closed.
+        await recovery.reconcile()
+        retried = await scene.again(handed)
+        assert retried.owner is Owner.RECOVERY
+        retry = retried.require_hold().retry
+        assert retry is not None
+        assert (retry.operator, retry.reason) == ('leo', 'try once more')
+        assert await recovery.teardown_refusal('42') is not None
+
+        await _passes(scene, recovery, secs=3 * _HOUR, every=60)
+        [second] = _about(ladder, '42')
+        assert second.id != record.id
+        assert (await scene.again(handed)).require_hold().escalation_id == second.id
+
+    async def test_has_its_record_closed_once_the_result_is_home(self, scene: RecoveryScene, ladder: Ladder) -> None:
+        handed, recovery = await self._handed_over(scene)
+        assert ladder.queue is not None
+        [record] = _about(ladder, '42')
+        scene.rig.unreachable = None
+        await scene.ledger.apply(handed.ref, RetryOrdered(operator='leo', reason='it is back'), by=Owner.OPERATOR)
+
+        await recovery.reconcile()
+        await recovery.reconcile()
+
+        assert (await scene.again(handed)).state is S.SETTLED
+        closed = ladder.record(record.id)
+        assert (closed.status, closed.resolution_action) == ('resolved', 'resume')
+        assert _about(ladder, '42') == []
+
+
+class TestABenchedHost:
+    async def test_has_one_record_until_a_recheck_passes(self, scene: RecoveryScene, ladder: Ladder) -> None:
+        recovery, ledger = scene.recovery(), scene.ledger
+        for _ in range(3):
+            await ledger.record_host('box', HostFailed(reason='no route'))
+        await recovery.reconcile()
+        [record] = _about(ladder, _BENCH)
+        [health] = (await ledger.snapshot()).hosts
+        assert health.escalation_id == record.id
+
+        for observation in (HostSucceeded(), HostFailed(reason='no route')):
+            await ledger.record_host('box', observation)
+            await recovery.reconcile()
+            assert _about(ladder, _BENCH) == [record]
+
+        await ledger.record_host('box', HostRechecked(refusals=()))
+        await recovery.reconcile()
+        assert _about(ladder, _BENCH) == []
+
+    async def test_is_still_asked_about_the_attempts_it_holds(self, scene: RecoveryScene, ladder: Ladder) -> None:
+        lost = await scene.lost(*LOST_SEAL)
+        for _ in range(3):
+            await scene.ledger.record_host('box', HostFailed(reason='no route'))
+        await scene.recovery().reconcile()
+        assert (await scene.again(lost)).state is S.SETTLED
