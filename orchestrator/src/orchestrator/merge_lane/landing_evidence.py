@@ -2079,23 +2079,38 @@ async def branch_work_landed(
         return _reject(LandingReason.git_error)
 
 
+@dataclass(frozen=True)
+class UnreadableChecks:
+    """A caller's *delivered_checks* when it could not read the task that declares them.
+
+    It confirms nothing, as ``[]`` does, but it is its own state, so a
+    task-store fault is never reported as a task that declares no checks.
+    """
+
+    reason: str
+
+
 def _delivered_checks_state(
-    delivered_checks: list[dict[str, Any]] | None,
+    delivered_checks: list[dict[str, Any]] | UnreadableChecks | None,
 ) -> str:
     """The supply state of *delivered_checks*, recorded in every probe.
 
     Wiring is a property of the CALL SITE, not of the outcome, so an accepted
     verdict must show it too — otherwise the only way to learn a site is
-    unwired is to wait for it to reject.  ``None`` (not supplied) and ``[]``
-    (supplied, nothing declared) are deliberately distinct states.
+    unwired is to wait for it to reject.  ``None`` (not supplied), ``[]``
+    (supplied, nothing declared) and :class:`UnreadableChecks` (the task could
+    not be read) are deliberately distinct states.
     """
     if delivered_checks is None:
         return 'unwired'
+    if isinstance(delivered_checks, UnreadableChecks):
+        return 'unreadable'
     return 'evaluated' if delivered_checks else 'none_declared'
 
 
 def _checks_enabled_leaf(
-    delivered_checks: list[dict[str, Any]] | None, checks_enabled: bool | None,
+    delivered_checks: list[dict[str, Any]] | UnreadableChecks | None,
+    checks_enabled: bool | None,
 ) -> bool:
     """The kill switch for *delivered_checks*; supplied checks require the leaf.
 
@@ -2228,7 +2243,7 @@ async def validate_landing_evidence(
     *,
     branch_tip_sha: str | None,
     pattern_template: str | None = None,
-    delivered_checks: list[dict[str, Any]] | None = None,
+    delivered_checks: list[dict[str, Any]] | UnreadableChecks | None = None,
     checks_enabled: bool | None = None,
     branch_base_sha: str | None = None,
 ) -> LandingVerdict:
@@ -2280,10 +2295,12 @@ async def validate_landing_evidence(
             ``find_task_citation_commit``.
         delivered_checks: The task's ``metadata.delivered_checks`` list,
             enabling the SECOND accept path (task 3116; see
-            :func:`_delivered_checks_differential`). THREE-STATE, and the
+            :func:`_delivered_checks_differential`). FOUR-STATE, and the
             states are not interchangeable: ``None`` means NOT SUPPLIED — a
-            call site that has not been wired yet — while ``[]`` means
-            supplied by a task that declares no checks. Both are recorded in
+            call site that has not been wired yet — ``[]`` means supplied by
+            a task that declares no checks, and :class:`UnreadableChecks`
+            means the caller could not read the task, so what it declares is
+            unknown. Each is recorded in
             ``probe['delivered_checks_state']`` so a permanently-unwired site
             is distinguishable from a task with nothing to check; collapsing
             them would leave the capstone task that makes this parameter
@@ -2299,7 +2316,7 @@ async def validate_landing_evidence(
             site is unwired"). The call sites are owned by other tasks:
 
               task 4497  merge_lane/member_redrive.py x1 (the parked-
-                         member re-drive)
+                         member re-drive) — WIRED
               task 4704  workflow.py x1
                          (``TaskWorkflow._discovered_landing_sha``) — WIRED
               task 4500  CAPSTONE — flips this parameter to REQUIRED and
@@ -2337,6 +2354,9 @@ async def validate_landing_evidence(
         effect_check_sha=None,
         delivered_checks_state=_delivered_checks_state(delivered_checks),
     )
+    if isinstance(delivered_checks, UnreadableChecks):
+        probe['delivered_checks_read_error'] = delivered_checks.reason
+        delivered_checks = None
 
     def _reject(reason: LandingReason) -> LandingVerdict:
         return _reject_verdict(reason, probe=probe, method=method)
@@ -3277,12 +3297,13 @@ def _render_delivered_checks_differential(
     Returns a detail block, or ``''`` for a legacy ``probe`` predating the
     key so a caller constructing one still renders cleanly.
 
-    The UNWIRED state is named EXPLICITLY, and separately from
-    ``none_declared``.  Omitting it would hide precisely the degradation this
-    second accept path introduces: a call site nobody wired reads, in an
-    escalation, exactly like a task that declares nothing to check — and the
-    two are fixed by different people.  An unwired site is an orchestrator
-    gap; a task with no checks is a task-authoring gap.
+    The UNWIRED and UNREADABLE states are named EXPLICITLY, and separately
+    from ``none_declared``.  Omitting them would hide precisely the
+    degradation this second accept path introduces: a call site nobody wired,
+    or a task nobody could read, reads, in an escalation, exactly like a task
+    that declares nothing to check — and the three are fixed by different
+    people.  An unwired site is an orchestrator gap; an unreadable task is a
+    task-store fault; a task with no checks is a task-authoring gap.
     """
     state = verdict.probe.get('delivered_checks_state')
     if state is None:
@@ -3294,6 +3315,13 @@ def _render_delivered_checks_differential(
             'path could not be attempted. If this landing is genuine, wiring '
             "the site is what would let the task's own declared capability "
             'checks confirm it.\n\n'
+        )
+    if state == 'unreadable':
+        return (
+            'delivered-checks differential: NOT RUN — this task could not be '
+            f'read ({verdict.probe.get("delivered_checks_read_error")}), so '
+            'whether it declares a check that would confirm this landing is '
+            'unknown. That is a task-store fault, not a gap in the task.\n\n'
         )
     if state == 'none_declared':
         return (

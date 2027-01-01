@@ -72,6 +72,7 @@ from orchestrator.verify_budget import derive_lane_timing, derive_registry_lane_
 if TYPE_CHECKING:
     from orchestrator.config import ModuleConfig, OrchestratorConfig
     from orchestrator.merge_lane.known_red_pass import KnownRedVerdict
+    from orchestrator.merge_lane.landing_evidence import LandingVerdict
     from orchestrator.merge_lane.lane_assignment import LaneAssignment
     from orchestrator.merge_test_schedule.record import ScheduledDispatch
     from orchestrator.verify_runner import HostLease
@@ -1127,6 +1128,20 @@ class RelaneOutcome:
     state: str | None = None
 
 
+class RedriveMember(Protocol):
+    """Hands one parked member back: done when *found_on_main*, else pending.
+
+    *landing* is the accepted verdict that credited a found_on_main member, so
+    its provenance can say how it was accepted.  ``None`` for a pending
+    re-drive, and for a caller that holds no verdict.
+    """
+
+    def __call__(
+        self, mid: str, found_on_main: bool, sha: str | None, /,
+        *, landing: LandingVerdict | None = None,
+    ) -> Awaitable[None]: ...
+
+
 @dataclass(frozen=True)
 class TrainCallbacks:
     """Scheduler-backed callbacks for a single train, built in the harness.
@@ -1146,11 +1161,12 @@ class TrainCallbacks:
     mark_member_done: Callable[[str, str], Awaitable[None]]
     """No production caller: see :func:`harness.build_train_callback_factory`."""
 
-    redrive_member: Callable[[str, bool, str | None], Awaitable[None]] | None = None
+    redrive_member: RedriveMember | None = None
     """Async callback: hand back a member still parked merge-deferred that no
-    train will land.  Signature: (mid, found_on_main, sha) -> None.
+    train will land.  Signature: (mid, found_on_main, sha, *, landing=None) -> None.
     found_on_main=True → mark done with found_on_main provenance (double-landing
-    guard); False → flip to pending so the scheduler re-dispatches a solo merge.
+    guard), disclosing how *landing* was accepted; False → flip to pending so the
+    scheduler re-dispatches a solo merge.
     None when the callback is not available (back-compat with existing callers
     that build TrainCallbacks with only status_check/mark_member_done)."""
 

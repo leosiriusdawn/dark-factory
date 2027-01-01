@@ -19,11 +19,15 @@ import pytest
 import pytest_asyncio
 from _live_merge_worker import running_merge_worker
 from _merge_lane_fakes import lane_scene_config
+from _rescued_landing import capability_check, land_then_rewrite
 from _workflow_helpers import FakeScheduler
+from escalation.queue import EscalationQueue
 from shared.branch_names import QueuedBranch
+from shared.task_read import TaskAbsent, TaskFound, TaskRead, TaskReadFailed
 from test_git_ops_unstack import _commit_files, _init_repo, _make_git_ops
 from test_merge_lane_member_redrive import add_unlanded, land_attributed
 
+from orchestrator.config import DeliveredChecksConfig
 from orchestrator.git_ops import GitOps
 from orchestrator.harness import build_train_callback_factory
 from orchestrator.merge_lane import (
@@ -91,6 +95,11 @@ async def lane(tmp_path: Path) -> _Lane:
     await _init_repo(root)
     await _commit_files(root, {'shared.txt': 'v0\n'}, 'initial')
     return _Lane(git_ops=_make_git_ops(root), sched=FakeScheduler(), queue=asyncio.Queue())
+
+
+@pytest.fixture
+def escalations(tmp_path: Path) -> EscalationQueue:
+    return EscalationQueue(tmp_path / 'esc')
 
 
 async def until_custody(worker: SpeculativeMergeWorker, expected: frozenset[str]) -> None:
@@ -163,3 +172,121 @@ class TestRedriveAbandonedMembers:
             await worker.redrive_abandoned_members(
                 'abandoned-x', ['a'], strip_unlanded_base=True,
             )
+
+
+class _ReadableScheduler(FakeScheduler):
+    """FakeScheduler holding 'rx', which declares one check per capability, plus the
+    typed task read the re-drive makes; *read_fault* fails that read."""
+
+    def __init__(self, *capabilities: str, read_fault: str | None = None) -> None:
+        super().__init__()
+        self.task_data['rx'] = {
+            'id': 'rx',
+            'metadata': {'delivered_checks': [capability_check(name) for name in capabilities]},
+        }
+        self._read_fault = read_fault
+
+    async def read_task(self, task_id: str) -> TaskRead:
+        if self._read_fault is not None:
+            return TaskReadFailed(self._read_fault)
+        row = self.task_data.get(task_id)
+        return TaskAbsent() if row is None else TaskFound(row)
+
+
+@pytest.mark.asyncio
+class TestRedriveRescue:
+    """A parked member whose landing main later rewrote, but whose declared check
+    main still delivers (task 4497), re-driven through a worker and train
+    callbacks wired as the harness wires them."""
+
+    async def _redrive(
+        self, lane: _Lane, sched: _ReadableScheduler, escalations: EscalationQueue,
+        *, delivered_checks: DeliveredChecksConfig | None,
+    ) -> MemberRedriveOutcome:
+        root = lane.git_ops.project_root
+        await sched.set_task_status('rx', 'merge-deferred')
+        land_then_rewrite(root, 'rx')
+        config = lane_scene_config(
+            root, lane.git_ops.config,
+            delivered_checks=delivered_checks or DeliveredChecksConfig(),
+        )
+        worker = SpeculativeMergeWorker(
+            lane.git_ops, lane.queue, scheduler=sched, escalation_queue=escalations,
+            train_callback_factory=build_train_callback_factory(sched, lane.git_ops, config),
+            delivered_checks=delivered_checks,
+        )
+
+        outcomes = await worker.redrive_abandoned_members(
+            'abandoned-rx', ['rx'], strip_unlanded_base=True,
+        )
+        return outcomes['rx']
+
+    async def test_a_confirmed_check_marks_the_member_done_and_says_so(
+        self, lane: _Lane, escalations: EscalationQueue,
+    ) -> None:
+        sched = _ReadableScheduler('rx')
+
+        outcome = await self._redrive(
+            lane, sched, escalations, delivered_checks=DeliveredChecksConfig(enabled=True),
+        )
+
+        assert outcome is MemberRedriveOutcome.ON_MAIN_ATTRIBUTED
+        assert sched.statuses['rx'][-1] == 'done'
+        provenance = sched.provenance['rx']
+        assert provenance['kind'] == 'found_on_main'
+        assert capability_check('rx')['name'] in provenance['note']
+
+    async def test_a_second_check_absent_from_main_sends_the_member_back_to_pending(
+        self, lane: _Lane, escalations: EscalationQueue,
+    ) -> None:
+        """One confirmed check attributes the landing, but the done-write needs
+        every declared check on main.  The landing being attributed, no
+        provenance_unattributed L1 is filed."""
+        sched = _ReadableScheduler('rx', 'never_landed')
+
+        outcome = await self._redrive(
+            lane, sched, escalations, delivered_checks=DeliveredChecksConfig(enabled=True),
+        )
+
+        assert outcome is MemberRedriveOutcome.ON_MAIN_ATTRIBUTED
+        assert sched.statuses['rx'][-1] == 'pending'
+        assert 'rx' not in sched.provenance
+        assert escalations.get_by_task('rx', status='pending') == []
+
+    async def test_a_failed_task_read_is_what_the_escalation_reports(
+        self, lane: _Lane, escalations: EscalationQueue,
+    ) -> None:
+        """The member does declare a check, so calling it undeclared would send the
+        reader to a task-authoring gap that does not exist."""
+        sched = _ReadableScheduler('rx', read_fault='task store down')
+
+        outcome = await self._redrive(
+            lane, sched, escalations, delivered_checks=DeliveredChecksConfig(enabled=True),
+        )
+
+        assert outcome is MemberRedriveOutcome.ON_MAIN_UNATTRIBUTED
+        assert sched.statuses['rx'][-1] == 'pending'
+        [escalation] = escalations.get_by_task('rx', status='pending')
+        explanation, _, _raw_probe = escalation.detail.partition('probe: ')
+        assert 'task store down' in explanation
+        assert 'declares no delivered_checks' not in explanation
+
+    @pytest.mark.parametrize(
+        'delivered_checks',
+        [
+            pytest.param(DeliveredChecksConfig(enabled=False), id='kill-switch-off'),
+            pytest.param(None, id='lane-built-without-the-config'),
+        ],
+    )
+    async def test_without_the_feature_the_member_goes_back_to_pending(
+        self, lane: _Lane, escalations: EscalationQueue,
+        delivered_checks: DeliveredChecksConfig | None,
+    ) -> None:
+        sched = _ReadableScheduler('rx')
+
+        outcome = await self._redrive(
+            lane, sched, escalations, delivered_checks=delivered_checks,
+        )
+
+        assert outcome is MemberRedriveOutcome.ON_MAIN_UNATTRIBUTED
+        assert sched.statuses['rx'][-1] == 'pending'
