@@ -26,9 +26,10 @@ async def lease_inline_host(
 
     It waits only while that policy withholds the workstation
     (``HostAllocator.withholds_local``), re-reading the policy on every poll so
-    a config reload can end the wait.  *give_up* ends it too, with None.
+    a config reload can end the wait.  *give_up* is asked before every acquire:
+    once it is true no host is leased, and the answer is None.
     """
-    while True:
+    while not give_up():
         policy = merge_host_policy(config)
         # Asked first, so a grace that runs out during this pass costs one more pass, never the slot.
         withheld = allocator.withholds_local(policy)
@@ -36,5 +37,4 @@ async def lease_inline_host(
         if lease is not None or not withheld:
             return lease
         await clock.sleep(INLINE_HOST_POLL_SECS)
-        if give_up():
-            return None
+    return None

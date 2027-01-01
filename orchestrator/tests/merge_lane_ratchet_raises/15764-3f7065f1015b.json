@@ -1,0 +1,36 @@
+{
+  "task_id": "15764",
+  "reason": "A train a halt or a stop forbids to verify is now held back at its host lease and requeued through a typed outcome (review finding 6da95dbfed76): two new guards and one except arm, net-additive behaviour.",
+  "measures": [
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/worker.py",
+      "baseline": 1407,
+      "current": 1415
+    },
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/worker.py::SpeculativeMergeWorker::_merge_and_hand_on_train",
+      "baseline": 1,
+      "current": 4
+    },
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/worker.py::_TrainVerifyHost::acquire",
+      "baseline": 2,
+      "current": 5
+    },
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/worker.py::_do_train_merge",
+      "baseline": 41,
+      "current": 42
+    },
+    {
+      "measure": "total:cognitive",
+      "key": "<cluster>",
+      "baseline": 7159,
+      "current": 7165
+    }
+  ]
+}
