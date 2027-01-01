@@ -1367,7 +1367,7 @@ def _no_remote_verify_runner(host: object) -> NoReturn:
 
 
 def _init_harness_state_for_test(h: Harness) -> None:
-    """Initialise the state every __new__-built Harness needs: digest counters, the api-health policy and the no-remote-host verify pool.
+    """Initialise the state every __new__-built Harness needs: digest counters, the api-health policy, the no-remote-host verify pool and the held-gate run lock.
 
     Fixtures that construct ``Harness`` via ``Harness.__new__(Harness)`` and
     manually set only the attributes their tests exercise must call this helper
@@ -1403,6 +1403,7 @@ def _init_harness_state_for_test(h: Harness) -> None:
     h._deployed_sha = None
     h._merge_worker = None
     h._declared_remote_hosts = 0
+    h._held_gate_run_lock = asyncio.Lock()
     _give_idle_agent_workers(h)
 
 

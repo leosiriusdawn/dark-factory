@@ -2485,6 +2485,8 @@ class Harness:
         # constructor-injected unit_inspector); None uses the module-level
         # default _recon_inspect_unit.  Injected in tests to avoid real systemd.
         self._recon_unit_inspector: Callable[[str], Awaitable[dict]] | None = None
+        # See _run_held_pure_gate_inline.
+        self._held_gate_run_lock = asyncio.Lock()
         # One Harness is built per orchestrator process, so this is this
         # incarnation's start: the scheduled-deploy settler's restart evidence.
         self._process_started_at = datetime.now(UTC)
@@ -20310,14 +20312,22 @@ class Harness:
 
         True means the runner owned this resolution's outcome (closed it,
         re-held it, or asked again), so the caller must not re-pend; False
-        leaves the caller to re-pend it. Any exception falls back to the re-pend, so the worst case is the old
-        wait for a dispatch slot (task 3638).
+        leaves the caller to re-pend it. Any exception falls back to the
+        re-pend, so the worst case is the old wait for a dispatch slot
+        (task 3638).
+
+        Runs are serialised by ``_held_gate_run_lock``: the resolve callback
+        and the recon sweep can deliver one resume at once, and two runs side
+        by side would each ask the human again. ``DeterministicRunner.run``
+        re-reads the row and the pending records at entry, so a run that starts
+        after another ends sees its result and writes nothing (task 15840).
         """
         try:
-            outcome = await pure_gate_resolution.resume_resolved_pure_gate(
-                self.scheduler, self._deterministic_runner(), task_id, row,
-                now=datetime.now(UTC),
-            )
+            async with self._held_gate_run_lock:
+                outcome = await pure_gate_resolution.resume_resolved_pure_gate(
+                    self.scheduler, self._deterministic_runner(), task_id, row,
+                    now=datetime.now(UTC),
+                )
         except Exception:
             logger.warning(
                 'cascade-unblock: inline pure-gate run for task %s via %s raised — '
