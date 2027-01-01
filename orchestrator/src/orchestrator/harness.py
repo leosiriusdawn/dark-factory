@@ -1857,6 +1857,7 @@ class _WorktreeRecovery(Enum):
     RECOVERED = 'recovered'
     CLEANED = 'cleaned'
     SKIPPED = 'skipped'
+    FENCED = 'fenced'
 
 
 class _OrphanDisposition(Enum):
@@ -4539,9 +4540,10 @@ class Harness:
                 claims.append(claim)
         return claims, unresolvable
 
-    async def _reap_zombie_sidecars(self) -> ReapTally:
-        """Clear each sidecar whose owner is dead and whose task is known and
-        not in-progress (plans/session-resume-eligibility-seam-prd.md D7).
+    async def _reap_zombie_sidecars(self, fences: TaskFences) -> ReapTally:
+        """Clear each sidecar whose owner is dead and whose task is known,
+        not in-progress (plans/session-resume-eligibility-seam-prd.md D7) and
+        not held by *fences*.
         """
         claims, unresolvable = self._surviving_sidecar_claims(datetime.now(UTC))
         liveness = [(claim, owner_alive(claim)) for claim in claims]
@@ -4560,7 +4562,8 @@ class Harness:
         clear_failed = 0
         for claim, alive in liveness:
             status = statuses.get(claim.task_id)
-            verdict = reap_verdict(owner_alive=alive, status=status)
+            verdict = reap_verdict(
+                owner_alive=alive, status=status, fenced=fences.on(claim.task_id) is not None)
             verdicts.append(verdict)
             if verdict is not ReapVerdict.REAP:
                 continue
@@ -5118,6 +5121,9 @@ class Harness:
             self._file_pool_storage_absent_escalation()
             return failures
 
+        # What an unresolved remote attempt holds is left as it is (task 15641).
+        fences = await self.agent_recovery.fences()
+
         # Orphaned-transcript sweep (task 3619, INV-7): archive whatever the
         # last process's SIGKILL — or a held, un-archivable transcript — left
         # behind, BEFORE the loop below starts calling cleanup_worktree.  A
@@ -5131,7 +5137,7 @@ class Harness:
         # §F4): before 2d's re-pend, so 'in-progress' is still ground truth; and
         # before the per-entry loop below, so no sidecar is adopted then cleared.
         try:
-            await self._reap_zombie_sidecars()
+            await self._reap_zombie_sidecars(fences)
         except Exception as exc:
             failures.record('agent-session-reaper', exc)
 
@@ -5156,7 +5162,10 @@ class Harness:
             if not entry.is_dir():
                 continue
             try:
-                dispositions[await self._recover_worktree_entry(entry)] += 1
+                if self._keep_fenced_worktree(entry, fences):
+                    dispositions[_WorktreeRecovery.FENCED] += 1
+                else:
+                    dispositions[await self._recover_worktree_entry(entry)] += 1
             except Exception as exc:
                 failures.record(entry.name, exc)
 
@@ -5168,6 +5177,35 @@ class Harness:
                 f'{cleaned} worktrees cleaned'
             )
         return failures
+
+    def _keep_fenced_worktree(self, entry: Path, fences: TaskFences) -> bool:
+        """Whether an unresolved remote attempt holds *entry*'s task; its checkout is then kept as it is.
+
+        A held lane gets its assignment back, so that no other task is given it.
+        """
+        task_id = self._task_of_checkout(entry)
+        if task_id is None or (decision := fences.on(task_id)) is None:
+            return False
+        logger.warning(
+            'Recovery: %s is kept as it is, because a remote attempt holds task %s: %s',
+            entry.name, task_id, decision.detail)
+        pool = self.git_ops.warm_lane_pool
+        if pool is not None and pool.is_lane(entry):
+            pool.restore_assignment(task_id, entry)
+        self._preserved_worktrees.add(task_id)
+        return True
+
+    def _task_of_checkout(self, entry: Path) -> str | None:
+        """The task *entry* was dispatched for: a lane's by its record, else its metadata; a worktree's by its name."""
+        pool = self.git_ops.warm_lane_pool
+        if pool is None or not pool.is_lane(entry):
+            return entry.name if classify_worktree_entry(entry.name) == 'task' else None
+        record = self.git_ops._lane_lifecycle.read(entry)
+        if record is None:
+            return TaskArtifacts.read_lane_task_id(
+                TaskArtifacts.meta_root_for(self.git_ops.worktree_base, entry.name))
+        assigned = record.state in (DurableLaneState.ASSIGNED, DurableLaneState.IN_USE)
+        return record.task_id if assigned else None
 
     async def _recover_worktree_entry(self, entry: Path) -> _WorktreeRecovery:
         """Recover, clean up or skip one surviving worktree directory."""
@@ -5941,10 +5979,15 @@ class Harness:
             )
             return failures
         live_ids = {str(k) for k in statuses}
+        fences = await self.agent_recovery.fences()
 
         dispositions: Counter[_OrphanDisposition] = Counter()
         for entry in worktree_base.iterdir():
             if not entry.is_dir():
+                continue
+            if fences.on(entry.name) is not None:
+                # An unresolved remote attempt may hold the task although the row is gone.
+                dispositions[_OrphanDisposition.KEPT] += 1
                 continue
             try:
                 dispositions[await self._reap_orphan_entry(entry, live_ids)] += 1
@@ -6175,9 +6218,11 @@ class Harness:
                 'error' if err is not None else 'empty',
             )
             return set()
+        fences = await self.agent_recovery.fences()
         return {
             b for b in candidates
             if (status := statuses.get(b)) is not None
+            and fences.on(b) is None
             and status not in TERMINAL_STATUSES
             and status not in _WARM_LANE_RECLAIM_PROTECTED_STATUSES
         }
@@ -6240,9 +6285,10 @@ class Harness:
             return
 
         released = 0
+        fences = await self.agent_recovery.fences()
         for branch in list(assignments.keys()):
             status = statuses.get(branch)
-            if status not in TERMINAL_STATUSES:
+            if status not in TERMINAL_STATUSES or fences.on(branch) is not None:
                 continue
             if self.scheduler.is_dispatched(branch):
                 # Live-acquire guard: a workflow may have just acquired this
@@ -6360,9 +6406,10 @@ class Harness:
         assigned, statuses = prologue
 
         released = 0
+        fences = await self.agent_recovery.fences()
         for lane_name, _rec, task_id in assigned:
             status = statuses.get(task_id)
-            if status not in TERMINAL_STATUSES:
+            if status not in TERMINAL_STATUSES or fences.on(task_id) is not None:
                 continue
             if self.scheduler.is_dispatched(task_id):
                 # Live-acquire guard: a workflow may have just acquired this
@@ -7237,6 +7284,13 @@ class Harness:
         # still calls this function unconditionally for every candidate
         # (task 2243 step-12 parity — no driver-level continue reintroduced).
         if self._holds_task(tid):
+            return None
+
+        # An unresolved remote attempt's recovery owns a blocked task: it files
+        # the one escalation, and no merge may start from a tree the worker's
+        # result has yet to reach. An in-progress row still goes back to
+        # pending below, where the scheduler withholds it (task 15641).
+        if status == TaskStatus.BLOCKED and (await self.agent_recovery.fences()).on(tid) is not None:
             return None
 
         branch = f'{self.git_ops.config.branch_prefix}{tid}'

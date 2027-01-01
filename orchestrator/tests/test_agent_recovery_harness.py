@@ -274,6 +274,7 @@ class _Floor:
         scheduler.get_tasks = AsyncMock(return_value=[])
         scheduler.get_status = AsyncMock(side_effect=lambda task_id: self.statuses.get(task_id))
         scheduler.set_task_status = AsyncMock(side_effect=write)
+        scheduler.clear_claim_then_set_status = AsyncMock(side_effect=write)
         scheduler.update_task = AsyncMock()
         scheduler.is_actively_held = MagicMock(return_value=False)
         scheduler.is_dispatched = MagicMock(return_value=False)
@@ -318,8 +319,9 @@ def _plan(path: Path, text: str) -> None:
 async def _settle(site: _Site, record: AttemptRecord) -> None:
     """End *record*'s attempt without a worker."""
     ledger = site.ledger
-    for event in (Fenced(reason=FenceReason.CANCELLED, detail='stopped'), UNREACHABLE):
-        await ledger.apply(record.ref, event, by=Owner.RECOVERY)
+    if (await ledger.attempt(record.ref)).owner is Owner.WORKFLOW:
+        await ledger.apply(record.ref, Fenced(reason=FenceReason.CANCELLED, detail='stopped'), by=Owner.RECOVERY)
+    await ledger.apply(record.ref, UNREACHABLE, by=Owner.RECOVERY)
     await ledger.apply(record.ref, GIVE_UP, by=Owner.OPERATOR)
 
 

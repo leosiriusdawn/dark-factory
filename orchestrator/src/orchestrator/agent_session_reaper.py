@@ -21,12 +21,18 @@ class ReapVerdict(StrEnum):
     KEEP_OWNER_ALIVE = 'keep_owner_alive'
     KEEP_IN_PROGRESS = 'keep_in_progress'
     KEEP_STATUS_UNKNOWN = 'keep_status_unknown'
+    KEEP_FENCED = 'keep_fenced'
 
 
-def reap_verdict(*, owner_alive: bool, status: str | None) -> ReapVerdict:
-    """D7: reap only when the owner is dead AND the task status is known and not in-progress."""
+def reap_verdict(*, owner_alive: bool, status: str | None, fenced: bool) -> ReapVerdict:
+    """D7: reap only when the owner is dead AND the task status is known and not in-progress.
+
+    A task whose unresolved remote attempt *fenced* it keeps its sidecar whatever its status.
+    """
     if owner_alive:
         return ReapVerdict.KEEP_OWNER_ALIVE
+    if fenced:
+        return ReapVerdict.KEEP_FENCED
     if status is None:
         return ReapVerdict.KEEP_STATUS_UNKNOWN
     if status == TaskStatus.IN_PROGRESS:
@@ -103,6 +109,7 @@ class ReapTally:
     kept_owner_alive: int
     kept_in_progress: int
     kept_status_unknown: int
+    kept_fenced: int
     unresolvable: int
     status_read_error: str | None
 
@@ -126,6 +133,7 @@ class ReapTally:
             kept_owner_alive=counts[ReapVerdict.KEEP_OWNER_ALIVE],
             kept_in_progress=counts[ReapVerdict.KEEP_IN_PROGRESS],
             kept_status_unknown=counts[ReapVerdict.KEEP_STATUS_UNKNOWN],
+            kept_fenced=counts[ReapVerdict.KEEP_FENCED],
             unresolvable=unresolvable,
             status_read_error=status_read_error,
         )
@@ -137,6 +145,7 @@ class ReapTally:
             'kept_owner_alive': self.kept_owner_alive,
             'kept_in_progress': self.kept_in_progress,
             'kept_status_unknown': self.kept_status_unknown,
+            'kept_fenced': self.kept_fenced,
             'unresolvable': self.unresolvable,
             'status_read_error': self.status_read_error,
         }

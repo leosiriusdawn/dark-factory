@@ -601,9 +601,9 @@ class TestReaperWiredIntoCrashRecovery:
         order: list[str] = []
         real_reap = harness._reap_zombie_sidecars
 
-        async def _reap() -> ReapTally:
+        async def _reap(fences: TaskFences) -> ReapTally:
             order.append('reap')
-            return await real_reap()
+            return await real_reap(fences)
 
         monkeypatch.setattr(harness, '_reap_zombie_sidecars', _reap)
 
