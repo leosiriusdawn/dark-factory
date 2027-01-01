@@ -63,6 +63,7 @@ from _lock_chip_matrix import (
 )
 from _node_suite import PYTEST_TIMEOUT_S, run_node_tests
 from _scheduler_wire_node import expand_scheduler_wire
+from _tasks_wire_read import held_rows
 from shared.task_statuses import TaskStatus
 
 from dashboard.asset_build import ASSET_BUILD_ON_DISK_HEADER, ASSET_BUILD_STARTED_HEADER
@@ -427,8 +428,7 @@ def test_sketch_12_an_offline_scheduler_is_named_while_its_tasks_are_still_serve
 
     assert scheduler['offline_projects'] == [OFFLINE_SCHEDULER]
     assert rows['state'] == 'fresh', rows
-    assert entry['row_defaults']['status'] != 'in-progress', 'so no in-progress row leaves its status out'
-    assert sum(row.get('status') == 'in-progress' for row in rows['value']) >= 2
+    assert sum(row['status'] == 'in-progress' for row in held_rows(entry)) >= 2
 
 
 @pytest.mark.large

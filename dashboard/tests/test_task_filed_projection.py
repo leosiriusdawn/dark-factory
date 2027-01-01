@@ -14,6 +14,7 @@ from _boundary_payloads import CANNED_SCHEDULER_STATE, T0, canned_prd_roots
 from _canned_mcp import CannedMCP, _raw_row
 from _dt_helpers import fixed_clock, installed_clock
 from _tasks_wire_node import expand_tasks_snapshot
+from _tasks_wire_read import held_rows
 from fastapi.testclient import TestClient
 
 from dashboard.app import app
@@ -72,7 +73,7 @@ def _rows_by_uid(rows: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
     return {row['id']: row for row in rows}
 
 
-def _held_rows(body: dict[str, Any]) -> dict[str, Any]:
+def _client_rows_datum(body: dict[str, Any]) -> dict[str, Any]:
     """ROOT's rows Datum as the client holds it, once ``static/redux/tasks_wire.js`` has expanded the served entry."""
     return expand_tasks_snapshot(body['TASKS_SNAPSHOT'])[ROOT]['rows']
 
@@ -86,24 +87,23 @@ def _assert_pair_absent_as_none(row: dict[str, Any]) -> None:
 
 class TestTheTasksRouteServesFilingTime:
     def test_the_tasks_rows_carry_the_served_pair(self, client, tmp_path):
-        """The pairs off the row default are served verbatim on the compact wire."""
+        """Read through the entry's row defaults, whichever source those turn out to hold."""
         with _served(client, _substrate(), tmp_path):
             body = _get(client)
 
-        rows = body['TASKS_SNAPSHOT'][ROOT]['rows']
-        assert rows['state'] == 'fresh', rows['reason']
-        by_uid = _rows_by_uid(rows['value'])
-        for task_id in (PENDING, UNBACKFILLED):
-            row = by_uid[task_uid(ROOT, task_id)]
-            assert (row['created_at'], row['created_at_source']) == SERVED_PAIRS[task_id]
+        entry = body['TASKS_SNAPSHOT'][ROOT]
+        assert entry['rows']['state'] == 'fresh', entry['rows']['reason']
+        pairs = _pairs_by_uid(held_rows(entry))
+        for task_id in (IN_PROGRESS, PENDING, UNBACKFILLED):
+            assert pairs[task_uid(ROOT, task_id)] == SERVED_PAIRS[task_id]
 
     @pytest.mark.large
     def test_a_tasks_row_at_the_default_source_lands_with_its_pair(self, client, tmp_path):
-        """A ``stamped`` source is the row default, so only the expanded row the client holds carries it."""
+        """A row whose source is its entry's default carries it only once the client's own decoder has run."""
         with _served(client, _substrate(), tmp_path):
             body = _get(client)
 
-        rows = _held_rows(body)
+        rows = _client_rows_datum(body)
         assert rows['state'] == 'fresh', rows['reason']
         served = _pairs_by_uid(rows['value'])
         assert served[task_uid(ROOT, IN_PROGRESS)] == SERVED_PAIRS[IN_PROGRESS]
@@ -120,9 +120,9 @@ class TestTheTasksRouteServesFilingTime:
         with _served(client, _substrate(), tmp_path):
             body = _get(client)
 
-        rows = body['TASKS_SNAPSHOT'][ROOT]['rows']
-        assert rows['state'] == 'fresh', rows['reason']
-        _assert_pair_absent_as_none(_rows_by_uid(rows['value'])[task_uid(ROOT, UNFILED_ACTIVE)])
+        entry = body['TASKS_SNAPSHOT'][ROOT]
+        assert entry['rows']['state'] == 'fresh', entry['rows']['reason']
+        _assert_pair_absent_as_none(_rows_by_uid(held_rows(entry))[task_uid(ROOT, UNFILED_ACTIVE)])
 
     def test_a_terminal_row_without_the_pair_serves_none_with_the_keys_present(self, client, tmp_path):
         with _served(client, _substrate(), tmp_path):
