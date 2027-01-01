@@ -2182,9 +2182,12 @@ narrow_merge_gate:
 # architect-codex-gpt6.3-astra (Leo's 2026-12-23 ruling on gate 14742, PRD decision 12)
 # and has no architect control: its cells are paired against production's own plan.
 # mimo-v2.6-pro-endpoint left the slate on 2027-01-01 (Leo, esc-11780-1): it shared one
-# plan's credits with the Flash arm and used four times as many a task. The
-# architect-consequence shape is left out: its leg 2 spends the capped Claude pool and
-# needs its own ruling. daily_budget_usd is set high
+# plan's credits with the Flash arm and used four times as many a task.
+# Sol, Astra and Neon joined the implementer arms on 2027-01-01 (Leo), on the ChatGPT and
+# Antigravity plans. The same day Leo ruled the architect-consequence shape in
+# (esc-5394-1, option A): Opus builds from each candidate architect's plan, the Astra
+# arm's included, and architect-fable52-max is read against architect-opus-max. Each of
+# those builds spends the capped Claude pool. daily_budget_usd is set high
 # by hand while the budget still counts list dollars on this host (no private price
 # sheet yet, dark_factory task 14285). A tripped guard pauses the campaign and files one
 # shadow_eval_storm L1; resolving that escalation with action='resume' lifts the pause
@@ -2194,13 +2197,18 @@ narrow_merge_gate:
 shadow_eval:
   enabled: true
   sample_rate: 0.05
-  shapes: [implementer, architect]
+  shapes: [implementer, architect, architect-consequence]
   candidates:
     - implementer-opus-xhigh-control
     - implementer-fable52-high
     - mimo-v2.6-flash-endpoint
     - glm-5.3-flash-endpoint
+    - codex-gpt6.2-sol
+    - codex-gpt6.3-astra
+    - gemini-4-neon-high-antigravity
     - architect-codex-gpt6.3-astra
+    - architect-fable52-max
+    - architect-opus-max
   control: implementer-opus-xhigh-control
   daily_budget_usd: 300.0
 
