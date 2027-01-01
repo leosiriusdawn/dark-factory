@@ -11,6 +11,11 @@ checkout's root and second roots, for the collector. That client is the conf's o
 write_client_conf is its one writer, and read_client_conf its reader for the collector and the
 tests.
 
+prepare is also where a session's first call, whichever it is, comes by before anything of the
+session is decided. So it runs the canary of a session that is due one (A8.6), under the same lock,
+and puts what came of it in session.json, where every later call finds it. One that was cut off
+leaves the session due, and the next call runs it.
+
 The format is tagged_fields.py's framing, so the client needs no JSON or TOML parser.
 """
 from __future__ import annotations
@@ -21,22 +26,28 @@ import subprocess
 import sys
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
 from pathlib import Path
-from typing import Final
+from typing import TYPE_CHECKING, Final
 
 from df_child_trace import NotTracing, StraceTemplate, Tracer, strace_template
 from df_child_trace_writes import UNIT_TRACE_CALLS
+from shared.safe_io import atomic_write_text
 
 from orchestrator.verify_cache.units import journal, tagged_fields
 from orchestrator.verify_cache.units.documents import (
     CanaryState,
     DocumentError,
+    Session,
     TestUnitClass,
+    dump_session,
     load_policy,
     load_session,
 )
+
+if TYPE_CHECKING:
+    from orchestrator.verify_cache.units.canary import CanaryRun
 
 CONF_VERSION: Final = b'df-verify-units-conf/1\n'
 
@@ -97,11 +108,11 @@ def policy_key(policy_path: str) -> str:
 def prepare(
     session_dir: Path, policy_path: str | Path, *, shim: Path, probe: Callable[[Path], Tracer | NotTracing],
     spawn_collector: Callable[[Path], None], host: str, clock: Callable[[], datetime],
-    top_level: Callable[[Path], Path],
+    top_level: Callable[[Path], Path], canary: Callable[[Path], CanaryRun],
 ) -> Path:
     """Writes the conf for *policy_path* in *session_dir* and returns its path. The first prepare
-    of a session journals its first use; any prepare starts the collector while none holds its
-    lock. A policy that does not load is refused with a Fault and no conf. A relative
+    of a session journals its first use, and then runs the *canary* in a directory of the session
+    if one is due; any prepare starts the collector while none holds its lock. A policy that does not load is refused with a Fault and no conf. A relative
     *policy_path* is joined to the working directory by text, as the client joins it."""
     policy = os.path.join(os.getcwd(), os.fspath(policy_path))
     client_dir = session_dir / journal.CLIENT_DIR
@@ -114,6 +125,10 @@ def prepare(
         except (DocumentError, UnicodeDecodeError) as exc:
             journal.append(session_dir, journal.Fault(None, f'the policy {policy} is refused: {exc}'))
             raise PolicyRefused(str(exc)) from exc
+        if not any(isinstance(line.record, journal.FirstUse) for line in journal.read_lines(session_dir)[0]):
+            journal.append(session_dir, journal.FirstUse(host, os.getpid(), os.getsid(0), os.getcwd(), clock()))
+        if session.canary is CanaryState.DUE:
+            session = _with_canary_run(session, session_dir, canary)
         tracer = probe(shim)
         conf = ClientConf(
             policy=policy_bytes,
@@ -129,13 +144,22 @@ def prepare(
                 tracer, also_trace=UNIT_TRACE_CALLS, cpu_report=True,
             ),
         )
-        if not any(isinstance(line.record, journal.FirstUse) for line in journal.read_lines(session_dir)[0]):
-            journal.append(session_dir, journal.FirstUse(host, os.getpid(), os.getsid(0), os.getcwd(), clock()))
         if not journal.collector_running(session_dir):
             spawn_collector(session_dir)
         target = client_dir / policy_key(policy)
         write_client_conf(target, conf)
     return target
+
+
+def _with_canary_run(session: Session, session_dir: Path, canary: Callable[[Path], CanaryRun]) -> Session:
+    """*session* with what came of its *canary*, which session.json now says too; a failed one
+    journals why."""
+    ran = canary(session_dir / journal.CANARY_DIR)
+    if ran.state is CanaryState.FAILED:
+        journal.append(session_dir, journal.Fault(None, f'the canary failed: {ran.why}'))
+    told = replace(session, canary=ran.state)
+    atomic_write_text(session_dir / journal.SESSION_FILE, dump_session(told))
+    return told
 
 
 def spawn_collector(session_dir: Path, *, entry: Path) -> None:

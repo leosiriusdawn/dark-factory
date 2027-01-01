@@ -4,7 +4,8 @@ each handed over to the module under orchestrator/verify_cache/units/ that owns 
 $DF_VERIFY_UNITS is the compiled client df_verify_units_client.c, which ``--build DIR`` makes. The
 client runs ``run`` itself, so no interpreter starts for each test, and it execs every other call to
 this file: ``prepare`` once per session and policy (units/client_setup.py) and ``collect``, the
-session's detached collector (units/collector.py). ``begin`` answers, before a pass's build,
+session's detached collector (units/collector.py). The first of ``prepare``, ``begin`` and ``open`` in a
+session the canary is due in runs it before anything else (units/canary.py). ``begin`` answers, before a pass's build,
 which of its programs to build (units/begin.py), and with ``--show`` why for each; a late collector
 exits 1 as an unreadable document does. ``open`` decides every unit of a built pass and prints the
 build answer (units/open_pass.py); a document it cannot read exits 1, and the caller then builds and
@@ -46,6 +47,7 @@ from orchestrator.verify_cache.modes import VERIFY_ROLES, VerifyRole
 from orchestrator.verify_cache.units import (
     admit,
     begin,
+    canary,
     client_setup,
     collector,
     decide,
@@ -121,17 +123,27 @@ def spawn_collector(session_dir: Path) -> None:
     client_setup.spawn_collector(session_dir, entry=ENTRY)
 
 
+def run_canary(directory: Path, shim: Path) -> canary.CanaryRun:
+    """The canary run in *directory* through the client built beside *shim*, which a session's first
+    call finds built already."""
+    built = build(shim.parent)
+    if isinstance(built, NotCompiled):
+        return canary.CanaryRun(CanaryState.FAILED, built.reason)
+    return canary.run_canary(directory, built.path, canary.Seams(shim=shim))
+
+
 @dataclass(frozen=True)
 class Seams:
     """What the calls ask of the world: the wall clock, the host's name, the tracer probe, the
-    collector's spawn, a directory's git top level, the collector's and the report's own seams and
-    exec."""
+    collector's spawn, a directory's git top level, the canary of a directory and a shim, the
+    collector's and the report's own seams and exec."""
 
     clock: Callable[[], datetime] = utc_now
     host: Callable[[], str] = socket.gethostname
     probe: Callable[[Path], Tracer | NotTracing] = probe_tracer
     spawn_collector: Callable[[Path], None] = spawn_collector
     top_level: Callable[[Path], Path] = client_setup.git_top_level
+    canary: Callable[[Path, Path], canary.CanaryRun] = run_canary
     collector: collector.Seams = collector.REAL_SEAMS
     report: session_report.Seams = session_report.REAL_SEAMS
     execv: Callable[[str, list[str]], NoReturn] = os.execv
@@ -328,6 +340,7 @@ def _prepare(arguments: argparse.Namespace, seams: Seams) -> int:
         client_setup.prepare(
             arguments.session, arguments.policy, shim=arguments.shim, probe=seams.probe,
             spawn_collector=seams.spawn_collector, host=seams.host(), clock=seams.clock, top_level=seams.top_level,
+            canary=lambda directory: seams.canary(directory, arguments.shim),
         )
     except (client_setup.PolicyRefused, DocumentError, OSError) as exc:
         print(f'prepare {arguments.policy}: {exc}', file=sys.stderr)
@@ -354,7 +367,7 @@ def _begin(arguments: argparse.Namespace, seams: Seams) -> int:
     def prepare(session: Path, policy: Path) -> Path:
         return client_setup.prepare(
             session, policy, shim=shim, probe=seams.probe, spawn_collector=seams.spawn_collector, host=seams.host(),
-            clock=seams.clock, top_level=seams.top_level,
+            clock=seams.clock, top_level=seams.top_level, canary=lambda directory: seams.canary(directory, shim),
         )
 
     try:
@@ -407,7 +420,7 @@ def _open(arguments: argparse.Namespace, seams: Seams) -> int:
     session_dir, shim = located
     open_seams = open_pass.Seams(
         shim=shim, probe=seams.probe, spawn_collector=seams.spawn_collector, host=seams.host(), clock=seams.clock,
-        top_level=seams.top_level,
+        top_level=seams.top_level, canary=lambda directory: seams.canary(directory, shim),
     )
     try:
         answer = open_pass.open_pass(session_dir, arguments.programs, arguments.policy, open_seams)

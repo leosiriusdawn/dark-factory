@@ -186,7 +186,7 @@ class _Canary:
         policy = self._checkout / 'policy.toml'
         conf = client_setup.prepare(
             directory, policy, shim=self.seams.shim, probe=self.seams.probe, spawn_collector=lambda _session: None,
-            host='canary', clock=self.seams.clock, top_level=client_setup.git_top_level,
+            host='canary', clock=self.seams.clock, top_level=client_setup.git_top_level, canary=_never_due,
         )
         return _Inner(self, directory, policy, conf.name)
 
@@ -239,6 +239,10 @@ class _Inner:
         if isinstance(stopped, collector.Late):
             raise _Failed(f'its unit was not collected: {stopped.reason}')
         return session_report.build_report(self.directory)
+
+
+def _never_due(directory: Path) -> CanaryRun:
+    raise _Failed(f'a session of the canary itself was due one, in {directory}')
 
 
 def _end_session(leader: subprocess.Popen[bytes]) -> None:

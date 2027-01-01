@@ -145,8 +145,12 @@ class TestTheConf:
         assert sorted(path.name for path in written.parent.iterdir()) == [written.name]
 
 
+#: Where a canary is once no call has to run it.
+_NOT_DUE = [state for state in docs.CanaryState if state is not docs.CanaryState.DUE]
+
+
 class TestTheCanaryInTheConf:
-    @pytest.mark.parametrize('canary', list(docs.CanaryState))
+    @pytest.mark.parametrize('canary', _NOT_DUE)
     def test_the_conf_says_whether_the_canary_failed(
         self, session_dir: Path, checkout: Path, canary: docs.CanaryState,
     ) -> None:
@@ -350,7 +354,7 @@ class TestTheCanaryOfADueSession:
 
         assert len(canary.ran_in) == 1
 
-    @pytest.mark.parametrize('canary', [state for state in docs.CanaryState if state is not docs.CanaryState.DUE])
+    @pytest.mark.parametrize('canary', _NOT_DUE)
     def test_a_session_it_is_not_due_in_never_runs_it(
         self, session_dir: Path, checkout: Path, canary: docs.CanaryState,
     ) -> None:
