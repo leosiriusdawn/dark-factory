@@ -164,6 +164,7 @@ from orchestrator.merge_lane.gates import (
 from orchestrator.merge_lane.git_read import base_landed_or_none, second_parents
 from orchestrator.merge_lane.halt import AdmissionHalt, HaltKind, HaltState, OperatorHalt
 from orchestrator.merge_lane.host_quarantine import HostQuarantine
+from orchestrator.merge_lane.inline_host import lease_inline_host
 from orchestrator.merge_lane.intake import (
     MERGE_LANES,
     SUBMITTER_LANES,
@@ -3112,13 +3113,20 @@ class _TrainVerifyHost:
     async def acquire(
         cls, worker: _TrainMergeHost, req: GroupMergeRequest, merge_wt: Path,
     ) -> _TrainVerifyHost:
-        """Lease a host slot for *req* under the project's
-        ``verify_host_policy``, never waiting for one. No free slot leaves the
-        train unleased on local.
+        """Lease a host slot for *req* under the project's ``verify_host_policy``.
+
+        Only ``local_last_resort`` makes it wait, for a remote
+        (``inline_host.py::lease_inline_host``); a train cancelled meanwhile
+        raises :class:`TrainMergeAbandoned`. No free slot leaves the train
+        unleased on local.
         """
         allocator = worker.ensure_host_allocator(req.config)
         factory = functools.partial(placeholder_local_runner, merge_wt, req, worker._verifier)
-        lease = await allocator.acquire(factory, policy=merge_host_policy(req.config))
+        lease = await lease_inline_host(
+            allocator, factory, req.config, clock=worker._clock, give_up=req.result.cancelled,
+        )
+        if lease is None and req.result.cancelled():
+            raise TrainMergeAbandoned(TrainAbandonPoint.BEFORE_VERIFY)
         return cls(worker, allocator, factory, lease, req)
 
     @property
@@ -3350,7 +3358,8 @@ async def _do_train_merge(
         enforces the workspace-wide post-merge green gate (scenario 5).  It
         runs on a host leased from the worker's allocator under the project's
         ``verify_host_policy``, whatever the member count, or unleased on
-        local when no slot is free.  A transport fault on the
+        local when no slot is free; under ``local_last_resort`` it waits for
+        a remote while the policy withholds local.  A transport fault on the
         remote re-runs the verify on local and is never a derail.
     (e) CAS advance — :func:`_advance_train`'s bounded loop atomically
         updates the main ref, re-verifying a tip rebased onto a moved main
@@ -3364,7 +3373,7 @@ async def _do_train_merge(
     Abandonment checkpoints (task 7309).  A train whose result future was
     cancelled stops at the next checkpoint and returns :class:`TrainAbandoned` naming it: on
     entry, before any git work; after the merge and screen, before a verify
-    host is leased; during the verify, which races the cancel
+    host is leased or while the lease waits for one; during the verify, which races the cancel
     (:func:`_run_verify_reaped`); and before every CAS
     (:meth:`_TrainCasPorts.advance`).  Each reads ``req.result`` itself and
     removes the merge worktree it made; main never moves, and no member flips.
@@ -3713,8 +3722,16 @@ class _WorkerDocsLandingPorts:
         self._gates_unmeasured: tuple[GateId, ...] = ()
 
     async def lease_host(self) -> HostLease:
-        """The fastest free host by ``verify_host_policy``; only when none is free, the local host once free."""
-        lease = await self._allocator.acquire(self._local_factory(), policy=merge_host_policy(self._req.config))
+        """The fastest free host by ``verify_host_policy``; only when none is free, the local host once free.
+
+        Under ``local_last_resort`` it first waits for a remote while the
+        policy withholds local; a halt ends that wait.
+        """
+        with self._awaiting_host():
+            lease = await lease_inline_host(
+                self._allocator, self._local_factory(), self._req.config,
+                clock=self._worker._clock, give_up=self.halted,
+            )
         return lease if lease is not None else await self._local_when_free()
 
     async def fall_back_to_local(self, lease: HostLease, exc: RunnerUnavailable) -> HostLease:
@@ -3727,10 +3744,15 @@ class _WorkerDocsLandingPorts:
         return functools.partial(placeholder_local_runner, self._req.worktree, self._req, self._worker._verifier)
 
     async def _local_when_free(self) -> HostLease:
-        """The local host, waited for while the snapshot reads this request 'awaiting_host'."""
+        with self._awaiting_host():
+            return await self._allocator.acquire_local_when_free(self._local_factory())
+
+    @contextlib.contextmanager
+    def _awaiting_host(self) -> Iterator[None]:
+        """While it is open, the snapshot reads this request 'awaiting_host'."""
         self._worker._docs_awaiting_host = self._req.request_id
         try:
-            return await self._allocator.acquire_local_when_free(self._local_factory())
+            yield
         finally:
             self._worker._docs_awaiting_host = None
 
@@ -5301,7 +5323,7 @@ class SpeculativeMergeWorker:
         # None until built from a config: by the harness at worker start
         # (ensure_host_allocator, task 6670), or else by the first MergeRequest.
         self._host_allocator: HostAllocator | None = None
-        # The docs-lane request whose landing waits for the local verify host, shown as awaiting_host.
+        # The docs-lane request whose landing waits for a verify host, shown as awaiting_host.
         self._docs_awaiting_host: str | None = None
         # Tests supply verify hosts here; production builds them from config.
         self._remote_runners: tuple[VerifyRunner, ...] | None = (
@@ -9327,7 +9349,7 @@ class SpeculativeMergeWorker:
         State values: queued, merging, awaiting_host, awaiting_verify,
           dispatching, verifying, passthrough, gate_reverify, finalizing.
           awaiting_host also marks a docs-lane request whose landing waits
-          for the local verify host (task 10996).
+          for a verify host (tasks 10996 and 15764).
           A request still waiting for the merger whose outcome is already
           decided (its future resolved or cancelled) is never listed.
           (task 2435 kappa-b: 'remerging' collapsed into 'merging' now that
