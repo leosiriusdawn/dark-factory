@@ -18308,28 +18308,26 @@ class Harness:
             tid, draft.category, esc_id, DETERMINISTIC_AGENT_ROLE,
         )
 
-    async def _redeliver_skipped_gate_resume(
-        self, tid: str, task: dict, own_records: Sequence[Escalation],
-    ) -> bool:
+    async def _redeliver_skipped_gate_resume(self, tid: str, task: dict) -> bool:
         """Deliver again a ``resume`` that left its held pure gate blocked (Source A).
 
         ``_cascade_unblock_member`` delivers a resume once and can skip it: on
         an unreadable status, a live claimant or an unreadable re-read. A gate
-        still held behind a closed record that ruled ``resume`` is what such a
-        skip leaves (task 15840).
+        still held although the last ruling on it is a ``resume`` is what such
+        a skip leaves (task 15840). That ruling can close another role's
+        record, and it is that record's resume which is delivered.
 
         Returns True iff the resume was delivered again, whatever
         ``_cascade_unblock_member`` then decided. False when the row is no held
         pure gate, when a record of any role is still open on the task, or when
-        the newest of *own_records* ruled anything but ``resume``.
+        the last ruling on the gate is not a ``resume``.
         """
         queue = self._escalation_queue
         if queue is None or not pure_gate_resolution.is_held_pure_gate(task):
             return False
-        if await asyncio.to_thread(queue.get_by_task, tid, status='pending'):
-            return False
+        records = await asyncio.to_thread(queue.get_by_task, tid)
         ruling = await asyncio.to_thread(
-            pure_gate_resolution.resume_ruling, own_records, queue.get,
+            pure_gate_resolution.resume_ruling, records, queue.get,
         )
         if ruling is None:
             return False
@@ -18485,9 +18483,10 @@ class Harness:
         escalation record) via ``_recover_stranded_deterministic_gate``.  The
         gate branch's strand-vs-resolved discriminator is an archive-inclusive
         role-scoped emptiness check (a pending OR resolved record ⇒ nothing to
-        re-file), which also self-dedupes across passes.  A resolved record is
-        left alone unless it ruled ``resume`` and the pure gate is still held:
-        ``_redeliver_skipped_gate_resume`` then delivers that resume again.
+        re-file), which also self-dedupes across passes.  A gate with no open
+        record is left alone unless the last ruling on it is a ``resume`` and
+        the pure gate is still held: ``_redeliver_skipped_gate_resume`` then
+        delivers that resume again.
 
         Source B: enumerate all pending escalations and re-validate any open
         deterministic-deploy ``infra_issue`` escalation via
@@ -18614,9 +18613,10 @@ class Harness:
                     # in either case never re-file.  Only a TOTAL absence
                     # (never landed / lost across a restart) re-fires.  This
                     # also self-dedupes across passes: once re-filed, the next
-                    # pass sees the pending record and skips.  A human who
-                    # ruled `resume` on a pure gate that is still held was not
-                    # heard, so that resume is delivered again (task 15840).
+                    # pass sees the pending record and skips.  When the last
+                    # ruling on a pure gate that is still held is a `resume`,
+                    # the human was not heard, so that resume is delivered
+                    # again (task 15840).
                     #
                     # DELIBERATELY silent (task 3535): PRD D3 names this
                     # archive-inclusive role-scoped check as one of the
@@ -18642,12 +18642,11 @@ class Harness:
                     # `escalation.pins.is_queue_handoff` from task 5221, so a
                     # comment there claiming permanence would be false on
                     # arrival.  The boundary is recorded here instead.
-                    own_records = await asyncio.to_thread(
+                    if await asyncio.to_thread(
                         self._escalation_queue.get_by_task,
                         tid, agent_role=DETERMINISTIC_AGENT_ROLE,
-                    )
-                    if own_records:
-                        if await self._redeliver_skipped_gate_resume(tid, task, own_records):
+                    ):
+                        if await self._redeliver_skipped_gate_resume(tid, task):
                             recovered_this_pass.add(tid)
                         continue
                     await self._recover_stranded_deterministic_gate(tid, task, metadata)

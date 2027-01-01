@@ -13,13 +13,14 @@ from datetime import datetime
 from typing import TYPE_CHECKING, Any
 
 from escalation.action_effects import WORKFLOW_RESUME, effect_for
-from escalation.models import TERMINAL_STATUSES, Escalation
+from escalation.models import TERMINAL_STATUSES, Escalation, Severity
 from escalation.resolution_events import resolution_event
 from shared.task_fields import dependency_ids
 from shared.task_metadata import GATE_ESCALATED_AT_KEY, Milestone
 from shared.task_statuses import TaskStatus
 
 from orchestrator.dependency_verdict import deps_verdict
+from orchestrator.deterministic_runner import DETERMINISTIC_AGENT_ROLE
 from orchestrator.scheduler import TaskAssignment
 
 if TYPE_CHECKING:
@@ -44,25 +45,45 @@ def is_held_pure_gate(task: Mapping[str, Any]) -> bool:
 
 
 def resume_ruling(
-    own_records: Sequence[Escalation], record_by_id: Callable[[str], Escalation | None],
+    records: Sequence[Escalation], record_by_id: Callable[[str], Escalation | None],
 ) -> Escalation | None:
-    """The newest of a gate's *own_records* when its close ruled ``resume``, else ``None``.
+    """The record whose ``resume`` is the last word on a gate, else ``None``.
 
-    An older resume never speaks for a gate that has asked again since. The
-    ruling is the one the resolve callback received: a record closed by a
+    *records* is every record on the gate's task, whatever its role. ``None``
+    while one is open. Otherwise the gate's newest own record must have ruled
+    ``resume``, and so must the last closed of it and the records filed after
+    that ruling: a record filed since means the task was blocked again. An
+    info record never gates, so its closure rules nothing.
+
+    A ruling is the one the resolve callback received: a record closed by a
     cascade is ruled by its parent, read through *record_by_id*. Raises
     ``ValueError`` when that parent cannot be read.
     """
-    newest = max(own_records, key=lambda record: record.timestamp, default=None)
-    if newest is None or newest.status not in TERMINAL_STATUSES:
+    if any(record.status not in TERMINAL_STATUSES for record in records):
         return None
-    parent_id = newest.cascade_parent_id
+    own = [record for record in records if record.agent_role == DETERMINISTIC_AGENT_ROLE]
+    newest_own = max(own, key=lambda record: record.timestamp, default=None)
+    if newest_own is None or newest_own.resolved_at is None:
+        return None
+    if not _ruled_resume(newest_own, record_by_id):
+        return None
+    ruled_at = newest_own.resolved_at
+    asked_since = [
+        record for record in records
+        if record.timestamp > ruled_at and record.severity != Severity.INFO
+    ]
+    last = max([newest_own, *asked_since], key=lambda record: record.resolved_at or '')
+    return last if _ruled_resume(last, record_by_id) else None
+
+
+def _ruled_resume(
+    record: Escalation, record_by_id: Callable[[str], Escalation | None],
+) -> bool:
+    parent_id = record.cascade_parent_id
     parent = record_by_id(parent_id) if parent_id is not None else None
-    action = resolution_event(newest, parent=parent).effective_action
-    effect = effect_for(action, newest.level, newest.category)
-    if effect is None or effect.workflow_disposition != WORKFLOW_RESUME:
-        return None
-    return newest
+    action = resolution_event(record, parent=parent).effective_action
+    effect = effect_for(action, record.level, record.category)
+    return effect is not None and effect.workflow_disposition == WORKFLOW_RESUME
 
 
 async def resume_resolved_pure_gate(
