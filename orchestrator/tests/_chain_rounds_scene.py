@@ -221,13 +221,12 @@ def _files(requests: Sequence[MergeRequest]) -> frozenset[str]:
 @contextlib.asynccontextmanager
 async def behind_held_head(
     scene: RestartScene, head: Sequence[MergeRequest], batch: Sequence[MergeRequest],
-    *, head_verdict: TreeVerdict, **lane_kwargs: Any,
+    *, head_verdict: TreeVerdict, speculation_depth: int = 2, **lane_kwargs: Any,
 ) -> AsyncIterator[BehindHead]:
     """A lane over *scene* where *batch* is stacked on the unlanded *head*, yielded with both verifies held.
 
     The head verifies with *head_verdict* on the remote ``head-host``; the
-    batch's tree, head included, verifies green on the local host. Speculation
-    depth is 2 unless *lane_kwargs* name it.
+    batch's tree, head included, verifies green on the local host.
     """
     head_files = _files(head)
     stacked_files = head_files | _files(batch)
@@ -237,8 +236,9 @@ async def behind_held_head(
         hold=lambda files: files == head_files, release=release_head, entered=head_entered,
     )
     verifier = HoldingTreeVerifier(red_with(), hold=lambda files: files == stacked_files)
-    settings = {'speculation_depth': 2, 'remote_runners': [remote], **lane_kwargs}
-    async with running(scene, verifier, **settings) as run:
+    async with running(
+        scene, verifier, speculation_depth=speculation_depth, remote_runners=[remote], **lane_kwargs,
+    ) as run:
         run.put(*head)
         await run.run.reaches(head_entered, label="the head's verify held on the remote", unresolved=head)
         run.put(*batch)
