@@ -30,6 +30,13 @@ from shared.task_metadata import parse_metadata
 
 from orchestrator.config import OrchestratorConfig
 from orchestrator.merge_lane.landed_outbox import LandedOutbox, LandedRow, MergeProvenance
+from orchestrator.merge_lane.landing_evidence import (
+    DifferentialOutcome,
+    LandingMethod,
+    LandingReason,
+    LandingVerdict,
+    found_on_main_note,
+)
 from orchestrator.task_write import MetadataWriteFailed
 
 
@@ -464,6 +471,85 @@ class TestRedriveMember:
         assert sched.statuses['task-9001'][-1] == 'pending', (
             f"expected 'pending' on error fall-through; got {sched.statuses['task-9001']!r}"
         )
+
+    @pytest.mark.asyncio
+    async def test_found_on_main_note_discloses_a_rescued_landing(self) -> None:
+        """A rescued landing's provenance says so, through the note every other stamp site uses."""
+        from orchestrator.harness import build_train_callback_factory
+
+        sha = 'cafe1234beef'
+        rescued = _accepted_landing(sha, probe={
+            'survival_rejected': True,
+            'delivered_checks_outcome': DifferentialOutcome.confirmed,
+            'delivered_checks_legs': [
+                {'name': 'cap-x', 'verdict': 'made_true_by_this_commit'},
+            ],
+        })
+        assert rescued.rescued_by_delivered_checks
+        sched = FakeScheduler()
+        await sched.set_task_status('a', 'merge-deferred')
+        await sched.set_task_status('b', 'merge-deferred')
+
+        cbs = build_train_callback_factory(sched)('train-r')
+        assert cbs.redrive_member is not None
+        await cbs.redrive_member('a', True, sha)
+        await cbs.redrive_member('b', True, sha, landing=rescued)
+
+        plain, disclosed = sched.provenance['a'], sched.provenance['b']
+        assert disclosed['note'] == found_on_main_note(plain['note'], rescued)
+        assert disclosed['note'] != plain['note']
+        for provenance in (plain, disclosed):
+            assert (provenance['kind'], provenance['commit']) == ('found_on_main', sha)
+
+    @pytest.mark.asyncio
+    async def test_a_fully_guarded_landing_leaves_the_note_unchanged(self) -> None:
+        from orchestrator.harness import build_train_callback_factory
+
+        sha = 'cafe1234beef'
+        sched = FakeScheduler()
+        await sched.set_task_status('a', 'merge-deferred')
+        await sched.set_task_status('b', 'merge-deferred')
+
+        cbs = build_train_callback_factory(sched)('train-r')
+        assert cbs.redrive_member is not None
+        await cbs.redrive_member('a', True, sha)
+        await cbs.redrive_member('b', True, sha, landing=_accepted_landing(sha, probe={}))
+
+        assert sched.provenance['b']['note'] == sched.provenance['a']['note']
+
+    @pytest.mark.asyncio
+    async def test_pending_redrive_keeps_the_landed_row_and_the_lane(self, tmp_path: Path) -> None:
+        """A member handed back to pending is not done, so nothing terminal happens to it.
+
+        Its re-dispatch recovers from the write-ahead LandedRow and reuses its
+        warm lane, so neither is consumed or released on this arm.
+        """
+        from orchestrator.harness import build_train_callback_factory
+
+        outbox = LandedOutbox(tmp_path / 'landed_outbox.json')
+        outbox.record(LandedRow(
+            task_id='5001', branch_tip_sha='TIP-SHA',
+            advanced_sha='cafe1234beef', landed_at=1.0,
+        ))
+        MergeProvenance.bind(outbox)
+        git_ops = _StampGitOps()
+        sched = FakeScheduler()
+        await sched.set_task_status('5001', 'merge-deferred')
+
+        cbs = build_train_callback_factory(sched, git_ops)('train-xyz')
+        assert cbs.redrive_member is not None
+        await cbs.redrive_member('5001', False, None)
+
+        assert sched.statuses['5001'][-1] == 'pending'
+        assert outbox.lookup('5001') is not None
+        git_ops.release_lane_for_terminal_task.assert_not_awaited()
+
+
+def _accepted_landing(sha: str, *, probe: dict[str, Any]) -> LandingVerdict:
+    return LandingVerdict(
+        accepted=True, evidence_sha=sha, reason=LandingReason.ok, probe=probe,
+        method=LandingMethod.citation,
+    )
 
 
 class _StampGitOps:
