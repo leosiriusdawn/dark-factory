@@ -1306,9 +1306,9 @@ class TestRunDeterministicReconSweep:
 
     @pytest.mark.asyncio
     async def test_gate_strand_not_refired_when_resolved_archived(self, tmp_path: Path) -> None:
-        """(c) same task but the only escalation is RESOLVED+ARCHIVED → the
-        archive-inclusive discriminator recognizes a genuinely-resolved gate,
-        NOT a strand, so the sweep does NOT re-fire."""
+        """(c) same task but the only escalation is CLOSED+ARCHIVED with
+        close_only → the archive-inclusive discriminator recognizes a gate a
+        human already ruled on, NOT a strand, so the sweep does NOT re-fire."""
         h = _make_recon_harness()
         h.event_store = None
         queue = EscalationQueue(tmp_path)
@@ -1320,8 +1320,11 @@ class TestRunDeterministicReconSweep:
             category='milestone_gate', summary='Human gate 5330', level=2,
         )
         queue.submit(existing)
-        queue.resolve(existing.id, 'human approved the gate', resolved_by='human', resolution_class='actionable')
-        # Sanity: nothing pending, but the archive holds the resolved record.
+        queue.resolve(
+            existing.id, 'human closed the record and keeps the task blocked', resolved_by='human',
+            resolution_action='close_only', resolution_class='actionable',
+        )
+        # Sanity: nothing pending, but the archive holds the closed record.
         assert queue.get_by_task(tid, status='pending') == []
         assert len(queue.get_by_task(tid, agent_role='orchestrator-deterministic')) == 1
 
@@ -1335,7 +1338,7 @@ class TestRunDeterministicReconSweep:
 
         await h._run_deterministic_recon_sweep()
 
-        # No NEW pending re-fired; the archived resolved record is untouched.
+        # No NEW pending re-fired; the archived record is untouched.
         assert queue.get_by_task(tid, status='pending') == []
         assert len(queue.get_by_task(tid, agent_role='orchestrator-deterministic')) == 1
 

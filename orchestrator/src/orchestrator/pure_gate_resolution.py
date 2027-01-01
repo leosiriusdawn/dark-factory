@@ -1,16 +1,20 @@
-"""Runs a resolved held pure gate's DeterministicRunner at resolution time, not in a slot.
+"""Whether a held pure gate's records ruled it resumed, and the DeterministicRunner run that resume gets.
 
-The run closes the gate or re-holds it. Rationale: docs/deterministic-runner.md
-§3 "Resuming a pure gate" (task 3638).
+The run happens at resolution time, not in a slot, and closes the gate or
+re-holds it. Rationale: docs/deterministic-runner.md §3 "Resuming a pure gate"
+(tasks 3638, 15840).
 """
 
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping, Sequence
 from datetime import datetime
 from typing import TYPE_CHECKING, Any
 
+from escalation.action_effects import WORKFLOW_RESUME, effect_for
+from escalation.models import TERMINAL_STATUSES, Escalation
+from escalation.resolution_events import resolution_event
 from shared.task_fields import dependency_ids
 from shared.task_metadata import GATE_ESCALATED_AT_KEY, Milestone
 from shared.task_statuses import TaskStatus
@@ -23,7 +27,7 @@ if TYPE_CHECKING:
     from orchestrator.scheduler import Scheduler
     from orchestrator.workflow import WorkflowOutcome
 
-__all__ = ['is_held_pure_gate', 'resume_resolved_pure_gate']
+__all__ = ['is_held_pure_gate', 'resume_resolved_pure_gate', 'resume_ruling']
 
 
 def is_held_pure_gate(task: Mapping[str, Any]) -> bool:
@@ -37,6 +41,28 @@ def is_held_pure_gate(task: Mapping[str, Any]) -> bool:
         and bool(metadata.get('always_escalates'))
         and bool(metadata.get(GATE_ESCALATED_AT_KEY))
     )
+
+
+def resume_ruling(
+    own_records: Sequence[Escalation], record_by_id: Callable[[str], Escalation | None],
+) -> Escalation | None:
+    """The newest of a gate's *own_records* when its close ruled ``resume``, else ``None``.
+
+    An older resume never speaks for a gate that has asked again since. The
+    ruling is the one the resolve callback received: a record closed by a
+    cascade is ruled by its parent, read through *record_by_id*. Raises
+    ``ValueError`` when that parent cannot be read.
+    """
+    newest = max(own_records, key=lambda record: record.timestamp, default=None)
+    if newest is None or newest.status not in TERMINAL_STATUSES:
+        return None
+    parent_id = newest.cascade_parent_id
+    parent = record_by_id(parent_id) if parent_id is not None else None
+    action = resolution_event(newest, parent=parent).effective_action
+    effect = effect_for(action, newest.level, newest.category)
+    if effect is None or effect.workflow_disposition != WORKFLOW_RESUME:
+        return None
+    return newest
 
 
 async def resume_resolved_pure_gate(
