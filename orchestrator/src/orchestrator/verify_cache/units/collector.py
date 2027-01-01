@@ -506,6 +506,12 @@ def session_alive(sid: int, *, proc: Path = PROC) -> bool:
     return any(_session_of(Path(entry.path)) == sid for entry in os.scandir(proc) if entry.name.isdigit())
 
 
+def running_in_session(sid: int, *, proc: Path = PROC) -> tuple[int, ...]:
+    """The pid of every process listed in *proc* that is in session *sid* and running."""
+    pids = (int(entry.name) for entry in os.scandir(proc) if entry.name.isdigit())
+    return tuple(pid for pid in pids if _session_of(proc / str(pid)) == sid and process_running(pid, proc=proc))
+
+
 def process_running(pid: int, *, proc: Path = PROC) -> bool:
     """Whether *pid* is listed in *proc* in a state other than zombie (Z) or dead (X)."""
     fields = _stat_after_name(proc / str(pid))

@@ -14,7 +14,7 @@ from datetime import timedelta
 from pathlib import Path
 
 import pytest
-from orchestrator.verify_cache.units import canary, collector, observations
+from orchestrator.verify_cache.units import canary, collector, decide, observations
 from orchestrator.verify_cache.units import documents as docs
 from verify_units_scene import Built, build_client
 
@@ -79,7 +79,7 @@ def _first_answers() -> Callable[[observations.Checkout], observations.Ask]:
     kept: dict[tuple[object, str], observations.Asked | observations.NotAskable] = {}
 
     def ask_in(checkout: observations.Checkout) -> observations.Ask:
-        real = canary.ask_in(checkout)
+        real = decide.ask_in(checkout)
         return lambda kind, path: kept.setdefault((kind, path), real(kind, path))
 
     return ask_in

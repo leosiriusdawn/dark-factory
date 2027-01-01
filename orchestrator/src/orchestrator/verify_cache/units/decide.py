@@ -329,11 +329,19 @@ def write_recordings(path: Path, recordings: SessionRecordings) -> None:
         (slices / key).write_text(dump_recordings(SessionRecordings(tuple(runs), ())))
 
 
-def decide_at_run(session_dir: Path, unit_class: TestUnitClass, test_unit: str, checkout: Checkout) -> Decided:
+def ask_in(checkout: Checkout) -> Ask:
+    """How an observation is asked again in *checkout* as it is now."""
+    return Moment(checkout, Asker(object_format=checkout.object_format)).ask_stored
+
+
+def decide_at_run(
+    session_dir: Path, unit_class: TestUnitClass, test_unit: str, checkout: Checkout, *,
+    ask_in: Callable[[Checkout], Ask] = ask_in,
+) -> Decided:
     """Decides *test_unit*, of a class decided when it runs, from its slice of the session's
     recordings, and writes its decision. Such a unit's recordings have no code. Recordings with no
     slices, or a slice that cannot be read, run it as a fault, unless an earlier reason runs it
-    anyway. A unit of DECIDED_AT_OPEN is refused."""
+    anyway. A unit of DECIDED_AT_OPEN is refused. *ask_in* asks an observation again in *checkout*."""
     if unit_class is DECIDED_AT_OPEN:
         raise ValueError(f'unit {test_unit!r}: the {unit_class} class is decided at open, not at run')
     session = load_session((session_dir / journal.SESSION_FILE).read_bytes())
@@ -342,7 +350,7 @@ def decide_at_run(session_dir: Path, unit_class: TestUnitClass, test_unit: str, 
     except (OSError, DocumentError):
         decided = faulted(unit_class, test_unit, session)
     else:
-        changes = Changes(Moment(checkout, Asker(object_format=checkout.object_format)).ask_stored)
+        changes = Changes(ask_in(checkout))
         decided = decide(
             unit_class, test_unit, session, candidates, lambda cited: why_not_held(cited.run, (), changes.first),
         )
