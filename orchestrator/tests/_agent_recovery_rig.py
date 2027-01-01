@@ -126,7 +126,7 @@ class RecordingPublisher:
     changed: list[str] = field(default_factory=list)
     """The target of every step that was carried out."""
     written_off: list[str] = field(default_factory=list)
-    """The task of every abandoned attempt whose spending is unknown."""
+    """The task of every abandoned attempt that was charged."""
     dies_after_the_plan: bool = False
     fails_for: str | None = None
     """The task whose publication is an error in this code."""
@@ -145,7 +145,7 @@ class RecordingPublisher:
             await ledger.apply(record.ref, StepPublished(target=step.target), by=Owner.RECOVERY)
         await ledger.apply(record.ref, Settled(), by=Owner.RECOVERY)
 
-    async def write_off(self, record: AttemptRecord) -> None:
+    async def write_off(self, record: AttemptRecord, result: CollectedAttempt | None) -> None:
         self.written_off.append(record.identity.task_id)
 
 

@@ -126,13 +126,17 @@ async def test_a_review_that_is_capped_there_is_resumed_here_on_the_next_account
     assert set(CREDENTIALS) == {'max-a', 'max-b'}
 
 
-@pytest.mark.parametrize(('behaviour', 'verdict'), [('lingers', 'ERROR'), ('fails', 'PASS')])
+@pytest.mark.parametrize(('behaviour', 'limits', 'verdict'), [
+    pytest.param(
+        'lingers', {'timeouts': TimeoutsConfig(reviewer=12.0, working_idle_secs=12.0)}, 'ERROR',
+        marks=pytest.mark.timing(reason='the reviewer timeout is the behaviour under test')),
+    ('fails', {}, 'PASS'),
+], ids=['lingers', 'fails'])
 async def test_the_reviewer_gate_judges_a_run_there_as_one_here(
-    remote_reviews: Any, behaviour: str, verdict: str,
+    remote_reviews: Any, behaviour: str, limits: dict[str, Any], verdict: str,
 ) -> None:
     """A timed-out reviewer's verdict may be of a partial pass; one that failed after it submitted is salvaged."""
-    scene: RemoteReviews = await remote_reviews(
-        timeouts=TimeoutsConfig(reviewer=12.0, working_idle_secs=12.0))
+    scene: RemoteReviews = await remote_reviews(**limits)
     scene.install_cli(**{behaviour: True})
 
     review = await scene.review()

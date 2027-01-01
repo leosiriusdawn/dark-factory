@@ -18,9 +18,11 @@ from shared.testing import drive_to
 from shared.transcript_archive import resolve_archive_root
 
 from orchestrator.agent_host_health import HostFailed
+from orchestrator.agent_ledger import AgentLedger, LedgerSnapshot, LedgerUnavailable
 from orchestrator.agent_protocol import Side
 from orchestrator.agent_qualification import qualified_by, workstation_runtime
 from orchestrator.agent_review_trial import ReviewTrial, TrialRefused, TrialReport
+from orchestrator.agent_trial_receipt import TrialReceipt
 from orchestrator.agents.roles import REVIEWER_COMPREHENSIVE
 from orchestrator.config import TimeoutsConfig, TranscriptArchiveConfig
 
@@ -35,11 +37,11 @@ pytestmark = [
 ROLE = REVIEWER_COMPREHENSIVE.name
 
 
-def _trial(scene: RemoteReviews) -> ReviewTrial:
+def _trial(scene: RemoteReviews, ledger: type[AgentLedger] = AgentLedger) -> ReviewTrial:
     gate = scene.workflow.usage_gate
     assert gate is not None
     return ReviewTrial(
-        ledger=scene.ledger, usage_gate=gate, cost_store=scene.store, config=scene.config,
+        ledger=ledger(scene.ledger.db_path, policy=scene.ledger.policy), usage_gate=gate, cost_store=scene.store, config=scene.config,
         deployed_sha=scene.host.deployed, code_checkout=scene.host.factory, env=scene.host.environ)
 
 
@@ -129,6 +131,7 @@ async def test_it_is_given_a_change_like_a_tasks_and_a_cap_is_tried_again_there(
 
     assert report.qualified, report.detail
     assert report.account == 'max-b'
+    assert (report.cost_usd, report.attempts, report.spent_usd) == (0.25, 2, 0.5)
     first, second = scene.runs_in(log)
     assert '--resume' not in second['argv']
     assert first['argv'] != second['argv']
@@ -153,11 +156,56 @@ async def test_when_every_account_is_capped_by_the_run_it_reports_what_that_spen
     assert [(row['role'], row['cost_usd']) for row in rows] == [('agent_trial', 0.25)] * 2
     assert (report.request_id, report.account, report.cost_usd) == (
         rows[-1]['attempt_request_id'], rows[-1]['account_name'], 0.25)
+    assert (report.attempts, report.spent_usd) == (2, 0.5)
     assert report.verdict is None
     assert report.transcript is not None
     assert Path(report.transcript).name == f'{report.session_id}.jsonl'
     assert (await scene.ledger.snapshot()).trials == ()
     assert scene.runs_here() == []
+
+
+async def test_the_spend_of_a_capped_attempt_is_in_the_report_when_the_next_one_is_lost(untried: Any) -> None:
+    scene: RemoteReviews = await untried()
+    scene.install_cli(caps=1)
+    scene.host.workers.plan([], *[[FrameFault(Side.WORKER, 'seal', Fate.CUT_BEFORE)]] * 3)
+
+    report = await _trial(scene).run(HOST_NAME, ROLE)
+
+    assert not report.qualified
+    assert 'unresolved' in report.detail
+    assert (report.request_id, report.cost_usd) == (None, None)
+    assert (report.attempts, report.spent_usd) == (1, 0.25)
+    assert 'spent: 0.25 USD in 1 attempt(s)' in report.render()
+
+
+class _CannotKeepAReceipt(AgentLedger):
+    async def record_trial(self, receipt: TrialReceipt) -> None:
+        raise LedgerUnavailable(self.db_path, 'the disk is full')
+
+
+class _CannotBeReadAfterTheRun(AgentLedger):
+    async def snapshot(self) -> LedgerSnapshot:
+        snapshot = await super().snapshot()
+        if any(not attempt.is_active for attempt in snapshot.attempts):
+            raise LedgerUnavailable(self.db_path, 'the disk is full')
+        return snapshot
+
+
+@pytest.mark.parametrize('ledger', [_CannotKeepAReceipt, _CannotBeReadAfterTheRun])
+async def test_a_journal_that_fails_after_the_run_costs_the_receipt_and_not_the_report(
+    untried: Any, ledger: type[AgentLedger],
+) -> None:
+    scene: RemoteReviews = await untried()
+
+    report = await _trial(scene, ledger).run(HOST_NAME, ROLE)
+
+    assert not report.qualified
+    for named in ('passed', 'journal', 'the disk is full'):
+        assert named in report.detail
+    [row] = scene.rows()
+    assert (report.request_id, report.account, report.verdict) == (row['attempt_request_id'], 'max-a', 'PASS')
+    assert (report.cost_usd, report.attempts, report.spent_usd) == (0.25, 1, 0.25)
+    assert (await scene.ledger.snapshot()).trials == ()
 
 
 def _removes_a_tool(scene: RemoteReviews) -> None:
@@ -168,16 +216,19 @@ def _cuts_the_line(scene: RemoteReviews) -> None:
     scene.host.workers.plan([FrameFault(Side.WORKER, 'seal', Fate.CUT_BEFORE)] * 3)
 
 
-@pytest.mark.parametrize(('behaviour', 'mishap', 'named'), [
-    ({'submits': False}, None, 'verdict'),
-    ({'lingers': True}, None, 'timed out'),
-    ({}, _removes_a_tool, 'sometool'),
-    ({}, _cuts_the_line, 'unresolved'),
+@pytest.mark.parametrize(('behaviour', 'limits', 'mishap', 'named'), [
+    ({'submits': False}, {}, None, 'verdict'),
+    pytest.param(
+        {'lingers': True}, {'timeouts': TimeoutsConfig(reviewer=12.0, working_idle_secs=12.0)}, None, 'timed out',
+        marks=pytest.mark.timing(reason='the reviewer timeout is the behaviour under test')),
+    ({}, {}, _removes_a_tool, 'sometool'),
+    ({}, {}, _cuts_the_line, 'unresolved'),
 ], ids=['no verdict', 'timed out', 'not ready', 'connection lost'])
 async def test_one_that_fails_says_why_and_qualifies_nothing(
-    untried: Any, behaviour: dict[str, Any], mishap: Callable[[RemoteReviews], None] | None, named: str,
+    untried: Any, behaviour: dict[str, Any], limits: dict[str, Any],
+    mishap: Callable[[RemoteReviews], None] | None, named: str,
 ) -> None:
-    scene: RemoteReviews = await untried(timeouts=TimeoutsConfig(reviewer=12.0, working_idle_secs=12.0))
+    scene: RemoteReviews = await untried(**limits)
     scene.install_cli(**behaviour)
     if mishap is not None:
         mishap(scene)
@@ -240,20 +291,14 @@ async def test_what_cannot_succeed_is_refused_before_any_contact(
 async def test_a_receipt_is_for_the_runtime_the_trial_ran_under(untried: Any) -> None:
     scene: RemoteReviews = await untried()
     before = workstation_runtime(scene.host.approved, scene.host.environ)
-    trial = _trial(scene)
-    # The record of the receipt is the last thing a trial does, so a change made there comes after the run.
-    recorded = scene.ledger.record_trial
 
-    class Ledger(type(scene.ledger)):
-        async def record_trial(self, receipt: Any) -> None:
+    class Ledger(AgentLedger):
+        async def record_trial(self, receipt: TrialReceipt) -> None:
+            # The record of the receipt is the last thing a trial does, so this change comes after the run.
             (scene.host.approved / 'CLAUDE.md').write_text('be better\n')
-            await recorded(receipt)
-    trial = ReviewTrial(
-        ledger=Ledger(scene.ledger.db_path, policy=scene.ledger.policy), usage_gate=trial.usage_gate,
-        cost_store=scene.store, config=scene.config, deployed_sha=scene.host.deployed,
-        code_checkout=scene.host.factory, env=scene.host.environ)
+            await super().record_trial(receipt)
 
-    assert (await trial.run(HOST_NAME, ROLE)).qualified
+    assert (await _trial(scene, Ledger).run(HOST_NAME, ROLE)).qualified
 
     [receipt] = (await scene.ledger.snapshot()).trials
     assert receipt.runtime == before

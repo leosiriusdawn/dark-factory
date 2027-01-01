@@ -33,6 +33,7 @@ from _fake_ssh import CONNECT_REFUSED
 from _poll_responsive import poll_responsive
 from escalation.models import Escalation, Sentinel
 from escalation.queue import EscalationQueue
+from shared.cli_result import AgentResult
 
 from orchestrator.agent_attempt_state import (
     BEFORE_START_INTENT,
@@ -55,7 +56,7 @@ from orchestrator.agent_attempt_state import (
 from orchestrator.agent_charges import AttemptCharges
 from orchestrator.agent_host_health import HostFailed, HostRechecked, HostSucceeded
 from orchestrator.agent_ledger import AgentLedger, Applied, LedgerUnavailable
-from orchestrator.agent_protocol import OutputKind, Phase, RequestRef, Side
+from orchestrator.agent_protocol import Completed, OutputKind, Phase, RequestRef, Side
 from orchestrator.agent_recovery import (
     AbandonOrder,
     AgentRecovery,
@@ -619,6 +620,23 @@ class TestTheProductionPublisher:
         await scene.recovery(publisher=reviews.publisher()).abandon(running.ref, _order())
         [row] = reviews.rows()
         assert (row['attempt_request_id'], row['cost_usd'], row['cost_known']) == (str(running.ref.request_id), 0.0, 0)
+
+    @pytest.mark.parametrize('readable', [True, False])
+    async def test_charges_an_abandoned_attempt_for_the_result_that_is_stored_here(
+        self, scene: RecoveryScene, reviews: ReviewScene, readable: bool,
+    ) -> None:
+        scene.rig.worker.sealed_as = {
+            'outcome': Completed(result=AgentResult(success=True, output='done', cost_usd=0.42))}
+        record, result = await reviews.stored()
+        if not readable:
+            result.files(OutputKind.VERDICT)[0].path.unlink()
+
+        report = await scene.recovery(publisher=reviews.publisher()).abandon(record.ref, _order())
+
+        assert report.state == 'abandoned'
+        [row] = reviews.rows()
+        assert row['attempt_request_id'] == str(record.ref.request_id)
+        assert (row['cost_usd'], row['cost_known']) == ((0.42, 1) if readable else (0.0, 0))
 
     async def test_leaves_the_charge_of_an_abandoned_attempt_as_it_is(
         self, scene: RecoveryScene, reviews: ReviewScene,
