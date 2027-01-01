@@ -88,7 +88,9 @@ CREATE TABLE IF NOT EXISTS invocations (
     cpu_stall_some_usec    INTEGER,
     memory_stall_some_usec INTEGER,
     memory_stall_full_usec INTEGER,
-    io_stall_some_usec     INTEGER
+    io_stall_some_usec     INTEGER,
+    attempt_request_id     TEXT,
+    cost_known             INTEGER NOT NULL DEFAULT 1
 );
 
 CREATE INDEX IF NOT EXISTS idx_inv_project
@@ -144,6 +146,15 @@ _ADDED_INVOCATION_COLUMNS: tuple[tuple[str, str], ...] = (
     ('sysprompt_sha', 'TEXT'),
     *ATTEMPT_COLUMNS,
     *RESOURCE_COLUMNS,
+    ('attempt_request_id', 'TEXT'),
+    ('cost_known', 'INTEGER NOT NULL DEFAULT 1'),
+)
+
+# Applied after the column migration, not in _SCHEMA: the table of an existing
+# DB lacks the column while _SCHEMA runs.
+_ONE_ROW_PER_REMOTE_ATTEMPT_SQL = (
+    'CREATE UNIQUE INDEX IF NOT EXISTS idx_inv_attempt_request '
+    'ON invocations(attempt_request_id) WHERE attempt_request_id IS NOT NULL'
 )
 
 # The INSERT's column list: one tuple, so its placeholders cannot drift from it.
@@ -155,7 +166,9 @@ _INVOCATION_INSERT_COLUMNS: tuple[str, ...] = (
 )
 _INVOCATION_INSERT_SQL = (
     f'INSERT INTO invocations ({", ".join(_INVOCATION_INSERT_COLUMNS)}) '
-    f'VALUES ({", ".join("?" * len(_INVOCATION_INSERT_COLUMNS))})'
+    f'VALUES ({", ".join("?" * len(_INVOCATION_INSERT_COLUMNS))}) '
+    'ON CONFLICT(attempt_request_id) WHERE attempt_request_id IS NOT NULL '
+    'DO UPDATE SET returned = MAX(returned, excluded.returned)'
 )
 
 
@@ -210,6 +223,22 @@ def _checked_attempt(*, invocation_id: str | None, attempt: int, returned: bool)
             'invocations row would contradict itself: invocation_id=None with '
             f'attempt={attempt!r}, returned={returned!r}; an attempt other than a '
             'returned first one needs an invocation_id linking it to its call'
+        )
+
+
+def _checked_charge(
+    *, attempt_request_id: str | None, cost_known: bool, cost_usd: float,
+) -> None:
+    """Refuse a receipt that names no attempt, and an unknown cost that carries a value."""
+    if attempt_request_id is not None and not attempt_request_id:
+        raise ValueError(
+            f'invocations row would carry an invalid receipt: attempt_request_id='
+            f'{attempt_request_id!r}; it must be None or a non-empty str'
+        )
+    if not cost_known and cost_usd != 0.0:
+        raise ValueError(
+            f'invocations row would contradict itself: cost_known={cost_known!r} with '
+            f'cost_usd={cost_usd!r}; an unknown cost is stored as 0.0'
         )
 
 
@@ -306,6 +335,7 @@ class CostStore(AsyncSqliteBase):
         await super().open()
         try:
             await self._migrate_invocations_columns()
+            await self._execute(_ONE_ROW_PER_REMOTE_ATTEMPT_SQL, ())
         except BaseException:
             await self.close()
             raise
@@ -316,7 +346,8 @@ class CostStore(AsyncSqliteBase):
         Additive only: one ``ALTER TABLE ... ADD COLUMN`` per missing column.
         Idempotent, and a no-op on a fresh DB.  Pre-existing rows read NULL for
         the new nullable columns, meaning "not recorded", and 1 for
-        ``attempt`` and ``returned``: each was its call's only attempt.  No ``PRAGMA user_version``
+        ``attempt`` and ``returned`` (each was its call's only attempt) and for
+        ``cost_known``.  No ``PRAGMA user_version``
         ladder, per the rule in ``shared/src/shared/sqlite_column_migration.py``.
         Each ALTER commits itself on the autocommit connection.
         """
@@ -361,6 +392,8 @@ class CostStore(AsyncSqliteBase):
         attempt: int = 1,
         returned: bool = True,
         resources: AttemptResources | None = None,
+        attempt_request_id: str | None = None,
+        cost_known: bool = True,
     ) -> None:
         """Insert one row into the invocations table: one attempt of one invocation.
 
@@ -409,9 +442,22 @@ class CostStore(AsyncSqliteBase):
         None stores NULLs, meaning no placement was attempted (fused-memory's
         rows, for example).  A value that is not an ``AttemptResources``
         raises TypeError before anything is inserted.
+
+        ``attempt_request_id`` is the request id of the journaled attempt on
+        another machine that was spent, and the receipt of its charge; None
+        for a run on this machine.  One row exists per request id: a later
+        write of the same one only raises ``returned`` and keeps every other
+        column, so the first writer's cost stands.
+
+        ``cost_known`` is False when nobody can say what the attempt spent.
+        ``cost_usd`` must then be 0.0, which alone would read as a measured
+        zero.  See :func:`_checked_charge`.
         """
         reason = _checked_cap_reason(capped=capped, capped_reason=capped_reason)
         _checked_attempt(invocation_id=invocation_id, attempt=attempt, returned=returned)
+        _checked_charge(
+            attempt_request_id=attempt_request_id, cost_known=cost_known, cost_usd=cost_usd,
+        )
         billing = None if billing_mode is None else BillingMode(billing_mode)
         resource_values = resource_column_values(resources)
         await self._execute(
@@ -442,6 +488,8 @@ class CostStore(AsyncSqliteBase):
                 attempt,
                 int(returned),
                 *resource_values,
+                attempt_request_id,
+                int(cost_known),
             ),
         )
 
@@ -458,6 +506,13 @@ class CostStore(AsyncSqliteBase):
         )
 
     # -- public read API ------------------------------------------------------
+
+    async def attempt_is_charged(self, attempt_request_id: str) -> bool:
+        """Whether a cost row holds *attempt_request_id*, whoever wrote it."""
+        rows = await self._require_conn().execute_fetchall(
+            'SELECT 1 FROM invocations WHERE attempt_request_id = ?', (attempt_request_id,),
+        )
+        return bool(list(rows))
 
     async def cost_totals_in_window(
         self,
