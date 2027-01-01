@@ -279,6 +279,8 @@ if TYPE_CHECKING:
     # the real one at startup), so it needs only the type.
     from escalation.queue import EscalationQueue
 
+    from orchestrator.agent_attempt_decision import TaskFences
+
 # Geometric emission schedule for per-task diagnostics that can repeat every
 # tick: task_skipped and reservation_install_blocked.  Emitting only at these
 # counts keeps the event store from flooding for tasks that perpetually lose a
@@ -754,6 +756,11 @@ class SchedulerCallbacks:
 
     ``halted_lane_merge_waiter(task_id)`` is the merge lane's answer to "does
     this lock holder's merge request wait in a halted lane" (task 12013).
+
+    ``remote_attempt_fences()`` names every task an unresolved remote attempt
+    holds (``orchestrator/src/orchestrator/agent_recovery.py::AgentRecovery.fences``).
+    Unlike the gates beside it, it fails closed: without an answer no agent
+    task is dispatched, because a wrong one runs a second writer (task 15641).
     """
 
     on_park_stop_trip: Callable[[ParkStopTripFacts], None] | None = None
@@ -775,6 +782,7 @@ class SchedulerCallbacks:
     api_dispatch_throttle: Callable[[], bool] | None = None
     api_deferring_tasks: Callable[[], AbstractSet[str]] | None = None
     halted_lane_merge_waiter: Callable[[str], HaltedLaneWaiter | None] | None = None
+    remote_attempt_fences: Callable[[], Awaitable[TaskFences]] | None = None
 
 
 _ConsultSnapshotT = TypeVar('_ConsultSnapshotT')
@@ -1423,6 +1431,7 @@ class Scheduler:
         'landed_outbox_gate',
         'already_landed_gate',
         'auto_eval_pair_gate',
+        'remote_attempt_fence',
         'starvation',
         'empty_candidate_gate',
         'psi_gate',
@@ -2044,6 +2053,8 @@ class Scheduler:
         # for the CURRENT latch engagement.  Reset to False whenever the latch
         # re-engages after a resolve.
         self._warm_base_l2_promoted: bool = False
+        # The tasks the last tick withheld for a remote attempt, and why (task 15641).
+        self._withheld_for_remote_attempts: dict[str, str] = {}
         # Injected async hook installed by the Harness — the landed-outbox
         # consult-before-dispatch gate (task 2156, W1 δ — PRD
         # merge-queue-reliability §8.2 SD-1, boundary B5).  Signature:
@@ -7570,6 +7581,35 @@ class Scheduler:
         if withheld:
             ctx.gated_ids |= withheld
             ctx.candidates = [t for t in ctx.candidates if str(t.get('id', '')) not in withheld]
+        return _CONTINUE
+
+    async def _phase_remote_attempt_fence(self, ctx: TickContext) -> object:
+        """Withhold every agent task an unresolved remote attempt holds.
+
+        Reads: ``ctx.candidates``. Writes: ``ctx.gated_ids`` (unioned),
+        ``ctx.candidates`` (filtered). Reads the fences once per tick. A
+        consult that raises withholds every agent task of this tick and never
+        aborts it. Deterministic tasks never have an agent attempt, so they
+        are exempt. Always continues.
+        """
+        hook = self._callbacks.remote_attempt_fences
+        if hook is None:
+            return _CONTINUE
+        agent_tasks = [str(t.get('id', '')) for t in ctx.candidates if not self.is_deterministic(t)]
+        try:
+            fences = await hook()
+            held = {tid: decision.detail for tid in agent_tasks if (decision := fences.on(tid)) is not None}
+        except Exception as error:
+            logger.exception('The remote attempt fences could not be read: no agent task is dispatched this tick')
+            held = {tid: f'the fences could not be read: {error}' for tid in agent_tasks}
+        for tid in held.keys() - self._withheld_for_remote_attempts.keys():
+            logger.warning('Task %s is withheld for its remote attempt: %s', tid, held[tid])
+        for tid in self._withheld_for_remote_attempts.keys() - held.keys():
+            logger.info('Task %s is no longer withheld for a remote attempt', tid)
+        self._withheld_for_remote_attempts = held
+        if held:
+            ctx.gated_ids |= held.keys()
+            ctx.candidates = [t for t in ctx.candidates if str(t.get('id', '')) not in held]
         return _CONTINUE
 
     async def _phase_starvation(self, ctx: TickContext) -> object:

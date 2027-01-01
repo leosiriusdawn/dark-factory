@@ -201,7 +201,7 @@ ENTRIES: Entries = (
         '_prev_overrides_snapshot', '_psi_degradation_logged_at', '_recovery_queue_absent_emitted', '_snapshot_guard_warned',
         '_streak_delivered_check_error', '_streak_delivered_hold', '_streak_fm_read_failure', '_streak_hold',
         '_streak_local_backfill', '_streak_milestone_malformed', '_streak_park_install_blocked',
-        '_warm_base_hard_down_since', '_warm_base_l2_promoted'), OBSERVED),
+        '_warm_base_hard_down_since', '_warm_base_l2_promoted', '_withheld_for_remote_attempts'), OBSERVED),
     *_held('scheduler.py', 'Scheduler', ('_last_tick_reserve_hold',), LAST_TICK_ANSWER),
     *_held('scheduler.py', 'Scheduler', ('_restored_holds',), Rebuilt(HOLD_ROWS, RestartTest(
         RECOVERED_HOLDS, 'TestOneStatusRuleForAStampOwnedHold::test_across_a_restart'))),
