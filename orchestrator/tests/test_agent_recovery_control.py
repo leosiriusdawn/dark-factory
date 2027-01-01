@@ -103,9 +103,12 @@ async def _held(config: OrchestratorConfig) -> AttemptRecord:
 
 
 class TestWhileTheServiceIsStopped:
+    @pytest.mark.parametrize('archives', [
+        True, pytest.param(False, marks=pytest.mark.defect('review:15642:a85d541aabc5'))])
     def test_a_stored_result_is_published_charged_and_settled(
-        self, config: OrchestratorConfig, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+        self, config: OrchestratorConfig, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, archives: bool,
     ) -> None:
+        config.transcript_archive.enabled = archives
         install_fake_ssh(tmp_path / 'ssh', monkeypatch)
         record = asyncio.run(review_left_stored(
             AgentLedger(agent_attempts_db(config.project_root)), agent_results_dir(config.project_root),
@@ -115,7 +118,7 @@ class TestWhileTheServiceIsStopped:
 
         assert (report.resolved, report.state) == (True, AttemptState.SETTLED.value)
         archive = resolve_archive_root(config.project_root, config.transcript_archive.root)
-        assert durable_archive_path(archive, '42', str(record.session_id)) is not None
+        assert (durable_archive_path(archive, '42', str(record.session_id)) is not None) is archives
 
         async def charged() -> bool:
             async with CostStore(runs_db(config.project_root)) as store:

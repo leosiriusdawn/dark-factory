@@ -40,8 +40,11 @@ from _startup_harness import (
 )
 from escalation.models import Escalation
 from escalation.queue import EscalationQueue
+from shared.config_dir import CONFIG_DIR_PREFIX
 from shared.cost_store import CostStore
 from shared.project_layout import agent_attempts_db, agent_results_dir, runs_db
+from shared.transcript import transcript_exists
+from shared.transcript_archive import durable_archive_path, resolve_archive_root
 from shared.usage_gate import UsageGate
 
 from orchestrator.agent_attempt_state import (
@@ -229,8 +232,11 @@ async def test_a_lost_host_leaves_the_task_blocked_with_one_escalation_and_its_w
     assert made.path.exists()
 
 
-async def test_a_stored_review_of_a_dead_process_is_published_into_its_worktree(site: _Site) -> None:
+@pytest.mark.parametrize('archives', [
+    True, pytest.param(False, marks=pytest.mark.defect('review:15642:a85d541aabc5'))])
+async def test_a_stored_review_of_a_dead_process_is_published_into_its_worktree(site: _Site, archives: bool) -> None:
     h = site.harness()
+    h.config.transcript_archive.enabled = archives
     made = await h.git_ops.create_worktree('42')
     assert isinstance(made, WorktreeInfo)
     artifacts = TaskArtifacts.for_task(made.path, '42')
@@ -249,6 +255,10 @@ async def test_a_stored_review_of_a_dead_process_is_published_into_its_worktree(
     verdict = artifacts.read_verdict(ROLE)
     assert verdict is not None
     assert verdict['verdict'] == 'PASS'
+    session_id = str(left.session_id)
+    assert transcript_exists(made.path / '.task' / f'{CONFIG_DIR_PREFIX}42', session_id)
+    archive = resolve_archive_root(site.root, h.config.transcript_archive.root)
+    assert (durable_archive_path(archive, '42', session_id) is not None) is archives
 
 
 async def test_every_workflow_gets_this_harness_way_to_the_agent_hosts(site: _Site) -> None:

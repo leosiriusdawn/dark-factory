@@ -15,13 +15,14 @@ from _remote_review_scene import RemoteReviews, remote_reviews
 from _scene_git import git
 from shared.account_state import AccountPhase
 from shared.testing import drive_to
+from shared.transcript_archive import resolve_archive_root
 
 from orchestrator.agent_host_health import HostFailed
 from orchestrator.agent_protocol import Side
 from orchestrator.agent_qualification import qualified_by, workstation_runtime
 from orchestrator.agent_review_trial import ReviewTrial, TrialRefused, TrialReport
 from orchestrator.agents.roles import REVIEWER_COMPREHENSIVE
-from orchestrator.config import TimeoutsConfig
+from orchestrator.config import TimeoutsConfig, TranscriptArchiveConfig
 
 __all__ = ['remote_reviews']
 
@@ -102,6 +103,19 @@ async def test_a_disabled_host_that_passes_is_qualified_and_nothing_is_left(
     scene.workflow._agent_dispatch = scene.dispatch()
     assert (await scene.review())['verdict'] == 'PASS'
     assert scene.runs_here() == []
+
+
+@pytest.mark.defect('review:15642:a85d541aabc5')
+async def test_while_archival_is_off_it_qualifies_and_names_no_transcript(untried: Any) -> None:
+    scene: RemoteReviews = await untried(transcript_archive=TranscriptArchiveConfig(enabled=False))
+
+    report = await _trial(scene).run(HOST_NAME, ROLE)
+
+    assert report.qualified, report.detail
+    assert report.transcript is None
+    assert 'transcript' not in report.render()
+    archive = resolve_archive_root(scene.project, scene.config.transcript_archive.root)
+    assert list(archive.rglob('*.jsonl')) == []
 
 
 async def test_it_is_given_a_change_like_a_tasks_and_a_cap_is_tried_again_there(

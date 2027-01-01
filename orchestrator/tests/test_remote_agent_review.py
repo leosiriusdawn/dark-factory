@@ -17,8 +17,10 @@ from _landlock_required import LANDLOCK_SKIP_REASON, skip_without_landlock
 from _poll_responsive import poll_responsive
 from _remote_review_scene import CREDENTIALS, RemoteReviews, remote_reviews
 from _scene_git import git
+from shared.config_dir import CONFIG_DIR_PREFIX
 from shared.cost_store import CostStore
 from shared.run_events import EventType
+from shared.transcript import transcript_exists
 
 from orchestrator.agent_attempt_state import AttemptState
 from orchestrator.agent_placement_view import AgentPlacement
@@ -63,6 +65,27 @@ async def test_the_workers_verdict_is_the_review(remote_reviews: Any) -> None:
         address = central.removeprefix('http://').removesuffix('/mcp')
         for what in ('argv', 'mcp_config', 'environment'):
             assert address not in str(run[what]), what
+
+
+@pytest.mark.defect('review:15642:a85d541aabc5')
+async def test_a_review_that_arrives_after_archival_was_switched_off_is_not_archived(
+    remote_reviews: Any, tmp_path: Path,
+) -> None:
+    scene: RemoteReviews = await remote_reviews()
+    scene.install_cli(waits_for=tmp_path / 'go on')
+
+    reviewing = asyncio.create_task(scene.review())
+    await poll_responsive(scene.runs_there, label='the reviewer to start there')
+    scene.config.transcript_archive.enabled = False
+    (tmp_path / 'go on').touch()
+    review = await reviewing
+
+    assert review['verdict'] == 'PASS'
+    [attempt] = await scene.attempts()
+    assert attempt.state is AttemptState.SETTLED
+    session_id = str(attempt.session_id)
+    assert transcript_exists(scene.lane / '.task' / f'{CONFIG_DIR_PREFIX}42', session_id)
+    assert scene.archived(session_id) is None
 
 
 async def test_uncommitted_work_keeps_the_review_here(remote_reviews: Any) -> None:

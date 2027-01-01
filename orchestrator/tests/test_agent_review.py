@@ -49,21 +49,29 @@ def _leaves(**changed: bytes | None) -> Callable[[AgentAttemptSpec], Mapping[str
     return left
 
 
-async def _deliver(reviews: ReviewScene, record: AttemptRecord, result: CollectedAttempt):
-    into = workspace_of_task(reviews.worktree_base, REVIEWED_TASK, archive_root=reviews.archive_root)
+#: Whether transcripts are archived, as an argument of a test.
+ARCHIVES = [True, pytest.param(False, marks=pytest.mark.defect('review:15642:a85d541aabc5'))]
+
+
+async def _deliver(reviews: ReviewScene, record: AttemptRecord, result: CollectedAttempt, *, archives: bool = True):
+    into = workspace_of_task(
+        reviews.worktree_base, REVIEWED_TASK, archive_root=reviews.archive_root if archives else None)
     return await reviews.publisher().deliver(record, result, into, by=Owner.WORKFLOW)
 
 
 class TestDelivering:
-    async def test_everything_is_where_a_run_here_would_have_left_it(self, reviews: ReviewScene) -> None:
+    @pytest.mark.parametrize('archives', ARCHIVES)
+    async def test_everything_is_where_a_run_here_would_have_left_it(
+        self, reviews: ReviewScene, archives: bool,
+    ) -> None:
         record, result = await reviews.stored()
 
-        delivered = await _deliver(reviews, record, result)
+        delivered = await _deliver(reviews, record, result, archives=archives)
 
         assert (delivered.withheld, delivered.transcript_missing) == (None, None)
         assert reviews.artifacts.read_verdict(ROLE) == json.loads(VERDICT)
         assert transcript_exists(reviews.config_dir, str(record.session_id))
-        assert reviews.archived(record) is not None
+        assert (reviews.archived(record) is not None) is archives
         for filed in (1, 0):
             assert (await asyncio.to_thread(deliver_markup_outbox, reviews.artifacts)).filed == filed
         [leaked] = reviews.leaked()
@@ -196,6 +204,20 @@ class TestRecovering:
         assert reviews.archived(record) is not None
         assert reviews.artifacts.read_verdict(ROLE) is None
         assert reviews.leaked() == []
+        await self._assert_settled(reviews, record)
+
+    @pytest.mark.defect('review:15642:a85d541aabc5')
+    async def test_without_the_checkout_and_the_archive_only_charges(self, reviews: ReviewScene) -> None:
+        record, result = await self._lost(reviews)
+        reviews.remove_the_checkout()
+        stored = sorted(result.directory.rglob('*'))
+
+        await reviews.publisher(workspace_of=lambda task_id: workspace_of_task(
+            reviews.worktree_base, task_id, archive_root=None)).publish(record, result)
+
+        assert not reviews.checkout.exists()
+        assert reviews.archived(record) is None
+        assert sorted(result.directory.rglob('*')) == stored
         await self._assert_settled(reviews, record)
 
     @pytest.mark.parametrize('dies', ['before the charge', 'after the charge', 'after the settlement'])
