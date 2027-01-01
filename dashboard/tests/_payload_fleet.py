@@ -189,8 +189,9 @@ class FleetCensus:
     * memory-graphs (1,722): 17 operations hourly; the journal's counts are
       five digits a bucket live, a few rows here, a difference of bytes.
 
-    The burndown history is the exception: the fleet serves its projected
-    full-window plateau, not live. Re-measured live on 2026-11-20 by task
+    The burndown history is one exception, and the memory-eval run depths
+    below are the other: the fleet serves its projected full-window plateau,
+    not live. Re-measured live on 2026-11-20 by task
     10258, it was 798,490 bytes at ``window=90d`` with the rows' in-progress
     split stripped: 12 projects, 24,179 MEASURED rows over a union of 2,750
     labels spanning 61.6 of the 90 days; the payload scales with the row
@@ -249,12 +250,14 @@ class FleetCensus:
     110 items are grandfathered, the rest pass. The fleet seeds these beside
     the dual escalation tree's own eval, under distinct eval ids.
 
-    The run depths were re-counted live on 2026-12-14 (task 13885),
-    superseding task 10137's 6, 5, 2 and 5: e1 holds 33 metrics runs, e4 31,
-    e6 28 and e7 32, one a day, and the trend term grows about 1.7 KB per
-    run. Live served 102,250 bytes and the fleet serves 88,116: live also
-    holds a link-heal eval (8 metric rows over 24 runs, 8,402 bytes), which
-    the fleet does not seed.
+    The memory-eval run depths are the other exception: every eval is seeded
+    at a full trend window, not at live's depth. Live on 2027-01-01 14:43Z
+    (task 14013) held 49 (e1), 47 (e4), 44 (e6) and 48 (e7) runs and served
+    81,290 bytes, projected to plateau at 106,143 once every window is full,
+    around 2027-02-20. The budget must hold that plateau. The fleet serves
+    74,933, short of it because live also holds a link-heal eval (8 metric
+    rows over 40 runs, 5,607 bytes), which the fleet does not seed, and 124
+    e4 tripwire items to the 76 seeded here.
 
     The live merge queue's verify hosts were read on 2026-12-20 (task 10758)
     from df's get_merge_queue reply committed as
@@ -293,6 +296,9 @@ class FleetCensus:
     memory_evals: tuple[MemoryEvalShape, ...]
     runless_memory_evals: int
 
+
+_FULL_TREND_RUNS = 90
+"""A full window of ``dashboard/src/dashboard/data/memory_evals.py::_TREND_RUN_CAP``, which the ``/memory-evals`` budget is sized for."""
 
 CENSUS = FleetCensus(
     roots=(
@@ -436,19 +442,19 @@ CENSUS = FleetCensus(
     quality=QualityShape(landings=5317, modules=569, snapshot_diff_chars=470_807),
     memory_evals=(
         MemoryEvalShape(
-            'e1-retrieval-fleet', window_metrics=5, tripwire_items=34, runs=33,
+            'e1-retrieval-fleet', window_metrics=5, tripwire_items=34, runs=_FULL_TREND_RUNS,
             item_key_len=31, detail_len=56, corpus_counts=17,
         ),
         MemoryEvalShape(
-            'e4-staleness-fleet', window_metrics=4, tripwire_items=76, runs=31,
+            'e4-staleness-fleet', window_metrics=4, tripwire_items=76, runs=_FULL_TREND_RUNS,
             item_key_len=27, detail_len=89, corpus_counts=30,
         ),
         MemoryEvalShape(
-            'e6-corpus-health-fleet', window_metrics=44, tripwire_items=0, runs=28,
+            'e6-corpus-health-fleet', window_metrics=44, tripwire_items=0, runs=_FULL_TREND_RUNS,
             item_key_len=0, detail_len=80, corpus_counts=3,
         ),
         MemoryEvalShape(
-            'e7-write-after-miss-fleet', window_metrics=1, tripwire_items=0, runs=32,
+            'e7-write-after-miss-fleet', window_metrics=1, tripwire_items=0, runs=_FULL_TREND_RUNS,
             item_key_len=0, detail_len=54, corpus_counts=16,
         ),
     ),
