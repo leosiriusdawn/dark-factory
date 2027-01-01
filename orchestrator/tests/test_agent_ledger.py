@@ -14,14 +14,17 @@ from typing import Any
 
 import pytest
 from _agent_attempt_fakes import (
+    APPLIED,
     CLAIMANT,
     EFFECT,
+    GIVE_UP,
     LOST,
     NOW,
     PLAN,
     POLICY,
     PROJECT,
     TASK,
+    UNREACHABLE,
     WallClock,
     attempt_spec,
     binding,
@@ -267,6 +270,21 @@ class TestApplying:
         wrong = workspace_ready(reserved_only, spec_digest='0' * 64)
         assert await _refusal(journal.open().apply(reserved_only.ref, wrong, by=Owner.WORKFLOW)) is Refusal.MISMATCH
         assert await journal.open().attempt(reserved_only.ref) == reserved_only
+
+    async def test_events_that_belong_together_are_taken_together_or_not_at_all(self, journal: _Journal) -> None:
+        running = await journal.attempt_in(S.RUNNING)
+        ledger = journal.open()
+        before = (await ledger.apply(running.ref, EFFECT, by=Owner.WORKFLOW)).record
+        prelude = [(LOST, Owner.RECOVERY), (UNREACHABLE, Owner.RECOVERY), (APPLIED, Owner.OPERATOR)]
+        unproven = GIVE_UP.model_copy(update={'termination': None})
+
+        refused = ledger.apply_all(running.ref, [*prelude, (unproven, Owner.OPERATOR)])
+        assert await _refusal(refused) is Refusal.UNPROVEN
+        assert await journal.open().attempt(running.ref) == before
+
+        applied = await ledger.apply_all(running.ref, [*prelude, (GIVE_UP, Owner.OPERATOR)])
+        assert (applied.changed, applied.record.state) == (True, S.ABANDONED)
+        assert await journal.open().attempt(running.ref) == applied.record
 
 
 class TestTheSnapshot:

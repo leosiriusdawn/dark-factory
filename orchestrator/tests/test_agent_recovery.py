@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from _agent_attempt_fakes import CLAIMANT, EFFECT, PLAN
+from _agent_attempt_fakes import APPLIED, CLAIMANT, EFFECT, PLAN
 from _agent_frame_relay import Fate, FrameFault
 from _agent_recovery_rig import (
     LOST_SEAL,
@@ -648,8 +648,41 @@ class TestAnOperatorGivesUp:
         assert report.state == 'abandoned'
         assert (await scene.again(other)).remote_copy is RemoteCopy.REAPED
 
+    @pytest.mark.defect('review:15641:0bb2ea5cf017')
     async def test_never_what_a_live_workflow_drives(self, scene: RecoveryScene) -> None:
         running = await scene.journaled(S.RUNNING)
+        driven = (await scene.ledger.apply(running.ref, EFFECT, by=Owner.WORKFLOW)).record
         scene.live.add(CLAIMANT)
-        await _refused(scene.recovery().abandon(running.ref, _order()))
-        assert await scene.again(running) == running
+
+        refused = await _refused(scene.recovery().abandon(
+            running.ref, _order(effects={'call-1': EffectOutcome.NOT_APPLIED})))
+
+        assert refused.code is Refusal.NOT_OWNER
+        assert await scene.again(running) == driven
+        [effect] = (await scene.ledger.apply(running.ref, APPLIED, by=Owner.WORKFLOW)).record.effects
+        assert effect.outcome is EffectOutcome.APPLIED
+
+    @pytest.mark.defect('review:15641:0bb2ea5cf017')
+    @pytest.mark.parametrize('taken_over', [False, True], ids=['left', 'taken over'])
+    @pytest.mark.parametrize(('mistake', 'code'), [
+        ({'effects': {'call-1': EffectOutcome.APPLIED}, 'termination': None}, Refusal.UNPROVEN),
+        ({'effects': {'call-1': EffectOutcome.APPLIED, 'call-7': EffectOutcome.APPLIED}}, Refusal.MISMATCH),
+    ], ids=['no proof', 'a call nobody began'])
+    async def test_and_a_refused_order_can_be_corrected(
+        self, scene: RecoveryScene, mistake: dict[str, Any], code: Refusal, taken_over: bool,
+    ) -> None:
+        running = await scene.journaled(S.RUNNING)
+        await scene.ledger.apply(running.ref, EFFECT, by=Owner.WORKFLOW)
+        recovery = scene.recovery()
+        if taken_over:
+            await recovery.take_over()
+        before = await scene.again(running)
+
+        assert (await _refused(recovery.abandon(running.ref, _order(**mistake)))).code is code
+
+        assert await scene.again(running) == before
+        assert await recovery.launch_refusal('42') is not None
+        report = await recovery.abandon(running.ref, _order(effects={'call-1': EffectOutcome.NOT_APPLIED}))
+        assert report.state == 'abandoned'
+        [effect] = (await scene.again(running)).effects
+        assert effect.outcome is EffectOutcome.NOT_APPLIED
