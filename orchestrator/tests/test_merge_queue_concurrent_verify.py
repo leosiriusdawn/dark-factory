@@ -5253,7 +5253,7 @@ class TestRedispatchSpeculativeConservation:
     speculatively merges B against A's tentative commit and hands it to the
     verifier; dispatching B loses the remote to the modelled drift check and
     B parks on the redispatch park. When A's gate releases (A fails), the
-    dispatch-time dead-base check (INV-3, task 7250) re-merges B against
+    existing 'previous_failed' chain-invalidation path re-merges B against
     actual main (speculative -> False) and re-dispatches it; B's second
     local verify passes -> 'done'.
     """
@@ -5398,8 +5398,8 @@ class TestRedispatchSpeculativeConservation:
                 'item is parked on the redispatch park'
             )
 
-            # A fails -> the dispatch-time dead-base check (INV-3, task 7250)
-            # re-merges B against actual main and re-dispatches it.
+            # A fails -> the existing 'previous_failed' chain-invalidation
+            # path re-merges B against actual main and re-dispatches it.
             gate_a_release.set()
 
             outcome_a = await wait_responsive(
