@@ -1,7 +1,7 @@
 """The workstation's durable journal of remote attempts: who may change a task, across restarts.
 
 One SQLite file per project (``shared/src/shared/project_layout.py::agent_attempts_db``)
-holds one row per attempt and one per host. The ledger decides nothing about
+holds one row per attempt, one per host and one per trial that still stands. The ledger decides nothing about
 what an attempt or a host may do next: ``agent_attempt_state.py`` and
 ``agent_host_health.py`` do, and the ledger makes each answer durable before
 anybody acts on it. Any number of ledgers, in any number of processes, may
@@ -21,6 +21,7 @@ Contract: ``plans/remote-agent-workers-prd.md`` §4.
 from __future__ import annotations
 
 import asyncio
+import logging
 import sqlite3
 from collections.abc import Callable, Collection, Iterator, Sequence
 from contextlib import closing, contextmanager
@@ -37,6 +38,7 @@ from orchestrator.agent_attempt_decision import Decision, TaskFences, decide
 from orchestrator.agent_attempt_state import (
     AttemptEvent,
     AttemptRecord,
+    ChargeBasis,
     HostBinding,
     LeasePolicy,
     LeaseRefused,
@@ -46,14 +48,20 @@ from orchestrator.agent_attempt_state import (
 from orchestrator.agent_execution import AgentAttemptSpec, ProtocolIdentity
 from orchestrator.agent_host_health import BENCH_AFTER_FAILURES, HostHealth, HostObservation
 from orchestrator.agent_protocol import RequestRef, protocol_identity
+from orchestrator.agent_trial_receipt import TrialReceipt
 from orchestrator.file_mutex import exclusive
 from orchestrator.time_sources import resolve_wall_time_source
+
+logger = logging.getLogger(__name__)
 
 SCHEMA_VERSION: Final = 1
 """Raise it, and migrate, when a stored record changes in a way this code could not read back.
 
 A record embeds parts of ``agent_protocol.py`` and ``agent_execution.py``, so a change there can be one.
 ``orchestrator/tests/fixtures/agent_attempts_journal/`` keeps a journal of every version, to notice it.
+
+What a journal may lack is added without raising it, as the ``trials`` table was: an older controller refuses
+a journal of a higher version whole, and after a rollback every task would be fenced.
 """
 
 _SCHEMA: Final = (
@@ -76,6 +84,16 @@ _SCHEMA: Final = (
     f'PRAGMA user_version = {SCHEMA_VERSION}',
 )
 """``record`` and ``health`` are the facts. Every other column repeats one of them, for SQLite to enforce or look up."""
+
+_TRIALS: Final = """CREATE TABLE IF NOT EXISTS trials (
+    project_id  TEXT NOT NULL,
+    machine_id  TEXT NOT NULL,
+    principal   TEXT NOT NULL,
+    profile     TEXT NOT NULL,
+    receipt     TEXT NOT NULL,
+    PRIMARY KEY (project_id, machine_id, principal, profile)
+)"""
+"""Created by whoever writes a journal that lacks it, and absent for a reader until then."""
 
 
 class LedgerUnavailable(Exception):
@@ -123,6 +141,7 @@ class LedgerSnapshot:
     """In the order they were acquired."""
     unreadable: tuple[UnreadableAttempt, ...]
     hosts: tuple[HostHealth, ...]
+    trials: tuple[TrialReceipt, ...] = ()
 
 
 class AgentLedger:
@@ -149,14 +168,18 @@ class AgentLedger:
         self._now = resolve_wall_time_source(wall_time_source)
         self._busy_timeout_ms = busy_timeout_ms
 
-    async def acquire(self, spec: AgentAttemptSpec, host: HostBinding, *, slots: int) -> AttemptRecord:
+    async def acquire(
+        self, spec: AgentAttemptSpec, host: HostBinding, *, slots: int, charge: ChargeBasis | None = None,
+    ) -> AttemptRecord:
         """Give *spec*'s task to a new attempt on *host*, which runs at most *slots* for this project.
+
+        *charge* is what its cost row will name, kept for whoever has to write it.
 
         Raises ``LeaseRefused`` while the task has an active attempt, when
         *spec* is not pinned to the task's ``next_generation`` because another
         attempt came in between, or when the host is full or benched.
         """
-        return await asyncio.to_thread(self._acquire, spec, host, slots)
+        return await asyncio.to_thread(self._acquire, spec, host, slots, charge)
 
     async def apply(self, ref: RequestRef, event: AttemptEvent, *, by: Owner) -> Applied:
         """Make *event* durable; see ``AttemptRecord.after`` for what is refused."""
@@ -204,18 +227,42 @@ class AgentLedger:
         return TaskFences({**judged, **unreadable})
 
     async def snapshot(self) -> LedgerSnapshot:
-        return await asyncio.to_thread(self._snapshot)
+        return await asyncio.to_thread(self.snapshot_now)
 
     async def record_host(self, host: str, observation: HostObservation) -> HostHealth:
         return await asyncio.to_thread(self._record_host, host, observation)
 
+    async def record_trial(self, receipt: TrialReceipt) -> None:
+        """Keep *receipt* in place of the earlier one for the same project, machine, login and profile."""
+        await asyncio.to_thread(self._record_trial, receipt)
+
     # --- Off the event loop ---
 
-    def _acquire(self, spec: AgentAttemptSpec, host: HostBinding, slots: int) -> AttemptRecord:
+    def snapshot_now(self) -> LedgerSnapshot:
+        """``snapshot`` for a caller without an event loop; it blocks while it reads."""
+        attempts: list[AttemptRecord] = []
+        unreadable: list[UnreadableAttempt] = []
+        with self._reading() as journal:
+            for row in journal.execute('SELECT * FROM attempts WHERE outstanding ORDER BY rowid'):
+                try:
+                    attempts.append(_record_in(row))
+                except _Unreadable as exc:
+                    unreadable.append(UnreadableAttempt(
+                        request_id=row['request_id'], generation=row['generation'],
+                        project_id=row['project_id'], task_id=row['task_id'], detail=str(exc),
+                    ))
+            hosts = tuple(_health_in(row) for row in journal.execute('SELECT * FROM hosts ORDER BY host'))
+            trials = tuple(_readable_trials(journal))
+        return LedgerSnapshot(
+            taken_at=self._now(), attempts=tuple(attempts), unreadable=tuple(unreadable), hosts=hosts, trials=trials)
+
+    def _acquire(
+        self, spec: AgentAttemptSpec, host: HostBinding, slots: int, charge: ChargeBasis | None,
+    ) -> AttemptRecord:
         if slots < 1:
             raise ValueError(f'slots must be at least 1, got {slots}')
         with self._writing() as journal:
-            record = AttemptRecord.reserved(spec, host, at=self._now(), policy=self.policy)
+            record = AttemptRecord.reserved(spec, host, at=self._now(), policy=self.policy, charge=charge)
             self._require_leasable(journal, record, slots)
             journal.execute(
                 'INSERT INTO attempts (request_id, project_id, task_id, generation, host, active, holds_slot, '
@@ -276,28 +323,20 @@ class AgentLedger:
             return TaskLease(
                 latest=None if newest is None else _record_in(newest), next_generation=_next_generation(newest))
 
-    def _snapshot(self) -> LedgerSnapshot:
-        attempts: list[AttemptRecord] = []
-        unreadable: list[UnreadableAttempt] = []
-        with self._reading() as journal:
-            for row in journal.execute('SELECT * FROM attempts WHERE outstanding ORDER BY rowid'):
-                try:
-                    attempts.append(_record_in(row))
-                except _Unreadable as exc:
-                    unreadable.append(UnreadableAttempt(
-                        request_id=row['request_id'], generation=row['generation'],
-                        project_id=row['project_id'], task_id=row['task_id'], detail=str(exc),
-                    ))
-            hosts = tuple(_health_in(row) for row in journal.execute('SELECT * FROM hosts ORDER BY host'))
-        return LedgerSnapshot(
-            taken_at=self._now(), attempts=tuple(attempts), unreadable=tuple(unreadable), hosts=hosts)
-
     def _record_host(self, host: str, observation: HostObservation) -> HostHealth:
         with self._writing() as journal:
             health = _health(journal, host).after(observation, at=self._now(), bench_after=self._bench_after)
             journal.execute(
                 'INSERT OR REPLACE INTO hosts (host, health) VALUES (?, ?)', (host, health.model_dump_json()))
         return health
+
+    def _record_trial(self, receipt: TrialReceipt) -> None:
+        with self._writing() as journal:
+            journal.execute(
+                'INSERT OR REPLACE INTO trials (project_id, machine_id, principal, profile, receipt) '
+                'VALUES (?, ?, ?, ?, ?)',
+                (receipt.project_id, receipt.machine_id, receipt.principal, receipt.profile,
+                 receipt.model_dump_json()))
 
     @contextmanager
     def _reading(self) -> Iterator[sqlite3.Connection]:
@@ -331,6 +370,7 @@ class AgentLedger:
             with journal:
                 if not _is_written(journal):
                     _create(journal)
+                journal.execute(_TRIALS)
                 yield journal
 
     def _open_to_write(self) -> sqlite3.Connection:
@@ -420,6 +460,19 @@ def _health_in(row: sqlite3.Row) -> HostHealth:
         return HostHealth.model_validate_json(row['health'])
     except ValidationError as invalid:
         raise _Unreadable(f'the health of host {row["host"]}: {_named(invalid)}') from invalid
+
+
+def _readable_trials(journal: sqlite3.Connection) -> Iterator[TrialReceipt]:
+    """Every receipt this code can read. Another one proves nothing to it, and is told."""
+    if journal.execute("SELECT 1 FROM sqlite_schema WHERE name = 'trials'").fetchone() is None:
+        return
+    for row in journal.execute('SELECT * FROM trials ORDER BY rowid'):
+        try:
+            yield TrialReceipt.model_validate_json(row['receipt'])
+        except ValidationError as invalid:
+            logger.warning(
+                'the trial of %s on machine %s cannot be read, so it qualifies nothing: %s',
+                row['profile'], row['machine_id'], _named(invalid))
 
 
 def _named(invalid: ValidationError) -> str:
