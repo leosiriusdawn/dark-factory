@@ -384,7 +384,7 @@ class RetryCapTripFacts(TypedDict):
 
     requeue_cause: str         # orchestrator RequeueCause value of the requeue that tripped the cap
     cap: int                   # the ceiling that fired
-    requeue_count: int         # requeue history length at the trip
+    requeue_count: int         # every requeue the caps counted, plus the non-counting ones since the last restart
 
 
 TaskMetaGcFailureKind = Literal['list', 'status_read', 'remove']

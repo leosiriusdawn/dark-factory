@@ -360,11 +360,14 @@ def render_retry_cap_report(
     history: list[RequeueRecord],
     cost_usd: float,
     outage: ServerErrorRequeues | None,
+    earlier_attempts: int,
 ) -> str:
     """Render the markdown report artifact for a retry-cap exhaustion event.
 
     Progressive-disclosure layout: header with totals, per-attempt timeline,
     then a documented SQL query for digging deeper into the event_store.
+    *earlier_attempts* is how many requeues the cap counted before an
+    orchestrator restart, which *history* cannot list.
     """
     exhausted_at = datetime.now(UTC).isoformat()
     lines = [
@@ -373,9 +376,13 @@ def render_retry_cap_report(
         f'- **Run ID:** {run_id}',
         f'- **Cap:** {cap}',
         f'- **Attempts recorded:** {len(history)}',
+    ]
+    if earlier_attempts > 0:
+        lines.append(f'- **Counted before a restart, not listed:** {earlier_attempts}')
+    lines.extend([
         f'- **Cost-to-date (this run):** ${cost_usd:.2f}',
         f'- **Exhausted at:** {exhausted_at}',
-    ]
+    ])
     if outage is not None:
         lines.append(f'- **Provider outage:** {outage.distribution()}')
     lines.extend(['', '## Timeline', ''])

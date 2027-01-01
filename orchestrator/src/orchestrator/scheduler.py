@@ -10986,16 +10986,16 @@ class Scheduler:
         """
         history = list(self._requeue_history.get(task_id, ()))
         cap = cap if cap is not None else self.config.requeue_cap
-        n_attempts = len(history)
         last_reason = history[-1].reason if history else 'unknown'
         # The requeue that crossed the ceiling (a non-counting one never can).
         last_cause = history[-1].requeue_cause if history else RequeueCause.UNCLASSIFIED
-        # Per-lane breakdown, counted from the lane record_requeue stamped, so
-        # the triaging engineer sees which ceiling fired and how many of each
-        # kind accumulated.
-        n_transient = sum(1 for r in history if r.lane is RequeueLane.TRANSIENT)
-        n_genuine = sum(1 for r in history if r.lane is RequeueLane.GENUINE)
-        n_non_counting = n_attempts - n_transient - n_genuine
+        # Per-lane breakdown, so the triaging engineer sees which ceiling fired
+        # and how many of each kind accumulated.  The counting lanes come from
+        # the tally the ceilings read: it outlives a restart, the history does not.
+        counts = self._requeue_tally.of(task_id)
+        n_genuine, n_transient = counts.genuine, counts.transient
+        n_non_counting = sum(1 for r in history if r.lane is RequeueLane.NON_COUNTING)
+        n_attempts = n_genuine + n_transient + n_non_counting
         outage = ServerErrorRequeues.from_history(history)
 
         if reports_dir is None:
@@ -11015,6 +11015,7 @@ class Scheduler:
                     history=history,
                     cost_usd=cost_usd,
                     outage=outage,
+                    earlier_attempts=n_attempts - len(history),
                 )
             )
         except Exception:
