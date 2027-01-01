@@ -68,6 +68,7 @@ from _orch_helpers import MERGE_GATE_BARRIER_TIMEOUT, VERIFY_CLI_PER_TEST_TIMEOU
 from _recording_event_store import _RecordingEventStore
 from _scene_git import gitops_task_branch
 from shared.branch_names import QueuedBranch
+from shared.testing_virtual_clock import virtual_clock_test
 
 from orchestrator.config import GitConfig, OrchestratorConfig
 from orchestrator.git_ops import GitOps
@@ -963,6 +964,25 @@ class _DispatchReturnsMidVerifyRemote:
 
     async def cancel_verify(self) -> int:
         return 0
+
+
+class TestDispatchReturnsMidVerifyRemote:
+    """The remote dispatch stub returns on a poll's read of its flag, never on elapsed time."""
+
+    @virtual_clock_test
+    async def test_the_dispatch_returns_only_once_a_poll_has_seen_it_in_flight(self) -> None:
+        runner = _DispatchReturnsMidVerifyRemote(asyncio.Event())
+        verify = asyncio.ensure_future(runner.run_merge_verify())
+
+        await asyncio.sleep(3600.0)
+        assert not runner.dispatch_returned.is_set(), (
+            'the dispatch returned with no poll having seen it in flight'
+        )
+
+        assert runner.dispatch_in_flight is True
+        await runner.dispatch_returned.wait()
+        assert runner.dispatch_in_flight is False
+        assert not verify.done(), 'the verify must outlive its dispatch'
 
 
 class _RemoteSeedScene(NamedTuple):
