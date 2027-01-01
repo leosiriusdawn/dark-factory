@@ -94,9 +94,15 @@ async def _blocked_gate(h: Harness, task_id: str, **metadata) -> Escalation:
     return pending[0]
 
 
-async def _resolve(h: Harness, esc_id: str, action: str = 'resume') -> Escalation:
+def _close(h: Harness, esc_id: str, action: str) -> Escalation:
+    """Resolve the record without delivering the resolution to the harness."""
     esc = _queue(h).resolve(esc_id, 'proceed', resolution_action=action, resolution_class='actionable')
     assert esc is not None
+    return esc
+
+
+async def _resolve(h: Harness, esc_id: str, action: str = 'resume') -> Escalation:
+    esc = _close(h, esc_id, action)
     deliver(h, esc)
     await asyncio.gather(*list(h._background_tasks))
     return esc
@@ -433,3 +439,32 @@ async def test_sweep_leaves_a_gate_with_an_open_record_of_another_role_blocked(
 
     assert await _store(det_harness).get_status('gate-s6') == 'blocked'
     assert [esc.id for esc in _pending(det_harness, 'gate-s6')] == [other.id]
+
+
+async def test_two_overlapping_deliveries_of_one_resume_ask_the_human_once(
+    det_harness: Harness,
+) -> None:
+    record = await _blocked_gate(det_harness, 'gate-o1', human_curator_gate=True)
+    resumed = _close(det_harness, record.id, 'resume')
+
+    deliver(det_harness, resumed)
+    deliver(det_harness, resumed)
+    await asyncio.gather(*list(det_harness._background_tasks))
+
+    assert [esc.category for esc in _pending(det_harness, 'gate-o1')] == [
+        CURATOR_ADJUDICATION_MISSING_CATEGORY,
+    ]
+
+
+async def test_a_sweep_overlapping_the_callback_asks_the_human_once(
+    det_harness: Harness,
+) -> None:
+    record = await _blocked_gate(det_harness, 'gate-o2', human_curator_gate=True)
+    resumed = _close(det_harness, record.id, 'resume')
+
+    deliver(det_harness, resumed)
+    await asyncio.gather(_sweep(det_harness), *list(det_harness._background_tasks))
+
+    assert [esc.category for esc in _pending(det_harness, 'gate-o2')] == [
+        CURATOR_ADJUDICATION_MISSING_CATEGORY,
+    ]
