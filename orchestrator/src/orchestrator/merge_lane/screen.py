@@ -5,7 +5,9 @@ plans/merge-pre-verify-screen-prd.md decisions 4-8 are the contract:
 screened tree) through ONE node-id runner call and maps each id back to its
 check; :class:`MergeScreen` runs it in the warm ``_screen-merger`` lane, re-runs
 a red check on the base, bounces only a defect the item introduced, and fails
-open, loudly, on every instrument fault. Imports nothing from ``worker``.
+open, loudly, on every instrument fault. At the chain site it screens a deep
+chain's prefixes in the ``_screen-chain`` lane, which bounces nothing: it only
+answers where ``chain_screen`` should cut. Imports nothing from ``worker``.
 """
 
 from __future__ import annotations
@@ -19,7 +21,7 @@ from collections.abc import Awaitable, Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
-from typing import TYPE_CHECKING, Literal, Protocol
+from typing import TYPE_CHECKING, Any, Literal, Protocol, TypeVar
 
 from escalation.categories import EscalationCategory
 from escalation.models import Escalation
@@ -40,6 +42,15 @@ from orchestrator.git_ops import (
     ScreenLaneUnavailable,
     WorktreeKind,
 )
+from orchestrator.merge_lane.chain_screen import (
+    KEEP_CHAIN,
+    ChainScreenDecision,
+    ChainScreenPort,
+    ChainSearch,
+    PrefixVerdict,
+    TruncateChain,
+    search_chain,
+)
 from orchestrator.merge_lane.outcome_facts import MergeBlockCategory
 from orchestrator.merge_lane.sentinel_alarm import PendingAlarmQueue, resolve_pending_alarm
 from orchestrator.merge_lane.types import MergeOutcome
@@ -56,6 +67,8 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger('orchestrator.merge_lane')
 
+T = TypeVar('T')
+
 MERGE_SCREEN_REASON_PREFIX = 'Merge screen found'
 MERGE_SCREEN_FAILURE_CATEGORY = MergeBlockCategory.MERGE_SCREEN.value
 
@@ -70,7 +83,7 @@ BASE_VERDICT_CACHE_CAP = 64
 _FINDING_MAX_CHARS = 1500
 
 ScreenCheckStatus = Literal['pass', 'finding', 'error']
-ScreenStatus = Literal['pass', 'bounce', 'base_red', 'error']
+ScreenStatus = Literal['pass', 'bounce', 'base_red', 'truncate', 'error']
 ScreenLaneKind = Literal['warm', 'fallback']
 
 
@@ -184,10 +197,11 @@ def _no_verdict_cause(node: str, result: NodeIdResult | None) -> str:
 
 
 class ScreenSite(StrEnum):
-    """Where a screen runs: the per-item merger, or a declared train's merged tip."""
+    """Where a screen runs: the per-item merger, a declared train's merged tip, or a deep chain's prefixes."""
 
     MERGER = 'merger'
     TRAIN = 'train'
+    CHAIN = 'chain'
 
 
 @dataclass(frozen=True)
@@ -208,7 +222,7 @@ ScreenDecision = Proceed | Bounce
 PROCEED = Proceed()
 
 
-class ScreenPort(Protocol):
+class ScreenPort(ChainScreenPort, Protocol):
     async def screen_item(
         self, *, task_id: str, merged_sha: str, base_sha: str | None,
         config: OrchestratorConfig, site: ScreenSite,
@@ -267,12 +281,44 @@ def _errored(*causes: str, checks: tuple[ScreenCheck, ...] = ()) -> _ScreenOutco
     return _ScreenOutcome('error', checks=checks, causes=causes)
 
 
-class _LaneChoice:
-    """Which tree kind one screen runs in; a fallback sticks for its base re-run."""
+async def _failing_open(
+    screening: Awaitable[T], errored: Callable[[str], T], *,
+    sha: str, timeout_secs: float, lane: _LaneChoice,
+) -> T:
+    """*screening*'s result within *timeout_secs*; any fault is *errored* of its cause (PRD decision 8)."""
+    try:
+        async with asyncio.timeout(timeout_secs):
+            return await screening
+    except Exception as exc:
+        cause = _fault_cause(exc, timeout_secs=timeout_secs, lane=lane)
+        logger.warning(
+            'merge screen of %s in %s has no verdict; the merge proceeds: %s',
+            sha, lane.wanted.value, cause, exc_info=True,
+        )
+        return errored(cause)
 
-    def __init__(self) -> None:
-        self.kind: ScreenLaneKind = 'warm'
-        self.fallback_reason = ''
+
+def _fault_cause(exc: Exception, *, timeout_secs: float, lane: _LaneChoice) -> str:
+    match exc:
+        case TimeoutError():
+            return f'screen timed out after {timeout_secs}s'
+        case EphemeralWorktreeError():
+            return f'no screen tree: lane: {lane.fallback_reason}; fallback: {exc}'
+        case _:
+            return f'screen raised {type(exc).__name__}: {exc}'
+
+
+def _prefix_errored(cause: str) -> PrefixVerdict:
+    return PrefixVerdict('error', causes=(cause,))
+
+
+@dataclass
+class _LaneChoice:
+    """Which tree kind one screen runs in; a fallback from *wanted* sticks for its re-runs."""
+
+    wanted: ScreenLane
+    kind: ScreenLaneKind = 'warm'
+    fallback_reason: str = ''
 
     def fall_back(self, reason: str) -> None:
         self.kind = 'fallback'
@@ -294,13 +340,15 @@ class MergeScreen:
     """The production :class:`ScreenPort`.
 
     It keeps only what must outlive one screen: a bounded per-base-sha cache
-    of pass/finding verdicts, the consecutive-error streak behind the
+    of pass/finding verdicts, the consecutive-error streaks behind the
     ``merge_screen_unavailable`` alarm, and whether the switched-off screen
-    has already closed that alarm. The event sink and the alarm queue are
+    has already closed that alarm. The streak is per screen lane, because each
+    lane has its own timeout, tree and .venv: one lane's clean screens never
+    hide the other's fault. The event sink and the alarm queue are
     optional, and a fault in either is logged and swallowed: reporting never
     costs an item its decision. A screen that falls back from its warm lane is
     reported once, through ``cold_fallbacks`` (``cold_fallback.py``); its base
-    re-run reuses that fallback.
+    re-run, or a chain's further prefixes, reuse that fallback.
     """
 
     def __init__(
@@ -320,7 +368,7 @@ class MergeScreen:
         self._run_ids = run_ids
         self._lane_lock_wait_secs = lane_lock_wait_secs
         self._base_verdicts: OrderedDict[str, dict[str, ScreenCheckStatus]] = OrderedDict()
-        self._error_streak = 0
+        self._error_streak: dict[ScreenLane, int] = dict.fromkeys(ScreenLane, 0)
         self._stood_down = False
 
     async def screen_item(
@@ -331,29 +379,61 @@ class MergeScreen:
             self._stand_down()
             return PROCEED
         started = time.monotonic()
-        lane = _LaneChoice()
-        outcome = await self._bounded_screen(merged_sha, base_sha, config, lane)
-        self._track_streak(outcome)
-        self._sync_alarm(outcome, config)
-        self._emit(task_id, site, merged_sha, base_sha, outcome, lane, time.monotonic() - started)
+        lane = _LaneChoice(ScreenLane.MERGER)
+        outcome = await _failing_open(
+            self._screen(merged_sha, base_sha, config, lane), _errored,
+            sha=merged_sha, timeout_secs=config.merge_screen.timeout_secs, lane=lane,
+        )
+        self._note_instrument(lane.wanted, outcome.status, outcome.causes, config)
+        self._emit(task_id, site, outcome.status, lane, time.monotonic() - started, {
+            'merged_sha': merged_sha,
+            'base_sha': base_sha,
+            'checks': _check_rows(outcome.checks),
+            'errors': list(outcome.causes),
+        })
         if outcome.status != 'bounce':
             return PROCEED
         return Bounce(_bounce_outcome(outcome.own), tuple(check.id for check in outcome.own))
 
-    async def _bounded_screen(
-        self, merged_sha: str, base_sha: str | None, config: OrchestratorConfig, lane: _LaneChoice,
-    ) -> _ScreenOutcome:
-        timeout_secs = config.merge_screen.timeout_secs
-        try:
-            async with asyncio.timeout(timeout_secs):
-                return await self._screen(merged_sha, base_sha, config, lane)
-        except TimeoutError:
-            return _errored(f'screen timed out after {timeout_secs}s')
-        except EphemeralWorktreeError as exc:
-            return _errored(f'no screen tree: lane: {lane.fallback_reason}; fallback: {exc}')
-        except Exception as exc:
-            logger.warning('merge screen of %s raised; the item proceeds', merged_sha, exc_info=True)
-            return _errored(f'screen raised {type(exc).__name__}: {exc}')
+    async def screen_chain(
+        self, *, task_id: str, base_sha: str, links: tuple[tuple[str, str], ...],
+        config: OrchestratorConfig,
+    ) -> ChainScreenDecision:
+        """Where to cut the built chain *links* on *base_sha*, which *task_id*'s dispatch would verify.
+
+        Each screen is bounded by ``merge_screen.chain_timeout_secs`` on its own.
+        """
+        if config.merge_screen.manifest is None:
+            self._stand_down()
+            return KEEP_CHAIN
+        started = time.monotonic()
+        lane = _LaneChoice(ScreenLane.CHAIN)
+
+        async def screen_prefix(sha: str, only: frozenset[str] | None) -> PrefixVerdict:
+            return await _failing_open(
+                self._prefix_verdict(sha, config, lane, only=only), _prefix_errored,
+                sha=sha, timeout_secs=config.merge_screen.chain_timeout_secs, lane=lane,
+            )
+
+        search = await search_chain(links, screen_prefix)
+        self._note_instrument(lane.wanted, search.status, search.causes, config)
+        self._emit(task_id, ScreenSite.CHAIN, search.status, lane, time.monotonic() - started, {
+            'merged_sha': links[-1][1],
+            'base_sha': base_sha,
+            'errors': list(search.causes),
+            'screens': search.screens,
+            **_cut_fields(search, links),
+        })
+        return search.decision
+
+    async def _prefix_verdict(
+        self, sha: str, config: OrchestratorConfig, lane: _LaneChoice, *, only: frozenset[str] | None,
+    ) -> PrefixVerdict:
+        verdict = await self._verdict_at(sha, config, lane, only=only)
+        if verdict.error_checks:
+            return PrefixVerdict('error', causes=_error_causes(verdict.error_checks))
+        found = frozenset(check.id for check in verdict.finding_checks)
+        return PrefixVerdict('finding', check_ids=found) if found else PrefixVerdict('pass')
 
     async def _screen(
         self, merged_sha: str, base_sha: str | None, config: OrchestratorConfig, lane: _LaneChoice,
@@ -387,13 +467,13 @@ class MergeScreen:
         if lane.kind == 'warm':
             try:
                 return await stack.enter_async_context(self._git_ops.screen_lane(
-                    ScreenLane.MERGER, sha, lock_wait_secs=self._lane_lock_wait_secs,
+                    lane.wanted, sha, lock_wait_secs=self._lane_lock_wait_secs,
                 ))
             except RuntimeError as exc:
                 lane.fall_back(str(exc))
                 self._cold_fallbacks.report(
                     ColdFallbackSite.MERGE_SCREEN_LANE, _lane_shortfall(exc),
-                    commit=sha, wanted_lane=ScreenLane.MERGER.value,
+                    commit=sha, wanted_lane=lane.wanted.value,
                 )
         return await stack.enter_async_context(
             self._git_ops.ephemeral_worktree(WorktreeKind.MERGE_SCREEN, sha),
@@ -425,25 +505,43 @@ class MergeScreen:
         while len(self._base_verdicts) > BASE_VERDICT_CACHE_CAP:
             self._base_verdicts.popitem(last=False)
 
-    def _track_streak(self, outcome: _ScreenOutcome) -> None:
-        self._error_streak = self._error_streak + 1 if outcome.status == 'error' else 0
+    def _note_instrument(
+        self, lane: ScreenLane, status: ScreenStatus, causes: tuple[str, ...], config: OrchestratorConfig,
+    ) -> None:
+        """Count one screen into *lane*'s error streak and sync the alarm to it."""
+        threshold = config.merge_screen.error_streak_alarm
+        if status == 'error':
+            self._note_error(lane, causes, threshold)
+            return
+        self._note_clean(lane, threshold)
+
+    def _note_error(self, lane: ScreenLane, causes: tuple[str, ...], threshold: int) -> None:
+        self._error_streak[lane] += 1
+        if self._error_streak[lane] >= threshold:
+            self._on_alarm_queue(lambda queue: self._raise_alarm(queue, lane, causes))
+
+    def _note_clean(self, lane: ScreenLane, threshold: int) -> None:
+        """Reset *lane*'s streak, and close the alarm unless only another lane is failing.
+
+        The one open alarm names one lane, so a lane that recovers from the
+        threshold closes it even while another is failing: that lane's next
+        error files an alarm with its own name and cause.
+        """
+        recovered = self._error_streak[lane] >= threshold
+        self._error_streak[lane] = 0
+        if recovered or max(self._error_streak.values()) < threshold:
+            self._close_alarm('merge screen ran clean again')
 
     def _stand_down(self) -> None:
         """Close the alarm for a switched-off screen, which runs no clean screen to close it.
 
         Once per switch-off: again only after a screen has errored since.
         """
-        if self._stood_down and not self._error_streak:
+        if self._stood_down and not any(self._error_streak.values()):
             return
         self._stood_down = True
-        self._error_streak = 0
+        self._error_streak = dict.fromkeys(ScreenLane, 0)
         self._close_alarm('merge screen switched off (merge_screen.manifest: null)')
-
-    def _sync_alarm(self, outcome: _ScreenOutcome, config: OrchestratorConfig) -> None:
-        if outcome.status != 'error':
-            self._close_alarm('merge screen ran clean again')
-        elif self._error_streak >= config.merge_screen.error_streak_alarm:
-            self._on_alarm_queue(lambda queue: self._raise_alarm(queue, outcome.causes))
 
     def _close_alarm(self, resolution: str) -> None:
         self._on_alarm_queue(lambda queue: resolve_pending_alarm(
@@ -459,7 +557,7 @@ class MergeScreen:
         except Exception:
             logger.warning('merge screen alarm sync failed; the screen goes on', exc_info=True)
 
-    def _raise_alarm(self, queue: ScreenAlarmQueue, causes: tuple[str, ...]) -> None:
+    def _raise_alarm(self, queue: ScreenAlarmQueue, lane: ScreenLane, causes: tuple[str, ...]) -> None:
         if queue.has_open_l1(MERGE_SCREEN_ALARM_TASK_ID):
             return
         last_cause = causes[0] if causes else 'unknown'
@@ -471,25 +569,29 @@ class MergeScreen:
             level=1,
             category=EscalationCategory.MERGE_SCREEN_UNAVAILABLE.value,
             summary=(
-                f'Merge screen errored on {self._error_streak} consecutive screens; '
+                f'Merge screen errored on {self._error_streak[lane]} consecutive screens '
+                f'in {lane.value}; '
                 f'last cause: {last_cause}'
             ),
             detail=(
-                'Every errored screen let its item proceed to verify (fail open), so '
-                'nothing is blocked, but the screen is catching nothing.\n'
+                'Every errored screen let its item or chain go on to verify (fail '
+                'open), so nothing is blocked, but the screen is catching nothing in '
+                'that lane.\n'
                 'Causes of the last screen:\n' + '\n'.join(causes)
             ),
             suggested_action=(
                 'Fix the cause named above, or switch the screen off with a config '
-                'reload setting merge_screen.manifest: null. The next clean screen, '
-                'or the first merge the switched-off screen lets through, resolves '
-                'this alarm.'
+                'reload setting merge_screen.manifest: null. This alarm closes on the '
+                'first clean screen in the lane named above, or on the first merge '
+                'the switched-off screen lets through. It also closes when another '
+                'screen lane recovers from the alarm threshold: a lane still '
+                'failing then files a new alarm on its next error.'
             ),
         ))
 
     def _emit(
-        self, task_id: str, site: ScreenSite, merged_sha: str, base_sha: str | None,
-        outcome: _ScreenOutcome, lane: _LaneChoice, wall_s: float,
+        self, task_id: str, site: ScreenSite, status: ScreenStatus, lane: _LaneChoice,
+        wall_s: float, site_fields: Mapping[str, Any],
     ) -> None:
         sink = self._event_store
         if sink is None:
@@ -497,18 +599,12 @@ class MergeScreen:
         try:
             sink.emit(EventType.merge_screen, task_id=task_id, data={
                 'site': site.value,
-                'status': outcome.status,
-                'merged_sha': merged_sha,
-                'base_sha': base_sha,
+                'status': status,
                 'lane': lane.kind,
                 'fallback_reason': lane.fallback_reason,
-                'checks': [
-                    {'id': check.id, 'status': check.status, 'duration_s': check.duration_s}
-                    for check in outcome.checks
-                ],
-                'errors': list(outcome.causes),
+                **site_fields,
                 'wall_s': wall_s,
-                'error_streak': self._error_streak,
+                'error_streak': self._error_streak[lane.wanted],
             })
         except Exception:
             logger.warning('merge screen event emit failed; the screen goes on', exc_info=True)
@@ -516,6 +612,17 @@ class MergeScreen:
 
 def _error_causes(checks: tuple[ScreenCheck, ...]) -> tuple[str, ...]:
     return tuple(f'{check.id}: {cause}' for check in checks for cause in check.causes)
+
+
+def _check_rows(checks: tuple[ScreenCheck, ...]) -> list[dict[str, Any]]:
+    return [{'id': check.id, 'status': check.status, 'duration_s': check.duration_s} for check in checks]
+
+
+def _cut_fields(search: ChainSearch, links: tuple[tuple[str, str], ...]) -> dict[str, Any]:
+    if isinstance(search.decision, TruncateChain):
+        keep = search.decision.keep
+        return {'kept_links': keep, 'truncated_at': links[keep][0]}
+    return {'kept_links': len(links), 'truncated_at': None}
 
 
 def _bounce_outcome(own: tuple[ScreenCheck, ...]) -> MergeOutcome:

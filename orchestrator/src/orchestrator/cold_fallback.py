@@ -22,7 +22,7 @@ FALLBACK, reported:
   did not happen while ``GitOps.pool_in_use()``: site ``main_probe_seed`` for
   the MAIN_PROBE, ``review_phase1_seed`` for the REVIEW_PHASE1.
 - ``merge_lane/screen.py::MergeScreen._enter_tree`` falling back from its
-  ``_screen-merger`` lane: site ``merge_screen_lane``.
+  ``_screen-merger`` or ``_screen-chain`` lane: site ``merge_screen_lane``.
 - A remote task verify whose result carries a ``host_lane_note`` and kept
   nothing: ``cli.py::_verify_task_body`` ran in a throwaway, or a lane lost its
   kept build. The executing host has no queue, so the dispatcher reports it

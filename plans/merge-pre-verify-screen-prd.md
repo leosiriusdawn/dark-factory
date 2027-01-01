@@ -120,7 +120,7 @@ No lane, metadata or diff-reachability proxy separates fixing verifies from doom
    |---|---|---|
    | `merge_lane/worker.py::classify_and_merge`, called from the merger loop | after the plan-targets drop guard (`gates.py::_check_plan_targets_in_tree`, the template) | slot 1 and slot 2 |
    | `merge_lane/worker.py::_do_train_merge` | after `merge_to_main`, before `_leased_train_verify` | declared trains |
-   | `SpeculativeMergeWorker._deep_chain_placement` | after `build_chain`, seven checks only | chain tips (decision 7) |
+   | `SpeculativeMergeWorker._build_planned_chain` | after `_build_deep_chain`: the whole manifest on the tip, then only the tip's red checks on the bisection (corrected 2027-01-01, task 7922) | chain tips (decision 7) |
 
    - **Re-merges on the verifier loop are not re-screened.** `SpeculativeMergeWorker._remerge` re-enters `classify_and_merge` after a head-failure cascade, a stale-main discard or a dead base. The item was screened at its first merge, and a re-screen there would occupy the loop that finalizes landings (INV-8).
    - **Admission screening was rejected because of the tree it sees.** At admission only the branch-level tree exists, and it goes stale while the item waits. The merge-time screen sees the exact tree the verify will run, and the task-role screen gives the branch-level verdict earlier (C1 §7, rows A and B).
@@ -160,6 +160,7 @@ No lane, metadata or diff-reachability proxy separates fixing verifies from doom
    - Measured (L2, L3, L6):
      - A cold `uv sync --all-packages --frozen --offline` takes 2–8 s, hardlinked from the uv cache. The lead measured 1.6 s and 2.1 s; the critic re-measured 7.6 s.
      - Run in parallel, the seven checks take **9.8 s wall warm** (load 120). In a freshly synced tree they take **44.7 s cold** (load 63), because every new venv compiles its imports to bytecode on first use.
+     - Corrected 2026-12-31 (task 7922): the manifest has since grown to 11 checks. A warm merger-lane screen now takes p50 33.3 s, p90 42.2 s, p99 59.3 s (passing `merge_screen` events, n=1007, 2026-12-03..31).
    - **Lane screens run warm, in persistent screen lanes.** A cold screen would cost a host its idle time on every landing.
      - Speculation permits release only at finalize (`_finalize_inflight`), and K = 1 + verify runners = 2 = hosts. So after each speculative landing, the freed host waits while the merger merges and screens the next item (critic K44).
      - Cold, that is about 45–65 s per landing: roughly 2% of local and 6% of laptop host time. Once β removes most defects upstream, that cost would outweigh the screen's value.
@@ -208,12 +209,13 @@ No lane, metadata or diff-reachability proxy separates fixing verifies from doom
    - **The thrash guard.** It does feed the workflow's merge-thrash guard: it is a real defect of that item, so two identical bounces escalate to a human, as two identical verify failures do today.
    - **Chain links.** A chain link is never bounced at the chain site. δ truncates the chain before the first link whose cumulative prefix fails, with a new `ChainTruncationReason` member, `screen_failed`. It is a benign truncation, so it is **not** added to `CHAIN_FAULT_REASONS`, which is the lane-fault subset.
      - The truncated link gets no outcome (deep-merge decision 4).
-     - Halving still sees only tip-verify results (decision 5).
+     - The `merge_verify` row, the batch state and the rate rows cover only the kept links, so the truncated link leaves nothing in them. Corrected 2027-01-01 (task 7922): chain halving, which this bullet named, no longer exists (task 8528).
      - The culprit is bounced later, at its own per-item screen, when it becomes the dispatching item.
 8. **An instrument failure fails open, loudly** (INV-4; INV-11).
    - A manifest error, a check `error` or a timeout never bounces an item and never fails a task verify. The verify proceeds as today.
    - The lane emits a `merge_screen` event with status `error`.
-   - A streak of `merge_screen.error_streak_alarm` consecutive errors files one info L1, `merge_screen_unavailable`. The next clean screen closes it.
+   - A streak of `merge_screen.error_streak_alarm` consecutive errors files one info L1, `merge_screen_unavailable`.
+   - Corrected 2026-12-31 (task 7922): the streak is counted per screen lane, so clean item screens cannot hide a chain-lane fault. The alarm names the lane that raised it. It closes on a clean screen in a lane that was at the threshold, or in any lane when none is at it. If another lane is still failing, that lane's next error files a new alarm naming it (closing rule corrected 2027-01-01, task 7922).
 9. **S1.2 is an F-screen hold** (Leo, 2026-10-30).
    - **What a verdict is.** `MainRedVerdict` records:
      - the main sha;
@@ -306,7 +308,7 @@ Each assumed capability is either verified by reading main `07bd68fd99` or built
 | `plans/deep-merge-ahead-prd.md` | extends | δ adds a benign `screen_failed` truncation. A truncated link gets no outcome (decision 4); only a tip verify halves (decision 5); deep failures never feed the thrash guard | **this PRD** owns δ; deep-merge owns chain build, landing and the canary |
 | task 7720 (chain walk lands 0 links) | δ depends on it | δ is built against a working walk | 7720 |
 | task 7259 (`chain_truncated_reason` on the chain-arm event) | δ depends on it | δ's truncation becomes observable through 7259's field | 7259 |
-| task 7721 (chain build latency) | coordinates | δ's tip screen runs after `build_chain`, under its own `merge_screen.chain_timeout_secs`, and adds to verifier-loop occupancy (§8 G7) | 7721 owns the build budget |
+| task 7721 (chain build latency) | coordinates | δ's tip screen runs after `build_chain`, under its own `merge_screen.chain_timeout_secs`, and adds to the dispatch's verify task, not to the verifier loop (§8 G7; corrected 2026-12-31, task 7922) | 7721 owns the build budget |
 | Main-health classification (1690, 3597, 5627), fix ownership (5471), auto-heal | consumes | γ1 arms only after the existing owner path has run. It does not change `verify_failure_is_preexisting_on_main`, `is_auto_heal_eligible` or `MainFixTaskFiler` | main-health; **this PRD** owns the verdict record and the hold |
 | Verify-base guard ruling (3206, 3981) | distinct | γ1 judges base *health* (failing tests), not base *identity* (frozen prefix). The advisory-by-decision ruling is untouched | — |
 | `plans/orchestrator-atomic-train-merge-prd.md`; task 6755 (train verify parity) | consumes, coordinates | α screens at `_do_train_merge`: a finding is a blocked outcome *without* `TRAIN_VERIFY_FAILED_REASON_PREFIX`, so the tip workflow escalates to a human. A γ1 hold uses `_stand_down_train`. α adds a call; 6755 rebinds the verify. There is no edge between them: whichever lands second rebases | **this PRD** owns the screen call; 6755 owns the verify binding |
@@ -355,7 +357,7 @@ Invariants:
 
 - **C1, kill switch.** `merge_screen.manifest` unset ⇒ no screen code path executes at any site, and behaviour is byte-identical to today (asserted by test). `merge_main_red_hold.enabled: false` ⇒ no verdict arms. The hold enabled without a screen is a config-load error.
 - **C2, attribution.** `Bounce` only when a static check is `finding` on the merged tree and `pass` on the base. `finding` on both is never a bounce. F never produces `Bounce`.
-- **C3, fail open.** Any `error` or timeout ⇒ `Proceed`, plus a `merge_screen` event with status `error`, plus a step on the error streak. Never `Bounce`, never `Hold`.
+- **C3, fail open.** Any `error` or timeout ⇒ `Proceed`, plus a `merge_screen` event with status `error`, plus a step on that screen lane's own error streak (per lane since 2026-12-31, task 7922). Never `Bounce`, never `Hold`.
 - **C4, no verify on a bounce.** A `Bounce` request has no `merge_verify` row and no verify-host lease.
 - **C5, hold rules.**
   - `Hold` only while a verdict is armed, F fails on the item, and F fails on bare `main_sha`; it never uses the item's `base_sha`, which for slot 2 is an unlanded merge commit.
@@ -367,7 +369,7 @@ Invariants:
   - It clears on owner resolution (the operator's `resolve_issue`), on a hot-reload of `enabled: false`, or when F passes on bare main.
   - It degrades after `max_hold_secs`, or after `reprobe_error_streak` consecutive errors of its own re-probe (a counter separate from the screen's), and amends the owner L1 when it does.
   - `get_merge_halt_status` shows the oldest held age; `merge_status` shows `held` and the owner.
-- **C7, chain truncation.** At least one screen runs on the chain tip, seven checks only, each bounded by `merge_screen.chain_timeout_secs`. On a finding the chain is truncated before the first link whose cumulative prefix fails, using a bounded search over the link commits. That link gets no outcome. `_note_chain_outcome` sees only tip-verify results. While a verdict is armed, no chain is built and I0 verifies adjacent.
+- **C7, chain truncation.** At least one screen runs on the chain tip: the whole manifest on the tip, and only the tip's red checks on the bisection screens that follow (corrected 2026-12-31, task 7922). Each screen is bounded by `merge_screen.chain_timeout_secs`. On a finding the chain is truncated before the first link whose cumulative prefix fails, using a bounded search over the link commits. That link gets no outcome. The chain's `merge_verify` row covers only the kept links. Corrected 2027-01-01 (task 7922): the clause that built no chain while a verdict is armed is dropped, because γ1 (task 7921) was cancelled and no verdict exists.
 - **C8, one home for the verdict.** Only `VerdictBook` holds it (INV-9). Its events (`main_red_verdict` armed/cleared/degraded, `merge_held`) carry the sha, F and the owner id, unlike today's sha-less `main_health_red` row.
 
 ## 7. Boundary-test sketch (B + H)
@@ -377,7 +379,7 @@ Invariants:
 | Own-defect bounce | branch adds an unbaselined `# type: ignore`; base clean | outcome `screen_failed`; reason names `file:line` and the check id; no `merge_verify` row; L0 detail carries the finding (workflow); MCP reason carries it |
 | Review category | the same bounce, workflow-submitted | `.task/reviews/merge.json` and the L0 carry category `merge_screen`, not `merge_ff_failed` |
 | Red base is not blamed | the same finding on base and item | no bounce; the item verifies; no verdict armed from the screen |
-| Instrument error fails open | a check errors, is not collected, or times out; or the manifest is malformed | item verifies; `merge_screen` event with status `error`; K consecutive errors ⇒ one `merge_screen_unavailable` L1, closed by the next clean screen |
+| Instrument error fails open | a check errors, is not collected, or times out; or the manifest is malformed | item verifies; `merge_screen` event with status `error`; K consecutive errors in one screen lane ⇒ one `merge_screen_unavailable` L1 naming the lane, closed by a clean screen in a lane that was at K, or in any lane when none is; a lane still failing then files its own on its next error (per lane since 2026-12-31, closing rule 2027-01-01, task 7922) |
 | Kill switch | `merge_screen.manifest` unset | byte-identical dispatch (golden transcript); the hold enabled without a screen fails config load |
 | Task-role catch | orchestrator-only diff with an unowned suppression | task verify fails with the scanner finding |
 | Task-role red main | a screen check red on main as well as on the task tree | the task verify fails on the screen check; the legacy contagion guard applies, because `verify.py::verify_failure_is_preexisting_on_main` re-runs the task's scoped plan on main, whose executor widens the same screen modules (`verify_plan.py::with_demanded_modules`), and finds the same (category, cause_hint) signature; `_block_on_inherited_break` files a `preexisting_main_break` L0 folded into a shared parent; no self-patch; no signature advance |
@@ -398,8 +400,8 @@ Invariants:
 | Held item cancelled or relaned | `merge_cancel` / `merge_relane` on a held request | acts as on any buffered request; held mark dropped |
 | Restart | verdict armed, items held | after restart no verdict; held requests re-merge normally; the next confirmed probe re-arms |
 | No owner, no hold | a sync-path MAIN_RED (declared train) | no verdict armed |
-| Chain link defect | 5-link chain, link 3 carries a finding | chain truncated to links 1–2 before the tip verify; `chain_truncated_reason = screen_failed`, not a fault reason; link 3 gets no outcome; halving state unchanged; link 3 bounced later at its own per-item screen |
-| No chain on a red main | verdict armed; slot-2 dispatch with queue ≥ 2 | no chain built; I0 verifies adjacent |
+| Chain link defect | 5-link chain, link 3 carries a finding | chain truncated to links 1–2 before the tip verify; `chain_truncated_reason = screen_failed`, not a fault reason; link 3 gets no outcome, and the `merge_verify` row covers only links 1–2 (corrected 2027-01-01, task 7922); link 3 bounced later at its own per-item screen |
+| No chain on a red main | dropped 2027-01-01 (task 7922): γ1 (task 7921) was cancelled, so no verdict is ever armed | — |
 | Declared train finding | train tip tree carries a finding | untagged blocked outcome ⇒ tip workflow human L1; no union verify |
 | S1.3 ref | branch `task/5563` exists, and an unrelated commit abbreviates to `5563` | `get_changed_line_ranges('5563')` diffs `task/5563`; a missing ref raises naming ref, rc and stderr |
 
@@ -471,12 +473,12 @@ The leaves:
   - Modules: orchestrator (`merge_lane/worker.py`, `merge_lane/types.py`, `merge_lane/screen.py`, `merge_lane/main_red_verdict.py`, `harness.py`, `config.py`, the yaml). ~1,100 LOC.
   - **Signal:** the boundary rows from "fixer verifies at once" through "Held train does not spin".
   - Live confirmation: the next red episode shows a `main_red_verdict armed` event with sha, F and `owner_esc_id`. Every merge verify that starts through the merger on that sha after it belongs to an item whose `merge_screen` event shows F passing.
-- **δ, the chain-tip screen** (medium). Depends on γ1 (same file), 7720 and 7259.
-  - Screens the tip with the seven checks in `_deep_chain_placement` after `build_chain`, searches for the culprit prefix, and truncates with the benign `screen_failed`.
-  - Builds no chain while a verdict is armed.
-  - Its added verifier-loop occupancy is bounded by `merge_screen.chain_timeout_secs` per screen, with at most ⌈log₂ links⌉ + 1 screens. At the suggested 30 s and the cap of 6 (5 links) that is 4 × 30 s = 2 min in the worst case, on top of the 120 s build. The pass path costs ~10 s.
+- **δ, the chain-tip screen** (medium). Depends on 7720 and 7259. The dependency on γ1 is dropped: task 7921 was cancelled (corrected 2027-01-01, task 7922).
+  - Screens the tip with the whole manifest after `build_chain`, searches for the culprit prefix with the tip's red checks only, and truncates with the benign `screen_failed`. It runs in the dispatch's verify task (`SpeculativeMergeWorker._build_planned_chain`, task 7824), not on the verifier loop (corrected 2026-12-31, task 7922).
+  - Dropped 2027-01-01 with γ1 (task 7921): "builds no chain while a verdict is armed".
+  - It adds nothing to the verifier loop. The time it adds is spent on the dispatch's verify host lease, on top of the chain build: at most ⌈log₂ links⌉ + 1 screens, each bounded by `merge_screen.chain_timeout_secs`. At 90 s and the cap of 6 (5 links) that is 4 × 90 s = 6 min in the worst case. The pass path is one full screen, p50 about 33 s (inferred from the merger lane, decision 4; corrected 2026-12-31, task 7922).
   - Modules: orchestrator. ~450 LOC.
-  - **Signal:** the boundary rows "chain link defect" and "no chain on a red main".
+  - **Signal:** the boundary row "chain link defect". The row "no chain on a red main" is dropped with γ1 (2027-01-01, task 7922).
 - **ε, canonical ref and loud failure in `get_changed_line_ranges`** (low; `complexity='simple'`). No dependencies.
   - Modules: orchestrator (`git_ops.py` and its tests). ~80 LOC.
   - **Signal:** the boundary row "S1.3 ref", run in a real-git fixture.
@@ -522,7 +524,7 @@ INV-8 occupancy figures:
 | Loop | Added time |
 |---|---|
 | Serial merger | ≤ 20 s per item warm (α's acceptance), against 45–65 s cold. With speculation depth = hosts = 2 and permits released at finalize, this is host idle on roughly every landing: at 20 s, about 1% of local and 3% of laptop host time. The ephemeral fallback pays the cold figure. During a red episode the F run adds up to `f_screen_timeout_secs` per item, when only fixers can land and high-lane fixers are popped first |
-| Verifier loop | δ only, in its warm lane: ~12 s per chain dispatch on the pass path; at worst (⌈log₂ links⌉ + 1) × `chain_timeout_secs` = 2 min at cap 6 and 30 s. No F run ever happens there |
+| Verifier loop | none. δ runs in the dispatch's verify task and spends that dispatch's verify host lease: one full screen on the pass path (p50 about 33 s); at worst (⌈log₂ links⌉ + 1) × `chain_timeout_secs` = 6 min at 5 links and 90 s (corrected 2026-12-31, task 7922). No F run ever happens on the loop |
 
 No waiver needed.
 
@@ -545,7 +547,7 @@ No waiver needed.
 | # | Question | Suggested | Decided in |
 |---|---|---|---|
 | 1 | `merge_main_red_hold` defaults | `reprobe_interval_secs` 300 (it also bounds how long a direct-commit fix goes unseen), `reprobe_error_streak` 3, `f_screen_timeout_secs` 300, `max_failing_ids` 25 (disk-pressure mass failures carry 45–159 ids), `max_hold_secs` 21600 (6 h; M2's longest episode ran 1,360 min to its last advance). Use the probe's own timings | γ1 |
-| 2 | `merge_screen` defaults | `timeout_secs` 180, `chain_timeout_secs` 30, `error_streak_alarm` 5 | α |
+| 2 | `merge_screen` defaults | `timeout_secs` 180, `chain_timeout_secs` 90 (was 30; at 30 s most full-manifest screens time out; corrected 2026-12-31, task 7922), `error_streak_alarm` 5 | α |
 | 3 | Culprit search in δ: bisect or a linear prefix walk? | The bound is the contract (C7); pick by chain-lane checkout cost | δ |
 | 4 | β's non-failing note | **Decided in β:** notes ride `VerifyPlan.screen_notes`. Errors detectable at planning time are notes. A runtime skip is non-failing (pytest rc 0). A runtime collection error still fails, as at the merge gate | β |
 | 5 | Do held requests stay in `unfrozen_suffix` for the needs_rebase conflict graph? | They are already out of `chain_snapshot`. Either way, the twin test states the chosen relation | γ1 |

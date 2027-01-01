@@ -1,0 +1,24 @@
+{
+  "task_id": "7922",
+  "reason": "per-lane screen error streaks: a chain-only instrument fault must alarm (review:7922:b1e907a90a1b)",
+  "measures": [
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/screen.py",
+      "baseline": 83,
+      "current": 84
+    },
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/screen.py::MergeScreen::_sync_alarm",
+      "baseline": 2,
+      "current": 4
+    },
+    {
+      "measure": "total:cognitive",
+      "key": "<cluster>",
+      "baseline": 7181,
+      "current": 7182
+    }
+  ]
+}

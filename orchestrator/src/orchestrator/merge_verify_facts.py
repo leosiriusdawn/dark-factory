@@ -125,7 +125,7 @@ class ChainMembers:
 
 ChainTruncationReason: TypeAlias = Literal[
     'conflict', 'train_request', 'stacked_on_unlanded_base', 'already_merged',
-    'merge_error', 'lane_base_mismatch',
+    'merge_error', 'lane_base_mismatch', 'screen_failed',
 ]
 CHAIN_TRUNCATION_REASONS: frozenset[str] = frozenset(typing.get_args(ChainTruncationReason))
 CHAIN_FAULT_REASONS: frozenset[ChainTruncationReason] = frozenset(

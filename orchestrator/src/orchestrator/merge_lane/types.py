@@ -1594,16 +1594,20 @@ class ChainResult:
       ``'already_merged'`` (the item's work is ALREADY in the base, so
       ``git merge --no-ff`` was a no-op — benign: it caps the chain but
       signals no fault, and the item's real verdict is rendered by the
-      sequential path's ``_is_genuinely_merged`` guard), ``'merge_error'``
-      (a non-conflict merge failure: missing ref, hook rejection), or
-      ``'lane_base_mismatch'`` (the acquired lane's HEAD was not
+      sequential path's ``_is_genuinely_merged`` guard), ``'screen_failed'``
+      (the chain-tip merge screen,
+      ``orchestrator/src/orchestrator/merge_lane/chain_screen.py::screened_chain``,
+      cut the built chain before the first link whose cumulative prefix failed
+      a static check — benign: that link's own per-item screen judges it later),
+      ``'merge_error'`` (a non-conflict merge failure: missing ref, hook
+      rejection), or ``'lane_base_mismatch'`` (the acquired lane's HEAD was not
       ``head_merge_commit``, or could not be read, so nothing was stacked —
       a lane-provisioning fault, distinct from ``'merge_error'``, which is
       an ITEM's merge failing).  **Only ``'merge_error'`` and
       ``'lane_base_mismatch'`` denote genuine faults** — conflict /
-      train_request / stacked_on_unlanded_base / already_merged are benign
-      caps and are deliberately NOT collapsed into them, so a reader of
-      truncation reasons is not inflated with non-faults.  The vocabulary is
+      train_request / stacked_on_unlanded_base / already_merged /
+      screen_failed are benign caps and are deliberately NOT collapsed into
+      them, so a reader of truncation reasons is not inflated with non-faults.  The vocabulary is
       ``orchestrator/src/orchestrator/merge_verify_facts.py::ChainTruncationReason``
       and its faults ``::CHAIN_FAULT_REASONS``.  The chain arm carries it, with
       ``truncated_at``, onto the ``merge_verify`` event as
