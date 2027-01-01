@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import errno
-import fcntl
 import functools
 import itertools
 import json
@@ -76,6 +75,7 @@ from shared.mcp_envelope import resolver_failed
 from shared.merge_rejoin_record import MERGE_REJOIN_METADATA_KEY
 from shared.merge_retry_pending import MERGE_RETRY_PENDING_KEY, merge_retry_pending_stamp
 from shared.project_layout import (
+    agent_attempts_db,
     escalation_queue_dir,
     orchestrator_data_dir,
     runs_db,
@@ -117,7 +117,13 @@ from orchestrator import (
 )
 from orchestrator import digest as digest_mod
 from orchestrator import verify as verify_mod
+from orchestrator.agent_attempt_state import LeaseRefused
 from orchestrator.agent_cgroups import AgentCgroups, placement_kwargs
+from orchestrator.agent_hosts import AgentHostsError
+from orchestrator.agent_ledger import AgentLedger, LedgerUnavailable
+from orchestrator.agent_pool import AgentPool
+from orchestrator.agent_recovery import AbandonOrder, AgentRecovery, RecoveryReport
+from orchestrator.agent_recovery_escalations import AttemptEscalations
 from orchestrator.agent_session_reaper import (
     ReapTally,
     ReapVerdict,
@@ -126,6 +132,7 @@ from orchestrator.agent_session_reaper import (
     read_sidecar_claim,
     reap_verdict,
 )
+from orchestrator.agent_transport import AgentTransport
 from orchestrator.agents.briefing import BriefingAssembler
 from orchestrator.agents.invoke import invoke_agent
 from orchestrator.agents.sandbox_dispatch import set_backend
@@ -189,7 +196,7 @@ from orchestrator.delivered_checks import (
 )
 from orchestrator.dep_capability_premise import StalePremiseSweep
 from orchestrator.deploy_state import DeployPhase, DeployState
-from orchestrator.deployed_sha import DeployedSha
+from orchestrator.deployed_sha import DeployedSha, resolve_code_checkout
 from orchestrator.deterministic_runner import (
     DETERMINISTIC_AGENT_ROLE,
     DeterministicRunner,
@@ -324,6 +331,7 @@ from orchestrator.pause_policy import (
 from orchestrator.plan_step_vocabulary import StepStatus as PlanStepStatus
 from orchestrator.proc_supervision import EscalationSpec
 from orchestrator.progress_age import HeldSlot, ProgressAgeDetector
+from orchestrator.project_lock import ProjectLocked, acquire_project_lock
 from orchestrator.project_slice_weight import ensure_project_slice_weight
 from orchestrator.provenance_conflict import ProvenanceConflictSink
 from orchestrator.ptodo_liveness_sweep import run_ptodo_liveness_pass
@@ -530,6 +538,8 @@ from orchestrator.zero_progress_requeue import (
 if TYPE_CHECKING:
     from shared.uuid_prefix_guard import PrefixResolver
 
+    from orchestrator.agent_attempt_decision import TaskFences
+    from orchestrator.agent_protocol import RequestRef
     from orchestrator.merge_lane.halt import AdmissionHalt, OperatorHalt
     from orchestrator.merge_lane.worker import (
         BreakerTrip,
@@ -822,6 +832,9 @@ _BG_LOOP_FAILURE_BACKOFF_SECS: float = DEFAULT_BACKOFF_SECS
 # worker's SpeculativeMergeWorker.stop() already self-bounds at 5s
 # internally, so 15s leaves headroom above that.
 _LIFECYCLE_SWEEP_STOP_TIMEOUT_SECS: float = 10.0
+#: How often lost remote attempts are looked at (task 15641). How often their
+#: workers are contacted is agent_recovery.py::RecoveryPacing's.
+AGENT_RECOVERY_INTERVAL_SECS: float = 30.0
 #: How often the known-red book ticks: expiry, owner liveness, due filings, operator clears (task 12435).
 _KNOWN_RED_TICK_SECS: float = 60.0
 #: How often the known-red search pass runs: leak rows, then at most one causing-landing search (task 12440).
@@ -1215,34 +1228,26 @@ def _acquire_project_lock(project_root: Path) -> IO:
     (closing or GC releases the lock).  Raises ``SystemExit(1)`` if
     another orchestrator instance already holds the lock.
     """
-    lock_path = orchestrator_data_dir(project_root) / 'orchestrator.lock'
-    lock_path.parent.mkdir(parents=True, exist_ok=True)
-
-    lock_file = open(lock_path, 'w')  # noqa: SIM115
     try:
-        fcntl.flock(lock_file, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except BlockingIOError:
-        # Another instance holds the lock — read its diagnostic info
-        try:
-            with open(lock_path) as f:
-                info = f.read().strip()
-        except OSError:
-            info = '(unknown)'
+        return acquire_project_lock(project_root)
+    except ProjectLocked as locked:
         logger.error(
             'Another orchestrator is already running for this project.\n'
-            f'  Lock holder: {info}\n'
-            f'  Lock file:   {lock_path}\n'
+            f'  Lock holder: {locked.holder}\n'
+            f'  Lock file:   {locked.path}\n'
             'Kill the existing instance first, or wait for it to finish.'
         )
-        lock_file.close()
         raise SystemExit(1) from None
 
-    # Write diagnostic info for anyone who tries to acquire next
-    lock_file.truncate(0)
-    lock_file.seek(0)
-    lock_file.write(f'PID {os.getpid()} started {datetime.now(UTC).isoformat()}')
-    lock_file.flush()
-    return lock_file
+
+async def _attempt_answer(request: Awaitable[RecoveryReport]) -> dict[str, Any]:
+    """An operator's request about a remote attempt as its tool answers it: the report, or why it was refused."""
+    try:
+        return (await request).to_dict()
+    except LeaseRefused as refused:
+        return {'error': refused.detail, 'code': refused.code.value}
+    except LedgerUnavailable as unavailable:
+        return {'error': str(unavailable), 'code': 'journal_unavailable'}
 
 
 def build_train_callback_factory(
@@ -1846,6 +1851,7 @@ class _WorktreeRecovery(Enum):
     RECOVERED = 'recovered'
     CLEANED = 'cleaned'
     SKIPPED = 'skipped'
+    FENCED = 'fenced'
 
 
 class _OrphanDisposition(Enum):
@@ -1991,6 +1997,9 @@ class Harness:
         #   - halted_lane_merge_waiter (task 12013): whether a lock holder's merge
         #     request waits in a halted lane, through the bound method so the
         #     merge worker built later in run() is resolved at call time.
+        #   - remote_attempt_fences (task 15641): every task an unresolved remote
+        #     attempt holds, through the bound method so self.agent_recovery
+        #     (built below) is resolved at call time.
         self.scheduler = Scheduler(
             config,
             callbacks=SchedulerCallbacks(
@@ -2011,6 +2020,7 @@ class Harness:
                 api_dispatch_throttle=self._api_dispatch_throttled,
                 api_deferring_tasks=self._api_deferring_tasks,
                 halted_lane_merge_waiter=self._halted_lane_merge_waiter,
+                remote_attempt_fences=self._remote_attempt_fences,
             ),
             override_store=OverrideStore(config.overrides_db_path),
             park_eviction_store=ParkEvictionRequestStore(config.park_eviction_requests_db_path),
@@ -2327,6 +2337,9 @@ class Harness:
         self.slot_wait_clock: Callable[[], datetime] = functools.partial(datetime.now, UTC)
         # The wall clock each deferral-sweep pass reads its "now" from; tests set it.
         self.deferral_sweep_clock: Callable[[], datetime] = _utc_now
+        # The wall clock the deadlines of remote attempts are read against; tests set it.
+        self.agent_recovery_clock: Callable[[], datetime] = _utc_now
+        self._compose_agent_workers()
         # Why this process made the gate's reserve inert at startup, or None
         # (set in run(), filed by the '1c0-reserve-tiers' startup step).
         self._reserve_tier_problem: str | None = None
@@ -2820,6 +2833,63 @@ class Harness:
             self.report.paused_for_cap = True
             self.report.cap_pause_duration_secs = total_pause_secs
 
+    def _compose_agent_workers(self) -> None:
+        """Build what places and recovers remote attempts; no journal, roster or host is read yet.
+
+        No publisher is given to recovery, so a stored result waits here: PRD
+        plans/remote-agent-workers-prd.md §10 task η brings it, with the
+        trials that qualify a host.
+        """
+        root = self.config.project_root
+        ledger = AgentLedger(agent_attempts_db(root), wall_time_source=lambda: self.agent_recovery_clock())
+        self.agent_pool = AgentPool(ledger, project_id=self.config.fused_memory.project_id)
+        self.agent_recovery = AgentRecovery(
+            ledger=ledger,
+            transport=AgentTransport.for_project(
+                root, ledger=ledger, deployed_sha=self._deployed_sha,
+                code_checkout=None if self._deployed_sha is None else resolve_code_checkout()),
+            live_claimants=lambda: {
+                workflow.claimant_run_id for workflow in self._slot_workflow_registry().values()},
+            revoked_hosts=lambda: self.agent_pool.revoked_hosts,
+            escalations=AttemptEscalations(
+                queue=lambda: self._escalation_queue,
+                task_status=lambda task_id: self.scheduler.get_status(task_id),
+                block_task=self._block_for_remote_attempt,
+                filing_claimant=lambda: self._filing_claimant_run_id),
+        )
+        self.git_ops.teardown_fence = self.agent_recovery.teardown_refusal
+
+    async def _remote_attempt_fences(self) -> TaskFences:
+        return await self.agent_recovery.fences()
+
+    async def _block_for_remote_attempt(self, task_id: str) -> None:
+        await self.scheduler.set_task_status(task_id, TaskStatus.BLOCKED)
+
+    async def _reload_agent_hosts(self) -> dict[str, Any]:
+        """Put the agent-host roster in force and fence what it revokes; the ``agent_hosts`` of a reload's report."""
+        reloaded = await self.agent_pool.reload(os.environ)
+        journal_fault = None
+        try:
+            await self.agent_recovery.take_over()
+        except LedgerUnavailable as unavailable:
+            journal_fault = str(unavailable)
+        return {
+            'refusal': reloaded.refusal, 'draining': list(reloaded.draining), 'revoked': list(reloaded.revoked),
+            'journal_fault': journal_fault,
+        }
+
+    async def _start_agent_workers(self) -> None:
+        """Put the agent-host roster in force and take over what the last process left running.
+
+        Writes the journal alone; the ``agent-recovery`` service asks the
+        workers. A roster that cannot be used is raised last, so that the
+        startup alarm reports it and the takeover has happened.
+        """
+        reloaded = await self.agent_pool.reload(os.environ)
+        await self.agent_recovery.take_over()
+        if reloaded.refusal is not None:
+            raise AgentHostsError(reloaded.refusal)
+
     def _build_lifecycle_registry(self) -> None:
         """Build ``self._lifecycle`` in the canonical service order.
 
@@ -2839,7 +2909,7 @@ class Harness:
         flake-debt-resolution, flake-ledger-health, progress-age,
         idle-workflow-reaper, merge-test-schedule-fit, task-selector-index,
         task-selector-governor, known-red-tick, known-red-search,
-        agent-cgroup-sweep, shadow-settle.
+        agent-cgroup-sweep, shadow-settle, agent-recovery.
         loop-stall-monitor starts first so it watches every other service's
         whole life, and stops last (task 7366). escalation-server and
         merge-worker start next: the recovery block (which runs immediately
@@ -2866,6 +2936,8 @@ class Harness:
         registered and reads its mode per pass (task 12429), and so is
         task-selector-index and task-selector-governor (task 8396). agent-cgroup-sweep
         always runs and is a no-op unless startup split the service (task 10462).
+        agent-recovery always runs too, and finds nothing where no remote attempt
+        was ever made (task 15641).
         """
         if self._lifecycle is not None:
             return
@@ -3147,6 +3219,15 @@ class Harness:
             name='shadow-settle',
             pass_fn=self._run_shadow_settle_pass,
             interval_secs=SHADOW_SETTLE_INTERVAL_SECS,
+            backoff=sweep_backoff,
+            stop_timeout_secs=_LIFECYCLE_SWEEP_STOP_TIMEOUT_SECS,
+            max_failure_logs=_BG_LOOP_MAX_FAILURE_LOGS,
+            streak_port=streak_port,
+        ))
+        registry.register(BackgroundService(
+            name='agent-recovery',
+            pass_fn=self.agent_recovery.reconcile,
+            interval_secs=AGENT_RECOVERY_INTERVAL_SECS,
             backoff=sweep_backoff,
             stop_timeout_secs=_LIFECYCLE_SWEEP_STOP_TIMEOUT_SECS,
             max_failure_logs=_BG_LOOP_MAX_FAILURE_LOGS,
@@ -3764,6 +3845,7 @@ class Harness:
                 # First: 2d returns stranded in-progress tasks to pending, which would
                 # hide them from the seed's dispatched rule (plans/priority-at-later-gates-prd.md §6.2).
                 StartupStep('2c0-first-eligible-seed', self.scheduler.seed_first_eligible),
+                StartupStep('2b-agent-workers', self._start_agent_workers),
                 StartupStep('2c', self._recover_crashed_tasks),
                 StartupStep('2c2', self._reconcile_lane_checkouts),
                 StartupStep('2c3-streak-alarms', self._inherit_pending_streak_alarms),
@@ -4465,9 +4547,10 @@ class Harness:
                 claims.append(claim)
         return claims, unresolvable
 
-    async def _reap_zombie_sidecars(self) -> ReapTally:
-        """Clear each sidecar whose owner is dead and whose task is known and
-        not in-progress (plans/session-resume-eligibility-seam-prd.md D7).
+    async def _reap_zombie_sidecars(self, fences: TaskFences) -> ReapTally:
+        """Clear each sidecar whose owner is dead and whose task is known,
+        not in-progress (plans/session-resume-eligibility-seam-prd.md D7) and
+        not held by *fences*.
         """
         claims, unresolvable = self._surviving_sidecar_claims(datetime.now(UTC))
         liveness = [(claim, owner_alive(claim)) for claim in claims]
@@ -4486,7 +4569,8 @@ class Harness:
         clear_failed = 0
         for claim, alive in liveness:
             status = statuses.get(claim.task_id)
-            verdict = reap_verdict(owner_alive=alive, status=status)
+            verdict = reap_verdict(
+                owner_alive=alive, status=status, fenced=fences.on(claim.task_id) is not None)
             verdicts.append(verdict)
             if verdict is not ReapVerdict.REAP:
                 continue
@@ -5044,6 +5128,9 @@ class Harness:
             self._file_pool_storage_absent_escalation()
             return failures
 
+        # What an unresolved remote attempt holds is left as it is (task 15641).
+        fences = await self.agent_recovery.fences()
+
         # Orphaned-transcript sweep (task 3619, INV-7): archive whatever the
         # last process's SIGKILL — or a held, un-archivable transcript — left
         # behind, BEFORE the loop below starts calling cleanup_worktree.  A
@@ -5057,7 +5144,7 @@ class Harness:
         # §F4): before 2d's re-pend, so 'in-progress' is still ground truth; and
         # before the per-entry loop below, so no sidecar is adopted then cleared.
         try:
-            await self._reap_zombie_sidecars()
+            await self._reap_zombie_sidecars(fences)
         except Exception as exc:
             failures.record('agent-session-reaper', exc)
 
@@ -5082,7 +5169,10 @@ class Harness:
             if not entry.is_dir():
                 continue
             try:
-                dispositions[await self._recover_worktree_entry(entry)] += 1
+                if self._keep_fenced_worktree(entry, fences):
+                    dispositions[_WorktreeRecovery.FENCED] += 1
+                else:
+                    dispositions[await self._recover_worktree_entry(entry)] += 1
             except Exception as exc:
                 failures.record(entry.name, exc)
 
@@ -5094,6 +5184,35 @@ class Harness:
                 f'{cleaned} worktrees cleaned'
             )
         return failures
+
+    def _keep_fenced_worktree(self, entry: Path, fences: TaskFences) -> bool:
+        """Whether an unresolved remote attempt holds *entry*'s task; its checkout is then kept as it is.
+
+        A held lane gets its assignment back, so that no other task is given it.
+        """
+        task_id = self._task_of_checkout(entry)
+        if task_id is None or (decision := fences.on(task_id)) is None:
+            return False
+        logger.warning(
+            'Recovery: %s is kept as it is, because a remote attempt holds task %s: %s',
+            entry.name, task_id, decision.detail)
+        pool = self.git_ops.warm_lane_pool
+        if pool is not None and pool.is_lane(entry):
+            pool.restore_assignment(task_id, entry)
+        self._preserved_worktrees.add(task_id)
+        return True
+
+    def _task_of_checkout(self, entry: Path) -> str | None:
+        """The task *entry* was dispatched for: a lane's by its record, else its metadata; a worktree's by its name."""
+        pool = self.git_ops.warm_lane_pool
+        if pool is None or not pool.is_lane(entry):
+            return entry.name if classify_worktree_entry(entry.name) == 'task' else None
+        record = self.git_ops._lane_lifecycle.read(entry)
+        if record is None:
+            return TaskArtifacts.read_lane_task_id(
+                TaskArtifacts.meta_root_for(self.git_ops.worktree_base, entry.name))
+        assigned = record.state in (DurableLaneState.ASSIGNED, DurableLaneState.IN_USE)
+        return record.task_id if assigned else None
 
     async def _recover_worktree_entry(self, entry: Path) -> _WorktreeRecovery:
         """Recover, clean up or skip one surviving worktree directory."""
@@ -5867,10 +5986,15 @@ class Harness:
             )
             return failures
         live_ids = {str(k) for k in statuses}
+        fences = await self.agent_recovery.fences()
 
         dispositions: Counter[_OrphanDisposition] = Counter()
         for entry in worktree_base.iterdir():
             if not entry.is_dir():
+                continue
+            if fences.on(entry.name) is not None:
+                # An unresolved remote attempt may hold the task although the row is gone.
+                dispositions[_OrphanDisposition.KEPT] += 1
                 continue
             try:
                 dispositions[await self._reap_orphan_entry(entry, live_ids)] += 1
@@ -6101,9 +6225,11 @@ class Harness:
                 'error' if err is not None else 'empty',
             )
             return set()
+        fences = await self.agent_recovery.fences()
         return {
             b for b in candidates
             if (status := statuses.get(b)) is not None
+            and fences.on(b) is None
             and status not in TERMINAL_STATUSES
             and status not in _WARM_LANE_RECLAIM_PROTECTED_STATUSES
         }
@@ -6166,9 +6292,10 @@ class Harness:
             return
 
         released = 0
+        fences = await self.agent_recovery.fences()
         for branch in list(assignments.keys()):
             status = statuses.get(branch)
-            if status not in TERMINAL_STATUSES:
+            if status not in TERMINAL_STATUSES or fences.on(branch) is not None:
                 continue
             if self.scheduler.is_dispatched(branch):
                 # Live-acquire guard: a workflow may have just acquired this
@@ -6286,9 +6413,10 @@ class Harness:
         assigned, statuses = prologue
 
         released = 0
+        fences = await self.agent_recovery.fences()
         for lane_name, _rec, task_id in assigned:
             status = statuses.get(task_id)
-            if status not in TERMINAL_STATUSES:
+            if status not in TERMINAL_STATUSES or fences.on(task_id) is not None:
                 continue
             if self.scheduler.is_dispatched(task_id):
                 # Live-acquire guard: a workflow may have just acquired this
@@ -7163,6 +7291,13 @@ class Harness:
         # still calls this function unconditionally for every candidate
         # (task 2243 step-12 parity — no driver-level continue reintroduced).
         if self._holds_task(tid):
+            return None
+
+        # An unresolved remote attempt's recovery owns a blocked task: it files
+        # the one escalation, and no merge may start from a tree the worker's
+        # result has yet to reach. An in-progress row still goes back to
+        # pending below, where the scheduler withholds it (task 15641).
+        if status == TaskStatus.BLOCKED and (await self.agent_recovery.fences()).on(tid) is not None:
             return None
 
         branch = f'{self.git_ops.config.branch_prefix}{tid}'
@@ -11766,6 +11901,7 @@ class Harness:
                 # guarantee, and the factory's keyword-set tripwire enforces.
                 resume_outcome_sink=self,
                 shadow_coordinator=self._shadow_coordinator,
+                attempt_fence=self.agent_recovery.launch_refusal,
                 queued_work_launch=launch_for(
                     assignment, scheduler=self.scheduler, git_ops=self.git_ops,
                     event_store=self.event_store, config=self.config,
@@ -16278,6 +16414,14 @@ class Harness:
         """True iff a workflow slot is currently active for ``task_id``."""
         return task_id in self._workflow_cancel_events
 
+    async def recover_agent_attempt(self, ref: RequestRef, *, operator: str, reason: str) -> dict[str, Any]:
+        """Try *ref*'s remote attempt again now (escalation tool of the same name)."""
+        return await _attempt_answer(self.agent_recovery.recover(ref, operator=operator, reason=reason))
+
+    async def abandon_agent_attempt(self, ref: RequestRef, order: AbandonOrder) -> dict[str, Any]:
+        """End *ref*'s remote attempt as *order* says (escalation tool of the same name)."""
+        return await _attempt_answer(self.agent_recovery.abandon(ref, order))
+
     async def clear_verify_host_quarantine(self, host: str) -> dict[str, Any]:
         """Operator clear of a benched remote verify host (task 6565, design D6).
 
@@ -20743,6 +20887,9 @@ class Harness:
           remote-host gate) re-offers its free turns, so a raised
           ``verify_admission_task_slots`` or host ``task_slots`` grants queued
           legs at once instead of at the next arrival or departure.
+        * Agent-host roster (task 15641) — re-read first, and applied even when
+          the config then fails to load: its ``enabled`` flag is the kill
+          switch of a host, which a typo in another file must not disarm.
         * config_path injection — ``apply_reload``'s return dict intentionally omits
           ``config_path``; this method supplies it from ``ORCH_CONFIG_PATH``.
         * I7 audit — every call (success or failure) is recorded as a
@@ -20752,9 +20899,13 @@ class Harness:
         error}`` verbatim from ``apply_reload`` plus the injected ``config_path``,
         the two config-key census lists, and ``verify_hosts``: one row per host
         whose action is not ``unchanged`` (verify_host_roster.py::host_report_rows),
-        ``[]`` when the load failed.
+        ``[]`` when the load failed.  ``agent_hosts`` is always there:
+        ``{refusal, draining, revoked, journal_fault}``
+        (agent_pool.py::RosterReload), the last one None while the journal of
+        remote attempts can be read.
         """
         config_path = os.environ.get('ORCH_CONFIG_PATH')
+        agent_hosts = await self._reload_agent_hosts()
 
         def _load_failure_report(error: str) -> dict[str, Any]:
             """Build+audit+warn the shared I1 fail-closed shape for a load failure."""
@@ -20771,6 +20922,7 @@ class Harness:
                 'unknown_config_keys': [],
                 'ignored_config_keys': [],
                 'verify_hosts': [],
+                'agent_hosts': agent_hosts,
             }
             if self.event_store:
                 self.event_store.emit(EventType.config_reload, data=report)
@@ -20801,6 +20953,7 @@ class Harness:
             speculation_headroom=self._speculation_headroom(),
         )
         report['config_path'] = config_path
+        report['agent_hosts'] = agent_hosts
         # Surface the freshly-loaded config's unknown-key census (task 2989) so
         # the reload MCP tool reports phantom keys pydantic silently dropped.
         # apply_reload itself is left unchanged (it only diffs model_fields).

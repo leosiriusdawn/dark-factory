@@ -83,13 +83,13 @@ FUSED_MEMORY_TOOLS: tuple[str, ...] = (
 # composes onto the same server
 # (orchestrator/src/orchestrator/mcp/ops_tools.py::OPS_TOOL_NAMES).
 ESCALATION_TOOLS: tuple[str, ...] = (
-    'amend_escalation', 'claim_policy_class', 'claim_warm_worktree',
+    'abandon_agent_attempt', 'amend_escalation', 'claim_policy_class', 'claim_warm_worktree',
     'clear_verify_host_quarantine', 'declare_pin', 'ensure_main_fix_task',
     'escalate_blocker', 'escalate_info', 'evict_workflow', 'get_escalation',
     'get_merge_halt_status', 'get_merge_queue', 'get_pending_escalations',
     'get_task_escalation_history', 'get_task_escalations', 'get_task_runtime_state',
     'get_warm_lane_status', 'halt_merge_queue', 'halt_scheduler', 'merge_cancel',
-    'merge_relane', 'merge_request', 'merge_status', 'promote_to_l2',
+    'merge_relane', 'merge_request', 'merge_status', 'promote_to_l2', 'recover_agent_attempt',
     'release_policy_class', 'release_warm_worktree', 'release_workflow', 'reload_config',
     'resolve_escalation_shas', 'resolve_issue', 'resume_scheduler', 'stamp_triage',
     'unhalt_merge_queue',
@@ -155,9 +155,9 @@ OPERATOR_ONLY: Mapping[str, str] = MappingProxyType({
         'stamp_legacy_cancel_reason',
     )),
     **_reasons(_ESC, _OPERATOR_LEVER, (
-        'clear_verify_host_quarantine', 'evict_workflow', 'halt_merge_queue',
+        'abandon_agent_attempt', 'clear_verify_host_quarantine', 'evict_workflow', 'halt_merge_queue',
         'halt_scheduler', 'merge_cancel', 'merge_relane', 'release_workflow',
-        'reload_config', 'resume_scheduler', 'unhalt_merge_queue',
+        'recover_agent_attempt', 'reload_config', 'resume_scheduler', 'unhalt_merge_queue',
     )),
     **_reasons(_ESC, _OPERATOR_SESSION, (
         'claim_warm_worktree', 'get_warm_lane_status', 'release_warm_worktree',

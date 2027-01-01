@@ -1,0 +1,198 @@
+"""Whoever owns the project carries out an operator's request (orchestrator/agent_recovery_control.py)."""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import socket
+import threading
+from collections.abc import Callable, Iterator
+from pathlib import Path
+from typing import Any
+
+import pytest
+import uvicorn
+from _agent_attempt_fakes import (
+    LOST,
+    PROJECT,
+    UNREACHABLE,
+    attempt_spec,
+    binding,
+    workspace_ready,
+)
+from _escalation_server_factory import StubHarnessOps, dark_factory_server
+from escalation.queue import EscalationQueue
+from shared.project_layout import agent_attempts_db, escalation_queue_dir
+
+from orchestrator.agent_attempt_state import (
+    AttemptRecord,
+    AttemptState,
+    HandedToOperator,
+    Owner,
+    StartIntended,
+    Termination,
+    TerminationKind,
+)
+from orchestrator.agent_ledger import AgentLedger
+from orchestrator.agent_protocol import RequestRef
+from orchestrator.agent_recovery import AbandonOrder, AgentRecovery, RecoveryReport
+from orchestrator.agent_recovery_control import (
+    AbandonRequest,
+    RecoverRequest,
+    RequestRefused,
+    carry_out,
+)
+from orchestrator.agent_recovery_escalations import AttemptEscalations
+from orchestrator.config import EscalationConfig, OrchestratorConfig
+from orchestrator.project_lock import ProjectLocked, acquire_project_lock, hold_project_lock
+
+pytestmark = pytest.mark.medium
+
+_ORDER = AbandonOrder(
+    operator='leo', reason='the disk died', loss='one review',
+    termination=Termination(kind=TerminationKind.HOST_ISOLATED, evidence='powered off'))
+
+
+@pytest.fixture
+def listener() -> Iterator[socket.socket]:
+    """The port of the project's MCP server, which refuses every connection until a server listens on it."""
+    with socket.socket() as bound:
+        bound.bind(('127.0.0.1', 0))
+        yield bound
+
+
+@pytest.fixture
+def config(tmp_path: Path, listener: socket.socket) -> OrchestratorConfig:
+    host, port = listener.getsockname()
+    return OrchestratorConfig(project_root=tmp_path, escalation=EscalationConfig(host=host, port=port))
+
+
+async def _held(config: OrchestratorConfig) -> AttemptRecord:
+    """An attempt that was handed to an operator, with its escalation open on disk."""
+    async def status(task_id: str) -> str:
+        return 'blocked'
+
+    async def block(task_id: str) -> None:
+        raise AssertionError('it is blocked already')
+
+    ledger = AgentLedger(agent_attempts_db(config.project_root))
+    record = await ledger.acquire(attempt_spec(project=PROJECT), binding(), slots=1)
+    for event, by in (
+        (workspace_ready(record), Owner.WORKFLOW), (StartIntended(), Owner.WORKFLOW), (LOST, Owner.WORKFLOW),
+        (UNREACHABLE, Owner.RECOVERY),
+    ):
+        record = (await ledger.apply(record.ref, event, by=by)).record
+    escalation_id = await AttemptEscalations(
+        queue=lambda: EscalationQueue(escalation_queue_dir(config.project_root)), task_status=status,
+        block_task=block, filing_claimant=lambda: None).hand_over(record, 'too long')
+    assert escalation_id is not None
+    handed = HandedToOperator(escalation_id=escalation_id)
+    return (await ledger.apply(record.ref, handed, by=Owner.RECOVERY)).record
+
+
+class TestWhileTheServiceIsStopped:
+    def test_the_command_acts_itself_and_closes_the_escalation_on_disk(self, config: OrchestratorConfig) -> None:
+        record = asyncio.run(_held(config))
+
+        report = carry_out(AbandonRequest(record.ref, _ORDER), config)
+
+        assert (report.resolved, report.state) == (True, AttemptState.ABANDONED.value)
+        queue = EscalationQueue(escalation_queue_dir(config.project_root))
+        assert queue.get_pending() == []
+        escalation_id = record.require_hold().escalation_id
+        assert escalation_id is not None
+        closed = queue.get(escalation_id)
+        assert closed is not None
+        assert closed.status == 'resolved'
+
+    def test_nobody_else_can_start_until_it_is_done(
+        self, config: OrchestratorConfig, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        record = asyncio.run(_held(config))
+        tried: list[str] = []
+        abandon = AgentRecovery.abandon
+
+        async def watched(recovery: AgentRecovery, ref: RequestRef, order: AbandonOrder) -> RecoveryReport:
+            with pytest.raises(ProjectLocked) as locked:
+                acquire_project_lock(config.project_root)
+            tried.append(locked.value.holder)
+            return await abandon(recovery, ref, order)
+
+        monkeypatch.setattr(AgentRecovery, 'abandon', watched)
+        carry_out(AbandonRequest(record.ref, _ORDER), config)
+        assert len(tried) == 1
+        with hold_project_lock(config.project_root):
+            pass
+
+
+class _Server(uvicorn.Server):
+    """A server that says when it accepts connections, or that it never will."""
+
+    def __init__(self, config: uvicorn.Config) -> None:
+        super().__init__(config)
+        self.settled = threading.Event()
+
+    async def startup(self, sockets: list[socket.socket] | None = None) -> None:
+        await super().startup(sockets=sockets)
+        self.settled.set()
+
+    def run(self, sockets: list[socket.socket] | None = None) -> None:
+        try:
+            super().run(sockets=sockets)
+        finally:
+            self.settled.set()
+
+
+@contextlib.contextmanager
+def _serving(config: OrchestratorConfig, listener: socket.socket, **ops: Callable[..., Any]) -> Iterator[None]:
+    """The running orchestrator of this project: it holds the lock, and its MCP server answers on *listener*."""
+    queue = EscalationQueue(escalation_queue_dir(config.project_root))
+    app = dark_factory_server(queue, ops=StubHarnessOps(**ops)).http_app()
+    server = _Server(uvicorn.Config(app, log_level='error'))
+    thread = threading.Thread(target=server.run, args=([listener],), daemon=True)
+    with hold_project_lock(config.project_root):
+        thread.start()
+        try:
+            server.settled.wait()
+            assert server.started
+            yield
+        finally:
+            server.should_exit = True
+            thread.join()
+
+
+class TestWhileTheServiceRuns:
+    _REF = RequestRef(request_id=attempt_spec().identity.request_id, generation=3)
+
+    def _report(self) -> RecoveryReport:
+        return RecoveryReport(
+            request_id=str(self._REF.request_id), generation=3, project_id=PROJECT, task_id='42', host='box',
+            state='held', resolved=False, detail='the worker is gone')
+
+    def test_it_is_asked_and_the_journal_is_left_to_it(
+        self, config: OrchestratorConfig, listener: socket.socket,
+    ) -> None:
+        asked: list[tuple[Any, ...]] = []
+
+        async def recover(ref: RequestRef, *, operator: str, reason: str) -> dict[str, Any]:
+            asked.append((ref, operator, reason))
+            return self._report().to_dict()
+
+        async def abandon(ref: RequestRef, order: AbandonOrder) -> dict[str, Any]:
+            asked.append((ref, order))
+            return {'error': 'nothing shows it', 'code': 'unproven'}
+
+        with _serving(config, listener, recover_agent_attempt=recover, abandon_agent_attempt=abandon):
+            assert carry_out(RecoverRequest(self._REF, operator='leo', reason='try it'), config) == self._report()
+            with pytest.raises(RequestRefused, match='unproven: nothing shows it'):
+                carry_out(AbandonRequest(self._REF, _ORDER), config)
+
+        assert asked == [(self._REF, 'leo', 'try it'), (self._REF, _ORDER)]
+        assert not agent_attempts_db(config.project_root).exists()
+
+    def test_but_does_not_answer(self, config: OrchestratorConfig) -> None:
+        with hold_project_lock(config.project_root), pytest.raises(RequestRefused) as refused:
+            carry_out(RecoverRequest(self._REF, operator='leo', reason='try it'), config)
+        for fact in ('PID', f':{config.escalation.port}/mcp'):
+            assert fact in str(refused.value)
+        assert not agent_attempts_db(config.project_root).exists()

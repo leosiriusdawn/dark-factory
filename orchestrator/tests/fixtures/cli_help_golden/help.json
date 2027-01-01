@@ -21,6 +21,55 @@
     ],
     "usage": "[OPTIONS] COMMAND [ARGS]..."
   },
+  "agent-host abandon": {
+    "options": [
+      [
+        "--request TEXT",
+        "The full request id of the attempt  [required]"
+      ],
+      [
+        "--generation INTEGER RANGE",
+        "The generation of the attempt  [x>=1; required]"
+      ],
+      [
+        "--reason TEXT",
+        "Why the attempt is given up  [required]"
+      ],
+      [
+        "--loss TEXT",
+        "What is lost with it  [required]"
+      ],
+      [
+        "--terminated KIND",
+        "Why its worker cannot act any more: processes_exited, host_rebooted or host_isolated"
+      ],
+      [
+        "--evidence TEXT",
+        "What shows it"
+      ],
+      [
+        "--effect CALL=OUTCOME",
+        "What an open tool call did: applied or not_applied"
+      ],
+      [
+        "--discard-copy",
+        "Delete the worker's copy too, which may be the only one"
+      ],
+      [
+        "--json",
+        "Print the outcome as one JSON document"
+      ],
+      [
+        "--config PATH",
+        "Path to orchestrator config YAML (REQUIRED unless ORCH_CONFIG_PATH is set). Selects the target project \u2014 sets project_root and fused_memory.project_id."
+      ],
+      [
+        "--help",
+        "Show this message and exit."
+      ]
+    ],
+    "usage": "[OPTIONS]"
+  },
   "agent-host check": {
     "options": [
       [
@@ -30,6 +79,52 @@
       [
         "--json",
         "Print the report as one JSON document"
+      ],
+      [
+        "--config PATH",
+        "Path to orchestrator config YAML (REQUIRED unless ORCH_CONFIG_PATH is set). Selects the target project \u2014 sets project_root and fused_memory.project_id."
+      ],
+      [
+        "--help",
+        "Show this message and exit."
+      ]
+    ],
+    "usage": "[OPTIONS]"
+  },
+  "agent-host recover": {
+    "options": [
+      [
+        "--request TEXT",
+        "The full request id of the attempt  [required]"
+      ],
+      [
+        "--generation INTEGER RANGE",
+        "The generation of the attempt  [x>=1; required]"
+      ],
+      [
+        "--reason TEXT",
+        "Why it is tried again now  [default: asked for on the command line]"
+      ],
+      [
+        "--json",
+        "Print the outcome as one JSON document"
+      ],
+      [
+        "--config PATH",
+        "Path to orchestrator config YAML (REQUIRED unless ORCH_CONFIG_PATH is set). Selects the target project \u2014 sets project_root and fused_memory.project_id."
+      ],
+      [
+        "--help",
+        "Show this message and exit."
+      ]
+    ],
+    "usage": "[OPTIONS]"
+  },
+  "agent-host status": {
+    "options": [
+      [
+        "--json",
+        "Print the status as one JSON document"
       ],
       [
         "--config PATH",

@@ -3076,6 +3076,13 @@ class TestSentinelRegistry:
         assert Sentinel.INFO_L0_STATUS_INFO in PREFIX_SENTINELS
         assert subject_for('orchestrator-self-redeploy') == SentinelSubject(Sentinel.ORCHESTRATOR_SELF_REDEPLOY)
 
+    def test_a_benched_agent_host_parses_as_its_prefix_member(self):
+        from escalation.filing import SentinelSubject, subject_for
+        from escalation.models import Sentinel
+
+        benched = Sentinel.AGENT_HOST_BENCHED
+        assert subject_for(f'{benched.value}laptop') == SentinelSubject(benched, 'laptop')
+
 
 class TestCheckEvidencePublic:
     """models.check_evidence: the evidence shape check, public for the filing layer."""

@@ -2,16 +2,32 @@
 caller and without mistaking an unknown for done.
 
 First consumer: git_ops.py::GitOps.ephemeral_worktree.
+
+``teardown_refusal`` is the question before the first step: whether something
+still needs the checkout.
 """
 from __future__ import annotations
 
 import asyncio
 import os
-from collections.abc import Coroutine
+from collections.abc import Awaitable, Callable, Coroutine
 from pathlib import Path
-from typing import Any, TypeVar
+from typing import Any, TypeAlias, TypeVar
 
 T = TypeVar('T')
+
+TeardownFence: TypeAlias = Callable[[str], Awaitable[str | None]]
+"""Why this task's checkout must stay as it is, or None."""
+
+
+async def teardown_refusal(fence: TeardownFence | None, task_id: str) -> str | None:
+    """What *fence* says about *task_id*; a fence that cannot answer refuses, and no fence never does."""
+    if fence is None:
+        return None
+    try:
+        return await fence(task_id)
+    except Exception as error:
+        return f'nobody can say whether the checkout is still needed: {type(error).__name__}: {error}'
 
 
 def path_confirmed_absent(path: Path) -> bool:

@@ -391,8 +391,16 @@ def _refuse_the_operators_roster_file(monkeypatch, session_roster_locating_env: 
     monkeypatch.setattr("orchestrator.config.roster_file_path", guarded_roster_file_path)
 
 
+@pytest.fixture(scope="session")
+def _empty_agent_hosts_file(tmp_path_factory) -> str:
+    """A roster of no agent hosts (agent_hosts.py::AGENT_HOSTS_FILE_ENV); it must exist, because a named file that is missing is refused."""
+    roster = tmp_path_factory.mktemp("agent-hosts") / "agent-hosts.yaml"
+    roster.write_text("hosts: {}\n")
+    return str(roster)
+
+
 @pytest.fixture(autouse=True)
-def _isolate_orch_config(monkeypatch, tmp_path, _session_roster_locating_env):
+def _isolate_orch_config(monkeypatch, tmp_path, _session_roster_locating_env, _empty_agent_hosts_file):
     """Isolate OrchestratorConfig from the real project tree for every test.
 
     ORCH_CONFIG_PATH is pinned to the canonical top-level
@@ -413,10 +421,10 @@ def _isolate_orch_config(monkeypatch, tmp_path, _session_roster_locating_env):
     Precedence keeps this safe: explicit kwargs still win over the env, which overrides
     only ``project_root`` and the host-reaching knobs: laptop runner, ``prefer_remote``
     (task 5053), ``verify_use_cgroup_scope`` (task 5206),
-    ``verify_cold_preprovision_command`` (task 6917) and the verify-host roster file
-    (task 11734), so a bare config never ssh's the laptop, spawns a real systemd scope,
-    runs a real ``uv sync`` or reads the operator's roster; all else loads from
-    yaml/defaults.
+    ``verify_cold_preprovision_command`` (task 6917), the verify-host roster file
+    (task 11734) and the agent-host roster file (task 15641), so a bare config never ssh's
+    the laptop, spawns a real systemd scope, runs a real ``uv sync`` or reads either of the
+    operator's rosters; all else loads from yaml/defaults.
     Config-loading tests already use ``tmp_path`` as their project_root, so the
     env value agrees with the YAML they write.  The opt-in
     ``code_default_config`` fixture runs after this autouse fixture and still
@@ -430,6 +438,7 @@ def _isolate_orch_config(monkeypatch, tmp_path, _session_roster_locating_env):
     monkeypatch.setenv("ORCH_PROJECT_ROOT", str(tmp_path))
     monkeypatch.setenv("ORCH_VERIFY_RUNNERS", "[]")
     monkeypatch.setenv("ORCH_VERIFY_HOSTS_FILE", _ABSENT_VERIFY_HOSTS_FILE)
+    monkeypatch.setenv("ORCH_AGENT_HOSTS_FILE", _empty_agent_hosts_file)
     monkeypatch.setenv("ORCH_EVAL_PRICE_SHEET", _ABSENT_EVAL_PRICE_SHEET)
     _refuse_the_operators_roster_file(monkeypatch, _session_roster_locating_env)
     monkeypatch.setenv("ORCH_VERIFY_HOST_POLICY", "prefer_local")

@@ -22,7 +22,7 @@ from __future__ import annotations
 
 import asyncio
 import sqlite3
-from collections.abc import Callable, Collection, Iterator
+from collections.abc import Callable, Collection, Iterator, Sequence
 from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from datetime import datetime
@@ -33,7 +33,7 @@ from pydantic import ValidationError
 from shared.sqlite_sync_base import apply_full_durability_pragmas_sync
 from shared.tasks_db_readonly import connect_readonly
 
-from orchestrator.agent_attempt_decision import Decision, decide
+from orchestrator.agent_attempt_decision import Decision, TaskFences, decide
 from orchestrator.agent_attempt_state import (
     AttemptEvent,
     AttemptRecord,
@@ -131,8 +131,8 @@ class AgentLedger:
     Constructing one does no IO, and reading a journal nobody has written
     finds nothing and creates nothing. Every call runs off the event loop and
     raises ``LedgerUnavailable`` when the journal cannot answer, except
-    ``decide``, which answers that the task is fenced. A change can still land
-    after the call that asked for it is cancelled, so its caller has to read
+    ``decide`` and ``fences``, which answer that the task is fenced. A change can
+    still land after the call that asked for it is cancelled, so its caller has to read
     the attempt again.
     """
 
@@ -160,7 +160,11 @@ class AgentLedger:
 
     async def apply(self, ref: RequestRef, event: AttemptEvent, *, by: Owner) -> Applied:
         """Make *event* durable; see ``AttemptRecord.after`` for what is refused."""
-        return await asyncio.to_thread(self._apply, ref, event, by)
+        return await self.apply_all(ref, [(event, by)])
+
+    async def apply_all(self, ref: RequestRef, events: Sequence[tuple[AttemptEvent, Owner]]) -> Applied:
+        """Make *events* durable in their order, each by its owner, or none of them once one is refused."""
+        return await asyncio.to_thread(self._apply_all, ref, events)
 
     async def attempt(self, ref: RequestRef) -> AttemptRecord:
         """The attempt *ref* names, whether or not it is its task's newest."""
@@ -175,9 +179,29 @@ class AgentLedger:
             lease = await self.task(project_id, task_id)
         except LedgerUnavailable as unavailable:
             return Decision.unreadable(str(unavailable))
+        return self.judge(lease.latest, live_claimants=live_claimants)
+
+    def judge(
+        self, record: AttemptRecord | None, *, live_claimants: Collection[str], revoked_hosts: Collection[str] = (),
+    ) -> Decision:
+        """What *record* needs next by this journal's clock, protocols and policy; reads nothing."""
         return decide(
-            lease.latest, now=self._now(), live_claimants=live_claimants,
+            record, now=self._now(), live_claimants=live_claimants, revoked_hosts=revoked_hosts,
             protocols=self._protocols, policy=self.policy)
+
+    async def fences(self, *, live_claimants: Collection[str], revoked_hosts: Collection[str] = ()) -> TaskFences:
+        """Every task an attempt fences now; an unreadable attempt fences its own, an unreadable journal all."""
+        try:
+            snapshot = await self.snapshot()
+        except LedgerUnavailable as unavailable:
+            return TaskFences({}, journal_fault=str(unavailable))
+        judged = {
+            record.identity.task_id: decision for record in snapshot.attempts
+            if (decision := self.judge(
+                record, live_claimants=live_claimants, revoked_hosts=revoked_hosts)).fenced
+        }
+        unreadable = {attempt.task_id: Decision.unreadable(attempt.detail) for attempt in snapshot.unreadable}
+        return TaskFences({**judged, **unreadable})
 
     async def snapshot(self) -> LedgerSnapshot:
         return await asyncio.to_thread(self._snapshot)
@@ -229,10 +253,12 @@ class AgentLedger:
         if taken >= slots:
             raise LeaseRefused(Refusal.HOST_FULL, f'{taken} of {slots} slots of {record.host.name} are taken')
 
-    def _apply(self, ref: RequestRef, event: AttemptEvent, by: Owner) -> Applied:
+    def _apply_all(self, ref: RequestRef, events: Sequence[tuple[AttemptEvent, Owner]]) -> Applied:
         with self._writing() as journal:
-            record = _read_attempt(journal, ref)
-            after = record.after(event, by=by, at=self._now(), policy=self.policy)
+            record = after = _read_attempt(journal, ref)
+            at = self._now()
+            for event, by in events:
+                after = after.after(event, by=by, at=at, policy=self.policy)
             if after is not record:
                 journal.execute(
                     'UPDATE attempts SET active = ?, holds_slot = ?, outstanding = ?, record = ? WHERE request_id = ?',

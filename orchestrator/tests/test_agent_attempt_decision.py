@@ -33,11 +33,13 @@ from _agent_attempt_fakes import (
 
 from orchestrator.agent_attempt_decision import Decision, RecoveryStep, decide
 from orchestrator.agent_attempt_state import (
+    BEFORE_START_INTENT,
     AttemptEvent,
     AttemptRecord,
     AttemptState,
     EffectReported,
     Fenced,
+    FenceReason,
     HandedToOperator,
     Held,
     HoldReason,
@@ -120,6 +122,36 @@ class TestAWorkflowsAttempt:
         )
         assert decision.step is (Step.RELEASE if state in (S.RESERVED, S.PREPARED) else Step.FENCE)
         assert ('gone' if why == 'orphaned' else 'overdue') in decision.detail
+
+
+class TestWhyAWorkflowLosesItsAttempt:
+    _SITUATIONS = [
+        ({}, FenceReason.CONTROLLER_RESTARTED),
+        ({'live_claimants': _LIVE, 'secs': 1e6}, FenceReason.LEASE_EXPIRED),
+        ({'live_claimants': _LIVE, 'revoked_hosts': ('laptop',)}, FenceReason.REVOKED),
+    ]
+
+    @pytest.mark.parametrize('state', [state for state in _BY_WORKFLOW if state not in BEFORE_START_INTENT])
+    @pytest.mark.parametrize(('situation', 'reason'), _SITUATIONS)
+    def test_is_the_fences_reason(self, state: AttemptState, situation: dict[str, Any], reason: FenceReason) -> None:
+        decision = _decide(record_in(state), **situation)
+        assert (decision.step, decision.fence_reason) == (Step.FENCE, reason)
+
+    @pytest.mark.parametrize('state', sorted(BEFORE_START_INTENT))
+    @pytest.mark.parametrize('situation', [situation for situation, _ in _SITUATIONS])
+    def test_needs_no_fence_before_the_start_intent(self, state: AttemptState, situation: dict[str, Any]) -> None:
+        decision = _decide(record_in(state), **situation)
+        assert (decision.step, decision.fence_reason) == (Step.RELEASE, None)
+
+    def test_is_not_another_hosts_revocation(self) -> None:
+        decision = _decide(record_in(S.RUNNING), live_claimants=_LIVE, revoked_hosts=('another',))
+        assert decision.step is Step.WAIT
+
+    @pytest.mark.parametrize('state', AttemptState)
+    def test_is_given_by_no_other_step(self, state: AttemptState) -> None:
+        for live in (_LIVE, ()):
+            decision = _decide(record_in(state), live_claimants=live, revoked_hosts=('laptop',))
+            assert (decision.fence_reason is not None) == (decision.step is Step.FENCE)
 
 
 class TestRecoverysNextWork:

@@ -1,0 +1,48 @@
+{
+  "task_id": "15641",
+  "reason": "Net-additive guard: GitOps's four teardown methods each refuse while an unresolved remote attempt holds the task (one branch each, over one shared helper), and the new harness test drives three sweeps and one registry that have no public seam.",
+  "measures": [
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/git_ops.py",
+      "baseline": 1568,
+      "current": 1574
+    },
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/git_ops.py::GitOps::cleanup_worktree",
+      "baseline": 19,
+      "current": 20
+    },
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/git_ops.py::GitOps::quarantine_worktree",
+      "baseline": 1,
+      "current": 2
+    },
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/git_ops.py::GitOps::release_lane_for_terminal_task",
+      "baseline": 16,
+      "current": 17
+    },
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/git_ops.py::GitOps::release_warm_lane",
+      "baseline": 4,
+      "current": 5
+    },
+    {
+      "measure": "total:cognitive",
+      "key": "<cluster>",
+      "baseline": 7144,
+      "current": 7150
+    },
+    {
+      "measure": "total:private_reads",
+      "key": "<cluster>",
+      "baseline": 5912,
+      "current": 5917
+    }
+  ]
+}

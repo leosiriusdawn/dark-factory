@@ -59,6 +59,7 @@ __all__ = [
     'AttemptUnresolved',
     'CommitSha',
     'ContractRecord',
+    'FencedExecutor',
     'LaunchInputs',
     'LocalExecutor',
     'NonBlank',
@@ -263,6 +264,27 @@ class LocalExecutor:
                 f'but this machine prepared sandboxed={prepared}'
             )
         return await self.invoke_agent(**spec.launch.arguments(), **context.arguments())
+
+
+@dataclass(frozen=True)
+class FencedExecutor:
+    """Runs an attempt through *inner* unless *refusal* says why an earlier one may still act on its task.
+
+    A *refusal* that cannot answer refuses too: launched wrongly, the attempt
+    would be a second writer.
+    """
+
+    inner: AttemptExecutor
+    refusal: Callable[[str], Awaitable[str | None]]
+
+    async def execute(self, spec: AgentAttemptSpec, context: AttemptContext) -> AgentResult:
+        try:
+            reason = await self.refusal(spec.identity.task_id)
+        except Exception as error:
+            reason = f'nobody can say whether an earlier attempt still runs: {type(error).__name__}: {error}'
+        if reason is not None:
+            raise AttemptUnresolved(spec.identity.request_id, reason)
+        return await self.inner.execute(spec, context)
 
 
 @dataclass(frozen=True, kw_only=True)

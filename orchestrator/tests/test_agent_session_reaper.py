@@ -17,6 +17,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 from shared import transcript_archive as transcript_archive_module
 
+from orchestrator.agent_attempt_decision import TaskFences
 from orchestrator.agent_session_reaper import (
     ReapTally,
     ReapVerdict,
@@ -74,24 +75,29 @@ def _claim(owner_pid: object) -> SessionSidecarClaim:
 class TestReapVerdict:
     @pytest.mark.parametrize('status', ['pending', 'blocked', 'done'])
     def test_dead_owner_and_known_non_in_progress_status_reaps(self, status: str):
-        assert reap_verdict(owner_alive=False, status=status) is ReapVerdict.REAP
+        assert reap_verdict(owner_alive=False, status=status, fenced=False) is ReapVerdict.REAP
 
     def test_dead_owner_and_in_progress_task_keeps(self):
         assert (
-            reap_verdict(owner_alive=False, status='in-progress')
+            reap_verdict(owner_alive=False, status='in-progress', fenced=False)
             is ReapVerdict.KEEP_IN_PROGRESS
         )
 
     @pytest.mark.parametrize('status', ['pending', 'in-progress'])
     def test_live_owner_keeps_whatever_the_status(self, status: str):
         assert (
-            reap_verdict(owner_alive=True, status=status)
+            reap_verdict(owner_alive=True, status=status, fenced=False)
             is ReapVerdict.KEEP_OWNER_ALIVE
         )
 
+    def test_a_fenced_task_keeps_whatever_the_status(self):
+        for status in ('pending', 'in-progress', None):
+            assert reap_verdict(owner_alive=False, status=status, fenced=True) is ReapVerdict.KEEP_FENCED
+        assert reap_verdict(owner_alive=True, status='pending', fenced=True) is ReapVerdict.KEEP_OWNER_ALIVE
+
     def test_dead_owner_and_unknown_status_keeps(self):
         assert (
-            reap_verdict(owner_alive=False, status=None)
+            reap_verdict(owner_alive=False, status=None, fenced=False)
             is ReapVerdict.KEEP_STATUS_UNKNOWN
         )
 
@@ -215,6 +221,8 @@ class TestReapTally:
                 ReapVerdict.KEEP_STATUS_UNKNOWN,
                 ReapVerdict.KEEP_STATUS_UNKNOWN,
                 ReapVerdict.KEEP_STATUS_UNKNOWN,
+                ReapVerdict.KEEP_FENCED,
+                ReapVerdict.KEEP_FENCED,
             ],
             clear_failed=0,
             unresolvable=4,
@@ -226,6 +234,7 @@ class TestReapTally:
         assert tally.kept_owner_alive == 1
         assert tally.kept_in_progress == 1
         assert tally.kept_status_unknown == 3
+        assert tally.kept_fenced == 2
         assert tally.unresolvable == 4
         assert tally.status_read_error is None
 
@@ -260,6 +269,7 @@ class TestReapTally:
             'kept_owner_alive': 0,
             'kept_in_progress': 0,
             'kept_status_unknown': 0,
+            'kept_fenced': 0,
             'unresolvable': 0,
             'status_read_error': 'boom',
         }
@@ -494,7 +504,7 @@ class TestZombieSidecarReap:
 
         monkeypatch.setattr(harness, '_resolve_recovery_artifact', _resolve)
 
-        tally = await harness._reap_zombie_sidecars()
+        tally = await harness._reap_zombie_sidecars(TaskFences({}))
 
         assert not sibling.exists()
         assert (tally.reaped, tally.unresolvable) == (1, 1)
@@ -509,7 +519,7 @@ class TestZombieSidecarReap:
         sibling = _seed_sidecar(base, '84', owner_pid=_DEAD_PID, task_id='84')
         _serve_statuses(harness, {'83': 'pending', '84': 'pending'})
 
-        tally = await harness._reap_zombie_sidecars()
+        tally = await harness._reap_zombie_sidecars(TaskFences({}))
 
         assert not sibling.exists()
         assert [row['task_id'] for row in _reaped_rows(harness)] == ['84']
@@ -540,6 +550,7 @@ class TestZombieSidecarReap:
             'kept_owner_alive': 1,
             'kept_in_progress': 1,
             'kept_status_unknown': 0,
+            'kept_fenced': 0,
             'unresolvable': 0,
             'status_read_error': None,
         }
@@ -558,6 +569,7 @@ class TestZombieSidecarReap:
             'kept_owner_alive': 0,
             'kept_in_progress': 0,
             'kept_status_unknown': 0,
+            'kept_fenced': 0,
             'unresolvable': 0,
             'status_read_error': None,
         }
@@ -589,9 +601,9 @@ class TestReaperWiredIntoCrashRecovery:
         order: list[str] = []
         real_reap = harness._reap_zombie_sidecars
 
-        async def _reap() -> ReapTally:
+        async def _reap(fences: TaskFences) -> ReapTally:
             order.append('reap')
-            return await real_reap()
+            return await real_reap(fences)
 
         monkeypatch.setattr(harness, '_reap_zombie_sidecars', _reap)
 

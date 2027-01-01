@@ -14,13 +14,17 @@ from typing import Any
 
 import pytest
 from _agent_attempt_fakes import (
+    APPLIED,
+    CLAIMANT,
     EFFECT,
+    GIVE_UP,
     LOST,
     NOW,
     PLAN,
     POLICY,
     PROJECT,
     TASK,
+    UNREACHABLE,
     WallClock,
     attempt_spec,
     binding,
@@ -36,6 +40,7 @@ from orchestrator.agent_attempt_state import (
     AttemptRecord,
     AttemptState,
     EffectOutcome,
+    FenceReason,
     LeaseRefused,
     LeaseRenewed,
     Owner,
@@ -75,10 +80,11 @@ class _Journal:
             yield conn
 
     async def attempt_in(self, state: AttemptState, *, spec: AgentAttemptSpec | None = None) -> AttemptRecord:
-        """A new attempt, led to *state* by its workflow."""
+        """A new attempt, led to *state* on the first journey that visits it."""
         ledger = self.open()
         record = await ledger.acquire(spec or attempt_spec(), binding(), slots=99)
-        for move in journeys(record)['clean']:
+        routes = journeys(record).values()
+        for move in next(route for route in routes if state in {record.state, *(move.leads_to for move in route)}):
             if record.state is state:
                 return record
             record = (await ledger.apply(record.ref, move.event, by=move.by)).record
@@ -265,6 +271,21 @@ class TestApplying:
         assert await _refusal(journal.open().apply(reserved_only.ref, wrong, by=Owner.WORKFLOW)) is Refusal.MISMATCH
         assert await journal.open().attempt(reserved_only.ref) == reserved_only
 
+    async def test_events_that_belong_together_are_taken_together_or_not_at_all(self, journal: _Journal) -> None:
+        running = await journal.attempt_in(S.RUNNING)
+        ledger = journal.open()
+        before = (await ledger.apply(running.ref, EFFECT, by=Owner.WORKFLOW)).record
+        prelude = [(LOST, Owner.RECOVERY), (UNREACHABLE, Owner.RECOVERY), (APPLIED, Owner.OPERATOR)]
+        unproven = GIVE_UP.model_copy(update={'termination': None})
+
+        refused = ledger.apply_all(running.ref, [*prelude, (unproven, Owner.OPERATOR)])
+        assert await _refusal(refused) is Refusal.UNPROVEN
+        assert await journal.open().attempt(running.ref) == before
+
+        applied = await ledger.apply_all(running.ref, [*prelude, (GIVE_UP, Owner.OPERATOR)])
+        assert (applied.changed, applied.record.state) == (True, S.ABANDONED)
+        assert await journal.open().attempt(running.ref) == applied.record
+
 
 class TestTheSnapshot:
     async def test_holds_what_is_still_outstanding_in_the_order_it_was_acquired(self, journal: _Journal) -> None:
@@ -278,6 +299,62 @@ class TestTheSnapshot:
         assert snapshot.taken_at == journal.clock.now
         await journal.open().apply(settled.ref, RemoteCopyReaped(), by=Owner.RECOVERY)
         assert (await journal.open().snapshot()).attempts == (running, successor)
+
+
+_EVERY_ENDING = (S.SETTLED, S.RELEASED, S.ABANDONED)
+
+
+class TestTheFences:
+    @pytest.mark.parametrize('state', AttemptState)
+    @pytest.mark.parametrize('live', [(CLAIMANT,), ()], ids=['driven', 'orphaned'])
+    async def test_hold_a_task_while_it_has_an_active_attempt(
+        self, journal: _Journal, state: AttemptState, live: tuple[str, ...],
+    ) -> None:
+        record = await journal.attempt_in(state)
+        fences = await journal.open().fences(live_claimants=live)
+        if state in _EVERY_ENDING:
+            assert fences.on(TASK) is None
+            return
+        decision = fences.on(TASK)
+        assert decision is not None
+        assert decision.fenced
+        assert decision.attempt == record
+        assert decision == await journal.open().decide(PROJECT, TASK, live_claimants=live)
+
+    async def test_do_not_hold_a_task_that_never_had_one(self, journal: _Journal) -> None:
+        await journal.attempt_in(S.RUNNING)
+        assert (await journal.open().fences(live_claimants=())).on('another') is None
+
+    async def test_say_that_a_host_is_revoked(self, journal: _Journal) -> None:
+        await journal.attempt_in(S.RUNNING)
+        decision = (await journal.open().fences(live_claimants=(CLAIMANT,), revoked_hosts=('laptop',))).on(TASK)
+        assert decision is not None
+        assert decision.fence_reason is FenceReason.REVOKED
+
+    async def test_an_attempt_nobody_can_read_holds_its_own_task_only(self, journal: _Journal) -> None:
+        damaged = await journal.attempt_in(S.RUNNING)
+        with journal.raw() as conn:
+            conn.execute("UPDATE attempts SET record = json_remove(record, '$.worker')")
+        fences = await journal.open().fences(live_claimants=(CLAIMANT,))
+        decision = fences.on(TASK)
+        assert decision is not None
+        assert decision.step is RecoveryStep.REPAIR_JOURNAL
+        assert str(damaged.ref.request_id) in decision.detail
+        assert fences.on('another') is None
+
+    async def test_a_journal_nobody_wrote_holds_nothing_and_is_not_created(self, journal: _Journal) -> None:
+        assert (await journal.open().fences(live_claimants=())).on(TASK) is None
+        assert not journal.path.parent.exists()
+
+    async def test_a_corrupt_journal_holds_every_task(self, journal: _Journal) -> None:
+        journal.path.parent.mkdir(parents=True)
+        journal.path.write_bytes(b'half a download' * 1000)
+        fences = await journal.open().fences(live_claimants=())
+        for task_id in (TASK, 'another'):
+            decision = fences.on(task_id)
+            assert decision is not None
+            assert decision.step is RecoveryStep.REPAIR_JOURNAL
+            assert str(journal.path) in decision.detail
 
 
 _EMPTY = LedgerSnapshot(taken_at=NOW, attempts=(), unreadable=(), hosts=())

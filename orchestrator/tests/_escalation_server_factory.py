@@ -24,6 +24,8 @@ from fastmcp import FastMCP
 from fastmcp.tools import FunctionTool
 from shared.task_statuses import TaskStatus
 
+from orchestrator.agent_protocol import RequestRef
+from orchestrator.agent_recovery import AbandonOrder
 from orchestrator.git_ops import GitOps
 from orchestrator.mcp.ops_tools import (
     OPS_TOOL_NAMES,
@@ -54,6 +56,8 @@ class StubHarnessOps:
         force_resume_scheduler: Callable[..., Any] | None = None,
         reload_config: Callable[..., Any] | None = None,
         clear_verify_host_quarantine: Callable[..., Any] | None = None,
+        recover_agent_attempt: Callable[..., Any] | None = None,
+        abandon_agent_attempt: Callable[..., Any] | None = None,
     ) -> None:
         self._delegates: dict[str, Callable[..., Any] | None] = {
             'task_runtime_snapshot': task_runtime_snapshot,
@@ -64,6 +68,8 @@ class StubHarnessOps:
             'force_resume_scheduler': force_resume_scheduler,
             'reload_config': reload_config,
             'clear_verify_host_quarantine': clear_verify_host_quarantine,
+            'recover_agent_attempt': recover_agent_attempt,
+            'abandon_agent_attempt': abandon_agent_attempt,
         }
 
     def _delegate(self, method: str) -> Callable[..., Any]:
@@ -99,6 +105,12 @@ class StubHarnessOps:
 
     async def clear_verify_host_quarantine(self, host: str) -> dict[str, Any]:
         return await self._delegate('clear_verify_host_quarantine')(host)
+
+    async def recover_agent_attempt(self, ref: RequestRef, *, operator: str, reason: str) -> dict[str, Any]:
+        return await self._delegate('recover_agent_attempt')(ref, operator=operator, reason=reason)
+
+    async def abandon_agent_attempt(self, ref: RequestRef, order: AbandonOrder) -> dict[str, Any]:
+        return await self._delegate('abandon_agent_attempt')(ref, order)
 
 
 def _unwired(port: str, method: str) -> AssertionError:

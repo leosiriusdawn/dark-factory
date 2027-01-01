@@ -73,6 +73,7 @@ class TestSchedulerCallbacksDataclass:
             'api_dispatch_throttle',
             'api_deferring_tasks',
             'halted_lane_merge_waiter',
+            'remote_attempt_fences',
         }
 
     def test_is_frozen(self):

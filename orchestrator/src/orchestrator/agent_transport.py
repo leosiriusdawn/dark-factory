@@ -133,10 +133,13 @@ class AgentTransport:
 
     def __init__(
         self, ledger: AgentLedger, results: ResultStore, *, project_root: Path,
-        preflight: Callable[[AgentHostTarget], Awaitable[AgentHostProof]],
+        preflight: Callable[[AgentHostTarget], Awaitable[AgentHostProof]] | None,
         connect: Connect = ssh_worker, run_command: Run = run_captured,
     ) -> None:
         """*preflight* proves a host ready or raises ``AgentHostRefused``; *run_command* runs git and ssh here.
+
+        Without a *preflight* nothing can be run, but what was run can still
+        be retrieved and reaped.
 
         *ledger*'s own ``LeasePolicy.transport`` bounds every connection, so a
         connection waits for the next heartbeat as long as the journal does.
@@ -150,16 +153,19 @@ class AgentTransport:
 
     @classmethod
     def for_project(
-        cls, project_root: Path, *, ledger: AgentLedger, deployed_sha: DeployedSha, code_checkout: Path,
+        cls, project_root: Path, *, ledger: AgentLedger, deployed_sha: DeployedSha | None, code_checkout: Path | None,
     ) -> Self:
         """The transport of the project at *project_root*, over real ssh.
 
         Every host is first made to hold *deployed_sha*, the factory commit
-        this orchestrator runs, which is pushed from *code_checkout*.
+        this orchestrator runs, which is pushed from *code_checkout*. A process
+        that knows only one of them, or neither, can run nothing.
         """
+        preflight = None if deployed_sha is None or code_checkout is None else functools.partial(
+            ensure_agent_host, deployed_sha=deployed_sha, code_checkout=code_checkout)
         return cls(
             ledger, ResultStore(agent_results_dir(project_root)), project_root=project_root,
-            preflight=functools.partial(ensure_agent_host, deployed_sha=deployed_sha, code_checkout=code_checkout))
+            preflight=preflight)
 
     async def run(
         self, work: RemoteWork, credential: str, *, tools: ToolService | None = None,
@@ -239,6 +245,8 @@ class AgentTransport:
         self, record: AttemptRecord, work: RemoteWork, credential: str, tools: ToolService | None,
     ) -> CollectedAttempt:
         _require_leased(record, work)
+        if self._preflight is None:
+            raise _CannotGoOn('the factory commit this process runs is unknown, so no host can be made to match it')
         await self._require_commits_here(record.pins)
         proof = await self._preflight(work.target)
         if (proof.worker.factory_sha, proof.protocol) != (record.pins.factory_sha, record.pins.protocol):

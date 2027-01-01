@@ -108,7 +108,13 @@ from shared.wait_ledger import TimeLedger
 
 from orchestrator import premise_correction
 from orchestrator.agent_cgroups import AgentCgroups, placement_kwargs
-from orchestrator.agent_execution import AttemptLauncher, LocalExecutor
+from orchestrator.agent_execution import (
+    AttemptExecutor,
+    AttemptLauncher,
+    AttemptUnresolved,
+    FencedExecutor,
+    LocalExecutor,
+)
 from orchestrator.agent_preparation import prepare_launch
 from orchestrator.agent_pytest_runs import (
     discard_record_dir,
@@ -1709,6 +1715,7 @@ class TaskWorkflow:
         queued_work_launch: QueuedWorkLaunch | None = None,
         api_health: ApiHealthPolicy | None = None,
         agent_cgroups: AgentCgroups | None = None,
+        attempt_fence: Callable[[str], Awaitable[str | None]] | None = None,
     ):
         if queued_work_launch is not None and stack_target is not None:
             raise ValueError('a start on queued work makes its own stack target; pass one or the other')
@@ -1761,6 +1768,8 @@ class TaskWorkflow:
         self.shadow_coordinator = shadow_coordinator
         # Task 10462: places each agent spawn in its own cgroup; an unprepared one places none.
         self.agent_cgroups = AgentCgroups(config) if agent_cgroups is None else agent_cgroups
+        # Why an earlier remote attempt forbids launching an agent for a task, or None (task 15641).
+        self._attempt_fence = attempt_fence
 
         self.machine = WorkflowStateMachine(WorkflowState.PLAN)
         self._phase_cost_at_entry: float = 0.0
@@ -3597,6 +3606,16 @@ class TaskWorkflow:
             return await self._mark_blocked(
                 f'Unhandled set_task_status rejection: {exc.error_code} — {exc.raw}',
                 escalate_to_human=True,
+            )
+
+        except AttemptUnresolved as unresolved:
+            # Nothing was launched, and an agent launched later would run beside
+            # the earlier one. The scheduler withholds the task until recovery
+            # has resolved it, and recovery files the one escalation.
+            logger.warning('Task %s: requeue, its remote attempt is unresolved: %s', self.task_id, unresolved)
+            return await self._exit_requeued(
+                'an earlier remote attempt is unresolved', detail=str(unresolved), api_error_status=None,
+                requeue_cause=RequeueCause.REMOTE_ATTEMPT_UNRESOLVED, counts_against_requeue_cap=False,
             )
 
         except (WarmLaneRequeue, RestackConflict, QueuedWorkStartAbandoned) as e:
@@ -6290,6 +6309,11 @@ class TaskWorkflow:
         )
         return None if outcome is WorkflowOutcome.DONE else outcome
 
+    def _attempt_executor(self) -> AttemptExecutor:
+        """What runs this workflow's agents, unless an unresolved remote attempt holds the task."""
+        local = LocalExecutor(invoke_agent)
+        return local if self._attempt_fence is None else FencedExecutor(local, self._attempt_fence)
+
     async def _exit_requeued(
         self, reason: str, *, detail: str, api_error_status: int | None,
         requeue_cause: RequeueCause, counts_against_requeue_cap: bool = True,
@@ -6881,6 +6905,8 @@ class TaskWorkflow:
                 ARCHITECT, build_prompt, self.worktree,
                 trigger=self._pass_cause().at(SpawnSite.ARCHITECT_RIDER_PASS),
             )
+        except AttemptUnresolved:
+            raise
         except Exception:
             logger.warning('Task %s: the rider pass raised; its plan edits are discarded', self.task_id, exc_info=True)
             return None
@@ -8160,6 +8186,8 @@ class TaskWorkflow:
             result = await self._invoke(
                 role, build_prompt, self.worktree, trigger=self._pass_cause().at(spec.spawn_site),
             )
+        except AttemptUnresolved:
+            raise
         except Exception as exc:  # fall through to architect
             logger.warning(
                 'Task %s: %s invocation failed (%s) — '
@@ -8484,6 +8512,8 @@ class TaskWorkflow:
                 ARCHITECT, build_prompt, self.worktree,
                 trigger=cause.at(SpawnSite.ARCHITECT_SCHEMA_REPAIR),
             )
+        except AttemptUnresolved:
+            raise
         except Exception as e:
             logger.warning(
                 'Task %s: repair prompt invocation failed: %s',
@@ -12340,6 +12370,8 @@ class TaskWorkflow:
                 JUDGE, build_prompt, self.worktree,
                 trigger=self._pass_cause().at(SpawnSite.COMPLETION_JUDGE),
             )
+        except AttemptUnresolved:
+            raise
         except Exception as exc:
             logger.warning(
                 f'Task {self.task_id}: judge invocation raised '
@@ -13894,6 +13926,8 @@ class TaskWorkflow:
                 output_schema=schema,
                 trigger=self._pass_cause().at(SpawnSite.RESETTLED_ADJUDICATOR),
             )
+        except AttemptUnresolved:
+            raise
         except Exception as exc:
             logger.warning(
                 'Task %s: resettled adjudication invoke raised (%s); failing '
@@ -13980,6 +14014,8 @@ class TaskWorkflow:
             kept, suppressed = partition_by_decisions(
                 reviews.suggestions, decisions,
             )
+        except AttemptUnresolved:
+            raise
         except Exception as exc:
             logger.warning(
                 'Task %s: resettled suppression failed (%s); keeping all %d '
@@ -14045,6 +14081,9 @@ class TaskWorkflow:
 
         tasks = [_staggered(i, r) for i, r in enumerate(roster)]
         results = list(await asyncio.gather(*tasks, return_exceptions=True))
+        for result in results:
+            if isinstance(result, AttemptUnresolved):
+                raise result
 
         for attempt in range(self.config.max_reviewer_retries):
             error_indices = [i for i, r in enumerate(results) if should_retry_reviewer(r)]
@@ -14062,6 +14101,8 @@ class TaskWorkflow:
                         amendment_suggestions=amendment_suggestions,
                         subject=subject, rulings=rulings, task=review_task,
                     )
+                except AttemptUnresolved:
+                    raise
                 except Exception as exc:
                     results[i] = exc
 
@@ -14355,6 +14396,8 @@ class TaskWorkflow:
             # BaseException in 3.13, so `except Exception` excludes it by
             # construction and cooperative cancellation keeps propagating,
             # mirroring _invoke's own preserve-and-re-raise contract.
+            raise
+        except AttemptUnresolved:
             raise
         except Exception as exc:
             payload = self._salvageable_verdict_payload(
@@ -17950,7 +17993,7 @@ class TaskWorkflow:
                     task_id=str(self.task_id),
                     role=role.name,
                     invoke_fn=AttemptLauncher(
-                        executor=LocalExecutor(invoke_agent),
+                        executor=self._attempt_executor(),
                         project_id=self.config.fused_memory.project_id,
                         task_id=str(self.task_id),
                         claimant=self.claimant_run_id,
@@ -23132,6 +23175,7 @@ def build_workflow(
     queued_work_launch: QueuedWorkLaunch | None = None,
     api_health: ApiHealthPolicy | None = None,
     agent_cgroups: AgentCgroups | None = None,
+    attempt_fence: Callable[[str], Awaitable[str | None]] | None = None,
 ) -> TaskWorkflow:
     """Single construction point for :class:`TaskWorkflow` (PRD C2 / Invariant P2).
 
@@ -23177,4 +23221,5 @@ def build_workflow(
         queued_work_launch=queued_work_launch,
         api_health=api_health,
         agent_cgroups=agent_cgroups,
+        attempt_fence=attempt_fence,
     )

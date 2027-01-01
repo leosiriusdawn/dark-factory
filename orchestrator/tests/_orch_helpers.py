@@ -34,6 +34,11 @@ from shared.python_env import without_python_env_selection
 from shared.usage_gate import AccountState, UsageGate
 
 from orchestrator.agent_cgroups import AgentCgroups
+from orchestrator.agent_ledger import AgentLedger
+from orchestrator.agent_pool import AgentPool
+from orchestrator.agent_recovery import AgentRecovery
+from orchestrator.agent_recovery_escalations import AttemptEscalations
+from orchestrator.agent_transport import AgentTransport
 from orchestrator.agents.codex_login import CodexAuth
 from orchestrator.api_health_policy import ApiHealthPolicy
 from orchestrator.config import (
@@ -1398,6 +1403,25 @@ def _init_harness_state_for_test(h: Harness) -> None:
     h._deployed_sha = None
     h._merge_worker = None
     h._declared_remote_hosts = 0
+    _give_idle_agent_workers(h)
+
+
+def _give_idle_agent_workers(h: Harness) -> None:
+    """The pool and recovery ``Harness._compose_agent_workers`` builds, over a journal nobody has written (task 15641)."""
+    nowhere = Path('/nonexistent/df-project')
+    ledger = AgentLedger(nowhere / 'agent_attempts.db')
+    h.agent_pool = AgentPool(ledger, project_id='test')
+    h.agent_recovery = AgentRecovery(
+        ledger=ledger,
+        transport=AgentTransport.for_project(nowhere, ledger=ledger, deployed_sha=None, code_checkout=None),
+        live_claimants=tuple, revoked_hosts=tuple,
+        escalations=AttemptEscalations(
+            queue=lambda: None, task_status=_refuse_task_store, block_task=_refuse_task_store,
+            filing_claimant=lambda: None))
+
+
+async def _refuse_task_store(task_id: str) -> None:
+    raise AssertionError(f'an idle recovery asked about task {task_id}')
 
 
 _LANE_TIMING_INPUTS = (

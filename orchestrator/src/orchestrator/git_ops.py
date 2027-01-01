@@ -173,7 +173,12 @@ from orchestrator.spec_lane_seed_lock_wait import (
 )
 from orchestrator.staged_gitlinks import unstage_new_gitlinks
 from orchestrator.streaks import StreakCounter
-from orchestrator.teardown import complete_despite_cancellation, path_confirmed_absent
+from orchestrator.teardown import (
+    TeardownFence,
+    complete_despite_cancellation,
+    path_confirmed_absent,
+    teardown_refusal,
+)
 from orchestrator.tree_removal import remove_tree
 from orchestrator.verify_cancel import (
     acquire_merge_verify_flock,
@@ -3317,6 +3322,9 @@ class GitOps:
         # when pool_storage_present() is False.  None (unwired) is
         # byte-identical to today — e.g. cli/recover/evals call sites.
         self._on_pool_storage_absent: Callable[..., Any] | None = None
+        # Why a task's checkout must stay (task 15641). Installed by
+        # Harness.__init__ like the callback above; None holds nothing.
+        self.teardown_fence: TeardownFence | None = None
         # Structural-exhaustion (PRD ε pole-2) loudness callback (task 2988).
         # A pool-GLOBAL consecutive-EXHAUSTED streak, keyed None: bumped at the
         # single EXHAUSTED return in _acquire_warm_lane_impl (via
@@ -9747,8 +9755,12 @@ class GitOps:
 
         Fully best-effort / never-raise (mirrors ``cleanup_merge_worktree``
         contract) so a hiccup cannot strand the scheduler.
+
+        Keeps the lane ASSIGNED, with a WARNING, while ``teardown_fence`` holds the task.
         """
         if self.warm_lane_pool is None:
+            return
+        if await self._teardown_is_refused('release_warm_lane', lane_dir, branch_name):
             return
 
         full_branch = f'{self.config.branch_prefix}{branch_name}'
@@ -9990,7 +10002,8 @@ class GitOps:
         Otherwise routes through :meth:`cleanup_worktree` (pool-aware: calls
         :meth:`release_warm_lane` for warm lanes) and returns ``True``.
 
-        All exceptions are caught and logged; never raises.
+        All exceptions are caught and logged; never raises. Returns ``False``,
+        with the lane as it was, while ``teardown_fence`` holds the task.
 
         Args:
             task_id_or_branch: Task id or full branch name (prefix stripped).
@@ -10005,6 +10018,8 @@ class GitOps:
             ``True`` if a lane was found and freed, ``False`` otherwise.
         """
         if self.warm_lane_pool is None:
+            return False
+        if await self._teardown_is_refused('release_lane_for_terminal_task', None, task_id_or_branch):
             return False
 
         # Strip the branch prefix so we work with the bare task id throughout
@@ -17011,6 +17026,14 @@ class GitOps:
             old_path, new_path, full_old, full_new,
         )
 
+    async def _teardown_is_refused(self, step: str, checkout: Path | None, branch: str) -> bool:
+        """Whether ``teardown_fence`` holds the task of *branch*, a bare id or a full ref."""
+        task_id = bare_queued_branch_id(branch, self.config.branch_prefix)
+        refusal = await teardown_refusal(self.teardown_fence, task_id)
+        if refusal is not None:
+            logger.warning('%s: kept %s of task %s: %s', step, checkout or 'the lane', task_id, refusal)
+        return refusal is not None
+
     async def cleanup_worktree(self, worktree: Path, branch: str) -> None:
         """Remove worktree and delete branch.
 
@@ -17019,7 +17042,11 @@ class GitOps:
         instead of removing.  Mirrors :meth:`cleanup_merge_worktree`'s
         persistent-path no-op pattern.  Covers the workflow done-gate and all
         harness reconcile call sites without touching each individually.
+
+        Keeps everything, with a WARNING, while ``teardown_fence`` holds the task.
         """
+        if await self._teardown_is_refused('cleanup_worktree', worktree, branch):
+            return
         if self.warm_lane_pool is not None and self.warm_lane_pool.is_lane(worktree):
             await self.release_warm_lane(worktree, branch)
             return
@@ -17264,8 +17291,11 @@ class GitOps:
         or ``NOT_RELOCATED`` if the relocation could not complete; a failed
         move whose branch could not be renamed back returns a None ``dest``
         naming the stranded ``branch``. **Never raises** — callers treat a
-        ``None`` ``dest`` as "left in place".
+        ``None`` ``dest`` as "left in place". Moves nothing, and returns
+        ``NOT_RELOCATED``, while ``teardown_fence`` holds the task.
         """
+        if await self._teardown_is_refused('quarantine_worktree', worktree, branch):
+            return NOT_RELOCATED
         bare = bare_queued_branch_id(branch, self.config.branch_prefix)
         parked = f'{bare}-{_utc_stamp()}'
         dest_path = self.quarantine_base / parked

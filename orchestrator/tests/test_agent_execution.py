@@ -11,6 +11,7 @@ from typing import Any
 
 import _fake_review_cli
 import pytest
+from _agent_attempt_fakes import attempt_spec
 from _fake_review_cli import FakeReview
 from _session_trigger_doubles import DIRECT_INVOKE_TRIGGER
 from _workflow_helpers import (
@@ -35,6 +36,7 @@ from orchestrator.agent_execution import (
     AttemptLauncher,
     AttemptRefused,
     AttemptUnresolved,
+    FencedExecutor,
     LocalExecutor,
     RemotePins,
 )
@@ -447,3 +449,43 @@ class TestTheWorkflowRunsItsAttemptsLocally:
         assert result.success
         assert session.attempts[0][0].pins is None
         assert not contacted.exists()
+
+
+class _CountingExecutor:
+    def __init__(self) -> None:
+        self.ran = 0
+
+    async def execute(self, spec: AgentAttemptSpec, context: AttemptContext) -> AgentResult:
+        self.ran += 1
+        return AgentResult(success=True, output='done')
+
+
+@pytest.mark.asyncio
+class TestAFencedExecutor:
+    @pytest.mark.parametrize(('answer', 'reason'), [
+        (None, None), ('attempt 7 is unresolved', 'attempt 7 is unresolved'), (OSError('the disk died'), 'the disk died'),
+    ], ids=['free', 'fenced', 'nobody can say'])
+    async def test_runs_only_what_nothing_holds(
+        self, tmp_path: Path, answer: str | OSError | None, reason: str | None,
+    ) -> None:
+        asked: list[str] = []
+
+        async def refusal(task_id: str) -> str | None:
+            asked.append(task_id)
+            if isinstance(answer, OSError):
+                raise answer
+            return answer
+
+        inner, spec = _CountingExecutor(), attempt_spec()
+        running = FencedExecutor(inner, refusal).execute(spec, AttemptContext(
+            cwd=tmp_path, config_dir=None, mcp_config=None, sandbox_modules=None, sandbox_extras=None, canon_root='',
+            env_overrides=None, prices=None, pytest_record_dir=None))
+
+        if reason is None:
+            assert (await running).output == 'done'
+        else:
+            with pytest.raises(AttemptUnresolved, match=reason) as unresolved:
+                await running
+            assert unresolved.value.request_id == spec.identity.request_id
+        assert inner.ran == (1 if reason is None else 0)
+        assert asked == [spec.identity.task_id]
