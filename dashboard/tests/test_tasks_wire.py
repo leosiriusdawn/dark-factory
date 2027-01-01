@@ -16,6 +16,7 @@ import pytest
 from _task_rows import complete_task_row
 from _task_units import measured_unit
 from _tasks_wire_node import expand_tasks_snapshot
+from _tasks_wire_read import held_rows
 
 from dashboard.data.active_tasks import IN_PROCESS_ROW_FIELDS, shape_terminal_rows, wire_rows
 from dashboard.data.task_snapshot import (
@@ -74,6 +75,13 @@ def _busy_row() -> dict[str, Any]:
     )
 
 
+_TIMED_OUT_PROBE = {
+    'loops': None, 'attempts': None, 'started': None,
+    'runtime_offline': True, 'runtime_status': 'deadline_exceeded',
+}
+"""The runtime keys of every row of a project whose ``get_task_runtime_state`` probe timed out."""
+
+
 def _served_rows(entry: dict[str, object]) -> list[dict[str, Any]]:
     rows = entry['rows']
     assert isinstance(rows, dict)
@@ -93,6 +101,71 @@ class TestRowDefaults:
 
         assert set(entry) == _SNAPSHOT_KEYS | {'row_defaults'}
         assert entry['row_defaults'] == {**dict(ROW_DEFAULTS), 'project': 'alpha'}
+
+    def test_a_timed_out_probe_s_reading_crosses_once_for_the_whole_project(self):
+        rows = [_row(n, **_TIMED_OUT_PROBE) for n in (1, 2, 3)]
+        entry = snapshot_entry('alpha', measured_unit(rows, as_of=_NOW))
+
+        assert entry['row_defaults'] == {**dict(ROW_DEFAULTS), **_TIMED_OUT_PROBE, 'project': 'alpha'}
+        for served in _served_rows(entry):
+            assert set(served) == {'id', 'title', 'created_at', 'deps'}
+
+    def test_the_value_most_rows_share_is_the_default_and_the_odd_row_keeps_its_own(self):
+        rows = [
+            _row(1, status='in-progress', created_at_source=None),
+            _row(2, status='in-progress'),
+            _row(3, created_at_source=None),
+        ]
+        entry = snapshot_entry('alpha', measured_unit(rows, as_of=_NOW))
+
+        defaults = entry['row_defaults']
+        assert isinstance(defaults, dict)
+        assert (defaults['status'], defaults['created_at_source']) == ('in-progress', None)
+        kept = [
+            {key: row[key] for key in ('status', 'created_at_source') if key in row}
+            for row in _served_rows(entry)
+        ]
+        assert kept == [{}, {'created_at_source': 'stamped'}, {'status': 'pending'}]
+
+    @pytest.mark.parametrize(('odd_value', 'shared'), [(False, 0), (0, False)])
+    def test_a_default_is_derived_type_strictly(self, odd_value, shared):
+        rows = [_row(1, loops=odd_value), _row(2, loops=shared), _row(3, loops=shared)]
+        entry = snapshot_entry('alpha', measured_unit(rows, as_of=_NOW))
+
+        defaults = entry['row_defaults']
+        assert isinstance(defaults, dict)
+        assert defaults['loops'] is shared
+        odd, *rest = _served_rows(entry)
+        assert odd['loops'] is odd_value
+        assert all('loops' not in row for row in rest)
+
+    def test_equal_lists_are_never_hoisted(self):
+        deps = [{'id': 'reify:12', 'status': 'unknown'}]
+        rows = [_row(n, external_deps=copy.deepcopy(deps)) for n in (1, 2)]
+        entry = snapshot_entry('alpha', measured_unit(rows, as_of=_NOW))
+
+        defaults = entry['row_defaults']
+        assert isinstance(defaults, dict)
+        assert defaults['external_deps'] == []
+        assert [row['external_deps'] for row in _served_rows(entry)] == [deps, deps]
+
+    def test_a_key_only_some_rows_carry_is_never_hoisted(self):
+        rows = [_row(1), *(_row(n, status='deferred', deferral=None) for n in (2, 3))]
+        entry = snapshot_entry('alpha', measured_unit(rows, as_of=_NOW))
+
+        defaults = entry['row_defaults']
+        assert isinstance(defaults, dict)
+        assert 'deferral' not in defaults
+        assert ['deferral' in row for row in _served_rows(entry)] == [False, True, True]
+
+    def test_the_project_default_is_the_label_whatever_the_rows_name(self):
+        rows = [_row(1), _row(2, project='beta'), _row(3, project='beta')]
+        entry = snapshot_entry('alpha', measured_unit(rows, as_of=_NOW))
+
+        defaults = entry['row_defaults']
+        assert isinstance(defaults, dict)
+        assert defaults['project'] == 'alpha'
+        assert [row.get('project') for row in _served_rows(entry)] == [None, 'beta', 'beta']
 
 
 class TestOmission:
@@ -260,9 +333,19 @@ class TestRoundTrip:
                 as_of=_NOW,
             ),
             'gamma': measured_unit(terminal, as_of=_NOW),
+            'zeta': measured_unit(
+                [*(_row(n, project='zeta', **_TIMED_OUT_PROBE) for n in (1, 2, 3)), {**_busy_row(), 'project': 'zeta'}],
+                as_of=_NOW,
+            ),
             'delta': unmeasured_snapshot('delta', now=_NOW, reason='test', failure=SnapshotFailure.BUDGET),
             'epsilon': withhold_rows(measured_unit([_row(1, project='epsilon')], as_of=_NOW)),
         }
+
+    def test_the_gate_s_reader_restores_the_served_rows_in_full(self):
+        for label, unit in self._units().items():
+            if unit.rows.value is not None:
+                held = held_rows(snapshot_entry(label, unit))
+                assert _as_json(held) == _as_json(wire_rows(unit.rows.value)), label
 
     @pytest.mark.large
     def test_the_expanded_snapshot_is_the_served_rows_in_full(self):
