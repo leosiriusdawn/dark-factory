@@ -52,7 +52,7 @@ class FakeTaskStore:
     def __init__(self, tasks: Sequence[Mapping[str, Any]] = ()) -> None:
         self.tasks: dict[str, dict[str, Any]] = {str(t['id']): copy.deepcopy(dict(t)) for t in tasks}
         self.held: set[str] = set()
-        self.commit_answer: dict[str, Any] | None = None
+        self.commit_answer: object = None
         self.fail_submit = False
         self.calls: list[tuple[str, dict[str, Any]]] = []
         self._next_id = 1000
@@ -60,7 +60,7 @@ class FakeTaskStore:
     def calls_to(self, tool: str) -> list[dict[str, Any]]:
         return [arguments for name, arguments in self.calls if name == tool]
 
-    def answer(self, tool: str, arguments: Mapping[str, Any]) -> dict[str, Any]:
+    def answer(self, tool: str, arguments: Mapping[str, Any]) -> object:
         self.calls.append((tool, copy.deepcopy(dict(arguments))))
         return getattr(self, f'_{tool}')(arguments)
 
@@ -83,7 +83,7 @@ class FakeTaskStore:
         self.tasks[task_id] = {'id': task_id, 'status': status, 'metadata': dict(arguments.get('metadata', {}))}
         return {'task_id': task_id, 'status': status, 'planning_mode': bool(arguments.get('planning_mode'))}
 
-    def _commit_planning(self, arguments: Mapping[str, Any]) -> dict[str, Any]:
+    def _commit_planning(self, arguments: Mapping[str, Any]) -> object:
         """One id, answered at top level as fused-memory answers a comma-free ``task_ids``:
         the status change itself, with no ``success`` key, unless *commit_answer*
         scripts another answer.
@@ -297,6 +297,13 @@ class TestDriftFilesOneHealTask:
 
         assert result.outcome is heal.Outcome.ADOPTED
         assert 'commit_planning refused' in result.line()
+
+    def test_a_recommit_answered_by_no_mapping_fails_naming_the_tool(self, tmp_path, store, ports):
+        store.tasks['900'] = _owner('900', 'deferred')
+        store.commit_answer = []
+
+        with pytest.raises(heal.RouteFailure, match='commit_planning'):
+            heal.route(_simple_drift_report(tmp_path), ports, project_root=_project_root(tmp_path), now=NOW)
 
     def test_a_done_owner_does_not_suppress_a_fresh_filing(self, tmp_path, store, ports):
         store.tasks['900'] = _owner('900', 'done')
