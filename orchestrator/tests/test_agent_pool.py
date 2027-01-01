@@ -21,6 +21,7 @@ from _agent_attempt_fakes import (
     workspace_ready,
 )
 from _agent_roster_fakes import FULL_TRUST, ROLE, RosterFile, host_entry, roster
+from _agent_workstation_fake import FakeWorkstation
 
 from orchestrator.agent_attempt_state import (
     AttemptRecord,
@@ -38,6 +39,7 @@ from orchestrator.agent_host_ssh import host_binding
 from orchestrator.agent_hosts import AgentHosts, AgentHostTarget
 from orchestrator.agent_ledger import AgentLedger
 from orchestrator.agent_pool import AgentPool, NotPlaced, NotPlacedReason, RosterReload
+from orchestrator.agent_qualification import qualified_by
 
 pytestmark = [pytest.mark.asyncio, pytest.mark.medium]
 
@@ -55,7 +57,7 @@ class _Scene:
 
     def pool(self, hosts: AgentHosts | None = None) -> AgentPool:
         """A pool every host of which is qualified."""
-        return AgentPool(self.ledger, project_id=PROJECT, is_qualified=lambda target, role: True, hosts=hosts)
+        return AgentPool(self.ledger, project_id=PROJECT, judge_trials=lambda trials: lambda target, role: True, hosts=hosts)
 
     async def running(self, target: AgentHostTarget, task: str, **spec: Any) -> AttemptRecord:
         """A new attempt of *task* that runs on *target*."""
@@ -133,6 +135,35 @@ class TestPlacing:
     async def test_unqualified_until_a_trial_qualifies_the_host(self, scene: _Scene) -> None:
         pool = AgentPool(scene.ledger, project_id=PROJECT, hosts=roster(box=host_entry()))
         assert (await _refused(pool, 'box', ROLE)).reason is R.UNQUALIFIED
+
+    async def test_unqualified_again_once_this_workstation_runs_another_cli(
+        self, scene: _Scene, tmp_path: Path,
+    ) -> None:
+        workstation = FakeWorkstation(tmp_path)
+        hosts = roster(a=workstation.host('a', slots=2), b=workstation.host('b', number=2))
+        for name in hosts.hosts:
+            await scene.ledger.record_trial(workstation.receipt(hosts.target(name, PROJECT)))
+        pool = AgentPool(
+            scene.ledger, project_id=PROJECT, hosts=hosts,
+            judge_trials=lambda trials: qualified_by(trials, environ=workstation.environ))
+        asked = workstation.version_reads
+        await _place(pool)
+        assert workstation.version_reads == asked + 1
+        workstation.install_cli('2.1.301')
+        assert (await _refused(pool, 'a', ROLE)).reason is R.UNQUALIFIED
+
+    async def test_what_this_workstation_runs_is_not_read_while_no_grant_is_enabled(
+        self, scene: _Scene, tmp_path: Path,
+    ) -> None:
+        workstation = FakeWorkstation(tmp_path)
+        hosts = roster(box=workstation.host(enabled=False))
+        await scene.ledger.record_trial(workstation.receipt(hosts.target('box', PROJECT)))
+        asked = workstation.version_reads
+        pool = AgentPool(
+            scene.ledger, project_id=PROJECT, hosts=hosts,
+            judge_trials=lambda trials: qualified_by(trials, environ=workstation.environ))
+        assert (await _refused(pool, 'box')).reason is R.DISABLED
+        assert workstation.version_reads == asked
 
     async def test_unhealthy_until_a_recheck_passes(self, scene: _Scene) -> None:
         pool = scene.pool(roster(box=host_entry()))
