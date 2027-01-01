@@ -82,6 +82,10 @@ _LEASE_REFUSALS: Final[Mapping[Refusal, NotPlacedReason]] = MappingProxyType({
 """What can change between the placement and the lease. Every other refusal is its caller's mistake."""
 
 
+_ROSTER_FIELDS: Final[Mapping[str, str]] = MappingProxyType({'ssh_alias': 'ssh_host', 'server_identity': 'host_key'})
+"""What the operator's file calls the fields of a ``HostBinding`` that have another name there."""
+
+
 def slots_taken(target: AgentHostTarget, snapshot: LedgerSnapshot) -> int:
     return sum(
         record.holds_slot and (record.identity.project_id, record.host.name) == (target.project_id, target.name)
@@ -249,7 +253,7 @@ class AgentPool:
         for name, (binding, why) in held.items():
             new = self._binding(hosts, name)
             if new is not None and new != binding:
-                changed = [field for field, value in binding if getattr(new, field) != value]
+                changed = [_ROSTER_FIELDS.get(field, field) for field, value in binding if getattr(new, field) != value]
                 return f'{hosts.source}: {name} cannot get another {", ".join(changed)} now: {why}'
         return None
 

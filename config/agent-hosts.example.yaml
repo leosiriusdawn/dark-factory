@@ -15,9 +15,11 @@
 #
 # A running orchestrator takes an edit of this file with its `reload_config`
 # tool, and otherwise at its next start. While a host holds an attempt that is
-# not finished, its machine_id, principal, host_key and paths cannot be changed:
-# such an edit is refused whole. `orchestrator agent-host status` shows who still
-# holds what, without contacting a host.
+# not finished, its ssh_host, host_key, machine_id, principal and paths cannot be
+# changed: such an edit is refused whole. A machine that comes back at another
+# address keeps its alias: change the address in ~/.ssh/config.
+# `orchestrator agent-host status` shows who still holds what, without contacting
+# a host.
 
 hosts:
   example-agent-host:

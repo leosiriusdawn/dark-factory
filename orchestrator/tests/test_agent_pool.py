@@ -324,7 +324,7 @@ class TestReloading:
     @pytest.mark.parametrize('moved', [
         {'host': {'machine_id': 'f' * 32}}, {'host': {'principal': 'someone'}},
         {'host': {'host_key': 'ssh-ed25519 BBBB'}}, {'host': {'worker_root': '/srv/other'}},
-        {'host': {'gate_root': '/srv/other'}}, {'git_target': '/srv/other.git'},
+        {'host': {'gate_root': '/srv/other'}}, {'host': {'ssh_host': 'elsewhere'}}, {'git_target': '/srv/other.git'},
     ], ids=lambda moved: '-'.join(moved.get('host', moved)))
     async def test_a_host_that_holds_an_attempt_cannot_become_another(
         self, scene: _Scene, pool: AgentPool, operator: RosterFile, moved: dict[str, Any],
@@ -334,8 +334,9 @@ class TestReloading:
         operator.write(box=host_entry(slots=2, **moved), another=host_entry('another', number=2))
         refusal = (await pool.reload(operator.env)).refusal
         assert refusal is not None
-        assert 'box' in refusal
-        assert str(record.ref.request_id) in refusal
+        [field] = moved.get('host', moved)
+        for fact in ('box', str(record.ref.request_id), f'another {field} now'):
+            assert fact in refusal
         assert pool.hosts is before
         await scene.settle(record)
         assert (await pool.reload(operator.env)).refusal is None
