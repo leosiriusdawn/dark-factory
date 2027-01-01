@@ -15,6 +15,7 @@ import asyncio
 import subprocess
 import sys
 import time
+from collections.abc import Collection
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -93,6 +94,8 @@ class _StoreScheduler:
     ``Harness._run_slot`` / ``_action_teardown_and_set_status`` touch:
       - ``get_task(task_id)`` — returns the current task dict (async)
       - ``get_status(task_id)`` — returns the latest status from history (async)
+      - ``get_tasks(*, statuses)`` — returns the rows in *statuses*, as the
+        deterministic recon sweep reads the blocked ones (async)
       - ``set_task_status(task_id, status, *, done_provenance=None)`` — appends
         to status history, persists done_provenance in task metadata (async)
       - ``update_task(task_id, fields, *, metadata_mode='merge')`` — merges
@@ -139,6 +142,9 @@ class _StoreScheduler:
     async def get_status(self, task_id: str) -> str | None:
         hist = self._status_history.get(str(task_id), [])
         return hist[-1] if hist else None
+
+    async def get_tasks(self, *, statuses: Collection[str]) -> list[dict]:
+        return [task for task in self._tasks.values() if task.get('status') in statuses]
 
     async def set_task_status(
         self,
