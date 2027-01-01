@@ -17,6 +17,9 @@ A request whose route waits a bounded time on its reads is measured once those
 reads have landed, as a polled dashboard serves it
 (``dashboard/tests/_payload_fleet.py::get_landed``).
 
+``/tasks`` is also served with every orchestrator probe timing out, as on a
+loaded host: it must stay within budget, and near its healthy size.
+
 The fleet is expensive to build, so the module runs in one xdist group.
 """
 
@@ -26,6 +29,7 @@ from collections.abc import Iterator
 
 import pytest
 from _payload_fleet import FleetClient, get_landed, open_fleet_client
+from _tasks_wire_read import held_rows
 
 import dashboard.api.prds
 from dashboard.data.datum import DatumState
@@ -44,6 +48,9 @@ pytestmark = [pytest.mark.xdist_group('payload_fleet'), pytest.mark.medium]
 
 _SWEPT: tuple[EndpointBudget, ...] = load_budget_table().endpoints
 """Every budgeted request, so a new table entry (and, through completeness, a new route) is swept."""
+
+_TIMED_OUT_SIZE_TOLERANCE = 0.03
+"""How far /tasks may sit from its healthy size with every probe timed out; measured 0.1% over the fleet."""
 
 
 @pytest.fixture(scope='module')
@@ -104,3 +111,27 @@ def test_a_prds_request_whose_activity_reads_miss_their_wait_is_measured_once_th
 
     assert landed.status_code == 200
     assert not slack_violation(entry.budget_bytes, len(landed.content))
+
+
+def test_the_tasks_page_keeps_its_size_when_every_orchestrator_probe_times_out(
+    fleet_client: FleetClient,
+) -> None:
+    (entry,) = (e for e in _SWEPT if e.path == '/api/v2/dashboard/tasks' and not e.query)
+    healthy = get_landed(fleet_client, entry)
+    with fleet_client.orchestrators_timing_out():
+        timed_out = get_landed(fleet_client, entry)
+    assert (healthy.status_code, timed_out.status_code) == (200, 200)
+
+    payload = timed_out.json()
+    probe_answers = {
+        row['runtime_status']
+        for snapshot in payload['TASKS_SNAPSHOT'].values() if 'row_defaults' in snapshot
+        for row in held_rows(snapshot)
+    }
+    assert probe_answers == {'deadline_exceeded'}, 'the fleet was not served in the timed-out state'
+
+    measured = len(timed_out.content)
+    assert measured <= entry.budget_bytes, render_overage(
+        entry, measured, field_breakdown(payload, entry.data_keyed_maps),
+    )
+    assert measured == pytest.approx(len(healthy.content), rel=_TIMED_OUT_SIZE_TOLERANCE)
