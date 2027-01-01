@@ -38,6 +38,8 @@ from orchestrator.restart_register import (
 ORCHESTRATOR = 'orchestrator/src/orchestrator/'
 
 PIN_PHASE = NotSchedulingState('held by one pin phase and dropped with it; no decision across phases reads it')
+HELD_KEY_INDEX = NotSchedulingState(
+    'a lookup view of ModuleLockTable._held, rewritten by the same call that writes it, so what a restart rebuilds there it rebuilds here')
 LAST_TICK_ANSWER = NotSchedulingState("the last tick's answer, which every tick resets before the run loop reads it")
 STREAK_STORAGE = NotSchedulingState(
     'the storage every streak counter has; what losing one counter means is the entry of the attribute holding it')
@@ -125,6 +127,7 @@ ENTRIES: Entries = (
         ELIGIBILITY, 'TestSeed::test_a_restarted_clock_reads_the_marker_and_the_seeded_stamps'))),
     *_held('eligibility_clock.py', 'EligibilityClockStore', ('db_path',), WIRED),
     *_held('eligibility_clock.py', 'FirstEligibleAlreadySeeded', ('project_root', 'seeded_at'), VALUE),
+    *_held('held_key_index.py', 'HeldKeyIndex', ('_at', '_below'), HELD_KEY_INDEX),
     *_held('hold_history.py', 'HoldHistory', ('_min_samples_source', '_stale_open_secs', '_window'), WIRED),
     *_held('hold_history.py', 'HoldHistory', ('_open', '_samples', '_seeded'), Rebuilt('lock acquire and release events in runs.db', RestartTest(
         SCENES, 'test_a_restarted_scheduler_predicts_holds_from_the_previous_run_s_lock_events'))),
@@ -132,6 +135,7 @@ ENTRIES: Entries = (
     *_held('lock_table.py', 'ModuleLockTable', ('_attempts', '_config', '_depends_on', '_on_held_change', '_wall_time_source'), WIRED),
     *_held('lock_table.py', 'ModuleLockTable', ('_limits',), CACHE),
     *_held('lock_table.py', 'ModuleLockTable', ('_held',), HELD_LOCKS),
+    *_held('lock_table.py', 'ModuleLockTable', ('_held_index',), COMPONENT),
     *_held('lock_table.py', 'ModuleLockTable', ('_edges',), Restored("the stack-base ledger, at the task's next start", RestartTest(
         STARTS_ON_QUEUED_WORK, 'TestRow34RestartWhileWorking::test_a_lock_edge_is_rebuilt_on_the_holders_new_attempt'))),
     *_held('lock_table.py', 'ModuleLockTable', ('_parked',), PARKS),

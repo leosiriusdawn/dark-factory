@@ -29,6 +29,7 @@ from shared.locking import modules_conflict, normalize_lock
 
 from orchestrator.attempt_register import AttemptId, AttemptRegister, AttemptState, AttemptView
 from orchestrator.config import OrchestratorConfig
+from orchestrator.held_key_index import HeldKeyIndex
 from orchestrator.id_tie_break import id_tie_break
 from orchestrator.pin_reservation import (
     Blocker,
@@ -175,8 +176,10 @@ class ModuleLockTable:
         on_held_change: Callable[[str, frozenset[str]], None] | None = None,
     ):
         self._limits: dict[str, int] = {}
-        # task_id -> set of held modules; written only by _write_held.
+        # task_id -> set of held modules; written only by _write_held, which also
+        # keeps _held_index, the view _conflicting_holders reads.
         self._held: dict[str, set[str]] = {}
+        self._held_index = HeldKeyIndex()
         # task_id -> the edges of its live attempt, ordered by built-on attempt.
         self._edges: dict[str, tuple[Edge, ...]] = {}
         self._attempts: AttemptView = attempts if attempts is not None else AttemptRegister()
@@ -219,12 +222,7 @@ class ModuleLockTable:
         self, module: str, exclude_task: str | None = None
     ) -> set[str]:
         """The *other* tasks holding a lock that conflicts with ``module``."""
-        return {
-            task_id
-            for task_id, task_modules in self._held.items()
-            if task_id != exclude_task
-            and any(self._conflicts(held, module) for held in task_modules)
-        }
+        return self._held_index.holders_conflicting_with(module) - {exclude_task}
 
     def _count_against(
         self,
@@ -1177,7 +1175,7 @@ class ModuleLockTable:
         return task_id in self._held
 
     def _write_held(self, task_id: str, keys: set[str] | None) -> None:
-        """The one writer of ``_held``, which then tells ``on_held_change`` the task's keys.
+        """The one writer of ``_held`` and its index, which then tells ``on_held_change`` the task's keys.
 
         ``None`` removes the entry (no write when there is none); an empty set
         keeps a keyless entry.  The observer hears every write, including one
@@ -1185,9 +1183,12 @@ class ModuleLockTable:
         edges before calling here, so the observer reads the table as the
         mutator leaves it.
         """
+        before = self._held.get(task_id)
+        if keys is None and before is None:
+            return
+        self._held_index.rewrite(task_id, before=before or frozenset(), after=keys or frozenset())
         if keys is None:
-            if self._held.pop(task_id, None) is None:
-                return
+            del self._held[task_id]
         else:
             self._held[task_id] = keys
         self._on_held_change(task_id, frozenset(keys or ()))

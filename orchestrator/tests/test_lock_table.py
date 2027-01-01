@@ -982,7 +982,7 @@ class TestBlockingHolders:
         assert lt.blocking_holders(['a/b/c'], exclude_task='P') == {'a/b/c': ['H']}
 
 
-_RULE_KEYS = ('a', 'a/b', 'a/bc', 'a/b/c', 'a/b/d.py', 'a/bc/e.py', 'ab', 'ab/b', 'd.py', 'x', 'x/y')
+_RULE_KEYS: tuple[str, ...] = ('a', 'a/b', 'a/bc', 'a/b/c', 'a/b/d.py', 'a/bc/e.py', 'ab', 'ab/b', 'd.py', 'x', 'x/y')
 _RULE_LIMITS = {'a/b': 2, 'd.py': 3}
 _RULE_TASKS = ('1', '2', '3', '4')
 _RULE_STEPS = 40
