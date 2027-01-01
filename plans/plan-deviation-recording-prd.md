@@ -368,8 +368,11 @@ prose-only arm is gated on the plan-step source), and the `sources` evidence lis
 with count ≥ `min_records`, **and** that share is at least `pattern_share_rise` (default 0.10,
 ten percentage points) above the same kind's share of the kinded records in the preceding 21
 days. While those 21 days hold fewer than `min_records` kinded records, the first two conditions
-decide alone and the reason line says so. Kindless escalation records are in neither
-denominator. Windows are measured backwards from `now` (UTC-aware); no day boundary.
+decide alone and the reason line says so. Every kind is judged, so a steady kind in first place
+does not hide another that rose; the reason line and the `kinds` evidence report the most recorded
+kind that meets the conditions, or the most recorded kind when none does. Kindless escalation
+records are in neither denominator. Windows are measured backwards from `now` (UTC-aware); no day
+boundary.
 *Amended 2026-11-18 (task 7717; rulings on esc-plan-deviation-census-reify-9 and
 esc-plan-deviation-census-dark_factory-12).* The original metric was records per day with no
 denominator, on the belief that a per-plan rate needed runs.db; `_finalized_at` is in every
@@ -671,8 +674,10 @@ Order of landing: β immediately; α after 5221/5222; then γ and δ.
 ## 11. Open questions (tactical — decided at implementation time)
 
 1. **Default thresholds for δ** (`rate_rise_factor` 2.0, `min_records` 10, `pattern_share`
-   0.5, `prose_only_min` 3, `cooldown_days` 7, `horizon_days` 28). Seeded from the study's
-   4.2→9.0/day doubling; tune after the first month of journal lines. Decide in δ.
+   0.5, `pattern_share_rise` 0.10, `prose_only_min` 3, `cooldown_days` 7, `horizon_days` 28).
+   Seeded from the study's 4.2→9.0/day doubling, except `pattern_share_rise`, which was added
+   later and chosen by the replay in D9's 2027-01-01 note; tune after the first month of journal
+   lines. Decide in δ.
 2. **Filing primitive for the census** if `escalate_info(severity='blocking')` is ever
    restricted: `escalate_blocker` with the returned `action` ignored. Decide in δ; default
    `escalate_info`.
