@@ -117,11 +117,12 @@ from orchestrator import (
 )
 from orchestrator import digest as digest_mod
 from orchestrator import verify as verify_mod
+from orchestrator.agent_attempt_state import LeaseRefused
 from orchestrator.agent_cgroups import AgentCgroups, placement_kwargs
 from orchestrator.agent_hosts import AgentHostsError
 from orchestrator.agent_ledger import AgentLedger, LedgerUnavailable
 from orchestrator.agent_pool import AgentPool
-from orchestrator.agent_recovery import AgentRecovery
+from orchestrator.agent_recovery import AbandonOrder, AgentRecovery, RecoveryReport
 from orchestrator.agent_recovery_escalations import AttemptEscalations
 from orchestrator.agent_session_reaper import (
     ReapTally,
@@ -538,6 +539,7 @@ if TYPE_CHECKING:
     from shared.uuid_prefix_guard import PrefixResolver
 
     from orchestrator.agent_attempt_decision import TaskFences
+    from orchestrator.agent_protocol import RequestRef
     from orchestrator.merge_lane.halt import AdmissionHalt, OperatorHalt
     from orchestrator.merge_lane.worker import (
         BreakerTrip,
@@ -1236,6 +1238,16 @@ def _acquire_project_lock(project_root: Path) -> IO:
             'Kill the existing instance first, or wait for it to finish.'
         )
         raise SystemExit(1) from None
+
+
+async def _attempt_answer(request: Awaitable[RecoveryReport]) -> dict[str, Any]:
+    """An operator's request about a remote attempt as its tool answers it: the report, or why it was refused."""
+    try:
+        return (await request).to_dict()
+    except LeaseRefused as refused:
+        return {'error': refused.detail, 'code': refused.code.value}
+    except LedgerUnavailable as unavailable:
+        return {'error': str(unavailable), 'code': 'journal_unavailable'}
 
 
 def build_train_callback_factory(
@@ -16401,6 +16413,14 @@ class Harness:
     def is_workflow_active(self, task_id: str) -> bool:
         """True iff a workflow slot is currently active for ``task_id``."""
         return task_id in self._workflow_cancel_events
+
+    async def recover_agent_attempt(self, ref: RequestRef, *, operator: str, reason: str) -> dict[str, Any]:
+        """Try *ref*'s remote attempt again now (escalation tool of the same name)."""
+        return await _attempt_answer(self.agent_recovery.recover(ref, operator=operator, reason=reason))
+
+    async def abandon_agent_attempt(self, ref: RequestRef, order: AbandonOrder) -> dict[str, Any]:
+        """End *ref*'s remote attempt as *order* says (escalation tool of the same name)."""
+        return await _attempt_answer(self.agent_recovery.abandon(ref, order))
 
     async def clear_verify_host_quarantine(self, host: str) -> dict[str, Any]:
         """Operator clear of a benched remote verify host (task 6565, design D6).

@@ -23,6 +23,15 @@ from shared.task_runtime_state import (
 )
 from shared.task_statuses import TaskStatus
 
+from orchestrator.agent_protocol import RequestRef
+from orchestrator.agent_recovery import AbandonOrder
+from orchestrator.agent_recovery_requests import (
+    MALFORMED_REQUEST,
+    MalformedRequest,
+    abandon_order,
+    filled,
+    request_ref,
+)
 from orchestrator.git_ops import GitOps, InteractiveWorktreeLimitError
 from orchestrator.lane_lifecycle import LaneState as DurableLaneState
 from orchestrator.queued_work_view import BuiltOnView, QueuedWorkView
@@ -47,6 +56,8 @@ logger = logging.getLogger(__name__)
 OPS_TOOL_NAMES: frozenset[str] = frozenset({
     'claim_warm_worktree',
     'clear_verify_host_quarantine',
+    'recover_agent_attempt',
+    'abandon_agent_attempt',
     'get_merge_halt_status',
     'get_task_runtime_state',
     'get_warm_lane_status',
@@ -103,6 +114,12 @@ class HarnessOps(Protocol):
     async def reload_config(self) -> dict[str, Any]: ...
 
     async def clear_verify_host_quarantine(self, host: str) -> dict[str, Any]: ...
+
+    async def recover_agent_attempt(
+        self, ref: RequestRef, *, operator: str, reason: str,
+    ) -> dict[str, Any]: ...
+
+    async def abandon_agent_attempt(self, ref: RequestRef, order: AbandonOrder) -> dict[str, Any]: ...
 
 
 class ParkingScheduler(Protocol):
@@ -270,7 +287,7 @@ def register_ops_tools(
     scheduler: ParkingScheduler,
     git_ops: GitOps | None,
 ) -> None:
-    """Register the twelve operator tools on *mcp*, each delegating to the port it names."""
+    """Register the fourteen operator tools on *mcp*, each delegating to the port it names."""
 
     @mcp.tool()
     async def clear_verify_host_quarantine(host: str) -> dict[str, Any]:
@@ -289,6 +306,57 @@ def register_ops_tools(
         host, a failing ensure-gate, or a cancelled verify that may still run).
         """
         return await ops.clear_verify_host_quarantine(host)
+
+    @mcp.tool()
+    async def recover_agent_attempt(
+        request_id: str, generation: int, operator: str, reason: str,
+    ) -> dict[str, Any]:
+        """Try an unresolved remote agent attempt again now, ahead of its background recovery.
+
+        The CLI ``orchestrator agent-host recover`` calls this while the
+        orchestrator runs; ``agent-host status`` names the attempts.  A hold
+        that was handed to an operator gets one more recovery window in
+        *operator*'s name.  The task stays fenced until the attempt ends.
+
+        Returns ``{request_id, generation, project_id, task_id, host, state,
+        resolved, detail}``, or ``{error, code}`` when it was refused: an
+        unknown or stale request, or a live workflow drives the attempt.
+        """
+        try:
+            ref = request_ref(request_id, generation)
+            filled('operator', operator)
+            filled('reason', reason)
+        except MalformedRequest as malformed:
+            return {'error': str(malformed), 'code': MALFORMED_REQUEST}
+        return await ops.recover_agent_attempt(ref, operator=operator, reason=reason)
+
+    @mcp.tool()
+    async def abandon_agent_attempt(
+        request_id: str, generation: int, operator: str, reason: str, loss: str,
+        termination_kind: str | None = None, termination_evidence: str | None = None,
+        effects: dict[str, str] | None = None, discard_copy: bool = False,
+    ) -> dict[str, Any]:
+        """End an unresolved remote agent attempt without its result, which frees its task.
+
+        The CLI ``orchestrator agent-host abandon`` calls this while the
+        orchestrator runs.  *loss* says what is given up.  *termination_kind*
+        (``processes_exited``, ``host_rebooted`` or ``host_isolated``) with
+        *termination_evidence* shows that the old worker cannot act any more;
+        it is needed unless the journal already shows it.  *effects* maps each
+        open tool call to ``applied`` or ``not_applied``.  *discard_copy* also
+        deletes the worker's copy, which may be the only one.
+
+        Returns what ``recover_agent_attempt`` does; after a refusal the task
+        stays fenced.
+        """
+        try:
+            ref = request_ref(request_id, generation)
+            order = abandon_order(
+                operator=operator, reason=reason, loss=loss, termination_kind=termination_kind,
+                termination_evidence=termination_evidence, effects=effects or {}, discard_copy=discard_copy)
+        except MalformedRequest as malformed:
+            return {'error': str(malformed), 'code': MALFORMED_REQUEST}
+        return await ops.abandon_agent_attempt(ref, order)
 
     @mcp.tool()
     async def release_workflow(
