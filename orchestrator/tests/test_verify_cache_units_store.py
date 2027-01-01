@@ -10,7 +10,14 @@ from typing import Any
 
 import pytest
 from _verify_cache_test_units import NOW, OBSERVATIONS, PROGRAM, build, run, rust_unit
-from _verify_cache_units_sessions import class_record, divergence, report, reported, verify_record
+from _verify_cache_units_sessions import (
+    class_record,
+    divergence,
+    report,
+    reported,
+    unit_report,
+    verify_record,
+)
 
 from orchestrator.verify_cache import keys, registry
 from orchestrator.verify_cache.recording import RECORDING_MAX_AGE
@@ -553,6 +560,152 @@ class TestHosts:
 
         host = await _host(_store(db_path))
         assert (host.verified_at, host.merge_verified_at) == (NOW, NOW - _HOUR)
+
+
+_HELD = docs.TestUnitDecision.WOULD_REPLAY
+_REPLAY = docs.TestUnitDecision.REPLAY
+_CITED = docs.Citation(1, 1)
+
+
+def _checked(test_unit: str, unit_class: docs.TestUnitClass = RUST) -> docs.TestUnitReport:
+    """A unit whose recording held and that ran all the same."""
+    return unit_report(test_unit, unit_class=unit_class, decision=_HELD, cites=_CITED)
+
+
+def _replayed(test_unit: str, unit_class: docs.TestUnitClass = RUST) -> docs.TestUnitReport:
+    return unit_report(test_unit, unit_class=unit_class, decision=_REPLAY, cites=_CITED)
+
+
+class TestCounting:
+    """What a verify adds to its classes' clean periods, and what was last seen of each on its host."""
+
+    @pytest.mark.asyncio
+    async def test_a_merge_verify_counts_once_for_each_class_it_allowed_and_a_task_verify_never(self, store):
+        both = frozenset({RUST, INFRA})
+        merge = verify_record(reported(report()), reported(report()), classes=both)
+
+        await store.count_verify(merge, evidence_event_id=7)
+        await store.count_verify(dataclasses.replace(merge, role='task'), evidence_event_id=8)
+
+        assert {unit_class: record.merge_verifies for unit_class, record in (await store.class_records()).items()} == {
+            RUST: 1, INFRA: 1}
+
+    @pytest.mark.asyncio
+    async def test_the_checked_units_of_every_report_count_for_their_class_and_for_gui_each_unit(self, store):
+        gui = docs.TestUnitClass.GUI
+        first = report(units=(
+            _checked(rust_unit('beam::a')), _checked(rust_unit('beam::b')), _replayed(rust_unit('beam::c')),
+            unit_report(rust_unit('beam::d')), _checked('a.spec.ts', gui), _checked('b.spec.ts', gui),
+        ))
+        second = report(units=(_checked('a.spec.ts', gui),))
+
+        for event in (7, 8):
+            await store.count_verify(
+                verify_record(reported(first), reported(second), role='task', classes=frozenset({RUST, gui})),
+                evidence_event_id=event,
+            )
+
+        records = await store.class_records()
+        assert (records[RUST].checks, records[gui].checks) == (4, 6)
+        assert (records[RUST].unit_checks, records[gui].unit_checks) == ({}, {'a.spec.ts': 4, 'b.spec.ts': 2})
+
+    @pytest.mark.asyncio
+    async def test_a_verify_with_no_report_counts_nothing_and_opens_no_store(self, store, db_path):
+        await store.count_verify(
+            verify_record(LegSession.off('alpha', Leg.TEST, OffReason.NO_CLIENT)), evidence_event_id=7)
+
+        assert not db_path.exists()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(('role', 'units_', 'left_out', 'seen'), [
+        ('merge', (_checked(rust_unit('beam::a')),), (), {state.SightingKind.HELD}),
+        ('merge', (_replayed(rust_unit('beam::a')),), (), {state.SightingKind.HELD, state.SightingKind.REPLAYED}),
+        ('task', (_checked(rust_unit('beam::a')),), (), set()),
+        ('task', (_replayed(rust_unit('beam::a')),), (), {state.SightingKind.REPLAYED}),
+        ('task', (), (docs.ProgramTests(PROGRAM, ('beam::a',)),), {state.SightingKind.LEFT_OUT}),
+        ('merge', (unit_report(rust_unit('beam::a')),), (), set()),
+    ], ids=['merge-held', 'merge-replayed', 'task-held', 'task-replayed', 'task-left-out', 'merge-ran'])
+    async def test_what_a_verify_shows_is_remembered_for_its_class_and_host(self, store, role, units_, left_out, seen):
+        await store.count_verify(
+            verify_record(reported(report(units=units_, left_out=left_out)), role=role, host='ws-1'), evidence_event_id=7)
+
+        assert set(await store.sightings()) == {state.Sighting(RUST, 'ws-1', kind, 7, NOW) for kind in seen}
+
+    @pytest.mark.asyncio
+    async def test_the_last_sighting_stands_until_a_later_one(self, db_path):
+        held = verify_record(reported(report(units=(_checked('check.sh', INFRA),))), classes=frozenset({INFRA}))
+        nothing = verify_record(reported(report()), classes=frozenset({INFRA}))
+
+        for at, event, verify in ((NOW, 7, held), (NOW + _HOUR, 8, held), (NOW + 2 * _HOUR, 9, nothing)):
+            await _store(db_path, at).count_verify(verify, evidence_event_id=event)
+
+        assert await _store(db_path).sightings() == (
+            state.Sighting(INFRA, 'runner-1', state.SightingKind.HELD, 8, NOW + _HOUR),)
+
+
+class TestDeciding:
+    """state.moved applied to the rows, in one transaction with the notice of the change."""
+
+    @staticmethod
+    async def _ready(store: units.TestUnitStore, *classes: docs.TestUnitClass) -> None:
+        """Each of *classes* meets every condition at NOW."""
+        for unit_class in classes:
+            await store.write_class_record(dataclasses.replace(
+                class_record(unit_class, docs.ClassState.LOG), period_start=NOW - _DAY, merge_verifies=10, checks=1000))
+        await store.write_host_record(state.HostRecord('runner-1', canary_passed_at=NOW, verified_at=NOW))
+
+    @pytest.mark.asyncio
+    async def test_a_class_meeting_every_condition_turns_on_with_one_notice_and_no_other_moves(self, store):
+        await self._ready(store, RUST, INFRA)
+
+        await store.decide_states({RUST})
+        await store.decide_states({RUST})
+
+        records = await store.class_records()
+        assert (records[RUST].state, records[RUST].state_since) == (docs.ClassState.ON, NOW)
+        assert records[INFRA].state is docs.ClassState.LOG
+        assert [(pending.notice.kind, pending.notice.subject) for pending in await store.pending_notices()] == [
+            (state.NoticeKind.STATE_CHANGED, 'rust')]
+
+    @pytest.mark.asyncio
+    async def test_it_is_judged_by_its_own_pins_and_every_hosts_row(self, store):
+        await self._ready(store, RUST)
+        await store.write_pin(_pin(
+            unit_class=INFRA, subject='check.sh', divergence=docs.DivergenceKind.UNCLASSIFIED))
+        await store.write_host_record(state.HostRecord('runner-2', verified_at=NOW))
+
+        await store.decide_states({RUST})
+        assert (await store.class_records())[RUST].state is docs.ClassState.LOG
+
+        await store.write_host_record(state.HostRecord('runner-2', canary_passed_at=NOW, verified_at=NOW))
+        await store.decide_states({RUST})
+        assert (await store.class_records())[RUST].state is docs.ClassState.ON
+
+    @pytest.mark.asyncio
+    async def test_gui_is_judged_by_its_units_with_a_live_recording(self, store):
+        gui = docs.TestUnitClass.GUI
+        await self._ready(store, gui)
+        expired = NOW - RECORDING_MAX_AGE - _DAY
+        await _record(store, run('a.spec.ts', unit_class=gui), run('old.spec.ts', unit_class=gui, ran_at=expired))
+        await store.decide_states({gui})
+        assert (await store.class_records())[gui].state is docs.ClassState.LOG
+
+        await store.write_class_record(dataclasses.replace(
+            (await store.class_records())[gui], unit_checks={'a.spec.ts': 10}))
+        await store.decide_states({gui})
+
+        assert (await store.class_records())[gui].state is docs.ClassState.ON
+
+    @pytest.mark.asyncio
+    async def test_a_notice_that_cannot_be_written_leaves_the_state_as_it_was(self, store, db_path):
+        await self._ready(store, RUST)
+        _execute(db_path, 'DROP TABLE test_unit_notices')
+        _execute(db_path, 'CREATE TABLE test_unit_notices (something_else TEXT)')
+
+        with pytest.raises(registry.RegistryError):
+            await store.decide_states({RUST})
+
+        assert (await store.class_records())[RUST].state is docs.ClassState.LOG
 
 
 class TestNotices:
