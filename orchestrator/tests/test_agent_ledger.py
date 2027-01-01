@@ -257,7 +257,7 @@ class TestTrials:
         first, other = trial_receipt(), trial_receipt(**another)
         for receipt in (first, other):
             await journal.open().record_trial(receipt)
-        assert set((await journal.open().snapshot()).trials) == {first, other}
+        assert (await journal.open().snapshot()).trials == (first, other)
 
     async def test_one_nobody_can_read_proves_nothing_and_harms_nothing(
         self, journal: _Journal, caplog: pytest.LogCaptureFixture,
