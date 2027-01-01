@@ -69,13 +69,13 @@ def report(
     recordings: tuple[docs.RecordedRun, ...] = (), builds: tuple[docs.RecordedBuild, ...] = (),
     divergences: tuple[docs.Divergence, ...] = (), built: tuple[docs.ProgramTests, ...] = (),
     left_out: tuple[docs.ProgramTests, ...] = (), not_recorded: Mapping[docs.NotRecordedReason, int] | None = None,
-    complete: bool = True,
+    canary: docs.CanaryResult = docs.CanaryResult.NOT_DUE, complete: bool = True,
 ) -> docs.SessionReport:
     """A closed session's report; complete unless said otherwise."""
     return docs.SessionReport(
         host=host, ending=docs.SessionEnding.CLOSED, built=built, left_out=left_out, units=units,
         recordings=recordings, builds=builds, not_recorded=dict(not_recorded or {}), divergences=divergences,
-        drawn=(), canary=docs.CanaryResult.NOT_DUE, complete=complete,
+        drawn=(), canary=canary, complete=complete,
     )
 
 
@@ -111,10 +111,12 @@ def units_access(
     persistent_lane: Callable[[Path], bool] = lambda _worktree: False,
     deployed: DeployedSha | None = DEPLOYED, clock: Callable[[], datetime] = lambda: NOW,
     collector_seams: collector.Seams = collector.REAL_SEAMS, task_server_url: str | None = None,
+    host: str = 'runner-1',
 ) -> dispatch.TestUnitsAccess:
     """A dispatcher's units access over a store and an A7 registry in one file under *tmp_path*, its
-    sessions under tmp_path/verify_units, and a client that is built at once by default. With a
-    *task_server_url* it files its divergences there, as project tmp_path's or as dark-factory's."""
+    sessions under tmp_path/verify_units, and a client that is built at once by default. It is
+    the dispatcher of *host*. With a *task_server_url* it files its divergences there, as project tmp_path's
+    or as dark-factory's."""
     db = tmp_path / 'verify_cache.db'
     store = store or TestUnitStore(db, clock=clock)
     filing = None if task_server_url is None else DivergenceFiling(
@@ -125,7 +127,7 @@ def units_access(
         store=store, registry=registry or Registry(db, clock=clock), filing=filing,
         deployed=deployed, sessions_root=tmp_path / 'verify_units', build_client=build_client or ClientBuilds(),
         read_flake_debt=read_flake_debt, persistent_lane=persistent_lane, clock=clock,
-        collector_seams=collector_seams,
+        collector_seams=collector_seams, host=lambda: host,
     )
 
 

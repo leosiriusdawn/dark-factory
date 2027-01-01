@@ -784,6 +784,43 @@ async def _off_outcome(access: dispatch.TestUnitsAccess, config: VerifyCacheConf
         return await handed.ended(timed_out=False), None
 
 
+class TestTheRecordOfAVerifysSessions:
+    @pytest.mark.asyncio
+    async def test_carries_its_role_its_host_and_when_each_session_was_handed_over(self, tmp_path):
+        clock = [NOW]
+        access = units_access(tmp_path, clock=lambda: clock[0], host='ws-1')
+
+        async with access.prepare_verify(
+            RUST_AUTO, role='merge', worktree=_WORKTREE, dispatch_reason=None, retry=False, environ={},
+        ) as sessions:
+            clock[0] = NOW + timedelta(minutes=5)
+            async with sessions.session('alpha', Leg.TEST, leg_env={}, first_of_leg=True, timeout=_TIMEOUT) as handed:
+                clock[0] = NOW + timedelta(minutes=9)
+                ended = await handed.ended(timed_out=False)
+            record = sessions.record([ended])
+
+        assert (record.role, record.host) == ('merge', 'ws-1')
+        assert [session.started_at for session in record.sessions] == [NOW + timedelta(minutes=5)]
+
+    @pytest.mark.asyncio
+    async def test_of_a_verify_handed_none_still_names_its_role_and_host(self, tmp_path):
+        access = units_access(tmp_path, build_client=ClientBuilds(dispatch.NoClient('no cc')), host='ws-1')
+
+        async with access.prepare_verify(
+            RUST_AUTO, role='task', worktree=_WORKTREE, dispatch_reason=None, retry=False, environ={},
+        ) as sessions, sessions.session('alpha', Leg.TEST, leg_env={}, first_of_leg=True, timeout=_TIMEOUT) as handed:
+            record = sessions.record([await handed.ended(timed_out=False)])
+            again = sessions.second_run().record([])
+
+        assert (record.role, record.host) == (again.role, again.host) == ('task', 'ws-1')
+        assert [session.started_at for session in record.sessions] == [None]
+
+    def test_of_a_verify_given_no_access_names_neither(self):
+        record = dispatch.VerifySessions.off_for(OffReason.NO_ACCESS, deployed=None).record([])
+
+        assert (record.role, record.host) == (None, None)
+
+
 class TestSettlingAVerifysRecord:
     """R1 decided from the sessions alone, then R2: every replay's citation backed by the store, in one read."""
 
