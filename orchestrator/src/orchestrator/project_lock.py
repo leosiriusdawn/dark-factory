@@ -36,8 +36,7 @@ def acquire_project_lock(project_root: Path) -> IO[str]:
     """Take the lock, which lasts until the returned file is closed or collected; ``ProjectLocked`` when it is taken."""
     path = project_lock_path(project_root)
     path.parent.mkdir(parents=True, exist_ok=True)
-    # Opened to append, because opening it to write would wipe the line of a holder.
-    lock_file = open(path, 'a+')  # noqa: SIM115
+    lock_file = _open_keeping_holder(path)
     try:
         fcntl.flock(lock_file, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except BlockingIOError:
@@ -49,6 +48,11 @@ def acquire_project_lock(project_root: Path) -> IO[str]:
     lock_file.write(f'PID {os.getpid()} started {datetime.now(UTC).isoformat()}')
     lock_file.flush()
     return lock_file
+
+
+def _open_keeping_holder(path: Path) -> IO[str]:
+    """The lock file opened to append, because opening it to write would wipe the line of a holder."""
+    return open(path, 'a+')
 
 
 @contextmanager

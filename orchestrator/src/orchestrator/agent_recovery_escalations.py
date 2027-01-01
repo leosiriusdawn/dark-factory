@@ -30,6 +30,7 @@ from escalation.filing import (
 from escalation.models import Sentinel
 from escalation.queue import EscalationQueue
 from escalation.task_status import TERMINAL_TASK_STATUSES
+from shared.task_statuses import TaskStatus
 
 from orchestrator.agent_attempt_state import AttemptRecord, TerminationKind
 from orchestrator.agent_host_health import HostHealth
@@ -113,7 +114,7 @@ class AttemptEscalations:
         """Mark the task as waiting for a person, unless it has ended; the fence holds it even when this fails."""
         try:
             status = await self._task_status(task_id)
-            if status != 'blocked' and status not in TERMINAL_TASK_STATUSES:
+            if status != TaskStatus.BLOCKED and status not in TERMINAL_TASK_STATUSES:
                 await self._block_task(task_id)
         except Exception as error:
             logger.warning('task %s could not be written blocked: %s', task_id, error)
