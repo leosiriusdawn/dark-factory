@@ -432,10 +432,19 @@ status, a live claimant or an unreadable re-read. The deterministic recon
 sweep then delivers it again on its next pass
 (`orchestrator/src/orchestrator/harness.py::Harness._redeliver_skipped_gate_resume`,
 task 15840), when the gate is still held, no record on the task is pending,
-and the newest own-role record's close ruled `resume`. The outcomes are those
-of a first delivery, so a gate that must still wait goes to `pending` behind
-its wait. `close_only`, a park and a dismissal still leave the gate blocked.
+and the last ruling on the gate is a `resume`. The gate's newest own-role
+record must have been closed with `resume`, and so must the last-closed of the
+non-info records filed on the task after that close. The sweep delivers the
+resume of that last record. So `close_only`, a park or a dismissal leaves the
+gate blocked, whether it closed the gate's own record or a later one, such as
+a dispatch-gate L1 or a re-block-guard L2 filed after the resume was
+delivered. A record that was already open when the gate was resumed only
+delays the delivery until it is closed. The outcomes are those of a first
+delivery, so a gate that must still wait goes to `pending` behind its wait.
 Inline runs are serialised, so overlapping deliveries ask the human once.
+Limit: a resumed gate that is set back to `blocked` without a record being
+filed looks the same as a skipped resume, and the sweep delivers the resume
+again.
 
 The two gate stamps end with the episode: fused-memory removes
 `gate_escalated_at` and `gate_escalated_preconditions` on any status write
