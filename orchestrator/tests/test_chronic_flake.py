@@ -356,7 +356,7 @@ class _StubScheduler:
         return self.submit_outcome
 
 
-def _jsonrpc_body(inner_result: dict) -> dict:
+def _jsonrpc_body(inner_result: dict | None) -> dict:
     return {'jsonrpc': '2.0', 'id': 1, 'result': inner_result}
 
 
@@ -705,6 +705,32 @@ class TestSchedulerClientServesTheFlakeLedgerSeam:
             assert await client.commit_planning(['42']) is None
         assert [r for r in caplog.records if r.name == 'orchestrator.chronic_flake']
 
+    @pytest.mark.defect('review:15842:6237c9a4c254')
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        'envelope',
+        [
+            mcp_tool_envelope(None),
+            _jsonrpc_body({'content': [{'type': 'text', 'text': 'null'}], 'isError': False}),
+            mcp_tool_envelope([]),
+            _jsonrpc_body({'content': [{'type': 'text', 'text': 'not json'}], 'isError': False}),
+            _jsonrpc_body({'content': [], 'isError': False}),
+            _jsonrpc_body(None),
+        ],
+        ids=[
+            'null_payload', 'null_payload_text_only', 'list_payload',
+            'non_json_text', 'no_content', 'null_result',
+        ],
+    )
+    async def test_commit_planning_warns_when_the_reply_carries_no_dict_payload(
+        self, envelope, caplog,
+    ):
+        """A reply nobody can decode confirms nothing."""
+        _, client = await self._client(envelope)
+        with caplog.at_level(logging.WARNING, logger='orchestrator.chronic_flake'):
+            assert await client.commit_planning(['42']) is None
+        assert [r for r in caplog.records if r.name == 'orchestrator.chronic_flake']
+
     @pytest.mark.asyncio
     async def test_commit_planning_does_not_raise_when_dispatch_raises(self):
         _, client = await self._client(None, raises=RuntimeError('mcp down'))
@@ -716,10 +742,9 @@ class TestSchedulerClientServesTheFlakeLedgerSeam:
         ('envelope', 'task_ids'),
         [
             (mcp_tool_envelope(_single_id_commit_reply('42')), ['42']),
-            (_single_id_commit_reply('42'), ['42']),
             (mcp_tool_envelope(_several_id_commit_reply('42', '43')), ['42', '43']),
         ],
-        ids=['one_id', 'one_id_bare_payload', 'several_ids'],
+        ids=['one_id', 'several_ids'],
     )
     async def test_commit_planning_is_SILENT_on_success(self, envelope, task_ids, caplog):
         """THE NEGATIVE CONTROL, and the only assertion that can catch a warning which
@@ -727,7 +752,7 @@ class TestSchedulerClientServesTheFlakeLedgerSeam:
 
         The failure-envelope test above asserts a warning is PRESENT; nothing asserted it
         is ABSENT on success, so an implementation that warned every time passed the whole
-        suite.  That was not hypothetical: this confirmation reads ``envelope.get(
+        suite.  That was not hypothetical: this confirmation once read ``envelope.get(
         'success')`` off the SHARED unwrapper, and while that unwrapper took one step it
         landed on the inner MCP result — whose keys are ``content``/``structuredContent``/
         ``isError`` — so ``get('success')`` was ``None`` and the "did not confirm success
