@@ -666,7 +666,7 @@ def _evidence(windows: _Windows, config: PlanDeviationCensus) -> tuple[dict, ...
         {'observation': observation, 'measured_at': measured_at, 'ref': ref, **fields}
         for ref, observation, fields in (
             _window_evidence(windows, config),
-            _kinds_evidence(windows),
+            _kinds_evidence(windows, config),
             _prose_only_evidence(windows),
             _top_task_ids_evidence(windows),
             _sources_evidence(windows),
@@ -703,18 +703,45 @@ def _window_evidence(windows: _Windows, config: PlanDeviationCensus) -> tuple[st
     }
 
 
-def _kinds_evidence(windows: _Windows) -> tuple[str, str, dict]:
+def _kinds_evidence(windows: _Windows, config: PlanDeviationCensus) -> tuple[str, str, dict]:
     counts = _kind_counts(windows.recent)
     kinded = sum(counts.values())
     unkinded = sum(record.kind is None for record in windows.recent)
     named = ', '.join(f'{kind} {n}' for kind, n in counts.items() if n) or 'none'
+    top_text, top_fields = _top_kind_evidence(windows, config)
     return 'kinds', (
-        f'recent records by kind: {named}; {kinded} with a kind, {unkinded} without'
+        f'recent records by kind: {named}; {kinded} with a kind, {unkinded} without; {top_text}'
     ), {
         'kind_counts': counts,
         'kinded_count': kinded,
         'unkinded': unkinded,
         'recent_count': len(windows.recent),
+        **top_fields,
+        'pattern_share': config.pattern_share,
+        'pattern_share_rise': config.pattern_share_rise,
+    }
+
+
+def _top_kind_evidence(windows: _Windows, config: PlanDeviationCensus) -> tuple[str, dict]:
+    top = windows.top_kind()
+    if top is None:
+        return 'no top kind', {
+            'top_kind': None,
+            'top_kind_count': 0,
+            'recent_share': None,
+            'baseline_top_kind_count': None,
+            'baseline_kinded_count': None,
+            'baseline_share': None,
+            'rise_judged': False,
+        }
+    return f'top kind {top.kind}: {top.recent} recent, {top.baseline} in the baseline', {
+        'top_kind': top.kind,
+        'top_kind_count': top.recent.count,
+        'recent_share': top.recent.share,
+        'baseline_top_kind_count': top.baseline.count,
+        'baseline_kinded_count': top.baseline.kinded,
+        'baseline_share': top.baseline.share,
+        'rise_judged': _rise_bar(top.baseline, config) is not None,
     }
 
 
