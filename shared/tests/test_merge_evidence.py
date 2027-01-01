@@ -88,10 +88,6 @@ def test_every_enum_wire_value_is_lower_case_snake() -> None:
             assert member.value == member.name.lower()
 
 
-def test_a_red_no_member_command_can_run_has_its_own_wire_value() -> None:
-    assert ScanBlocker.NO_MEMBER_COMMAND.value == 'no_member_command'
-
-
 def _red_data() -> dict:
     return _red(ScanBlocker.NO_IDS, complete=True).to_event_data()
 

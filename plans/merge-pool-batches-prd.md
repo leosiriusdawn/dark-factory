@@ -417,7 +417,10 @@ def verdict_facts(result: VerifyResult, *, duration_secs: float, host: str) -> V
   run, a nextest failure or a step of the project's script, is scanned on the checks that can run. A conviction rests
   only on that check's own runs, two failures on the request's own tree and none on the root or the base, so an
   unrelated failure cannot make one. Nobody is cleared, because `complete` is false for a verify that ran the global
-  test command: the others are released and verify again, where the unscanned failure shows.
+  test command: when the unscannable failure names no check, the others are released and verify again, where it shows.
+  A check that is listed but cannot run, a global lint or type leg, or a member when the project sets no
+  `scan_member_command`, reads `ERROR` on every tree, so it is unresolved and the unconvicted requests take
+  `FALLBACK` by member rule 2 (§6.3).
 - `complete` is false when the verify ran the global test command (a `module:__global__:test` unit), when the
   flake observation reports a truncated session or a leg without a verdict, or when a module's test leg wrote no
   report.
