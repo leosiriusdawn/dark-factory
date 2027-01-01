@@ -9,6 +9,7 @@ temp repository; the status and re-drive callbacks are the seam.
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -16,6 +17,7 @@ from unittest.mock import AsyncMock, call
 
 import pytest
 import pytest_asyncio
+from _rescued_landing import capability_check, fast_forward_then_rewrite, land_then_rewrite
 from _stacked_repo import stack_branches
 from escalation.queue import EscalationQueue
 from test_git_ops_unstack import (
@@ -55,6 +57,16 @@ class _RecordingSink:
         self.rejections.append((exc, gate_source))
 
 
+@dataclass(frozen=True)
+class _StoredMetadata:
+    """A TaskMetadataPort over *rows*; an absent row reads ``{}``, as an unreadable task does."""
+
+    rows: Mapping[str, dict[str, Any]]
+
+    async def read(self, task_id: str, /) -> dict[str, Any]:
+        return self.rows.get(task_id, {})
+
+
 async def land_attributed(git_ops: GitOps, mid: str) -> str:
     """Land *mid* as the merge lane does; returns the merge commit, its citation."""
     wt = await _add_member(git_ops, mid, 'main', {f'{mid}.py': f'{mid} = 1\n'})
@@ -76,12 +88,17 @@ class _Repo:
     queue: EscalationQueue
     sink: _RecordingSink
 
-    def redriver(self) -> MemberRedriver:
+    def redriver(
+        self, *, metadata: Mapping[str, dict[str, Any]] | None = None,
+        checks_enabled: bool | None = None,
+    ) -> MemberRedriver:
         return MemberRedriver(
             git_ops=self.git_ops,
             provenance_conflict_sink=self.sink,
             escalation_queue=self.queue,
             agent_role=_ROLE,
+            task_metadata=_StoredMetadata(metadata or {}),
+            checks_enabled=checks_enabled,
         )
 
     async def land_attributed(self, mid: str) -> str:
@@ -115,6 +132,16 @@ async def repo(tmp_path: Path) -> _Repo:
 def _parked(*mids: str, **others: str) -> AsyncMock:
     statuses = dict.fromkeys(mids, 'merge-deferred') | others
     return AsyncMock(return_value=statuses)
+
+
+def _crediting_landing(redrive_member: AsyncMock, mid: str, citation: str) -> LandingVerdict:
+    """The verdict handed back with *mid*'s one re-drive, which credited *citation*."""
+    [awaited] = redrive_member.await_args_list
+    assert awaited.args == (mid, True, citation)
+    landing = awaited.kwargs['landing']
+    assert isinstance(landing, LandingVerdict)
+    assert (landing.accepted, landing.evidence_sha) == (True, citation)
+    return landing
 
 
 @pytest.mark.asyncio
@@ -159,7 +186,8 @@ class TestOutcomes:
         )
 
         assert outcomes == {'on': MemberRedriveOutcome.ON_MAIN_ATTRIBUTED}
-        assert redrive_member.await_args_list == [call('on', True, citation)]
+        landing = _crediting_landing(redrive_member, 'on', citation)
+        assert not landing.rescued_by_delivered_checks
         assert repo.queue.get_by_task('on', status='pending') == []
 
     async def test_unattributed_landing_escalates_and_goes_pending(self, repo: _Repo) -> None:
@@ -271,6 +299,94 @@ class TestOutcomes:
         assert recorder.await_args_list == [
             call('boom', False, None), call('fine', False, None),
         ]
+
+
+@pytest.mark.asyncio
+class TestEffectAbsentLanding:
+    """A landing whose effect main later rewrote away (task 4497).
+
+    It is credited only when a check the member itself declared is confirmed
+    by the delivered-checks differential.  Every other effect-absent landing
+    keeps the older disposition: an escalation, then back to pending.
+    """
+
+    async def _redrive(
+        self, repo: _Repo, mid: str, *, metadata: dict[str, Any], checks_enabled: bool,
+    ) -> tuple[MemberRedriveOutcome, AsyncMock]:
+        redrive_member = AsyncMock()
+        outcomes = await repo.redriver(
+            metadata={mid: metadata}, checks_enabled=checks_enabled,
+        ).redrive(
+            'train-x', [mid],
+            status_check=_parked(mid),
+            redrive_member=redrive_member,
+            strip_unlanded_base=True,
+        )
+        return outcomes[mid], redrive_member
+
+    def _assert_rejected(
+        self, repo: _Repo, mid: str, outcome: MemberRedriveOutcome, redrive_member: AsyncMock,
+    ) -> None:
+        assert outcome is MemberRedriveOutcome.ON_MAIN_UNATTRIBUTED
+        assert redrive_member.await_args_list == [call(mid, False, None)]
+        [escalation] = repo.queue.get_by_task(mid, status='pending')
+        assert escalation.category == 'provenance_unattributed'
+        assert 'effect_absent' in escalation.detail
+
+    async def test_a_confirmed_declared_check_credits_the_landing(self, repo: _Repo) -> None:
+        citation = land_then_rewrite(repo.root, 'cap')
+        assert await repo.git_ops.commit_effect_present_in_main(citation) is False
+
+        outcome, redrive_member = await self._redrive(
+            repo, 'cap',
+            metadata={'delivered_checks': [capability_check('cap')]}, checks_enabled=True,
+        )
+
+        assert outcome is MemberRedriveOutcome.ON_MAIN_ATTRIBUTED
+        landing = _crediting_landing(redrive_member, 'cap', citation)
+        assert landing.rescued_by_delivered_checks
+        assert repo.queue.get_by_task('cap', status='pending') == []
+
+    @pytest.mark.parametrize(
+        ('metadata', 'checks_enabled'),
+        [
+            pytest.param(
+                {'delivered_checks': [capability_check('cap')]}, False, id='kill-switch-off',
+            ),
+            pytest.param({'delivered_checks': []}, True, id='nothing-declared'),
+            pytest.param({}, True, id='metadata-unreadable'),
+        ],
+    )
+    async def test_without_a_confirmed_check_it_escalates_and_goes_pending(
+        self, repo: _Repo, metadata: dict[str, Any], checks_enabled: bool,
+    ) -> None:
+        citation = land_then_rewrite(repo.root, 'cap')
+        assert await repo.git_ops.commit_effect_present_in_main(citation) is False
+
+        outcome, redrive_member = await self._redrive(
+            repo, 'cap', metadata=metadata, checks_enabled=checks_enabled,
+        )
+
+        self._assert_rejected(repo, 'cap', outcome, redrive_member)
+
+    async def test_a_fast_forwarded_landing_is_judged_against_the_recorded_branch_base(
+        self, repo: _Repo,
+    ) -> None:
+        """The tip's own parent already carries the capability, so only the base predates it."""
+        base, tip = fast_forward_then_rewrite(repo.root, 'ff')
+        assert await repo.git_ops.commit_effect_present_in_main(tip) is False
+        declared = {'delivered_checks': [capability_check('ff')]}
+
+        outcome, redrive_member = await self._redrive(
+            repo, 'ff', metadata=declared | {'branch_base_sha': base}, checks_enabled=True,
+        )
+        assert outcome is MemberRedriveOutcome.ON_MAIN_ATTRIBUTED
+        assert _crediting_landing(redrive_member, 'ff', tip).rescued_by_delivered_checks
+
+        outcome, redrive_member = await self._redrive(
+            repo, 'ff', metadata=declared, checks_enabled=True,
+        )
+        self._assert_rejected(repo, 'ff', outcome, redrive_member)
 
 
 @pytest.mark.asyncio
