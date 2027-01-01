@@ -41,8 +41,9 @@ from orchestrator.agent_host_health import HostHealth
 from orchestrator.agent_host_ssh import host_binding
 from orchestrator.agent_ledger import AgentLedger
 from orchestrator.agent_protocol import Side, TransportPolicy
-from orchestrator.agent_recovery import AgentRecovery, RecoveryEscalations, Ruling
+from orchestrator.agent_recovery import AgentRecovery
 from orchestrator.agent_recovery_escalations import AttemptEscalations
+from orchestrator.agent_recovery_ports import RecoveryEscalations, Ruling
 
 __all__ = ['Ladder', 'RecordingEscalations', 'RecordingPublisher', 'RecoveryScene', 'rig', 'scene', 'worker_host']
 

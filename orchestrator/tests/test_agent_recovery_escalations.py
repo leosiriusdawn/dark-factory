@@ -13,7 +13,7 @@ from escalation.queue import EscalationQueue
 
 from orchestrator.agent_attempt_state import AttemptRecord, AttemptState
 from orchestrator.agent_host_health import HostHealth
-from orchestrator.agent_recovery import Ruling
+from orchestrator.agent_recovery_ports import Ruling
 
 pytestmark = [pytest.mark.asyncio, pytest.mark.medium]
 

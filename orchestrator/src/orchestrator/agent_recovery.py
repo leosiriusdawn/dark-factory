@@ -2,7 +2,8 @@
 
 ``take_over`` ends the workflow's turn in the journal alone, so that a start
 never waits for a machine. ``reconcile`` is one pass that brings every other
-lost attempt as far as it goes now. ``teardown_refusal`` and ``launch_refusal`` say
+lost attempt as far as it goes now. ``recover`` and ``abandon`` are what an
+operator can do with one of them. ``teardown_refusal`` and ``launch_refusal`` say
 whether an attempt still holds a task; both are computed from the journal at
 every call.
 
@@ -16,20 +17,29 @@ Contract: ``plans/remote-agent-workers-prd.md`` §4.
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import logging
 import uuid
 from collections.abc import Callable, Collection, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from types import MappingProxyType
-from typing import Final, Protocol
+from typing import Final
 from weakref import WeakValueDictionary
 
-from orchestrator.agent_attempt_decision import Decision, RecoveryStep, TaskFences
+from orchestrator.agent_attempt_decision import (
+    Decision,
+    RecoveryStep,
+    TaskFences,
+    hold_reason_now,
+)
 from orchestrator.agent_attempt_state import (
+    Abandoned,
     AttemptEvent,
     AttemptRecord,
     AttemptState,
+    EffectOutcome,
+    EffectReported,
     Fenced,
     FenceReason,
     HandedToOperator,
@@ -37,69 +47,62 @@ from orchestrator.agent_attempt_state import (
     HoldReason,
     LeaseRefused,
     Owner,
+    Refusal,
     Released,
     RetryOrdered,
+    Termination,
 )
 from orchestrator.agent_collection import CollectedAttempt
 from orchestrator.agent_execution import AttemptRefused, AttemptUnresolved
 from orchestrator.agent_host_health import BenchEscalated, HostHealth
 from orchestrator.agent_ledger import AgentLedger, LedgerSnapshot
 from orchestrator.agent_protocol import RequestRef
+from orchestrator.agent_recovery_ports import (
+    RecoveryEscalations,
+    RecoveryTransport,
+    ResultPublisher,
+)
 from orchestrator.agent_transport import RemoteCopyKept
 
 __all__ = [
-    'AgentRecovery', 'RecoveryEscalations', 'RecoveryPacing', 'RecoveryPassFailed', 'RecoveryTransport',
-    'ResultPublisher', 'Ruling',
+    'AbandonOrder', 'AgentRecovery', 'RecoveryPacing', 'RecoveryPassFailed', 'RecoveryReport',
 ]
 
 logger = logging.getLogger(__name__)
 
 
-class RecoveryTransport(Protocol):
-    """How recovery talks to a worker (``agent_transport.py::AgentTransport``)."""
+@dataclass(frozen=True, kw_only=True)
+class AbandonOrder:
+    """An operator's decision to end an attempt without its result."""
 
-    async def retrieve(self, ref: RequestRef, *, by: Owner, reason: str) -> CollectedAttempt: ...
-
-    async def reap(self, ref: RequestRef, *, discarded_by: str | None = None) -> None: ...
-
-
-@dataclass(frozen=True)
-class Ruling:
-    """How an escalation was closed."""
-
-    resolver: str
-    text: str
-
-
-class RecoveryEscalations(Protocol):
-    """How a person learns of a held attempt or a benched host, and answers."""
-
-    async def hand_over(self, record: AttemptRecord, detail: str) -> str | None:
-        """File the one escalation of *record*'s hold and return its id; None when it could not be filed."""
-        ...
-
-    async def ruling_on(self, escalation_id: str) -> Ruling | None:
-        """How it was closed, or None while it is open."""
-        ...
-
-    async def close(self, record: AttemptRecord, resolution: str) -> None:
-        """Close what is open about *record*'s attempt, which has ended."""
-        ...
-
-    async def raise_bench(self, health: HostHealth) -> str | None: ...
-
-    async def clear_bench(self, host: str) -> None: ...
+    operator: str
+    reason: str
+    loss: str
+    """What is given up with it."""
+    termination: Termination | None = None
+    """Why the old worker cannot act any more, unless the journal already shows it."""
+    effects: Mapping[str, EffectOutcome] = field(default_factory=dict)
+    """What each open tool call did, by its id."""
+    discard_copy: bool = False
+    """Whether to delete the worker's copy too, which may be the only one."""
 
 
-class ResultPublisher(Protocol):
-    async def publish(self, record: AttemptRecord, result: CollectedAttempt) -> None:
-        """Bring *result* into this workstation and settle the attempt.
+@dataclass(frozen=True, kw_only=True)
+class RecoveryReport:
+    """Where one attempt stands after an operator's request."""
 
-        It journals its plan, each step and the settlement as
-        ``Owner.RECOVERY``, carries on from the journal when it is repeated,
-        and holds the attempt itself when a step meets a conflict.
-        """
-        ...
+    request_id: str
+    generation: int
+    project_id: str
+    task_id: str
+    host: str
+    state: str
+    resolved: bool
+    detail: str
+    """How it was resolved, or what is still missing."""
+
+    def to_dict(self) -> dict[str, object]:
+        return dataclasses.asdict(self)
 
 
 class RecoveryPassFailed(Exception):
@@ -340,6 +343,72 @@ class AgentRecovery:
             await self._transport.reap(record.ref)
         except (RemoteCopyKept, LeaseRefused) as kept:
             logger.info("the worker's copy of attempt %s stays for now: %s", record.ref.request_id, kept)
+
+    # --- An operator's requests ---
+
+    async def recover(self, ref: RequestRef, *, operator: str, reason: str) -> RecoveryReport:
+        """Try *ref*'s attempt again at once, whatever its pace, in a new window if it was handed over.
+
+        ``LeaseRefused`` for an unknown or stale *ref*, and while a live
+        workflow drives the attempt. One that has ended is only reported.
+        """
+        async with self._turn(ref):
+            record = await self._ledger.attempt(ref)
+            if self._judge(record).step is RecoveryStep.WAIT:
+                raise record.refusal(Refusal.NOT_OWNER, 'its workflow drives it')
+            if record.is_active:
+                if record.owner is Owner.OPERATOR:
+                    await self._ledger.apply(ref, RetryOrdered(operator=operator, reason=reason), by=Owner.OPERATOR)
+                record = await self._advance(ref)
+            return self._report(record)
+
+    async def abandon(self, ref: RequestRef, order: AbandonOrder) -> RecoveryReport:
+        """End *ref*'s attempt as *order* says, first taking it over and holding it if nobody has yet.
+
+        ``LeaseRefused`` when the state machine misses the proof or an
+        outcome; the attempt then stays fenced. One that turns out never to
+        have launched anything is released instead.
+        """
+        async with self._turn(ref):
+            record = await self._ledger.attempt(ref)
+            decision = self._judge(record)
+            if decision.step in (RecoveryStep.RELEASE, RecoveryStep.FENCE):
+                await self._end_the_workflows_turn(record, decision)
+                record = await self._ledger.attempt(ref)
+                if record.release is not None:
+                    return self._report(record)
+            if record.is_active and record.owner is Owner.RECOVERY and record.state is not AttemptState.HELD:
+                await self._ledger.apply(ref, Held(
+                    reason=hold_reason_now(record), detail=f'{order.operator} gives it up: {order.reason}',
+                    next_action='abandon'), by=Owner.RECOVERY)
+            for call_id, outcome in order.effects.items():
+                await self._ledger.apply(ref, EffectReported(call_id=call_id, outcome=outcome), by=Owner.OPERATOR)
+            given_up = Abandoned(
+                operator=order.operator, reason=order.reason, loss=order.loss, termination=order.termination)
+            record = (await self._ledger.apply(ref, given_up, by=Owner.OPERATOR)).record
+            await self._escalations.close(record, _resolution(record))
+            self._closed.add(ref.request_id)
+            if not order.discard_copy:
+                return self._report(record)
+            try:
+                await self._transport.reap(ref, discarded_by=order.operator)
+            except RemoteCopyKept as kept:
+                return self._report(record, f"; the worker's copy was not discarded: {kept}")
+            return self._report(record, "; the worker's copy is discarded")
+
+    def _report(self, record: AttemptRecord, more: str = '') -> RecoveryReport:
+        return RecoveryReport(
+            request_id=str(record.ref.request_id), generation=record.ref.generation,
+            project_id=record.identity.project_id, task_id=record.identity.task_id, host=record.host.name,
+            state=record.state.value, resolved=not record.is_active,
+            detail=(self._what_is_missing(record) if record.is_active else _resolution(record)) + more)
+
+    def _what_is_missing(self, record: AttemptRecord) -> str:
+        missing = f'unresolved: {self._judge(record).detail}'
+        if record.hold is None:
+            return missing
+        cause = record.hold.cause
+        return f'{missing}; held as {cause.reason}: {cause.detail}; next: {cause.next_action}'
 
     # --- Benches ---
 

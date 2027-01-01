@@ -173,6 +173,11 @@ def _about_recoverys(
     return Decision(step=step, attempt=record, detail=f'{record.state}, owned by recovery', due_at=record.deadline)
 
 
+def hold_reason_now(record: AttemptRecord) -> HoldReason:
+    """What holds *record*'s attempt if its recovery stops now."""
+    return _next_work(record)[1]
+
+
 def _next_work(record: AttemptRecord) -> tuple[RecoveryStep, HoldReason]:
     """The first thing recovery is missing, whatever the state, and what holds the attempt if it stays missing."""
     if record.sealed is None:

@@ -33,7 +33,7 @@ from escalation.task_status import TERMINAL_TASK_STATUSES
 
 from orchestrator.agent_attempt_state import AttemptRecord, TerminationKind
 from orchestrator.agent_host_health import HostHealth
-from orchestrator.agent_recovery import Ruling
+from orchestrator.agent_recovery_ports import Ruling
 from orchestrator.sentinel_alarm_wrappers import discharge_sentinel_wrappers
 
 __all__ = ['AttemptEscalations']
@@ -51,7 +51,7 @@ _BENCH_POLICY: Final = FilingPolicy(
 
 
 class AttemptEscalations:
-    """The ``agent_recovery.py::RecoveryEscalations`` over this project's escalation queue and task store."""
+    """The ``agent_recovery_ports.py::RecoveryEscalations`` over this project's escalation queue and task store."""
 
     def __init__(
         self, *, queue: Callable[[], EscalationQueue | None],
