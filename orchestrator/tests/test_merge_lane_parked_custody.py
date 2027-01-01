@@ -14,16 +14,20 @@ import time
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 import pytest
 import pytest_asyncio
 from _live_merge_worker import running_merge_worker
 from _merge_lane_fakes import lane_scene_config
+from _rescued_landing import capability_check, land_then_rewrite
 from _workflow_helpers import FakeScheduler
 from shared.branch_names import QueuedBranch
+from shared.task_read import TaskAbsent, TaskFound, TaskRead
 from test_git_ops_unstack import _commit_files, _init_repo, _make_git_ops
 from test_merge_lane_member_redrive import add_unlanded, land_attributed
 
+from orchestrator.config import DeliveredChecksConfig
 from orchestrator.git_ops import GitOps
 from orchestrator.harness import build_train_callback_factory
 from orchestrator.merge_lane import (
@@ -163,3 +167,64 @@ class TestRedriveAbandonedMembers:
             await worker.redrive_abandoned_members(
                 'abandoned-x', ['a'], strip_unlanded_base=True,
             )
+
+
+class _ReadableScheduler(FakeScheduler):
+    """FakeScheduler plus the typed task read the worker's metadata port makes."""
+
+    async def read_task(self, task_id: str) -> TaskRead:
+        row = self.task_data.get(task_id)
+        return TaskAbsent() if row is None else TaskFound(row)
+
+
+@pytest.mark.asyncio
+class TestRedriveRescue:
+    """A parked member whose landing main later rewrote, but whose declared check
+    main still delivers (task 4497), re-driven through the worker."""
+
+    async def _redrive(
+        self, lane: _Lane, **settings: Any,
+    ) -> tuple[MemberRedriveOutcome, _ReadableScheduler]:
+        sched = _ReadableScheduler()
+        sched.task_data['rx'] = {
+            'id': 'rx', 'metadata': {'delivered_checks': [capability_check('rx')]},
+        }
+        await sched.set_task_status('rx', 'merge-deferred')
+        land_then_rewrite(lane.git_ops.project_root, 'rx')
+        worker = SpeculativeMergeWorker(
+            lane.git_ops, lane.queue, scheduler=sched,
+            train_callback_factory=build_train_callback_factory(sched), **settings,
+        )
+
+        outcomes = await worker.redrive_abandoned_members(
+            'abandoned-rx', ['rx'], strip_unlanded_base=True,
+        )
+        return outcomes['rx'], sched
+
+    async def test_a_confirmed_check_marks_the_member_done_and_says_so(self, lane: _Lane) -> None:
+        outcome, sched = await self._redrive(
+            lane, delivered_checks=DeliveredChecksConfig(enabled=True),
+        )
+
+        assert outcome is MemberRedriveOutcome.ON_MAIN_ATTRIBUTED
+        assert sched.statuses['rx'][-1] == 'done'
+        provenance = sched.provenance['rx']
+        assert provenance['kind'] == 'found_on_main'
+        assert capability_check('rx')['name'] in provenance['note']
+
+    @pytest.mark.parametrize(
+        'settings',
+        [
+            pytest.param(
+                {'delivered_checks': DeliveredChecksConfig(enabled=False)}, id='kill-switch-off',
+            ),
+            pytest.param({}, id='lane-built-without-the-config'),
+        ],
+    )
+    async def test_without_the_feature_the_member_goes_back_to_pending(
+        self, lane: _Lane, settings: dict[str, Any],
+    ) -> None:
+        outcome, sched = await self._redrive(lane, **settings)
+
+        assert outcome is MemberRedriveOutcome.ON_MAIN_UNATTRIBUTED
+        assert sched.statuses['rx'][-1] == 'pending'
