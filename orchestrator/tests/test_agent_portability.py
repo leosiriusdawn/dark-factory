@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import logging
-import subprocess
 from collections.abc import Callable
 from typing import Any
 
@@ -149,10 +148,8 @@ class TestWhatNoWorkerCanDo:
 
     async def test_an_initialised_submodule(self, reviews: ReviewScene) -> None:
         _add_gitlink(reviews)
-        subprocess.run(['git', 'init', '-q', str(reviews.checkout / 'vendored')], check=True)
-        git(reviews.checkout, 'config', 'submodule.vendored.ignore', 'all')
-        refusal = await _stays(reviews, 'vendored')
-        assert refusal.reason in (NotPlacedReason.UNSUPPORTED, NotPlacedReason.DIRTY)
+        git(reviews.project, 'clone', '-q', str(reviews.project), str(reviews.checkout / 'vendored'))
+        assert (await _stays(reviews, 'vendored')).reason is NotPlacedReason.UNSUPPORTED
 
     async def test_an_input_that_may_not_be_sent(self, reviews: ReviewScene) -> None:
         plan = reviews.artifacts.artifact_path('plan.json')
