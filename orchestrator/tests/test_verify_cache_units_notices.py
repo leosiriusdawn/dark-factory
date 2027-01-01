@@ -27,8 +27,8 @@ pytestmark = pytest.mark.medium
 RUST = docs.TestUnitClass.RUST
 _MINUTE, _HOUR, _DAY = timedelta(minutes=1), timedelta(hours=1), timedelta(days=1)
 _UNUSABLE = LegSession.off('alpha', Leg.TEST, OffReason.NO_CLIENT)
-_FAILED = report(canary=docs.CanaryResult.FAILED)
-_PASSED = report(canary=docs.CanaryResult.PASSED)
+_FAILED = report(canary=docs.CanaryState.FAILED)
+_PASSED = report(canary=docs.CanaryState.PASSED)
 
 
 class _Loop:

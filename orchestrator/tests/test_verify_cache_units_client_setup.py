@@ -46,7 +46,7 @@ def _session(*, retry: bool) -> docs.Session:
     return docs.Session(
         role='task', retry=retry, warm_base=False, classes={docs.TestUnitClass.INFRA: docs.ClassState.LOG},
         pinned_units=frozenset(), pinned_programs=frozenset(), flake_debt=docs.FlakeDebt(True, frozenset()),
-        spot_check=docs.SpotCheck(0.0, 'seed'), canary_due=False, stop_at=NOW + timedelta(hours=24),
+        spot_check=docs.SpotCheck(0.0, 'seed'), canary=docs.CanaryState.NOT_DUE, stop_at=NOW + timedelta(hours=24),
         recordings='recordings',
     )
 

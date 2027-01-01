@@ -96,7 +96,7 @@ class TestWhetherAVerifyUsedTheCache:
         pytest.param(_record(_session()), CacheUse.USED, id='reported'),
         pytest.param(_record(_session(SessionUse.VOID)), CacheUse.USED, id='void'),
         pytest.param(_record(_session(faults=('one unit',))), CacheUse.USED, id='reported-with-a-fault'),
-        pytest.param(_record(_session(report_=report(canary=docs.CanaryResult.FAILED))), CacheUse.UNUSABLE, id='canary-failed'),
+        pytest.param(_record(_session(report_=report(canary=docs.CanaryState.FAILED))), CacheUse.UNUSABLE, id='canary-failed'),
         pytest.param(_record(_session(report_=report(not_recorded={docs.NotRecordedReason.UNTRACED: 1}))),
                      CacheUse.UNUSABLE, id='untraced'),
         pytest.param(_record(_session(report_=report(not_recorded={docs.NotRecordedReason.LIVE: 1}))),

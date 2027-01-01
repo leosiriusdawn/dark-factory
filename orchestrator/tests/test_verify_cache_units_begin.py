@@ -251,11 +251,13 @@ class TestTheAnswer:
     @pytest.mark.parametrize(('given', 'reason'), [
         ({'warm_base': True}, begin.BuildReason.WARM_BASE),
         ({'retry': True}, begin.BuildReason.RETRY),
+        ({'canary': docs.CanaryState.FAILED}, begin.BuildReason.CANARY_FAILED),
+        ({'canary': docs.CanaryState.FAILED, 'classes': {TestUnitClass.RUST: ClassState.LOG}}, begin.BuildReason.CANARY_FAILED),
     ])
-    def test_a_session_whose_target_may_be_the_warm_base_or_that_retries_builds_every_program(
-        self, scene: _Scene, given: dict[str, bool], reason: begin.BuildReason,
+    def test_a_session_whose_target_may_be_the_warm_base_or_that_runs_everything_builds_every_program(
+        self, scene: _Scene, given: dict[str, Any], reason: begin.BuildReason,
     ) -> None:
-        scene.holding(classes=_RUST_ON, **given)
+        scene.holding(**{'classes': _RUST_ON, **given})
 
         begun = scene.begun()
 

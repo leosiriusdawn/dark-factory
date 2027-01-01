@@ -121,7 +121,7 @@ class TestSession:
         assert session.pinned_programs == {'beam@test'}
         assert session.flake_debt == docs.FlakeDebt(True, frozenset())
         assert session.spot_check.share == 0
-        assert session.canary_due is False
+        assert session.canary is docs.CanaryState.NOT_DUE
         assert session.retry is False
         assert session.role == 'task'
         assert session.stop_at == NOW + timedelta(hours=24)

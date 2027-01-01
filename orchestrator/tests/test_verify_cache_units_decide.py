@@ -72,6 +72,13 @@ class TestDecide:
 
         assert (decided.decision, decided.reason, decided.held) == (TestUnitDecision.RUN, DecisionReason.RETRY, None)
 
+    @pytest.mark.parametrize('given', [{}, {'pinned_units': frozenset({_UNIT})}], ids=['held', 'pinned'])
+    def test_once_its_canary_failed_a_session_runs_every_unit_and_compares_none(self, given: Mapping[str, Any]) -> None:
+        decided = _decide(canary=docs.CanaryState.FAILED, classes={TestUnitClass.RUST: ClassState.ON}, **given)
+
+        assert (decided.decision, decided.reason, decided.held) == (
+            TestUnitDecision.RUN, DecisionReason.CANARY_FAILED, None)
+
     @pytest.mark.parametrize('given', [{'pinned_units': frozenset({_UNIT})}, {'pinned_programs': frozenset({PROGRAM})}])
     def test_a_pinned_unit_or_a_unit_of_a_pinned_program_runs(self, given: Mapping[str, Any]) -> None:
         decided = _decide(why_not=_holding(3), **given)
@@ -162,7 +169,8 @@ class TestDecide:
 
 _ONLY_INFRA = {TestUnitClass.INFRA: ClassState.LOG}
 _RUST_ANYWAY = {
-    'retry': True, 'pinned_units': frozenset({_UNIT}), 'flake_debt': docs.FlakeDebt(False, frozenset()),
+    'retry': True, 'canary': docs.CanaryState.FAILED, 'pinned_units': frozenset({_UNIT}),
+    'flake_debt': docs.FlakeDebt(False, frozenset()),
 }
 
 
@@ -549,6 +557,11 @@ class TestUndecided:
         decided = decide.undecided(unit_class, test_unit, session(retry=True, classes=_EVERY_CLASS))
 
         assert decided == decide.Decided(test_unit, unit_class, TestUnitDecision.RUN, DecisionReason.RETRY, None)
+
+    def test_once_the_canary_failed_a_unit_no_call_decided_ran_for_that(self) -> None:
+        given = session(canary=docs.CanaryState.FAILED, classes=_EVERY_CLASS)
+
+        assert decide.undecided(TestUnitClass.INFRA, _INFRA, given).reason is DecisionReason.CANARY_FAILED
 
     @pytest.mark.defect(_UNDECIDED_DEFECT)
     def test_a_pinned_unit_no_call_decided_ran_as_pinned(self) -> None:

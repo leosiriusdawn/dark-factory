@@ -225,8 +225,13 @@ class TestOpen:
 
         assert scene.decided('tests::one').reason is DecisionReason.NOT_HELD
 
-    def test_a_retry_session_makes_no_build_recording_and_runs_every_unit(self, scene: _Scene) -> None:
-        scene.start((scene.holding(),), retry=True)
+    @pytest.mark.parametrize(('given', 'reason'), [
+        ({'retry': True}, DecisionReason.RETRY), ({'canary': docs.CanaryState.FAILED}, DecisionReason.CANARY_FAILED),
+    ])
+    def test_a_session_that_runs_everything_makes_no_build_recording_and_runs_every_unit(
+        self, scene: _Scene, given: dict[str, Any], reason: DecisionReason,
+    ) -> None:
+        scene.start((scene.holding(),), **given)
 
         scene.open()
 
@@ -234,7 +239,7 @@ class TestOpen:
         opened = next(record for record in records if isinstance(record, journal.Opened))
         saved = docs.load_pass((scene.session_dir / journal.PASSES_DIR / opened.pass_name).read_bytes())
         assert saved.programs[0].build is None
-        assert {scene.decided(test).reason for test in _TESTS} == {DecisionReason.RETRY}
+        assert {scene.decided(test).reason for test in _TESTS} == {reason}
 
 
 class TestAPassOfAClassTheSessionDoesNotList:

@@ -435,8 +435,8 @@ class TestTheCleanPeriod:
         assert await store.pins() == ()
 
 
-_FAILED = report(canary=docs.CanaryResult.FAILED)
-_PASSED = report(canary=docs.CanaryResult.PASSED)
+_FAILED = report(canary=docs.CanaryState.FAILED)
+_PASSED = report(canary=docs.CanaryState.PASSED)
 _HOUR, _DAY = timedelta(hours=1), timedelta(days=1)
 
 

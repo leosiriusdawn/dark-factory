@@ -35,12 +35,12 @@ RUST = docs.TestUnitClass.RUST
 LOG, ON = docs.ClassState.LOG, docs.ClassState.ON
 _AUTO = VerifyCacheConfig(units_rust=TestUnitSwitch.AUTO)
 _UNIT = rust_unit('beam::cantilever')
-_CANARY = docs.CanaryResult
+_CANARY = docs.CanaryState
 _MINUTE, _HOUR, _DAY = timedelta(minutes=1), timedelta(hours=1), timedelta(days=1)
 _MISSED_INPUT = docs.DivergenceKind.MISSED_INPUT
 
 
-def _checking(unit: str = _UNIT, *, canary: docs.CanaryResult = _CANARY.NOT_DUE) -> docs.SessionReport:
+def _checking(unit: str = _UNIT, *, canary: docs.CanaryState = _CANARY.NOT_DUE) -> docs.SessionReport:
     """One unit whose recording held was run all the same and passed."""
     held = unit_report(unit, decision=docs.TestUnitDecision.WOULD_REPLAY, cites=docs.Citation(1, 1))
     return report(units=(held,), canary=canary)
@@ -267,19 +267,18 @@ class TestAFailedCanary:
 
     @pytest.mark.asyncio
     async def test_is_due_at_first_daily_while_it_passes_and_always_while_it_fails(self, dispatcher):
-        assert (await dispatcher.session_now()).canary_due
+        assert (await dispatcher.session_now()).canary is _CANARY.DUE
         await dispatcher.verify(_CANARY_PASSED)
-        assert not (await dispatcher.session_now()).canary_due
+        assert (await dispatcher.session_now()).canary is _CANARY.NOT_DUE
 
-        await dispatcher.verify(_CANARY_FAILED)
-        assert (await dispatcher.session_now()).canary_due
-        await dispatcher.verify(_CANARY_FAILED)
-        assert (await dispatcher.session_now()).canary_due
+        for _ in range(2):
+            await dispatcher.verify(_CANARY_FAILED)
+            assert (await dispatcher.session_now()).canary is _CANARY.DUE
 
         await dispatcher.verify(_CANARY_PASSED)
-        assert not (await dispatcher.session_now()).canary_due
+        assert (await dispatcher.session_now()).canary is _CANARY.NOT_DUE
         dispatcher.now += _DAY
-        assert (await dispatcher.session_now()).canary_due
+        assert (await dispatcher.session_now()).canary is _CANARY.DUE
 
 
 class TestAcrossARestart:

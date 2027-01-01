@@ -30,7 +30,7 @@ def _session() -> dict[str, Any]:
         'pinned_programs': [_PROGRAM],
         'flake_debt': {'readable': True, 'units': [_UNIT]},
         'spot_check': {'share': 0.02, 'seed': 'b1e5'},
-        'canary_due': True,
+        'canary': 'due',
         'stop_at': _STOP_AT,
         'recordings': 'recordings.json.gz',
     }
@@ -204,18 +204,35 @@ class TestSession:
 
     def test_a_missing_key_is_refused_by_name(self):
         raw = _session()
-        del raw['canary_due']
-        _refused(docs.load_session, raw, 'canary_due')
+        del raw['canary']
+        _refused(docs.load_session, raw, 'canary')
 
     def test_another_schema_is_refused(self):
         _refused(docs.load_session, {**_session(), 'schema': 'df.verify-session/2'}, 'schema', 'df.verify-session/2')
 
     @pytest.mark.parametrize(('name', 'value'), [
         ('retry', 'no'), ('role', 'nightly'), ('classes', {'rust': 'auto'}), ('classes', {'cobol': 'log'}),
-        ('spot_check', {'share': 1.5, 'seed': 'x'}), ('pinned_units', 'one'),
+        ('spot_check', {'share': 1.5, 'seed': 'x'}), ('pinned_units', 'one'), ('canary', True), ('canary', 'maybe'),
     ])
     def test_a_wrongly_typed_field_is_refused_by_name(self, name, value):
         _refused(docs.load_session, {**_session(), name: value}, name)
+
+    @pytest.mark.parametrize('canary', ['not_due', 'due', 'passed', 'failed'])
+    def test_it_says_where_its_canary_is_and_so_does_its_report(self, canary):
+        session = docs.load_session(_text({**_session(), 'canary': canary}))
+        report = docs.load_report(_text({**_report(), 'canary': canary, 'complete': True}))
+
+        assert session.canary is report.canary is docs.CanaryState(canary)
+        assert docs.load_session(docs.dump_session(session)) == session
+
+    @pytest.mark.parametrize(('given', 'reason'), [
+        ({}, None), ({'canary': 'due'}, None), ({'canary': 'passed'}, None),
+        ({'canary': 'failed'}, docs.DecisionReason.CANARY_FAILED),
+        ({'retry': True}, docs.DecisionReason.RETRY),
+        ({'retry': True, 'canary': 'failed'}, docs.DecisionReason.RETRY),
+    ])
+    def test_it_runs_everything_as_a_retry_or_once_its_canary_failed(self, given, reason):
+        assert docs.load_session(_text({**_session(), **given})).runs_everything is reason
 
     def test_a_naive_stop_time_is_refused(self):
         _refused(docs.load_session, {**_session(), 'stop_at': '2026-12-25T18:00:00'}, 'stop_at')

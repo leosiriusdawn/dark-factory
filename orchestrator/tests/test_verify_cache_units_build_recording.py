@@ -15,11 +15,13 @@ from orchestrator.verify_cache.units import build_recording
 from orchestrator.verify_cache.units.documents import (
     BuildInputs,
     BuiltProgram,
+    CanaryState,
     NeverBuildRecorded,
     Owner,
     Policy,
     ProgramEntry,
     RecordedBuild,
+    Session,
     TestUnitClass,
 )
 from orchestrator.verify_cache.units.observations import (
@@ -77,12 +79,12 @@ def _entry(inputs: BuildInputs | None = None, program: str = _PROGRAM) -> Progra
 
 
 def _record(
-    root: Path, entry: ProgramEntry | None = None, *, retry: bool = False, policy: Policy | None = None,
+    root: Path, entry: ProgramEntry | None = None, *, given: Session | None = None, policy: Policy | None = None,
     moment: Moment | None = None,
 ) -> RecordedBuild | None:
     return build_recording.record_build(
         entry if entry is not None else _entry(), _IDENTITY, moment or Moment(_checkout(root), Asker(object_format='sha1')),
-        session(retry=retry), policy if policy is not None else Policy(), NOW, unit_class=TestUnitClass.RUST,
+        session() if given is None else given, policy if policy is not None else Policy(), NOW, unit_class=TestUnitClass.RUST,
     )
 
 
@@ -144,8 +146,9 @@ class TestRecordBuild:
 
         assert _record(root, policy=policy) is None
 
-    def test_any_program_of_a_retry_session_gets_none(self, root: Path) -> None:
-        assert _record(root, retry=True) is None
+    @pytest.mark.parametrize('given', [session(retry=True), session(canary=CanaryState.FAILED)], ids=['retry', 'canary-failed'])
+    def test_any_program_of_a_session_that_runs_everything_gets_none(self, root: Path, given: Session) -> None:
+        assert _record(root, given=given) is None
 
     def test_two_programs_naming_one_input_directory_at_one_moment_list_it_once(self, root: Path) -> None:
         listed: list[str] = []

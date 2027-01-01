@@ -72,7 +72,7 @@ def report(
     recordings: tuple[docs.RecordedRun, ...] = (), builds: tuple[docs.RecordedBuild, ...] = (),
     divergences: tuple[docs.Divergence, ...] = (), built: tuple[docs.ProgramTests, ...] = (),
     left_out: tuple[docs.ProgramTests, ...] = (), not_recorded: Mapping[docs.NotRecordedReason, int] | None = None,
-    canary: docs.CanaryResult = docs.CanaryResult.NOT_DUE, complete: bool = True,
+    canary: docs.CanaryState = docs.CanaryState.NOT_DUE, complete: bool = True,
 ) -> docs.SessionReport:
     """A closed session's report; complete unless said otherwise."""
     return docs.SessionReport(

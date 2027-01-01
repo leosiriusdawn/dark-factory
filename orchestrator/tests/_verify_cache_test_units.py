@@ -67,14 +67,15 @@ def session(
     *, retry: bool = False, classes: Mapping[docs.TestUnitClass, docs.ClassState] | None = None,
     recordings: str = 'recordings.json', pinned_units: frozenset[str] = frozenset(),
     pinned_programs: frozenset[str] = frozenset(), flake_debt: docs.FlakeDebt | None = None,
+    canary: docs.CanaryState = docs.CanaryState.NOT_DUE,
 ) -> docs.Session:
-    """A session of the task role, by default with no pins and readable, empty flake debt, every
+    """A session of the task role, by default with no pins, readable, empty flake debt and no canary due, every
     class in *classes* (default: rust in log)."""
     return docs.Session(
         role='task', retry=retry, warm_base=False,
         classes=classes if classes is not None else {docs.TestUnitClass.RUST: docs.ClassState.LOG},
         pinned_units=pinned_units, pinned_programs=pinned_programs,
         flake_debt=flake_debt if flake_debt is not None else docs.FlakeDebt(True, frozenset()),
-        spot_check=docs.SpotCheck(0.0, 'seed'), canary_due=False, stop_at=NOW + timedelta(hours=24),
+        spot_check=docs.SpotCheck(0.0, 'seed'), canary=canary, stop_at=NOW + timedelta(hours=24),
         recordings=recordings,
     )

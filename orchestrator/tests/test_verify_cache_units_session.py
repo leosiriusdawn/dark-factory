@@ -297,6 +297,18 @@ def test_in_a_retry_session_a_unit_no_call_decided_ran_for_retry(scene: Scene) -
     assert report.decided == {R.RETRY: 2}
 
 
+def test_the_report_of_a_session_whose_canary_failed_says_so_and_why_its_units_ran(scene: Scene) -> None:
+    failed = session(canary=docs.CanaryState.FAILED, classes=CLASSES)
+    (scene.directory / journal.SESSION_FILE).write_text(docs.dump_session(failed))
+    scene.ran('scripts/infra.sh', 'u-infra', unit_class=docs.TestUnitClass.INFRA)
+
+    report = scene.report()
+
+    assert report.canary is docs.CanaryState.FAILED
+    assert report.decided == {R.CANARY_FAILED: 1}
+    assert report.divergences == ()
+
+
 def test_a_failed_unit_is_not_recorded_and_its_later_attempts_change_nothing(scene: Scene) -> None:
     unit = rust_unit(TESTS[4])
     scene.decided(unit, D.RUN, reason=R.NO_RECORDING)
@@ -345,7 +357,7 @@ def test_the_report_names_the_built_programs_their_builds_and_the_host(scene: Sc
     assert report.builds == (build(),)
     assert report.host == 'ws-7'
     assert (report.ending, report.canary, report.drawn, report.left_out, report.complete) == (
-        docs.SessionEnding.CLOSED, docs.CanaryResult.NOT_DUE, (), (), True,
+        docs.SessionEnding.CLOSED, docs.CanaryState.NOT_DUE, (), (), True,
     )
 
 
