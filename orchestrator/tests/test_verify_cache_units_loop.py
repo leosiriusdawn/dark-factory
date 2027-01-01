@@ -1,0 +1,330 @@
+"""The loop of the test-unit cache through the dispatcher's own seam: a verify is prepared, its
+sessions leave their reports, its record is settled and admitted, and the next verify sees what that
+changed (plans/verify-result-cache-prd-a8-recorded-runs.md A8.6, A8.8 rows 17, 18 and 32, INV-15)."""
+from __future__ import annotations
+
+import asyncio
+import dataclasses
+from collections.abc import Awaitable, Callable
+from contextlib import AsyncExitStack
+from datetime import timedelta
+from pathlib import Path
+
+import pytest
+from _verify_cache_test_units import NOW, build, run, rust_unit
+from _verify_cache_units_sessions import (
+    ClientBuilds,
+    divergence,
+    first_use,
+    leave,
+    report,
+    unit_report,
+    units_access,
+)
+
+from orchestrator.config import TestUnitSwitch, VerifyCacheConfig
+from orchestrator.verify_cache.modes import VerifyRole
+from orchestrator.verify_cache.units import dispatch, pins, state
+from orchestrator.verify_cache.units import documents as docs
+from orchestrator.verify_cache.units.verify_record import NoVerdict, TestUnitsRecord
+from orchestrator.verify_evidence import Leg
+
+pytestmark = pytest.mark.medium
+
+RUST = docs.TestUnitClass.RUST
+LOG, ON = docs.ClassState.LOG, docs.ClassState.ON
+_AUTO = VerifyCacheConfig(units_rust=TestUnitSwitch.AUTO)
+_UNIT = rust_unit('beam::cantilever')
+_CANARY = docs.CanaryResult
+_MINUTE, _HOUR, _DAY = timedelta(minutes=1), timedelta(hours=1), timedelta(days=1)
+_MISSED_INPUT = docs.DivergenceKind.MISSED_INPUT
+
+
+def _checking(unit: str = _UNIT, *, canary: docs.CanaryResult = _CANARY.NOT_DUE) -> docs.SessionReport:
+    """One unit whose recording held was run all the same and passed."""
+    held = unit_report(unit, decision=docs.TestUnitDecision.WOULD_REPLAY, cites=docs.Citation(1, 1))
+    return report(units=(held,), canary=canary)
+
+
+def _recording(event_unit: str = _UNIT) -> docs.SessionReport:
+    return report(units=(unit_report(event_unit),), recordings=(run(event_unit),), builds=(build(),))
+
+
+_CANARY_PASSED = report(canary=_CANARY.PASSED)
+_CANARY_FAILED = report(canary=_CANARY.FAILED)
+
+
+class _Dispatcher:
+    """One dispatcher of one host over tmp_path's registry, whose clock ticks a minute before a verify
+    starts, before its commands end and before it is admitted."""
+
+    def __init__(self, tmp_path: Path, *, host: str = 'runner-1') -> None:
+        self._tmp_path, self._host = tmp_path, host
+        self.now = NOW
+        self._event = 0
+        self.restart()
+
+    def restart(self) -> None:
+        """A fresh access and store over the same file, as a new process has."""
+        self.access = units_access(self._tmp_path, clock=lambda: self.now, host=self._host)
+
+    @property
+    def store(self):
+        return self.access.store
+
+    async def verify(
+        self, *reports: docs.SessionReport, role: VerifyRole = 'merge', config: VerifyCacheConfig = _AUTO,
+        before_it_ends: Callable[[], Awaitable[object]] | None = None,
+    ) -> TestUnitsRecord:
+        """A green *role* verify with one test command for each of *reports*, which it left; its settled
+        record, once admitted. *before_it_ends* runs while its commands do."""
+        settled = await self.ended(*reports, role=role, config=config, before_it_ends=before_it_ends)
+        await self.admit(settled)
+        return settled
+
+    async def ended(
+        self, *reports: docs.SessionReport, role: VerifyRole = 'merge', config: VerifyCacheConfig = _AUTO,
+        before_it_ends: Callable[[], Awaitable[object]] | None = None,
+    ) -> TestUnitsRecord:
+        """As verify, its record settled and not admitted."""
+        self.now += _MINUTE
+        async with self._prepared(config, role) as sessions, AsyncExitStack() as commands:
+            handed = [
+                await commands.enter_async_context(sessions.session(
+                    f'module-{number}', Leg.TEST, leg_env={}, first_of_leg=True, timeout=900.0))
+                for number, _ in enumerate(reports)
+            ]
+            if before_it_ends is not None:
+                await before_it_ends()
+            self.now += _MINUTE
+            for command, left in zip(handed, reports, strict=True):
+                if isinstance(command.session, Path):
+                    leave(command.session, first_use(), report=left)
+            record = sessions.record([await command.ended(timed_out=False) for command in handed])
+            return await self.access.settle(record, passed=True)
+
+    async def admit(self, record: TestUnitsRecord) -> None:
+        self.now += _MINUTE
+        self._event += 1
+        await self.access.admit(record, evidence_event_id=self._event, run_id='r')
+
+    def _prepared(self, config: VerifyCacheConfig, role: VerifyRole):
+        return self.access.prepare_verify(
+            config, role=role, worktree=Path('/work/tree'), dispatch_reason=None, retry=False, environ={})
+
+    async def session_now(self) -> docs.Session:
+        """The session.json a command starting now is handed."""
+        async with (
+            self._prepared(_AUTO, 'task') as sessions,
+            sessions.session('alpha', Leg.TEST, leg_env={}, first_of_leg=True, timeout=900.0) as handed,
+        ):
+            assert isinstance(handed.session, Path)
+            return docs.load_session((handed.session / 'session.json').read_bytes())
+
+    async def rust(self) -> state.ClassRecord:
+        return (await self.store.class_records())[RUST]
+
+    async def nearly_ready(self, **changes: object) -> None:
+        """rust one merge verify and one check short of turning on."""
+        record = dataclasses.replace(
+            state.ClassRecord.started(RUST, self.now - 9 * _DAY), period_start=self.now - 25 * _HOUR,
+            merge_verifies=9, checks=999)
+        await self.store.write_class_record(dataclasses.replace(record, **changes))
+
+    async def host(self) -> state.HostRecord:
+        [host] = await self.store.host_records()
+        return host
+
+
+@pytest.fixture
+def dispatcher(tmp_path: Path) -> _Dispatcher:
+    return _Dispatcher(tmp_path)
+
+
+class TestTurningOn:
+    """Row 17."""
+
+    @pytest.mark.asyncio
+    async def test_the_verify_that_meets_the_last_conditions_turns_it_on_for_the_next(self, dispatcher):
+        await dispatcher.nearly_ready()
+        assert (await dispatcher.session_now()).classes == {RUST: LOG}
+
+        await dispatcher.verify(_checking(canary=_CANARY.PASSED))
+
+        assert (await dispatcher.session_now()).classes == {RUST: ON}
+
+    @pytest.mark.asyncio
+    async def test_a_failed_canary_on_its_host_holds_it(self, dispatcher):
+        await dispatcher.nearly_ready()
+
+        await dispatcher.verify(_checking(canary=_CANARY.FAILED))
+
+        assert (await dispatcher.session_now()).classes == {RUST: LOG}
+
+    @pytest.mark.asyncio
+    async def test_an_unclassified_pin_holds_it_until_the_pin_lifts(self, dispatcher):
+        await dispatcher.nearly_ready()
+        pin = pins.pinned_by(divergence(docs.DivergenceKind.UNCLASSIFIED, rust_unit('beam::plate')), None, NOW - 3 * _DAY)
+        task = pins.TaskRef('dark_factory', 1)
+        await dispatcher.store.write_pin(dataclasses.replace(pin, task=task, history=dataclasses.replace(
+            pin.history, held_since=NOW - 25 * _HOUR, held_at=NOW)))
+
+        await dispatcher.verify(_checking(canary=_CANARY.PASSED))
+        assert (await dispatcher.rust()).state is LOG
+
+        await dispatcher.store.lift_pins({task: NOW - 2 * _DAY})
+        await dispatcher.verify(report())
+        assert (await dispatcher.rust()).state is ON
+
+
+class TestReturningToLog:
+    """Row 18."""
+
+    @pytest.mark.asyncio
+    async def test_two_missed_inputs_return_it_and_it_turns_on_again_and_stays_on(self, dispatcher):
+        await dispatcher.verify(_CANARY_PASSED)
+        await dispatcher.nearly_ready(state=ON)
+        missed = [report(divergences=(divergence(_MISSED_INPUT, rust_unit(f'beam::{name}')),)) for name in ('a', 'b')]
+
+        await dispatcher.verify(missed[0])
+        assert (await dispatcher.rust()).state is ON
+        await dispatcher.verify(missed[1])
+        returned = await dispatcher.rust()
+        assert (returned.state, returned.merge_verifies, returned.checks) == (LOG, 0, 0)
+
+        dispatcher.now += 25 * _HOUR
+        await dispatcher.store.write_class_record(dataclasses.replace(returned, merge_verifies=9, checks=999))
+        await dispatcher.verify(_checking(canary=_CANARY.PASSED))
+        assert (await dispatcher.rust()).state is ON
+        await dispatcher.verify(report())
+        assert (await dispatcher.rust()).state is ON
+
+
+async def _nothing_admitted(dispatcher: _Dispatcher) -> bool:
+    store = dispatcher.store
+    return (
+        await store.snapshot() == docs.SessionRecordings((), ()) and await store.pins() == ()
+        and await store.class_records() == {}
+    )
+
+
+_BRINGS_EVERYTHING = dataclasses.replace(
+    _recording(), units=_checking().units, divergences=(divergence(_MISSED_INPUT, rust_unit('beam::plate')),))
+
+
+class TestAFailedCanary:
+    """Row 32: nothing of a host's sessions that started before the failure was known is believed."""
+
+    @pytest.mark.asyncio
+    async def test_neither_of_two_overlapping_sessions_changes_anything_but_the_host(self, dispatcher):
+        await dispatcher.store.record_runs([run()], host='runner-1', evidence_event_id=1, run_id='r')
+
+        await dispatcher.verify(
+            _BRINGS_EVERYTHING,
+            before_it_ends=lambda: dispatcher.verify(dataclasses.replace(_BRINGS_EVERYTHING, canary=_CANARY.FAILED)),
+        )
+
+        assert await _nothing_admitted(dispatcher)
+        assert (await dispatcher.host()).canary_failing_since is not None
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('failed_in', ['another verify', 'another leg of it'])
+    async def test_a_pass_resting_on_a_replay_of_the_other_session_is_unbacked(self, dispatcher, failed_in):
+        [other_hosts] = await dispatcher.store.record_runs([run()], host='ws-1', evidence_event_id=1, run_id='r')
+        replay = report(units=(
+            unit_report(_UNIT, decision=docs.TestUnitDecision.REPLAY, cites=other_hosts.citation),))
+
+        if failed_in == 'another verify':
+            settled = await dispatcher.ended(replay, before_it_ends=lambda: dispatcher.verify(_CANARY_FAILED))
+        else:
+            settled = await dispatcher.ended(replay, _CANARY_FAILED)
+
+        assert (settled.no_verdict, settled.unbacked) == (NoVerdict.UNBACKED, (other_hosts.citation,))
+
+    @pytest.mark.asyncio
+    async def test_after_a_pass_only_a_session_that_started_since_the_failure_is_admitted(self, dispatcher):
+        async def fail_and_pass() -> None:
+            await dispatcher.verify(_CANARY_FAILED)
+            await dispatcher.verify(_CANARY_PASSED)
+
+        await dispatcher.verify(_recording(rust_unit('beam::before')), before_it_ends=fail_and_pass)
+        await dispatcher.verify(_recording(rust_unit('beam::after')))
+
+        recorded = (await dispatcher.store.snapshot()).runs
+        assert [cited.run.test_unit for cited in recorded] == [rust_unit('beam::after')]
+
+    @pytest.mark.asyncio
+    async def test_of_two_admissions_at_once_the_failure_leaves_none_of_the_others_recordings(self, dispatcher):
+        records: list[TestUnitsRecord] = []
+
+        async def fail() -> None:
+            records.append(await dispatcher.ended(_CANARY_FAILED))
+
+        records.append(await dispatcher.ended(_recording(), before_it_ends=fail))
+        for order in (records, records[::-1]):
+            await asyncio.gather(*(dispatcher.admit(record) for record in order))
+            assert (await dispatcher.store.snapshot()).runs == ()
+
+    @pytest.mark.asyncio
+    async def test_is_due_at_first_daily_while_it_passes_and_always_while_it_fails(self, dispatcher):
+        assert (await dispatcher.session_now()).canary_due
+        await dispatcher.verify(_CANARY_PASSED)
+        assert not (await dispatcher.session_now()).canary_due
+
+        await dispatcher.verify(_CANARY_FAILED)
+        assert (await dispatcher.session_now()).canary_due
+        await dispatcher.verify(_CANARY_FAILED)
+        assert (await dispatcher.session_now()).canary_due
+
+        await dispatcher.verify(_CANARY_PASSED)
+        assert not (await dispatcher.session_now()).canary_due
+        dispatcher.now += _DAY
+        assert (await dispatcher.session_now()).canary_due
+
+
+class TestAcrossARestart:
+    """INV-15: the loop goes on where it was."""
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('restarted', [False, True])
+    async def test_ten_merge_verifies_turn_it_on(self, dispatcher, restarted):
+        await dispatcher.nearly_ready(merge_verifies=0)
+        states = []
+        for number in range(10):
+            await dispatcher.verify(_checking(canary=_CANARY.PASSED))
+            states.append((await dispatcher.rust()).state)
+            if restarted and number == 4:
+                dispatcher.restart()
+
+        assert states == [LOG] * 9 + [ON]
+
+    @pytest.mark.asyncio
+    async def test_the_streak_and_the_canarys_two_days_are_told_once(self, tmp_path):
+        dispatcher = _Dispatcher(tmp_path)
+        for number in range(3):
+            await dispatcher.verify(dataclasses.replace(_CANARY_FAILED))
+            if number == 1:
+                dispatcher.restart()
+        dispatcher.now += _DAY
+        dispatcher.restart()
+        await dispatcher.verify(_CANARY_FAILED)
+
+        told = [pending.notice.kind for pending in await dispatcher.store.pending_notices()]
+        assert told == [state.NoticeKind.CACHE_UNUSABLE, state.NoticeKind.CANARY_FAILING]
+
+
+class TestAVerifyWithoutTheCache:
+    @pytest.mark.asyncio
+    async def test_off_by_rule_opens_no_store(self, dispatcher):
+        await dispatcher.verify(report(), config=VerifyCacheConfig())
+
+        assert not dispatcher.store.path.exists()
+
+    @pytest.mark.asyncio
+    async def test_that_asked_for_it_and_could_not_use_it_writes_its_hosts_streak(self, dispatcher):
+        dispatcher.access = dataclasses.replace(
+            dispatcher.access, build_client=ClientBuilds(dispatch.NoClient('no cc')))
+
+        await dispatcher.verify(report())
+
+        assert (await dispatcher.host()).unusable_streak == 1
