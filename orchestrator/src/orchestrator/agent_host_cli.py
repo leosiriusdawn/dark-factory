@@ -109,7 +109,7 @@ def status(as_json: bool, config: OrchestratorConfig) -> None:
     from orchestrator.agent_host_status import agent_host_status
     from orchestrator.agent_hosts import AgentHosts, reread_agent_hosts
     from orchestrator.agent_ledger import AgentLedger, LedgerUnavailable
-    from orchestrator.agent_pool import nothing_is_qualified
+    from orchestrator.agent_qualification import qualified_by
 
     try:
         snapshot = asyncio.run(AgentLedger(agent_attempts_db(config.project_root)).snapshot())
@@ -118,8 +118,8 @@ def status(as_json: bool, config: OrchestratorConfig) -> None:
         sys.exit(1)
     roster = reread_agent_hosts(AgentHosts(source=Path('agent-hosts.yaml'), hosts={}), os.environ)
     shown = agent_host_status(
-        roster.hosts, snapshot, project_id=config.fused_memory.project_id, is_qualified=nothing_is_qualified,
-        roster_refusal=roster.refusal)
+        roster.hosts, snapshot, project_id=config.fused_memory.project_id,
+        is_qualified=qualified_by(snapshot.trials, environ=os.environ), roster_refusal=roster.refusal)
     click.echo(json.dumps(shown.to_dict(), indent=2) if as_json else shown.render())
     if roster.refusal is not None:
         click.echo(f'Error: the roster cannot be used: {roster.refusal}', err=True)

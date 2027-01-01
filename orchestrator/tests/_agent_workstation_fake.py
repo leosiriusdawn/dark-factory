@@ -21,7 +21,7 @@ class FakeWorkstation:
     environ: dict[str, str] = field(init=False)
 
     def __post_init__(self) -> None:
-        cli = self.root / 'claude'
+        cli = self.root / 'agent-cli'
         cli.write_text(f'#!/bin/sh\necho asked >> {self.root}/reads\ncat {self.root}/version\n')
         cli.chmod(0o755)
         self.approved_files.mkdir()

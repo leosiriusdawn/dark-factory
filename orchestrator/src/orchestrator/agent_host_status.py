@@ -26,10 +26,23 @@ from orchestrator.agent_attempt_state import (
 from orchestrator.agent_host_health import HostHealth
 from orchestrator.agent_hosts import AgentHosts, AgentHostsError, AgentHostTarget
 from orchestrator.agent_ledger import LedgerSnapshot, UnreadableAttempt
-from orchestrator.agent_pool import IsQualified, NotPlaced, refusal_on, slots_taken
-from orchestrator.agent_worker_profiles import supported_roles
+from orchestrator.agent_pool import NotPlaced, refusal_on, slots_taken
+from orchestrator.agent_qualification import IsQualified
+from orchestrator.agent_worker_profiles import profile_of_role, supported_roles
 
-__all__ = ['AgentHostStatus', 'AttemptStatus', 'HostStatus', 'agent_host_status']
+__all__ = ['AgentHostStatus', 'AttemptStatus', 'HostStatus', 'TrialStatus', 'agent_host_status']
+
+
+@dataclass(frozen=True, kw_only=True)
+class TrialStatus:
+    """What the last trial of one worker profile on a host left."""
+
+    profile: str
+    qualified_at: datetime
+    request_id: str
+    cost_usd: float
+    holds: bool
+    """False once something it proved has changed."""
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -47,6 +60,7 @@ class HostStatus:
     benched_at: datetime | None
     last_failure: str | None
     observed_at: datetime | None
+    trials: tuple[TrialStatus, ...]
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -146,7 +160,19 @@ def _host_status(
             role: refusal_on(target, snapshot, role, is_qualified) for role in supported_roles()},
         slots_held=sum(record.holds_slot for record in attempts) if target is None else slots_taken(target, snapshot),
         slots=None if target is None else target.grant.slots,
-        benched_at=health.benched_at, last_failure=health.last_failure, observed_at=health.observed_at)
+        benched_at=health.benched_at, last_failure=health.last_failure, observed_at=health.observed_at,
+        trials=() if target is None else tuple(_trials(target, snapshot, is_qualified)))
+
+
+def _trials(target: AgentHostTarget, snapshot: LedgerSnapshot, is_qualified: IsQualified) -> Iterator[TrialStatus]:
+    machine = (target.project_id, target.host.machine_id, target.host.principal)
+    for receipt in snapshot.trials:
+        if (receipt.project_id, receipt.machine_id, receipt.principal) == machine:
+            yield TrialStatus(
+                profile=receipt.profile, qualified_at=receipt.qualified_at, request_id=str(receipt.request_id),
+                cost_usd=receipt.cost_usd, holds=any(
+                    (profile := profile_of_role(role)) is not None and profile.name == receipt.profile
+                    and is_qualified(target, role) for role in supported_roles()))
 
 
 def _attempt_status(record: AttemptRecord, now: datetime) -> AttemptStatus:
@@ -185,6 +211,10 @@ def _host_document(host: HostStatus) -> dict[str, object]:
             for role, refusal in host.refusals.items()},
         'slots_held': host.slots_held, 'slots': host.slots, 'benched_at': _when(host.benched_at),
         'last_failure': host.last_failure, 'observed_at': _when(host.observed_at),
+        'trials': [{
+            'profile': trial.profile, 'qualified_at': _when(trial.qualified_at), 'request_id': trial.request_id,
+            'cost_usd': trial.cost_usd, 'holds': trial.holds,
+        } for trial in host.trials],
     }
 
 
@@ -212,6 +242,11 @@ def _host_lines(host: HostStatus) -> Iterator[str]:
         yield f'    benched since {_when(host.benched_at)}: {host.last_failure}'
     for role, refusal in host.refusals.items():
         yield f'    {role}: ' + ('eligible' if refusal is None else f'{refusal.reason} ({refusal.detail})')
+    for trial in host.trials:
+        lapsed = '' if trial.holds else '; it no longer holds, so the host needs another'
+        yield (
+            f'    trial of {trial.profile}: {_when(trial.qualified_at)}, request {trial.request_id}, '
+            f'{trial.cost_usd:.2f} USD{lapsed}')
 
 
 def _attempt_lines(attempt: AttemptStatus) -> Iterator[str]:
