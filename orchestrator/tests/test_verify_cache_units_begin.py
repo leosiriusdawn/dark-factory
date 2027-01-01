@@ -185,6 +185,7 @@ class _Scene:
             return client_setup.prepare(
                 session_dir, policy, shim=self.root.parent / 'shim.so', probe=lambda _shim: _NO_TRACER,
                 spawn_collector=lambda _dir: None, host='ws', clock=lambda: NOW, top_level=client_setup.git_top_level,
+                canary=lambda directory: pytest.fail(f'a canary ran in {directory}'),
             )
 
         return begin.begin_pass(

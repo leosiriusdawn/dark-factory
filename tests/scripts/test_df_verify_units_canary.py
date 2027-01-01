@@ -14,9 +14,17 @@ from datetime import timedelta
 from pathlib import Path
 
 import pytest
-from orchestrator.verify_cache.units import canary, collector, decide, observations
+from orchestrator.verify_cache.units import canary, collector, decide, journal, observations
 from orchestrator.verify_cache.units import documents as docs
-from verify_units_scene import Built, build_client
+from verify_units_scene import (
+    Built,
+    Scene,
+    build_client,
+    report_of,
+    run_arguments,
+    scene_over,
+    session_dir_of,
+)
 
 from df_child_trace import NotTracing
 
@@ -120,3 +128,38 @@ def test_a_client_that_does_not_come_back_is_stopped_with_its_processes(
     assert ran.state is FAILED
     assert ran.why is not None and 'did not finish' in ran.why
     assert not any(collector.process_running(int(pid)) for pid in pids.read_text().split())
+
+
+def _first_run(scene: Scene) -> tuple[int, docs.SessionReport, str]:
+    """The exit status of a unit that exits 7, run as the first call of a session the canary is due in,
+    that session's report, and the faults close named."""
+    session = scene.session()
+    session_file = session_dir_of(session) / journal.SESSION_FILE
+    due = dataclasses.replace(docs.load_session(session_file.read_bytes()), canary=docs.CanaryState.DUE)
+    session_file.write_text(docs.dump_session(due))
+    ran = scene.call(run_arguments('scripts/exits.sh', 'sh', 'scripts/exits.sh'), session)
+    closed = scene.call(['close'], session)
+    assert closed.returncode == 0, closed.stderr
+    return ran.returncode, report_of(session), closed.stderr
+
+
+def test_the_first_call_of_a_due_session_runs_it_and_then_its_unit(built: Built, tmp_path: Path) -> None:
+    with scene_over(tmp_path, built) as scene:
+        status, report, faults = _first_run(scene)
+
+    assert (status, report.canary, faults) == (7, PASSED, '')
+    [unit] = report.units
+    assert unit.reason is docs.DecisionReason.NO_RECORDING
+
+
+def test_where_no_tracer_starts_it_fails_and_the_unit_still_runs(tmp_path: Path) -> None:
+    unloadable = build_client(tmp_path / 'bin')
+    unloadable.shim.chmod(0o644)
+    unloadable.shim.write_bytes(b'')
+    with scene_over(tmp_path, unloadable) as scene:
+        status, report, faults = _first_run(scene)
+
+    assert (status, report.canary) == (7, FAILED)
+    assert 'canary' in faults
+    [unit] = report.units
+    assert unit.reason is docs.DecisionReason.CANARY_FAILED

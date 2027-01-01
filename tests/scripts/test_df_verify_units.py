@@ -20,6 +20,7 @@ from typing import NoReturn
 
 import pytest
 from orchestrator.verify_cache.units import (
+    canary,
     client_setup,
     collector,
     decide,
@@ -706,6 +707,36 @@ class TestHandOver:
         assert conf.policy == POLICY.encode()
         assert conf.root == str(policy.parent)
         assert spawns.sessions == [session_dir]
+
+    @pytest.mark.parametrize('call', ['prepare', 'begin', 'open'])
+    def test_the_first_call_of_a_session_it_is_due_in_runs_the_entrys_canary(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str], call: str,
+    ) -> None:
+        session_dir = _session_dir(tmp_path, capsys)
+        due = replace(_load(session_dir), canary=docs.CanaryState.DUE)
+        (session_dir / journal.SESSION_FILE).write_text(docs.dump_session(due))
+        policy, programs, shim = tmp_path / 'policy.toml', tmp_path / 'programs.json', tmp_path / 'shim.so'
+        policy.write_text(POLICY)
+        programs.write_text(json.dumps({
+            'schema': docs.PROGRAMS_SCHEMA, 'class': 'rust', 'launch': {'files': [], 'facts': {}}, 'programs': []}))
+        ran: list[tuple[Path, Path]] = []
+
+        def failing(directory: Path, its_shim: Path) -> canary.CanaryRun:
+            ran.append((directory, its_shim))
+            return canary.CanaryRun(docs.CanaryState.FAILED, 'broken here')
+
+        df_verify_units.main(
+            [call, '--session', str(session_dir), '--policy', str(policy), '--shim', str(shim),
+             *([] if call == 'prepare' else ['--programs', str(programs)])],
+            seams=_seams(
+                probe=lambda shim: Tracer(tmp_path / 'strace', shim), spawn_collector=_Spawns(),
+                top_level=lambda directory: directory, canary=failing,
+                collector=collector.Seams(clock=iter(range(0, 10**6, 1000)).__next__, pause=lambda seconds: None),
+            ),
+        )
+
+        assert ran == [(session_dir / journal.CANARY_DIR, shim)]
+        assert _load(session_dir).canary is docs.CanaryState.FAILED
 
     def test_prepare_refuses_an_invalid_policy_with_status_1(
         self, tmp_path: Path, capsys: pytest.CaptureFixture[str],

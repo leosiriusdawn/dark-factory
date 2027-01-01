@@ -125,6 +125,7 @@ class _Scene:
         seams = open_pass.Seams(
             shim=self.root.parent / 'shim.so', probe=lambda _shim: _NO_TRACER, spawn_collector=lambda _dir: None,
             host='ws', clock=lambda: NOW, top_level=client_setup.git_top_level,
+            canary=lambda directory: pytest.fail(f'a canary ran in {directory}'),
             make_asker=lambda object_format: Asker(object_format=object_format, reads=reads),
         )
         return open_pass.open_pass(self.session_dir, self.programs, self.policy, seams)
