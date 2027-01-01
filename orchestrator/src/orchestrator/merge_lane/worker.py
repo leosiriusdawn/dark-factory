@@ -10756,7 +10756,7 @@ class SpeculativeMergeWorker:
     def _note_verify_completed(
         self, out: object, entry_slot: InflightEntrySlot | None, lease: HostLease | None,
     ) -> None:
-        """Add a verify that ran to a verdict to its host's duration window.
+        """Add a verify that ran to a verdict to its host's duration window, and note that its host gave one.
 
         *out* is whatever the verify task returned; only a low-disk
         ``verify_skipped`` outcome is left out, because it ran no verify.
@@ -10766,6 +10766,7 @@ class SpeculativeMergeWorker:
             return
         if isinstance(out, MergeOutcome) and out.verify_skipped:
             return
+        self._host_quarantine.note_verdict(lease.name)
         self._verify_durations.record(
             lease.name, (self._clock.now() - entry.started_at) * 1000,
         )

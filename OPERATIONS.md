@@ -4170,8 +4170,13 @@ one home; the code is
 | benched, with no recorded start | never | A missing record may send work to the workstation, but must never stall the lane. |
 
 A bench that changes class keeps its first start time, except that a
-`divergence` bench is dated from the cross-check that made it. A host that is
-readmitted and then benched again starts a new grace.
+`divergence` bench is dated from the cross-check that made it. A readmission
+does not restart the grace by itself, because a probe does not show that the
+host can finish a verify: a host benched again before a queued request's verify
+gave a verdict on it still counts from its first bench. So a remote that
+answers `ssh true` but loses every verify holds the workstation back for about
+one grace, not for ever. After a verdict, or an operator clear, the next bench
+starts a new grace.
 
 **The grace.** `verify_host_local_last_resort_after_secs` defaults to 600.
 Without it, each bench of about a minute would start an hour-long workstation
@@ -4193,8 +4198,10 @@ grace running out, and requests that arrive behind it can join its batch.
 host (`orchestrator/src/orchestrator/merge_lane/inline_host.py::lease_inline_host`).
 The merger is held while one waits. A docs landing's rows carry no
 `runner_reason`. An operator halt, or a restart drain's admission halt, ends
-either wait within one 10 s poll, and the request goes back to the queue with
-nothing verified: neither starts a verify under a halt. Cancelling a waiting
+either wait for a remote within one 10 s poll, and the request goes back to the
+queue with nothing verified: neither starts a verify under a halt. A halted
+docs landing takes the workstation slot before it goes back, so while that slot
+is held (by the drift check's local leg, say) it waits for it first. Cancelling a waiting
 train drops it, and stopping the lane ends it with the shutdown outcome.
 
 **Work that uses the workstation whatever the policy says:**

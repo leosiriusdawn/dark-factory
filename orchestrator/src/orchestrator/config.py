@@ -7149,8 +7149,9 @@ class OrchestratorConfig(BaseSettings):
         description=(
             "Under verify_host_policy 'local_last_resort', how many seconds every "
             'remote host must have been out of the pool, each counted from the start '
-            'of its bench (or from its failed cancel), before the workstation takes a '
-            'merge verify.  A busy remote is in the pool however long it runs.  The '
+            'of its first bench since it last gave a verdict (or from its failed '
+            'cancel), before the workstation takes a merge verify.  A busy remote is '
+            'in the pool however long it runs.  The '
             'default is 600 because a remote bench usually lasts about a minute, and '
             'without the grace such a blip starts an hour-long workstation run.  The '
             'cost: in a real outage of every remote, merges wait up to this long once '

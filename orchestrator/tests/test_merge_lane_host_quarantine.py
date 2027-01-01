@@ -1733,11 +1733,46 @@ async def test_a_bench_that_changes_class_keeps_its_first_date(scene: _Scene) ->
     await _assert_grace_ends_in(scene, 200.0)
 
 
-@pytest.mark.asyncio
-async def test_a_host_benched_again_after_a_readmission_gets_a_fresh_grace(scene: _Scene) -> None:
+async def _bench_and_readmit(scene: _Scene, *, out_for: float) -> None:
     scene.bench()
-    await scene.sweep(advance=500.0)
+    await scene.sweep(advance=out_for)
     assert not scene.quarantine.is_quarantined(_HOST), 'precondition: the sweep re-admitted it'
+
+
+@pytest.mark.defect('review:15764:abf3479d5366')
+@pytest.mark.asyncio
+async def test_a_host_benched_again_before_it_gave_a_verdict_keeps_its_first_date(scene: _Scene) -> None:
+    await _bench_and_readmit(scene, out_for=120.0)
+    await _bench_and_readmit(scene, out_for=120.0)
+    scene.bench()
+
+    await _assert_grace_ends_in(scene, 360.0)
+
+
+@pytest.mark.asyncio
+async def test_a_verdict_between_two_benches_gives_the_second_a_fresh_grace(scene: _Scene) -> None:
+    await _bench_and_readmit(scene, out_for=500.0)
+    scene.quarantine.note_verdict(_HOST)
+    scene.bench()
+
+    await _assert_grace_ends_in(scene, 600.0)
+
+
+@pytest.mark.asyncio
+async def test_a_verdict_from_a_host_benched_while_it_verified_dates_it_from_that_bench(scene: _Scene) -> None:
+    await _bench_and_readmit(scene, out_for=500.0)
+    _bench_as(scene, 'power')
+    scene.clock.time += 100.0
+    scene.quarantine.note_verdict(_HOST)
+
+    await _assert_grace_ends_in(scene, 500.0)
+
+
+@pytest.mark.asyncio
+async def test_an_operator_clear_gives_the_next_bench_a_fresh_grace(scene: _Scene) -> None:
+    await _bench_and_readmit(scene, out_for=500.0)
+    scene.bench()
+    assert (await scene.quarantine.clear(_HOST))['cleared'] is True
     scene.bench()
 
     await _assert_grace_ends_in(scene, 600.0)

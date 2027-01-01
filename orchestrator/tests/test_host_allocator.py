@@ -2469,10 +2469,6 @@ class _LastResortHosts:
         if dated:
             self._benched_since[name] = self.now
 
-    def readmit(self, name: str) -> None:
-        self._benched_since.pop(name, None)
-        self.alloc.clear_quarantine(name)
-
     async def acquire(self, policy=POLICY):
         return await self.alloc.acquire(_local_factory, policy=policy)
 
@@ -2548,18 +2544,6 @@ class TestLocalLastResort:
     async def test_a_free_local_slot_is_not_counted_beside_a_free_remote(self):
         hosts = _LastResortHosts('remoteA')
         assert hosts.alloc.free_host_count(policy=hosts.POLICY) == 1
-
-    async def test_a_readmission_restarts_the_grace(self):
-        hosts = _LastResortHosts('remoteA')
-        hosts.bench('remoteA')
-        hosts.now += 590.0
-        hosts.readmit('remoteA')
-        hosts.bench('remoteA')
-        hosts.now += 590.0
-        await hosts.assert_local_withheld()
-
-        hosts.now += 10.0
-        await hosts.assert_local_granted()
 
     async def test_a_parked_remote_with_no_bench_withholds_local_for_the_grace(self):
         hosts = _LastResortHosts(
