@@ -378,7 +378,9 @@ class AgentRecovery:
             return self._report(record, await self._clear_away(record, order))
 
     async def _clear_away(self, record: AttemptRecord, order: AbandonOrder) -> str:
-        """Close the escalation of an abandoned attempt and discard its copy if asked; what came of it, in words.
+        """Close an abandoned attempt's escalation, record its cost as unknown and discard its copy if asked.
+
+        Returns what came of it, in words.
 
         No failure here undoes the abandonment, so none is raised.
         """
@@ -389,6 +391,12 @@ class AgentRecovery:
         except Exception as error:
             logger.exception('the escalation of the abandoned attempt %s', record.ref.request_id)
             said += f'; its escalation is not closed yet: {error}'
+        if self._publisher is not None and not record.never_launched:
+            try:
+                await self._publisher.write_off(record)
+            except Exception as error:
+                logger.exception('the cost of the abandoned attempt %s', record.ref.request_id)
+                said += f'; its unknown cost is not recorded: {error}'
         if order.discard_copy:
             try:
                 await self._transport.reap(record.ref, discarded_by=order.operator)

@@ -12,19 +12,22 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import dataclass
-from pathlib import Path
 from typing import Final, TypeAlias
 
 from escalation.queue import EscalationQueue
+from shared.cost_store import CostStore
 from shared.mcp_session import McpCallError, SyncMcpSession
-from shared.project_layout import agent_attempts_db, escalation_queue_dir
+from shared.project_layout import agent_attempts_db, escalation_queue_dir, runs_db
+from shared.transcript_archive import resolve_archive_root
 
 from orchestrator.agent_attempt_state import LeasePolicy, LeaseRefused
+from orchestrator.agent_charges import AttemptCharges
 from orchestrator.agent_ledger import AgentLedger, LedgerUnavailable
 from orchestrator.agent_protocol import RequestRef
 from orchestrator.agent_recovery import AbandonOrder, AgentRecovery, RecoveryReport
 from orchestrator.agent_recovery_escalations import AttemptEscalations
 from orchestrator.agent_recovery_requests import abandon_arguments
+from orchestrator.agent_review import ReviewPublisher, workspace_of_task
 from orchestrator.agent_transport import AgentTransport
 from orchestrator.config import EscalationConfig, OrchestratorConfig
 from orchestrator.mcp_lifecycle import escalation_mcp_url
@@ -60,29 +63,33 @@ def carry_out(request: RecoveryRequest, config: OrchestratorConfig) -> RecoveryR
     """Where the attempt stands once its project's owner has carried out *request*; raises ``RequestRefused``."""
     try:
         with hold_project_lock(config.project_root):
-            return asyncio.run(_act(request, config.project_root))
+            return asyncio.run(_act(request, config))
     except ProjectLocked as locked:
         return _ask(request, config.escalation, locked)
 
 
-async def _act(request: RecoveryRequest, project_root: Path) -> RecoveryReport:
-    recovery = _recovery_of_a_stopped_project(project_root)
+async def _act(request: RecoveryRequest, config: OrchestratorConfig) -> RecoveryReport:
     try:
-        match request:
-            case RecoverRequest(ref=ref, operator=operator, reason=reason):
-                return await recovery.recover(ref, operator=operator, reason=reason)
-            case AbandonRequest(ref=ref, order=order):
-                return await recovery.abandon(ref, order)
+        async with CostStore(runs_db(config.project_root)) as cost_store:
+            recovery = _recovery_of_a_stopped_project(config, cost_store)
+            match request:
+                case RecoverRequest(ref=ref, operator=operator, reason=reason):
+                    return await recovery.recover(ref, operator=operator, reason=reason)
+                case AbandonRequest(ref=ref, order=order):
+                    return await recovery.abandon(ref, order)
     except (LeaseRefused, LedgerUnavailable) as refused:
         raise RequestRefused(str(refused)) from refused
 
 
-def _recovery_of_a_stopped_project(project_root: Path) -> AgentRecovery:
+def _recovery_of_a_stopped_project(config: OrchestratorConfig, cost_store: CostStore) -> AgentRecovery:
     """Recovery without a live workflow, a roster, a task store or a way to launch anything.
 
     A blocked task is left blocked: the next start puts one without an open
     escalation back to pending.
     """
+    project_root = config.project_root
+    worktrees = (project_root / config.git.worktree_dir).resolve()
+    archive_root = resolve_archive_root(project_root, config.transcript_archive.root)
     ledger, queue = AgentLedger(agent_attempts_db(project_root)), EscalationQueue(escalation_queue_dir(project_root))
 
     async def no_task_store(task_id: str) -> None:
@@ -92,6 +99,9 @@ def _recovery_of_a_stopped_project(project_root: Path) -> AgentRecovery:
         ledger=ledger,
         transport=AgentTransport.for_project(project_root, ledger=ledger, deployed_sha=None, code_checkout=None),
         live_claimants=tuple, revoked_hosts=tuple,
+        publisher=ReviewPublisher(
+            ledger, AttemptCharges(lambda: cost_store),
+            lambda task_id: workspace_of_task(worktrees, task_id, archive_root=archive_root)),
         escalations=AttemptEscalations(
             queue=lambda: queue, task_status=no_task_store, block_task=no_task_store, filing_claimant=lambda: None))
 

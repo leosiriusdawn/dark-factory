@@ -61,3 +61,7 @@ class ResultPublisher(Protocol):
         and holds the attempt itself when a step meets a conflict.
         """
         ...
+
+    async def write_off(self, record: AttemptRecord) -> None:
+        """Record that what an abandoned attempt spent is unknown, unless it was charged already."""
+        ...

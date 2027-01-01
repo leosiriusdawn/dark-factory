@@ -124,6 +124,10 @@ class ReviewPublisher:
         await self._charges.ensure(delivered.record, result)
         await self.settle(record.ref, by=Owner.RECOVERY)
 
+    async def write_off(self, record: AttemptRecord) -> None:
+        """Charge an abandoned attempt as one whose cost is unknown, unless it was charged already."""
+        await self._charges.ensure(record, None)
+
 
 def _outbox_changes(result: CollectedAttempt, into: ReviewWorkspace) -> list[FileChange]:
     """The spooled leaked-markup records, each where ``deliver_markup_outbox`` looks for it."""
