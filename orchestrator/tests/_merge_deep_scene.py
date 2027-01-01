@@ -687,7 +687,7 @@ class _StubRemoteAllocator:
         self._lease = lease
         self._held = False
 
-    def free_host_count(self) -> int:
+    def free_host_count(self, *, policy) -> int:
         return 0 if self._held else 1
 
     async def acquire(self, _local_factory, *, policy):

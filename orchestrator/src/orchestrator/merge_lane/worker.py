@@ -12166,7 +12166,9 @@ class SpeculativeMergeWorker:
                         if (
                             self._running_head_task() is not None
                             and self._host_allocator is not None
-                            and self._host_allocator.free_host_count() > 0
+                            and self._host_allocator.free_host_count(
+                                policy=self._inflight[0].item.request.config.verify_host_policy,
+                            ) > 0
                         ):
                             # Persistent getter (never cancelled mid-race → no lost
                             # item) raced against the running verify tasks.
@@ -12349,8 +12351,9 @@ class SpeculativeMergeWorker:
                 # and the fill loop stops after one entry, preserving the
                 # SINGLE-HOST serial degeneracy documented in this method's
                 # docstring.
-                allocator = self._ensure_host_allocator(entry.item.request.config)
-                if allocator.free_host_count() == 0:
+                config = entry.item.request.config
+                allocator = self._ensure_host_allocator(config)
+                if allocator.free_host_count(policy=config.verify_host_policy) == 0:
                     fill_done = True
                     break
 
@@ -12668,7 +12671,7 @@ class SpeculativeMergeWorker:
             )
             if next(iter(self._inflight), None) is not head:
                 return True
-            if not task.done() and self._dispatch_opportunity_exists():
+            if not task.done() and self._dispatch_opportunity_exists(head.item.request.config):
                 return True
         return False
 
@@ -12699,20 +12702,20 @@ class SpeculativeMergeWorker:
                 self._stop_requested.is_set()
                 or not self._intake.has_pending_redispatch
                 or not self._verifier_queue.empty()
-                or self._dispatch_opportunity_exists()
+                or self._dispatch_opportunity_exists(self._intake.pending_redispatch()[0].request.config)
             ):
                 return
 
-    def _dispatch_opportunity_exists(self) -> bool:
+    def _dispatch_opportunity_exists(self, config: OrchestratorConfig) -> bool:
         """True when DISPATCH-FILL could start a verify now: stop() has not been
-        requested, an acquirable host is free and an item is ready for it (a
+        requested, *config*'s host policy has a host free and an item is ready for it (a
         None sentinel counts; the fill's sentinel path handles it)."""
         allocator = self._host_allocator
         getter = self._pending_verifier_get
         item_ready = (
             getter.done() if getter is not None else not self._verifier_queue.empty()
         )
-        host_free = allocator is None or allocator.free_host_count() > 0
+        host_free = allocator is None or allocator.free_host_count(policy=config.verify_host_policy) > 0
         return (
             not self._stop_requested.is_set()
             and host_free

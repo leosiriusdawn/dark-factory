@@ -1393,5 +1393,5 @@ class TestHTheChainBuildsInsideTheVerifyTask:
             assert _reservations(lane) == []
             assert lane.worktree_ledger_violations(grace_secs=0.0) == []
             assert lane.speculation_accounting_violations() == []
-            assert lane.ensure_host_allocator(scene.config).free_host_count() == 3
+            assert lane.ensure_host_allocator(scene.config).free_host_count(policy='prefer_remote') == 3
             _assert_no_live_permit(lane)

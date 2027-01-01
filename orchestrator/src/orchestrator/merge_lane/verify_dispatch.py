@@ -450,7 +450,7 @@ class VerifyDispatcher:
             self._chain_invalidated = False
             return _passthrough(item, item.speculative)
         allocator = self._host_allocator(req.config)
-        if allocator.free_host_count() == 0:
+        if allocator.free_host_count(policy=req.config.verify_host_policy) == 0:
             return NoHost(item)
         return await self._dispatch_on_free_host(item, allocator, announced_tip)
 

@@ -43,7 +43,7 @@ DROPPED_LANE_STATE = governed_exceptions(
     'ticket that will make it survive, or is dropped by design under a ratification row.',
     sorted(dropped(restart_state.ENTRIES)),
     default=Policy('inv12-merge-lane-restart-drops-by-design'),
-    default_covers=60,
+    default_covers=61,
     dispositions={
         'orchestrator/src/orchestrator/merge_lane/gates.py::_QUEUE_VERIFIED_MAIN_TIPS': Debt(TaskRef(15541)),
         'orchestrator/src/orchestrator/merge_lane/halt.py::HaltState._lane_halt (main-health hold)': Debt(TaskRef(9176)),

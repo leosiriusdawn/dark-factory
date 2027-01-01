@@ -84,13 +84,14 @@ from test_merge_queue_concurrent_verify import git_ops as git_ops
 from test_merge_queue_concurrent_verify import git_repo as git_repo
 from test_merge_queue_rebased_landing_dead_base import _git_until_it_takes, _land_foreign_commit
 
-from orchestrator.config import MergeDeepConfig, OrchestratorConfig, VerifyHostPolicy
+from orchestrator.config import MergeDeepConfig, OrchestratorConfig
 from orchestrator.event_store import EventStore, EventType
 from orchestrator.git_ops import GitOps
 from orchestrator.merge_lane import MERGE_WORKER_SHUTDOWN_REASON, MergeLane, MergeRequest
 from orchestrator.merge_lane.types import RecoveryEvidence
 from orchestrator.remote_gate import RunnerUnavailableKind
 from orchestrator.verify import VerifyResult
+from orchestrator.verify_host_policy import MergeHostPolicy
 from orchestrator.verify_runner import HostAllocator, HostLease, RunnerUnavailable
 
 pytestmark = pytest.mark.medium
@@ -1000,7 +1001,7 @@ class _HeldAcquireAllocator(HostAllocator):
         self.released.set()
 
     async def acquire(
-        self, local_factory: Any, *, policy: VerifyHostPolicy,
+        self, local_factory: Any, *, policy: MergeHostPolicy,
     ) -> HostLease | None:
         if not self.released.is_set():
             self.entered.set()

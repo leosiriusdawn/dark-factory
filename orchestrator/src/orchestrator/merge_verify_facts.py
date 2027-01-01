@@ -15,7 +15,7 @@ from typing import Literal, TypeAlias
 class RunnerReason(StrEnum):
     """Why a merge verify ran on the host it ran on."""
 
-    #: Policy ``prefer_remote`` took a free remote.
+    #: A remote-first policy took a free remote.
     PREFER_REMOTE_FREE = 'prefer_remote_free'
     #: Fell to local because a remote was busy.
     REMOTE_BUSY = 'remote_busy'
@@ -34,6 +34,9 @@ class RunnerReason(StrEnum):
     PREFER_LOCAL_FREE = 'prefer_local_free'
     #: Policy ``prefer_local`` overflowed to a remote.
     LOCAL_BUSY = 'local_busy'
+    #: Policy ``local_last_resort``: no remote had been within reach for the
+    #: whole grace period.
+    LOCAL_LAST_RESORT = 'local_last_resort'
     #: The land-time local trust anchor re-verifying a remote green (task
     #: 2822).  Recorded in the per-test outcome store, never on a
     #: merge_verify row.
