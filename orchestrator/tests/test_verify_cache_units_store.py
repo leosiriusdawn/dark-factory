@@ -374,6 +374,59 @@ class TestPins:
             _pin(**changes)
 
 
+class TestTheCleanPeriod:
+    """What a divergence does to its class's record, in the transaction that evicts and pins (A8.6)."""
+
+    _COUNTED = dataclasses.replace(
+        class_record(RUST, docs.ClassState.ON), period_start=NOW - timedelta(days=3), merge_verifies=12, checks=900,
+        unit_checks={'panels/main.spec.ts': 2}, missed_inputs=(NOW - timedelta(days=8), NOW - timedelta(days=6)),
+    )
+
+    @pytest.mark.asyncio
+    async def test_a_missed_input_and_a_wrong_build_start_it_again_and_are_remembered_for_a_week(self, store):
+        await store.write_class_record(self._COUNTED)
+
+        await store.record_divergences([
+            divergence(MISSED_INPUT, rust_unit('beam::cantilever')), divergence(WRONG_BUILD, PROGRAM),
+        ])
+
+        assert await store.class_records() == {RUST: dataclasses.replace(
+            self._COUNTED, period_start=NOW, merge_verifies=0, checks=0, unit_checks={},
+            missed_inputs=(NOW - timedelta(days=6), NOW, NOW),
+        )}
+
+    @pytest.mark.asyncio
+    async def test_a_class_with_no_record_starts_one_in_log(self, store):
+        await store.record_divergences([divergence(MISSED_INPUT, 'scripts/check.sh', INFRA)])
+
+        assert await store.class_records() == {
+            INFRA: dataclasses.replace(state.ClassRecord.started(INFRA, NOW), missed_inputs=(NOW,))}
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('kind', [kind for kind in docs.DivergenceKind if kind not in (MISSED_INPUT, WRONG_BUILD)])
+    async def test_no_other_divergence_touches_it(self, store, kind):
+        other = [divergence(kind, rust_unit('beam::cantilever'))]
+        await store.record_divergences(other)
+        assert await store.class_records() == {}
+        await store.write_class_record(self._COUNTED)
+
+        await store.record_divergences(other)
+
+        assert await store.class_records() == {RUST: self._COUNTED}
+
+    @pytest.mark.asyncio
+    async def test_a_record_that_cannot_be_written_leaves_the_recording_and_no_pin(self, store, db_path):
+        [recorded] = await _record(store, run())
+        _execute(db_path, 'DROP TABLE test_unit_classes')
+        _execute(db_path, 'CREATE TABLE test_unit_classes (something_else TEXT)')
+
+        with pytest.raises(registry.RegistryError):
+            await store.record_divergences([divergence(MISSED_INPUT, recorded.run.test_unit)])
+
+        assert await store.recordings([recorded.run.test_unit]) == {recorded.run.test_unit: (recorded,)}
+        assert await store.pins() == ()
+
+
 class TestRegistryFile:
     def test_the_store_of_a_project_is_its_registry_file(self, tmp_path):
         assert units.TestUnitStore.of(tmp_path).path == registry.registry_db_path(tmp_path)
