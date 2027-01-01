@@ -12,6 +12,12 @@
 # `orchestrator agent-host check --host NAME` reports whether the host is ready.
 # A host named only in verify-hosts.yaml is never an agent host, and the two
 # files may not name the same ssh_host: a verify login holds no credential.
+#
+# A running orchestrator takes an edit of this file with its `reload_config`
+# tool, and otherwise at its next start. While a host holds an attempt that is
+# not finished, its machine_id, principal, host_key and paths cannot be changed:
+# such an edit is refused whole. `orchestrator agent-host status` shows who still
+# holds what, without contacting a host.
 
 hosts:
   example-agent-host:
@@ -50,6 +56,7 @@ hosts:
         # Each true is your statement that this machine may hold that.
         # provision_agent_host.sh contacts the machine only once one project
         # gives it every item that project's roles need.
+        # Taking back an item the roles need stops the agents that run there.
         trust:
           # The project's code, and the factory's own, which every agent host runs.
           source: false
@@ -59,4 +66,6 @@ hosts:
           # Needed only for roles that use the shared task and memory tools.
           task_operations: false
         # Refused as true until the trust its roles need is given above.
+        # Turning it off, or removing the grant, starts nothing more there and
+        # lets the agents that run finish.
         enabled: false
