@@ -149,13 +149,17 @@ class RemoteReviews:
     def install_cli(self, *, here: bool = False, **behaviour: Any) -> None:
         """What claude does from now on, on the host or on this workstation."""
         cli = Path(self.host.environ['CLAUDE_BINARY']) if here else self.host.sysbin / 'claude'
-        _fake_review_cli.install(cli, FakeReview(state=FAKE_STATE, **behaviour))
+        _fake_review_cli.install(cli, FakeReview(**{'state': FAKE_STATE, **behaviour}))
 
     def runs_there(self) -> list[dict[str, Any]]:
         """What claude was started with on the host, as far as its copies are still there."""
         return [
             run for log in (self.host.host / 'work').rglob('runs.jsonl')
             for run in _fake_review_cli.cli_runs(log.parent)]
+
+    @staticmethod
+    def runs_in(state: Path) -> list[dict[str, Any]]:
+        return _fake_review_cli.cli_runs(state)
 
     def runs_here(self) -> list[dict[str, Any]]:
         return _fake_review_cli.cli_runs(self.lane / FAKE_STATE)
@@ -196,10 +200,10 @@ class RemoteReviews:
 async def remote_reviews(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, code_default_config: None,
 ) -> AsyncIterator[Callable[..., Any]]:
-    """Builds the scene; its keywords are fields of the project's config."""
+    """Builds the scene, its host already tried unless not *qualified*; other keywords are fields of the config."""
     built: list[RemoteReviews] = []
 
-    async def build(**config_fields: Any) -> RemoteReviews:
+    async def build(*, qualified: bool = True, **config_fields: Any) -> RemoteReviews:
         (tmp_path / 'scene').mkdir()
         host = build_agent_host_scene(tmp_path / 'scene', monkeypatch)
         for name, value in host.environ.items():
@@ -225,7 +229,8 @@ async def remote_reviews(
         built.append(scene)
         scene.install_cli()
         scene.install_cli(here=True)
-        await scene.qualify()
+        if qualified:
+            await scene.qualify()
         workflow._agent_dispatch = scene.dispatch()
         return scene
 
