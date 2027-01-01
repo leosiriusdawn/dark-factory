@@ -2,22 +2,42 @@
 
 from __future__ import annotations
 
+import json
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
-from _agent_attempt_fakes import CLAIMANT, WORKER, WallClock, attempt_spec, workspace_ready
+import pytest_asyncio
+from _agent_attempt_fakes import (
+    CLAIMANT,
+    GIVE_UP,
+    NOW,
+    UNREACHABLE,
+    WORKER,
+    WallClock,
+    attempt_spec,
+    workspace_ready,
+)
 from _agent_roster_fakes import ROLE, RosterFile, host_entry
 from _fake_ssh import CONNECT_REFUSED, FakeSsh, install_fake_ssh
-from _startup_harness import HarnessMaker, escalation_queue, merge_lane_harness_factory
+from _lane_test_helpers import add_warm_lane_scripts, build_harness, make_orch_config
+from _seed_script_stubs import seed_default_warm_base
+from _startup_harness import (
+    HarnessMaker,
+    escalation_queue,
+    merge_lane_harness_factory,
+    run_startup_steps,
+)
 from escalation.models import Escalation
+from escalation.queue import EscalationQueue
 from shared.project_layout import agent_attempts_db
 
 from orchestrator.agent_attempt_state import (
     AttemptRecord,
     AttemptState,
+    Fenced,
     FenceReason,
     Owner,
     StartConfirmed,
@@ -27,6 +47,8 @@ from orchestrator.agent_host_ssh import host_binding
 from orchestrator.agent_hosts import AgentHostTarget, load_agent_hosts
 from orchestrator.agent_ledger import AgentLedger
 from orchestrator.agent_pool import NotPlaced, NotPlacedReason
+from orchestrator.artifacts import AgentSession
+from orchestrator.event_store import EventStore
 from orchestrator.git_ops import WorktreeInfo
 from orchestrator.harness import Harness
 from orchestrator.startup_steps import run_startup_step, sentinel_task_id
@@ -214,3 +236,213 @@ class TestRestart:
             assert isinstance(answer, NotPlaced)
             # A pool that had read no roster would say that it is disabled.
             assert answer.reason is NotPlacedReason.UNQUALIFIED
+
+
+@dataclass
+class _Floor:
+    """A project with two warm lanes, whose orchestrator finds checkouts an earlier one left."""
+
+    root: Path
+    clock: WallClock
+    site: _Site
+    warm: bool
+    statuses: dict[str, str] = field(default_factory=dict)
+    titles: dict[str, str] = field(default_factory=dict)
+
+    def harness(self) -> Harness:
+        config = make_orch_config(self.root, max_concurrent_tasks=2)
+        if not self.warm:
+            config = config.model_copy(update={'git': config.git.model_copy(update={'warm_lane_pool': False})})
+        h = build_harness(config)
+        h.agent_recovery_clock = self.clock
+        h.event_store = EventStore(self.root.parent / 'runs.db', 'run-1')
+
+        async def statuses(ids: list[str] | None = None) -> tuple[dict[str, str], None]:
+            return ({task: status for task, status in self.statuses.items() if ids is None or task in ids}, None)
+
+        async def task(task_id: str) -> dict[str, Any] | None:
+            status = self.statuses.get(task_id)
+            return None if status is None else {
+                'id': task_id, 'status': status, 'title': self.titles.get(task_id, ''), 'metadata': {}}
+
+        async def write(task_id: str, status: str, **_: Any) -> None:
+            self.statuses[task_id] = str(status)
+
+        scheduler = MagicMock()
+        scheduler.get_statuses = statuses
+        scheduler.get_task = task
+        scheduler.get_tasks = AsyncMock(return_value=[])
+        scheduler.get_status = AsyncMock(side_effect=lambda task_id: self.statuses.get(task_id))
+        scheduler.set_task_status = AsyncMock(side_effect=write)
+        scheduler.update_task = AsyncMock()
+        scheduler.is_actively_held = MagicMock(return_value=False)
+        scheduler.is_dispatched = MagicMock(return_value=False)
+        scheduler.is_deterministic = MagicMock(return_value=False)
+        scheduler.held_task_ids = MagicMock(return_value=frozenset())
+        h.scheduler = scheduler
+        h._escalation_queue = EscalationQueue(self.root.parent / 'escalations')
+        return h
+
+    async def checkout(self, task: str, status: str = 'pending') -> Path:
+        """A checkout of *task* as its last workflow left it, with work nobody committed."""
+        self.statuses[task] = status
+        made = await self.harness_of_the_past.git_ops.create_worktree(task)
+        assert isinstance(made, WorktreeInfo)
+        (made.path / 'draft.txt').write_text('not committed')
+        return made.path
+
+    def __post_init__(self) -> None:
+        self.harness_of_the_past = self.harness()
+
+
+@pytest_asyncio.fixture(params=['cold'])
+async def floor(request: pytest.FixtureRequest, site: _Site) -> _Floor:
+    seed_default_warm_base(site.root)
+    await add_warm_lane_scripts(site.root)
+    return _Floor(site.root, site.clock, site, warm=request.param == 'warm')
+
+
+_WARM = pytest.mark.parametrize('floor', ['warm'], indirect=True)
+
+
+def _reaped(h: Harness) -> list[str]:
+    assert h.event_store is not None
+    return [event['task_id'] for event in h.event_store.fetch_events_by_type('worktree_reaped')]
+
+
+def _plan(path: Path, text: str) -> None:
+    (path / '.task').mkdir(exist_ok=True)
+    (path / '.task' / 'plan.json').write_text(text)
+
+
+async def _settle(site: _Site, record: AttemptRecord) -> None:
+    """End *record*'s attempt without a worker."""
+    ledger = site.ledger
+    for event in (Fenced(reason=FenceReason.CANCELLED, detail='stopped'), UNREACHABLE):
+        await ledger.apply(record.ref, event, by=Owner.RECOVERY)
+    await ledger.apply(record.ref, GIVE_UP, by=Owner.OPERATOR)
+
+
+class TestTheBootScans:
+    """Every case has a neighbour that no attempt holds, which is handled as ever."""
+
+    @pytest.mark.parametrize('plan', [None, '{ half a plan', json.dumps(
+        {'task_id': '42', 'title': 'Another task', 'steps': [{'id': 'step-1', 'status': 'done'}]})],
+        ids=['no plan', 'corrupt plan', 'plan of another task'])
+    async def test_a_fenced_worktree_is_not_cleaned_up(self, floor: _Floor, plan: str | None) -> None:
+        fenced, free = await floor.checkout('42'), await floor.checkout('43')
+        for task, path in (('42', fenced), ('43', free)):
+            floor.titles[task] = 'The task'
+            if plan is not None:
+                _plan(path, plan.replace('"42"', f'"{task}"'))
+        attempt = await floor.site.running('42')
+        h = floor.harness()
+
+        await run_startup_steps(h, _STEP, '2c')
+
+        assert (fenced / 'draft.txt').read_text() == 'not committed'
+        assert not free.exists()
+        await _settle(floor.site, attempt)
+        await run_startup_steps(floor.harness(), _STEP, '2c')
+        assert not fenced.exists()
+
+    async def test_a_fenced_tasks_session_is_neither_adopted_nor_reaped(self, floor: _Floor) -> None:
+        paths = {task: await floor.checkout(task) for task in ('42', '43')}
+        for task, path in paths.items():
+            (path / '.task').mkdir(exist_ok=True)
+            (path / '.task' / 'agent_session.json').write_text(json.dumps(AgentSession(
+                session_id=f's-{task}', role='implementer', started_at=NOW.isoformat(), owner_pid=2**31 - 1,
+                task_id=task).to_dict()))
+        await floor.site.running('42')
+        h = floor.harness()
+
+        await run_startup_steps(h, _STEP, '2c')
+
+        assert (paths['42'] / '.task' / 'agent_session.json').exists()
+        assert not (paths['43'] / '.task' / 'agent_session.json').exists()
+        assert h._recovered_sessions == {}
+
+    @_WARM
+    async def test_a_fenced_lane_keeps_its_task_although_that_has_ended(self, floor: _Floor) -> None:
+        fenced, free = await floor.checkout('42', 'done'), await floor.checkout('43', 'done')
+        await floor.site.running('42')
+        h = floor.harness()
+
+        await run_startup_steps(h, _STEP, '2c', 'diff7')
+        pool = h.git_ops.warm_lane_pool
+        assert pool is not None
+        assert pool.assignment_for('42') == fenced
+        assert pool.assignment_for('43') is None
+        taken = await h.git_ops.create_worktree('44')
+        assert isinstance(taken, WorktreeInfo)
+        assert taken.path == free
+        assert (fenced / 'draft.txt').read_text() == 'not committed'
+        assert '42' not in _reaped(h)
+
+    async def test_a_fenced_task_goes_back_to_pending_and_keeps_its_worktree(self, floor: _Floor) -> None:
+        fenced, free = await floor.checkout('42', 'in-progress'), await floor.checkout('43', 'in-progress')
+        await floor.site.running('42')
+        h = floor.harness()
+
+        await run_startup_steps(h, _STEP, '2d')
+
+        assert floor.statuses == {'42': 'pending', '43': 'pending'}
+        assert fenced.exists()
+        assert not free.exists()
+
+    async def test_a_fenced_blocked_task_is_left_to_recovery(self, floor: _Floor) -> None:
+        for task in ('42', '43'):
+            path = await floor.checkout(task, 'blocked')
+            await floor.harness_of_the_past.git_ops.commit(path, 'work nobody merged')
+        await floor.site.running('42')
+        h = floor.harness()
+
+        await run_startup_steps(h, _STEP, '2d')
+
+        assert floor.statuses['42'] == 'blocked'
+        queue = escalation_queue(h)
+        assert queue.get_by_task('42') == []
+        assert queue.get_by_task('43') != [] or floor.statuses['43'] != 'blocked'
+
+    async def test_a_fenced_worktree_survives_its_task(self, floor: _Floor) -> None:
+        fenced, free = await floor.checkout('42'), await floor.checkout('43')
+        attempt = await floor.site.running('42')
+        floor.statuses = {'7': 'pending'}
+        h = floor.harness()
+
+        await run_startup_steps(h, _STEP, '2e')
+
+        assert fenced.exists()
+        assert not free.exists()
+        assert '42' not in _reaped(h)
+        await _settle(floor.site, attempt)
+        await run_startup_steps(floor.harness(), '2e')
+        assert not fenced.exists()
+
+
+@_WARM
+class TestTheLaneSweeps:
+    async def test_a_fenced_lane_is_reclaimed_by_none_of_them(self, floor: _Floor) -> None:
+        h = floor.harness_of_the_past
+        await floor.checkout('42', 'done')
+        await floor.checkout('43', 'done')
+        attempt = await floor.site.running('42')
+        pool = h.git_ops.warm_lane_pool
+        assert pool is not None
+
+        await h._reconcile_terminal_lanes()
+        await h._reclaim_terminal_lane_records()
+
+        assert (pool.assignment_for('42') is None, pool.assignment_for('43')) == (False, None)
+        assert _reaped(h) == ['43']
+        await _settle(floor.site, attempt)
+        await h._reconcile_terminal_lanes()
+        assert pool.assignment_for('42') is None
+        assert _reaped(h) == ['43', '42']
+
+    async def test_a_fenced_lane_is_no_victim_when_the_pool_is_exhausted(self, floor: _Floor) -> None:
+        h = floor.harness_of_the_past
+        await floor.checkout('42')
+        await floor.checkout('43')
+        await floor.site.running('42')
+        assert await h._warm_lane_reclaim_candidates(['42', '43']) == {'43'}
