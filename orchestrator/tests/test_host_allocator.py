@@ -16,6 +16,8 @@ from collections.abc import Awaitable, Callable
 
 import pytest
 
+from orchestrator.verify_host_policy import LocalLastResort
+
 # ---------------------------------------------------------------------------
 # Fake runners (no real I/O, no real subprocess)
 # ---------------------------------------------------------------------------
@@ -61,7 +63,7 @@ class TestHostAllocatorConstructionSync:
     def test_free_host_count_is_three_after_construction(self):
         """All three slots are free at construction → free_host_count() == 3."""
         alloc = self._make_allocator()
-        assert alloc.free_host_count() == 3
+        assert alloc.free_host_count(policy='prefer_local') == 3
 
     def test_is_busy_false_for_all_hosts(self):
         """is_busy(name) returns False for all hosts at construction."""
@@ -84,7 +86,7 @@ class TestHostAllocatorConstructionSync:
         from orchestrator.verify_runner import HostAllocator
         alloc = HostAllocator([], quarantine=set())
         assert alloc.host_names == ['local']
-        assert alloc.free_host_count() == 1
+        assert alloc.free_host_count(policy='prefer_local') == 1
 
 
 @pytest.mark.asyncio
@@ -129,7 +131,7 @@ class TestHostAllocatorConstructionAsync:
         alloc = self._make_allocator()
         await alloc.acquire(self._local_factory, policy='prefer_local')
         assert alloc.is_busy('local') is True
-        assert alloc.free_host_count() == 2
+        assert alloc.free_host_count(policy='prefer_local') == 2
 
 
 # ---------------------------------------------------------------------------
@@ -184,18 +186,18 @@ class TestHostAllocatorAcquireRelease:
     async def test_free_host_count_tracks_busy_slots(self):
         """free_host_count decrements as slots are acquired."""
         alloc = self._make_allocator()
-        assert alloc.free_host_count() == 3
+        assert alloc.free_host_count(policy='prefer_local') == 3
         l1 = await alloc.acquire(self._local_factory, policy='prefer_local')
         assert l1 is not None
-        assert alloc.free_host_count() == 2
+        assert alloc.free_host_count(policy='prefer_local') == 2
         await alloc.acquire(self._local_factory, policy='prefer_local')
-        assert alloc.free_host_count() == 1
+        assert alloc.free_host_count(policy='prefer_local') == 1
         await alloc.acquire(self._local_factory, policy='prefer_local')
-        assert alloc.free_host_count() == 0
+        assert alloc.free_host_count(policy='prefer_local') == 0
 
         # release local → local slot freed → prefer-local again
         await alloc.release(l1)
-        assert alloc.free_host_count() == 1
+        assert alloc.free_host_count(policy='prefer_local') == 1
 
     async def test_release_local_then_acquire_returns_local(self):
         """After releasing the local slot, the next acquire again returns local."""
@@ -218,7 +220,7 @@ class TestHostAllocatorAcquireRelease:
         assert lease is not None
         await alloc.release(lease)
         await alloc.release(lease)  # idempotent
-        assert alloc.free_host_count() == 3
+        assert alloc.free_host_count(policy='prefer_local') == 3
 
 
 # ---------------------------------------------------------------------------
@@ -260,10 +262,10 @@ class TestHostAllocatorQuarantine:
         await alloc.acquire(self._local_factory, policy='prefer_local')           # local
         remote_lease = await alloc.acquire(self._local_factory, policy='prefer_local')   # remoteA
         assert remote_lease is not None
-        before = alloc.free_host_count()
+        before = alloc.free_host_count(policy='prefer_local')
         await alloc.quarantine_and_release(remote_lease)
         assert alloc.is_busy('remoteA') is False
-        assert alloc.free_host_count() == before
+        assert alloc.free_host_count(policy='prefer_local') == before
 
     async def test_quarantined_host_not_acquired(self):
         """A quarantined remote is skipped by acquire_remote()."""
@@ -296,7 +298,7 @@ class TestHostAllocatorQuarantine:
         await alloc.quarantine_and_release(local_lease)
 
         assert 'local' not in shared_q
-        assert alloc.free_host_count() == 3   # all slots freed
+        assert alloc.free_host_count(policy='prefer_local') == 3   # all slots freed
 
     async def test_preseeded_quarantine_name_not_acquirable(self):
         """A name pre-seeded in the shared quarantine set cannot be acquired."""
@@ -1606,7 +1608,7 @@ class TestHostAllocatorPreferRemoteFallbackBoundary:
         # The slot was freed, not leaked, but a quarantined remote is not
         # acquirable, so only local counts.
         assert alloc.is_busy('remoteA') is False
-        assert alloc.free_host_count() == 1
+        assert alloc.free_host_count(policy='prefer_local') == 1
 
         second = await alloc.acquire(self._local_factory, policy='prefer_remote')
 
@@ -1652,7 +1654,7 @@ class TestHostAllocatorFreeHostCountMatchesAcquire:
         assert local is not None and remote_b is not None
         assert alloc.is_busy('remoteA') is False, 'precondition: remoteA is FREE'
 
-        assert alloc.free_host_count() == 0
+        assert alloc.free_host_count(policy='prefer_local') == 0
         assert await alloc.acquire(self._local_factory, policy='prefer_local') is None
 
     async def test_quarantined_local_name_is_still_counted(self):
@@ -1660,16 +1662,26 @@ class TestHostAllocatorFreeHostCountMatchesAcquire:
         stop acquire_local, so it must not stop the count either."""
         alloc = self._make_allocator({'local', 'remoteA', 'remoteB'})
 
-        assert alloc.free_host_count() == 1
+        assert alloc.free_host_count(policy='prefer_local') == 1
         assert await self._drain(alloc, 'prefer_local') == ['local']
 
-    @pytest.mark.parametrize('policy', ['prefer_local', 'prefer_remote'])
+    @pytest.mark.parametrize('benched_for_secs', [60.0, 3600.0])
+    @pytest.mark.parametrize(
+        'policy', ['prefer_local', 'prefer_remote', LocalLastResort(after_secs=600.0)],
+    )
     @pytest.mark.parametrize(
         'quarantine', [set(), {'remoteA'}, {'remoteB'}, {'remoteA', 'remoteB'}],
     )
-    async def test_count_equals_what_acquire_yields(self, policy, quarantine):
-        alloc = self._make_allocator(set(quarantine))
-        counted = alloc.free_host_count()
+    async def test_count_equals_what_acquire_yields(self, policy, quarantine, benched_for_secs):
+        from orchestrator.verify_runner import HostAllocator
+
+        alloc = HostAllocator(
+            [_FakeRemoteRunner('remoteA'), _FakeRemoteRunner('remoteB')],
+            quarantine=set(quarantine),
+            now=lambda: 10_000.0,
+            benched_since=lambda name: 10_000.0 - benched_for_secs,
+        )
+        counted = alloc.free_host_count(policy=policy)
 
         acquired = await self._drain(alloc, policy)
 
@@ -1680,22 +1692,22 @@ class TestHostAllocatorFreeHostCountMatchesAcquire:
 
     async def test_cleared_quarantine_is_counted_again(self):
         alloc = self._make_allocator({'remoteA'})
-        assert alloc.free_host_count() == 2
+        assert alloc.free_host_count(policy='prefer_local') == 2
 
         alloc.clear_quarantine('remoteA')
 
-        assert alloc.free_host_count() == 3
+        assert alloc.free_host_count(policy='prefer_local') == 3
 
     async def test_readmitted_parked_remote_is_counted_again(self):
         alloc = self._make_allocator(set())
         remote = await alloc.acquire(self._local_factory, policy='prefer_remote')
         assert remote is not None
         await alloc.quarantine_and_release(remote)
-        assert alloc.free_host_count() == 2
+        assert alloc.free_host_count(policy='prefer_local') == 2
 
         alloc.readmit(remote.name)
 
-        assert alloc.free_host_count() == 3
+        assert alloc.free_host_count(policy='prefer_local') == 3
 
 
 # ---------------------------------------------------------------------------
@@ -2430,6 +2442,183 @@ class TestAcquireStampsRunnerReason:
 
 
 # ---------------------------------------------------------------------------
+# 15764: local_last_resort withholds the workstation while a remote is within reach
+# ---------------------------------------------------------------------------
+
+
+class _LastResortHosts:
+    """An allocator over *remotes* on a settable clock, with settable bench dates."""
+
+    POLICY = LocalLastResort(after_secs=600.0)
+
+    def __init__(self, *remotes) -> None:
+        from orchestrator.verify_runner import HostAllocator
+
+        self.now = 1_000.0
+        self._quarantine: set[str] = set()
+        self._benched_since: dict[str, float] = {}
+        self.alloc = HostAllocator(
+            [remote if hasattr(remote, 'name') else _FakeRemoteRunner(remote) for remote in remotes],
+            quarantine=self._quarantine,
+            now=lambda: self.now,
+            benched_since=self._benched_since.get,
+        )
+
+    def bench(self, name: str, *, dated: bool = True) -> None:
+        self._quarantine.add(name)
+        if dated:
+            self._benched_since[name] = self.now
+
+    def readmit(self, name: str) -> None:
+        self._benched_since.pop(name, None)
+        self.alloc.clear_quarantine(name)
+
+    async def acquire(self, policy=POLICY):
+        return await self.alloc.acquire(_local_factory, policy=policy)
+
+    async def assert_local_withheld(self, policy=POLICY) -> None:
+        assert self.alloc.withholds_local(policy) is True
+        assert self.alloc.free_host_count(policy=policy) == 0
+        assert await self.acquire(policy) is None
+        assert not self.alloc.is_busy('local')
+
+    async def assert_local_granted(self, policy=POLICY) -> None:
+        from orchestrator.merge_verify_facts import RunnerReason
+
+        assert self.alloc.withholds_local(policy) is False
+        assert self.alloc.free_host_count(policy=policy) == 1
+        lease = await self.acquire(policy)
+        assert lease is not None and lease.is_local
+        assert lease.reason is RunnerReason.LOCAL_LAST_RESORT
+
+
+@pytest.mark.asyncio
+class TestLocalLastResort:
+    """Under ``local_last_resort`` a free local slot is acquirable only once
+    every remote has been out of the pool for the grace."""
+
+    async def test_busy_remotes_withhold_local_until_one_is_released(self):
+        from orchestrator.merge_verify_facts import RunnerReason
+
+        hosts = _LastResortHosts('remoteA', 'remoteB')
+        first, second = await hosts.acquire(), await hosts.acquire()
+        assert first is not None and second is not None
+        assert [first.name, second.name] == ['remoteA', 'remoteB']
+        hosts.now += 100_000.0
+        await hosts.assert_local_withheld()
+
+        await hosts.alloc.release(second)
+
+        lease = await hosts.acquire()
+        assert lease is not None and lease.name == 'remoteB'
+        assert lease.reason is RunnerReason.PREFER_REMOTE_FREE
+
+    async def test_benched_remotes_withhold_local_for_the_grace(self):
+        hosts = _LastResortHosts('remoteA', 'remoteB')
+        hosts.bench('remoteA')
+        hosts.bench('remoteB')
+        await hosts.assert_local_withheld()
+        hosts.now += 599.0
+        await hosts.assert_local_withheld()
+
+        hosts.now += 1.0
+        await hosts.assert_local_granted()
+
+    async def test_a_busy_remote_withholds_local_beside_one_benched_for_hours(self):
+        hosts = _LastResortHosts('remoteA', 'remoteB')
+        hosts.bench('remoteB')
+        hosts.now += 7_200.0
+        busy = await hosts.acquire()
+        assert busy is not None and busy.name == 'remoteA'
+
+        await hosts.assert_local_withheld()
+
+    async def test_a_lane_with_no_remote_runs_on_local_by_rule(self):
+        from orchestrator.merge_verify_facts import RunnerReason
+
+        hosts = _LastResortHosts()
+        assert hosts.alloc.withholds_local(hosts.POLICY) is False
+        assert hosts.alloc.free_host_count(policy=hosts.POLICY) == 1
+
+        lease = await hosts.acquire()
+
+        assert lease is not None and lease.is_local
+        assert lease.reason is RunnerReason.LOCAL_ONLY_RULE
+
+    async def test_a_free_local_slot_is_not_counted_beside_a_free_remote(self):
+        hosts = _LastResortHosts('remoteA')
+        assert hosts.alloc.free_host_count(policy=hosts.POLICY) == 1
+
+    async def test_a_readmission_restarts_the_grace(self):
+        hosts = _LastResortHosts('remoteA')
+        hosts.bench('remoteA')
+        hosts.now += 590.0
+        hosts.readmit('remoteA')
+        hosts.bench('remoteA')
+        hosts.now += 590.0
+        await hosts.assert_local_withheld()
+
+        hosts.now += 10.0
+        await hosts.assert_local_granted()
+
+    async def test_a_parked_remote_with_no_bench_withholds_local_for_the_grace(self):
+        hosts = _LastResortHosts(
+            _FakeRemoteRunnerCancellable('remoteA', cancel_rc=1, probe_sequence=[False] * 20),
+        )
+        held = await hosts.acquire()
+        assert held is not None
+        hosts.now += 5_000.0
+        for _ in range(2):
+            assert await hosts.alloc.cancel_and_release(held, sleep=_noop_sleep, max_attempts=2) is False
+            hosts.now += 299.0
+            assert hosts.alloc.is_parked('remoteA')
+        await hosts.assert_local_withheld()
+
+        hosts.now += 2.0
+        await hosts.assert_local_granted()
+
+    async def test_a_draining_remote_never_withholds_local(self):
+        hosts = _LastResortHosts('remoteA')
+        held = await hosts.acquire()
+        assert held is not None
+        assert hosts.alloc.retire('remoteA') == 'draining'
+
+        await hosts.assert_local_granted()
+
+    async def test_an_undated_bench_never_withholds_local(self):
+        hosts = _LastResortHosts('remoteA')
+        hosts.bench('remoteA', dated=False)
+
+        await hosts.assert_local_granted()
+
+    async def test_an_allocator_told_no_bench_dates_reads_every_bench_as_out(self):
+        from orchestrator.verify_runner import HostAllocator
+
+        alloc = HostAllocator([_FakeRemoteRunner('remoteA')], quarantine={'remoteA'})
+
+        assert alloc.withholds_local(LocalLastResort(after_secs=600.0)) is False
+
+    async def test_a_zero_grace_still_waits_for_a_busy_remote(self):
+        hosts = _LastResortHosts('remoteA')
+        no_grace = LocalLastResort(after_secs=0.0)
+        busy = await hosts.acquire(no_grace)
+        assert busy is not None and busy.name == 'remoteA'
+        await hosts.assert_local_withheld(no_grace)
+
+        await hosts.alloc.release(busy)
+        hosts.bench('remoteA')
+        await hosts.assert_local_granted(no_grace)
+
+    @pytest.mark.parametrize('policy', ['prefer_local', 'prefer_remote'])
+    async def test_the_other_policies_never_withhold_local(self, policy):
+        hosts = _LastResortHosts('remoteA')
+        assert hosts.alloc.acquire_remote() is not None
+
+        assert hosts.alloc.withholds_local(policy) is False
+        assert hosts.alloc.free_host_count(policy=policy) == 1
+
+
+# ---------------------------------------------------------------------------
 # 10996: acquire_local_when_free hands a released local slot straight to a waiting claimant
 # ---------------------------------------------------------------------------
 
@@ -2476,7 +2665,7 @@ class TestAcquireLocalWhenFree:
             await asyncio.sleep(0)
 
             assert not claimant.done()
-            assert alloc.free_host_count() == 1 and not alloc.is_busy('laptop')
+            assert alloc.free_host_count(policy='prefer_local') == 1 and not alloc.is_busy('laptop')
         finally:
             claimant.cancel()
             await asyncio.wait({claimant})
@@ -2493,7 +2682,7 @@ class TestAcquireLocalWhenFree:
 
         await alloc.release(local)
 
-        assert alloc.free_host_count() == 0
+        assert alloc.free_host_count(policy='prefer_local') == 0
         assert alloc.acquire_local(_local_factory) is None
         lease = await claimant
         assert (lease.name, lease.is_local, lease.reason) == ('local', True, RunnerReason.LOCAL_ONLY_RULE)
@@ -2511,7 +2700,7 @@ class TestAcquireLocalWhenFree:
 
         lease = await claimant
         assert lease.is_local and isinstance(lease.runner, _FakeLocalRunner)
-        assert alloc.free_host_count() == 0
+        assert alloc.free_host_count(policy='prefer_local') == 0
 
     async def test_a_cancelled_waiter_leaves_and_the_slot_frees_normally(self):
         import asyncio
@@ -2528,7 +2717,7 @@ class TestAcquireLocalWhenFree:
             await claimant
         await alloc.release(held)
 
-        assert alloc.free_host_count() == 1
+        assert alloc.free_host_count(policy='prefer_local') == 1
 
     async def test_a_waiter_cancelled_after_the_handover_gives_the_slot_back(self):
         import asyncio
@@ -2545,7 +2734,7 @@ class TestAcquireLocalWhenFree:
         with pytest.raises(asyncio.CancelledError):
             await claimant
 
-        assert alloc.free_host_count() == 1
+        assert alloc.free_host_count(policy='prefer_local') == 1
 
     async def test_two_waiters_are_served_in_arrival_order(self):
         from orchestrator.verify_runner import HostAllocator
@@ -2562,7 +2751,7 @@ class TestAcquireLocalWhenFree:
         await alloc.release(first_lease)
 
         assert (await second).is_local
-        assert alloc.free_host_count() == 0
+        assert alloc.free_host_count(policy='prefer_local') == 0
 
     async def test_a_repeated_release_of_the_previous_lease_leaves_the_claimant_s_slot_held(self):
         from orchestrator.verify_runner import HostAllocator
@@ -2577,9 +2766,9 @@ class TestAcquireLocalWhenFree:
         await alloc.release(previous)
         assert await alloc.cancel_and_release(previous) is True
 
-        assert alloc.is_busy('local') and alloc.free_host_count() == 0
+        assert alloc.is_busy('local') and alloc.free_host_count(policy='prefer_local') == 0
         await alloc.release(handed)
-        assert alloc.free_host_count() == 1
+        assert alloc.free_host_count(policy='prefer_local') == 1
 
 
 # ---------------------------------------------------------------------------
@@ -2704,7 +2893,7 @@ class TestAcquireRemoteWhenFree:
             await claimant
 
         assert not alloc.is_busy('laptop')
-        assert alloc.free_host_count() == 2
+        assert alloc.free_host_count(policy='prefer_local') == 2
 
     async def test_a_released_remote_never_satisfies_a_local_waiter(self):
         import asyncio
@@ -2878,7 +3067,7 @@ class TestHostAllocatorAcquireNamedRemote:
         alloc = self._make_allocator()
 
         assert alloc.acquire_remote(name='nowhere') is None
-        assert alloc.free_host_count() == 3
+        assert alloc.free_host_count(policy='prefer_local') == 3
 
 
 async def _no_sleep(_secs: float) -> None:
