@@ -438,13 +438,13 @@ class TestTheLaneSweeps:
         pool = h.git_ops.warm_lane_pool
         assert pool is not None
 
-        await h._reconcile_terminal_lanes()
+        await run_startup_steps(h, 'diff7')
         await h._reclaim_terminal_lane_records()
 
         assert (pool.assignment_for('42') is None, pool.assignment_for('43')) == (False, None)
         assert _reaped(h) == ['43']
         await _settle(floor.site, attempt)
-        await h._reconcile_terminal_lanes()
+        await run_startup_steps(h, 'diff7')
         assert pool.assignment_for('42') is None
         assert _reaped(h) == ['43', '42']
 
