@@ -5,19 +5,24 @@ Few and slow: the matrix of cases is in ``test_agent_dispatch.py``.
 
 from __future__ import annotations
 
+import asyncio
 import json
+from pathlib import Path
 from typing import Any
 
 import pytest
 from _agent_host_scene import HOST_NAME
 from _fake_review_cli import SUMMARY
 from _landlock_required import LANDLOCK_SKIP_REASON, skip_without_landlock
+from _poll_responsive import poll_responsive
 from _remote_review_scene import CREDENTIALS, RemoteReviews, remote_reviews
 from _scene_git import git
 from shared.cost_store import CostStore
 from shared.run_events import EventType
 
 from orchestrator.agent_attempt_state import AttemptState
+from orchestrator.agent_placement_view import AgentPlacement
+from orchestrator.agent_review import ReviewPublisher
 from orchestrator.config import TimeoutsConfig
 from orchestrator.mcp_lifecycle import escalation_mcp_url
 
@@ -132,3 +137,64 @@ async def test_a_review_whose_cost_cannot_be_written_stands_and_is_left_to_recov
     [attempt] = await scene.attempts()
     assert attempt.state is AttemptState.PUBLISHING
     assert 'recovery' in caplog.text
+
+
+class TestUnderAHarness:
+    async def test_it_is_seen_where_it_runs_and_outlives_a_disabled_grant(
+        self, remote_reviews: Any, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+    ) -> None:
+        scene: RemoteReviews = await remote_reviews()
+        scene.install_cli(waits_for=tmp_path / 'go on')
+        h = await scene.harness(monkeypatch)
+        await h.git_ops.create_worktree('43')
+
+        reviewing = asyncio.create_task(scene.review())
+        await poll_responsive(scene.runs_there, label='the reviewer to start there')
+        attempt = await poll_responsive(
+            lambda: next((a for a in scene.ledger.snapshot_now().attempts if a.state is AttemptState.RUNNING), None),
+            label='the journal to say that it runs')
+        assert attempt is not None
+        seen, sibling = h.task_runtime_snapshot()
+        scene.host.grant_fields['enabled'] = False
+        scene.host.write_roster()
+        await h.agent_pool.reload(scene.host.environ)
+        (tmp_path / 'go on').touch()
+        review = await reviewing
+
+        placement = seen.agent_placement
+        assert isinstance(placement, AgentPlacement)
+        assert (placement.host, placement.role, placement.state, placement.request_id) == (
+            HOST_NAME, ROLE, AttemptState.RUNNING, str(attempt.ref.request_id))
+        assert (sibling.task_id, sibling.agent_placement) == (43, None)
+        assert review['verdict'] == 'PASS'
+        assert (await scene.ledger.attempt(attempt.ref)).state is AttemptState.SETTLED
+        assert h.task_runtime_snapshot()[0].agent_placement is None
+
+        assert (await scene.review())['verdict'] == 'PASS'
+        assert len(scene.runs_here()) == 1
+        assert scene.told(EventType.agent_attempt_placed)[-1]['reason'] == 'disabled'
+
+    async def test_one_that_dies_between_the_cost_and_the_settlement_leaves_one_row(
+        self, remote_reviews: Any, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        scene: RemoteReviews = await remote_reviews()
+        await scene.harness(monkeypatch)
+
+        async def dies(publisher: ReviewPublisher, *settled: Any, **by: Any) -> None:
+            raise RuntimeError('this process would have ended here')
+        with monkeypatch.context() as first_life:
+            first_life.setattr(ReviewPublisher, 'settle', dies)
+            await scene.review()
+        [left] = await scene.attempts()
+        assert left.state is AttemptState.PUBLISHING
+        [charged] = scene.rows()
+
+        second = await scene.harness(monkeypatch)
+        second._slot_workflow_registry().clear()
+        await second.agent_recovery.take_over()
+        assert (await second.agent_recovery.fences()).on('42') is not None
+        await second.agent_recovery.reconcile()
+
+        assert (await scene.ledger.attempt(left.ref)).state is AttemptState.SETTLED
+        assert scene.rows() == [charged]
+        assert (await second.agent_recovery.fences()).on('42') is None

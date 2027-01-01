@@ -22,14 +22,30 @@ from typing import Any, TypeAlias
 
 import pytest
 import pytest_asyncio
-from _agent_attempt_fakes import CHARGE, WORKER
+from _agent_attempt_fakes import CHARGE, WORKER, workspace_ready
 from _agent_frame_relay import Ends, FrameFault, FrameRelay
-from _agent_worker_peer import WorkerHost, input_objects, seal_review, worker_host
+from _agent_worker_peer import (
+    WorkerHost,
+    input_objects,
+    receive_files,
+    review_manifest,
+    seal_review,
+    worker_host,
+)
 from _fake_ssh import FakeSsh, install_fake_ssh
 from _markup_records import declared_residue_record
 from _poll_responsive import poll_responsive
 
-from orchestrator.agent_attempt_state import AttemptRecord, AttemptState, HostBinding
+from orchestrator.agent_attempt_state import (
+    AttemptRecord,
+    AttemptState,
+    HostBinding,
+    Owner,
+    ResultSealed,
+    ResultStored,
+    StartConfirmed,
+    StartIntended,
+)
 from orchestrator.agent_bootstrap import AgentHostProof, AgentHostRefused
 from orchestrator.agent_collection import ResultStore
 from orchestrator.agent_execution import AgentAttemptSpec
@@ -80,8 +96,8 @@ from orchestrator.gate_deployment import run_captured
 from orchestrator.mcp.markup_outbox import OutboxEntry
 
 __all__ = [
-    'CREDENTIAL', 'OUTBOX_ENTRY', 'VERDICT', 'WORKER_IDENTITY', 'ScriptedWorker', 'TransportRig', 'review_files', 'rig',
-    'worker_host',
+    'CREDENTIAL', 'OUTBOX_ENTRY', 'VERDICT', 'WORKER_IDENTITY', 'ScriptedWorker', 'TransportRig', 'review_files',
+    'review_left_stored', 'rig', 'worker_host',
 ]
 
 Preflight: TypeAlias = Callable[[AgentHostTarget], Awaitable[AgentHostProof]]
@@ -103,6 +119,24 @@ def review_files(spec: AgentAttemptSpec) -> dict[str, bytes]:
         transcript_output(str(spec.launch.session_id)): (json.dumps(turn).encode() + b'\n') * 8,
         OUTBOX_ENTRY: leaked.to_json().encode(),
     }
+
+
+async def review_left_stored(
+    ledger: AgentLedger, results: Path, spec: AgentAttemptSpec, host: HostBinding,
+) -> AttemptRecord:
+    """*spec*'s review on *host*, whose result arrived in *results* before its workflow died."""
+    store, files = ResultStore(results), review_files(spec)
+    record = await ledger.acquire(spec, host, slots=99, charge=CHARGE)
+    worker = WORKER.model_copy(update={'machine_id': host.machine_id, 'principal': host.principal})
+    sealed = review_manifest(spec, files)
+    for event in (
+        workspace_ready(record, worker=worker, input_digest=record.pins.input_digest), StartIntended(),
+        StartConfirmed(), ResultSealed.of(sealed),
+    ):
+        record = (await ledger.apply(record.ref, event, by=Owner.WORKFLOW)).record
+    receive_files(store.accept(record, sealed), sealed, files)
+    stored = ResultStored(manifest_digest=sealed.content_digest(), location=str(store.finish(record).directory))
+    return (await ledger.apply(record.ref, stored, by=Owner.WORKFLOW)).record
 
 
 class ScriptedWorker:

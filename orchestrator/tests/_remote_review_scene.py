@@ -14,6 +14,7 @@ from contextlib import closing
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+from unittest.mock import patch
 
 import _fake_review_cli
 import pytest
@@ -52,6 +53,7 @@ from orchestrator.agents.roles import REVIEWER_COMPREHENSIVE
 from orchestrator.artifacts import TaskArtifacts
 from orchestrator.config import OrchestratorConfig, SandboxConfig
 from orchestrator.event_store import EventStore
+from orchestrator.harness import Harness
 from orchestrator.mcp.verdict_tools import MARKUP_SINK_SPEC
 from orchestrator.scheduler import TaskAssignment
 from orchestrator.workflow import TaskWorkflow
@@ -126,6 +128,20 @@ class RemoteReviews:
             publisher=ReviewPublisher(
                 ledger, AttemptCharges(lambda: self.store),
                 lambda task_id: workspace_of_task(self.lane.parent, task_id, archive_root=archive_root)))
+
+    async def harness(self, monkeypatch: pytest.MonkeyPatch) -> Harness:
+        """A new Harness over the same files, which drives this workflow and has read the roster."""
+        monkeypatch.setattr('orchestrator.harness.resolve_code_checkout', lambda: self.host.factory)
+        with (
+            patch('orchestrator.harness.McpLifecycle'), patch('orchestrator.harness.Scheduler'),
+            patch('orchestrator.harness.BriefingAssembler'),
+        ):
+            h = Harness(self.config, deployed_sha=self.host.deployed)
+        h.cost_store, h.event_store = self.store, self.events
+        await h.agent_pool.reload(self.host.environ)
+        h._slot_workflow_registry()['42'] = self.workflow
+        self.workflow._agent_dispatch = h.agent_dispatch
+        return h
 
     async def review(self) -> dict[str, Any]:
         return await self.workflow._run_reviewer(REVIEWER_COMPREHENSIVE, 'the diff')
