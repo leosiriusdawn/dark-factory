@@ -705,6 +705,19 @@ RECENT_DAYS = range(0, 7)
 STEADY_PLANS = _plans(3, ALL_DAYS)
 
 
+HALF_NEVER_CHECKED = (
+    'never_checked_fact', 'never_checked_fact', 'other', 'wrong_inference',
+)
+QUARTER_NEVER_CHECKED = (
+    'never_checked_fact', 'other', 'prediction_falsified', 'wrong_inference',
+)
+
+
+def _daily_mix(days: Iterable[int], kinds: Sequence[str]) -> list[mod.CensusRecord]:
+    """One plan-step record per entry of *kinds* on each day in *days*."""
+    return [record for kind in kinds for record in _daily(1, days, kind=kind)]
+
+
 def _at(stamp: datetime, *, task_id: str = 'task-a') -> mod.CensusRecord:
     return mod.CensusRecord(
         task_id=task_id, recorded_at=stamp, kind='other', prose_only=False,
@@ -956,6 +969,73 @@ def test_evaluate_kindless_records_never_form_a_pattern():
     assert _evidence(verdict, 'kinds')['kinded_count'] == 0
 
 
+def test_evaluate_a_steady_kind_mix_at_the_share_bar_does_not_fire():
+    verdict = _evaluate(
+        _daily_mix(ALL_DAYS, HALF_NEVER_CHECKED) + _daily(1, ALL_DAYS, kindless=True)
+    )
+
+    assert verdict.fire is False
+    reason = _reason(verdict, _KIND_PATTERN)
+    assert 'never_checked_fact 14/28 = 0.500' in reason
+    assert '42/84 = 0.500' in reason
+    assert '+0.1' in reason
+
+
+@pytest.mark.parametrize(('pattern_share_rise', 'fired'), [
+    (0.10, [_KIND_PATTERN]),
+    (0.25, [_KIND_PATTERN]),
+    (0.26, []),
+])
+def test_evaluate_a_kind_share_rising_by_at_least_the_margin_fires(pattern_share_rise, fired):
+    config = config_mod.PlanDeviationCensus(pattern_share_rise=pattern_share_rise)
+
+    verdict = _evaluate(
+        _daily_mix(BASELINE_DAYS, QUARTER_NEVER_CHECKED)
+        + _daily_mix(RECENT_DAYS, HALF_NEVER_CHECKED),
+        config=config,
+    )
+
+    assert _fired(verdict) == fired
+
+
+def _after_baseline_of(n: int) -> list[mod.CensusRecord]:
+    """A recent window of never_checked_fact alone, after *n* baseline records
+    of the same kind."""
+    return (
+        _daily(1, range(7, 7 + n), kind='never_checked_fact')
+        + _daily(2, RECENT_DAYS, kind='never_checked_fact')
+    )
+
+
+@pytest.mark.parametrize('baseline_records', [0, 9])
+def test_evaluate_a_dominant_kind_with_too_little_baseline_fires_on_its_share_alone(
+    baseline_records,
+):
+    verdict = _evaluate(_after_baseline_of(baseline_records))
+
+    assert _fired(verdict) == [_KIND_PATTERN]
+    assert 'too little baseline' in _reason(verdict, _KIND_PATTERN)
+
+
+def test_evaluate_min_records_kinded_baseline_records_are_enough_to_judge_a_rise():
+    verdict = _evaluate(_after_baseline_of(10))
+
+    assert verdict.fire is False
+    assert 'too little baseline' not in _reason(verdict, _KIND_PATTERN)
+
+
+def test_evaluate_a_kind_share_rising_past_the_margin_below_the_share_bar_does_not_fire():
+    others = ('other', 'prediction_falsified', 'wrong_inference')
+
+    verdict = _evaluate(
+        _daily_mix(BASELINE_DAYS, others)
+        + _daily_mix(RECENT_DAYS, ('never_checked_fact', 'never_checked_fact', *others))
+    )
+
+    assert verdict.fire is False
+    assert 'never_checked_fact 14/35' in _reason(verdict, _KIND_PATTERN)
+
+
 def test_evaluate_windows_are_measured_from_now_not_a_day_boundary():
     second = timedelta(seconds=1)
     stamps = [
@@ -1043,27 +1123,44 @@ def _meta_root(tmp_path: Path) -> Path:
     return tmp_path / '.worktrees' / '.task-meta'
 
 
+def _write_finalized_plan(
+    tmp_path: Path, *, day: int, slot: int = 0, kinds: Sequence[str],
+) -> None:
+    """The *slot*-th plan finalized *day* days ago, its one step carrying one
+    deviation per entry of *kinds*."""
+    finalized_at = NOW - timedelta(days=day, hours=1, minutes=slot)
+    _write_plan(
+        _meta_root(tmp_path), str(6000 + 10 * day + slot),
+        steps=[[
+            _deviation(recorded_at=finalized_at + timedelta(seconds=n), kind=kind)
+            for n, kind in enumerate(kinds)
+        ]],
+        finalized_at=finalized_at,
+    )
+
+
 def _write_daily_plans(
     tmp_path: Path, *, baseline_per_plan: int, recent_per_plan: int, plans_per_day: int = 3,
 ) -> None:
     """*plans_per_day* plans on each of the 28 days, one plan.json each,
     finalized that day and carrying the given number of step deviations;
     kinds run round-robin."""
-    for d in range(28):
-        per_plan = recent_per_plan if d < 7 else baseline_per_plan
+    for d in ALL_DAYS:
+        per_plan = recent_per_plan if d in RECENT_DAYS else baseline_per_plan
         for k in range(plans_per_day):
-            finalized_at = NOW - timedelta(days=d, hours=1, minutes=k)
-            entries = [
-                _deviation(
-                    recorded_at=finalized_at + timedelta(seconds=j),
-                    kind=_KINDS[(k * per_plan + j) % len(_KINDS)],
-                )
-                for j in range(per_plan)
-            ]
-            _write_plan(
-                _meta_root(tmp_path), str(6000 + 10 * d + k),
-                steps=[entries], finalized_at=finalized_at,
+            _write_finalized_plan(
+                tmp_path, day=d, slot=k,
+                kinds=[_KINDS[(k * per_plan + j) % len(_KINDS)] for j in range(per_plan)],
             )
+
+
+def _write_daily_mix(tmp_path: Path, *, baseline: Sequence[str], recent: Sequence[str]) -> None:
+    """One plan finalized on each of the 28 days, carrying one deviation per
+    entry of its window's kinds."""
+    for d in ALL_DAYS:
+        _write_finalized_plan(
+            tmp_path, day=d, kinds=recent if d in RECENT_DAYS else baseline,
+        )
 
 
 def _write_positive_control(tmp_path: Path) -> None:
@@ -1186,6 +1283,27 @@ def test_run_negative_control_files_nothing(tmp_path, caplog):
     assert line.startswith(_NO_FIRE_PREFIX)
     assert not mod.default_state_path(PROJECT_ID).exists()
     assert [record.getMessage() for record in _census_records(caplog)] == [line]
+
+
+def test_run_a_steady_kind_mix_files_nothing_and_its_line_names_the_baseline_share(tmp_path):
+    _write_daily_mix(tmp_path, baseline=HALF_NEVER_CHECKED, recent=HALF_NEVER_CHECKED)
+    fake = _FakeCallTool()
+
+    line = _run(tmp_path, fake)
+
+    assert fake.calls == []
+    assert line.startswith(_NO_FIRE_PREFIX)
+    assert '42/84 = 0.500' in line
+
+
+def test_run_a_kind_share_jump_files_one_escalation(tmp_path):
+    _write_daily_mix(tmp_path, baseline=QUARTER_NEVER_CHECKED, recent=HALF_NEVER_CHECKED)
+    fake = _FakeCallTool()
+
+    line = _run(tmp_path, fake)
+
+    assert fake.tool_names == ['get_pending_escalations', 'escalate_info']
+    assert line.startswith(_FIRE_PREFIX)
 
 
 def test_run_reads_both_corpora_into_one_count(tmp_path):
