@@ -212,6 +212,7 @@ def test_build_pool_loads_dotenv_before_building_the_gate(tmp_path, monkeypatch)
     """ORDER IS THE WHOLE POINT: _init_accounts reads os.environ EAGERLY at
     construction, so a .env loaded afterwards resolves nothing and the pool
     silently falls back to ~/.claude — today's broken behaviour."""
+    monkeypatch.delenv("PYTHON_DOTENV_DISABLED", raising=False)
     roster = tmp_path / "roster.yaml"
     roster.write_text(_ROSTER_YAML)
     env_file = tmp_path / ".env"
@@ -247,6 +248,7 @@ def test_build_pool_does_not_let_the_dotenv_undo_the_units_api_key_strip(
     shapes the children it spawns, never the census process that inherits
     this environment.
     """
+    monkeypatch.delenv("PYTHON_DOTENV_DISABLED", raising=False)
     roster = tmp_path / "roster.yaml"
     roster.write_text(_ROSTER_YAML)
     env_file = tmp_path / ".env"

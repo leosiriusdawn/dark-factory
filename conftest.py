@@ -21,6 +21,7 @@ dependency in the importing member's pyproject.toml. Pyright never reads a conft
 import roots are each pyproject.toml's [tool.pyright] extraPaths plus the venv.
 """
 import contextlib
+import os
 import sys
 from pathlib import Path
 
@@ -42,8 +43,11 @@ from df_pytest_isolation import (
     reject_unsafe_basetemp,
 )
 from df_pytest_stable_ids import arm_stable_node_id_guard
-from df_test_environment import arm_test_environment
+from df_test_environment import HERMETIC_IMPORT_ENVIRON, arm_test_environment
 from df_verify_cache_plugin import arm_verify_cache_plugin
+
+# Why: tests/scripts/test_root_suite_loads_no_dotenv.py.
+os.environ.update(HERMETIC_IMPORT_ENVIRON)
 
 for subproject in [
     'cockpit', 'dashboard', 'escalation', 'fused-memory', 'orchestrator', 'sampler', 'shared',
