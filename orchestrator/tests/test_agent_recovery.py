@@ -19,6 +19,7 @@ from _agent_recovery_rig import (
     LOST_SEAL,
     LOST_START,
     Ladder,
+    RecordingEscalations,
     RecordingPublisher,
     RecoveryScene,
     rig,
@@ -577,6 +578,17 @@ class TestAnOperatorAsksAgain:
         assert await scene.again(running) == running
 
 
+class _StuckLadder(RecordingEscalations):
+    """A ladder whose records cannot be closed while it is stuck."""
+
+    stuck = True
+
+    async def close(self, record: AttemptRecord, resolution: str) -> None:
+        if self.stuck:
+            raise OSError('no space left')
+        await super().close(record, resolution)
+
+
 class TestAnOperatorGivesUp:
     async def test_only_with_proof_that_the_worker_cannot_act(self, scene: RecoveryScene) -> None:
         lost = await scene.lost(*LOST_START)
@@ -647,6 +659,39 @@ class TestAnOperatorGivesUp:
         report = await scene.recovery().abandon(other.ref, _order(discard_copy=True))
         assert report.state == 'abandoned'
         assert (await scene.again(other)).remote_copy is RemoteCopy.REAPED
+
+    async def test_for_good_even_if_its_escalation_cannot_be_closed_yet(self, scene: RecoveryScene) -> None:
+        ladder = _StuckLadder()
+        scene.escalations = ladder
+        running = await scene.journaled(S.RUNNING)
+        recovery = scene.recovery()
+
+        report = await recovery.abandon(running.ref, _order())
+
+        assert (report.resolved, report.state) == (True, 'abandoned')
+        assert 'no space left' in report.detail
+        assert (await scene.again(running)).state is S.ABANDONED
+        assert await recovery.launch_refusal('42') is None
+        ladder.stuck = False
+        await recovery.reconcile()
+        assert ladder.closed == ['42']
+
+    async def test_for_good_even_if_the_discarded_copy_cannot_be_journaled(
+        self, scene: RecoveryScene, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        running = await scene.journaled(S.RUNNING)
+        transport = scene.rig.transport()
+
+        async def reap(ref: RequestRef, *, discarded_by: str | None = None) -> None:
+            raise LedgerUnavailable(scene.ledger.db_path, 'the disk is full')
+
+        monkeypatch.setattr(transport, 'reap', reap)
+
+        report = await scene.recovery(transport=transport).abandon(running.ref, _order(discard_copy=True))
+
+        assert (report.resolved, report.state) == (True, 'abandoned')
+        assert 'the disk is full' in report.detail
+        assert (await scene.again(running)).state is S.ABANDONED
 
     @pytest.mark.defect('review:15641:0bb2ea5cf017')
     async def test_never_what_a_live_workflow_drives(self, scene: RecoveryScene) -> None:

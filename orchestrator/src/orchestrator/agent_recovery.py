@@ -375,15 +375,30 @@ class AgentRecovery:
                 released = Released(reason=decision.detail)
                 return self._report((await self._ledger.apply(ref, released, by=Owner.RECOVERY)).record)
             record = (await self._ledger.apply_all(ref, _giving_up(record, decision, order))).record
+            return self._report(record, await self._clear_away(record, order))
+
+    async def _clear_away(self, record: AttemptRecord, order: AbandonOrder) -> str:
+        """Close the escalation of an abandoned attempt and discard its copy if asked; what came of it, in words.
+
+        No failure here undoes the abandonment, so none is raised.
+        """
+        said = ''
+        try:
             await self._escalations.close(record, _resolution(record))
-            self._closed.add(ref.request_id)
-            if not order.discard_copy:
-                return self._report(record)
+            self._closed.add(record.ref.request_id)
+        except Exception as error:
+            logger.exception('the escalation of the abandoned attempt %s', record.ref.request_id)
+            said += f'; its escalation is not closed yet: {error}'
+        if order.discard_copy:
             try:
-                await self._transport.reap(ref, discarded_by=order.operator)
-            except RemoteCopyKept as kept:
-                return self._report(record, f"; the worker's copy was not discarded: {kept}")
-            return self._report(record, "; the worker's copy is discarded")
+                await self._transport.reap(record.ref, discarded_by=order.operator)
+                said += "; the worker's copy is discarded"
+            except Exception as error:
+                logger.warning(
+                    'the copy of the abandoned attempt %s', record.ref.request_id,
+                    exc_info=not isinstance(error, RemoteCopyKept))
+                said += f"; the worker's copy is not known to be discarded: {error}"
+        return said
 
     def _judge_for_an_operator(self, record: AttemptRecord) -> Decision:
         """What *record*'s attempt needs next; ``LeaseRefused`` while a live workflow drives it."""
