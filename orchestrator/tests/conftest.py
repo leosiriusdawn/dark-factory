@@ -56,7 +56,7 @@ from df_pytest_isolation import (
 )
 from df_pytest_scratch_temp import arm_scratch_temp_root
 from df_pytest_stable_ids import arm_stable_node_id_guard
-from df_test_environment import arm_test_environment
+from df_test_environment import HERMETIC_IMPORT_ENVIRON, arm_test_environment
 from df_verify_cache_plugin import arm_verify_cache_plugin
 
 # Insert this worktree's src directories at the front of sys.path so that
@@ -86,7 +86,7 @@ if str(_CROSS_SUITE_HELPERS_DIR) not in sys.path:
 os.environ.setdefault('ORCH_DEBUG_ASSERTS', '1')
 
 # Why: test_suite_loads_no_dotenv.py.
-os.environ['PYTHON_DOTENV_DISABLED'] = '1'
+os.environ.update(HERMETIC_IMPORT_ENVIRON)
 
 from _git_fixtures import RepoTemplates, session_templates  # noqa: E402
 from _orch_helpers import (  # noqa: E402
