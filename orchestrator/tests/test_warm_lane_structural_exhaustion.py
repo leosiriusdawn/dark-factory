@@ -26,6 +26,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from _git_fixtures import seed_repo
+from _retry_cap_rig import make_harness
 from _seed_script_stubs import seed_default_warm_base
 
 pytestmark = pytest.mark.medium
@@ -115,12 +116,10 @@ class TestWarmLanePoolExhaustedDoesNotCount:
         )
 
     async def test_warm_lane_pool_exhausted_does_not_count(self, tmp_path):
-        from test_retry_cap import _make_harness
-
         from orchestrator.workflow import WorkflowOutcome
 
         config = self._config(tmp_path)
-        harness = _make_harness(config)
+        harness = make_harness(config)
         trigger = AsyncMock()
         harness.scheduler.trigger_retry_cap_exhausted = trigger  # type: ignore[method-assign]
 
@@ -149,12 +148,10 @@ class TestWarmLanePoolExhaustedDoesNotCount:
         assert len(harness.scheduler.requeue_history('t1')) == n
 
     async def test_done_clears_and_counting_requeue_still_increments(self, tmp_path):
-        from test_retry_cap import _make_harness
-
         from orchestrator.workflow import WorkflowOutcome
 
         config = self._config(tmp_path)
-        harness = _make_harness(config)
+        harness = make_harness(config)
         harness.scheduler.trigger_retry_cap_exhausted = AsyncMock()  # type: ignore[method-assign]
 
         # A counts_against_requeue_cap=True REQUEUED DOES increment the genuine
