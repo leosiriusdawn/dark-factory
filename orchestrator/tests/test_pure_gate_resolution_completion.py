@@ -6,6 +6,10 @@ Every test seeds a gate and dispatches it once, leaving it blocked behind one
 pending born-at-L2 record with both gate stamps. It then resolves a record via
 ``Harness._on_escalation_resolved`` and does NOT dispatch again: whatever the
 store says afterwards is what the resolution alone delivered.
+
+A resume that callback could not deliver (the status unreadable, a live
+claimant on the row) is delivered by the next
+``Harness._run_deterministic_recon_sweep`` pass (task 15840).
 """
 
 from __future__ import annotations
@@ -14,9 +18,11 @@ import asyncio
 import sqlite3
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from unittest.mock import AsyncMock
 
 import pytest
 from _escalation_events import deliver
+from _orch_helpers import LIVE_CLAIMANT
 from escalation.models import Escalation
 from escalation.queue import EscalationQueue
 from test_deterministic_task import _build_harness, _dispatch, _gate_task, _StoreScheduler
@@ -98,6 +104,44 @@ async def _resolve(h: Harness, esc_id: str, action: str = 'resume') -> Escalatio
 
 def _pending(h: Harness, task_id: str) -> list[Escalation]:
     return _queue(h).get_by_task(task_id, status='pending')
+
+
+async def _resolve_with_unreadable_status(
+    h: Harness, monkeypatch: pytest.MonkeyPatch, esc_id: str,
+) -> Escalation:
+    """Resolve with ``resume`` while the store cannot answer the task's status."""
+    with monkeypatch.context() as patched:
+        patched.setattr(_store(h), 'get_status', AsyncMock(return_value=None))
+        return await _resolve(h, esc_id)
+
+
+def _claim(h: Harness, task_id: str, heartbeat_at: datetime) -> None:
+    _store(h)._tasks[task_id].update(
+        claimant_run_id=LIVE_CLAIMANT, heartbeat_at=heartbeat_at.isoformat(),
+    )
+
+
+def _clear_claim(h: Harness, task_id: str) -> None:
+    _store(h)._tasks[task_id].update(claimant_run_id=None, heartbeat_at=None)
+
+
+def _submit_other_role_record(h: Harness, task_id: str) -> Escalation:
+    """File an open record on *task_id* that is not the gate's own."""
+    other = Escalation(
+        id=_queue(h).make_id(task_id),
+        task_id=task_id,
+        agent_role='workflow',
+        severity='blocking',
+        category='infra_issue',
+        summary='an unrelated record on the gate task',
+        level=1,
+    )
+    _queue(h).submit(other)
+    return other
+
+
+async def _sweep(h: Harness) -> None:
+    await h._run_deterministic_recon_sweep()
 
 
 @pytest.mark.defect('review:4691:e5238849e9ca')
@@ -239,23 +283,13 @@ async def test_resuming_another_record_leaves_the_held_gate_blocked(
     det_harness: Harness,
 ) -> None:
     gate_record = await _blocked_gate(det_harness, 'gate-g')
-    queue = _queue(det_harness)
-    other = Escalation(
-        id=queue.make_id('gate-g'),
-        task_id='gate-g',
-        agent_role='workflow',
-        severity='blocking',
-        category='infra_issue',
-        summary='an unrelated record on the gate task',
-        level=1,
-    )
-    queue.submit(other)
+    other = _submit_other_role_record(det_harness, 'gate-g')
 
     await _resolve(det_harness, other.id)
 
     assert await _store(det_harness).get_status('gate-g') == 'blocked'
     assert [esc.id for esc in _pending(det_harness, 'gate-g')] == [gate_record.id]
-    assert len(queue.get_by_task('gate-g')) == 2
+    assert len(_queue(det_harness).get_by_task('gate-g')) == 2
 
 
 async def test_a_failed_inline_close_falls_back_to_the_re_pend(
@@ -311,3 +345,91 @@ async def test_a_predicate_gate_keeps_the_re_pend(det_harness: Harness) -> None:
     await _resolve(det_harness, record.id)
 
     assert await store.get_status('gate-i') == 'pending'
+
+
+@pytest.mark.defect('explore:20270101T022320:1')
+async def test_sweep_delivers_a_resume_skipped_on_an_unreadable_status(
+    det_harness: Harness, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    store = _store(det_harness)
+    record = await _blocked_gate(det_harness, 'gate-s1')
+    await _resolve_with_unreadable_status(det_harness, monkeypatch, record.id)
+    assert await store.get_status('gate-s1') == 'blocked'
+
+    await _sweep(det_harness)
+
+    assert await store.get_status('gate-s1') == 'done'
+    provenance = store._tasks['gate-s1']['metadata']['done_provenance']
+    assert provenance['kind'] == 'deterministic-gate'
+    assert provenance['escalation_id'] == record.id
+    assert _pending(det_harness, 'gate-s1') == []
+
+
+@pytest.mark.defect('explore:20270101T022320:1')
+async def test_sweep_delivers_a_resume_skipped_on_a_live_claimant_once_it_is_gone(
+    det_harness: Harness,
+) -> None:
+    store = _store(det_harness)
+    record = await _blocked_gate(det_harness, 'gate-s2')
+    _claim(det_harness, 'gate-s2', datetime.now(UTC))
+    await _resolve(det_harness, record.id)
+    assert await store.get_status('gate-s2') == 'blocked'
+
+    await _sweep(det_harness)
+    assert await store.get_status('gate-s2') == 'blocked'
+
+    _clear_claim(det_harness, 'gate-s2')
+    await _sweep(det_harness)
+    assert await store.get_status('gate-s2') == 'done'
+
+
+async def test_sweep_leaves_a_gate_closed_with_close_only_blocked(det_harness: Harness) -> None:
+    record = await _blocked_gate(det_harness, 'gate-s3')
+    await _resolve(det_harness, record.id, action='close_only')
+
+    await _sweep(det_harness)
+
+    assert await _store(det_harness).get_status('gate-s3') == 'blocked'
+    assert _pending(det_harness, 'gate-s3') == []
+
+
+async def test_sweep_sends_a_skipped_resume_to_wait_on_an_unfinished_dependency(
+    det_harness: Harness, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    store = _store(det_harness)
+    store.seed({'id': 'hold-s4', 'title': 'hold', 'metadata': {}, 'status': 'pending'})
+    record = await _blocked_gate(det_harness, 'gate-s4')
+    store._tasks['gate-s4']['dependencies'] = [{'id': 'hold-s4'}]
+    await _resolve_with_unreadable_status(det_harness, monkeypatch, record.id)
+    assert await store.get_status('gate-s4') == 'blocked'
+
+    await _sweep(det_harness)
+
+    assert await store.get_status('gate-s4') == 'pending'
+    assert _pending(det_harness, 'gate-s4') == []
+
+
+async def test_sweep_follows_the_newest_ruling_on_the_gate(det_harness: Harness) -> None:
+    record = await _blocked_gate(det_harness, 'gate-s5', human_curator_gate=True)
+    await _resolve(det_harness, record.id)
+    [re_ask] = _pending(det_harness, 'gate-s5')
+    assert re_ask.category == CURATOR_ADJUDICATION_MISSING_CATEGORY
+    await _resolve(det_harness, re_ask.id, action='close_only')
+
+    await _sweep(det_harness)
+
+    assert await _store(det_harness).get_status('gate-s5') == 'blocked'
+    assert _pending(det_harness, 'gate-s5') == []
+
+
+async def test_sweep_leaves_a_gate_with_an_open_record_of_another_role_blocked(
+    det_harness: Harness, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    record = await _blocked_gate(det_harness, 'gate-s6')
+    other = _submit_other_role_record(det_harness, 'gate-s6')
+    await _resolve_with_unreadable_status(det_harness, monkeypatch, record.id)
+
+    await _sweep(det_harness)
+
+    assert await _store(det_harness).get_status('gate-s6') == 'blocked'
+    assert [esc.id for esc in _pending(det_harness, 'gate-s6')] == [other.id]
