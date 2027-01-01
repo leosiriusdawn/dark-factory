@@ -4,9 +4,11 @@ A member parked merge-deferred waits for a train to land it.  When that train
 derails, or is lost with its process, :meth:`MemberRedriver.redrive`
 decides each still-parked member's fate from git.  A branch already on main
 goes done with found_on_main evidence when the landing is attributable, and
-otherwise is escalated and goes back to pending.  An unlanded member goes back
-to pending for a fresh solo merge, first stripped of any unlanded stack base
-when the caller asks (task 5618).
+otherwise is escalated and goes back to pending.  A landing whose effect main
+later rewrote away still counts when the delivered-checks differential confirms
+a check the member declared, and its provenance says so (task 4497).  An
+unlanded member goes back to pending for a fresh solo merge, first stripped of
+any unlanded stack base when the caller asks (task 5618).
 """
 
 from __future__ import annotations
@@ -17,8 +19,11 @@ from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Protocol
 
+from shared.declared_checks import declared_checks
+
 from orchestrator.branch_stack import UnstackOutcome
 from orchestrator.merge_lane.landing_evidence import (
+    LandingVerdict,
     file_unattributed_landing_escalation,
     validate_landing_evidence,
 )
@@ -29,6 +34,7 @@ if TYPE_CHECKING:
     from escalation.queue import EscalationQueue
 
     from orchestrator.git_ops import GitOps
+    from orchestrator.merge_lane.ports import TaskMetadataPort
     from orchestrator.merge_lane.types import RedriveMember
 
 logger = logging.getLogger('orchestrator.merge_lane')
@@ -67,6 +73,10 @@ class MemberRedriver:
     provenance_conflict_sink: ProvenanceConflictMemo | None
     escalation_queue: EscalationQueue | None
     agent_role: str
+    task_metadata: TaskMetadataPort
+    checks_enabled: bool | None
+    """The project's ``delivered_checks.enabled`` leaf.  ``None`` when the lane was
+    built without that config: a member's declared checks are then never consulted."""
 
     async def redrive(
         self,
@@ -80,9 +90,11 @@ class MemberRedriver:
         """Re-drive every member of *member_ids* still merge-deferred.  Never raises
         for one member: its failure is that member's outcome and the rest still run.
 
-        A landing found on main is validated in DISCOVERY mode
+        A landing found on main is validated in DISCOVERY mode, with the
+        member's own declared checks
         (``orchestrator/src/orchestrator/merge_lane/landing_evidence.py::validate_landing_evidence``);
-        an unattributable one files a 'provenance_unattributed' escalation
+        an accepted verdict goes to ``redrive_member`` as ``landing``, and an
+        unattributable one files a 'provenance_unattributed' escalation
         instead of fabricating provenance.  A ``StaleEvidenceRejection`` of the
         done-write (task 2677) goes to the provenance-conflict sink, and a
         member that sink has memoized is skipped before any write.
@@ -133,16 +145,13 @@ class MemberRedriver:
                 '— skipping re-drive attempt', label, mid,
             )
             return MemberRedriveOutcome.PROVENANCE_CONFLICT_MEMOIZED
-        verdict = await validate_landing_evidence(
-            self.git_ops, mid, branch,
-            branch_tip_sha=await self.git_ops.resolve_branch_sha(branch),
-            pattern_template=self.git_ops.config.commit_citation_pattern,
-        )
+        verdict = await self._discovered_landing(mid, branch)
         if verdict.accepted:
-            await redrive_member(mid, True, verdict.evidence_sha)
+            await redrive_member(mid, True, verdict.evidence_sha, landing=verdict)
             logger.info(
                 'Train %s: member %s already on main — marked done '
-                '(found_on_main, sha=%s)', label, mid, verdict.evidence_sha,
+                '(found_on_main, sha=%s, rescued_by_delivered_checks=%s)',
+                label, mid, verdict.evidence_sha, verdict.rescued_by_delivered_checks,
             )
             return MemberRedriveOutcome.ON_MAIN_ATTRIBUTED
         file_unattributed_landing_escalation(
@@ -155,6 +164,19 @@ class MemberRedriver:
             label, mid, verdict.reason,
         )
         return MemberRedriveOutcome.ON_MAIN_UNATTRIBUTED
+
+    async def _discovered_landing(self, mid: str, branch: str) -> LandingVerdict:
+        metadata = await self.task_metadata.read(mid)
+        return await validate_landing_evidence(
+            self.git_ops, mid, branch,
+            branch_tip_sha=await self.git_ops.resolve_branch_sha(branch),
+            pattern_template=self.git_ops.config.commit_citation_pattern,
+            delivered_checks=(
+                None if self.checks_enabled is None else list(declared_checks(metadata).checks)
+            ),
+            checks_enabled=self.checks_enabled,
+            branch_base_sha=metadata.get('branch_base_sha'),
+        )
 
     async def _unstack(self, label: str, mid: str, branch: str) -> None:
         """Strip an unlanded stack base from *mid* before its re-drive.  Never raises,

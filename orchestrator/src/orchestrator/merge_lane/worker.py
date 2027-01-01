@@ -10918,6 +10918,8 @@ class SpeculativeMergeWorker:
             provenance_conflict_sink=self._provenance_conflict_sink,
             escalation_queue=self._escalation_queue,
             agent_role='orchestrator-merge-worker',
+            task_metadata=self._task_metadata,
+            checks_enabled=None,
         )
 
     def train_member_ids_in_custody(self) -> frozenset[str]:
