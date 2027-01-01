@@ -1,0 +1,122 @@
+"""The canary of a host (orchestrator/verify_cache/units/canary.py,
+plans/verify-result-cache-prd-a8-recorded-runs.md A8.6 The canary) through the compiled client and the
+real tracer: it passes where observing, checking and classifying work, and fails naming what does not.
+
+Every case needs cc and a working ptrace, so the whole file is cost class host, as
+test_df_verify_units_run.py is.
+"""
+from __future__ import annotations
+
+import dataclasses
+import os
+from collections.abc import Callable
+from datetime import timedelta
+from pathlib import Path
+
+import pytest
+from orchestrator.verify_cache.units import canary, collector, observations
+from orchestrator.verify_cache.units import documents as docs
+from verify_units_scene import Built, build_client
+
+from df_child_trace import NotTracing
+
+pytestmark = [pytest.mark.host, pytest.mark.whole_tree_guard]
+
+FAILED, PASSED = docs.CanaryState.FAILED, docs.CanaryState.PASSED
+
+
+@pytest.fixture(scope='module')
+def built(tmp_path_factory: pytest.TempPathFactory) -> Built:
+    return build_client(tmp_path_factory.mktemp('bin'))
+
+
+@pytest.fixture
+def directory(tmp_path: Path) -> Path:
+    return tmp_path / 'session' / 'canary'
+
+
+def _seams(built: Built) -> canary.Seams:
+    return canary.Seams(shim=built.shim)
+
+
+def _processes_naming(path: Path) -> list[str]:
+    """The command line of every process of this host that names *path*."""
+    found = []
+    for entry in Path('/proc').iterdir():
+        try:
+            command = (entry / 'cmdline').read_bytes().replace(b'\0', b' ').decode(errors='replace')
+        except OSError:
+            continue
+        if str(path) in command:
+            found.append(command)
+    return found
+
+
+def test_it_passes_on_this_host_and_leaves_nothing_outside_its_directory(
+    built: Built, directory: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    callers_session, callers_temp = tmp_path / 'callers', tmp_path / 'tmp'
+    callers_session.mkdir()
+    callers_temp.mkdir()
+    for name, value in {
+        docs.CLIENT_VARIABLE: '/the/callers/client', docs.SESSION_VARIABLE: str(callers_session), docs.ON_VARIABLE: 'rust',
+        'TMPDIR': str(callers_temp),
+    }.items():
+        monkeypatch.setenv(name, value)
+    before = dict(os.environ)
+
+    ran = canary.run_canary(directory, built.client, _seams(built))
+
+    assert ran == canary.CanaryRun(PASSED, None)
+    assert dict(os.environ) == before
+    assert list(callers_session.iterdir()) == list(callers_temp.iterdir()) == []
+    assert _processes_naming(directory) == []
+    assert canary.run_canary(directory, built.client, _seams(built)).state is PASSED, 'one cut off before is no hindrance'
+
+
+def _first_answers() -> Callable[[observations.Checkout], observations.Ask]:
+    """An asker for which nothing ever changes: whatever it answered first stays its answer."""
+    kept: dict[tuple[object, str], observations.Asked | observations.NotAskable] = {}
+
+    def ask_in(checkout: observations.Checkout) -> observations.Ask:
+        real = canary.ask_in(checkout)
+        return lambda kind, path: kept.setdefault((kind, path), real(kind, path))
+
+    return ask_in
+
+
+@pytest.mark.parametrize(('broken', 'says'), [
+    (lambda seams: dataclasses.replace(seams, probe=lambda _shim: NotTracing('ptrace is refused here')), 'recorded'),
+    (lambda seams: dataclasses.replace(seams, ask_in=_first_answers()), 'visible'),
+    (lambda seams: dataclasses.replace(seams, session_lasts=timedelta(0)), 'unclassified'),
+], ids=['no-tracer', 'no-change-is-seen', 'no-later-run-is-made'])
+def test_it_fails_naming_the_half_that_failed(
+    built: Built, directory: Path, broken: Callable[[canary.Seams], canary.Seams], says: str,
+) -> None:
+    ran = canary.run_canary(directory, built.client, broken(_seams(built)))
+
+    assert ran.state is FAILED
+    assert ran.why is not None and says in ran.why, ran
+
+
+def test_a_client_that_cannot_be_started_fails_it(built: Built, directory: Path, tmp_path: Path) -> None:
+    missing = tmp_path / 'no-client'
+
+    ran = canary.run_canary(directory, missing, _seams(built))
+
+    assert ran.state is FAILED
+    assert ran.why is not None and str(missing) in ran.why
+
+
+def test_a_client_that_does_not_come_back_is_stopped_with_its_processes(
+    built: Built, directory: Path, tmp_path: Path,
+) -> None:
+    hangs, pids = tmp_path / 'hangs', tmp_path / 'pids'
+    hangs.write_text(f'#!/bin/bash\nset -m\nsleep 1000 &\necho $! $$ > {pids}\nsleep 1000\n')
+    hangs.chmod(0o755)
+
+    ran = canary.run_canary(directory, hangs, dataclasses.replace(_seams(built), seconds=1.0))
+
+    assert ran.state is FAILED
+    assert ran.why is not None and 'did not finish' in ran.why
+    assert not any(collector.process_running(int(pid)) for pid in pids.read_text().split())
