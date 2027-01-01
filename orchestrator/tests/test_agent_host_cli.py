@@ -2,16 +2,23 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 from pathlib import Path
 
 import pytest
 import yaml
+from _agent_attempt_fakes import WORKER, attempt_spec, workspace_ready
 from _agent_host_scene import HOST_NAME, PROJECT_ID, AgentHostScene, build_agent_host_scene
 from _import_probe import orchestrator_modules_loaded_by
 from click.testing import CliRunner, Result
+from shared.project_layout import agent_attempts_db
 
+from orchestrator.agent_attempt_state import AttemptRecord, Owner, StartConfirmed, StartIntended
+from orchestrator.agent_host_health import HostFailed, HostHealth
 from orchestrator.agent_host_readiness import Requirement
+from orchestrator.agent_host_ssh import host_binding
+from orchestrator.agent_ledger import AgentLedger
 from orchestrator.cli import main
 
 pytestmark = pytest.mark.medium
@@ -34,6 +41,17 @@ class _Operator:
         path = self.scene.root / f'{project}.yaml'
         path.write_text(yaml.safe_dump({'project_root': str(project_root)}))
         return path
+
+    @property
+    def journal(self) -> Path:
+        return agent_attempts_db(self.scene.root / 'projects' / PROJECT_ID)
+
+    def ledger(self) -> AgentLedger:
+        return AgentLedger(self.journal)
+
+    def run(self, command: str, *options: str) -> Result:
+        return CliRunner().invoke(
+            main, ['agent-host', command, '--config', str(self.config(PROJECT_ID)), *options])
 
     def check(self, *options: str, host: str = HOST_NAME, project: str = PROJECT_ID) -> Result:
         return CliRunner().invoke(
@@ -138,6 +156,88 @@ def test_without_a_readable_factory_checkout_nothing_is_deployed(
     assert result.exit_code == 2
     assert 'commit' in result.stderr
     assert operator.scene.ssh_calls() == []
+
+
+class TestStatus:
+    async def _lost(self, operator: _Operator) -> AttemptRecord:
+        """An attempt a finished process left running on the host."""
+        target = operator.scene.target()
+        ledger = operator.ledger()
+        record = await ledger.acquire(attempt_spec(task='42', project=PROJECT_ID), host_binding(target), slots=1)
+        worker = WORKER.model_copy(update={
+            'machine_id': target.host.machine_id, 'principal': target.host.principal})
+        for event in (workspace_ready(record, worker=worker), StartIntended(), StartConfirmed()):
+            record = (await ledger.apply(record.ref, event, by=Owner.WORKFLOW)).record
+        return record
+
+    def test_names_the_unresolved_attempt_without_asking_the_host(self, operator: _Operator):
+        record = asyncio.run(self._lost(operator))
+
+        result = operator.run('status')
+
+        assert result.exit_code == 0, result.output
+        for fact in ('42', str(record.ref.request_id), HOST_NAME, 'running', 'fenced'):
+            assert fact in result.stdout
+        document = json.loads(operator.run('status', '--json').stdout)
+        assert [attempt['request_id'] for attempt in document['attempts']] == [str(record.ref.request_id)]
+        assert [host['name'] for host in document['hosts']] == [HOST_NAME]
+        assert operator.scene.ssh_calls() == []
+
+    def test_without_a_roster_and_a_journal_there_is_nothing(self, operator: _Operator):
+        operator.scene.roster.write_text('hosts: {}\n')
+        result = operator.run('status')
+        assert (result.exit_code, 'no agent hosts' in result.stdout) == (0, True)
+        assert not operator.journal.exists()
+        assert not operator.journal.parent.exists()
+
+    def test_an_unreadable_journal_exits_1_and_is_named(self, operator: _Operator):
+        operator.journal.parent.mkdir(parents=True)
+        operator.journal.write_bytes(b'half a download' * 1000)
+        result = operator.run('status')
+        assert result.exit_code == 1
+        assert str(operator.journal) in result.stderr
+
+    def test_an_unusable_roster_exits_1_and_still_shows_the_attempts(self, operator: _Operator):
+        record = asyncio.run(self._lost(operator))
+        operator.scene.roster.write_text('hosts: {}\nhosts: {}\n')
+        result = operator.run('status')
+        assert result.exit_code == 1
+        assert 'duplicate key' in result.stderr
+        assert str(record.ref.request_id) in result.stdout
+
+
+class TestARecheck:
+    def _bench(self, operator: _Operator) -> None:
+        for _ in range(3):
+            asyncio.run(operator.ledger().record_host(HOST_NAME, HostFailed(reason='no route')))
+
+    def _health(self, operator: _Operator) -> HostHealth:
+        [health] = asyncio.run(operator.ledger().snapshot()).hosts
+        return health
+
+    def test_that_passes_readmits_a_benched_host(self, operator: _Operator):
+        self._bench(operator)
+        result = operator.check()
+        assert result.exit_code == 0
+        assert 'readmitted' in result.stdout
+        assert not self._health(operator).is_benched
+        self._bench(operator)
+        assert json.loads(operator.check('--json').stdout)['readmitted'] is True
+
+    def test_that_fails_keeps_it_benched_for_the_new_reason(self, operator: _Operator):
+        self._bench(operator)
+        (operator.scene.sysbin / 'sometool').unlink()
+        result = operator.check()
+        assert result.exit_code == 1
+        assert 'stays benched' in result.stdout
+        health = self._health(operator)
+        assert health.is_benched
+        assert 'sometool' in str(health.last_failure)
+
+    def test_of_a_host_that_is_not_benched_writes_nothing(self, operator: _Operator):
+        (operator.scene.sysbin / 'sometool').unlink()
+        assert operator.check().exit_code == 1
+        assert not operator.journal.exists()
 
 
 def test_the_group_lists_check():
