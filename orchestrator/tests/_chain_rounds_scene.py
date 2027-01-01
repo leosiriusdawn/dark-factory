@@ -8,29 +8,41 @@ same db, which is the end of every round scene (H21).
 """
 from __future__ import annotations
 
+import asyncio
+import contextlib
 import dataclasses
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
+from pathlib import Path
 from typing import Any
 
-from _merge_lane_fakes import RestartScene
+from _batch_state_scene import HoldingTreeVerifier, Running, deep_scene, red_with, running
+from _merge_lane_fakes import RestartScene, TreeKeyedRemote, TreeVerdict
+from _scene_git import git
 from _scripts_loader import load_script
 from shared.merge_chain import ChainRecordRejected, ChainRoundSettled, ChainRoundStarted
 
 from orchestrator.event_store import EventType
 from orchestrator.git_ops import AdvanceOutcome, GitOps, PushResult
+from orchestrator.merge_lane import MergeRequest
 
 __all__ = [
     'Advance',
+    'BehindHead',
+    'MoveOfMain',
     'ScriptedAdvanceGitOps',
     'ScriptedPushGitOps',
     'answering',
     'audit_clean',
-    'raising',
-    'scripted',
+    'behind_held_head',
+    'dead_base_scene',
+    'lands_code',
     'merge_verify_chain_ids',
+    'moving_main',
     'owned_by',
     'pushing',
+    'raising',
     'rejected',
+    'scripted',
     'settle_of',
     'settled',
     'started',
@@ -107,6 +119,88 @@ def pushing(scene: RestartScene, script: Mapping[int, Callable[[], Awaitable[Non
     """*scene* over a ``ScriptedPushGitOps`` on the same repo."""
     git_ops = ScriptedPushGitOps(scene.git_ops.config, scene.git_ops.project_root, script=script)
     return dataclasses.replace(scene, git_ops=git_ops)
+
+
+MoveOfMain = Callable[[Path], None]
+"""One foreign commit landed on main in the repo at the given root."""
+
+
+def _lands_file(root: Path, path: str, content: str) -> None:
+    """Commit *path* alone: staging everything would also land the lane's live ``.worktrees``."""
+    target = root / path
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(content)
+    git(root, 'add', '--', path)
+    git(root, 'commit', '-m', f'Foreign landing of {path}')
+
+
+def lands_code(root: Path) -> None:
+    """A move of main by a Python file no request touches."""
+    _lands_file(root, 'foreign/module.py', 'X = 1\n')
+
+
+def moving_main(scene: RestartScene, move: MoveOfMain) -> RestartScene:
+    """*scene*, where *move* lands under the lane's first advance of main, so that advance finds main moved."""
+    async def moved_first(real: RealAdvance) -> AdvanceOutcome:
+        move(scene.git_ops.project_root)
+        return await real()
+    return scripted(scene, {1: moved_first})
+
+
+def dead_base_scene(tmp_path: Path) -> RestartScene:
+    """A deep scene whose first advanced head lands rebased with no re-verify.
+
+    Main moves under that advance by a disjoint file, and this scene's gate
+    trusts disjointness. The commit the head verified as is then a dead base,
+    so the verdict of whatever is stacked on it is voided at adoption.
+    """
+    trusting = deep_scene(
+        tmp_path, merge_verify_breadth='scoped', merge_disjoint_skip_requires_verified_drift=False,
+    )
+    return moving_main(trusting, lands_code)
+
+
+@dataclasses.dataclass(frozen=True)
+class BehindHead:
+    """A running ``behind_held_head`` lane, and the events that release its two held verifies."""
+
+    run: Running
+    release_head: asyncio.Event
+    release_batch: asyncio.Event
+
+
+def _files(requests: Sequence[MergeRequest]) -> frozenset[str]:
+    return frozenset(f'{request.task_id}.txt' for request in requests)
+
+
+@contextlib.asynccontextmanager
+async def behind_held_head(
+    scene: RestartScene, head: Sequence[MergeRequest], batch: Sequence[MergeRequest],
+    *, head_verdict: TreeVerdict, **lane_kwargs: Any,
+) -> AsyncIterator[BehindHead]:
+    """A lane over *scene* where *batch* is stacked on the unlanded *head*, yielded with both verifies held.
+
+    The head verifies with *head_verdict* on the remote ``head-host``; the
+    batch's tree, head included, verifies green on the local host. Speculation
+    depth is 2 unless *lane_kwargs* name it.
+    """
+    head_files = _files(head)
+    stacked_files = head_files | _files(batch)
+    head_entered, release_head = asyncio.Event(), asyncio.Event()
+    remote = TreeKeyedRemote(
+        'head-host', scene.git_ops.project_root, verdict=head_verdict,
+        hold=lambda files: files == head_files, release=release_head, entered=head_entered,
+    )
+    verifier = HoldingTreeVerifier(red_with(), hold=lambda files: files == stacked_files)
+    settings = {'speculation_depth': 2, 'remote_runners': [remote], **lane_kwargs}
+    async with running(scene, verifier, **settings) as run:
+        run.put(*head)
+        await run.run.reaches(head_entered, label="the head's verify held on the remote", unresolved=head)
+        run.put(*batch)
+        await run.run.reaches(
+            verifier.entered, label="the stacked batch's verify held locally", unresolved=(*head, *batch),
+        )
+        yield BehindHead(run, release_head, verifier.release)
 
 
 def _data(scene: RestartScene, event_type: EventType) -> list[dict[str, Any]]:

@@ -39,7 +39,9 @@ from _chain_rounds_scene import (
     audit_clean,
     behind_held_head,
     dead_base_scene,
+    lands_code,
     merge_verify_chain_ids,
+    moving_main,
     owned_by,
     pushing,
     raising,
@@ -449,13 +451,7 @@ class TestAGateParkedOwner:
     """H16: main moved under the owner's CAS, so its rebased tree is gated."""
 
     async def test_h16_a_gate_that_decides_a_full_re_verify_ends_the_round(self, tmp_path: Path) -> None:
-        holder: dict[str, RestartScene] = {}
-
-        async def main_moves_first(real: Any) -> AdvanceOutcome:
-            commit(holder['scene'].config.project_root, 'Foreign landing', {'foreign/module.py': 'X = 1\n'})
-            return await real()
-
-        scene = holder['scene'] = scripted(deep_scene(tmp_path), {1: main_moves_first})
+        scene = moving_main(deep_scene(tmp_path), lands_code)
         requests = await _requests(scene, *_BATCH)
         async with running(scene, TreeKeyedVerifier(red_with())) as run:
             run.put(*requests.values())
