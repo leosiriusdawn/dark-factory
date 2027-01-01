@@ -74,8 +74,8 @@ def _class_lines(summary: ClassSummary, now: datetime) -> list[str]:
     if record is not None:
         parts.append(f'clean period since {record.period_start.isoformat()}: '
                      f'{record.merge_verifies} merge verifies, {record.checks} checks')
-        if record.inhibition is not None:
-            parts.append(f'inhibited ({record.inhibition.reason}) since {record.inhibition.since.isoformat()}')
+        parts.extend(
+            f'inhibited ({inhibition.reason}) since {inhibition.since.isoformat()}' for inhibition in record.inhibitions)
     return [f'{name}: ' + '; '.join(parts), *(_pin_line(pin, now) for pin in summary.pins)]
 
 
@@ -137,7 +137,6 @@ def _class_json(summary: ClassSummary, now: datetime) -> dict[str, Any]:
 
 
 def _record_json(record: ClassRecord) -> dict[str, Any]:
-    inhibition = record.inhibition
     return {
         'state_since': record.state_since.isoformat(),
         'period_start': record.period_start.isoformat(),
@@ -146,9 +145,9 @@ def _record_json(record: ClassRecord) -> dict[str, Any]:
         'missed_inputs': [instant.isoformat() for instant in record.missed_inputs],
         'returns_to_log': [instant.isoformat() for instant in record.returns_to_log],
         'filings': [{'day': filing.day.isoformat(), 'filed': filing.filed} for filing in record.filings],
-        'inhibition': None if inhibition is None else {
-            'reason': inhibition.reason.value, 'since': inhibition.since.isoformat(),
-        },
+        'inhibitions': [
+            {'reason': inhibition.reason.value, 'since': inhibition.since.isoformat()} for inhibition in record.inhibitions
+        ],
     }
 
 

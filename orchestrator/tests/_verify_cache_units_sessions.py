@@ -3,6 +3,7 @@ dispatcher's units access, shared by the dispatcher's admission, preparation, ou
 tests so no test module imports another."""
 from __future__ import annotations
 
+import dataclasses
 from collections.abc import Callable, Mapping, Sequence
 from datetime import datetime
 from pathlib import Path
@@ -100,10 +101,7 @@ class ClientBuilds:
 
 def class_record(unit_class: docs.TestUnitClass, state: docs.ClassState) -> ClassRecord:
     """The loop's record of *unit_class* in *state* since NOW, with nothing counted."""
-    return ClassRecord(
-        unit_class=unit_class, state=state, state_since=NOW, period_start=NOW, merge_verifies=0, checks=0,
-        missed_inputs=(), returns_to_log=(), filings=(), inhibition=None,
-    )
+    return dataclasses.replace(ClassRecord.started(unit_class, NOW), state=state)
 
 
 def units_access(

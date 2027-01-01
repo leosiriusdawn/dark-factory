@@ -439,7 +439,7 @@ class TestSummary:
 
     @pytest.mark.asyncio
     async def test_a_summary_lists_the_hosts(self, store):
-        record = state.HostRecord('runner-1', canary_passed_at=None, canary_failing_since=NOW, unusable_streak=0)
+        record = state.HostRecord('runner-1', canary_failing_since=NOW)
         await store.write_host_record(record)
 
         assert (await store.summary()).hosts == (record,)

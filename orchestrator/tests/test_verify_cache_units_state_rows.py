@@ -35,9 +35,9 @@ def store(db_path: Path) -> TestUnitStore:
 def _class_record(**changes: object) -> state.ClassRecord:
     record = state.ClassRecord(
         unit_class=RUST, state=docs.ClassState.LOG, state_since=NOW - timedelta(days=3),
-        period_start=NOW - timedelta(days=1), merge_verifies=4, checks=120,
+        period_start=NOW - timedelta(days=1), merge_verifies=4, checks=120, unit_checks={},
         missed_inputs=(NOW - timedelta(days=2),), returns_to_log=(),
-        filings=(state.FilingDay(date(2026, 12, 24), 3),), inhibition=None,
+        filings=(state.FilingDay(date(2026, 12, 24), 3),), inhibitions=(),
     )
     return dataclasses.replace(record, **changes)
 
@@ -45,7 +45,10 @@ def _class_record(**changes: object) -> state.ClassRecord:
 class TestLoopRecords:
     @pytest.mark.asyncio
     async def test_a_class_record_written_is_read_by_a_fresh_store(self, db_path):
-        inhibited = _class_record(inhibition=state.Inhibition(state.InhibitionReason.STORM, NOW))
+        inhibited = _class_record(
+            unit_checks={'panels/main.spec.ts': 3},
+            inhibitions=tuple(state.Inhibition(reason, NOW) for reason in state.InhibitionReason),
+        )
         await _store(db_path).write_class_record(inhibited)
 
         assert await _store(db_path).class_records() == {RUST: inhibited}
@@ -72,10 +75,9 @@ class TestLoopRecords:
     async def test_a_class_the_loop_has_no_record_of_starts_one_in_log(self, store):
         await store.count_filed(INFRA, NOW.date(), 2)
 
-        assert await store.class_records() == {INFRA: state.ClassRecord(
-            unit_class=INFRA, state=docs.ClassState.LOG, state_since=NOW, period_start=NOW, merge_verifies=0, checks=0,
-            missed_inputs=(), returns_to_log=(), filings=(state.FilingDay(NOW.date(), 2),), inhibition=None,
-        )}
+        started = state.ClassRecord.started(INFRA, NOW)
+        assert await store.class_records() == {
+            INFRA: dataclasses.replace(started, filings=(state.FilingDay(NOW.date(), 2),))}
 
     @pytest.mark.asyncio
     async def test_a_day_is_kept_for_a_week_and_then_dropped(self, store):
@@ -90,7 +92,11 @@ class TestLoopRecords:
 
     @pytest.mark.asyncio
     async def test_a_host_record_written_is_read_by_a_fresh_store(self, db_path):
-        record = state.HostRecord('runner-1', canary_passed_at=NOW, canary_failing_since=None, unusable_streak=2)
+        record = state.HostRecord(
+            'runner-1', canary_passed_at=NOW - timedelta(days=2), canary_failing_since=NOW - timedelta(days=1),
+            unusable_streak=2, canary_failed_at=NOW, verified_at=NOW - timedelta(hours=2),
+            merge_verified_at=NOW - timedelta(hours=3),
+        )
         await _store(db_path).write_host_record(record)
 
         assert await _store(db_path).host_records() == (record,)
@@ -107,4 +113,4 @@ class TestLoopRecords:
 
     def test_a_negative_streak_is_refused(self):
         with pytest.raises(ValueError, match='unusable_streak'):
-            state.HostRecord('runner-1', canary_passed_at=None, canary_failing_since=None, unusable_streak=-1)
+            state.HostRecord('runner-1', unusable_streak=-1)

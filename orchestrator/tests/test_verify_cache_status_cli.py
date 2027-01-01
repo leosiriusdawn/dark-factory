@@ -231,8 +231,8 @@ class TestUnitsStatus:
         since = datetime.now(UTC).replace(microsecond=0) - timedelta(days=2)
         record = state.ClassRecord(
             unit_class=docs.TestUnitClass.INFRA, state=docs.ClassState.ON, state_since=since, period_start=since,
-            merge_verifies=11, checks=140, missed_inputs=(), returns_to_log=(), filings=(),
-            inhibition=state.Inhibition(state.InhibitionReason.ECONOMICS, since),
+            merge_verifies=11, checks=140, unit_checks={}, missed_inputs=(), returns_to_log=(), filings=(),
+            inhibitions=(state.Inhibition(state.InhibitionReason.ECONOMICS, since),),
         )
         asyncio.run(units.TestUnitStore.of(tmp_path).write_class_record(record))
 
