@@ -9,7 +9,8 @@ store says afterwards is what the resolution alone delivered.
 
 A resume that callback could not deliver (the status unreadable, a live
 claimant on the row) is delivered by the next
-``Harness._run_deterministic_recon_sweep`` pass (task 15840).
+``Harness._run_deterministic_recon_sweep`` pass, unless a later ruling on the
+task was something other than a resume (task 15840).
 """
 
 from __future__ import annotations
@@ -132,19 +133,42 @@ def _clear_claim(h: Harness, task_id: str) -> None:
     _store(h)._tasks[task_id].update(claimant_run_id=None, heartbeat_at=None)
 
 
-def _submit_other_role_record(h: Harness, task_id: str) -> Escalation:
+def _submit_other_role_record(
+    h: Harness, task_id: str, *, severity: str = 'blocking',
+) -> Escalation:
     """File an open record on *task_id* that is not the gate's own."""
     other = Escalation(
         id=_queue(h).make_id(task_id),
         task_id=task_id,
         agent_role='workflow',
-        severity='blocking',
+        severity=severity,
         category='infra_issue',
         summary='an unrelated record on the gate task',
         level=1,
     )
     _queue(h).submit(other)
     return other
+
+
+async def _block_on_external_dep(
+    h: Harness, task_id: str, category: str = 'dependency_discovered',
+) -> Escalation:
+    """Block the gate the way the scheduler does on a failed external dependency."""
+    await h._block_and_escalate_external_dep(
+        task_id, summary='external dependency failed', detail='other_project:1', category=category,
+    )
+    [l1] = _pending(h, task_id)
+    return l1
+
+
+async def _resume_until_reblock_guard_asks(h: Harness, task_id: str) -> Escalation:
+    """Resume every re-ask of an unadjudicated curator gate until the re-block guard files its L2."""
+    for _ in range(10):
+        [record] = _pending(h, task_id)
+        if record.agent_role == 'harness-reblock-guard':
+            return record
+        await _resolve(h, record.id)
+    raise AssertionError(f'the re-block guard never asked about {task_id}')
 
 
 def _operator_lines_naming(
@@ -440,7 +464,7 @@ async def test_sweep_follows_the_newest_ruling_on_the_gate(det_harness: Harness)
     assert _pending(det_harness, 'gate-s5') == []
 
 
-async def test_sweep_leaves_a_gate_with_an_open_record_of_another_role_blocked(
+async def test_sweep_delivers_a_skipped_resume_only_once_an_older_open_record_is_closed(
     det_harness: Harness, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     record = await _blocked_gate(det_harness, 'gate-s6')
@@ -451,6 +475,86 @@ async def test_sweep_leaves_a_gate_with_an_open_record_of_another_role_blocked(
 
     assert await _store(det_harness).get_status('gate-s6') == 'blocked'
     assert [esc.id for esc in _pending(det_harness, 'gate-s6')] == [other.id]
+
+    await _resolve(det_harness, other.id, action='close_only')
+    await _sweep(det_harness)
+    assert await _store(det_harness).get_status('gate-s6') == 'done'
+
+
+@pytest.mark.defect('review:15840:f0b55db3cfbd')
+async def test_sweep_obeys_a_close_only_of_a_block_filed_after_the_resume(
+    det_harness: Harness,
+) -> None:
+    store = _store(det_harness)
+    record = await _blocked_gate(det_harness, 'gate-r1', external_deps=['other_project:1'])
+    await _resolve(det_harness, record.id)
+    assert await store.get_status('gate-r1') == 'pending'
+    l1 = await _block_on_external_dep(det_harness, 'gate-r1')
+    await _resolve(det_harness, l1.id, action='close_only')
+
+    await _sweep(det_harness)
+
+    assert await store.get_status('gate-r1') == 'blocked'
+    assert _pending(det_harness, 'gate-r1') == []
+
+
+@pytest.mark.defect('review:15840:f0b55db3cfbd')
+async def test_sweep_obeys_a_close_only_of_the_reblock_guard(det_harness: Harness) -> None:
+    await _blocked_gate(det_harness, 'gate-r2', human_curator_gate=True)
+    guard_l2 = await _resume_until_reblock_guard_asks(det_harness, 'gate-r2')
+    await _resolve(det_harness, guard_l2.id, action='close_only')
+
+    await _sweep(det_harness)
+
+    assert await _store(det_harness).get_status('gate-r2') == 'blocked'
+    assert _pending(det_harness, 'gate-r2') == []
+
+
+@pytest.mark.defect('review:15840:f0b55db3cfbd')
+async def test_sweep_delivers_the_skipped_resume_of_the_reblock_guard(
+    det_harness: Harness, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    await _blocked_gate(det_harness, 'gate-r3', human_curator_gate=True)
+    guard_l2 = await _resume_until_reblock_guard_asks(det_harness, 'gate-r3')
+    await _resolve_with_unreadable_status(det_harness, monkeypatch, guard_l2.id)
+    assert _pending(det_harness, 'gate-r3') == []
+
+    await _sweep(det_harness)
+
+    assert [esc.category for esc in _pending(det_harness, 'gate-r3')] == [
+        CURATOR_ADJUDICATION_MISSING_CATEGORY,
+    ]
+
+
+async def test_sweep_delivers_a_skipped_resume_that_follows_a_close_only(
+    det_harness: Harness, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    store = _store(det_harness)
+    record = await _blocked_gate(det_harness, 'gate-r4', external_deps=['other_project:1'])
+    await _resolve(det_harness, record.id)
+    first = await _block_on_external_dep(det_harness, 'gate-r4')
+    await _resolve(det_harness, first.id, action='close_only')
+    second = await _block_on_external_dep(det_harness, 'gate-r4', category='infra_issue')
+    await _resolve_with_unreadable_status(det_harness, monkeypatch, second.id)
+    assert await store.get_status('gate-r4') == 'blocked'
+
+    await _sweep(det_harness)
+
+    assert await store.get_status('gate-r4') == 'pending'
+    assert _pending(det_harness, 'gate-r4') == []
+
+
+async def test_sweep_ignores_the_closure_of_an_info_record(
+    det_harness: Harness, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    record = await _blocked_gate(det_harness, 'gate-r5')
+    await _resolve_with_unreadable_status(det_harness, monkeypatch, record.id)
+    note = _submit_other_role_record(det_harness, 'gate-r5', severity='info')
+    await _resolve(det_harness, note.id, action='close_only')
+
+    await _sweep(det_harness)
+
+    assert await _store(det_harness).get_status('gate-r5') == 'done'
 
 
 async def test_two_overlapping_deliveries_of_one_resume_ask_the_human_once(
