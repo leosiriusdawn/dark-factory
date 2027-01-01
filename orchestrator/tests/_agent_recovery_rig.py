@@ -44,7 +44,7 @@ from orchestrator.agent_ledger import AgentLedger
 from orchestrator.agent_protocol import Side, TransportPolicy
 from orchestrator.agent_recovery import AgentRecovery
 from orchestrator.agent_recovery_escalations import AttemptEscalations
-from orchestrator.agent_recovery_ports import RecoveryEscalations, Ruling
+from orchestrator.agent_recovery_ports import RecoveryEscalations, ResultPublisher, Ruling
 
 __all__ = ['Ladder', 'RecordingEscalations', 'RecordingPublisher', 'RecoveryScene', 'rig', 'scene', 'worker_host']
 
@@ -125,6 +125,8 @@ class RecordingPublisher:
     received: list[CollectedAttempt] = field(default_factory=list)
     changed: list[str] = field(default_factory=list)
     """The target of every step that was carried out."""
+    written_off: list[str] = field(default_factory=list)
+    """The task of every abandoned attempt whose spending is unknown."""
     dies_after_the_plan: bool = False
     fails_for: str | None = None
     """The task whose publication is an error in this code."""
@@ -143,6 +145,9 @@ class RecordingPublisher:
             await ledger.apply(record.ref, StepPublished(target=step.target), by=Owner.RECOVERY)
         await ledger.apply(record.ref, Settled(), by=Owner.RECOVERY)
 
+    async def write_off(self, record: AttemptRecord) -> None:
+        self.written_off.append(record.identity.task_id)
+
 
 @dataclass
 class RecoveryScene:
@@ -152,7 +157,7 @@ class RecoveryScene:
     revoked: set[str] = field(default_factory=set)
     escalations: RecoveryEscalations = field(default_factory=RecordingEscalations)
     policy: LeasePolicy = LeasePolicy()
-    publisher: RecordingPublisher | None = field(init=False)
+    publisher: ResultPublisher | None = field(init=False)
 
     def __post_init__(self) -> None:
         self.publisher = RecordingPublisher(lambda: self.ledger)

@@ -83,6 +83,15 @@ class ReviewScene:
         record = await self.scene.stored(**spec)
         return record, ResultStore(self.scene.rig.results).load(record)
 
+    async def charge_as_the_workflow(self, record: AttemptRecord) -> None:
+        """The row of a workflow that got the attempt's result."""
+        await self.store.save_invocation(
+            run_id='the-workflows', task_id=REVIEWED_TASK, project_id=record.identity.project_id,
+            account_name='max-d', model='opus', role=record.identity.role, cost_usd=0.4, input_tokens=None,
+            output_tokens=None, cache_read_tokens=None, cache_create_tokens=None, duration_ms=1, capped=False,
+            started_at='2026-12-30T12:00:00+00:00', completed_at='2026-12-30T12:01:00+00:00',
+            attempt_request_id=str(record.ref.request_id))
+
     def remove_the_checkout(self) -> None:
         git(self.project, 'worktree', 'remove', '--force', str(self.checkout))
 

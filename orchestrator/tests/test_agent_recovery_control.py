@@ -13,6 +13,7 @@ from typing import Any
 import pytest
 import uvicorn
 from _agent_attempt_fakes import (
+    CHARGE,
     LOST,
     PROJECT,
     UNREACHABLE,
@@ -20,19 +21,33 @@ from _agent_attempt_fakes import (
     binding,
     workspace_ready,
 )
+from _agent_transport_rig import review_files
+from _agent_worker_peer import receive_files, review_manifest, review_spec
 from _escalation_server_factory import StubHarnessOps, dark_factory_server
+from _fake_ssh import install_fake_ssh
 from escalation.queue import EscalationQueue
-from shared.project_layout import agent_attempts_db, escalation_queue_dir
+from shared.cost_store import CostStore
+from shared.project_layout import (
+    agent_attempts_db,
+    agent_results_dir,
+    escalation_queue_dir,
+    runs_db,
+)
+from shared.transcript_archive import durable_archive_path, resolve_archive_root
 
 from orchestrator.agent_attempt_state import (
     AttemptRecord,
     AttemptState,
     HandedToOperator,
     Owner,
+    ResultSealed,
+    ResultStored,
+    StartConfirmed,
     StartIntended,
     Termination,
     TerminationKind,
 )
+from orchestrator.agent_collection import ResultStore
 from orchestrator.agent_ledger import AgentLedger
 from orchestrator.agent_protocol import RequestRef
 from orchestrator.agent_recovery import AbandonOrder, AgentRecovery, RecoveryReport
@@ -90,7 +105,43 @@ async def _held(config: OrchestratorConfig) -> AttemptRecord:
     return (await ledger.apply(record.ref, handed, by=Owner.RECOVERY)).record
 
 
+async def _stored(config: OrchestratorConfig) -> AttemptRecord:
+    """A review whose result arrived here before the orchestrator stopped."""
+    spec = review_spec()
+    ledger, results = AgentLedger(agent_attempts_db(config.project_root)), ResultStore(
+        agent_results_dir(config.project_root))
+    record = await ledger.acquire(spec, binding(), slots=1, charge=CHARGE)
+    files = review_files(spec)
+    sealed = review_manifest(spec, files)
+    for event in (
+        workspace_ready(record, input_digest=record.pins.input_digest), StartIntended(), StartConfirmed(),
+        ResultSealed.of(sealed),
+    ):
+        record = (await ledger.apply(record.ref, event, by=Owner.WORKFLOW)).record
+    receive_files(results.accept(record, sealed), sealed, files)
+    stored = ResultStored(
+        manifest_digest=sealed.content_digest(), location=str(results.finish(record).directory))
+    return (await ledger.apply(record.ref, stored, by=Owner.WORKFLOW)).record
+
+
 class TestWhileTheServiceIsStopped:
+    def test_a_stored_result_is_published_charged_and_settled(
+        self, config: OrchestratorConfig, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        install_fake_ssh(tmp_path / 'ssh', monkeypatch)
+        record = asyncio.run(_stored(config))
+
+        report = carry_out(RecoverRequest(record.ref, operator='leo', reason='try it'), config)
+
+        assert (report.resolved, report.state) == (True, AttemptState.SETTLED.value)
+        archive = resolve_archive_root(config.project_root, config.transcript_archive.root)
+        assert durable_archive_path(archive, '42', str(record.session_id)) is not None
+
+        async def charged() -> bool:
+            async with CostStore(runs_db(config.project_root)) as store:
+                return await store.attempt_is_charged(str(record.ref.request_id))
+        assert asyncio.run(charged())
+
     def test_the_command_acts_itself_and_closes_the_escalation_on_disk(self, config: OrchestratorConfig) -> None:
         record = asyncio.run(_held(config))
 
