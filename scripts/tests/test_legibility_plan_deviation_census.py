@@ -1036,6 +1036,49 @@ def test_evaluate_a_kind_share_rising_past_the_margin_below_the_share_bar_does_n
     assert 'never_checked_fact 14/35' in _reason(verdict, _KIND_PATTERN)
 
 
+@pytest.mark.parametrize(('records', 'expected'), [
+    pytest.param(_daily_mix(ALL_DAYS, HALF_NEVER_CHECKED), {
+        'top_kind': 'never_checked_fact',
+        'top_kind_count': 14,
+        'recent_share': 0.5,
+        'baseline_top_kind_count': 42,
+        'baseline_kinded_count': 84,
+        'baseline_share': 0.5,
+        'rise_judged': True,
+        'pattern_share': 0.5,
+        'pattern_share_rise': 0.10,
+    }, id='steady-mix-not-fired'),
+    pytest.param(
+        _daily_mix(BASELINE_DAYS, QUARTER_NEVER_CHECKED)
+        + _daily_mix(RECENT_DAYS, HALF_NEVER_CHECKED),
+        {'recent_share': 0.5, 'baseline_share': 0.25, 'rise_judged': True},
+        id='share-jump-fired',
+    ),
+    pytest.param(
+        _after_baseline_of(9),
+        {'baseline_share': 1.0, 'baseline_kinded_count': 9, 'rise_judged': False},
+        id='too-little-baseline-fired',
+    ),
+    pytest.param(_daily(3, ALL_DAYS, kindless=True), {
+        'top_kind': None,
+        'top_kind_count': 0,
+        'recent_share': None,
+        'baseline_share': None,
+        'rise_judged': False,
+    }, id='kindless-only-not-fired'),
+])
+def test_evaluate_kinds_evidence_carries_what_the_kind_pattern_was_judged_on(records, expected):
+    kinds = _evidence(_evaluate(records), 'kinds')
+
+    assert {name: kinds.get(name, 'absent') for name in expected} == expected
+
+
+def test_evaluate_kinds_observation_names_the_top_kinds_baseline_counts():
+    kinds = _evidence(_evaluate(_daily_mix(ALL_DAYS, HALF_NEVER_CHECKED)), 'kinds')
+
+    assert '42/84' in kinds['observation']
+
+
 def test_evaluate_windows_are_measured_from_now_not_a_day_boundary():
     second = timedelta(seconds=1)
     stamps = [
@@ -1303,6 +1346,7 @@ def test_run_a_kind_share_jump_files_one_escalation(tmp_path):
     line = _run(tmp_path, fake)
 
     assert fake.tool_names == ['get_pending_escalations', 'escalate_info']
+    json.dumps(fake.calls[1][1])
     assert line.startswith(_FIRE_PREFIX)
 
 
