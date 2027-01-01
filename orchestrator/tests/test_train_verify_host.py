@@ -18,10 +18,12 @@ from unittest.mock import AsyncMock, call
 import pytest
 from _git_fixtures import RepoSeed, seed_repo
 from _merge_lane_fakes import (
+    FakeClock,
     FakeRemoteRunner,
     FakeVerifier,
     fails,
     hangs_until,
+    healthy_verify_clock,
     lane_scene_config,
     lane_state,
     make_lane,
@@ -43,6 +45,8 @@ from orchestrator.merge_lane import (
     MergeLane,
     MergeRequest,
 )
+from orchestrator.merge_lane.inline_host import INLINE_HOST_POLL_SECS
+from orchestrator.verify_runner import RunnerUnavailable
 
 pytestmark = [pytest.mark.asyncio, pytest.mark.medium]
 
@@ -756,3 +760,119 @@ async def test_the_heartbeat_names_a_train_verifying_on_local(
     assert beat['occupancy']['inflight_total'] == 1
     assert f' | verifying 1/1 hosts: local={train.tip}' in line
     assert outcome.status == 'done', outcome
+
+
+# ─── Under local_last_resort a train waits for a remote, not the workstation ─
+
+
+@pytest.fixture
+def last_resort_scene(tmp_path: Path) -> _Scene:
+    repo = seed_repo(tmp_path / 'repo', _SEED)
+    config = lane_scene_config(
+        repo, _GIT, verify_host_policy='local_last_resort',
+        verify_host_local_last_resort_after_secs=600.0, verify_cross_check_remote_green=False,
+    )
+    return _Scene(repo=repo, git_ops=GitOps(_GIT, repo), config=config)
+
+
+async def _waits_for_a_host(clock: FakeClock) -> None:
+    """Return once the train has polled for a host three times, every other lane wait being of another length."""
+    await wait_responsive(
+        _until(lambda: clock.sleeps.count(INLINE_HOST_POLL_SECS) >= 3), label='the train polls for a host',
+    )
+
+
+async def test_under_local_last_resort_a_train_waits_for_the_busy_remote(
+    last_resort_scene: _Scene,
+) -> None:
+    train = await _stacked_train(last_resort_scene, 2)
+    remote = FakeRemoteRunner()
+    verifier = FakeVerifier()
+    clock = healthy_verify_clock()
+    queue: asyncio.Queue[Any] = asyncio.Queue()
+    lane = make_lane(
+        last_resort_scene.git_ops, queue, verifier=verifier, clock=clock, remote_runners=[remote],
+    )
+    allocator = lane.ensure_host_allocator(last_resort_scene.config)
+    held = allocator.acquire_remote()
+    assert held is not None
+
+    async with running_lane(lane) as run:
+        await queue.put(train.request)
+        await _waits_for_a_host(clock)
+        while_waiting = (slot_states(lane), list(remote.calls), list(verifier.verified))
+        await allocator.release(held)
+        outcome = await run.outcome(train.request)
+
+    assert while_waiting == ({'local': 'free', 'laptop': 'busy'}, [], [])
+    assert outcome.status == 'done', outcome
+    assert len(remote.calls) == 1
+    assert verifier.verified == []
+
+
+async def test_a_train_cancelled_while_it_waits_for_a_host_is_dropped(
+    last_resort_scene: _Scene,
+) -> None:
+    train = await _stacked_train(last_resort_scene, 2)
+    remote = FakeRemoteRunner()
+    verifier = FakeVerifier()
+    clock = healthy_verify_clock()
+    events = _RecordingEventStore()
+    queue: asyncio.Queue[Any] = asyncio.Queue()
+    lane = make_lane(
+        last_resort_scene.git_ops, queue, verifier=verifier, clock=clock, remote_runners=[remote],
+        event_store=events,
+    )
+    allocator = lane.ensure_host_allocator(last_resort_scene.config)
+    held = allocator.acquire_remote()
+    assert held is not None
+    main_before = await last_resort_scene.git_ops.get_main_sha()
+
+    async with running_lane(lane):
+        await queue.put(train.request)
+        await _waits_for_a_host(clock)
+        train.request.result.cancel()
+        await wait_responsive(
+            _until(lambda: lane_state(lane, train.request.request_id) is None), label='the train is dropped',
+        )
+        slots_after_the_drop = slot_states(lane)
+        await allocator.release(held)
+
+    assert slots_after_the_drop == {'local': 'free', 'laptop': 'busy'}, 'only the test holds a slot'
+    assert (remote.calls, verifier.verified) == ([], [])
+    assert str(EventType.merge_verify_cancelled) not in [name for name, _ in events.events]
+    assert await last_resort_scene.git_ops.get_main_sha() == main_before
+    train.mark_member_done.assert_not_awaited()
+
+
+async def test_past_the_grace_a_train_verifies_on_a_leased_local_slot(
+    last_resort_scene: _Scene,
+) -> None:
+    train = await _stacked_train(last_resort_scene, 2)
+    entered, release = asyncio.Event(), asyncio.Event()
+    remote = FakeRemoteRunner(unreachable=True)
+    verifier = FakeVerifier(scripts={train.tip: hangs_until(release, entered=entered)})
+    clock = healthy_verify_clock()
+    queue: asyncio.Queue[Any] = asyncio.Queue()
+    lane = make_lane(
+        last_resort_scene.git_ops, queue, verifier=verifier, clock=clock, remote_runners=[remote],
+    )
+    lane.ensure_host_allocator(last_resort_scene.config)
+    lane.bench_unavailable_runner(remote.name, RunnerUnavailable('laptop is down'))
+    benched_at = clock.now()
+
+    async with running_lane(lane) as run:
+        await queue.put(train.request)
+        await wait_responsive(entered.wait(), label='train verify under way on local')
+        verifying_at = clock.now()
+        while_verifying = slot_states(lane).get('local')
+        release.set()
+        outcome = await run.outcome(train.request)
+        after_landing = slot_states(lane).get('local')
+
+    assert verifying_at - benched_at >= 600.0
+    assert while_verifying == 'busy'
+    assert outcome.status == 'done', outcome
+    assert after_landing == 'free'
+    assert verifier.verified == [train.tip]
+    assert remote.calls == []
