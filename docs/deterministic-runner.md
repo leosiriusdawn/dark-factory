@@ -427,6 +427,16 @@ back slots, and this run takes none. Each inline run is recorded in runs.db
 `task_results`, as a deterministic slot run is. Neither path emits an
 events.db `task_completed` row.
 
+The callback delivers a resume once, and can skip it: on an unreadable
+status, a live claimant or an unreadable re-read. The deterministic recon
+sweep then delivers it again on its next pass
+(`orchestrator/src/orchestrator/harness.py::Harness._redeliver_skipped_gate_resume`,
+task 15840), when the gate is still held, no record on the task is pending,
+and the newest own-role record's close ruled `resume`. The outcomes are those
+of a first delivery, so a gate that must still wait goes to `pending` behind
+its wait. `close_only`, a park and a dismissal still leave the gate blocked.
+Inline runs are serialised, so overlapping deliveries ask the human once.
+
 The two gate stamps end with the episode: fused-memory removes
 `gate_escalated_at` and `gate_escalated_preconditions` on any status write
 that enters or leaves `done`/`cancelled`
