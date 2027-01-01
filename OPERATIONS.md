@@ -2866,8 +2866,9 @@ queue scan, lane or seed. With every remote host quarantined or parked,
 this check, under `verify_host_policy`. Under the code default
 `prefer_local` the local slot is taken whenever it is free, so `remote_only`
 chains only when verifies overflow to a remote, even with the laptop idle.
-Pair it with `verify_host_policy: prefer_remote` if chains should normally
-run remotely. It is green-tier: a
+Pair it with `verify_host_policy: prefer_remote` or `local_last_resort` if
+chains should normally run remotely (see "Which host a merge verify takes"
+below). It is green-tier: a
 `reload_config` takes effect at the next dispatch. The motive: a project whose
 local tips run far longer than its remote ones (reify) keeps long tips off the
 warm lanes. The field is
@@ -4135,9 +4136,88 @@ the non-root figure. The ext4 reserve makes that smaller than root's `df`.
 It is distinct from `disk_footprint_gib`, the provision-time check that sums
 every project's footprint. Below the floor a host refuses each verify before
 building and is benched in the `disk` class (see "Reading a verify-host
-bench" below). While it is benched, every verify runs on the workstation.
+bench" below). While it is benched, its verifies go to the other hosts; when
+the workstation takes them is under "Which host a merge verify takes" below.
 Example values: reify on leo-laptop at least one `Cargo.lock` generation of
 test binaries, about 66 GiB; DF about 10 GiB.
+
+### Which host a merge verify takes (`verify_host_policy`)
+
+`verify_host_policy` decides which host the next merge verify leases:
+
+- **`prefer_local`** (the code default): the workstation when its slot is
+  free, else the first eligible remote.
+- **`prefer_remote`**: the first eligible remote, else the workstation.
+- **`local_last_resort`** (task 15764): the first eligible remote. The
+  workstation takes the verify only once no remote has been within reach for
+  `verify_host_local_last_resort_after_secs`; until then the verify waits.
+  The ruling behind it is item 3 of
+  `plans/merge-batches-phase2-decision-2026-12-31.md`.
+
+One remote within reach keeps the workstation back. This table is the rule's
+one home; the code is
+`orchestrator/src/orchestrator/verify_runner.py::HostAllocator.withholds_local`.
+
+| State of a remote | Keeps the workstation back | Why |
+|---|---|---|
+| free or busy | always | It can take the verify now, or will when the one it runs ends. |
+| benched `ru` or `skew` | for the grace, from its first bench since it last gave a verdict | Most such benches are short blips; one that outlasts the grace is an outage. |
+| benched `power` or `disk` | the same | A laptop on battery for hours, or a full disk, stops counting after one grace. |
+| benched `admission` | the same | About the time a newly admitted host needs to pass `ensure-gate`. |
+| benched `divergence` | the same | Only an operator brings it back, so it stops counting after one grace. |
+| PARKED (a cancel failed) | for the grace, from the failed cancel | It usually frees as soon as a probe finds it clean. |
+| draining | never | An operator is taking it out of service. |
+| benched, with no recorded start | never | A missing record may send work to the workstation, but must never stall the lane. |
+
+A bench that changes class keeps its first start time, except that a
+`divergence` bench is dated from the cross-check that made it. A readmission
+does not restart the grace by itself, because a probe does not show that the
+host can finish a verify: a host benched again before a queued request's verify
+gave a verdict on it still counts from its first bench. So a remote that
+answers `ssh true` but loses every verify holds the workstation back for about
+one grace, not for ever. After a verdict, or an operator clear, the next bench
+starts a new grace.
+
+**The grace.** `verify_host_local_last_resort_after_secs` defaults to 600.
+Without it, each bench of about a minute would start an hour-long workstation
+run. The cost is one wait: when every remote really is down, merges wait up
+to the grace once, and then run on the workstation. An orchestrator restart
+during the outage costs that wait again, because a restart forgets every
+bench. `0` removes the grace but still waits for a busy remote.
+
+**A request that waits.** In `get_merge_queue()` the workstation's slot reads
+`free` while the request reads `awaiting_verify` (another verify is in
+flight) or `awaiting_host` (none is). That is the policy at work, not a
+stuck lane. It is dispatched within 10 s of a remote becoming free or of the
+grace running out, and requests that arrive behind it can join its batch.
+
+**When the workstation did take one**, its `merge_verify` row has `runner`
+`local` and `runner_reason` `local_last_resort`.
+
+**Trains and idle-lane docs landings** follow the rule when they lease their
+host (`orchestrator/src/orchestrator/merge_lane/inline_host.py::lease_inline_host`).
+The merger is held while one waits. A docs landing's rows carry no
+`runner_reason`. An operator halt, or a restart drain's admission halt, ends
+either wait for a remote within one 10 s poll, and the request goes back to the
+queue with nothing verified: neither starts a verify under a halt. A halted
+docs landing takes the workstation slot before it goes back, so while that slot
+is held (by the drift check's local leg, say) it waits for it first. Cancelling a waiting
+train drops it, and stopping the lane ends it with the shutdown outcome.
+
+**Work that uses the workstation whatever the policy says:**
+
+- A train or a docs landing whose leased remote gives no verdict re-runs on
+  the workstation: waiting for another remote could repeat without end. It is
+  rare. Measured 2026-12-31: dark-factory had run no train since 2026-11-01,
+  and none of the 7 idle-lane docs landings on dark-factory and reify since
+  2026-12-22 ran on the workstation.
+- The land-time cross-check of a remote green, a parked gate's inline
+  re-verify, the culprit scans and the drift check's local leg: these do not
+  choose a host.
+
+Both keys are green tier, read at every decision: a `reload_config` reaches a
+request that is already waiting, and rollback is one reload to
+`prefer_remote`.
 
 ### Reading a verify-host bench (`quarantine_class`, task 6565)
 
@@ -4168,7 +4248,8 @@ as `quarantine_class` in the `get_merge_queue()` snapshot (with `kind`,
 - **`power`** (task 9050): reached, but its battery (BAT* only, never AC
   online) reads Discharging below `verify_host_battery.floor_percent`
   (default 40), checked on every reprobe sweep. It takes no new task or merge
-  verify, and work falls back to local; a verify already running there is
+  verify, and work goes to the other hosts (the workstation by "Which host a
+  merge verify takes" above); a verify already running there is
   not cancelled. It is readmitted at `readmit_percent` (default 60), or once
   Charging/Full at the floor or above. Every automatic readmission, `ru`,
   `skew` and `disk` included, passes the same check, so a host back on ssh but still low
@@ -4187,8 +4268,8 @@ as `quarantine_class` in the `get_merge_queue()` snapshot (with `kind`,
   Raised when the host's verify CLI refuses to start below its runner's
   `min_free_disk_gib` floor, when a remote merge verify's red bears a
   disk-full OS error, or when a remote task verify's red is classed
-  `disk_full`. It takes no new verify, and work falls back to local. Re-probed
-  by `orchestrator host-disk` through the gate; it is readmitted once free
+  `disk_full`. It takes no new verify, and work goes to the other hosts,
+  as under `power`. Re-probed by `orchestrator host-disk` through the gate; it is readmitted once free
   space is at least the runner's floor, then through the battery check like
   every automatic readmission. A skew bench is never downgraded to it. A disk
   bench is sticky when the host was last readmitted on a floor-0 reading on
@@ -4293,8 +4374,8 @@ that check (the same-commit re-run, the descendant-tip run) uses the same
 lane. A local run that passes first records its result. Then, still holding
 the local slot and the lease, it offers the commit it built to the warm base
 under the unchanged promote-by-need rule. Under `verify_host_policy`
-`prefer_remote` this is the warm base's promote source, because no landing
-verifies in `_merge-verify`; a landing verified there still promotes as
+`prefer_remote` or `local_last_resort` this is the warm base's promote
+source, because no landing verifies in `_merge-verify`; a landing verified there still promotes as
 before. A replayed, failing or held leg offers nothing. A busy lane
 (`MergeVerifyLeaseContended` or `MergeVerifyLeaseHeld` from the reset or the
 lease) holds the leg at INFO, and it stays owed. A `_merge-verify` with no
@@ -4894,8 +4975,8 @@ from, so dropping it rebuilds the base under the host's current host.toml:
 The next merge verify builds it cold, through `canon_run.py exec` (C12). On
 landing, reify's `scripts/refresh-warm-base.sh` refreshes
 `$REIFY_WARM_LANE_MOUNT/base/target` from it. Under `verify_host_policy`
-`prefer_remote` that next verify in `_merge-verify` is usually the drift
-check's local leg: it rebuilds `target/` cold and its pass refreshes the base
+`prefer_remote` or `local_last_resort` that next verify in `_merge-verify` is
+usually the drift check's local leg: it rebuilds `target/` cold and its pass refreshes the base
 (task 13703). To rebuild before the next
 merge, run reify's `scripts/seed-warm-base-initial.sh` between steps 2 and 3.
 

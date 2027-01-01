@@ -164,6 +164,7 @@ from orchestrator.merge_lane.gates import (
 from orchestrator.merge_lane.git_read import base_landed_or_none, second_parents
 from orchestrator.merge_lane.halt import AdmissionHalt, HaltKind, HaltState, OperatorHalt
 from orchestrator.merge_lane.host_quarantine import HostQuarantine
+from orchestrator.merge_lane.inline_host import lease_inline_host
 from orchestrator.merge_lane.intake import (
     MERGE_LANES,
     SUBMITTER_LANES,
@@ -295,8 +296,10 @@ from orchestrator.merge_lane.tested_tree import TestedTree
 from orchestrator.merge_lane.train_cancel import (
     TrainAbandoned,
     TrainAbandonPoint,
+    TrainHeldBack,
     TrainLandingWindow,
     TrainMergeAbandoned,
+    TrainMergeHeldBack,
     declared_train_refusal,
     train_cancel_cause,
 )
@@ -403,6 +406,7 @@ from orchestrator.verify import (
     run_scoped_verification,
 )
 from orchestrator.verify_cancel import elide_middle
+from orchestrator.verify_host_policy import merge_host_policy
 from orchestrator.verify_host_roster import HostPlan
 from orchestrator.verify_runner import (
     HostAllocator,
@@ -1181,6 +1185,7 @@ class _TrainMergeHost(_GateHost, Protocol):
     def halt_for_wip(self, reason: str) -> None: ...
     def unhalt_wip(self, reason: str | None = None) -> None: ...
     def operator_halt(self, reason: str, *, holder: str | None = None) -> None: ...
+    def holds_unstarted_trains(self) -> bool: ...
     def _abandon_outcome(self, task_id: str, count: int) -> MergeOutcome: ...
 
     # ── verify hosts ──────────────────────────────────────────────────────
@@ -3111,13 +3116,27 @@ class _TrainVerifyHost:
     async def acquire(
         cls, worker: _TrainMergeHost, req: GroupMergeRequest, merge_wt: Path,
     ) -> _TrainVerifyHost:
-        """Lease a host slot for *req* under the project's
-        ``verify_host_policy``, never waiting for one. No free slot leaves the
-        train unleased on local.
+        """Lease a host slot for *req* under the project's ``verify_host_policy``.
+
+        Only ``local_last_resort`` makes it wait, for a remote
+        (``inline_host.py::lease_inline_host``). A cancelled train leases
+        nothing and raises :class:`TrainMergeAbandoned`; one the lane holds
+        back (:meth:`SpeculativeMergeWorker.holds_unstarted_trains`) raises
+        :class:`TrainMergeHeldBack`. No free slot leaves the train unleased
+        on local.
         """
+        def may_not_verify() -> bool:
+            return req.result.cancelled() or worker.holds_unstarted_trains()
+
         allocator = worker.ensure_host_allocator(req.config)
         factory = functools.partial(placeholder_local_runner, merge_wt, req, worker._verifier)
-        lease = await allocator.acquire(factory, policy=req.config.verify_host_policy)
+        lease = await lease_inline_host(
+            allocator, factory, req.config, clock=worker._clock, give_up=may_not_verify,
+        )
+        if lease is None and req.result.cancelled():
+            raise TrainMergeAbandoned(TrainAbandonPoint.BEFORE_VERIFY)
+        if lease is None and worker.holds_unstarted_trains():
+            raise TrainMergeHeldBack
         return cls(worker, allocator, factory, lease, req)
 
     @property
@@ -3257,7 +3276,7 @@ def _train_abandoned(req: GroupMergeRequest, point: TrainAbandonPoint) -> TrainA
 async def _do_train_merge(
     worker: _TrainMergeHost,
     req: GroupMergeRequest,
-) -> MergeOutcome | TrainAbandoned:
+) -> MergeOutcome | TrainAbandoned | TrainHeldBack:
     """Atomic train-merge pipeline run by SpeculativeMergeWorker (typed by
     :class:`_TrainMergeHost`, the ``worker`` parameter's type above).
 
@@ -3349,7 +3368,8 @@ async def _do_train_merge(
         enforces the workspace-wide post-merge green gate (scenario 5).  It
         runs on a host leased from the worker's allocator under the project's
         ``verify_host_policy``, whatever the member count, or unleased on
-        local when no slot is free.  A transport fault on the
+        local when no slot is free; under ``local_last_resort`` it waits for
+        a remote while the policy withholds local.  A transport fault on the
         remote re-runs the verify on local and is never a derail.
     (e) CAS advance — :func:`_advance_train`'s bounded loop atomically
         updates the main ref, re-verifying a tip rebased onto a moved main
@@ -3363,10 +3383,13 @@ async def _do_train_merge(
     Abandonment checkpoints (task 7309).  A train whose result future was
     cancelled stops at the next checkpoint and returns :class:`TrainAbandoned` naming it: on
     entry, before any git work; after the merge and screen, before a verify
-    host is leased; during the verify, which races the cancel
+    host is leased or while the lease waits for one; during the verify, which races the cancel
     (:func:`_run_verify_reaped`); and before every CAS
     (:meth:`_TrainCasPorts.advance`).  Each reads ``req.result`` itself and
     removes the merge worktree it made; main never moves, and no member flips.
+    A halt or the lane's stop is heeded at one of them, the lease of the verify
+    host: the train has started no verify, and :class:`TrainHeldBack` is
+    returned.  A verify already running runs on to its verdict.
     """
     if req.result.cancelled():
         return _train_abandoned(req, TrainAbandonPoint.BEFORE_MERGE)
@@ -3563,6 +3586,9 @@ async def _do_train_merge(
         # The lease was released as aborted on the way out of the block.
         await git_ops.cleanup_merge_worktree(merge_wt)
         return _train_abandoned(req, abandoned.point)
+    except TrainMergeHeldBack:
+        await git_ops.cleanup_merge_worktree(merge_wt)
+        return TrainHeldBack()
     if train_advance.reverify_failure is not None:
         return _derail_on_train_verify_failure(
             event_store, req, train_advance.reverify_failure, started_monotonic=t0,
@@ -3712,8 +3738,16 @@ class _WorkerDocsLandingPorts:
         self._gates_unmeasured: tuple[GateId, ...] = ()
 
     async def lease_host(self) -> HostLease:
-        """The fastest free host by ``verify_host_policy``; only when none is free, the local host once free."""
-        lease = await self._allocator.acquire(self._local_factory(), policy=self._req.config.verify_host_policy)
+        """The fastest free host by ``verify_host_policy``; only when none is free, the local host once free.
+
+        Under ``local_last_resort`` it first waits for a remote while the
+        policy withholds local; a halt ends that wait.
+        """
+        with self._awaiting_host():
+            lease = await lease_inline_host(
+                self._allocator, self._local_factory(), self._req.config,
+                clock=self._worker._clock, give_up=self.halted,
+            )
         return lease if lease is not None else await self._local_when_free()
 
     async def fall_back_to_local(self, lease: HostLease, exc: RunnerUnavailable) -> HostLease:
@@ -3726,10 +3760,15 @@ class _WorkerDocsLandingPorts:
         return functools.partial(placeholder_local_runner, self._req.worktree, self._req, self._worker._verifier)
 
     async def _local_when_free(self) -> HostLease:
-        """The local host, waited for while the snapshot reads this request 'awaiting_host'."""
+        with self._awaiting_host():
+            return await self._allocator.acquire_local_when_free(self._local_factory())
+
+    @contextlib.contextmanager
+    def _awaiting_host(self) -> Iterator[None]:
+        """While it is open, the snapshot reads this request 'awaiting_host'."""
         self._worker._docs_awaiting_host = self._req.request_id
         try:
-            return await self._allocator.acquire_local_when_free(self._local_factory())
+            yield
         finally:
             self._worker._docs_awaiting_host = None
 
@@ -4475,7 +4514,7 @@ dynamic-current-state helper :meth:`SpeculativeMergeWorker._note_requeue`
 rather than a hardcoded *from_state*, so a registered item legally lands back
 at QUEUED regardless of which of the two states it was requeued from. Task
 5371 adds MERGING -> QUEUED for the third: a train the merger dequeued but
-whose verify an admission halt forbids it to start
+whose verify a halt forbids it to start
 (``SpeculativeMergeWorker._stand_down_train``).
 
 kappa also adds the DISPATCHING <-> MERGING pair for the dispatch-time
@@ -5300,7 +5339,7 @@ class SpeculativeMergeWorker:
         # None until built from a config: by the harness at worker start
         # (ensure_host_allocator, task 6670), or else by the first MergeRequest.
         self._host_allocator: HostAllocator | None = None
-        # The docs-lane request whose landing waits for the local verify host, shown as awaiting_host.
+        # The docs-lane request whose landing waits for a verify host, shown as awaiting_host.
         self._docs_awaiting_host: str | None = None
         # Tests supply verify hosts here; production builds them from config.
         self._remote_runners: tuple[VerifyRunner, ...] | None = (
@@ -5770,7 +5809,7 @@ class SpeculativeMergeWorker:
         self-requeue, the operator-halt mid-verify abort, the dead-verify
         no-progress abort, the ``MergeVerifyLeaseContended`` defer, the
         pre-dispatch operator/admission halt in :meth:`VerifyDispatcher.dispatch`, the
-        admission-halted declared train in :meth:`_stand_down_train` (task 5371),
+        declared train a halt held back in :meth:`_stand_down_train` (task 5371),
         the docs-lane request a halt held in :meth:`_hold_docs_request` or that
         was not docs-only in :meth:`_return_docs_request` (task 10996), those
         three being the MERGING -> QUEUED callers, a gate-rebased head
@@ -9326,7 +9365,7 @@ class SpeculativeMergeWorker:
         State values: queued, merging, awaiting_host, awaiting_verify,
           dispatching, verifying, passthrough, gate_reverify, finalizing.
           awaiting_host also marks a docs-lane request whose landing waits
-          for the local verify host (task 10996).
+          for a verify host (tasks 10996 and 15764).
           A request still waiting for the merger whose outcome is already
           decided (its future resolved or cancelled) is never listed.
           (task 2435 kappa-b: 'remerging' collapsed into 'merging' now that
@@ -10717,7 +10756,7 @@ class SpeculativeMergeWorker:
     def _note_verify_completed(
         self, out: object, entry_slot: InflightEntrySlot | None, lease: HostLease | None,
     ) -> None:
-        """Add a verify that ran to a verdict to its host's duration window.
+        """Add a verify that ran to a verdict to its host's duration window, and note that its host gave one.
 
         *out* is whatever the verify task returned; only a low-disk
         ``verify_skipped`` outcome is left out, because it ran no verify.
@@ -10727,6 +10766,7 @@ class SpeculativeMergeWorker:
             return
         if isinstance(out, MergeOutcome) and out.verify_skipped:
             return
+        self._host_quarantine.note_verdict(lease.name)
         self._verify_durations.record(
             lease.name, (self._clock.now() - entry.started_at) * 1000,
         )
@@ -10968,6 +11008,10 @@ class SpeculativeMergeWorker:
         """Whether a halt holds new work (a docs landing, a drift leg): the operator halt or the restart drain's admission halt."""
         return self.is_operator_halted or self.is_admission_halted
 
+    def holds_unstarted_trains(self) -> bool:
+        """Whether a train that has not started its verify must not start it: a halt holds new work, or the lane is stopping."""
+        return not self._running or self._new_work_halted()
+
     def _hold_docs_request(self, req: MergeRequest) -> None:
         """Requeue docs-lane *req*, whose landing a halt held before main advanced, in the docs lane."""
         logger.warning('Task %s: a halt held its docs-lane landing; requeued in the docs lane', req.task_id)
@@ -10999,17 +11043,16 @@ class SpeculativeMergeWorker:
         Stopping: nothing is done here, because :meth:`_merger_loop`'s outer
         finally resolves the train, still MERGING, as shutdown-blocked and
         retires it via :meth:`_end_merging_requests` (tasks 12944, 7494).
-        Admission halted: the train is stood down (:meth:`_stand_down_train`).
+        Halted: the train is stood down (:meth:`_stand_down_train`).
         """
-        if not self._running:
-            return True
-        if self.is_admission_halted:
+        if not self.holds_unstarted_trains():
+            return False
+        if self._running:
             self._stand_down_train(req)
-            return True
-        return False
+        return True
 
     def _stand_down_train(self, req: GroupMergeRequest) -> None:
-        """Requeue a dequeued train before its verify starts, under an admission halt (task 5371).
+        """Requeue a dequeued train before its verify starts, under a halt (task 5371).
 
         A train verifies inline, past the pick-time gate, so this is its own
         gate. Its tip workflow awaits it within one process
@@ -11020,17 +11063,21 @@ class SpeculativeMergeWorker:
         self._speculation_controller.on_abort()
         self._drift_base.pop(req.request_id, None)
         logger.warning(
-            'Train %s: admission halted before its verify started; requeued', req.train_id,
+            'Train %s: a halt held it back before its verify started; requeued', req.train_id,
         )
         self._requeue_request(req)
 
     async def _merge_and_hand_on_train(
         self, req: GroupMergeRequest, actual_main: str, t0: float,
-    ) -> None:
+    ) -> GroupMergeRequest | None:
         """Run the dequeued train *req*'s merge and hand its outcome to the verifier.
 
         A train whose result future was cancelled (:class:`TrainAbandoned`) is dropped
-        instead.  The caller leaves the train's landing window once this returns
+        instead, and one held back before its verify (:class:`TrainHeldBack`) is
+        stood down.  Returns the request the merger still holds: *req*, still
+        MERGING, when it was held back in a lane that is stopping, else None.
+
+        The caller leaves the train's landing window once this returns
         or raises, so the train is never cancellable between a landed CAS and
         its outcome's handover.
         """
@@ -11039,7 +11086,14 @@ class SpeculativeMergeWorker:
             # An operator cancelled it (task 7309): nothing landed and nothing
             # awaits an outcome.
             self._drop_abandoned(req)
-            return
+            return None
+        if isinstance(outcome, TrainHeldBack):
+            # Not re-asked of the halt: it can be lifted while the merge
+            # worktree is removed, and the train still has to be requeued.
+            if not self._running:
+                return req
+            self._stand_down_train(req)
+            return None
         _train_decided_item = DecidedItem(
             request=req,
             base_sha=actual_main, speculative=False,
@@ -11055,6 +11109,7 @@ class SpeculativeMergeWorker:
             req.request_id, ItemLifecycleState.MERGING,
             ItemLifecycleState.AWAITING_VERIFY, live_obj=_train_decided_item,
         )
+        return None
 
     async def _await_unadvanced_predecessor(
         self, train_id: str, *, abandoned: asyncio.Future[Any] | None = None,
@@ -11096,9 +11151,8 @@ class SpeculativeMergeWorker:
         t_wait = self._clock.monotonic()
         deadline = t_wait + timeout
         while (
-            self._running
+            not self.holds_unstarted_trains()
             and self._still_unadvanced(pred)
-            and not self.is_admission_halted
             and not (abandoned is not None and abandoned.cancelled())
             and self._clock.monotonic() < deadline
         ):
@@ -11126,10 +11180,8 @@ class SpeculativeMergeWorker:
     ) -> None:
         if cancelled:
             logger.info('Train %s: cancelled while parked behind %s', train_id, pred.task_id)
-        elif not self._running:
-            logger.info('Train %s: lane stopping while parked behind %s', train_id, pred.task_id)
-        elif self.is_admission_halted:
-            logger.info('Train %s: admission halted while parked behind %s', train_id, pred.task_id)
+        elif self.holds_unstarted_trains():
+            logger.info('Train %s: a halt or a stop ended its park behind %s', train_id, pred.task_id)
         elif pred.result.done():
             logger.info(
                 'Train %s: predecessor %s finalized after %.1fs — proceeding',
@@ -11306,12 +11358,11 @@ class SpeculativeMergeWorker:
                             # the finally's MERGING gate passes over it.
                             continue
                         try:
-                            await self._merge_and_hand_on_train(req, actual_main, t0)
+                            merging = await self._merge_and_hand_on_train(req, actual_main, t0)
                         finally:
-                            # The train is out of MERGING, or dropped: its
-                            # outcome is decided (task 7309).
+                            # No CAS of this train is left unreported: its
+                            # outcome is handed on, or none was reached (task 7309).
                             self._train_landing.leave(req.request_id)
-                        merging = None
                         continue
 
                     # ── Docs lane, idle: lands alone on the main tip (task 10996),
@@ -11564,8 +11615,9 @@ class SpeculativeMergeWorker:
                     # this iteration awaits (task 7494).  Every hand-off above
                     # clears `merging` the same way, since a `continue` once
                     # `_running` is False leaves the loop without passing its
-                    # top; only a train held back for stopping keeps it, still
-                    # MERGING, for the outer finally to end.
+                    # top; only a train held back for stopping, before its merge
+                    # or at its host lease, keeps it, still MERGING, for the
+                    # outer finally to end.
                     merging = None
 
                     decided_base = await self._await_dispatch_decision(req) if held else None
@@ -12166,7 +12218,9 @@ class SpeculativeMergeWorker:
                         if (
                             self._running_head_task() is not None
                             and self._host_allocator is not None
-                            and self._host_allocator.free_host_count() > 0
+                            and self._host_allocator.free_host_count(
+                                policy=merge_host_policy(self._inflight[0].item.request.config),
+                            ) > 0
                         ):
                             # Persistent getter (never cancelled mid-race → no lost
                             # item) raced against the running verify tasks.
@@ -12349,8 +12403,9 @@ class SpeculativeMergeWorker:
                 # and the fill loop stops after one entry, preserving the
                 # SINGLE-HOST serial degeneracy documented in this method's
                 # docstring.
-                allocator = self._ensure_host_allocator(entry.item.request.config)
-                if allocator.free_host_count() == 0:
+                config = entry.item.request.config
+                allocator = self._ensure_host_allocator(config)
+                if allocator.free_host_count(policy=merge_host_policy(config)) == 0:
                     fill_done = True
                     break
 
@@ -12668,7 +12723,7 @@ class SpeculativeMergeWorker:
             )
             if next(iter(self._inflight), None) is not head:
                 return True
-            if not task.done() and self._dispatch_opportunity_exists():
+            if not task.done() and self._dispatch_opportunity_exists(head.item.request.config):
                 return True
         return False
 
@@ -12699,20 +12754,20 @@ class SpeculativeMergeWorker:
                 self._stop_requested.is_set()
                 or not self._intake.has_pending_redispatch
                 or not self._verifier_queue.empty()
-                or self._dispatch_opportunity_exists()
+                or self._dispatch_opportunity_exists(self._intake.pending_redispatch()[0].request.config)
             ):
                 return
 
-    def _dispatch_opportunity_exists(self) -> bool:
+    def _dispatch_opportunity_exists(self, config: OrchestratorConfig) -> bool:
         """True when DISPATCH-FILL could start a verify now: stop() has not been
-        requested, an acquirable host is free and an item is ready for it (a
+        requested, *config*'s host policy has a host free and an item is ready for it (a
         None sentinel counts; the fill's sentinel path handles it)."""
         allocator = self._host_allocator
         getter = self._pending_verifier_get
         item_ready = (
             getter.done() if getter is not None else not self._verifier_queue.empty()
         )
-        host_free = allocator is None or allocator.free_host_count() > 0
+        host_free = allocator is None or allocator.free_host_count(policy=merge_host_policy(config)) > 0
         return (
             not self._stop_requested.is_set()
             and host_free

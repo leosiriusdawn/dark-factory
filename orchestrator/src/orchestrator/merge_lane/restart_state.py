@@ -139,7 +139,7 @@ ENTRIES: Entries = (
         '_unreachable_escalate_after_secs', '_verify_hosts'), WIRED),
     *_held('host_quarantine.py', 'HostQuarantine', (
         '_disk_probes_without_a_floor', '_divergence_benched', '_reprobe_last_info', '_runner_quarantine',
-        '_runner_unavailable', '_skew_benches', '_unresolved_cancels'), HOSTS),
+        '_runner_unavailable', '_skew_benches', '_unproven_since', '_unresolved_cancels'), HOSTS),
     *_held('host_quarantine.py', 'HostQuarantine', ('_draining_since',), OBSERVED),
     *_held('host_quarantine.py', 'HostQuarantine', ('_last_gate_reap_at',), PROCESS),
     *_held('host_quarantine.py', 'HostQuarantine', ('_gate_reaper_watch',), COMPONENT),
@@ -325,8 +325,10 @@ ENTRIES: Entries = (
         '_resume_signal', '_loop_restart_times', '_live_loops', '_loops_finished', '_supervisor_halted',
         '_supervisor_halt_reason'), LOOPS),
     *_held('worker.py', 'SpeculativeMergeWorker', ('auto_heal_registry',), MAIN_HEALTH),
-    *entries_for(VERIFY_RUNNER, 'HostAllocator', ('_local_name', '_on_dropped'), WIRED),
+    *entries_for(VERIFY_RUNNER, 'HostAllocator', (
+        '_local_name', '_on_dropped', '_now', '_outage_since'), WIRED),
     *entries_for(VERIFY_RUNNER, 'HostAllocator', ('_remote_runners',), HOST_MEMBERSHIP),
     *entries_for(VERIFY_RUNNER, 'HostAllocator', ('_draining',), RETIRING),
-    *entries_for(VERIFY_RUNNER, 'HostAllocator', ('_slots', '_claimants', '_handed_over', '_quarantine', '_park_epoch'), HOSTS),
+    *entries_for(VERIFY_RUNNER, 'HostAllocator', (
+        '_slots', '_claimants', '_handed_over', '_quarantine', '_park_epoch', '_parked_at'), HOSTS),
 )

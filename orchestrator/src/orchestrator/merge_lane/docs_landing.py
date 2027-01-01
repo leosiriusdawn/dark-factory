@@ -6,7 +6,9 @@ gate on whatever host it leases (task 14035). One picked while the lane is idle
 lands here, alone on the main tip, through its own CAS (task 10996).
 
 On the idle route the request holds the host it leased for the whole landing:
-the fastest free host by ``verify_host_policy``, else the local host once free.
+the fastest free host by ``verify_host_policy``, else the local host once free;
+under ``local_last_resort`` it first waits for a remote while the policy
+withholds the local host (``inline_host.py``).
 A narrow gate's checks run there, its plan riding the wire spec to a remote
 (task 14033); a remote that gives no usable verdict is swapped for the local
 host once. The request merges onto the main tip and runs the docs checks only
@@ -107,7 +109,9 @@ class DocsLandingPorts(Protocol):
     async def lease_host(self) -> HostLease:
         """The fastest free host by ``verify_host_policy``, else the local host once free.
 
-        ``verify_runner.py::HostAllocator.acquire``, then ``acquire_local_when_free``.
+        ``inline_host.py::lease_inline_host``, which waits only while ``local_last_resort``
+        withholds the local host and no halt is in force, then
+        ``verify_runner.py::HostAllocator.acquire_local_when_free``.
         """
         ...
 

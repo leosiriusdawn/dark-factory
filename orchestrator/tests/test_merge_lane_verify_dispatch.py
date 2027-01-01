@@ -388,7 +388,7 @@ class _Hosts:
         self.acquired: list[HostLease] = []
         self.released: list[HostLease] = []
 
-    def free_host_count(self) -> int:
+    def free_host_count(self, *, policy: Any) -> int:
         return self.free
 
     async def acquire(self, local_factory: Any, *, policy: Any = None) -> HostLease | None:

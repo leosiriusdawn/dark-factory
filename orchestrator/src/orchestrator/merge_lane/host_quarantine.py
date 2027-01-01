@@ -226,6 +226,9 @@ class HostQuarantine:
         # lockstep with the tracker entry by _record_runner_recovered, so it
         # cannot outlive the episode it describes.
         self._reprobe_last_info: dict[str, tuple[float, int, int]] = {}
+        # When a re-admitted host first left the pool, kept until it gives a
+        # verdict (:meth:`note_verdict`): a probe does not show it can verify.
+        self._unproven_since: dict[str, float] = {}
         # Skew benches opened per (host, deployed sha) across tracker episodes
         # (task 6565, design D6).  A readmit pops the tracker entry, so the
         # count that makes a host's second skew bench sticky lives here.
@@ -257,9 +260,12 @@ class HostQuarantine:
         quarantines then share one source of truth, and a bench here stops
         ``acquire_remote`` handing the host out with no allocator rebuild.
         A host the allocator drops is forgotten here (:meth:`_forget_dropped_host`).
+        The allocator also gets this lane's clock and the date each benched
+        host's outage began, which ``local_last_resort`` ages it by.
         """
         return factory(
             list(remotes), quarantine=self._runner_quarantine, on_dropped=self._forget_dropped_host,
+            now=self._clock.now, outage_since=self._outage_since,
         )
 
     def remote_runners_from(self, config: OrchestratorConfig, cwd: Path) -> list:
@@ -385,7 +391,7 @@ class HostQuarantine:
         """The allocator's ``on_dropped`` hook: forget every lane record of *runner*'s host and close its alarms.
 
         A dropped host is no longer managed, so its tracker entry, divergence
-        bench, skew count, floor-0 disk probe, still-down throttle and gate-reaper
+        bench, unproven date, skew count, floor-0 disk probe, still-down throttle and gate-reaper
         track would describe nothing; it leaves the shared quarantine set too.
         Its open bench and gate-reaper alarms are resolved on evidence ``host_retired``.
         One fact outlives it: a request whose cancel failed may still run there,
@@ -396,6 +402,7 @@ class HostQuarantine:
             self._unresolved_cancels[name] = runner.cancelled_request_id
         since = self._draining_since.pop(name, None)
         self._runner_unavailable.pop(name, None)
+        self._unproven_since.pop(name, None)
         self._reprobe_last_info.pop(name, None)
         self._divergence_benched.pop(name, None)
         self._runner_quarantine.discard(name)
@@ -915,6 +922,21 @@ class HostQuarantine:
             return entry.to_wire(now)
         return UNTRACKED_HOST_WIRE
 
+    def note_verdict(self, name: str) -> None:
+        """Host *name* ran a verify to a verdict, so its next bench is dated afresh."""
+        self._unproven_since.pop(name, None)
+
+    def _outage_since(self, name: str) -> float | None:
+        """When benched *name* was first benched since it last gave a verdict; None when this lane has no date.
+
+        That is the open bench's start, or an earlier bench's when *name* was
+        re-admitted since and lost the pool again before giving a verdict:
+        else a host that answers every probe and loses every verify would
+        never age past ``local_last_resort``'s grace.
+        """
+        benched_at = self._bench_wire(name, self._clock.now())['unavailable_since']
+        return self._unproven_since.get(name, benched_at)
+
     def _quarantine_class_of(self, name: str, *, benched: bool) -> str | None:
         """*name*'s quarantine class: the one home of the snapshot's and the clear's reading.
 
@@ -1405,7 +1427,8 @@ class HostQuarantine:
         it after a passing :meth:`probe_host`, and keeps the per-(host, sha)
         skew count that makes the next skew bench sticky;
         :meth:`clear` (the operator clear) calls it without a
-        probe and then resets that count, as a restart does.  A readmission
+        probe and then resets that count, as a restart does.  The host's first
+        date out of the pool outlives the readmission until :meth:`note_verdict`.  A readmission
         then calls the harness's ``on_host_readmitted`` hook, fault-isolated,
         so the task pool re-offers the host (task 6670).  A verdict-divergence
         bench is readmitted only on ``OPERATOR_CLEAR`` evidence (task 5291),
@@ -1423,7 +1446,9 @@ class HostQuarantine:
             return False
         self._divergence_benched.pop(name, None)
         entry = self._runner_unavailable.get(name)
-        downtime_s = now - entry.first_unavailable_at if entry is not None else 0.0
+        since = now if entry is None else entry.first_unavailable_at
+        self._unproven_since.setdefault(name, since)
+        downtime_s = now - since
         self._record_runner_recovered(name)
         _clear_verify_host_unreachable(
             self._escalation_queue(), self._event_store(), name,
@@ -1464,7 +1489,8 @@ class HostQuarantine:
         and re-enabling a host is no way round that probe.  An 'admission' bench
         also needs ensure-gate to pass.  Like a restart, a clear resets the
         host's skew count, so its next skew bench is a first one again
-        (design D6: sticky lasts until a restart or an operator clear).
+        (design D6: sticky lasts until a restart or an operator clear), and
+        its next bench is dated afresh.
 
         Returns ``{host, cleared, quarantine_class, was_sticky, bench_reason,
         benched_since}`` plus ``reason`` when nothing was cleared.
@@ -1499,6 +1525,7 @@ class HostQuarantine:
         )
         if refusal is not None:
             return {**result, 'reason': refusal.value}
+        self._unproven_since.pop(name, None)
         self._skew_benches.pop((name, self._deployed_code_sha()), None)
         self._disk_probes_without_a_floor.discard((name, self._deployed_code_sha()))
         return {**result, 'cleared': True}

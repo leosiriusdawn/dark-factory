@@ -32,9 +32,10 @@ from orchestrator.env_probe_seam import EnvProbeSeam
 from orchestrator.event_store import EventStore, EventType
 from orchestrator.host_disk import HostDiskReading
 from orchestrator.merge_lane.host_quarantine import HostQuarantine
-from orchestrator.merge_lane.types import RecoveryEvidence
+from orchestrator.merge_lane.types import BenchKind, RecoveryEvidence
 from orchestrator.merge_verify_facts import RunnerReason
 from orchestrator.remote_gate import ReapStamp, RunnerUnavailableKind
+from orchestrator.verify_host_policy import LocalLastResort
 from orchestrator.verify_host_roster import HostPlan, plan_host_changes
 from orchestrator.verify_hosts import HostPool
 from orchestrator.verify_runner import HostAllocator, RemoteRunner, RunnerUnavailable
@@ -1674,3 +1675,124 @@ def test_a_bench_before_any_allocator_is_built_is_still_recorded(scene: _Scene) 
 
     assert scene.quarantine.unavailability('nowhere') is not None
     assert scene.events.of(EventType.verify_host_bench_ignored) == []
+
+
+# ---------------------------------------------------------------------------
+# 15764: how long a benched host keeps the workstation back under local_last_resort
+# ---------------------------------------------------------------------------
+
+_LAST_RESORT = LocalLastResort(after_secs=600.0)
+_A_MOMENT = 1.0
+
+
+async def _workstation_grant(scene: _Scene) -> RunnerReason | None:
+    """Why local_last_resort gives out the workstation now, None while it waits; the slot is given back."""
+    assert isinstance(scene.allocator, HostAllocator)
+    lease = await scene.allocator.acquire(_local_runner, policy=_LAST_RESORT)
+    if lease is None:
+        return None
+    assert lease.is_local, lease
+    await scene.allocator.release(lease)
+    return lease.reason
+
+
+async def _assert_grace_ends_in(scene: _Scene, secs: float) -> None:
+    scene.clock.time += secs - _A_MOMENT
+    assert await _workstation_grant(scene) is None
+    scene.clock.time += _A_MOMENT
+    assert await _workstation_grant(scene) is RunnerReason.LOCAL_LAST_RESORT
+
+
+def _bench_as(scene: _Scene, kind: BenchKind, *, host: str = _HOST) -> None:
+    scene.quarantine.quarantine_unreachable(host, 'boom', scene.clock.now(), kind=kind)
+
+
+@pytest.mark.parametrize('kind', ['transport', 'gate', 'host_disk_pressure', 'power', 'admission'])
+@pytest.mark.asyncio
+async def test_a_bench_of_every_class_keeps_the_workstation_back_for_the_grace(
+    scene: _Scene, kind: BenchKind,
+) -> None:
+    _bench_as(scene, kind)
+
+    await _assert_grace_ends_in(scene, 600.0)
+
+
+@pytest.mark.asyncio
+async def test_a_divergence_bench_keeps_the_workstation_back_for_the_grace(scene: _Scene) -> None:
+    scene.quarantine.quarantine_divergent(_HOST, _DIVERGENCE)
+
+    await _assert_grace_ends_in(scene, 600.0)
+
+
+@pytest.mark.asyncio
+async def test_a_bench_that_changes_class_keeps_its_first_date(scene: _Scene) -> None:
+    _bench_as(scene, 'transport')
+    scene.clock.time += 400.0
+    _bench_as(scene, 'power')
+
+    await _assert_grace_ends_in(scene, 200.0)
+
+
+async def _bench_and_readmit(scene: _Scene, *, out_for: float) -> None:
+    scene.bench()
+    await scene.sweep(advance=out_for)
+    assert not scene.quarantine.is_quarantined(_HOST), 'precondition: the sweep re-admitted it'
+
+
+@pytest.mark.defect('review:15764:abf3479d5366')
+@pytest.mark.asyncio
+async def test_a_host_benched_again_before_it_gave_a_verdict_keeps_its_first_date(scene: _Scene) -> None:
+    await _bench_and_readmit(scene, out_for=120.0)
+    await _bench_and_readmit(scene, out_for=120.0)
+    scene.bench()
+
+    await _assert_grace_ends_in(scene, 360.0)
+
+
+@pytest.mark.asyncio
+async def test_a_verdict_between_two_benches_gives_the_second_a_fresh_grace(scene: _Scene) -> None:
+    await _bench_and_readmit(scene, out_for=500.0)
+    scene.quarantine.note_verdict(_HOST)
+    scene.bench()
+
+    await _assert_grace_ends_in(scene, 600.0)
+
+
+@pytest.mark.asyncio
+async def test_a_verdict_from_a_host_benched_while_it_verified_dates_it_from_that_bench(scene: _Scene) -> None:
+    await _bench_and_readmit(scene, out_for=500.0)
+    _bench_as(scene, 'power')
+    scene.clock.time += 100.0
+    scene.quarantine.note_verdict(_HOST)
+
+    await _assert_grace_ends_in(scene, 500.0)
+
+
+@pytest.mark.asyncio
+async def test_an_operator_clear_gives_the_next_bench_a_fresh_grace(scene: _Scene) -> None:
+    await _bench_and_readmit(scene, out_for=500.0)
+    scene.bench()
+    assert (await scene.quarantine.clear(_HOST))['cleared'] is True
+    scene.bench()
+
+    await _assert_grace_ends_in(scene, 600.0)
+
+
+@pytest.mark.asyncio
+async def test_a_laptop_out_for_hours_stops_counting_but_a_fresh_bench_beside_it_does_not(
+    tmp_path: Path,
+) -> None:
+    scene = _Scene(tmp_path, hosts=(_HOST, _OTHER))
+    _bench_as(scene, 'power')
+    scene.clock.time += 4 * 3600.0
+    scene.bench(host=_OTHER)
+    scene.clock.time += 60.0
+
+    await _assert_grace_ends_in(scene, 540.0)
+
+
+@pytest.mark.asyncio
+async def test_a_host_held_from_an_injected_set_never_keeps_the_workstation_back(tmp_path: Path) -> None:
+    scene = _Scene(tmp_path, shared_set={_HOST})
+
+    assert await _workstation_grant(scene) is RunnerReason.LOCAL_LAST_RESORT

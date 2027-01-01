@@ -289,7 +289,7 @@ async def test_in_flight_follower_of_a_carried_head_is_not_cascaded(tmp_path: Pa
         follower_release.set()
         head_outcome = await run.outcome(head)
         follower_outcome = await run.outcome(follower)
-        hosts_free_after_both_landed = allocator.free_host_count()
+        hosts_free_after_both_landed = allocator.free_host_count(policy='prefer_remote')
 
     assert head_outcome.status == 'done', head_outcome
     assert head_outcome.merge_sha == head_merge_commit

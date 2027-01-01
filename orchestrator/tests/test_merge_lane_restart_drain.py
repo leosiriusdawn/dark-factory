@@ -396,6 +396,44 @@ async def test_a_train_parked_behind_its_predecessor_does_not_start_its_verify_u
     assert verifier.verified.count(_MEMBERS[-1]) == 1
 
 
+async def test_an_operator_halt_sends_a_parked_train_back_before_it_merges(scene: _Scene) -> None:
+    """The operator-halt twin of R1. That halt requeues the predecessor, which
+    ends the train's park, so the gate after the park must hold the train."""
+    release_pred = asyncio.Event()
+    verifier = FakeVerifier(scripts={'pred': hangs_until(release_pred)})
+    queue: asyncio.Queue[Any] = asyncio.Queue()
+    # The production clock, as for R1: the train parks behind its predecessor.
+    lane = MergeLane(scene.git_ops, queue, verifier=verifier)
+    pred = await _request(scene, 'pred')
+    train = await _stacked_train(scene)
+
+    async with running_lane(lane) as run:
+        await queue.put(pred)
+        await wait_responsive(verifier.await_entry(1), label='predecessor verify under way')
+        await queue.put(train)
+        await wait_responsive(
+            _until(lambda: _state(lane, train) == 'merging'),
+            label='train dequeued and parked behind its predecessor',
+        )
+
+        lane.operator_halt('main broke')
+        await wait_responsive(
+            _until(lambda: _state(lane, train) != 'merging'),
+            label='train no longer merging',
+        )
+        assert _state(lane, train) == 'queued'
+        train.status_check.assert_not_awaited()
+        assert verifier.verified.count(_MEMBERS[-1]) == 0
+
+        release_pred.set()
+        lane.unhalt_all_lanes()
+        pred_outcome = await run.outcome(pred)
+        train_outcome = await run.outcome(train)
+
+    assert pred_outcome.status == 'done', pred_outcome
+    assert train_outcome.status == 'done', train_outcome
+
+
 async def test_a_stop_starts_no_train_parked_behind_its_predecessor(scene: _Scene) -> None:
     """The stop() twin of R1: a train parked behind its predecessor when the
     lane stops is resolved with the shutdown outcome, never merged."""

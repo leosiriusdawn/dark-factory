@@ -1,0 +1,24 @@
+{
+  "task_id": "15764",
+  "reason": "Net-additive: under verify_host_policy local_last_resort a merger-inline verify waits for a remote. The wait loop is the new module merge_lane/inline_host.py (cognitive 7), shared by trains and idle-lane docs landings; _TrainVerifyHost.acquire gains one check (0 -> 2) that drops a train cancelled during that wait instead of verifying it.",
+  "measures": [
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/worker.py",
+      "baseline": 1405,
+      "current": 1407
+    },
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/worker.py::_TrainVerifyHost::acquire",
+      "baseline": 0,
+      "current": 2
+    },
+    {
+      "measure": "total:cognitive",
+      "key": "<cluster>",
+      "baseline": 7144,
+      "current": 7153
+    }
+  ]
+}

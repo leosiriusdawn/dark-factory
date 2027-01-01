@@ -728,7 +728,7 @@ class TestFinalizeHeadErrorChokepoint:
             """
 
             @staticmethod
-            def free_host_count() -> int:
+            def free_host_count(*, policy: Any) -> int:
                 return 0
 
         worker._ensure_host_allocator = (  # type: ignore[method-assign]
@@ -821,7 +821,7 @@ class TestFinalizeHeadErrorChokepoint:
             """
 
             @staticmethod
-            def free_host_count() -> int:
+            def free_host_count(*, policy: Any) -> int:
                 return 0
 
         worker._ensure_host_allocator = (  # type: ignore[method-assign]

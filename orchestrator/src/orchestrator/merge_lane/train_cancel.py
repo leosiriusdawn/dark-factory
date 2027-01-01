@@ -1,9 +1,12 @@
-"""When an operator may cancel a declared merge train, and how its merge says where it stopped (task 7309).
+"""When an operator may cancel a declared merge train, and how a train's merge says it ended undecided.
 
 A declared train is cancellable while it is queued, or merging before its CAS.
 From its first CAS until its outcome is delivered, a cancel could abandon a
 merge that still lands, so it is refused as a finalize window.  A cancelled
-train's merge stops at the next checkpoint and reports which one.
+train's merge stops at the next checkpoint and reports which one (task 7309).
+
+A train that a halt or the lane's stop keeps from starting its verify is held
+back instead: nothing cancelled it, so its waiter still expects an outcome.
 """
 from __future__ import annotations
 
@@ -84,6 +87,18 @@ class TrainMergeAbandoned(Exception):
     def __init__(self, point: TrainAbandonPoint) -> None:
         super().__init__(f'merge train abandoned {point.value}')
         self.point = point
+
+
+@dataclass(frozen=True)
+class TrainHeldBack:
+    """What ``worker.py::_do_train_merge`` returns for a train a halt or a stop kept from starting its verify."""
+
+
+class TrainMergeHeldBack(Exception):
+    """Raised where a train would lease its verify host, when a halt or a stop forbids the verify.
+
+    ``worker.py::_do_train_merge`` converts it to :class:`TrainHeldBack`.
+    """
 
 
 def train_cancel_cause(result: asyncio.Future[Any]) -> str:

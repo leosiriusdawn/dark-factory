@@ -41,6 +41,7 @@ import dataclasses
 import errno
 import json
 import logging
+import math
 import os
 import posixpath
 import shlex
@@ -74,7 +75,6 @@ from orchestrator.config import (
     EnvProbeConfig,
     ModuleConfig,
     VerifyCacheConfig,
-    VerifyHostPolicy,
 )
 from orchestrator.deployed_sha import DeployedSha, resolve_code_checkout
 from orchestrator.drift_conclusion import (
@@ -177,6 +177,7 @@ from orchestrator.verify_categories import (
     _assert_sentinels_disjoint,
 )
 from orchestrator.verify_evidence import verify_event_fields
+from orchestrator.verify_host_policy import LocalLastResort, MergeHostPolicy
 from orchestrator.verify_spec_shared import (
     VerifyCommand,
     apply_spec_to_host_config,
@@ -5103,6 +5104,10 @@ def _with_reason(lease: HostLease | None, reason: RunnerReason) -> HostLease | N
     return None if lease is None else dataclasses.replace(lease, reason=reason)
 
 
+def _no_outage_date(name: str) -> float | None:
+    return None
+
+
 class HostRetired(Exception):
     """The verify host a claimant waited on was retired from the allocator (task 11735)."""
 
@@ -5136,7 +5141,13 @@ class HostAllocator:
     ``'prefer_local'`` — the default, and β decision 1's original order — takes
     local as the trust anchor and lets remotes take overflow only when local is
     busy.  ``'prefer_remote'`` inverts it, so a free remote absorbs verify load
-    instead of idling while the lane serialises on local.
+    instead of idling while the lane serialises on local.  ``LocalLastResort``
+    takes remotes in that same order and withholds local
+    (:meth:`withholds_local`) while any remote is within reach: in the pool,
+    free or busy, or out of it for less than the policy's grace, counted from
+    its first bench since it last gave a verdict, or from its PARK.  A draining
+    remote, or a bench nothing dates, is out of reach.  Reasons: OPERATIONS.md,
+    "Which host a merge verify takes".
 
     The policy is NEVER captured on the allocator.  ``_ensure_host_allocator``
     caches one allocator for the worker's whole lifetime, so a captured policy
@@ -5149,7 +5160,7 @@ class HostAllocator:
     no cadence.
 
     Unaffected by the policy: the leaseless main-health probe (above),
-    quarantine, PARKED, cancel-aware release, and ``free_host_count``.
+    quarantine, PARKED and cancel-aware release.
 
     Slot states
     -----------
@@ -5191,9 +5202,17 @@ class HostAllocator:
         quarantine: set[str] | None = None,
         local_name: str = LOCAL_VERIFY_HOST_NAME,
         on_dropped: Callable[[Any, bool], None] | None = None,
+        now: Callable[[], float] = time.time,
+        outage_since: Callable[[str], float | None] = _no_outage_date,
     ) -> None:
+        """*outage_since* dates a quarantined host's first bench since it last gave a verdict.
+
+        The date is on *now*'s clock, None when undated.
+        """
         self._local_name = local_name
         self._on_dropped = on_dropped
+        self._now = now
+        self._outage_since = outage_since
         self._draining: set[str] = set()
         # Preserve insertion order: remote runners keyed by name
         self._remote_runners: dict[str, Any] = {r.name: r for r in remote_runners}
@@ -5204,6 +5223,7 @@ class HostAllocator:
         # Shared quarantine — by-reference so mutations are visible to the caller
         self._quarantine: set[str] = quarantine if quarantine is not None else set()
         self._park_epoch: dict[str, int] = {}
+        self._parked_at: dict[str, float] = {}
         self._claimants: collections.deque[_SlotClaim] = collections.deque()
         self._handed_over: dict[str, HostLease] = {}
 
@@ -5218,9 +5238,33 @@ class HostAllocator:
             return False
         return name == self._local_name or name not in self._quarantine
 
-    def free_host_count(self) -> int:
-        """Number of slots :meth:`acquire` could hand out right now."""
-        return sum(1 for name in self._slots if self._is_acquirable(name))
+    def free_host_count(self, *, policy: MergeHostPolicy) -> int:
+        """Number of slots :meth:`acquire` could hand out right now under *policy*."""
+        withheld = self._local_name if self.withholds_local(policy) else None
+        return sum(1 for name in self._slots if name != withheld and self._is_acquirable(name))
+
+    def withholds_local(self, policy: MergeHostPolicy) -> bool:
+        """True while *policy* would rather wait for a remote within reach than use the local slot."""
+        if not isinstance(policy, LocalLastResort):
+            return False
+        now = self._now()
+        return any(
+            began_at is None or now - began_at < policy.after_secs
+            for began_at in (
+                self._outage_began_at(name) for name in self._remote_runners if name not in self._draining
+            )
+        )
+
+    def _outage_began_at(self, name: str) -> float | None:
+        """When out-of-pool remote *name* began to count toward the grace; None while it is in the pool.
+
+        A benched one counts from its first bench since it last gave a verdict,
+        a PARKED one from its PARK.
+        """
+        if name in self._quarantine:
+            outage_since = self._outage_since(name)
+            return -math.inf if outage_since is None else outage_since
+        return self._parked_at[name] if self.is_parked(name) else None
 
     def is_busy(self, name: str) -> bool:
         """True when the slot for *name* is BUSY or PARKED (not FREE)."""
@@ -5247,13 +5291,15 @@ class HostAllocator:
         return None
 
     async def acquire(
-        self, local_factory: Any, *, policy: VerifyHostPolicy,
+        self, local_factory: Any, *, policy: MergeHostPolicy,
     ) -> HostLease | None:
         """Acquire a host slot in the order *policy* asks for.
 
         'prefer_local' takes local when free and overflows to the first
         eligible remote; 'prefer_remote' takes the first eligible remote and
-        falls back to local.  Either way, None means nothing was eligible.
+        falls back to local; ``LocalLastResort`` does too, but only once it no
+        longer withholds local (:meth:`withholds_local`).  None means nothing
+        was eligible.
 
         Eligibility is NOT re-checked here: acquire_remote() already demands a
         FREE, non-quarantined, non-PARKED slot, so a busy, quarantined or
@@ -5268,11 +5314,13 @@ class HostAllocator:
                 if local is not None:
                     return _with_reason(local, RunnerReason.PREFER_LOCAL_FREE)
                 return _with_reason(self.acquire_remote(), RunnerReason.LOCAL_BUSY)
-            case 'prefer_remote':
+            case 'prefer_remote' | LocalLastResort():
                 remote = self.acquire_remote()
                 if remote is not None:
                     return _with_reason(remote, RunnerReason.PREFER_REMOTE_FREE)
-                fallback_reason = self._local_fallback_reason()
+                if self.withholds_local(policy):
+                    return None
+                fallback_reason = self._local_fallback_reason(policy)
                 return _with_reason(self.acquire_local(local_factory), fallback_reason)
             case _:
                 assert_never(policy)
@@ -5384,10 +5432,12 @@ class HostAllocator:
         self._slots[name] = _SLOT_FREE
         self._offer(name)
 
-    def _local_fallback_reason(self) -> RunnerReason:
+    def _local_fallback_reason(self, policy: MergeHostPolicy) -> RunnerReason:
         """Why no remote was taken; read before local is, so slot state is current."""
         if not self._remote_runners:
             return RunnerReason.LOCAL_ONLY_RULE
+        if isinstance(policy, LocalLastResort):
+            return RunnerReason.LOCAL_LAST_RESORT
         if any(self._slots.get(name) == _SLOT_BUSY for name in self._remote_runners):
             return RunnerReason.REMOTE_BUSY
         return RunnerReason.REMOTE_QUARANTINED
@@ -5643,12 +5693,13 @@ class HostAllocator:
     def _park(self, name: str, cancel_rc: int) -> int:
         """The single PARK writer; returns the slot's park episode.
 
-        A genuine transition opens a new episode and logs the lost capacity.
+        A genuine transition opens a new episode, dates it and logs the lost capacity.
         Re-parking an already-PARKED slot (a cancel retry) stays in the current
         episode, silently, so the log never over-counts.
         """
         if self._slots.get(name) != _SLOT_PARKED:
             self._park_epoch[name] = self._park_epoch.get(name, 0) + 1
+            self._parked_at[name] = self._now()
             self._slots[name] = _SLOT_PARKED
             logger.warning(
                 'HostAllocator: host %r slot PARKED (cancel rc=%s, park epoch %d) — '

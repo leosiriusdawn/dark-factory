@@ -30,6 +30,7 @@ from orchestrator.config import (
     census_config_keys,
     diff_config,
 )
+from orchestrator.verify_host_policy import LocalLastResort, merge_host_policy
 
 
 def _write_yaml(tmp_path: Path, data, name: str = 'orchestrator.yaml') -> Path:
@@ -176,3 +177,65 @@ class TestVerifyHostPolicyReloadDisposition:
             'old': 'prefer_remote', 'new': 'prefer_local',
         }
         assert live.verify_host_policy == 'prefer_local'
+
+
+@pytest.mark.usefixtures("code_default_config")
+class TestLocalLastResort:
+    """The third policy and its grace, and how the lane reads the two keys as one value (task 15764)."""
+
+    def test_it_is_accepted_and_not_the_default(self):
+        assert OrchestratorConfig(verify_host_policy='local_last_resort').verify_host_policy == 'local_last_resort'
+        assert OrchestratorConfig().verify_host_policy == 'prefer_local'
+
+    def test_the_grace_defaults_to_ten_minutes_and_may_be_zero(self):
+        assert OrchestratorConfig().verify_host_local_last_resort_after_secs == 600.0
+        config = OrchestratorConfig(verify_host_local_last_resort_after_secs=0)
+        assert config.verify_host_local_last_resort_after_secs == 0
+
+    def test_a_negative_grace_is_rejected(self):
+        with pytest.raises(ValidationError):
+            OrchestratorConfig(verify_host_local_last_resort_after_secs=-1)
+
+    def test_both_keys_are_known_to_the_census(self, tmp_path):
+        p = _write_yaml(tmp_path, {
+            'verify_host_policy': 'local_last_resort',
+            'verify_host_local_last_resort_after_secs': 300.0,
+        })
+
+        census = census_config_keys(p)
+
+        assert census.parse_error is None
+        assert [uk.path for uk in census.unknown] == []
+
+    def test_both_keys_are_green_tier(self):
+        assert {
+            'verify_host_policy', 'verify_host_local_last_resort_after_secs',
+        } <= RELOADABLE_FIELDS
+
+    @pytest.mark.parametrize('policy', ['prefer_local', 'prefer_remote'])
+    def test_the_two_orderings_are_handed_to_the_lane_as_they_are(self, policy):
+        assert merge_host_policy(OrchestratorConfig(verify_host_policy=policy)) == policy
+
+    def test_the_last_resort_policy_carries_its_grace(self):
+        config = OrchestratorConfig(
+            verify_host_policy='local_last_resort', verify_host_local_last_resort_after_secs=45.0,
+        )
+        assert merge_host_policy(config) == LocalLastResort(after_secs=45.0)
+
+    def test_a_reload_changes_what_the_same_config_object_answers(self):
+        live = OrchestratorConfig(verify_host_policy='prefer_remote')
+        assert merge_host_policy(live) == 'prefer_remote'
+
+        report = apply_reload(live, OrchestratorConfig(
+            verify_host_policy='local_last_resort', verify_host_local_last_resort_after_secs=45.0,
+        ))
+
+        assert set(report['applied']) == {
+            'verify_host_policy', 'verify_host_local_last_resort_after_secs',
+        }
+        assert merge_host_policy(live) == LocalLastResort(after_secs=45.0)
+
+        apply_reload(live, OrchestratorConfig(
+            verify_host_policy='local_last_resort', verify_host_local_last_resort_after_secs=900.0,
+        ))
+        assert merge_host_policy(live) == LocalLastResort(after_secs=900.0)

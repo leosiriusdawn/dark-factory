@@ -687,7 +687,7 @@ class _StubRemoteAllocator:
         self._lease = lease
         self._held = False
 
-    def free_host_count(self) -> int:
+    def free_host_count(self, *, policy) -> int:
         return 0 if self._held else 1
 
     async def acquire(self, _local_factory, *, policy):
@@ -1129,8 +1129,8 @@ def live_lane_scene(
     repo = seed_repo(tmp_path / 'repo', _LANE_SEED)
     size = pinned_batch_size(max(merge_deep.chain_cap, 2))
     config = lane_scene_config(
-        repo, _LANE_GIT, verify_host_policy='prefer_remote', verify_cross_check_remote_green=False,
-        merge_deep=merge_deep, **{'merge_evidence': size, **overrides},
+        repo, _LANE_GIT, verify_cross_check_remote_green=False, merge_deep=merge_deep,
+        **{'merge_evidence': size, 'verify_host_policy': 'prefer_remote', **overrides},
     )
     assert config.merge_deep.model_dump() == merge_deep.model_dump(), (
         'the operational yaml merged into the scene config: '

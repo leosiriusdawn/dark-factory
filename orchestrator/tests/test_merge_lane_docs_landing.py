@@ -18,7 +18,14 @@ from typing import Any
 
 import pytest
 from _git_fixtures import RepoSeed, seed_repo
-from _merge_lane_fakes import FakeRemoteRunner, FakeVerifier, VerifyScript, delegates_to, passes
+from _merge_lane_fakes import (
+    FakeRemoteRunner,
+    FakeVerifier,
+    VerifyScript,
+    delegates_to,
+    healthy_verify_clock,
+    passes,
+)
 from _merge_worker_drive import HEAVY_BARRIER_TEST_TIMEOUT
 from _narrow_gate_fixtures import (
     REGISTERED_MODULE,
@@ -47,6 +54,7 @@ from orchestrator.merge_lane.docs_landing import (
     docs_route,
     land_docs_request,
 )
+from orchestrator.merge_lane.inline_host import INLINE_HOST_POLL_SECS
 from orchestrator.merge_lane.reverify_gate_decision import DecidedGate
 from orchestrator.merge_lane.types import Decided, MergeLaneName, MergeRequest
 from orchestrator.narrow_gate_class import MergeGateResolution, MissReason
@@ -1216,3 +1224,62 @@ class TestAnIdleLaneLandsADocsRequestOnTheFastestFreeHost:
         assert outcome_d.status == 'done', outcome_d
         [gate] = run.docs_lane_gates(req_d)
         assert (gate['resolution'], gate['runner']) == ('docs_gate', 'local')
+
+
+@pytest.mark.timeout(HEAVY_BARRIER_TEST_TIMEOUT)
+class TestUnderLocalLastResortADocsLandingWaitsForARemote:
+    """An idle-lane landing waits for the busy remote and leaves the free workstation alone (task 15764)."""
+
+    async def _waiting(self, run: _Lane, sleeps: list[float]) -> MergeRequest:
+        """Docs-only D, waiting for the remote through three polls of the lane's clock."""
+        req_d = await run.submit('dl-d', _DOCS_CHANGE)
+        assert req_d.lane == 'docs'
+        await poll_responsive(
+            lambda: sleeps.count(INLINE_HOST_POLL_SECS) >= 3, timeout=_SETTLE_SECS, label='D polls for a host',
+        )
+        assert run.state_of(req_d) == 'awaiting_host'
+        assert not run.lane.ensure_host_allocator(run.config).is_busy('local')
+        return req_d
+
+    async def test_it_lands_on_the_remote_once_that_is_released(self, runnable_scene: _Scene) -> None:
+        hosts: list[NarrowRemoteHost] = []
+
+        def remote(config: OrchestratorConfig) -> VerifyRunner:
+            hosts.append(NarrowRemoteHost(runnable_scene.repo, config, name='verify-trial'))
+            return hosts[0].runner
+
+        clock = healthy_verify_clock()
+        async with _running_lane(
+            runnable_scene, remote=remote, verify_host_policy='local_last_resort', clock=clock,
+        ) as run:
+            allocator = run.lane.ensure_host_allocator(run.config)
+            held = allocator.acquire_remote()
+            assert held is not None, 'the remote host was not free'
+            req_d = await self._waiting(run, clock.sleeps)
+            await allocator.release(held)
+            outcome_d = await run.outcome(req_d)
+
+        assert outcome_d.status == 'done', outcome_d
+        [gate] = run.docs_lane_gates(req_d)
+        assert (gate['resolution'], gate['runner']) == ('docs_gate', 'verify-trial')
+        assert run.recorder.decisions == [], 'nothing ran on the workstation'
+        assert git(run.repo, 'rev-parse', 'main') == outcome_d.merge_sha
+
+    async def test_an_operator_halt_ends_the_wait_with_the_remote_still_held(self, scene: _Scene) -> None:
+        clock = healthy_verify_clock()
+        async with _running_lane(scene, verify_host_policy='local_last_resort', clock=clock) as run:
+            seed = git(run.repo, 'rev-parse', 'main')
+            allocator = run.lane.ensure_host_allocator(run.config)
+            held = allocator.acquire_remote()
+            assert held is not None, 'the remote host was not free'
+            req_d = await self._waiting(run, clock.sleeps)
+
+            run.lane.operator_halt('main broke')
+            await run.held_back(req_d)
+
+            assert not req_d.result.done()
+            assert req_d.lane == 'docs'
+            assert git(run.repo, 'rev-parse', 'main') == seed
+            assert run.docs_lane_gates(req_d) == []
+            assert allocator.is_busy(held.name) and not allocator.is_busy('local')
+            await allocator.release(held)

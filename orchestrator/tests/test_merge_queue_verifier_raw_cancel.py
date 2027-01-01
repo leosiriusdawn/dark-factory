@@ -177,7 +177,7 @@ class TestRawCancelTerminatesParkedVerifierLoop:
         """
         worker = SpeculativeMergeWorker(git_ops, asyncio.Queue())
         allocator = _inject_two_host_allocator(worker, _make_fake_remote('laptop'))
-        assert allocator.free_host_count() == 2, 'precondition: two free hosts'
+        assert allocator.free_host_count(policy='prefer_remote') == 2, 'precondition: two free hosts'
 
         drive = _drive_fill(worker, allocator)
 
@@ -334,7 +334,7 @@ class TestGetterOnlyCancelPreservesQueueItems:
         """
         worker = SpeculativeMergeWorker(git_ops, asyncio.Queue())
         allocator = _inject_two_host_allocator(worker, _make_fake_remote('laptop'))
-        assert allocator.free_host_count() == 2, 'precondition: two free hosts'
+        assert allocator.free_host_count(policy='prefer_remote') == 2, 'precondition: two free hosts'
 
         drive = _drive_fill(worker, allocator)
 

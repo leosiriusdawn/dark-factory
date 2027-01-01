@@ -1816,6 +1816,10 @@ task_test_selector:
 # local re-verify of every non-trivial remote green): dark_factory verdict_parity_ok x13,
 # zero mismatch or inconclusive. Since task 5291 the code default is False, so deleting
 # this key keeps the cross-check off; only `true` here turns it on.
+# A third value, local_last_resort (task 15764), also takes a free remote first, but never
+# falls back to the workstation while a remote is busy or has been out of the pool for less
+# than verify_host_local_last_resort_after_secs (default 600): the verify waits. Both keys
+# are green tier. The rule: OPERATIONS.md §"Which host a merge verify takes".
 # ROLLBACK: verify_host_policy: prefer_local (green tier, mcp__escalation__reload_config).
 # To drop the host for this project only, remove this project's entry under the host's
 # `projects:` in the roster. `enabled: false` on the host's roster entry, or dropping the
