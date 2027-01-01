@@ -2,19 +2,42 @@
 
 from __future__ import annotations
 
+import asyncio
+import shutil
+import sqlite3
+from contextlib import closing
+
 import pytest
-from _agent_attempt_fakes import CLAIMANT
-from _agent_recovery_rig import RecoveryScene, rig, scene, worker_host
+from _agent_attempt_fakes import CLAIMANT, PLAN
+from _agent_frame_relay import Fate, FrameFault
+from _agent_recovery_rig import (
+    LOST_SEAL,
+    LOST_START,
+    RecordingPublisher,
+    RecoveryScene,
+    rig,
+    scene,
+    worker_host,
+)
+from _agent_transport_rig import VERDICT
+from _agent_worker_peer import seal_review
+from _fake_ssh import CONNECT_REFUSED
+from _poll_responsive import poll_responsive
 
 from orchestrator.agent_attempt_state import (
     BEFORE_START_INTENT,
     AttemptState,
     FenceReason,
+    HoldReason,
     LeaseRefused,
     LeaseRenewed,
     Owner,
+    RemoteCopy,
 )
 from orchestrator.agent_ledger import LedgerUnavailable
+from orchestrator.agent_protocol import OutputKind, Phase, Side
+from orchestrator.agent_recovery import AgentRecovery, RecoveryPacing, RecoveryPassFailed
+from orchestrator.agent_worker_store import WorkerStore
 
 __all__ = ['rig', 'scene', 'worker_host']
 
@@ -104,3 +127,206 @@ class TestTheFence:
         recovery = scene.recovery()
         assert await recovery.teardown_refusal('42') is None
         assert await recovery.launch_refusal('42') is None
+
+
+async def _passes(scene: RecoveryScene, recovery: AgentRecovery, *, secs: float, every: float = 30.0) -> list[float]:
+    """Let *recovery* work for *secs* of virtual time; the moments at which it contacted a worker."""
+    contacted, start = [], scene.clock.now
+    while (at := (scene.clock.now - start).total_seconds()) < secs:
+        before = scene.rig.connections
+        await recovery.reconcile()
+        if scene.rig.connections > before:
+            contacted.append(at)
+        scene.clock.advance(every)
+    return contacted
+
+
+def _verdicts(publisher: RecordingPublisher | None) -> list[bytes]:
+    assert publisher is not None
+    return [file.path.read_bytes() for result in publisher.received for file in result.files(OutputKind.VERDICT)]
+
+
+_EACH_STEP_ONCE = [step.target for step in PLAN.steps]
+
+
+class TestBringingAResultHome:
+    async def test_that_the_worker_sealed_while_nobody_listened(self, scene: RecoveryScene) -> None:
+        lost = await scene.lost(*LOST_SEAL)
+        recovery = scene.recovery()
+
+        await recovery.reconcile()
+
+        record = await scene.again(lost)
+        assert (record.state, record.remote_copy) == (S.SETTLED, RemoteCopy.REAPED)
+        assert _verdicts(scene.publisher) == [VERDICT]
+        assert (scene.rig.phase(), scene.rig.host_refs()) == (Phase.REAPED, [])
+        assert await recovery.teardown_refusal('42') is None
+        for later in (recovery, scene.recovery()):
+            assert await _passes(scene, later, secs=600) == []
+        assert _verdicts(scene.publisher) == [VERDICT]
+
+    async def test_that_was_stored_here_before_the_controller_died(self, scene: RecoveryScene) -> None:
+        stored = await scene.stored()
+        assert scene.publisher is not None
+        scene.publisher.dies_after_the_plan = True
+        for _ in range(2):
+            with pytest.raises(RecoveryPassFailed):
+                await scene.recovery().reconcile()
+        assert (await scene.again(stored)).state is S.PUBLISHING
+        scene.publisher.dies_after_the_plan = False
+
+        await scene.recovery().reconcile()
+        await scene.recovery().reconcile()
+
+        assert (await scene.again(stored)).state is S.SETTLED
+        assert scene.publisher.changed == _EACH_STEP_ONCE
+        assert scene.rig.kinds().count('collect') == 1
+
+    async def test_of_a_host_that_comes_back(self, scene: RecoveryScene) -> None:
+        lost = await scene.lost(*LOST_SEAL)
+        scene.rig.unreachable = CONNECT_REFUSED
+        recovery = scene.recovery()
+        await _passes(scene, recovery, secs=60)
+        held = await scene.again(lost)
+        assert (held.state, held.require_hold().cause.reason) == (S.HELD, HoldReason.WORKER_UNREACHABLE)
+        assert await recovery.teardown_refusal('42') is not None
+
+        scene.rig.unreachable = None
+        await _passes(scene, recovery, secs=600)
+
+        assert (await scene.again(lost)).state is S.SETTLED
+        assert _verdicts(scene.publisher) == [VERDICT]
+
+    async def test_that_nobody_can_publish_yet(self, scene: RecoveryScene) -> None:
+        stored, scene.publisher = await scene.stored(), None
+        recovery = scene.recovery()
+        await _passes(scene, recovery, secs=900)
+        assert (await scene.again(stored)).state is S.STAGED
+
+        await recovery.reconcile()
+
+        held = await scene.again(stored)
+        assert (held.state, held.require_hold().cause.reason) == (S.HELD, HoldReason.PUBLICATION_STALLED)
+        assert VERDICT in [path.read_bytes() for path in scene.rig.objects()]
+        assert await recovery.teardown_refusal('42') is not None
+
+
+class TestAWorkerThatCannotBeBelieved:
+    @pytest.mark.timing(reason='the time a worker has to end an attempt is the behaviour under test')
+    async def test_it_was_told_to_stop_and_did_not(self, scene: RecoveryScene) -> None:
+        scene.rig.worker.finishes.clear()
+        scene.rig.worker.heeds_cancel = False
+        scene.impatient()
+        lost = await scene.lost(*LOST_START)
+        await poll_responsive(lambda: scene.rig.phase() is Phase.RUNNING, label='the agent to run')
+        recovery = scene.recovery()
+
+        await recovery.reconcile()
+        assert (await scene.again(lost)).state is S.RECONCILING
+        scene.clock.advance(121)
+        await recovery.reconcile()
+
+        held = await scene.again(lost)
+        assert (held.state, held.require_hold().cause.reason) == (S.HELD, HoldReason.TERMINATION_UNPROVEN)
+        assert _verdicts(scene.publisher) == []
+        assert await recovery.launch_refusal('42') is not None
+
+    async def test_it_is_another_machine(self, scene: RecoveryScene) -> None:
+        lost = await scene.lost(*LOST_SEAL)
+        scene.rig.worker.identity = scene.rig.worker.identity.model_copy(update={'machine_id': 'b' * 32})
+        await _passes(scene, scene.recovery(), secs=600)
+        assert (await scene.again(lost)).state is S.HELD
+        assert _verdicts(scene.publisher) == []
+
+    async def test_it_has_another_result_than_it_sealed(self, scene: RecoveryScene) -> None:
+        scene.rig.faults[1] = (FrameFault(Side.WORKER, 'status', Fate.CUT_BEFORE),)
+        lost = await scene.lost(FrameFault(Side.WORKER, 'chunk', Fate.CUT_BEFORE))
+        assert lost.sealed is not None
+        attempt = scene.rig.spooled()
+        assert attempt is not None
+        shutil.rmtree(attempt.workspace_dir.parent)
+        seal_review(WorkerStore(scene.rig.spool).admit(scene.rig.spec), {'markup_outbox/forged': b'forged'})
+
+        await _passes(scene, scene.recovery(), secs=1200)
+
+        held = await scene.again(lost)
+        assert (held.state, held.require_hold().cause.reason) == (S.HELD, HoldReason.RESULT_UNAVAILABLE)
+        assert _verdicts(scene.publisher) == []
+
+
+class TestThePace:
+    async def test_grows_to_a_cap_while_nothing_changes_and_starts_again_when_something_does(
+        self, scene: RecoveryScene,
+    ) -> None:
+        await scene.lost(*LOST_SEAL)
+        scene.rig.unreachable = CONNECT_REFUSED
+        recovery = scene.recovery(pacing=RecoveryPacing(first_retry_secs=10, max_retry_secs=40))
+        contacted = await _passes(scene, recovery, secs=170, every=5)
+        # The second probe is the one that holds it, so the delay starts again at ten.
+        assert contacted == [0, 10, 20, 40, 80, 120, 160]
+
+    async def test_is_forgotten_by_a_restart(self, scene: RecoveryScene) -> None:
+        await scene.lost(*LOST_SEAL)
+        scene.rig.unreachable = CONNECT_REFUSED
+        for _ in range(2):
+            before = scene.rig.connections
+            await scene.recovery().reconcile()
+            assert scene.rig.connections == before + 1
+
+
+class TestOneOfSeveral:
+    async def test_that_meets_an_error_in_this_code_stops_no_other(self, scene: RecoveryScene) -> None:
+        broken, fine = await scene.stored(), await scene.stored(task_id='43')
+        assert scene.publisher is not None
+        scene.publisher.fails_for = '42'
+
+        with pytest.raises(RecoveryPassFailed, match='a bug in the publisher') as failed:
+            await scene.recovery().reconcile()
+
+        assert str(broken.ref.request_id) in str(failed.value)
+        assert str(fine.ref.request_id) not in str(failed.value)
+        assert (await scene.again(fine)).state is S.SETTLED
+        assert (await scene.again(broken)).state is S.STAGED
+
+    async def test_that_cannot_be_read_is_told_after_the_others_were_served(self, scene: RecoveryScene) -> None:
+        damaged, fine = await scene.stored(), await scene.stored(task_id='43')
+        with closing(sqlite3.connect(scene.ledger.db_path)) as journal, journal:
+            journal.execute("UPDATE attempts SET record = '{}' WHERE task_id = '42'")
+        recovery = scene.recovery()
+
+        with pytest.raises(RecoveryPassFailed, match=str(damaged.ref.request_id)):
+            await recovery.reconcile()
+
+        assert (await scene.again(fine)).state is S.SETTLED
+        assert await recovery.teardown_refusal('42') is not None
+
+
+async def test_a_copy_that_could_not_be_reaped_is_reaped_later(scene: RecoveryScene) -> None:
+    stored = await scene.stored()
+    scene.rig.unreachable = CONNECT_REFUSED
+    recovery = scene.recovery()
+    await recovery.reconcile()
+    kept = await scene.again(stored)
+    assert (kept.state, kept.remote_copy) == (S.SETTLED, RemoteCopy.RELEASABLE)
+    assert await recovery.teardown_refusal('42') is None
+
+    scene.rig.unreachable = None
+    await _passes(scene, recovery, secs=120)
+
+    assert (await scene.again(stored)).remote_copy is RemoteCopy.REAPED
+
+
+async def test_a_silent_worker_does_not_hold_up_this_process(scene: RecoveryScene) -> None:
+    scene.rig.worker.finishes.clear()
+    scene.rig.worker.heeds_cancel = False
+    lost = await scene.lost(*LOST_START)
+    recovery = scene.recovery()
+    passing = asyncio.create_task(recovery.reconcile())
+    await poll_responsive(lambda: 'cancel' in scene.rig.kinds(), label='the worker to be told')
+
+    assert await recovery.launch_refusal('42') is not None
+    assert not passing.done()
+
+    scene.rig.worker.finishes.set()
+    await passing
+    assert (await scene.again(lost)).state is S.SETTLED
