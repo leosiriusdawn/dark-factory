@@ -86,6 +86,23 @@ answer(strays=[pid], found=pid in live_descendants())
     assert facts['found'] is adopting
 
 
+@pytest.mark.parametrize('adopting', [True, False])
+def test_an_orphan_is_named_even_when_its_parent_exits_before_its_line_is_read(run: Any, adopting: bool) -> None:
+    facts = run(f'''
+start = python
+def python(code, **options):
+    child = start(code, **options)
+    os.waitid(os.P_PID, child.pid, os.WEXITED | os.WNOWAIT)
+    return child
+if {adopting}:
+    adopt_orphans()
+pid = orphan()
+answer(strays=[pid], found=pid in live_descendants())
+''')
+
+    assert facts['found'] is adopting
+
+
 def test_a_whole_tree_is_stopped_however_it_resists(run: Any) -> None:
     facts = run('''
 adopt_orphans()
