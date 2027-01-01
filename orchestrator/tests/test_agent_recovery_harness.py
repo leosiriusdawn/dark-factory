@@ -5,7 +5,8 @@ from __future__ import annotations
 import json
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from types import SimpleNamespace
+from typing import Any, cast
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -52,6 +53,7 @@ from orchestrator.event_store import EventStore
 from orchestrator.git_ops import WorktreeInfo
 from orchestrator.harness import Harness
 from orchestrator.startup_steps import run_startup_step, sentinel_task_id
+from orchestrator.workflow import TaskWorkflow
 
 pytestmark = [pytest.mark.asyncio, pytest.mark.medium]
 
@@ -448,3 +450,65 @@ class TestTheLaneSweeps:
         await floor.checkout('43')
         await floor.site.running('42')
         assert await h._warm_lane_reclaim_candidates(['42', '43']) == {'43'}
+
+
+class TestReloadingTheConfig:
+    async def _started_with_a_running_attempt(self, site: _Site) -> tuple[Harness, AttemptRecord]:
+        h = await site.started()
+        record = await site.running()
+        h._slot_workflow_registry()['42'] = cast(TaskWorkflow, SimpleNamespace(claimant_run_id=CLAIMANT))
+        return h, record
+
+    async def test_disabling_the_grant_starts_nothing_more(self, site: _Site) -> None:
+        h, record = await self._started_with_a_running_attempt(site)
+        site.grant(enabled=False)
+
+        report = await h.reload_config()
+
+        assert report['agent_hosts'] == {
+            'refusal': None, 'draining': ['box'], 'revoked': [], 'journal_fault': None}
+        answer = await h.agent_pool.place(role=ROLE, task_id='7', dirty=False)
+        assert isinstance(answer, NotPlaced)
+        assert answer.reason is NotPlacedReason.DISABLED
+        assert await site.ledger.attempt(record.ref) == record
+
+    async def test_withdrawing_the_trust_fences_what_runs(self, site: _Site) -> None:
+        h, record = await self._started_with_a_running_attempt(site)
+        site.grant(enabled=False, trust={})
+
+        report = await h.reload_config()
+
+        assert report['agent_hosts']['revoked'] == ['box']
+        fence = (await site.ledger.attempt(record.ref)).fence
+        assert fence is not None
+        assert fence.event.reason is FenceReason.REVOKED
+
+    async def test_an_unusable_roster_keeps_the_last_one_and_the_rest_applies(self, site: _Site) -> None:
+        h = await site.started()
+        site.roster.path.write_text('hosts: {}\nhosts: {}\n')
+
+        report = await h.reload_config()
+
+        assert str(site.roster.path) in report['agent_hosts']['refusal']
+        assert report['reloaded'] is True
+        assert h.agent_pool.hosts.hosts.keys() == {'box'}
+
+    async def test_a_config_that_does_not_load_keeps_no_disabled_host_in_force(
+        self, site: _Site, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        h = await site.started()
+        site.grant(enabled=False)
+        monkeypatch.setattr('orchestrator.harness.load_config', MagicMock(side_effect=ValueError('bad yaml')))
+
+        report = await h.reload_config()
+
+        assert (report['reloaded'], report['error']) == (False, 'bad yaml')
+        assert report['agent_hosts']['refusal'] is None
+        assert not h.agent_pool.hosts.target('box', site.project_id).grant.enabled
+
+    async def test_a_damaged_journal_is_reported_and_stops_nothing(self, site: _Site) -> None:
+        h = await site.started()
+        site.corrupt()
+        report = await h.reload_config()
+        assert str(site.journal) in report['agent_hosts']['journal_fault']
+        assert report['reloaded'] is True
