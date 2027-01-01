@@ -15,6 +15,7 @@ claimant on the row) is delivered by the next
 from __future__ import annotations
 
 import asyncio
+import logging
 import sqlite3
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -144,6 +145,17 @@ def _submit_other_role_record(h: Harness, task_id: str) -> Escalation:
     )
     _queue(h).submit(other)
     return other
+
+
+def _operator_lines_naming(
+    caplog: pytest.LogCaptureFixture, task_id: str, esc_id: str,
+) -> list[str]:
+    """The harness's messages at INFO or above naming both ids; *esc_id* itself contains *task_id*."""
+    messages = [
+        record.getMessage() for record in caplog.records
+        if record.name == 'orchestrator.harness' and record.levelno >= logging.INFO
+    ]
+    return [m for m in messages if esc_id in m and task_id in m.replace(esc_id, '')]
 
 
 async def _sweep(h: Harness) -> None:
@@ -468,3 +480,28 @@ async def test_a_sweep_overlapping_the_callback_asks_the_human_once(
     assert [esc.category for esc in _pending(det_harness, 'gate-o2')] == [
         CURATOR_ADJUDICATION_MISSING_CATEGORY,
     ]
+
+
+async def test_a_resume_skipped_on_an_unreadable_status_is_visible_at_info(
+    det_harness: Harness, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
+) -> None:
+    record = await _blocked_gate(det_harness, 'gate-v1')
+
+    with caplog.at_level(logging.INFO, logger='orchestrator.harness'):
+        caplog.clear()
+        await _resolve_with_unreadable_status(det_harness, monkeypatch, record.id)
+
+    assert _operator_lines_naming(caplog, 'gate-v1', record.id)
+
+
+async def test_a_gate_resume_skipped_on_a_live_claimant_is_visible_at_info(
+    det_harness: Harness, caplog: pytest.LogCaptureFixture,
+) -> None:
+    record = await _blocked_gate(det_harness, 'gate-v2')
+    _claim(det_harness, 'gate-v2', datetime.now(UTC))
+
+    with caplog.at_level(logging.INFO, logger='orchestrator.harness'):
+        caplog.clear()
+        await _resolve(det_harness, record.id)
+
+    assert _operator_lines_naming(caplog, 'gate-v2', record.id)
