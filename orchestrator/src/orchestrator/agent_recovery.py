@@ -29,17 +29,20 @@ from orchestrator.agent_attempt_decision import Decision, RecoveryStep, TaskFenc
 from orchestrator.agent_attempt_state import (
     AttemptEvent,
     AttemptRecord,
+    AttemptState,
     Fenced,
     FenceReason,
+    HandedToOperator,
     Held,
     HoldReason,
     LeaseRefused,
     Owner,
     Released,
+    RetryOrdered,
 )
 from orchestrator.agent_collection import CollectedAttempt
 from orchestrator.agent_execution import AttemptRefused, AttemptUnresolved
-from orchestrator.agent_host_health import HostHealth
+from orchestrator.agent_host_health import BenchEscalated, HostHealth
 from orchestrator.agent_ledger import AgentLedger, LedgerSnapshot
 from orchestrator.agent_protocol import RequestRef
 from orchestrator.agent_transport import RemoteCopyKept
@@ -120,6 +123,8 @@ class RecoveryPacing:
 
 @dataclass(frozen=True)
 class _Pace:
+    standing: tuple[AttemptState, Owner]
+    """Where the attempt stood then; once somebody else moved it, its time has come again."""
     delay_secs: float
     due_at: datetime
 
@@ -158,6 +163,10 @@ class AgentRecovery:
         self._paces: dict[uuid.UUID, _Pace] = {}
         self._turns: WeakValueDictionary[uuid.UUID, asyncio.Lock] = WeakValueDictionary()
         """Who talks to the worker of each attempt now; an entry lasts while somebody has it or waits."""
+        self._closed: set[uuid.UUID] = set()
+        """The ended attempts whose escalation this process has closed."""
+        self._cleared: set[str] = set()
+        """The open hosts whose last bench this process has cleared from the ladder."""
 
     # --- Who has to wait ---
 
@@ -207,18 +216,25 @@ class AgentRecovery:
         failures += [
             f'attempt {lost.request_id} of task {lost.task_id} cannot be read: {lost.detail}'
             for lost in snapshot.unreadable]
+        failures += await self._tend_the_benches(snapshot.hosts)
         if failures:
             raise RecoveryPassFailed(failures)
 
     def _forget_all_but(self, snapshot: LedgerSnapshot) -> None:
         outstanding = {record.ref.request_id for record in snapshot.attempts}
         self._paces = {request: pace for request, pace in self._paces.items() if request in outstanding}
+        self._closed &= outstanding
 
     def _is_due(self, record: AttemptRecord, now: datetime) -> bool:
-        if self._judge(record).step in (RecoveryStep.WAIT, RecoveryStep.NOTHING):
-            return False
+        match self._judge(record).step:
+            case RecoveryStep.WAIT:
+                return False
+            case RecoveryStep.NOTHING:
+                return self._owes_a_close(record)
+            case RecoveryStep.AWAIT_OPERATOR:
+                return True
         pace = self._paces.get(record.ref.request_id)
-        return pace is None or now >= pace.due_at
+        return pace is None or now >= pace.due_at or _standing(record) != pace.standing
 
     async def _serve(self, record: AttemptRecord, now: datetime, slots: asyncio.Semaphore) -> str | None:
         """Advance *record*'s attempt, and return what went wrong if that is an error in this code or the journal."""
@@ -236,12 +252,12 @@ class AgentRecovery:
 
     def _set_pace(self, before: AttemptRecord, after: AttemptRecord, now: datetime) -> None:
         last = self._paces.get(before.ref.request_id)
-        moved = (before.state, before.owner) != (after.state, after.owner)
+        moved = _standing(before) != _standing(after)
         delay = self._pacing.first_retry_secs if moved or last is None else self._pacing.after(last.delay_secs)
         due_at = now + timedelta(seconds=delay)
         if after.deadline is not None and after.deadline > now:
             due_at = min(due_at, after.deadline)
-        self._paces[before.ref.request_id] = _Pace(delay, due_at)
+        self._paces[before.ref.request_id] = _Pace(_standing(after), delay, due_at)
 
     def _turn(self, ref: RequestRef) -> asyncio.Lock:
         """What keeps two callers from talking to one worker at the same time."""
@@ -256,6 +272,9 @@ class AgentRecovery:
             if decision.step in taken:
                 return record
             taken.add(decision.step)
+            if self._owes_a_close(record):
+                await self._escalations.close(record, _resolution(record))
+                self._closed.add(ref.request_id)
             await self._carry_out(record, decision)
 
     async def _carry_out(self, record: AttemptRecord, decision: Decision) -> None:
@@ -268,10 +287,14 @@ class AgentRecovery:
                 await self._publish(record, decision)
             case RecoveryStep.HOLD:
                 await self._hold(record, decision)
+            case RecoveryStep.ESCALATE:
+                await self._hand_over(record, decision)
+            case RecoveryStep.AWAIT_OPERATOR:
+                await self._read_the_ruling(record)
             case RecoveryStep.REAP:
                 await self._reap(record)
             case _:
-                pass  # The others wait: for their workflow, for their deadline or for a person.
+                pass  # The others wait: for their workflow, or for their deadline.
 
     async def _retrieve(self, record: AttemptRecord, decision: Decision) -> CollectedAttempt | None:
         """The attempt's result, or None when it gets no further now; the journal has whatever the worker said."""
@@ -296,11 +319,53 @@ class AgentRecovery:
             await self._apply(record, Held(
                 reason=decision.hold_reason, detail=decision.detail, next_action=_NEXT_ACTION[decision.hold_reason]))
 
+    async def _hand_over(self, record: AttemptRecord, decision: Decision) -> None:
+        # Filed before it is journaled: a crash in between files again, and is answered with the same record.
+        escalation_id = await self._escalations.hand_over(record, decision.detail)
+        if escalation_id is not None:
+            await self._apply(record, HandedToOperator(escalation_id=escalation_id))
+
+    async def _read_the_ruling(self, record: AttemptRecord) -> None:
+        """Give recovery another window once the hold's escalation is closed, whoever closed it and however."""
+        escalation_id = record.require_hold().escalation_id
+        ruling = None if escalation_id is None else await self._escalations.ruling_on(escalation_id)
+        if ruling is not None:
+            await self._apply(record, RetryOrdered(operator=ruling.resolver, reason=ruling.text), by=Owner.OPERATOR)
+
+    def _owes_a_close(self, record: AttemptRecord) -> bool:
+        return not record.is_active and record.hold is not None and record.ref.request_id not in self._closed
+
     async def _reap(self, record: AttemptRecord) -> None:
         try:
             await self._transport.reap(record.ref)
         except (RemoteCopyKept, LeaseRefused) as kept:
             logger.info("the worker's copy of attempt %s stays for now: %s", record.ref.request_id, kept)
+
+    # --- Benches ---
+
+    async def _tend_the_benches(self, hosts: Sequence[HostHealth]) -> list[str]:
+        """Escalate each new bench once, clear each that was lifted, and return what went wrong."""
+        failures = []
+        for health in hosts:
+            try:
+                await self._tend_the_bench(health)
+            except Exception as error:
+                logger.exception('the bench of agent host %s', health.host)
+                failures.append(f'the bench of agent host {health.host}: {type(error).__name__}: {error}')
+        return failures
+
+    async def _tend_the_bench(self, health: HostHealth) -> None:
+        host = health.host
+        if health.is_benched:
+            self._cleared.discard(host)
+            if health.needs_escalation and (escalation_id := await self._escalations.raise_bench(health)) is not None:
+                try:
+                    await self._ledger.record_host(host, BenchEscalated(escalation_id=escalation_id))
+                except ValueError as lifted:
+                    logger.info('%s, so the next pass clears it', lifted)
+        elif health.last_failure is not None and host not in self._cleared:
+            await self._escalations.clear_bench(host)
+            self._cleared.add(host)
 
     # --- The journal ---
 
@@ -308,9 +373,9 @@ class AgentRecovery:
         return self._ledger.judge(
             record, live_claimants=self._live_claimants(), revoked_hosts=self._revoked_hosts())
 
-    async def _apply(self, record: AttemptRecord, event: AttemptEvent) -> None:
+    async def _apply(self, record: AttemptRecord, event: AttemptEvent, *, by: Owner = Owner.RECOVERY) -> None:
         try:
-            applied = await self._ledger.apply(record.ref, event, by=Owner.RECOVERY)
+            applied = await self._ledger.apply(record.ref, event, by=by)
         except LeaseRefused as moved:
             logger.info('attempt %s changed meanwhile: %s', record.ref.request_id, moved)
             return
@@ -320,8 +385,22 @@ class AgentRecovery:
                 applied.record.state, event)
 
 
+def _standing(record: AttemptRecord) -> tuple[AttemptState, Owner]:
+    return record.state, record.owner
+
+
 def _why_fenced(decision: Decision) -> str:
     if decision.attempt is None:
         return decision.detail
     attempt = decision.attempt
     return f'remote attempt {attempt.ref.request_id} on {attempt.host.name} is unresolved: {decision.detail}'
+
+
+def _resolution(record: AttemptRecord) -> str:
+    """How an attempt that has ended was resolved."""
+    if record.release is not None:
+        return f'released, because nothing was launched: {record.release.event.reason}'
+    if record.abandonment is not None:
+        given_up = record.abandonment.event
+        return f'abandoned by {given_up.operator}: {given_up.reason}; lost: {given_up.loss}'
+    return 'settled: its result is published'
