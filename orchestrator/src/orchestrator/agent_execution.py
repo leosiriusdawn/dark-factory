@@ -44,6 +44,7 @@ from shared.billing_mode import BillingMode
 from shared.cli_result import AgentResult
 
 from orchestrator.agents.codex_login import CodexAuth
+from orchestrator.mcp_connect_limit import MCP_TIMEOUT_ENV_VAR
 
 if TYPE_CHECKING:
     from shared.cgroup_placement import CgroupPlacement
@@ -73,9 +74,12 @@ CommitSha = Annotated[str, StringConstraints(pattern=r'^[0-9a-f]{40}$')]
 Sha256Hex = Annotated[str, StringConstraints(pattern=r'^[0-9a-f]{64}$')]
 
 #: The only environment variables a spec may carry: a session's spawn identity,
-#: which ``session_registry.py::parse_spawn_identity`` reads on the machine it runs on.
+#: which ``session_registry.py::parse_spawn_identity`` reads on the machine it runs on,
+#: and settings of the CLI. A setting is portable when it names no path, no endpoint
+#: and no secret, so that it means the same on every machine.
 PORTABLE_ENV: Final = frozenset({
     'CLAUDE_SPAWN_ROLE', 'CLAUDE_SPAWN_PROJECT', 'CLAUDE_SPAWN_TASK_ID', 'CLAUDE_SPAWN_PARENT_ID',
+    MCP_TIMEOUT_ENV_VAR, 'CLAUDE_CODE_MESSAGES_PROMPT_CACHE_TTL',
 })
 
 
