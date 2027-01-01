@@ -11,7 +11,6 @@ from __future__ import annotations
 
 import asyncio
 import json
-import os
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -20,6 +19,7 @@ from pathlib import Path
 from types import MappingProxyType
 
 from orchestrator.predicate_output import PREDICATE_NOTE_MAX_PAYLOAD_CHARS
+from orchestrator.verify_cache.check_answer import CHECK_EXITS, CheckAnswer
 from orchestrator.verify_cache.defect_filing import (
     AttemptRecord,
     Instrument,
@@ -51,19 +51,6 @@ from orchestrator.verify_cache.stage1_report import (
     read_report_record,
 )
 from orchestrator.verify_cache.stage1_states import SectionState
-
-
-class CheckAnswer(StrEnum):
-    PASS = 'pass'
-    NOT_YET = 'not yet'
-    UNREADABLE = 'unreadable'
-
-
-CHECK_EXITS: Mapping[CheckAnswer, int] = MappingProxyType({
-    CheckAnswer.PASS: 0,
-    CheckAnswer.NOT_YET: os.EX_TEMPFAIL,
-    CheckAnswer.UNREADABLE: 1,
-})
 
 
 class ReportCondition(StrEnum):

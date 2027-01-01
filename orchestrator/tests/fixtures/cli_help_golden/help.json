@@ -138,7 +138,6 @@
     "usage": "[OPTIONS]"
   },
   "agent-host trial": {
-    "usage": "[OPTIONS]",
     "options": [
       [
         "--host TEXT",
@@ -160,7 +159,8 @@
         "--help",
         "Show this message and exit."
       ]
-    ]
+    ],
+    "usage": "[OPTIONS]"
   },
   "cancel-verify": {
     "options": [
@@ -1103,6 +1103,41 @@
       ]
     ],
     "usage": "[OPTIONS] COMMAND [ARGS]..."
+  },
+  "verify-cache units check": {
+    "options": [
+      [
+        "--help",
+        "Show this message and exit."
+      ]
+    ],
+    "usage": "[OPTIONS] COMMAND [ARGS]..."
+  },
+  "verify-cache units check live": {
+    "options": [
+      [
+        "--config PATH",
+        "Path to orchestrator config YAML (REQUIRED unless ORCH_CONFIG_PATH is set). Selects the target project \u2014 sets project_root and fused_memory.project_id."
+      ],
+      [
+        "--help",
+        "Show this message and exit."
+      ]
+    ],
+    "usage": "[OPTIONS]"
+  },
+  "verify-cache units check on": {
+    "options": [
+      [
+        "--config PATH",
+        "Path to orchestrator config YAML (REQUIRED unless ORCH_CONFIG_PATH is set). Selects the target project \u2014 sets project_root and fused_memory.project_id."
+      ],
+      [
+        "--help",
+        "Show this message and exit."
+      ]
+    ],
+    "usage": "[OPTIONS] CLASS"
   },
   "verify-cache units status": {
     "options": [

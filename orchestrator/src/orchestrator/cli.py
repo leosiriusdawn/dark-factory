@@ -14,7 +14,7 @@ import threading
 from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine, Iterator
 from contextlib import AbstractContextManager
 from pathlib import Path, PurePosixPath
-from typing import TYPE_CHECKING, Any, NamedTuple, TypeVar
+from typing import TYPE_CHECKING, Any, NamedTuple, NoReturn, TypeVar
 
 import click
 from shared.config_key_lookup import ConfigKey, describe_config_key, render_config_key_lookup
@@ -36,6 +36,7 @@ from orchestrator.config_census_ignore import HARD_KINDS, audit_census_ignore_en
 from orchestrator.evals.cli import eval_cli
 from orchestrator.landing_probe.cli import landing_probe_cli
 from orchestrator.open_file_limit import raise_open_file_soft_limit
+from orchestrator.verify_cache.modes import TestUnitClass
 from orchestrator.verify_cache.plain_every import PLAIN_EVERY_DEFAULT, checked_plain_every
 from orchestrator.verify_cache.stage1_report_limits import (
     FILE_EVERY_HOURS_DEFAULT,
@@ -80,6 +81,9 @@ if TYPE_CHECKING:
     from orchestrator.git_ops import GitOps
     from orchestrator.task_verify_spec import TaskVerifySpec
     from orchestrator.verify import VerifyResult
+    from orchestrator.verify_cache.registry import RegistryError
+    from orchestrator.verify_cache.units.checks import Checked
+    from orchestrator.verify_cache.units.store import TestUnitSummary
     from orchestrator.verify_runner import MergeVerifySpec
 
 LOG_FORMAT = '%(asctime)s %(levelname)-8s [%(name)s] %(message)s'
@@ -592,28 +596,76 @@ def verify_cache_units_group():
 @pass_config()
 @click.option('--json', 'as_json', is_flag=True, help='Print one JSON object instead of lines.')
 def verify_cache_units_status_cmd(config: OrchestratorConfig, as_json: bool):
-    """Print each test-unit class's state, counts and pins, and each host's canary.
+    """Print each test-unit class's state, counts, conditions of turning on and pins, and each host's canary.
 
     READ ONLY: it will NOT create a registry for a project that has none. A class no verify
     has written for reads "nothing recorded yet", which is not the same as zero counts.
     """
     from datetime import UTC, datetime
 
-    from orchestrator.verify_cache.registry import RegistryError
     from orchestrator.verify_cache.status import render_units_status, units_status_json
-    from orchestrator.verify_cache.units.store import TestUnitStore, TestUnitSummary
 
-    summary: TestUnitSummary | RegistryError
-    try:
-        summary = asyncio.run(TestUnitStore.of(Path(config.project_root)).summary())
-    except RegistryError as e:
-        summary = e
-    now = datetime.now(UTC)
+    summary, now = _test_unit_summary(config), datetime.now(UTC)
     if as_json:
         click.echo(json.dumps(units_status_json(summary, now)))
         return
     for line in render_units_status(summary, now):
         click.echo(line)
+
+
+def _test_unit_summary(config: OrchestratorConfig) -> 'TestUnitSummary | RegistryError':
+    """The summary of the project's test-unit store, or why it cannot be read. Creates nothing."""
+    from orchestrator.verify_cache.registry import RegistryError
+    from orchestrator.verify_cache.units.store import TestUnitStore
+
+    try:
+        return asyncio.run(TestUnitStore.of(Path(config.project_root)).summary())
+    except RegistryError as e:
+        return e
+
+
+@verify_cache_units_group.group('check')
+def verify_cache_units_check_group():
+    """Answer a task that waits on the test-unit cache: exit 0 for yes, 75 for not yet, 1 when it cannot be told.
+
+    READ ONLY, and prints what it saw or what is missing.
+    """
+
+
+@verify_cache_units_check_group.command('live')
+@pass_config()
+def verify_cache_units_check_live_cmd(config: OrchestratorConfig):
+    """Were units of every allowed class seen to replay, or that they would, on every host that merges?
+
+    Asks about each host that ran a merge verify in the last 24 hours.
+    """
+    from datetime import UTC, datetime
+
+    from orchestrator.verify_cache.units.checks import check_live
+
+    allowed = config.verify_cache.allowed_test_unit_classes()
+    _exit_as_checked(check_live(allowed, _test_unit_summary(config), datetime.now(UTC)))
+
+
+@verify_cache_units_check_group.command('on')
+@pass_config()
+@click.argument('unit_class', metavar='CLASS', type=click.Choice([member.value for member in TestUnitClass]))
+def verify_cache_units_check_on_cmd(config: OrchestratorConfig, unit_class: str):
+    """Is CLASS on, and has it replayed since, and for rust also left a program out?"""
+    from datetime import UTC, datetime
+
+    from orchestrator.verify_cache.units.checks import check_on
+
+    allowed = config.verify_cache.allowed_test_unit_classes()
+    _exit_as_checked(check_on(TestUnitClass(unit_class), allowed, _test_unit_summary(config), datetime.now(UTC)))
+
+
+def _exit_as_checked(checked: 'Checked') -> NoReturn:
+    from orchestrator.verify_cache.check_answer import CHECK_EXITS
+
+    for line in checked.lines:
+        click.echo(line)
+    sys.exit(CHECK_EXITS[checked.answer])
 
 
 @verify_cache_group.command('audit-run')
