@@ -183,6 +183,8 @@ class MergeVerifyDispatchFacts:
     the dispatch never consulted the deep policy or the base policy.
     ``chain_truncated_reason`` and ``chain_truncated_at`` are always written,
     null unless the verify ran on a built chain that stopped short.
+    ``chain_id`` is always written, null on a verify that is not a merge-chain
+    round's tip (shared/src/shared/merge_chain.py, task 10759).
     """
 
     runner_reason: RunnerReason | None = None
@@ -191,6 +193,7 @@ class MergeVerifyDispatchFacts:
     chain_depth_reason: ChainDepthReason | None = None
     anchor_reason: RemergeReason | None = None
     truncation: ChainTruncation | None = None
+    chain_id: str | None = None
 
     def event_fields(self) -> dict[str, object]:
         return {
@@ -202,6 +205,7 @@ class MergeVerifyDispatchFacts:
             'anchor_reason': _wire(self.anchor_reason),
             **_truncation_fields(self.truncation),
             **_member_fields(self.members),
+            'chain_id': self.chain_id,
         }
 
     def covering(self, members: ChainMembers) -> MergeVerifyDispatchFacts:
@@ -215,6 +219,9 @@ class MergeVerifyDispatchFacts:
 
     def truncated_by(self, truncation: ChainTruncation | None) -> MergeVerifyDispatchFacts:
         return dataclasses.replace(self, truncation=truncation)
+
+    def with_chain_id(self, chain_id: str | None) -> MergeVerifyDispatchFacts:
+        return dataclasses.replace(self, chain_id=chain_id)
 
     def as_retry(self) -> MergeVerifyDispatchFacts:
         return dataclasses.replace(self, runner_reason=RunnerReason.RETRY_HELD_HOST)

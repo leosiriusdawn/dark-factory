@@ -631,6 +631,7 @@ class TestChainMembersOnTheVerifyRow:
             'chain_depth_reason': None, 'anchor_reason': None,
             'chain_truncated_reason': None, 'chain_truncated_at': None,
             'chain_request_ids': ['mr-a', 'mr-b'], 'chain_task_ids': ['1', '2'],
+            'chain_id': None,
         }
 
     def test_a_retry_covers_the_same_members(self) -> None:

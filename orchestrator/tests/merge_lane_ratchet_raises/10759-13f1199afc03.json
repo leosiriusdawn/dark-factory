@@ -1,0 +1,72 @@
+{
+  "task_id": "10759",
+  "reason": "chain-round ledger calls at the lane's round exits, PRD plans/merge-chain-visibility-prd.md \u03b2",
+  "measures": [
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/dead_base_ledger.py",
+      "baseline": 9,
+      "current": 10
+    },
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/inflight_verify.py",
+      "baseline": 90,
+      "current": 94
+    },
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/inflight_verify.py::InflightVerifyRun::__init__",
+      "baseline": 1,
+      "current": 2
+    },
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/inflight_verify.py::InflightVerifyRun::_build_planned_chain",
+      "baseline": 1,
+      "current": 2
+    },
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/inflight_verify.py::InflightVerifyRun::_take_verdict",
+      "baseline": 2,
+      "current": 3
+    },
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/verify_dispatch.py",
+      "baseline": 63,
+      "current": 64
+    },
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/verify_dispatch.py::VerifyDispatcher::_start_verify",
+      "baseline": 3,
+      "current": 4
+    },
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/worker.py",
+      "baseline": 1414,
+      "current": 1420
+    },
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/worker.py::SpeculativeMergeWorker::_finalize_inflight",
+      "baseline": 50,
+      "current": 53
+    },
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/worker.py::SpeculativeMergeWorker::_land_chain_prefix",
+      "baseline": 36,
+      "current": 38
+    },
+    {
+      "measure": "total:cognitive",
+      "key": "<cluster>",
+      "baseline": 7164,
+      "current": 7219
+    }
+  ]
+}

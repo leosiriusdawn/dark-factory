@@ -291,6 +291,15 @@ class EventType(StrEnum):
     # batch_size the entry's own member count (absent before task 11056).
     # verify_cancellation.py::read_merge_verify_cancelled decodes it.
     merge_verify_cancelled = 'merge_verify_cancelled'
+    # One merge-chain round minted, one settled, and one round record the
+    # ledger could not write (task 10759, plans/merge-chain-visibility-prd.md
+    # §8.1). task_id-keyed on the round's owner, phase='merge'. data is the
+    # to_event_data() of ChainRoundStarted, ChainRoundSettled and
+    # ChainRecordRejected in shared/src/shared/merge_chain.py, which decodes
+    # them; written by orchestrator/src/orchestrator/merge_lane/chain_rounds.py.
+    merge_chain_round_started = 'merge_chain_round_started'
+    merge_chain_round_settled = 'merge_chain_round_settled'
+    merge_chain_record_rejected = 'merge_chain_record_rejected'
     # A landing moved main past a test file the merge test schedule left out
     # although N-1 moves had missed it (plans/rotating-merge-test-schedule-prd.md
     # S2, task 12427). One row per breaching move, task_id-keyed, phase='merge';

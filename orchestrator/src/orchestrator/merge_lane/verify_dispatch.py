@@ -23,6 +23,7 @@ from typing import Any, ClassVar, overload
 from orchestrator.config import OrchestratorConfig
 from orchestrator.git_ops import GitOps
 from orchestrator.merge_lane.batch_rule import RulePlan
+from orchestrator.merge_lane.chain_rounds import ChainRounds
 from orchestrator.merge_lane.dead_base_ledger import DeadBaseSite, VoidPoint
 from orchestrator.merge_lane.dispatch_ports import (
     ChainPlanning,
@@ -272,6 +273,7 @@ class VerifyDispatcher:
         worktrees: DispatchWorktrees,
         contention: LeaseContention,
         timing: LaneTimingBudgets,
+        chain_rounds: ChainRounds,
     ) -> None:
         self._git_ops = git_ops
         self._host_allocator = host_allocator
@@ -288,6 +290,7 @@ class VerifyDispatcher:
         self._dead_bases = dead_bases
         self._merger = merger
         self._worktrees = worktrees
+        self._chain_rounds = chain_rounds
         self._chain_invalidated = False
         self._announced_parks: dict[str, str | None] = {}
         self._counters = InflightVerifyCounters()
@@ -300,6 +303,7 @@ class VerifyDispatcher:
             counters=self._counters,
             custody=custody,
             chain_planning=chain_planning,
+            chain_rounds=chain_rounds,
             worktrees=worktrees,
             contention=contention,
             event_store=lane_context.event_store,
@@ -687,7 +691,8 @@ class VerifyDispatcher:
         would leak the lease. A planned chain's reservation is taken by
         :meth:`_place`'s last, synchronous call, so a raise after it is
         unexpected; the same arm still ends any reservation, idempotently, so
-        no link stays hidden from the pick if one does. From the verify task
+        no link stays hidden from the pick if one does. No merge-chain round
+        is minted before :meth:`_start_verify`, so that end names none. From the verify task
         on, lease, permit and reservation follow the entry's own release paths
         (task 7824).
         """
@@ -700,7 +705,7 @@ class VerifyDispatcher:
             placement = await self._place(item, lease, anchor_reason)
         except BaseException:
             with contextlib.suppress(BaseException):
-                self._chain_planning.end_chain_reservation(item.request.request_id)
+                self._chain_planning.end_chain_reservation(item.request.request_id, None)
             with contextlib.suppress(BaseException):
                 await allocator.release(lease)
             if item.permit is not None:
@@ -784,15 +789,20 @@ class VerifyDispatcher:
         The tested tree's base is resolved here, at dispatch; a planned chain's
         tree is published by its verify task when the build returns. A planned
         entry's successor base stays undecided until then, or until the verify
-        task ends first (task 12569).
+        task ends first (task 12569). A planned chain mints its merge-chain
+        round before the verify task that builds it exists (task 10759).
         """
         verify_wt = VerifyWorktreeHandle(merge_wt=item.merge_wt, spec_warm=False)
         entry_slot = InflightEntrySlot()
         base_tree = self._resolve_base_tree(item, placement.base_on_main)
         decided = _build_decision(placement.plan)
+        chain_id = None if placement.plan is None else self._chain_rounds.mint(
+            item.request, placement.plan, placement.rule_plan,
+        )
         planned_build = None if placement.plan is None else PlannedChainBuild(
             placement.plan,
             functools.partial(self._publish_build, entry_slot, base_tree, decided),
+            chain_id=chain_id,
         )
         verify_task = asyncio.ensure_future(
             self._custody.release_at_verdict(
@@ -820,6 +830,7 @@ class VerifyDispatcher:
             chain_plan=placement.plan,
             rule_plan=placement.rule_plan,
             successor_base_decided=decided,
+            chain_id=chain_id,
         )
         entry_slot.entry = entry
         if placement.plan is None:

@@ -1,0 +1,24 @@
+{
+  "task_id": "10759",
+  "reason": "the end of an interrupted finalize now tells a stop from a fault and a blocked owner from a restored one (esc-10759-9)",
+  "measures": [
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/chain_rounds.py",
+      "baseline": 43,
+      "current": 49
+    },
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/chain_rounds.py::ChainEnd::interrupted",
+      "baseline": 0,
+      "current": 3
+    },
+    {
+      "measure": "total:cognitive",
+      "key": "<cluster>",
+      "baseline": 7224,
+      "current": 7229
+    }
+  ]
+}

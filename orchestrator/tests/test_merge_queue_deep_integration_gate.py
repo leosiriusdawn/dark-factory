@@ -3268,12 +3268,18 @@ class TestRow8DeepFailsNeverFeedTheThrashLadder:
             f'resolved: {sorted(resolved, key=int)!r}'
         )
 
-        # 2 — the durable tier is silent for every task in the queue.
+        # 2 — the durable tier is silent for every task in the queue, beside
+        # the merge-chain round records each red round writes (task 10759).
+        round_records = {
+            EventType.merge_chain_round_started.value, EventType.merge_chain_round_settled.value,
+        }
         for tid in scene.reqs:
-            assert _events_for_task(scene.db_path, tid) == ['merge_queued'], (
-                f'task {tid} emitted more than its own enqueue event: '
-                f'{_events_for_task(scene.db_path, tid)!r}'
+            events = [e for e in _events_for_task(scene.db_path, tid) if e not in round_records]
+            assert events == ['merge_queued'], (
+                f'task {tid} emitted more than its own enqueue event: {events!r}'
             )
+        settles = _rows_of_type(scene.db_path, EventType.merge_chain_round_settled)
+        assert [row['landed'] for row in settles] == [0, 0], settles
         attempts = _rows_of_type(scene.db_path, EventType.merge_attempt)
         assert attempts == [], (
             f'a red deep tip must write no merge_attempt row — that row is '

@@ -7,13 +7,24 @@ base it voided on.
 """
 from __future__ import annotations
 
-import pytest
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
 
+import pytest
+from shared.runs_read.merge_lane import VerdictVoidRow, merge_verify_activity_in_window
+from shared.runs_read.query import Read, read_runs_db
+
+from orchestrator.event_store import EventStore, EventType
 from orchestrator.merge_lane.dead_base_ledger import (
     DeadBaseKiller,
     DeadBaseLedger,
     DeadBaseSite,
+    VerdictVoided,
+    VoidPoint,
 )
+from orchestrator.merge_lane.types import RemergeBase
+from orchestrator.merge_verify_facts import RemergeReason
 
 _HEAD = DeadBaseKiller(DeadBaseSite.HEAD_FAILED, '7')
 _GATE = DeadBaseKiller(DeadBaseSite.GATE_REBASED, '42')
@@ -161,8 +172,8 @@ class TestReleaseLandedModuloDocs:
 class TestKillerWire:
     def test_to_wire_is_plain_strings(self) -> None:
         wire = DeadBaseKiller(DeadBaseSite.GATE_REBASED, '42').to_wire()
-        assert wire == {'site': 'gate_rebased', 'task_id': '42'}
-        assert all(type(v) is str for v in wire.values())
+        assert wire == {'site': 'gate_rebased', 'task_id': '42', 'chain_id': None}
+        assert type(wire['site']) is str and type(wire['task_id']) is str
 
     def test_site_vocabulary_is_closed(self) -> None:
         assert {site.value for site in DeadBaseSite} == {
@@ -170,3 +181,77 @@ class TestKillerWire:
             'gate_rebased', 'gate_reanchor', 'gate_unlanded', 'dispatch_void',
             'stale_discard', 'chain_released', 'requeued', 'abandoned',
         }
+
+
+class TestKillerChainId:
+    """A chain_released killer names the round whose hold ended (plans/merge-chain-visibility-prd.md §8.1)."""
+
+    def test_a_killer_outside_a_round_writes_a_null_chain_id(self) -> None:
+        assert DeadBaseKiller(DeadBaseSite.HEAD_FAILED, '7').to_wire() == {
+            'site': 'head_failed', 'task_id': '7', 'chain_id': None,
+        }
+
+    def test_a_chain_released_killer_writes_its_round(self) -> None:
+        killer = DeadBaseKiller(DeadBaseSite.CHAIN_RELEASED, 't', chain_id='ch-1')
+        assert killer.to_wire()['chain_id'] == 'ch-1'
+
+    def test_the_ledger_keeps_the_first_killers_chain_id(self) -> None:
+        ledger = DeadBaseLedger(cap=3)
+        ledger.record('c0', DeadBaseKiller(DeadBaseSite.CHAIN_RELEASED, 't', chain_id='ch-1'))
+        ledger.record('c0', DeadBaseKiller(DeadBaseSite.CHAIN_RELEASED, 't', chain_id='ch-2'))
+        killer = ledger.killer_of('c0')
+        assert killer is not None and killer.chain_id == 'ch-1'
+
+
+class TestVerdictVoided:
+    """A verdict_voided row names its round and its killer's round (plans/merge-chain-visibility-prd.md §8.1, H10 and H11)."""
+
+    _EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
+
+    def _written(self, tmp_path: Path, voided: VerdictVoided) -> tuple[VerdictVoidRow, dict[str, Any]]:
+        """*voided* written to a real store: the dashboard reader's row, and the stored data."""
+        events = EventStore(tmp_path / 'events.db', 'run-1')
+        events.emit(EventType.verdict_voided, task_id='S', phase='merge', data=voided.to_event_data())
+        result = read_runs_db(events.db_path, merge_verify_activity_in_window(since=self._EPOCH, per_type=5))
+        assert isinstance(result, Read), result
+        (void,) = result.value.voids
+        (stored,) = events.fetch_events_since(EventType.verdict_voided, self._EPOCH, fire_safe=False)
+        return void, stored['data']
+
+    def test_a_void_in_a_round_names_its_round_and_the_round_that_killed_its_base(self, tmp_path: Path) -> None:
+        void, data = self._written(tmp_path, VerdictVoided(
+            dead_link='d' * 40,
+            point=VoidPoint.ADOPTION,
+            item_commit='c' * 40,
+            killer=DeadBaseKiller(DeadBaseSite.CHAIN_RELEASED, 't', chain_id='ch-0'),
+            chain_id='ch-1',
+            anchor=RemergeBase('a' * 40, RemergeReason.LIVE_TIP),
+        ))
+
+        assert (void.task_id, void.chain_id, void.killer_site, void.item_commit) == (
+            'S', 'ch-1', 'chain_released', 'c' * 40,
+        )
+        assert data == {
+            'dead_link': 'd' * 40,
+            'reason': 'chain_dead',
+            'point': 'adoption',
+            'item_commit': 'c' * 40,
+            'killer': {'site': 'chain_released', 'task_id': 't', 'chain_id': 'ch-0'},
+            'chain_id': 'ch-1',
+            'anchor_reason': 'live_tip',
+            'anchor_base': 'a' * 40,
+        }
+
+    def test_a_void_outside_a_round_with_an_unknown_killer_writes_nulls(self, tmp_path: Path) -> None:
+        void, data = self._written(tmp_path, VerdictVoided(
+            dead_link='d' * 40,
+            point=VoidPoint.DISPATCH,
+            item_commit=None,
+            killer=None,
+            chain_id=None,
+            anchor=RemergeBase('a' * 40, RemergeReason.LIVE_TIP),
+        ))
+
+        assert (void.chain_id, void.killer_site) == (None, None)
+        assert {'killer', 'chain_id'} <= data.keys()
+        assert (data['killer'], data['chain_id']) == (None, None)

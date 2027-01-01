@@ -26,12 +26,14 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Protocol
 
+from shared.merge_chain import ChainFault, MemberFinal
 from shared.merge_evidence import VerdictFacts
 
 from orchestrator.event_store import EventStore
 from orchestrator.git_ops import GitOps, MergeVerifyLeaseContended, MergeVerifyLeaseHeld
 from orchestrator.git_run import run_in_worktree_triple
 from orchestrator.merge_lane.batch_state import EntryVerdict, MemberTip
+from orchestrator.merge_lane.chain_rounds import ChainEnd, ChainRounds
 from orchestrator.merge_lane.dispatch_ports import (
     ChainPlanning,
     DispatchCustody,
@@ -193,6 +195,7 @@ class InflightVerifyLane:
     counters: InflightVerifyCounters
     custody: DispatchCustody
     chain_planning: ChainPlanning
+    chain_rounds: ChainRounds
     worktrees: DispatchWorktrees
     contention: LeaseContention
     event_store: Callable[[], EventStore | None]
@@ -209,10 +212,12 @@ class PlannedChainBuild:
 
     *publish* is the dispatcher's never-raising hook, called once with the
     build's result (None when it degraded) before the verify starts.
+    *chain_id* is the merge-chain round the dispatch minted for it (task 10759).
     """
 
     plan: ChainPlan
     publish: Callable[[ChainResult | None], None]
+    chain_id: str | None = None
 
 
 @dataclass(frozen=True)
@@ -286,6 +291,7 @@ class InflightVerifyRun:
         self._req = call.item.request
         self._lease = call.lease
         self._chain = call.chain
+        self._chain_id = call.planned_build.chain_id if call.planned_build is not None else None
         self._slot = call.entry_slot
         self._dispatch_facts = with_chain_as_built(call.dispatch_facts, self._req, call.chain)
         self._apply_target(self._resolve_target())
@@ -392,13 +398,33 @@ class InflightVerifyRun:
         planned = self._call.planned_build
         if planned is None:
             return
-        with self._verify_wt.acquiring_window():
-            self._chain = await self._lane.chain_planning.build_planned_chain(
-                self._item, planned.plan,
-            )
-            planned.publish(self._chain)
-        self._dispatch_facts = with_chain_as_built(self._call.dispatch_facts, self._req, self._chain)
+        try:
+            with self._verify_wt.acquiring_window():
+                self._chain = await self._lane.chain_planning.build_planned_chain(
+                    self._item, planned.plan,
+                )
+                planned.publish(self._chain)
+        except Exception:
+            self._settle_round(ChainEnd.build_declined())
+            raise
+        self._dispatch_facts = self._record_build(
+            with_chain_as_built(self._call.dispatch_facts, self._req, self._chain),
+        )
         self._apply_target(self._resolve_target())
+
+    def _record_build(self, facts: MergeVerifyDispatchFacts) -> MergeVerifyDispatchFacts:
+        """Note the build on the round, or settle the round when nothing built;
+        a built chain's verify carries the round's id on its ``merge_verify`` row."""
+        rounds, chain = self._lane.chain_rounds, self._chain
+        if chain is None:
+            rounds.settle(self._chain_id, ChainEnd.build_declined())
+            return facts
+        rounds.note_built(self._chain_id, chain)
+        return facts.with_chain_id(self._chain_id)
+
+    def _settle_round(self, end: ChainEnd) -> None:
+        """Settle this verify's round with *end*; a no-op when it has none or it is settled."""
+        self._lane.chain_rounds.settle(self._chain_id, end)
 
     async def _swap_to_warm_lane(self) -> None:
         """Swap a local verify onto the persistent warm merge-verify lane.
@@ -597,14 +623,21 @@ class InflightVerifyRun:
 
         A release is no verdict on the members (task 12439): it is recorded but
         not settled in the batch state, so nobody is made alone, and the
-        worktree it ran in is given back here since its merge commit is dead."""
+        worktree it ran in is given back here since its merge commit is dead.
+
+        A chain tip's round settles here unless the tip adopts; a release is a
+        red tip, since its facts are red. The round ledger ignores a round
+        already settled, such as one whose build declined."""
         out = verify_task.result()
         released = isinstance(out, MainRedRelease)
         facts, observation_id = self._record_verdict(out)
+        self._lane.chain_rounds.note_verdict(self._chain_id, observation_id)
         if not released:
             self._lane.chain_planning.note_verdict(self._entry_verdict(out is None, facts, observation_id))
         self._lane.custody.note_verify_completed(out, self._slot, self._lease)
         self._chain_adopting = self._chain is not None and out is None
+        if not self._chain_adopting:
+            self._settle_round(ChainEnd.of_tip(facts))
         self._verify_wt_handed_on = not released
         return _Verdict(out)
 
@@ -689,6 +722,7 @@ class InflightVerifyRun:
         """Trigger 1: the sole waiter gave up, so DROP the request, retiring it here
         (task 3082); a later teardown skips the vacated entry (worker.py::_settled_by_own_verify)."""
         lane, task_id = self._lane, self._req.task_id
+        self._settle_round(ChainEnd.cancelled(VerifyCancelCause.ABANDONED))
         await self._tear_down(VerifyCancelCause.ABANDONED)
         lane.counters.forget_dead_verify(task_id)
         lane.contention.clear_streak(task_id)
@@ -704,6 +738,7 @@ class InflightVerifyRun:
             'and re-queuing merge for re-verify after un-halt',
             task_id,
         )
+        self._settle_round(ChainEnd.cancelled(VerifyCancelCause.OPERATOR_HALT))
         await self._tear_down(VerifyCancelCause.OPERATOR_HALT)
         await self._lane.custody.requeue_from_verify(self._item, self._slot)
         self._lane.contention.clear_streak(task_id)
@@ -740,6 +775,9 @@ class InflightVerifyRun:
             abort.max_strikes,
         )
         emit_no_progress_abort(lane.event_store(), abort)
+        self._settle_round(ChainEnd.cancelled(
+            VerifyCancelCause.NO_PROGRESS, owner_final=MemberFinal.BLOCKED if abort.capped else None,
+        ))
         await self._tear_down(VerifyCancelCause.NO_PROGRESS)
         lane.contention.clear_streak(req.task_id)
         if abort.capped:
@@ -760,7 +798,9 @@ class InflightVerifyRun:
         7266), and hand the worktree back un-cleaned for finalize to dispose of
         beside the re-merge that replaces it (task 3251). The local fallback is
         the caller's decision. On the chain arm the lane is the ``finally``'s
-        to release, so nothing is handed back."""
+        to release, so nothing is handed back. The round stays open: finalize
+        ends it, or lands it when a containing green has claimed the entry
+        (worker.py::_own_verify_result)."""
         req = self._req
         logger.warning(
             'Task %s: remote runner unavailable (merge=%s) on host %s — '
@@ -803,6 +843,7 @@ class InflightVerifyRun:
         streak, elapsed = lane.contention.advance_streak(task_id, exc)
         if elapsed >= lane.tuning.MAX_CONTENDED_LEASE_DEFER_SECS:
             return await self._cap_out_contended_lane(exc, streak, elapsed)
+        self._settle_round(ChainEnd.aborted(ChainFault.VERIFY_LEASE_CONTENDED))
         self._log_contended_defer(exc, streak)
         await self._dispose_verify_worktree()
         backoff = max(0.0, lane.tuning.CONTENDED_LEASE_DEFER_MIN_PERIOD_SECS - waited)
@@ -819,6 +860,7 @@ class InflightVerifyRun:
         strictly increasing cap-out ordinal so no two cap-outs share a
         merge_outcome_signature; never round its figures coarser."""
         lane, task_id = self._lane, self._req.task_id
+        self._settle_round(ChainEnd.aborted(ChainFault.VERIFY_LEASE_CONTENDED, owner_final=MemberFinal.BLOCKED))
         lane.contention.clear_streak(task_id)
         lane.counters.forget_dead_verify(task_id)
         cap_out = lane.contention.next_cap_out()
@@ -878,6 +920,7 @@ class InflightVerifyRun:
         and re-queues; its next dispatch verifies its own subset tree, which
         ends in 'blocked' if that raises too."""
         lane, req = self._lane, self._req
+        self._settle_round(ChainEnd.aborted(ChainFault.VERIFY_RAISED))
         if self._chain is not None:
             lane.chain_planning.send_alone(req.request_id)
         logger.info(
@@ -977,7 +1020,7 @@ class InflightVerifyRun:
         containing verify keeps both for its landing (task 10995)."""
         lands = self._chain_adopting or (self._slot is not None and self._slot.lands_on_vouch)
         if self._chain is not None and not lands:
-            self._lane.chain_planning.end_chain_reservation(self._req.request_id)
+            self._lane.chain_planning.end_chain_reservation(self._req.request_id, self._chain_id)
         await self._release_chain_lane()
         if not lands:
             await self._drop_chain_item_ephemeral_wt()

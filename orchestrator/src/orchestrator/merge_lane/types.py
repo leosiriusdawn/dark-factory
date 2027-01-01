@@ -2244,6 +2244,9 @@ class InflightEntry:
                      planned no chain, so it exists iff :attr:`chain_plan`
                      does.  Until it is done the successor base is provisional
                      (remerge_base.py::undecided_build).
+    chain_id       : the merge-chain round this dispatch minted
+                     (merge_lane/chain_rounds.py, task 10759); ``None`` when
+                     it planned no chain or the round's record was refused.
     """
 
     item: SpeculativeItem
@@ -2269,6 +2272,7 @@ class InflightEntry:
     chain_plan: ChainPlan | None = None
     rule_plan: RulePlan | None = None
     successor_base_decided: asyncio.Future[None] | None = None
+    chain_id: str | None = None
 
     @property
     def lands_on_vouch(self) -> bool:

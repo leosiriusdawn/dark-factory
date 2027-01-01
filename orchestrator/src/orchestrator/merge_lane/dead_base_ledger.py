@@ -10,6 +10,9 @@ from __future__ import annotations
 import dataclasses
 from collections.abc import Iterator
 from enum import StrEnum
+from typing import Any
+
+from orchestrator.merge_lane.types import RemergeBase
 
 
 class DeadBaseSite(StrEnum):
@@ -50,13 +53,45 @@ class VoidPoint(StrEnum):
 
 @dataclasses.dataclass(frozen=True)
 class DeadBaseKiller:
-    """The site and task whose lane event first recorded a commit dead."""
+    """The site and task whose lane event first recorded a commit dead.
+
+    ``chain_id`` names the merge-chain round whose hold ended, on a
+    ``chain_released`` killer; None otherwise.
+    """
 
     site: DeadBaseSite
     task_id: str
+    chain_id: str | None = None
 
-    def to_wire(self) -> dict[str, str]:
-        return {'site': self.site.value, 'task_id': self.task_id}
+    def to_wire(self) -> dict[str, str | None]:
+        return {'site': self.site.value, 'task_id': self.task_id, 'chain_id': self.chain_id}
+
+
+@dataclasses.dataclass(frozen=True)
+class VerdictVoided:
+    """The data of a ``verdict_voided`` row: a verdict thrown away because *dead_link*, a base it was built on, is dead.
+
+    ``chain_id`` names the merge-chain round whose verdict it voids; the
+    killer's own ``chain_id`` names the round that killed the base.
+    """
+
+    dead_link: str
+    point: VoidPoint
+    item_commit: str | None
+    killer: DeadBaseKiller | None
+    chain_id: str | None
+    anchor: RemergeBase
+
+    def to_event_data(self) -> dict[str, Any]:
+        return {
+            'dead_link': self.dead_link,
+            'reason': 'chain_dead',
+            'point': self.point.value,
+            'item_commit': self.item_commit,
+            'killer': self.killer.to_wire() if self.killer is not None else None,
+            'chain_id': self.chain_id,
+            **self.anchor.to_wire(),
+        }
 
 
 class DeadBaseLedger:

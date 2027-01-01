@@ -370,7 +370,7 @@ class TestARequeuedPredecessorsCommitIsDead:
             )
             voids = run.dispatch_voids_of('T')
             assert [(v['dead_link'], v['killer']) for v in voids] == [
-                (s_commit, {'site': 'requeued', 'task_id': 'S'}),
+                (s_commit, {'site': 'requeued', 'task_id': 'S', 'chain_id': None}),
             ], voids
             assert run.divergence_alarms() == []
 
@@ -405,7 +405,7 @@ class TestAnAbandonedPredecessorsCommitIsDead:
             )
             voids = run.dispatch_voids_of('T')
             assert [(v['dead_link'], v['killer']) for v in voids] == [
-                (s_commit, {'site': 'abandoned', 'task_id': 'S'}),
+                (s_commit, {'site': 'abandoned', 'task_id': 'S', 'chain_id': None}),
             ], voids
             assert run.divergence_alarms() == []
 
@@ -453,7 +453,7 @@ class TestAnAbandonedPredecessorsCommitIsDead:
             )
             voids = run.dispatch_voids_of('T')
             assert [(v['dead_link'], v['killer']) for v in voids] == [
-                (s_commit, {'site': 'abandoned', 'task_id': 'S'}),
+                (s_commit, {'site': 'abandoned', 'task_id': 'S', 'chain_id': None}),
             ], voids
             assert run.divergence_alarms() == []
 
