@@ -237,7 +237,6 @@ class TestEachLegCommandOfAnAllowedVerify:
 
         assert session.role == 'merge'
         assert session.stop_at == NOW + timedelta(seconds=_TIMEOUT + docs.STOP_MARGIN_SECONDS)
-        assert session.canary_due is False
 
     @pytest.mark.asyncio
     async def test_a_session_that_cannot_be_written_is_off_and_leaves_no_directory(self, tmp_path, monkeypatch):

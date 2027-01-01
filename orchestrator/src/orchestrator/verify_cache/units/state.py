@@ -513,6 +513,16 @@ def trusted(host: HostRecord | None, started_at: datetime) -> bool:
     return host.canary_failing_since is None and (host.canary_failed_at is None or started_at > host.canary_failed_at)
 
 
+def believed(verify: TestUnitsRecord, host: HostRecord | None) -> TestUnitsRecord:
+    """*verify* with only its trusted sessions, *host* being its host's record (None: no row)."""
+    if host is None:
+        return verify
+    return dataclasses.replace(verify, sessions=tuple(
+        session for session in verify.sessions
+        if session.started_at is not None and trusted(host, session.started_at)
+    ))
+
+
 def canary_failed(host: HostRecord, now: datetime) -> HostMoved:
     """*host* after a report admitted *now* said its canary failed; told once it has failed for
     CANARY_FAILS_FOR."""

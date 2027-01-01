@@ -22,9 +22,9 @@ how the session ended (verify_record.LegSession) with the faults it journalled, 
 session removes its directory. A session that cannot be ended or read back is unreported, with what
 could be read of it, and never fails its command. The access's settle then gives the verify's record
 its no-verdict: R1 from the sessions alone, else R2, every replay's citation backed by the store in
-one read. Once the verify's event is emitted, the access's admit admits its complete reports citing
-it, keeps the evidence of their divergences, and asks for these to be filed (filing.py) in the
-background.
+one read, and none of a session that is not trusted because its host's canary failed (state.py).
+Once the verify's event is emitted, the access's admit admits what it brought (admit.py), one verify
+at a time, and asks for its divergences to be filed (filing.py) in the background.
 
 The client is built by the deployed checkout's own df_verify_units.py --build, as a subprocess,
 once per access; a failed build is tried again at the next verify.
@@ -59,14 +59,15 @@ from orchestrator.merge_verify_facts import RunnerReason
 from orchestrator.verify_cache.instants import utc_now
 from orchestrator.verify_cache.modes import TestUnitClass, VerifyRole, forced_off
 from orchestrator.verify_cache.registry import Registry
-from orchestrator.verify_cache.units import collector, decide, journal
-from orchestrator.verify_cache.units.admit import admit_reports
+from orchestrator.verify_cache.units import collector, decide, journal, state
+from orchestrator.verify_cache.units.admit import admit_verify
 from orchestrator.verify_cache.units.documents import (
     CLIENT_VARIABLE,
     ON_VARIABLE,
     SESSION_VARIABLE,
     STOP_MARGIN_SECONDS,
     ClassState,
+    Divergence,
     FlakeDebt,
     Session,
     SessionRecordings,
@@ -78,8 +79,10 @@ from orchestrator.verify_cache.units.documents import (
 from orchestrator.verify_cache.units.filing import DivergenceFiling
 from orchestrator.verify_cache.units.flake_debt import units_in_debt
 from orchestrator.verify_cache.units.pins import PinSubject
+from orchestrator.verify_cache.units.state import HostRecord
 from orchestrator.verify_cache.units.store import TestUnitStore
 from orchestrator.verify_cache.units.verify_record import (
+    CacheUse,
     LegSession,
     NoVerdict,
     OffReason,
@@ -423,6 +426,7 @@ class TestUnitsAccess:
     filing: DivergenceFiling | None = None
     host: Callable[[], str] = socket.gethostname
     _client: _ClientMemo = field(default_factory=_ClientMemo, init=False, repr=False)
+    _admitting: asyncio.Lock = field(default_factory=asyncio.Lock, init=False, repr=False)
 
     @classmethod
     def on_dispatcher(
@@ -499,6 +503,7 @@ class TestUnitsAccess:
         recordings = await self.store.snapshot()
         pins = await self.store.pins()
         records = await self.store.class_records()
+        host = await self.store.host_record(self.host())
         flake_debt = await asyncio.to_thread(self._debt_of, recordings)
         warm_base = dispatch_reason == RunnerReason.DRIFT_CHECK or await asyncio.to_thread(self.persistent_lane, worktree)
         directory = await asyncio.to_thread(_write_recordings, self.sessions_root, recordings)
@@ -511,7 +516,8 @@ class TestUnitsAccess:
             pinned_units=frozenset(pin.subject for pin in pins if pin.subject_kind is PinSubject.TEST_UNIT),
             pinned_programs=frozenset(pin.subject for pin in pins if pin.subject_kind is PinSubject.PROGRAM),
             flake_debt=flake_debt,
-            spot_check=SpotCheck(config.units_spot_check_share, ''), canary_due=False, stop_at=self.clock(),
+            spot_check=SpotCheck(config.units_spot_check_share, ''), canary_due=state.canary_due(host, self.clock()),
+            stop_at=self.clock(),
             recordings=str(directory / _RECORDINGS),
         )
         return _Prepared(directory, client, template, self.clock, self.collector_seams)
@@ -523,39 +529,53 @@ class TestUnitsAccess:
 
     async def settle(self, record: TestUnitsRecord, *, passed: bool) -> TestUnitsRecord:
         """*record* with its no-verdict: R1's for a verify that *passed* or not, else R2's when a
-        replay's citation names no live recording. A store that cannot be read backs nothing."""
+        replay's citation names no live recording, or a session that replayed is not trusted. A store
+        that cannot be read backs nothing."""
         no_verdict = record.no_verdict_for(passed)
-        cited = tuple(dict.fromkeys(record.replay_citations))
-        if no_verdict is not None or not cited:
+        if no_verdict is not None or not record.rests_on_replays:
             return record.settled(no_verdict)
+        cited = tuple(dict.fromkeys(record.replay_citations))
         try:
-            backed = await self.store.backed(cited)
+            doubted = record.without(state.believed(record, await self._host_of(record)))
+            backed = await self.store.backed(cited) - frozenset(doubted.replay_citations)
         except Exception as exc:
             logger.warning('verify_cache.units.backing_unreadable citations=%d: %s', len(cited), _said(exc))
-            backed = frozenset()
+            return record.settled(NoVerdict.UNBACKED, cited)
         unbacked = tuple(citation for citation in cited if citation not in backed)
-        return record.settled(NoVerdict.UNBACKED if unbacked else None, unbacked)
+        return record.settled(NoVerdict.UNBACKED if unbacked or doubted.rests_on_replays else None, unbacked)
+
+    async def _host_of(self, record: TestUnitsRecord) -> HostRecord | None:
+        """The row of *record*'s host as its admission will leave it, if one of its own canaries failed."""
+        if record.host is None:
+            return None
+        host = await self.store.host_record(record.host)
+        if not any(session.canary_failed for session in record.sessions):
+            return host
+        return state.canary_failed(host or HostRecord(record.host), self.clock()).record
 
     async def admit(self, record: TestUnitsRecord, *, evidence_event_id: int, run_id: str) -> None:
-        """Admit *record*'s complete reports, of the classes its verify allowed, citing verify event
-        *evidence_event_id* of run *run_id*, whatever the verdict (R3), and have what diverged filed,
-        without waiting for it. A failure is logged and never raised, so it changes no verdict and no
-        emitted row."""
-        reports = record.reports
-        if not reports:
+        """Admit what *record*'s verify brought, citing verify event *evidence_event_id* of run *run_id*,
+        whatever the verdict (R3), and have what diverged filed, without waiting for it. A verify that
+        asked nothing of the cache opens no store. A failure is logged and never raised, so it changes no
+        verdict and no emitted row."""
+        if record.cache_use is CacheUse.NOT_ASKED:
             return
-        if self.filing is not None:
-            await self.filing.keep_evidence(divergence for report in reports for divergence in report.divergences)
         try:
-            await admit_reports(
-                self.store, reports, evidence_event_id=evidence_event_id, run_id=run_id, classes=record.classes,
-            )
+            async with self._admitting:
+                await admit_verify(
+                    self.store, record, evidence_event_id=evidence_event_id, run_id=run_id,
+                    keep_evidence=self._keep_evidence,
+                )
         except Exception as exc:
             logger.warning(
-                'verify_cache.units.not_admitted event=%d reports=%d: %s', evidence_event_id, len(reports), _said(exc),
+                'verify_cache.units.not_admitted event=%d reports=%d: %s', evidence_event_id, len(record.reports), _said(exc),
             )
-        if self.filing is not None:
+        if self.filing is not None and record.reports:
             self.filing.ask(run_id)
+
+    async def _keep_evidence(self, divergences: Iterable[Divergence]) -> None:
+        if self.filing is not None:
+            await self.filing.keep_evidence(divergences)
 
 
 def _write_recordings(sessions_root: Path, recordings: SessionRecordings) -> Path:

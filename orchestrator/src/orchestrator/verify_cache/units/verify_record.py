@@ -256,6 +256,16 @@ class TestUnitsRecord:
             if unit.decision is TestUnitDecision.REPLAY and unit.cites is not None
         )
 
+    @property
+    def rests_on_replays(self) -> bool:
+        """Whether a complete report says that a unit replayed or a program was left out."""
+        return any(session.report is not None and session.replayed for session in self.sessions)
+
+    def without(self, other: TestUnitsRecord) -> TestUnitsRecord:
+        """This record of only those sessions *other* does not have."""
+        return dataclasses.replace(
+            self, sessions=tuple(session for session in self.sessions if session not in other.sessions))
+
     def no_verdict_for(self, passed: bool) -> NoVerdict | None:
         """R1 for a verify that *passed*, over the sessions its pass rests on, or did not, over every session."""
         sessions = self.sessions

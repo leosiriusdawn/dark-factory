@@ -395,6 +395,10 @@ class TestUnitStore:
     async def host_records(self) -> tuple[HostRecord, ...]:
         return await self._call(state_rows.host_records)
 
+    async def host_record(self, host: str) -> HostRecord | None:
+        """The record of *host*, None when no verify of it has asked anything of the cache."""
+        return {record.host: record for record in await self.host_records()}.get(host)
+
     async def note_hosts(self, verify: TestUnitsRecord) -> None:
         """Write what *verify* says of the host it ran on: what its sessions' canaries found, and whether
         it could use the cache. A failed canary evicts every recording the host made since it last
@@ -879,8 +883,10 @@ def _decide_states(
     notices: list[state.Notice] = []
     for unit_class in classes:
         facts = _class_facts(unit_class, pins, hosts, recorded)
-        moved = state.moved(_class_record(conn, unit_class, now), facts, now)
-        state_rows.write_class_record(conn, moved.record, now)
+        record = _class_record(conn, unit_class, now)
+        moved = state.moved(record, facts, now)
+        if moved.record != record:
+            state_rows.write_class_record(conn, moved.record, now)
         notices.extend(moved.notices)
     state_rows.add_notices(conn, notices)
     return tuple(notices)
