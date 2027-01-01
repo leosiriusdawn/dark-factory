@@ -71,13 +71,12 @@ from orchestrator.verify_cache.units.documents import (
 )
 from orchestrator.verify_cache.units.evidence import Evidence, EvidenceFiles, NoEvidence
 from orchestrator.verify_cache.units.pins import Pin, PinSubject, TaskRef, subject_kind_of
+from orchestrator.verify_cache.units.state import TASKS_A_DAY
 from orchestrator.verify_cache.units.store import TestUnitStore
 
 logger = logging.getLogger(__name__)
 
 DARK_FACTORY: Final = 'dark_factory'
-#: How many tasks a class files a day, its summaries apart (A8.6 Storms).
-TASKS_A_DAY: Final = 10
 #: How many sites a summary's details list, over every pass that adds to them, before the rest are only counted.
 SITES_LISTED: Final = 100
 #: For how long a key the curator dropped is not submitted again.

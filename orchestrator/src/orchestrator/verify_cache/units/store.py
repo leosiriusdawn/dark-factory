@@ -25,8 +25,7 @@ import sqlite3
 from collections import Counter
 from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, replace
-from datetime import date, datetime, timedelta
-from enum import StrEnum
+from datetime import date, datetime
 from pathlib import Path
 from types import MappingProxyType
 from typing import Any, Final, NamedTuple, TypeVar
@@ -34,6 +33,7 @@ from typing import Any, Final, NamedTuple, TypeVar
 from orchestrator.verify_cache.instants import datetime_or_none, iso_or_none, require_aware, utc_now
 from orchestrator.verify_cache.recording import RECORDING_MAX_AGE
 from orchestrator.verify_cache.registry import in_transaction, read_only, registry_db_path
+from orchestrator.verify_cache.units import state_rows
 from orchestrator.verify_cache.units.documents import (
     Citation,
     CitedBuild,
@@ -63,6 +63,7 @@ from orchestrator.verify_cache.units.pins import (
     pinned_by,
     subject_kind_of,
 )
+from orchestrator.verify_cache.units.state import FILINGS_KEPT, ClassRecord, FilingDay, HostRecord
 
 logger = logging.getLogger(__name__)
 
@@ -73,10 +74,7 @@ _CHUNK = 500
 #: How many recordings one unit keeps, the most recent by run (A8.12 item 2): enough for a few
 #: hosts with different libraries to keep theirs side by side.
 RECORDINGS_PER_UNIT = 4
-#: For how long a class record keeps the number of tasks a day filed: the storm rule looks back a week.
-FILINGS_KEPT = timedelta(days=7)
-
-_SCHEMA = """
+_RECORDINGS_SCHEMA = """
 CREATE TABLE IF NOT EXISTS test_unit_contents (
     digest TEXT PRIMARY KEY,
     body TEXT NOT NULL
@@ -133,28 +131,8 @@ CREATE TABLE IF NOT EXISTS test_unit_pins (
     recorded_at TEXT,
     PRIMARY KEY (subject_kind, subject)
 );
-CREATE TABLE IF NOT EXISTS test_unit_classes (
-    unit_class TEXT PRIMARY KEY,
-    state TEXT NOT NULL,
-    state_since TEXT NOT NULL,
-    period_start TEXT NOT NULL,
-    merge_verifies INTEGER NOT NULL,
-    checks INTEGER NOT NULL,
-    missed_inputs TEXT NOT NULL,
-    returns_to_log TEXT NOT NULL,
-    filings TEXT NOT NULL,
-    inhibition TEXT,
-    inhibited_since TEXT,
-    updated_at TEXT NOT NULL
-);
-CREATE TABLE IF NOT EXISTS test_unit_hosts (
-    host TEXT PRIMARY KEY,
-    canary_passed_at TEXT,
-    canary_failing_since TEXT,
-    unusable_streak INTEGER NOT NULL,
-    updated_at TEXT NOT NULL
-);
 """
+_SCHEMA = _RECORDINGS_SCHEMA + state_rows.SCHEMA
 
 
 @dataclass(frozen=True)
@@ -212,79 +190,6 @@ def _require_admitted(
     if row_id < 1:
         raise ValueError(f'{where} has a row id below 1')
     _require_provenance(where, host, evidence_event_id, run_id, recorded_at)
-
-
-class InhibitionReason(StrEnum):
-    """Why a class may not turn on: it does not pay for itself (A8.5), or a storm (A8.6)."""
-
-    ECONOMICS = 'economics'
-    STORM = 'storm'
-
-
-@dataclass(frozen=True)
-class Inhibition:
-    reason: InhibitionReason
-    since: datetime
-
-
-@dataclass(frozen=True)
-class FilingDay:
-    """How many tasks the loop filed for a class on *day*, for the daily cap (A8.6 Storms)."""
-
-    day: date
-    filed: int
-
-
-@dataclass(frozen=True)
-class ClassRecord:
-    """The loop's record of one class (A8.6): its state and since when, the clean period's start and
-    what it has counted since (merge verifies, held recordings checked by a real run), the times of
-    missed inputs and wrong builds and of returns to log, the tasks filed per day, and an inhibition."""
-
-    unit_class: TestUnitClass
-    state: ClassState
-    state_since: datetime
-    period_start: datetime
-    merge_verifies: int
-    checks: int
-    missed_inputs: tuple[datetime, ...]
-    returns_to_log: tuple[datetime, ...]
-    filings: tuple[FilingDay, ...]
-    inhibition: Inhibition | None
-
-    def __post_init__(self) -> None:
-        for name in ('state_since', 'period_start'):
-            require_aware(f'class_record.{name}', getattr(self, name))
-        for name in ('missed_inputs', 'returns_to_log'):
-            for instant in getattr(self, name):
-                require_aware(f'class_record.{name}', instant)
-        if self.inhibition is not None:
-            require_aware('class_record.inhibition.since', self.inhibition.since)
-        for name in ('merge_verifies', 'checks'):
-            if getattr(self, name) < 0:
-                raise ValueError(f'class_record.{name} must be >= 0, got {getattr(self, name)}')
-        days = [filing.day for filing in self.filings]
-        if any(filing.filed < 0 for filing in self.filings) or len(set(days)) != len(days):
-            raise ValueError(f'class_record.filings must name each day once with a count >= 0, got {self.filings}')
-
-
-@dataclass(frozen=True)
-class HostRecord:
-    """The loop's record of one host: when its canary last passed, since when it fails, and how
-    many verifies in a row could not use the cache (R1)."""
-
-    host: str
-    canary_passed_at: datetime | None
-    canary_failing_since: datetime | None
-    unusable_streak: int
-
-    def __post_init__(self) -> None:
-        if not self.host:
-            raise ValueError('host_record.host is empty')
-        for name in ('canary_passed_at', 'canary_failing_since'):
-            require_aware(f'host_record.{name}', getattr(self, name))
-        if self.unusable_streak < 0:
-            raise ValueError(f'host_record.unusable_streak must be >= 0, got {self.unusable_streak}')
 
 
 class PrunedTestUnits(NamedTuple):
@@ -460,7 +365,7 @@ class TestUnitStore:
     async def write_class_record(self, record: ClassRecord) -> None:
         """Write *record*, replacing the class's earlier one."""
         now = self._clock()
-        await self._call(lambda conn: _write_class_record(conn, record, now))
+        await self._call(lambda conn: state_rows.write_class_record(conn, record, now))
 
     async def count_filed(self, unit_class: TestUnitClass, day: date, filed: int) -> None:
         """Add *filed* tasks to those *unit_class* filed on *day*, and drop the days FILINGS_KEPT before it.
@@ -469,15 +374,15 @@ class TestUnitStore:
         await self._call(lambda conn: _count_filed(conn, unit_class, day, filed, now))
 
     async def class_records(self) -> Mapping[TestUnitClass, ClassRecord]:
-        return await self._call(_class_records)
+        return await self._call(state_rows.class_records)
 
     async def write_host_record(self, record: HostRecord) -> None:
         """Write *record*, replacing the host's earlier one."""
         now = self._clock()
-        await self._call(lambda conn: _write_host_record(conn, record, now))
+        await self._call(lambda conn: state_rows.write_host_record(conn, record, now))
 
     async def host_records(self) -> tuple[HostRecord, ...]:
-        return await self._call(_host_records)
+        return await self._call(state_rows.host_records)
 
     async def backed(self, citations: Iterable[Citation]) -> frozenset[Citation]:
         """Those of *citations* that name a live recording by both its id and its verify event (R2),
@@ -955,87 +860,14 @@ def _pin(row: tuple[Any, ...]) -> Pin:
     )
 
 
-def _write_class_record(conn: sqlite3.Connection, record: ClassRecord, now: datetime) -> None:
-    inhibition = record.inhibition
-    conn.execute(
-        'INSERT OR REPLACE INTO test_unit_classes (unit_class, state, state_since, period_start, merge_verifies, '
-        'checks, missed_inputs, returns_to_log, filings, inhibition, inhibited_since, updated_at) '
-        'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
-        (
-            record.unit_class.value, record.state.value, record.state_since.isoformat(),
-            record.period_start.isoformat(), record.merge_verifies, record.checks,
-            json.dumps([instant.isoformat() for instant in record.missed_inputs]),
-            json.dumps([instant.isoformat() for instant in record.returns_to_log]),
-            json.dumps([[filing.day.isoformat(), filing.filed] for filing in record.filings]),
-            None if inhibition is None else inhibition.reason.value,
-            None if inhibition is None else inhibition.since.isoformat(),
-            now.isoformat(),
-        ),
-    )
-
-
 def _count_filed(
     conn: sqlite3.Connection, unit_class: TestUnitClass, day: date, filed: int, now: datetime,
 ) -> None:
-    record = _class_records(conn).get(unit_class) or ClassRecord(
-        unit_class, ClassState.LOG, state_since=now, period_start=now, merge_verifies=0, checks=0,
-        missed_inputs=(), returns_to_log=(), filings=(), inhibition=None,
-    )
+    record = state_rows.class_records(conn).get(unit_class) or ClassRecord.started(unit_class, now)
     counts = {filing.day: filing.filed for filing in record.filings if filing.day >= day - FILINGS_KEPT}
     counts[day] = counts.get(day, 0) + filed
     filings = tuple(FilingDay(on, counts[on]) for on in sorted(counts))
-    _write_class_record(conn, replace(record, filings=filings), now)
-
-
-def _class_records(conn: sqlite3.Connection) -> Mapping[TestUnitClass, ClassRecord]:
-    rows = conn.execute(
-        'SELECT unit_class, state, state_since, period_start, merge_verifies, checks, missed_inputs, '
-        'returns_to_log, filings, inhibition, inhibited_since FROM test_unit_classes ORDER BY unit_class',
-    )
-    records = (_class_record(row) for row in rows)
-    return MappingProxyType({record.unit_class: record for record in records})
-
-
-def _class_record(row: tuple[Any, ...]) -> ClassRecord:
-    (
-        unit_class, state, state_since, period_start, merge_verifies, checks, missed_inputs, returns_to_log,
-        filings, inhibition, inhibited_since,
-    ) = row
-    return ClassRecord(
-        unit_class=TestUnitClass(unit_class),
-        state=ClassState(state),
-        state_since=datetime.fromisoformat(state_since),
-        period_start=datetime.fromisoformat(period_start),
-        merge_verifies=merge_verifies,
-        checks=checks,
-        missed_inputs=tuple(datetime.fromisoformat(instant) for instant in json.loads(missed_inputs)),
-        returns_to_log=tuple(datetime.fromisoformat(instant) for instant in json.loads(returns_to_log)),
-        filings=tuple(FilingDay(date.fromisoformat(day), int(filed)) for day, filed in json.loads(filings)),
-        inhibition=None if inhibition is None else Inhibition(
-            InhibitionReason(inhibition), datetime.fromisoformat(inhibited_since),
-        ),
-    )
-
-
-def _write_host_record(conn: sqlite3.Connection, record: HostRecord, now: datetime) -> None:
-    conn.execute(
-        'INSERT OR REPLACE INTO test_unit_hosts (host, canary_passed_at, canary_failing_since, unusable_streak, '
-        'updated_at) VALUES (?, ?, ?, ?, ?)',
-        (
-            record.host, iso_or_none(record.canary_passed_at), iso_or_none(record.canary_failing_since),
-            record.unusable_streak, now.isoformat(),
-        ),
-    )
-
-
-def _host_records(conn: sqlite3.Connection) -> tuple[HostRecord, ...]:
-    rows = conn.execute(
-        'SELECT host, canary_passed_at, canary_failing_since, unusable_streak FROM test_unit_hosts ORDER BY host',
-    )
-    return tuple(
-        HostRecord(host, datetime_or_none(passed), datetime_or_none(failing), streak)
-        for host, passed, failing, streak in rows
-    )
+    state_rows.write_class_record(conn, replace(record, filings=filings), now)
 
 
 # --- the summary ---------------------------------------------------------------------------------
@@ -1069,9 +901,9 @@ def _summarize(path: Path, conn: sqlite3.Connection | None, cutoff: datetime) ->
         )
     }, {})
     classes = _class_summaries(
-        read('test_unit_classes', _class_records, {}), recordings, builds, read('test_unit_pins', _pins, ()),
+        read('test_unit_classes', state_rows.class_records, {}), recordings, builds, read('test_unit_pins', _pins, ()),
     )
-    return TestUnitSummary(path, True, classes, read('test_unit_hosts', _host_records, ()))
+    return TestUnitSummary(path, True, classes, read('test_unit_hosts', state_rows.host_records, ()))
 
 
 def _class_summaries(

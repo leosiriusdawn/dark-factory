@@ -16,7 +16,8 @@ from orchestrator.verify_cache.units import collector, dispatch, journal
 from orchestrator.verify_cache.units import documents as docs
 from orchestrator.verify_cache.units.evidence import EvidenceFiles
 from orchestrator.verify_cache.units.filing import DivergenceFiling
-from orchestrator.verify_cache.units.store import ClassRecord, TestUnitStore
+from orchestrator.verify_cache.units.state import ClassRecord
+from orchestrator.verify_cache.units.store import TestUnitStore
 
 RUST = docs.TestUnitClass.RUST
 INFRA = docs.TestUnitClass.INFRA

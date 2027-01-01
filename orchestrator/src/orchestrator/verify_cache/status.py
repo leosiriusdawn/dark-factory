@@ -12,12 +12,8 @@ from typing import Any
 from orchestrator.config import VerifyCacheConfig
 from orchestrator.verify_cache.registry import PolicyState, RegistryError, RegistrySummary
 from orchestrator.verify_cache.units.pins import Pin
-from orchestrator.verify_cache.units.store import (
-    ClassRecord,
-    ClassSummary,
-    HostRecord,
-    TestUnitSummary,
-)
+from orchestrator.verify_cache.units.state import ClassRecord, HostRecord
+from orchestrator.verify_cache.units.store import ClassSummary, TestUnitSummary
 from orchestrator.verify_evidence import UnitTier
 
 #: What a class, or the whole store, reads as before any verify has written for it (INV-13).

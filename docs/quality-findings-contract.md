@@ -520,7 +520,7 @@ points:
   and its count of submissions. Any other follows the rule above for a key whose
   row is gone.
 - *The cap* is ten tasks per class and UTC day over both instruments, counted
-  in the registry (`verify_cache/units/store.py::ClassRecord.filings`), not by
+  in the registry (`verify_cache/units/state.py::ClassRecord.filings`), not by
   a last-filing stamp. The rows over it go into the day's summary task, whose
   `x_finding_key` lists their keys beside its own. It is submitted with their
   keys and, in its details, their list. Until its ticket is decided the rows

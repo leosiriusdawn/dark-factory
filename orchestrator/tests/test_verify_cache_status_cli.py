@@ -19,7 +19,7 @@ from orchestrator.cli import main
 from orchestrator.verify_cache import keys, registry
 from orchestrator.verify_cache.status import render_units_status, units_status_json
 from orchestrator.verify_cache.units import documents as docs
-from orchestrator.verify_cache.units import pins
+from orchestrator.verify_cache.units import pins, state
 from orchestrator.verify_cache.units import store as units
 from orchestrator.verify_evidence import UnitTier
 
@@ -229,10 +229,10 @@ class TestUnitsStatus:
 
     def test_a_class_with_a_record_and_no_rows_shows_zero_counts_not_nothing_recorded(self, tmp_path):
         since = datetime.now(UTC).replace(microsecond=0) - timedelta(days=2)
-        record = units.ClassRecord(
+        record = state.ClassRecord(
             unit_class=docs.TestUnitClass.INFRA, state=docs.ClassState.ON, state_since=since, period_start=since,
             merge_verifies=11, checks=140, missed_inputs=(), returns_to_log=(), filings=(),
-            inhibition=units.Inhibition(units.InhibitionReason.ECONOMICS, since),
+            inhibition=state.Inhibition(state.InhibitionReason.ECONOMICS, since),
         )
         asyncio.run(units.TestUnitStore.of(tmp_path).write_class_record(record))
 
@@ -262,8 +262,8 @@ class TestUnitsStatus:
     def test_each_host_prints_its_canary_and_streak(self, tmp_path):
         failing = datetime.now(UTC).replace(microsecond=0)
         store = units.TestUnitStore.of(tmp_path)
-        asyncio.run(store.write_host_record(units.HostRecord('runner-1', failing, None, 0)))
-        asyncio.run(store.write_host_record(units.HostRecord('runner-2', None, failing, 2)))
+        asyncio.run(store.write_host_record(state.HostRecord('runner-1', failing, None, 0)))
+        asyncio.run(store.write_host_record(state.HostRecord('runner-2', None, failing, 2)))
 
         result = _units_status(_config(tmp_path))
 
