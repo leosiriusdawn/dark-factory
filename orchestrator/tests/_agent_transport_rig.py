@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import json
 import socket
 import subprocess
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
@@ -21,10 +22,11 @@ from typing import Any, TypeAlias
 
 import pytest
 import pytest_asyncio
-from _agent_attempt_fakes import WORKER
+from _agent_attempt_fakes import CHARGE, WORKER
 from _agent_frame_relay import Ends, FrameFault, FrameRelay
 from _agent_worker_peer import WorkerHost, input_objects, seal_review, worker_host
 from _fake_ssh import FakeSsh, install_fake_ssh
+from _markup_records import declared_residue_record
 from _poll_responsive import poll_responsive
 
 from orchestrator.agent_attempt_state import AttemptRecord, AttemptState, HostBinding
@@ -65,6 +67,7 @@ from orchestrator.agent_protocol import (
     protocol_identity,
 )
 from orchestrator.agent_supervision import seal_unlaunched
+from orchestrator.agent_transcripts import transcript_output
 from orchestrator.agent_transport import AgentTransport, RemoteWork
 from orchestrator.agent_worker import AgentWorker
 from orchestrator.agent_worker_profiles import WorkerProfile, profile_named
@@ -72,14 +75,31 @@ from orchestrator.agent_worker_ssh import WorkerLost
 from orchestrator.agent_worker_store import StoredAttempt, WorkerStore
 from orchestrator.deployed_sha import DeployedSha
 from orchestrator.gate_deployment import run_captured
+from orchestrator.mcp.markup_outbox import OutboxEntry
 
-__all__ = ['CREDENTIAL', 'VERDICT', 'ScriptedWorker', 'TransportRig', 'rig', 'worker_host']
+__all__ = [
+    'CREDENTIAL', 'OUTBOX_ENTRY', 'VERDICT', 'ScriptedWorker', 'TransportRig', 'review_files', 'rig', 'worker_host',
+]
 
 Preflight: TypeAlias = Callable[[AgentHostTarget], Awaitable[AgentHostProof]]
 
 CREDENTIAL = 'sk-ant-oat01-the-credential-of-this-run'
 VERDICT = b'{"role": "reviewer_comprehensive", "verdict": "PASS"}'
+OUTBOX_ENTRY = 'markup_outbox/verdict-tools/1.json'
 _IDENTITY = WORKER.model_copy(update={'machine_id': 'a' * 32})
+
+
+def review_files(spec: AgentAttemptSpec) -> dict[str, bytes]:
+    """What a review that called a tool, submitted a verdict and leaked markup leaves, by output path."""
+    turn = {'type': 'assistant', 'message': {
+        'role': 'assistant', 'content': [{'type': 'tool_use', 'id': 't', 'name': 'Read', 'input': {}}]}}
+    leaked = OutboxEntry(
+        Path('/srv/work/lane'), spec.identity.task_id, declared_residue_record('the leaked payload', 'parameter'))
+    return {
+        'verdict/reviewer_comprehensive.json': VERDICT,
+        transcript_output(str(spec.launch.session_id)): (json.dumps(turn).encode() + b'\n') * 8,
+        OUTBOX_ENTRY: leaked.to_json().encode(),
+    }
 
 
 class ScriptedWorker:
@@ -93,9 +113,10 @@ class ScriptedWorker:
         self.refuses: str | None = None
         """Why it cannot run the attempt, which it says instead of getting ready."""
         self.refuses_start: str | None = None
-        self.files: Mapping[str, bytes] = {
-            'verdict/reviewer_comprehensive.json': VERDICT, 'transcript/s.jsonl': b'{}\n' * 300,
-            'markup_outbox/one': b'leaked'}
+        self.leaves: Callable[[AgentAttemptSpec], Mapping[str, bytes]] = review_files
+        """The files the agent leaves, by output path."""
+        self.sealed_as: Mapping[str, Any] = {}
+        """What the seal says instead of a clean success, e.g. ``outcome``, ``head_sha`` or ``omissions``."""
         self.finishes = asyncio.Event()
         """The agent ends once this is set; it is, unless the test clears it."""
         self.finishes.set()
@@ -169,7 +190,7 @@ class ScriptedWorker:
             await poll_responsive(
                 lambda: self.finishes.is_set() or self.heeds_cancel and attempt.record().cancel_reason,
                 label='the agent to end')
-            sealed = seal_review(attempt, self.files)
+            sealed = seal_review(attempt, self.leaves(attempt.spec()), **self.sealed_as)
         await self.say(Seal, manifest=sealed)
 
     async def _seal_unlaunched(self, attempt: StoredAttempt, reason: str) -> None:
@@ -252,7 +273,7 @@ class TransportRig:
         """A review that holds a fresh lease on the host."""
         inputs = AttemptInputs(*input_objects())
         self.spec = self.host.checkouts.spec(inputs=inputs.manifest, **spec)
-        await self.ledger.acquire(self.spec, host_binding(self.target), slots=1)
+        await self.ledger.acquire(self.spec, host_binding(self.target), slots=1, charge=CHARGE)
         return RemoteWork(spec=self.spec, inputs=inputs, target=self.target)
 
     def transport(

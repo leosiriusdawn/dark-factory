@@ -12,6 +12,7 @@ from typing import Any
 
 import pytest
 from _agent_attempt_fakes import (
+    CHARGE,
     PLAN,
     WallClock,
     attempt_spec,
@@ -177,7 +178,7 @@ class RecoveryScene:
     async def journaled(self, state: AttemptState, *, task: str = '42', **spec: Any) -> AttemptRecord:
         """A new attempt of *task* that its workflow led to *state*; no worker ever heard of it."""
         ledger = self.ledger
-        record = await ledger.acquire(attempt_spec(task=task, **spec), host_binding(self.rig.target), slots=99)
+        record = await ledger.acquire(attempt_spec(task=task, **spec), host_binding(self.rig.target), slots=99, charge=CHARGE)
         events: tuple[AttemptEvent, ...] = (
             workspace_ready(record, worker=self.rig.worker.identity), StartIntended(), StartConfirmed(),
             result_sealed(record.ref), result_stored(record.ref), PLAN,
