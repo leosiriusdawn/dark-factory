@@ -19,11 +19,12 @@ from _agent_attempt_fakes import (
     result_stored,
     workspace_ready,
 )
-from _agent_roster_fakes import ROLE, host_entry, roster
+from _agent_roster_fakes import FULL_TRUST, ROLE, RosterFile, host_entry, roster
 
 from orchestrator.agent_attempt_state import (
     AttemptRecord,
     AttemptState,
+    LeaseRenewed,
     Owner,
     Released,
     Settled,
@@ -35,7 +36,7 @@ from orchestrator.agent_host_health import HostFailed, HostRechecked, HostSuccee
 from orchestrator.agent_host_ssh import host_binding
 from orchestrator.agent_hosts import AgentHosts, AgentHostTarget
 from orchestrator.agent_ledger import AgentLedger
-from orchestrator.agent_pool import AgentPool, NotPlaced, NotPlacedReason
+from orchestrator.agent_pool import AgentPool, NotPlaced, NotPlacedReason, RosterReload
 
 pytestmark = [pytest.mark.asyncio, pytest.mark.medium]
 
@@ -242,3 +243,113 @@ class TestLeasing:
         assert refused.reason is R.BUSY
         await scene.ledger.apply(record.ref, Released(reason='done with it'), by=Owner.WORKFLOW)
         await _place(pools[1])
+
+
+class TestReloading:
+    @pytest.fixture
+    def operator(self, tmp_path: Path) -> RosterFile:
+        file = RosterFile(tmp_path / 'agent-hosts.yaml')
+        file.write(box=host_entry(slots=2))
+        return file
+
+    @pytest.fixture
+    async def pool(self, scene: _Scene, operator: RosterFile) -> AgentPool:
+        pool = scene.pool()
+        assert await pool.reload(operator.env) == RosterReload(refusal=None, draining=(), revoked=())
+        return pool
+
+    async def test_a_disabled_grant_starts_nothing_more_and_lets_what_runs_finish(
+        self, scene: _Scene, pool: AgentPool, operator: RosterFile,
+    ) -> None:
+        record = await scene.running(await _place(pool), 'running')
+        operator.write(box=host_entry(slots=2, enabled=False))
+        assert await pool.reload(operator.env) == RosterReload(refusal=None, draining=('box',), revoked=())
+        assert (await _refused(pool, 'box')).reason is R.DISABLED
+        scene.clock.advance(10)
+        assert (await scene.ledger.apply(record.ref, LeaseRenewed(), by=Owner.WORKFLOW)).changed
+        await scene.settle(record)
+        assert (await pool.reload(operator.env)).draining == ()
+
+    @pytest.mark.parametrize('removed', ['grant', 'host'])
+    async def test_a_removed_grant_drains(
+        self, scene: _Scene, pool: AgentPool, operator: RosterFile, removed: str,
+    ) -> None:
+        record = await scene.running(await _place(pool), 'running')
+        entry = host_entry()
+        entry['projects'] = {'reify': entry['projects'][PROJECT]}
+        operator.write(**({'box': entry} if removed == 'grant' else {'another': host_entry('another', number=2)}))
+        reloaded = await pool.reload(operator.env)
+        assert (reloaded.refusal, reloaded.draining, reloaded.revoked) == (None, ('box',), ())
+        await scene.settle(record)
+        assert (await pool.reload(operator.env)).draining == ()
+
+    async def test_fewer_slots_evict_nobody(self, scene: _Scene, pool: AgentPool, operator: RosterFile) -> None:
+        records = [await scene.running(await _place(pool, task=task), task) for task in ('1', '2')]
+        operator.write(box=host_entry(slots=1))
+        assert (await pool.reload(operator.env)).draining == ()
+        for record in records:
+            assert (await scene.ledger.attempt(record.ref)).is_active
+            assert (await _refused(pool, 'box')).reason is R.BUSY
+            await scene.settle(record)
+        await _place(pool)
+
+    async def test_withdrawing_trust_revokes_the_host(self, pool: AgentPool, operator: RosterFile) -> None:
+        operator.write(box=host_entry(enabled=False))
+        assert (await pool.reload(operator.env)).revoked == ()
+        assert pool.revoked_hosts == frozenset()
+        operator.write(box=host_entry(enabled=False, trust={**FULL_TRUST, 'prompts': False}))
+        assert (await pool.reload(operator.env)).revoked == ('box',)
+        assert pool.revoked_hosts == {'box'}
+        operator.write(box=host_entry())
+        await pool.reload(operator.env)
+        assert pool.revoked_hosts == frozenset()
+
+    @pytest.mark.parametrize('content', ['hosts: {}\nhosts: {}\n', None], ids=['a duplicate key', 'missing'])
+    async def test_an_unusable_file_keeps_the_last_good_roster(
+        self, pool: AgentPool, operator: RosterFile, scene: _Scene, content: str | None,
+    ) -> None:
+        if content is None:
+            operator.path.unlink()
+        else:
+            operator.path.write_text(content)
+        refusal = (await pool.reload(operator.env)).refusal
+        assert refusal is not None
+        assert str(operator.path) in refusal
+        await _place(pool)
+        new = scene.pool()
+        assert (await new.reload(operator.env)).refusal == refusal == new.refusal
+        assert (await _refused(new, refusal)).reason is R.DISABLED
+
+    @pytest.mark.parametrize('moved', [
+        {'host': {'machine_id': 'f' * 32}}, {'host': {'principal': 'someone'}},
+        {'host': {'host_key': 'ssh-ed25519 BBBB'}}, {'host': {'worker_root': '/srv/other'}},
+        {'host': {'gate_root': '/srv/other'}}, {'git_target': '/srv/other.git'},
+    ], ids=lambda moved: '-'.join(moved.get('host', moved)))
+    async def test_a_host_that_holds_an_attempt_cannot_become_another(
+        self, scene: _Scene, pool: AgentPool, operator: RosterFile, moved: dict[str, Any],
+    ) -> None:
+        record = await scene.running(await _place(pool), 'running')
+        before = pool.hosts
+        operator.write(box=host_entry(slots=2, **moved), another=host_entry('another', number=2))
+        refusal = (await pool.reload(operator.env)).refusal
+        assert refusal is not None
+        assert 'box' in refusal
+        assert str(record.ref.request_id) in refusal
+        assert pool.hosts is before
+        await scene.settle(record)
+        assert (await pool.reload(operator.env)).refusal is None
+        assert pool.refusal is None
+        assert sorted(pool.hosts.hosts) == ['another', 'box']
+
+    async def test_without_a_readable_journal_only_what_moves_no_host_applies(
+        self, scene: _Scene, pool: AgentPool, operator: RosterFile,
+    ) -> None:
+        scene.corrupt()
+        operator.write(box=host_entry(git_target='/srv/other.git'))
+        refusal = (await pool.reload(operator.env)).refusal
+        assert refusal is not None
+        assert 'box' in refusal
+        assert str(scene.path) in refusal
+        operator.write(box=host_entry(enabled=False))
+        assert (await pool.reload(operator.env)).refusal is None
+        assert not pool.hosts.target('box', PROJECT).grant.enabled
