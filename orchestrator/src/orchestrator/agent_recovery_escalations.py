@@ -29,7 +29,6 @@ from escalation.filing import (
 )
 from escalation.models import Sentinel
 from escalation.queue import EscalationQueue
-from escalation.task_status import TERMINAL_TASK_STATUSES
 from shared.task_statuses import TaskStatus
 
 from orchestrator.agent_attempt_state import AttemptRecord, TerminationKind
@@ -43,6 +42,8 @@ logger = logging.getLogger(__name__)
 
 _ROLE: Final = 'orchestrator-agent-recovery'
 _CATEGORY: Final = EscalationCategory.INFRA_ISSUE
+#: Where a workflow leaves its task. In any other status someone else has decided on the task, or it has ended.
+_GIVEN_UP_BY_A_WORKFLOW: Final = frozenset({TaskStatus.PENDING, TaskStatus.IN_PROGRESS})
 #: At every level, because parking a record raises it to level 2 and leaves it open.
 _HOLD_POLICY: Final = FilingPolicy(
     dedup=OpenAtLevel(category=_CATEGORY, agent_role=_ROLE, same_fingerprint=True, any_level=True),
@@ -66,7 +67,7 @@ class AttemptEscalations:
         self._filing_claimant = filing_claimant
 
     async def hand_over(self, record: AttemptRecord, detail: str) -> str | None:
-        """Write the task blocked, then file the one record of this hold; its id, or None when none was filed."""
+        """Block the task a workflow gave up, then file the one record of this hold; its id, or None when none was filed."""
         if self._queue() is None:
             return None
         task_id = record.identity.task_id
@@ -111,10 +112,9 @@ class AttemptEscalations:
         await self._close(_bench(host).task_id, f'{host} passed its recheck', fingerprint=None, action=None)
 
     async def _block(self, task_id: str) -> None:
-        """Mark the task as waiting for a person, unless it has ended; the fence holds it even when this fails."""
+        """Mark the task as waiting for a person, unless somebody else decided on it; the fence holds it either way."""
         try:
-            status = await self._task_status(task_id)
-            if status != TaskStatus.BLOCKED and status not in TERMINAL_TASK_STATUSES:
+            if await self._task_status(task_id) in _GIVEN_UP_BY_A_WORKFLOW:
                 await self._block_task(task_id)
         except Exception as error:
             logger.warning('task %s could not be written blocked: %s', task_id, error)
