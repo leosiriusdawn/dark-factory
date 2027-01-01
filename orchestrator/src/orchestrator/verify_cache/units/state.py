@@ -46,6 +46,8 @@ CANARY_WITHIN: Final = timedelta(hours=24)
 #: How many missed inputs and wrong builds, this close together, return a class to log.
 RETURN_MISSES: Final = 2
 RETURN_WITHIN: Final = timedelta(days=7)
+#: The divergences that start a class's clean period again and count towards a return to log.
+RESTARTS_THE_PERIOD: Final = frozenset({DivergenceKind.MISSED_INPUT, DivergenceKind.WRONG_BUILD})
 #: How many returns to log, this close together, somebody should look at.
 RETURNS_OFTEN: Final = 3
 RETURNS_OFTEN_WITHIN: Final = timedelta(days=30)
@@ -287,6 +289,15 @@ def _inhibited(record: ClassRecord) -> str:
         return 'not inhibited'
     return 'inhibited by ' + ' and '.join(
         f'{inhibition.reason} since {inhibition.since.isoformat()}' for inhibition in record.inhibitions)
+
+
+# --- what spoils the clean period -----------------------------------------------------------------
+
+
+def missed(record: ClassRecord, count: int, now: datetime) -> ClassRecord:
+    """*record* after *count* divergences of RESTARTS_THE_PERIOD *now*, forgetting those RETURN_WITHIN ago."""
+    kept = tuple(instant for instant in record.missed_inputs if now - instant <= RETURN_WITHIN)
+    return dataclasses.replace(record.period_started_again(now), missed_inputs=kept + (now,) * count)
 
 
 # --- the switch ----------------------------------------------------------------------------------

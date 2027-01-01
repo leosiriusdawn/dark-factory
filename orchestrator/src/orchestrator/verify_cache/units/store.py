@@ -10,8 +10,9 @@ RECORDINGS_PER_UNIT most recent recordings: admitting one deletes the rest in th
 A recording can be marked of no use to begin, and the mark is deleted with it. snapshot hands a
 session every live recording as one df.verify-recordings/1 document.
 
-A divergence evicts and pins its subject in one transaction, so nothing is ever evicted and left to
-replay from its next recording before anyone looked at it (A8.6). What a pin is, what a divergence does to
+A divergence evicts and pins its subject, and writes what it does to its class's record, in one
+transaction, so nothing is ever evicted and left to replay from its next recording before anyone
+looked at it, or without counting against the class (A8.6). What a pin is, what a divergence does to
 one and when one lifts are pins.py's.
 """
 
@@ -33,7 +34,7 @@ from typing import Any, Final, NamedTuple, TypeVar
 from orchestrator.verify_cache.instants import datetime_or_none, iso_or_none, require_aware, utc_now
 from orchestrator.verify_cache.recording import RECORDING_MAX_AGE
 from orchestrator.verify_cache.registry import in_transaction, read_only, registry_db_path
-from orchestrator.verify_cache.units import state_rows
+from orchestrator.verify_cache.units import state, state_rows
 from orchestrator.verify_cache.units.documents import (
     Citation,
     CitedBuild,
@@ -298,8 +299,9 @@ class TestUnitStore:
 
     async def record_divergences(self, divergences: Iterable[Divergence]) -> None:
         """Evict and pin the subject of each of *divergences* in one transaction: every recording of the
-        unit, or for a wrong build every build recording of the program under every selection. No
-        divergences opens no store."""
+        unit, or for a wrong build every build recording of the program under every selection. Each of
+        state.RESTARTS_THE_PERIOD also starts its class's clean period again. No divergences opens no
+        store."""
         diverged = tuple(divergences)
         if not diverged:
             return
@@ -763,7 +765,20 @@ def _record_divergences(conn: sqlite3.Connection, divergences: tuple[Divergence,
         subject = subject_kind_of(divergence.kind), divergence.subject
         pins[subject] = pinned_by(divergence, pins.get(subject), now)
         _write_pin(conn, pins[subject])
+    _start_periods_again(conn, divergences, now)
     return evicted
+
+
+def _start_periods_again(conn: sqlite3.Connection, divergences: tuple[Divergence, ...], now: datetime) -> None:
+    spoiled = Counter(divergence.unit_class for divergence in divergences if divergence.kind in state.RESTARTS_THE_PERIOD)
+    for unit_class, count in spoiled.items():
+        record = _class_record(conn, unit_class, now)
+        state_rows.write_class_record(conn, state.missed(record, count, now), now)
+
+
+def _class_record(conn: sqlite3.Connection, unit_class: TestUnitClass, now: datetime) -> ClassRecord:
+    """The record of *unit_class*, or the one it starts with *now*."""
+    return state_rows.class_records(conn).get(unit_class) or ClassRecord.started(unit_class, now)
 
 
 def _note_recorded(conn: sqlite3.Connection, subject_kind: PinSubject, subjects: Collection[str], now: datetime) -> None:
@@ -863,7 +878,7 @@ def _pin(row: tuple[Any, ...]) -> Pin:
 def _count_filed(
     conn: sqlite3.Connection, unit_class: TestUnitClass, day: date, filed: int, now: datetime,
 ) -> None:
-    record = state_rows.class_records(conn).get(unit_class) or ClassRecord.started(unit_class, now)
+    record = _class_record(conn, unit_class, now)
     counts = {filing.day: filing.filed for filing in record.filings if filing.day >= day - FILINGS_KEPT}
     counts[day] = counts.get(day, 0) + filed
     filings = tuple(FilingDay(on, counts[on]) for on in sorted(counts))
