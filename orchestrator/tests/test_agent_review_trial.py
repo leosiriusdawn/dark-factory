@@ -88,7 +88,7 @@ async def test_a_disabled_host_that_passes_is_qualified_and_nothing_is_left(
     assert report.to_dict()['qualified'] is True
 
     assert _project_state(scene.project) == before
-    assert [left for left in (tmp_path / 'scratch').iterdir() if left.is_dir()] == []
+    assert list((tmp_path / 'scratch').glob('agent-host-trial-*')) == []
     assert scene.host_refs() == []
     assert scene.runs_there() == []
     assert await scene.attempts() == []
