@@ -200,6 +200,9 @@ PROGRESS_TIMEOUT_RESUME_PROMPT = (
 # needed.  See invoke_with_cap_retry's *build_prompt*.
 PromptBuilder = Callable[[], Awaitable[str | None]]
 
+# Takes an attempt's result and whether the caller gets it (see *on_attempt_decided*).
+AttemptDecidedListener = Callable[[AgentResult, bool], Awaitable[None]]
+
 
 __all__ = [
     'BUDGET_EXHAUSTED_SUBTYPE',  # transitional alias; ο3 (task 9898) deletes it
@@ -718,6 +721,9 @@ async def _write_attempt_row(
             attempt=attempt,
             returned=returned,
             resources=result.cgroup_resources,
+            attempt_request_id=(
+                None if result.remote_attempt is None else result.remote_attempt.request_id
+            ),
         )
     except Exception:
         logger.warning('Failed to save invocation cost', exc_info=True)
@@ -755,6 +761,7 @@ async def invoke_with_cap_retry(
     clock: RetryClock | None = None,
     placement: CgroupPlacement | None = None,
     api_health: ApiHealthReporter | None = None,
+    on_attempt_decided: AttemptDecidedListener | None = None,
     **invoke_kwargs,
 ) -> AgentResult:
     """Invoke an agent, retrying on usage-cap hits with account failover.
@@ -935,6 +942,14 @@ async def invoke_with_cap_retry(
     never called while the call waits in the gate, and it is skipped for an
     attempt that carries no session id.  An exception from it propagates, and
     that attempt is not dispatched.
+
+    *on_attempt_decided*, when given, is awaited once for every attempt that
+    ended with a result, with that result and whether the caller will get it.
+    It comes right after the attempt's own row and before any wait, retry,
+    return or raise, so a discarded attempt can be wound up before the next
+    one starts. An ``Exception`` from it is logged and changes nothing. An
+    attempt reported as discarded can still be returned, when the caller's
+    prompt builder then declines the retry.
 
     *label* identifies the caller in log messages (e.g. "Review checkpoint
     [<review_id>]", "Task 7 [implementer]").
@@ -1292,6 +1307,9 @@ async def invoke_with_cap_retry(
                 ),
                 returned=isinstance(step, Return),
             )
+        await _report_attempt_decided(
+            on_attempt_decided, result, returned=isinstance(step, Return), label=label,
+        )
 
         if isinstance(step, Return):
             note = _return_note(step.reason, decision, facts)
@@ -1392,6 +1410,25 @@ async def invoke_with_cap_retry(
     result.sysprompt_sha = last_sysprompt_sha
     result.cap_hit_resume_session_ids = tuple(cap_hit_resume_session_ids)
     return result
+
+
+async def _report_attempt_decided(
+    listener: AttemptDecidedListener | None,
+    result: AgentResult,
+    *,
+    returned: bool,
+    label: str,
+) -> None:
+    """Tell *listener* what became of one attempt; its ``Exception`` is logged, never raised."""
+    if listener is None:
+        return
+    try:
+        await listener(result, returned)
+    except Exception as exc:
+        logger.warning(
+            f'{label}: telling the caller what became of an attempt failed — '
+            f'the invocation is unaffected: {exc!r}', exc_info=True,
+        )
 
 
 async def _report_attempt_outcome(

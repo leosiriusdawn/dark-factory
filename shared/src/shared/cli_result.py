@@ -159,6 +159,14 @@ def is_aware(moment: datetime | None) -> bool:
     return moment is not None and moment.tzinfo is not None and moment.utcoffset() is not None
 
 
+@dataclass(frozen=True)
+class RemoteAttempt:
+    """Which journaled attempt, on which other machine, produced a result."""
+
+    request_id: str
+    host: str
+
+
 @dataclass
 class AgentResult:
     """Structured result from a CLI agent invocation.
@@ -372,6 +380,10 @@ class AgentResult:
     by ``invoke_with_cap_retry``, at its single exit."""
     cgroup_resources: AttemptResources | None = None
     """This attempt's C5 cgroup reading; None when no placement was attempted."""
+    remote_attempt: RemoteAttempt | None = None
+    """The attempt on another machine that produced this result; None for a run
+    on this machine. Only the orchestrator's dispatcher sets it, from its own
+    journal; a worker never does."""
 
 
 @dataclass(frozen=True)
