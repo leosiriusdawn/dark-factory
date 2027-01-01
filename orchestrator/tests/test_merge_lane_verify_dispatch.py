@@ -1505,6 +1505,7 @@ class TestADecidedConflictOnADeadBase:
         assert entry.item is replacement and entry.was_speculative
         assert _in_order(scene.ports.calls, [
             ('main_sha_or_empty', 'dispatch chain check'),
+            ('dispatch_anchor', 'vd-1'),
             _INTO_REMERGE,
             ('emit_dead_base_discard', _DEAD_LINK, VoidPoint.DISPATCH),
             ('remerge', 'vd-1'),
@@ -1675,8 +1676,9 @@ async def _building(scene: _Scene, *, chained: bool) -> _Building:
     )
 
 
-_SHAPES = ('dead_base', 'not_on_live_tip', 'contained')
-"""A successor beside the head: dead-based, main-based, or built on the head's own commit."""
+_SHAPES = ('dead_base', 'not_on_live_tip', 'contained', 'decided_conflict')
+"""A successor beside the head: dead-based, main-based, built on the head's own
+commit, or a conflict decided on a dead base (task 7250)."""
 
 _REMERGE_WORK = (
     'remerge', 'emit_stale_discard', 'emit_dead_base_discard', 'record_item_commit_dead',
@@ -1684,17 +1686,21 @@ _REMERGE_WORK = (
 )
 
 
-async def _successor(scene: _Scene, building: _Building, shape: str) -> RealMergeItem:
+async def _successor(scene: _Scene, building: _Building, shape: str) -> SpeculativeItem:
     built = await scene.merged_item('succ')
-    if shape == 'dead_base':
+    if shape in ('dead_base', 'decided_conflict'):
         scene.ports.dead_link = _DEAD_LINK
+    if shape == 'decided_conflict':
+        return dataclasses.replace(
+            scene.decided_item(built), speculative=True, permit=building.policy.ledger.try_acquire(),
+        )
     base = building.head_commit if shape == 'contained' else built.base_sha
     return dataclasses.replace(
         built, base_sha=base, speculative=True, permit=building.policy.ledger.try_acquire(),
     )
 
 
-def _remerge_onto_the_claim(scene: _Scene, successor: RealMergeItem) -> list[RemergeClaim]:
+def _remerge_onto_the_claim(scene: _Scene, successor: SpeculativeItem) -> list[RemergeClaim]:
     """Re-merge *successor* onto whatever its claim anchors on; the claims made."""
     claims: list[RemergeClaim] = []
 
@@ -1757,19 +1763,19 @@ class TestADispatchBesideAnUndecidedChainIsParked:
 
         parked = await building.dispatcher.dispatch(successor)
 
-        assert parked == AnchorPending(successor)
-        assert isinstance(parked, ParkedDispatch)
+        assert isinstance(parked, AnchorPending) and parked.item is successor
         assert scene.hosts.acquired == leases
         made = scene.ports.names()[seen:]
         assert not set(_REMERGE_WORK) & set(made), made
         assert successor.permit in building.policy.ledger.live
         await building.finish()
 
+    @pytest.mark.parametrize('shape', ['contained', 'decided_conflict'])
     async def test_only_the_first_park_behind_a_build_logs_at_info(
-        self, scene: _Scene, caplog: pytest.LogCaptureFixture,
+        self, scene: _Scene, caplog: pytest.LogCaptureFixture, shape: str,
     ) -> None:
         building = await _building(scene, chained=True)
-        successor = await _successor(scene, building, 'contained')
+        successor = await _successor(scene, building, shape)
         park_args = (successor.request.task_id, building.head_commit)
 
         with caplog.at_level(logging.DEBUG, logger='orchestrator.merge_lane'):
