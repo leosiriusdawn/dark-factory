@@ -5165,8 +5165,9 @@ class OrchestratorConfig(BaseSettings):
             'Max WorkflowOutcome.REQUEUED iterations per task before '
             'L1-escalating to a human.  Prevents tight requeue loops from '
             'burning budget when the steward repeatedly resolves the same '
-            'transient failure.  Counter is per task_id and process-local: '
-            'orchestrator restart resets it.  A DONE outcome clears the '
+            'transient failure.  Counter is per task_id, kept in '
+            '`metadata.retry_ledger`, and survives an orchestrator restart.  '
+            'A DONE outcome clears the '
             'counter; triggering cap-exhaustion also clears it so a human '
             'resolution starts from zero.'
         ),
@@ -5178,10 +5179,10 @@ class OrchestratorConfig(BaseSettings):
             'Separate ceiling for WorkflowOutcome.REQUEUED iterations caused by '
             'transient external-API failures (HTTP 529/5xx "agent API error" '
             'summaries).  These are exempt from `requeue_cap` and counted '
-            'separately in `_transient_requeue_counts`.  Guards against '
-            'unbounded retry on a persistent provider outage.  Process-local; '
-            'orchestrator restart resets it.  Cleared alongside the genuine '
-            'counter on DONE or cap-exhaust.'
+            'separately.  Guards against '
+            'unbounded retry on a persistent provider outage.  Kept beside the '
+            'genuine counter in `metadata.retry_ledger`, so it survives an '
+            'orchestrator restart too, and cleared with it on DONE or cap-exhaust.'
         ),
     )
     transient_requeue_backoff_base_secs: float = Field(
@@ -8587,7 +8588,8 @@ RELOADABLE_FIELDS: frozenset[str] = frozenset().union(
         # at once (a window already expired and swept is not revived by a
         # raise); the two caps are compared by the Harness at each REQUEUED
         # outcome, so a lowered cap fires at a task's next requeue, never
-        # retroactively, and the counters stay process-local.
+        # retroactively, and the counters, kept in metadata.retry_ledger,
+        # are reset by neither a reload nor a restart.
         'requeue_cooldown_secs',
         'transient_requeue_backoff_base_secs',
         'transient_requeue_backoff_cap_secs',
