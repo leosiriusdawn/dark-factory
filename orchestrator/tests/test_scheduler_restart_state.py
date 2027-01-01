@@ -69,6 +69,7 @@ SCHEDULER_SCOPE = StateScope(
         'attempt_register.py',
         'delivered_check_premise_warn.py',
         'eligibility_clock.py',
+        'held_key_index.py',
         'hold_history.py',
         'hold_report.py',
         'lock_table.py',

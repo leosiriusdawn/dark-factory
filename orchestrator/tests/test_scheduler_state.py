@@ -181,7 +181,7 @@ class TestReserveNowConsumedShortCircuit:
         scheduler._project_root = '/proj'
 
         # Pre-hold A's modules so parks survive the tick (A cannot acquire them).
-        scheduler.lock_table._held['seed'] = {'compiler/src', 'eval/src'}
+        assert scheduler.lock_table.try_acquire('seed', ['compiler/src', 'eval/src'])
         scheduler._dispatched.add('seed')
 
         task_a = _pending_task('A', files=['compiler/src/a.py', 'eval/src/b.py'], priority='medium')
@@ -802,7 +802,7 @@ class TestGetStateSnapshotPopulated:
         scheduler._project_root = '/proj'
 
         # Pre-hold T3's modules so T3 can never acquire them.
-        scheduler.lock_table._held['holder'] = {'t3/src'}
+        assert scheduler.lock_table.try_acquire('holder', ['t3/src'])
         scheduler._dispatched.add('holder')
 
         # Three tasks with distinct modules so they don't conflict each other.
