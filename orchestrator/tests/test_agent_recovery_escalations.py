@@ -10,6 +10,7 @@ from _agent_attempt_fakes import NOW, attempt_spec, record_in, reserved
 from _agent_recovery_rig import Ladder
 from escalation.models import Escalation, Sentinel
 from escalation.queue import EscalationQueue
+from shared.task_statuses import TaskStatus
 
 from orchestrator.agent_attempt_state import AttemptRecord, AttemptState
 from orchestrator.agent_host_health import HostHealth
@@ -81,9 +82,19 @@ class TestHandingAHoldOver:
         assert ladder.record(await ladder.escalations().hand_over(held, 'held too long')).status == 'pending'
         assert 'the task store is down' in caplog.text
 
-    @pytest.mark.parametrize('status', ['done', 'cancelled'])
-    async def test_leaves_a_task_that_has_ended_as_it_is(
-        self, ladder: Ladder, held: AttemptRecord, status: str,
+    @pytest.mark.parametrize('status', [TaskStatus.PENDING, TaskStatus.IN_PROGRESS])
+    async def test_blocks_a_task_that_its_workflow_gave_up(
+        self, ladder: Ladder, held: AttemptRecord, status: TaskStatus,
+    ) -> None:
+        ladder.status = status
+        assert await ladder.escalations().hand_over(held, 'held too long') is not None
+        assert [task for task, _ in ladder.blocked] == [held.identity.task_id]
+
+    @pytest.mark.defect('review:15641:a71d003e82ec')
+    @pytest.mark.parametrize('status', [
+        status for status in TaskStatus if status not in {TaskStatus.PENDING, TaskStatus.IN_PROGRESS}])
+    async def test_leaves_a_task_that_somebody_else_decided_on_as_it_is(
+        self, ladder: Ladder, held: AttemptRecord, status: TaskStatus,
     ) -> None:
         ladder.status = status
         assert ladder.record(await ladder.escalations().hand_over(held, 'held too long')).status == 'pending'
