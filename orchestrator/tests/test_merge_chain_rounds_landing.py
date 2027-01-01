@@ -40,6 +40,7 @@ from _chain_rounds_scene import (
     dead_base_scene,
     expire_chain_holds,
     expiring_scene,
+    gate_parking_scene,
     lands_code,
     merge_verify_chain_ids,
     moving_main,
@@ -64,7 +65,7 @@ from _merge_lane_fakes import (
     passes,
     pinned_batch_size,
 )
-from _scan_scene import event_rows, stacked
+from _scan_scene import T, event_rows, red_of, stacked
 from _scene_git import commit
 from shared.merge_chain import ChainRoundSettled, ChainRoundStarted
 
@@ -91,6 +92,10 @@ async def _outcomes(run: Running, requests: dict[str, Any]) -> dict[str, str]:
 
 def _the_four(tree: frozenset[str]) -> bool:
     return tree == _FOUR_FILES
+
+
+def _the_owner_alone(tree: frozenset[str]) -> bool:
+    return tree == {'S.txt'}
 
 
 def _finals(settle: ChainRoundSettled) -> list[str]:
@@ -481,6 +486,33 @@ class TestAGateParkedOwner:
         assert outcomes == dict.fromkeys(_BATCH, 'done')
         assert (settle.outcome.value, settle.fault, settle.landed) == ('head_not_landed', 'rebased_at_gate', 0)
         assert _finals(settle) == ['restored'] * 4
+        audit_clean(scene)
+
+    async def test_h16_an_owner_parked_past_its_tip_budget_settles_when_its_gate_goes_red(
+        self, tmp_path: Path,
+    ) -> None:
+        scene = gate_parking_scene(tmp_path)
+        requests = await _requests(scene, *_BATCH)
+        verifier = HoldingTreeVerifier(red_of(T, where=_the_owner_alone), hold=_the_owner_alone)
+        clock = healthy_verify_clock()
+        async with running(scene, verifier, clock=clock) as run:
+            run.put(*requests.values())
+            await run.run.reaches(verifier.entered, label="S's gate under way")
+            clock.time = max(clock.time, started(scene)[0].tip_budget_deadline_ts)
+            slept = len(clock.sleeps)
+            await run.run.until(
+                lambda: len(clock.sleeps) > slept + 2, label="the lane's periodic loops ran past the tip budget",
+            )
+            parked, settled_while_parked = lane_state(run.lane, requests['S'].request_id), settled(scene)
+            audit_clean(scene)
+            verifier.release.set()
+            outcomes = await _outcomes(run, requests)
+
+        _, settle = _first_round(scene, requests, *_BATCH)
+        assert (parked, settled_while_parked) == ('gate_reverify', [])
+        assert outcomes == {'S': 'blocked', **dict.fromkeys(_BATCH[1:], 'done')}
+        assert (settle.outcome.value, settle.fault, settle.landed) == ('head_not_landed', 'gate_red', 0)
+        assert _finals(settle) == ['blocked', 'restored', 'restored', 'restored']
         audit_clean(scene)
 
 
