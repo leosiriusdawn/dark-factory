@@ -11,7 +11,9 @@ that imported it, and the ``ps`` scan that discovers running orchestrators.
 Every shaper above them is the production one, so a field added to a row
 shows up here as bytes. A request in :data:`_UNLANDED_BY_PATH` is measured as
 a polled dashboard serves it: :func:`get_landed` re-requests it until every
-read its route waits on has landed.
+read its route waits on has landed. The same fleet can be served with every
+orchestrator probe timing out (:meth:`FleetClient.orchestrators_timing_out`),
+the state a loaded host puts the live dashboard in.
 
 Content is deterministic ASCII filler at the census lengths. Two runs serve
 byte-identical rows; only the instants the app stamps itself vary, and those
@@ -37,6 +39,7 @@ from tempfile import TemporaryDirectory
 from types import ModuleType
 from typing import Any
 
+import httpx
 import pytest
 import yaml
 from _canned_mcp import ByRoot, CannedMCP
@@ -678,8 +681,10 @@ class FleetMcp:
     read naming a ``project_root`` it does not hold. :meth:`_answer` checks
     all three before any handler runs. An empty answer would let a handler
     serve a near-empty payload that only the slack rule would ever notice.
-    Every call that raises is recorded, whatever the reason, so one a fan-out
-    swallows as an offline server still fails :func:`open_fleet_client`.
+    Every such call is recorded, as is one that raises for any other reason,
+    so one a fan-out swallows as an offline server still fails
+    :func:`open_fleet_client`. The one exception is the timeout
+    :meth:`orchestrators_timing_out` asks for.
     """
 
     def __init__(
@@ -720,17 +725,32 @@ class FleetMcp:
         self._verify_hosts = fleet.verify_hosts
         self._now = now
         self._refused: list[str] = []
+        self._orchestrators_time_out = False
+
+    @contextmanager
+    def orchestrators_timing_out(self) -> Iterator[None]:
+        """Every orchestrator the fleet runs leaves each probe unanswered until the client's deadline."""
+        self._orchestrators_time_out = True
+        try:
+            yield
+        finally:
+            self._orchestrators_time_out = False
 
     async def __call__(self, client, url, tool, args, **kwargs):
         try:
             return await self._answer(client, url, tool, args, **kwargs)
+        except httpx.ReadTimeout:
+            raise
         except Exception as exc:
             self._refused.append(f'{tool} at {url}: {exc!r}')
             raise
 
     async def _answer(self, client, url, tool, args, **kwargs):
         if tool in self._orchestrator_answers:
-            return self._orchestrator_answers[tool](self._tree_at(url))
+            tree = self._tree_at(url)
+            if self._orchestrators_time_out:
+                raise httpx.ReadTimeout(f'{tool} at {url} timed out')
+            return self._orchestrator_answers[tool](tree)
         if tool not in _TASK_TOOLS and tool not in self._fused_memory_answers:
             raise AssertionError(
                 f'the payload fleet answers no {tool!r}; answer it from the census in '
@@ -1171,14 +1191,25 @@ _LANDING_POLL_SECONDS = 0.05
 
 @dataclass(frozen=True)
 class FleetClient:
-    """A client of the real app, paired with the census the app is served from."""
+    """A client of the real app, paired with the census the app is served from and what answers its reads."""
 
     client: TestClient
     fleet: FleetCensus
+    substrate: FleetMcp
 
     def get(self, entry: EndpointBudget) -> Response:
         """*entry*'s request, served once."""
         return self.client.get(entry.path, params=dict(entry.query))
+
+    @contextmanager
+    def orchestrators_timing_out(self) -> Iterator[None]:
+        """Serve the fleet with every orchestrator probe timing out; no reply cached on one side reaches the other."""
+        with self.substrate.orchestrators_timing_out():
+            _clear_caches()
+            try:
+                yield
+            finally:
+                _clear_caches()
 
 
 def get_landed(served: FleetClient, entry: EndpointBudget) -> Response:
@@ -1268,7 +1299,7 @@ def open_fleet_client(fleet: FleetCensus = CENSUS) -> Iterator[FleetClient]:
         try:
             with TestClient(app) as client:
                 app.state.config = config
-                yield FleetClient(client, fleet)
+                yield FleetClient(client, fleet, substrate)
         finally:
             _clear_caches()
         assert not substrate.refused(), (
