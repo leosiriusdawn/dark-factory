@@ -14,17 +14,20 @@ from pathlib import Path
 import dotenv
 import pytest
 from df_pytest_child_env import workspace_child_env
+from df_test_environment import HERMETIC_IMPORT_ENVIRON
 from shared.testing_own_time import run_on_own_time
 
 TESTS_DIR = Path(__file__).resolve().parent
-PINNED_NAMES = ('PYTHON_DOTENV_DISABLED', 'MEM0_TELEMETRY')
 FIXTURE_NAME = 'DF_FM_DOTENV_PROBE'
 CHILD_BUDGET_S = 120.0
 
 
 def _child_reports(snippet: str, expression: str, cwd: Path) -> object:
     (cwd / '.env').write_text(f'{FIXTURE_NAME}=loaded\n')
-    inherited = {name: value for name, value in os.environ.items() if name not in (*PINNED_NAMES, FIXTURE_NAME)}
+    inherited = {
+        name: value for name, value in os.environ.items()
+        if name not in HERMETIC_IMPORT_ENVIRON and name != FIXTURE_NAME
+    }
     child = run_on_own_time(
         [sys.executable, '-c', f'{snippet}\nimport json, os\nprint(json.dumps({expression}))'],
         budget=CHILD_BUDGET_S, cwd=cwd,
