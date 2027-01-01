@@ -11,7 +11,7 @@ import pytest
 from _agent_frame_relay import Fate, FrameFault
 from _agent_host_scene import HOST_NAME, PROJECT_ID
 from _landlock_required import LANDLOCK_SKIP_REASON, skip_without_landlock
-from _remote_review_scene import RemoteReviews, remote_reviews
+from _remote_review_scene import CREDENTIALS, RemoteReviews, remote_reviews
 from _scene_git import git
 from shared.account_state import AccountPhase
 from shared.testing import drive_to
@@ -137,6 +137,27 @@ async def test_it_is_given_a_change_like_a_tasks_and_a_cap_is_tried_again_there(
         assert part in second['prompt']
     assert [row['returned'] for row in scene.rows()] == [0, 1]
     assert {row['role'] for row in scene.rows()} == {'agent_trial'}
+
+
+@pytest.mark.defect('review:15642:2801566b0497')
+async def test_when_every_account_is_capped_by_the_run_it_reports_what_that_spent(untried: Any) -> None:
+    scene: RemoteReviews = await untried()
+    scene.install_cli(caps=len(CREDENTIALS))
+
+    report = await _trial(scene).run(HOST_NAME, ROLE)
+
+    assert not report.qualified
+    for named in ('2 attempts', '0.50 USD', 'max-a', 'max-b'):
+        assert named in report.detail
+    rows = scene.rows()
+    assert [(row['role'], row['cost_usd']) for row in rows] == [('agent_trial', 0.25)] * 2
+    assert (report.request_id, report.account, report.cost_usd) == (
+        rows[-1]['attempt_request_id'], rows[-1]['account_name'], 0.25)
+    assert report.verdict is None
+    assert report.transcript is not None
+    assert Path(report.transcript).name == f'{report.session_id}.jsonl'
+    assert (await scene.ledger.snapshot()).trials == ()
+    assert scene.runs_here() == []
 
 
 def _removes_a_tool(scene: RemoteReviews) -> None:
