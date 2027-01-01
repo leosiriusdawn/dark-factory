@@ -119,11 +119,15 @@ from orchestrator import digest as digest_mod
 from orchestrator import verify as verify_mod
 from orchestrator.agent_attempt_state import LeaseRefused
 from orchestrator.agent_cgroups import AgentCgroups, placement_kwargs
+from orchestrator.agent_charges import AttemptCharges
+from orchestrator.agent_dispatch import AgentDispatch
 from orchestrator.agent_hosts import AgentHostsError
 from orchestrator.agent_ledger import AgentLedger, LedgerUnavailable
+from orchestrator.agent_placement_view import agent_placement_lookup
 from orchestrator.agent_pool import AgentPool
 from orchestrator.agent_recovery import AbandonOrder, AgentRecovery, RecoveryReport
 from orchestrator.agent_recovery_escalations import AttemptEscalations
+from orchestrator.agent_review import ReviewPublisher, workspace_of_task
 from orchestrator.agent_session_reaper import (
     ReapTally,
     ReapVerdict,
@@ -2845,20 +2849,29 @@ class Harness:
             self.report.cap_pause_duration_secs = total_pause_secs
 
     def _compose_agent_workers(self) -> None:
-        """Build what places and recovers remote attempts; no journal, roster or host is read yet.
+        """Build what places, runs, publishes and recovers remote attempts; no journal, roster or host is read yet.
 
-        No publisher is given to recovery, so a stored result waits here: PRD
-        plans/remote-agent-workers-prd.md §10 task η brings it, with the
-        trials that qualify a host.
+        The dispatch and recovery share one journal, transport and publisher,
+        so what a workflow left half done is finished the same way.
         """
         root = self.config.project_root
         ledger = AgentLedger(agent_attempts_db(root), wall_time_source=lambda: self.agent_recovery_clock())
+        self.agent_ledger = ledger
         self.agent_pool = AgentPool(ledger, project_id=self.config.fused_memory.project_id)
+        transport = AgentTransport.for_project(
+            root, ledger=ledger, deployed_sha=self._deployed_sha,
+            code_checkout=None if self._deployed_sha is None else resolve_code_checkout())
+        publisher = ReviewPublisher(
+            ledger, AttemptCharges(lambda: self.cost_store),
+            lambda task_id: workspace_of_task(
+                self.git_ops.worktree_base, task_id,
+                archive_root=resolve_archive_root(root, self.config.transcript_archive.root)))
+        self.agent_dispatch = AgentDispatch(
+            ledger=ledger, hosts=self.agent_pool, transport=transport, publisher=publisher,
+            factory_sha=None if self._deployed_sha is None else self._deployed_sha.sha,
+            emit=self._emit_attempt_event)
         self.agent_recovery = AgentRecovery(
-            ledger=ledger,
-            transport=AgentTransport.for_project(
-                root, ledger=ledger, deployed_sha=self._deployed_sha,
-                code_checkout=None if self._deployed_sha is None else resolve_code_checkout()),
+            ledger=ledger, transport=transport, publisher=publisher,
             live_claimants=lambda: {
                 workflow.claimant_run_id for workflow in self._slot_workflow_registry().values()},
             revoked_hosts=lambda: self.agent_pool.revoked_hosts,
@@ -2869,6 +2882,12 @@ class Harness:
                 filing_claimant=lambda: self._filing_claimant_run_id),
         )
         self.git_ops.teardown_fence = self.agent_recovery.teardown_refusal
+
+    def _emit_attempt_event(
+        self, event_type: EventType, *, task_id: str, role: str, data: dict[str, object],
+    ) -> None:
+        if self.event_store is not None:
+            self.event_store.emit(event_type, task_id=task_id, role=role, data=data)
 
     async def _remote_attempt_fences(self) -> TaskFences:
         return await self.agent_recovery.fences()
@@ -11913,6 +11932,7 @@ class Harness:
                 resume_outcome_sink=self,
                 shadow_coordinator=self._shadow_coordinator,
                 attempt_fence=self.agent_recovery.launch_refusal,
+                agent_dispatch=self.agent_dispatch,
                 queued_work_launch=launch_for(
                     assignment, scheduler=self.scheduler, git_ops=self.git_ops,
                     event_store=self.event_store, config=self.config,
@@ -20758,7 +20778,9 @@ class Harness:
         to the dashboard's wire schema. Each entry's ``queued_work`` facet is
         read from one guarded read of the lock table's holder views, the
         attempt register and the slot workflow's phase
-        (:func:`orchestrator.queued_work_view.queued_work_lookup`).
+        (:func:`orchestrator.queued_work_view.queued_work_lookup`), and its
+        ``agent_placement`` facet from one read of the attempt journal
+        (:func:`orchestrator.agent_placement_view.agent_placement_lookup`).
         """
         queued_work = queued_work_lookup(
             self.scheduler.lock_table,
@@ -20768,6 +20790,7 @@ class Harness:
         )
         return build_task_runtime_snapshot(
             git_ops=self.git_ops, event_store=self.event_store, queued_work=queued_work,
+            agent_placement=agent_placement_lookup(self.agent_ledger),
         )
 
     def force_unhalt_merge_queue(self, reason: str) -> dict[str, Any]:
