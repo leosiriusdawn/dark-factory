@@ -45,6 +45,9 @@ Each test root's `conftest.py` arms both switches from its
   the checkout's `.env`: their conftests switch python-dotenv off, and mem0's
   telemetry with it, before anything that loads a `.env` is imported. The other
   suites import nothing that loads one.
+- The two go together: the checkout's `.env` is what sets
+  `MEM0_TELEMETRY=false`, so a suite that refuses the `.env` has to set it
+  itself, or mem0's telemetry turns on.
 - The variables are `df_test_environment.py::HERMETIC_IMPORT_ENVIRON`. A new
   test root whose tests import `graphiti_core` or `mem0`, through
   `fused_memory` for example, puts them in `os.environ` the same way.
