@@ -39,6 +39,8 @@ from _chain_rounds_scene import (
     audit_clean,
     behind_held_head,
     dead_base_scene,
+    expire_chain_holds,
+    expiring_scene,
     lands_code,
     merge_verify_chain_ids,
     moving_main,
@@ -294,14 +296,14 @@ class TestAnExpiredReservation:
     """H10: the hold expires mid-verify and its links go back to the merger."""
 
     async def test_h10_a_link_taken_elsewhere_stops_the_walk(self, tmp_path: Path) -> None:
-        scene = _expiring(tmp_path)
+        scene = expiring_scene(tmp_path)
         requests = await _requests(scene, *_BATCH)
         verifier = HoldingTreeVerifier(red_with(), hold=first_call(_the_four))
         clock = healthy_verify_clock()
         async with running(scene, verifier, speculation_depth=2, clock=clock) as run:
             run.put(*requests.values())
             await run.run.reaches(verifier.entered, label='the tip verify under way')
-            clock.mono += 2 * _UNTIL_TOLD
+            await expire_chain_holds(run, clock)
             await run.run.until(
                 lambda: _awaiting_verify(run, requests['B1']), label='the merger took link 1 back from the expired hold',
             )
@@ -311,6 +313,35 @@ class TestAnExpiredReservation:
         _, settle = _first_round(scene, requests, *_BATCH)
         assert outcomes == dict.fromkeys(requests, 'done')
         assert (settle.outcome.value, settle.landed, settle.stop) == ('landed_prefix', 1, 'link_taken_elsewhere')
+        audit_clean(scene)
+
+    async def test_h10_a_verdict_on_the_expired_tip_is_voided_naming_the_round_that_held_it(
+        self, tmp_path: Path,
+    ) -> None:
+        scene = expiring_scene(tmp_path)
+        requests = await _requests(scene, *_BATCH, 'X')
+        four = [requests[name] for name in _BATCH]
+        clock = healthy_verify_clock()
+        async with behind_held_head(
+            scene, four, [requests['X']], head_verdict=red_with(), speculation_depth=3, clock=clock,
+        ) as ahead:
+            (hold,) = ahead.run.lane.snapshot()['chain_reservations']
+            await expire_chain_holds(ahead.run, clock)
+            await ahead.run.run.until(
+                lambda: _awaiting_verify(ahead.run, requests['B1']),
+                label='the merger took link 1 back from the expired hold',
+            )
+            ahead.release_head.set()
+            await ahead.run.run.until(lambda: _first_round_settled(scene), label='the round settled')
+            ahead.release_batch.set()
+            outcomes = await _outcomes(ahead.run, requests)
+
+        chain_id, settle = _first_round(scene, requests, *_BATCH)
+        assert outcomes == dict.fromkeys(requests, 'done')
+        assert (settle.outcome.value, settle.landed, settle.stop) == ('landed_prefix', 1, 'link_taken_elsewhere')
+        (voided,) = event_rows(scene, EventType.verdict_voided, 'X')
+        assert (voided['point'], voided['dead_link']) == ('adoption', hold['tip'])
+        assert voided['killer'] == {'site': 'chain_released', 'task_id': 'S', 'chain_id': chain_id}
         audit_clean(scene)
 
 
