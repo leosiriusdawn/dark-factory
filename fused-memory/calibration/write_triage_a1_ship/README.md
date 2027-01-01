@@ -100,10 +100,9 @@ Leo ruled on 2026-12-31 (escalation esc-15751-5) that the interactive L2
 watcher session runs sections 1 and 2 through its own sub-agent. No task agent
 does, and no credential is granted to the task.
 
-Unsetting the variables does not prevent a live call from pytest.
-`graphiti_core` calls `load_dotenv()` at import, which from a task worktree
-finds the main checkout's `.env` (task 10728). Set `PYTHON_DOTENV_DISABLED=1`
-on every fused-memory pytest run that is not meant to call the judge, and do
+Pytest takes all three variables from its shell alone, because the suite's
+conftest switches `.env` loading off (`docs/test-environment.md`). Leave them
+unset for a fused-memory pytest run that is not meant to call the judge, and do
 not run the live tests of section 2 without that ruling.
 
 ### 1. The M3 re-run
