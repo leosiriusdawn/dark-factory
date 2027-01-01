@@ -9,6 +9,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+import httpx
 import pytest
 from _dashboard_helpers import HERMETIC_FUSED_MEMORY_URLS, enable_samplers
 from _payload_fleet import SMALL_CENSUS, TERMINAL_WINDOW_ROOT, FleetMcp, open_fleet_client
@@ -104,6 +105,41 @@ async def test_every_call_the_fleet_cannot_answer_raises_and_is_recorded(
 
     (refusal,) = mcp.refused()
     assert tool in refusal
+
+
+_ORCHESTRATOR_URL = 'http://orchestrator.invalid'
+
+
+def _one_orchestrator_fleet() -> FleetMcp:
+    return FleetMcp(
+        SMALL_CENSUS, {TERMINAL_WINDOW_ROOT: f'{_ORCHESTRATOR_URL}/mcp'}, [_FUSED_MEMORY_URL],
+        now=datetime.now(UTC),
+    )
+
+
+async def test_every_orchestrator_probe_times_out_while_the_switch_is_on_and_none_is_a_refusal() -> None:
+    mcp = _one_orchestrator_fleet()
+
+    with mcp.orchestrators_timing_out():
+        for tool in (
+            'get_task_runtime_state', 'get_pending_escalations', 'get_merge_queue', 'get_merge_halt_status',
+        ):
+            with pytest.raises(httpx.ReadTimeout):
+                await mcp(None, _ORCHESTRATOR_URL, tool, {})
+        assert await mcp(None, _FUSED_MEMORY_URL, 'get_scheduler_state', _HELD_ROOT)
+
+    assert mcp.refused() == ()
+    assert await mcp(None, _ORCHESTRATOR_URL, 'get_task_runtime_state', {})
+
+
+async def test_an_address_the_fleet_does_not_run_is_still_refused_while_orchestrators_time_out() -> None:
+    mcp = _one_orchestrator_fleet()
+
+    with mcp.orchestrators_timing_out(), pytest.raises(LookupError, match='stranger'):
+        await mcp(None, _STRANGER_URL, 'get_task_runtime_state', {})
+
+    (refusal,) = mcp.refused()
+    assert 'get_task_runtime_state' in refusal
 
 
 @pytest.mark.medium
