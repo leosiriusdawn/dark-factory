@@ -372,9 +372,10 @@ def register_ops_tools(
         as long as a review.
 
         Returns the evidence: ``{host, machine_id, role, profile, qualified,
-        detail, request_id, session_id, account, verdict, cost_usd, duration_ms,
-        transcript}``, or ``{error, code}`` when it was refused before the host
-        was contacted.
+        detail, request_id, session_id, account, verdict, cost_usd, attempts,
+        spent_usd, duration_ms, transcript}``, where *spent_usd* is the cost of
+        all *attempts* together, or ``{error, code}`` when it was refused before
+        the host was contacted.
         """
         try:
             filled('host', host)

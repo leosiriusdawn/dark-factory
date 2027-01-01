@@ -14,7 +14,6 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
-import functools
 import json
 import os
 import tempfile
@@ -50,7 +49,7 @@ from orchestrator.agent_hosts import AgentHosts, AgentHostsError, AgentHostTarge
 from orchestrator.agent_ledger import AgentLedger, LedgerUnavailable
 from orchestrator.agent_pool import AgentPool, refusal_on
 from orchestrator.agent_portability import AttemptSite
-from orchestrator.agent_qualification import RuntimeUnreadable, workstation_runtime
+from orchestrator.agent_qualification import RuntimeUnreadable, policy_of, workstation_runtime
 from orchestrator.agent_review import ReviewPublisher, workspace_of_task
 from orchestrator.agent_transport import AgentTransport
 from orchestrator.agent_trial_receipt import TrialReceipt, WorkstationRuntime
@@ -123,6 +122,11 @@ class TrialReport:
     account: str | None = None
     verdict: str | None = None
     cost_usd: float | None = None
+    """What the attempt named here cost."""
+    attempts: int = 0
+    """How many attempts there returned a result, the discarded ones included."""
+    spent_usd: float = 0.0
+    """What those cost together; what an attempt without a result cost is unknown."""
     duration_ms: int | None = None
     transcript: str | None = None
 
@@ -133,6 +137,7 @@ class TrialReport:
         facts = {
             'request': self.request_id, 'session': self.session_id, 'account': self.account,
             'verdict': self.verdict, 'cost': None if self.cost_usd is None else f'{self.cost_usd:.2f} USD',
+            'spent': f'{self.spent_usd:.2f} USD in {self.attempts} attempt(s)' if self.attempts else None,
             'duration': None if self.duration_ms is None else f'{self.duration_ms / 1000:.0f} s',
             'transcript': self.transcript,
         }
@@ -203,16 +208,6 @@ class ReviewTrial:
     async def run(self, host_name: str, role: str) -> TrialReport:
         """Review the fixed change on *host_name* as *role*; raises ``TrialRefused`` before any contact."""
         plan = await self._planned(host_name, role)
-        report = functools.partial(
-            TrialReport, host=host_name, machine_id=plan.target.host.machine_id, role=role, profile=plan.profile.name)
-
-        def shown(result: AgentResult, *, qualified: bool, detail: str, verdict: str | None = None) -> TrialReport:
-            return report(
-                qualified=qualified, detail=detail, verdict=verdict,
-                request_id=None if result.remote_attempt is None else result.remote_attempt.request_id,
-                session_id=result.session_id, account=result.account_name, cost_usd=result.cost_usd,
-                duration_ms=result.duration_ms, transcript=self._transcript(result.session_id))
-
         with tempfile.TemporaryDirectory(prefix='agent-host-trial-') as directory:
             try:
                 scratch = await self._scratch_in(Path(directory))
@@ -220,27 +215,48 @@ class ReviewTrial:
             except PoolFrozen as frozen:
                 if not self._decided:
                     raise TrialRefused(f'no account can be selected for it now: {frozen}') from frozen
-                spent = sum(result.cost_usd for result in self._decided)
-                return shown(self._decided[-1], qualified=False, detail=(
+                return self._report(plan, result=self._decided[-1], detail=(
                     f'no account is left to finish it after {len(self._decided)} attempt(s) there, '
-                    f'which spent {spent:.2f} USD together: {frozen}'))
+                    f'which spent {self._spent_usd:.2f} USD together: {frozen}'))
             except (_Failed, AttemptInterrupted, AttemptUnresolved, AllAccountsCappedException) as failed:
-                return report(qualified=False, detail=str(failed))
+                return self._report(plan, str(failed))
             except AttemptRefused as refused:
-                return report(qualified=False, detail=self._unplaced or str(refused))
+                return self._report(plan, self._unplaced or str(refused))
             try:
                 verdict = _verdict_of(result, scratch.artifacts.read_verdict(role), role)
-                attempt = await self._reaped(dispatch)
             except _Failed as failed:
-                return shown(result, qualified=False, detail=str(failed))
-        await self._ledger.record_trial(TrialReceipt(
-            project_id=plan.target.project_id, host=host_name, machine_id=plan.target.host.machine_id,
-            principal=plan.target.host.principal, profile=plan.profile.name, runtime=plan.runtime,
-            request_id=attempt.ref.request_id, session_id=result.session_id, account_name=result.account_name,
-            cost_usd=result.cost_usd, qualified_at=datetime.now(UTC)))
-        return shown(
-            result, qualified=True, verdict=verdict,
-            detail=f'it holds for claude {plan.runtime.cli_version} and the approved files as they are now')
+                return self._report(plan, str(failed), result=result)
+            try:
+                attempt = await self._reaped(dispatch)
+                await self._ledger.record_trial(_receipt_of(plan, attempt, result))
+            except _Failed as failed:
+                return self._report(plan, str(failed), result=result, verdict=verdict)
+            except LedgerUnavailable as unavailable:
+                return self._report(plan, result=result, verdict=verdict, detail=(
+                    f'the review passed, but the journal could not take its receipt: {unavailable}'))
+        return self._report(plan, result=result, verdict=verdict, qualified=True, detail=(
+            f'it holds for claude {plan.runtime.cli_version}, the approved files and the policy of the profile '
+            'as they are now'))
+
+    def _report(
+        self, plan: _Plan, detail: str, *, result: AgentResult | None = None, verdict: str | None = None,
+        qualified: bool = False,
+    ) -> TrialReport:
+        """What the trial showed, with the facts of the attempt that returned *result* and the spend of all of them."""
+        report = TrialReport(
+            host=plan.target.name, machine_id=plan.target.host.machine_id, role=plan.profile.role.name,
+            profile=plan.profile.name, qualified=qualified, detail=detail, verdict=verdict,
+            attempts=len(self._decided), spent_usd=self._spent_usd)
+        if result is None:
+            return report
+        return dataclasses.replace(
+            report, request_id=None if result.remote_attempt is None else result.remote_attempt.request_id,
+            session_id=result.session_id, account=result.account_name, cost_usd=result.cost_usd,
+            duration_ms=result.duration_ms, transcript=self._transcript(result.session_id))
+
+    @property
+    def _spent_usd(self) -> float:
+        return sum(result.cost_usd for result in self._decided)
 
     # --- Before any contact ---
 
@@ -394,6 +410,15 @@ class ReviewTrial:
         root = self._archive_root()
         archived = None if root is None else durable_archive_path(root, self.task_id, session_id)
         return None if archived is None else str(archived)
+
+
+def _receipt_of(plan: _Plan, attempt: AttemptRecord, result: AgentResult) -> TrialReceipt:
+    host = plan.target.host
+    return TrialReceipt(
+        project_id=plan.target.project_id, host=plan.target.name, machine_id=host.machine_id,
+        principal=host.principal, profile=plan.profile.name, profile_policy=policy_of(plan.profile),
+        runtime=plan.runtime, request_id=attempt.ref.request_id, session_id=result.session_id,
+        account_name=result.account_name, cost_usd=result.cost_usd, qualified_at=datetime.now(UTC))
 
 
 def _verdict_of(result: AgentResult, envelope: object, role: str) -> str:

@@ -33,6 +33,8 @@ class TrialReceipt(ContractRecord):
     principal: NonBlank
     profile: NonBlank
     """The worker profile it ran (``agent_worker_profiles.py``)."""
+    profile_policy: Sha256Hex
+    """Digest of what that profile let the role do then (``agent_qualification.py::policy_of``)."""
     runtime: WorkstationRuntime
     request_id: uuid.UUID
     session_id: NonBlank

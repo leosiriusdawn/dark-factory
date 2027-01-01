@@ -16,7 +16,12 @@ from _agent_workstation_fake import FakeWorkstation
 
 from orchestrator.agent_hosts import AgentHostTarget
 from orchestrator.agent_protocol import InputKind, OutputKind
-from orchestrator.agent_qualification import RuntimeUnreadable, policy_of, qualified_by, workstation_runtime
+from orchestrator.agent_qualification import (
+    RuntimeUnreadable,
+    policy_of,
+    qualified_by,
+    workstation_runtime,
+)
 from orchestrator.agent_trial_receipt import TrialReceipt
 from orchestrator.agent_worker_profiles import WorkerProfile, profile_named
 
