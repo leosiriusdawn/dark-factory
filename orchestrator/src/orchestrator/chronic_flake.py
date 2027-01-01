@@ -49,6 +49,7 @@ from orchestrator.flake_ledger import (
 )
 from orchestrator.flake_recorder import record_call_site_observations
 from orchestrator.task_write import metadata_write_failure
+from orchestrator.tool_rejection import parse_rejection
 
 logger = logging.getLogger(__name__)
 
@@ -645,8 +646,9 @@ class SchedulerChronicFlakeTaskClient:
                 'deferred', list(task_ids), exc_info=True,
             )
             return
-        envelope = _unwrap_dispatch_envelope(result)
-        if envelope.get('error') or not envelope.get('success'):
+        # One id is answered with the status change itself, which has no ``success``
+        # key, so only a refusal or an empty answer is a failure.
+        if not _unwrap_dispatch_envelope(result) or parse_rejection(result) is not None:
             logger.warning(
                 'chronic_flake: commit_planning did not confirm success for task_ids=%s '
                 '(response=%r) — they may still be deferred', list(task_ids), result,

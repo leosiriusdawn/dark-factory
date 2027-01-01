@@ -369,6 +369,24 @@ def _mcp_is_error_body(tool: str) -> dict:
     })
 
 
+def _single_id_commit_reply(task_id: str) -> dict:
+    """commit_planning's answer for ONE id: the status change itself, with no ``success``
+    key (fused-memory ``task_interceptor.py::TaskInterceptor.set_task_status``)."""
+    return {
+        'message': 'Successfully updated 1 task(s) to "pending"',
+        'tasks': [{'taskId': task_id, 'oldStatus': 'deferred', 'newStatus': 'pending'}],
+        'deferral_cleared': None,
+    }
+
+
+def _several_id_commit_reply(*task_ids: str, success: bool = True) -> dict:
+    """commit_planning's answer for SEVERAL ids."""
+    return {
+        'success': success,
+        'results': [{'task_id': i, 'result': _single_id_commit_reply(i)} for i in task_ids],
+    }
+
+
 _JSONRPC_PROTOCOL_ERROR = {
     'jsonrpc': '2.0', 'id': 1, 'error': {'code': -32602, 'message': 'Invalid params'},
 }
@@ -651,7 +669,9 @@ class TestSchedulerClientServesTheFlakeLedgerSeam:
     async def test_commit_planning_dispatches_comma_joined_ids(self):
         """``commit_planning``'s ``task_ids`` is a COMMA-SEPARATED STRING, not a list
         (fused-memory server/tools.py::commit_planning) — a list would be rejected."""
-        scheduler, client = await self._client({'success': True})
+        scheduler, client = await self._client(
+            mcp_tool_envelope(_several_id_commit_reply('42', '43')),
+        )
         await client.commit_planning(['42', '43'])
         assert scheduler.calls[0][0] == 'commit_planning'
         assert scheduler.calls[0][1] == {
@@ -663,8 +683,21 @@ class TestSchedulerClientServesTheFlakeLedgerSeam:
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
         'envelope',
-        [{'error': 'no such task'}, {'success': False}, None],
-        ids=['error', 'not_successful', 'non_dict'],
+        [
+            mcp_tool_envelope({'error': 'no such task'}),
+            mcp_tool_envelope({'error_type': 'TimeoutError', 'error': ''}),
+            mcp_tool_envelope({'success': False}),
+            mcp_tool_envelope(_several_id_commit_reply('42', '43', success=False)),
+            mcp_tool_envelope({}),
+            _mcp_is_error_body('commit_planning'),
+            _JSONRPC_PROTOCOL_ERROR,
+            {},
+            None,
+        ],
+        ids=[
+            'error', 'error_type_only', 'not_successful', 'several_ids_not_successful',
+            'empty_payload', 'mcp_is_error', 'jsonrpc_protocol_error', 'empty_dict', 'non_dict',
+        ],
     )
     async def test_commit_planning_does_not_raise_on_a_failure_envelope(self, envelope, caplog):
         _, client = await self._client(envelope)
@@ -677,13 +710,18 @@ class TestSchedulerClientServesTheFlakeLedgerSeam:
         _, client = await self._client(None, raises=RuntimeError('mcp down'))
         assert await client.commit_planning(['42']) is None
 
+    @pytest.mark.defect('explore:20270101T022320:2')
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
-        'envelope',
-        [mcp_tool_envelope({'success': True}), {'success': True}],
-        ids=['production_jsonrpc_body', 'legacy_bare_payload'],
+        ('envelope', 'task_ids'),
+        [
+            (mcp_tool_envelope(_single_id_commit_reply('42')), ['42']),
+            (_single_id_commit_reply('42'), ['42']),
+            (mcp_tool_envelope(_several_id_commit_reply('42', '43')), ['42', '43']),
+        ],
+        ids=['one_id', 'one_id_bare_payload', 'several_ids'],
     )
-    async def test_commit_planning_is_SILENT_on_success(self, envelope, caplog):
+    async def test_commit_planning_is_SILENT_on_success(self, envelope, task_ids, caplog):
         """THE NEGATIVE CONTROL, and the only assertion that can catch a warning which
         fires unconditionally.
 
@@ -696,12 +734,12 @@ class TestSchedulerClientServesTheFlakeLedgerSeam:
         … they may still be deferred" WARNING fired on every SUCCESSFUL commit_planning.
         A permanent false alarm on a line an operator is meant to act on.
 
-        Parametrized over the real JSON-RPC body FIRST, because that is the shape that was
-        broken; the bare payload is the already-unwrapped spelling the fakes produce.
+        The one-id reply carries no ``success`` key, so requiring one fired the same
+        false alarm on every successful single-id release.
         """
         _, client = await self._client(envelope)
         with caplog.at_level(logging.WARNING, logger='orchestrator.chronic_flake'):
-            assert await client.commit_planning(['42']) is None
+            assert await client.commit_planning(task_ids) is None
         assert [r for r in caplog.records if r.name == 'orchestrator.chronic_flake'] == [], (
             'a SUCCESSFUL commit_planning must log nothing: '
             f'{[r.getMessage() for r in caplog.records]}'

@@ -184,11 +184,13 @@ def _commit_refusal(ports: Ports, project_root: str, task_id: str) -> str | None
 
     A refusal is a hold someone else stamped (fused-memory releases only its
     own planning hold), so it is reported, never retried around.  One id per
-    call, so fused-memory answers it at top level, not in a ``results`` list.
+    call, so fused-memory answers it with the status change itself, which has
+    no ``success`` key: only a refusal or an empty answer is unconfirmed.
     """
     args: dict[str, object] = {'project_root': project_root, 'task_ids': task_id, 'target_status': 'pending'}
     reply = _reply(ports.fused_memory, 'commit_planning', args)
-    if reply.get('success') is True:
+    refused = reply.get('success') is False or reply.get('error') or reply.get('error_type')
+    if reply and not refused:
         return None
     return f'commit_planning refused: {reply.get("reason_code") or reply.get("error") or dict(reply)!r}'
 
