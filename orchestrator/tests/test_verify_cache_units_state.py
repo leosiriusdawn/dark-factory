@@ -1,0 +1,207 @@
+"""When a class of the test-unit cache is in log and when it is on, as a pure function of the loop's
+rows (plans/verify-result-cache-prd-a8-recorded-runs.md A8.6, A8.8 rows 17 and 18)."""
+
+from __future__ import annotations
+
+import dataclasses
+from datetime import timedelta
+
+import pytest
+from _verify_cache_test_units import NOW, PROGRAM, rust_unit
+from _verify_cache_units_sessions import divergence
+
+from orchestrator.verify_cache.units import documents as docs
+from orchestrator.verify_cache.units import pins, state
+from orchestrator.verify_cache.units.state import Condition, NoticeKind
+
+RUST = docs.TestUnitClass.RUST
+INFRA = docs.TestUnitClass.INFRA
+GUI = docs.TestUnitClass.GUI
+LOG = docs.ClassState.LOG
+ON = docs.ClassState.ON
+HOUR = timedelta(hours=1)
+DAY = timedelta(days=1)
+SECOND = timedelta(seconds=1)
+UNIT = rust_unit('beam::cantilever')
+_ENOUGH_CHECKS = {RUST: 1000, INFRA: 100, GUI: 0}
+
+
+def _ready(unit_class: docs.TestUnitClass = RUST, **changes: object) -> state.ClassRecord:
+    """A class in log that meets every condition of its own row at NOW, with *changes*."""
+    record = dataclasses.replace(
+        state.ClassRecord.started(unit_class, NOW - 3 * DAY), period_start=NOW - DAY, merge_verifies=10,
+        checks=_ENOUGH_CHECKS[unit_class], unit_checks={'panels/main.spec.ts': 10} if unit_class is GUI else {},
+    )
+    return dataclasses.replace(record, **changes)
+
+
+def _on(**changes: object) -> state.ClassRecord:
+    """rust, on since ten days ago, with *changes*."""
+    return _ready(**{'state': ON, 'state_since': NOW - 10 * DAY, **changes})
+
+
+def _host(**changes: object) -> state.HostRecord:
+    """A host that verified an hour ago and passed its canary just before, with *changes*."""
+    record = state.HostRecord('runner-1', canary_passed_at=NOW - 2 * HOUR, verified_at=NOW - HOUR)
+    return dataclasses.replace(record, **changes)
+
+
+def _pin(kind: docs.DivergenceKind, subject: str = UNIT, unit_class: docs.TestUnitClass = RUST) -> pins.Pin:
+    return pins.pinned_by(divergence(kind, subject, unit_class), None, NOW - DAY)
+
+
+def _facts(**changes: object) -> state.ClassFacts:
+    """A class of one recorded unit with no pins, on one host that passes its canary, with *changes*."""
+    facts = state.ClassFacts(pins=(), hosts=(_host(),), recorded_units=frozenset({UNIT}))
+    return dataclasses.replace(facts, **changes)
+
+
+_GUI_FACTS = _facts(recorded_units=frozenset({'panels/main.spec.ts'}))
+
+
+def _unmet(record: state.ClassRecord, facts: state.ClassFacts) -> dict[Condition, str]:
+    return {status.condition: status.detail for status in state.conditions(record, facts, NOW) if not status.met}
+
+
+def _kinds(moved: state.Moved) -> list[NoticeKind]:
+    return [notice.kind for notice in moved.notices]
+
+
+class TestTurningOn:
+    @pytest.mark.parametrize(('unit_class', 'facts'), [(RUST, _facts()), (INFRA, _facts()), (GUI, _GUI_FACTS)])
+    def test_a_class_meeting_every_condition_turns_on_once_and_says_what_it_rests_on(self, unit_class, facts):
+        record = _ready(unit_class)
+
+        moved = state.moved(record, facts, NOW)
+
+        assert moved.record == dataclasses.replace(record, state=ON, state_since=NOW)
+        [notice] = moved.notices
+        assert (notice.kind, notice.subject, notice.at) == (NoticeKind.STATE_CHANGED, unit_class.value, NOW)
+        assert 'on' in notice.headline.split()
+        assert all(status.detail in notice.text for status in state.conditions(record, facts, NOW))
+        assert state.moved(moved.record, facts, NOW) == state.Moved(moved.record, ())
+
+    def test_conditions_names_each_one_once_whether_met_or_not(self):
+        statuses = state.conditions(_ready(), _facts(), NOW)
+
+        assert [status.condition for status in statuses] == list(Condition)
+        assert all(status.met and status.detail for status in statuses)
+
+    @pytest.mark.parametrize(('record', 'facts', 'condition', 'figure'), [
+        pytest.param(_ready(period_start=NOW - DAY + SECOND), _facts(), Condition.CLEAN_PERIOD,
+                     (NOW - DAY + SECOND).isoformat(), id='period-a-second-short'),
+        pytest.param(_ready(merge_verifies=9), _facts(), Condition.MERGE_VERIFIES, '9', id='nine-merge-verifies'),
+        pytest.param(_ready(checks=999), _facts(), Condition.CHECKS, '999', id='rust-checks'),
+        pytest.param(_ready(INFRA, checks=99), _facts(), Condition.CHECKS, '99', id='infra-checks'),
+        pytest.param(_ready(GUI), _facts(recorded_units=frozenset()), Condition.CHECKS, 'no', id='gui-nothing-recorded'),
+        pytest.param(
+            _ready(GUI, unit_checks={'a.spec.ts': 10, 'b.spec.ts': 9}),
+            _facts(recorded_units=frozenset({'a.spec.ts', 'b.spec.ts'})), Condition.CHECKS, '1 of 2', id='gui-one-short',
+        ),
+        pytest.param(_ready(), _facts(pins=(_pin(docs.DivergenceKind.UNCLASSIFIED),)), Condition.NO_UNCLASSIFIED_PIN,
+                     UNIT, id='unclassified-pin'),
+        pytest.param(_ready(), _facts(hosts=(_host(canary_failing_since=NOW - HOUR),)), Condition.CANARY, 'runner-1',
+                     id='canary-failing'),
+        pytest.param(_ready(), _facts(hosts=(_host(canary_passed_at=None),)), Condition.CANARY, 'runner-1',
+                     id='canary-never-passed'),
+        pytest.param(_ready(), _facts(hosts=(_host(canary_passed_at=NOW - DAY - SECOND),)), Condition.CANARY,
+                     'runner-1', id='canary-passed-too-long-ago'),
+        pytest.param(_ready(), _facts(hosts=(_host(), _host(host='runner-2', canary_passed_at=None))), Condition.CANARY,
+                     'runner-2', id='one-host-of-two'),
+        pytest.param(_ready(), _facts(hosts=()), Condition.CANARY, 'no host', id='no-host'),
+        pytest.param(_ready(), _facts(hosts=(_host(verified_at=None),)), Condition.CANARY, 'no host',
+                     id='no-host-that-verified'),
+        pytest.param(
+            _ready(inhibitions=(state.Inhibition(state.InhibitionReason.ECONOMICS, NOW - DAY),)), _facts(),
+            Condition.NOT_INHIBITED, 'economics', id='inhibited',
+        ),
+    ])
+    def test_one_condition_unmet_keeps_it_in_log_and_is_named_with_its_figure(self, record, facts, condition, figure):
+        unmet = _unmet(record, facts)
+
+        assert list(unmet) == [condition]
+        assert figure in unmet[condition]
+        assert state.moved(record, facts, NOW) == state.Moved(record, ())
+
+    @pytest.mark.parametrize('kind', [kind for kind in docs.DivergenceKind if kind is not docs.DivergenceKind.UNCLASSIFIED])
+    def test_a_pin_of_another_kind_does_not_hold_it(self, kind):
+        subject = PROGRAM if kind is docs.DivergenceKind.WRONG_BUILD else UNIT
+
+        assert state.moved(_ready(), _facts(pins=(_pin(kind, subject),)), NOW).record.state is ON
+
+    def test_a_failing_host_that_last_verified_more_than_a_day_ago_does_not_hold_it(self):
+        gone = _host(host='runner-2', canary_failing_since=NOW - 3 * DAY, canary_passed_at=None,
+                     verified_at=NOW - DAY - SECOND)
+
+        assert state.moved(_ready(), _facts(hosts=(_host(), gone)), NOW).record.state is ON
+
+
+class TestReturningToLog:
+    def test_two_missed_inputs_within_seven_days_since_it_turned_on_return_it_and_start_the_period_again(self):
+        misses = (NOW - 7 * DAY, NOW)
+        record = _on(missed_inputs=misses, unit_checks={UNIT: 3}, returns_to_log=(NOW - 20 * DAY,))
+
+        moved = state.moved(record, _facts(), NOW)
+
+        assert moved.record == dataclasses.replace(
+            record, state=LOG, state_since=NOW, period_start=NOW, merge_verifies=0, checks=0, unit_checks={},
+            returns_to_log=(NOW - 20 * DAY, NOW),
+        )
+        [notice] = moved.notices
+        assert (notice.kind, notice.subject, notice.at) == (NoticeKind.STATE_CHANGED, 'rust', NOW)
+        assert 'log' in notice.headline.split()
+        assert all(miss.isoformat() in notice.text for miss in misses)
+        assert state.moved(moved.record, _facts(), NOW) == state.Moved(moved.record, ())
+
+    @pytest.mark.parametrize('misses', [
+        (NOW,),
+        (NOW - 10 * DAY - HOUR, NOW - 6 * DAY),
+        (NOW - 7 * DAY - SECOND, NOW),
+    ], ids=['one', 'one-before-it-turned-on', 'more-than-seven-days-apart'])
+    def test_fewer_or_further_apart_do_not(self, misses):
+        record = _on(missed_inputs=misses)
+
+        assert state.moved(record, _facts(), NOW) == state.Moved(record, ())
+
+    def test_an_inhibition_alone_returns_it(self):
+        record = _on(inhibitions=(state.Inhibition(state.InhibitionReason.ECONOMICS, NOW - HOUR),))
+
+        moved = state.moved(record, _facts(), NOW)
+
+        assert moved.record.state is LOG
+        assert _kinds(moved) == [NoticeKind.STATE_CHANGED]
+        assert 'economics' in moved.notices[0].text
+
+    def test_after_a_return_it_turns_on_again_and_the_same_missed_inputs_do_not_return_it(self):
+        returned = state.moved(_on(missed_inputs=(NOW - HOUR, NOW)), _facts(), NOW)
+        later = NOW + 25 * HOUR
+        facts = _facts(hosts=(_host(canary_passed_at=later, verified_at=later),))
+        met_again = dataclasses.replace(returned.record, merge_verifies=10, checks=1000)
+
+        again = state.moved(met_again, facts, later)
+
+        assert again.record.state is ON
+        assert state.moved(again.record, facts, later + HOUR) == state.Moved(again.record, ())
+        assert _kinds(returned) + _kinds(again) == [NoticeKind.STATE_CHANGED] * 2
+
+    @pytest.mark.parametrize(('returns', 'often'), [
+        ((NOW - DAY,), False),
+        ((NOW - 30 * DAY, NOW - DAY), True),
+        ((NOW - 31 * DAY, NOW - DAY), False),
+    ], ids=['second', 'third', 'third-whose-first-is-31-days-old'])
+    def test_the_third_return_in_thirty_days_is_told_apart(self, returns, often):
+        moved = state.moved(_on(missed_inputs=(NOW - HOUR, NOW), returns_to_log=returns), _facts(), NOW)
+
+        assert _kinds(moved) == [NoticeKind.STATE_CHANGED, *([NoticeKind.RETURNED_OFTEN] if often else [])]
+        assert moved.record.returns_to_log[-1] == NOW
+
+
+class TestRules:
+    @pytest.mark.parametrize(('changes', 'named'), [
+        ({'unit_checks': {UNIT: -1}}, 'unit_checks'),
+        ({'inhibitions': (state.Inhibition(state.InhibitionReason.STORM, NOW),) * 2}, 'inhibitions'),
+        ({'inhibitions': (state.Inhibition(state.InhibitionReason.STORM, NOW.replace(tzinfo=None)),)}, 'inhibition'),
+    ])
+    def test_a_class_record_breaking_its_rules_is_refused(self, changes, named):
+        with pytest.raises(ValueError, match=named):
+            _ready(**changes)
