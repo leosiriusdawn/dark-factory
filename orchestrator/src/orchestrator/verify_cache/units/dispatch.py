@@ -416,8 +416,8 @@ class _ClientMemo:
 class TestUnitsAccess:
     """How a dispatcher's local verifies reach the test-unit cache: its store and the A7 registry
     holding the kill switch, the deployed code, where sessions are made, how divergences are filed and
-    how somebody is told of the loop (None: they are not), and the seams that build the client, read the flake ledger, tell a persistent merge
-    lane, tell the time and name the host its verifies run on."""
+    how somebody is told of the loop (None: they are not), and the seams that build the client, read
+    the flake ledger, tell a persistent merge lane, tell the time and name the host its verifies run on."""
 
     __test__ = False
 
@@ -527,7 +527,8 @@ class TestUnitsAccess:
             pinned_units=frozenset(pin.subject for pin in pins if pin.subject_kind is PinSubject.TEST_UNIT),
             pinned_programs=frozenset(pin.subject for pin in pins if pin.subject_kind is PinSubject.PROGRAM),
             flake_debt=flake_debt,
-            spot_check=SpotCheck(config.units_spot_check_share, ''), canary=CanaryState.DUE if state.canary_due(host, self.clock()) else CanaryState.NOT_DUE,
+            spot_check=SpotCheck(config.units_spot_check_share, ''),
+            canary=CanaryState.DUE if state.canary_due(host, self.clock()) else CanaryState.NOT_DUE,
             stop_at=self.clock(),
             recordings=str(directory / _RECORDINGS),
         )
@@ -567,9 +568,8 @@ class TestUnitsAccess:
     async def admit(self, record: TestUnitsRecord, *, evidence_event_id: int, run_id: str) -> None:
         """Admit what *record*'s verify brought, citing verify event *evidence_event_id* of run *run_id*,
         whatever the verdict (R3), tell what there is to tell, and have what diverged filed, without
-        waiting for it. A verify that
-        asked nothing of the cache opens no store. A failure is logged and never raised, so it changes no
-        verdict and no emitted row."""
+        waiting for it. A verify that asked nothing of the cache opens no store. A failure is logged and
+        never raised, so it changes no verdict and no emitted row."""
         if record.cache_use is CacheUse.NOT_ASKED:
             return
         try:

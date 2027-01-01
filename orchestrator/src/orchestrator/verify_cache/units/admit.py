@@ -1,11 +1,11 @@
 """The one admission sequence of the test-unit cache (plans/verify-result-cache-prd-a8-recorded-runs.md
 R2, R3, A8.6, A8.8 row 9a): what a verify's complete session reports change in the registry.
 
-admit_reports is that sequence. Each step runs over every report before the next starts: the subject of every divergence, of whatever
-kind and whether its class is in log or on, is evicted and pinned; the recordings the reports mark of
-no use to begin are marked; then each report's runs and builds are recorded citing the verify event
-and run, under the report's own host; last, the units whose recordings the reports bore out are
-noted held, which only a pinned unit keeps. The evictions come first, so a recording a diverged unit
+admit_reports is that sequence. Each step runs over every report before the next starts: the subject
+of every divergence, of whatever kind and whether its class is in log or on, is evicted and pinned;
+the recordings the reports mark of no use to begin are marked; then each report's runs and builds are
+recorded citing the verify event and run, under the report's own host; last, the units whose
+recordings the reports bore out are noted held, which only a pinned unit keeps. The evictions come first, so a recording a diverged unit
 brings is kept, under its pin. A unit's pass stands alone, so a red verify, or one with no verdict,
 still admits (R3). An incomplete report changes nothing. The private store's ``close``
 (df_verify_units.py) calls it alone.

@@ -6,10 +6,10 @@ run a unit without starting Python: a copy of the policy file's bytes (the clien
 again when the file differs), the variables to fix and remove (the policy's, and the session's
 dispatcher variables), the units never to trace, the classes the session does not list (their units
 run untraced, and ask no decision), whether the session is a retry and whether its canary failed
-(either way its units do the same), and the strace command line rendered by df_child_trace.strace_template, or why there is no tracer. It also carries the
-checkout's root and second roots, for the collector. That client is the conf's one reader in C;
-write_client_conf is its one writer, and read_client_conf its reader for the collector and the
-tests.
+(either way its units do the same), and the strace command line rendered by
+df_child_trace.strace_template, or why there is no tracer. It also carries the checkout's root and
+second roots, for the collector. That client is the conf's one reader in C; write_client_conf is its
+one writer, and read_client_conf its reader for the collector and the tests.
 
 prepare is also where a session's first call, whichever it is, comes by before anything of the
 session is decided. So it runs the canary of a session that is due one (A8.6), under the same lock,
@@ -112,8 +112,9 @@ def prepare(
 ) -> Path:
     """Writes the conf for *policy_path* in *session_dir* and returns its path. The first prepare
     of a session journals its first use, and then runs the *canary* in a directory of the session
-    if one is due; any prepare starts the collector while none holds its lock. A policy that does not load is refused with a Fault and no conf. A relative
-    *policy_path* is joined to the working directory by text, as the client joins it."""
+    if one is due; any prepare starts the collector while none holds its lock. A policy that does not
+    load is refused with a Fault and no conf. A relative *policy_path* is joined to the working
+    directory by text, as the client joins it."""
     policy = os.path.join(os.getcwd(), os.fspath(policy_path))
     client_dir = session_dir / journal.CLIENT_DIR
     client_dir.mkdir(exist_ok=True)
