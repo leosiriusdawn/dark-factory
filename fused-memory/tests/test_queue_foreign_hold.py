@@ -263,6 +263,13 @@ class TestLostRace:
         try:
             g_row = await q.enqueue(_write('g'))
             await poll_until(lambda: ran == ['g'] and _row(tmp_path, g_row)['status'] == 'pending')
+            await poll_until(
+                lambda: any(
+                    f'Item {g_row} ' in message and 'group_id=g' in message and 'deferred' in message
+                    for message in (record.getMessage() for record in caplog.records)
+                ),
+                message='the lost race was never logged as a deferral',
+            )
 
             row = _row(tmp_path, g_row)
             assert row['attempts'] == 0
@@ -271,10 +278,6 @@ class TestLostRace:
             on_terminal.assert_not_awaited()
             on_dead_letter.assert_not_awaited()
             assert policy.parked == []
-            assert any(
-                f'Item {g_row} ' in message and 'group_id=g' in message and 'deferred' in message
-                for message in (record.getMessage() for record in caplog.records)
-            )
 
             h_row = await q.enqueue(_write('h'))
             await poll_until(_status_is(tmp_path, h_row, 'completed'))
