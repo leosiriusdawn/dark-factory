@@ -661,8 +661,11 @@ escalate.
 | H23 | Store with deep `merge_verify` rows and no chain records | ε: "β not deployed"; audit refuses |
 | H24 | A row with `outcome: "teleported"` | counted undecodable and shown; the endpoint does not raise |
 
-Task 10759 tests three of these below the lane seam (Leo's ruling A on esc-10759-6, 2026-12-30): H11, H16's `gate_red`
-arm, and H10's `killer.chain_id`.
+Task 10759 tested three of these below the lane seam (Leo's ruling A on esc-10759-6, 2026-12-30): H11, H16's `gate_red`
+arm, and H10's `killer.chain_id`. Task 15665 drives all three as lane scenes through the seams named above, in
+`orchestrator/tests/test_merge_chain_rounds_landing.py`, built by `orchestrator/tests/_chain_rounds_scene.py`. In H11
+the move lands under the head its owner is stacked on, because a move under an owner whose base is main ends the round
+`rebased_at_gate` (H16's other arm).
 
 **Follow-up seam (η writes and reads back, ι shows; revision 6).** Same rules as above: a real lane through public
 seams, a scripted scan (`TreeScanRunner`), a real `EventStore`, no patched `worker` name. "Follow-up" is
