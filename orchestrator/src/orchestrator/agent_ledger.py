@@ -33,7 +33,7 @@ from pydantic import ValidationError
 from shared.sqlite_sync_base import apply_full_durability_pragmas_sync
 from shared.tasks_db_readonly import connect_readonly
 
-from orchestrator.agent_attempt_decision import Decision, decide
+from orchestrator.agent_attempt_decision import Decision, TaskFences, decide
 from orchestrator.agent_attempt_state import (
     AttemptEvent,
     AttemptRecord,
@@ -131,8 +131,8 @@ class AgentLedger:
     Constructing one does no IO, and reading a journal nobody has written
     finds nothing and creates nothing. Every call runs off the event loop and
     raises ``LedgerUnavailable`` when the journal cannot answer, except
-    ``decide``, which answers that the task is fenced. A change can still land
-    after the call that asked for it is cancelled, so its caller has to read
+    ``decide`` and ``fences``, which answer that the task is fenced. A change can
+    still land after the call that asked for it is cancelled, so its caller has to read
     the attempt again.
     """
 
@@ -175,9 +175,29 @@ class AgentLedger:
             lease = await self.task(project_id, task_id)
         except LedgerUnavailable as unavailable:
             return Decision.unreadable(str(unavailable))
+        return self.judge(lease.latest, live_claimants=live_claimants)
+
+    def judge(
+        self, record: AttemptRecord | None, *, live_claimants: Collection[str], revoked_hosts: Collection[str] = (),
+    ) -> Decision:
+        """What *record* needs next by this journal's clock, protocols and policy; reads nothing."""
         return decide(
-            lease.latest, now=self._now(), live_claimants=live_claimants,
+            record, now=self._now(), live_claimants=live_claimants, revoked_hosts=revoked_hosts,
             protocols=self._protocols, policy=self.policy)
+
+    async def fences(self, *, live_claimants: Collection[str], revoked_hosts: Collection[str] = ()) -> TaskFences:
+        """Every task an attempt fences now; an unreadable attempt fences its own, an unreadable journal all."""
+        try:
+            snapshot = await self.snapshot()
+        except LedgerUnavailable as unavailable:
+            return TaskFences({}, journal_fault=str(unavailable))
+        judged = {
+            record.identity.task_id: decision for record in snapshot.attempts
+            if (decision := self.judge(
+                record, live_claimants=live_claimants, revoked_hosts=revoked_hosts)).fenced
+        }
+        unreadable = {attempt.task_id: Decision.unreadable(attempt.detail) for attempt in snapshot.unreadable}
+        return TaskFences({**judged, **unreadable})
 
     async def snapshot(self) -> LedgerSnapshot:
         return await asyncio.to_thread(self._snapshot)

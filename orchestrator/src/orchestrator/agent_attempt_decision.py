@@ -11,7 +11,7 @@ Contract: ``plans/remote-agent-workers-prd.md`` §4.
 
 from __future__ import annotations
 
-from collections.abc import Collection
+from collections.abc import Collection, Mapping
 from dataclasses import dataclass
 from datetime import datetime
 from enum import StrEnum
@@ -21,6 +21,7 @@ from orchestrator.agent_attempt_state import (
     BEFORE_START_INTENT,
     AttemptRecord,
     AttemptState,
+    FenceReason,
     HoldReason,
     LeasePolicy,
     Owner,
@@ -66,6 +67,8 @@ class Decision:
     """When this decision has to be made again at the latest."""
     hold_reason: HoldReason | None = None
     """Why to hold it, exactly when ``step`` is ``HOLD``."""
+    fence_reason: FenceReason | None = None
+    """Why to fence it, exactly when ``step`` is ``FENCE``."""
 
     @property
     def fenced(self) -> bool:
@@ -78,14 +81,30 @@ class Decision:
         return cls(step=RecoveryStep.REPAIR_JOURNAL, detail=detail)
 
 
+@dataclass(frozen=True)
+class TaskFences:
+    """Every task that is fenced at one moment, by its id within this project."""
+
+    by_task: Mapping[str, Decision]
+    journal_fault: str | None = None
+    """Why the journal cannot say which tasks are fenced, so all of them are."""
+
+    def on(self, task_id: str) -> Decision | None:
+        """The decision that fences *task_id*, or None while nothing does."""
+        if self.journal_fault is not None:
+            return Decision.unreadable(self.journal_fault)
+        return self.by_task.get(task_id)
+
+
 def decide(
     record: AttemptRecord | None, *, now: datetime, live_claimants: Collection[str],
-    protocols: Collection[ProtocolIdentity], policy: LeasePolicy,
+    protocols: Collection[ProtocolIdentity], policy: LeasePolicy, revoked_hosts: Collection[str] = (),
 ) -> Decision:
     """What to do about *record*, the latest attempt of its task, or None when it never had one.
 
     *live_claimants* are the task claims whose workflows run in this process,
-    and *protocols* those this controller can still decode.
+    and *protocols* those this controller can still decode. *revoked_hosts* are
+    the hosts a workflow's attempt may no longer run on.
     """
     if record is None:
         return Decision(step=RecoveryStep.NOTHING, detail='the task never had a remote attempt')
@@ -93,7 +112,7 @@ def decide(
         return _about_an_ended(record)
     match record.owner:
         case Owner.WORKFLOW:
-            return _about_a_workflows(record, now, live_claimants)
+            return _about_a_workflows(record, now, live_claimants, revoked_hosts)
         case Owner.RECOVERY:
             return _about_recoverys(record, now, protocols, policy)
         case Owner.OPERATOR:
@@ -115,17 +134,23 @@ def _about_an_ended(record: AttemptRecord) -> Decision:
     return Decision(step=RecoveryStep.NOTHING, attempt=record, detail=detail)
 
 
-def _about_a_workflows(record: AttemptRecord, now: datetime, live_claimants: Collection[str]) -> Decision:
+def _about_a_workflows(
+    record: AttemptRecord, now: datetime, live_claimants: Collection[str], revoked_hosts: Collection[str],
+) -> Decision:
     if record.identity.claimant not in live_claimants:
-        why = f'its claimant {record.identity.claimant} is gone'
+        reason, why = FenceReason.CONTROLLER_RESTARTED, f'its claimant {record.identity.claimant} is gone'
     elif record.is_overdue(now):
-        why = f'its workflow is overdue since {record.deadline}'
+        reason, why = FenceReason.LEASE_EXPIRED, f'its workflow is overdue since {record.deadline}'
+    elif record.host.name in revoked_hosts:
+        reason, why = FenceReason.REVOKED, f'{record.host.name} is no longer trusted with it'
     else:
         return Decision(
             step=RecoveryStep.WAIT, attempt=record, detail='its workflow drives it', due_at=record.deadline)
+    detail = f'{record.state}, and {why}'
     # The start intent is durable before the start is sent, so without one nothing was launched.
-    step = RecoveryStep.RELEASE if record.state in BEFORE_START_INTENT else RecoveryStep.FENCE
-    return Decision(step=step, attempt=record, detail=f'{record.state}, and {why}', due_at=now)
+    if record.state in BEFORE_START_INTENT:
+        return Decision(step=RecoveryStep.RELEASE, attempt=record, detail=detail, due_at=now)
+    return Decision(step=RecoveryStep.FENCE, attempt=record, detail=detail, due_at=now, fence_reason=reason)
 
 
 def _about_recoverys(
