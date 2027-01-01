@@ -1787,8 +1787,8 @@ task_test_selector:
 # 2026-09-03 on reify's workload: the remote host verifies ~2.5x faster than this
 # workstation (p50 17.4 vs 43.4 min) and sits 78-88% idle while this host's CPU is the
 # lane bottleneck. DF's own measurement, 2026-09-30: the remote host ran DF's full
-# 9-module gate in ~12.7 min against 57-75 min locally. Fail-safe: an unreachable host
-# falls back to local, never stalls.
+# 9-module gate in ~12.7 min against 57-75 min locally. Fail-safe: with no remote within
+# reach for the grace below, the workstation takes the verify, so the lane never stalls.
 # Every remote verify runs in an immutable checkout of the dispatcher's own deployed
 # sha under the host's gate_checkouts_path, cloned from its df_checkout_path (task 6565).
 # Both are remote-host paths and are restart-tier.
@@ -1798,12 +1798,12 @@ task_test_selector:
 # verify_cgroup_memory (orchestrator/src/orchestrator/config.py::VerifyCgroupMemoryConfig,
 # task 6106) is the field that replaces the host's per-scope systemd drop-ins; moving
 # the host onto it, with the ruled values, and removing the drop-ins is task 8384.
-# A memory-killed leg is a no-verdict that falls back to local (task 6667).
+# A memory-killed leg is a no-verdict (task 6667), not a red.
 # The per-runner disk floor (min_free_disk_gib) lives in the roster's project entry, not
 # here; a host below it is benched as 'disk' (OPERATIONS.md §"Reading a verify-host bench").
 # TRUST-ANCHOR TRADE-OFF, EYES OPEN: prefer-local existed because local is the trust
-# anchor (a laptop false green landed a red commit, #5120). Under prefer_remote nearly
-# every verdict is a REMOTE verdict, so verify_drift_check_every_n_lands is the
+# anchor (a laptop false green landed a red commit, #5120). Under a remote-first policy
+# nearly every verdict is a REMOTE verdict, so verify_drift_check_every_n_lands is the
 # standing fidelity guard: 1 in 20 landings (Leo's ruling 2026-11-20, down from 1 in 10;
 # the key stays explicit so the value sits beside this rationale). A drift check leases
 # BOTH hosts and runs both legs. Measured 2026-11-12 to 2026-11-19: 14 checks held the
@@ -1816,16 +1816,19 @@ task_test_selector:
 # local re-verify of every non-trivial remote green): dark_factory verdict_parity_ok x13,
 # zero mismatch or inconclusive. Since task 5291 the code default is False, so deleting
 # this key keeps the cross-check off; only `true` here turns it on.
-# A third value, local_last_resort (task 15764), also takes a free remote first, but never
-# falls back to the workstation while a remote is busy or has been out of the pool for less
-# than verify_host_local_last_resort_after_secs (default 600): the verify waits. Both keys
-# are green tier. The rule: OPERATIONS.md §"Which host a merge verify takes".
-# ROLLBACK: verify_host_policy: prefer_local (green tier, mcp__escalation__reload_config).
+# verify_host_policy: local_last_resort (2026-12-31, Leo's ruling on gate 11058: the
+# workstation stops being the merge lane's overflow host). A merge verify takes a free
+# remote first and never falls back to the workstation while a remote is busy, or has been
+# out of the pool for less than verify_host_local_last_resort_after_secs (default 600,
+# not set here): the verify waits. Both keys are green tier. The rule, and the work that
+# still uses the workstation: OPERATIONS.md §"Which host a merge verify takes". Ruling:
+# plans/merge-batches-phase2-decision-2026-12-31.md item 3; one-week read: task 15778.
+# ROLLBACK: verify_host_policy: prefer_remote (green tier, mcp__escalation__reload_config).
 # To drop the host for this project only, remove this project's entry under the host's
 # `projects:` in the roster. `enabled: false` on the host's roster entry, or dropping the
 # host, takes it out of EVERY project's pool on this workstation. Both need a restart
 # (verify_runners and verify_drift_check_every_n_lands are restart-only).
-verify_host_policy: prefer_remote
+verify_host_policy: local_last_resort
 verify_drift_check_every_n_lands: 20
 verify_cross_check_remote_green: false
 # Remote TASK verifies (task 6670, plans/remote-task-leg-verify-prd.md §5.7): the four
