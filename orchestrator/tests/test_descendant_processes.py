@@ -36,19 +36,21 @@ def python(code, **options):
     return subprocess.Popen([sys.executable, '-c', code], **{**quiet, **options})
 
 def started(code, **options):
-    """A child that has got as far as printing its line; returns that line as JSON."""
+    """The line, as JSON, of a child that runs on after printing it.
+
+    Its Popen is dropped and may reap it, so no later wait may count on finding it."""
     child = python(code, stdout=subprocess.PIPE, text=True, **options)
     return json.loads(child.stdout.readline())
 
 def orphan():
     """The pid of a process in its own session whose parent has exited."""
-    line = started(f"""
+    parent = python(f"""
 import subprocess, sys
 quiet = dict(stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 print(subprocess.Popen([sys.executable, '-c', {SLEEP!r}], start_new_session=True, **quiet).pid, flush=True)
-""")
-    os.wait()
-    return line
+""", stdout=subprocess.PIPE, text=True)
+    printed, _ = parent.communicate()
+    return json.loads(printed)
 
 def answer(**facts):
     print(json.dumps(facts), flush=True)
@@ -77,6 +79,23 @@ def run() -> Iterator[Any]:
 @pytest.mark.parametrize('adopting', [True, False])
 def test_an_orphan_in_its_own_session_is_a_descendant_only_once_adopted(run: Any, adopting: bool) -> None:
     facts = run(f'''
+if {adopting}:
+    adopt_orphans()
+pid = orphan()
+answer(strays=[pid], found=pid in live_descendants())
+''')
+
+    assert facts['found'] is adopting
+
+
+@pytest.mark.parametrize('adopting', [True, False])
+def test_an_orphan_is_named_even_when_its_parent_exits_before_its_line_is_read(run: Any, adopting: bool) -> None:
+    facts = run(f'''
+start = python
+def python(code, **options):
+    child = start(code, **options)
+    os.waitid(os.P_PID, child.pid, os.WEXITED | os.WNOWAIT)
+    return child
 if {adopting}:
     adopt_orphans()
 pid = orphan()
