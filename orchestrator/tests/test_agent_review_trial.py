@@ -147,7 +147,7 @@ async def test_when_every_account_is_capped_by_the_run_it_reports_what_that_spen
     report = await _trial(scene).run(HOST_NAME, ROLE)
 
     assert not report.qualified
-    for named in ('2 attempts', '0.50 USD', 'max-a', 'max-b'):
+    for named in ('2 attempt(s)', '0.50 USD', 'max-a', 'max-b'):
         assert named in report.detail
     rows = scene.rows()
     assert [(row['role'], row['cost_usd']) for row in rows] == [('agent_trial', 0.25)] * 2

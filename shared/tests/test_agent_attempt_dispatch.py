@@ -104,6 +104,20 @@ class TestWhatTheCallerIsTold:
             ('request-1', False, 'charged'), 'slept', ('request-2', True, 'charged'),
         ]
 
+    async def test_each_reported_result_names_the_account_it_ran_on(self):
+        told: list[tuple[bool, str]] = []
+
+        async def decided(result: AgentResult, returned: bool) -> None:
+            told.append((returned, result.account_name))
+
+        await invoke_with_cap_retry(
+            make_gate(['a', 'b']), 'Task 7 [reviewer]', invoke_fn=scripted_invoke(cap_result(cap_banner()), ok_result()),
+            clock=RetryClock(monotonic=time.monotonic, sleep=lambda seconds: asyncio.sleep(0)),
+            on_attempt_decided=decided, prompt='review', model='opus',
+        )
+
+        assert told == [(False, 'a'), (True, 'b')]
+
     async def test_the_last_attempt_is_reported_before_the_loop_gives_up(self, caller: _Caller):
         with pytest.raises(AllAccountsCappedException):
             await caller.invoke(_CAPPED, max_cap_retries=0)

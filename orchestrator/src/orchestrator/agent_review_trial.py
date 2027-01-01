@@ -195,6 +195,8 @@ class ReviewTrial:
         self.task_id = f'trial-{uuid.uuid4().hex[:12]}'
         self.claimant = f'{self.task_id}/pid={os.getpid()}'
         """Who drives the trial's attempts; recovery leaves them alone while this is among its live claimants."""
+        self._decided: list[AgentResult] = []
+        """What the attempts on the host returned so far, those the retry loop discards included."""
         self._unplaced: str | None = None
         """Why the last attempt got no host, in the dispatch's words."""
 
@@ -203,16 +205,25 @@ class ReviewTrial:
         plan = await self._planned(host_name, role)
         report = functools.partial(
             TrialReport, host=host_name, machine_id=plan.target.host.machine_id, role=role, profile=plan.profile.name)
+
+        def shown(result: AgentResult, *, qualified: bool, detail: str, verdict: str | None = None) -> TrialReport:
+            return report(
+                qualified=qualified, detail=detail, verdict=verdict,
+                request_id=None if result.remote_attempt is None else result.remote_attempt.request_id,
+                session_id=result.session_id, account=result.account_name, cost_usd=result.cost_usd,
+                duration_ms=result.duration_ms, transcript=self._transcript(result.session_id))
+
         with tempfile.TemporaryDirectory(prefix='agent-host-trial-') as directory:
             try:
                 scratch = await self._scratch_in(Path(directory))
                 result, dispatch = await self._reviewed(plan, scratch)
-                shown = functools.partial(
-                    report, request_id=None if result.remote_attempt is None else result.remote_attempt.request_id,
-                    session_id=result.session_id, account=result.account_name, cost_usd=result.cost_usd,
-                    duration_ms=result.duration_ms, transcript=self._transcript(result.session_id))
             except PoolFrozen as frozen:
-                raise TrialRefused(f'no account can be selected for it now: {frozen}') from frozen
+                if not self._decided:
+                    raise TrialRefused(f'no account can be selected for it now: {frozen}') from frozen
+                spent = sum(result.cost_usd for result in self._decided)
+                return shown(self._decided[-1], qualified=False, detail=(
+                    f'no account is left to finish it after {len(self._decided)} attempt(s) there, '
+                    f'which spent {spent:.2f} USD together: {frozen}'))
             except (_Failed, AttemptInterrupted, AttemptUnresolved, AllAccountsCappedException) as failed:
                 return report(qualified=False, detail=str(failed))
             except AttemptRefused as refused:
@@ -221,14 +232,14 @@ class ReviewTrial:
                 verdict = _verdict_of(result, scratch.artifacts.read_verdict(role), role)
                 attempt = await self._reaped(dispatch)
             except _Failed as failed:
-                return shown(qualified=False, detail=str(failed))
+                return shown(result, qualified=False, detail=str(failed))
         await self._ledger.record_trial(TrialReceipt(
             project_id=plan.target.project_id, host=host_name, machine_id=plan.target.host.machine_id,
             principal=plan.target.host.principal, profile=plan.profile.name, runtime=plan.runtime,
             request_id=attempt.ref.request_id, session_id=result.session_id, account_name=result.account_name,
             cost_usd=result.cost_usd, qualified_at=datetime.now(UTC)))
         return shown(
-            qualified=True, verdict=verdict,
+            result, qualified=True, verdict=verdict,
             detail=f'it holds for claude {plan.runtime.cli_version} and the approved files as they are now')
 
     # --- Before any contact ---
@@ -304,12 +315,17 @@ class ReviewTrial:
         [role] = [role for role in reviewers_for(ReviewBriefing.CONTEXT_COMPLETE) if role.name == name]
         dispatch = self._dispatch(plan, scratch)
         session = self._session(dispatch, scratch)
+
+        async def decided(result: AgentResult, returned: bool) -> None:
+            self._decided.append(result)
+            await session.decided(result, returned)
+
         result = await invoke_with_cap_retry(
             self.usage_gate, f'Trial of {plan.target.name} [{name}]',
             config_dir=TaskConfigDir(self.task_id, base_dir=scratch.checkout / '.task'),
             cost_store=self._cost_store, run_id=self.task_id, project_id=config.fused_memory.project_id,
             role=TRIAL_COST_ROLE, resume_on_cap_hit=False, park_on_frozen_pool=False,
-            on_attempt_decided=session.decided,
+            on_attempt_decided=decided,
             invoke_fn=AttemptLauncher(
                 executor=session, project_id=config.fused_memory.project_id, task_id=self.task_id,
                 claimant=self.claimant, role=name, billing=BillingMode.POOL),

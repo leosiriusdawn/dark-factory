@@ -944,7 +944,8 @@ async def invoke_with_cap_retry(
     that attempt is not dispatched.
 
     *on_attempt_decided*, when given, is awaited once for every attempt that
-    ended with a result, with that result and whether the caller will get it.
+    ended with a result, with that result, which names its account, and
+    whether the caller will get it.
     It comes right after the attempt's own row and before any wait, retry,
     return or raise, so a discarded attempt can be wound up before the next
     one starts. An ``Exception`` from it is logged and changes nothing. An
@@ -1227,6 +1228,7 @@ async def invoke_with_cap_retry(
             completed = datetime.now(UTC)
             completed_at = completed.isoformat()
             dispatches += 1
+            result.account_name = account_name
             last_resumed = bool(armed_session_id)
             last_sysprompt_sha = _attempt_sysprompt_sha(result, invoke_kwargs)
             if (
@@ -1403,7 +1405,6 @@ async def invoke_with_cap_retry(
         if cost_store:
             await _mark_attempt_returned(cost_store, invocation_id, dispatches)
 
-    result.account_name = account_name
     result.resume_fallbacks = resume_fallbacks
     result.resume_fallback_session_ids = tuple(resume_fallback_session_ids)
     result.resumed = last_resumed
