@@ -396,6 +396,21 @@ AUDITED_SITES: tuple[dict[str, Any], ...] = (
             '(task 12379). Operator ruling esc-3986-15 (2026-12-13).'
         ),
     },
+    {
+        'path': 'orchestrator/src/orchestrator/agent_review_trial.py',
+        'qualname': 'ReviewTrial._reviewed',
+        'destroyed_by': "the TemporaryDirectory of ReviewTrial.run, which holds the trial's scratch clone",
+        'disposition': ARCHIVED,
+        'archives_in': (
+            ('orchestrator/src/orchestrator/agent_transcripts.py', 'restore_transcripts'),
+        ),
+        'rationale': (
+            'No session ever runs in this dir: a trial runs its reviewer on an agent host only. '
+            'The dir gets the copy of the host\'s transcript that restore_transcripts places when the '
+            'result is delivered, and the same call archives it under the project\'s archive root '
+            'before the attempt is settled. The trial\'s report names that archived file.'
+        ),
+    },
 )
 
 

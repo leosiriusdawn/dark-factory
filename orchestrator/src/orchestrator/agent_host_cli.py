@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, NoReturn
 
 import click
+from shared.cost_store import CostStore
 from shared.project_layout import agent_attempts_db, runs_db
 
 from orchestrator.cli_config import pass_config
@@ -156,7 +157,6 @@ _TRIAL_OVERHEAD_SECS = 1800.0
 
 
 async def _try_here(host_name: str, role: str, config: OrchestratorConfig) -> TrialReport:
-    from shared.cost_store import CostStore
     from shared.usage_gate import UsageGate
 
     from orchestrator.agent_ledger import AgentLedger, LedgerUnavailable
