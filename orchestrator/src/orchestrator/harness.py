@@ -76,6 +76,7 @@ from shared.mcp_envelope import resolver_failed
 from shared.merge_rejoin_record import MERGE_REJOIN_METADATA_KEY
 from shared.merge_retry_pending import MERGE_RETRY_PENDING_KEY, merge_retry_pending_stamp
 from shared.project_layout import (
+    agent_attempts_db,
     escalation_queue_dir,
     orchestrator_data_dir,
     runs_db,
@@ -118,6 +119,11 @@ from orchestrator import (
 from orchestrator import digest as digest_mod
 from orchestrator import verify as verify_mod
 from orchestrator.agent_cgroups import AgentCgroups, placement_kwargs
+from orchestrator.agent_hosts import AgentHostsError
+from orchestrator.agent_ledger import AgentLedger
+from orchestrator.agent_pool import AgentPool
+from orchestrator.agent_recovery import AgentRecovery
+from orchestrator.agent_recovery_escalations import AttemptEscalations
 from orchestrator.agent_session_reaper import (
     ReapTally,
     ReapVerdict,
@@ -126,6 +132,7 @@ from orchestrator.agent_session_reaper import (
     read_sidecar_claim,
     reap_verdict,
 )
+from orchestrator.agent_transport import AgentTransport
 from orchestrator.agents.briefing import BriefingAssembler
 from orchestrator.agents.invoke import invoke_agent
 from orchestrator.agents.sandbox_dispatch import set_backend
@@ -189,7 +196,7 @@ from orchestrator.delivered_checks import (
 )
 from orchestrator.dep_capability_premise import StalePremiseSweep
 from orchestrator.deploy_state import DeployPhase, DeployState
-from orchestrator.deployed_sha import DeployedSha
+from orchestrator.deployed_sha import DeployedSha, resolve_code_checkout
 from orchestrator.deterministic_runner import (
     DETERMINISTIC_AGENT_ROLE,
     DeterministicRunner,
@@ -530,6 +537,7 @@ from orchestrator.zero_progress_requeue import (
 if TYPE_CHECKING:
     from shared.uuid_prefix_guard import PrefixResolver
 
+    from orchestrator.agent_attempt_decision import TaskFences
     from orchestrator.merge_lane.halt import AdmissionHalt, OperatorHalt
     from orchestrator.merge_lane.worker import (
         BreakerTrip,
@@ -822,6 +830,9 @@ _BG_LOOP_FAILURE_BACKOFF_SECS: float = DEFAULT_BACKOFF_SECS
 # worker's SpeculativeMergeWorker.stop() already self-bounds at 5s
 # internally, so 15s leaves headroom above that.
 _LIFECYCLE_SWEEP_STOP_TIMEOUT_SECS: float = 10.0
+#: How often lost remote attempts are looked at (task 15641). How often their
+#: workers are contacted is agent_recovery.py::RecoveryPacing's.
+AGENT_RECOVERY_INTERVAL_SECS: float = 30.0
 #: How often the known-red book ticks: expiry, owner liveness, due filings, operator clears (task 12435).
 _KNOWN_RED_TICK_SECS: float = 60.0
 #: How often the known-red search pass runs: leak rows, then at most one causing-landing search (task 12440).
@@ -1991,6 +2002,9 @@ class Harness:
         #   - halted_lane_merge_waiter (task 12013): whether a lock holder's merge
         #     request waits in a halted lane, through the bound method so the
         #     merge worker built later in run() is resolved at call time.
+        #   - remote_attempt_fences (task 15641): every task an unresolved remote
+        #     attempt holds, through the bound method so self.agent_recovery
+        #     (built below) is resolved at call time.
         self.scheduler = Scheduler(
             config,
             callbacks=SchedulerCallbacks(
@@ -2011,6 +2025,7 @@ class Harness:
                 api_dispatch_throttle=self._api_dispatch_throttled,
                 api_deferring_tasks=self._api_deferring_tasks,
                 halted_lane_merge_waiter=self._halted_lane_merge_waiter,
+                remote_attempt_fences=self._remote_attempt_fences,
             ),
             override_store=OverrideStore(config.overrides_db_path),
             park_eviction_store=ParkEvictionRequestStore(config.park_eviction_requests_db_path),
@@ -2327,6 +2342,9 @@ class Harness:
         self.slot_wait_clock: Callable[[], datetime] = functools.partial(datetime.now, UTC)
         # The wall clock each deferral-sweep pass reads its "now" from; tests set it.
         self.deferral_sweep_clock: Callable[[], datetime] = _utc_now
+        # The wall clock the deadlines of remote attempts are read against; tests set it.
+        self.agent_recovery_clock: Callable[[], datetime] = _utc_now
+        self._compose_agent_workers()
         # Why this process made the gate's reserve inert at startup, or None
         # (set in run(), filed by the '1c0-reserve-tiers' startup step).
         self._reserve_tier_problem: str | None = None
@@ -2820,6 +2838,50 @@ class Harness:
             self.report.paused_for_cap = True
             self.report.cap_pause_duration_secs = total_pause_secs
 
+    def _compose_agent_workers(self) -> None:
+        """Build what places and recovers remote attempts; no journal, roster or host is read yet.
+
+        No publisher is given to recovery, so a stored result waits here: PRD
+        plans/remote-agent-workers-prd.md §10 task η brings it, with the
+        trials that qualify a host.
+        """
+        root = self.config.project_root
+        ledger = AgentLedger(agent_attempts_db(root), wall_time_source=lambda: self.agent_recovery_clock())
+        self.agent_pool = AgentPool(ledger, project_id=self.config.fused_memory.project_id)
+        self.agent_recovery = AgentRecovery(
+            ledger=ledger,
+            transport=AgentTransport.for_project(
+                root, ledger=ledger, deployed_sha=self._deployed_sha,
+                code_checkout=None if self._deployed_sha is None else resolve_code_checkout()),
+            live_claimants=lambda: {
+                workflow.claimant_run_id for workflow in self._slot_workflow_registry().values()},
+            revoked_hosts=lambda: self.agent_pool.revoked_hosts,
+            escalations=AttemptEscalations(
+                queue=lambda: self._escalation_queue,
+                task_status=lambda task_id: self.scheduler.get_status(task_id),
+                block_task=self._block_for_remote_attempt,
+                filing_claimant=lambda: self._filing_claimant_run_id),
+        )
+        self.git_ops.teardown_fence = self.agent_recovery.teardown_refusal
+
+    async def _remote_attempt_fences(self) -> TaskFences:
+        return await self.agent_recovery.fences()
+
+    async def _block_for_remote_attempt(self, task_id: str) -> None:
+        await self.scheduler.set_task_status(task_id, TaskStatus.BLOCKED)
+
+    async def _start_agent_workers(self) -> None:
+        """Put the agent-host roster in force and take over what the last process left running.
+
+        Writes the journal alone; the ``agent-recovery`` service asks the
+        workers. A roster that cannot be used is raised last, so that the
+        startup alarm reports it and the takeover has happened.
+        """
+        reloaded = await self.agent_pool.reload(os.environ)
+        await self.agent_recovery.take_over()
+        if reloaded.refusal is not None:
+            raise AgentHostsError(reloaded.refusal)
+
     def _build_lifecycle_registry(self) -> None:
         """Build ``self._lifecycle`` in the canonical service order.
 
@@ -2839,7 +2901,7 @@ class Harness:
         flake-debt-resolution, flake-ledger-health, progress-age,
         idle-workflow-reaper, merge-test-schedule-fit, task-selector-index,
         task-selector-governor, known-red-tick, known-red-search,
-        agent-cgroup-sweep, shadow-settle.
+        agent-cgroup-sweep, shadow-settle, agent-recovery.
         loop-stall-monitor starts first so it watches every other service's
         whole life, and stops last (task 7366). escalation-server and
         merge-worker start next: the recovery block (which runs immediately
@@ -2866,6 +2928,8 @@ class Harness:
         registered and reads its mode per pass (task 12429), and so is
         task-selector-index and task-selector-governor (task 8396). agent-cgroup-sweep
         always runs and is a no-op unless startup split the service (task 10462).
+        agent-recovery always runs too, and finds nothing where no remote attempt
+        was ever made (task 15641).
         """
         if self._lifecycle is not None:
             return
@@ -3147,6 +3211,15 @@ class Harness:
             name='shadow-settle',
             pass_fn=self._run_shadow_settle_pass,
             interval_secs=SHADOW_SETTLE_INTERVAL_SECS,
+            backoff=sweep_backoff,
+            stop_timeout_secs=_LIFECYCLE_SWEEP_STOP_TIMEOUT_SECS,
+            max_failure_logs=_BG_LOOP_MAX_FAILURE_LOGS,
+            streak_port=streak_port,
+        ))
+        registry.register(BackgroundService(
+            name='agent-recovery',
+            pass_fn=self.agent_recovery.reconcile,
+            interval_secs=AGENT_RECOVERY_INTERVAL_SECS,
             backoff=sweep_backoff,
             stop_timeout_secs=_LIFECYCLE_SWEEP_STOP_TIMEOUT_SECS,
             max_failure_logs=_BG_LOOP_MAX_FAILURE_LOGS,
@@ -3764,6 +3837,7 @@ class Harness:
                 # First: 2d returns stranded in-progress tasks to pending, which would
                 # hide them from the seed's dispatched rule (plans/priority-at-later-gates-prd.md §6.2).
                 StartupStep('2c0-first-eligible-seed', self.scheduler.seed_first_eligible),
+                StartupStep('2b-agent-workers', self._start_agent_workers),
                 StartupStep('2c', self._recover_crashed_tasks),
                 StartupStep('2c2', self._reconcile_lane_checkouts),
                 StartupStep('2c3-streak-alarms', self._inherit_pending_streak_alarms),

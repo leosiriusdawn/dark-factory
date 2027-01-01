@@ -37,6 +37,8 @@ ORCHESTRATOR = 'orchestrator/src/orchestrator/'
 SHARED = 'shared/src/shared/'
 
 HARNESS = ORCHESTRATOR + 'harness.py'
+AGENT_POOL = ORCHESTRATOR + 'agent_pool.py'
+AGENT_RECOVERY = ORCHESTRATOR + 'agent_recovery.py'
 ABSTAIN_MEMO = ORCHESTRATOR + 'already_landed_abstain_memo.py'
 API_HEALTH_POLICY = ORCHESTRATOR + 'api_health_policy.py'
 AUTO_EVAL_PAIR = ORCHESTRATOR + 'auto_eval_pair.py'
@@ -52,6 +54,11 @@ RECOVERED_WORK = NotSchedulingState(
     "what start-up reads back from a task's worktree for its next workflow: it decides what that workflow redoes, "
     'not which task is started')
 AGENT_CALLS = NotSchedulingState('how the usage gate serves, waits out or settles agent calls; no reserve refusal reads it')
+ASKING_PACE = NotSchedulingState(
+    "when a lost remote attempt's worker is asked next, which after a restart is at once; every fence is read from the journal")
+
+AGENT_ROSTER = Rebuilt("the operator's agent-host roster file, at every start", RestartTest(
+    TESTS + 'test_agent_recovery_harness.py', 'TestRestart::test_a_restarted_harness_places_by_the_roster_file'))
 
 CAPS = Dropped(
     'every account, and every model on it, counts as open until a call finds it capped or its credentials rejected, '
@@ -76,13 +83,22 @@ ENTRIES: Entries = (
     *entries_for(HARNESS, 'Harness', ('_escalation_queue', '_run_id', 'config', 'event_store', 'git_ops'), WIRED),
     *entries_for(HARNESS, 'Harness', ('_merge_worker', 'scheduler'), OTHER_REGISTER),
     *entries_for(HARNESS, 'Harness', (
-        '_api_health', '_auto_eval_pair_gate', '_provenance_conflict_sink', '_silent_abstains', 'usage_gate'), COMPONENT),
+        '_api_health', '_auto_eval_pair_gate', '_provenance_conflict_sink', '_silent_abstains', 'agent_recovery',
+        'usage_gate'), COMPONENT),
     *entries_for(HARNESS, 'Harness', (
         '_landing_rejects', '_park_stop_trip_gate', '_recovery_process_notices', '_recovery_streak_filed_at',
         '_recovery_veto_tracker'), OBSERVED),
     *entries_for(HARNESS, 'Harness', (
         '_recovered_plans', '_recovered_session_config_dirs', '_recovered_sessions'), RECOVERED_WORK),
     *entries_for(HARNESS, 'Harness', ('_action_teardown_tasks',), TEARDOWNS),
+    *entries_for(AGENT_POOL, 'AgentPool', ('_is_qualified', '_ledger', '_project_id'), WIRED),
+    *entries_for(AGENT_POOL, 'AgentPool', ('hosts',), AGENT_ROSTER),
+    *entries_for(AGENT_POOL, 'AgentPool', ('refusal',), OBSERVED),
+    *entries_for(AGENT_RECOVERY, 'AgentRecovery', (
+        '_escalations', '_ledger', '_live_claimants', '_pacing', '_publisher', '_revoked_hosts', '_transport'), WIRED),
+    *entries_for(AGENT_RECOVERY, 'AgentRecovery', ('_turns',), PROCESS),
+    *entries_for(AGENT_RECOVERY, 'AgentRecovery', ('_cleared', '_closed'), OBSERVED),
+    *entries_for(AGENT_RECOVERY, 'AgentRecovery', ('_paces',), ASKING_PACE),
     *entries_for(ABSTAIN_MEMO, 'SilentAbstainMemo', ('_max_entries',), WIRED),
     *entries_for(ABSTAIN_MEMO, 'SilentAbstainMemo', ('_entries', '_main_sha'), CACHE),
     *entries_for(API_HEALTH_POLICY, 'ApiHealthPolicy', (
