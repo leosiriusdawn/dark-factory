@@ -26,12 +26,14 @@ from _agent_recovery_rig import (
     scene,
     worker_host,
 )
+from _agent_review_scene import REVIEWED_TASK, ReviewScene, reviews
 from _agent_transport_rig import VERDICT
 from _agent_worker_peer import seal_review
 from _fake_ssh import CONNECT_REFUSED
 from _poll_responsive import poll_responsive
 from escalation.models import Escalation, Sentinel
 from escalation.queue import EscalationQueue
+from shared.cli_result import AgentResult
 
 from orchestrator.agent_attempt_state import (
     BEFORE_START_INTENT,
@@ -51,18 +53,20 @@ from orchestrator.agent_attempt_state import (
     Termination,
     TerminationKind,
 )
+from orchestrator.agent_charges import AttemptCharges
 from orchestrator.agent_host_health import HostFailed, HostRechecked, HostSucceeded
 from orchestrator.agent_ledger import AgentLedger, Applied, LedgerUnavailable
-from orchestrator.agent_protocol import OutputKind, Phase, RequestRef, Side
+from orchestrator.agent_protocol import Completed, OutputKind, Phase, RequestRef, Side
 from orchestrator.agent_recovery import (
     AbandonOrder,
     AgentRecovery,
     RecoveryPacing,
     RecoveryPassFailed,
 )
+from orchestrator.agent_review import workspace_of_task
 from orchestrator.agent_worker_store import WorkerStore
 
-__all__ = ['rig', 'scene', 'worker_host']
+__all__ = ['reviews', 'rig', 'scene', 'worker_host']
 
 pytestmark = [pytest.mark.medium, pytest.mark.asyncio]
 
@@ -576,6 +580,87 @@ class TestAnOperatorAsksAgain:
         ):
             assert (await _refused(recovery.recover(ref, operator='leo', reason='try'))).code is code
         assert await scene.again(running) == running
+
+
+class TestTheProductionPublisher:
+    async def test_settles_a_review_that_sealed_as_its_connection_was_lost(
+        self, scene: RecoveryScene, reviews: ReviewScene,
+    ) -> None:
+        lost = await scene.lost(*LOST_SEAL)
+
+        await scene.recovery(publisher=reviews.publisher()).reconcile()
+
+        assert (await scene.again(lost)).state is S.SETTLED
+        assert reviews.archived(lost) is not None
+        assert reviews.artifacts.read_verdict('reviewer_comprehensive') is not None
+        [row] = reviews.rows()
+        assert (row['attempt_request_id'], row['cost_known']) == (str(lost.ref.request_id), 1)
+
+    @pytest.mark.parametrize('charged', [True, False])
+    async def test_charges_once_whether_or_not_the_dead_workflow_did(
+        self, scene: RecoveryScene, reviews: ReviewScene, charged: bool,
+    ) -> None:
+        record, result = await reviews.stored()
+        into = workspace_of_task(reviews.worktree_base, REVIEWED_TASK, archive_root=reviews.archive_root)
+        await reviews.publisher().deliver(record, result, into, by=Owner.WORKFLOW)
+        if charged:
+            await reviews.charge_as_the_workflow(record)
+
+        await scene.recovery(publisher=reviews.publisher()).reconcile()
+
+        assert (await scene.again(record)).state is S.SETTLED
+        [row] = reviews.rows()
+        assert row['attempt_request_id'] == str(record.ref.request_id)
+        assert row['run_id'] == ('the-workflows' if charged else 'run-1')
+
+    async def test_records_that_what_an_abandoned_attempt_spent_is_unknown(
+        self, scene: RecoveryScene, reviews: ReviewScene,
+    ) -> None:
+        running = await scene.journaled(S.RUNNING)
+        await scene.recovery(publisher=reviews.publisher()).abandon(running.ref, _order())
+        [row] = reviews.rows()
+        assert (row['attempt_request_id'], row['cost_usd'], row['cost_known']) == (str(running.ref.request_id), 0.0, 0)
+
+    @pytest.mark.parametrize('readable', [True, False])
+    async def test_charges_an_abandoned_attempt_for_the_result_that_is_stored_here(
+        self, scene: RecoveryScene, reviews: ReviewScene, readable: bool,
+    ) -> None:
+        scene.rig.worker.sealed_as = {
+            'outcome': Completed(result=AgentResult(success=True, output='done', cost_usd=0.42))}
+        record, result = await reviews.stored()
+        if not readable:
+            result.files(OutputKind.VERDICT)[0].path.unlink()
+
+        report = await scene.recovery(publisher=reviews.publisher()).abandon(record.ref, _order())
+
+        assert report.state == 'abandoned'
+        [row] = reviews.rows()
+        assert row['attempt_request_id'] == str(record.ref.request_id)
+        assert (row['cost_usd'], row['cost_known']) == ((0.42, 1) if readable else (0.0, 0))
+
+    async def test_leaves_the_charge_of_an_abandoned_attempt_as_it_is(
+        self, scene: RecoveryScene, reviews: ReviewScene,
+    ) -> None:
+        running = await scene.journaled(S.RUNNING)
+        await reviews.charge_as_the_workflow(running)
+        before = reviews.rows()
+        await scene.recovery(publisher=reviews.publisher()).abandon(running.ref, _order())
+        assert reviews.rows() == before
+
+    async def test_charges_nothing_for_what_never_launched(self, scene: RecoveryScene, reviews: ReviewScene) -> None:
+        prepared = await scene.journaled(S.PREPARED)
+        await scene.recovery(publisher=reviews.publisher()).abandon(prepared.ref, _order())
+        assert reviews.rows() == []
+
+    async def test_that_cannot_charge_undoes_no_abandonment_and_says_so(
+        self, scene: RecoveryScene, reviews: ReviewScene,
+    ) -> None:
+        penniless = reviews.publisher(charges=AttemptCharges(lambda: None))
+        running = await scene.journaled(S.RUNNING)
+        report = await scene.recovery(publisher=penniless).abandon(running.ref, _order())
+        assert (report.resolved, report.state) == (True, 'abandoned')
+        assert 'no cost store' in report.detail
+        assert (await scene.again(running)).state is S.ABANDONED
 
 
 class _StuckLadder(RecordingEscalations):

@@ -21,6 +21,7 @@ from orchestrator.agent_host_health import HostFailed, HostHealth
 from orchestrator.agent_host_readiness import Requirement
 from orchestrator.agent_host_ssh import host_binding
 from orchestrator.agent_ledger import AgentLedger
+from orchestrator.agent_review_trial import ReviewTrial, TrialReport
 from orchestrator.cli import main
 
 pytestmark = pytest.mark.medium
@@ -296,6 +297,38 @@ class TestRecoverAndAbandon:
         result = operator.run(*options)
         assert result.exit_code == 2
         assert result.stderr
+        assert not operator.journal.exists()
+
+
+class TestTrial:
+    @pytest.fixture
+    def tried(self, monkeypatch: pytest.MonkeyPatch) -> list[tuple[str, str]]:
+        """The trials that were run, each of which qualifies a host called after one that does."""
+        ran: list[tuple[str, str]] = []
+
+        async def run(trial: ReviewTrial, host_name: str, role: str) -> TrialReport:
+            assert trial.usage_gate.account_names is not None
+            ran.append((host_name, role))
+            return TrialReport(
+                host=host_name, machine_id='m-1', role=role, profile='reviewer', qualified=host_name == HOST_NAME,
+                detail='what it showed', request_id='r-1')
+        monkeypatch.setattr(ReviewTrial, 'run', run)
+        return ran
+
+    def test_exits_by_what_it_showed(self, operator: _Operator, tried: list[tuple[str, str]]):
+        passed = operator.run('trial', '--host', HOST_NAME, '--role', 'reviewer_comprehensive')
+        assert passed.exit_code == 0, passed.output
+        assert 'QUALIFIED' in passed.stdout and 'r-1' in passed.stdout
+        failed = operator.run('trial', '--host', 'other', '--role', 'reviewer_comprehensive', '--json')
+        assert failed.exit_code == 1, failed.output
+        assert json.loads(failed.stdout)['qualified'] is False
+        assert tried == [(HOST_NAME, 'reviewer_comprehensive'), ('other', 'reviewer_comprehensive')]
+
+    def test_that_is_refused_exits_2_before_contact(self, operator: _Operator):
+        refused = operator.run('trial', '--host', 'nobox', '--role', 'reviewer_comprehensive')
+        assert refused.exit_code == 2
+        assert "no agent host 'nobox'" in refused.stderr
+        assert operator.scene.ssh_calls() == []
         assert not operator.journal.exists()
 
 

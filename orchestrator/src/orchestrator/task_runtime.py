@@ -22,6 +22,11 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
+from orchestrator.agent_placement_view import (
+    AgentPlacement,
+    AgentPlacementLookup,
+    PlacementUnreadable,
+)
 from orchestrator.artifacts import DebuggerAttempt, ImplementerIteration, TaskArtifacts
 from orchestrator.event_store import EventType
 from orchestrator.lane_lifecycle import LaneState
@@ -46,6 +51,9 @@ class TaskRuntimeState:
     ``queued_work`` (task 12593) is what a start on queued work is built on
     and waits on, from the harness's live scheduler state, ``None`` when
     there is nothing to show; it too is sourced independently.
+    ``agent_placement`` (task 15642) is where the task's remote attempt is,
+    from the attempt journal: ``None`` without an active one, and
+    ``PlacementUnreadable`` when nobody can say.
     """
 
     task_id: int
@@ -58,6 +66,7 @@ class TaskRuntimeState:
     lane_state: str | None
     error: str | None = None
     queued_work: QueuedWorkView | None = None
+    agent_placement: AgentPlacement | PlacementUnreadable | None = None
 
 
 QueuedWorkLookup = Callable[[str], QueuedWorkView | None]
@@ -77,6 +86,19 @@ def _read_queued_work(queued_work: QueuedWorkLookup | None, task_id: int) -> Que
     except Exception:
         logger.warning('task_runtime: queued_work facet unreadable for task %s', task_id, exc_info=True)
         return None
+
+
+def _read_agent_placement(
+    agent_placement: AgentPlacementLookup | None, task_id: int,
+) -> AgentPlacement | PlacementUnreadable | None:
+    """*task_id*'s placement, or None without a lookup; a lookup that failed for it is told, not hidden."""
+    if agent_placement is None:
+        return None
+    try:
+        return agent_placement(str(task_id))
+    except Exception as exc:
+        logger.warning('task_runtime: agent_placement unreadable for task %s', task_id, exc_info=True)
+        return PlacementUnreadable(f'{type(exc).__name__}: {exc}')
 
 
 def _derive_phase(plan: dict) -> str:
@@ -201,6 +223,7 @@ def _read_task_entry(
     lane_state: str | None,
     started_fallback: _StartedFallbackCache,
     queued_work: QueuedWorkLookup | None = None,
+    agent_placement: AgentPlacementLookup | None = None,
 ) -> TaskRuntimeState:
     """Read one task's artifacts into a :class:`TaskRuntimeState`.
 
@@ -252,11 +275,13 @@ def _read_task_entry(
         lane_state=lane_state,
         error=error,
         queued_work=facet,
+        agent_placement=_read_agent_placement(agent_placement, task_id),
     )
 
 
 def _build_non_pooled_snapshot(
     *, git_ops, started_fallback: _StartedFallbackCache, queued_work: QueuedWorkLookup | None,
+    agent_placement: AgentPlacementLookup | None,
 ) -> list[TaskRuntimeState]:
     """Enumerate <worktree_base>/<task-id-dir> — per-task worktrees, no
     lane concept (dark_factory-style non-pooled layout).
@@ -279,6 +304,7 @@ def _build_non_pooled_snapshot(
             lane_state=None,
             started_fallback=started_fallback,
             queued_work=queued_work,
+            agent_placement=agent_placement,
         ))
     results.sort(key=lambda r: r.task_id)
     return results
@@ -286,6 +312,7 @@ def _build_non_pooled_snapshot(
 
 def _build_pooled_snapshot(
     *, git_ops, started_fallback: _StartedFallbackCache, queued_work: QueuedWorkLookup | None,
+    agent_placement: AgentPlacementLookup | None,
 ) -> list[TaskRuntimeState]:
     """Enumerate durable ``<worktree_base>/.lane-state/*.json`` records —
     pooled (reify, autopilot-video, …) layout where a lane, not a per-task
@@ -312,6 +339,7 @@ def _build_pooled_snapshot(
             lane_state=lane_state,
             started_fallback=started_fallback,
             queued_work=queued_work,
+            agent_placement=agent_placement,
         ))
     results.sort(key=lambda r: r.task_id)
     return results
@@ -319,6 +347,7 @@ def _build_pooled_snapshot(
 
 def build_task_runtime_snapshot(
     *, git_ops, event_store=None, queued_work: QueuedWorkLookup | None = None,
+    agent_placement: AgentPlacementLookup | None = None,
 ) -> list[TaskRuntimeState]:
     """Per-task runtime snapshot for every active task on this host.
 
@@ -337,10 +366,12 @@ def build_task_runtime_snapshot(
 
     ``queued_work`` (optional) answers each task's facet by its id as a
     string; without it every entry's ``queued_work`` is ``None``.
+    ``agent_placement`` (optional) does the same for where the task's remote
+    attempt is.
     """
     started_fallback = _StartedFallbackCache(event_store)
-    if not git_ops.pool_in_use():
-        return _build_non_pooled_snapshot(
-            git_ops=git_ops, started_fallback=started_fallback, queued_work=queued_work,
-        )
-    return _build_pooled_snapshot(git_ops=git_ops, started_fallback=started_fallback, queued_work=queued_work)
+    build = _build_pooled_snapshot if git_ops.pool_in_use() else _build_non_pooled_snapshot
+    return build(
+        git_ops=git_ops, started_fallback=started_fallback, queued_work=queued_work,
+        agent_placement=agent_placement,
+    )

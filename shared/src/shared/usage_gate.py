@@ -2443,6 +2443,11 @@ class UsageGate:
                 return acct
         return None
 
+    def account_name_of(self, oauth_token: str | None) -> str:
+        """The name of the account *oauth_token* belongs to, '' when it is none of ours."""
+        account = self._find_account_by_token(oauth_token) if oauth_token else None
+        return '' if account is None else account.name
+
     def _resolve_account(self, oauth_token: str | None) -> AccountState | None:
         """Look up an account by token, with two distinct fallback paths.
 

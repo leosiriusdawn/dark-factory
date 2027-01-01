@@ -20,9 +20,19 @@ from _agent_attempt_fakes import (
     binding,
     workspace_ready,
 )
+from _agent_transport_rig import review_left_stored
+from _agent_worker_peer import review_spec
 from _escalation_server_factory import StubHarnessOps, dark_factory_server
+from _fake_ssh import install_fake_ssh
 from escalation.queue import EscalationQueue
-from shared.project_layout import agent_attempts_db, escalation_queue_dir
+from shared.cost_store import CostStore
+from shared.project_layout import (
+    agent_attempts_db,
+    agent_results_dir,
+    escalation_queue_dir,
+    runs_db,
+)
+from shared.transcript_archive import durable_archive_path, resolve_archive_root
 
 from orchestrator.agent_attempt_state import (
     AttemptRecord,
@@ -33,6 +43,7 @@ from orchestrator.agent_attempt_state import (
     Termination,
     TerminationKind,
 )
+from orchestrator.agent_host_cli import run_review_trial
 from orchestrator.agent_ledger import AgentLedger
 from orchestrator.agent_protocol import RequestRef
 from orchestrator.agent_recovery import AbandonOrder, AgentRecovery, RecoveryReport
@@ -43,6 +54,7 @@ from orchestrator.agent_recovery_control import (
     carry_out,
 )
 from orchestrator.agent_recovery_escalations import AttemptEscalations
+from orchestrator.agent_review_trial import ReviewTrial, TrialReport
 from orchestrator.config import EscalationConfig, OrchestratorConfig
 from orchestrator.project_lock import ProjectLocked, acquire_project_lock, hold_project_lock
 
@@ -91,6 +103,28 @@ async def _held(config: OrchestratorConfig) -> AttemptRecord:
 
 
 class TestWhileTheServiceIsStopped:
+    @pytest.mark.parametrize('archives', [
+        True, pytest.param(False, marks=pytest.mark.defect('review:15642:a85d541aabc5'))])
+    def test_a_stored_result_is_published_charged_and_settled(
+        self, config: OrchestratorConfig, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, archives: bool,
+    ) -> None:
+        config.transcript_archive.enabled = archives
+        install_fake_ssh(tmp_path / 'ssh', monkeypatch)
+        record = asyncio.run(review_left_stored(
+            AgentLedger(agent_attempts_db(config.project_root)), agent_results_dir(config.project_root),
+            review_spec(), binding()))
+
+        report = carry_out(RecoverRequest(record.ref, operator='leo', reason='try it'), config)
+
+        assert (report.resolved, report.state) == (True, AttemptState.SETTLED.value)
+        archive = resolve_archive_root(config.project_root, config.transcript_archive.root)
+        assert (durable_archive_path(archive, '42', str(record.session_id)) is not None) is archives
+
+        async def charged() -> bool:
+            async with CostStore(runs_db(config.project_root)) as store:
+                return await store.attempt_is_charged(str(record.ref.request_id))
+        assert asyncio.run(charged())
+
     def test_the_command_acts_itself_and_closes_the_escalation_on_disk(self, config: OrchestratorConfig) -> None:
         record = asyncio.run(_held(config))
 
@@ -189,6 +223,29 @@ class TestWhileTheServiceRuns:
 
         assert asked == [(self._REF, 'leo', 'try it'), (self._REF, _ORDER)]
         assert not agent_attempts_db(config.project_root).exists()
+
+    def test_a_trial_is_asked_for_and_not_started_here(
+        self, config: OrchestratorConfig, listener: socket.socket, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        shown = TrialReport(
+            host='box', machine_id='m-1', role='reviewer_comprehensive', profile='reviewer', qualified=True,
+            detail='it holds', request_id='r-1', cost_usd=0.25)
+        monkeypatch.setattr(ReviewTrial, 'run', None)
+        answers = [shown.to_dict(), {'error': 'box is benched', 'code': 'refused'}]
+
+        async def trial(host: str, role: str) -> dict[str, Any]:
+            assert (host, role) == ('box', 'reviewer_comprehensive')
+            return answers.pop(0)
+
+        with _serving(config, listener, run_agent_trial=trial):
+            assert run_review_trial('box', 'reviewer_comprehensive', config) == shown
+            with pytest.raises(RequestRefused, match='refused: box is benched'):
+                run_review_trial('box', 'reviewer_comprehensive', config)
+        assert not runs_db(config.project_root).exists()
+
+    def test_a_trial_is_refused_when_nobody_answers(self, config: OrchestratorConfig) -> None:
+        with hold_project_lock(config.project_root), pytest.raises(RequestRefused, match='PID'):
+            run_review_trial('box', 'reviewer_comprehensive', config)
 
     def test_but_does_not_answer(self, config: OrchestratorConfig) -> None:
         with hold_project_lock(config.project_root), pytest.raises(RequestRefused) as refused:

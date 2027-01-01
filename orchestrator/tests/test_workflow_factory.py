@@ -109,7 +109,7 @@ _BUILD_WORKFLOW_PARAMS = (
     'event_store', 'cost_store', 'cancel_event', 'resume_session_id', 'run_id',
     'resume_outcome_sink', 'task_verify', 'task_priority', 'verify_cache', 'task_selector',
     'stack_target', 'shadow_coordinator', 'queued_work_launch', 'api_health',
-    'agent_cgroups', 'attempt_fence',
+    'agent_cgroups', 'attempt_fence', 'agent_dispatch',
 )
 
 

@@ -36,10 +36,11 @@ from _seed_script_stubs import seed_default_warm_base
 from _task_runtime_fixtures import make_task_artifacts, warm_config
 from escalation.queue import EscalationQueue
 
+from orchestrator.agent_placement_view import PlacementUnreadable
 from orchestrator.artifacts import ImplementerIteration, TaskArtifacts
 from orchestrator.config import GitConfig
 from orchestrator.git_ops import GitOps
-from orchestrator.lane_lifecycle import LaneState
+from orchestrator.lane_lifecycle import LaneLifecycle, LaneState
 from orchestrator.task_runtime import build_task_runtime_snapshot
 
 pytestmark = pytest.mark.medium
@@ -211,3 +212,48 @@ class TestB4HonestZero:
         assert entry['loops'] is not None
         assert entry['attempts'] == 0
         assert entry['error'] is None
+
+
+# ---------------------------------------------------------------------------
+# The agent_placement facet (task 15642): attached from a per-task lookup in
+# both layouts, and guarded per task.
+# ---------------------------------------------------------------------------
+
+
+class TestAgentPlacement:
+    @staticmethod
+    def _lay_out(git_repo: Path, layout: str) -> GitOps:
+        """Tasks 42 and 43 on disk, in *layout*."""
+        if layout == 'pooled':
+            git_ops = GitOps(warm_config(), git_repo, warm_lane_pool_size=2)
+            for lane, task in (('_lane-1', '42'), ('_lane-2', '43')):
+                LaneLifecycle(git_ops.worktree_base).note_assigned(lane, task_id=task)
+                make_task_artifacts(git_ops.worktree_base, lane, task)
+            return git_ops
+        git_ops = GitOps(GitConfig(worktree_dir='.worktrees'), git_repo)
+        for task in ('42', '43'):
+            make_task_artifacts(git_ops.worktree_base, task, task)
+        return git_ops
+
+    @pytest.mark.parametrize('layout', ['pooled', 'per task'])
+    def test_is_on_the_entry_of_its_task(self, git_repo: Path, layout: str):
+        git_ops = self._lay_out(git_repo, layout)
+        placement = PlacementUnreadable('a stand-in')
+
+        entries = build_task_runtime_snapshot(git_ops=git_ops, agent_placement={'42': placement}.get)
+
+        assert [(entry.task_id, entry.agent_placement) for entry in entries] == [(42, placement), (43, None)]
+        assert all(entry.agent_placement is None for entry in build_task_runtime_snapshot(git_ops=git_ops))
+
+    def test_that_fails_for_one_task_is_unreadable_there_alone(self, git_repo: Path):
+        def lookup(task_id: str) -> None:
+            if task_id == '42':
+                raise OSError('the disk died')
+
+        failed, sibling = build_task_runtime_snapshot(
+            git_ops=self._lay_out(git_repo, 'per task'), agent_placement=lookup)
+
+        assert isinstance(failed.agent_placement, PlacementUnreadable)
+        assert 'the disk died' in failed.agent_placement.reason
+        assert (failed.error, failed.phase) == (None, 'PLAN')
+        assert (sibling.agent_placement, sibling.error) == (None, None)

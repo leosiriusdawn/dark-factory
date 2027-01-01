@@ -11,16 +11,21 @@ if TYPE_CHECKING:
 
 
 def invocation_provenance_data(result: AgentResult) -> dict[str, Any]:
-    """The invocation_end keys naming the returned attempt's resume, session and prompt.
+    """The invocation_end keys naming the returned attempt's resume, session, prompt and machine.
+
+    ``remote_attempt`` is the journaled attempt of another machine, null for
+    a run on this one.
 
     Every key is present even when nothing was recorded, so a rate over
     invocation_end rows always has its denominator.
     """
+    remote = result.remote_attempt
     return {
         'resumed': result.resumed,
         'session_id': result.session_id or None,
         'sysprompt_sha': result.sysprompt_sha,
         'permission_denials': dict(Counter(result.permission_denied_tools)),
+        'remote_attempt': None if remote is None else {'request_id': remote.request_id, 'host': remote.host},
     }
 
 

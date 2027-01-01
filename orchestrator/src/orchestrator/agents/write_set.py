@@ -516,6 +516,9 @@ _TOOL_CACHE_REDIRECTS: tuple[tuple[str, str], ...] = (
     ('npm_config_cache', 'npm-cache'),
 )
 
+SANDBOX_TOOL_VARS: frozenset[str] = frozenset(var for var, _ in _TOOL_CACHE_REDIRECTS)
+"""The variables ``sandbox_tool_env`` sets."""
+
 
 def sandbox_tool_env(write_set: WriteSet) -> dict[str, str]:
     """The pure-cache env vars a sandboxed role gets, each redirected to a

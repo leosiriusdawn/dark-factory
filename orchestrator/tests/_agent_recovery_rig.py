@@ -12,6 +12,7 @@ from typing import Any
 
 import pytest
 from _agent_attempt_fakes import (
+    CHARGE,
     PLAN,
     WallClock,
     attempt_spec,
@@ -124,6 +125,8 @@ class RecordingPublisher:
     received: list[CollectedAttempt] = field(default_factory=list)
     changed: list[str] = field(default_factory=list)
     """The target of every step that was carried out."""
+    written_off: list[str] = field(default_factory=list)
+    """The task of every abandoned attempt that was charged."""
     dies_after_the_plan: bool = False
     fails_for: str | None = None
     """The task whose publication is an error in this code."""
@@ -141,6 +144,9 @@ class RecordingPublisher:
             self.changed.append(step.target)
             await ledger.apply(record.ref, StepPublished(target=step.target), by=Owner.RECOVERY)
         await ledger.apply(record.ref, Settled(), by=Owner.RECOVERY)
+
+    async def write_off(self, record: AttemptRecord, result: CollectedAttempt | None) -> None:
+        self.written_off.append(record.identity.task_id)
 
 
 @dataclass
@@ -177,7 +183,7 @@ class RecoveryScene:
     async def journaled(self, state: AttemptState, *, task: str = '42', **spec: Any) -> AttemptRecord:
         """A new attempt of *task* that its workflow led to *state*; no worker ever heard of it."""
         ledger = self.ledger
-        record = await ledger.acquire(attempt_spec(task=task, **spec), host_binding(self.rig.target), slots=99)
+        record = await ledger.acquire(attempt_spec(task=task, **spec), host_binding(self.rig.target), slots=99, charge=CHARGE)
         events: tuple[AttemptEvent, ...] = (
             workspace_ready(record, worker=self.rig.worker.identity), StartIntended(), StartConfirmed(),
             result_sealed(record.ref), result_stored(record.ref), PLAN,

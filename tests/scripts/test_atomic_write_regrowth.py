@@ -164,6 +164,12 @@ _ALLOWED_RENAMERS = {
         'MOVES a finished file: a remote attempt object arrives in many chunks, '
         'up to 256 MiB, and is renamed onto its digest only once the whole of it '
         'is verified. atomic_write_text takes the complete text in one call.',
+    ('orchestrator/src/orchestrator/agent_publication.py', 'FileChange.make'):
+        'COPIES a finished file, byte for byte: the sha256 of the source is '
+        'journaled as the after-image before the copy is made, and whoever '
+        'resumes the publication compares the target with it. The bytes come '
+        'from a remote worker and need not be UTF-8, while atomic_write_text '
+        'takes a str and encodes it. Added by task 15642.',
     ('orchestrator/src/orchestrator/agent_transcripts.py', '_place'):
         'COPIES a finished file: a remote session transcript, up to 256 MiB, '
         'goes from the result store into a config dir with shutil.copyfile, so '

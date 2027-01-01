@@ -5,8 +5,9 @@ plans/dashboard-task-runtime-endpoint-prd.md task alpha).
 Exercises the delegator via the "unbound method + stub self" trick: rather
 than constructing a full ~7000-line Harness, wrap a real (non-pooled)
 GitOps in a types.SimpleNamespace duck-typing the attributes the
-delegator reads (git_ops, event_store, plus an idle scheduler and no slot
-workflow for the queued_work facet, task 12593) and invoke
+delegator reads (git_ops, event_store, an idle scheduler and no slot workflow
+for the queued_work facet, task 12593, and an attempt journal nobody wrote for
+the agent_placement facet, task 15642) and invoke
 Harness.task_runtime_snapshot(stub_self) directly.
 """
 
@@ -19,6 +20,7 @@ import pytest
 from _git_fixtures import seed_repo
 from _task_runtime_fixtures import make_task_artifacts
 
+from orchestrator.agent_ledger import AgentLedger
 from orchestrator.artifacts import ImplementerIteration
 from orchestrator.attempt_register import AttemptRegister
 from orchestrator.config import GitConfig
@@ -54,6 +56,7 @@ class TestHarnessDelegator:
             built_on_of=lambda _task_id: (),
         )
         stub_self = types.SimpleNamespace(
+            agent_ledger=AgentLedger(tmp_path / 'agent_attempts.db'),
             git_ops=git_ops, event_store=None, scheduler=scheduler,
             slot_workflow_phase=lambda _task_id: None,
         )

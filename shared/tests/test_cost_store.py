@@ -1298,9 +1298,10 @@ _NEW_INVOCATION_COLUMNS_SET = set(_NEW_INVOCATION_COLUMNS)
 _RESUME_PROVENANCE_COLUMNS = ('resumed', 'session_id', 'sysprompt_sha')
 _ATTEMPT_COLUMNS = ('invocation_id', 'attempt', 'returned')
 _RESOURCE_COLUMNS = tuple(name for name, _ in RESOURCE_COLUMNS)
+_REMOTE_ATTEMPT_COLUMNS = ('attempt_request_id', 'cost_known')
 _ADDED_COLUMNS_IN_ORDER = (
     *_NEW_INVOCATION_COLUMNS, 'billing_mode', *_RESUME_PROVENANCE_COLUMNS, *_ATTEMPT_COLUMNS,
-    *_RESOURCE_COLUMNS,
+    *_RESOURCE_COLUMNS, *_REMOTE_ATTEMPT_COLUMNS,
 )
 
 
@@ -2075,6 +2076,129 @@ class TestInvocationsResourceColumns:
             with pytest.raises(TypeError, match='AttemptResources'):
                 await store.save_invocation(**_invocation_kwargs(), resources='exit')  # type: ignore[arg-type]  # debt: ticket tkt_0RY8JHGQPQTW27HMPKKQM3FS0S
 
+        assert _invocation_rows(db, 'SELECT COUNT(*) FROM invocations') == [(0,)]
+
+
+def _pre_remote_attempt_cost_db(path: Path) -> None:
+    """Create a cost DB at the post-C5 shape, before remote attempts, carrying one row.
+
+    Built with plain ``sqlite3`` for the same reason as :func:`_legacy_cost_db`.
+    """
+    _pre_resources_cost_db(path)
+    conn = sqlite3.connect(str(path))
+    for column, ddl in RESOURCE_COLUMNS:
+        conn.execute(f'ALTER TABLE invocations ADD COLUMN {column} {ddl}')
+    conn.commit()
+    conn.close()
+
+
+_REQUEST = '6f0c1f5e-0b0a-4a57-9a39-3b3f2f7f6a01'
+
+
+def _remote_kwargs(**overrides: Any) -> dict[str, Any]:
+    """One write of the remote attempt ``_REQUEST``."""
+    return _invocation_kwargs(
+        **{'invocation_id': 'inv-1', 'attempt_request_id': _REQUEST, **overrides}
+    )
+
+
+class TestOneCostRowPerRemoteAttempt:
+    """``attempt_request_id`` is the receipt of a charge: whoever writes it, one row holds it."""
+
+    async def test_a_second_write_leaves_the_first_cost(self, tmp_path: Path):
+        db = tmp_path / 'costs.db'
+        async with CostStore(db) as store:
+            await store.save_invocation(**_remote_kwargs(cost_usd=0.5))
+            await store.save_invocation(**_remote_kwargs(cost_usd=9.0, account_name='max-e'))
+
+        assert _invocation_rows(
+            db, 'SELECT attempt_request_id, cost_usd, account_name FROM invocations'
+        ) == [(_REQUEST, 0.5, 'max-d')]
+
+    @pytest.mark.parametrize('first,second', [(False, True), (True, False)])
+    async def test_an_attempt_returned_to_either_writer_counts_as_returned(
+        self, tmp_path: Path, first: bool, second: bool,
+    ):
+        db = tmp_path / 'costs.db'
+        async with CostStore(db) as store:
+            await store.save_invocation(**_remote_kwargs(cost_usd=0.5, returned=first))
+            await store.save_invocation(**_remote_kwargs(cost_usd=9.0, returned=second))
+
+        assert _invocation_rows(db, 'SELECT returned, cost_usd FROM invocations') == [(1, 0.5)]
+
+    async def test_rows_without_a_receipt_are_never_deduplicated(self, tmp_path: Path):
+        db = tmp_path / 'costs.db'
+        async with CostStore(db) as store:
+            await store.save_invocation(**_invocation_kwargs(invocation_id='inv-1'))
+            await store.save_invocation(**_invocation_kwargs(invocation_id='inv-1'))
+
+        assert _invocation_rows(
+            db, 'SELECT COUNT(*), COUNT(attempt_request_id) FROM invocations'
+        ) == [(2, 0)]
+
+    async def test_a_charge_is_known_from_its_write_on(self, tmp_path: Path):
+        db = tmp_path / 'costs.db'
+        async with CostStore(db) as store:
+            before = await store.attempt_is_charged(_REQUEST)
+            await store.save_invocation(**_remote_kwargs())
+            after = await store.attempt_is_charged(_REQUEST)
+            other = await store.attempt_is_charged('another-request')
+        async with CostStore(db) as store:
+            reopened = await store.attempt_is_charged(_REQUEST)
+
+        assert (before, after, other, reopened) == (False, True, False, True)
+
+    async def test_an_unknown_cost_is_not_a_measured_zero(self, tmp_path: Path):
+        db = tmp_path / 'costs.db'
+        async with CostStore(db) as store:
+            await store.save_invocation(**_remote_kwargs(cost_usd=0.0, cost_known=False))
+            await store.save_invocation(**_invocation_kwargs(cost_usd=0.0))
+
+        assert _invocation_rows(
+            db, 'SELECT cost_usd, cost_known FROM invocations ORDER BY id'
+        ) == [(0.0, 0), (0.0, 1)]
+
+    async def test_a_db_without_the_columns_gains_them_and_their_uniqueness(self, tmp_path: Path):
+        db = tmp_path / 'pre-remote.db'
+        _pre_remote_attempt_cost_db(db)
+        assert not set(_REMOTE_ATTEMPT_COLUMNS) & set(_invocation_columns(db))
+
+        async with CostStore(db) as store:
+            await store.save_invocation(**_remote_kwargs(run_id='run-2'))
+            await store.save_invocation(**_remote_kwargs(run_id='run-3'))
+
+        assert _invocation_columns(db)[-2:] == list(_REMOTE_ATTEMPT_COLUMNS)
+        assert _invocation_rows(
+            db, 'SELECT run_id, attempt_request_id, cost_known FROM invocations ORDER BY id'
+        ) == [('legacy-run', None, 1), ('run-2', _REQUEST, 1)]
+
+    async def test_two_connections_writing_at_once_leave_one_row(self, tmp_path: Path):
+        db = tmp_path / 'costs.db'
+        async with CostStore(db) as workflow, CostStore(db) as recovery:
+            await asyncio.gather(
+                workflow.save_invocation(**_remote_kwargs()),
+                recovery.save_invocation(**_remote_kwargs(returned=False)),
+            )
+
+        assert _invocation_rows(db, 'SELECT returned FROM invocations') == [(1,)]
+
+    @pytest.mark.parametrize(
+        'fields,named',
+        [
+            ({'attempt_request_id': ''}, "attempt_request_id=''"),
+            ({'cost_known': False, 'cost_usd': 0.5}, 'cost_usd=0.5'),
+        ],
+        ids=['empty_request', 'unknown_cost_with_a_value'],
+    )
+    async def test_contradicting_fields_are_rejected_and_write_nothing(
+        self, tmp_path: Path, fields: dict[str, Any], named: str,
+    ):
+        db = tmp_path / 'costs.db'
+        async with CostStore(db) as store:
+            with pytest.raises(ValueError) as excinfo:
+                await store.save_invocation(**_remote_kwargs(**fields))
+
+        assert named in str(excinfo.value)
         assert _invocation_rows(db, 'SELECT COUNT(*) FROM invocations') == [(0,)]
 
 

@@ -67,9 +67,13 @@ class _Workstation:
         _, result = stored_review(self.root / 'results', _SPEC, files, **overrides)
         return result
 
-    def restore(self, files: dict[str, bytes], **overrides: Any) -> RestoredTranscript:
-        return restore_transcripts(
-            self.collected(files, **overrides), config_dir=self.config_dir, cwd=self.cwd, archive_root=self.archive)
+    def restore(
+        self, files: dict[str, bytes], *, without: tuple[str, ...] = (), **overrides: Any,
+    ) -> RestoredTranscript:
+        """Restore *files*, with None for the places named in *without*."""
+        places: dict[str, Path | None] = {
+            'config_dir': self.config_dir, 'archive_root': self.archive, **dict.fromkeys(without)}
+        return restore_transcripts(self.collected(files, **overrides), cwd=self.cwd, **places)
 
     def held(self) -> dict[Path, bytes]:
         """Every file in the config dir and the archive."""
@@ -141,6 +145,40 @@ class TestARestoredSession:
 
         assert workstation.restore(_FILES) == first
         assert first.path.read_bytes() == _FILES[_MAIN]
+
+
+class TestAPlaceThatIsNotThere:
+    def test_without_an_archive_it_is_in_the_config_dir_only(self, workstation: _Workstation) -> None:
+        restored = workstation.restore(_FILES, without=('archive_root',))
+
+        assert restored.path == transcript_path(workstation.config_dir, _SESSION)
+        assert sorted(workstation.held().values()) == sorted(_FILES.values())
+        assert not workstation.archive.exists()
+
+    def test_without_a_config_dir_it_is_in_the_archive_only(self, workstation: _Workstation) -> None:
+        restored = workstation.restore(_FILES, without=('config_dir',))
+
+        assert restored.missing is None
+        archived = durable_archive_path(workstation.archive, _TASK, _SESSION)
+        assert archived is not None and archived.read_bytes() == _FILES[_MAIN]
+        assert sorted(workstation.held().values()) == sorted(_FILES.values())
+        assert not workstation.config_dir.exists()
+
+    def test_without_both_nothing_is_written_and_an_omission_is_told(self, workstation: _Workstation) -> None:
+        omission = Omission(kind=OutputKind.TRANSCRIPT, reason='agent-2.jsonl: not a regular file')
+        workstation.collected(_FILES, omissions=(omission,))
+        before = sorted(workstation.root.rglob('*'))
+
+        restored = workstation.restore(_FILES, without=('config_dir', 'archive_root'), omissions=(omission,))
+
+        assert restored == RestoredTranscript(path=None, missing='agent-2.jsonl: not a regular file')
+        assert sorted(workstation.root.rglob('*')) == before
+
+    @pytest.mark.security_invariant
+    def test_without_both_another_sessions_transcript_is_still_refused(self, workstation: _Workstation) -> None:
+        with pytest.raises(ResultRefused):
+            workstation.restore(
+                {**_FILES, 'transcript/another-session.jsonl': _turns(1)}, without=('config_dir', 'archive_root'))
 
 
 class TestWhatIsMissingIsTold:

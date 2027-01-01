@@ -91,7 +91,7 @@ ENTRIES: Entries = (
     *entries_for(HARNESS, 'Harness', (
         '_recovered_plans', '_recovered_session_config_dirs', '_recovered_sessions'), RECOVERED_WORK),
     *entries_for(HARNESS, 'Harness', ('_action_teardown_tasks',), TEARDOWNS),
-    *entries_for(AGENT_POOL, 'AgentPool', ('_is_qualified', '_ledger', '_project_id'), WIRED),
+    *entries_for(AGENT_POOL, 'AgentPool', ('_judge_trials', '_ledger', '_project_id'), WIRED),
     *entries_for(AGENT_POOL, 'AgentPool', ('hosts',), AGENT_ROSTER),
     *entries_for(AGENT_POOL, 'AgentPool', ('refusal',), OBSERVED),
     *entries_for(AGENT_RECOVERY, 'AgentRecovery', (

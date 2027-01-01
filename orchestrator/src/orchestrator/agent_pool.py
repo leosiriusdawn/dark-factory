@@ -9,14 +9,21 @@ Contract: ``plans/remote-agent-workers-prd.md`` §2 and §4.
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Callable, Mapping
+import os
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
 from types import MappingProxyType
-from typing import Final, TypeAlias
+from typing import Final, Protocol
 
-from orchestrator.agent_attempt_state import AttemptRecord, HostBinding, LeaseRefused, Refusal
+from orchestrator.agent_attempt_state import (
+    AttemptRecord,
+    ChargeBasis,
+    HostBinding,
+    LeaseRefused,
+    Refusal,
+)
 from orchestrator.agent_execution import AgentAttemptSpec
 from orchestrator.agent_host_ssh import host_binding
 from orchestrator.agent_hosts import (
@@ -26,11 +33,12 @@ from orchestrator.agent_hosts import (
     reread_agent_hosts,
 )
 from orchestrator.agent_ledger import AgentLedger, LedgerSnapshot, LedgerUnavailable
+from orchestrator.agent_qualification import IsQualified, qualified_by
+from orchestrator.agent_trial_receipt import TrialReceipt
 from orchestrator.agent_worker_profiles import profile_of_role
 
 __all__ = [
-    'AgentPool', 'IsQualified', 'NotPlaced', 'NotPlacedReason', 'RosterReload', 'nothing_is_qualified', 'refusal_on',
-    'slots_taken',
+    'AgentPool', 'HostPlacement', 'NotPlaced', 'NotPlacedReason', 'RosterReload', 'refusal_on', 'slots_taken',
 ]
 
 
@@ -44,7 +52,7 @@ class NotPlacedReason(StrEnum):
     DISABLED = 'disabled'
     UNSUPPORTED = 'unsupported'
     UNQUALIFIED = 'unqualified'
-    """No trial has shown that the host runs this role as well as this machine does."""
+    """No trial shows that the host runs this role as this machine, as it is now, would."""
     UNHEALTHY = 'unhealthy'
     BUSY = 'busy'
 
@@ -61,14 +69,6 @@ class NotPlaced:
     def may_run_here(self) -> bool:
         """Whether the caller may run the attempt on this machine instead."""
         return self.reason is not NotPlacedReason.RECOVERY_HELD
-
-
-IsQualified: TypeAlias = Callable[[AgentHostTarget, str], bool]
-"""Whether a trial has qualified a host for a role."""
-
-
-def nothing_is_qualified(target: AgentHostTarget, role: str) -> bool:
-    return False
 
 
 _NOTHING_READ: Final = AgentHosts(source=Path('the roster, which was not read yet'), hosts={})
@@ -104,7 +104,7 @@ def refusal_on(
     if role not in grant.roles:
         return NotPlaced(NotPlacedReason.UNSUPPORTED, f'{name}: its grant lists {sorted(grant.roles)}, not {role}')
     if not is_qualified(target, role):
-        return NotPlaced(NotPlacedReason.UNQUALIFIED, f'{name}: no trial has qualified it for {role}')
+        return NotPlaced(NotPlacedReason.UNQUALIFIED, f'{name}: no trial that still holds has qualified it for {role}')
     for health in snapshot.hosts:
         if health.host == name and health.is_benched:
             return NotPlaced(
@@ -131,20 +131,41 @@ class RosterReload:
     revoked: tuple[str, ...]
 
 
+class HostPlacement(Protocol):
+    """Which host an attempt gets, and the lease on it."""
+
+    @property
+    def has_hosts(self) -> bool:
+        """Whether there is any host to ask about; while there is none, every attempt runs here."""
+        ...
+
+    async def place(self, *, role: str, task_id: str, dirty: bool) -> AgentHostTarget | NotPlaced: ...
+
+    async def lease(
+        self, spec: AgentAttemptSpec, target: AgentHostTarget, *, charge: ChargeBasis | None = None,
+    ) -> AttemptRecord | NotPlaced: ...
+
+
 class AgentPool:
     """This project's agent hosts, and the leases on them."""
 
     def __init__(
-        self, ledger: AgentLedger, *, project_id: str, is_qualified: IsQualified = nothing_is_qualified,
+        self, ledger: AgentLedger, *, project_id: str,
+        judge_trials: Callable[[Sequence[TrialReceipt]], IsQualified] = lambda trials: qualified_by(
+            trials, environ=os.environ),
         hosts: AgentHosts | None = None,
     ) -> None:
         self._ledger = ledger
         self._project_id = project_id
-        self._is_qualified = is_qualified
+        self._judge_trials = judge_trials
         self.hosts = hosts or _NOTHING_READ
         """The roster in force."""
         self.refusal: str | None = None
         """Why the last reload did not take the operator's file, or None when it did."""
+
+    @property
+    def has_hosts(self) -> bool:
+        return bool(self.hosts.hosts)
 
     @property
     def revoked_hosts(self) -> frozenset[str]:
@@ -188,15 +209,18 @@ class AgentPool:
             return NotPlaced(NotPlacedReason.DIRTY, f'the checkout of task {task_id} has uncommitted changes')
         if (unsupported := _unsupported(role)) is not None:
             return unsupported
-        return self._best_host(snapshot, role)
+        # On a thread: judging a trial reads files and can start a process.
+        return await asyncio.to_thread(self._best_host, self.hosts, snapshot, role)
 
-    async def lease(self, spec: AgentAttemptSpec, target: AgentHostTarget) -> AttemptRecord | NotPlaced:
+    async def lease(
+        self, spec: AgentAttemptSpec, target: AgentHostTarget, *, charge: ChargeBasis | None = None,
+    ) -> AttemptRecord | NotPlaced:
         """Reserve *target*, which ``place`` chose, for *spec*; refused when something changed since."""
         granted = self._granted(target)
         if isinstance(granted, NotPlaced):
             return granted
         try:
-            return await self._ledger.acquire(spec, host_binding(granted), slots=granted.grant.slots)
+            return await self._ledger.acquire(spec, host_binding(granted), slots=granted.grant.slots, charge=charge)
         except LedgerUnavailable as unavailable:
             return NotPlaced(NotPlacedReason.RECOVERY_HELD, str(unavailable))
         except LeaseRefused as refused:
@@ -204,16 +228,17 @@ class AgentPool:
                 raise
             return NotPlaced(_LEASE_REFUSALS[refused.code], refused.detail)
 
-    def _best_host(self, snapshot: LedgerSnapshot, role: str) -> AgentHostTarget | NotPlaced:
-        refusals = [self._disabled(f'{self.hosts.source} names no agent host')]
+    def _best_host(self, hosts: AgentHosts, snapshot: LedgerSnapshot, role: str) -> AgentHostTarget | NotPlaced:
+        is_qualified = self._judge_trials(snapshot.trials)
+        refusals = [self._disabled(f'{hosts.source} names no agent host')]
         eligible: list[AgentHostTarget] = []
-        for name in self.hosts.hosts:
+        for name in hosts.hosts:
             try:
-                target = self.hosts.target(name, self._project_id)
+                target = hosts.target(name, self._project_id)
             except AgentHostsError as ungranted:
                 refusals.append(self._disabled(str(ungranted)))
                 continue
-            refusal = refusal_on(target, snapshot, role, self._is_qualified)
+            refusal = refusal_on(target, snapshot, role, is_qualified)
             if refusal is None:
                 eligible.append(target)
             else:

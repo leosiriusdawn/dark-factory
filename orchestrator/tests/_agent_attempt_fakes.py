@@ -18,6 +18,7 @@ from orchestrator.agent_attempt_state import (
     AttemptEvent,
     AttemptRecord,
     AttemptState,
+    ChargeBasis,
     EffectBegun,
     EffectOutcome,
     EffectReported,
@@ -59,6 +60,9 @@ from orchestrator.agent_protocol import (
     WorkerIdentity,
     protocol_identity,
 )
+from orchestrator.agent_qualification import policy_of
+from orchestrator.agent_trial_receipt import TrialReceipt, WorkstationRuntime
+from orchestrator.agent_worker_profiles import profile_named
 from orchestrator.agents.codex_login import CodexAuth
 
 PROJECT, TASK, CLAIMANT = 'dark_factory', '15638', 'run-1/15638-abcd1234/pid=7'
@@ -66,6 +70,19 @@ FACTORY, BASE, TIP, HEAD, INPUTS = 'a' * 40, 'b' * 40, 'c' * 40, 'e' * 40, 'd' *
 NOW = datetime(2026, 12, 30, 12, 0, tzinfo=UTC)
 POLICY = LeasePolicy(launch_secs=600, delivery_secs=900, hold_secs=3600)
 WORKER = WorkerIdentity(machine_id='m-1', principal='df-agent', boot_id='boot-1', factory_sha=FACTORY)
+
+
+CHARGE = ChargeBasis(run_id='run-1', account_name='max-d', model='opus', role='reviewer', billing=BillingMode.POOL)
+RUNTIME = WorkstationRuntime(protocol=protocol_identity(), cli_version='2.1.300', approved_files='7' * 64)
+
+
+def trial_receipt(**overrides: Any) -> TrialReceipt:
+    return TrialReceipt(**{
+        'project_id': PROJECT, 'host': 'laptop', 'machine_id': 'm-1', 'principal': 'df-agent', 'profile': 'reviewer',
+        'profile_policy': policy_of(profile_named('reviewer')), 'runtime': RUNTIME, 'request_id': uuid.uuid4(),
+        'session_id': 'the-session', 'account_name': 'max-d',
+        'cost_usd': 0.31, 'qualified_at': NOW, **overrides,
+    })
 
 
 @dataclass

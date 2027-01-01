@@ -28,6 +28,7 @@ from types import MappingProxyType
 from typing import Final, Generic, Self, TypeVar
 
 from pydantic import AwareDatetime, Field, JsonValue, field_validator, model_validator
+from shared.billing_mode import BillingMode
 
 from orchestrator.agent_execution import (
     AgentAttemptSpec,
@@ -169,6 +170,17 @@ class HostBinding(ContractRecord):
     gate_root: NonBlank
     git_target: NonBlank
     """The absolute path, on the host, of this project's repository."""
+
+
+class ChargeBasis(ContractRecord):
+    """What an attempt's cost row names that the worker's result does not."""
+
+    run_id: str
+    account_name: str
+    model: NonBlank
+    """The lineage alias its caller routed to."""
+    role: NonBlank
+    billing: BillingMode | None
 
 
 class FenceReason(StrEnum):
@@ -683,6 +695,8 @@ class AttemptRecord(ContractRecord):
     spec_digest: Sha256Hex
     session_id: NonBlank | None
     """The provider session it starts or resumes."""
+    charge: ChargeBasis | None = None
+    """None for an attempt whose caller said nothing about its cost row."""
 
     state: AttemptState
     owner: Owner
@@ -711,13 +725,16 @@ class AttemptRecord(ContractRecord):
     reaped_at: AwareDatetime | None = None
 
     @classmethod
-    def reserved(cls, spec: AgentAttemptSpec, host: HostBinding, *, at: datetime, policy: LeasePolicy) -> Self:
+    def reserved(
+        cls, spec: AgentAttemptSpec, host: HostBinding, *, at: datetime, policy: LeasePolicy,
+        charge: ChargeBasis | None = None,
+    ) -> Self:
         """The record of an attempt that was just given a slot on *host*."""
         if spec.pins is None:
             raise ValueError(f'attempt {spec.identity.request_id} is not pinned, so no other machine may run it')
         return cls(
             identity=spec.identity, pins=spec.pins, host=host, spec_digest=spec.content_digest(),
-            session_id=spec.launch.resume_session_id or spec.launch.session_id,
+            session_id=spec.launch.resume_session_id or spec.launch.session_id, charge=charge,
             state=AttemptState.RESERVED, owner=Owner.WORKFLOW, acquired_at=at, updated_at=at,
             deadline=at + policy.window(AttemptState.RESERVED),
         )

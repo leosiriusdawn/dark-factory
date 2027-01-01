@@ -1018,6 +1018,20 @@ class EventType(StrEnum):
     # itself is in account_events.
     cap_hit_resume = 'cap_hit_resume'
 
+    # Producer of both: orchestrator/src/orchestrator/agent_dispatch.py::SessionDispatch,
+    # for a role that a remote worker runs, while the project has an agent host.
+    # agent_attempt_placed — where one attempt goes. Payload: {request_id,
+    # generation: int | null before a lease, host: str | null for this
+    # machine, reason, detail}; reason is null on a host, else an
+    # orchestrator/src/orchestrator/agent_pool.py::NotPlacedReason value, or
+    # 'refused' when the leased host launched nothing.
+    agent_attempt_placed = 'agent_attempt_placed'
+    # agent_attempt_delivered — a host's stored result is in its place here.
+    # Payload: {request_id, generation: int, host, outcome: 'completed' |
+    # 'interrupted', withheld: why there is no verdict or null,
+    # transcript_missing: why or null}.
+    agent_attempt_delivered = 'agent_attempt_delivered'
+
     # Boot reap of a zombie agent_session.json (plans/session-resume-eligibility-seam-prd.md
     # γ/D7), producer harness.py::Harness._reap_zombie_sidecars. One row per
     # cleared sidecar; data: {sidecar_path, task_id, owner_pid, age_secs, status}.

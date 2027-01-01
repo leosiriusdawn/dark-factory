@@ -22,7 +22,7 @@ import types
 from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, NamedTuple, NoReturn, TypeVar
+from typing import TYPE_CHECKING, Any, NamedTuple, NoReturn, TypeVar, cast
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -34,6 +34,7 @@ from shared.python_env import without_python_env_selection
 from shared.usage_gate import AccountState, UsageGate
 
 from orchestrator.agent_cgroups import AgentCgroups
+from orchestrator.agent_dispatch import AgentDispatch
 from orchestrator.agent_ledger import AgentLedger
 from orchestrator.agent_pool import AgentPool
 from orchestrator.agent_recovery import AgentRecovery
@@ -1411,6 +1412,10 @@ def _give_idle_agent_workers(h: Harness) -> None:
     """The pool and recovery ``Harness._compose_agent_workers`` builds, over a journal nobody has written (task 15641)."""
     nowhere = Path('/nonexistent/df-project')
     ledger = AgentLedger(nowhere / 'agent_attempts.db')
+    h.agent_ledger = ledger
+    h._agent_trials = {}
+    # None, as for a workflow without a dispatch: every attempt runs here.
+    h.agent_dispatch = cast(AgentDispatch, None)
     h.agent_pool = AgentPool(ledger, project_id='test')
     h.agent_recovery = AgentRecovery(
         ledger=ledger,

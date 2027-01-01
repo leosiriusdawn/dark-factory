@@ -285,7 +285,7 @@ class AgentRecovery:
             case RecoveryStep.RELEASE | RecoveryStep.FENCE:
                 await self._end_the_workflows_turn(record, decision)
             case RecoveryStep.PROBE | RecoveryStep.COLLECT:
-                await self._retrieve(record, decision)
+                await self._retrieve(record, decision.detail)
             case RecoveryStep.PUBLISH:
                 await self._publish(record, decision)
             case RecoveryStep.HOLD:
@@ -299,10 +299,10 @@ class AgentRecovery:
             case _:
                 pass  # The others wait: for their workflow, or for their deadline.
 
-    async def _retrieve(self, record: AttemptRecord, decision: Decision) -> CollectedAttempt | None:
+    async def _retrieve(self, record: AttemptRecord, reason: str) -> CollectedAttempt | None:
         """The attempt's result, or None when it gets no further now; the journal has whatever the worker said."""
         try:
-            return await self._transport.retrieve(record.ref, by=Owner.RECOVERY, reason=decision.detail)
+            return await self._transport.retrieve(record.ref, by=Owner.RECOVERY, reason=reason)
         except (AttemptUnresolved, AttemptRefused, LeaseRefused) as stopped:
             logger.info('attempt %s gets no further now: %s', record.ref.request_id, stopped)
             return None
@@ -310,7 +310,7 @@ class AgentRecovery:
     async def _publish(self, record: AttemptRecord, decision: Decision) -> None:
         if self._publisher is None:
             return
-        if (result := await self._retrieve(record, decision)) is None:
+        if (result := await self._retrieve(record, decision.detail)) is None:
             return
         try:
             await self._publisher.publish(record, result)
@@ -378,7 +378,9 @@ class AgentRecovery:
             return self._report(record, await self._clear_away(record, order))
 
     async def _clear_away(self, record: AttemptRecord, order: AbandonOrder) -> str:
-        """Close the escalation of an abandoned attempt and discard its copy if asked; what came of it, in words.
+        """Close an abandoned attempt's escalation, record what it cost and discard its copy if asked.
+
+        Returns what came of it, in words.
 
         No failure here undoes the abandonment, so none is raised.
         """
@@ -389,6 +391,13 @@ class AgentRecovery:
         except Exception as error:
             logger.exception('the escalation of the abandoned attempt %s', record.ref.request_id)
             said += f'; its escalation is not closed yet: {error}'
+        if self._publisher is not None and not record.never_launched:
+            try:
+                stored = None if record.stored is None else await self._retrieve(record, order.reason)
+                await self._publisher.write_off(record, stored)
+            except Exception as error:
+                logger.exception('the cost of the abandoned attempt %s', record.ref.request_id)
+                said += f'; its cost is not recorded: {error}'
         if order.discard_copy:
             try:
                 await self._transport.reap(record.ref, discarded_by=order.operator)

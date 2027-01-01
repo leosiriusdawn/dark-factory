@@ -35,12 +35,18 @@ class FakeReview:
     """Where a run logs itself and reports its processes; a relative path is under the run's own cwd."""
     rejections: int = 0
     """The first runs, this many, refuse their input as the CLI does and write nothing but their log line."""
+    caps: int = 0
+    """The first runs after the rejected ones, this many, call a tool and then end on a usage cap, submitting nothing."""
     submits: bool = True
     transcript_dir: str | None = None
     """The encoded-cwd directory of the transcript; None derives it from the run's cwd."""
     waits_for: Path | None = None
     """A path that must exist before the run submits and exits; relative like ``state``."""
     hangs: bool = False
+    lingers: bool = False
+    """Once the review is submitted, never exit."""
+    fails: bool = False
+    """Once the review is submitted, end as a failed run."""
     ignores_sigterm: bool = False
     writes_no_turn: bool = False
     """The transcript opens the session and holds no assistant turn."""
@@ -76,7 +82,11 @@ def executable(path: Path, text: str) -> Path:
 
 
 def cli_runs(state: Path) -> list[dict[str, Any]]:
-    """One record per run that got as far as its behaviour: argv, prompt, pid, descendant pid, credential match."""
+    """One record per run that got as far as its behaviour.
+
+    Its argv, prompt, pid, descendant pid, credential match, the text of its
+    ``--mcp-config`` and its environment without the credential.
+    """
     log = state / 'runs.jsonl'
     return [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
 
@@ -95,24 +105,33 @@ if behaviour['ignores_sigterm']:
 state = pathlib.Path(behaviour['state'])
 state.mkdir(parents=True, exist_ok=True)
 runs = state / 'runs.jsonl'
-rejected = (len(runs.read_text().splitlines()) if runs.exists() else 0) < behaviour['rejections']
+run = len(runs.read_text().splitlines()) if runs.exists() else 0
+rejected = run < behaviour['rejections']
+capped = not rejected and run < behaviour['rejections'] + behaviour['caps']
 
 
 def flag(name):
     return argv[argv.index(name) + 1]
 
 
+resumes = '--resume' in argv
+session = None if rejected else flag('--resume' if resumes else '--session-id')
+
+
 def write_transcript():
-    session = flag('--session-id')
     directory = behaviour['transcript_dir'] or re.sub('[^A-Za-z0-9]', '-', os.getcwd())
     transcript = pathlib.Path(os.environ['CLAUDE_CONFIG_DIR'], 'projects', directory, session + '.jsonl')
     transcript.parent.mkdir(parents=True, exist_ok=True)
     text = 'ok ' + credential if behaviour['prints_credential'] else 'ok'
+    content = [{'type': 'text', 'text': text}]
+    if capped:
+        content.append({'type': 'tool_use', 'id': 't1', 'name': 'Read', 'input': {}})
     records = [{'type': 'system', 'subtype': 'init', 'sessionId': session}]
     if not behaviour['writes_no_turn']:
         records.append({'type': 'assistant', 'sessionId': session, 'message': {
-            'id': 'm1', 'role': 'assistant', 'model': 'claude-opus-5', 'content': [{'type': 'text', 'text': text}]}})
-    transcript.write_text(''.join(json.dumps(record) + '\n' for record in records))
+            'id': 'm%d' % run, 'role': 'assistant', 'model': 'claude-opus-5', 'content': content}})
+    with transcript.open('a' if resumes else 'w') as log:
+        log.write(''.join(json.dumps(record) + '\n' for record in records))
 
 
 def start_descendant():
@@ -129,6 +148,8 @@ def log_run(descendant):
             'argv': argv, 'prompt': prompt, 'pid': os.getpid(), 'descendant': descendant,
             'credential_matches': None if expected is None
             else hashlib.sha256(credential.encode()).hexdigest() == expected,
+            'mcp_config': pathlib.Path(flag('--mcp-config')).read_text() if '--mcp-config' in argv else None,
+            'environment': {k: v for k, v in os.environ.items() if k != 'CLAUDE_CODE_OAUTH_TOKEN'},
         }) + '\n')
 
 
@@ -164,10 +185,16 @@ while behaviour['hangs'] or (behaviour['waits_for'] and not pathlib.Path(behavio
 if behaviour['edits']:
     with open(behaviour['edits'], 'a') as edited:
         edited.write('changed by the reviewer\n')
-if behaviour['submits']:
+if behaviour['submits'] and not capped:
     submit_reviews(*filter(None, (behaviour['leaked_summary'], behaviour['summary'])))
+while behaviour['lingers']:
+    time.sleep(0.05)
+said = 'submitted ' + credential if behaviour['prints_credential'] else 'submitted'
+if capped:
+    said = "You've hit your usage limit"
+failed = capped or behaviour['fails']
 print(json.dumps({
-    'type': 'result', 'subtype': 'success', 'is_error': False,
-    'result': 'submitted ' + credential if behaviour['prints_credential'] else 'submitted',
-    'session_id': flag('--session-id'), 'num_turns': 1, 'total_cost_usd': 0.25, 'duration_ms': 5}))
+    'type': 'result', 'subtype': 'success', 'is_error': failed, 'result': said,
+    'session_id': session, 'num_turns': 1, 'total_cost_usd': 0.25 * (1 + resumes), 'duration_ms': 5}))
+sys.exit(1 if failed else 0)
 '''

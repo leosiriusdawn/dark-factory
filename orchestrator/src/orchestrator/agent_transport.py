@@ -154,17 +154,19 @@ class AgentTransport:
     @classmethod
     def for_project(
         cls, project_root: Path, *, ledger: AgentLedger, deployed_sha: DeployedSha | None, code_checkout: Path | None,
+        push_from: Path | None = None,
     ) -> Self:
         """The transport of the project at *project_root*, over real ssh.
 
         Every host is first made to hold *deployed_sha*, the factory commit
         this orchestrator runs, which is pushed from *code_checkout*. A process
-        that knows only one of them, or neither, can run nothing.
+        that knows only one of them, or neither, can run nothing. *push_from*
+        is the checkout that has the attempts' commits, by default the project's.
         """
         preflight = None if deployed_sha is None or code_checkout is None else functools.partial(
             ensure_agent_host, deployed_sha=deployed_sha, code_checkout=code_checkout)
         return cls(
-            ledger, ResultStore(agent_results_dir(project_root)), project_root=project_root,
+            ledger, ResultStore(agent_results_dir(project_root)), project_root=push_from or project_root,
             preflight=preflight)
 
     async def run(

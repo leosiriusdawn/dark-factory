@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import dataclasses
 import json
 from dataclasses import dataclass, field
@@ -22,9 +23,14 @@ from _agent_attempt_fakes import (
     attempt_spec,
     workspace_ready,
 )
+from _agent_dispatch_scene import RunsHere
 from _agent_roster_fakes import ROLE, RosterFile, host_entry
+from _agent_transport_rig import review_left_stored
+from _agent_worker_peer import review_spec
 from _fake_ssh import CONNECT_REFUSED, FakeSsh, install_fake_ssh
 from _lane_test_helpers import add_warm_lane_scripts, build_harness, make_orch_config
+from _run_slot_driver import build_slot_harness, run_slot_with
+from _scene_git import git
 from _seed_script_stubs import seed_default_warm_base
 from _startup_harness import (
     HarnessMaker,
@@ -34,7 +40,12 @@ from _startup_harness import (
 )
 from escalation.models import Escalation
 from escalation.queue import EscalationQueue
-from shared.project_layout import agent_attempts_db
+from shared.config_dir import CONFIG_DIR_PREFIX
+from shared.cost_store import CostStore
+from shared.project_layout import agent_attempts_db, agent_results_dir, runs_db
+from shared.transcript import transcript_exists
+from shared.transcript_archive import durable_archive_path, resolve_archive_root
+from shared.usage_gate import UsageGate
 
 from orchestrator.agent_attempt_state import (
     AttemptRecord,
@@ -47,12 +58,15 @@ from orchestrator.agent_attempt_state import (
     Termination,
     TerminationKind,
 )
+from orchestrator.agent_execution import AttemptContext
 from orchestrator.agent_host_ssh import host_binding
 from orchestrator.agent_hosts import AgentHostTarget, load_agent_hosts
 from orchestrator.agent_ledger import AgentLedger
 from orchestrator.agent_pool import NotPlaced, NotPlacedReason
+from orchestrator.agent_portability import AttemptSite
 from orchestrator.agent_recovery import AbandonOrder
-from orchestrator.artifacts import AgentSession
+from orchestrator.agent_review_trial import TrialRefused, TrialReport
+from orchestrator.artifacts import AgentSession, TaskArtifacts
 from orchestrator.event_store import EventStore
 from orchestrator.git_ops import WorktreeInfo
 from orchestrator.harness import Harness
@@ -165,6 +179,10 @@ class TestStartingUp:
         site.roster.write()
         h = await site.started()
         assert (await h.agent_recovery.fences()).on('42') is None
+        here = RunsHere()
+        spec = review_spec(task_id='42').model_copy(update={'pins': None})
+        session = h.agent_dispatch.session(here, cast(AttemptSite, None))
+        assert await session.execute(spec, cast(AttemptContext, None)) is here.result
         assert not site.journal.exists()
         assert site.ssh.calls() == []
         assert _startup_alarms(h) == []
@@ -212,6 +230,42 @@ async def test_a_lost_host_leaves_the_task_blocked_with_one_escalation_and_its_w
     assert (await h.agent_recovery.fences()).on('42') is not None
     await h.git_ops.cleanup_worktree(made.path, '42')
     assert made.path.exists()
+
+
+@pytest.mark.parametrize('archives', [
+    True, pytest.param(False, marks=pytest.mark.defect('review:15642:a85d541aabc5'))])
+async def test_a_stored_review_of_a_dead_process_is_published_into_its_worktree(site: _Site, archives: bool) -> None:
+    h = site.harness()
+    h.config.transcript_archive.enabled = archives
+    made = await h.git_ops.create_worktree('42')
+    assert isinstance(made, WorktreeInfo)
+    artifacts = TaskArtifacts.for_task(made.path, '42')
+    artifacts.init('42', 'X', 'Y')
+    spec = review_spec(task_id='42', tip_sha=git(made.path, 'rev-parse', 'HEAD'))
+    spec = spec.model_copy(update={'identity': spec.identity.model_copy(update={'project_id': site.project_id})})
+    left = await review_left_stored(site.ledger, agent_results_dir(site.root), spec, host_binding(site.target()))
+
+    async with CostStore(runs_db(site.root)) as store:
+        h.cost_store = store
+        await h.agent_recovery.reconcile()
+        charged = await store.attempt_is_charged(str(left.ref.request_id))
+
+    assert (await site.ledger.attempt(left.ref)).state is AttemptState.SETTLED
+    assert charged
+    verdict = artifacts.read_verdict(ROLE)
+    assert verdict is not None
+    assert verdict['verdict'] == 'PASS'
+    session_id = str(left.session_id)
+    assert transcript_exists(made.path / '.task' / f'{CONFIG_DIR_PREFIX}42', session_id)
+    archive = resolve_archive_root(site.root, h.config.transcript_archive.root)
+    assert (durable_archive_path(archive, '42', session_id) is not None) is archives
+
+
+async def test_every_workflow_gets_this_harness_way_to_the_agent_hosts(site: _Site) -> None:
+    h = build_slot_harness(make_orch_config(site.root), task_id='42')
+    run = await run_slot_with(h, AsyncMock(side_effect=RuntimeError('that is enough')), task_id='42')
+    assert run.workflow_kwargs['agent_dispatch'] is h.agent_dispatch
+    assert h.agent_dispatch is not None
 
 
 async def test_the_scheduler_and_git_ask_the_same_journal(site: _Site) -> None:
@@ -516,6 +570,51 @@ class TestReloadingTheConfig:
         report = await h.reload_config()
         assert str(site.journal) in report['agent_hosts']['journal_fault']
         assert report['reloaded'] is True
+
+
+class TestATrial:
+    async def test_runs_on_this_process_own_parts_and_recovery_leaves_it_alone(
+        self, site: _Site, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        h = await site.started()
+        h.usage_gate, h.cost_store = cast(UsageGate, MagicMock()), cast(CostStore, MagicMock())
+        leased: list[AttemptRecord] = []
+        running, over = asyncio.Event(), asyncio.Event()
+
+        class Trial:
+            def __init__(self, **parts: Any) -> None:
+                assert parts['ledger'] is h.agent_ledger
+                assert (parts['usage_gate'], parts['cost_store']) == (h.usage_gate, h.cost_store)
+                self.claimant = 'trial-1/pid=1'
+
+            async def run(self, host: str, role: str) -> TrialReport:
+                if host == 'nobox':
+                    raise TrialRefused('no such host')
+                leased.append(await site.running('trial-1', claimant=self.claimant))
+                running.set()
+                await over.wait()
+                return TrialReport(
+                    host=host, machine_id='m-1', role=role, profile='reviewer', qualified=True, detail='it holds')
+        monkeypatch.setattr('orchestrator.harness.ReviewTrial', Trial)
+
+        first = asyncio.create_task(h.run_agent_trial('box', ROLE))
+        await running.wait()
+        await h.agent_recovery.take_over()
+        assert await site.ledger.attempt(leased[0].ref) == leased[0]
+        second = await h.run_agent_trial('box', ROLE)
+        assert second['code'] == 'refused'
+        assert 'box' in second['error']
+        over.set()
+        assert (await first)['qualified'] is True
+
+        await h.agent_recovery.take_over()
+        assert (await site.ledger.attempt(leased[0].ref)).owner is Owner.RECOVERY
+        assert await h.run_agent_trial('nobox', ROLE) == {'error': 'no such host', 'code': 'refused'}
+
+    async def test_is_refused_without_accounts(self, site: _Site) -> None:
+        h = site.harness()
+        h.usage_gate = None
+        assert (await h.run_agent_trial('box', ROLE))['code'] == 'refused'
 
 
 class TestAnOperatorsRequest:

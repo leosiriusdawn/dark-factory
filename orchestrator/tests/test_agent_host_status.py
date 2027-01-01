@@ -17,6 +17,7 @@ from _agent_attempt_fakes import (
     TASK,
     attempt_spec,
     record_in,
+    trial_receipt,
 )
 from _agent_roster_fakes import ROLE, host_entry, roster
 
@@ -37,6 +38,7 @@ from orchestrator.agent_host_status import (
 from orchestrator.agent_hosts import AgentHosts
 from orchestrator.agent_ledger import LedgerSnapshot, UnreadableAttempt
 from orchestrator.agent_pool import NotPlacedReason
+from orchestrator.agent_trial_receipt import TrialReceipt
 
 pytestmark = pytest.mark.medium
 
@@ -46,12 +48,13 @@ S = AttemptState
 def _status(
     hosts: AgentHosts, *attempts: AttemptRecord, health: tuple[HostHealth, ...] = (),
     unreadable: tuple[UnreadableAttempt, ...] = (), qualified: bool = True, refusal: str | None = None,
-    secs: float = 1.0,
+    secs: float = 1.0, trials: tuple[TrialReceipt, ...] = (),
 ) -> AgentHostStatus:
     latest = max((record.updated_at for record in attempts), default=NOW)
     return agent_host_status(
         hosts, LedgerSnapshot(
-            taken_at=latest + timedelta(seconds=secs), attempts=attempts, unreadable=unreadable, hosts=health),
+            taken_at=latest + timedelta(seconds=secs), attempts=attempts, unreadable=unreadable, hosts=health,
+            trials=trials),
         project_id=PROJECT, is_qualified=lambda target, role: qualified, roster_refusal=refusal)
 
 
@@ -81,6 +84,26 @@ class TestAHost:
         assert refusal is not None
         assert refusal.reason is reason
         assert refusal.detail in status.render()
+
+    @pytest.mark.parametrize('qualified', [True, False])
+    def test_that_had_a_trial_shows_what_it_proved_and_whether_it_still_does(self, qualified: bool) -> None:
+        machine = {'machine_id': f'{1:032x}', 'principal': 'df-agent'}
+        receipt = trial_receipt(**machine)
+        elsewhere = (trial_receipt(**{**machine, 'project_id': 'reify'}), trial_receipt(machine_id='f' * 32))
+        status = _status(
+            roster(laptop=host_entry('laptop')), qualified=qualified, trials=(receipt, *elsewhere))
+
+        [trial] = _host(status).trials
+        assert (trial.profile, trial.qualified_at, trial.request_id, trial.cost_usd, trial.holds) == (
+            'reviewer', NOW, str(receipt.request_id), 0.31, qualified)
+        [document] = json.loads(json.dumps(status.to_dict()))['hosts'][0]['trials']
+        assert document == {
+            'profile': 'reviewer', 'qualified_at': NOW.isoformat(), 'request_id': str(receipt.request_id),
+            'cost_usd': 0.31, 'holds': qualified}
+        [line] = [line for line in status.render().splitlines() if str(receipt.request_id) in line]
+        for fact in ('reviewer', NOW.isoformat(), '0.31'):
+            assert fact in line
+        assert ('no longer holds' in line) is not qualified
 
     def test_that_drains_or_is_revoked(self) -> None:
         running = record_in(S.RUNNING)
