@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import Any
 
 from _batch_state_scene import HoldingTreeVerifier, Running, deep_scene, red_with, running
-from _merge_lane_fakes import RestartScene, TreeKeyedRemote, TreeVerdict
+from _merge_lane_fakes import FakeClock, RestartScene, TreeKeyedRemote, TreeVerdict
 from _scene_git import git
 from _scripts_loader import load_script
 from shared.merge_chain import ChainRecordRejected, ChainRoundSettled, ChainRoundStarted
@@ -35,6 +35,8 @@ __all__ = [
     'audit_clean',
     'behind_held_head',
     'dead_base_scene',
+    'expire_chain_holds',
+    'expiring_scene',
     'lands_code',
     'merge_verify_chain_ids',
     'moving_main',
@@ -49,6 +51,7 @@ __all__ = [
 ]
 
 _EVERY_ROW = 100_000
+_HOLD_SECS = 1e7
 _EPOCH = '1970-01-01T00:00:00+00:00'
 _AUDIT = load_script('check_chain_round_records.py', '_check_chain_round_records_in_scenes')
 
@@ -158,6 +161,19 @@ def dead_base_scene(tmp_path: Path) -> RestartScene:
         tmp_path, merge_verify_breadth='scoped', merge_disjoint_skip_requires_verified_drift=False,
     )
     return moving_main(trusting, lands_code)
+
+
+def expiring_scene(tmp_path: Path) -> RestartScene:
+    """A deep scene whose chain holds expire only once ``expire_chain_holds`` moves the lane clock past them."""
+    scene = deep_scene(tmp_path)
+    deep = scene.config.merge_deep.model_copy(update={'chain_reservation_timeout_secs': _HOLD_SECS})
+    return dataclasses.replace(scene, config=scene.config.model_copy(update={'merge_deep': deep}))
+
+
+async def expire_chain_holds(run: Running, clock: FakeClock) -> None:
+    """Move *clock* past the deadline of every chain hold of an ``expiring_scene``, and wait until the lane has let go."""
+    clock.mono += 2 * _HOLD_SECS
+    await run.run.until(lambda: not run.lane.snapshot()['chain_reservations'], label='the chain holds expired')
 
 
 @dataclasses.dataclass(frozen=True)

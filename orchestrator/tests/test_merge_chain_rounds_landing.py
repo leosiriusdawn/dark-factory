@@ -15,7 +15,6 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import dataclasses
 from collections.abc import AsyncIterator, Callable
 from pathlib import Path
 from typing import Any
@@ -345,16 +344,6 @@ class TestAnExpiredReservation:
         audit_clean(scene)
 
 
-def _expiring(tmp_path: Path) -> RestartScene:
-    """A deep scene whose chain holds expire only once a test moves the lane clock past them."""
-    scene = deep_scene(tmp_path)
-    deep = scene.config.merge_deep.model_copy(update={'chain_reservation_timeout_secs': _UNTIL_TOLD})
-    return _with_config(scene, merge_deep=deep)
-
-
-_UNTIL_TOLD = 1e7
-
-
 def _awaiting_verify(run: Running, request: Any) -> bool:
     return lane_state(run.lane, request.request_id) == 'awaiting_verify'
 
@@ -657,8 +646,3 @@ class TestALostHost:
         assert (settle.outcome.value, settle.fault, settle.landed) == ('aborted', 'runner_unavailable', 0)
         assert _finals(settle) == ['restored'] * 4
         audit_clean(scene)
-
-
-def _with_config(scene: RestartScene, **fields: Any) -> RestartScene:
-    return dataclasses.replace(scene, config=scene.config.model_copy(update=fields))
-
