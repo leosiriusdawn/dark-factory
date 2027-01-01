@@ -386,9 +386,12 @@ lanes in pick order, high, docs, normal.
     `orchestrator/src/orchestrator/merge_lane/docs_landing.py::land_docs_request`
     does four things:
     - it leases the fastest free host by `verify_host_policy`
-      (`orchestrator/src/orchestrator/verify_runner.py::HostAllocator.acquire`),
+      (`orchestrator/src/orchestrator/merge_lane/inline_host.py::lease_inline_host`),
       and waits for the local host only when no host is free
-      (`HostAllocator.acquire_local_when_free`). Its docs checks run on the
+      (`orchestrator/src/orchestrator/verify_runner.py::HostAllocator.acquire_local_when_free`).
+      Under `local_last_resort` it waits for a remote while the policy
+      withholds the workstation (`OPERATIONS.md` "Which host a merge verify
+      takes"). Its docs checks run on the
       host it holds, a remote included (task 14033). While it waits,
       `get_merge_queue` shows the request as `awaiting_host`. A remote that
       gives no usable verdict (`RunnerUnavailable`) is quarantine-released and
