@@ -12,7 +12,13 @@ from typing import Any
 import httpx
 import pytest
 from _dashboard_helpers import HERMETIC_FUSED_MEMORY_URLS, enable_samplers
-from _payload_fleet import SMALL_CENSUS, TERMINAL_WINDOW_ROOT, FleetMcp, open_fleet_client
+from _payload_fleet import (
+    CENSUS,
+    SMALL_CENSUS,
+    TERMINAL_WINDOW_ROOT,
+    FleetMcp,
+    open_fleet_client,
+)
 from df_pytest_child_env import workspace_child_env
 from shared.testing_own_time import run_on_own_time
 
@@ -159,3 +165,24 @@ def test_an_unknown_root_a_route_swallows_still_fails_the_client(tmp_path: Path)
         statuses.append(served.get(curator).status_code)
 
     assert statuses == [200]
+
+
+@pytest.mark.medium
+def test_every_memory_eval_is_seeded_to_the_full_trend_window() -> None:
+    (memory_evals,) = [
+        entry for entry in load_budget_table().endpoints
+        if entry.path == '/api/v2/dashboard/memory-evals'
+    ]
+    one_run_deeper = tuple(replace(shape, runs=shape.runs + 1) for shape in CENSUS.memory_evals)
+
+    with open_fleet_client(replace(SMALL_CENSUS, memory_evals=one_run_deeper)) as served:
+        evals = served.get(memory_evals).json()['MEMORY_EVALS']['evals']
+
+    charted = {
+        row['eval_id']: (row['run_count'], row['runs_on_disk'], row['truncated']) for row in evals
+    }
+    seeded = {shape.eval_id: (shape.runs, shape.runs + 1, True) for shape in CENSUS.memory_evals}
+    assert {eval_id: charted.get(eval_id) for eval_id in seeded} == seeded, (
+        "the census's memory-eval run depth no longer equals the reader's trend cap: "
+        're-project the /memory-evals plateau and its budget'
+    )
