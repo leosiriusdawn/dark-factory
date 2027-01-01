@@ -176,7 +176,7 @@ class SessionDispatch:
             delivered = await self._deliver(record, collected, context)
             outcome = collected.manifest.outcome
             if not isinstance(outcome, Completed):
-                await self._dispatch.publisher.write_off(delivered.record)
+                await self._dispatch.publisher.write_off(delivered.record, collected)
                 await self._dispatch.publisher.settle(ref, by=Owner.WORKFLOW)
         except Exception as failure:
             raise await self._left_to_recovery(ref, failure) from failure

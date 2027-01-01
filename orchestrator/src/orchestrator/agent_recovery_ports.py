@@ -62,6 +62,9 @@ class ResultPublisher(Protocol):
         """
         ...
 
-    async def write_off(self, record: AttemptRecord) -> None:
-        """Record that what an abandoned attempt spent is unknown, unless it was charged already."""
+    async def write_off(self, record: AttemptRecord, result: CollectedAttempt | None) -> None:
+        """Record what an abandoned attempt spent, unless it was charged already.
+
+        That is unknown without a *result*, or when the provider never returned one.
+        """
         ...
