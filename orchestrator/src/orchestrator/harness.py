@@ -128,6 +128,7 @@ from orchestrator.agent_pool import AgentPool
 from orchestrator.agent_recovery import AbandonOrder, AgentRecovery, RecoveryReport
 from orchestrator.agent_recovery_escalations import AttemptEscalations
 from orchestrator.agent_review import ReviewPublisher, workspace_of_task
+from orchestrator.agent_review_trial import ReviewTrial, TrialRefused
 from orchestrator.agent_session_reaper import (
     ReapTally,
     ReapVerdict,
@@ -2857,6 +2858,8 @@ class Harness:
         root = self.config.project_root
         ledger = AgentLedger(agent_attempts_db(root), wall_time_source=lambda: self.agent_recovery_clock())
         self.agent_ledger = ledger
+        self._agent_trials: dict[tuple[str, str], str] = {}
+        """The claimant of the trial that runs now, by its host and role."""
         self.agent_pool = AgentPool(ledger, project_id=self.config.fused_memory.project_id)
         transport = AgentTransport.for_project(
             root, ledger=ledger, deployed_sha=self._deployed_sha,
@@ -2873,7 +2876,8 @@ class Harness:
         self.agent_recovery = AgentRecovery(
             ledger=ledger, transport=transport, publisher=publisher,
             live_claimants=lambda: {
-                workflow.claimant_run_id for workflow in self._slot_workflow_registry().values()},
+                *(workflow.claimant_run_id for workflow in self._slot_workflow_registry().values()),
+                *self._agent_trials.values()},
             revoked_hosts=lambda: self.agent_pool.revoked_hosts,
             escalations=AttemptEscalations(
                 queue=lambda: self._escalation_queue,
@@ -16454,6 +16458,26 @@ class Harness:
     async def abandon_agent_attempt(self, ref: RequestRef, order: AbandonOrder) -> dict[str, Any]:
         """End *ref*'s remote attempt as *order* says (escalation tool of the same name)."""
         return await _attempt_answer(self.agent_recovery.abandon(ref, order))
+
+    async def run_agent_trial(self, host: str, role: str) -> dict[str, Any]:
+        """Try *host* with one real run of *role* (escalation tool of the same name)."""
+        if (host, role) in self._agent_trials:
+            return {'error': f'a trial of {host} for {role} runs already', 'code': 'refused'}
+        if self.usage_gate is None or self.cost_store is None:
+            return {'error': 'this orchestrator has no account pool or no cost store', 'code': 'refused'}
+        trial = ReviewTrial(
+            ledger=self.agent_ledger, usage_gate=self.usage_gate, cost_store=self.cost_store, config=self.config,
+            deployed_sha=self._deployed_sha,
+            code_checkout=None if self._deployed_sha is None else resolve_code_checkout(), env=os.environ)
+        self._agent_trials[host, role] = trial.claimant
+        try:
+            return (await trial.run(host, role)).to_dict()
+        except TrialRefused as refused:
+            return {'error': str(refused), 'code': 'refused'}
+        except LedgerUnavailable as unavailable:
+            return {'error': str(unavailable), 'code': 'journal_unavailable'}
+        finally:
+            del self._agent_trials[host, role]
 
     async def clear_verify_host_quarantine(self, host: str) -> dict[str, Any]:
         """Operator clear of a benched remote verify host (task 6565, design D6).

@@ -67,6 +67,7 @@ OPS_TOOL_NAMES: frozenset[str] = frozenset({
     'release_workflow',
     'reload_config',
     'resume_scheduler',
+    'run_agent_trial',
     'unhalt_merge_queue',
 })
 """The tools :func:`register_ops_tools` registers, which ``create_server`` must be told of
@@ -120,6 +121,8 @@ class HarnessOps(Protocol):
     ) -> dict[str, Any]: ...
 
     async def abandon_agent_attempt(self, ref: RequestRef, order: AbandonOrder) -> dict[str, Any]: ...
+
+    async def run_agent_trial(self, host: str, role: str) -> dict[str, Any]: ...
 
 
 class ParkingScheduler(Protocol):
@@ -287,7 +290,7 @@ def register_ops_tools(
     scheduler: ParkingScheduler,
     git_ops: GitOps | None,
 ) -> None:
-    """Register the fourteen operator tools on *mcp*, each delegating to the port it names."""
+    """Register the fifteen operator tools on *mcp*, each delegating to the port it names."""
 
     @mcp.tool()
     async def clear_verify_host_quarantine(host: str) -> dict[str, Any]:
@@ -357,6 +360,28 @@ def register_ops_tools(
         except MalformedRequest as malformed:
             return {'error': str(malformed), 'code': MALFORMED_REQUEST}
         return await ops.abandon_agent_attempt(ref, order)
+
+    @mcp.tool()
+    async def run_agent_trial(host: str, role: str) -> dict[str, Any]:
+        """Try an agent host with one real run of *role*, which qualifies it for that role.
+
+        The CLI ``orchestrator agent-host trial`` calls this while the
+        orchestrator runs.  It reviews a small fixed change in a disposable
+        clone, spends on a real account and lands nothing.  The host's grant may
+        still be disabled.  The answer comes when the run is over, which can take
+        as long as a review.
+
+        Returns the evidence: ``{host, machine_id, role, profile, qualified,
+        detail, request_id, session_id, account, verdict, cost_usd, duration_ms,
+        transcript}``, or ``{error, code}`` when it was refused before the host
+        was contacted.
+        """
+        try:
+            filled('host', host)
+            filled('role', role)
+        except MalformedRequest as malformed:
+            return {'error': str(malformed), 'code': MALFORMED_REQUEST}
+        return await ops.run_agent_trial(host, role)
 
     @mcp.tool()
     async def release_workflow(

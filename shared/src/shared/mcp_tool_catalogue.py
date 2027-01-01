@@ -91,7 +91,7 @@ ESCALATION_TOOLS: tuple[str, ...] = (
     'get_warm_lane_status', 'halt_merge_queue', 'halt_scheduler', 'merge_cancel',
     'merge_relane', 'merge_request', 'merge_status', 'promote_to_l2', 'recover_agent_attempt',
     'release_policy_class', 'release_warm_worktree', 'release_workflow', 'reload_config',
-    'resolve_escalation_shas', 'resolve_issue', 'resume_scheduler', 'stamp_triage',
+    'resolve_escalation_shas', 'resolve_issue', 'resume_scheduler', 'run_agent_trial', 'stamp_triage',
     'unhalt_merge_queue',
 )
 
@@ -157,7 +157,7 @@ OPERATOR_ONLY: Mapping[str, str] = MappingProxyType({
     **_reasons(_ESC, _OPERATOR_LEVER, (
         'abandon_agent_attempt', 'clear_verify_host_quarantine', 'evict_workflow', 'halt_merge_queue',
         'halt_scheduler', 'merge_cancel', 'merge_relane', 'release_workflow',
-        'recover_agent_attempt', 'reload_config', 'resume_scheduler', 'unhalt_merge_queue',
+        'recover_agent_attempt', 'reload_config', 'resume_scheduler', 'run_agent_trial', 'unhalt_merge_queue',
     )),
     **_reasons(_ESC, _OPERATOR_SESSION, (
         'claim_warm_worktree', 'get_warm_lane_status', 'release_warm_worktree',

@@ -13,13 +13,15 @@ from pathlib import Path
 from typing import TYPE_CHECKING, NoReturn
 
 import click
-from shared.project_layout import agent_attempts_db
+from shared.project_layout import agent_attempts_db, runs_db
 
 from orchestrator.cli_config import pass_config
 from orchestrator.config import OrchestratorConfig
 
 if TYPE_CHECKING:
     from orchestrator.agent_recovery_control import RecoveryRequest
+    from orchestrator.agent_review_trial import TrialReport
+    from orchestrator.deployed_sha import DeployedSha
 
 
 @click.group('agent-host')
@@ -49,17 +51,12 @@ def check(host_name: str, as_json: bool, config: OrchestratorConfig) -> None:
     before the host was contacted.
     """
     from orchestrator.agent_hosts import AgentHostsError, load_agent_hosts
-    from orchestrator.deployed_sha import capture_deployed_sha, resolve_code_checkout
 
     try:
         target = load_agent_hosts(os.environ).target(host_name, config.fused_memory.project_id)
     except AgentHostsError as exc:
         _refuse(exc)
-    # The gate the check builds is this process's own code (task 6565 D1).
-    code_checkout = resolve_code_checkout()
-    deployed_sha = capture_deployed_sha(
-        code_checkout, lambda: importlib.import_module('orchestrator.agent_bootstrap'),
-    )
+    code_checkout, deployed_sha = _own_code()
     from orchestrator.agent_bootstrap import check_agent_host
 
     if code_checkout is None or deployed_sha is None:
@@ -77,6 +74,15 @@ def check(host_name: str, as_json: bool, config: OrchestratorConfig) -> None:
         if readmitted is not None:
             click.echo(f'{host_name} was benched, and ' + ('is readmitted' if readmitted else 'stays benched'))
     sys.exit(0 if report.ready else 1)
+
+
+def _own_code() -> tuple[Path | None, DeployedSha | None]:
+    """The checkout and the commit this process runs, which a host's gate is built from (task 6565 D1)."""
+    from orchestrator.deployed_sha import capture_deployed_sha, resolve_code_checkout
+
+    code_checkout = resolve_code_checkout()
+    return code_checkout, capture_deployed_sha(
+        code_checkout, lambda: importlib.import_module('orchestrator.agent_bootstrap'))
 
 
 async def _recheck_a_bench(config: OrchestratorConfig, host_name: str, refusals: tuple[str, ...]) -> bool | None:
@@ -124,6 +130,77 @@ def status(as_json: bool, config: OrchestratorConfig) -> None:
     if roster.refusal is not None:
         click.echo(f'Error: the roster cannot be used: {roster.refusal}', err=True)
         sys.exit(1)
+
+
+def run_review_trial(host_name: str, role: str, config: OrchestratorConfig) -> TrialReport:
+    """What a trial of *host_name* showed, run by whoever owns the project; raises ``RequestRefused``."""
+    from orchestrator.agent_owner_request import RequestRefused, ask_owner
+    from orchestrator.agent_review_trial import TrialReport
+    from orchestrator.project_lock import ProjectLocked, hold_project_lock
+
+    try:
+        with hold_project_lock(config.project_root):
+            return asyncio.run(_try_here(host_name, role, config))
+    except ProjectLocked as locked:
+        answer = ask_owner(
+            config.escalation, locked, 'run_agent_trial', {'host': host_name, 'role': role},
+            timeout_secs=config.absolute_cap_secs(role) + _TRIAL_OVERHEAD_SECS)
+    try:
+        return TrialReport(**answer)
+    except TypeError as unknown:
+        raise RequestRefused(f'run_agent_trial was answered with something else than a report: {unknown}') from unknown
+
+
+_TRIAL_OVERHEAD_SECS = 1800.0
+"""For everything of a trial but its run: the preflight, the transfers, and a second account after a cap."""
+
+
+async def _try_here(host_name: str, role: str, config: OrchestratorConfig) -> TrialReport:
+    from shared.cost_store import CostStore
+    from shared.usage_gate import UsageGate
+
+    from orchestrator.agent_ledger import AgentLedger, LedgerUnavailable
+    from orchestrator.agent_owner_request import RequestRefused
+    from orchestrator.agent_review_trial import ReviewTrial, TrialRefused
+
+    code_checkout, deployed_sha = _own_code()
+    async with CostStore(runs_db(config.project_root)) as cost_store:
+        gate = UsageGate(config.usage_cap, cost_store=cost_store)
+        try:
+            return await ReviewTrial(
+                ledger=AgentLedger(agent_attempts_db(config.project_root)), usage_gate=gate, cost_store=cost_store,
+                config=config, deployed_sha=deployed_sha, code_checkout=code_checkout, env=os.environ,
+            ).run(host_name, role)
+        except (TrialRefused, LedgerUnavailable) as refused:
+            raise RequestRefused(str(refused)) from refused
+        finally:
+            await gate.shutdown()
+
+
+@agent_host_cli.command('trial')
+@click.option('--host', 'host_name', required=True, help='The host, as agent-hosts.yaml names it')
+@click.option('--role', required=True, help='The role it is tried for, which its grant has to list')
+@click.option('--json', 'as_json', is_flag=True, help='Print the evidence as one JSON document')
+@pass_config()
+def trial(host_name: str, role: str, as_json: bool, config: OrchestratorConfig) -> None:
+    """Qualify a host for a role with one real run there.
+
+    Reviews a small fixed change in a disposable clone of the project, so
+    nothing lands, and spends on a real account.  The grant may still be
+    disabled.  Asks the running orchestrator, or does it here while that is
+    stopped.
+
+    Exit 0 when the host is qualified, 1 when it is not, 2 when refused before
+    the host was contacted.
+    """
+    from orchestrator.agent_owner_request import RequestRefused
+
+    try:
+        report = run_review_trial(host_name, role, config)
+    except RequestRefused as refused:
+        _refuse(refused)
+    click.echo(json.dumps(report.to_dict(), indent=2) if as_json else report.render())
+    sys.exit(0 if report.qualified else 1)
 
 
 _DEFAULT_REASON = 'asked for on the command line'

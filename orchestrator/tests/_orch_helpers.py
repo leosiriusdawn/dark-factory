@@ -1413,6 +1413,7 @@ def _give_idle_agent_workers(h: Harness) -> None:
     nowhere = Path('/nonexistent/df-project')
     ledger = AgentLedger(nowhere / 'agent_attempts.db')
     h.agent_ledger = ledger
+    h._agent_trials = {}
     # None, as for a workflow without a dispatch: every attempt runs here.
     h.agent_dispatch = cast(AgentDispatch, None)
     h.agent_pool = AgentPool(ledger, project_id='test')

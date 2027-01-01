@@ -61,7 +61,7 @@
       ],
       [
         "--config PATH",
-        "Path to orchestrator config YAML (REQUIRED unless ORCH_CONFIG_PATH is set). Selects the target project \u2014 sets project_root and fused_memory.project_id."
+        "Path to orchestrator config YAML (REQUIRED unless ORCH_CONFIG_PATH is set). Selects the target project — sets project_root and fused_memory.project_id."
       ],
       [
         "--help",
@@ -82,7 +82,7 @@
       ],
       [
         "--config PATH",
-        "Path to orchestrator config YAML (REQUIRED unless ORCH_CONFIG_PATH is set). Selects the target project \u2014 sets project_root and fused_memory.project_id."
+        "Path to orchestrator config YAML (REQUIRED unless ORCH_CONFIG_PATH is set). Selects the target project — sets project_root and fused_memory.project_id."
       ],
       [
         "--help",
@@ -111,7 +111,7 @@
       ],
       [
         "--config PATH",
-        "Path to orchestrator config YAML (REQUIRED unless ORCH_CONFIG_PATH is set). Selects the target project \u2014 sets project_root and fused_memory.project_id."
+        "Path to orchestrator config YAML (REQUIRED unless ORCH_CONFIG_PATH is set). Selects the target project — sets project_root and fused_memory.project_id."
       ],
       [
         "--help",
@@ -128,7 +128,7 @@
       ],
       [
         "--config PATH",
-        "Path to orchestrator config YAML (REQUIRED unless ORCH_CONFIG_PATH is set). Selects the target project \u2014 sets project_root and fused_memory.project_id."
+        "Path to orchestrator config YAML (REQUIRED unless ORCH_CONFIG_PATH is set). Selects the target project — sets project_root and fused_memory.project_id."
       ],
       [
         "--help",
@@ -136,6 +136,31 @@
       ]
     ],
     "usage": "[OPTIONS]"
+  },
+  "agent-host trial": {
+    "usage": "[OPTIONS]",
+    "options": [
+      [
+        "--host TEXT",
+        "The host, as agent-hosts.yaml names it  [required]"
+      ],
+      [
+        "--role TEXT",
+        "The role it is tried for, which its grant has to list  [required]"
+      ],
+      [
+        "--json",
+        "Print the evidence as one JSON document"
+      ],
+      [
+        "--config PATH",
+        "Path to orchestrator config YAML (REQUIRED unless ORCH_CONFIG_PATH is set). Selects the target project — sets project_root and fused_memory.project_id."
+      ],
+      [
+        "--help",
+        "Show this message and exit."
+      ]
+    ]
   },
   "cancel-verify": {
     "options": [
@@ -145,7 +170,7 @@
       ],
       [
         "--config PATH",
-        "Path to orchestrator config YAML (REQUIRED unless ORCH_CONFIG_PATH is set). Selects the target project \u2014 determines worktree_base for the pgid-file lookup."
+        "Path to orchestrator config YAML (REQUIRED unless ORCH_CONFIG_PATH is set). Selects the target project — determines worktree_base for the pgid-file lookup."
       ],
       [
         "--help",
@@ -188,7 +213,7 @@
       ],
       [
         "--matrix",
-        "Run full eval matrix (all tasks \u00d7 all configs)"
+        "Run full eval matrix (all tasks × all configs)"
       ],
       [
         "--judge",
@@ -200,7 +225,7 @@
       ],
       [
         "--config PATH",
-        "Path to orchestrator config YAML (REQUIRED unless ORCH_CONFIG_PATH is set). Selects the target project \u2014 sets project_root and fused_memory.project_id."
+        "Path to orchestrator config YAML (REQUIRED unless ORCH_CONFIG_PATH is set). Selects the target project — sets project_root and fused_memory.project_id."
       ],
       [
         "--max-parallel INTEGER",
@@ -306,7 +331,7 @@
       ],
       [
         "--audit",
-        "Also run the corpus audit (band + per-fixture completeness) over ONE cohort; exits non-zero on any audit failure. Scopes to --cohort when given, else defaults to the revival-zeta band cohort \u2014 so a bare --audit never flags the retained legacy fixtures (band overflow / unpinned branches) as failures."
+        "Also run the corpus audit (band + per-fixture completeness) over ONE cohort; exits non-zero on any audit failure. Scopes to --cohort when given, else defaults to the revival-zeta band cohort — so a bare --audit never flags the retained legacy fixtures (band overflow / unpinned branches) as failures."
       ],
       [
         "--help",
@@ -579,7 +604,7 @@
     "options": [
       [
         "--config PATH",
-        "Path to orchestrator config YAML (REQUIRED unless ORCH_CONFIG_PATH is set). Selects the target project \u2014 sets project_root and fused_memory.project_id."
+        "Path to orchestrator config YAML (REQUIRED unless ORCH_CONFIG_PATH is set). Selects the target project — sets project_root and fused_memory.project_id."
       ],
       [
         "--help",
@@ -592,7 +617,7 @@
     "options": [
       [
         "--config PATH",
-        "Path to orchestrator config YAML (REQUIRED unless ORCH_CONFIG_PATH is set). Selects the target project \u2014 sets project_root and fused_memory.project_id."
+        "Path to orchestrator config YAML (REQUIRED unless ORCH_CONFIG_PATH is set). Selects the target project — sets project_root and fused_memory.project_id."
       ],
       [
         "--ruling TEXT",
@@ -622,7 +647,7 @@
       ],
       [
         "--config PATH",
-        "Path to orchestrator config YAML (REQUIRED unless ORCH_CONFIG_PATH is set). Selects the target project \u2014 sets project_root and fused_memory.project_id."
+        "Path to orchestrator config YAML (REQUIRED unless ORCH_CONFIG_PATH is set). Selects the target project — sets project_root and fused_memory.project_id."
       ],
       [
         "--help",
@@ -656,7 +681,7 @@
       ],
       [
         "--config PATH",
-        "Path to orchestrator config YAML (REQUIRED unless ORCH_CONFIG_PATH is set). Selects the target project \u2014 sets project_root and fused_memory.project_id."
+        "Path to orchestrator config YAML (REQUIRED unless ORCH_CONFIG_PATH is set). Selects the target project — sets project_root and fused_memory.project_id."
       ],
       [
         "--help",
@@ -673,7 +698,7 @@
       ],
       [
         "--config PATH",
-        "Path to orchestrator config YAML (REQUIRED unless ORCH_CONFIG_PATH is set). Selects the target project \u2014 sets project_root and fused_memory.project_id."
+        "Path to orchestrator config YAML (REQUIRED unless ORCH_CONFIG_PATH is set). Selects the target project — sets project_root and fused_memory.project_id."
       ],
       [
         "--help",
@@ -695,7 +720,7 @@
     "options": [
       [
         "--config PATH",
-        "Path to orchestrator config YAML (REQUIRED unless ORCH_CONFIG_PATH is set). Selects the target project \u2014 sets project_root and fused_memory.project_id."
+        "Path to orchestrator config YAML (REQUIRED unless ORCH_CONFIG_PATH is set). Selects the target project — sets project_root and fused_memory.project_id."
       ],
       [
         "--help",
@@ -708,7 +733,7 @@
     "options": [
       [
         "--config PATH",
-        "Path to orchestrator config YAML (REQUIRED unless ORCH_CONFIG_PATH is set). Selects the target project \u2014 sets project_root and fused_memory.project_id."
+        "Path to orchestrator config YAML (REQUIRED unless ORCH_CONFIG_PATH is set). Selects the target project — sets project_root and fused_memory.project_id."
       ],
       [
         "--help",
@@ -721,7 +746,7 @@
     "options": [
       [
         "--config PATH",
-        "Path to orchestrator config YAML (REQUIRED unless ORCH_CONFIG_PATH is set). Selects the target project \u2014 sets project_root and fused_memory.project_id."
+        "Path to orchestrator config YAML (REQUIRED unless ORCH_CONFIG_PATH is set). Selects the target project — sets project_root and fused_memory.project_id."
       ],
       [
         "--help",
@@ -738,7 +763,7 @@
       ],
       [
         "--config PATH",
-        "Path to orchestrator config YAML (REQUIRED unless ORCH_CONFIG_PATH is set). Selects the target project \u2014 sets project_root and fused_memory.project_id."
+        "Path to orchestrator config YAML (REQUIRED unless ORCH_CONFIG_PATH is set). Selects the target project — sets project_root and fused_memory.project_id."
       ],
       [
         "--help",
@@ -755,7 +780,7 @@
       ],
       [
         "--config PATH",
-        "Path to orchestrator config YAML (REQUIRED unless ORCH_CONFIG_PATH is set). Selects the target project \u2014 sets project_root and fused_memory.project_id."
+        "Path to orchestrator config YAML (REQUIRED unless ORCH_CONFIG_PATH is set). Selects the target project — sets project_root and fused_memory.project_id."
       ],
       [
         "--help",
@@ -777,7 +802,7 @@
     "options": [
       [
         "--config PATH",
-        "Path to orchestrator config YAML (REQUIRED unless ORCH_CONFIG_PATH is set). Selects the target project \u2014 sets project_root and fused_memory.project_id."
+        "Path to orchestrator config YAML (REQUIRED unless ORCH_CONFIG_PATH is set). Selects the target project — sets project_root and fused_memory.project_id."
       ],
       [
         "--tip TEXT",
@@ -807,7 +832,7 @@
     "options": [
       [
         "--config PATH",
-        "Path to orchestrator config YAML (REQUIRED unless ORCH_CONFIG_PATH is set). Selects the target project \u2014 sets project_root and fused_memory.project_id."
+        "Path to orchestrator config YAML (REQUIRED unless ORCH_CONFIG_PATH is set). Selects the target project — sets project_root and fused_memory.project_id."
       ],
       [
         "--models TEXT",
@@ -819,7 +844,7 @@
       ],
       [
         "--budget-usd FLOAT",
-        "Per-invocation USD ceiling for each probe turn (default: routing.DEFAULT_PROBE_BUDGET_USD). Must be at least the invocation cost floor (shared.claude_argv.INVOCATION_COST_FLOOR_USD) \u2014 a lower value is rejected before any probe runs \u2014 and must exceed one turn of the most expensive probed model: undershooting that reports budget_too_low, not unavailability."
+        "Per-invocation USD ceiling for each probe turn (default: routing.DEFAULT_PROBE_BUDGET_USD). Must be at least the invocation cost floor (shared.claude_argv.INVOCATION_COST_FLOOR_USD) — a lower value is rejected before any probe runs — and must exceed one turn of the most expensive probed model: undershooting that reports budget_too_low, not unavailability."
       ],
       [
         "--help",
@@ -849,7 +874,7 @@
       ],
       [
         "--config PATH",
-        "Path to orchestrator config YAML (REQUIRED unless ORCH_CONFIG_PATH is set). Selects the target project \u2014 sets project_root and fused_memory.project_id."
+        "Path to orchestrator config YAML (REQUIRED unless ORCH_CONFIG_PATH is set). Selects the target project — sets project_root and fused_memory.project_id."
       ],
       [
         "--dry-run",
@@ -878,7 +903,7 @@
     "options": [
       [
         "--config PATH",
-        "Path to orchestrator config YAML (REQUIRED unless ORCH_CONFIG_PATH is set). Selects the target project \u2014 sets project_root and fused_memory.project_id."
+        "Path to orchestrator config YAML (REQUIRED unless ORCH_CONFIG_PATH is set). Selects the target project — sets project_root and fused_memory.project_id."
       ],
       [
         "--help",
@@ -1044,11 +1069,11 @@
       ],
       [
         "--check",
-        "Run no report: answer whether the newest report run measured every section and its filing is done (predicate \u03c0R), reading the records of the current directory's main checkout."
+        "Run no report: answer whether the newest report run measured every section and its filing is done (predicate πR), reading the records of the current directory's main checkout."
       ],
       [
         "--capstone-check",
-        "Run no report: answer whether the capstone is due, 14 days and 10 usable observed passes since its anchor (predicate \u03c0C), reading the current directory's main checkout."
+        "Run no report: answer whether the capstone is due, 14 days and 10 usable observed passes since its anchor (predicate πC), reading the current directory's main checkout."
       ],
       [
         "--help",
@@ -1061,7 +1086,7 @@
     "options": [
       [
         "--config PATH",
-        "Path to orchestrator config YAML (REQUIRED unless ORCH_CONFIG_PATH is set). Selects the target project \u2014 sets project_root and fused_memory.project_id."
+        "Path to orchestrator config YAML (REQUIRED unless ORCH_CONFIG_PATH is set). Selects the target project — sets project_root and fused_memory.project_id."
       ],
       [
         "--help",
@@ -1083,7 +1108,7 @@
     "options": [
       [
         "--config PATH",
-        "Path to orchestrator config YAML (REQUIRED unless ORCH_CONFIG_PATH is set). Selects the target project \u2014 sets project_root and fused_memory.project_id."
+        "Path to orchestrator config YAML (REQUIRED unless ORCH_CONFIG_PATH is set). Selects the target project — sets project_root and fused_memory.project_id."
       ],
       [
         "--json",
@@ -1116,7 +1141,7 @@
       ],
       [
         "--config PATH",
-        "Path to orchestrator config YAML (REQUIRED unless ORCH_CONFIG_PATH is set). Selects the target project \u2014 sets project_root and fused_memory.project_id."
+        "Path to orchestrator config YAML (REQUIRED unless ORCH_CONFIG_PATH is set). Selects the target project — sets project_root and fused_memory.project_id."
       ],
       [
         "--help",
@@ -1138,7 +1163,7 @@
     "options": [
       [
         "--config PATH",
-        "Path to orchestrator config YAML (REQUIRED unless ORCH_CONFIG_PATH is set). Selects the target project \u2014 sets project_root and fused_memory.project_id."
+        "Path to orchestrator config YAML (REQUIRED unless ORCH_CONFIG_PATH is set). Selects the target project — sets project_root and fused_memory.project_id."
       ],
       [
         "--help",
@@ -1151,7 +1176,7 @@
     "options": [
       [
         "--config PATH",
-        "Path to orchestrator config YAML (REQUIRED unless ORCH_CONFIG_PATH is set). Selects the target project \u2014 sets project_root and fused_memory.project_id."
+        "Path to orchestrator config YAML (REQUIRED unless ORCH_CONFIG_PATH is set). Selects the target project — sets project_root and fused_memory.project_id."
       ],
       [
         "--help",
@@ -1172,11 +1197,11 @@
       ],
       [
         "--config PATH",
-        "Path to orchestrator config YAML (REQUIRED unless ORCH_CONFIG_PATH is set). Selects the target project \u2014 sets project_root and fused_memory.project_id."
+        "Path to orchestrator config YAML (REQUIRED unless ORCH_CONFIG_PATH is set). Selects the target project — sets project_root and fused_memory.project_id."
       ],
       [
         "--request-id TEXT",
-        "Optional request ID for cancellation support (task 1732 \u03b1).  When provided: joins a new process group via setsid, writes the pgid to <worktree_base>/.merge_verify_pgids/<request-id> at startup, and removes it on exit (normal or exceptional).  A concurrent ``orchestrator cancel-verify --request-id X`` can then kill the entire descendant tree (including start_new_session build escapes).  Absent \u2192 today's exact behavior, back-compat.  RemoteRunner wiring is deferred to tasks \u03b2/\u03b3."
+        "Optional request ID for cancellation support (task 1732 α).  When provided: joins a new process group via setsid, writes the pgid to <worktree_base>/.merge_verify_pgids/<request-id> at startup, and removes it on exit (normal or exceptional).  A concurrent ``orchestrator cancel-verify --request-id X`` can then kill the entire descendant tree (including start_new_session build escapes).  Absent → today's exact behavior, back-compat.  RemoteRunner wiring is deferred to tasks β/γ."
       ],
       [
         "--min-free-disk-bytes INTEGER RANGE",
@@ -1201,7 +1226,7 @@
       ],
       [
         "--config PATH",
-        "Path to orchestrator config YAML (REQUIRED unless ORCH_CONFIG_PATH is set). Selects the target project \u2014 sets project_root and fused_memory.project_id."
+        "Path to orchestrator config YAML (REQUIRED unless ORCH_CONFIG_PATH is set). Selects the target project — sets project_root and fused_memory.project_id."
       ],
       [
         "--request-id TEXT",

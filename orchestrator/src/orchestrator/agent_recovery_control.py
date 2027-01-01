@@ -16,13 +16,13 @@ from typing import Final, TypeAlias
 
 from escalation.queue import EscalationQueue
 from shared.cost_store import CostStore
-from shared.mcp_session import McpCallError, SyncMcpSession
 from shared.project_layout import agent_attempts_db, escalation_queue_dir, runs_db
 from shared.transcript_archive import resolve_archive_root
 
 from orchestrator.agent_attempt_state import LeasePolicy, LeaseRefused
 from orchestrator.agent_charges import AttemptCharges
 from orchestrator.agent_ledger import AgentLedger, LedgerUnavailable
+from orchestrator.agent_owner_request import RequestRefused, ask_owner
 from orchestrator.agent_protocol import RequestRef
 from orchestrator.agent_recovery import AbandonOrder, AgentRecovery, RecoveryReport
 from orchestrator.agent_recovery_escalations import AttemptEscalations
@@ -30,7 +30,6 @@ from orchestrator.agent_recovery_requests import abandon_arguments
 from orchestrator.agent_review import ReviewPublisher, workspace_of_task
 from orchestrator.agent_transport import AgentTransport
 from orchestrator.config import EscalationConfig, OrchestratorConfig
-from orchestrator.mcp_lifecycle import escalation_mcp_url
 from orchestrator.project_lock import ProjectLocked, hold_project_lock
 
 __all__ = ['AbandonRequest', 'RecoverRequest', 'RequestRefused', 'carry_out']
@@ -53,10 +52,6 @@ class AbandonRequest:
 
 
 RecoveryRequest: TypeAlias = RecoverRequest | AbandonRequest
-
-
-class RequestRefused(Exception):
-    """The request was not carried out, and the message says why."""
 
 
 def carry_out(request: RecoveryRequest, config: OrchestratorConfig) -> RecoveryReport:
@@ -107,24 +102,14 @@ def _recovery_of_a_stopped_project(config: OrchestratorConfig, cost_store: CostS
 
 
 def _ask(request: RecoveryRequest, escalation: EscalationConfig, locked: ProjectLocked) -> RecoveryReport:
-    url = escalation_mcp_url(escalation)
     identity = {'request_id': str(request.ref.request_id), 'generation': request.ref.generation}
     match request:
         case RecoverRequest(operator=operator, reason=reason):
             tool, arguments = 'recover_agent_attempt', {'operator': operator, 'reason': reason}
         case AbandonRequest(order=order):
             tool, arguments = 'abandon_agent_attempt', abandon_arguments(order)
-    server = url.removesuffix('/mcp')  # The session adds the path itself.
-    try:
-        with SyncMcpSession(server, client_name='orchestrator-agent-host', timeout=_ANSWER_TIMEOUT_SECS) as session:
-            answer = session.call_tool(tool, {**identity, **arguments})
-    except McpCallError as unanswered:
-        raise RequestRefused(
-            f'the project is owned by another process ({locked}), and its MCP server at {url} '
-            f'did not carry the request out: {unanswered}') from unanswered
-    if 'error' in answer:
-        raise RequestRefused(f'{answer.get("code")}: {answer["error"]}')
+    answer = ask_owner(escalation, locked, tool, {**identity, **arguments}, timeout_secs=_ANSWER_TIMEOUT_SECS)
     try:
         return RecoveryReport(**answer)
     except TypeError as unknown:
-        raise RequestRefused(f'{url} answered {tool} with something else than a report: {unknown}') from unknown
+        raise RequestRefused(f'{tool} was answered with something else than a report: {unknown}') from unknown

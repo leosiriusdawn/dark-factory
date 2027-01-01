@@ -10,6 +10,11 @@
 #
 # scripts/deploy/provision_agent_host.sh prepares a host from it, and
 # `orchestrator agent-host check --host NAME` reports whether the host is ready.
+# `orchestrator agent-host trial --host NAME --role reviewer_comprehensive` then
+# proves it with one real review in a disposable clone, which may run while the
+# grant is disabled and spends on a real account. Nothing is placed there without
+# that evidence, which lapses when the machine, its login, the agent protocol,
+# the claude CLI's version or the approved files change.
 # A host named only in verify-hosts.yaml is never an agent host, and the two
 # files may not name the same ssh_host: a verify login holds no credential.
 #

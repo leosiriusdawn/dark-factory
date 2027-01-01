@@ -66,6 +66,7 @@ MUTATION_CLASSES: Mapping[str, str] = MappingProxyType({
     f'{_ESC}release_workflow': 'workflow_release',
     f'{_ESC}recover_agent_attempt': 'workflow_release',
     f'{_ESC}abandon_agent_attempt': 'workflow_release',
+    f'{_ESC}run_agent_trial': 'scheduler',
     f'{_ESC}claim_warm_worktree': 'warm_worktree',
     f'{_ESC}release_warm_worktree': 'warm_worktree',
     f'{_ESC}resolve_issue': 'escalation_resolve',
