@@ -16,6 +16,7 @@ from __future__ import annotations
 import asyncio
 import time
 import types
+import uuid
 from dataclasses import replace
 from enum import StrEnum
 from pathlib import Path
@@ -44,6 +45,9 @@ from shared.tool_description_budget import (
 )
 from shared.uuid_prefix_guard import UuidPrefixGuardMiddleware
 
+from orchestrator.agent_attempt_state import EffectOutcome, Termination, TerminationKind
+from orchestrator.agent_protocol import RequestRef
+from orchestrator.agent_recovery import AbandonOrder
 from orchestrator.attempt_register import AttemptOrigin, AttemptRegister
 from orchestrator.config import GitConfig, load_config
 from orchestrator.event_store import EventStore
@@ -75,6 +79,8 @@ EXPECTED_OPS_TOOLS = frozenset({
     'resume_scheduler',
     'reload_config',
     'clear_verify_host_quarantine',
+    'recover_agent_attempt',
+    'abandon_agent_attempt',
     'get_task_runtime_state',
     'claim_warm_worktree',
     'release_warm_worktree',
@@ -275,6 +281,7 @@ def test_polling_slots_delegate_is_active_and_cancel() -> None:
 
 OPS_TOOLS_BUDGET = DescriptionBudget(
     tools=MappingProxyType({
+        'abandon_agent_attempt': 1500,
         'claim_warm_worktree': 1500,
         'clear_verify_host_quarantine': 750,
         'get_merge_halt_status': 1000,
@@ -282,6 +289,7 @@ OPS_TOOLS_BUDGET = DescriptionBudget(
         'get_warm_lane_status': 750,
         'halt_merge_queue': 750,
         'halt_scheduler': 1000,
+        'recover_agent_attempt': 1000,
         'release_warm_worktree': 2000,
         'release_workflow': 2250,
         'reload_config': 1250,
@@ -1408,6 +1416,72 @@ async def test_the_tool_hands_the_host_to_the_orchestrator_and_returns_its_outco
 
     assert result == outcome
     assert harness.cleared == ['laptop']
+
+
+# ---------------------------------------------------------------------------
+# recover_agent_attempt / abandon_agent_attempt: the arguments are parsed here,
+# and what an attempt may do next is test_agent_recovery.py's.
+# ---------------------------------------------------------------------------
+
+_REQUEST = '0f0e0d0c-0b0a-4908-8706-050403020100'
+_ATTEMPT = {'request_id': _REQUEST, 'generation': 3, 'operator': 'leo', 'reason': 'the disk died'}
+_LOSS = {**_ATTEMPT, 'loss': 'one review'}
+_PROOF = {'termination_kind': 'host_isolated', 'termination_evidence': 'powered off'}
+
+
+class _FakeRecovery:
+    def __init__(self) -> None:
+        self.asked: list[tuple[Any, ...]] = []
+
+    async def recover(self, ref: RequestRef, *, operator: str, reason: str) -> dict[str, Any]:
+        self.asked.append((ref, operator, reason))
+        return {'resolved': True}
+
+    async def abandon(self, ref: RequestRef, order: AbandonOrder) -> dict[str, Any]:
+        self.asked.append((ref, order))
+        return {'resolved': True}
+
+
+@pytest.mark.asyncio
+class TestTheAgentAttemptTools:
+    async def _call(self, queue: EscalationQueue, tool: str, **arguments: Any) -> tuple[dict[str, Any], list[tuple[Any, ...]]]:
+        recovery = _FakeRecovery()
+        ops = StubHarnessOps(recover_agent_attempt=recovery.recover, abandon_agent_attempt=recovery.abandon)
+        return await call_tool(dark_factory_server(queue, ops=ops), tool, **arguments), recovery.asked
+
+    async def test_recover_hands_the_exact_request_on(self, queue: EscalationQueue) -> None:
+        answer, asked = await self._call(queue, 'recover_agent_attempt', **_ATTEMPT)
+        assert answer == {'resolved': True}
+        assert asked == [(RequestRef(request_id=uuid.UUID(_REQUEST), generation=3), 'leo', 'the disk died')]
+
+    async def test_abandon_hands_the_whole_order_on(self, queue: EscalationQueue) -> None:
+        answer, asked = await self._call(
+            queue, 'abandon_agent_attempt', **_LOSS, **_PROOF, effects={'call-1': 'not_applied'}, discard_copy=True)
+        assert answer == {'resolved': True}
+        [(ref, order)] = asked
+        assert ref.generation == 3
+        assert order == AbandonOrder(
+            operator='leo', reason='the disk died', loss='one review',
+            termination=Termination(kind=TerminationKind.HOST_ISOLATED, evidence='powered off'),
+            effects={'call-1': EffectOutcome.NOT_APPLIED}, discard_copy=True)
+
+    @pytest.mark.parametrize(('tool', 'arguments', 'named'), [
+        ('recover_agent_attempt', {**_ATTEMPT, 'request_id': '0f0e'}, 'request_id'),
+        ('recover_agent_attempt', {**_ATTEMPT, 'generation': 0}, 'generation'),
+        ('recover_agent_attempt', {**_ATTEMPT, 'operator': ' '}, 'operator'),
+        ('abandon_agent_attempt', {**_LOSS, **_PROOF, 'loss': ''}, 'loss'),
+        ('abandon_agent_attempt', {**_LOSS, **_PROOF, 'termination_kind': 'vanished'}, 'termination_kind'),
+        ('abandon_agent_attempt', {**_LOSS, 'termination_kind': 'host_isolated'}, 'termination_evidence'),
+        ('abandon_agent_attempt', {**_LOSS, 'termination_evidence': 'powered off'}, 'termination_kind'),
+        ('abandon_agent_attempt', {**_LOSS, **_PROOF, 'effects': {'call-1': 'maybe'}}, 'effects'),
+    ])
+    async def test_a_malformed_argument_is_named_and_nothing_is_asked(
+        self, queue: EscalationQueue, tool: str, arguments: dict[str, Any], named: str,
+    ) -> None:
+        answer, asked = await self._call(queue, tool, **arguments)
+        assert named in answer['error']
+        assert answer['code'] == 'malformed_request'
+        assert asked == []
 
 
 # ---------------------------------------------------------------------------

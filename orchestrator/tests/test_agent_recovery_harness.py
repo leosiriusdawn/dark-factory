@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import json
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -43,11 +44,14 @@ from orchestrator.agent_attempt_state import (
     Owner,
     StartConfirmed,
     StartIntended,
+    Termination,
+    TerminationKind,
 )
 from orchestrator.agent_host_ssh import host_binding
 from orchestrator.agent_hosts import AgentHostTarget, load_agent_hosts
 from orchestrator.agent_ledger import AgentLedger
 from orchestrator.agent_pool import NotPlaced, NotPlacedReason
+from orchestrator.agent_recovery import AbandonOrder
 from orchestrator.artifacts import AgentSession
 from orchestrator.event_store import EventStore
 from orchestrator.git_ops import WorktreeInfo
@@ -512,3 +516,28 @@ class TestReloadingTheConfig:
         report = await h.reload_config()
         assert str(site.journal) in report['agent_hosts']['journal_fault']
         assert report['reloaded'] is True
+
+
+class TestAnOperatorsRequest:
+    async def test_is_answered_with_the_report_or_the_refusal(self, site: _Site) -> None:
+        left = await site.running()
+        site.unreachable()
+        h = await site.started()
+
+        report = await h.recover_agent_attempt(left.ref, operator='leo', reason='try it')
+        assert (report['task_id'], report['resolved'], report['state']) == ('42', False, 'reconciling')
+
+        stale = left.ref.model_copy(update={'generation': 9})
+        refused = await h.recover_agent_attempt(stale, operator='leo', reason='try it')
+        assert refused == {'error': refused['error'], 'code': 'stale_generation'}
+
+        order = AbandonOrder(operator='leo', reason='the disk died', loss='one review')
+        assert (await h.abandon_agent_attempt(left.ref, order))['code'] == 'unproven'
+        proof = Termination(kind=TerminationKind.HOST_ISOLATED, evidence='wiped')
+        given_up = await h.abandon_agent_attempt(left.ref, dataclasses.replace(order, termination=proof))
+        assert (given_up['resolved'], given_up['state']) == (True, 'abandoned')
+
+        site.corrupt()
+        unavailable = await h.recover_agent_attempt(left.ref, operator='leo', reason='try it')
+        assert unavailable['code'] == 'journal_unavailable'
+        assert str(site.journal) in unavailable['error']
