@@ -47,6 +47,7 @@ from orchestrator.event_store import EventStore, EventType
 from orchestrator.git_ops import GitOps, MergeVerifyLeaseContended
 from orchestrator.merge_lane import remerge_base, tested_tree
 from orchestrator.merge_lane.batch_state import EntryVerdict
+from orchestrator.merge_lane.chain_rounds import ChainRounds
 from orchestrator.merge_lane.dead_base_ledger import DeadBaseSite, VoidPoint
 from orchestrator.merge_lane.dispatch_ports import (
     ChainPlanning,
@@ -310,7 +311,7 @@ class _Ports:
             decide_successor_base=self._decide_successor_base,
             note_verdict=self._note_verdict,
             send_alone=lambda rid: self.record('send_alone', rid),
-            end_chain_reservation=lambda rid: self.record('end_chain_reservation', rid),
+            end_chain_reservation=lambda rid, chain_id: self.record('end_chain_reservation', rid, chain_id),
         )
 
     def permits(self) -> SpeculationPermits:
@@ -424,10 +425,11 @@ class _Scene:
     ) -> VerifyDispatcher:
         background: set[asyncio.Task[Any]] = set()
         ports = self.ports
+        clock = FakeClock() if clock is None else clock
         dispatcher = kind(
             git_ops=lambda: self.git_ops,
             host_allocator=lambda config: cast(Any, self.hosts),
-            clock=FakeClock() if clock is None else clock,
+            clock=clock,
             verifier=verifier,
             halt=self.halt,
             lane_context=LaneVerifyContext(
@@ -457,6 +459,7 @@ class _Scene:
             worktrees=ports.worktrees(),
             contention=ports.contention(),
             timing=lane_timing(),
+            chain_rounds=ChainRounds(lambda *record: None, clock, retry_verifies=0),
         )
         dispatcher.VERIFY_ABANDON_POLL_SECS = 0.02
         return dispatcher
@@ -1194,7 +1197,7 @@ class TestDispatch:
 
         assert scene.hosts.released == scene.hosts.acquired != []
         assert scene.ports.calls[-2:] == [
-            ('end_chain_reservation', item.request.request_id), ('release_permit',),
+            ('end_chain_reservation', item.request.request_id, None), ('release_permit',),
         ]
 
     async def test_a_launch_raising_after_a_remerge_discards_the_unlaunched_replacement(

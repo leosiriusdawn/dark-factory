@@ -95,6 +95,10 @@ ENTRIES: Entries = (
     *_held('batch_state.py', 'BatchStateViolation', ('invariant',), VALUE),
     *_held('batch_state.py', '_RebuildFailed', ('reason',), VALUE),
     *_held('branch_range.py', 'RestorationProbe', ('_blobs', '_checkout', '_head', '_paths', '_revs'), CALL),
+    *_held('chain_rounds.py', 'ChainRounds', ('_sink', '_clock', '_retry_verifies'), WIRED),
+    *_held('chain_rounds.py', 'ChainRounds', ('_open',), NotSchedulingState(
+        'the round ledger is observability that changes no pick, batch, hold or verify (INV-15, '
+        'plans/merge-chain-visibility-prd.md D29); a restart leaves its open rounds\' started records unsettled')),
     *_held('chain_reservation.py', 'ChainReservations', ('_monotonic', '_on_release'), WIRED),
     *_held('chain_reservation.py', 'ChainReservations', ('_by_owner', '_owner_of_link'), CHAINS),
     *_held('content_relation.py', 'ContentUnclassifiable', ('new_tip', 'old_tip', 'stderr', 'target'), VALUE),
@@ -145,7 +149,7 @@ ENTRIES: Entries = (
     *_held('host_quarantine.py', 'HostQuarantine', ('_gate_reaper_watch',), COMPONENT),
     *_held('inflight_verify.py', 'InflightVerifyCounters', ('_dead_verify_aborts', '_verify_attempts'), VERIFY_COUNTS),
     *_held('inflight_verify.py', 'InflightVerifyRun', (
-        '_call', '_chain', '_chain_adopting', '_chain_build_ms', '_chain_item_wt_dropped',
+        '_call', '_chain', '_chain_adopting', '_chain_build_ms', '_chain_id', '_chain_item_wt_dropped',
         '_chain_items', '_chain_lane_released', '_dispatch_facts', '_final_result', '_is_warm_path', '_item', '_lane',
         '_lease', '_merge_commit', '_merge_wt', '_req', '_ru_owned_by_handler', '_slot', '_spec_warm', '_verdicts',
         '_verify_task', '_verify_wt', '_verify_wt_handed_on', '_warm_capture'), CALL),
@@ -264,7 +268,7 @@ ENTRIES: Entries = (
     *_held('verify_cancellation.py', 'VerifyDurationWindow', ('_maxlen',), WIRED),
     *_held('verify_cancellation.py', 'VerifyDurationWindow', ('_durations',), OBSERVED),
     *_held('verify_dispatch.py', 'VerifyDispatcher', (
-        '_chain_planning', '_clock', '_custody', '_dead_bases', '_frontier', '_git_ops', '_halt', '_host_allocator',
+        '_chain_planning', '_chain_rounds', '_clock', '_custody', '_dead_bases', '_frontier', '_git_ops', '_halt', '_host_allocator',
         '_lane_context', '_main_tip', '_merger', '_permits', '_remerge', '_verifier', '_worktrees'), WIRED),
     *_held('verify_dispatch.py', 'VerifyDispatcher', ('_inflight_lane',), NotSchedulingState(
         "a frozen bundle of the dispatcher's collaborators; the counters it shares are VerifyDispatcher._counters")),
@@ -292,7 +296,7 @@ ENTRIES: Entries = (
         '_batch_state', '_rate_window', '_scan_queue', '_drift', '_landed_outbox', '_lifecycle', '_host_quarantine',
         '_host_allocator', '_dead_base_commits', '_lineage_shadow', '_verify_durations', '_cancelled_dispatches',
         '_duplicate_render_log', '_halt_state', '_verify_dispatch', '_chain_reservations', '_lookahead_hold', '_intake',
-        '_merge_metrics', '_request_ledger', '_phantom_heads', '_gate_reporter'), COMPONENT),
+        '_merge_metrics', '_request_ledger', '_phantom_heads', '_gate_reporter', '_chain_rounds'), COMPONENT),
     *_held('worker.py', 'SpeculativeMergeWorker', ('_main_probe_turns',), PROBE_TURNS),
     *_held('worker.py', 'SpeculativeMergeWorker', (
         '_warm_base_pin_alarm', '_resource_audit_log_gate', '_resource_audit_violations'), OBSERVED),

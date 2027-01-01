@@ -163,7 +163,7 @@ async def test_an_operator_cancel_of_a_verifying_head_is_a_death_row_at_the_canc
 
     assert s_outcome.status == 'done', s_outcome
     h_commit = head_host.calls[0]
-    assert voided_bases(scene, 'S') == [(h_commit, {'site': 'abandoned', 'task_id': 'H'})], (
+    assert voided_bases(scene, 'S') == [(h_commit, {'site': 'abandoned', 'task_id': 'H', 'chain_id': None})], (
         "the lane recorded H's commit dead in its ledger"
     )
     rows = shadow_rows(scene)

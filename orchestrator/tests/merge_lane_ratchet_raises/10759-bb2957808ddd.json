@@ -1,0 +1,12 @@
+{
+  "task_id": "10759",
+  "reason": "Net-additive in chain_rounds.py only: the ledger holds the round's voucher (note_vouched_by), so every exit after a landing records it, an interrupted one included. It replaces two derivations in worker.py, whose cognitive sum falls by the same 3, so the cluster total does not move.",
+  "measures": [
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/chain_rounds.py",
+      "baseline": 49,
+      "current": 52
+    }
+  ]
+}

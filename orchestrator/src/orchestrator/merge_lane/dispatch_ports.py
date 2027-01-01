@@ -115,8 +115,10 @@ class ChainPlanning:
     before their reservation ends; True when it began a culprit scan."""
     send_alone: Callable[[str], None]
     """A raised batch verify's owner verifies alone until it leaves the lane."""
-    end_chain_reservation: Callable[[str], None]
-    """End the owner's chain reservation as not all landed."""
+    end_chain_reservation: Callable[[str, str | None], None]
+    """``(owner_request_id, chain_id)``: end the owner's chain reservation as not
+    all landed. A round no exit has settled stays open: finalize ends it, or
+    run()'s exit does."""
 
 
 @dataclass(frozen=True)

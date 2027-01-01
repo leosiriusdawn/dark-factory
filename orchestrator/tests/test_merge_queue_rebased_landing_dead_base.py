@@ -470,7 +470,7 @@ class TestRebasedLandingRecordsItsPreRebaseCommitDead:
             )
             voids = _events(store, EventType.verdict_voided, 'rb-b')
             assert [(v['point'], v['reason'], v['dead_link'], v['killer']) for v in voids] == [
-                ('dispatch', 'chain_dead', a_pre, {'site': 'gate_rebased', 'task_id': 'rb-a'}),
+                ('dispatch', 'chain_dead', a_pre, {'site': 'gate_rebased', 'task_id': 'rb-a', 'chain_id': None}),
             ]
             assert _gate_retries(store, 'rb-b') == []
             assert lane.two_layer_invariants(await git_ops.get_main_sha()) == []
@@ -563,7 +563,7 @@ class TestRebasedLandingRecordsItsPreRebaseCommitDead:
                 (d['point'], d['dead_link'], d['killer'], d['anchor_reason'], d['anchor_base'])
                 for d in reanchors
             ] == [
-                ('dispatch', a_pre, {'site': 'gate_rebased', 'task_id': 'mv-a'}, 'live_tip',
+                ('dispatch', a_pre, {'site': 'gate_rebased', 'task_id': 'mv-a', 'chain_id': None}, 'live_tip',
                  a_rebased),
             ]
             assert reanchors[0]['item_commit']
@@ -679,12 +679,12 @@ class TestTornDownSuccessorRecordsItsCommitDead:
                 for v in b_voids
             ] == [
                 ('dispatch', 'chain_dead', a_pre, b_pre,
-                 {'site': 'gate_rebased', 'task_id': 'fv-a'}),
+                 {'site': 'gate_rebased', 'task_id': 'fv-a', 'chain_id': None}),
             ]
             c_voids = _events(store, EventType.verdict_voided, 'fv-c')
             # C's killer names B's teardown: the void-chain provenance.
             assert [(v['point'], v['reason'], v['dead_link'], v['killer']) for v in c_voids] == [
-                ('dispatch', 'chain_dead', b_pre, {'site': 'gate_reanchor', 'task_id': 'fv-b'}),
+                ('dispatch', 'chain_dead', b_pre, {'site': 'gate_reanchor', 'task_id': 'fv-b', 'chain_id': None}),
             ]
             assert c_voids[0]['item_commit'] and c_voids[0]['item_commit'] != b_pre
             assert _gate_retries(store, 'fv-c') == []
@@ -1261,7 +1261,7 @@ class TestDocsDeltaRebasedLandingKeepsItsSuccessor:
         assert scene.gate_reasons('dd-a') == ['docs_delta']
         [void] = scene.b_voids()
         assert (void['dead_link'], void['point'], void['killer']) == (
-            scene.a_pre, 'adoption', {'site': 'gate_rebased', 'task_id': 'dd-a'},
+            scene.a_pre, 'adoption', {'site': 'gate_rebased', 'task_id': 'dd-a', 'chain_id': None},
         ), void
         assert outcome_b.status == 'done', outcome_b
         assert not await scene.b_kept_its_verdict_on_a_pre()

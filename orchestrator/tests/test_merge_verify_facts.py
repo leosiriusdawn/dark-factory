@@ -132,7 +132,7 @@ class TestMergeVerifyDispatchFacts:
         assert fields == {
             'runner_reason': 'remote_busy', 'base_relation': 'stacked',
             'chain_depth_reason': None, 'anchor_reason': None,
-            'chain_truncated_reason': None, 'chain_truncated_at': None,
+            'chain_truncated_reason': None, 'chain_truncated_at': None, 'chain_id': None,
         }
         assert type(fields['runner_reason']) is str
         assert type(fields['base_relation']) is str
@@ -141,6 +141,7 @@ class TestMergeVerifyDispatchFacts:
         assert MergeVerifyDispatchFacts().event_fields() == {
             'runner_reason': None, 'base_relation': None, 'chain_depth_reason': None,
             'anchor_reason': None, 'chain_truncated_reason': None, 'chain_truncated_at': None,
+            'chain_id': None,
         }
 
     def test_as_retry_marks_the_held_host_and_keeps_the_base(self) -> None:
@@ -296,6 +297,26 @@ class TestChainTruncationOnTheRow:
             ChainTruncation.of('screen_failed', 'b4'),
         ).event_fields()
         assert (fields['chain_truncated_reason'], fields['chain_truncated_at']) == ('screen_failed', 'b4')
+
+
+class TestChainIdOnTheRow:
+    """A round's tip verify names its round (plans/merge-chain-visibility-prd.md §8.1, task 10759)."""
+
+    def test_a_verify_outside_a_round_writes_a_null_chain_id(self) -> None:
+        assert MergeVerifyDispatchFacts().event_fields()['chain_id'] is None
+
+    def test_with_chain_id_writes_it(self) -> None:
+        assert MergeVerifyDispatchFacts().with_chain_id('ch-1').event_fields()['chain_id'] == 'ch-1'
+
+    def test_chain_id_survives_covering_truncation_and_retry(self) -> None:
+        facts = (
+            MergeVerifyDispatchFacts(runner_reason=RunnerReason.PREFER_REMOTE_FREE)
+            .with_chain_id('ch-1')
+            .covering(ChainMembers(('mr-a', 'mr-b'), ('b1', 'b2')))
+            .truncated_by(_CONFLICT_AT_B3)
+            .as_retry()
+        )
+        assert facts.event_fields()['chain_id'] == 'ch-1'
 
 
 class TestChainTruncationInvariants:

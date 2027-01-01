@@ -44,6 +44,7 @@ from escalation.models import Escalation
 from shared.asyncio_tasks import CancelRounds, cancel_all_within_rounds
 from shared.branch_names import QueuedBranch, queued_branch_ref_candidates
 from shared.mcp_post import open_mcp_client, post_mcp_tool_call
+from shared.merge_chain import ChainFault, ChainStop
 from shared.merge_evidence import Evidence
 from shared.task_statuses import TaskStatus
 from shared.train_merged import TrainLandingKind
@@ -91,6 +92,7 @@ from orchestrator.merge_lane.cas_loop import (
     open_gate,
 )
 from orchestrator.merge_lane.chain_reservation import ChainReservations
+from orchestrator.merge_lane.chain_rounds import ChainEnd, ChainRounds
 from orchestrator.merge_lane.chain_screen import screened_chain
 from orchestrator.merge_lane.contained_entries import (
     contained_entries,
@@ -102,6 +104,7 @@ from orchestrator.merge_lane.dead_base_ledger import (
     DeadBaseKiller,
     DeadBaseLedger,
     DeadBaseSite,
+    VerdictVoided,
     VoidPoint,
 )
 from orchestrator.merge_lane.dispatch_ports import (
@@ -5427,6 +5430,12 @@ class SpeculativeMergeWorker:
             MERGE_LANES, on_resume=self._resume_signal.set, now=self._clock.now,
             operator_halt_store=durable.operator_halt,
         )
+        self._chain_rounds = ChainRounds(
+            self._emit_chain_record, self._clock,
+            retry_verifies=self.MAX_CAS_RETRIES * (
+                1 + self.MAX_POST_MERGE_VERIFY_TIMEOUTS + self.MAX_POST_MERGE_VERIFY_ENOSPC_RETRIES
+            ),
+        )
         self._verify_dispatch = self._compose_verify_dispatch()
         # The lane-buffered requests each deep chain holds for its tip verify
         # (task 7720); a release wakes the merger, since links became pickable.
@@ -6513,10 +6522,11 @@ class SpeculativeMergeWorker:
                     [rid], red_set=None, reason=AloneReason.VERIFY_RAISED,
                     scanning=self._scan_queue.scanning,
                 ),
-                end_chain_reservation=lambda rid: self._end_chain_reservation(
-                    rid, all_landed=False,
+                end_chain_reservation=lambda rid, chain_id: self._end_chain_reservation(
+                    rid, chain_id=chain_id, end=None, all_landed=False,
                 ),
             ),
+            chain_rounds=self._chain_rounds,
             permits=SpeculationPermits(
                 release_cap_permit=lambda permit: self._merge_ahead_ledger.release(permit),
                 release_permit=lambda permit: self._speculation_ledger.release(permit),
@@ -6540,7 +6550,7 @@ class SpeculativeMergeWorker:
                 has_dead_bases=lambda: bool(self._dead_base_commits),
                 chain_dead_link=lambda item, main: self._chain_dead_link(item, main),
                 emit_dead_base_discard=lambda req, item, dead, point, anchor: (
-                    self._emit_dead_base_discard(req, item, dead, point=point, anchor=anchor)
+                    self._emit_dead_base_discard(req, item, dead, point=point, anchor=anchor, chain_id=None)
                 ),
                 record_item_commit_dead=lambda item, site, notify: self._record_item_commit_dead(
                     item, site, notify_merger=notify,
@@ -10364,7 +10374,12 @@ class SpeculativeMergeWorker:
         halt) no loop is left.  The entries stay on ``_inflight`` with their
         leases and permits: a later stop() still resolves, retires and
         releases them, and skips their already-ended verifies.
+
+        Only here are the open chain rounds settled as shutdown, never in
+        stop(): until the loops are gone, one can still finalize an entry and
+        land its owner.  A round still finalizing is its walk's.
         """
+        self._chain_rounds.settle_open_for_shutdown(finalizing=frozenset(self._finalize_running))
         for entry in list(self._inflight):
             if entry.verify_task is not None and not entry.verify_task.done():
                 await self._teardown_verify_task(
@@ -10790,6 +10805,7 @@ class SpeculativeMergeWorker:
         *,
         point: VoidPoint,
         anchor: RemergeBase,
+        chain_id: str | None,
     ) -> None:
         """Record why a dead-based item is re-merged onto *anchor*, at either INV-3 void point.
 
@@ -10803,7 +10819,7 @@ class SpeculativeMergeWorker:
         """
         killer = self._dead_base_commits.killer_of(dead_link)
         if not is_gate_reanchor(killer, anchor):
-            self._emit_verdict_voided(req, item, dead_link, point=point, anchor=anchor)
+            self._emit_verdict_voided(req, item, dead_link, point=point, anchor=anchor, chain_id=chain_id)
             return
         assert killer is not None
         if self._event_store:
@@ -10827,28 +10843,29 @@ class SpeculativeMergeWorker:
         *,
         point: VoidPoint,
         anchor: RemergeBase,
+        chain_id: str | None,
     ) -> None:
         """Emit ``verdict_voided`` with the voided item's commit, its base's
-        killer, and the *anchor* its replacement is re-merged onto.
+        killer, the *anchor* its replacement is re-merged onto, and the
+        merge-chain round *chain_id* whose verdict it voids (None at dispatch).
 
         Not through :meth:`_emit_speculative`, which str()-ifies every value:
-        ``killer`` is a nested ``{site, task_id}`` object.  Call it before the
+        ``killer`` is a nested object (``VerdictVoided``).  Call it before the
         site records the item's own commit dead, so a full ledger cannot evict
         *dead_link* before its killer is looked up.
         """
         if not self._event_store:
             return
-        killer = self._dead_base_commits.killer_of(dead_link)
+        voided = VerdictVoided(
+            dead_link=dead_link,
+            point=point,
+            item_commit=_item_commit(item),
+            killer=self._dead_base_commits.killer_of(dead_link),
+            chain_id=chain_id,
+            anchor=anchor,
+        )
         self._event_store.emit(
-            EventType.verdict_voided, task_id=req.task_id, phase='merge',
-            data={
-                'dead_link': dead_link,
-                'reason': 'chain_dead',
-                'point': point.value,
-                'item_commit': _item_commit(item),
-                'killer': killer.to_wire() if killer is not None else None,
-                **anchor.to_wire(),
-            },
+            EventType.verdict_voided, task_id=req.task_id, phase='merge', data=voided.to_event_data(),
         )
 
     # ------------------------------------------------------------------
@@ -13850,6 +13867,7 @@ class SpeculativeMergeWorker:
         ``_inflight`` entries die in it and are never a re-anchor tip.
         """
         req = item.request
+        self._chain_rounds.settle(entry.chain_id, ChainEnd.voided())
         # Clean the verified worktree — vr.merge_wt for a real verify; the
         # verify_task=None compat shim carries the worktree on the entry.
         _wt = vr.merge_wt if vr is not None else entry.merge_wt
@@ -13859,7 +13877,7 @@ class SpeculativeMergeWorker:
         doomed = self._cascade_doomed_commits()
         claim = self._claim_with_entry_permit(entry, main_sha, doomed=doomed)
         self._emit_dead_base_discard(
-            req, item, dead_link, point=VoidPoint.ADOPTION, anchor=claim.anchor,
+            req, item, dead_link, point=VoidPoint.ADOPTION, anchor=claim.anchor, chain_id=entry.chain_id,
         )
         self._note_transition(
             req.request_id, ItemLifecycleState.FINALIZING,
@@ -14046,10 +14064,13 @@ class SpeculativeMergeWorker:
 
         expected_main = head_sha
         landed = 0
+        stop: ChainStop | None = None
+        cancelled_link: str | None = None
         attribution = LandingAttribution(landed_via_chain=1, vouched_by=verdict)
         for task_id, merge_commit in chain.links:
             taken = self._intake.take_buffered(task_id)
             if taken is None:
+                stop = ChainStop.LINK_TAKEN_ELSEWHERE
                 logger.info(
                     'deep chain walk: task %s is no longer buffered — stopping '
                     'after %d link(s); the pipeline owns it elsewhere',
@@ -14060,6 +14081,7 @@ class SpeculativeMergeWorker:
             if self._request_abandoned(link_req):
                 # Cancelled while the head verified: every later link's tree contains it, so the walk ends
                 # here. The pick retires it once its reservation ends (MergeIntake.pop_next_pickable).
+                stop, cancelled_link = ChainStop.LINK_ABANDONED, link_req.request_id
                 self._intake.restore_buffered(_lane, _idx, link_req)
                 break
             # Set the instant the link's future is resolved, which is the point
@@ -14108,6 +14130,7 @@ class SpeculativeMergeWorker:
                         'stopping after %d link(s); the rest stay queued',
                         task_id, adv_outcome.result, landed,
                     )
+                    stop = ChainStop.CAS_NOT_ADVANCED
                     if adv_outcome.result in _HALT_ADVANCE_RESULTS:
                         # Not a per-link race: these codes report a SHARED
                         # main-checkout fault (unresolved conflicts in
@@ -14118,12 +14141,15 @@ class SpeculativeMergeWorker:
                         # not BLAMING the link; it was never a licence to
                         # swallow a queue-wide fault.  halt_for_wip only clears
                         # the lane events, so a double-halt is a no-op.
+                        stop = ChainStop.HALT_FAULT
+                        self._note_link_on_main(entry, link_req, adv_outcome)
                         self.halt_for_wip(
                             f'advance_main: {adv_outcome.result} (deep chain)'
                         )
                     self._intake.restore_buffered(_lane, _idx, link_req)
                     break
 
+                self._chain_rounds.note_member_landed(entry.chain_id, link_req.request_id)
                 landed_sha = adv_outcome.advanced_sha or merge_commit
                 outcome = await _finalize_advanced_merge(
                     self._git_ops, link_req, self._event_store,
@@ -14227,6 +14253,7 @@ class SpeculativeMergeWorker:
                 # ordinary sequential path, whose own defer arm owns the
                 # bound.  Capping out here would render the 'blocked' this arm
                 # exists to avoid.
+                stop = ChainStop.LEASE_CONTENDED
                 _streak, _elapsed = self._advance_contended_lease_streak(
                     task_id, exc,
                 )
@@ -14251,6 +14278,7 @@ class SpeculativeMergeWorker:
                 # Deliberately NOT counted as lane contention: letting a
                 # genuine git fault consume the contended-lane budget would
                 # mask the real pathology the streak exists to surface.
+                stop = ChainStop.LINK_RAISED
                 logger.warning(
                     'deep chain walk: task %s raised during its landing — '
                     'stopping after %d link(s); it keeps its queue slot and no '
@@ -14268,9 +14296,17 @@ class SpeculativeMergeWorker:
         )
         self._clear_unlanded_links(chain, landed)
         self._end_chain_reservation(
-            entry.item.request.request_id, all_landed=landed == len(chain.links),
+            entry.item.request.request_id, chain_id=entry.chain_id,
+            end=ChainEnd.walked(stop, cancelled_link=cancelled_link),
+            all_landed=landed == len(chain.links),
         )
         return expected_main, landed
+
+    def _note_link_on_main(self, entry: InflightEntry, link_req: MergeRequest, halted: AdvanceOutcome) -> None:
+        """Record that *entry*'s round landed *link_req* when its *halted* advance had moved main,
+        though the lane re-buffers the request."""
+        if halted.result == 'pop_conflict':
+            self._chain_rounds.note_member_landed(entry.chain_id, link_req.request_id)
 
     def _clear_unlanded_links(self, chain: ChainResult, landed: int) -> None:
         """A green batch's links the walk did not land are cleared at the tips it
@@ -14299,23 +14335,37 @@ class SpeculativeMergeWorker:
             if record.tip is not None:
                 self._record_dead_base(
                     record.tip,
-                    killer=DeadBaseKiller(DeadBaseSite.CHAIN_RELEASED, record.owner_task_id),
+                    killer=DeadBaseKiller(
+                        DeadBaseSite.CHAIN_RELEASED, record.owner_task_id,
+                        chain_id=self._chain_rounds.chain_id_owned_by(record.owner_request_id),
+                    ),
                 )
 
-    def _end_chain_reservation(self, owner_request_id: str, *, all_landed: bool) -> None:
-        """End *owner_request_id*'s chain reservation (idempotent).
+    def _end_chain_reservation(
+        self, owner_request_id: str, *, chain_id: str | None, end: ChainEnd | None, all_landed: bool,
+    ) -> None:
+        """End *owner_request_id*'s chain reservation (idempotent), then settle
+        round *chain_id* with *end* unless an earlier exit settled it. An *end*
+        of None leaves the round open for a later exit to settle.
 
         A confirmed tip whose links did not all land never reaches main, so it
         is recorded dead (INV-3): anything stacked on it is re-merged at
         dispatch or voided at adoption by the existing machinery.
         """
         record = self._chain_reservations.release(owner_request_id)
+        if end is not None:
+            self._chain_rounds.settle(chain_id, end)
         if record is None or record.tip is None or all_landed:
             return
         self._record_dead_base(
             record.tip,
-            killer=DeadBaseKiller(DeadBaseSite.CHAIN_RELEASED, record.owner_task_id),
+            killer=DeadBaseKiller(DeadBaseSite.CHAIN_RELEASED, record.owner_task_id, chain_id=chain_id),
         )
+
+    def _emit_chain_record(self, event_type: EventType, task_id: str | None, data: dict[str, Any]) -> None:
+        """Write one merge-chain round record, when the lane has an event store."""
+        if self._event_store is not None:
+            self._event_store.emit(event_type, task_id=task_id, phase='merge', data=data)
 
     async def _finalize_landed_by_successor(
         self,
@@ -14524,7 +14574,7 @@ class SpeculativeMergeWorker:
                 _cancel_release = False
                 if isinstance(cleared, ReverifyDispatch):
                     # Re-verifying as a dispatch is not a failure; a refused dispatch is.
-                    _n_failed_val = not await self._dispatch_rebased_head(gate)
+                    _n_failed_val = not await self._dispatch_rebased_head(gate, entry.chain_id)
                     return False
                 candidate = await self._candidate_after_gate(entry, gate, cleared)
                 if candidate is None:
@@ -14649,6 +14699,7 @@ class SpeculativeMergeWorker:
             # K6 (task 12439): a pass over a known red lands only while the book still holds
             # its cover; once an entry cleared it is requeued unblamed, still VERIFYING.
             if vr is not None and vr.outcome is None and not cover_holds(self._known_red, vr.known_red):
+                self._chain_rounds.settle(entry.chain_id, ChainEnd.voided())
                 await self._requeue_voided_known_red_pass(entry, vr)
                 _cancel_release = True
                 _n_failed_val = True
@@ -14745,6 +14796,7 @@ class SpeculativeMergeWorker:
             if vr is not None and vr.status == InflightStatus.RUNNER_UNAVAILABLE:
                 _skip_release = True   # quarantine_and_release handles the lease
                 _n_failed_val = False  # not a chain failure
+                self._chain_rounds.settle(entry.chain_id, ChainEnd.aborted(ChainFault.RUNNER_UNAVAILABLE))
                 # The verify normally benched and freed already
                 # (_bench_from_verify, task 7266), leaving entry.lease None, so
                 # the two lease-guarded calls below are the slot-less fallback.
@@ -15023,6 +15075,7 @@ class SpeculativeMergeWorker:
             # Retired as a gate cancelled mid-re-verify is, now that a full
             # gate re-verify is this verify (task 8525).
             if self._request_abandoned(req):
+                self._chain_rounds.settle(entry.chain_id, ChainEnd.cancelled(VerifyCancelCause.ABANDONED))
                 handed_wt, handed_warm = self._handed_back_worktree(entry, vr)
                 await self._release_or_cleanup(handed_wt, spec_warm=handed_warm)
                 self._record_abandoned_item(item)
@@ -15045,11 +15098,18 @@ class SpeculativeMergeWorker:
                     schedule_dispatch=vr.schedule_dispatch if vr is not None else None,
                     known_red=vr.known_red if vr is not None else None,
                 )
+                self._chain_rounds.note_vouched_by(entry.chain_id, candidate.chain_vouch)
                 self._note_rebased_head_cleared(entry, candidate)
                 # ── Step 5: CAS advance_main ──────────────────────────────
                 advanced = await self._advance_candidate(entry, candidate)
             return advanced
 
+        except BaseException as exc:
+            if entry.gate is None:
+                self._chain_rounds.settle(
+                    entry.chain_id, ChainEnd.interrupted(exc, req, stopping=self._stop_requested.is_set()),
+                )
+            raise
         finally:
             self._finalize_running.discard(req.request_id)
             # A head parked on its gate keeps its lease, permit, chain flag
@@ -15058,7 +15118,9 @@ class SpeculativeMergeWorker:
                 # First, ahead of the awaits below: a raise or cancel there must
                 # not leave the links reserved until the deadline (idempotent;
                 # a landed chain already ended it).
-                self._end_chain_reservation(req.request_id, all_landed=False)
+                self._end_chain_reservation(
+                    req.request_id, chain_id=entry.chain_id, end=ChainEnd.unattributed(), all_landed=False,
+                )
                 # Always: release the host lease (unless passthrough / already skipped),
                 # release the speculation permit iff one was threaded, and update
                 # _n_failed.
@@ -15105,7 +15167,7 @@ class SpeculativeMergeWorker:
             budget=self.MAX_CAS_RETRIES,
         )
         if isinstance(step, CasExhausted):
-            await self._block_exhausted_landing(candidate)
+            await self._block_exhausted_landing(entry, candidate)
             return False
         candidate = candidate.reanchored(step.cursor, docs_superseded=candidate.docs_superseded)
         return await self._settle_advance(entry, candidate, step.advance)
@@ -15123,10 +15185,14 @@ class SpeculativeMergeWorker:
             return True
         if result == 'rebased_pending_reverify':
             return await self._land_rebased_or_park_gate(entry, candidate, adv_outcome)
+        if result == 'pop_conflict':
+            self._end_round_at_landed_owner(entry, ChainStop.HALT_FAULT)
         abandoned_halt = result in _HALT_ADVANCE_RESULTS and self._request_abandoned(req)
         await self._release_or_cleanup(candidate.merge_wt, spec_warm=candidate.spec_warm)
         if abandoned_halt:
+            self._chain_rounds.settle(entry.chain_id, ChainEnd.cancelled(VerifyCancelCause.ABANDONED))
             return False
+        self._chain_rounds.settle(entry.chain_id, ChainEnd.head_not_landed(ChainFault.CAS_EXHAUSTED))
         outcome = await _map_advance_failure(
             self._git_ops, result,
             task_id=req.task_id,
@@ -15143,9 +15209,15 @@ class SpeculativeMergeWorker:
         self._resolve_or_drop_abandoned(req, outcome)
         return False
 
-    async def _block_exhausted_landing(self, candidate: LandingCandidate) -> None:
+    def _end_round_at_landed_owner(self, entry: InflightEntry, stop: ChainStop) -> None:
+        """Settle *entry*'s round for *stop*: main holds its owner, and no walk will land its links."""
+        self._chain_rounds.note_member_landed(entry.chain_id, entry.item.request.request_id)
+        self._chain_rounds.settle(entry.chain_id, ChainEnd.walked(stop))
+
+    async def _block_exhausted_landing(self, entry: InflightEntry, candidate: LandingCandidate) -> None:
         """*candidate*'s CAS retry budget ran out: release its worktree and block its request."""
         req = candidate.item.request
+        self._chain_rounds.settle(entry.chain_id, ChainEnd.head_not_landed(ChainFault.CAS_EXHAUSTED))
         logger.warning(
             'Task %s: CAS retry limit exhausted (%d attempts)', req.task_id, self.MAX_CAS_RETRIES,
         )
@@ -15168,6 +15240,7 @@ class SpeculativeMergeWorker:
         superseded through docs-class gates, resolve its request carrying the
         *attribution* its write-ahead row journaled, run the post-landing hooks,
         then land the rest of its chain in order."""
+        self._chain_rounds.note_member_landed(entry.chain_id, candidate.item.request.request_id)
         self._dead_base_commits.release_landed_modulo_docs(*candidate.docs_superseded)
         item = candidate.item
         req = item.request
@@ -15311,6 +15384,7 @@ class SpeculativeMergeWorker:
         current_sha = candidate.cursor.sha
         tip = rebased_tip(adv_outcome, req.task_id)
         if await self._git_ops.is_ancestor_checked(current_sha, tip.rebased_onto) is True:
+            self._end_round_at_landed_owner(entry, ChainStop.HEAD_LANDED_BY_SUCCESSOR)
             await self._finalize_landed_by_successor(
                 item, candidate.merge_wt, spec_warm=candidate.spec_warm,
                 landed_sha=current_sha, main_sha=tip.rebased_onto,
@@ -15343,7 +15417,7 @@ class SpeculativeMergeWorker:
         )
         if isinstance(opened, CasExhausted):
             self._record_unlanded_rebase(tip.rebased_sha, req.task_id)
-            await self._block_exhausted_landing(candidate)
+            await self._block_exhausted_landing(entry, candidate)
             return
 
         self._note_transition(
@@ -15381,6 +15455,7 @@ class SpeculativeMergeWorker:
         candidate = gate.candidate
         req = candidate.item.request
         if isinstance(cleared, MergeOutcome):
+            self._chain_rounds.settle(entry.chain_id, ChainEnd.head_not_landed(ChainFault.GATE_RED))
             # task 2604: route through the unified terminal
             # chokepoint so _retire_item fires (mirrors the three
             # converted sites and the FAIL/skip branch). A raw
@@ -15393,7 +15468,7 @@ class SpeculativeMergeWorker:
             self._record_unlanded_rebase(gate.rebased_sha, req.task_id)
             self._resolve_or_drop_abandoned(req, cleared)
             return None
-        if await self._retire_if_cancelled_during_gate(gate):
+        if await self._retire_if_cancelled_during_gate(gate, entry.chain_id):
             return None
         logger.info(
             'Task %s: gate cleared (%s); advancing with rebased SHA %.8s (retry %d/%d)',
@@ -15429,8 +15504,9 @@ class SpeculativeMergeWorker:
             gate_clearance=GateClearance.reverified,
         )
 
-    async def _retire_if_cancelled_during_gate(self, gate: PendingGate) -> bool:
-        """Retire *gate*'s request if it was cancelled while the gate ran; True when it was.
+    async def _retire_if_cancelled_during_gate(self, gate: PendingGate, chain_id: str | None) -> bool:
+        """Retire *gate*'s request if it was cancelled while the gate ran, ending
+        its round *chain_id*; True when it was.
 
         Main has not moved and no CAS is in flight, so the request leaves as a
         failed gate does: the candidate's worktree is released, its rebased
@@ -15441,13 +15517,15 @@ class SpeculativeMergeWorker:
         req = candidate.item.request
         if not self._request_abandoned(req):
             return False
+        self._chain_rounds.settle(chain_id, ChainEnd.cancelled(VerifyCancelCause.ABANDONED))
         self._record_unlanded_rebase(gate.rebased_sha, req.task_id)
         await self._release_or_cleanup(candidate.merge_wt, spec_warm=candidate.spec_warm)
         self._retire_item(req.request_id)
         return True
 
-    async def _dispatch_rebased_head(self, gate: PendingGate) -> bool:
-        """Hand the full re-verify *gate* decided on back to the lane as a dispatch.
+    async def _dispatch_rebased_head(self, gate: PendingGate, chain_id: str | None) -> bool:
+        """Hand the full re-verify *gate* decided on back to the lane as a dispatch,
+        ending round *chain_id* with its head not landed.
 
         The head is rebuilt on its rebased commit in a fresh merge worktree
         (rebased_head.py::rebased_head_item) and parked at the front of the
@@ -15468,8 +15546,9 @@ class SpeculativeMergeWorker:
         """
         candidate = gate.candidate
         req = candidate.item.request
-        if await self._retire_if_cancelled_during_gate(gate):
+        if await self._retire_if_cancelled_during_gate(gate, chain_id):
             return False
+        self._chain_rounds.settle(chain_id, ChainEnd.head_not_landed(ChainFault.REBASED_AT_GATE))
         merge_wt = await self._rebased_head_worktree(gate)
         if merge_wt is None:
             return False
@@ -15714,6 +15793,7 @@ class SpeculativeMergeWorker:
         lease is cleared once released: a remote cancel-and-release is not
         idempotent, so an error path must never issue it twice (task 2160/η).
         """
+        self._chain_rounds.settle(entry.chain_id, ChainEnd.torn_down(cause))
         status: InflightStatus | None = None
         task = entry.verify_task
         try:
@@ -15732,7 +15812,10 @@ class SpeculativeMergeWorker:
                 entry.lease = None
             await self._release_verify_worktree(entry)
         finally:
-            self._end_chain_reservation(entry.item.request.request_id, all_landed=False)
+            self._end_chain_reservation(
+                entry.item.request.request_id, chain_id=entry.chain_id, end=ChainEnd.unattributed(),
+                all_landed=False,
+            )
         return status
 
     async def _release_verify_worktree(self, entry: InflightEntry) -> None:

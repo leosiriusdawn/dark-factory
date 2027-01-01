@@ -1,0 +1,30 @@
+{
+  "task_id": "10759",
+  "reason": "chain-round settles that wait for the exit deciding the round: a pop_conflict advance moved main, a vouched entry still lands after RUNNER_UNAVAILABLE or during stop() (esc-10759-7)",
+  "measures": [
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/worker.py",
+      "baseline": 1420,
+      "current": 1425
+    },
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/worker.py::SpeculativeMergeWorker::_end_chain_reservation",
+      "baseline": 2,
+      "current": 3
+    },
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/worker.py::SpeculativeMergeWorker::_settle_advance",
+      "baseline": 4,
+      "current": 5
+    },
+    {
+      "measure": "total:cognitive",
+      "key": "<cluster>",
+      "baseline": 7219,
+      "current": 7224
+    }
+  ]
+}
