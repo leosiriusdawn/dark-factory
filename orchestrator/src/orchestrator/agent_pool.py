@@ -15,9 +15,15 @@ from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
 from types import MappingProxyType
-from typing import Final
+from typing import Final, Protocol
 
-from orchestrator.agent_attempt_state import AttemptRecord, HostBinding, LeaseRefused, Refusal
+from orchestrator.agent_attempt_state import (
+    AttemptRecord,
+    ChargeBasis,
+    HostBinding,
+    LeaseRefused,
+    Refusal,
+)
 from orchestrator.agent_execution import AgentAttemptSpec
 from orchestrator.agent_host_ssh import host_binding
 from orchestrator.agent_hosts import (
@@ -32,7 +38,7 @@ from orchestrator.agent_trial_receipt import TrialReceipt
 from orchestrator.agent_worker_profiles import profile_of_role
 
 __all__ = [
-    'AgentPool', 'NotPlaced', 'NotPlacedReason', 'RosterReload', 'refusal_on', 'slots_taken',
+    'AgentPool', 'HostPlacement', 'NotPlaced', 'NotPlacedReason', 'RosterReload', 'refusal_on', 'slots_taken',
 ]
 
 
@@ -125,6 +131,21 @@ class RosterReload:
     revoked: tuple[str, ...]
 
 
+class HostPlacement(Protocol):
+    """Which host an attempt gets, and the lease on it."""
+
+    @property
+    def has_hosts(self) -> bool:
+        """Whether there is any host to ask about; while there is none, every attempt runs here."""
+        ...
+
+    async def place(self, *, role: str, task_id: str, dirty: bool) -> AgentHostTarget | NotPlaced: ...
+
+    async def lease(
+        self, spec: AgentAttemptSpec, target: AgentHostTarget, *, charge: ChargeBasis | None = None,
+    ) -> AttemptRecord | NotPlaced: ...
+
+
 class AgentPool:
     """This project's agent hosts, and the leases on them."""
 
@@ -141,6 +162,10 @@ class AgentPool:
         """The roster in force."""
         self.refusal: str | None = None
         """Why the last reload did not take the operator's file, or None when it did."""
+
+    @property
+    def has_hosts(self) -> bool:
+        return bool(self.hosts.hosts)
 
     @property
     def revoked_hosts(self) -> frozenset[str]:
@@ -187,13 +212,15 @@ class AgentPool:
         # On a thread: judging a trial reads files and can start a process.
         return await asyncio.to_thread(self._best_host, self.hosts, snapshot, role)
 
-    async def lease(self, spec: AgentAttemptSpec, target: AgentHostTarget) -> AttemptRecord | NotPlaced:
+    async def lease(
+        self, spec: AgentAttemptSpec, target: AgentHostTarget, *, charge: ChargeBasis | None = None,
+    ) -> AttemptRecord | NotPlaced:
         """Reserve *target*, which ``place`` chose, for *spec*; refused when something changed since."""
         granted = self._granted(target)
         if isinstance(granted, NotPlaced):
             return granted
         try:
-            return await self._ledger.acquire(spec, host_binding(granted), slots=granted.grant.slots)
+            return await self._ledger.acquire(spec, host_binding(granted), slots=granted.grant.slots, charge=charge)
         except LedgerUnavailable as unavailable:
             return NotPlaced(NotPlacedReason.RECOVERY_HELD, str(unavailable))
         except LeaseRefused as refused:

@@ -55,6 +55,7 @@ __all__ = [
     'AttemptContext',
     'AttemptExecutor',
     'AttemptIdentity',
+    'AttemptInterrupted',
     'AttemptLauncher',
     'AttemptRefused',
     'AttemptUnresolved',
@@ -245,12 +246,26 @@ class AttemptUnresolved(Exception):
         self.reason = reason
 
 
+class AttemptInterrupted(Exception):
+    """The provider was stopped before it returned a result, and nothing of it runs any more.
+
+    What it spent is unknown and is recorded as that. Another attempt may
+    follow at once, as after any failed run.
+    """
+
+    def __init__(self, request_id: uuid.UUID, reason: str) -> None:
+        super().__init__(f'attempt {request_id} was interrupted: {reason}')
+        self.request_id = request_id
+        self.reason = reason
+
+
 class AttemptExecutor(Protocol):
     """Runs one attempt to its end, on whichever machine it chooses."""
 
     async def execute(self, spec: AgentAttemptSpec, context: AttemptContext) -> AgentResult:
         """The provider's result. Raises ``AttemptRefused`` when nothing was
-        launched, ``AttemptUnresolved`` when nobody can say what happened."""
+        launched, ``AttemptUnresolved`` when nobody can say what happened,
+        and ``AttemptInterrupted`` when it ended without a result."""
         ...
 
 
