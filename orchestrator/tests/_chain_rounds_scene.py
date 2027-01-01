@@ -1,10 +1,18 @@
-"""Reading a deep-chain lane scene's merge-chain round records (task 10759, plans/merge-chain-visibility-prd.md §8.1).
+"""Staging a deep-chain lane scene's merge-chain rounds and reading their records (plans/merge-chain-visibility-prd.md §8.1, §9).
 
-Built on ``_batch_state_scene.py``: a scene's lane writes its round records to
-the scene's events db, and these helpers read them back through
-``EventStore`` and decode them with ``shared.merge_chain``. ``audit_clean``
-runs the operator audit, ``scripts/check_chain_round_records.py``, over the
-same db, which is the end of every round scene (H21).
+Built on ``_batch_state_scene.py``. A scene's advances and pushes of main are
+scripted per call (``scripted``, ``pushing``, ``moving_main``), and three
+situations come ready-made:
+
+- ``gate_parking_scene``: the first advanced head parks on its gate for as long as the lane's verifier holds its tree.
+- ``dead_base_scene``: a base dies under the verify stacked on it, which ``behind_held_head`` keeps running.
+- ``expiring_scene`` with ``expire_chain_holds``: a round's links go back to the merger while its tip still verifies.
+
+The scene's lane writes its round records to the scene's events db; they are
+read back through ``EventStore`` and decoded with ``shared.merge_chain``.
+``audit_clean`` runs the operator audit,
+``scripts/check_chain_round_records.py``, over the same db, which is the end
+of every round scene (H21).
 """
 from __future__ import annotations
 
@@ -21,9 +29,11 @@ from _scene_git import git
 from _scripts_loader import load_script
 from shared.merge_chain import ChainRecordRejected, ChainRoundSettled, ChainRoundStarted
 
+from orchestrator.config import NarrowMergeGateConfig
 from orchestrator.event_store import EventType
 from orchestrator.git_ops import AdvanceOutcome, GitOps, PushResult
 from orchestrator.merge_lane import MergeRequest
+from orchestrator.narrow_gate_config import NarrowCommandSet, NarrowGlobalCommands
 
 __all__ = [
     'Advance',
@@ -37,6 +47,7 @@ __all__ = [
     'dead_base_scene',
     'expire_chain_holds',
     'expiring_scene',
+    'gate_parking_scene',
     'lands_code',
     'merge_verify_chain_ids',
     'moving_main',
@@ -142,12 +153,30 @@ def lands_code(root: Path) -> None:
     _lands_file(root, 'foreign/module.py', 'X = 1\n')
 
 
+def _lands_docs(root: Path) -> None:
+    _lands_file(root, 'docs/note.md', 'A note.\n')
+
+
 def moving_main(scene: RestartScene, move: MoveOfMain) -> RestartScene:
     """*scene*, where *move* lands under the lane's first advance of main, so that advance finds main moved."""
     async def moved_first(real: RealAdvance) -> AdvanceOutcome:
         move(scene.git_ops.project_root)
         return await real()
     return scripted(scene, {1: moved_first})
+
+
+def gate_parking_scene(tmp_path: Path) -> RestartScene:
+    """A deep scene whose first advanced head parks on its gate, in lane state ``gate_reverify``.
+
+    Main moves under that advance by a docs file, so the gate runs its docs
+    check inline, on the lane's verifier, over the head's own tree alone. A
+    ``HoldingTreeVerifier`` holding that tree parks the gate; its verdict ends it.
+    """
+    docs_gate = NarrowMergeGateConfig(
+        enabled=True, reverify_docs_delta=True, docs_paths=['docs/**'],
+        global_commands=NarrowGlobalCommands(docs=NarrowCommandSet(test_command='true')),
+    )
+    return moving_main(deep_scene(tmp_path, narrow_merge_gate=docs_gate), _lands_docs)
 
 
 def dead_base_scene(tmp_path: Path) -> RestartScene:
