@@ -168,6 +168,7 @@ def client_defines(shim: Path) -> dict[str, str | int]:
         'DF_VU_TRACER_WAIT_MS': round(FINAL_WAIT_SECONDS * 1000),
         'DF_VU_CLASS_OFF': reasons.CLASS_OFF.value,
         'DF_VU_LATER_ATTEMPT': reasons.LATER_ATTEMPT.value, 'DF_VU_RETRY': reasons.RETRY.value,
+        'DF_VU_CANARY_FAILED': reasons.CANARY_FAILED.value,
         'DF_VU_NEVER_TRACE': reasons.NEVER_TRACE.value, 'DF_VU_NO_TRACER': reasons.NO_TRACER.value,
         'DF_VU_CLASSES': ''.join(f'{member.value}\0' for member in TestUnitClass),
         'DF_VU_CONF_VERSION': client_setup.CONF_VERSION.decode(),

@@ -104,6 +104,7 @@ _UNTRACED: Final = MappingProxyType({
     journal.UntracedReason.CLASS_OFF: NotRecordedReason.CLASS_OFF,
     journal.UntracedReason.LATER_ATTEMPT: NotRecordedReason.LATER_ATTEMPT,
     journal.UntracedReason.RETRY: NotRecordedReason.RETRY,
+    journal.UntracedReason.CANARY_FAILED: NotRecordedReason.CANARY_FAILED,
     journal.UntracedReason.NEVER_TRACE: NotRecordedReason.NEVER_TRACE,
     journal.UntracedReason.NO_TRACER: NotRecordedReason.UNTRACED,
 })

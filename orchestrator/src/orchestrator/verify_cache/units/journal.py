@@ -89,6 +89,7 @@ class UntracedReason(StrEnum):
     CLASS_OFF = 'class_off'
     LATER_ATTEMPT = 'later_attempt'
     RETRY = 'retry'
+    CANARY_FAILED = 'canary_failed'
     NEVER_TRACE = 'never_trace'
     NO_TRACER = 'no_tracer'
 

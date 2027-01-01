@@ -286,7 +286,7 @@ typedef struct {
 
 typedef struct {
     Buffer bytes;
-    const char *root, *policy, *retry, *not_tracing;
+    const char *root, *policy, *retry, *canary_failed, *not_tracing;
     Pair *fixed, *strace_env;
     const char **removed, **never_trace, **off_classes, **strace_args, **second_roots;
     size_t fixed_count, strace_env_count, removed_count, never_trace_count, off_class_count, strace_arg_count,
@@ -294,8 +294,8 @@ typedef struct {
 } Conf;
 
 static int conf_arity(const char *tag) {
-    static const char *const one[] = {"root", "retry", "policy", "remove", "never_trace", "off_class",
-                                      "second_root", "strace_arg", "not_tracing"};
+    static const char *const one[] = {"root", "retry", "canary_failed", "policy", "remove", "never_trace",
+                                      "off_class", "second_root", "strace_arg", "not_tracing"};
     for (size_t index = 0; index < sizeof one / sizeof *one; index++)
         if (strcmp(tag, one[index]) == 0) return 1;
     return strcmp(tag, "fix") == 0 || strcmp(tag, "strace_env") == 0 ? 2 : -1;
@@ -304,6 +304,7 @@ static int conf_arity(const char *tag) {
 static void keep_field(Conf *conf, const char *tag, const char *const values[2]) {
     if (strcmp(tag, "root") == 0) conf->root = values[0];
     else if (strcmp(tag, "retry") == 0) conf->retry = values[0];
+    else if (strcmp(tag, "canary_failed") == 0) conf->canary_failed = values[0];
     else if (strcmp(tag, "policy") == 0) conf->policy = values[0];
     else if (strcmp(tag, "not_tracing") == 0) conf->not_tracing = values[0];
     else if (strcmp(tag, "remove") == 0) conf->removed[conf->removed_count++] = values[0];
@@ -336,8 +337,8 @@ static int read_conf(const char *path, Conf *conf) {
         at += strlen(at) + 1;
         if (strcmp(tag, DF_VU_FIELDS_END) == 0) {
             int tracing = conf->strace_arg_count > 0;
-            return at == end && conf->root && conf->policy && conf->retry && tracing != (conf->not_tracing != NULL)
-                   ? 0 : -1;
+            return at == end && conf->root && conf->policy && conf->retry && conf->canary_failed &&
+                   tracing != (conf->not_tracing != NULL) ? 0 : -1;
         }
         int arity = conf_arity(tag);
         const char *values[2] = {NULL, NULL};
@@ -676,11 +677,13 @@ static int decide_unit(const Unit *unit, const char *policy) {
 }
 
 /* The unit's decision directory, after deciding the unit when its class is decided at run and it
-   has none; NULL when no decision applies (a later attempt, a retry session, or a class that is off;
-   the report gives such a unit the reason from decide.py::undecided). */
+   has none; NULL when no decision applies (a later attempt, a session that runs everything because it
+   is a retry or its canary failed, or a class that is off; the report gives such a unit the reason
+   from decide.py::undecided). */
 static char *decision_directory(const Unit *unit, const char *policy) {
     int class_off = unit->untraced && strcmp(unit->untraced, DF_VU_CLASS_OFF) == 0;
-    if (unit->options.attempt != 1 || strcmp(unit->conf->retry, "1") == 0 || class_off) return NULL;
+    int runs_everything = strcmp(unit->conf->retry, "1") == 0 || strcmp(unit->conf->canary_failed, "1") == 0;
+    if (unit->options.attempt != 1 || runs_everything || class_off) return NULL;
     char key[17];
     fnv_key(unit->options.unit, key);
     char *directory = format("%s/%s/%s", unit->session, DF_VU_DECIDED_DIR, key);
@@ -908,6 +911,7 @@ static const char *untraced_reason(const Options *options, const Conf *conf) {
         if (strcmp(options->unit_class, conf->off_classes[index]) == 0) return DF_VU_CLASS_OFF;
     if (options->attempt > 1) return DF_VU_LATER_ATTEMPT;
     if (strcmp(conf->retry, "1") == 0) return DF_VU_RETRY;
+    if (strcmp(conf->canary_failed, "1") == 0) return DF_VU_CANARY_FAILED;
     for (size_t index = 0; index < conf->never_trace_count; index++)
         if (strcmp(options->unit, conf->never_trace[index]) == 0) return DF_VU_NEVER_TRACE;
     return conf->not_tracing ? DF_VU_NO_TRACER : NULL;
