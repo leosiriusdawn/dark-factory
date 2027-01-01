@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import getpass
 import json
+import uuid
 from pathlib import Path
 
 import pytest
@@ -158,20 +160,21 @@ def test_without_a_readable_factory_checkout_nothing_is_deployed(
     assert operator.scene.ssh_calls() == []
 
 
-class TestStatus:
-    async def _lost(self, operator: _Operator) -> AttemptRecord:
-        """An attempt a finished process left running on the host."""
-        target = operator.scene.target()
-        ledger = operator.ledger()
-        record = await ledger.acquire(attempt_spec(task='42', project=PROJECT_ID), host_binding(target), slots=1)
-        worker = WORKER.model_copy(update={
-            'machine_id': target.host.machine_id, 'principal': target.host.principal})
-        for event in (workspace_ready(record, worker=worker), StartIntended(), StartConfirmed()):
-            record = (await ledger.apply(record.ref, event, by=Owner.WORKFLOW)).record
-        return record
+async def _lost(operator: _Operator) -> AttemptRecord:
+    """An attempt a finished process left running on the host."""
+    target = operator.scene.target()
+    ledger = operator.ledger()
+    record = await ledger.acquire(attempt_spec(task='42', project=PROJECT_ID), host_binding(target), slots=1)
+    worker = WORKER.model_copy(update={
+        'machine_id': target.host.machine_id, 'principal': target.host.principal})
+    for event in (workspace_ready(record, worker=worker), StartIntended(), StartConfirmed()):
+        record = (await ledger.apply(record.ref, event, by=Owner.WORKFLOW)).record
+    return record
 
+
+class TestStatus:
     def test_names_the_unresolved_attempt_without_asking_the_host(self, operator: _Operator):
-        record = asyncio.run(self._lost(operator))
+        record = asyncio.run(_lost(operator))
 
         result = operator.run('status')
 
@@ -198,7 +201,7 @@ class TestStatus:
         assert str(operator.journal) in result.stderr
 
     def test_an_unusable_roster_exits_1_and_still_shows_the_attempts(self, operator: _Operator):
-        record = asyncio.run(self._lost(operator))
+        record = asyncio.run(_lost(operator))
         operator.scene.roster.write_text('hosts: {}\nhosts: {}\n')
         result = operator.run('status')
         assert result.exit_code == 1
@@ -240,6 +243,62 @@ class TestARecheck:
         assert not operator.journal.exists()
 
 
+_PROOF = ('--terminated', 'host_isolated', '--evidence', 'powered off and wiped')
+_GIVEN_UP = ('--reason', 'the disk died', '--loss', 'one review')
+
+
+class TestRecoverAndAbandon:
+    def _named(self, record: AttemptRecord) -> tuple[str, ...]:
+        return ('--request', str(record.ref.request_id), '--generation', str(record.ref.generation))
+
+    def _now(self, operator: _Operator, record: AttemptRecord) -> AttemptRecord:
+        return asyncio.run(operator.ledger().attempt(record.ref))
+
+    def test_a_worker_that_is_gone_leaves_it_unresolved(self, operator: _Operator):
+        record = asyncio.run(_lost(operator))
+        (operator.scene.root / 'unreachable').touch()
+
+        result = operator.run('recover', *self._named(record))
+
+        assert result.exit_code == 1, result.output
+        assert 'unresolved' in result.stdout
+        assert self._now(operator, record).is_active
+        answer = json.loads(operator.run('recover', *self._named(record), '--reason', 'again', '--json').stdout)
+        assert (answer['task_id'], answer['resolved']) == ('42', False)
+
+    def test_an_abandonment_needs_proof_and_is_signed_with_the_login(self, operator: _Operator):
+        record = asyncio.run(_lost(operator))
+
+        refused = operator.run('abandon', *self._named(record), *_GIVEN_UP)
+        assert refused.exit_code == 2
+        assert 'unproven' in refused.stderr
+        assert self._now(operator, record).is_active
+
+        result = operator.run('abandon', *self._named(record), *_GIVEN_UP, *_PROOF)
+        assert result.exit_code == 0, result.output
+        given_up = self._now(operator, record).abandonment
+        assert given_up is not None
+        assert (given_up.event.operator, given_up.event.reason, given_up.event.loss) == (
+            getpass.getuser(), 'the disk died', 'one review')
+
+        again = operator.run('recover', *self._named(record))
+        assert again.exit_code == 0
+        assert 'the disk died' in again.stdout
+
+    @pytest.mark.parametrize('options', [
+        ('recover', '--request', str(uuid.uuid4()), '--generation', '1'),
+        ('recover', '--request', 'half-an-id', '--generation', '1'),
+        ('abandon', '--request', str(uuid.uuid4()), '--generation', '1', *_GIVEN_UP, '--effect', 'call-1'),
+        ('abandon', '--request', str(uuid.uuid4()), '--generation', '1', *_GIVEN_UP, '--effect', 'call-1=maybe'),
+        ('abandon', '--request', str(uuid.uuid4()), '--generation', '1', *_GIVEN_UP, '--evidence', 'alone'),
+    ], ids=['unknown', 'not an id', 'no outcome', 'no such outcome', 'no kind'])
+    def test_what_cannot_be_asked_exits_2_and_writes_nothing(self, operator: _Operator, options: tuple[str, ...]):
+        result = operator.run(*options)
+        assert result.exit_code == 2
+        assert result.stderr
+        assert not operator.journal.exists()
+
+
 def test_the_group_lists_check():
     result = CliRunner().invoke(main, ['agent-host', '--help'])
     assert result.exit_code == 0
@@ -249,4 +308,5 @@ def test_the_group_lists_check():
 def test_the_cli_does_not_load_the_bootstrap_until_it_is_asked(tmp_path: Path):
     loaded = orchestrator_modules_loaded_by('orchestrator.cli', tmp_path)
     assert 'orchestrator.cli' in loaded
-    assert 'orchestrator.agent_bootstrap' not in loaded
+    for module in ('agent_bootstrap', 'agent_transport', 'harness'):
+        assert f'orchestrator.{module}' not in loaded
