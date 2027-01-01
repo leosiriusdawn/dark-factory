@@ -1,6 +1,7 @@
 """What a test may rely on of the process it runs in: its working directory, and, behind
 DF_TEST_EMPTY_HOME, its home directory and git configuration
-(plans/verify-result-cache-prd-a7-per-test.md A7.7).
+(plans/verify-result-cache-prd-a7-per-test.md A7.7); and the variables a test root pins
+before its third-party imports.
 """
 from __future__ import annotations
 
@@ -22,6 +23,11 @@ EMPTY_HOME_ENV = 'DF_TEST_EMPTY_HOME'
 PLUGIN_NAME = 'df-test-environment'
 EMPTY_HOME_PLUGIN_NAME = 'df-test-empty-home'
 _SWITCH_VALUES = ('0', '1')
+#: What a test root whose tests reach graphiti_core or mem0 puts in os.environ before importing either.
+HERMETIC_IMPORT_ENVIRON: Mapping[str, str] = types.MappingProxyType({
+    'PYTHON_DOTENV_DISABLED': '1',
+    'MEM0_TELEMETRY': 'false',
+})
 #: Each uv location a masked test must keep, and the uv subcommand that prints it.
 _UV_ASKED_DIRS = (
     ('UV_PYTHON_INSTALL_DIR', ('python', 'dir')),

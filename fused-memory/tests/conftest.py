@@ -31,9 +31,6 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 import pytest_asyncio
-from graphiti_core.cross_encoder.client import CrossEncoderClient
-from graphiti_core.embedder import EmbedderClient
-from graphiti_core.llm_client import LLMClient
 
 # Suite-wide git isolation (task 3355, incident esc-3072-3).  The verify lane
 # runs `cd fused-memory && uv run pytest tests/`, which makes rootdir the
@@ -53,8 +50,15 @@ from df_pytest_isolation import (
     reject_unsafe_basetemp,
 )
 from df_pytest_stable_ids import arm_stable_node_id_guard
-from df_test_environment import arm_test_environment
+from df_test_environment import HERMETIC_IMPORT_ENVIRON, arm_test_environment
 from df_verify_cache_plugin import arm_verify_cache_plugin
+
+# Why: test_suite_loads_no_dotenv.py.
+os.environ.update(HERMETIC_IMPORT_ENVIRON)
+
+from graphiti_core.cross_encoder.client import CrossEncoderClient
+from graphiti_core.embedder import EmbedderClient
+from graphiti_core.llm_client import LLMClient
 
 # Make this file's directory importable by test modules so
 # `from _fm_helpers import ...` resolves regardless of whether pytest
