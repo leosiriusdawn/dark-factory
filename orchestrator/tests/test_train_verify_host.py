@@ -8,12 +8,13 @@ tmp git repo, with the verify scripted by ``FakeVerifier``.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import dataclasses
 import logging
-from collections.abc import Callable
+from collections.abc import AsyncIterator, Callable
 from pathlib import Path
 from typing import Any
-from unittest.mock import AsyncMock, call
+from unittest.mock import DEFAULT, AsyncMock, call
 
 import pytest
 from _git_fixtures import RepoSeed, seed_repo
@@ -21,6 +22,7 @@ from _merge_lane_fakes import (
     FakeClock,
     FakeRemoteRunner,
     FakeVerifier,
+    LaneRun,
     fails,
     hangs_until,
     healthy_verify_clock,
@@ -44,9 +46,10 @@ from orchestrator.merge_lane import (
     GroupMergeRequest,
     MergeLane,
     MergeRequest,
+    is_merge_worker_shutdown,
 )
 from orchestrator.merge_lane.inline_host import INLINE_HOST_POLL_SECS
-from orchestrator.verify_runner import RunnerUnavailable
+from orchestrator.verify_runner import HostAllocator, HostLease, RunnerUnavailable
 
 pytestmark = [pytest.mark.asyncio, pytest.mark.medium]
 
@@ -93,6 +96,7 @@ class _Train:
     """A stacked train's request and the member callbacks it was built with."""
 
     request: GroupMergeRequest
+    status_check: AsyncMock
     mark_member_done: AsyncMock
 
     @property
@@ -107,6 +111,7 @@ async def _stacked_train(
     worktrees = [await _branch(scene, name) for name in names]
     await stack_branches(scene.git_ops, *names)
     tip = QueuedBranch.parse(names[-1], _GIT.branch_prefix)
+    status_check = AsyncMock(return_value=dict.fromkeys(names, 'merge-deferred'))
     mark_member_done = AsyncMock()
     request = GroupMergeRequest(
         task_id=names[-1],
@@ -121,10 +126,10 @@ async def _stacked_train(
         member_task_ids=names,
         tip_branch=tip,
         tip_task_id=names[-1],
-        status_check=AsyncMock(return_value=dict.fromkeys(names, 'merge-deferred')),
+        status_check=status_check,
         mark_member_done=mark_member_done,
     )
-    return _Train(request, mark_member_done)
+    return _Train(request, status_check, mark_member_done)
 
 
 async def _single(scene: _Scene, name: str) -> MergeRequest:
@@ -782,67 +787,86 @@ async def _waits_for_a_host(clock: FakeClock) -> None:
     )
 
 
-async def test_under_local_last_resort_a_train_waits_for_the_busy_remote(
-    last_resort_scene: _Scene,
-) -> None:
-    train = await _stacked_train(last_resort_scene, 2)
+@dataclasses.dataclass(frozen=True)
+class _HostWait:
+    """A train that has merged and polls for a host, its lane's only remote held by the test."""
+
+    lane: MergeLane
+    run: LaneRun
+    train: _Train
+    remote: FakeRemoteRunner
+    verifier: FakeVerifier
+    allocator: HostAllocator
+    held: HostLease
+    main_before: str
+
+    @property
+    def state(self) -> str | None:
+        return lane_state(self.lane, self.train.request.request_id)
+
+    @property
+    def verifies(self) -> tuple[list[Any], list[str | None]]:
+        """What ran on the remote, and what ran on local."""
+        return list(self.remote.calls), list(self.verifier.verified)
+
+    async def free_the_remote(self) -> None:
+        await self.allocator.release(self.held)
+
+
+@contextlib.asynccontextmanager
+async def _train_waiting_for_the_remote(
+    scene: _Scene, *, event_store: Any = None,
+) -> AsyncIterator[_HostWait]:
+    train = await _stacked_train(scene, 2)
     remote = FakeRemoteRunner()
     verifier = FakeVerifier()
     clock = healthy_verify_clock()
     queue: asyncio.Queue[Any] = asyncio.Queue()
     lane = make_lane(
-        last_resort_scene.git_ops, queue, verifier=verifier, clock=clock, remote_runners=[remote],
+        scene.git_ops, queue, verifier=verifier, clock=clock, remote_runners=[remote],
+        event_store=event_store,
     )
-    allocator = lane.ensure_host_allocator(last_resort_scene.config)
+    allocator = lane.ensure_host_allocator(scene.config)
     held = allocator.acquire_remote()
     assert held is not None
+    main_before = await scene.git_ops.get_main_sha()
 
     async with running_lane(lane) as run:
         await queue.put(train.request)
         await _waits_for_a_host(clock)
-        while_waiting = (slot_states(lane), list(remote.calls), list(verifier.verified))
-        await allocator.release(held)
-        outcome = await run.outcome(train.request)
+        yield _HostWait(lane, run, train, remote, verifier, allocator, held, main_before)
 
-    assert while_waiting == ({'local': 'free', 'laptop': 'busy'}, [], [])
+
+async def test_under_local_last_resort_a_train_waits_for_the_busy_remote(
+    last_resort_scene: _Scene,
+) -> None:
+    async with _train_waiting_for_the_remote(last_resort_scene) as wait:
+        while_waiting = (slot_states(wait.lane), wait.verifies)
+        await wait.free_the_remote()
+        outcome = await wait.run.outcome(wait.train.request)
+
+    assert while_waiting == ({'local': 'free', 'laptop': 'busy'}, ([], []))
     assert outcome.status == 'done', outcome
-    assert len(remote.calls) == 1
-    assert verifier.verified == []
+    assert len(wait.remote.calls) == 1
+    assert wait.verifier.verified == []
 
 
 async def test_a_train_cancelled_while_it_waits_for_a_host_is_dropped(
     last_resort_scene: _Scene,
 ) -> None:
-    train = await _stacked_train(last_resort_scene, 2)
-    remote = FakeRemoteRunner()
-    verifier = FakeVerifier()
-    clock = healthy_verify_clock()
     events = _RecordingEventStore()
-    queue: asyncio.Queue[Any] = asyncio.Queue()
-    lane = make_lane(
-        last_resort_scene.git_ops, queue, verifier=verifier, clock=clock, remote_runners=[remote],
-        event_store=events,
-    )
-    allocator = lane.ensure_host_allocator(last_resort_scene.config)
-    held = allocator.acquire_remote()
-    assert held is not None
-    main_before = await last_resort_scene.git_ops.get_main_sha()
 
-    async with running_lane(lane):
-        await queue.put(train.request)
-        await _waits_for_a_host(clock)
-        train.request.result.cancel()
-        await wait_responsive(
-            _until(lambda: lane_state(lane, train.request.request_id) is None), label='the train is dropped',
-        )
-        slots_after_the_drop = slot_states(lane)
-        await allocator.release(held)
+    async with _train_waiting_for_the_remote(last_resort_scene, event_store=events) as wait:
+        wait.train.request.result.cancel()
+        await wait_responsive(_until(lambda: wait.state is None), label='the train is dropped')
+        slots_after_the_drop = slot_states(wait.lane)
+        await wait.free_the_remote()
 
     assert slots_after_the_drop == {'local': 'free', 'laptop': 'busy'}, 'only the test holds a slot'
-    assert (remote.calls, verifier.verified) == ([], [])
+    assert wait.verifies == ([], [])
     assert str(EventType.merge_verify_cancelled) not in [name for name, _ in events.events]
-    assert await last_resort_scene.git_ops.get_main_sha() == main_before
-    train.mark_member_done.assert_not_awaited()
+    assert await last_resort_scene.git_ops.get_main_sha() == wait.main_before
+    wait.train.mark_member_done.assert_not_awaited()
 
 
 async def test_past_the_grace_a_train_verifies_on_a_leased_local_slot(
@@ -876,3 +900,124 @@ async def test_past_the_grace_a_train_verifies_on_a_leased_local_slot(
     assert after_landing == 'free'
     assert verifier.verified == [train.tip]
     assert remote.calls == []
+
+
+# ─── A halt or a stop keeps a train from starting its verify ────────────────
+
+
+_under_either_halt = pytest.mark.parametrize('halt', [
+    pytest.param(lambda lane: lane.halt_admission('restart drain'), id='admission-halt'),
+    pytest.param(lambda lane: lane.operator_halt('main broke'), id='operator-halt'),
+])
+
+
+def _lift_the_halts(lane: MergeLane) -> None:
+    lane.resume_admission()
+    lane.unhalt_all_lanes()
+
+
+@pytest.mark.defect('review:15764:6da95dbfed76')
+@_under_either_halt
+async def test_a_halt_sends_a_train_waiting_for_a_host_back_to_the_queue(
+    last_resort_scene: _Scene, halt: Callable[[MergeLane], None],
+) -> None:
+    async with _train_waiting_for_the_remote(last_resort_scene) as wait:
+        halt(wait.lane)
+        await wait.free_the_remote()
+        await wait_responsive(_until(lambda: wait.state != 'merging'), label='the train stops merging')
+        state = wait.state
+        slots = slot_states(wait.lane)
+        verifies = wait.verifies
+        in_flight = _in_flight(wait.lane, wait.train.tip)
+        main_under_the_halt = await last_resort_scene.git_ops.get_main_sha()
+
+        _lift_the_halts(wait.lane)
+        outcome = await wait.run.outcome(wait.train.request)
+
+    assert state == 'queued'
+    assert slots == {'local': 'free', 'laptop': 'free'}
+    assert verifies == ([], [])
+    assert in_flight == []
+    assert main_under_the_halt == wait.main_before
+    assert outcome.status == 'done', outcome
+    assert len(wait.remote.calls) == 1
+    assert wait.verifier.verified == []
+
+
+@pytest.mark.defect('review:15764:6da95dbfed76')
+async def test_a_stop_ends_a_train_waiting_for_a_host_unverified(last_resort_scene: _Scene) -> None:
+    async with _train_waiting_for_the_remote(last_resort_scene) as wait:
+        stopping = asyncio.create_task(wait.lane.stop())
+        await asyncio.sleep(0)
+        await wait.free_the_remote()
+        await stopping
+
+    assert is_merge_worker_shutdown(wait.train.request.result.result())
+    assert wait.state is None, 'the train is retired'
+    assert wait.verifies == ([], [])
+    assert await last_resort_scene.git_ops.get_main_sha() == wait.main_before
+    wait.train.mark_member_done.assert_not_awaited()
+
+
+@_under_either_halt
+async def test_a_halt_raised_while_a_train_merges_holds_back_its_verify(
+    remote_scene: _Scene, halt: Callable[[MergeLane], None],
+) -> None:
+    """The remote is free, so the train would verify at once: no host wait is involved."""
+    train = await _stacked_train(remote_scene, 2)
+    remote = FakeRemoteRunner()
+    verifier = FakeVerifier()
+    queue: asyncio.Queue[Any] = asyncio.Queue()
+    lane = make_lane(remote_scene.git_ops, queue, verifier=verifier, remote_runners=[remote])
+    main_before = await remote_scene.git_ops.get_main_sha()
+
+    def halt_once(_members: list[str]) -> Any:
+        train.status_check.side_effect = None
+        halt(lane)
+        return DEFAULT
+
+    train.status_check.side_effect = halt_once
+
+    async with running_lane(lane) as run:
+        await queue.put(train.request)
+        await wait_responsive(
+            _until(lambda: (
+                train.status_check.await_count > 0
+                and lane_state(lane, train.request.request_id) != 'merging'
+            )),
+            label='the train stops merging',
+        )
+        state = lane_state(lane, train.request.request_id)
+        verifies = (list(remote.calls), list(verifier.verified))
+        main_under_the_halt = await remote_scene.git_ops.get_main_sha()
+
+        _lift_the_halts(lane)
+        outcome = await run.outcome(train.request)
+
+    assert state == 'queued'
+    assert verifies == ([], [])
+    assert main_under_the_halt == main_before
+    assert outcome.status == 'done', outcome
+
+
+async def test_a_halt_lifted_while_a_held_back_trains_worktree_is_removed_still_requeues_it(
+    last_resort_scene: _Scene, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    git_ops = last_resort_scene.git_ops
+    remove_worktree = git_ops.cleanup_merge_worktree
+    at_each_removal: list[tuple[bool, int]] = []
+
+    async with _train_waiting_for_the_remote(last_resort_scene) as wait:
+        async def resume_then_remove(*args: Any, **kwargs: Any) -> Any:
+            at_each_removal.append((wait.lane.is_admission_halted, len(wait.remote.calls)))
+            wait.lane.resume_admission()
+            return await remove_worktree(*args, **kwargs)
+
+        monkeypatch.setattr(git_ops, 'cleanup_merge_worktree', resume_then_remove)
+        wait.lane.halt_admission('restart drain')
+        await wait.free_the_remote()
+        outcome = await wait.run.outcome(wait.train.request)
+
+    assert at_each_removal[0] == (True, 0), 'the halt held the train back, unverified'
+    assert outcome.status == 'done', outcome
+    assert len(wait.remote.calls) == 1
