@@ -140,6 +140,8 @@ CONFIG_LOADING_ARGVS = [
     ['flake-ledger-accept', 'tests/test_x.py::test_a', '--ruling', 'r'],
     ['verify-cache', 'status'],
     ['verify-cache', 'report'],
+    ['verify-cache', 'units', 'check', 'live'],
+    ['verify-cache', 'units', 'check', 'on', 'rust'],
     ['probe-models'],
     ['verify-merge', '--sha', '0' * 40, '--spec', '{}'],
     ['verify-task', '--sha', '0' * 40, '--spec', '{}'],
