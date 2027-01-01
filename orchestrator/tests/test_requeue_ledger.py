@@ -1,21 +1,28 @@
-"""The stateless requeue ledger: lane resolution, record, transient backoff and cap report."""
+"""The requeue ledger: lane resolution, record, transient backoff, cap report and the counts kept in the task row."""
 
 from __future__ import annotations
+
+import logging
 
 import pytest
 from shared.agent_failure import classify_agent_failure
 from shared.cli_result import AgentResult
+from shared.task_metadata_wire import MetadataMode
+from shared.task_read import TaskFound, TaskRead, TaskReadFailed
 
 from orchestrator import requeue_ledger
 from orchestrator.requeue_cause import RequeueCause
 from orchestrator.requeue_ledger import (
+    RequeueCounts,
     RequeueLane,
     RequeueRecord,
+    RequeueTally,
     ServerErrorRequeues,
     render_retry_cap_report,
     transient_api_error_status,
     transient_requeue_cooldown,
 )
+from orchestrator.task_write import MetadataWriteFailed
 
 # Contract C3 defaults, and the closed-form envelope they produce.  Every
 # assertion below is exact arithmetic — no numeric tolerance guesswork.
@@ -273,3 +280,186 @@ class TestRenderRetryCapReport:
         lines = self._report([_record(RequeueLane.TRANSIENT, 529)])
         assert '- **Lane:** transient (HTTP 529)' in lines
         assert '- **Provider outage:** HTTP 529 x1' in lines
+
+
+class TestRequeueCounts:
+    def test_from_metadata_reads_both_counts(self):
+        metadata = {'retry_ledger': {'genuine_requeue_count': 4, 'transient_requeue_count': 2}}
+        assert RequeueCounts.from_metadata(metadata) == RequeueCounts(genuine=4, transient=2)
+
+    def test_from_metadata_is_zero_without_a_ledger(self):
+        assert RequeueCounts.from_metadata({'files': ['a.py']}) == RequeueCounts()
+
+    @pytest.mark.parametrize(('lane', 'expected'), [
+        (RequeueLane.GENUINE, RequeueCounts(genuine=4, transient=2)),
+        (RequeueLane.TRANSIENT, RequeueCounts(genuine=3, transient=3)),
+        (RequeueLane.NON_COUNTING, RequeueCounts(genuine=3, transient=2)),
+    ])
+    def test_after_adds_one_to_the_lane_s_own_count(self, lane: RequeueLane, expected: RequeueCounts):
+        assert RequeueCounts(genuine=3, transient=2).after(lane) == expected
+
+    def test_metadata_patch_keeps_the_ledger_s_other_keys(self):
+        metadata = {
+            'files': ['a.py'],
+            'retry_ledger': {
+                'total_no_plan_failures': 1, 'genuine_requeue_count': 1, 'x_new_counter': 3,
+            },
+        }
+        assert RequeueCounts(genuine=2, transient=5).metadata_patch(metadata) == {
+            'retry_ledger': {
+                'total_no_plan_failures': 1, 'x_new_counter': 3,
+                'genuine_requeue_count': 2, 'transient_requeue_count': 5,
+            },
+        }
+
+    def test_metadata_patch_starts_a_ledger_the_row_lacks(self):
+        assert RequeueCounts(genuine=1).metadata_patch({}) == {
+            'retry_ledger': {'genuine_requeue_count': 1, 'transient_requeue_count': 0},
+        }
+
+    @pytest.mark.parametrize(('counts', 'metadata'), [
+        pytest.param(
+            RequeueCounts(genuine=2), {'retry_ledger': {'genuine_requeue_count': 2}}, id='same-counts',
+        ),
+        pytest.param(RequeueCounts(), {}, id='zero-without-a-ledger'),
+    ])
+    def test_metadata_patch_is_empty_when_the_row_already_holds_the_counts(
+        self, counts: RequeueCounts, metadata: dict,
+    ):
+        assert counts.metadata_patch(metadata) == {}
+
+
+class _TaskRow:
+    """One task's metadata behind the tally's read and write ports; either can be made to fail."""
+
+    def __init__(self, metadata: dict | None = None) -> None:
+        self.metadata = metadata or {}
+        self.writes: list[tuple[dict, MetadataMode]] = []
+        self.readable = True
+        self.refuses_writes = False
+
+    async def read_task(self, task_id: str) -> TaskRead:
+        if not self.readable:
+            return TaskReadFailed('fused-memory is down')
+        return TaskFound({'id': task_id, 'metadata': self.metadata})
+
+    async def update_task(
+        self, task_id: str, metadata: dict, /, *, metadata_mode: MetadataMode,
+    ) -> None:
+        if self.refuses_writes:
+            raise MetadataWriteFailed.unreachable(task_id, ConnectionError('fused-memory is down'))
+        self.writes.append((metadata, metadata_mode))
+        self.metadata = {**self.metadata, **metadata}
+
+    def tally(self) -> RequeueTally:
+        return RequeueTally(read_task=self.read_task, write_metadata=self.update_task)
+
+    def stored(self) -> RequeueCounts:
+        return RequeueCounts.from_metadata(self.metadata)
+
+
+def _ledger(genuine: int = 0, transient: int = 0) -> dict:
+    return {'retry_ledger': {
+        'genuine_requeue_count': genuine, 'transient_requeue_count': transient,
+    }}
+
+
+class TestRequeueTallyCounts:
+    def test_an_unknown_task_has_no_counts(self):
+        assert _TaskRow().tally().of('1') == RequeueCounts()
+
+    def test_count_returns_the_new_totals(self):
+        tally = _TaskRow().tally()
+        assert tally.count('1', RequeueLane.GENUINE) == RequeueCounts(genuine=1)
+        assert tally.count('1', RequeueLane.TRANSIENT) == RequeueCounts(genuine=1, transient=1)
+        assert tally.count('1', RequeueLane.NON_COUNTING) == RequeueCounts(genuine=1, transient=1)
+        assert tally.of('1') == RequeueCounts(genuine=1, transient=1)
+        assert tally.of('2') == RequeueCounts()
+
+    def test_seed_takes_the_row_s_counts_for_a_task_it_does_not_know(self):
+        tally = _TaskRow().tally()
+        tally.seed('1', _ledger(genuine=4, transient=2))
+        assert tally.of('1') == RequeueCounts(genuine=4, transient=2)
+        assert tally.count('1', RequeueLane.GENUINE) == RequeueCounts(genuine=5, transient=2)
+
+    def test_a_second_seed_changes_nothing(self):
+        tally = _TaskRow().tally()
+        tally.seed('1', _ledger(genuine=4))
+        tally.seed('1', _ledger(genuine=9))
+        assert tally.of('1') == RequeueCounts(genuine=4)
+
+    def test_a_seed_after_count_changes_nothing(self):
+        tally = _TaskRow().tally()
+        tally.count('1', RequeueLane.GENUINE)
+        tally.seed('1', _ledger(genuine=9))
+        assert tally.of('1') == RequeueCounts(genuine=1)
+
+    def test_a_seed_after_reset_changes_nothing(self):
+        tally = _TaskRow().tally()
+        tally.reset('1')
+        tally.seed('1', _ledger(genuine=9))
+        assert tally.of('1') == RequeueCounts()
+
+
+@pytest.mark.asyncio
+class TestRequeueTallySave:
+    async def test_save_merges_the_totals_into_the_row(self):
+        row = _TaskRow({'files': ['a.py']})
+        tally = row.tally()
+        tally.count('1', RequeueLane.GENUINE)
+        tally.count('1', RequeueLane.TRANSIENT)
+
+        await tally.save('1')
+
+        assert row.writes == [(_ledger(genuine=1, transient=1), 'merge')]
+        assert row.metadata['files'] == ['a.py']
+
+    async def test_save_after_reset_writes_zeros(self):
+        row = _TaskRow(_ledger(genuine=4, transient=2))
+        tally = row.tally()
+        tally.reset('1')
+
+        await tally.save('1')
+
+        assert row.metadata == _ledger()
+
+    async def test_save_writes_nothing_when_the_row_already_agrees(self):
+        row = _TaskRow(_ledger(genuine=4))
+        tally = row.tally()
+        tally.seed('1', row.metadata)
+
+        await tally.save('1')
+
+        assert row.writes == []
+
+    async def test_an_unreadable_row_is_not_written(self, caplog: pytest.LogCaptureFixture):
+        row = _TaskRow()
+        row.readable = False
+        tally = row.tally()
+        tally.count('17', RequeueLane.GENUINE)
+
+        with caplog.at_level(logging.WARNING, logger=requeue_ledger.__name__):
+            await tally.save('17')
+
+        assert row.writes == []
+        [record] = caplog.records
+        assert 'Task 17' in record.getMessage()
+
+    async def test_a_refused_write_is_repaired_by_the_next_save(
+        self, caplog: pytest.LogCaptureFixture,
+    ):
+        row = _TaskRow()
+        row.refuses_writes = True
+        tally = row.tally()
+        tally.count('17', RequeueLane.GENUINE)
+
+        with caplog.at_level(logging.WARNING, logger=requeue_ledger.__name__):
+            await tally.save('17')
+
+        [record] = caplog.records
+        assert 'Task 17' in record.getMessage()
+
+        row.refuses_writes = False
+        tally.count('17', RequeueLane.GENUINE)
+        await tally.save('17')
+        assert row.stored() == RequeueCounts(genuine=2)
