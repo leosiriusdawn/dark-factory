@@ -1048,6 +1048,17 @@ class TestTickPhaseOrderLiteral:
         assert order.index('psi_gate') < order.index('select_main_health_fix')
         assert order.index('select_start_first') == order.index('select_main_health_fix') + 1
 
+        # (12) the remote-attempt fence (task 15641) is read once, after the
+        # landed gates, so a landed task still closes, and before the
+        # starvation watchdog and every dispatch loop.
+        assert order.count('remote_attempt_fence') == 1
+        assert order.index('build_candidates') < order.index('remote_attempt_fence')
+        assert order.index('already_landed_gate') < order.index('remote_attempt_fence')
+        assert order.index('remote_attempt_fence') < order.index('starvation')
+        for label in order:
+            if label.startswith('select_'):
+                assert order.index('remote_attempt_fence') < order.index(label), label
+
         # Every label genuinely drives dispatch — it maps to a real
         # coroutine method on Scheduler, not just a decorative string.
         for label in order:
