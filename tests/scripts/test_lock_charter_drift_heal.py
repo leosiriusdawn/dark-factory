@@ -52,6 +52,7 @@ class FakeTaskStore:
     def __init__(self, tasks: Sequence[Mapping[str, Any]] = ()) -> None:
         self.tasks: dict[str, dict[str, Any]] = {str(t['id']): copy.deepcopy(dict(t)) for t in tasks}
         self.held: set[str] = set()
+        self.commit_answer: object = None
         self.fail_submit = False
         self.calls: list[tuple[str, dict[str, Any]]] = []
         self._next_id = 1000
@@ -59,7 +60,7 @@ class FakeTaskStore:
     def calls_to(self, tool: str) -> list[dict[str, Any]]:
         return [arguments for name, arguments in self.calls if name == tool]
 
-    def answer(self, tool: str, arguments: Mapping[str, Any]) -> dict[str, Any]:
+    def answer(self, tool: str, arguments: Mapping[str, Any]) -> object:
         self.calls.append((tool, copy.deepcopy(dict(arguments))))
         return getattr(self, f'_{tool}')(arguments)
 
@@ -82,21 +83,30 @@ class FakeTaskStore:
         self.tasks[task_id] = {'id': task_id, 'status': status, 'metadata': dict(arguments.get('metadata', {}))}
         return {'task_id': task_id, 'status': status, 'planning_mode': bool(arguments.get('planning_mode'))}
 
-    def _commit_planning(self, arguments: Mapping[str, Any]) -> dict[str, Any]:
-        """One id, answered at top level as fused-memory answers a comma-free ``task_ids``.
+    def _commit_planning(self, arguments: Mapping[str, Any]) -> object:
+        """One id, answered at top level as fused-memory answers a comma-free ``task_ids``:
+        the status change itself, with no ``success`` key, unless *commit_answer*
+        scripts another answer.
 
         A human hold is refused in ``DeferralInvalidRefusal.to_error_dict``'s
         shape (``fused_memory.middleware.deferral_gate``).
         """
         task_id = str(arguments['task_ids'])
+        if self.commit_answer is not None:
+            return self.commit_answer
         if task_id in self.held:
             return {
                 'success': False, 'error': 'deferral_invalid', 'task_id': task_id,
                 'reason_code': 'not_planning_hold', 'field': 'deferral.kind',
                 'value': 'until_condition', 'hint': 'a human hold is not released by commit_planning',
             }
+        old_status = self.tasks[task_id]['status']
         self.tasks[task_id]['status'] = 'pending'
-        return {'success': True}
+        return {
+            'message': 'Successfully updated 1 task(s) to "pending"',
+            'tasks': [{'taskId': task_id, 'oldStatus': old_status, 'newStatus': 'pending'}],
+            'deferral_cleared': None,
+        }
 
 
 class FakeEscalationServer:
@@ -201,6 +211,7 @@ def _unavailable_report(tmp_path: Path, monkeypatch) -> dict[str, Any]:
 
 
 class TestDriftFilesOneHealTask:
+    @pytest.mark.defect('explore:20270101T022320:3')
     def test_drift_with_no_open_owner_files_and_commits_one_task(self, tmp_path, store, ports):
         report = _drift_report(tmp_path)
 
@@ -216,7 +227,7 @@ class TestDriftFilesOneHealTask:
         assert committed['task_ids'] == '1000'
         assert result.outcome is heal.Outcome.FILED
         assert result.task_id == '1000'
-        assert 'filed 1000' in result.line()
+        assert result.line() == 'filed 1000'
 
     def test_description_names_every_drifted_name_by_direction_and_every_site(self, tmp_path, store, ports):
         heal.route(_drift_report(tmp_path), ports, project_root=_project_root(tmp_path), now=NOW)
@@ -249,6 +260,7 @@ class TestDriftFilesOneHealTask:
         assert result.task_id == '900'
         assert 'adopted 900' in result.line()
 
+    @pytest.mark.defect('explore:20270101T022320:3')
     def test_deferred_owner_is_recommitted_not_refiled(self, tmp_path, store, ports):
         store.tasks['900'] = _owner('900', 'deferred')
 
@@ -258,6 +270,7 @@ class TestDriftFilesOneHealTask:
         (committed,) = store.calls_to('commit_planning')
         assert committed['task_ids'] == '900'
         assert result.outcome is heal.Outcome.ADOPTED
+        assert result.line() == 'adopted 900'
         assert store.tasks['900']['status'] == 'pending'
 
     def test_a_human_hold_refusing_the_recommit_is_reported_not_failed(self, tmp_path, store, ports):
@@ -270,6 +283,27 @@ class TestDriftFilesOneHealTask:
         assert result.outcome is heal.Outcome.ADOPTED
         assert result.task_id == '900'
         assert 'not_planning_hold' in result.line()
+
+    @pytest.mark.parametrize(
+        'answer',
+        [{}, {'success': False}, {'error': 'no such task'}, {'error_type': 'TimeoutError', 'error': ''}],
+        ids=['empty', 'not_successful', 'error', 'error_type_only'],
+    )
+    def test_an_unconfirmed_recommit_is_reported(self, tmp_path, store, ports, answer):
+        store.tasks['900'] = _owner('900', 'deferred')
+        store.commit_answer = answer
+
+        result = heal.route(_simple_drift_report(tmp_path), ports, project_root=_project_root(tmp_path), now=NOW)
+
+        assert result.outcome is heal.Outcome.ADOPTED
+        assert 'commit_planning refused' in result.line()
+
+    def test_a_recommit_answered_by_no_mapping_fails_naming_the_tool(self, tmp_path, store, ports):
+        store.tasks['900'] = _owner('900', 'deferred')
+        store.commit_answer = []
+
+        with pytest.raises(heal.RouteFailure, match='commit_planning'):
+            heal.route(_simple_drift_report(tmp_path), ports, project_root=_project_root(tmp_path), now=NOW)
 
     def test_a_done_owner_does_not_suppress_a_fresh_filing(self, tmp_path, store, ports):
         store.tasks['900'] = _owner('900', 'done')

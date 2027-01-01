@@ -27,7 +27,13 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Final, Protocol, TypeGuard
 
-from shared.mcp_envelope import EnvelopeParseError, McpErrorType, parse_tool_result, tool_error_text
+from shared.mcp_envelope import (
+    EnvelopeParseError,
+    McpErrorType,
+    parse_tool_result,
+    tool_error_text,
+    tool_write_failure,
+)
 from shared.status_paging import (
     StatusPage,
     StatusPagingError,
@@ -49,6 +55,7 @@ from orchestrator.flake_ledger import (
 )
 from orchestrator.flake_recorder import record_call_site_observations
 from orchestrator.task_write import metadata_write_failure
+from orchestrator.tool_rejection import parse_rejection
 
 logger = logging.getLogger(__name__)
 
@@ -226,7 +233,8 @@ def _unwrap_dispatch_envelope(result: object) -> dict:
     ``{'result': {...}}`` nested, or a ``content`` list of text blocks
     carrying JSON, so the parsers here — :func:`_extract_results_list` and
     :func:`_extract_task` — share one seam. Returns
-    ``{}`` for a non-dict *result* or when no known shape unwraps.
+    ``{}`` only for a non-dict *result* or an empty payload, and otherwise the
+    layer it stopped at, so a truthy return does not mean a payload was decoded.
 
     UNWRAPS ITERATIVELY, and that is the whole correctness of it.  The
     production shape is TWO layers deep, not one: ``dispatch_tool`` hands back
@@ -645,8 +653,9 @@ class SchedulerChronicFlakeTaskClient:
                 'deferred', list(task_ids), exc_info=True,
             )
             return
-        envelope = _unwrap_dispatch_envelope(result)
-        if envelope.get('error') or not envelope.get('success'):
+        # A one-id reply has no ``success`` key, so only a refusal or a reply with no
+        # usable payload is a failure; parse_rejection covers one that sets only ``error_type``.
+        if tool_write_failure(result) is not None or parse_rejection(result) is not None:
             logger.warning(
                 'chronic_flake: commit_planning did not confirm success for task_ids=%s '
                 '(response=%r) — they may still be deferred', list(task_ids), result,
