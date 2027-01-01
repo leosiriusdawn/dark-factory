@@ -1,0 +1,24 @@
+{
+  "task_id": "7250",
+  "reason": "worker.py::_verifier_loop records every non-advanced head's commit dead (HEAD_FAILED, with the cascade's doomed set), not only when successors are in flight: a head that fails with _inflight empty left its commit live in the INV-3 ledger, so a straggler or conflict decided on it was delivered (mr-3b29506c)",
+  "measures": [
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/worker.py",
+      "baseline": 1543,
+      "current": 1546
+    },
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/worker.py::SpeculativeMergeWorker::_verifier_loop",
+      "baseline": 192,
+      "current": 195
+    },
+    {
+      "measure": "total:cognitive",
+      "key": "<cluster>",
+      "baseline": 7295,
+      "current": 7298
+    }
+  ]
+}

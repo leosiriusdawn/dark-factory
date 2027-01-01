@@ -12467,6 +12467,23 @@ class SpeculativeMergeWorker:
                     self._inflight_appendleft(head)
                     continue
 
+                # INV-3 dangling-successor-edge fix (task 2885 step-10,
+                # enforcement point (c) — PRD §3.3 prompt-invalidation): a head
+                # that did not advance leaves its merge commit orphaned (it will
+                # never be on main).  Record it dead whether or not successors
+                # are in flight, so an item built on it OUTSIDE self._inflight —
+                # a straggler BUILT-AWAITING-HOST (the exact 5260 gap), or a
+                # conflict decided on it, even when the head failed with nothing
+                # in flight (task 7250) — is caught by the dispatch-time
+                # dead-base re-check (enforcement (a)).  *doomed* keeps the
+                # merger's re-anchor (D2) off every successor the cascade below
+                # tears down; each one's OLD commit is recorded dead there, as
+                # that entry is parked or re-merged.
+                if not _head_advanced:
+                    self._record_item_commit_dead(
+                        head.item, DeadBaseSite.HEAD_FAILED, doomed=self._cascade_doomed_commits(),
+                    )
+
                 # HEAD-FAILURE CASCADE (γ step-20): when the head fails, abort
                 # all downstream in-flight verifies and park each item on the
                 # redispatch park for strictly-ordered re-dispatch.  A follower
@@ -12486,18 +12503,6 @@ class SpeculativeMergeWorker:
                     _downstream = list(self._inflight)
                     self._lineage_shadow.on_cascade(head, _downstream)
                     self._inflight_clear()
-
-                    # INV-3 dangling-successor-edge fix (task 2885 step-10,
-                    # enforcement point (c) — PRD §3.3 prompt-invalidation): the
-                    # FAILED head's merge commit is now orphaned (it will never be
-                    # on main).  Record it dead so a straggler that was BUILT-
-                    # AWAITING-HOST — parked on the redispatch park, NOT in self._inflight,
-                    # so INVISIBLE to this _inflight-only cascade (the exact 5260
-                    # gap) — is caught by the dispatch-time dead-base re-check
-                    # (enforcement (a)) instead of verifying against it.  Each
-                    # downstream entry's OLD commit is recorded dead below, as
-                    # that entry is parked or re-merged.
-                    self._record_item_commit_dead(head.item, DeadBaseSite.HEAD_FAILED)
 
                     # Detect whether the head failure was due to operator halt
                     # (REQUEUED sentinel).  In that case downstream tasks will
