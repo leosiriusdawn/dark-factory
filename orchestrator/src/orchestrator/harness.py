@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import errno
-import fcntl
 import functools
 import itertools
 import json
@@ -331,6 +330,7 @@ from orchestrator.pause_policy import (
 from orchestrator.plan_step_vocabulary import StepStatus as PlanStepStatus
 from orchestrator.proc_supervision import EscalationSpec
 from orchestrator.progress_age import HeldSlot, ProgressAgeDetector
+from orchestrator.project_lock import ProjectLocked, acquire_project_lock
 from orchestrator.project_slice_weight import ensure_project_slice_weight
 from orchestrator.provenance_conflict import ProvenanceConflictSink
 from orchestrator.ptodo_liveness_sweep import run_ptodo_liveness_pass
@@ -1226,34 +1226,16 @@ def _acquire_project_lock(project_root: Path) -> IO:
     (closing or GC releases the lock).  Raises ``SystemExit(1)`` if
     another orchestrator instance already holds the lock.
     """
-    lock_path = orchestrator_data_dir(project_root) / 'orchestrator.lock'
-    lock_path.parent.mkdir(parents=True, exist_ok=True)
-
-    lock_file = open(lock_path, 'w')  # noqa: SIM115
     try:
-        fcntl.flock(lock_file, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except BlockingIOError:
-        # Another instance holds the lock — read its diagnostic info
-        try:
-            with open(lock_path) as f:
-                info = f.read().strip()
-        except OSError:
-            info = '(unknown)'
+        return acquire_project_lock(project_root)
+    except ProjectLocked as locked:
         logger.error(
             'Another orchestrator is already running for this project.\n'
-            f'  Lock holder: {info}\n'
-            f'  Lock file:   {lock_path}\n'
+            f'  Lock holder: {locked.holder}\n'
+            f'  Lock file:   {locked.path}\n'
             'Kill the existing instance first, or wait for it to finish.'
         )
-        lock_file.close()
         raise SystemExit(1) from None
-
-    # Write diagnostic info for anyone who tries to acquire next
-    lock_file.truncate(0)
-    lock_file.seek(0)
-    lock_file.write(f'PID {os.getpid()} started {datetime.now(UTC).isoformat()}')
-    lock_file.flush()
-    return lock_file
 
 
 def build_train_callback_factory(
