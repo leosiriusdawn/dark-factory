@@ -5104,7 +5104,7 @@ def _with_reason(lease: HostLease | None, reason: RunnerReason) -> HostLease | N
     return None if lease is None else dataclasses.replace(lease, reason=reason)
 
 
-def _no_bench_date(name: str) -> float | None:
+def _no_outage_date(name: str) -> float | None:
     return None
 
 
@@ -5145,8 +5145,9 @@ class HostAllocator:
     takes remotes in that same order and withholds local
     (:meth:`withholds_local`) while any remote is within reach: in the pool,
     free or busy, or out of it for less than the policy's grace, counted from
-    its bench or its PARK.  A draining remote, or a bench nothing dates, is out
-    of reach.  Reasons: OPERATIONS.md, "Which host a merge verify takes".
+    its first bench since it last gave a verdict, or from its PARK.  A draining
+    remote, or a bench nothing dates, is out of reach.  Reasons: OPERATIONS.md,
+    "Which host a merge verify takes".
 
     The policy is NEVER captured on the allocator.  ``_ensure_host_allocator``
     caches one allocator for the worker's whole lifetime, so a captured policy
@@ -5202,13 +5203,16 @@ class HostAllocator:
         local_name: str = LOCAL_VERIFY_HOST_NAME,
         on_dropped: Callable[[Any, bool], None] | None = None,
         now: Callable[[], float] = time.time,
-        benched_since: Callable[[str], float | None] = _no_bench_date,
+        outage_since: Callable[[str], float | None] = _no_outage_date,
     ) -> None:
-        """*benched_since* dates a quarantined host's open bench on *now*'s clock, None when undated."""
+        """*outage_since* dates a quarantined host's first bench since it last gave a verdict.
+
+        The date is on *now*'s clock, None when undated.
+        """
         self._local_name = local_name
         self._on_dropped = on_dropped
         self._now = now
-        self._benched_since = benched_since
+        self._outage_since = outage_since
         self._draining: set[str] = set()
         # Preserve insertion order: remote runners keyed by name
         self._remote_runners: dict[str, Any] = {r.name: r for r in remote_runners}
@@ -5245,17 +5249,21 @@ class HostAllocator:
             return False
         now = self._now()
         return any(
-            left_at is None or now - left_at < policy.after_secs
-            for left_at in (
-                self._left_pool_at(name) for name in self._remote_runners if name not in self._draining
+            began_at is None or now - began_at < policy.after_secs
+            for began_at in (
+                self._outage_began_at(name) for name in self._remote_runners if name not in self._draining
             )
         )
 
-    def _left_pool_at(self, name: str) -> float | None:
-        """When remote *name* was benched or PARKED; None while it is in the pool, free or busy."""
+    def _outage_began_at(self, name: str) -> float | None:
+        """When out-of-pool remote *name* began to count toward the grace; None while it is in the pool.
+
+        A benched one counts from its first bench since it last gave a verdict,
+        a PARKED one from its PARK.
+        """
         if name in self._quarantine:
-            benched_since = self._benched_since(name)
-            return -math.inf if benched_since is None else benched_since
+            outage_since = self._outage_since(name)
+            return -math.inf if outage_since is None else outage_since
         return self._parked_at[name] if self.is_parked(name) else None
 
     def is_busy(self, name: str) -> bool:

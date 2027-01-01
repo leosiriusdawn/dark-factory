@@ -326,7 +326,7 @@ ENTRIES: Entries = (
         '_supervisor_halt_reason'), LOOPS),
     *_held('worker.py', 'SpeculativeMergeWorker', ('auto_heal_registry',), MAIN_HEALTH),
     *entries_for(VERIFY_RUNNER, 'HostAllocator', (
-        '_local_name', '_on_dropped', '_now', '_benched_since'), WIRED),
+        '_local_name', '_on_dropped', '_now', '_outage_since'), WIRED),
     *entries_for(VERIFY_RUNNER, 'HostAllocator', ('_remote_runners',), HOST_MEMBERSHIP),
     *entries_for(VERIFY_RUNNER, 'HostAllocator', ('_draining',), RETIRING),
     *entries_for(VERIFY_RUNNER, 'HostAllocator', (

@@ -1679,7 +1679,7 @@ class TestHostAllocatorFreeHostCountMatchesAcquire:
             [_FakeRemoteRunner('remoteA'), _FakeRemoteRunner('remoteB')],
             quarantine=set(quarantine),
             now=lambda: 10_000.0,
-            benched_since=lambda name: 10_000.0 - benched_for_secs,
+            outage_since=lambda name: 10_000.0 - benched_for_secs,
         )
         counted = alloc.free_host_count(policy=policy)
 
@@ -2456,18 +2456,18 @@ class _LastResortHosts:
 
         self.now = 1_000.0
         self._quarantine: set[str] = set()
-        self._benched_since: dict[str, float] = {}
+        self._outage_since: dict[str, float] = {}
         self.alloc = HostAllocator(
             [remote if hasattr(remote, 'name') else _FakeRemoteRunner(remote) for remote in remotes],
             quarantine=self._quarantine,
             now=lambda: self.now,
-            benched_since=self._benched_since.get,
+            outage_since=self._outage_since.get,
         )
 
     def bench(self, name: str, *, dated: bool = True) -> None:
         self._quarantine.add(name)
         if dated:
-            self._benched_since[name] = self.now
+            self._outage_since[name] = self.now
 
     async def acquire(self, policy=POLICY):
         return await self.alloc.acquire(_local_factory, policy=policy)

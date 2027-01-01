@@ -4161,7 +4161,7 @@ one home; the code is
 | State of a remote | Keeps the workstation back | Why |
 |---|---|---|
 | free or busy | always | It can take the verify now, or will when the one it runs ends. |
-| benched `ru` or `skew` | for the grace, from the start of the bench | Most such benches are short blips; one that outlasts the grace is an outage. |
+| benched `ru` or `skew` | for the grace, from its first bench since it last gave a verdict | Most such benches are short blips; one that outlasts the grace is an outage. |
 | benched `power` or `disk` | the same | A laptop on battery for hours, or a full disk, stops counting after one grace. |
 | benched `admission` | the same | About the time a newly admitted host needs to pass `ensure-gate`. |
 | benched `divergence` | the same | Only an operator brings it back, so it stops counting after one grace. |

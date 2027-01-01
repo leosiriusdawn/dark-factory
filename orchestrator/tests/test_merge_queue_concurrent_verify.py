@@ -5134,11 +5134,11 @@ class TestStopDrainSurvivesARaisingRemoteAbort:
             def __init__(
                 self, remote_runners: list, *, quarantine: set[str] | None = None,
                 on_dropped: Callable[[Any, bool], None] | None = None,
-                now: Callable[[], float], benched_since: Callable[[str], float | None],
+                now: Callable[[], float], outage_since: Callable[[str], float | None],
             ) -> None:
                 super().__init__(
                     [*remote_runners, remote_b], quarantine=quarantine, on_dropped=on_dropped,
-                    now=now, benched_since=benched_since,
+                    now=now, outage_since=outage_since,
                 )
 
         config = lane_scene_config(git_repo, git_config, verify_host_policy='prefer_remote')

@@ -260,12 +260,12 @@ class HostQuarantine:
         quarantines then share one source of truth, and a bench here stops
         ``acquire_remote`` handing the host out with no allocator rebuild.
         A host the allocator drops is forgotten here (:meth:`_forget_dropped_host`).
-        The allocator also gets this lane's clock and its bench dates, which
-        ``local_last_resort`` ages a benched host by.
+        The allocator also gets this lane's clock and the date each benched
+        host's outage began, which ``local_last_resort`` ages it by.
         """
         return factory(
             list(remotes), quarantine=self._runner_quarantine, on_dropped=self._forget_dropped_host,
-            now=self._clock.now, benched_since=self._benched_since,
+            now=self._clock.now, outage_since=self._outage_since,
         )
 
     def remote_runners_from(self, config: OrchestratorConfig, cwd: Path) -> list:
@@ -926,10 +926,10 @@ class HostQuarantine:
         """Host *name* ran a verify to a verdict, so its next bench is dated afresh."""
         self._unproven_since.pop(name, None)
 
-    def _benched_since(self, name: str) -> float | None:
-        """Since when benched *name* has been no use to the lane; None when this lane dates no open bench.
+    def _outage_since(self, name: str) -> float | None:
+        """When benched *name* was first benched since it last gave a verdict; None when this lane has no date.
 
-        The open bench's start, or an earlier bench's when *name* was
+        That is the open bench's start, or an earlier bench's when *name* was
         re-admitted since and lost the pool again before giving a verdict:
         else a host that answers every probe and loses every verify would
         never age past ``local_last_resort``'s grace.

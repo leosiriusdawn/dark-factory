@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from pathlib import Path
 from typing import Any
 
@@ -38,37 +38,45 @@ from _merge_lane_fakes import (
 from _orch_helpers import wait_responsive
 
 from orchestrator.config import apply_reload
-from orchestrator.merge_lane import MergeRequest
+from orchestrator.merge_lane import MergeLane, MergeRequest
 from orchestrator.verify import VerifyResult
 from orchestrator.verify_runner import RunnerUnavailable
 
 pytestmark = [pytest.mark.asyncio, pytest.mark.medium]
 
 _REMOTE = 'verify-trial'
-_NEVER_RUNS_OUT = 1e12
+#: A grace the lane's loops never run out. Scenes skip it a few times over on a
+#: clock that must stay behind the real one: the merge-worktree reaper ages real mtimes by it.
+_NEVER_RUNS_OUT = 1e8
 
 
 class _LosesVerifies(FakeRemoteRunner):
-    """A remote that answers every probe and loses the link of every verify while *losing*."""
+    """A remote that, while *losing*, loses the link of every verify a whole ``_NEVER_RUNS_OUT`` into it.
+
+    Once benched it answers a probe only while the request it loses waits for a
+    host (:meth:`answer_probes_while_waiting`), so it never comes back in the
+    middle of that request's re-merge, however slow git is.
+    """
 
     losing = True
+
+    def __init__(self, name: str, *, clock: FakeClock) -> None:
+        super().__init__(name)
+        self._clock = clock
+        self._answers_probes: Callable[[], bool] = lambda: False
+
+    def answer_probes_while_waiting(self, lane: MergeLane, request: MergeRequest) -> None:
+        self._answers_probes = lambda: lane_state(lane, request.request_id) == 'awaiting_host'
+
+    async def health(self) -> bool:
+        return await super().health() and self._answers_probes()
 
     async def run_merge_verify(self, merge_sha: str, spec: Any) -> VerifyResult:
         if self.losing:
             self.calls.append(merge_sha)
+            self._clock.time += _NEVER_RUNS_OUT
             raise RunnerUnavailable(f'{self.name}: ssh exit 255')
         return await super().run_merge_verify(merge_sha, spec)
-
-
-def _clock_slower_than_a_remerge() -> FakeClock:
-    """A lane clock on which a benched host is still out when its lost request has been re-merged.
-
-    Each lane sleep really waits a second, so a re-merge's git work fits
-    inside one reprobe interval, as it does in production.
-    """
-    clock = healthy_verify_clock()
-    clock.sleep_cap = 1.0
-    return clock
 
 
 def _last_resort_scene(
@@ -157,17 +165,15 @@ async def test_past_the_grace_the_workstation_takes_the_verify(
 async def test_a_remote_that_probes_healthy_but_loses_every_verify_yields_to_the_workstation(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    scene = _last_resort_scene(tmp_path, monkeypatch, grace_secs=600.0)
-    remote, verifier = _LosesVerifies(_REMOTE), FakeVerifier()
+    scene, clock = _last_resort_scene(tmp_path, monkeypatch), healthy_verify_clock()
+    remote, verifier = _LosesVerifies(_REMOTE, clock=clock), FakeVerifier()
     reqs = await lane_requests(scene, 'A', 'B')
-    async with _running(scene, remote, verifier, clock=_clock_slower_than_a_remerge()) as run:
-        submitted_at = run.clock.now()
+    async with _running(scene, remote, verifier, clock=clock) as run:
+        remote.answer_probes_while_waiting(run.lane, reqs['A'])
         run.put(reqs['A'], reqs['B'])
         outcomes = [await run.lane_run.outcome(reqs[name]) for name in ('A', 'B')]
-        landed_at = run.clock.now()
 
     assert [outcome.status for outcome in outcomes] == ['done'] * 2, outcomes
-    assert landed_at - submitted_at >= 600.0
     assert len(remote.calls) > 1, 'the remote was re-admitted and tried again within the grace'
     assert _verifies(scene, reqs['A'])[-1]['runner_reason'] == 'local_last_resort'
 
@@ -175,25 +181,24 @@ async def test_a_remote_that_probes_healthy_but_loses_every_verify_yields_to_the
 async def test_a_verdict_on_the_remote_gives_its_next_outage_a_whole_grace(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    scene = _last_resort_scene(tmp_path, monkeypatch, grace_secs=600.0)
-    remote, verifier = _LosesVerifies(_REMOTE), FakeVerifier()
+    scene, clock = _last_resort_scene(tmp_path, monkeypatch), healthy_verify_clock()
+    remote, verifier = _LosesVerifies(_REMOTE, clock=clock), FakeVerifier()
     reqs = await lane_requests(scene, 'A', 'B')
-    async with _running(scene, remote, verifier, clock=_clock_slower_than_a_remerge()) as run:
+    async with _running(scene, remote, verifier, clock=clock) as run:
+        remote.answer_probes_while_waiting(run.lane, reqs['A'])
         run.put(reqs['A'])
         await lane_until(lambda: bool(remote.calls), label="the remote lost A's verify")
         remote.losing = False
         assert (await run.lane_run.outcome(reqs['A'])).status == 'done'
         assert _verifies(scene, reqs['A'])[-1]['runner'] == _REMOTE
-        await _lane_time_passes(run, 1200.0)
+        clock.time += _NEVER_RUNS_OUT
 
         remote.unreachable = True
-        submitted_at = run.clock.now()
-        run.put(reqs['B'])
+        await _waits_out_an_outage(run, reqs['B'])
+        clock.time += _NEVER_RUNS_OUT
         assert (await run.lane_run.outcome(reqs['B'])).status == 'done'
-        landed_at = run.clock.now()
 
     assert verifier.verified == ['B']
-    assert landed_at - submitted_at >= 600.0
 
 
 async def test_within_the_grace_the_verify_waits_for_the_remote_to_come_back(
