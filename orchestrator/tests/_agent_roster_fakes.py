@@ -16,13 +16,15 @@ FULL_TRUST = {'source': True, 'prompts': True, 'provider_credential': True}
 ROLE = 'reviewer_comprehensive'
 
 
-def host_entry(name: str = 'box', *, number: int = 1, host: Mapping[str, Any] = {}, **grant: Any) -> dict[str, Any]:
-    """The roster entry of a machine whose grant to ``PROJECT`` is enabled; *grant* and *host* override its fields."""
+def host_entry(
+    name: str = 'box', *, number: int = 1, project: str = PROJECT, host: Mapping[str, Any] = {}, **grant: Any,
+) -> dict[str, Any]:
+    """The roster entry of a machine whose grant to *project* is enabled; *grant* and *host* override its fields."""
     return {
         'ssh_host': f'{name}-agent', 'host_key': 'ssh-ed25519 AAAA', 'machine_id': f'{number:032x}',
         'principal': 'df-agent', 'worker_root': '/srv/work', 'gate_root': '/srv/gate', 'min_free_disk_gib': 1,
         'approved_files': '/srv/approved',
-        'projects': {PROJECT: {
+        'projects': {project: {
             'git_target': '/srv/repos/dark_factory.git', 'roles': [ROLE], 'slots': 1, 'trust': dict(FULL_TRUST),
             'enabled': True, **grant,
         }},

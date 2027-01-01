@@ -111,7 +111,8 @@ pytestmark = pytest.mark.medium
 # task-selector-index, registered the same way, follows that, and
 # task-selector-governor, registered the same way, follows it (task 8396).
 # shadow-eval precedes merge-worker, which is built with its coordinator as
-# the finalized sink, and shadow-settle comes last (task 5388). rejoin-wait,
+# the finalized sink, and shadow-settle follows every sweep before it (task 5388).
+# agent-recovery, always on, comes last (task 15641). rejoin-wait,
 # always on, follows stranded-reconcile on its interval (task 10216), with
 # deferral-sweep between them (task 6526).
 # claimant-lease follows merge-worker, so it stops before it and freezes the
@@ -151,6 +152,7 @@ _CANONICAL_ORDER = [
     'known-red-search',
     'agent-cgroup-sweep',
     'shadow-settle',
+    'agent-recovery',
 ]
 
 

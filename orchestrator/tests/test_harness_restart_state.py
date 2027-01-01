@@ -71,6 +71,8 @@ HARNESS_REGISTER = ORCHESTRATOR + 'harness_restart_state.py'
 
 HARNESS_SCOPE = StateScope(
     files=frozenset({
+        ORCHESTRATOR + 'agent_pool.py',
+        ORCHESTRATOR + 'agent_recovery.py',
         ORCHESTRATOR + 'already_landed_abstain_memo.py',
         ORCHESTRATOR + 'api_health_policy.py',
         ORCHESTRATOR + 'auto_eval_pair.py',
