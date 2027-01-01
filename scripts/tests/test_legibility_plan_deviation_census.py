@@ -84,6 +84,7 @@ def test_settings_none_returns_defaults_silently(caplog):
     assert settings.rate_rise_factor == 2.0
     assert settings.min_records == 10
     assert settings.pattern_share == 0.5
+    assert settings.pattern_share_rise == 0.10
     assert settings.prose_only_min == 3
     assert settings.cooldown_days == 7
     assert settings.horizon_days == 28
@@ -99,6 +100,7 @@ def test_settings_valid_overrides_apply_verbatim(caplog):
         'rate_rise_factor': 3,
         'min_records': 5,
         'pattern_share': 0.6,
+        'pattern_share_rise': 0.2,
         'prose_only_min': 2,
         'cooldown_days': 3,
         'horizon_days': 35,
@@ -110,6 +112,7 @@ def test_settings_valid_overrides_apply_verbatim(caplog):
     assert settings.rate_rise_factor == 3
     assert settings.min_records == 5
     assert settings.pattern_share == 0.6
+    assert settings.pattern_share_rise == 0.2
     assert settings.prose_only_min == 2
     assert settings.cooldown_days == 3
     assert settings.horizon_days == 35
@@ -125,6 +128,7 @@ def test_settings_bad_fields_fall_back_per_field_in_one_warning(caplog):
         'rate_rise_factor': '2.0',
         'min_records': True,
         'pattern_share': 1.5,
+        'pattern_share_rise': 0,
         'prose_only_min': -1,
         'horizon_days': 7,
         'meta_roots': 'x',
@@ -136,6 +140,7 @@ def test_settings_bad_fields_fall_back_per_field_in_one_warning(caplog):
     assert settings.rate_rise_factor == defaults.rate_rise_factor
     assert settings.min_records == defaults.min_records
     assert settings.pattern_share == defaults.pattern_share
+    assert settings.pattern_share_rise == defaults.pattern_share_rise
     assert settings.prose_only_min == defaults.prose_only_min
     assert settings.horizon_days == defaults.horizon_days
     assert settings.meta_roots == defaults.meta_roots
@@ -145,10 +150,10 @@ def test_settings_bad_fields_fall_back_per_field_in_one_warning(caplog):
     assert len(warnings) == 1
     message = warnings[0].getMessage()
     for key in (
-        'rate_rise_factor', 'min_records', 'pattern_share', 'prose_only_min',
-        'horizon_days', 'meta_roots', 'enabled', 'rate_rise_factr',
+        'rate_rise_factor', 'min_records', 'pattern_share', 'pattern_share_rise',
+        'prose_only_min', 'horizon_days', 'meta_roots', 'enabled', 'rate_rise_factr',
     ):
-        assert key in message
+        assert re.search(rf'\b{key}\b', message), key
     assert 'cooldown_days' not in message
 
 
@@ -190,6 +195,7 @@ def test_shipped_config_block_is_accepted_without_warning(caplog):
     cfg = config_mod.load_config(SHIPPED_CONFIG_PATH)
 
     assert isinstance(cfg.plan_deviation_census, dict)
+    assert set(cfg.plan_deviation_census) == set(config_mod.PlanDeviationCensus.model_fields)
     settings = mod.settings_from_mapping(cfg.plan_deviation_census)
 
     assert settings == config_mod.PlanDeviationCensus()
