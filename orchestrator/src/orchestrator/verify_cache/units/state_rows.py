@@ -1,5 +1,5 @@
-"""The registry rows of what state.py defines: the loop's record of each class and of each host, and
-the notices still to be told (an outbox: written with the change, gone once filed).
+"""The registry rows of what state.py defines: the loop's record of each class and of each host, what
+was last seen of a class on a host, and the notices still to be told (an outbox: written with the change, gone once filed).
 
 Each function works on the connection of a transaction its caller opened (store.py).
 """
@@ -24,6 +24,8 @@ from orchestrator.verify_cache.units.state import (
     InhibitionReason,
     Notice,
     NoticeKind,
+    Sighting,
+    SightingKind,
 )
 
 SCHEMA: Final = """
@@ -50,6 +52,14 @@ CREATE TABLE IF NOT EXISTS test_unit_hosts (
     verified_at TEXT,
     merge_verified_at TEXT,
     updated_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS test_unit_sightings (
+    unit_class TEXT NOT NULL,
+    host TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    evidence_event_id INTEGER NOT NULL,
+    at TEXT NOT NULL,
+    PRIMARY KEY (unit_class, host, kind)
 );
 CREATE TABLE IF NOT EXISTS test_unit_notices (
     notice_id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -147,6 +157,26 @@ def host_records(conn: sqlite3.Connection) -> tuple[HostRecord, ...]:
 def host_record(conn: sqlite3.Connection, host: str) -> HostRecord:
     """The record of *host*, or the empty one it starts with."""
     return next((record for record in host_records(conn) if record.host == host), HostRecord(host))
+
+
+def write_sightings(conn: sqlite3.Connection, sightings: Iterable[Sighting]) -> None:
+    """Write *sightings*, each replacing the last of its class, host and kind."""
+    conn.executemany(
+        'INSERT OR REPLACE INTO test_unit_sightings (unit_class, host, kind, evidence_event_id, at) VALUES (?, ?, ?, ?, ?)',
+        [
+            (seen.unit_class.value, seen.host, seen.kind.value, seen.evidence_event_id, seen.at.isoformat())
+            for seen in sightings
+        ],
+    )
+
+
+def sightings(conn: sqlite3.Connection) -> tuple[Sighting, ...]:
+    rows = conn.execute(
+        'SELECT unit_class, host, kind, evidence_event_id, at FROM test_unit_sightings ORDER BY unit_class, host, kind')
+    return tuple(
+        Sighting(TestUnitClass(unit_class), host, SightingKind(kind), event, datetime.fromisoformat(at))
+        for unit_class, host, kind, event, at in rows
+    )
 
 
 def add_notices(conn: sqlite3.Connection, notices: Iterable[Notice]) -> None:

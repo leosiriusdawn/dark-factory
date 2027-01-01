@@ -64,7 +64,14 @@ from orchestrator.verify_cache.units.pins import (
     pinned_by,
     subject_kind_of,
 )
-from orchestrator.verify_cache.units.state import FILINGS_KEPT, ClassRecord, FilingDay, HostRecord
+from orchestrator.verify_cache.units.state import (
+    FILINGS_KEPT,
+    ClassFacts,
+    ClassRecord,
+    FilingDay,
+    HostRecord,
+    Sighting,
+)
 from orchestrator.verify_cache.units.state_rows import PendingNotice
 from orchestrator.verify_cache.units.verify_record import CacheUse, TestUnitsRecord
 
@@ -400,6 +407,26 @@ class TestUnitStore:
         if evicted is not None:
             logger.warning('verify_cache.units.canary_failed host=%s evicted recordings=%d builds=%d',
                            host, evicted.recordings, evicted.builds)
+
+    async def count_verify(self, verify: TestUnitsRecord, *, evidence_event_id: int) -> None:
+        """Add what *verify*, event *evidence_event_id*, brought to the clean period of each class it
+        allowed, and keep what it showed of them on its host. With no report it opens no store."""
+        host = verify.host
+        if host is None or not verify.reports:
+            return
+        now = self._clock()
+        await self._call(lambda conn: _count_verify(conn, verify, host, evidence_event_id, now))
+
+    async def sightings(self) -> tuple[Sighting, ...]:
+        """What was last seen of each class on each host."""
+        return await self._call(state_rows.sightings)
+
+    async def decide_states(self, classes: Collection[TestUnitClass]) -> None:
+        """Put each of *classes* in the state the loop's rows give it now, with the notices of its change."""
+        now = self._clock()
+        notices = await self._call(lambda conn: _decide_states(conn, sorted(classes), now))
+        for notice in notices:
+            logger.info('verify_cache.units.%s %s', notice.kind, notice.headline)
 
     async def pending_notices(self) -> tuple[PendingNotice, ...]:
         """What there is to tell somebody, in the order it happened."""
@@ -834,6 +861,49 @@ def _note_hosts(conn: sqlite3.Connection, verify: TestUnitsRecord, name: str, no
     state_rows.write_host_record(conn, asked.record, now)
     state_rows.add_notices(conn, [*notices, *asked.notices])
     return evicted
+
+
+def _count_verify(
+    conn: sqlite3.Connection, verify: TestUnitsRecord, host: str, evidence_event_id: int, now: datetime,
+) -> None:
+    for unit_class in sorted(verify.classes):
+        state_rows.write_class_record(conn, state.counted(_class_record(conn, unit_class, now), verify), now)
+    state_rows.write_sightings(conn, state.seen(verify, host, evidence_event_id, now))
+
+
+def _decide_states(
+    conn: sqlite3.Connection, classes: Sequence[TestUnitClass], now: datetime,
+) -> tuple[state.Notice, ...]:
+    pins, hosts = _pins(conn), state_rows.host_records(conn)
+    recorded = _recorded_units(conn, now - RECORDING_MAX_AGE)
+    notices: list[state.Notice] = []
+    for unit_class in classes:
+        facts = _class_facts(unit_class, pins, hosts, recorded)
+        moved = state.moved(_class_record(conn, unit_class, now), facts, now)
+        state_rows.write_class_record(conn, moved.record, now)
+        notices.extend(moved.notices)
+    state_rows.add_notices(conn, notices)
+    return tuple(notices)
+
+
+def _class_facts(
+    unit_class: TestUnitClass, pins: tuple[Pin, ...], hosts: tuple[HostRecord, ...],
+    recorded: Mapping[TestUnitClass, frozenset[str]],
+) -> ClassFacts:
+    """What *unit_class* is judged by: its own of *pins*, every one of *hosts*, and its *recorded* units."""
+    return ClassFacts(
+        tuple(pin for pin in pins if pin.unit_class is unit_class), hosts, recorded.get(unit_class, frozenset()))
+
+
+def _recorded_units(conn: sqlite3.Connection, cutoff: datetime) -> Mapping[TestUnitClass, frozenset[str]]:
+    """The units of each class that have a live recording."""
+    units: dict[TestUnitClass, set[str]] = {}
+    for unit_class, test_unit in conn.execute(
+        'SELECT DISTINCT unit_class, test_unit FROM test_unit_recordings WHERE julianday(ran_at) >= julianday(?)',
+        (cutoff.isoformat(),),
+    ):
+        units.setdefault(TestUnitClass(unit_class), set()).add(test_unit)
+    return {unit_class: frozenset(names) for unit_class, names in units.items()}
 
 
 def _note_recorded(conn: sqlite3.Connection, subject_kind: PinSubject, subjects: Collection[str], now: datetime) -> None:

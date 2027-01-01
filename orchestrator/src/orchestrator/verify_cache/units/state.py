@@ -13,6 +13,7 @@ comes with the notices that tell it, which the same transaction writes.
 from __future__ import annotations
 
 import dataclasses
+from collections import Counter
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
@@ -25,9 +26,11 @@ from orchestrator.verify_cache.units.documents import (
     ClassState,
     DivergenceKind,
     TestUnitClass,
+    TestUnitDecision,
     rust_unit_program,
 )
 from orchestrator.verify_cache.units.pins import Pin, PinSubject
+from orchestrator.verify_cache.units.verify_record import TestUnitsRecord
 
 #: How many tasks a class files a day, its summaries apart (A8.6 Storms).
 TASKS_A_DAY: Final = 10
@@ -177,6 +180,27 @@ class ClassFacts:
     recorded_units: frozenset[str]
 
 
+class SightingKind(StrEnum):
+    """What a verify can show of a class on a host."""
+
+    HELD = 'held'
+    """A merge verify whose units replayed or would have."""
+    REPLAYED = 'replayed'
+    LEFT_OUT = 'left_out'
+    """A program nobody needed was not built."""
+
+
+@dataclass(frozen=True)
+class Sighting:
+    """The last verify event that showed *kind* of *unit_class* on *host*, and when it was admitted."""
+
+    unit_class: TestUnitClass
+    host: str
+    kind: SightingKind
+    evidence_event_id: int
+    at: datetime
+
+
 class NoticeKind(StrEnum):
     """What the loop tells somebody: a change of state, for Leo, or a fault of the loop's own."""
 
@@ -297,6 +321,37 @@ def _inhibited(record: ClassRecord) -> str:
         return 'not inhibited'
     return 'inhibited by ' + ' and '.join(
         f'{inhibition.reason} since {inhibition.since.isoformat()}' for inhibition in record.inhibitions)
+
+
+# --- what a verify adds --------------------------------------------------------------------------
+
+
+def counted(record: ClassRecord, verify: TestUnitsRecord) -> ClassRecord:
+    """*record*, of a class *verify* allowed, with what it adds to the clean period: one merge verify,
+    however many reports it brought, and every held recording its real runs checked."""
+    checked = Counter(
+        unit.test_unit for report in verify.reports for unit in report.units
+        if unit.checked and unit.unit_class is record.unit_class
+    )
+    by_unit = Counter(record.unit_checks) + checked if record.unit_class is CHECKED_BY_UNIT else record.unit_checks
+    return dataclasses.replace(
+        record, merge_verifies=record.merge_verifies + (verify.role == 'merge'),
+        checks=record.checks + checked.total(), unit_checks=by_unit,
+    )
+
+
+def seen(verify: TestUnitsRecord, host: str, evidence_event_id: int, now: datetime) -> tuple[Sighting, ...]:
+    """What *verify*, event *evidence_event_id* on *host*, shows of each class. Only rust's programs are left out."""
+    shown: set[tuple[TestUnitClass, SightingKind]] = set()
+    for report in verify.reports:
+        for unit in report.units:
+            if unit.decision is TestUnitDecision.REPLAY:
+                shown.add((unit.unit_class, SightingKind.REPLAYED))
+            if unit.decision is not TestUnitDecision.RUN and verify.role == 'merge':
+                shown.add((unit.unit_class, SightingKind.HELD))
+        if report.left_out:
+            shown.add((TestUnitClass.RUST, SightingKind.LEFT_OUT))
+    return tuple(Sighting(unit_class, host, kind, evidence_event_id, now) for unit_class, kind in sorted(shown))
 
 
 # --- what spoils the clean period -----------------------------------------------------------------
