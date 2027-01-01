@@ -103,3 +103,19 @@ def test_dropping_a_key_the_index_lacks_for_that_task_names_both() -> None:
 
     with pytest.raises(ValueError, match=r"'holder'.*'a/b'"):
         index.rewrite('holder', before=frozenset({'a/b'}), after=NOTHING)
+
+
+#: One set for both cases below: whichever key it yields first, one case holds that key.
+_BOTH_DROPPED = frozenset({'a/b', 'x/y'})
+
+
+@pytest.mark.parametrize('held_key', sorted(_BOTH_DROPPED))
+def test_a_refused_rewrite_changes_nothing(held_key: str) -> None:
+    index = HeldKeyIndex()
+    index.rewrite('holder', before=NOTHING, after=frozenset({held_key}))
+
+    with pytest.raises(ValueError):
+        index.rewrite('holder', before=_BOTH_DROPPED, after=frozenset({'z'}))
+
+    assert index.holders_conflicting_with(held_key) == {'holder'}
+    assert index.holders_conflicting_with('z') == set()
