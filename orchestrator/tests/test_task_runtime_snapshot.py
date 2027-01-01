@@ -40,7 +40,7 @@ from orchestrator.agent_placement_view import PlacementUnreadable
 from orchestrator.artifacts import ImplementerIteration, TaskArtifacts
 from orchestrator.config import GitConfig
 from orchestrator.git_ops import GitOps
-from orchestrator.lane_lifecycle import LaneState
+from orchestrator.lane_lifecycle import LaneLifecycle, LaneState
 from orchestrator.task_runtime import build_task_runtime_snapshot
 
 pytestmark = pytest.mark.medium
@@ -227,7 +227,7 @@ class TestAgentPlacement:
         if layout == 'pooled':
             git_ops = GitOps(warm_config(), git_repo, warm_lane_pool_size=2)
             for lane, task in (('_lane-1', '42'), ('_lane-2', '43')):
-                git_ops._lane_lifecycle.note_assigned(lane, task_id=task)
+                LaneLifecycle(git_ops.worktree_base).note_assigned(lane, task_id=task)
                 make_task_artifacts(git_ops.worktree_base, lane, task)
             return git_ops
         git_ops = GitOps(GitConfig(worktree_dir='.worktrees'), git_repo)
