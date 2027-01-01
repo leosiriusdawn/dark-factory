@@ -137,31 +137,6 @@
     ],
     "usage": "[OPTIONS]"
   },
-  "agent-host trial": {
-    "usage": "[OPTIONS]",
-    "options": [
-      [
-        "--host TEXT",
-        "The host, as agent-hosts.yaml names it  [required]"
-      ],
-      [
-        "--role TEXT",
-        "The role it is tried for, which its grant has to list  [required]"
-      ],
-      [
-        "--json",
-        "Print the evidence as one JSON document"
-      ],
-      [
-        "--config PATH",
-        "Path to orchestrator config YAML (REQUIRED unless ORCH_CONFIG_PATH is set). Selects the target project — sets project_root and fused_memory.project_id."
-      ],
-      [
-        "--help",
-        "Show this message and exit."
-      ]
-    ]
-  },
   "cancel-verify": {
     "options": [
       [
@@ -1242,5 +1217,30 @@
       ]
     ],
     "usage": "[OPTIONS]"
+  },
+  "agent-host trial": {
+    "usage": "[OPTIONS]",
+    "options": [
+      [
+        "--host TEXT",
+        "The host, as agent-hosts.yaml names it  [required]"
+      ],
+      [
+        "--role TEXT",
+        "The role it is tried for, which its grant has to list  [required]"
+      ],
+      [
+        "--json",
+        "Print the evidence as one JSON document"
+      ],
+      [
+        "--config PATH",
+        "Path to orchestrator config YAML (REQUIRED unless ORCH_CONFIG_PATH is set). Selects the target project — sets project_root and fused_memory.project_id."
+      ],
+      [
+        "--help",
+        "Show this message and exit."
+      ]
+    ]
   }
 }
