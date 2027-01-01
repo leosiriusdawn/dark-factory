@@ -6,7 +6,9 @@ decides each still-parked member's fate from git.  A branch already on main
 goes done with found_on_main evidence when the landing is attributable, and
 otherwise is escalated and goes back to pending.  A landing whose effect main
 later rewrote away still counts when the delivered-checks differential confirms
-a check the member declared, and its provenance says so (task 4497).  An
+a check the member declared, and its provenance says so (task 4497).  One
+confirmed check attributes the landing, but the done-write needs every declared
+check on main, so a member missing another still goes back to pending.  An
 unlanded member goes back to pending for a fresh solo merge, first stripped of
 any unlanded stack base when the caller asks (task 5618).
 """
@@ -166,8 +168,9 @@ class MemberRedriver:
         if verdict.accepted:
             await redrive_member(mid, True, verdict.evidence_sha, landing=verdict)
             logger.info(
-                'Train %s: member %s already on main — marked done '
-                '(found_on_main, sha=%s, rescued_by_delivered_checks=%s)',
+                'Train %s: member %s already on main — landing attributed '
+                '(found_on_main, sha=%s, rescued_by_delivered_checks=%s) and '
+                'handed to the done-write, which may still withhold it',
                 label, mid, verdict.evidence_sha, verdict.rescued_by_delivered_checks,
             )
             return MemberRedriveOutcome.ON_MAIN_ATTRIBUTED

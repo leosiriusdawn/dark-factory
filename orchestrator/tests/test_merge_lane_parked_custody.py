@@ -236,6 +236,23 @@ class TestRedriveRescue:
         assert provenance['kind'] == 'found_on_main'
         assert capability_check('rx')['name'] in provenance['note']
 
+    async def test_a_second_check_absent_from_main_sends_the_member_back_to_pending(
+        self, lane: _Lane, escalations: EscalationQueue,
+    ) -> None:
+        """One confirmed check attributes the landing, but the done-write needs
+        every declared check on main.  The landing being attributed, no
+        provenance_unattributed L1 is filed."""
+        sched = _ReadableScheduler('rx', 'never_landed')
+
+        outcome = await self._redrive(
+            lane, sched, escalations, delivered_checks=DeliveredChecksConfig(enabled=True),
+        )
+
+        assert outcome is MemberRedriveOutcome.ON_MAIN_ATTRIBUTED
+        assert sched.statuses['rx'][-1] == 'pending'
+        assert 'rx' not in sched.provenance
+        assert escalations.get_by_task('rx', status='pending') == []
+
     async def test_a_failed_task_read_is_what_the_escalation_reports(
         self, lane: _Lane, escalations: EscalationQueue,
     ) -> None:
