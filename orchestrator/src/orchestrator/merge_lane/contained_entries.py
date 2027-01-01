@@ -11,10 +11,18 @@ import enum
 from collections.abc import Sequence
 
 from orchestrator.merge_lane.remerge_base import entry_successor_base
+from orchestrator.merge_lane.suspension import resolved_with_shutdown
 from orchestrator.merge_lane.tested_tree import TestedTree
-from orchestrator.merge_lane.types import InflightEntry, InflightVerifyResult
+from orchestrator.merge_lane.types import InflightEntry, InflightVerifyResult, MergeOutcome
 
-__all__ = ['LANDED_STATUSES', 'built_on_commits', 'contained_entries', 'entries_to_adopt', 'run_rests_on_main']
+__all__ = [
+    'LANDED_STATUSES',
+    'built_on_commits',
+    'contained_entries',
+    'entries_to_adopt',
+    'run_rests_on_main',
+    'settled_without_landing',
+]
 
 
 def _built_on_stack(tree: TestedTree) -> tuple[str, ...]:
@@ -67,6 +75,19 @@ class _Claim(enum.Enum):
 
 #: The outcome statuses of a request that landed.
 LANDED_STATUSES = frozenset({'done', 'already_merged'})
+
+
+def settled_without_landing(entry: InflightEntry) -> MergeOutcome | None:
+    """The outcome that settled *entry*'s request without landing it, else None.
+
+    A request stop() answered with the shutdown outcome is suspended, not
+    settled, so it may still land."""
+    future = entry.item.request.result
+    if not future.done() or future.cancelled() or future.exception() is not None:
+        return None
+    if resolved_with_shutdown(future) or future.result().status in LANDED_STATUSES:
+        return None
+    return future.result()
 
 
 def _delivered(entry: InflightEntry) -> _Claim | None:

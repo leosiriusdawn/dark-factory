@@ -19,7 +19,7 @@ import asyncio
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -45,7 +45,15 @@ from _merge_deep_scene import (
     place_and_build,
 )
 from _merge_deep_scene import git_repo as git_repo
-from _merge_lane_fakes import FakeVerifier, VerifyScript, VerifyTasks, fails, hangs_until, passes
+from _merge_lane_fakes import (
+    FakeRemoteRunner,
+    FakeVerifier,
+    VerifyScript,
+    VerifyTasks,
+    fails,
+    hangs_until,
+    passes,
+)
 from _merge_lane_fakes import verifies as verifies
 from _orch_helpers import DEEP_LANDING_SCENE_TEST_TIMEOUT, wait_responsive
 from _poll_responsive import poll_responsive
@@ -177,6 +185,26 @@ def _remote_lease(name: str, abort_open: asyncio.Event) -> HostLease:
         return 0
 
     return _remote_lease_aborting_with(name, _cancel_verify)
+
+
+class _ErrsWhenAborted(FakeRemoteRunner):
+    """A remote whose verify runs until its abort is sent and then raises; the
+    abort replies once *replies_after* returns."""
+
+    def __init__(self, replies_after: Callable[[], Awaitable[object]]) -> None:
+        self.started = asyncio.Event()
+        self._aborted = asyncio.Event()
+        self._replies_after = replies_after
+        super().__init__('a-host', entered=self.started, release=self._aborted)
+
+    async def cancel_verify(self) -> int:
+        self._aborted.set()
+        await self._replies_after()
+        return await super().cancel_verify()
+
+    async def run_merge_verify(self, merge_sha: str, spec: Any) -> VerifyResult:
+        await super().run_merge_verify(merge_sha, spec)
+        raise RuntimeError('the verify errored while its abort was in flight')
 
 
 def _abort_sent(lease: HostLease) -> bool:
@@ -825,3 +853,50 @@ class TestAdoptionOwnsTheVerifiesItClaims:
         assert not {EventType.verdict_voided, EventType.speculative_discard} & set(
             _events_for_task(s.db_path, '395')
         )
+
+    @pytest.mark.parametrize('finalize_waits', [False, True])
+    @pytest.mark.parametrize('cancel_lands', ['after_the_verify_returned', 'while_the_verify_unwinds'])
+    async def test_a_verify_that_answers_blocked_while_its_abort_is_in_flight_never_lands(
+        self, git_repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+        cancel_lands: str, finalize_waits: bool,
+    ) -> None:
+        """A's own verify errors between the adopter's claim and its cancel, so
+        A's request is answered 'blocked' while A is on T's vouch (task 12864)."""
+        s = await _scene(git_repo, tmp_path, monkeypatch)
+        a = await _merged(s, '401')
+        a.merge_wt = tmp_path / '_merge-401-verify'
+        await _add_worktree(s, a.merge_wt, _commit(a))
+        t = await _merged(s, '402', onto=_commit(a))
+
+        async def _until_the_cancel_may_land() -> None:
+            await asyncio.wait(
+                [a.request.result] if cancel_lands == 'while_the_verify_unwinds' else [a_verify],
+            )
+
+        remote = _ErrsWhenAborted(_until_the_cancel_may_land)
+        lease = HostLease(name=remote.name, runner=cast(Any, remote), is_local=False)
+        a_slot = s.frontier.append(a, lease=lease)
+        a_entry = a_slot.entry
+        assert a_entry is not None
+        a_verify = asyncio.ensure_future(s.worker.verify_dispatch.run_inflight_verify(
+            a, lease, entry_slot=a_slot, verify_wt=a_entry.verify_wt,
+        ))
+        a_entry.verify_task = a_verify
+        await wait_responsive(remote.started.wait(), label="A's remote verify under way")
+        t_slot = s.frontier.append(t)
+        waiting_finalize = (
+            asyncio.ensure_future(s.frontier.finalize(s.frontier.pop_head())) if finalize_waits else None
+        )
+
+        await _run_green_tip(s, t_slot)
+
+        assert a_entry.lands_on_vouch, "premise: T's green claimed A before A's verify answered"
+        assert a_verify.cancelled() is (cancel_lands == 'while_the_verify_unwinds')
+        finalized = (
+            await s.frontier.finalize_in_order() if waiting_finalize is None else [await waiting_finalize]
+        )
+        assert finalized == [False]
+        assert s.adv == [], "a request answered 'blocked' must not reach main"
+        assert _outcome(a).status == 'blocked'
+        assert not t.request.result.done(), "A's failure settles nothing for T"
+        assert not a.merge_wt.exists(), 'the worktree the claim moved onto A is released'
