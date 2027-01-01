@@ -28,7 +28,10 @@ from orchestrator.agent_hosts import (
 from orchestrator.agent_ledger import AgentLedger, LedgerSnapshot, LedgerUnavailable
 from orchestrator.agent_worker_profiles import profile_of_role
 
-__all__ = ['AgentPool', 'IsQualified', 'NotPlaced', 'NotPlacedReason', 'RosterReload', 'nothing_is_qualified', 'refusal_on']
+__all__ = [
+    'AgentPool', 'IsQualified', 'NotPlaced', 'NotPlacedReason', 'RosterReload', 'nothing_is_qualified', 'refusal_on',
+    'slots_taken',
+]
 
 
 class NotPlacedReason(StrEnum):

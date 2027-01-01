@@ -7,9 +7,11 @@ import importlib
 import json
 import os
 import sys
+from pathlib import Path
 from typing import NoReturn
 
 import click
+from shared.project_layout import agent_attempts_db
 
 from orchestrator.cli_config import pass_config
 from orchestrator.config import OrchestratorConfig
@@ -36,6 +38,8 @@ def check(host_name: str, as_json: bool, config: OrchestratorConfig) -> None:
     it about the machine.  Starts no model and sends no credential.  A disabled
     grant can be checked too.
 
+    A benched host that passes is readmitted, and nothing else readmits it.
+
     Exit 0 when every requirement is met, 1 when one is not, 2 when refused
     before the host was contacted.
     """
@@ -59,5 +63,59 @@ def check(host_name: str, as_json: bool, config: OrchestratorConfig) -> None:
             "code), and the host's gate is built from that commit"
         )
     report = asyncio.run(check_agent_host(target, deployed_sha=deployed_sha, code_checkout=code_checkout))
-    click.echo(json.dumps(report.to_dict(), indent=2) if as_json else report.render())
+    readmitted = asyncio.run(_recheck_a_bench(config, host_name, report.refusals))
+    if as_json:
+        bench = {} if readmitted is None else {'readmitted': readmitted}
+        click.echo(json.dumps({**report.to_dict(), **bench}, indent=2))
+    else:
+        click.echo(report.render())
+        if readmitted is not None:
+            click.echo(f'{host_name} was benched, and ' + ('is readmitted' if readmitted else 'stays benched'))
     sys.exit(0 if report.ready else 1)
+
+
+async def _recheck_a_bench(config: OrchestratorConfig, host_name: str, refusals: tuple[str, ...]) -> bool | None:
+    """Journal the check of a benched host; whether that readmitted it, or None when it was not benched."""
+    from orchestrator.agent_host_health import HostRechecked
+    from orchestrator.agent_ledger import AgentLedger, LedgerUnavailable
+
+    ledger = AgentLedger(agent_attempts_db(config.project_root))
+    try:
+        hosts = (await ledger.snapshot()).hosts
+        if not any(health.host == host_name and health.is_benched for health in hosts):
+            return None
+        return not (await ledger.record_host(host_name, HostRechecked(refusals=refusals))).is_benched
+    except LedgerUnavailable as unavailable:
+        click.echo(f'Error: the check is not journaled, so a bench stays: {unavailable}', err=True)
+        return None
+
+
+@agent_host_cli.command('status')
+@click.option('--json', 'as_json', is_flag=True, help='Print the status as one JSON document')
+@pass_config()
+def status(as_json: bool, config: OrchestratorConfig) -> None:
+    """Show this project's agent hosts and every remote attempt that is not done with.
+
+    Reads the roster and the journal here and contacts no host, whether or not
+    an orchestrator runs.
+
+    Exit 0, or 1 when the journal or the roster cannot be used.
+    """
+    from orchestrator.agent_host_status import agent_host_status
+    from orchestrator.agent_hosts import AgentHosts, reread_agent_hosts
+    from orchestrator.agent_ledger import AgentLedger, LedgerUnavailable
+    from orchestrator.agent_pool import nothing_is_qualified
+
+    try:
+        snapshot = asyncio.run(AgentLedger(agent_attempts_db(config.project_root)).snapshot())
+    except LedgerUnavailable as unavailable:
+        click.echo(f'Error: {unavailable}', err=True)
+        sys.exit(1)
+    roster = reread_agent_hosts(AgentHosts(source=Path('agent-hosts.yaml'), hosts={}), os.environ)
+    shown = agent_host_status(
+        roster.hosts, snapshot, project_id=config.fused_memory.project_id, is_qualified=nothing_is_qualified,
+        roster_refusal=roster.refusal)
+    click.echo(json.dumps(shown.to_dict(), indent=2) if as_json else shown.render())
+    if roster.refusal is not None:
+        click.echo(f'Error: the roster cannot be used: {roster.refusal}', err=True)
+        sys.exit(1)
