@@ -8,6 +8,7 @@ Contract: ``plans/remote-agent-workers-prd.md`` §2 and §4.
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from enum import StrEnum
@@ -15,14 +16,19 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import Final, TypeAlias
 
-from orchestrator.agent_attempt_state import AttemptRecord, LeaseRefused, Refusal
+from orchestrator.agent_attempt_state import AttemptRecord, HostBinding, LeaseRefused, Refusal
 from orchestrator.agent_execution import AgentAttemptSpec
 from orchestrator.agent_host_ssh import host_binding
-from orchestrator.agent_hosts import AgentHosts, AgentHostsError, AgentHostTarget
+from orchestrator.agent_hosts import (
+    AgentHosts,
+    AgentHostsError,
+    AgentHostTarget,
+    reread_agent_hosts,
+)
 from orchestrator.agent_ledger import AgentLedger, LedgerSnapshot, LedgerUnavailable
 from orchestrator.agent_worker_profiles import profile_of_role
 
-__all__ = ['AgentPool', 'IsQualified', 'NotPlaced', 'NotPlacedReason', 'nothing_is_qualified', 'refusal_on']
+__all__ = ['AgentPool', 'IsQualified', 'NotPlaced', 'NotPlacedReason', 'RosterReload', 'nothing_is_qualified', 'refusal_on']
 
 
 class NotPlacedReason(StrEnum):
@@ -107,6 +113,17 @@ def _unsupported(role: str) -> NotPlaced | None:
     return None
 
 
+@dataclass(frozen=True)
+class RosterReload:
+    """What a reload left in force for this project."""
+
+    refusal: str | None
+    """Why the file was not taken, so that the roster before it stays in force."""
+    draining: tuple[str, ...]
+    """The hosts that start nothing more and still have an attempt; none while the journal cannot say."""
+    revoked: tuple[str, ...]
+
+
 class AgentPool:
     """This project's agent hosts, and the leases on them."""
 
@@ -119,6 +136,38 @@ class AgentPool:
         self._is_qualified = is_qualified
         self.hosts = hosts or _NOTHING_READ
         """The roster in force."""
+        self.refusal: str | None = None
+        """Why the last reload did not take the operator's file, or None when it did."""
+
+    @property
+    def revoked_hosts(self) -> frozenset[str]:
+        """The hosts the operator no longer trusts with what this project's roles send there."""
+        return frozenset(
+            name for name, host in self.hosts.hosts.items()
+            if (grant := host.projects.get(self._project_id)) is not None and grant.missing_trust)
+
+    async def reload(self, env: Mapping[str, str]) -> RosterReload:
+        """Put the roster *env* locates in force, unless it is unusable or moves a host that holds an attempt."""
+        reread = await asyncio.to_thread(reread_agent_hosts, self.hosts, env)
+        refusal = reread.refusal
+        active: tuple[AttemptRecord, ...] = ()
+        try:
+            active = tuple(record for record in (await self._ledger.snapshot()).attempts if record.is_active)
+        except LedgerUnavailable as unavailable:
+            held = {
+                name: (binding, str(unavailable)) for name in self.hosts.hosts
+                if (binding := self._binding(self.hosts, name)) is not None}
+        else:
+            held = {
+                record.host.name: (record.host, f'attempt {record.ref.request_id} is {record.state}')
+                for record in active}
+        refusal = refusal or self._moved(held, reread.hosts)
+        if refusal is None:
+            self.hosts = reread.hosts
+        self.refusal = refusal
+        return RosterReload(
+            refusal=refusal, revoked=tuple(sorted(self.revoked_hosts)),
+            draining=tuple(sorted({record.host.name for record in active if not self._is_enabled(record.host.name)})))
 
     async def place(self, *, role: str, task_id: str, dirty: bool) -> AgentHostTarget | NotPlaced:
         """The host an attempt of *task_id* may be leased on now; *dirty* says its checkout has uncommitted work."""
@@ -178,7 +227,28 @@ class AgentPool:
         return granted
 
     def _disabled(self, detail: str) -> NotPlaced:
-        return NotPlaced(NotPlacedReason.DISABLED, detail)
+        since = '' if self.refusal is None else f'; the last reload was refused: {self.refusal}'
+        return NotPlaced(NotPlacedReason.DISABLED, detail + since)
+
+    def _is_enabled(self, name: str) -> bool:
+        host = self.hosts.hosts.get(name)
+        grant = None if host is None else host.projects.get(self._project_id)
+        return grant is not None and grant.enabled
+
+    def _binding(self, hosts: AgentHosts, name: str) -> HostBinding | None:
+        try:
+            return host_binding(hosts.target(name, self._project_id))
+        except AgentHostsError:
+            return None
+
+    def _moved(self, held: Mapping[str, tuple[HostBinding, str]], hosts: AgentHosts) -> str | None:
+        """Why *hosts* cannot replace the roster: it names another machine, login or path for a host in *held*."""
+        for name, (binding, why) in held.items():
+            new = self._binding(hosts, name)
+            if new is not None and new != binding:
+                changed = [field for field, value in binding if getattr(new, field) != value]
+                return f'{hosts.source}: {name} cannot get another {", ".join(changed)} now: {why}'
+        return None
 
 
 def _attempt_on(task_id: str, snapshot: LedgerSnapshot) -> str | None:

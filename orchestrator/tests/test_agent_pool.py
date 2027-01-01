@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+import pytest_asyncio
 from _agent_attempt_fakes import (
     PLAN,
     PROJECT,
@@ -252,7 +253,7 @@ class TestReloading:
         file.write(box=host_entry(slots=2))
         return file
 
-    @pytest.fixture
+    @pytest_asyncio.fixture
     async def pool(self, scene: _Scene, operator: RosterFile) -> AgentPool:
         pool = scene.pool()
         assert await pool.reload(operator.env) == RosterReload(refusal=None, draining=(), revoked=())
