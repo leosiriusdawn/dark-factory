@@ -10922,7 +10922,7 @@ class SpeculativeMergeWorker:
             provenance_conflict_sink=self._provenance_conflict_sink,
             escalation_queue=self._escalation_queue,
             agent_role='orchestrator-merge-worker',
-            task_metadata=self._task_metadata,
+            task_reader=self._scheduler,
             checks_enabled=(
                 None if self._delivered_checks is None else self._delivered_checks.enabled
             ),

@@ -17,13 +17,15 @@ import enum
 import logging
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Protocol
+from typing import TYPE_CHECKING, Any, Protocol
 
 from shared.declared_checks import declared_checks
+from shared.task_read import TaskFound, TaskRead, TaskReadFailed
 
 from orchestrator.branch_stack import UnstackOutcome
 from orchestrator.merge_lane.landing_evidence import (
     LandingVerdict,
+    UnreadableChecks,
     file_unattributed_landing_escalation,
     validate_landing_evidence,
 )
@@ -34,7 +36,6 @@ if TYPE_CHECKING:
     from escalation.queue import EscalationQueue
 
     from orchestrator.git_ops import GitOps
-    from orchestrator.merge_lane.ports import TaskMetadataPort
     from orchestrator.merge_lane.types import RedriveMember
 
 logger = logging.getLogger('orchestrator.merge_lane')
@@ -67,16 +68,32 @@ class ProvenanceConflictMemo(Protocol):
     ) -> object: ...
 
 
+class TaskReader(Protocol):
+    """The slice of orchestrator/src/orchestrator/scheduler.py::Scheduler the
+    re-drive uses.  A read never raises: a fault is a ``TaskReadFailed``."""
+
+    async def read_task(self, task_id: str) -> TaskRead: ...
+
+
+@dataclass(frozen=True)
+class _LandingDeclarations:
+    """What a member's own task says that bears on its landing."""
+
+    checks: list[dict[str, Any]] | UnreadableChecks | None
+    branch_base_sha: str | None = None
+
+
 @dataclass(frozen=True)
 class MemberRedriver:
     git_ops: GitOps
     provenance_conflict_sink: ProvenanceConflictMemo | None
     escalation_queue: EscalationQueue | None
     agent_role: str
-    task_metadata: TaskMetadataPort
+    task_reader: TaskReader | None
     checks_enabled: bool | None
     """The project's ``delivered_checks.enabled`` leaf.  ``None`` when the lane was
-    built without that config: a member's declared checks are then never consulted."""
+    built without that config.  Without it, or without a task reader, a
+    member's declared checks are never consulted."""
 
     async def redrive(
         self,
@@ -166,15 +183,25 @@ class MemberRedriver:
         return MemberRedriveOutcome.ON_MAIN_UNATTRIBUTED
 
     async def _discovered_landing(self, mid: str, branch: str) -> LandingVerdict:
-        metadata = await self.task_metadata.read(mid)
+        declared = await self._landing_declarations(mid)
         return await validate_landing_evidence(
             self.git_ops, mid, branch,
             branch_tip_sha=await self.git_ops.resolve_branch_sha(branch),
             pattern_template=self.git_ops.config.commit_citation_pattern,
-            delivered_checks=(
-                None if self.checks_enabled is None else list(declared_checks(metadata).checks)
-            ),
+            delivered_checks=declared.checks,
             checks_enabled=self.checks_enabled,
+            branch_base_sha=declared.branch_base_sha,
+        )
+
+    async def _landing_declarations(self, mid: str) -> _LandingDeclarations:
+        if self.task_reader is None or self.checks_enabled is None:
+            return _LandingDeclarations(checks=None)
+        read = await self.task_reader.read_task(mid)
+        if isinstance(read, TaskReadFailed):
+            return _LandingDeclarations(checks=UnreadableChecks(read.reason))
+        metadata = (read.task.get('metadata') or {}) if isinstance(read, TaskFound) else {}
+        return _LandingDeclarations(
+            checks=list(declared_checks(metadata).checks),
             branch_base_sha=metadata.get('branch_base_sha'),
         )
 

@@ -1,0 +1,42 @@
+{
+  "task_id": "4497",
+  "reason": "The parked-member re-drive now tells a failed task read from a task that declares no delivered_checks, and its L1 says which (review amendment). MemberRedriver._landing_declarations holds the wiring guard, the TaskReadFailed arm and the absent-task default (+5); landing_evidence.py gains the 'unreadable' supply state, its probe record and its rendered block (+1 each).",
+  "measures": [
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/landing_evidence.py",
+      "baseline": 212,
+      "current": 215
+    },
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/landing_evidence.py::_delivered_checks_state",
+      "baseline": 2,
+      "current": 3
+    },
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/landing_evidence.py::_render_delivered_checks_differential",
+      "baseline": 10,
+      "current": 11
+    },
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/landing_evidence.py::validate_landing_evidence",
+      "baseline": 7,
+      "current": 8
+    },
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/member_redrive.py",
+      "baseline": 17,
+      "current": 22
+    },
+    {
+      "measure": "total:cognitive",
+      "key": "<cluster>",
+      "baseline": 7235,
+      "current": 7243
+    }
+  ]
+}
