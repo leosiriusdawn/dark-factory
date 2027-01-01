@@ -123,7 +123,7 @@ def _make(
     scheduler.get_status = AsyncMock(return_value='merge-deferred')
     scheduler.get_task = AsyncMock(return_value={'id': task_id, 'metadata': metadata or {}})
     scheduler.mark_done = AsyncMock()
-    scheduler.clear_requeue_count = MagicMock()
+    scheduler.clear_requeue_count = AsyncMock()
 
     if tasks_by_train_return is not None:
         scheduler.tasks_by_train = AsyncMock(return_value=tasks_by_train_return)
@@ -412,7 +412,7 @@ async def test_enter_merge_deferred_returns_merge_deferred_when_trigger_parks():
     # status written
     f.scheduler.set_task_status.assert_awaited_once_with('103', 'merge-deferred')
     # requeue count cleared
-    f.scheduler.clear_requeue_count.assert_called_once_with('103')
+    f.scheduler.clear_requeue_count.assert_awaited_once_with('103')
     # outcome
     assert outcome == WorkflowOutcome.MERGE_DEFERRED, (
         f'Expected MERGE_DEFERRED when trigger parks, got {outcome!r}'

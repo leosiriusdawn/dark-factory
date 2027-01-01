@@ -103,7 +103,7 @@ class _Scheduler:
     async def tasks_by_train(self, train_id: str, /) -> list[dict]:
         return []
 
-    def clear_requeue_count(self, task_id: str, /) -> None:
+    async def clear_requeue_count(self, task_id: str, /) -> None:
         pass
 
     def note_merge_phase_entered(self, tid: str) -> None:

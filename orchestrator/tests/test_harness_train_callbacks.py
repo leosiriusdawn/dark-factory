@@ -446,7 +446,7 @@ class TestRedriveMember:
             ) -> None:
                 self.statuses.setdefault(task_id, []).append(status)
 
-            def clear_requeue_count(self, task_id: str) -> None:
+            async def clear_requeue_count(self, task_id: str) -> None:
                 pass
 
         sched = ErrorScheduler()

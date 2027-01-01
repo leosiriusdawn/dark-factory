@@ -1195,7 +1195,8 @@ def wired_harness(tmp_path, mock_orch_config):
     h.scheduler = MagicMock()
     h.scheduler.record_requeue = MagicMock(return_value=1)
     h.scheduler.transient_requeue_count = MagicMock(return_value=0)
-    h.scheduler.clear_requeue_count = MagicMock()
+    h.scheduler.save_requeue_counts = AsyncMock()
+    h.scheduler.clear_requeue_count = AsyncMock()
     h.scheduler.requeue_history = MagicMock(return_value=[])
     h.scheduler.trigger_retry_cap_exhausted = AsyncMock()
 
@@ -1357,12 +1358,12 @@ class TestHarnessZeroProgressWiring:
             'counts_against_cap'
         ] is False
 
-        wired_harness.scheduler.clear_requeue_count.assert_not_called()
+        wired_harness.scheduler.clear_requeue_count.assert_not_awaited()
 
         assert await wired_harness._apply_retry_cap(
             '4000', _report(WorkflowOutcome.DONE, task_id='4000'), False,
         ) is False
-        wired_harness.scheduler.clear_requeue_count.assert_called_once_with('4000')
+        wired_harness.scheduler.clear_requeue_count.assert_awaited_once_with('4000')
 
     async def test_recovery_resolves_the_alarm_and_rearms_the_detector(
         self, wired_harness,

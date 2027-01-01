@@ -2187,7 +2187,7 @@ class TaskWorkflow:
         # The harness's _handle_outcome_post only special-cases REQUEUED/DONE;
         # MERGE_DEFERRED falls through with requeued=False, leaving a stranded
         # counter if we don't clear it here.
-        self.scheduler.clear_requeue_count(self.task_id)
+        await self.scheduler.clear_requeue_count(self.task_id)
         logger.info(
             'Task %s: train member workspace-green — parking in merge-deferred '
             '(group-merge worker owns done transition)',
@@ -2249,7 +2249,7 @@ class TaskWorkflow:
         # Clear any requeue counter accumulated from prior failed attempts: the
         # task's work is structurally complete — its branch was absorbed — so
         # old retry counts are no longer relevant.  Mirrors _enter_merge_deferred.
-        self.scheduler.clear_requeue_count(self.task_id)
+        await self.scheduler.clear_requeue_count(self.task_id)
         if self.event_store:
             self.event_store.emit(
                 EventType.merge_attempt,

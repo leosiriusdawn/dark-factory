@@ -211,8 +211,10 @@ from orchestrator.recovery_emission import (
 from orchestrator.recovery_pins import records_pin_blocked_recovery
 from orchestrator.requeue_cause import RequeueCause
 from orchestrator.requeue_ledger import (
+    RequeueCounts,
     RequeueLane,
     RequeueRecord,
+    RequeueTally,
     ServerErrorRequeues,
     render_retry_cap_report,
     transient_api_error_status,
@@ -970,7 +972,7 @@ class SchedulerFacade(Protocol):
         self, ids: list[str] | None = ...,
     ) -> tuple[dict[str, str], Exception | None]: ...
     async def tasks_by_train(self, train_id: str, /) -> list[dict]: ...
-    def clear_requeue_count(self, task_id: str, /) -> None: ...
+    async def clear_requeue_count(self, task_id: str, /) -> None: ...
     def note_merge_phase_entered(self, tid: str, /) -> None: ...
     def clear_merge_phase(self, tid: str, /) -> None: ...
     def blocked_writes_suppressed(self, task_id: str, /) -> bool: ...
@@ -1363,7 +1365,7 @@ def _landing_scoped_reset(metadata: Mapping[str, Any]) -> dict[str, Any]:
         reset[MERGE_REJOIN_METADATA_KEY] = cleared
     if carrier_held(metadata):
         reset[MERGE_CARRIER_HOLD_KEY] = False
-    return reset
+    return {**reset, **RequeueCounts().metadata_patch(metadata)}
 
 
 def _psi_degradations(sample: PsiSample, cfg: PsiAdmissionConfig) -> dict[str, str]:
@@ -1735,12 +1737,14 @@ class Scheduler:
         # orchestrator restart is an acceptable implicit reset (reconciliation
         # re-marks tasks needing the gate).
         self._last_dispatch_at: dict[str, float] = {}  # task_id -> monotonic ts
-        # Per-task retry-cap tracking.  Count of REQUEUED outcomes since the
-        # last DONE (or cap-exhaust); history is the per-attempt record used
-        # by the cap-exhaust escalation report.  Both are process-local — an
-        # orchestrator restart is an acceptable implicit reset.
-        self._requeue_counts: dict[str, int] = {}
-        self._transient_requeue_counts: dict[str, int] = {}
+        # Per-task retry-cap tracking.  The tally counts REQUEUED outcomes
+        # since the last DONE (or cap-exhaust) and keeps the counts in the task
+        # row, so a restart does not reset them.  The history is the
+        # per-attempt record the cap-exhaust escalation report lists; it is
+        # process-local, so that report lists only the attempts since a restart.
+        self._requeue_tally = RequeueTally(
+            read_task=self.read_task, write_metadata=self.update_task,
+        )
         self._requeue_history: dict[str, list[RequeueRecord]] = {}
         # task_id -> the POST-INCREMENT transient requeue count of a requeue
         # whose cooldown has not been armed yet (task 3317 / PRD contract C3,
@@ -1751,10 +1755,9 @@ class Scheduler:
         # WHY THE CUMULATIVE COUNTER ALONE IS INSUFFICIENT.
         # ``record_requeue`` runs strictly before ``release`` for the same
         # outcome (``Harness._run_slot``'s finally block calls
-        # ``_apply_retry_cap`` and then ``scheduler.release``), so
-        # ``_transient_requeue_counts[task_id]`` is already post-increment at
-        # arming time — but it is CUMULATIVE and cannot say whether THIS
-        # requeue was transient.  A task carrying 2 prior transient requeues
+        # ``_apply_retry_cap`` and then ``scheduler.release``), so the tally's
+        # transient count is already post-increment at arming time — but it is
+        # CUMULATIVE and cannot say whether THIS requeue was transient.  A task carrying 2 prior transient requeues
         # that then requeues GENUINELY would read 2 and wrongly arm a 60s
         # backoff, violating boundary row 4's "genuine requeue stays flat
         # 30s".  The stamp supplies both halves at once: the ``n`` for the
@@ -2847,8 +2850,10 @@ class Scheduler:
 
         A landing ends the rejoin bound's count, so a ``merge_rejoin`` record
         goes back to the cleared record. It also ends a hand-parked carrier's
-        wait, so a ``merge_carrier_hold`` goes back to False (task 13019). A
-        task carrying neither gets no write. A raise or a refused write is
+        wait, so a ``merge_carrier_hold`` goes back to False (task 13019), and
+        the task's requeues, so its stored retry-cap counts go back to zero:
+        a landing recovered after a restart has no slot to clear them. A
+        task carrying none of these gets no write. A raise or a refused write is
         logged, never raised: the done write already stands.
         """
         reset: dict[str, Any] = {}
@@ -8048,7 +8053,8 @@ class Scheduler:
     async def _finish_dispatch(
         self, task_id: str, winner: _ConfirmedClaim, modules: list[str], *, tier: str,
     ) -> TickOutcome:
-        """Second half of every dispatch: announce it, snapshot, and end the tick."""
+        """Second half of every dispatch: take up its stored requeue counts, announce it, snapshot, and end the tick."""
+        self._requeue_tally.seed(task_id, winner.task.get('metadata'))
         self._emit_lock_event(
             EventType.lock_acquired,
             task_id=task_id,
@@ -10826,9 +10832,9 @@ class Scheduler:
            the pool-level structural-exhaustion L2, NOT a per-task retry-cap
            escalation.
         2. Transient API requeue (a server-side HTTP 5xx), resolved by
-           ``transient_api_error_status`` — routed to
-           ``_transient_requeue_counts`` (feeds ``config.transient_requeue_cap``);
-           does NOT increment the genuine ``_requeue_counts``.  This route is
+           ``transient_api_error_status`` — increments the transient count
+           (feeds ``config.transient_requeue_cap``), not the genuine one.  This
+           route is
            ALSO the sole writer of ``_pending_transient_cooldown[task_id]``
            (task 3317 / PRD contract C3), the consume-once stamp carrying this
            requeue's post-increment transient count to its arming; ``release``
@@ -10839,8 +10845,11 @@ class Scheduler:
            sets; the ``agent API error: HTTP <n>`` marker in *reason* is the
            defensive fallback for a reason that carries the marker without
            the field.
-        3. Genuine requeue (the default) — increments ``_requeue_counts``
+        3. Genuine requeue (the default) — increments the genuine count
            (feeds ``config.requeue_cap``); behaves exactly as before.
+
+        The counts change in this process only; :meth:`save_requeue_counts`
+        writes them to the task row.
 
         The record is appended to ``_requeue_history`` in ALL three routes so
         the cap-exhaust report shows the full attempt timeline.
@@ -10864,22 +10873,19 @@ class Scheduler:
             reason, api_error_status=api_error_status,
         )
         if not counts_against_cap:
-            # Route 1: history-only — neither counter moves.
             lane = RequeueLane.NON_COUNTING
         elif server_error_status is not None:
             lane = RequeueLane.TRANSIENT
+        else:
+            lane = RequeueLane.GENUINE
+        counts = self._requeue_tally.count(task_id, lane)
+        if lane is not RequeueLane.NON_COUNTING:
             self._storm_escapes.break_row(task_id)
-            t_count = self._transient_requeue_counts.get(task_id, 0) + 1
-            self._transient_requeue_counts[task_id] = t_count
+        if lane is RequeueLane.TRANSIENT:
             # Stamp the pending cooldown for THIS requeue (task 3317 / PRD C3).
             # Route 2 only — routes 1 and 3 deliberately leave no stamp, so
             # their arming stays flat.  Consumed by ``release``.
-            self._pending_transient_cooldown[task_id] = t_count
-        else:
-            lane = RequeueLane.GENUINE
-            self._storm_escapes.break_row(task_id)
-            g_count = self._requeue_counts.get(task_id, 0) + 1
-            self._requeue_counts[task_id] = g_count
+            self._pending_transient_cooldown[task_id] = counts.transient
         history.append(
             RequeueRecord(
                 attempt=overall_attempt,
@@ -10894,11 +10900,15 @@ class Scheduler:
                 server_error_status=server_error_status,
             )
         )
-        return self._requeue_counts.get(task_id, 0)
+        return counts.genuine
+
+    async def save_requeue_counts(self, task_id: str) -> None:
+        """Write *task_id*'s requeue counts to its row; a failure is logged, never raised."""
+        await self._requeue_tally.save(task_id)
 
     def transient_requeue_count(self, task_id: str) -> int:
-        """Return the number of transient API requeues recorded for *task_id*."""
-        return self._transient_requeue_counts.get(task_id, 0)
+        """Return the number of transient API requeues counted for *task_id*."""
+        return self._requeue_tally.of(task_id).transient
 
     def requeue_history(self, task_id: str) -> list[RequeueRecord]:
         """Return a list copy of *task_id*'s ``RequeueRecord`` history.
@@ -10908,16 +10918,15 @@ class Scheduler:
         """
         return list(self._requeue_history.get(task_id, ()))
 
-    def clear_requeue_count(self, task_id: str) -> None:
-        """Clear the requeue counters and history for *task_id*.
+    async def clear_requeue_count(self, task_id: str) -> None:
+        """Clear the requeue counters, here and in the task row, and the history for *task_id*.
 
         Invoked on a DONE outcome (task recovered) and at the end of
         ``trigger_retry_cap_exhausted`` (human-resolution starts from zero).
         It also ends the task's row of later-start unknowns
         (:meth:`observe_later_start`), so that row starts from zero too.
         """
-        self._requeue_counts.pop(task_id, None)
-        self._transient_requeue_counts.pop(task_id, None)
+        self._requeue_tally.reset(task_id)
         self._requeue_history.pop(task_id, None)
         self._storm_escapes.forget(task_id, f'Task {task_id}\'s requeue history was cleared, which ends its storm escape.')
         self._later_start_unknowns.forget(task_id)
@@ -10944,6 +10953,7 @@ class Scheduler:
         # invariant (meta never OUTLIVES its deadline) strictly tighter, and
         # the GC's `.pop(..., None)` already tolerates the gap.
         self._requeue_cooldown_meta.pop(task_id, None)
+        await self._requeue_tally.save(task_id)
 
     async def trigger_retry_cap_exhausted(
         self,
@@ -11100,7 +11110,7 @@ class Scheduler:
                     task_id,
                 )
 
-        self.clear_requeue_count(task_id)
+        await self.clear_requeue_count(task_id)
         return report_path
 
     def _write_module_cache(

@@ -836,7 +836,7 @@ class TestRow15TheStormEscape:
         rig = self._rig(schedulers, tmp_path, monkeypatch)
         rig.scheduler.note_uncounted_requeue('N')
         rig.scheduler.note_uncounted_requeue('N')
-        rig.scheduler.clear_requeue_count('N')
+        await rig.scheduler.clear_requeue_count('N')
         rig.scheduler.note_uncounted_requeue('N')
 
         await dispatch(rig, pending('N', 'f.py'), running('S', 'f.py'))
@@ -898,7 +898,7 @@ class TestEveryEndOfAStormEscapeResolvesItsEscalation:
         rig = self._rig(schedulers, tmp_path, monkeypatch)
         self._escape(rig)
 
-        rig.scheduler.clear_requeue_count('N')
+        await rig.scheduler.clear_requeue_count('N')
 
         assert _storm_escalations(rig) == []
         await dispatch(rig, pending('N', 'f.py'), running('S', 'f.py'))

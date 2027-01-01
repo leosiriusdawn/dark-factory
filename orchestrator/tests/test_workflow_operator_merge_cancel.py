@@ -145,7 +145,7 @@ def _train_tip(tmp_path: Path, escalations: EscalationQueue) -> TaskWorkflow:
     workflow.scheduler.tasks_by_train = AsyncMock(return_value=members)
     # Blocking a train member reads its parked siblings for the L1's payload.
     workflow.scheduler.get_tasks = AsyncMock(return_value=members)
-    workflow.scheduler.clear_requeue_count = MagicMock()
+    workflow.scheduler.clear_requeue_count = AsyncMock()
     return workflow
 
 

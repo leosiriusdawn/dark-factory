@@ -276,22 +276,24 @@ class TestCounter:
         assert record.cost_usd == pytest.approx(4.25)
         assert record.timestamp > 0
 
-    def test_clear_requeue_count(self, scheduler: Scheduler):
+    @pytest.mark.asyncio
+    async def test_clear_requeue_count(self, scheduler: Scheduler):
         _record_one(scheduler, 't1')
         _record_one(scheduler, 't1')
-        scheduler.clear_requeue_count('t1')
+        await scheduler.clear_requeue_count('t1')
         assert scheduler.requeue_history('t1') == []
         # Next requeue starts from 1 again.
         assert _record_one(scheduler, 't1') == 1
 
-    def test_clear_also_clears_transient_counter(self, scheduler: Scheduler):
+    @pytest.mark.asyncio
+    async def test_clear_also_clears_transient_counter(self, scheduler: Scheduler):
         _529 = 'Planning failed: agent API error: HTTP 529'
         scheduler.record_requeue(
             't1', phase='plan', reason=_529, detail=_529, run_id='r', cost_usd=1.0,
         )
         _record_one(scheduler, 't1')
         assert scheduler.transient_requeue_count('t1') == 1
-        scheduler.clear_requeue_count('t1')
+        await scheduler.clear_requeue_count('t1')
         assert scheduler.requeue_history('t1') == []
         assert scheduler.transient_requeue_count('t1') == 0
         assert _record_one(scheduler, 't1') == 1

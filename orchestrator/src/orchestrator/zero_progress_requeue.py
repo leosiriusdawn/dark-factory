@@ -18,9 +18,9 @@ Nothing alarmed *by design*, and that is precisely the gap.
 ``workflow_types._disposition_table()`` sets ``counts_against_requeue_cap=False``
 for the warm-lane dispositions.  ``Harness._apply_retry_cap`` threads that
 straight into ``Scheduler.record_requeue(counts_against_cap=False)``, whose
-``False`` route is history-only: neither ``_requeue_counts`` nor
-``_transient_requeue_counts`` moves, so neither ceiling in ``_apply_retry_cap``
-can ever trip.  That is correct for genuine transient backpressure — a warm
+``False`` route is history-only: neither the genuine nor the transient requeue
+count moves, so neither ceiling in ``_apply_retry_cap`` can ever trip.  That is
+correct for genuine transient backpressure — a warm
 lane briefly unavailable should not burn a task's retry budget — but it means a
 HARD fault masquerading as transient backpressure requeues forever, invisibly,
 consuming a dispatch slot on every pass.

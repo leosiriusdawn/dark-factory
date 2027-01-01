@@ -1693,8 +1693,10 @@ def build_train_callback_factory(
                 # written first lets that dispatch resume straight at the
                 # merge phase while the branch tip is unchanged (task 6658).
                 await _stamp_resume_at_merge(mid, train_id=train_id)
+                # Before the flip: clearing rewrites the whole retry_ledger,
+                # which the dispatched member's workflow also writes.
+                await scheduler.clear_requeue_count(mid)
                 await scheduler.set_task_status(mid, 'pending')
-                scheduler.clear_requeue_count(mid)
 
         return TrainCallbacks(
             status_check=status_check,
@@ -12795,10 +12797,11 @@ class Harness:
                 # without it (None) falls back to the legacy marker regex
                 # over block_reason inside transient_api_error_status.  This
                 # closes the TerminalReport -> TaskReport -> record_requeue
-                # -> _transient_requeue_counts chain.
+                # -> transient count chain.
                 api_error_status=report.api_error_status,
                 requeue_cause=report.requeue_cause,
             )
+            await self.scheduler.save_requeue_counts(task_id)
             genuine_exhausted = count >= self.config.requeue_cap
             transient_exhausted = (
                 self.scheduler.transient_requeue_count(task_id)
@@ -12826,7 +12829,7 @@ class Harness:
                     )
                 return False  # task is blocked, skip cooldown
         elif report.outcome == WorkflowOutcome.DONE:
-            self.scheduler.clear_requeue_count(task_id)
+            await self.scheduler.clear_requeue_count(task_id)
         return requeued
 
     async def _maybe_zero_progress_requeue_alert(

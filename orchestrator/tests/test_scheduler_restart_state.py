@@ -44,8 +44,6 @@ DROPPED_SCHEDULER_STATE = governed_exceptions(
     dispositions={
         'orchestrator/src/orchestrator/lock_table.py::ModuleLockTable._held (mid-work hold)': Debt(TaskRef(13856)),
         'orchestrator/src/orchestrator/lock_table.py::ModuleLockTable._parked (reserve_now park)': Debt(TaskRef(15761)),
-        'orchestrator/src/orchestrator/scheduler.py::Scheduler._requeue_counts': Debt(TaskRef(15762)),
-        'orchestrator/src/orchestrator/scheduler.py::Scheduler._transient_requeue_counts': Debt(TaskRef(15762)),
     },
 )
 

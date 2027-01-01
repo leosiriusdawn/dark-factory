@@ -4241,7 +4241,7 @@ class _RecordingScheduler:
         self.mid = mid
         self.status = status
         self.marked_done: list[str] = []
-        self.clear_requeue_count = MagicMock()
+        self.clear_requeue_count = AsyncMock()
 
     async def get_statuses(self, ids):
         return ({i: self.status for i in ids if i == self.mid}, None)

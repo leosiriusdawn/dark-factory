@@ -1064,7 +1064,7 @@ class TestEnterMergeDeferred:
         wf = _make_workflow(tmp_path=tmp_path)
         wf.task['metadata'] = {'train': {'id': 'T1', 'order': 1, 'members': ['a', '1523']}}
         wf.scheduler.set_task_status = AsyncMock()
-        wf.scheduler.clear_requeue_count = MagicMock()
+        wf.scheduler.clear_requeue_count = AsyncMock()
         # δ₂: _maybe_enqueue_group_merge calls tasks_by_train; return [] so
         # the trigger parks (all members not deferred) → MERGE_DEFERRED path.
         wf.scheduler.tasks_by_train = AsyncMock(return_value=[])
@@ -1082,7 +1082,7 @@ class TestEnterMergeDeferred:
         # counter accumulated from prior failed attempts is no longer relevant
         # (harness MERGE_DEFERRED falls through with requeued=False and won't
         # call clear_requeue_count itself).
-        wf.scheduler.clear_requeue_count.assert_called_once_with(wf.task_id)
+        wf.scheduler.clear_requeue_count.assert_awaited_once_with(wf.task_id)
 
 
 def _make_run_wf(
