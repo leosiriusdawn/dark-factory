@@ -2485,6 +2485,8 @@ class Harness:
         # constructor-injected unit_inspector); None uses the module-level
         # default _recon_inspect_unit.  Injected in tests to avoid real systemd.
         self._recon_unit_inspector: Callable[[str], Awaitable[dict]] | None = None
+        # See _run_held_pure_gate_inline.
+        self._held_gate_run_lock = asyncio.Lock()
         # One Harness is built per orchestrator process, so this is this
         # incarnation's start: the scheduled-deploy settler's restart evidence.
         self._process_started_at = datetime.now(UTC)
@@ -18306,6 +18308,37 @@ class Harness:
             tid, draft.category, esc_id, DETERMINISTIC_AGENT_ROLE,
         )
 
+    async def _redeliver_skipped_gate_resume(self, tid: str, task: dict) -> bool:
+        """Deliver again a ``resume`` that left its held pure gate blocked (Source A).
+
+        ``_cascade_unblock_member`` delivers a resume once and can skip it: on
+        an unreadable status, a live claimant or an unreadable re-read. A gate
+        still held although the last ruling on it is a ``resume`` is what such
+        a skip leaves (task 15840). That ruling can close another role's
+        record, and it is that record's resume which is delivered.
+
+        Returns True iff the resume was delivered again, whatever
+        ``_cascade_unblock_member`` then decided. False when the row is no held
+        pure gate, when a non-info record of any role is still open on the task,
+        or when the last ruling on the gate is not a ``resume``.
+        """
+        queue = self._escalation_queue
+        if queue is None or not pure_gate_resolution.is_held_pure_gate(task):
+            return False
+        records = await asyncio.to_thread(queue.get_by_task, tid)
+        ruling = await asyncio.to_thread(
+            pure_gate_resolution.resume_ruling, records, queue.get,
+        )
+        if ruling is None:
+            return False
+        logger.warning(
+            'Deterministic-recon-sweep: task %s is a pure gate still blocked although '
+            '%s was resolved with resume — delivering that resume again',
+            tid, ruling.id,
+        )
+        await self._cascade_unblock_member(ruling)
+        return True
+
     async def _revalidate_open_deterministic_escalation(
         self, esc, task: dict, metadata: dict,
     ) -> None:
@@ -18449,8 +18482,11 @@ class Harness:
         ``always_escalates`` GATE-strand (``gate_escalated_at`` stamped but no
         escalation record) via ``_recover_stranded_deterministic_gate``.  The
         gate branch's strand-vs-resolved discriminator is an archive-inclusive
-        role-scoped emptiness check (a pending OR resolved record ⇒ not a
-        strand), which also self-dedupes across passes.
+        role-scoped emptiness check (a pending OR resolved record ⇒ nothing to
+        re-file), which also self-dedupes across passes.  A gate with such a
+        record is left alone unless the last ruling on it is a ``resume`` and
+        the pure gate is still held: ``_redeliver_skipped_gate_resume`` then
+        delivers that resume again.
 
         Source B: enumerate all pending escalations and re-validate any open
         deterministic-deploy ``infra_issue`` escalation via
@@ -18572,13 +18608,15 @@ class Harness:
                 elif _is_gate:
                     # Gate strand: the discriminator is an archive-INCLUSIVE,
                     # role-scoped emptiness check (status=None scans queue root +
-                    # archive).  A PENDING record means the gate is still open
-                    # (not a strand); a RESOLVED/archived record means a human
-                    # already acted (genuinely-resolved, not a strand) — in
-                    # either case leave it alone.  Only a TOTAL absence (never
-                    # landed / lost across a restart) re-fires.  This also
-                    # self-dedupes across passes: once re-filed, the next pass
-                    # sees the pending record and skips.
+                    # archive).  A PENDING record means the gate is still open;
+                    # a RESOLVED/archived record means a human already acted —
+                    # in either case never re-file.  Only a TOTAL absence
+                    # (never landed / lost across a restart) re-fires.  This
+                    # also self-dedupes across passes: once re-filed, the next
+                    # pass sees the pending record and skips.  When the last
+                    # ruling on a pure gate that is still held is a `resume`,
+                    # the human was not heard, so that resume is delivered
+                    # again (task 15840).
                     #
                     # DELIBERATELY silent (task 3535): PRD D3 names this
                     # archive-inclusive role-scoped check as one of the
@@ -18608,6 +18646,8 @@ class Harness:
                         self._escalation_queue.get_by_task,
                         tid, agent_role=DETERMINISTIC_AGENT_ROLE,
                     ):
+                        if await self._redeliver_skipped_gate_resume(tid, task):
+                            recovered_this_pass.add(tid)
                         continue
                     await self._recover_stranded_deterministic_gate(tid, task, metadata)
                     recovered_this_pass.add(tid)
@@ -20271,14 +20311,22 @@ class Harness:
 
         True means the runner owned this resolution's outcome (closed it,
         re-held it, or asked again), so the caller must not re-pend; False
-        leaves the caller to re-pend it. Any exception falls back to the re-pend, so the worst case is the old
-        wait for a dispatch slot (task 3638).
+        leaves the caller to re-pend it. Any exception falls back to the
+        re-pend, so the worst case is the old wait for a dispatch slot
+        (task 3638).
+
+        Runs are serialised by ``_held_gate_run_lock``: the resolve callback
+        and the recon sweep can deliver one resume at once, and two runs side
+        by side would each ask the human again. ``DeterministicRunner.run``
+        re-reads the row and the pending records at entry, so a run that starts
+        after another ends sees its result and writes nothing (task 15840).
         """
         try:
-            outcome = await pure_gate_resolution.resume_resolved_pure_gate(
-                self.scheduler, self._deterministic_runner(), task_id, row,
-                now=datetime.now(UTC),
-            )
+            async with self._held_gate_run_lock:
+                outcome = await pure_gate_resolution.resume_resolved_pure_gate(
+                    self.scheduler, self._deterministic_runner(), task_id, row,
+                    now=datetime.now(UTC),
+                )
         except Exception:
             logger.warning(
                 'cascade-unblock: inline pure-gate run for task %s via %s raised — '
@@ -20316,7 +20364,8 @@ class Harness:
              (pending), and any future status — is DEBUG-skipped. Terminal
              members completing normally while their L2 cluster is still
              pending is an expected, common outcome and must not produce
-             operator-visible WARNINGs.
+             operator-visible WARNINGs. A status that cannot be read is a
+             WARNING: the resume was not delivered.
           2. The task has NO live claimant. A live claimant means a workflow
              is running and owns its own re-pend — it was already woken
              synchronously by ``event.set()`` in ``_on_escalation_resolved``,
@@ -20345,7 +20394,11 @@ class Harness:
         ``stranded_blocked_redispatch_enabled`` default True) re-owns exactly a
         ``blocked`` row with no live claimant and no open escalation — precisely
         the shape left behind if the skipped row's claimant later dies with the
-        record already closed. In practice the skip fires rarely: production
+        record already closed. That sweep skips every deterministic task. A held
+        pure gate's edge is :meth:`_run_deterministic_recon_sweep`, through
+        :meth:`_redeliver_skipped_gate_resume` (task 15840); the other
+        deterministic shapes have none yet, so a deterministic task's skip is
+        logged at INFO. In practice the skip fires rarely: production
         ``blocked`` rows commonly carry a STALE claimant that was never cleared,
         and only a heartbeat fresher than ``claimant_liveness_ttl_secs``
         suppresses the flip.
@@ -20485,6 +20538,14 @@ class Harness:
         # docstring.
         status = await self.scheduler.get_status(task_id)
 
+        if status is None:
+            logger.warning(
+                'cascade-unblock: could not read the status of task %s — the '
+                'resume of %s was not delivered (via %s)',
+                task_id, escalation.id, via,
+            )
+            return
+
         if status not in _RESUME_REPEND_STATUSES:
             logger.debug(
                 'cascade-unblock: task %s is %s (not a re-pendable status; '
@@ -20497,10 +20558,12 @@ class Harness:
         # against the _infra_task snapshot already fetched for the infra
         # pre-gate above, so the SKIP path costs no extra round-trip.
         if self._resume_repend_liveness(_infra_task):
-            logger.debug(
+            logger.log(
+                logging.INFO if Scheduler.is_deterministic(_infra_task or {}) else logging.DEBUG,
                 'cascade-unblock: task %s is %s with a live claimant — the '
-                'synchronous wake path owns the re-pend; skipping flip via %s',
-                task_id, status, via,
+                'synchronous wake path owns the re-pend; skipping the resume of '
+                '%s via %s',
+                task_id, status, escalation.id, via,
             )
             return
 
@@ -20556,13 +20619,15 @@ class Harness:
             # missing row means missing claimant columns and the conservative
             # reading is "not live"; here it means no evidence at all that the
             # write is still correct, and the conservative action is to write
-            # nothing.  Nothing is stranded by the skip — the resolution has
-            # already been recorded, and the next dispatch, sweep or resolution
-            # re-derives the row.
+            # nothing.  The skipped row's recovery edges are the two this
+            # method's docstring names: scheduler.py::Scheduler's
+            # stranded-blocked redispatch, which skips every deterministic
+            # task, and harness.py::Harness._run_deterministic_recon_sweep for
+            # a held pure gate.
             logger.warning(
                 'cascade-unblock: could not re-read task %s before the '
-                '%s→%s flip (store unreachable?) — skipping the write via %s',
-                task_id, status, _resume_target, via,
+                '%s→%s flip (store unreachable?) — skipping the write for %s via %s',
+                task_id, status, _resume_target, escalation.id, via,
             )
             return
         _late_status = _late.get('status')
@@ -20574,16 +20639,17 @@ class Harness:
             # freshly-dispatched one, an operator) wrote this row between the
             # gate and here, and that write is newer than ours.  Deliberately
             # NOT escalated — INV-4's silent-permanent-hold concern does not
-            # apply, because the row is in a status somebody just chose, not
-            # parked with nothing to advance it.  INFO rather than DEBUG: it is
+            # apply: a changed status is one somebody just chose, and a row
+            # still `blocked` under a fresh claimant has the recovery edges
+            # this method's docstring names.  INFO rather than DEBUG: it is
             # rare and worth seeing when reconstructing a resume that "did
             # nothing".
             logger.info(
                 'cascade-unblock: task %s changed under the resume — re-read '
                 'shows status %s / claimant %s (the gate saw %s); skipping the '
-                '%s write via %s',
+                '%s write for %s via %s',
                 task_id, _late_status, _late.get('claimant_run_id'), status,
-                _resume_target, via,
+                _resume_target, escalation.id, via,
             )
             return
 
