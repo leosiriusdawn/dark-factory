@@ -53,15 +53,18 @@ _ORDER = AbandonOrder(
     termination=Termination(kind=TerminationKind.HOST_ISOLATED, evidence='powered off'))
 
 
-def _free_port() -> int:
-    with socket.socket() as probe:
-        probe.bind(('127.0.0.1', 0))
-        return probe.getsockname()[1]
+@pytest.fixture
+def listener() -> Iterator[socket.socket]:
+    """The port of the project's MCP server, which refuses every connection until a server listens on it."""
+    with socket.socket() as bound:
+        bound.bind(('127.0.0.1', 0))
+        yield bound
 
 
 @pytest.fixture
-def config(tmp_path: Path) -> OrchestratorConfig:
-    return OrchestratorConfig(project_root=tmp_path, escalation=EscalationConfig(port=_free_port()))
+def config(tmp_path: Path, listener: socket.socket) -> OrchestratorConfig:
+    host, port = listener.getsockname()
+    return OrchestratorConfig(project_root=tmp_path, escalation=EscalationConfig(host=host, port=port))
 
 
 async def _held(config: OrchestratorConfig) -> AttemptRecord:
@@ -122,20 +125,36 @@ class TestWhileTheServiceIsStopped:
             pass
 
 
+class _Server(uvicorn.Server):
+    """A server that says when it accepts connections, or that it never will."""
+
+    def __init__(self, config: uvicorn.Config) -> None:
+        super().__init__(config)
+        self.settled = threading.Event()
+
+    async def startup(self, sockets: list[socket.socket] | None = None) -> None:
+        await super().startup(sockets=sockets)
+        self.settled.set()
+
+    def run(self, sockets: list[socket.socket] | None = None) -> None:
+        try:
+            super().run(sockets=sockets)
+        finally:
+            self.settled.set()
+
+
 @contextlib.contextmanager
-def _serving(config: OrchestratorConfig, **ops: Callable[..., Any]) -> Iterator[None]:
-    """The running orchestrator of this project: it holds the lock, and its MCP server answers."""
+def _serving(config: OrchestratorConfig, listener: socket.socket, **ops: Callable[..., Any]) -> Iterator[None]:
+    """The running orchestrator of this project: it holds the lock, and its MCP server answers on *listener*."""
     queue = EscalationQueue(escalation_queue_dir(config.project_root))
     app = dark_factory_server(queue, ops=StubHarnessOps(**ops)).http_app()
-    server = uvicorn.Server(uvicorn.Config(
-        app, host=config.escalation.host, port=config.escalation.port, log_level='error'))
-    thread = threading.Thread(target=server.run, daemon=True)
+    server = _Server(uvicorn.Config(app, log_level='error'))
+    thread = threading.Thread(target=server.run, args=([listener],), daemon=True)
     with hold_project_lock(config.project_root):
         thread.start()
         try:
-            while not server.started:
-                assert thread.is_alive()
-                thread.join(0.01)
+            server.settled.wait()
+            assert server.started
             yield
         finally:
             server.should_exit = True
@@ -150,7 +169,9 @@ class TestWhileTheServiceRuns:
             request_id=str(self._REF.request_id), generation=3, project_id=PROJECT, task_id='42', host='box',
             state='held', resolved=False, detail='the worker is gone')
 
-    def test_it_is_asked_and_the_journal_is_left_to_it(self, config: OrchestratorConfig) -> None:
+    def test_it_is_asked_and_the_journal_is_left_to_it(
+        self, config: OrchestratorConfig, listener: socket.socket,
+    ) -> None:
         asked: list[tuple[Any, ...]] = []
 
         async def recover(ref: RequestRef, *, operator: str, reason: str) -> dict[str, Any]:
@@ -161,7 +182,7 @@ class TestWhileTheServiceRuns:
             asked.append((ref, order))
             return {'error': 'nothing shows it', 'code': 'unproven'}
 
-        with _serving(config, recover_agent_attempt=recover, abandon_agent_attempt=abandon):
+        with _serving(config, listener, recover_agent_attempt=recover, abandon_agent_attempt=abandon):
             assert carry_out(RecoverRequest(self._REF, operator='leo', reason='try it'), config) == self._report()
             with pytest.raises(RequestRefused, match='unproven: nothing shows it'):
                 carry_out(AbandonRequest(self._REF, _ORDER), config)
