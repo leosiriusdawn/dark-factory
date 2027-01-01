@@ -15,6 +15,7 @@ from orchestrator.agent_worker_profiles import (
     WorkerProfile,
     profile_for,
     profile_named,
+    profile_of_role,
 )
 from orchestrator.agents.roles import IMPLEMENTER, REVIEWER_COMPREHENSIVE
 
@@ -81,3 +82,8 @@ def test_only_the_files_the_profile_reads_may_be_sent() -> None:
 def test_a_role_that_needs_a_shared_service_cannot_be_a_profile_here() -> None:
     with pytest.raises(ValueError, match='orchestrator'):
         WorkerProfile(name='writer', role=IMPLEMENTER, inputs=frozenset(), outputs=frozenset())
+
+
+def test_a_role_has_the_profile_that_runs_it_or_none() -> None:
+    assert profile_of_role('reviewer_comprehensive') is profile_named('reviewer')
+    assert profile_of_role('implementer') is None
