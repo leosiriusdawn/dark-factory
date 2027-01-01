@@ -365,8 +365,11 @@ A source is **warming up** while it has no in-horizon record, or while its earli
 record is less than `horizon_days` − 7 days old. A warming-up source fires no rate arm (the
 prose-only arm is gated on the plan-step source), and the `sources` evidence lists it. Trigger B
 (pattern): one `kind`'s share of the 7-day *kinded* records ≥ `pattern_share` (default 0.5)
-with count ≥ `min_records`. Kindless escalation records are not in that denominator. Windows
-are measured backwards from `now` (UTC-aware); no day boundary.
+with count ≥ `min_records`, **and** that share is at least `pattern_share_rise` (default 0.10,
+ten percentage points) above the same kind's share of the kinded records in the preceding 21
+days. While those 21 days hold fewer than `min_records` kinded records, the first two conditions
+decide alone and the reason line says so. Kindless escalation records are in neither
+denominator. Windows are measured backwards from `now` (UTC-aware); no day boundary.
 *Amended 2026-11-18 (task 7717; rulings on esc-plan-deviation-census-reify-9 and
 esc-plan-deviation-census-dark_factory-12).* The original metric was records per day with no
 denominator, on the belief that a per-plan rate needed runs.db; `_finalized_at` is in every
@@ -387,6 +390,24 @@ under a key named `pattern_share`. The share's real defect was pooling: kindless
 records diluted it. `Verdict(fire, reasons,
 evidence)` is *modelled on* `census_trigger.Decision(fire, reasons)` — the `evidence` list
 is new, and is what carries the structured counts (INV-2 `structured-facts-at-failure`).
+*Amended 2027-01-01 (task 15854; Leo's ruling, option A, on
+esc-plan-deviation-census-dark_factory-29, DecisionRecord
+dark_factory-plan-deviation-census-bar-retune).* Trigger B had no baseline, so a steady kind mix
+sitting at the bar kept filing: esc-plan-deviation-census-dark_factory-18 (12-09), -21 (12-17)
+and -29 (01-01), all for `never_checked_fact` at 0.50, each dismissed with no doctrine change.
+(-12 and -15, which those dismissals count as the same shape, were other arms.) It now reports a
+change in the mix, not its level. `pattern_share_rise` was replayed before its default was fixed,
+on a corpus rebuilt from the accepted `record_step_deviation` calls in the agent transcripts. On
+those three dates the share's rise over its baseline was 0.055, 0.021 and -0.015. Over the 48
+nights from 11-15 to 01-01 the first two conditions hold on 23 and a 0.10 margin on none (largest
+rise 0.080), while a jump from 0.25 to 0.50 still fires, so 0.10 was kept. The limit of this rule
+is a slow drift: the share moved from about 0.43 in mid-November to 0.50-0.55 in late December
+with no night's rise reaching 0.10, so that drift does not fire. The journal line names both
+shares whether or not the arm fires, which keeps the level visible. The corpus, append-only when
+measured above, no longer is:
+`orchestrator/src/orchestrator/task_meta_gc.py::TaskMetaGc` removes a terminal task's root 14 days
+after its last write, so in practice the baseline share is read mostly from days 7-14. That moved
+the replayed rises on the fire dates by at most about 0.02.
 
 **D10 — The census escalates as `blocking` on a synthetic task id, through the unchanged
 blocking path.** On a trigger it files `escalate_info(task_id='plan-deviation-census-<project_id>',
