@@ -5745,7 +5745,7 @@ class TestReserveNowShortCircuit:
         scheduler._project_root = '/proj'
 
         # Pre-hold A's modules so A cannot acquire them this tick.
-        scheduler.lock_table._held['seed'] = {'compiler/src', 'eval/src'}
+        assert scheduler.lock_table.try_acquire('seed', ['compiler/src', 'eval/src'])
         scheduler._dispatched.add('seed')  # seed is treated as already dispatched
 
         task_a = {
@@ -6021,7 +6021,7 @@ class TestSchedulerOverrideRestartSemantics:
         task_b = _pending_task('B', priority='medium', files=['b/src'])
 
         # Lock both modules so no task can dispatch (focus on event semantics).
-        scheduler.lock_table._held['seed'] = {'a/src', 'b/src'}
+        assert scheduler.lock_table.try_acquire('seed', ['a/src', 'b/src'])
         scheduler._dispatched.add('seed')
 
         scheduler.get_tasks = AsyncMock(return_value=[task_a, task_b])
@@ -6130,7 +6130,7 @@ class TestPinDispatch:
         scheduler._project_root = '/proj'
 
         # Pre-hold A's module so A cannot acquire it this tick.
-        scheduler.lock_table._held['seed'] = {'compiler/src'}
+        assert scheduler.lock_table.try_acquire('seed', ['compiler/src'])
         scheduler._dispatched.add('seed')
 
         task_a = {

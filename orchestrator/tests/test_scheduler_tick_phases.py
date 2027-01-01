@@ -727,7 +727,7 @@ class TestSelectionPhases:
         }
         # Pre-acquire A's module for a different owner so A's try_acquire fails.
         modules = scheduler._get_modules(task)
-        scheduler.lock_table._held['other'] = set(modules)
+        assert scheduler.lock_table.try_acquire('other', modules)
         ctx = TickContext(
             tasks=[task],
             status_map={'A': 'pending'},
