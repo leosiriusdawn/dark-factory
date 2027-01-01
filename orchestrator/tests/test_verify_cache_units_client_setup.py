@@ -140,6 +140,19 @@ class TestTheConf:
         assert sorted(path.name for path in written.parent.iterdir()) == [written.name]
 
 
+class TestTheCanaryInTheConf:
+    @pytest.mark.parametrize('canary', list(docs.CanaryState))
+    def test_the_conf_says_whether_the_canary_failed(
+        self, session_dir: Path, checkout: Path, canary: docs.CanaryState,
+    ) -> None:
+        (session_dir / journal.SESSION_FILE).write_text(docs.dump_session(replace(_session(retry=False), canary=canary)))
+
+        conf = client_setup.read_client_conf(_prepare(session_dir, checkout / 'ci' / 'policy.toml'))
+
+        assert conf.canary_failed is (canary is docs.CanaryState.FAILED)
+        assert conf.retry is False
+
+
 class TestTheOffClasses:
     def test_the_conf_names_every_class_the_session_does_not_list(self, session_dir: Path, checkout: Path) -> None:
         conf = client_setup.read_client_conf(_prepare(session_dir, checkout / 'ci' / 'policy.toml'))

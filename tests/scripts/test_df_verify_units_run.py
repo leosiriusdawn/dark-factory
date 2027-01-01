@@ -767,3 +767,36 @@ def test_a_unit_of_a_class_the_session_does_not_list_runs_untraced_and_is_not_re
     assert report.not_recorded.get(R.CLASS_OFF) == 1, report.not_recorded
     assert READS not in {run.test_unit for run in report.recordings}
     assert stored(scene, READS) == ()
+
+
+_BY_SIZE = 'scripts/by_size.sh'
+
+
+def test_once_its_canary_failed_a_session_runs_a_held_unit_as_if_there_were_no_cache(scene: Scene) -> None:
+    hidden = scene.checkout / 'hidden.txt'
+    hidden.write_text('12345')
+    (scene.checkout / _BY_SIZE).write_text('test "$(stat -c %s hidden.txt)" = 5 || exit 3\n')
+    recording = scene.session()
+    assert scene.call(run_arguments(_BY_SIZE, 'sh', _BY_SIZE), recording).returncode == 0
+    assert scene.call(['close'], recording).returncode == 0
+    held = docs.CitedRun(docs.Citation(1, 1), recording_of(collected_of(recording)[_BY_SIZE]))
+    hidden.write_text('longer than it was')
+    session = scene.session(on=['infra'])
+    session_file = session_dir_of(session) / journal.SESSION_FILE
+    handed = docs.load_session(session_file.read_bytes())
+    decide.write_recordings(Path(handed.recordings), docs.SessionRecordings(runs=(held,), builds=()))
+    session_file.write_text(docs.dump_session(replace(handed, canary=docs.CanaryState.FAILED)))
+
+    ran = scene.call(run_arguments(_BY_SIZE, 'sh', _BY_SIZE), session)
+    closed = scene.call(['close'], session)
+
+    assert (ran.returncode, closed.returncode) == (3, 0), (ran.stderr, closed.stderr)
+    assert entered_of(session, _BY_SIZE).untraced_reason is journal.UntracedReason.CANARY_FAILED
+    with pytest.raises(OSError):
+        _decision(session, _BY_SIZE)
+    assert not any(isinstance(record, journal.LaterRunEnded) for record in records_of(session))
+    report = report_of(session)
+    unit = unit_report_of(session, _BY_SIZE)
+    assert (unit.decision, unit.reason) == (docs.TestUnitDecision.RUN, docs.DecisionReason.CANARY_FAILED), unit
+    assert report.not_recorded.get(R.CANARY_FAILED) == 1, report.not_recorded
+    assert (report.canary, report.divergences) == (docs.CanaryState.FAILED, ())
