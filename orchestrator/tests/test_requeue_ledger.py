@@ -265,10 +265,10 @@ class TestServerErrorRequeues:
 
 
 class TestRenderRetryCapReport:
-    def _report(self, history: list[RequeueRecord]) -> list[str]:
+    def _report(self, history: list[RequeueRecord], *, earlier_attempts: int = 0) -> list[str]:
         return render_retry_cap_report(
             task_id='t1', run_id='run-1', cap=3, history=history, cost_usd=0.0,
-            outage=ServerErrorRequeues.from_history(history),
+            outage=ServerErrorRequeues.from_history(history), earlier_attempts=earlier_attempts,
         ).splitlines()
 
     def test_empty_history(self):
@@ -280,6 +280,15 @@ class TestRenderRetryCapReport:
         lines = self._report([_record(RequeueLane.TRANSIENT, 529)])
         assert '- **Lane:** transient (HTTP 529)' in lines
         assert '- **Provider outage:** HTTP 529 x1' in lines
+
+    def test_attempts_from_before_a_restart_are_counted_beside_the_recorded_ones(self):
+        lines = self._report([_record(RequeueLane.GENUINE)], earlier_attempts=4)
+        recorded = lines.index('- **Attempts recorded:** 1')
+        assert lines[recorded + 1] == '- **Counted before a restart, not listed:** 4'
+
+    def test_a_history_that_lists_every_attempt_names_no_earlier_ones(self):
+        lines = self._report([_record(RequeueLane.GENUINE)])
+        assert not any('before a restart' in line for line in lines)
 
 
 class TestRequeueCounts:

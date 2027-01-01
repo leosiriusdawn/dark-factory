@@ -123,6 +123,25 @@ class TestCountsSurviveARestart:
         assert rig.stored_counts == RequeueCounts()
         assert rig.other_ledger_keys == _OTHER_LEDGER_KEYS
 
+    async def test_a_trip_after_a_restart_reports_every_requeue_the_cap_counted(
+        self, rig: _RestartRig, tmp_path: Path,
+    ):
+        before = rig.start()
+        for _ in range(4):
+            await before.attempt(_requeued())
+        after = rig.start()
+        for _ in range(6):
+            await after.attempt(_requeued())
+
+        [escalation] = after.escalations.submitted
+        assert '10 REQUEUED iterations (10 genuine/0 transient, cap=10)' in escalation.summary
+        assert escalation.retry_cap_trip['requeue_count'] == 10
+        [report] = (tmp_path / 'data' / 'orchestrator' / 'retry_cap_reports').glob('*.md')
+        lines = report.read_text().splitlines()
+        assert len([line for line in lines if line.startswith('### Attempt ')]) == 6
+        assert '- **Attempts recorded:** 6' in lines
+        assert '- **Counted before a restart, not listed:** 4' in lines
+
     async def test_a_done_attempt_zeroes_the_stored_counts(self, rig: _RestartRig):
         await rig.start().attempt(_requeued())
         assert rig.stored_counts == RequeueCounts(genuine=1)
