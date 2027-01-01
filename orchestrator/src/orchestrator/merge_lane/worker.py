@@ -98,6 +98,7 @@ from orchestrator.merge_lane.contained_entries import (
     contained_entries,
     entries_to_adopt,
     run_rests_on_main,
+    settled_without_landing,
 )
 from orchestrator.merge_lane.conviction import ConvictionLane, apply_pending_convictions
 from orchestrator.merge_lane.dead_base_ledger import (
@@ -14421,6 +14422,20 @@ class SpeculativeMergeWorker:
             self._note_merge_landing(req.request_id)
             self._intake.note_main_sha(main_sha)
 
+    async def _verdict_to_finalize(self, entry: InflightEntry) -> InflightVerifyResult | None:
+        """The verdict finalize acts on: :meth:`_own_verify_result`, except that a
+        vouch never overrides an answer that already settled the request (task 12864).
+
+        That answer is then the verdict, and the worktree the claim moved onto
+        *entry* is released here, since nothing will land from it.
+        """
+        vr = await self._own_verify_result(entry)
+        answered = settled_without_landing(entry) if entry.lands_on_vouch else None
+        if answered is None:
+            return vr
+        await self._release_verify_worktree(entry)
+        return InflightVerifyResult(outcome=answered, merge_wt=None)
+
     async def _own_verify_result(self, entry: InflightEntry) -> InflightVerifyResult | None:
         """*entry*'s own verify result, or None when its PASS is established
         without one (tasks 3186, 10995, 13291).
@@ -14646,7 +14661,7 @@ class SpeculativeMergeWorker:
                 self._retire_item(req.request_id)
                 return entry.passthrough_outcome.status in ('done', 'already_merged')
 
-            vr = await self._own_verify_result(entry)
+            vr = await self._verdict_to_finalize(entry)
 
             # ── (c) DROPPED / REQUEUED sentinels ────────────────────────────
             # See this method's docstring, SENTINEL DISPOSITION (task 3082):
@@ -14978,9 +14993,12 @@ class SpeculativeMergeWorker:
             # `entries_to_adopt` refuses a run holding an entry delivered
             # anything but a landing, but this entry's own verify can still
             # deliver between the adopter's claim and the cancel its teardown
-            # sends.  Declining a delivered verdict does not un-deliver it: it merely
-            # sends the entry to the PASS arm, which advances main and then has
-            # its `'done'` silently dropped onto the resolved future.
+            # sends.  :meth:`_verdict_to_finalize` guards that window: it hands
+            # such an answer here as `vr` even when the adoption discarded the
+            # verify's own result.  Declining a delivered verdict does not
+            # un-deliver it: it merely sends the entry to the PASS arm, which
+            # advances main and then has its `'done'` silently dropped onto
+            # the resolved future.
             #
             # No await sits between this predicate and the resolve; the
             # worktree is released after it, so a containing green that comes

@@ -1,0 +1,24 @@
+{
+  "task_id": "12864",
+  "reason": "Net-additive defect fix: a guard, settled_without_landing read by _verdict_to_finalize, that keeps a vouch from landing a request its own verify already settled without landing",
+  "measures": [
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/contained_entries.py",
+      "baseline": 30,
+      "current": 34
+    },
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/worker.py",
+      "baseline": 1421,
+      "current": 1423
+    },
+    {
+      "measure": "total:cognitive",
+      "key": "<cluster>",
+      "baseline": 7243,
+      "current": 7249
+    }
+  ]
+}
