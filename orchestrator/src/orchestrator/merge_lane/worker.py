@@ -11042,14 +11042,13 @@ class SpeculativeMergeWorker:
         Stopping: nothing is done here, because :meth:`_merger_loop`'s outer
         finally resolves the train, still MERGING, as shutdown-blocked and
         retires it via :meth:`_end_merging_requests` (tasks 12944, 7494).
-        Admission halted: the train is stood down (:meth:`_stand_down_train`).
+        Halted: the train is stood down (:meth:`_stand_down_train`).
         """
-        if not self._running:
-            return True
-        if self.is_admission_halted:
+        if not self.holds_unstarted_trains():
+            return False
+        if self._running:
             self._stand_down_train(req)
-            return True
-        return False
+        return True
 
     def _stand_down_train(self, req: GroupMergeRequest) -> None:
         """Requeue a dequeued train before its verify starts, under a halt (task 5371).
@@ -11151,9 +11150,8 @@ class SpeculativeMergeWorker:
         t_wait = self._clock.monotonic()
         deadline = t_wait + timeout
         while (
-            self._running
+            not self.holds_unstarted_trains()
             and self._still_unadvanced(pred)
-            and not self.is_admission_halted
             and not (abandoned is not None and abandoned.cancelled())
             and self._clock.monotonic() < deadline
         ):
@@ -11181,10 +11179,8 @@ class SpeculativeMergeWorker:
     ) -> None:
         if cancelled:
             logger.info('Train %s: cancelled while parked behind %s', train_id, pred.task_id)
-        elif not self._running:
-            logger.info('Train %s: lane stopping while parked behind %s', train_id, pred.task_id)
-        elif self.is_admission_halted:
-            logger.info('Train %s: admission halted while parked behind %s', train_id, pred.task_id)
+        elif self.holds_unstarted_trains():
+            logger.info('Train %s: a halt or a stop ended its park behind %s', train_id, pred.task_id)
         elif pred.result.done():
             logger.info(
                 'Train %s: predecessor %s finalized after %.1fs — proceeding',
