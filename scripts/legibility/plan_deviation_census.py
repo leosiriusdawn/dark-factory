@@ -1,6 +1,6 @@
 """scripts/legibility/plan_deviation_census.py — the nightly plan-deviation
 census: counts recorded plan deviations and plan-deviation notes across tasks
-and escalates a rate rise or a dominant pattern.
+and escalates a rate rise or a kind that has come to dominate.
 
 Design and rationale: plans/plan-deviation-recording-prd.md D8-D11.
 """
@@ -114,6 +114,7 @@ _FIELD_PARSERS: Mapping[str, Callable[[str, object], object]] = {
     'rate_rise_factor': _rate_rise_factor,
     'min_records': _positive_int,
     'pattern_share': _share,
+    'pattern_share_rise': _share,
     'prose_only_min': _positive_int,
     'cooldown_days': _positive_int,
     'horizon_days': _horizon_days,
@@ -387,7 +388,8 @@ def _is_counted_note(esc: Escalation) -> bool:
 
 # ---------------------------------------------------------------------------
 # evaluate — pure: two windows measured back from now, a rate arm per source
-# and a prose-only arm (records per finalized plan), and a kind pattern
+# and a prose-only arm (records per finalized plan), and a kind pattern (one
+# kind's share of the kinded records, against its own baseline share)
 # ---------------------------------------------------------------------------
 
 @dataclass(frozen=True)
@@ -395,6 +397,40 @@ class Verdict:
     fire: bool
     reasons: tuple[str, ...]
     evidence: tuple[dict, ...]
+
+
+def _kind_counts(records: Iterable[CensusRecord]) -> dict[str, int]:
+    """How many of *records* carry each deviation kind, zeros included."""
+    counts = Counter(record.kind for record in records)
+    return {kind: counts[kind] for kind in sorted(DEVIATION_KINDS)}
+
+
+@dataclass(frozen=True)
+class _KindShare:
+    """One kind's *count* among the *kinded* records of one window."""
+
+    count: int
+    kinded: int
+
+    @property
+    def share(self) -> float | None:
+        return self.count / self.kinded if self.kinded else None
+
+    def reaches(self, bar: float) -> bool:
+        return self.share is not None and self.share >= bar
+
+    def __str__(self) -> str:
+        share = 'n/a' if self.share is None else f'{self.share:.3f}'
+        return f'{self.count}/{self.kinded} = {share}'
+
+
+@dataclass(frozen=True)
+class _KindReading:
+    """One kind, and its share in each window."""
+
+    kind: str
+    recent: _KindShare
+    baseline: _KindShare
 
 
 @dataclass(frozen=True)
@@ -452,9 +488,20 @@ class _Windows:
         history = self.history_days(source)
         return history is None or history < self.baseline_days
 
-    def kind_counts(self) -> dict[str, int]:
-        counts = Counter(record.kind for record in self.recent)
-        return {kind: counts[kind] for kind in sorted(DEVIATION_KINDS)}
+    def kind_readings(self) -> tuple[_KindReading, ...]:
+        """Every kind a recent record carries, most recorded first, ties by
+        name."""
+        recent, baseline = _kind_counts(self.recent), _kind_counts(self.baseline)
+        recent_kinded, baseline_kinded = sum(recent.values()), sum(baseline.values())
+        recorded = (kind for kind, count in recent.items() if count)
+        return tuple(
+            _KindReading(
+                kind=kind,
+                recent=_KindShare(recent[kind], recent_kinded),
+                baseline=_KindShare(baseline[kind], baseline_kinded),
+            )
+            for kind in sorted(recorded, key=lambda kind: (-recent[kind], kind))
+        )
 
 
 def _as_utc(now: datetime) -> datetime:
@@ -529,9 +576,13 @@ def evaluate(
     config: PlanDeviationCensus,
 ) -> Verdict:
     """Whether the recorded deviations rose per finalized plan, source by
-    source, or formed a pattern. Records and plans after *now* or at or
+    source, or one kind came to dominate them: its share of the recent kinded
+    records is at least ``pattern_share`` and at least ``pattern_share_rise``
+    above its own baseline share. Records and plans after *now* or at or
     before the horizon are ignored. A source still warming up, or a window
-    without a finalized plan, fires no rate arm."""
+    without a finalized plan, fires no rate arm. A baseline with fewer than
+    ``min_records`` kinded records cannot show a rise, so the kind pattern is
+    then judged on the recent window alone."""
     windows = _split(records, plans, now=_as_utc(now), horizon_days=config.horizon_days)
     triggers = (
         *(_rate_arm(windows, arm, config) for arm in _source_arms(config)),
@@ -576,21 +627,51 @@ def _warming_up_text(windows: _Windows, source: RecordSource) -> str:
     return f'warming up (history {history:.1f}d < {windows.baseline_days}d)'
 
 
+def _rise_bar(baseline: _KindShare, config: PlanDeviationCensus) -> float | None:
+    """The share a kind must reach to have risen from *baseline*; ``None``
+    when *baseline* holds too few kinded records to judge a rise."""
+    if baseline.share is None or baseline.kinded < config.min_records:
+        return None
+    return baseline.share + config.pattern_share_rise
+
+
+def _dominates(reading: _KindReading, config: PlanDeviationCensus) -> bool:
+    """Whether *reading*'s kind meets every condition of the kind pattern."""
+    rise_bar = _rise_bar(reading.baseline, config)
+    return (
+        reading.recent.reaches(config.pattern_share)
+        and reading.recent.count >= config.min_records
+        and (rise_bar is None or reading.recent.reaches(rise_bar))
+    )
+
+
+def _reported_kind(windows: _Windows, config: PlanDeviationCensus) -> _KindReading | None:
+    """The most recorded kind that dominates, or the most recorded kind when
+    none does; ``None`` when no recent record carries a kind."""
+    readings = windows.kind_readings()
+    if not readings:
+        return None
+    return next((reading for reading in readings if _dominates(reading, config)), readings[0])
+
+
 def _kind_pattern(windows: _Windows, config: PlanDeviationCensus) -> tuple[bool, str]:
-    counts = windows.kind_counts()
-    kinded = sum(counts.values())
-    if not kinded:
+    reported = _reported_kind(windows, config)
+    if reported is None:
         return False, (
             f'kind-pattern: no kinded records in {RECENT_WINDOW_DAYS}d '
             f'({len(windows.recent)} record(s))'
         )
-    top_kind = min(counts, key=lambda kind: (-counts[kind], kind))
-    share = counts[top_kind] / kinded
-    fired = share >= config.pattern_share and counts[top_kind] >= config.min_records
-    return fired, (
-        f'kind-pattern: {top_kind} {counts[top_kind]}/{kinded} = {share:.2f} of '
-        f'{RECENT_WINDOW_DAYS}d kinded records (bar {config.pattern_share}; '
-        f'min {config.min_records})'
+    rise_bar = _rise_bar(reported.baseline, config)
+    margin = f'+{config.pattern_share_rise}'
+    rise_text = (
+        f'too little baseline to judge a rise, min {config.min_records}; '
+        f'margin {margin} not applied'
+        if rise_bar is None else f'bar {margin} = {rise_bar:.3f}'
+    )
+    return _dominates(reported, config), (
+        f'kind-pattern: {reported.kind} {reported.recent} of {RECENT_WINDOW_DAYS}d kinded records '
+        f'(bar {config.pattern_share}; min {config.min_records}) '
+        f'vs prior {windows.baseline_days}d {reported.baseline} ({rise_text})'
     )
 
 
@@ -600,7 +681,7 @@ def _evidence(windows: _Windows, config: PlanDeviationCensus) -> tuple[dict, ...
         {'observation': observation, 'measured_at': measured_at, 'ref': ref, **fields}
         for ref, observation, fields in (
             _window_evidence(windows, config),
-            _kinds_evidence(windows),
+            _kinds_evidence(windows, config),
             _prose_only_evidence(windows),
             _top_task_ids_evidence(windows),
             _sources_evidence(windows),
@@ -637,18 +718,49 @@ def _window_evidence(windows: _Windows, config: PlanDeviationCensus) -> tuple[st
     }
 
 
-def _kinds_evidence(windows: _Windows) -> tuple[str, str, dict]:
-    counts = windows.kind_counts()
+def _kinds_evidence(windows: _Windows, config: PlanDeviationCensus) -> tuple[str, str, dict]:
+    counts = _kind_counts(windows.recent)
     kinded = sum(counts.values())
     unkinded = sum(record.kind is None for record in windows.recent)
     named = ', '.join(f'{kind} {n}' for kind, n in counts.items() if n) or 'none'
+    reported_text, reported_fields = _reported_kind_evidence(windows, config)
     return 'kinds', (
-        f'recent records by kind: {named}; {kinded} with a kind, {unkinded} without'
+        f'recent records by kind: {named}; {kinded} with a kind, {unkinded} without; '
+        f'{reported_text}'
     ), {
         'kind_counts': counts,
         'kinded_count': kinded,
         'unkinded': unkinded,
         'recent_count': len(windows.recent),
+        **reported_fields,
+        'pattern_share': config.pattern_share,
+        'pattern_share_rise': config.pattern_share_rise,
+    }
+
+
+def _reported_kind_evidence(windows: _Windows, config: PlanDeviationCensus) -> tuple[str, dict]:
+    reported = _reported_kind(windows, config)
+    if reported is None:
+        return 'no reported kind', {
+            'reported_kind': None,
+            'reported_kind_count': 0,
+            'recent_share': None,
+            'baseline_reported_kind_count': None,
+            'baseline_kinded_count': None,
+            'baseline_share': None,
+            'rise_judged': False,
+        }
+    return (
+        f'reported kind {reported.kind}: {reported.recent} recent, '
+        f'{reported.baseline} in the baseline'
+    ), {
+        'reported_kind': reported.kind,
+        'reported_kind_count': reported.recent.count,
+        'recent_share': reported.recent.share,
+        'baseline_reported_kind_count': reported.baseline.count,
+        'baseline_kinded_count': reported.baseline.kinded,
+        'baseline_share': reported.baseline.share,
+        'rise_judged': _rise_bar(reported.baseline, config) is not None,
     }
 
 
