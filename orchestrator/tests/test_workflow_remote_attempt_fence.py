@@ -11,6 +11,8 @@ import pytest
 import pytest_asyncio
 from _agent_attempt_fakes import attempt_spec, binding, workspace_ready
 from _queued_work_launch_rig import LaunchRig, StopAtFirstAgent, build_launch_rig, pending
+from _scheduler_owner import Schedulers
+from _scheduler_owner import schedulers as schedulers
 from shared.project_layout import agent_attempts_db
 
 from orchestrator.agent_attempt_state import Owner, StartIntended
@@ -49,8 +51,9 @@ class _Slot:
 
 
 @pytest_asyncio.fixture
-async def slot(schedulers: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> _Slot:
+async def slot(schedulers: Schedulers, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> _Slot:
     slot = _Slot(await build_launch_rig(schedulers, tmp_path, monkeypatch))
+    slot.rig.harness.usage_gate = None
     monkeypatch.setattr('orchestrator.workflow.invoke_agent', slot.invoke_agent)
     return slot
 

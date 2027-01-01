@@ -11907,6 +11907,7 @@ class Harness:
                 # guarantee, and the factory's keyword-set tripwire enforces.
                 resume_outcome_sink=self,
                 shadow_coordinator=self._shadow_coordinator,
+                attempt_fence=self.agent_recovery.launch_refusal,
                 queued_work_launch=launch_for(
                     assignment, scheduler=self.scheduler, git_ops=self.git_ops,
                     event_store=self.event_store, config=self.config,

@@ -89,6 +89,9 @@ class RequeueCause(StrEnum):
     QUEUED_WORK_LATER_START_UNKNOWN_PERSISTS = 'queued_work_later_start_unknown_persists'
     """A later start answered unknown more than ``early_start.requeue_streak_alert`` times in a row; this one counts (queued_work_later_start.py::UnknownStreaks)."""
 
+    REMOTE_ATTEMPT_UNRESOLVED = 'remote_attempt_unresolved'
+    """An earlier attempt on another machine may still act on the task, so no agent was launched (plans/remote-agent-workers-prd.md §2)."""
+
     UNCLASSIFIED = 'unclassified'
     """A REQUEUED exit whose producer stamps no cause."""
 
@@ -99,7 +102,8 @@ class RequeueCause(StrEnum):
 
 
 #: Requeues that do not count (plans/start-on-queued-work-prd.md section 1): the
-#: task was not tried, or was sent back by the work it is built on. They feed
+#: task was not tried, or was sent back by the work it is built on. The same
+#: holds while a remote attempt of the task is unresolved. They feed
 #: neither the requeue cap nor the no-progress alert; Scheduler.note_uncounted_requeue
 #: is their backstop. A re-stack conflict raised at a start (RESTACK_CONFLICT)
 #: still feeds the alert; one raised by the settle has its own cause.
@@ -109,4 +113,5 @@ UNCOUNTED_REQUEUE_CAUSES: frozenset[RequeueCause] = frozenset({
     RequeueCause.QUEUED_WORK_RESTACK_CONFLICT,
     RequeueCause.QUEUED_WORK_LATER_START_UNKNOWN,
     RequeueCause.QUEUED_WORK_LATER_START_WAITS,
+    RequeueCause.REMOTE_ATTEMPT_UNRESOLVED,
 })
