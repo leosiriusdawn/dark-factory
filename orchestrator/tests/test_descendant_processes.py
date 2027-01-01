@@ -36,19 +36,21 @@ def python(code, **options):
     return subprocess.Popen([sys.executable, '-c', code], **{**quiet, **options})
 
 def started(code, **options):
-    """A child that has got as far as printing its line; returns that line as JSON."""
+    """The line, as JSON, of a child that runs on after printing it.
+
+    Its Popen is dropped and may reap it, so no later wait may count on finding it."""
     child = python(code, stdout=subprocess.PIPE, text=True, **options)
     return json.loads(child.stdout.readline())
 
 def orphan():
     """The pid of a process in its own session whose parent has exited."""
-    line = started(f"""
+    parent = python(f"""
 import subprocess, sys
 quiet = dict(stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 print(subprocess.Popen([sys.executable, '-c', {SLEEP!r}], start_new_session=True, **quiet).pid, flush=True)
-""")
-    os.wait()
-    return line
+""", stdout=subprocess.PIPE, text=True)
+    printed, _ = parent.communicate()
+    return json.loads(printed)
 
 def answer(**facts):
     print(json.dumps(facts), flush=True)
