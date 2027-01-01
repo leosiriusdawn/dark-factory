@@ -920,10 +920,14 @@ class _DispatchReturnsMidVerifyRemote:
     over a mutable flag — not a MagicMock snapshot — so it can genuinely
     transition True -> False mid-verify while the awaited
     `run_merge_verify` coroutine stays pending. Mirrors production
-    (`verify_runner.py` sets the flag live before ssh dispatch and clears
-    it in the outer `finally` once dispatch returns, while the lease may
-    still be held for post-dispatch work such as task 2822's local
-    cross-check).
+    (`orchestrator/src/orchestrator/verify_runner.py::RemoteRunner.dispatch_in_flight`
+    goes live before ssh dispatch and clears in the outer `finally` once
+    dispatch returns, while the lease may still be held for post-dispatch
+    work such as task 2822's local cross-check).
+
+    The dispatch returns only once its flag has been read live, which is the
+    abort poll seeing it. So how long the host takes to reach that poll does
+    not matter.
 
     Shared by every trigger-3 dispatch-transition test below (reviewer
     finding, duplication) so the transition they all depend on cannot
@@ -946,18 +950,22 @@ class _DispatchReturnsMidVerifyRemote:
         self._never_release = never_release
         self._on_dispatch_start = on_dispatch_start
         self._dispatch_live = False
+        self._seen_in_flight = asyncio.Event()
         self.dispatch_returned = asyncio.Event()
 
     @property
     def dispatch_in_flight(self) -> bool:
+        if self._dispatch_live:
+            self._seen_in_flight.set()
         return self._dispatch_live
 
     async def run_merge_verify(self, *args: object, **kwargs: object) -> MagicMock:
         if self._on_dispatch_start is not None:
             self._on_dispatch_start()
         self._dispatch_live = True  # ssh dispatch is LIVE
-        await asyncio.sleep(0.06)  # a few VERIFY_ABANDON_POLL_SECS ticks
-        self._dispatch_live = False  # dispatch RETURNS (verify_runner.py:1483)
+        await self._seen_in_flight.wait()
+        # dispatch RETURNS (orchestrator/src/orchestrator/verify_runner.py::RemoteRunner.dispatch_in_flight)
+        self._dispatch_live = False
         self.dispatch_returned.set()
         await self._never_release.wait()  # the (simulated) post-dispatch window
         raise AssertionError('unreachable — never_release is never set in this test')
