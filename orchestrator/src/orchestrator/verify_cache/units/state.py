@@ -3,7 +3,8 @@
 
 A class in log turns on exactly when every one of conditions() is met. A class that is on returns to
 log after RETURN_MISSES missed inputs or wrong builds within RETURN_WITHIN since it turned on, or as
-soon as it is inhibited. moved() applies both. Everything here is a pure function of the loop's rows
+soon as it is inhibited. A storm inhibits it: too many of its units held back by pins, or the day's cap of
+tasks reached too often. moved() applies all three, the storm first. Everything here is a pure function of the loop's rows
 and an instant; store.py applies it in its transactions, and state_rows.py keeps the rows. A change
 comes with the notices that tell it, which the same transaction writes.
 """
@@ -13,14 +14,19 @@ from __future__ import annotations
 import dataclasses
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
-from datetime import date, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from enum import StrEnum
 from types import MappingProxyType
 from typing import Final
 
 from orchestrator.verify_cache.instants import require_aware
-from orchestrator.verify_cache.units.documents import ClassState, DivergenceKind, TestUnitClass
-from orchestrator.verify_cache.units.pins import Pin
+from orchestrator.verify_cache.units.documents import (
+    ClassState,
+    DivergenceKind,
+    TestUnitClass,
+    rust_unit_program,
+)
+from orchestrator.verify_cache.units.pins import Pin, PinSubject
 
 #: How many tasks a class files a day, its summaries apart (A8.6 Storms).
 TASKS_A_DAY: Final = 10
@@ -43,6 +49,12 @@ RETURN_WITHIN: Final = timedelta(days=7)
 #: How many returns to log, this close together, somebody should look at.
 RETURNS_OFTEN: Final = 3
 RETURNS_OFTEN_WITHIN: Final = timedelta(days=30)
+#: A storm: this many pinned units, and more than this share of the class's, or the day's cap reached
+#: on this many days of the last STORM_WINDOW_DAYS.
+STORM_UNITS: Final = 3
+STORM_SHARE: Final = 0.01
+STORM_CAPPED_DAYS: Final = 2
+STORM_WINDOW_DAYS: Final = 7
 #: How many names one line of a detail or a notice lists.
 _LISTED: Final = 5
 
@@ -66,6 +78,11 @@ class FilingDay:
 
     day: date
     filed: int
+
+
+def day_of(at: datetime) -> date:
+    """The day *at* counts for: a class's tasks, and its summary, are of a UTC day."""
+    return at.astimezone(UTC).date()
 
 
 @dataclass(frozen=True)
@@ -157,6 +174,7 @@ class NoticeKind(StrEnum):
 
     STATE_CHANGED = 'state_changed'
     RETURNED_OFTEN = 'returned_often'
+    STORM = 'storm'
 
 
 @dataclass(frozen=True)
@@ -275,10 +293,14 @@ def _inhibited(record: ClassRecord) -> str:
 
 
 def moved(record: ClassRecord, facts: ClassFacts, now: datetime) -> Moved:
-    """*record* in the state it has at *now*, given *facts*, and the notices of its change, if it changed."""
-    if record.state is ClassState.LOG:
-        return _turned_on(record, conditions(record, facts, now), now)
-    return _returned_to_log(record, now)
+    """*record* in the state it has at *now*, given *facts*, and the notices of its change, if it
+    changed. The storm comes first, so one that starts now returns a class that is on to log now."""
+    settled = _storm_settled(record, facts, now)
+    if settled.record.state is ClassState.LOG:
+        switched = _turned_on(settled.record, conditions(settled.record, facts, now), now)
+    else:
+        switched = _returned_to_log(settled.record, now)
+    return Moved(switched.record, settled.notices + switched.notices)
 
 
 def _turned_on(record: ClassRecord, statuses: tuple[ConditionStatus, ...], now: datetime) -> Moved:
@@ -318,6 +340,63 @@ def _changed(unit_class: TestUnitClass, to: ClassState, now: datetime, because: 
         NoticeKind.STATE_CHANGED, unit_class.value, now, f'{unit_class} is {to} since {now.isoformat()}',
         '\n'.join(f'- {reason}' for reason in because),
     )
+
+
+# --- storms --------------------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class _HeldBack:
+    """How many units of a class its pins hold back, of how many it is known to have."""
+
+    units: int
+    known: int
+
+    @property
+    def too_many(self) -> bool:
+        return self.units >= STORM_UNITS and self.units > STORM_SHARE * self.known
+
+
+def _held_back(facts: ClassFacts) -> _HeldBack:
+    """What *facts*' pins hold back: each pinned unit, and each recorded unit of a pinned program, which
+    for rust alone its id names."""
+    units = {pin.subject for pin in facts.pins if pin.subject_kind is PinSubject.TEST_UNIT}
+    programs = {
+        pin.subject for pin in facts.pins
+        if pin.subject_kind is PinSubject.PROGRAM and pin.unit_class is TestUnitClass.RUST
+    }
+    if programs:
+        units.update(unit for unit in facts.recorded_units if rust_unit_program(unit) in programs)
+    return _HeldBack(len(units), len(facts.recorded_units | units))
+
+
+def _storm_settled(record: ClassRecord, facts: ClassFacts, now: datetime) -> Moved:
+    """*record* with the storm that began or ended now. One that is on ends once neither many units are
+    held back nor any day of the window reached the cap; no other inhibition is touched."""
+    held_back = _held_back(facts)
+    today = day_of(now)
+    capped = [
+        filing.day for filing in record.filings
+        if filing.filed >= TASKS_A_DAY and (today - filing.day).days < STORM_WINDOW_DAYS
+    ]
+    others = tuple(inhibition for inhibition in record.inhibitions if inhibition.reason is not InhibitionReason.STORM)
+    if others != record.inhibitions:
+        ended = not held_back.too_many and not capped
+        return Moved(dataclasses.replace(record, inhibitions=others) if ended else record, ())
+    because = [
+        *([f'its pins hold back {held_back.units} of {held_back.known} units'] if held_back.too_many else []),
+        *([f'it filed {TASKS_A_DAY} tasks a day on {_listed(day.isoformat() for day in capped)}']
+          if len(capped) >= STORM_CAPPED_DAYS else []),
+    ]
+    if not because:
+        return Moved(record, ())
+    notice = Notice(
+        NoticeKind.STORM, record.unit_class.value, now, f'{record.unit_class} is inhibited by a storm since {now.isoformat()}',
+        f'{" and ".join(because)}. It stays in log until fewer are held back and {STORM_WINDOW_DAYS} days have passed '
+        f'without {TASKS_A_DAY} tasks in one.',
+    )
+    storm = Inhibition(InhibitionReason.STORM, now)
+    return Moved(dataclasses.replace(record, inhibitions=(*others, storm)), (notice,))
 
 
 def _close_together(instants: Iterable[datetime], count: int, within: timedelta) -> tuple[datetime, ...]:

@@ -35,7 +35,7 @@ import asyncio
 import logging
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
-from datetime import UTC, date, datetime, timedelta
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from types import MappingProxyType
 from typing import Final, NamedTuple
@@ -71,7 +71,7 @@ from orchestrator.verify_cache.units.documents import (
 )
 from orchestrator.verify_cache.units.evidence import Evidence, EvidenceFiles, NoEvidence
 from orchestrator.verify_cache.units.pins import Pin, PinSubject, TaskRef, subject_kind_of
-from orchestrator.verify_cache.units.state import TASKS_A_DAY
+from orchestrator.verify_cache.units.state import TASKS_A_DAY, day_of
 from orchestrator.verify_cache.units.store import TestUnitStore
 
 logger = logging.getLogger(__name__)
@@ -307,7 +307,7 @@ class DivergenceFiling:
     def _awaited(self, unfiled: Iterable[_Site]) -> frozenset[str]:
         """The finding keys of all *unfiled* sites and of today's summaries. A pass files each class, and each
         summary, in a call of its own, so a call must not take what another one offers for gone."""
-        today = _day_of(self.clock())
+        today = day_of(self.clock())
         summaries = {
             site_key(TestUnitDaySite(self._project, unit_class, today), table, _AREA)
             for table in _SUMMARIES.values() for unit_class in TestUnitClass
@@ -343,7 +343,7 @@ class DivergenceFiling:
             filed_into=root if instrument.files_into is TaskStore.DARK_FACTORY else None, awaited=awaited,
         )
         [unit_class] = {site.unit_class for site in sites}
-        day = _day_of(now)
+        day = day_of(now)
         rows = await asyncio.to_thread(lambda: [self._row(site, pins) for site, pins in sites.items()])
         filed = await self._file_rows(rows, await self._left(unit_class, day), run)
         if filed is None:
@@ -441,11 +441,6 @@ class DivergenceFiling:
             evidence = self.evidence.read(name)
             if isinstance(evidence, NoEvidence) or self.clock() - evidence.at >= _UNPINNED_FOR:
                 self.evidence.remove(name)
-
-
-def _day_of(at: datetime) -> date:
-    """The day *at* counts for: a class's ten, and its summary, are of a UTC day."""
-    return at.astimezone(UTC).date()
 
 
 def _task(run: FilingRun, task_id: str) -> TaskRef:
