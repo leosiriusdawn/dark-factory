@@ -18319,8 +18319,8 @@ class Harness:
 
         Returns True iff the resume was delivered again, whatever
         ``_cascade_unblock_member`` then decided. False when the row is no held
-        pure gate, when a record of any role is still open on the task, or when
-        the last ruling on the gate is not a ``resume``.
+        pure gate, when a non-info record of any role is still open on the task,
+        or when the last ruling on the gate is not a ``resume``.
         """
         queue = self._escalation_queue
         if queue is None or not pure_gate_resolution.is_held_pure_gate(task):
@@ -18483,7 +18483,7 @@ class Harness:
         escalation record) via ``_recover_stranded_deterministic_gate``.  The
         gate branch's strand-vs-resolved discriminator is an archive-inclusive
         role-scoped emptiness check (a pending OR resolved record ⇒ nothing to
-        re-file), which also self-dedupes across passes.  A gate with no open
+        re-file), which also self-dedupes across passes.  A gate with such a
         record is left alone unless the last ruling on it is a ``resume`` and
         the pure gate is still held: ``_redeliver_skipped_gate_resume`` then
         delivers that resume again.
@@ -20639,16 +20639,17 @@ class Harness:
             # freshly-dispatched one, an operator) wrote this row between the
             # gate and here, and that write is newer than ours.  Deliberately
             # NOT escalated — INV-4's silent-permanent-hold concern does not
-            # apply, because the row is in a status somebody just chose, not
-            # parked with nothing to advance it.  INFO rather than DEBUG: it is
+            # apply: a changed status is one somebody just chose, and a row
+            # still `blocked` under a fresh claimant has the recovery edges
+            # this method's docstring names.  INFO rather than DEBUG: it is
             # rare and worth seeing when reconstructing a resume that "did
             # nothing".
             logger.info(
                 'cascade-unblock: task %s changed under the resume — re-read '
                 'shows status %s / claimant %s (the gate saw %s); skipping the '
-                '%s write via %s',
+                '%s write for %s via %s',
                 task_id, _late_status, _late.get('claimant_run_id'), status,
-                _resume_target, via,
+                _resume_target, escalation.id, via,
             )
             return
 

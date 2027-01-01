@@ -49,29 +49,27 @@ def resume_ruling(
 ) -> Escalation | None:
     """The record whose ``resume`` is the last word on a gate, else ``None``.
 
-    *records* is every record on the gate's task, whatever its role. ``None``
-    while one is open. Otherwise the gate's newest own record must have ruled
+    *records* is every record on the gate's task, whatever its role. An info
+    record never gates, so it is ignored, open or closed. ``None`` while any
+    other is open. Otherwise the gate's newest own record must have ruled
     ``resume``, and so must the last closed of it and the records filed after
-    that ruling: a record filed since means the task was blocked again. An
-    info record never gates, so its closure rules nothing.
+    that ruling: a record filed since means the task was blocked again.
 
     A ruling is the one the resolve callback received: a record closed by a
     cascade is ruled by its parent, read through *record_by_id*. Raises
     ``ValueError`` when that parent cannot be read.
     """
-    if any(record.status not in TERMINAL_STATUSES for record in records):
+    gating = [record for record in records if record.severity != Severity.INFO]
+    if any(record.status not in TERMINAL_STATUSES for record in gating):
         return None
-    own = [record for record in records if record.agent_role == DETERMINISTIC_AGENT_ROLE]
+    own = [record for record in gating if record.agent_role == DETERMINISTIC_AGENT_ROLE]
     newest_own = max(own, key=lambda record: record.timestamp, default=None)
     if newest_own is None or newest_own.resolved_at is None:
         return None
     if not _ruled_resume(newest_own, record_by_id):
         return None
     ruled_at = newest_own.resolved_at
-    asked_since = [
-        record for record in records
-        if record.timestamp > ruled_at and record.severity != Severity.INFO
-    ]
+    asked_since = [record for record in gating if record.timestamp > ruled_at]
     last = max([newest_own, *asked_since], key=lambda record: record.resolved_at or '')
     return last if _ruled_resume(last, record_by_id) else None
 

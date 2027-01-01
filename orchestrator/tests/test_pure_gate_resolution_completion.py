@@ -557,6 +557,20 @@ async def test_sweep_ignores_the_closure_of_an_info_record(
     assert await _store(det_harness).get_status('gate-r5') == 'done'
 
 
+async def test_sweep_delivers_a_skipped_resume_past_an_open_info_record(
+    det_harness: Harness, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    record = await _blocked_gate(det_harness, 'gate-r6')
+    note = _submit_other_role_record(det_harness, 'gate-r6', severity='info')
+    await _resolve_with_unreadable_status(det_harness, monkeypatch, record.id)
+    assert await _store(det_harness).get_status('gate-r6') == 'blocked'
+
+    await _sweep(det_harness)
+
+    assert await _store(det_harness).get_status('gate-r6') == 'done'
+    assert [esc.id for esc in _pending(det_harness, 'gate-r6')] == [note.id]
+
+
 async def test_two_overlapping_deliveries_of_one_resume_ask_the_human_once(
     det_harness: Harness,
 ) -> None:
@@ -609,3 +623,25 @@ async def test_a_gate_resume_skipped_on_a_live_claimant_is_visible_at_info(
         await _resolve(det_harness, record.id)
 
     assert _operator_lines_naming(caplog, 'gate-v2', record.id)
+
+
+async def test_a_gate_resume_skipped_on_a_late_claimant_is_visible_at_info(
+    det_harness: Harness, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
+) -> None:
+    store = _store(det_harness)
+    record = await _blocked_gate(det_harness, 'gate-v3')
+    persist = store.update_task
+
+    async def _claimed_after_the_reblock_guard_persists(task_id: str, *args, **kwargs):
+        written = await persist(task_id, *args, **kwargs)
+        _claim(det_harness, task_id, datetime.now(UTC))
+        return written
+
+    monkeypatch.setattr(store, 'update_task', _claimed_after_the_reblock_guard_persists)
+
+    with caplog.at_level(logging.INFO, logger='orchestrator.harness'):
+        caplog.clear()
+        await _resolve(det_harness, record.id)
+
+    assert await store.get_status('gate-v3') == 'blocked'
+    assert any(LIVE_CLAIMANT in line for line in _operator_lines_naming(caplog, 'gate-v3', record.id))
