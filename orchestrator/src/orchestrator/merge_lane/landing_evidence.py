@@ -2299,7 +2299,7 @@ async def validate_landing_evidence(
             site is unwired"). The call sites are owned by other tasks:
 
               task 4497  merge_lane/member_redrive.py x1 (the parked-
-                         member re-drive)
+                         member re-drive) — WIRED
               task 4704  workflow.py x1
                          (``TaskWorkflow._discovered_landing_sha``) — WIRED
               task 4500  CAPSTONE — flips this parameter to REQUIRED and

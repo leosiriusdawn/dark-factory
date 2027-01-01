@@ -13739,6 +13739,7 @@ class Harness:
             timing=timing,
             unawaited_landing_sink=carrier_closer,
             durable_state=LaneDurableState.for_project(self.config.project_root),
+            delivered_checks=self.config.delivered_checks,
         )
         # Manage every remote host from the start, so a task-path bench before
         # the first merge lands on a tracked host (task 6670).  Without a
