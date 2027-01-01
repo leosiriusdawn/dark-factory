@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import shlex
 from pathlib import Path
 
 import pytest
@@ -30,6 +31,7 @@ _DEFAULTS = {
     'scan_concurrency': 4,
     'scan_queue_max': 4,
     'scan_tree_budget_secs': 600,
+    'scan_member_command': None,
     'max_fresh': 12,
     'max_total': 24,
     'checkpoint_every': 50,
@@ -92,7 +94,48 @@ class TestBounds:
         assert MergeEvidenceConfig(scan_queue_max=0).scan_queue_max == 0
 
 
+_ONE_MEMBER = 'ONLY={member} bash suite/run_all.sh'
+
+
+class TestTheMemberCommand:
+
+    @pytest.mark.parametrize('command', ['bash suite/run_all.sh', ''])
+    def test_a_command_that_names_no_member_is_refused(self, command: str) -> None:
+        with pytest.raises(ValidationError, match=r'\{member\}'):
+            MergeEvidenceConfig(scan_member_command=command)
+
+    def test_the_placeholder_is_replaced_by_the_members_name(self) -> None:
+        evidence = MergeEvidenceConfig(scan_member_command=_ONE_MEMBER)
+
+        assert evidence.member_command('test_a.sh') == 'ONLY=test_a.sh bash suite/run_all.sh'
+
+    def test_a_name_with_shell_syntax_stays_one_word(self) -> None:
+        command = MergeEvidenceConfig(scan_member_command='run {member}').member_command('a b; c.sh')
+
+        assert command is not None
+        assert shlex.split(command) == ['run', 'a b; c.sh']
+
+    def test_other_braces_in_the_command_are_left_alone(self) -> None:
+        evidence = MergeEvidenceConfig(scan_member_command='cd ${HOME} && { run {member}; }')
+
+        assert evidence.member_command('test_a.sh') == 'cd ${HOME} && { run test_a.sh; }'
+
+    def test_with_no_command_no_member_is_scanned(self) -> None:
+        evidence = MergeEvidenceConfig()
+
+        assert evidence.scans_members is False
+        assert evidence.member_command('test_a.sh') is None
+
+    def test_with_a_command_members_are_scanned(self) -> None:
+        assert MergeEvidenceConfig(scan_member_command=_ONE_MEMBER).scans_members is True
+
+
 class TestInProjectYaml:
+
+    def test_the_member_command_loads_through(self, tmp_path: Path) -> None:
+        path = _project_yaml(tmp_path, {'scan_member_command': _ONE_MEMBER})
+
+        assert load_config(path).merge_evidence.scan_member_command == _ONE_MEMBER
 
     def test_project_yaml_loads_through(self, tmp_path: Path) -> None:
         path = _project_yaml(tmp_path, {'scan': 'auto', 'checkpoint_every': 7, 'max_fresh': 5})

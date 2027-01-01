@@ -217,7 +217,9 @@ verify-hour:
   that unused from 0.11. Sizing both kinds together is η's.
 - **D15. Reify and every other project keep scanning off** until they opt in. The rule then sizes their batches
   for the release rule: 7, 5, 4 and 3 new requests at defect rates 0.05, 0.08, 0.14 and 0.20, against the table's
-  5, 4, 3 and 3.
+  5, 4, 3 and 3. *Note, 2026-12-31 (task 15765):* reify opts in through its own tasks 13310 (the config) and 13311.
+  Its verify is one global script, so none of its reds is complete (6.2): a reify scan convicts and releases, and
+  never clears.
 - **D16. New lane code goes in new modules** inside the merge-lane ratchet's ceilings; each leaf records its raise.
 
 **Considered and rejected** (measured in `evidence/REPORT.md`).
@@ -404,6 +406,21 @@ def verdict_facts(result: VerifyResult, *, duration_secs: float, host: str) -> V
 - `blocker`, first match: the unscoped type-check gate is what failed, `UNSCOPED_GATE`; there is no check at all,
   `NO_CHECKS`; a test leg is red and there is no `TEST` check, `NO_IDS`; there is a `LINT` or `TYPE` check,
   `LEG_RED`. σ3 removes the last.
+- **Amended 2026-12-31 (task 15765): run-all members.** `CheckKind` gains `RUN_ALL_MEMBER`: a failed member of the
+  project's run-all suite, one check per name in `VerifyResult.run_all_failed_members`, its name in `test_id` and
+  `module` None. The checks are the tests, then the members, then the legs. `ScanBlocker` gains
+  `NO_MEMBER_COMMAND`. With it, and with σ3's removal of `LEG_RED`, the first match is: the unscoped type-check gate
+  failed, `UNSCOPED_GATE`; there is a `TEST` check, no blocker; there is a member check, no blocker when the project
+  sets `merge_evidence.scan_member_command` and `NO_MEMBER_COMMAND` when it does not; there is no leg check either,
+  `NO_CHECKS`; a test leg is red, `NO_IDS`; every leg check is a global command's, `GLOBAL_LEG`.
+- **A mixed red is scanned** (ruled in task 15765): one that names a member and also fails something the scan cannot
+  run, a nextest failure or a step of the project's script, is scanned on the checks that can run. A conviction rests
+  only on that check's own runs, two failures on the request's own tree and none on the root or the base, so an
+  unrelated failure cannot make one. Nobody is cleared, because `complete` is false for a verify that ran the global
+  test command: when the unscannable failure names no check, the others are released and verify again, where it shows.
+  A check that is listed but cannot run, a global lint or type leg, or a member when the project sets no
+  `scan_member_command`, reads `ERROR` on every tree, so it is unresolved and the unconvicted requests take
+  `FALLBACK` by member rule 2 (§6.3).
 - `complete` is false when the verify ran the global test command (a `module:__global__:test` unit), when the
   flake observation reports a truncated session or a leg without a verdict, or when a module's test leg wrote no
   report.
@@ -490,6 +507,14 @@ def attribute(scan: ScanInput, runs: Sequence[TreeRun]) -> ScanVerdict
   file that does not collect. From σ3 a leg is run as the module's lint or type-check command alone: `PASS` or
   `FAIL` by its exit, `ABSENT` when the module is not in the tree, `ERROR` when it could not run. Checks that
   `FAIL` are run a second time on the same tree.
+- **Amended 2026-12-31 (task 15765).** A `RUN_ALL_MEMBER` check runs the project's `scan_member_command` for that
+  member alone, in the merge role, serially with the legs and in check order
+  (`orchestrator/run_all_member.py::run_member_alone`). Its result is the member's own finish record in the verify
+  event channel, never the run's list of failed names: a one-member run skips every other member, and the producer
+  omits names past its record limit. `PASS` and `FAIL` need that record and an exit that agrees with it; `ABSENT` is
+  a run that finished green and ran no such member; `ERROR` is anything else, such as an unfinished run, a member
+  killed at its budget, a timeout or an infrastructure failure. A member check is not mapped to a module. Task 13136,
+  the pytest ids of a project with no module configs, is untouched: those still map to no module and read `ERROR`.
 - Order: the root, the base when it differs from the root, and the tip, one after the other. The *live* checks
   are those that `FAIL` on the tip and are `PASS` or `ABSENT` on the root and on the base. Then the members,
   `concurrency` at a time, on the live checks only. A second run starts when no other tree of the scan is
@@ -733,6 +758,9 @@ All costs are in verifies. A batch has `f` new and `c` cleared members, `n = f +
   (4), `scan_queue_max` (4), `scan_tree_budget_secs` (600), `max_fresh` (12), `max_total` (24),
   `checkpoint_every` (50), `fit_rates` (true), `rate_prior_weight` (20), `start_defect_rate` (0.14),
   `start_cleared_defect_rate` (0.01), `start_unscannable_share` (0.15), `start_scan_tree_cost` (0.05).
+- **Amended 2026-12-31 (task 15765):** one more leaf, `scan_member_command` (default null): the shell command that
+  runs one named member of the project's run-all suite, `{member}` standing unquoted for the name. A value without the
+  placeholder is refused. Everything project-specific about a member run is in it.
 - `dark-factory-orchestrator.yaml` sets `scan: auto` (σ2). `merge_deep.chain_cap: 0` stays the switch that turns
   batching off.
 - `scan_max_tree_cost` 0.4 is just under the simulated break-even of 0.43 to 0.57. With a tree's runs bounded at

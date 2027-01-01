@@ -102,12 +102,12 @@ def _suppression(
     )
 
 
-def _facts(result: VerifyResult) -> VerdictFacts:
-    return verdict_facts(result, duration_secs=12.5, host='laptop')
+def _facts(result: VerifyResult, *, scans_members: bool = True) -> VerdictFacts:
+    return verdict_facts(result, duration_secs=12.5, host='laptop', scans_members=scans_members)
 
 
-def _failing(result: VerifyResult) -> FailingChecks:
-    facts = _facts(result)
+def _failing(result: VerifyResult, *, scans_members: bool = True) -> FailingChecks:
+    facts = _facts(result, scans_members=scans_members)
     assert facts.evidence is Evidence.RED, facts
     assert facts.failing is not None
     return facts.failing
@@ -303,6 +303,76 @@ class TestBlocker:
 
     def test_test_checks_only_can_be_scanned(self) -> None:
         assert _failing(_result(test_output=_failed_lines(ID_X))).blocker is None
+
+
+_GLOBAL_TEST_RED = _unit(GLOBAL_MODULE, Leg.TEST, UnitOutcome.RAN_RED)
+_NEXTEST_FAILURE = '        FAIL [   0.012s] ( 1/1) some-crate geometry::tests::test_fillet\n'
+
+
+def _member_checks(*names: str) -> tuple[Check, ...]:
+    return tuple(Check(CheckKind.RUN_ALL_MEMBER, None, name) for name in names)
+
+
+def _members_red(*names: str, units: tuple[VerifyUnit, ...] = (), **fields: Any) -> VerifyResult:
+    """A red of a project whose one global test command failed the run-all members *names*."""
+    return _result(
+        test_leg_failed=True, run_all_failed_members=list(names), units=(_GLOBAL_TEST_RED, *units), **fields,
+    )
+
+
+class TestRunAllMembers:
+    def test_each_failed_member_is_a_check_the_scan_can_run(self) -> None:
+        failing = _failing(_members_red('test_a.sh', 'test_b.sh'))
+
+        assert failing == FailingChecks(_member_checks('test_a.sh', 'test_b.sh'), complete=False, blocker=None)
+
+    def test_a_project_with_no_member_command_keeps_the_checks_and_says_why_it_cannot(self) -> None:
+        failing = _failing(_members_red('test_a.sh', 'test_b.sh'), scans_members=False)
+
+        assert failing.checks == _member_checks('test_a.sh', 'test_b.sh')
+        assert failing.blocker is ScanBlocker.NO_MEMBER_COMMAND
+
+    @pytest.mark.parametrize('members', [[], None], ids=['none_named', 'no_run_all'])
+    def test_a_red_that_names_no_member_has_no_check(self, members: list[str] | None) -> None:
+        red = _result(test_leg_failed=True, run_all_failed_members=members, units=(_GLOBAL_TEST_RED,))
+
+        failing = _failing(red)
+
+        assert (failing.checks, failing.blocker) == ((), ScanBlocker.NO_CHECKS)
+
+    def test_the_checks_are_the_tests_then_the_members_then_the_legs(self) -> None:
+        failing = _failing(_members_red(
+            'test_a.sh', test_output=_failed_lines(ID_X), units=(_unit('m1', Leg.LINT, UnitOutcome.RAN_RED),),
+        ))
+
+        assert failing.checks == (
+            *_test_checks(ID_X), *_member_checks('test_a.sh'), Check(CheckKind.LINT, 'm1', None),
+        )
+        assert failing.blocker is None
+
+    @pytest.mark.parametrize('red', [
+        pytest.param(_members_red('test_a.sh', test_output=_NEXTEST_FAILURE), id='beside_a_nextest_failure'),
+        pytest.param(
+            _members_red('test_a.sh', units=(_unit(GLOBAL_MODULE, Leg.LINT, UnitOutcome.RAN_RED),)),
+            id='beside_a_red_global_lint_leg',
+        ),
+    ])
+    def test_a_red_that_also_fails_what_the_scan_cannot_run_is_scanned_on_its_members(self, red: VerifyResult) -> None:
+        failing = _failing(red)
+
+        assert _member_checks('test_a.sh')[0] in failing.checks
+        assert failing.blocker is None
+        assert failing.complete is False
+
+    def test_the_unscoped_gate_stays_the_blocker_beside_a_member(self) -> None:
+        red = _members_red('test_a.sh', category=UNSCOPED_TYPECHECK_FAILED_CATEGORY, summary='shared')
+
+        assert _failing(red).blocker is ScanBlocker.UNSCOPED_GATE
+
+    def test_a_pytest_red_reads_the_same_with_and_without_a_member_command(self) -> None:
+        red = _result(test_output=_failed_lines(ID_X), units=(_unit('m1', Leg.TEST, UnitOutcome.RAN_RED),))
+
+        assert _facts(red, scans_members=True) == _facts(red, scans_members=False)
 
 
 _REPORTED_M1 = {'m1': [ID_X]}

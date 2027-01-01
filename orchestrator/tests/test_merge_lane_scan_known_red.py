@@ -56,6 +56,7 @@ U = Check(kind=CheckKind.TEST, module=None, test_id='tests/test_u.py::test_u')
 V = Check(kind=CheckKind.TEST, module=None, test_id='tests/test_v.py::test_v')
 W = Check(kind=CheckKind.TEST, module=None, test_id='tests/test_w.py')
 LINT = Check(kind=CheckKind.LINT, module='orchestrator', test_id=None)
+MEMBER = Check(kind=CheckKind.RUN_ALL_MEMBER, module=None, test_id='test_boom.sh')
 FAIL, PASS, ERROR = CheckStatus.FAIL, CheckStatus.PASS, CheckStatus.ERROR
 RED_MODULES = frozenset({'orchestrator'})
 T_FILE = FileCheck(T, 'orchestrator/tests/test_t.py')
@@ -84,15 +85,15 @@ def run(
 
 
 def scenario_23_runs(
-    *, root_confirm: CheckStatus = FAIL, b1: TreeRun | None = None, lint: bool = False,
+    *, root_confirm: CheckStatus = FAIL, b1: TreeRun | None = None, beside: Check | None = None,
 ) -> list[TreeRun]:
     """The root fails main's T; the tip fails T and U; B2's own tree fails U twice; the others pass U.
 
-    *lint*: main fails a lint leg too, on the root and the tip."""
+    *beside*: main fails that check too, on the root and the tip."""
     members = {m: run(m, {U: FAIL} if m == 'B2' else {U: PASS}) for m in MEMBERS}
     if b1 is not None:
         members['B1'] = b1
-    extra: dict[Check, CheckStatus] = {LINT: FAIL} if lint else {}
+    extra: dict[Check, CheckStatus] = {} if beside is None else {beside: FAIL}
     return [
         run('root', {T: FAIL, U: PASS, **extra}, {T: root_confirm, **extra}),
         run('tip', {T: FAIL, U: FAIL, **extra}),
@@ -170,12 +171,12 @@ class RaisingTables(GatedLoadTables):
 
 
 async def scenario_23_outcome(
-    scene: BookScene | None, *, lint: bool = False, root_confirm: CheckStatus = FAIL,
+    scene: BookScene | None, *, beside: Check | None = None, root_confirm: CheckStatus = FAIL,
     tree_task_ids: frozenset[str] = frozenset(MEMBERS),
 ):
-    checks = (T, U, LINT) if lint else (T, U)
+    checks = (T, U) if beside is None else (T, U, beside)
     scan = scan_of(*checks, red_test_modules=RED_MODULES, tree_task_ids=tree_task_ids)
-    runs = scenario_23_runs(lint=lint, root_confirm=root_confirm)
+    runs = scenario_23_runs(beside=beside, root_confirm=root_confirm)
     verdict = attribute(scan, runs)
     outcome = await scan_book_outcome(None if scene is None else scene.book, scan, runs, verdict)
     return outcome, verdict
@@ -304,16 +305,32 @@ class TestScanBookOutcome:
         assert outcome == ScanBookOutcome(frozenset(), ())
         assert outcome.probes(verdict) is True
 
-    async def test_an_unmappable_main_check_beside_t_keeps_the_probe_and_the_count(self, tmp_path: Path) -> None:
+    @pytest.mark.parametrize('beside', [LINT, MEMBER], ids=['lint_leg', 'run_all_member'])
+    async def test_an_unmappable_main_check_beside_t_keeps_the_probe_and_the_count(
+        self, tmp_path: Path, beside: Check,
+    ) -> None:
         scene = await make_book(tmp_path, mode='on')
 
-        outcome, verdict = await scenario_23_outcome(scene, lint=True)
+        outcome, verdict = await scenario_23_outcome(scene, beside=beside)
 
         assert [entry.check for entry in scene.book.open()] == [T_FILE]
         assert outcome.armed == {T}
         assert outcome.probes(verdict) is True
         assert outcome.uncounted == frozenset()
         assert outcome.releases == ()
+
+    async def test_a_run_all_member_main_fails_is_never_armed(self, tmp_path: Path) -> None:
+        scene = await make_book(tmp_path, mode='on')
+        scan = scan_of(MEMBER, complete=False)
+        runs = [run('root', {MEMBER: FAIL}), run('tip', {MEMBER: FAIL})]
+        verdict = attribute(scan, runs)
+        assert verdict.main_failed == (MEMBER,)
+
+        outcome = await scan_book_outcome(scene.book, scan, runs, verdict)
+
+        assert scene.book.open() == ()
+        assert outcome == ScanBookOutcome(frozenset(), ())
+        assert outcome.probes(verdict) is True
 
     async def test_a_main_file_that_does_not_collect_is_recorded_but_keeps_the_probe_and_the_count(
         self, tmp_path: Path,

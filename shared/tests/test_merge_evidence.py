@@ -26,6 +26,7 @@ from shared.merge_evidence import (
 _TEST = Check(CheckKind.TEST, None, 'orchestrator/tests/test_a.py::test_x')
 _LINT = Check(CheckKind.LINT, 'orchestrator', None)
 _TYPE = Check(CheckKind.TYPE, 'shared', None)
+_MEMBER = Check(CheckKind.RUN_ALL_MEMBER, None, 'test_boom.sh')
 
 
 def _pass() -> VerdictFacts:
@@ -37,7 +38,7 @@ def _none(reason: NoEvidence) -> VerdictFacts:
 
 
 def _red(blocker: ScanBlocker | None, *, complete: bool) -> VerdictFacts:
-    failing = FailingChecks((_TEST, _LINT, _TYPE), complete, blocker)
+    failing = FailingChecks((_TEST, _LINT, _TYPE, _MEMBER), complete, blocker)
     return VerdictFacts(Evidence.RED, None, failing, 40.25, 'workstation')
 
 
@@ -73,6 +74,7 @@ def test_event_data_uses_lower_case_enum_values() -> None:
             {'kind': 'test', 'module': None, 'test_id': _TEST.test_id},
             {'kind': 'lint', 'module': 'orchestrator', 'test_id': None},
             {'kind': 'type', 'module': 'shared', 'test_id': None},
+            {'kind': 'run_all_member', 'module': None, 'test_id': 'test_boom.sh'},
         ],
         'complete': False,
         'blocker': 'unscoped_gate',
@@ -208,6 +210,8 @@ _FAILING = FailingChecks((_TEST,), True, None)
         (lambda: Check(CheckKind.LINT, 'orchestrator', 'a.py::t'), 'test_id', 'a.py::t'),
         (lambda: Check(CheckKind.TYPE, None, None), 'module', 'type'),
         (lambda: Check(CheckKind.LINT, None, None), 'module', 'lint'),
+        (lambda: Check(CheckKind.RUN_ALL_MEMBER, None, None), 'test_id', 'run_all_member'),
+        (lambda: Check(CheckKind.RUN_ALL_MEMBER, 'orchestrator', 'test_boom.sh'), 'module', 'orchestrator'),
     ],
 )
 def test_construction_invariants_name_the_invariant_and_values(

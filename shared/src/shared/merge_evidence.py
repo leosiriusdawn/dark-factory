@@ -48,6 +48,11 @@ class CheckKind(StrEnum):
     TEST = 'test'
     LINT = 'lint'
     TYPE = 'type'
+    RUN_ALL_MEMBER = 'run_all_member'
+
+
+#: The kinds whose check names a test; every other kind names a module's leg.
+_TEST_NAMING_KINDS = frozenset({CheckKind.TEST, CheckKind.RUN_ALL_MEMBER})
 
 
 class ScanBlocker(StrEnum):
@@ -55,6 +60,7 @@ class ScanBlocker(StrEnum):
     NO_CHECKS = 'no_checks'
     NO_IDS = 'no_ids'
     GLOBAL_LEG = 'global_leg'
+    NO_MEMBER_COMMAND = 'no_member_command'
 
 
 class MergeEvidenceViolation(ValueError):
@@ -83,9 +89,10 @@ def _require_set_exactly_when(
 
 @dataclass(frozen=True)
 class Check:
-    """One failing check: a test id (``TEST``) or a module's leg (``LINT``, ``TYPE``).
+    """One failing check: a named test (``TEST``, ``RUN_ALL_MEMBER``) or a module's leg (``LINT``, ``TYPE``).
 
-    ``module`` is None for a test id, which the scan maps to its module.
+    ``test_id`` is a pytest node id for ``TEST`` and the member's name in the
+    project's run-all suite for ``RUN_ALL_MEMBER``. ``module`` is None for both.
     """
 
     kind: CheckKind
@@ -93,13 +100,21 @@ class Check:
     test_id: str | None
 
     def __post_init__(self) -> None:
-        is_test = self.kind is CheckKind.TEST
+        names_a_test = self.kind in _TEST_NAMING_KINDS
         values = f'kind={self.kind.value}, module={self.module!r}, test_id={self.test_id!r}'
         _require_set_exactly_when(
-            'test_id', is_set=bool(self.test_id), when=is_test, condition='the kind is test', values=values
+            'test_id',
+            is_set=bool(self.test_id),
+            when=names_a_test,
+            condition='the kind names a test',
+            values=values,
         )
         _require_set_exactly_when(
-            'module', is_set=bool(self.module), when=not is_test, condition='the kind is a leg', values=values
+            'module',
+            is_set=bool(self.module),
+            when=not names_a_test,
+            condition='the kind is a leg',
+            values=values,
         )
 
     def to_event_data(self) -> dict[str, Any]:

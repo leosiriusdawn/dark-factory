@@ -2892,6 +2892,28 @@ batch.
 To learn whether chains are live on a unit, read that project's
 `dark-factory-orchestrator.yaml`.
 
+**Scanning a project whose suite is one run-all script.** A red that names
+failed run-all members, and no pytest id, can be scanned only when
+`merge_evidence.scan_member_command` is set: the shell command that runs one
+named member in a scanned tree, with `{member}` standing unquoted for its
+name. The command must run only that member and write the run-all records
+(`run_start`, `member_finish`, `run_finish`) to the verify event channel; the
+scan reads the member's own `member_finish`, and a run without one that it
+can trust convicts nobody. It is hot-reloadable. Unset (the default), such a
+red takes the fallback and its `merge_observation` row says
+`no_member_command`. For reify the value is:
+
+```yaml
+merge_evidence:
+  scan_member_command: 'REIFY_RUN_ALL_MEMBER_SUBSET={member} bash tests/infra/run_all.sh'
+```
+
+A scanned tree is provisioned as a merge worktree is and nothing more, so
+members that drive a prebuilt binary need that build in the command. Without
+it they fail on the root too, and the scan releases everyone. A project whose
+verify is one global script never has a complete red, so its scans convict
+and release but never clear (`plans/merge-pool-batches-prd.md` D15).
+
 **Failure policy: each member verifies alone.** A tip failure says nothing
 about *which* item broke, so the failed tip lands nothing, its owner is
 requeued, and the owner and every link are marked. A marked task is neither

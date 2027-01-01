@@ -34,6 +34,7 @@ from _merge_lane_fakes import (
     TreeKeyedVerifier,
     TreeScanRunner,
     killed,
+    pinned_batch_size,
     running_lane,
     stopped,
 )
@@ -43,6 +44,7 @@ from _scan_scene import (
     observations,
     recorded_rates,
     red_leg_on,
+    red_member_on,
     red_on,
     scan_on,
     scan_rows,
@@ -67,7 +69,7 @@ from orchestrator.merge_lane.culprit_scan import (
     ScanVerdict,
 )
 from orchestrator.merge_lane.ports import escalation_port
-from orchestrator.merge_lane.scan_lane import AUTO_OFF_TASK_ID
+from orchestrator.merge_lane.scan_lane import AUTO_OFF_TASK_ID, read_merge_scan
 from orchestrator.merge_lane.types import MergeBlockCategory
 from orchestrator.verify_evidence import Leg
 
@@ -178,6 +180,67 @@ class TestARedLegIsScanned:
         assert {name: landed[reqs[name].request_id] for name in ('S', 'B1', 'B3')} == dict.fromkeys(
             ('S', 'B1', 'B3'), 'cleared',
         )
+
+
+class TestARedRunAllMemberIsScanned:
+    """A batch red on a run-all member alone is scanned when the project configures the command that runs one."""
+
+    MEMBER = Check(CheckKind.RUN_ALL_MEMBER, None, 'test_boom.sh')
+
+    @staticmethod
+    def _settings(member_command: str | None) -> MergeEvidenceConfig:
+        return pinned_batch_size(len(_BATCH), scan='on', scan_member_command=member_command)
+
+    async def test_the_request_whose_tree_fails_the_member_is_blocked_and_the_others_are_released_and_land(
+        self, tmp_path: Path,
+    ) -> None:
+        settings = self._settings('ONLY={member} bash suite/run_all.sh')
+        scene = deep_scene(tmp_path, merge_evidence=settings)
+        reqs = await _requests(scene, *_BATCH)
+        verifier = TreeKeyedVerifier(red_member_on('test_boom.sh', 'B2'))
+        runner = scan_runner(scene, 'B2', check=self.MEMBER)
+        async with scanning(scene, verifier, runner, merge_evidence=settings) as run:
+            run.put(*reqs.values())
+            outcomes = {name: await run.run.outcome(request) for name, request in reqs.items()}
+
+        assert {name: out.status for name, out in outcomes.items()} == {
+            'S': 'done', 'B1': 'done', 'B2': 'blocked', 'B3': 'done',
+        }
+        assert outcomes['B2'].block_category is MergeBlockCategory.POST_MERGE_VERIFY
+        assert f'{reqs["B2"].request_id} failed test_boom.sh' in outcomes['B2'].reason
+        assert frozenset({'B2.txt'}) not in _verified_trees(verifier)
+
+        (row,) = scan_rows(scene)
+        assert row['outcome'] == 'applied'
+        assert {
+            (s['check']['kind'], s['check']['test_id']) for tree in row['trees'] for s in tree['statuses']
+        } == {('run_all_member', 'test_boom.sh')}
+        record = read_merge_scan(row)
+        assert record.verdict is not None
+        assert dict(record.verdict.members) == {
+            reqs[name].request_id: MemberVerdict.CULPRIT if name == 'B2' else MemberVerdict.RELEASED
+            for name in _BATCH
+        }
+        assert len(record.tree_secs) == len(row['trees'])
+        assert all(secs > 0 for secs in record.tree_secs)
+
+    async def test_with_no_member_command_the_batch_verifies_alone_and_writes_no_scan_row(
+        self, tmp_path: Path,
+    ) -> None:
+        settings = self._settings(None)
+        scene = deep_scene(tmp_path, merge_evidence=settings)
+        reqs = await _requests(scene, *_BATCH)
+        verifier = TreeKeyedVerifier(red_member_on('test_boom.sh', 'B2'))
+        runner = scan_runner(scene, 'B2', check=self.MEMBER)
+        async with scanning(scene, verifier, runner, merge_evidence=settings) as run:
+            run.put(*reqs.values())
+            statuses = await _statuses(run, reqs)
+
+        assert statuses == {'S': 'done', 'B1': 'done', 'B2': 'blocked', 'B3': 'done'}
+        assert scan_rows(scene) == []
+        (alone,) = batch_rows(scene, 'alone')
+        assert alone['reason'] == 'unscannable'
+        assert sorted(alone['request_ids']) == sorted(_ids(reqs, *_BATCH))
 
 
 class TestMembersWaitInScan:

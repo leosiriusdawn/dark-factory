@@ -5,7 +5,8 @@ events db, one merge journal, every verify on the local host. A lane here is
 handed ``merge_evidence`` with scanning on and a ``TreeScanRunner`` over the
 scene's repo, so a scanned member's tree is its own ``*.txt`` files over the
 root. ``red_on`` makes a verified tree red with a readable failing test,
-``red_leg_on`` red on a lint or type-check leg alone, and ``fails_where``
+``red_leg_on`` red on a lint or type-check leg alone, ``red_member_on`` red on a
+run-all member of the global test command alone, and ``fails_where``
 makes a scanned tree fail a check (the test by default), all keyed on the
 names' files. ``red_of`` makes a tree red with several readable failing ids,
 or red in the global test command (``global_unit``), wherever a ``holding`` or
@@ -80,6 +81,7 @@ __all__ = [
     'own_tree',
     'recorded_rates',
     'red_leg_on',
+    'red_member_on',
     'red_of',
     'red_on',
     'red_result',
@@ -168,6 +170,17 @@ def red_leg_on(leg: Leg, *names: str) -> TreeVerdict:
     def verdict(files: frozenset[str]) -> VerifyResult:
         return _leg_red_result(leg, files) if files & red_files else passes().result
     return verdict
+
+
+def red_member_on(member: str, *names: str) -> TreeVerdict:
+    """Red on the run-all *member* alone, in the global test command and with no readable test id,
+    for any verified tree holding one of *names*' files; green otherwise."""
+    red = dataclasses.replace(
+        red_result(global_unit=True), summary=f'red: {member}', test_leg_failed=True,
+        failing_test_ids=None, failing_test_ids_by_module=None, run_all_failed_members=[member],
+    )
+    where = holding(*names)
+    return lambda files: red if where(files) else passes().result
 
 
 def fails_where(*names: str, check: Check = _T_CHECK) -> ScanAnswer:
