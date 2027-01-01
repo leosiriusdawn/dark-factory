@@ -6,11 +6,14 @@ import asyncio
 import contextlib
 import shutil
 import sqlite3
+import uuid
+from collections.abc import Awaitable
 from contextlib import closing
 from pathlib import Path
+from typing import Any
 
 import pytest
-from _agent_attempt_fakes import CLAIMANT, PLAN
+from _agent_attempt_fakes import CLAIMANT, EFFECT, PLAN
 from _agent_frame_relay import Fate, FrameFault
 from _agent_recovery_rig import (
     LOST_SEAL,
@@ -34,19 +37,28 @@ from orchestrator.agent_attempt_state import (
     AttemptEvent,
     AttemptRecord,
     AttemptState,
+    EffectOutcome,
     FenceReason,
     HandedToOperator,
     HoldReason,
     LeaseRefused,
     LeaseRenewed,
     Owner,
+    Refusal,
     RemoteCopy,
     RetryOrdered,
+    Termination,
+    TerminationKind,
 )
 from orchestrator.agent_host_health import HostFailed, HostRechecked, HostSucceeded
 from orchestrator.agent_ledger import AgentLedger, Applied, LedgerUnavailable
 from orchestrator.agent_protocol import OutputKind, Phase, RequestRef, Side
-from orchestrator.agent_recovery import AgentRecovery, RecoveryPacing, RecoveryPassFailed
+from orchestrator.agent_recovery import (
+    AbandonOrder,
+    AgentRecovery,
+    RecoveryPacing,
+    RecoveryPassFailed,
+)
 from orchestrator.agent_worker_store import WorkerStore
 
 __all__ = ['rig', 'scene', 'worker_host']
@@ -489,3 +501,155 @@ class TestABenchedHost:
             await scene.ledger.record_host('box', HostFailed(reason='no route'))
         await scene.recovery().reconcile()
         assert (await scene.again(lost)).state is S.SETTLED
+
+
+def _order(**overrides: Any) -> AbandonOrder:
+    return AbandonOrder(**{
+        'operator': 'leo', 'reason': 'the disk died', 'loss': 'one review',
+        'termination': Termination(kind=TerminationKind.HOST_ISOLATED, evidence='powered off and wiped'), **overrides})
+
+
+async def _refused(call: Awaitable[object]) -> LeaseRefused:
+    with pytest.raises(LeaseRefused) as refused:
+        await call
+    return refused.value
+
+
+class TestAnOperatorAsksAgain:
+    async def _handed_over(self, scene: RecoveryScene) -> tuple[AttemptRecord, AgentRecovery]:
+        lost = await scene.lost(*LOST_SEAL)
+        scene.rig.unreachable = CONNECT_REFUSED
+        recovery = scene.recovery()
+        await _passes(scene, recovery, secs=1.5 * _HOUR, every=60)
+        return lost, recovery
+
+    async def test_and_the_worker_is_back(self, scene: RecoveryScene, ladder: Ladder) -> None:
+        lost, recovery = await self._handed_over(scene)
+        scene.rig.unreachable = None
+
+        report = await recovery.recover(lost.ref, operator='leo', reason='the laptop is back')
+
+        assert (report.resolved, report.state) == (True, 'settled')
+        assert report.to_dict() == {
+            'request_id': str(lost.ref.request_id), 'generation': 1, 'project_id': 'dark_factory', 'task_id': '42',
+            'host': 'box', 'state': 'settled', 'resolved': True, 'detail': report.detail}
+        assert _verdicts(scene.publisher) == [VERDICT]
+        assert _about(ladder, '42') == []
+
+    async def test_and_the_worker_is_still_gone(self, scene: RecoveryScene, ladder: Ladder) -> None:
+        lost, recovery = await self._handed_over(scene)
+        connections = scene.rig.connections
+
+        report = await recovery.recover(lost.ref, operator='leo', reason='try it')
+
+        assert scene.rig.connections == connections + 1
+        assert (report.resolved, report.state) == (False, 'held')
+        assert 'worker_unreachable' in report.detail
+        assert 'bring the host back' in report.detail
+        assert await recovery.teardown_refusal('42') is not None
+        retry = (await scene.again(lost)).require_hold().retry
+        assert retry is not None
+        assert retry.operator == 'leo'
+
+    async def test_about_an_attempt_that_has_ended(self, scene: RecoveryScene) -> None:
+        released = await scene.journaled(S.RESERVED)
+        recovery = scene.recovery()
+        await recovery.take_over()
+        before = await scene.again(released)
+
+        report = await recovery.recover(released.ref, operator='leo', reason='what of it?')
+
+        assert (report.resolved, report.state) == (True, 'released')
+        assert CLAIMANT in report.detail
+        assert await scene.again(released) == before
+        assert scene.rig.connections == 0
+
+    async def test_about_an_attempt_that_is_not_theirs_to_recover(self, scene: RecoveryScene) -> None:
+        running = await scene.journaled(S.RUNNING)
+        scene.live.add(CLAIMANT)
+        recovery = scene.recovery()
+        unknown = RequestRef(request_id=uuid.uuid4(), generation=1)
+        stale = RequestRef(request_id=running.ref.request_id, generation=2)
+        for ref, code in (
+            (running.ref, Refusal.NOT_OWNER), (unknown, Refusal.UNKNOWN_ATTEMPT), (stale, Refusal.STALE_GENERATION),
+        ):
+            assert (await _refused(recovery.recover(ref, operator='leo', reason='try'))).code is code
+        assert await scene.again(running) == running
+
+
+class TestAnOperatorGivesUp:
+    async def test_only_with_proof_that_the_worker_cannot_act(self, scene: RecoveryScene) -> None:
+        lost = await scene.lost(*LOST_START)
+        scene.rig.unreachable = CONNECT_REFUSED
+        recovery = scene.recovery()
+        assert (await _refused(recovery.abandon(lost.ref, _order(termination=None)))).code is Refusal.UNPROVEN
+        assert await recovery.launch_refusal('42') is not None
+
+    async def test_and_the_task_is_free(self, scene: RecoveryScene, ladder: Ladder) -> None:
+        lost = await scene.lost(*LOST_SEAL)
+        scene.rig.unreachable = CONNECT_REFUSED
+        recovery = scene.recovery()
+        await _passes(scene, recovery, secs=1.5 * _HOUR, every=60)
+        assert len(_about(ladder, '42')) == 1
+
+        report = await recovery.abandon(lost.ref, _order())
+
+        assert (report.resolved, report.state) == (True, 'abandoned')
+        given_up = (await scene.again(lost)).abandonment
+        assert given_up is not None
+        assert (given_up.event.reason, given_up.event.loss) == ('the disk died', 'one review')
+        assert await recovery.launch_refusal('42') is None
+        assert _about(ladder, '42') == []
+        scene.rig.unreachable = None
+        assert await _passes(scene, recovery, secs=600) == []
+        assert _verdicts(scene.publisher) == []
+        assert scene.rig.phase() is Phase.SEALED
+
+    async def test_before_its_window_ends(self, scene: RecoveryScene) -> None:
+        running = await scene.journaled(S.RUNNING)
+        report = await scene.recovery().abandon(running.ref, _order())
+        assert report.state == 'abandoned'
+        ended = await scene.again(running)
+        assert ended.fence is not None
+        assert ended.fence.event.reason is FenceReason.CONTROLLER_RESTARTED
+        assert scene.rig.connections == 0
+
+    async def test_what_never_launched_is_simply_released(self, scene: RecoveryScene) -> None:
+        prepared = await scene.journaled(S.PREPARED)
+        report = await scene.recovery().abandon(prepared.ref, _order())
+        assert (report.resolved, report.state) == (True, 'released')
+
+    async def test_only_once_every_open_call_is_disposed_of(self, scene: RecoveryScene) -> None:
+        running = await scene.journaled(S.RUNNING)
+        await scene.ledger.apply(running.ref, EFFECT, by=Owner.WORKFLOW)
+        recovery = scene.recovery()
+        refused = await _refused(recovery.abandon(running.ref, _order()))
+        assert refused.code is Refusal.UNSETTLED
+        assert 'call-1' in str(refused)
+
+        report = await recovery.abandon(running.ref, _order(effects={'call-1': EffectOutcome.NOT_APPLIED}))
+
+        assert report.state == 'abandoned'
+        [effect] = (await scene.again(running)).effects
+        assert effect.outcome is EffectOutcome.NOT_APPLIED
+
+    async def test_and_discards_the_workers_copy_only_when_asked(self, scene: RecoveryScene) -> None:
+        lost = await scene.lost(*LOST_SEAL)
+        scene.rig.unreachable = CONNECT_REFUSED
+
+        report = await scene.recovery().abandon(lost.ref, _order(discard_copy=True))
+        assert (report.resolved, report.state) == (True, 'abandoned')
+        assert CONNECT_REFUSED in report.detail
+        assert (await scene.again(lost)).remote_copy is RemoteCopy.UNSTORED
+
+        scene.rig.unreachable = None
+        other = await scene.lost(*LOST_SEAL, task_id='43')
+        report = await scene.recovery().abandon(other.ref, _order(discard_copy=True))
+        assert report.state == 'abandoned'
+        assert (await scene.again(other)).remote_copy is RemoteCopy.REAPED
+
+    async def test_never_what_a_live_workflow_drives(self, scene: RecoveryScene) -> None:
+        running = await scene.journaled(S.RUNNING)
+        scene.live.add(CLAIMANT)
+        await _refused(scene.recovery().abandon(running.ref, _order()))
+        assert await scene.again(running) == running
