@@ -20365,7 +20365,8 @@ class Harness:
              (pending), and any future status — is DEBUG-skipped. Terminal
              members completing normally while their L2 cluster is still
              pending is an expected, common outcome and must not produce
-             operator-visible WARNINGs.
+             operator-visible WARNINGs. A status that cannot be read is a
+             WARNING: the resume was not delivered.
           2. The task has NO live claimant. A live claimant means a workflow
              is running and owns its own re-pend — it was already woken
              synchronously by ``event.set()`` in ``_on_escalation_resolved``,
@@ -20394,7 +20395,11 @@ class Harness:
         ``stranded_blocked_redispatch_enabled`` default True) re-owns exactly a
         ``blocked`` row with no live claimant and no open escalation — precisely
         the shape left behind if the skipped row's claimant later dies with the
-        record already closed. In practice the skip fires rarely: production
+        record already closed. That sweep skips every deterministic task. A held
+        pure gate's edge is :meth:`_run_deterministic_recon_sweep`, through
+        :meth:`_redeliver_skipped_gate_resume` (task 15840); the other
+        deterministic shapes have none yet, so a deterministic task's skip is
+        logged at INFO. In practice the skip fires rarely: production
         ``blocked`` rows commonly carry a STALE claimant that was never cleared,
         and only a heartbeat fresher than ``claimant_liveness_ttl_secs``
         suppresses the flip.
@@ -20534,6 +20539,14 @@ class Harness:
         # docstring.
         status = await self.scheduler.get_status(task_id)
 
+        if status is None:
+            logger.warning(
+                'cascade-unblock: could not read the status of task %s — the '
+                'resume of %s was not delivered (via %s)',
+                task_id, escalation.id, via,
+            )
+            return
+
         if status not in _RESUME_REPEND_STATUSES:
             logger.debug(
                 'cascade-unblock: task %s is %s (not a re-pendable status; '
@@ -20546,10 +20559,12 @@ class Harness:
         # against the _infra_task snapshot already fetched for the infra
         # pre-gate above, so the SKIP path costs no extra round-trip.
         if self._resume_repend_liveness(_infra_task):
-            logger.debug(
+            logger.log(
+                logging.INFO if Scheduler.is_deterministic(_infra_task or {}) else logging.DEBUG,
                 'cascade-unblock: task %s is %s with a live claimant — the '
-                'synchronous wake path owns the re-pend; skipping flip via %s',
-                task_id, status, via,
+                'synchronous wake path owns the re-pend; skipping the resume of '
+                '%s via %s',
+                task_id, status, escalation.id, via,
             )
             return
 
@@ -20605,13 +20620,15 @@ class Harness:
             # missing row means missing claimant columns and the conservative
             # reading is "not live"; here it means no evidence at all that the
             # write is still correct, and the conservative action is to write
-            # nothing.  Nothing is stranded by the skip — the resolution has
-            # already been recorded, and the next dispatch, sweep or resolution
-            # re-derives the row.
+            # nothing.  The skipped row's recovery edges are the two this
+            # method's docstring names: scheduler.py::Scheduler's
+            # stranded-blocked redispatch, which skips every deterministic
+            # task, and harness.py::Harness._run_deterministic_recon_sweep for
+            # a held pure gate.
             logger.warning(
                 'cascade-unblock: could not re-read task %s before the '
-                '%s→%s flip (store unreachable?) — skipping the write via %s',
-                task_id, status, _resume_target, via,
+                '%s→%s flip (store unreachable?) — skipping the write for %s via %s',
+                task_id, status, _resume_target, escalation.id, via,
             )
             return
         _late_status = _late.get('status')
