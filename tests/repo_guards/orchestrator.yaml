@@ -16,7 +16,10 @@ verify_cache: never
 # SERIAL, unlike tests/scripts: no `-n auto --dist loadgroup`. The
 # first_party_tree gates parse the whole tree once per session in
 # pytest_collection_finish, and every xdist worker collects every item, so each
-# worker would pay that parse (CONTRIBUTING.md §2).
+# worker would pay that parse (CONTRIBUTING.md §2). That describes the command
+# configured here only: task and background verifies append `-n` from
+# dark-factory-orchestrator.yaml::verify_admission_pytest_n, and there each
+# worker does pay it.
 test_command: "uv run --project shared pytest tests/repo_guards/ --tb=short -q --timeout=300"
 lint_command: "uv run --project shared ruff check tests/repo_guards/ && python3 tests/scripts/raw_envelope_literal_guard.py tests/repo_guards && uv run --project shared python tests/scripts/git_history_census.py tests/repo_guards"
 type_check_command: "uv run --project shared pyright tests/repo_guards/"
@@ -33,7 +36,7 @@ type_check_command: "uv run --project shared pyright tests/repo_guards/"
 # tests). W was 165.09 until task 11824:
 #   137.92s wall (94.15s in pytest), loadavg 70.71 -> 82.81
 #   165.09s wall (90.94s in pytest), loadavg 82.81 -> 45.89
-# ARCHIVE, NOT the verbatim command, and the current W (task 11824): read on
+# ARCHIVE, NOT the verbatim command; W from task 11824 until task 9396: read on
 # 2026-11-26 by `scripts/timeout_headroom_selfcheck.py --dry-run --project-root
 # <main checkout>` from the main checkout's verify archive:
 #   258.77s green, task 8254 attempt 3, task role,
@@ -47,7 +50,12 @@ type_check_command: "uv run --project shared pyright tests/repo_guards/"
 # Task 14620 re-derived W from the same dry-run: 301.43s green, task 8599
 # attempt-1, task role, remote laptop runner, the verbatim test_command, summary
 # data/verify-logs/8599/attempt-1.remote-laptop.tests_repo_guards.summary-20261218T152202_742282Z.json.
-# W = 301.43, recorded in
+# Task 15833 re-derived W from the same dry-run: 421.86s green, task
+# shadow_15729_071cc75a32424718b171f5cc69f00c2c attempt-1, task role, local
+# runner, the verbatim test_command (verify applied -n 8), loadavg
+# 191.48 -> 210.83, summary
+# data/verify-logs/shadow_15729_071cc75a32424718b171f5cc69f00c2c/attempt-1.tests_repo_guards.summary-20261231T125054_403884Z.json.
+# W is that run, recorded in
 # tests/scripts/test_module_verify_budgets.py::MEASURED_MODULE_SUITE_WORST_SECS.
 # Re-measure by repeating that dry-run, and whenever guards move in or out.
 #
@@ -60,5 +68,5 @@ type_check_command: "uv run --project shared pyright tests/repo_guards/"
 # and raise this key in the same commit (rule (g)). Gated by
 # tests/scripts/test_module_verify_budgets.py::test_every_leg_outlasts_the_longest_ceiling_its_tests_carry.
 # Task 14174 raised this key with the sweep ceiling, 2340 -> 2520; the gate above owns W and the floor.
-# Task 14620 raised it 2800 -> 2900 when W rose to 301.43: min_leg_budget_for_ceiling(301.43, 2520) = 2900.
-verify_command_timeout_secs: 2900
+# Task 15833 raised this key 2900 -> 3000 when a new archive run above became W; the gate above owns W and the floor.
+verify_command_timeout_secs: 3000
