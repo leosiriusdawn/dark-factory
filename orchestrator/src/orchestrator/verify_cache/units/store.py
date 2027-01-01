@@ -65,6 +65,8 @@ from orchestrator.verify_cache.units.pins import (
     subject_kind_of,
 )
 from orchestrator.verify_cache.units.state import FILINGS_KEPT, ClassRecord, FilingDay, HostRecord
+from orchestrator.verify_cache.units.state_rows import PendingNotice
+from orchestrator.verify_cache.units.verify_record import CacheUse, TestUnitsRecord
 
 logger = logging.getLogger(__name__)
 
@@ -385,6 +387,27 @@ class TestUnitStore:
 
     async def host_records(self) -> tuple[HostRecord, ...]:
         return await self._call(state_rows.host_records)
+
+    async def note_hosts(self, verify: TestUnitsRecord) -> None:
+        """Write what *verify* says of the host it ran on: what its sessions' canaries found, and whether
+        it could use the cache. A failed canary evicts every recording the host made since it last
+        passed, since they serve other hosts too. A verify that asked nothing of the cache opens no store."""
+        host = verify.host
+        if host is None or verify.cache_use is CacheUse.NOT_ASKED:
+            return
+        now = self._clock()
+        evicted = await self._call(lambda conn: _note_hosts(conn, verify, host, now))
+        if evicted is not None:
+            logger.warning('verify_cache.units.canary_failed host=%s evicted recordings=%d builds=%d',
+                           host, evicted.recordings, evicted.builds)
+
+    async def pending_notices(self) -> tuple[PendingNotice, ...]:
+        """What there is to tell somebody, in the order it happened."""
+        return await self._call(state_rows.pending_notices)
+
+    async def notice_filed(self, notice_id: int) -> None:
+        """Forget the notice *notice_id*, which has been filed."""
+        await self._call(lambda conn: state_rows.remove_notice(conn, notice_id))
 
     async def backed(self, citations: Iterable[Citation]) -> frozenset[Citation]:
         """Those of *citations* that name a live recording by both its id and its verify event (R2),
@@ -743,6 +766,19 @@ def _evict(conn: sqlite3.Connection, subject_kind: PinSubject, divergences: tupl
     )
 
 
+def _evict_from_host(conn: sqlite3.Connection, host: str, since: datetime | None) -> PrunedTestUnits:
+    """Deletes what *host* recorded and had admitted from *since* on (None: ever); the counts."""
+    counts = {
+        kind: conn.execute(
+            f'DELETE FROM {where.table} WHERE host = ? AND (? IS NULL OR julianday(recorded_at) >= julianday(?))',
+            (host, iso_or_none(since), iso_or_none(since)),
+        ).rowcount
+        for kind, where in _RECORDED_IN.items()
+    }
+    _drop_unreferenced(conn)
+    return PrunedTestUnits(counts[PinSubject.TEST_UNIT], counts[PinSubject.PROGRAM])
+
+
 def _prune(conn: sqlite3.Connection, cutoff: datetime) -> PrunedTestUnits:
     recordings = conn.execute(
         'DELETE FROM test_unit_recordings WHERE julianday(ran_at) < julianday(?)', (cutoff.isoformat(),),
@@ -779,6 +815,25 @@ def _start_periods_again(conn: sqlite3.Connection, divergences: tuple[Divergence
 def _class_record(conn: sqlite3.Connection, unit_class: TestUnitClass, now: datetime) -> ClassRecord:
     """The record of *unit_class*, or the one it starts with *now*."""
     return state_rows.class_records(conn).get(unit_class) or ClassRecord.started(unit_class, now)
+
+
+def _note_hosts(conn: sqlite3.Connection, verify: TestUnitsRecord, name: str, now: datetime) -> PrunedTestUnits | None:
+    """Writes *verify* into the record of its host *name*, its failed canaries before its passed ones;
+    what a failed one evicted, None when none failed."""
+    host = state_rows.host_record(conn, name)
+    notices: list[state.Notice] = []
+    evicted = None
+    if any(session.canary_failed for session in verify.sessions):
+        evicted = _evict_from_host(conn, name, host.canary_passed_at)
+        failed = state.canary_failed(host, now)
+        host, notices = failed.record, [*failed.notices]
+    for started_at in verify.canary_passes:
+        host = state.canary_passed(host, started_at)
+    asked = state.asked_the_cache(
+        host, could_use_it=verify.cache_use is CacheUse.USED, merge=verify.role == 'merge', now=now)
+    state_rows.write_host_record(conn, asked.record, now)
+    state_rows.add_notices(conn, [*notices, *asked.notices])
+    return evicted
 
 
 def _note_recorded(conn: sqlite3.Connection, subject_kind: PinSubject, subjects: Collection[str], now: datetime) -> None:

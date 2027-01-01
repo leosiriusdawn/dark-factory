@@ -240,6 +240,15 @@ class TestUnitsRecord:
         return CacheUse.USED if CacheUse.USED in uses else CacheUse.NOT_ASKED
 
     @property
+    def canary_passes(self) -> tuple[datetime, ...]:
+        """When each session was handed over whose canary passed."""
+        return tuple(
+            session.started_at for session in self.sessions
+            if session.started_at is not None and session.report is not None
+            and session.report.canary is CanaryResult.PASSED
+        )
+
+    @property
     def replay_citations(self) -> tuple[Citation, ...]:
         """The citation of every unit decided REPLAY: what R2 backs before the verdict counts."""
         return tuple(

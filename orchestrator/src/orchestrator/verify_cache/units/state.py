@@ -1,5 +1,6 @@
 """When a class of the test-unit cache is in log and when it is on
-(plans/verify-result-cache-prd-a8-recorded-runs.md A8.6): the loop's rules, and nothing else says it.
+(plans/verify-result-cache-prd-a8-recorded-runs.md A8.6), and which hosts' sessions count: the
+loop's rules, and nothing else says them.
 
 A class in log turns on exactly when every one of conditions() is met. A class that is on returns to
 log after RETURN_MISSES missed inputs or wrong builds within RETURN_WITHIN since it turned on, or as
@@ -57,6 +58,11 @@ STORM_UNITS: Final = 3
 STORM_SHARE: Final = 0.01
 STORM_CAPPED_DAYS: Final = 2
 STORM_WINDOW_DAYS: Final = 7
+#: How often a host's canary is due while it passes, and how long it fails before somebody is told.
+CANARY_EVERY: Final = timedelta(hours=24)
+CANARY_FAILS_FOR: Final = timedelta(hours=24)
+#: How many verifies in a row that could not use the cache somebody is told of (R1).
+UNUSABLE_IN_A_ROW: Final = 3
 #: How many names one line of a detail or a notice lists.
 _LISTED: Final = 5
 
@@ -177,6 +183,8 @@ class NoticeKind(StrEnum):
     STATE_CHANGED = 'state_changed'
     RETURNED_OFTEN = 'returned_often'
     STORM = 'storm'
+    CANARY_FAILING = 'canary_failing'
+    CACHE_UNUSABLE = 'cache_unusable'
 
 
 @dataclass(frozen=True)
@@ -418,6 +426,76 @@ def _close_together(instants: Iterable[datetime], count: int, within: timedelta)
         if group[-1] - group[0] <= within:
             return group
     return ()
+
+
+# --- hosts ---------------------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class HostMoved:
+    """A host's record after an event on it, and what there is to tell about it."""
+
+    record: HostRecord
+    notices: tuple[Notice, ...] = ()
+
+
+def canary_due(host: HostRecord | None, now: datetime) -> bool:
+    """Whether a session of *host* (None: no row yet) starting *now* must run the canary first: once a
+    day, and in every session from a failure until it passes."""
+    return (
+        host is None or host.canary_failing_since is not None or host.canary_passed_at is None
+        or now - host.canary_passed_at >= CANARY_EVERY
+    )
+
+
+def trusted(host: HostRecord | None, started_at: datetime) -> bool:
+    """Whether what a session of *host* handed over at *started_at* brought may be believed: its host is
+    not failing its canary, and the session started after the last failure known of. A failure is
+    dated when its report was admitted, and a pass when its session started, so no order of
+    overlapping sessions lets one through that ran while observing was broken."""
+    if host is None:
+        return True
+    return host.canary_failing_since is None and (host.canary_failed_at is None or started_at > host.canary_failed_at)
+
+
+def canary_failed(host: HostRecord, now: datetime) -> HostMoved:
+    """*host* after a report admitted *now* said its canary failed; told once it has failed for
+    CANARY_FAILS_FOR."""
+    since = host.canary_failing_since or now
+    told_already = host.canary_failing_since is not None and (host.canary_failed_at or since) - since >= CANARY_FAILS_FOR
+    failed = dataclasses.replace(host, canary_failing_since=since, canary_failed_at=now)
+    if told_already or now - since < CANARY_FAILS_FOR:
+        return HostMoved(failed)
+    return HostMoved(failed, (Notice(
+        NoticeKind.CANARY_FAILING, host.host, now, f'the canary fails on {host.host} since {since.isoformat()}',
+        f'It last passed {"never" if host.canary_passed_at is None else host.canary_passed_at.isoformat()}. Until it '
+        f'passes, nothing on {host.host} replays, is left out or is recorded, and no class can turn on. The faults of '
+        f'its verifies\' sessions say which half fails.',
+    ),))
+
+
+def canary_passed(host: HostRecord, started_at: datetime) -> HostRecord:
+    """*host* after its canary passed in a session handed over at *started_at*, unless that session
+    started no later than the last failure, when its pass says nothing."""
+    if host.canary_failed_at is not None and started_at <= host.canary_failed_at:
+        return host
+    passed_at = started_at if host.canary_passed_at is None else max(started_at, host.canary_passed_at)
+    return dataclasses.replace(host, canary_passed_at=passed_at, canary_failing_since=None)
+
+
+def asked_the_cache(host: HostRecord, *, could_use_it: bool, merge: bool, now: datetime) -> HostMoved:
+    """*host* after a verify of it, a merge verify or not, that asked something of the cache *now*;
+    told at the UNUSABLE_IN_A_ROW-th in a row that could not use it."""
+    streak = 0 if could_use_it else host.unusable_streak + 1
+    asked = dataclasses.replace(
+        host, unusable_streak=streak, verified_at=now, merge_verified_at=now if merge else host.merge_verified_at)
+    if streak != UNUSABLE_IN_A_ROW:
+        return HostMoved(asked)
+    return HostMoved(asked, (Notice(
+        NoticeKind.CACHE_UNUSABLE, host.host, now, f'{streak} verifies in a row on {host.host} could not use the test-unit cache',
+        'Each verify event\'s test_unit field says how its sessions ended and with what faults. The verifies '
+        'themselves are not affected: everything was built and run.',
+    ),))
 
 
 def _hours(span: timedelta) -> str:

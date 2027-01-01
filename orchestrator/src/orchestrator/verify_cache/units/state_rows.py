@@ -1,4 +1,5 @@
-"""The registry rows of what state.py defines: the loop's record of each class and of each host.
+"""The registry rows of what state.py defines: the loop's record of each class and of each host, and
+the notices still to be told (an outbox: written with the change, gone once filed).
 
 Each function works on the connection of a transaction its caller opened (store.py).
 """
@@ -7,7 +8,8 @@ from __future__ import annotations
 
 import json
 import sqlite3
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
+from dataclasses import dataclass
 from datetime import date, datetime
 from types import MappingProxyType
 from typing import Any, Final
@@ -20,6 +22,8 @@ from orchestrator.verify_cache.units.state import (
     HostRecord,
     Inhibition,
     InhibitionReason,
+    Notice,
+    NoticeKind,
 )
 
 SCHEMA: Final = """
@@ -47,7 +51,23 @@ CREATE TABLE IF NOT EXISTS test_unit_hosts (
     merge_verified_at TEXT,
     updated_at TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS test_unit_notices (
+    notice_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    kind TEXT NOT NULL,
+    subject TEXT NOT NULL,
+    at TEXT NOT NULL,
+    headline TEXT NOT NULL,
+    text TEXT NOT NULL
+);
 """
+
+
+@dataclass(frozen=True)
+class PendingNotice:
+    """A notice still to be filed, and its row."""
+
+    notice_id: int
+    notice: Notice
 
 
 def write_class_record(conn: sqlite3.Connection, record: ClassRecord, now: datetime) -> None:
@@ -122,3 +142,28 @@ def host_records(conn: sqlite3.Connection) -> tuple[HostRecord, ...]:
         )
         for host, passed, failing, streak, failed, verified, merge_verified in rows
     )
+
+
+def host_record(conn: sqlite3.Connection, host: str) -> HostRecord:
+    """The record of *host*, or the empty one it starts with."""
+    return next((record for record in host_records(conn) if record.host == host), HostRecord(host))
+
+
+def add_notices(conn: sqlite3.Connection, notices: Iterable[Notice]) -> None:
+    conn.executemany(
+        'INSERT INTO test_unit_notices (kind, subject, at, headline, text) VALUES (?, ?, ?, ?, ?)',
+        [(notice.kind.value, notice.subject, notice.at.isoformat(), notice.headline, notice.text) for notice in notices],
+    )
+
+
+def pending_notices(conn: sqlite3.Connection) -> tuple[PendingNotice, ...]:
+    """Every notice still to be filed, in the order they were written."""
+    rows = conn.execute('SELECT notice_id, kind, subject, at, headline, text FROM test_unit_notices ORDER BY notice_id')
+    return tuple(
+        PendingNotice(notice_id, Notice(NoticeKind(kind), subject, datetime.fromisoformat(at), headline, text))
+        for notice_id, kind, subject, at, headline, text in rows
+    )
+
+
+def remove_notice(conn: sqlite3.Connection, notice_id: int) -> None:
+    conn.execute('DELETE FROM test_unit_notices WHERE notice_id = ?', (notice_id,))
