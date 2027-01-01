@@ -1778,7 +1778,7 @@ task_test_selector:
     - {glob: '*/orchestrator.yaml', scope: owner}
     - {glob: '*prompts/*', scope: owner}
 
-# ── Lever C (multi-host post-merge verify): remote verify host, prefer_remote ──
+# ── Lever C (multi-host post-merge verify): remote verify host ──
 # ENABLED 2026-09-30 (task 5053 = D1; plans/merge-lane-throughput-prd.md). A remote
 # verify host joins this project's merge-verify pool. The host is declared in the private
 # roster file, not in this file (SETUP.md §12; orchestrator/src/orchestrator/config.py::_roster_verify_runners),
