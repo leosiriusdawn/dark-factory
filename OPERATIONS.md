@@ -4192,8 +4192,10 @@ grace running out, and requests that arrive behind it can join its batch.
 **Trains and idle-lane docs landings** follow the rule when they lease their
 host (`orchestrator/src/orchestrator/merge_lane/inline_host.py::lease_inline_host`).
 The merger is held while one waits. A docs landing's rows carry no
-`runner_reason`. A halt ends a docs landing's wait, and cancelling a train
-ends the train's.
+`runner_reason`. An operator halt, or a restart drain's admission halt, ends
+either wait within one 10 s poll, and the request goes back to the queue with
+nothing verified: neither starts a verify under a halt. Cancelling a waiting
+train drops it, and stopping the lane ends it with the shutdown outcome.
 
 **Work that uses the workstation whatever the policy says:**
 
